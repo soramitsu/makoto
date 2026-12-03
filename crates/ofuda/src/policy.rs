@@ -1,0 +1,1124 @@
+//! Kotowari policy (`kotowari/05-toolchain.md` §5): the policy model, the strict `Kotowari.toml`
+//! parser, the built-in bootstrap floor and strict policy, composition, and evaluation against
+//! an Ofuda.
+//!
+//! Three policies are in play and **acceptance requires all three to pass**:
+//!
+//! - the **bootstrap floor** ([`evaluate_floor`]), built in and not configurable;
+//! - the **package policy** ([`Policy::package`]): the manifest's `[verification]` shorthand
+//!   composed with the package's `Kotowari.toml`, if any — recomputed by the verifier, never
+//!   read from the certificate;
+//! - the **verifier policy**: `kamotsu verify --policy P` ([`parse_policy`] with
+//!   [`PolicyRole::Verifier`]), or [`Policy::strict`] without `--policy`.
+//!
+//! Composition ([`Policy::compose`]) is monotone: allow-lists intersect, minima take the
+//! maximum, mandatory Booleans are or-ed, required families unite. For every Ofuda,
+//! `evaluate(p.compose(q))` passes exactly when `evaluate(p)` and `evaluate(q)` both pass. No
+//! key disables an obligation family, and a policy can only add requirements to the floor.
+//!
+//! The digest of a policy ([`Policy::digest`], kind `policy`) is over the canonical JSON of
+//! its resolved record ([`Policy::to_json`]), because the package policy spans two files and
+//! the strict policy has none.
+//!
+//! In `kamotsu verify` (ch. 05 §6.3) the predicates are evaluated twice: at step 6 with
+//! [`Rebuild::NotPerformed`], where every source-checkable predicate is decided and the native
+//! ones yield only [`codes::REBUILD_PENDING`] ([`Verdict::only_native_pending`]: "source-proof
+//! replay passed" if the native environment is unavailable); and at step 8 with the rebuild's
+//! outcome, which decides the rest.
+
+use crate::ofuda::{Ofuda, Status};
+use crate::toml_doc::{self, find, Cx};
+use crate::{canon, codes, into_diagnostics, names, Capability, Family, Stage, FUTURE_CAPABILITIES};
+use crate::manifest::{Manifest, Verification};
+use makoto_base::{digest, Diagnostic, Diagnostics, Digest, DigestKind, FileId, Span};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+/// The axioms evidence may depend on (`kotowari/04-verification.md` §3.1). Anything else —
+/// a native-evaluation axiom, `sorryAx` — is refused by the floor.
+pub const ADMITTED_AXIOMS: [&str; 3] = ["Classical.choice", "Quot.sound", "propext"];
+
+/// A resolved set of requirements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Policy {
+    /// `[policy] minimum_stage`; composed by maximum.
+    pub minimum_stage: Stage,
+    /// `[policy] kernels`: accepted kernel build digests. `None` (written `[]`) accepts only
+    /// the running toolchain's kernel, which `kamotsu verify` always enforces by comparing
+    /// the toolchain identity, so it adds nothing here. `Some(set)` additionally requires the
+    /// certificate's kernel build to be in `set`; composed by intersection (`Some(∅)` accepts
+    /// no kernel at all).
+    pub kernels: Option<BTreeSet<Digest>>,
+    /// `[specification] public_contracts_in_spec_files`; or-ed.
+    pub public_contracts_in_spec_files: bool,
+    /// `[specification] positive_examples`: minimum per public exec function; maximum.
+    pub positive_examples: u32,
+    /// `[specification] negative_examples`: minimum per non-exempt public exec function.
+    pub negative_examples: u32,
+    /// `[specification] review_attestations`; maximum. Any value above 0 fails closed in 0.1.
+    pub review_attestations: u32,
+    /// `[specification] reviewers` (verifier policy only); `None` when not given. Intersected.
+    pub reviewers: Option<BTreeSet<String>>,
+    /// `[capabilities] allow`: the ceiling; `None` when not given. Intersected.
+    pub capabilities: Option<BTreeSet<Capability>>,
+    /// `[reproducibility] rebuild`; or-ed.
+    pub rebuild: bool,
+    /// Families whose every obligation must be `proved` (from `[verification]`); united.
+    pub families: BTreeSet<Family>,
+    /// `concurrency_safety = "required"`: one thread, no shared mutable state. Established by
+    /// exclusion in 0.1 (no capability can create a thread), so it never fails.
+    pub sequential_only: bool,
+    /// `verified_dependencies = true`: the dependency closure is re-checked under this policy;
+    /// the bootstrap certificate profile accepts only dependency-free binary packages.
+    pub verified_dependencies: bool,
+    /// `verified_codegen = true`: demands stage S3 and verified code generation. Fails on
+    /// every bootstrap build.
+    pub verified_codegen: bool,
+    /// `allow_unproven_assumptions = false`: the assumption ledger is empty.
+    pub empty_ledger: bool,
+    /// `allow_unproven_assumptions = true`: refused for every release in 0.1.
+    pub unproven_assumptions_requested: bool,
+}
+
+/// Which policy a `Kotowari.toml` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyRole {
+    /// The package's own `Kotowari.toml` (a source file of the package).
+    Package,
+    /// A verifier policy (`kamotsu verify --policy`).
+    Verifier,
+}
+
+impl Policy {
+    /// The identity of composition: no requirement beyond the floor.
+    pub fn neutral() -> Policy {
+        Policy {
+            minimum_stage: Stage::S0,
+            kernels: None,
+            public_contracts_in_spec_files: false,
+            positive_examples: 0,
+            negative_examples: 0,
+            review_attestations: 0,
+            reviewers: None,
+            capabilities: None,
+            rebuild: false,
+            families: BTreeSet::new(),
+            sequential_only: false,
+            verified_dependencies: false,
+            verified_codegen: false,
+            empty_ledger: false,
+            unproven_assumptions_requested: false,
+        }
+    }
+
+    /// The built-in strict policy (ch. 05 §5.1): the verifier policy without `--policy`.
+    pub fn strict() -> Policy {
+        Policy {
+            minimum_stage: Stage::S0,
+            kernels: None,
+            public_contracts_in_spec_files: true,
+            positive_examples: 1,
+            negative_examples: 1,
+            review_attestations: 0,
+            reviewers: Some(BTreeSet::new()),
+            capabilities: Some(BTreeSet::from([Capability::Io])),
+            rebuild: true,
+            ..Policy::neutral()
+        }
+    }
+
+    /// The requirements the `[verification]` shorthand adds (ch. 05 §5.2).
+    ///
+    /// `functional_correctness = "required"` requires the `functional_correctness`,
+    /// `termination`, `spec_wellformedness` and `specification_evidence` families, contracts
+    /// of public exec functions in spec files, and example minima of at least the strict
+    /// policy's (one positive, one negative).
+    pub fn from_verification(v: &Verification) -> Policy {
+        let mut p = Policy::neutral();
+        if v.memory_safety {
+            p.families.insert(Family::MemorySafety);
+        }
+        if v.arithmetic_safety {
+            p.families.insert(Family::ArithmeticSafety);
+        }
+        if v.functional_correctness {
+            p.families.extend([
+                Family::FunctionalCorrectness,
+                Family::Termination,
+                Family::SpecWellformedness,
+                Family::SpecificationEvidence,
+            ]);
+            p.public_contracts_in_spec_files = true;
+            p.positive_examples = 1;
+            p.negative_examples = 1;
+        }
+        p.sequential_only = v.concurrency_safety;
+        p.verified_dependencies = v.verified_dependencies;
+        p.verified_codegen = v.verified_codegen == Some(true);
+        p.empty_ledger = v.allow_unproven_assumptions == Some(false);
+        p.unproven_assumptions_requested = v.allow_unproven_assumptions == Some(true);
+        p
+    }
+
+    /// The package policy: the manifest's shorthand composed with the package's
+    /// `Kotowari.toml` (parsed with [`PolicyRole::Package`]), if present.
+    pub fn package(manifest: &Manifest, kotowari: Option<&Policy>) -> Policy {
+        let shorthand = Policy::from_verification(&manifest.verification);
+        match kotowari {
+            Some(file) => shorthand.compose(file),
+            None => shorthand,
+        }
+    }
+
+    /// Monotone composition: the requirements of both.
+    pub fn compose(&self, other: &Policy) -> Policy {
+        fn meet<T: Ord + Clone>(a: &Option<BTreeSet<T>>, b: &Option<BTreeSet<T>>) -> Option<BTreeSet<T>> {
+            match (a, b) {
+                (None, x) | (x, None) => x.clone(),
+                (Some(a), Some(b)) => Some(a.intersection(b).cloned().collect()),
+            }
+        }
+        Policy {
+            minimum_stage: self.minimum_stage.max(other.minimum_stage),
+            kernels: meet(&self.kernels, &other.kernels),
+            public_contracts_in_spec_files: self.public_contracts_in_spec_files
+                || other.public_contracts_in_spec_files,
+            positive_examples: self.positive_examples.max(other.positive_examples),
+            negative_examples: self.negative_examples.max(other.negative_examples),
+            review_attestations: self.review_attestations.max(other.review_attestations),
+            reviewers: meet(&self.reviewers, &other.reviewers),
+            capabilities: meet(&self.capabilities, &other.capabilities),
+            rebuild: self.rebuild || other.rebuild,
+            families: self.families.union(&other.families).copied().collect(),
+            sequential_only: self.sequential_only || other.sequential_only,
+            verified_dependencies: self.verified_dependencies || other.verified_dependencies,
+            verified_codegen: self.verified_codegen || other.verified_codegen,
+            empty_ledger: self.empty_ledger || other.empty_ledger,
+            unproven_assumptions_requested: self.unproven_assumptions_requested
+                || other.unproven_assumptions_requested,
+        }
+    }
+
+    /// The resolved policy record whose canonical JSON is hashed by [`Policy::digest`].
+    ///
+    /// ```jsonc
+    /// { "policy": 1, "minimum_stage": "S0", "kernels": null | ["sha256:…"],
+    ///   "public_contracts_in_spec_files": true, "positive_examples": 1,
+    ///   "negative_examples": 1, "review_attestations": 0, "reviewers": null | ["…"],
+    ///   "capabilities": null | ["io"], "rebuild": true, "families": ["memory_safety", …],
+    ///   "sequential_only": false, "verified_dependencies": false, "verified_codegen": false,
+    ///   "empty_ledger": false, "unproven_assumptions_requested": false }
+    /// ```
+    /// Lists are sorted; `families` in the order of ch. 04 §1.1.
+    pub fn to_json(&self) -> Value {
+        let opt = |s: &Option<Vec<String>>| match s {
+            None => Value::Null,
+            Some(v) => json!(v),
+        };
+        json!({
+            "policy": 1,
+            "minimum_stage": self.minimum_stage.as_str(),
+            "kernels": opt(&self.kernels.as_ref().map(|k| k.iter().map(Digest::to_string).collect())),
+            "public_contracts_in_spec_files": self.public_contracts_in_spec_files,
+            "positive_examples": self.positive_examples,
+            "negative_examples": self.negative_examples,
+            "review_attestations": self.review_attestations,
+            "reviewers": opt(&self.reviewers.as_ref().map(|r| r.iter().cloned().collect())),
+            "capabilities": opt(&self.capabilities.as_ref().map(|c| c.iter().map(|c| c.as_str().to_string()).collect())),
+            "rebuild": self.rebuild,
+            "families": self.families.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
+            "sequential_only": self.sequential_only,
+            "verified_dependencies": self.verified_dependencies,
+            "verified_codegen": self.verified_codegen,
+            "empty_ledger": self.empty_ledger,
+            "unproven_assumptions_requested": self.unproven_assumptions_requested,
+        })
+    }
+
+    /// The canonical bytes of [`Policy::to_json`].
+    pub fn to_canonical_json(&self) -> String {
+        canon(&self.to_json())
+    }
+
+    /// The policy digest (kind `policy`): recorded in `package_policy.digest` and part of the
+    /// acceptance triple (Ofuda digest, artifact digest, policy digest).
+    pub fn digest(&self) -> Digest {
+        digest(DigestKind::Policy, self.to_canonical_json().as_bytes())
+    }
+
+    /// Requirements that no certificate of this toolchain (stage [`crate::TOOLCHAIN_STAGE`])
+    /// can satisfy, whatever it contains. `kamotsu build --release` can report them before
+    /// proving; [`evaluate`] reports the same reasons against a certificate.
+    pub fn static_refusals(&self) -> Vec<Reason> {
+        let mut out = Vec::new();
+        if self.verified_codegen {
+            out.push(reason_verified_codegen(crate::TOOLCHAIN_STAGE));
+        }
+        if self.unproven_assumptions_requested {
+            out.push(reason_unproven_requested());
+        }
+        if self.review_attestations > 0 {
+            out.push(reason_attestations(self.review_attestations));
+        }
+        if self.minimum_stage > crate::TOOLCHAIN_STAGE {
+            out.push(reason_stage(self.minimum_stage, crate::TOOLCHAIN_STAGE));
+        }
+        if self.kernels.as_ref().is_some_and(BTreeSet::is_empty) {
+            out.push(Reason::new(
+                codes::KERNEL_NOT_ACCEPTED,
+                "policy.kernels",
+                None,
+                "the composed policy accepts no kernel build at all (the accepted lists do not intersect)",
+            ));
+        }
+        out
+    }
+}
+
+/// Parse a `Kotowari.toml`. Absent keys take the values of the built-in strict policy
+/// ([`Policy::strict`]), so an incomplete file fails closed; a package policy never has
+/// `reviewers` (`None`), which the verifier alone supplies.
+pub fn parse_policy(text: &str, file: FileId, role: PolicyRole) -> Result<Policy, Diagnostics> {
+    let root = toml_doc::parse(text, file, "Kotowari.toml").map_err(|d| into_diagnostics(vec![d]))?;
+    let mut cx = Cx::new(file);
+    let mut p = Policy::strict();
+    if role == PolicyRole::Package {
+        p.reviewers = None;
+    }
+    cx.check_keys(&root, &["policy", "specification", "capabilities", "reproducibility"], codes::UNKNOWN_TABLE, "Kotowari.toml");
+    for e in &root {
+        let Some(t) = (match e.key.as_str() {
+            "policy" | "specification" | "capabilities" | "reproducibility" => cx.table(e, &e.key),
+            _ => None,
+        }) else {
+            continue;
+        };
+        match e.key.as_str() {
+            "policy" => {
+                cx.check_keys(t, &["minimum_stage", "kernels"], codes::UNKNOWN_KEY, "[policy]");
+                if let Some(k) = find(t, "minimum_stage") {
+                    if let Some(s) = cx.string(k, "policy.minimum_stage") {
+                        match Stage::parse(s) {
+                            Some(st) => p.minimum_stage = st,
+                            None => cx.value_error(
+                                codes::INVALID_VALUE,
+                                k,
+                                format!("unknown stage \"{}\"; stages are S0 to S4", s.escape_debug()),
+                            ),
+                        }
+                    }
+                }
+                if let Some(k) = find(t, "kernels") {
+                    if let Some(list) = cx.string_array(k, "policy.kernels") {
+                        let mut set = BTreeSet::new();
+                        for (s, r) in list {
+                            match s.parse::<Digest>() {
+                                Ok(d) => {
+                                    if !set.insert(d) {
+                                        cx.error(codes::INVALID_VALUE, &r, format!("duplicate kernel build {s}"));
+                                    }
+                                }
+                                Err(_) => cx.error(
+                                    codes::INVALID_VALUE,
+                                    &r,
+                                    format!("\"{}\" is not a digest (`sha256:` and 64 lower-case hex digits)", s.escape_debug()),
+                                ),
+                            }
+                        }
+                        p.kernels = if set.is_empty() { None } else { Some(set) };
+                    }
+                }
+            }
+            "specification" => {
+                cx.check_keys(
+                    t,
+                    &[
+                        "public_contracts_in_spec_files",
+                        "positive_examples",
+                        "negative_examples",
+                        "review_attestations",
+                        "reviewers",
+                    ],
+                    codes::UNKNOWN_KEY,
+                    "[specification]",
+                );
+                if let Some(k) = find(t, "public_contracts_in_spec_files") {
+                    if let Some(b) = cx.boolean(k, "specification.public_contracts_in_spec_files") {
+                        p.public_contracts_in_spec_files = b;
+                    }
+                }
+                for (key, slot) in [
+                    ("positive_examples", &mut p.positive_examples),
+                    ("negative_examples", &mut p.negative_examples),
+                    ("review_attestations", &mut p.review_attestations),
+                ] {
+                    if let Some(k) = find(t, key) {
+                        if let Some(n) = cx.count(k, &format!("specification.{key}")) {
+                            *slot = n;
+                        }
+                    }
+                }
+                if let Some(k) = find(t, "reviewers") {
+                    if role == PolicyRole::Package {
+                        cx.key_error(
+                            codes::REVIEWERS_IN_PACKAGE_POLICY,
+                            k,
+                            "`reviewers` belongs to the verifier policy; a package cannot choose its own reviewers",
+                        );
+                    } else if let Some(list) = cx.string_array(k, "specification.reviewers") {
+                        let mut set = BTreeSet::new();
+                        for (s, r) in list {
+                            if !names::is_opaque_name(s) {
+                                cx.error(codes::INVALID_VALUE, &r, "a reviewer key is a non-empty string without whitespace");
+                            } else if !set.insert(s.to_string()) {
+                                cx.error(codes::INVALID_VALUE, &r, format!("duplicate reviewer `{s}`"));
+                            }
+                        }
+                        p.reviewers = Some(set);
+                    }
+                }
+            }
+            "capabilities" => {
+                cx.check_keys(t, &["allow"], codes::UNKNOWN_KEY, "[capabilities]");
+                if let Some(k) = find(t, "allow") {
+                    if let Some(list) = cx.string_array(k, "capabilities.allow") {
+                        let mut set = BTreeSet::new();
+                        for (s, r) in list {
+                            match Capability::parse(s) {
+                                Some(c) => {
+                                    if !set.insert(c) {
+                                        cx.error(codes::INVALID_VALUE, &r, format!("duplicate capability `{s}`"));
+                                    }
+                                }
+                                None if FUTURE_CAPABILITIES.contains(&s) => {
+                                    cx.error(codes::UNSUPPORTED, &r, format!("capability `{s}` is not supported in 0.1"))
+                                }
+                                None => cx.error(
+                                    codes::INVALID_VALUE,
+                                    &r,
+                                    format!("unknown capability \"{}\"; 0.1 has only `io`", s.escape_debug()),
+                                ),
+                            }
+                        }
+                        p.capabilities = Some(set);
+                    }
+                }
+            }
+            _ => {
+                cx.check_keys(t, &["rebuild"], codes::UNKNOWN_KEY, "[reproducibility]");
+                if let Some(k) = find(t, "rebuild") {
+                    if let Some(b) = cx.boolean(k, "reproducibility.rebuild") {
+                        p.rebuild = b;
+                    }
+                }
+            }
+        }
+    }
+    if cx.errors.is_empty() {
+        Ok(p)
+    } else {
+        Err(into_diagnostics(cx.errors))
+    }
+}
+
+/// Facts a policy is evaluated over that an Ofuda does not carry: regenerated from the
+/// sources, or established by the rebuild.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Facts {
+    /// Public exec functions (`module::name`) whose contract is **not** declared in a
+    /// `.spec.mkt` file, regenerated from the sources. (The Ofuda schema of ch. 05 §6.2 has
+    /// no field from which this follows.)
+    pub public_fns_outside_spec_files: BTreeSet<String>,
+    /// What rebuilding the artifact established.
+    pub rebuild: Rebuild,
+}
+
+/// The outcome of rebuilding the artifact (ch. 05 §6.3 step 7, or the reproduction check of a
+/// release build).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rebuild {
+    /// Not performed (no native tool environment): native checks are pending, and the best
+    /// possible outcome is "source-proof replay passed", never an acceptance.
+    NotPerformed,
+    /// Every byte of the rebuilt artifact equals the recorded and the presented artifact.
+    Reproduced,
+    /// The rebuild produced different bytes.
+    Differed,
+}
+
+/// One reason a policy refuses a certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reason {
+    /// The stable code ([`crate::codes`], `O09xx`).
+    pub code: &'static str,
+    /// The requirement that failed, e.g. `floor.proved`, `specification.negative_examples`.
+    pub requirement: &'static str,
+    /// What it failed for: an obligation id, a function, a capability, …
+    pub subject: Option<String>,
+    pub message: String,
+}
+
+impl Reason {
+    fn new(code: &'static str, requirement: &'static str, subject: Option<String>, message: impl Into<String>) -> Reason {
+        Reason { code, requirement, subject, message: message.into() }
+    }
+
+    /// The reason as an error diagnostic (no source span: the subject is in the message).
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        Diagnostic::error(self.code, Span::DUMMY, format!("policy refusal: {}", self.message))
+            .with_note(format!("requirement `{}`", self.requirement))
+    }
+}
+
+/// The result of evaluating one policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verdict {
+    /// True exactly when `reasons` is empty.
+    pub pass: bool,
+    /// Every failed requirement, in a deterministic order.
+    pub reasons: Vec<Reason>,
+}
+
+impl Verdict {
+    fn of(reasons: Vec<Reason>) -> Verdict {
+        Verdict { pass: reasons.is_empty(), reasons }
+    }
+
+    /// True when the only reasons are pending native checks ([`codes::REBUILD_PENDING`]): the
+    /// "source-proof replay passed" outcome, which is never an acceptance.
+    pub fn only_native_pending(&self) -> bool {
+        !self.pass && self.reasons.iter().all(|r| r.code == codes::REBUILD_PENDING)
+    }
+
+    pub fn to_diagnostics(&self) -> Vec<Diagnostic> {
+        self.reasons.iter().map(Reason::to_diagnostic).collect()
+    }
+}
+
+fn reason_verified_codegen(stage: Stage) -> Reason {
+    Reason::new(
+        codes::VERIFIED_CODEGEN,
+        "verification.verified_codegen",
+        None,
+        format!(
+            "`verified_codegen = true` demands stage S3 and verified code generation; the bootstrap toolchain provides stage {stage} rebuild evidence"
+        ),
+    )
+}
+
+fn reason_unproven_requested() -> Reason {
+    Reason::new(
+        codes::UNPROVEN_ASSUMPTIONS,
+        "verification.allow_unproven_assumptions",
+        None,
+        "`allow_unproven_assumptions = true` is refused for release builds in 0.1",
+    )
+}
+
+fn reason_attestations(n: u32) -> Reason {
+    Reason::new(
+        codes::ATTESTATIONS_UNAVAILABLE,
+        "specification.review_attestations",
+        None,
+        format!("the policy requires {n} review attestation(s), but 0.1 does not verify attestation signatures, so this fails closed"),
+    )
+}
+
+fn reason_stage(min: Stage, have: Stage) -> Reason {
+    Reason::new(
+        codes::STAGE_TOO_LOW,
+        "policy.minimum_stage",
+        None,
+        format!("the policy demands stage {min} or higher; the certificate is stage {have}"),
+    )
+}
+
+fn rebuild_reasons(ofuda: &Ofuda, facts: &Facts, requirement: &'static str, out: &mut Vec<Reason>) {
+    match facts.rebuild {
+        Rebuild::Reproduced => {}
+        Rebuild::NotPerformed => out.push(Reason::new(
+            codes::REBUILD_PENDING,
+            requirement,
+            None,
+            "the artifact has not been rebuilt: native checks are pending",
+        )),
+        Rebuild::Differed => out.push(Reason::new(
+            codes::NOT_REPRODUCED,
+            requirement,
+            None,
+            "rebuilding did not reproduce the artifact bytes",
+        )),
+    }
+    if !ofuda.codegen.reproducible {
+        out.push(Reason::new(
+            codes::NOT_REPRODUCED,
+            requirement,
+            None,
+            "the certificate does not record a reproducible build (`codegen.reproducible` is false)",
+        ));
+    }
+}
+
+fn ledger_reasons(ofuda: &Ofuda, requirement: &'static str, out: &mut Vec<Reason>) {
+    for a in &ofuda.assumptions {
+        out.push(Reason::new(
+            codes::LEDGER_NOT_EMPTY,
+            requirement,
+            Some(a.id.clone()),
+            format!("the assumption ledger is not empty: {} `{}` at {}", a.kind.as_str(), a.id, a.span),
+        ));
+    }
+}
+
+/// Evaluate the bootstrap floor (ch. 05 §5): every obligation `proved`; the assumption ledger
+/// empty; no evidence depending on an axiom outside [`ADMITTED_AXIOMS`] (so no
+/// native-evaluation evidence); the artifact reproduced. Two defensive consistency checks are
+/// added: the capability sets are nested and the summary counts the obligation list.
+///
+/// The floor's remaining requirements are established elsewhere and are preconditions of a
+/// meaningful verdict: *every encoding canonical* by [`crate::read_ofuda`], and *the
+/// regenerated goal list equal to the certified one* by [`crate::compare()`].
+pub fn evaluate_floor(ofuda: &Ofuda, facts: &Facts) -> Verdict {
+    let mut out = Vec::new();
+    for o in &ofuda.obligations {
+        if o.status != Status::Proved {
+            out.push(Reason::new(
+                codes::NOT_PROVED,
+                "floor.proved",
+                Some(o.id.to_string()),
+                format!("obligation `{}` is {}, not proved", o.id, o.status.as_str()),
+            ));
+        }
+    }
+    ledger_reasons(ofuda, "floor.ledger", &mut out);
+    for o in &ofuda.obligations {
+        let extra: Vec<&str> =
+            o.axioms.iter().map(String::as_str).filter(|a| !ADMITTED_AXIOMS.contains(a)).collect();
+        if !extra.is_empty() {
+            out.push(Reason::new(
+                codes::AXIOM_NOT_ADMITTED,
+                "floor.axioms",
+                Some(o.id.to_string()),
+                format!("the evidence for `{}` depends on axioms outside the admitted set: {}", o.id, extra.join(", ")),
+            ));
+        }
+    }
+    rebuild_reasons(ofuda, facts, "floor.reproduced", &mut out);
+    let caps = &ofuda.capabilities;
+    for (inner, outer, what) in [(&caps.used, &caps.granted, "used but not granted"), (&caps.reachable, &caps.used, "reachable but not used")] {
+        for c in inner.difference(outer) {
+            out.push(Reason::new(
+                codes::CAPABILITY_CONFINEMENT,
+                "floor.capabilities",
+                Some(c.as_str().to_string()),
+                format!("capability `{c}` is {what}"),
+            ));
+        }
+    }
+    let s = crate::ofuda::Summary::of(&ofuda.obligations);
+    if s != ofuda.summary {
+        out.push(Reason::new(
+            codes::SUMMARY_INCONSISTENT,
+            "floor.summary",
+            None,
+            format!(
+                "the summary records {}/{}/{}/{} (total/proved/assumed/open) but the obligation list has {}/{}/{}/{}",
+                ofuda.summary.total, ofuda.summary.proved, ofuda.summary.assumed, ofuda.summary.open,
+                s.total, s.proved, s.assumed, s.open
+            ),
+        ));
+    }
+    Verdict::of(out)
+}
+
+/// Evaluate a package or verifier policy against a certificate and the regenerated facts.
+/// Each failed requirement yields a [`Reason`] with a stable code; the field
+/// `ofuda.package_policy` is never read, so a package policy can be evaluated before it is
+/// recorded.
+pub fn evaluate(policy: &Policy, ofuda: &Ofuda, facts: &Facts) -> Verdict {
+    let mut out = Vec::new();
+
+    // Claims no bootstrap certificate can back.
+    if policy.verified_codegen {
+        out.push(reason_verified_codegen(ofuda.stage));
+    }
+    if policy.unproven_assumptions_requested {
+        out.push(reason_unproven_requested());
+    }
+    if policy.review_attestations > 0 {
+        out.push(reason_attestations(policy.review_attestations));
+    }
+
+    // [policy]
+    if policy.minimum_stage > ofuda.stage {
+        out.push(reason_stage(policy.minimum_stage, ofuda.stage));
+    }
+    if let Some(accepted) = &policy.kernels {
+        let build = ofuda.toolchain.kernel.build;
+        if !accepted.contains(&build) {
+            out.push(Reason::new(
+                codes::KERNEL_NOT_ACCEPTED,
+                "policy.kernels",
+                Some(build.to_string()),
+                format!("kernel build {build} is not among the policy's accepted kernel builds"),
+            ));
+        }
+    }
+
+    // [specification]
+    if policy.public_contracts_in_spec_files {
+        for f in &facts.public_fns_outside_spec_files {
+            out.push(Reason::new(
+                codes::CONTRACT_NOT_SEALED,
+                "specification.public_contracts_in_spec_files",
+                Some(f.clone()),
+                format!("public exec function `{f}` is not declared in a .spec.mkt file"),
+            ));
+        }
+    }
+    if policy.positive_examples > 0 || policy.negative_examples > 0 {
+        let proved: BTreeSet<&str> = ofuda
+            .obligations
+            .iter()
+            .filter(|o| o.status == Status::Proved)
+            .map(|o| o.id.as_str())
+            .collect();
+        // An example counts only when every one of its goals is in the list and proved.
+        let counted = |uses: &[crate::ofuda::ExampleUse]| {
+            uses.iter()
+                .filter(|u| !u.goals.is_empty() && u.goals.iter().all(|g| proved.contains(g.as_str())))
+                .count()
+        };
+        for rec in &ofuda.examples {
+            let pos = counted(&rec.positive);
+            if (pos as u64) < u64::from(policy.positive_examples) {
+                out.push(Reason::new(
+                    codes::POSITIVE_EXAMPLES,
+                    "specification.positive_examples",
+                    Some(rec.function.clone()),
+                    format!(
+                        "`{}` has {pos} proved positive example(s); the policy requires {}",
+                        rec.function, policy.positive_examples
+                    ),
+                ));
+            }
+            if rec.exempt.is_none() {
+                let neg = counted(&rec.negative);
+                if (neg as u64) < u64::from(policy.negative_examples) {
+                    out.push(Reason::new(
+                        codes::NEGATIVE_EXAMPLES,
+                        "specification.negative_examples",
+                        Some(rec.function.clone()),
+                        format!(
+                            "`{}` has {neg} proved negative example(s); the policy requires {} (it is not exempt)",
+                            rec.function, policy.negative_examples
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // [capabilities]
+    if let Some(allow) = &policy.capabilities {
+        let caps = &ofuda.capabilities;
+        let all: BTreeSet<Capability> =
+            caps.granted.iter().chain(&caps.used).chain(&caps.reachable).copied().collect();
+        for c in all.difference(allow) {
+            out.push(Reason::new(
+                codes::CAPABILITY_NOT_ALLOWED,
+                "capabilities.allow",
+                Some(c.as_str().to_string()),
+                format!("capability `{c}` is outside the policy's ceiling"),
+            ));
+        }
+    }
+
+    // [reproducibility]
+    if policy.rebuild {
+        rebuild_reasons(ofuda, facts, "reproducibility.rebuild", &mut out);
+    }
+
+    // [verification]
+    if !policy.families.is_empty() {
+        for o in &ofuda.obligations {
+            let family = o.class.family();
+            if policy.families.contains(&family) && o.status != Status::Proved {
+                out.push(Reason::new(
+                    codes::FAMILY_NOT_PROVED,
+                    family_requirement(family),
+                    Some(o.id.to_string()),
+                    format!("obligation `{}` of family {family} is {}, not proved", o.id, o.status.as_str()),
+                ));
+            }
+        }
+    }
+    if policy.empty_ledger {
+        ledger_reasons(ofuda, "verification.allow_unproven_assumptions", &mut out);
+    }
+    // `sequential_only`: satisfied by exclusion — 0.1 has one thread and no capability that
+    // could create another (`Capability` has no thread variant), so there is nothing to refuse.
+    // The certificate loader resolves the full closure. Kamotsu checks each dependency policy.
+
+    Verdict::of(out)
+}
+
+fn family_requirement(f: Family) -> &'static str {
+    match f {
+        Family::MemorySafety => "family.memory_safety",
+        Family::ArithmeticSafety => "family.arithmetic_safety",
+        Family::FunctionalCorrectness => "family.functional_correctness",
+        Family::Termination => "family.termination",
+        Family::SpecWellformedness => "family.spec_wellformedness",
+        Family::SpecificationEvidence => "family.specification_evidence",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::parse_manifest;
+    use crate::ofuda::{Assumption, AssumptionKind, Exemption, Status};
+    use crate::testutil::{self, sample_ofuda};
+
+    fn facts() -> Facts {
+        Facts { public_fns_outside_spec_files: BTreeSet::new(), rebuild: Rebuild::Reproduced }
+    }
+
+    fn codes_of(v: &Verdict) -> Vec<&'static str> {
+        v.reasons.iter().map(|r| r.code).collect()
+    }
+
+    fn parse(text: &str, role: PolicyRole) -> Result<Policy, Vec<String>> {
+        parse_policy(text, FileId(0), role).map_err(|d| d.iter().map(|d| d.code.clone()).collect())
+    }
+
+    const STRICT_TEXT: &str = r#"[policy]
+minimum_stage = "S0"
+kernels = []
+
+[specification]
+public_contracts_in_spec_files = true
+positive_examples = 1
+negative_examples = 1
+review_attestations = 0
+reviewers = []
+
+[capabilities]
+allow = ["io"]
+
+[reproducibility]
+rebuild = true
+"#;
+
+    #[test]
+    fn the_chapter_05_file_is_the_strict_policy() {
+        assert_eq!(parse(STRICT_TEXT, PolicyRole::Verifier).unwrap(), Policy::strict());
+        // Absent keys take the strict values.
+        assert_eq!(parse("", PolicyRole::Verifier).unwrap(), Policy::strict());
+        let pkg = parse("", PolicyRole::Package).unwrap();
+        assert_eq!(pkg.reviewers, None);
+        assert_eq!(Policy { reviewers: Some(BTreeSet::new()), ..pkg }, Policy::strict());
+    }
+
+    #[test]
+    fn policy_file_rejections() {
+        let p = |s: &str| parse(s, PolicyRole::Verifier).unwrap_err();
+        assert_eq!(p("[policy]\nminimum_stage = \"S9\"\n"), vec![codes::INVALID_VALUE]);
+        assert_eq!(p("[policy]\nminimum_stage = 0\n"), vec![codes::WRONG_TYPE]);
+        assert_eq!(p("[policy]\nkernels = [\"sha256:ABC\"]\n"), vec![codes::INVALID_VALUE]);
+        assert_eq!(p("[policy]\nkernels = [1]\n"), vec![codes::WRONG_TYPE]);
+        assert_eq!(p("[policy]\nstage = \"S0\"\n"), vec![codes::UNKNOWN_KEY]);
+        assert_eq!(p("[policies]\n"), vec![codes::UNKNOWN_TABLE]);
+        assert_eq!(p("[specification]\npositive_examples = -1\n"), vec![codes::INVALID_VALUE]);
+        assert_eq!(p("[specification]\npositive_examples = 1.0\n"), vec![codes::WRONG_TYPE]);
+        assert_eq!(p("[specification]\nreviewers = [\"a b\"]\n"), vec![codes::INVALID_VALUE]);
+        assert_eq!(p("[specification]\nreviewers = [\"k\", \"k\"]\n"), vec![codes::INVALID_VALUE]);
+        assert_eq!(p("[capabilities]\nallow = [\"io\", \"io\"]\n"), vec![codes::INVALID_VALUE]);
+        assert_eq!(p("[capabilities]\nallow = [\"net\"]\n"), vec![codes::UNSUPPORTED]);
+        assert_eq!(p("[capabilities]\nallow = [\"network\"]\n"), vec![codes::INVALID_VALUE]);
+        assert_eq!(p("[capabilities]\ndeny = []\n"), vec![codes::UNKNOWN_KEY]);
+        assert_eq!(p("[reproducibility]\nrebuild = \"yes\"\n"), vec![codes::WRONG_TYPE]);
+        assert_eq!(p("[reproducibility\n"), vec![codes::TOML_SYNTAX]);
+        // reviewers is verifier policy only.
+        assert_eq!(
+            parse("[specification]\nreviewers = []\n", PolicyRole::Package).unwrap_err(),
+            vec![codes::REVIEWERS_IN_PACKAGE_POLICY]
+        );
+        // Values that parse.
+        let v = parse(
+            &format!("[policy]\nminimum_stage = \"S3\"\nkernels = [\"{}\"]\n[specification]\nnegative_examples = 0\nreview_attestations = 2\nreviewers = [\"ed25519:ab\"]\n[capabilities]\nallow = []\n[reproducibility]\nrebuild = false\n", testutil::d(9)),
+            PolicyRole::Verifier,
+        )
+        .unwrap();
+        assert_eq!(v.minimum_stage, Stage::S3);
+        assert_eq!(v.kernels, Some(BTreeSet::from([testutil::d(9)])));
+        assert_eq!(v.negative_examples, 0);
+        assert_eq!(v.review_attestations, 2);
+        assert_eq!(v.capabilities, Some(BTreeSet::new()));
+        assert!(!v.rebuild);
+    }
+
+    #[test]
+    fn floor_and_strict_policy_accept_a_good_certificate() {
+        let o = sample_ofuda();
+        assert_eq!(evaluate_floor(&o, &facts()), Verdict { pass: true, reasons: vec![] });
+        assert!(evaluate(&Policy::strict(), &o, &facts()).pass);
+        assert!(evaluate(&Policy::neutral(), &o, &facts()).pass);
+    }
+
+    #[test]
+    fn floor_refusals() {
+        let mut o = sample_ofuda();
+        o.obligations[0].status = Status::Assumed;
+        o.summary = crate::ofuda::Summary::of(&o.obligations);
+        assert_eq!(codes_of(&evaluate_floor(&o, &facts())), vec![codes::NOT_PROVED]);
+
+        let mut o = sample_ofuda();
+        o.assumptions.push(Assumption {
+            kind: AssumptionKind::Assume,
+            id: "main::helper#s3".into(),
+            span: "src/main.mkt:9:5".into(),
+            statement: "false".into(),
+        });
+        assert_eq!(codes_of(&evaluate_floor(&o, &facts())), vec![codes::LEDGER_NOT_EMPTY]);
+
+        let mut o = sample_ofuda();
+        o.obligations[1].axioms.insert("Lean.ofReduceBool".into());
+        assert_eq!(codes_of(&evaluate_floor(&o, &facts())), vec![codes::AXIOM_NOT_ADMITTED]);
+
+        let o = sample_ofuda();
+        let pending = evaluate_floor(&o, &Facts { rebuild: Rebuild::NotPerformed, ..facts() });
+        assert_eq!(codes_of(&pending), vec![codes::REBUILD_PENDING]);
+        assert!(pending.only_native_pending());
+        let differed = evaluate_floor(&o, &Facts { rebuild: Rebuild::Differed, ..facts() });
+        assert_eq!(codes_of(&differed), vec![codes::NOT_REPRODUCED]);
+        assert!(!differed.only_native_pending());
+        let mut o = sample_ofuda();
+        o.codegen.reproducible = false;
+        assert_eq!(codes_of(&evaluate_floor(&o, &facts())), vec![codes::NOT_REPRODUCED]);
+
+        let mut o = sample_ofuda();
+        o.capabilities.granted.clear();
+        assert_eq!(codes_of(&evaluate_floor(&o, &facts())), vec![codes::CAPABILITY_CONFINEMENT]);
+
+        let mut o = sample_ofuda();
+        o.summary.total += 1;
+        assert_eq!(codes_of(&evaluate_floor(&o, &facts())), vec![codes::SUMMARY_INCONSISTENT]);
+    }
+
+    #[test]
+    fn each_policy_requirement_refuses() {
+        let o = sample_ofuda();
+        let check = |p: Policy, f: &Facts, want: &[&str]| {
+            let v = evaluate(&p, &o, f);
+            assert_eq!(codes_of(&v), want, "{p:?}");
+            assert_eq!(v.pass, want.is_empty());
+        };
+        let f = facts();
+        check(Policy { minimum_stage: Stage::S1, ..Policy::strict() }, &f, &[codes::STAGE_TOO_LOW]);
+        check(Policy { kernels: Some(BTreeSet::from([testutil::d(77)])), ..Policy::strict() }, &f, &[codes::KERNEL_NOT_ACCEPTED]);
+        check(Policy { kernels: Some(BTreeSet::from([o.toolchain.kernel.build])), ..Policy::strict() }, &f, &[]);
+        check(Policy { review_attestations: 1, ..Policy::strict() }, &f, &[codes::ATTESTATIONS_UNAVAILABLE]);
+        check(Policy { capabilities: Some(BTreeSet::new()), ..Policy::strict() }, &f, &[codes::CAPABILITY_NOT_ALLOWED]);
+        // Both functions of the sample have one positive example.
+        check(Policy { positive_examples: 2, ..Policy::strict() }, &f, &[codes::POSITIVE_EXAMPLES, codes::POSITIVE_EXAMPLES]);
+        check(Policy { verified_codegen: true, ..Policy::neutral() }, &f, &[codes::VERIFIED_CODEGEN]);
+        check(Policy { unproven_assumptions_requested: true, ..Policy::neutral() }, &f, &[codes::UNPROVEN_ASSUMPTIONS]);
+        let outside = Facts { public_fns_outside_spec_files: BTreeSet::from(["main::helper".to_string()]), ..facts() };
+        check(Policy::strict(), &outside, &[codes::CONTRACT_NOT_SEALED]);
+        check(Policy::neutral(), &outside, &[]);
+        check(Policy::strict(), &Facts { rebuild: Rebuild::NotPerformed, ..facts() }, &[codes::REBUILD_PENDING]);
+        check(Policy::neutral(), &Facts { rebuild: Rebuild::NotPerformed, ..facts() }, &[]);
+    }
+
+    #[test]
+    fn example_minima_and_the_singleton_exemption() {
+        let f = facts();
+        // The sample has `main::get` (one positive, one negative) and the exempt `main::log`
+        // (one positive, no negative).
+        let o = sample_ofuda();
+        assert!(evaluate(&Policy::strict(), &o, &f).pass);
+        // Without the exemption, `main::log` fails the negative minimum.
+        let mut no_exempt = o.clone();
+        no_exempt.examples[1].exempt = None;
+        let v = evaluate(&Policy::strict(), &no_exempt, &f);
+        assert_eq!(codes_of(&v), vec![codes::NEGATIVE_EXAMPLES]);
+        assert_eq!(v.reasons[0].subject.as_deref(), Some("main::log"));
+        // An exempt function still owes its positive minimum.
+        let mut no_pos = o.clone();
+        no_pos.examples[1].positive.clear();
+        let v = evaluate(&Policy::strict(), &no_pos, &f);
+        assert_eq!(codes_of(&v), vec![codes::POSITIVE_EXAMPLES]);
+        assert_eq!(v.reasons[0].subject.as_deref(), Some("main::log"));
+        // An example whose goal is not proved does not count.
+        let mut open = o.clone();
+        let goal = open.examples[0].negative[0].goals[0].clone();
+        let ob = open.obligations.iter_mut().find(|x| x.id == goal).unwrap();
+        ob.status = Status::Open;
+        ob.evidence = None;
+        ob.axioms.clear();
+        let v = evaluate(&Policy::strict(), &open, &f);
+        assert_eq!(codes_of(&v), vec![codes::NEGATIVE_EXAMPLES]);
+        // A negative minimum of 0 accepts it; the exemption reason is the only value.
+        assert!(evaluate(&Policy { negative_examples: 0, ..Policy::strict() }, &no_exempt, &f).pass);
+        assert_eq!(o.examples[1].exempt, Some(Exemption::SingletonOutcome));
+    }
+
+    #[test]
+    fn shorthand_families_and_ledger() {
+        let f = facts();
+        let mut o = sample_ofuda();
+        let idx = o.obligations.iter().position(|x| x.class == crate::ObligationClass::Overflow).unwrap();
+        o.obligations[idx].status = Status::Open;
+        o.obligations[idx].evidence = None;
+        o.obligations[idx].axioms.clear();
+        o.summary = crate::ofuda::Summary::of(&o.obligations);
+        let arith = Policy::from_verification(&Verification { arithmetic_safety: true, ..Default::default() });
+        let v = evaluate(&arith, &o, &f);
+        assert_eq!(codes_of(&v), vec![codes::FAMILY_NOT_PROVED]);
+        assert_eq!(v.reasons[0].requirement, "family.arithmetic_safety");
+        let mem = Policy::from_verification(&Verification { memory_safety: true, ..Default::default() });
+        assert!(evaluate(&mem, &o, &f).pass);
+        // allow_unproven_assumptions = false: the ledger must be empty.
+        let mut o = sample_ofuda();
+        o.assumptions.push(Assumption {
+            kind: AssumptionKind::Axiom,
+            id: "main::ax".into(),
+            span: "src/main.proof.mkt:1:1".into(),
+            statement: "1 == 2".into(),
+        });
+        let strict_ledger = Policy::from_verification(&Verification { allow_unproven_assumptions: Some(false), ..Default::default() });
+        assert_eq!(codes_of(&evaluate(&strict_ledger, &o, &f)), vec![codes::LEDGER_NOT_EMPTY]);
+        // allow_unproven_assumptions = true is refused even with an empty ledger.
+        let lax = Policy::from_verification(&Verification { allow_unproven_assumptions: Some(true), ..Default::default() });
+        assert_eq!(codes_of(&evaluate(&lax, &sample_ofuda(), &f)), vec![codes::UNPROVEN_ASSUMPTIONS]);
+        assert_eq!(lax.static_refusals().len(), 1);
+        // concurrency_safety and verified_dependencies are satisfied in 0.1.
+        let c = Policy::from_verification(&Verification { concurrency_safety: true, verified_dependencies: true, ..Default::default() });
+        assert!(evaluate(&c, &sample_ofuda(), &f).pass);
+        assert!(c.static_refusals().is_empty());
+    }
+
+    #[test]
+    fn the_outline_verification_table_refuses_on_verified_codegen_alone() {
+        // The outline's manifest is refused by the 0.1 parser for its dependencies and
+        // capability names (see manifest tests). Its `[verification]` table, which is valid
+        // 0.1 syntax, refuses a certificate with every proof accepted — on
+        // `verified_codegen = true` and nothing else.
+        let outline = testutil::OUTLINE;
+        let start = outline.find("[verification]").unwrap();
+        let end = outline.find("[capabilities]").unwrap();
+        let text = format!(
+            "[package]\nname = \"ledger\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.1.0\"\n{}[capabilities]\nio = true\n",
+            &outline[start..end]
+        );
+        let m = parse_manifest(&text, FileId(0)).unwrap();
+        let pkg = Policy::package(&m, None);
+        let o = sample_ofuda();
+        assert!(evaluate_floor(&o, &facts()).pass);
+        let v = evaluate(&pkg, &o, &facts());
+        assert_eq!(codes_of(&v), vec![codes::VERIFIED_CODEGEN]);
+        assert_eq!(pkg.static_refusals().iter().map(|r| r.code).collect::<Vec<_>>(), vec![codes::VERIFIED_CODEGEN]);
+        // With `verified_codegen = false` the same package policy passes.
+        let m2 = parse_manifest(&text.replace("verified_codegen = true", "verified_codegen = false"), FileId(0)).unwrap();
+        assert!(evaluate(&Policy::package(&m2, None), &o, &facts()).pass);
+    }
+
+    #[test]
+    fn composition_rules() {
+        let a = Policy {
+            minimum_stage: Stage::S1,
+            kernels: Some(BTreeSet::from([testutil::d(1), testutil::d(2)])),
+            positive_examples: 3,
+            negative_examples: 0,
+            capabilities: Some(BTreeSet::from([Capability::Io])),
+            reviewers: Some(BTreeSet::from(["x".to_string(), "y".to_string()])),
+            families: BTreeSet::from([Family::MemorySafety]),
+            ..Policy::neutral()
+        };
+        let b = Policy {
+            minimum_stage: Stage::S0,
+            kernels: Some(BTreeSet::from([testutil::d(2), testutil::d(3)])),
+            positive_examples: 1,
+            negative_examples: 2,
+            capabilities: Some(BTreeSet::new()),
+            reviewers: None,
+            rebuild: true,
+            verified_codegen: true,
+            families: BTreeSet::from([Family::Termination]),
+            ..Policy::neutral()
+        };
+        let c = a.compose(&b);
+        assert_eq!(c.minimum_stage, Stage::S1); // minima: maximum
+        assert_eq!(c.kernels, Some(BTreeSet::from([testutil::d(2)]))); // allow-lists intersect
+        assert_eq!(c.positive_examples, 3);
+        assert_eq!(c.negative_examples, 2);
+        assert_eq!(c.capabilities, Some(BTreeSet::new()));
+        assert_eq!(c.reviewers, a.reviewers); // None is the identity
+        assert!(c.rebuild && c.verified_codegen); // mandatory Booleans: or
+        assert_eq!(c.families, BTreeSet::from([Family::MemorySafety, Family::Termination]));
+        // Commutative, idempotent, neutral identity.
+        assert_eq!(c, b.compose(&a));
+        assert_eq!(a.compose(&a), a);
+        assert_eq!(a.compose(&Policy::neutral()), a);
+        // Disjoint kernel lists accept nothing, and say so statically.
+        let none = Policy { kernels: Some(BTreeSet::from([testutil::d(1)])), ..Policy::neutral() }
+            .compose(&Policy { kernels: Some(BTreeSet::from([testutil::d(3)])), ..Policy::neutral() });
+        assert_eq!(none.kernels, Some(BTreeSet::new()));
+        assert!(none.static_refusals().iter().any(|r| r.code == codes::KERNEL_NOT_ACCEPTED));
+    }
+
+    #[test]
+    fn composition_is_conjunction_of_verdicts() {
+        let f = facts();
+        let base = sample_ofuda();
+        let mut variants = vec![base.clone()];
+        let mut v = base.clone();
+        v.examples[0].negative.clear();
+        variants.push(v);
+        let mut v = base.clone();
+        v.obligations[0].status = Status::Open;
+        v.obligations[0].evidence = None;
+        v.obligations[0].axioms.clear();
+        variants.push(v);
+        let policies = [
+            Policy::strict(),
+            Policy::neutral(),
+            Policy { minimum_stage: Stage::S2, ..Policy::neutral() },
+            Policy::from_verification(&Verification { memory_safety: true, arithmetic_safety: true, functional_correctness: true, ..Default::default() }),
+            Policy { capabilities: Some(BTreeSet::new()), negative_examples: 0, ..Policy::strict() },
+        ];
+        for o in &variants {
+            for p in &policies {
+                for q in &policies {
+                    let both = evaluate(p, o, &f).pass && evaluate(q, o, &f).pass;
+                    assert_eq!(evaluate(&p.compose(q), o, &f).pass, both);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn package_policy_and_digest() {
+        let m = parse_manifest(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.1.0\"\n[verification]\nfunctional_correctness = \"required\"\n",
+            FileId(0),
+        )
+        .unwrap();
+        let shorthand = Policy::package(&m, None);
+        assert!(shorthand.public_contracts_in_spec_files);
+        assert_eq!((shorthand.positive_examples, shorthand.negative_examples), (1, 1));
+        let file = parse("[specification]\npositive_examples = 2\n", PolicyRole::Package).unwrap();
+        let pkg = Policy::package(&m, Some(&file));
+        assert_eq!(pkg.positive_examples, 2);
+        assert_eq!(pkg.reviewers, None);
+        // The digest is over the canonical record and changes with any requirement.
+        assert_eq!(pkg.digest(), pkg.clone().digest());
+        assert_ne!(pkg.digest(), shorthand.digest());
+        assert_ne!(Policy::strict().digest(), Policy::neutral().digest());
+        let text = Policy::strict().to_canonical_json();
+        assert!(makoto_base::from_canonical(&text).is_ok());
+        assert!(text.contains("\"minimum_stage\":\"S0\""));
+    }
+}

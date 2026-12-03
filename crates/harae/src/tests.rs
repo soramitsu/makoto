@@ -1,0 +1,105 @@
+//! Harae's lints on small packages checked by the real front end.
+
+use super::*;
+use makoto_front::{check_package, Options};
+
+fn lint_files(files: &[(&str, &str)]) -> Vec<Diagnostic> {
+    let bytes: Vec<(&str, &[u8])> = files.iter().map(|(p, t)| (*p, t.as_bytes())).collect();
+    let out = check_package(&bytes, &Options { package: "t".into(), granted: None })
+        .unwrap_or_else(|d| panic!("front end rejected the fixture: {:?}", d.iter().map(|x| format!("{} {}", x.code, x.message)).collect::<Vec<_>>()));
+    let sources: Vec<Source> = out
+        .program
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Source { file: FileId(i as u32), text: files.iter().find(|(q, _)| q == p).map(|(_, t)| *t).unwrap() })
+        .collect();
+    lint(&out.program, &sources)
+}
+
+fn codes(ds: &[Diagnostic]) -> Vec<&str> {
+    ds.iter().map(|d| d.code.as_str()).collect()
+}
+
+const CLEAN_MAIN: &str = "mod m;\n\nuse m::inc;\n\nfn main()\n    uses io\n{\n    let x = inc(1);\n    print_uint(x as u64);\n}\n";
+const CLEAN_IMPL: &str = "pub fn inc(x: u8) -> u8 {\n    if x == 255 {\n        return 0;\n    }\n    x + 1\n}\n";
+const CLEAN_SPEC: &str = "pub fn inc(x: u8) -> u8\n    ensures x < 255 ==> result == x + 1;\n\nexample inc(1) == 2;\nexample inc(1) != 3;\n";
+
+#[test]
+fn a_clean_package_has_no_lints() {
+    let ds = lint_files(&[("src/main.mkt", CLEAN_MAIN), ("src/m.mkt", CLEAN_IMPL), ("src/m.spec.mkt", CLEAN_SPEC)]);
+    assert!(ds.is_empty(), "{:?}", ds.iter().map(|d| &d.message).collect::<Vec<_>>());
+}
+
+#[test]
+fn public_function_without_ensures_and_examples() {
+    let spec = "pub fn inc(x: u8) -> u8;\n";
+    let ds = lint_files(&[("src/main.mkt", CLEAN_MAIN), ("src/m.mkt", CLEAN_IMPL), ("src/m.spec.mkt", spec)]);
+    let c = codes(&ds);
+    assert!(c.contains(&PUBLIC_WITHOUT_ENSURES), "{c:?}");
+    assert_eq!(c.iter().filter(|x| **x == MISSING_EXAMPLES).count(), 2, "{c:?}");
+}
+
+#[test]
+fn a_singleton_outcome_needs_no_negative_example() {
+    let main = "mod m;\n\nuse m::say;\n\nfn main()\n    uses io\n{\n    say();\n}\n";
+    let imp = "pub fn say() {\n    println();\n}\n";
+    let spec = "pub fn say()\n    uses io\n    ensures true;\n\nexample say();\n";
+    let ds = lint_files(&[("src/main.mkt", main), ("src/m.mkt", imp), ("src/m.spec.mkt", spec)]);
+    assert!(!codes(&ds).contains(&MISSING_EXAMPLES), "{:?}", ds);
+}
+
+#[test]
+fn assume_and_axiom_are_reported_where_they_are_written() {
+    let main = "fn main() {\n    let x: u8 = 1;\n    assume x == 1;\n    assert x == 1;\n}\n\naxiom silly(n: int)\n    ensures n == n;\n";
+    let ds = lint_files(&[("src/main.mkt", main)]);
+    let a: Vec<&Diagnostic> = ds.iter().filter(|d| d.code == ASSUMPTION).collect();
+    assert_eq!(a.len(), 2, "{ds:?}");
+    assert_eq!(&main[a[0].span.lo as usize..a[0].span.hi as usize], "assume");
+    assert_eq!(&main[a[1].span.lo as usize..a[1].span.hi as usize], "axiom");
+}
+
+#[test]
+fn unused_variables_and_parameters() {
+    let main = "fn f(a: u8, _b: u8, c: u8) -> u8 {\n    let unused: u8 = 3;\n    let _quiet: u8 = 4;\n    a\n}\n\nfn g(n: u8) -> u8\n    requires n > 0\n{\n    1\n}\n\nfn reset(x: &mut u8) {\n    x = 0;\n}\n\nfn main() {\n    let _r = f(1, 2, 3);\n    let _s = g(1);\n    let mut v: u8 = 5;\n    reset(&mut v);\n}\n";
+    let ds = lint_files(&[("src/main.mkt", main)]);
+    let unused: Vec<&str> = ds.iter().filter(|d| d.code == UNUSED).map(|d| d.message.as_str()).collect();
+    assert_eq!(unused.len(), 2, "{unused:?}");
+    assert!(unused.iter().any(|m| m.contains("parameter `c`")));
+    assert!(unused.iter().any(|m| m.contains("variable `unused`")));
+    // A parameter read only by the contract is used, and so is a `&mut` parameter that is
+    // only written.
+    assert!(!unused.iter().any(|m| m.contains("`n`")));
+    assert!(!unused.iter().any(|m| m.contains("`x`")));
+}
+
+#[test]
+fn uses_wider_than_needed() {
+    let main = "fn quiet()\n    uses io\n{\n}\n\nfn main()\n    uses io\n{\n    quiet();\n    println();\n}\n";
+    let ds = lint_files(&[("src/main.mkt", main)]);
+    let wide: Vec<&str> = ds.iter().filter(|d| d.code == WIDE_USES).map(|d| d.message.as_str()).collect();
+    assert_eq!(wide.len(), 1, "{ds:?}");
+    assert!(wide[0].contains("main::quiet"));
+}
+
+#[test]
+fn contradictory_requires_only_with_a_proof() {
+    let main = "fn f(x: u8) -> u8\n    requires x > 3\n    requires !(x > 3)\n{\n    x\n}\n\nfn g(x: u8) -> u8\n    requires x > 3\n    requires x < 3\n{\n    x\n}\n\nfn h(x: u8) -> u8\n    requires false\n{\n    x\n}\n\nfn main() {\n}\n";
+    let ds = lint_files(&[("src/main.mkt", main)]);
+    let c: Vec<&str> = ds.iter().filter(|d| d.code == CONTRADICTORY_REQUIRES).map(|d| d.message.as_str()).collect();
+    // f (p and !p) and h (false) are found; g's contradiction needs arithmetic, which this
+    // lint does not attempt, so nothing is claimed.
+    assert_eq!(c.len(), 2, "{c:?}");
+    assert!(c.iter().any(|m| m.contains("main::f")));
+    assert!(c.iter().any(|m| m.contains("main::h")));
+    assert!(!c.iter().any(|m| m.contains("main::g")));
+}
+
+#[test]
+fn output_is_sorted_and_deterministic() {
+    let main = "fn f(a: u8) -> u8 {\n    assume true;\n    1\n}\n\nfn main() {\n    let _x = f(1);\n}\n";
+    let a = lint_files(&[("src/main.mkt", main)]);
+    let b = lint_files(&[("src/main.mkt", main)]);
+    assert_eq!(a, b);
+    assert!(a.windows(2).all(|w| (w[0].span.file, w[0].span.lo) <= (w[1].span.file, w[1].span.lo)));
+}

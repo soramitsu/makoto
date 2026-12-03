@@ -1,0 +1,282 @@
+//! `MakotoPkg/Defs.lean` (appendix A1 §1, §3, §7).
+
+use crate::names::{self, shape, R, U_DEFS_ORDER, U_PRINT};
+use crate::render::*;
+use crate::term::*;
+use makoto_base::{Diagnostic, Span};
+use makoto_core::*;
+use std::collections::BTreeSet;
+
+pub(crate) const DEFS_PROLOGUE: &str = "import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n";
+pub(crate) const DEFS_FOOTER: &str = "end\nend MakotoPkg\n";
+pub(crate) const GOALS_PROLOGUE: &str = "import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n";
+pub(crate) const GOALS_FOOTER: &str = "end MakotoPkg.Goals\n";
+
+/// Assemble a module: prologue, blocks (each ending in one LF), footer, with exactly one
+/// empty line between consecutive parts (A1 §1).
+pub(crate) fn module(prologue: &str, blocks: &[String], footer: &str) -> String {
+    let mut out = String::from(prologue);
+    for b in blocks {
+        out.push('\n');
+        out.push_str(b);
+    }
+    out.push('\n');
+    out.push_str(footer);
+    out
+}
+
+fn print_err(span: Span, e: PrintError) -> Diagnostic {
+    Diagnostic::error(U_PRINT, span, format!("a generated term could not be printed: {}", e.0))
+}
+
+/// Named types a type refers to (structs and enums, through aggregates and refinements).
+fn type_deps(p: &Program, t: &Ty, out: &mut BTreeSet<usize>, span: Span) -> R<()> {
+    match t {
+        Ty::Struct(id) | Ty::Enum(id) => {
+            out.insert(id.index());
+        }
+        Ty::Refined(id) => type_deps(p, &refine_def(p, *id, span)?.base, out, span)?,
+        Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) => type_deps(p, e, out, span)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Spec functions a specification expression calls.
+fn spec_calls(e: &Spec, out: &mut BTreeSet<usize>) {
+    makoto_validate::build::visit_spec(e, &mut |n| {
+        if let SpecKind::Call(f, _) = &n.kind {
+            out.insert(f.index());
+        }
+        // Binder types can carry refinements whose predicates call spec functions; those are
+        // reached through `ty_spec_calls` by the caller for parameters only. Quantifier
+        // binders' `wf` is inline in the body, so trace it here as well.
+    });
+}
+
+/// Spec functions reachable from the refinement predicates of a type.
+fn ty_spec_calls(p: &Program, t: &Ty, out: &mut BTreeSet<usize>, seen: &mut BTreeSet<usize>) {
+    match t {
+        Ty::Refined(id) => {
+            if seen.insert(id.index()) {
+                if let Some(TypeDef::Refine(r)) = p.types.get(id.index()) {
+                    spec_calls(&r.pred, out);
+                    ty_spec_calls(p, &r.base, out, seen);
+                }
+            }
+        }
+        Ty::Struct(id) => {
+            if seen.insert(id.index()) {
+                if let Some(TypeDef::Struct(s)) = p.types.get(id.index()) {
+                    for f in &s.fields {
+                        ty_spec_calls(p, &f.ty, out, seen);
+                    }
+                }
+            }
+        }
+        Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) => ty_spec_calls(p, e, out, seen),
+        _ => {}
+    }
+}
+
+/// Quantifier, `let` and pattern binder types inside an expression.
+fn binder_types(e: &Spec, out: &mut Vec<Ty>) {
+    makoto_validate::build::visit_spec(e, &mut |n| match &n.kind {
+        SpecKind::Forall(bs, _) | SpecKind::Exists(bs, _) => out.extend(bs.iter().map(|b| b.ty.clone())),
+        SpecKind::Let(b, _, _) => out.push(b.ty.clone()),
+        SpecKind::Match(_, arms) => {
+            for a in arms {
+                if let SpecPattern::Some(Some(b)) = &a.pattern {
+                    out.push(b.ty.clone());
+                }
+            }
+        }
+        _ => {}
+    });
+}
+
+/// The dependency-ready order with the smallest table index first (A1 §1).
+fn ready_order(n: usize, deps: &[BTreeSet<usize>], what: &str) -> R<Vec<usize>> {
+    let mut done = vec![false; n];
+    let mut order = Vec::new();
+    while order.len() < n {
+        let next = (0..n).find(|&i| !done[i] && deps[i].iter().all(|d| *d == i || done[*d]));
+        match next {
+            Some(i) => {
+                done[i] = true;
+                order.push(i);
+            }
+            None => {
+                return Err(Diagnostic::error(U_DEFS_ORDER, Span::DUMMY, format!("the {what} have no dependency-ready order (a cycle)")))
+            }
+        }
+    }
+    Ok(order)
+}
+
+/// The text of `MakotoPkg/Defs.lean`.
+pub(crate) fn defs_text(p: &Program) -> R<String> {
+    let mut blocks = Vec::new();
+    // Phase 1: struct and enum carriers.
+    let nt = p.types.len();
+    let mut tdeps = vec![BTreeSet::new(); nt];
+    for (i, t) in p.types.iter().enumerate() {
+        if let TypeDef::Struct(s) = t {
+            for f in &s.fields {
+                type_deps(p, &f.ty, &mut tdeps[i], s.span)?;
+            }
+        }
+    }
+    for i in ready_order(nt, &tdeps, "struct and enum types")? {
+        match &p.types[i] {
+            TypeDef::Struct(s) => blocks.push(struct_block(p, TypeId(i as u32), s)?),
+            TypeDef::Enum(e) => blocks.push(enum_block(e)?),
+            TypeDef::Refine(_) => {}
+        }
+    }
+    // Phase 2: spec functions.
+    let ns = p.spec_fns.len();
+    let mut sdeps = vec![BTreeSet::new(); ns];
+    for (i, sf) in p.spec_fns.iter().enumerate() {
+        let d = &mut sdeps[i];
+        for c in &sf.requires {
+            spec_calls(&c.prop, d);
+        }
+        for m in &sf.decreases {
+            spec_calls(m, d);
+        }
+        spec_calls(&sf.body, d);
+        let mut seen = BTreeSet::new();
+        for prm in &sf.params {
+            if let Some(l) = sf.locals.get(prm.index()) {
+                ty_spec_calls(p, &l.ty, d, &mut seen);
+            }
+        }
+        ty_spec_calls(p, &sf.ret, d, &mut seen);
+        let mut tys = Vec::new();
+        binder_types(&sf.body, &mut tys);
+        for t in &tys {
+            ty_spec_calls(p, t, d, &mut seen);
+        }
+        d.retain(|x| *x < ns);
+    }
+    for i in ready_order(ns, &sdeps, "spec functions")? {
+        blocks.push(spec_fn_block(p, &p.spec_fns[i])?);
+    }
+    Ok(module(DEFS_PROLOGUE, &blocks, DEFS_FOOTER))
+}
+
+fn struct_block(p: &Program, id: TypeId, s: &StructDef) -> R<String> {
+    let m = names::ident(&s.name.module, "module", s.span)?;
+    let n = names::ident(&s.name.name, "type", s.span)?;
+    let mut pr = Printer::new();
+    pr.push_str(&format!("structure m_{m}.T_{n} where\n"));
+    for f in &s.fields {
+        pr.push_str(&format!("  f_{} : ", names::ident(&f.name, "field", s.span)?));
+        pr.carrier(&carrier(p, &f.ty, s.span)?);
+        pr.push_str("\n");
+    }
+    pr.push_str("deriving DecidableEq\n");
+    pr.push_str(&format!("instance : Inhabited MakotoPkg.m_{m}.T_{n} :=\n  ⟨"));
+    pr.term(&default_term(p, &Ty::Struct(id), s.span)?).map_err(|e| print_err(s.span, e))?;
+    pr.push_str("⟩\n");
+    Ok(pr.finish())
+}
+
+fn enum_block(e: &EnumDef) -> R<String> {
+    let m = names::ident(&e.name.module, "module", e.span)?;
+    let n = names::ident(&e.name.name, "type", e.span)?;
+    let mut out = format!("inductive m_{m}.T_{n} where\n ");
+    let mut first = None;
+    for v in &e.variants {
+        let v = names::ident(v, "variant", e.span)?;
+        first.get_or_insert(v);
+        out.push_str(&format!(" | v_{v}"));
+    }
+    let first = first.ok_or_else(|| shape(e.span, "an enum without variants"))?;
+    out.push_str("\nderiving DecidableEq\n");
+    out.push_str(&format!("instance : Inhabited MakotoPkg.m_{m}.T_{n} := ⟨MakotoPkg.m_{m}.T_{n}.v_{first}⟩\n"));
+    Ok(out)
+}
+
+/// A spec function definition (A1 §7).
+fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
+    let span = sf.span;
+    let m = names::ident(&sf.name.module, "module", span)?;
+    let n = names::ident(&sf.name.name, "spec function", span)?;
+    let mut env = Env::default();
+    env.cur = vec![None; sf.locals.len()];
+    let mut params = Vec::new();
+    for prm in &sf.params {
+        let d = sf.locals.get(prm.index()).ok_or_else(|| shape(span, "spec function parameter out of range"))?;
+        let bv = Bv::new(names::version(&d.origin, 0, span)?);
+        env.cur[prm.index()] = Some(bv.var());
+        params.push((bv, carrier(p, &d.ty, span)?, d.ty.clone()));
+    }
+    env.old = env.cur.clone();
+    let boolean = is_bool(p, &sf.ret);
+    let ret_c = if boolean { Carrier::Prop } else { carrier(p, &sf.ret, span)? };
+    let body = if sf.recursive {
+        let b = if boolean { Rn::recursive(p, &env).prop(&sf.body)? } else { Rn::recursive(p, &env).data(&sf.body)? };
+        // The domain guard: the parameters' nontrivial `wf`, then the `requires` clauses.
+        let mut parts = Vec::new();
+        for (bv, _, ty) in &params {
+            parts.push(wf(p, ty, &bv.var(), 0, span)?);
+        }
+        let mut d = conj(parts);
+        if !sf.requires.is_empty() {
+            let mut all = if d.is_true() { Vec::new() } else { vec![d] };
+            for c in &sf.requires {
+                all.push(Rn::new(p, &env, false).prop(&c.prop)?);
+            }
+            d = conj_keep(all);
+        }
+        let default = if boolean { Term::False } else { default_term(p, &sf.ret, span)? };
+        let g0 = Bv::new("g0");
+        if d.structurally_decidable() {
+            Term::Dite(g0, Box::new(d), Box::new(b), Box::new(default))
+        } else {
+            Term::CDite(ret_c.clone(), g0, Box::new(d), Box::new(b), Box::new(default))
+        }
+    } else if boolean {
+        Rn::new(p, &env, false).prop(&sf.body)?
+    } else {
+        Rn::new(p, &env, false).data(&sf.body)?
+    };
+    let mut pr = Printer::new();
+    pr.push_str(&format!("def m_{m}.sf_{n}"));
+    for (bv, c, _) in &params {
+        let name = pr.open(bv);
+        pr.push_str(&format!(" ({name} : "));
+        pr.carrier(c);
+        pr.push_str(")");
+    }
+    pr.push_str(" : ");
+    pr.carrier(&ret_c);
+    pr.push_str(" :=\n  ");
+    pr.term(&body).map_err(|e| print_err(span, e))?;
+    pr.push_str("\n");
+    if sf.recursive {
+        let mut comps = Vec::new();
+        for m in &sf.decreases {
+            let t = Rn::new(p, &env, false).data(m)?;
+            comps.push(Term::Proj(Box::new(infix(Op::Add, t, int(1))), "toNat".into()));
+        }
+        pr.push_str("termination_by ");
+        if comps.len() > 1 {
+            pr.push_str("(");
+        }
+        for (k, c) in comps.iter().enumerate() {
+            if k > 0 {
+                pr.push_str(", ");
+            }
+            pr.term(c).map_err(|e| print_err(span, e))?;
+        }
+        if comps.len() > 1 {
+            pr.push_str(")");
+        }
+        pr.push_str("\ndecreasing_by makoto_decreasing\n");
+    }
+    pr.close(params.len());
+    Ok(pr.finish())
+}

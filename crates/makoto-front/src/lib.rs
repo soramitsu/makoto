@@ -1,0 +1,518 @@
+//! Makotoc front end: from a package's source files to a validated Makoto Core program
+//! (`kotowari/01-language.md`, `kotowari/02-specification.md`, `kotowari/03-core.md`).
+//!
+//! The entry point is [`check_package`]. It
+//!
+//! 1. **loads** the package: the root module `src/main.mkt`, the modules its `mod` items
+//!    declare, and each module's optional `.spec.mkt` / `.proof.mkt` companions, enforcing the
+//!    module rules of ch. 01 §7 and the file-role rules of ch. 02 §10.1 ([`load`]);
+//! 2. **resolves** names, imports and visibility (field visibility included), the
+//!    sealed-interface reference rule and the acyclic module graph;
+//! 3. **evaluates constants** at compile time with every domain and refinement check
+//!    (constants raise no proof obligation);
+//! 4. **type- and mode-checks** executable, specification, ghost and proof code, and lowers it
+//!    to Core in strict evaluation order;
+//! 5. runs **Shimenawa**: initialization and moves, call-scoped loans, writability, effects,
+//!    totality and unreachable code;
+//! 6. **validates** the result with `makoto_validate::validate` (a failure there is an internal
+//!    compiler error, reported as such) and computes the facts the driver needs besides Core.
+//!
+//! The front end is in the trusted computing base: everything it does not fully handle is
+//! rejected. The output is deterministic: the same files give byte-identical Core.
+//!
+//! Diagnostic codes `E0300`–`E0899` are documented in [`codes`].
+
+mod body;
+pub mod codes;
+mod consts;
+mod env;
+mod exec;
+mod items;
+mod load;
+mod patterns;
+mod proof;
+mod shimenawa;
+mod spec;
+mod types;
+
+pub use load::source_map;
+
+use env::{Def, Env};
+use makoto_base::{Diagnostic, Diagnostics, SourceMap, Span};
+use makoto_core::*;
+use makoto_syntax::ast::{ClauseKind, FileRole};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Options of [`check_package`].
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// The package name from the manifest (`Program.package`).
+    pub package: String,
+    /// The capabilities granted by the manifest's `[capabilities]` table (missing entries mean
+    /// denied). When present, every package-defined function's declared effects are checked
+    /// against it (Komainu, ch. 01 §5.2) and a violation is an error. `None` skips the check;
+    /// [`check_capabilities`] runs it separately.
+    pub granted: Option<BTreeSet<Effect>>,
+}
+
+/// The interface facts of one module (ch. 02 §10.1 rule 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleInterface {
+    /// The module name (`main` for the root).
+    pub module: String,
+    /// The package-relative path of its spec file, if it has one.
+    pub spec_file: Option<String>,
+    /// The other modules whose spec items its spec file uses (through `use` or a qualified
+    /// path), in module order. Their interface digests feed this module's.
+    pub uses: Vec<String>,
+}
+
+/// The effects of one package-defined function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnEffects {
+    pub func: FnId,
+    pub name: QName,
+    /// The `uses` clause (sorted).
+    pub declared: Vec<Effect>,
+    /// The effects its calls charge: intrinsic effects and callees' declared effects (sorted;
+    /// always a subset of `declared`).
+    pub charged: Vec<Effect>,
+}
+
+/// Effect facts for Komainu and the Ofuda (ch. 01 §5.2, ch. 05 §6.2 `capabilities`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectFacts {
+    /// Every package-defined function, in `Program.fns` order.
+    pub per_fn: Vec<FnEffects>,
+    /// The union of the declared effects of every package-defined function (private
+    /// functions and tests included): the effects that occur statically.
+    pub used: Vec<Effect>,
+    /// The union of the declared effects of the functions reachable from the entry point.
+    pub reachable: Vec<Effect>,
+}
+
+/// One `example` item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExampleFact {
+    /// `module::@example<k>`.
+    pub example: QName,
+    pub callee: FnId,
+    pub callee_name: QName,
+    /// `true` for `==` (admitted outcome), `false` for `!=` (forbidden outcome).
+    pub positive: bool,
+}
+
+/// The result of a successful check.
+#[derive(Clone, Debug)]
+pub struct FrontOutput {
+    /// The lowered program; `makoto_validate::validate` accepts it.
+    pub program: Program,
+    /// The package's source files, numbered as `Program.files` (byte order of the paths).
+    pub source_map: SourceMap,
+    /// Per module, in module order.
+    pub interfaces: Vec<ModuleInterface>,
+    /// Public executable functions whose contract is not declared in a spec file (policy
+    /// `public_contracts_in_spec_files`), in `Program.fns` order.
+    pub public_without_contract: Vec<QName>,
+    pub effects: EffectFacts,
+    /// In `Program.examples` order.
+    pub examples: Vec<ExampleFact>,
+}
+
+/// Check a package and lower it to Core.
+///
+/// `files` are the package's files as `(package-relative path with '/' separators, bytes)`;
+/// only paths ending in `.mkt` are sources, everything else is ignored. The source map of the
+/// diagnostics is [`source_map`]`(files)`, which numbers files exactly as this function does.
+/// On failure the diagnostics are sorted by file, position and code.
+pub fn check_package(files: &[(&str, &[u8])], options: &Options) -> Result<FrontOutput, Diagnostics> {
+    check_linked_package(files, options, &[])
+}
+
+/// Check a package with additional module declarations supplied by local library manifests.
+/// An explicit declaration in the root retains its original position.
+pub fn check_linked_package(files: &[(&str, &[u8])], options: &Options, linked: &[String]) -> Result<FrontOutput, Diagnostics> {
+    let mut diags = Diagnostics::new();
+    let loaded = match load::load(files, linked, &mut diags) {
+        Some(l) if !diags.has_errors() => l,
+        _ => return Err(sorted(diags)),
+    };
+    let mut env = Env::new(&loaded);
+    let parts = elaborate(&mut env);
+    diags.extend(std::mem::take(&mut env.diags));
+    let Some(parts) = parts.filter(|_| !diags.has_errors()) else { return Err(failure(diags)) };
+    let output = assemble(&mut env, &loaded, parts, options);
+    match output {
+        Ok(out) => Ok(out),
+        Err(d) => {
+            diags.extend(d);
+            diags.extend(std::mem::take(&mut env.diags));
+            Err(failure(diags))
+        }
+    }
+}
+
+/// The diagnostics of a rejected package, sorted. A rejection always carries an error: if an
+/// item failed without one (a front-end defect), an internal error says so.
+fn failure(mut diags: Diagnostics) -> Diagnostics {
+    if !diags.has_errors() {
+        diags.push(Diagnostic::error(
+            codes::INTERNAL,
+            Span::DUMMY,
+            "internal compiler error: an item could not be checked, but no error was reported for it",
+        ));
+    }
+    sorted(diags)
+}
+
+/// Komainu: every package-defined function's declared effects must lie within the granted
+/// capabilities (ch. 01 §5.2). Returns one error per function that exceeds the grant.
+pub fn check_capabilities(output: &FrontOutput, granted: &BTreeSet<Effect>) -> Diagnostics {
+    let mut d = Diagnostics::new();
+    for f in &output.effects.per_fn {
+        for e in &f.declared {
+            if !granted.contains(e) {
+                let span = output.program.func(f.func).span;
+                d.push(Diagnostic::error(
+                    codes::CAPABILITY_DENIED,
+                    span,
+                    format!("`{}` uses `{}`, which the package's `[capabilities]` do not grant", f.name, e.name()),
+                ));
+            }
+        }
+    }
+    d
+}
+
+fn sorted(d: Diagnostics) -> Diagnostics {
+    let mut v = d.into_vec();
+    v.sort_by(|a, b| (a.span.file, a.span.lo, &a.code).cmp(&(b.span.file, b.span.lo, &b.code)));
+    let mut out = Diagnostics::new();
+    for x in v {
+        out.push(x);
+    }
+    out
+}
+
+struct Parts {
+    spec_fns: Vec<SpecFn>,
+    lemmas: Vec<Lemma>,
+    fns: Vec<Func>,
+    charged: Vec<BTreeSet<Effect>>,
+    examples: Vec<Example>,
+    entry: FnId,
+}
+
+/// Resolve, check and lower every item. `None` if anything failed (the diagnostics are in
+/// `env.diags`).
+fn elaborate(env: &mut Env) -> Option<Parts> {
+    // Definitions: types, refinement predicates, constants, signatures.
+    for t in 0..env.types.len() {
+        let _ = env.force_type(t, Span::DUMMY);
+    }
+    env.check_struct_recursion();
+    env.check_derive_copy();
+    for t in 0..env.types.len() {
+        if matches!(env.types[t].kind, env::TypeSrc::Alias(a) if a.refinement.is_some()) {
+            let _ = env.force_pred(t);
+        }
+    }
+    for c in 0..env.consts.len() {
+        let _ = env.force_const(c, Span::DUMMY);
+    }
+    for f in 0..env.fns.len() {
+        let _ = env.force_fn_sig(f);
+    }
+    for f in 0..env.spec_fns.len() {
+        let _ = env.force_spec_sig(f);
+    }
+    for l in 0..env.lemmas.len() {
+        let _ = env.force_lemma_sig(l);
+    }
+
+    // Bodies.
+    let mut ok = true;
+    let mut spec_fns = Vec::new();
+    for i in 0..env.spec_fns.len() {
+        match items::lower_spec_fn(env, i) {
+            Ok(f) => spec_fns.push(f),
+            Err(()) => ok = false,
+        }
+    }
+    let mut lemmas = Vec::new();
+    for i in 0..env.lemmas.len() {
+        match items::lower_lemma(env, i) {
+            Ok(l) => lemmas.push(l),
+            Err(()) => ok = false,
+        }
+    }
+    let mut fns = Vec::new();
+    let mut charged = Vec::new();
+    for i in 0..env.fns.len() {
+        match items::lower_fn(env, i) {
+            Ok((f, facts)) => {
+                let d = shimenawa::check_init(&f);
+                if !d.is_empty() {
+                    ok = false;
+                    env.diags.extend(d);
+                }
+                fns.push(f);
+                charged.push(facts.charged);
+            }
+            Err(()) => ok = false,
+        }
+    }
+    let mut examples = Vec::new();
+    for i in 0..env.examples.len() {
+        match items::lower_example(env, i) {
+            Ok(e) => examples.push(e),
+            Err(()) => ok = false,
+        }
+    }
+    let entry = check_main_and_tests(env);
+    if !ok || env.diags.has_errors() {
+        return None;
+    }
+    check_call_graphs(env, &fns, &spec_fns, &lemmas);
+    check_module_graph(env);
+    if env.diags.has_errors() {
+        return None;
+    }
+    Some(Parts { spec_fns, lemmas, fns, charged, examples, entry: entry? })
+}
+
+/// `main` in the root module (ch. 01 §6.5) and the shape of `#[test]` functions (ch. 01 §7).
+fn check_main_and_tests(env: &mut Env) -> Option<FnId> {
+    for i in 0..env.fns.len() {
+        let Ok(sig) = env.force_fn_sig(i) else { continue };
+        if !sig.test {
+            continue;
+        }
+        let (src, f) = env.fns[i].head();
+        let has_requires = f.clauses.iter().any(|c| matches!(c.kind, ClauseKind::Requires(_)));
+        if !sig.params.is_empty() || sig.ret != Ty::Unit || has_requires {
+            env.err(
+                codes::BAD_TEST,
+                src.item.span,
+                "a `#[test]` function takes no parameters, returns `()` and has no `requires`",
+            );
+        }
+    }
+    let main = match env.ns[0].get("main") {
+        Some(e) if !e.imported => e.def,
+        _ => {
+            let span = env.loaded.modules[0].files[1].map(|f| Span::new(f, 0, 0)).unwrap_or(Span::DUMMY);
+            env.err(codes::BAD_MAIN, span, "the root module must define `fn main()` (0.1 builds binary packages)");
+            return None;
+        }
+    };
+    let Def::Fn(idx) = main else {
+        let span = env.ns[0]["main"].span;
+        env.err(codes::BAD_MAIN, span, "`main` in the root module must be a function");
+        return None;
+    };
+    let sig = env.force_fn_sig(idx).ok()?;
+    let (src, f) = env.fns[idx].head();
+    let has_requires = f.clauses.iter().any(|c| matches!(c.kind, ClauseKind::Requires(_)));
+    let ret_ok = sig.ret == Ty::Unit || sig.ret == Ty::Int(IntTy::U8);
+    if !sig.params.is_empty() || has_requires || !ret_ok || sig.test {
+        env.err(
+            codes::BAD_MAIN,
+            src.item.span,
+            "`main` takes no parameters, has no `requires`, returns `()` or `u8`, and is not a test (ch. 01 §6.5)",
+        );
+        return None;
+    }
+    Some(Env::fn_id(idx))
+}
+
+fn check_call_graphs(env: &mut Env, fns: &[Func], spec_fns: &[SpecFn], lemmas: &[Lemma]) {
+    let first = env::FIRST_USER_FN as usize;
+    // Functions.
+    let edges: Vec<BTreeSet<usize>> = fns
+        .iter()
+        .map(|f| shimenawa::fn_callees(f).into_iter().filter(|g| (first..first + fns.len()).contains(g)).map(|g| g - first).collect())
+        .collect();
+    for (i, f) in fns.iter().enumerate() {
+        let recursive = edges[i].contains(&i);
+        if recursive && f.decreases.is_empty() {
+            env.err(codes::RECURSION_WITHOUT_DECREASES, f.span, format!("`{}` calls itself and needs a `decreases` measure", f.name));
+        }
+        if !recursive && !f.decreases.is_empty() {
+            env.err(codes::DECREASES_WITHOUT_RECURSION, f.span, format!("`decreases` on `{}`, which does not call itself", f.name));
+        }
+    }
+    let names: Vec<(String, Span)> = fns.iter().map(|f| (f.name.to_string(), f.span)).collect();
+    report_cycles(env, &edges, &names, "function");
+    // Lemmas.
+    let edges: Vec<BTreeSet<usize>> = lemmas.iter().map(|l| l.body.as_deref().map(shimenawa::lemma_callees).unwrap_or_default()).collect();
+    let names: Vec<(String, Span)> = lemmas.iter().map(|l| (l.name.to_string(), l.span)).collect();
+    report_cycles(env, &edges, &names, "lemma");
+    // Spec functions, through their requires, measures and bodies.
+    let edges: Vec<BTreeSet<usize>> = spec_fns
+        .iter()
+        .map(|f| {
+            let mut out = BTreeSet::new();
+            for c in &f.requires {
+                shimenawa::spec_callees(&c.prop, &mut out);
+            }
+            for m in &f.decreases {
+                shimenawa::spec_callees(m, &mut out);
+            }
+            shimenawa::spec_callees(&f.body, &mut out);
+            out
+        })
+        .collect();
+    let names: Vec<(String, Span)> = spec_fns.iter().map(|f| (f.name.to_string(), f.span)).collect();
+    report_cycles(env, &edges, &names, "spec function");
+}
+
+fn report_cycles(env: &mut Env, edges: &[BTreeSet<usize>], names: &[(String, Span)], kind: &str) {
+    for comp in shimenawa::cycles(edges) {
+        let list: Vec<&str> = comp.iter().map(|i| names[*i].0.as_str()).collect();
+        env.err(
+            codes::UNSUPPORTED_MUTUAL_RECURSION,
+            names[comp[0]].1,
+            format!("not supported in 0.1: mutual recursion ({kind} call cycle through {})", list.join(", ")),
+        );
+    }
+}
+
+fn check_module_graph(env: &mut Env) {
+    let n = env.loaded.modules.len();
+    let mut edges = vec![BTreeSet::new(); n];
+    for (a, b) in env.mod_edges.keys() {
+        edges[*a].insert(*b);
+    }
+    for comp in shimenawa::cycles(&edges) {
+        let list: Vec<String> = comp.iter().map(|m| env.module_name(*m).to_string()).collect();
+        let span = comp
+            .iter()
+            .find_map(|a| comp.iter().find_map(|b| env.mod_edges.get(&(*a, *b)).copied()))
+            .unwrap_or(Span::DUMMY);
+        env.err(codes::MODULE_CYCLE, span, format!("the module dependency graph has a cycle through {}", list.join(", ")));
+    }
+}
+
+fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Options) -> Result<FrontOutput, Diagnostics> {
+    // Types.
+    let mut types = Vec::new();
+    for k in 0..env.core_types.len() {
+        let idx = env.core_types[k];
+        let rec_src = env.types[idx].src;
+        let name = QName::new(env.module_name(rec_src.module), env.types[idx].name.clone());
+        let span = rec_src.item.span;
+        let id = TypeId(k as u32);
+        let def = match env.types[idx].kind {
+            env::TypeSrc::Struct(_) => {
+                let fields = env.struct_fields(id).into_iter().map(|f| FieldDef { name: f.name, ty: f.ty }).collect();
+                TypeDef::Struct(StructDef { name, fields, copy: env.struct_is_copy(id), span })
+            }
+            env::TypeSrc::Enum(_) => TypeDef::Enum(EnumDef { name, variants: env.enum_variants(id), span }),
+            env::TypeSrc::Alias(_) => {
+                let base = env.refine_base(id).unwrap_or(Ty::Bool);
+                let pred = env.force_pred(idx).unwrap_or_else(|()| Spec::new(SpecKind::Bool(true), Ty::Bool, span));
+                TypeDef::Refine(RefineDef { name, base, pred, span })
+            }
+        };
+        types.push(def);
+    }
+    // Constants: the evaluated value as a literal tree.
+    let mut consts = Vec::new();
+    for i in 0..env.consts.len() {
+        let (ty, v) = env.force_const(i, Span::DUMMY).map_err(|()| Diagnostics::new())?;
+        let src = env.consts[i].src;
+        let vspan = env.consts[i].c.value.span;
+        let value = env.literal_tree(&v, &ty, vspan);
+        consts.push(ConstDef {
+            name: QName::new(env.module_name(src.module), env.consts[i].name.clone()),
+            ty,
+            value,
+            public: src.item.vis.is_pub(),
+            span: src.item.span,
+        });
+    }
+    let mut fns: Vec<Func> = makoto_validate::build::INTRINSICS.iter().map(|i| makoto_validate::build::intrinsic_func(*i)).collect();
+    fns.extend(parts.fns);
+    if env.reads_input {
+        fns.push(makoto_validate::build::intrinsic_func(makoto_core::Intrinsic::ReadByte));
+    }
+    let program = Program {
+        package: options.package.clone(),
+        files: loaded.paths.clone(),
+        types,
+        consts,
+        spec_fns: parts.spec_fns,
+        lemmas: parts.lemmas,
+        fns,
+        examples: parts.examples,
+        entry: Some(parts.entry),
+    };
+    if let Err(ds) = makoto_validate::validate(&program) {
+        let mut out = Diagnostics::new();
+        for d in ds {
+            out.push(Diagnostic::error(
+                codes::INTERNAL,
+                d.span,
+                format!("internal compiler error: the front end produced ill-formed Core ({}): {}", d.code, d.message),
+            ));
+        }
+        return Err(out);
+    }
+
+    // Facts for the driver.
+    let first = env::FIRST_USER_FN as usize;
+    let mut per_fn = Vec::new();
+    let mut used = BTreeSet::new();
+    for (k, f) in program.fns.iter().enumerate().skip(first).take(parts.charged.len()) {
+        used.extend(f.effects.iter().copied());
+        per_fn.push(FnEffects {
+            func: FnId(k as u32),
+            name: f.name.clone(),
+            declared: f.effects.clone(),
+            charged: parts.charged[k - first].iter().copied().collect(),
+        });
+    }
+    let mut reachable = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![parts.entry.index()];
+    while let Some(i) = stack.pop() {
+        if !seen.insert(i) {
+            continue;
+        }
+        let f = &program.fns[i];
+        reachable.extend(f.effects.iter().copied());
+        stack.extend(shimenawa::fn_callees(f));
+    }
+    let effects = EffectFacts { per_fn, used: used.into_iter().collect(), reachable: reachable.into_iter().collect() };
+    let interfaces = loaded
+        .modules
+        .iter()
+        .enumerate()
+        .map(|(m, ms)| ModuleInterface {
+            module: ms.name.clone(),
+            spec_file: ms.files[load::role_slot(FileRole::Spec)].map(|f| loaded.paths[f.0 as usize].clone()),
+            uses: env.spec_deps[m].iter().map(|d| env.module_name(*d).to_string()).collect(),
+        })
+        .collect();
+    let public_without_contract = env
+        .fns
+        .iter()
+        .filter(|f| f.decl.is_none() && f.imp.is_some_and(|(s, _)| s.item.vis.is_pub()))
+        .map(|f| QName::new(env.module_name(f.module), f.name.clone()))
+        .collect();
+    let examples = program
+        .examples
+        .iter()
+        .map(|e| ExampleFact { example: e.name.clone(), callee: e.callee, callee_name: program.func(e.callee).name.clone(), positive: e.positive })
+        .collect();
+    let out = FrontOutput { program, source_map: loaded.source_map.clone(), interfaces, public_without_contract, effects, examples };
+    if let Some(granted) = &options.granted {
+        let d = check_capabilities(&out, granted);
+        if !d.is_empty() {
+            return Err(d);
+        }
+    }
+    let _: BTreeMap<(), ()> = BTreeMap::new();
+    Ok(out)
+}

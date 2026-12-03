@@ -1,0 +1,111 @@
+mod hex;
+mod base64;
+mod adler2;
+
+use hex::LetterCase;
+use base64::Profile;
+
+fn emit(data: &[u8], used: usize)
+    requires used <= data.len()
+    uses io
+{
+    let mut i: usize = 0;
+    while i < used
+        invariant i <= used
+        decreases used - i
+    {
+        print_uint(data[i] as u64);
+        print_str(" ");
+        i += 1;
+    }
+    println();
+}
+
+// Bits record acceptance for both alphabets, including the final sextet's
+// unused bits. The Rust reference supplies the independent expected mask.
+fn acceptance(byte: u8) -> u8 {
+    let pair = [byte; 2];
+    let std_head = [byte, 65u8, 61, 61];
+    let url_head = [byte, 65u8];
+    let std_tail = [65u8, byte, 61, 61];
+    let url_tail = [65u8, byte];
+    let mut dst = [0u8; 1];
+    let h = hex::decode(&pair, &mut dst);
+    let a = base64::decode(&std_head, &mut dst, Profile::Standard);
+    let b = base64::decode(&url_head, &mut dst, Profile::UrlSafeNoPad);
+    let c = base64::decode(&std_tail, &mut dst, Profile::Standard);
+    let d = base64::decode(&url_tail, &mut dst, Profile::UrlSafeNoPad);
+    let mut mask: u8 = 0;
+    if h == None {
+        mask |= 1;
+    }
+    if a == Some(1usize) {
+        mask |= 2;
+    }
+    if b == Some(1usize) {
+        mask |= 4;
+    }
+    if c == Some(1usize) {
+        mask |= 8;
+    }
+    if d == Some(1usize) {
+        mask |= 16;
+    }
+    mask
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut input = [0u8; 256];
+    let mut masks = [0u8; 256];
+    let mut i: usize = 0;
+    while i < input.len()
+        invariant i <= input.len()
+        decreases input.len() - i
+    {
+        input[i] = i as u8;
+        masks[i] = acceptance(input[i]);
+        i += 1;
+    }
+    let mut h = [0u8; 512];
+    let mut decoded = [0u8; 256];
+    let lower = hex::encode(&input, &mut h, LetterCase::Lower);
+    let recovered = hex::decode(&h, &mut decoded);
+    if !lower || recovered != None || decoded != input {
+        return 1;
+    }
+    emit(&h, h.len());
+    let upper = hex::encode(&input, &mut h, LetterCase::Upper);
+    if !upper {
+        return 2;
+    }
+    emit(&h, h.len());
+    let mut padded = [0u8; 344];
+    let standard = base64::encode(&input, &mut padded, Profile::Standard);
+    decoded = [0u8; 256];
+    let decoded_standard = base64::decode(&padded, &mut decoded, Profile::Standard);
+    if standard != Some(padded.len()) || decoded_standard != Some(input.len()) || decoded != input {
+        return 3;
+    }
+    emit(&padded, padded.len());
+    let mut unpadded = [0u8; 342];
+    let url = base64::encode(&input, &mut unpadded, Profile::UrlSafeNoPad);
+    decoded = [0u8; 256];
+    let decoded_url = base64::decode(&unpadded, &mut decoded, Profile::UrlSafeNoPad);
+    if url != Some(unpadded.len()) || decoded_url != Some(input.len()) || decoded != input {
+        return 4;
+    }
+    emit(&unpadded, unpadded.len());
+    emit(&masks, masks.len());
+    let whole = adler2::adler32(&input);
+    let twice = adler2::update(whole, &input);
+    let resumed = adler2::update(u32::MAX, &input);
+    print_uint(whole as u64);
+    print_str(" ");
+    print_uint(twice as u64);
+    print_str(" ");
+    print_uint(resumed as u64);
+    println();
+    0
+}

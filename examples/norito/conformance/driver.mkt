@@ -1,0 +1,145 @@
+// compare.py appends one call per vector to this temporary package entry.
+mod payload;
+mod encoder;
+mod frame;
+mod literal;
+mod collections;
+mod sha256;
+mod text;
+
+use payload::Layout;
+use encoder::Writer;
+use payload::Word;
+use payload::Span;
+use collections::open_sequence;
+use collections::open_map;
+use collections::next_element;
+use collections::next_entry;
+use payload::read_bool;
+use payload::read_word;
+use payload::read_wide;
+use payload::read_signed;
+use payload::read_nonzero;
+use payload::read_char;
+use payload::read_string;
+use payload::read_bytes;
+use payload::read_array;
+use payload::read_tag;
+use payload::read_field;
+use payload::read_option;
+use payload::read_result;
+use frame::open_frame;
+use sha256::schema_hash;
+
+fn word_is(o: Option<Word>, value: u64, end: usize) -> bool {
+    match o { Some(w) => w.value == value && w.next == end, None => false }
+}
+
+fn span_is(o: Option<Span>, input: &[u8], raw: &[u8], end: usize) -> bool {
+    match o {
+        Some(span) => {
+            if span.start > end || span.end != end || end > input.len() || end - span.start != raw.len() {
+                return false;
+            }
+            let mut i: usize = 0;
+            while i < raw.len()
+                invariant i <= raw.len()
+                decreases raw.len() - i
+            {
+                if input[span.start + i] != raw[i] { return false; }
+                i += 1;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+fn event_is(input: &[u8], start: usize, layout: Layout, label: &[u8]) -> bool {
+    let end = input.len();
+    let tag = match read_tag(&input, start, end, layout) { Some(t) => t, None => { return false; } };
+    if tag.value != 300 { return false; }
+    let id = match read_field(&input, tag.next, end, layout) { Some(f) => f, None => { return false; } };
+    if !word_is(read_word(&input, id.start, id.end, 2), 513, id.end) { return false; }
+    let field = match read_field(&input, id.end, end, layout) { Some(f) => f, None => { return false; } };
+    field.end == end && span_is(read_string(&input, field.start, field.end, layout), &input, &label, end)
+}
+
+fn write_event(w: &mut Writer, out: &mut [u8], label: &[u8]) {
+    encoder::write_tag(&mut w, &mut out, 300);
+    let id = encoder::begin_field(&mut w, &mut out);
+    encoder::write_word(&mut w, &mut out, 2, 513);
+    encoder::finish_field(&mut w, &mut out, id);
+    let text = encoder::begin_field(&mut w, &mut out);
+    encoder::write_string(&mut w, &mut out, &label);
+    encoder::finish_field(&mut w, &mut out, text);
+}
+
+// A map encodes one length-delimited key and one value per entry.
+fn write_words(w: &mut Writer, out: &mut [u8], map: bool, words: &[u16]) {
+    let count = if map { words.len() / 2 } else { words.len() };
+    encoder::write_count(&mut w, &mut out, count as u64);
+    let mut i: usize = 0;
+    while i < words.len()
+        invariant i <= words.len()
+        decreases words.len() - i
+    {
+        let field = encoder::begin_field(&mut w, &mut out);
+        encoder::write_word(&mut w, &mut out, 2, words[i] as u64);
+        encoder::finish_field(&mut w, &mut out, field);
+        i += 1;
+    }
+}
+
+fn words_are(input: &[u8], start: usize, layout: Layout, map: bool, words: &[u16]) -> bool {
+    let stream = if map { open_map(&input, start, input.len(), layout) } else { open_sequence(&input, start, input.len(), layout) };
+    let mut it = match stream { Some(s) => s, None => { return false; } };
+    let mut i: usize = 0;
+    while i < words.len()
+        invariant i <= words.len()
+        decreases words.len() - i
+    {
+        if map {
+            if words.len() - i < 2 { return false; }
+            let item = next_entry(&input, &mut it);
+            let pair = match item { Some(p) => p, None => { return false; } };
+            if !word_is(read_word(&input, pair.key.start, pair.key.end, 2), words[i] as u64, pair.key.end) ||
+                !word_is(read_word(&input, pair.value.start, pair.value.end, 2), words[i + 1] as u64, pair.value.end) { return false; }
+            i += 2;
+        } else {
+            let item = next_element(&input, &mut it);
+            let field = match item { Some(f) => f, None => { return false; } };
+            if !word_is(read_word(&input, field.start, field.end, 2), words[i] as u64, field.end) { return false; }
+            i += 1;
+        }
+    }
+    it.left == 0 && it.pos == input.len()
+}
+
+fn emit(valid: bool, w: &Writer, hash: &[u8], framed: &mut [u8])
+    uses io
+{
+    let encoded = encoder::seal(&w, &mut framed, &hash);
+    emit_bytes(valid, encoded, &framed);
+}
+
+fn emit_bytes(valid: bool, encoded: Option<usize>, framed: &[u8])
+    uses io
+{
+    print_bool(valid);
+    match encoded {
+        Some(n) => {
+            let mut i: usize = 0;
+            while i < n
+                invariant i <= n
+                decreases n - i
+            {
+                print_str(" ");
+                print_uint(framed[i] as u64);
+                i += 1;
+            }
+        }
+        None => print_str(" encode_failed"),
+    }
+    println();
+}

@@ -1,0 +1,90 @@
+//! The trusted bootstrap C11 back end (Kotowari ch. 05 §7).
+//!
+//! An executable Core program is a binary package with a `main::main` entry.
+//! Ghost code is erased. A checked fault writes its statement obligation ID and
+//! package-relative byte span to stderr. Its process status is 101 (bounds), 102
+//! (overflow), 103 (div_zero), 104 (shift), or 105 (unreachable). A program
+//! returning a u8 can also return any of these bytes normally.
+mod byte_scan;
+mod copy_crc;
+mod crc_loop;
+mod emit;
+mod integer;
+mod layout;
+mod parallel_loops;
+mod predicate_reuse;
+mod range_checks;
+pub mod recipe;
+mod utf8_words;
+
+pub use recipe::{
+    build, generated_c_digest, Artifact, Recipe, Target, ToolIdentities, ToolIdentity,
+};
+
+use makoto_base::{Diagnostic, Diagnostics, Span};
+use makoto_core::Program;
+
+/// Whether executable fault sites report their obligation at runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Checked,
+    /// The release gate must already have discharged the program's obligations.
+    Release,
+}
+
+/// Check Core well-formedness and emit the complete C translation unit in Core order.
+/// The shared validator establishes the provenance of every checked subscript,
+/// the initialization of slots and the exclusivity of mutable references.
+pub fn emit_c(program: &Program, mode: Mode) -> Result<String, Diagnostics> {
+    emit_program(program, mode, &[])
+}
+
+/// Emit one checked test executable. Each invocation runs exactly one parameterless
+/// harness selected by its decimal index, so output, process state and faults stay isolated.
+pub fn emit_test_suite(program: &Program, cases: &[makoto_core::FnId]) -> Result<String, Diagnostics> {
+    if cases.is_empty() || cases.iter().any(|id| {
+        program.fns.get(id.index()).is_none_or(|f| {
+            !f.params.is_empty() || !f.requires.is_empty() || f.intrinsic.is_some() || f.ret != makoto_core::Ty::Unit
+        })
+    }) {
+        return Err(diagnostics([bad_core(Span::DUMMY, "expected nonempty list of parameterless unit test harnesses")]));
+    }
+    emit_program(program, Mode::Checked, cases)
+}
+
+fn emit_program(program: &Program, mode: Mode, cases: &[makoto_core::FnId]) -> Result<String, Diagnostics> {
+    if program.entry.is_none() {
+        return Err(diagnostics([unsupported(Span::DUMMY, "library packages")]));
+    }
+    makoto_validate::validate(program).map_err(|errors| {
+        use makoto_validate::validate::{E_CALL_GRAPH, E_TYPE_FORMATION};
+        diagnostics(errors.into_iter().map(|error| match error.code.as_str() {
+            E_TYPE_FORMATION => {
+                error.with_note("this type in this position is not supported in 0.1")
+            }
+            E_CALL_GRAPH => error.with_note("this call structure is not supported in 0.1"),
+            _ => error,
+        }))
+    })?;
+    emit::translation_unit(program, mode, cases).map_err(|error| diagnostics([error]))
+}
+
+type GenResult<T> = Result<T, Diagnostic>;
+
+fn diagnostics(items: impl IntoIterator<Item = Diagnostic>) -> Diagnostics {
+    let mut errors = Diagnostics::new();
+    for error in items {
+        errors.push(error);
+    }
+    errors
+}
+
+/// C0101 — malformed executable Core or an invalid 0.1 binary entry point.
+fn bad_core(span: Span, message: &str) -> Diagnostic {
+    Diagnostic::error("C0101", span, message)
+}
+
+/// C0102 — the requested representation lies outside the 0.1 executable profile.
+fn unsupported(span: Span, feature: &str) -> Diagnostic {
+    Diagnostic::error("C0102", span, format!("{feature}: not supported in 0.1"))
+}

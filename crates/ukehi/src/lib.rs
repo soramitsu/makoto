@@ -1,0 +1,43 @@
+//! Ukehi: proof obligations from Makoto Core and their encoding in the logic
+//! (`kotowari/04-verification.md`, appendix `kotowari/A1-logic-encoding.md`).
+//!
+//! Ukehi is in the trusted computing base: it turns a Core program into the **complete,
+//! ordered list of proof obligations**, each with one canonical goal, and into the exact
+//! Lean text of the trusted definitions (`MakotoPkg/Defs.lean`) and goals
+//! (`MakotoPkg/Goals.lean`). It never runs Lean; elaboration and replay belong to Saniwa.
+//!
+//! ```text
+//! enumerate(&Program) -> Obligations            ch. 04 §1–§2: ids, classes, goals, ledger
+//! emit(&Program, &Obligations) -> LeanBundle    A1: Defs/Goals text, name map, digests
+//! ```
+//!
+//! - Goals are terms of a small logic AST ([`term`]) built with scoped binder identities;
+//!   printed names are assigned per declaration (A1 §2), so substitution never captures.
+//! - [`proofs`] parses and writes `proofs/<module>/<item>.proof` (appendix A2 §7).
+//! - [`report`] renders `explain`, the AI-protocol request (ch. 04 §8) and the provisional
+//!   `makoto.proof_report.v0` (ch. 07 §4.1).
+//!
+//! Diagnostic codes are listed in [`names`].
+
+mod defs;
+pub mod emit;
+mod enumerate;
+pub mod model;
+pub mod names;
+pub mod proofs;
+mod render;
+pub mod report;
+mod symex;
+pub mod term;
+
+pub use emit::{
+    base_digest, definitions_digest, emit, emit_with_prelude, goal_digest, prelude_digest, prelude_digest_of,
+    support_digest, GoalName, LeanBundle, NameMap, LEAN_OPTIONS, PRELUDE_LEAN, RULE_VERSION,
+};
+pub use enumerate::enumerate;
+pub use model::{Class, Family, Goal, GoalBinder, Hyp, ItemKind, LedgerEntry, LedgerKind, Obligation, Obligations};
+pub use proofs::{
+    default_script, normalize_script, parse_id, parse_proof_file, rewrite_digest, script_digest, wrapper,
+    write_proof_file, ProofEntry, ProofFile, ProofStore, ScriptState,
+};
+pub use report::{ai_request, explain, proof_report, OpenReason, Verdict};

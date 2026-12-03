@@ -1,0 +1,139 @@
+# C back end integration
+
+The emitter runs `makoto_validate::validate` before translation. The release gate
+selects `Mode::Release` after proof replay and policy checks. Native code is
+generated at S0. The verifier regenerates the C and selects its own local
+`Recipe`. Record its ID, digest and tool identities, the generated-C digest
+and the returned artifact digest and size.
+Use `Artifact.path` to read the atomically published executable.
+
+## Spec questions
+
+- Chapter 05 §10 gives human display positions in lines and Unicode-scalar columns.
+  Core supplies package-relative paths and half-open byte offsets. The checked
+  executable reports these exact spans as `path:lo..hi`, or `<generated>` for a
+  synthetic span. A client with source bytes can resolve line and column.
+- An entry returning `u8` can produce every process status. Checked faults use
+  separate statuses 101 (bounds), 102 (overflow), 103 (div_zero), 104 (shift)
+  and 105 (unreachable). The obligation ID and span on stderr distinguish a
+  fault from a normal return with the same status.
+- Chapter 05 §7.1 requires defined C when an erased check would have failed.
+  Release index bindings reduce the index modulo the length, using a divisor
+  of one for an empty sequence. An empty slice borrows a live, aligned scratch
+  element for the call. Direct projections into an empty array use a scratch
+  element as well. This leaves every in-domain subscript unchanged and allows
+  both loads and stores to use the saved subscript without a second check.
+  Release `Unreachable` returns a zero-initialized result.
+- The native recipe selects Apple clang and ld from Xcode in its standard install
+  location, with macOS 14.0 as the deployment target. The SDK identity covers
+  the version and settings, the target header dependencies and libSystem link
+  stubs. The recipe also binds Xcode's libtapi, libcodedirectory, libLTO and
+  libswiftDemangle libraries used by the native tools. The linker provides
+  ad-hoc signing. The native recipe uses `-O3` and audits libSystem imports for
+  output (`___stdoutp`, `___stderrp`, `_fwrite`), termination (`_exit`),
+  memory operations (`_memcpy`, `_memmove`, `_memset`, `_bzero`) and synchronous
+  scheduling (`_dispatch_apply_f`). The recipe assumes sufficient stack under
+  E-STACK and disables compiler-inserted stack helpers.
+
+## Native loop optimizations
+
+- A scalar loop headed by `i < end` can check a whole slice range once. On the
+  guarded path, `offset <= len && end <= len - offset` establishes both the
+  representability of `offset + i` and the validity of the subscript. The
+  original loop handles a failed guard, including the order of checked faults.
+- In a loop headed by `end - pos >= width`, a matching cursor increment
+  proves that every complete window fits. An initial range check can cover
+  all the fixed offsets inside that window. This lets the native compiler
+  combine consecutive byte loads into machine words.
+- Independent unit-stride writes can use bulk copy, fill or pointwise map
+  kernels. The analysis checks the induction step, the exact data and scalar
+  dependencies and all accessed ranges. A map can combine any number of
+  same-type inputs with independent offsets. Inputs may overlap each other.
+  Each input must be disjoint from the destination or start at exactly the
+  same element. Otherwise the original loop preserves ordered reads and writes.
+  A copy can traverse in either direction.
+  A safe overlap uses `memmove` when the source order reads each original
+  element before overwriting it. A copy with loop-carried dependencies takes
+  the original loop. Checked builds vectorize total arithmetic. After proof
+  replay, release builds also admit ordinary addition, subtraction, multiplication and
+  constant left shifts. The macOS backend estimates work from the number of
+  operations per element and the element count. It uses joined workers for
+  sufficiently large, compute-heavy maps. Simpler maps, copies and fills run
+  on one thread. The interpreter executes source order.
+- On AArch64, a 64-bit map with at most 64 operations and at least four
+  multiplies along one dependency path interleaves eight independent elements.
+  Each core can issue another multiply while waiting for an earlier result.
+  The same kernel runs below the worker threshold and inside each worker.
+  A scalar loop handles the remaining zero through seven elements.
+- For repeated calls to the same read-only Boolean function containing a
+  loop, the compiler can keep the returned value in the caller while its
+  input bytes remain immutable. It recognizes repeated calls through ordinary
+  wrapper functions and tracks which slice, constants and lengths each call
+  uses. The first call still runs at its source position, including any
+  checked fault. New external invocations start with fresh state. For
+  repeated Norito string writes this shares the UTF-8 check while computing
+  each frame's checksum over its own payload.
+- A reflected CRC64-XZ reduction with the matching polynomial, initial state
+  and final complement can use ARM PMULL or x86 PCLMUL. Long inputs use
+  sixteen lanes on arm64 and eight on x86 with PCLMUL. The portable path
+  uses lookup tables with four independent scalar CRC states. Recognition
+  uses the Core instructions, so callers use ordinary Makoto.
+- A byte-copy loop immediately followed by a checksum over the same source
+  range can copy and checksum in a single pass. The emitter checks both
+  ranges, the checksum bounds and disjointness before the first write.
+  On failure the original copy and checksum preserve their order, including
+  bytes written before a checked fault.
+- Two adjacent calls can also share a copy when the second checksums the
+  destination. The compiler follows slice loans through helpers, including
+  fields borrowed from an immutable input. A pending copy lives on the
+  caller's stack. If the checksum ends with exactly the copied range, the
+  runtime folds the preceding bytes first and continues the CRC while
+  copying. This handles variable-width length prefixes. The compiler emits
+  the ordinary write before another observation of the bytes, on an early
+  return from the pair, or before reporting a checked fault. Copies from
+  temporary storage stay local. Overlapping ranges retain their direction.
+- A unit-stride byte scan with a conditional action probes 16 bytes, then
+  skips groups of 64 while every byte takes the empty branch. This covers
+  high-bit tests and comparisons with a repeated byte. A length guard bounds
+  each group. When a byte needs the conditional action, the loop locates it in
+  source order. The last iteration uses the ordinary body so its local
+  bindings retain their source values.
+- The native backend recognizes the scalar UTF-8 sequence decoder, the
+  eight-byte word walker, and the scalar decoder that delegates long suffixes
+  to that walker. It compares fixed SHA-256 identities against the canonical
+  executable Core, including every helper, operation, constant, check and
+  branch. Renaming functions or moving them between modules preserves the
+  match. Other implementations follow their own Core instructions. Only an
+  in-bounds span uses the native validator. Empty spans skip pointer arithmetic.
+  Clang targets arm64 with NEON table lookups and x86_64 with vector byte
+  comparisons. Other targets execute the original Makoto loops. Both vector
+  paths carry three preceding bytes between blocks and reject a truncated
+  suffix using a zero-padded final block.
+  [Scalar release example](../../examples/scalar-text/README.md) ·
+  [UTF-8 block proof](../../formal/lean/Makoto/Utf8.lean) ·
+  [Arm lookup equivalence](../../formal/lean/Makoto/Utf8Pairs.lean).
+- Lean checks the arithmetic of guarded accesses, the dispatcher's chunk
+  boundaries, the byte-distance guard and permutation independence of maps
+  with multiple inputs in shared memory. Reading every input in a batch
+  before its first store gives the same result as sequential execution.
+  Other proofs cover simultaneous folds, the chosen copy direction and
+  preservation of branches, return values and faults under predicate reuse.
+  [Native loop proofs](../../formal/lean/Makoto/NativeLoops.lean).
+  [Crc64.lean](../../formal/lean/Makoto/Crc64.lean) proves the scalar braid
+  and the ordering of the Arm and x86 lane merges.
+  [Crc64Fold.lean](../../formal/lean/Makoto/Crc64Fold.lean) proves the
+  polynomial multiplication, Barrett reduction and final word against the
+  reflected bit recurrence. It also proves that a prefix can supply the
+  unfinalized register for a copied suffix, including the first little-endian
+  word and the first hardware lane. When the length leaves 8–15 bytes after
+  complete lanes, the hardware kernel consumes those bytes first. Lean checks
+  the alignment shift, the separate full-word case and the seven-byte bound on
+  the final scalar tail. The source audit checks the C coefficients, operand
+  selections, cursor changes and register flow. Release evidence identifies
+  the Core recognizers, native memory accesses, instruction lowering and runtime
+  as trusted bootstrap components.
+
+## Requests
+
+None. The shared validator and the interpreter's `run_entry` API supply the
+well-formedness check and entry observations.

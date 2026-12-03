@@ -1,0 +1,28 @@
+//! `kamotsu lint`: Harae (`kotowari/05-toolchain.md` §9). Untrusted; exit status 1 when any
+//! lint fires.
+
+use super::{Ctx, FAILURE, SUCCESS};
+use makoto_base::FileId;
+
+pub fn run(ctx: &Ctx) -> i32 {
+    let r = ctx.reporter;
+    let Some(pkg) = ctx.load() else { return FAILURE };
+    let sources: Vec<(FileId, String)> = pkg
+        .program()
+        .files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, path)| pkg.text(path).map(|t| (FileId(i as u32), t)))
+        .collect();
+    let srcs: Vec<harae::Source> = sources.iter().map(|(f, t)| harae::Source { file: *f, text: t }).collect();
+    let found = harae::lint(pkg.program(), &srcs);
+    for d in &found {
+        r.diagnostic(d, &pkg.map);
+    }
+    r.status("Harae", format!("{} lints", found.len()));
+    if found.is_empty() {
+        SUCCESS
+    } else {
+        FAILURE
+    }
+}

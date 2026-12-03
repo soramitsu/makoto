@@ -1,0 +1,36 @@
+mod encoder;
+mod frame;
+mod payload;
+
+use payload::Layout;
+
+// The caller supplies the declared Receipt identity and its archived alignment.
+// Every receipt has a different counter and checksum. The borrowed text is stable
+// for this call, including every invocation of the public String writer below.
+pub fn receipt_batch(out: &mut [u8], schema: &[u8], text: &[u8], align: usize, expected: usize, first: u64, count: usize) -> u64 {
+    if !simdutf8::valid_utf8(&text, 0, text.len()) { return u64::MAX; }
+    let mut i: usize = 0;
+    let mut sum: u64 = 0;
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        let mut writer = encoder::start(Layout::Compact, align);
+        let counter_field = encoder::begin_field(&mut writer, &mut out);
+        encoder::write_word(&mut writer, &mut out, 8, first +% (i as u64));
+        encoder::finish_field(&mut writer, &mut out, counter_field);
+        let text_field = encoder::begin_field(&mut writer, &mut out);
+        encoder::write_string(&mut writer, &mut out, &text);
+        encoder::finish_field(&mut writer, &mut out, text_field);
+        let sealed = encoder::seal(&writer, &mut out, &schema);
+        match sealed {
+            Some(n) => if n != expected || n <= 31 { return u64::MAX; },
+            None => { return u64::MAX; },
+        };
+        sum = sum +% (out[31] as u64);
+        i += 1;
+    }
+    sum
+}
+
+fn main() {}

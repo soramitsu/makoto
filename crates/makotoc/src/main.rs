@@ -1,0 +1,158 @@
+//! `makotoc` binary (kotowari/05-toolchain.md §2): the compiler driver as a component tool, on
+//! a package directory.
+//!
+//! ```text
+//! makotoc [--message-format human|json] check        [<package dir>]
+//! makotoc [--message-format human|json] emit-core    [--pretty] [<package dir>]
+//! makotoc [--message-format human|json] emit-c       [--release] [<package dir>]
+//! makotoc [--message-format human|json] obligations  [<package dir>]
+//! makotoc [--message-format human|json] run          [<package dir>]
+//! ```
+//!
+//! The package is loaded exactly as `kamotsu` loads it (one snapshot, the front end on its
+//! bytes). `emit-core` prints the canonical Core JSON (or the readable rendering with
+//! `--pretty`); `emit-c` prints the generated C translation unit (checked by default; release
+//! C erases the runtime checks and is only sound once every obligation is proved — `makotoc`
+//! proves nothing); `obligations` lists every obligation in goal order with its class, span
+//! and goal digest, as Ukehi generated them; `run` executes the entry point in the reference
+//! interpreter.
+//!
+//! Exit status: 0 on success, 1 on a failed check, 2 on a usage error; `run` exits like
+//! `kamotsu run`.
+
+use kamotsu::commands::{Ctx, FAILURE, SUCCESS, USAGE};
+use kamotsu::report::{Format, Reporter};
+use makoto_base::{Diagnostic, Span};
+use makoto_cgen::Mode;
+use serde_json::json;
+use std::io::Write;
+use std::path::PathBuf;
+
+const HELP: &str = "\
+makotoc — the Makoto compiler driver (toolchain 0.1.0, stage S0)
+
+usage: makotoc [--message-format human|json] <command> [options] [<package dir>]
+
+commands:
+  check                 check the package and lower it to Core
+  emit-core [--pretty]  print the canonical Core JSON (or a readable rendering)
+  emit-c [--release]    print the generated C (checked build unless --release)
+  obligations           list every obligation in goal order (Ukehi)
+  run                   execute the entry point in the reference interpreter
+";
+
+fn main() {
+    std::process::exit(real_main(std::env::args().skip(1).collect()));
+}
+
+fn usage(msg: &str) -> i32 {
+    eprintln!("error[K0001]: {msg}\n\n{HELP}");
+    USAGE
+}
+
+fn real_main(args: Vec<String>) -> i32 {
+    let mut format = Format::Human;
+    let mut flags = Vec::new();
+    let mut positional = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--message-format" => match it.next().as_deref() {
+                Some("json") => format = Format::Json,
+                Some("human") => format = Format::Human,
+                _ => return usage("--message-format takes `human` or `json`"),
+            },
+            "-h" | "--help" | "help" => {
+                print!("{HELP}");
+                return SUCCESS;
+            }
+            f if f.starts_with("--") => flags.push(a),
+            _ => positional.push(a),
+        }
+    }
+    let Some(command) = positional.first().cloned() else { return usage("no command given") };
+    let dir = match positional.len() {
+        1 => PathBuf::from("."),
+        2 => PathBuf::from(&positional[1]),
+        _ => return usage("at most one package directory"),
+    };
+    let allowed: &[&str] = match command.as_str() {
+        "emit-core" => &["--pretty"],
+        "emit-c" => &["--release"],
+        "check" | "obligations" | "run" => &[],
+        other => return usage(&format!("unknown command `{other}`")),
+    };
+    if let Some(f) = flags.iter().find(|f| !allowed.contains(&f.as_str())) {
+        return usage(&format!("unknown option `{f}` for `makotoc {command}`"));
+    }
+    let reporter = if command == "run" { Reporter::new(format).with_json_on_stderr() } else { Reporter::new(format) };
+    let root = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let ctx = Ctx { root, reporter: &reporter };
+    match command.as_str() {
+        "check" => kamotsu::commands::check::run(&ctx),
+        "run" => kamotsu::commands::run::run(&ctx),
+        "emit-core" => {
+            let Some(pkg) = ctx.load() else { return FAILURE };
+            let text = if flags.iter().any(|f| f == "--pretty") {
+                makoto_validate::pretty(pkg.program())
+            } else {
+                match pkg.program().to_canonical_json() {
+                    Ok(t) => t + "\n",
+                    Err(e) => {
+                        reporter.diagnostic(&Diagnostic::error("K0104", Span::DUMMY, format!("Core is not canonical JSON: {e}")), &pkg.map);
+                        return FAILURE;
+                    }
+                }
+            };
+            print_out(&text)
+        }
+        "emit-c" => {
+            let Some(pkg) = ctx.load() else { return FAILURE };
+            let mode = if flags.iter().any(|f| f == "--release") { Mode::Release } else { Mode::Checked };
+            match kamotsu::native::emit(pkg.program(), mode) {
+                Ok(c) => {
+                    reporter.status("Makotoc", format!("C generated by the trusted back end ({} mode, stage S0)", if mode == Mode::Release { "release" } else { "checked" }));
+                    print_out(&c)
+                }
+                Err(d) => {
+                    reporter.diagnostics(&d, &pkg.map);
+                    FAILURE
+                }
+            }
+        }
+        "obligations" => {
+            let Some(pkg) = ctx.load() else { return FAILURE };
+            let g = match kamotsu::prove::generate(&pkg) {
+                Ok(g) => g,
+                Err(d) => {
+                    reporter.diagnostics(&d, &pkg.map);
+                    return FAILURE;
+                }
+            };
+            let mut text = String::new();
+            for (o, goal) in g.obligations.list.iter().zip(&g.bundle.goal_names) {
+                let at = pkg.location(o.span).unwrap_or_else(|| "<generated>".into());
+                text.push_str(&format!("G{} {} {} {} {}\n", goal.number, o.id, o.class.as_str(), at, goal.digest));
+                reporter.record(
+                    "obligation",
+                    json!({ "number": goal.number, "id": o.id, "class": o.class.as_str(), "span": pkg.location(o.span), "goal": goal.digest.to_string(), "claim": o.description, "depends_on": o.depends_on }),
+                );
+            }
+            reporter.status("Ukehi", format!("generated {} obligations (definitions {}); ledger: {} entries", g.obligations.len(), g.bundle.definitions_digest, g.obligations.ledger.len()));
+            if format == Format::Human {
+                print_out(&text)
+            } else {
+                SUCCESS
+            }
+        }
+        _ => usage("unknown command"),
+    }
+}
+
+fn print_out(text: &str) -> i32 {
+    let mut out = std::io::stdout();
+    if out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_err() {
+        return FAILURE;
+    }
+    SUCCESS
+}

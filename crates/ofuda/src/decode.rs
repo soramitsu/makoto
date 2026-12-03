@@ -1,0 +1,378 @@
+//! Strict decoding of an Ofuda from its (already canonical) JSON value: exactly the fields of
+//! the schema, the right types, the vocabulary, digests, and sets in ascending order.
+//! Record-level rules that the Rust types cannot express are checked afterwards by
+//! [`crate::ofuda::Ofuda::validate`].
+
+use crate::codes;
+use crate::inventory::{Role, SourceRecord};
+use crate::names::{ObligationClass, ObligationId};
+use crate::ofuda::{
+    err, ArtifactRecord, Assumption, AssumptionKind, CapabilitySets, Codegen, NativeCodegen,
+    EnvAssumption, ExampleRecord, ExampleUse, Exemption, InterfaceRecord, Kernel, Ofuda,
+    ObligationRecord, PackageInfo, PackageKind, PolicyOutcome, PolicyRecord, RecipeRecord, Sources,
+    Status, Summary, ToolRecord, Tools, Toolchain, FORMAT_VERSION,
+};
+use crate::{Capability, Stage, FUTURE_CAPABILITIES};
+use makoto_base::{Diagnostic, Digest};
+use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+
+type R<T> = Result<T, Diagnostic>;
+
+fn kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a Boolean",
+        Value::Number(_) => "an integer",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+fn wrong(path: &str, expected: &str, v: &Value) -> Diagnostic {
+    err(codes::OFUDA_WRONG_TYPE, path, format!("expected {expected}, found {}", kind(v)))
+}
+
+/// An object with exactly `fields`. Unknown fields are reported before missing ones, each in
+/// sorted order, so the error is deterministic.
+fn object<'a>(v: &'a Value, path: &str, fields: &[&str]) -> R<&'a Map<String, Value>> {
+    let Value::Object(m) = v else {
+        return Err(wrong(path, "an object", v));
+    };
+    let mut unknown: Vec<&String> = m.keys().filter(|k| !fields.contains(&k.as_str())).collect();
+    unknown.sort();
+    if let Some(k) = unknown.first() {
+        return Err(err(codes::OFUDA_UNKNOWN_FIELD, path, format!("unknown field `{k}`")));
+    }
+    let mut missing: Vec<&str> = fields.iter().copied().filter(|f| !m.contains_key(*f)).collect();
+    missing.sort();
+    if let Some(f) = missing.first() {
+        return Err(err(codes::OFUDA_MISSING_FIELD, path, format!("missing field `{f}`")));
+    }
+    Ok(m)
+}
+
+fn string<'a>(v: &'a Value, path: &str) -> R<&'a str> {
+    v.as_str().ok_or_else(|| wrong(path, "a string", v))
+}
+
+fn int(v: &Value, path: &str) -> R<i64> {
+    v.as_i64().ok_or_else(|| wrong(path, "an integer", v))
+}
+
+fn count(v: &Value, path: &str) -> R<u64> {
+    let i = int(v, path)?;
+    u64::try_from(i).map_err(|_| err(codes::OFUDA_INVALID_VALUE, path, format!("expected a non-negative integer, found {i}")))
+}
+
+fn boolean(v: &Value, path: &str) -> R<bool> {
+    v.as_bool().ok_or_else(|| wrong(path, "a Boolean", v))
+}
+
+fn array<'a>(v: &'a Value, path: &str) -> R<&'a Vec<Value>> {
+    v.as_array().ok_or_else(|| wrong(path, "an array", v))
+}
+
+fn digest(v: &Value, path: &str) -> R<Digest> {
+    let s = string(v, path)?;
+    s.parse().map_err(|_| {
+        err(codes::OFUDA_BAD_DIGEST, path, format!("\"{}\" is not `sha256:` followed by 64 lower-case hex digits", s.escape_debug()))
+    })
+}
+
+fn vocab<T>(v: &Value, path: &str, parse: impl Fn(&str) -> Option<T>, what: &str) -> R<T> {
+    let s = string(v, path)?;
+    parse(s).ok_or_else(|| err(codes::OFUDA_INVALID_VALUE, path, format!("\"{}\" is not {what}", s.escape_debug())))
+}
+
+/// A list of strings that is strictly ascending (a set in canonical order).
+fn string_set(v: &Value, path: &str) -> R<BTreeSet<String>> {
+    let items = array(v, path)?;
+    let mut out = BTreeSet::new();
+    let mut prev: Option<&str> = None;
+    for (i, item) in items.iter().enumerate() {
+        let s = string(item, &format!("{path}[{i}]"))?;
+        if prev.is_some_and(|p| p >= s) {
+            return Err(err(codes::OFUDA_ORDER, path, "a set must be listed in ascending order without duplicates"));
+        }
+        prev = Some(s);
+        out.insert(s.to_string());
+    }
+    Ok(out)
+}
+
+fn capability_set(v: &Value, path: &str) -> R<BTreeSet<Capability>> {
+    let names = string_set(v, path)?;
+    let mut out = BTreeSet::new();
+    for n in &names {
+        match Capability::parse(n) {
+            Some(c) => {
+                out.insert(c);
+            }
+            None if FUTURE_CAPABILITIES.contains(&n.as_str()) => {
+                return Err(err(codes::OFUDA_INVALID_VALUE, path, format!("capability `{n}` is not supported in 0.1")))
+            }
+            None => return Err(err(codes::OFUDA_INVALID_VALUE, path, format!("unknown capability `{n}`"))),
+        }
+    }
+    Ok(out)
+}
+
+fn obligation_id(v: &Value, path: &str) -> R<ObligationId> {
+    let s = string(v, path)?;
+    ObligationId::parse(s).map_err(|why| err(codes::OFUDA_INVALID_VALUE, path, why))
+}
+
+const TOP: &[&str] = &[
+    "ofuda", "edition", "stage", "package", "entry_points", "toolchain", "sources", "interfaces",
+    "core", "definitions", "base", "capabilities", "obligations", "summary", "assumptions", "examples",
+    "environment", "codegen", "artifact", "package_policy",
+];
+
+pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
+    let m = object(v, "$", TOP)?;
+    let version = int(&m["ofuda"], "ofuda")?;
+    if version != FORMAT_VERSION {
+        return Err(err(codes::OFUDA_VERSION, "ofuda", format!("format version {version} is not supported; this implementation reads version {FORMAT_VERSION}")));
+    }
+    let edition = string(&m["edition"], "edition")?.to_string();
+    let stage = vocab(&m["stage"], "stage", Stage::parse, "a stage S0 to S4")?;
+
+    let p = object(&m["package"], "package", &["name", "version", "kind"])?;
+    let package = PackageInfo {
+        name: string(&p["name"], "package.name")?.to_string(),
+        version: string(&p["version"], "package.version")?.to_string(),
+        kind: vocab(&p["kind"], "package.kind", |s| match s { "bin" => Some(PackageKind::Bin), "lib" => Some(PackageKind::Lib), _ => None }, "`bin` or `lib`")?,
+    };
+
+    let entry_points = array(&m["entry_points"], "entry_points")?
+        .iter()
+        .enumerate()
+        .map(|(i, e)| string(e, &format!("entry_points[{i}]")).map(str::to_string))
+        .collect::<R<Vec<_>>>()?;
+
+    let toolchain = toolchain(&m["toolchain"], "toolchain")?;
+
+    let s = object(&m["sources"], "sources", &["tree", "files"])?;
+    let mut files = Vec::new();
+    for (i, f) in array(&s["files"], "sources.files")?.iter().enumerate() {
+        let p = format!("sources.files[{i}]");
+        let r = object(f, &p, &["path", "role", "digest"])?;
+        files.push(SourceRecord {
+            path: string(&r["path"], &format!("{p}.path"))?.to_string(),
+            role: vocab(&r["role"], &format!("{p}.role"), Role::parse, "a source role")?,
+            digest: digest(&r["digest"], &format!("{p}.digest"))?,
+        });
+    }
+    let sources = Sources { tree: digest(&s["tree"], "sources.tree")?, files };
+
+    let mut interfaces = Vec::new();
+    for (i, f) in array(&m["interfaces"], "interfaces")?.iter().enumerate() {
+        let p = format!("interfaces[{i}]");
+        let r = object(f, &p, &["module", "digest"])?;
+        interfaces.push(InterfaceRecord {
+            module: string(&r["module"], &format!("{p}.module"))?.to_string(),
+            digest: digest(&r["digest"], &format!("{p}.digest"))?,
+        });
+    }
+
+    let core = digest(&m["core"], "core")?;
+    let definitions = digest(&m["definitions"], "definitions")?;
+    let base = digest(&m["base"], "base")?;
+
+    let c = object(&m["capabilities"], "capabilities", &["granted", "used", "reachable"])?;
+    let capabilities = CapabilitySets {
+        granted: capability_set(&c["granted"], "capabilities.granted")?,
+        used: capability_set(&c["used"], "capabilities.used")?,
+        reachable: capability_set(&c["reachable"], "capabilities.reachable")?,
+    };
+
+    let mut obligations = Vec::new();
+    for (i, o) in array(&m["obligations"], "obligations")?.iter().enumerate() {
+        obligations.push(obligation(o, &format!("obligations[{i}]"))?);
+    }
+
+    let s = object(&m["summary"], "summary", &["total", "proved", "assumed", "open"])?;
+    let summary = Summary {
+        total: count(&s["total"], "summary.total")?,
+        proved: count(&s["proved"], "summary.proved")?,
+        assumed: count(&s["assumed"], "summary.assumed")?,
+        open: count(&s["open"], "summary.open")?,
+    };
+
+    let mut assumptions = Vec::new();
+    for (i, a) in array(&m["assumptions"], "assumptions")?.iter().enumerate() {
+        let p = format!("assumptions[{i}]");
+        let r = object(a, &p, &["kind", "id", "span", "statement"])?;
+        assumptions.push(Assumption {
+            kind: vocab(&r["kind"], &format!("{p}.kind"), AssumptionKind::parse, "a ledger kind of 0.1 (`axiom` or `assume`)")?,
+            id: string(&r["id"], &format!("{p}.id"))?.to_string(),
+            span: string(&r["span"], &format!("{p}.span"))?.to_string(),
+            statement: string(&r["statement"], &format!("{p}.statement"))?.to_string(),
+        });
+    }
+
+    let mut examples = Vec::new();
+    for (i, e) in array(&m["examples"], "examples")?.iter().enumerate() {
+        examples.push(example(e, &format!("examples[{i}]"))?);
+    }
+
+    let mut environment = BTreeSet::new();
+    let mut prev = None;
+    for (i, e) in array(&m["environment"], "environment")?.iter().enumerate() {
+        let id = vocab(e, &format!("environment[{i}]"), EnvAssumption::parse, "an environment assumption of ch. 00 §4.2")?;
+        if prev.is_some_and(|p| p >= id) {
+            return Err(err(codes::OFUDA_ORDER, "environment", "environment assumptions are listed once each, in the order of ch. 00 §4.2"));
+        }
+        prev = Some(id);
+        environment.insert(id);
+    }
+
+    let codegen = codegen(&m["codegen"])?;
+
+    let a = object(&m["artifact"], "artifact", &["name", "size", "digest"])?;
+    let artifact = ArtifactRecord {
+        name: string(&a["name"], "artifact.name")?.to_string(),
+        size: count(&a["size"], "artifact.size")?,
+        digest: digest(&a["digest"], "artifact.digest")?,
+    };
+
+    let pp = object(&m["package_policy"], "package_policy", &["digest", "verdict"])?;
+    let package_policy = PolicyRecord {
+        digest: digest(&pp["digest"], "package_policy.digest")?,
+        verdict: vocab(
+            &pp["verdict"],
+            "package_policy.verdict",
+            |s| match s {
+                "pass" => Some(PolicyOutcome::Pass),
+                "fail" => Some(PolicyOutcome::Fail),
+                _ => None,
+            },
+            "`pass` or `fail`",
+        )?,
+    };
+
+    Ok(Ofuda {
+        edition,
+        stage,
+        package,
+        entry_points,
+        toolchain,
+        sources,
+        interfaces,
+        core,
+        definitions,
+        base,
+        capabilities,
+        obligations,
+        summary,
+        assumptions,
+        examples,
+        environment,
+        codegen,
+        artifact,
+        package_policy,
+    })
+}
+
+pub(crate) fn toolchain(v: &Value, path: &str) -> R<Toolchain> {
+    let t = object(v, path, &["makoto", "build", "kernel", "prelude", "proof_library", "portfolio", "ukehi_rules", "saniwa_profile"])?;
+    let kp = format!("{path}.kernel");
+    let k = object(&t["kernel"], &kp, &["name", "version", "build"])?;
+    let rules = count(&t["ukehi_rules"], &format!("{path}.ukehi_rules"))?;
+    Ok(Toolchain {
+        makoto: string(&t["makoto"], &format!("{path}.makoto"))?.to_string(),
+        build: digest(&t["build"], &format!("{path}.build"))?,
+        kernel: Kernel {
+            name: string(&k["name"], &format!("{kp}.name"))?.to_string(),
+            version: string(&k["version"], &format!("{kp}.version"))?.to_string(),
+            build: digest(&k["build"], &format!("{kp}.build"))?,
+        },
+        prelude: digest(&t["prelude"], &format!("{path}.prelude"))?,
+        proof_library: digest(&t["proof_library"], &format!("{path}.proof_library"))?,
+        portfolio: string(&t["portfolio"], &format!("{path}.portfolio"))?.to_string(),
+        ukehi_rules: u32::try_from(rules)
+            .map_err(|_| err(codes::OFUDA_INVALID_VALUE, &format!("{path}.ukehi_rules"), "out of range"))?,
+        saniwa_profile: string(&t["saniwa_profile"], &format!("{path}.saniwa_profile"))?.to_string(),
+    })
+}
+
+fn obligation(v: &Value, p: &str) -> R<ObligationRecord> {
+    let o = object(v, p, &["id", "class", "span", "goal", "status", "evidence", "axioms", "depends_on"])?;
+    let evidence = match &o["evidence"] {
+        Value::Null => None,
+        e => Some(digest(e, &format!("{p}.evidence"))?),
+    };
+    Ok(ObligationRecord {
+        id: obligation_id(&o["id"], &format!("{p}.id"))?,
+        class: vocab(&o["class"], &format!("{p}.class"), ObligationClass::parse, "an obligation class")?,
+        span: string(&o["span"], &format!("{p}.span"))?.to_string(),
+        goal: digest(&o["goal"], &format!("{p}.goal"))?,
+        status: vocab(&o["status"], &format!("{p}.status"), Status::parse, "`proved`, `assumed` or `open`")?,
+        evidence,
+        axioms: string_set(&o["axioms"], &format!("{p}.axioms"))?,
+        depends_on: string_set(&o["depends_on"], &format!("{p}.depends_on"))?,
+    })
+}
+
+fn example(v: &Value, p: &str) -> R<ExampleRecord> {
+    let e = object(v, p, &["function", "positive", "negative", "exempt"])?;
+    let uses = |key: &str| -> R<Vec<ExampleUse>> {
+        let mut out = Vec::new();
+        for (j, u) in array(&e[key], &format!("{p}.{key}"))?.iter().enumerate() {
+            let q = format!("{p}.{key}[{j}]");
+            let r = object(u, &q, &["example", "goals"])?;
+            let mut goals = Vec::new();
+            for (k, g) in array(&r["goals"], &format!("{q}.goals"))?.iter().enumerate() {
+                goals.push(obligation_id(g, &format!("{q}.goals[{k}]"))?);
+            }
+            out.push(ExampleUse { example: string(&r["example"], &format!("{q}.example"))?.to_string(), goals });
+        }
+        Ok(out)
+    };
+    let exempt = match &e["exempt"] {
+        Value::Null => None,
+        x => Some(vocab(x, &format!("{p}.exempt"), Exemption::parse, "an exemption reason (\"singleton outcome\")")?),
+    };
+    Ok(ExampleRecord {
+        function: string(&e["function"], &format!("{p}.function"))?.to_string(),
+        positive: uses("positive")?,
+        negative: uses("negative")?,
+        exempt,
+    })
+}
+
+fn codegen(v: &Value) -> R<Codegen> {
+    if v.get("evidence_kind").and_then(Value::as_str) == Some("canonical-core-rebuild") {
+        let c = object(v, "codegen", &["evidence_kind", "reproducible"])?;
+        return Ok(Codegen { native: None, reproducible: boolean(&c["reproducible"], "codegen.reproducible")? });
+    }
+    let c = object(v, "codegen", &["evidence_kind", "target", "generated_c", "recipe", "tools", "reproducible"])?;
+    let r = object(&c["recipe"], "codegen.recipe", &["id", "digest"])?;
+    let t = object(&c["tools"], "codegen.tools", &["cc", "linker", "sdk"])?;
+    let tool = |key: &str| -> R<ToolRecord> {
+        let p = format!("codegen.tools.{key}");
+        let x = object(&t[key], &p, &["version", "digest"])?;
+        Ok(ToolRecord {
+            version: string(&x["version"], &format!("{p}.version"))?.to_string(),
+            digest: digest(&x["digest"], &format!("{p}.digest"))?,
+        })
+    };
+    if string(&c["evidence_kind"], "codegen.evidence_kind")? != "trusted-native-rebuild" {
+        return Err(err(codes::OFUDA_INVALID_VALUE, "codegen.evidence_kind", "unsupported rebuild evidence kind"));
+    }
+    let native = NativeCodegen {
+        target: string(&c["target"], "codegen.target")?.to_string(),
+        generated_c: digest(&c["generated_c"], "codegen.generated_c")?,
+        recipe: RecipeRecord {
+            id: string(&r["id"], "codegen.recipe.id")?.to_string(),
+            digest: digest(&r["digest"], "codegen.recipe.digest")?,
+        },
+        tools: Tools { cc: tool("cc")?, linker: tool("linker")?, sdk: tool("sdk")? },
+    };
+    Ok(Codegen {
+        native: Some(native),
+        reproducible: boolean(&c["reproducible"], "codegen.reproducible")?,
+    })
+}
