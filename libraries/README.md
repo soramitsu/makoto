@@ -52,6 +52,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [iroha_model_base](https://github.com/soramitsu/makoto-iroha-model-base) | Compact ChainId and Ed25519 PeerId encoding and decoding against Rust fixtures. |
 | [iroha_observer_store](https://github.com/soramitsu/makoto-iroha-observer-store) | Locked, filesystem-backed observer history with atomic height publication and exact replay of original frames. |
 | [iroha_p2p](https://github.com/soramitsu/makoto-iroha-p2p) | Build the public observer profile from signed genesis, operator configuration and release policy. Authenticate SoraNet v5 peers over TLS, negotiate bidirectional receive credit, and handle grants and encrypted records. |
+| [iroha_pasta](https://github.com/soramitsu/makoto-iroha-pasta) | Canonical Pasta Fp/Fq field arithmetic, encoding and reduction for public PIPA-R verifier inputs. |
 | [iroha_primitives](https://github.com/soramitsu/makoto-iroha-primitives) | Bounded ASCII chain label validation compared with Rust. Compact RS16 stripe geometry, encoding and verified erasure reconstruction, including wide four-data, two-parity stripes. Canonical Iroha quantities and exact scale-aligned addition and subtraction. |
 | [iroha_sccp](https://github.com/soramitsu/makoto-iroha-sccp) | Canonical SCCP light-client profile commitments and ordered genesis selections for Ethereum, BSC and TON. |
 | [iroha_sumeragi](https://github.com/soramitsu/makoto-iroha-sumeragi) | Committee and signer bitmap rules, canonical CommitQC, view-bound PrepareQC and TimeoutCert verification and signed availability manifests and rows. |
@@ -75,6 +76,8 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [sha2](https://github.com/soramitsu/makoto-sha2) | SHA-224, SHA-256 and all four SHA-512 family variants, including SHA-384. |
 | [sha3](https://github.com/soramitsu/makoto-sha3) | SHA3-224/256/384/512, Keccak-256 and streaming SHAKE128/256. |
 | [simdutf8](https://github.com/soramitsu/makoto-simdutf8) | UTF-8 validity on a bounded byte span with scalar execution and native backend specialization. |
+| [sm2](https://github.com/soramitsu/makoto-sm2) | Verifies Iroha SM2 public keys, SM3 identity hashes and fixed-width signatures. |
+| [sm3](https://github.com/soramitsu/makoto-sm3) | Incremental SM3 with bounded range updates and non-destructive finalization. |
 | [soranet_pq](https://github.com/soramitsu/makoto-soranet-pq) | SoraNet ML-KEM suite selection and canonical public key, expanded secret key, pair and ciphertext checks. |
 | [toml](https://github.com/soramitsu/makoto-toml) | Bounded TOML 1.1 configuration reader with typed values, namespace validation and original value spans. |
 | [unicode_ident](https://github.com/soramitsu/makoto-unicode-ident) | Unicode 18 XID_Start and XID_Continue over the full scalar range. |
