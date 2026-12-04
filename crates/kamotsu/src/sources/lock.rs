@@ -4,7 +4,6 @@ use super::objects::{self, Pin};
 use super::LOCK_FILE;
 use crate::package::{graph, LoadError};
 use makoto_base::{digest, Digest, DigestKind};
-use ofuda::Snapshot;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path};
 
@@ -31,7 +30,7 @@ impl SourceLock {
 
     pub fn resolve(
         root: &str,
-        acquire: impl FnMut(&str) -> Result<(Pin, Snapshot), String>,
+        acquire: impl FnMut(&str) -> Result<(Pin, graph::Node), String>,
     ) -> Result<Self, String> {
         if !ofuda::names::is_package_name(root) {
             return Err(format!("invalid root package name `{root}`"));
@@ -107,13 +106,13 @@ impl SourceLock {
                 .packages
                 .get(name)
                 .ok_or_else(|| format!("{LOCK_FILE} has no pin for `{name}`"))?;
-            let mut snapshot = objects::load(store, name, pin)?.snapshot()?;
+            let mut node = objects::load(store, name, pin)?.node(name)?;
             if name == self.root {
                 if let Some(bytes) = proof_lock.take() {
-                    snapshot = snapshot.with_lock(bytes);
+                    node.snapshot = node.snapshot.with_lock(bytes);
                 }
             }
-            Ok((pin.clone(), snapshot))
+            Ok((pin.clone(), node))
         })?;
         let actual = graph.source_lock.as_ref().expect("pinned graph");
         if actual.packages.keys().ne(self.packages.keys()) {
@@ -149,7 +148,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    fn package(name: &str, deps: &[(&str, &str)]) -> (Pin, Snapshot) {
+    fn package(name: &str, deps: &[(&str, &str)]) -> (Pin, graph::Node) {
         let pin = Pin {
             url: format!("https://github.com/example/{name}.git"),
             revision: "1".repeat(40),
@@ -163,7 +162,12 @@ mod tests {
             ("Kamotsu.toml".to_owned(), text.into_bytes()),
             (format!("src/{name}.mkt"), vec![]),
         ];
-        (pin, Snapshot::from_files(files, None).unwrap())
+        let snapshot = ofuda::Snapshot::from_files(files, None).unwrap();
+        let node = graph::Node::from_snapshot(Path::new(name), snapshot, |_| {
+            Err("this fixture has no auxiliary inputs".into())
+        })
+        .unwrap();
+        (pin, node)
     }
 
     #[test]

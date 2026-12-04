@@ -37,6 +37,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [iroha_data_model](https://github.com/soramitsu/makoto-iroha-data-model) | Check the deployment identity and read creation time, lifetime and nonce. Compare the embedded payload of a signed envelope with a separately framed payload and encode the compact external-entrypoint hash input. Verify single Ed25519 transaction signatures against a pinned deployment. Stream compact signed blocks, check external entrypoint roots and directly hashed bundles, and reconstruct header hashes. |
 | [iroha_model_base](https://github.com/soramitsu/makoto-iroha-model-base) | Compact ChainId and Ed25519 PeerId encoding and decoding against Rust fixtures. |
 | [iroha_p2p](https://github.com/soramitsu/makoto-iroha-p2p) | Offline receive-credit offer framing and geometry checks. |
+| [iroha_pasta](https://github.com/soramitsu/makoto-iroha-pasta) | Pasta Fp and Fq field arithmetic, Pallas and Vesta group operations, and persistent RP57 Poseidon sponges for the PIPA-R verifier. [Generate the Vesta specialization](generators/iroha_pasta/README.md) |
 | [iroha_primitives](https://github.com/soramitsu/makoto-iroha-primitives) | Bounded ASCII chain label validation compared with Rust. |
 | [iroha_sumeragi](https://github.com/soramitsu/makoto-iroha-sumeragi) | Committee shape, exact quorum, signer bitmaps and certificate structure. |
 | [itoa](https://github.com/soramitsu/makoto-itoa) | Decimal ASCII formatting for signed and unsigned integers through 128 bits. |

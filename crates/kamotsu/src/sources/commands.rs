@@ -126,7 +126,7 @@ fn fetch_pins(
                     .get(name)
                     .ok_or_else(|| format!("catalog lacks required package `{name}`"))?;
                 let object = acquire(true, control, catalog, name, pin, online)?;
-                Ok((pin.clone(), object.snapshot()?))
+                Ok((pin.clone(), object.node(name)?))
             })?;
             (lock, true)
         }
@@ -292,7 +292,7 @@ fn update_pin(
             pin,
             online,
         )?;
-        Ok((pin.clone(), object.snapshot()?))
+        Ok((pin.clone(), object.node(name)?))
     })?;
     let after = new.graph(&location, control)?;
     let mut review = proposal(package, &old, &new, &before, &after)?;

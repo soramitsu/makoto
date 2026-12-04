@@ -29,6 +29,7 @@ pub mod certify;
 pub mod codes;
 pub mod commands;
 pub mod compiler;
+pub mod generator;
 pub mod history;
 pub mod identity;
 pub mod native;

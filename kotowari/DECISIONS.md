@@ -304,6 +304,14 @@ project owner.
   graph of repeated diamonds can exceed a 64-bit count. Arbitrary precision gives the
   exact answer while allowing the default output to show a bounded sample.
 
+- **D-68. Run package generators with the Wasmi interpreter.** A content-pinned
+  WebAssembly module receives only the byte buffers of declared inputs and the
+  names of declared outputs. Kamotsu supplies two file operations and bounds
+  guest memory, execution fuel and output size. The runtime uses integer-only
+  WebAssembly and a fixed import table. The lock pins Wasmi and its decoder.
+  Kamotsu uses the safe descriptor-relative filesystem APIs from `rustix` to
+  open package inputs and publish generated files under the chosen package.
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

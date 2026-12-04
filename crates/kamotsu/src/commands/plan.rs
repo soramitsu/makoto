@@ -9,6 +9,7 @@ use makoto_base::{Diagnostic, SourceMap, Span};
 use num_bigint::BigUint;
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{ErrorKind, Write};
 
@@ -107,7 +108,17 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
             "unresolved": ["compiler", "linker", "sdk", "inspector"],
         })
     };
-    let steps = build_steps(release, library);
+    let mut steps = build_steps(release, library);
+    if graph
+        .nodes
+        .values()
+        .any(|node| node.manifest.generator.is_some())
+    {
+        steps.insert(
+            0,
+            "reproduce declared generated sources from pinned tools and inputs",
+        );
+    }
     let human = ctx.reporter.format() == Format::Human;
     let mut packages = Vec::new();
     let edges: Vec<_> = graph
@@ -161,6 +172,17 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
             .map(|c| c.as_str())
             .collect();
         let policy_digest = node.policy.digest();
+        let generator = node.manifest.generator.as_ref().map(|recipe| {
+            let captured = node
+                .generator_files
+                .as_ref()
+                .expect("captured by discovery");
+            (
+                recipe,
+                format!("{:x}", Sha256::digest(&captured.tool)),
+                crate::generator::inputs_digest(&captured.inputs),
+            )
+        });
         if human {
             policies.entry(policy_digest).or_insert(&node.policy);
             let grants = if grants.is_empty() {
@@ -178,8 +200,15 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
                     pin.url, pin.revision, pin.sha256
                 ));
             }
+            if let Some((recipe, tool, inputs)) = generator {
+                ctx.reporter.text(format!(
+                    "    generator  {} (pin {}, observed {})\n    inputs  {} (pin {}, observed {})\n    outputs  {}\n",
+                    recipe.tool, recipe.tool_sha256, tool, recipe.inputs.join(", "),
+                    recipe.inputs_sha256, inputs, recipe.outputs.join(", ")
+                ));
+            }
         } else {
-            packages.push(json!({
+            let mut record = json!({
                 "name": name,
                 "version": node.manifest.version,
                 "kind": kind,
@@ -191,7 +220,15 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
                 "policy_digest": policy_digest.to_string(),
                 "policy_origins": origins,
                 "capabilities": grants,
-            }));
+            });
+            if let Some((recipe, tool, inputs)) = generator {
+                record["generator"] = json!({
+                    "tool": recipe.tool, "tool_sha256": recipe.tool_sha256, "actual_tool_sha256": tool,
+                    "inputs": recipe.inputs, "inputs_sha256": recipe.inputs_sha256, "actual_inputs_sha256": inputs,
+                    "outputs": recipe.outputs,
+                });
+            }
+            packages.push(record);
         }
     }
     if human {

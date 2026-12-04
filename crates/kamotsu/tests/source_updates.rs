@@ -441,3 +441,198 @@ fn workspace_plans_and_builds_pinned_and_editable_members() {
         assert_eq!(history["plan_digest"], plan["plan_digest"]);
     }
 }
+
+#[test]
+fn generator_planning_tracks_auxiliary_inputs_without_executing_the_tool() {
+    let temp = Dir::new("generator-graph");
+    let repos = temp.path().join("repos");
+    let root = repository(&repos, "consumer", &["leaf"]);
+    let leaf = repository(&repos, "leaf", &[]);
+    fs::create_dir(leaf.join("tools")).unwrap();
+    let tool = b"an invalid Wasm module";
+    let tool_digest = format!("{:x}", Sha256::digest(tool));
+    fs::write(leaf.join("tools/gen.wasm"), tool).unwrap();
+    fs::write(leaf.join("schema.txt"), b"a\n").unwrap();
+    let generator_manifest = |inputs: &str| {
+        format!("{}\n[generator]\ntool = \"tools/gen.wasm\"\ntool_sha256 = \"{tool_digest}\"\ninputs = [\"schema.txt\"]\ninputs_sha256 = \"{inputs}\"\noutputs = [\"src/leaf.mkt\"]\n", manifest("leaf", &[]))
+    };
+    fs::write(
+        leaf.join("Kamotsu.toml"),
+        generator_manifest(&"0".repeat(64)),
+    )
+    .unwrap();
+    let plan = |path: &Path| ok(kamotsu(path, &["plan", "--release"]), "plan");
+    let recipe = |p: &Value| {
+        p["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|package| package["name"] == "leaf")
+            .unwrap()["generator"]
+            .clone()
+    };
+    let first = plan(&root);
+    assert_eq!(recipe(&first)["actual_tool_sha256"], tool_digest);
+    fs::write(leaf.join("schema.txt"), b"b\n").unwrap();
+    let second = plan(&root);
+    assert_ne!(first["plan_digest"], second["plan_digest"]);
+    assert_ne!(
+        recipe(&first)["actual_inputs_sha256"],
+        recipe(&second)["actual_inputs_sha256"]
+    );
+    fs::write(
+        leaf.join("Kamotsu.toml"),
+        generator_manifest(recipe(&second)["actual_inputs_sha256"].as_str().unwrap()),
+    )
+    .unwrap();
+    let expected = recipe(&plan(&root));
+    assert_eq!(expected["inputs_sha256"], expected["actual_inputs_sha256"]);
+    // A generator on a transitive source library is compulsory for compilation.
+    let refused = kamotsu(&root, &["check"]);
+    assert_eq!(refused.code, 1, "{}", refused.summary());
+    assert!(
+        refused.summary().contains("generator for leaf"),
+        "{}",
+        refused.summary()
+    );
+    commit(&leaf);
+    let catalog_path = repos.join("sources.toml");
+    write_catalog(&catalog_path, &catalog(&repos, &["consumer", "leaf"]));
+    let control = temp.path().join("control");
+    fs::create_dir(&control).unwrap();
+    ok(
+        kamotsu(
+            &control,
+            &[
+                "fetch",
+                "--root",
+                "consumer",
+                "--catalog",
+                catalog_path.to_str().unwrap(),
+            ],
+        ),
+        "fetch",
+    );
+    fs::remove_dir_all(&repos).unwrap();
+    assert_eq!(recipe(&plan(&control)), expected);
+    let bundle = temp.path().join("exported");
+    assert_eq!(
+        kamotsu(&control, &["bundle", "export", bundle.to_str().unwrap()]).code,
+        0
+    );
+    let checked = kamotsu(&control, &["bundle", "verify", bundle.to_str().unwrap()]);
+    assert_eq!(checked.code, 1, "{}", checked.summary());
+    assert!(
+        checked.summary().contains("generator for leaf"),
+        "{}",
+        checked.summary()
+    );
+}
+
+#[test]
+fn pinned_release_reproduces_a_dependency_generator_after_relocation() {
+    let tmp = Dir::new("generated-dependency-release");
+    let upstream = tmp.path().join("catalog");
+    let root = repository(&upstream, "consumer", &["out"]);
+    let leaf = repository(&upstream, "out", &[]);
+    let tool = include_bytes!("fixtures/generator/copy.wasm");
+    let source = b"pub fn value() -> u8 { 12 }\n";
+    let stale = b"pub fn value() -> u8 { 11 }\n";
+    let output = leaf.join("src/out.mkt");
+    fs::write(&output, stale).unwrap();
+    fs::write(leaf.join("input.txt"), source).unwrap();
+    fs::write(leaf.join("copy.wasm"), tool).unwrap();
+    fs::write(leaf.join("src/out.spec.mkt"),
+        "pub fn value() -> u8 ensures result == 12;\nexample value() == 12;\nexample value() != 11;\n").unwrap();
+    let mut input_hash = Sha256::new();
+    input_hash.update(b"kamotsu.generator.inputs.v1\0input.txt\0");
+    input_hash.update(Sha256::digest(source));
+    let inputs_digest = format!("{:x}", input_hash.finalize());
+    let tool_digest = format!("{:x}", Sha256::digest(tool));
+    fs::write(leaf.join("Kamotsu.toml"), format!(
+        "{}\n[generator]\ntool = \"copy.wasm\"\ntool_sha256 = \"{tool_digest}\"\ninputs = [\"input.txt\"]\ninputs_sha256 = \"{inputs_digest}\"\noutputs = [\"src/out.mkt\"]\n",
+        manifest("out", &[])
+    )).unwrap();
+
+    for args in [
+        &["check"][..],
+        &["build", "--release", "--native-proofs"][..],
+    ] {
+        let refused = common::kamotsu_without_lean(&root, args);
+        assert_eq!(refused.code, 1, "{}", refused.summary());
+        assert!(
+            refused.summary().contains("src/out.mkt") && refused.summary().contains("differs"),
+            "{}",
+            refused.summary()
+        );
+        assert_eq!(fs::read(&output).unwrap(), stale);
+    }
+    assert!(!root.join("target/release").exists());
+    let generated = kamotsu(&leaf, &["generate"]);
+    assert_eq!(generated.code, 0, "{}", generated.summary());
+    assert_eq!(fs::read(&output).unwrap(), source);
+    let checked = common::kamotsu_without_lean(&root, &["check"]);
+    assert_eq!(checked.code, 0, "{}", checked.summary());
+    commit(&leaf);
+
+    let descriptor = upstream.join("sources.toml");
+    write_catalog(&descriptor, &catalog(&upstream, &["consumer", "out"]));
+    let control = tmp.path().join("control");
+    fs::create_dir(&control).unwrap();
+    let fetch = ok(
+        kamotsu(
+            &control,
+            &[
+                "fetch",
+                "--root",
+                "consumer",
+                "--catalog",
+                descriptor.to_str().unwrap(),
+            ],
+        ),
+        "fetch",
+    );
+    let lock = fetch["source_lock"].as_str().unwrap();
+    let why = ok(kamotsu(&control, &["why", "out"]), "why");
+    assert_eq!(why["paths"], serde_json::json!([["consumer", "out"]]));
+    fs::remove_dir_all(upstream).unwrap();
+    let release = ok(
+        common::kamotsu_without_lean(&control, &["build", "--release", "--native-proofs"]),
+        "release",
+    );
+    assert!(release["obligations"].as_u64().unwrap() > 0);
+    assert_eq!(
+        ok(
+            common::kamotsu_without_lean(&control, &["build", "--release", "--locked"]),
+            "release"
+        ),
+        release
+    );
+    let detached = tmp.path().join("detached");
+    fs::rename(
+        control.join("target/release").canonicalize().unwrap(),
+        &detached,
+    )
+    .unwrap();
+    fs::remove_dir_all(control).unwrap();
+    let verifier = tmp.path().join("verifier");
+    fs::create_dir(&verifier).unwrap();
+    let receipt = ok(
+        common::kamotsu_env(
+            &verifier,
+            &[
+                "verify",
+                detached.join("consumer.ofuda").to_str().unwrap(),
+                detached.join("consumer").to_str().unwrap(),
+                "--expect-source-lock",
+                lock,
+            ],
+            &[
+                ("PATH", verifier.to_str().unwrap()),
+                ("ELAN_HOME", verifier.to_str().unwrap()),
+            ],
+        ),
+        "verify",
+    );
+    assert_eq!(receipt["outcome"], "accepted");
+}

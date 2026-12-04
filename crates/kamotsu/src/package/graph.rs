@@ -35,6 +35,35 @@ pub(crate) struct Node {
     pub manifest: Manifest,
     pub policy: Policy,
     pub edges: Vec<Edge>,
+    pub generator_files: Option<GeneratorFiles>,
+}
+
+/// A generator receives exactly these captured bytes, regardless of whether its
+/// package came from an editable checkout or a rehashed Git object in a bundle.
+pub(crate) struct GeneratorFiles {
+    pub tool: Vec<u8>,
+    pub inputs: BTreeMap<String, Vec<u8>>,
+}
+
+impl GeneratorFiles {
+    fn capture(
+        snapshot: &Snapshot,
+        recipe: &ofuda::Generator,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Self, String> {
+        let mut get = |path: &str| {
+            let bytes = read(path)?;
+            if snapshot.get(path).is_some_and(|source| source != bytes) {
+                return Err(format!(
+                    "generator file `{path}` changed while taking the compiler snapshot"
+                ));
+            }
+            Ok(bytes)
+        };
+        let tool = get(&recipe.tool)?;
+        let inputs = crate::generator::collect_inputs(recipe, get)?;
+        Ok(Self { tool, inputs })
+    }
 }
 
 #[derive(Clone)]
@@ -48,10 +77,16 @@ pub(crate) struct Edge {
 impl Node {
     fn read(directory: &Path) -> Result<Self, LoadError> {
         let snapshot = ofuda::scan(directory).map_err(LoadError::without_map)?;
-        Self::from_snapshot(directory, snapshot)
+        Self::from_snapshot(directory, snapshot, |path| {
+            crate::generator::read_file(directory, path)
+        })
     }
 
-    fn from_snapshot(directory: &Path, snapshot: Snapshot) -> Result<Self, LoadError> {
+    pub(crate) fn from_snapshot(
+        directory: &Path,
+        snapshot: Snapshot,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Self, LoadError> {
         let mut map = SourceMap::new();
         let mut diagnostics = Diagnostics::new();
         let (manifest, kotowari) = read_metadata(&snapshot, &mut map, &mut diagnostics);
@@ -59,6 +94,17 @@ impl Node {
             return Err(LoadError { diagnostics, map });
         };
         let policy = Policy::package(&manifest, kotowari.as_ref());
+        let generator_files = manifest
+            .generator
+            .as_ref()
+            .map(|recipe| GeneratorFiles::capture(&snapshot, recipe, read))
+            .transpose()
+            .map_err(|error| {
+                LoadError::source(format!(
+                    "cannot capture generator for {}: {error}",
+                    manifest.name
+                ))
+            })?;
         let edges = manifest
             .dependencies
             .iter()
@@ -82,7 +128,38 @@ impl Node {
             manifest,
             policy,
             edges,
+            generator_files,
         })
+    }
+
+    /// Before the compiler consumes a source, replay its generator against the
+    /// captured input bytes. This never updates an editable tree or an object store.
+    pub(crate) fn check_generated(&self) -> Result<(), LoadError> {
+        if let Some(recipe) = &self.manifest.generator {
+            let files = self
+                .generator_files
+                .as_ref()
+                .expect("captured by graph discovery");
+            let outputs =
+                crate::generator::execute(recipe, &files.tool, &files.inputs).map_err(|error| {
+                    LoadError::source(format!("generator for {}: {error}", self.manifest.name))
+                })?;
+            for path in &recipe.outputs {
+                let output = outputs.get(path).ok_or_else(|| {
+                    LoadError::source(format!(
+                        "generator for {} did not produce `{path}`",
+                        self.manifest.name
+                    ))
+                })?;
+                if self.snapshot.get(path) != Some(output.as_slice()) {
+                    return Err(LoadError::source(format!(
+                        "generated source `{path}` in {} differs from the pinned generator's output; run `kamotsu generate` in its editable checkout",
+                        self.manifest.name
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -106,17 +183,16 @@ pub(crate) fn discover(root: &Path) -> Result<Graph, LoadError> {
 pub(crate) fn pinned_graph(
     root: &str,
     store: Option<&Path>,
-    mut acquire: impl FnMut(&str) -> Result<(Pin, Snapshot), String>,
+    mut acquire: impl FnMut(&str) -> Result<(Pin, Node), String>,
 ) -> Result<Graph, LoadError> {
     let mut packages = BTreeMap::new();
     let mut read = |logical: &Path| {
         let name = logical.to_str().expect("package names are ASCII");
-        let (pin, snapshot) = acquire(name).map_err(LoadError::source)?;
+        let (pin, mut node) = acquire(name).map_err(LoadError::source)?;
         pin.validate(name).map_err(LoadError::source)?;
-        let directory = store
+        node.directory = store
             .map(|s| s.join(&pin.sha256))
             .unwrap_or_else(|| logical.to_owned());
-        let node = Node::from_snapshot(&directory, snapshot)?;
         if node.manifest.name != name {
             return Err(LoadError::source(format!(
                 "pin for `{name}` contains package `{}`",

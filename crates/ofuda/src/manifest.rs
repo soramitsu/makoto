@@ -49,6 +49,9 @@ use crate::{codes, into_diagnostics, names, Capability, EDITION, FUTURE_CAPABILI
 use makoto_base::{Diagnostic, Diagnostics, FileId, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod generator;
+pub use generator::Generator;
+
 /// A parsed, valid manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
@@ -66,6 +69,8 @@ pub struct Manifest {
     pub proof_profile: Option<String>,
     /// Flat modules owned by a source library. Absent for a binary package.
     pub library: Option<BTreeSet<String>>,
+    /// The pinned generator that reproduces the declared checked-in sources.
+    pub generator: Option<Generator>,
     /// Local package name to source directory, relative to the declaring manifest.
     pub dependencies: BTreeMap<String, String>,
     /// Location of each local dependency's declaration in this manifest.
@@ -114,7 +119,7 @@ impl Manifest {
     }
 }
 
-const ROOT_TABLES: &[&str] = &["package", "toolchain", "dependencies", "library", "verification", "capabilities"];
+const ROOT_TABLES: &[&str] = &["package", "toolchain", "dependencies", "library", "verification", "capabilities", "generator"];
 const REQUIRED_KEYS: &[&str] = &[
     "memory_safety",
     "arithmetic_safety",
@@ -261,6 +266,8 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
         }
     }
 
+    let generator = find(&root, "generator").and_then(|entry| generator::parse(&mut cx, entry));
+
     // [verification]
     let mut verification = Verification::default();
     if let Some(ve) = find(&root, "verification") {
@@ -310,6 +317,7 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
             verification,
             capabilities,
             library,
+            generator,
             dependencies,
             dependency_spans,
         }),

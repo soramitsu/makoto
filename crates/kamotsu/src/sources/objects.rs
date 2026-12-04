@@ -125,6 +125,20 @@ fn check_path(name: &OsStr) -> Result<()> {
 }
 
 impl Object {
+    /// Source modules and auxiliary generator files must come from the very
+    /// same rehashed Git object. The logical directory need not exist.
+    pub(crate) fn node(&self, name: &str) -> Result<crate::package::graph::Node> {
+        crate::package::graph::Node::from_snapshot(Path::new(name), self.snapshot()?, |path| {
+            self.files
+                .get(OsStr::new(path))
+                .map(|blob| blob.bytes.clone())
+                .ok_or_else(|| {
+                    format!("pinned package `{name}` lacks declared generator file `{path}`")
+                })
+        })
+        .map_err(|err| err.diagnostics.render(&err.map))
+    }
+
     fn digest(&self) -> String {
         let mut hash = Sha256::new();
         for (name, blob) in &self.files {

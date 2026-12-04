@@ -168,6 +168,10 @@ enum Candidate {
     Script { module: String, item: String },
 }
 
+pub(crate) fn is_module_source_path(path: &str) -> bool {
+    matches!(classify(path), Ok(Candidate::Src { .. }))
+}
+
 fn classify(path: &str) -> Result<Candidate, Diagnostic> {
     if !path.is_ascii() {
         return Err(dummy(codes::INVALID_NAME, format!("`{path}` is not an ASCII path; source names derive from ASCII identifiers")));

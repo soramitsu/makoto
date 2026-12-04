@@ -163,6 +163,8 @@ The last command works after moving the bundle. Supply `--expect-source-lock DIG
 to check it against the source lock you reviewed. A pinned release ships the same
 source bundle beside its Ofuda and evidence. [Package management and verification](docs/design/kamotsu-package-management.md)
 
+The catalog-pinned `iroha_pasta` package ships its own Wasm generator. Run `kamotsu --package libraries/iroha_pasta generate --check` to reproduce its Vesta source and specification. [Fresh checkout instructions](libraries/generators/iroha_pasta/README.md)
+
 Ordinary compilation tries the embedded checker first. A package configured for
 the Lean-backed profile can fall back to its proof scripts and pinned Lean 4.30.0
 toolchain. To build its formal libraries, run `(cd formal/lean && lake build)`.

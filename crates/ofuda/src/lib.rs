@@ -43,7 +43,7 @@ pub use inventory::{
     Snapshot, SourceRecord,
 };
 pub use lock::{Lock, LockEntry, ProofRef};
-pub use manifest::{parse_manifest, Manifest, Verification};
+pub use manifest::{parse_manifest, Generator, Manifest, Verification};
 pub use names::{Family, ObligationClass, ObligationId};
 pub use ofuda::{read_ofuda, Ofuda};
 pub use policy::{

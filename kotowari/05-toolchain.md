@@ -55,6 +55,9 @@ and produces an Ofuda.
 | `kamotsu plan [--release]` | inspect the root's selected source packages, dependency declarations, policies and build steps | yes |
 | `kamotsu why <package> [--all-paths]` | show how the root reaches the selected package and where each dependency is declared | yes |
 | `kamotsu why --rebuild <step>` | explain the last build attempt for this root, including changed inputs and native proof work | yes |
+| `kamotsu generate` | reproduce the editable root’s declared source files and replace changed outputs | yes |
+| `kamotsu generate --check` | rerun the pinned generator and compare every output with the package sources | yes |
+| `kamotsu generate --inputs-digest` | print the raw SHA-256 pin for the declared input tree | yes |
 | `kamotsu fetch [--root NAME] [--catalog FILE] [--online]` | import exact Git sources for a root, or verify and refill an existing source lock | yes |
 | `kamotsu update NAME --catalog FILE (--preview \| --apply DIGEST) [--online]` | review the named package update or apply the reviewed proposal | yes |
 | `kamotsu bundle export DIR` | export the full pinned source graph to a new directory | yes |
@@ -268,6 +271,32 @@ directory to check an independently reviewed source selection, replay the eviden
 and reproduce the artifact. The bundle alone can be checked before a release with
 `bundle verify`. The digest identifies the selected bytes and declared origins.
 Authenticating a publisher requires a separate trust mechanism.
+
+### Restricted source generators
+
+A package can declare one WebAssembly generator. For example, `iroha_pasta` derives its Vesta curve implementation and specification from Pallas. Its reviewed recipe is below. [Vesta source, tool and reproduction instructions](../libraries/generators/iroha_pasta/README.md)
+
+```toml
+[generator]
+tool = "tools/vesta.wasm"
+tool_sha256 = "dfb4c3fa464afc38841fd62ef0471eb714053f769fec04c2bf1342e9bd8c31aa"
+inputs = ["src/pallas.mkt", "src/pallas.spec.mkt"]
+inputs_sha256 = "3421309551127b60bc12c915d4593db88846809567dd98f62ca07854cafb50be"
+outputs = ["src/vesta.mkt", "src/vesta.spec.mkt"]
+```
+
+The tool pin is SHA-256 of the raw module. The input pin hashes the ASCII domain `kamotsu.generator.inputs.v1` followed by one zero byte. For each declared input in bytewise path order, append its UTF-8 path, one zero byte and the raw 32-byte SHA-256 of its contents. Paths are relative to the package and disjoint across the tool, inputs and outputs. Outputs must be ordinary `src/<module>.mkt` files or their `.spec.mkt` or `.proof.mkt` companions.
+
+After an intentional input change, review the digest from `generate --inputs-digest`, update the manifest pin and run `generate`. The guest produces all outputs in memory. Kamotsu publishes them only after successful completion and checks destination paths using directory descriptors. `generate --check` works in both editable and pinned roots. Each normal compilation, release and independent verification reruns generators for the packages in the graph and compares their results to the exact source bytes being compiled. Pinned bundles supply their own tools and inputs. `plan` reports declared and observed pins without running generators.
+
+The tool exports linear `memory` and a `generate() -> ()` function. It runs in the integer-only Wasmi interpreter. Its complete external interface consists of two `(i32, i32, i32, i32) -> i32` imports. Pointers address guest memory, paths are exact UTF-8 byte strings, and lengths are in bytes.
+
+| Import | Operation |
+| --- | --- |
+| `kamotsu.read(path_ptr, path_len, dst_ptr, capacity)` | Return the complete declared input’s length and copy up to `capacity` bytes from its start. Zero capacity queries the length. |
+| `kamotsu.write(path_ptr, path_len, src_ptr, length)` | Replace a declared output buffer with `length` bytes, returning that length. The generator must supply every declared output. |
+
+An undeclared path traps and discards the run. The guest has no WASI imports or access to host paths, environment variables, processes, network, clocks or randomness. Each run permits up to 8 MiB of tool bytes, 32 MiB of input, 16 MiB of output, 32 MiB of guest memory, 64 MiB of cumulative host I/O and 50 million units of execution fuel.
 
 ## 4. `Kamotsu.lock`
 

@@ -26,6 +26,7 @@ pub(super) fn compile_graph(control: &Path, mut graph: graph::Graph) -> Result<P
     let source_lock = graph.source_lock.take();
     let mut checked = BTreeMap::<String, Closure>::new();
     for node in graph.into_dependency_order() {
+        node.check_generated()?;
         let mut closure = Closure::new();
         for edge in &node.edges {
             closure.extend(

@@ -14,7 +14,8 @@ fn record_digest(kind: DigestKind, record: Value) -> Digest {
 }
 
 fn file_digests(node: &Node) -> Vec<(&str, Digest)> {
-    node.snapshot
+    let mut files: Vec<_> = node
+        .snapshot
         .paths()
         .map(|path| {
             let bytes = node
@@ -23,7 +24,22 @@ fn file_digests(node: &Node) -> Vec<(&str, Digest)> {
                 .expect("path from the same immutable snapshot");
             (path, digest(DigestKind::Source, bytes))
         })
-        .collect()
+        .collect();
+    if let (Some(recipe), Some(captured)) = (&node.manifest.generator, &node.generator_files) {
+        let tool = (recipe.tool.as_str(), captured.tool.as_slice());
+        for (path, bytes) in std::iter::once(tool).chain(
+            captured
+                .inputs
+                .iter()
+                .map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
+        ) {
+            if node.snapshot.get(path).is_none() {
+                files.push((path, digest(DigestKind::Source, bytes)));
+            }
+        }
+        files.sort_unstable_by_key(|(path, _)| *path);
+    }
+    files
 }
 
 fn snapshot_digest(files: &[(&str, Digest)]) -> Digest {

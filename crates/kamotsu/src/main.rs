@@ -15,6 +15,8 @@ commands:
   plan [--release]                   show selected sources, dependencies, and build steps
   why <package> [--all-paths]        trace dependency paths and their declarations
   why --rebuild <step>               explain a step in this root's latest build
+  generate [--check | --inputs-digest]
+                                     reproduce declared sources, check them, or print the input pin
   fetch [--catalog <sources.toml>] [--root <name>] [--online]
                                      import exact Git pins into a source control directory
   update <package> --catalog <file> (--preview | --apply <proposal-digest>) [--online]
@@ -195,6 +197,16 @@ fn real_main(args: Vec<String>) -> i32 {
         Ok(positional)
     };
     match command.as_str() {
+        "generate" => {
+            use kamotsu::generator::{self, Mode};
+            let mode = match args {
+                [] => Mode::Write,
+                [arg] if arg == "--check" => Mode::Check,
+                [arg] if arg == "--inputs-digest" => Mode::InputsDigest,
+                _ => return usage("generate accepts --check or --inputs-digest"),
+            };
+            generator::command(&ctx, mode)
+        }
         "new" => match args {
             [name] => commands::new::run(&ctx, name),
             _ => usage("`kamotsu new` takes exactly one package name"),
