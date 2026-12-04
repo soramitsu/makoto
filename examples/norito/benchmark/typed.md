@@ -5,7 +5,7 @@ Run from the Makoto repository with an adjacent Iroha checkout.
 ```sh
 cargo build --release --locked -p makotoc
 python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance --makotoc target/release/makotoc --samples 31 --mib 8
-python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance --makotoc target/release/makotoc --samples 15 --mib 4 --prevalidated-sweep
+python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance --makotoc target/release/makotoc --processes 7 --samples 31 --mib 4 --prevalidated-sweep
 python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance --makotoc target/release/makotoc --samples 9 --mib 4 --source-utf8
 python3 examples/norito/conformance/utf8.py
 ```
@@ -37,42 +37,46 @@ Both sides rotate through 16 owned inputs and reuse output storage. Preparation,
 
 The compiler follows the output slice from the writer into the frame checksum. When the copied text is the checksum range's exact suffix, it folds the length prefix and then computes the rest of CRC64-XZ while copying the text. This saves a second read of the destination. Each call recomputes the checksum. The [compiler notes](../../../crates/makoto-cgen/NOTES.md) describe when intervening operations require the copy to finish earlier.
 
-On December 3, 2026, the main comparison used 31 alternating pairs of 8 MiB per implementation. Times below are median nanoseconds per complete compact frame. Speedup divides Rust thread CPU time by Makoto thread CPU time. Makoto took less thread CPU time in all 124 pairs and less elapsed time in 117. Elapsed measurements include scheduling delays on this shared machine.
+On December 3, 2026, the main comparison used 31 alternating pairs of 8 MiB per implementation. Times below are median nanoseconds per complete compact frame. Speedup divides Rust thread CPU time by Makoto thread CPU time. Makoto took less thread CPU time in 124 of 124 pairs and less elapsed time in 110 of 124.
 
 | Bytes | Text | Makoto CPU | Rust CPU | Speedup | Makoto elapsed | Rust elapsed |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 64 | ASCII | 33.23 | 97.67 | 2.94× | 34.25 | 101.94 |
-| 64 | Multilingual | 33.34 | 100.40 | 3.01× | 33.41 | 517.78 |
-| 4,096 | ASCII | 171.75 | 301.84 | 1.76× | 171.57 | 304.10 |
-| 4,096 | Multilingual | 146.24 | 246.26 | 1.68× | 146.10 | 246.05 |
+| 64 | ASCII | 28.39 | 85.57 | 3.01× | 28.77 | 442.14 |
+| 64 | Multilingual | 28.63 | 85.88 | 3.00× | 28.74 | 467.86 |
+| 4,096 | ASCII | 144.57 | 252.10 | 1.74× | 145.45 | 251.91 |
+| 4,096 | Multilingual | 150.51 | 246.87 | 1.64× | 150.33 | 246.74 |
 
-The run used Apple Clang 21.0.0, rustc 1.99.1 and Iroha `b8a14c8a1257` with the Zstandard dictionary builder enabled. The Makoto compiler SHA-256 was `2deabedc957c009de41644bd67adbc6d7ed2ef90197af1815cdb09d289303d24`. The benchmark Core SHA-256 was `2f1f3f4f428f1311e14566262c487da287dc7a33e58ff01545b311d3cc361d82`.
+Both runs used Apple Clang 21.0.0 and rustc 1.99.1 on the same M4 Max. The runner recorded Iroha `de9ae2fce1a75f4b8c59f15b752c1afa5eb6b80e` with local Norito source SHA-256 `c31d97c4472ee7a42f9563b2f60d737c385d9796be53112bd9e28fcc48ab796c`. It linked a private copy of the release Rust library with SHA-256 `4e39cd7fe387e35c92282d5793e1f6ec6e7e51e8f2d37c3ea7be5c51093d5ca8`. The Makoto compiler executable SHA-256 was `5f08b73d674c3aae882003f06eb3b6ebac3f5074675e68ba5809ee9ac144bb47`. The benchmark Core digest was `sha256:2f1f3f4f428f1311e14566262c487da287dc7a33e58ff01545b311d3cc361d82`.
+
+### Timed executable used for native verification
+
+On December 3, a fresh seven-process run retained the exact executable through `--save-binary`. Its SHA-256 was `08593c519911419f1d049171d93e44dddc3a7b969a6b95144a694c0041c8528f`. Median thread CPU and elapsed times favored Makoto in all 182 process/case combinations. Across the 26 combinations of input size and text, the median of the seven process CPU speedups ranged from **1.42× to 3.01×**. Each implementation reused its output and received prevalidated strings. The [linked verification guide](../../../formal/native/README.md) gives the command for checking the saved executable.
 
 ### Prefix and checksum boundaries
 
-The separate `--prevalidated-sweep` run used 15 alternating pairs of 4 MiB per implementation at each size. It checked the complete output against Rust before timing. Makoto used less thread CPU time in all 390 pairs and less elapsed time in 366. Both clocks favored Makoto by median in each of the 26 cases. The table shows thread CPU nanoseconds per frame.
+For the saved executable, each process compared the wire bytes and timed 31 alternating pairs of 4 MiB per case. Makoto finished faster in 5,641 of the 5,642 individual pairs on each clock. The table gives median thread CPU nanoseconds per frame across seven processes, with the median of their seven Rust-to-Makoto speedup ratios. Elapsed time includes scheduling delays on the shared host.
 
 | Bytes | ASCII Makoto | ASCII Rust | Speedup | Multilingual Makoto | Multilingual Rust | Speedup |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 | 32.49 | 99.25 | 3.05× | 29.53 | 92.14 | 3.12× |
-| 127 | 36.20 | 99.36 | 2.74× | 36.23 | 106.40 | 2.94× |
-| 128 | 29.81 | 95.14 | 3.19× | 29.47 | 98.29 | 3.34× |
-| 255 | 38.28 | 98.01 | 2.56× | 43.87 | 108.62 | 2.48× |
-| 256 | 39.26 | 112.68 | 2.87× | 35.83 | 116.15 | 3.24× |
-| 511 | 54.90 | 104.60 | 1.91× | 64.05 | 117.68 | 1.84× |
-| 1,023 | 75.25 | 128.74 | 1.71× | 77.94 | 143.17 | 1.84× |
-| 4,095 | 197.10 | 363.65 | 1.85× | 199.67 | 283.69 | 1.42× |
-| 4,096 | 175.01 | 296.18 | 1.69× | 171.47 | 284.75 | 1.66× |
-| 4,097 | 149.68 | 249.76 | 1.67× | 174.69 | 312.97 | 1.79× |
-| 16,383 | 622.88 | 1,155.93 | 1.86× | 702.64 | 1,076.82 | 1.53× |
-| 16,384 | 620.93 | 1,169.92 | 1.88× | 633.63 | 1,098.14 | 1.73× |
-| 65,492 | 2,619.80 | 5,075.52 | 1.94× | 2,951.83 | 5,748.70 | 1.95× |
+| 64 | 17.57 | 52.45 | 2.99× | 18.07 | 52.75 | 2.94× |
+| 127 | 20.57 | 55.40 | 2.72× | 19.89 | 56.80 | 2.76× |
+| 128 | 19.11 | 56.84 | 2.99× | 18.99 | 56.30 | 3.01× |
+| 255 | 24.38 | 57.57 | 2.35× | 24.35 | 56.98 | 2.36× |
+| 256 | 21.99 | 58.56 | 2.69× | 21.93 | 58.17 | 2.68× |
+| 511 | 29.91 | 62.45 | 2.06× | 30.41 | 64.29 | 2.09× |
+| 1,023 | 40.46 | 72.95 | 1.77× | 41.09 | 73.67 | 1.80× |
+| 4,095 | 104.65 | 147.01 | 1.42× | 103.47 | 146.20 | 1.42× |
+| 4,096 | 91.92 | 151.65 | 1.63× | 90.86 | 146.24 | 1.62× |
+| 4,097 | 88.87 | 155.63 | 1.68× | 92.66 | 155.67 | 1.68× |
+| 16,383 | 360.02 | 557.13 | 1.55× | 357.75 | 555.99 | 1.56× |
+| 16,384 | 330.89 | 594.08 | 1.75× | 333.82 | 595.70 | 1.73× |
+| 65,492 | 1,477.86 | 2,455.73 | 1.68× | 1,489.58 | 2,494.78 | 1.68× |
 
-These results cover repeated writes of prepared strings on this host. Input construction, other schemas and other processors can change the comparison.
+In the ARM64 CRC64 kernel’s 256-byte loop, each half loads eight 16-byte blocks before copying them. Earlier interleaved loads and stores made the 16,383-byte case sensitive to the destination allocation. On four separately selected slow buffers, holding the addresses fixed and then retiming showed the grouped loads reduced median CPU time by 1.32–1.41×. One faster buffer showed a 6.1% regression against the earlier Makoto kernel. In a separate comparison using identical live buffers for all three implementations, the earlier Makoto loop lost to Rust on three of 144 case medians. The grouped loop beat Rust on all 144. These observations measure allocation effects on this host.
 
 ## Raw input and borrowed reads
 
-The `--source-utf8` control used nine alternating pairs of 4 MiB per implementation. The last column disables UTF-8 specialization in a second build of the same generated C. Both builds retain hardware CRC and run the wire checks before timing. Values are median thread CPU nanoseconds per frame.
+An earlier `--source-utf8` control used nine alternating pairs of 4 MiB per implementation. The last column disables UTF-8 specialization in a second build of the same generated C. Both builds retain hardware CRC and run the wire checks before timing. Values are median thread CPU nanoseconds per frame.
 
 | Bytes | Text | Operation | Makoto | Rust | Makoto with source UTF-8 loops |
 | ---: | --- | --- | ---: | ---: | ---: |

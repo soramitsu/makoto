@@ -14,15 +14,9 @@ python3 examples/norito/conformance/compare.py --iroha ../iroha
 
 The sample frames and decodes the UTF-8 string `Norito 誠` under Rust's `alloc::string::String` identity. The comparison tool asks the local Rust crate to generate frames, encodes the same typed values independently in Makoto, compares every byte, and sends the Makoto output to the Rust typed decoder. It also presents corrupted frames and malformed payloads with valid checksums to both implementations.
 
-On December 3, 2026, both the Makoto interpreter and checked native executable matched 102 Rust frames byte for byte across the three layouts and agreed on 18 rejections. The set includes empty collections, 127- and 128-byte strings, a derived enum with tag 300, and a map with numeric keys. The comparison was repeated with the local Rust checkout based on Iroha commit `b8a14c8a1257`, with the Zstandard dictionary builder enabled for the wire archive.
+Both the Makoto interpreter and the checked native executable matched 102 Rust frames byte for byte across the three layouts and agreed on 18 rejections. The set includes empty collections, 127- and 128-byte strings, a derived enum with tag 300, and a map with numeric keys.
 
-Both Makoto modes also matched eight Rust text literals byte for byte and
-agreed on twelve rejected spellings. Both formatters can emit an empty body,
-which both parsers reject. The checksum uses four uppercase hexadecimal
-digits after `#`. Both writers spell the example
-`x:6#01FE`. Rust also reads `x:6#+1FE` because its hexadecimal integer parser
-accepts a leading plus sign. Makoto requires the canonical four digits. The
-driver reports this difference separately from shared rejections.
+Both Makoto modes also matched ten Rust text literals byte for byte and agreed on thirteen rejected spellings in the December 3, 2026 comparison. This run used the local Rust checkout with canonical checksum parsing and Zstandard dictionary building enabled. Both formatters accept an empty body and both parsers require a nonempty body. A checksum has four uppercase ASCII hexadecimal digits, including leading zeroes. Both parsers accept `x:6#01FE` and reject `x:6#+1FE`. The valid cases cover CRC values `0000` and `FFFF`. The Rust snapshot used for the original Norito certificate accepted a leading plus sign. The current Rust parser checks each checksum digit against the documented alphabet.
 
 ## Using the codec
 
@@ -54,17 +48,23 @@ The package targets the uncompressed binary format. Rust also provides Zstandard
 
 The [signed Norito revision](https://github.com/soramitsu/makoto-norito/tree/5d44e69281dcc1b52056e0fe1913ba0489f5c8ad) passed all **2,747 source obligations** with none assumed or open. The package requires memory safety, arithmetic safety, functional correctness, concurrency safety and verified dependencies. The proof covers the declared contracts, including SHA-2, SIMD UTF-8, tests and examples.
 
-Independent verification regenerated the goals, replayed every proof without search or cached verdicts and reproduced the canonical Core artifact byte for byte. At stage S0, native code generation remains trusted. The [verification guide](https://github.com/soramitsu/makoto-norito/tree/5d44e69281dcc1b52056e0fe1913ba0489f5c8ad#norito-source-verification) lists the obligations by module, certificate identity, trust boundary and replay commands.
+With automatic CRC-16 selection and grouped ARM64 copies enabled in the compiler, a fresh checkout of the three signed library revisions regenerated all 2,747 goals from 396 source files. Independent verification replayed every proof without search or cached verdicts and reproduced the canonical Core artifact byte for byte. The certificate is `sha256:a4a35d2ad329cc30b06c5854994f541d511fa4597dc8cbed3b3b4ab020e562b8` for toolchain `sha256:acf10288a80aabfc67c9c6640d40831c18684879532d0c15740afe0fcdb30542`. The [signed source verification guide](https://github.com/soramitsu/makoto-norito/tree/5d44e69281dcc1b52056e0fe1913ba0489f5c8ad#norito-source-verification) lists the contracts by module and gives the replay commands.
+
+At stage S0, native code generation remains trusted. Separate Lean proofs cover the [literal CRC-16 kernels](../../formal/lean/README.md#norito-literal-crc-16) and the [ARM64 copy and checksum lanes](../../formal/lean/README.md#grouped-crc64-copies-on-arm64).
+
+The [linked ARM64 verifier](../../formal/native/README.md) replays the source certificate and checks the actual Darwin library instructions. All 11,400 instructions in its 150 linked routines passed the control-flow and stack checks. The checked call graph has at most four nested internal calls. Its largest combined frame uses 131,504 bytes in the owned Text test, excluding stack used inside Darwin imports. All 147 concrete Core entries, including 82 public entries and 28 tests, passed their return and memory-effect checks on the recorded input domains. The three additional native routines have checks for the library entry adapter, CRC64 copy and literal validation cache. Saniwa also replays thirteen native proof objects bound to the exact image, canonical Core and Ofuda. A separate release-mode run checked control flow and stack use for all 11,141 instructions and established return proofs for 23 of 147 Core entries. Whole-package S3 remains open for the remaining release functions, call-domain composition, progress and fault correspondence, and replay of the full native witness for the shipped artifact.
 
 ## Performance comparison
 
 The [native benchmark](benchmark/README.md) compares checked Makoto with the Rust implementation on prepared 64-byte and 4,096-byte payloads. It checks complete frames before timing. Pass `--read` for borrowed validation, or `--portable` to compare both implementations with hardware CRC disabled. Run it from the repository root.
 
-The [typed string comparison](benchmark/typed.md) measures complete frames with prevalidated inputs on both sides, raw bytes on both sides and borrowed reads. On the M4 Max the prevalidated Makoto writer used less thread CPU time for both 64-byte and 4 KiB strings in the measured runs with copy and checksum fusion. The comparison excludes constructing either owned input.
+The [typed string comparison](benchmark/typed.md) measures complete frames with prevalidated inputs on both sides, raw bytes on both sides and borrowed reads. On the M4 Max, seven fresh processes each encoded 26 prevalidated ASCII and multilingual cases from 64 to 65,492 bytes. Makoto had lower median thread CPU and elapsed times in all 182 comparisons. The per-case median CPU speedups ranged from 1.40× to 2.90×. Both timings exclude constructing the owned input and reuse the output buffer.
 
 For repeated writes, initialize `let mut value = text::empty();` and check the Boolean returned by `text::assign(&mut value, &bytes)`. Success validates and copies the input once. Failure preserves the previous value. Pass `&value` to `encoder::write_text` or `text::write`. Each value reserves 65,535 bytes plus a length and padding. Use `encoder::write_string` when retaining that storage would cost more than validating the next write. Makoto source verification bounds each slice at 65,535 bytes. A compact String frame with a 40-byte header and a three-byte length therefore fits up to 65,492 text bytes in one output slice.
 
-The [receipt benchmark](benchmark/typed_batch.md) writes compact records with a changing counter and a shared text field. For 32 records with 4 KiB of multilingual text, the compiler reduced the number of UTF-8 scans from 33 to one. Each record still has its own checksum. Starting from raw bytes, Makoto took 415 ns of thread CPU time per record and Rust took 628 ns. Median elapsed times were 481 ns and 1,084 ns respectively.
+The [literal benchmark](benchmark/literal.md) measures formatting and borrowed parsing with both raw bytes and prevalidated Rust strings. Its scalar control runs the checked Makoto bit loop from the same generated C.
+
+The [Receipt benchmark](benchmark/typed_batch.md) writes compact records with a changing counter and a shared text field. With validated inputs on both sides, 32 receipts with 4 KiB of multilingual text took 143.25 ns of thread CPU time per frame in Makoto and 357.56 ns in Rust on the M4 Max. Each frame has its own checksum.
 
 ```sh
 python3 examples/norito/benchmark/compare.py --iroha ../iroha

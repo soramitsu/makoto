@@ -1,4 +1,5 @@
 //! Whole-frame operations on typed Norito String values.
+mod prepared;
 #[expect(
     dead_code,
     reason = "the String workload uses the timing loop without the CRC microbenchmark"
@@ -12,12 +13,11 @@ use norito::{
     },
     schema::identity::frame_hash,
 };
-use std::{ffi::c_void, hint::black_box, ptr::NonNull};
+use prepared::Prepared;
+use std::{ffi::c_void, hint::black_box};
 use timing::{compare_size, time};
 
 unsafe extern "C" {
-    fn makoto_prepare(data: *const u8, len: usize) -> *mut c_void;
-    fn makoto_free(value: *mut c_void);
     fn makoto_encode_prepared(
         out: *mut u8,
         cap: usize,
@@ -37,15 +37,7 @@ unsafe extern "C" {
     fn makoto_borrow_text(frame: *const u8, len: usize, schema: *const u8, align: usize) -> usize;
 }
 
-// The adapter owns a Makoto Text. It holds only validated bytes and their length.
-// Every timed call still writes the prefix, copies the bytes and computes the CRC.
-struct Prepared(NonNull<c_void>);
 impl Prepared {
-    fn new(bytes: &[u8]) -> Option<Self> {
-        // Makoto takes an owned copy during this call.
-        NonNull::new(unsafe { makoto_prepare(bytes.as_ptr(), bytes.len()) }).map(Self)
-    }
-
     fn encode(&self, codec: &TextCodec, out: &mut [u8]) -> usize {
         // The private pointer remains live and read-only throughout encoding.
         unsafe {
@@ -53,15 +45,10 @@ impl Prepared {
                 out.as_mut_ptr(),
                 out.len(),
                 codec.hash.as_ptr(),
-                self.0.as_ptr(),
+                self.as_ptr(),
                 codec.align,
             )
         }
-    }
-}
-impl Drop for Prepared {
-    fn drop(&mut self) {
-        unsafe { makoto_free(self.0.as_ptr()) };
     }
 }
 

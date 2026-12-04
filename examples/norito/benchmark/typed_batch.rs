@@ -1,4 +1,5 @@
 //! Whole compact Receipt frames with one shared text and changing counters.
+mod prepared;
 #[expect(
     dead_code,
     reason = "this workload uses the common timers without a CRC microbenchmark"
@@ -9,7 +10,8 @@ use norito::{
     core::{archived_payload_align, to_bytes_in},
     schema::identity::frame_hash,
 };
-use std::hint::black_box;
+use prepared::Prepared;
+use std::{ffi::c_void, hint::black_box};
 use timing::{compare, time};
 
 #[derive(NoritoSerialize)]
@@ -37,6 +39,16 @@ impl NoritoSchema for Receipt<'_> {
 }
 
 unsafe extern "C" {
+    fn makoto_prepared_receipt_batch(
+        out: *mut u8,
+        cap: usize,
+        schema: *const u8,
+        value: *const c_void,
+        align: usize,
+        expected: usize,
+        first: u64,
+        count: usize,
+    ) -> u64;
     fn makoto_receipt_batch(
         out: *mut u8,
         cap: usize,
@@ -89,6 +101,22 @@ impl Codec {
         }
     }
 
+    fn makoto_prepared(&self, text: &Prepared, out: &mut [u8], first: u64, count: usize) -> u64 {
+        // The Text and schema stay live and disjoint from the output slice.
+        unsafe {
+            makoto_prepared_receipt_batch(
+                out.as_mut_ptr(),
+                out.len(),
+                self.hash.as_ptr(),
+                text.as_ptr(),
+                self.align,
+                self.size,
+                first,
+                count,
+            )
+        }
+    }
+
     fn rust(&self, text: &str, out: &mut Vec<u8>, first: u64, count: usize) -> u64 {
         let mut sum = 0u64;
         for n in 0..count {
@@ -100,7 +128,7 @@ impl Codec {
         sum
     }
 
-    fn check(&self, text: &str, batch: usize) {
+    fn check(&self, text: &str, prepared: &Prepared, batch: usize) {
         let mut actual = vec![0xa5; self.size];
         let mut expected = Vec::with_capacity(self.size);
         // Check every output in the sequence, including an unsigned counter wrap.
@@ -109,6 +137,12 @@ impl Codec {
                 actual.fill(0xa5);
                 let sum = self.makoto(text.as_bytes(), &mut actual, first, count);
                 assert_eq!(sum, self.rust(text, &mut expected, first, count));
+                assert_eq!(actual, expected);
+                actual.fill(0xa5);
+                assert_eq!(
+                    self.makoto_prepared(prepared, &mut actual, first, count),
+                    sum
+                );
                 assert_eq!(actual, expected);
                 let value: OwnedReceipt = norito::decode_from_bytes(&actual).unwrap();
                 assert_eq!(value.counter, first.wrapping_add(count as u64 - 1));
@@ -120,6 +154,10 @@ impl Codec {
         assert_eq!(before, actual);
         assert_eq!(self.makoto(text.as_bytes(), &mut actual, 0, 0), 0);
         assert_eq!(before, actual);
+        assert_eq!(self.makoto_prepared(prepared, &mut actual, 0, 0), 0);
+        assert_eq!(before, actual);
+        let short = &mut actual[..self.size - 1];
+        assert_eq!(self.makoto_prepared(prepared, short, 0, 1), u64::MAX);
     }
 }
 
@@ -142,23 +180,22 @@ fn measure<const BYTES_PER_BATCH: usize>(n: usize, count: usize, samples: usize,
     let names: Vec<_> = (0..8).map(|i| text(n, i)).collect();
     let raw: Vec<_> = names.iter().map(|s| s.as_bytes()).collect();
     let codec = Codec::new(&names[0]);
-    for name in &names {
-        codec.check(name, count);
+    let prepared: Vec<_> = raw
+        .iter()
+        .map(|name| Prepared::new(name).unwrap())
+        .collect();
+    for (name, value) in names.iter().zip(&prepared) {
+        codec.check(name, value, count);
     }
-    let mk_sample = |iterations| {
-        let mut out = vec![0; codec.size];
-        time(iterations, |i| {
-            let body = black_box(raw[i % raw.len()]);
-            let sum = codec.makoto(body, &mut out, (i * count) as u64, count);
-            black_box(out.as_slice());
-            assert_ne!(sum, u64::MAX);
-            sum
-        })
-    };
-    for raw_input in [true, false] {
-        let rust_input = if raw_input { "raw" } else { "prevalidated" };
+    for (makoto_prepared, rust_prepared) in [(false, false), (false, true), (true, true)] {
+        let makoto_input = if makoto_prepared {
+            "prevalidated"
+        } else {
+            "raw"
+        };
+        let rust_input = if rust_prepared { "prevalidated" } else { "raw" };
         println!(
-            "{n} UTF-8 bytes, {count} frame(s)/batch, {} bytes/frame, Rust {rust_input}",
+            "{n} UTF-8 bytes, {count} frame(s)/batch, {} bytes/frame, Makoto {makoto_input}, Rust {rust_input}",
             codec.size
         );
         compare::<BYTES_PER_BATCH>(
@@ -169,10 +206,10 @@ fn measure<const BYTES_PER_BATCH: usize>(n: usize, count: usize, samples: usize,
                 codec.rust(&names[0], &mut out, 0, 1);
                 let backing = (out.as_ptr(), out.capacity());
                 let sample = time(iterations, |i| {
-                    let text = if raw_input {
-                        std::str::from_utf8(black_box(raw[i % raw.len()])).unwrap()
-                    } else {
+                    let text = if rust_prepared {
                         black_box(names[i % names.len()].as_str())
+                    } else {
+                        std::str::from_utf8(black_box(raw[i % raw.len()])).unwrap()
                     };
                     let sum = codec.rust(text, &mut out, (i * count) as u64, count);
                     black_box(out.as_slice());
@@ -181,7 +218,22 @@ fn measure<const BYTES_PER_BATCH: usize>(n: usize, count: usize, samples: usize,
                 assert_eq!((out.as_ptr(), out.capacity()), backing);
                 sample
             },
-            mk_sample,
+            |iterations| {
+                let mut out = vec![0; codec.size];
+                time(iterations, |i| {
+                    let first = (i * count) as u64;
+                    let sum = if makoto_prepared {
+                        let body = black_box(&prepared[i % prepared.len()]);
+                        codec.makoto_prepared(body, &mut out, first, count)
+                    } else {
+                        let body = black_box(raw[i % raw.len()]);
+                        codec.makoto(body, &mut out, first, count)
+                    };
+                    black_box(out.as_slice());
+                    assert_ne!(sum, u64::MAX);
+                    sum
+                })
+            },
         );
     }
 }
@@ -195,6 +247,12 @@ fn main() {
     println!(
         " bytes batches     clock  Makoto(ns/batch) Rust(ns/batch) Makoto(ns/B) Rust(ns/B) ratio Makoto-wins paired-saved-ns sum"
     );
+    assert!(Prepared::new(&[0xc1, 0xaf]).is_none());
+    for length in [0, 126, 127, 128, 16_382, 16_383, 16_384] {
+        let name = "x".repeat(length);
+        let value = Prepared::new(name.as_bytes()).unwrap();
+        Codec::new(&name).check(&name, &value, 2);
+    }
     measure::<64>(64, 1, samples, mib);
     measure::<2048>(64, 32, samples, mib);
     measure::<4096>(4096, 1, samples, mib);

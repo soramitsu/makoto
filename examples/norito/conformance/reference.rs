@@ -42,7 +42,9 @@ impl Oracle {
         for (tag, body) in [
             ("hash", "ABCDEF"),
             ("x", "6"),
-            ("tag", "728"), // CRC 0002 checks leading zeroes.
+            ("x", "16111"),  // CRC 0000.
+            ("x", "243060"), // CRC FFFF.
+            ("tag", "728"),  // CRC 0002 checks leading zeroes.
             ("", "x"),
             ("kind:#", "a:b#1234#"),
             ("印", "水🦉:虹#雨"),
@@ -52,6 +54,10 @@ impl Oracle {
             let candidate = literal::format(tag, body);
             let expected = (!body.is_empty()).then_some(body);
             assert_eq!(literal::parse(tag, &candidate).ok(), expected);
+            assert_eq!(
+                literal::parse_without_diagnostics(tag, &candidate),
+                expected
+            );
             if self.verify {
                 let bytes = self.encoded(&format!("literal {candidate:?}"));
                 assert_eq!(bytes, candidate.as_bytes(), "literal {candidate:?}");
@@ -75,6 +81,7 @@ impl Oracle {
         let good = literal::format("hash", "ABCDEF");
         let (prefix, crc) = good.rsplit_once('#').unwrap();
         for (tag, candidate) in [
+            ("x", "x:6#+1FE".to_owned()), // Correct numeric CRC, noncanonical spelling.
             ("other", good.clone()),
             ("has", good.clone()),
             ("hash", String::new()),
@@ -88,15 +95,10 @@ impl Oracle {
             ("hash", good.replace("ABCDEF", "ABCDEX")),
         ] {
             literal::parse(tag, &candidate).expect_err("malformed literal");
+            assert_eq!(literal::parse_without_diagnostics(tag, &candidate), None);
             self.expect_literal_rejection(tag, &candidate);
             self.rejected_literals += 1;
         }
-
-        // Rust's integer parser also accepts a leading plus. Record this difference
-        // separately from shared rejections. Makoto requires four actual hex digits.
-        assert_eq!(literal::format("x", "6"), "x:6#01FE");
-        assert_eq!(literal::parse("x", "x:6#+1FE").unwrap(), "6");
-        self.expect_literal_rejection("x", "x:6#+1FE");
     }
 
     fn expect_literal_rejection(&mut self, tag: &str, candidate: &str) {
@@ -284,6 +286,5 @@ fn main() {
             "{} byte-identical typed frames decoded both ways, {} shared binary rejections, {} byte-identical text literals, {} shared literal rejections",
             o.valid, o.invalid, o.formatted, o.rejected_literals
         );
-        println!("Known difference: Rust accepts x:6#+1FE, Makoto requires x:6#01FE");
     }
 }

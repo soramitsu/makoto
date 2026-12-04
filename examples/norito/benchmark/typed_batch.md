@@ -6,15 +6,43 @@ The benchmark compares a batch of compact Norito records whose counter changes o
 python3 examples/norito/benchmark/typed.py --batch --source-utf8 --iroha ../iroha --target-slot norito-conformance --samples 9 --mib 4
 ```
 
-The Makoto entry takes ordinary bytes. It calls `simdutf8::valid_utf8` before the loop, then uses `encoder::begin_field`, `write_word`, `write_string`, `finish_field` and `seal` for each record. The source makes no unchecked claim about UTF-8. The compiler can retain the initial validator result for that immutable input across the calls. The C adapter only passes buffers and numeric arguments into the complete Makoto function.
+The raw-input Makoto entry takes ordinary bytes. It calls `simdutf8::valid_utf8` before the loop, then uses `encoder::begin_field`, `write_word`, `write_string`, `finish_field` and `seal` for each record. The source makes no unchecked claim about UTF-8. The compiler can retain the initial validator result for that immutable input across the calls. For prevalidated input, the driver prepares eight Makoto `text::Text` values with `text::assign` before timing. It passes them into a second entry that uses `encoder::write_text`. Both entries use the same counter, field and sealing code. The C adapter allocates and frees the opaque Makoto values and passes the buffers into the Makoto functions.
 
-The Rust driver uses `norito::core::to_bytes_in` on a derived record with a borrowed `&str`, projected onto the schema of its owning Rust record. In the raw-input comparison it calls `std::str::from_utf8` once per batch. A second control supplies an already-validated Rust string. Both sides retain the input and reuse destination capacity. Each consumes a byte of the frame checksum on every iteration, and its value depends on that iteration's counter and text. Rust and Makoto must return matching checksum sums for every timed sample.
+The Rust driver uses `norito::core::to_bytes_in` on a derived record with a borrowed `&str`, projected onto the schema of its owning Rust record. In the raw-input comparison it calls `std::str::from_utf8` once per batch. The prevalidated comparison supplies an existing string on both sides. A third comparison gives only Rust a prevalidated string to measure the cost of validating raw Makoto input. Both sides retain the input and reuse destination capacity. Each consumes a byte of the frame checksum on every iteration, and its value depends on that iteration's counter and text. Rust and Makoto must return matching checksum sums for every timed sample.
 
-Before timing, the driver checks every frame in each batch by executing every prefix and comparing the entire last frame byte for byte. Rust's public owned decoder verifies the counter and text from Makoto's wire output. The checks cover counter wrap, zero iterations and malformed UTF-8 rejection before any output changes. Compact frames occupy 115 bytes for a 64-byte string and 4,149 bytes for a 4,096-byte string.
+Before timing, the driver checks every frame in each batch by executing every prefix and comparing the entire last frame byte for byte. Rust's public owned decoder verifies the counter and text from Makoto's wire output. The checks cover counter wrap, zero iterations, exact-fit and short output slices, empty text, length-prefix changes near 128 and 16,384 bytes, and invalid UTF-8 at preparation. Compact frames occupy 115 bytes for a 64-byte string and 4,149 bytes for a 4,096-byte string.
 
 The same executable runs both implementations on one user-initiated thread. Samples alternate execution order. The driver reports median elapsed and thread CPU nanoseconds per batch. Divide by the batch count to obtain time per frame. The `--makotoc` argument selects an existing compiler executable when comparing optimizer revisions against identical source. The caller's per-thread schema cache is warm in the Rust timings, and the cached nominal root hash is supplied to Makoto.
 
-## Apple M4 Max measurements
+## Prevalidated Receipt measurements on Apple M4 Max
+
+On December 3, 2026 the two public encoders wrote complete compact frames from prevalidated multilingual text. Each case used 31 alternating pairs of 8 MiB. Input preparation and allocation took place before timing. A Makoto `Text` occupied 65,544 bytes per retained value on this host. Each measurement includes the counter update, both field prefixes, payload copy and frame checksum. Times are median nanoseconds per receipt.
+
+| Text bytes | Receipts per batch | Makoto thread CPU | Rust thread CPU | Speedup | Makoto elapsed | Rust elapsed |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 1 | 64.87 | 121.57 | 1.87× | 336.63 | 638.52 |
+| 64 | 32 | 53.60 | 115.47 | 2.15× | 202.42 | 449.31 |
+| 4,096 | 1 | 210.31 | 499.94 | 2.38× | 242.59 | 501.24 |
+| 4,096 | 32 | 143.25 | 357.56 | 2.50× | 143.09 | 357.69 |
+
+Makoto used less CPU time in 124 of 124 pairs and less elapsed time in 106. In the separate single-receipt control where only Rust received prevalidated 4 KiB text, Makoto validated and encoded the raw input in 797.22 ns of CPU time and Rust encoded it in 361.33 ns. With raw input on both sides the same case took 802.80 and 3,410.77 ns respectively.
+
+For 4 KiB receipts, the compact field length grows after the text is written. The compiler recognizes the backward byte move that opens room for the longer prefix. It moves the prefix, retains the immutable text as the source of the pending copy, and places the text at its final offset while computing CRC64-XZ. The runtime checks the ranges before applying this transformation. The [compiler notes](../../../crates/makoto-cgen/NOTES.md) describe the eligibility rules and the [Lean proof](../../../formal/lean/Makoto/NativeLoops.lean) covers equality of the resulting memory.
+
+The run used Apple Clang 21.0.0 and rustc 1.99.1. Iroha was at `de9ae2fce1a75f4b8c59f15b752c1afa5eb6b80e` with local Norito changes. The crate source digest stayed stable across the build. The driver copied the Rust library before hashing and linking.
+
+| Measured input | SHA-256 |
+| --- | --- |
+| Rust Norito crate source files | `c31d97c4472ee7a42f9563b2f60d737c385d9796be53112bd9e28fcc48ab796c` |
+| Rust Norito rlib | `4e39cd7fe387e35c92282d5793e1f6ec6e7e51e8f2d37c3ea7be5c51093d5ca8` |
+| Makoto compiler | `5f08b73d674c3aae882003f06eb3b6ebac3f5074675e68ba5809ee9ac144bb47` |
+| Receipt benchmark Core | `4ef813a3a42c727fab7ea7df8e9296a25aa4e7643fd4210a35c3b2f768657a05` |
+
+```sh
+python3 examples/norito/benchmark/typed.py --batch --iroha ../iroha --target-slot norito-conformance --samples 31 --mib 8
+```
+
+## Earlier Apple M4 Max measurements with Makoto raw input
 
 Times are median nanoseconds per frame over nine alternating samples of 4 MiB per implementation. The two CPU columns measure the calling thread. Other builds heavily preempted this machine, so elapsed medians include substantial scheduling delays. The driver used Apple Clang 21.0.0 and rustc 1.99.1.
 

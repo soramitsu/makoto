@@ -7,6 +7,7 @@ python3 examples/norito/benchmark/compare.py --iroha ../iroha
 python3 examples/norito/benchmark/compare.py --iroha ../iroha --read
 python3 examples/norito/benchmark/compare.py --iroha ../iroha --portable
 python3 examples/norito/benchmark/typed.py --iroha ../iroha
+python3 examples/norito/benchmark/literal.py --iroha ../iroha --source-crc
 python3 examples/norito/benchmark/typed.py --source-utf8 --iroha ../iroha
 python3 examples/norito/benchmark/typed.py --batch --iroha ../iroha --samples 9 --mib 4
 python3 examples/norito/benchmark/strict_scalar.py --iroha ../iroha --samples 11 --mib 32
@@ -74,6 +75,12 @@ Makoto and 47.77 ns for Rust, with elapsed medians of 301.85 and 793.29 ns.
 At 4 KiB they were 142.30 and 267.78 ns of CPU and 1,868.69 and 3,616.67 ns
 elapsed. The two runs agree on CPU savings. Scheduling dominated the
 shorter 4 KiB samples, so their wall-time ordering was unstable.
+
+## Checksummed text literals
+
+The public formatting and parsing benchmark compares CRC-16 acceleration, the
+checked Makoto source loop and Rust Norito over ASCII and mixed UTF-8 text.
+[Results and inputs](literal.md)
 
 ## Typed strings
 
