@@ -2,13 +2,16 @@
 
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 
 
@@ -29,7 +32,7 @@ class InstallerTest(unittest.TestCase):
         self.stub(
             "curl",
             'while [ "$1" != "-o" ]; do shift; done\n'
-            'case "$3" in https://makoto-lang-org.vercel.app/dist/v0.1.0/*) ;; *) exit 1 ;; esac\n'
+            'case "$3" in https://makoto-lang-org.vercel.app/dist/v0.1.0-proof-compiler.2/*) ;; *) exit 1 ;; esac\n'
             'cp "$TEST_DIST/${3##*/}" "$2"\n',
         )
         cpu = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64"}[platform.machine()]
@@ -48,10 +51,23 @@ class InstallerTest(unittest.TestCase):
         path.write_text("#!/bin/sh\nset -eu\n" + script)
         path.chmod(0o755)
 
-    def package(self, label, tools=("kamotsu", "makotoc")):
+    def package(self, label, tools=("kamotsu", "makotoc"), missing_proof_check=None):
         with tarfile.open(self.archive, "w:gz") as archive:
             for tool in tools:
-                contents = f"#!/bin/sh\nprintf '{tool} {label}\\n'\n".encode()
+                rejects = "false" if tool == missing_proof_check else "true"
+                contents = textwrap.dedent(f"""\
+                    #!/bin/sh
+                    case "$1" in
+                        new) mkdir -p "$2/src" ;;
+                        --package|check)
+                            if {rejects} && grep -q 'fn value' probe/src/main.mkt; then
+                                printf 'error[K0201]: open obligation\\n' >&2
+                                exit 1
+                            fi
+                            ;;
+                        *) printf '{tool} {label}\\n' ;;
+                    esac
+                    """).encode()
                 member = tarfile.TarInfo(f"bin/{tool}")
                 member.size = len(contents)
                 member.mode = 0o755
@@ -99,6 +115,15 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(self.bin.resolve(), original)
         self.assertEqual(list(self.bin.parent.glob(".install.*")), [])
 
+    def test_archive_requires_both_compilers_to_enforce_proofs(self):
+        self.install()
+        original = self.bin.resolve()
+        for tool in ("kamotsu", "makotoc"):
+            with self.subTest(tool=tool):
+                self.package("missing enforcement", missing_proof_check=tool)
+                self.assertIn("did not enforce compiler proofs", self.install(succeeds=False).stderr)
+                self.assertEqual(self.bin.resolve(), original)
+
     def test_unsupported_host(self):
         self.stub("uname", 'printf "unknown\\n"\n')
         self.assertIn("no prebuilt toolchain", self.install(succeeds=False).stderr)
@@ -131,9 +156,9 @@ class InstallerTest(unittest.TestCase):
 
 
 def smoke_release(dist):
-    """Install the native release in a fresh home and exercise the published quickstart."""
+    """Install the native release and test proof enforcement through the installed commands."""
     with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, HOME=tmp, SHELL="/bin/bash")
+        env = dict(os.environ, HOME=tmp, SHELL="/bin/bash", ELAN_HOME=str(Path(tmp) / "no-lean"))
         subprocess.run(["sh", INSTALLER, "--from-dir", dist], cwd=tmp, env=env, check=True)
         output = subprocess.check_output(
             ["bash", "-c", '. "$HOME/.bashrc"; kamotsu new hello && cd hello && kamotsu run'],
@@ -142,6 +167,91 @@ def smoke_release(dist):
         if "hello, world" not in output.splitlines():
             raise AssertionError(output)
         print(output, end="")
+
+        project = Path(tmp) / "hello"
+        main = project / "src/main.mkt"
+        bin_dir = Path(tmp) / ".makoto/bin"
+        main.write_text(textwrap.dedent("""\
+            fn main() uses io {
+                match read_byte() {
+                    Some(_) => { print_str("byte"); },
+                    None => { print_str("eof"); },
+                };
+            }
+            """))
+        for stream, expected in (("a", "byte"), ("", "eof")):
+            result = subprocess.run(
+                [bin_dir / "kamotsu", "run"], cwd=project, env=env,
+                text=True, input=stream, capture_output=True, check=True,
+            )
+            if result.stdout != expected:
+                raise AssertionError(result)
+        print("Installed compiler verified and ran the input-byte and clean-EOF cases.")
+
+        main.write_text("fn main() { assert 1 == 1; }\n")
+        script_dir = project / "proofs/main"
+        script_dir.mkdir(parents=True)
+        stale_script = script_dir / "main.proof"
+        stale_script.write_text(f"-- @goal main::main#d.postcondition.99 sha256:{'0' * 64}\ntrivial\n")
+        manifest = project / "Kamotsu.toml"
+        original_manifest = manifest.read_text()
+        lean_manifest, matches = re.subn(
+            r'^proof_profile = "makoto-linear/[123]"$', 'proof_profile = "saniwa/0.1"',
+            original_manifest, flags=re.MULTILINE,
+        )
+        if matches != 1:
+            raise AssertionError("the starter manifest does not select the native profile")
+        manifest.write_text(lean_manifest)
+        subprocess.run([bin_dir / "kamotsu", "proof-coverage"], cwd=project, env=env, check=True)
+        obligations = subprocess.check_output(
+            [bin_dir / "makotoc", "--message-format", "json", "obligations"],
+            cwd=project, env=env, text=True,
+        )
+        records = [json.loads(line) for line in obligations.splitlines()]
+        goals = [record["id"] for record in records if record["kind"] == "obligation"]
+        if len(goals) != 1:
+            raise AssertionError(obligations)
+        subprocess.run([bin_dir / "kamotsu", "explain", goals[0]], cwd=project, env=env, check=True)
+        subprocess.run([bin_dir / "kamotsu", "audit"], cwd=project, env=env, check=True)
+        manifest.write_text(original_manifest)
+        stale_script.unlink()
+
+        commands = [
+            ("kamotsu", "check"), ("kamotsu", "build"), ("kamotsu", "build", "--release"),
+            ("kamotsu", "run"), ("kamotsu", "test"), ("kamotsu", "test", "--native"),
+            ("makotoc", "check"), ("makotoc", "emit-core"), ("makotoc", "emit-c"),
+            ("makotoc", "emit-c", "--release"), ("makotoc", "run"),
+        ]
+        rejected = [
+            ("a false contract", "K0201", """\
+                fn main() -> u8
+                    ensures result == 1
+                    uses io
+                {
+                    print_str("this program must never run");
+                    2
+                }
+                """),
+            ("a public function without a sealed contract", "O0912", """\
+                pub fn value() -> u8 { 2 }
+
+                fn main() uses io {
+                    print_str("this program must never run");
+                }
+                """),
+        ]
+        for description, code, source in rejected:
+            main.write_text(textwrap.dedent(source))
+            for tool, *args in commands:
+                result = subprocess.run(
+                    [bin_dir / tool, *args], cwd=project, env=env, text=True, capture_output=True,
+                )
+                if result.returncode != 1 or f"error[{code}]" not in result.stderr or result.stdout:
+                    raise AssertionError(f"{description}, {tool} {args}: {result}")
+            for output_path in ("target/debug/hello", "target/release"):
+                if (project / output_path).exists():
+                    raise AssertionError(f"the rejected program produced {output_path}")
+            print(f"Installed compiler rejected {description} through {len(commands)} commands.")
 
 
 if __name__ == "__main__":

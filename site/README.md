@@ -68,22 +68,36 @@ app's preview.
 
 The installer and its versioned archives ship together in the `makoto-lang-org` Vercel
 project. The installer fetches archives from the project's permanent public address,
-`https://makoto-lang-org.vercel.app/dist/`. Each archive
+`https://makoto-lang-org.vercel.app/dist/`. Each platform archive
 contains `kamotsu`, `makotoc`, the Saniwa verifier sources and the license. The Linux
 binaries are statically linked. The macOS archives contain native binaries for each CPU.
 
+Download generation `0.1.0-proof-compiler.2` uses `makoto-linear/2` during ordinary
+compilation. The previous generation can verify version 1 evidence. Package manifests
+continue to specify Makoto `0.1.0`. Keep published generations available under their
+original directory names.
+
+The source archive contains the 279 recorded compiler inputs, the Rust toolchain identity, the license and
+the packaging script. A clean ARM64 macOS build with Rust 1.94.1 reproduced the
+compiler identity and the source archive byte for byte. The Rust driver embeds a
+build-directory path for optional BLST lookup, so its native binary bytes can
+differ across checkout paths. The Makoto release verifier compares program artifacts byte for byte.
+[Compiler source archive](makoto-lang.org/dist/v0.1.0-proof-compiler.2/makoto-compiler-source.tar.gz)
+
 Run the **Package Makoto toolchain** GitHub Actions workflow on the release revision to
 build all four archives with Rust 1.94.1. Each job installs its build into a temporary
-home and runs the starter project. Download the four workflow artifacts and place the
-`.tar.gz` and `.sha256` files together in `makoto-lang.org/dist/v<VERSION>/`. For a new
-version, update the installer to select that directory and publish the site as a unit.
+home, runs the starter and the stdin cases, exercises source diagnostics with an
+obsolete Lean proof script present, and checks the installed compiler entry points
+against false and missing public contracts. Download the four workflow artifacts and
+place the archives and checksums in the new distribution directory. Update the installer and the packaging
+script to select that directory together. Deploy it with the corresponding installer.
 
 On Apple silicon, use Python 3.11 or newer to build and test the macOS archive locally.
 
 ```sh
 rustup target add aarch64-apple-darwin
-python3 scripts/package-toolchain.py aarch64-apple-darwin
-python3 site/tests/test_install.py --dist site/makoto-lang.org/dist/v0.1.0
+python3 scripts/package-toolchain.py aarch64-apple-darwin --include-source
+python3 site/tests/test_install.py --dist site/makoto-lang.org/dist/v0.1.0-proof-compiler.2
 ```
 
 ## Motion
@@ -96,6 +110,15 @@ it to the other. Each home page loads them after `site.css`, and an inline scrip
 With `still`, every element stays visible and only the static depth remains. If the script
 fails to load, the hero appears after 2.5 seconds and the rest of the page is unaffected. The script finds its targets by the pages' classes, so check the motion after
 restructuring a section.
+
+Each home page also has an explainer (`.xp`) that plays a toolchain run beside its numbered
+steps: `kamotsu check` on the binary search on makoto-lang.org, with a button that changes
+`lo = mid + 1` to `lo = mid`, and `kamotsu verify` on the `transfer` release on kamotsu.io,
+honest, with an edited source file and with one bit of the executable flipped. The steps and
+the outcome of each scenario are page text that reads without the script. The run's
+identifiers and messages are in a JSON script beside them, and makoto-lang.org's explainer
+takes the loop from the `search.mkt` tab above it. With `still`, the drawing shows the end of
+the run, and choosing a step shows the state after it.
 
 ```sh
 cp site/makoto-lang.org/assets/motion.* site/kamotsu.io/assets/
@@ -126,9 +149,10 @@ swiftc -O site/brand/glyphs.swift -o /tmp/glyphs
 
 ## Keeping the content true
 
-The pages quote the repository: the acceptance table on makoto-lang.org comes from the
-seven packages' Ofudas (obligation counts by class) and the README's table of hand-written
-proofs. The Ofuda drawing uses the `transfer` release's real fields. The two terminal
-transcripts use the exact status messages of `crates/kamotsu/src/release.rs` and
-`verify.rs`, abridged and with digests shortened, as their captions say. The library list
-on kamotsu.io follows `libraries/README.md`. When any of those change, update the pages.
+The acceptance table on makoto-lang.org uses the seven packages' Ofudas for obligation
+counts by class and the native proof task list for built-in checker coverage. The Ofuda
+drawing uses the `transfer` release's real fields. The terminal examples abridge
+`kamotsu check` on the binary search fixture and `kamotsu verify` on the transfer
+release. The explainers use `kamotsu proof-coverage` on the search example as written and
+with `lo = mid`, and the transfer release's Ofuda with `kamotsu verify` output for the
+three scenarios. The library list on kamotsu.io follows `libraries/README.md`.

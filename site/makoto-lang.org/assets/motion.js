@@ -18,7 +18,10 @@
    apply only under html.ready, which this script sets once it is observing the page, so nothing
    stays hidden if the script fails; motion.css also shows the hero after 2.5 s on its own.
 
-   Everything is found by the pages' existing class names, so the HTML carries no motion markup. */
+   - plays the explainers beside the steps of a toolchain run, under .still too: there they show
+     the end of the run, and a chosen step, without moving.
+   The explainers' words and data are in the pages. Everything else is found by the pages'
+   existing class names, so the HTML carries no motion markup. */
 (() => {
   'use strict';
   const root = document.documentElement;
@@ -408,6 +411,467 @@
     sec.addEventListener('pointerleave', () => spot.classList.remove('on'));
   }
   for (const p of $$('.claims svg path')) p.setAttribute('pathLength', '1');
+
+  /* ------------------------------------------------------------------ explainers
+     One .xp block on each home page walks through a run of the toolchain: kamotsu check on the
+     binary search (makoto-lang.org) and kamotsu verify on the transfer release (kamotsu.io). The
+     page holds the words, which read on their own: the numbered steps, one .xp-out per scenario
+     (data-scn, with its button label in data-label) and the run's identifiers and messages in a
+     JSON script. This builds the drawing (.xp-stage) and a button per scenario, and plays the
+     run when the drawing comes into view. A drawing's state is the classes s0, s1, … on its
+     stage, so CSS transitions do the moving; to jump to a step, the stage takes those classes
+     with transitions off (.xp-snap). Under .still nothing plays: the drawing shows the end of
+     the run, and choosing a step shows the state after it. */
+  const tweens = new WeakMap();
+  // fn(t) for t from 0 to 1 over ms, starting after delay; a later call for el cancels it
+  const tween = (el, ms, fn, delay = 0) => {
+    const id = (tweens.get(el) || 0) + 1;
+    tweens.set(el, id);
+    if (ms <= 0 && delay <= 0) {
+      fn(1);
+      return;
+    }
+    const t0 = performance.now() + delay;
+    const f = (now) => {
+      if (tweens.get(el) !== id) return;
+      if (now >= t0) {
+        const t = ms > 0 ? clamp((now - t0) / ms, 0, 1) : 1;
+        fn(t);
+        if (t >= 1) return;
+      }
+      requestAnimationFrame(f);
+    };
+    requestAnimationFrame(f);
+  };
+  const html = (s) => {
+    const t = document.createElement('template');
+    t.innerHTML = s;
+    return t.content;
+  };
+  // Tool output, one line per string; refusals and errors in red, acceptance in green
+  const outLines = (el, text) => {
+    el.replaceChildren(...String(text).split('\n').map((line, k) => {
+      const d = make('div');
+      d.style.setProperty('--k', k);
+      const m = /^(error\[\w+\]:)(.*)$/.exec(line);
+      if (m) d.append(make('span', 'er', m[1]), m[2]);
+      else if (/^(refused|Kamotsu refused)/.test(line)) d.append(make('span', 'er', line));
+      else if (/^(accepted|check passed)/.test(line)) d.append(make('span', 'ok', line));
+      else d.textContent = line;
+      return d;
+    }));
+  };
+  const XP = {};
+
+  // makoto-lang.org: kamotsu check, as written and with lo = mid
+  const SAFETY = ['overflow', 'bounds', 'div_zero', 'shift', 'termination'];
+  const GROUPS = ['Safety', 'Contracts', 'Well-formedness', 'Examples'];
+  const groupOf = (cls) => (SAFETY.includes(cls) ? 0 : cls === 'spec_wf' ? 2 : cls === 'example' ? 3 : 1);
+  XP.check = (stage, data) => {
+    stage.classList.add('xc');
+    stage.append(html(
+      '<div class="xc-src"><div class="xc-bar"><span class="xc-file"></span><span class="xc-files"></span></div>' +
+      '<pre class="xc-code"></pre><div class="xc-fe"><span>Makotoc</span><i style="--k:0">types</i><i style="--k:1">modes</i>' +
+      '<span>Shimenawa</span><i style="--k:2">ownership</i><i style="--k:3">loans</i><i style="--k:4">effects</i><i style="--k:5">capabilities</i></div></div>' +
+      '<div class="xc-core"><span class="xc-lbl">Core</span><span><span class="xc-dg"></span><span class="xc-ell">…</span></span><span class="xc-chg">a different program</span></div>' +
+      '<div class="xc-obl"><div class="xc-meter"><span><b class="xc-n">0</b>obligations</span><span><b class="xc-r">0</b>replayed</span></div>' +
+      '<div class="xc-groups"></div><div class="xc-foot"><span class="xc-read"></span><span class="xc-key">' +
+      '<span><i class="tk"></i>derived</span><span><i class="tk ev"></i>evidence found</span><span><i class="tk ok"></i>replayed</span></span></div>' +
+      '<div class="xc-seal">誠</div></div><div class="xc-res"><div></div></div>'));
+    // The loop of the binary search, without its comment, from the source the page shows above
+    const impl = $('#file-impl');
+    const src = impl ? impl.innerHTML.split('\n') : [];
+    const plain = (l) => l.replace(/<[^>]+>/g, '');
+    const a = src.findIndex((l) => /^\s*while\b/.test(plain(l)));
+    const b = a < 0 ? -1 : src.findIndex((l, j) => j > a && plain(l) === '    }');
+    if (b > a) {
+      $('.xc-code', stage).innerHTML = src.slice(a, b + 1).filter((l) => !/^\s*\/\//.test(plain(l))).map((l, k) => {
+        const t = plain(l);
+        const cls = /^\s*(while|decreases)\b/.test(t) ? ' xc-loop' : /lo = mid \+/.test(t) ? ' xc-edit' : '';
+        const line = l.replace(/^ {4}/, '').replace(/(lo = mid)( \+ <span class="n">1<\/span>)/, '$1<span class="xc-plus">$2</span>');
+        return `<span class="xl${cls}" style="--k:${k}">${line || ' '}</span>`;
+      }).join('');
+    }
+    $('.xc-file', stage).textContent = data.file;
+    $('.xc-files', stage).textContent = `${data.sources} source files`;
+    const groups = $('.xc-groups', stage);
+    const nEl = $('.xc-n', stage);
+    const rEl = $('.xc-r', stage);
+    const read = $('.xc-read', stage);
+    const dg = $('.xc-dg', stage);
+    const res = $('.xc-res > div', stage);
+    let scn = '';
+    let list = [];
+    let said = ['', false];
+    const say = (text, bad = false) => {
+      said = [text, bad];
+      read.textContent = text;
+      read.classList.toggle('bad', bad);
+    };
+    groups.addEventListener('pointerover', (e) => {
+      const t = e.target.closest('.ob');
+      const o = t && list[+t.dataset.k];
+      if (!o || !stage.classList.contains('s3')) return;
+      const s5 = stage.classList.contains('s5');
+      const s4 = stage.classList.contains('s4');
+      const state = o.open ? (s5 ? 'open' : s4 ? 'no evidence' : 'derived') : s5 ? 'replayed' : s4 ? 'evidence found' : 'derived';
+      read.textContent = `${o.id}  ${o.cls}, ${state}`;
+      read.classList.toggle('bad', o.open && s4);
+    });
+    groups.addEventListener('pointerleave', () => say(...said));
+    return {
+      n: 7,
+      reset(s) {
+        scn = s;
+        const d = data[s];
+        stage.dataset.scn = s;
+        for (let i = 0; i < 7; i++) stage.classList.remove('s' + i);
+        list = d.obligations.map(([id, cls, st], k) => ({ id, cls, k, open: st === 'open', g: groupOf(cls) }));
+        groups.replaceChildren(...GROUPS.map((name, g) => {
+          const mine = list.filter((o) => o.g === g);
+          const row = make('div', `xc-g xc-g${g}`);
+          const label = make('span', '', name);
+          label.append(make('b', '', String(mine.length)));
+          const tiles = make('span', 'xc-ts');
+          for (const o of mine) {
+            const t = make('i', o.open ? 'ob open' : 'ob ev');
+            t.dataset.k = o.k;
+            t.style.setProperty('--k', o.k);
+            tiles.append(t);
+          }
+          row.append(label, tiles);
+          return row;
+        }));
+        dg.textContent = d.core;
+        dg.style.setProperty('--w', d.core.length);
+        outLines(res, d.result);
+        tween(nEl, 0, () => { nEl.textContent = '0'; });
+        tween(rEl, 0, () => { rEl.textContent = '0'; });
+        tween(read, 0, () => say(''));
+      },
+      at(i, snap) {
+        stage.classList.add('s' + i);
+        const d = data[scn];
+        const n = list.length;
+        const open = list.filter((o) => o.open);
+        const ms = (v) => (snap ? 0 : v);
+        if (i === 3) {
+          const counts = GROUPS.map((g, j) => `${list.filter((o) => o.g === j).length} ${g.toLowerCase()}`);
+          tween(nEl, ms(n * 26 + 250), (t) => { nEl.textContent = Math.round(t * n); });
+          tween(read, ms(n * 26 + 250), (t) => {
+            if (t < 1) {
+              const o = list[Math.min(n - 1, Math.floor(t * n))];
+              read.textContent = `${o.id}  ${o.cls}`;
+              read.classList.remove('bad');
+            } else say(`Ukehi derived ${n} obligations: ${counts.join(', ')}`);
+          });
+          return { ms: n * 26 + 1500 };
+        }
+        if (i === 4) {
+          tween(read, 0, () => {
+            say(open.length ? `no evidence for ${open[0].id}: ${d.open}` : `evidence found for all ${n} obligations`, open.length > 0);
+          }, ms(n * 20 + 300));
+          return { ms: n * 20 + 1500 };
+        }
+        if (i === 5) {
+          const ok = n - open.length;
+          tween(rEl, ms(n * 24 + 250), (t) => { rEl.textContent = Math.round(t * ok); });
+          tween(read, 0, () => {
+            say(`Saniwa accepted ${ok} of ${n}` + (open.length ? `; ${open.length} obligation is open` : ''), open.length > 0);
+          }, ms(n * 24 + 250));
+          return { ms: n * 24 + 1500 };
+        }
+        if (i === 6) return { ms: 900, fail: open.length > 0 };
+        return { ms: [scn === 'bug' ? 2300 : 1300, 2000, 1700][i] };
+      },
+    };
+  };
+
+  // kamotsu.io: kamotsu verify on an honest, an edited and a tampered release
+  const READS = [['of'], ['src'], ['src'], ['of'], ['ev', 'of'], ['src'], ['src', 'exe'], []];
+  const STEP_MS = [1500, 1500, 2300, 2000, 2300, 1500, 2300, 1500];
+  const MSG_AT = ['.9s', '.8s', '1.7s', '1.2s', '1.9s', '.8s', '1.4s', '.5s'];
+  const BYTES = 40;
+  XP.verify = (stage, data, box) => {
+    stage.classList.add('kv');
+    const names = $$('.xp-steps > li > b', box).map((b) => b.textContent.replace(/[.:]\s*$/, ''));
+    const inputs = make('div', 'kv-in');
+    const cards = {};
+    for (const [key, name, what] of data.inputs) {
+      const c = make('div', 'kv-c');
+      c.append(make('b', '', name.replace(/\./g, '.\u200b')), make('span', '', what), make('em', 'kv-mark'));
+      cards[key] = c;
+      inputs.append(c);
+    }
+    const rail = make('div', 'kv-rail');
+    const line = make('i', 'kv-line');
+    line.append(make('i'));
+    const nodeRow = make('div', 'kv-nodes');
+    const nodes = names.map((name, i) => {
+      const n = make('span', 'kv-node', String(i + 1));
+      n.append(make('small', '', name.toLowerCase()));
+      nodeRow.append(n);
+      return n;
+    });
+    rail.append(line, make('i', 'kv-tok'), nodeRow);
+    const panels = make('div', 'kv-panels');
+    const P = names.map((name, i) => {
+      const p = make('div', 'kv-p');
+      p.style.setProperty('--md', MSG_AT[i]);
+      p.append(make('div', 'kv-h', `Step ${i + 1} · ${name}`), make('div', 'kv-body'), make('div', 'kv-msg'));
+      panels.append(p);
+      return p;
+    });
+    const body = (i) => P[i].children[1];
+    const tiles = (cls) => {
+      const ts = make('div', cls);
+      data.goals.forEach((id, k) => {
+        const t = make('i', 'ob');
+        t.style.setProperty('--k', k);
+        t.title = id;
+        ts.append(t);
+      });
+      return ts;
+    };
+    // 1: the Ofuda's fields
+    const keys = make('div', 'kv-keys');
+    data.ofuda.forEach((k, j) => {
+      const e = make('i', '', k);
+      e.style.setProperty('--k', j);
+      keys.append(e);
+    });
+    body(0).append(keys);
+    // 2: the sources, by the verifier's own rules
+    const files = make('div', 'kv-files');
+    const fileRows = data.sources.map(([path, role], k) => {
+      const f = make('div', 'kv-f');
+      f.style.setProperty('--k', k);
+      f.append(make('span', '', path), make('em', '', role));
+      files.append(f);
+      return f;
+    });
+    body(1).append(files);
+    // 3: Core and the goals, regenerated
+    const core = make('div', 'kv-core');
+    const dg = make('span', 'kv-dg', data.core);
+    dg.style.setProperty('--w', data.core.length);
+    core.append('Core ', dg, '…');
+    body(2).append(core, tiles('kv-ts'));
+    // 4: each field against the Ofuda's; 5: replay; 6, 8: policy
+    const cmp = make('div', 'kv-cmp');
+    body(3).append(cmp);
+    const cnt = make('b', 'kv-cnt', '0');
+    const meta = make('div', 'kv-meta');
+    meta.append(cnt, `of ${data.goals.length} accepted`);
+    body(4).append(meta, tiles('kv-ts rp'));
+    const checks = (rows) => {
+      const d = make('div', 'kv-pol');
+      const marks = rows.map((text, k) => {
+        const r = make('div');
+        r.style.setProperty('--k', k);
+        const m = make('b', '', '✓');
+        r.append(m, make('span', '', text));
+        d.append(r);
+        return m;
+      });
+      return [d, marks];
+    };
+    const [pol] = checks(data.policies);
+    body(5).append(pol);
+    // 7: the rebuilt bytes against the presented artifact's
+    const bytes = make('div', 'kv-bytes');
+    const cells = [];
+    for (const label of ['rebuilt', 'presented']) {
+      const strip = make('div', 'kv-strip');
+      for (let k = 0; k < BYTES; k++) {
+        const c = make('i', 'kv-b');
+        c.style.setProperty('--k', k);
+        strip.append(c);
+        cells.push(c);
+      }
+      bytes.append(make('span', '', label), strip);
+    }
+    body(6).append(bytes);
+    const [last, [lastMark]] = checks([data.remaining]);
+    body(7).append(last);
+    const stamp = make('div', 'kv-stamp');
+    stamp.append(make('b'), make('span'));
+    inputs.append(stamp);
+    stage.append(inputs, rail, panels);
+    let scn = '';
+    return {
+      n: 8,
+      reset(s) {
+        scn = s;
+        stage.dataset.scn = s;
+        for (let i = 0; i < 8; i++) stage.classList.remove('s' + i);
+        stage.style.setProperty('--q', 0);
+        for (const p of P) p.classList.remove('cur');
+        for (const n of nodes) {
+          tween(n, 0, () => {});
+          n.className = 'kv-node';
+        }
+        for (const [key, c] of Object.entries(cards)) {
+          c.classList.remove('on');
+          const m = data.marks[s];
+          c.lastChild.textContent = m && m[0] === key ? m[1] : '';
+        }
+        fileRows.forEach((f, k) => f.classList.toggle('ed', s === 'edit' && data.sources[k][0] === data.edited));
+        let k = 0;
+        cmp.replaceChildren(...data.fields.flatMap(([field, differ = 0, detail = '']) => {
+          const bad = s === 'edit' && differ > 0;
+          const row = [make('span', 'kv-fd', field), make('span', bad ? 'kv-s ne' : 'kv-s', bad ? '≠' : '='), make('span', 'kv-d', bad ? detail : '')];
+          for (const e of row) e.style.setProperty('--k', k);
+          k++;
+          return row;
+        }));
+        const x = Math.round(BYTES * 0.65);
+        cells.forEach((c, j) => {
+          const at = j % BYTES;
+          c.classList.toggle('kv-x', s === 'flip' && at === x);
+          c.classList.toggle('kv-past', s === 'flip' && at > x);
+        });
+        lastMark.textContent = s === 'flip' ? '✕' : '✓';
+        lastMark.classList.toggle('ne', s === 'flip');
+        P.forEach((p, i) => {
+          const m = data.msg[i];
+          outLines(p.lastChild, typeof m === 'string' ? m : m[s] ?? m.ok);
+        });
+        tween(cnt, 0, () => { cnt.textContent = '0'; });
+        const ok = s === 'ok';
+        stamp.classList.toggle('no', !ok);
+        stamp.firstChild.textContent = ok ? '受理' : '却下';
+        stamp.lastChild.textContent = ok ? 'accepted' : 'refused';
+      },
+      at(i, snap) {
+        const fail = (scn === 'edit' && i === 3) || (scn === 'flip' && i >= 6);
+        const ms = STEP_MS[i] + (fail ? 900 : 0);
+        stage.classList.add('s' + i);
+        stage.style.setProperty('--q', i / 7);
+        P.forEach((p, j) => p.classList.toggle('cur', j === i));
+        nodes.forEach((n, j) => n.classList.toggle('at', j === i));
+        for (const [key, c] of Object.entries(cards)) c.classList.toggle('on', READS[i].includes(key));
+        tween(nodes[i], 0, () => nodes[i].classList.add(fail ? 'fail' : 'pass'), snap ? 0 : ms - 700);
+        if (i === 4) tween(cnt, snap ? 0 : data.goals.length * 55 + 200, (t) => { cnt.textContent = Math.round(t * data.goals.length); }, snap ? 0 : 150);
+        return { ms, fail, stop: scn === 'edit' && i === 3 };
+      },
+      end() {
+        for (const n of nodes) n.classList.remove('at');
+        for (const c of Object.values(cards)) c.classList.remove('on');
+      },
+    };
+  };
+
+  for (const box of $$('.xp[data-xp]')) {
+    const side = $('.xp-side', box);
+    const list = $('.xp-steps', box);
+    const steps = list ? $$(':scope > li', list) : [];
+    const outs = $$('.xp-out[data-scn]', box);
+    let data = null;
+    try {
+      data = JSON.parse($('.xp-data', box).textContent);
+    } catch (err) {
+      data = null;
+    }
+    if (!XP[box.dataset.xp] || !side || !data || !steps.length || !outs.length) continue;
+    const stage = decor(make('div', 'xp-stage'));
+    const run = XP[box.dataset.xp](stage, data, box);
+    const cap = make('div', 'xp-cap');
+    stage.append(cap);
+    const ctl = make('div', 'xp-ctl');
+    ctl.setAttribute('role', 'group');
+    ctl.setAttribute('aria-label', 'Scenario');
+    let scn = outs[0].dataset.scn;
+    const buttons = outs.map((o) => {
+      const b = make('button', 'xp-scn', o.dataset.label || o.dataset.scn);
+      b.type = 'button';
+      b.dataset.scn = o.dataset.scn;
+      ctl.append(b);
+      return b;
+    });
+    const again = make('button', 'xp-replay', 'Replay');
+    again.type = 'button';
+    if (moving) ctl.append(again);
+    list.before(ctl);
+    side.after(stage);
+    outs[0].parentElement.setAttribute('aria-live', 'polite');
+    box.classList.add('xp-on');
+
+    const status = [];
+    const paint = (cur) => {
+      steps.forEach((li, j) => {
+        li.classList.toggle('xp-now', j === cur);
+        for (const k of ['done', 'fail', 'skip']) li.classList.toggle('xp-' + k, status[j] === k);
+        if (j === cur) li.setAttribute('aria-current', 'step');
+        else li.removeAttribute('aria-current');
+      });
+      if (cur >= 0) cap.innerHTML = `<span class="xp-cap-n">${cur + 1}</span>` + steps[cur].innerHTML;
+    };
+    const choose = () => {
+      for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.scn === scn));
+      for (const o of outs) o.classList.toggle('on', o.dataset.scn === scn);
+    };
+    let gen = 0;
+    // Steps before `from` take their state at once; the rest, up to `upto`, play in turn
+    const play = async (from, upto) => {
+      const g = ++gen;
+      status.length = 0;
+      stage.classList.remove('end');
+      stage.classList.add('xp-snap');
+      run.reset(scn);
+      let last = -1;
+      let stop = false;
+      for (let i = 0; i < run.n && i <= upto && !stop; i++) {
+        const snap = i < from;
+        if (!snap && stage.classList.contains('xp-snap')) {
+          void stage.offsetWidth;
+          stage.classList.remove('xp-snap');
+        }
+        if (!snap) paint(i);
+        const r = run.at(i, snap);
+        status[i] = r.fail ? 'fail' : 'done';
+        last = i;
+        stop = !!r.stop;
+        if (!snap) {
+          await wait(r.ms);
+          if (g !== gen) return;
+        }
+      }
+      void stage.offsetWidth;
+      stage.classList.remove('xp-snap');
+      if (stop || last === run.n - 1) {
+        for (let j = last + 1; j < run.n; j++) status[j] = 'skip';
+        paint(-1);
+        if (run.end) run.end();
+        stage.classList.add('end');
+        const out = outs.find((o) => o.dataset.scn === scn);
+        cap.innerHTML = out ? out.innerHTML : '';
+      } else {
+        status[last] = undefined;
+        paint(last);
+      }
+    };
+    const start = (k) => (moving ? play(k || 0, Infinity) : play(Infinity, k ?? Infinity));
+    for (const b of buttons) {
+      b.addEventListener('click', () => {
+        scn = b.dataset.scn;
+        choose();
+        start();
+      });
+    }
+    again.addEventListener('click', () => start());
+    steps.forEach((li, k) => li.addEventListener('click', () => start(k)));
+    choose();
+    if (moving) {
+      run.reset(scn);
+      const io = new IntersectionObserver((entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        io.disconnect();
+        if (!gen) start();
+      }, { threshold: 0.4 });
+      io.observe(stage);
+    } else start();
+  }
 
   if (!moving) return;
 
