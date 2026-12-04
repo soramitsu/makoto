@@ -531,3 +531,79 @@ fn main() uses io {
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn file_snapshot_agrees_with_descriptor_metadata_and_preserves_failed_outputs() {
+    use std::os::unix::fs::MetadataExt;
+
+    require_tools!();
+    let dir = package(
+        r#"
+fn main()->u8 uses io {
+    let name = b"file";
+    let dir = b".";
+    let fd = os_open(&name, name.len(), 0);
+    let dh = os_open(&dir, dir.len(), 2);
+    let mut data = [17u8; 65];
+    let mut short = [19u8; 63];
+    let small = os_file_snapshot(fd, &mut short);
+    let bad = os_file_snapshot(-1, &mut data);
+    let directory = os_file_snapshot(dh, &mut data);
+    if fd < 0 || dh < 0 || small >= 0 || bad >= 0 || directory >= 0 { return 1; }
+    let mut k: usize = 0;
+    while k < data.len() decreases data.len()-k {
+        if data[k] != 17 { return 2; }
+        if k < short.len() && short[k] != 19 { return 3; }
+        k += 1;
+    }
+    let result_size = os_file_snapshot(fd, &mut data);
+    let closed = os_close(fd);
+    let closed_dir = os_close(dh);
+    if result_size != 64 || data[64] != 17 || closed != 0 || closed_dir != 0 { return 4; }
+    let closed_handle = os_file_snapshot(fd, &mut data);
+    if closed_handle >= 0 { return 5; }
+    k = 0;
+    while k < 64 decreases 64-k {
+        print_uint(data[k] as u64); println(); k += 1;
+    }
+    0
+}"#,
+    );
+    let file = dir.path().join("file");
+    fs::write(&file, b"same object through both names").unwrap();
+    fs::hard_link(&file, dir.path().join("alias")).unwrap();
+    let m = fs::metadata(&file).unwrap();
+    let expected: Vec<u8> = [
+        m.dev(),
+        m.ino(),
+        m.nlink(),
+        m.size(),
+        m.mtime() as u64,
+        m.mtime_nsec() as u64,
+        m.ctime() as u64,
+        m.ctime_nsec() as u64,
+    ]
+    .into_iter()
+    .flat_map(u64::to_le_bytes)
+    .collect();
+    let output = build(&dir).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let bytes: Vec<u8> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    assert_eq!(bytes, expected);
+
+    let interpreted = package(
+        r#"fn main() uses io {
+    let mut out = [0u8;64];
+    let obtained = os_file_snapshot(-1, &mut out);
+    print_uint(obtained as u64);
+}"#,
+    );
+    let run = kamotsu(interpreted.path(), &["run"]);
+    assert_ne!(run.code, 0);
+    assert!(run.summary().contains("os_file_snapshot requires checked native execution"), "{}", run.summary());
+}

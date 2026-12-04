@@ -89,6 +89,7 @@ host_calls! {
     ChachaOpen => "os_chacha_open"(Bytes,Bytes,Bytes,Word,Bytes,Word,Buffer);
     Argon2id => "os_argon2id"(Bytes,Word,Bytes,U32,U32,U32,Buffer);
     BlsSign => "os_bls_sign"(Bytes,Bytes,Word,Bytes,Bytes,Buffer);
+    FileSnapshot => "os_file_snapshot"(Handle,Buffer);
 }
 
 impl HostOp {

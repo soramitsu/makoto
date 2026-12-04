@@ -164,6 +164,34 @@ int64_t mk_os_tempfile(void) {
     return save(fd, FILE_IO);
 }
 
+/* Stable file identity and modification metadata. The caller retains ownership
+ * of the descriptor and checks equality across its own reads and pathname re-open. */
+int64_t mk_os_file_snapshot(int64_t h, uint8_t *out, uint64_t cap) {
+    mk_os_entry *entry = lookup(h);
+    if (!entry) return -EBADF;
+    if (entry->kind != FILE_IO) return -EINVAL;
+    if (cap < 64) return -ENOBUFS;
+    struct stat st;
+    int rc;
+    do { rc = fstat(entry->fd, &st); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return -errno;
+    if (!S_ISREG(st.st_mode)) return -EINVAL;
+#ifdef __APPLE__
+    const struct timespec modified = st.st_mtimespec, changed = st.st_ctimespec;
+#else
+    const struct timespec modified = st.st_mtim, changed = st.st_ctim;
+#endif
+    const uint64_t words[8] = {
+        (uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_nlink,
+        (uint64_t)st.st_size, (uint64_t)modified.tv_sec, (uint64_t)modified.tv_nsec,
+        (uint64_t)changed.tv_sec, (uint64_t)changed.tv_nsec
+    };
+    for (unsigned i = 0; i < 8; ++i)
+        for (unsigned j = 0; j < 8; ++j)
+            out[8 * i + j] = (uint8_t)(words[i] >> (8 * j));
+    return 64;
+}
+
 int64_t mk_os_sync(int64_t h) {
     mk_os_entry *e = lookup(h);
     if (!e || (e->kind != FILE_IO && e->kind != DIRECTORY_IO)) return -EBADF;
