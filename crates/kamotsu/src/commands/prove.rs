@@ -5,9 +5,10 @@
 
 use super::{exit_for, write_atomic, Ctx, FAILURE, INFRASTRUCTURE, SUCCESS};
 use crate::codes;
-use crate::identity::Identity;
+use crate::proof_profile::Profile;
+use ofuda::ofuda::Toolchain;
 use crate::package::Package;
-use crate::prove::{self, BaseDir, Generated, Outcome, Plan, ProveOptions};
+use crate::prove::{self, Generated, Outcome, Plan, ProveOptions};
 use makoto_base::{Diagnostic, Diagnostics, Span};
 use ofuda::{Lock, LockEntry, ObligationId};
 use serde_json::json;
@@ -16,6 +17,7 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default)]
 pub struct Args {
+    pub profile: Option<Profile>,
     pub item: Option<String>,
     pub export: Option<PathBuf>,
     pub report: Option<PathBuf>,
@@ -24,8 +26,8 @@ pub struct Args {
 /// Everything proving established.
 pub struct Proved {
     pub g: Generated,
-    pub identity: Identity,
-    pub base: BaseDir,
+    pub identity: Toolchain,
+    pub base_digest: makoto_base::Digest,
     pub plans: Vec<Plan>,
     /// One per obligation, in goal order; `None` where not attempted (`--item`).
     pub outcomes: Vec<Option<Outcome>>,
@@ -34,8 +36,12 @@ pub struct Proved {
 /// Generate obligations, build the replay base, and attempt every obligation selected by
 /// `item` (all when `None`). Reports progress as components act.
 pub fn prove_package(ctx: &Ctx, pkg: &Package, item: Option<&str>, options: &ProveOptions) -> Result<Proved, Diagnostics> {
+    prove_with_profile(ctx, pkg, item, options, Profile::for_package(pkg, None))
+}
+
+fn prove_with_profile(ctx: &Ctx, pkg: &Package, item: Option<&str>, options: &ProveOptions, profile: Profile) -> Result<Proved, Diagnostics> {
     let r = ctx.reporter;
-    let g = prove::generate(pkg)?;
+    let g = profile.generate(pkg)?;
     let scripted = g.obligations.list.iter().filter(|o| g.store.lookup(&o.id).is_some()).count();
     r.status(
         "Ukehi",
@@ -51,11 +57,11 @@ pub fn prove_package(ctx: &Ctx, pkg: &Package, item: Option<&str>, options: &Pro
             return Err(prove::one(codes::UNKNOWN_ITEM, format!("`{item}` is not an item with obligations (expected `<module>::<item>`, e.g. `main::main`)")));
         }
     }
-    let identity = crate::identity::locate()?;
-    r.status("Saniwa", format!("using kernel {} {} (build {})", identity.record.kernel.name, identity.record.kernel.version, identity.record.kernel.build));
-    let base = prove::build_proof_base(&ctx.target().join("kamotsu/base"), &g, &identity.record.kernel.build)?;
-    r.status("Saniwa", format!("elaborated the generated definitions and goals into replay base {}", base.digest()));
-    let plans = prove::plan(pkg, &g);
+    let identity = profile.identity()?;
+    r.status("Saniwa", format!("using kernel {} {} (build {})", identity.kernel.name, identity.kernel.version, identity.kernel.build));
+    let base = profile.prepare(&ctx.target().join("kamotsu/base"), &g, &identity.kernel.build, true, pkg.program())?;
+    r.status("Saniwa", format!("prepared replay base {}", base.digest()));
+    let plans = profile.plans(pkg, &g);
     for p in plans.iter().filter(|p| p.stale.is_some()) {
         if let Some((recorded, current)) = p.stale {
             r.diagnostic(
@@ -66,7 +72,7 @@ pub fn prove_package(ctx: &Ctx, pkg: &Package, item: Option<&str>, options: &Pro
     }
     let selected = |p: &Plan| item.is_none_or(|i| ofuda_item(&p.id) == i);
     let total = plans.iter().filter(|p| selected(p)).count();
-    r.status("Producer", format!("producing evidence for {total} goals (untrusted, sandboxed; {} at a time)", options.jobs));
+    r.status("Producer", format!("producing evidence for {total} goals ({} at a time)", options.jobs));
     let progress = |p: &Plan, o: &Outcome| {
         let via = match &p.proof {
             ofuda::ProofRef::Script(_) => "script",
@@ -82,8 +88,9 @@ pub fn prove_package(ctx: &Ctx, pkg: &Package, item: Option<&str>, options: &Pro
             }
         }
     };
-    let outcomes = prove::attempt_all(&base, &plans, &selected, options, &progress);
-    Ok(Proved { g, identity, base, plans, outcomes })
+    let (outcomes, witness_run) = base.attempt(&g, &plans, &selected, options, &progress);
+    if let Some(run) = &witness_run { run.report(r, pkg.name()); }
+    Ok(Proved { g, identity, base_digest: base.digest(), plans, outcomes })
 }
 
 /// `<module>::<item>` of an obligation id.
@@ -101,7 +108,7 @@ pub fn ofuda_item(id: &str) -> &str {
 /// disk) when that lock was written by this toolchain for the same goal digest, and is
 /// otherwise recorded as not yet proved.
 pub fn lock_entries(p: &Proved, only: Option<&str>, previous: Option<&Lock>) -> Vec<LockEntry> {
-    let previous = previous.filter(|l| l.toolchain == p.identity.record);
+    let previous = previous.filter(|l| l.toolchain == p.identity);
     p.g.obligations
         .list
         .iter()
@@ -122,12 +129,16 @@ pub fn lock_entries(p: &Proved, only: Option<&str>, previous: Option<&Lock>) -> 
 
 /// The lock on disk, if there is one and it can be read.
 pub fn previous_lock(pkg: &Package) -> Option<Result<Lock, Diagnostics>> {
-    pkg.snapshot.lock().map(|b| Lock::parse(&String::from_utf8_lossy(b), makoto_base::FileId(u32::MAX)))
+    snapshot_lock(&pkg.snapshot)
+}
+
+pub(crate) fn snapshot_lock(snapshot: &ofuda::Snapshot) -> Option<Result<Lock, Diagnostics>> {
+    snapshot.lock().map(|b| Lock::parse(&String::from_utf8_lossy(b), makoto_base::FileId(u32::MAX)))
 }
 
 /// The lock a build that attempts every obligation as planned would record if every attempt
 /// were accepted: what `--locked` compares before proving.
-pub fn intended_lock(identity: &Identity, g: &Generated, plans: &[Plan]) -> Result<Lock, Diagnostic> {
+pub fn intended_lock(identity: &Toolchain, g: &Generated, plans: &[Plan]) -> Result<Lock, Diagnostic> {
     let entries = g
         .obligations
         .list
@@ -136,7 +147,7 @@ pub fn intended_lock(identity: &Identity, g: &Generated, plans: &[Plan]) -> Resu
         .zip(plans)
         .filter_map(|((o, goal), plan)| Some(LockEntry { id: ObligationId::parse(&o.id).ok()?, goal: goal.digest, proof: Some(plan.proof.clone()) }))
         .collect();
-    Lock::new(identity.record.clone(), entries)
+    Lock::new(identity.clone(), entries)
 }
 
 pub fn run(ctx: &Ctx, args: &Args) -> i32 {
@@ -144,8 +155,23 @@ pub fn run(ctx: &Ctx, args: &Args) -> i32 {
     let Some(pkg) = ctx.load() else { return FAILURE };
     // `prove` takes the verdict of the replay the producer ran before it returned the bytes
     // it keeps; a release replays them again, and `verify` replays what was bundled.
-    let options = ProveOptions { replay_produced: false, ..ProveOptions::for_package(&ctx.root) };
-    let proved = match prove_package(ctx, &pkg, args.item.as_deref(), &options) {
+    let profile = Profile::for_package(&pkg, args.profile);
+    let options = ProveOptions { replay_produced: false, ..ProveOptions::for_profile(&ctx.root, profile) };
+    let previous = match previous_lock(&pkg) {
+        Some(Ok(lock)) if args.item.is_some() && Profile::named(&lock.toolchain.saniwa_profile) != Some(profile) => {
+            r.diagnostic(&Diagnostic::error(codes::LOCK_STALE, Span::DUMMY,
+                "changing the proof profile requires proving the full package"), &pkg.map);
+            return FAILURE;
+        }
+        Some(Ok(lock)) => Some(lock),
+        Some(Err(d)) if args.item.is_some() => {
+            ctx.diags(&d, &pkg.map);
+            return FAILURE;
+        }
+        // A full proof may replace an unreadable lock.
+        Some(Err(_)) | None => None,
+    };
+    let proved = match prove_with_profile(ctx, &pkg, args.item.as_deref(), &options, profile) {
         Ok(p) => p,
         Err(d) => {
             ctx.diags(&d, &pkg.map);
@@ -158,25 +184,15 @@ pub fn run(ctx: &Ctx, args: &Args) -> i32 {
     // other entries to keep, so it writes the complete lock — what a full `prove` that proved
     // only this item would write: the other obligations are recorded as not yet proved.
     let lock_path = ctx.root.join("Kamotsu.lock");
-    let previous = match previous_lock(&pkg) {
-        Some(Ok(l)) => Some(l),
-        Some(Err(d)) if args.item.is_some() => {
-            ctx.diags(&d, &pkg.map);
-            return FAILURE;
-        }
-        // A full `prove` replaces an unreadable lock; it only loses what an inconclusive
-        // attempt would have kept from it.
-        Some(Err(_)) | None => None,
-    };
     let mut note = None;
     let new_lock = match (&args.item, &previous) {
-        (None, _) => Lock::new(proved.identity.record.clone(), lock_entries(&proved, None, previous.as_ref())),
+        (None, _) => Lock::new(proved.identity.clone(), lock_entries(&proved, None, previous.as_ref())),
         (Some(item), Some(old)) => old.with_item_replaced(item, lock_entries(&proved, Some(item), Some(old))),
         (Some(item), None) => {
             let entries = lock_entries(&proved, None, None);
             let others = proved.g.obligations.list.iter().filter(|o| o.item != *item).count();
             note = Some(format!("there was no Kamotsu.lock: wrote the complete lock; only `{item}` was attempted, and the other {others} obligations are recorded as not yet proved"));
-            Lock::new(proved.identity.record.clone(), entries)
+            Lock::new(proved.identity.clone(), entries)
         }
     };
     match new_lock {
@@ -253,7 +269,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> i32 {
     for e in &proved.g.obligations.ledger {
         r.diagnostic(
             &Diagnostic::warning(codes::LEDGER_ENTRY, e.span, format!("assumption ledger: {} `{}`: {}", e.kind.as_str(), e.id, e.statement))
-                .with_note("accepted by `prove`; refused by every release"),
+                .with_note("`prove` reports conditional proof results; compilation requires an empty ledger"),
             &pkg.map,
         );
     }

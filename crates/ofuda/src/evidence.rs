@@ -14,7 +14,9 @@ use crate::ofuda::Ofuda;
 use crate::into_diagnostics;
 use makoto_base::{digest, Diagnostic, Diagnostics, Digest, DigestKind, Span};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 
 /// Evidence objects by digest.
@@ -25,6 +27,65 @@ pub struct EvidenceBundle {
 
 fn dummy(code: &str, msg: impl Into<String>) -> Diagnostic {
     Diagnostic::error(code, Span::DUMMY, msg)
+}
+
+fn list_error(e: io::Error) -> Diagnostic {
+    dummy(codes::BUNDLE_IO, format!("cannot list the evidence bundle: {e}"))
+}
+
+fn directory_entries(dir: &Path) -> Result<fs::ReadDir, Diagnostics> {
+    let one = |d| into_diagnostics(vec![d]);
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => return Err(one(dummy(codes::BUNDLE_NOT_DIR, "the evidence bundle is a symbolic link"))),
+        Ok(m) if !m.is_dir() => return Err(one(dummy(codes::BUNDLE_NOT_DIR, "the evidence bundle is not a directory"))),
+        Ok(_) => {}
+        Err(e) => return Err(one(dummy(codes::BUNDLE_NOT_DIR, format!("cannot open the evidence bundle: {e}")))),
+    }
+    fs::read_dir(dir).map_err(|e| one(list_error(e)))
+}
+
+fn entry_digest(raw: &OsStr, ft: fs::FileType) -> Result<Digest, Diagnostic> {
+    let shown = raw.to_string_lossy();
+    let name = raw.to_str().filter(|n| {
+        n.len() == 64 && n.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }).and_then(|n| format!("sha256:{n}").parse().ok()).ok_or_else(|| {
+        dummy(codes::BUNDLE_UNEXPECTED, format!("`{shown}` in the evidence bundle is not named by an evidence digest"))
+    })?;
+    if !ft.is_file() {
+        return Err(dummy(codes::BUNDLE_UNEXPECTED, format!("`{shown}` in the evidence bundle is not a regular file")));
+    }
+    Ok(name)
+}
+
+fn read_object(dir: &Path, name: Digest, max_bytes: Option<usize>) -> Result<Vec<u8>, Diagnostic> {
+    let shown = name.to_hex();
+    let path = dir.join(&shown);
+    let read_error = |e| dummy(codes::BUNDLE_IO, format!("cannot read evidence file `{shown}`: {e}"));
+    let bytes = if let Some(limit) = max_bytes {
+        let file = fs::File::open(path).map_err(read_error)?;
+        let metadata = file.metadata().map_err(read_error)?;
+        if !metadata.is_file() {
+            return Err(dummy(codes::BUNDLE_UNEXPECTED, format!("`{shown}` in the evidence bundle is not a regular file")));
+        }
+        let too_large = || dummy(codes::BUNDLE_UNEXPECTED, format!("evidence file `{shown}` exceeds the profile limit of {limit} bytes"));
+        if metadata.len() > limit as u64 {
+            return Err(too_large());
+        }
+        // A concurrent writer could grow the object after the metadata check.
+        let mut bytes = Vec::new();
+        file.take((limit as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(read_error)?;
+        if bytes.len() > limit {
+            return Err(too_large());
+        }
+        bytes
+    } else {
+        fs::read(path).map_err(read_error)?
+    };
+    let actual = digest(DigestKind::Evidence, &bytes);
+    if actual != name {
+        return Err(dummy(codes::BUNDLE_DIGEST, format!("evidence file `{shown}` has digest {actual}, not its name")));
+    }
+    Ok(bytes)
 }
 
 impl EvidenceBundle {
@@ -59,59 +120,54 @@ impl EvidenceBundle {
 
     /// Read a bundle directory strictly.
     pub fn read(dir: &Path) -> Result<EvidenceBundle, Diagnostics> {
-        let one = |d: Diagnostic| into_diagnostics(vec![d]);
-        match fs::symlink_metadata(dir) {
-            Ok(m) if m.file_type().is_symlink() => return Err(one(dummy(codes::BUNDLE_NOT_DIR, "the evidence bundle is a symbolic link"))),
-            Ok(m) if !m.is_dir() => return Err(one(dummy(codes::BUNDLE_NOT_DIR, "the evidence bundle is not a directory"))),
-            Ok(_) => {}
-            Err(e) => return Err(one(dummy(codes::BUNDLE_NOT_DIR, format!("cannot open the evidence bundle: {e}")))),
-        }
-        let rd = fs::read_dir(dir).map_err(|e| one(dummy(codes::BUNDLE_IO, format!("cannot list the evidence bundle: {e}"))))?;
         let mut errs = Vec::new();
-        let mut objects = BTreeMap::new();
         let mut entries = Vec::new();
-        for entry in rd {
+        for entry in directory_entries(dir)? {
             match entry.and_then(|e| e.file_type().map(|ft| (e.file_name(), ft))) {
                 Ok(x) => entries.push(x),
-                Err(e) => errs.push(dummy(codes::BUNDLE_IO, format!("cannot list the evidence bundle: {e}"))),
+                Err(e) => errs.push(list_error(e)),
             }
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut objects = BTreeMap::new();
         for (raw, ft) in entries {
-            let shown = raw.to_string_lossy().into_owned();
-            let named = raw.to_str().and_then(|n| {
-                let ok = n.len() == 64 && n.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-                if ok {
-                    format!("sha256:{n}").parse::<Digest>().ok()
-                } else {
-                    None
-                }
-            });
-            let Some(name) = named else {
-                errs.push(dummy(codes::BUNDLE_UNEXPECTED, format!("`{shown}` in the evidence bundle is not named by an evidence digest")));
-                continue;
+            match entry_digest(&raw, ft).and_then(|name| read_object(dir, name, None).map(|bytes| (name, bytes))) {
+                Ok((name, bytes)) => { objects.insert(name, bytes); }
+                Err(d) => errs.push(d),
+            }
+        }
+        if errs.is_empty() { Ok(EvidenceBundle { objects }) } else { Err(into_diagnostics(errs)) }
+    }
+
+    /// Check the directory against the selected evidence before opening any payload.
+    /// Each selected object is read through the profile's byte limit.
+    pub fn read_selected(dir: &Path, ofuda: &Ofuda, max_bytes: usize) -> Result<EvidenceBundle, Diagnostics> {
+        let one = |d| into_diagnostics(vec![d]);
+        let mut selected: BTreeMap<Digest, bool> = ofuda.obligations.iter()
+            .filter_map(|o| o.evidence.map(|d| (d, false))).collect();
+        for entry in directory_entries(dir)? {
+            let entry = entry.map_err(|e| one(list_error(e)))?;
+            let ft = entry.file_type().map_err(|e| one(list_error(e)))?;
+            let name = entry_digest(&entry.file_name(), ft).map_err(one)?;
+            let Some(seen) = selected.get_mut(&name) else {
+                return Err(one(dummy(codes::BUNDLE_UNREFERENCED, format!("the evidence bundle holds {name}, which the Ofuda does not reference"))));
             };
-            if ft.is_symlink() || !ft.is_file() {
-                errs.push(dummy(codes::BUNDLE_UNEXPECTED, format!("`{shown}` in the evidence bundle is not a regular file")));
-                continue;
+            if *seen {
+                return Err(one(dummy(codes::BUNDLE_UNEXPECTED, format!("duplicate directory entry for {name}"))));
             }
-            match fs::read(dir.join(&raw)) {
-                Ok(bytes) => {
-                    let actual = digest(DigestKind::Evidence, &bytes);
-                    if actual != name {
-                        errs.push(dummy(codes::BUNDLE_DIGEST, format!("evidence file `{shown}` has digest {actual}, not its name")));
-                    } else {
-                        objects.insert(name, bytes);
-                    }
-                }
-                Err(e) => errs.push(dummy(codes::BUNDLE_IO, format!("cannot read evidence file `{shown}`: {e}"))),
-            }
+            *seen = true;
         }
-        if errs.is_empty() {
-            Ok(EvidenceBundle { objects })
-        } else {
-            Err(into_diagnostics(errs))
+        let missing: Vec<_> = selected.iter().filter(|(_, seen)| !**seen)
+            .map(|(d, _)| dummy(codes::BUNDLE_MISSING, format!("the evidence bundle has no object {d}"))).collect();
+        if !missing.is_empty() {
+            return Err(into_diagnostics(missing));
         }
+        let mut objects = BTreeMap::new();
+        for name in selected.into_keys() {
+            let bytes = read_object(dir, name, Some(max_bytes)).map_err(one)?;
+            objects.insert(name, bytes);
+        }
+        Ok(EvidenceBundle { objects })
     }
 
     /// Write the bundle as a new directory `dir`, which must not exist yet. (Atomic
@@ -190,6 +246,41 @@ mod tests {
         fewer.insert(b"{\"other\":1}".to_vec());
         let got: Vec<String> = fewer.check_against(&sample_ofuda()).iter().map(|d| d.code.clone()).collect();
         assert!(got.contains(&codes::BUNDLE_MISSING.to_string()) && got.contains(&codes::BUNDLE_UNREFERENCED.to_string()));
+    }
+
+    #[test]
+    fn bounded_read_accepts_the_exact_limit_and_denies_larger_objects() {
+        let s = Scratch::new("bounded");
+        let dir = s.0.join("sample.evidence");
+        let bundle = sample_bundle();
+        let ofuda = sample_ofuda();
+        bundle.write(&dir).unwrap();
+        let limit = bundle.objects.values().map(Vec::len).max().unwrap();
+        assert_eq!(EvidenceBundle::read_selected(&dir, &ofuda, limit).unwrap(), bundle);
+        let errors = EvidenceBundle::read_selected(&dir, &ofuda, limit - 1).unwrap_err();
+        assert_eq!(errors.iter().next().unwrap().code, codes::BUNDLE_UNEXPECTED);
+        assert!(errors.iter().next().unwrap().message.contains("exceeds the profile limit"));
+    }
+
+    #[test]
+    fn checks_selected_names_before_loading_the_selected_payloads() {
+        let s = Scratch::new("selection");
+        let dir = s.0.join("sample.evidence");
+        let mut bundle = sample_bundle();
+        let ofuda = sample_ofuda();
+        let selected = *bundle.digests().next().unwrap();
+        let extra = bundle.insert(b"extra".to_vec());
+        bundle.write(&dir).unwrap();
+        fs::write(dir.join(selected.to_hex()), b"different contents").unwrap();
+        // Even a zero size limit is checked only after selection.
+        let read = || EvidenceBundle::read_selected(&dir, &ofuda, 0).unwrap_err();
+        assert_eq!(codes_of(read()), vec![codes::BUNDLE_UNREFERENCED]);
+        fs::remove_file(dir.join(extra.to_hex())).unwrap();
+        fs::remove_file(dir.join(selected.to_hex())).unwrap();
+        assert_eq!(codes_of(read()), vec![codes::BUNDLE_MISSING]);
+        fs::write(dir.join(selected.to_hex()), b"").unwrap();
+        let errors = EvidenceBundle::read_selected(&dir, &ofuda, 1024).unwrap_err();
+        assert_eq!(codes_of(errors), vec![codes::BUNDLE_DIGEST]);
     }
 
     #[test]

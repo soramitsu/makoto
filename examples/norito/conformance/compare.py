@@ -17,12 +17,15 @@ def run(args, **kwargs):
     return subprocess.run(args, check=True, text=True, **kwargs)
 
 
-def write_probe_manifest(directory, *, use_norito=True):
+def write_probe_manifest(directory, *, use_norito=True, proof_profile=None, norito=None):
     """Declare the local codec as a Kamotsu dependency of a generated test program."""
     manifest = '[package]\nname = "norito_probe"\nversion = "0.1.0"\nedition = "2027"\n'
-    manifest += '\n[toolchain]\nmakoto = "0.1.0"\n\n[capabilities]\nio = true\n'
+    manifest += '\n[toolchain]\nmakoto = "0.1.0"\n'
+    if proof_profile:
+        manifest += f'proof_profile = {json.dumps(proof_profile)}\n'
+    manifest += '\n[capabilities]\nio = true\n'
     if use_norito:
-        relative = os.path.relpath(MAKOTO / "libraries" / "norito", directory.resolve())
+        relative = os.path.relpath(norito or MAKOTO / "libraries" / "norito", directory.resolve())
         manifest += f'\n[dependencies]\nnorito = {{ path = {json.dumps(relative, ensure_ascii=False)} }}\n'
     (directory / "Kamotsu.toml").write_text(manifest)
 
@@ -186,18 +189,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iroha", type=Path, default=MAKOTO.parent / "iroha")
     parser.add_argument("--target-slot", help="optional stable Iroha Cargo lane when the default is busy")
-    parser.add_argument("--backend", choices=["both", "interpreter", "native"], default="both")
+    parser.add_argument("--backend", choices=["all", "interpreter", "native", "release"], default="all")
+    parser.add_argument("--kamotsu", type=Path, help="Kamotsu executable for interpreter and checked native comparisons")
+    parser.add_argument("--makotoc", type=Path, help="compiler for the release native comparison")
+    parser.add_argument("--norito", type=Path, help="compare a specific Makoto Norito checkout")
     args = parser.parse_args()
     iroha = args.iroha.resolve()
     build = [iroha / "scripts/cargo_fast.sh", "--stable-local-metadata", "--incremental"]
     if args.target_slot:
         build += ["--target-slot", args.target_slot]
     lib = cargo_artifact(iroha, build + ["--", "build", "--locked", "-p", "norito", "--lib"], "norito")
-    # The interpreter checks contracts on every vector, including recursive
-    # checksum specifications. Optimize the host tool for this workload.
-    # The probe itself still uses the checked interpreter and native build.
-    kamotsu = cargo_artifact(MAKOTO, ["cargo", "build", "--release", "--locked", "-p", "kamotsu", "--bin", "kamotsu"],
-                             "kamotsu", binary=True)
+    selections = ("interpreter","native","release") if args.backend == "all" else (args.backend,)
+    if "interpreter" in selections or "native" in selections:
+        # Recursive checksum specifications make an optimized host interpreter worthwhile.
+        kamotsu = args.kamotsu.resolve() if args.kamotsu else cargo_artifact(
+            MAKOTO, ["cargo", "build", "--release", "--locked", "-p", "kamotsu"], "kamotsu", binary=True)
+    if "release" in selections:
+        compiler = args.makotoc.resolve() if args.makotoc else cargo_artifact(
+            MAKOTO, ["cargo", "build", "--release", "--locked", "-p", "makotoc"], "makotoc", binary=True)
     with tempfile.TemporaryDirectory(prefix="norito-compare-") as tmp:
         tmp = Path(tmp)
         oracle = tmp / "reference"
@@ -205,18 +214,24 @@ def main():
         run(["rustc", "--edition=2024", HERE / "reference.rs", "--extern", f"norito={lib}",
              "-L", f"dependency={deps}", "-o", oracle], cwd=iroha)
         vectors = run([oracle, "vectors"], stdout=subprocess.PIPE).stdout.splitlines()
-        write_probe_manifest(tmp)
+        write_probe_manifest(tmp, norito=args.norito.resolve() if args.norito else None)
         src = tmp / "src"
         src.mkdir()
         cases = [function(i, row) for i, row in enumerate(vectors)]
         entry = "fn main() uses io {\n" + "\n".join(f"case{i}();" for i in range(len(cases))) + "\n}"
         (src / "main.mkt").write_text((HERE / "driver.mkt").read_text() + "\n" +
                                        "\n\n".join(cases) + "\n" + entry + "\n")
-        for backend in ("interpreter", "native"):
-            if args.backend not in ("both", backend):
-                continue
+        for backend in selections:
             if backend == "interpreter":
                 cmd = [kamotsu, "run"]
+            elif backend == "release":
+                # Exercise production release lowering on the generated, I/O-based
+                # test driver. Its public vectors come from the Rust reference.
+                with (tmp / "probe.c").open("w") as source:
+                    run([compiler, "emit-c", "--release"], cwd=tmp, stdout=source)
+                cmd = [tmp / "probe-release"]
+                run(["cc","-std=c11","-O3","-fwrapv","-fno-strict-aliasing","-fno-builtin",
+                     "-D_FORTIFY_SOURCE=0","probe.c","-o",cmd[0]], cwd=tmp)
             else:
                 run([kamotsu, "build"], cwd=tmp)
                 cmd = [tmp / "target/debug/norito_probe"]

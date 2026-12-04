@@ -1,4 +1,7 @@
 //! The trusted bootstrap C11 back end (Kotowari ch. 05 §7).
+//! Package compilation enters through `kamotsu::compiler::check`. It passes a
+//! proof-admitted package to `kamotsu::native::emit`. The low-level Core routines
+//! in this crate also serve the backend's differential tests.
 //!
 //! An executable Core program is a binary package with a `main::main` entry.
 //! Ghost code is erased. A checked fault writes its statement obligation ID and
@@ -31,7 +34,7 @@ use makoto_core::Program;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Checked,
-    /// The release gate must already have discharged the program's obligations.
+    /// The compiler has discharged the obligations that justify erasing runtime checks.
     Release,
 }
 

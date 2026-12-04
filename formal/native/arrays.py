@@ -5,9 +5,8 @@ one of three concrete strides. Each steady-state access is relative to a
 symbolic iteration cursor; Lean proves the whole-buffer guards, progress and
 composition of the emitted finite field recipes for arbitrary element counts.
 """
-import hashlib
+from core_binding import binding_digest
 from itertools import product
-import json
 from pathlib import Path
 import os
 import subprocess
@@ -165,19 +164,22 @@ class ArrayCaller(Caller):
         return int(not self.failed)+2*state[24]+4*state[25]
 
 
-def run(img,core,out):
+def bind(core):
     names={("payload",n) for n in ("get_le","put_le","array_stride","read_array","write_array")}|{("encoder","write_array")}
     fns=[f for f in core["fns"] if (f["name"]["module"],f["name"]["name"]) in names]
     types=[t for t in core["types"] if any(t.get(k,{}).get("name",{}).get("name") in
                                            ("Writer","Layout","Option") for k in ("Struct","Enum"))]
-    raw=json.dumps([fns,types],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="6ca863e1056152736eb1f31ad0fe036881b71ab35ee172efcb48d8abe7bb5651",
+    require(binding_digest(core, [fns, types]) == "83ac69ce81e0be6f01663dbf629bf87024839cd4809749a2c49efe5760f60155",
             "Core array operations or data types changed")
-    ids={(f["name"]["module"],f["name"]["name"]):i for i,f in enumerate(core["fns"])}
+    return {(f["name"]["module"],f["name"]["name"]):i for i,f in enumerate(core["fns"])}
+
+
+def run(img,core,out,writer=write_paths,reader=read_paths):
+    ids=bind(core)
     entries=img.core_entries(core)
     write,decode,enc=(Routine(*entries[ids[k]]) for k in (("payload","write_array"),("payload","read_array"),("encoder","write_array")))
-    records=write_paths(write)
-    checks=read_paths(decode)
+    records=writer(write)
+    checks=reader(decode)
     rows=[]
     for layout,empty,ok,failed,mark in product(range(3),range(2),range(2),range(2),range(2)):
         state=ArrayCaller("encoder","write_array",layout,0,0,empty,ok,0,failed,mark)

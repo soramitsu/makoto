@@ -1,8 +1,9 @@
 //! `kamotsu` binary (kotowari/05-toolchain.md §2).
 
 use kamotsu::commands::{self, Ctx, USAGE};
+use kamotsu::proof_profile::Profile;
 use kamotsu::report::{Format, Reporter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
 kamotsu — the Makoto build tool (toolchain 0.1.0, stage S0)
@@ -11,19 +12,35 @@ usage: kamotsu [--message-format human|json] [--package <dir>] <command> [option
 
 commands:
   new <name>                         scaffold a binary package
-  check                              check the package and lower it to Core; no proofs
-  prove [--item <module::item>] [--export <dir>] [--report <file>]
+  plan [--release]                   show selected sources, dependencies, and build steps
+  why <package> [--all-paths]        trace dependency paths and their declarations
+  why --rebuild <step>               explain a step in this root's latest build
+  fetch [--catalog <sources.toml>] [--root <name>] [--online]
+                                     import exact Git pins into a source control directory
+  update <package> --catalog <file> (--preview | --apply <proposal-digest>) [--online]
+                                     review or apply a change to a selected pin
+  bundle export <new-dir>            export the complete pinned source closure
+  bundle verify <dir> [--expect-source-lock <digest>]
+                                     rehash a portable bundle and regenerate its linked Core
+  check                              check the package and prove its obligations
+  prove [--native-proofs|--lean-proofs] [--item <module::item>] [--export <dir>] [--report <file>]
                                      produce evidence, replay it with Saniwa, update the lock
-  build                              checked build (runtime safety checks preserve each fault site)
-  build --release [--locked]         prove, replay, build, write the Ofuda and evidence bundle
-  run                                execute in the reference interpreter
-  test [--native]                    run #[test]s and examples (and natively, with --native)
+  build                              prove and build with runtime safety checks retained
+  proof-coverage [--report <file>]   measure native proof replay without updating the lock
+  build --release [--locked] [--native-proofs|--lean-proofs]
+                                     prove, replay, build, write the Ofuda and evidence bundle
+  run                                prove and execute in the reference interpreter
+  test [--native]                    prove, then run #[test]s and examples (also natively with --native)
   fmt [--check]                      format the sources (Misogi)
   lint                               Harae lints
-  verify <ofuda> <artifact> [--policy <file>]
+  verify <ofuda> <artifact> [--policy <file>] [--expect-source-lock <digest>]
                                      independent re-verification of a release
   explain <obligation-id>            an obligation in source terms and in the logic
   audit                              capability use and the assumption ledger (Komainu)
+
+build and plan accept --workspace [--member <path>]... to select roots from
+Kamotsu.workspace.toml. Both accept --locked and proof profile flags with --release.
+Rebuild steps: check, goals, search, replay, native, policy, publish.
 
 exit status: 0 success; 1 refused or failed; 2 usage; 3 infrastructure unavailable or
 inconclusive; 4 (verify) source-proof replay passed, native checks pending.
@@ -36,6 +53,103 @@ fn main() {
 fn usage(msg: &str) -> i32 {
     eprintln!("error[K0001]: {msg}\n\n{HELP}");
     USAGE
+}
+
+fn plan_or_build(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
+    let mut release = false;
+    let mut locked = false;
+    let mut profile = None;
+    let mut workspace = false;
+    let mut members = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--release" => release = true,
+            "--locked" => locked = true,
+            "--workspace" => workspace = true,
+            "--member" => match args.next() {
+                Some(path) if !path.is_empty() && !path.starts_with('-') => members.push(path.clone()),
+                _ => return usage("--member takes a declared workspace member path"),
+            },
+            flag @ ("--native-proofs" | "--lean-proofs") => {
+                let value = if flag == "--native-proofs" { Profile::Linear } else { Profile::Lean };
+                if profile.replace(value).is_some() {
+                    return usage("select a single proof profile");
+                }
+            }
+            other => return usage(&format!("unexpected `{other}` for `kamotsu {command}`")),
+        }
+    }
+    if !release && (locked || profile.is_some()) {
+        return usage("proof profiles and --locked require --release");
+    }
+    if !workspace && !members.is_empty() {
+        return usage("--member requires --workspace");
+    }
+    let run = |root: &Ctx| match command {
+        "plan" => commands::plan::run_with_profile(root, release, locked, profile),
+        _ if release => kamotsu::release::run_with_profile(root, locked, profile),
+        _ => commands::build::run(root),
+    };
+    if workspace {
+        commands::workspace::run(ctx, &members, run)
+    } else {
+        run(ctx)
+    }
+}
+
+fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
+    use kamotsu::sources::{bundle, commands};
+    if command == "bundle" {
+        return match args {
+            [op, path] if op == "export" => bundle::export(ctx, Path::new(path)),
+            [op, path] if op == "verify" => bundle::verify(ctx, Path::new(path), None),
+            [op, path, flag, value] if op == "verify" && flag == "--expect-source-lock" => match value.parse() {
+                Ok(digest) => bundle::verify(ctx, Path::new(path), Some(digest)),
+                Err(_) => usage("--expect-source-lock requires a sha256 digest"),
+            },
+            _ => usage("use bundle export <new-dir> or bundle verify <dir> [--expect-source-lock <digest>]"),
+        };
+    }
+    let mut args = args.iter().map(String::as_str);
+    let mut catalog = None;
+    let mut online = false;
+    let mut root = None;
+    let mut preview = false;
+    let mut apply = None;
+    let mut package = None;
+    fn value<'a>(args: &mut impl Iterator<Item = &'a str>) -> Option<&'a str> {
+        args.next().filter(|s| !s.is_empty() && !s.starts_with('-'))
+    }
+    while let Some(arg) = args.next() {
+        match arg {
+            "--online" if !online => online = true,
+            "--preview" if command == "update" && !preview => preview = true,
+            "--catalog" if catalog.is_none() => match value(&mut args) {
+                Some(s) => catalog = Some(Path::new(s)),
+                None => return usage("--catalog takes a file"),
+            },
+            "--root" if command == "fetch" && root.is_none() => match value(&mut args) {
+                Some(s) => root = Some(s),
+                None => return usage("--root takes a package name"),
+            },
+            "--apply" if command == "update" && apply.is_none() => match value(&mut args) {
+                Some(s) => apply = Some(s),
+                None => return usage("--apply takes the reviewed proposal digest"),
+            },
+            name if command == "update" && !name.starts_with('-') && package.is_none() => package = Some(name),
+            _ => return usage(&format!("unexpected argument `{arg}` for `{command}`")),
+        }
+    }
+    if command == "fetch" {
+        commands::fetch(ctx, catalog, root, online)
+    } else {
+        match (package, catalog, preview, apply) {
+            (Some(name), Some(path), true, None) => commands::update(ctx, name, path, None, online),
+            (Some(name), Some(path), false, Some(digest)) => commands::update(ctx, name, path, Some(digest), online),
+            _ => usage("update takes a package, --catalog and exactly one of --preview or --apply <digest>"),
+        }
+    }
 }
 
 fn real_main(args: Vec<String>) -> i32 {
@@ -85,6 +199,15 @@ fn real_main(args: Vec<String>) -> i32 {
             [name] => commands::new::run(&ctx, name),
             _ => usage("`kamotsu new` takes exactly one package name"),
         },
+        "plan" | "build" => plan_or_build(&ctx, &command, args),
+        "fetch" | "update" | "bundle" => source_command(&ctx, &command, args),
+        "why" => match args {
+            [flag, step] if flag == "--rebuild" && !step.starts_with('-') => kamotsu::history::why(&ctx, step),
+            [name] if !name.starts_with('-') => commands::plan::why(&ctx, name, false),
+            [name, flag] if flag == "--all-paths" && !name.starts_with('-') => commands::plan::why(&ctx, name, true),
+            [flag, name] if flag == "--all-paths" && !name.starts_with('-') => commands::plan::why(&ctx, name, true),
+            _ => usage("`kamotsu why` takes <package> [--all-paths] or --rebuild <step>"),
+        },
         "check" => match flags(&[]) {
             Ok(p) if p.is_empty() => commands::check::run(&ctx),
             Ok(_) => usage("`kamotsu check` takes no arguments"),
@@ -96,6 +219,14 @@ fn real_main(args: Vec<String>) -> i32 {
             while i < args.len() {
                 let value = args.get(i + 1).cloned();
                 match (args[i].as_str(), value) {
+                    (flag @ ("--native-proofs" | "--lean-proofs"), _) => {
+                        let profile = if flag == "--native-proofs" { Profile::Linear } else { Profile::Lean };
+                        if a.profile.replace(profile).is_some() {
+                            return usage("select a single proof profile");
+                        }
+                        i += 1;
+                        continue;
+                    }
                     ("--search", _) => return usage("`kamotsu prove --search` (running an Omoikane/Naobi provider) is not supported in 0.1"),
                     ("--item", Some(v)) => a.item = Some(v),
                     ("--export", Some(v)) => a.export = Some(PathBuf::from(v)),
@@ -106,25 +237,11 @@ fn real_main(args: Vec<String>) -> i32 {
             }
             commands::prove::run(&ctx, &a)
         }
-        "build" => {
-            let p = match flags(&["--release", "--locked"]) {
-                Ok(p) => p,
-                Err(c) => return c,
-            };
-            let release = p.iter().any(|a| a == "--release");
-            let locked = p.iter().any(|a| a == "--locked");
-            if p.iter().any(|a| a != "--release" && a != "--locked") {
-                return usage("`kamotsu build` takes only --release and --locked");
-            }
-            if locked && !release {
-                return usage("--locked applies to `kamotsu build --release`");
-            }
-            if release {
-                kamotsu::release::run(&ctx, locked)
-            } else {
-                commands::build::run(&ctx)
-            }
-        }
+        "proof-coverage" => match args {
+            [] => kamotsu::native_proof::coverage(&ctx, None),
+            [flag, path] if flag == "--report" => kamotsu::native_proof::coverage(&ctx, Some(std::path::Path::new(path))),
+            _ => usage("`kamotsu proof-coverage` takes [--report <file>]"),
+        },
         "run" => match flags(&[]) {
             Ok(p) if p.is_empty() => commands::run::run(&ctx),
             Ok(_) => usage("`kamotsu run` takes no arguments"),
@@ -148,12 +265,21 @@ fn real_main(args: Vec<String>) -> i32 {
         "verify" => {
             let mut positional = Vec::new();
             let mut policy = None;
+            let mut expected = None;
             let mut i = 0;
             while i < args.len() {
                 if args[i] == "--policy" {
                     match args.get(i + 1) {
                         Some(v) => policy = Some(PathBuf::from(v)),
                         None => return usage("--policy takes a file"),
+                    }
+                    i += 2;
+                } else if args[i] == "--expect-source-lock" {
+                    let Some(value) = args.get(i + 1).and_then(|v| v.parse().ok()) else {
+                        return usage("--expect-source-lock requires a sha256 digest");
+                    };
+                    if expected.replace(value).is_some() {
+                        return usage("supply --expect-source-lock once");
                     }
                     i += 2;
                 } else if args[i].starts_with("--") {
@@ -164,7 +290,7 @@ fn real_main(args: Vec<String>) -> i32 {
                 }
             }
             match positional.as_slice() {
-                [ofuda, artifact] => kamotsu::verify::run(&ctx, ofuda, artifact, policy.as_deref()),
+                [ofuda, artifact] => kamotsu::verify::verify_expected(&ctx, ofuda, artifact, policy.as_deref(), &Default::default(), expected).exit_code(),
                 _ => usage("`kamotsu verify` takes <ofuda> <artifact> [--policy <file>]"),
             }
         }

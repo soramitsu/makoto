@@ -4,8 +4,8 @@
 //! The inventory is the canonical JSON array, sorted by path bytes, of
 //! `[workspace-relative path, lower-case SHA-256 of the file's bytes]` for every file that the
 //! toolchain is built from: the workspace and crate manifests, `Cargo.lock`, every file under
-//! each crate's `src/` (and its `build.rs`), the tool-owned Lean sources under `formal/lean`
-//! and `formal/saniwa`, followed by one record `["rustc", "<rustc -vV output>"]`.
+//! each crate's `src/` (and its `build.rs`), the tool-owned Lean sources and build inputs under
+//! `formal/lean` and `formal/saniwa`, followed by one record `["rustc", "<rustc -vV output>"]`.
 //! `kamotsu` hashes it with domain `tool` at run time; that is `toolchain.build`.
 //!
 //! Test files, documentation, generated output and editor or OS litter are not part of it.
@@ -38,14 +38,18 @@ fn main() {
         walk(&root, &krate.join("src"), &|_| true, &mut records);
     }
     let lean = root.join("formal/lean");
-    for name in ["lean-toolchain", "Makoto.lean", "lakefile.toml"] {
-        add_file(&root, &lean.join(name), &mut records);
+    for name in ["lean-toolchain", "lean-toolchain.sha256", "Makoto.lean", "lakefile.toml", "lake-manifest.json"] {
+        let path = lean.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        add_file(&root, &path, &mut records);
     }
     walk(&root, &lean.join("Makoto"), &|p| p.extension().is_some_and(|e| e == "lean"), &mut records);
     let saniwa = root.join("formal/saniwa");
     for e in sorted_entries(&saniwa) {
         let is_source = e.extension().is_some_and(|x| x == "lean")
-            || e.file_name().is_some_and(|n| n == "lakefile.toml" || n == "lean-toolchain");
+            || e.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                matches!(n, "lakefile.toml" | "lake-manifest.json" | "lean-toolchain")
+            });
         if e.is_file() && is_source {
             add_file(&root, &e, &mut records);
         }

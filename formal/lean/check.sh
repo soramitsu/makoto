@@ -18,8 +18,14 @@ PY
 
 lake build --wfail Makoto Makoto.NativeLoops Makoto.Crc64 Makoto.Crc64Fold Makoto.Utf8Pairs Makoto.Utf8Swar Makoto.SourceAudit
 lake env lean -DwarningAsError=true audit/NativeAxioms.lean
-lake env lean -DwarningAsError=true audit/Crc64Source.lean
 mkdir -p .lake/build/lib/lean/audit
+lake env lean -DwarningAsError=true -o .lake/build/lib/lean/audit/Crc64Source.olean audit/Crc64Source.lean
+lake env leanchecker audit.Crc64Source
+lake env lean -DwarningAsError=true -o .lake/build/lib/lean/audit/ParallelMap.olean audit/ParallelMap.lean
+lake env leanchecker audit.ParallelMap
+lake env lean -DwarningAsError=true -o .lake/build/lib/lean/audit/ParallelChunkWords.olean audit/ParallelChunkWords.lean
+lake env leanchecker audit.ParallelChunkWords
+python3 -B audit/parallel_dispatch.py
 lake env lean -DwarningAsError=true -o .lake/build/lib/lean/audit/Crc64Copy.olean audit/Crc64Copy.lean
 lake env leanchecker audit.Crc64Copy
 python3 audit/check_norito_crc16.py

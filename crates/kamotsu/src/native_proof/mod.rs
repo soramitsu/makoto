@@ -1,0 +1,906 @@
+//! Makoto's bounded linear-integer proof profile. The verifier regenerates the
+//! counterexample branches. Evidence supplies only nonnegative multipliers.
+mod abstraction;
+mod affine;
+#[cfg(test)]
+mod audit;
+mod cases;
+mod closed;
+mod codec;
+mod conditionals;
+mod congruence;
+mod context;
+mod derivation;
+mod discrete;
+mod discrete_ranges;
+mod division;
+mod finite;
+mod frames;
+mod function_bounds;
+mod instances;
+mod instantiate;
+mod integers;
+mod kernel;
+mod linear_slice;
+mod list_equality;
+mod lower;
+mod lower_prefix;
+mod masks;
+mod options;
+mod packed;
+mod polynomial;
+mod predicates;
+mod prefix_copy;
+mod pointwise;
+mod prefixes;
+mod premises;
+mod quantifiers;
+mod ranges;
+mod reads;
+mod records;
+mod recursive;
+mod rounded;
+mod search;
+mod sequent;
+mod specialize;
+mod stored_cells;
+mod sums;
+mod truncation;
+mod words;
+
+use crate::commands::{write_atomic, Ctx, FAILURE, SUCCESS};
+use crate::prove::{self, Generated, Outcome};
+use makoto_base::{digest, to_canonical, Diagnostic, Digest, DigestKind, Span};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::Path;
+use ukehi::OpenReason;
+
+pub(crate) const PROFILE: &str = "makoto-linear/3";
+pub(crate) const PORTFOLIO: &str = "linear-elimination/3";
+pub(crate) const MAX_EVIDENCE_BYTES: usize = 1 << 20;
+
+pub(crate) fn identity() -> ofuda::ofuda::Toolchain {
+    let build = crate::identity::build_digest();
+    // The source inventory covers the Makoto kernel, interpreter and host lowering.
+    ofuda::ofuda::Toolchain {
+        makoto: crate::identity::MAKOTO_VERSION.into(),
+        build,
+        kernel: ofuda::ofuda::Kernel {
+            name: "makoto-linear".into(),
+            version: "3".into(),
+            build,
+        },
+        prelude: ukehi::prelude_digest(),
+        proof_library: digest(DigestKind::ProofLibrary, b"[]"),
+        portfolio: PORTFOLIO.into(),
+        ukehi_rules: ukehi::RULE_VERSION,
+        saniwa_profile: PROFILE.into(),
+    }
+}
+
+pub(crate) fn base(g: &Generated, kernel: &Digest) -> Digest {
+    ukehi::base_digest(
+        kernel,
+        &[],
+        &g.bundle.prelude_digest,
+        &g.bundle.definitions_digest,
+        &g.bundle.goal_digests(),
+    )
+}
+
+fn unadmitted<'a>(
+    g: &'a Generated,
+    definitions: &'a ukehi::DefinitionBodies,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    g.spec_fns
+        .iter()
+        .filter(|def| def.recursive)
+        .filter_map(|def| {
+            let reason = match def.source.rsplit_once("::") {
+                Some((module, name)) => definitions.recursive_refusal(module, name)?,
+                None => "unrecognized qualified name",
+            };
+            Some((def.source.as_str(), reason))
+        })
+}
+
+pub(crate) fn check_definitions(
+    g: &Generated,
+    definitions: &ukehi::DefinitionBodies,
+) -> Result<(), makoto_base::Diagnostics> {
+    if let Some((name, reason)) = unadmitted(g, definitions).next() {
+        return Err(prove::one(
+            crate::codes::NATIVE_PROOF,
+            format!(
+                "{PROFILE} cannot admit the recursive specification definition `{name}`: {reason}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Each translation is independently sufficient to establish the verifier-selected
+/// goal. Evidence chooses a supported derivation, never a goal or a premise.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Translation {
+    Direct,
+    Expanded,
+    Contextual,
+    Focused,
+    Computed,
+    Sparse,
+    Thin,
+    Components,
+    Cases,
+    Induction,
+    Bounds,
+    Recursive,
+    RecursiveCore,
+    Congruence,
+    PointwiseStore,
+    Relational,
+    Polynomial,
+    Abstract,
+    Frames,
+    ReadChain,
+    PackedWord,
+    FrameObservations,
+    GuardedCalculation,
+    RejectedCell,
+    CallFootprint,
+    CheckedCallValue,
+    FrameReturn,
+    CopyStep,
+    Pruned,
+    Grounded,
+    ConcreteEncodings,
+    WordCases,
+    CaseComponents,
+    IntegerRelations,
+    PredicateFacts,
+    FunctionBounds,
+    BoundedWords,
+    Tree,
+    Sliced,
+    IntegerCuts,
+    FocusedCuts,
+    Control,
+    FiniteRange,
+    InvertedCases,
+    ContractCases,
+    DiscreteCases,
+    DiscreteRanges,
+    Affine,
+    ArithmeticClasses,
+    AffineClasses,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Certificate {
+    profile: String,
+    base: Digest,
+    id: String,
+    goal: Digest,
+    translation: Translation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    components: Vec<Translation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cuts: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    steps: Vec<derivation::Step>,
+    weights: Vec<Vec<u64>>,
+}
+
+impl Certificate {
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        let value = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        let bytes = to_canonical(&value)
+            .map_err(|e| e.to_string())?
+            .into_bytes();
+        if bytes.len() > MAX_EVIDENCE_BYTES {
+            return Err("native proof exceeds the evidence byte limit".into());
+        }
+        Ok(bytes)
+    }
+}
+
+fn open(reason: OpenReason, message: impl Into<String>) -> Outcome {
+    Outcome::Open {
+        reason,
+        diagnostic: Diagnostic::error(crate::codes::NATIVE_PROOF, Span::DUMMY, message.into()),
+    }
+}
+
+enum ReplayError {
+    Rejected(String),
+    Inconclusive(String),
+}
+
+impl From<String> for ReplayError {
+    fn from(message: String) -> Self {
+        Self::Rejected(message)
+    }
+}
+
+impl From<&str> for ReplayError {
+    fn from(message: &str) -> Self {
+        Self::Rejected(message.to_owned())
+    }
+}
+
+type Branches = Vec<Vec<Vec<i128>>>;
+
+fn matrices(
+    translation: Translation,
+    definitions: &ukehi::DefinitionBodies,
+    goal: &ukehi::Goal,
+) -> Result<(Branches, Option<String>), String> {
+    match translation {
+        Translation::Direct => lower::lower_with_notes(goal),
+        Translation::BoundedWords => function_bounds::words(goal, definitions),
+        Translation::FunctionBounds => function_bounds::matrices(goal, definitions),
+        Translation::IntegerCuts => rounded::checked(goal, definitions, Translation::Abstract),
+        Translation::FocusedCuts => rounded::checked(goal, definitions, Translation::Focused),
+        Translation::AffineClasses => congruence::arithmetic::affine_classes(goal, definitions),
+        Translation::ArithmeticClasses => congruence::arithmetic::matrices(goal, definitions),
+        Translation::Affine => {
+            if affine::establish(goal, definitions) {
+                Ok((vec![vec![vec![-1]]], None))
+            } else {
+                Err("affine argument congruence does not entail the claim".into())
+            }
+        }
+        Translation::Sliced => {
+            let mut smaller = goal.clone();
+            premises::slice(&mut smaller)?;
+            if smaller.hyps.len() == goal.hyps.len() {
+                return Err("single context component".into());
+            }
+            let mut expanded = predicates::expose(&smaller, definitions)?;
+            definitions.evaluate_context(&mut expanded);
+            if expanded.claim == ukehi::term::Term::True || congruence::ordered(&expanded) {
+                return Ok((vec![vec![vec![-1]]], None));
+            }
+            matrices(Translation::Focused, definitions, &expanded)
+        }
+        Translation::PredicateFacts => {
+            let g = predicates::ground(goal, definitions)?;
+            if g.claim == ukehi::term::Term::True || congruence::establish(&g) {
+                return Ok((vec![vec![vec![-1]]], None));
+            }
+            matrices(Translation::Focused, definitions, &g)
+        }
+        Translation::ConcreteEncodings => {
+            let mut reduced = goal.clone();
+            if !definitions.evaluate_encodings(&mut reduced) {
+                return Err("no concrete encoding evidence".into());
+            }
+            if reduced.claim == ukehi::term::Term::True {
+                return Ok((vec![vec![vec![-1]]], None));
+            }
+            matrices(Translation::Focused, definitions, &reduced)
+        }
+        Translation::Grounded => {
+            let mut reduced = goal.clone();
+            if !definitions.evaluate_context(&mut reduced) {
+                return Err("no concrete values in the context".into());
+            }
+            if reduced.claim == ukehi::term::Term::True {
+                return Ok((vec![vec![vec![-1]]], None));
+            }
+            matrices(Translation::Focused, definitions, &reduced)
+        }
+        Translation::Tree => Err("a derivation tree requires its proof steps".into()),
+        Translation::Pruned => Err("prefix derivation requires explicit prefix selections".into()),
+        Translation::Abstract => abstraction::matrices(goal, definitions),
+        Translation::Frames => frames::matrices(goal, definitions),
+        Translation::ReadChain => frames::read_chain::matrices(goal, definitions),
+        Translation::PackedWord => frames::packed::matrices(goal, definitions),
+        Translation::FrameObservations => frames::observations::matrices(goal, definitions),
+        Translation::GuardedCalculation => frames::recurrence::matrices(goal, definitions),
+        Translation::RejectedCell => frames::counterexample::matrices(goal, definitions),
+        Translation::CallFootprint => frames::transport::matrices(goal, definitions),
+        Translation::CheckedCallValue => frames::transport::value::matrices(goal, definitions),
+        Translation::FrameReturn => frames::accepted::matrices(goal, definitions),
+        Translation::CopyStep => frames::observations::copy(goal, definitions),
+        Translation::Polynomial => Ok((polynomial::lower(goal, definitions)?, None)),
+        Translation::IntegerRelations => {
+            if !integers::establish(goal, definitions) {
+                return Err("integer relations do not entail the claim".into());
+            }
+            Ok((vec![vec![vec![-1]]], None))
+        }
+        Translation::Congruence => {
+            if !congruence::establish(goal) {
+                return Err("first-order congruence does not entail the claim".into());
+            }
+            Ok((vec![vec![vec![-1]]], None))
+        }
+        Translation::PointwiseStore => {
+            if !pointwise::establish(goal, definitions) {
+                return Err("pointwise store does not establish this prefix".into());
+            }
+            Ok((vec![vec![vec![-1]]], None))
+        }
+        Translation::Bounds => {
+            if !ranges::establish(goal) {
+                return Err("integer bounds do not entail the claim".into());
+            }
+            Ok((vec![vec![vec![-1]]], None))
+        }
+        Translation::Relational => {
+            let relation = records::relational(goal, definitions)?;
+            if congruence::establish(&relation) {
+                return Ok((vec![vec![vec![-1]]], None));
+            }
+            matrices(Translation::Focused, definitions, &relation)
+        }
+        Translation::Recursive => recursive::matrices(definitions, goal),
+        Translation::RecursiveCore => recursive::core(definitions, goal),
+        Translation::Components
+        | Translation::Cases
+        | Translation::Induction
+        | Translation::CaseComponents
+        | Translation::DiscreteRanges
+        | Translation::DiscreteCases
+        | Translation::ContractCases
+        | Translation::InvertedCases
+        | Translation::FiniteRange
+        | Translation::Control
+        | Translation::WordCases => {
+            Err("a component derivation requires its leaf selections".into())
+        }
+        Translation::Sparse | Translation::Thin => {
+            let mut reduced = goal.clone();
+            context::simplify(&mut reduced)?;
+            let keep = if matches!(translation, Translation::Thin) {
+                4
+            } else {
+                14
+            };
+            premises::select(&mut reduced, keep, keep)?;
+            matrices(Translation::Focused, definitions, &reduced)
+        }
+        Translation::Computed => {
+            let mut reduced = goal.clone();
+            definitions.compute(&mut reduced);
+            if reduced.claim == ukehi::term::Term::True {
+                reduced.hyps.clear();
+                return lower::lower_with_notes(&reduced);
+            }
+            matrices(Translation::Focused, definitions, &reduced)
+        }
+        Translation::Expanded | Translation::Contextual | Translation::Focused => {
+            let focus = |g: &mut ukehi::Goal| {
+                if matches!(translation, Translation::Focused) {
+                    premises::focus(g)?;
+                }
+                Ok::<_, String>(())
+            };
+            let selected;
+            let goal = if matches!(translation, Translation::Focused) && goal.hyps.len() > 128 {
+                let mut g = goal.clone();
+                focus(&mut g)?;
+                selected = g;
+                &selected
+            } else {
+                goal
+            };
+            let mut expanded = definitions.unfold(goal)?;
+            if matches!(translation, Translation::Contextual | Translation::Focused) {
+                context::ground_list_claim(&mut expanded)?;
+                closed::simplify(&mut expanded)?;
+                records::normalize(&mut expanded, definitions)?;
+            }
+            let mut opened = quantifiers::open(&expanded)?;
+            if matches!(translation, Translation::Contextual | Translation::Focused) {
+                if matches!(translation, Translation::Focused) {
+                    context::simplify(&mut opened)?;
+                    focus(&mut opened)?;
+                }
+                instantiate::extend(&mut opened)?;
+                context::simplify(&mut opened)?;
+                options::simplify(&mut opened)?;
+                context::simplify(&mut opened)?;
+                closed::simplify(&mut opened)?;
+                focus(&mut opened)?;
+                let opens_index = matches!(opened.claim, ukehi::term::Term::Forall(..));
+                opened = quantifiers::open(&opened)?;
+                if opens_index {
+                    instantiate::extend(&mut opened)?;
+                }
+                if ranges::establish(&opened) {
+                    return Ok((vec![vec![vec![-1]]], None));
+                }
+                division::normalize(&mut opened)?;
+                context::apply_implications(&mut opened);
+                sums::normalize(&mut opened, definitions.guarded_sums())?;
+                prefixes::normalize(&mut opened)?;
+                list_equality::normalize(&mut opened)?;
+                reads::normalize(&mut opened)?;
+                packed::normalize(&mut opened)?;
+                truncation::normalize(&mut opened)?;
+                conditionals::normalize(&mut opened)?;
+            }
+            division::normalize(&mut opened)?;
+            words::normalize(&mut opened)?;
+            focus(&mut opened)?;
+            lower::lower_with_notes(&opened)
+        }
+    }
+}
+
+fn check(
+    definitions: &ukehi::DefinitionBodies,
+    g: &Generated,
+    base: Digest,
+    i: usize,
+    bytes: &[u8],
+) -> Result<(), ReplayError> {
+    if bytes.len() > MAX_EVIDENCE_BYTES {
+        return Err("native proof exceeds the evidence byte limit".into());
+    }
+    let cert: Certificate =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid native evidence: {e}"))?;
+    let obligation = &g.obligations.list[i];
+    if cert.profile != PROFILE
+        || cert.base != base
+        || cert.id != obligation.id
+        || cert.goal != g.bundle.goal_names[i].digest
+    {
+        return Err(
+            "native evidence does not match the regenerated profile, base or obligation".into(),
+        );
+    }
+    if cert.encode()? != bytes {
+        return Err("noncanonical native evidence".into());
+    }
+    if !matches!(cert.translation, Translation::Pruned) && !cert.cuts.is_empty() {
+        return Err("unexpected native prefix selections".into());
+    }
+    if !matches!(cert.translation, Translation::Tree) && !cert.steps.is_empty() {
+        return Err("unexpected native proof tree".into());
+    }
+    let branches = if matches!(cert.translation, Translation::Tree) {
+        if !cert.components.is_empty() {
+            return Err("unexpected tree component selections".into());
+        }
+        derivation::replay(
+            &obligation.goal,
+            definitions,
+            &cert.steps,
+            cert.weights.len(),
+        )?
+    } else if matches!(cert.translation, Translation::Pruned) {
+        if !cert.components.is_empty() || cert.cuts.is_empty() {
+            return Err("invalid native prefix derivation".into());
+        }
+        lower::replay_cuts(
+            &abstraction::prepare(&obligation.goal, definitions)?,
+            &cert.cuts,
+        )?
+    } else if matches!(
+        cert.translation,
+        Translation::Components
+            | Translation::Cases
+            | Translation::Induction
+            | Translation::CaseComponents
+            | Translation::DiscreteRanges
+            | Translation::DiscreteCases
+            | Translation::ContractCases
+            | Translation::InvertedCases
+            | Translation::FiniteRange
+            | Translation::Control
+            | Translation::WordCases
+    ) {
+        let goals = component_goals(cert.translation, &obligation.goal, definitions)?;
+        if goals.len() != cert.components.len() {
+            return Err("native component count does not match the regenerated goal".into());
+        }
+        let mut branches = Vec::new();
+        for (goal, &translation) in goals.iter().zip(&cert.components) {
+            let (part, _) = matrices(translation, definitions, goal)?;
+            branches.extend(part);
+            if branches.len() > cert.weights.len() {
+                return Err("native component is missing its witnesses".into());
+            }
+        }
+        branches
+    } else {
+        if !cert.components.is_empty() {
+            return Err("unexpected native component selections".into());
+        }
+        matrices(cert.translation, definitions, &obligation.goal)?.0
+    };
+    if branches.is_empty() || branches.len() != cert.weights.len() {
+        return Err("native evidence has the wrong number of branches".into());
+    }
+    #[cfg(test)]
+    audit::matrices(&branches);
+    for (branch, weights) in branches.iter().zip(&cert.weights) {
+        if !kernel::check(branch, weights).map_err(ReplayError::Inconclusive)? {
+            return Err("Makoto rejected the arithmetic witness".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn replay(
+    definitions: &ukehi::DefinitionBodies,
+    g: &Generated,
+    base: Digest,
+    i: usize,
+    bytes: &[u8],
+) -> Outcome {
+    match check(definitions, g, base, i, bytes) {
+        Ok(()) => Outcome::Accepted {
+            evidence: bytes.to_vec(),
+            digest: digest(DigestKind::Evidence, bytes),
+            axioms: Default::default(),
+            cached: false,
+        },
+        Err(ReplayError::Rejected(msg)) => open(OpenReason::Rejected, msg),
+        Err(ReplayError::Inconclusive(msg)) => open(OpenReason::Inconclusive, msg),
+    }
+}
+
+pub(crate) fn produce(
+    definitions: &ukehi::DefinitionBodies,
+    g: &Generated,
+    base: Digest,
+    i: usize,
+) -> Outcome {
+    search(definitions, g, base, i, &mut 0)
+}
+
+/// Count each invocation of the same serialized-evidence checker used by independent verify.
+pub(crate) fn search(
+    definitions: &ukehi::DefinitionBodies,
+    g: &Generated,
+    base: Digest,
+    i: usize,
+    replays: &mut usize,
+) -> Outcome {
+    let mut replay_candidate = |bytes: &[u8]| {
+        *replays += 1;
+        replay(definitions, g, base, i, bytes)
+    };
+    let goal = &g.obligations.list[i].goal;
+    let mut failure = None;
+    for translation in [
+        Translation::Direct,
+        Translation::Bounds,
+        Translation::Congruence,
+        Translation::PointwiseStore,
+        Translation::Expanded,
+        Translation::Contextual,
+        Translation::Focused,
+        Translation::Computed,
+        Translation::Grounded,
+        Translation::ConcreteEncodings,
+        Translation::Sliced,
+        Translation::Polynomial,
+        Translation::IntegerRelations,
+        Translation::Affine,
+        Translation::ArithmeticClasses,
+        Translation::AffineClasses,
+        Translation::PredicateFacts,
+        Translation::FunctionBounds,
+        Translation::BoundedWords,
+        Translation::IntegerCuts,
+        Translation::FocusedCuts,
+        Translation::Abstract,
+        Translation::Frames,
+        Translation::ReadChain,
+        Translation::PackedWord,
+        Translation::FrameObservations,
+        Translation::GuardedCalculation,
+        Translation::RejectedCell,
+        Translation::CallFootprint,
+        Translation::CheckedCallValue,
+        Translation::FrameReturn,
+        Translation::CopyStep,
+        Translation::Sparse,
+        Translation::Thin,
+        Translation::Relational,
+        Translation::Recursive,
+        Translation::RecursiveCore,
+    ] {
+        match witness(translation, definitions, goal) {
+            Ok(weights) => {
+                let cert = Certificate {
+                    profile: PROFILE.into(),
+                    base,
+                    id: g.obligations.list[i].id.clone(),
+                    goal: g.bundle.goal_names[i].digest,
+                    translation,
+                    components: Vec::new(),
+                    steps: Vec::new(),
+                    cuts: Vec::new(),
+                    weights,
+                };
+                return match cert.encode() {
+                    Ok(bytes) => replay_candidate(&bytes),
+                    Err(msg) => open(OpenReason::NoEvidence, msg),
+                };
+            }
+            Err(reason) if reason.contains("no observed recursive application") => {}
+            Err(reason) => failure = Some(reason),
+        }
+    }
+    if let Ok((cuts, branches)) =
+        abstraction::prepare(goal, definitions).and_then(|p| lower::find_cuts(&p))
+    {
+        if !cuts.is_empty() {
+            if let Some(weights) = branches
+                .iter()
+                .map(|r| search::refute(r))
+                .collect::<Option<Vec<_>>>()
+            {
+                let cert = Certificate {
+                    profile: PROFILE.into(),
+                    base,
+                    id: g.obligations.list[i].id.clone(),
+                    goal: g.bundle.goal_names[i].digest,
+                    translation: Translation::Pruned,
+                    components: vec![],
+                    steps: Vec::new(),
+                    cuts,
+                    weights,
+                };
+                return match cert.encode() {
+                    Ok(bytes) => replay_candidate(&bytes),
+                    Err(e) => open(OpenReason::NoEvidence, e),
+                };
+            }
+        }
+    }
+    for rule in [
+        Translation::Components,
+        Translation::Cases,
+        Translation::WordCases,
+        Translation::CaseComponents,
+        Translation::Control,
+        Translation::FiniteRange,
+        Translation::InvertedCases,
+        Translation::ContractCases,
+        Translation::DiscreteCases,
+        Translation::DiscreteRanges,
+        Translation::Induction,
+    ] {
+        let Ok(goals) = component_goals(rule, goal, definitions) else {
+            continue;
+        };
+        let mut components = Vec::new();
+        let mut weights = Vec::new();
+        for part in &goals {
+            let choices = [
+                Translation::Bounds,
+                Translation::Congruence,
+                Translation::PointwiseStore,
+                Translation::Direct,
+                Translation::Sparse,
+                Translation::Thin,
+                Translation::Polynomial,
+                Translation::IntegerRelations,
+                Translation::Affine,
+                Translation::ArithmeticClasses,
+                Translation::AffineClasses,
+                Translation::FunctionBounds,
+                Translation::BoundedWords,
+                Translation::Abstract,
+                Translation::Frames,
+                Translation::ReadChain,
+                Translation::PackedWord,
+                Translation::FrameObservations,
+                Translation::GuardedCalculation,
+                Translation::RejectedCell,
+                Translation::CallFootprint,
+                Translation::CheckedCallValue,
+                Translation::FrameReturn,
+                Translation::CopyStep,
+                Translation::Grounded,
+                Translation::ConcreteEncodings,
+                Translation::PredicateFacts,
+                Translation::Focused,
+                Translation::Relational,
+                Translation::Recursive,
+                Translation::RecursiveCore,
+            ];
+            let Some((choice, found)) = choices
+                .into_iter()
+                .find_map(|choice| witness(choice, definitions, part).ok().map(|w| (choice, w)))
+            else {
+                break;
+            };
+            components.push(choice);
+            weights.extend(found);
+        }
+        if components.len() == goals.len() {
+            let cert = Certificate {
+                profile: PROFILE.into(),
+                base,
+                id: g.obligations.list[i].id.clone(),
+                goal: g.bundle.goal_names[i].digest,
+                translation: rule,
+                components,
+                steps: Vec::new(),
+                cuts: Vec::new(),
+                weights,
+            };
+            return match cert.encode() {
+                Ok(bytes) => replay_candidate(&bytes),
+                Err(msg) => open(OpenReason::NoEvidence, msg),
+            };
+        }
+    }
+    if let Some((steps, weights)) = derivation::produce(goal, definitions) {
+        let cert = Certificate {
+            profile: PROFILE.into(),
+            base,
+            id: g.obligations.list[i].id.clone(),
+            goal: g.bundle.goal_names[i].digest,
+            translation: Translation::Tree,
+            steps,
+            components: Vec::new(),
+            cuts: Vec::new(),
+            weights,
+        };
+        return match cert.encode() {
+            Ok(bytes) => replay_candidate(&bytes),
+            Err(msg) => open(OpenReason::NoEvidence, msg),
+        };
+    }
+    open(OpenReason::NoEvidence, failure.unwrap_or_default())
+}
+
+fn component_goals(
+    rule: Translation,
+    goal: &ukehi::Goal,
+    definitions: &ukehi::DefinitionBodies,
+) -> Result<Vec<ukehi::Goal>, String> {
+    let goals = match rule {
+        Translation::DiscreteCases => discrete::goals(goal, definitions)?,
+        Translation::DiscreteRanges => discrete_ranges::goals(goal, definitions)?,
+        Translation::ContractCases => derivation::contract_goals(goal, definitions)?,
+        Translation::InvertedCases => derivation::inverted_goals(goal, definitions)?,
+        Translation::FiniteRange => finite::goals(goal, definitions)?,
+        Translation::Control => cases::control(goal, definitions)?,
+        Translation::Cases => cases::goals(goal, definitions)?,
+        Translation::CaseComponents => cases::components(goal, definitions)?,
+        Translation::WordCases => masks::goals(goal, definitions)?,
+        Translation::Induction => {
+            let obligations = definitions.recursive_induction_goals(goal)?;
+            if obligations.len() < 2 || obligations.len() > 64 {
+                return Err("invalid number of induction steps".into());
+            }
+            let mut results = Vec::new();
+            for obligation in obligations {
+                results.extend(sequent::components(&obligation, definitions)?);
+                if results.len() > 128 {
+                    return Err("native proof limit: induction subgoals".into());
+                }
+            }
+            results
+        }
+        Translation::Components => sequent::components(goal, definitions)?,
+        _ => return Err("not a composite native translation".into()),
+    };
+    if goals.is_empty() {
+        return Err("native composite derivation has no subgoals".into());
+    }
+    Ok(goals)
+}
+
+fn witness(
+    translation: Translation,
+    definitions: &ukehi::DefinitionBodies,
+    goal: &ukehi::Goal,
+) -> Result<Vec<Vec<u64>>, String> {
+    let (branches, omitted) = matrices(translation, definitions, goal)?;
+    branches
+        .iter()
+        .map(|rows| search::refute(rows))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            omitted.map_or_else(
+                || "no bounded linear refutation".into(),
+                |why| format!("no bounded linear refutation; omitted premise: {why}"),
+            )
+        })
+}
+
+/// Exercise the production and replay paths without modifying a package or its lock.
+pub fn coverage(ctx: &Ctx, report: Option<&Path>) -> i32 {
+    let Some(pkg) = ctx.load() else {
+        return FAILURE;
+    };
+    let g = match prove::generate_goals(&pkg) {
+        Ok(g) => g,
+        Err(ds) => {
+            ctx.diags(&ds, &pkg.map);
+            return FAILURE;
+        }
+    };
+    let definitions = match ukehi::DefinitionBodies::from_program(pkg.program()) {
+        Ok(definitions) => definitions,
+        Err(d) => {
+            ctx.reporter.diagnostic(&d, &pkg.map);
+            return FAILURE;
+        }
+    };
+    let base = base(&g, &identity().kernel.build);
+    #[derive(Deserialize)]
+    struct ReplayedRule {
+        translation: Translation,
+    }
+    let results = prove::parallel(
+        g.obligations.len(),
+        prove::default_jobs(),
+        &|_| true,
+        &|i| match produce(&definitions, &g, base, i) {
+            Outcome::Accepted { evidence, .. } => serde_json::from_slice::<ReplayedRule>(&evidence)
+                .map(|c| c.translation)
+                .map_err(|e| format!("invalid replayed certificate in coverage report: {e}")),
+            Outcome::Open { diagnostic, .. } => Err(diagnostic.message),
+        },
+    );
+    let mut accepted = 0;
+    let mut reasons = BTreeMap::<String, usize>::new();
+    let mut details = Vec::with_capacity(g.obligations.len());
+    for (o, result) in g.obligations.list.iter().zip(results) {
+        let (translation, reason) = match result.unwrap_or_else(|| Err("no result".into())) {
+            Ok(rule) => {
+                accepted += 1;
+                (Some(rule), None)
+            }
+            Err(message) => {
+                *reasons.entry(message.clone()).or_default() += 1;
+                (None, Some(message))
+            }
+        };
+        details.push(json!({
+            "id": o.id, "class": o.class.as_str(),
+            "replayed": translation.is_some(), "translation": translation, "open_reason": reason,
+        }));
+    }
+    let total = g.obligations.len();
+    let admission = check_definitions(&g, &definitions)
+        .err()
+        .and_then(|ds| ds.into_vec().into_iter().next())
+        .map(|d| d.message);
+    let unadmitted: Vec<_> = unadmitted(&g, &definitions)
+        .map(|(name, reason)| json!({"definition": name, "reason": reason}))
+        .collect();
+    let data = json!({"profile":PROFILE,"package":pkg.name(),"source_tree":pkg.inventory.tree,"base":base,
+        "replayed":accepted,"total":total,"open":total-accepted,"open_reasons":reasons,
+        "definition_admission_error":admission,"unadmitted_definitions":unadmitted,"obligations":details});
+    if let Some(path) = report {
+        let mut bytes = serde_json::to_vec_pretty(&data).expect("JSON report");
+        bytes.push(b'\n');
+        if let Err(e) = write_atomic(path, &bytes) {
+            ctx.reporter.diagnostic(
+                &Diagnostic::error(
+                    crate::codes::IO,
+                    Span::DUMMY,
+                    format!("could not write {}: {e}", path.display()),
+                ),
+                &pkg.map,
+            );
+            return FAILURE;
+        }
+    }
+    ctx.reporter.status(
+        "Saniwa",
+        format!(
+            "{PROFILE} replayed {accepted}/{total} goals; {} open (coverage only)",
+            total - accepted
+        ),
+    );
+    ctx.reporter.record("proof-coverage", data);
+    SUCCESS
+}

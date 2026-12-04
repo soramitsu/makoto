@@ -4,7 +4,7 @@ The vector block interpreter uses independent symbolic byte lanes. Finite
 scalar classifications are checked exhaustively at each control cutpoint.
 """
 import argparse
-import hashlib
+from core_binding import binding_digest
 import json
 from pathlib import Path
 import struct
@@ -55,6 +55,20 @@ class Routine:
         # Arithmetic/data decisions are checked separately by interpretation.
         for i,w in enumerate(words):
             require(self.get(pc+4*i)==w, f"unexpected instruction at +0x{pc+4*i:x}")
+
+
+class ShiftedRoutine:
+    """Interpret an unchanged block at its linked address after block reordering."""
+    def __init__(self, routine, delta):
+        self.routine = routine
+        self.delta = delta
+        self.base = routine.base + delta
+
+    def get(self, pc):
+        return self.routine.get(pc + self.delta)
+
+    def fixed(self, pc, words):
+        self.routine.fixed(pc + self.delta, words)
 
 
 class Simd:
@@ -344,7 +358,7 @@ def clone_instruction(reference, p, target, q, correspondence):
         require(w==v, f"UTF-8 clone instruction mismatch at +0x{q:x}")
 
 
-def check_words(image, core, entries, ref, imports):
+def check_words(image, core, entries, ref, imports, release):
     """The private eight-byte source scanner has the same native fast path.
 
     Its source precondition start <= end <= len excludes the fallback. This
@@ -353,34 +367,43 @@ def check_words(image, core, entries, ref, imports):
     fid = next(i for i,f in enumerate(core["fns"]) if f["name"]=={"module":"simdutf8","name":"utf8_words"})
     r=Routine(*entries[fid])
     epilogue=[0xa9497bfd,0xa9484ff4,0xa94757f6,0xa9465ff8,0x910283ff,0xd65f03c0]
-    # Save X19..24,FP,LR; pointer/length in X23/X22, end/start in X20/X19.
-    # The two invalid branches go only to the out-of-contract fallback.
-    r.fixed(0,[0xd10283ff,0xa9065ff8,0xa90757f6,0xa9084ff4,0xa9097bfd,0x910243fd,
-               0xaa0203f4,0xaa0103f3,0xa9405817,0xeb01005f,0x54000183,0xeb16029f,
-               0x54000148,0xeb130282,0x54000961,0x52800020,*epilogue])
-    r.fixed(0x164,[0x8b1302e1])  # cursor = base + start
-    blocks = [(0x74,0xc4,0x168),(0xd4,0x160,0x1b8),(0x18c,0x1f0,0x270),(0x360,0x40c,0x308)]
-    pairs = [(p,off+p-lo) for lo,hi,off in blocks for p in range(lo,hi,4)]
+    # Both layouts guard start <= end <= len before entering the native scan.
+    # Optimizing away source checks changes register allocation and block positions.
+    prologue = [0xd10283ff,0xa9065ff8,0xa90757f6,0xa9084ff4,0xa9097bfd,0x910243fd]
+    if release:
+        r.fixed(0,prologue + [0xaa0103f3,0xa9405815,0xeb010057,0x54000183,0xeb16005f,
+                0x54000148,0xeb130042,0x540014a1,0x52800020,*epilogue])
+        r.fixed(0x2c8,[0x8b1302a1])  # X21 = base, X19 = start
+        vector, scalar, clone, short, early_return = 0x16c, 8, 0x164, 0x168, 0x3c
+    else:
+        r.fixed(0,prologue + [0xaa0203f4,0xaa0103f3,0xa9405817,0xeb01005f,0x54000183,0xeb16029f,
+                0x54000148,0xeb130282,0x54000961,0x52800020,*epilogue])
+        r.fixed(0x164,[0x8b1302e1])  # X23 = base, X19 = start
+        vector, scalar, clone, short, early_return = 0, 0, 0, 0, 0x40
+    blocks = [(0x74,0xc4,0x168,vector,clone),(0xd4,0x160,0x1b8,vector,clone),
+              (0x18c,0x1f0,0x270,vector,clone),(0x360,0x40c,0x308,scalar,short)]
+    pairs = [(p+delta,off+p-lo+dst) for lo,hi,off,delta,dst in blocks for p in range(lo,hi,4)]
     corr = dict(pairs)
-    corr.update({0xc4:0x3d0,0x40c:0x40,0x418:0x3b4})
+    corr.update({0xc4+vector:0x3d0+short,0x40c+scalar:early_return,0x418+scalar:0x3b4+short})
     for p,q in pairs:
         clone_instruction(ref,p,r,q,corr)
     # The zeroed vector is FP-64 = SP+80. X1/X2 still name the remaining
     # input and 0..15 count. The five caller-saved Q registers occupy
     # SP+0..79. Reload their original values around the actual memcpy call.
-    r.fixed(0x244,[0x3c9c03a0,0xb4000142,0xd10103a0,0xad01c3f1,0xad00cbf3,0x3d8003f4])
-    w=r.get(0x25c)
-    require(w>>26==0b100101 and imports.get(r.base+0x25c+4*signed(w&0x3ffffff,26))=="_memcpy",
+    v=ShiftedRoutine(r,clone)
+    v.fixed(0x244,[0x3c9c03a0,0xb4000142,0xd10103a0,0xad01c3f1,0xad00cbf3,0x3d8003f4])
+    w=v.get(0x25c)
+    require(w>>26==0b100101 and imports.get(v.base+0x25c+4*signed(w&0x3ffffff,26))=="_memcpy",
             "wrong UTF-8 word tail call")
-    r.fixed(0x260,[0xad404ff4,0xad4147f2,0x3dc013f0,0x3cdc03a0])
-    r.fixed(0x2d4,epilogue)
-    r.fixed(0x3b4,[0x52800000,*epilogue,0x52800020,*epilogue])
-    require(r.seen == set(range(0,0x58,4))|set(range(0x164,0x2ec,4))|set(range(0x308,0x3ec,4)),
+    v.fixed(0x260,[0xad404ff4,0xad4147f2,0x3dc013f0,0x3cdc03a0])
+    v.fixed(0x2d4,epilogue)
+    r.fixed(0x3b4+short,[0x52800000,*epilogue,0x52800020,*epilogue])
+    require(r.seen == set(range(0,early_return+24,4))|set(range(0x164+clone,0x2ec+clone,4))|set(range(0x308+short,0x3ec+short,4)),
             "uncovered UTF-8 word scan instruction")
     return len(r.seen)
 
 
-def run(image,core):
+def run(image,core,*,release=False):
     # Bind the reviewed span guards, walking and word packing to the exact
     # Core whose contracts are proved by the signed package. utf8_core.py
     # separately derives eight lane predicates from the actual block body.
@@ -389,8 +412,7 @@ def run(image,core):
                   ("valid_utf8","utf8_words","utf8_block","equal_byte")) or
                  f["name"]=={"module":"payload","name":"valid_utf8"}],
           "spec_fns":[f for f in core["spec_fns"] if f["name"]["module"]=="simdutf8"]}
-    serial=json.dumps(part,sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(serial).hexdigest()=="91ddb2df68117892a190bf9bc73bb272cfd846fefba14bdcd393e2810694bd9d",
+    require(binding_digest(core, part) == "f1a203863aa54549d0efca374396e734323c859c057431ff9ec8f1bb1ff3c7e9",
             "review the changed UTF-8 Core and contracts")
     ids={f["name"]["module"]:i for i,f in enumerate(core["fns"]) if f["name"]["name"]=="valid_utf8"}
     entries=image.core_entries(core)
@@ -401,20 +423,23 @@ def run(image,core):
     # On that edge the same two tests repeat over unchanged registers, so
     # both tests falling through (to +0x4c) is infeasible. Valid subtraction
     # either returns true for zero bytes or starts on data+start.
+    vector, scalar = (0x16c, 8) if release else (0, 0)
+    v, s = ShiftedRoutine(r,vector), ShiftedRoutine(r,scalar)
     r.fixed(0,[0xd10203ff,0xa9077bfd,0x9101c3fd,0x3dc00000,0x3c9e03a0,
                0xf85e83a8,0xeb01005f,0x540000e3,0xeb08005f,0x540000a8,
-               0xeb010042,0x54000201,0x52800020,0x140000f6,0x52800000,
-               0xeb01005f,0x54001e63,0xeb08005f,0x54001e28])
-    r.fixed(0x6c,[0xf85e03a8,0x8b010101,0xf101005f,0x540001a3])
+               0xeb010042,0x54000d61 if release else 0x54000201,0x52800020,
+               0x140000f8 if release else 0x140000f6,0x52800000,0xeb01005f,
+               0x54001ea3 if release else 0x54001e63,0xeb08005f,0x54001e68 if release else 0x54001e28])
+    v.fixed(0x6c,[0xf85e03a8,0x8b010101,0xf101005f,0x540001a3])
     # Test n>=16, empty short remainder, or enter scalar with W0=X8=1.
-    r.fixed(0xac,[0xf100405f,0x54000122,0xb4000082,0x52800028,0x52800020,
-                 0x140000aa,0x52800020,0xa9477bfd,0x910203ff,0xd65f03c0])
+    v.fixed(0xac,[0xf100405f,0x54000122,0xb4000082,0x52800028,0x52800020,
+                 0x14000051 if release else 0x140000aa,0x52800020,0xa9477bfd,0x910203ff,0xd65f03c0])
     imports, _ = linkage(image)
-    check_vector(r,image,imports)
-    check_scalar(r)
+    check_vector(v,image,imports)
+    check_scalar(s)
     # Success and failure paths restore caller FP, LR, and the original SP.
-    r.fixed(0x40c,[0xa9477bfd,0x910203ff,0xd65f03c0,0x52800000,0xa9477bfd,0x910203ff,0xd65f03c0])
-    require(r.seen==set(range(0,0x4c,4))|set(range(0x6c,0x1fc,4))|set(range(0x360,0x428,4)),
+    s.fixed(0x40c,[0xa9477bfd,0x910203ff,0xd65f03c0,0x52800000,0xa9477bfd,0x910203ff,0xd65f03c0])
+    require(r.seen==set(range(0,0x4c,4))|set(range(0x6c+vector,0x1fc+vector,4))|set(range(0x360+scalar,0x428+scalar,4)),
             "UTF-8 success, rejection or short-input instruction unaccounted")
     # Norito's payload::valid_utf8 copies the descriptor to a 32-byte frame,
     # preserves start and end in X1,X2, calls the proven routine, and returns.
@@ -426,7 +451,7 @@ def run(image,core):
     wrapper.fixed(28,[0xa9417bfd,0x910083ff,0xd65f03c0])
     require(len(code)==40,"unexpected wrapper size")
     return {"simdutf8::valid_utf8":len(r.seen),"payload::valid_utf8":len(wrapper.seen),
-            "simdutf8::utf8_words":check_words(image,core,entries,r,imports)}
+            "simdutf8::utf8_words":check_words(image,core,entries,r,imports,release)}
 
 
 if __name__=="__main__":

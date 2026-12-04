@@ -4,9 +4,8 @@ All numeric arguments, buffers, cursor values and contents are symbolic. Only
 finite discriminants are enumerated. Distinct Makoto mutable loans guarantee
 that a payload write cannot alias its caller's Writer or private frame.
 """
-import hashlib
+from core_binding import binding_digest
 from itertools import product
-import json
 from pathlib import Path
 import struct
 import subprocess
@@ -177,14 +176,17 @@ def prove(rows,out):
     subprocess.run(["lake","env","leanchecker","EncoderCallsCandidate"],cwd=formal,env=env,check=True)
 
 
-def run(img,core,out):
+def bind(core):
     fns=[f for f in core["fns"] if f["name"]["module"]=="encoder" and f["name"]["name"] in NAMES]
     types=[t for t in core["types"] if any(t.get(k,{}).get("name",{}).get("name") in
                                            ("Writer","Layout","Option") for k in ("Struct","Enum"))]
-    binding=json.dumps([fns,types],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(binding).hexdigest()=="a62ec67006dcf6e77e91827e4575b7e97cb1f2c85386eacbc83a6c020f6489ee",
+    require(binding_digest(core, [fns, types]) == "f9bc353750f42d641422a1c0f3ddb83eb6dcbab512a67163b609f261c3c08185",
             "Core encoder operations or ABI changed")
-    ids={(f["name"]["module"],f["name"]["name"]):i for i,f in enumerate(core["fns"])}
+    return {(f["name"]["module"],f["name"]["name"]):i for i,f in enumerate(core["fns"])}
+
+
+def run(img,core,out):
+    ids=bind(core)
     entries=img.core_entries(core)
     targets={"write_text":("text","write"),"write_signed":("payload","write_signed"),
              "write_length":("payload","put_prefix"),"write_count":("payload","put_prefix")}

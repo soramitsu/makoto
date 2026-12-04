@@ -8,14 +8,13 @@
 //!
 //! * refused by the front end (type checker, Shimenawa, constant evaluation, control flow):
 //!   `kamotsu check` fails with exactly the stated diagnostic code, and so does the release;
-//! * an obligation left open: `kamotsu check` passes, `kamotsu prove` leaves exactly the stated
-//!   obligations open (ids and classes; everything else proved), and `kamotsu build --release`
-//!   publishes nothing. Where the open goal is a false claim, the test also shows it is not
-//!   merely unproved: the generated goal is refuted by a kernel-checked Lean proof of its
-//!   negation (with no axiom beyond the three admitted ones), so no honest script can close it;
-//! * a definition rejected at admission: the generated definitions fail trusted elaboration
-//!   (Saniwa `W0003`), for the stated reason, and nothing is released;
-//! * the assumption ledger: the release is refused (`K0302`) before anything is proved;
+//! * an obligation left open: the front end accepts the source, the compiler refuses it,
+//!   `kamotsu prove` leaves exactly the stated obligations open (ids and classes; everything
+//!   else proved), and `kamotsu build --release` publishes nothing. The tests use Lean to
+//!   refute false goals, relying only on the three admitted axioms;
+//! * a definition rejected at admission: the compiler refuses the definition and the generated
+//!   definitions fail trusted Lean elaboration (Saniwa `W0003`), for the stated reason;
+//! * the assumption ledger: the compiler and release report the ledger before proving;
 //! * Saniwa: hostile evidence presented to Saniwa's library API and to `kamotsu verify`;
 //! * accepted: `check`, `prove`, `build --release` and `verify` succeed, with the stated property.
 //!
@@ -53,6 +52,8 @@ fn package(name: &str) -> Dir {
     let d = Dir::new(name);
     copy_package(&fixture(name), d.path());
     assert!(d.path().join("Kamotsu.toml").is_file() && d.path().join("src/main.mkt").is_file(), "fixture `{name}` is incomplete");
+    // This suite checks Saniwa's definition admission, scripts and proof-term format.
+    edit(&d.path().join("Kamotsu.toml"), "[toolchain]", "[toolchain]\nproof_profile = \"saniwa/0.1\"");
     d
 }
 
@@ -66,6 +67,13 @@ fn check_passes(pkg: &Path) {
     let r = k(pkg, &["check"]);
     assert_eq!(r.code, 0, "check: {}", r.summary());
     assert!(r.errors().is_empty(), "check: {}", r.summary());
+}
+
+fn compiler_refuses_after_front_end(pkg: &Path, reason: &str) {
+    kamotsu::load(pkg).unwrap_or_else(|e| panic!("front end: {:?}", e.diagnostics));
+    let check = k(pkg, &["check"]);
+    assert_eq!(check.code, 1, "{}", check.summary());
+    assert!(check.has_error(reason) && check.has_error("K0208"), "{}", check.summary());
 }
 
 /// `(class, status)` of every obligation record of a `prove` run, by id.
@@ -141,9 +149,9 @@ fn release_dir(pkg: &Path) -> PathBuf {
 fn accepted_end_to_end(name: &str, obligations: &[(&str, &str)]) -> Dir {
     let d = package(name);
     let pkg = d.path();
-    check_passes(pkg);
     let r = k(pkg, &["prove"]);
     assert_eq!(r.code, 0, "prove: {}", r.summary());
+    check_passes(pkg);
     let records = obligation_records(&r);
     let got: BTreeMap<String, String> = records.iter().map(|(i, (c, _))| (i.clone(), c.clone())).collect();
     assert_eq!(got, expected(obligations), "prove: the obligations\n{}", r.summary());
@@ -377,13 +385,15 @@ mod front_end {
 mod ledger {
     use super::*;
 
-    /// Row: `assume false;` in an uncalled helper → release (ledger). Needs no kernel: the
-    /// ledger is refused before anything is proved.
+    /// Row: `assume false;` in an uncalled helper. The compiler refuses the ledger before
+    /// attempting any proofs.
     #[test]
     fn row09_assume_false_in_an_uncalled_helper() {
         let d = package("assume_in_uncalled_helper");
         let pkg = d.path();
-        check_passes(pkg);
+        let check = k(pkg, &["check"]);
+        assert_eq!(check.code, 1, "{}", check.summary());
+        assert!(check.has_error("K0203") && check.has_error("K0208"), "{}", check.summary());
         let a = k(pkg, &["audit"]);
         assert_eq!(a.code, 1, "audit: {}", a.summary());
         let ledger = &a.record("audit").expect("an audit record")["ledger"];
@@ -414,7 +424,7 @@ mod open {
         require_tools!();
         let d = package("lie_justifies_unreachable");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "K0201");
         let open = [("main::lie#s0.postcondition.1", "postcondition")];
         let r = prove_leaves_open(pkg, &open, 2);
         assert_eq!(obligation_records(&r)["main::use_lie#s1.unreachable.1"].1, "proved");
@@ -436,7 +446,7 @@ mod open {
         require_tools!();
         let d = package("loop_head_resets_measure");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "K0201");
         let open = [("main::spin#s1.termination.1", "termination")];
         prove_leaves_open(pkg, &open, 4);
         // False: at the pre-head state `i = 1` (invariant `i <= 10` holds, the head reads
@@ -453,7 +463,7 @@ mod open {
         require_tools!();
         let d = package("refined_component_construction");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "K0201");
         let open = [
             ("main::in_array#s0.refinement.1", "refinement"),
             ("main::in_option#s0.refinement.1", "refinement"),
@@ -486,7 +496,7 @@ mod open {
         require_tools!();
         let d = package("lemma_equal_measure_in_assert_by");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "K0201");
         let open = [("main::absurd#s1.termination.1", "termination")];
         let r = prove_leaves_open(pkg, &open, 3);
         // The induction hypothesis (`false`) is added only after the descent is raised, and
@@ -507,7 +517,7 @@ mod open {
         require_tools!();
         let d = package("nat_binder_witnesses");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "K0201");
         let open = [("main::below_zero#s0.assert.1", "assert"), ("main::negative_witness#s0.assert.1", "assert")];
         prove_leaves_open(pkg, &open, 2);
         let (_p, g) = generated(pkg);
@@ -530,7 +540,7 @@ mod open {
         require_tools!();
         let d = package("negative_example_shape");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "K0201");
         // @example2: `keep([1, 2] => [1]) != ()`; @example4: `clamp(5) != 50` with result type
         // `Small = u8 where self <= 10`. The outcome `50` passes through a `Coerce` to `Small`,
         // whose `refinement` goal (ch. 04 §2.10: the subsidiary goals of the outcome) is open as
@@ -560,7 +570,7 @@ mod open {
         require_tools!();
         let d = package("int_literal_subtraction");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "K0201");
         let open = [("main::zero#s0.assert.1", "assert")];
         prove_leaves_open(pkg, &open, 1);
         let (_p, g) = generated(pkg);
@@ -578,7 +588,7 @@ mod open {
         require_tools!();
         let d = package("seq_nat_push_negative");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "K0201");
         let open = [("main::bad#d.refinement.1", "refinement"), ("main::bad#d.refinement.2", "refinement")];
         let r = prove_leaves_open(pkg, &open, 7);
         // The lemma call reuses the result `wf` licensed by the open result obligation, so its
@@ -603,7 +613,7 @@ mod open {
         require_tools!();
         let d = package("requires_own_definedness");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "K0201");
         let open = [("main::f#d.spec_wf.1", "spec_wf")];
         prove_leaves_open(pkg, &open, 1);
         let (_p, g) = generated(pkg);
@@ -620,7 +630,7 @@ mod open {
         require_tools!();
         let d = package("strict_comparison_chain");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "K0201");
         let open = [("main::f#d.spec_wf.1", "spec_wf")];
         prove_leaves_open(pkg, &open, 1);
         // False: the claim is `0 ≠ 0`, with no hypothesis `1 < 0` to escape through.
@@ -688,7 +698,7 @@ mod admission {
         require_tools!();
         let d = package("raw_measure_increase");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "W0003");
         let (_p, g) = generated(pkg);
         let ids: Vec<(String, &str)> = g.obligations.list.iter().map(|o| (o.id.clone(), o.class.as_str())).collect();
         assert_eq!(ids, vec![("main::climb#d.termination.1".to_string(), "termination")]);
@@ -708,7 +718,7 @@ mod admission {
         require_tools!();
         let d = package("self_call_in_unused_let");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "W0003");
         let (_p, g) = generated(pkg);
         let ids: Vec<(String, &str)> = g.obligations.list.iter().map(|o| (o.id.clone(), o.class.as_str())).collect();
         assert_eq!(ids, vec![("main::f#d.termination.1".to_string(), "termination"), ("main::f#d.termination.2".to_string(), "termination")]);
@@ -731,7 +741,7 @@ mod admission {
         require_tools!();
         let d = package("self_call_in_wildcard_scrutinee");
         let pkg = d.path();
-        check_passes(pkg);
+        compiler_refuses_after_front_end(pkg, "W0003");
         let (_p, g) = generated(pkg);
         let ids: Vec<(String, &str)> = g.obligations.list.iter().map(|o| (o.id.clone(), o.class.as_str())).collect();
         assert_eq!(ids, vec![("main::f#d.termination.1".to_string(), "termination"), ("main::f#d.termination.2".to_string(), "termination")]);

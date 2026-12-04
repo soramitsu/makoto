@@ -14,6 +14,10 @@ const DEFS: &str = "import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nna
 #[derive(Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 enum Goal {
+    Guard {
+        address: u64,
+        proposition: String,
+    },
     Unit {
         address: u64,
         offset: usize,
@@ -22,18 +26,23 @@ enum Goal {
         address: u64,
         binders: usize,
         proposition: String,
+        rotate_width: Option<u8>,
     },
 }
 
 impl Goal {
     fn address(&self) -> u64 {
         match self {
-            Self::Unit { address, .. } | Self::Equivalent { address, .. } => *address,
+            Self::Guard { address, .. } | Self::Unit { address, .. } | Self::Equivalent { address, .. } => *address,
         }
     }
 
-    fn statement_and_script(&self, data: &[u8]) -> Result<(String, String), String> {
+    fn statement_and_script(&self, name: &str, data: &[u8]) -> Result<(String, String), String> {
         match self {
+            Self::Guard { proposition, .. } => Ok((
+                proposition.clone(),
+                "intro regs slide mem\ndsimp only\nsimp [BitVec.add_assoc]".into(),
+            )),
             Self::Unit { offset, .. } => {
                 let end = offset.checked_add(8).ok_or("invalid file offset")?;
                 let code = data.get(*offset..end).ok_or("truncated routine")?;
@@ -44,6 +53,7 @@ impl Goal {
             Self::Equivalent {
                 binders,
                 proposition,
+                rotate_width,
                 ..
             } => {
                 // Introduce the universally quantified ABI inputs while retaining
@@ -52,10 +62,39 @@ impl Goal {
                     .map(|i| format!("x{i}"))
                     .collect::<Vec<_>>()
                     .join(" ");
-                Ok((
-                    proposition.clone(),
-                    format!("intro {inputs}\nfirst | rfl | (simp +zetaDelta <;> grind)"),
-                ))
+                let proof = match rotate_width {
+                    Some(width @ (32 | 64)) => {
+                        let (count, extended, inverse, shrink) = if *width == 32 {
+                            (
+                                "k",
+                                "k",
+                                "(32 : BitVec 32) - k",
+                                ", BitVec.setWidth_setWidth_of_le _ (by decide : 32 ≤ 64), BitVec.setWidth_eq",
+                            )
+                        } else {
+                            (
+                                "x1",
+                                "k.setWidth 64",
+                                "((64 : BitVec 32) - k).setWidth 64",
+                                "",
+                            )
+                        };
+                        include_str!("../../../formal/native/saniwa/rotate.lean.inc")
+                            .replace("@width", &width.to_string())
+                            .replace("@mask", &(width - 1).to_string())
+                            .replace("@power", &width.ilog2().to_string())
+                            .replace("@count", count)
+                            .replace("@extended", extended)
+                            .replace("@inverse", inverse)
+                            .replace("@shrink", shrink)
+                    }
+                    Some(_) => return Err("unsupported SHA rotation width".into()),
+                    None if name == "literal::digit" => {
+                        include_str!("../../../formal/native/saniwa/digit.lean.inc").into()
+                    }
+                    None => "first | rfl | (simp +zetaDelta <;> grind)".into(),
+                };
+                Ok((proposition.clone(), format!("intro {inputs}\n{proof}")))
             }
         }
     }
@@ -102,7 +141,13 @@ fn run(
     let ofuda_hash = certificate.to_hex();
     let source_certificate = certificate.to_string();
 
-    let emitter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/native/saniwa/goals.py");
+    let (mode, emitter) = match mode.strip_suffix("-guards") {
+        Some(base) => (base, "guard_goals.py"),
+        None => (mode, "goals.py"),
+    };
+    let emitter = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../formal/native/saniwa")
+        .join(emitter);
     let output = Command::new("python3")
         .arg("-I")
         .arg(emitter)
@@ -126,8 +171,8 @@ fn run(
     let mut goals = String::from("import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n\n");
     let mut ids = Vec::new();
     let mut scripts = Vec::new();
-    for (i, (_, goal)) in records.iter().enumerate() {
-        let (prop, script) = goal.statement_and_script(&data)?;
+    for (i, (name, goal)) in records.iter().enumerate() {
+        let (prop, script) = goal.statement_and_script(name, &data)?;
         let addr = goal.address();
         ids.push(format!(
             "native_{image_hash}_{core_hash}_{ofuda_hash}::pc{addr}#s1.assert.1"
@@ -215,12 +260,12 @@ fn main() -> Result<(), String> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let [mode, image, core, ofuda, work, evidence] = args.as_slice() else {
         return Err(
-            "usage: norito_native produce|replay IMAGE CORE OFUDA PRIVATE_BASE BUNDLE".into(),
+            "usage: norito_native produce|replay|produce-guards|replay-guards IMAGE CORE OFUDA PRIVATE_BASE BUNDLE".into(),
         );
     };
     let mode = mode
         .to_str()
-        .filter(|m| matches!(*m, "produce" | "replay"))
+        .filter(|m| matches!(*m, "produce" | "replay" | "produce-guards" | "replay-guards"))
         .ok_or("invalid mode")?;
     run(mode, image, core, ofuda, work, evidence)
 }

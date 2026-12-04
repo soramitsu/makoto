@@ -80,5 +80,5 @@ open Lean in
 run_cmd do
   for ax in ← collectAxioms ``word_distance do
     unless #[`propext, `Classical.choice, `Quot.sound].contains ax do
-      throwError "unexpected slice-distance axiom {ax}"
+      throwError "unexpected slice-distance assumption {ax}"
 end Norito.SliceDistance

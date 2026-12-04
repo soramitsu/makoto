@@ -1,0 +1,193 @@
+"""Audit Ukehi's assumption traversal, validated intrinsic records and compiler gate."""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+from source_mutations import check_mutations
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+TARGET = HERE / "AssumptionLedgerSource.lean"
+# Includes complete Rust items. A new nested field, enum constructor, early
+# return, table filter, or later mutation of the collected ledger requires review.
+SHAPE = "32738f1e4cf453fe186c67e79aa437f3e67e3520e9929d982cf04c2e6f0f27f2"
+ITEMS = {
+    "makoto-core/src/exec.rs": ["Func", "Stmt", "StmtKind", "SwitchArm", "GhostStmt", "GhostKind", "GhostArm"],
+    "makoto-core/src/lib.rs": ["Program", "Lemma", "is_axiom"],
+    "makoto-validate/src/build.rs": ["intrinsic_func"],
+    "makoto-validate/src/validate.rs": ["validate_partial", "run", "intrinsic_records"],
+    "ukehi/src/enumerate.rs": ["enumerate", "enumerate_validated", "walk_ghost", "walk_stmts", "ledger"],
+    "ukehi/src/model.rs": ["Obligations", "LedgerEntry", "LedgerKind"],
+    "kamotsu/src/prove.rs": ["Generated", "generate_goals"],
+    "kamotsu/src/compiler.rs": ["check_ledger"],
+}
+# Count source braces outside of Rust strings and comments.
+TOKENS = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\u\{[\da-fA-F]+\}|\\x[\da-fA-F]{2}|\\.|[^'\\\n])'|[{}]""", re.S)
+MUTATIONS = [
+    ("assumeEntry", "f(k, site, span);", "if false { f(k, site, span); }"),
+    ("bySteps", "GhostKind::AssertBy { steps: s, .. } | GhostKind::AssertForall",
+     "GhostKind::AssertBy { .. } => {},\n        GhostKind::AssertForall"),
+    ("forallSteps", "GhostKind::AssertForall { steps: s, .. } => steps(s),",
+     "GhostKind::AssertForall { steps: s, .. } => if !matches!(k, GhostKind::AssertForall { .. }) { steps(s) },"),
+    ("ghostElse", "steps(else_steps);", "if false { steps(else_steps); }"),
+    ("ghostArmTail", "for a in arms {\n                steps(&a.steps);",
+     "for a in arms.iter().take(1) {\n                steps(&a.steps);"),
+    ("execElse", "walk_stmts(else_block, fs, fg);", "if false { walk_stmts(else_block, fs, fg); }"),
+    ("switchTail", "for a in arms {\n                    walk_stmts(&a.body, fs, fg);",
+     "for a in arms.iter().take(1) {\n                    walk_stmts(&a.body, fs, fg);"),
+    ("loopHead", "walk_stmts(head, fs, fg);", "if false { walk_stmts(head, fs, fg); }"),
+    ("loopBody", "walk_stmts(body, fs, fg);", "if false { walk_stmts(body, fs, fg); }"),
+    ("ghostInExec", "=> walk_ghost(k, s.site, s.span, fg),", "=> if false { walk_ghost(k, s.site, s.span, fg) },"),
+    ("axiomEntry", "entries.push(LedgerEntry { kind: LedgerKind::Axiom, id: axiom_id(l), span: l.span, statement });",
+     "let _ = LedgerEntry { kind: LedgerKind::Axiom, id: axiom_id(l), span: l.span, statement };"),
+    ("allLemmas", "for (i, l) in p.lemmas.iter().enumerate() {\n        let me",
+     "for (i, l) in p.lemmas.iter().take(0).enumerate() {\n        let me"),
+    ("allFunctions", "for (i, f) in p.fns.iter().enumerate() {\n        if f.intrinsic.is_some() {\n            continue;\n        }\n        scan(",
+     "for (i, f) in p.fns.iter().take(0).enumerate() {\n        if f.intrinsic.is_some() {\n            continue;\n        }\n        scan("),
+    ("fixedRecords", "Some(f) if *f == intrinsic_func(*i) => {}", "Some(_) => {}"),
+    ("optionalRecords", "|| *f != intrinsic_func(i)", "|| false"),
+    ("rejectNonempty", "if g.obligations.ledger.is_empty() {", "if true {"),
+]
+
+
+def item(source, name):
+    pattern = rf"^(?:[ \t]*pub(?:\([^)]*\))?\s+|[ \t]*)(?:struct|enum|fn)\s+{name}\b"
+    matches = list(re.finditer(pattern, source, re.M))
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly one Rust item named {name}")
+    start = matches[0].start()
+    depth = 0
+    for token in TOKENS.finditer(source, matches[0].end()):
+        if token[0] == "{":
+            depth += 1
+        if token[0] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:token.end()].strip()
+    raise ValueError(f"unterminated Rust item {name}")
+
+
+def body_carriers(source):
+    """Find every named Core declaration with a direct statement/arm child."""
+    names = set()
+    body_types = r"\b(?:StmtKind|Stmt|Block|GhostKind|GhostStmt|GhostArm|SwitchArm)\b"
+    for m in re.finditer(r"^(?:pub(?:\([^)]*\))? )?(?:struct|enum|type) (\w+)\s*([({=])", source, re.M):
+        fields = (item(source, m[1]).split("{", 1)[1] if m[2] == "{"
+                  else source[m.end():].split(";", 1)[0])
+        fields = re.sub(r"//[^\n]*", "", fields)
+        if re.search(body_types, fields):
+            names.add(m[1])
+    return names
+
+
+def sources():
+    parts = []
+    for file, names in ITEMS.items():
+        source = (ROOT / "crates" / file).read_text()
+        parts.extend(f"// {file}::{name}\n" + item(source, name) for name in names)
+    core = ROOT / "crates/makoto-core/src"
+    carriers = set().union(*(body_carriers(path.read_text()) for path in core.rglob("*.rs")))
+    if carriers != {"Func", "Stmt", "StmtKind", "SwitchArm", "GhostStmt", "GhostKind", "GhostArm", "Lemma", "Block"}:
+        raise ValueError(f"unrecognized Core body carriers: {sorted(carriers)}")
+    declarations = (core / "exec.rs").read_text()
+    if "pub type Block = Vec<Stmt>;" not in declarations or not re.search(
+        r"#\[derive\([^]\n]*\bPartialEq\b[^]\n]*\)\]\npub struct Func \{", declarations
+    ):
+        raise ValueError("changed Core block or intrinsic-record equality")
+    return "\n".join(parts)
+
+
+def translate(source):
+    settings = {}
+    for option, old, new in MUTATIONS:
+        if new in source:
+            settings[option] = False
+            source = source.replace(new, old, 1)
+        else:
+            if source.count(old) != 1:
+                raise ValueError(f"ambiguous or missing production ledger rule {option}")
+            settings[option] = True
+    actual = hashlib.sha256(source.encode()).hexdigest()
+    if actual != SHAPE:
+        raise ValueError(f"unrecognized Core, validator, assumption ledger or admission rule ({actual})")
+    rows = ["-- Generated from the Rust Core, validator, Ukehi and compiler sources by assumption_ledger.py.",
+            "namespace NativeProof.AssumptionLedger.Source", ""]
+    rows.extend(f"def {key} : Bool := {str(flag).lower()}" for key, flag in settings.items())
+    return "\n".join([*rows, "", "end NativeProof.AssumptionLedger.Source", ""])
+
+
+def compiled_controls():
+    rust = (ROOT / "crates/ukehi/src/enumerate.rs").read_text()
+    gate = (ROOT / "crates/kamotsu/src/compiler.rs").read_text()
+    base = "#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]\n" + item(rust, "Callable") + "\n"
+    base += "\n".join(item(rust, name) for name in ("walk_ghost", "walk_stmts", "ledger"))
+    base += "\n" + item(gate, "check_ledger")
+    changed = [base.replace(old, new) for _, old, new in MUTATIONS if old in base]
+    artifacts = subprocess.check_output(
+        ["cargo", "build", "--offline", "--locked", "-p", "ukehi", "--message-format=json"],
+        cwd=ROOT, text=True,
+    )
+    libraries = {}
+    for line in artifacts.splitlines():
+        msg = json.loads(line)
+        if msg["reason"] == "compiler-artifact":
+            for file in msg["filenames"]:
+                if file.endswith(".rlib"):
+                    libraries[msg["target"]["name"]] = Path(file)
+    with tempfile.TemporaryDirectory(prefix="makoto-ledger-observer-") as tmp:
+        where = Path(tmp)
+        observer = (HERE / "assumption_ledger.rs").read_text()
+        modules = [f"mod variant{i} {{\n" + observer.replace('include!("implementation.rs");', src) + "\n}"
+                   for i, src in enumerate([base, *changed])]
+        modules += ["fn main() { variant0::validated_examples(); assert!(variant0::observes());",
+                    *[f"assert!(!variant{i}::observes());" for i in range(1, len(changed) + 1)], "}"]
+        (where / "main.rs").write_text("#![allow(dead_code)]\n" + "\n".join(modules))
+        args = ["rustc", "--edition=2021", "-Dwarnings", str(where / "main.rs"),
+                "-L", "dependency=" + str(libraries["makoto_base"].parent), "-o", str(where / "observer")]
+        for name in ["ukehi", "makoto_core", "makoto_base", "makoto_validate"]:
+            args += ["--extern", f"{name}={libraries[name]}"]
+        subprocess.run(args, check=True)
+        subprocess.run([where / "observer"], check=True)
+    print(f"Compiled the original Rust scan and compiler gate and distinguished {len(changed)} changed implementations.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--write", action="store_true")
+    parser.add_argument("--mutations", action="store_true")
+    parser.add_argument("--compiled", action="store_true")
+    args = parser.parse_args()
+    src = sources()
+    output = translate(src)
+    if args.write:
+        TARGET.write_text(output)
+    elif TARGET.read_text() != output:
+        raise ValueError("assumption ledger source projection changed")
+    if args.mutations:
+        for old, new in [("Ghost(GhostKind),", "Ghost(GhostKind), NewProof(Block),"),
+                         ("LemmaCall { lemma: LemmaId, args: Vec<Spec> },",
+                          "LemmaCall { lemma: LemmaId, args: Vec<Spec>, subproof: Vec<GhostStmt> },"),
+                         ("Ok((entries, out))", "Ok((entries.into_iter().take(1).collect(), out))")]:
+            if src.count(old) != 1:
+                raise ValueError(f"ambiguous shape control: {old}")
+            try:
+                translate(src.replace(old, new))
+            except ValueError as e:
+                if "unrecognized Core" not in str(e):
+                    raise
+            else:
+                raise ValueError(f"shape control accepted: {new}")
+        check_mutations(src, translate, TARGET.name, ["AssumptionLedgerSource", "AssumptionLedger"],
+                        [(old, new, "AssumptionLedger") for _, old, new in MUTATIONS])
+        print("Checked 16 altered traversal, validation and admission rules and three unexpected Core/ledger shapes.")
+    if args.compiled:
+        compiled_controls()
+
+
+if __name__ == "__main__":
+    main()

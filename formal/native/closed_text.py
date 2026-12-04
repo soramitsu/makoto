@@ -11,24 +11,21 @@ from macho import require
 from text_object import call, got
 from utf8 import Routine
 
-FRAME = 0x20060
 SAVE = 48
-TEXT = 0x50
 CAP = 65535
-TEMP = 0x10058
-FP = FRAME + 32
-RESTORE = (0x914083ff, 0x910183ff, 0xa9427bfd, 0xa9414ff4, 0xa8c357f6)
 
 
-def initialized(r, image, imports, probes):
-    r.fixed(0, [0xa9bd57f6, 0xa9014ff4, 0xa9027bfd, 0x910083fd, 0x52800c09, 0x72a00049])
+def initialized(r, image, imports, probes, *, release=False):
+    text, temp, frame = (0x40,0x10048,0x20050) if release else (0x50,0x10058,0x20060)
+    fp = frame + 32
+    r.fixed(0, [0xa9bd57f6, 0xa9014ff4, 0xa9027bfd, 0x910083fd, 0x52800009 | ((frame & 65535)<<5), 0x72a00049])
     require(r.base+0x20 in probes and image.bind_names.get(got(r, 0x18, 16)) == ("___chkstk_darwin",1,0),
             "unbound large frame probe")
-    r.fixed(0x20, [0xd63f0200, 0xd14083ff, 0xd10183ff])
+    r.fixed(0x20, [0xd63f0200, 0xd14083ff, 0xd10003ff | ((frame & 0xfff)<<10)])
     guard = got(r, 0x2c, 8)
     require(image.bind_names.get(guard) == ("___stack_chk_guard",1,0), "unbound guard")
-    r.fixed(0x34, [0xf9400108, 0xf81d83a8, 0x914043e9, 0x91016129, 0x91403d28,
-                   0x529fffea, 0x910143eb, 0x8b0a0173])
+    r.fixed(0x34, [0xf9400108, 0xf81d83a8, 0x914043e9, 0x91000129 | ((temp & 0xfff)<<10), 0x91403d28,
+                   0x529fffea, 0x910003eb | (text<<10), 0x8b0a0173])
     word = r.get(0x54)
     require(word & 0xffe0001f == 0x9280000a, "loop initial MOVN")
     initial = signed((~(word >> 5 & 65535)) & ((1 << 64)-1), 64)
@@ -49,7 +46,7 @@ def initialized(r, image, imports, probes):
         word = r.get(pc)
         require(word & 0xffc003ff == shape, "tail store register or addressing")
         tails.append((0xf000 + (word >> 10 & 4095)*size, size))
-    r.fixed(0x9c,[0x910143f5, 0x910143e0, 0x914043e1, 0x91016021, 0x529fffe2])
+    r.fixed(0x9c,[0x910003f5 | (text<<10), 0x910003e0 | (text<<10), 0x914043e1, 0x91000021 | ((temp & 0xfff)<<10), 0x529fffe2])
     require(imports.get(call(r,0xb0)) == "_memcpy", "large fixture copy provider")
     # Trip count follows from signed negative start, positive stride, no wrap,
     # and the first zero after ADDS. Compare all decoded writes at this cut.
@@ -60,7 +57,7 @@ def initialized(r, image, imports, probes):
     for offset, count in ([(initial+k*stride+o, 16) for k in range(trips) for o in offsets] + tails):
         require(0 <= offset <= CAP-count and not any(zeroes[offset:offset+count]), "zero loop address")
         zeroes[offset:offset+count] = bytes([1])*count
-    require(all(zeroes) and TEXT+CAP <= TEMP and TEMP+CAP <= FP-40 < FRAME, "temporary aliases other state")
+    require(all(zeroes) and text+CAP <= temp and temp+CAP <= fp-40 < frame, "temporary aliases other state")
     batch = ", ".join(f"(k*{stride}+{initial+o},16)" for o in offsets)
     tail = ", ".join(f"({off},{count})" for off,count in tails)
     theorem = f"""
@@ -74,13 +71,17 @@ theorem fixtureInitialized (m : Memory) (s : Nat) :
   stores m s fixtureStores = zeroRange m s {CAP} := by
   simpa using stores_cover m s 0 {CAP} fixtureStores fixtureCover
 theorem fixtureFrame (sp : Nat) :
-  sp+{TEXT}+{CAP} ≤ sp+{TEMP} ∧ sp+{TEMP}+{CAP} ≤ sp+{FP-40} ∧
-  sp+{FP-40}+8 ≤ sp+{FRAME} ∧ (sp+{FRAME}+{SAVE}) - sp = {FRAME+SAVE} := by omega
+  sp+{text}+{CAP} ≤ sp+{temp} ∧ sp+{temp}+{CAP} ≤ sp+{fp-40} ∧
+  sp+{fp-40}+8 ≤ sp+{frame} ∧ (sp+{frame}+{SAVE}) - sp = {frame+SAVE} := by omega
 """
     return guard, theorem
 
 
-def run(image, core, available, calls_model):
+def run(image, core, available, calls_model, *, release=False):
+    text, temp, frame = (0x40,0x10048,0x20050) if release else (0x50,0x10058,0x20060)
+    fp = frame + 32
+    restore = (0x914083ff, 0x910003ff | ((frame & 0xfff)<<10), 0xa9427bfd, 0xa9414ff4, 0xa8c357f6)
+    delta = 4 if release else 0
     name = "text::owns_validated_bytes_and_preserves_failures"
     i = next(i for i, f in enumerate(core["fns"]) if f["name"] == {"module":"text", "name":name.split("::")[1]})
     f = core["fns"][i]
@@ -88,26 +89,26 @@ def run(image, core, available, calls_model):
     address, data = image.core_entries(core)[i]
     r = Routine(address, data)
     imports, probes = linkage(image)
-    guard, initialization = initialized(r, image, imports, probes)
-    require(got(r,0x194,9) == guard, "mismatched canary slot")
-    r.fixed(0x1ac,[*RESTORE, 0xd65f03c0])
-    require(imports.get(call(r,0x1c4)) == "___stack_chk_fail" and len(data)==0x1c8,"unexpected epilogue")
+    guard, initialization = initialized(r, image, imports, probes, release=release)
+    require(got(r,0x194+delta,9) == guard, "mismatched canary slot")
+    r.fixed(0x1ac+delta,[*restore, 0xd65f03c0])
+    require(imports.get(call(r,0x1c4+delta)) == "___stack_chk_fail" and len(data)==0x1c8+delta,"unexpected epilogue")
 
     class Calls(calls_model):
         def step(self, word, regs, get, put):
             # The linked epilogue was checked above. No other instruction in
             # the suffix may begin or enter its restoration sequence.
             k = regs.get("_restoreIndex", 0)
-            if word == RESTORE[0] or k:
-                if k >= len(RESTORE) or word != RESTORE[k]:
+            if word == restore[0] or k:
+                if k >= len(restore) or word != restore[k]:
                     raise Unsupported("unexpected stack restore")
-                if k == 0 and len(regs[-3]) != FRAME + SAVE:
+                if k == 0 and len(regs[-3]) != frame + SAVE:
                     raise Unsupported("wrong stack size at return")
                 if k >= 2:
                     a, b, off = ((29, 30, 32), (20, 19, 16), (22, 21, 0))[k-2]
                     for index, reg in enumerate((a,b)):
-                        regs[reg] = stack_read(self.t, regs, FRAME+off+8*index,64)
-                if k == len(RESTORE)-1:
+                        regs[reg] = stack_read(self.t, regs, frame+off+8*index,64)
+                if k == len(restore)-1:
                     if any(regs[j] != Saved(j) for j in range(19,31)):
                         raise Unsupported("ABI restoration changed an incoming register")
                     del regs[-3]
@@ -120,13 +121,13 @@ def run(image, core, available, calls_model):
     t = Terms()
     t.concrete_stack = True
     # None poisons any unaccounted read; it cannot silently supply a value.
-    cells = [None]*(FRAME+SAVE)
-    cells[TEMP:TEMP+CAP] = cells[TEXT:TEXT+CAP] = [num(0, 8)]*CAP
+    cells = [None]*(frame+SAVE)
+    cells[temp:temp+CAP] = cells[text:text+CAP] = [num(0, 8)]*CAP
     regs = {-3:tuple(cells), **{j:Saved(j) for j in range(19,31)}}
     for j, off in ((22,0), (21,8), (20,16), (19,24), (29,32), (30,40)):
-        stack_write(t, regs, FRAME+off, 64, regs[j])
-    stack_write(t, regs, FP-40, 64, t.var("processCanary",64))
-    regs[19], regs[21], regs[29], regs[30] = StackPointer(TEXT+CAP), StackPointer(TEXT), StackPointer(FP), Saved(-1)
+        stack_write(t, regs, frame+off, 64, regs[j])
+    stack_write(t, regs, fp-40, 64, t.var("processCanary",64))
+    regs[19], regs[21], regs[29], regs[30] = StackPointer(text+CAP), StackPointer(text), StackPointer(fp), Saved(-1)
     calls = Calls(core, image, t, available)
     paths, bad = execute(data[0xb4:], regs, t, boolean(True), 1, True, address+0xb4, image, calls=calls)
     require(paths, f"no returning Text path: {bad}")
@@ -134,4 +135,4 @@ def run(image, core, available, calls_model):
     return {"id":i, "name":name, "address":address, "machine_sha256":sha256(data).hexdigest(),
             "requires_entries":sorted(calls.used), "excluded_paths":bad,
             "proof":"bounded stack initialization loop and Lean-kernel call, exit and private-memory obligations",
-            "domain":"valid Darwin private stack (131216 bytes plus callee frames), stable canary, stack probe and memcpy ABI"}, initialization + closed_theorem(t, "textFixture", claim)
+            "domain":f"valid Darwin private stack ({frame+SAVE} bytes plus callee frames), stable canary, stack probe and memcpy ABI"}, initialization + closed_theorem(t, "textFixture", claim)

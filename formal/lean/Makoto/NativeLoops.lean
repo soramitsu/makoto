@@ -135,6 +135,29 @@ theorem covers (count chunks : Nat) (hc : 0 < chunks) :
   have hr := Nat.mod_lt count hc
   simp [first, Nat.min_eq_right (Nat.le_of_lt hr), Nat.div_add_mod]
 
+/-- The indices actually visited by worker k in the quotient/remainder dispatcher. -/
+def chunkIndices (count chunks k : Nat) : List Nat :=
+  List.range' (first count chunks k) (count / chunks + if k < count % chunks then 1 else 0)
+
+private theorem chunkPrefix (count chunks k : Nat) :
+    (List.range k).flatMap (chunkIndices count chunks) = List.range' 0 (first count chunks k) := by
+  induction k with
+  | zero => simp [first]
+  | succ k ih =>
+    rw [List.range_succ, List.flatMap_append, ih, List.flatMap_singleton, adjacent]
+    simpa only [chunkIndices, Nat.zero_add] using
+      (List.range'_append_1 (s := 0) (m := first count chunks k)
+        (n := count / chunks + if k < count % chunks then 1 else 0))
+
+/-- Calling every worker exactly once visits each scalar index exactly once, even if
+    the count has a remainder or a worker gets an empty slice. -/
+theorem dispatched_indices {count chunks : Nat} (hc : 0 < chunks) {workers : List Nat}
+    (once : workers.Perm (List.range chunks)) :
+    (workers.flatMap (chunkIndices count chunks)).Perm (List.range count) := by
+  have span := chunkPrefix count chunks chunks
+  rw [(covers count chunks hc).2, ← List.range_eq_range'] at span
+  exact span ▸ once.flatMap_right (chunkIndices count chunks)
+
 /-- An iteration can read its own old value and invariant data captured in f. -/
 def step {α : Type} (f : Nat → α → α) (a : Nat → α) (i : Nat) : Nat → α :=
   fun k => if k = i then f k (a k) else a k
@@ -154,6 +177,14 @@ theorem order_independent {α : Type} (f : Nat → α → α)
   | cons _ _ ih => exact ih _
   | swap x y l => simp only [List.foldl_cons]; rw [commute f a y x]
   | trans _ _ ih₁ ih₂ => exact (ih₁ a).trans (ih₂ a)
+
+/-- Any interleaving of the dispatched indices gives the same whole memory as the scalar map. -/
+theorem dispatch_equivalent {α : Type} (f : Nat → α → α) (a : Nat → α)
+    {count chunks : Nat} (hc : 0 < chunks) {workers schedule : List Nat}
+    (once : workers.Perm (List.range chunks))
+    (interleaving : schedule.Perm (workers.flatMap (chunkIndices count chunks))) :
+    schedule.foldl (step f) a = (List.range count).foldl (step f) a :=
+  order_independent f (interleaving.trans (dispatched_indices hc once)) a
 
 namespace MultiMap
 

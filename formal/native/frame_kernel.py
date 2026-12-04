@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 FORMAL = HERE.parent / "lean"
 
 
-def verify(folder, module, theorem, source):
+def verify(folder, module, theorem, source, *, namespace_audit=False):
     folder = Path(folder).resolve()
     folder.mkdir(parents=True,exist_ok=True)
     path = folder/(module+".lean")
@@ -17,9 +17,12 @@ def verify(folder, module, theorem, source):
     if "Norito.SliceDistance.word_distance" in source:
         audit_module(folder,"SliceDistance")
         extra="import audit.Norito.SliceDistance\n"
+    audit = (HERE / "core_axioms.lean.inc").read_text() + f"\nrun_cmd checkCoreAxioms `{theorem} true\n"
+    if namespace_audit:
+        audit = f"\nnamespace {module}.Audit\n{audit}\nend {module}.Audit\n"
     path.write_text(extra+"import Lean\nimport Std.Tactic.BVDecide\nset_option maxRecDepth 65536\n"
                     "set_option linter.unusedVariables false\nset_option maxHeartbeats 4000000\n"+
-                    source+(HERE/"core_axioms.lean.inc").read_text()+f"\nrun_cmd checkCoreAxioms `{theorem} true\n")
+                    source+audit)
     cadical = subprocess.check_output(["lake","env","which","cadical"],cwd=FORMAL,text=True).strip()
     env = dict(os.environ,LEAN_PATH=str(folder),MAKOTO_CORE_LRAT_DIR=str(folder),MAKOTO_CORE_CADICAL=cadical)
     subprocess.run(["lean",f"-Dsat.solver={HERE/'core_lrat.py'}","-DwarningAsError=true","-R",folder,

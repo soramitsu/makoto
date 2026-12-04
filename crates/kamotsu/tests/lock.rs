@@ -74,7 +74,7 @@ fn prove_item_without_a_lock_writes_the_complete_lock() {
     let l = lock(pkg);
     assert_eq!(
         entries(&l),
-        vec![("main::lie#s0.postcondition.1".to_string(), None), ("main::use_lie#s1.unreachable.1".to_string(), Some(PORTFOLIO.to_string()))]
+        vec![("main::lie#s0.postcondition.1".to_string(), None), ("main::use_lie#s1.unreachable.1".to_string(), Some("portfolio/linear-elimination/3".into()))]
     );
     for (id, goal) in goals(pkg) {
         assert_eq!(l.get(&id).unwrap().goal, goal, "{id}");
@@ -97,12 +97,37 @@ fn write_script(pkg: &Path, item: &str, id: &str, goal: &makoto_base::Digest, sc
 }
 
 #[test]
+fn ordinary_compilation_reports_only_the_remaining_inconclusive_goal() {
+    require_tools!();
+    let d = package("join_excludes_returning_arm");
+    let pkg = d.path();
+    std::fs::write(pkg.join("src/main.mkt"),
+        "fn finished() { assert true; }\nfn waiting() { assert true; }\nfn main() {}\n").unwrap();
+
+    // Warm the first proof and restrict this package to the Lean kernel. Its
+    // success must still be replayed when a different producer times out.
+    let initial = kamotsu(pkg, &["prove", "--lean-proofs"]);
+    assert_eq!(initial.code, 0, "{}", initial.summary());
+    let kernel = lock(pkg).toolchain.kernel.build;
+    std::fs::write(pkg.join("Kotowari.toml"), format!("[policy]\nkernels = [\"{kernel}\"]\n")).unwrap();
+    let (id, goal) = goals(pkg).into_iter().find(|(id, _)| id.starts_with("main::waiting#")).unwrap();
+    write_script(pkg, "waiting", &id, &goal, LOOP_FOREVER);
+
+    let checked = kamotsu_env(pkg, &["check"], &[SHORT_WATCHDOG]);
+    assert_eq!(checked.code, 3, "{}", checked.summary());
+    let open = checked.messages_of("K0201");
+    assert_eq!(open.len(), 1, "{}", checked.summary());
+    assert!(open[0].contains(&id) && open[0].contains("[W0012]"), "{open:?}");
+    assert!(checked.has_error("K0208"));
+}
+
+#[test]
 fn a_producer_stopped_by_the_watchdog_is_inconclusive_and_not_recorded_as_a_failure() {
     require_tools!();
     // One obligation, proved by the portfolio.
     let d = package("join_excludes_returning_arm");
     let pkg = d.path();
-    let r = kamotsu(pkg, &["prove"]);
+    let r = kamotsu(pkg, &["prove", "--lean-proofs"]);
     assert_eq!(r.code, 0, "{}", r.summary());
     let before = std::fs::read(pkg.join("Kamotsu.lock")).unwrap();
     let (id, goal) = goals(pkg).remove(0);
@@ -144,7 +169,7 @@ fn an_inconclusive_obligation_next_to_a_failed_one_is_a_refusal() {
     let (id, goal) = goals(pkg).remove(1);
     assert_eq!(id, "main::use_lie#s1.unreachable.1");
     write_script(pkg, "use_lie", &id, &goal, LOOP_FOREVER);
-    let r = kamotsu_env(pkg, &["prove"], &[("KAMOTSU_EVIDENCE_CACHE", "off")]);
+    let r = kamotsu_env(pkg, &["prove", "--lean-proofs"], &[("KAMOTSU_EVIDENCE_CACHE", "off")]);
     assert_eq!(r.code, 1, "{}", r.summary());
     let reasons: Vec<(String, String)> = records(&r, "obligation").iter().map(|m| (m["id"].as_str().unwrap_or("").to_string(), m["reason"].as_str().unwrap_or("").to_string())).collect();
     assert_eq!(

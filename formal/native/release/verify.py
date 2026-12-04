@@ -1,4 +1,4 @@
-"""Check release-mode Norito lowering, source-bound native evidence and the linked CRC64 helper."""
+"""Verify the released Norito library against its canonical Core and retained native entry table."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -11,57 +11,72 @@ import tempfile
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
-from core_verify import KERNEL
+from core_verify import SELECTED
+from coverage_audit import proof_inventory
+from release.call_graph import check as check_graph
+from release import normal_effects
+from release.normal_effects import generated_routines
+from release.progress import run as check_width_progress
+from release.scalars import check as check_encoder
 from crc64_contract import check as checksum_contract
-from crc_span import check as crc64_wrapper
+from release.crc_span import check as crc64_wrapper
 from crc64_machine import check as check_crc64
 from flow import run as check_flow
 from macho import Image, require
-from norito import NATIVE_FLAGS, PACKAGE, ROOT, build, command, sha, snapshot_source, write_json
+from norito import PACKAGE, ROOT, build, command, sha, snapshot_source, write_json
 from saniwa.verify import native_evidence
+from saniwa.guard_mutations import check as guard_controls
 
-SCALAR = KERNEL | {
-    "sha2::rotate_right",
-    "sha512::rotate_right",
-    "simdutf8::utf8_block",
-    "encoder::start",
-    "frame::payload_start",
-    "frame::extend_crc",
-    "payload::read_bool",
-    "payload::length_size",
-    "payload::varint_width",
-    "payload::prefix_width",
-}
-
-
-def build_release(work, compiler, ofuda, artifact, candidate):
+def build_release(work, compiler, ofuda, artifact, candidate, *, package=PACKAGE):
     # Both modes use the same signed Core and retained Core-to-native entry table.
-    core, meta = build(work, compiler, ofuda, artifact)
-    generated = command([compiler, "emit-c", "--release", PACKAGE], stdout=subprocess.PIPE).stdout
-    (work / "library.c").write_bytes(generated)
-    command(["cc", *NATIVE_FLAGS, "all.c", "-o", "library.dylib"], cwd=work)
-    image = Image(work / "library.dylib")
+    core, meta = build(work, compiler, ofuda, artifact, package=package, release=True)
     if candidate is not None:
-        require(candidate.read_bytes() == image.data, "release image differs from reproduced candidate")
-    meta.update(
-        lowering="release",
-        generated_c_sha256=sha(generated),
-        image_sha256=sha(image.data),
-        entries=len(image.core_entries(core)),
-        functions=len(image.starts),
-    )
+        require(candidate.read_bytes() == (work / "library.dylib").read_bytes(),
+                "release image differs from reproduced candidate")
+    meta["lowering"] = "release"
     write_json(work / "build.json", meta)
     return core, meta
 
 
+def verification_sources():
+    from native_suite import proof_sources
+
+    # Capture the inputs of this verifier. Standalone verification experiments
+    # can run in the same directory without changing these proof obligations.
+    stems = {"normal_effects", "guards", "benchmark", "prevalidated", "verify", "crc_span", "CrcSpan", "FieldRelease",
+             "fields", "control_bounds", "ControlBounds", "acyclic_progress", "fixtures", "frames", "literals", "progress", "scalars", "sha"}
+    files = [path for path in (HERE / "release").iterdir()
+             if path.suffix in {".py", ".inc", ".lean"} and
+             (path.name.split(".")[0] in stems or path.name.startswith(("container", "call_graph", "streaming_")))]
+    files.append(ROOT / "crates/saniwa/examples/norito_call_graph.rs")
+    return proof_sources() | {str(path.relative_to(ROOT)): sha(path.read_bytes()) for path in files}
+
+
 def run(args, stage):
+    receipt = getattr(args, "replay_effects", None)
+    inputs = normal_effects.proof_directory(receipt, json.loads(receipt.read_bytes())) if receipt else None
+    with normal_effects.witnesses_from(inputs):
+        return qualify(args, stage)
+
+
+def qualify(args, stage):
+    rules = verification_sources()
     certfile, artifact = snapshot_source(stage / "source", args.ofuda, args.artifact)
-    core, meta = build_release(stage / "build", args.compiler, certfile, artifact, args.image)
+    core, meta = build_release(stage / "build", args.compiler, certfile, artifact, args.image, package=args.package)
+    replay_effects = getattr(args, "replay_effects", None)
+    if replay_effects:
+        prior = json.loads(replay_effects.read_bytes())
+        require(prior["image_sha256"] == meta["image_sha256"] and
+                prior["core_sha256"] == sha((stage/"build/library.core.json").read_bytes()),
+                "normal effect replay belongs to a different release")
+    previous = normal_effects.proof_directory(replay_effects,prior) if replay_effects else None
+    scalar_replay = args.replay_scalar or (previous/"core/core-results.json" if previous else None)
+    encoder_replay = args.replay_encoder or (previous/"encoder/core-results.json" if previous else None)
     imagefile = stage / "build/library.dylib"
     corefile = stage / "build/library.core.json"
     with (stage / "source-replay.log").open("wb") as log:
         command(
-            [args.kamotsu, "--package", PACKAGE, "verify", certfile, artifact],
+            [args.kamotsu, "--package", args.package, "verify", certfile, artifact],
             cwd=ROOT,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -71,56 +86,88 @@ def run(args, stage):
     require(
         not any(certificate["capabilities"].values()), "release Unit proofs require a capability-free source"
     )
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        graph_future = pool.submit(check_graph, imagefile, stage / "call-graph", args.replay_call_graph)
         flow_future = pool.submit(check_flow, imagefile, stage / "flow")
         a2_future = pool.submit(
             native_evidence, imagefile, artifact, certfile, stage / "saniwa", args.replay_native_a2
         )
+        guards_future = pool.submit(
+            native_evidence, imagefile, artifact, certfile, stage / "saniwa-guards", args.replay_guard_a2, guards=True
+        )
         with (stage / "scalar.log").open("wb") as log:
-            command(
-                [
-                    sys.executable,
-                    HERE / "core_verify.py",
-                    "--core",
-                    corefile,
-                    "--object",
-                    imagefile,
-                    "--output",
-                    stage / "scalar",
-                    *(["--replay", args.replay_scalar] if args.replay_scalar else []),
-                    *[v for name in sorted(SCALAR) for v in ("--only", name)],
-                ],
-                cwd=ROOT,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
-        scalar = json.loads((stage / "scalar/core-results.json").read_bytes())
+            scalar = normal_effects.check_scalar(imagefile, corefile, stage/"scalar", scalar_replay, log)
         helper = check_crc64(imagefile, "_mk_crc64_xz_copy", True)
         wrapper = crc64_wrapper(Image(imagefile), core, helper, stage / "crc64-wrapper")
-        contract = checksum_contract(PACKAGE)
+        definitions = stage / "PackageDefs.lean"
+        contract = checksum_contract(args.package, retain_definitions=definitions)
         require(contract["ofuda_definitions"] == certificate["definitions"], "wrong CRC64 Core definitions")
-        flow, (_, a2) = flow_future.result(), a2_future.result()
+        flow, (_, a2), (_, guards) = flow_future.result(), a2_future.result(), guards_future.result()
     require(
-        all(check["image_sha256"] == meta["image_sha256"] for check in [flow, scalar, helper, a2]),
+        all(check["image_sha256"] == meta["image_sha256"] for check in [flow, scalar, helper, a2, guards]),
         "release proofs refer to different images",
     )
     require(
         a2["source_certificate"] == meta["source_certificate"]
-        and a2["core_sha256"] == sha(artifact.read_bytes())
+        and guards["source_certificate"] == a2["source_certificate"]
+        and guards["core_sha256"] == a2["core_sha256"] == sha(artifact.read_bytes())
         and scalar["core_sha256"] == sha(corefile.read_bytes()),
         "release source identities differ",
     )
-    require({row["name"] for row in scalar["entries"]} == SCALAR, "incomplete release scalar checks")
-    native_returns = set(a2["entries"]) | SCALAR | {wrapper["name"]}
-    native_returns.remove("_norito_generated_main")
+    guards["rejected_changes"] = guard_controls(imagefile, artifact, stage / "guard-mutations")
+    require({row["name"] for row in scalar["entries"]} == SELECTED, "incomplete release scalar checks")
+    graph = graph_future.result()
+    require(graph["image_sha256"] == meta["image_sha256"] and graph["routines"] == len(flow["routines"])
+            and graph["instructions"] == sum(row["reachable"] for row in flow["routines"]),
+            "control-flow and Saniwa call-graph proofs cover different code")
+    image = Image(imagefile)
+    encoder = check_encoder(imagefile, corefile, stage / "encoder", encoder_replay)
+    require(encoder["image_sha256"] == meta["image_sha256"] and encoder["core_sha256"] == scalar["core_sha256"],
+            "release encoder proofs refer to different inputs")
+    progress = check_width_progress(image, core, stage / "progress")
+    require(progress["image_sha256"] == meta["image_sha256"], "loop bounds refer to another image")
+    command([sys.executable, ROOT / "formal/lean/audit/check_norito_crc16.py", "--package", args.package], cwd=ROOT)
+    groups = {
+        "core": scalar["entries"],
+        "encoder": encoder["entries"],
+        "saniwa-a2": [{"name": n} for n in a2["entries"] if n != "_norito_generated_main"],
+        "crc64": [wrapper],
+    }
+    for name, produce in normal_effects.leaf_producers(image,core,stage,imagefile,corefile,definitions).items():
+        groups[name] = produce()
+    normal_effects.dependent_groups(image,core,stage,groups,previous/"containers/reader-domains/domains.json" if previous else None)
+    prior_effects = normal_effects.compare_replay(image,corefile,replay_effects,groups) if previous else None
+    evidence, callees = proof_inventory(image, core, groups)
+    native_returns = {name for name, rows in evidence.items() if rows}
+    write_json(stage / "entry-proofs.json", evidence)
     names = {f["name"]["module"] + "::" + f["name"]["name"] for f in core["fns"] if f["intrinsic"] is None}
     require(native_returns <= names, "unknown release function")
+    require(set(callees) == names, "missing linked entry in call inventory")
+    linked = {name: sorted(set(targets)-native_returns) for name,targets in callees.items()}
+    write_json(stage / "linked-callees.json", callees)
+    if args.require_entries:
+        require(native_returns == names, "missing release proofs: " + ", ".join(sorted(names-native_returns)))
+    helpers = generated_routines(image, core, helper, a2, groups["literals"])
+    proved_helpers = {row["symbol"] for row in helpers}
+    for rows in evidence.values():
+        for row in rows:
+            require(proved_helpers.issuperset(row.get("requires_helpers", [])), "unproved compiler helper")
+    require(rules == verification_sources(), "proof rules changed during release verification")
+    write_json(stage / "verification-sources.json", rules)
     write_json(stage / "flow.json", flow)
     return {
         "build": meta,
         "source_obligations": certificate["summary"],
+        "normal_effect_replay_sha256": prior_effects,
         "native_a2": a2,
+        "native_guard_a2": guards,
+        "call_graph_a2": graph,
+        "compiler_generated_routines": helpers,
+        "verification_sources_sha256": sha(json.dumps(rules,sort_keys=True).encode()),
+        "all_core_entries_checked": native_returns == names,
+        "unproved_linked_callees": {n: missing for n,missing in linked.items() if missing},
         "normal_return_entries": sorted(native_returns),
+        "width_loop_progress": progress["entries"],
         "remaining_core_entries": sorted(names - native_returns),
         "crc64_helper": helper,
         "crc64_wrapper": wrapper,
@@ -144,11 +191,19 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--compiler", type=Path, default=ROOT / "target/release/makotoc")
     parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
-    parser.add_argument("--ofuda", type=Path, default=PACKAGE / "target/release/norito.ofuda")
-    parser.add_argument("--artifact", type=Path, default=PACKAGE / "target/release/norito")
+    parser.add_argument("--package", type=Path, default=PACKAGE, help="Norito checkout and its declared dependencies")
+    parser.add_argument("--ofuda", type=Path, help="defaults to target/release/norito.ofuda in the selected package")
+    parser.add_argument("--artifact", type=Path, help="defaults to target/release/norito in the selected package")
+    parser.add_argument("--require-entries", action="store_true", help="require return and effect proofs for every release Core entry")
+    parser.add_argument("--replay-call-graph", type=Path, help="Saniwa whole-image control-transfer bundle")
+    parser.add_argument("--replay-encoder", type=Path, help="release encoder proof manifest")
+    parser.add_argument("--replay-effects", type=Path, help="recheck native normal-effect receipts on the reproduced signed image")
     parser.add_argument("--replay-scalar", type=Path, help="previous release-mode scalar proof manifest")
+    parser.add_argument("--replay-guard-a2", type=Path, help="Saniwa protected return versus fatal branch evidence")
     parser.add_argument("--replay-native-a2", type=Path, help="previous release-mode native A2 bundle")
     args = parser.parse_args()
+    args.ofuda = args.ofuda or args.package / "target/release/norito.ofuda"
+    args.artifact = args.artifact or args.package / "target/release/norito"
     for key, v in vars(args).copy().items():
         if isinstance(v, Path):
             setattr(args, key, v.resolve())

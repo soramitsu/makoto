@@ -1,6 +1,5 @@
 """Check the linked get_tagged, read_option and read_result against source cases."""
-import hashlib
-import json
+from core_binding import binding_digest
 from itertools import product
 from pathlib import Path
 import os
@@ -83,17 +82,22 @@ class Tagged(State):
         return self.reads*4 + self.count*2 + expected[0]
 
 
-def run(img,core,out):
+def checked_case(r,target,args):
+    s=Tagged(*args)
+    s.exec(r,target)
+    return s.verify()
+
+
+def run(img,core,out,check_case=checked_case,target_name="get_span"):
     names=("read_option","read_result","get_tagged","read_field","get_span")
     fns=[f for f in core["fns"] if f["name"]["module"]=="payload" and f["name"]["name"] in names]
     types=[t for t in core["types"] if any(t.get(k,{}).get("name",{}).get("name") in
                                             ("TaggedSpan","Span","Layout","Option") for k in ("Struct","Enum"))]
-    raw=json.dumps([fns,types],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="18d81aa6ec39d7327b9ab90c5176590bd1ee0d1220aa68bb010561ce5df1aa17",
+    require(binding_digest(core, [fns, types]) == "f7ae0b404254872b9f76e0c87ddcd872a6a91193a698f9f4f16b3b60edff84f1",
             "Core tagged readers or data types changed")
     ids={f["name"]["name"]:i for i,f in enumerate(core["fns"]) if f["name"]["module"]=="payload"}
     entries=img.core_entries(core)
-    target=entries[ids["get_span"]][0]
+    target=entries[ids[target_name]][0]
     res={}
     theorems=[]
     for name in ("get_tagged","read_option","read_result"):
@@ -101,16 +105,12 @@ def run(img,core,out):
         optional=(0,1) if name=="get_tagged" else (int(name=="read_option"),)
         records=[]
         for layout,opt,first,bound,tag,ok in product(range(3),optional,(-1,0,1),(-1,0,1),range(3),(0,1)):
-            s=Tagged(name,layout,opt,first,bound,tag,ok)
-            s.exec(r,target)
-            records.append(s.verify())
+            records.append(check_case(r,target,(name,layout,opt,first,bound,tag,ok)))
         # Every byte in the >1 class follows identical unknown-data handling.
         # Keep the no-call/no-effect check over all 253 further concrete octets
         # after initial range checks admit the byte access.
         for tag,opt,layout,bound,ok in product(range(3,256),optional,range(3),(-1,0),(0,1)):
-            s=Tagged(name,layout,opt,-1,bound,tag,ok)
-            s.exec(r,target)
-            s.verify()
+            check_case(r,target,(name,layout,opt,-1,bound,tag,ok))
         require(len(r.seen)==len(r.words),"uninterpreted tagged instructions")
         res["payload::"+name]=len(r.seen)
         expr="o.val==1" if len(optional)==2 else str(bool(optional[0])).lower()

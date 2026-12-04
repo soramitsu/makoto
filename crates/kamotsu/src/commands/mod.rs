@@ -9,9 +9,11 @@ pub mod explain;
 pub mod fmt;
 pub mod lint;
 pub mod new;
+pub mod plan;
 pub mod prove;
 pub mod run;
 pub mod test;
+pub mod workspace;
 
 use crate::package::{load, Package};
 use crate::report::Reporter;
@@ -45,13 +47,13 @@ impl Ctx<'_> {
         self.report_load(load(&self.root))
     }
 
-    fn report_load(&self, result: Result<Package, crate::LoadError>) -> Option<Package> {
+    pub(crate) fn report_load(&self, result: Result<Package, crate::LoadError>) -> Option<Package> {
         match result {
             Ok(p) => {
                 self.reporter.status(
                     "Makotoc",
                     format!(
-                        "checked {} {} ({} source files; Core {})",
+                        "front end checked {} {} ({} source files; Core {})",
                         p.manifest.name,
                         p.manifest.version,
                         p.inventory.files.len(),

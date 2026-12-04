@@ -20,13 +20,15 @@
 
 use crate::certify;
 use crate::codes;
+use crate::compiler::{self, VerifiedPackage};
 use crate::commands::prove::{intended_lock, lock_entries, previous_lock, Proved};
 use crate::commands::{exit_for, write_atomic, Ctx, FAILURE, SUCCESS};
+use crate::history::{Execution, Step};
 use crate::package::Package;
-use crate::prove::{self, Outcome, Plan, ProveOptions};
+use crate::proof_profile::Profile;
+use crate::prove::{Outcome, Plan, ProveOptions};
 use makoto_base::{Diagnostic, Diagnostics, Digest, FileId, Span};
 use makoto_cgen::Mode;
-use ofuda::ofuda::Status;
 use ofuda::{EvidenceBundle, Lock, Rebuild};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -50,8 +52,11 @@ pub struct ReleaseOptions {
 }
 
 pub fn run(ctx: &Ctx, locked: bool) -> i32 {
-    let options = ReleaseOptions { locked, prove: ProveOptions::for_package(&ctx.root) };
-    match release(ctx, &options) {
+    run_with_profile(ctx, locked, None)
+}
+
+pub fn run_with_profile(ctx: &Ctx, locked: bool, requested: Option<Profile>) -> i32 {
+    match release_with_profile(ctx, locked, None, requested) {
         Ok(_) => SUCCESS,
         Err(code) => code,
     }
@@ -63,9 +68,17 @@ fn refuse(ctx: &Ctx, pkg: &Package, d: Diagnostic) {
 
 /// Build a release; on failure the exit status (after every reason has been reported).
 pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
+    release_with_profile(ctx, options.locked, Some(&options.prove), None)
+}
+
+fn release_with_profile(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, requested: Option<Profile>) -> Result<Released, i32> {
+    Execution::record(ctx, true, |history| build_release(ctx, locked, options, requested, history))
+}
+
+fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, requested: Option<Profile>, history: &mut Execution) -> Result<Released, i32> {
     let r = ctx.reporter;
-    let Some(pkg) = ctx.load() else { return Err(FAILURE) };
-    r.status("Kamotsu", format!("building {} {} (release{})", pkg.name(), pkg.manifest.version, if options.locked { ", locked" } else { "" }));
+    let Some(pkg) = history.load(ctx, requested, locked) else { return Err(FAILURE) };
+    r.status("Kamotsu", format!("building {} {} (release{})", pkg.name(), pkg.manifest.version, if locked { ", locked" } else { "" }));
     let policy = pkg.policy();
 
     // 1. Requirements no bootstrap certificate can satisfy, and the ledger.
@@ -83,7 +96,13 @@ pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
         refuse(ctx, &pkg, Diagnostic::error(codes::RELEASE_POLICY, Span::DUMMY, "release refused: the package policy demands what no stage S0 build can provide"));
         return Err(FAILURE);
     }
-    let g = match prove::generate(&pkg) {
+    let profile = Profile::for_package(&pkg, requested);
+    let compiler_options = ProveOptions {
+        replay_produced: true,
+        ..options.cloned().unwrap_or_else(|| ProveOptions::for_profile(&ctx.root, profile))
+    };
+    history.enter(Step::Goals);
+    let g = match profile.generate(&pkg) {
         Ok(g) => g,
         Err(d) => {
             ctx.diags(&d, &pkg.map);
@@ -91,10 +110,8 @@ pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
         }
     };
     r.status("Ukehi", format!("generated {} obligations and their goals (definitions {})", g.obligations.len(), g.bundle.definitions_digest));
-    if !g.obligations.ledger.is_empty() {
-        for e in &g.obligations.ledger {
-            refuse(ctx, &pkg, Diagnostic::error(codes::LEDGER_ENTRY, e.span, format!("assumption ledger: {} `{}`: {}", e.kind.as_str(), e.id, e.statement)));
-        }
+    if let Err(diagnostics) = compiler::check_ledger(&g) {
+        ctx.diags(&diagnostics, &pkg.map);
         refuse(
             ctx,
             &pkg,
@@ -104,21 +121,21 @@ pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
     }
 
     // 2. The identity and, with --locked, the lock.
-    let identity = match crate::identity::locate() {
+    let identity = match profile.identity() {
         Ok(i) => i,
         Err(d) => {
             ctx.diags(&d, &pkg.map);
             return Err(exit_for(&d));
         }
     };
-    let plans = prove::plan(&pkg, &g);
+    let plans = profile.plans(&pkg, &g);
     for p in plans.iter().filter(|p| p.stale.is_some()) {
         r.diagnostic(
             &Diagnostic::warning(codes::STALE_SCRIPT, Span::DUMMY, format!("the script for `{}` is stale; it is retried against the regenerated goal (a release never rewrites sources; `kamotsu prove` updates the header)", p.id)),
             &pkg.map,
         );
     }
-    if options.locked {
+    if locked {
         let committed = match pkg.snapshot.lock() {
             Some(b) => match Lock::parse(&String::from_utf8_lossy(b), FileId(u32::MAX)) {
                 Ok(l) => l,
@@ -153,15 +170,17 @@ pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
     }
 
     // 3. Prove and replay.
-    let base = match prove::build_base(&ctx.target().join("kamotsu/base"), &g, &identity.record.kernel.build) {
+    let base = match profile.prepare(&ctx.target().join("kamotsu/base"), &g, &identity.kernel.build, false, pkg.program()) {
         Ok(b) => b,
         Err(d) => {
             ctx.diags(&d, &pkg.map);
             return Err(exit_for(&d));
         }
     };
-    r.status("Saniwa", format!("elaborated the generated definitions and goals into replay base {}", base.digest()));
-    r.status("Producer", format!("producing evidence for {} goals (untrusted, sandboxed; {} at a time)", plans.len(), options.prove.jobs));
+    history.base(base.digest());
+    history.enter(Step::Search);
+    r.status("Saniwa", format!("prepared {} replay base {}", identity.saniwa_profile, base.digest()));
+    r.status("Producer", format!("producing evidence for {} goals ({} at a time)", plans.len(), compiler_options.jobs));
     let progress = |p: &Plan, o: &Outcome| match o {
         Outcome::Accepted { axioms, cached, .. } => r.status(
             "Saniwa",
@@ -169,12 +188,34 @@ pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
         ),
         Outcome::Open { reason, diagnostic } => r.status("Saniwa", format!("no accepted evidence for {}: {} [{}]", p.id, reason.as_str(), diagnostic.code)),
     };
-    let outcomes = prove::attempt_all(&base, &plans, &|_| true, &options.prove, &progress);
-    let proved = Proved { g, identity, base, plans, outcomes };
-    if !options.locked {
+    if profile == Profile::Lean {
+        history.lean_attempt();
+    }
+    let (outcomes, witness_run) = base.attempt(&g, &plans, &|_| true, &compiler_options, &progress);
+    if let Some(run) = &witness_run {
+        run.report(r, pkg.name());
+        history.witnesses(run);
+    }
+    history.enter(Step::Replay);
+    let proved = Proved { g, identity, base_digest: base.digest(), plans, outcomes };
+    let admission = compiler::admit(&pkg, &proved.g, &proved.outcomes);
+    if admission.is_ok() {
+        let reasons = certify::source_specification_reasons(&pkg, &proved.g);
+        if !reasons.is_empty() {
+            for reason in reasons {
+                refuse(ctx, &pkg, reason.to_diagnostic());
+            }
+            refuse(ctx, &pkg, Diagnostic::error(codes::RELEASE_POLICY, Span::DUMMY, "release refused: the source specification policy did not pass"));
+            return Err(FAILURE);
+        }
+    }
+    let previous = previous_lock(&pkg).and_then(Result::ok);
+    let migrating = previous.as_ref().is_some_and(|lock| Profile::named(&lock.toolchain.saniwa_profile) != Some(profile))
+        || (requested.is_some() && profile != Profile::for_package(&pkg, None));
+    let migration_complete = !migrating || admission.is_ok();
+    if !locked && migration_complete {
         // An inconclusive attempt keeps what the lock on disk recorded (`lock_entries`).
-        let previous = previous_lock(&pkg).and_then(Result::ok);
-        match Lock::new(proved.identity.record.clone(), lock_entries(&proved, None, previous.as_ref())) {
+        match Lock::new(proved.identity.clone(), lock_entries(&proved, None, previous.as_ref())) {
             Ok(mut lock) => {
                 pkg.pin_dependencies(&mut lock);
                 if let Err(e) = write_atomic(&ctx.root.join("Kamotsu.lock"), lock.to_text().as_bytes()) {
@@ -189,35 +230,29 @@ pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
             }
         }
     }
-    let mut not_proved = 0;
-    let mut inconclusive = 0;
-    for (o, outcome) in proved.g.obligations.list.iter().zip(&proved.outcomes) {
-        if prove::status(o, outcome.as_ref()) != Status::Proved {
-            not_proved += 1;
-            if prove::inconclusive(outcome.as_ref()) {
-                inconclusive += 1;
+    let verified = match admission {
+        Ok(verified) => verified,
+        Err(open) => {
+            ctx.diags(&open.diagnostics, &pkg.map);
+            let mut diagnostic = Diagnostic::error(codes::RELEASE_NOT_PROVED, Span::DUMMY,
+                format!("release refused: {} of {} obligations are not proved", open.count, proved.g.obligations.len()));
+            if open.inconclusive > 0 {
+                diagnostic = diagnostic.with_note(format!("{} of them are inconclusive: the host ran out before their attempts finished, which says nothing about their goals", open.inconclusive));
             }
-            refuse(ctx, &pkg, prove::open_diagnostic(&pkg, o, outcome.as_ref()));
+            refuse(ctx, &pkg, diagnostic);
+            return Err(open.exit_status());
         }
-    }
-    if not_proved > 0 {
-        let mut d = Diagnostic::error(codes::RELEASE_NOT_PROVED, Span::DUMMY, format!("release refused: {not_proved} of {} obligations are not proved", proved.g.obligations.len()));
-        if inconclusive > 0 {
-            d = d.with_note(format!("{inconclusive} of them are inconclusive: the host ran out before their attempts finished, which says nothing about their goals"));
-        }
-        refuse(ctx, &pkg, d);
-        // Exit status 3 (infrastructure or inconclusive) only when that is the only reason.
-        return Err(if inconclusive == not_proved { crate::commands::INFRASTRUCTURE } else { FAILURE });
-    }
+    };
     r.status("Saniwa", format!("replay accepted evidence for all {} goals", proved.g.obligations.len()));
 
     // 4. Reproduce the release artifact.
+    history.enter(Step::Native);
     let staging_root = ctx.target().join("kamotsu/staging");
     let staging = staging_root.join(format!("release-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     let cleanup = Cleanup(staging.clone());
     let (artifact_bytes, native, reproducible) = if pkg.manifest.library.is_some() {
-        let bytes = certify::library_bytes(&pkg).map_err(|d| {
+        let bytes = certify::library_bytes(verified.package()).map_err(|d| {
             ctx.diags(&d, &pkg.map);
             FAILURE
         })?;
@@ -226,16 +261,17 @@ pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
             ctx.diags(&d, &second.map);
             FAILURE
         })?;
-        let reproduced = second.inventory == pkg.inventory && bytes == regenerated;
+        let reproduced = second.source_lock == pkg.source_lock && second.inventory == pkg.inventory && bytes == regenerated;
         (bytes, None, reproduced)
     } else {
-        let (bytes, build, reproduced) = build_native(ctx, &pkg, &staging)?;
+        let (bytes, build, reproduced) = build_native(ctx, &verified, &staging, history)?;
         (bytes, Some(build), reproduced)
     };
 
     // 5. The Ofuda and the policies.
-    let base_digest = proved.base.digest();
-    let mut ofuda = match certify::source_ofuda(&pkg, &proved.g, &proved.identity.record, base_digest) {
+    history.enter(Step::Policy);
+    let base_digest = proved.base_digest;
+    let mut ofuda = match certify::source_ofuda(&pkg, &proved.g, &proved.identity, base_digest) {
         Ok(o) => o,
         Err(d) => {
             ctx.diags(&d, &pkg.map);
@@ -285,6 +321,7 @@ pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
     }
 
     // 6. Stage and publish.
+    history.enter(Step::Publish);
     let name = pkg.name().to_string();
     let out = staging.join("out");
     let staged = std::fs::create_dir_all(&out)
@@ -297,7 +334,14 @@ pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
         refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, format!("release not published: staging failed: {e}")));
         return Err(FAILURE);
     }
-    let dir = match publish(&ctx.target(), &out, &ofuda_digest) {
+    if let Some(lock) = &pkg.source_lock {
+        if let Err(e) = crate::sources::bundle::write(lock, &crate::sources::store(&ctx.root), &out.join(format!("{name}.sources"))) {
+            refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, format!("could not stage pinned release sources: {e}")));
+            return Err(FAILURE);
+        }
+    }
+    let pinned = ofuda.sources.lock.map(|digest| (name.as_str(), digest));
+    let dir = match publish_release(&ctx.target(), &out, &ofuda_digest, pinned) {
         Ok(d) => d,
         Err(e) => {
             refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, format!("release not published: {e}")));
@@ -325,8 +369,9 @@ pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
     })
 }
 
-fn build_native(ctx: &Ctx, pkg: &Package, staging: &Path) -> Result<(Vec<u8>, crate::native::NativeBuild, bool), i32> {
+fn build_native(ctx: &Ctx, verified: &VerifiedPackage<'_>, staging: &Path, history: &mut Execution) -> Result<(Vec<u8>, crate::native::NativeBuild, bool), i32> {
     let r = ctx.reporter;
+    let pkg = verified.package();
     let recipe = match crate::native::recipe() {
         Ok(x) => x,
         Err(d) => {
@@ -334,13 +379,15 @@ fn build_native(ctx: &Ctx, pkg: &Package, staging: &Path) -> Result<(Vec<u8>, cr
             return Err(exit_for(&d));
         }
     };
-    let c = match crate::native::emit(pkg.program(), Mode::Release) {
+    history.recipe(&recipe);
+    let c = match crate::native::emit(verified, Mode::Release) {
         Ok(c) => c,
         Err(d) => {
             ctx.diags(&d, &pkg.map);
             return Err(FAILURE);
         }
     };
+    history.generated_c(makoto_cgen::generated_c_digest(&c));
     let first = crate::native::build_c(&c, &recipe, &staging.join("build-1"));
     let second = crate::native::build_c(&c, &recipe, &staging.join("build-2"));
     let (first, second) = match (first, second) {
@@ -386,13 +433,20 @@ impl Drop for Cleanup {
 /// at it by renaming a fresh symbolic link over the old one — a single atomic step. Until
 /// that rename, `target/release` still names the earlier release, untouched.
 pub fn publish(target: &Path, staged: &Path, ofuda: &Digest) -> Result<PathBuf, String> {
+    publish_release(target, staged, ofuda, None)
+}
+
+fn publish_release(target: &Path, staged: &Path, ofuda: &Digest, sources: Option<(&str, Digest)>) -> Result<PathBuf, String> {
     let releases = target.join("releases");
     std::fs::create_dir_all(&releases).map_err(|e| format!("cannot create {}: {e}", releases.display()))?;
+    let guard = std::fs::File::open(&releases).map_err(|e| format!("cannot open {}: {e}", releases.display()))?;
+    guard.lock().map_err(|e| format!("cannot lock {}: {e}", releases.display()))?;
     let id = ofuda.to_hex();
     let dest = releases.join(&id);
     if dest.exists() {
-        // The same certificate was published before: its directory holds the same bytes
-        // (the Ofuda digest binds the artifact and every evidence object).
+        if let Some((name, expected)) = sources {
+            crate::sources::bundle::check_published(&dest.join(format!("{name}.sources")), expected)?;
+        }
         let _ = std::fs::remove_dir_all(staged);
     } else {
         std::fs::rename(staged, &dest).map_err(|e| format!("cannot move the staged release: {e}"))?;

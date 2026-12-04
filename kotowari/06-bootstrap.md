@@ -1,8 +1,9 @@
 # 06 — Bootstrap 0.1
 
-The first working toolchain. Its purpose is one demonstration, end to end and offline: **a
-third party can check exactly what was proved and exactly which executable was built.** It is
-deliberately one sequential, total, allocation-free language profile at assurance stage S0.
+The first working toolchain verifies memory safety and conformance to the program's
+explicit specification during compilation. Verification runs offline. A release also
+lets a third party replay the proofs and reproduce the artifact. The bootstrap supports
+one sequential, total, allocation-free language profile at assurance stage S0.
 Every feature beyond that needs semantics or trust machinery the acceptance suite does not
 exercise, and is excluded.
 
@@ -31,14 +32,14 @@ modules, build scripts.
 
 | Component | Deliverable |
 | --- | --- |
-| **Makotoc** | Lexer, parser and formatter (`makoto-syntax`); package loading, name resolution, type and mode checking, compile-time constant evaluation, Shimenawa (moves, initialization, loans, effects, totality), lowering to Core (`makoto-front`); the Core data model and its canonical serialization (`makoto-core`); the Core validator, printer and fixture builder (`makoto-validate`); the `makotoc` binary |
+| **Makotoc** | Lexer, parser and formatter (`makoto-syntax`); package loading, name resolution, type and mode checking, compile-time constant evaluation, Shimenawa (moves, initialization, loans, effects, totality), lowering to Core (`makoto-front`); the Core data model and its canonical serialization (`makoto-core`); the Core validator, printer and fixture builder (`makoto-validate`); mandatory replay of proof evidence before compiler output or execution; the `makotoc` binary |
 | **Core interpreter** | Reference semantics with fault detection and dynamic contract checking; test and example runner (`makoto-interp`) |
 | **Ukehi** | Total, ordered enumeration of obligations with canonical goals from Core; the closed emitter of trusted definitions and goals; digests; the proof-script store; the AI-protocol request writer; the provisional proof report (`ukehi`) |
 | **Logic prelude and proof library** | The trusted prelude; the pinned termination-support module; the untrusted lemma library and the `ukehi_auto` portfolio, with a regression harness over generated goals (`formal/lean`) |
 | **Saniwa** | Evidence format (appendix A2), strict decoder, pre-admission screen, kernel replay driver, axiom audit, exporter, sandboxed production; the `saniwa` binary (`saniwa`, `formal/saniwa`) |
 | **Back end** | Restricted C11 emitter, the recipe for the 0.1 target, checked and release modes, import check, reproducible build (`makoto-cgen`) |
 | **Ofuda and policy** | Manifest, lock, source inventory, interface digests, Ofuda writer and strict reader, certificate comparison, evidence bundle, Kotowari policy evaluation (`ofuda`); canonical JSON and domain-separated digests (`makoto-base`) |
-| **Kamotsu** | The pipeline shared by release and verification, and the commands of ch. 05 §2 marked 0.1 (`kamotsu`) |
+| **Kamotsu** | The compiler's shared acceptance pipeline, release packaging and independent artifact verification, and the commands of ch. 05 §2 marked 0.1 (`kamotsu`) |
 | **Misogi, Harae** | Formatter (in `makoto-syntax`); the lints of ch. 05 §9 (`harae`) |
 
 Not delivered in 0.1: certified library ABIs, registry dependency resolution, a linker of our
@@ -53,12 +54,20 @@ is computed and recorded; a policy that *requires* attestations fails closed).
 - **Dependencies are part of the TCB** and are kept to a short, pinned, vendorable list:
   serialization of manifests and JSON, SHA-256, arbitrary-precision integers. Anything further
   needs a recorded justification.
-- **Kernel**: Lean 4.30.0, core libraries only, no external Lean packages. Its identity in
+- The **`saniwa/0.1` kernel** uses Lean 4.30.0 and core libraries. It is available to
+  ordinary compilation for packages that select that profile, and is the legacy
+  default for explicit proof production and release. Its identity in
   the base digest and in the Ofuda's `toolchain.kernel.build` is the tool-domain digest of
   the installed distribution's file inventory (appendix A1 §9); the release tarball digest
   is recorded as a separate provisioning pin, following `iroha/formal/lean`. Generated
   modules are elaborated with exactly three fixed frontend options: `autoImplicit := false`,
   `linter.unusedVariables := false`, `maxRecDepth := 4096`.
+- The **`makoto-linear/3` kernel** is a Makoto program embedded in Kamotsu and run
+  in the Core interpreter. Ordinary compilation tries it first. Packages within its
+  fragment generate and replay evidence offline without Lean. Its base admits a
+  guarded recursive sum and direct integer countdowns with a checked natural-valued
+  decrease at every self-call. A definition outside these schemas prevents the native
+  profile from accepting the linked program. [Appendix A3](A3-native-linear.md)
 - **Target**: `arm64-apple-macos`, system `cc`, one recipe template.
 - **Offline**: no command of the toolchain touches the network.
 - **One Core**: the interpreter, Ukehi and the back end consume the same Core value; none of
@@ -70,7 +79,7 @@ is computed and recorded; a policy that *requires* attestations fails closed).
   goals. *Package-provided*: proof scripts only, and those are elaborated only by producers,
   only in the sandbox. Forbidden in tool-owned and generated Lean: `sorry`, `axiom`,
   `native_decide`, `unsafe`, `implemented_by`, `extern`.
-- **The replay driver is a compiled executable** of the toolchain, invoked directly with a
+- **The Lean replay driver is a compiled executable** of the toolchain, invoked directly with a
   fixed module search path. Verification never runs a package's build configuration and
   never loads a package-provided module, plugin or compiled artifact.
 
@@ -93,13 +102,14 @@ component's conformance vectors and golden files live in its own crate.
 
 ## 4. Acceptance suite
 
-Seven packages MUST build with `kamotsu build --release`, yielding an executable, an Ofuda and
-an evidence bundle, and MUST then pass `kamotsu verify` with the built-in strict policy —
-with the network disconnected and no AI provider configured. Each has a harness `main`,
+Seven packages MUST pass ordinary compiler checking, then build with
+`kamotsu build --release`, yielding an executable, an Ofuda and an evidence bundle.
+Each MUST then pass `kamotsu verify` with the built-in strict policy. This runs offline
+and needs no AI provider. Each package has a harness `main`,
 positive and negative `example`s for every public exec function that is not exempt,
 `#[test]`s, and a **rejection fixture**: a deliberate change that MUST be refused, at the
-stated point. Mutants are checked with obligations regenerated and the lock rewritten, so
-that a stale lock never counts as the expected refusal.
+stated point. Check the mutants with obligations regenerated so that a stale lock
+cannot account for the expected refusal.
 
 No contract calls an executable function: where a property relates two functions, each is
 specified against a pure `spec fn` model and the property is a lemma about the models.
@@ -122,13 +132,13 @@ Gate-level rejection tests, independent of any one package:
 | evidence for one goal presented for a genuinely inequivalent goal | Saniwa (kernel type check) |
 | evidence whose envelope names another goal id or digest | Saniwa (envelope binding) |
 | a spec helper changed after the Ofuda was written | verify steps 2–4 (source and interface digests) |
-| an `assume` or `axiom` anywhere in the package, used or not | release build and verify (ledger not empty) |
+| an `assume` or `axiom` anywhere in the package, used or not | compiler and verifier (ledger not empty) |
 | one byte of the executable changed | verify step 7 |
 | a non-canonical Ofuda (reordered keys, extra whitespace, unknown field) | strict decoder |
 | evidence carrying an auxiliary declaration its proof does not use; evidence bound to a base that differs only in another goal | Saniwa (reachability; envelope binding) |
 | evidence naming a base constant whose dependence on a native hook or an unadmitted axiom is only through a theorem body, a constructor field type or a recursor rule | Saniwa (screen) |
 | a stage, entry point or toolchain identity edited in the Ofuda; a native tool identity edited | verify step 4; verify step 7 |
-| `verified_codegen = true` in the manifest | release build (stage S3 unavailable) |
+| `verified_codegen = true` in the manifest | compiler assurance-policy check (stage S3 unavailable) |
 | a function using `io` with `io` missing from `[capabilities]` | Komainu |
 | an effect or mutation in spec or proof code; an exec call inside a spec | mode checker |
 | evidence depending on `sorryAx`, on a native-evaluation axiom, or declaring an axiom | producer (export refused) and, presented directly, Saniwa (screen, admission or audit) |
@@ -147,7 +157,7 @@ marked *accepted* it MUST NOT verify, and the point of refusal is given:
 | a lemma that calls itself with an equal measure inside an `assert … by` block | `termination` |
 | `exists \|n: nat\| n < 0`; a negative witness for a `nat` binder | `assert` open (typed binders) |
 | a negative example whose outcome changes a slice's length or is out of the result type's range | `example` well-formedness goal |
-| `assume false;` in an uncalled helper | release (ledger) |
+| `assume false;` in an uncalled helper | compiler and verifier (ledger) |
 | evidence whose proof term has the *type* of the goal's definition rather than proving it | Saniwa |
 | `assert 0 - 1 == 0;` over `int` — provable if a closed numeral were elaborated at the kernel toolchain's natural-number type | `assert` open (literals are ascribed their carrier) |
 | a spec function returning `Seq<nat>` whose body pushes `-1`, then a lemma over `Seq<nat>` instantiated with its result to conclude that an element is non-negative | `refinement` at the `push` coercion, and at the function's result obligation |
@@ -168,12 +178,13 @@ marked *accepted* it MUST NOT verify, and the point of refusal is given:
 
 1. `cargo build --workspace` and `cargo test --workspace` pass with no warnings.
 2. The Lean project builds; the forbidden-token check passes.
-3. All seven acceptance packages build in release mode and verify; all rejection fixtures,
-   gate-level tests and soundness fixtures are refused for the stated reason;
-   `kamotsu test --native` agrees with the interpreter on every test and example — including
-   an order fixture: on a one-element array, `a[1] = { print_bool(true); 0u8 };` MUST fault
-   with a `bounds` identity and an empty output, in the interpreter, in a checked build and
-   as an open `bounds` obligation ahead of the right-hand side's statements in Core.
+3. All seven acceptance packages pass ordinary compiler checking, build in release mode
+   and verify. All rejection fixtures, gate-level tests and soundness fixtures are refused
+   for the stated reason. `kamotsu test --native` agrees with the interpreter on admitted
+   tests and examples. In the order fixture, `a[1] = { print_bool(true); 0u8 };` on a
+   one-element array MUST be refused with an open `bounds` obligation before execution.
+   Internal interpreter and checked back-end conformance tests exercise the same Core
+   statement directly and require a bounds fault with empty output.
 4. Reproducibility, as two separate tests: (a) a second `kamotsu build --release` of an
    unchanged package yields byte-identical Core, goal list and executable; (b) the stock
    producer yields byte-identical evidence, and therefore a byte-identical Ofuda.
@@ -194,16 +205,17 @@ marked *accepted* it MUST NOT verify, and the point of refusal is given:
   are one Core, the interpreter as an independent reading of it, and omission tests.
 - The obligation rules, including the call-summary and induction rules, are argued sound on
   paper, not in the logic.
-- Trusted definitions and goals are elaborated from generated text by the kernel toolchain's
-  elaborator, which is therefore trusted for that step.
+- The Lean profile trusts its elaborator to elaborate definitions and goals from
+  generated text. The linear profile trusts its translation of regenerated Ukehi
+  goals into integer inequalities (appendix A3).
 - The proof-script language is the kernel's tactic language; proofs are not portable across
   kernel versions, though evidence terms largely are.
 - Binary packages only; native layout and the C toolchain are trusted.
 - Stack sufficiency (`E-STACK`) and successful output (`E-IO`) are assumed.
 - Review attestations are recorded, not verified. `kamotsu repair`, `prove --search` and any
   provider invocation are not shipped; only the request writer is.
-- **Automation is incomplete, and where it stops a script is needed.** Of the 317
-  obligations of the seven acceptance packages, the baseline portfolio discharges 307 and
+- **Lean proof automation.** Of the 317 obligations of the seven acceptance
+  packages, the Lean baseline portfolio discharges 307 and
   ten need committed proof scripts: a `div_zero` guarded by a combined `||` / `&&` condition
   (the same guard written as two `if`s is automatic), its dependent postcondition, and the
   two truncating-division laws (`divrem`); the equation of a two-element sequence built by
@@ -219,8 +231,8 @@ marked *accepted* it MUST NOT verify, and the point of refusal is given:
   beyond a host watchdog, and exfiltration through evidence is possible for anything the
   producer may read. It exists on the 0.1 host platform only; elsewhere production fails
   closed.
-- **The kernel identity is recomputed by every kernel-touching command** by hashing the
-  whole installed kernel distribution, under a lock that serialises concurrent commands on
+- **The Lean kernel identity is recomputed by each command using the Lean profile** by hashing
+  the whole installed kernel distribution, under a lock that serialises concurrent commands on
   one host. It is correct and slow; a verifier that caches it must still be able to refuse a
   changed installation.
 - **An admission failure is reported without its reason**: when the trusted definitions do

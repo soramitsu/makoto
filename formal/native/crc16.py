@@ -7,7 +7,7 @@ equality on all possible assignments of the input bits. Table lookup and
 PMULL are accepted only when they define affine maps in their input operands.
 """
 from dataclasses import dataclass
-import hashlib
+from core_binding import binding_digest
 import json
 import struct
 from pathlib import Path
@@ -277,13 +277,21 @@ class Prefix:
     cutpoints must satisfy the transfer, including its NZCV test and actual
     branch address. Unknown instruction schedules fail closed.
     """
-    def __init__(self, address, code, table):
+    def __init__(self, address, code, table, release=False):
         self.address = address
+        self.release = release
+        self.accumulator = 10 if release else 11
         self.code = code
         self.table = table
         self.seen = set()
 
     def run(self, start, end, s, jump=None):
+        # The release backend schedules the same polynomial and tail cutpoints
+        # after an out-of-contract path. Always decode at the actual linked PC.
+        if self.release:
+            start, end = start + 0xc4, end + 0xc4
+            if jump:
+                jump = (*jump[:-1],jump[-1]+0xc4)
         require(end <= len(self.code), "cutpoint outside function")
         for pos in range(start, end, 4):
             require(s.jump is None, "unexpected control transfer")
@@ -314,29 +322,38 @@ class Prefix:
         state = inputs(0, 32)
         data = inputs(32, size*8)
         s = State(self.table, data)
-        s.x = {11: state, table_reg: self.table.address, data_reg: DATA, rem_reg: N}
+        s.x = {self.accumulator: state, table_reg: self.table.address, data_reg: DATA, rem_reg: N}
         self.run(start, end, s, jump)
-        require(zext(s.x[11], 16) == bit_crc(state[:16], data), "wrong table CRC transition")
+        require(zext(s.x[self.accumulator], 16) == bit_crc(state[:16], data), "wrong table CRC transition")
         require(s.x[data_reg] == add(DATA, size) and s.x[rem_reg] == add(N, -size),
                 "incorrect pointer or count advance")
         require(s.x[table_reg] == self.table.address, "clobbered table address")
 
     def check(self):
+        cursor = 11 if self.release else 10
+        accumulator = self.accumulator
+        tables = 11 if self.release else 10
         # STP X29,X30,[SP,#-16]!; MOV X29,SP. The only stores on a valid
         # execution are these two saved registers in the private stack frame.
-        self.literal_words(0, [0xa9bf7bfd, 0x910003fd])
-        s = State(self.table)
-        s.x = {0: Offset("desc"), 1: N}
-        self.run(8, 0x14, s, ("hi", N, LEN, 0x298))
-        require(s.x[0] == Offset("desc") and s.x[1] == N, "descriptor or end clobbered")
-        self.run(0x14, 0x20, s, ("lo", N, 64, 0x1f8))
-        require(s.x[10] == DATA and s.x[1] == N, "incorrect entry values")
+        if self.release:
+            # LDP pointer,length; CMP n,length; B.LS selects the valid span.
+            # The polynomial loop can therefore read the n bytes at X11.
+            self.literal_words(0,[0xa940200b,0xeb08003f,0x540006a9])
+            self.literal_words(0xdc,[0xf101003f,0x54000ee3])
+        else:
+            self.literal_words(0, [0xa9bf7bfd, 0x910003fd])
+            s = State(self.table)
+            s.x = {0: Offset("desc"), 1: N}
+            self.run(8, 0x14, s, ("hi", N, LEN, 0x298))
+            require(s.x[0] == Offset("desc") and s.x[1] == N, "descriptor or end clobbered")
+            self.run(0x14, 0x20, s, ("lo", N, 64, 0x1f8))
+            require(s.x[cursor] == DATA and s.x[1] == N, "incorrect entry values")
         # Long case, first 16 bytes. The invariant relates V0 to the CRC
         # after the consumed input: its 16 big-endian bytes have the same
         # remainder from zero. Check the injected initial remainder.
         data = inputs(0, 128)
         s = State(self.table, data)
-        s.x = {1: N, 10: DATA}
+        s.x = {1: N, cursor: DATA}
         self.run(0x20, 0x4c, s)
         require(bit_crc(zext(0,16), byte_reverse(s.v[0])) == bit_crc(zext(0xffff,16), data),
                 "hardware seed or initial wire byte order")
@@ -363,45 +380,50 @@ class Prefix:
         s.x = {8: DATA, 9: N}
         s.v = {0: old}
         self.run(0x74, 0x17c, s, ("lo", N, 4, 0x1d4))
-        require(zext(s.x[11],16) == previous and s.x[10] == self.table.address,
+        require(zext(s.x[self.accumulator],16) == previous and s.x[tables] == self.table.address,
                 "hardware final reduction or table base")
         require(s.x[8] == DATA and s.x[9] == N, "hardware tail cursor clobbered")
 
         # Short case starts with the scalar seed, including length zero.
         s = State(self.table)
-        s.x = {10: DATA, 1: N}
+        s.x = {cursor: DATA, 1: N}
         self.run(0x1f8, 0x204, s, ("lo", N, 4, 0x264))
-        require(zext(s.x[11], 16) == zext(0xffff,16) and s.x[10] == DATA and s.x[1] == N,
+        require(zext(s.x[self.accumulator], 16) == zext(0xffff,16) and s.x[cursor] == DATA and s.x[1] == N,
                 "wrong scalar initial state")
 
         crc = inputs(0,32)
         for start,end in [(0x204,0x20c),(0x268,0x270)]:
             s = State(self.table)
-            s.x = {1:N, 10:DATA, 11:crc}
+            s.x = {1:N, cursor:DATA, accumulator:crc}
             self.run(start, end, s)
-            require(s.x == {1:N, 10:DATA, 11:crc, 8:self.table.address}, "wrong scalar table base")
-        for start, end, cursor, rem, table in [(0x17c,0x1d4,8,9,10),(0x20c,0x264,10,1,8)]:
-            self.chunk(start, end, cursor, rem, table, 4, ("hi", add(N,-4), 3, start))
-        for start, cursor, rem, table in [(0x1d4,8,9,10),(0x264,10,1,8)]:
+            require(s.x == {1:N, cursor:DATA, accumulator:crc, 8:self.table.address}, "wrong scalar table base")
+        for start, end, ptr, rem, table in [(0x17c,0x1d4,8,9,tables),(0x20c,0x264,cursor,1,8)]:
+            self.chunk(start, end, ptr, rem, table, 4, ("hi", add(N,-4), 3, start))
+        for start, ptr, rem, table in [(0x1d4,8,9,tables),(0x264,cursor,1,8)]:
             s = State(self.table)
-            s.x = {cursor: DATA, rem:N, 11:crc}
+            s.x = {ptr: DATA, rem:N, accumulator:crc}
             if start == 0x1d4:
                 s.x[table] = self.table.address
             before = dict(s.x)
             self.run(start, start+4, s, ("eq", N, 0, 0x28c))
             require(s.x == before, "zero-length tail changes live state")
-        for start,end,cursor,rem,table in [(0x1d8,0x1f4,8,9,10),(0x270,0x28c,10,1,8)]:
+        for start,end,ptr,rem,table in [(0x1d8,0x1f4,8,9,tables),(0x270,0x28c,cursor,1,8)]:
             # SUBS uses pre-subtraction operands for the NZCV result.
-            self.chunk(start,end,cursor,rem,table,1,("ne", N, 1, start))
+            self.chunk(start,end,ptr,rem,table,1,("ne", N, 1, start))
         s = State(self.table)
-        s.x = {11:crc}
+        s.x = {accumulator:crc}
         self.run(0x1f4, 0x1f8, s, ("always",0x28c))
-        require(s.x[11] == crc, "tail jump clobbers result")
+        require(s.x[self.accumulator] == crc, "tail jump clobbers result")
         self.run(0x28c,0x290,s)
         require(zext(s.x[0],64) == zext(crc[:16],64), "incorrect return word")
         # LDP X29,X30,[SP],#16; RET X30.
-        self.literal_words(0x290,[0xa8c17bfd,0xd65f03c0])
-        require(self.seen == set(range(0,0x298,4)), "uncovered instruction on the success path")
+        if self.release:
+            self.literal_words(0x354,[0xd65f03c0])
+            reachable = {0,4,8} | set(range(0xdc,0x358,4))
+        else:
+            self.literal_words(0x290,[0xa8c17bfd,0xd65f03c0])
+            reachable = set(range(0,0x298,4))
+        require(self.seen == reachable, "uncovered instruction on the success path")
         return len(self.seen)
 
 
@@ -422,15 +444,14 @@ def checksum_wrapper(address, code, callee):
     return len(words)
 
 
-def run(image, core):
+def run(image, core, *, release=False):
     """Check the two typed functions and their actual table in one image."""
     # Pin the audited source meaning, including the exact in-package recursive
     # Ukehi contract, precondition and both function bodies, independently of
     # filenames in the native symbol table.
     part = {k:[f for f in core[k] if f["name"]["module"] == "literal" and f["name"]["name"] in names]
             for k,names in (("fns",("prefix_crc","checksum")),("spec_fns",("bits","crc")))}
-    serial = json.dumps(part,sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(serial).hexdigest() == "11064a8615d5a3092fbfc9cdf106157a0551cf35cff394846c5bcde112803256",
+    require(binding_digest(core, part) == "d49a2340878fcee373661d5b7318f11a17528f8cf418b932a60cd1b58a4625c9",
             "review the changed Core CRC functions and generated contract")
     ids = {f["name"]["name"]:i for i,f in enumerate(core["fns"]) if f["name"]["module"] == "literal"}
     entries = image.core_entries(core)
@@ -440,8 +461,15 @@ def run(image, core):
                 and location+2048 <= s.addr+s.size for s in image.sections),
             "the checksum table must be in immutable constant data")
     table = Table(location, image.read(location,2048))
-    count = Prefix(addr,code,table).check()
-    n = checksum_wrapper(*entries[ids["checksum"]], addr)
+    count = Prefix(addr,code,table,release=release).check()
+    wrapper, body = entries[ids["checksum"]]
+    if release:
+        load, tail = struct.unpack("<II",body)
+        require(load == 0xf9400401 and tail >> 26 == 5 and
+                wrapper+4+4*signed(tail & 0x3ffffff,26) == addr,"wrong release checksum tail")
+        n = 2
+    else:
+        n = checksum_wrapper(wrapper,body,addr)
     return {"prefix_crc": count, "checksum": n}
 
 

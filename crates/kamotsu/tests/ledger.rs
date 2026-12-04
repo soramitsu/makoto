@@ -137,21 +137,26 @@ fn crediting_one_unit_too_many_leaves_the_postconditions_open() {
     // The rejection fixture of ch. 06 §4 #7: the credit is `amount + 1`.
     edit(&pkg.join("src/ledger.mkt"), "    ledger[to] += amount;\n", "    ledger[to] += amount + 1;\n");
 
-    // On the package's own inputs the mutant does not overflow, so the interpreter's contract
-    // checks refuse it at the postcondition of `transfer`.
-    let r = run(pkg, &["test"]);
+    // The compiler refuses the mutant before the interpreter can execute the tests or examples.
+    let r = kamotsu_without_lean(pkg, &["test"]);
     assert_eq!(r.code, 1, "{}", r.summary());
-    let both = vec!["contract check `ledger::transfer#s24.postcondition.2` failed", "contract check `ledger::transfer#s24.postcondition.6` failed"];
-    let notes = |m: &serde_json::Value| m["notes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect::<Vec<_>>();
-    let tests: Vec<&serde_json::Value> = r.messages.iter().filter(|m| m["code"] == "K0503").collect();
-    assert_eq!(tests.len(), 1, "{}", r.summary());
-    assert_eq!(tests[0]["message"], "test `main::transfer_leaves_other_slots` failed");
-    assert_eq!(notes(tests[0]), both, "{}", r.summary());
-    // The examples are run too: the mutant's actual outcome of `transfer([10, 0], 0, 1, 3)`
-    // violates the same two clauses (in both examples on that input).
-    let examples: Vec<&serde_json::Value> = r.messages.iter().filter(|m| m["code"] == "K0504").collect();
-    assert_eq!(examples.len(), 2, "{}", r.summary());
-    assert!(examples.iter().all(|m| notes(m) == both), "{}", r.summary());
+    assert!(r.has_error("K0208"), "{}", r.summary());
+    assert!(r.record("test").is_none() && r.record("example").is_none());
+
+    // Exercise the interpreter component's contract checking independently.
+    let package = kamotsu::load(pkg).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+    let interp = makoto_interp::Interpreter::new(package.program()).unwrap();
+    let both = ["ledger::transfer#s24.postcondition.2", "ledger::transfer#s24.postcondition.6"];
+    let violations = |run: &makoto_interp::Run| run.violations.iter().map(|v| v.id.to_string()).collect::<Vec<_>>();
+    let tests = interp.run_tests(&mut std::io::sink()).unwrap();
+    let failed: Vec<_> = tests.tests.iter().filter(|test| !test.passed()).collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].name.to_string(), "main::transfer_leaves_other_slots");
+    assert_eq!(violations(&failed[0].run), both);
+    let examples = interp.run_examples(&mut std::io::sink()).unwrap();
+    let failed: Vec<_> = examples.examples.iter().filter(|example| !example.passed()).collect();
+    assert_eq!(failed.len(), 2);
+    assert!(failed.iter().all(|example| violations(example.run.as_ref().unwrap()) == both));
 
     // Statically, with the obligations regenerated: the credit and conservation clauses are
     // open at the successful return. (The two additions of the mutant can also overflow on

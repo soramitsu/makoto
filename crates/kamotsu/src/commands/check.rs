@@ -1,12 +1,15 @@
-//! `kamotsu check`: parse, resolve, type-, mode-, ownership- and effect-check, lower to Core
-//! and validate it, and take the source inventory. No proofs.
+//! `kamotsu check`: check the source, lower to Core and establish every proof obligation.
 
 use super::{Ctx, FAILURE, SUCCESS};
 use serde_json::json;
 
 pub fn run(ctx: &Ctx) -> i32 {
     let Some(pkg) = ctx.load() else { return FAILURE };
-    let p = pkg.program();
+    let verified = match crate::compiler::check(ctx, &pkg) {
+        Ok(verified) => verified,
+        Err(status) => return status,
+    };
+    let p = verified.program();
     let fns = p.fns.iter().filter(|f| f.intrinsic.is_none()).count();
     ctx.reporter.record(
         "check",
@@ -23,7 +26,7 @@ pub fn run(ctx: &Ctx) -> i32 {
     ctx.reporter.status(
         "Kamotsu",
         format!(
-            "check passed: {fns} functions, {} spec functions, {} lemmas, {} examples; no proofs were attempted",
+            "check passed: {fns} functions, {} spec functions, {} lemmas, {} examples",
             p.spec_fns.len(),
             p.lemmas.len(),
             p.examples.len()

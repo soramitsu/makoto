@@ -4,18 +4,18 @@
 //! ```text
 //! package dir ──scan──▶ snapshot ──front end (on the snapshot's bytes)──▶ Core + facts
 //!   ──Ukehi──▶ obligations, Defs/Goals, digests ──Saniwa──▶ base, replay
-//!   ──producer (scripts, portfolio; sandboxed)──▶ evidence
-//!   ──back end──▶ C, executable ──Ofuda──▶ certificate, evidence bundle, policy
+//!   ──proof producer──▶ evidence ──replay──▶ proof-admitted Core
+//!   ──back end──▶ C, executable ──optional release──▶ certificate, evidence bundle, policy
 //! ```
 //!
-//! `build --release` and `verify` regenerate everything through the same functions
-//! ([`package::load`], [`prove::generate`], [`certify::source_ofuda`], [`native::build`]), so
-//! what is verified is what was built.
+//! Ordinary compilation, releases and independent verification share the source proof
+//! requirement. Only proof-admitted inputs can reach the package back end.
 //!
 //! | Module | Contents |
 //! | --- | --- |
 //! | [`identity`] | toolchain identity (version, build digest, kernel, prelude, proof library) |
 //! | [`package`] | snapshot, manifest, policy file, front end, inventory, interface digests |
+//! | [`compiler`] | proof admission before emission and execution |
 //! | [`prove`] | obligations, replay base, evidence production and replay |
 //! | [`certify`] | assembling and checking an Ofuda |
 //! | [`native`] | C generation and the recipe build; native test harnesses |
@@ -28,13 +28,19 @@
 pub mod certify;
 pub mod codes;
 pub mod commands;
+pub mod compiler;
+pub mod history;
 pub mod identity;
 pub mod native;
+pub mod native_proof;
 pub mod package;
+pub mod proof_profile;
 pub mod prove;
 pub mod release;
 pub mod report;
+pub mod sources;
 pub mod verify;
+pub(crate) mod witness_cache;
 
 pub use package::{load, LoadError, Package};
 pub use report::{Format, Reporter};

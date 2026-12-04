@@ -1,5 +1,14 @@
 # Typed Norito String frames
 
+The runner includes the public benchmark contracts and selects Makoto’s native `makoto-linear/3` proof profile. Building and running the benchmark works without installing Lean or Elan. Repeated builds can reuse witnesses from `target/norito-benchmark-evidence` after the native checker replays them against the regenerated goals. Use `--norito PATH` to select a library checkout. The `--archived-compiler` option reconstructs the historical benchmark with its original manifest and compiler.
+
+The signed benchmark sources use Norito `00df9543`, SHA-2 `cd075577` and
+SIMD UTF-8 `09845600`. Put the corresponding `norito`, `sha2` and `simdutf8`
+directories beside each other, then pass the Norito directory to `--norito`.
+The earlier catalogue pins `cf2f34d6` and `b6d8dbc2` lack the example pairs
+required for `frame::extend_crc_range`, `frame::inspect_header_bounded` and
+`sha512::update_prefix`.
+
 Run from the Makoto repository with an adjacent Iroha checkout.
 
 ```sh
@@ -48,11 +57,98 @@ On December 3, 2026, the main comparison used 31 alternating pairs of 8 MiB per 
 
 Both runs used Apple Clang 21.0.0 and rustc 1.99.1 on the same M4 Max. The runner recorded Iroha `de9ae2fce1a75f4b8c59f15b752c1afa5eb6b80e` with local Norito source SHA-256 `c31d97c4472ee7a42f9563b2f60d737c385d9796be53112bd9e28fcc48ab796c`. It linked a private copy of the release Rust library with SHA-256 `4e39cd7fe387e35c92282d5793e1f6ec6e7e51e8f2d37c3ea7be5c51093d5ca8`. The Makoto compiler executable SHA-256 was `5f08b73d674c3aae882003f06eb3b6ebac3f5074675e68ba5809ee9ac144bb47`. The benchmark Core digest was `sha256:2f1f3f4f428f1311e14566262c487da287dc7a33e58ff01545b311d3cc361d82`.
 
-### Timed executable used for native verification
+### Checked-mode prevalidated Strings
 
 On December 3, a fresh seven-process run retained the exact executable through `--save-binary`. Its SHA-256 was `08593c519911419f1d049171d93e44dddc3a7b969a6b95144a694c0041c8528f`. Median thread CPU and elapsed times favored Makoto in all 182 process/case combinations. Across the 26 combinations of input size and text, the median of the seven process CPU speedups ranged from **1.42× to 3.01×**. Each implementation reused its output and received prevalidated strings. The [linked verification guide](../../../formal/native/README.md) gives the command for checking the saved executable.
 
-### Prefix and checksum boundaries
+### Release-mode prevalidated Strings
+
+Both codecs receive prevalidated owned strings, write complete compact frames into reusable buffers, and check the same wire bytes. The release compiler inlines Makoto’s compact prefix writer and selects the ARM64 CRC-and-copy routine automatically.
+
+#### Native-proof rebuild on December 4, 2026
+
+The frozen Makoto compiler (`da4b042b…07d0885`) replayed all 2,838 benchmark obligations with its native checker in both compiler invocations. The resulting benchmark executable was byte-identical to the one in the signed-source run below. Its encoder preflight matched the independently verified Norito library Core from published revision `00df9543`. Both implementations used prevalidated strings, checked the complete wire frame and reused their output buffers on the Apple M4 Max.
+
+| Prevalidated UTF-8 bytes | Cases | Fresh processes | Alternating pairs per case and process | CPU medians favoring Makoto | Elapsed medians favoring Makoto | Median CPU speedup across cases |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0–63 | 18 | 5 | 15 × 1 MiB | 90/90 | 90/90 | 3.21×–4.60× |
+| 64–65,492 | 26 | 7 | 31 × 4 MiB | 182/182 | 182/182 | 1.44×–3.57× |
+
+Makoto won 6,991 of 6,992 individual thread CPU pairs and 6,528 of 6,992 elapsed pairs. Elapsed time includes scheduler contention on this host. The executable-equivalence checker revalidated all 10 encoder paths against the timed executable, including the nine hardware CRC loops used across input lengths. [Proof and timing checker](../../../formal/native/release/benchmark_equivalence.py)
+
+#### Signed-source build on December 4, 2026
+
+The release compiler built signed Norito revision `995161aa387e12d2e1784e087fb30cce1cf9c2e6`. Both `emit-core` and `emit-c --release` replayed all 2,838 obligations in the typed benchmark, including 81 Lean proofs. Apple Clang 21.0.0 compiled the generated C. Rust 1.99.1 linked the SIMD-enabled Norito release library from Iroha revision `89227f74182d469837296ccf2ff4a7c2b44abbef`.
+
+On the M4 Max, Makoto used less thread CPU time and less elapsed time in every process/case median. Each speedup below is the median Rust-to-Makoto thread CPU ratio across fresh processes for one text size and script mix. The range covers all cases in that sweep.
+
+| Prevalidated UTF-8 bytes | Cases | Fresh processes | Alternating pairs per case and process | CPU medians favoring Makoto | Elapsed medians favoring Makoto | CPU speedup across cases |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0–63 | 18 | 5 | 15 × 1 MiB | 90/90 | 90/90 | 3.20×–4.54× |
+| 64–65,492 | 26 | 7 | 31 × 4 MiB | 182/182 | 182/182 | 1.48×–3.49× |
+
+Makoto won 6,990 of 6,992 individual thread CPU pairs and 6,567 of 6,992 elapsed pairs. Elapsed measurements include scheduling delays on this shared host. The release build reproduced the natively checked executable byte for byte, with SHA-256 `aa1ac21d6aefc920517bb39c8489666a7c9772abdecb7debb424494e494e6e42`. The executable comparison covered 332,028 instruction bytes, 14 file-backed sections and 92 loader bindings. [Benchmark and reporting method](../../../formal/native/benchmark_result.py) · [Executable-equivalence checker](../../../formal/native/release/benchmark_equivalence.py)
+
+To reproduce both sweeps with one executable, run the following from the Makoto repo with the selected Norito revision in `libraries/norito`. The runner records the compiler and Rust library hashes in the first log.
+
+```sh
+work=target/norito-prevalidated
+mkdir -p "$work"
+python3 examples/norito/benchmark/typed.py --release --iroha ../iroha --target-slot norito-conformance \
+  --prevalidated-sweep short --processes 5 --samples 15 --mib 1 \
+  --save-binary "$work/prevalidated" --save-core "$work/benchmark.core.json" > "$work/short.log"
+python3 examples/norito/benchmark/typed.py --run-binary "$work/prevalidated" \
+  --prevalidated-sweep --processes 7 --samples 31 --mib 4 > "$work/standard.log"
+```
+
+For texts of 9–15 bytes, the compiler selects two overlapping eight-byte loads and folds the bytes with ARM64 polynomial multiplication. In an alternating comparison with the previous Makoto lowering, median CPU time for a 15-byte ASCII frame fell from 37.94 to 25.38 ns. For multilingual input of the same byte length it fell from 38.50 to 25.93 ns.
+
+#### Archived build of Norito `cf2f34d6`
+
+On the M4 Max, the signed Norito revision `cf2f34d6` produced the following results with the archived release compiler. Each speedup is the median Rust-to-Makoto thread CPU ratio across fresh processes for one size and text class. The range spans every class in the sweep.
+
+| Prevalidated UTF-8 bytes | Process/case medians favoring Makoto, CPU | Process/case medians favoring Makoto, elapsed | CPU speedup across cases |
+| --- | ---: | ---: | ---: |
+| 0–63 | 90/90 | 89/90 | 2.76×–4.48× |
+| 64–65,492 | 182/182 | 182/182 | 1.46×–3.49× |
+
+The single elapsed loss was the 15-byte multilingual case in the fourth short-string process, at 154.82 ns/frame for Makoto and 154.41 for Rust. Across both sweeps Makoto won 6,992 of 6,992 individual thread CPU pairs and 6,355 of 6,992 elapsed pairs. The timed executable SHA-256 was `5608736b3e351b362fde0dac316b3a5bd5a7648d5f92d7faebdada26df708e4d`. The strict timing gate requires every median to favor Makoto on both clocks. Use `--record-all` on the native verifier to retain and report ties and losses while checking the same machine-code properties.
+
+That archived executable and its reference proof have identical linked code, constants and import bindings. The Core preflight obligation also matches. The encoder therefore inherits the checked frame and termination properties on its stated Darwin ABI domain. [Executable-equivalence checker](../../../formal/native/release/benchmark_equivalence.py)
+
+#### Earlier release at `5d44e692`
+
+On the M4 Max, the release executable produced identical wire bytes and beat Rust in all 182 process/case medians on both thread CPU and elapsed time. Across 13 sizes from 64 through 65,492 bytes and both text classes, the median thread CPU speedup by case ranged from **1.48× to 3.54×**. Makoto won 5,642 of 5,642 individual thread CPU pairs and 5,628 of 5,642 elapsed pairs. Both implementations took prevalidated strings and reused their output buffers. Each of seven fresh processes ran 31 alternating 4 MiB pairs per case.
+
+The short-string sweep covers 0, 1, 2, 7, 8, 15, 16, 31, 32 and 63 UTF-8 bytes. It uses ASCII at every size and includes non-ASCII text at each size from two bytes. In five fresh processes with 15 alternating samples per case, Makoto had the lower median on both clocks in all 90 comparisons. The median CPU speedup across processes ranged from **2.95× to 4.72×** across the 18 cases. Makoto won 1,350 of 1,350 CPU pairs and 1,326 of 1,350 elapsed pairs. The empty string produced a 41-byte frame. Each empty-string sample encoded 1,048,576 frames, the same iteration count as the one-byte case.
+
+```sh
+python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance \
+  --archived-compiler "$compiler" --release --processes 5 --samples 15 --mib 1 \
+  --prevalidated-sweep short --save-binary "$work/prevalidated" --save-core "$work/benchmark.core.json" > "$work/short.log"
+python3 examples/norito/benchmark/typed.py --run-binary "$work/prevalidated" \
+  --prevalidated-sweep --processes 7 --samples 31 --mib 4 > "$work/standard.log"
+python3 formal/native/release/benchmark.py --image "$work/prevalidated" \
+  --core "$work/release-verified/$archive/build/library.core.json" \
+  --benchmark-core "$work/benchmark.core.json" --log "$work/standard.log" \
+  --short-log "$work/short.log" --out "$work/prevalidated-complete"
+```
+
+| Input bytes | Text | Makoto CPU ns/frame | Rust CPU ns/frame | Median paired-process speedup |
+| ---: | --- | ---: | ---: | ---: |
+| 0 | ASCII | 16.20 | 77.74 | 4.72× |
+| 2 | Multilingual | 21.33 | 89.49 | 4.13× |
+| 63 | ASCII | 27.19 | 91.05 | 3.48× |
+| 64 | ASCII | 22.00 | 77.50 | 3.54× |
+| 64 | Multilingual | 25.13 | 79.97 | 3.51× |
+| 4,096 | ASCII | 127.03 | 216.23 | 1.68× |
+| 4,096 | Multilingual | 129.31 | 215.41 | 1.70× |
+| 65,492 | ASCII | 2,181.64 | 3,702.47 | 1.70× |
+| 65,492 | Multilingual | 2,177.73 | 3,708.98 | 1.73× |
+
+Both sweeps timed the same executable, with SHA-256 `46ff1b1147a687fcfe029c5243ff594ce8a881e7491e31ace1b1873169a56b4d`. The runner linked the SIMD-enabled Rust release library `31dc87c1ef8c195ebbb97fa95ef8edf70072a5046f830766a0897d6c62d9d926` at Iroha revision `89227f74182d469837296ccf2ff4a7c2b44abbef`. The [native verification guide](../../../formal/native/README.md#release-mode-library) describes the proof of the frame written by this executable.
+
+### Checked-mode prefix and checksum boundaries
 
 For the saved executable, each process compared the wire bytes and timed 31 alternating pairs of 4 MiB per case. Makoto finished faster in 5,641 of the 5,642 individual pairs on each clock. The table gives median thread CPU nanoseconds per frame across seven processes, with the median of their seven Rust-to-Makoto speedup ratios. Elapsed time includes scheduling delays on the shared host.
 

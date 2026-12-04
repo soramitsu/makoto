@@ -292,6 +292,17 @@ project owner.
   checked against.
 - **D-64. A lock always lists every obligation.** `prove --item` updates entries of an
   existing lock and never creates a partial one.
+- **D-65. Proof acceptance is part of compilation.** The compiler requires an empty
+  assumption ledger and accepted evidence for every obligation of the complete linked
+  program before checking succeeds, code is emitted or the program runs. Ordinary
+  compilation can produce evidence automatically and leaves the package lock untouched.
+  Release adds reproducible artifacts, policy and independent verification.
+
+- **D-66. Inspect the compiler's dependency graph.** `plan` and `why` read the same
+  snapshots and dependency declarations that drive source linking. `why` counts paths
+  through shared libraries using the workspace's existing `num-bigint` crate. A small
+  graph of repeated diamonds can exceed a 64-bit count. Arbitrary precision gives the
+  exact answer while allowing the default output to show a bounded sample.
 
 ## Open questions for the project owner
 

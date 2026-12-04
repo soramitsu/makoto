@@ -498,7 +498,7 @@ fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Option
     let public_without_contract = env
         .fns
         .iter()
-        .filter(|f| f.decl.is_none() && f.imp.is_some_and(|(s, _)| s.item.vis.is_pub()))
+        .filter(|f| f.decl.is_none() && f.sig.done().is_some_and(|sig| sig.public && !sig.test))
         .map(|f| QName::new(env.module_name(f.module), f.name.clone()))
         .collect();
     let examples = program

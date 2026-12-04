@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 FORMAL = HERE.parent / "lean"
 
 
-def obligation(image, core):
+def obligation(image, core, *, release=False):
     addr, data = image.symbol("_makoto_encode_prepared")
     code = words(data)
     t = Terms()
@@ -68,29 +68,38 @@ def obligation(image, core):
         32: 0xA9007FFF,
         33: 0xF9000BFF,
     }
-    # Check the first action at each cut point, including the shared sealing stage.
-    require(
-        code[53:58] == [0xA93D07A0, 0xAA0003F4, 0xD100C3A0, 0xAA0103F5, 0xAA0803E1]
-        and code[92:94] == [0x52800028, 0x3900C3E8],
-        "different write or failure block",
-    )
+    # One fewer saved register pair shifts the release guard by one word.
+    # The optimized release prefix writer starts inline with CMP length,#128.
+    if release:
+        frame = {index-1: word for index, word in frame.items() if index > 7}
+        frame.update({0:0xd10203ff,1:0xa9064ff4,2:0xa9077bfd,3:0x9101c3fd,4:0xa93e07a0,6:0xa93d23a2})
+        accepted, rejected, seal, width_reg = 52, 110, 112, 10
+        require(code[accepted:accepted+2] == [0xf102027f,0x54000303], "changed inlined prefix entry")
+    else:
+        accepted, rejected, seal, width_reg = 53, 92, 94, 9
+        require(code[accepted:accepted+5] == [0xA93D07A0,0xAA0003F4,0xD100C3A0,0xAA0103F5,0xAA0803E1],
+                "changed prefix call setup")
+    require(code[rejected:seal] == [0x52800028,0x3900C3E8], "changed failure block")
+    shift = int(release)
     seen = set()
-    todo = [(0, {1: cap, 4: align, 31: num(0, 64)}, None, None, boolean(True), 0, None, None)]
+    max_steps = {accepted: 0, rejected: 0, seal: 0}
+    todo = [(0, {1: cap, 4: align, 31: num(0, 64)}, None, None, boolean(True), 0, None, None, 0)]
     while todo:
-        pc, r, c, z, guard, loops, width, failed = todo.pop()
-        if pc in (53, 92, 94):
+        pc, r, c, z, guard, loops, width, failed, steps = todo.pop()
+        if pc in (accepted, rejected, seal):
+            max_steps[pc] = max(max_steps[pc], steps)
             valid = t.either(valid, guard)
-            if pc == 53:
+            if pc == accepted:
                 admitted = t.either(admitted, guard)
                 eq = t.both(t.op(r[8], "==", source_start), t.op(width, "==", source_width))
                 bad = t.either(bad, t.both(guard, t.no(eq)))
-            elif pc == 94:
+            elif pc == seal:
                 # [sp,#0x30] holds the CSET result. The direct edge skips
                 # the later writer.failed = 1 block and must already be failed.
                 bad = t.either(bad, t.both(guard, t.op(failed, "!=", num(1, 64))))
             continue
-        require(0 <= pc < 53, "unknown guard exit")
-        if pc == 41:
+        require(0 <= pc < accepted, "unknown guard exit")
+        if pc == 41-shift:
             loops += 1
             if loops > 10:
                 bad = t.either(bad, guard)
@@ -111,9 +120,9 @@ def obligation(image, core):
         branch = None
         if pc in frame:
             require(w == frame[pc], "unexpected private stack access")
-            if pc == 28:
+            if pc == 28-shift:
                 failed = r[9]
-        elif pc == 36:
+        elif pc == 36-shift:
             require(
                 w == 0xF8696873 and r[rm].literal == 65536 and rn == 3 and 3 not in r,
                 "length must come from the prepared Text",
@@ -146,14 +155,14 @@ def obligation(image, core):
             branch = t.op(r[rd], "!=" if w >> 24 & 1 else "==", num(0, 64))
         else:
             raise ValueError(f"unknown encoder guard instruction {w:#x} at {pc}")
-        if pc == 45:
-            width = r[9]
+        if pc == 45-shift:
+            width = r[width_reg]
         if branch is not None:
             dest = pc + signed(w >> 5 & 0x7FFFF, 19)
-            todo.append((dest, dict(r), c, z, t.both(guard, branch), loops, width, failed))
+            todo.append((dest, dict(r), c, z, t.both(guard, branch), loops, width, failed, steps+1))
             guard = t.both(guard, t.no(branch))
-        todo.append((pc + 1, r, c, z, guard, loops, width, failed))
-    require(seen == set(range(53)), "uncovered encoder guard instruction")
+        todo.append((pc + 1, r, c, z, guard, loops, width, failed, steps+1))
+    require(seen == set(range(accepted)), "uncovered encoder guard instruction")
     total = t.op(t.op(t.resize(source_start, 66), "+", t.resize(source_width, 66)), "+", t.resize(n, 66))
     want = t.both(
         t.both(t.op(source_start, "!=", num(0, 64)), t.op(n, "<=", num(65535, 64))),
@@ -184,13 +193,16 @@ def obligation(image, core):
         claim,
         "bv_decide (config := {binaryProofs := false, trimProofs := false, timeout := 180})",
     )
-    return proof, {"symbol": "_makoto_encode_prepared", "entry": addr, "checked_words": len(seen)}
+    return proof, {"symbol": "_makoto_encode_prepared", "entry": addr, "checked_words": len(seen),
+                   "max_steps_to_partition": {"success": max_steps[accepted],
+                                              "short-or-oversize": max_steps[rejected],
+                                              "bad-alignment": max_steps[seal]}}
 
 
-def run(imagefile, corefile, out):
+def run(imagefile, corefile, out, *, release=False):
     out.mkdir(parents=True, exist_ok=True)
     image = Image(imagefile)
-    proof, info = obligation(image, json.loads(corefile.read_bytes()))
+    proof, info = obligation(image, json.loads(corefile.read_bytes()), release=release)
     audit = (HERE / "core_axioms.lean.inc").read_text()
     path = out / "Prepared.lean"
     path.write_text(
@@ -230,7 +242,8 @@ def run(imagefile, corefile, out):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--release", action="store_true")
     for key in ("image", "core", "output"):
         p.add_argument("--" + key, required=True, type=Path)
     args = p.parse_args()
-    print(json.dumps(run(args.image, args.core, args.output.resolve())))
+    print(json.dumps(run(args.image, args.core, args.output.resolve(), release=args.release)))

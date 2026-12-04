@@ -70,7 +70,7 @@ def conjoin(terms,items):
 
 def mutation_checks(image,ids,imports):
     """Catch reads from unready values, missing readiness and wrong cache slots."""
-    symbol="_mk_reuse_fn80"
+    symbol=ids["cache"]
     addr,original=image.symbol(symbol)
     words=struct.unpack(f"<{len(original)//4}I",original)
     changes=[(0x39400068,1<<10,Sample(),(0,0)),(0x39000680,1<<10,Sample(),(0,0)),
@@ -101,7 +101,7 @@ def run(image,core,out):
         shapes.add(baseline)
         for bits in range(4):
             case=Cached(image,ids,imports,terms,s,(bits&1,bits>>1))
-            case.result("_mk_reuse_fn80");case.check_updates(s)
+            case.result(ids["cache"]);case.check_updates(s)
             seen.update(case.seen)
             require([v.term for v in base.domain]==[v.term for v in case.domain],"helper domain mismatch")
             # Conjunction is commutative and idempotent. Matched predicates
@@ -127,7 +127,7 @@ def run(image,core,out):
     terms.lines=kept[::-1]
     theorem=terms.theorem("cacheEquivalent",claim,"bv_decide (config := {binaryProofs := false, trimProofs := false})")
     verify(out,"LiteralCache","cacheEquivalent",theorem)
-    return {"symbol":"_mk_reuse_fn80","reachable_words":len(seen),"cache_states":4,"public_shape_classes":9,
+    return {"symbol":ids["cache"],"reachable_words":len(seen),"cache_states":4,"public_shape_classes":9,
             "mutation_checks":mutation_checks(image,ids,imports),
             "domain":"two disjoint two-byte caches; ready and active cached value canonical Booleans",
             "postcondition":"effective UTF-8 uses a ready value or validates and stores value then ready; "

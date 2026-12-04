@@ -2,21 +2,26 @@
 
 ## 1. Purpose
 
-Makoto is a systems programming language with native performance and manual control over
-memory, in which **a release artifact cannot be produced unless every mandatory proof
-obligation of the program has been accepted by an independent proof kernel**.
+Makoto is an **AI-first systems programming language** with native performance and manual
+control over memory. Makoto is designed for AI agents to write programs, invariants and
+proofs, including annotations that would be labor-intensive to maintain by hand. Humans
+review the explicit specification that defines the program's obligations.
 
-Rust made memory safety a requirement of compilation. Makoto makes *proven conformance to an
-explicit specification* a requirement of release, and is designed for a world in which most
-code and most proofs are written by AI systems that are not trusted.
+Rust makes memory safety a requirement of compilation. Makoto's compiler requires both
+memory safety and conformance to an explicit specification. Compilation succeeds only
+after static checks and independent acceptance of every mandatory proof obligation.
 
-The design rests on one asymmetry:
+> **Finding a proof can be expensive and is untrusted. Checking a proof is deterministic
+> and performed by a trusted kernel.**
 
-> **Finding a proof may be probabilistic, expensive and untrusted. Checking a proof is
-> deterministic, cheap and performed by a small trusted kernel.**
+Verified arithmetic and ownership also support automatic parallelization. The native
+compiler identifies loops whose iterations read and write independent elements and
+preserve their results under reordering. It can run eligible maps across macOS cores
+when the input is large enough. Chapter 05 §7 describes the alias checks and scheduling
+conditions.
 
-Everything creative — code generation, invariant discovery, proof search, repair — sits on the
-untrusted side. Only checking sits on the trusted side.
+AI-authored source, discovered invariants, proof search and repairs are untrusted inputs.
+The trusted compiler components are listed in §4.
 
 ## 2. Goals and non-goals
 
@@ -40,74 +45,68 @@ Non-goals:
   annotation or a better proof, never a silent waiver.
 - Compatibility with Rust source or the Rust ABI.
 
-## 3. The release guarantee
+## 3. The compiler guarantee
 
-The outline's slogan "if it compiles, it has been mathematically proven to satisfy its
-specification" is shorthand, and as literally stated it is false: checking (`kamotsu check`)
-succeeds before any proof, and a proof is only ever relative to trusted components. The claim
-Makoto makes has two layers and nothing stronger.
+Checking, building and executing a Makoto program through the compiler require the same
+source-level proof acceptance. It applies to the complete linked program. A release adds
+an Ofuda for independent replay and artifact reproduction.
 
-> **Guarantee G-Core (source level).** Let *O* be a release Ofuda accepted by an independent
-> verification. For every **package-defined function** `f` of the certified Makoto Core
-> program, every well-formed entry frame, every admissible instantiation of `f`'s ghost
-> parameters and every input satisfying `f`'s precondition, execution of `f` under the Core
-> semantics:
+> **Guarantee G-Core (source level).** For every **package-defined function** `f` of a
+> Makoto Core program accepted by the compiler or an independent verifier, for
+> every well-formed entry frame satisfying `f`'s precondition, every admissible instantiation
+> of `f`'s ghost parameters and every stream of byte or EOF responses, execution of `f`
+> under the Core semantics:
 >
-> 1. terminates normally, by executing a `Return`. A console intrinsic invoked during such
->    an execution takes the primitive transition specified in ch. 01 §6.4 on the validated
->    call operands — the literal bytes of `print_str` included — and returns unit; the
->    frame, output and termination guarantees below include every such transition;
+> 1. terminates normally, by executing a `Return`. A console intrinsic takes the primitive
+>    transition specified in ch. 01 §6.4. Output calls return unit. An input call
+>    consumes one response and returns `Some(byte)` or `None`;
 > 2. incurs no executable fault (no out-of-bounds access, checked-arithmetic or
 >    checked-conversion failure, division by zero, invalid shift, reachable `unreachable`);
 > 3. makes every assertion and every invariant true at its designated observation point;
 > 4. changes caller-owned storage only within the referents of the call's `&mut` arguments,
->    and extends the output trace only through effects in `f`'s declared effect set, which
->    lies within the certified capability set — the `io` effect of a console intrinsic is
->    charged to the function that invokes it, never to the intrinsic's own record;
+>    and consumes input responses or extends the output trace only through effects in `f`'s
+>    declared effect set, which lies within the program's granted capability set. The `io`
+>    effect of a console intrinsic is charged to the invoking function;
 > 5. returns a value and leaves final `&mut` referents that are well-formed at their types
 >    and satisfy `f`'s postcondition.
 >
-> In particular this holds of the certified entry point `main`, which has no precondition
-> and no parameters, so every execution of the program terminates without fault and its
+> In particular this holds of the accepted entry point `main`, which has no precondition
+> and no parameters, so every Core execution terminates without fault and its
 > output trace is produced only by declared effects.
 >
-> This holds **assuming** (L) the proof kernel and logic named in *O* are sound; (S) the
-> source-semantics components named in *O* are correct: the front end and its lowering to
-> Core, the logic prelude, the elaboration of generated definitions and goals into the logic,
-> and Ukehi's obligation rules, including the call-summary and induction rules of ch. 04 §2
-> under which the proved goals jointly imply the statement above; and (A) the assumption
-> ledger of *O* is empty, as every release requires.
+> This holds under the assumptions (L) that the selected proof kernel and logic are sound
+> and (S) that the source-semantics components are correct. These components include the
+> front end and its lowering to Core, the logic prelude, the translation of regenerated
+> definitions and goals, and Ukehi's obligation rules, including the call-summary and
+> induction rules of ch. 04 §2. The compiler and the verifier both enforce (A), an empty
+> source assumption ledger.
 >
-> **Guarantee G-Native (artifact level).** The same conclusions hold of the executable whose
-> digest is recorded in *O*, under the additional assumptions (N) that the recorded code
+> **Guarantee G-Native (artifact level).** The same conclusions hold of the generated
+> executable under the additional assumptions (N) that its code
 > generator, C compiler, linker, runtime, loader, operating system and processor preserve the
-> observable behaviour of the Core program, and (E) the environment assumptions named in *O*.
+> observable behaviour of the Core program, and (E) the stated environment assumptions.
+> An independently verified Ofuda binds this claim to a reproduced artifact by digest.
 
 The **observable behaviour** of a binary is the bytes of its output stream and its outcome:
 an exit status, or a fault at a site. A well-formed entry frame is one in which every
 parameter value is well-formed at its type and every exclusive referent is disjoint from
 every other argument (ch. 01 §4.3).
 
-0.1 certifies binaries and source libraries over their complete local dependency closure.
-A source library publishes canonical Core and carries G-Core for its functions under
-their preconditions. Every consuming binary discharges the caller obligations again as
-part of its linked program. Exporting a native library ABI to external callers is future work.
+0.1 checks binaries and source libraries over their complete local dependency closure.
+An accepted source library carries G-Core for its functions under their preconditions.
+Its release publishes canonical Core and evidence. Every consuming binary discharges the
+caller obligations again as part of its linked program. Exporting a native library ABI to
+external callers is future work.
 
-**What verification literally establishes**, with no assumptions beyond the verifier's own
-host: the kernel accepted proof terms at exactly the regenerated goal propositions, the goal
-list is exactly the list the verifier regenerated from the sources (none missing, none
-extra), the assumption ledger is empty, and a rebuild reproduced the recorded artifact bytes.
-Everything else in G follows from that only through (L), (S), (A), (N), (E).
+The compiler establishes that the kernel accepted evidence for the entire regenerated goal
+list and that the source assumption ledger is empty. Independent release verification also
+reproduces the recorded artifact bytes. Specification adequacy is the responsibility of the
+specification author. Claims about side channels, constant-time behaviour, performance or
+stack sufficiency require additional models and proofs.
 
-**What G does not claim**: that the specification is adequate; that trusted components are
-bug-free; that hardware is fault-free; liveness of non-terminating programs; absence of side
-channels, constant-time behaviour, performance bounds or stack sufficiency. Each of those
-needs its own model and its own theorem.
-
-A sentence of the form "Makoto proves the program correct" MUST NOT appear in Makoto
-documentation or tool output without the qualifier *against its specification, relative to the
-trusted base and assumptions in its Ofuda*. Tool output MUST NOT describe trusted steps as
-verified: a bootstrap build reports native code as "generated", never "validated".
+Makoto documentation and tool output MUST qualify correctness claims as *against the
+program's specification, relative to the trusted base and assumptions*. A bootstrap build
+reports native code as "generated" and identifies its trusted back end.
 
 ## 4. Trusted computing base and assurance stages
 
@@ -151,13 +150,13 @@ lemma its item transitively calls, contains an `assume` or calls an `axiom`.
 
 | Kind | Source construct | 0.1 |
 | --- | --- | --- |
-| `axiom` | `axiom` item: a proposition accepted without proof | accepted by `prove`; refused by release |
-| `assume` | `assume` statement: a local fact accepted without proof | accepted by `prove`; refused by release |
+| `axiom` | `axiom` item: a proposition accepted without proof | available for proof diagnostics; refused by the compiler and verifier |
+| `assume` | `assume` statement: a local fact accepted without proof | available for proof diagnostics; refused by the compiler and verifier |
 | `trusted` | `trusted fn`: body not checked against its contract | future |
 | `extern` | `extern fn`: a foreign symbol assumed to satisfy its contract and effects | future |
 | `native` | proof steps accepted by running compiled code instead of kernel reduction | never accepted in 0.1 |
 
-**A release requires the ledger to be empty**, independent of reachability and of whether any
+**Compiler and verifier acceptance require an empty ledger**, independent of reachability and of whether any
 proof uses an entry. An assumption never becomes an axiom of the logic: it enters a goal only
 as an explicit hypothesis of that goal (ch. 04 §2.12), so the kernel's own axiom set is the
 same for every package.
@@ -173,6 +172,8 @@ Recorded by identifier in the Ofuda; a toolchain MUST list every one it relies o
 | `E-STACK` | The stack is sufficient for the execution; exhaustion, if it happens, is fail-stop |
 | `E-IO` | Writes to the output stream succeed, complete and preserve order |
 | `E-CC` | (S0–S2) The C compiler, linker and C runtime preserve the semantics of the emitted C |
+| `E-INPUT` | In programs that call `read_byte`, each requested external read completes and supplies a byte or reports clean EOF |
+| `E-WORKSPACE` | In packages using `scratch_bytes`, the allocator supplies fresh storage for simultaneously live workspaces |
 
 ### 4.3 The producer sandbox
 
@@ -212,14 +213,14 @@ its own admission boundary.
 | --- | --- | --- |
 | **Makoto** 誠 | The language | — |
 | **Kotowari** 理 | This specification; also the verification policy and its file `Kotowari.toml` | normative; policy check trusted |
-| **Makotoc** | Compiler: front end, lowering to Core, back end | trusted |
+| **Makotoc** | Compiler: front end, lowering to Core, mandatory proof replay, back end | trusted |
 | **Shimenawa** 注連縄 | Ownership, loan, effect and capability checking; also the process sandbox for untrusted tools | trusted |
 | **Ukehi** 誓約 | Generates proof obligations from Core and encodes them in the logic; drives proof production | generator trusted, production untrusted |
 | **Saniwa** 審神者 | Proof kernel and replay driver | trusted |
 | **Omoikane** 思兼 | AI proof and invariant synthesis | untrusted |
 | **Naobi** 直毘 | AI repair of code and annotations | untrusted |
 | **Ofuda** 御札 | Verification certificate | trusted format |
-| **Kamotsu** 貨物 | Build tool and package manager; the developer's single entry point; hosts the release gate | orchestration |
+| **Kamotsu** 貨物 | Build tool and package manager; shares compiler acceptance and adds release packaging and independent verification | orchestration |
 | **Harae** 祓 | Linter, including specification-quality lints | untrusted |
 | **Misogi** 禊 | Formatter | untrusted |
 | **Komainu** 狛犬 | Dependency, capability and assumption auditor | trusted for confinement |

@@ -10,7 +10,7 @@ use serde_json::json;
 pub fn run(ctx: &Ctx, id: &str) -> i32 {
     let r = ctx.reporter;
     let Some(pkg) = ctx.load() else { return FAILURE };
-    let g = match crate::prove::generate(&pkg) {
+    let mut g = match crate::prove::generate_goals(&pkg) {
         Ok(g) => g,
         Err(d) => {
             ctx.diags(&d, &pkg.map);
@@ -22,8 +22,7 @@ pub fn run(ctx: &Ctx, id: &str) -> i32 {
         return FAILURE;
     };
     let goal = g.bundle.goal(id).map(|x| x.digest);
-    let plans = crate::prove::plan(&pkg, &g);
-    let plan = plans.iter().find(|p| p.id == id);
+    let profile = crate::proof_profile::Profile::for_package(&pkg, None);
     let lock = pkg.snapshot.lock().and_then(|b| ofuda::Lock::parse(&String::from_utf8_lossy(b), FileId(u32::MAX)).ok());
     let recorded = lock.as_ref().and_then(|l| l.get(id).cloned());
     let status = match (&recorded, goal) {
@@ -34,12 +33,20 @@ pub fn run(ctx: &Ctx, id: &str) -> i32 {
         (Some(_), _) => "the lock entry was written for a different goal: stale; run `kamotsu prove`".to_string(),
         (None, _) => "not in the lock; run `kamotsu prove`".to_string(),
     };
-    let provenance = match plan {
-        Some(p) => match &p.file {
-            Some(f) => format!("script in {f}{}", if p.stale.is_some() { " (stale)" } else { "" }),
-            None => format!("no committed script; attempted with `{}` (portfolio {})", p.script, crate::identity::PORTFOLIO),
+    let scripts = match profile {
+        crate::proof_profile::Profile::Linear => Ok(()),
+        crate::proof_profile::Profile::Lean => crate::prove::load_scripts(&pkg, &mut g, true),
+    };
+    let provenance = match scripts {
+        Err(errors) => format!("Lean proof script index unavailable: {}", errors.iter().map(|d| d.message.as_str()).collect::<Vec<_>>().join(", ")),
+        Ok(()) => match profile.plans(&pkg, &g).into_iter().find(|p| p.id == id) {
+            Some(p) => match p.file {
+                Some(f) => format!("script in {f}{}", if p.stale.is_some() { " (stale)" } else { "" }),
+                None if profile == crate::proof_profile::Profile::Linear => format!("native proof search ({})", p.proof),
+                None => format!("no committed script; attempted with `{}` (portfolio {})", p.script, crate::identity::PORTFOLIO),
+            },
+            None => String::new(),
         },
-        None => String::new(),
     };
     r.text(format!("{text}  status: {status}\n  provenance: {provenance}\n"));
     r.record("explain", json!({ "id": id, "goal": goal.map(|d| d.to_string()), "status": status, "provenance": provenance }));

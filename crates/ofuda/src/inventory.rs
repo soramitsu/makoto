@@ -119,6 +119,12 @@ impl Snapshot {
         self.lock.as_deref()
     }
 
+    /// Select the consuming root's mutable proof lock, retaining the same source bytes.
+    pub fn with_lock(mut self, lock: Vec<u8>) -> Self {
+        self.lock = Some(lock);
+        self
+    }
+
     /// A snapshot from in-memory files (for tests and for drivers that already hold the
     /// bytes), under the same rules as [`scan`]: every path must be a candidate source path,
     /// normalized, ASCII, and free of case collisions.

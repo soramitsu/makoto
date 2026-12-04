@@ -3,6 +3,10 @@
 Normative. This appendix fixes what chapter 04 §4–§5 leaves to an appendix: the evidence
 wire format, the replay algorithm, its limits, and the syntax of proof-script files. It
 defines replay profile **`saniwa/0.1`** over the pinned Lean 4.30.0 kernel.
+The Ofuda identifies the profile used for all its obligations. New packages select
+`makoto-linear/3`, which checks arithmetic witnesses against regenerated Ukehi
+goals. Its evidence format, trusted normalization and recursive definition
+admission are specified separately. [Appendix A3](A3-native-linear.md)
 
 ## 1. Roles
 

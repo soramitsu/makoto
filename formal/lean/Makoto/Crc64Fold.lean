@@ -481,4 +481,38 @@ theorem partial_tail_bound (n groups : Nat) (hn : 16 ≤ n) :
   dsimp only
   split <;> omega
 
+private theorem appendLittle (a b : List (BitVec 8)) :
+    little (a ++ b) = little a ^^^ (little b <<< (8 * a.length)) := by
+  induction a with
+  | nil => simp [little]
+  | cons x xs ih =>
+    simp only [List.cons_append,little,List.length_cons,ih,BitVec.shiftLeft_xor_distrib]
+    rw [show 8*(xs.length+1) = 8*xs.length+8 by omega,BitVec.shiftLeft_add]
+    ac_rfl
+
+private theorem dropLowWord (a b : List (BitVec 8)) (bound : a.length+b.length=8) :
+    little (a++b) >>> (8*a.length) = little b := by
+  rw [appendLittle, BitVec.ushiftRight_xor_distrib]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i inside
+  rw [BitVec.getLsbD_xor, BitVec.getLsbD_ushiftRight, little_high a _ (by omega),
+      BitVec.getLsbD_ushiftRight, BitVec.getLsbD_shiftLeft]
+  by_cases fit : 8*a.length+i < 64
+  · simp [fit]
+  · simp [fit, little_high b i (by omega)]
+
+/-- The final eight bytes may overlap the first unaligned word. Their seed
+    bits occupy precisely the shared byte positions. The padded hardware lane
+    has the same CRC as the original byte stream, for every incoming state. -/
+theorem overlap_finish (a b tail : List (BitVec 8)) (s : Word)
+    (first : a.length + b.length = 8) (last : tail.length = a.length) (short : tail.length < 8) :
+    finish ((little (a ++ b) ^^^ s) <<< (64-8*tail.length))
+           (little (b ++ tail) ^^^ (s >>> (8*tail.length))) =
+      ((a ++ b) ++ tail).foldl byteUpdate s := by
+  rw [finish_correct, ← partial_lane (a++b) tail [] s (by simpa using first) short]
+  congr 1
+  simp only [List.append_nil,BitVec.ushiftRight_xor_distrib,last,dropLowWord a b first,
+    appendLittle b tail, show 8*b.length = 64-8*a.length by omega]
+  ac_rfl
+
 end Makoto.Crc64Fold

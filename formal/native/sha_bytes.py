@@ -283,8 +283,9 @@ class Machine:
                 self.compare(r[n], w >> 10 & 4095)
             elif w & 0x7FE0FC1F == 0x6B00001F:
                 self.compare(r[n], r[m])
-            elif w & 0xFFE0FC00 == 0x8B000000:
-                r[d] = plus(r[n], r[m])
+            elif w & 0xFFE00000 == 0x8B000000:
+                amount = w >> 10 & 63
+                r[d] = plus(r[n], (scalar(r[m]) << amount) % 2**64)
             elif w & 0xFFC00000 == 0xF1000000:
                 a = scalar(r[n])
                 b = w >> 10 & 4095

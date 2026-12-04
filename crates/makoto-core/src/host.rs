@@ -92,6 +92,11 @@ host_calls! {
 }
 
 impl HostOp {
+    /// The byte wipe has a total, compiler-owned implementation on every target.
+    pub fn needs_external_runtime(self) -> bool {
+        self != Self::Wipe
+    }
+
     pub fn is_crypto(self) -> bool {
         matches!(
             self,

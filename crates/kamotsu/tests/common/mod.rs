@@ -20,9 +20,8 @@ pub fn transfer() -> PathBuf {
     repo().join("examples/transfer")
 }
 
-/// Why the end-to-end environment is unavailable, if it is: the pinned Lean 4.30.0 (kernel)
-/// or the Xcode tools of the 0.1 recipe (`cc`).
-pub fn missing_tools() -> Option<String> {
+/// Why the pinned Lean installation is unavailable, if applicable.
+pub fn missing_lean() -> Option<String> {
     let elan = std::env::var_os("ELAN_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")));
@@ -30,6 +29,16 @@ pub fn missing_tools() -> Option<String> {
     if !lean.as_ref().is_some_and(|l| l.is_file()) {
         return Some("the pinned Lean 4.30.0 (`lean`) is not installed".into());
     }
+    None
+}
+
+/// Why the end-to-end environment is unavailable, if it is: the pinned Lean 4.30.0 (kernel)
+/// or the Xcode tools of the 0.1 recipe (`cc`).
+pub fn missing_tools() -> Option<String> {
+    missing_lean().or_else(missing_native_tools)
+}
+
+pub fn missing_native_tools() -> Option<String> {
     let cc = Path::new("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang");
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || !cc.is_file() {
         return Some("the native tools of recipe cc-macos-arm64/1 (`cc`: Xcode clang on arm64 macOS) are not available".into());
@@ -103,6 +112,23 @@ pub fn copy_dir(src: &Path, dest: &Path) {
     }
 }
 
+/// Exercise the checked backend component on a scratch package independently of the CLI.
+pub fn build_checked_component(pkg: &Path, host: bool) -> PathBuf {
+    let package = kamotsu::load(pkg).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+    let recipe = kamotsu::native::recipe().unwrap_or_else(|d| panic!("{d:?}"));
+    let work = pkg.join("target/component");
+    std::fs::create_dir_all(&work).unwrap();
+    let program = package.program();
+    let artifact = if host {
+        makoto_cgen::build_checked_host(program, &[], &recipe, &work)
+    } else {
+        let c = makoto_cgen::emit_c(program, makoto_cgen::Mode::Checked)
+            .unwrap_or_else(|d| panic!("{d:?}"));
+        makoto_cgen::build(&c, &recipe, &work)
+    };
+    artifact.unwrap_or_else(|d| panic!("{d:?}")).path
+}
+
 /// A shared advisory evidence cache for the tests (production may be skipped; replay never).
 pub fn shared_cache() -> PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join("kamotsu-evidence-cache")
@@ -162,6 +188,20 @@ impl Run {
 /// Run `kamotsu --message-format json --package <pkg> <args>` (from the package directory).
 pub fn kamotsu(pkg: &Path, args: &[&str]) -> Run {
     kamotsu_env(pkg, args, &[])
+}
+
+/// Use the embedded checker even when a scratch package has a legacy Lean lock.
+pub fn kamotsu_without_lean(pkg: &Path, args: &[&str]) -> Run {
+    let missing = pkg.join("absent-elan");
+    assert!(!missing.exists());
+    kamotsu_env(
+        pkg,
+        args,
+        &[
+            ("ELAN_HOME", missing.to_str().unwrap()),
+            ("KAMOTSU_EVIDENCE_CACHE", "off"),
+        ],
+    )
 }
 
 pub fn kamotsu_env(pkg: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {

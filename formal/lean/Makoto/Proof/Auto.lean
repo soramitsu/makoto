@@ -632,15 +632,41 @@ private def shortTrial (tactic : TacticM Unit) : TacticM Bool := do
 -- Makoto generates first-order values. Leave higher-order proof-library
 -- lemmas to the explicit instantiation strategy.
 private def direct : TacticM Bool := withMainContext do
+  let mut repeats := #[]
   for localDecl in ← getLCtx do
     if localDecl.type.isForall && !(← isProp localDecl.type) then return false
+    if let some (_, lhs, rhs) := localDecl.type.eq? then
+      if rhs.isAppOfArity ``List.replicate 3 then repeats := repeats.push lhs
+  -- A repeated value has one symbolic read rule at every in-bounds index.
+  -- The generated program binds the repeated array to a local before the read.
+  let repeatRead := (← getMainTarget).find? fun e =>
+    e.isAppOfArity ``Makoto.Seq.get 4 &&
+      (e.appFn!.appArg!.isAppOfArity ``List.replicate 3 || repeats.contains e.appFn!.appArg!)
+  if repeatRead.isSome then
+    if ← shortTrial (evalTactic (← `(tactic|
+        (subst_vars; simp (disch := omega) only
+          [Makoto.Seq.len_replicate, Makoto.Seq.get_replicate] at * <;> omega)))) then return true
   shortTrial (evalTactic (← `(tactic| first | assumption | rfl | omega | grind)))
 
+-- The same interval syntax describes short arrays and entire machine words.
+-- Only enumerate a source interval automatically when its size is known to fit.
+private def smallInterval (target : Expr) : MetaM Bool := do
+  let .forallE _ (.const ``Int _) (.forallE _ guard body _) _ := target | return false
+  let (lower, upper) ←
+    if guard.isAppOfArity ``And 2 then pure (guard.appFn!.appArg!, guard.appArg!)
+    else if let .forallE _ upper _ _ := body then pure (guard, upper)
+    else return false
+  unless lower.isAppOfArity ``LE.le 4 && upper.isAppOfArity ``LT.lt 4 do return false
+  let some lo ← getIntValue? lower.appFn!.appArg! | return false
+  let limit := upper.appArg!
+  let hi? ← if limit.isAppOfArity ``Makoto.Seq.len 2 then
+    pure ((literalLength? (enumCellLimit + 1) limit.appArg!).map Int.ofNat)
+  else getIntValue? limit
+  return hi?.any fun hi => (hi - lo).toNat ≤ enumCellLimit
+
 private def portfolio : TacticM Unit := do
-  -- Keep the index bound until the finite decision procedure has had a
-  -- chance to use it. Skip paths that start with unrelated value binders.
-  if let .forallE _ (.const ``Int _) (.forallE _ guard _ _) _ ← getMainTarget then
-    if guard.hasLooseBVars && (← shortTrial (evalTactic (← `(tactic| ukehi_finite)))) then return
+  if ← smallInterval (← getMainTarget) then
+    if ← shortTrial (evalTactic (← `(tactic| ukehi_finite))) then return
   introBinders
   if ← direct then return
   let before ← saveState

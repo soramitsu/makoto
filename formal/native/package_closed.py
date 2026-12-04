@@ -6,6 +6,7 @@ import subprocess
 from core_arm import signed
 from core_closed import ClosedCalls, FORMAL, run as closed_run
 from core_expr import Term, Unsupported, boolean, num
+from literal_io import formatter_cache
 from macho import require
 from core_stack import StackPointer, stack_read, stack_write
 
@@ -22,7 +23,8 @@ class PackageCalls(ClosedCalls):
 
     def __init__(self, core, img, terms, available):
         super().__init__(core, img, terms, available)
-        self.cache_entry = img.address("_mk_reuse_fn80") if self.helper_total else None
+        self.cache_symbol = formatter_cache(core) if self.helper_total else None
+        self.cache_entry = img.address(self.cache_symbol) if self.cache_symbol else None
         self.canonical_bytes = set()
 
     def step(self, word, regs, get, put):
@@ -31,6 +33,14 @@ class PackageCalls(ClosedCalls):
         base = StackPointer(0) if rn == 31 else regs.get(rn)
         key = f"v{rd}"
         if -3 in regs and isinstance(base, StackPointer):
+            if word & 0xffc00000 == 0x3dc00000 and rd < 8:  # LDR Qt,[Xn,#imm*16]
+                regs[key] = stack_read(self.t,regs,base.offset + imm*16,128)
+                return True
+            if word & 0xffe00c00 == 0x38c00000:  # LDURSB Wt,[Xn,#simm9]
+                off = signed((word >> 12) & 511,9)
+                byte = stack_read(self.t,regs,base.offset+off,8)
+                put(rd,self.t.extend(byte,32,signed=True))
+                return True
             scaled = word & 0xFFC00000 == 0xBD000000
             unscaled = word & 0xFFE00C00 == 0xBC000000
             if scaled or unscaled:
@@ -173,7 +183,6 @@ class PackageCalls(ClosedCalls):
 
 
 def add(image, core, work, results):
-    import closed_text
     available = {row["name"] for group in results.values() for row in group}
     cache = [row for group in results.values() for row in group
              if row["name"]=="literal::format" and row.get("cache_helper_total") is True]
@@ -181,7 +190,12 @@ def add(image, core, work, results):
     class WithCache(PackageCalls):
         helper_total = True
     rows = closed_run(image, core, work/"package-closed", available, names=NAMES, call_model=WithCache)
-    row, theorem = closed_text.run(image, core, available, PackageCalls)
+    results["package-closed"] = [*rows, text_fixture(image, core, work, available)]
+
+
+def text_fixture(image, core, work, available, *, release=False):
+    import closed_text
+    row, theorem = closed_text.run(image, core, available, PackageCalls, release=release)
     folder = (work/"closed-text-fixture").resolve()
     folder.mkdir(parents=True,exist_ok=True)
     src = folder/"ClosedTextFixture.lean"
@@ -196,4 +210,4 @@ def add(image, core, work, results):
     subprocess.run(["lake","env","lean","-DwarningAsError=true","-R",str(folder),"-o",
                     str(src.with_suffix(".olean")),str(src)], cwd=FORMAL,env=env,check=True)
     subprocess.run(["lake","env","leanchecker","ClosedTextFixture"],cwd=FORMAL,env=env,check=True)
-    results["package-closed"] = [*rows, row]
+    return row

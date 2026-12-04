@@ -1,7 +1,6 @@
 """Verify length-prefixed slices, string validation and tagged writer call sites."""
-import hashlib
+from core_binding import binding_digest
 from itertools import product
-import json
 from pathlib import Path
 import os
 import subprocess
@@ -174,25 +173,41 @@ class Caller(State):
         return int(bool(ok))+2*int("span" in events)+4*int("utf" in events)+8*int(any(isinstance(e,tuple) for e in events))
 
 
-def run(img,core,out):
+def bind(core):
     payload=("put_prefix","copy_bytes","put_span","write_field","write_bytes","write_string","read_string",
              "get_span","put_tagged","write_result","write_option")
     fns=[f for f in core["fns"] if f["name"]["module"]=="payload" and f["name"]["name"] in payload]
     types=[t for t in core["types"] if any(t.get(k,{}).get("name",{}).get("name") in
                                             ("Span","Layout","Option") for k in ("Struct","Enum"))]
-    raw=json.dumps([fns,types],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="f38b415533d5c926a0249f3ca171c6a977675e0bdcb5ec10632fab69bc7c3775",
+    require(binding_digest(core, [fns, types]) == "0fb702c12346b99da4880b4f1e9121946b520bbae49b2629b0001fbbc103c3b5",
             "Core span or tagged operations changed")
     enc=[f for f in core["fns"] if f["name"]["module"]=="encoder" and f["name"]["name"] in ("write_result","write_option","write_field","write_bytes","write_string")]
-    require(hashlib.sha256(json.dumps(enc,sort_keys=True,separators=(",",":")).encode()).hexdigest()==
-            "a7661a420ba91af5b1bb74f892b233c6ba8935fba73628688061cb4049f84069","Core encoder span writes changed")
-    ids={(f["name"]["module"],f["name"]["name"]):i for i,f in enumerate(core["fns"])}
+    require(binding_digest(core, enc) == "5b446ba204520c675531a6b98cfa98d5ca749be1c9504dda328dcffb90e7d944",
+            "Core encoder span writes changed")
+    return {(f["name"]["module"],f["name"]["name"]):i for i,f in enumerate(core["fns"])}
+
+
+def run(img,core,out):
+    ids=bind(core)
     entries=img.core_entries(core)
     def routine(mod,name): return Routine(*entries[ids[mod,name]])
     span=routine("payload","put_span")
     imports,_=linkage(img)
     res={"payload::put_span":put_span(span,routine("payload","put_prefix").base,imports)}
-    targets={"put":span.base,"get":routine("payload","get_span").base,"utf":routine("simdutf8","valid_utf8").base}
+    res.update(wrappers(routine,out))
+    return res
+
+
+def checked_case(mod,name,args,r,targets):
+    s=Caller(mod,name,*args)
+    s.exec(r,targets)
+    return s.verify()
+
+
+def wrappers(routine,out,check_case=checked_case,read_target="get_span"):
+    targets={"put":routine("payload","put_span").base,"get":routine("payload",read_target).base,
+             "utf":routine("simdutf8","valid_utf8").base}
+    res={}
     k=0
     kernels=[]
     for mod,ns in [("payload",["write_field","write_bytes","write_string","read_string","put_tagged","write_option",
@@ -207,9 +222,7 @@ def run(img,core,out):
                   range(2 if enc else 1))
             states=[]
             for args in product(*axes):
-                s=Caller(mod,name,*args)
-                s.exec(r,targets)
-                states.append(s.verify())
+                states.append(check_case(mod,name,args,r,targets))
             require(len(r.seen)==len(r.words),"uninterpreted span wrapper")
             res[mod+"::"+name]=len(r.seen)
             labels=("l","tag","room","empty","ok","utf","failed","compact")

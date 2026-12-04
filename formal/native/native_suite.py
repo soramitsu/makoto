@@ -16,8 +16,10 @@ def proof_sources():
     """Identify the checked-in lift, proof templates and local Lean models."""
     lean = HERE.parent / "lean"
     files = [p for p in HERE.iterdir() if p.suffix in {".py", ".lean", ".inc", ".cpp"}]
-    files.extend((HERE / "saniwa").glob("*.py"))
-    files.extend([HERE / "faults/Diagnostics.lean", HERE / "faults/verify.py"])
+    files.extend(p for p in (HERE / "saniwa").iterdir() if p.suffix in {".py", ".inc"})
+    files.extend([HERE / "faults/Diagnostics.lean", HERE / "faults/verify.py", HERE / "faults/selection.py",
+                  HERE / "faults/remaining.py", HERE / "faults/Decisions.lean", HERE / "faults/ArrayGuards.lean",
+                  HERE / "faults/UtfPath.lean", HERE / "faults/utf_path.py"])
     files.append(ROOT / "crates/saniwa/examples/norito_native.rs")
     files.extend((lean / "audit/Norito").glob("*.lean"))
     files.extend((lean / "Makoto").rglob("*.lean"))

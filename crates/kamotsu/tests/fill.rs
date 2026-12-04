@@ -153,8 +153,9 @@ fn a_fill_that_writes_one_element_past_the_range_is_refused_for_bounds() {
     // The rejection fixture of ch. 06 §4 #4: the loop also writes `a[hi]`, which is out of
     // bounds when the range ends at the slice length.
     edit(&pkg.join("src/buffer.mkt"), "while i < hi\n", "while i <= hi\n");
-    let r = k(pkg, &["check"]);
-    assert_eq!(r.code, 0, "the mutant is a well-typed program: {}", r.summary());
+    let r = kamotsu_without_lean(pkg, &["check"]);
+    assert_eq!(r.code, 1, "compiler must refuse the mutant: {}", r.summary());
+    assert!(r.has_error("K0201"), "{}", r.summary());
     let r = k(pkg, &["build", "--release"]);
     assert_eq!(r.code, 1, "{}", r.summary());
     assert!(r.has_error("K0301"), "{}", r.summary());

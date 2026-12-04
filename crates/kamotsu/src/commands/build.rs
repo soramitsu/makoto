@@ -1,19 +1,26 @@
-//! `kamotsu build`: the checked build (`kotowari/05-toolchain.md` §7.1). Every `bounds`,
-//! `overflow`, `div_zero`, `shift` and `unreachable` site becomes a runtime test that reports
-//! the obligation id and span and aborts. No proofs are required, and the result is not a
-//! release: it has no Ofuda.
+//! `kamotsu build`: compile a proved package and retain runtime safety checks in debug output.
 
-use super::{exit_for, write_atomic, Ctx, FAILURE, SUCCESS};
+use super::{exit_for, Ctx, FAILURE, SUCCESS};
 use crate::codes;
+use crate::history::{Execution, Step};
 use makoto_base::{Diagnostic, Span};
 
 pub fn run(ctx: &Ctx) -> i32 {
+    Execution::build(ctx, |history| build(ctx, history))
+}
+
+fn build(ctx: &Ctx, history: &mut Execution) -> i32 {
     let r = ctx.reporter;
-    let Some(pkg) = ctx.load() else { return FAILURE };
+    let Some(pkg) = history.load(ctx, None, false) else { return FAILURE };
+    let verified = match crate::compiler::check_recorded(ctx, &pkg, Some(history)) {
+        Ok(verified) => verified,
+        Err(status) => return status,
+    };
     if pkg.manifest.library.is_some() {
-        r.status("Kamotsu", "source library checked; its modules build into each consuming executable");
+        r.status("Kamotsu", "source library proved; its modules build into each consuming executable");
         return SUCCESS;
     }
+    history.enter(Step::Native);
     let recipe = match crate::native::recipe() {
         Ok(x) => x,
         Err(d) => {
@@ -21,27 +28,34 @@ pub fn run(ctx: &Ctx) -> i32 {
             return exit_for(&d);
         }
     };
-    let work = ctx.target().join("kamotsu/checked");
-    let built = match crate::native::build_checked(pkg.program(), &[], &recipe, &work) {
+    history.recipe(&recipe);
+    let work = match crate::native::WorkDir::create(&ctx.target().join("kamotsu/checked")) {
+        Ok(work) => work,
+        Err(error) => {
+            r.diagnostic(&Diagnostic::error(codes::IO, Span::DUMMY, format!("cannot create native build directory: {error}")), &pkg.map);
+            return FAILURE;
+        }
+    };
+    let built = match crate::native::build_checked(&verified, &recipe, work.path()) {
         Ok(b) => b,
         Err(d) => {
             ctx.diags(&d, &pkg.map);
             return exit_for(&d);
         }
     };
+    history.generated_c(built.generated_c);
     r.status("Makotoc", "native code generated (trusted back end, stage S0; checked build: runtime safety checks preserve each fault site)");
+    history.enter(Step::Publish);
     let dest_dir = ctx.target().join("debug");
     let dest = dest_dir.join(pkg.name());
     let publish = std::fs::create_dir_all(&dest_dir)
-        .and_then(|_| std::fs::read(&built.path))
-        .and_then(|bytes| write_atomic(&dest, &bytes))
-        .and_then(|_| set_executable(&dest));
-    let _ = std::fs::remove_file(&built.path);
+        .and_then(|_| set_executable(&built.path))
+        .and_then(|_| std::fs::rename(&built.path, &dest));
     if let Err(e) = publish {
         r.diagnostic(&Diagnostic::error(codes::IO, Span::DUMMY, format!("cannot write {}: {e}", dest.display())), &pkg.map);
         return FAILURE;
     }
-    r.status("cc", format!("linked {} ({} bytes, {}); not a release", dest.display(), built.size, built.digest));
+    r.status("cc", format!("linked {} ({} bytes, {})", dest.display(), built.size, built.digest));
     SUCCESS
 }
 

@@ -14,7 +14,7 @@ from macho import require
 from norito import PACKAGE, ROOT, digest, sha, snapshot_source
 
 
-def native_evidence(image, core, ofuda, work, previous=None):
+def native_evidence(image, core, ofuda, work, previous=None, *, guards=False):
     """Use only after the matching capability-free source certificate has passed replay."""
     work.mkdir()
     bundle = work / "native.a2.json"
@@ -33,7 +33,7 @@ def native_evidence(image, core, ofuda, work, previous=None):
                 "--example",
                 "norito_native",
                 "--",
-                "replay" if previous is not None else "produce",
+                ("replay" if previous is not None else "produce") + ("-guards" if guards else ""),
                 image,
                 core,
                 ofuda,
@@ -75,13 +75,13 @@ def run(args):
         )
         # Fresh source replay authenticates the claimed source closure and totality.
         subprocess.run(
-            [args.kamotsu.resolve(), "--package", PACKAGE, "verify", ofuda, core],
+            [args.kamotsu.resolve(), "--package", args.package.resolve(), "verify", ofuda, core],
             cwd=ROOT,
             check=True,
             env=dict(os.environ, KAMOTSU_JOBS=os.getenv("KAMOTSU_JOBS", "10")),
         )
         bundle, result = native_evidence(
-            image, core, ofuda, work / "native", args.evidence if args.mode == "replay" else None
+            image, core, ofuda, work / "native", args.evidence if args.mode == "replay" else None, guards=args.guards
         )
         if args.mode == "produce":
             args.evidence.parent.mkdir(parents=True, exist_ok=True)
@@ -102,5 +102,7 @@ if __name__ == "__main__":
     p.add_argument("mode", choices=["produce", "replay"])
     for key in ("image", "core", "ofuda", "evidence"):
         p.add_argument("--" + key, type=Path, required=True)
+    p.add_argument("--guards", action="store_true", help="check the release epilogue and fatal branch propositions")
     p.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
+    p.add_argument("--package", type=Path, default=PACKAGE, help="source checkout whose Ofuda is replayed")
     run(p.parse_args())

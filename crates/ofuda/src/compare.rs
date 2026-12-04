@@ -92,6 +92,7 @@ pub fn compare_parts(regenerated: &Ofuda, presented: &Ofuda, parts: &[Part]) -> 
                     cx.diff(key, &r[key], &p[key]);
                 }
                 cx.diff("sources.tree", &r["sources"]["tree"], &p["sources"]["tree"]);
+                cx.diff("sources.lock", &r["sources"]["lock"], &p["sources"]["lock"]);
                 cx.keyed("sources.files", &r["sources"]["files"], &p["sources"]["files"], "path", None, false);
                 cx.keyed("interfaces", &r["interfaces"], &p["interfaces"], "module", None, false);
                 for key in ["core", "definitions", "base", "capabilities"] {

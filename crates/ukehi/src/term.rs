@@ -402,13 +402,12 @@ impl Printer {
                 format!("m{n}")
             }
         };
-        if self.scope.iter().any(|(_, n)| *n == wanted) {
-            let z = format!("z{}", self.next_z);
+        let mut name = wanted;
+        while self.scope.iter().any(|(_, active)| *active == name) {
+            name = format!("z{}", self.next_z);
             self.next_z += 1;
-            z
-        } else {
-            wanted
         }
+        name
     }
 
     /// Open a binder: choose its name and make it active. Returns the name.
@@ -769,6 +768,15 @@ mod tests {
             print(&Term::ListLit(Carrier::List(Box::new(Carrier::Int)), vec![])),
             "([] : List (List Int))"
         );
+    }
+
+    #[test]
+    fn a_renamed_binder_skips_occupied_fallback_names() {
+        let binders = ["z0", "x", "z1", "x"].map(|name| (Bv::new(name), Carrier::Int));
+        let claim = eq(binders[0].0.var(), binders[3].0.var());
+        let (statement, names) = goal_statement(&binders, &[], &claim).unwrap();
+        assert_eq!(names, ["z0", "x", "z1", "z2"]);
+        assert!(statement.ends_with("  z0 = z2"), "{statement}");
     }
 
     #[test]

@@ -7,9 +7,8 @@ checked arithmetic for every valid span. Call results are bound to the linked
 get_prefix or already-verified get_span and to the exact passed arguments.
 """
 from dataclasses import dataclass
-import hashlib
+from core_binding import binding_digest
 from itertools import product
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -307,8 +306,7 @@ def run(img,core,out):
     fns=[f for f in core["fns"] if f["name"]["name"] in mods.get(f["name"]["module"],set())]
     types=[t for t in core["types"] if any(t.get(k,{}).get("name",{}).get("name") in
                                             ("Entries","Entry","Span","Word","Layout","Option") for k in ("Struct","Enum"))]
-    raw=json.dumps([fns,types],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="af84c252cca911141b792f9ef6b729e3d14f4c2cc26c8cce3731ae52f447f778",
+    require(binding_digest(core, [fns, types]) == "2f198d40f7ddd20bfa8006b9849e775df5c6e79ad4088faa784bb4cc19886e2a",
             "Core collection operations or data types changed")
     entries=img.core_entries(core)
     ids={f["name"]["name"]:i for i,f in enumerate(core["fns"]) if f["name"]["module"] in mods}
@@ -339,13 +337,13 @@ def run(img,core,out):
     return res
 
 
-def kernel(name,axes,records):
+def kernel(name,axes,records,transition_name=None):
     labels = ("layout","mapIdx","ok","second","rel","zero","atEnd","left")
     args = " ".join(f"({label} : Fin {len(axis)})" for label,axis in zip(labels,axes))
     index = "layout.val"
     for axis,label in zip(axes[1:],labels[1:]):
         index = f"(({index})*{len(axis)}+{label}.val)"
-    kind = ["get_span","open_entries","open_map","open_sequence","next_element","next_entry"].index(name)
+    kind = ["get_span","open_entries","open_map","open_sequence","next_element","next_entry"].index(transition_name or name)
     map_expr = f"mapIdx.val={axes[1].index(1)}" if 1 in axes[1] else "False"
     return f"""def {name}Records : Array Nat := #{records}
 theorem {name}_states : ∀ {args},

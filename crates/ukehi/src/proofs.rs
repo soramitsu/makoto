@@ -179,7 +179,7 @@ pub enum ScriptState {
 }
 
 /// The proof scripts of a package, checked against the regenerated goal list.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProofStore {
     pub files: Vec<ProofFile>,
     /// obligation id → (file index, entry index)

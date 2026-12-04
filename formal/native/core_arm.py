@@ -27,7 +27,8 @@ def logical_mask(bits, n, r, s):
 
 
 def run(
-    code, inputs, t, domain, result_bits, unit, address, image, option=None, calls=None, observe_unit=False
+    code, inputs, t, domain, result_bits, unit, address, image, option=None, calls=None, observe_unit=False,
+    record_return=None, record_slice_store=None,
 ):
     if len(code) % 4:
         raise Unsupported("unaligned instruction stream")
@@ -93,6 +94,11 @@ def run(
                 return a
             return t.op(a, "<<<" if kind == 0 else ">>>", num(amt, a.width))
 
+        def observe_store(offset, count):
+            # Report the path before this memory access introduces any in-bounds guard.
+            if record_slice_store is not None:
+                record_slice_store(address + 4*pc, guard, offset, count, regs[-1].length)
+
         while True:
             if guard.literal == 0:
                 return
@@ -117,6 +123,8 @@ def run(
                         if option is not None
                         else byte
                     )
+                if record_return is not None:
+                    record_return(guard, counts)
                 paths.append((guard, value))
                 return
             if frame and w & 0xFFC003FF == 0xD10003FF:
@@ -271,6 +279,21 @@ def run(
                     put(rd, t.op(old, "|||", num(val, bits)))
                 else:
                     put(rd, num(~val if opc == 0 else val, bits))
+            elif (w & 0xdfe0fc00 == 0xcb000000 and isinstance(regs.get(rn), StackPointer)
+                  and isinstance(regs.get(rm), StackPointer) and -3 in regs):
+                # Both pointers belong to the same valid nonwrapping private frame.
+                # Subtraction cancels the base. The signed overflow flag can still
+                # depend on its address if the interval crosses the sign bit.
+                left, right = regs[rn].offset, regs[rm].offset
+                if not (0 <= left <= len(regs[-3]) and 0 <= right <= len(regs[-3])):
+                    raise Unsupported("stack pointer comparison outside private frame")
+                result = num(left-right,64)
+                if w >> 29 & 1:
+                    base = t.var("privateStackBase",64)
+                    lhs, rhs = (t.op(base,"+",num(k,64)) for k in (left,right))
+                    _, (_, _, _, overflow) = compare(lhs,rhs,True)
+                    flags = (boolean(left < right), boolean(left == right), boolean(left >= right), overflow)
+                put(rd,result)
             elif w & 0x1F800000 == 0x11000000 or w & 0x1F000000 == 0x0B000000:
                 immediate = w & 0x1F800000 == 0x11000000
                 sets, sub = bool(w >> 29 & 1), bool(w >> 30 & 1)
@@ -329,6 +352,35 @@ def run(
                 if w >> 10 & 1:
                     b = t.op(b, "+", num(1, bits))
                 put(rd, t.select(cond(w >> 12 & 15), get(rn, bits), b))
+            elif w & 0x7FE0FC00 == 0x1AC00800:  # UDIV
+                # In clamped indexing Clang sometimes computes the remainder before
+                # selecting the in-bounds index. Lift this speculative computation
+                # on the domain of BitVec.udiv_eq_zero_iff_eq_zero_or_lt. The
+                # return-coverage theorem discharges all skipped nonzero quotients
+                # and bounds-fallback blocks on defined inputs.
+                selects = False
+                for following in words[pc + 1 : pc + 5]:
+                    if following & 0x3FE00800 == 0x1A800000:
+                        selects = True
+                        break
+                    if following & 0x1C000000 == 0x14000000:
+                        break
+                if not selects:
+                    raise Unsupported("non-speculative UDIV")
+                a, b = get(rn, bits), get(rm, bits)
+                guard = t.both(guard, t.either(t.op(a, "<", b), t.op(b, "==", num(0, bits))))
+                rejected.add("UDIV with nonzero quotient")
+                put(rd, num(0, bits))
+            elif w & 0x7FE08000 == 0x1B008000:  # MSUB Rd,Rn,Rm,Ra
+                a, b = get(rn, bits), get(rm, bits)
+                product = num(0, bits) if a.literal == 0 or b.literal == 0 else t.op(a, "*", b)
+                put(rd, t.op(get(w >> 10 & 31, bits), "-", product))
+            elif w & 0x7F800000 == 0x13000000 and (w >> 22 & 1) == (w >> 31):
+                r, s = w >> 16 & 63, w >> 10 & 63
+                if not 0 <= r <= s < bits:
+                    raise Unsupported("rotated or reserved signed bitfield")
+                field = t.resize(shift(get(rn, bits), 1, r), s - r + 1)
+                put(rd, t.extend(field, bits, signed=True))
             elif w & 0x7FE0FC00 in (0x1AC02000, 0x1AC02400, 0x1AC02C00):
                 a = get(rn, bits)
                 amount = t.op(get(rm, bits), "&&&", num(bits - 1, bits))
@@ -363,6 +415,8 @@ def run(
                 off = regs[rn].offset
                 ix = get(rm, 64)
                 ix = ix if off.literal == 0 else t.op(off, "+", ix)
+                if not (w >> 22 & 1):
+                    observe_store(ix, 1)
                 guard = t.both(guard, t.op(ix, "<", regs[-1].length))
                 if w >> 22 & 1:
                     put(rd, regs[-1].read(t, ix))
@@ -372,17 +426,23 @@ def run(
                 index = t.op(regs[rn].offset, "+", get(rm, 64))
                 nbytes = 1 << (w >> 30)
                 value = get(rd, 8 * nbytes)
+                observe_store(index, nbytes)
                 for j in range(nbytes):
                     at = t.op(index, "+", num(j, 64))
                     guard = t.both(guard, t.op(at, "<", regs[-1].length))
                     byte = t.bind(f"BitVec.extractLsb' {8 * j} 8 {value.name}", 8)
                     regs[-1] = regs[-1].write(at, byte)
-            elif w & 0xFFE00C00 == 0x38000400 and isinstance(regs.get(rn), DataPointer):
+            elif w & 0xFFA00C00 == 0x38000400 and isinstance(regs.get(rn), DataPointer):
                 if rn == rd:
-                    raise Unsupported("overlapping post-index byte store")
+                    raise Unsupported("overlapping post-index byte access")
                 index = regs[rn].offset
+                if not (w >> 22 & 1):
+                    observe_store(index, 1)
                 guard = t.both(guard, t.op(index, "<", regs[-1].length))
-                regs[-1] = regs[-1].write(index, get(rd, 8))
+                if w >> 22 & 1:
+                    put(rd, regs[-1].read(t, index))
+                else:
+                    regs[-1] = regs[-1].write(index, get(rd, 8))
                 advance = signed(w >> 12 & 511, 9)
                 regs[rn] = DataPointer(t.op(index, "+", num(advance, 64)))
             elif w & 0x3FC00000 == 0x39400000 and isinstance(regs.get(rn), ResultPointer):
@@ -413,6 +473,7 @@ def run(
                 off = (w >> 10 & 4095) * nbytes
                 value = get(rd, 8 * nbytes)
                 if isinstance(regs.get(rn), DataPointer):
+                    observe_store(t.op(regs[rn].offset, "+", num(off, 64)), nbytes)
                     for j in range(nbytes):
                         ix = t.op(regs[rn].offset, "+", num(off + j, 64))
                         guard = t.both(guard, t.op(ix, "<", regs[-1].length))

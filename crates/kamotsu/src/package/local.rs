@@ -2,12 +2,12 @@
 //! type-checked with just its dependencies and its own capability grants. The final program
 //! compiles the exact same source buffers, with flat, uniquely owned module names.
 
+use super::graph::{self, source_module};
 use super::*;
 use makoto_base::{digest, DigestKind};
 use std::rc::Rc;
 
 struct Library {
-    root: PathBuf,
     sources: Snapshot,
     dependency: Dependency,
     modules: BTreeSet<String>,
@@ -15,133 +15,60 @@ struct Library {
 
 type Closure = BTreeMap<String, Rc<Library>>;
 
-fn reject(message: impl Into<String>) -> LoadError {
-    LoadError {
-        diagnostics: crate::prove::one(codes::SOURCE, message),
-        map: SourceMap::new(),
-    }
+pub(super) fn load(root: &Path, observe: impl FnOnce(&graph::Graph)) -> Result<Package, LoadError> {
+    let graph = graph::discover(root)?;
+    observe(&graph);
+    compile_graph(root, graph)
 }
 
-fn without_map(diagnostics: Diagnostics) -> LoadError {
-    LoadError {
-        diagnostics,
-        map: SourceMap::new(),
-    }
-}
-
-fn read_manifest(snapshot: &Snapshot) -> Result<Manifest, LoadError> {
-    let mut map = SourceMap::new();
-    let mut errors = Diagnostics::new();
-    let Some((text, id)) = decode(snapshot, "Kamotsu.toml", &mut map, &mut errors) else {
-        return Err(LoadError {
-            diagnostics: errors,
-            map,
-        });
-    };
-    ofuda::parse_manifest(&text, id).map_err(|diagnostics| LoadError { diagnostics, map })
-}
-
-#[derive(Default)]
-struct Resolver {
-    active: BTreeSet<PathBuf>,
-    loaded: BTreeMap<PathBuf, Closure>,
-}
-
-impl Resolver {
-    fn resolve(
-        &mut self,
-        root: &Path,
-        expected: Option<&str>,
-    ) -> Result<(Package, Closure), LoadError> {
-        if !self.active.insert(root.to_owned()) {
-            return Err(reject(format!(
-                "local dependency cycle at {}",
-                root.display()
-            )));
-        }
-        let snapshot = ofuda::scan(root).map_err(without_map)?;
-        let manifest = read_manifest(&snapshot)?;
-        if let Some(expected) = expected {
-            if expected != manifest.name || manifest.library.is_none() {
-                return Err(reject(format!(
-                    "dependency `{expected}` requires a [library] package with that name at {}",
-                    root.display()
-                )));
-            }
-        }
+pub(super) fn compile_graph(control: &Path, mut graph: graph::Graph) -> Result<Package, LoadError> {
+    let root_name = graph.root.clone();
+    let source_lock = graph.source_lock.take();
+    let mut checked = BTreeMap::<String, Closure>::new();
+    for node in graph.into_dependency_order() {
         let mut closure = Closure::new();
-        for (name, relative) in &manifest.dependencies {
-            let path = root.join(relative).canonicalize().map_err(|e| {
-                reject(format!(
-                    "cannot resolve dependency `{name}` at {relative}: {e}"
-                ))
-            })?;
-            if !self.loaded.contains_key(&path) {
-                let (_, libraries) = self.resolve(&path, Some(name))?;
-                self.loaded.insert(path.clone(), libraries);
-            }
-            let dependencies = &self.loaded[&path];
-            if dependencies.get(name).is_none_or(|lib| lib.root != path) {
-                return Err(reject(format!(
-                    "dependency key `{name}` does not match the package at {}",
-                    path.display()
-                )));
-            }
-            for (dep, lib) in dependencies {
-                if let Some(previous) = closure.insert(dep.clone(), Rc::clone(lib)) {
-                    if previous.root != lib.root {
-                        return Err(reject(format!(
-                            "dependency `{dep}` resolved to two different directories"
-                        )));
-                    }
-                }
-            }
+        for edge in &node.edges {
+            closure.extend(
+                checked[&edge.package]
+                    .iter()
+                    .map(|(name, lib)| (name.clone(), Rc::clone(lib))),
+            );
         }
-        if closure.contains_key(&manifest.name) {
-            return Err(reject(format!(
-                "package name `{}` is already used by a dependency",
-                manifest.name
-            )));
-        }
-        let pkg = if manifest.library.is_none() && closure.is_empty() {
-            check_snapshot(root, snapshot, &[])?
-        } else {
-            let pkg = link(root, &snapshot, &manifest, &closure)?;
-            if let Some(modules) = manifest.library {
-                closure.insert(
-                    manifest.name,
-                    Rc::new(Library {
-                        root: root.to_owned(),
-                        sources: snapshot,
-                        dependency: Dependency {
-                            tree: pkg.inventory.tree,
-                            policy: pkg.policy(),
-                            modules: pkg.modules.iter().cloned().collect(),
-                            capabilities: pkg.capabilities(),
-                        },
-                        modules,
-                    }),
+
+        if node.manifest.name == root_name {
+            let mut pkg = if node.manifest.library.is_none() && closure.is_empty() {
+                check_snapshot(&node.directory, node.snapshot, &[])?
+            } else {
+                link(&node.directory, &node.snapshot, &node.manifest, &closure)?
+            };
+            if source_lock.is_some() {
+                pkg.root = control.to_owned();
+                pkg.borrowed_scripts.extend(
+                    pkg.snapshot
+                        .paths()
+                        .filter(|p| p.starts_with("proofs/"))
+                        .map(str::to_owned),
                 );
+                pkg.source_lock = source_lock;
             }
-            pkg
+            return Ok(pkg);
+        }
+        let pkg = link(&node.directory, &node.snapshot, &node.manifest, &closure)?;
+        let name = node.manifest.name;
+        let lib = Library {
+            sources: node.snapshot,
+            dependency: Dependency {
+                tree: pkg.inventory.tree,
+                policy: node.policy,
+                modules: pkg.modules.iter().cloned().collect(),
+                capabilities: pkg.capabilities(),
+            },
+            modules: node.manifest.library.expect("a dependency is a library"),
         };
-        self.active.remove(root);
-        Ok((pkg, closure))
+        closure.insert(name.clone(), Rc::new(lib));
+        checked.insert(name, closure);
     }
-}
-
-pub(super) fn load(root: &Path) -> Result<Package, LoadError> {
-    let root = root
-        .canonicalize()
-        .map_err(|e| reject(format!("cannot open package {}: {e}", root.display())))?;
-    Resolver::default().resolve(&root, None).map(|(pkg, _)| pkg)
-}
-
-fn source_module(path: &str) -> Option<&str> {
-    if let Some(file) = path.strip_prefix("src/") {
-        return file.split('.').next();
-    }
-    path.strip_prefix("proofs/")?.split('/').next()
+    unreachable!("the graph contains the requested root")
 }
 
 fn link(
@@ -150,18 +77,12 @@ fn link(
     manifest: &Manifest,
     libraries: &Closure,
 ) -> Result<Package, LoadError> {
-    let mut owners = BTreeMap::new();
+    let mut linked = BTreeSet::new();
     let mut sources = Vec::new();
     let mut borrowed_scripts = BTreeSet::new();
     let mut records = Vec::new();
     for (name, lib) in libraries {
-        for module in &lib.modules {
-            if let Some(previous) = owners.insert(module.clone(), name.as_str()) {
-                return Err(reject(format!(
-                    "module `{module}` is owned by both `{name}` and `{previous}`"
-                )));
-            }
-        }
+        linked.extend(lib.modules.iter().cloned());
         for path in lib.sources.paths() {
             let bytes = lib.sources.get(path).expect("snapshot path");
             if source_module(path).is_some() {
@@ -183,42 +104,19 @@ fn link(
             }
         }
     }
-    let mut linked = owners.keys().cloned().collect::<Vec<_>>();
+    let mut linked: Vec<_> = linked.into_iter().collect();
     for path in own.paths() {
-        if let Some(module) = source_module(path) {
-            if let Some(dep) = owners.get(module) {
-                return Err(reject(format!(
-                    "local `{path}` shadows module `{module}` owned by dependency `{dep}`"
-                )));
-            }
-            if let Some(modules) = &manifest.library {
-                if !modules.contains(module) {
-                    return Err(reject(format!(
-                        "source library `{}` does not declare module `{module}` from `{path}`",
-                        manifest.name
-                    )));
-                }
-            }
-        }
         sources.push((
             path.to_owned(),
             own.get(path).expect("snapshot path").to_vec(),
         ));
     }
     if let Some(modules) = &manifest.library {
-        for m in modules {
-            if own.get(&format!("src/{m}.mkt")).is_none() {
-                return Err(reject(format!(
-                    "source library `{}` is missing src/{m}.mkt",
-                    manifest.name
-                )));
-            }
-        }
         linked.extend(modules.iter().cloned());
         sources.push(("src/main.mkt".into(), b"fn main() {}\n".to_vec()));
     }
-    let merged =
-        Snapshot::from_files(sources, own.lock().map(<[u8]>::to_vec)).map_err(without_map)?;
+    let merged = Snapshot::from_files(sources, own.lock().map(<[u8]>::to_vec))
+        .map_err(LoadError::without_map)?;
     let mut pkg = check_snapshot(root, merged, &linked)?;
     pkg.borrowed_scripts = borrowed_scripts;
     pkg.dependencies = libraries

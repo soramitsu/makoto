@@ -6,7 +6,7 @@ with symbolic bits for the previously read prefix. The resulting transition
 table is replayed against the source loop in Lean.
 """
 import argparse
-import hashlib
+from core_binding import binding_digest
 import json
 import os
 from pathlib import Path
@@ -174,7 +174,7 @@ def wrapper(r,target,dense):
     return len(r.seen)
 
 
-def prove(rows,out):
+def prove(rows,out,obligations=""):
     out=Path(out).resolve()
     out.mkdir(exist_ok=True,parents=True)
     # Compress solely equal consecutive concrete transition results.
@@ -187,7 +187,7 @@ def prove(rows,out):
     code = "\n".join(f"  | {i} => {expression(row)}" for i,row in enumerate(rows))
     body=(HERE/"LengthRead.lean.inc").read_text().replace("-- NATIVE_DIGITS",code)
     src=out/"LengthReadCandidate.lean"
-    src.write_text(body)
+    src.write_text(body + obligations)
     formal=HERE.parent/"lean"
     env=dict(os.environ,LEAN_PATH=os.pathsep.join([str(out),str(formal/".lake/build/lib/lean")]))
     subprocess.run(["lake","env","lean","-DwarningAsError=true","-R",str(out),"-o",str(src.with_suffix(".olean")),
@@ -200,8 +200,7 @@ def run(img,core,out):
     fns=[f for f in core["fns"] if f["name"]["module"]=="payload" and f["name"]["name"] in names]
     types=[t for t in core["types"] if any(t.get(k,{}).get("name",{}).get("name") in
                                             ("Word","Layout","Option") for k in ("Struct","Enum"))]
-    raw=json.dumps([fns,types],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="4a67a62597276178742dec85b4c299a178b28160e568dac73a8a8117802b8667",
+    require(binding_digest(core, [fns, types]) == "81ef8da6af39cae9bf3da9445cd1499f7aa0c2a5cf2efe85f0226b7c2496cde4",
             "Core prefix readers or data types changed")
     entries=img.core_entries(core)
     routines={f["name"]["name"]:Routine(*entries[i]) for i,f in enumerate(core["fns"])

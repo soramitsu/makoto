@@ -93,6 +93,18 @@ theorem closedArrayGuard :
       Makoto.Seq.get (List.replicate 128 (42 : Int)) i ≤ 255 := by
   ukehi_auto
 
+theorem symbolicRepeatGuard (n : Nat) :
+    ∀ i : Int, 0 ≤ i → i < (n : Int) →
+      Makoto.Seq.get (List.replicate n (42 : Int)) i = 42 := by
+  ukehi_auto
+
+-- Makoto's array literal is bound to a local before the quantified source assertion.
+theorem localRepeatGuard (bytes : List Int) (h : bytes = List.replicate 128 42)
+    (domain : Makoto.Seq.len bytes = 128 ∧ ∀ i : Int, 0 ≤ i → i < 128 →
+      0 ≤ Makoto.Seq.get bytes i ∧ Makoto.Seq.get bytes i ≤ 255) :
+    ∀ i : Int, 0 ≤ i ∧ i < Makoto.Seq.len bytes → Makoto.Seq.get bytes i = 42 := by
+  ukehi_auto
+
 theorem signedInterval : ∀ i : Int, -3 ≤ i ∧ i < 4 → i * i ≤ 9 := by
   ukehi_auto
 

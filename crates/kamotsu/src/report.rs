@@ -55,18 +55,22 @@ impl Reporter {
         self.errors.lock().map(|g| *g).unwrap_or(0)
     }
 
-    fn emit_json(&self, mut v: Value) {
+    fn write_json(&self, mut v: Value) -> std::io::Result<()> {
         if self.quiet {
-            return;
+            return Ok(());
         }
         v["schema"] = json!(SCHEMA);
         let line = makoto_base::to_canonical(&v).unwrap_or_else(|_| v.to_string());
         let _g = self.lock.lock();
         if self.json_to_stderr {
-            let _ = writeln!(std::io::stderr(), "{line}");
+            writeln!(std::io::stderr(), "{line}")
         } else {
-            let _ = writeln!(std::io::stdout(), "{line}");
+            writeln!(std::io::stdout(), "{line}")
         }
+    }
+
+    fn emit_json(&self, v: Value) {
+        let _ = self.write_json(v);
     }
 
     /// `   Component  message` — a step a component performed.
@@ -113,23 +117,34 @@ impl Reporter {
 
     /// Plain text for the user (standard output); in JSON mode a `text` message.
     pub fn text(&self, text: impl AsRef<str>) {
+        let _ = self.try_text(text);
+    }
+
+    /// Stream output whose producer can stop when the reader closes its pipe.
+    pub(crate) fn try_text(&self, text: impl AsRef<str>) -> std::io::Result<()> {
         match self.format {
-            Format::Json => self.emit_json(json!({ "kind": "text", "text": text.as_ref() })),
+            Format::Json => self.write_json(json!({ "kind": "text", "text": text.as_ref() })),
             Format::Human => {
                 if self.quiet {
-                    return;
+                    return Ok(());
                 }
                 let _g = self.lock.lock();
-                let _ = write!(std::io::stdout(), "{}", text.as_ref());
+                write!(std::io::stdout(), "{}", text.as_ref())
             }
         }
     }
 
     /// A machine-readable record (JSON mode only): `kind` plus the given fields.
-    pub fn record(&self, kind: &str, mut fields: Value) {
+    pub fn record(&self, kind: &str, fields: Value) {
+        let _ = self.try_record(kind, fields);
+    }
+
+    pub(crate) fn try_record(&self, kind: &str, mut fields: Value) -> std::io::Result<()> {
         if self.format == Format::Json {
             fields["kind"] = json!(kind);
-            self.emit_json(fields);
+            self.write_json(fields)
+        } else {
+            Ok(())
         }
     }
 }

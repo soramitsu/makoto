@@ -45,11 +45,10 @@ def evidence_controls(image, core, entries, ids):
     return len(mutations)
 
 
-def check(path, core):
-    image = Image(path)
+def check(image, core, *, literals_only=False):
     entries = image.core_entries(core)
     ids = {f["name"]["module"]+"::"+f["name"]["name"]:i for i,f in enumerate(core["fns"])}
-    controls = evidence_controls(image, core, entries, ids)
+    controls = 0 if literals_only else evidence_controls(image, core, entries, ids)
     class Cached(PackageCalls):
         helper_total = True
     cases = [
@@ -60,6 +59,8 @@ def check(path, core):
         ("text::owns_validated_bytes_and_preserves_failures", 0x70, 0xb101414a, "wrong zero-loop increment"),
         ("text::owns_validated_bytes_and_preserves_failures", 0x90, 0xb90ffd1f, "overrun zero-loop tail"),
     ]
+    if literals_only:
+        cases = [case for case in cases if case[0].startswith("literal::")]
     for name, off, word, label in cases:
         i = ids[name]
         addr, data = entries[i]
@@ -91,4 +92,4 @@ if __name__ == "__main__":
     p.add_argument("image",type=Path)
     p.add_argument("core",type=Path)
     a = p.parse_args()
-    print(f"{check(a.image,json.loads(a.core.read_bytes()))} closed-proof and identity mutations rejected.")
+    print(f"{check(Image(a.image),json.loads(a.core.read_bytes()))} closed-proof and identity mutations rejected.")

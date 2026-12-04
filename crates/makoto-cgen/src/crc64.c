@@ -116,8 +116,24 @@ static inline MK_CRC64_TARGET __attribute__((always_inline)) uint64_t mk_crc64_b
     /* The incoming register XORs into the low word before the first fold.
      * Store the original bytes even when the prefix supplies a nonzero state. */
     if (n < 16) {
-        mk_crc64_block value = {mk_crc64_load_word(p, dst) ^ state, 0};
-        return mk_crc64_tail(mk_crc64_reduce(value), p + 8, n - 8, dst ? dst + 8 : NULL);
+        uint64_t head = mk_crc64_load_word(p, dst) ^ state;
+        size_t extra = n - 8;
+#if defined(__aarch64__)
+        if (!extra) return mk_crc64_reduce((mk_crc64_block){head, 0});
+        /* Right-align the seeded message in one lane using two in-bounds
+         * unaligned reads. The overlap occupies the beginning of the last
+         * word, where it receives the remaining high bits of the seed.
+         * Both stores copy identical bytes to their shared positions. */
+        unsigned bits = (unsigned)extra * 8;
+        uint64_t tail = mk_crc64_load_word(p + extra, dst ? dst + extra : NULL) ^ (state >> bits);
+        mk_crc64_block first = {head << (64 - bits), tail};
+        const mk_crc64_block k127 = {UINT64_C(0xdabe95afc7875f40), 0};
+        mk_crc64_block value = mk_crc64_mul_low(first, k127) ^ (mk_crc64_block){first[1], 0};
+        return mk_crc64_reduce(value);
+#else
+        return mk_crc64_tail(mk_crc64_reduce((mk_crc64_block){head, 0}),
+                             p + 8, extra, dst ? dst + 8 : NULL);
+#endif
     }
     const mk_crc64_block step = {UINT64_C(0xe05dd497ca393ae4), UINT64_C(0xdabe95afc7875f40)};
     mk_crc64_block first = mk_crc64_load(p, dst, 0) ^ (mk_crc64_block){state, 0};

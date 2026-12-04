@@ -9,7 +9,7 @@
 //! | `U0003` | two obligations received the same identity (internal error) |
 //! | `U0004` | the generated definitions have no dependency-ready order (a cycle the validator should have rejected) |
 //! | `U0005` | a generated term could not be printed (an unbound variable; internal error) |
-//! | `U0006` | a checked-only host operation has no release proof rule |
+//! | `U0006` | an external host operation has no compiler proof rule |
 //! | `U0101` | proof script file: a line beginning with `-- @goal` is not a well-formed header |
 //! | `U0102` | proof script file: text other than blank and `--` comment lines before the first header |
 //! | `U0103` | proof script files: two entries for one obligation id |

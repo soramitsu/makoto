@@ -421,9 +421,15 @@ through every caller; the source span is obtained from it.
   takes its loans, creates the callee frame (value parameters bound to values, reference
   parameters aliased to places, the entry snapshot taken), and executes the callee body;
   `return(v)` stores `v` in `dst`; a fault propagates. A console output operation appends bytes (ch. 01 §6.4)
-  and completes with unit. In checked execution, `ReadByte` consumes at most one
-  byte from the external input stream. Clean EOF yields `None`. A host input failure
-  aborts execution. The release rules in §4.3 cover output operations only.
+  and completes with unit. `ReadByte` consumes the next response in the Core input
+  stream. Its result is `Some(b)` when that response supplies the byte `b`, or `None`
+  for clean EOF. A finite response stream is treated as continuing with EOF once
+  exhausted. The host may block before supplying a response or abort on an input
+  error. `E-INPUT` records the condition for each native read to complete in one
+  of the two modeled ways (ch. 00 §4.2).
+  A scratch actual allocates a fresh zero-filled byte slice of the declared length. Its
+  loan ends and its storage is discarded at return. `os_wipe` sets every byte of its
+  sole mutable argument to zero and returns zero.
 - `If` and `Switch` choose a branch; arms are tried in order. `While` executes `head`; if
   `cond` is false it completes normally; otherwise it executes `body` and repeats.
 - `Return` yields *return(v)*, with unit for an absent value. `Unreachable` yields an
@@ -439,18 +445,16 @@ result, the returned byte for a `u8` result — or the fault's identity.
 
 `requires`, `ensures`, invariants and ghost statements do not influence execution. The
 correctness statement of G-Core (ch. 00 §3) is, for every **package-defined function**: for
-every well-formed entry frame, every admissible value of its ghost parameters and every
-input satisfying its `requires`, execution terminates normally without a fault, by a
+every well-formed entry frame satisfying `requires`, every admissible value of its ghost
+parameters and every stream of byte or EOF responses, execution terminates normally without a fault, by a
 `Return` yielding *return(v)*; every assertion and invariant is true where it is observed;
-storage of the caller changes only within the `RefMut` referents and output is appended only
-by declared effects; and `v` and the final referents are well-formed at their types and
-satisfy `ensures` read against the entry snapshot. The release profile covers the five
-output intrinsics. Each of their records exists in every program, and `PrintStr` gets its
-bytes from the call instruction, not from an entry frame. An intrinsic *invoked during* such
-an execution takes the primitive transition of ch. 01 §6.4 on the validated call operands,
-the literal bytes of `PrintStr` included, and returns unit; its `Io` effect is charged to
-the invoking function and must lie within the package's capability grant; and the frame,
-output and termination guarantees include every such transition. Ukehi's obligations (ch. 04 §2) are a set of
+storage of the caller changes only within the `RefMut` referents, input is consumed and output
+is appended only by declared effects, and `v` and the final referents are well-formed at their
+types and satisfy `ensures` read against the entry snapshot. The five output records exist in
+every program. `PrintStr` gets its literal bytes from the call instruction. `ReadByte` takes
+its response from the current input stream and returns a well-formed `Option<u8>`. Each
+intrinsic's `Io` effect is charged to the invoking function and must lie within the package's
+capability grant. Ukehi's obligations (ch. 04 §2) are a set of
 propositions whose joint truth implies that statement for every function, by induction over
 the call graph and over each recursive function's measure; in the bootstrap this implication
 is argued on paper and trusted, and at stage S1 it is a kernel-checked theorem over a

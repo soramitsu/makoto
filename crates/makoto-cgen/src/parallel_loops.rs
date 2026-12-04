@@ -806,7 +806,7 @@ impl Loop<'_> {
             let Rvalue::Binary { op, lhs, rhs } = rv else {
                 return None;
             };
-            // Release proofs establish checked-operation safety for every
+            // Source proof replay establishes checked-operation safety for every
             // admitted input. The unsigned carrier and per-step truncation
             // then implement the same value as the ordinary release backend.
             // Checked builds preserve the original first arithmetic fault.
@@ -821,11 +821,13 @@ impl Loop<'_> {
                 BinOp::BitAnd => "&",
                 BinOp::BitOr => "|",
                 BinOp::Shr | BinOp::ShlWrap | BinOp::Shl => {
-                    let Operand::Const(c) = rhs else { return None };
-                    let (amount, IntTy::U32) = c.as_int()? else {
-                        return None;
-                    };
-                    if !(0..i128::from(ty.bits())).contains(&amount) {
+                    if let Operand::Const(c) = rhs {
+                        let (amount, IntTy::U32) = c.as_int()? else { return None };
+                        if !(0..i128::from(ty.bits())).contains(&amount) {
+                            return None;
+                        }
+                    } else if mode != Mode::Release {
+                        // A checked build must report the first bad count in scalar order.
                         return None;
                     }
                     match op {
@@ -857,7 +859,14 @@ impl Loop<'_> {
                 Some(Term::Invariant(format!("a{which}")))
             };
             let lhs = operand(lhs, ty)?;
-            let rhs = operand(rhs, if op.is_shift() { IntTy::U32 } else { ty })?;
+            let variable_shift = op.is_shift() && !matches!(rhs, Operand::Const(_));
+            let mut rhs = operand(rhs, if op.is_shift() { IntTy::U32 } else { ty })?;
+            if variable_shift {
+                // Only lift loop-invariant counts. Replay proves the count is in range
+                // on every admitted call. Match scalar release semantics off-domain too.
+                let Term::Invariant(count) = rhs else { return None };
+                rhs = Term::Invariant(format!("({count} & {}U)", ty.bits() - 1));
+            }
             if !elementwise {
                 return None;
             }

@@ -1,7 +1,8 @@
 # C back end integration
 
-The emitter runs `makoto_validate::validate` before translation. The release gate
-selects `Mode::Release` after proof replay and policy checks. Native code is
+The compiler replays the source proofs before emitting either C mode. The emitter
+also validates Core before translation. `Mode::Release` uses those proofs to erase
+runtime checks and schedule eligible loops. Native code is
 generated at S0. The verifier regenerates the C and selects its own local
 `Recipe`. Record its ID, digest and tool identities, the generated-C digest
 and the returned artifact digest and size.
@@ -56,7 +57,9 @@ Use `Artifact.path` to read the atomically published executable.
   element before overwriting it. A copy with loop-carried dependencies takes
   the original loop. Checked builds vectorize total arithmetic. After proof
   replay, release builds also admit ordinary addition, subtraction, multiplication and
-  constant left shifts. The macOS backend estimates work from the number of
+  checked left shifts. Eligible shifts can use a proved loop-invariant count. The
+  generated kernel masks a captured count to the word width, matching scalar release
+  semantics even off-domain. The macOS backend estimates work from the number of
   operations per element and the element count. It uses joined workers for
   sufficiently large, compute-heavy maps. Simpler maps, copies and fills run
   on one thread. The interpreter executes source order.

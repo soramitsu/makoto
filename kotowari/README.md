@@ -7,7 +7,7 @@ the founding outline in [`docs/origin/2026-12-01-outline.md`](../docs/origin/202
 
 | Chapter | Contents |
 | --- | --- |
-| [00 — Charter](00-charter.md) | Goals, the release guarantee, trusted computing base, assurance stages, component map |
+| [00 — Charter](00-charter.md) | Goals, the compiler guarantee, trusted computing base, assurance stages, component map |
 | [01 — Language](01-language.md) | Lexical structure, grammar, types, ownership, effects, dynamic semantics |
 | [02 — Specification and proof](02-specification.md) | Modes, contracts, quantifiers, well-definedness, refinements, lemmas, the trusted boundary, sealed interfaces, examples |
 | [03 — Makoto Core](03-core.md) | The single typed intermediate language, its well-formedness and its semantics |
@@ -18,6 +18,7 @@ the founding outline in [`docs/origin/2026-12-01-outline.md`](../docs/origin/202
 | [08 — Roadmap](08-roadmap.md) | From bootstrap to a verified, self-hosted toolchain |
 | [A1 — Logic encoding](A1-logic-encoding.md) | Carriers, well-formedness, operator encodings, name encoding, shapes of generated definitions and goals |
 | [A2 — Evidence, replay and proof scripts](A2-evidence.md) | The evidence wire format, the replay algorithm and its limits, proof-script files |
+| [A3 — Native linear evidence](A3-native-linear.md) | The native proof profile, its checked arithmetic witnesses, limits and trusted components |
 | [Decisions](DECISIONS.md) | Decision log with rationale, departures from the outline, open questions |
 
 ## Conventions
@@ -28,7 +29,7 @@ the founding outline in [`docs/origin/2026-12-01-outline.md`](../docs/origin/202
   MUST reject programs that use it with a clear "not supported in 0.1" diagnostic rather than
   accept them with weaker checking.
 - Grammar is EBNF: `x?` optional, `x*` repetition, `x+` one or more, `'tok'` literal token.
-- "The kernel" always means the Saniwa proof kernel, never the operating system.
+- "The kernel" means the proof checker of the selected profile.
 - The appendices are normative.
 
 ## Status

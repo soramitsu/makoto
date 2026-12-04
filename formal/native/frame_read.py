@@ -1,11 +1,11 @@
 """Validate inspect_header and open_frame, including all malformed-input exits."""
 import argparse
 from dataclasses import dataclass, replace
-import hashlib
 import json
 from pathlib import Path
 import struct
 
+from core_binding import binding_digest
 from core_expr import Terms, boolean
 from frame_kernel import padding, verify as verify_obligation
 from flow import signed
@@ -130,9 +130,10 @@ class Reader(Header):
 
     def descriptor(self,r,base,size):
         p=self.reg[r]
-        require(isinstance(p,Stack),"mutable helper descriptor is not private")
+        # inspect_header may receive the caller's immutable slice descriptor
+        # directly, or a private copy of the same pointer and length.
         self.eq(self.access(p,8),base)
-        self.eq(self.access(Stack(p.offset+8),8),size)
+        self.eq(self.access(self.op(p,"+",lit(8)),8),size)
 
     def call(self,dest):
         if dest==self.ids["read_word"] and self.name=="inspect_header":
@@ -143,7 +144,9 @@ class Reader(Header):
             self.goals.append(self.op(lit(off.sample+8),"<=",self.cap).term)
             self.clobber()
             self.reg[0]=self.size if off.sample==23 else self.crc
-        elif dest==self.ids["inspect_header"] and self.name=="open_frame":
+        elif self.name == "open_frame" and dest == self.ids.get("inspect_header_bounded", self.ids["inspect_header"]):
+            if dest == self.ids.get("inspect_header_bounded"):
+                self.eq(self.reg[2], lit(67108864))
             self.descriptor(0,self.data,self.cap)
             self.descriptor(1,self.schema,self.schema_len)
             slot=self.reg[8]
@@ -163,17 +166,19 @@ class Reader(Header):
             raise ValueError("uncertified reader call")
 
     def summarize_block(self,symbol,pc,code):
-        if code[pc]!=0x3840150a or self.name!="open_frame":
-            return None
+        if code[pc] not in (0x3840150a,0x3840152a) or self.name!="open_frame":
+            return super().summarize_block(symbol,pc,code)
+        pointer=code[pc]>>5&31
+        counter=9 if pointer==8 else 8
         # LDRB W10,[X8],#1; CBNZ W10,fail; SUBS X9,X9,#1; B.NE head.
         # FramePadding.lean proves the corresponding guarded byte loop for all
         # counts. Its two successors and live pointer/count inputs come from
         # the actual instructions and the caller's symbolic state.
-        require(code[pc+1]&0xff00001f==0x3500000a and code[pc+2]==0xf1000529 and
+        require(code[pc+1]&0xff00001f==0x3500000a and code[pc+2]==(0xf1000400|counter<<5|counter) and
                 code[pc+3]&0xff00001f==0x54000001 and pc+3+signed(code[pc+3]>>5&0x7ffff,19)==pc,
                 "changed padding loop control")
-        self.eq(self.reg[8],self.op(self.data,"+",lit(40)))
-        self.eq(self.reg[9],self.op(self.start,"-",lit(40)))
+        self.eq(self.reg[pointer],self.op(self.data,"+",lit(40)))
+        self.eq(self.reg[counter],self.op(self.start,"-",lit(40)))
         for c in (self.op(self.start,">",lit(40)),self.op(self.start,"<=",self.used),self.op(self.used,"<=",self.cap)):
             self.goals.append(c.term)
         self.seen.update((symbol,i) for i in range(pc,pc+4))
@@ -208,8 +213,14 @@ def bind(image,core):
     relevant=[f for _,f in all_fns if f["name"]["name"] in ("inspect_header","open_frame","payload_start")]
     layouts=[t for t in core["types"] if any(t.get(k,{}).get("name",{}).get("name") in
             ("Layout","Option","Header","Frame") for k in ("Enum","Struct"))]
-    raw=json.dumps([relevant,layouts],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="1857f041d54d84491c78c8487b0a60ae5822dc63e104599bf8bd570264db6c9f",
+    if any(f["name"]["name"] == "inspect_header_bounded" for _, f in all_fns):
+        # The separate streaming theorem covers both the bounded routine and
+        # the protocol-default wrapper. Here we bind the unchanged caller.
+        relevant = [f for f in relevant if f["name"]["name"] != "inspect_header"]
+        expected = "4145136848d346bba10d04f3fc9759b3da58fe139f5df9198cfac9476be52b3d"
+    else:
+        expected = "c4dd5039eaa1789ddb2d45dfab0c9b8b9c44b6014f669a6a46d55ba0fafdbe22"
+    require(binding_digest(core, [relevant, layouts], source_locations=False) == expected,
             "frame reader Core implementation or layout changed")
     entries=image.core_entries(core)
     fn={f["name"]["name"]:f"_mk_fn{i}" for i,f in all_fns}
@@ -262,6 +273,13 @@ def mutation_controls(image,entry,ids,name):
            [(0xeb170288,1<<5,Sample()),(0x394003e8,1<<10,Sample()),
             (0x3840150a,1<<5,Sample(align=16,used=53)),(0xf1000529,1<<10,Sample(align=16,used=53)),
             (0xf9000677,1<<5,Sample())])
+    if name=="open_frame" and 0x3840152a in words:
+        cases=[(0xeb180288,1<<5,Sample()),(0x394003e8,1<<10,Sample()),
+               (0x3840152a,1<<5,Sample(align=16,used=53)),(0xf1000508,1<<10,Sample(align=16,used=53)),
+               (0xf9000678,1<<5,Sample())]
+    if name == "open_frame" and "inspect_header_bounded" in ids:
+        # Passing another maximum changes which otherwise valid headers open.
+        cases.append((0x52a08002, 1 << 5, Sample()))
     class Mutant:
         def __init__(self,data): self.data=data
         def symbol(self,symbol):
@@ -280,6 +298,8 @@ def mutation_controls(image,entry,ids,name):
 
 
 def verify(image,entries,ids,name,folder):
+    bounded = "inspect_header_bounded" in ids
+    require(not (name == "inspect_header" and bounded), "the streaming header checker owns this wrapper")
     proof,count,paths=generate(image,entries[name],ids,name)
     if name=="open_frame":
         padding(Path(folder)/"padding")
@@ -287,12 +307,14 @@ def verify(image,entries,ids,name,folder):
     return {"name":"frame::"+name,"reachable_words":count,"exhaustive_paths":paths,
             "mutation_checks":mutation_controls(image,entries[name],ids,name),
             "domain":"valid Darwin slice and indirect Option return ABI, all input lengths and byte values",
-            "assumes":["frame::read_word"] if name=="inspect_header" else ["frame::inspect_header","_mk_crc64_xz_copy"]}
+            "assumes":["frame::read_word"] if name=="inspect_header" else [
+                "frame::inspect_header_bounded" if bounded else "frame::inspect_header","_mk_crc64_xz_copy"]}
 
 
 def run(image,core,out):
     entries,ids=bind(image,core)
-    return [verify(image,entries,ids,n,Path(out)/n) for n in ("inspect_header","open_frame")]
+    names = ("open_frame",) if "inspect_header_bounded" in ids else ("inspect_header", "open_frame")
+    return [verify(image,entries,ids,n,Path(out)/n) for n in names]
 
 
 if __name__=="__main__":

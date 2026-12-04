@@ -2,8 +2,8 @@
 //! declares and charges, the effects reachable from the entry point, and the assumption
 //! ledger (`kotowari/00-charter.md` §4.1, `kotowari/01-language.md` §5.2).
 //!
-//! Exit status 1 when the audit finds something every release refuses: a capability used but
-//! not granted (already a check error), or a non-empty assumption ledger.
+//! Exit status 1 when the audit finds a capability used without a grant or a non-empty
+//! assumption ledger. Both conditions prevent compilation.
 
 use super::{Ctx, FAILURE, SUCCESS};
 use crate::codes;
@@ -26,7 +26,7 @@ pub fn run(ctx: &Ctx) -> i32 {
     for f in &fx.per_fn {
         text.push_str(&format!("  {}: uses [{}], charged [{}]\n", f.name, names(&f.declared).join(", "), names(&f.charged).join(", ")));
     }
-    let ledger = match crate::prove::generate(&pkg) {
+    let ledger = match crate::prove::generate_goals(&pkg) {
         Ok(g) => g.obligations.ledger,
         Err(d) => {
             ctx.diags(&d, &pkg.map);
@@ -38,7 +38,7 @@ pub fn run(ctx: &Ctx) -> i32 {
         text.push_str(&format!("  {} {} at {}: {}\n", e.kind.as_str(), e.id, pkg.location(e.span).unwrap_or_else(|| "<generated>".into()), e.statement));
         r.diagnostic(
             &Diagnostic::error(codes::LEDGER_ENTRY, e.span, format!("assumption ledger: {} `{}`: {}", e.kind.as_str(), e.id, e.statement))
-                .with_note("every release requires an empty ledger, whether or not the entry is used"),
+                .with_note("the compiler requires an empty ledger, whether or not the entry is used"),
             &pkg.map,
         );
     }

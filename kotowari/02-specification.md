@@ -421,8 +421,8 @@ policy.
 
 | Construct | What is assumed | Ledger kind | 0.1 |
 | --- | --- | --- | --- |
-| `axiom name(…) requires … ensures …;` | the proposition; usable like a lemma | `axiom` | yes, never in release |
-| `assume φ;` | `φ` at that point | `assume` | yes, never in release |
+| `axiom name(…) requires … ensures …;` | the proposition; usable like a lemma in proof diagnostics | `axiom` | proof diagnostics only |
+| `assume φ;` | `φ` at that point | `assume` | proof diagnostics only |
 | `trusted fn` | the function's contract; record contract, effects, body hash, origin | `trusted` | future |
 | `extern fn` | the contract of one ABI symbol in one provider artifact; record calling convention, layout, provider digest | `extern` | future |
 
@@ -430,7 +430,7 @@ An `axiom` and an `assume` never extend the logic. Each enters a goal only as an
 hypothesis of that goal — an inconsistent axiom can make the goals that use it provable, but
 it cannot corrupt the definitions every goal is stated over, and it cannot hide: every
 `axiom` item and every `assume` statement is in the ledger whether or not anything uses it,
-and a release requires the ledger to be empty (ch. 00 §4.1). Dependence is tracked by item:
+and the compiler requires an empty ledger (ch. 00 §4.1). Dependence is tracked by item:
 an obligation is `assumed` if its item, or anything its item transitively calls, contains an
 `assume` or calls an `axiom`.
 

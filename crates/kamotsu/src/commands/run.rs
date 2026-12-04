@@ -1,5 +1,5 @@
-//! `kamotsu run`: execute the entry point in the reference interpreter, with contracts checked
-//! dynamically (`kotowari/05-toolchain.md` §8). Standard output is the program's output.
+//! `kamotsu run`: establish the compiler's proofs, then execute the entry point in the
+//! reference interpreter with dynamic contract checks. Standard output is the program's output.
 //!
 //! Exit status: the program's own status on a normal return; on a fault the status the checked
 //! native build uses for that class (101 bounds, 102 overflow, 103 div_zero, 104 shift, 105
@@ -29,7 +29,11 @@ pub fn run(ctx: &Ctx) -> i32 {
         r.diagnostic(&Diagnostic::error(codes::SOURCE, Span::DUMMY, "a source library has no entry point; run a binary consumer or use kamotsu test"), &pkg.map);
         return FAILURE;
     }
-    let interp = match Interpreter::new(pkg.program()) {
+    let verified = match crate::compiler::check(ctx, &pkg) {
+        Ok(verified) => verified,
+        Err(status) => return status,
+    };
+    let interp = match Interpreter::new(verified.program()) {
         Ok(i) => i,
         Err(e) => {
             r.diagnostic(&Diagnostic::error(codes::INTERPRETER, Span::DUMMY, e.to_string()), &pkg.map);

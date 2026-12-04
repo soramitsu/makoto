@@ -135,7 +135,8 @@ int main(void) {
 
     /* Each polynomial fold is linear, including the reflected wire update
      * after removing its constant init/xorout. Check every basis bit. */
-    const size_t lengths[] = {8, 16, 24, 25, 26, 27, 28, 29, 30, 31, 32, 64, 112, 120, 127,
+    const size_t lengths[] = {8, 9, 10, 11, 12, 13, 14, 15,
+                              16, 24, 25, 26, 27, 28, 29, 30, 31, 32, 64, 112, 120, 127,
                               128, 144, 240, 248, 255, 256, 385, 545};
     uint8_t basis[545] = {0};
     for (size_t i = 0; i < sizeof(lengths)/sizeof(lengths[0]); ++i) {

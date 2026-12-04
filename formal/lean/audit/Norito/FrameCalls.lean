@@ -19,7 +19,10 @@ positive payload copy/checksum all fall in their live byte loans. -/
 theorem frame (base cap start n srcLen : Nat) (live : base+cap < 2^64)
     (header : 40 ≤ start) (fits : start+n ≤ cap) (reads : n ≤ srcLen) :
     23+8 ≤ cap ∧ 31+8 ≤ cap ∧ 40+(start-40) ≤ cap ∧
-    base+start+n < 2^64 ∧ ∀ i, i<n → i<srcLen ∧ start+i<cap := by omega
+    base+start+n < 2^64 ∧ ∀ i, i<n → i<srcLen ∧ start+i<cap := by
+  refine ⟨by omega, by omega, by omega, by omega, ?_⟩
+  intro i inside
+  constructor <;> omega
 
 /-- In-place sealing and opening compute the payload length by subtracting a
 checked start from an exact, in-bounds used length. -/
@@ -44,7 +47,10 @@ theorem literal (cap tag body : W) (overhead : (6:W) ≤ cap) (first : tag ≤ c
   have b := room tag body (cap-6) first second
   rw [BitVec.toNat_sub_of_le overhead] at b
   change tag.toNat+body.toNat ≤ cap.toNat-6 at b
-  omega
+  refine ⟨by omega, ?_, ?_, ?_⟩
+  all_goals
+    intro i inside
+    omega
 
 /-- The reader's two guards make the colon, tag comparisons, UTF-8 end
 offset, checksum and four suffix reads valid, including zero-length tags. -/
@@ -52,6 +58,8 @@ theorem parse (cap tag : W) (fixed : (7:W) ≤ cap) (fits : tag ≤ cap-7) :
     tag.toNat < cap.toNat ∧ tag.toNat+1 ≤ cap.toNat-5 ∧
     (∀ i, i<4 → cap.toNat-5+1+i < cap.toNat) := by
   have h : 7+tag.toNat ≤ cap.toNat := room 7 tag cap fixed fits
+  refine ⟨by omega, by omega, ?_⟩
+  intro i inside
   omega
 
 open Lean in
@@ -59,6 +67,6 @@ run_cmd do
   for name in [``room,``frame,``inplace,``literal,``parse] do
     for ax in ← collectAxioms name do
       unless #[`propext,`Classical.choice,`Quot.sound].contains ax do
-        throwError "unexpected frame call-domain axiom {ax}"
+        throwError "unexpected frame call-domain assumption {ax}"
 
 end Norito.FrameCalls

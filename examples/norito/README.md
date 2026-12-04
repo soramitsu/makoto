@@ -2,25 +2,25 @@
 
 This package reads and writes uncompressed Norito v1 frames in the fixed, compact and dense layouts. The codec, CRC64-XZ and schema digest are implemented in Makoto. The Rust reference is a test dependency. The package uses caller-owned buffers and returns `None` for malformed input, a value outside the wire type's range, or insufficient destination space.
 
-From the Makoto repository root, fetch the [pinned libraries](../../libraries/README.md), then run the sample and comparison.
+From the Makoto repository root, fetch the pinned libraries and measure current native proof coverage. [Pinned libraries](../../libraries/README.md)
 
 ```sh
 python3 libraries/checkout.py
 cargo build --locked -p kamotsu
-target/debug/kamotsu --package examples/norito run
-target/debug/kamotsu --package libraries/norito test --native
-python3 examples/norito/conformance/compare.py --iroha ../iroha
+target/debug/kamotsu --package libraries/norito proof-coverage
 ```
 
-The sample frames and decodes the UTF-8 string `Norito 誠` under Rust's `alloc::string::String` identity. The comparison tool asks the local Rust crate to generate frames, encodes the same typed values independently in Makoto, compares every byte, and sends the Makoto output to the Rust typed decoder. It also presents corrupted frames and malformed payloads with valid checksums to both implementations.
+The sample frames and decodes the UTF-8 string `Norito 誠` under Rust's `alloc::string::String` identity. Signed Norito revision `00df9543` passed independent source verification. Consumer programs also pass their own proof gate before native code emission. [Source verification and reproduction](../../docs/native-proof-tasks.md)
 
-Both the Makoto interpreter and the checked native executable matched 102 Rust frames byte for byte across the three layouts and agreed on 18 rejections. The set includes empty collections, 127- and 128-byte strings, a derived enum with tag 300, and a map with numeric keys.
+The proof-gated release conformance driver passed all 2,920 obligations. It independently encoded typed values in Makoto and Rust, compared every frame byte, and sent each implementation's output to the other decoder. Against Iroha Rust revision `89227f74` it matched 102 binary frames and ten text literals. Both implementations rejected the same 18 malformed binary inputs and thirteen malformed literals. [Conformance driver](conformance/compare.py)
 
-Both Makoto modes also matched ten Rust text literals byte for byte and agreed on thirteen rejected spellings in the December 3, 2026 comparison. This run used the local Rust checkout with canonical checksum parsing and Zstandard dictionary building enabled. Both formatters accept an empty body and both parsers require a nonempty body. A checksum has four uppercase ASCII hexadecimal digits, including leading zeroes. Both parsers accept `x:6#01FE` and reject `x:6#+1FE`. The valid cases cover CRC values `0000` and `FFFF`. The Rust snapshot used for the original Norito certificate accepted a leading plus sign. The current Rust parser checks each checksum digit against the documented alphabet.
+The Makoto interpreter, checked native executable and release native executable each matched 102 Rust frames byte for byte across the three layouts and agreed with Rust on all 18 binary rejections. The set includes empty collections, 127- and 128-byte strings, a derived enum with tag 300, and a map with numeric keys.
+
+All three Makoto modes also matched ten Rust text literals byte for byte and agreed with Rust on thirteen rejected spellings. This run used the local Rust checkout with canonical checksum parsing and Zstandard dictionary building enabled. Both formatters accept an empty body and both parsers require a nonempty body. A checksum has four uppercase ASCII hexadecimal digits, including leading zeroes. Both parsers accept `x:6#01FE` and reject `x:6#+1FE`. The valid cases cover CRC values `0000` and `FFFF`. The Rust snapshot used for the original Norito certificate accepted a leading plus sign. The current Rust parser checks each checksum digit against the documented alphabet.
 
 ## Using the codec
 
-Declare the codec under `[dependencies]` in the consuming `Kamotsu.toml` with `norito = { path = "../../libraries/norito" }`, adjusting the relative path for your project. Kamotsu resolves the codec and its SHA-256 and UTF-8 dependencies for interpreted and checked native execution. [Example manifest](Kamotsu.toml) · [Example entry point](src/main.mkt)
+Declare the codec under `[dependencies]` in the consuming `Kamotsu.toml` with `norito = { path = "../../libraries/norito" }`, adjusting the relative path for your project. The compiler resolves the codec and its SHA-256 and UTF-8 dependencies as part of the complete program it must verify. A library proof does not discharge new obligations in its consumer. [Example manifest](Kamotsu.toml) · [Example entry point](src/main.mkt)
 
 | Module | Public interface |
 | --- | --- |
@@ -46,26 +46,20 @@ The package targets the uncompressed binary format. Rust also provides Zstandard
 
 ## Verification
 
-The [signed Norito revision](https://github.com/soramitsu/makoto-norito/tree/5d44e69281dcc1b52056e0fe1913ba0489f5c8ad) passed all **2,747 source obligations** with none assumed or open. The package requires memory safety, arithmetic safety, functional correctness, concurrency safety and verified dependencies. The proof covers the declared contracts, including SHA-2, SIMD UTF-8, tests and examples.
+Source verification of signed Norito revision `00df9543`, SHA-2 revision `cd075577` and SIMD UTF-8 revision `09845600` regenerated 2,804 obligations across 409 source files. Saniwa independently replayed every proof object, reported zero open obligations and an empty assumption ledger, and reproduced the canonical Core library byte for byte. The Core identity is `sha256:f578fa16548253868a9e55483144320685cb8c29185eaa7d3a96c55f2ba6c79b`. This S0 certificate covers the declared source contracts, dependencies, tests and examples.
 
-With automatic CRC-16 selection and grouped ARM64 copies enabled in the compiler, a fresh checkout of the three signed library revisions regenerated all 2,747 goals from 396 source files. Independent verification replayed every proof without search or cached verdicts and reproduced the canonical Core artifact byte for byte. The certificate is `sha256:a4a35d2ad329cc30b06c5854994f541d511fa4597dc8cbed3b3b4ab020e562b8` for toolchain `sha256:acf10288a80aabfc67c9c6640d40831c18684879532d0c15740afe0fcdb30542`. The [signed source verification guide](https://github.com/soramitsu/makoto-norito/tree/5d44e69281dcc1b52056e0fe1913ba0489f5c8ad#norito-source-verification) lists the contracts by module and gives the replay commands.
-
-At stage S0, native code generation remains trusted. Separate Lean proofs cover the [literal CRC-16 kernels](../../formal/lean/README.md#norito-literal-crc-16) and the [ARM64 copy and checksum lanes](../../formal/lean/README.md#grouped-crc64-copies-on-arm64).
-
-The [linked ARM64 verifier](../../formal/native/README.md) replays the source certificate and checks the actual Darwin library instructions. All 11,400 instructions in its 150 linked routines passed the control-flow and stack checks. The checked call graph has at most four nested internal calls. Its largest combined frame uses 131,504 bytes in the owned Text test, excluding stack used inside Darwin imports. All 147 concrete Core entries, including 82 public entries and 28 tests, passed their return and memory-effect checks on the recorded input domains. The three additional native routines have checks for the library entry adapter, CRC64 copy and literal validation cache. Saniwa also replays thirteen native proof objects bound to the exact image, canonical Core and Ofuda. A separate release-mode run checked control flow and stack use for all 11,141 instructions and established return proofs for 23 of 147 Core entries. Whole-package S3 remains open for the remaining release functions, call-domain composition, progress and fault correspondence, and replay of the full native witness for the shipped artifact.
+On the optimized Darwin ARM64 library `a6eb2198…e4cb50`, entry progress proofs and return and memory-effect checks cover all 153 concrete Core entries and all three generated routines under the recorded input and ABI conditions. The interprocedural checks cover all 195 internal transfers, 60 direct Darwin calls and both stack probes. The optimized compact String encoder also has an entry-to-return proof in the exact timed executable. Package-wide S3 still requires composing the source contracts, native execution, memory effects and fault behavior into a complete Saniwa-replayable witness. [Native verification and reproduction commands](../../formal/native/README.md)
 
 ## Performance comparison
 
-The [native benchmark](benchmark/README.md) compares checked Makoto with the Rust implementation on prepared 64-byte and 4,096-byte payloads. It checks complete frames before timing. Pass `--read` for borrowed validation, or `--portable` to compare both implementations with hardware CRC disabled. Run it from the repository root.
+The release compiler recognizes the CRC loop and selects hardware acceleration automatically. The benchmark checks complete frames from both languages before timing them.
 
-The [typed string comparison](benchmark/typed.md) measures complete frames with prevalidated inputs on both sides, raw bytes on both sides and borrowed reads. On the M4 Max, seven fresh processes each encoded 26 prevalidated ASCII and multilingual cases from 64 to 65,492 bytes. Makoto had lower median thread CPU and elapsed times in all 182 comparisons. The per-case median CPU speedups ranged from 1.40× to 2.90×. Both timings exclude constructing the owned input and reuse the output buffer.
+The native benchmark compares checked Makoto with the Rust implementation on prepared 64-byte and 4,096-byte payloads. It checks complete frames before timing. It supports borrowed validation via `--read` and a comparison with hardware CRC disabled via `--portable`. [Native benchmark](benchmark/README.md)
+
+On the M4 Max, both codecs encoded complete compact frames from prevalidated owned strings and reused their output buffers. The proof-gated Makoto release executable beat Rust on the median thread CPU and elapsed times for each of the 44 size and text combinations in the repeat measurement. All 272 process/case medians also favored Makoto on both clocks. Median CPU speedups across processes ranged from 3.20× to 4.54× for 0–63 bytes and 1.48× to 3.49× for 64–65,492 bytes. An earlier run on the same executable included four elapsed-time losses among its process/case medians. [Benchmark method and timings](benchmark/typed.md#release-mode-prevalidated-strings)
 
 For repeated writes, initialize `let mut value = text::empty();` and check the Boolean returned by `text::assign(&mut value, &bytes)`. Success validates and copies the input once. Failure preserves the previous value. Pass `&value` to `encoder::write_text` or `text::write`. Each value reserves 65,535 bytes plus a length and padding. Use `encoder::write_string` when retaining that storage would cost more than validating the next write. Makoto source verification bounds each slice at 65,535 bytes. A compact String frame with a 40-byte header and a three-byte length therefore fits up to 65,492 text bytes in one output slice.
 
 The [literal benchmark](benchmark/literal.md) measures formatting and borrowed parsing with both raw bytes and prevalidated Rust strings. Its scalar control runs the checked Makoto bit loop from the same generated C.
 
 The [Receipt benchmark](benchmark/typed_batch.md) writes compact records with a changing counter and a shared text field. With validated inputs on both sides, 32 receipts with 4 KiB of multilingual text took 143.25 ns of thread CPU time per frame in Makoto and 357.56 ns in Rust on the M4 Max. Each frame has its own checksum.
-
-```sh
-python3 examples/norito/benchmark/compare.py --iroha ../iroha
-```

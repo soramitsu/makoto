@@ -191,8 +191,8 @@ fn ensures_definedness_assumes_preserved_slice_length() {
     assert_eq!(
         b.goal_names[1].statement,
         "∀ (x0_a : List Int) (x1_a : List Int) (b0_i : Int),\n  \
-         (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_a)) ∧ (((Makoto.Seq.len x0_a) ≤ (65535 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_a)) → (((0 : Int) ≤ (Makoto.Seq.get x0_a w0)) ∧ ((Makoto.Seq.get x0_a w0) ≤ (255 : Int))))))) →\n  \
-         (h2 : ((0 : Int) ≤ (Makoto.Seq.len x1_a)) ∧ (((Makoto.Seq.len x1_a) ≤ (65535 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x1_a)) → (((0 : Int) ≤ (Makoto.Seq.get x1_a w0)) ∧ ((Makoto.Seq.get x1_a w0) ≤ (255 : Int))))))) →\n  \
+         (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_a)) ∧ (((Makoto.Seq.len x0_a) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_a)) → (((0 : Int) ≤ (Makoto.Seq.get x0_a w0)) ∧ ((Makoto.Seq.get x0_a w0) ≤ (255 : Int))))))) →\n  \
+         (h2 : ((0 : Int) ≤ (Makoto.Seq.len x1_a)) ∧ (((Makoto.Seq.len x1_a) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x1_a)) → (((0 : Int) ≤ (Makoto.Seq.get x1_a w0)) ∧ ((Makoto.Seq.get x1_a w0) ≤ (255 : Int))))))) →\n  \
          (h3 : (Makoto.Seq.len x1_a) = (Makoto.Seq.len x0_a)) →\n  \
          (h4 : ((0 : Int) ≤ b0_i) ∧ (b0_i < (Makoto.Seq.len x1_a))) →\n  \
          ((0 : Int) ≤ b0_i) ∧ (b0_i < (Makoto.Seq.len x0_a))"

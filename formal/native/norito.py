@@ -66,12 +66,36 @@ def snapshot_source(folder, ofuda, artifact):
     return local_cert, local_core
 
 
-def build(folder, compiler, ofuda, artifact):
+def source_obligations(compiler, package, certificate):
+    """Bind the emitting compiler's propositions and source definitions to the Ofuda."""
+    output = command([compiler, "--message-format", "json", "obligations", package],
+                     stdout=subprocess.PIPE).stdout
+    records = [json.loads(line) for line in output.splitlines()]
+    fields = ("id", "class", "span", "depends_on", "goal")
+
+    def statements(rows):
+        return [{key: row[key] for key in fields} for row in rows]
+
+    emitted = statements(row for row in records if row["kind"] == "obligation")
+    signed = statements(certificate["obligations"])
+    require(emitted == signed and len({r["id"] for r in emitted}) == len(signed),
+            "native emitter's ordered source obligations differ from the Ofuda")
+    definitions = certificate["definitions"]
+    # This CLI version reports the definitions digest and ledger in its Ukehi status.
+    summary = f"generated {len(signed)} obligations (definitions {definitions}); ledger: 0 entries"
+    require(any(r.get("kind") == "status" and r.get("component") == "Ukehi" and
+                r.get("message") == summary for r in records),
+            "native emitter's definitions or assumption ledger differ from the Ofuda")
+    return {"count": len(signed), "definitions": definitions,
+            "ordered_statements_sha256": sha(json.dumps(emitted, separators=(",", ":"), sort_keys=True).encode())}
+
+
+def build(folder, compiler, ofuda, artifact, *, package=PACKAGE, release=False):
     folder.mkdir(parents=True, exist_ok=True)
     cert_bytes = ofuda.read_bytes()
     cert = json.loads(cert_bytes)
-    core_bytes = command([compiler, "emit-core", PACKAGE], stdout=subprocess.PIPE).stdout
-    canonical = core_bytes.removesuffix(b"\n")
+    core_bytes = command([compiler, "emit-core", package], stdout=subprocess.PIPE).stdout
+    canonical = artifact.read_bytes()
     require(
         cert["package"]["name"] == "norito"
         and cert["package"]["kind"] == "lib"
@@ -83,14 +107,16 @@ def build(folder, compiler, ofuda, artifact):
         "expected a fully proved Norito source certificate",
     )
     require(
-        canonical == artifact.read_bytes()
+        core_bytes == canonical + b"\n"
         and digest("core", canonical) == cert["core"]
         and digest("artifact", canonical) == cert["artifact"]["digest"],
         "generated Core differs from the source certificate or library artifact",
     )
+    source_goals = source_obligations(compiler, package, cert)
     core = json.loads(canonical)
     (folder / "library.core.json").write_bytes(core_bytes)
-    generated = command([compiler, "emit-c", PACKAGE], stdout=subprocess.PIPE).stdout
+    mode = ["--release"] if release else []
+    generated = command([compiler, "emit-c", *mode, package], stdout=subprocess.PIPE).stdout
     (folder / "library.c").write_bytes(generated)
     # Give every generated function a stable address at the ABI boundary while
     # allowing ordinary optimization and inlining within its body.
@@ -110,6 +136,7 @@ def build(folder, compiler, ofuda, artifact):
     meta = {
         "source_certificate": digest("ofuda", cert_bytes),
         "canonical_core": cert["core"],
+        "emitter_source_obligations": source_goals,
         "toolchain": cert["toolchain"]["build"],
         "compiler_sha256": sha(compiler.read_bytes()),
         "generated_c_sha256": sha(generated),

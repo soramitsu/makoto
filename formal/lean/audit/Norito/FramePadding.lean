@@ -65,6 +65,6 @@ run_cmd do
   for name in [``checked,``addresses,``tag_checked] do
     for ax in ← collectAxioms name do
       unless #[`propext, `Classical.choice, `Quot.sound].contains ax do
-        throwError "unapproved axiom {ax}"
+        throwError "unapproved assumption {ax}"
 
 end Norito.FramePadding

@@ -1,0 +1,421 @@
+//! Advisory native witness store. A lease covers one producer key, from lookup through
+//! checked publication. No package path, timestamp or cached verdict enters a proof.
+use crate::native_proof;
+use crate::prove::{Generated, Outcome};
+use crate::report::Reporter;
+use makoto_base::{digest, to_canonical, Digest, DigestKind};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CacheStatus {
+    Hit,
+    Miss,
+    Rejected,
+    Disabled,
+    Unavailable,
+}
+
+/// Observations of actual search, replay, and I/O for one regenerated obligation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct WitnessUse {
+    pub key: Digest,
+    pub status: CacheStatus,
+    pub searched: bool,
+    pub replays: usize,
+    pub stored: bool,
+    pub bytes_read: usize,
+    pub bytes_written: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct WitnessRun {
+    pub directory: Option<PathBuf>,
+    pub goals: BTreeMap<String, WitnessUse>,
+}
+
+impl WitnessRun {
+    pub fn report(&self, reporter: &Reporter, package: &str) {
+        let goals = self.goals.values();
+        let searches = goals.clone().filter(|g| g.searched).count();
+        let replays = goals.clone().map(|g| g.replays).sum::<usize>();
+        let cache_hits = goals
+            .clone()
+            .filter(|g| g.status == CacheStatus::Hit)
+            .count();
+        let rejected = goals
+            .clone()
+            .filter(|g| g.status == CacheStatus::Rejected)
+            .count();
+        let bytes_read = goals.clone().map(|g| g.bytes_read).sum::<usize>();
+        let bytes_written = goals.map(|g| g.bytes_written).sum::<usize>();
+        reporter.status("Kamotsu", format!(
+            "native witnesses for {package}: {searches} searches, {replays} replays, {cache_hits} cache hits, {rejected} rejected candidates"
+        ));
+        reporter.record(
+            "witness-cache",
+            json!({
+                "package": package, "profile": native_proof::PROFILE,
+                "searches": searches, "replays": replays, "cache_hits": cache_hits,
+                "rejected": rejected, "bytes_read": bytes_read, "bytes_written": bytes_written,
+            }),
+        );
+    }
+
+    pub fn trim_after_writes(&self) {
+        if let Some(dir) = &self.directory {
+            if self.goals.values().any(|g| g.stored) {
+                let budget = std::env::var("KAMOTSU_WITNESS_CACHE_BYTES")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(256 << 20);
+                trim(dir, budget);
+            }
+        }
+    }
+}
+
+pub(crate) fn default_root() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".cache"))
+        })
+        .map(|p| p.join("kamotsu"))
+}
+
+pub(crate) fn directory(root: &Path) -> PathBuf {
+    let dir = root.join("witnesses/v1");
+    // Resolve the same store identity on its first write and on later reads, even
+    // when an ancestor is a symlink (for instance /tmp on macOS).
+    let _ = fs::create_dir_all(&dir);
+    fs::canonicalize(&dir)
+        .or_else(|_| std::path::absolute(&dir))
+        .unwrap_or(dir)
+}
+
+fn key(toolchain: Digest, base: Digest, id: &str, goal: Digest) -> Digest {
+    let fields = json!([
+        "makoto.witness-key.v1",
+        toolchain,
+        native_proof::PROFILE,
+        native_proof::PORTFOLIO,
+        base,
+        id,
+        goal
+    ]);
+    digest(
+        DigestKind::Tool,
+        to_canonical(&fields)
+            .expect("canonical witness key")
+            .as_bytes(),
+    )
+}
+
+/// The directory inode is the per-object lock. GC may unlink an idle directory, so a
+/// waiting producer checks that it acquired the inode which is still at this path.
+struct Slot {
+    path: PathBuf,
+    _lease: File,
+}
+
+impl Slot {
+    fn acquire(root: &Path, key: Digest) -> io::Result<Self> {
+        let path = root.join(key.to_hex());
+        loop {
+            fs::create_dir_all(&path)?;
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid witness key directory",
+                    ))
+                }
+            }
+            let file = match File::open(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            file.lock()?;
+            if same_directory(&file, &path)? {
+                return Ok(Self { path, _lease: file });
+            }
+        }
+    }
+
+    fn read(&self) -> io::Result<Vec<u8>> {
+        let path = self.path.join("evidence");
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() || meta.len() > native_proof::MAX_EVIDENCE_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid witness cache entry",
+            ));
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(native_proof::MAX_EVIDENCE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > native_proof::MAX_EVIDENCE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize witness cache entry",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn publish(&self, bytes: &[u8]) -> io::Result<()> {
+        // Only the holder can write here. A crashed publisher may have left staging.
+        let temp = self.path.join(".staging");
+        match fs::remove_file(&temp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut file = File::create_new(&temp)?;
+        file.write_all(bytes)?;
+        drop(file);
+        fs::rename(temp, self.path.join("evidence"))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // Clean staging after failed publication. An empty key for an open goal
+        // must not retain a directory forever. Waiting producers recheck its inode.
+        let _ = fs::remove_file(self.path.join(".staging"));
+        if !self.path.join("evidence").exists() {
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
+fn same_directory(file: &File, path: &Path) -> io::Result<bool> {
+    let current = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    if !current.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected witness key directory",
+        ));
+    }
+    let held = file.metadata()?;
+    Ok((held.dev(), held.ino()) == (current.dev(), current.ino()))
+}
+
+pub(crate) fn attempt(
+    directory: Option<&Path>,
+    toolchain: Digest,
+    definitions: &ukehi::DefinitionBodies,
+    g: &Generated,
+    base: Digest,
+    i: usize,
+) -> (Outcome, WitnessUse) {
+    let goal = &g.bundle.goal_names[i];
+    let key = key(toolchain, base, &goal.id, goal.digest);
+    let slot = directory.and_then(|dir| Slot::acquire(dir, key).ok());
+    let mut used = WitnessUse {
+        key,
+        status: if directory.is_some() {
+            CacheStatus::Unavailable
+        } else {
+            CacheStatus::Disabled
+        },
+        stored: false,
+        searched: false,
+        replays: 0,
+        bytes_read: 0,
+        bytes_written: 0,
+    };
+    if let Some(slot) = &slot {
+        used.status = match slot.read() {
+            Ok(bytes) => {
+                used.bytes_read = bytes.len();
+                used.replays += 1;
+                let mut outcome = native_proof::replay(definitions, g, base, i, &bytes);
+                match &mut outcome {
+                    Outcome::Accepted { cached, .. } => {
+                        *cached = true;
+                        used.status = CacheStatus::Hit;
+                        return (outcome, used);
+                    }
+                    Outcome::Open {
+                        reason: ukehi::OpenReason::Inconclusive,
+                        ..
+                    } => {
+                        // Keep the candidate on an infrastructure failure. Fresh search
+                        // may find a witness the checker can replay on this host.
+                        CacheStatus::Unavailable
+                    }
+                    Outcome::Open { .. } => CacheStatus::Rejected,
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => CacheStatus::Miss,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => CacheStatus::Rejected,
+            Err(_) => CacheStatus::Unavailable,
+        };
+        if used.status == CacheStatus::Rejected {
+            let _ = fs::remove_file(slot.path.join("evidence"));
+        }
+    }
+    used.searched = true;
+    let result = native_proof::search(definitions, g, base, i, &mut used.replays);
+    if let (Some(slot), Outcome::Accepted { evidence, .. }) = (slot, &result) {
+        if slot.publish(evidence).is_ok() {
+            used.stored = true;
+            used.bytes_written = evidence.len();
+        }
+    }
+    (result, used)
+}
+
+/// Oldest-published objects are reclaimed first. A busy key is skipped until a later pass.
+fn trim(root: &Path, budget: u64) {
+    // Concurrent size scans could each evict more than necessary. This lease covers
+    // only collectors. Reading, producing and publishing witnesses use per-key leases.
+    let Ok(collector) = File::open(root) else {
+        return;
+    };
+    if collector.lock().is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut objects = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if name.len() != 64
+            || !name.iter().all(u8::is_ascii_hexdigit)
+            || !entry.file_type().is_ok_and(|ty| ty.is_dir())
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(path.join("evidence")) else {
+            // A producer could have exited between staging and publication. A
+            // live producer holds this directory lease and keeps its staging.
+            if let Some(_lease) = try_lease(&path) {
+                let _ = fs::remove_file(path.join(".staging"));
+                let _ = fs::remove_dir(&path);
+            }
+            continue;
+        };
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+            objects.push((
+                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                path,
+                meta.len(),
+            ));
+        }
+    }
+    if total <= budget {
+        return;
+    }
+    objects.sort_unstable();
+    for (_, path, size) in objects {
+        if total <= budget {
+            break;
+        }
+        let Some(_lease) = try_lease(&path) else {
+            continue;
+        };
+        if fs::remove_file(path.join("evidence")).is_ok() {
+            total = total.saturating_sub(size);
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+fn try_lease(path: &Path) -> Option<File> {
+    let file = File::open(path).ok()?;
+    file.try_lock().ok()?;
+    same_directory(&file, path).ok()?.then_some(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_key_binds_toolchain_base_goal_and_obligation() {
+        let first = Digest([1; 32]);
+        let other = Digest([2; 32]);
+        let original = key(first, first, "a", first);
+        assert_eq!(original, key(first, first, "a", first));
+        assert_ne!(original, key(other, first, "a", first));
+        assert_ne!(original, key(first, other, "a", first));
+        assert_ne!(original, key(first, first, "b", first));
+        assert_ne!(original, key(first, first, "a", other));
+    }
+
+    #[test]
+    fn concurrent_producers_publish_once_and_active_leases_survive_trim() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = crate::native::WorkDir::create(&std::env::temp_dir()).unwrap();
+        let root = temp.path();
+        let key = Digest([5; 32]);
+        let producers = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let slot = Slot::acquire(root, key).unwrap();
+                    match slot.read() {
+                        Ok(bytes) => assert_eq!(bytes, b"candidate"),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            producers.fetch_add(1, Ordering::Relaxed);
+                            slot.publish(b"candidate").unwrap();
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                });
+            }
+        });
+        assert_eq!(producers.load(Ordering::Relaxed), 1);
+        let held = Slot::acquire(root, key).unwrap();
+        let other = Slot::acquire(root, Digest([6; 32])).unwrap();
+        other.publish(b"other").unwrap();
+        let other_path = other.path.clone();
+        drop(other);
+        trim(root, 0);
+        assert!(!other_path.exists());
+        assert_eq!(held.read().unwrap(), b"candidate");
+        drop(held);
+        trim(root, 0);
+        assert!(!root.join(key.to_hex()).exists());
+    }
+
+    #[test]
+    fn rejects_oversize_and_linked_objects_before_replay() {
+        let temp = crate::native::WorkDir::create(&std::env::temp_dir()).unwrap();
+        let slot = Slot::acquire(temp.path(), Digest([3; 32])).unwrap();
+        let evidence = slot.path.join("evidence");
+        let oversized = File::create_new(&evidence).unwrap();
+        oversized
+            .set_len(native_proof::MAX_EVIDENCE_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(slot.read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(&evidence).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &evidence).unwrap();
+        assert_eq!(slot.read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+}

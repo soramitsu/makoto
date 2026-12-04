@@ -1,7 +1,7 @@
 """Check optimized digest and schema-hash callers, including their inlined stream loops."""
 
 import argparse
-import hashlib
+from core_binding import binding_digest
 import json
 import os
 from pathlib import Path
@@ -92,6 +92,7 @@ class Digest(Machine):
 
         def move(op):
             d, n, m = op & 31, op >> 5 & 31, op >> 16 & 31
+            require(d != 31, "streaming setup changes SP or discards its result")
             if op & 0xFFC00000 in (0x91000000, 0xD1000000):
                 rr[d] = plus(
                     Ptr("stack", self.sp) if n == 31 else rr[n],
@@ -99,7 +100,7 @@ class Digest(Machine):
                 )
             elif op & 0xFFE0FFE0 == 0xAA0003E0:
                 rr[d] = rr[m]
-            elif op & 0xFF800000 in (0x52800000, 0xD2800000):
+            elif op & 0xFFE00000 in (0x52800000, 0xD2800000):
                 rr[d] = op >> 5 & 65535
             else:
                 raise ValueError("unexpected streaming-loop setup")
@@ -110,35 +111,52 @@ class Digest(Machine):
         require(code[k] == 0x14000003, "invalid loop head")
         h = k + 1
         counter = code[h] & 31
+        masked = code[h + 2] == {64: 0x92401509, 128: 0x92401909}[self.width]
+        body = h + int(masked)
+        byte_reg, index_reg = (10, 9) if masked else (9, 8)
         require(
             code[h] == 0xF1000400 | (counter << 5) | counter
             and rr[counter] == self.length
-            and code[h + 1] == 0x54000160
-            and stop == h + 12,
+            and code[h + 1] == (0x54000180 if masked else 0x54000160)
+            and stop == body + 12,
             "bad countdown",
         )
-        load, store = code[h + 2 : h + 4]
+        load, store = code[body + 2 : body + 4]
         require(
-            load & 0xFFFFFC1F == 0x38401409 and rr[load >> 5 & 31] == self.source,
+            load & 0xFFFFFC1F == (0x38401400 | byte_reg) and rr[load >> 5 & 31] == self.source,
             "incorrect input byte/post-increment",
         )
-        require(store & 0xFFE0FC1F == 0x38206809 and store >> 16 & 31 == 8, "incorrect byte write/index")
-        dest = rr[store >> 5 & 31]
+        require(store & 0xFFE0FC1F == (0x38206800 | byte_reg) and store >> 16 & 31 == index_reg, "incorrect byte write/index")
+        src_reg, dest_reg = load >> 5 & 31, store >> 5 & 31
+        require(
+            len({src_reg, dest_reg, counter}) == 3
+            and all(19 <= r <= 28 for r in (src_reg, dest_reg, counter)),
+            "streaming loop needs distinct callee-saved pointers and countdown",
+        )
+        dest = rr[dest_reg]
         require(
             rr[8] == len(self.domain)
-            and code[h + 4 : h + 7] == [0x91000508, 0xF100011F | (self.width << 10), 0x54FFFF41],
+            and code[body + 4 : body + 7] == [0x91000508, 0xF100011F | (self.width << 10), 0x54FFFF21 if masked else 0x54FFFF41],
             "incorrect block fill or compression threshold",
         )
-        move(code[h + 7])
-        move(code[h + 8])
-        bl = code[h + 9]
+        loop_regs = dict(rr)
+        for reg, word in enumerate(code[body + 7 : body + 9]):
+            # Both compression arguments are stable private-stack addresses.
+            require(
+                word & 0xFFC00000 in (0x91000000, 0xD1000000)
+                and word >> 5 & 31 in (29, 31)
+                and word & 31 == reg,
+                "compression argument is not a frame-relative address",
+            )
+            move(word)
+        bl = code[body + 9]
         require(
             bl >> 26 == 0x25
-            and addr + 4 * (h + 9 + signed(bl & 0x3FFFFFF, 26)) == self.compressor
+            and addr + 4 * (body + 9 + signed(bl & 0x3FFFFFF, 26)) == self.compressor
             and rr[1] == dest,
             "compressor or block argument mismatch",
         )
-        require(code[h + 10 : stop] == [0xD2800008, 0x17FFFFF5], "incorrect cursor reset")
+        require(code[body + 10 : stop] == [0xD2800008, 0x17FFFFF4 if masked else 0x17FFFFF5], "incorrect cursor reset")
         p, b = rr[0], rr[1]
         require(
             p.region == b.region == "stack"
@@ -153,14 +171,14 @@ class Digest(Machine):
             for q, bs in [(p, self.after[0]), (b, self.after[1])]:
                 for i, v in enumerate(bs):
                     self.io(plus(q, i), 1, v)
-            for reg in range(19):
-                self.reg.pop(reg, None)
-            self.reg[31] = 0
+            self.reg = loop_regs
+            self.clear()
             # The source pointer and loop counter advance to the end and zero.
             # Opaque values prevent using either as an unrelated address/counter.
             self.reg[load >> 5 & 31] = Ptr("input-end")
             self.reg[counter] = 0
             self.seen.update(range(pc + 1, stop))
+        self.masked = masked
         self.loop = True
         return stop
 
@@ -249,10 +267,8 @@ def run(img, core, out):
         and f["name"]["name"] in ("digest", "digest224", "schema_hash")
     ]
     require(
-        hashlib.sha256(
-            json.dumps([f for _, f in chosen], sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-        == "b2b7058a699815e6e818b1f57ee77a95d0a4d5eebbf0e31977ed96cc7bd02a08",
+        binding_digest(core, [f for _, f in chosen], source_locations=False)
+        == "6efa932bc5aa819f198a0bc2ba6930b348a988f6cf4a9a8ae5b38606963267b9",
         "review signed digest composition",
     )
     entries = img.core_entries(core)
@@ -270,6 +286,7 @@ def run(img, core, out):
         classes = {}
         native_map = []
         source_map = []
+        loop_forms = set()
         for tag in range(4 if base == "sha512" else 1):
             for empty in (False, True):
                 for good in (False, True) if base == "sha512" else (True,):
@@ -284,6 +301,7 @@ def run(img, core, out):
                         d.run(*entries[i])
                         d.regions["out"] = len(d.original)
                         seen.update(d.seen)
+                        loop_forms.add(d.masked)
                         require(d.loop and d.finished, "missed stream or finish")
                         if name == "schema_hash":
                             actual = bytes_le(d.reg[0], 8) + bytes_le(d.reg[1], 8)
@@ -297,14 +315,20 @@ def run(img, core, out):
                             table.append(classes.setdefault(row, len(classes)))
         require(source_map, "missing digest cases")
         width = 128 if base == "sha512" else 64
+        require(len(loop_forms) == 1, "inconsistent streaming-loop form")
+        masked = loop_forms.pop()
+        k = width.bit_length() - 1
+        bound = f" (bound : s.used < 2^{k})" if masked else ""
+        machine = f"maskedNative {k}" if masked else f"native {width}"
+        proof = f"masked_loop {k} compress input 0 n s bound" if masked else f"loop {width} compress input 0 n s"
         module.append(
             f"theorem stream{i} {{S B O : Type}} (compress : S → (Nat → B) → S) "
-            f"(input : Nat → B) (s : Norito.Native.ShaUpdate.Acc S B) (n : Nat) "
+            f"(input : Nat → B) (s : Norito.Native.ShaUpdate.Acc S B){bound} (n : Nat) "
             f"(finish : Norito.Native.ShaUpdate.Acc S B → O) : "
-            f"finish (Norito.Native.ShaUpdate.native {width} compress input 0 s n) = "
+            f"finish (Norito.Native.ShaUpdate.{machine} compress input 0 s n) = "
             f"finish ((List.range' 0 n).foldl (fun t j => "
             f"Norito.Native.ShaUpdate.step {width} compress t (input j)) s) := "
-            f"congrArg finish (Norito.Native.ShaUpdate.loop {width} compress input 0 n s)"
+            f"congrArg finish (Norito.Native.ShaUpdate.{proof})"
         )
         module.append(
             f"theorem digest{i} (interpret : Nat → List Bool) : "

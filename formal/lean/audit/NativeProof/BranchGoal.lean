@@ -1,0 +1,84 @@
+import audit.NativeProof.BranchGoalSource
+
+namespace NativeProof.BranchGoal
+
+abbrev Holds (ps : List Prop) := ∀ p ∈ ps, p
+
+/-- After the definedness walk, a plain assertion snapshots the state into a
+draft, then appends the claim as a fact for later statements. -/
+def assertion (before : List Prop) (claim : Prop) : Prop :=
+  Holds (if snapshotFirst then before else before ++ [claim]) → claim
+
+theorem after_assert (before : List Prop) (claim : Prop) (entered : Holds before)
+    (checked : assertion before claim) : Holds (before ++ [claim]) := by
+  intro p member
+  rcases List.mem_append.mp member with previous | last
+  · exact entered p previous
+  · exact List.mem_singleton.mp last ▸ checked (by simpa [snapshotFirst] using entered)
+
+def test (condition branch : Bool) : Prop :=
+  if branch then condition = true else condition = !elseMatchesFalse
+
+theorem taken (condition branch : Bool) : test condition branch ↔ condition = branch := by
+  cases condition <;> cases branch <;> simp [test, elseMatchesFalse]
+
+structure Arm (V : Type) where
+  guard : Prop
+  facts : List Prop
+  mark : Nat
+  localValue : Nat → Option V
+
+def learns (a : Arm V) : Prop :=
+  ∀ h ∈ a.facts.drop a.mark, if guardFacts then a.guard → h else a.guard ∧ h
+
+def joined (normal : List (Arm V)) : Prop :=
+  (if someArm then ∃ a ∈ normal, a.guard else ∀ a ∈ normal, a.guard) ∧
+  ∀ a ∈ normal, learns a
+
+/-- Only normal successors participate. For an execution taking one
+exclusive surviving arm, its postcondition entails every guarded join fact.
+The statement includes arbitrary switch arity and arbitrary fact marks. -/
+theorem path_facts (normal : List (Arm V)) (chosen : Arm V) (member : chosen ∈ normal)
+    (ran : chosen.guard) (exclusive : ∀ a ∈ normal, a.guard → a = chosen)
+    (learned : Holds chosen.facts) : joined normal := by
+  simp only [joined, someArm, ↓reduceIte, learns, guardFacts]
+  refine ⟨⟨chosen,member,ran⟩, ?_⟩
+  intro a ha h hh g
+  obtain rfl := exclusive a ha g
+  exact learned h (List.mem_of_mem_drop hh)
+
+def values (key : Nat) : List (Arm V) → Option (List V)
+  | [] => some []
+  | a :: rest => do return (← a.localValue key) :: (← values key rest)
+
+private theorem aligned (arms : List (Arm V)) (vs : List V) (key : Nat) (ok : values key arms = some vs) :
+    ∀ pair ∈ arms.zip vs, pair.1.localValue key = some pair.2 := by
+  induction arms generalizing vs with
+  | nil => simp
+  | cons a arms ih =>
+    cases hx : a.localValue key <;> simp [values, hx] at ok
+    cases tail : values key arms <;> simp [tail] at ok
+    subst vs
+    intro p hp
+    rcases List.mem_cons.mp hp with h | h
+    · exact h ▸ hx
+    · exact ih _ tail p h
+
+def phiFacts (assigned : V) (pairs : List (Arm V × V)) :=
+  ∀ p ∈ pairs, if guardJoins then p.1.guard → assigned = p.2 else p.1.guard ∧ assigned = p.2
+
+/-- An initialized join local has one observed value per surviving arm.
+Assigning the actual branch's value to the fresh SSA version satisfies all
+the emitted equations, including those for the branches that did not run. -/
+theorem path_local (normal : List (Arm V)) (chosen : Arm V) (key : Nat) (vs : List V) (actual : V)
+    (initialized : values key normal = some vs)
+    (reaches : ∀ a ∈ normal, a.guard → a = chosen) (localOk : chosen.localValue key = some actual) :
+    phiFacts actual (normal.zip vs) := by
+  intro p hp
+  simp only [guardJoins, ↓reduceIte]
+  intro takenArm
+  have selected := reaches p.1 (List.of_mem_zip hp).1 takenArm
+  have value := aligned normal vs key initialized p hp
+  simpa [selected, localOk] using value
+
+end NativeProof.BranchGoal

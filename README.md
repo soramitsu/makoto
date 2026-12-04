@@ -1,16 +1,35 @@
 # 誠 Makoto
 
-*Truth, by construction.* — a proof-first systems programming language.
+Makoto is an **AI-first systems programming language**. Its design favors explicit types,
+contracts, invariants and termination measures even when writing them by hand is demanding.
+AI agents can write and revise the code and proofs. Humans can review what the contracts
+promise. The compiler checks the result.
 
-Rust made memory safety a requirement of compilation. Makoto makes **proven conformance to an
-explicit specification a requirement of release**: `kamotsu build --release` produces an
-executable only if every proof obligation of the program — memory safety, arithmetic safety,
-termination and its declared contracts — has been accepted by an independent proof kernel,
-and it emits a certificate (an *Ofuda*) from which a third party can re-check exactly what
-was proved and exactly which executable was built.
+Rust makes memory safety a requirement of compilation. Makoto requires **memory safety and
+formal correctness against the program's specification** to compile. The compiler checks
+ownership, initialization and loans, generates obligations for bounds, arithmetic,
+termination and declared contracts, and independently replays evidence against those
+obligations. An open obligation stops ordinary checking, building and execution.
 
-Proof *search* (tactics, and eventually AI) is untrusted; proof *checking* is deterministic
-and done by a small kernel.
+**The compiler can use those proofs to make ordinary loops faster.** For example, a
+precondition can prove a shift count is in range for every element of an array.
+Once arithmetic safety is established, the native backend checks which elements each
+iteration reads and writes. On macOS it can split a large, independent map across cores.
+A loop that reads an earlier iteration’s result keeps its sequential order. In a
+[checked map](examples/parallel-map/src/map.spec.mkt), the compiler proves that each output word
+equals its input plus 16. Removing one increment leaves that contract unproved and
+stops code generation.
+
+On an M4 Max, a 65,535-word mixing loop took 162 µs with automatic scheduling versus
+239 µs for the same kernel on one thread (medians over 121 runs). A separate probe
+observed four workers. The benchmark’s `--prove-result` option adds a contract specifying
+four rounds of 64-bit arithmetic for every output. The installed compiler checks it during
+ordinary Core and C emission using its embedded checker. It proves all 34 obligations
+for the scalar seed and all 39 for the paired inputs. Changing the last shift from
+31 to 30 fails compilation. [Loop, contract and benchmark](examples/norito/benchmark/README.md#single-core-and-automatic-parallel-execution)
+
+Proof search is untrusted. A release adds an *Ofuda*, which lets a third party independently
+recheck the source proofs and reproduce the artifact.
 
 ```
 pub fn binary_search(data: &[u32], target: u32) -> Option<usize>
@@ -23,10 +42,11 @@ pub fn binary_search(data: &[u32], target: u32) -> Option<usize>
 
 ## Install Makoto
 
-On macOS or Linux, paste this command into a terminal. On Windows, use a Linux terminal in WSL.
+The compiler-enforced distribution is available from this checkout. On macOS or Linux,
+run the following from the repository root. On Windows, use a Linux terminal in WSL.
 
 ```sh
-curl --proto '=https' -fsSL https://makoto-lang.org/install.sh | sh
+sh site/makoto-lang.org/install.sh --from-dir site/makoto-lang.org/dist/v0.1.0-proof-compiler.2
 ```
 
 Open a new terminal and run your first program.
@@ -37,17 +57,19 @@ cd hello
 kamotsu run
 ```
 
-It prints `hello, world`. The installer includes Kamotsu and the Makoto compiler.
-Creating, checking and running this program needs no Rust, Lean or C toolchain.
+It prints `hello, world`. The installer checks both binaries against a false contract
+before activating them. Creating, checking and running this program needs no Rust, Lean
+or C toolchain.
 For supported processors, shell setup and certified native builds, see the
 [installation guide](https://makoto-lang.org/install/).
 
 ## What is here
 
 This repository is the **0.1 bootstrap**: the language specification and a working toolchain
-for sequential, total, allocation-free programs. Both checked and certified builds can link
-local Makoto source libraries. A library release certifies the complete linked Core program.
-A binary release also reproduces the native executable.
+for sequential, total programs with owned arrays, borrowed slices and optional bounded,
+call-scoped scratch storage. The compiler verifies the complete linked
+program, including local Makoto source libraries. A library release packages the linked
+Core and its evidence. A binary release also records the reproducible native executable.
 
 | Path | Contents |
 | --- | --- |
@@ -56,70 +78,121 @@ A binary release also reproduces the native executable.
 | `crates/` | The toolchain, in Rust: `makoto-syntax` (parser, **Misogi** formatter), `makoto-front` (type and mode checking, **Shimenawa** ownership and effects, lowering), `makoto-core` and `makoto-validate` (the single typed IR), `makoto-interp` (reference interpreter), `ukehi` (**Ukehi** — proof obligations and their encoding in the logic), `saniwa` (**Saniwa** — kernel replay of proof evidence), `makoto-cgen` (C back end), `ofuda` (**Ofuda** certificates, policy), `harae` (**Harae** lints), `kamotsu` (**Kamotsu** — the build tool), `makotoc` |
 | `formal/lean/` | The trusted logic prelude and the untrusted proof library and automation (Lean 4.30, core only) |
 | `formal/saniwa/` | The evidence exporter and the kernel replay driver |
-| `examples/` | The seven acceptance packages |
+| [`examples/`](examples/) | The seven acceptance packages, a verified parallel map and a Norito binary that decodes a frame. |
 | `docs/` | The founding outline and the design-review rounds that shaped the specification |
 
 <a id="trying-it"></a>
 
 ## Build from source
 
-Requirements: stable Rust (1.94 or later), Lean 4.30.0 (via `elan`), and the system C
-compiler on arm64 macOS. Fetch the independent [Kamotsu library repositories](libraries/README.md) once with Git and Python 3.11 or newer. After the dependencies are available, the compiler works locally.
+Building the compiler requires stable Rust 1.94 or later. Certified native executables
+use the system C compiler on arm64 macOS. Fetch the independent [Kamotsu library repositories](libraries/README.md) once with Git and Python 3.11 or newer. After the dependencies are available, the compiler works locally.
 
 ```bash
 python3 libraries/checkout.py
 cargo build --workspace
 ```
 
-```bash
-cd formal/lean && lake build
-```
+This source build uses the embedded checker by default for projects with no proof profile or lock.
+New projects also select it in `Kamotsu.toml`. The starter checks and runs without Lean or elan. On an Apple silicon Mac with the supported C compiler, you can
+also build and independently verify its release.
 
-Then, in an example package such as `examples/transfer`, with `target/debug` on your `PATH`:
-
-```bash
+```sh
+kamotsu new hello
+cd hello
 kamotsu check
-```
-
-```bash
-kamotsu test --native
-```
-
-```bash
+kamotsu run
 kamotsu build --release
+kamotsu verify target/release/hello.ofuda target/release/hello
 ```
 
-```bash
+For an existing example such as `examples/transfer`, run the following in a working copy
+of the package. The first successful release selects native proofs in its lock.
+
+```sh
+kamotsu build --release --native-proofs
+kamotsu build --release --locked
 kamotsu verify target/release/transfer.ofuda target/release/transfer
 ```
 
-`kamotsu explain <obligation-id>` shows one obligation in source terms and in the logic;
-`kamotsu prove` reports what is open; `makotoc emit-core --pretty` and `makotoc emit-c` show
-the intermediate forms.
+`kamotsu proof-coverage --report coverage.json` measures native replay without updating
+the lock. `kamotsu explain <obligation-id>` shows a single claim and its premises.
+The embedded checker replays all 2,804 source obligations at signed Norito revision `00df9543`. Both the native and Lean verifiers independently accepted the same 2,804 source propositions.
+The [native proof task list](docs/native-proof-tasks.md) records the pins, release checks and commands to reproduce them.
 
-If proof production times out with `W0012`, retry on a quieter host or set a longer deadline,
-for example `SANIWA_PRODUCER_SECONDS=900 kamotsu build --release`. The default is 120 seconds
-per producer step. The host accepts whole seconds from 1 through 1800. Independent replay
-and the kernel checks stay the same.
+To inspect the Iroha source libraries, run these commands from the repository root.
+The plan shows the packages and declarations that the compiler will use. The second
+command traces every path from Iroha to its selected SHA-2 library. Both work offline
+before the package's proofs are complete.
 
-## What a release means — and what it does not
+```sh
+kamotsu --package libraries/norito plan --release
+kamotsu --package libraries/norito why sha2 --all-paths
+```
 
-A release accepted by `kamotsu verify` establishes, with no assumptions beyond the
-verifier's own machine: the kernel accepted proof terms at exactly the goals the verifier
-regenerated from the sources, none missing and none extra, and a rebuild reproduced the
-artifact byte for byte.
+To build several independent roots, list their directories in `Kamotsu.workspace.toml`.
+Each member keeps its own package lock, policy and published artifacts.
 
-That this implies the program meets its specification rests on a stated trusted base. The
-bootstrap is **assurance stage S0**: the front end, the obligation generator and the C back
-end (with the system C compiler) are trusted and unverified; only the proofs themselves are
-kernel-checked. Every Ofuda says so. Makoto proves conformance to specifications; it cannot
-establish that a specification says what its authors meant. See
-[`kotowari/00-charter.md`](kotowari/00-charter.md).
+```toml
+[workspace]
+members = ["service", "client"]
+```
+
+```sh
+kamotsu plan --workspace --release
+kamotsu build --workspace --release
+kamotsu --package service why --rebuild replay
+```
+
+Native builds share proof witnesses between checkouts. Every hit is replayed against the
+regenerated goal. The release still reproduces its artifact and publishes an evidence
+bundle that can be verified independently.
+
+To compile Norito from reviewed Git revisions, create a separate package directory.
+With the three pinned library checkouts beside the catalog, this sequence runs offline.
+
+```sh
+mkdir norito-pinned
+kamotsu --package norito-pinned fetch --catalog libraries/sources.toml --root norito
+kamotsu --package norito-pinned plan --release
+kamotsu --package norito-pinned bundle export norito.sources
+kamotsu bundle verify norito.sources
+```
+
+The last command works after moving the bundle. Supply `--expect-source-lock DIGEST`
+to check it against the source lock you reviewed. A pinned release ships the same
+source bundle beside its Ofuda and evidence. [Package management and verification](docs/design/kamotsu-package-management.md)
+
+Ordinary compilation tries the embedded checker first. A package configured for
+the Lean-backed profile can fall back to its proof scripts and pinned Lean 4.30.0
+toolchain. To build its formal libraries, run `(cd formal/lean && lake build)`.
+`kamotsu prove --lean-proofs` selects that profile for a separate proof-production run.
+The Lean producer's default timeout is 120 seconds per step and can be set with
+`SANIWA_PRODUCER_SECONDS` from 1 through 1800.
+
+## Compiler assurance and release verification
+
+Successful compilation guarantees the program meets its explicit specification under
+Makoto's source semantics, relative to the trusted base. At **assurance stage S0**, that base
+includes the front end, the obligation generator, the goal translation and the proof
+checker. Running generated native code also relies on the trusted C back end, the system
+C compiler and the execution environment. Contract authors are responsible for expressing
+the intended behavior. [Kotowari charter](kotowari/00-charter.md)
+
+`kamotsu verify` independently regenerates the goals from source, replays the recorded
+evidence and reproduces the artifact byte for byte. Each Ofuda names the trusted components
+and execution assumptions for that release.
 
 ## Status
 
-All seven acceptance packages release and verify offline under the built-in strict policy,
-and each deliberate mutation of them is refused for the reason the specification states.
+With Lean hidden, the packaged compiler proved all 2,804 obligations in the corrected
+local Norito library and all 2,814 in the executable example. The executable decoded
+a 51-byte frame. These checks use the ordinary `kamotsu check` and `kamotsu build`
+commands. [Compiler checks and exact source revisions](docs/native-proof-tasks.md)
+
+The table records the Lean profile’s proof automation and hand-written scripts for the seven
+acceptance packages. The [native proof task list](docs/native-proof-tasks.md) tracks releases
+and mutation tests with the embedded checker.
 
 | Package | What is proved | Obligations | By the automation | By hand-written scripts |
 | --- | --- | ---: | ---: | ---: |
@@ -135,9 +208,9 @@ The soundness regression fixtures of [`kotowari/06-bootstrap.md`](kotowari/06-bo
 §4 — small programs that an unsound toolchain would certify — are each refused (or, where
 marked, accepted) end to end.
 
-Not in 0.1: heap allocation, generics and traits, enums with payloads, first-class
-references, user-managed threads, native library ABIs and a registry, AI proof providers, verified code
-generation. The specification marks each as future work, and the toolchain rejects programs
+General-purpose heap allocation, generics and traits, enums with payloads, first-class
+references, user-managed threads, native library ABIs, a registry, AI proof providers and verified code
+generation are future work. The toolchain rejects programs
 that use them rather than accepting them with weaker checking. Known limits of the bootstrap
 are listed in chapter 06 §6.
 
@@ -153,8 +226,9 @@ checksum into one pass, hoist slice bounds checks, reuse validation of
 immutable inputs across calls, and schedule large, independent pointwise
 loops over one or more input slices on multiple macOS cores.
 
-Independent verification replayed all 2,747 source obligations for the pinned
-Norito package and its dependencies. Native code generation remains trusted.
+The archived Lean-backed release replayed all 2,747 source obligations for its recorded
+compiler and dependency revisions. The [current coverage report](docs/native-proof-tasks.md)
+tracks replay against the goals generated by this compiler. Native code generation remains trusted.
 
 [Source verification](examples/norito/README.md#verification) · [Compiler coverage](crates/makoto-cgen/NOTES.md) · [Prevalidated strings](examples/norito/benchmark/typed.md) · [Rust comparisons](examples/norito/benchmark/README.md)
 

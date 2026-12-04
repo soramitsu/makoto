@@ -26,7 +26,7 @@ pub const MAKOTO_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The portfolio identity recorded in locks and Ofudas.
 pub const PORTFOLIO: &str = "ukehi_auto/1";
 /// The single 0.1 target.
-pub const TARGET: &str = "arm64-apple-macos";
+pub const TARGET: &str = makoto_cgen::recipe::TARGET_NAME;
 /// The kernel of the 0.1 profile.
 pub const KERNEL_NAME: &str = "lean4";
 pub const KERNEL_VERSION: &str = "4.30.0";

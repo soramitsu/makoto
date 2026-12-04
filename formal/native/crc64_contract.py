@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FORMAL = ROOT / "formal/lean"
 
 
-def check(package):
+def check(package, *, retain_definitions=None):
     with tempfile.TemporaryDirectory(prefix="norito-crc64-contract-") as directory:
         work = Path(directory)
         defs = work / "MakotoPkg/Defs.lean"
@@ -33,6 +33,8 @@ def check(package):
             "audit/Norito/Crc64Contract.lean")
         run("leanchecker", "audit.Norito.Crc64Contract")
         data = defs.read_bytes()
+        if retain_definitions is not None:
+            retain_definitions.write_bytes(data)
         return {"definitions_sha256": hashlib.sha256(data).hexdigest(),
                 "ofuda_definitions": "sha256:" + hashlib.sha256(b"makoto.definitions.v1\0" + data).hexdigest(),
                 "contract": "frame::checksum", "theorem": "Norito.Crc64Contract.checksum_correct"}

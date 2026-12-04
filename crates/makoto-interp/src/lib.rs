@@ -41,6 +41,8 @@ pub struct Limits {
     pub max_steps: u64,
     /// Nested calls of package-defined functions.
     pub max_call_depth: u32,
+    /// Total simultaneously live call-scoped scratch bytes.
+    pub max_workspace_bytes: u64,
     /// Bytes of console output.
     pub max_output_bytes: u64,
     /// Evaluation steps (nodes and quantifier instances) for one check.
@@ -58,6 +60,7 @@ impl Default for Limits {
             max_steps: 10_000_000,
             max_call_depth: 2_000,
             max_output_bytes: 64 << 20,
+            max_workspace_bytes: 2 << 20,
             max_spec_steps: 2_000_000,
             max_spec_depth: 1_000,
             max_records: 1_000,
@@ -192,6 +195,7 @@ impl Fault {
 pub enum ResourceLimit {
     Steps(u64),
     CallDepth(u32),
+    Workspace(u64),
     Output(u64),
 }
 
@@ -200,6 +204,7 @@ impl fmt::Display for ResourceLimit {
         match self {
             ResourceLimit::Steps(n) => write!(f, "resource limit: more than {n} execution steps"),
             ResourceLimit::CallDepth(n) => write!(f, "resource limit: call depth above {n}"),
+            ResourceLimit::Workspace(n) => write!(f, "resource limit: more than {n} live scratch bytes"),
             ResourceLimit::Output(n) => write!(f, "resource limit: more than {n} bytes of output"),
         }
     }

@@ -19,22 +19,34 @@
 //!
 //! Diagnostic codes are listed in [`names`].
 
+mod countdown;
+mod datatype;
 mod defs;
+mod ground;
+mod footprint;
+pub use footprint::{element_range, FoldFootprint, ReadFootprint};
 pub mod emit;
 mod enumerate;
+mod equations;
+mod unfold;
 pub mod model;
 pub mod names;
 pub mod proofs;
 mod render;
 pub mod report;
+mod sum;
 mod symex;
 pub mod term;
 
+pub use countdown::Countdowns;
+pub use datatype::Datatypes;
 pub use emit::{
     base_digest, definitions_digest, emit, emit_with_prelude, goal_digest, prelude_digest, prelude_digest_of,
     support_digest, GoalName, LeanBundle, NameMap, LEAN_OPTIONS, PRELUDE_LEAN, RULE_VERSION,
 };
 pub use enumerate::enumerate;
+pub use unfold::DefinitionBodies;
+pub use sum::GuardedSums;
 pub use model::{Class, Family, Goal, GoalBinder, Hyp, ItemKind, LedgerEntry, LedgerKind, Obligation, Obligations};
 pub use proofs::{
     default_script, normalize_script, parse_id, parse_proof_file, rewrite_digest, script_digest, wrapper,

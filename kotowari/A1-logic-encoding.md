@@ -623,6 +623,10 @@ the callee, instantiated; the equation of each written root's new version (the p
 root rebuilt outward with the component at the lent path replaced by `cw<s>_<j>`, in
 formal-position order); the equation `dst = cr<s>`.
 
+`ReadByte` uses this non-unit call rule. Its `cr<s>` is a fresh `Option Int`
+with the well-formedness predicate for `Option<u8>`. There is no postcondition
+for the intrinsic and no equation relating the result to any other input call.
+
 ### 8.6 Lemmas, axioms and assumptions
 
 A lemma call adds the callee's `ensures` clauses, instantiated, as hypotheses after raising

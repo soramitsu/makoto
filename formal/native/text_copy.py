@@ -1,5 +1,6 @@
 """Lift the linked text::copy routine on valid Makoto slice loans to Lean."""
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ def condition(cc, carry, zero):
     return {0:zero, 1:f"(¬ {zero})", 2:carry, 8:f"({carry} ∧ ¬ {zero})", 9:f"(¬ {carry} ∨ {zero})"}[cc]
 
 
-def trace(code, base, imports, positive, full_source=False):
+def trace(code, base, imports, positive, full_source=False, *, branch_conditions=None):
     """Decode each instruction followed by this path; every branch choice becomes a proof goal."""
     reg = {0:"outDesc",1:"atByte",2:"inDesc",3:"n",29:"fp",30:"lr",31:"0"}
     if full_source:
@@ -32,6 +33,8 @@ def trace(code, base, imports, positive, full_source=False):
         declarations.append(f"  let {v} : {typ} := {term}")
         return v
     def branch(test, take):
+        if branch_conditions is not None:
+            branch_conditions.append((base + pc * 4, test, take))
         goals.append(f"({test})" if take else f"(¬ ({test}))")
         return take
     pc = 0
@@ -118,16 +121,29 @@ def theorem(name, decls, goals, positive, *, memory=False, proof=None):
                       proof or "  dsimp [wadd,wsub,W] at *\n  repeat' first | omega | split"])
 
 
+def bind_text_copy(core, fn):
+    # Obligation numbers move when another module adds a specification. Bind
+    # the actual postcondition body as well as the executable that invokes it.
+    resolved = copy.deepcopy(fn)
+    calls = [post["prop"]["kind"]["Call"] for post in resolved["ensures"] if "Call" in post["prop"]["kind"]]
+    require(len(calls) == 1, "unexpected text copy postcondition")
+    call = calls[0]
+    require(isinstance(call[0], int) and 0 <= call[0] < len(core["spec_fns"]), "invalid copy postcondition index")
+    postcondition = core["spec_fns"][call[0]]
+    call[0] = postcondition["name"]
+    binding = json.dumps([resolved,postcondition],sort_keys=True,separators=(",",":")).encode()
+    require(hashlib.sha256(binding).hexdigest() == "037806ae6eab1c7c452705e4ccc364b4bc3b22de0521258834a2ace37d34f0c5",
+            "review Core copy semantics and postcondition after a source change")
+
+
 def run(img, core, out, *, full_source=False):
     name,module = ("copy_bytes","payload") if full_source else ("copy","text")
     fnid,fn = next((i,f) for i,f in enumerate(core["fns"]) if f["name"] == {"name":name,"module":module})
-    raw = json.dumps(fn,sort_keys=True,separators=(",",":")).encode()
     if full_source:
         from core_copy_source import verify
         verify(fn)
     else:
-        require(hashlib.sha256(raw).hexdigest() == "a19916f955f1d1ca7ebc306f356a4ad64de2dc2dd8dd7335c2bc786502f4bfec",
-            "review Core copy semantics and preconditions after a source change")
+        bind_text_copy(core, fn)
     addr,code = img.core_entries(core)[fnid]
     insns = [w for w, in struct.iter_unpack("<I",code)]
     imports,_ = linkage(img)

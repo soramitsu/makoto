@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const RECIPE_ID: &str = "cc-macos-arm64/1";
+/// Static identity of the native recipe, available before probing the host toolchain.
+pub const RECIPE_ID: &str = "cc-macos-arm64/1";
+pub const TARGET_NAME: &str = "arm64-apple-macos";
 const DEVELOPER: &str = "/Applications/Xcode.app/Contents/Developer";
 const TOOLCHAIN: &str = "Toolchains/XcodeDefault.xctoolchain/usr";
 const SDK: &str = "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
@@ -47,12 +49,14 @@ const IMPORTS: &[&str] = &[
     "___stdinp",
     "___stdoutp",
     "_bzero",
+    "_calloc",
     "_dispatch_apply_f",
     "_exit",
     "_ferror",
     "_fflush",
     "_fgetc",
     "_fputs",
+    "_free",
     "_fwrite",
     "_memcpy",
     "_memmove",
@@ -195,6 +199,8 @@ pub struct Artifact {
     pub path: PathBuf,
     pub digest: Digest,
     pub size: u64,
+    /// Digest of the program translation unit passed to the C compiler.
+    pub generated_c: Digest,
 }
 
 impl std::fmt::Debug for Artifact {
@@ -437,7 +443,7 @@ impl Recipe {
         let err = || diagnostic(ENV, "invalid build recipe identity");
         let mut object = from_canonical("{}").map_err(|_| err())?;
         object["id"] = RECIPE_ID.into();
-        object["target"] = "arm64-apple-macos".into();
+        object["target"] = TARGET_NAME.into();
         object["stage"] = "S0".into();
         object["environment"] = ENVIRONMENT
             .iter()
@@ -808,10 +814,10 @@ pub fn build(c_source: &str, recipe: &Recipe, out_dir: &Path) -> Result<Artifact
         "could not inspect linked import inventory",
     )?;
     check_imports(&report)?;
-    publish(&stage, out_dir)
+    publish(&stage, out_dir, c_source)
 }
 
-fn publish(stage: &Stage, out_dir: &Path) -> Result<Artifact, Diagnostics> {
+fn publish(stage: &Stage, out_dir: &Path, c_source: &str) -> Result<Artifact, Diagnostics> {
     let path = stage.0.join("program");
     let bytes = fs::read(&path).map_err(|_| diagnostic(IO, "could not read generated artifact"))?;
     let digest = digest(DigestKind::Artifact, &bytes);
@@ -823,6 +829,7 @@ fn publish(stage: &Stage, out_dir: &Path) -> Result<Artifact, Diagnostics> {
         path: destination,
         digest,
         size,
+        generated_c: generated_c_digest(c_source),
     })
 }
 
@@ -875,7 +882,7 @@ pub fn build_checked_host(
     if crypto || tls { link.arg(Path::new(SSL_ROOT).join("lib/libcrypto.dylib")); }
     if bls { crate::host_crypto_build::configure_link(&mut link)?; }
     run(&mut link, &stage.0, BUILD, "could not link checked native host program")?;
-    publish(&stage, out_dir)
+    publish(&stage, out_dir, &c)
 }
 
 #[cfg(test)]

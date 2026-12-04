@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import struct
 import subprocess
@@ -192,7 +193,7 @@ def mutation_checks(words, copy):
     return [(name, i, words[i] ^ flip) for name, i, flip in cases]
 
 
-def prove(blocks, finishes, mini, bridges, mutations):
+def prove(blocks, finishes, mini, bridges, mutations, proof_dir=None):
     lines = ["import audit.Norito.Crc64Residual", "import audit.Norito.Crc64Schedule", "open Norito.Crc64Machine", "set_option maxRecDepth 8192",
              "set_option maxHeartbeats 4000000"]
     names = []
@@ -291,9 +292,11 @@ def prove(blocks, finishes, mini, bridges, mutations):
         run("lean", "-DwarningAsError=true", "-o", root/"Crc64Schedule.olean", "audit/Norito/Crc64Schedule.lean")
         run("lean", "-DwarningAsError=true", "-R", work, "-o", generated.with_suffix(".olean"), generated)
         run("leanchecker", "Crc64Image")
+        if proof_dir is not None:
+            shutil.copytree(work, proof_dir)
 
 
-def check(path, symbol, mutations):
+def check(path, symbol, mutations, proof_dir=None):
     import crc64_edges as edge
     image = Image(path)
     address, code = image.symbol(symbol)
@@ -315,7 +318,7 @@ def check(path, symbol, mutations):
     if covered != set(range(len(words))):
         raise ValueError("CRC64 function contains unchecked instruction words")
     mutations_at_edges = edge.mutation_checks(image, symbol, blocks, finishes) if mutations else 0
-    prove(blocks, finishes, mini, bridges, mutations)
+    prove(blocks, finishes, mini, bridges, mutations, proof_dir)
     return {"image_sha256": hashlib.sha256(image.data).hexdigest(), "symbol": symbol,
             "function_start": address, "function_bytes": len(code),
             "whole_routine_words": len(covered), "entry_and_tail_words": len(entry_tail),
@@ -339,8 +342,9 @@ def main():
     parser.add_argument("--symbol", default="_mk_crc64_xz_copy",
                         help="CRC64 function symbol, e.g. _mk_crc64_update in the String benchmark")
     parser.add_argument("--mutations", action="store_true", help="kernel-check negative proofs")
+    parser.add_argument("--proof-dir", type=Path, help="retain the checked Lean source and modules in a new directory")
     args = parser.parse_args()
-    print(json.dumps(check(args.image, args.symbol, args.mutations), sort_keys=True))
+    print(json.dumps(check(args.image, args.symbol, args.mutations, args.proof_dir), sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -5,9 +5,9 @@
 //! Three policies are in play and **acceptance requires all three to pass**:
 //!
 //! - the **bootstrap floor** ([`evaluate_floor`]), built in and not configurable;
-//! - the **package policy** ([`Policy::package`]): the manifest's `[verification]` shorthand
-//!   composed with the package's `Kotowari.toml`, if any — recomputed by the verifier, never
-//!   read from the certificate;
+//! - the **package policy** ([`Policy::package`]): the source specification defaults, the
+//!   manifest's `[verification]` shorthand and the package's `Kotowari.toml`, if any. The
+//!   verifier recomputes it from source;
 //! - the **verifier policy**: `kamotsu verify --policy P` ([`parse_policy`] with
 //!   [`PolicyRole::Verifier`]), or [`Policy::strict`] without `--policy`.
 //!
@@ -65,11 +65,10 @@ pub struct Policy {
     pub rebuild: bool,
     /// Families whose every obligation must be `proved` (from `[verification]`); united.
     pub families: BTreeSet<Family>,
-    /// `concurrency_safety = "required"`: one thread, no shared mutable state. Established by
-    /// exclusion in 0.1 (no capability can create a thread), so it never fails.
+    /// `concurrency_safety = "required"`: source execution is sequential. The native
+    /// backend may schedule independent stores in parallel while preserving that execution.
     pub sequential_only: bool,
-    /// `verified_dependencies = true`: the dependency closure is re-checked under this policy;
-    /// the bootstrap certificate profile accepts only dependency-free binary packages.
+    /// `verified_dependencies = true`: the compiler rechecks the linked dependency closure.
     pub verified_dependencies: bool,
     /// `verified_codegen = true`: demands stage S3 and verified code generation. Fails on
     /// every bootstrap build.
@@ -114,15 +113,19 @@ impl Policy {
     /// The built-in strict policy (ch. 05 §5.1): the verifier policy without `--policy`.
     pub fn strict() -> Policy {
         Policy {
-            minimum_stage: Stage::S0,
-            kernels: None,
-            public_contracts_in_spec_files: true,
-            positive_examples: 1,
-            negative_examples: 1,
-            review_attestations: 0,
             reviewers: Some(BTreeSet::new()),
             capabilities: Some(BTreeSet::from([Capability::Io])),
             rebuild: true,
+            ..Policy::source_specification()
+        }
+    }
+
+    /// The source specification defaults for compilation and release.
+    fn source_specification() -> Policy {
+        Policy {
+            public_contracts_in_spec_files: true,
+            positive_examples: 1,
+            negative_examples: 1,
             ..Policy::neutral()
         }
     }
@@ -160,10 +163,11 @@ impl Policy {
         p
     }
 
-    /// The package policy: the manifest's shorthand composed with the package's
-    /// `Kotowari.toml` (parsed with [`PolicyRole::Package`]), if present.
+    /// The package policy combines the source specification defaults, the manifest's
+    /// shorthand and `Kotowari.toml` (parsed with [`PolicyRole::Package`]), if present.
     pub fn package(manifest: &Manifest, kotowari: Option<&Policy>) -> Policy {
-        let shorthand = Policy::from_verification(&manifest.verification);
+        let shorthand =
+            Policy::source_specification().compose(&Policy::from_verification(&manifest.verification));
         match kotowari {
             Some(file) => shorthand.compose(file),
             None => shorthand,
@@ -529,7 +533,7 @@ fn reason_stage(min: Stage, have: Stage) -> Reason {
         codes::STAGE_TOO_LOW,
         "policy.minimum_stage",
         None,
-        format!("the policy demands stage {min} or higher; the certificate is stage {have}"),
+        format!("the policy demands stage {min} or higher; the toolchain provides stage {have}"),
     )
 }
 
@@ -631,30 +635,17 @@ pub fn evaluate_floor(ofuda: &Ofuda, facts: &Facts) -> Verdict {
     Verdict::of(out)
 }
 
-/// Evaluate a package or verifier policy against a certificate and the regenerated facts.
-/// Each failed requirement yields a [`Reason`] with a stable code; the field
-/// `ofuda.package_policy` is never read, so a package policy can be evaluated before it is
-/// recorded.
-pub fn evaluate(policy: &Policy, ofuda: &Ofuda, facts: &Facts) -> Verdict {
+/// Check the requirements that depend on the running compiler and the linked source.
+pub fn compiler_reasons(policy: &Policy, stage: Stage, build: Digest, caps: &crate::ofuda::CapabilitySets) -> Vec<Reason> {
     let mut out = Vec::new();
-
-    // Claims no bootstrap certificate can back.
     if policy.verified_codegen {
-        out.push(reason_verified_codegen(ofuda.stage));
+        out.push(reason_verified_codegen(stage));
     }
-    if policy.unproven_assumptions_requested {
-        out.push(reason_unproven_requested());
-    }
-    if policy.review_attestations > 0 {
-        out.push(reason_attestations(policy.review_attestations));
-    }
-
     // [policy]
-    if policy.minimum_stage > ofuda.stage {
-        out.push(reason_stage(policy.minimum_stage, ofuda.stage));
+    if policy.minimum_stage > stage {
+        out.push(reason_stage(policy.minimum_stage, stage));
     }
     if let Some(accepted) = &policy.kernels {
-        let build = ofuda.toolchain.kernel.build;
         if !accepted.contains(&build) {
             out.push(Reason::new(
                 codes::KERNEL_NOT_ACCEPTED,
@@ -665,9 +656,80 @@ pub fn evaluate(policy: &Policy, ofuda: &Ofuda, facts: &Facts) -> Verdict {
         }
     }
 
+    // [capabilities]
+    if let Some(allow) = &policy.capabilities {
+        let all: BTreeSet<Capability> =
+            caps.granted.iter().chain(&caps.used).chain(&caps.reachable).copied().collect();
+        for c in all.difference(allow) {
+            out.push(Reason::new(
+                codes::CAPABILITY_NOT_ALLOWED,
+                "capabilities.allow",
+                Some(c.as_str().to_string()),
+                format!("capability `{c}` is outside the policy's ceiling"),
+            ));
+        }
+    }
+
+    out
+}
+
+/// Evaluate a package or verifier policy against a certificate and the regenerated facts.
+/// Each failed requirement yields a [`Reason`] with a stable code; the field
+/// `ofuda.package_policy` is never read, so a package policy can be evaluated before it is
+/// recorded.
+pub fn evaluate(policy: &Policy, ofuda: &Ofuda, facts: &Facts) -> Verdict {
+    let mut out = compiler_reasons(policy, ofuda.stage, ofuda.toolchain.kernel.build, &ofuda.capabilities);
+    if policy.unproven_assumptions_requested {
+        out.push(reason_unproven_requested());
+    }
+    if policy.review_attestations > 0 {
+        out.push(reason_attestations(policy.review_attestations));
+    }
+
     // [specification]
+    let proved = ofuda.obligations.iter().filter(|o| o.status == Status::Proved)
+        .map(|o| o.id.as_str()).collect();
+    out.extend(specification_reasons(policy, &facts.public_fns_outside_spec_files, &ofuda.examples, &proved));
+
+    // [reproducibility]
+    if policy.rebuild {
+        rebuild_reasons(ofuda, facts, "reproducibility.rebuild", &mut out);
+    }
+
+    // [verification]
+    if !policy.families.is_empty() {
+        for o in &ofuda.obligations {
+            let family = o.class.family();
+            if policy.families.contains(&family) && o.status != Status::Proved {
+                out.push(Reason::new(
+                    codes::FAMILY_NOT_PROVED,
+                    family_requirement(family),
+                    Some(o.id.to_string()),
+                    format!("obligation `{}` of family {family} is {}, not proved", o.id, o.status.as_str()),
+                ));
+            }
+        }
+    }
+    if policy.empty_ledger {
+        ledger_reasons(ofuda, "verification.allow_unproven_assumptions", &mut out);
+    }
+    // No source capability creates threads. Preserving sequential behavior when scheduling
+    // an independent native loop is part of the S0 backend's responsibility.
+    // The certificate loader resolves the full closure. Kamotsu checks each dependency policy.
+
+    Verdict::of(out)
+}
+
+/// Evaluate the specification rules from regenerated source and replay facts.
+pub fn specification_reasons(
+    policy: &Policy,
+    public_fns_outside_spec_files: &BTreeSet<String>,
+    examples: &[crate::ofuda::ExampleRecord],
+    proved: &BTreeSet<&str>,
+) -> Vec<Reason> {
+    let mut out = Vec::new();
     if policy.public_contracts_in_spec_files {
-        for f in &facts.public_fns_outside_spec_files {
+        for f in public_fns_outside_spec_files {
             out.push(Reason::new(
                 codes::CONTRACT_NOT_SEALED,
                 "specification.public_contracts_in_spec_files",
@@ -677,19 +739,13 @@ pub fn evaluate(policy: &Policy, ofuda: &Ofuda, facts: &Facts) -> Verdict {
         }
     }
     if policy.positive_examples > 0 || policy.negative_examples > 0 {
-        let proved: BTreeSet<&str> = ofuda
-            .obligations
-            .iter()
-            .filter(|o| o.status == Status::Proved)
-            .map(|o| o.id.as_str())
-            .collect();
         // An example counts only when every one of its goals is in the list and proved.
         let counted = |uses: &[crate::ofuda::ExampleUse]| {
             uses.iter()
                 .filter(|u| !u.goals.is_empty() && u.goals.iter().all(|g| proved.contains(g.as_str())))
                 .count()
         };
-        for rec in &ofuda.examples {
+        for rec in examples {
             let pos = counted(&rec.positive);
             if (pos as u64) < u64::from(policy.positive_examples) {
                 out.push(Reason::new(
@@ -718,49 +774,7 @@ pub fn evaluate(policy: &Policy, ofuda: &Ofuda, facts: &Facts) -> Verdict {
             }
         }
     }
-
-    // [capabilities]
-    if let Some(allow) = &policy.capabilities {
-        let caps = &ofuda.capabilities;
-        let all: BTreeSet<Capability> =
-            caps.granted.iter().chain(&caps.used).chain(&caps.reachable).copied().collect();
-        for c in all.difference(allow) {
-            out.push(Reason::new(
-                codes::CAPABILITY_NOT_ALLOWED,
-                "capabilities.allow",
-                Some(c.as_str().to_string()),
-                format!("capability `{c}` is outside the policy's ceiling"),
-            ));
-        }
-    }
-
-    // [reproducibility]
-    if policy.rebuild {
-        rebuild_reasons(ofuda, facts, "reproducibility.rebuild", &mut out);
-    }
-
-    // [verification]
-    if !policy.families.is_empty() {
-        for o in &ofuda.obligations {
-            let family = o.class.family();
-            if policy.families.contains(&family) && o.status != Status::Proved {
-                out.push(Reason::new(
-                    codes::FAMILY_NOT_PROVED,
-                    family_requirement(family),
-                    Some(o.id.to_string()),
-                    format!("obligation `{}` of family {family} is {}, not proved", o.id, o.status.as_str()),
-                ));
-            }
-        }
-    }
-    if policy.empty_ledger {
-        ledger_reasons(ofuda, "verification.allow_unproven_assumptions", &mut out);
-    }
-    // `sequential_only`: satisfied by exclusion — 0.1 has one thread and no capability that
-    // could create another (`Capability` has no thread variant), so there is nothing to refuse.
-    // The certificate loader resolves the full closure. Kamotsu checks each dependency policy.
-
-    Verdict::of(out)
+    out
 }
 
 fn family_requirement(f: Family) -> &'static str {
@@ -1109,6 +1123,8 @@ rebuild = true
         let shorthand = Policy::package(&m, None);
         assert!(shorthand.public_contracts_in_spec_files);
         assert_eq!((shorthand.positive_examples, shorthand.negative_examples), (1, 1));
+        let implicit = Manifest { verification: Verification::default(), ..m.clone() };
+        assert_eq!(Policy::package(&implicit, None), Policy::source_specification());
         let file = parse("[specification]\npositive_examples = 2\n", PolicyRole::Package).unwrap();
         let pkg = Policy::package(&m, Some(&file));
         assert_eq!(pkg.positive_examples, 2);

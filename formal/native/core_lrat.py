@@ -8,6 +8,7 @@ Only RUP additions and deletions are accepted.
 """
 
 from functools import cache
+import hashlib
 import os
 import shutil
 import subprocess
@@ -106,8 +107,18 @@ def reference_replay(cnf, proof):
 
 def main():
     cnf, proof = sys.argv[1:3]
-    if archive := os.environ.get("MAKOTO_CORE_REPLAY_DIR"):
-        old = Path(archive)
+    explicit = os.environ.get("MAKOTO_CORE_REPLAY_DIR")
+    witnesses = os.environ.get("MAKOTO_CORE_WITNESS_INDEX")
+    old = Path(explicit) if explicit else None
+    if old is None and witnesses:
+        # The index only locates candidate refutations. Lean constructs the
+        # exact problem from this build, and both checkers validate the proof.
+        with open(cnf, "rb") as source:
+            key = hashlib.file_digest(source, "sha256").hexdigest()
+        candidate = Path(witnesses) / key
+        if (candidate / "problem.cnf").is_file() and (candidate / "refutation.lrat").is_file():
+            old = candidate
+    if old is not None:
         if Path(cnf).read_bytes() != (old / "problem.cnf").read_bytes():
             raise ValueError("regenerated DIMACS does not match retained evidence")
         shutil.copyfile(old / "refutation.lrat", proof)

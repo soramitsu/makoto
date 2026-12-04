@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import subprocess
 import sys
 import tarfile
@@ -158,7 +157,8 @@ class InstallerTest(unittest.TestCase):
 def smoke_release(dist):
     """Install the native release and test proof enforcement through the installed commands."""
     with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, HOME=tmp, SHELL="/bin/bash", ELAN_HOME=str(Path(tmp) / "no-lean"))
+        env = dict(os.environ, HOME=tmp, SHELL="/bin/bash", ELAN_HOME=str(Path(tmp) / "no-lean"),
+                   KAMOTSU_EVIDENCE_CACHE="off")
         subprocess.run(["sh", INSTALLER, "--from-dir", dist], cwd=tmp, env=env, check=True)
         output = subprocess.check_output(
             ["bash", "-c", '. "$HOME/.bashrc"; kamotsu new hello && cd hello && kamotsu run'],
@@ -195,13 +195,17 @@ def smoke_release(dist):
         stale_script.write_text(f"-- @goal main::main#d.postcondition.99 sha256:{'0' * 64}\ntrivial\n")
         manifest = project / "Kamotsu.toml"
         original_manifest = manifest.read_text()
-        lean_manifest, matches = re.subn(
-            r'^proof_profile = "makoto-linear/[123]"$', 'proof_profile = "saniwa/0.1"',
-            original_manifest, flags=re.MULTILINE,
+        native_setting = 'proof_profile = "makoto-linear/3"'
+        if original_manifest.splitlines().count(native_setting) != 1 or (project / "Kamotsu.lock").exists():
+            raise AssertionError("expected an unlocked starter with the current native profile")
+        manifest.write_text(original_manifest.replace(native_setting, ""))
+        ordinary = subprocess.check_output(
+            [bin_dir / "kamotsu", "--message-format", "json", "check"], cwd=project, env=env, text=True,
         )
-        if matches != 1:
-            raise AssertionError("the starter manifest does not select the native profile")
-        manifest.write_text(lean_manifest)
+        if not any(json.loads(line).get("message") == "proof replay accepted all 1 obligations (makoto-linear/3)"
+                   for line in ordinary.splitlines()):
+            raise AssertionError(ordinary)
+        manifest.write_text(original_manifest.replace(native_setting, 'proof_profile = "saniwa/0.1"'))
         subprocess.run([bin_dir / "kamotsu", "proof-coverage"], cwd=project, env=env, check=True)
         obligations = subprocess.check_output(
             [bin_dir / "makotoc", "--message-format", "json", "obligations"],

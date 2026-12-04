@@ -1,6 +1,6 @@
-//! Checked native host calls through the normal compiler, linker and executable.
+//! Checked backend coverage for native host calls and compiler rejection of unmodeled calls.
 mod common;
-use common::{kamotsu, Dir};
+use common::{build_checked_component, kamotsu, Dir};
 use std::{
     fs,
     path::Path,
@@ -29,9 +29,7 @@ io = true
 }
 
 fn build(dir: &Dir) -> Command {
-    let result = kamotsu(dir.path(), &["build"]);
-    assert_eq!(result.code, 0, "{}", result.summary());
-    let mut cmd = Command::new(dir.path().join("target/debug/host"));
+    let mut cmd = Command::new(build_checked_component(dir.path(), true));
     cmd.current_dir(dir.path());
     cmd
 }
@@ -66,8 +64,107 @@ fn main()->u8 uses io {
         "fn main() uses io {let n=os_read(1,&mut scratch_bytes(8),0,8);}",
         "fn scratch_bytes(n:usize)->u8{0} fn main() {}",
     ] {
-        assert_ne!(kamotsu(package(source).path(), &["check"]).code, 0);
+        let check = kamotsu(package(source).path(), &["check"]);
+        assert_eq!(check.code, 1, "{source}: {}", check.summary());
+        assert!(check.errors().iter().any(|error| error.starts_with('E')), "{source}: {}", check.summary());
     }
+}
+
+#[test]
+fn compiler_proves_fresh_scratch_inputs_and_discards_only_their_writes() {
+    // The call relates its result to scratch's final value as well as the ordinary
+    // caller-owned buffer. Forgetting either write-back or freshness changes the answer.
+    let source = r#"
+fn put(a: &mut [u8], b: &mut [u8], out: &mut [u8]) -> u8
+    requires a.len() == 4 && b.len() == 3 && out.len() == 1
+    requires a[1] == 0 && b[2] == 0
+    ensures out[0] == 7 && result == 9 && b[2] == result
+{
+    a[1] = 7;
+    out[0] = a[1];
+    b[2] = 9;
+    b[2]
+}
+fn main() uses io {
+    let mut out = [0u8; 1];
+    let x = put(&mut scratch_bytes(4), &mut scratch_bytes(3), &mut out);
+    assert x == 9 && out[0] == 7;
+}
+"#;
+    let dir = package(source);
+    let absent = dir.path().join("absent-elan");
+    let env = [("ELAN_HOME", absent.to_str().unwrap()), ("KAMOTSU_EVIDENCE_CACHE", "off")];
+    let k = |args: &[&str]| common::kamotsu_env(dir.path(), args, &env);
+    for args in [&["check"][..], &["run"]] {
+        let result = k(args);
+        assert_eq!(result.code, 0, "{args:?}: {}", result.summary());
+    }
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let release = k(&["build", "--release", "--native-proofs"]);
+        assert_eq!(release.code, 0, "{}", release.summary());
+        let executable = dir.path().join("target/release/host");
+        assert!(Command::new(executable).status().unwrap().success());
+        let path = "target/release/host.ofuda";
+        let mut certificate: serde_json::Value = serde_json::from_slice(&fs::read(dir.path().join(path)).unwrap()).unwrap();
+        assert!(certificate["environment"].as_array().unwrap().iter().any(|e| e == "E-WORKSPACE"));
+        let verified = k(&["verify", path, "target/release/host"]);
+        assert_eq!(verified.code, 0, "{}", verified.summary());
+        certificate["environment"].as_array_mut().unwrap().retain(|e| e != "E-WORKSPACE");
+        fs::write(dir.path().join(path), makoto_base::to_canonical(&certificate).unwrap()).unwrap();
+        let refused = k(&["verify", path, "target/release/host"]);
+        assert!(refused.messages_of("O0701").iter().any(|m| m.contains("environment")), "{}", refused.summary());
+    }
+    fs::write(dir.path().join("src/main.mkt"), source.replace("requires a[1] == 0", "requires a[1] == 1")).unwrap();
+    let refused = k(&["check"]);
+    assert!(refused.has_error("K0201"), "{}", refused.summary());
+}
+
+#[test]
+fn interpreter_workspace_budget_counts_only_simultaneously_live_loans() {
+    let dir = package(r#"
+fn leaf(a: &mut [u8]) {}
+fn nested(a: &mut [u8]) uses io { leaf(&mut scratch_bytes(4)); }
+fn main() uses io { nested(&mut scratch_bytes(4)); leaf(&mut scratch_bytes(8)); }
+"#);
+    let pkg = kamotsu::load(dir.path()).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+    for budget in [7, 8] {
+        let interp = makoto_interp::Interpreter::new(pkg.program()).unwrap()
+            .with_limits(makoto_interp::Limits { max_workspace_bytes: budget, ..Default::default() });
+        let entry = interp.run_entry(&mut std::io::sink()).unwrap();
+        if budget == 8 {
+            assert_eq!(entry.exit_status, Some(0));
+        } else {
+            assert_eq!(entry.run.outcome, makoto_interp::Outcome::ResourceLimit(makoto_interp::ResourceLimit::Workspace(budget)));
+        }
+    }
+}
+
+#[test]
+fn byte_wipe_proves_each_store_and_returns_zero() {
+    let source = r#"
+fn wipe(buf: &mut [u8]) ensures forall |i in 0..buf.len()| buf[i] == 0 uses io {
+    let status = os_wipe(&mut buf);
+    assert status == 0;
+}
+fn main() uses io {
+    let mut bytes = [19u8, 23u8];
+    wipe(&mut bytes);
+    assert bytes[0] == 0 && bytes[1] == 0;
+}
+"#;
+    let dir = package(source);
+    let result = kamotsu(dir.path(), &["run"]);
+    assert_eq!(result.code, 0, "{}", result.summary());
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let release = kamotsu(dir.path(), &["build", "--release", "--native-proofs"]);
+        assert_eq!(release.code, 0, "{}", release.summary());
+        assert!(Command::new(dir.path().join("target/release/host")).status().unwrap().success());
+        let verify = kamotsu(dir.path(), &["verify", "target/release/host.ofuda", "target/release/host"]);
+        assert_eq!(verify.code, 0, "{}", verify.summary());
+    }
+    fs::write(dir.path().join("src/main.mkt"), source.replace("buf[i] == 0", "buf[i] == 1")).unwrap();
+    let refused = kamotsu(dir.path(), &["check"]);
+    assert!(refused.has_error("K0201"), "{}", refused.summary());
 }
 
 #[test]
@@ -177,14 +274,18 @@ fn main() uses io {
 #[test]
 fn io_effect_and_native_boundary() {
     let dir = package("fn main() { let n = os_unix_seconds(); }");
-    assert_ne!(kamotsu(dir.path(), &["check"]).code, 0);
+    let check = kamotsu(dir.path(), &["check"]);
+    assert!(check.has_error("E0700"), "{}", check.summary());
     fs::write(
         dir.path().join("src/main.mkt"),
         "fn main() uses io { let n = os_unix_seconds(); }",
     )
     .unwrap();
-    assert_ne!(kamotsu(dir.path(), &["run"]).code, 0);
-    assert_ne!(kamotsu(dir.path(), &["build", "--release"]).code, 0);
+    for args in [&["check"][..], &["run"], &["build"], &["build", "--release"]] {
+        let result = kamotsu(dir.path(), args);
+        assert_eq!(result.code, 1, "{args:?}: {}", result.summary());
+        assert!(result.has_error("U0006"), "{args:?}: {}", result.summary());
+    }
 }
 
 const OPENSSL: &str = "/opt/homebrew/opt/openssl@3/bin/openssl";
@@ -322,13 +423,13 @@ fn main() -> u8 uses io {
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    let wrong = Command::new(dir.path().join("target/debug/host"))
+    let wrong = Command::new(cmd.get_program())
         .current_dir(dir.path())
         .arg("y")
         .output()
         .unwrap();
     for mode in ["v", "d", "n", "u"] {
-        let mut verified = Command::new(dir.path().join("target/debug/host"));
+        let mut verified = Command::new(cmd.get_program());
         verified.current_dir(dir.path()).arg(mode);
         if mode != "u" {
             verified.env("SSL_CERT_FILE", dir.path().join("crt"));

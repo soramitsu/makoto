@@ -16,6 +16,12 @@ python3 examples/norito/benchmark/parallel.py --native-cpu --pair --elements 655
 python3 examples/norito/benchmark/parallel.py --native-cpu --pair --elements 15000 --samples 241
 ```
 
+The typed benchmark needs Norito and SHA-2 sources with the example pairs the
+compiler policy requires. If the catalogue revisions in your checkout lack
+these examples, pass `typed.py --norito PATH` with a Norito checkout beside
+its matching `sha2` and `simdutf8` packages. The [String](typed.md) and
+[Receipt](typed_batch.md) reports give the qualified revisions.
+
 The benchmark measures writing an uncompressed dense Norito frame for a prepared
 `[u8; 64]` or `[u8; 4096]` payload to a reusable output buffer. It calls Makoto's
 `frame::write_frame` and Rust's `norito::core::FixedFrameLayout::write`. Each
@@ -121,6 +127,34 @@ against optimized single-threaded Rust and the same Makoto kernel called
 directly on one thread. The driver rotates all six call orders and uses the
 same user-initiated QoS for each implementation.
 
+Add `--prove-result` to check the result of the timed loop itself. The contract
+proves that every output word equals four wrapping 64-bit mixing rounds applied
+to the input word XOR the seed, or XOR its corresponding key with `--pair`.
+The benchmark adds a matching prefix invariant to the original map source.
+The compiler replayed 34 obligations for the scalar seed and 39 for the
+separate key array. Replacing the final shift of 31 with 30 broke the prefix
+invariant in both variants. In each passing case, the resulting release C
+was byte-identical to the original benchmark C, including its parallel
+dispatch call. The timing harness also compares every output byte with the
+serial kernel and Rust. [Mixing specification](map.spec.mkt)
+
+Both variants select the embedded `makoto-linear/3` checker. With
+`--prove-result`, it also checks that writing one array element preserves the
+pointwise invariant. Use `--makotoc PATH` to select an installed compiler.
+Run both variants from the repository root on ARM64 macOS.
+
+```sh
+python3 examples/norito/benchmark/parallel.py --prove-result --elements 65535 --samples 3
+python3 examples/norito/benchmark/parallel.py --prove-result --pair --elements 65535 --samples 3
+```
+
+The [parallel-map example](../../parallel-map/src/map.spec.mkt) shows how a
+pointwise contract governs the same scheduling decision. Run
+`kamotsu --package examples/parallel-map check` from the repository root to
+replay its 63 obligations. Its entry point checks all 65,535 output words and
+proves that it returns success. Removing one addition from the loop body
+breaks its invariant and prevents compilation.
+
 On the M4 Max, `--native-cpu` enables host tuning in both Clang and rustc.
 The table gives median elapsed microseconds, with the automatic Makoto
 interquartile range in brackets. The last column compares the two public
@@ -150,7 +184,19 @@ elapsed time was 603 µs with a wide 460–3,238 µs interquartile range.
 Serial Makoto took 644 µs and Rust took 994 µs. These comparisons use an
 ordinary serial Rust loop. They do not measure a parallel Rust implementation.
 
-The measured Makoto compiler SHA-256 was
+A rerun through the proof-checking compiler used `--native-cpu --elements 65535
+--samples 121` on the M4 Max. With one input slice and a scalar seed it measured
+162 µs automatic [129, 247] and 239 µs serial [206, 283]. The untimed probe observed
+four workers. A second run with `--pair --elements 15000 --samples 121` and host
+tuning used one worker and measured 50 µs in both modes. Both runs compared every
+output byte on every sample.
+
+The compiler in `0.1.0-proof-compiler.3` replayed the exact four-round result
+contract with an empty evidence cache and with Lean, Lake and Elan outside
+the tool search path. Both 65,535-word runs emitted concrete parallel dispatch
+and matched serial Makoto and Rust on every output byte.
+
+The Makoto compiler SHA-256 for the original table was
 `6438537424a9ef78b9dac449a63a078a4632f57ae2733956f808181144d61e62`.
 
 ## Dense frame validation

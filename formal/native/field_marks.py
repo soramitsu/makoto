@@ -1,7 +1,6 @@
 """Check nested field reservation, overlapping backpatch and encoder sealing."""
-import hashlib
+from core_binding import binding_digest
 from itertools import product
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -149,22 +148,17 @@ class Marker(State):
         return self.count + 2*state[24] + 4*state[25]
 
 
-def run(img,core,out):
+def bind(core):
     fns=[f for f in core["fns"] if f["name"]["module"] in ("payload","encoder") and
          f["name"]["name"] in ("begin_field","finish_field","seal")]
     types=[t for t in core["types"] if any(t.get(k,{}).get("name",{}).get("name") in
                                             ("Writer","Mark","Layout","Option") for k in ("Struct","Enum"))]
-    raw=json.dumps([fns,types],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="ba9e09630c880d5d6ae36efb4eb2995d32ff994ab546eb0d68fdad4c97241c67",
+    require(binding_digest(core, [fns, types]) == "23c570adfa634f0383a958ff78b4d7ee9a1162fb379e4ffe3dabcf17165e42d6",
             "Core field methods or data types changed")
-    entries=img.core_entries(core)
-    ids={(f["name"]["module"],f["name"]["name"]):i for i,f in enumerate(core["fns"])}
-    def routine(m,n): return Routine(*entries[ids[m,n]])
-    pp=routine("payload","finish_field")
-    imports,_=linkage(img)
-    res={"payload::begin_field":reservation(routine("payload","begin_field"),False),
-         "encoder::begin_field":reservation(routine("encoder","begin_field"),True),
-         "payload::finish_field":patch(pp,routine("payload","put_prefix").base,imports)}
+
+
+def wrappers(routine, pp):
+    res={}
     kernels=[]
     for name in ("finish_field","seal"):
         r=routine("encoder",name)
@@ -181,6 +175,10 @@ theorem {name}_fields : ∀ (l : Fin 3) (failed marked match_ ok : Bool),
     {name}States[(((l.val*2+failed.toNat)*2+marked.toNat)*2+match_.toNat)*2+ok.toNat]! =
       fields {str(name=="seal").lower()} (l.val==1) failed marked match_ ok := by decide +kernel
 """)
+    return res,kernels
+
+
+def prove(out,kernels):
     out=Path(out).resolve()
     out.mkdir(parents=True,exist_ok=True)
     formal=HERE.parent/"lean"
@@ -190,4 +188,19 @@ theorem {name}_fields : ∀ (l : Fin 3) (failed marked match_ ok : Bool),
     subprocess.run(["lake","env","lean","-DwarningAsError=true","-R",str(out),"-o",str(file.with_suffix(".olean")),
                     str(file)],cwd=formal,env=env,check=True)
     subprocess.run(["lake","env","leanchecker","FieldMarksCandidate"],cwd=formal,env=env,check=True)
+
+
+def run(img,core,out):
+    bind(core)
+    entries=img.core_entries(core)
+    ids={(f["name"]["module"],f["name"]["name"]):i for i,f in enumerate(core["fns"])}
+    def routine(m,n): return Routine(*entries[ids[m,n]])
+    pp=routine("payload","finish_field")
+    imports,_=linkage(img)
+    res={"payload::begin_field":reservation(routine("payload","begin_field"),False),
+         "encoder::begin_field":reservation(routine("encoder","begin_field"),True),
+         "payload::finish_field":patch(pp,routine("payload","put_prefix").base,imports)}
+    rows,kernels=wrappers(routine,pp)
+    res.update(rows)
+    prove(out,kernels)
     return res

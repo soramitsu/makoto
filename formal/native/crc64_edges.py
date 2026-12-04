@@ -216,6 +216,10 @@ class CPU:
             x[rd] = x[rn]>>1 if width==64 else (x[rn]<<3)&0xffffffff
         elif alu in (0x9ac02000,0x9ac02400):
             x[rd] = shift(zext(x[rn],64),x[rm]&63,alu==0x9ac02400)
+        elif alu in (0xf8606800, 0xf8206800):
+            # LDR/STR Xt with a byte offset in Xm, unscaled register addressing.
+            require(isinstance(x[rm], int), "unknown register offset")
+            self.access(add(x[rn], x[rm]), 8, rd, bool(op & (1 << 22)))
         elif op&0xffe0fc00 == 0xf8607800:
             idx = zext(x[rm],64)
             x[rd] = self.table.load(x[rn],idx)
@@ -243,6 +247,8 @@ class CPU:
             v[rd]=v[rn][:64]+v[rm][:64]
         elif single==0x4e080c00:
             v[rd]=zext(x[rn],64)*2
+        elif alu==0x2e201c00:
+            v[rd]=zext(xor(v[rn][:64],v[rm][:64]),128)
         elif alu==0x6e201c00:
             v[rd]=xor(v[rn],v[rm])
         elif alu==0x0ee0e000:
@@ -265,7 +271,7 @@ class CPU:
                 "incorrect destination contents or extent")
 
 
-def check(image, symbol, blocks, finishes):
+def check(image, symbol, blocks, finishes, cpu_type=CPU):
     """Certify every entry path through a vector cutpoint or return, and the tails."""
     address, code = image.symbol(symbol)
     words = list(struct.unpack(f"<{len(code)//4}I",code))
@@ -283,7 +289,7 @@ def check(image, symbol, blocks, finishes):
         for residue in range(16):
             seed = inputs(0,64) if update else zext(MASK,64)
             short = inputs(64,8*residue)
-            cpu = CPU(image,table,address,words,seed,short,residue,copying,update)
+            cpu = cpu_type(image,table,address,words,seed,short,residue,copying,update)
             cpu.run()
             require(zext(cpu.x[0],64)==xor(crc(seed,short),zext(0 if update else MASK,64)),
                     "incorrect short-input CRC return")
@@ -292,7 +298,7 @@ def check(image, symbol, blocks, finishes):
             # Defer every full group to the Lean-checked regions. The valid
             # domain of this initial cutpoint is n=16*q+residue for q>=1.
             data = inputs(64,128)
-            cpu = CPU(image,table,address,words,seed,data,Long(residue),copying,update)
+            cpu = cpu_type(image,table,address,words,seed,data,Long(residue),copying,update)
             cpu.run(starts.values())
             require(cpu.pc==starts[copying],"wrong vector dispatch")
             consumed = residue if residue>=8 else 16
@@ -311,7 +317,7 @@ def check(image, symbol, blocks, finishes):
             # Independently quantify the running CRC, even in the complementing
             # library ABI. The vector proof supplies it in x0 or x8.
             running = inputs(0,64)
-            cpu = CPU(image,table,address,words,running,short,residue,copying,update)
+            cpu = cpu_type(image,table,address,words,running,short,residue,copying,update)
             cpu.x = {31:0, 10:Offset("src"), (13 if copying else 11):residue, (0 if update else 8):running}
             if copying:
                 cpu.x[11] = Offset("dst")
@@ -384,6 +390,13 @@ def mutation_checks(image,symbol,blocks,finishes):
         (next(i for i,w in enumerate(words) if w&0xffe0fc00==0x9bc07c00), 1<<16),
         (next(i for i,w in enumerate(words) if w==RESTORE[1]), 1<<15),
     ]
+    # The 9..15 byte PMULL path may load the second word at a dynamic
+    # byte offset. Moving it to offset zero changes the overlapping suffix.
+    dynamic = next((i for i,w in enumerate(words) if w & 0xffe0fc00 == 0xf8606800), None)
+    if dynamic is not None:
+        register = words[dynamic] >> 16 & 31
+        require(register != 31, "second short load already uses zero offset")
+        sites.append((dynamic, (31 ^ register) << 16))
     class Mutant:
         def __init__(self, text=None):
             self.text=text

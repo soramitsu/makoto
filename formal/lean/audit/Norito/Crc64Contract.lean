@@ -135,6 +135,6 @@ open Lean in
 run_cmd do
   for dep in ← collectAxioms ``checksum_correct do
     unless #[`propext, `Quot.sound, `Classical.choice].contains dep do
-      throwError "checksum_correct depends on disallowed axiom {dep}"
+      throwError "checksum_correct depends on disallowed assumption {dep}"
 
 end Norito.Crc64Contract

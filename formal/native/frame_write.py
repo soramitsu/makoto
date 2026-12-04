@@ -7,11 +7,11 @@ against the return and write order in the corresponding checked Core routine.
 """
 import argparse
 from dataclasses import dataclass
-import hashlib
 import json
 from pathlib import Path
 import struct
 
+from core_binding import binding_digest
 from core_expr import Terms, boolean
 from frame_kernel import audit_module, verify as verify_obligation
 from slice_distance import branch as distance_branch
@@ -171,8 +171,8 @@ def bind(image,core):
     fs=[(i,f) for i,f in enumerate(core["fns"]) if f["name"]["module"]=="frame"]
     relevant=[f for _,f in fs if f["name"]["name"] in ("seal_frame","write_frame","payload_start")]
     layouts=[t for t in core["types"] if t.get("Enum",{}).get("name",{}).get("name") in ("Layout","Option")]
-    raw=json.dumps([relevant,layouts],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="80956acb7b3767b51d4cb2df8c4e1b2e98ff27e007e97717790410b31c45a80c",
+    require(binding_digest(core, [relevant, layouts], source_locations=False) ==
+            "dcc62faeff12217f4e069f8ba5a015c74062348577230add1850a037823706c7",
             "frame Core implementation or layout has changed")
     entries=image.core_entries(core)
     fn={f["name"]["name"]:f"_mk_fn{i}" for i,f in fs}

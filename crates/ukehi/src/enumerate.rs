@@ -18,16 +18,20 @@ use std::collections::{BTreeMap, BTreeSet};
 /// definition order — refinement types, constants, spec functions, lemmas (axioms included),
 /// functions, examples (constants raise none) — and within an item its declaration obligations, then its body's
 /// obligations by site (each statement's in the order of its rule), then a lemma's
-/// conclusions. Console intrinsics have no obligations.
+/// conclusions. A console intrinsic contributes its result type and any obligations at its
+/// call site. `read_byte` uses the ordinary call rule with a fresh well-formed result and no
+/// postcondition, so every byte or clean EOF remains possible at each read.
 pub fn enumerate(p: &Program) -> Result<Obligations, Vec<Diagnostic>> {
     makoto_validate::validate_partial(p)?;
-    // The release semantics assume every intrinsic completes normally. A binary
-    // input can block or fail, which the current proof rules cannot discharge.
-    if p.fns.iter().any(|f| matches!(f.intrinsic, Some(Intrinsic::ReadByte | Intrinsic::Host(_)))) {
+    let external: BTreeSet<_> = p.fns.iter().filter_map(|f| match f.intrinsic {
+        Some(Intrinsic::Host(op)) if op.needs_external_runtime() => Some(op.name()),
+        _ => None,
+    }).collect();
+    if !external.is_empty() {
         return Err(vec![Diagnostic::error(
             names::U_CHECKED_ONLY,
             Span::DUMMY,
-            "Native host calls and `read_byte` support checked execution only. The release proof rules do not model blocking input or host read failures.",
+            format!("compiler proof rules are missing for external host operations: {}", external.into_iter().collect::<Vec<_>>().join(", ")),
         )]);
     }
     enumerate_validated(p).map_err(|d| vec![d])

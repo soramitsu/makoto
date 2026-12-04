@@ -13,23 +13,37 @@
         │  ownership, loans, effects, capabilities      Shimenawa, Komainu
         │  lower
         ▼
- ┌──────────────── Makoto Core (one program, one digest) ────────────────┐
- │                         │                                             │
- ▼                         ▼                                             ▼
-reference interpreter    Ukehi                                      back end
-(run, test, examples)      │ definitions + goals (trusted text)        │ C11
-                           ▼                                           ▼
-        scripts ─▶ elaboration (sandboxed, untrusted) ─▶ evidence     cc, link
-        (proofs/, portfolio)                                │          │
-                                                            ▼          ▼
-                                                         Saniwa     artifact
-                                                            │          │
-                                                            ▼          ▼
-                                              Ofuda ◀── verdicts, digests, hashes
-                                                │
-                                                ▼
-                               kamotsu verify + Kotowari policy ──▶ accept / refuse
+  Makoto Core (one linked program, one digest)
+        │
+        ▼
+      Ukehi ──▶ definitions and canonical goals ──▶ proof search (untrusted)
+        │                                                 │
+        │                                              evidence
+        │                                                 │
+        └──────────────────────────────▶ proof kernel ◀───┘
+                                              │
+                                   every obligation proved
+                                   and assumption ledger empty
+                                              │
+                  ┌───────────┬───────────────┴──────────┬─────────────────┐
+                  ▼           ▼                          ▼                 ▼
+           check succeeds  Core emission       reference interpreter     C back end
+                                                    (run, test)            │
+                                                                    C emission or link
+                                                                           │
+                                                                     release artifact
+                                                                           │
+                                                          Ofuda, evidence and policy
+                                                                           │
+                                                            independent release verification
 ```
+
+The compiler MUST finish source checking and replay accepted evidence for every obligation
+on the linked Core before reporting a successful check, emitting Core or C, linking, or
+running the program. It MUST reject non-empty assumption ledgers. It MUST also refuse an
+unsupported proof rule or a resource limit unless an available proof profile accepts the
+complete program. The release process applies additional artifact policy, records evidence
+and produces an Ofuda.
 
 ## 2. Commands
 
@@ -37,18 +51,27 @@ reference interpreter    Ukehi                                      back end
 
 | Command | Meaning | 0.1 |
 | --- | --- | --- |
-| `kamotsu new <name>` | scaffold a binary package | yes |
-| `kamotsu check` | parse, type-, ownership- and effect-check, lower to Core; no proofs | yes |
-| `kamotsu prove [--item <path>]` | enumerate obligations, produce evidence from committed scripts and the portfolio, check it with Saniwa, update the lock; report open obligations. With `--item`, only that item's lock entries are updated | yes |
+| `kamotsu new <name>` | scaffold a binary package with the native proof profile | yes |
+| `kamotsu plan [--release]` | inspect the root's selected source packages, dependency declarations, policies and build steps | yes |
+| `kamotsu why <package> [--all-paths]` | show how the root reaches the selected package and where each dependency is declared | yes |
+| `kamotsu why --rebuild <step>` | explain the last build attempt for this root, including changed inputs and native proof work | yes |
+| `kamotsu fetch [--root NAME] [--catalog FILE] [--online]` | import exact Git sources for a root, or verify and refill an existing source lock | yes |
+| `kamotsu update NAME --catalog FILE (--preview \| --apply DIGEST) [--online]` | review the named package update or apply the reviewed proposal | yes |
+| `kamotsu bundle export DIR` | export the full pinned source graph to a new directory | yes |
+| `kamotsu bundle verify DIR [--expect-source-lock DIGEST]` | rehash a portable bundle, check manifest edges and report the linked source tree and Core digest | yes |
+| `kamotsu plan\|build --workspace [--member <path>]...` | plan or build the selected workspace members with their individual package settings | yes |
+| `kamotsu check` | verify the linked program through the compiler, including static checks and proof replay | yes |
+| `kamotsu prove [--item <path>]` | produce and replay evidence with the selected proof profile, update the lock and report open obligations. With `--item`, only that item's lock entries are updated | yes |
 | `kamotsu prove --export <dir>` | write open obligations as AI-protocol requests (ch. 04 §8) | yes |
 | `kamotsu prove --report <file>` | also write a proof report in the provisional format of ch. 07 §4.1 | yes |
-| `kamotsu build` | checked build: runtime safety checks preserve each fault site; no proofs required; not a release | yes |
-| `kamotsu build --release [--locked]` | prove, replay, build the release artifact, write Ofuda and evidence bundle; fails unless every obligation is `proved`, the ledger is empty and the package's policy passes. `--locked` never rewrites the lock and fails if it is out of date | yes |
-| `kamotsu run` | execute in the reference interpreter | yes |
-| `kamotsu test` | run `#[test]` functions and spec `example`s in the interpreter, contracts checked dynamically; `--native` also runs them through the back end and compares | yes |
+| `kamotsu proof-coverage [--report <file>]` | measure which obligations replay under the native profile and report open obligations without changing the lock | yes |
+| `kamotsu build` | verify the linked program and build with defensive runtime safety checks | yes |
+| `kamotsu build --release [--locked]` | verify the linked program, enforce release policy, build a reproducible artifact and write its Ofuda and evidence bundle. `--locked` preserves the lock and refuses an out-of-date lock | yes |
+| `kamotsu run` | verify the linked program and execute it in the reference interpreter | yes |
+| `kamotsu test` | verify the linked program, then run `#[test]` functions and spec `example`s in the interpreter. `--native` also compares back-end execution | yes |
 | `kamotsu fmt [--check]` | Misogi | yes |
 | `kamotsu lint` | Harae | yes |
-| `kamotsu verify <ofuda> <artifact> [--policy <file>]` | independent re-verification (§6.3) | yes |
+| `kamotsu verify <ofuda> <artifact> [--policy <file>] [--expect-source-lock DIGEST]` | independent re-verification (§6.3) | yes |
 | `kamotsu explain <obligation-id>` | claim in source terms and in the logic, facts, status, provenance | yes |
 | `kamotsu audit` | Komainu: capability use and assumption ledger | yes |
 | `kamotsu repair`, `kamotsu prove --search` | run an Omoikane/Naobi provider | future |
@@ -57,7 +80,8 @@ reference interpreter    Ukehi                                      back end
 Component binaries usable on their own: `makotoc` (`check`, `emit-core`, `emit-c`,
 `obligations`, `run` on a package) and `saniwa` (`check <base> <goal-id> <evidence>`, where
 `<base>` is a base the caller regenerated or authenticated and `<goal-id>` is the caller's
-choice of goal).
+choice of goal). `makotoc obligations` exposes goals for diagnosis while a program is
+incomplete. `makotoc check`, `emit-core`, `emit-c` and `run` all require compiler acceptance.
 
 **Exit status.** 0 success; 1 refused or failed (a diagnostic, an open obligation, a policy
 refusal, a lint — `lint` exits 1 when any lint fires, `audit` when the ledger is not empty);
@@ -93,6 +117,19 @@ The evidence cache location and the number of parallel producers are settable th
 environment (`KAMOTSU_EVIDENCE_CACHE=<dir>|off`, `KAMOTSU_JOBS=<n>`); neither can change a
 verdict (ch. 04 §5, §7).
 
+Ordinary compiler operations try the built-in `makoto-linear/3` checker first. If it
+cannot verify the program, the compiler can use `saniwa/0.1` when the selected package
+profile is Lean. Profile selection for this fallback uses the recognized lock profile,
+then the root manifest's optional `toolchain.proof_profile`. Ordinary compilation writes
+no package lock and succeeds without Lean whenever the native checker accepts the program.
+
+`prove` and `build --release` accept the mutually exclusive flags `--native-proofs`
+(`makoto-linear/3`) and `--lean-proofs` (`saniwa/0.1`). An explicit flag takes precedence.
+Otherwise the producer uses the recognized profile in a readable package lock, followed by
+the root manifest's optional `toolchain.proof_profile`. If neither selects a profile,
+the producer uses the embedded `makoto-linear/3` checker.
+`verify` selects the locally implemented replay profile named by the Ofuda.
+
 `kamotsu explain` replays nothing: the status it shows is what the lock records for the
 regenerated goal digest, or that the entry is stale or missing.
 
@@ -106,6 +143,7 @@ edition = "2027"
 
 [toolchain]
 makoto = "0.1.0"            # exact; a different toolchain is a different build
+proof_profile = "makoto-linear/3" # optional, written by kamotsu new
 
 [dependencies]              # optional relative path source libraries
 
@@ -128,6 +166,11 @@ absent `[verification]` key adds no requirement (the bootstrap floor of §5 appl
 regardless). A package name is an ASCII letter followed by ASCII letters, digits, `_` or `-`,
 at most 64 bytes — it names the artifact; a version is `MAJOR.MINOR.PATCH` with no
 pre-release or build metadata. `toolchain.makoto` must equal the running toolchain's version.
+New manifests can select `makoto-linear/3`, the embedded Makoto checker, or
+`saniwa/0.1`, the Lean checker. The legacy preferences `makoto-linear/1` and `makoto-linear/2` select
+the current native producer for an unlocked build. An earlier Ofuda or locked
+rebuild requires the original compiler. The native profile's supported
+obligations and evidence format are specified in [A3](A3-native-linear.md).
 
 ### 3.1 Local source libraries
 
@@ -155,9 +198,34 @@ can declare a linked module explicitly with `mod`. Compile every library in isol
 against its own closure and granted capabilities, then compile the consuming program from
 the same source snapshots. Each source belongs to exactly one package.
 
-`kamotsu check`, `test`, `test --native` and `prove` use this same linked program.
+`plan` and `why` use the compiler's graph discovery on the selected root. A shared
+library has one node and retains every incoming declaration. Inspection reads local
+snapshots and reports graph errors before source compilation. It does not run proof
+tools or write a package lock. Success describes the selected inputs and steps.
+Compiler and release acceptance still require the checks in §1.
+
+A `Kamotsu.workspace.toml` descriptor lists relative member directories in
+`[workspace].members`. Run `plan --workspace` or `build --workspace` in its directory,
+or select that directory with `--package`. Repeat `--member` to select declared paths.
+The driver visits selected members in declaration order and reports each result. If a
+member fails, the other selected members still run and the command returns the first
+failure status. Each root retains its own dependency closure, grants, lock and target.
+For both commands, `--release` accepts `--locked` and an explicit proof profile.
+
+The source plan digest binds the logical package graph, input bytes, effective policies,
+operation, proof profile, toolchain build and target recipe. A locked release also binds
+the input lock. Moving a checkout or selecting another workspace member leaves the
+digest stable. Native tool identities and generated C are recorded when the build runs.
+
+`why --rebuild` reads the most recent attempt. Its step names are `check`, `goals`,
+`search`, `replay`, `native`, `policy` and `publish`. It compares observed inputs with
+the previous successful build of the same kind and reports the first affected step.
+Search and replay reports include native witness counts. Release verification always
+reads evidence from the supplied bundle.
+
+`kamotsu check`, `build`, `run`, `test` and `prove` use this same linked program.
 Standalone library tests use a compiler-supplied empty entry point. Ordinary `build` on a
-source library checks its sources. On a binary it links them into the checked executable.
+source library proves the linked sources. On a binary it also links the executable.
 The `check` source digest covers all module bytes, manifests, policies and proof scripts
 in the closure. Module and script paths are unique across that closure. Dependency
 manifests and policy files appear under `dependencies/<package>/` in the inventory.
@@ -171,9 +239,35 @@ dependencies remain on the 0.2 roadmap.
 
 The producer and verifier resolve every dependency from its declaring manifest and
 apply each dependency's policy to its own grants, interfaces and examples in its
-transitive closure. A downstream example cannot satisfy an upstream requirement.
-The root policy and verifier policy cover the entire linked program. Missing evidence
-anywhere in the closure refuses a release, even for unused functions.
+transitive closure when evaluating a release. A downstream example cannot satisfy an upstream
+requirement. The root policy and verifier policy cover the entire linked program. Missing
+evidence anywhere in the closure prevents compiler acceptance, including for unused functions.
+
+### Exact Git sources
+
+Create a separate directory for a pinned root. Run `kamotsu --package DIR fetch
+--catalog FILE --root NAME` to select the root and its reachable dependencies.
+Catalog entries use the format in [the library catalog](../libraries/sources.toml).
+Offline acquisition reads the exact Git commits in sibling checkouts named for the
+packages. An explicit `--online` allows fetching missing commits over HTTPS from
+GitHub. The tracked-file SHA-256 covers paths, executable bits and contents,
+including files outside the compiler inventory.
+
+`DIR/Kamotsu.sources.lock` records those pins and their manifest edges. Each compiler
+load checks them against the bytes in `DIR/objects/`. An ordinary build can run with
+Git absent. A targeted update reports its starting lock, proposed lock and proposal
+digest. Apply it by supplying the proposal digest to `--apply`; changes to the
+reviewed starting lock or proposal require another preview.
+
+Pinned releases ship a `<name>.sources/` directory alongside the artifact, Ofuda,
+and evidence. Version 2 of the Ofuda binds the canonical source lock digest in
+`sources.lock`. Use the digest printed by `fetch` or `bundle export`; Kamotsu
+hashes the canonical lock bytes with its `source` domain tag. Move all four together and run
+`kamotsu verify <name>.ofuda <name> --expect-source-lock DIGEST` from a separate
+directory to check an independently reviewed source selection, replay the evidence
+and reproduce the artifact. The bundle alone can be checked before a release with
+`bundle verify`. The digest identifies the selected bytes and declared origins.
+Authenticating a publisher requires a separate trust mechanism.
 
 ## 4. `Kamotsu.lock`
 
@@ -268,6 +362,11 @@ verification enforces by comparing toolchain identities; a non-empty list additi
 requires membership, and two lists compose by intersection (disjoint lists accept nothing).
 `reviewers` is meaningful only in a verifier policy and is an error in a package's own file.
 
+Ordinary compilation enforces the package and dependency requirements for the assurance
+stage, accepted kernel builds, capability ceilings and public specifications. Each
+kernel contributing a proof must be allowed by the linked policies. Release and independent
+verification additionally evaluate the applicable artifact and reviewer requirements.
+
 ### 5.2 The `[verification]` shorthand
 
 The outline's manifest keys, defined. Anything else fails closed.
@@ -335,13 +434,17 @@ The structured preimages, each as canonical JSON:
 | source tree | the `sources.files` array of §6.2: `[{"digest", "path", "role"}, …]` sorted by path |
 | interface of a module | `{"edition", "spec": <source digest of its spec file>, "uses": [{"interface": <digest>, "module": <name>}, …]}`, `uses` ascending by module and without the module itself. Only a module with a spec file has an interface; a use of a module without one, and a cycle, are errors |
 | policy | the resolved policy record (§5) |
-| toolchain build | the toolchain's source inventory: `[[path, lower-case SHA-256], …]` sorted by path, over the workspace manifests and lock file, every crate's manifest, build script and sources, and the tool-owned sources in the language of the logic; followed by `["rustc", <compiler version line>]`. Tests, documentation and generated output are excluded. The bootstrap compiler's own build is not byte-reproducible across hosts and profiles, so the bootstrap names its build by what it was built from; any change to a toolchain source is a different toolchain |
+| toolchain build | the toolchain's source inventory: `[[path, lower-case SHA-256], …]` sorted by path, over the workspace manifests and lock file, every crate's manifest, build script and sources, the tool-owned Lean sources, both Lake manifests and the embedded Lean distribution checksum; followed by `["rustc", <compiler version line>]`. Tests, documentation and generated output are excluded. The bootstrap compiler's own build is not byte-reproducible across hosts and profiles, so the bootstrap names its build by what it was built from; any change to a toolchain source is a different toolchain |
 | proof library | `[[path, <source digest>], …]` sorted by path over the proof library's sources; checked at run time to be the sources of the library the producer actually imports |
 | kernel build, base | appendix A1 §9 (the base's `support` member lists the termination-support module with its source digest) |
 | goal, definitions, prelude | appendix A1 §9 |
 | script, evidence | appendix A2 |
 
 ### 6.2 Contents
+
+The example shows a version 1 certificate for an editable package. A pinned
+release sets `ofuda` to `2` and adds the required digest `sources.lock`.
+Both versions use the same linked inventory, proof records and artifact fields.
 
 ```jsonc
 {
@@ -413,6 +516,9 @@ Beyond canonical JSON, an Ofuda has one admissible form:
   `trusted-native-rebuild` with tools `cc`, `linker` and `sdk`. A `lib` package uses
   `{"evidence_kind":"canonical-core-rebuild","reproducible":true}` for a reproduced
   artifact. Its entry point list is empty and its environment excludes `E-CC`.
+  A package that calls `read_byte` records `E-INPUT` in its environment. A package
+  that uses call-scoped scratch storage records `E-WORKSPACE`. Verification regenerates
+  both conditions from the linked Core.
   `package_policy.verdict`: `pass` or `fail`. `exempt`: `null` or `"singleton outcome"`.
 - **Spans** are `path:line:column` with a package-relative path; an obligation or ledger
   entry without a source location is not admissible.
@@ -431,8 +537,10 @@ is rejected. The evidence bundle, by contrast, admits nothing but its evidence f
 
 ### 6.3 Independent verification
 
-`kamotsu verify <ofuda> <artifact> [--policy P]` runs in the package's source tree, on one
-immutable snapshot of it, and MUST:
+`kamotsu verify <ofuda> <artifact> [--policy P]` checks one immutable source snapshot.
+Version 1 reads the local package. Version 2 reads the accompanying source bundle,
+checks its lock against the certificate and any supplied `--expect-source-lock`,
+and rehashes the objects before compilation. The following steps apply to both formats.
 
 1. **Decode** the Ofuda strictly.
 2. **Inventory the sources by its own rules**, never from the Ofuda's file list: the
@@ -519,14 +627,35 @@ The emitter is kept small enough to inspect, and obeys:
   never read or compared. Byte width, integer widths and the layout assumptions are asserted
   with `_Static_assert`.
 - **Console.** Output intrinsics write exactly the bytes of ch. 01 §6.4, with explicit
-  lengths. `println()` flushes the stream. Checked input uses one `fgetc` per call and
-  tests `ferror` to distinguish clean EOF from a host failure. Release generation
-  refuses input while the proof profile covers only output.
+  lengths. `println()` flushes the stream. `read_byte` reads one byte or clean EOF,
+  subject to `E-INPUT`.
+- **Host operations.** `os_wipe` clears the supplied slice using volatile byte stores.
+  Calls that require the external host runtime are refused during proof generation.
+- **Automatic parallelization.** A pointwise map reads only its own input elements and
+  loop-invariant scalars and writes a distinct output element. The native back end
+  recognizes such loops in Core. In release mode the source proofs also justify checked
+  addition, subtraction, multiplication and eligible shifts, including a shift count
+  captured from a function parameter. The generated range and overlap guards select the
+  fast path. On macOS the runtime partitions sufficiently large maps with substantial
+  work per element across workers and joins them before the loop returns. Small maps,
+  unsupported bodies and failed guards preserve scalar execution. The scheduling theorem
+  counts every index once for any order of the workers. The checked-map theorem proves
+  that if the scalar expression succeeds with its specified value at each index, every
+  interleaving of the chunks produces that value and preserves memory outside the range.
+  For each valid chunk index, the unsigned word model of the C worker computes the
+  same offset and length as the schedule. The multiplication, offset, length and
+  exclusive end fit in `size_t`. The length adds one to the quotient only when
+  that chunk is assigned a remainder element. For valid aligned buffers, the unsigned
+  size and address-distance guards imply that every input stream is either exactly in
+  place or disjoint from the writes. Pointer provenance and machine-code translation
+  still rely on the trusted back end.
+  [Scheduling proofs](../formal/lean/Makoto/NativeLoops.lean) · [Checked-map proof](../formal/lean/audit/ParallelMap.lean) · [Chunk arithmetic proof](../formal/lean/audit/ParallelChunkWords.lean)
 - **Closure.** The linked artifact's imported symbols are checked against the allowed
   libSystem runtime set. The native recipe permits the standard stream objects and
   console and exit calls (`___stdinp`, `___stdoutp`, `___stderrp`, `_fgetc`, `_ferror`,
   `_fflush`, `_fputs`, `_fwrite`, `_exit`), bulk memory operations
-  (`_memcpy`, `_memmove`, `_memset`, `_bzero`) and joined worker scheduling
+  (`_memcpy`, `_memmove`, `_memset`, `_bzero`), call-scoped allocation and release
+  (`_calloc`, `_free`), and joined worker scheduling
   (`_dispatch_apply_f`). Any other import refuses the build.
 - **Erased checks stay defined.** In a release build a checked index is still reduced into
   range where it is bound (modulo the length; an empty sequence uses a live, aligned scratch
@@ -536,19 +665,19 @@ The emitter is kept small enough to inspect, and obeys:
 - **Entry.** The entry adapter calls `main`; a `()` result exits with status 0, a `u8`
   result with that byte.
 
-Builds:
+Both build modes require compiler acceptance before code generation.
 
-- **Checked build** (`kamotsu build`): a failing `bounds`, `overflow`, `div_zero`, `shift` or
-  `unreachable` obligation reports the fault at the originating statement. A guard may
-  establish safety for several operations together. Execution preserves the fault's identity (the obligation id: originating
+- **Checked build** (`kamotsu build`) retains runtime guards for `bounds`, `overflow`,
+  `div_zero`, `shift` and `unreachable` sites as a defense against faults in trusted
+  components. A guard may establish safety for several operations together. Execution preserves the fault's identity (the obligation id: originating
   item, site, class and ordinal) and source span on standard error, flushes the output
   already written, and exits with the status of its class: 101 `bounds`, 102 `overflow`,
   103 `div_zero`, 104 `shift`, 105 `unreachable`. (A `u8`-returning `main` can produce any
   status, so it is the record on standard error that identifies a fault.) The span is
   reported as the package-relative path and half-open byte offsets, `path:lo..hi`.
-- **Release build**: no tests are emitted; every one of those sites is `proved`.
+- **Release build** erases those runtime guards after proof replay.
 
-Checked and release builds have identical source semantics on fault-free executions.
+Checked and release builds have identical source semantics.
 
 Realistic validation of the bootstrap back end is: deterministic Core-to-C regeneration,
 layout assertions, symbol checks, differential execution against the Core interpreter,
@@ -593,6 +722,9 @@ same artifact bytes.
 ## 8. Reference interpreter, tests and examples [0.1]
 
 The interpreter executes Core directly and is the executable reference for chapter 03 §4.
+The compiler establishes proof acceptance before user-facing `run` and `test` commands
+give it a program. The interpreter also serves the toolchain's internal semantics and
+back-end conformance tests.
 
 - **State.** A frame holds initialized values and moved slots, and an immutable entry
   snapshot of the parameters for `old`. `Return`, `fault(site)` and normal completion

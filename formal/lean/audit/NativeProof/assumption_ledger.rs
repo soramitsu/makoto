@@ -1,0 +1,89 @@
+// Differential observer for the original Rust item walk, including malformed
+// Core at the validator boundary. It never runs the target program.
+use makoto_base::{Diagnostic, Diagnostics, Span};
+use makoto_core::*;
+use makoto_validate::{build, pretty};
+use std::collections::{BTreeMap, BTreeSet};
+use ukehi::{LedgerEntry, LedgerKind, Obligations};
+
+type R<T> = Result<T, Diagnostic>;
+pub(crate) struct Generated { obligations: Obligations }
+mod codes { pub const LEDGER_ENTRY: &str = "K0203"; }
+
+include!("implementation.rs");
+
+fn prop() -> Spec { Spec::new(SpecKind::Bool(false), Ty::Bool, Span::DUMMY) }
+fn ghost(kind: GhostKind) -> GhostStmt { GhostStmt { kind, site: Site(0), span: Span::DUMMY } }
+fn assumed(n: u32) -> GhostStmt {
+    GhostStmt { kind: GhostKind::Assume { prop: prop() }, site: Site(n), span: Span::DUMMY }
+}
+fn statement(kind: StmtKind) -> Stmt { Stmt { kind, site: Site(0), span: Span::DUMMY } }
+fn inline(n: u32) -> Stmt {
+    let g = assumed(n);
+    Stmt { kind: StmtKind::Ghost(g.kind), site: g.site, span: g.span }
+}
+fn lemma(name: &str, body: Option<Vec<GhostStmt>>) -> Lemma {
+    Lemma { name: QName::new("audit",name), params: vec![], locals: vec![], requires: vec![],
+        ensures: vec![], decreases: vec![], body, public: false, span: Span::DUMMY }
+}
+fn function(name: &str, body: Block) -> Func {
+    let mut f = build::intrinsic_func(Intrinsic::Println);
+    f.name = QName::new("audit",name);
+    f.intrinsic = None;
+    f.effects.clear();
+    f.body = Some(body);
+    f
+}
+
+fn compiler_accepts(entries: Vec<LedgerEntry>) -> bool {
+    check_ledger(&Generated { obligations: Obligations { list: vec![], ledger: entries } }).is_ok()
+}
+
+pub fn observes() -> bool {
+    let mut p = build::ProgramBuilder::new("ledger_audit").finish();
+    if !compiler_accepts(ledger(&p).unwrap().0) { return false; }
+    p.lemmas.push(lemma("clean",Some(vec![])));
+    p.lemmas.push(lemma("unused",None));
+    let inner = vec![
+        ghost(GhostKind::AssertBy { prop: prop(), steps: vec![assumed(1)] }),
+        ghost(GhostKind::AssertForall { binders: vec![], guard: None, prop: prop(), steps: vec![assumed(2)] }),
+        ghost(GhostKind::If { cond: prop(), then_steps: vec![assumed(3)], else_steps: vec![assumed(4)] }),
+        ghost(GhostKind::Match { scrutinee: prop(), arms: vec![
+            GhostArm { pattern: SpecPattern::Bool(false), steps: vec![assumed(5)] },
+            GhostArm { pattern: SpecPattern::Wildcard, steps: vec![assumed(6)] },
+        ] }),
+    ];
+    p.lemmas.push(lemma("proof",Some(inner)));
+    p.fns.push(function("clean",vec![]));
+    let cond = Operand::Const(ConstVal::Bool(false));
+    let branch = statement(StmtKind::If { cond: cond.clone(), then_block: vec![inline(7)], else_block: vec![inline(8)] });
+    let switch = statement(StmtKind::Switch { scrutinee: cond.clone(), arms: vec![
+        SwitchArm { pattern: Pattern::Bool(false), body: vec![inline(9)] },
+        SwitchArm { pattern: Pattern::Wildcard, body: vec![inline(10)] },
+    ] });
+    let loop_stmt = statement(StmtKind::While { head: vec![inline(11)], cond, body: vec![inline(12)],
+        invariants: vec![], decreases: vec![] });
+    p.fns.push(function("uncalled",vec![statement(StmtKind::Unreachable),branch,switch,loop_stmt]));
+    let entries = ledger(&p).unwrap().0;
+    let mut ids = vec!["audit::unused".to_string()];
+    ids.extend((1..=6).map(|n| format!("audit::proof#s{n}")));
+    ids.extend((7..=12).map(|n| format!("audit::uncalled#s{n}")));
+    entries.iter().map(|e| &e.id).eq(ids.iter()) && !compiler_accepts(entries)
+}
+
+pub fn validated_examples() {
+    let mut p = build::ProgramBuilder::new("ledger_audit").finish();
+    p.lemmas.push(lemma("unused_axiom",None));
+    p.fns.push(function("uncalled",vec![inline(0),Stmt { kind: StmtKind::Return {value:None}, site:Site(1), span:Span::DUMMY }]));
+    let obligations = ukehi::enumerate(&p).expect("valid whole-program Core");
+    assert_eq!(obligations.ledger.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["audit::unused_axiom","audit::uncalled#s0"]);
+    assert!(!compiler_accepts(obligations.ledger));
+    let mut required = p.clone();
+    required.fns[0].body = Some(vec![inline(0)]);
+    assert!(ukehi::enumerate(&required).is_err());
+    let mut input = build::intrinsic_func(Intrinsic::ReadByte);
+    input.body = Some(vec![inline(0)]);
+    p.fns.push(input);
+    assert!(ukehi::enumerate(&p).is_err());
+}

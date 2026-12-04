@@ -1,7 +1,6 @@
-//! `kamotsu test [--native]` (`kotowari/05-toolchain.md` §8): every `#[test]` function and
-//! every spec `example` in the reference interpreter, with contracts checked dynamically; with
-//! `--native` also through the back end (a checked build of a generated harness per test and
-//! example), compared with the interpreter. Tests discharge no obligation.
+//! `kamotsu test [--native]`: establish the compiler's proofs, then run every `#[test]`
+//! function and spec `example` with dynamic contract checks. With `--native`, compare with
+//! a checked build of the generated test harnesses.
 
 use super::{exit_for, Ctx, FAILURE, SUCCESS};
 use crate::codes;
@@ -13,7 +12,11 @@ use serde_json::json;
 pub fn run(ctx: &Ctx, native: bool) -> i32 {
     let r = ctx.reporter;
     let Some(pkg) = ctx.load() else { return FAILURE };
-    let p = pkg.program();
+    let verified = match crate::compiler::check(ctx, &pkg) {
+        Ok(verified) => verified,
+        Err(status) => return status,
+    };
+    let p = verified.program();
     let interp = match Interpreter::new(p) {
         Ok(i) => i,
         Err(e) => {
@@ -72,7 +75,7 @@ pub fn run(ctx: &Ctx, native: bool) -> i32 {
     r.status("Interpreter", format!("{} of {total} tests and examples passed", total - failed.min(total)));
 
     if native {
-        match harness::compare_all(&pkg, &interp, &tests, &examples, &ctx.target().join("kamotsu/native"), r) {
+        match harness::compare_all(&verified, &tests, &examples, &ctx.target().join("kamotsu/native"), r) {
             Ok(disagreements) => failed += disagreements,
             Err(d) => {
                 ctx.diags(&d, &pkg.map);

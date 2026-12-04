@@ -20,6 +20,20 @@ def nativeAssign (shift used : Nat) (m : Memory) (s d n : Nat) (valid : Bool) : 
   if n / 2^shift ≠ 0 then (false, m) else if valid = false then (false, m) else
     (true, storeLen (move m s d n) (d+used) n)
 
+/-- CSEL HI chooses the non-wrapping unsigned address difference in the
+release copy dispatch. With disjoint loans its B.HS selects memcpy. -/
+theorem release_copy_route (s d n : Nat) (nonempty : 0 < n)
+    (source : s < 2^64) (dest : d < 2^64) (separate : s+n ≤ d ∨ d+n ≤ s) :
+    s ≠ d ∧ n ≤ (if s < d then (d + 2^64 - s) % 2^64 else (s + 2^64 - d) % 2^64) := by
+  constructor
+  · omega
+  · split <;> omega
+
+theorem release_empty_copy (m : Memory) (s d : Nat) : move m s d 0 = m := by
+  funext i
+  simp [move]
+  omega
+
 theorem assignment (m : Memory) (s d n : Nat) (valid : Bool)
     (separate : s+n ≤ d ∨ d+n ≤ s) :
     nativeAssign 16 65536 m s d n valid = sourceAssign m s d n valid := by

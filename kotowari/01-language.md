@@ -491,7 +491,7 @@ and the absence of any other mutation follows from ownership.
 
 | Effect | Meaning | 0.1 |
 | --- | --- | --- |
-| `io` | console output | yes |
+| `io` | console byte input and console output | yes |
 | `alloc` | heap allocation | future |
 | `fs`, `net`, `time`, `rand`, `env` | filesystem, network, clocks, entropy, process environment | future |
 | `thread` | spawn or synchronise threads | future |
@@ -535,9 +535,9 @@ Evaluation is strict, left to right, including argument lists, binary operands a
 elements of array literals. `&&` and `||` short-circuit. The semantics is defined on Makoto
 Core (chapter 03); this section states it for the surface language.
 
-A program state in which an operation is applied outside its domain is a **fault**. Faults
-cannot occur in a verified release build (ch. 00, G-Core). In checked builds and in the
-reference interpreter they stop the program.
+A program state in which an operation is applied outside its domain is a **fault**.
+Compiler acceptance proves fault freedom relative to the trusted base (ch. 00, G-Core).
+The checked back end and reference interpreter diagnose faults if execution reaches one.
 
 ### 6.1 Integer operations
 
@@ -627,24 +627,23 @@ the program's output stream, exactly:
 
 There are no implicit spaces or newlines and no locale dependence.
 
-Checked programs may call `read_byte() -> Option<u8>` under `uses io`. Each call
-waits for a byte or end of input. It returns `Some(byte)` for every byte value
-and `None` at clean EOF. A host read failure terminates execution with a diagnostic.
-This permits bounded binary protocols over a pipe. A caller controls how many bytes
-to request and can flush each response with `println()`. Tests and embedded runs
-default to empty input. The CLI interpreter and checked native executable read stdin.
+`read_byte() -> Option<u8>` uses `io`. In Core each call consumes the next response
+from the input stream: `Some(byte)` for a byte or `None` for clean EOF. Proofs cover
+every sequence of such responses. At runtime the call waits for input, and a host
+read failure terminates execution with a diagnostic. Native correspondence relies
+on `E-INPUT` for packages that call `read_byte` (ch. 00 §4.2).
 
-Input is outside the current release proof profile. Blocking and host failures
-require a separate execution model before G-Core can cover this effect. Ukehi
-rejects programs containing the input intrinsic with `U0006`.
+#### Native host I/O implementation
 
-#### Checked native host I/O
+The compiler implements `os_wipe(buf: &mut [u8]) -> i64` under `uses io`. It
+writes zero to every byte and returns zero, including for an empty slice. The
+native implementation uses volatile byte stores. The source guarantee covers
+the supplied buffer. Copies made elsewhere have their own lifetimes.
 
-On arm64 macOS, a checked `kamotsu build` can compile a program using the
-following host calls under `uses io`. Granting the binary's `io` capability
-permits it to access files and sockets with the OS permissions of its process.
-The interpreter diagnoses a call to the native host. Ukehi rejects this effect
-for certified releases. Every call returns `i64`. Errors are negative system
+The arm64 macOS back end implements the following additional host calls under `uses io`.
+They operate on files and sockets with the OS permissions of the process. The
+interpreter diagnoses a call to the native host. Ukehi refuses these effects
+during compilation pending a proof model. Every call returns `i64`. Errors are negative system
 error codes. Inputs denoted `bytes` are shared `&[u8]` borrows and outputs are
 `&mut [u8]`. Explicit span lengths, offsets and indices have type `usize`.
 
@@ -657,7 +656,6 @@ error codes. Inputs denoted `bytes` are shared `&[u8]` borrows and outputs are
 | `os_sync(handle)`, `os_close(handle)` | Zero after syncing a file/directory or closing a handle. Closing releases locks. |
 | `os_mkdir(path, length)`, `os_unlink(path, length)`, `os_link(src, nsrc, dst, ndst)` | Zero. Directories are created with mode 0700. A hard link fails if its destination exists. |
 | `os_dir_next(dir, out)` | Name length, excluding dot and dot-dot. Zero at end of directory. |
-| `os_wipe(out)` | Zero after securely clearing the whole slice. |
 | `os_random(out, n)`, `os_sleep_ms(ms: u32)` | Zero after filling the requested prefix from the OS random source or sleeping. |
 | `os_steady_ms()`, `os_unix_seconds()` | Monotonic milliseconds or wall-clock Unix seconds. |
 | `os_connect(host, n, port: u16, timeout_ms: u32)` | Connected TCP handle. The timeout bounds address connection attempts after resolution, and individual socket read/write waits. |
@@ -672,7 +670,7 @@ signatures. The compiler's typed host table in
 operations return the number of output bytes, and ML-DSA verification returns
 one for a valid signature and zero for a mismatch.
 
-The checked host build uses the existing Xcode arm64 toolchain. For TLS and
+For internal back-end development, the host runtime uses the Xcode arm64 toolchain. For TLS and
 OpenSSL-backed crypto install OpenSSL 3.5 or newer in the Homebrew
 `openssl@3` prefix on arm64 macOS (`brew install openssl@3`). For
 `os_bls_sign` also build the upstream blst C implementation and set a staging
@@ -686,14 +684,15 @@ cp bindings/blst.h bindings/blst_aux.h "$MAKOTO_BLST_PREFIX/include/"
 cp libblst.a "$MAKOTO_BLST_PREFIX/lib/"
 ```
 
-A checked native `uses io` caller can give an ordinary function a fresh
+A caller can give an ordinary function a fresh
 zeroed mutable byte slice with `&mut scratch_bytes(CAPACITY)`. The capacity
 is a positive compile-time `usize` constant of at most 67,108,864 bytes.
 Each such argument owns distinct heap storage until its callee returns,
-when the runtime releases it. Allocation failure terminates the checked
+when the runtime releases it. Allocation failure terminates the native
 executable. The callee uses the ordinary slice API and cannot retain the
-loan. This checked-host operation requires native execution. The fixed
-array limit is unchanged.
+loan. The compiler verifies the callee’s preconditions using the exact zero-filled entry value,
+then uses its proved postconditions and discards the transient buffers at return. The
+reference interpreter reports a resource limit when simultaneous scratch loans exceed its workspace budget.
 
 `os_tempfile()` returns a positive handle to an anonymous read/write file
 or a negative OS error. Closing the final handle releases its contents.

@@ -148,8 +148,9 @@ fn a_toggle_that_uses_or_is_refused_for_its_postcondition() {
     // The rejection fixture of ch. 06 §4 #6: the implementation sets the bits of the mask
     // instead of flipping them; the model `toggled` still flips them.
     edit(&pkg.join("src/mask.mkt"), "x ^ m", "x | m");
-    let r = k(pkg, &["check"]);
-    assert_eq!(r.code, 0, "the mutant is a well-typed program: {}", r.summary());
+    let r = kamotsu_without_lean(pkg, &["check"]);
+    assert_eq!(r.code, 1, "compiler must refuse the mutant: {}", r.summary());
+    assert!(r.has_error("K0201"), "{}", r.summary());
     let r = k(pkg, &["build", "--release"]);
     assert_eq!(r.code, 1, "{}", r.summary());
     assert!(r.has_error("K0301"), "{}", r.summary());

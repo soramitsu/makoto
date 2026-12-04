@@ -147,8 +147,9 @@ fn a_search_that_keeps_lo_at_mid_is_refused_for_termination() {
     // The rejection fixture of ch. 06 §4 #1: the interval no longer shrinks when the
     // midpoint's value is below the target.
     edit(&pkg.join("src/search.mkt"), "lo = mid + 1;", "lo = mid;");
-    let r = k(pkg, &["check"]);
-    assert_eq!(r.code, 0, "the mutant is a well-typed program: {}", r.summary());
+    let r = kamotsu_without_lean(pkg, &["check"]);
+    assert_eq!(r.code, 1, "compiler must refuse the mutant: {}", r.summary());
+    assert!(r.has_error("K0201"), "{}", r.summary());
     let r = k(pkg, &["build", "--release"]);
     assert_eq!(r.code, 1, "{}", r.summary());
     assert!(r.has_error("K0301"), "{}", r.summary());

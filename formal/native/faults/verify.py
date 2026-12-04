@@ -15,6 +15,7 @@ sys.path.insert(0, str(HERE.parent))
 from flow import linkage, signed, words
 from macho import Image, require
 from norito import digest, sha, write_json
+from faults import remaining, scalar_windows, selection, utf_path
 
 FORMAL = HERE.parents[1] / "lean"
 STATUS = {"bounds": 101, "overflow": 102, "div_zero": 103, "shift": 104, "unreachable": 105}
@@ -162,7 +163,7 @@ def proof(image, corefile, ofuda, out):
             )
             owners[helper] = fid
     cstr = img._section("__TEXT", "__cstring")
-    lines = ["import Diagnostics", "open Norito.Native.Diagnostics", "namespace Candidate"]
+    lines = ["import ArrayGuards", "import UtfPath", "import ScalarWindows", "import Lean", "open Norito.Native.Diagnostics", "namespace Candidate"]
     addresses, blocks = {}, []
     for write, start in sorted(writes.items()):
         pc = write - 28
@@ -223,14 +224,51 @@ def proof(image, corefile, ofuda, out):
         )
         rotates.append(fn["name"]["module"] + "::rotate_right")
     require(len(rotates) == 2, "missing rotate entry")
+    extra, selected = selection.generate(img, core, entries, addresses)
+    lines.extend(extra)
+    composite, entry_more = remaining.entry_proofs(img, core, entries, addresses)
+    selected += entry_more
+    lines.extend(composite)
+    scalars, scalar_sites = scalar_windows.proof(img,core,entries,addresses)
+    lines.extend(scalars)
+    selected += scalar_sites
+    utf, utf_linked = utf_path.proof(img,core,entries,addresses)
+    lines.extend(utf)
+    selected += utf_linked
+    arithmetic, local = selection.arithmetic(img, core, entries, addresses, incoming)
+    lines.extend(arithmetic)
+    bound_steps, local_bounds = selection.bounds(img, core, entries, addresses, incoming)
+    lines.extend(bound_steps)
+    constants, local_immediates = selection.immediate(img, core, entries, addresses, incoming)
+    lines.extend(constants)
+    derived, local_derived = remaining.live_proofs(img,core,entries,addresses,incoming)
+    lines.extend(derived)
+    selected_pcs = {p for row in selected+local+local_bounds+local_immediates+local_derived for p in row["diagnostic_pcs"]}
+    selected_pcs.update(p for entry, own in addresses.items() for p, ident in own.items()
+                        if ident.split("#")[0] in rotates)
+    require(selected_pcs == {b["address"] for b in blocks}, "unchecked native fault selection")
+    # The extents of entry, loop-head and local correspondence are intentionally counted
+    # separately. A local result can overlap a stronger, entry-based result.
+    abi_pcs = {pc for row in selected if row["caller"] != "simdutf8::utf8_words" or row.get("from_abi")
+               for pc in row["diagnostic_pcs"]}
+    utf_pcs = {pc for row in selected if row["caller"] == "simdutf8::utf8_words" for pc in row["diagnostic_pcs"]} - abi_pcs
+    abi_pcs.update(p for own in addresses.values() for p, ident in own.items() if ident.split("#")[0] in rotates)
+    names = [r["theorem"] for r in selected]
+    names += [g["theorem"] for r in local+local_bounds+local_immediates+local_derived for g in r["guards"]]
+    names += [f"fault{fid}" for fid in entries.values() if
+              core["fns"][fid]["name"]["module"] + "::" + core["fns"][fid]["name"]["name"] in rotates]
+    lines += ["open Lean in", "run_cmd do", "  for th in [" + ",".join("``"+name for name in names) + "] do",
+              "    for ax in ← collectAxioms th do",
+              '      unless #[`Classical.choice,`Quot.sound,`propext].contains ax do throwError "unexpected proof dependency {ax}"']
     lines.append("end Candidate")
     out.mkdir()
-    shutil.copyfile(HERE / "Diagnostics.lean", out / "Diagnostics.lean")
+    for source in ("Diagnostics.lean","Decisions.lean","ArrayGuards.lean","UtfPath.lean","ScalarWindows.lean"):
+        shutil.copyfile(HERE / source, out / source)
     (out / "Candidate.lean").write_text("\n".join(lines) + "\n")
     env = dict(os.environ, LEAN_PATH=str(out))
-    for mod in ("Diagnostics", "Candidate"):
+    for mod in ("Diagnostics", "Decisions", "ArrayGuards", "UtfPath", "ScalarWindows", "Candidate"):
         subprocess.run(
-            ["lean", "-DwarningAsError=true", "-R", out, "-o", out / (mod + ".olean"), out / (mod + ".lean")],
+            ["lean", "-j1", "-DwarningAsError=true", "-R", out, "-o", out / (mod + ".olean"), out / (mod + ".lean")],
             cwd=FORMAL,
             env=env,
             check=True,
@@ -244,6 +282,18 @@ def proof(image, corefile, ofuda, out):
         "finite_traces": "every normal return issues zero diagnostic writes; every finite trace issues at most one",
         "distinct_faults": len({r["site"] for r in blocks}),
         "fault_selection_all_u32_counts": sorted(rotates),
+        "source_guard_families": selected,
+        "source_local_arithmetic": local,
+        "source_local_bounds": local_bounds,
+        "source_local_immediates": local_immediates,
+        "source_local_control": local_derived,
+        "diagnostics_with_guard_correspondence": len(selected_pcs),
+        "source_sites_with_guard_correspondence": len({b["site"] for b in blocks if b["address"] in selected_pcs}),
+        "guard_correspondence_scope": {"from_entry_or_entry_prefix":len(abi_pcs), "at_UTF_loop_head":len(utf_pcs),
+                                      "at_other_typed_operand_states_only":len(selected_pcs-abi_pcs-utf_pcs)},
+        "guard_rule_sha256": {f.name:sha(f.read_bytes()) for f in (HERE/"Diagnostics.lean",HERE/"Decisions.lean",HERE/"ArrayGuards.lean",HERE/"UtfPath.lean",HERE/"ScalarWindows.lean",HERE/"scalar_windows.py",HERE/"utf_path.py",HERE/"remaining.py",HERE/"selection.py",HERE/"verify.py")},
+        "generated_proof_sha256":sha((out/"Candidate.lean").read_bytes()),
+        "diagnostics_without_guard_correspondence": [b for b in blocks if b["address"] not in selected_pcs],
         "blocks": blocks,
     }
 

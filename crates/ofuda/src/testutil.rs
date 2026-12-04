@@ -109,7 +109,7 @@ pub(crate) fn sample_ofuda() -> Ofuda {
         package: PackageInfo { name: "ledger".into(), version: "0.1.0".into(), kind: PackageKind::Bin },
         entry_points: vec!["main::main".into()],
         toolchain: toolchain(),
-        sources: Sources { tree: tree_digest(&files), files },
+        sources: Sources { lock: None, tree: tree_digest(&files), files },
         interfaces: vec![InterfaceRecord { module: "main".into(), digest: d(9) }],
         core: d(10),
         definitions: d(11),
@@ -136,7 +136,7 @@ pub(crate) fn sample_ofuda() -> Ofuda {
                 exempt: Some(Exemption::SingletonOutcome),
             },
         ],
-        environment: EnvAssumption::ALL.into_iter().collect(),
+        environment: EnvAssumption::BINARY_DEFAULTS.into_iter().collect(),
         codegen: Codegen {
             native: Some(NativeCodegen {
                 target: "arm64-apple-macos".into(),

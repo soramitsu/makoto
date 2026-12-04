@@ -9,10 +9,10 @@ from crc16 import VerificationError, run
 from macho import Image
 
 
-def test(artifact, core_file):
+def test(artifact, core_file, *, release=False):
     image = Image(artifact)
     core = json.loads(core_file.read_bytes())
-    run(image, core)
+    run(image, core, release=release)
     ids = {f["name"]["name"]: i for i, f in enumerate(core["fns"]) if f["name"]["module"] == "literal"}
     entries = image.core_entries(core)
     start = entries[ids["prefix_crc"]][0]
@@ -28,7 +28,7 @@ def test(artifact, core_file):
             struct.pack_into("<I", contents, offset, word ^ mask)
             target.write_bytes(contents)
             try:
-                run(Image(target),core)
+                run(Image(target),core,release=release)
             except VerificationError:
                 print("Rejected",label)
             else:
@@ -55,6 +55,14 @@ def test(artifact, core_file):
             ("wrong wrapper call destination", wrapper+28, 1),
             ("clobber caller stack on wrapper return", wrapper+36, 1 << 10),
         ]
+        if release:
+            # The leaf moves its valid-span polynomial path past the fallback
+            # and returns directly. Mutate actual release addresses and registers.
+            cases = [(label,addr + (0xc4 if start+0x20<=addr<start+0x290 else 0),mask)
+                     for label,addr,mask in cases[2:-3] if label != "clobber a callee-saved register"]
+            cases += [("span selection",start+8,1),("hardware threshold",start+0xdc,1<<10),
+                      ("return register",start+0x354,1<<5),("wrapper length",wrapper,1<<10),
+                      ("wrapper tail target",wrapper+4,1)]
         for row in cases:
             check(*row)
         # Change one CRC basis image *and its entire linear span*. This table
@@ -66,7 +74,7 @@ def test(artifact, core_file):
                 contents[offset+2*i] ^= 1
         target.write_bytes(contents)
         try:
-            run(Image(target),core)
+            run(Image(target),core,release=release)
         except VerificationError as e:
             if "reduction" not in str(e) and "transition" not in str(e):
                 raise
@@ -80,5 +88,6 @@ if __name__ == "__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("artifact",type=Path)
     p.add_argument("core",type=Path)
+    p.add_argument("--release",action="store_true")
     args=p.parse_args()
-    print(f"{test(args.artifact,args.core)} mutations rejected.")
+    print(f"{test(args.artifact,args.core,release=args.release)} mutations rejected.")

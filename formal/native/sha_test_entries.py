@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 
 from macho import require
-from flow import linkage
+from flow import linkage, words
 from sha_bytes import Machine, Ptr, plus, scalar, pack
 from sha_final import symbolic
 
@@ -146,6 +146,12 @@ def run(img, core, out, available):
         "set_option maxHeartbeats 2000000",
     ]
     rows = []
+    expected = {"sha2::known_answers_and_padding", "sha2::incremental_across_blocks", "sha2::sha224_known_answer",
+                "sha512::widths_and_padding", "sha512::split_message_and_bad_width",
+                "sha256::schema_digest_block_boundaries"}
+    prefix_test = "sha512::update_prefix_respects_extent_and_preserves_state_on_refusal"
+    if "sha512::update_prefix" in names.values():
+        expected.add(prefix_test)
     for i, (addr, data) in ents.items():
         f = core["fns"][i]
         if not f["test"] or f["name"]["module"] not in ("sha2", "sha512", "sha256"):
@@ -169,11 +175,20 @@ def run(img, core, out, available):
             parts.append(part)
         whole = " ++ ".join(parts) or "[]"
         module.append(f"def writes{i} : List Store := {whole}")
-        lemmas = ", ".join(part + "_valid" for part in parts)
-        module.append(
-            f"theorem valid{i} : writes{i}.all (valid ({bound})) = true := by "
-            f"simp only [writes{i}, List.all_append, {lemmas}, Bool.and_self]"
-        )
+        proof = "rfl"
+        if parts:
+            lemmas = ", ".join(part + "_valid" for part in parts)
+            proof = f"by simp only [writes{i}, List.all_append, {lemmas}, Bool.and_self]"
+        module.append(f"theorem valid{i} : writes{i}.all (valid ({bound})) = true := {proof}")
+        if names[addr] == prefix_test:
+            # All fixture assertions fold away in this release. Bind the two
+            # linked words, the Unit register and the absence of memory writes.
+            require(test.insns == 2 and not test.calls and not test.writes, "new SHA fixture shape")
+            module += [f"def prefixFixture : List Nat := {words(data)}",
+                       "theorem prefixFixtureUnit : prefixFixture = [0x52800000,0xd65f03c0] := by decide +kernel"]
+            mutated = Test(img, imports, names)
+            mutated.run(addr, (0x52800020).to_bytes(4,"little") + data[4:])
+            require(mutated.reg[0] == 1, "nonzero Unit mutation was missed")
         module.append(
             f"theorem test{i}_confinement (i : Int) (ext : i < ({bound}) ∨ 0 ≤ i) "
             f"(arbitrary mem : Int → UInt8) : (writes{i}.foldl (put arbitrary) mem) i = mem i := "
@@ -189,7 +204,7 @@ def run(img, core, out, available):
                 "proof": "symbolic private-state execution, conventional zero Unit ABI, certified source totality",
             }
         )
-    require(len(rows) == 6, "missing closed SHA tests")
+    require({row["name"] for row in rows} == expected, "missing or unknown closed SHA tests")
     out.mkdir(exist_ok=True, parents=True)
     src = out / "ShaTests.lean"
     src.write_text("\n".join(module) + "\n")

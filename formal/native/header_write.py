@@ -4,13 +4,13 @@ The ARM64 executor emits universal bitvector obligations for every reached guard
 and store. Calls consume the checked write_word or Darwin bzero contract.
 """
 from dataclasses import dataclass
-import hashlib
 import json
 from pathlib import Path
 
+from core_binding import binding_digest
 from core_expr import Terms, boolean
 from frame_kernel import verify as verify_obligation
-from flow import linkage
+from flow import linkage, signed
 from macho import require
 from prepared_frame import MASK, FramePath, Stack, Word, lit
 
@@ -104,6 +104,19 @@ class Header(FramePath):
             raise ValueError("uncertified header callee")
         self.clobber()
 
+    def summarize_block(self,symbol,pc,code):
+        w=code[pc]
+        # STRB Wt, [Xn], #imm9 writes the old address, then advances the pointer.
+        if w & 0xffe00c00 == 0x38000400:
+            n,d=w>>5&31,w&31
+            require(n!=31 and n!=d,"unexpected post-indexed header store")
+            p=self.get(n)
+            self.access(p,1,self.resize(self.resize(self.get(d),8),64))
+            self.reg[n]=self.op(p,"+",lit(signed(w>>12&511,9)))
+            self.seen.add((symbol,pc))
+            return pc+1
+        return super().summarize_block(symbol,pc,code)
+
     def select_layout(self,tag,yes):
         cond=self.op(self.layout,"==",lit(tag))
         return Word(self.terms.select(cond.term,lit(yes).term,lit(0).term),yes if cond.sample else 0)
@@ -142,8 +155,8 @@ def bind(image,core):
     fns=[(i,f) for i,f in enumerate(core["fns"]) if f["name"]["module"]=="frame" and
          f["name"]["name"] in ("write_word","write_header")]
     types=[t for t in core["types"] if t.get("Enum",{}).get("name",{}).get("name")=="Layout"]
-    raw=json.dumps([[f for _,f in fns],types],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="600847ac13d37fd3e1dcf48154afe9b7b8efbd861dd92856d01e7af42da5a7b4",
+    require(binding_digest(core, [[f for _, f in fns], types]) ==
+            "76065cba72327e02518e32e520b9543fb0a948e317c01dadd57255ef5c4c91d2",
             "header Core source or layout changed; review the wire postcondition")
     entries=image.core_entries(core)
     ids={f["name"]["name"]:i for i,f in fns}
@@ -177,11 +190,12 @@ def mutations(image,core):
     words=struct.unpack(f"<{len(code)//4}I",code)
     cases=[
         (0x528009ca,1<<5,False),  # magic N
-        (0x390016ca,1<<10,False),  # dense-layout field
+        ((0x390016ca if 0x390016ca in words else 0x382a6aac),  # dense-layout field
+         1<<10 if 0x390016ca in words else 1<<16,False),
         (0x3d800140,1<<10,False),  # schema copy offset
         (0x528002e1,1<<5,False),  # length field offset passed to write_word
         (0xd100a261,1<<10,True),  # size passed to bzero
-        (0xa9424ff4,1,True),  # callee-saved x20 restoration
+        ((0xa9424ff4 if 0xa9424ff4 in words else 0xa9434ff4),1,True),  # callee-saved x20 restoration
     ]
     class Mutant:
         def __init__(self, data):
@@ -193,7 +207,7 @@ def mutations(image,core):
         changed=bytearray(code)
         # There can be multiple return epilogues; the padded case takes the
         # first, immediately following the bzero call.
-        idx=words.index(word)
+        idx=len(words)-1-words[::-1].index(word) if word==0x382a6aac else words.index(word)
         struct.pack_into("<I",changed,idx*4,word^flip)
         try:
             Header(Mutant(changed),callee,imports,padded).claim(entry)

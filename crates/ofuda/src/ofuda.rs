@@ -14,7 +14,7 @@
 //! | `interfaces` | ascending by `module`, unique |
 //! | `examples` | ascending by `function`, unique |
 //! | `capabilities.*`, `obligations[].axioms`, `obligations[].depends_on` | ascending, unique (sets) |
-//! | `environment` | the order of ch. 00 §4.2 (`E-HW E-OS E-STACK E-IO E-CC`), unique |
+//! | `environment` | the order of ch. 00 §4.2 (`E-HW E-OS E-STACK E-IO E-CC E-INPUT E-WORKSPACE`), unique |
 //! | `obligations`, `assumptions`, `entry_points`, `examples[].positive/negative`, `…goals` | as produced (enumeration order), unique |
 //!
 //! The reader checks each record on its own (syntax, vocabulary, a class that matches its id,
@@ -31,8 +31,10 @@ use makoto_base::{digest, from_canonical, Diagnostic, Digest, DigestKind, Span};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-/// The `ofuda` format version this implementation writes and reads.
+/// The original certificate format for an editable source tree.
 pub const FORMAT_VERSION: i64 = 1;
+/// A pinned release binds the source lock included in its portable bundle.
+pub const PINNED_FORMAT_VERSION: i64 = 2;
 
 /// One certificate (ch. 05 §6.2). Every field is normative and regenerable, except the
 /// evidence digests, which identify the evidence that was selected.
@@ -128,6 +130,8 @@ pub struct Kernel {
 /// `sources`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sources {
+    /// Digest of the exact source acquisition lock, present in version 2.
+    pub lock: Option<Digest>,
     /// Digest (kind `source-tree`) over the sorted `(path, role, digest)` records
     /// ([`crate::tree_digest`]).
     pub tree: Digest,
@@ -297,11 +301,17 @@ pub enum EnvAssumption {
     Stack,
     Io,
     Cc,
+    Input,
+    Workspace,
 }
 
 impl EnvAssumption {
-    pub const ALL: [EnvAssumption; 5] =
+    /// The environment assumptions common to binary artifacts, including compilation.
+    pub const BINARY_DEFAULTS: [EnvAssumption; 5] =
         [EnvAssumption::Hw, EnvAssumption::Os, EnvAssumption::Stack, EnvAssumption::Io, EnvAssumption::Cc];
+    pub const ALL: [EnvAssumption; 7] = [
+        Self::Hw, Self::Os, Self::Stack, Self::Io, Self::Cc, Self::Input, Self::Workspace,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -310,11 +320,13 @@ impl EnvAssumption {
             EnvAssumption::Stack => "E-STACK",
             EnvAssumption::Io => "E-IO",
             EnvAssumption::Cc => "E-CC",
+            EnvAssumption::Input => "E-INPUT",
+            EnvAssumption::Workspace => "E-WORKSPACE",
         }
     }
 
     pub fn parse(s: &str) -> Option<EnvAssumption> {
-        EnvAssumption::ALL.into_iter().find(|e| e.as_str() == s)
+        Self::ALL.into_iter().find(|e| e.as_str() == s)
     }
 }
 
@@ -469,17 +481,24 @@ impl Ofuda {
                 .map(|u| json!({ "example": u.example, "goals": u.goals.iter().map(|g| g.as_str()).collect::<Vec<_>>() }))
                 .collect::<Vec<_>>()
         };
+        let mut sources = json!({
+            "tree": self.sources.tree.to_string(),
+            "files": self.sources.files.iter().map(SourceRecord::to_json).collect::<Vec<_>>(),
+        });
+        let format = if let Some(lock) = self.sources.lock {
+            sources["lock"] = json!(lock);
+            PINNED_FORMAT_VERSION
+        } else {
+            FORMAT_VERSION
+        };
         json!({
-            "ofuda": FORMAT_VERSION,
+            "ofuda": format,
             "edition": self.edition,
             "stage": self.stage.as_str(),
             "package": { "name": self.package.name, "version": self.package.version, "kind": self.package.kind.as_str() },
             "entry_points": self.entry_points,
             "toolchain": self.toolchain.to_json(),
-            "sources": {
-                "tree": self.sources.tree.to_string(),
-                "files": self.sources.files.iter().map(SourceRecord::to_json).collect::<Vec<_>>(),
-            },
+            "sources": sources,
             "interfaces": self.interfaces.iter()
                 .map(|i| json!({ "module": i.module, "digest": i.digest.to_string() }))
                 .collect::<Vec<_>>(),
@@ -774,6 +793,45 @@ mod tests {
     }
 
     #[test]
+    fn source_lock_is_required_only_in_version_two_and_compared_before_replay() {
+        let mut certificate = sample_ofuda();
+        let legacy = certificate.to_json();
+        assert_eq!(legacy["ofuda"], 1);
+        assert_eq!(legacy["sources"].as_object().unwrap().len(), 2);
+        assert!(legacy["sources"].get("tree").is_some());
+        assert!(legacy["sources"].get("files").is_some());
+        let lock = crate::testutil::d(241);
+        assert_eq!(reject(&edited(|v| v["sources"]["lock"] = json!(lock))), codes::OFUDA_UNKNOWN_FIELD);
+        assert_eq!(reject(&edited(|v| v["ofuda"] = json!(2))), codes::OFUDA_MISSING_FIELD);
+
+        certificate.sources.lock = Some(lock);
+        let bytes = certificate.to_canonical_bytes().unwrap();
+        let mut expected = legacy;
+        expected["ofuda"] = json!(2);
+        expected["sources"]["lock"] = json!(lock);
+        assert_eq!(bytes, makoto_base::to_canonical(&expected).unwrap().as_bytes());
+        let mut presented = read_ofuda(&bytes).unwrap();
+        assert_eq!(presented, certificate);
+        presented.sources.lock = Some(crate::testutil::d(242));
+        let mismatches = crate::compare(&certificate, &presented);
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].part, crate::Part::Source);
+        assert_eq!(mismatches[0].field, "sources.lock");
+        assert_eq!(mismatches[0].code, codes::FIELD_DIFFERS);
+    }
+
+    #[test]
+    fn optional_environment_conditions_have_a_canonical_order() {
+        let mut ofuda = sample_ofuda();
+        ofuda.environment.extend([EnvAssumption::Workspace, EnvAssumption::Input]);
+        let bytes = ofuda.to_canonical_bytes().unwrap();
+        assert_eq!(read_ofuda(&bytes).unwrap(), ofuda);
+        assert_eq!(reject(&edited(|v| {
+            v["environment"].as_array_mut().unwrap().extend([json!("E-WORKSPACE"), json!("E-INPUT")]);
+        })), codes::OFUDA_ORDER);
+    }
+
+    #[test]
     fn rejects_non_canonical_bytes() {
         let text = String::from_utf8(bytes()).unwrap();
         // Reordered keys: the top-level object with its keys in descending order.
@@ -828,7 +886,7 @@ mod tests {
         assert_eq!(reject(&edited(|v| { v["entry_points"] = json!("main::main"); })), codes::OFUDA_WRONG_TYPE);
         assert_eq!(reject(&edited(|v| { v["summary"] = json!([]); })), codes::OFUDA_WRONG_TYPE);
         assert_eq!(reject(&edited(|v| { v["artifact"]["size"] = json!(-1); })), codes::OFUDA_INVALID_VALUE);
-        assert_eq!(reject(&edited(|v| { v["ofuda"] = json!(2); })), codes::OFUDA_VERSION);
+        assert_eq!(reject(&edited(|v| { v["ofuda"] = json!(3); })), codes::OFUDA_VERSION);
     }
 
     #[test]

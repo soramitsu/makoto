@@ -18,7 +18,13 @@ def checkpoints(img, addr, codebytes, bits, seen):
     count = 0
     index = 16
     round_no = 0
-    first, schedule_end, round_end = (0xB4, 0x100, 0x1C0) if bits == 32 else (0x90, 0xD8, 0x198)
+    first = 0xB4 if bits == 32 else 0x90
+    backedges = [
+        4 * i for i, w in enumerate(code)
+        if w & 0xFF00001F == 0x54000001 and signed(w >> 5 & 0x7FFFF, 19) < 0
+    ]
+    require(len(backedges) == (2 if bits == 32 else 3), "unexpected compression loop structure")
+    schedule_end, round_end = backedges[-2:]
 
     def plus(a, b):
         require(isinstance(b, int), "symbolic memory index")
@@ -118,6 +124,9 @@ def checkpoints(img, addr, codebytes, bits, seen):
             for j, b in enumerate(bs):
                 v = op("or", v, op("shl", b, 8 * (3 - j)))
             reg[d] = v
+        elif w & 0xBFE00C00 == 0xB8400000:
+            sz = 8 if w >> 30 & 1 else 4
+            reg[d] = io(plus(get(n, True), signed(w >> 12 & 511, 9)), sz)
         elif w & 0xBFC00000 in (0xB9400000, 0xB9000000) or w & 0x3FA0FC00 == 0x38206800:
             sz = 1 << (w >> 30 & 3)
             ix = get(m) if w & 0x3FA0FC00 == 0x38206800 else sz * (w >> 10 & 4095)

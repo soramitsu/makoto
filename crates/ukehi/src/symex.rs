@@ -973,12 +973,9 @@ impl<'p> Exec<'p> {
         let span = s.span;
         let f = p.fns.get(fid.index()).ok_or_else(|| shape(span, "call of a missing function"))?;
         let site = s.site.0;
-        if args.iter().any(|a| matches!(a, Arg::Scratch(_))) {
-            return Err(shape(span, "scratch_bytes requires checked native execution"));
-        }
         // 1. The callee's entry snapshot.
         let mut snap: Vec<Option<Term>> = vec![None; f.locals.len()];
-        let mut mut_args: Vec<(LocalId, &Place)> = Vec::new();
+        let mut mut_args: Vec<(LocalId, Option<&Place>)> = Vec::new();
         let mut moved: Vec<&Operand> = Vec::new();
         if f.intrinsic != Some(Intrinsic::PrintStr) {
             let (mut ai, mut gi) = (0usize, 0usize);
@@ -1002,8 +999,14 @@ impl<'p> Exec<'p> {
                     }
                     (ParamMode::Ref, Arg::Shared(pl)) => self.place(st, pl, span)?.0,
                     (ParamMode::RefMut, Arg::Mut(pl)) => {
-                        mut_args.push((prm.local, pl));
+                        mut_args.push((prm.local, Some(pl)));
                         self.place(st, pl, span)?.0
+                    }
+                    (ParamMode::RefMut, Arg::Scratch(n)) => {
+                        // Fresh storage has a known entry value and no caller-owned place
+                        // to write back. The callee may constrain its final value in ensures.
+                        mut_args.push((prm.local, None));
+                        app(Term::Const("List.replicate"), vec![nat(*n), int(0)])
                     }
                     _ => return Err(shape(span, "argument mode does not match the parameter")),
                 });
@@ -1032,12 +1035,12 @@ impl<'p> Exec<'p> {
             cws.push(self.open(st, format!("cw{site}_{j}"), carrier(p, fty, span)?, format!("final referent {j} of the call of `{}` at s{site}", f.name)));
         }
         let mut pre_roots = BTreeMap::new();
-        for (_, pl) in &mut_args {
+        for pl in mut_args.iter().filter_map(|(_, pl)| *pl) {
             let root = self.place(st, &Place::local(pl.local), span)?.0;
             pre_roots.insert(pl.local, root);
         }
         Self::moved(st, &moved);
-        let mut targets: BTreeSet<LocalId> = mut_args.iter().map(|(_, pl)| pl.local).collect();
+        let mut targets: BTreeSet<LocalId> = mut_args.iter().filter_map(|(_, pl)| pl.map(|place| place.local)).collect();
         if let Some(d) = dst {
             targets.insert(d);
         }
@@ -1061,12 +1064,23 @@ impl<'p> Exec<'p> {
             }
             post.cur[formal.index()] = Some(cw.var());
         }
+        if f.intrinsic == Some(Intrinsic::Host(HostOp::Wipe)) {
+            let ([buffer], Some(status)) = (cws.as_slice(), &cr) else {
+                return Err(shape(span, "invalid byte wipe signature"));
+            };
+            let k = Bv::new("wipe_index");
+            let guards = vec![le(int(0), k.var()), lt(k.var(), seq_len(buffer.var()))];
+            let cleared = eq(seq_get(buffer.var(), k.var()), int(0));
+            st.fact(quant_guarded(k, Carrier::Int, guards, cleared), origin.clone());
+            st.fact(eq(status.var(), int(0)), origin.clone());
+        }
         post.result = cr.as_ref().map(|c| c.var());
         for (j, ens) in f.ensures.iter().enumerate() {
             let t = Rn::new(p, &post, false).prop(&ens.prop)?;
             st.fact(t, format!("{origin}, ensures clause {}", j + 1));
         }
-        for ((_, pl), cw) in mut_args.iter().zip(&cws) {
+        for ((_, place), cw) in mut_args.iter().zip(&cws) {
+            let Some(pl) = place else { continue };
             let root_ty = self.decl(pl.local, span)?.ty.clone();
             let pre = pre_roots[&pl.local].clone();
             // Indices in a loaned place are not allowed (fields only), so the pre-call state

@@ -27,8 +27,30 @@ jobs:
         with:
           python-version: '3.13'
       - run: rustup toolchain install 1.94.1 --profile minimal --target ${{ matrix.target }}
-      - run: python3 scripts/package-toolchain.py ${{ matrix.target }} --output built
+      - run: python3 scripts/package-toolchain.py ${{ matrix.target }} --include-source --output built
+      - name: Rebuild the downloads from their source archive
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/source-rebuild"
+          tar -xzf built/makoto-compiler-source.tar.gz -C "$RUNNER_TEMP/source-rebuild"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/rebuilt-target" python3 \
+            "$RUNNER_TEMP/source-rebuild/makoto-compiler-source/scripts/package-toolchain.py" \
+            "${{ matrix.target }}" --include-source --output "$RUNNER_TEMP/rebuilt"
+          for archive in built/*.tar.gz; do
+            cmp "$archive" "$RUNNER_TEMP/rebuilt/${archive##*/}"
+          done
       - run: python3 site/tests/test_install.py --dist built
+      - name: Check and run both automatically parallelized mixing loops
+        if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          KAMOTSU_EVIDENCE_CACHE: "off"
+          ELAN_HOME: ${{ runner.temp }}/absent-elan
+        run: |
+          mkdir "$RUNNER_TEMP/stock-makoto"
+          tar -xzf "built/makoto-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/stock-makoto"
+          compiler="$RUNNER_TEMP/stock-makoto/bin/makotoc"
+          python3 examples/norito/benchmark/parallel.py --makotoc "$compiler" --prove-result --elements 65535 --samples 2
+          python3 examples/norito/benchmark/parallel.py --makotoc "$compiler" --prove-result --pair --elements 65535 --samples 2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: makoto-${{ matrix.target }}

@@ -1,0 +1,678 @@
+//! Exact source acquisition. Git is used only by an explicit fetch. The store and
+//! exported trees use the tracked-file digest defined by `libraries/checkout.py`.
+use crate::native::WorkDir;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pin {
+    pub url: String,
+    pub revision: String,
+    pub sha256: String,
+}
+
+fn hex_id(value: &str, size: usize) -> bool {
+    value.len() == size
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+impl Pin {
+    pub fn validate(&self, name: &str) -> Result<()> {
+        if !ofuda::names::is_package_name(name) {
+            return Err(format!("invalid pinned package name {name:?}"));
+        }
+        let valid = self
+            .url
+            .strip_prefix("https://github.com/")
+            .and_then(|s| s.split_once('/'))
+            .is_some_and(|(owner, repo)| {
+                !owner.is_empty()
+                    && owner
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    && repo
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                    && repo
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+            });
+        if !valid || !hex_id(&self.revision, 40) || !hex_id(&self.sha256, 64) {
+            return Err(format!("{name} needs an HTTPS GitHub origin, a full lowercase Git commit ID and a tracked-file SHA-256"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    libraries: BTreeMap<String, Pin>,
+}
+
+pub(crate) fn catalog(path: &Path) -> Result<BTreeMap<String, Pin>> {
+    let bytes = regular(path)?.0;
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    let catalog: Catalog = toml::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if catalog.libraries.is_empty() {
+        return Err("source catalog has no packages".into());
+    }
+    for (name, pin) in &catalog.libraries {
+        pin.validate(name)?;
+    }
+    Ok(catalog.libraries)
+}
+
+#[derive(Debug)]
+struct Blob {
+    executable: bool,
+    bytes: Vec<u8>,
+}
+
+/// Keys are complete raw Unix paths in Git index (bytewise) order. PathBuf's component
+/// ordering would, for instance, misorder `a.txt` with respect to `a/x`.
+#[derive(Debug, Default)]
+pub(crate) struct Object {
+    files: BTreeMap<OsString, Blob>,
+}
+
+fn error(path: &Path, err: io::Error) -> String {
+    format!("{}: {err}", path.display())
+}
+
+fn regular(path: &Path) -> Result<(Vec<u8>, bool)> {
+    let meta = fs::symlink_metadata(path).map_err(|e| error(path, e))?;
+    if !meta.is_file() {
+        return Err(format!("expected a regular file at {}", path.display()));
+    }
+    let mut file = File::open(path).map_err(|e| error(path, e))?;
+    let opened = file.metadata().map_err(|e| error(path, e))?;
+    if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+        return Err(format!(
+            "{} changed while opening the source",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| error(path, e))?;
+    Ok((bytes, opened.mode() & 0o100 != 0))
+}
+
+fn check_path(name: &OsStr) -> Result<()> {
+    let raw = name.as_bytes();
+    if raw.contains(&b'\\')
+        || raw
+            .split(|b| *b == b'/')
+            .any(|p| p.is_empty() || p == b"." || p == b".." || p.eq_ignore_ascii_case(b".git"))
+    {
+        return Err(format!("invalid tracked path {name:?}"));
+    }
+    Ok(())
+}
+
+impl Object {
+    fn digest(&self) -> String {
+        let mut hash = Sha256::new();
+        for (name, blob) in &self.files {
+            hash.update(if blob.executable {
+                b"100755 "
+            } else {
+                b"100644 "
+            });
+            hash.update(name.as_bytes());
+            hash.update([0]);
+            hash.update(Sha256::digest(&blob.bytes));
+        }
+        format!("{:x}", hash.finalize())
+    }
+
+    fn verify(&self, name: &str, pin: &Pin) -> Result<()> {
+        let actual = self.digest();
+        if actual != pin.sha256 {
+            return Err(format!(
+                "tracked-file SHA-256 mismatch for {name} at {}: expected {}, found {actual}",
+                pin.revision, pin.sha256
+            ));
+        }
+        let manifest = self
+            .files
+            .get(OsStr::new("Kamotsu.toml"))
+            .ok_or_else(|| format!("{name} has no Kamotsu.toml"))?;
+        let text = std::str::from_utf8(&manifest.bytes)
+            .map_err(|e| format!("{name}/Kamotsu.toml: {e}"))?;
+        let parsed = ofuda::parse_manifest(text, makoto_base::FileId(0))
+            .map_err(|d| d.render(&makoto_base::SourceMap::new()))?;
+        if parsed.name != name {
+            return Err(format!("expected package {name}, found {}", parsed.name));
+        }
+        Ok(())
+    }
+
+    /// Select candidate source bytes from the same file buffers whose digest was checked.
+    /// Snapshot::from_files enforces source naming and role rules on all candidates.
+    pub fn snapshot(&self) -> Result<ofuda::Snapshot> {
+        let mut files = Vec::new();
+        let mut lock = None;
+        for (name, file) in &self.files {
+            let parts: Vec<_> = name.as_bytes().split(|b| *b == b'/').collect();
+            let first = parts[0];
+            let listed_components = match first {
+                b"src" => 2,
+                b"proofs" => 3,
+                _ => 0,
+            };
+            for part in parts.iter().take(listed_components) {
+                if std::str::from_utf8(part).is_err() {
+                    return Err(format!("source directory entry {name:?} is not UTF-8"));
+                }
+            }
+            let reserved = [
+                b"Kamotsu.toml".as_slice(),
+                b"Kotowari.toml",
+                b"Kamotsu.lock",
+                b"src",
+                b"proofs",
+            ];
+            if let Some(want) = reserved.iter().find(|s| s.eq_ignore_ascii_case(first)) {
+                if *want != first || matches!(first, b"src" | b"proofs") == (parts.len() == 1) {
+                    return Err(format!("invalid package input {name:?}"));
+                }
+            }
+            if first == b"Kamotsu.lock" {
+                lock = Some(file.bytes.clone());
+                continue;
+            }
+            let candidates = match parts.as_slice() {
+                [b"Kamotsu.toml" | b"Kotowari.toml"] => true,
+                [b"src", src, rest @ ..] if src.to_ascii_lowercase().ends_with(b".mkt") => {
+                    if !rest.is_empty() {
+                        return Err(format!("expected a regular module file at {name:?}"));
+                    }
+                    true
+                }
+                [b"proofs", leaf] => leaf.to_ascii_lowercase().ends_with(b".proof"),
+                [b"proofs", _, script, rest @ ..]
+                    if script.to_ascii_lowercase().ends_with(b".proof") =>
+                {
+                    if !rest.is_empty() {
+                        return Err(format!("expected a regular proof script at {name:?}"));
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if candidates {
+                let path = name
+                    .to_str()
+                    .ok_or_else(|| format!("source path {name:?} is not UTF-8"))?;
+                files.push((path.to_owned(), file.bytes.clone()));
+            }
+        }
+        if !self.files.keys().any(|p| p.as_bytes().starts_with(b"src/")) {
+            return Err("pinned package has no tracked src directory".into());
+        }
+        ofuda::Snapshot::from_files(files, lock)
+            .map_err(|d| d.render(&makoto_base::SourceMap::new()))
+    }
+
+    /// Materialize every tracked byte and Git mode. Only create a previously absent tree.
+    pub fn write_to(&self, directory: &Path) -> Result<()> {
+        fs::create_dir(directory).map_err(|e| error(directory, e))?;
+        let write = || -> Result<()> {
+            for (name, blob) in &self.files {
+                let path = directory.join(name);
+                fs::create_dir_all(path.parent().expect("inside object"))
+                    .map_err(|e| error(&path, e))?;
+                let mut output = File::create_new(&path).map_err(|e| error(&path, e))?;
+                output.write_all(&blob.bytes).map_err(|e| error(&path, e))?;
+                output
+                    .set_permissions(fs::Permissions::from_mode(if blob.executable {
+                        0o755
+                    } else {
+                        0o644
+                    }))
+                    .map_err(|e| error(&path, e))?;
+            }
+            Ok(())
+        };
+        let result = write();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(directory);
+        }
+        result
+    }
+}
+
+pub(crate) fn read_directory(directory: &Path, name: &str, pin: &Pin) -> Result<Object> {
+    pin.validate(name)?;
+    fn collect(root: &Path, dir: &Path, object: &mut Object) -> Result<()> {
+        if !fs::symlink_metadata(dir)
+            .map_err(|e| error(dir, e))?
+            .is_dir()
+        {
+            return Err(format!("expected directory at {}", dir.display()));
+        }
+        for entry in fs::read_dir(dir).map_err(|e| error(dir, e))? {
+            let entry = entry.map_err(|e| error(dir, e))?;
+            let path = entry.path();
+            let name = path.strip_prefix(root).expect("inside object").as_os_str();
+            check_path(name)?;
+            if entry.file_type().map_err(|e| error(&path, e))?.is_dir() {
+                collect(root, &path, object)?;
+            } else {
+                let (bytes, executable) = regular(&path)?;
+                object
+                    .files
+                    .insert(name.to_owned(), Blob { bytes, executable });
+            }
+        }
+        Ok(())
+    }
+    let mut object = Object::default();
+    collect(directory, directory, &mut object)?;
+    object.verify(name, pin)?;
+    Ok(object)
+}
+
+pub(crate) fn load(store: &Path, name: &str, pin: &Pin) -> Result<Object> {
+    pin.validate(name)?;
+    read_directory(&store.join(&pin.sha256), name, pin)
+        .map_err(|e| format!("cannot load pinned {name} ({}): {e}", pin.sha256))
+}
+
+fn git(repo: &Path, online: bool) -> Command {
+    let mut c = Command::new("git");
+    // Ignore inherited Git repository/transport settings. A local partial-clone must
+    // never lazily contact its promisor, and local replace refs cannot change a pin.
+    for (name, _) in std::env::vars_os().filter(|(n, _)| n.as_bytes().starts_with(b"GIT_")) {
+        c.env_remove(name);
+    }
+    c.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", if online { "https" } else { "" })
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .arg("-C")
+        .arg(repo);
+    c
+}
+
+fn run(command: &mut Command) -> Result<Vec<u8>> {
+    let out = command
+        .output()
+        .map_err(|e| format!("cannot execute git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// Read the exact commit's regular blobs with one Git process, independent of worktree
+/// edits, smudge filters, export-ignore attributes and the index's current contents.
+fn from_git(repo: &Path, name: &str, pin: &Pin) -> Result<Object> {
+    let kind = run(git(repo, false).args(["cat-file", "-t", &pin.revision]))?;
+    if kind != b"commit\n" {
+        return Err(format!("{} is not a Git commit", pin.revision));
+    }
+    let tree = run(git(repo, false).args(["ls-tree", "-r", "-z", "--full-tree", &pin.revision]))?;
+    let mut child = git(repo, false)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start git cat-file: {e}"))?;
+    let mut input = child.stdin.take().expect("piped input");
+    let mut output = BufReader::new(child.stdout.take().expect("piped output"));
+    let read = || -> Result<Object> {
+        let mut object = Object::default();
+        for entry in tree.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+            let tab = entry
+                .iter()
+                .position(|b| *b == b'\t')
+                .ok_or("invalid Git tree record")?;
+            let name = OsString::from_vec(entry[tab + 1..].to_vec());
+            check_path(&name)?;
+            let metadata = std::str::from_utf8(&entry[..tab])
+                .map_err(|_| "invalid Git file metadata")?
+                .split(' ')
+                .collect::<Vec<_>>();
+            let [mode @ ("100755" | "100644"), "blob", id] = metadata.as_slice() else {
+                return Err(format!("expected a regular Git blob at {name:?}"));
+            };
+            if !hex_id(id, 40) {
+                return Err("invalid Git blob ID".into());
+            }
+            writeln!(input, "{id}").map_err(|e| e.to_string())?;
+            let mut header = String::new();
+            output.read_line(&mut header).map_err(|e| e.to_string())?;
+            let prefix = format!("{id} blob ");
+            let len: usize = header
+                .trim_end()
+                .strip_prefix(&prefix)
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid Git blob response")?;
+            let mut bytes = Vec::new();
+            let received = output
+                .by_ref()
+                .take(len as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            let mut newline = [0];
+            output.read_exact(&mut newline).map_err(|e| e.to_string())?;
+            if received != len || newline != [b'\n'] {
+                return Err("truncated Git blob".into());
+            }
+            if object
+                .files
+                .insert(
+                    name,
+                    Blob {
+                        executable: *mode == "100755",
+                        bytes,
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate tracked Git path".into());
+            }
+        }
+        object.verify(name, pin)?;
+        Ok(object)
+    }();
+    drop(input);
+    drop(output);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() && read.is_ok() {
+        return Err(format!("git cat-file exited {status}"));
+    }
+    read
+}
+
+pub(crate) fn fetch(
+    store: &Path,
+    name: &str,
+    pin: &Pin,
+    local: Option<&Path>,
+    online: bool,
+) -> Result<Object> {
+    pin.validate(name)?;
+    let dest = store.join(&pin.sha256);
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => return load(store, name, pin),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(error(&dest, e)),
+    }
+    fetch_new(store, name, pin, local, online)
+}
+
+/// Introducing an origin or revision requires checking the Git commit even when another
+/// pin has already placed identical file bytes in this store.
+pub(crate) fn fetch_new(
+    store: &Path,
+    name: &str,
+    pin: &Pin,
+    local: Option<&Path>,
+    online: bool,
+) -> Result<Object> {
+    pin.validate(name)?;
+    let dest = store.join(&pin.sha256);
+    let stage = WorkDir::create(store).map_err(|e| error(store, e))?;
+    let checkout = match local {
+        Some(repo) => match fs::symlink_metadata(repo) {
+            Ok(m)
+                if m.is_dir()
+                    && fs::symlink_metadata(repo.join(".git"))
+                        .is_ok_and(|m| m.is_file() || m.is_dir()) =>
+            {
+                let origin = run(git(repo, false).args([
+                    "config",
+                    "--local",
+                    "--get",
+                    "remote.origin.url",
+                ]))?;
+                let origin = std::str::from_utf8(&origin)
+                    .map_err(|_| "invalid Git origin")?
+                    .trim_end();
+                if origin.strip_suffix(".git").unwrap_or(origin)
+                    != pin.url.strip_suffix(".git").unwrap_or(&pin.url)
+                {
+                    return Err(format!(
+                        "local origin {origin:?} differs from pin {:?} for {name}",
+                        pin.url
+                    ));
+                }
+                if online && run(git(repo, false).args(["cat-file", "-e", &pin.revision])).is_err()
+                {
+                    None
+                } else {
+                    Some(repo)
+                }
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "expected an independent Git checkout for {name} at {}",
+                    repo.display()
+                ))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(error(repo, e)),
+        },
+        None => None,
+    };
+    let object = if let Some(repo) = checkout {
+        from_git(repo, name, pin)?
+    } else if online {
+        let repo = stage.path().join("repo");
+        run(git(stage.path(), false)
+            .args(["init", "--bare", "--object-format=sha1", "--template="])
+            .arg(&repo))?;
+        run(git(&repo, true).args([
+            "fetch",
+            "--no-tags",
+            "--depth=1",
+            "--no-recurse-submodules",
+            &pin.url,
+            &pin.revision,
+        ]))?;
+        from_git(&repo, name, pin)?
+    } else {
+        return Err(format!("pinned source {name} ({}) is missing offline; provide its local Git checkout or explicitly allow an online fetch", pin.revision));
+    };
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => return load(store, name, pin),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(error(&dest, e)),
+    }
+    let staged = stage.path().join("object");
+    object.write_to(&staged)?;
+    // Some hosts normalize or fold file names during creation. Check the actual published tree.
+    let object = read_directory(&staged, name, pin)?;
+    match fs::rename(&staged, &dest) {
+        Ok(()) => Ok(object),
+        Err(_) if dest.exists() => load(store, name, pin),
+        Err(e) => Err(error(&dest, e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const URL: &str = "https://github.com/example/sample.git";
+    // Independent checksum using libraries/checkout.py's index record format.
+    const SHA: &str = "28b83cafaebf164ed7be81d72f269af91bb250ef4fc6809402590826b52e969f";
+    const MANIFEST: &str = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.1.0\"\n";
+
+    fn fixture(temp: &Path) -> Pin {
+        let repo = temp.join("sample");
+        fs::create_dir(&repo).unwrap();
+        run(git(&repo, false).args(["init", "--object-format=sha1", "--template="])).unwrap();
+        run(git(&repo, false).args(["remote", "add", "origin", URL])).unwrap();
+        fs::create_dir(repo.join("src")).unwrap();
+        fs::create_dir(repo.join("tools")).unwrap();
+        fs::write(repo.join("Kamotsu.toml"), MANIFEST).unwrap();
+        fs::write(repo.join("src/main.mkt"), "fn main() {}\n").unwrap();
+        fs::write(repo.join("tools/run"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(repo.join("tools/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(repo.join("tools.txt"), "not a source\n").unwrap();
+        run(git(&repo, false).args(["add", "."])).unwrap();
+        run(git(&repo, false).args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "source",
+        ]))
+        .unwrap();
+        let revision =
+            String::from_utf8(run(git(&repo, false).args(["rev-parse", "HEAD"])).unwrap())
+                .unwrap()
+                .trim()
+                .to_string();
+        Pin {
+            url: URL.into(),
+            revision,
+            sha256: SHA.into(),
+        }
+    }
+
+    #[test]
+    fn dirty_checkout_and_parallel_fetch_publish_the_exact_tracked_tree() {
+        let temp = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let pin = fixture(temp.path());
+        let repo = temp.path().join("sample");
+        let store = temp.path().join("objects");
+        let reference = ofuda::scan(&repo).unwrap();
+        fs::write(repo.join("src/main.mkt"), "dirty\n").unwrap();
+        fs::write(repo.join("src/untracked.mkt"), "untracked\n").unwrap();
+        run(git(&repo, false).args(["add", "."])).unwrap();
+        std::thread::scope(|scope| {
+            let imports: Vec<_> = (0..2)
+                .map(|_| scope.spawn(|| fetch(&store, "sample", &pin, Some(&repo), false)))
+                .collect();
+            for import in imports {
+                assert_eq!(
+                    import.join().unwrap().unwrap().snapshot().unwrap(),
+                    reference
+                );
+            }
+        });
+        assert_eq!(fs::read(repo.join("src/main.mkt")).unwrap(), b"dirty\n");
+        let fictitious = Pin {
+            revision: "1".repeat(40),
+            ..pin.clone()
+        };
+        assert!(fetch_new(&store, "sample", &fictitious, Some(&repo), false).is_err());
+        fs::remove_dir_all(&repo).unwrap();
+        let relocated = temp.path().join("relocated");
+        load(&store, "sample", &pin)
+            .unwrap()
+            .write_to(&relocated)
+            .unwrap();
+        assert_eq!(
+            read_directory(&relocated, "sample", &pin)
+                .unwrap()
+                .snapshot()
+                .unwrap(),
+            reference
+        );
+        assert_eq!(ofuda::scan(&relocated).unwrap(), reference);
+        assert!(load(&store, "sample", &pin)
+            .unwrap()
+            .write_to(&relocated)
+            .is_err());
+        fs::set_permissions(
+            relocated.join("tools/run"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(read_directory(&relocated, "sample", &pin)
+            .unwrap_err()
+            .contains("SHA-256 mismatch"));
+        fs::write(store.join(SHA).join("tools.txt"), "different readme").unwrap();
+        assert!(load(&store, "sample", &pin)
+            .unwrap_err()
+            .contains("SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn invalid_pins_and_wrong_local_origin_fail_before_publication() {
+        let temp = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let pin = fixture(temp.path());
+        let store = temp.path().join("objects");
+        let repo = temp.path().join("sample");
+        for (name, bad) in [
+            ("../escape", pin.clone()),
+            (
+                "sample",
+                Pin {
+                    sha256: "a".into(),
+                    ..pin.clone()
+                },
+            ),
+            (
+                "sample",
+                Pin {
+                    revision: "HEAD".into(),
+                    ..pin.clone()
+                },
+            ),
+            (
+                "sample",
+                Pin {
+                    url: "file:///tmp/repo".into(),
+                    ..pin.clone()
+                },
+            ),
+            (
+                "sample",
+                Pin {
+                    url: "https://github.com/example/different.git".into(),
+                    ..pin.clone()
+                },
+            ),
+            (
+                "sample",
+                Pin {
+                    sha256: "a".repeat(64),
+                    ..pin.clone()
+                },
+            ),
+            ("other", pin.clone()),
+        ] {
+            assert!(fetch(&store, name, &bad, Some(&repo), false).is_err());
+        }
+        assert!(fetch(&store, "sample", &pin, None, false)
+            .unwrap_err()
+            .contains("offline"));
+        assert!(fs::read_dir(store).unwrap().next().is_none());
+    }
+}

@@ -10,7 +10,7 @@ use crate::native::NativeBuild;
 use crate::package::Package;
 use crate::prove::{Generated, Outcome};
 use makoto_base::Digest;
-use makoto_core::{FnId, ParamMode, Program, Ty, TypeDef};
+use makoto_core::{FnId, Intrinsic, ParamMode, Program, Ty, TypeDef};
 use ofuda::ofuda::*;
 use ofuda::{ObligationClass, ObligationId};
 use std::collections::BTreeSet;
@@ -68,14 +68,25 @@ pub fn source_ofuda(pkg: &Package, g: &Generated, toolchain: &Toolchain, base: D
         })
         .collect();
     let library = pkg.manifest.library.is_some();
+    let mut environment: BTreeSet<_> = EnvAssumption::BINARY_DEFAULTS.into_iter()
+        .filter(|e| !library || *e != EnvAssumption::Cc).collect();
+    // The optional Core record is added by the front end only when lowering an input call.
+    if p.fns.iter().any(|f| f.intrinsic == Some(Intrinsic::ReadByte)) {
+        environment.insert(EnvAssumption::Input);
+    }
+    if crate::native::uses_scratch(p) {
+        environment.insert(EnvAssumption::Workspace);
+    }
     let core = p.digest().map_err(|e| crate::prove::one(crate::codes::INTERNAL_MISMATCH, format!("Core is not canonical JSON: {e}")))?;
+    let source_lock = pkg.source_lock.as_ref().map(|lock| lock.digest()).transpose()
+        .map_err(|e| crate::prove::one(crate::codes::SOURCE, e))?;
     Ok(Ofuda {
         edition: ofuda::EDITION.to_string(),
         stage: ofuda::TOOLCHAIN_STAGE,
         package: PackageInfo { name: pkg.manifest.name.clone(), version: pkg.manifest.version.clone(), kind: if library { PackageKind::Lib } else { PackageKind::Bin } },
         entry_points: p.entry.filter(|_| !library).map(|e| vec![p.func(e).name.to_string()]).unwrap_or_default(),
         toolchain: toolchain.clone(),
-        sources: Sources { tree: pkg.inventory.tree, files: pkg.inventory.files.clone() },
+        sources: Sources { lock: source_lock, tree: pkg.inventory.tree, files: pkg.inventory.files.clone() },
         interfaces: pkg.interfaces.clone(),
         core,
         definitions: g.bundle.definitions_digest,
@@ -85,7 +96,7 @@ pub fn source_ofuda(pkg: &Package, g: &Generated, toolchain: &Toolchain, base: D
         summary,
         assumptions,
         examples: examples(pkg, g),
-        environment: EnvAssumption::ALL.into_iter().filter(|e| !library || *e != EnvAssumption::Cc).collect(),
+        environment,
         codegen: Codegen {
             native: (!library).then(|| NativeCodegen {
                 target: crate::identity::TARGET.to_string(),
@@ -184,7 +195,7 @@ pub fn apply_replay(o: &mut Ofuda, g: &Generated, outcomes: &[Option<Outcome>]) 
 }
 
 /// A source library publishes exactly the portable Core bytes used to regenerate its goals.
-pub fn library_bytes(pkg: &Package) -> Result<Vec<u8>, makoto_base::Diagnostics> {
+pub(crate) fn library_bytes(pkg: &Package) -> Result<Vec<u8>, makoto_base::Diagnostics> {
     pkg.program().to_canonical_json().map(String::into_bytes)
         .map_err(|e| crate::prove::one(crate::codes::INTERNAL_MISMATCH, format!("Core is not canonical JSON: {e}")))
 }
@@ -208,16 +219,12 @@ pub fn apply_rebuild(o: &mut Ofuda, bytes: &[u8], native: Option<&NativeBuild>, 
 pub fn package_verdict(pkg: &Package, o: &Ofuda, facts: &ofuda::Facts) -> ofuda::Verdict {
     let mut verdict = ofuda::evaluate(&pkg.policy(), o, facts);
     for (name, dep) in &pkg.dependencies {
-        let belongs = |qualified: &str| qualified.split_once("::").is_some_and(|(m, _)| dep.modules.contains(m));
+        let (outside, examples) = scope_specification(&dep.modules, &facts.public_fns_outside_spec_files, &o.examples);
         let mut scope = o.clone();
         scope.capabilities = dep.capabilities.clone();
-        scope.examples.retain(|e| belongs(&e.function));
-        for e in &mut scope.examples {
-            e.positive.retain(|u| belongs(&u.example));
-            e.negative.retain(|u| belongs(&u.example));
-        }
+        scope.examples = examples;
         let scoped_facts = ofuda::Facts {
-            public_fns_outside_spec_files: facts.public_fns_outside_spec_files.iter().filter(|f| belongs(f)).cloned().collect(),
+            public_fns_outside_spec_files: outside,
             rebuild: facts.rebuild,
         };
         for mut reason in ofuda::evaluate(&dep.policy, &scope, &scoped_facts).reasons {
@@ -229,6 +236,38 @@ pub fn package_verdict(pkg: &Package, o: &Ofuda, facts: &ofuda::Facts) -> ofuda:
     verdict
 }
 
+/// Check source specification policy after every regenerated goal passed replay.
+pub(crate) fn source_specification_reasons(pkg: &Package, g: &Generated) -> Vec<ofuda::policy::Reason> {
+    let outside = public_fns_outside_spec_files(pkg);
+    let examples = examples(pkg, g);
+    let proved = g.obligations.list.iter().map(|obligation| obligation.id.as_str()).collect();
+    let reasons = ofuda::policy::specification_reasons;
+    let mut out = reasons(&pkg.policy(), &outside, &examples, &proved);
+    for (name, dep) in &pkg.dependencies {
+        let (outside, examples) = scope_specification(&dep.modules, &outside, &examples);
+        out.extend(reasons(&dep.policy, &outside, &examples, &proved).into_iter().map(|mut reason| {
+            reason.message = format!("dependency `{name}`: {}", reason.message);
+            reason
+        }));
+    }
+    out
+}
+
+fn scope_specification(
+    modules: &BTreeSet<String>,
+    outside: &BTreeSet<String>,
+    examples: &[ExampleRecord],
+) -> (BTreeSet<String>, Vec<ExampleRecord>) {
+    let belongs = |qualified: &str| qualified.split_once("::").is_some_and(|(module, _)| modules.contains(module));
+    let outside = outside.iter().filter(|f| belongs(f)).cloned().collect();
+    let examples = examples.iter().filter(|e| belongs(&e.function)).cloned().map(|mut e| {
+        e.positive.retain(|u| belongs(&u.example));
+        e.negative.retain(|u| belongs(&u.example));
+        e
+    }).collect();
+    (outside, examples)
+}
+
 /// Record the package policy's digest and verdict.
 pub fn apply_policy(o: &mut Ofuda, digest: Digest, pass: bool) {
     o.package_policy = PolicyRecord { digest, verdict: if pass { PolicyOutcome::Pass } else { PolicyOutcome::Fail } };
@@ -237,7 +276,11 @@ pub fn apply_policy(o: &mut Ofuda, digest: Digest, pass: bool) {
 /// The facts a policy is evaluated over beside the certificate.
 pub fn facts(pkg: &Package, rebuild: ofuda::Rebuild) -> ofuda::Facts {
     ofuda::Facts {
-        public_fns_outside_spec_files: pkg.front.public_without_contract.iter().map(|q| q.to_string()).collect(),
+        public_fns_outside_spec_files: public_fns_outside_spec_files(pkg),
         rebuild,
     }
+}
+
+fn public_fns_outside_spec_files(pkg: &Package) -> BTreeSet<String> {
+    pkg.front.public_without_contract.iter().map(ToString::to_string).collect()
 }

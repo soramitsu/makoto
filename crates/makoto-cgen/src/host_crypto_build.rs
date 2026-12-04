@@ -8,6 +8,7 @@ fn prefix() -> Result<PathBuf, Diagnostics> {
     let candidates: Vec<PathBuf> = match configured {
         Some(path) => vec![path.into()],
         None => vec![
+            #[cfg(not(feature = "installed-layout"))]
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/host-libs/blst"),
             PathBuf::from("/opt/homebrew/opt/blst"),
             PathBuf::from("/usr/local"),

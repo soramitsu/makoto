@@ -9,10 +9,10 @@ from macho import Image
 from utf8 import run, VerificationError
 
 
-def test(artifact, core_file):
+def test(artifact, core_file, *, release=False):
     img = Image(artifact)
     core = json.loads(core_file.read_bytes())
-    run(img,core)
+    run(img,core,release=release)
     entries = img.core_entries(core)
     ids = {(f["name"]["module"],f["name"]["name"]):i for i,f in enumerate(core["fns"])}
     start = entries[ids["simdutf8","valid_utf8"]][0]
@@ -45,13 +45,20 @@ def test(artifact, core_file):
     with tempfile.TemporaryDirectory(prefix="utf8-object-mutation-") as work:
         path=Path(work)/"changed.dylib"
         for label, address, mask in cases:
+            if release:
+                if words <= address < words+len(entries[ids["simdutf8","utf8_words"]][1]):
+                    address += 0x164
+                elif start+0x6c <= address < start+0x1fc:
+                    address += 0x16c
+                elif start+0x360 <= address < start+0x428:
+                    address += 8
             off=text.offset + address-text.addr
             data=bytearray(img.data)
             word,=struct.unpack_from("<I",data,off)
             struct.pack_into("<I",data,off,word^mask)
             path.write_bytes(data)
             try:
-                run(Image(path),core)
+                run(Image(path),core,release=release)
             except (VerificationError,KeyError):
                 print("Rejected",label,flush=True)
             else:
@@ -63,5 +70,6 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifact",type=Path)
     parser.add_argument("core",type=Path)
+    parser.add_argument("--release", action="store_true")
     args=parser.parse_args()
-    print(f"{test(args.artifact,args.core)} mutations rejected.")
+    print(f"{test(args.artifact,args.core,release=args.release)} mutations rejected.")

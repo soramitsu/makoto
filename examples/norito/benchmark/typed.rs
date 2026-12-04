@@ -101,7 +101,13 @@ fn corpus(size: usize, multilingual: bool) -> Vec<String> {
     (0..16)
         .map(|id| {
             let mut text = String::with_capacity(size);
-            let prefix = format!("TX-{id:02} ");
+            let prefix = if size < 64 && multilingual {
+                ["é", "ß", "α", "Ж"][id % 4].to_owned()
+            } else if size < 64 {
+                char::from(b'A' + id as u8).to_string()
+            } else {
+                format!("TX-{id:02} ")
+            };
             for ch in prefix.chars().chain(words.chars().cycle()) {
                 if ch.len_utf8() > size - text.len() {
                     break;
@@ -321,7 +327,10 @@ fn main() {
     let sweep = args.get(3).is_some_and(|a| a == "--prevalidated-sweep");
     // Include compact prefix transitions, partial CRC blocks and the largest
     // compact String frame that fits the source verifier's slice bound.
-    let sizes: &[usize] = if sweep {
+    let short = sweep && args.get(4).is_some_and(|a| a == "short");
+    let sizes: &[usize] = if short {
+        &[0, 1, 2, 7, 8, 15, 16, 31, 32, 63]
+    } else if sweep {
         &[
             64, 127, 128, 255, 256, 511, 1023, 4095, 4096, 4097, 16383, 16384, 65492,
         ]
@@ -330,7 +339,10 @@ fn main() {
     };
     for mixed in [false, true] {
         for &n in sizes {
-            measure(&codec, n, mixed, samples, mib, sweep);
+            // The empty string and one-byte UTF-8 strings are always ASCII.
+            if !(mixed && n < 2) {
+                measure(&codec, n, mixed, samples, mib, sweep);
+            }
         }
     }
 }

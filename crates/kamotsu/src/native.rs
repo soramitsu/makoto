@@ -1,18 +1,48 @@
 //! The bootstrap back end as Kamotsu drives it (`kotowari/05-toolchain.md` §7): restricted C11
 //! generated from Core by a trusted emitter, compiled and linked under the toolchain's own
-//! recipe, with the linked imports checked. Nothing here is validated or verified: native
-//! code is *generated* at stage S0 and checked only by reproduction (`trusted-native-rebuild`).
+//! recipe, with the linked imports checked. Native code generation is trusted at stage S0.
+//! The compiler verifies the source before emission and releases check native reproduction.
 //!
 //! Also the harnesses of `kamotsu test --native` (see [`harness`]).
 
 pub mod harness;
 
 use crate::codes;
+use crate::compiler::VerifiedPackage;
 use makoto_base::{Diagnostic, Diagnostics, Digest, Span};
 use makoto_cgen::{Mode, Recipe, Target};
 use makoto_core::Program;
 use ofuda::ofuda::{ToolRecord, Tools};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) struct WorkDir(PathBuf);
+
+impl WorkDir {
+    pub fn create(parent: &Path) -> std::io::Result<Self> {
+        static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(parent)?;
+        loop {
+            let id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!("run-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// What a native build established.
 #[derive(Clone, Debug)]
@@ -48,23 +78,23 @@ pub fn tools(r: &Recipe) -> Tools {
     Tools { cc: rec(&t.cc), linker: rec(&t.linker), sdk: rec(&t.sdk) }
 }
 
-/// Generate C for `program` in `mode`.
-pub fn emit(program: &Program, mode: Mode) -> Result<String, Diagnostics> {
-    makoto_cgen::emit_c(program, mode)
+/// Generate C from a proof-admitted compiler input.
+pub fn emit(verified: &VerifiedPackage<'_>, mode: Mode) -> Result<String, Diagnostics> {
+    makoto_cgen::emit_c(verified.program(), mode)
 }
 
 /// Generate C and build it under `recipe` into `out_dir`.
-pub fn build(program: &Program, mode: Mode, recipe: &Recipe, out_dir: &Path) -> Result<NativeBuild, Diagnostics> {
-    let c = emit(program, mode)?;
+pub(crate) fn build(verified: &VerifiedPackage<'_>, mode: Mode, recipe: &Recipe, out_dir: &Path) -> Result<NativeBuild, Diagnostics> {
+    let c = emit(verified, mode)?;
     build_c(&c, recipe, out_dir)
 }
 
 /// Build already generated C under `recipe` into `out_dir`.
-pub fn build_c(c: &str, recipe: &Recipe, out_dir: &Path) -> Result<NativeBuild, Diagnostics> {
+pub(crate) fn build_c(c: &str, recipe: &Recipe, out_dir: &Path) -> Result<NativeBuild, Diagnostics> {
     std::fs::create_dir_all(out_dir).map_err(|e| crate::prove::one(codes::IO, format!("cannot create `{}`: {e}", out_dir.display())))?;
     let a = makoto_cgen::build(c, recipe, out_dir)?;
     Ok(NativeBuild {
-        generated_c: makoto_cgen::generated_c_digest(c),
+        generated_c: a.generated_c,
         recipe_id: recipe.id().to_string(),
         recipe_digest: recipe.digest(),
         tools: tools(recipe),
@@ -72,6 +102,10 @@ pub fn build_c(c: &str, recipe: &Recipe, out_dir: &Path) -> Result<NativeBuild, 
         size: a.size,
         path: a.path,
     })
+}
+
+pub(crate) fn uses_scratch(program: &Program) -> bool {
+    program.fns.iter().any(|f| f.body.as_ref().is_some_and(needs_scratch))
 }
 
 fn needs_scratch(block: &makoto_core::Block) -> bool {
@@ -85,11 +119,16 @@ fn needs_scratch(block: &makoto_core::Block) -> bool {
     })
 }
 
-/// Build a checked artifact; host I/O uses the native host ABI, outside the release recipe.
-pub fn build_checked(program: &Program, cases: &[makoto_core::FnId], recipe: &Recipe, out_dir: &Path) -> Result<makoto_cgen::Artifact, Diagnostics> {
-    if program.fns.iter().any(|f| matches!(f.intrinsic, Some(makoto_core::Intrinsic::Host(_))) || f.body.as_ref().is_some_and(needs_scratch)) {
+/// Build a proof-admitted executable with runtime safety checks retained.
+pub(crate) fn build_checked(verified: &VerifiedPackage<'_>, recipe: &Recipe, out_dir: &Path) -> Result<makoto_cgen::Artifact, Diagnostics> {
+    build_checked_core(verified.program(), &[], recipe, out_dir)
+}
+
+// The compiler also uses this for its own synthetic harnesses over a proved package.
+fn build_checked_core(program: &Program, cases: &[makoto_core::FnId], recipe: &Recipe, out_dir: &Path) -> Result<makoto_cgen::Artifact, Diagnostics> {
+    if program.fns.iter().any(|f| matches!(f.intrinsic, Some(makoto_core::Intrinsic::Host(op)) if op.needs_external_runtime())) {
         return makoto_cgen::build_checked_host(program, cases, recipe, out_dir);
     }
-    let c = if cases.is_empty() { emit(program, Mode::Checked)? } else { makoto_cgen::emit_test_suite(program, cases)? };
+    let c = if cases.is_empty() { makoto_cgen::emit_c(program, Mode::Checked)? } else { makoto_cgen::emit_test_suite(program, cases)? };
     makoto_cgen::build(&c, recipe, out_dir)
 }

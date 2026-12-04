@@ -1,5 +1,10 @@
 # Repeated Norito Receipt encoding
 
+The generated Receipt package includes the benchmark contracts and uses Makoto’s native `makoto-linear/3` proof profile. In an earlier run with profile `makoto-linear/2` and signed Norito `00df9543`, SHA-2 `cd075577` and SIMD UTF-8 `09845600`, the compiler replayed all 2,845 obligations for both Core and release C emission with no Elan installation. The public benchmark then compared the generated frames and checksum sums with Rust Norito.
+
+The [String setup](typed.md) documents how to select these signed source
+revisions with `--norito`.
+
 The benchmark compares a batch of compact Norito records whose counter changes on every write. Each record contains a `u64` counter and a UTF-8 text field. The text stays immutable for one batch. Inputs rotate among eight multilingual strings of the same length. Both implementations use their public typed encoder, a reusable frame destination, the same nominal schema and the same archived alignment.
 
 ```sh

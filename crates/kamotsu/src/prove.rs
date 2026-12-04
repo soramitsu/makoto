@@ -65,14 +65,24 @@ impl Generated {
 /// Enumerate obligations, emit the trusted definitions and goals, and index the proof
 /// scripts (duplicates, orphans and misfiled entries are errors).
 pub fn generate(pkg: &Package) -> Result<Generated, Diagnostics> {
+    let mut generated = generate_goals(pkg)?;
+    load_scripts(pkg, &mut generated, false)?;
+    Ok(generated)
+}
+
+fn to_diagnostics(items: Vec<Diagnostic>) -> Diagnostics {
+    let mut diagnostics = Diagnostics::new();
+    for diagnostic in items {
+        diagnostics.push(diagnostic);
+    }
+    diagnostics
+}
+
+/// Regenerate proof goals independently of any handwritten producer input.
+pub fn generate_goals(pkg: &Package) -> Result<Generated, Diagnostics> {
     let program = pkg.program();
-    let to_diags = |v: Vec<Diagnostic>| {
-        let mut d = Diagnostics::new();
-        v.into_iter().for_each(|x| d.push(x));
-        d
-    };
-    let obligations = ukehi::enumerate(program).map_err(to_diags)?;
-    let bundle = ukehi::emit(program, &obligations).map_err(to_diags)?;
+    let obligations = ukehi::enumerate(program).map_err(to_diagnostics)?;
+    let bundle = ukehi::emit(program, &obligations).map_err(to_diagnostics)?;
     if bundle.goal_names.len() != obligations.list.len()
         || bundle.goal_names.iter().zip(&obligations.list).any(|(g, o)| g.id != o.id)
     {
@@ -80,18 +90,6 @@ pub fn generate(pkg: &Package) -> Result<Generated, Diagnostics> {
         d.push(Diagnostic::error(codes::INTERNAL_MISMATCH, Span::DUMMY, "Ukehi's goal list does not follow its obligation list"));
         return Err(d);
     }
-    let mut errs = Vec::new();
-    let mut files = Vec::new();
-    for (path, text) in pkg.scripts() {
-        match ukehi::parse_proof_file(&path, &text) {
-            Ok(f) => files.push(f),
-            Err(e) => errs.extend(e),
-        }
-    }
-    if !errs.is_empty() {
-        return Err(to_diags(errs));
-    }
-    let store = ProofStore::new(files, &obligations).map_err(to_diags)?;
     let spec_fns = program
         .spec_fns
         .iter()
@@ -102,7 +100,30 @@ pub fn generate(pkg: &Package) -> Result<Generated, Diagnostics> {
             recursive: sf.recursive,
         })
         .collect();
-    Ok(Generated { obligations, bundle, store, spec_fns })
+    Ok(Generated { obligations, bundle, store: ProofStore::default(), spec_fns })
+}
+
+/// Ordinary compilation may use scripts left over from an earlier revision as search hints.
+/// An obsolete entry has no goal in this program. Explicit proof maintenance still diagnoses it.
+pub(crate) fn load_scripts(pkg: &Package, generated: &mut Generated, ignore_orphans: bool) -> Result<(), Diagnostics> {
+    let mut errors = Vec::new();
+    let mut files = Vec::new();
+    for (path, text) in pkg.scripts() {
+        match ukehi::parse_proof_file(&path, &text) {
+            Ok(mut file) => {
+                if ignore_orphans {
+                    file.entries.retain(|entry| generated.obligations.get(&entry.id).is_some());
+                }
+                files.push(file);
+            }
+            Err(diagnostics) => errors.extend(diagnostics),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(to_diagnostics(errors));
+    }
+    generated.store = ProofStore::new(files, &generated.obligations).map_err(to_diagnostics)?;
+    Ok(())
 }
 
 /// What will be attempted for one obligation.
@@ -328,9 +349,15 @@ impl ProveOptions {
     /// (default: up to 4) parallel producers. The cache is advisory: it can only skip
     /// production; every status still comes from a fresh replay.
     pub fn for_package(root: &Path) -> ProveOptions {
+        Self::for_profile(root, crate::proof_profile::Profile::Lean)
+    }
+
+    /// Native witnesses are shared across independent roots and checkouts by default.
+    pub(crate) fn for_profile(root: &Path, profile: crate::proof_profile::Profile) -> ProveOptions {
         let cache = match std::env::var_os("KAMOTSU_EVIDENCE_CACHE") {
             Some(v) if v == "off" => None,
             Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
+            _ if profile == crate::proof_profile::Profile::Linear => crate::witness_cache::default_root(),
             _ => Some(root.join("target/kamotsu/evidence")),
         };
         ProveOptions { cache, jobs: default_jobs(), replay_produced: true }

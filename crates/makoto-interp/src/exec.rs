@@ -111,6 +111,7 @@ pub(crate) struct Machine<'p> {
     input: Option<&'p mut (dyn Read + Send)>,
     stream: Option<&'p mut (dyn Write + Send)>,
     steps: u64,
+    workspace_bytes: u64,
     depth: u32,
     rec: Recorder,
     memo: Memo,
@@ -223,7 +224,7 @@ fn is_aggregate(p: &Program, t: &Ty) -> bool {
 
 impl<'p> Machine<'p> {
     pub(crate) fn new(p: &'p Program, limits: Limits, check: bool) -> Self {
-        Machine { p, limits, check, input: None, stream: None, out: Vec::new(), steps: 0, depth: 0, rec: Recorder { max: limits.max_records, ..Recorder::default() }, memo: Memo::default() }
+        Machine { p, limits, check, input: None, stream: None, out: Vec::new(), steps: 0, workspace_bytes: 0, depth: 0, rec: Recorder { max: limits.max_records, ..Recorder::default() }, memo: Memo::default() }
     }
 
     pub(crate) fn with_io(mut self, input: &'p mut (dyn Read + Send), output: &'p mut (dyn Write + Send)) -> Self {
@@ -778,12 +779,19 @@ impl<'p> Machine<'p> {
         // Value arguments and loans, in order (copy-in).
         let mut params: Vec<Slot> = Vec::with_capacity(target.params.len());
         let mut writeback: Vec<(usize, &Place)> = Vec::new();
+        let initial_workspace = self.workspace_bytes;
         let (mut a, mut g) = (args.iter(), ghost_vals.into_iter());
         for (k, prm) in target.params.iter().enumerate() {
             let slot = match prm.mode {
                 ParamMode::Ghost => g.next().unwrap_or(Slot::GhostUnknown("missing ghost argument".into())),
                 _ => match a.next() {
-                    Some(Arg::Scratch(_)) => return Err(Abort::Io(std::io::Error::other("scratch_bytes requires checked native execution"))),
+                    Some(Arg::Scratch(n)) => {
+                        self.workspace_bytes += u64::from(*n);
+                        if self.workspace_bytes > self.limits.max_workspace_bytes {
+                            return Err(Abort::Limit(ResourceLimit::Workspace(self.limits.max_workspace_bytes)));
+                        }
+                        Slot::Val(Value::Array(vec![Value::Int(0, IntTy::U8); *n as usize]))
+                    }
                     Some(Arg::Value(o)) => Slot::Val(self.operand(fr, o)?),
                     Some(Arg::Shared(pl)) => Slot::Val(Self::read_place(fr, pl)?),
                     Some(Arg::Mut(pl)) => {
@@ -805,7 +813,9 @@ impl<'p> Machine<'p> {
                 self.rec.check(id, s.span, r, true);
             }
         }
-        let (v, finals) = self.call_function(*fid, params)?;
+        let result = self.call_function(*fid, params);
+        self.workspace_bytes = initial_workspace;
+        let (v, finals) = result?;
         for (k, pl) in writeback {
             match finals.get(k) {
                 Some(Slot::Val(x)) => Self::write_place(fr, pl, x.clone())?,
@@ -834,6 +844,16 @@ impl<'p> Machine<'p> {
 
     fn intrinsic(&mut self, fr: &mut Frame, dst: Option<LocalId>, i: Intrinsic, args: &[Arg]) -> X<()> {
         let bytes: Vec<u8> = match i {
+            Intrinsic::Host(HostOp::Wipe) => {
+                let [Arg::Mut(place)] = args else { return internal("invalid byte wipe argument") };
+                let Value::Array(mut bytes) = Self::read_place(fr, place)? else { return internal("expected byte buffer") };
+                bytes.fill(Value::Int(0, IntTy::U8));
+                Self::write_place(fr, place, Value::Array(bytes))?;
+                if let Some(d) = dst {
+                    fr.slots[d.index()] = Slot::Val(Value::Int(0, IntTy::I64));
+                }
+                return Ok(());
+            }
             Intrinsic::Host(op) => return Err(Abort::Io(std::io::Error::other(format!("{} requires checked native execution", op.name())))),
             Intrinsic::ReadByte => {
                 let byte = self.read_byte()?;

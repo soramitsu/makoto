@@ -1,7 +1,7 @@
 """Relate the actual SHA finalizers, including the vector digest permutation, to Core."""
 
 import argparse
-import hashlib
+from core_binding import binding_digest
 import json
 import os
 from pathlib import Path
@@ -38,10 +38,11 @@ class Final(Machine):
         d, n, m = w & 31, w >> 5 & 31, w >> 16 & 31
         if w & 0xFFFFFC00 == 0x4E080C00:
             r[32 + d] = vector([r[n]] * 2, 64)
-        elif w & 0xFFFFFC00 == 0x4DDFCC00:
+        elif w & 0xFFFFFC00 in (0x4D40CC00, 0x4DDFCC00):
             val = self.io(r[n], 8)
             r[32 + d] = vector([val] * 2, 64)
-            r[n] = plus(r[n], 8)
+            if w & 0xFFFFFC00 == 0x4DDFCC00:
+                r[n] = plus(r[n], 8)
         elif w & 0xFFFFFC00 == 0x4F435400:
             r[32 + d] = vector([shift(x, 3, 64, True) for x in lanes(r[n + 32], 64)], 64)
         elif w & 0xFFE0FC00 == 0x4E601C00:
@@ -131,10 +132,8 @@ def run(img, core, out):
         if f["name"]["module"] in ("sha2", "sha512") and f["name"]["name"] == "finalize"
     ]
     require(
-        hashlib.sha256(
-            json.dumps([f for _, f in selected], sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-        == "cc6eeff892bd743344aaf2975b6fe0315c1af766783129fbabe877270c474e07",
+        binding_digest(core, [f for _, f in selected], source_locations=False)
+        == "5a9a9efb7c13e78bdb74e68285f4d85023bc480040aed4ec726c0310aa9a1fba",
         "review source finalizer and padding",
     )
     ents = img.core_entries(core)
@@ -156,6 +155,7 @@ def run(img, core, out):
             for residue in range(width):
                 reached, a, b = case(img, imports, addr, code, ents[j][0], width, tag, residue, True)
                 seen.update(reached)
+                require(a == b, "native SHA finalizer differs from Core padding, compression calls or digest")
 
                 # A class contains the complete compression-call transcript and
                 # output bit map. Equality of maps gives equality under every

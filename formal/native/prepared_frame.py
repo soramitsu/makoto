@@ -38,6 +38,7 @@ def lit(n):
 
 class FramePath:
     nested_symbols = ("_mk_pending_read_29_1", "_mk_fn40")
+    requires = ["the timed compact prefix writer", "the timed read/copy CRC64 helper"]
 
     def __init__(self, image, length, width, padded=False):
         self.image = image
@@ -175,7 +176,11 @@ class FramePath:
             self.events.append(("prefix",))
             self.clobber()
             self.reg[0],self.reg[1]=lit(1),self.after_prefix
-        elif dest==self.image.address("_mk_crc64_update"):
+        else:
+            self.checksum_or_zero(dest)
+
+    def checksum_or_zero(self,dest):
+        if dest==self.image.address("_mk_crc64_update"):
             self.events.append(("crc",*(self.reg[i] for i in range(4))))
             first=sum(x[0]=="crc" for x in self.events)==1
             self.clobber()
@@ -192,6 +197,9 @@ class FramePath:
 
     def summarize_block(self,symbol,pc,code):
         return None
+
+    def nested_target(self, dest):
+        return next((symbol for symbol in self.nested_symbols if self.image.address(symbol) == dest), None)
 
     def trace(self,symbol,pc=0):
         addr,data=self.image.symbol(symbol)
@@ -221,7 +229,7 @@ class FramePath:
                 dest=addr+4*(pc+signed(w&0x3ffffff,26))
                 ret=object()
                 self.reg[30]=ret
-                nested=next((s for s in self.nested_symbols if self.image.address(s)==dest),None)
+                nested=self.nested_target(dest)
                 if nested:
                     self.returns.append(ret)
                     before={r:self.reg.get(r) for r in range(19,30)}
@@ -408,9 +416,9 @@ class FramePath:
         return t.theorem("frame",claim,tactic)
 
 
-def verify_case(image,out,cadical,case,archive=None):
+def verify_case(image,out,cadical,case,archive=None, path_type=FramePath, on_verified=None):
     name,n,width,padded,failure=case
-    s=FramePath(image,n,width,padded)
+    s=path_type(image,n,width,padded)
     proof=s.finish() if failure is None else s.failed_return(failure)
     folder=(out/name).resolve()
     folder.mkdir(parents=True,exist_ok=True)
@@ -428,10 +436,12 @@ def verify_case(image,out,cadical,case,archive=None):
                     "-o",src.with_suffix(".olean"),src],cwd=FORMAL,env=env,check=True)
     subprocess.run(["leanchecker","FrameCandidate"],cwd=FORMAL,env=env,check=True)
     if failure is None: replay(folder/"problem.cnf",folder/"refutation.lrat")
+    if on_verified is not None:
+        on_verified(name, s)
     return s.seen
 
 
-def run(imagepath,out,archive=None):
+def run(imagepath,out,archive=None, *, path_type=FramePath, on_verified=None):
     image=Image(imagepath)
     stats={}
     seen=set()
@@ -440,11 +450,11 @@ def run(imagepath,out,archive=None):
     cases=[(name+("-padded" if padded else ""),n,width,padded,None) for padded in (False,True) for name,n,width in sizes]
     cases.extend([("bad-alignment",0,1,False,True),("short-or-oversize",0,1,False,False)])
     for case in cases:
-        visited=verify_case(image,out,cadical,case,archive)
+        visited=verify_case(image,out,cadical,case,archive,path_type,on_verified)
         seen.update(visited)
         stats[case[0]]=len(visited)
     return {"image_sha256":hashlib.sha256(image.data).hexdigest(),"partitions":stats,
-            "instructions":len(seen),"requires":["the timed compact prefix writer","the timed read/copy CRC64 helper"],
+            "instructions":len(seen),"requires":path_type.requires,
             "domain":"valid disjoint output, schema and Text loans, all u64 alignments, capacities and stored lengths, defined nonwrapping loans",
             "property":"returns the exact compact String frame including padding and CRC64-XZ on success; returns zero with unchanged caller memory on rejection"}
 

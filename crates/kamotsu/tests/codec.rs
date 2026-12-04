@@ -167,8 +167,9 @@ fn a_decoder_with_swapped_bytes_is_refused_for_its_postcondition() {
     // The rejection fixture of ch. 06 §4 #3: the decoder reads the bytes big-endian; the
     // encoder, the models and the caller are unchanged.
     edit(&pkg.join("src/codec.mkt"), "(b[0] as u16) | ((b[1] as u16) << 8)", "(b[1] as u16) | ((b[0] as u16) << 8)");
-    let r = k(pkg, &["check"]);
-    assert_eq!(r.code, 0, "the mutant is a well-typed program: {}", r.summary());
+    let r = kamotsu_without_lean(pkg, &["check"]);
+    assert_eq!(r.code, 1, "compiler must refuse the mutant: {}", r.summary());
+    assert!(r.has_error("K0201"), "{}", r.summary());
     let r = k(pkg, &["build", "--release"]);
     assert_eq!(r.code, 1, "{}", r.summary());
     assert!(r.has_error("K0301"), "{}", r.summary());

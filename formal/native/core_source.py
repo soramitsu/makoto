@@ -237,9 +237,13 @@ class Core:
                 "BitXor",
             ):
                 raise Unsupported("signed arithmetic: " + op)
-            if op in ("Shr", "ShlWrap"):
+            if op in ("Shr", "Shl", "ShlWrap"):
                 live = t.both(live, t.op(b, "<", num(a.width, b.width)))
-                return t.op(a, ">>>" if op == "Shr" else "<<<", t.resize(b, a.width)), live
+                amount = t.resize(b, a.width)
+                shifted = t.op(a, ">>>" if op == "Shr" else "<<<", amount)
+                if op == "Shl":
+                    live = t.both(live, t.op(t.op(shifted, ">>>", amount), "==", a))
+                return shifted, live
             sym = {
                 "Add": "+",
                 "Sub": "-",
@@ -361,7 +365,10 @@ class Core:
                                 self.calls.core_call(cid, callees, writes, v["dst"], env, live)
                             )
                             continue
-                        if writes:
+                        # Aggregate return values must keep their Core variant and fields
+                        # when the optimizer inlines a read-only callee.
+                        ret = callee["ret"]
+                        if writes or isinstance(ret, dict) and ("Option" in ret or "Struct" in ret):
                             paths = self.run(cid, callees, live, capture=True)
                             for path, answer, finished in paths:
                                 after = env.copy()

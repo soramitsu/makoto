@@ -400,27 +400,27 @@ int main(void) {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn closed_recipe_retains_and_runs_the_dispatch_import() {
-    use makoto_cgen::{build, Recipe, Target};
-    // Entirely ordinary closed Makoto source, including the owned arguments.
+    let dir = common::Dir::new("parallel-recipe");
+    let source_dir = dir.path().join("src");
+    std::fs::create_dir(&source_dir).unwrap();
+    std::fs::write(dir.path().join("Kamotsu.toml"), include_str!("fixtures/checked-map/Kamotsu.toml")).unwrap();
     let entry = r#"
 fn main() -> u8 {
     let input = [1u64; 65535];
     let mut out = [0u64; 65535];
-    transform(&mut out, &input, 3);
-    if out[0] == EXPECTED && out[65534] == EXPECTED { 0 } else { 1 }
+    mix(&mut out, &input, 3);
+    if out[0] == 7537781398004257750u64 && out[65534] == 7537781398004257750u64 { 0 } else { 1 }
 }
-"#
-    .replace("EXPECTED", "7537781398004257750u64");
+"#;
     let source = include_str!("../../../examples/norito/benchmark/map.mkt")
-        .replace("fn mix", "fn transform")
-        .replace("fn main() {}", &entry);
-    let (code, _) = emit(&source, Mode::Checked);
-    let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
-    let dir = common::Dir::new("parallel-recipe");
-    let artifact = build(&code, &recipe, dir.path()).unwrap();
+        .replace("fn main() {}", entry);
+    std::fs::write(source_dir.join("main.mkt"), source).unwrap();
+    let built = common::kamotsu(dir.path(), &["build"]);
+    assert_eq!(built.code, 0, "{}", built.summary());
+    let artifact = dir.path().join("target/debug/checked-map");
     let imports = Command::new("/usr/bin/xcrun")
         .args(["dyld_info", "-imports"])
-        .arg(&artifact.path)
+        .arg(&artifact)
         .output()
         .unwrap();
     assert!(
@@ -431,11 +431,11 @@ fn main() -> u8 {
     assert!(String::from_utf8_lossy(&imports.stdout).contains("_dispatch_apply_f"));
     let signed = Command::new("/usr/bin/codesign")
         .arg("--verify")
-        .arg(&artifact.path)
+        .arg(&artifact)
         .status()
         .unwrap();
     assert!(signed.success());
-    assert!(Command::new(artifact.path).status().unwrap().success());
+    assert!(Command::new(artifact).status().unwrap().success());
 }
 
 #[test]

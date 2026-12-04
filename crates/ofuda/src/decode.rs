@@ -133,8 +133,8 @@ const TOP: &[&str] = &[
 pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
     let m = object(v, "$", TOP)?;
     let version = int(&m["ofuda"], "ofuda")?;
-    if version != FORMAT_VERSION {
-        return Err(err(codes::OFUDA_VERSION, "ofuda", format!("format version {version} is not supported; this implementation reads version {FORMAT_VERSION}")));
+    if version != FORMAT_VERSION && version != crate::ofuda::PINNED_FORMAT_VERSION {
+        return Err(err(codes::OFUDA_VERSION, "ofuda", format!("unsupported format version {version}")));
     }
     let edition = string(&m["edition"], "edition")?.to_string();
     let stage = vocab(&m["stage"], "stage", Stage::parse, "a stage S0 to S4")?;
@@ -154,7 +154,9 @@ pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
 
     let toolchain = toolchain(&m["toolchain"], "toolchain")?;
 
-    let s = object(&m["sources"], "sources", &["tree", "files"])?;
+    let fields: &[&str] = if version == FORMAT_VERSION { &["tree", "files"] } else { &["tree", "files", "lock"] };
+    let s = object(&m["sources"], "sources", fields)?;
+    let lock = s.get("lock").map(|value| digest(value, "sources.lock")).transpose()?;
     let mut files = Vec::new();
     for (i, f) in array(&s["files"], "sources.files")?.iter().enumerate() {
         let p = format!("sources.files[{i}]");
@@ -165,7 +167,7 @@ pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
             digest: digest(&r["digest"], &format!("{p}.digest"))?,
         });
     }
-    let sources = Sources { tree: digest(&s["tree"], "sources.tree")?, files };
+    let sources = Sources { lock, tree: digest(&s["tree"], "sources.tree")?, files };
 
     let mut interfaces = Vec::new();
     for (i, f) in array(&m["interfaces"], "interfaces")?.iter().enumerate() {

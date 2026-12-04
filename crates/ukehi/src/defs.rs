@@ -199,11 +199,16 @@ fn enum_block(e: &EnumDef) -> R<String> {
     Ok(out)
 }
 
-/// A spec function definition (A1 §7).
-fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
+/// Typed components shared by the canonical printer and native unfolding.
+pub(crate) struct Definition {
+    pub params: Vec<(Bv, Carrier, Ty)>,
+    pub result: Carrier,
+    pub body: Term,
+    env: Env,
+}
+
+pub(crate) fn definition(p: &Program, sf: &SpecFn) -> R<Definition> {
     let span = sf.span;
-    let m = names::ident(&sf.name.module, "module", span)?;
-    let n = names::ident(&sf.name.name, "spec function", span)?;
     let mut env = Env::default();
     env.cur = vec![None; sf.locals.len()];
     let mut params = Vec::new();
@@ -243,25 +248,39 @@ fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
     } else {
         Rn::new(p, &env, false).data(&sf.body)?
     };
+    Ok(Definition { params, result: ret_c, body, env })
+}
+
+/// The actual natural-valued components used by the canonical termination clause.
+pub(crate) fn termination_components(p: &Program, sf: &SpecFn, def: &Definition) -> R<Vec<Term>> {
+    sf.decreases.iter().map(|m| {
+        let t = Rn::new(p, &def.env, false).data(m)?;
+        Ok(Term::Proj(Box::new(infix(Op::Add, t, int(1))), "toNat".into()))
+    }).collect()
+}
+
+/// A spec function definition (A1 §7).
+fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
+    let span = sf.span;
+    let m = names::ident(&sf.name.module, "module", span)?;
+    let n = names::ident(&sf.name.name, "spec function", span)?;
+    let def = definition(p, sf)?;
+    let Definition { params, result: ret_c, body, .. } = &def;
     let mut pr = Printer::new();
     pr.push_str(&format!("def m_{m}.sf_{n}"));
-    for (bv, c, _) in &params {
+    for (bv, c, _) in params {
         let name = pr.open(bv);
         pr.push_str(&format!(" ({name} : "));
         pr.carrier(c);
         pr.push_str(")");
     }
     pr.push_str(" : ");
-    pr.carrier(&ret_c);
+    pr.carrier(ret_c);
     pr.push_str(" :=\n  ");
-    pr.term(&body).map_err(|e| print_err(span, e))?;
+    pr.term(body).map_err(|e| print_err(span, e))?;
     pr.push_str("\n");
     if sf.recursive {
-        let mut comps = Vec::new();
-        for m in &sf.decreases {
-            let t = Rn::new(p, &env, false).data(m)?;
-            comps.push(Term::Proj(Box::new(infix(Op::Add, t, int(1))), "toNat".into()));
-        }
+        let comps = termination_components(p, sf, &def)?;
         pr.push_str("termination_by ");
         if comps.len() > 1 {
             pr.push_str("(");

@@ -9,6 +9,7 @@ import random
 import re
 import platform
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
@@ -133,10 +134,10 @@ fn mix(out: &mut [u64], input: &[u64], factors: impl Iterator<Item = u64>) {
 """
 
 
-def benchmark(tmp, compiler, n, samples, pair, native_cpu=False):
+def benchmark(tmp, compiler, n, samples, pair, native_cpu=False, prove_result=False):
     src = tmp / "src"
     src.mkdir()
-    write_probe_manifest(tmp, use_norito=False)
+    write_probe_manifest(tmp, use_norito=False, proof_profile="makoto-linear/3")
     source = (HERE / "map.mkt").read_text()
     if pair:
         # Keep the same rounds and extend both the precondition and loop invariant.
@@ -147,12 +148,31 @@ def benchmark(tmp, compiler, n, samples, pair, native_cpu=False):
                   .replace("input[i] ^ seed", "input[i] ^ keys[i]")
                   .replace("out.len() == input.len()",
                            "out.len() == input.len() && out.len() == keys.len()"))
+    if prove_result:
+        if source.count("\n{\n") != 1 or source.count("        decreases out.len() - i") != 1:
+            raise ValueError("update the mixing contract insertion to match map.mkt")
+        mask = "keys[k]" if pair else "seed"
+        result = f"out[k] == mix_word(input[k], {mask})"
+        source = source.replace(
+            "\n{\n", f"\n    ensures forall |k in 0..out.len()| {result}\n{{\n", 1,
+        ).replace(
+            "        decreases out.len() - i",
+            f"        invariant forall |k in 0..i| {result}\n        decreases out.len() - i",
+            1,
+        )
+        # The specification and executable share a module so the invariant
+        # refers to the same mixing function as the postcondition.
+        source = (HERE / "map.spec.mkt").read_text() + "\n" + source
     (src / "main.mkt").write_text(source)
-    core = json.loads(run([compiler, "emit-core"], cwd=tmp, capture_output=True).stdout)
+    core = json.loads(run([compiler, "emit-core"], cwd=tmp, stdout=subprocess.PIPE).stdout)
     ident = next(i for i, f in enumerate(core["fns"]) if f["name"]["name"] == "mix")
-    code = run([compiler, "emit-c"], cwd=tmp, capture_output=True).stdout
+    code = run([compiler, "emit-c"], cwd=tmp, stdout=subprocess.PIPE).stdout
     match = re.search(r"&& (mk_bulk_map64_[0-9]+)\(", code)
-    assert match and "dispatch_apply_f(" in code, "compiler did not schedule the map"
+    if match is None or "dispatch_apply_f(" not in code:
+        raise RuntimeError("compiler did not schedule the map")
+    dispatch = re.search(rf"mk_parallel_apply\(out, in, count, \d+, args, {match[1]}_chunk\);", code)
+    if dispatch is None:
+        raise RuntimeError("compiler did not emit dispatch for the mixing kernel")
     (tmp / "map.c").write_text(PROBE + code + BRIDGE.replace("SCALE", f"mk_fn{ident}").replace("KERNEL", f"{match[1]}_chunk"))
     (tmp / "map.rs").write_text(RUST)
     arch = "-mcpu=native" if platform.machine() in ("arm64", "aarch64") else "-march=native"
@@ -205,8 +225,8 @@ def benchmark(tmp, compiler, n, samples, pair, native_cpu=False):
             observed = output.tobytes()
             if reference is None:
                 reference = observed
-            else:
-                assert observed == reference, "output mismatch"
+            elif observed != reference:
+                raise RuntimeError("Makoto and Rust mixing outputs differ")
             # Poison before the next runner so a skipped store cannot pass.
             ctypes.memset(args[0], sample & 255, len(observed))
             if sample:
@@ -215,6 +235,8 @@ def benchmark(tmp, compiler, n, samples, pair, native_cpu=False):
                 active_cores[ix].append(cpu_elapsed / elapsed)
     results = [statistics.median(row) / 1e6 for row in rows]
     print("Two input slices" if pair else "One input slice and a scalar seed")
+    if prove_result:
+        print("Compiler replayed the exact pointwise result contract before C emission")
     if native_cpu:
         print(f"Host tuning enabled for both compilers ({arch}, -C target-cpu=native)")
     print(f"{platform.machine()} {platform.system()}, {n} u64 elements ({n * 8 / (1 << 20):g} MiB per buffer), "
@@ -240,6 +262,9 @@ def main():
     size.add_argument("--mib", type=int, default=16, help="MiB per input array, split into slices of up to 65535 words")
     size.add_argument("--elements", type=int, help="measure one slice of 1..65535 words")
     parser.add_argument("--pair", action="store_true", help="combine two input slices instead of a scalar seed")
+    parser.add_argument("--prove-result", action="store_true",
+                        help="prove the exact pointwise mixing result with the embedded checker")
+    parser.add_argument("--makotoc", type=Path, help="benchmark a specific compiler executable")
     parser.add_argument("--native-cpu", action="store_true", help="tune both C and Rust for the host CPU")
     parser.add_argument("--samples", type=int, default=11)
     args = parser.parse_args()
@@ -248,10 +273,10 @@ def main():
     if args.elements is not None and not 1 <= args.elements <= 65535:
         parser.error("--elements must be in 1..65535")
     n = args.elements if args.elements is not None else args.mib * (1 << 17)
-    compiler = cargo_artifact(MAKOTO, ["cargo", "build", "--locked", "-p", "makotoc"],
-                              "makotoc", binary=True)
+    compiler = args.makotoc.resolve() if args.makotoc else cargo_artifact(
+        MAKOTO, ["cargo", "build", "--locked", "-p", "makotoc"], "makotoc", binary=True)
     with tempfile.TemporaryDirectory(prefix="makoto-parallel-map-") as tmp:
-        benchmark(Path(tmp), compiler, n, args.samples, args.pair, args.native_cpu)
+        benchmark(Path(tmp), compiler, n, args.samples, args.pair, args.native_cpu, args.prove_result)
 
 
 if __name__ == "__main__":

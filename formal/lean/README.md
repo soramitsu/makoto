@@ -140,6 +140,10 @@ The audit runs in a fresh process per fixture or wrapper. It collects dependenci
 
 The source audit checks the eight-lane helper, including the 128-byte snapshot, compiler fence, conditional copy and lane indices. It checks both calls and their pointer and length updates in the 256-byte stride. The [memory and lane proofs](audit/Crc64Copy.lean) show that, when the full 256-byte source and destination ranges are disjoint, the two stores copy the original bytes, preserve memory outside the destination and feed each lane its original block. They reuse the checked CRC64 polynomial coefficients. The ordinary gate replays the proof with leanchecker. The model assumes valid, stable buffers with representable addresses and the target’s byte order and intrinsic semantics. The C compiler remains trusted.
 
+## Short CRC64 tails on ARM64
+
+The [source audit](audit/Crc64Source.lean) checks the entry guard, the eight-byte case, and both overlapping word offsets, shifts, seed operands and the fold coefficient for 9–15 bytes. Lean proves that both read windows lie within the input, the shift counts fit the word width, and the checksum equals the wire recurrence for every starting register. With disjoint source and destination buffers, the two stores agree in their overlap and copy exactly the original input. The gate checks the scalar suffix fallback and independently replays the proof with leanchecker. The model assumes valid buffers and the specified little-endian, memory-copy and carry-less multiplication semantics.
+
 ## Norito literal CRC-16
 
 The native CRC-16 audit proves the slicing-by-four tables and 128-bit carry-less products equal the eight MSB-first bit steps with polynomial `0x1021`. The block proof covers seed placement, wire byte order, any number of complete blocks and the final tail. The C source check regenerates the table basis, compares all 1,024 entries and checks the table loops, PMULL and PCLMULQDQ expressions, seed and tail against the model. The ordinary `check.sh` gate includes these checks and independent kernel replay.

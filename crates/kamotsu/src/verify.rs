@@ -99,6 +99,11 @@ pub fn bundle_dir(ofuda: &Path) -> PathBuf {
 
 /// Run the eight steps. Every reason found is reported through the context's reporter.
 pub fn verify(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: Option<&Path>, options: &VerifyOptions) -> Outcome3 {
+    verify_expected(ctx, ofuda_path, artifact_path, policy_path, options, None)
+}
+
+/// An optional independently supplied lock digest pins the source acquisition record.
+pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: Option<&Path>, options: &VerifyOptions, expected: Option<Digest>) -> Outcome3 {
     let r = ctx.reporter;
     let mut refusals = Refusals { ctx, map: SourceMap::new(), count: 0, first_step: None };
 
@@ -145,32 +150,61 @@ pub fn verify(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: O
     r.status("Ofuda", format!("decoded {} strictly ({ofuda_digest})", ofuda_path.display()));
 
     // Steps 2–3: inventory and regenerate.
-    let pkg: Package = match crate::package::load(&ctx.root) {
-        Ok(p) => p,
-        Err(e) => {
-            refusals.map = e.map;
-            refusals.all(2, &e.diagnostics);
-            return refusals.refused().unwrap_or(Outcome3::Inconclusive);
+    if expected.is_some() && expected != presented.sources.lock {
+        refusals.refuse(2, Diagnostic::error(codes::SOURCE, Span::DUMMY, "the certificate does not bind the expected source lock"));
+        return Outcome3::Refused { step: 2 };
+    }
+    let pkg: Package = if let Some(lock_digest) = presented.sources.lock {
+        let check = || -> Result<Package, String> {
+            // When invoked in a pinned project, also require the local reviewer's pins.
+            if let Some(lock) = crate::sources::SourceLock::read_optional(&ctx.root)? {
+                let local = lock.digest()?;
+                if local != lock_digest {
+                    return Err(format!("the project selects source lock {local}, but the certificate binds {lock_digest}"));
+                }
+            }
+            crate::sources::bundle::load(&ofuda_path.with_extension("sources"), Some(lock_digest))
+        };
+        match check() {
+            Ok(p) => p,
+            Err(message) => {
+                refusals.refuse(2, Diagnostic::error(codes::SOURCE, Span::DUMMY, message));
+                return Outcome3::Refused { step: 2 };
+            }
+        }
+    } else {
+        match crate::package::load(&ctx.root) {
+            Ok(p) => p,
+            Err(e) => {
+                refusals.map = e.map;
+                refusals.all(2, &e.diagnostics);
+                return refusals.refused().unwrap_or(Outcome3::Inconclusive);
+            }
         }
     };
     refusals.map = pkg.map.clone();
     r.status("Kamotsu", format!("inventoried {} sources by the verifier's own rules (tree {})", pkg.inventory.files.len(), pkg.inventory.tree));
-    let g = match prove::generate(&pkg) {
+    let Some(profile) = crate::proof_profile::Profile::named(&presented.toolchain.saniwa_profile) else {
+        refusals.refuse(4, Diagnostic::error(ofuda::codes::FIELD_DIFFERS, Span::DUMMY,
+            format!("unsupported replay profile `{}`", presented.toolchain.saniwa_profile)));
+        return Outcome3::Refused { step: 4 };
+    };
+    let g = match profile.generate(&pkg) {
         Ok(g) => g,
         Err(d) => {
             refusals.all(3, &d);
             return refusals.refused().unwrap_or(Outcome3::Inconclusive);
         }
     };
-    let identity = match crate::identity::locate() {
+    let identity = match profile.identity() {
         Ok(i) => i,
         Err(d) => {
             r.diagnostics(&d, &pkg.map);
             return Outcome3::Inconclusive;
         }
     };
-    let base_digest = g.base_digest(&identity.record.kernel.build);
-    let mut regen = match certify::source_ofuda(&pkg, &g, &identity.record, base_digest) {
+    let base_digest = profile.base_digest(&g, &identity.kernel.build);
+    let mut regen = match certify::source_ofuda(&pkg, &g, &identity, base_digest) {
         Ok(o) => o,
         Err(d) => {
             refusals.all(3, &d);
@@ -195,7 +229,13 @@ pub fn verify(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: O
 
     // Step 5: replay.
     let bundle_path = bundle_dir(ofuda_path);
-    let bundle = match EvidenceBundle::read(&bundle_path) {
+    let read = match profile {
+        crate::proof_profile::Profile::Linear => EvidenceBundle::read_selected(
+            &bundle_path, &presented, crate::native_proof::MAX_EVIDENCE_BYTES,
+        ),
+        crate::proof_profile::Profile::Lean => EvidenceBundle::read(&bundle_path),
+    };
+    let bundle = match read {
         Ok(b) => b,
         Err(d) => {
             refusals.all(5, &d);
@@ -209,7 +249,7 @@ pub fn verify(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: O
         }
         return refusals.refused().unwrap_or(Outcome3::Inconclusive);
     }
-    let base = match prove::build_base(&ctx.target().join("kamotsu/base"), &g, &identity.record.kernel.build) {
+    let base = match profile.prepare(&ctx.target().join("kamotsu/base"), &g, &identity.kernel.build, false, pkg.program()) {
         Ok(b) => b,
         Err(d) => {
             if crate::commands::exit_for(&d) == INFRASTRUCTURE {
@@ -220,12 +260,11 @@ pub fn verify(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: O
             return refusals.refused().unwrap_or(Outcome3::Inconclusive);
         }
     };
-    r.status("Saniwa", format!("elaborated the regenerated definitions and goals into replay base {}", base.digest()));
+    r.status("Saniwa", format!("prepared the regenerated replay base {}", base.digest()));
     let selected: Vec<Option<Vec<u8>>> =
         presented.obligations.iter().map(|o| o.evidence.and_then(|d| bundle.get(&d).map(<[u8]>::to_vec))).collect();
     let jobs = options.jobs.unwrap_or_else(prove::default_jobs);
-    let ids: Vec<String> = g.obligations.list.iter().map(|o| o.id.clone()).collect();
-    let outcomes = prove::replay_all(&base, &ids, &selected, jobs);
+    let outcomes = base.replay(&g, &selected, jobs);
     let mut inconclusive = 0;
     let mut accepted = 0;
     for (o, out) in g.obligations.list.iter().zip(&outcomes) {
@@ -296,9 +335,17 @@ pub fn verify(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: O
     }
     r.status("Kotowari", format!("{}, {} and {} pass their source-checkable predicates", names[0], names[1], names[2]));
 
+    let verified = match crate::compiler::admit(&pkg, &g, &outcomes) {
+        Ok(verified) => verified,
+        Err(open) => {
+            refusals.all(6, &open.diagnostics);
+            return Outcome3::Refused { step: 6 };
+        }
+    };
+
     // Step 7. Rebuild the artifact selected by the regenerated package kind.
     let (rebuilt_bytes, native) = if pkg.manifest.library.is_some() {
-        let bytes = match certify::library_bytes(&pkg) {
+        let bytes = match certify::library_bytes(verified.package()) {
             Ok(bytes) => bytes,
             Err(d) => {
                 refusals.all(7, &d);
@@ -315,7 +362,7 @@ pub fn verify(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: O
         };
         let work = ctx.target().join(format!("kamotsu/verify-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
-        let rebuilt = crate::native::build(pkg.program(), Mode::Release, &recipe, &work).and_then(|b| {
+        let rebuilt = crate::native::build(&verified, Mode::Release, &recipe, &work).and_then(|b| {
             let bytes = std::fs::read(&b.path).map_err(|e| prove::one(codes::VERIFY_ARTIFACT_IO, format!("cannot read rebuilt artifact: {e}")))?;
             Ok((bytes, Some(b)))
         });

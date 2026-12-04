@@ -13,6 +13,7 @@ import sha_initial
 import sha_final
 import sha_update
 import sha_digest
+import sha_test_entries
 
 
 def check(path, core):
@@ -53,9 +54,47 @@ def check(path, core):
                 raise ValueError("accepted " + reason)
 
 
+def check_release(path, corefile):
+    """Change valid machine instructions and require the specific failed obligation."""
+    img = Image(path)
+    core = json.loads(corefile.read_bytes())
+    entries = {core["fns"][i]["name"]["module"] + "::" + core["fns"][i]["name"]["name"]: row
+               for i, row in img.core_entries(core).items()}
+    cases = [
+        ("sha2::compress", 0xC4, 0x138C1D8E, 1 << 10, sha_compress, "counterexample to SHA compression"),
+        ("sha512::compress", 0xA4, 0x93CC058E, 1 << 11, sha_compress, "counterexample to SHA compression"),
+        ("sha2::update", 0x68, 0x92401509, 1 << 10, sha_update, "unexpected instruction"),
+        ("sha512::finalize", 0xDC, 0xF101C2FF, 1 << 10, sha_final, "native SHA finalizer differs"),
+        ("sha2::digest", 0x88, 0x94000074, 1, sha_digest, "compressor or block argument mismatch"),
+        ("sha256::schema_hash", 0xBC, 0xF101011F, 1 << 10, sha_digest, "incorrect block fill"),
+        ("sha256::schema_digest_block_boundaries", 0xF4, 0x52800000, 1 << 5, sha_test_entries,
+         "unproved closed test return or callee"),
+    ]
+    for name, offset, original, change, proof, diagnostic in cases:
+        addr, raw = entries[name]
+        require(struct.unpack_from("<I", raw, offset)[0] == original, "stale release SHA mutation site")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            candidate = root / "fault.dylib"
+            data = bytearray(img.data)
+            struct.pack_into("<I", data, img.text.offset + addr - img.text.addr + offset, original ^ change)
+            candidate.write_bytes(data)
+            try:
+                args = [Image(candidate), core, root / "proof"]
+                if proof is sha_test_entries:
+                    args.append(set(entries))
+                proof.run(*args)
+            except ValueError as exc:
+                require(diagnostic in str(exc), "unexpected rejection: " + str(exc))
+                print(f"Rejected {name}+{offset:#x}: {exc}", flush=True)
+            else:
+                raise ValueError("accepted release SHA mutation in " + name)
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("image", type=Path)
     p.add_argument("core", type=Path)
+    p.add_argument("--release", action="store_true")
     a = p.parse_args()
-    check(a.image, a.core)
+    (check_release if a.release else check)(a.image, a.core)

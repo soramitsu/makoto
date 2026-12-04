@@ -8,6 +8,7 @@ end-to-end pipeline. `examples/transfer` goes through `check`, `test`, `test --n
 
 ```rust
 pub fn package::load(root: &Path) -> Result<Package, LoadError>;      // one snapshot → front end → inventory → interfaces
+pub fn compiler::check<'a>(ctx: &Ctx, pkg: &'a Package) -> Result<VerifiedPackage<'a>, i32>;
 pub fn prove::generate(pkg: &Package) -> Result<Generated, Diagnostics>; // Ukehi: obligations, Defs/Goals, proof store
 impl Generated { pub fn base_digest(&self, kernel: &Digest) -> Digest; pub fn goal_ids(&self) -> Vec<String>; }
 pub fn prove::plan(pkg, g) -> Vec<Plan>;                                // stored script or the hint's default (portfolio)
@@ -20,15 +21,17 @@ pub fn prove::inconclusive(outcome) -> bool;                            // open 
 pub fn commands::prove::lock_entries(proved, only, previous) -> Vec<LockEntry>;
 pub fn certify::source_ofuda(pkg, g, toolchain, base) -> Result<Ofuda, Diagnostics>;
 pub fn certify::{apply_replay, apply_rebuild, apply_policy, package_verdict, facts, examples, singleton_outcome};
-pub fn native::{recipe, emit, build, build_c};  pub fn native::harness::{compare_all, render};
+pub fn native::recipe() -> Result<Recipe, Diagnostics>;
+pub fn native::emit(verified: &VerifiedPackage<'_>, mode: Mode) -> Result<String, Diagnostics>;
 pub fn identity::{locate, build_digest, proof_library_digest, support};
 pub fn release::release(ctx, &ReleaseOptions) -> Result<Released, i32>;  pub fn release::publish(target, staged, ofuda_digest);
 pub fn verify::verify(ctx, ofuda, artifact, policy, &VerifyOptions) -> Outcome3; // Accepted{ofuda,artifact,policy} | SourceProofReplayPassed | Refused{step} | Inconclusive
 pub mod commands;   // check, prove, build, run, test, fmt, lint, explain, audit, new — each `run(&Ctx, …) -> i32`
 ```
 
-`build --release` and `verify` regenerate through the same functions (`load`, `generate`,
-`source_ofuda`, `native::build`), so what is verified is what was built.
+Ordinary compiler commands start with the embedded prover and require proof replay before
+emission or execution. Releases and independent verification use the same compiler admission
+rule and add policy checks, artifact reproduction and certificate handling.
 
 ## Decisions
 
@@ -70,10 +73,20 @@ debug/<name>                    checked build (kamotsu build)
 release -> releases/<ofuda hex> the published release: a symbolic link, replaced atomically
 releases/<ofuda hex>/<name>, <name>.ofuda, <name>.evidence/
 kamotsu/base/                   Saniwa replay bases (removed after each command)
-kamotsu/evidence/               advisory evidence cache (KAMOTSU_EVIDENCE_CACHE=<dir>|off)
+kamotsu/evidence/               default Lean evidence cache
+kamotsu/build-history-v1.json   latest attempt and successful per-operation baselines
 kamotsu/staging/                release staging (removed after each command)
 kamotsu/checked/, kamotsu/native/, kamotsu/verify-<pid>/   scratch of build, test --native, verify
 ```
+
+The default native witness store is `$XDG_CACHE_HOME/kamotsu/witnesses/v1`, falling
+back to `$HOME/.cache/kamotsu/witnesses/v1`. `KAMOTSU_EVIDENCE_CACHE=<dir>` sets the
+cache root for either proof profile. `off` disables reuse. The native store keys each
+witness by toolchain build, proof profile, producer version, regenerated proof base,
+obligation ID and goal digest. Each reader holds a per-key lock through replay.
+Writers publish accepted evidence atomically. After writes, Kamotsu reclaims the
+oldest published witnesses above the byte budget, skipping active keys. The default
+budget is 256 MiB and `KAMOTSU_WITNESS_CACHE_BYTES` overrides it.
 
 Publication: everything is written under `kamotsu/staging/`, moved to
 `releases/<Ofuda digest>`, and `target/release` is switched by renaming a fresh symbolic link
@@ -92,8 +105,15 @@ diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard 
 | kind | fields |
 | --- | --- |
 | `status` | `component`, `message` |
+| `workspace-member` | `member`, `root`, `phase` and the member's `exit_code` on completion |
+| `build-history` | `root`, `operation`, `exit_code`, `plan_digest` (null if discovery failed), and `recorded` |
+| `witness-cache` | `package`, `profile`, `searches`, `replays`, `cache_hits`, `rejected`, `bytes_read`, `bytes_written` |
+| `rebuild` | latest attempt's `root`, `operation`, `exit_code`, `plan_digest`, requested `step`, `step_status`, `changes`, `first_affected_step`, and native proof work |
 | `diagnostic` | `severity`, `code`, `message`, `location` (`file`, `line`, `column`, `end_line`, `end_column` or `null`), `labels`, `notes` (`Diagnostic::to_json`) |
 | `text` | `text` |
+| `plan` | `root`, `operation`, `plan_digest`, `locked`, `packages`, `edges`, `toolchain`, `proof_profile`, `recipe`, `steps` |
+| `why` | `root`, `package`, `version`, `directory`, `source_digest`, `path_count`, `paths`, `edges`, `truncated`, `streamed` |
+| `why-path` | `root`, `package`, `path`. When `streamed` is true, each complete path follows the summary as one record. |
 | `check` | `package`, `core`, `sources`, `functions`, `spec_functions`, `lemmas`, `examples` |
 | `obligation` | `id`, `class`, `span`, `status`, `reason`, `proof` (prove; makotoc: `number`, `goal`, `claim`, `depends_on`) |
 | `test`, `example` | `name`, `mode` (`interpreter`/`native`), `passed`; `native` records also `skipped` |
@@ -107,6 +127,19 @@ interpreter's: `passed` is `true` only when the native run agrees with the inter
 | `explain` | `id`, `goal`, `status`, `provenance` |
 | `audit` | `granted`, `used`, `reachable`, `functions`, `ledger` |
 | `run` | `exit_status`, `unknown_checks` |
+
+Graph edges identify the declaring manifest, dependency field, one-based line and column,
+requested relative path, and selected package. A package's `source_digest` identifies its
+own snapshot of candidate source files. The release inventory additionally accounts for
+linked dependencies and the compiler's module and item checks. The package lock is
+excluded from the snapshot digest. The proof profile record names the input that selected it.
+Its `kernels` field names each applicable proof checker. The embedded checker has a build
+digest. The Lean checker reports its required version, with its local identity unresolved
+until a build probes the installation.
+
+`why` reports an exact path count and shows up to four representative paths by default.
+`--all-paths` streams results above 128 paths. The JSON count is a decimal string when
+it exceeds the canonical signed integer range. An unknown package yields `K0005`.
 
 Exit status: 0 success; 1 refused/failed; 2 usage; 3 infrastructure unavailable or
 inconclusive (never a verdict on the program); 4 `verify`: source-proof replay passed.

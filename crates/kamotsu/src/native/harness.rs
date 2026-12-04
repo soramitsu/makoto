@@ -13,62 +13,37 @@
 //! ran on exactly those values.
 
 use crate::codes;
-use crate::package::Package;
+use crate::compiler::VerifiedPackage;
 use crate::report::Reporter;
 use makoto_base::{Diagnostic, Diagnostics, Span};
 use makoto_core::*;
-use makoto_interp::{ExamplesReport, Interpreter, Outcome, Run, SpecValue, TestsReport, Value};
+use makoto_interp::{ExamplesReport, Outcome, Run, SpecValue, TestsReport, Value};
 use makoto_validate::build as b;
 use serde_json::json;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
-struct HarnessDir(PathBuf);
-
-impl HarnessDir {
-    fn create(parent: &Path) -> std::io::Result<Self> {
-        std::fs::create_dir_all(parent)?;
-        loop {
-            let id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!("run-{}-{id}", std::process::id()));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-}
-
-impl Drop for HarnessDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use std::path::Path;
 
 /// The marker printed before the observations.
 pub const MARKER: &[u8] = b"\n#makoto-observations";
 
 /// Run every test and example natively and compare; returns the number of disagreements.
 /// Fails (with diagnostics) only when the native tool environment is unavailable.
-pub fn compare_all(
-    pkg: &Package,
-    _interp: &Interpreter,
+pub(crate) fn compare_all(
+    verified: &VerifiedPackage<'_>,
     tests: &TestsReport,
     examples: &ExamplesReport,
     work: &Path,
     r: &Reporter,
 ) -> Result<usize, Diagnostics> {
     let recipe = crate::native::recipe()?;
-    let p = pkg.program();
+    let pkg = verified.package();
+    let p = verified.program();
     let mut disagreements = 0;
     let mut agreed = 0;
     let mut skipped = 0;
     // Other test invocations can use the same package while clang is running.
-    let directory = HarnessDir::create(work)
+    let directory = super::WorkDir::create(work)
         .map_err(|e| crate::prove::one(codes::IO, format!("cannot create native test directory: {e}")))?;
-    let work = directory.0.as_path();
+    let work = directory.path();
     // One record per test and per example, run natively or not: `passed` only when the native
     // execution agrees with the interpreter's; `skipped` when it was not run natively (`K0506`,
     // never counted as agreeing).
@@ -115,7 +90,7 @@ pub fn compare_all(
         runs.push(("example", name, ex.span, run, observed));
     }
     if !ids.is_empty() {
-        let built = crate::native::build_checked(&suite, &ids, &recipe, work)?;
+        let built = super::build_checked_core(&suite, &ids, &recipe, work)?;
         for (index, (kind, name, span, run, observed)) in runs.iter().enumerate() {
             if let Some(why) = judge(&built.path, index, work, run, observed)? {
                 disagreements += 1;
@@ -508,6 +483,7 @@ fn example_harness(p: &Program, ex: &Example, inputs: &[SpecValue]) -> Result<(F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makoto_interp::Interpreter;
 
     fn program(src: &str, spec: &str) -> Program {
         let files: Vec<(&str, &[u8])> = vec![("src/main.mkt", b"mod m;\n\nfn main() {\n}\n"), ("src/m.mkt", src.as_bytes()), ("src/m.spec.mkt", spec.as_bytes())];

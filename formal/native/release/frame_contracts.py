@@ -1,0 +1,88 @@
+"""Replay public frame source-to-native theorems on a reproduced release build or completed release report."""
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0,str(HERE.parent))
+from macho import Image, require
+from norito import PACKAGE, ROOT, digest, sha, write_json
+from release import frame_primitives, frame_success, frame_word_source, header_contract, header_writer, streaming_range, streaming_range_contract
+
+
+def release_inputs(location):
+    if location.is_dir() and (location/'build/build.json').is_file():
+        return location
+    path = location/'release.json' if location.is_dir() else location
+    report=json.loads(path.read_bytes()); directory=report['proof_directory']
+    require(Path(directory).name == directory and directory.startswith('proofs-'),'invalid release proof directory')
+    archive=path.parent/directory
+    require(report['build'] == json.loads((archive/'build/build.json').read_bytes()), 'release build inputs changed')
+    return archive
+
+
+def check(stage, released, replay, kamotsu, package):
+    paths = release_inputs(released.resolve())
+    files = {'image':'build/library.dylib','core':'build/library.core.json', 'artifact':'source/norito.core',
+             'ofuda':'source/norito.ofuda','definitions':'PackageDefs.lean','build':'build/build.json'}
+    inputs=stage/'inputs';inputs.mkdir(parents=True)
+    for key, name in files.items():
+        shutil.copyfile(paths/name,inputs/key)
+    build=json.loads((inputs/'build').read_bytes())
+    require(build['image_sha256']==sha((inputs/'image').read_bytes()) and build['canonical_core']==digest('core',(inputs/'artifact').read_bytes()) and
+            build['source_certificate']==digest('ofuda',(inputs/'ofuda').read_bytes()), 'release receipt identifies different frame inputs')
+    log=inputs/'source-replay.jsonl'
+    if replay:
+        shutil.copyfile(replay,log)
+    else:
+        old=paths/'source-replay.log'
+        if old.is_file() and old.read_bytes().lstrip().startswith(b'{'):
+            shutil.copyfile(old,log)
+        else:
+            with log.open('wb') as output:
+                subprocess.run([kamotsu,'--message-format','json','--package',package,'verify',paths/files['ofuda'],paths/files['artifact']],
+                               cwd=ROOT,stdout=output,check=True)
+    im,core,art,cert,defs=(inputs/key for key in ('image','core','artifact','ofuda','definitions'))
+    header=header_contract.run(im,core,art,cert,defs,stage/'header',log)
+    image=Image(im); program=json.loads(core.read_bytes())
+    primitives=frame_primitives.run(image,program,stage/'primitives',stage/'header')
+    writers=header_writer.run(inputs,stage/'header',stage/'primitives',stage/'writers')
+    word=frame_word_source.run(inputs,stage/'header',stage/'writers',stage/'word')
+    success=frame_success.run(inputs,stage/'header',stage/'primitives',stage/'writers',stage/'word',stage/'success')
+    streaming_range.run(image,program,stage/'range')
+    crc=streaming_range_contract.run(im,core,defs,stage/'range',stage/'range-source')
+    require(primitives['image_sha256']==crc['image_sha256']==header['image_sha256']==build['image_sha256'] and
+            crc['core_sha256']==header['core_sha256'] and crc['source_defs_sha256']==primitives['definitions_sha256']==header['source_sha256'],
+            'frame source proofs refer to different inputs')
+    report=dict(source=header['source'],image_sha256=build['image_sha256'],compiler_sha256=build['compiler_sha256'],
+                definitions=header['definitions'],core=build['canonical_core'],ofuda=build['source_certificate'],
+                private_writer=writers['private_writer'],private_word=word['theorem'],public_writer_results={name:[*results,success['entries'][name]] for name,results in writers['public_writers'].items()},
+                public_writer_crc_boundary=success['crc_boundary'],
+                entries={'frame::inspect_header':header['theorems'][3],'frame::inspect_header_bounded':header['theorems'][0],
+                         'frame::extend_crc_range':crc['theorem'],'frame::payload_start':primitives['theorems'][0],
+                         'frame::extend_crc':primitives['theorems'][1]},
+                receipts={name:sha((stage/path).read_bytes()) for name,path in [
+                    ('success','success/frame-success.json'),('word','word/frame-word.json'),('writers','writers/header-writer.json'),('headers','header/header-source.json'),('primitives','primitives/frame-primitives.json'),('crc_range','range-source/source-bridge.json')]})
+    write_json(stage/'frame-contracts.json',report)
+    return report
+
+
+if __name__=='__main__':
+    cli=argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('release',type=Path,help='release.json, its parent directory, or the reproduced release proof directory')
+    cli.add_argument('out',type=Path)
+    cli.add_argument('--source-replay',type=Path,help='accepted Kamotsu JSON replay of this exact release')
+    cli.add_argument('--kamotsu',type=Path,default=ROOT/'target/release/kamotsu')
+    cli.add_argument('--package',type=Path,default=PACKAGE)
+    args=cli.parse_args();out=args.out.resolve();out.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out,prefix='.checking-') as tmp:
+        stage=Path(tmp)/'proofs'
+        report=check(stage,args.release,args.source_replay,args.kamotsu,args.package)
+        archive=Path(tempfile.mkdtemp(dir=out,prefix='proofs-'))
+        stage.replace(archive)
+        write_json(out/'frame-contracts.json',report|{'proof_directory':archive.name})
+    print(f'Checked {len(report["entries"])} signed public frame results, both public writer outcomes and both private frame writers against the reproduced native code.')

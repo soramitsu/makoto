@@ -5,13 +5,13 @@ memory relation on the actual BL targets. The two caller loans keep the
 Text storage, readable input and private native stack disjoint.
 """
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import os
 import subprocess
 import tempfile
 
+from core_binding import binding_digest
 from crc16 import signed, require
 from flow import linkage
 from macho import Image
@@ -145,6 +145,30 @@ def assign(r,validator,copier,observed):
     return len(r.seen)
 
 
+def release_assign(r, validator, imports, observed):
+    # Save the full descriptor in private stack, retain n in X20 and the
+    # destination in X19 across the validator and the inlined copy.
+    restore = [0xa9427bfd,0xa9414ff4,0x9100c3ff,0xd65f03c0]
+    r.fixed(0,[0xd100c3ff,0xa9014ff4,0xa9027bfd,0x910083fd,0x3dc00020,0x3d8003e0,0xf94007f4,
+               0xd350fe88,0xb40000c8,0x52800000,*restore])
+    r.fixed(0x38,[0xaa0003f3,0x910003e0,0xd2800001,0xaa1403e2])
+    require(call(r,0x48)==validator, "changed release Text validator")
+    r.fixed(0x4c,[0x34fffee0,0xb4000794,0xf94003e1,0xeb01027f,0x54000720,
+                  0xcb130028,0xeb010269,0x9a888128,0xeb14011f,0x54000182])
+    # CBZ n bypasses copying. For n>0 the disjoint loans imply d != s.
+    # SUB s-d; SUBS d-s; CSEL HI selects their unsigned distance. The
+    # release_copy_route theorem rules out falling through to overlapping copy.
+    r.fixed(0xa0,[0xaa1303e0,0xaa1403e2])
+    require(imports.get(call(r,0xa8))=="_memcpy", "wrong release Text copy target")
+    r.fixed(0xac,[0x14000025])
+    r.fixed(0x140,[0x52a00028,0xf8286a74,0x52800020,*restore])
+    observed["shift"]=(r.get(0x1c)>>16)&63
+    observed["used"]=((r.get(0x140)>>5)&65535) << (16*((r.get(0x140)>>21)&3))
+    require(r.seen==set(range(0,0x74,4))|set(range(0xa0,0xb0,4))|set(range(0x140,0x15c,4)),
+            "incomplete release Text assignment")
+    return len(r.seen)
+
+
 def prove(observed,out):
     here=Path(__file__).resolve().parent
     formal=here.parent/"lean"
@@ -176,20 +200,25 @@ theorem assigned (m : Memory) (s d n : Nat) (valid : Bool) (sep : s+n ≤ d ∨ 
     subprocess.run(["lake","env","leanchecker","TextObjectCandidate"],cwd=formal,env=env,check=True)
 
 
-def run(image,core,out=None):
-    """Compose the actual call targets after utf8 and text_copy pass on this image."""
+def bind(core):
     fns=[f for f in core["fns"] if f["name"]["module"]=="text" and f["name"]["name"] in ("empty","assign")]
     ty=next(t for t in core["types"] if t.get("Struct",{}).get("name")=={"module":"text","name":"Text"})
-    raw=json.dumps({"fns":fns,"type":ty},sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="c5cf615c75f7557439678a254a52ad2fd9648d6610599ac11c8d8575ad3dca62",
+    require(binding_digest(core, {"fns":fns, "type":ty}) == "316ef045151a5d0494a638974e459e73c9606b40dc12a7b1bed2dfe33e88cefc",
             "Text ABI or Core object operations changed")
+
+
+def run(image,core,out=None,*,release=False):
+    """Compose the actual call targets after utf8 and text_copy pass on this image."""
+    bind(core)
     ids={(f["name"]["module"],f["name"]["name"]):i for i,f in enumerate(core["fns"])}
     entries=image.core_entries(core)
     imports,probes=linkage(image)
     observed={}
     empty=constructor(Routine(*entries[ids["text","empty"]]),image,imports,probes,observed)
-    assigned=assign(Routine(*entries[ids["text","assign"]]),entries[ids["simdutf8","valid_utf8"]][0],
-                    entries[ids["text","copy"]][0],observed)
+    routine=Routine(*entries[ids["text","assign"]])
+    validator=entries[ids["simdutf8","valid_utf8"]][0]
+    assigned=(release_assign(routine,validator,imports,observed) if release else
+              assign(routine,validator,entries[ids["text","copy"]][0],observed))
     if out is not None:
         out=Path(out).resolve()
         out.mkdir(exist_ok=True,parents=True)

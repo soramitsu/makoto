@@ -96,7 +96,15 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId]) ->
     let mut declarations = String::new();
     let mut host_ops = BTreeSet::new();
     for f in &program.fns {
-        if let Some(Intrinsic::Host(op)) = f.intrinsic { host_ops.insert(op); }
+        if let Some(Intrinsic::Host(op)) = f.intrinsic {
+            if op.needs_external_runtime() {
+                host_ops.insert(op);
+            } else {
+                declarations.push_str(
+                    "static int64_t mk_os_wipe(volatile uint8_t *data, uint64_t len) {\n    for (uint64_t i = 0; i < len; ++i) data[i] = 0;\n    return 0;\n}\n",
+                );
+            }
+        }
     }
     if !host_ops.is_empty() {
         if mode != Mode::Checked { return Err(unsupported(Span::DUMMY, "native host calls require checked execution")); }
@@ -1016,9 +1024,6 @@ impl Function<'_, '_> {
             .get(id.index())
             .ok_or_else(|| bad_core(span, "unknown callee"))?;
         if f.intrinsic == Some(Intrinsic::ReadByte) {
-            if self.mode == Mode::Release {
-                return Err(unsupported(span, "stdin effects in release artifacts"));
-            }
             self.out.begin("");
             self.out.line("int byte = fgetc(stdin);");
             self.out.line(r#"if (byte == EOF && ferror(stdin)) { fputs("read_byte: stdin read failed\012", stderr); exit(EXIT_FAILURE); }"#);
@@ -1070,9 +1075,6 @@ impl Function<'_, '_> {
         }
         let has_scratch = args.iter().any(|arg| matches!(arg, Arg::Scratch(_)));
         if has_scratch {
-            if self.mode != Mode::Checked {
-                return Err(unsupported(span, "call-scoped host memory requires checked native execution"));
-            }
             self.out.begin("");
         }
         let mut scratch = Vec::new();

@@ -94,7 +94,29 @@ class Fixture(FramePath):
 
     def summarize_block(self,symbol,pc,code):
         w=code[pc];d=w&31;n=(w>>5)&31
-        if w&0x9f000000==0x90000000:
+        if w & 0xffc00000 in (0xa9800000,0xa8c00000):
+            # Save a pair while allocating a frame, or restore it before popping.
+            other=w>>10&31
+            delta=signed(w>>15&127,7)*8
+            require(n==31 and d!=other and 31 not in (d,other) and delta%16==0,
+                    "invalid stack writeback pair")
+            if w & (1<<22):
+                require(delta>0 and self.sp.offset+delta<=0,"invalid frame pop")
+                self.reg[d]=self.access(self.sp,8)
+                self.reg[other]=self.access(Stack(self.sp.offset+8),8)
+                self.sp=Stack(self.sp.offset+delta)
+            else:
+                require(delta<0,"invalid frame allocation")
+                self.sp=Stack(self.sp.offset+delta)
+                self.access(self.sp,8,self.get(d))
+                self.access(Stack(self.sp.offset+8),8,self.get(other))
+        elif w & 0xfffffc1f == 0x72001c1f:  # TST Wn, #255
+            self.z=self.op(self.op(self.get(n),"&&&",lit(255)),"==",lit(0))
+            self.c=Word(boolean(False),0)
+        elif w & 0xffe0fc00 == 0x2a000000:
+            self.reg[d]=self.resize(self.op(self.resize(self.get(n),32),"|||",
+                                            self.resize(self.get(w>>16&31),32)),64)
+        elif w&0x9f000000==0x90000000:
             imm=((w>>5&0x7ffff)<<2)|(w>>29&3)
             addr=self.image.address(symbol)+pc*4
             self.reg[d]=lit((addr&~4095)+4096*signed(imm,21))
@@ -207,7 +229,8 @@ class Fixture(FramePath):
                 raw=self.terms.op(self.terms.op(upper,"<<<",lit(8).term),"|||",lit(int(1 in result)).term)
                 result[0]=Word(raw,int(1 in result))
         else:
-            require(name=="inspect_header","unsupported frame callee")
+            require(name in ("inspect_header", "inspect_header_bounded"), "unsupported frame callee")
+            maximum = scalar(self.get(2)) if name == "inspect_header_bounded" else 67108864
             base,cap=self.descriptor(0);schema,slen=self.descriptor(1)
             slot=self.get(8)
             require(isinstance(slot,Stack) and self.sp.offset<=slot.offset<=-32,"invalid Header result")
@@ -222,7 +245,7 @@ class Fixture(FramePath):
                 minor,flags=hdr[5],hdr[39]
                 size=int.from_bytes(hdr[23:31],"little")
                 active=(hdr[:5]==b"NRT0\0" and ((minor==0 and flags in (0,2)) or (minor,flags)==(1,0))
-                        and hdr[22]==0 and hdr[6:22]==self.bytes(schema,slen) and size<=67108864)
+                        and hdr[22]==0 and hdr[6:22]==self.bytes(schema,slen) and size<=maximum)
                 if active:
                     layout=2 if minor else (1 if flags else 0)
                     self.access(Stack(slot.offset+8),4,lit(layout))
@@ -252,9 +275,12 @@ def reject_mutations(image,ids,sym,seen):
     address,body=image.symbol(sym)
     words=list(struct.unpack(f"<{len(body)//4}I",body))
     pcs=sorted(i for _,i in seen)
-    edits=[(max(i for i in pcs if words[i]==0x52800000),0x52800020),
-           (next(i for i in pcs if words[i]&0xffc00000==0xf9400000),None),
-           (next(i for i in pcs if words[i]&0xfc000000==0x94000000),0x94000000)]
+    edits = [(max(i for i in pcs if words[i] == 0x52800000), 0x52800020)]
+    if words == [0x52800000, 0xd65f03c0]:
+        edits.append((1, 0x14000000))
+    else:
+        edits += [(next(i for i in pcs if words[i]&0xffc00000==0xf9400000),None),
+                  (next(i for i in pcs if words[i]&0xfc000000==0x94000000),0x94000000)]
     for pc,word in edits:
         data=bytearray(body)
         struct.pack_into("<I",data,4*pc,word if word is not None else words[pc]^(1<<10))
@@ -274,10 +300,13 @@ def run(image,core,out):
     entries=image.core_entries(core)
     ids={entries[i][0]:f["name"]["name"] for i,f in enumerate(core["fns"])
          if f["name"]["module"]=="frame" and f["name"]["name"] in
-         ("write_frame","write_header","write_word","inspect_header")}
+         ("write_frame","write_header","write_word","inspect_header","inspect_header_bounded")}
     ids[image.address("_mk_crc64_xz_copy")]="crc"
     wanted={"in_place_and_prepared_frames_agree","checksum_and_alignment","invalid_output_is_atomic",
             "rejects_malformed_frames","streamed_header_and_checksum"}
+    if "inspect_header_bounded" in ids.values():
+        wanted.update(("streamed_header_uses_the_protocol_payload_limit",
+                       "segmented_checksum_has_identical_crc_across_each_join"))
     rows=[]; proofs=[]
     for i,f in enumerate(core["fns"]):
         name=f["name"]["name"]

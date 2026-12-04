@@ -1,7 +1,7 @@
 """Prove the public native literal formatter and parser, including failure atomicity."""
 import argparse
 from dataclasses import dataclass
-import hashlib
+from core_binding import binding_digest
 import json
 from pathlib import Path
 import struct
@@ -32,7 +32,7 @@ class Sample:
 class Literal(Reader):
     def __init__(self,image,ids,imports,terms,name,s):
         self.image,self.ids,self.imports,self.terms,self.name=image,ids,imports,terms,name
-        self.nested_symbols=("_mk_reuse_fn80",) if name=="format" else ()
+        self.nested_symbols=(ids["cache"],) if name=="format" else ()
         self.stack,self.result_bytes={},{}
         self.sp=Stack(0)
         self.guards,self.goals,self.returns,self.events=[],[],[],[]
@@ -142,14 +142,27 @@ class Literal(Reader):
                 src,size=(self.tag,self.t) if first else (self.body,self.b)
                 return distance_branch(self,symbol,pc,code,src,self.op(self.out,"+",off),size,
                                        self.cap,off,size,True)
-        if self.name!="parse" or code[pc]!=0x3840156c:
+        if self.name=="format" and code[pc]==0x9ad7092a:
+            # The native code speculatively computes the wrapped final index:
+            # UDIV; MSUB; CMP; CSEL. The prefix-fit guard implies index < cap.
+            require(code[pc:pc+4]==[0x9ad7092a,0x9b17a54a,0xeb17013f,0x9a8a3129],
+                    "wrong final digit index selection")
+            index,capacity=self.reg[9],self.reg[23]
+            self.goals.append(self.op(index,"<",capacity).term)
+            self.reg[10]=index
+            self.c=self.z=Word(boolean(False),0)
+            self.seen.update((symbol,j) for j in range(pc,pc+4))
+            return pc+4
+        if self.name!="parse" or code[pc] not in (0x3840156c,0x3840154c):
             return None
+        pointer=code[pc]>>5&31
+        count=10 if pointer==11 else 11
         # Compare candidate/tag bytes in order; increment both pointers,
         # quit on first mismatch or when the remaining u64 count reaches zero.
         require(code[pc+1:pc+3]==[0x3840152d,0x6b0d019f] and code[pc+3]&0xff00001f==0x54000001 and
-                code[pc+4]==0xf100054a and code[pc+5]&0xff00001f==0x54000001 and
+                code[pc+4]==(0xf1000400|count<<5|count) and code[pc+5]&0xff00001f==0x54000001 and
                 pc+5+signed(code[pc+5]>>5&0x7ffff,19)==pc,"wrong tag equality loop")
-        self.eq(self.reg[10],self.t);self.eq(self.reg[11],self.out);self.eq(self.reg[9],self.tag)
+        self.eq(self.reg[count],self.t);self.eq(self.reg[pointer],self.out);self.eq(self.reg[9],self.tag)
         self.goals.extend((self.op(self.t,"!=",lit(0)).term,self.op(self.t,"<=",self.cap).term))
         self.seen.update((symbol,i) for i in range(pc,pc+6))
         for r in (9,10,11,12,13): self.reg.pop(r,None)
@@ -199,18 +212,22 @@ class Literal(Reader):
         return conj(self.guards),conj(self.goals),conj(c.term for c in self.domain)
 
 
+def formatter_cache(core):
+    index, = [i for i, fn in enumerate(core["fns"]) if fn["name"] == {"module":"literal","name":"format"}]
+    return f"_mk_reuse_fn{index}"
+
+
 def bind(image,core):
     fs=[(i,f) for i,f in enumerate(core["fns"])]
     relevant=[f for _,f in fs if f["name"]["module"]=="literal" and f["name"]["name"] in ("parse","format","digit")]
     types=[t for t in core["types"] if any(t.get(k,{}).get("name",{}).get("name") in ("Span","Option")
                                             for k in ("Enum","Struct"))]
-    raw=json.dumps([relevant,types],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="29cc572a9488b3de8a038805f2f51b66a9104e5b72d457504387e8f47258abfe",
+    require(binding_digest(core, [relevant, types]) == "0ce90e3cb345ab530e4b91d85c9b485874c54bf0bb0949b393a5caf3c79f2625",
             "Core literal codec or ABI changed")
     entries=image.core_entries(core)
     ids={(f["name"]["module"],f["name"]["name"]):i for i,f in fs}
     fun={n:f"_mk_fn{ids['literal',n]}" for n in ("parse","format")}
-    return fun,{"utf":entries[ids["simdutf8","valid_utf8"]][0],"crc":entries[ids["literal","prefix_crc"]][0]}
+    return fun,{"cache":formatter_cache(core),"utf":entries[ids["simdutf8","valid_utf8"]][0],"crc":entries[ids["literal","prefix_crc"]][0]}
 
 
 def generate(image,entry,ids,imports,name):
@@ -244,9 +261,16 @@ def mutation_controls(image,entry,ids,imports,name):
                (entry,0x54000781,1),(entry,0x385fc12a,1<<12),
                (entry,0x321c056b,1<<10),(entry,0xa900cea8,1<<10)]
     else:
-        helper="_mk_reuse_fn80"
+        helper=ids["cache"]
         cases=[(entry,0xb81fc3bf,1<<12),(helper,0x52800748,1<<5),(helper,0x52800468,1<<5),
                (helper,0x910006d8,1<<10),(helper,0xd3482d0a,1<<10),(helper,0x91001661,1<<10)]
+    if name=="parse" and 0x3840154c in struct.unpack(f"<{len(image.symbol(entry)[1])//4}I",image.symbol(entry)[1]):
+        cases[1:3]=[(entry,0x3840154c,1<<5),(entry,0x54000741,1)]
+    if name=="format":
+        body=image.symbol(helper)[1]
+        if 0x9ad7092a in struct.unpack(f"<{len(body)//4}I",body):
+            cases[2]=(helper,0x52800469,1<<5)
+            cases.append((helper,0x9a8a3129,1<<12))
     for target,word,flip in cases:
         addr,body=image.symbol(target)
         words=struct.unpack(f"<{len(body)//4}I",body)

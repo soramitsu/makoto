@@ -95,7 +95,9 @@ pub(crate) fn compare_size(
     rust: impl Fn(usize) -> Sample,
     makoto: impl Fn(usize) -> Sample,
 ) {
-    let count = mib * 1024 * 1024 / bytes;
+    // Empty text still produces a complete frame. Use the same operation
+    // count as one-byte text so that the sample has a defined duration.
+    let count = mib * 1024 * 1024 / bytes.max(1);
     let warm = count.min(1024);
     assert_eq!(rust(warm).sum, makoto(warm).sum);
     let mut rust_ns = Vec::with_capacity(samples);
@@ -123,10 +125,17 @@ pub(crate) fn compare_size(
     ] {
         let (wins, saved) = paired_savings(&rust, &makoto);
         let (r, m) = (median(rust), median(makoto));
+        let per_byte = |ns: f64| {
+            if bytes == 0 {
+                String::from("n/a")
+            } else {
+                format!("{:.4}", ns / bytes as f64)
+            }
+        };
         println!(
-            "{bytes:6} {count:10} {clock:>7} {m:13.2} {r:13.2} {:12.4} {:12.4} {:8.2} {wins}/{samples} {saved:+.2} {sum}",
-            m / bytes as f64,
-            r / bytes as f64,
+            "{bytes:6} {count:10} {clock:>7} {m:13.2} {r:13.2} {:>12} {:>12} {:8.2} {wins}/{samples} {saved:+.2} {sum}",
+            per_byte(m),
+            per_byte(r),
             m / r
         );
     }

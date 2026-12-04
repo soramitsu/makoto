@@ -162,6 +162,37 @@ theorem remainder_checked {copy absorb : Bool} {count ps pd : Nat} {ws : List Na
 private def branch (pc target cond : Nat) :=
   0x54000000 + (((target + 2^19 - pc) % 2^19) <<< 5) + cond
 
+/-- Read the residues from the actual output registers of a decoded
+    4-, 2- or 1-lane block in the order used by the following block. -/
+def decodedResidues (copy absorb : Bool) (count : Nat) (ws : List Nat) (regs src : Nat → Wide) :
+    Option (List Word) := do
+  let s ← ws.foldlM (step copy absorb count) (initial copy absorb count)
+  return (List.range count).map fun i =>
+    let v := (s.vec.vec[(outputs copy count)[i]!]!).denote regs src
+    laneRemainder (lo v) (hi v)
+
+theorem decodedResidues_correct {copy absorb : Bool} {count ps pd : Nat} {ws : List Nat}
+    (accepted : accepts copy absorb count ps pd ws = true)
+    (width : (outputs copy count).length = count) (regs src : Nat → Wide) :
+    decodedResidues copy absorb count ws regs src = some ((List.range count).map fun i =>
+      let old := (original copy absorb count i).denote regs src
+      let chunk := (operand copy absorb count i).denote regs src
+      blocks count (laneRemainder (lo old) (hi old)) ^^^ laneRemainder (lo chunk) (hi chunk)) := by
+  cases hit : ws.foldlM (step copy absorb count) (initial copy absorb count) with
+  | none => simp [accepts,hit] at accepted
+  | some s =>
+    rw [decodedResidues,hit]
+    apply congrArg some
+    apply List.map_congr_left
+    intro i member
+    have bound : i < (outputs copy count).length := by rw [width]; exact List.mem_range.mp member
+    have slot : ((outputs copy count)[i]!,i) ∈ (outputs copy count).zipIdx := by
+      simp [List.mk_mem_zipIdx_iff_getElem?,bound]
+    obtain ⟨state,eval,law⟩ := remainder_checked accepted regs src i _ slot
+    rw [hit] at eval
+    obtain rfl := Option.some.inj eval
+    exact law
+
 private def addi (sub : Bool) (r imm : Nat) :=
   (if sub then 0xd1000000 else 0x91000000) + (imm <<< 10) + (r <<< 5) + r
 

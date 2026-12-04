@@ -5,7 +5,9 @@
 //! The front end never reads the file system: it is given the bytes [`ofuda::scan`] read, so
 //! what is checked is exactly what is hashed into `sources`.
 
+pub(crate) mod graph;
 mod local;
+pub(crate) mod plan;
 
 use crate::codes;
 use makoto_base::{Diagnostic, Diagnostics, FileId, SourceMap, Span};
@@ -33,6 +35,8 @@ pub(crate) struct Dependency {
 pub struct Package {
     /// The package directory.
     pub root: PathBuf,
+    /// Exact acquisition inputs when this package was loaded from a source lock.
+    pub(crate) source_lock: Option<crate::sources::SourceLock>,
     /// The one snapshot every later step reads.
     pub snapshot: Snapshot,
     pub manifest: Manifest,
@@ -59,6 +63,16 @@ pub struct Package {
 pub struct LoadError {
     pub diagnostics: Diagnostics,
     pub map: SourceMap,
+}
+
+impl LoadError {
+    pub(crate) fn source(message: impl Into<String>) -> Self {
+        Self { diagnostics: crate::prove::one(codes::SOURCE, message), map: SourceMap::new() }
+    }
+
+    fn without_map(diagnostics: Diagnostics) -> Self {
+        Self { diagnostics, map: SourceMap::new() }
+    }
 }
 
 impl Package {
@@ -112,6 +126,22 @@ impl Package {
         lock.dependencies = self.dependencies.iter().map(|(name, dep)| (name.clone(), dep.tree)).collect();
     }
 
+    /// Check the running replay kernel, assurance stage and effects against every linked package.
+    pub(crate) fn check_compiler_profile(&self, kernel: makoto_base::Digest) -> Result<(), Diagnostics> {
+        let stage = ofuda::TOOLCHAIN_STAGE;
+        let mut errors = Diagnostics::new();
+        for reason in ofuda::policy::compiler_reasons(&self.policy(), stage, kernel, &self.capabilities()) {
+            errors.push(reason.to_diagnostic());
+        }
+        for (name, dep) in &self.dependencies {
+            for mut reason in ofuda::policy::compiler_reasons(&dep.policy, stage, kernel, &dep.capabilities) {
+                reason.message = format!("dependency `{name}`: {}", reason.message);
+                errors.push(reason.to_diagnostic());
+            }
+        }
+        if errors.has_errors() { Err(errors) } else { Ok(()) }
+    }
+
     /// The package policy (ch. 05 §5): the manifest's shorthand composed with `Kotowari.toml`.
     pub fn policy(&self) -> Policy {
         Policy::package(&self.manifest, self.kotowari.as_ref())
@@ -137,17 +167,23 @@ fn error(code: &str, msg: impl Into<String>) -> Diagnostic {
 /// Load the package at `root`: snapshot, manifest (with the toolchain check), policy file,
 /// front end, inventory and interface digests. Every error found is reported.
 pub fn load(root: &Path) -> Result<Package, LoadError> {
-    local::load(root)
+    local::load(root, |_| {})
 }
 
-fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<Package, LoadError> {
-    let fail = |diagnostics: Diagnostics, map: SourceMap| Err(LoadError { diagnostics, map });
-    let files: Vec<(&str, &[u8])> = snapshot.paths().filter_map(|p| snapshot.get(p).map(|b| (p, b))).collect();
-    let mut map = makoto_front::source_map(&files);
-    let mut diags = Diagnostics::new();
+/// Load explicitly supplied pins and objects, even when no editable checkout exists.
+pub(crate) fn load_from_sources(lock: &crate::sources::SourceLock, store: &Path, control: &Path) -> Result<Package, LoadError> {
+    local::compile_graph(control, lock.checked_graph(store, None)?)
+}
 
+/// Give the build recorder the inputs of the same immutable graph the compiler is about
+/// to consume, including when the front end subsequently rejects that source.
+pub(crate) fn load_observed(root: &Path, observe: impl FnOnce(&str, &plan::PlanInputs)) -> Result<Package, LoadError> {
+    local::load(root, |graph| observe(&graph.root, &plan::PlanInputs::from_graph(graph)))
+}
+
+fn read_metadata(snapshot: &Snapshot, map: &mut SourceMap, diags: &mut Diagnostics) -> (Option<Manifest>, Option<Policy>) {
     // The manifest.
-    let manifest = match decode(&snapshot, "Kamotsu.toml", &mut map, &mut diags) {
+    let manifest = match decode(snapshot, "Kamotsu.toml", map, diags) {
         Some((text, file)) => match ofuda::parse_manifest(&text, file) {
             Ok(m) => {
                 if let Err(d) = m.check_toolchain(crate::identity::MAKOTO_VERSION) {
@@ -163,7 +199,7 @@ fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<
         None => None,
     };
     // The package's policy file.
-    let kotowari = match decode(&snapshot, "Kotowari.toml", &mut map, &mut diags) {
+    let kotowari = match decode(snapshot, "Kotowari.toml", map, diags) {
         Some((text, file)) => match ofuda::parse_policy(&text, file, PolicyRole::Package) {
             Ok(p) => Some(p),
             Err(d) => {
@@ -173,6 +209,16 @@ fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<
         },
         None => None,
     };
+    (manifest, kotowari)
+}
+
+fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<Package, LoadError> {
+    let fail = |diagnostics: Diagnostics, map: SourceMap| Err(LoadError { diagnostics, map });
+    let files: Vec<(&str, &[u8])> = snapshot.paths().filter_map(|p| snapshot.get(p).map(|b| (p, b))).collect();
+    let mut map = makoto_front::source_map(&files);
+    let mut diags = Diagnostics::new();
+
+    let (manifest, kotowari) = read_metadata(&snapshot, &mut map, &mut diags);
     for path in snapshot.paths().filter(|p| p.starts_with("proofs/")) {
         let _ = decode(&snapshot, path, &mut map, &mut diags);
     }
@@ -224,7 +270,7 @@ fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<
     if diags.has_errors() {
         return fail(diags, map);
     }
-    Ok(Package { root: root.to_path_buf(), snapshot, manifest, kotowari, map, front, modules, inventory, interfaces, borrowed_scripts: BTreeSet::new(), dependencies: BTreeMap::new() })
+    Ok(Package { root: root.to_path_buf(), source_lock: None, snapshot, manifest, kotowari, map, front, modules, inventory, interfaces, borrowed_scripts: BTreeSet::new(), dependencies: BTreeMap::new() })
 }
 
 /// Register a non-`.mkt` text file of the snapshot in the map; report non-UTF-8 text.

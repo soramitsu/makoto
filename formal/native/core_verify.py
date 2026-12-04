@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove defined-input equivalence of selected checked Core functions and linked ARM64 entries."""
+"""Prove defined-input equivalence of selected Core functions and linked ARM64 entries."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +15,7 @@ from core_expr import Terms, Unsupported
 from core_memory import OptionalReturn, RecordObservable, Slice, StructReturn
 from core_source import Core, contract_domain, inputs, width
 from core_stack import Calls
+from flow import signed, words
 from macho import Image
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,6 +66,8 @@ SELECTED = {
 }
 
 
+RELEASE_ENCODER = {"encoder::advance", "encoder::write_bool", "encoder::write_signed"}
+
 # These formulas close by ordinary Lean simplification and congruence/arithmetic.
 # Requiring this proof mode prevents an unnoticed downgrade to native evaluation.
 KERNEL = {
@@ -92,13 +95,33 @@ CALLERS = {
 }
 
 
-def equivalence(core, fid, data, address, image):
+def linked_callees(core, name, data, address, image):
+    """Abstract certified calls only when the linked routine actually calls the entry."""
+    candidates = CALLERS.get(name, ())
+    if not candidates:
+        return ()
+    targets = {
+        address + 4 * (i + signed(word & 0x3FFFFFF, 26))
+        for i, word in enumerate(words(data))
+        if word & 0xFC000000 == 0x94000000
+    }
+    linked = set()
+    for i, fn in enumerate(core["fns"]):
+        callee = fn["name"]
+        if callee["module"] == "payload" and callee["name"] in candidates:
+            if image.symbol(f"_mk_fn{i}")[0] in targets:
+                linked.add(callee["name"])
+    return tuple(n for n in candidates if n in linked)
+
+
+def equivalence(core, fid, data, address, image, record_return=None, *, record_slice_store=None):
     """Construct the typed Core-to-machine equivalence using both symbolic interpreters."""
     fn = core["fns"][fid]
     t = Terms()
     values, regs, dom = inputs(core, fn, t)
     name = fn["name"]["module"] + "::" + fn["name"]["name"]
-    calls = Calls(core, image, t, CALLERS[name]) if name in CALLERS else None
+    callees = linked_callees(core, name, data, address, image)
+    calls = Calls(core, image, t, callees) if callees else None
     source = Core(core, t, calls)
     struct = isinstance(fn["ret"], dict) and "Struct" in fn["ret"]
     observe_unit = isinstance(regs.get(-1), Slice) and regs[-1].mutable and (fn["ret"] == "Unit" or struct)
@@ -129,7 +152,7 @@ def equivalence(core, fid, data, address, image):
     source_ok, source_val = t.outcomes(paths, sw)
     unit = fn["ret"] == "Unit"
     nw = 1 if unit and not (observe_unit or record) else max(8, sw)
-    normal, rejected = machine(data, regs, t, initial, nw, unit, address, image, opt, calls, observe_unit)
+    normal, rejected = machine(data, regs, t, initial, nw, unit, address, image, opt, calls, observe_unit, record_return, record_slice_store)
     if calls is not None and (
         calls.source_used != calls.names.keys() or calls.target_used != calls.names.keys()
     ):
@@ -162,9 +185,13 @@ def check_one(core, image, fid, addr, body, dest, cadical, archive=None):
     file = dest / (module + ".lean")
     audit = Path(__file__).with_name("core_axioms.lean.inc").read_text()
     allow_native = "false" if fqn in KERNEL else "true"
+    # Optimized tags and signed encoders expand their nested loops into a single theorem.
+    callees = linked_callees(core, fqn, body, addr, image)
+    inlined_tag = not callees and fqn in {"payload::read_tag", "encoder::write_tag"}
+    heartbeats = 2000000 if inlined_tag or fqn == "encoder::write_signed" else 400000
     file.write_text(
         "import Std.Tactic.BVDecide\nimport Lean\n"
-        "set_option maxRecDepth 65536\nset_option maxHeartbeats 400000\n"
+        f"set_option maxRecDepth 65536\nset_option maxHeartbeats {heartbeats}\n"
         "set_option linter.unusedVariables false\n"
         + theorem
         + audit
@@ -215,8 +242,8 @@ def check_one(core, image, fid, addr, body, dest, cadical, archive=None):
     result["obligation_sha256"] = hashlib.sha256(file.read_bytes()).hexdigest()
     if fqn in CONTRACT_SCOPED:
         result["domain"] = "all ABI-valid inputs satisfying the Core preconditions"
-    if fqn in CALLERS:
-        result["requires_entries"] = ["payload::" + n for n in CALLERS[fqn]]
+    if callees:
+        result["requires_entries"] = ["payload::" + n for n in callees]
     if fqn not in KERNEL:
         from core_lrat import replay
 
@@ -233,7 +260,7 @@ def main():
     p.add_argument("--object", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--replay", type=Path, help="recheck a previous report's LRAT evidence without SAT search")
-    p.add_argument("--only", action="append", choices=sorted(SELECTED))
+    p.add_argument("--only", action="append", choices=sorted(SELECTED | RELEASE_ENCODER))
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     out = args.output.resolve()
@@ -242,7 +269,12 @@ def main():
     img = Image(args.object)
     entries = img.core_entries(core)
     wanted = set(args.only or SELECTED)
-    dependencies = {callee for name in wanted for callee in CALLERS.get(name, ())}
+    dependencies = set()
+    for fid, (addr, body) in entries.items():
+        fn = core["fns"][fid]["name"]
+        name = fn["module"] + "::" + fn["name"]
+        if name in wanted:
+            dependencies.update(linked_callees(core, name, body, addr, img))
     if "write_wide" in dependencies:
         wanted.add("payload::write_wide")
     if "read_word" in dependencies or "get_prefix" in dependencies:

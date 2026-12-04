@@ -22,6 +22,8 @@ pub const IO: &str = "K0002";
 pub const SOURCE: &str = "K0003";
 /// `kamotsu new`: the destination exists, or the name is not a package name.
 pub const NEW: &str = "K0004";
+/// `kamotsu why`: the requested package does not occur in the resolved graph.
+pub const UNKNOWN_PACKAGE: &str = "K0005";
 
 // ---- K01xx: toolchain identity and infrastructure --------------------------------------
 
@@ -57,6 +59,10 @@ pub const STALE_SCRIPT: &str = "K0204";
 pub const SANDBOX_UNAVAILABLE: &str = "K0205";
 /// `kamotsu prove --item` names no item of the package.
 pub const UNKNOWN_ITEM: &str = "K0206";
+/// Native linear goal, certificate, or profile admission failed.
+pub const NATIVE_PROOF: &str = "K0207";
+/// The compiler could not establish a package's required proofs.
+pub const COMPILATION_REFUSED: &str = "K0208";
 
 // ---- K03xx: release build --------------------------------------------------------------
 

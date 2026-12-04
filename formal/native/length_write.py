@@ -6,7 +6,7 @@ partition includes every u64 and every valid or invalid destination cursor.
 """
 import argparse
 from dataclasses import dataclass
-import hashlib
+from core_binding import binding_digest
 import json
 import os
 from pathlib import Path
@@ -44,9 +44,9 @@ def arith(a, op, b):
 
 
 class Trace:
-    def __init__(self, k, region, compact):
+    def __init__(self, k, region, compact, fixed_width=8):
         self.k = k
-        self.width = k if compact else 8
+        self.width = k if compact else fixed_width
         self.compact = compact
         self.region = region
         self.lo = 0 if k == 1 or not compact else 128**(k-1)
@@ -91,7 +91,7 @@ class Trace:
             if not continuation:
                 self.expect(src, "<", lit(128))
         else:
-            require(i == 0 and size == 8 and src.shift == 0 and not continuation, "wrong fixed u64")
+            require(i == 0 and size == self.width and src.shift == 0 and not continuation, "wrong fixed word")
         self.stores.extend(range(i, i+size))
 
     def lemma(self, prefix):
@@ -103,7 +103,7 @@ class Trace:
         result = " ∧\n      ".join(self.guards) or "True"
         return (f"theorem {prefix} (v pos lim : Int) (_hv : {self.lo} ≤ v ∧ v < {self.hi}) "
                 f"(_hp : 0 ≤ pos ∧ pos < {W}) (_hl : 0 ≤ lim ∧ lim < {W}) "
-                f"(space : {reg}) :\n    {result} := by\n  repeat' constructor\n  all_goals omega\n")
+                f"(_space : {reg}) :\n    {result} := by\n  repeat' constructor\n  all_goals omega\n")
 
 
 def prefix_trace(r, t):
@@ -207,6 +207,12 @@ def trace_routine(r, label, lemmas):
                 prefix_trace(r,t)
                 name = f"{label}_{'var' if compact else 'fixed'}_{k}_{region}"
                 lemmas.append(t.lemma(name))
+    lemmas.extend(width_partition_lemmas())
+    return len(r.seen)
+
+
+def width_partition_lemmas():
+    lemmas = []
     classes = []
     for k in range(1,11):
         lo = 0 if k == 1 else 128**(k-1)
@@ -226,7 +232,7 @@ def trace_routine(r, label, lemmas):
                       "\n  rw [" + ", ".join(rewrites) + "]\n")
     lemmas.append(f"theorem widths_total (v : Int) (h : 0 ≤ v ∧ v < {W}) : " +
                   " ∨ ".join(classes) + " := by omega\n")
-    return len(r.seen)
+    return lemmas
 
 
 def wrapper(r, prefix, dense):
@@ -285,8 +291,7 @@ def core_binding(core):
     fns = [f for f in core["fns"] if (f["name"]["module"],f["name"]["name"]) in names]
     types = [t for t in core["types"] if any(t.get(k,{}).get("name",{}).get("name") in
                                              ("Text","Layout","Option") for k in ("Struct","Enum"))]
-    raw = json.dumps([fns,types],sort_keys=True,separators=(",",":")).encode()
-    require(hashlib.sha256(raw).hexdigest()=="e2069363917567b40b03dbbaf4f2adfc788ebed66e132be0a807b1491a531e31",
+    require(binding_digest(core, [fns, types]) == "56b5743953d034bedf8e15fe92e3774786c69b9c12a087cb672fe9569a6de13f",
             "Core prefix writers or aggregate types changed")
     return {(f["name"]["module"],f["name"]["name"]):i for i,f in enumerate(core["fns"])}
 

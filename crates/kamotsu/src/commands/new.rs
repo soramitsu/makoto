@@ -7,8 +7,8 @@ use makoto_base::{Diagnostic, SourceMap, Span};
 
 pub fn manifest(name: &str) -> String {
     format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\nmakoto = \"{}\"\n\n[verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\nfunctional_correctness = \"required\"\nconcurrency_safety = \"required\"\nverified_dependencies = true\nverified_codegen = false\nallow_unproven_assumptions = false\n\n[capabilities]\nio = true\n",
-        crate::identity::MAKOTO_VERSION
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\nmakoto = \"{}\"\nproof_profile = \"{}\"\n\n[verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\nfunctional_correctness = \"required\"\nconcurrency_safety = \"required\"\nverified_dependencies = true\nverified_codegen = false\nallow_unproven_assumptions = false\n\n[capabilities]\nio = true\n",
+        crate::identity::MAKOTO_VERSION, crate::native_proof::PROFILE
     )
 }
 

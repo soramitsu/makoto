@@ -62,11 +62,10 @@ initializer is evaluated and checked by the front end at compile time (ch. 02 §
   the host ran out — including a producer stopped by the host watchdog of §5, which is never
   reported as `no_evidence`: it says nothing about the goal).
 
-A release requires every obligation of the package to be `proved` and the ledger to be empty.
-There is no setting that waives a class. An accepted proof of one goal establishes nothing
-for the package while a goal it relies on — a callee's postcondition, a lemma — is open.
-(Fail-stop runtime enforcement of unproved safety obligations exists only in checked,
-non-release builds; ch. 05 §7. Admitting it under release policy is [future].)
+Compiler and verifier acceptance require every obligation of the linked program to be
+`proved` and the ledger to be empty. A callee postcondition or lemma can support the
+package guarantee only once its own obligations have been discharged. Runtime guards
+in the checked back end remain a defense against faults in trusted components.
 
 ### 1.3 Emission order
 
@@ -264,6 +263,16 @@ destination against `true`.
 
 ### 2.4 Calls: the in-out rule
 
+The compiler-owned `os_wipe` transition preserves the length of its exclusive byte
+slice, sets each in-range byte of its final value to zero and returns integer zero.
+Its frame condition is the ordinary single-mutable-parameter rule.
+
+A call-scoped scratch argument of capacity `n` is a fresh, exclusive byte slice whose entry
+snapshot is `List.replicate n 0`. Introduce its final referent with the usual well-formedness,
+length and callee postcondition facts. It has no caller-owned destination, so only ordinary
+mutable actuals are written back to the caller frame.
+
+
 For the `Call { dst, callee f, args, ghost_args }` at site *s*, in this order:
 
 1. **Bind the callee's entry snapshot.** Each executable value actual was captured in an
@@ -312,6 +321,11 @@ written roots in formal-position order, then the destination's.
 
 Everything not reachable through a `Mut` argument keeps its version: that is the frame rule,
 and it holds because Core calls can write nothing else (ch. 03 §4.1).
+
+`ReadByte` has no `requires` or `ensures`. Its fresh `cr<s>` is constrained only by
+the well-formedness of `Option<u8>`. The caller must establish its obligations for
+both clean EOF and every byte. Separate calls may yield different responses. All
+concrete Core input streams satisfy this abstraction.
 
 The summary used in step 5 is the callee's whole total-correctness statement: under its
 entry obligations it terminates without fault, its outputs are well-formed with preserved
@@ -563,7 +577,7 @@ each axiom, and the `assume`s of each lemma body in site order — then the func
 `assume`s in site order; `depends_on` follows that order. The recorded statement is a
 source-level rendering of the proposition.
 
-A release requires the ledger to be empty, independent of reachability and of use.
+The compiler and verifier require an empty ledger, independent of reachability and use.
 
 ## 3. The logic and its encoding
 
@@ -718,7 +732,7 @@ are computed from Ukehi's own generated text — never from a rendering by the k
 toolchain — so two verifiers agree on them exactly, and two obligations with identical
 propositions at different sites have equal goal digests and distinct ids.
 
-The verifier's **base** is the pinned private import closure of the goals module: the
+For `saniwa/0.1` the verifier's **base** is the pinned private import closure of the goals module: the
 pinned kernel library, the prelude, the pinned termination-support module, the definitions
 and the goals. The portfolio and the rest of the proof library are not part of it. The
 **base digest** is over the kernel build — the tool-domain digest of the installed kernel
@@ -727,6 +741,12 @@ digest, the definitions digest and the complete ordered list of `[id, goal diges
 (A1 §9); it identifies the base exactly, and no goal digest depends on it.
 
 ## 4. Saniwa: the checking protocol
+
+This section specifies the `saniwa/0.1` Lean proof-term profile. New packages
+select `makoto-linear/3`, which checks arithmetic witnesses against the same
+regenerated Ukehi obligations. Its verifier interprets the pinned prelude
+operations under the rules in appendix A3 and checks recursive declarations
+against the guarded sum and integer countdown schemas before admitting the base. [Native replay and admission](A3-native-linear.md)
 
 Saniwa answers one question: *is this evidence a proof of this goal, using only admitted
 axioms?* It treats evidence as hostile input, and **never executes producer code**: no
@@ -784,14 +804,14 @@ A conforming Saniwa MUST, in this order:
 6. **Report.** `accepted` with the exact axiom set used; `rejected` with a reason, for
    structural invalidity or a failed check; or `inconclusive` if a deterministic resource
    bound or the host ran out during checking. `inconclusive` is never evidence either way
-   and never permits release.
+   and cannot satisfy a compile-time proof obligation.
 
 A consequence for bit-vector reasoning: decision procedures that certify their answer by
 compiled evaluation introduce a native axiom and are therefore not admissible as evidence.
 They remain useful for *discovery*; the evidence must be a kernel-reducible term, in practice
 built from the proof library's bit-vector lemmas.
 
-In the bootstrap, Saniwa is a small replay program over the pinned Lean 4 kernel's API,
+For `saniwa/0.1`, Saniwa is a small replay program over the pinned Lean 4 kernel's API,
 built once as part of the toolchain and invoked directly; it is never built or configured by
 a package. The long-term kernel is an independent, minimal, verified implementation; since
 the evidence format contains only kernel-level terms, replacing the kernel changes nothing
@@ -799,7 +819,8 @@ upstream.
 
 ## 5. Producing evidence
 
-Evidence is produced outside Saniwa, by untrusted means, in the Shimenawa process sandbox:
+For the Lean profile an untrusted producer generates evidence outside Saniwa,
+in the Shimenawa process sandbox. Its pipeline is
 
 ```
 goal ──▶ proof script (stored, or the baseline portfolio) ──▶ elaboration ──▶ proof term
@@ -925,18 +946,19 @@ route is the first-order certificate kernel shared with Kotodama (ch. 07 §4.2).
 
 1. **Verdicts do not depend on time.** Limits are expressed in deterministic units (input
    bytes, table entries, binder depth, kernel/elaborator step counters). A host timeout or
-   out-of-memory condition yields `inconclusive`, which denies release and proves nothing.
-2. **Search is not part of verification.** `kamotsu verify` regenerates and elaborates the
-   trusted definitions and goals with the pinned procedure, replays evidence, and does
-   nothing else in the logic: it never elaborates a proof script. `kamotsu build --release`
-   may *produce* evidence, but only by elaborating committed scripts and the baseline
-   portfolio, offline. Non-deterministic or networked search — Omoikane, Naobi, a
+   out-of-memory condition yields `inconclusive`. That verdict leaves the goal open.
+2. **Search is not part of verification.** `kamotsu verify` regenerates definitions
+   and goals and replays the selected profile's evidence using the pinned procedure.
+   The compiler may produce evidence offline. The Lean profile runs its baseline
+   portfolio or committed proof scripts. The linear profile searches for weights and
+   rechecks them against the regenerated branches (appendix A3). Non-deterministic or networked search — Omoikane, Naobi, a
    `prove --search` mode — is [future]; its output would be committed as scripts or source
    edits.
 3. **Pinned toolchain.** A package pins an exact toolchain: compiler, prelude digest, proof
    library and portfolio version, kernel build. A different toolchain is a different build.
-4. **Caches are advisory.** A cache may skip production. In a release build and in
-   `kamotsu verify`, Saniwa replays every goal; a cached verdict is never an input to policy.
+4. **Caches are advisory.** A cache may skip production. The compiler and independent
+   verifier require evidence to replay for every goal. A cached verdict cannot satisfy an
+   obligation.
 5. **What is reproducible.** The same sources and toolchain give identical Core, an
    identical goal list and identical executable bytes. They give identical Ofuda bytes when
    the selected evidence bytes are identical.

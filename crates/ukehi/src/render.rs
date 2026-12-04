@@ -190,7 +190,7 @@ pub(crate) fn wf(p: &Program, t: &Ty, e: &Term, depth: u32, span: Span) -> R<Ter
 }
 
 /// `∀ b : C, g₁ → … → body`, erased to `True` when the body is `True`.
-fn quant_guarded(b: Bv, c: Carrier, guards: Vec<Term>, body: Term) -> Term {
+pub(crate) fn quant_guarded(b: Bv, c: Carrier, guards: Vec<Term>, body: Term) -> Term {
     if body.is_true() {
         return Term::True;
     }

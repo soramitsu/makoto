@@ -8,6 +8,7 @@
 //!
 //! [toolchain]
 //! makoto = "0.1.0"            # exact
+//! proof_profile = "makoto-linear/3" # optional default for an unlocked package
 //!
 //! [dependencies]              # optional local source-library dependencies
 //!
@@ -61,10 +62,14 @@ pub struct Manifest {
     pub toolchain: String,
     /// Span of the `[toolchain] makoto` value, for [`Manifest::check_toolchain`].
     pub toolchain_span: Span,
+    /// Producer profile requested by the package when neither CLI nor lock selects one.
+    pub proof_profile: Option<String>,
     /// Flat modules owned by a source library. Absent for a binary package.
     pub library: Option<BTreeSet<String>>,
     /// Local package name to source directory, relative to the declaring manifest.
     pub dependencies: BTreeMap<String, String>,
+    /// Location of each local dependency's declaration in this manifest.
+    pub dependency_spans: BTreeMap<String, Span>,
     pub verification: Verification,
     /// `[capabilities]`: the granted set (entries set to `true`).
     pub capabilities: BTreeSet<Capability>,
@@ -173,11 +178,12 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
     // [toolchain]
     let mut toolchain = None;
     let mut toolchain_span = Span::new(file, 0, 0);
+    let mut proof_profile = None;
     match find(&root, "toolchain") {
         None => cx.missing(&top, "table `[toolchain]` in Kamotsu.toml"),
         Some(te) => {
             if let toml_doc::Value::Table(t) = &te.item.value {
-                cx.check_keys(t, &["makoto"], codes::UNKNOWN_KEY, "[toolchain]");
+                cx.check_keys(t, &["makoto", "proof_profile"], codes::UNKNOWN_KEY, "[toolchain]");
                 let at = te.key_span.clone();
                 if let Some(e) = find(t, "makoto") {
                     toolchain_span = cx.span(&e.value_range());
@@ -187,11 +193,23 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
                         .then_some(())
                         .ok_or_else(|| "a toolchain version is `MAJOR.MINOR.PATCH`".to_string())
                 });
+                if let Some(e) = find(t, "proof_profile") {
+                    if let Some(name) = cx.string(e, "toolchain.proof_profile") {
+                        match name {
+                            "makoto-linear/1" | "makoto-linear/2" | "makoto-linear/3" | "saniwa/0.1" => {
+                                proof_profile = Some(name.to_owned())
+                            }
+                            _ => cx.value_error(codes::INVALID_VALUE, e,
+                                format!("unknown proof profile `{name}` (expected `makoto-linear/3`, `makoto-linear/2`, `makoto-linear/1` or `saniwa/0.1`)")),
+                        }
+                    }
+                }
             }
         }
     }
 
     let mut dependencies = BTreeMap::new();
+    let mut dependency_spans = BTreeMap::new();
     if let Some(de) = find(&root, "dependencies") {
         if let toml_doc::Value::Table(t) = &de.item.value {
             for e in t {
@@ -212,6 +230,8 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
                         cx.value_error(codes::INVALID_VALUE, path, "expected a relative local directory");
                     } else {
                         dependencies.insert(e.key.clone(), dir.to_string());
+                        let declaration = e.key_span.clone().or_else(|| path.value_range());
+                        dependency_spans.insert(e.key.clone(), cx.span(&declaration));
                     }
                 }
             }
@@ -286,10 +306,12 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
             edition,
             toolchain,
             toolchain_span,
+            proof_profile,
             verification,
             capabilities,
             library,
             dependencies,
+            dependency_spans,
         }),
         // Every `None` above has pushed an error, so this arm is not reached; it fails closed.
         _ => Err(into_diagnostics(vec![Diagnostic::error(
@@ -404,6 +426,7 @@ io = true
         assert_eq!(m.version, "0.1.0");
         assert_eq!(m.edition, "2027");
         assert_eq!(m.toolchain, "0.1.0");
+        assert!(m.proof_profile.is_none());
         assert_eq!(&GOOD[m.toolchain_span.lo as usize..m.toolchain_span.hi as usize], "\"0.1.0\"");
         let v = &m.verification;
         assert!(v.memory_safety && v.arithmetic_safety && v.functional_correctness && v.concurrency_safety);
@@ -413,6 +436,17 @@ io = true
         assert_eq!(m.capabilities, BTreeSet::from([Capability::Io]));
         assert!(m.check_toolchain("0.1.0").is_ok());
         assert_eq!(m.check_toolchain("0.2.0").unwrap_err().code, codes::TOOLCHAIN_MISMATCH);
+    }
+
+    #[test]
+    fn proof_profile_accepts_only_recognized_producer_preferences() {
+        let with_value = |value: &str| GOOD.replace("[toolchain]", &format!("[toolchain]\nproof_profile = {value}"));
+        for valid in ["makoto-linear/1", "makoto-linear/2", "makoto-linear/3", "saniwa/0.1"] {
+            let manifest = parse_manifest(&with_value(&format!("\"{valid}\"")), FileId(0)).unwrap();
+            assert_eq!(manifest.proof_profile.as_deref(), Some(valid));
+        }
+        assert_eq!(codes_of(&with_value("\"makoto-linear/9999\"")), [codes::INVALID_VALUE]);
+        assert_eq!(codes_of(&with_value("true")), [codes::WRONG_TYPE]);
     }
 
     #[test]
