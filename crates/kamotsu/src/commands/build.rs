@@ -6,7 +6,6 @@
 use super::{exit_for, write_atomic, Ctx, FAILURE, SUCCESS};
 use crate::codes;
 use makoto_base::{Diagnostic, Span};
-use makoto_cgen::Mode;
 
 pub fn run(ctx: &Ctx) -> i32 {
     let r = ctx.reporter;
@@ -23,7 +22,7 @@ pub fn run(ctx: &Ctx) -> i32 {
         }
     };
     let work = ctx.target().join("kamotsu/checked");
-    let built = match crate::native::build(pkg.program(), Mode::Checked, &recipe, &work) {
+    let built = match crate::native::build_checked(pkg.program(), &[], &recipe, &work) {
         Ok(b) => b,
         Err(d) => {
             ctx.diags(&d, &pkg.map);
@@ -42,7 +41,7 @@ pub fn run(ctx: &Ctx) -> i32 {
         r.diagnostic(&Diagnostic::error(codes::IO, Span::DUMMY, format!("cannot write {}: {e}", dest.display())), &pkg.map);
         return FAILURE;
     }
-    r.status("cc", format!("linked {} ({} bytes, {}); not a release", dest.display(), built.size, built.artifact));
+    r.status("cc", format!("linked {} ({} bytes, {}); not a release", dest.display(), built.size, built.digest));
     SUCCESS
 }
 

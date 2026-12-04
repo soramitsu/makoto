@@ -115,8 +115,7 @@ pub fn compare_all(
         runs.push(("example", name, ex.span, run, observed));
     }
     if !ids.is_empty() {
-        let c = makoto_cgen::emit_test_suite(&suite, &ids)?;
-        let built = crate::native::build_c(&c, &recipe, work)?;
+        let built = crate::native::build_checked(&suite, &ids, &recipe, work)?;
         for (index, (kind, name, span, run, observed)) in runs.iter().enumerate() {
             if let Some(why) = judge(&built.path, index, work, run, observed)? {
                 disagreements += 1;

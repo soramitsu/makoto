@@ -164,7 +164,8 @@ pub(crate) fn wf(p: &Program, t: &Ty, e: &Term, depth: u32, span: Span) -> R<Ter
             let b = w();
             let body = wf(p, el, &seq_get(e.clone(), b.var()), depth + 1, span)?;
             let q = quant_guarded(b.clone(), Carrier::Int, vec![le(int(0), b.var()), lt(b.var(), seq_len(e.clone()))], body);
-            conj(vec![le(int(0), seq_len(e.clone())), le(seq_len(e.clone()), int(65535)), q])
+            let limit = if **el == Ty::Int(IntTy::U8) { MAX_SCRATCH_BYTES } else { 65535 };
+            conj(vec![le(int(0), seq_len(e.clone())), le(seq_len(e.clone()), int(limit)), q])
         }
         Ty::Seq(el) => {
             let b = w();

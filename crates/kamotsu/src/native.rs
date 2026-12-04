@@ -73,3 +73,23 @@ pub fn build_c(c: &str, recipe: &Recipe, out_dir: &Path) -> Result<NativeBuild, 
         path: a.path,
     })
 }
+
+fn needs_scratch(block: &makoto_core::Block) -> bool {
+    use makoto_core::{Arg, StmtKind};
+    block.iter().any(|stmt| match &stmt.kind {
+        StmtKind::Call { args, .. } => args.iter().any(|a| matches!(a, Arg::Scratch(_))),
+        StmtKind::If { then_block, else_block, .. } => needs_scratch(then_block) || needs_scratch(else_block),
+        StmtKind::While { head, body, .. } => needs_scratch(head) || needs_scratch(body),
+        StmtKind::Switch { arms, .. } => arms.iter().any(|arm| needs_scratch(&arm.body)),
+        _ => false,
+    })
+}
+
+/// Build a checked artifact; host I/O uses the native host ABI, outside the release recipe.
+pub fn build_checked(program: &Program, cases: &[makoto_core::FnId], recipe: &Recipe, out_dir: &Path) -> Result<makoto_cgen::Artifact, Diagnostics> {
+    if program.fns.iter().any(|f| matches!(f.intrinsic, Some(makoto_core::Intrinsic::Host(_))) || f.body.as_ref().is_some_and(needs_scratch)) {
+        return makoto_cgen::build_checked_host(program, cases, recipe, out_dir);
+    }
+    let c = if cases.is_empty() { emit(program, Mode::Checked)? } else { makoto_cgen::emit_test_suite(program, cases)? };
+    makoto_cgen::build(&c, recipe, out_dir)
+}

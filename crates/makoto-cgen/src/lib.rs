@@ -7,10 +7,13 @@
 //! returning a u8 can also return any of these bytes normally.
 mod byte_scan;
 mod copy_crc;
+mod crc16;
 mod crc_loop;
 mod emit;
+mod executable_identity;
 mod integer;
 mod layout;
+mod host_crypto_build;
 mod parallel_loops;
 mod predicate_reuse;
 mod range_checks;
@@ -18,7 +21,7 @@ pub mod recipe;
 mod utf8_words;
 
 pub use recipe::{
-    build, generated_c_digest, Artifact, Recipe, Target, ToolIdentities, ToolIdentity,
+    build, build_checked_host, generated_c_digest, Artifact, Recipe, Target, ToolIdentities, ToolIdentity,
 };
 
 use makoto_base::{Diagnostic, Diagnostics, Span};

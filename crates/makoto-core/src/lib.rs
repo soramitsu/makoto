@@ -17,6 +17,8 @@
 //! serialization of a Core program; its digest is the Core digest recorded in an Ofuda.
 
 mod exec;
+mod host;
+pub use host::*;
 mod spec;
 mod ty;
 

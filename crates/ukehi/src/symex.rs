@@ -973,6 +973,9 @@ impl<'p> Exec<'p> {
         let span = s.span;
         let f = p.fns.get(fid.index()).ok_or_else(|| shape(span, "call of a missing function"))?;
         let site = s.site.0;
+        if args.iter().any(|a| matches!(a, Arg::Scratch(_))) {
+            return Err(shape(span, "scratch_bytes requires checked native execution"));
+        }
         // 1. The callee's entry snapshot.
         let mut snap: Vec<Option<Term>> = vec![None; f.locals.len()];
         let mut mut_args: Vec<(LocalId, &Place)> = Vec::new();
@@ -1528,7 +1531,7 @@ pub(crate) fn modified_set(b: &[Stmt], out: &mut BTreeSet<LocalId>) {
                         Arg::Mut(pl) => {
                             out.insert(pl.local);
                         }
-                        Arg::Shared(_) => {}
+                        Arg::Shared(_) | Arg::Scratch(_) => {}
                     }
                 }
             }

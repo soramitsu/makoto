@@ -75,23 +75,36 @@ Use `Artifact.path` to read the atomically published executable.
   each frame's checksum over its own payload.
 - A reflected CRC64-XZ reduction with the matching polynomial, initial state
   and final complement can use ARM PMULL or x86 PCLMUL. Long inputs use
-  sixteen lanes on arm64 and eight on x86 with PCLMUL. The portable path
+  sixteen lanes on arm64 and eight on x86 with PCLMUL. Fused arm64 copies
+  load eight 16-byte words before writing a 128-byte group, keeping the
+  source bytes available for the lane folds across different buffer
+  placements. The portable path
   uses lookup tables with four independent scalar CRC states. Recognition
   uses the Core instructions, so callers use ordinary Makoto.
+- The MSB-first CRC-16/IBM-3740 byte and bit loops in a bounded prefix
+  reduce four bytes per lookup group. On arm64 with PMULL and x86 with
+  PCLMUL, prefixes of 64 bytes or more fold 16 bytes per iteration. The
+  compiler matches the normalized executable Core, including the seed,
+  polynomial, branch and loop bounds. An oversized prefix executes the
+  original checked code and reports its original bounds fault.
 - A byte-copy loop immediately followed by a checksum over the same source
   range can copy and checksum in a single pass. The emitter checks both
   ranges, the checksum bounds and disjointness before the first write.
   On failure the original copy and checksum preserve their order, including
   bytes written before a checked fault.
-- Two adjacent calls can also share a copy when the second checksums the
+- A sequence of calls can share a copy when the final call checksums the
   destination. The compiler follows slice loans through helpers, including
   fields borrowed from an immutable input. A pending copy lives on the
-  caller's stack. If the checksum ends with exactly the copied range, the
-  runtime folds the preceding bytes first and continues the CRC while
-  copying. This handles variable-width length prefixes. The compiler emits
-  the ordinary write before another observation of the bytes, on an early
-  return from the pair, or before reporting a checked fault. Copies from
-  temporary storage stay local. Overlapping ranges retain their direction.
+  caller's stack. If the checksum ends at the end of the copied range, the
+  runtime folds the preceding bytes and continues the CRC while copying.
+  A backward move of the prefix and the pending suffix can move just the
+  prefix. This requires a right shift no larger than that prefix and an
+  immutable source disjoint from the move's destination. The runtime then
+  copies the suffix directly to its final position. This handles length
+  backpatches in nested compact fields. Intervening byte accesses check
+  whether they observe the pending range, and checked faults publish the
+  write first. Early returns complete any outstanding copy before leaving
+  the group. Copies from temporary storage stay local.
 - A unit-stride byte scan with a conditional action probes 16 bytes, then
   skips groups of 64 while every byte takes the empty branch. This covers
   high-bit tests and comparisons with a repeated byte. A length guard bounds

@@ -212,6 +212,7 @@ fn block_uses(b: &[Stmt], used: &mut BTreeSet<LocalId>, written: &mut BTreeSet<L
             StmtKind::Call { args, ghost_args, .. } => {
                 for a in args {
                     match a {
+                        Arg::Scratch(_) => {},
                         Arg::Value(o) => operand_uses(o, used),
                         Arg::Shared(p) | Arg::Mut(p) => place_uses(p, used),
                     }

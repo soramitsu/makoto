@@ -433,3 +433,227 @@ int main(void) {
         assert_eq!(output.stdout, [7, 8, 7, 8, 99, hits]);
     }
 }
+
+/// Compile the same executable and specification used by the signed source library.
+fn literal_source() -> String {
+    let spec = include_str!("../../../libraries/norito/src/literal.spec.mkt");
+    let spec = &spec[spec.find("spec fn bits").unwrap()..spec.find("spec fn hex_digit").unwrap()];
+    let implementation = include_str!("../../../libraries/norito/src/literal.mkt")
+        .split_once("pub fn checksum(")
+        .unwrap()
+        .0;
+    format!("{spec}{implementation}").replace("literal::crc(", "main::crc(")
+}
+
+#[test]
+fn ccitt_recognition_binds_the_executable_loop_and_faults() {
+    let original = literal_source();
+    let selected = "return mk_crc16_ccitt(";
+    let renamed = original
+        .replace("prefix_crc", "digest_bytes")
+        .replace("prefix:", "bytes:")
+        .replace("prefix.", "bytes.")
+        .replace("prefix[", "bytes[");
+    for mode in [Mode::Checked, Mode::Release] {
+        assert!(emit(&original, "fn main() {}", mode).contains(selected));
+        assert!(emit(&renamed, "fn main() {}", mode).contains(selected));
+    }
+    for (before, after) in [
+        ("let mut crc: u16 = 0xffff", "let mut crc: u16 = 0"),
+        ("crc ^= 0x1021", "crc ^= 0x1020"),
+        ("while bit < 8", "while bit < 7"),
+        ("crc = crc <<% 1", "crc = crc >> 1"),
+        ("if high {", "if !high {"),
+        ("i += 1;", "let extra = 1usize / (end - i - 1); i += 1;"),
+    ] {
+        assert!(original.contains(before));
+        assert!(
+            !emit(
+                &original.replacen(before, after, 1),
+                "fn main() {}",
+                Mode::Checked
+            )
+            .contains(selected),
+            "unexpected specialization after changing {before}"
+        );
+    }
+    for (len, status) in [(0, 0), (9, 0), (10, 101)] {
+        let main = format!(
+            r#"fn main() -> u8 {{
+            let buf = b"123456789";
+            let value = prefix_crc(&buf, {len});
+            if value == 0x29b1 || value == 0xffff {{ 0 }} else {{ 1 }}
+        }}"#
+        );
+        let fast = emit(&original, &main, Mode::Checked);
+        let checked = run_checked(&fast);
+        let scalar = run_checked(&format!("#define MK_CCITT_TEST_SOURCE 1\n{fast}"));
+        assert_eq!(checked.status.code(), Some(status));
+        assert_eq!(checked.status.code(), scalar.status.code());
+        assert_eq!(checked.stderr, scalar.stderr);
+        if status == 101 {
+            assert!(String::from_utf8_lossy(&checked.stderr).contains(".bounds."));
+        }
+    }
+}
+
+#[test]
+fn shifting_a_staged_suffix_preserves_prefixes_observers_and_faults() {
+    let helpers = format!(
+        "{}\n{}",
+        checksum_source(),
+        r#"
+fn write_body(dst: &mut [u8], src: &[u8]) {
+    let mut i: usize = 0;
+    while i < src.len() invariant i <= src.len() decreases src.len() - i {
+        dst[4 + i] = src[i];
+        i += 1;
+    }
+}
+fn backpatch(dst: &mut [u8], shift: usize, probe: usize) {
+    let mut i: usize = 12;
+    while i > 1 invariant i <= 12 decreases i {
+        i -= 1;
+        dst[shift + i] = dst[i];
+    }
+    dst[probe] = dst[probe] ^ 63;
+}
+fn encode(dst: &mut [u8], src: &[u8], shift: usize, probe: usize) -> u64 {
+    let end = 12 + shift;
+    write_body(&mut dst, &src);
+    backpatch(&mut dst, shift, probe);
+    crc64_xz(&dst, 0, end)
+}"#
+    );
+    let core = program(&helpers, "fn main() {}");
+    let encode = core
+        .fns
+        .iter()
+        .position(|f| f.name.name == "encode")
+        .unwrap();
+    let generated = emit_c(&core, Mode::Checked).unwrap();
+    // Count exercised runtime branches without changing range or alias guards.
+    assert!(generated.contains("&& mk_shift_pending(pending,"));
+    let generated = generated
+        .replace(
+            "p->dst = out + prefix;",
+            "++shifted; p->dst = out + prefix;",
+        )
+        .replace(
+            "return mk_crc64_prefix_copy(",
+            "++fused; return mk_crc64_prefix_copy(",
+        );
+    let host = r#"
+static uint8_t out[20], expected[20];
+static void observe(void) {
+    if (memcmp(out, expected, sizeof out) || shifted != SHIFTED || fused != FUSED) abort();
+}
+int main(void) {
+    uint8_t input[8] = {19, 98, 3, 244, 16, 17, 9, 63};
+    for (size_t i = 0; i < sizeof out; ++i) expected[i] = out[i] = 50 + i;
+    memcpy(expected + 4, input, sizeof input);
+    if (12 + SHIFT <= 17) {
+        memmove(expected + 1 + SHIFT, expected + 1, 11);
+        if (PROBE < 17) expected[PROBE] ^= 63;
+    }
+    mk_slice_uint8_t src = {input, 8}, dst = {out, 17};
+    if (atexit(observe)) abort();
+    uint64_t crc = ENCODE(&dst, &src, SHIFT, PROBE);
+    return crc != mk_crc64_xz(expected,12 + SHIFT);
+}"#
+    .replace("ENCODE", &format!("mk_fn{encode}"));
+    for (shift, probe, status, shifted, fused) in [
+        (1, 0, 0, 1, 1),
+        (3, 3, 0, 1, 1),    // disjoint prefix observation
+        (2, 6, 0, 1, 0),    // observe inside the relocated suffix
+        (4, 0, 0, 0, 0),    // shift exceeds the materialized prefix
+        (7, 0, 101, 0, 0),  // descending loop's first store faults
+        (2, 17, 101, 1, 0), // later bounds check publishes the suffix
+    ] {
+        let host = host
+            .replace("SHIFTED", &shifted.to_string())
+            .replace("FUSED", &fused.to_string())
+            .replace("SHIFT", &shift.to_string())
+            .replace("PROBE", &probe.to_string());
+        let result = run_checked(&format!("static int shifted, fused;\n#define main package_main\n{generated}\n#undef main\n{host}"));
+        assert_eq!(
+            result.status.code(),
+            Some(status),
+            "{shift}/{probe}: {:?}",
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn checksum_releases_barriers_only_inside_its_own_block() {
+    let helpers = format!(
+        "{}\n{}",
+        checksum_source(),
+        r#"
+fn fill(out: &mut [u8], src: &[u8]) {
+    let mut i: usize = 0;
+    while i < src.len() invariant i <= src.len() decreases src.len() - i {
+        out[i] = src[i];
+        i += 1;
+    }
+}
+fn observe(out: &mut [u8]) -> u8 {
+    let before = out[1];
+    out[1] = before + 1;
+    before
+}
+fn finish(out: &mut [u8], skip: bool, end: usize) -> u64 {
+    if !skip {
+        let sum = crc64_xz(&out, 0, end);
+        let seen = observe(&mut out);
+        return sum ^ (seen as u64);
+    }
+    let seen = observe(&mut out);
+    seen as u64
+}
+fn encode(out: &mut [u8], src: &[u8], skip: bool, end: usize) -> u64 {
+    fill(&mut out, &src);
+    finish(&mut out, skip, end)
+}"#
+    );
+    let main = r#"fn main() -> u8 {
+        let input = [3u8,7,11];
+        let mut out = [31u8; 3];
+        let empty = encode(&mut out, &input, false, 0);
+        if empty != 7 || out != [3u8,8,11] { return 1; }
+        out = [42u8; 3];
+        let skipped = encode(&mut out, &input, true, 3);
+        if skipped != 7 || out != [3u8,8,11] { return 2; }
+        out = [53u8; 3];
+        let used = encode(&mut out, &input, false, 3);
+        let sum = crc64_xz(&input, 0, 3);
+        if used == (sum ^ 7) && out == [3u8,8,11] { 0 } else { 3 }
+    }"#;
+    for mode in [Mode::Checked, Mode::Release] {
+        let core = program(&helpers, main);
+        let observe = core
+            .fns
+            .iter()
+            .position(|f| f.name.name == "observe")
+            .unwrap();
+        let finish = core
+            .fns
+            .iter()
+            .position(|f| f.name.name == "finish")
+            .unwrap();
+        let generated = emit_c(&core, mode).unwrap();
+        let definition = generated
+            .split(&format!("static uint64_t mk_pending_read_{finish}_0("))
+            .nth(2)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        // Both the uninstrumented post-checksum call and the sibling's guarded
+        // call belong to the specialized consumer.
+        assert!(definition.contains(&format!("= mk_fn{observe}(")));
+        assert!(definition.contains(&format!("= mk_pending_read_{observe}_0(")));
+        assert_eq!(run_checked(&generated).status.code(), Some(0));
+    }
+}

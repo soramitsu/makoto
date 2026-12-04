@@ -434,8 +434,8 @@ fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Option
     }
     let mut fns: Vec<Func> = makoto_validate::build::INTRINSICS.iter().map(|i| makoto_validate::build::intrinsic_func(*i)).collect();
     fns.extend(parts.fns);
-    if env.reads_input {
-        fns.push(makoto_validate::build::intrinsic_func(makoto_core::Intrinsic::ReadByte));
+    for &i in &env.optional_intrinsics {
+        fns.push(makoto_validate::build::intrinsic_func(i));
     }
     let program = Program {
         package: options.package.clone(),

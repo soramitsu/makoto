@@ -518,15 +518,13 @@ impl<'p> V<'p> {
                 None => self.err(E_INTRINSIC, Span::DUMMY, format!("fns[{k}] must be the record of intrinsic {i:?}")),
             }
         }
-        let mut has_input = false;
+        let mut optional = Vec::new();
         for (k, f) in p.fns.iter().enumerate().skip(INTRINSICS.len()) {
-            if f.intrinsic.is_none() {
-                continue;
-            }
-            if has_input || *f != intrinsic_func(Intrinsic::ReadByte) {
+            let Some(i) = f.intrinsic else { continue };
+            if !matches!(i, Intrinsic::ReadByte | Intrinsic::Host(_)) || optional.contains(&i) || *f != intrinsic_func(i) {
                 self.err(E_INTRINSIC, f.span, format!("fns[{k}] ({}) is an invalid or duplicate input intrinsic", f.name));
             }
-            has_input = true;
+            optional.push(i);
         }
     }
 
@@ -2520,6 +2518,17 @@ impl<'a, 'p> Body<'a, 'p> {
                         Operand::Copy(l) => occ.push((*l, Occ::Read)),
                         Operand::Move(l) => occ.push((*l, Occ::Move)),
                         Operand::Const(_) => {}
+                    }
+                }
+                (ParamMode::RefMut, Arg::Scratch(n)) => {
+                    if *n == 0 || *n > MAX_SCRATCH_BYTES || formal != Ty::Slice(Box::new(Ty::Int(IntTy::U8))) {
+                        self.serr(E_STRUCTURE, s, "invalid call-scoped byte workspace".into());
+                    }
+                    if target.intrinsic.is_some() {
+                        self.serr(E_STRUCTURE, s, "scratch workspaces require an ordinary function".into());
+                    }
+                    if !current.is_some_and(|(_, f)| f.effects.contains(&Effect::Io)) {
+                        self.serr(E_EFFECTS, s, "scratch_bytes requires the io effect".into());
                     }
                 }
                 (ParamMode::Ref, Arg::Shared(pl)) => {

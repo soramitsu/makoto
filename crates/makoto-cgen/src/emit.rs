@@ -1,5 +1,5 @@
 //! Statement-oriented translation of the executable portion of Core.
-use crate::copy_crc::{Path, Routes};
+use crate::copy_crc::{Path, Route, Routes};
 use crate::integer::{self, Operation};
 use crate::layout::Layout;
 use crate::{bad_core, unsupported, GenResult, Mode};
@@ -94,6 +94,22 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId]) ->
     }
     let mut layout = Layout::new(program);
     let mut declarations = String::new();
+    let mut host_ops = BTreeSet::new();
+    for f in &program.fns {
+        if let Some(Intrinsic::Host(op)) = f.intrinsic { host_ops.insert(op); }
+    }
+    if !host_ops.is_empty() {
+        if mode != Mode::Checked { return Err(unsupported(Span::DUMMY, "native host calls require checked execution")); }
+        declarations.push_str("extern void mk_os_init(int, char **);\n");
+        for op in &host_ops {
+            use HostParam::*;
+            let args = op.params().iter().map(|p| match p {
+                Byte => "uint8_t", Port => "uint16_t", U32 => "uint32_t", Word => "uint64_t",
+                Handle => "int64_t", Bytes => "const uint8_t *, uint64_t", Buffer => "uint8_t *, uint64_t",
+            }).collect::<Vec<_>>().join(", ");
+            writeln!(declarations, "extern int64_t mk_{}({args});", op.name()).expect("String write");
+        }
+    }
     let mut code = Code::default();
     let mut decimal = false;
     let mut kernels = crate::parallel_loops::Kernels::default();
@@ -103,6 +119,7 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId]) ->
     }
     let checksums: Vec<_> = program.fns.iter().map(crate::crc_loop::recognize).collect();
     let mut needs_utf8 = false;
+    let mut needs_crc16 = false;
     let routes = Routes::analyze(program, &checksums, &reuse, mode);
     let mut requested = BTreeSet::new();
     let mut emitted = BTreeSet::new();
@@ -143,7 +160,7 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId]) ->
             code.end();
             code.begin(&shared);
         }
-        if route == Some(Path::OnFault) {
+        if route.is_some() {
             code.line("(void)pending;");
         }
         // A slice loan can change its elements but never rebind its data pointer or
@@ -190,6 +207,13 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId]) ->
             ));
             code.line(format!("    return v{at} == v{end} || mk_utf8_valid(v{data}->data + v{at}, v{end} - v{at});"));
         }
+        if crate::crc16::recognize(program, id) {
+            needs_crc16 = true;
+            let data = func.params[0].local.0;
+            let end = func.params[1].local.0;
+            // An oversized prefix must reach the original bounds fault and its site.
+            code.line(format!("if (mk_ccitt_available && v{end} <= v{data}->len) return mk_crc16_ccitt(v{data}->data, v{end});"));
+        }
         if let Some(range) = &checksums[index] {
             let (data, start, end) = (range.data.0, range.start.0, range.end.0);
             // The empty range never dereferences a slice. For a malformed
@@ -224,11 +248,12 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId]) ->
         emitter.block(body)?;
         code.end();
     }
-    code.begin(if cases.is_empty() {
+    code.begin(if cases.is_empty() && host_ops.is_empty() {
         "int main(void)"
     } else {
         "int main(int argc, char **argv)"
     });
+    if !host_ops.is_empty() { code.line("mk_os_init(argc, argv);"); }
     for (index, f) in program.fns.iter().enumerate() {
         if f.intrinsic.is_none() {
             // Uncalled functions, including #[test] functions, still have internal linkage.
@@ -269,6 +294,9 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId]) ->
         if !emitted.is_empty() {
             algorithms.push_str(include_str!("copy_crc.c"));
         }
+    }
+    if needs_crc16 {
+        algorithms.push_str(include_str!("crc16.c"));
     }
     Ok([
         HEADER,
@@ -437,48 +465,64 @@ impl Function<'_, '_> {
         }
     }
 
-    fn block(&mut self, block: &Block) -> GenResult<()> {
-        let mut statements = block.iter().peekable();
-        while let Some(stmt) = statements.next() {
-            if let Some(&next) = statements.peek() {
-                if self.route.is_none() && self.reuse.slots(self.id.index()).is_empty() {
-                    if let Some((producer, consumer)) =
-                        self.routes.pair(self.program, self.func, stmt, next)
-                    {
-                        self.out.begin("");
-                        self.out.line("mk_pending_copy pair = {0};");
-                        for (s, path) in [(stmt, producer), (next, consumer)] {
-                            let StmtKind::Call {
-                                dst,
-                                callee: Callee::Fn(id),
-                                args,
-                                ..
-                            } = &s.kind
-                            else {
-                                return Err(bad_core(s.span, "expected a paired call"));
-                            };
-                            self.call(
-                                *dst,
-                                *id,
-                                args,
-                                s.site,
-                                s.span,
-                                Some((Path::Loan(path), "&pair")),
-                            )?;
-                        }
-                        // Early returns and skipped checksum paths still publish the write.
-                        self.out.line("mk_commit_copy(&pair);");
-                        self.out.end();
-                        statements.next();
-                        continue;
+    fn block(&mut self, block: &[Stmt]) -> GenResult<()> {
+        let mut remaining = block;
+        while let Some((stmt, rest)) = remaining.split_first() {
+            if self.route.is_none() && self.reuse.slots(self.id.index()).is_empty() {
+                if let Some(group) =
+                    self.routes
+                        .group(self.program, self.func, self.reuse, remaining)
+                {
+                    self.out.begin("");
+                    self.out.line("mk_pending_copy pair = {0};");
+                    let (calls, after) = remaining.split_at(group.len());
+                    for (s, route) in calls.iter().zip(group) {
+                        let StmtKind::Call {
+                            dst,
+                            callee: Callee::Fn(id),
+                            args,
+                            ..
+                        } = &s.kind
+                        else {
+                            return Err(bad_core(s.span, "expected a copy or checksum call"));
+                        };
+                        self.call(
+                            *dst,
+                            *id,
+                            args,
+                            s.site,
+                            s.span,
+                            Some((Path::Loan(route), "&pair")),
+                        )?;
                     }
+                    self.out.line("mk_commit_copy(&pair);");
+                    self.out.end();
+                    remaining = after;
+                    continue;
                 }
+            }
+            if let Some((next, after)) = rest.split_first() {
                 if self.route.is_none() && self.fuse_copy_crc(stmt, next)? {
-                    statements.next();
+                    remaining = after;
                     continue;
                 }
             }
             self.statement(stmt)?;
+            // A checksum normally consumes the suffix. An empty range, or a
+            // checksum on a different input, can leave it live. Drain those
+            // cases before running the rest of this block without barriers.
+            if !rest.is_empty()
+                && matches!(self.route, Some(Path::Loan(Route { src: None, .. })))
+                && matches!(&stmt.kind, StmtKind::Call { callee: Callee::Fn(id), .. }
+                    if self.checksums[id.index()].is_some())
+            {
+                self.out.line("mk_commit_copy(pending);");
+                let saved = self.route.take();
+                let result = self.block(rest);
+                self.route = saved;
+                return result;
+            }
+            remaining = rest;
         }
         Ok(())
     }
@@ -561,25 +605,40 @@ impl Function<'_, '_> {
                 | StmtKind::Assign { place, .. }
                     if place.local == route.dst =>
                 {
-                    self.out.line("mk_commit_copy(pending);")
+                    if matches!(place.proj.as_slice(), [Proj::Index(_)]) {
+                        let (_, byte) = self.place(place, span)?;
+                        self.out
+                            .line(format!("mk_observe_byte(pending, &({byte}));"));
+                    } else {
+                        self.out.line("mk_commit_copy(pending);");
+                    }
                 }
                 StmtKind::While {
                     head, cond, body, ..
                 } => {
-                    self.out.line("mk_commit_copy(pending);");
-                    if let Some(plan) = crate::parallel_loops::LoopPlan::analyze(
+                    let plan = crate::parallel_loops::LoopPlan::analyze(
                         self.func, head, cond, body, self.mode,
-                    ) {
-                        if plan
-                            .byte_copy()
-                            .is_some_and(|(dst, src)| dst == route.dst && Some(src) == route.src)
-                        {
+                    );
+                    if let Some(shift) =
+                        plan.as_ref().and_then(|plan| plan.shift_pending(route.dst))
+                    {
+                        self.out.line(shift);
+                    } else if route.src.is_none() {
+                        // Arbitrary loop bodies may access the pending region or fault.
+                        // Instrument ordinary accesses and bypass unchecked bulk readers.
+                        return self.emit_loop(head, cond, body, span);
+                    } else {
+                        self.out.line("mk_commit_copy(pending);");
+                        if let Some(plan) = plan.filter(|plan| {
+                            plan.byte_copy().is_some_and(|(dst, src)| {
+                                dst == route.dst && Some(src) == route.src
+                            })
+                        }) {
                             self.out.line(plan.hold_copy());
                         }
                     }
-                    // A held traversal has advanced to its limit, so only
-                    // its side-effect-free final head runs. Otherwise all
-                    // nested accesses and fault sites execute immediately.
+                    // A successful hold or shift advances the loop to its limit.
+                    // A miss has committed the write before the original traversal.
                     self.route = None;
                     let result = self.statement(stmt);
                     self.route = Some(Path::Loan(route));
@@ -626,20 +685,30 @@ impl Function<'_, '_> {
                 ..
             } => {
                 let path = self.route.and_then(|context| {
+                    let f = &self.program.fns[id.index()];
                     if let Path::Loan(outer) = context {
                         if let Some(inner) = self.routes.forward(self.program, *id, args, outer) {
                             return Some(Path::Loan(inner));
                         }
-                        if !args.iter().any(|a| crate::copy_crc::borrows(a, outer.dst)) {
-                            let f = &self.program.fns[id.index()];
-                            if f.intrinsic.is_none() && f.effects.is_empty() {
-                                if self.mode == Mode::Release {
-                                    return None;
-                                }
-                                if self.reuse.slots(id.index()).is_empty() {
-                                    return Some(Path::OnFault);
+                        if args.iter().any(|a| crate::copy_crc::borrows(a, outer.dst)) {
+                            if f.effects.is_empty()
+                                && f.intrinsic.is_none()
+                                && self.reuse.slots(id.index()).is_empty()
+                            {
+                                if let Some(inner) = Routes::through_mutable(f, args, outer) {
+                                    return Some(Path::Loan(inner));
                                 }
                             }
+                            self.out.line("mk_commit_copy(pending);");
+                            return None;
+                        }
+                    }
+                    if f.intrinsic.is_none() && f.effects.is_empty() {
+                        if self.mode == Mode::Release {
+                            return None;
+                        }
+                        if self.reuse.slots(id.index()).is_empty() {
+                            return Some(Path::OnFault);
                         }
                     }
                     self.out.line("mk_commit_copy(pending);");
@@ -722,7 +791,9 @@ impl Function<'_, '_> {
         self.block(head)?;
         let (_, condition) = self.operand(cond, span)?;
         self.out.line(format!("if (!({condition})) break;"));
-        if let Some(scan) = crate::byte_scan::recognize(self.func, head, cond, body) {
+        if let Some(scan) = crate::byte_scan::recognize(self.func, head, cond, body)
+            .filter(|_| !matches!(self.route, Some(Path::Loan(_))))
+        {
             let i = scan.index.0;
             let data = scan.data.0;
             let end = scan.end;
@@ -959,6 +1030,33 @@ impl Function<'_, '_> {
             self.out.end();
             return Ok(());
         }
+        if let Some(Intrinsic::Host(op)) = f.intrinsic {
+            if args.len() != op.params().len() { return Err(bad_core(span, "host call arity mismatch")); }
+            let mut actual = Vec::new();
+            for (a, kind) in args.iter().zip(op.params()) {
+                match a {
+                    Arg::Scratch(_) => return Err(bad_core(span, "scratch workspace passed to a host intrinsic")),
+                    Arg::Value(o) => {
+                        let v = self.operand(o, span)?.1;
+                        actual.push(if matches!(kind, HostParam::Handle) { format!("mk_i_signed({v}, 64)") } else { v });
+                    }
+                    Arg::Mut(p) | Arg::Shared(p) => {
+                        let (ty, dst) = self.place(p, span)?;
+                        match ty {
+                            Ty::Array(_, n) => {
+                                actual.push(if n == 0 { "(uint8_t *)0".to_owned() } else { format!("({dst}).data") });
+                                actual.push(format!("UINT64_C({n})"));
+                            }
+                            Ty::Slice(_) => { actual.push(format!("({dst}).data")); actual.push(format!("({dst}).len")); }
+                            _ => return Err(bad_core(span, "expected bytes in a native host call")),
+                        }
+                    }
+                }
+            }
+            let lhs = match dst { Some(d) => format!("{} = (uint64_t)", self.slot(d, span)?.1), None => "(void)".into() };
+            self.out.line(format!("{lhs}mk_{}({});", op.name(), actual.join(", ")));
+            return Ok(());
+        }
         if let Some(intrinsic) = f.intrinsic {
             return self.console(intrinsic, args, span);
         }
@@ -970,6 +1068,14 @@ impl Function<'_, '_> {
         if params.len() != args.len() {
             return Err(bad_core(span, "call arity mismatch"));
         }
+        let has_scratch = args.iter().any(|arg| matches!(arg, Arg::Scratch(_)));
+        if has_scratch {
+            if self.mode != Mode::Checked {
+                return Err(unsupported(span, "call-scoped host memory requires checked native execution"));
+            }
+            self.out.begin("");
+        }
+        let mut scratch = Vec::new();
         let mut actuals = Vec::new();
         for (arg, param) in args.iter().zip(params) {
             let formal = f
@@ -978,6 +1084,17 @@ impl Function<'_, '_> {
                 .ok_or_else(|| bad_core(span, "unknown formal parameter"))?;
             let actual = match arg {
                 Arg::Value(o) => self.operand(o, span)?.1,
+                Arg::Scratch(n) => {
+                    if *n == 0 || *n > MAX_SCRATCH_BYTES || formal.ty != Ty::Slice(Box::new(Ty::Int(IntTy::U8))) {
+                        return Err(bad_core(span, "invalid call-scoped host workspace"));
+                    }
+                    let index = actuals.len();
+                    let descriptor = self.layout.name(&formal.ty, span)?;
+                    self.out.line(format!("uint8_t *scratch{index} = calloc(UINT64_C({n}), 1);"));
+                    self.out.line(format!("if (!scratch{index}) {{ fputs(\"scratch_bytes allocation failed\\012\", stderr); exit(EXIT_FAILURE); }}"));
+                    scratch.push(index);
+                    format!("&({descriptor}){{ .data = scratch{index}, .len = UINT64_C({n}) }}")
+                }
                 Arg::Shared(p) | Arg::Mut(p) => {
                     let (source_ty, place) = self.place(p, span)?;
                     if let (Ty::Array(element, n), Ty::Slice(_)) = (&source_ty, &formal.ty) {
@@ -1027,13 +1144,17 @@ impl Function<'_, '_> {
                 let (_, target) = self.slot(dst, span)?;
                 self.out.line(format!("{target} = cache{i}->value;"));
             }
-            return Ok(());
-        }
-        if let Some(id) = dst {
+        } else if let Some(id) = dst {
             let (_, target) = self.slot(id, span)?;
             self.out.line(format!("{target} = {call}"));
         } else {
             self.out.line(format!("(void){call}"));
+        }
+        if has_scratch {
+            for index in scratch {
+                self.out.line(format!("free(scratch{index});"));
+            }
+            self.out.end();
         }
         Ok(())
     }

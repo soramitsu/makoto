@@ -244,7 +244,8 @@ impl<'p> Evaluator<'p> {
                 true
             }
             (Ty::Slice(e), SpecValue::Seq(xs)) | (Ty::Seq(e), SpecValue::Seq(xs)) => {
-                if matches!(t, Ty::Slice(_)) && xs.len() > 65535 {
+                let limit = if **e == Ty::Int(IntTy::U8) { MAX_SCRATCH_BYTES as usize } else { 65535 };
+                if matches!(t, Ty::Slice(_)) && xs.len() > limit {
                     return Ok(false);
                 }
                 for x in xs.iter() {

@@ -194,7 +194,7 @@ site, a list of facts and one claim.
 | `nat` | `0 ≤ v` |
 | refinement `A = T where φ` | `wf_T(v)` and `φ(v)` |
 | `[T; N]` | `len(v) = N`, and `wf_T` of the element at every valid position |
-| slice `[T]` | `0 ≤ len(v) ≤ 65535`, and `wf_T` of the element at every valid position |
+| slice `[T]` | `0 ≤ len(v) ≤ 67108864` for bytes, `0 ≤ len(v) ≤ 65535` for other element types, and `wf_T` of the element at every valid position |
 | `Seq<T>` | `wf_T` of the element at every valid position |
 | `Option<T>` | if `v` is `Some(w)`, `wf_T(w)` |
 | struct | `wf` of every field at its type |

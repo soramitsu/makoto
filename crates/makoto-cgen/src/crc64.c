@@ -94,6 +94,23 @@ static inline MK_CRC64_TARGET uint64_t mk_crc64_reduce(mk_crc64_block value) {
     return value[1] ^ q[0] ^ mk_crc64_mul_low(q, polynomial)[1];
 }
 
+#if defined(__aarch64__)
+/* Stage eight disjoint input blocks before the first output store. Keeping
+ * their original values in registers lets the same loads feed the checksum
+ * and the copy even when source and destination have similar page offsets.
+ * The signal fence constrains the compiler's ordering and emits no arm64
+ * hardware fence. Read-only callers omit the store and the compiler fence. */
+static inline MK_CRC64_TARGET __attribute__((always_inline)) void mk_crc64_fold8(
+        mk_crc64_block lanes[8], mk_crc64_block stride, const uint8_t *p, uint8_t *dst) {
+    mk_crc64_block words[8];
+    __builtin_memcpy(words, p, sizeof words);
+    if (dst) {
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        __builtin_memcpy(dst, words, sizeof words);
+    }
+    for (size_t i = 0; i < 8; ++i) lanes[i] = mk_crc64_fold(lanes[i], stride) ^ words[i];
+}
+#endif
 static inline MK_CRC64_TARGET __attribute__((always_inline)) uint64_t mk_crc64_blocks(
         uint64_t state, const uint8_t *restrict p, size_t n, uint8_t *restrict dst) {
     /* The incoming register XORs into the low word before the first fold.
@@ -141,10 +158,8 @@ static inline MK_CRC64_TARGET __attribute__((always_inline)) uint64_t mk_crc64_b
             if (dst) dst += 128;
             n -= 128;
             while (n >= 256) {
-                for (size_t i = 0; i < 8; ++i)
-                    lanes[i] = mk_crc64_fold(lanes[i], stride16) ^ mk_crc64_load(p, dst, 16 * i);
-                for (size_t i = 0; i < 8; ++i)
-                    high[i] = mk_crc64_fold(high[i], stride16) ^ mk_crc64_load(p, dst, 128 + 16 * i);
+                mk_crc64_fold8(lanes, stride16, p, dst);
+                mk_crc64_fold8(high, stride16, p + 128, dst ? dst + 128 : NULL);
                 p += 256;
                 if (dst) dst += 256;
                 n -= 256;

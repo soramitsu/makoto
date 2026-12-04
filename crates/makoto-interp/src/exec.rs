@@ -783,6 +783,7 @@ impl<'p> Machine<'p> {
             let slot = match prm.mode {
                 ParamMode::Ghost => g.next().unwrap_or(Slot::GhostUnknown("missing ghost argument".into())),
                 _ => match a.next() {
+                    Some(Arg::Scratch(_)) => return Err(Abort::Io(std::io::Error::other("scratch_bytes requires checked native execution"))),
                     Some(Arg::Value(o)) => Slot::Val(self.operand(fr, o)?),
                     Some(Arg::Shared(pl)) => Slot::Val(Self::read_place(fr, pl)?),
                     Some(Arg::Mut(pl)) => {
@@ -833,6 +834,7 @@ impl<'p> Machine<'p> {
 
     fn intrinsic(&mut self, fr: &mut Frame, dst: Option<LocalId>, i: Intrinsic, args: &[Arg]) -> X<()> {
         let bytes: Vec<u8> = match i {
+            Intrinsic::Host(op) => return Err(Abort::Io(std::io::Error::other(format!("{} requires checked native execution", op.name())))),
             Intrinsic::ReadByte => {
                 let byte = self.read_byte()?;
                 if let Some(d) = dst {
