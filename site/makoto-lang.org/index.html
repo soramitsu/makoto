@@ -78,10 +78,204 @@
 </header>
 
 <main>
-<section id="language" class="band">
+<section id="language" class="band" aria-labelledby="language-heading">
   <div class="wrap">
     <div class="head">
-      <h2>What the compiler proves about binary search</h2>
+      <h2 id="language-heading">A general-purpose systems language</h2>
+      <p>You can use Makoto to write binary codecs, verify signatures or process transactions. Programs and libraries use functions, structs, slices, pattern matching, loops and recursion. In version 0.1, the compiler checks that each function terminates on every input its contract allows.</p>
+    </div>
+    <div class="after">
+      <div>
+        <h3>Decode a message</h3>
+        <p>The Norito library reads Iroha’s binary format. Its frame reader checks the header, payload length and checksum, then tells the caller where the payload starts. <a href="#norito-benchmarks">See how the codec performs</a></p>
+      </div>
+      <div>
+        <h3>Transfer funds</h3>
+        <p>A transfer changes two balances. The contract says exactly how much to debit and credit on success, and requires both balances to stay unchanged on failure. The compiler checks both cases. <a href="https://github.com/soramitsu/makoto/blob/makoto-0.1-and-websites/examples/transfer/src/bank.spec.mkt">Read the transfer contract</a></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="parallelism" class="band wash" aria-labelledby="parallelism-heading">
+  <div class="wrap">
+    <div class="head">
+      <h2 id="parallelism-heading">When Makoto runs a loop in parallel</h2>
+      <p>Take a loop that mixes each 64-bit word in an array with a seed. Each iteration reads one word and writes one result. You write an ordinary <code>while</code> loop. On macOS, the native compiler can split it across cores automatically when there’s enough work per element and the array is large enough.</p>
+    </div>
+    <div class="after">
+      <div>
+        <h3>Why the result stays the same</h3>
+        <p>A proof checked in Lean shows that independent iterations of this kind give the same result in any order. The compiler examines what each iteration reads and writes, and the generated code checks the memory ranges. If one iteration could overwrite a word another still needs, the loop runs in its original order. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/formal/lean/Makoto/NativeLoops.lean">Read the proof</a></p>
+      </div>
+      <div>
+        <h3>Timing the loop on an M4 Max</h3>
+        <p>On an Apple M4 Max, mixing 65,535 words took 174 µs with automatic scheduling and 285 µs with the same code on one thread. Those are median times over 121 runs. At 15,000 words the loop stayed on one core. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/README.md#single-core-and-automatic-parallel-execution">See the benchmark and loop source</a></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="norito-benchmarks" class="band" aria-labelledby="norito-heading">
+  <div class="wrap">
+    <div class="head">
+      <h2 id="norito-heading">Makoto and Rust on Norito</h2>
+      <p>Norito is Iroha’s binary format. Makoto used less CPU time than Iroha’s optimized Rust library on these workloads. Both ran on a single thread on an Apple M4 Max. The benchmarks checked that the two implementations agreed byte for byte.</p>
+    </div>
+    <table class="benchmarks">
+      <caption>Median thread CPU time per frame, in nanoseconds. Speedup is Rust time divided by Makoto time.</caption>
+      <thead>
+        <tr><th scope="col">Operation</th><th scope="col">Makoto</th><th scope="col">Rust</th><th scope="col">Speedup</th></tr>
+      </thead>
+      <tbody>
+        <tr><th scope="row">Write a frame with a 64-byte payload</th><td>15.41 ns</td><td>47.62 ns</td><td>3.09×</td></tr>
+        <tr><th scope="row">Write a frame with a 4 KiB payload</th><td>156.70 ns</td><td>279.53 ns</td><td>1.78×</td></tr>
+        <tr><th scope="row">Decode 4 KiB of multilingual UTF-8</th><td>616.33 ns</td><td>3,460.82 ns</td><td>5.62×</td></tr>
+        <tr><th scope="row">Write one receipt in a batch of 32 sharing 4 KiB of text</th><td>415.45 ns</td><td>628.46 ns</td><td>1.51×</td></tr>
+      </tbody>
+    </table>
+    <div class="benchmark-notes">
+      <div>
+        <h3>Copy and checksum in one pass</h3>
+        <p>Both frame writers use hardware instructions for CRC64. Rust reads the payload to compute its checksum, then copies it into the frame. Makoto’s compiler recognizes the two loops and combines them. Each block it loads serves both the copy and the checksum. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/README.md#native-loop-optimizations-on-apple-m4-max">Frame benchmark</a></p>
+      </div>
+      <div>
+        <h3>Check UTF-8 several bytes at a time</h3>
+        <p>Both decoders check the frame and return a view of the original text. Makoto recognizes the UTF-8 validation loop and uses Arm NEON instructions to check several bytes at once. Disabling that optimization raised Makoto’s time from 616 ns to 2,393 ns per frame with the same hardware checksum. Rust’s public decoder also sets up a resource budget for each frame. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/typed.md#raw-input-and-borrowed-reads">String benchmark</a></p>
+      </div>
+      <div>
+        <h3>Validate shared text once</h3>
+        <p>Each receipt has a new counter and the same text. Makoto sees the text stays unchanged and reuses its UTF-8 check. The benchmark counted one validation and 32 checksums. Rust also validates once per batch. Makoto saves more work when it fills in the text field’s length by moving the field’s bytes in bulk. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/typed_batch.md#apple-m4-max-measurements">Receipt benchmark</a></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="evidence" class="band dark">
+  <div class="wrap evidence">
+    <div class="ofuda-stage">
+      <div class="ofuda" role="img" aria-label="Release certificate for transfer 0.1.0. Saniwa accepted all 28 obligations at stage S0. A second build reproduced the executable.">
+        <div class="title"><b>誠</b><span>御札</span></div>
+        <div class="pkg">transfer 0.1.0<small>binary, edition 2027</small></div>
+        <dl>
+          <div class="big">28 / 28<small>obligations accepted by Saniwa</small></div>
+          <dt>Assumed</dt><dd>0</dd>
+          <dt>Open</dt><dd>0</dd>
+          <dt>Stage</dt><dd>S0</dd>
+          <dt>Kernel</dt><dd>lean4 4.30.0</dd>
+          <hr>
+          <dt>Sources</dt><dd>5 files</dd>
+          <dt>Core</dt><dd>sha256:127b9e2f…</dd>
+          <dt>Artifact</dt><dd>sha256:96066f97…</dd>
+          <dt>Rebuild</dt><dd>reproducible</dd>
+          <dt>Capabilities</dt><dd>io</dd>
+        </dl>
+        <div class="seal-room"></div>
+        <div class="hanko" aria-hidden="true">誠</div>
+      </div>
+    </div>
+    <div>
+      <h2>How to verify a release</h2>
+      <p class="lede muted" style="margin-top:18px">A binary release includes the executable, a certificate called an Ofuda, and the proof evidence. Run <code>kamotsu verify</code> in the package’s source tree to replay the proofs and check that rebuilding produces the executable you received.</p>
+      <ul class="claims">
+        <li><svg viewBox="0 0 28 28" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="3" fill="#C8161D"/><path d="M8 14.5l4 4 8-9" fill="none" stroke="#fff" stroke-width="2.6"/></svg><span><b>Check the proof obligations.</b> The verifier derives the full list of obligations from your copy of the source and compares it with the certificate.</span></li>
+        <li><svg viewBox="0 0 28 28" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="3" fill="#C8161D"/><path d="M8 14.5l4 4 8-9" fill="none" stroke="#fff" stroke-width="2.6"/></svg><span><b>Replay the proofs.</b> Saniwa sends each stored proof to the kernel for checking. The verifier can do this offline, without running the original proof search.</span></li>
+        <li><svg viewBox="0 0 28 28" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="3" fill="#C8161D"/><path d="M8 14.5l4 4 8-9" fill="none" stroke="#fff" stroke-width="2.6"/></svg><span><b>Apply your policy.</b> The release must satisfy the bootstrap rules, the package’s own policy and the verifier’s policy.</span></li>
+        <li><svg viewBox="0 0 28 28" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="3" fill="#C8161D"/><path d="M8 14.5l4 4 8-9" fill="none" stroke="#fff" stroke-width="2.6"/></svg><span><b>Compare the executable.</b> The verifier checks the compiler and build settings, then compares its own build with the supplied executable byte for byte.</span></li>
+      </ul>
+      <div class="limits">
+        <h3>What you still have to trust</h3>
+        <p>In Makoto 0.1 (stage S0), the kernel checks the proofs. You still rely on the compiler front end, the proof obligation generator, the C back end and the system C compiler. The certificate lists what you have to trust.</p>
+        <p>The contract also needs a human reader. If a value appears twice, the <a href="#binary-search">binary search contract</a> allows either index. If your caller needs the first match, write that into the contract. <a href="https://github.com/soramitsu/makoto/blob/makoto-0.1-and-websites/kotowari/00-charter.md">Read the charter</a></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="proofs" class="band">
+  <div class="wrap">
+    <div class="head">
+      <h2>What the seven example packages prove</h2>
+      <p>Makoto 0.1 verifies these seven packages offline under its strict release policy. The suite also introduces deliberate errors and checks that verification rejects each one for the expected reason.</p>
+    </div>
+    <div class="legend" aria-hidden="true">
+      <span><i class="f1"></i>Safety (overflow, bounds, division, shifts, termination)</span>
+      <span><i class="f2"></i>Contracts (preconditions, postconditions, invariants, assertions, lemmas)</span>
+      <span><i class="f3"></i>Specification well-formedness</span>
+      <span><i class="f4"></i>Examples</span>
+    </div>
+    <div class="scroll">
+      <div class="chart" role="table" aria-label="Proof obligations per acceptance package">
+        <div class="row head-row" role="row">
+        <div class="hdr" role="columnheader">Package and property</div>
+        <div class="hdr b" role="columnheader">Obligations by kind</div>
+        <div class="hdr r" role="columnheader">Proved</div>
+        <div class="hdr r h" role="columnheader">By hand</div>
+        </div>
+
+        <div class="row" role="row">
+        <div class="cell pkgc pkg" role="cell">transfer<small>Transfers the exact amount and preserves both balances on failure</small></div>
+        <div class="cell barcell" role="cell" aria-label="safety 4, contracts 16, examples 8"><div class="bar" style="width:36.4%"><i class="f1" style="flex:4"></i><i class="f2" style="flex:16"></i><i class="f4" style="flex:8"></i></div></div>
+        <div class="cell num p" role="cell"><b>28</b></div>
+        <div class="cell num h" role="cell">0</div>
+        </div>
+
+        <div class="row" role="row">
+        <div class="cell pkgc pkg" role="cell"><a href="#binary-search">search</a><small>Terminates and finds a matching index whenever the target is present</small></div>
+        <div class="cell barcell" role="cell" aria-label="safety 8, contracts 20, well-formedness 10, examples 15"><div class="bar" style="width:68.8%"><i class="f1" style="flex:8"></i><i class="f2" style="flex:20"></i><i class="f3" style="flex:10"></i><i class="f4" style="flex:15"></i></div></div>
+        <div class="cell num p" role="cell"><b>53</b></div>
+        <div class="cell num h" role="cell">0</div>
+        </div>
+
+        <div class="row" role="row">
+        <div class="cell pkgc pkg" role="cell">fill<small>Fills the requested range and preserves every element outside it</small></div>
+        <div class="cell barcell" role="cell" aria-label="safety 7, contracts 17, well-formedness 18, examples 12"><div class="bar" style="width:70.1%"><i class="f1" style="flex:7"></i><i class="f2" style="flex:17"></i><i class="f3" style="flex:18"></i><i class="f4" style="flex:12"></i></div></div>
+        <div class="cell num p" role="cell"><b>54</b></div>
+        <div class="cell num h" role="cell">0</div>
+        </div>
+
+        <div class="row" role="row">
+        <div class="cell pkgc pkg" role="cell">mask<small>Toggling the same bits twice restores the original value</small></div>
+        <div class="cell barcell" role="cell" aria-label="safety 2, contracts 5, examples 4"><div class="bar" style="width:14.3%"><i class="f1" style="flex:2"></i><i class="f2" style="flex:5"></i><i class="f4" style="flex:4"></i></div></div>
+        <div class="cell num p" role="cell"><b>11</b></div>
+        <div class="cell num h" role="cell">0</div>
+        </div>
+
+        <div class="row" role="row">
+        <div class="cell pkgc pkg" role="cell">codec<small>Converts between a 16-bit integer and two little-endian bytes without loss</small></div>
+        <div class="cell barcell" role="cell" aria-label="safety 14, contracts 12, well-formedness 14, examples 12"><div class="bar" style="width:67.5%"><i class="f1" style="flex:14"></i><i class="f2" style="flex:12"></i><i class="f3" style="flex:14"></i><i class="f4" style="flex:12"></i></div></div>
+        <div class="cell num p" role="cell"><b>52</b></div>
+        <div class="cell num h" role="cell">2</div>
+        </div>
+
+        <div class="row" role="row">
+        <div class="cell pkgc pkg" role="cell">divrem<small>Computes quotient and remainder and handles division by zero and signed overflow</small></div>
+        <div class="cell barcell" role="cell" aria-label="safety 3, contracts 11, well-formedness 14, examples 14"><div class="bar" style="width:54.5%"><i class="f1" style="flex:3"></i><i class="f2" style="flex:11"></i><i class="f3" style="flex:14"></i><i class="f4" style="flex:14"></i></div></div>
+        <div class="cell num p" role="cell"><b>42</b></div>
+        <div class="cell num h" role="cell">4</div>
+        </div>
+
+        <div class="row" role="row">
+        <div class="cell pkgc pkg" role="cell">ledger<small>Moving funds between two entries preserves the sum of the entire slice</small></div>
+        <div class="cell barcell" role="cell" aria-label="safety 12, contracts 34, well-formedness 22, examples 9"><div class="bar" style="width:100%"><i class="f1" style="flex:12"></i><i class="f2" style="flex:34"></i><i class="f3" style="flex:22"></i><i class="f4" style="flex:9"></i></div></div>
+        <div class="cell num p" role="cell"><b>77</b></div>
+        <div class="cell num h" role="cell">4</div>
+        </div>
+      </div>
+    </div>
+    <div class="findings">
+      <div><b>317 / 317</b><span>proof obligations accepted by the kernel</span></div>
+      <div><b>96.8%</b><span>proved automatically (307 obligations)</span></div>
+      <div><b>10</b><span>obligations needed a handwritten proof in codec, divrem or ledger</span></div>
+      <div><b>0</b><span>unproved assumptions in the seven releases</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="binary-search" class="band" aria-labelledby="binary-search-heading">
+  <div class="wrap">
+    <div class="head">
+      <h2 id="binary-search-heading">A worked example in binary search</h2>
       <p>For a sorted slice, the compiler proves the search stays in bounds. It also proves the function returns a matching index when the target is present and <code>None</code> when it’s absent. You can review that contract in <code>search.spec.mkt</code>. The tedious part is spelling out which indices the loop can rule out at each step and why it must finish. An AI agent can write those proof annotations alongside the code in <code>search.mkt</code>.</p>
     </div>
     <div class="pair">
@@ -158,181 +352,6 @@
       </div>
     </div>
     <p class="note">Abridged output from a release build of <code>search</code>. The full log lists all 53 proof obligations and their results.</p>
-  </div>
-</section>
-
-<section id="parallelism" class="band wash" aria-labelledby="parallelism-heading">
-  <div class="wrap">
-    <div class="head">
-      <h2 id="parallelism-heading">When Makoto runs a loop in parallel</h2>
-      <p>Take a loop that mixes each 64-bit word in an array with a seed. Each iteration reads one word and writes one result. You write an ordinary <code>while</code> loop. On macOS, the native compiler can split it across cores automatically when there’s enough work per element and the array is large enough.</p>
-    </div>
-    <div class="after">
-      <div>
-        <h3>Why the result stays the same</h3>
-        <p>A proof checked in Lean shows that independent iterations of this kind give the same result in any order. The compiler examines what each iteration reads and writes, and the generated code checks the memory ranges. If one iteration could overwrite a word another still needs, the loop runs in its original order. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/formal/lean/Makoto/NativeLoops.lean">Read the proof</a></p>
-      </div>
-      <div>
-        <h3>Timing the loop on an M4 Max</h3>
-        <p>On an Apple M4 Max, mixing 65,535 words took 174 µs with automatic scheduling and 285 µs with the same code on one thread. Those are median times over 121 runs. At 15,000 words the loop stayed on one core. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/README.md#single-core-and-automatic-parallel-execution">See the benchmark and loop source</a></p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section id="norito-benchmarks" class="band" aria-labelledby="norito-heading">
-  <div class="wrap">
-    <div class="head">
-      <h2 id="norito-heading">Makoto and Rust on Norito</h2>
-      <p>Norito is Iroha’s binary format. Makoto used less CPU time than Iroha’s optimized Rust library on these workloads. Both ran on a single thread on an Apple M4 Max. The benchmarks checked that the two implementations agreed byte for byte.</p>
-    </div>
-    <table class="benchmarks">
-      <caption>Median thread CPU time per frame, in nanoseconds. Speedup is Rust time divided by Makoto time.</caption>
-      <thead>
-        <tr><th scope="col">Operation</th><th scope="col">Makoto</th><th scope="col">Rust</th><th scope="col">Speedup</th></tr>
-      </thead>
-      <tbody>
-        <tr><th scope="row">Write a frame with a 64-byte payload</th><td>15.41</td><td>47.62</td><td>3.09×</td></tr>
-        <tr><th scope="row">Write a frame with a 4 KiB payload</th><td>156.70</td><td>279.53</td><td>1.78×</td></tr>
-        <tr><th scope="row">Decode 4 KiB of multilingual UTF-8</th><td>616.33</td><td>3,460.82</td><td>5.62×</td></tr>
-        <tr><th scope="row">Write one receipt in a batch of 32 sharing 4 KiB of text</th><td>415.45</td><td>628.46</td><td>1.51×</td></tr>
-      </tbody>
-    </table>
-    <div class="benchmark-notes">
-      <div>
-        <h3>Copy and checksum in one pass</h3>
-        <p>Both frame writers use hardware instructions for CRC64. Rust reads the payload to compute its checksum, then copies it into the frame. Makoto’s compiler recognizes the two loops and combines them. Each block it loads serves both the copy and the checksum. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/README.md#native-loop-optimizations-on-apple-m4-max">Frame benchmark</a></p>
-      </div>
-      <div>
-        <h3>Check UTF-8 several bytes at a time</h3>
-        <p>Both decoders check the frame and return a view of the original text. Makoto recognizes the UTF-8 validation loop and uses Arm NEON instructions to check several bytes at once. Disabling that optimization raised Makoto’s time from 616 to 2,393 ns per frame with the same hardware checksum. Rust’s public decoder also sets up a resource budget for each frame. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/typed.md#raw-input-and-borrowed-reads">String benchmark</a></p>
-      </div>
-      <div>
-        <h3>Validate shared text once</h3>
-        <p>Each receipt has a new counter and the same text. Makoto sees the text stays unchanged and reuses its UTF-8 check. The benchmark counted one validation and 32 checksums. Rust also validates once per batch. Makoto saves more work when it fills in the text field’s length by moving the field’s bytes in bulk. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/typed_batch.md#apple-m4-max-measurements">Receipt benchmark</a></p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section id="evidence" class="band dark">
-  <div class="wrap evidence">
-    <div class="ofuda-stage">
-      <div class="ofuda" role="img" aria-label="Release certificate for transfer 0.1.0. Saniwa accepted all 28 obligations at stage S0. A second build reproduced the executable.">
-        <div class="title"><b>誠</b><span>御札</span></div>
-        <div class="pkg">transfer 0.1.0<small>binary, edition 2027</small></div>
-        <dl>
-          <div class="big">28 / 28<small>obligations accepted by Saniwa</small></div>
-          <dt>Assumed</dt><dd>0</dd>
-          <dt>Open</dt><dd>0</dd>
-          <dt>Stage</dt><dd>S0</dd>
-          <dt>Kernel</dt><dd>lean4 4.30.0</dd>
-          <hr>
-          <dt>Sources</dt><dd>5 files</dd>
-          <dt>Core</dt><dd>sha256:127b9e2f…</dd>
-          <dt>Artifact</dt><dd>sha256:96066f97…</dd>
-          <dt>Rebuild</dt><dd>reproducible</dd>
-          <dt>Capabilities</dt><dd>io</dd>
-        </dl>
-        <div class="seal-room"></div>
-        <div class="hanko" aria-hidden="true">誠</div>
-      </div>
-    </div>
-    <div>
-      <h2>How to verify a release</h2>
-      <p class="lede muted" style="margin-top:18px">A binary release includes the executable, a certificate called an Ofuda, and the proof evidence. Run <code>kamotsu verify</code> in the package’s source tree to replay the proofs and check that rebuilding produces the executable you received.</p>
-      <ul class="claims">
-        <li><svg viewBox="0 0 28 28" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="3" fill="#C8161D"/><path d="M8 14.5l4 4 8-9" fill="none" stroke="#fff" stroke-width="2.6"/></svg><span><b>Check the proof obligations.</b> The verifier derives the full list of obligations from your copy of the source and compares it with the certificate.</span></li>
-        <li><svg viewBox="0 0 28 28" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="3" fill="#C8161D"/><path d="M8 14.5l4 4 8-9" fill="none" stroke="#fff" stroke-width="2.6"/></svg><span><b>Replay the proofs.</b> Saniwa sends each stored proof to the kernel for checking. The verifier can do this offline, without running the original proof search.</span></li>
-        <li><svg viewBox="0 0 28 28" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="3" fill="#C8161D"/><path d="M8 14.5l4 4 8-9" fill="none" stroke="#fff" stroke-width="2.6"/></svg><span><b>Apply your policy.</b> The release must satisfy the bootstrap rules, the package’s own policy and the verifier’s policy.</span></li>
-        <li><svg viewBox="0 0 28 28" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="3" fill="#C8161D"/><path d="M8 14.5l4 4 8-9" fill="none" stroke="#fff" stroke-width="2.6"/></svg><span><b>Compare the executable.</b> The verifier checks the compiler and build settings, then compares its own build with the supplied executable byte for byte.</span></li>
-      </ul>
-      <div class="limits">
-        <h3>What you still have to trust</h3>
-        <p>In Makoto 0.1 (stage S0), the kernel checks the proofs. You still rely on the compiler front end, the proof obligation generator, the C back end and the system C compiler. The certificate lists what you have to trust.</p>
-        <p>The contract also needs a human reader. If a value appears twice, the binary search contract above allows either index. If your caller needs the first match, write that into the contract. <a href="https://github.com/soramitsu/makoto/blob/makoto-0.1-and-websites/kotowari/00-charter.md">Read the charter</a></p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section id="proofs" class="band">
-  <div class="wrap">
-    <div class="head">
-      <h2>What the seven example packages prove</h2>
-      <p>Makoto 0.1 verifies these seven packages offline under its strict release policy. The suite also introduces deliberate errors and checks that verification rejects each one for the expected reason.</p>
-    </div>
-    <div class="legend" aria-hidden="true">
-      <span><i class="f1"></i>Safety (overflow, bounds, division, shifts, termination)</span>
-      <span><i class="f2"></i>Contracts (preconditions, postconditions, invariants, assertions, lemmas)</span>
-      <span><i class="f3"></i>Specification well-formedness</span>
-      <span><i class="f4"></i>Examples</span>
-    </div>
-    <div class="scroll">
-      <div class="chart" role="table" aria-label="Proof obligations per acceptance package">
-        <div class="row head-row" role="row">
-        <div class="hdr" role="columnheader">Package and property</div>
-        <div class="hdr b" role="columnheader">Obligations by kind</div>
-        <div class="hdr r" role="columnheader">Proved</div>
-        <div class="hdr r h" role="columnheader">By hand</div>
-        </div>
-
-        <div class="row" role="row">
-        <div class="cell pkgc pkg" role="cell">transfer<small>Transfers the exact amount and preserves both balances on failure</small></div>
-        <div class="cell barcell" role="cell" aria-label="safety 4, contracts 16, examples 8"><div class="bar" style="width:36.4%"><i class="f1" style="flex:4"></i><i class="f2" style="flex:16"></i><i class="f4" style="flex:8"></i></div></div>
-        <div class="cell num p" role="cell"><b>28</b></div>
-        <div class="cell num h" role="cell">0</div>
-        </div>
-
-        <div class="row" role="row">
-        <div class="cell pkgc pkg" role="cell">search<small>Terminates and finds a matching index whenever the target is present</small></div>
-        <div class="cell barcell" role="cell" aria-label="safety 8, contracts 20, well-formedness 10, examples 15"><div class="bar" style="width:68.8%"><i class="f1" style="flex:8"></i><i class="f2" style="flex:20"></i><i class="f3" style="flex:10"></i><i class="f4" style="flex:15"></i></div></div>
-        <div class="cell num p" role="cell"><b>53</b></div>
-        <div class="cell num h" role="cell">0</div>
-        </div>
-
-        <div class="row" role="row">
-        <div class="cell pkgc pkg" role="cell">fill<small>Fills the requested range and preserves every element outside it</small></div>
-        <div class="cell barcell" role="cell" aria-label="safety 7, contracts 17, well-formedness 18, examples 12"><div class="bar" style="width:70.1%"><i class="f1" style="flex:7"></i><i class="f2" style="flex:17"></i><i class="f3" style="flex:18"></i><i class="f4" style="flex:12"></i></div></div>
-        <div class="cell num p" role="cell"><b>54</b></div>
-        <div class="cell num h" role="cell">0</div>
-        </div>
-
-        <div class="row" role="row">
-        <div class="cell pkgc pkg" role="cell">mask<small>Toggling the same bits twice restores the original value</small></div>
-        <div class="cell barcell" role="cell" aria-label="safety 2, contracts 5, examples 4"><div class="bar" style="width:14.3%"><i class="f1" style="flex:2"></i><i class="f2" style="flex:5"></i><i class="f4" style="flex:4"></i></div></div>
-        <div class="cell num p" role="cell"><b>11</b></div>
-        <div class="cell num h" role="cell">0</div>
-        </div>
-
-        <div class="row" role="row">
-        <div class="cell pkgc pkg" role="cell">codec<small>Converts between a 16-bit integer and two little-endian bytes without loss</small></div>
-        <div class="cell barcell" role="cell" aria-label="safety 14, contracts 12, well-formedness 14, examples 12"><div class="bar" style="width:67.5%"><i class="f1" style="flex:14"></i><i class="f2" style="flex:12"></i><i class="f3" style="flex:14"></i><i class="f4" style="flex:12"></i></div></div>
-        <div class="cell num p" role="cell"><b>52</b></div>
-        <div class="cell num h" role="cell">2</div>
-        </div>
-
-        <div class="row" role="row">
-        <div class="cell pkgc pkg" role="cell">divrem<small>Computes quotient and remainder and handles division by zero and signed overflow</small></div>
-        <div class="cell barcell" role="cell" aria-label="safety 3, contracts 11, well-formedness 14, examples 14"><div class="bar" style="width:54.5%"><i class="f1" style="flex:3"></i><i class="f2" style="flex:11"></i><i class="f3" style="flex:14"></i><i class="f4" style="flex:14"></i></div></div>
-        <div class="cell num p" role="cell"><b>42</b></div>
-        <div class="cell num h" role="cell">4</div>
-        </div>
-
-        <div class="row" role="row">
-        <div class="cell pkgc pkg" role="cell">ledger<small>Moving funds between two entries preserves the sum of the entire slice</small></div>
-        <div class="cell barcell" role="cell" aria-label="safety 12, contracts 34, well-formedness 22, examples 9"><div class="bar" style="width:100%"><i class="f1" style="flex:12"></i><i class="f2" style="flex:34"></i><i class="f3" style="flex:22"></i><i class="f4" style="flex:9"></i></div></div>
-        <div class="cell num p" role="cell"><b>77</b></div>
-        <div class="cell num h" role="cell">4</div>
-        </div>
-      </div>
-    </div>
-    <div class="findings">
-      <div><b>317 / 317</b><span>proof obligations accepted by the kernel</span></div>
-      <div><b>96.8%</b><span>proved automatically (307 obligations)</span></div>
-      <div><b>10</b><span>obligations needed a handwritten proof in codec, divrem or ledger</span></div>
-      <div><b>0</b><span>unproved assumptions in the seven releases</span></div>
-    </div>
   </div>
 </section>
 
