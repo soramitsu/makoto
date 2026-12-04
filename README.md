@@ -21,6 +21,27 @@ pub fn binary_search(data: &[u32], target: u32) -> Option<usize>
     };
 ```
 
+## Install Makoto
+
+On macOS or Linux, paste this command into a terminal. On Windows, use a Linux terminal in WSL.
+
+```sh
+curl --proto '=https' -fsSL https://makoto-lang.org/install.sh | sh
+```
+
+Open a new terminal and run your first program.
+
+```sh
+kamotsu new hello
+cd hello
+kamotsu run
+```
+
+It prints `hello, world`. The installer includes Kamotsu and the Makoto compiler.
+Creating, checking and running this program needs no Rust, Lean or C toolchain.
+For supported processors, shell setup and certified native builds, see the
+[installation guide](https://makoto-lang.org/install/).
+
 ## What is here
 
 This repository is the **0.1 bootstrap**: the language specification and a working toolchain
@@ -38,7 +59,9 @@ A binary release also reproduces the native executable.
 | `examples/` | The seven acceptance packages |
 | `docs/` | The founding outline and the design-review rounds that shaped the specification |
 
-## Trying it
+<a id="trying-it"></a>
+
+## Build from source
 
 Requirements: stable Rust (1.94 or later), Lean 4.30.0 (via `elan`), and the system C
 compiler on arm64 macOS. Fetch the independent [Kamotsu library repositories](libraries/README.md) once with Git and Python 3.11 or newer. After the dependencies are available, the compiler works locally.

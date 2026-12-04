@@ -12,7 +12,29 @@ use std::sync::Mutex;
 
 const DISTRIBUTION: &str = "22cee23aafb94c876e0949658fa38114f6d09650fe53572ceccbf0d0e191aeff";
 const VERSION: &str = "Lean (version 4.30.0, arm64-apple-darwin24.6.0, commit d024af099ca4bf2c86f649261ebf59565dc8c622, Release)";
-const FORMAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../formal/saniwa");
+
+fn formal_directory() -> Result<PathBuf, Diagnostic> {
+    #[cfg(feature = "installed-layout")]
+    let dir = {
+        let exe = std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(io_error)?;
+        let prefix = exe
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| error("W0002", "cannot locate the Makoto installation"))?;
+        prefix.join("share/makoto/formal/saniwa")
+    };
+    #[cfg(not(feature = "installed-layout"))]
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/saniwa");
+    dir.canonicalize().map_err(|_| {
+        error(
+            "W0002",
+            "cannot locate the toolchain's Saniwa verifier files",
+        )
+    })
+}
+
 macro_rules! module {
     ($path:literal) => {
         (
@@ -43,6 +65,7 @@ pub struct Toolchain {
     lean: PathBuf,
     kernel: Digest,
     builder: Digest,
+    base_receipts: PathBuf,
     support_files: Digest,
     producer_files: Digest,
 }
@@ -64,6 +87,11 @@ impl Toolchain {
 
     pub(crate) fn base_builder_digest(&self) -> Digest {
         self.builder
+    }
+    pub(crate) fn receipt_directory(&self, bytes: u64) -> PathBuf {
+        self.base_receipts
+            .join(self.builder.to_hex())
+            .join(bytes.to_string())
     }
     /// SHA-256 of the pinned distribution archive recorded by the formal toolchain.
     pub fn release_archive_sha256(&self) -> &'static str {
@@ -240,7 +268,7 @@ fn locate() -> Result<Toolchain, Diagnostic> {
     }
 
     let lean = root.join("bin/lean");
-    let formal = Path::new(FORMAL).canonicalize().map_err(io_error)?;
+    let formal = formal_directory()?;
     let mut version = command(&lean, &formal);
     version.arg("--version");
     let v = run(version, None)?;
@@ -372,5 +400,6 @@ fn locate() -> Result<Toolchain, Diagnostic> {
         frontend,
         exporter,
         builder,
+        base_receipts: build.join("base-receipts"),
     })
 }

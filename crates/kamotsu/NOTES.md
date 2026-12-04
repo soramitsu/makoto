@@ -58,10 +58,10 @@ pub mod commands;   // check, prove, build, run, test, fmt, lint, explain, audit
 
 Saniwa locates them (Kamotsu does not choose): the pinned Lean distribution under
 `$ELAN_HOME/toolchains/leanprover--lean4---v4.30.0` (`ELAN_HOME` defaults to `~/.elan`), and
-the tool-owned Lean sources and replay programs repository-relative, in `formal/saniwa` of
-the checkout the toolchain was compiled from (Saniwa's `CARGO_MANIFEST_DIR`); the proof
-library sources are compiled into the binaries. `ELAN_HOME` is the override for the kernel;
-the repository location has no override yet (request 2 below).
+the tool-owned Lean sources in `share/makoto/formal/saniwa` under the installed toolchain.
+Source builds use `formal/saniwa` in the checkout. Saniwa builds the replay programs and
+keeps its verifier receipts under that directory's `.lake`. The binaries embed the Makoto
+proof library sources.
 
 ### Layout under `<package>/target/`
 
@@ -285,9 +285,8 @@ regenerated and a stale lock never counts as the refusal.
 1. **Root `Cargo.toml`**: add `kamotsu = { path = "crates/kamotsu" }` to
    `[workspace.dependencies]`. `makotoc` uses the pipeline library through a direct path
    dependency until then (the brief asks `makotoc` to call it).
-2. **saniwa**: an environment override for the tool-owned Lean directory (today
-   `CARGO_MANIFEST_DIR/../../formal/saniwa`, fixed at compile time), e.g.
-   `MAKOTO_FORMAL_DIR`, so an installed toolchain can live outside the checkout.
+2. **saniwa**: installed toolchains resolve the tool-owned Lean directory from the
+   executable's installation prefix. See *Where the Lean libraries are at run time*.
 3. **saniwa**: `Toolchain::proof_library_sources() -> &[(&str, &[u8])]` (or a digest) so that
    Kamotsu does not embed a second copy of the proof library to compute `proof_library`.
 4. ~~**saniwa**: `produce` replays the evidence before returning it but drops the verdict;

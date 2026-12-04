@@ -106,7 +106,7 @@ impl Base {
         let tc = Toolchain::locate()?;
         (|| {
             let (manifest, length) = regular_input(&dir.join("base.json"))?;
-            let issued = receipt_directory(tc.base_builder_digest(), length);
+            let issued = tc.receipt_directory(length);
             // Only sizes of actual verifier-issued manifests are possible. This
             // also avoids hashing giant, unrecognized files just to reject them.
             if !issued.is_dir() {
@@ -241,13 +241,6 @@ fn copy_and_hash(
         return Err(invalid("verifier base file shrank while reading"));
     }
     Ok(Digest(h.finalize().into()))
-}
-
-fn receipt_directory(builder: Digest, bytes: u64) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../formal/saniwa/.lake/base-receipts")
-        .join(builder.to_hex())
-        .join(bytes.to_string())
 }
 
 // A cache hit gets the same private search root as a cold build. Only
@@ -391,7 +384,7 @@ fn build(
     };
     let bytes = canonical(json!(record))?;
     fs::write(dir.join("base.json"), &bytes).map_err(io_error)?;
-    let receipts = receipt_directory(tc.base_builder_digest(), bytes.len() as u64);
+    let receipts = tc.receipt_directory(bytes.len() as u64);
     fs::create_dir_all(&receipts).map_err(io_error)?;
     let seal = receipts.join(digest(DigestKind::Tool, bytes.as_bytes()).to_hex());
     // Publish a private verifier copy atomically, even for concurrent identical
