@@ -13,7 +13,7 @@ fetch_asset() {
         cp "$dist_dir/$1" "$2" || fail "could not read $dist_dir/$1."
     else
         curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 2 \
-            -o "$2" "$dist_url/$1" || fail "could not download $dist_url/$1. Rerun the installer to retry."
+            -o "$2" "$dist_url/$1" || fail "could not download $dist_url/$1. Build from source at https://makoto-lang.org/install/#source if this distribution is unavailable."
     fi
 }
 
@@ -46,8 +46,43 @@ configure_path() {
     esac
 }
 
+# Verify the ordinary check paths before either executable becomes active.
+proof_enforced() (
+    bin=$(CDPATH='' cd -- "$1" && pwd -P) || exit 1
+    probe=$2
+    mkdir -p "$probe" && cd "$probe" || exit 1
+    "$bin/kamotsu" new probe >"$probe/log" 2>&1 || exit 1
+    cat >probe/src/main.mkt <<'EOF' || exit 1
+fn main() {
+    assert 1 == 1;
+}
+EOF
+    "$bin/kamotsu" --package probe check >"$probe/log" 2>&1 || exit 1
+    "$bin/makotoc" check probe >"$probe/log" 2>&1 || exit 1
+
+    cat >probe/src/main.mkt <<'EOF' || exit 1
+fn value() -> u8
+    ensures result == 1
+{
+    2
+}
+
+fn main() {}
+EOF
+    if "$bin/kamotsu" --package probe check >"$probe/log" 2>&1; then
+        exit 1
+    else
+        [ "$?" -eq 1 ] && grep -Fq 'error[K0201]' "$probe/log" || exit 1
+    fi
+    if "$bin/makotoc" check probe >"$probe/log" 2>&1; then
+        exit 1
+    else
+        [ "$?" -eq 1 ] && grep -Fq 'error[K0201]' "$probe/log" || exit 1
+    fi
+)
+
 install_makoto() {
-    version=0.1.0
+    version=0.1.0-proof-compiler.2
     usage='Usage: sh install.sh [--from-dir <directory containing the archive and checksum>]'
     dist_dir=''
     if [ "$#" -gt 0 ]; then
@@ -92,8 +127,7 @@ install_makoto() {
     case "$expected" in ''|*[!0-9a-f]*) fail 'invalid SHA-256 checksum.' ;; esac
     [ "${#expected}" -eq 64 ] && [ "$filename" = "$archive" ] && [ -z "$extra" ] || fail 'unexpected checksum format.'
     old_digest=$(cat "$prefix/bin/../.archive-sha256" 2>/dev/null || :)
-    if [ "$old_digest" != "$expected" ] || ! "$prefix/bin/kamotsu" --version >/dev/null 2>&1 \
-        || ! "$prefix/bin/makotoc" --help >/dev/null 2>&1; then
+    if [ "$old_digest" != "$expected" ] || ! proof_enforced "$prefix/bin" "$stage/active-check"; then
         fetch_asset "$archive" "$stage/archive"
         if command -v sha256sum >/dev/null 2>&1; then
             actual=$(sha256sum < "$stage/archive")
@@ -105,6 +139,8 @@ install_makoto() {
         tar -xzf "$stage/archive" -C "$stage/package" || fail 'could not unpack the toolchain.'
         "$stage/package/bin/kamotsu" --version >/dev/null && "$stage/package/bin/makotoc" --help >/dev/null \
             || fail 'the downloaded toolchain could not run on this host.'
+        proof_enforced "$stage/package/bin" "$stage/archive-check" \
+            || fail 'the downloaded toolchain did not enforce compiler proofs.'
         printf '%s\n' "$expected" > "$stage/package/.archive-sha256"
         # Use a unique directory and rename the link in one step. Both tools
         # switch together, even when another installer runs at the same time.
