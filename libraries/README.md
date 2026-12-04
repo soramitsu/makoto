@@ -26,7 +26,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [bech32](https://github.com/soramitsu/makoto-bech32) | BIP-173 and BIP-350 checksums for I105 accounts and ZIP32 seed fingerprints. |
 | [blake2](https://github.com/soramitsu/makoto-blake2) | Unkeyed sequential BLAKE2b with caller-selected digest widths from 1 to 64 bytes and incremental BLAKE2b-256. |
 | [blake3](https://github.com/soramitsu/makoto-blake3) | Streaming unkeyed BLAKE3 digests, key derivation and extended output checked against Rust. |
-| [blst](https://github.com/soramitsu/makoto-blst) | Portable BLS12-381 min-pk verification, including subgroup checks, Iroha signature domains and same-message aggregates. |
+| [blst](https://github.com/soramitsu/makoto-blst) | Portable BLS12-381 min-pk verification, including subgroup checks, Iroha signature domains and same-message aggregates and grouped multi-message aggregates. |
 | [byteorder](https://github.com/soramitsu/makoto-byteorder) | Little- and big-endian signed and unsigned integers, widths one through eight bytes. |
 | [bytes](https://github.com/soramitsu/makoto-bytes) | Bounded read and write cursors, split spans, integer fields and compaction over caller storage. |
 | [chacha20](https://github.com/soramitsu/makoto-chacha20) | RFC 8439 block and stream operations and HChaCha20 subkey derivation. |
@@ -40,7 +40,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [hkdf](https://github.com/soramitsu/makoto-hkdf) | HKDF-SHA-256 extraction and expansion through 8,160 bytes. |
 | [hmac](https://github.com/soramitsu/makoto-hmac) | HMAC-SHA-256 generation and full-tag comparison. |
 | [httparse](https://github.com/soramitsu/makoto-httparse) | Bounded HTTP/1 response headers, fixed and chunked entity framing, media type offsets and hexadecimal chunk sizes. |
-| [iroha](https://github.com/soramitsu/makoto-iroha) | Native authenticated Torii reads, segmented bodies, signed Norito queries for original holdings, asset definitions and governance Parameters, and signed single-row State proof requests. |
+| [iroha](https://github.com/soramitsu/makoto-iroha) | Native authenticated Torii reads, segmented bodies, signed Norito queries for original holdings, asset definitions and governance Parameters, and signed requests for individual State rows and ordered batches. |
 | [iroha_core](https://github.com/soramitsu/makoto-iroha-core) | Read Kura publication markers and resident indexes, check journal entries and pinned header ancestry. Compute transfer balances and verify account membership, asset precision and holdings against the complete baseline World snapshot. |
 | [iroha_crypto](https://github.com/soramitsu/makoto-iroha-crypto) | Marked BLAKE2b-256 and incremental V1 typed Merkle roots. Iroha-domain BLS proofs of possession. |
 | [iroha_data_model](https://github.com/soramitsu/makoto-iroha-data-model) | Check the deployment identity and read creation time, lifetime and nonce. Compare the embedded payload of a signed envelope with a separately framed payload and encode the compact external-entrypoint hash input. Verify single Ed25519 transaction signatures against a pinned deployment. Stream compact signed blocks, check external entrypoint roots and directly hashed bundles, and reconstruct header hashes. Decode authenticated global quantity transfers and recover the World root, ordered input root and transaction outcomes from a certified executed block. |
@@ -49,7 +49,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [iroha_observer_store](https://github.com/soramitsu/makoto-iroha-observer-store) | Locked, filesystem-backed observer history with atomic height publication and exact replay of original frames. |
 | [iroha_p2p](https://github.com/soramitsu/makoto-iroha-p2p) | TLS-bound SoraNet v5 peer authentication and bidirectional receive-credit negotiation, grants and encrypted records. |
 | [iroha_primitives](https://github.com/soramitsu/makoto-iroha-primitives) | Bounded ASCII chain label validation compared with Rust. Compact RS16 stripe geometry, encoding and verified erasure reconstruction. Canonical Iroha quantities and exact scale-aligned addition and subtraction. |
-| [iroha_sumeragi](https://github.com/soramitsu/makoto-iroha-sumeragi) | Committee and signer bitmap rules, canonical CommitQC decoding, aggregate verification and signed availability manifests and rows. |
+| [iroha_sumeragi](https://github.com/soramitsu/makoto-iroha-sumeragi) | Committee and signer bitmap rules, canonical CommitQC, view-bound PrepareQC and TimeoutCert verification and signed availability manifests and rows. |
 | [iroha_torii_shared](https://github.com/soramitsu/makoto-iroha-torii-shared) | Signed network GET and single-row State POST requests, account headers and the native resource-names World carrier. |
 | [iroha_version](https://github.com/soramitsu/makoto-iroha-version) | First-release version dispatch, bounded encoding and exact Norito unsupported-version diagnostics. |
 | [itoa](https://github.com/soramitsu/makoto-itoa) | Decimal ASCII formatting for signed and unsigned integers through 128 bits. |
@@ -69,6 +69,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [sha2](https://github.com/soramitsu/makoto-sha2) | SHA-224, SHA-256 and all four SHA-512 family variants, including SHA-384. |
 | [sha3](https://github.com/soramitsu/makoto-sha3) | SHA3-224/256/384/512, Keccak-256 and streaming SHAKE128/256. |
 | [simdutf8](https://github.com/soramitsu/makoto-simdutf8) | UTF-8 validity on a bounded byte span with scalar execution and native backend specialization. |
+| [soranet_pq](https://github.com/soramitsu/makoto-soranet-pq) | SoraNet ML-KEM suite selection and canonical public key, expanded secret key, pair and ciphertext checks. |
 | [unicode_ident](https://github.com/soramitsu/makoto-unicode-ident) | Unicode 18 XID_Start and XID_Continue over the full scalar range. |
 | [x25519_dalek](https://github.com/soramitsu/makoto-x25519-dalek) | RFC 7748 public keys, shared secrets and contributory checks used by the SoraNet handshake. |
 | [zeroize](https://github.com/soramitsu/makoto-zeroize) | Explicit non-elidable wiping of caller-owned secret byte arrays and slices. |
