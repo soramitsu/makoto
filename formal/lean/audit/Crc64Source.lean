@@ -9,6 +9,8 @@ native folding kernel. An edit to a C value, lane order, or operand selection
 must agree with the polynomial identities before the formal gate passes. -/
 private def nativeCrcSource := include_str "../../../crates/makoto-cgen/src/crc64.c"
 
+private def deferredCopy := include_str "../../../crates/makoto-cgen/src/copy_crc.c"
+
 private def cWord (w : Makoto.Crc64.Word) : String :=
   let digits := Nat.toDigits 16 w.toNat
   "UINT64_C(0x" ++ String.ofList (List.replicate (16 - digits.length) '0' ++ digits) ++ ")"
@@ -65,8 +67,17 @@ run_cmd do
   requireOnce "__builtin_neon_vmull_p64(a[1],b[1])"
   requireOnce "__builtin_ia32_pclmulqdq128((mk_crc64_x86_words)a,(mk_crc64_x86_words)b,0x00)"
   requireOnce "__builtin_ia32_pclmulqdq128((mk_crc64_x86_words)a,(mk_crc64_x86_words)b,0x11)"
-  requireOnce "while(n>=256){for(size_ti=0;i<8;++i)lanes[i]=mk_crc64_fold(lanes[i],stride16)^mk_crc64_load(p,dst,16*i);"
-  requireOnce "for(size_ti=0;i<8;++i)high[i]=mk_crc64_fold(high[i],stride16)^mk_crc64_load(p,dst,128+16*i);"
+  requireOnce ("mk_crc64_try_copy(uint8_t*dst,constuint8_t*src,size_tlen,uint64_t*sum){if(len){" ++
+    "if(!dst||!src)return0;uintptr_td=(uintptr_t)dst,s=(uintptr_t)src;" ++
+    "if((d>=s?d-s:s-d)<len)return0;}*sum=mk_crc64_xz_copy(dst,src,len);return1;}")
+  -- One local holds the original eight little-endian blocks for both consumers.
+  requireOnce ("mk_crc64_fold8(mk_crc64_blocklanes[8],mk_crc64_blockstride,constuint8_t*p,uint8_t*dst){" ++
+    "mk_crc64_blockwords[8];__builtin_memcpy(words,p,sizeofwords);if(dst){" ++
+    "__atomic_signal_fence(__ATOMIC_ACQ_REL);__builtin_memcpy(dst,words,sizeofwords);}" ++
+    "for(size_ti=0;i<8;++i)lanes[i]=mk_crc64_fold(lanes[i],stride)^words[i];}")
+  requireOnce ("while(n>=256){mk_crc64_fold8(lanes,stride16,p,dst);" ++
+    "mk_crc64_fold8(high,stride16,p+128,dst?dst+128:NULL);" ++
+    "p+=256;if(dst)dst+=256;n-=256;}")
   for (label, width, test) in [("stride",8,"while"), ("stride4",4,"if"), ("stride2",2,"if")] do
     let loop := test ++ "(n>=" ++ toString (16 * width) ++ "){for(size_ti=0;i<" ++ toString width ++ ";++i)"
     requireOnce (loop ++ "lanes[i]=mk_crc64_fold(lanes[i]," ++ label ++ ")^mk_crc64_load(p,dst,16*i);")
@@ -79,3 +90,15 @@ run_cmd do
   requireOnce "returnvalue[1]^q[0]^mk_crc64_mul_low(q,polynomial)[1];"
   requireOnce "mk_crc64_blockvalue=mk_crc64_mul_low(first,k127)^(mk_crc64_block){first[1],0};"
   requireOnce "returnmk_crc64_tail(mk_crc64_reduce(value),p,n,dst);"
+
+  let deferred := Makoto.SourceAudit.cTokens deferredCopy
+  for guard in [
+      "mk_hold_copy(mk_pending_copy*p,uint8_t*dst,constuint8_t*src,size_tlen){uintptr_ta=(uintptr_t)dst,b=(uintptr_t)src;" ++
+        "if(!len||(a<b?b-a:a-b)<len)return0;*p=(mk_pending_copy){dst,src,len};return1;}",
+      "size_tprefix=len-p->len;if(p->dst!=in+prefix||(uintptr_t)out-(uintptr_t)in>prefix)return0;" ++
+        "uintptr_tdst=(uintptr_t)out,src=(uintptr_t)p->src;" ++
+        "if(src<dst?dst-src<p->len:src-dst<len)return0;__builtin_memmove(out,in,prefix);p->dst=out+prefix;return1;}",
+      "if(p->len&&p->len<=len&&data+(len-p->len)==p->dst){size_tcount=p->len;p->len=0;" ++
+        "returnmk_crc64_prefix_copy(data,len-count,p->src,count,p->dst);}"] do
+    unless (deferred.splitOn guard).length == 2 do
+      throwError "expected deferred CRC copy range guard: {guard}"

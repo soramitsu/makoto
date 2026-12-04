@@ -1,0 +1,106 @@
+"""Produce or replay source-bound Saniwa A2 evidence for linked Norito entries."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from macho import require
+from norito import PACKAGE, ROOT, digest, sha, snapshot_source
+
+
+def native_evidence(image, core, ofuda, work, previous=None):
+    """Use only after the matching capability-free source certificate has passed replay."""
+    work.mkdir()
+    bundle = work / "native.a2.json"
+    if previous is not None:
+        shutil.copyfile(previous, bundle)
+    with tempfile.TemporaryDirectory(dir=work) as base, (work / "saniwa.log").open("wb") as log:
+        result = subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--release",
+                "--locked",
+                "-q",
+                "-p",
+                "saniwa",
+                "--example",
+                "norito_native",
+                "--",
+                "replay" if previous is not None else "produce",
+                image,
+                core,
+                ofuda,
+                base,
+                bundle,
+            ],
+            cwd=ROOT,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    if result.returncode:
+        raise ValueError((work / "saniwa.log").read_text(errors="replace")[-4000:])
+    data = json.loads(bundle.read_bytes())
+    return bundle, {
+        "image_sha256": data["image_sha256"],
+        "core_sha256": data["core_sha256"],
+        "source_certificate": data["source_certificate"],
+        "entries": sorted(data["evidence"]),
+        "bundle_sha256": sha(bundle.read_bytes()),
+    }
+
+
+def run(args):
+    with tempfile.TemporaryDirectory(prefix="norito-saniwa-") as directory:
+        work = Path(directory)
+        image = work / "library.dylib"
+        ofuda, core = snapshot_source(work / "source", args.ofuda, args.core)
+        shutil.copyfile(args.image, image)
+        core.write_bytes(core.read_bytes().removesuffix(b"\n"))
+        cert = json.loads(ofuda.read_bytes())
+        require(
+            cert["package"]["name"] == "norito"
+            and cert["package"]["kind"] == "lib"
+            and cert["core"] == digest("core", core.read_bytes())
+            and cert["summary"]["total"] == cert["summary"]["proved"]
+            and not cert["assumptions"]
+            and not any(cert["capabilities"].values()),
+            "requires the matching proved, capability-free Norito source certificate",
+        )
+        # Fresh source replay authenticates the claimed source closure and totality.
+        subprocess.run(
+            [args.kamotsu.resolve(), "--package", PACKAGE, "verify", ofuda, core],
+            cwd=ROOT,
+            check=True,
+            env=dict(os.environ, KAMOTSU_JOBS=os.getenv("KAMOTSU_JOBS", "10")),
+        )
+        bundle, result = native_evidence(
+            image, core, ofuda, work / "native", args.evidence if args.mode == "replay" else None
+        )
+        if args.mode == "produce":
+            args.evidence.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=args.evidence.parent, delete=False) as tmp:
+                path = Path(tmp.name)
+                try:
+                    with bundle.open("rb") as src:
+                        shutil.copyfileobj(src, tmp)
+                    tmp.close()
+                    path.replace(args.evidence)
+                finally:
+                    path.unlink(missing_ok=True)
+        print(f"Accepted {len(result['entries'])} native A2 objects for {result['source_certificate']}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("mode", choices=["produce", "replay"])
+    for key in ("image", "core", "ofuda", "evidence"):
+        p.add_argument("--" + key, type=Path, required=True)
+    p.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
+    run(p.parse_args())

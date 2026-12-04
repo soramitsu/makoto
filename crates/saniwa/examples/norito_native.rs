@@ -1,0 +1,226 @@
+//! Produce or independently replay A2 evidence for native Norito functions.
+use makoto_base::{DigestKind, digest};
+use saniwa::{Base, GeneratedGoals, Verdict, check_many, produce};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const DEFS: &str = "import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\nend\nend MakotoPkg\n";
+
+/// The verifier-owned lifter regenerates these solely from the Mach-O and Core.
+#[derive(Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+enum Goal {
+    Unit {
+        address: u64,
+        offset: usize,
+    },
+    Equivalent {
+        address: u64,
+        binders: usize,
+        proposition: String,
+    },
+}
+
+impl Goal {
+    fn address(&self) -> u64 {
+        match self {
+            Self::Unit { address, .. } | Self::Equivalent { address, .. } => *address,
+        }
+    }
+
+    fn statement_and_script(&self, data: &[u8]) -> Result<(String, String), String> {
+        match self {
+            Self::Unit { offset, .. } => {
+                let end = offset.checked_add(8).ok_or("invalid file offset")?;
+                let code = data.get(*offset..end).ok_or("truncated routine")?;
+                let mov = u32::from_le_bytes(code[..4].try_into().unwrap());
+                let ret = u32::from_le_bytes(code[4..].try_into().unwrap());
+                Ok((unit_statement(mov, ret), "intro regs sp mem\nrfl".into()))
+            }
+            Self::Equivalent {
+                binders,
+                proposition,
+                ..
+            } => {
+                // Introduce the universally quantified ABI inputs while retaining
+                // the let-bound SSA definitions for reduction and simplification.
+                let inputs = (0..*binders)
+                    .map(|i| format!("x{i}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Ok((
+                    proposition.clone(),
+                    format!("intro {inputs}\nfirst | rfl | (simp +zetaDelta <;> grind)"),
+                ))
+            }
+        }
+    }
+}
+
+fn unit_statement(mov: u32, ret: u32) -> String {
+    // MOVZ into W0 zero-extends into X0. RET X30 preserves SP and memory.
+    format!(
+        "∀ (regs : Fin 31 → BitVec 64) (sp : BitVec 64) (mem : BitVec 64 → BitVec 8),\n  \
+        let mov : BitVec 32 := {mov}\n  \
+        let ret : BitVec 32 := {ret}\n  \
+        let after := fun (i : Fin 31) => if i = 0 then (((mov >>> 5) &&& 65535).zeroExtend 64) else regs i\n  \
+        (if mov &&& 0xffe0001f == 0x52800000 && ret == 0xd65f03c0 then some (after 30, after, sp, mem) else none) =\n  \
+        some (regs 30, (fun i => if i = 0 then 0 else regs i), sp, mem)"
+    )
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bundle {
+    image_sha256: String,
+    core_sha256: String,
+    source_certificate: String,
+    /// Each value preserves the exact canonical bytes of a Saniwa A2 object.
+    evidence: BTreeMap<String, String>,
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn run(
+    mode: &str,
+    image: &Path,
+    core: &Path,
+    ofuda: &Path,
+    work: &Path,
+    evidence: &Path,
+) -> Result<(), String> {
+    let data = read(image)?;
+    let image_hash = format!("{:x}", Sha256::digest(&data));
+    let core_hash = format!("{:x}", Sha256::digest(read(core)?));
+    let certificate = digest(DigestKind::Ofuda, &read(ofuda)?);
+    let ofuda_hash = certificate.to_hex();
+    let source_certificate = certificate.to_string();
+
+    let emitter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/native/saniwa/goals.py");
+    let output = Command::new("python3")
+        .arg("-I")
+        .arg(emitter)
+        .args([image, core])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    let records: BTreeMap<String, Goal> =
+        serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    let mut records: Vec<_> = records.into_iter().collect();
+    records.sort_unstable_by_key(|(_, g)| g.address());
+    if records.is_empty()
+        || records
+            .windows(2)
+            .any(|pair| pair[0].1.address() == pair[1].1.address())
+    {
+        return Err("missing or duplicate native locations".into());
+    }
+    let mut goals = String::from("import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n\n");
+    let mut ids = Vec::new();
+    let mut scripts = Vec::new();
+    for (i, (_, goal)) in records.iter().enumerate() {
+        let (prop, script) = goal.statement_and_script(&data)?;
+        let addr = goal.address();
+        ids.push(format!(
+            "native_{image_hash}_{core_hash}_{ofuda_hash}::pc{addr}#s1.assert.1"
+        ));
+        scripts.push(script);
+        goals.push_str(&format!("def G{} : Prop :=\n  {prop}\n\n", i + 1));
+    }
+    goals.push_str("end MakotoPkg.Goals\n");
+    let base = Base::build_generated(
+        work,
+        DEFS,
+        GeneratedGoals {
+            text: &goals,
+            ids: &ids,
+        },
+    )
+    .map_err(|e| format!("native goal generation failed: {e:?}"))?;
+
+    let bundle: Bundle = if mode == "produce" {
+        let mut objects = BTreeMap::new();
+        for (((name, _), id), script) in records.iter().zip(&ids).zip(scripts) {
+            println!("Producing {name}");
+            let object = produce(&base, id, &script).map_err(|e| format!("{name}: {e:?}"))?;
+            let bytes = object.evidence.encode().map_err(|e| format!("{e:?}"))?;
+            objects.insert(
+                name.clone(),
+                String::from_utf8(bytes).map_err(|e| e.to_string())?,
+            );
+        }
+        Bundle {
+            image_sha256: image_hash,
+            core_sha256: core_hash,
+            source_certificate,
+            evidence: objects,
+        }
+    } else {
+        let bundle: Bundle = serde_json::from_slice(&read(evidence)?).map_err(|e| e.to_string())?;
+        if bundle.image_sha256 != image_hash
+            || bundle.core_sha256 != core_hash
+            || bundle.source_certificate != source_certificate
+            || bundle.evidence.len() != records.len()
+        {
+            return Err("native evidence bundle does not match the inputs".into());
+        }
+        bundle
+    };
+    let jobs = records
+        .iter()
+        .zip(&ids)
+        .map(|((name, _), id)| {
+            let object = bundle
+                .evidence
+                .get(name)
+                .ok_or_else(|| format!("missing evidence for {name}"))?;
+            Ok((id.as_str(), object.as_bytes()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let verdicts = check_many(&base, &jobs);
+    if verdicts.len() != records.len() {
+        return Err("incomplete Saniwa replay".into());
+    }
+    for ((name, goal), verdict) in records.iter().zip(verdicts) {
+        match verdict {
+            Verdict::Accepted { axioms }
+                if axioms.iter().all(|a| {
+                    matches!(a.as_str(), "propext" | "Quot.sound" | "Classical.choice")
+                }) =>
+            {
+                println!(
+                    "Saniwa accepted {name} at {:#x}, axioms {axioms:?}",
+                    goal.address()
+                )
+            }
+            verdict => return Err(format!("{name}: {}", verdict.to_json())),
+        }
+    }
+    if mode == "produce" {
+        let bytes = serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?;
+        fs::write(evidence, bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let [mode, image, core, ofuda, work, evidence] = args.as_slice() else {
+        return Err(
+            "usage: norito_native produce|replay IMAGE CORE OFUDA PRIVATE_BASE BUNDLE".into(),
+        );
+    };
+    let mode = mode
+        .to_str()
+        .filter(|m| matches!(*m, "produce" | "replay"))
+        .ok_or("invalid mode")?;
+    run(mode, image, core, ofuda, work, evidence)
+}

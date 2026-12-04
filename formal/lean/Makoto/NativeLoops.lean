@@ -43,6 +43,24 @@ def copy (m : Nat → Byte) (s d : Nat) : Nat → (Nat → Byte)
   | 0 => m
   | n + 1 => copy (put m d (m s)) (s + 1) (d + 1) n
 
+/-- Snapshot semantics of memmove from a contiguous range in the same memory. -/
+def move (m : Nat → Byte) (src dst count : Nat) : Nat → Byte :=
+  fun i => if dst ≤ i ∧ i < dst + count then m (src + (i - dst)) else m i
+
+/-- Moving a range with a pending suffix right by at most its prefix length
+overwrites every old suffix byte. Move the prefix now and write the suffix
+from its live source at its final address. The guarded disjointness preserves
+that source through the prefix move. Equality holds at every memory address. -/
+theorem relocate_suffix (m : Nat → Byte) (src start pre n shift : Nat)
+    (covered : shift ≤ pre)
+    (live : src + n ≤ start + shift ∨ start + shift + pre + n ≤ src) :
+    move (move m src (start + pre) n) start (start + shift) (pre + n) =
+      move (move m start (start + shift) pre) src (start + shift + pre) n := by
+  funext i
+  simp only [move]
+  repeat' split
+  all_goals first | rfl | omega | (congr 1 <;> omega)
+
 private theorem split (m : Nat → Byte) (a k n : Nat) :
     read m a (k + n) = read m a k ++ read m (a + k) n := by
   induction k generalizing a with

@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Prove defined-input equivalence of selected checked Core functions and linked ARM64 entries."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+from core_arm import run as machine
+from core_expr import Terms, Unsupported
+from core_memory import OptionalReturn, RecordObservable, Slice, StructReturn
+from core_source import Core, contract_domain, inputs, width
+from core_stack import Calls
+from macho import Image
+
+ROOT = Path(__file__).resolve().parents[2]
+FORMAL = ROOT / "formal/lean"
+SELECTED = {
+    "sha2::rotate_right",
+    "sha512::rotate_right",
+    "simdutf8::equal_byte",
+    "simdutf8::utf8_block",
+    "frame::extend_crc",
+    "frame::write_word",
+    "frame::read_word",
+    "collections::can_advance",
+    "frame::payload_start",
+    "literal::digit",
+    "payload::fits",
+    "payload::scalar_width",
+    "payload::unicode_scalar",
+    "payload::varint_width",
+    "payload::read_signed",
+    "payload::write_signed",
+    "payload::read_nonzero",
+    "payload::read_char",
+    "payload::write_word",
+    "payload::read_word",
+    "payload::put_le",
+    "payload::get_le",
+    "payload::write_nonzero",
+    "payload::write_char",
+    "payload::length_size",
+    "payload::write_bool",
+    "payload::read_bool",
+    "payload::prefix_width",
+    "payload::array_stride",
+    "payload::read_tag",
+    "payload::write_tag",
+    "encoder::start",
+    "encoder::write_word",
+    "encoder::write_wide",
+    "encoder::write_nonzero",
+    "encoder::write_char",
+    "encoder::write_tag",
+    "encoder::begin_field",
+    "payload::begin_field",
+    "payload::read_wide",
+    "payload::write_wide",
+    "text::length",
+}
+
+
+# These formulas close by ordinary Lean simplification and congruence/arithmetic.
+# Requiring this proof mode prevents an unnoticed downgrade to native evaluation.
+KERNEL = {
+    "simdutf8::equal_byte",
+    "collections::can_advance",
+    "payload::fits",
+    "payload::scalar_width",
+    "payload::unicode_scalar",
+    "payload::array_stride",
+    "text::length",
+    "payload::write_bool",
+}
+LRAT = "bv_decide (config := { binaryProofs := false, trimProofs := false, timeout := 120 })"
+
+
+CONTRACT_SCOPED = {"payload::put_le", "payload::get_le"}
+CALLERS = {
+    "payload::read_signed": ("read_word",),
+    "payload::read_char": ("read_word",),
+    "payload::read_nonzero": ("read_word",),
+    "payload::read_tag": ("read_word", "get_prefix"),
+    "payload::write_tag": ("put_prefix",),
+    "encoder::write_wide": ("write_wide",),
+    "encoder::write_tag": ("put_prefix",),
+}
+
+
+def equivalence(core, fid, data, address, image):
+    """Construct the typed Core-to-machine equivalence using both symbolic interpreters."""
+    fn = core["fns"][fid]
+    t = Terms()
+    values, regs, dom = inputs(core, fn, t)
+    name = fn["name"]["module"] + "::" + fn["name"]["name"]
+    calls = Calls(core, image, t, CALLERS[name]) if name in CALLERS else None
+    source = Core(core, t, calls)
+    struct = isinstance(fn["ret"], dict) and "Struct" in fn["ret"]
+    observe_unit = isinstance(regs.get(-1), Slice) and regs[-1].mutable and (fn["ret"] == "Unit" or struct)
+    if isinstance(regs.get(-1), Slice) and regs[-1].mutable and not (observe_unit or "Option" in fn["ret"]):
+        raise Unsupported("no observer for this mutable-slice return type")
+    # For width-parametric loops the Core contract proves their structural
+    # bound, while a raw out-of-contract call can take arbitrarily many steps.
+    contract = contract_domain(fn, t, values, dom) if name in CONTRACT_SCOPED else None
+    initial = contract if contract is not None else dom
+    record = regs.get(-5)
+    if record and not (fn["ret"] == "Unit" or struct):
+        raise Unsupported("mutable aggregate with non-unit return")
+    paths = source.run(fid, values, initial, observe_unit=observe_unit, observe_record=record)
+    if not paths:
+        raise Unsupported("no Core return")
+    opt = OptionalReturn(core, fn["ret"]) if isinstance(fn["ret"], dict) and "Option" in fn["ret"] else None
+    if isinstance(fn["ret"], dict) and "Struct" in fn["ret"]:
+        opt = StructReturn(core, fn["ret"])
+    if record and struct and opt.size > 16:
+        raise Unsupported("separate indirect return slot and mutable record")
+    if opt:
+        opt.start(t, regs)
+    if record:
+        opt = RecordObservable(opt, record[1])
+    sw = opt.width if opt else 8 if observe_unit else width(fn["ret"])
+    if (record or struct) and observe_unit:
+        sw += 8
+    source_ok, source_val = t.outcomes(paths, sw)
+    unit = fn["ret"] == "Unit"
+    nw = 1 if unit and not (observe_unit or record) else max(8, sw)
+    normal, rejected = machine(data, regs, t, initial, nw, unit, address, image, opt, calls, observe_unit)
+    if calls is not None and (
+        calls.source_used != calls.names.keys() or calls.target_used != calls.names.keys()
+    ):
+        raise Unsupported("corresponding calls to every abstracted callee required")
+    if not normal:
+        raise Unsupported("no native return: " + ", ".join(rejected))
+    mach_ok, mach_val = t.outcomes(normal, nw)
+    equal = t.op(t.resize(source_val, nw), "==", mach_val)
+    matches = t.either(t.no(source_ok), t.both(mach_ok, equal))
+    if contract is None:
+        contract = contract_domain(fn, t, values, dom)
+    total = t.either(t.no(contract), source_ok)
+    result = t.both(total, t.both(t.no(source.unfinished), matches))
+    return t, result, rejected
+
+
+def obligation(core, fid, data, address, image):
+    t, result, rejected = equivalence(core, fid, data, address, image)
+    fn = core["fns"][fid]
+    name = fn["name"]["module"] + "::" + fn["name"]["name"]
+    tactic = "first | rfl | (simp +zetaDelta <;> grind)" if name in KERNEL else LRAT
+    return t.theorem(f"entry{fid}", result, tactic), rejected
+
+
+def check_one(core, image, fid, addr, body, dest, cadical, archive=None):
+    name = core["fns"][fid]["name"]
+    fqn = name["module"] + "::" + name["name"]
+    theorem, excluded = obligation(core, fid, body, addr, image)
+    module = "CoreNative" + str(fid)
+    file = dest / (module + ".lean")
+    audit = Path(__file__).with_name("core_axioms.lean.inc").read_text()
+    allow_native = "false" if fqn in KERNEL else "true"
+    file.write_text(
+        "import Std.Tactic.BVDecide\nimport Lean\n"
+        "set_option maxRecDepth 65536\nset_option maxHeartbeats 400000\n"
+        "set_option linter.unusedVariables false\n"
+        + theorem
+        + audit
+        + f"\nrun_cmd checkCoreAxioms `entry{fid} {allow_native}\n"
+    )
+    refutation = dest / module
+    refutation.mkdir()
+    env = dict(
+        os.environ,
+        LEAN_PATH=str(dest),
+        MAKOTO_CORE_LRAT_DIR=str(refutation),
+        MAKOTO_CORE_CADICAL=str(cadical),
+    )
+    env.pop("MAKOTO_CORE_REPLAY_DIR", None)
+    if archive is not None:
+        env["MAKOTO_CORE_REPLAY_DIR"] = str(archive / module)
+        # Never run a SAT search in replay. The checked wrapper returns only
+        # a refutation matching Lean's freshly bit-blasted goal.
+        env.pop("MAKOTO_CORE_CADICAL", None)
+    solver = Path(__file__).with_name("core_lrat.py").resolve()
+    print(f"Checking {fqn} at {addr:#x}", flush=True)
+    subprocess.run(
+        [
+            "lean",
+            "-j1",
+            f"-Dsat.solver={solver}",
+            "-DwarningAsError=true",
+            "-R",
+            str(dest),
+            "-o",
+            str(dest / (module + ".olean")),
+            str(file),
+        ],
+        cwd=FORMAL,
+        check=True,
+        env=env,
+    )
+    subprocess.run(["leanchecker", module], cwd=FORMAL, check=True, env=env)
+    result = {
+        "id": fid,
+        "name": fqn,
+        "address": addr,
+        "bytes": len(body),
+        "machine_sha256": hashlib.sha256(body).hexdigest(),
+        "excluded_paths": excluded,
+        "proof": "lean-kernel" if fqn in KERNEL else "lean-and-lrat",
+    }
+    result["obligation_sha256"] = hashlib.sha256(file.read_bytes()).hexdigest()
+    if fqn in CONTRACT_SCOPED:
+        result["domain"] = "all ABI-valid inputs satisfying the Core preconditions"
+    if fqn in CALLERS:
+        result["requires_entries"] = ["payload::" + n for n in CALLERS[fqn]]
+    if fqn not in KERNEL:
+        from core_lrat import replay
+
+        problem, proof = refutation / "problem.cnf", refutation / "refutation.lrat"
+        replay(problem, proof)
+        result["cnf_sha256"] = hashlib.sha256(problem.read_bytes()).hexdigest()
+        result["lrat_sha256"] = hashlib.sha256(proof.read_bytes()).hexdigest()
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--core", required=True, type=Path)
+    p.add_argument("--object", required=True, type=Path)
+    p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--replay", type=Path, help="recheck a previous report's LRAT evidence without SAT search")
+    p.add_argument("--only", action="append", choices=sorted(SELECTED))
+    args = p.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    out = args.output.resolve()
+    data = args.core.read_bytes()
+    core = json.loads(data)
+    img = Image(args.object)
+    entries = img.core_entries(core)
+    wanted = set(args.only or SELECTED)
+    dependencies = {callee for name in wanted for callee in CALLERS.get(name, ())}
+    if "write_wide" in dependencies:
+        wanted.add("payload::write_wide")
+    if "read_word" in dependencies or "get_prefix" in dependencies:
+        wanted.add("payload::read_word")
+    archive = None
+    retained = {}
+    if args.replay:
+        old = json.loads(args.replay.read_bytes())
+        if (
+            old["image_sha256"] != hashlib.sha256(img.data).hexdigest()
+            or old["core_sha256"] != hashlib.sha256(data).hexdigest()
+        ):
+            raise ValueError("replay artifact identity mismatch")
+        retained = {entry["name"]: entry for entry in old["entries"]}
+        if len(retained) != len(old["entries"]) or not wanted <= retained.keys():
+            raise ValueError("missing or duplicate replay entries")
+        directory = Path(old["proof_directory"])
+        if not directory.name.startswith("proofs-") or str(directory) != directory.name:
+            raise ValueError("invalid proof directory")
+        archive = (args.replay.resolve().parent / directory).resolve()
+    results = []
+    seen = set()
+    prefix = subprocess.check_output(["lean", "--print-prefix"], cwd=FORMAL, text=True).strip()
+    cadical = Path(prefix) / "bin/cadical"
+    # Publish only completed evidence. Independent simultaneous runs have separate directories.
+    with tempfile.TemporaryDirectory(dir=out, prefix=".staging-") as scratch:
+        dest = Path(scratch) / "proofs"
+        dest.mkdir()
+        # These independently lifted external lemmas share this exact image and Core.
+        if "put_prefix" in dependencies:
+            from length_write import run as write_prefixes
+
+            external = write_prefixes(img, core, dest / "write-prefix-dependency")
+            if "payload::put_prefix" not in external:
+                raise ValueError("missing put_prefix proof")
+        if "get_prefix" in dependencies:
+            from length_read import run as read_prefixes
+
+            external = read_prefixes(img, core, dest / "read-prefix-dependency")
+            if "payload::get_prefix" not in external:
+                raise ValueError("missing get_prefix proof")
+        selected = []
+        for fid, (addr, body) in entries.items():
+            n = core["fns"][fid]["name"]
+            name = n["module"] + "::" + n["name"]
+            if name in wanted:
+                if name in seen:
+                    raise ValueError(f"duplicate Core function {name}")
+                seen.add(name)
+                selected.append((name, fid, addr, body))
+
+        def verify_entry(arguments):
+            name, fid, addr, body = arguments
+            row = check_one(core, img, fid, addr, body, dest, cadical, archive)
+            if archive and retained[name] != row:
+                raise ValueError(f"regenerated evidence metadata mismatch for {name}")
+            return row
+
+        # Dependencies above have their own proofs. Per-entry modules can be
+        # checked concurrently, and map retains the Core order in the manifest.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(verify_entry, selected))
+        if wanted != seen:
+            raise ValueError("missing functions: " + str(wanted - seen))
+        # The report commits to both the exact artifacts and the retained proof directory.
+        final = out / ("proofs-" + Path(scratch).name.removeprefix(".staging-"))
+        report = {
+            "image_sha256": hashlib.sha256(img.data).hexdigest(),
+            "core_sha256": hashlib.sha256(data).hexdigest(),
+            "domain": "all ABI-valid inputs satisfying the Core preconditions, plus every other normal Core return unless an entry specifies its domain",
+            "proof_directory": final.name,
+            "entries": results,
+        }
+        manifest = Path(scratch) / "core-results.json"
+        manifest.write_text(json.dumps(report, indent=2) + "\n")
+        dest.rename(final)
+        manifest.replace(out / "core-results.json")
+    print(f"Accepted {len(results)} complete ABI entries", flush=True)
+
+
+if __name__ == "__main__":
+    main()

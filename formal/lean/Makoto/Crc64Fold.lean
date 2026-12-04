@@ -48,7 +48,8 @@ private theorem reconstruct (x : Word) : selectBits (BitVec.twoPow 64) x 64 = x 
   rw [image_bit x j 64 hj (by decide)]
   simp [hj]
 
-private theorem linear_ext {w : Nat} (f g : Word → BitVec w)
+/-- Two XOR-linear maps agree on every 64-bit word if they agree on its 64 basis bits. -/
+theorem linear_ext {w : Nat} (f g : Word → BitVec w)
     (hf : ∀ x y, f (x ^^^ y) = f x ^^^ f y) (hg : ∀ x y, g (x ^^^ y) = g x ^^^ g y)
     (bits : ∀ i : Fin 64, f (BitVec.twoPow 64 i) = g (BitVec.twoPow 64 i)) (x : Word) :
     f x = g x := by
@@ -83,12 +84,14 @@ private theorem select_single {w : Nat} (b : Nat → BitVec w) (i : Fin 64) (n :
       simp only [selectBits, BitVec.getLsbD_twoPow, i.isLt, eq, decide_true,
         decide_false, Bool.true_and, Bool.false_eq_true, if_false, ih, cmp]
 
-private theorem clmul_basis (i : Fin 64) (k : Word) :
+/-- A carry-less product with a single set bit shifts its other operand. -/
+theorem clmul_basis (i : Fin 64) (k : Word) :
     clmul (BitVec.twoPow 64 i) k = k.setWidth 128 <<< i.val := by
   rw [clmul, select_single]
   simp only [i.isLt, if_true]
 
-private theorem clmul_xor (x y k : Word) :
+/-- Carry-less multiplication distributes over XOR in its first operand. -/
+theorem clmul_xor (x y k : Word) :
     clmul (x ^^^ y) k = clmul x k ^^^ clmul y k := select_bits_xor _ x y 64
 
 def lo (x : Wide) : Word := x.setWidth 64

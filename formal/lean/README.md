@@ -136,6 +136,26 @@ The seven package fixtures cover 80 selected obligations for representative Core
 
 The audit runs in a fresh process per fixture or wrapper. It collects dependencies through theorem bodies, checks the kernel's allowed set of `propext`, `Quot.sound` and `Classical.choice`, and checks the kinds and safety of reachable auxiliary declarations. Separate generated modules give the wrapper audit the actual base import graph. The package fixtures combine representative definitions and proofs in one module and their generated-style definitions are included in the auxiliary walk. Serialized A2 export and replay belong to Saniwa.
 
+## Grouped CRC64 copies on ARM64
+
+The source audit checks the eight-lane helper, including the 128-byte snapshot, compiler fence, conditional copy and lane indices. It checks both calls and their pointer and length updates in the 256-byte stride. The [memory and lane proofs](audit/Crc64Copy.lean) show that, when the full 256-byte source and destination ranges are disjoint, the two stores copy the original bytes, preserve memory outside the destination and feed each lane its original block. They reuse the checked CRC64 polynomial coefficients. The ordinary gate replays the proof with leanchecker. The model assumes valid, stable buffers with representable addresses and the target’s byte order and intrinsic semantics. The C compiler remains trusted.
+
+## Norito literal CRC-16
+
+The native CRC-16 audit proves the slicing-by-four tables and 128-bit carry-less products equal the eight MSB-first bit steps with polynomial `0x1021`. The block proof covers seed placement, wire byte order, any number of complete blocks and the final tail. The C source check regenerates the table basis, compares all 1,024 entries and checks the table loops, PMULL and PCLMULQDQ expressions, seed and tail against the model. The ordinary `check.sh` gate includes these checks and independent kernel replay.
+
+To compare the native proof with the actual package contract and the Rust reference, run the following from the Makoto repository root. The command regenerates the selected package’s Lean definitions through Kamotsu and Ukehi in a temporary directory and runs leanchecker on the resulting proof.
+
+```sh
+python3 formal/lean/audit/check_norito_crc16.py --package libraries/norito --iroha ../iroha
+```
+
+The theorem identifies Norito’s generated `literal::crc` for every byte list, including a tag, the colon byte and a body. The Rust check compares the complete checksum function and its parameters with that recurrence. The compiled C implementation relies on the target’s fixed-width operations, byte ordering, intrinsic semantics and C compiler. Checked native tests exercise those implementation assumptions. The public parser and formatter retain their own package contracts.
+
+## Linked Norito ARM64 verification
+
+The [native verification guide](../native/README.md) covers the checks on the linked Mach-O library and the exact executable used for the prevalidated String benchmark. Its report distinguishes package-wide stack and control-flow invariants from the functional proofs available for each entry.
+
 ## A1 wording
 
 A1 §6.2 specifies both Boolean arm tests. The decision-instance list in §7 mentions “tests `b = true`”. The false-first Boolean fixture uses Lean's structural instance for `b = false` and checks the value of each arm. Writing “tests `b = true` and `b = false`” in §7 would make that instance choice explicit. All tested positive A1 forms elaborate on the pinned toolchain.
