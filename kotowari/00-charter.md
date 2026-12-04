@@ -227,7 +227,7 @@ its own admission boundary.
 | **Fumi** 文 | Documentation generator | untrusted |
 | **Kagura** 神楽 | Debugger | untrusted |
 
-Linker driver, registry: see the decision log for naming; neither exists in 0.1.
+The 0.1 package manager resolves version ranges from local registry snapshots. A hosted registry and a linker driver have pending names in the decision log.
 
 ## 6. Relationship to Kotodama, Norito, IVM and Iroha
 

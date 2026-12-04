@@ -60,6 +60,9 @@ and produces an Ofuda.
 | `kamotsu generate --inputs-digest` | print the raw SHA-256 pin for the declared input tree | yes |
 | `kamotsu fetch [--root NAME] [--catalog FILE] [--online]` | import exact Git sources for a root, or verify and refill an existing source lock | yes |
 | `kamotsu update NAME --catalog FILE (--preview \| --apply DIGEST) [--online]` | review the named package update or apply the reviewed proposal | yes |
+| `kamotsu registry digest FILE` | print the order-independent digest of a local registry snapshot | yes |
+| `kamotsu fetch --index FILE --root NAME [--version RANGE] [--expect-index DIGEST] [--online]` | select compatible versions and pin the complete root | yes |
+| `kamotsu update NAME --index FILE [--expect-index DIGEST] (--preview \| --apply DIGEST) [--online]` | review or apply a targeted registry update | yes |
 | `kamotsu bundle export DIR` | export the full pinned source graph to a new directory | yes |
 | `kamotsu bundle verify DIR [--expect-source-lock DIGEST]` | rehash a portable bundle, check manifest edges and report the linked source tree and Core digest | yes |
 | `kamotsu plan\|build --workspace [--member <path>]...` | plan or build the selected workspace members with their individual package settings | yes |
@@ -163,7 +166,7 @@ allow_unproven_assumptions = false
 io = true
 ```
 
-Unknown tables, keys, registry dependencies and invalid values are errors. `[package]`
+Unknown tables, keys and invalid values are errors. `[package]`
 and `[toolchain]` are required; `[verification]` and `[capabilities]` are optional, and an
 absent `[verification]` key adds no requirement (the bootstrap floor of §5 applies
 regardless). A package name is an ASCII letter followed by ASCII letters, digits, `_` or `-`,
@@ -237,8 +240,7 @@ For a library, `build --release` publishes the canonical linked Core bytes under
 `target/release/<name>`, a certificate and the complete evidence bundle. The internal
 empty entry belongs to the generated Core and is omitted from the source inventory.
 The certificate declares no executable entry point. Each consuming binary independently
-proves its linked closure and rebuilds its executable. Native library ABIs and registry
-dependencies remain on the 0.2 roadmap.
+proves its linked closure and rebuilds its executable. Native library ABIs remain on the 0.2 roadmap.
 
 The producer and verifier resolve every dependency from its declaring manifest and
 apply each dependency's policy to its own grants, interfaces and examples in its
@@ -297,6 +299,48 @@ The tool exports linear `memory` and a `generate() -> ()` function. It runs in t
 | `kamotsu.write(path_ptr, path_len, src_ptr, length)` | Replace a declared output buffer with `length` bytes, returning that length. The generator must supply every declared output. |
 
 An undeclared path traps and discards the run. The guest has no WASI imports or access to host paths, environment variables, processes, network, clocks or randomness. Each run permits up to 8 MiB of tool bytes, 32 MiB of input, 16 MiB of output, 32 MiB of guest memory, 64 MiB of cumulative host I/O and 50 million units of execution fuel.
+
+### Registry version ranges
+
+A dependency can select a version from a named registry. Each root resolves against one local index snapshot. The package name and registry identify the dependency. Versions in the index are stable `MAJOR.MINOR.PATCH` releases. Requirements use Cargo-style semantic version ranges, including caret, tilde, wildcards, exact versions and comma-separated comparisons.
+
+```toml
+[dependencies]
+sha2 = { registry = "example", version = "~0.1" }
+```
+
+An index is TOML with `format = 1`, a `registry` name and one `[[packages]]` record per release. Each record carries `name`, `version`, a GitHub HTTPS `url`, the full Git `revision`, and the tracked-file `sha256` from the exact-pin catalog format. Optional `yanked = true` excludes that release from new selections. All versions of a package share its Git origin. Dependency declarations come from the manifests in the verified commits.
+
+This one-package index selects a SHA-2 release from the library catalog. Put the
+index beside the `sha2/` Git checkout for offline acquisition.
+
+```toml
+format = 1
+registry = "example"
+
+[[packages]]
+name = "sha2"
+version = "0.1.0"
+url = "https://github.com/soramitsu/makoto-sha2.git"
+revision = "b6d8dbc248bc61a219b3a70238fa664677696983"
+sha256 = "cca5848df52dfe334ee01713e741722006c0d11e9e96728f06701b9694830235"
+```
+
+```sh
+kamotsu registry digest index.toml
+INDEX_DIGEST=sha256:e52045db17fb94d2ed3139f9921cc54080ca527006e03b1777ac0ac6bdacdf2e
+mkdir consumer
+kamotsu --package consumer fetch --index index.toml --expect-index "$INDEX_DIGEST" --root sha2 --version '~0.1'
+kamotsu --package consumer plan --release
+kamotsu --package consumer update sha2 --index next.toml --expect-index "$NEXT_DIGEST" --preview
+kamotsu --package consumer update sha2 --index next.toml --expect-index "$NEXT_DIGEST" --apply "$PROPOSAL_DIGEST"
+```
+
+Set `INDEX_DIGEST` and `NEXT_DIGEST` to the digests of snapshots you trust. The digest command identifies a snapshot for review. Kamotsu canonicalizes entries before hashing, so TOML field and record order have no effect. An existing lock supplies the expected digest for its own snapshot. A changed index requires an explicitly reviewed digest.
+
+Kamotsu tries eligible versions in descending numeric order and backtracks when transitive requirements disagree. A targeted update holds other existing pins fixed. A locked or yanked historical release can be reproduced from its exact pin. An unsatisfied diamond reports each declaring manifest field, range and dependency path. A failed resolution leaves the previous source lock intact.
+
+Source lock format 2 records the registry name, index digest, root requirement, exact selected versions and each manifest edge. Builds and portable verification check the selected versions and requirements against the bundled sources offline. Registry publication and publisher signatures are separate services.
 
 ## 4. `Kamotsu.lock`
 
@@ -418,7 +462,7 @@ the table calls "not accepted" or "rejected" without qualification — `memory_s
 The outline's sample manifest therefore fails as written, on `verified_codegen = true`, even
 with every proof accepted. That is the intended behaviour: the gate refuses claims the
 toolchain cannot back. (As written it is also not a 0.1 manifest: it has no `[toolchain]`
-table, registry version dependencies, and capability names that 0.1 does not define.)
+table, its dependency versions omit the registry name, and it uses undefined capability names.)
 
 ## 6. Ofuda
 

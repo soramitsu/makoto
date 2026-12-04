@@ -7,7 +7,34 @@ use makoto_base::{digest, Digest, DigestKind};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path};
 
-type Edges = BTreeMap<String, BTreeMap<String, String>>;
+type Edges = BTreeMap<String, BTreeMap<String, graph::DependencyRequest>>;
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RegistrySelection {
+    pub name: String,
+    pub index_digest: Digest,
+    pub root_requirement: String,
+    pub versions: BTreeMap<String, String>,
+}
+
+impl RegistrySelection {
+    fn check_range(&self, package: &str, requirement: &str) -> Result<(), String> {
+        let version = self.versions.get(package).ok_or_else(|| {
+            format!(
+                "registry `{}` has no selected version for `{package}`",
+                self.name
+            )
+        })?;
+        if !ofuda::VersionRange::parse(requirement)?.matches(version) {
+            return Err(format!(
+                "{package} {version} does not satisfy `{requirement}` in registry `{}`",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -16,27 +43,53 @@ pub(crate) struct SourceLock {
     pub root: String,
     pub packages: BTreeMap<String, Pin>,
     pub edges: Edges,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<RegistrySelection>,
 }
 
 impl SourceLock {
-    pub(crate) fn new(root: &str, packages: BTreeMap<String, Pin>, edges: Edges) -> Self {
-        Self {
-            format: 1,
+    pub(crate) fn new(
+        root: &str,
+        packages: BTreeMap<String, Pin>,
+        edges: Edges,
+        registry: Option<RegistrySelection>,
+    ) -> Result<Self, String> {
+        let lock = Self {
+            format: if registry.is_some() { 2 } else { 1 },
             root: root.into(),
             packages,
             edges,
-        }
+            registry,
+        };
+        lock.validate()?;
+        Ok(lock)
     }
 
     pub fn resolve(
         root: &str,
         acquire: impl FnMut(&str) -> Result<(Pin, graph::Node), String>,
     ) -> Result<Self, String> {
+        Self::resolve_with(root, None, acquire)
+    }
+
+    pub fn resolve_registry(
+        root: &str,
+        registry: RegistrySelection,
+        acquire: impl FnMut(&str) -> Result<(Pin, graph::Node), String>,
+    ) -> Result<Self, String> {
+        Self::resolve_with(root, Some(&registry), acquire)
+    }
+
+    fn resolve_with(
+        root: &str,
+        registry: Option<&RegistrySelection>,
+        acquire: impl FnMut(&str) -> Result<(Pin, graph::Node), String>,
+    ) -> Result<Self, String> {
         if !ofuda::names::is_package_name(root) {
             return Err(format!("invalid root package name `{root}`"));
         }
-        let graph =
-            graph::pinned_graph(root, None, acquire).map_err(|e| e.diagnostics.render(&e.map))?;
+        let graph = graph::pinned_graph(root, None, registry, acquire)
+            .map_err(|e| e.diagnostics.render(&e.map))?;
         Ok(graph.source_lock.expect("a pinned graph has a source lock"))
     }
 
@@ -53,26 +106,64 @@ impl SourceLock {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let text = std::str::from_utf8(bytes).map_err(|e| format!("invalid {LOCK_FILE}: {e}"))?;
         let lock: Self = toml::from_str(text).map_err(|e| format!("invalid {LOCK_FILE}: {e}"))?;
-        if lock.format != 1 {
-            return Err(format!("unsupported source lock format {}", lock.format));
-        }
-        if !lock.packages.contains_key(&lock.root) || lock.packages.keys().ne(lock.edges.keys()) {
-            return Err(format!(
-                "{LOCK_FILE} must include the root pin and an edge table for each package"
-            ));
-        }
-        for (name, pin) in &lock.packages {
-            pin.validate(name)?;
-            for target in lock.edges[name].keys() {
-                if !lock.packages.contains_key(target) {
-                    return Err(format!("{LOCK_FILE} has no pin for `{name} -> {target}`"));
-                }
-            }
-        }
+        lock.validate()?;
         if bytes != lock.bytes()? {
             return Err(format!("{LOCK_FILE} is not canonical"));
         }
         Ok(lock)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        match (self.format, &self.registry) {
+            (1, None) => (),
+            (2, Some(selection)) => {
+                if !ofuda::names::is_package_name(&selection.name)
+                    || selection.versions.keys().ne(self.packages.keys())
+                    || selection
+                        .versions
+                        .values()
+                        .any(|v| !ofuda::names::is_version(v))
+                {
+                    return Err(format!(
+                        "{LOCK_FILE} requires a named registry and one exact version per package"
+                    ));
+                }
+                selection.check_range(&self.root, &selection.root_requirement)?;
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported source lock format {} or invalid registry fields",
+                    self.format
+                ))
+            }
+        }
+        if !self.packages.contains_key(&self.root) || self.packages.keys().ne(self.edges.keys()) {
+            return Err(format!(
+                "{LOCK_FILE} must include the root pin and an edge table for each package"
+            ));
+        }
+        for (name, pin) in &self.packages {
+            pin.validate(name)?;
+            for (target, requested) in &self.edges[name] {
+                if !self.packages.contains_key(target) {
+                    return Err(format!("{LOCK_FILE} has no pin for `{name} -> {target}`"));
+                }
+                if let graph::DependencyRequest::Registry(req) = requested {
+                    let Some(selection) = &self.registry else {
+                        return Err(format!(
+                            "{LOCK_FILE} has a registry edge without a registry selection"
+                        ));
+                    };
+                    if selection.name != req.registry {
+                        return Err(format!("{name} requires {target} from registry `{}` but {LOCK_FILE} selects `{}`", req.registry, selection.name));
+                    }
+                    selection
+                        .check_range(target, &req.version)
+                        .map_err(|e| format!("{name} -> {target}: {e}"))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn read_optional(control: &Path) -> Result<Option<Self>, String> {
@@ -101,7 +192,7 @@ impl SourceLock {
             Some(dir) => optional_file(&dir.join("Kamotsu.lock")).map_err(LoadError::source)?,
             None => None,
         };
-        let graph = graph::pinned_graph(&self.root, Some(store), |name| {
+        let graph = graph::pinned_graph(&self.root, Some(store), self.registry.as_ref(), |name| {
             let pin = self
                 .packages
                 .get(name)
@@ -149,15 +240,20 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn package(name: &str, deps: &[(&str, &str)]) -> (Pin, graph::Node) {
+        let declarations: String = deps
+            .iter()
+            .map(|(to, path)| format!("{to} = {{path = \"{path}\"}}\n"))
+            .collect();
+        package_declaring(name, &declarations)
+    }
+
+    fn package_declaring(name: &str, declarations: &str) -> (Pin, graph::Node) {
         let pin = Pin {
             url: format!("https://github.com/example/{name}.git"),
             revision: "1".repeat(40),
             sha256: "2".repeat(64),
         };
-        let mut text = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.1.0\"\n[library]\nmodules = [\"{name}\"]\n[dependencies]\n");
-        for (to, request) in deps {
-            text.push_str(&format!("{to} = {{path = \"{request}\"}}\n"));
-        }
+        let text = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.1.0\"\n[library]\nmodules = [\"{name}\"]\n[dependencies]\n{declarations}");
         let files = [
             ("Kamotsu.toml".to_owned(), text.into_bytes()),
             (format!("src/{name}.mkt"), vec![]),
@@ -185,8 +281,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(lock.packages.len(), 4);
-        assert_eq!(lock.edges["a"]["leaf"], "../leaf");
-        assert_eq!(lock.edges["b"]["leaf"], "../leaf");
+        let request = graph::DependencyRequest::Path("../leaf".into());
+        assert_eq!(lock.edges["a"]["leaf"], request);
+        assert_eq!(lock.edges["b"]["leaf"], request);
         let bytes = lock.bytes().unwrap();
         assert_eq!(SourceLock::parse(&bytes).unwrap(), lock);
         let mut noncanonical = bytes;
@@ -194,6 +291,62 @@ mod tests {
         assert!(SourceLock::parse(&noncanonical)
             .unwrap_err()
             .contains("canonical"));
+    }
+
+    #[test]
+    fn registry_graph_validates_every_manifest_constraint_and_locked_version() {
+        let selection = RegistrySelection {
+            name: "example".into(),
+            index_digest: digest(DigestKind::Source, b"index"),
+            root_requirement: "^0.1".into(),
+            versions: BTreeMap::from([("a".into(), "0.1.0".into()), ("b".into(), "0.1.0".into())]),
+        };
+        let acquire = |name: &str| {
+            let dep = if name == "a" {
+                "b = { registry = \"example\", version = \"^0.1\" }\n"
+            } else {
+                ""
+            };
+            Ok(package_declaring(name, dep))
+        };
+        let lock = SourceLock::resolve_registry("a", selection.clone(), acquire).unwrap();
+        assert_eq!(lock.format, 2);
+        assert_eq!(lock.registry.as_ref(), Some(&selection));
+        assert_eq!(lock, SourceLock::parse(&lock.bytes().unwrap()).unwrap());
+        assert!(SourceLock::resolve("a", acquire)
+            .unwrap_err()
+            .contains("fetch --index"));
+        let mut other = selection.clone();
+        other.name = "other".into();
+        let error = SourceLock::resolve_registry("a", other, acquire).unwrap_err();
+        assert!(
+            error.contains("requires b from registry `example`"),
+            "{error}"
+        );
+        let mut wrong = selection;
+        wrong.versions.insert("b".into(), "0.1.1".into());
+        let error = SourceLock::resolve_registry("a", wrong, acquire).unwrap_err();
+        assert!(
+            error.contains("pinned Kamotsu.toml declares 0.1.0"),
+            "{error}"
+        );
+
+        let mut out_of_range = lock;
+        let graph::DependencyRequest::Registry(req) = out_of_range
+            .edges
+            .get_mut("a")
+            .unwrap()
+            .get_mut("b")
+            .unwrap()
+        else {
+            panic!("expected a registry edge")
+        };
+        req.version = "^2".into();
+        let error = SourceLock::parse(&out_of_range.bytes().unwrap()).unwrap_err();
+        assert!(
+            error.contains("a -> b") && error.contains("0.1.0") && error.contains("^2"),
+            "{error}"
+        );
     }
 
     #[test]

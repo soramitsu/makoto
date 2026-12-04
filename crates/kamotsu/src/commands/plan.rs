@@ -1,7 +1,7 @@
 //! Inspect the path dependency graph and the requirements for building its selected root.
 
 use super::{exit_for, Ctx, FAILURE, SUCCESS};
-use crate::package::graph::{self, Edge, Graph, Node};
+use crate::package::graph::{self, DependencyRequest, Edge, Graph, Node};
 use crate::package::plan::{source_digest, PlanInputs};
 use crate::proof_profile::Profile;
 use crate::report::Format;
@@ -25,6 +25,10 @@ struct Declaration<'a> {
     from: &'a str,
     to: &'a str,
     requested: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registry: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_version: Option<&'a str>,
     field: String,
     manifest: String,
     line: usize,
@@ -32,12 +36,23 @@ struct Declaration<'a> {
 }
 
 impl<'a> Declaration<'a> {
-    fn new(node: &'a Node, edge: &'a Edge) -> Self {
+    fn new(graph: &'a Graph, node: &'a Node, edge: &'a Edge) -> Self {
+        let (key, requested, registry, selected_version) = match &edge.requested {
+            DependencyRequest::Path(path) => ("path", path.as_str(), None, None),
+            DependencyRequest::Registry(req) => (
+                "version",
+                req.version.as_str(),
+                Some(req.registry.as_str()),
+                Some(graph.nodes[&edge.package].manifest.version.as_str()),
+            ),
+        };
         Self {
             from: &node.manifest.name,
             to: &edge.package,
-            requested: &edge.requested,
-            field: format!("dependencies.{}.path", edge.package),
+            requested,
+            registry,
+            selected_version,
+            field: format!("dependencies.{}.{key}", edge.package),
             manifest: node.directory.join("Kamotsu.toml").display().to_string(),
             line: edge.line,
             column: edge.column,
@@ -45,8 +60,14 @@ impl<'a> Declaration<'a> {
     }
 
     fn show(&self, ctx: &Ctx) {
+        let selection = match (self.registry, self.selected_version) {
+            (Some(registry), Some(version)) => {
+                format!(" (registry {registry}, selected {version})")
+            }
+            _ => String::new(),
+        };
         ctx.reporter.text(format!(
-            "  {} → {}  {}:{}:{}  {} = {:?}\n",
+            "  {} → {}  {}:{}:{}  {} = {:?}{selection}\n",
             self.from, self.to, self.manifest, self.line, self.column, self.field, self.requested
         ));
     }
@@ -124,7 +145,11 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
     let edges: Vec<_> = graph
         .nodes
         .values()
-        .flat_map(|node| node.edges.iter().map(|edge| Declaration::new(node, edge)))
+        .flat_map(|node| {
+            node.edges
+                .iter()
+                .map(|edge| Declaration::new(&graph, node, edge))
+        })
         .collect();
     let mut policies = BTreeMap::new();
     let toolchain = crate::identity::build_digest();
@@ -150,6 +175,16 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
         ));
         if let Some(digest) = inputs.source_lock {
             ctx.reporter.text(format!("Source lock  {digest}\n"));
+        }
+        if let Some(selection) = graph
+            .source_lock
+            .as_ref()
+            .and_then(|lock| lock.registry.as_ref())
+        {
+            ctx.reporter.text(format!(
+                "Registry  {} (index {}, root requirement {})\n",
+                selection.name, selection.index_digest, selection.root_requirement
+            ));
         }
     }
     for node in graph.nodes.values() {
@@ -445,7 +480,7 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
             let shown =
                 visible_edges.contains(&(node.manifest.name.as_str(), edge.package.as_str()));
             if counts[edge.package.as_str()].bits() != 0 && (!human || all_paths || shown) {
-                edges.push(Declaration::new(node, edge));
+                edges.push(Declaration::new(&graph, node, edge));
             }
         }
     }

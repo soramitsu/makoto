@@ -19,7 +19,11 @@ commands:
                                      reproduce declared sources, check them, or print the input pin
   fetch [--catalog <sources.toml>] [--root <name>] [--online]
                                      import exact Git pins into a source control directory
-  update <package> --catalog <file> (--preview | --apply <proposal-digest>) [--online]
+  registry digest <index.toml>       print the canonical digest of a local registry snapshot
+  fetch --index <file> --root <name> [--version <range>] [--expect-index <digest>] [--online]
+                                     resolve manifest ranges against a reviewed registry snapshot
+  update <package> (--catalog <file> | --index <file> [--expect-index <digest>])
+                   (--preview | --apply <proposal-digest>) [--online]
                                      review or apply a change to a selected pin
   bundle export <new-dir>            export the complete pinned source closure
   bundle verify <dir> [--expect-source-lock <digest>]
@@ -102,6 +106,12 @@ fn plan_or_build(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
 
 fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     use kamotsu::sources::{bundle, commands};
+    if command == "registry" {
+        return match args {
+            [op, path] if op == "digest" => commands::index_digest(ctx, Path::new(path)),
+            _ => usage("use registry digest <index.toml>"),
+        };
+    }
     if command == "bundle" {
         return match args {
             [op, path] if op == "export" => bundle::export(ctx, Path::new(path)),
@@ -115,6 +125,9 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     }
     let mut args = args.iter().map(String::as_str);
     let mut catalog = None;
+    let mut index = None;
+    let mut expected_index = None;
+    let mut requirement = None;
     let mut online = false;
     let mut root = None;
     let mut preview = false;
@@ -131,6 +144,18 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
                 Some(s) => catalog = Some(Path::new(s)),
                 None => return usage("--catalog takes a file"),
             },
+            "--index" if index.is_none() => match value(&mut args) {
+                Some(s) => index = Some(Path::new(s)),
+                None => return usage("--index takes a file"),
+            },
+            "--expect-index" if expected_index.is_none() => match value(&mut args).and_then(|s| s.parse().ok()) {
+                Some(digest) => expected_index = Some(digest),
+                None => return usage("--expect-index requires a sha256 digest"),
+            },
+            "--version" if command == "fetch" && requirement.is_none() => match value(&mut args) {
+                Some(range) => requirement = Some(range),
+                None => return usage("--version takes a root version range"),
+            },
             "--root" if command == "fetch" && root.is_none() => match value(&mut args) {
                 Some(s) => root = Some(s),
                 None => return usage("--root takes a package name"),
@@ -143,13 +168,19 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
             _ => return usage(&format!("unexpected argument `{arg}` for `{command}`")),
         }
     }
+    let source = match (catalog, index) {
+        (Some(_), Some(_)) => return usage("choose one of --catalog and --index"),
+        (_, None) if expected_index.is_some() || requirement.is_some() => return usage("--expect-index and root version ranges require --index"),
+        (_, Some(path)) => Some(commands::SourceFile::Index(path, expected_index)),
+        (path, _) => path.map(commands::SourceFile::Catalog),
+    };
     if command == "fetch" {
-        commands::fetch(ctx, catalog, root, online)
+        commands::fetch_from(ctx, source, root, requirement, online)
     } else {
-        match (package, catalog, preview, apply) {
-            (Some(name), Some(path), true, None) => commands::update(ctx, name, path, None, online),
-            (Some(name), Some(path), false, Some(digest)) => commands::update(ctx, name, path, Some(digest), online),
-            _ => usage("update takes a package, --catalog and exactly one of --preview or --apply <digest>"),
+        match (package, source, preview, apply) {
+            (Some(name), Some(source), true, None) => commands::update_from(ctx, name, source, None, online),
+            (Some(name), Some(source), false, Some(digest)) => commands::update_from(ctx, name, source, Some(digest), online),
+            _ => usage("update takes a package, a catalog or index, and exactly one of --preview or --apply <digest>"),
         }
     }
 }
@@ -174,6 +205,7 @@ fn real_main(args: Vec<String>) -> i32 {
                 print!("{HELP}");
                 return commands::SUCCESS;
             }
+            "--version" if rest.first().is_some_and(|cmd| cmd == "fetch") => rest.push(a),
             "-V" | "--version" => {
                 println!("kamotsu {} (stage S0, build {})", kamotsu::identity::MAKOTO_VERSION, kamotsu::identity::build_digest());
                 return commands::SUCCESS;
@@ -212,7 +244,7 @@ fn real_main(args: Vec<String>) -> i32 {
             _ => usage("`kamotsu new` takes exactly one package name"),
         },
         "plan" | "build" => plan_or_build(&ctx, &command, args),
-        "fetch" | "update" | "bundle" => source_command(&ctx, &command, args),
+        "fetch" | "update" | "bundle" | "registry" => source_command(&ctx, &command, args),
         "why" => match args {
             [flag, step] if flag == "--rebuild" && !step.starts_with('-') => kamotsu::history::why(&ctx, step),
             [name] if !name.starts_with('-') => commands::plan::why(&ctx, name, false),

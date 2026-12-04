@@ -2,7 +2,7 @@
 
 **Design proposal · 4 December 2026**
 
-Kamotsu can inspect a local source graph, build individual workspace roots, explain the latest build of each root, share native proof witnesses across checkouts, and reproduce a release from a portable bundle of exact Git sources. The [toolchain reference](../../kotowari/05-toolchain.md) describes the available commands.
+Kamotsu can inspect a local source graph, build individual workspace roots, explain the latest build of each root, share native proof witnesses across checkouts, resolve version ranges against a reviewed registry index, and reproduce a release from its bundled Git sources. The [toolchain reference](../../kotowari/05-toolchain.md) describes the available commands.
 
 Give every Makoto package an inspectable build plan. Building a package alone or alongside another workspace member should select the same sources, grant the same capabilities, and produce the same proof obligations for that package. A developer should be able to ask which manifest selected a dependency, why a change triggered proof search, and what a dependency update would change before committing to it.
 
@@ -20,7 +20,7 @@ The Iroha checkout used for the final manifest comparison had **25 packages and 
 
 ## What the developer sees
 
-The paths in this abbreviated example come from the Iroha verification below. Registry updates and plan approval are later milestones.
+The paths in this abbreviated example come from the Iroha verification below. Registry updates also use the compiler’s source graph. Plan approval remains a proposed extension.
 
 ```text
 $ kamotsu --package libraries/iroha why sha2
@@ -38,7 +38,7 @@ Showing 4 paths. Use --all-paths for the complete list.
 | `kamotsu plan --release` | Show the root, sources, edges, effective policy and its origin, proof profile, target recipe, and required steps. Report missing inputs and conflicts with manifest locations. Planning works without running a prover, compiler backend, generator, or network request. Unavailable tool identities are marked unresolved. |
 | `kamotsu why <package>` | Explain the selected source and paths from the root. On a conflict show both chains, each declaring location, and the incompatible requirements. Keep the existing `kamotsu explain <obligation-id>` for individual proof goals. |
 | `kamotsu why --rebuild <step>` | Read the last recorded execution. Show the changed named input, old and new digests, and the first affected step. Distinguish a changed input, an evicted witness, and a replay required on every build. |
-| `kamotsu update <package> --preview` | Given a proposed Git pin or a local registry index snapshot, show old and new source identities, changed transitive edges, declared policies, capability grants, and affected roots. Label proof impact as pending until the compiler regenerates the goals. Applying the reviewed update requires the same starting lock and proposal digest. |
+| `kamotsu update <package> --preview` | With `--catalog FILE` or `--index FILE`, show old and new source identities, changed transitive edges, declared policies, capability grants, and affected roots. Label proof impact as pending until the compiler regenerates the goals. Applying the reviewed update requires the same starting lock and proposal digest. |
 
 Use the existing `--message-format json` for CI and editor integrations. Keep display paths, timings, and cache-hit status outside the plan identity. A build can accept `--expect-plan <digest>` to require the fully resolved plan reviewed in CI. An incomplete plan is inspectable but cannot satisfy this check. If an input changes after review, report its name and digest before executing the changed plan.
 
@@ -58,7 +58,7 @@ The separate `Kamotsu.lock` records toolchain, linked dependency inventories, go
 
 A proposed follow-up for editable packages is `test --replace sha2=../makoto-sha2`. It would report the old and replacement identities and all affected declarations. The current update command accepts exact catalog pins.
 
-Add registry version ranges after exact pins work. Bind each dependency name to an explicit origin. Resolve against one authenticated index snapshot, keep compatible existing pins, and on a targeted update hold unrelated pins fixed. Try compatible versions of the requested package in descending version order, backtracking on transitive constraints. Use canonical package identity to break ties. If additional existing pins must move, return the required expansion for review. Exclude yanked versions from new selections while preserving the ability to reproduce a historical pin under the verifier's current policy. Registry metadata can help filter candidates. Acceptance still requires checking the selected bytes and their policies.
+Registry resolution uses a local index identified by a reviewed digest. A manifest binds each registry dependency to a name and a version requirement. Each package name has one Git origin in that registry. The resolver tries numerically higher versions first and backtracks when verified manifests impose incompatible constraints. It preserves unrelated existing pins during a targeted update and can reuse an already locked yanked release. The source lock stores the canonical index digest, selected versions, exact Git pins and original manifest requirements. A portable verifier rechecks the pinned manifests against the lock with the index and Git offline. [Registry format and commands](../../kotowari/05-toolchain.md#registry-version-ranges)
 
 ## Execution, reuse, and verification
 
@@ -68,7 +68,7 @@ Start cross-worktree reuse with **proof search**, which can be expensive and yie
 
 Concurrent writers stage immutable objects and install them atomically. Scope coordination to the object being produced, give readers of active builds a lease, and garbage-collect unreferenced objects under a size budget. An editor checking one root can proceed while another root publishes a release. A release still replays the complete linked program, checks each dependency's policy in its own scope, and performs the applicable artifact reproduction. An executable release builds twice in fresh directories. Independent verification checks the supplied evidence and reconstructs the artifact under its own policy. These steps must run even with a warm cache. Source replay and ARM64 machine-code qualification retain their respective claims. [Release](../../crates/kamotsu/src/release.rs) · [Independent verification](../../crates/kamotsu/src/verify.rs) · [Source soundness audit](../native-proof-soundness.md) · [ARM64 qualification](../arm64-qualification-inventory.md)
 
-A pinned release writes a version 2 Ofuda with the canonical source lock digest and ships the full lock and tracked objects in `<name>.sources/`. Its verifier regenerates the graph from the bundled manifests, rehashes every tracked file and checks the linked inputs before proof replay and artifact reproduction. A verifier can supply an independently reviewed digest with `--expect-source-lock`. A local source lock, when present, must also match the certificate. Version 1 certificates for editable packages continue to use the local package sources. Publisher signatures and authenticated index records belong to the registry milestone.
+A pinned release writes a version 2 Ofuda with the canonical source lock digest and ships the full lock and tracked objects in `<name>.sources/`. Its verifier regenerates the graph from the bundled manifests, rehashes every tracked file and checks the linked inputs before proof replay and artifact reproduction. A verifier can supply an independently reviewed digest with `--expect-source-lock`. A local source lock, when present, must also match the certificate. Version 1 certificates for editable packages continue to use the local package sources. Registry snapshots are authenticated by a separately reviewed digest. Publisher signatures and a hosted registry would require additional trust and distribution mechanisms.
 
 ## Delivery and acceptance
 
@@ -77,7 +77,7 @@ A pinned release writes a version 2 Ofuda with the canonical source lock digest 
 | 1 | Read-only `plan` and `why` over path libraries. Extract graph discovery from the current loader and use the same graph for `check` and `build`. | The Iroha fixture identifies the direct and transitive SHA-2 edges. The existing diamond keeps one library node and both incoming edges. Conflicts name both declarations. Planning leaves package locks untouched and works with Lean hidden. The seven acceptance fixtures retain their existing compiler and release behavior. [Source-library fixtures](../../crates/kamotsu/tests/source_libraries.rs) · [Acceptance corpus](../native-proof-tasks.md) |
 | 2 | Per-root workspace scheduling, build explanations, and a local shared witness store. | Building a root alone or alongside a differently configured root gives it the same plan digest. A second disposable checkout of `transfer` at a different path and with different timestamps should need zero native searches and replay all 28 obligations on a warm release. A same-timestamp source mutation invalidates the affected inputs. A tampered bundled proof still fails verification. Measure cold and warm elapsed time, searches, replays and bytes retained before setting a speed target. |
 | 3 | Exact-pin fetch, previewed updates and portable source bundles. | Export the pinned Norito, SHA-2 and SIMD UTF-8 sources into temporary siblings, relocate them, and reproduce the linked inventory offline. Swapping a mapped edge or altering a pinned input is detected. The catalogue pin now has recorded native coverage of 2,791 of 2,791 goals. Its separate public-example release policy still applies. [Recorded pin and reproduction procedure](../native-proof-tasks.md) |
-| 4 | Registry ranges and, when a real package needs one, a restricted generator. | A conflicting diamond explains both constraints. Reordering index entries yields the same solution. A previewed update applied to a changed lock refuses and reports the change. A generator has a pinned tool, declared input tree, fixed environment and output paths, and enforced access limits before its outputs can enter a release. |
+| 4 | Registry ranges and a restricted source generator for the Vesta specialization in `iroha_pasta`. | A conflicting diamond explains both constraints. Reordering index entries yields the same solution. A previewed update applied to a changed lock refuses and reports the change. A generator has a pinned tool, declared input tree, fixed environment and output paths, and enforced access limits before its outputs can enter a release. |
 
 ### Iroha verification
 
@@ -119,6 +119,18 @@ cargo test --release --locked --offline -p kamotsu --test source_updates
 ```
 
 The second command also releases a two-package fixture, runs its locked rebuild, moves the release away from its original sources and verifies its bundled proof. Changing a tracked README or supplying the wrong source lock causes refusal. [Native Norito coverage and release policy](../native-proof-tasks.md#current-norito-library-pin)
+
+### Registry range qualification
+
+The integration fixture publishes real local Git commits. Its root picks both `left` and `right`. The newest `left` wants `leaf ^2`, while `right` wants `leaf >=1.2, <2`. With `left 1.0.0` available, resolution backtracks to that release and selects `leaf 1.10.0` ahead of `1.2.0`. Reversing every package record and its field order yields the same reviewed index digest, identical source lock bytes and the same release plan digest in separate directories. The released fixture can be verified after removing its index and source checkouts.
+
+With only `left 2.0.0` available, both index orders produce the same refusal. It names `left/Kamotsu.toml [dependencies.leaf]` on the route through `root@1.0.0 -> left@2.0.0` and `right/Kamotsu.toml [dependencies.leaf]` on the route through `root@1.0.0 -> right@1.0.0`, alongside the two requirements. The failed fetch leaves the source lock absent.
+
+```sh
+cargo test --locked --offline -p kamotsu --test source_updates registry_ranges::reordered_index_resolves_to_identical_locks_and_plans -- --exact
+cargo test --locked --offline -p kamotsu --test source_updates registry_ranges::conflicting_diamond_explains_both_declaring_paths_and_ranges -- --exact
+cargo test --locked --offline -p kamotsu --test source_updates registry_ranges::targeted_update_preserves_unrelated_versions_and_rejects_stale_review -- --exact
+```
 
 ### Vesta generator qualification
 

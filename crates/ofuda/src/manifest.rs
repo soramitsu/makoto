@@ -10,7 +10,9 @@
 //! makoto = "0.1.0"            # exact
 //! proof_profile = "makoto-linear/3" # optional default for an unlocked package
 //!
-//! [dependencies]              # optional local source-library dependencies
+//! [dependencies]              # optional source-library dependencies
+//! common = { path = "../common" }
+//! word = { registry = "example", version = "^1.2" }
 //!
 //! [verification]              # the publisher's declared policy (§5.2)
 //! memory_safety = "required"
@@ -25,9 +27,8 @@
 //! io = true
 //! ```
 //!
-//! Parsing is strict: unknown tables, keys and values are errors with spans, a
-//! registry dependency and a future capability are unsupported, and every error is
-//! reported, not only the first.
+//! Parsing reports unknown tables, keys, invalid requirements and unsupported
+//! capabilities together with their spans.
 //!
 //! The `[verification]` shorthand, exactly as ch. 05 §5.2 defines it for 0.1:
 //!
@@ -48,7 +49,6 @@ use crate::toml_doc::{self, find, Cx, Entry};
 use crate::{codes, into_diagnostics, names, Capability, EDITION, FUTURE_CAPABILITIES};
 use makoto_base::{Diagnostic, Diagnostics, FileId, Span};
 use std::collections::{BTreeMap, BTreeSet};
-
 mod generator;
 pub use generator::Generator;
 
@@ -73,11 +73,21 @@ pub struct Manifest {
     pub generator: Option<Generator>,
     /// Local package name to source directory, relative to the declaring manifest.
     pub dependencies: BTreeMap<String, String>,
-    /// Location of each local dependency's declaration in this manifest.
+    /// Package names explicitly assigned to a registry and a version requirement.
+    pub registry_dependencies: BTreeMap<String, RegistryDependency>,
+    /// Location of each dependency's declaration in this manifest.
     pub dependency_spans: BTreeMap<String, Span>,
     pub verification: Verification,
     /// `[capabilities]`: the granted set (entries set to `true`).
     pub capabilities: BTreeSet<Capability>,
+}
+
+/// A named registry and the version requirement written by the declaring package.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryDependency {
+    pub registry: String,
+    pub version: String,
 }
 
 /// The `[verification]` shorthand. Each field records whether (and how) the key was given;
@@ -214,29 +224,40 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
     }
 
     let mut dependencies = BTreeMap::new();
+    let mut registry_dependencies = BTreeMap::new();
     let mut dependency_spans = BTreeMap::new();
     if let Some(de) = find(&root, "dependencies") {
         if let toml_doc::Value::Table(t) = &de.item.value {
             for e in t {
                 let toml_doc::Value::Table(fields) = &e.item.value else {
-                    cx.value_error(codes::UNSUPPORTED, e, "dependencies require a local { path = \"...\" } table");
+                    cx.value_error(codes::UNSUPPORTED, e, "dependencies require a table with a path or with a registry and version range");
                     continue;
                 };
                 if !names::is_package_name(&e.key) {
                     cx.key_error(codes::INVALID_VALUE, e, "invalid dependency package name");
                 }
-                cx.check_keys(fields, &["path"], codes::UNKNOWN_KEY, "local dependency");
-                let Some(path) = find(fields, "path") else {
-                    cx.missing(&e.key_span, "local dependency path");
-                    continue;
-                };
-                if let Some(dir) = cx.string(path, "dependency path") {
-                    if dir.is_empty() || dir.starts_with('/') || dir.chars().any(|c| c.is_control() || matches!(c, ':' | '\\')) {
-                        cx.value_error(codes::INVALID_VALUE, path, "expected a relative local directory");
-                    } else {
-                        dependencies.insert(e.key.clone(), dir.to_string());
-                        let declaration = e.key_span.clone().or_else(|| path.value_range());
-                        dependency_spans.insert(e.key.clone(), cx.span(&declaration));
+                let declaration = e.key_span.clone().or_else(|| e.value_range());
+                dependency_spans.insert(e.key.clone(), cx.span(&declaration));
+                if let Some(path) = find(fields, "path") {
+                    cx.check_keys(fields, &["path"], codes::UNKNOWN_KEY, "local dependency");
+                    if let Some(dir) = cx.string(path, "dependency path") {
+                        if dir.is_empty() || dir.starts_with('/') || dir.chars().any(|c| c.is_control() || matches!(c, ':' | '\\')) {
+                            cx.value_error(codes::INVALID_VALUE, path, "expected a relative local directory");
+                        } else {
+                            dependencies.insert(e.key.clone(), dir.to_string());
+                        }
+                    }
+                } else {
+                    let table = format!("dependencies.{}", e.key);
+                    cx.check_keys(fields, &["registry", "version"], codes::UNKNOWN_KEY, &table);
+                    let registry = required_string(&mut cx, fields, &declaration, &table, "registry", |s| {
+                        names::is_package_name(s).then_some(()).ok_or_else(|| "expected a registry name".to_string())
+                    });
+                    let version = required_string(&mut cx, fields, &declaration, &table, "version", |s| {
+                        names::VersionRange::parse(s).map(|_| ())
+                    });
+                    if let (Some(registry), Some(version)) = (registry, version) {
+                        registry_dependencies.insert(e.key.clone(), RegistryDependency { registry, version });
                     }
                 }
             }
@@ -319,6 +340,7 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
             library,
             generator,
             dependencies,
+            registry_dependencies,
             dependency_spans,
         }),
         // Every `None` above has pushed an error, so this arm is not reached; it fails closed.
@@ -484,6 +506,33 @@ io = true
             text.replace("word = {", "\"bad/name\" = {"),
         ] {
             assert!(parse_manifest(&bad, FileId(0)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn registry_dependency_preserves_the_origin_range_and_declaration_span() {
+        for fields in [r#"registry = "Example-1", version = ">=1.2, <2""#, r#"version = ">=1.2, <2", registry = "Example-1""#] {
+            let text = GOOD.replace("[dependencies]", &format!("[dependencies]\ncore = {{ path = \"../core\" }}\nword = {{ {fields} }}"));
+            let manifest = parse_manifest(&text, FileId(3)).unwrap();
+            let dep = &manifest.registry_dependencies["word"];
+            assert_eq!(dep.registry, "Example-1");
+            assert_eq!(dep.version, ">=1.2, <2");
+            assert_eq!(manifest.dependencies.len(), 1);
+            assert_eq!(manifest.dependencies["core"], "../core");
+            let span = manifest.dependency_spans["word"];
+            assert_eq!(span.file, FileId(3));
+            assert_eq!(&text[span.lo as usize..span.hi as usize], "word");
+        }
+        for fields in [
+            r#"registry = "../foreign", version = "*""#,
+            r#"registry = "example", version = "^x.invalid""#,
+            r#"registry = "example", version = true"#,
+            r#"registry = "example""#, r#"version = "*""#,
+            r#"path = "../word", registry = "example", version = "*""#,
+            r#"registry = "example", version = "*", extra = true"#,
+        ] {
+            let text = GOOD.replace("[dependencies]", &format!("[dependencies]\nword = {{ {fields} }}"));
+            assert!(parse_manifest(&text, FileId(0)).is_err(), "{fields}");
         }
     }
 

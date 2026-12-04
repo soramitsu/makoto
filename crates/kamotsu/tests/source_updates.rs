@@ -1,5 +1,7 @@
 //! Apply only the exact source graph reviewed for this root. Fixtures use local Git objects.
 mod common;
+#[path = "fixtures/registry_ranges.rs"]
+mod registry_ranges;
 
 use common::{kamotsu, Dir, Run};
 use serde_json::Value;

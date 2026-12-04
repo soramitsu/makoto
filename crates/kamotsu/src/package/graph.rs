@@ -3,9 +3,12 @@
 //! selected it; canonical directories are used only to open and deduplicate local inputs.
 
 use super::{read_metadata, LoadError, Manifest, Policy, Snapshot};
-use crate::sources::{self, objects::Pin, SourceLock};
+use crate::sources::{self, objects::Pin, RegistrySelection, SourceLock};
 use makoto_base::{Diagnostics, SourceMap, Span};
+use ofuda::RegistryDependency;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub(crate) struct Graph {
@@ -69,9 +72,38 @@ impl GeneratorFiles {
 #[derive(Clone)]
 pub(crate) struct Edge {
     pub package: String,
-    pub requested: String,
+    pub requested: DependencyRequest,
     pub line: usize,
     pub column: usize,
+}
+
+/// Path requests retain their original string representation in exact-source locks.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum DependencyRequest {
+    Path(String),
+    Registry(RegistryDependency),
+}
+
+impl DependencyRequest {
+    fn path(&self) -> Result<&str, String> {
+        match self {
+            Self::Path(path) => Ok(path),
+            Self::Registry(req) => Err(format!(
+                "registry `{}` requires a resolved source lock; use `kamotsu fetch --index <file> --root <package>` in a separate directory for the indexed root",
+                req.registry
+            )),
+        }
+    }
+}
+
+impl fmt::Display for DependencyRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(path) => f.write_str(path),
+            Self::Registry(req) => write!(f, "{} from registry `{}`", req.version, req.registry),
+        }
+    }
 }
 
 impl Node {
@@ -105,9 +137,19 @@ impl Node {
                     manifest.name
                 ))
             })?;
-        let edges = manifest
+        let declarations: BTreeMap<_, _> = manifest
             .dependencies
             .iter()
+            .map(|(name, path)| (name, DependencyRequest::Path(path.clone())))
+            .chain(
+                manifest
+                    .registry_dependencies
+                    .iter()
+                    .map(|(name, req)| (name, DependencyRequest::Registry(req.clone()))),
+            )
+            .collect();
+        let edges = declarations
+            .into_iter()
             .map(|(package, requested)| {
                 let span = manifest.dependency_spans[package];
                 let location = map
@@ -116,7 +158,7 @@ impl Node {
                     .line_col(span.lo);
                 Edge {
                     package: package.clone(),
-                    requested: requested.clone(),
+                    requested,
                     line: location.line as usize,
                     column: location.col as usize,
                 }
@@ -172,7 +214,7 @@ pub(crate) fn discover(root: &Path) -> Result<Graph, LoadError> {
     }
     discover_with(&directory, &mut Node::read, &|directory, edge| {
         directory
-            .join(&edge.requested)
+            .join(edge.requested.path()?)
             .canonicalize()
             .map_err(|e| e.to_string())
     })
@@ -183,6 +225,7 @@ pub(crate) fn discover(root: &Path) -> Result<Graph, LoadError> {
 pub(crate) fn pinned_graph(
     root: &str,
     store: Option<&Path>,
+    registry: Option<&RegistrySelection>,
     mut acquire: impl FnMut(&str) -> Result<(Pin, Node), String>,
 ) -> Result<Graph, LoadError> {
     let mut packages = BTreeMap::new();
@@ -199,38 +242,68 @@ pub(crate) fn pinned_graph(
                 node.manifest.name
             )));
         }
+        if let Some(selection) = registry {
+            let expected = selection.versions.get(name).ok_or_else(|| {
+                LoadError::source(format!("registry selection has no version for `{name}`"))
+            })?;
+            if node.manifest.version != *expected {
+                return Err(LoadError::source(format!(
+                    "registry selected {name} {expected} but its pinned Kamotsu.toml declares {}",
+                    node.manifest.version
+                )));
+            }
+        }
         packages.insert(name.to_owned(), pin);
         Ok(node)
     };
     let mut graph = discover_with(Path::new(root), &mut read, &|directory, edge| {
-        // An exact-pin catalog defines sibling packages. Normalize "." and ".."
-        // inside its logical directory space, never through the host filesystem.
-        let mut parts = directory.to_owned();
-        for component in Path::new(&edge.requested).components() {
-            use std::path::Component;
-            match component {
-                Component::Normal(p) => parts.push(p),
-                Component::CurDir => {}
-                Component::ParentDir if parts.pop() => {}
-                _ => return Err("path leaves the source catalog".into()),
-            }
+        if registry.is_some() && matches!(edge.requested, DependencyRequest::Registry(_)) {
+            return Ok(PathBuf::from(&edge.package));
         }
-        if parts != Path::new(&edge.package) {
-            return Err(format!(
-                "path selects `{}`, expected sibling `{}`",
-                parts.display(),
-                edge.package
-            ));
-        }
-        Ok(parts)
+        catalog_path(directory, &edge.package, edge.requested.path()?)
     })?;
     let edges = graph
         .nodes
         .iter()
-        .map(|(name, node)| (name.clone(), node.manifest.dependencies.clone()))
+        .map(|(name, node)| {
+            (
+                name.clone(),
+                node.edges
+                    .iter()
+                    .map(|e| (e.package.clone(), e.requested.clone()))
+                    .collect(),
+            )
+        })
         .collect();
-    graph.source_lock = Some(SourceLock::new(root, packages, edges));
+    graph.source_lock =
+        Some(SourceLock::new(root, packages, edges, registry.cloned()).map_err(LoadError::source)?);
     Ok(graph)
+}
+
+/// Both exact pins and registry candidates occupy logical sibling directories.
+/// Normalize the manifest request entirely within that space.
+pub(crate) fn catalog_path(
+    directory: &Path,
+    package: &str,
+    requested: &str,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let mut parts = directory.to_owned();
+    for component in Path::new(requested).components() {
+        match component {
+            Component::Normal(p) => parts.push(p),
+            Component::CurDir => {}
+            Component::ParentDir if parts.pop() => {}
+            _ => return Err("path leaves the source catalog".into()),
+        }
+    }
+    if parts != Path::new(package) {
+        return Err(format!(
+            "path selects `{}`, expected sibling `{package}`",
+            parts.display()
+        ));
+    }
+    Ok(parts)
 }
 
 fn discover_with(

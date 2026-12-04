@@ -94,7 +94,7 @@ fn error(path: &Path, err: io::Error) -> String {
     format!("{}: {err}", path.display())
 }
 
-fn regular(path: &Path) -> Result<(Vec<u8>, bool)> {
+pub(super) fn regular(path: &Path) -> Result<(Vec<u8>, bool)> {
     let meta = fs::symlink_metadata(path).map_err(|e| error(path, e))?;
     if !meta.is_file() {
         return Err(format!("expected a regular file at {}", path.display()));
@@ -162,18 +162,26 @@ impl Object {
                 pin.revision, pin.sha256
             ));
         }
+        let parsed = self.manifest(name)?;
+        if parsed.name != name {
+            return Err(format!("expected package {name}, found {}", parsed.name));
+        }
+        Ok(())
+    }
+
+    pub(super) fn manifest(&self, name: &str) -> Result<ofuda::Manifest> {
         let manifest = self
             .files
             .get(OsStr::new("Kamotsu.toml"))
             .ok_or_else(|| format!("{name} has no Kamotsu.toml"))?;
         let text = std::str::from_utf8(&manifest.bytes)
             .map_err(|e| format!("{name}/Kamotsu.toml: {e}"))?;
-        let parsed = ofuda::parse_manifest(text, makoto_base::FileId(0))
-            .map_err(|d| d.render(&makoto_base::SourceMap::new()))?;
-        if parsed.name != name {
-            return Err(format!("expected package {name}, found {}", parsed.name));
-        }
-        Ok(())
+        ofuda::parse_manifest(text, makoto_base::FileId(0)).map_err(|d| {
+            format!(
+                "{name}/Kamotsu.toml: {}",
+                d.render(&makoto_base::SourceMap::new())
+            )
+        })
     }
 
     /// Select candidate source bytes from the same file buffers whose digest was checked.

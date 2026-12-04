@@ -304,6 +304,11 @@ project owner.
   graph of repeated diamonds can exceed a 64-bit count. Arbitrary precision gives the
   exact answer while allowing the default output to show a bounded sample.
 
+- **D-67. Use the Rust `semver` crate for registry requirements.** Ofuda uses its
+  range parser and matcher for both registry resolution and independent verification
+  of the selected graph. The package version grammar remains three decimal
+  components fitting in `u32`. The dependency has no required transitive crates.
+
 - **D-68. Run package generators with the Wasmi interpreter.** A content-pinned
   WebAssembly module receives only the byte buffers of declared inputs and the
   names of declared outputs. Kamotsu supplies two file operations and bounds

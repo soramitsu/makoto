@@ -73,8 +73,35 @@ pub fn is_package_name(s: &str) -> bool {
 
 /// A version `MAJOR.MINOR.PATCH`, decimal numerals without leading zeros.
 pub fn is_version(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|p| parse_decimal(p).is_some())
+    version_components(s).is_some()
+}
+
+/// Numeric sort key for a Makoto package version.
+pub fn version_components(s: &str) -> Option<[u32; 3]> {
+    let mut parts = s.split('.');
+    let version = [
+        parse_decimal(parts.next()?)?,
+        parse_decimal(parts.next()?)?,
+        parse_decimal(parts.next()?)?,
+    ];
+    parts.next().is_none().then_some(version)
+}
+
+/// A registry dependency requirement with Cargo's semver range syntax, matched
+/// against the stable three-component versions supported by package manifests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionRange(semver::VersionReq);
+
+impl VersionRange {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        semver::VersionReq::parse(text).map(Self).map_err(|e| e.to_string())
+    }
+
+    pub fn matches(&self, version: &str) -> bool {
+        version_components(version).is_some_and(|[major, minor, patch]| {
+            self.0.matches(&semver::Version::new(major.into(), minor.into(), patch.into()))
+        })
+    }
 }
 
 /// A toolchain identity token: non-empty ASCII letters, digits and `. _ / + -`, at most 128
@@ -363,6 +390,27 @@ mod tests {
         }
         assert!(is_token("ukehi_auto/1") && is_token("arm64-apple-macos") && !is_token("a b"));
         assert!(is_line_text("Apple clang 21.0.0") && !is_line_text(" x") && !is_line_text("a\nb"));
+    }
+
+    #[test]
+    fn ranges_compare_numeric_stable_package_versions() {
+        for (requirement, accepted, refused) in [
+            ("^0.2", "0.2.15", "0.3.0"),
+            ("1.2.3", "1.10.0", "2.0.0"),
+            ("~1.10.2", "1.10.11", "1.11.0"),
+            (">=1.2, <1.11", "1.10.0", "1.11.0"),
+            ("=2.0.1", "2.0.1", "2.0.2"),
+            ("1.*", "1.1.0", "2.0.0"),
+            ("*", "4294967295.0.0", "4294967296.0.0"),
+            ("*", "0.0.0", "1.0.0-alpha"),
+        ] {
+            let range = VersionRange::parse(requirement).unwrap();
+            assert!(range.matches(accepted), "{accepted} should match {requirement}");
+            assert!(!range.matches(refused), "{refused} should fail {requirement}");
+        }
+        assert!(version_components("1.10.0") > version_components("1.9.100"));
+        assert!(version_components("1.02.0").is_none());
+        assert!(VersionRange::parse(">=1.0,,<2.0").is_err());
     }
 
     #[test]

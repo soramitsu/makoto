@@ -4,8 +4,9 @@ pub mod bundle;
 pub mod commands;
 mod lock;
 pub(crate) mod objects;
+mod registry;
 
-pub(crate) use lock::SourceLock;
+pub(crate) use lock::{RegistrySelection, SourceLock};
 
 pub(crate) const LOCK_FILE: &str = "Kamotsu.sources.lock";
 

@@ -18,10 +18,10 @@ exercise, and is excluded.
 | Specification | `requires`, `ensures`, `old`, `result`, `int`, `nat`, `Seq<T>` and its operations, typed and bounded quantifiers, `==>`, `<==>`, comparison chains, `spec fn` (non-recursive, or self-recursive within the fixed termination procedure), `lemma` (with induction), `axiom`, `example` |
 | Proof | `assert … by` hints, `assert forall … by { }`, lemma calls, proof `if`/`match`, proof scripts under `proofs/` |
 | Effects | `uses io`; manifest `[capabilities]` |
-| Structure | binary packages and local source libraries (ch. 05 §3.1); root module `main` plus flat `mod name;` modules; `pub`, `use`; `.spec.mkt` / `.proof.mkt` companions; `#[test]` |
+| Structure | binary packages and source libraries selected by path, exact pin or registry range (ch. 05 §3); root module `main` plus flat `mod name;` modules; `pub`, `use`; `.spec.mkt` / `.proof.mkt` companions; `#[test]` |
 
 Excluded, each rejected with a "not supported in 0.1" diagnostic that names the feature:
-independently compiled libraries, registry dependencies, tuples, enums with payloads, `Result`, generics, traits,
+independently compiled libraries, tuples, enums with payloads, `Result`, generics, traits,
 methods and `impl`, closures, `for`, `loop`, `break`, `continue`, local reference bindings,
 borrowing of elements or subslices, returned or stored references, struct invariants, heap
 allocation, strings as values, floating point, 128-bit and `isize` integers, mutual
@@ -42,7 +42,7 @@ modules, build scripts.
 | **Kamotsu** | The compiler's shared acceptance pipeline, release packaging and independent artifact verification, and the commands of ch. 05 §2 marked 0.1 (`kamotsu`) |
 | **Misogi, Harae** | Formatter (in `makoto-syntax`); the lints of ch. 05 §9 (`harae`) |
 
-Not delivered in 0.1: certified library ABIs, registry dependency resolution, a linker of our
+Not delivered in 0.1: certified library ABIs, a hosted registry, a linker of our
 own, Omoikane/Naobi provider invocation (`repair`, `prove --search`), debugger, documentation
 generator, IDE support, signature verification of review attestations (the interface digest
 is computed and recorded; a policy that *requires* attestations fails closed).

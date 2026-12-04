@@ -163,6 +163,11 @@ The last command works after moving the bundle. Supply `--expect-source-lock DIG
 to check it against the source lock you reviewed. A pinned release ships the same
 source bundle beside its Ofuda and evidence. [Package management and verification](docs/design/kamotsu-package-management.md)
 
+A pinned package can declare `codec = { registry = "example", version = "^1.2" }` in
+`[dependencies]`. Resolve the root with `fetch --index FILE --root NAME --expect-index DIGEST`.
+The source lock records the chosen versions. `why codec --all-paths` shows which
+manifests constrained that choice. [Registry commands and index format](kotowari/05-toolchain.md#registry-version-ranges)
+
 The catalog-pinned `iroha_pasta` package ships its own Wasm generator. Run `kamotsu --package libraries/iroha_pasta generate --check` to reproduce its Vesta source and specification. [Fresh checkout instructions](libraries/generators/iroha_pasta/README.md)
 
 Ordinary compilation tries the embedded checker first. A package configured for
@@ -211,7 +216,7 @@ The soundness regression fixtures of [`kotowari/06-bootstrap.md`](kotowari/06-bo
 marked, accepted) end to end.
 
 General-purpose heap allocation, generics and traits, enums with payloads, first-class
-references, user-managed threads, native library ABIs, a registry, AI proof providers and verified code
+references, user-managed threads, native library ABIs, a hosted registry, AI proof providers and verified code
 generation are future work. The toolchain rejects programs
 that use them rather than accepting them with weaker checking. Known limits of the bootstrap
 are listed in chapter 06 §6.
