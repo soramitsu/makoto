@@ -64,6 +64,7 @@
           <div class="hero-links">
             <a href="#first-program">Run your first program <span aria-hidden="true">↓</span></a>
             <a href="/install/">Installation guide</a>
+            <a href="#norito-benchmarks">Norito benchmarks</a>
             <a href="https://github.com/soramitsu/makoto/tree/makoto-0.1-and-websites/kotowari">Language specification</a>
           </div>
         </section>
@@ -174,6 +175,41 @@
       <div>
         <h3>Timing the loop on an M4 Max</h3>
         <p>On an Apple M4 Max, mixing 65,535 words took 174 µs with automatic scheduling and 285 µs with the same code on one thread. Those are median times over 121 runs. At 15,000 words the loop stayed on one core. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/README.md#single-core-and-automatic-parallel-execution">See the benchmark and loop source</a></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="norito-benchmarks" class="band" aria-labelledby="norito-heading">
+  <div class="wrap">
+    <div class="head">
+      <h2 id="norito-heading">Makoto and Rust on Norito</h2>
+      <p>Norito is Iroha’s binary format. Makoto used less CPU time than Iroha’s optimized Rust library on these workloads. Both ran on a single thread on an Apple M4 Max. The benchmarks checked that the two implementations agreed byte for byte.</p>
+    </div>
+    <table class="benchmarks">
+      <caption>Median thread CPU time per frame, in nanoseconds. Speedup is Rust time divided by Makoto time.</caption>
+      <thead>
+        <tr><th scope="col">Operation</th><th scope="col">Makoto</th><th scope="col">Rust</th><th scope="col">Speedup</th></tr>
+      </thead>
+      <tbody>
+        <tr><th scope="row">Write a frame with a 64-byte payload</th><td>15.41</td><td>47.62</td><td>3.09×</td></tr>
+        <tr><th scope="row">Write a frame with a 4 KiB payload</th><td>156.70</td><td>279.53</td><td>1.78×</td></tr>
+        <tr><th scope="row">Decode 4 KiB of multilingual UTF-8</th><td>616.33</td><td>3,460.82</td><td>5.62×</td></tr>
+        <tr><th scope="row">Write one receipt in a batch of 32 sharing 4 KiB of text</th><td>415.45</td><td>628.46</td><td>1.51×</td></tr>
+      </tbody>
+    </table>
+    <div class="benchmark-notes">
+      <div>
+        <h3>Copy and checksum in one pass</h3>
+        <p>Both frame writers use hardware instructions for CRC64. Rust reads the payload to compute its checksum, then copies it into the frame. Makoto’s compiler recognizes the two loops and combines them. Each block it loads serves both the copy and the checksum. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/README.md#native-loop-optimizations-on-apple-m4-max">Frame benchmark</a></p>
+      </div>
+      <div>
+        <h3>Check UTF-8 several bytes at a time</h3>
+        <p>Both decoders check the frame and return a view of the original text. Makoto recognizes the UTF-8 validation loop and uses Arm NEON instructions to check several bytes at once. Disabling that optimization raised Makoto’s time from 616 to 2,393 ns per frame with the same hardware checksum. Rust’s public decoder also sets up a resource budget for each frame. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/typed.md#raw-input-and-borrowed-reads">String benchmark</a></p>
+      </div>
+      <div>
+        <h3>Validate shared text once</h3>
+        <p>Each receipt has a new counter and the same text. Makoto sees the text stays unchanged and reuses its UTF-8 check. The benchmark counted one validation and 32 checksums. Rust also validates once per batch. Makoto saves more work when it fills in the text field’s length by moving the field’s bytes in bulk. <a href="https://github.com/soramitsu/makoto/blob/1ba68f6710a7bcdd88313be1b883935515aab36f92fea139bde7a6291370629b/examples/norito/benchmark/typed_batch.md#apple-m4-max-measurements">Receipt benchmark</a></p>
       </div>
     </div>
   </div>
