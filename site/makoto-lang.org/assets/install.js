@@ -8,7 +8,7 @@
     || (platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   let hint;
   if (!mobile) {
-    if (/Win/i.test(platform)) hint = 'On Windows, run this in your WSL Linux terminal.';
+    if (/Win/i.test(platform)) hint = 'On Windows, run this in a WSL terminal.';
     else if (/Mac/i.test(platform)) hint = 'On macOS, paste this into Terminal.';
     else if (/Linux/i.test(platform)) hint = 'On Linux, paste this into your terminal.';
   }
@@ -40,7 +40,7 @@
         selection.removeAllRanges();
         selection.addRange(range);
         button.textContent = 'Selected';
-        status.textContent = 'Command selected. Use your device’s Copy action.';
+        status.textContent = 'The command is selected. Copy it to your clipboard.';
       }
       restore = setTimeout(() => {
         button.textContent = 'Copy';
