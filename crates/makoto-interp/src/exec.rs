@@ -429,7 +429,7 @@ impl<'p> Machine<'p> {
         }
     }
 
-    fn read_place(fr: &Frame, pl: &Place) -> X<Value> {
+    fn borrow_place<'a>(fr: &'a Frame, pl: &Place) -> X<&'a Value> {
         let mut v = Self::slot_value(fr, pl.local)?;
         for pr in &pl.proj {
             v = match (pr, v) {
@@ -447,7 +447,11 @@ impl<'p> Machine<'p> {
                 _ => return internal("a projection does not fit the value"),
             };
         }
-        Ok(v.clone())
+        Ok(v)
+    }
+
+    fn read_place(fr: &Frame, pl: &Place) -> X<Value> {
+        Self::borrow_place(fr, pl).cloned()
     }
 
     fn write_place(fr: &mut Frame, pl: &Place, new: Value) -> X<()> {
@@ -483,7 +487,7 @@ impl<'p> Machine<'p> {
     }
 
     fn array_len(fr: &Frame, pl: &Place) -> X<usize> {
-        match Self::read_place(fr, pl)? {
+        match Self::borrow_place(fr, pl)? {
             Value::Array(xs) => Ok(xs.len()),
             _ => internal("length of a non-array"),
         }
@@ -1184,5 +1188,39 @@ impl<'p> Machine<'p> {
         };
         let inputs = stated.into_iter().map(|(v, _)| v).collect();
         Ok(ExampleReport { inputs, index, name: ex.name.clone(), checks, run, stated_outcome_matches, domain_violations: rec.domain })
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+    use makoto_validate::build::{pl_field, pl_index, ret_unit, FnBuilder};
+
+    #[test]
+    fn malformed_projections_keep_the_same_read_and_length_errors() {
+        let f = FnBuilder::new("main", "test", Ty::Unit).finish(vec![ret_unit()]);
+        let mut fr = Frame {
+            fid: FnId(0), f: &f, entry: vec![], entry_measure: None,
+            slots: vec![
+                Slot::Val(Value::Struct(TypeId(0), vec![Value::Array(vec![Value::Bool(true)])])),
+                Slot::Val(Value::Bool(false)),
+            ],
+        };
+        let field = pl_field(LocalId(0), &[0]);
+        let cell = pl_index(field.clone(), LocalId(1));
+        let check = |fr: &Frame, p: &Place, expected: &str| {
+            assert!(matches!(Machine::read_place(fr, p), Err(Abort::Internal(s)) if s == expected));
+            assert!(matches!(Machine::array_len(fr, p), Err(Abort::Internal(s)) if s == expected));
+        };
+        check(&fr, &pl_field(LocalId(0), &[1]), "no such field");
+        check(&fr, &cell, "a checked index is not an integer");
+        fr.slots[1] = Slot::Val(Value::Int(-1, IntTy::I32));
+        check(&fr, &cell, "negative checked index");
+        fr.slots[1] = Slot::Val(Value::Int(1, IntTy::Usize));
+        check(&fr, &cell, "a checked index is out of range");
+        fr.slots[1] = Slot::Val(Value::Int(0, IntTy::Usize));
+        assert!(matches!(Machine::array_len(&fr, &field), Ok(1)));
+        assert!(matches!(Machine::read_place(&fr, &cell), Ok(Value::Bool(true))));
+        assert!(matches!(Machine::array_len(&fr, &cell), Err(Abort::Internal(s)) if s == "length of a non-array"));
     }
 }

@@ -143,6 +143,39 @@ fn value_semantics_and_moves() {
     assert_eq!(run(&p, "g", &[]).outcome, Outcome::Returned(int(9, U8)));
 }
 
+#[test]
+fn lengths_of_field_and_slice_loans_preserve_index_faults() {
+    let mut pb = ProgramBuilder::new("t");
+    let bytes = Ty::Int(U8);
+    let packet = pb.add_struct("main", "Packet", &[("bytes", Ty::Array(Box::new(bytes.clone()), 3))], false);
+    let mut f = FnBuilder::new("main", "length", Ty::Int(USIZE));
+    let slice = f.param("slice", Ty::Slice(Box::new(bytes.clone())), ParamMode::Ref);
+    let length = f.temp(Ty::Int(USIZE));
+    let measure = pb.add_fn(f.finish(vec![let_(length, Rvalue::Len(pl(slice))), ret(copy(length))]));
+    let mut g = FnBuilder::new("main", "read_field", bytes.clone());
+    let packet_arg = g.param("packet", Ty::Struct(packet), ParamMode::Ref);
+    let offset = g.param("offset", Ty::Int(USIZE), ParamMode::Value);
+    let index = g.temp(Ty::Int(USIZE));
+    let value = g.temp(bytes);
+    let field = pl_field(packet_arg, &[0]);
+    pb.add_fn(g.finish(vec![
+        bounds_check(index, copy(offset), field.clone()),
+        let_(value, Rvalue::Load(pl_index(field, index))), ret(copy(value)),
+    ]));
+    let mut h = FnBuilder::new("main", "field_length", Ty::Int(USIZE));
+    let packet_arg = h.param("packet", Ty::Struct(packet), ParamMode::Ref);
+    let n = h.temp(Ty::Int(USIZE));
+    pb.add_fn(h.finish(vec![call(Some(n), measure, vec![Arg::Shared(pl_field(packet_arg, &[0]))]), ret(copy(n))]));
+    let main = pb.add_fn(FnBuilder::new("main", "main", Ty::Unit).finish(vec![ret_unit()]));
+    pb.set_entry(main);
+    let p = pb.finish();
+    let arg = Value::Struct(packet, vec![Value::Array(vec![int(4, U8), int(6, U8), int(8, U8)])]);
+    assert_eq!(run(&p, "length", &[Value::Array(vec![])]).outcome, Outcome::Returned(int(0, USIZE)));
+    assert_eq!(run(&p, "field_length", std::slice::from_ref(&arg)).outcome, Outcome::Returned(int(3, USIZE)));
+    assert_eq!(run(&p, "read_field", &[arg.clone(), int(2, USIZE)]).outcome, Outcome::Returned(int(8, U8)));
+    assert_eq!(fault_id(&run(&p, "read_field", &[arg, int(3, USIZE)])), "main::read_field#s0.bounds.1");
+}
+
 /// Write-back through two levels of `&mut` forwarding and a field loan.
 #[test]
 fn reference_write_back() {
