@@ -44,6 +44,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [iroha_core](https://github.com/soramitsu/makoto-iroha-core) | Read Kura publication markers and resident indexes, check journal entries and pinned header ancestry. Compute transfer balances and verify account membership, asset precision and holdings against the complete baseline World snapshot. |
 | [iroha_crypto](https://github.com/soramitsu/makoto-iroha-crypto) | Marked BLAKE2b-256 and incremental V1 typed Merkle roots. Iroha-domain BLS proofs of possession. |
 | [iroha_data_model](https://github.com/soramitsu/makoto-iroha-data-model) | Check the deployment identity and read creation time, lifetime and nonce. Compare the embedded payload of a signed envelope with a separately framed payload and encode the compact external-entrypoint hash input. Verify single Ed25519 transaction signatures against a pinned deployment. Stream compact signed blocks, check external entrypoint roots and directly hashed bundles, and reconstruct header hashes. Decode authenticated global quantity transfers and recover the World root, ordered input root and transaction outcomes from a certified executed block. |
+| [iroha_executor_data_model](https://github.com/soramitsu/makoto-iroha-executor-data-model) | Canonical compact permission sets and exact holding or definition-wide Global mint and burn grants. |
 | [iroha_model_base](https://github.com/soramitsu/makoto-iroha-model-base) | Compact ChainId and Ed25519 PeerId encoding and decoding against Rust fixtures. |
 | [iroha_observer_store](https://github.com/soramitsu/makoto-iroha-observer-store) | Locked, filesystem-backed observer history with atomic height publication and exact replay of original frames. |
 | [iroha_p2p](https://github.com/soramitsu/makoto-iroha-p2p) | TLS-bound SoraNet v5 peer authentication and bidirectional receive-credit negotiation, grants and encrypted records. |
@@ -52,7 +53,9 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [iroha_torii_shared](https://github.com/soramitsu/makoto-iroha-torii-shared) | Signed network GET and single-row State POST requests, account headers and the native resource-names World carrier. |
 | [iroha_version](https://github.com/soramitsu/makoto-iroha-version) | First-release version dispatch, bounded encoding and exact Norito unsupported-version diagnostics. |
 | [itoa](https://github.com/soramitsu/makoto-itoa) | Decimal ASCII formatting for signed and unsigned integers through 128 bits. |
+| [ivm](https://github.com/soramitsu/makoto-ivm) | Aligned instruction fetch, baseline and C10 opcode gas and all 31 C10 public scalar packet operations. |
 | [ivm_abi](https://github.com/soramitsu/makoto-ivm-abi) | Selected IVM program headers, v1 pointer ABI envelopes, marked digests and type policy checks. |
+| [ivm_artifact_admission](https://github.com/soramitsu/makoto-ivm-artifact-admission) | Profile-selected literal table admission, typed pointer envelopes and literal load descriptors. |
 | [keccak](https://github.com/soramitsu/makoto-keccak) | Keccak-f[1600] and Keccak-p[1600] with zero to 24 rounds. |
 | [memchr](https://github.com/soramitsu/makoto-memchr) | Forward and reverse byte searches and linear substring search with caller-provided scratch. |
 | [ml_dsa](https://github.com/soramitsu/makoto-ml-dsa) | FIPS 204 ML-DSA-65 relay signature verification with explicit message and context lengths. |
