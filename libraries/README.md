@@ -52,6 +52,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [iroha_torii_shared](https://github.com/soramitsu/makoto-iroha-torii-shared) | Signed network GET and single-row State POST requests, account headers and the native resource-names World carrier. |
 | [iroha_version](https://github.com/soramitsu/makoto-iroha-version) | First-release version dispatch, bounded encoding and exact Norito unsupported-version diagnostics. |
 | [itoa](https://github.com/soramitsu/makoto-itoa) | Decimal ASCII formatting for signed and unsigned integers through 128 bits. |
+| [ivm_abi](https://github.com/soramitsu/makoto-ivm-abi) | Selected IVM program headers, v1 pointer ABI envelopes, marked digests and type policy checks. |
 | [keccak](https://github.com/soramitsu/makoto-keccak) | Keccak-f[1600] and Keccak-p[1600] with zero to 24 rounds. |
 | [memchr](https://github.com/soramitsu/makoto-memchr) | Forward and reverse byte searches and linear substring search with caller-provided scratch. |
 | [ml_dsa](https://github.com/soramitsu/makoto-ml-dsa) | FIPS 204 ML-DSA-65 relay signature verification with explicit message and context lengths. |
