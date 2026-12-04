@@ -672,6 +672,7 @@ fn check_translation_unit(source: &str) -> Result<(), Diagnostics> {
                 .strip_prefix(include_str!("copy_crc.c"))
                 .unwrap_or(after_crc);
         }
+        rest = rest.strip_prefix(include_str!("crc16.c")).unwrap_or(rest);
         rest = rest.strip_prefix('\n').unwrap_or(rest);
         let rest = rest
             .strip_prefix(crate::parallel_loops::INTERLEAVE_TARGET)
@@ -807,6 +808,10 @@ pub fn build(c_source: &str, recipe: &Recipe, out_dir: &Path) -> Result<Artifact
         "could not inspect linked import inventory",
     )?;
     check_imports(&report)?;
+    publish(&stage, out_dir)
+}
+
+fn publish(stage: &Stage, out_dir: &Path) -> Result<Artifact, Diagnostics> {
     let path = stage.0.join("program");
     let bytes = fs::read(&path).map_err(|_| diagnostic(IO, "could not read generated artifact"))?;
     let digest = digest(DigestKind::Artifact, &bytes);
@@ -819,6 +824,58 @@ pub fn build(c_source: &str, recipe: &Recipe, out_dir: &Path) -> Result<Artifact
         digest,
         size,
     })
+}
+
+
+/// Build only well-formed Core with checked OS calls, through the native host ABI.
+/// This development path uses system services and optional installed providers;
+/// it does not produce a release or a replayable closed-recipe record.
+pub fn build_checked_host(
+    program: &makoto_core::Program,
+    cases: &[makoto_core::FnId],
+    recipe: &Recipe,
+    out_dir: &Path,
+) -> Result<Artifact, Diagnostics> {
+    use makoto_core::{HostOp, Intrinsic};
+    let tls = program.fns.iter().any(|f| matches!(f.intrinsic,
+        Some(Intrinsic::Host(HostOp::TlsConnect | HostOp::TlsVerified | HostOp::TlsPeerDer))));
+    let bls = program.fns.iter().any(|f| f.intrinsic == Some(Intrinsic::Host(HostOp::BlsSign)));
+    let crypto = program.fns.iter().any(|f| matches!(f.intrinsic,
+        Some(Intrinsic::Host(op)) if op.is_crypto()));
+    let c = if cases.is_empty() { crate::emit_c(program, crate::Mode::Checked)? }
+            else { crate::emit_test_suite(program, cases)? };
+    check_translation_unit(&c)?;
+    let stage = Stage::new(out_dir)?;
+    let write = |name: &str, data: &str| fs::write(stage.0.join(name), data)
+        .map_err(|_| diagnostic(IO, "could not stage checked host sources"));
+    write("program.c", &c)?;
+    write("host.c", include_str!("host_io.c"))?;
+    let mut sources = vec![("program.c", "program.o"), ("host.c", "host.o")];
+    if crypto {
+        write("host_crypto.c", include_str!("host_crypto.c"))?;
+        sources.push(("host_crypto.c", "host_crypto.o"));
+    }
+    const SSL_ROOT: &str = "/opt/homebrew/opt/openssl@3";
+    for &(source, obj) in &sources {
+        let mut cc = command("clang");
+        substitute(&mut cc, CC_ARGS, &recipe.resource, &recipe.tools.sdk.version);
+        if source == "host.c" && tls { cc.arg("-DMK_TLS"); }
+        if source != "program.c" && (crypto || tls) {
+            cc.arg("-I").arg(Path::new(SSL_ROOT).join("include"));
+        }
+        if source == "host_crypto.c" && bls { cc.arg("-DMK_BLS"); crate::host_crypto_build::configure_cc(&mut cc)?; }
+        cc.args(["-c", source, "-o", obj]);
+        run(&mut cc, &stage.0, BUILD, "could not compile checked native host program")?;
+    }
+    let mut link = command("clang");
+    link.args(["--no-default-config", "-target", "arm64-apple-macos14.0", "-isysroot"])
+        .arg(sdk()).args(["-Wl,-dead_strip", "-o", "program"]);
+    for &(_, obj) in &sources { link.arg(obj); }
+    if tls { link.arg(Path::new(SSL_ROOT).join("lib/libssl.dylib")); }
+    if crypto || tls { link.arg(Path::new(SSL_ROOT).join("lib/libcrypto.dylib")); }
+    if bls { crate::host_crypto_build::configure_link(&mut link)?; }
+    run(&mut link, &stage.0, BUILD, "could not link checked native host program")?;
+    publish(&stage, out_dir)
 }
 
 #[cfg(test)]
@@ -860,9 +917,16 @@ mod tests {
         for utf8 in ["", include_str!("utf8.c")] {
             let fused = [include_str!("crc64.c"), include_str!("copy_crc.c")].concat();
             for crc in ["", include_str!("crc64.c"), fused.as_str()] {
-                let prelude =
-                    [crate::emit::HEADER, utf8, crc, include_str!("parallel.c")].join("\n");
-                check_translation_unit(&prelude).unwrap();
+                for ccitt in ["", include_str!("crc16.c")] {
+                    let checksums = format!("{crc}{ccitt}");
+                    let unit = [crate::emit::HEADER, utf8, &checksums, include_str!("parallel.c")]
+                        .join("\n");
+                    check_translation_unit(&unit).unwrap();
+                    if !ccitt.is_empty() {
+                        let changed = unit.replacen("#define MK_CCITT_B1", "#define OTHER_B1", 1);
+                        assert!(check_translation_unit(&changed).is_err());
+                    }
+                }
             }
         }
         assert!(check_translation_unit(&prelude.replacen(

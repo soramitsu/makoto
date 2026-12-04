@@ -231,6 +231,18 @@ impl<'a> Env<'a> {
         }
     }
 
+    /// A call-scoped byte allocation uses the same closed constant fragment as an array length.
+    pub fn eval_scratch_capacity(&mut self, cx: Ctx, e: &ast::Expr) -> R<u32> {
+        let mut ev = ConstEval { env: self, cx, dry: 0 };
+        let CValue::Int(size) = ev.eval_at(e, &Ty::Int(IntTy::Usize))? else { return Err(()) };
+        let limit = makoto_core::MAX_SCRATCH_BYTES;
+        if let Some(capacity) = size.to_u32().filter(|n| (1..=limit).contains(n)) {
+            return Ok(capacity);
+        }
+        self.err(codes::BAD_ARGUMENTS, e.span, format!("scratch capacity must be a constant usize in 1..={limit}"));
+        Err(())
+    }
+
     /// The literal tree of a constant value at type `ty` (ch. 03 §2 `ConstDef.value`): scalar
     /// leaves at their erased base types, `Coerce` at each refined scalar leaf, arrays always
     /// as `Array`.

@@ -1593,6 +1593,7 @@ impl<'s> Parser<'s> {
 
     /// The operand of a borrow: a path followed by field selections (ch. 01 §4.3 rule 3).
     fn check_borrow_place(&mut self, e: &Expr) {
+        if matches!(&e.kind, ExprKind::Call(call) if call.is_scratch_bytes()) { return; }
         fn walk(e: &Expr) -> Result<(), bool> {
             match &e.kind {
                 ExprKind::Path(_) => Ok(()),

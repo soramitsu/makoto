@@ -82,12 +82,15 @@ pub enum Intrinsic {
     Println,
     /// `read_byte() -> Option<u8>`. A clean end of input returns `None`.
     ReadByte,
+    /// Checked native host operation, returning a count/status or negative errno.
+    Host(crate::HostOp),
 }
 
 impl Intrinsic {
     /// The executable value returned by one completed console operation.
     pub fn return_type(self) -> Ty {
         match self {
+            Self::Host(_) => Ty::Int(IntTy::I64),
             Self::ReadByte => Ty::Option(Box::new(Ty::Int(IntTy::U8))),
             _ => Ty::Unit,
         }
@@ -346,7 +349,13 @@ pub enum Arg {
     Shared(Place),
     /// `&mut p`, or forwarding of a `RefMut` parameter.
     Mut(Place),
+    /// A fresh checked-native byte workspace, exclusively loaned for this call.
+    /// The frontend accepts a constant capacity in 1..=MAX_SCRATCH_BYTES.
+    Scratch(u32),
 }
+
+/// Largest checked-native call-scoped byte workspace. This also bounds byte-slice loans.
+pub const MAX_SCRATCH_BYTES: u32 = 64 * 1024 * 1024;
 
 /// A ghost step nested inside another ghost statement, or a step of a lemma body
 /// (`kotowari/02-specification.md` §8). It carries its own site, in the same pre-order

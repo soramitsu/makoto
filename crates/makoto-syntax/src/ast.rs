@@ -912,6 +912,13 @@ pub struct Call {
     pub args: Vec<Arg>,
 }
 
+impl Call {
+    /// Built-in checked native allocation when used as a mutable loan.
+    pub fn is_scratch_bytes(&self) -> bool {
+        self.callee.prefix.is_none() && self.callee.name.name == "scratch_bytes"
+    }
+}
+
 /// `Arg ::= Expr | '&' 'mut'? Expr`. In an executable context the argument is
 /// context-neutral (see the module documentation); below a [`SpecExpr`] it is a
 /// specification expression and never a borrow.

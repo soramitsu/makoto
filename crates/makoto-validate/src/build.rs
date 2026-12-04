@@ -65,6 +65,7 @@ pub fn intrinsic_name(i: Intrinsic) -> &'static str {
         Intrinsic::PrintStr => "print_str",
         Intrinsic::Println => "println",
         Intrinsic::ReadByte => "read_byte",
+        Intrinsic::Host(op) => op.name(),
     }
 }
 
@@ -76,7 +77,7 @@ pub fn intrinsic_func(i: Intrinsic) -> Func {
         Intrinsic::PrintInt => Some(Ty::Int(IntTy::I64)),
         Intrinsic::PrintUint => Some(Ty::Int(IntTy::U64)),
         Intrinsic::PrintBool => Some(Ty::Bool),
-        Intrinsic::PrintStr | Intrinsic::Println | Intrinsic::ReadByte => None,
+        Intrinsic::PrintStr | Intrinsic::Println | Intrinsic::ReadByte | Intrinsic::Host(_) => None,
     };
     let mut locals = Vec::new();
     let mut params = Vec::new();
@@ -89,6 +90,14 @@ pub fn intrinsic_func(i: Intrinsic) -> Func {
             span: Span::DUMMY,
         });
         params.push(Param { local: LocalId(0), mode: ParamMode::Value });
+    }
+    if let Intrinsic::Host(op) = i {
+        for (k, kind) in op.params().iter().enumerate() {
+            let (mode, ty) = kind.formal();
+            locals.push(LocalDecl { origin: LocalOrigin::Source { name: format!("arg{k}"), shadow: 0 },
+                ty, ghost: false, mutable: false, span: Span::DUMMY });
+            params.push(Param { local: LocalId(k as u32), mode });
+        }
     }
     Func {
         name: QName::new(INTRINSIC_MODULE, intrinsic_name(i)),

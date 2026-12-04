@@ -31,7 +31,7 @@ pub(crate) const INTRINSIC_NAMES: [(&str, Intrinsic); 6] = [
 ];
 
 pub(crate) fn intrinsic_by_name(name: &str) -> Option<Intrinsic> {
-    INTRINSIC_NAMES.iter().find(|(n, _)| *n == name).map(|(_, i)| *i)
+    INTRINSIC_NAMES.iter().find(|(n, _)| *n == name).map(|(_, i)| *i).or_else(|| makoto_core::HostOp::named(name).map(Intrinsic::Host))
 }
 
 /// Where a name is being resolved: the module and the role of the file the reference is in.
@@ -222,7 +222,7 @@ pub(crate) struct Env<'a> {
     pub diags: Diagnostics,
     /// While positive, diagnostics are dropped (probing resolution for type inference).
     pub quiet: u32,
-    pub reads_input: bool,
+    pub optional_intrinsics: Vec<Intrinsic>,
     pub ns: Vec<BTreeMap<String, NsEntry>>,
     /// Module names to ids.
     pub module_ids: BTreeMap<String, ModId>,
@@ -258,6 +258,14 @@ impl<'a> Env<'a> {
         &self.loaded.modules[m].name
     }
 
+    pub fn optional_id(&mut self, i: Intrinsic) -> FnId {
+        let pos = self.optional_intrinsics.iter().position(|v| *v == i).unwrap_or_else(|| {
+            self.optional_intrinsics.push(i);
+            self.optional_intrinsics.len() - 1
+        });
+        Self::fn_id(self.fns.len() + pos)
+    }
+
     pub fn fn_id(idx: usize) -> FnId {
         FnId(FIRST_USER_FN + idx as u32)
     }
@@ -271,7 +279,7 @@ impl<'a> Env<'a> {
             loaded,
             diags: Diagnostics::new(),
             quiet: 0,
-            reads_input: false,
+            optional_intrinsics: Vec::new(),
             ns: vec![BTreeMap::new(); n],
             module_ids: loaded.modules.iter().enumerate().map(|(i, m)| (m.name.clone(), i)).collect(),
             fns: Vec::new(),
@@ -307,6 +315,10 @@ impl<'a> Env<'a> {
     }
 
     fn define(&mut self, m: ModId, name: &ast::Ident, def: Def) {
+        if name.name == "scratch_bytes" {
+            self.err(codes::DUPLICATE_DEFINITION, name.span, "the built-in scratch_bytes operation cannot be redefined");
+            return;
+        }
         if intrinsic_by_name(&name.name).is_some() {
             self.err(
                 codes::DUPLICATE_DEFINITION,

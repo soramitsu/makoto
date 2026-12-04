@@ -422,7 +422,8 @@ expires when the call that created it returns, so no prophecy variable is ever o
 
 1. A reference type may appear **only as the type of an exec function parameter**. It MUST
    NOT appear in a return type, local binding, struct field, array element or `Option`.
-2. A reference is created only in a call's argument list, by a borrow `&p` or `&mut p`.
+2. A reference is created only in a call's argument list, by a borrow `&p` or `&mut p`,
+   or by the checked-native byte allocation in §6.4.
    Forwarding a reference parameter `r` is the borrow `&r` or `&mut r` (a `&mut` parameter
    may also be lent shared; a `&` parameter only shared). A bare `r` in argument position is
    a use of the referent's value.
@@ -457,7 +458,7 @@ expires when the call that created it returns, so no prophecy variable is ever o
    `Percentage` cannot be lent as `&mut u8`, nor the reverse. A shared loan may be weakened
    from a refined type to its base. An array coerces to a slice at a borrow site — `&a` /
    `&mut a` with `a: [T; N]` where `&[T]` / `&mut [T]` is expected — with exactly the same
-   element type and with length `N`; in 0.1 a slice always denotes a whole array.
+   element type and with length `N`. A slice denotes the whole array or byte allocation.
 7. Reference parameters are accessed transparently: for `r: &T` or `r: &mut T`, the
    expression `r` denotes the referent; `r.f`, `r[i]`, `r.len()` work as on the value; for
    `r: &mut T`, `r = e`, `r.f = e` and `r[i] = e` assign through the reference. A slice
@@ -636,6 +637,66 @@ default to empty input. The CLI interpreter and checked native executable read s
 Input is outside the current release proof profile. Blocking and host failures
 require a separate execution model before G-Core can cover this effect. Ukehi
 rejects programs containing the input intrinsic with `U0006`.
+
+#### Checked native host I/O
+
+On arm64 macOS, a checked `kamotsu build` can compile a program using the
+following host calls under `uses io`. Granting the binary's `io` capability
+permits it to access files and sockets with the OS permissions of its process.
+The interpreter diagnoses a call to the native host. Ukehi rejects this effect
+for certified releases. Every call returns `i64`. Errors are negative system
+error codes. Inputs denoted `bytes` are shared `&[u8]` borrows and outputs are
+`&mut [u8]`. Explicit span lengths, offsets and indices have type `usize`.
+
+| Operation | Result on success |
+| --- | --- |
+| `os_arg(i, out)` | Byte length of argument `i`, including the executable at index zero. |
+| `os_open(path, length, mode: u8)` | Positive handle. Mode 0 opens a regular file for reading, 1 creates a new 0600 file exclusively, 2 opens a directory, 3 creates or opens a 0600 regular file with an exclusive nonblocking writer lock, 4 opens an existing owner-only regular file for reading, and 5 exclusively creates a 0600 regular file for reading and writing. The final path component must be free of symlinks. |
+| `os_read_at(handle, out, start, n, position)` | Read from a regular file at an explicit byte offset without changing its sequential position. All offsets and counts are checked. |
+| `os_read(handle, out, start, n)`, `os_write(handle, bytes, start, n)` | Transferred count. Reads can return zero for EOF. The caller handles short transfers. |
+| `os_sync(handle)`, `os_close(handle)` | Zero after syncing a file/directory or closing a handle. Closing releases locks. |
+| `os_mkdir(path, length)`, `os_unlink(path, length)`, `os_link(src, nsrc, dst, ndst)` | Zero. Directories are created with mode 0700. A hard link fails if its destination exists. |
+| `os_dir_next(dir, out)` | Name length, excluding dot and dot-dot. Zero at end of directory. |
+| `os_wipe(out)` | Zero after securely clearing the whole slice. |
+| `os_random(out, n)`, `os_sleep_ms(ms: u32)` | Zero after filling the requested prefix from the OS random source or sleeping. |
+| `os_steady_ms()`, `os_unix_seconds()` | Monotonic milliseconds or wall-clock Unix seconds. |
+| `os_connect(host, n, port: u16, timeout_ms: u32)` | Connected TCP handle. The timeout bounds address connection attempts after resolution, and individual socket read/write waits. |
+| `os_tls_connect(handle, host, n, alpn, alpn_len)` | Zero after upgrading the existing socket to TLS 1.3 and confirming the exact ALPN. The connection timeout bounds the whole TLS handshake. A failed upgrade closes the socket. |
+| `os_tls_verified(handle, host, n, alpn, alpn_len)` | TLS 1.3 with the OpenSSL trust store and DNS name or IP address verification. When the server selects ALPN it must match the requested protocol. Failure closes the socket. |
+| `os_tls_peer_der(handle, out)` | Encoded byte length of the TLS peer's X.509 leaf. This TLS mode uses application-layer identity authentication. Callers must bind the DER leaf to a trusted application peer before accepting application messages. |
+
+Native crypto provides X25519, ML-KEM-768 seed expansion and decapsulation,
+context-bound ML-DSA-65 verification, ChaCha20-Poly1305, Argon2id and BLS
+signatures. The compiler's typed host table in
+`crates/makoto-core/src/host.rs` defines each signature. Cryptographic
+operations return the number of output bytes, and ML-DSA verification returns
+one for a valid signature and zero for a mismatch.
+
+The checked host build uses the existing Xcode arm64 toolchain. For TLS and
+OpenSSL-backed crypto install OpenSSL 3.5 or newer in the Homebrew
+`openssl@3` prefix on arm64 macOS (`brew install openssl@3`). For
+`os_bls_sign` also build the upstream blst C implementation and set a staging
+prefix containing its headers and archive. From a blst source checkout:
+
+```sh
+./build.sh
+export MAKOTO_BLST_PREFIX="$PWD/stage"
+mkdir -p "$MAKOTO_BLST_PREFIX/include" "$MAKOTO_BLST_PREFIX/lib"
+cp bindings/blst.h bindings/blst_aux.h "$MAKOTO_BLST_PREFIX/include/"
+cp libblst.a "$MAKOTO_BLST_PREFIX/lib/"
+```
+
+A checked native `uses io` caller can give an ordinary function a fresh
+zeroed mutable byte slice with `&mut scratch_bytes(CAPACITY)`. The capacity
+is a positive compile-time `usize` constant of at most 67,108,864 bytes.
+Each such argument owns distinct heap storage until its callee returns,
+when the runtime releases it. Allocation failure terminates the checked
+executable. The callee uses the ordinary slice API and cannot retain the
+loan. This checked-host operation requires native execution. The fixed
+array limit is unchanged.
+
+`os_tempfile()` returns a positive handle to an anonymous read/write file
+or a negative OS error. Closing the final handle releases its contents.
 
 ### 6.5 Program entry
 

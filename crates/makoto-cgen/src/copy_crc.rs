@@ -1,4 +1,4 @@
-//! Carry one disjoint byte copy across adjacent calls to a checksum reader.
+//! Carry one disjoint byte copy through intervening helpers to a checksum reader.
 //!
 //! A specialization tracks a single slice loan through helper calls. The copy
 //! source must descend exclusively through shared loans from an immutable
@@ -186,40 +186,71 @@ impl Routes {
             .find_map(|(inner, r)| (r == outer).then_some(inner))
     }
 
-    pub fn pair(&self, p: &Program, f: &Func, a: &Stmt, b: &Stmt) -> Option<(Route, Route)> {
-        let StmtKind::Call {
-            callee: Callee::Fn(first),
-            args: left,
-            ..
-        } = &a.kind
-        else {
+    /// Carry the loan through a mutable helper between the copy and checksum.
+    /// Shared helpers may have specialized readers, so those require a known
+    /// checksum route or materialize the write at the call site.
+    pub fn through_mutable(f: &Func, args: &[Arg], outer: Route) -> Option<Route> {
+        if outer.src.is_some() || args.iter().filter(|a| borrows(a, outer.dst)).count() != 1 {
             return None;
-        };
-        let StmtKind::Call {
-            callee: Callee::Fn(second),
-            args: right,
-            ..
-        } = &b.kind
-        else {
-            return None;
-        };
-        for (produce, outer) in self.mapped(p, *first, left) {
-            if outer.src.is_none() {
+        }
+        let (param, _) = f.params.iter().filter(|p| p.mode != ParamMode::Ghost).zip(args)
+            .find(|(p, arg)| p.mode == ParamMode::RefMut
+                && matches!(arg, Arg::Mut(place) if place.local == outer.dst && place.proj.is_empty()))?;
+        Some(Route {
+            dst: param.local,
+            src: None,
+        })
+    }
+
+    /// Collect successive calls on a single mutable output, starting at a
+    /// recognized producer and ending at a recognized checksum consumer.
+    pub fn group(
+        &self,
+        p: &Program,
+        f: &Func,
+        reuse: &Reuse,
+        statements: &[Stmt],
+    ) -> Option<Vec<Route>> {
+        fn call(stmt: &Stmt) -> Option<(FnId, &[Arg])> {
+            match &stmt.kind {
+                StmtKind::Call {
+                    callee: Callee::Fn(id),
+                    args,
+                    ..
+                } => Some((*id, args)),
+                _ => None,
+            }
+        }
+        let (first, rest) = statements.split_first()?;
+        let (id, args) = call(first)?;
+        for (produce, outer) in self.mapped(p, id, args) {
+            if outer.src.is_none() || !outer.supported(f) {
                 continue;
             }
-            if !outer.supported(f) {
-                continue;
-            }
-            if let Some(consume) = self.forward(
-                p,
-                *second,
-                right,
-                Route {
-                    dst: outer.dst,
-                    src: None,
-                },
-            ) {
-                return Some((produce, consume));
+            let loan = Route {
+                dst: outer.dst,
+                src: None,
+            };
+            let mut group = vec![produce];
+            for stmt in rest {
+                let Some((callee, args)) = call(stmt) else {
+                    break;
+                };
+                if let Some(consume) = self.forward(p, callee, args, loan) {
+                    group.push(consume);
+                    return Some(group);
+                }
+                let callee_fn = &p.fns[callee.index()];
+                if !callee_fn.effects.is_empty()
+                    || callee_fn.intrinsic.is_some()
+                    || !reuse.slots(callee.index()).is_empty()
+                {
+                    break;
+                }
+                let Some(relay) = Self::through_mutable(callee_fn, args, loan) else {
+                    break;
+                };
+                group.push(relay);
             }
         }
         None

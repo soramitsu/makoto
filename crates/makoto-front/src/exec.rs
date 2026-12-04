@@ -1201,6 +1201,19 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     fn exec_call(&mut self, c: &ast::Call, span: Span, pos: Pos2) -> Ex {
         let def = self.resolve_value(&c.callee)?;
         match def {
+            ValueDef::Intrinsic(Intrinsic::Host(op)) => {
+                if let Some(arg) = c.args.iter().find(|arg| arg.borrow.is_some() && matches!(&arg.expr.kind, ExprKind::Call(call) if call.is_scratch_bytes())) {
+                    self.err(codes::BAD_ARGUMENTS, arg.span, "scratch_bytes requires an ordinary function parameter");
+                    return Err(());
+                }
+                let fid = self.env.optional_id(Intrinsic::Host(op));
+                let params = op.params().iter().enumerate().map(|(k, kind)| {
+                    let (mode, ty) = kind.formal();
+                    crate::env::ParamSig { name: format!("arg{k}"), span, ty, mode }
+                }).collect();
+                let sig = crate::env::FnSig { params, ret: Ty::Int(IntTy::I64), effects: vec![Effect::Io], public: true, test: false };
+                self.exec_typed_call(fid, sig, c, span, pos)
+            }
             ValueDef::Intrinsic(i) => self.exec_intrinsic(i, c, span),
             ValueDef::Fn(idx) => self.exec_user_call(idx, c, span, pos),
             ValueDef::SpecFn(_) => {
@@ -1237,6 +1250,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     fn exec_intrinsic(&mut self, i: Intrinsic, c: &ast::Call, span: Span) -> Ex {
         let name = c.callee.name.name.clone();
         let param = match i {
+            Intrinsic::Host(_) => unreachable!("typed host call"),
             Intrinsic::PrintInt => Some(Ty::Int(IntTy::I64)),
             Intrinsic::PrintUint => Some(Ty::Int(IntTy::U64)),
             Intrinsic::PrintBool => Some(Ty::Bool),
@@ -1270,8 +1284,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         self.charge(&[Effect::Io], &name, span)?;
         if i == Intrinsic::ReadByte {
             // Append the optional record after user functions to preserve existing Core identities.
-            self.env.reads_input = true;
-            let fid = crate::env::Env::fn_id(self.env.fns.len());
+            let fid = self.env.optional_id(i);
             let ty = i.return_type();
             let dst = self.temp(ty.clone(), span);
             self.emit(StmtKind::Call { dst: Some(dst), callee: Callee::Fn(fid), args, ghost_args: Vec::new() }, span);
@@ -1284,6 +1297,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     fn exec_user_call(&mut self, idx: usize, c: &ast::Call, span: Span, pos: Pos2) -> Ex {
         let sig = self.env.force_fn_sig(idx)?;
+        self.exec_typed_call(crate::env::Env::fn_id(idx), sig, c, span, pos)
+    }
+
+    fn exec_typed_call(&mut self, fid: FnId, sig: crate::env::FnSig, c: &ast::Call, span: Span, pos: Pos2) -> Ex {
         let name = c.callee.name.name.clone();
         if sig.params.len() != c.args.len() {
             self.err(
@@ -1381,7 +1398,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         self.check_loans(start, span, &ghost_mentions)?;
         self.charge(&sig.effects, &name, span)?;
         let dst = if sig.ret == Ty::Unit { None } else { Some(self.temp(sig.ret.clone(), span)) };
-        self.emit(StmtKind::Call { dst, callee: Callee::Fn(crate::env::Env::fn_id(idx)), args, ghost_args }, span);
+        self.emit(StmtKind::Call { dst, callee: Callee::Fn(fid), args, ghost_args }, span);
         Ok(Some(match dst {
             Some(d) => Val { lo: Lo::Op(self.copy_or_move(d)), ty: sig.ret },
             None => Val { lo: Lo::Op(unit_op()), ty: Ty::Unit },
@@ -1390,6 +1407,24 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     /// `&p` / `&mut p` at a reference parameter of referent type `formal` (ch. 01 §4.3).
     fn exec_borrow(&mut self, a: &ast::Arg, kind: BorrowKind, formal: &Ty) -> R<Arg> {
+        if let ExprKind::Call(call) = &a.expr.kind {
+            if call.is_scratch_bytes() {
+                if kind != BorrowKind::Mut || *formal != Ty::Slice(Box::new(Ty::Int(IntTy::U8))) {
+                    self.err(codes::BAD_ARGUMENTS, a.span, "scratch_bytes requires a mutable byte slice parameter");
+                    return Err(());
+                }
+                self.charge(&[Effect::Io], "scratch_bytes", a.span)?;
+                let [cap] = call.args.as_slice() else {
+                    self.err(codes::BAD_ARGUMENTS, a.span, "scratch_bytes takes a constant byte capacity");
+                    return Err(());
+                };
+                if cap.borrow.is_some() {
+                    self.err(codes::BAD_ARGUMENTS, cap.span, "scratch capacity cannot borrow a value");
+                    return Err(());
+                }
+                return self.env.eval_scratch_capacity(self.cx, &cap.expr).map(Arg::Scratch);
+            }
+        }
         let Some((root, rspan)) = self.place_root(&a.expr) else {
             self.err(codes::NOT_BORROWABLE, a.expr.span, "only a local variable or a reference parameter, followed by field selections, can be borrowed");
             return Err(());

@@ -77,7 +77,39 @@ static int overlap_is_atomic(void) {
     return 1;
 }
 
+/* Compare every short prefix/shift combination against an eager snapshot.
+ * Adjacent and partly overlapping source placements exercise the alias guards.
+ */
+static int relocated_copies(void) {
+    uint8_t actual[128], expected[128];
+    for (size_t prefix = 0; prefix <= 8; ++prefix)
+        for (size_t n = 1; n <= 16; ++n)
+            for (size_t shift = 0; shift <= 9; ++shift)
+                for (size_t src = 0; src <= 64; ++src) {
+                    size_t start = 16, at = start + prefix, len = prefix + n;
+                    for (size_t i = 0; i < sizeof actual; ++i)
+                        expected[i] = actual[i] = (uint8_t)(i * 13 + shift);
+                    mk_pending_copy pending = {0};
+                    int held = mk_hold_copy(&pending, actual + at, actual + src, n);
+                    /* Overlap in the initial forward loop takes its scalar path. */
+                    if (!held) continue;
+                    memcpy(expected + at, expected + src, n);
+                    memmove(expected + start + shift, expected + start, len);
+                    int shifted = mk_shift_pending(&pending, actual + start + shift,
+                                                   actual + start, len);
+                    if (!shifted) {
+                        mk_commit_copy(&pending);
+                        memmove(actual + start + shift, actual + start, len);
+                    }
+                    uint64_t crc = mk_consume_copy(&pending, actual + start + shift, len);
+                    if (crc != reference(expected + start + shift, len) ||
+                        memcmp(actual, expected, sizeof actual)) return 0;
+                }
+    return 1;
+}
+
 int main(void) {
+    if (!relocated_copies()) return 1;
     const uint8_t check[] = "123456789";
     if (!overlap_is_atomic() || mk_crc64_xz(NULL, 0) != 0 ||
         mk_crc64_prefix_copy(NULL, 0, NULL, 0, NULL) != 0 ||

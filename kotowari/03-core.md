@@ -123,7 +123,7 @@ Operand   := Copy(LocalId) | Move(LocalId) | Const(ConstVal)
 ConstVal  := Unit | Bool(b) | Int { value: decimal, ty: IntTy } | Bytes([u8])
 Place     := local: LocalId, proj: [Proj]
 Proj      := Field(index) | Index(LocalId)     -- Index takes a checked index
-Arg       := Value(Operand) | Shared(Place) | Mut(Place)
+Arg       := Value(Operand) | Shared(Place) | Mut(Place) | Scratch(u32)
 
 GhostStmt := kind: GhostKind, site, span       -- a nested ghost step, or a step of a lemma body
 GhostKind := Assert { prop: Spec, hint: Hint }
@@ -309,7 +309,10 @@ A Core program handed to any consumer MUST satisfy, and each consumer MAY assume
   root in the complete argument list are inspected: a shared loan is incompatible with a
   move or an exclusive loan of that root; an exclusive loan with every other occurrence of
   it; a move with every other occurrence of it. (Writes during argument evaluation cannot
-  occur: value arguments are operands.)
+  occur: value arguments are operands.) A `Scratch(capacity)` argument creates disjoint
+  zeroed storage for one ordinary call's `RefMut [u8]` parameter in a checked native
+  `io` body. Its constant capacity is in `1..=67108864` bytes. The call releases this
+  storage on return; allocation failure terminates the checked native execution.
 - **Calls.** `Call.dst` is present exactly when the callee returns a non-unit type; it is a
   non-ghost temporary of exactly that type, assigned by that statement only. `ghost_args`
   has one entry per `Ghost` parameter, in order. A call of `PrintStr` has exactly the
@@ -393,8 +396,8 @@ A frame is *well-formed* when every parameter value is well-formed at its type a
 aliasing is observationally the same as copy-in/copy-out, which is the reading Ukehi uses
 (ch. 04 §2.4); the interpreter may implement either.
 
-A *slice* argument is a reference to an array place together with its length; in 0.1 a slice
-always denotes a whole array, and its length never changes.
+A *slice* argument refers to a whole array or a call-scoped byte allocation together with
+its length. The length never changes during its lifetime.
 
 ### 4.2 Execution
 

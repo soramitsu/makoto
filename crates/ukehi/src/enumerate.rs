@@ -23,11 +23,11 @@ pub fn enumerate(p: &Program) -> Result<Obligations, Vec<Diagnostic>> {
     makoto_validate::validate_partial(p)?;
     // The release semantics assume every intrinsic completes normally. A binary
     // input can block or fail, which the current proof rules cannot discharge.
-    if p.fns.iter().any(|f| f.intrinsic == Some(Intrinsic::ReadByte)) {
+    if p.fns.iter().any(|f| matches!(f.intrinsic, Some(Intrinsic::ReadByte | Intrinsic::Host(_)))) {
         return Err(vec![Diagnostic::error(
             names::U_CHECKED_ONLY,
             Span::DUMMY,
-            "`read_byte` supports checked execution only. The release proof rules do not model blocking input or host read failures.",
+            "Native host calls and `read_byte` support checked execution only. The release proof rules do not model blocking input or host read failures.",
         )]);
     }
     enumerate_validated(p).map_err(|d| vec![d])

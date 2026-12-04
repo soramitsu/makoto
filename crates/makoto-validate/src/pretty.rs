@@ -573,6 +573,7 @@ pub fn place(p: &Program, locals: &[LocalDecl], pl: &Place) -> String {
 
 fn arg(p: &Program, locals: &[LocalDecl], a: &Arg) -> String {
     match a {
+        Arg::Scratch(n) => format!("&mut scratch_bytes({n})"),
         Arg::Value(o) => operand(locals, o),
         Arg::Shared(pl) => format!("&{}", place(p, locals, pl)),
         Arg::Mut(pl) => format!("&mut {}", place(p, locals, pl)),

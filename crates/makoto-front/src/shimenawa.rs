@@ -286,6 +286,7 @@ impl<'f> Checker<'f> {
                 }
                 for a in args {
                     match a {
+                        Arg::Scratch(_) => {},
                         Arg::Value(o) => self.operand(o, &mut st, span),
                         Arg::Shared(p) | Arg::Mut(p) => self.place(p, &pre, span),
                     }

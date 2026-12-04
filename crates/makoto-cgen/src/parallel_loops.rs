@@ -675,6 +675,26 @@ impl LoopPlan {
         )
     }
 
+    /// A descending byte copy from and to the tracked slice can relocate a
+    /// deferred suffix. The range guards run before either pointer is formed.
+    pub(crate) fn shift_pending(&self, dst: LocalId) -> Option<String> {
+        let [source] = self.sources.as_slice() else {
+            return None;
+        };
+        if self.action != Action::BackCopy
+            || self.dest.elem != IntTy::U8
+            || self.dest.checked_place.local != dst
+            || source.checked_place.local != dst
+        {
+            return None;
+        }
+        Some(format!(
+            "if ({} && mk_shift_pending(pending, {}, {}, v{} - {})) v{} = {}; else mk_commit_copy(pending);",
+            self.guard, self.dest.pointer(&self.limit), source.pointer(&self.limit),
+            self.index.0, self.limit, self.index.0, self.limit
+        ))
+    }
+
     /// The subsequent checksum must read exactly the source bytes of this copy.
     /// The native helper checks for shifted overlap before performing either operation.
     pub(crate) fn checksum_copy(
