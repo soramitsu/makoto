@@ -21,6 +21,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | Package | Implemented surface |
 | --- | --- |
 | [adler2](https://github.com/soramitsu/makoto-adler2) | Whole-slice and incremental Adler-32 with initial or resumed checksum state. |
+| [aead](https://github.com/soramitsu/makoto-aead) | Nonce and tag widths, bounded record sizing and authenticated-encryption buffer operations. |
 | [argon2](https://github.com/soramitsu/makoto-argon2) | Argon2id v1.3 for SoraNet admission, with tested memory costs through 128 MiB. |
 | [base64](https://github.com/soramitsu/makoto-base64) | Standard padded and URL-safe unpadded Base64, canonical decoding and caller-provided buffers. |
 | [bech32](https://github.com/soramitsu/makoto-bech32) | BIP-173 and BIP-350 checksums for I105 accounts and ZIP32 seed fingerprints. |
@@ -43,7 +44,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [iroha](https://github.com/soramitsu/makoto-iroha) | Native authenticated Torii reads, segmented bodies, signed Norito queries for original holdings, asset definitions and governance Parameters, and signed requests for individual State rows and ordered batches. |
 | [iroha_core](https://github.com/soramitsu/makoto-iroha-core) | Read Kura publication markers and resident indexes, check journal entries and pinned header ancestry. Compute transfer balances and verify account membership, asset precision and holdings against the complete baseline World snapshot. |
 | [iroha_crypto](https://github.com/soramitsu/makoto-iroha-crypto) | Marked BLAKE2b-256 and incremental V1 typed Merkle roots. Iroha-domain BLS proofs of possession. |
-| [iroha_data_model](https://github.com/soramitsu/makoto-iroha-data-model) | Check the deployment identity and read creation time, lifetime and nonce. Compare the embedded payload of a signed envelope with a separately framed payload and encode the compact external-entrypoint hash input. Verify single Ed25519 transaction signatures against a pinned deployment. Stream compact signed blocks, check external entrypoint roots and directly hashed bundles, and reconstruct header hashes. Decode authenticated global quantity transfers and recover the World root, ordered input root and transaction outcomes from a certified executed block. |
+| [iroha_data_model](https://github.com/soramitsu/makoto-iroha-data-model) | Check the deployment identity and read creation time, lifetime and nonce. Compare the embedded payload of a signed envelope with a separately framed payload and encode the compact external-entrypoint hash input. Verify single Ed25519 and secp256k1 transaction signatures against a pinned deployment. Stream compact signed blocks, check external entrypoint roots and directly hashed bundles, and reconstruct header hashes. Decode authenticated global quantity transfers and recover the World root, ordered input root and transaction outcomes from a certified executed block. |
 | [iroha_executor_data_model](https://github.com/soramitsu/makoto-iroha-executor-data-model) | Canonical compact permission sets and exact holding or definition-wide Global mint and burn grants. |
 | [iroha_model_base](https://github.com/soramitsu/makoto-iroha-model-base) | Compact ChainId and Ed25519 PeerId encoding and decoding against Rust fixtures. |
 | [iroha_observer_store](https://github.com/soramitsu/makoto-iroha-observer-store) | Locked, filesystem-backed observer history with atomic height publication and exact replay of original frames. |
@@ -56,6 +57,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [ivm](https://github.com/soramitsu/makoto-ivm) | Aligned instruction fetch, baseline and C10 opcode gas and all 31 C10 public scalar packet operations. |
 | [ivm_abi](https://github.com/soramitsu/makoto-ivm-abi) | Selected IVM program headers, v1 pointer ABI envelopes, marked digests and type policy checks. |
 | [ivm_artifact_admission](https://github.com/soramitsu/makoto-ivm-artifact-admission) | Profile-selected literal table admission, typed pointer envelopes and literal load descriptors. |
+| [k256](https://github.com/soramitsu/makoto-k256) | SEC1 public keys and low-S secp256k1 ECDSA verification over 32-byte prehashes. |
 | [keccak](https://github.com/soramitsu/makoto-keccak) | Keccak-f[1600] and Keccak-p[1600] with zero to 24 rounds. |
 | [memchr](https://github.com/soramitsu/makoto-memchr) | Forward and reverse byte searches and linear substring search with caller-provided scratch. |
 | [ml_dsa](https://github.com/soramitsu/makoto-ml-dsa) | FIPS 204 ML-DSA-65 relay signature verification with explicit message and context lengths. |
