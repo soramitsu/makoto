@@ -53,6 +53,8 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [itoa](https://github.com/soramitsu/makoto-itoa) | Decimal ASCII formatting for signed and unsigned integers through 128 bits. |
 | [keccak](https://github.com/soramitsu/makoto-keccak) | Keccak-f[1600] and Keccak-p[1600] with zero to 24 rounds. |
 | [memchr](https://github.com/soramitsu/makoto-memchr) | Forward and reverse byte searches and linear substring search with caller-provided scratch. |
+| [ml_kem](https://github.com/soramitsu/makoto-ml-kem) | ML-KEM-768 key derivation, encapsulation and decapsulation for the hybrid peer handshake. |
+| [module_lattice](https://github.com/soramitsu/makoto-module-lattice) | Polynomial coefficient encoding at widths 1 through 16 and FIPS 203 decoding in the field of order 3329. |
 | [norito](https://github.com/soramitsu/makoto-norito) | Uncompressed framing, incremental CRC64-XZ, header inspection, typed payload primitives, collection traversal, reusable validated UTF-8 values, schema identity and checksummed text literals. |
 | [num_bigint](https://github.com/soramitsu/makoto-num-bigint) | Compare, add and subtract unsigned magnitudes and multiply or divide by a small integer. Iroha uses these operations for scale-aligned transfer quantities. |
 | [percent_encoding](https://github.com/soramitsu/makoto-percent-encoding) | Custom ASCII escape sets, percent encoding and byte decoding. |
