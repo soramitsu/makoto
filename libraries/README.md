@@ -21,6 +21,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | Package | Implemented surface |
 | --- | --- |
 | [adler2](https://github.com/soramitsu/makoto-adler2) | Whole-slice and incremental Adler-32 with initial or resumed checksum state. |
+| [argon2](https://github.com/soramitsu/makoto-argon2) | Argon2id v1.3 for SoraNet admission, with tested memory costs through 128 MiB. |
 | [base64](https://github.com/soramitsu/makoto-base64) | Standard padded and URL-safe unpadded Base64, canonical decoding and caller-provided buffers. |
 | [bech32](https://github.com/soramitsu/makoto-bech32) | BIP-173 and BIP-350 checksums for I105 accounts and ZIP32 seed fingerprints. |
 | [blake2](https://github.com/soramitsu/makoto-blake2) | Unkeyed sequential BLAKE2b with caller-selected digest widths from 1 to 64 bytes and incremental BLAKE2b-256. |
