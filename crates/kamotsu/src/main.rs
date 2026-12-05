@@ -506,7 +506,9 @@ fn real_main(args: Vec<String>) -> i32 {
                 Some(p) => package = PathBuf::from(p),
                 None => return usage("--package takes a directory"),
             },
-            "-h" | "--help" | "help" => {
+            // A bare `help` is the command only in the command position; after a command it
+            // is an operand, such as `--cert-dir help` or a package named `help`.
+            "-h" | "--help" | "help" if a != "help" || rest.is_empty() => {
                 print!("{HELP}");
                 return commands::SUCCESS;
             }

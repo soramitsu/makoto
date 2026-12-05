@@ -549,7 +549,7 @@ the decision and its details. Input and certificate refusals emit diagnostics.
 ## Compatibility labels and update policy (milestone 8, package D)
 
 Reference: `kotowari/05-toolchain.md` §3.1, "Compatibility labels and update policy".
-Decisions D-140 to D-148.
+Decisions D-140 to D-148 and D-154 to D-158.
 
 Everything is in one delimited block at the end of `src/sources/commands.rs`; the update
 paths call it just before `conclude`:
@@ -563,23 +563,41 @@ paths call it just before `conclude`:
   projection fails are `Endpoint::Unavailable` with a reason. `label` is called only when
   both sides froze, and its error (`K0211`, conflicting verdicts) stops the update. The
   update passes `crate::compat::label` with the certificate directory.
-- `require_certified(roots)` reads `[updates]` from the captured `Kotowari.toml` of the
-  consuming root with `ofuda::policy::parse_update_policy`: the starting and the proposed
-  root node when a pinned root moves (OR), the proposed editable root otherwise.
-- `Gate { rows, require_certified }` writes `compatibility`, `require_certified` and
-  `apply_allowed` into the review (`Gate::record`) before the digest, and gives one `K0012`
-  per refused row (`Gate::refusals`).
+- `require_certified(root, roots)` reads `[updates]` from the captured `Kotowari.toml` of
+  the consuming root with `ofuda::policy::parse_update_policy`: the starting and the
+  proposed root node, each named by its endpoint, when a pinned root moves (OR), the one
+  root node otherwise. It returns a `Requirement`: the span of the first
+  `require_certified = true` key, old before new, with its endpoint, in a source map that
+  names the file `Kotowari.toml`. A parse error is returned as its own diagnostics.
+- `Gate { rows, policy }` writes `compatibility`, `require_certified` and `apply_allowed`
+  into the review (`Gate::record`) before the digest, and gives one `K0012` per refused row
+  at the deciding span (`Gate::refusals`). The span stays out of the record and the digest:
+  it decides nothing that `require_certified` does not.
 - `conclude` hashes `["makoto.source-update.v3", review]`. With `--apply` it compares the
   digest first, then refuses with the `K0012` diagnostics before `install`.
 - The update functions return `Stop`: a message (reported as one `K0003`, as before) or
-  diagnostics that keep their codes. `update_from` reports them.
+  diagnostics with their source map, which keep their codes and locations. The editable
+  loader's `LoadError` converts to the latter, so an invalid `[updates]` of an editable
+  root reports what `check` reports. `update_from` reports them.
+- `proposal` (outside the block) computes `introduced` and `dropped` over the complete
+  selections, pins and editable names together.
+
+A refused or previewed pinned update leaves the objects resolution acquired in `objects/`
+(D-154). For a pinned root, the proposed release's `Kotowari.toml` is checked by the pinned
+package loader while the proposed lock is resolved, which still folds its diagnostic into
+a `K0003` message; `require_certified`'s own parse error is reached only by a file the
+loader did not check.
+
+`main.rs` treats a bare `help` as the help command only in the command position, so that
+`--cert-dir help` is a directory (D-155).
 
 `--cert-dir DIR` is parsed in `main.rs` (its own delimited arms) and passed to
 `update_from`; without it the directory is `CERT_DIR`, `target/kamotsu/compat/v1` under the
 control directory. Package C's `compat` publishes there by default; if C names that path
 in a constant of its own, the two must stay equal.
 
-`ofuda::policy`: `UpdatePolicy { require_certified }`, `parse_update_policy(text, file)`
+`ofuda::policy`: `UpdatePolicy { require_certified, declared }` (`declared` is the span of
+the key), `parse_update_policy(text, file)`
 (the whole file must be a valid package policy), and `[updates]` accepted by
 `parse_policy` for the package role without touching `Policy`, refused for the verifier
 role with `O0202` (`ofuda::codes::UPDATES_IN_VERIFIER_POLICY`).
@@ -588,9 +606,10 @@ role with `O0202` (`ofuda::codes::UPDATES_IN_VERIFIER_POLICY`).
 | --- | --- |
 | `update` | `compatibility` (sorted `{package, old_version, new_version, from, to, label, certificate, reason}`), `require_certified`, `apply_allowed` |
 
-Codes: `K0012` (`update requires certified compatibility for {package}: {label}`; notes:
-the two closures, the reason of an unchecked row, and that nothing was installed),
-`O0202`. `kamotsu explain K0012` describes it.
+Codes: `K0012` (`update requires certified compatibility for {package}: {label}`, at the
+deciding `require_certified` key; notes: the two closures, the reason of an unchecked row,
+the deciding endpoint when a pinned root moves, and that nothing was installed), `O0202`.
+`kamotsu explain K0012` describes it.
 
 Tests:
 
@@ -598,13 +617,27 @@ Tests:
   of two format 1 locks (a version move, a README-only repin with one closure, a moved
   root), each side equal to `frozen::project`, the labeler called once per row with that
   pair, no row for an introduction or a removal; a labeler error propagates unchanged and a
-  side that cannot be frozen is unchecked without calling it; the gate and its `K0012` text.
+  side that cannot be frozen is unchecked without calling it; the gate, its `K0012` text and
+  location; the deciding endpoint of a moving root, and an unknown key, an integer and a
+  non-UTF-8 file located (`the_deciding_endpoint_and_an_invalid_table_are_located`).
 - `ofuda` `policy::tests::{the_updates_table_is_not_package_policy,
   a_verifier_policy_with_updates_is_refused}`.
 - `tests/compat_labels.rs`: `forced_moves_and_a_downgrade_get_rows_with_both_closures`,
-  `both_legs_of_a_registry_editable_transition_have_a_row`,
-  `catalog_repins_have_rows_and_a_moving_root_takes_either_endpoints_policy`,
-  `require_certified_refuses_the_apply_before_install`; and, ignored until the `compat`
-  command is merged, `preview_replays_actual_pair` and
-  `a_certificate_over_another_transitive_selection_leaves_the_pair_unchecked`.
+  `both_legs_of_a_registry_editable_transition_have_a_row` (neither leg introduced or
+  dropped), `catalog_repins_have_rows_and_a_moving_root_takes_either_endpoints_policy`
+  (the endpoint note), `require_certified_refuses_the_apply_before_install` (the store
+  gains only named objects),
+  `a_digest_previewed_in_another_control_is_refused_without_writing_a_lock`,
+  `a_certificate_directory_named_help_is_an_operand`,
+  `an_invalid_updates_table_keeps_its_diagnostic`; and, with certificates from `compat`,
+  `preview_replays_actual_pair` (an incompatible and an unchecked row refused, located, in
+  JSON and human output) and
+  `a_certificate_over_another_transitive_selection_leaves_the_pair_unchecked`. Every
+  `K0012` these tests see is checked at `Kotowari.toml:3:1`.
+
+Review coverage. The labels were reviewed against real certificates for forced moves,
+downgrades, same-version repins, both transition directions and a certificate over a wrong
+transitive selection. Conflicting valid verdicts are tested only through the injected
+labeler, because a sound issuer cannot produce them. A certificate issued by another
+toolchain build is covered by a changed `toolchain` field in replay, not by a second build.
 <!-- end milestone 8, package D -->

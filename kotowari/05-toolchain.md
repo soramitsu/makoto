@@ -940,7 +940,10 @@ proposed selection hold, pinned or editable, whose Git pin or selected version d
 named and forced moves, downgrades, and a move to another commit of the same version alike.
 A move between a registry pin and an editable directory, either way, also has a row. A
 name in only one selection is an introduction or a removal; it keeps its existing record
-and has no row. A package that is editable on both sides has no pin and no row.
+and has no row. `introduced` and `dropped` compare the complete selections, pinned and
+editable names together, so a package that moves between a pin and an editable directory
+is listed only under `transitions`. A package that is editable on both sides has no pin
+and no row.
 
 Each side of a row is the frozen closure of the package in that side's actual selection
 (§2.4): the subgraph of the lock reachable from the package, rooted at it, with the exact
@@ -1009,7 +1012,9 @@ package policy, its digest or an Ofuda; a dependency's `[updates]` has no effect
 verifier policy that contains it is refused with `O0202`. The file is still a
 `Kotowari.toml`, in which an absent key takes the strict value (§5.1): a root that had no
 `Kotowari.toml` and adds one only for `[updates]` also takes on the strict package policy.
-An unknown key in the table and a value that is not a Boolean are errors.
+An unknown key in the table and a value that is not a Boolean are errors. An editable
+root's update reports them, and a file that is not UTF-8, with the code and location that
+`check` gives.
 
 Under `require_certified = true` the preview still succeeds, with exit status 0 and
 `apply_allowed: false` when a row is not `certified_compatible`. `--apply` first recomputes
@@ -1019,9 +1024,14 @@ starting lock, so a digest reviewed under v2, a removed or replaced deciding cer
 changed `require_certified` or a changed starting lock gives another digest, and the apply is
 refused. When the digest matches and a row is not `certified_compatible`, the apply is
 refused before anything is installed, with one `K0012` per such row, `update requires
-certified compatibility for NAME: LABEL`, and exit status 1; both locks are unchanged. A
-proposal without rows, for example one that only introduces or removes packages, is
-admitted. `fetch` keeps its own selection rules.
+certified compatibility for NAME: LABEL`, and exit status 1. Each `K0012` points at the
+deciding `require_certified` key, by the logical path `Kotowari.toml` of the root's file.
+When a pinned root moves, the first endpoint that requires certification decides, the
+starting one before the proposed one, and a note names it. That location is in neither
+the record nor the digest. Both locks keep their bytes. Sources fetched to compute the
+proposal stay in the content-addressed object store, exactly as after a preview, and no
+lock names them. A proposal without rows, for example one that only introduces or removes
+packages, is admitted. `fetch` keeps its own selection rules.
 <!-- end milestone 8, package D -->
 
 ### 3.2 Declared references and edge visibility

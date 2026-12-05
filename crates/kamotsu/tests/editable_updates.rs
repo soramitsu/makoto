@@ -806,7 +806,8 @@ fn pinned_to_editable_and_editable_to_pinned_transitions_are_reported() {
         local["transitions"],
         json!([{"package":"x", "old":"registry", "new":"editable"}])
     );
-    assert_eq!(local["dropped"], json!(["x"]));
+    // x stays in the complete selection: a transition, not a removal.
+    assert_eq!((&local["introduced"], &local["dropped"]), (&json!([]), &json!([])));
     assert_eq!(
         local["declarations"]["added"],
         json!([{"package":"x", "manifest":"../x/Kamotsu.toml"}])
@@ -822,7 +823,7 @@ fn pinned_to_editable_and_editable_to_pinned_transitions_are_reported() {
         pinned["transitions"],
         json!([{"package":"x", "old":"editable", "new":"registry"}])
     );
-    assert_eq!(pinned["introduced"], json!(["x"]));
+    assert_eq!((&pinned["introduced"], &pinned["dropped"]), (&json!([]), &json!([])));
     assert_eq!(pinned["declarations"]["removed"], json!(["x"]));
     let replay = ok(run(&project.root, &["fetch"]), "fetch");
     assert_eq!(replay["packages"], fetched["packages"]);

@@ -163,8 +163,11 @@ fn code(id: &str) -> Option<&'static str> {
              compatible: a valid compatibility certificate for exactly its old and new closures\n\
              replays and says `compatible`. This one is unchecked (no valid certificate for that\n\
              pair, or no earlier closure to compare) or certified incompatible. The preview still\n\
-             shows the proposal, with `apply_allowed: false`. Nothing was installed: both locks\n\
-             and the object store are as they were.\n\
+             shows the proposal, with `apply_allowed: false`. The diagnostic points at the\n\
+             deciding `require_certified` in the root's Kotowari.toml. Nothing was installed:\n\
+             both locks are byte for byte as they were. Sources fetched to compute the proposal\n\
+             stay in the content-addressed object store, exactly as after a preview, and no lock\n\
+             names them.\n\
              Remedy: certify the pair of closure identities the preview names with\n\
              `kamotsu compat --from OLD --to NEW --subject NAME`, preview again and apply the new\n\
              digest; or choose another release.\n",

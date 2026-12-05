@@ -846,16 +846,14 @@ fn proposal(
     let policy = |g| graph_values(g, |n| n.policy.to_json());
     let capabilities = |g| graph_values(g, capability_names);
     let source = |g| graph_values(g, |n| json!(source_digest(n)));
-    let introduced: Vec<_> = new
-        .packages
-        .keys()
-        .filter(|n| !old.packages.contains_key(*n))
-        .collect();
-    let dropped: Vec<_> = old
-        .packages
-        .keys()
-        .filter(|n| !new.packages.contains_key(*n))
-        .collect();
+    // Over the complete selections: a package that moves between a pin and an editable
+    // directory stays selected and is a transition, not an introduction or a removal.
+    let selected = |lock: &SourceLock| -> BTreeSet<String> {
+        lock.packages.keys().chain(&lock.editable).cloned().collect()
+    };
+    let (was, is) = (selected(old), selected(new));
+    let introduced: Vec<_> = is.difference(&was).collect();
+    let dropped: Vec<_> = was.difference(&is).collect();
     let mut review = json!({
         "packages":packages, "root":old.root, "affected_roots":[old.root],
         "starting_lock":old.digest()?, "proposed_lock":new.digest()?,
@@ -921,9 +919,9 @@ pub fn update_from(
     match update_pin(ctx, packages, source, apply, &cert_dir, online) {
         Ok(()) => SUCCESS,
         Err(Stop::Message(message)) => result(ctx, Err(message)),
-        Err(Stop::Diagnostics(diagnostics)) => {
+        Err(Stop::Diagnostics(diagnostics, map)) => {
             for diagnostic in &diagnostics {
-                ctx.reporter.diagnostic(diagnostic, &SourceMap::new());
+                ctx.reporter.diagnostic(diagnostic, &map);
             }
             FAILURE
         }
@@ -1048,11 +1046,17 @@ fn update_pin(
         &passed,
     )?;
     // The pinned root is the consuming root; when it moves, either endpoint's policy applies.
+    let (was, is) = (&before.nodes[&old.root], &after.nodes[&new.root]);
+    let roots = if old.packages[&old.root] == new.packages[&new.root] {
+        vec![(None, was)]
+    } else {
+        vec![(Some("starting"), was), (Some("proposed"), is)]
+    };
     let gate = Gate {
         rows: compatibility(&old, &new, &location, None, &|from, to| {
             crate::compat::label(from, to, cert_dir)
         })?,
-        require_certified: require_certified(&[&before.nodes[&old.root], &after.nodes[&new.root]])?,
+        policy: require_certified(&old.root, &roots)?,
     };
     conclude(ctx, &old, &new, review, source, &available, &passed, &gate, apply)
 }
@@ -1098,7 +1102,7 @@ fn conclude(
         }
         // The reviewed proposal records the policy's decision; refuse before installing.
         if !gate.apply_allowed() {
-            return Err(Stop::Diagnostics(gate.refusals()));
+            return Err(Stop::Diagnostics(gate.refusals(), gate.policy.map.clone()));
         }
         install(&ctx.root, Some(old), new)?;
     }
@@ -1110,10 +1114,6 @@ fn conclude(
         ctx.reporter.record("update", review);
     }
     Ok(())
-}
-
-fn render(error: crate::package::LoadError) -> String {
-    error.diagnostics.render(&error.map)
 }
 
 /// A manifest named relative to the editable root, so that a proposal does not depend on
@@ -1341,7 +1341,9 @@ fn update_editable(
             .into());
         }
     }
-    let editable = graph::editable_for_fetch(control, None).map_err(render)?;
+    // The loader's diagnostics keep their codes and locations, as in `check`: an invalid
+    // `[updates]` table of the root's Kotowari.toml among them.
+    let editable = graph::editable_for_fetch(control, None)?;
     let base = editable.nodes[&editable.root].directory.clone();
     if editable.root != old.root {
         return Err(format!(
@@ -1380,7 +1382,7 @@ fn update_editable(
     let (new, passed) =
         resolve_editable(control, file, index, &editable, pins, Some(update), online)?;
     let starting = starting_pins(old, control, file, online, apply)?;
-    let after = graph::complete_mixed(&new, &store(control), editable).map_err(render)?;
+    let after = graph::complete_mixed(&new, &store(control), editable)?;
     let before: Reviewed = starting
         .iter()
         .map(|(n, node)| (n.as_str(), node))
@@ -1420,7 +1422,7 @@ fn update_editable(
         rows: compatibility(old, &new, &store(control), Some(&after), &|from, to| {
             crate::compat::label(from, to, cert_dir)
         })?,
-        require_certified: require_certified(&[&after.nodes[&after.root]])?,
+        policy: require_certified(&old.root, &[(None, &after.nodes[&after.root])])?,
     };
     conclude(ctx, old, &new, review, source, &available, &passed, &gate, apply)
 }
@@ -1641,10 +1643,11 @@ const PROPOSAL_TAG: &str = "makoto.source-update.v3";
 const CERT_DIR: &str = crate::compat::DEFAULT_DIR;
 
 /// Why an update stopped: a reason, reported as one `K0003` diagnostic, or diagnostics that
-/// keep their own codes (`K0012` from the update policy, `K0211` from the labels).
+/// keep their own codes and locations, with the sources their spans refer to (`K0012` from
+/// the update policy, `K0211` from the labels, a loader's diagnostics).
 enum Stop {
     Message(String),
-    Diagnostics(Vec<Diagnostic>),
+    Diagnostics(Vec<Diagnostic>, SourceMap),
 }
 
 impl From<String> for Stop {
@@ -1661,7 +1664,13 @@ impl From<&str> for Stop {
 
 impl From<Diagnostic> for Stop {
     fn from(diagnostic: Diagnostic) -> Self {
-        Stop::Diagnostics(vec![diagnostic])
+        Stop::Diagnostics(vec![diagnostic], SourceMap::new())
+    }
+}
+
+impl From<crate::package::LoadError> for Stop {
+    fn from(error: crate::package::LoadError) -> Self {
+        Stop::Diagnostics(error.diagnostics.into_vec(), error.map)
     }
 }
 
@@ -1813,50 +1822,81 @@ fn compatibility(
     Ok(rows)
 }
 
-/// `[updates] require_certified` of the consuming root, read from the captured
-/// `Kotowari.toml` of each given root snapshot: the starting and the proposed one when a
-/// pinned root moves, so that either endpoint's requirement applies.
-fn require_certified(roots: &[&graph::Node]) -> Result<bool, String> {
-    let mut required = false;
-    for node in roots {
+/// `[updates] require_certified` of the consuming root `root`, read from the captured
+/// `Kotowari.toml` of each given root snapshot: the starting and the proposed one, each named
+/// by its endpoint, when a pinned root moves, so that either endpoint's requirement applies;
+/// the one snapshot otherwise. The first that requires certification decides, old before
+/// new. Spans and diagnostics name the file by its logical path, `Kotowari.toml`.
+fn require_certified(
+    root: &str,
+    roots: &[(Option<&'static str>, &graph::Node)],
+) -> Result<Requirement, Stop> {
+    let mut map = SourceMap::new();
+    let mut deciding = None;
+    for &(endpoint, node) in roots {
         let Some(bytes) = node.snapshot.get("Kotowari.toml") else {
             continue;
         };
-        let path = node.directory.join("Kotowari.toml").display().to_string();
-        let text = std::str::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8"))?;
-        let mut map = SourceMap::new();
-        let file = map.add(path, text);
-        let policy =
-            ofuda::policy::parse_update_policy(text, file).map_err(|d| d.render(&map))?;
-        required |= policy.require_certified;
+        let release = |diagnostic: Diagnostic| match endpoint {
+            Some(side) => diagnostic.with_note(format!("in the {side} release of the root `{root}`")),
+            None => diagnostic,
+        };
+        let text = std::str::from_utf8(bytes).map_err(|e| {
+            let message = format!("`Kotowari.toml` is not UTF-8 (invalid byte at offset {})", e.valid_up_to());
+            Stop::from(release(Diagnostic::error(crate::codes::SOURCE, Span::DUMMY, message)))
+        })?;
+        let file = map.add("Kotowari.toml", text);
+        let policy = ofuda::policy::parse_update_policy(text, file).map_err(|diagnostics| {
+            Stop::Diagnostics(diagnostics.into_vec().into_iter().map(release).collect(), map.clone())
+        })?;
+        if deciding.is_none() && policy.require_certified {
+            deciding = Some((policy.declared.unwrap_or(Span::new(file, 0, 0)), endpoint));
+        }
     }
-    Ok(required)
+    Ok(Requirement { root: root.to_owned(), deciding, map })
+}
+
+/// The consuming root's update policy: the `require_certified = true` that decides it, if
+/// any, as the span of its key in `map` and the endpoint whose file declares it when a pinned
+/// root moves.
+struct Requirement {
+    root: String,
+    deciding: Option<(Span, Option<&'static str>)>,
+    map: SourceMap,
 }
 
 /// The compatibility rows of a proposal and the consuming root's update policy.
 struct Gate {
     rows: Vec<Row>,
-    require_certified: bool,
+    policy: Requirement,
 }
 
 impl Gate {
+    fn require_certified(&self) -> bool {
+        self.policy.deciding.is_some()
+    }
+
     /// Without `require_certified` the policy admits every proposal; with it, a proposal
     /// whose every row is `certified_compatible`. A proposal without rows is admitted.
     fn apply_allowed(&self) -> bool {
-        !self.require_certified
+        !self.require_certified()
             || self.rows.iter().all(|row| row.labeled.label == Label::CertifiedCompatible)
     }
 
     /// The fields `compatibility`, `require_certified` and `apply_allowed` of a proposal.
+    /// The deciding declaration's location is not among them: it decides nothing that
+    /// `require_certified` does not, and it only locates a refusal.
     fn record(&self, review: &mut Value) {
         review["compatibility"] = Value::Array(self.rows.iter().map(Row::to_json).collect());
-        review["require_certified"] = json!(self.require_certified);
+        review["require_certified"] = json!(self.require_certified());
         review["apply_allowed"] = json!(self.apply_allowed());
     }
 
-    /// One `K0012` refusal for each row that the policy does not admit.
+    /// One `K0012` refusal for each row that the policy does not admit, at the deciding
+    /// declaration in `self.policy.map`.
     fn refusals(&self) -> Vec<Diagnostic> {
         let side = |id: Option<Digest>| id.map_or_else(|| "unavailable".to_owned(), |d| d.to_string());
+        let (span, endpoint) = self.policy.deciding.unwrap_or((Span::DUMMY, None));
         self.rows
             .iter()
             .filter(|row| row.labeled.label != Label::CertifiedCompatible)
@@ -1867,10 +1907,16 @@ impl Gate {
                     spoken(row.labeled.label)
                 );
                 let mut diagnostic =
-                    Diagnostic::error(crate::codes::UPDATE_NOT_CERTIFIED, Span::DUMMY, message)
+                    Diagnostic::error(crate::codes::UPDATE_NOT_CERTIFIED, span, message)
                         .with_note(format!("closures {} → {}", side(row.from), side(row.to)));
                 if let Some(reason) = &row.labeled.reason {
                     diagnostic = diagnostic.with_note(reason.clone());
+                }
+                if let Some(endpoint) = endpoint {
+                    diagnostic = diagnostic.with_note(format!(
+                        "declared by the {endpoint} release of the root `{}`; when the root moves, either endpoint's requirement applies",
+                        self.policy.root
+                    ));
                 }
                 diagnostic.with_note(
                     "the consuming root's Kotowari.toml sets [updates] require_certified = true; nothing was installed",
@@ -2071,8 +2117,18 @@ mod compatibility_tests {
         assert!(reason.starts_with("cannot freeze the proposed closure of leaf: "), "{reason}");
     }
 
+    /// The update policy of a root whose `Kotowari.toml` is `text`.
+    fn requirement(text: &str) -> Requirement {
+        let tmp = crate::native::WorkDir::create(&std::env::temp_dir()).unwrap();
+        let store = tmp.path().join("objects");
+        let pin = object(&store, "app", "1.0.0", &[], &[("Kotowari.toml", text)]);
+        let node = objects::load(&store, "app", &pin).unwrap().node("app").unwrap();
+        require_certified("app", &[(None, &node)]).ok().unwrap()
+    }
+
     /// The policy admits a proposal when it does not require certification, or when every
-    /// row is certified compatible; each other row is one `K0012` refusal.
+    /// row is certified compatible; each other row is one `K0012` refusal at the deciding
+    /// declaration.
     #[test]
     fn the_gate_admits_only_certified_compatible_rows_when_required() {
         let row = |package: &str, label: Label| Row {
@@ -2088,10 +2144,11 @@ mod compatibility_tests {
             },
         };
         let mixed = || vec![row("a", Label::CertifiedCompatible), row("b", Label::CertifiedIncompatible), row("c", Label::Unchecked)];
-        assert!(Gate { rows: mixed(), require_certified: false }.apply_allowed());
-        assert!(Gate { rows: Vec::new(), require_certified: true }.apply_allowed());
-        assert!(Gate { rows: vec![row("a", Label::CertifiedCompatible)], require_certified: true }.apply_allowed());
-        let gate = Gate { rows: mixed(), require_certified: true };
+        let (open, strict) = ("[policy]\n", "[policy]\n[updates]\nrequire_certified = true\n");
+        assert!(Gate { rows: mixed(), policy: requirement(open) }.apply_allowed());
+        assert!(Gate { rows: Vec::new(), policy: requirement(strict) }.apply_allowed());
+        assert!(Gate { rows: vec![row("a", Label::CertifiedCompatible)], policy: requirement(strict) }.apply_allowed());
+        let gate = Gate { rows: mixed(), policy: requirement(strict) };
         assert!(!gate.apply_allowed());
         let refusals = gate.refusals();
         let messages: Vec<_> = refusals.iter().map(|d| (d.code.as_str(), d.message.as_str())).collect();
@@ -2104,6 +2161,11 @@ mod compatibility_tests {
         );
         assert!(refusals[1].notes.iter().any(|n| n == "no certificate"));
         assert!(refusals[1].notes[0].starts_with("closures sha256:"));
+        for refusal in &refusals {
+            assert_eq!(gate.policy.map.location(refusal.span), "Kotowari.toml:3:1");
+            assert_eq!(gate.policy.map.snippet(refusal.span), "require_certified");
+            assert!(!refusal.notes.iter().any(|n| n.starts_with("declared by")), "{:?}", refusal.notes);
+        }
         let mut review = json!({"proof_impact":"pending"});
         gate.record(&mut review);
         assert_eq!(review["require_certified"], true);
@@ -2112,6 +2174,59 @@ mod compatibility_tests {
         assert_eq!(labels, [json!("certified_compatible"), json!("certified_incompatible"), json!("unchecked")]);
         assert_eq!(review["compatibility"][2]["certificate"], Value::Null);
         assert_eq!(review["compatibility"][2]["reason"], "no certificate");
+        assert_eq!(review.as_object().unwrap().len(), 4, "the record keeps its fields: {review}");
+    }
+
+    /// When a pinned root moves, the first endpoint that requires certification decides, old
+    /// before new, and its refusals say which. An invalid `[updates]` table keeps its own
+    /// diagnostic with the logical path and span, as the package loader reports it.
+    #[test]
+    fn the_deciding_endpoint_and_an_invalid_table_are_located() {
+        let tmp = crate::native::WorkDir::create(&std::env::temp_dir()).unwrap();
+        let store = tmp.path().join("objects");
+        let root = |text: &str| {
+            let pin = object(&store, "app", "1.0.0", &[], &[("Kotowari.toml", text)]);
+            objects::load(&store, "app", &pin).unwrap().node("app").unwrap()
+        };
+        let (open, strict) = (root("[policy]\n"), root("[policy]\n\n[updates]\nrequire_certified = true\n"));
+        let moving = |old: &graph::Node, new: &graph::Node| {
+            require_certified("app", &[(Some("starting"), old), (Some("proposed"), new)]).ok().unwrap()
+        };
+        assert_eq!(moving(&open, &open).deciding, None);
+        for (old, new, endpoint) in [(&open, &strict, "proposed"), (&strict, &open, "starting"), (&strict, &strict, "starting")] {
+            let policy = moving(old, new);
+            assert_eq!(policy.deciding.unwrap().1, Some(endpoint));
+            assert_eq!(policy.map.location(policy.deciding.unwrap().0), "Kotowari.toml:4:1");
+            let row = Row {
+                package: "leaf".into(),
+                old_version: None,
+                new_version: None,
+                from: None,
+                to: None,
+                labeled: unchecked(),
+            };
+            let refusal = &Gate { rows: vec![row], policy }.refusals()[0];
+            let note = format!("declared by the {endpoint} release of the root `app`; when the root moves, either endpoint's requirement applies");
+            assert!(refusal.notes.contains(&note), "{:?}", refusal.notes);
+        }
+
+        // An invalid table: each case's code, message and location in the file.
+        let mut invalid = root("[policy]\n");
+        for (bytes, code, message, location) in [
+            (&b"[updates]\nfuture_key = true\n"[..], "O0003", "unknown key `future_key` in [updates]", "Kotowari.toml:2:1"),
+            (b"[updates]\nrequire_certified = 1\n", "O0004", "`updates.require_certified` must be a Boolean, found an integer", "Kotowari.toml:2:21"),
+            (b"[updates]\n\xff = true\n", "K0003", "`Kotowari.toml` is not UTF-8 (invalid byte at offset 10)", "<generated>"),
+        ] {
+            let files = [("Kamotsu.toml".to_owned(), manifest("app", "1.0.0", &[]).into_bytes()), ("Kotowari.toml".to_owned(), bytes.to_vec())];
+            invalid.snapshot = ofuda::Snapshot::from_files(files, None).unwrap();
+            let Err(Stop::Diagnostics(diagnostics, map)) = require_certified("app", &[(Some("starting"), &open), (Some("proposed"), &invalid)]) else {
+                panic!("{code} is refused with its diagnostic");
+            };
+            assert_eq!(diagnostics.len(), 1, "{code}");
+            assert_eq!((diagnostics[0].code.as_str(), diagnostics[0].message.as_str()), (code, message));
+            assert_eq!(map.location(diagnostics[0].span), location, "{code}");
+            assert_eq!(diagnostics[0].notes, ["in the proposed release of the root `app`"]);
+        }
     }
 }
 // -- end compatibility labels and update policy --
