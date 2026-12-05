@@ -140,9 +140,11 @@ pub(super) enum Release<'a> {
     /// An update releases exactly these lock entries and holds every other reachable one.
     Named(&'a BTreeSet<String>),
     /// A case of `kamotsu test --bounds` (D-123): only the starting root of a pinned lock
-    /// and the starting binding of a package reached solely through path declarations of
-    /// selected packages are held. Every other package is chosen afresh, newest non-yanked
-    /// release first, within the case's pins; an unreached pin imposes nothing.
+    /// and the starting binding of a package that a path declaration of a selected package
+    /// reaches, and neither a root range nor a pin does, are held. Every other package is
+    /// chosen afresh, newest non-yanked release first, within the case's pins; its exact
+    /// starting release stays a candidate even when yanked, and a completed selection may
+    /// keep a yanked release only where it holds it. An unreached pin imposes nothing.
     Bounds,
 }
 
@@ -903,7 +905,11 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
             !self.bounds || self.held(name) || self.path_held(state, name)
         });
         let Some((version, pin)) = starting else {
-            candidates.retain(|c| !c.yanked);
+            // A bounds case keeps the exact starting release available even when yanked: a
+            // path declaration found later can hold it. `search` refuses a completed
+            // selection that keeps a yanked release without that hold.
+            let start = self.locked.get(name).filter(|_| self.bounds);
+            candidates.retain(|c| !c.yanked || start.is_some_and(|(v, p)| &c.version == v && &c.pin == p));
             return Ok(candidates);
         };
         if !candidates
@@ -933,9 +939,9 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
             }
     }
 
-    /// A bounds case holds the starting binding of a package that only path declarations
-    /// reach, with no range from the root and no pin, even when the path edge appears after
-    /// an older candidate of the package was chosen.
+    /// A bounds case holds the starting binding of a package that a path declaration
+    /// reaches and neither a root range nor a pin does (a range from another package may
+    /// coexist), even when the path edge appears after another candidate was chosen.
     fn path_held(&self, state: &State, name: &str) -> bool {
         self.bounds
             && name != self.root
@@ -964,7 +970,7 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
         let mut conflict = Conflict::default();
         if self.path_held(state, name) {
             let version = &self.locked[name].0;
-            message.push_str(&format!("\n  {name} is reached only through path declarations, so this case holds its starting binding {version}; pass --pin {name}=VERSION to choose another release"));
+            message.push_str(&format!("\n  a path declaration reaches {name} and neither a root range nor a pin does, so this case holds its starting binding {version}; pass --pin {name}=VERSION to choose another release"));
         }
         if held {
             let version = &self.locked[name].0;
@@ -1282,6 +1288,17 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
         let Some(name) = next else {
             if let Some(refusal) = &pending {
                 return Err(refusal.failure());
+            }
+            // Only the completed graph shows whether a path declaration holds a yanked
+            // starting release that a bounds case kept available.
+            let unheld = state.selected.iter().find(|(name, c)| {
+                self.bounds && c.yanked && !self.held(name) && !self.path_held(&state, name)
+            });
+            if let Some((name, c)) = unheld {
+                return Err(Failure::Conflict(Conflict::new(Cause::Requirements(format!(
+                    "selected {name}@{} is yanked in the supplied index and this case does not hold it: a bounds case keeps a yanked release only as its pinned root or as the starting binding of a package that a path declaration reaches and neither a root range nor a pin does",
+                    c.version
+                )))));
             }
             return Ok(state);
         };

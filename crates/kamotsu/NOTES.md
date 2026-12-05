@@ -427,18 +427,37 @@ pub(crate) fn loaded(ctx: &Ctx, pkg: &Package, native: bool) -> Result<(), Stop>
 keeps the code of a front-end or manifest diagnostic, with its location moved into a note
 (`at path:line:col`). A caller that needs `K0010` wraps it with the side and the path.
 `compile` clones nothing from disk: it compiles the captured buffers. `control` becomes the
-package root when the closure came with a source lock; a projection has none.
+package root when the closure came with a source lock; a projection has none. `freeze`
+refuses any path in or under `objects/<64 lowercase hex digits>`, applies
+`sources::check_store` to the store of a pinned lock before capturing the whole root, and for
+a subject reads the lock without its layout check when it is format 3 (no editable manifest
+is needed) and with it otherwise. `project` first checks, from the lock alone, that the lock's
+edges reach the subject from its root or a format 3 editable package; every lookup in the
+lock is checked, so an inconsistent in-memory lock gives a diagnostic. The package scan reads
+`Kamotsu.lock` wherever a package has one; those bytes are in no closure identity, and only
+the root's are used, by `test --bounds` for admission.
 
 The bounds solve is the ordinary resolver with `registry::Release::Bounds`
 (`sources/registry.rs`); `Index::solve` takes the release rule and `Index::resolve`, the
-update form, remains for the unit tests. `sources/bounds.rs` opens the index for the active
-lock and runs `resolve_editable` (format 3) or `resolve_registry` (format 2) offline.
-`Graph` derives `Clone` and gains `retain`, so a case clones the frozen editable buffers
-instead of reading them again.
+update form, remains for the unit tests. In bounds mode a locked package's exact starting
+release stays a fresh candidate even when yanked, and `search` refuses a completed selection
+that keeps a yanked release that neither the root hold nor a path hold (a path declaration
+reaches it and neither a root range nor a pin does) keeps; `Release::Named` is unchanged.
+`sources/bounds.rs` opens the index for the active lock and runs `resolve_editable` (format
+3) or `resolve_registry` (format 2) offline. `Graph` derives `Clone` and gains `retain`, so a
+case clones the frozen editable buffers instead of reading them again; a format 2 case
+rebuilds its graph with `SourceLock::checked_pinned_graph`, which takes the root proof lock
+bytes captured with the closure instead of reading `Kamotsu.lock`. A `--pin` naming an
+editable package is a start error (`K0003`), as is an active lock whose records are not all
+in the index. Case locks are published with `std::fs::hard_link` from a staging directory,
+so no run replaces a file another run published; the run identity binds the closure, the
+active source lock's digest, the index, the root proof lock, the toolchain build and the
+pins. A missing Git executable fails a case at `resolve` with exit 1, as for `fetch`;
+status 3 is for unavailable proof or native infrastructure reported by check and test.
 
 | kind | fields |
 | --- | --- |
-| `bounds_case` | `case` (`one`/`joint`), `package` (null for `joint`), `floors` (forced package → floor or null), `lock` (digest of the written file or null), `lock_path` (null when unsolved), `stage` (`floor`/`resolve`/`check`/`test`/`done`), `passed`, `reason` |
+| `bounds_case` | `case` (`one`/`joint`), `package` (null for `joint`), `floors` (forced package → floor or null), `lock` (digest of the written file or null), `lock_path` (null when unsolved and for a root without a source lock), `stage` (`floor`/`resolve`/`check`/`test`/`done`), `passed`, `reason` |
 | `bounds` | `root`, `run` (hex), `index` (digest or null), `cases` (count), `passed`, `closure` (frozen closure identity) |
 
 Codes: `K0508` (no usable floor; a note gives a yanked or absent release and the case),
@@ -454,10 +473,17 @@ Tests:
   owned module or edge, and every record field, each move the identity; strict decoding;
   refusals (URL, bare coordinates, file, object-store entry, manifest beside a pinned lock,
   registry edge without a selection, unsupported edition, subject without a lock, editable
-  or absent subject, a changed object byte).
+  or absent subject, a changed object byte); a subject the lock's root does not reach, with
+  no object opened; a lock without the subject's version or edge table; paths in and under
+  an object store entry with and without a lock; a symlinked object store; a format 3
+  subject without the editable manifest.
 - `src/sources/registry/tests.rs`: the bounds holding rule, yanked releases skipped, an
-  unreached pin ignored (and still refused by an update), a path-only package without a
-  starting binding, a held root, and a path edge found after a fresh choice.
+  unreached pin ignored (and still refused by an update), a path-held package without a
+  starting binding, a held root, a path edge found after a fresh choice, and a yanked
+  starting release kept exactly where a path holds it in either name order (an update
+  holding it is unchanged).
+- `src/bounds.rs`: a published case lock is never replaced; concurrent publications have
+  one winner.
 - `ofuda` `names::tests::range_floors_are_inclusive_declared_endpoints`: every row of the
   floor table, conjunctions that do and do not match, values beyond `u32`, parse errors.
 - `tests/bounds.rs`: `norito_sha2_floor_matrix::{editable_root, pinned_root}` (the matrix
@@ -465,5 +491,7 @@ Tests:
   keeps the closure, the run and every case lock); `floor_forms_and_conflicts::{range_rows,
   absent_and_yanked_floors, conflicting_diamond_and_joint_only_conflict,
   failed_proof_after_resolution_with_a_fixed_pinned_root,
-  empty_range_set_replays_the_active_selection, path_only_bindings_and_case_files}`.
+  empty_range_set_replays_the_active_selection, path_only_bindings_and_case_files (with an
+  editable name given as `--pin`), the_run_names_the_active_selection,
+  a_pinned_case_uses_the_proof_lock_captured_with_the_closure}`.
 <!-- end milestone 8, package B -->

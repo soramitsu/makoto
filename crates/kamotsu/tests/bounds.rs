@@ -172,9 +172,14 @@ impl Registry {
 
     /// A pinned control directory for registry root `app` (format 2).
     fn control(&self, dir: &str, digest: &str, extra: &[&str]) -> PathBuf {
+        self.control_at(dir, digest, "^1", extra)
+    }
+
+    /// A pinned control directory for registry root `app` requested as `app@<range>`.
+    fn control_at(&self, dir: &str, digest: &str, range: &str, extra: &[&str]) -> PathBuf {
         let control = self.tmp.path().join(dir);
         fs::create_dir_all(&control).unwrap();
-        let mut args = vec!["fetch", "--root", "app", "--version", "^1", "--index", self.index(), "--expect-index", digest];
+        let mut args = vec!["fetch", "--root", "app", "--version", range, "--index", self.index(), "--expect-index", digest];
         args.extend_from_slice(extra);
         succeeds(run(&control, &args));
         control
@@ -678,6 +683,17 @@ mod floor_forms_and_conflicts {
         );
         let conflict = registry.bounds(&root, &digest, &["--pin", "other=1.2.0"]);
         assert!(outcome(&conflict, "one/other").2.contains("--pin other=1.2.0 conflicts with floor other@1.0.0"));
+        // An editable name is not a pin: the run refuses it before any case.
+        let editable = registry.bounds(&root, &digest, &["--pin", "app=9.0.0"]);
+        assert_eq!(editable.code, 1, "{}", editable.summary());
+        assert!(
+            editable.messages_of("K0003").iter().any(|m| m.contains(
+                "operator --pin app=9.0.0: package `app` is editable in Kamotsu.sources.lock: its sources are read in place"
+            )),
+            "{}",
+            editable.summary()
+        );
+        assert!(cases(&editable).is_empty() && editable.record("bounds").is_none());
 
         // A rerun reuses identical case files and refuses a changed one.
         let path = case(&pinned, "one/other")["lock_path"].as_str().unwrap().to_owned();
@@ -695,5 +711,76 @@ mod floor_forms_and_conflicts {
         assert_eq!(outcome(&changed, "joint").1, true);
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(active(&root), before);
+    }
+
+    /// A pinned root `app` 1.0.0 with one range over `p`, published at 1.0.0 and 1.1.0.
+    fn pinned_app(label: &str) -> (Registry, String) {
+        let mut registry = Registry::new(label);
+        registry.library("p", "1.0.0", "", "");
+        registry.library("p", "1.1.0", "", "");
+        registry.publish("app", "1.0.0", None, &dep("p", "^1.0"), &[("src/main.mkt", "fn main() {}\n")]);
+        let digest = registry.digest();
+        (registry, digest)
+    }
+
+    #[test]
+    fn the_run_names_the_active_selection() {
+        let (registry, digest) = pinned_app("bounds-run-identity");
+        // Two selections of the same compiled closure that differ only in the root request.
+        let caret = registry.control_at("caret", &digest, "^1", &[]);
+        let exact = registry.control_at("exact", &digest, "=1.0.0", &[]);
+        assert_ne!(fs::read(caret.join(LOCK)).unwrap(), fs::read(exact.join(LOCK)).unwrap());
+        let runs: Vec<Run> = [&caret, &exact].map(|control| registry.bounds(control, &digest, &[])).into();
+        for result in &runs {
+            assert_eq!(result.code, 0, "{}", result.summary());
+        }
+        assert_eq!(summary(&runs[0])["closure"], summary(&runs[1])["closure"]);
+        assert_ne!(summary(&runs[0])["run"], summary(&runs[1])["run"]);
+    }
+
+    #[test]
+    fn a_pinned_case_uses_the_proof_lock_captured_with_the_closure() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::io::Write;
+
+        let (registry, digest) = pinned_app("bounds-proof-lock");
+        let control = registry.control("control", &digest, &[]);
+        succeeds(run(&control, &["prove"]));
+        let proof_lock = control.join("Kamotsu.lock");
+        assert!(proof_lock.is_file());
+        let first = registry.bounds(&control, &digest, &[]);
+        assert_eq!(first.code, 0, "{}", first.summary());
+
+        // The first case's lock becomes a FIFO, so the rerun (same run, same case file) stops
+        // after freezing the closure and solving, until this test supplies the bytes.
+        let path = PathBuf::from(case(&first, "one/p")["lock_path"].as_str().unwrap());
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let mkfifo = Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(mkfifo.success());
+        let rerun = std::thread::scope(|scope| {
+            let running = scope.spawn(|| registry.bounds(&control, &digest, &[]));
+            let fifo = loop {
+                match open(&path, OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+                    Ok(fd) => break fs::File::from(fd),
+                    Err(rustix::io::Errno::NXIO) => {
+                        assert!(!running.is_finished(), "the rerun never opened {}", path.display());
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(e) => panic!("cannot open {}: {e}", path.display()),
+                }
+            };
+            // Between the freeze and the reconstruction the proof lock stops being a file.
+            fs::remove_file(&proof_lock).unwrap();
+            fs::create_dir(&proof_lock).unwrap();
+            (&fifo).write_all(&bytes).unwrap();
+            drop(fifo);
+            running.join().unwrap()
+        });
+        assert_eq!(rerun.code, 0, "{}", rerun.summary());
+        assert_eq!(summary(&rerun)["run"], summary(&first)["run"]);
+        for label in ["one/p", "joint"] {
+            assert_eq!(outcome(&rerun, label), ("done".into(), true, String::new()), "{label}");
+        }
     }
 }

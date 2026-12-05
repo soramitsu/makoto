@@ -100,19 +100,23 @@ fn code(id: &str) -> Option<&'static str> {
         codes::BOUNDS_RESOLVE => Some(
             "K0509: bounds case without a selection (`kamotsu test --bounds`)\n\
              The fresh solve of a case found no selection: its floors and every --pin are exact,\n\
-             a pinned root keeps its version and Git pin, and a package reached only through path\n\
-             declarations keeps its starting binding. A package such a path reaches without a\n\
-             starting binding needs --pin NAME=VERSION. The case also fails when its lock file\n\
-             under target/kamotsu/bounds/v1/ exists with different bytes or cannot be written.\n\
+             a pinned root keeps its version and Git pin, and a package that a path declaration\n\
+             reaches, and neither a root range nor a pin does, keeps its starting binding, also\n\
+             when a range from another package reaches it too. A package such a path reaches\n\
+             without a starting binding needs --pin NAME=VERSION. A yanked release stays only\n\
+             where the case holds it. The case also fails when a release cannot be acquired (as\n\
+             for `fetch`, for example without a Git executable), or when its lock file under\n\
+             target/kamotsu/bounds/v1/ exists with different bytes or cannot be written.\n\
              Remedy: widen or correct the ranges the message names, add --pin, or remove the\n\
              stale case directory.\n",
         ),
         codes::BOUNDS_CASE => Some(
             "K0510: bounds case failed (`kamotsu test --bounds`)\n\
-             The case resolved and its lock was written, and then the package did not compile,\n\
-             the compiler did not admit it (an open proof, an assumption, a policy), or a test or\n\
-             example failed. The diagnostics before this one give the cause; the case's lock file\n\
-             is kept for reproduction. Neither active lock was changed.\n\
+             The case resolved, and then the package did not compile, the compiler did not admit\n\
+             it (an open proof, an assumption, a policy), or a test or example failed. The\n\
+             diagnostics before this one give the cause. A case with a selection keeps its lock\n\
+             file for reproduction; a root without a source lock has none, and its record gives\n\
+             null `lock` and `lock_path`. Neither active lock was changed.\n\
              Remedy: raise the floor of the range to a release the root works with, or make the\n\
              root work with the floor.\n",
         ),

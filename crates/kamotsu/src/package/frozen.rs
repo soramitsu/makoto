@@ -237,34 +237,65 @@ pub(crate) fn compile(control: &Path, graph: Graph) -> Result<Package, LoadError
 /// | editable, format 3 lock | the editable closure checked against the lock's records, and every selected object rehashed with its version and edges |
 /// | pinned control directory, bundle or `<name>.sources` | the canonical format 1 or 2 lock and its authenticated objects |
 ///
-/// A URL, bare coordinates, a registry range, a file (an artifact, an Ofuda), an entry of an
-/// object store, a manifest beside a pinned lock, missing or inconsistent sources and an
-/// unsupported edition are refused. Each refusal is one error diagnostic whose message is
-/// the reason; a caller that names the side and the input wraps it (`K0010`). A diagnostic
-/// from the front end or the manifest parser keeps its own code, with its location as a note.
+/// A URL, bare coordinates, a registry range, a file (an artifact, an Ofuda), a path in or
+/// under an object store entry, a manifest beside a pinned lock, an object store that is not
+/// an ordinary directory, missing or inconsistent sources and an unsupported edition are
+/// refused. A format 3 lock with a subject needs only the lock and its pinned subgraph, not
+/// the editable root. Each refusal is one error diagnostic whose message is the reason; a
+/// caller that names the side and the input wraps it (`K0010`). A diagnostic from the front
+/// end or the manifest parser keeps its own code, with its location as a note.
 pub(crate) fn freeze(dir: &Path, subject: Option<&str>) -> Result<Frozen, Diagnostics> {
     let directory = input_directory(dir).map_err(refusal)?;
     match subject {
-        None => graph::discover(&directory).map(Frozen::new).map_err(detach),
+        None => {
+            // The pinned objects come from an ordinary store, as for `bundle verify`.
+            let lock = SourceLock::read_optional(&directory).map_err(refusal)?;
+            if lock.is_some_and(|lock| !lock.packages.is_empty()) {
+                sources::check_store(&sources::store(&directory)).map_err(refusal)?;
+            }
+            graph::discover(&directory).map(Frozen::new).map_err(detach)
+        }
         Some(name) => {
-            let lock = SourceLock::read_optional(&directory).map_err(refusal)?.ok_or_else(|| {
+            let lock = SourceLock::read_at(&directory).map_err(refusal)?.ok_or_else(|| {
                 refusal(format!(
                     "{} has no {}, so it selects no pinned package `{name}`",
                     directory.display(),
                     sources::LOCK_FILE
                 ))
             })?;
+            if !lock.is_editable() {
+                lock.check_layout(&directory).map_err(refusal)?;
+            }
             project(&lock, &sources::store(&directory), name)
         }
     }
 }
 
 /// The subgraph of `lock` reachable from the pinned package `subject`, rooted at it, with
-/// the lock's exact pins and versions and each object rehashed from `objects`. The lock's
-/// format, index, registry name and the pins outside the subgraph play no part, and no
-/// editable directory is opened: a format 3 lock needs only its pinned subgraph.
+/// the lock's exact pins and versions and each object rehashed from `objects`. The subject
+/// must be reachable along the lock's recorded edges from its root or, in a format 3 lock,
+/// from one of its editable packages, which root its pinned subgraphs. The lock's format,
+/// index, registry name and the pins outside the subgraph play no part, and no editable
+/// directory is opened: a format 3 lock needs only its pinned subgraph.
 pub(crate) fn project(lock: &SourceLock, objects: &Path, subject: &str) -> Result<Frozen, Diagnostics> {
     projected_graph(lock, objects, subject).map(Frozen::new).map_err(detach)
+}
+
+/// The names reachable from `starts` along the recorded edges of `lock`; nothing is opened.
+fn recorded_reach<'a>(lock: &SourceLock, starts: impl IntoIterator<Item = &'a str>) -> Result<BTreeSet<String>, LoadError> {
+    let mut reached = BTreeSet::new();
+    let mut pending: Vec<String> = starts.into_iter().map(str::to_owned).collect();
+    while let Some(name) = pending.pop() {
+        if reached.contains(&name) {
+            continue;
+        }
+        let edges = lock.edges.get(&name).ok_or_else(|| {
+            LoadError::source(format!("{} has no edge table for `{name}`", sources::LOCK_FILE))
+        })?;
+        pending.extend(edges.keys().filter(|target| !reached.contains(*target)).cloned());
+        reached.insert(name);
+    }
+    Ok(reached)
 }
 
 fn projected_graph(lock: &SourceLock, objects: &Path, subject: &str) -> Result<Graph, LoadError> {
@@ -276,37 +307,49 @@ fn projected_graph(lock: &SourceLock, objects: &Path, subject: &str) -> Result<G
         };
         return Err(LoadError::source(format!("`{subject}` {why}")));
     }
-    let mut reached = BTreeSet::new();
-    let mut pending = vec![subject.to_owned()];
-    while let Some(name) = pending.pop() {
-        let edges = lock.edges.get(&name).ok_or_else(|| {
-            LoadError::source(format!("{} has no edge table for `{name}`", sources::LOCK_FILE))
-        })?;
-        pending.extend(edges.keys().filter(|target| !reached.contains(*target)).cloned());
-        reached.insert(name);
+    let roots = std::iter::once(lock.root.as_str()).chain(lock.editable.iter().map(String::as_str));
+    if !recorded_reach(lock, roots)?.contains(subject) {
+        return Err(LoadError::source(format!(
+            "`{subject}` is not reachable from the root `{}` of this selection along the edges {} records",
+            lock.root,
+            sources::LOCK_FILE
+        )));
     }
+    let reached = recorded_reach(lock, [subject])?;
     // The projection has no lock of its own. A registry selection restricted to the
     // subgraph, with the subject's exact version as its request, lets the ordinary pinned
     // traversal check every selected version and range.
-    let selection = lock.registry.as_ref().map(|selection| RegistrySelection {
-        name: selection.name.clone(),
-        index_digest: selection.index_digest,
-        root_requirement: format!("={}", selection.versions[subject]),
-        versions: selection
-            .versions
-            .iter()
-            .filter(|(name, _)| reached.contains(*name))
-            .map(|(name, version)| (name.clone(), version.clone()))
-            .collect(),
-    });
+    let selection = match &lock.registry {
+        None => None,
+        Some(selection) => {
+            let version = selection.versions.get(subject).ok_or_else(|| {
+                LoadError::source(format!("registry selection has no version for `{subject}`"))
+            })?;
+            Some(RegistrySelection {
+                name: selection.name.clone(),
+                index_digest: selection.index_digest,
+                root_requirement: format!("={version}"),
+                versions: selection
+                    .versions
+                    .iter()
+                    .filter(|(name, _)| reached.contains(*name))
+                    .map(|(name, version)| (name.clone(), version.clone()))
+                    .collect(),
+            })
+        }
+    };
     sources::check_store(objects).map_err(LoadError::source)?;
     let mut graph = graph::pinned_graph(subject, Some(objects), selection.as_ref(), |name| {
         let pin = lock
             .packages
             .get(name)
             .ok_or_else(|| format!("{} has no pin for `{name}`", sources::LOCK_FILE))?;
+        let recorded = lock
+            .edges
+            .get(name)
+            .ok_or_else(|| format!("{} has no edge table for `{name}`", sources::LOCK_FILE))?;
         let node = objects::load(objects, name, pin)?.node(name)?;
-        if graph::source_requests(&node.manifest) != lock.edges[name] {
+        if graph::source_requests(&node.manifest) != *recorded {
             return Err(format!(
                 "{} edges for `{name}` differ from its pinned Kamotsu.toml",
                 sources::LOCK_FILE
@@ -348,16 +391,19 @@ fn input_directory(dir: &Path) -> Result<PathBuf, String> {
     let directory = dir
         .canonicalize()
         .map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
-    let in_store = directory.parent().is_some_and(|store| {
-        store.file_name().is_some_and(|name| name == "objects")
-            && store
-                .parent()
-                .is_some_and(|control| control.join(sources::LOCK_FILE).symlink_metadata().is_ok())
+    // An object is read only through the lock that pins it, whether or not a lock is beside
+    // its store: `objects/<64 lowercase hex digits>` and everything under it are refused.
+    let entry = directory.ancestors().find(|path| {
+        let digest = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+            name.len() == 64 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        digest && path.parent().and_then(Path::file_name).is_some_and(|name| name == "objects")
     });
-    if in_store {
+    if let Some(entry) = entry {
         return Err(format!(
-            "{} is an entry of an object store; name its control directory, source bundle or release sidecar",
-            directory.display()
+            "{} is in an entry of an object store ({}); name its control directory, source bundle or release sidecar",
+            directory.display(),
+            entry.display()
         ));
     }
     Ok(directory)
@@ -719,5 +765,151 @@ mod tests {
         fs::create_dir_all(broken.join("src")).unwrap();
         fs::write(broken.join("src/broken.mkt"), "").unwrap();
         assert!(!message(freeze(&broken, None)).is_empty());
+    }
+
+    fn other_files() -> Vec<(&'static str, String)> {
+        vec![
+            ("Kamotsu.toml", manifest("other", "1.0.0", &["other"], "")),
+            ("src/other.mkt", "pub fn value() -> u8 { 3 }\n".into()),
+        ]
+    }
+
+    /// A subject must be reachable along the lock's own edges from its root (or, in format 3,
+    /// from an editable package). The check reads only the lock.
+    #[test]
+    fn a_subject_the_lock_root_does_not_reach_is_refused() {
+        let tmp = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let control = tmp.path().join("control");
+        let store = sources::store(&control);
+        let leaf = object(&store, "leaf", "example", &leaf_files("1.0.0"));
+        let other = object(&store, "other", "example", &other_files());
+        let lock = SourceLock::new(
+            "leaf",
+            BTreeMap::from([("leaf".into(), leaf.clone()), ("other".into(), other.clone())]),
+            edges(&[("leaf", &[]), ("other", &[])]),
+            Some(selection(b"index", "^1", &[("leaf", "1.0.0"), ("other", "1.0.0")])),
+        )
+        .unwrap();
+        fs::write(control.join(sources::LOCK_FILE), lock.bytes().unwrap()).unwrap();
+        // The whole root refuses the surplus record (here through the selection's versions).
+        let whole = message(freeze(&control, None));
+        assert!(whole.contains(sources::LOCK_FILE), "{whole}");
+        let refused = "`other` is not reachable from the root `leaf` of this selection";
+        assert!(message(freeze(&control, Some("other"))).contains(refused));
+        assert!(message(project(&lock, &store, "other")).contains(refused));
+        assert_eq!(freeze(&control, Some("leaf")).unwrap().closure.root, "leaf");
+        // No object is opened for the refusal.
+        fs::remove_dir_all(store.join(&other.sha256)).unwrap();
+        assert!(message(project(&lock, &store, "other")).contains(refused));
+
+        // In format 3 the editable packages root the pinned subgraphs.
+        let editable = SourceLock::new_editable(
+            "app",
+            vec!["app".into()],
+            BTreeMap::from([("leaf".into(), leaf)]),
+            edges(&[("app", &[("leaf", registry("^1"))]), ("leaf", &[])]),
+            selection(b"index", "", &[("leaf", "1.0.0")]),
+        )
+        .unwrap();
+        assert_eq!(project(&editable, &store, "leaf").unwrap().closure.root, "leaf");
+    }
+
+    /// An in-memory lock that lacks a record is refused with a diagnostic, not a panic.
+    #[test]
+    fn a_lock_without_the_subject_records_is_refused() {
+        let tmp = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let store = tmp.path().join("objects");
+        let leaf = object(&store, "leaf", "example", &leaf_files("1.0.0"));
+        let lock = SourceLock::new(
+            "leaf",
+            BTreeMap::from([("leaf".into(), leaf)]),
+            edges(&[("leaf", &[])]),
+            Some(selection(b"index", "^1", &[("leaf", "1.0.0")])),
+        )
+        .unwrap();
+        assert!(project(&lock, &store, "leaf").is_ok());
+        let mut versionless = lock.clone();
+        versionless.registry.as_mut().unwrap().versions.clear();
+        assert!(message(project(&versionless, &store, "leaf")).contains("registry selection has no version for `leaf`"));
+        let mut edgeless = lock;
+        edgeless.edges.clear();
+        assert!(message(project(&edgeless, &store, "leaf")).contains("has no edge table for `leaf`"));
+    }
+
+    /// Nothing in or under `objects/<digest>` is frozen as a package, with or without a
+    /// lock beside the store.
+    #[test]
+    fn paths_inside_object_store_entries_are_refused() {
+        let tmp = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let control = tmp.path().join("control");
+        let pin = object(&sources::store(&control), "leaf", "example", &leaf_files("1.0.0"));
+        let lock = SourceLock::new("leaf", BTreeMap::from([("leaf".into(), pin.clone())]), edges(&[("leaf", &[])]), None).unwrap();
+        fs::write(control.join(sources::LOCK_FILE), lock.bytes().unwrap()).unwrap();
+        let entry = sources::store(&control).join(&pin.sha256);
+        write(&entry.join("inner"), &[
+            ("Kamotsu.toml", manifest("inner", "1.0.0", &["inner"], "")),
+            ("src/inner.mkt", String::new()),
+        ]);
+        for path in [entry.clone(), entry.join("inner"), entry.join("inner/src")] {
+            assert!(message(freeze(&path, None)).contains("entry of an object store"), "{}", path.display());
+        }
+        fs::remove_file(control.join(sources::LOCK_FILE)).unwrap();
+        assert!(message(freeze(&entry, None)).contains("entry of an object store"));
+        assert!(message(freeze(&entry.join("inner"), None)).contains("entry of an object store"));
+        // A directory that is not a digest is not an entry.
+        let plain = tmp.path().join("objects/inner");
+        write(&plain, &[("Kamotsu.toml", manifest("inner", "1.0.0", &["inner"], "")), ("src/inner.mkt", String::new())]);
+        assert_eq!(freeze(&plain, None).unwrap().closure.root, "inner");
+    }
+
+    /// A pinned directory's object store must be an ordinary directory for the whole root,
+    /// as for a subject and for `bundle verify`.
+    #[test]
+    fn a_symlinked_object_store_is_refused() {
+        let tmp = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let control = tmp.path().join("control");
+        let elsewhere = tmp.path().join("elsewhere");
+        let pin = object(&elsewhere, "leaf", "example", &leaf_files("1.0.0"));
+        fs::create_dir_all(&control).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, sources::store(&control)).unwrap();
+        let lock = SourceLock::new("leaf", BTreeMap::from([("leaf".into(), pin)]), edges(&[("leaf", &[])]), None).unwrap();
+        fs::write(control.join(sources::LOCK_FILE), lock.bytes().unwrap()).unwrap();
+        for subject in [None, Some("leaf")] {
+            assert!(message(freeze(&control, subject)).contains("ordinary object store"), "{subject:?}");
+        }
+        fs::remove_file(sources::store(&control)).unwrap();
+        fs::rename(&elsewhere, sources::store(&control)).unwrap();
+        assert!(freeze(&control, None).is_ok());
+    }
+
+    /// A format 3 subject needs the validated lock and its pinned subgraph, not the editable
+    /// root; a manifest beside a format 1 or 2 lock is still refused.
+    #[test]
+    fn a_format_3_subject_needs_no_editable_manifest() {
+        let tmp = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let control = tmp.path().join("control");
+        let store = sources::store(&control);
+        let leaf = object(&store, "leaf", "example", &leaf_files("1.0.0"));
+        let lock = SourceLock::new_editable(
+            "app",
+            vec!["app".into()],
+            BTreeMap::from([("leaf".into(), leaf.clone())]),
+            edges(&[("app", &[("leaf", registry("^1"))]), ("leaf", &[])]),
+            selection(b"index", "", &[("leaf", "1.0.0")]),
+        )
+        .unwrap();
+        fs::write(control.join(sources::LOCK_FILE), lock.bytes().unwrap()).unwrap();
+        assert!(!control.join("Kamotsu.toml").exists());
+        let subject = freeze(&control, Some("leaf")).unwrap_or_else(|d| panic!("{d:?}"));
+        assert_eq!(subject.id, project(&lock, &store, "leaf").unwrap().id);
+        assert!(message(freeze(&control, None)).contains("requires an editable"));
+
+        let pinned = tmp.path().join("pinned");
+        object(&sources::store(&pinned), "leaf", "example", &leaf_files("1.0.0"));
+        let lock = SourceLock::new("leaf", BTreeMap::from([("leaf".into(), leaf)]), edges(&[("leaf", &[])]), None).unwrap();
+        fs::write(pinned.join(sources::LOCK_FILE), lock.bytes().unwrap()).unwrap();
+        assert!(freeze(&pinned, Some("leaf")).is_ok());
+        fs::write(pinned.join("Kamotsu.toml"), manifest("leaf", "1.0.0", &["leaf"], "")).unwrap();
+        assert!(message(freeze(&pinned, Some("leaf"))).contains("ambiguous"));
     }
 }

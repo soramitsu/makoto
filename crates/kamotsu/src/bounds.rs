@@ -106,6 +106,7 @@ pub fn run(ctx: &Ctx, options: &Options) -> i32 {
             let opened = active
                 .as_ref()
                 .ok_or_else(|| format!("{} has no source selection", control.display()))
+                .and_then(|lock| editable_pins(lock, &options.pins).map(|()| lock))
                 .and_then(|lock| Selection::open(lock, file, options.expect_index));
             match opened {
                 Ok(selection) => Some(selection),
@@ -119,11 +120,21 @@ pub fn run(ctx: &Ctx, options: &Options) -> i32 {
             }
         }
     };
+    let source_lock = match active.as_ref().map(SourceLock::digest).transpose() {
+        Ok(digest) => digest,
+        Err(reason) => {
+            r.diagnostic(
+                &Diagnostic::error(codes::SOURCE, Span::DUMMY, format!("cannot start a bounds run: {reason}")),
+                &SourceMap::new(),
+            );
+            return FAILURE;
+        }
+    };
     let proof_lock = root.snapshot.lock().map(|bytes| digest(DigestKind::Source, bytes));
     let index = selection.as_ref().map(Selection::index_digest);
     let run = to_canonical(&json!([
         RUN_TAG,
-        [frozen.id, index, proof_lock, crate::identity::build_digest(), options.pins]
+        [frozen.id, source_lock, index, proof_lock, crate::identity::build_digest(), options.pins]
     ]))
     .map(|canonical| digest(DigestKind::Source, canonical.as_bytes()).to_hex())
     .expect("run inputs have canonical JSON encodings");
@@ -173,6 +184,18 @@ pub fn run(ctx: &Ctx, options: &Options) -> i32 {
         INFRASTRUCTURE
     } else {
         FAILURE
+    }
+}
+
+/// An editable name is not a pin (D-102): a `--pin` naming an editable package of the
+/// frozen closure is refused before any case, in the words `update` uses for the same name.
+fn editable_pins(lock: &SourceLock, pins: &BTreeMap<String, String>) -> Result<(), String> {
+    match pins.iter().find(|(name, _)| lock.editable.binary_search(name).is_ok()) {
+        Some((name, version)) => Err(format!(
+            "operator --pin {name}={version}: package `{name}` is editable in {}: its sources are read in place and it has no pin to choose",
+            sources::LOCK_FILE
+        )),
+        None => Ok(()),
     }
 }
 
@@ -273,11 +296,12 @@ fn solve_case(
         Ok(recorded) => recorded,
         Err(reason) => return unresolved(reason),
     };
-    // The graph of exactly the written lock, with the frozen editable buffers.
+    // The graph of exactly the written lock, with the frozen editable buffers or, for a
+    // pinned root, the proof lock bytes captured with the closure.
     let store = sources::store(&ctx.root);
     let graph = match editable {
         Some(editable) => crate::package::graph::complete_mixed(&lock, &store, editable),
-        None => lock.checked_graph(&store, Some(&ctx.root)),
+        None => lock.checked_pinned_graph(&store, frozen.graph.nodes[&frozen.graph.root].snapshot.lock()),
     };
     let graph = match graph {
         Ok(graph) => graph,
@@ -296,32 +320,39 @@ fn editable_closure(frozen: &Frozen) -> Option<Graph> {
     Some(graph)
 }
 
-/// Write `lock` canonically as `directory/Kamotsu.sources.lock` through a temporary file
-/// and a rename. An existing file must hold the same bytes.
+/// Write `lock` canonically as `directory/Kamotsu.sources.lock`. An existing file must hold
+/// the same bytes.
 fn persist(lock: &SourceLock, directory: &Path) -> Result<(Option<Digest>, Option<PathBuf>), String> {
     let bytes = lock.bytes()?;
     let path = directory.join(sources::LOCK_FILE);
-    std::fs::create_dir_all(directory).map_err(|e| format!("cannot create {}: {e}", directory.display()))?;
-    match std::fs::read(&path) {
-        Ok(existing) if existing == bytes => {}
-        Ok(_) => {
-            return Err(format!(
-                "{} exists with different bytes; remove it to rerun this case",
-                path.display()
-            ))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let stage = crate::native::WorkDir::create(directory).map_err(|e| e.to_string())?;
-            let staged = stage.path().join(sources::LOCK_FILE);
-            let mut file = std::fs::File::create_new(&staged).map_err(|e| e.to_string())?;
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .and_then(|_| std::fs::rename(&staged, &path))
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        }
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    }
+    publish(directory, &path, &bytes)?;
     Ok((Some(digest(DigestKind::Source, &bytes)), Some(path)))
+}
+
+/// Publish `bytes` at `path` without ever replacing a file there: the bytes are staged in a
+/// private directory beside it and the staged file is linked to the final name, which fails
+/// when the name exists. A file published first, by an earlier or a concurrent run, must
+/// hold the same bytes.
+fn publish(directory: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let stage = crate::native::WorkDir::create(directory)
+        .map_err(|e| format!("cannot create a staging directory in {}: {e}", directory.display()))?;
+    let staged = stage.path().join(sources::LOCK_FILE);
+    let mut file = std::fs::File::create_new(&staged).map_err(|e| format!("cannot write {}: {e}", staged.display()))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("cannot write {}: {e}", staged.display()))?;
+    match std::fs::hard_link(&staged, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            if existing == bytes {
+                Ok(())
+            } else {
+                Err(format!("{} exists with different bytes; remove it to rerun this case", path.display()))
+            }
+        }
+        Err(e) => Err(format!("cannot write {}: {e}", path.display())),
+    }
 }
 
 /// Compile the graph, admit the package and run its tests. The compiled selection must be
@@ -417,4 +448,52 @@ fn report(ctx: &Ctx, case: &Case, floors: &BTreeMap<&str, Floor>, outcome: Outco
         }),
     );
     outcome.status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::WorkDir;
+    use std::fs;
+
+    /// A published case lock is never replaced: a later publication compares bytes.
+    #[test]
+    fn a_published_case_lock_is_never_replaced() {
+        let tmp = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let directory = tmp.path().join("one/6c656166");
+        let path = directory.join(sources::LOCK_FILE);
+        publish(&directory, &path, b"first").unwrap();
+        publish(&directory, &path, b"first").unwrap();
+        let refused = publish(&directory, &path, b"second").unwrap_err();
+        assert!(refused.contains("exists with different bytes"), "{refused}");
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        // No staging directory is left behind.
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    }
+
+    /// Concurrent runs publishing different bytes under one name: exactly one wins, and the
+    /// file holds its bytes.
+    #[test]
+    fn concurrent_publications_have_one_winner() {
+        let tmp = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let directory = tmp.path().join("joint");
+        let path = directory.join(sources::LOCK_FILE);
+        let start = std::sync::Barrier::new(8);
+        let results: Vec<(usize, Result<(), String>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let (start, directory, path) = (&start, &directory, &path);
+                    scope.spawn(move || {
+                        start.wait();
+                        (i, publish(directory, path, format!("lock {i}").as_bytes()))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let winners: Vec<usize> = results.iter().filter(|(_, r)| r.is_ok()).map(|(i, _)| *i).collect();
+        assert_eq!(winners.len(), 1, "{results:?}");
+        assert_eq!(fs::read(&path).unwrap(), format!("lock {}", winners[0]).as_bytes());
+        assert!(results.iter().all(|(_, r)| r.as_ref().map_or_else(|e| e.contains("exists with different bytes"), |()| true)));
+    }
 }

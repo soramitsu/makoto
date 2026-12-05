@@ -794,10 +794,55 @@ fn a_path_edge_found_after_a_fresh_choice_restores_the_starting_binding() {
     assert_eq!(result.selected, locked);
     let passed_over = passed(&result, "c", "1.5.0");
     assert!(
-        passed_over.reason.contains("c is reached only through path declarations"),
+        passed_over.reason.contains("a path declaration reaches c and neither a root range nor a pin does"),
         "{passed_over:?}"
     );
     assert_eq!(bounds(&entries, &locked, &[("c", "1.5.0")]).unwrap().selected["c"].0, "1.5.0");
     let err = bounds(&entries, &lock(&entries, &start[..4]), &[]).unwrap_err();
     assert!(err.contains("unranged path dependency c"), "{err}");
+}
+
+#[test]
+fn a_yanked_starting_release_survives_a_bounds_case_exactly_where_a_path_holds_it() {
+    // `left` ranges over `helper` and over a parent whose path declaration reaches `helper`.
+    // The search meets `helper` before `zparent` and after `aparent`; both must keep the
+    // yanked starting release, which only the path declaration holds.
+    for parent in ["zparent", "aparent"] {
+        let left = [("helper", "^1"), (parent, "^1")];
+        let mut entries = vec![
+            Package::new("app", "1.0.0", &[("left", "^1")]),
+            Package::new("left", "1.0.0", &left),
+            Package::new(parent, "1.0.0", &[("helper", "path")]),
+            Package::new("helper", "1.0.0", &[]),
+            Package::new("helper", "1.1.0", &[]),
+        ];
+        entries[3].yanked = true;
+        let start = [("app", "1.0.0"), ("left", "1.0.0"), (parent, "1.0.0"), ("helper", "1.0.0")];
+        let locked = lock(&entries, &start);
+        let result = bounds(&entries, &locked, &[]).unwrap_or_else(|e| panic!("{parent}: {e}"));
+        assert_eq!(result.selected, locked, "{parent}");
+        // An update that holds the lock is unchanged: it keeps the yanked release at its pin.
+        let held = index(&entries)
+            .resolve("app", "*", &locked, &targets(&[]), &BTreeMap::new(), |name, pin| read(&entries, name, pin))
+            .unwrap();
+        assert_eq!(held.selected, locked, "{parent}");
+    }
+
+    // Without the path declaration nothing holds `helper`: the case chooses a release that
+    // is not yanked and, when there is none, refuses the yanked starting release.
+    let left = [("helper", "^1"), ("zparent", "^1")];
+    let mut entries = vec![
+        Package::new("app", "1.0.0", &[("left", "^1")]),
+        Package::new("left", "1.0.0", &left),
+        Package::new("zparent", "1.0.0", &[]),
+        Package::new("helper", "1.0.0", &[]),
+        Package::new("helper", "1.1.0", &[]),
+    ];
+    entries[3].yanked = true;
+    let start = [("app", "1.0.0"), ("left", "1.0.0"), ("zparent", "1.0.0"), ("helper", "1.0.0")];
+    let locked = lock(&entries, &start);
+    assert_eq!(bounds(&entries, &locked, &[]).unwrap().selected["helper"].0, "1.1.0");
+    entries.pop();
+    let err = bounds(&entries, &locked, &[]).unwrap_err();
+    assert!(err.contains("selected helper@1.0.0 is yanked in the supplied index and this case does not hold it"), "{err}");
 }
