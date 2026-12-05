@@ -184,6 +184,13 @@ impl Object {
         })
     }
 
+    /// The verified manifest text, for diagnostics that cite a declaration's line.
+    pub(super) fn manifest_text(&self) -> Option<&str> {
+        self.files
+            .get(OsStr::new("Kamotsu.toml"))
+            .and_then(|blob| std::str::from_utf8(&blob.bytes).ok())
+    }
+
     /// Select candidate source bytes from the same file buffers whose digest was checked.
     /// Snapshot::from_files enforces source naming and role rules on all candidates.
     pub fn snapshot(&self) -> Result<ofuda::Snapshot> {

@@ -155,7 +155,12 @@ impl SourceLock {
                         ));
                     };
                     if selection.name != req.registry {
-                        return Err(format!("{name} requires {target} from registry `{}` but {LOCK_FILE} selects `{}`", req.registry, selection.name));
+                        return Err(format!(
+                            "{name} requires {target} from registry `{}` but {LOCK_FILE} selects `{}`\n{}",
+                            req.registry,
+                            selection.name,
+                            self.requests_for(target)
+                        ));
                     }
                     selection
                         .check_range(target, &req.version)
@@ -164,6 +169,58 @@ impl SourceLock {
             }
         }
         Ok(())
+    }
+
+    /// Every recorded request for `target`, with its declaring manifest, requested
+    /// registry and range or path, and a route from the root to the declarer.
+    fn requests_for(&self, target: &str) -> String {
+        let label = |name: &str| match self.registry.as_ref().and_then(|s| s.versions.get(name)) {
+            Some(version) => format!("{name}@{version}"),
+            None => name.to_owned(),
+        };
+        // Breadth first from the root: each reached package keeps its first parent.
+        let mut parent: BTreeMap<&str, &str> = BTreeMap::from([(self.root.as_str(), "")]);
+        let mut queue = std::collections::VecDeque::from([self.root.as_str()]);
+        while let Some(name) = queue.pop_front() {
+            for child in self.edges.get(name).into_iter().flat_map(BTreeMap::keys) {
+                if !parent.contains_key(child.as_str()) {
+                    parent.insert(child.as_str(), name);
+                    queue.push_back(child.as_str());
+                }
+            }
+        }
+        let route = |start: &str| {
+            let mut hops = Vec::new();
+            let mut name = parent.get_key_value(start).map(|(name, _)| *name);
+            while let Some(current) = name.filter(|n| !n.is_empty()) {
+                hops.push(label(current));
+                name = parent.get(current).copied();
+            }
+            if hops.is_empty() {
+                hops.push(label(start));
+            }
+            hops.reverse();
+            hops.join(" -> ")
+        };
+        let mut lines: Vec<_> = self
+            .edges
+            .iter()
+            .filter_map(|(from, deps)| Some((from, deps.get(target)?)))
+            .map(|(from, request)| {
+                let declaration = match request {
+                    graph::DependencyRequest::Path(path) => format!("path {path:?}"),
+                    graph::DependencyRequest::Registry(req) => {
+                        format!("version {:?} from registry {:?}", req.version, req.registry)
+                    }
+                };
+                format!(
+                    "  {}: {from}/Kamotsu.toml [dependencies.{target}] requires {declaration}",
+                    route(from)
+                )
+            })
+            .collect();
+        lines.sort();
+        lines.join("\n")
     }
 
     pub fn read_optional(control: &Path) -> Result<Option<Self>, String> {

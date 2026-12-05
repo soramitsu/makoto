@@ -1,7 +1,7 @@
 //! Explicit acquisition and changes to the exact source pins for one root.
 use super::{
     objects,
-    registry::{Bypass, Finding, Index},
+    registry::{Bypass, Finding, Index, Skip},
     store, RegistrySelection, SourceLock, LOCK_FILE,
 };
 use crate::commands::{Ctx, FAILURE, SUCCESS};
@@ -341,7 +341,7 @@ fn resolve_registry(
     index: &Index,
     root: &str,
     requirement: &str,
-    update: Option<(&SourceLock, &str)>,
+    update: Option<(&SourceLock, &BTreeSet<String>)>,
     pins: &BTreeMap<String, String>,
     online: bool,
 ) -> Result<(SourceLock, Vec<Bypass>), String> {
@@ -355,8 +355,9 @@ fn resolve_registry(
             previous.insert(name.clone(), (version.clone(), lock.packages[name].clone()));
         }
     }
-    let target = update.map(|(_, name)| name);
-    let solution = index.resolve(root, requirement, &previous, target, pins, |name, pin| {
+    let fetch = BTreeSet::new();
+    let targets = update.map_or(&fetch, |(_, names)| names);
+    let solution = index.resolve(root, requirement, &previous, targets, pins, |name, pin| {
         let object = acquire(
             previous.get(name).map(|(_, old)| old) != Some(pin),
             control,
@@ -371,9 +372,14 @@ fn resolve_registry(
         } else {
             BTreeSet::new()
         };
+        let locations = object
+            .manifest_text()
+            .map(|text| super::registry::declaration_lines(text, &manifest))
+            .unwrap_or_default();
         Ok(super::registry::CandidateManifest {
             manifest,
             binary_modules,
+            locations,
         })
     })?;
     let selection = RegistrySelection {
@@ -613,12 +619,64 @@ fn graph_values(
         .collect()
 }
 
-fn proposal(
-    package: &str,
+/// Each named package moved or kept. A kept target says why, and every newer release
+/// the selection did not take is listed with the kind of reason that stopped it.
+fn outcomes(
+    packages: &BTreeSet<String>,
     old: &SourceLock,
     new: &SourceLock,
     before: &Graph,
     after: &Graph,
+    passed: &[Bypass],
+) -> Vec<Value> {
+    let version = |lock: &SourceLock, graph: &Graph, name: &str| match &lock.registry {
+        Some(selection) => selection.versions[name].clone(),
+        None => graph.nodes[name].manifest.version.clone(),
+    };
+    packages
+        .iter()
+        .map(|name| {
+            let (from, to) = (version(old, before, name), version(new, after, name));
+            let moved = old.packages[name] != new.packages[name];
+            let current = ofuda::names::version_components(&to);
+            let mut newer: Vec<_> = passed
+                .iter()
+                .filter(|b| &b.name == name && ofuda::names::version_components(&b.version) > current)
+                .collect();
+            newer.sort_by_cached_key(|b| {
+                (std::cmp::Reverse(ofuda::names::version_components(&b.version)), *b)
+            });
+            let not_taken: Vec<_> = newer
+                .iter()
+                .map(|b| json!({"version":b.version, "kind":b.kind.label(), "reason":b.reason, "held":b.held}))
+                .collect();
+            let mut report = json!({
+                "package":name, "outcome": if moved { "moved" } else { "kept" },
+                "old":{"version":from, "pin":old.packages[name]},
+                "new":{"version":to, "pin":new.packages[name]},
+                "not_taken":not_taken,
+            });
+            if !moved {
+                report["reason"] = json!(if old.registry.is_none() {
+                    "the catalog proposes the locked pin"
+                } else if newer.is_empty() {
+                    "the supplied index has no newer release"
+                } else {
+                    "no newer release is admissible"
+                });
+            }
+            report
+        })
+        .collect()
+}
+
+fn proposal(
+    packages: &BTreeSet<String>,
+    old: &SourceLock,
+    new: &SourceLock,
+    before: &Graph,
+    after: &Graph,
+    passed: &[Bypass],
 ) -> Result<Value, String> {
     let policy = |g| graph_values(g, |n| n.policy.to_json());
     let capabilities = |g| {
@@ -632,9 +690,22 @@ fn proposal(
         })
     };
     let source = |g| graph_values(g, |n| json!(source_digest(n)));
+    let introduced: Vec<_> = new
+        .packages
+        .keys()
+        .filter(|n| !old.packages.contains_key(*n))
+        .collect();
+    let dropped: Vec<_> = old
+        .packages
+        .keys()
+        .filter(|n| !new.packages.contains_key(*n))
+        .collect();
     let mut review = json!({
-        "package":package, "root":old.root, "affected_roots":[old.root],
+        "packages":packages, "root":old.root, "affected_roots":[old.root],
         "starting_lock":old.digest()?, "proposed_lock":new.digest()?,
+        "unchanged": old.bytes()? == new.bytes()?,
+        "targets":outcomes(packages, old, new, before, after, passed),
+        "introduced":introduced, "dropped":dropped,
         "pins":changes(&old.packages,&new.packages), "edges":edge_changes(old,new),
         "source_snapshots":changes(&source(before),&source(after)),
         "policies":changes(&policy(before),&policy(after)),
@@ -659,27 +730,46 @@ fn proposal(
             })
             .collect();
         review["versions"] = json!(versions);
+        // R8 bypasses keep their earlier shape. Range exclusions name the held releases
+        // that would have to move.
+        let kind = |kind: Skip| passed.iter().filter(move |b| b.kind == kind);
+        review["bypassed"] = json!(kind(Skip::Bypassed).collect::<Vec<_>>());
+        review["excluded"] = json!(kind(Skip::Excluded)
+            .map(|b| json!({"name":b.name, "version":b.version, "reason":b.reason, "held":b.held}))
+            .collect::<Vec<_>>());
     }
     Ok(review)
 }
 
-pub fn update(ctx: &Ctx, package: &str, catalog: &Path, apply: Option<&str>, online: bool) -> i32 {
-    update_from(ctx, package, SourceFile::Catalog(catalog), apply, online)
+pub fn update(
+    ctx: &Ctx,
+    packages: &BTreeSet<String>,
+    catalog: &Path,
+    apply: Option<&str>,
+    online: bool,
+) -> i32 {
+    update_from(ctx, packages, SourceFile::Catalog(catalog), apply, online)
 }
 
 pub fn update_from(
     ctx: &Ctx,
-    package: &str,
+    packages: &BTreeSet<String>,
     source: SourceFile<'_>,
     apply: Option<&str>,
     online: bool,
 ) -> i32 {
-    result(ctx, update_pin(ctx, package, source, apply, online))
+    result(ctx, update_pin(ctx, packages, source, apply, online))
 }
 
+fn dropped_target(name: &str, root: &str) -> String {
+    format!("update target `{name}` is not reached by the proposed source graph of `{root}`: no selected manifest declares it\n  update without naming `{name}`; the proposal then lists it as dropped")
+}
+
+/// The releasable set is exactly the named packages, fixed before any resolution.
+/// Every other reached lock entry keeps its pin, and every named package must remain.
 fn update_pin(
     ctx: &Ctx,
-    package: &str,
+    packages: &BTreeSet<String>,
     source: SourceFile<'_>,
     apply: Option<&str>,
     online: bool,
@@ -687,11 +777,16 @@ fn update_pin(
     let control = &ctx.root;
     let old = SourceLock::read_optional(control)?
         .ok_or_else(|| format!("no {LOCK_FILE} for {}; run fetch first", control.display()))?;
-    if !old.packages.contains_key(package) {
-        return Err(format!(
-            "package `{package}` is outside the source closure of `{}`",
-            old.root
-        ));
+    if packages.is_empty() {
+        return Err("name at least one package of the source lock to update".into());
+    }
+    for package in packages {
+        if !old.packages.contains_key(package) {
+            return Err(format!(
+                "package `{package}` is outside the source closure of `{}`",
+                old.root
+            ));
+        }
     }
     let available = source.read(ctx, Some(&old))?;
     let catalog = source.path();
@@ -709,7 +804,7 @@ fn update_pin(
         }
         old.graph(&location, control)
     };
-    let (before, new, bypassed) = match &available {
+    let (before, new, passed) = match &available {
         Available::Registry(index, pins) => {
             let selection = old
                 .registry
@@ -717,28 +812,33 @@ fn update_pin(
                 .ok_or("source lock has no registry selection")?;
             // A hard resolution refusal needs no proposal. Acquire the old graph
             // for comparison only once there is a proposed selection to review.
-            let (new, bypassed) = resolve_registry(
+            let (new, passed) = resolve_registry(
                 control,
                 catalog,
                 index,
                 &old.root,
                 &selection.root_requirement,
-                Some((&old, package)),
+                Some((&old, packages)),
                 pins,
                 online,
             )?;
-            (starting_graph()?, new, bypassed)
+            (starting_graph()?, new, passed)
         }
         Available::Exact(proposed) => {
             let before = starting_graph()?;
-            let target = proposed.get(package).ok_or_else(|| {
-                format!("no proposed pin for `{package}` in {}", catalog.display())
-            })?;
+            for package in packages {
+                if !proposed.contains_key(package) {
+                    return Err(format!(
+                        "no proposed pin for `{package}` in {}",
+                        catalog.display()
+                    ));
+                }
+            }
             let lock = SourceLock::resolve(&old.root, |name| {
                 // Pin every unrelated existing dependency to its reviewed version. Only consult the
-                // proposal catalog for the named target and dependencies newly introduced by it.
-                let pin = if name == package {
-                    target
+                // proposal catalog for the named targets and dependencies newly introduced by them.
+                let pin = if packages.contains(name) {
+                    &proposed[name]
                 } else {
                     old.packages
                         .get(name)
@@ -757,11 +857,14 @@ fn update_pin(
                 )?;
                 Ok((pin.clone(), object.node(name)?))
             })?;
+            if let Some(name) = packages.iter().find(|n| !lock.packages.contains_key(*n)) {
+                return Err(dropped_target(name, &old.root));
+            }
             (before, lock, Vec::new())
         }
     };
     let after = new.graph(&location, control)?;
-    let mut review = proposal(package, &old, &new, &before, &after)?;
+    let mut review = proposal(packages, &old, &new, &before, &after, &passed)?;
     if let Some(coverage) = source.coverage(&old) {
         review["registry_coverage"] = json!(coverage);
     }
@@ -769,7 +872,6 @@ fn update_pin(
     // the previous snapshot's digest, but does not include a copy of its notices.
     let mut findings = BTreeMap::new();
     if let Available::Registry(index, pins) = &available {
-        review["bypassed"] = json!(bypassed);
         if !pins.is_empty() {
             review["operator_pins"] = json!(pins);
         }
@@ -780,7 +882,7 @@ fn update_pin(
         review["registry_findings"] = json!(findings);
     }
     let canonical =
-        to_canonical(&json!(["makoto.source-update.v1", review])).map_err(|e| e.to_string())?;
+        to_canonical(&json!(["makoto.source-update.v2", review])).map_err(|e| e.to_string())?;
     let id = digest(DigestKind::Source, canonical.as_bytes()).to_string();
     if let Some(expected) = apply {
         if expected != id {
@@ -791,63 +893,134 @@ fn update_pin(
     review["proposal_digest"] = json!(id);
     review["applied"] = json!(apply.is_some());
     if ctx.reporter.format() == Format::Human {
-        let operation = if apply.is_some() {
-            "Applied"
-        } else {
-            "Preview"
-        };
-        ctx.reporter.text(format!(
-            "{operation} update of {package} for {}\n",
-            old.root
-        ));
-        ctx.reporter.text(format!(
-            "Starting lock {}\nProposed lock {}\n",
-            old.digest()?,
-            new.digest()?
-        ));
-        if let Some(index) = review["proposed_index"].as_str() {
-            ctx.reporter.text(format!("Registry index {index}\n"));
-        }
-        report_bypasses(ctx, &bypassed);
-        for (side, notices) in findings {
-            for notice in notices {
-                ctx.reporter.text(format!("{side} selection: {notice}\n"));
-            }
-        }
-        for (field, title) in [
-            ("versions", "Version"),
-            ("pins", "Pin"),
-            ("edges", "Dependency"),
-            ("source_snapshots", "Package sources"),
-            ("policies", "Policy"),
-            ("capabilities", "Capabilities"),
-        ] {
-            for change in review[field].as_array().into_iter().flatten() {
-                let subject = if field == "edges" {
-                    format!(
-                        "{} → {}",
-                        change["from"].as_str().unwrap_or_default(),
-                        change["to"].as_str().unwrap_or_default()
-                    )
-                } else {
-                    change["package"].as_str().unwrap_or_default().to_owned()
-                };
-                let label = if change["downgrade"] == true {
-                    " (downgrade)"
-                } else {
-                    ""
-                };
-                ctx.reporter.text(format!(
-                    "{title} {subject}  {} → {}{label}\n",
-                    change["old"], change["new"]
-                ));
-            }
-        }
-        ctx.reporter.text(format!(
-            "Proof impact pending goal regeneration.\nProposal {id}\n"
-        ));
+        report_update(ctx, &review, &passed, findings, apply.is_some());
     } else {
         ctx.reporter.record("update", review);
     }
     Ok(())
+}
+
+fn report_update(
+    ctx: &Ctx,
+    review: &Value,
+    passed: &[Bypass],
+    findings: BTreeMap<&str, Vec<Finding>>,
+    applied: bool,
+) {
+    let text = |line: String| ctx.reporter.text(line);
+    let str = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let names: Vec<_> = review["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(str)
+        .collect();
+    let operation = if applied { "Applied" } else { "Preview" };
+    text(format!(
+        "{operation} update of {} for {}\n",
+        names.join(", "),
+        str(&review["root"])
+    ));
+    text(format!(
+        "Starting lock {}\nProposed lock {}\n",
+        str(&review["starting_lock"]),
+        str(&review["proposed_lock"])
+    ));
+    if review["proposed_index"].is_string() {
+        text(format!(
+            "Starting index {}\nProposed index {}\n",
+            str(&review["starting_index"]),
+            str(&review["proposed_index"])
+        ));
+    }
+    if review["unchanged"] == true {
+        let verdict = if applied {
+            "Nothing changed"
+        } else {
+            "Nothing would change"
+        };
+        text(format!(
+            "{verdict}: the proposed lock equals the starting lock.\n"
+        ));
+    }
+    for target in review["targets"].as_array().into_iter().flatten() {
+        let name = str(&target["package"]);
+        let (old, new) = (
+            str(&target["old"]["version"]),
+            str(&target["new"]["version"]),
+        );
+        if target["outcome"] == "moved" && old == new {
+            text(format!("Target {name}  moved to another pin of {new}\n"));
+        } else if target["outcome"] == "moved" {
+            text(format!("Target {name}  moved {old} → {new}\n"));
+        } else {
+            text(format!(
+                "Target {name}  kept {old}: {}\n",
+                str(&target["reason"])
+            ));
+        }
+        for release in target["not_taken"].as_array().into_iter().flatten() {
+            text(format!(
+                "  {name}@{} not taken ({}): {}\n",
+                str(&release["version"]),
+                str(&release["kind"]),
+                str(&release["reason"])
+            ));
+            for held in release["held"].as_array().into_iter().flatten() {
+                text(format!(
+                    "    held {}@{} would have to move\n",
+                    str(&held["package"]),
+                    str(&held["version"])
+                ));
+            }
+        }
+    }
+    let bypassed: Vec<_> = passed
+        .iter()
+        .filter(|b| b.kind == Skip::Bypassed)
+        .cloned()
+        .collect();
+    report_bypasses(ctx, &bypassed);
+    for excluded in passed.iter().filter(|b| b.kind == Skip::Excluded) {
+        text(format!("excluded {excluded}\n"));
+    }
+    for (side, notices) in findings {
+        for notice in notices {
+            text(format!("{side} selection: {notice}\n"));
+        }
+    }
+    for (field, title) in [("introduced", "Introduced"), ("dropped", "Dropped")] {
+        for name in review[field].as_array().into_iter().flatten() {
+            text(format!("{title} {}\n", str(name)));
+        }
+    }
+    for (field, title) in [
+        ("versions", "Version"),
+        ("pins", "Pin"),
+        ("edges", "Dependency"),
+        ("source_snapshots", "Package sources"),
+        ("policies", "Policy"),
+        ("capabilities", "Capabilities"),
+    ] {
+        for change in review[field].as_array().into_iter().flatten() {
+            let subject = if field == "edges" {
+                format!("{} → {}", str(&change["from"]), str(&change["to"]))
+            } else {
+                str(&change["package"])
+            };
+            let label = if change["downgrade"] == true {
+                " (downgrade)"
+            } else {
+                ""
+            };
+            text(format!(
+                "{title} {subject}  {} → {}{label}\n",
+                change["old"], change["new"]
+            ));
+        }
+    }
+    text(format!(
+        "Proof impact pending goal regeneration.\nProposal {}\n",
+        str(&review["proposal_digest"])
+    ));
 }

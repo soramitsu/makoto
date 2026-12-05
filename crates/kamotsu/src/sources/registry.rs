@@ -1,7 +1,7 @@
 //! An immutable, order-independent registry snapshot. Index entries locate packages;
 //! dependency constraints come exclusively from their verified source manifests.
 use super::objects::{regular, Pin};
-use makoto_base::{digest, to_canonical, Digest, DigestKind};
+use makoto_base::{digest, to_canonical, Digest, DigestKind, SourceMap};
 use ofuda::{names, Manifest, VersionRange};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -16,11 +16,61 @@ pub(super) struct Resolution {
     pub bypassed: Vec<Bypass>,
 }
 
+/// Why the selection passed over a release. Only `Bypassed` is the R8 case of an
+/// authenticated release that cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Skip {
+    /// Another toolchain, a module already owned, a binary where a library is needed,
+    /// or a declaration that names another registry.
+    Bypassed,
+    /// A range that the root, a selected manifest or an operator pin declares.
+    Excluded,
+    /// A newer release of an update target that the supplied index yanks.
+    Yanked,
+}
+
+impl Skip {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bypassed => "bypassed",
+            Self::Excluded => "excluded",
+            Self::Yanked => "yanked",
+        }
+    }
+}
+
+/// A release the selection passed over. The fetch record serializes the name, version
+/// and reason of every kind; an update proposal reports each kind separately.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(super) struct Bypass {
     pub name: String,
     pub version: String,
     pub reason: String,
+    #[serde(skip)]
+    pub kind: Skip,
+    /// Packages the starting lock holds that would have to move to admit this release.
+    #[serde(skip)]
+    pub held: BTreeSet<Held>,
+}
+
+impl Bypass {
+    fn rejected(name: &str, version: &str, reason: String) -> Self {
+        Self {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            reason,
+            kind: Skip::Bypassed,
+            held: BTreeSet::new(),
+        }
+    }
+
+    /// The line a refusal gives this release.
+    fn refusal(&self) -> String {
+        match self.kind {
+            Skip::Bypassed => format!("rejected {self}"),
+            kind => format!("{} {self}", kind.label()),
+        }
+    }
 }
 
 impl std::fmt::Display for Bypass {
@@ -29,9 +79,19 @@ impl std::fmt::Display for Bypass {
     }
 }
 
+/// A release that the starting lock holds and that an update target's release needs to move.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(super) struct Held {
+    pub package: String,
+    pub version: String,
+    /// The declarations that the held release does not satisfy, or that exclude the
+    /// target's release, each with its route from the root.
+    pub declarations: Vec<String>,
+}
+
 fn with_bypasses(mut reason: String, bypassed: &BTreeSet<Bypass>) -> String {
     for candidate in bypassed {
-        reason.push_str(&format!("\n  bypassed {candidate}"));
+        reason.push_str(&format!("\n  {} {candidate}", candidate.kind.label()));
     }
     reason
 }
@@ -39,6 +99,23 @@ fn with_bypasses(mut reason: String, bypassed: &BTreeSet<Bypass>) -> String {
 pub(super) struct CandidateManifest {
     pub manifest: Manifest,
     pub binary_modules: BTreeSet<String>,
+    /// Line and column of each dependency declaration, where the manifest text is known.
+    pub locations: BTreeMap<String, (u32, u32)>,
+}
+
+/// Locate each dependency declaration of a manifest parsed from `text`.
+pub(super) fn declaration_lines(text: &str, manifest: &Manifest) -> BTreeMap<String, (u32, u32)> {
+    let mut map = SourceMap::new();
+    let file = map.add("Kamotsu.toml", text);
+    let source = map.file(file).expect("registered manifest");
+    manifest
+        .dependency_spans
+        .iter()
+        .map(|(name, span)| {
+            let at = source.line_col(span.lo);
+            (name.clone(), (at.line, at.col))
+        })
+        .collect()
 }
 
 mod continuity;
@@ -155,13 +232,14 @@ impl Index {
         })
     }
 
-    /// A targeted update holds every other reachable lock entry fixed, including yanks.
+    /// An update releases exactly the named lock entries and holds every other reachable
+    /// one fixed, including yanks. Each named package must remain in the selection.
     pub fn resolve(
         &self,
         root: &str,
         root_range: &str,
         locked: &Solution,
-        update: Option<&str>,
+        update: &BTreeSet<String>,
         pins: &BTreeMap<String, String>,
         read: impl FnMut(&str, &Pin) -> Result<CandidateManifest>,
     ) -> Result<Resolution> {
@@ -198,18 +276,17 @@ impl Index {
             manifests: BTreeMap::new(),
             bypassed: BTreeSet::new(),
         };
-        let selected = solver.search(state).map_err(|err| match err {
-            Failure::Conflict(conflict) => {
-                let messages: BTreeSet<_> = conflict
-                    .reasons
-                    .iter()
-                    .map(Cause::message)
-                    .chain(solver.bypassed.iter().map(|b| format!("rejected {b}")))
-                    .collect();
-                messages.into_iter().collect::<Vec<_>>().join("\n")
+        let state = solver.search(state).map_err(|err| match err {
+            Failure::Conflict(conflict) | Failure::Registry(_, conflict) => {
+                conflict.refusal(&solver.bypassed)
             }
             Failure::Invalid(reason) => with_bypasses(reason, &solver.bypassed),
         })?;
+        let selected: Solution = state
+            .selected
+            .iter()
+            .map(|(name, c)| (name.clone(), (c.version.clone(), c.pin.clone())))
+            .collect();
         // A candidate can fail in one branch and succeed in another. Only name
         // candidates that this selection actually passed over.
         solver.bypassed.retain(|b| {
@@ -227,6 +304,15 @@ impl Index {
                 ));
             }
         }
+        for name in update {
+            if !selected.contains_key(name) {
+                return Err(with_bypasses(
+                    format!("update target {name} is not reached by the proposed selection: no selected manifest declares it\n  update without naming {name}; the proposal then lists it as dropped"),
+                    &solver.bypassed,
+                ));
+            }
+        }
+        solver.not_taken(&state);
         let bypassed = solver.bypassed.into_iter().collect();
         Ok(Resolution { selected, bypassed })
     }
@@ -249,11 +335,25 @@ enum Request {
     Range(String, VersionRange),
     Path(String),
     Pin(String),
+    /// A range from a registry other than the supplied index's. No release can meet it.
+    Foreign {
+        registry: String,
+        version: String,
+    },
 }
 
 impl Request {
     fn range(text: &str) -> Result<Self> {
         Ok(Self::Range(text.to_owned(), VersionRange::parse(text)?))
+    }
+
+    fn admits(&self, version: &str) -> bool {
+        match self {
+            Self::Range(_, range) => range.matches(version),
+            Self::Path(_) => true,
+            Self::Pin(exact) => version == exact,
+            Self::Foreign { .. } => false,
+        }
     }
 }
 
@@ -263,6 +363,8 @@ struct State {
     module_owners: BTreeMap<String, String>,
     requirements: BTreeMap<String, Vec<Requirement>>,
     depth: BTreeMap<String, usize>,
+    /// Line and column of each (declaring package, dependency) declaration, where known.
+    locations: BTreeMap<(String, String), (u32, u32)>,
 }
 
 impl State {
@@ -296,32 +398,72 @@ impl State {
     }
 
     fn matches(&self, name: &str, version: &str) -> bool {
-        self.requirements[name].iter().all(|r| match &r.request {
-            Request::Range(_, range) => range.matches(version),
-            Request::Path(_) => true,
-            Request::Pin(exact) => version == exact,
-        })
+        self.requirements[name]
+            .iter()
+            .all(|r| r.request.admits(version))
+    }
+
+    fn foreign(&self, name: &str) -> bool {
+        self.requirements[name]
+            .iter()
+            .any(|r| matches!(r.request, Request::Foreign { .. }))
+    }
+
+    /// One request for `name` with its route from the root. With the index's registry,
+    /// also give the declaration's line and column and the registry of every range.
+    fn describe(
+        &self,
+        root: &str,
+        name: &str,
+        req: &Requirement,
+        registry: Option<&str>,
+    ) -> Option<String> {
+        let from = |text: &str| match registry {
+            Some(index) => format!("{text} from registry {index:?}"),
+            None => text.to_owned(),
+        };
+        let Some(parent) = &req.from else {
+            return match &req.request {
+                Request::Range(text, _) => Some(from(&format!("requested root {name} {text}"))),
+                Request::Pin(version) => Some(format!("operator --pin {name}={version}")),
+                Request::Path(_) | Request::Foreign { .. } => None,
+            };
+        };
+        let path = self.path(&self.ancestors(parent), root);
+        let declaration = match &req.request {
+            Request::Path(dir) => format!("path {dir:?}"),
+            Request::Range(text, _) => from(&format!("version {text:?}")),
+            Request::Foreign { registry, version } => {
+                format!("version {version:?} from registry {registry:?}")
+            }
+            Request::Pin(_) => unreachable!("operator pins have no declaring manifest"),
+        };
+        let at = match self.locations.get(&(parent.clone(), name.to_owned())) {
+            Some((line, column)) if registry.is_some() => format!(":{line}:{column}"),
+            _ => String::new(),
+        };
+        Some(format!(
+            "{path}: {parent}/Kamotsu.toml{at} [dependencies.{name}] requires {declaration}"
+        ))
+    }
+
+    /// The requests for `name` that `version` does not satisfy.
+    fn excluding(&self, root: &str, name: &str, version: &str) -> Vec<String> {
+        let mut lines: Vec<_> = self.requirements[name]
+            .iter()
+            .filter(|r| !r.request.admits(version))
+            .filter_map(|r| self.describe(root, name, r, None))
+            .collect();
+        lines.sort();
+        lines
     }
 
     fn explain(&self, root: &str, name: &str, candidates: &[Candidate], problem: &str) -> String {
-        let mut reasons = Vec::new();
-        for req in &self.requirements[name] {
-            if let Some(parent) = &req.from {
-                let path = self.path(&self.ancestors(parent), root);
-                let declaration = match &req.request {
-                    Request::Path(dir) => format!("path {dir:?}"),
-                    Request::Range(text, _) => format!("version {text:?}"),
-                    Request::Pin(_) => unreachable!("operator pins have no declaring manifest"),
-                };
-                reasons.push(format!(
-                    "  {path}: {parent}/Kamotsu.toml [dependencies.{name}] requires {declaration}"
-                ));
-            } else if let Request::Range(text, _) = &req.request {
-                reasons.push(format!("  requested root {name} {text}"));
-            } else if let Request::Pin(version) = &req.request {
-                reasons.push(format!("  operator --pin {name}={version}"));
-            }
-        }
+        let mut reasons: Vec<_> = self.requirements[name]
+            .iter()
+            .filter_map(|req| self.describe(root, name, req, None))
+            .map(|line| format!("  {line}"))
+            .collect();
         reasons.sort();
         let versions: Vec<_> = candidates.iter().map(|c| c.version.as_str()).collect();
         format!(
@@ -331,7 +473,10 @@ impl State {
         )
     }
 
-    fn expand(&mut self, name: &str, manifest: &Manifest, registry: &str) -> Result<()> {
+    /// Merge a selected manifest's declarations. A range for another registry is kept as
+    /// a request that nothing can satisfy, so the report can name every request for it.
+    fn expand(&mut self, name: &str, source: &CandidateManifest, registry: &str) -> Result<()> {
+        let manifest = &source.manifest;
         let ancestors = self.ancestors(name);
         let depth = self.depth[name] + 1;
         let mut add = |to: &String, request: Request| {
@@ -352,13 +497,21 @@ impl State {
                 .entry(to.clone())
                 .and_modify(|d| *d = (*d).min(depth))
                 .or_insert(depth);
+            if let Some(at) = source.locations.get(to) {
+                self.locations.insert((name.to_owned(), to.clone()), *at);
+            }
             Ok(())
         };
         for (dep, request) in &manifest.registry_dependencies {
-            if request.registry != registry {
-                return Err(format!("{name}@{} Kamotsu.toml [dependencies.{dep}] requires registry {:?}, but the selected index is {registry:?}", manifest.version, request.registry));
-            }
-            add(dep, Request::range(&request.version)?)?;
+            let request = if request.registry == registry {
+                Request::range(&request.version)?
+            } else {
+                Request::Foreign {
+                    registry: request.registry.clone(),
+                    version: request.version.clone(),
+                }
+            };
+            add(dep, request)?;
         }
         for (dep, dir) in &manifest.dependencies {
             crate::package::graph::catalog_path(Path::new(name), dep, dir).map_err(|e| {
@@ -373,14 +526,17 @@ impl State {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Conflict {
     reasons: BTreeSet<Cause>,
-    held: bool,
+    /// Releases the starting lock holds that this branch needed to move.
+    held: BTreeSet<Held>,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Cause {
+    /// An update target that could only stay at its locked release.
+    Stuck(String),
     Rejected(Bypass),
     Requirements(String),
 }
@@ -388,18 +544,38 @@ enum Cause {
 impl Cause {
     fn message(&self) -> String {
         match self {
-            Self::Rejected(b) => format!("rejected {b}"),
-            Self::Requirements(message) => message.clone(),
+            Self::Rejected(b) => b.refusal(),
+            Self::Stuck(message) | Self::Requirements(message) => message.clone(),
         }
     }
 }
 
 impl Conflict {
-    fn new(cause: Cause, held: bool) -> Self {
+    fn new(cause: Cause) -> Self {
         Self {
             reasons: BTreeSet::from([cause]),
-            held,
+            held: BTreeSet::new(),
         }
+    }
+
+    /// A stuck update target comes first. The other causes and every release passed
+    /// over follow in sorted order.
+    fn refusal(&self, bypassed: &BTreeSet<Bypass>) -> String {
+        let (stuck, rest): (Vec<_>, Vec<_>) = self
+            .reasons
+            .iter()
+            .partition(|cause| matches!(cause, Cause::Stuck(_)));
+        let messages: BTreeSet<_> = rest
+            .into_iter()
+            .map(Cause::message)
+            .chain(bypassed.iter().map(Bypass::refusal))
+            .collect();
+        stuck
+            .into_iter()
+            .map(Cause::message)
+            .chain(messages)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn bypass_reason(&self, name: &str, version: &str) -> String {
@@ -422,16 +598,67 @@ impl Conflict {
 enum Failure {
     /// A different version of a package on this branch can change its requirements.
     Conflict(Conflict),
-    /// Unreviewed path binding, unavailable source, or failed authentication.
+    /// Unreviewed path binding, unavailable source, failed authentication, or a request
+    /// for another registry from the root or a held release.
     /// None can be resolved by choosing a different version on another branch.
     Invalid(String),
+    /// Selected candidates ask for a package from another registry. Abandon the branch
+    /// back to the choice of one of them, which is bypassed there with this report.
+    Registry(BTreeSet<(String, String)>, Conflict),
+}
+
+/// A refusal that is certain on this branch. The search still chooses the other bound
+/// packages, one candidate each, only to collect their declarations for the report.
+enum Pending {
+    Binding(String),
+    Registry {
+        message: String,
+        /// `None` when the root or a held release makes a request, which no bypass can remove.
+        declarers: Option<BTreeSet<(String, String)>>,
+    },
+}
+
+impl Pending {
+    fn message(&self) -> &str {
+        match self {
+            Self::Binding(message) | Self::Registry { message, .. } => message,
+        }
+    }
+
+    fn failure(&self) -> Failure {
+        match self {
+            Self::Binding(message) => Failure::Invalid(message.clone()),
+            Self::Registry {
+                message,
+                declarers: None,
+            } => Failure::Invalid(message.clone()),
+            Self::Registry {
+                message,
+                declarers: Some(declarers),
+            } => {
+                let reasons = declarers
+                    .iter()
+                    .map(|(name, version)| {
+                        Cause::Rejected(Bypass::rejected(name, version, message.clone()))
+                    })
+                    .collect();
+                Failure::Registry(
+                    declarers.clone(),
+                    Conflict {
+                        reasons,
+                        held: BTreeSet::new(),
+                    },
+                )
+            }
+        }
+    }
 }
 
 struct Solver<'a, F> {
     index: &'a Index,
     root: &'a str,
     locked: &'a Solution,
-    update: Option<&'a str>,
+    update: &'a BTreeSet<String>,
     read: F,
     // Include origin, revision and tree digest. Equal bytes at a different revision
     // still require verifying that the claimed commit supplies them.
@@ -477,7 +704,7 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
                 "registry index lacks the reviewed Git pin for {name}@{version}"
             ));
         }
-        if self.update == Some(name) {
+        if self.update.contains(name) {
             candidates.retain(|c| !c.yanked || (!unbound && &c.version == version));
         } else {
             candidates.retain(|c| &c.version == version);
@@ -485,11 +712,15 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
         Ok(candidates)
     }
 
+    /// A lock entry that this update does not release.
+    fn held(&self, name: &str) -> bool {
+        self.locked.contains_key(name) && !self.update.contains(name)
+    }
+
     fn conflict(&self, state: &State, name: &str, candidates: &[Candidate]) -> Conflict {
-        // Report the need to expand a targeted update only when the index actually
-        // offers a different, eligible version for the accumulated requirements.
-        let held = self.update.is_some_and(|target| target != name)
-            && self.locked.contains_key(name)
+        // Report the need to expand an update only when the index actually offers
+        // a different, eligible version for the accumulated requirements.
+        let held = self.held(name)
             && !candidates.iter().any(|c| state.matches(name, &c.version))
             && self.index.packages.get(name).is_some_and(|entries| {
                 entries
@@ -504,10 +735,163 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
             None => format!("no compatible registry version of {name}"),
         };
         let mut message = state.explain(self.root, name, candidates, &problem);
+        let mut conflict = Conflict::default();
         if held {
-            message.push_str(&format!("\n  {name} is held at its reviewed pin; changing it requires expanding the update to include {name}"));
+            let version = &self.locked[name].0;
+            message.push_str(&format!("\n  {name} is held at {version} by the starting lock; changing it requires naming {name} in the update"));
+            conflict.held.insert(Held {
+                package: name.to_owned(),
+                version: version.clone(),
+                declarations: state.excluding(self.root, name, version),
+            });
         }
-        Conflict::new(Cause::Requirements(message), held)
+        conflict.reasons.insert(Cause::Requirements(message));
+        conflict
+    }
+
+    /// A newer release of an update target that only declarations in held, non-root
+    /// manifests exclude, where the index offers each declaring package in another
+    /// release. Naming those packages could admit it. The root's own declarations are
+    /// the command's starting point and never count as held.
+    fn range_block(&self, state: &State, name: &str, version: &str) -> Option<BTreeSet<Held>> {
+        let mut held = BTreeMap::<&str, Vec<String>>::new();
+        for req in state.requirements[name]
+            .iter()
+            .filter(|r| !r.request.admits(version))
+        {
+            let from = req.from.as_deref()?;
+            if from == self.root || !self.held(from) {
+                return None;
+            }
+            let locked = &self.locked[from].0;
+            let other =
+                self.index.packages.get(from).is_some_and(|entries| {
+                    entries.iter().any(|c| !c.yanked && &c.version != locked)
+                });
+            if !other {
+                return None;
+            }
+            held.entry(from)
+                .or_default()
+                .extend(state.describe(self.root, name, req, None));
+        }
+        (!held.is_empty()).then(|| {
+            held.into_iter()
+                .map(|(package, declarations)| Held {
+                    package: package.to_owned(),
+                    version: self.locked[package].0.clone(),
+                    declarations,
+                })
+                .collect()
+        })
+    }
+
+    /// The refusal for an update target that could only stay at its locked release.
+    fn stuck(&self, name: &str, version: &str, blocked: &[(String, BTreeSet<Held>)]) -> String {
+        let mut lines = vec![format!(
+            "update target {name} can only stay at {version} while the starting lock holds its other releases"
+        )];
+        let mut names = BTreeSet::new();
+        for (release, held) in blocked {
+            for h in held {
+                lines.push(format!(
+                    "  {name}@{release} is not taken: held {}@{} would have to move",
+                    h.package, h.version
+                ));
+                lines.extend(h.declarations.iter().map(|d| format!("    {d}")));
+                names.insert(h.package.as_str());
+            }
+        }
+        lines.push(format!(
+            "  name {} in the update as well",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+        lines.join("\n")
+    }
+
+    /// Requests for another registry than the supplied index's cannot be met. The report
+    /// lists every request for each such package. A candidate that makes one is bypassed;
+    /// a request from the root or a held release refuses the resolution.
+    fn registry_conflict(&self, state: &State) -> Option<Pending> {
+        let registry = self.index.registry.as_str();
+        let mut sections = Vec::new();
+        let mut declarers = BTreeSet::new();
+        let mut fixed = false;
+        for (name, requests) in &state.requirements {
+            if !state.foreign(name) {
+                continue;
+            }
+            let mut lines: Vec<_> = requests
+                .iter()
+                .filter_map(|r| state.describe(self.root, name, r, Some(registry)))
+                .map(|line| format!("  {line}"))
+                .collect();
+            lines.sort();
+            sections.push(format!(
+                "conflicting registries for {name}: the supplied index is registry {registry:?}\n{}",
+                lines.join("\n")
+            ));
+            for from in requests
+                .iter()
+                .filter(|r| matches!(r.request, Request::Foreign { .. }))
+                .filter_map(|r| r.from.as_ref())
+            {
+                fixed |= from == self.root || self.held(from);
+                declarers.insert((from.clone(), state.selected[from].version.clone()));
+            }
+        }
+        if sections.is_empty() {
+            return None;
+        }
+        let mut message = sections.join("\n");
+        if fixed {
+            message.push_str(&format!("\n  a root resolves against one index: declarations of the root and of held releases must name registry {registry:?}"));
+        }
+        Some(Pending::Registry {
+            message,
+            declarers: (!fixed).then_some(declarers),
+        })
+    }
+
+    /// Record why each newer release of an update target is not selected, unless the
+    /// search already recorded it.
+    fn not_taken(&mut self, state: &State) {
+        for name in self.update {
+            let Some(selected) = state.selected.get(name) else {
+                continue;
+            };
+            let current = names::version_components(&selected.version);
+            for entry in self.index.packages.get(name).into_iter().flatten() {
+                if names::version_components(&entry.version) <= current
+                    || self
+                        .bypassed
+                        .iter()
+                        .any(|b| &b.name == name && b.version == entry.version)
+                {
+                    continue;
+                }
+                let excluding = state.excluding(self.root, name, &entry.version);
+                let (kind, reason, held) = if !excluding.is_empty() {
+                    let held = self
+                        .range_block(state, name, &entry.version)
+                        .unwrap_or_default();
+                    let reason = format!("excluded by {}", excluding.join("; "));
+                    (Skip::Excluded, reason, held)
+                } else if entry.yanked {
+                    let reason = "yanked in the supplied index".to_owned();
+                    (Skip::Yanked, reason, BTreeSet::new())
+                } else {
+                    continue;
+                };
+                self.bypassed.insert(Bypass {
+                    name: name.clone(),
+                    version: entry.version.clone(),
+                    reason,
+                    kind,
+                    held,
+                });
+            }
+        }
     }
 
     fn choose(
@@ -515,11 +899,11 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
         mut branch: State,
         name: &str,
         candidate: &Candidate,
-        missing_binding: Option<&str>,
-    ) -> std::result::Result<Solution, Failure> {
+        pending: Option<&str>,
+    ) -> std::result::Result<State, Failure> {
         let invalid = |reason| {
-            Failure::Invalid(match missing_binding {
-                Some(binding) => format!("{binding}\n{reason}"),
+            Failure::Invalid(match pending {
+                Some(refusal) => format!("{refusal}\n{reason}"),
                 None => reason,
             })
         };
@@ -536,14 +920,11 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
             )));
         }
         let reject = |reason: String| {
-            Failure::Conflict(Conflict::new(
-                Cause::Rejected(Bypass {
-                    name: name.to_owned(),
-                    version: candidate.version.clone(),
-                    reason,
-                }),
-                false,
-            ))
+            Failure::Conflict(Conflict::new(Cause::Rejected(Bypass::rejected(
+                name,
+                &candidate.version,
+                reason,
+            ))))
         };
         manifest
             .check_toolchain(crate::identity::MAKOTO_VERSION)
@@ -562,12 +943,14 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
             }
         }
         branch.selected.insert(name.to_owned(), candidate.clone());
-        branch.expand(name, manifest, registry).map_err(reject)?;
+        branch.expand(name, source, registry).map_err(reject)?;
         self.search(branch)
     }
 
+    /// Naming a package in the update releases its held pin, so a path declaration
+    /// that reaches it needs a range in the root manifest or an exact operator pin.
     fn unbound(&self, state: &State, name: &str) -> bool {
-        if name == self.root || (self.locked.contains_key(name) && self.update != Some(name)) {
+        if name == self.root || self.held(name) {
             return false;
         }
         let requests = &state.requirements[name];
@@ -575,7 +958,9 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
             .iter()
             .any(|r| matches!(r.request, Request::Path(_)))
             && !requests.iter().any(|r| match &r.request {
-                Request::Range(_, _) => r.from.as_deref() == Some(self.root),
+                Request::Range(_, _) | Request::Foreign { .. } => {
+                    r.from.as_deref() == Some(self.root)
+                }
                 Request::Pin(_) => true,
                 Request::Path(_) => false,
             })
@@ -594,7 +979,7 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
         ))
     }
 
-    fn search(&mut self, state: State) -> std::result::Result<Solution, Failure> {
+    fn search(&mut self, state: State) -> std::result::Result<State, Failure> {
         // A later manifest may add a path declaration or a range to a package
         // already selected. Examine every reached name, including those packages.
         let missing_binding = state
@@ -605,13 +990,17 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
             .map(|name| self.unbound_message(&state, name))
             .transpose()
             .map_err(Failure::Invalid)?;
+        let pending = match missing_binding {
+            Some(binding) => Some(Pending::Binding(binding)),
+            None => self.registry_conflict(&state),
+        };
         if let Some((name, _)) = state
             .selected
             .iter()
             .find(|(name, c)| !state.matches(name, &c.version))
         {
-            if let Some(binding) = missing_binding {
-                return Err(Failure::Invalid(binding));
+            if let Some(refusal) = &pending {
+                return Err(refusal.failure());
             }
             let available = self.candidates(name, false).map_err(Failure::Invalid)?;
             return Err(Failure::Conflict(self.conflict(&state, name, &available)));
@@ -619,56 +1008,97 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
         let next = state
             .depth
             .keys()
-            .filter(|name| !state.selected.contains_key(*name) && !self.unbound(&state, name))
+            .filter(|name| {
+                !state.selected.contains_key(*name)
+                    && !self.unbound(&state, name)
+                    && !state.foreign(name)
+            })
             .min_by_key(|name| (state.depth[*name], *name));
         // Collect declarations from the other reachable, bound manifests before
-        // reporting the missing binding. Never acquire an unbound candidate.
+        // reporting the missing binding or the request for another registry. Never
+        // acquire a candidate for either.
         let Some(name) = next else {
-            if let Some(binding) = missing_binding {
-                return Err(Failure::Invalid(binding));
+            if let Some(refusal) = &pending {
+                return Err(refusal.failure());
             }
-            return Ok(state
-                .selected
-                .into_iter()
-                .map(|(name, c)| (name, (c.version, c.pin)))
-                .collect());
+            return Ok(state);
         };
         let candidates = self.candidates(name, false).map_err(Failure::Invalid)?;
+        let target = self.update.contains(name);
+        let locked = self.locked.get(name).map(|(version, _)| version);
+        let newer = |version: &str| {
+            locked.is_some_and(|held| {
+                names::version_components(version) > names::version_components(held)
+            })
+        };
         let mut rejected = Conflict::default();
-        for candidate in candidates
-            .iter()
-            .filter(|c| state.matches(name, &c.version))
-        {
-            match self.choose(state.clone(), name, candidate, missing_binding.as_deref()) {
+        // Releases of an update target not taken because a held release would have to move.
+        let mut blocked = Vec::new();
+        for candidate in &candidates {
+            if !state.matches(name, &candidate.version) {
+                if target && newer(&candidate.version) {
+                    if let Some(held) = self.range_block(&state, name, &candidate.version) {
+                        blocked.push((candidate.version.clone(), held));
+                    }
+                }
+                continue;
+            }
+            let chosen = self.choose(
+                state.clone(),
+                name,
+                candidate,
+                pending.as_ref().map(Pending::message),
+            );
+            let chosen = match chosen {
+                Err(Failure::Registry(declarers, conflict))
+                    if pending.is_none()
+                        && declarers.contains(&(name.to_owned(), candidate.version.clone())) =>
+                {
+                    Err(Failure::Conflict(conflict))
+                }
+                other => other,
+            };
+            match chosen {
                 Err(Failure::Conflict(conflict)) => {
-                    if let Some(binding) = missing_binding {
-                        return Err(Failure::Invalid(binding));
+                    if let Some(refusal) = &pending {
+                        return Err(refusal.failure());
+                    }
+                    // Bypassed when every cause on this branch is an R8 rejection, of this
+                    // release or a deeper one: no range, pin or named package admits it.
+                    // A requirements conflict or a held block makes it excluded.
+                    let bypassed = conflict.held.is_empty()
+                        && conflict.reasons.iter().all(
+                            |cause| matches!(cause, Cause::Rejected(b) if b.kind == Skip::Bypassed),
+                        );
+                    if !conflict.held.is_empty() {
+                        blocked.push((candidate.version.clone(), conflict.held.clone()));
                     }
                     self.bypassed.insert(Bypass {
                         name: name.to_owned(),
                         version: candidate.version.clone(),
                         reason: conflict.bypass_reason(name, &candidate.version),
+                        kind: if bypassed {
+                            Skip::Bypassed
+                        } else {
+                            Skip::Excluded
+                        },
+                        held: conflict.held.clone(),
                     });
-                    rejected.held |= conflict.held;
+                    rejected.held.extend(conflict.held);
                     rejected.reasons.extend(conflict.reasons);
                 }
-                Ok(_)
-                    if self.update == Some(name)
-                        && self
-                            .locked
-                            .get(name)
-                            .is_some_and(|(version, _)| version == &candidate.version)
-                        && rejected.held =>
-                {
+                Ok(_) if target && locked == Some(&candidate.version) && !blocked.is_empty() => {
                     // A compatible intermediate upgrade is fine. Falling back to exactly
                     // the starting target would conceal the required additional update.
+                    let stuck = self.stuck(name, &candidate.version, &blocked);
+                    rejected.reasons.insert(Cause::Stuck(stuck));
                     return Err(Failure::Conflict(rejected));
                 }
                 other => return other,
             }
         }
-        if let Some(binding) = missing_binding {
-            return Err(Failure::Invalid(binding));
+        if let Some(refusal) = &pending {
+            return Err(refusal.failure());
         }
         if rejected.reasons.is_empty() {
             rejected = self.conflict(&state, name, &candidates);
