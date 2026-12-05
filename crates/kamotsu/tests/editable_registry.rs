@@ -771,12 +771,12 @@ fn editable_roots_and_portable_bundles_have_distinct_boundaries() {
             &[
                 "update",
                 "leaf",
-                "--index",
+                "--catalog",
                 f.index.to_str().unwrap(),
                 "--preview",
             ],
         ),
-        &["editable", "update"],
+        &["editable", "update", "--index"],
     );
     fs::remove_file(f.root.join("Kamotsu.toml")).unwrap();
     refused(run(&f.root, &["plan"]), &["Kamotsu.toml"]);

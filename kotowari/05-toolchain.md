@@ -67,6 +67,7 @@ and produces an Ofuda.
 | `kamotsu registry diff OLD NEW` | compare two local snapshots and report additions, changed notices and rewritten records | yes |
 | `kamotsu fetch --index FILE [--root NAME] [--version RANGE] [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... [--online]` | select registry versions for the editable package in the directory, or use `--root` in a separate pinned control directory. A first selection requires `--expect-index`. Replay preserves the lock | yes |
 | `kamotsu update NAME... --index FILE [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... (--preview \| --apply DIGEST) [--online]` | review or apply a registry update of the named packages, holding every other pin | yes |
+| `kamotsu update [NAME...] --index FILE [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... (--preview \| --apply DIGEST) [--online]` | in an editable root: reconcile the lock with changed manifest requests and move the named packages, holding every other pin that the requests still admit | yes |
 | `kamotsu bundle export DIR` | export the full pinned source graph to a new directory | yes |
 | `kamotsu bundle verify DIR [--expect-source-lock DIGEST]` | rehash a portable bundle, check manifest edges and report the linked source tree and Core digest | yes |
 | `kamotsu plan\|build --workspace [--member <path>]...` | plan or build the selected workspace members with their individual package settings | yes |
@@ -601,10 +602,54 @@ each selected object under the consuming root's `objects/` directory.
 That subtree and the adjacent source lock are reserved control paths.
 
 Source edits take effect on the next command. Changing a decoded path, registry
-or range requires a new selection. Changes to TOML layout keep the selection
-valid. A replaying fetch can refill missing objects under the existing selection.
+or range requires a new selection: every loading command and `fetch` refuse and
+name `kamotsu update --index FILE --preview`. Changes to TOML layout keep the
+selection valid. A replaying fetch can refill missing objects under the existing selection.
 The source plan binds the canonical lock digest and the logical source inputs,
 so relocating the project and store together preserves the plan.
+
+`kamotsu update [NAME...] --index FILE` in the root's directory reconciles the
+lock with the manifests. It compares two sides. The starting side comes from the
+lock and its authenticated objects alone, so it works after an editable
+directory the lock names has moved or been deleted. The proposed side is the
+editable closure as a first fetch captures it, resolved against the supplied
+index. Without names the command needs a changed source request: one added,
+removed or changed, or a change in the set of editable packages. Otherwise there
+is nothing to reconcile, and the packages to move must be named.
+`strict_dependencies` and `visibility` are manifest policy, not source requests.
+`--catalog` is refused, because format 3 is a registry selection.
+
+The update may move exactly the named pins and every starting pin whose version a
+registry request of an editable package no longer admits. Kamotsu fixes this set
+before it reads a candidate and records the cause of each forced release: the
+declaring package, its manifest location, and the old and new request. Every
+other reached pin keeps its version and Git pin, including a yanked release. A
+pin leaves the lock only when nothing reaches it, and a newly requested package
+is selected as in a first fetch. When the release chosen for a named or forced
+package needs a held pin to move, the update is refused and names that pin, its
+version and the declaration, so that the pin can be named too. If the root
+changes its request for `a` from `^1` to `^2` and `a@2` requires `c ^2`, `update`
+alone is refused and names `c`, and `update c` moves `a` as forced and `c` as
+named. A forced release loses its held binding as a named one does, so a path
+declaration to it inside a registry package needs a range in the root manifest
+or an exact `--pin`.
+
+An update stays in the lock's registry. The supplied index must be of that
+registry, and `--previous-index` checks every starting pin, including the pins
+the update drops. A request for another registry is refused with every request
+for that package; changing registry needs a fresh selection, so remove the lock
+and fetch again. Removing the last registry request leaves a valid lock with no
+pins under the same registry and the proposal's index digest, and a later update
+can add to it.
+
+The proposal is the joint-update record with four additions: the forced releases
+and their causes, every changed request with its manifest path relative to the
+root, the names that changed between editable and registry-selected, and the
+capabilities and policy digest of each editable package. An editable package's
+sources are reviewed in its own checkout, so the proposal does not snapshot
+them. `--apply` recomputes the proposal from the manifests and index on disk and
+acquires nothing: the preview read every object that the same inputs need, so an
+edit made after the preview leaves the lock and the object store unchanged.
 
 For `--replace NAME=PATH`, every incoming registry range must admit the
 replacement's version. An edge from a replacement to an editable dependency
@@ -617,8 +662,7 @@ An editable root can fetch before its generator has created the declared
 outputs. Those outputs reserve their module names during selection. Run
 `generate` to create them before checking or building. The root can also
 refresh its own proof-script headers with `prove`.
-Portable bundles and release certificates require fully pinned roots. Editable
-registry updates via `kamotsu update --index FILE --preview` and release
+Portable bundles and release certificates require fully pinned roots. Release
 certificates for format 3 are reserved for the next pass.
 
 ### 3.2 Declared references and edge visibility
