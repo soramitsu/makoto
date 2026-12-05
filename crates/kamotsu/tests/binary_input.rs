@@ -108,12 +108,20 @@ fn interpreter_streams_binary_bytes() {
     read_error(interpreter(), &dir);
 }
 
+/// The two tests that build an executable are reported as ignored or as failed on a host
+/// without the native tools, and never as passed.
 #[test]
+fn native_qualifications_never_pass_without_the_native_tools() {
+    common::assert_native_qualifications(&[
+        "checked_native_streams_binary_bytes",
+        "release_replays_streaming_input_and_requires_its_environment_condition",
+    ]);
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn checked_native_streams_binary_bytes() {
-    if let Some(reason) = common::missing_native_tools() {
-        eprintln!("SKIP: {reason}");
-        return;
-    }
+    common::require_native_tools();
     let dir = package(ECHO);
     let built = kamotsu(dir.path(), &["build"]);
     assert_eq!(built.code, 0, "{}", built.summary());
@@ -124,11 +132,9 @@ fn checked_native_streams_binary_bytes() {
 }
 
 #[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn release_replays_streaming_input_and_requires_its_environment_condition() {
-    if let Some(reason) = common::missing_native_tools() {
-        eprintln!("SKIP: {reason}");
-        return;
-    }
+    common::require_native_tools();
     let dir = package(ECHO);
     let pkg = dir.path();
     let args = ["build", "--release", "--native-proofs"];

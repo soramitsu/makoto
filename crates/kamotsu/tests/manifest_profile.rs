@@ -25,19 +25,30 @@ fn scaffold(dir: &Dir) -> PathBuf {
     dir.path().join("hello")
 }
 
+/// The tests that need a tool are reported as ignored or as failed on a host without it,
+/// and never as passed.
 #[test]
-fn new_packages_build_and_verify_without_a_proof_flag_or_elan() {
-    let dir = Dir::new("new-native-release");
+fn qualifications_never_pass_without_their_tools() {
+    common::assert_native_qualifications(&["new_packages_build_and_verify_without_a_proof_flag_or_elan"]);
+    common::assert_lean_qualifications(&["compilation_can_use_configured_lean_for_a_native_admission_gap"]);
+}
+
+/// Proving needs no native tool, so every host proves a new package.
+#[test]
+fn new_packages_select_the_native_profile_and_prove_without_a_proof_flag_or_elan() {
+    let dir = Dir::new("new-native-prove");
     let pkg = scaffold(&dir);
     let manifest = fs::read_to_string(pkg.join("Kamotsu.toml")).unwrap();
     assert!(manifest.contains(NATIVE));
+    success(run(&pkg, &["prove"]));
+}
 
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || !Path::new(
-        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
-    ).is_file() {
-        success(run(&pkg, &["prove"]));
-        return;
-    }
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn new_packages_build_and_verify_without_a_proof_flag_or_elan() {
+    common::require_native_tools();
+    let dir = Dir::new("new-native-release");
+    let pkg = scaffold(&dir);
     success(run(&pkg, &["build", "--release"]));
     let cert = "target/release/hello.ofuda";
     let record: serde_json::Value =
@@ -140,10 +151,10 @@ fn exercise_legacy_profile(profile: &str, legacy_manifest: &str) {
     check_current_lock();
 }
 
-#[test]
-fn compilation_can_use_configured_lean_for_a_native_admission_gap() {
-    let dir = Dir::new("compiler-lean-fallback");
-    let pkg = scaffold(&dir);
+/// A package whose only obligation the native checker does not admit, with no proof
+/// profile in its manifest.
+fn admission_gap(dir: &Dir) -> PathBuf {
+    let pkg = scaffold(dir);
     fs::write(
         pkg.join("src/main.mkt"),
         "spec fn count(n: int) -> int decreases n + 1 {\n\
@@ -151,8 +162,18 @@ fn compilation_can_use_configured_lean_for_a_native_admission_gap() {
          }\n\nfn main() {}\n",
     )
     .unwrap();
-    let manifest = pkg.join("Kamotsu.toml");
-    edit(&manifest, NATIVE, "");
+    edit(&pkg.join("Kamotsu.toml"), NATIVE, "");
+    pkg
+}
+
+fn configure_lean(pkg: &Path) {
+    edit(&pkg.join("Kamotsu.toml"), "[toolchain]\n", &format!("[toolchain]\n{LEAN}"));
+}
+
+#[test]
+fn a_native_admission_gap_fails_without_a_configured_and_installed_lean() {
+    let dir = Dir::new("compiler-admission-gap");
+    let pkg = admission_gap(&dir);
     let native = kamotsu(&pkg, &["check"]);
     assert_eq!(native.code, 1, "{}", native.summary());
     assert!(native.has_error("K0207") && native.has_error("K0208"), "{}", native.summary());
@@ -162,14 +183,19 @@ fn compilation_can_use_configured_lean_for_a_native_admission_gap() {
     assert!(!native.messages.iter().any(|m| m["message"].as_str().is_some_and(
         |s| s.contains("using the Lean profile")
     )), "{}", native.summary());
-    edit(&manifest, "[toolchain]\n", &format!("[toolchain]\n{LEAN}"));
+    configure_lean(&pkg);
     let missing = run(&pkg, &["check"]);
     assert_eq!(missing.code, 1, "{}", missing.summary());
     assert!(missing.has_error("K0207") && missing.has_error("K0208"), "{}", missing.summary());
-    if let Some(reason) = common::missing_lean() {
-        eprintln!("SKIP Lean fallback: {reason}");
-        return;
-    }
+}
+
+#[test]
+#[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
+fn compilation_can_use_configured_lean_for_a_native_admission_gap() {
+    common::require_lean();
+    let dir = Dir::new("compiler-lean-fallback");
+    let pkg = admission_gap(&dir);
+    configure_lean(&pkg);
     // A hint for a removed obligation cannot prevent proof of the current source.
     fs::create_dir_all(pkg.join("proofs/main")).unwrap();
     fs::write(pkg.join("proofs/main/count.proof"), format!(
@@ -187,10 +213,6 @@ fn compilation_can_use_configured_lean_for_a_native_admission_gap() {
 
 #[test]
 fn compiler_combines_replay_results_and_rejects_an_invalid_shift() {
-    if let Some(reason) = common::missing_lean() {
-        eprintln!("SKIP Lean fallback: {reason}");
-        return;
-    }
     let dir = Dir::new("compiler-mixed-replay");
     let pkg = scaffold(&dir);
     // A package configured for Lean tries native replay first.

@@ -461,8 +461,17 @@ project owner.
   fails, and each test target checks both properties of its own qualifications. The
   package-test workflow runs the native ones. An opt-in variable that turns a silent
   skip into a failure was rejected: with the variable unset, an arm64 macOS host
-  without Xcode would still report a pass. The older `require_tools!` skips in other
-  test targets remain and are listed as a follow-up.
+  without Xcode would still report a pass. Every Kamotsu test target follows the rule:
+  the `require_tools!` macro and the tests that printed `SKIP` and returned are gone. A
+  test that needs both Lean and the Xcode tools names both and fails when either is
+  absent; the host-operation tests name Homebrew OpenSSL 3 and the static blst archive
+  the same way. The Xcode tools count as present when recipe `cc-macos-arm64/1` resolves,
+  which is what a build asks, and a refusal is reported with the recipe's reason: a host
+  can hold Xcode's clang and still be refused. A test that had a portable part and a
+  tool-dependent part is two tests, so the portable assertions run on every host. One
+  substitution remains and is not a skip: `tests/native_proofs.rs` releases a library in
+  place of the executable on a host without the Xcode tools and reports that under the
+  same test name.
 
 ## Open questions for the project owner
 

@@ -6,7 +6,8 @@
 //! Two obligations are discharged by committed proof scripts (`proofs/codec/*.proof`), the
 //! rest by the baseline portfolio.
 //!
-//! Skips with a message when the pinned Lean or the native tools are unavailable.
+//! The tests that need the pinned Lean or the native tools are ignored by default and fail
+//! when they are asked to run without them (`-- --include-ignored` runs everything).
 //! `KAMOTSU_JOBS`, when set in the environment of the test, is passed on to `kamotsu`.
 
 mod common;
@@ -59,13 +60,18 @@ fn open_ids(r: &Run) -> Vec<String> {
 /// axiom in particular) must not appear in a release.
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Quot.sound", "Classical.choice"];
 
+/// The tests that prove with the kernel of the committed lock, and the one that also
+/// builds the executable, are reported as ignored or as failed on a host without what
+/// they need, and never as passed.
 #[test]
-fn codec_check_test_build_release_and_verify() {
-    require_tools!();
-    let d = Dir::new(NAME);
-    let pkg = d.path();
-    copy_package(&package(), pkg);
+fn qualifications_never_pass_without_their_tools() {
+    assert_lean_and_native_qualifications(&["codec_check_test_build_release_and_verify"]);
+    assert_lean_qualifications(&["a_decoder_with_swapped_bytes_is_refused_for_its_postcondition"]);
+}
 
+/// What every host checks of the package: these commands need neither the kernel nor a
+/// native tool.
+fn check_fmt_lint_and_test(pkg: &Path) {
     let r = k(pkg, &["check"]);
     assert_eq!(r.code, 0, "check: {}", r.summary());
     let r = k(pkg, &["fmt", "--check"]);
@@ -76,6 +82,24 @@ fn codec_check_test_build_release_and_verify() {
     assert_eq!(r.code, 0, "test: {}", r.summary());
     assert_eq!(r.messages.iter().filter(|m| m["kind"] == "test").count(), 2);
     assert_eq!(r.messages.iter().filter(|m| m["kind"] == "example").count(), 6);
+}
+
+#[test]
+fn codec_check_fmt_lint_and_test() {
+    let d = Dir::new(&format!("{NAME}-portable"));
+    copy_package(&package(), d.path());
+    check_fmt_lint_and_test(d.path());
+}
+
+#[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn codec_check_test_build_release_and_verify() {
+    require_lean_and_native_tools();
+    let d = Dir::new(NAME);
+    let pkg = d.path();
+    copy_package(&package(), pkg);
+
+    check_fmt_lint_and_test(pkg);
     let r = k(pkg, &["test", "--native"]);
     assert_eq!(r.code, 0, "test --native: {}", r.summary());
     assert!(!r.has_error("K0505") && !r.messages.iter().any(|m| m["code"] == "K0506"), "{}", r.summary());
@@ -156,8 +180,9 @@ fn codec_check_test_build_release_and_verify() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
 fn a_decoder_with_swapped_bytes_is_refused_for_its_postcondition() {
-    require_tools!();
+    require_lean();
     let d = Dir::new("codec-swapped");
     let pkg = d.path();
     copy_package(&package(), pkg);

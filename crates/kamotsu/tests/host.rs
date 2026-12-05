@@ -1,6 +1,6 @@
 //! Checked backend coverage for native host calls and compiler rejection of unmodeled calls.
 mod common;
-use common::{build_checked_component, kamotsu, Dir};
+use common::{build_checked_component, kamotsu, kamotsu_without_lean, require_native_tools, Dir, Prerequisite, NATIVE_TOOLS};
 use std::{
     fs,
     path::Path,
@@ -34,9 +34,30 @@ fn build(dir: &Dir) -> Command {
     cmd
 }
 
+/// The tests that build a checked host executable or a release are reported as ignored or
+/// as failed on a host without what they compile with and link, and never as passed.
 #[test]
+fn native_qualifications_never_pass_without_their_prerequisites() {
+    common::assert_native_qualifications(&[
+        "scratch_loans_are_large_zeroed_disjoint_and_call_scoped",
+        "a_release_with_scratch_loans_certifies_its_workspace_condition",
+        "a_byte_wipe_release_runs_and_verifies",
+        "file_handles_bounds_and_durable_links",
+    ]);
+    common::assert_qualifications(
+        &["tls13_alpn_leaf_and_failure_closes_socket", "silent_tls_peer_obeys_deadline"],
+        &[&NATIVE_TOOLS, &OPENSSL_3],
+    );
+    common::assert_qualifications(
+        &["native_crypto_matches_vectors_and_independent_openssl_cli"],
+        &[&NATIVE_TOOLS, &OPENSSL_3, &BLST],
+    );
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn scratch_loans_are_large_zeroed_disjoint_and_call_scoped() {
-    require_tools!();
+    require_native_tools();
     let dir = package(r#"
 fn use_buffers(left:&mut [u8],right:&mut [u8],n:usize)->u8 {
     if left.len()!=1048576 || right.len()!=1048576 || left[n]!=0 || right[n]!=0 {return 1;}
@@ -55,6 +76,10 @@ fn main()->u8 uses io {
     0
 }"#);
     assert!(build(&dir).status().unwrap().success());
+}
+
+#[test]
+fn the_compiler_refuses_misused_scratch_loans() {
     for source in [
         "fn f(b:&mut[u8]) {} fn main(){f(&mut scratch_bytes(8));}",
         "fn f(b:&mut[u8]) {} fn main() uses io {f(&mut scratch_bytes(0));}",
@@ -70,11 +95,9 @@ fn main()->u8 uses io {
     }
 }
 
-#[test]
-fn compiler_proves_fresh_scratch_inputs_and_discards_only_their_writes() {
-    // The call relates its result to scratch's final value as well as the ordinary
-    // caller-owned buffer. Forgetting either write-back or freshness changes the answer.
-    let source = r#"
+// The call relates its result to scratch's final value as well as the ordinary
+// caller-owned buffer. Forgetting either write-back or freshness changes the answer.
+const FRESH_SCRATCH: &str = r#"
 fn put(a: &mut [u8], b: &mut [u8], out: &mut [u8]) -> u8
     requires a.len() == 4 && b.len() == 3 && out.len() == 1
     requires a[1] == 0 && b[2] == 0
@@ -91,32 +114,38 @@ fn main() uses io {
     assert x == 9 && out[0] == 7;
 }
 "#;
-    let dir = package(source);
-    let absent = dir.path().join("absent-elan");
-    let env = [("ELAN_HOME", absent.to_str().unwrap()), ("KAMOTSU_EVIDENCE_CACHE", "off")];
-    let k = |args: &[&str]| common::kamotsu_env(dir.path(), args, &env);
+
+#[test]
+fn compiler_proves_fresh_scratch_inputs_and_discards_only_their_writes() {
+    let dir = package(FRESH_SCRATCH);
     for args in [&["check"][..], &["run"]] {
-        let result = k(args);
+        let result = kamotsu_without_lean(dir.path(), args);
         assert_eq!(result.code, 0, "{args:?}: {}", result.summary());
     }
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        let release = k(&["build", "--release", "--native-proofs"]);
-        assert_eq!(release.code, 0, "{}", release.summary());
-        let executable = dir.path().join("target/release/host");
-        assert!(Command::new(executable).status().unwrap().success());
-        let path = "target/release/host.ofuda";
-        let mut certificate: serde_json::Value = serde_json::from_slice(&fs::read(dir.path().join(path)).unwrap()).unwrap();
-        assert!(certificate["environment"].as_array().unwrap().iter().any(|e| e == "E-WORKSPACE"));
-        let verified = k(&["verify", path, "target/release/host"]);
-        assert_eq!(verified.code, 0, "{}", verified.summary());
-        certificate["environment"].as_array_mut().unwrap().retain(|e| e != "E-WORKSPACE");
-        fs::write(dir.path().join(path), makoto_base::to_canonical(&certificate).unwrap()).unwrap();
-        let refused = k(&["verify", path, "target/release/host"]);
-        assert!(refused.messages_of("O0701").iter().any(|m| m.contains("environment")), "{}", refused.summary());
-    }
-    fs::write(dir.path().join("src/main.mkt"), source.replace("requires a[1] == 0", "requires a[1] == 1")).unwrap();
-    let refused = k(&["check"]);
+    fs::write(dir.path().join("src/main.mkt"), FRESH_SCRATCH.replace("requires a[1] == 0", "requires a[1] == 1")).unwrap();
+    let refused = kamotsu_without_lean(dir.path(), &["check"]);
     assert!(refused.has_error("K0201"), "{}", refused.summary());
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn a_release_with_scratch_loans_certifies_its_workspace_condition() {
+    require_native_tools();
+    let dir = package(FRESH_SCRATCH);
+    let k = |args: &[&str]| kamotsu_without_lean(dir.path(), args);
+    let release = k(&["build", "--release", "--native-proofs"]);
+    assert_eq!(release.code, 0, "{}", release.summary());
+    let executable = dir.path().join("target/release/host");
+    assert!(Command::new(executable).status().unwrap().success());
+    let path = "target/release/host.ofuda";
+    let mut certificate: serde_json::Value = serde_json::from_slice(&fs::read(dir.path().join(path)).unwrap()).unwrap();
+    assert!(certificate["environment"].as_array().unwrap().iter().any(|e| e == "E-WORKSPACE"));
+    let verified = k(&["verify", path, "target/release/host"]);
+    assert_eq!(verified.code, 0, "{}", verified.summary());
+    certificate["environment"].as_array_mut().unwrap().retain(|e| e != "E-WORKSPACE");
+    fs::write(dir.path().join(path), makoto_base::to_canonical(&certificate).unwrap()).unwrap();
+    let refused = k(&["verify", path, "target/release/host"]);
+    assert!(refused.messages_of("O0701").iter().any(|m| m.contains("environment")), "{}", refused.summary());
 }
 
 #[test]
@@ -139,9 +168,7 @@ fn main() uses io { nested(&mut scratch_bytes(4)); leaf(&mut scratch_bytes(8)); 
     }
 }
 
-#[test]
-fn byte_wipe_proves_each_store_and_returns_zero() {
-    let source = r#"
+const BYTE_WIPE: &str = r#"
 fn wipe(buf: &mut [u8]) ensures forall |i in 0..buf.len()| buf[i] == 0 uses io {
     let status = os_wipe(&mut buf);
     assert status == 0;
@@ -152,24 +179,33 @@ fn main() uses io {
     assert bytes[0] == 0 && bytes[1] == 0;
 }
 "#;
-    let dir = package(source);
+
+#[test]
+fn byte_wipe_proves_each_store_and_returns_zero() {
+    let dir = package(BYTE_WIPE);
     let result = kamotsu(dir.path(), &["run"]);
     assert_eq!(result.code, 0, "{}", result.summary());
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        let release = kamotsu(dir.path(), &["build", "--release", "--native-proofs"]);
-        assert_eq!(release.code, 0, "{}", release.summary());
-        assert!(Command::new(dir.path().join("target/release/host")).status().unwrap().success());
-        let verify = kamotsu(dir.path(), &["verify", "target/release/host.ofuda", "target/release/host"]);
-        assert_eq!(verify.code, 0, "{}", verify.summary());
-    }
-    fs::write(dir.path().join("src/main.mkt"), source.replace("buf[i] == 0", "buf[i] == 1")).unwrap();
+    fs::write(dir.path().join("src/main.mkt"), BYTE_WIPE.replace("buf[i] == 0", "buf[i] == 1")).unwrap();
     let refused = kamotsu(dir.path(), &["check"]);
     assert!(refused.has_error("K0201"), "{}", refused.summary());
 }
 
 #[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn a_byte_wipe_release_runs_and_verifies() {
+    require_native_tools();
+    let dir = package(BYTE_WIPE);
+    let release = kamotsu(dir.path(), &["build", "--release", "--native-proofs"]);
+    assert_eq!(release.code, 0, "{}", release.summary());
+    assert!(Command::new(dir.path().join("target/release/host")).status().unwrap().success());
+    let verify = kamotsu(dir.path(), &["verify", "target/release/host.ofuda", "target/release/host"]);
+    assert_eq!(verify.code, 0, "{}", verify.summary());
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn file_handles_bounds_and_durable_links() {
-    require_tools!();
+    require_native_tools();
     let dir = package(
         r#"
 fn main() uses io {
@@ -290,6 +326,42 @@ fn io_effect_and_native_boundary() {
 
 const OPENSSL: &str = "/opt/homebrew/opt/openssl@3/bin/openssl";
 
+/// The OpenSSL 3 that a checked host build with a TLS or cryptographic operation compiles
+/// against and links, and whose `openssl` program these tests use as the other party.
+const OPENSSL_3: Prerequisite = Prerequisite {
+    named: "Homebrew OpenSSL 3",
+    absent: "OpenSSL 3 (its `openssl` program, headers and static archives) is not installed in /opt/homebrew/opt/openssl@3",
+    hide: "KAMOTSU_TEST_WITHOUT_OPENSSL",
+    refusal: || {
+        let files = ["bin/openssl", "include/openssl/evp.h", "lib/libssl.a", "lib/libcrypto.a"];
+        let installed = files.iter().all(|file| Path::new("/opt/homebrew/opt/openssl@3").join(file).is_file());
+        (!installed).then(String::new)
+    },
+};
+
+/// The static blst archive that BLS signing links, looked for where a checked host build
+/// looks: under `MAKOTO_BLST_PREFIX` alone when it is set, else under the fixed candidates.
+const BLST: Prerequisite = Prerequisite {
+    named: "a static blst archive",
+    absent: "no static blst archive (`lib/libblst.a` with `include/blst.h`) was found; name its prefix in MAKOTO_BLST_PREFIX or install it under `target/host-libs/blst` of the repository",
+    hide: "KAMOTSU_TEST_WITHOUT_BLST",
+    refusal: || {
+        let prefixes = makoto_cgen::HostPrefixes::from_environment().blst;
+        let found = prefixes.iter().any(|prefix| prefix.join("lib/libblst.a").is_file() && prefix.join("include/blst.h").is_file());
+        (!found).then(String::new)
+    },
+};
+
+/// A test that builds a host executable with a TLS operation starts here.
+fn require_native_tools_and_openssl() {
+    common::require(&[&NATIVE_TOOLS, &OPENSSL_3]);
+}
+
+/// A test that builds a host executable with every cryptographic operation starts here.
+fn require_native_tools_openssl_and_blst() {
+    common::require(&[&NATIVE_TOOLS, &OPENSSL_3, &BLST]);
+}
+
 fn openssl(dir: &Dir, args: &[&str]) -> Vec<u8> {
     let output = Command::new(OPENSSL)
         .args(args)
@@ -305,12 +377,9 @@ fn openssl(dir: &Dir, args: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS and Homebrew OpenSSL 3; run with `-- --ignored`"]
 fn tls13_alpn_leaf_and_failure_closes_socket() {
-    require_tools!();
-    if !Path::new(OPENSSL).is_file() {
-        eprintln!("SKIP: OpenSSL 3 not installed");
-        return;
-    }
+    require_native_tools_and_openssl();
     let port = std::net::TcpListener::bind(("127.0.0.1", 0))
         .unwrap()
         .local_addr()
@@ -462,19 +531,9 @@ fn hex(text: &str) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS, Homebrew OpenSSL 3 and a static blst archive (MAKOTO_BLST_PREFIX); run with `-- --ignored`"]
 fn native_crypto_matches_vectors_and_independent_openssl_cli() {
-    require_tools!();
-    if !Path::new(OPENSSL).is_file() {
-        eprintln!("SKIP: OpenSSL 3 not installed");
-        return;
-    }
-    let prefix = std::env::var_os("MAKOTO_BLST_PREFIX")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| common::repo().join("target/host-libs/blst"));
-    if !prefix.join("lib/libblst.a").is_file() {
-        eprintln!("SKIP: static blst development archive not found");
-        return;
-    }
+    require_native_tools_openssl_and_blst();
     let dir = package(include_str!("fixtures/host_crypto.mkt"));
     let cmd = build(&dir);
     // RFC 7748 §6.1, Alice's public key and shared secret with Bob.
@@ -598,12 +657,9 @@ fn native_crypto_matches_vectors_and_independent_openssl_cli() {
 }
 
 #[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS and Homebrew OpenSSL 3; run with `-- --ignored`"]
 fn silent_tls_peer_obeys_deadline() {
-    require_tools!();
-    if !Path::new(OPENSSL).is_file() {
-        eprintln!("SKIP: OpenSSL 3 not installed");
-        return;
-    }
+    require_native_tools_and_openssl();
     // A listening TCP socket with an unconsumed accept queue supplies no TLS records.
     let pending = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = pending.local_addr().unwrap().port();

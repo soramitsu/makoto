@@ -25,14 +25,13 @@ const WORD_SPEC: &str = "pub fn value() -> u8 ensures result == 12;\n\
 const NUMBER_SPEC: &str = "pub fn from_leaf() -> u8 ensures result == 12;\n\
                            example from_leaf() == 12;\nexample from_leaf() != 11;\n";
 
-#[test]
-fn shared_transitive_source_is_tested_once_and_rebuilt_on_edit() {
-    let tmp = Dir::new("source-libraries");
-    let leaf = package(tmp.path(), "word", LIB, "word", WORD);
+/// An application over a library and, through a second library, the same library again.
+fn shared_leaf(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let leaf = package(base, "word", LIB, "word", WORD);
     fs::write(leaf.join("src/word.spec.mkt"), WORD_SPEC).unwrap();
     let mid = "[library]\nmodules = [\"number\"]\n";
     let middle = package(
-        tmp.path(),
+        base,
         "middle",
         &format!("{mid}{DEP}"),
         "number",
@@ -40,12 +39,36 @@ fn shared_transitive_source_is_tested_once_and_rebuilt_on_edit() {
     );
     fs::write(middle.join("src/number.spec.mkt"), NUMBER_SPEC).unwrap();
     let app = package(
-        tmp.path(),
+        base,
         "app",
         &format!("{DEP}middle = {{ path = \"../middle\" }}\n"),
         "main",
         "mod number;\nfn main() -> u8 { number::from_leaf() }\n",
     );
+    (leaf, middle, app)
+}
+
+/// Replace 12 by 13 in the leaf and in the contract that names it.
+fn edit_shared_leaf(leaf: &Path, middle: &Path) {
+    fs::write(leaf.join("src/word.mkt"), WORD.replace("12", "13")).unwrap();
+    fs::write(leaf.join("src/word.spec.mkt"), WORD_SPEC.replace("12", "13")).unwrap();
+    fs::write(middle.join("src/number.spec.mkt"), NUMBER_SPEC.replace("12", "13")).unwrap();
+}
+
+/// The tests that build an executable are reported as ignored or as failed on a host
+/// without the native tools, and never as passed.
+#[test]
+fn native_qualifications_never_pass_without_the_native_tools() {
+    common::assert_native_qualifications(&[
+        "an_edited_transitive_source_is_rebuilt_and_tested_natively",
+        "a_binary_consumer_proves_the_library_closure_and_produces_a_native_artifact",
+    ]);
+}
+
+#[test]
+fn shared_transitive_source_is_tested_once_and_rebuilt_on_edit() {
+    let tmp = Dir::new("source-libraries");
+    let (leaf, middle, app) = shared_leaf(tmp.path());
     for dir in [&leaf, &app] {
         let tests = kamotsu(dir, &["test"]);
         assert_eq!(tests.code, 0, "{}", tests.summary());
@@ -62,27 +85,12 @@ fn shared_transitive_source_is_tested_once_and_rebuilt_on_edit() {
     assert!(kamotsu(&leaf, &["run"]).has_error("K0003"));
     assert_eq!(kamotsu(&leaf, &["build"]).code, 0);
     let before = kamotsu(&app, &["check"]).record("check").unwrap()["sources"].clone();
-    fs::write(leaf.join("src/word.mkt"), WORD.replace("12", "13")).unwrap();
-    fs::write(leaf.join("src/word.spec.mkt"), WORD_SPEC.replace("12", "13")).unwrap();
-    fs::write(middle.join("src/number.spec.mkt"), NUMBER_SPEC.replace("12", "13")).unwrap();
+    edit_shared_leaf(&leaf, &middle);
     assert_eq!(kamotsu(&app, &["run"]).code, 13);
     assert_ne!(
         kamotsu(&app, &["check"]).record("check").unwrap()["sources"],
         before
     );
-    if common::missing_tools().is_none() {
-        let build = kamotsu(&app, &["build"]);
-        assert_eq!(build.code, 0, "{}", build.summary());
-        assert_eq!(
-            std::process::Command::new(app.join("target/debug/app"))
-                .status()
-                .unwrap()
-                .code(),
-            Some(13)
-        );
-        let native = kamotsu(&app, &["test", "--native"]);
-        assert_eq!(native.code, 0, "{}", native.summary());
-    }
 
     // A linked dependency's invalid contract blocks the consumer before it runs.
     common::edit(&leaf.join("src/word.mkt"), "{ 13 }", "{ 14 }");
@@ -90,6 +98,24 @@ fn shared_transitive_source_is_tested_once_and_rebuilt_on_edit() {
     assert_eq!(refused.code, 1, "{}", refused.summary());
     assert!(refused.messages_of("K0201").iter().any(|m| m.contains("word::value") && m.contains("postcondition")), "{}", refused.summary());
     assert!(refused.record("run").is_none());
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn an_edited_transitive_source_is_rebuilt_and_tested_natively() {
+    common::require_native_tools();
+    let tmp = Dir::new("source-libraries-native");
+    let (leaf, middle, app) = shared_leaf(tmp.path());
+    let build = kamotsu(&app, &["build"]);
+    assert_eq!(build.code, 0, "{}", build.summary());
+    let run = || std::process::Command::new(app.join("target/debug/app")).status().unwrap().code();
+    assert_eq!(run(), Some(12));
+    edit_shared_leaf(&leaf, &middle);
+    let build = kamotsu(&app, &["build"]);
+    assert_eq!(build.code, 0, "{}", build.summary());
+    assert_eq!(run(), Some(13));
+    let native = kamotsu(&app, &["test", "--native"]);
+    assert_eq!(native.code, 0, "{}", native.summary());
 }
 
 #[test]
@@ -181,6 +207,26 @@ fn downstream_examples_cannot_satisfy_dependency_compilation_policy() {
     assert_eq!(accepted.code, 0, "{}", accepted.summary());
 }
 
+/// A library with a contract and a second library that depends on it.
+fn contract_leaf_and_middle(base: &Path) -> (PathBuf, PathBuf) {
+    let leaf = package(
+        base,
+        "word",
+        LIB,
+        "word",
+        "pub fn value() -> u8 { 12 }\n",
+    );
+    fs::write(leaf.join("src/word.spec.mkt"), "pub fn value() -> u8 ensures result == 12;\nexample value() == 12;\nexample value() != 11;\n").unwrap();
+    let middle = package(
+        base,
+        "middle",
+        &format!("[library]\nmodules = [\"number\"]\n{DEP}"),
+        "number",
+        "",
+    );
+    (leaf, middle)
+}
+
 #[test]
 fn library_replay_pins_transitive_sources_and_regenerates_core_without_native_tools() {
     use kamotsu::{
@@ -190,23 +236,8 @@ fn library_replay_pins_transitive_sources_and_regenerates_core_without_native_to
     };
     use std::os::unix::fs::PermissionsExt;
 
-    require_tools!();
     let tmp = Dir::new("source-release");
-    let leaf = package(
-        tmp.path(),
-        "word",
-        LIB,
-        "word",
-        "pub fn value() -> u8 { 12 }\n",
-    );
-    fs::write(leaf.join("src/word.spec.mkt"), "pub fn value() -> u8 ensures result == 12;\nexample value() == 12;\nexample value() != 11;\n").unwrap();
-    let middle = package(
-        tmp.path(),
-        "middle",
-        &format!("[library]\nmodules = [\"number\"]\n{DEP}"),
-        "number",
-        "",
-    );
+    let (leaf, middle) = contract_leaf_and_middle(tmp.path());
     let root = package(
         tmp.path(),
         "outer",
@@ -264,8 +295,16 @@ fn library_replay_pins_transitive_sources_and_regenerates_core_without_native_to
         stale.summary()
     );
     fs::remove_file(leaf.join("Kotowari.toml")).unwrap();
+    assert!(!middle.join("Kamotsu.lock").exists());
+}
 
-    // A binary consumer proves the same closure and produces a native artifact.
+/// A binary consumer proves the same closure and produces a native artifact.
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn a_binary_consumer_proves_the_library_closure_and_produces_a_native_artifact() {
+    common::require_native_tools();
+    let tmp = Dir::new("source-release-consumer");
+    let (_leaf, middle) = contract_leaf_and_middle(tmp.path());
     let app = package(
         tmp.path(),
         "app",

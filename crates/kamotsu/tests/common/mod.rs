@@ -1,5 +1,5 @@
 //! Helpers of the end-to-end tests: package copies, running the `kamotsu` binary with JSON
-//! messages, and skipping when the kernel or the native tools are absent.
+//! messages, and the prerequisites of the tests that need the kernel or the native tools.
 #![allow(dead_code)]
 
 use serde_json::Value;
@@ -20,108 +20,130 @@ pub fn transfer() -> PathBuf {
     repo().join("examples/transfer")
 }
 
-/// Why the pinned Lean installation is unavailable, if applicable.
-pub fn missing_lean() -> Option<String> {
-    let elan = std::env::var_os("ELAN_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")));
-    let lean = elan.map(|e| e.join("toolchains/leanprover--lean4---v4.30.0/bin/lean"));
-    // The variable lets a host that has Lean check what a host without it reports.
-    if !lean.as_ref().is_some_and(|l| l.is_file()) || std::env::var_os(WITHOUT_LEAN).is_some() {
-        return Some("the pinned Lean 4.30.0 (`lean`) is not installed".into());
-    }
-    None
+/// Something a qualification needs from the host beyond what `cargo test` itself needs.
+///
+/// A test that needs one is `#[ignore]`d with a reason that names it, so a default run
+/// reports the test as ignored and never as passed. Its first statement is a `require`
+/// call, so a run that asks for it (`-- --ignored` or `--include-ignored`) fails on a
+/// host without the prerequisite. Each test target checks both properties of its own
+/// qualifications with `assert_qualifications`. A test never returns early because a
+/// prerequisite is missing.
+pub struct Prerequisite {
+    /// How the `#[ignore]` reason of a qualification names it.
+    pub named: &'static str,
+    /// What a qualification reports when it is asked to run without it.
+    pub absent: &'static str,
+    /// Set in a child test process to make the prerequisite look absent to it, so a host
+    /// that has it can check what a host without it reports.
+    pub hide: &'static str,
+    /// `None` on a host that has it. Otherwise what the host says about its absence,
+    /// which is empty when there is nothing to add to `absent`.
+    pub refusal: fn() -> Option<String>,
 }
 
-/// Set in a child test process to make `missing_lean` report Lean as absent.
-pub const WITHOUT_LEAN: &str = "KAMOTSU_TEST_WITHOUT_LEAN";
+impl Prerequisite {
+    /// Why it is unavailable, if it is.
+    pub fn missing(&self) -> Option<String> {
+        if std::env::var_os(self.hide).is_some() {
+            return Some(self.absent.to_owned());
+        }
+        let detail = (self.refusal)()?;
+        Some(if detail.is_empty() { self.absent.to_owned() } else { format!("{}: {detail}", self.absent) })
+    }
+}
 
-/// The first line of a qualification that needs the pinned Lean installation. Such a
-/// test is `#[ignore]`d with that requirement as its reason, and fails here when it is
-/// asked to run on a host without Lean.
+/// The pinned Lean 4.30.0 (the kernel of proof profile `saniwa/0.1`).
+pub const LEAN: Prerequisite = Prerequisite {
+    named: "the pinned Lean 4.30.0",
+    absent: "the pinned Lean 4.30.0 (`lean`) is not installed",
+    hide: "KAMOTSU_TEST_WITHOUT_LEAN",
+    refusal: || {
+        let elan = std::env::var_os("ELAN_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")));
+        let installed = elan.is_some_and(|e| e.join("toolchains/leanprover--lean4---v4.30.0/bin/lean").is_file());
+        (!installed).then(String::new)
+    },
+};
+
+/// The Xcode tools of the 0.1 native recipe (`cc`). A host has them when the recipe
+/// resolves there, which is what a build asks. The compiler being installed does not
+/// decide it: the recipe also refuses an Xcode whose layout or SDK it does not recognize,
+/// and a test that only looked for the compiler would then fail later, in an assertion
+/// that does not name the prerequisite.
+pub const NATIVE_TOOLS: Prerequisite = Prerequisite {
+    named: "the Xcode tools",
+    absent: "the native tools of recipe cc-macos-arm64/1 (`cc`: Xcode clang on arm64 macOS) are not available",
+    hide: "KAMOTSU_TEST_WITHOUT_NATIVE_TOOLS",
+    refusal: || {
+        let refused = kamotsu::native::recipe().err()?;
+        // The first diagnostic is the K0102 line, which `absent` restates. The ones after
+        // it say what the recipe did not find or did not recognize.
+        Some(refused.iter().skip(1).map(|d| d.message.as_str()).collect::<Vec<_>>().join("; "))
+    },
+};
+
+/// The first statement of a qualification. Once the test is asked to run, a host without
+/// one of its prerequisites fails here and is told everything that is missing.
+pub fn require(prerequisites: &[&Prerequisite]) {
+    let missing: Vec<String> = prerequisites.iter().filter_map(|p| p.missing()).collect();
+    assert!(missing.is_empty(), "this qualification was asked to run, but {}", missing.join(", and "));
+}
+
 pub fn require_lean() {
-    if let Some(reason) = missing_lean() {
-        panic!("this Lean qualification was asked to run, but {reason}");
-    }
+    require(&[&LEAN]);
 }
 
-/// As `assert_native_qualifications`, for the tests that need the pinned Lean.
-pub fn assert_lean_qualifications(names: &[&str]) {
-    assert_qualifications(names, WITHOUT_LEAN, "requires the pinned Lean 4.30.0", "this Lean qualification was asked to run, but the pinned Lean 4.30.0");
-}
-
-/// Why the end-to-end environment is unavailable, if it is: the pinned Lean 4.30.0 (kernel)
-/// or the Xcode tools of the 0.1 recipe (`cc`).
-pub fn missing_tools() -> Option<String> {
-    missing_lean().or_else(missing_native_tools)
-}
-
-pub fn missing_native_tools() -> Option<String> {
-    let cc = Path::new("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang");
-    // The variable lets a host that has the tools check what a host without them reports.
-    let hidden = std::env::var_os(WITHOUT_NATIVE_TOOLS).is_some();
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || !cc.is_file() || hidden {
-        return Some("the native tools of recipe cc-macos-arm64/1 (`cc`: Xcode clang on arm64 macOS) are not available".into());
-    }
-    None
-}
-
-/// Set in a child test process to make `missing_native_tools` report the tools as absent.
-pub const WITHOUT_NATIVE_TOOLS: &str = "KAMOTSU_TEST_WITHOUT_NATIVE_TOOLS";
-
-/// A native qualification is `#[ignore]`d with its requirement as the reason, so a default
-/// test run reports it as ignored and never as passed. It starts with this call: once it
-/// is asked to run (`-- --ignored` or `--include-ignored`), a host without the tools fails.
 pub fn require_native_tools() {
-    if let Some(reason) = missing_native_tools() {
-        panic!("this native qualification was asked to run, but {reason}");
-    }
+    require(&[&NATIVE_TOOLS]);
+}
+
+pub fn require_lean_and_native_tools() {
+    require(&[&LEAN, &NATIVE_TOOLS]);
+}
+
+pub fn assert_lean_qualifications(names: &[&str]) {
+    assert_qualifications(names, &[&LEAN]);
+}
+
+pub fn assert_native_qualifications(names: &[&str]) {
+    assert_qualifications(names, &[&NATIVE_TOOLS]);
+}
+
+pub fn assert_lean_and_native_qualifications(names: &[&str]) {
+    assert_qualifications(names, &[&LEAN, &NATIVE_TOOLS]);
 }
 
 /// Check, by running this test executable, that each named test of it is ignored by
-/// default and fails, naming the missing tools, when it is asked to run without them.
-pub fn assert_native_qualifications(names: &[&str]) {
-    assert_qualifications(
-        names,
-        WITHOUT_NATIVE_TOOLS,
-        "requires the Xcode tools",
-        "this native qualification was asked to run, but the native tools of recipe cc-macos-arm64/1",
-    );
-}
-
-/// `hide` makes the prerequisite look absent to the child process. `ignored` starts the
-/// reason of the `#[ignore]` attribute and `failure` the panic of a run without it.
-fn assert_qualifications(names: &[&str], hide: &str, ignored: &str, failure: &str) {
+/// default with a reason that names every one of `prerequisites`, and that it fails,
+/// saying what is missing, when it is asked to run without any one of them.
+pub fn assert_qualifications(names: &[&str], prerequisites: &[&Prerequisite]) {
     let harness = std::env::current_exe().unwrap();
-    let run = |args: &[&str]| {
+    let run = |args: &[&str], hide: &str| {
         let out = Command::new(&harness).args(args).env(hide, "1").output().unwrap();
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let (listed, tests) = run(&["--list", "--ignored"]);
-    assert!(listed, "{tests}");
-    for name in names {
-        assert!(tests.lines().any(|line| line == format!("{name}: test")), "`{name}` is not ignored by default:\n{tests}");
-        // A default run reports the test as ignored and runs none of it.
-        let (passed, output) = run(&["--exact", name]);
-        assert!(passed && output.contains(&format!("test {name} ... ignored, {ignored}")), "{output}");
-        assert!(output.contains("0 passed; 0 failed; 1 ignored"), "{output}");
-        // Asked to run where the prerequisite is absent, it fails and says what is missing.
-        let (passed, output) = run(&["--ignored", "--exact", name]);
-        assert!(!passed, "`{name}` passed without its prerequisite:\n{output}");
-        assert!(output.contains(failure), "{output}");
-        assert!(output.contains("0 passed; 1 failed"), "{output}");
-    }
-}
-
-/// Skip the calling test (with a clear message) when the tools are missing.
-#[macro_export]
-macro_rules! require_tools {
-    () => {
-        if let Some(why) = common::missing_tools() {
-            eprintln!("SKIP {}: {why}", module_path!());
-            return;
+    assert!(!names.is_empty() && !prerequisites.is_empty());
+    for hidden in prerequisites {
+        let (listed, tests) = run(&["--list", "--ignored"], hidden.hide);
+        assert!(listed, "{tests}");
+        for name in names {
+            assert!(tests.lines().any(|line| line == format!("{name}: test")), "`{name}` is not ignored by default:\n{tests}");
+            // A default run reports the test as ignored, says why, and runs none of it.
+            let (passed, output) = run(&["--exact", name], hidden.hide);
+            let report = format!("test {name} ... ignored, requires ");
+            let reason = output.lines().find_map(|line| line.strip_prefix(report.as_str())).unwrap_or_else(|| panic!("`{name}` does not say what it requires:\n{output}"));
+            for required in prerequisites {
+                assert!(reason.contains(required.named), "the reason `{name}` is ignored for does not name {}: requires {reason}", required.named);
+            }
+            assert!(passed && output.contains("0 passed; 0 failed; 1 ignored"), "{output}");
+            // Asked to run where one prerequisite is absent, it fails and says which.
+            let (passed, output) = run(&["--ignored", "--exact", name], hidden.hide);
+            assert!(!passed, "`{name}` passed without {}:\n{output}", hidden.named);
+            assert!(output.contains("this qualification was asked to run, but") && output.contains(hidden.absent), "{output}");
+            assert!(output.contains("0 passed; 1 failed"), "{output}");
         }
-    };
+    }
 }
 
 /// A fresh, empty directory under the cargo test scratch area, removed on drop.
