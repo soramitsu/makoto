@@ -16,6 +16,39 @@ fn nominal(p: &Program, name: &str) -> Ty {
 }
 
 #[test]
+fn only_ensures_equivalence_reports_narrowing() {
+    assert!(Rule::EnsuresEquivalence.is_narrowing());
+    assert!(!Rule::EnsuresEquivalence.is_public_preservation());
+    for rule in [Rule::Precondition, Rule::Outcome, Rule::SpecDomain, Rule::SpecEquality,
+                 Rule::SpecResult, Rule::TypeCorrespondence, Rule::SealedExample,
+                 Rule::Definedness, Rule::Refutation] {
+        assert!(!rule.is_narrowing(), "{rule:?}");
+    }
+}
+
+#[test]
+fn refined_sequence_referents_keep_the_length_frame() {
+    // The surface language restricts refinement bases to scalars. Give the goal builder
+    // a refinement over each sequence shape directly to exercise its frame rule.
+    for base in [Ty::Slice(Box::new(Ty::Bool)), Ty::Array(Box::new(Ty::Bool), 2)] {
+        let mut p = fixture("type R = bool where true; pub fn touch(xs: &mut R) {} fn main() {}", "");
+        let TypeDef::Refine(r) = &mut p.types[0] else { unreachable!() };
+        r.base = base;
+        let f = p.fns.iter().find(|f| f.name.name == "touch").unwrap();
+        let names = BTreeMap::from([("main".into(), ("fixture".into(), "main".into()))]);
+        let rows = generate(&p, Pair::Function(f, f), &names).unwrap();
+        let row = rows.iter().find(|r| r.rule == Rule::Outcome && r.description == "OLD referent 1 keeps its length")
+            .expect("missing length-preservation goal");
+        let initial = row.goal.binders[0].bv.var();
+        let final_value = row.goal.binders[2].bv.var();
+        let frame = eq(seq_len(final_value), seq_len(initial));
+        assert_eq!(row.goal.claim, frame);
+        assert!(row.goal.hyps.iter().any(|h| h.term == frame && h.origin == "NEW referent 1 keeps its length"));
+        assert!(row.binders[2].guards.contains(&frame));
+    }
+}
+
+#[test]
 fn refined_enum_uses_variant_names_in_both_worlds() {
     let src = "pub enum Flag { On, Off } pub type Bit = Flag where self == Flag::On; fn main() {}";
     let old = fixture(src, "");

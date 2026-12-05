@@ -16,6 +16,8 @@ use makoto_base::Span;
 use makoto_core::*;
 use std::collections::BTreeMap;
 
+/// The role of a compatibility obligation. Ensures-equivalence rows indicate
+/// whether the guarantee narrowed. They never decide the compatibility verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
     Precondition,
@@ -24,8 +26,6 @@ pub enum Rule {
     SpecDomain,
     SpecEquality,
     SpecResult,
-    /// Auxiliary transport for reassignment to a local with an inferred private result type.
-    ResultAssignment,
     TypeCorrespondence,
     SealedExample,
     Definedness,
@@ -33,6 +33,11 @@ pub enum Rule {
 }
 
 impl Rule {
+    /// Whether this row is used only to detect a narrowed guarantee.
+    pub fn is_narrowing(self) -> bool {
+        self == Self::EnsuresEquivalence
+    }
+
     /// A counterexample to one of these rules is a public preservation failure.
     pub fn is_public_preservation(self) -> bool {
         matches!(self, Self::Precondition | Self::Outcome | Self::SpecDomain | Self::SpecEquality
@@ -62,7 +67,6 @@ pub(super) enum Pair<'a> {
     Lemma(&'a Lemma, &'a Lemma),
     Spec(&'a SpecFn, &'a SpecFn),
     Type(Ty, Ty),
-    InferredResult(Ty, Ty),
     Example(&'a Example, &'a Func, &'a Func),
 }
 
@@ -294,7 +298,7 @@ impl Builder<'_> {
             let y = env.cur[l].as_ref().ok_or_else(|| shape(Span::DUMMY, "missing final referent"))?;
             let x = env.old[l].as_ref().ok_or_else(|| shape(Span::DUMMY, "missing initial referent"))?;
             self.membership(state, c.ty(i), y, &format!("{which} final referent {} is well-formed", i+1), use_, class)?;
-            if matches!(c.ty(i), Ty::Array(..) | Ty::Slice(_)) {
+            if matches!(c.ty(i).base(self.transport.p), Ty::Array(..) | Ty::Slice(_)) {
                 use_.establish(state, &mut self.out, &format!("{which} referent {} keeps its length", i+1),
                                eq(seq_len(y.clone()), seq_len(x.clone())));
             }
@@ -311,7 +315,7 @@ impl Builder<'_> {
         from.result = Some(y);
         for (i, prm) in source.params.iter().enumerate().filter(|(_, p)| p.mode == ParamMode::RefMut) {
             let y = st.bind(self.transport.p, source.ty(i), side, Role::Final(i))?;
-            if matches!(source.ty(i), Ty::Array(..) | Ty::Slice(_)) {
+            if matches!(source.ty(i).base(self.transport.p), Ty::Array(..) | Ty::Slice(_)) {
                 let x = from.old[prm.local.index()].as_ref().expect("bound entry");
                 st.sources.last_mut().expect("bound final").guards.push(eq(seq_len(y.clone()), seq_len(x.clone())));
             }
@@ -421,7 +425,7 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn correspond(&mut self, old: Ty, new: Ty, rule: Rule) -> R<()> {
+    fn correspond(&mut self, old: Ty, new: Ty) -> R<()> {
         self.transport.check(&old, &new)?;
         let p = self.transport.p;
         let mut frame = Frame::default();
@@ -435,12 +439,8 @@ impl Builder<'_> {
         self.type_definedness(&mut frame, &new, &y, Class::Refinement, Rule::Definedness)?;
         let a = wf(p, &old, &x, 0, Span::DUMMY)?;
         let b = wf(p, &new, &y, 0, Span::DUMMY)?;
-        let (op, description) = if rule == Rule::ResultAssignment {
-            (Op::Imp, "assignment to an inferred OLD result remains well-formed")
-        } else {
-            (Op::Iff, "OLD and NEW membership agree")
-        };
-        frame.emit(&mut self.out, rule, Class::Refinement, description, infix(op, a, b));
+        frame.emit(&mut self.out, Rule::TypeCorrespondence, Class::Refinement,
+                   "OLD and NEW membership agree", infix(Op::Iff, a, b));
         Ok(())
     }
 }
@@ -452,8 +452,7 @@ pub(super) fn generate(p: &Program, pair: Pair<'_>, names: &BTreeMap<String, (St
         Pair::Function(x,y) => b.callable(Contract::function(x), Contract::function(y), true),
         Pair::Lemma(x,y) => b.callable(Contract::lemma(x), Contract::lemma(y), false),
         Pair::Spec(x,y) => b.spec(x,y),
-        Pair::Type(x,y) => b.correspond(x,y,Rule::TypeCorrespondence),
-        Pair::InferredResult(x,y) => b.correspond(x,y,Rule::ResultAssignment),
+        Pair::Type(x,y) => b.correspond(x,y),
         Pair::Example(e,x,y) => b.example(e, Contract::function(x), Contract::function(y)),
     }.map_err(|d| d.message)?;
     Ok(b.out)

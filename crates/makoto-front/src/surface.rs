@@ -19,6 +19,8 @@ pub struct Surface {
     type_names: Vec<QName>,
     /// Nominal types that can be named through a public declaration or a public alias.
     nameable: BTreeSet<TypeId>,
+    /// The natural type clients get at a constant use, after `Env::erase_leaves`.
+    constant_use_types: BTreeMap<QName, Ty>,
     slot_sources: BTreeMap<(QName, String), BTreeSet<QName>>,
 }
 
@@ -107,8 +109,6 @@ pub enum Subject {
     SpecFunction(SpecFnId),
     Lemma(LemmaId),
     Type(Ty),
-    /// Auxiliary OLD-to-NEW membership for assignment to an inferred result local.
-    InferredResult(Ty),
     Example(usize),
 }
 
@@ -182,7 +182,7 @@ impl Data {
 }
 
 impl Surface {
-    pub(crate) fn collect(env: &Env, p: &Program, refs: &References) -> Self {
+    pub(crate) fn collect(env: &mut Env, p: &Program, refs: &References) -> Self {
         let mut declarations = BTreeMap::new();
         let mut slot_sources = BTreeMap::new();
         // References are sorted by span. Limit the erased dependencies of a type slot to
@@ -272,10 +272,14 @@ impl Surface {
         for (i, rec) in env.fns.iter().enumerate() {
             let id = Env::fn_id(i);
             let f = p.func(id);
-            for (j, param) in rec.head().1.params.iter().enumerate() {
+            let head = rec.head().1;
+            for (j, param) in head.params.iter().enumerate() {
                 if f.params[j].mode == ParamMode::RefMut {
                     record_slot(&f.name, format!("parameter/{j}"), &param.ty);
                 }
+            }
+            if let Some(result) = &head.ret {
+                record_slot(&f.name, "result".into(), result);
             }
             let c = Callable {
                 subject: Subject::Function(id),
@@ -357,6 +361,7 @@ impl Surface {
         Self {
             modules: env.module_ids.keys().cloned().collect(),
             nameable,
+            constant_use_types: p.consts.iter().map(|c| (c.name.clone(), env.erase_leaves(&c.ty))).collect(),
             slot_sources,
             declarations,
             type_names: p.types.iter().map(|t| t.name().clone()).collect(),
@@ -633,12 +638,12 @@ fn mode(m: ParamMode) -> &'static str {
     }
 }
 
-/// A direct parameter or result gets its directional rule. A publicly yielded aggregate's
-/// elements, a public field, constant or mutable slot can participate in both directions.
+/// An executable result can be assigned to a mutable local and retains its full type
+/// across a loop cut. A specification result can only be bound immutably.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Exposure {
     Input,
-    Result,
+    SpecResult,
     Invariant,
 }
 
@@ -648,6 +653,13 @@ impl Exposure {
             Self::Invariant
         } else {
             Self::Input
+        }
+    }
+    fn result(subject: &Subject) -> Self {
+        if matches!(subject, Subject::Function(_)) {
+            Self::Invariant
+        } else {
+            Self::SpecResult
         }
     }
     fn element(self) -> Self {
@@ -673,8 +685,7 @@ impl World<'_> {
         self.source_type(t, false)
     }
 
-    // Named refinements must correspond by declaration even when their carriers coincide.
-    // The built-in nat refinement has int as its base and has no nominal declaration.
+    // Preserve struct and enum identity even when comparing the bases of source types.
     fn source_type(&self, t: &Ty, base: bool) -> String {
         match t {
             Ty::Unit => "()".into(),
@@ -682,6 +693,12 @@ impl World<'_> {
             Ty::Int(i) => i.to_string(),
             Ty::MathInt => "int".into(),
             Ty::MathNat => if base { "int" } else { "nat" }.into(),
+            Ty::Refined(i) if base => {
+                let Data::Refinement { base: declared, .. } = &self.surface.declarations[self.surface.type_name(*i)].data else {
+                    unreachable!("validated refinement type")
+                };
+                self.source_type(declared, true)
+            }
             Ty::Struct(i) | Ty::Enum(i) | Ty::Refined(i) => {
                 let q = self.surface.type_name(*i);
                 let kind = self.surface.declarations[q].data.kind();
@@ -733,6 +750,37 @@ impl World<'_> {
         node("closure", defs).digest("typed-closure-v1")
     }
 
+    fn slot_dependencies(&self, origin: &(QName, String), leaf: &Ty) -> Tree {
+        let constant = matches!(self.surface.declarations[&origin.0].data, Data::Constant { .. });
+        let mut pending: Vec<_> = self.surface.slot_sources.get(origin).into_iter().flatten().collect();
+        let mut definitions = BTreeMap::new();
+        while let Some(q) = pending.pop() {
+            if definitions.contains_key(q) {
+                continue;
+            }
+            let declaration = &self.surface.declarations[q];
+            let digest = match &declaration.data {
+                // The constant's natural type erases the predicate even through a
+                // transparent alias. Preserve the alias, its edges and its array bounds.
+                Data::Refinement { .. } if constant => continue,
+                Data::Alias { .. } if constant => {
+                    pending.extend(&declaration.dependencies);
+                    node("alias", vec![
+                        atom(&self.owners[&q.module]), atom(declaration.normalized),
+                        node("dependencies", declaration.dependencies.iter().map(atom).collect()),
+                    ]).digest("typed-slot-alias-v1")
+                }
+                _ => self.closure(q),
+            };
+            definitions.insert(q, digest);
+        }
+        if let Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) = leaf {
+            let q = self.surface.type_name(*id);
+            definitions.entry(q).or_insert_with(|| self.closure(q));
+        }
+        node("dependencies", definitions.into_iter().map(|(q, digest)| node("definition", vec![atom(q), atom(digest)])).collect())
+    }
+
     /// All anonymous aggregate types whose membership is exposed on a read/write route.
     /// A named parent has its own obligation. Its visible field types may have obligations
     /// in their own right (for instance, a public array field of a privately named record).
@@ -742,13 +790,13 @@ impl World<'_> {
         let roots: Vec<(String, Ty, Exposure)> = match data {
             Data::Struct { id, .. } => vec![(String::new(), Ty::Struct(*id), Exposure::Invariant)],
             Data::Alias { target } => vec![("target".into(), target.clone(), Exposure::Invariant)],
-            Data::Constant { ty, .. } => vec![("constant".into(), ty.clone(), Exposure::Invariant)],
+            Data::Constant { .. } => vec![("constant".into(), self.surface.constant_use_types[name].clone(), Exposure::Invariant)],
             Data::Callable(c) => c
                 .params
                 .iter()
                 .enumerate()
                 .map(|(i, (mode, t))| (format!("parameter/{i}"), t.clone(), Exposure::parameter(*mode)))
-                .chain(std::iter::once(("result".into(), c.result.clone(), Exposure::Result)))
+                .chain(std::iter::once(("result".into(), c.result.clone(), Exposure::result(&c.subject))))
                 .collect(),
             _ => vec![],
         };
@@ -760,24 +808,11 @@ impl World<'_> {
                 Ty::Array(elem, _) | Ty::Slice(elem) | Ty::Option(elem) | Ty::Seq(elem) => {
                     // The public alias is already compared as a declaration at its full type.
                     if exposure == Exposure::Invariant && !(matches!(data, Data::Alias { .. }) && path == "target") {
-                        let mut deps = self.surface.slot_sources.get(&origin).cloned().unwrap_or_default();
                         let mut leaf = &t;
                         while let Ty::Array(e, _) | Ty::Slice(e) | Ty::Option(e) | Ty::Seq(e) = leaf {
                             leaf = e;
                         }
-                        if let Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) = leaf {
-                            deps.insert(self.surface.type_name(*id).clone());
-                        }
-                        let tree = node(
-                            "type",
-                            vec![
-                                atom(self.ty(&t)),
-                                node(
-                                    "dependencies",
-                                    deps.iter().map(|q| node("definition", vec![atom(q), atom(self.closure(q))])).collect(),
-                                ),
-                            ],
-                        );
+                        let tree = node("type", vec![atom(self.ty(&t)), self.slot_dependencies(&origin, leaf)]);
                         out.insert(path.clone(), (t.clone(), tree.digest("typed-slot-v1")));
                     }
                     pending.push((format!("{path}/element"), origin, (**elem).clone(), exposure.element()));
@@ -797,50 +832,63 @@ impl World<'_> {
         out
     }
 
-    /// Nominal declarations have two independent roles. Values inferred from a public
-    /// result or parameter expose field access and Copy. Types reachable at invariant
-    /// positions additionally need a two-way membership obligation.
-    fn reachable_types(&self) -> (BTreeSet<QName>, BTreeSet<QName>) {
+    /// Compare private types only when the same public route exposes them on both sides.
+    /// A NEW export could otherwise reuse a private name that the corresponding result stopped exposing.
+    /// All such routes expose field access and Copy; invariant positions also expose membership.
+    fn reachable_types(&self, new: &World) -> (BTreeSet<QName>, BTreeSet<QName>) {
+        fn public_fields<'a>(
+            old: &'a BTreeMap<String, Field>, new: &'a BTreeMap<String, Field>,
+        ) -> impl Iterator<Item = (&'a Ty, &'a Ty, Exposure)> {
+            old.iter().filter_map(|(name, f)| {
+                let g = new.get(name)?;
+                (f.public && g.public).then_some((&f.ty, &g.ty, Exposure::Invariant))
+            })
+        }
         let mut structural = BTreeSet::new();
         let mut invariant = BTreeSet::new();
         let mut pending = Vec::new();
         for (q, d) in &self.surface.declarations {
-            if !(d.public || d.binary_entry) {
+            let Some(n) = new.surface.declarations.get(q) else { continue };
+            if !(d.public && n.public || d.binary_entry && n.binary_entry)
+                || self.owners[&q.module] != new.owners[&q.module] || d.data.kind() != n.data.kind()
+            {
                 continue;
             }
-            match &d.data {
-                Data::Alias { target } => {
-                    invariant.insert(q.clone());
-                    pending.push((target, Exposure::Invariant));
+            match (&d.data, &n.data) {
+                (Data::Alias { target: t }, Data::Alias { target: u }) => pending.push((t, u, Exposure::Invariant)),
+                (Data::Struct { fields, .. }, Data::Struct { fields: gs, .. }) => pending.extend(public_fields(fields, gs)),
+                (Data::Constant { .. }, Data::Constant { .. }) => {
+                    pending.push((&self.surface.constant_use_types[q], &new.surface.constant_use_types[q], Exposure::Invariant));
                 }
-                Data::Struct { fields, .. } => {
-                    invariant.insert(q.clone());
-                    pending.extend(fields.values().filter(|f| f.public).map(|f| (&f.ty, Exposure::Invariant)));
+                (Data::Callable(c), Data::Callable(next)) => {
+                    pending.extend(c.params.iter().zip(&next.params).filter_map(|((m, t), (p, u))| {
+                        (m == p).then_some((t, u, Exposure::parameter(*m)))
+                    }));
+                    pending.push((&c.result, &next.result, Exposure::result(&c.subject)));
                 }
-                Data::Enum { .. } | Data::Refinement { .. } => {
-                    invariant.insert(q.clone());
-                }
-                Data::Constant { ty, .. } => pending.push((ty, Exposure::Invariant)),
-                Data::Callable(c) => {
-                    pending.extend(c.params.iter().map(|(mode, t)| (t, Exposure::parameter(*mode))));
-                    pending.push((&c.result, Exposure::Result));
-                }
-                Data::Example { .. } => {}
+                _ => {}
             }
         }
-        while let Some((t, exposure)) = pending.pop() {
-            match t {
-                Ty::Array(t, _) | Ty::Seq(t) | Ty::Option(t) | Ty::Slice(t) => {
-                    pending.push((t, exposure.element()));
+        while let Some((t, u, exposure)) = pending.pop() {
+            match (t, u) {
+                (Ty::Array(_, n), Ty::Array(_, m)) if n != m => {}
+                (Ty::Array(t, _), Ty::Array(u, _)) | (Ty::Seq(t), Ty::Seq(u)) | (Ty::Option(t), Ty::Option(u))
+                | (Ty::Slice(t), Ty::Slice(u)) => {
+                    pending.push((t, u, exposure.element()));
                 }
-                Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => {
+                (Ty::Struct(id), Ty::Struct(j)) | (Ty::Enum(id), Ty::Enum(j)) | (Ty::Refined(id), Ty::Refined(j)) => {
                     let q = self.surface.type_name(*id);
+                    if q != new.surface.type_name(*j) || self.owners[&q.module] != new.owners[&q.module] {
+                        continue;
+                    }
                     if exposure == Exposure::Invariant {
                         invariant.insert(q.clone());
                     }
                     if structural.insert(q.clone()) {
-                        if let Data::Struct { fields, .. } = &self.surface.declarations[q].data {
-                            pending.extend(fields.values().filter(|f| f.public).map(|f| (&f.ty, Exposure::Invariant)));
+                        if let (Data::Struct { fields, .. }, Data::Struct { fields: gs, .. }) =
+                            (&self.surface.declarations[q].data, &new.surface.declarations[q].data)
+                        {
+                            pending.extend(public_fields(fields, gs));
                         }
                     }
                 }
@@ -882,9 +930,10 @@ pub fn compare(
     let b = World { surface: new, owners: new_owners };
     let mut out = Comparison::default();
     for m in &old.modules {
-        if !new.modules.contains(m) || old_owners[m] != new_owners[m] {
+        let new_owner = new.modules.get(m).map(|m| new_owners[m].as_str());
+        if new_owner != Some(old_owners[m].as_str()) {
             let k = (old_owners[m].clone(), m.clone(), String::new(), "module".into());
-            out.delta(&k, "module", &old_owners[m], new_owners.get(m).map(String::as_str).unwrap_or("absent"), None);
+            out.delta(&k, "module", &old_owners[m], new_owner.unwrap_or("absent"), None);
         }
     }
     for m in &new.modules {
@@ -907,7 +956,7 @@ pub fn compare(
         .filter(|(_, d)| matches!(d.data, Data::Example { target_public: true, .. } | Data::Example { target_entry: true, .. }))
         .map(|(q, _)| b.closure(q))
         .collect();
-    let (structural, types) = a.reachable_types();
+    let (structural, types) = a.reachable_types(&b);
     for (q, d) in &old.declarations {
         let key = a.key(q, d.data.kind());
         let same_owner = new_owners.get(&q.module) == Some(&key.0);
@@ -964,28 +1013,8 @@ pub fn compare(
         if d.public && d.spec_defined && !n.spec_defined {
             out.delta(&key, "spec-file-access", true, false, None);
         }
-        let compare_entry = compare_data(&a, d, &b, n, &key, &mut out);
+        let compare_entry = compare_data(&a, d, &b, n, q, &key, &mut out);
         if exposed && (n.public || n.binary_entry) {
-            if let (Data::Callable(x), Data::Callable(y)) = (&d.data, &n.data) {
-                if let (Ty::Refined(id), Ty::Refined(next)) = (&x.result, &y.result) {
-                    let name = a.surface.type_name(*id);
-                    // The result's contract bounds what a call returns, but a caller can
-                    // subsequently assign a fresh value to a local of that inferred type.
-                    if !types.contains(name) && a.ty(&x.result) == b.ty(&y.result) {
-                        let old_digest = a.closure(name);
-                        let new_digest = b.closure(b.surface.type_name(*next));
-                        out.entries.push(SemanticEntry {
-                            key: key.clone(),
-                            slot: Some("inferred-result".into()),
-                            old: Subject::InferredResult(x.result.clone()),
-                            new: Some(Subject::InferredResult(y.result.clone())),
-                            old_digest,
-                            new_digest: Some(new_digest),
-                            skipped: old_digest == new_digest,
-                        });
-                    }
-                }
-            }
             let new_slots = b.aggregate_slots(q, &n.data);
             for (slot, (t, old_digest)) in a.aggregate_slots(q, &d.data) {
                 if let Some((u, new_digest)) = new_slots.get(&slot) {
@@ -1036,23 +1065,23 @@ fn same_signature(a: &World, d: &Declaration, b: &World, n: &Declaration) -> boo
         && a.ty(&x.result) == b.ty(&y.result)
 }
 
-fn signature_slot(a: &World, t: &Ty, b: &World, u: &Ty, shared: bool, key: &Key, rule: &str, out: &mut Comparison) {
+fn compare_source_type(a: &World, t: &Ty, b: &World, u: &Ty, shared: bool, key: &Key, rule: &str, out: &mut Comparison) -> bool {
     let (old, new) = (a.ty(t), b.ty(u));
     if old == new {
-        return;
+        return true;
     }
-    let reason = if shared && matches!((t,u),(Ty::Array(t,_),Ty::Slice(u)) if a.ty(t)==b.ty(u)) {
+    let reason = if shared && matches!((t, u), (Ty::Array(t, _), Ty::Slice(u)) if a.source_type(t, true) == b.source_type(u, true)) {
         Some("shared fixed-array to slice correspondence is unestablished")
-    } else if a.source_type(t, true) != b.source_type(u, true) {
-        // Different base types or named nominal/refinement declarations.
-        None
+    } else if a.source_type(t, true) == b.source_type(u, true) {
+        Some("the types differ only in refinements of one base")
     } else {
-        Some("the distinct source types have the same base and nominal declarations")
+        None
     };
     out.delta(key, rule, old, new, reason);
+    false
 }
 
-fn compare_data(a: &World, d: &Declaration, b: &World, n: &Declaration, k: &Key, out: &mut Comparison) -> bool {
+fn compare_data(a: &World, d: &Declaration, b: &World, n: &Declaration, name: &QName, k: &Key, out: &mut Comparison) -> bool {
     match (&d.data, &n.data) {
         (
             Data::Struct { fields: fs, copy, constructible, .. },
@@ -1074,10 +1103,7 @@ fn compare_data(a: &World, d: &Declaration, b: &World, n: &Declaration, k: &Key,
                         out.delta(k, &format!("field-access/{name}"), "public", "hidden or removed", None);
                     }
                     if let Some(g) = next {
-                        let (old, new) = (a.ty(&f.ty), b.ty(&g.ty));
-                        if old != new {
-                            out.delta(k, &format!("field-type/{name}"), old, new, None);
-                        }
+                        compare_source_type(a, &f.ty, b, &g.ty, false, k, &format!("field-type/{name}"), out);
                     }
                 }
                 supported &= next.is_some_and(|g| a.ty(&f.ty) == b.ty(&g.ty));
@@ -1109,15 +1135,11 @@ fn compare_data(a: &World, d: &Declaration, b: &World, n: &Declaration, k: &Key,
             variants == gs
         }
         (Data::Refinement { base, .. }, Data::Refinement { base: u, .. }) | (Data::Alias { target: base }, Data::Alias { target: u }) => {
-            let (t, u) = (a.ty(base), b.ty(u));
-            if t != u {
-                out.delta(k, if d.data.kind() == "alias" { "alias-target" } else { "refinement-base" }, t, u, None);
-                false
-            } else {
-                true
-            }
+            let rule = if matches!(d.data, Data::Alias { .. }) { "alias-target" } else { "refinement-base" };
+            compare_source_type(a, base, b, u, false, k, rule, out)
         }
-        (Data::Constant { ty, value }, Data::Constant { ty: u, value: w }) => {
+        (Data::Constant { value, .. }, Data::Constant { value: w, .. }) => {
+            let (ty, u) = (&a.surface.constant_use_types[name], &b.surface.constant_use_types[name]);
             let hidden = a.hidden_type(ty) || b.hidden_type(u);
             let (t, u) = (a.ty(ty), b.ty(u));
             if t != u {
@@ -1138,7 +1160,7 @@ fn compare_data(a: &World, d: &Declaration, b: &World, n: &Declaration, k: &Key,
             if x.params.len() != y.params.len() {
                 out.delta(k, "arity", x.params.len(), y.params.len(), None);
             } else {
-                let slots = |w: &World, c: &Callable| c.params.iter().map(|(m, t)| (mode(*m), w.ty(t))).collect::<Vec<_>>();
+                let slots = |w: &World, c: &Callable| c.params.iter().map(|(m, t)| (mode(*m), w.source_type(t, true))).collect::<Vec<_>>();
                 let (old, new) = (slots(a, x), slots(b, y));
                 if old != new {
                     let (mut a, mut b) = (old.clone(), new.clone());
@@ -1153,9 +1175,10 @@ fn compare_data(a: &World, d: &Declaration, b: &World, n: &Declaration, k: &Key,
                 if m != p {
                     out.delta(k, &format!("parameter-mode/{i}"), mode(*m), mode(*p), None);
                 }
-                signature_slot(a, t, b, u, *m == ParamMode::Ref && *p == ParamMode::Ref, k, &format!("parameter-type/{i}"), out);
+                let shared = *m == ParamMode::Ref && *p == ParamMode::Ref;
+                compare_source_type(a, t, b, u, shared, k, &format!("parameter-type/{i}"), out);
             }
-            signature_slot(a, &x.result, b, &y.result, false, k, "result-type", out);
+            compare_source_type(a, &x.result, b, &y.result, false, k, "result-type", out);
             if y.effects.iter().any(|e| !x.effects.contains(e)) {
                 out.delta(k, "effects", format!("{:?}", x.effects), format!("{:?}", y.effects), None);
             }

@@ -1,7 +1,7 @@
 mod common;
 
 use common::{ok, ok_files};
-use makoto_core::{ParamMode, QName, Ty};
+use makoto_core::{IntTy, LocalOrigin, ParamMode, QName, Ty};
 use makoto_front::{
     surface::{compare, Comparison, Data, Subject},
     FrontOutput,
@@ -67,7 +67,6 @@ fn positional_signatures_effects_and_the_shared_array_exception() {
         ("pub fn f(x: u8,y: bool) {}", "pub fn f(y: bool,x: u8) {}", "parameter-type/0"),
         ("pub fn f() -> u8 { 0 }", "pub fn f() -> u16 { 0 }", "result-type"),
         ("pub fn f() {}", "pub fn f() uses io {}", "effects"),
-        ("type R = u8 where true; pub fn f(x: R) {}", "type S = u8 where true; pub fn f(x: S) {}", "parameter-type/0"),
     ] {
         expect_rule(old, new, rule);
     }
@@ -79,6 +78,59 @@ fn positional_signatures_effects_and_the_shared_array_exception() {
     assert_eq!(c.unknown[0].finding.rule, "parameter-type/0");
     let u16s = with_main("pub fn f(x: &[u16]) {}");
     assert_eq!(pair(&old, &u16s).breaks[0].rule, "parameter-type/0");
+}
+
+#[test]
+fn refinement_only_changes_are_unknown_in_every_source_type_position() {
+    let types = "type R = u8 where self < 4; type S = u8 where self < 8; type T = R where self > 0;";
+    for (old, new, rule) in [
+        ("pub fn f(x: T) {}", "pub fn f(x: S) {}", "parameter-type/0"),
+        ("pub fn f(x: &mut R) {}", "pub fn f(x: &mut S) {}", "parameter-type/0"),
+        ("pub fn f(x: &mut [T; 2]) {}", "pub fn f(x: &mut [S; 2]) {}", "parameter-type/0"),
+        ("pub fn f() -> T { 1 }", "pub fn f() -> u8 { 1 }", "result-type"),
+        ("pub struct F { pub f: [T; 2] }", "pub struct F { pub f: [S; 2] }", "field-type/f"),
+        ("pub type A = T;", "pub type A = S;", "alias-target"),
+        ("pub type B = T where true;", "pub type B = S where true;", "refinement-base"),
+    ] {
+        let old = with_main(&format!("{types} {old}"));
+        let new = with_main(&format!("{types} {new}"));
+        for c in [pair(&old, &new), pair(&new, &old)] {
+            assert!(c.breaks.is_empty(), "{rule}: {c:#?}");
+            assert!(c.unknown.iter().any(|u| u.finding.rule == rule && u.reason.contains("refinement")), "{rule}: {c:#?}");
+        }
+    }
+    let old = with_main(&format!("{types} pub fn f(x: R, y: S) {{}}"));
+    let new = with_main(&format!("{types} pub fn f(x: S, y: R) {{}}"));
+    for c in [pair(&old, &new), pair(&new, &old)] {
+        assert!(c.breaks.is_empty(), "{c:#?}");
+        assert_eq!(c.unknown.len(), 2);
+    }
+}
+
+#[test]
+fn distinct_erased_carriers_and_nominal_structs_remain_breaks() {
+    let types = "pub struct P { pub v: u8 } pub struct Q { pub v: u8 }
+        type R = u8 where true; type S = u16 where true;";
+    for (left, right) in [("P", "Q"), ("R", "S")] {
+        let build = |ty| with_main(&format!("{types} pub fn f(x: {ty}) {{}}"));
+        for c in [pair(&build(left), &build(right)), pair(&build(right), &build(left))] {
+            assert!(c.breaks.iter().any(|f| f.rule == "parameter-type/0"), "{c:#?}");
+        }
+    }
+}
+
+#[test]
+fn a_changed_result_annotation_does_not_compare_an_unrelated_private_declaration() {
+    let old = with_main("type R = u8 where self < 5; pub fn get() -> R { 1 }");
+    for ty in ["u8", "u16"] {
+        // The new export has no OLD clients. Its R no longer describes a result of get.
+        let new = with_main(&format!("type R = {ty} where self < 10; type S = u8 where self < 5;
+            pub fn get() -> S {{ 1 }} pub fn new_route() -> R {{ 2 }}"));
+        let c = pair(&old, &new);
+        assert!(c.breaks.is_empty(), "{c:#?}");
+        assert!(c.unknown.iter().any(|e| e.finding.rule == "result-type"));
+        assert!(!c.entries.iter().any(|e| e.key.2 == "R"));
+    }
 }
 
 #[test]
@@ -94,6 +146,54 @@ fn complete_constant_values_distinguish_public_and_hidden_projections() {
     let unchanged = pair(&old, &with_main(&src.replace("h: 2", "h: 1 + 1")));
     check_clean(&unchanged);
     expect_rule("pub const C: u16 = 2;", "pub const C: u8 = 2;", "constant-type");
+}
+
+#[test]
+fn constant_uses_erase_refinements_of_scalars_arrays_and_options() {
+    let src = "pub type R = u8 where self < 5; pub type Small = R where self > 0;
+        pub const C: R = 3; pub const A: [Small; 2] = [1, 2]; pub const O: Option<Small> = Some(3);";
+    let client = "mod m; fn main() {
+        let mut x = m::C; x = 200; let y: u8 = m::C; let z: m::R = m::C;
+        let mut a = m::A; a = [200, 201]; let b: [m::R; 2] = m::A;
+        let mut o = m::O; o = Some(200); let p: Option<m::R> = m::O;
+    }";
+    let build = |defs: &str| ok_files(&[("src/m.mkt", defs), ("src/main.mkt", client)]);
+    let old = build(src);
+    let new = build(&src.replace("C: R", "C: u8").replace("[Small;", "[u8;").replace("Option<Small>", "Option<u8>"));
+    for side in [&old, &new] {
+        let main = side.program.func(side.program.entry.unwrap());
+        let byte = Ty::Int(IntTy::U8);
+        for (binding, expected) in [("x", byte.clone()), ("a", Ty::Array(Box::new(byte.clone()), 2)), ("o", Ty::Option(Box::new(byte)))] {
+            let local = main.locals.iter().find(|l| matches!(&l.origin, LocalOrigin::Source { name, .. } if name == binding)).unwrap();
+            assert_eq!(local.ty, expected);
+        }
+    }
+    for c in [pair(&old, &new), pair(&new, &old)] {
+        check_clean(&c);
+    }
+}
+
+#[test]
+fn only_observable_constant_types_expose_invariant_membership() {
+    let src = "type R = u8 where self < 5; type Array = [R; N]; const N: usize = 2; const M: usize = 2;
+        pub const C: R = 1; pub const A: Array = [1, 2]; pub const O: Option<R> = Some(1);
+        struct Hidden { x: R } pub const H: Hidden = Hidden { x: 1 };
+        enum E { A, B } type Part = E where true; pub const V: Part = E::A;";
+    let old = with_main(src);
+    let new = with_main(&src.replace("< 5", "< 4").replace("A, B", "B, A"));
+    for c in [pair(&old, &new), pair(&new, &old)] {
+        check_clean(&c);
+        assert!(!c.entries.iter().any(|e| matches!(e.key.2.as_str(), "R" | "Part")));
+        assert!(c.entries.iter().any(|e| e.key.2 == "Hidden" && !e.skipped));
+        assert!(c.entries.iter().any(|e| e.key.2 == "E" && matches!(e.old, Subject::Type(Ty::Enum(_)))));
+        for e in c.entries.iter().filter(|e| matches!(e.key.2.as_str(), "A" | "O")) {
+            assert!(matches!(&e.old, Subject::Type(Ty::Array(t, _) | Ty::Option(t)) if matches!(**t, Ty::Int(_))));
+            assert!(e.skipped);
+        }
+    }
+    let rebound = with_main(&src.replace("N: usize = 2", "N: usize = M"));
+    let c = pair(&old, &rebound);
+    assert!(c.entries.iter().any(|e| e.key.2 == "A" && e.slot.as_deref() == Some("constant") && !e.skipped));
 }
 
 #[test]
@@ -144,23 +244,32 @@ fn closure_follows_foreign_private_helpers_and_erased_constants_but_excludes_exe
     let src = "const K: u8 = 1; spec fn helper(x: int) -> int { x + K } pub spec fn f(x: int) -> int { helper(x) }";
     let old = build(src, "pub fn side() { let z = K; }");
     let changed = build(&src.replace("u8 = 1", "u8 = 2"), "pub fn side() { let z = K; }");
-    let c = pair(&old, &changed);
+    let mut packages = owners(&old);
+    packages.insert("b".into(), "dependency".into());
+    let compare_owners = |new: &FrontOutput| compare(&old.surface, &packages, &new.surface, &packages).unwrap();
+    assert!(compare_owners(&old).entries.iter().all(|e| e.skipped));
+    let c = compare_owners(&changed);
     check_clean(&c);
     for name in ["rate", "run", "f"] {
         assert!(!c.entries.iter().find(|e| e.key.2 == name).unwrap().skipped);
     }
     assert!(c.entries.iter().find(|e| e.key.2 == "side").unwrap().skipped);
-    let changed = build(&src.replace("x + K", "x - K"), "pub fn side() {}");
-    let c = pair(&old, &changed);
-    assert!(!c.entries.iter().find(|e| e.key.2 == "rate").unwrap().skipped);
+    let changed = build(&src.replace("x + K", "x - K"), "pub fn side() { let z = K; }");
+    let c = compare_owners(&changed);
+    let rate = c.entries.iter().find(|e| e.key.2 == "rate").unwrap();
+    assert_eq!(rate.key.0, "pkg");
+    assert!(!rate.skipped && Some(rate.old_digest) != rate.new_digest);
+    assert!(c.entries.iter().any(|e| e.key.2 == "f" && e.key.0 == "dependency" && !e.skipped));
     assert!(c.entries.iter().find(|e| e.key.2 == "side").unwrap().skipped);
+    let body_only = build(src, "pub fn side() {}");
+    assert!(compare_owners(&body_only).entries.iter().all(|e| e.skipped));
 }
 
 #[test]
 fn type_correspondence_roots_and_source_parameter_modes() {
     let src = "type V = u8 where self < 5; type M = u8 where self < 5;
         pub type P = u8 where self < 5; pub struct S { pub m: M }
-        pub fn apply(a: V,b: &V,c: &mut M,ghost d: V) -> V { a }";
+        pub fn apply(a: V,b: &V,c: &mut M,ghost d: V) -> M { a }";
     let old = with_main(src);
     let new = with_main(&src.replace("< 5", "< 6"));
     let c = pair(&old, &new);
@@ -208,6 +317,9 @@ fn modules_owners_and_additions_are_sorted_and_complete() {
     let removed = pair(&new, &old);
     assert!(removed.breaks.iter().any(|f| f.rule == "module"));
     assert!(removed.breaks.iter().any(|f| f.rule == "removed"));
+    let mut padded = owners(&old);
+    padded.insert("empty".into(), "extra-owner".into());
+    assert_eq!(compare(&new.surface, &owners(&new), &old.surface, &padded).unwrap(), removed);
     let moved = BTreeMap::from([("main".into(), "new-owner".into())]);
     assert!(compare(&old.surface, &owners(&old), &old.surface, &moved).unwrap().breaks.iter().any(|f| f.rule == "module"));
     assert!(compare(&old.surface, &BTreeMap::new(), &old.surface, &moved).is_err());
@@ -259,7 +371,7 @@ fn anonymous_aggregate_correspondence_follows_only_observable_routes() {
     let c = pair(&old, &changed);
     check_clean(&c);
     let slots: Vec<_> = c.entries.iter().filter_map(|e| e.slot.as_ref().map(|p| (e.key.2.as_str(), p.as_str(), e.skipped))).collect();
-    assert_eq!(slots, [("C", "constant", false), ("Public", "field/arr", false), ("touch", "parameter/0", false)]);
+    assert_eq!(slots, [("C", "constant", true), ("Public", "field/arr", false), ("make", "result", false), ("touch", "parameter/0", false)]);
     assert!(pair(&old, &old).entries.iter().all(|e| e.skipped));
     // A constant initializer and a different clause are outside their source types.
     let edit = with_main(&src.replace("= [1, 2]", "= [1, 3]").replace("z: [R; 1]) {}", "z: [R; 1]) ensures true {}"));
@@ -295,7 +407,7 @@ fn callers_can_project_and_copy_an_inferred_private_result() {
         assert!(common::check_files(&[("src/m.mkt", &new), ("src/main.mkt", client)]).is_err());
         let c = pair(&old, &build(&new, bare));
         assert!(c.breaks.iter().any(|f| f.key.2 == "Hidden" && f.rule == rule), "{c:?}");
-        assert!(!c.entries.iter().any(|e| e.key.2 == "Hidden"));
+        assert!(c.entries.iter().any(|e| e.key.2 == "Hidden" && matches!(e.old, Subject::Type(Ty::Struct(_)))));
     }
 }
 
@@ -308,27 +420,25 @@ fn inferred_public_fields_and_returned_elements_have_invariant_membership() {
         pub fn read(only: &[U]) {}";
     let c = pair(&with_main(src), &with_main(&src.replace("< 5", "< 4")));
     check_clean(&c);
-    for name in ["R", "A"] {
+    for name in ["R", "A", "Hidden"] {
         assert!(c.entries.iter().any(|e| e.key.2 == name && matches!(e.old, Subject::Type(_)) && !e.skipped));
     }
     assert!(c.entries.iter().any(|e| e.key.2 == "get" && e.slot.as_deref() == Some("result/field/arr") && !e.skipped));
-    assert!(!c.entries.iter().any(|e| e.key.2 == "U" || e.key.2 == "Hidden"));
+    assert!(!c.entries.iter().any(|e| e.key.2 == "U"));
 }
 
 #[test]
-fn private_inferred_result_assignment_is_an_auxiliary_direction() {
-    let src = "type R = u8 where self < 5; pub fn get() -> R { 1 } pub fn input(x: R) {}";
+fn executable_private_results_have_invariant_membership_in_both_directions() {
+    let src = "type R = u8 where self < 5; pub fn get() -> R { 1 }
+        type Ghost = u8 where self < 5; pub spec fn read() -> Ghost { 1 }";
     let old = with_main(src);
-    let new = with_main(&src.replace("< 5", "< 4"));
-    let c = pair(&old, &new);
-    check_clean(&c);
-    let rows: Vec<_> = c.entries.iter().filter(|e| matches!(e.old, Subject::InferredResult(_))).collect();
-    assert_eq!(rows.len(), 1);
-    assert_eq!((rows[0].key.2.as_str(), rows[0].slot.as_deref(), rows[0].skipped), ("get", Some("inferred-result"), false));
-    assert!(!c.entries.iter().any(|e| matches!(e.old, Subject::Type(_))));
+    let new = with_main(&src.replace("< 5", "< 10"));
+    for c in [pair(&old, &new), pair(&new, &old)] {
+        check_clean(&c);
+        let types: Vec<_> = c.entries.iter().filter(|e| matches!(e.old, Subject::Type(_))).collect();
+        assert_eq!(types.len(), 1, "{types:?}");
+        assert_eq!((types[0].key.2.as_str(), types[0].slot.as_deref(), types[0].skipped), ("R", None, false));
+        assert!(c.entries.iter().all(|e| e.slot.is_none()));
+    }
     assert!(pair(&old, &old).entries.iter().all(|e| e.skipped));
-    let both = "type R = u8 where self < 5; pub fn get() -> R { 1 } pub fn write(x: &mut R) {}";
-    let c = pair(&with_main(both), &with_main(&both.replace("< 5", "< 4")));
-    assert!(c.entries.iter().any(|e| e.key.2 == "R" && matches!(e.old, Subject::Type(_))));
-    assert!(!c.entries.iter().any(|e| matches!(e.old, Subject::InferredResult(_))));
 }

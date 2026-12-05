@@ -134,18 +134,32 @@ starts with the result (including unit) and continues with the final mutable ref
 parameter order. OLD entry values also supply the environment for the entire operand of
 `old`. OLD example tuple expressions retain their original definitions. The polarity tests
 the NEW conjunction after its arguments, outcome shape and requirements have been checked.
+An OLD negative sealed example whose stated outcome falls outside NEW's narrowed
+result type is reported as invalidated. The language requires that outcome to be
+well-formed before applying the example's polarity.
 An error in carrying an entry across worlds is recorded in `Context::unknown`.
 
 Use `compat::provenance` for ordinary qualification. Specification definitions and their
 well-formedness belong to declaration checking. The function and lemma body, their exits
 and examples have distinct provenance. For semantic red the driver qualifies all of OLD,
 the specification-level part of NEW, and the closed witness. Only rules accepted by
-`Rule::is_public_preservation` admit a refutation. Ensures-equivalence rows supply the
-informational narrowed list and are optional for green.
+`Rule::is_public_preservation` admit a refutation. `Rule::is_narrowing` identifies
+ensures-equivalence rows. They supply the informational narrowed list and never decide
+the verdict.
 
-The auxiliary `ResultAssignment` goal checks whether an OLD member may still be
-assigned to a local whose private result type the client inferred. This is the extra
-green prerequisite in D-113. The outcome implication still ranges over NEW outcomes.
+An executable function's result type is invariant (D-113). A client can reassign an
+inferred result inside a loop and then use its refinement at the loop cut. Widening
+that refinement can invalidate the proof even when every OLD member remains assignable
+in NEW. The one-way assignment rule misses this case. `TypeCorrespondence` compares
+full OLD and NEW membership in both directions, including hidden struct fields.
+Specification results have immutable ghost bindings.
+
+If two source slots differ only in refinements over the same recursively computed
+base, the front end reports `unknown` (D-114). A client may prove the coercion.
+For constants, the front end first applies the erasure used at a constant use,
+including array and option elements (D-115). Erased private leaves alone produce
+no membership goal. Struct and enum types of constants retain their invariant
+comparison.
 
 Pass a full comparison obligation id and the decoded JSON array elements to
 `compat::refutation`. Nominal values use the original `owner/module::name` tag. Replay

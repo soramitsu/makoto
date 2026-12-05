@@ -27,8 +27,6 @@ pub enum Subject {
     SpecFunction(SpecFnId),
     Lemma(LemmaId),
     Type(Ty),
-    /// An inferred mutable binding may be assigned another value of this result type.
-    InferredResult(Ty),
     Example(usize),
 }
 
@@ -57,7 +55,8 @@ pub struct Context {
     pub obligations: Obligations,
     /// One row per obligation, in exactly the same order.
     pub entries: Vec<Entry>,
-    /// Unsupported comparisons, in public key order. Each prevents a green verdict.
+    /// Unsupported comparisons in key and slot order. A slot prefixes its reason.
+    /// Each prevents a green verdict.
     pub unknown: Vec<(Key, String)>,
     wire_names: BTreeMap<TypeId, String>,
 }
@@ -86,8 +85,8 @@ fn checked_subject<'a>(s: &Subject, p: &'a Program) -> Result<Option<&'a QName>,
         Subject::SpecFunction(id) => p.spec_fns.get(id.index()).map(|f| &f.name),
         Subject::Lemma(id) => p.lemmas.get(id.index()).map(|l| &l.name),
         Subject::Example(i) => p.examples.get(*i).map(|e| &e.name),
-        Subject::Type(t) | Subject::InferredResult(t) if checked_type(t, p) => return Ok(None),
-        Subject::Type(_) | Subject::InferredResult(_) => None,
+        Subject::Type(t) if checked_type(t, p) => return Ok(None),
+        Subject::Type(_) => None,
     };
     q.map(Some).ok_or_else(|| format!("invalid comparison subject {s:?}"))
 }
@@ -116,12 +115,11 @@ fn generate(p: &Program, old: &World<'_>, new: &World<'_>, r: &Request,
             goals::generate(p, Pair::Lemma(&old.lemma(*a), &new.lemma(*b)), names)?),
         (SpecFunction(a), SpecFunction(b)) => (ItemKind::SpecFn,
             goals::generate(p, Pair::Spec(p.spec_fn(old.spec_id(*a)), p.spec_fn(new.spec_id(*b))), names)?),
-        (Type(a), Type(b)) | (InferredResult(a), InferredResult(b)) => {
+        (Type(a), Type(b)) => {
             let (mut a, mut b) = (a.clone(), b.clone());
             old.ty(&mut a);
             new.ty(&mut b);
-            let pair = if matches!(r.old, InferredResult(_)) { Pair::InferredResult(a, b) } else { Pair::Type(a, b) };
-            (ItemKind::RefinementType, goals::generate(p, pair, names)?)
+            (ItemKind::RefinementType, goals::generate(p, Pair::Type(a, b), names)?)
         }
         (Example(i), Function(b)) => {
             let e = old.example(*i);
@@ -172,13 +170,20 @@ pub fn build(old_program: &Program, old_owners: &BTreeMap<String, String>,
     }
     let mut counters = BTreeMap::new();
     for r in ordered {
-        if old_owners.get(&r.key.1) != Some(&r.key.0) {
+        if !old.modules.contains_key(&r.key.1) || old_owners.get(&r.key.1) != Some(&r.key.0) {
             return Err(format!("invalid owner of comparison key {:?}", r.key));
         }
         let item = format!("{}::{}", old.modules[&r.key.1], r.key.2);
         let (kind, goals) = match generate(&ctx.program, &old, &new, r, &names) {
             Ok(rows) => rows,
-            Err(reason) => { ctx.unknown.push((r.key.clone(), reason)); continue; }
+            Err(reason) => {
+                let reason = match &r.slot {
+                    Some(slot) => format!("{slot}: {reason}"),
+                    None => reason,
+                };
+                ctx.unknown.push((r.key.clone(), reason));
+                continue;
+            }
         };
         for row in goals {
             let n = counters.entry((item.clone(), row.class)).or_insert(0u32);

@@ -191,12 +191,27 @@ definitions, aliases and constants needed by the entry, including private and fo
 declarations. A deleted OLD sealed observation can still supply a request for its NEW target.
 The technical contract and its declarations survive an edit confined to a source comment.
 
-An inferred return value can expose fields and `Copy` on a privately named record.
-Reachable field and element types contribute their own membership checks. A direct
-private refined result may also appear as the destination of a later assignment to an
-inferred local. The `inferred-result` slot requests the auxiliary transport in D-113.
+An executable function's result type is invariant (D-113). For example, a client
+can assign to `let mut v = get();` in a loop and use the inferred refinement to prove
+`v < 5` after the loop cut. Checking only that OLD members remain assignable accepts
+a widening to `v < 10` and loses the client's proof. A changed result type closure
+therefore requires two-way membership, including hidden fields of a returned struct.
+Ghost bindings of specification results are immutable.
 
-Changes confined to hidden constant values or an unaligned private layout need a value
-correspondence. The shared fixed-array to slice signature change and distinct anonymous
-source types with the same base, such as `int` and `nat`, also stay open.
+When a parameter, result, public field, alias target or refinement base changes source
+type, compare the types again with refinements recursively replaced by their bases.
+Structs and enums keep their nominal identities. A difference confined to refinements
+of one base is `unknown` because the language can insert a coercion with a proof
+obligation (D-114). A shared fixed-array reference becoming a slice reference also
+stays open.
+
+Compare a constant using the type of a constant use (D-115). A refined type erases
+to its base, and arrays and options apply the same rule to their elements. A private
+refinement reached only through an erased leaf introduces no invariant obligation.
+Struct and enum types remain invariant. Changes confined to hidden constant values
+or an unaligned private layout still need a value correspondence.
+
+An OLD negative sealed example is reported as invalidated if its stated outcome
+falls outside NEW's narrowed result type. The language requires a well-formed
+outcome even for a negative example.
 <!-- END milestone 8 A -->

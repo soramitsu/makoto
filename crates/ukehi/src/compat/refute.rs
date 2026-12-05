@@ -35,7 +35,7 @@ pub fn refutation(ctx: &Context, key: &str, bindings: &[Value]) -> Result<Contex
         }
         let invalid = |why: String| format!("binding {index}: {why}");
         let term = decoder.value(&meta.ty, value, meta.role != Role::Base).map_err(invalid)?;
-        check_length(meta, &term, &mut lengths).map_err(invalid)?;
+        check_length(&ctx.program, meta, &term, &mut lengths).map_err(invalid)?;
         actuals.insert(binder.bv.id, term);
     }
 
@@ -66,8 +66,8 @@ pub fn refutation(ctx: &Context, key: &str, bindings: &[Value]) -> Result<Contex
 
 // Dynamic slice lengths form part of each mutable referent's frame. Keep lengths by
 // parameter position, including parameters whose spelling changed between versions.
-fn check_length(meta: &Binder, term: &Term, lengths: &mut BTreeMap<usize, usize>) -> Result<(), String> {
-    if matches!(meta.ty, Ty::Slice(_)) {
+fn check_length(p: &Program, meta: &Binder, term: &Term, lengths: &mut BTreeMap<usize, usize>) -> Result<(), String> {
+    if matches!(meta.ty.base(p), Ty::Slice(_)) {
         let Term::ListLit(_, elements) = term else { return Err("expected a slice value".into()) };
         match meta.role {
             Role::Entry(i) => { lengths.insert(i, elements.len()); }
@@ -235,6 +235,11 @@ mod tests {
                         FieldDef { name: "second".into(), ty: Ty::Int(IntTy::U64) },
                     ], copy: true, span: Span::DUMMY,
                 }),
+                // Exercise decoding independently of the surface restriction to scalar bases.
+                TypeDef::Refine(makoto_core::RefineDef {
+                    name: name("Bytes"), base: Ty::Slice(Box::new(Ty::Int(IntTy::U8))),
+                    pred: makoto_validate::build::s_bool(true), span: Span::DUMMY,
+                }),
             ],
             consts: vec![], fns: vec![], spec_fns: vec![], lemmas: vec![], examples: vec![], entry: None,
         };
@@ -333,6 +338,15 @@ mod tests {
         let mut swapped = valid;
         swapped.as_array_mut().unwrap().swap(2, 4);
         assert!(check(&ctx, swapped).is_err());
+    }
+
+    #[test]
+    fn refined_slice_rejects_changed_final_length_at_decoding() {
+        let ty = Ty::Refined(TypeId(2));
+        let ctx = context(&[(Role::Entry(0), ty.clone()), (Role::Result, Ty::Unit), (Role::Final(0), ty)]);
+        assert!(check(&ctx, json!([["1"], null, ["2"]])).is_ok());
+        assert_eq!(check(&ctx, json!([["1"], null, ["2","3"]])).unwrap_err(),
+                   "binding 2: final slice length differs from its entry length");
     }
 
     #[test]

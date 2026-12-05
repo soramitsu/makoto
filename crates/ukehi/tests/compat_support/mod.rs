@@ -22,7 +22,6 @@ fn subject(s: &surface::Subject) -> compat::Subject {
         SpecFunction(i) => compat::Subject::SpecFunction(*i),
         Lemma(i) => compat::Subject::Lemma(*i),
         Type(t) => compat::Subject::Type(t.clone()),
-        InferredResult(t) => compat::Subject::InferredResult(t.clone()),
         Example(i) => compat::Subject::Example(*i),
     }
 }

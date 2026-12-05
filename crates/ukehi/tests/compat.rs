@@ -125,6 +125,58 @@ fn changed_measure_is_in_the_closure_and_each_recursive_definition() {
 }
 
 #[test]
+fn module_numbers_and_comparison_bytes_ignore_unrelated_owner_keys() {
+    let source = "mod aliases; mod model; pub spec fn rate(x: int) -> int { x } fn main() {}";
+    let package = |main: &str| check(&[
+        ("src/main.mkt", main),
+        ("src/aliases.mkt", "pub type Count = u8;"),
+        ("src/model.mkt", "pub enum Coin { A, B }"),
+    ]);
+    let old = package(source);
+    let new = package(&source.replace("{ x }", "{ x + 1 }"));
+    let owners = owners(&old);
+    let mut extra = owners.clone();
+    extra.insert("aardvark".into(), "unrelated".into());
+    let req = compat::Request {
+        key: ("fixture".into(), "main".into(), "rate".into(), "spec_fn".into()), slot: None,
+        old: compat::Subject::SpecFunction(SpecFnId(0)), new: compat::Subject::SpecFunction(SpecFnId(0)),
+    };
+    let build = |a, b| compat::build(&old.program, a, &new.program, b, std::slice::from_ref(&req)).unwrap();
+    let ctx = build(&owners, &owners);
+    assert!(ctx.unknown.is_empty() && !ctx.entries.is_empty());
+    assert!(ctx.entries.iter().all(|e| e.id.starts_with("compat_old_1::rate#")));
+    for other in [build(&extra, &owners), build(&owners, &extra)] {
+        assert_eq!(ctx.program.to_canonical_json().unwrap(), other.program.to_canonical_json().unwrap());
+        assert_eq!(ukehi::emit(&ctx.program, &ctx.obligations).unwrap(),
+                   ukehi::emit(&other.program, &other.obligations).unwrap());
+        assert_eq!(ctx.unknown, other.unknown);
+        assert_eq!(ctx.entries.len(), other.entries.len());
+        for (a, b) in ctx.entries.iter().zip(&other.entries) {
+            assert_eq!((&a.id, &a.key, &a.slot, a.rule, &a.binders),
+                       (&b.id, &b.key, &b.slot, b.rule, &b.binders));
+        }
+    }
+    // Transparent aliases have no Core declaration, but their file still names a module.
+    let mut missing = owners.clone();
+    missing.remove("aliases");
+    assert!(compat::build(&old.program, &missing, &new.program, &owners, &[]).unwrap_err().contains("missing old owner for module aliases"));
+    assert!(compat::build(&old.program, &owners, &new.program, &missing, &[]).unwrap_err().contains("missing new owner for module aliases"));
+}
+
+#[test]
+fn unsupported_comparisons_identify_the_slot_in_the_reason() {
+    let source = "type Item = u8 where self < 5; pub struct Container { pub items: [Item; 2] } fn main() {}";
+    let old = check(&[("src/main.mkt", source)]);
+    let new = check(&[("src/main.mkt", &source.replace("= u8", "= u16"))]);
+    let (_, ctx) = comparison(&old, &new);
+    let reasons: Vec<_> = ctx.unknown.iter().filter(|(k, _)| k.2 == "Container").map(|(_, r)| r.as_str()).collect();
+    let [reason, field_reason] = reasons.as_slice() else {
+        panic!("expected both Container and its array field to be unsupported: {reasons:?}");
+    };
+    assert_eq!(*field_reason, format!("field/items: {reason}"));
+}
+
+#[test]
 fn foreign_nominal_binding_tags_are_stable_across_module_renumbering() {
     use std::collections::BTreeMap;
     use makoto_core::TypeId;
@@ -150,17 +202,25 @@ fn foreign_nominal_binding_tags_are_stable_across_module_renumbering() {
 }
 
 #[test]
-fn inferred_private_result_assignments_have_a_nonrefutable_transport_goal() {
-    let src = "type R = u8 where self < 5; pub fn get() -> R { 0 } fn main() {}";
-    let old = check(&[("src/main.mkt", src)]);
-    let new = check(&[("src/main.mkt", &src.replace("< 5", "< 4"))]);
-    let (delta, ctx) = comparison(&old, &new);
-    assert!(delta.breaks.is_empty() && delta.unknown.is_empty() && ctx.unknown.is_empty());
-    let row = ctx.entries.iter().find(|e| e.rule == Rule::ResultAssignment).unwrap();
-    assert_eq!(row.key.2, "get");
-    assert_eq!(row.slot.as_deref(), Some("inferred-result"));
-    assert!(!row.rule.is_public_preservation());
-    assert!(compat::refutation(&ctx, &row.id, &[json!("4")]).is_err());
-    let (_, same) = comparison(&old, &old);
-    assert!(same.entries.is_empty());
+fn private_result_type_correspondence_refutes_both_directions() {
+    let client = "mod m;
+        fn main() {
+            let mut v = m::get();
+            let mut i: u8 = 0;
+            while i < 2 invariant i <= 2 decreases 2 - i { v = 3; i = i + 1; }
+            assert v < 5;
+        }";
+    let src = "type R = u8 where self < 5; pub fn get() -> R ensures result == 1 { 1 }";
+    let old = check(&[("src/main.mkt", client), ("src/m.mkt", src)]);
+    let wide = check(&[("src/main.mkt", client), ("src/m.mkt", &src.replace("< 5", "< 10"))]);
+    for (a, b) in [(&old, &wide), (&wide, &old)] {
+        let (delta, ctx) = comparison(a, b);
+        assert!(delta.breaks.is_empty() && delta.unknown.is_empty() && ctx.unknown.is_empty());
+        let row = ctx.entries.iter().find(|e| e.key.2 == "R" && e.rule == Rule::TypeCorrespondence)
+            .expect("private executable result must have a membership correspondence");
+        assert!(row.rule.is_public_preservation());
+        check_closed(&compat::refutation(&ctx, &row.id, &[json!("5")]).unwrap(), true);
+        check_closed(&compat::refutation(&ctx, &row.id, &[json!("3")]).unwrap(), false);
+    }
+    assert!(comparison(&old, &old).1.entries.is_empty());
 }
