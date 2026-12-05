@@ -655,6 +655,7 @@ error codes. Inputs denoted `bytes` are shared `&[u8]` borrows and outputs are
 | `os_read(handle, out, start, n)`, `os_write(handle, bytes, start, n)` | Transferred count. Reads can return zero for EOF. The caller handles short transfers. |
 | `os_sync(handle)`, `os_close(handle)` | Zero after syncing a file/directory or closing a handle. Closing releases locks. |
 | `os_mkdir(path, length)`, `os_unlink(path, length)`, `os_link(src, nsrc, dst, ndst)` | Zero. Directories are created with mode 0700. A hard link fails if its destination exists. |
+| `os_file_snapshot(file, out)` | Writes 64 bytes packing device, inode, link count, size, mtime seconds/nanoseconds and ctime seconds/nanoseconds as eight little-endian 64-bit words. Seconds use signed two’s-complement bits. Returns 64 on success. Failure preserves the buffer. |
 | `os_dir_next(dir, out)` | Name length, excluding dot and dot-dot. Zero at end of directory. |
 | `os_random(out, n)`, `os_sleep_ms(ms: u32)` | Zero after filling the requested prefix from the OS random source or sleeping. |
 | `os_steady_ms()`, `os_unix_seconds()` | Monotonic milliseconds or wall-clock Unix seconds. |
