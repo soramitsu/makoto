@@ -6,8 +6,8 @@ use crate::names::ObligationId;
 use crate::ofuda::{
     ArtifactRecord, CapabilitySets, Codegen, NativeCodegen, EnvAssumption, ExampleRecord,
     ExampleUse, Exemption, InterfaceRecord, Kernel, ObligationRecord, Ofuda, PackageInfo,
-    PackageKind, PolicyOutcome, PolicyRecord, RecipeRecord, Sources, Status, Summary, ToolRecord,
-    Tools, Toolchain,
+    PackageKind, PolicyOutcome, PolicyRecord, RecipeRecord, SourceMode, Sources, Status, Summary,
+    ToolRecord, Tools, Toolchain,
 };
 use crate::{Capability, Stage};
 use makoto_base::{digest, Digest, DigestKind};
@@ -109,7 +109,7 @@ pub(crate) fn sample_ofuda() -> Ofuda {
         package: PackageInfo { name: "ledger".into(), version: "0.1.0".into(), kind: PackageKind::Bin },
         entry_points: vec!["main::main".into()],
         toolchain: toolchain(),
-        sources: Sources { lock: None, tree: tree_digest(&files), files },
+        sources: Sources { mode: SourceMode::Editable, tree: tree_digest(&files), files },
         interfaces: vec![InterfaceRecord { module: "main".into(), digest: d(9) }],
         core: d(10),
         definitions: d(11),

@@ -2,7 +2,9 @@
 //! (`kotowari/05-toolchain.md` §6.3), in the package's source tree, on one snapshot of it.
 //!
 //! 1. Decode the Ofuda strictly.
-//! 2. Inventory the sources by the verifier's own rules (never from the Ofuda's file list).
+//! 2. Select the sources the certificate's version names and check that their selection is
+//!    the bound one, before compiling ([`select_sources`]); inventory them by the verifier's
+//!    own rules (never from the Ofuda's file list).
 //! 3. Regenerate Core, definitions, interfaces, capabilities, ledger, examples and the entire
 //!    goal list; take stage, toolchain and kernel identities from the running toolchain.
 //! 4. Compare every regenerated source, goal and toolchain field; any mismatch refuses.
@@ -26,8 +28,9 @@ use crate::package::Package;
 use crate::prove::{self, Outcome};
 use makoto_base::{Diagnostic, Diagnostics, Digest, DigestKind, SourceMap, Span};
 use makoto_cgen::Mode;
+use ofuda::ofuda::SourceMode;
 use ofuda::policy::PolicyRole;
-use ofuda::{compare_parts, EvidenceBundle, Part, Policy, Rebuild, Verdict};
+use ofuda::{compare_parts, EvidenceBundle, Ofuda, Part, Policy, Rebuild, Verdict};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -97,6 +100,90 @@ pub fn bundle_dir(ofuda: &Path) -> PathBuf {
     ofuda.with_file_name(format!("{stem}.evidence"))
 }
 
+/// Why step 2 did not produce the package.
+enum Unselected {
+    /// The sources are not the ones the certificate binds. Nothing was compiled.
+    Refused(String),
+    /// The selected sources did not load.
+    Load(crate::LoadError),
+}
+
+/// Step 2: load the sources from where the certificate's version says they are. Every check
+/// of the source selection comes before anything is compiled.
+///
+/// - Version 1 reads the editable tree in the invocation directory, which must have no
+///   source lock: a lock would select sources the certificate does not bind.
+/// - Version 2 reads the `<name>.sources` sidecar beside the Ofuda. A source lock in the
+///   invocation directory must be the bound one.
+/// - Version 3 reads the editable root in the invocation directory through its format 3
+///   lock, which must be the bound one. Editable files are read in place and every pinned
+///   object is rehashed. No sidecar is read and nothing is acquired.
+fn select_sources(ctx: &Ctx, presented: &Ofuda, ofuda_path: &Path, expected: Option<Digest>) -> Result<Package, Unselected> {
+    use crate::sources::{SourceLock, LOCK_FILE};
+    let refused = |message: String| Unselected::Refused(message);
+    let lock_file = ctx.root.join(LOCK_FILE);
+    match presented.sources.mode {
+        SourceMode::Editable => {
+            if expected.is_some() {
+                return Err(refused("the certificate does not bind the expected source lock".into()));
+            }
+            match SourceLock::read_at(&ctx.root) {
+                Ok(None) => {}
+                Ok(Some(lock)) => {
+                    let local = lock.digest().map_err(refused)?;
+                    return Err(refused(format!(
+                        "the project selects source lock {local} ({}), which a version 1 certificate does not bind; verify it in an editable tree without a source lock",
+                        lock_file.display(),
+                    )));
+                }
+                Err(e) => return Err(refused(format!("{e}; a version 1 certificate binds no source lock"))),
+            }
+            crate::package::load(&ctx.root).map_err(Unselected::Load)
+        }
+        SourceMode::Pinned(bound) => {
+            if expected.is_some_and(|expected| expected != bound) {
+                return Err(refused("the certificate does not bind the expected source lock".into()));
+            }
+            // When invoked in a pinned project, also require the local reviewer's pins.
+            if let Some(lock) = SourceLock::read_optional(&ctx.root).map_err(refused)? {
+                let local = lock.digest().map_err(refused)?;
+                if local != bound {
+                    return Err(refused(format!("the project selects source lock {local}, but the certificate binds {bound}")));
+                }
+            }
+            crate::sources::bundle::load(&ofuda_path.with_extension("sources"), Some(bound)).map_err(refused)
+        }
+        SourceMode::EditableRegistry(bound) => {
+            if let Some(expected) = expected.filter(|expected| *expected != bound) {
+                return Err(refused(format!("the certificate binds source lock {bound}, but --expect-source-lock requires {expected}")));
+            }
+            let lock = match SourceLock::read_at(&ctx.root) {
+                Ok(Some(lock)) => lock,
+                Ok(None) => return Err(refused(format!(
+                    "{} does not exist; a version 3 certificate is verified in place, in the editable root whose source lock {bound} it binds",
+                    lock_file.display(),
+                ))),
+                Err(e) => return Err(refused(format!("{e}; the certificate binds source lock {bound}"))),
+            };
+            let local = lock.digest().map_err(refused)?;
+            if !lock.is_editable() {
+                return Err(refused(format!(
+                    "{} is the format 1 or 2 lock {local} of a fully pinned root, but a version 3 certificate binds the format 3 lock {bound} of an editable root",
+                    lock_file.display(),
+                )));
+            }
+            if local != bound {
+                return Err(refused(format!(
+                    "the project selects source lock {local} ({}), but the certificate binds {bound}; verify it in a checkout with that lock and its objects",
+                    lock_file.display(),
+                )));
+            }
+            ctx.reporter.status("Kamotsu", format!("{} is the certificate's source lock {bound}; loading the editable root in place", lock_file.display()));
+            crate::package::load(&ctx.root).map_err(Unselected::Load)
+        }
+    }
+}
+
 /// Run the eight steps. Every reason found is reported through the context's reporter.
 pub fn verify(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: Option<&Path>, options: &VerifyOptions) -> Outcome3 {
     verify_expected(ctx, ofuda_path, artifact_path, policy_path, options, None)
@@ -149,37 +236,17 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     let ofuda_digest = makoto_base::digest(DigestKind::Ofuda, &bytes);
     r.status("Ofuda", format!("decoded {} strictly ({ofuda_digest})", ofuda_path.display()));
 
-    // Steps 2–3: inventory and regenerate.
-    if expected.is_some() && expected != presented.sources.lock {
-        refusals.refuse(2, Diagnostic::error(codes::SOURCE, Span::DUMMY, "the certificate does not bind the expected source lock"));
-        return Outcome3::Refused { step: 2 };
-    }
-    let pkg: Package = if let Some(lock_digest) = presented.sources.lock {
-        let check = || -> Result<Package, String> {
-            // When invoked in a pinned project, also require the local reviewer's pins.
-            if let Some(lock) = crate::sources::SourceLock::read_optional(&ctx.root)? {
-                let local = lock.digest()?;
-                if local != lock_digest {
-                    return Err(format!("the project selects source lock {local}, but the certificate binds {lock_digest}"));
-                }
-            }
-            crate::sources::bundle::load(&ofuda_path.with_extension("sources"), Some(lock_digest))
-        };
-        match check() {
-            Ok(p) => p,
-            Err(message) => {
-                refusals.refuse(2, Diagnostic::error(codes::SOURCE, Span::DUMMY, message));
-                return Outcome3::Refused { step: 2 };
-            }
+    // Steps 2–3: select the sources the certificate's version names, inventory and regenerate.
+    let pkg = match select_sources(ctx, &presented, ofuda_path, expected) {
+        Ok(p) => p,
+        Err(Unselected::Refused(message)) => {
+            refusals.refuse(2, Diagnostic::error(codes::SOURCE, Span::DUMMY, message));
+            return Outcome3::Refused { step: 2 };
         }
-    } else {
-        match crate::package::load(&ctx.root) {
-            Ok(p) => p,
-            Err(e) => {
-                refusals.map = e.map;
-                refusals.all(2, &e.diagnostics);
-                return refusals.refused().unwrap_or(Outcome3::Inconclusive);
-            }
+        Err(Unselected::Load(e)) => {
+            refusals.map = e.map;
+            refusals.all(2, &e.diagnostics);
+            return refusals.refused().unwrap_or(Outcome3::Inconclusive);
         }
     };
     refusals.map = pkg.map.clone();

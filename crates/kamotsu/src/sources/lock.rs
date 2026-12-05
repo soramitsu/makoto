@@ -358,7 +358,7 @@ impl SourceLock {
         Ok(lock)
     }
 
-    pub(super) fn read_at(control: &Path) -> Result<Option<Self>, String> {
+    pub(crate) fn read_at(control: &Path) -> Result<Option<Self>, String> {
         optional_file(&control.join(LOCK_FILE))?
             .as_deref()
             .map(Self::parse)
