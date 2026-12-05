@@ -86,6 +86,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [toml](https://github.com/soramitsu/makoto-toml) | Bounded TOML 1.1 configuration reader with typed values, namespace validation and original value spans. |
 | [unicode_ident](https://github.com/soramitsu/makoto-unicode-ident) | Unicode 18 XID_Start and XID_Continue over the full scalar range. |
 | [x25519_dalek](https://github.com/soramitsu/makoto-x25519-dalek) | RFC 7748 public keys, shared secrets and contributory checks used by the SoraNet handshake. |
+| [tungstenite](https://github.com/soramitsu/makoto-tungstenite) | WebSocket client upgrades, masking, fragmented binary messages and control frames for signed Torii block subscriptions. |
 | [zeroize](https://github.com/soramitsu/makoto-zeroize) | Explicit non-elidable wiping of caller-owned secret byte arrays and slices. |
 
 The [Rust comparison for codecs and checksums](conformance/codecs/README.md) exercises real packages through Kamotsu. The [Norito comparison](../examples/norito/README.md) exchanges frames with Iroha's Rust codec. These checks measure functional agreement for the listed surfaces. Release assurance and target-specific performance have their own qualification.
