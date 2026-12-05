@@ -22,6 +22,7 @@
 //! one is an [`Outcome::ResourceLimit`] (or an unknown check), never a hang or a stack
 //! overflow. Runs execute on a dedicated thread with a large stack.
 
+pub mod candidate;
 mod exec;
 mod spec_eval;
 mod value;

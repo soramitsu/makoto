@@ -770,6 +770,62 @@ it, the comparison reports that example as invalidated.
   floor run can be matched with the closure a compatibility certificate names.
 <!-- end milestone 8, package B -->
 
+<!-- milestone 8, package C: compatibility certificates (D-130 to D-139) -->
+- **D-130. Compatibility is directional.** Compare two frozen closures of one
+  package, including same-version edits. A selected pinned subject is rooted at its
+  own package. Both compilations consume their own captured buffers.
+
+- **D-131. A client's own examples are the exception.** Clients can rely on every
+  OLD entry remaining admissible and its guarantees holding for all NEW outcomes.
+  A client-authored example can select an outcome NEW excludes. Record in
+  `narrowed` each retained public executable function for which ensures equivalence
+  on OLD entries was unproved. Preserve OLD's sealed examples of public targets
+  and the binary entry individually, including examples no longer in NEW.
+
+- **D-132. Structural findings precede semantic findings.** Regenerate typed and
+  manifest differences from both front-end outputs. Order findings by owner, module,
+  name and kind, then rule or obligation. A structural break has zero proof rows.
+
+- **D-133. Compare the promises of every owner.** Preserve grants, effects of all
+  declared functions, public edges, strictness, module ownership and the package
+  owners exposed by a public alias to a strict client. Apply the policy composition
+  rule field by field to source promises. Kernel lists, reviewers and rebuild
+  requirements stay recorded for release verification.
+
+- **D-134. Qualify each claimed verdict separately.** A positive claim needs full
+  qualification on each side. A semantic break needs full OLD qualification, NEW
+  definition and specification qualification with an empty ledger, and the replayed
+  closed refutation. NEW's executable proofs and compiler policy can fail after a
+  genuine break. They are unnecessary to establish that break.
+
+- **D-135. Source policy counts proved examples.** Each example contributes to its
+  declared polarity only when all its ordinary example goals have replayed.
+  Comparing an old observation against NEW creates no example for NEW's policy.
+  An old regular public function keeps its source-policy coverage if marked as a test.
+
+- **D-136. One installed replay profile verifies every phase.** Regenerate each
+  goal and its base from the typed program under `makoto-linear/3`. Independent
+  evidence replay supplies every proof row. A package requiring Lean remains open.
+
+- **D-137. Closed public counterexamples certify semantic breaks.** Enumerate
+  candidate entries and outcomes independently, including final referents. Decode
+  bindings by regenerated type. Replay the goal asserting the antecedents, the
+  required guards and the negated conclusion. An exhausted search or a failed
+  transport goal provides no counterexample.
+
+- **D-138. Publication binds the full record and evidence.** Bind OLD's closure,
+  root, version, policy, sealed interfaces and ordinary proof base into the
+  baseline. Bind both closures, the toolchain, verdict, break, added modules,
+  narrowed functions and ordered proofs into the certificate. Publish its canonical
+  record together with the evidence only after replay.
+
+- **D-139. Labels come from replay of the actual pair.** Replay at most sixteen
+  candidates in digest order. Use the smallest valid digest among agreeing
+  certificates. An empty valid set or an overfull directory yields unchecked.
+  Conflicting valid verdicts refuse the preview. The consuming root checks its own
+  module namespace after updating.
+<!-- end milestone 8, package C -->
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

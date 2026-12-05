@@ -7,7 +7,7 @@ use kamotsu::proof_profile::Profile;
 use kamotsu::report::{Format, Reporter};
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "\
+const HELP: &str = concat!("\
 kamotsu — the Makoto build tool (toolchain 0.1.0, stage S0)
 
 usage: kamotsu [--message-format human|json] [--package <dir>] <command> [options]
@@ -42,7 +42,14 @@ commands:
   bundle export <new-dir>            export the complete pinned source closure
   bundle verify <dir> [--expect-source-lock <digest>]
                                      rehash a portable bundle and regenerate its linked Core
-  check                              check the package and prove its obligations
+",
+    // -- compat (milestone 8, package C) --
+    "  compat --from <old> --to <new> [--subject <name>] [--cert-dir <dir> | --replay <record.json>]
+                                     compare two local source closures, issue a compatibility
+                                     certificate or replay its supplied evidence
+",
+    // -- end compat --
+    "  check                              check the package and prove its obligations
   check --strict-dependencies        also measure R14 over every package of the graph as if each
                                      had opted in: undeclared references and private exposures
   prove [--native-proofs|--lean-proofs] [--item <module::item>] [--export <dir>] [--report <file>]
@@ -94,7 +101,7 @@ Fetch and update report candidates bypassed after verification. Preview labels d
 
 exit status: 0 success; 1 refused or failed; 2 usage; 3 infrastructure unavailable or
 inconclusive; 4 (verify) source-proof replay passed, native checks pending.
-";
+");
 
 fn main() {
     std::process::exit(real_main(std::env::args().skip(1).collect()));
@@ -397,6 +404,34 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     }
 }
 
+// -- compat (milestone 8, package C) --
+fn compat(ctx: &Ctx, args: &[String]) -> i32 {
+    let (mut from, mut to, mut subject, mut directory, mut replay) = (None, None, None, None, None);
+    let mut args = args.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        let slot = match flag {
+            "--from" => &mut from,
+            "--to" => &mut to,
+            "--subject" => &mut subject,
+            "--cert-dir" => &mut directory,
+            "--replay" => &mut replay,
+            _ => return usage(&format!("unexpected argument `{flag}` for `kamotsu compat`")),
+        };
+        let Some(value) = args.next().filter(|s| !s.is_empty() && !s.starts_with('-')) else {
+            return usage(&format!("{flag} takes a value"));
+        };
+        if slot.replace(value).is_some() {
+            return usage(&format!("supply {flag} once"));
+        }
+    }
+    let (Some(from), Some(to)) = (from, to) else { return usage("compat requires --from OLD and --to NEW") };
+    if directory.is_some() && replay.is_some() {
+        return usage("choose one of --cert-dir and --replay");
+    }
+    kamotsu::compat::run(ctx, Path::new(from), Path::new(to), subject, directory.map(Path::new), replay.map(Path::new))
+}
+// -- end compat --
+
 /// `kamotsu test --bounds [--index FILE [--expect-index DIGEST]] [--pin NAME=VERSION]...`.
 fn test_bounds(ctx: &Ctx, args: &[String]) -> i32 {
     if !ctx.request.replace.is_empty() {
@@ -492,6 +527,9 @@ fn real_main(args: Vec<String>) -> i32 {
         Ok(positional)
     };
     match command.as_str() {
+        // -- compat (milestone 8, package C) --
+        "compat" => compat(&ctx, args),
+        // -- end compat --
         "generate" => {
             use kamotsu::generator::{self, Mode};
             let mode = match args {
