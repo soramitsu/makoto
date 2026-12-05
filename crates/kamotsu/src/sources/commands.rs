@@ -5,7 +5,7 @@ use super::{
     store, RegistrySelection, SourceLock, LOCK_FILE,
 };
 use crate::commands::{Ctx, FAILURE, SUCCESS};
-use crate::package::{graph::Graph, plan::source_digest};
+use crate::package::{graph::{self, Graph}, plan::source_digest};
 use crate::report::Format;
 use makoto_base::{digest, to_canonical, Diagnostic, Digest, DigestKind, SourceMap, Span};
 use serde::Serialize;
@@ -162,6 +162,13 @@ impl<'a> SourceFile<'a> {
     }
 
     fn read(self, ctx: &Ctx, old: Option<&SourceLock>) -> Result<Available<'a>, String> {
+        if let Some(lock) = old {
+            super::check_update(lock)?;
+        }
+        self.read_snapshot(ctx, old)
+    }
+
+    fn read_snapshot(self, ctx: &Ctx, old: Option<&SourceLock>) -> Result<Available<'a>, String> {
         match self {
             Self::Catalog(path) => {
                 if old.is_some_and(|lock| lock.registry.is_some()) {
@@ -400,6 +407,67 @@ fn resolve_registry(
     Ok((lock, solution.bypassed))
 }
 
+fn resolve_editable(
+    control: &Path,
+    file: &Path,
+    index: &Index,
+    graph: &Graph,
+    pins: &BTreeMap<String, String>,
+    online: bool,
+) -> Result<(SourceLock, Vec<Bypass>), String> {
+    let request = super::registry::RootRequest::Editable(graph);
+    let mut candidates = BTreeMap::new();
+    let solution = index.resolve(
+        &graph.root,
+        request,
+        &BTreeMap::new(),
+        None,
+        pins,
+        |name, pin| {
+            super::ensure_store(control)?;
+            let object = acquire(true, control, Some(file), name, pin, online)?;
+            let manifest = object.manifest(name)?;
+            candidates.insert(
+                (name.to_owned(), manifest.version.clone()),
+                graph::source_requests(&manifest),
+            );
+            Ok(super::registry::CandidateManifest {
+                manifest,
+                binary_modules: BTreeSet::new(),
+            })
+        },
+    )?;
+    let mut edges: BTreeMap<_, _> = graph
+        .nodes
+        .iter()
+        .map(|(name, node)| (name.clone(), graph::source_requests(&node.manifest)))
+        .collect();
+    let mut packages = BTreeMap::new();
+    let mut versions = BTreeMap::new();
+    for (name, (version, pin)) in solution.selected {
+        let declarations = candidates
+            .remove(&(name.clone(), version.clone()))
+            .expect("the selection contains authenticated candidates");
+        edges.insert(name.clone(), declarations);
+        versions.insert(name.clone(), version);
+        packages.insert(name, pin);
+    }
+    let selection = RegistrySelection {
+        name: index.registry.clone(),
+        index_digest: index.digest,
+        root_requirement: String::new(),
+        versions,
+    };
+    let lock = SourceLock::new_editable(
+        &graph.root,
+        graph.nodes.keys().cloned().collect(),
+        packages,
+        edges,
+        selection,
+    )?;
+    Ok((lock, solution.bypassed))
+}
+
 /// Fetching an existing lock replays its reviewed selection. Check operator
 /// requirements before acquiring any objects from that lock.
 fn check_replay_pins(lock: &SourceLock, pins: &BTreeMap<String, String>) -> Result<(), String> {
@@ -461,8 +529,24 @@ fn fetch_pins(
         ));
     }
     let previous = SourceLock::read_optional(control)?;
+    let manifest = control.join("Kamotsu.toml");
+    let editable = if previous.as_ref().is_some_and(SourceLock::is_editable)
+        || (previous.is_none() && manifest.symlink_metadata().is_ok()
+            && !matches!(source, Some(SourceFile::Catalog(_))))
+    {
+        if root.is_some() || requirement.is_some() {
+            return Err(format!("{} selects the editable root; omit --root and --version", manifest.display()));
+        }
+        if previous.is_none() && !matches!(source, Some(SourceFile::Index { .. })) {
+            return Err(format!("{} contains an editable Kamotsu.toml; use `kamotsu fetch --index FILE --expect-index DIGEST` for registry dependencies, or choose a separate directory for pinned sources", control.display()));
+        }
+        Some(graph::editable_for_fetch(control, previous.as_ref())
+            .map_err(|e| e.diagnostics.render(&e.map))?)
+    } else {
+        None
+    };
     let available = source
-        .map(|file| file.read(ctx, previous.as_ref()))
+        .map(|file| file.read_snapshot(ctx, previous.as_ref()))
         .transpose()?;
     let file = source.map(SourceFile::path);
     let (lock, bypassed) = if let Some(lock) = &previous {
@@ -486,12 +570,20 @@ fn fetch_pins(
         if let Some(Available::Registry(_, pins)) = &available {
             check_replay_pins(lock, pins)?;
         }
+        if editable.is_some() {
+            super::ensure_store(control)?;
+        }
         for (name, pin) in &lock.packages {
             acquire(false, control, file, name, pin, online)?;
         }
         (lock.clone(), Vec::new())
+    } else if let Some(graph) = &editable {
+        let (Some(Available::Registry(index, pins)), Some(file)) = (available, file) else {
+            unreachable!("an initial editable fetch requires an index")
+        };
+        resolve_editable(control, file, &index, graph, pins, online)?
     } else {
-        if control.join("Kamotsu.toml").symlink_metadata().is_ok() {
+        if manifest.symlink_metadata().is_ok() {
             return Err(format!("{} contains an editable Kamotsu.toml; choose a separate directory for pinned sources", control.display()));
         }
         let root =
@@ -523,7 +615,12 @@ fn fetch_pins(
             ),
         }
     };
-    lock.graph(&store(control), control)?;
+    if let Some(editable) = editable {
+        graph::complete_mixed(&lock, &store(control), editable)
+            .map_err(|e| e.diagnostics.render(&e.map))?;
+    } else {
+        lock.graph(&store(control), control)?;
+    }
     install(control, previous.as_ref(), &lock)?;
     ctx.reporter.status(
         "Kamotsu",

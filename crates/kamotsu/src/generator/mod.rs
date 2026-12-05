@@ -129,33 +129,11 @@ fn generate(ctx: &Ctx, mode: Mode) -> Result<(), String> {
     }
     .map_err(|e| format!("cannot lock package directory: {e}"))?;
 
-    if sources::SourceLock::read_optional(&ctx.root)?.is_some() {
-        if matches!(mode, Mode::Write) {
+    if let Some(lock) = sources::SourceLock::read_optional(&ctx.root)? {
+        if matches!(mode, Mode::Write) && !lock.is_editable() {
             return Err("this root uses immutable pinned sources; run generate --check here or generate in an editable checkout".into());
         }
-        let graph =
-            package::graph::discover(&ctx.root).map_err(|e| e.diagnostics.render(&e.map))?;
-        let node = &graph.nodes[&graph.root];
-        let recipe = node
-            .manifest
-            .generator
-            .as_ref()
-            .ok_or("package has no [generator] declaration")?;
-        if matches!(mode, Mode::InputsDigest) {
-            report_pin(
-                ctx,
-                &node
-                    .generator_files
-                    .as_ref()
-                    .ok_or("missing generator inputs")?
-                    .inputs,
-            );
-        } else {
-            node.check_generated()
-                .map_err(|e| e.diagnostics.render(&e.map))?;
-            report(ctx, recipe, None);
-        }
-        return Ok(());
+        return generate_graph(ctx, mode, &root);
     }
 
     let read =
@@ -189,6 +167,28 @@ fn generate(ctx: &Ctx, mode: Mode) -> Result<(), String> {
             }
         }
         report(ctx, recipe, None);
+    }
+    Ok(())
+}
+
+fn generate_graph(ctx: &Ctx, mode: Mode, root: &std::fs::File) -> Result<(), String> {
+    let graph = package::graph::discover_for_generate(&ctx.root)
+        .map_err(|e| e.diagnostics.render(&e.map))?;
+    let node = &graph.nodes[&graph.root];
+    let recipe = node.manifest.generator.as_ref().ok_or("package has no [generator] declaration")?;
+    let files = node.generator_files.as_ref().ok_or("missing generator inputs")?;
+    match mode {
+        Mode::InputsDigest => report_pin(ctx, &files.inputs),
+        Mode::Check => {
+            node.check_generated().map_err(|e| e.diagnostics.render(&e.map))?;
+            report(ctx, recipe, None);
+        }
+        Mode::Write => {
+            let outputs = execute(recipe, &files.tool, &files.inputs)?;
+            let changed = fs::publish(root, &outputs)
+                .map_err(|e| format!("cannot publish generated sources: {e}"))?;
+            report(ctx, recipe, Some(changed));
+        }
     }
     Ok(())
 }

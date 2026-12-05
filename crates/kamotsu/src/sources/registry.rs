@@ -1,6 +1,7 @@
 //! An immutable, order-independent registry snapshot. Index entries locate packages;
 //! dependency constraints come exclusively from their verified source manifests.
 use super::objects::{regular, Pin};
+use crate::package::graph::{DependencyRequest, Graph, RegistryRequest};
 use makoto_base::{digest, to_canonical, Digest, DigestKind};
 use ofuda::{names, Manifest, VersionRange};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,17 @@ fn with_bypasses(mut reason: String, bypassed: &BTreeSet<Bypass>) -> String {
 pub(super) struct CandidateManifest {
     pub manifest: Manifest,
     pub binary_modules: BTreeSet<String>,
+}
+
+pub(super) enum RootRequest<'a> {
+    Range(&'a str),
+    Editable(&'a Graph),
+}
+
+impl<'a> From<&'a str> for RootRequest<'a> {
+    fn from(range: &'a str) -> Self {
+        Self::Range(range)
+    }
 }
 
 mod continuity;
@@ -156,10 +168,10 @@ impl Index {
     }
 
     /// A targeted update holds every other reachable lock entry fixed, including yanks.
-    pub fn resolve(
+    pub fn resolve<'a>(
         &self,
         root: &str,
-        root_range: &str,
+        request: impl Into<RootRequest<'a>>,
         locked: &Solution,
         update: Option<&str>,
         pins: &BTreeMap<String, String>,
@@ -168,15 +180,21 @@ impl Index {
         if !names::is_package_name(root) {
             return Err(format!("invalid registry root {root:?}"));
         }
-        let mut state = State::default();
-        state.requirements.insert(
-            root.to_owned(),
-            vec![Requirement {
-                from: None,
-                request: Request::range(root_range)?,
-            }],
-        );
-        state.depth.insert(root.to_owned(), 0);
+        let mut state = match request.into() {
+            RootRequest::Editable(graph) => State::from_editable(graph, &self.registry)?,
+            RootRequest::Range(range) => {
+                let mut state = State::default();
+                state.requirements.insert(
+                    root.to_owned(),
+                    vec![Requirement {
+                        from: None,
+                        request: Request::range(range)?,
+                    }],
+                );
+                state.depth.insert(root.to_owned(), 0);
+                state
+            }
+        };
         // An operator pin constrains an edge if reached. Only declarations and the
         // root request put a name in depth (the reachable set).
         for (name, version) in pins {
@@ -261,11 +279,134 @@ impl Request {
 struct State {
     selected: BTreeMap<String, Candidate>,
     module_owners: BTreeMap<String, String>,
+    editable: BTreeMap<String, String>,
     requirements: BTreeMap<String, Vec<Requirement>>,
     depth: BTreeMap<String, usize>,
 }
 
 impl State {
+    /// Fix the editable owners and declarations before any candidate acquisition.
+    fn from_editable(graph: &Graph, registry: &str) -> Result<Self> {
+        let mut state = State::default();
+        let mut depths = BTreeMap::from([(graph.root.clone(), 0)]);
+        struct Claim<'a> {
+            parent: &'a str,
+            request: &'a RegistryRequest,
+            declaration: String,
+            depth: usize,
+        }
+        let mut requests = BTreeMap::<String, Vec<Claim>>::new();
+        state.requirements.entry(graph.root.clone()).or_default();
+        state.editable.insert(
+            graph.root.clone(),
+            format!(
+                "{}: {} [package].name",
+                graph.root,
+                graph.nodes[&graph.root]
+                    .directory
+                    .join("Kamotsu.toml")
+                    .display()
+            ),
+        );
+        // Reverse dependency order visits all editable parents before their children.
+        for name in graph.topological_order().iter().rev() {
+            let node = &graph.nodes[name];
+            for module in node.owned_modules() {
+                state.module_owners.insert(module, name.clone());
+            }
+            let depth = depths[name] + 1;
+            let route = state.path(&state.ancestors(name), &graph.root);
+            for edge in &node.edges {
+                let target = &edge.package;
+                let field = format!(
+                    "{route} -> {target}: {}:{}:{} [dependencies.{target}]",
+                    node.directory.join("Kamotsu.toml").display(),
+                    edge.line,
+                    edge.column
+                );
+                match &edge.requested {
+                    DependencyRequest::Path(path) => {
+                        state
+                            .editable
+                            .entry(target.clone())
+                            .or_insert_with(|| format!("{field} path {path:?}"));
+                        depths
+                            .entry(target.clone())
+                            .and_modify(|d| *d = (*d).min(depth))
+                            .or_insert(depth);
+                        state
+                            .requirements
+                            .entry(target.clone())
+                            .or_default()
+                            .push(Requirement {
+                                from: Some(name.clone()),
+                                request: Request::Path(path.clone()),
+                            });
+                    }
+                    DependencyRequest::Registry(req) => {
+                        let declaration = format!(
+                            "{field} registry {:?}, version {:?}",
+                            req.registry, req.version
+                        );
+                        requests.entry(target.clone()).or_default().push(Claim {
+                            parent: name,
+                            request: req,
+                            declaration,
+                            depth,
+                        });
+                    }
+                }
+            }
+        }
+        if requests.is_empty() {
+            return Err(format!(
+                "editable root `{}` has only path declarations and needs no source lock",
+                graph.root
+            ));
+        }
+        let mut errors = Vec::new();
+        for (target, claims) in requests {
+            let declarations = || {
+                claims
+                    .iter()
+                    .map(|claim| claim.declaration.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            if claims
+                .iter()
+                .any(|claim| claim.request.registry != registry)
+            {
+                errors.push(format!("registry requests for `{target}` must name the supplied index `{registry}`\n{}", declarations()));
+            }
+            if let Some(local) = state.editable.get(&target) {
+                errors.push(format!(
+                    "package `{target}` is both editable and registry-selected\n{local}\n{}",
+                    declarations()
+                ));
+            }
+            for claim in claims {
+                state
+                    .depth
+                    .entry(target.clone())
+                    .and_modify(|d| *d = (*d).min(claim.depth))
+                    .or_insert(claim.depth);
+                state
+                    .requirements
+                    .entry(target.clone())
+                    .or_default()
+                    .push(Requirement {
+                        from: Some(claim.parent.to_owned()),
+                        request: Request::range(&claim.request.version)?,
+                    });
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("\n"));
+        }
+        Ok(state)
+    }
+
     /// Each ancestor maps to its next hop toward `name`. One breadth-first walk gives a
     /// short path for diagnostics and detects cycles even across a shared dependency.
     fn ancestors(&self, name: &str) -> BTreeMap<String, String> {
@@ -289,7 +430,10 @@ impl State {
         let mut path = Vec::new();
         let mut at = start;
         while !at.is_empty() {
-            path.push(format!("{at}@{}", self.selected[at].version));
+            path.push(match self.selected.get(at) {
+                Some(candidate) => format!("{at}@{}", candidate.version),
+                None => at.to_owned(),
+            });
             at = &toward[at];
         }
         path.join(" -> ")
@@ -524,7 +668,8 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
             })
         };
         let registry = self.index.registry.as_str();
-        let dependency = name != self.root;
+        let root = self.root;
+        let dependency = name != root;
         let source = self
             .manifest(name, &candidate.pin)
             .map_err(|err| invalid(format!("registry {name}@{}: {err}", candidate.version)))?;
@@ -555,6 +700,13 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
         }
         for module in manifest.library.as_ref().unwrap_or(&source.binary_modules) {
             if let Some(owner) = branch.module_owners.insert(module.clone(), name.to_owned()) {
+                if let Some(claim) = branch.editable.get(&owner) {
+                    let route = branch.path(&branch.ancestors(name), root);
+                    return Err(reject(format!(
+                        "{route}: {name}@{} Kamotsu.toml [library].modules claims module `{module}` already owned by editable package `{owner}` ({claim})",
+                        candidate.version
+                    )));
+                }
                 return Err(reject(format!(
                     "module `{module}` is already owned by {owner}@{}",
                     branch.selected[&owner].version
@@ -562,6 +714,18 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
             }
         }
         branch.selected.insert(name.to_owned(), candidate.clone());
+        for target in manifest.dependencies.keys().chain(manifest.registry_dependencies.keys()) {
+            if let Some(local) = branch.editable.get(target) {
+                let declaration = if let Some(path) = manifest.dependencies.get(target) {
+                    format!("path {path:?}")
+                } else {
+                    let req = &manifest.registry_dependencies[target];
+                    format!("registry {:?}, version {:?}", req.registry, req.version)
+                };
+                let route = branch.path(&branch.ancestors(name), root);
+                return Err(reject(format!("package `{target}` is both editable and registry-selected\n{local}\n{route} -> {target}: {name}/Kamotsu.toml [dependencies.{target}] {declaration}")));
+            }
+        }
         branch.expand(name, manifest, registry).map_err(reject)?;
         self.search(branch)
     }

@@ -112,6 +112,11 @@ lock's index digest. Kamotsu checks every record in OLD against the supplied ind
 before acquisition. With the lock alone, it reports the checked record count and
 states that it did not check the history of unselected versions.
 
+The `plan` package records and `why` record give each selected package's
+directory. Their `pin` is null for editable packages and replacements. A pinned
+package carries its Git origin, revision and tracked-file SHA-256. The
+`source_lock` on a format 3 plan identifies the consuming root's canonical lock.
+
 ### Messages and exit status
 
 Human output: one line per step, `{component:>12}  {message}`, on standard error;
@@ -141,7 +146,7 @@ diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard 
 | `release-divergent` | `package`, `ofuda`, `generation` and first differing relative `path`. A non-UTF-8 path also carries its raw bytes in `path_hex`. |
 | `registry-diff` | `registry`, old and new snapshot digests, `extends`, record `changes` |
 | `registry-coverage` | `locked_records` counts the checked pins. `full_history` records whether the check included unselected history. Indexed fetch and update over a lock also include this object as `registry_coverage`; the update digest binds that scope. |
-| `fetch` | Registry fetches include the selected `registry` and a sorted, de-duplicated `bypassed` list of candidate names, versions and reasons. |
+| `fetch` | Registry fetches include the selected `registry` and a sorted, de-duplicated `bypassed` list of candidate names, versions and reasons. For an editable root, `packages` and `registry.versions` contain the registry pins only, and `registry` omits `root_requirement`. |
 | `update` | Registry proposals include `bypassed`, old and proposed registry findings, any `operator_pins` and `versions`. A lower proposed version carries `downgrade: true`. The proposal digest covers these fields. |
 | `verify` | `outcome` (`accepted`, `source-proof replay passed`, `refused`), digests or `reasons` |
 | `explain` | `id`, `goal`, `status`, `provenance` |

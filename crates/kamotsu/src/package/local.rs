@@ -40,15 +40,17 @@ pub(super) fn compile_graph(control: &Path, mut graph: graph::Graph) -> Result<P
             } else {
                 link(&node.directory, &node.snapshot, &node.manifest, &closure)?
             };
-            if source_lock.is_some() {
+            if let Some(lock) = source_lock {
                 pkg.root = control.to_owned();
-                pkg.borrowed_scripts.extend(
-                    pkg.snapshot
-                        .paths()
-                        .filter(|p| p.starts_with("proofs/"))
-                        .map(str::to_owned),
-                );
-                pkg.source_lock = source_lock;
+                if lock.packages.contains_key(&root_name) {
+                    pkg.borrowed_scripts.extend(
+                        pkg.snapshot
+                            .paths()
+                            .filter(|p| p.starts_with("proofs/"))
+                            .map(str::to_owned),
+                    );
+                }
+                pkg.source_lock = Some(lock);
             }
             return Ok(pkg);
         }

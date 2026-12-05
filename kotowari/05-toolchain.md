@@ -61,11 +61,11 @@ and produces an Ofuda.
 | `kamotsu generate` | reproduce the editable root’s declared source files and replace changed outputs | yes |
 | `kamotsu generate --check` | rerun the pinned generator and compare every output with the package sources | yes |
 | `kamotsu generate --inputs-digest` | print the raw SHA-256 pin for the declared input tree | yes |
-| `kamotsu fetch [--root NAME] [--catalog FILE] [--online]` | import exact Git sources for a root, or verify and refill an existing source lock | yes |
+| `kamotsu fetch [--root NAME] [--catalog FILE] [--online]` | import exact Git sources into a separate control directory, or verify and refill an existing source lock | yes |
 | `kamotsu update NAME --catalog FILE (--preview \| --apply DIGEST) [--online]` | review the named package update or apply the reviewed proposal | yes |
 | `kamotsu registry digest FILE` | print the order-independent digest of a local registry snapshot | yes |
 | `kamotsu registry diff OLD NEW` | compare two local snapshots and report additions, changed notices and rewritten records | yes |
-| `kamotsu fetch --index FILE [--root NAME] [--version RANGE] [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... [--online]` | select versions for a new root, or verify and refill the existing selection | yes |
+| `kamotsu fetch --index FILE [--root NAME] [--version RANGE] [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... [--online]` | select registry versions for the editable package in the directory, or use `--root` in a separate pinned control directory. A first selection requires `--expect-index`. Replay preserves the lock | yes |
 | `kamotsu update NAME --index FILE [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... (--preview \| --apply DIGEST) [--online]` | review or apply a targeted registry update | yes |
 | `kamotsu bundle export DIR` | export the full pinned source graph to a new directory | yes |
 | `kamotsu bundle verify DIR [--expect-source-lock DIGEST]` | rehash a portable bundle, check manifest edges and report the linked source tree and Core digest | yes |
@@ -531,6 +531,52 @@ operator pins, bypassed candidates and downgrade labels. Repeat the preview's
 `--previous-index` and `--pin` options when applying its digest.
 
 Source lock format 2 records the registry name, index digest, root requirement, exact selected versions and each manifest edge. Builds and portable verification check the selected versions and requirements against the bundled sources offline. Registry publication and publisher signatures are separate services.
+
+### Editable roots with registry dependencies
+
+Run `kamotsu fetch --index FILE --expect-index DIGEST` in the consuming
+package's directory. Its manifest supplies the root. The command refuses
+`--root` and `--version` there. A project whose reachable declarations are all
+paths needs no source lock.
+
+Fetch reads the root and follows its editable path dependencies relative to each
+declaring manifest. It resolves their registry requests together against the
+named index. Every editable package contributes its name and module ownership
+before the solver tries a release. An authenticated release that would shadow
+an editable module can therefore be bypassed in favor of an older release.
+A name must have one source throughout the graph. Inside a registry package a
+sibling path addresses the logical catalog. On first fetch it needs a registry
+range in the consuming root's manifest or an exact `--pin NAME=VERSION`.
+
+Format 3 of `Kamotsu.sources.lock` records the editable names in sorted order,
+the registry pins and versions, the reviewed index digest and each package's
+decoded source requests. Loading follows the manifests again and checks the
+complete reachable graph against those records. The consuming root owns this
+selection even if an editable dependency has a lock of its own. Acquisition
+happens during fetch. Ordinary commands read editable files in place and rehash
+each selected object under the consuming root's `objects/` directory.
+That subtree and the adjacent source lock are reserved control paths.
+
+Source edits take effect on the next command. Changing a decoded path, registry
+or range requires a new selection. Changes to TOML layout keep the selection
+valid. A replaying fetch can refill missing objects under the existing selection.
+The source plan binds the canonical lock digest and the logical source inputs,
+so relocating the project and store together preserves the plan.
+
+For `--replace NAME=PATH`, every incoming registry range must admit the
+replacement's version. An edge from a replacement to an editable dependency
+must resolve to the selected directory. A registry request for an unreplaced
+pin must use a registry, name and range recorded in the lock. A path to a
+pinned sibling is interpreted in the logical catalog. The command traverses
+the resulting graph and prunes packages it no longer reaches.
+
+An editable root can fetch before its generator has created the declared
+outputs. Those outputs reserve their module names during selection. Run
+`generate` to create them before checking or building. The root can also
+refresh its own proof-script headers with `prove`.
+Portable bundles and release certificates require fully pinned roots. Editable
+registry updates via `kamotsu update --index FILE --preview` and release
+certificates for format 3 are reserved for the next pass.
 
 ## 4. `Kamotsu.lock`
 

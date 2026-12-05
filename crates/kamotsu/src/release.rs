@@ -82,6 +82,11 @@ fn release_with_profile(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>,
 fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, requested: Option<Profile>, history: &mut Execution) -> Result<Released, i32> {
     let r = ctx.reporter;
     let Some(pkg) = history.load(ctx, requested, locked) else { return Err(FAILURE) };
+    if pkg.source_lock.as_ref().is_some_and(|lock| lock.is_editable()) {
+        refuse(ctx, &pkg, Diagnostic::error(codes::RELEASE_POLICY, Span::DUMMY,
+            "build --release for an editable registry root requires format 3 certificate support, which is not available yet"));
+        return Err(FAILURE);
+    }
     r.status("Kamotsu", format!("building {} {} (release{})", pkg.name(), pkg.manifest.version, if locked { ", locked" } else { "" }));
     let policy = pkg.policy();
 

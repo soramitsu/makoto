@@ -439,9 +439,13 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
             .as_ref()
             .and_then(|lock| lock.registry.as_ref())
         {
+            let requirement = if selection.root_requirement.is_empty() {
+                String::new()
+            } else {
+                format!(", root requirement {}", selection.root_requirement)
+            };
             ctx.reporter.text(format!(
-                "Registry  {} (index {}, root requirement {})\n",
-                selection.name, selection.index_digest, selection.root_requirement
+                "Registry  {} (index {}{requirement})\n", selection.name, selection.index_digest
             ));
         }
         ctx.reporter.text("\nPackages\n");
@@ -454,7 +458,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
             .source_lock
             .as_ref()
             .filter(|_| !replaced)
-            .map(|lock| &lock.packages[name]);
+            .and_then(|lock| lock.packages.get(name));
         let kind = if node.manifest.library.is_some() {
             "library"
         } else {
@@ -878,7 +882,7 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
         .source_lock
         .as_ref()
         .filter(|_| !is_replaced)
-        .map(|lock| &lock.packages[package]);
+        .and_then(|lock| lock.packages.get(package));
     let truncated = !all_paths && count > &BigUint::from(paths.len());
     if human {
         ctx.reporter.text(format!(

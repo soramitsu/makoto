@@ -27,7 +27,8 @@ commands:
   registry diff <old> <new>          show additions, changed notices and rewritten registry records
   fetch --index <file> [--root <name>] [--version <range>] [--expect-index <digest>]
                       [--previous-index <old>] [--pin NAME=VERSION]... [--online]
-                                     resolve manifest ranges against a reviewed registry snapshot
+                                     select the manifest root and its registry dependencies, or
+                                     use --root and --version in a separate pinned control directory
   update <package> (--catalog <file> | --index <file> [--expect-index <digest>]
                                      [--previous-index <old>] [--pin NAME=VERSION]...)
                    (--preview | --apply <proposal-digest>) [--online]
@@ -344,6 +345,11 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
             },
             name if command == "update" && !name.starts_with('-') && package.is_none() => package = Some(name),
             _ => return usage(&format!("unexpected argument `{arg}` for `{command}`")),
+        }
+    }
+    if command == "update" {
+        if let Some(status) = kamotsu::sources::editable_update_refusal(ctx) {
+            return status;
         }
     }
     let source = match (catalog, index) {

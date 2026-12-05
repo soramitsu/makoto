@@ -396,6 +396,36 @@ project owner.
   cause backtracking. Fetch and update report the bypassed versions and reasons.
   Update proposals bind that list and identify downgrades relative to the lock.
 
+- **D-90. The consuming directory owns the selection.** The root and its
+  path-reachable editable libraries contribute requests to one solve. A nested
+  source lock cannot choose a second version for part of the graph.
+
+- **D-91. Seed the solver with editable ownership.** Editable packages already
+  own their names and modules, including local modules of a binary root. A
+  declared generator output reserves its module even before the first generation.
+  Testing candidates against these facts lets an older admissible release win.
+  Only the root's ranges and explicit operator pins bind registry sibling paths
+  on a first fetch.
+
+- **D-92. Record source requests as decoded values.** Format 3 records each
+  editable name, each registry pin and every outgoing path or registry request.
+  Comparing these values on load allows TOML formatting changes and detects a
+  change to the reviewed selection. The plan binds the canonical lock digest.
+
+- **D-93. Reserve the consuming root's control paths.** An editable dependency,
+  replacement or generator must acquire its inputs outside the root's object
+  store and source lock. Other packages can use the same filenames for their
+  own files.
+
+- **D-94. Resolve replacement edges in the target's source space.** Editable
+  path targets have captured directories. Pinned path targets have logical
+  catalog names. An unreplaced registry target needs a matching locked request.
+  These identities let the driver check the replacement without acquisition.
+
+- **D-95. Keep portable verification self-contained.** A bundle or release
+  sidecar must describe a fully pinned root. A format 3 lock can name a valid
+  directory outside a bundle, so the verifier rejects it before following paths.
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

@@ -5,7 +5,7 @@
 use super::graph::{discover_with, DependencyRequest, Edge, Graph, Node};
 use super::plan::source_digest;
 use super::LoadError;
-use crate::codes;
+use crate::{codes, sources};
 use makoto_base::{Diagnostic, Diagnostics, Digest, Span};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -85,7 +85,7 @@ pub(crate) fn declaration(node: &Node, edge: &Edge) -> String {
 }
 
 /// Read and check one requested replacement directory.
-fn read_replacement(r: &Replacement, root: &Node) -> Result<(PathBuf, Node), LoadError> {
+fn read_replacement(r: &Replacement, root: &Node, control: Option<&Path>) -> Result<(PathBuf, Node), LoadError> {
     let directory = r.directory.canonicalize().map_err(|e| {
         refusal(
             format!(
@@ -96,7 +96,12 @@ fn read_replacement(r: &Replacement, root: &Node) -> Result<(PathBuf, Node), Loa
             vec![],
         )
     })?;
-    let node = Node::read(&directory).map_err(|mut e| {
+    if let Some(root) = control {
+        sources::check_editable_path(root, &directory).map_err(|e| {
+            refusal(format!("--replace {}={}: {e}", r.package, r.directory.display()), vec![])
+        })?;
+    }
+    let node = Node::read_editable(&directory, control).map_err(|mut e| {
         let mut diagnostics = Diagnostics::new();
         for d in e.diagnostics.into_vec() {
             diagnostics.push(d.with_note(format!(
@@ -180,7 +185,10 @@ pub(crate) fn apply(mut original: Graph, requested: &[Replacement]) -> Result<Gr
                 vec![],
             ));
         }
-        let (directory, node) = read_replacement(r, &original.nodes[&root])?;
+        let root_node = &original.nodes[&root];
+        let control = original.source_lock.as_ref().filter(|lock| lock.is_editable())
+            .map(|_| root_node.directory.as_path());
+        let (directory, node) = read_replacement(r, root_node, control)?;
         displaced.insert(
             r.package.clone(),
             original.nodes.get(&r.package).map(|old| Displaced {
@@ -271,7 +279,14 @@ pub(crate) fn apply(mut original: Graph, requested: &[Replacement]) -> Result<Gr
                 }
                 let node = &nodes[&name];
                 for edge in &node.edges {
-                    if nodes.contains_key(&edge.package) {
+                    if let Some(target) = nodes.get(&edge.package) {
+                        if lock.is_editable() && !directories.contains_key(&edge.package) {
+                            if let Err(problem) = check_mixed_source(
+                                &lock, &nodes[&root].directory, node, edge, target,
+                            ) {
+                                unselected.push(format!("{}: {problem}", declaration(node, edge)));
+                            }
+                        }
                         stack.push(edge.package.clone());
                     } else {
                         unselected.push(format!(
@@ -287,15 +302,20 @@ pub(crate) fn apply(mut original: Graph, requested: &[Replacement]) -> Result<Gr
                 return Err(unused(name, &unselected));
             }
             if !unselected.is_empty() {
-                return Err(refusal(
+                let message = if lock.is_editable() {
+                    format!(
+                        "--replace cannot be applied to editable root `{root}`: dependency declarations differ from the sources selected by {}; nothing is acquired under --replace",
+                        sources::LOCK_FILE
+                    )
+                } else {
                     format!(
                         "--replace cannot be applied to pinned root `{root}`: {} {} a package that {} does not select; nothing is acquired under --replace",
                         unselected.len(),
                         if unselected.len() == 1 { "declaration selects" } else { "declarations select" },
                         crate::sources::LOCK_FILE
-                    ),
-                    unselected.into_iter().chain([context]).collect(),
-                ));
+                    )
+                };
+                return Err(refusal(message, unselected.into_iter().chain([context]).collect()));
             }
             let mut read = |logical: &Path| {
                 let name = logical.to_str().expect("package names are ASCII");
@@ -363,4 +383,61 @@ pub(crate) fn apply(mut original: Graph, requested: &[Replacement]) -> Result<Gr
         })
         .collect();
     Ok(graph)
+}
+
+/// Resolve surviving declarations against the same directories and logical siblings
+/// as the reviewed graph. Edges to replacements have already selected their directory.
+fn check_mixed_source(
+    lock: &sources::SourceLock,
+    control: &Path,
+    node: &Node,
+    edge: &Edge,
+    target: &Node,
+) -> Result<(), String> {
+    match &edge.requested {
+        DependencyRequest::Registry(req) => {
+            let registry = &lock
+                .registry
+                .as_ref()
+                .expect("editable lock has a registry")
+                .name;
+            if &req.registry != registry || !lock.packages.contains_key(&edge.package) {
+                return Err(format!(
+                    "{} does not select `{}` from registry `{}`",
+                    sources::LOCK_FILE,
+                    edge.package,
+                    req.registry
+                ));
+            }
+            if !lock
+                .edges
+                .values()
+                .any(|requests| requests.get(&edge.package) == Some(&edge.requested))
+            {
+                return Err(format!(
+                    "{} has no matching request for `{}` from registry `{}` with range {:?}",
+                    sources::LOCK_FILE,
+                    edge.package,
+                    req.registry,
+                    req.version
+                ));
+            }
+        }
+        DependencyRequest::Path(path) if lock.packages.contains_key(&edge.package) => {
+            super::graph::catalog_path(Path::new(&node.manifest.name), &edge.package, path)?;
+        }
+        DependencyRequest::Path(path) => {
+            let path = node.directory.join(path);
+            let actual = sources::check_editable_path(control, &path)?;
+            if actual != target.directory {
+                return Err(format!(
+                    "path selects {}, expected editable package `{}` at {}",
+                    actual.display(),
+                    edge.package,
+                    target.directory.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
