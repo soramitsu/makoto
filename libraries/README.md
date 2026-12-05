@@ -40,6 +40,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [hex](https://github.com/soramitsu/makoto-hex) | Lowercase and uppercase hexadecimal encoding, mixed-case decoding and invalid-digit positions. |
 | [hkdf](https://github.com/soramitsu/makoto-hkdf) | HKDF-SHA-256 extraction and expansion through 8,160 bytes. |
 | [hmac](https://github.com/soramitsu/makoto-hmac) | HMAC-SHA-256 generation and full-tag comparison. |
+| [http](https://github.com/soramitsu/makoto-http) | HTTP status classes, canonical three-digit statuses and bounded header-name and header-value validation. |
 | [httparse](https://github.com/soramitsu/makoto-httparse) | Bounded HTTP/1 response headers, fixed and chunked entity framing, media type offsets and hexadecimal chunk sizes. |
 | [iroha](https://github.com/soramitsu/makoto-iroha) | Native authenticated Torii reads, segmented bodies, signed Norito queries for original holdings, asset definitions and governance Parameters, and signed requests for individual State rows and ordered batches. |
 | [iroha_config](https://github.com/soramitsu/makoto-iroha-config) | SoraNet puzzle, ticket, work capacity and revocation configuration. Reads observer identities, trusted source endpoints, genesis pins and negotiated capabilities from the operator configuration. Derives the SORA Nexus deployment policy from the genesis fee policy and supported operator settings, including AXT timing, retention and auditing. |
