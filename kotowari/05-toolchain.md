@@ -370,11 +370,17 @@ from the captured inputs.
 | editable, no source lock | the root and every package reachable by path declarations; a registry declaration needs a selection |
 | editable, format 3 lock | the editable closure checked against the lock, and each selected object rehashed with its version and edges |
 | pinned control directory, bundle or release `<name>.sources` | the canonical format 1 or 2 lock and its authenticated reachable objects |
-| any of these with a pinned subject `NAME` | the subgraph of the lock reachable from `NAME` along its recorded edges, rooted at `NAME`, with the exact pins and versions; a format 3 lock needs only that pinned subgraph |
+| any of these with a pinned subject `NAME` | the subgraph of the lock reachable from `NAME` along its recorded edges, rooted at `NAME`, with the exact pins and versions; a format 3 lock needs only itself and that pinned subgraph, not the editable root's manifest |
 
-A URL, bare coordinates, a registry range, a file (an artifact or an Ofuda), an entry of an
-object store, a manifest beside a format 1 or 2 lock, missing or inconsistent sources and an
-unsupported edition are refused, as is a subject that is editable or absent.
+A URL, bare coordinates, a registry range, a file (an artifact or an Ofuda), any path in or
+under an object store entry `objects/<64 lowercase hex digits>` (with or without a lock beside
+the store), a manifest beside a format 1 or 2 lock, an object store of a pinned lock that is
+not an ordinary directory (as `bundle verify` checks it), missing or inconsistent sources and
+an unsupported edition are refused. A subject is refused when it is editable or absent, or
+when the lock's recorded edges do not reach it from the lock's root or, in format 3, from one
+of its editable packages; that check reads only the lock. The capture uses the ordinary
+package scan, which reads `Kamotsu.lock` wherever a package has one; those bytes enter no
+closure identity, and only the root's are used, by `test --bounds` for admission.
 
 The closure record is `{root, kind, version, nodes}`. `kind` is `binary` or `library`.
 Each node, sorted by name, is `{name, version, source, policy, modules, edges}`: `source` is
@@ -406,29 +412,43 @@ the active lock holds it), fails each case that forces it at stage `floor` with 
 
 With one or more ranges the root needs its active selection and `--index` with that
 selection's index: its registry and digest must match the lock, as must `--expect-index` when
-given, and every locked record must still be in it. Each case solves afresh offline with the
+given, and every locked record must still be in it. A start that fails these checks, for
+example because a record of the active lock is not in the index, is a start error (`K0003`,
+exit 1) before any case; `K0508` at stage `floor` is for a floor of a valid starting
+selection. A `--pin` that names an editable package of the closure is refused the same way,
+because an editable name is not a pin (D-107). Each case solves afresh offline with the
 ordinary resolver. Its exact pins are its floors and every `--pin`; a `--pin` that differs
 from a forced floor fails the case. A format 2 root keeps its version and Git pin. A package
-reached through a path declaration of a selected package, with no range from the root and no
-pin, keeps its starting version and pin, also when the path edge appears only after an older
-candidate was chosen; without a starting binding the case fails with `K0509` and names
-`--pin NAME=VERSION`. Everything else is chosen newest non-yanked release first, with
-backtracking. A starting package or a `--pin` that the case does not reach imposes nothing. A
-release missing from the object store comes from the local Git checkout beside the index file
-and is authenticated as `fetch` does; nothing uses the network.
+that a path declaration of a selected package reaches, and that neither a root range nor a
+pin reaches, keeps its starting version and pin, also when a range from another package
+reaches it too and when the path edge appears only after another candidate was chosen;
+without a starting binding the case fails with `K0509` and names `--pin NAME=VERSION`.
+Everything else is chosen newest non-yanked release first, with backtracking; a locked
+package's exact starting release stays a candidate even when yanked, and a completed
+selection may keep a yanked release only where it holds it as above (or as the pinned root),
+so the search order never decides whether a held yanked release survives. A starting package
+or a `--pin` that the case does not reach imposes nothing. A release missing from the object
+store comes from the local Git checkout beside the index file and is authenticated as `fetch`
+does; nothing uses the network. A missing Git executable fails the case at `resolve` with
+exit 1, as `fetch` and `update` report it.
 
 Each solved case's canonical lock is written, before compiling, to
 `target/kamotsu/bounds/v1/<run>/one/<hex>/Kamotsu.sources.lock` (`<hex>` is the lowercase
-hexadecimal of the package name's bytes) or `…/<run>/joint/Kamotsu.sources.lock`, through a
-temporary file and a rename. An existing file must hold the same bytes, or the case fails with
-`K0509`. `<run>` is the hexadecimal of `H("makoto.bounds-run.v1", [closure, index, proof_lock,
-toolchain_build, pins])`, with the root's frozen closure identity, the index digest, the digest
-of the root's `Kamotsu.lock`, the toolchain build digest and the `--pin` map, absent values
-`null`. The case then compiles the graph reconstructed from exactly that lock and the editable
-buffers frozen once, checks that its selection digest is the written file's, admits the package
-with ordinary compiler checking and runs its tests and examples in the interpreter. A failure
-there is `K0510` at stage `check` or `test`. Every case runs, also after a failure. Neither
-`Kamotsu.sources.lock` nor `Kamotsu.lock` is written.
+hexadecimal of the package name's bytes) or `…/<run>/joint/Kamotsu.sources.lock`. The bytes
+are staged in a private directory beside the file and linked to its name, which never
+replaces a file there: a file that an earlier or a concurrent run published must hold the same
+bytes, or the case fails with `K0509`. `<run>` is the hexadecimal of
+`H("makoto.bounds-run.v1", [closure, source_lock, index, proof_lock, toolchain_build, pins])`,
+with the root's frozen closure identity, the digest of the active `Kamotsu.sources.lock`, the
+index digest, the digest of the root's `Kamotsu.lock`, the toolchain build digest and the
+`--pin` map, absent values `null`; two selections of one compiled closure with different pins
+or root request run in different directories. The case then compiles the graph
+reconstructed from exactly that lock and the buffers frozen once (the editable packages, and
+for a pinned root the root's `Kamotsu.lock` bytes captured with the closure, which the case
+does not read again), checks that its selection digest is the written file's, admits the
+package with ordinary compiler checking and runs its tests and examples in the interpreter. A
+failure there is `K0510` at stage `check` or `test`. Every case runs, also after a failure.
+Neither `Kamotsu.sources.lock` nor `Kamotsu.lock` is written.
 
 A root without direct ranges takes no `--index`, `--expect-index` or `--pin`: it checks and
 tests its active selection once as `joint`, which records that lock (format 1, 2 or 3) or, for
@@ -436,11 +456,13 @@ a root without a source lock, `null`.
 
 Each case gives a `bounds_case` record: `case` (`one` or `joint`), `package` (null for
 `joint`), `floors` (each forced package's floor, or null), `lock` (the digest of the written
-file) and `lock_path` (null when unsolved), `stage` (`floor`, `resolve`, `check`, `test` or
-`done`), `passed` and `reason`. A `bounds` record closes the run: `root`, `run`, `index`,
-`cases` (the count), `passed` and `closure`. The exit status is 0 when every case passes, 3
-when every failure is infrastructure (an inconclusive proof or an unavailable tool), and 1
-otherwise. `--native`, `--replace`, workspace selection and plan approval are usage errors.
+file) and `lock_path` (both null when unsolved and for a root without a source lock), `stage`
+(`floor`, `resolve`, `check`, `test` or `done`), `passed` and `reason`. A `bounds` record
+closes the run: `root`, `run`, `index`, `cases` (the count), `passed` and `closure`. The exit
+status is 0 when every case passes, 3 when every failure is infrastructure, and 1 otherwise;
+status 3 is for unavailable proof or native infrastructure that check and test report.
+`--native`, `--replace`, workspace selection and plan approval are usage errors; usage errors
+from the argument parser print the usual help, as for every other command.
 <!-- end milestone 8, package B -->
 
 <!-- milestone 8, package C: compatibility certificates -->

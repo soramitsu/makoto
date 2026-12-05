@@ -330,7 +330,7 @@ impl SourceLock {
         lines.join("\n")
     }
 
-    pub(super) fn check_layout(&self, control: &Path) -> Result<(), String> {
+    pub(crate) fn check_layout(&self, control: &Path) -> Result<(), String> {
         let path = control.join("Kamotsu.toml");
         match fs::symlink_metadata(&path) {
             Ok(_) if !self.is_editable() => Err(format!(
@@ -414,6 +414,25 @@ impl SourceLock {
                     "{LOCK_FILE} edges for `{name}` differ from its pinned Kamotsu.toml"
                 )));
             }
+        }
+        Ok(graph)
+    }
+
+    /// [`Self::checked_graph`] of a pinned lock (format 1 or 2) whose root proof lock is
+    /// given as bytes instead of read from a control directory: `test --bounds` gives every
+    /// case the bytes it captured once.
+    pub(crate) fn checked_pinned_graph(
+        &self,
+        store: &Path,
+        proof_lock: Option<&[u8]>,
+    ) -> Result<graph::Graph, LoadError> {
+        if self.is_editable() {
+            return Err(LoadError::source("format 3 requires an editable root directory"));
+        }
+        let mut graph = self.checked_graph(store, None)?;
+        if let Some(bytes) = proof_lock {
+            let root = graph.nodes.get_mut(&self.root).expect("a pinned graph holds its root");
+            root.snapshot = root.snapshot.clone().with_lock(bytes.to_vec());
         }
         Ok(graph)
     }

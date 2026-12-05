@@ -711,9 +711,12 @@ it, the comparison reports that example as invalidated.
 
 - **D-121. A projection follows the lock, not a new resolution.** The subgraph of a
   pinned subject is the set its recorded edges reach, with the lock's exact pins and
-  versions. Every object is rehashed and its manifest requests compared with the
-  recorded edges. No editable directory is opened, so a format 3 lock projects
-  without its editable checkouts. Rejected: writing a projected lock with
+  versions; the subject itself must be reached by those edges from the lock's root or,
+  in format 3, from an editable package, which roots the pinned subgraphs (a format 3
+  lock already requires every record to be reachable from its root, so the two starts
+  agree there). Every object is rehashed and its manifest requests compared with the
+  recorded edges. No editable directory or manifest is opened, so a format 3 lock
+  projects without its editable checkouts. Rejected: writing a projected lock with
   `root_requirement = "=VERSION"`; the request is used only inside the traversal
   that checks versions and ranges, and no projected lock exists.
 
@@ -725,11 +728,16 @@ it, the comparison reports that example as invalidated.
   successor of a strict `>` bound.
 
 - **D-123. A bounds case holds only what it cannot choose.** It keeps a pinned root's
-  version and Git pin and the starting binding of a package that only path
-  declarations reach; every other package is chosen afresh. A path edge found after
+  version and Git pin and the starting binding of a package that a path declaration
+  reaches and neither a root range nor a pin does (a range from another package may
+  reach it as well); every other package is chosen afresh. A path edge found after
   a fresh choice turns that choice into a conflict, so the search backtracks to the
-  starting binding. A `--pin` that a case does not reach imposes nothing, because one
-  set of pins applies to cases that reach different graphs. Rejected: holding every
+  starting binding. That binding may be yanked, so a locked package's exact starting
+  release stays a candidate while backtracking, and a completed selection may keep a
+  yanked release only where it holds it; the order in which the search meets the path
+  declaration decides nothing. A `--pin` that a case does not reach imposes nothing,
+  because one set of pins applies to cases that reach different graphs; a `--pin`
+  naming an editable package is refused before any case (D-107). Rejected: holding every
   starting pin, which tests the lock instead of the floor, and the update rule that
   refuses an unreached pin.
 
@@ -740,16 +748,21 @@ it, the comparison reports that example as invalidated.
   the case at stage `resolve` without a solve.
 
 - **D-125. Case locks are kept and never replaced.** Each lock is written under
-  `target/kamotsu/bounds/v1/<run>/` through a private staging directory and a rename.
-  `<run>` binds the closure identity, the index digest, the root's proof lock digest,
-  the toolchain build and the `--pin` map, in that order. An existing file must hold
-  the same bytes. Rejected: overwriting, which would hide inputs that changed outside
-  the run identity, and cleaning up, because the locks reproduce the cases. A root
-  without ranges records its active lock's bytes as the joint lock.
+  `target/kamotsu/bounds/v1/<run>/` through a private staging directory and a hard link
+  to its name, which fails instead of replacing a file there, also when two runs race.
+  `<run>` binds the closure identity, the active source lock's digest, the index digest,
+  the root's proof lock digest, the toolchain build and the `--pin` map, in that order.
+  An existing file must hold the same bytes. Rejected: overwriting, which would hide
+  inputs that changed outside the run identity; a rename, which replaces a file that a
+  concurrent run published after this one found the name free; and cleaning up,
+  because the locks reproduce the cases. A root without ranges records its active
+  lock's bytes as the joint lock.
 
 - **D-126. A case compiles exactly its recorded lock.** A format 3 case completes the
   frozen editable closure with the case lock; a format 2 case rebuilds the pinned graph
-  from it, with the control directory's proof lock. The graph's and the compiled
+  from it with the root's proof lock bytes captured at the freeze and never reads
+  `Kamotsu.lock` again, so every case admits under the proof inputs the run identity
+  names. The graph's and the compiled
   package's selection digests must equal the written file's. Admission is ordinary
   `compiler::check`, and the tests run through the loaded-package portion of `test`,
   so no lock is written. New objects may enter the control directory's object store
@@ -765,9 +778,14 @@ it, the comparison reports that example as invalidated.
   `--member`, `--expect-plan` and `--plan-file` are usage errors (`K0001`). Rejected:
   `K0006` for `--replace`, whose message lists `test` among the commands that accept it.
 
-- **D-128. The run names its closure.** The `bounds` record carries `closure`, the
-  frozen closure identity, beside `root`, `run`, `index`, `cases` and `passed`, so a
-  floor run can be matched with the closure a compatibility certificate names.
+- **D-128. The run names its closure and its selection.** The `bounds` record carries
+  `closure`, the frozen closure identity, beside `root`, `run`, `index`, `cases` and
+  `passed`, so a floor run can be matched with the closure a compatibility certificate
+  names. The run identity also binds the active source lock's digest (null without
+  one), after the closure: two locks that select the same compiled closure with
+  different pin metadata or root request start from different selections, so their
+  cases run in different directories. Rejected: the closure alone, under which such
+  runs share case files.
 <!-- end milestone 8, package B -->
 
 <!-- milestone 8, package C: compatibility certificates (D-130 to D-139) -->
