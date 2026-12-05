@@ -791,7 +791,7 @@ it, the comparison reports that example as invalidated.
   runs share case files.
 <!-- end milestone 8, package B -->
 
-<!-- milestone 8, package C: compatibility certificates (D-130 to D-139) -->
+<!-- milestone 8, package C: compatibility certificates (D-130 to D-139, D-149 to D-151) -->
 - **D-130. Compatibility is directional.** Compare two frozen closures of one
   package, including same-version edits. A selected pinned subject is rooted at its
   own package. Both compilations consume their own captured buffers.
@@ -845,6 +845,19 @@ it, the comparison reports that example as invalidated.
   certificates. An empty valid set or an overfull directory yields unchecked.
   Conflicting valid verdicts refuse the preview. The consuming root checks its own
   module namespace after updating.
+
+- **D-149. Preserve attainable client specification policy.** Apply OLD's attained
+  example minima and sealed-contract requirement to every NEW public non-test
+  executable, including additions. A regression leaves the comparison open.
+
+- **D-150. Bound certificate input before replay.** Limit a record to 8 MiB, a
+  machine-integer binding to 39 decimal digits plus its optional sign, and an `int` or
+  `nat` binding to 1,024, which leaves room for the constants of field arithmetic.
+  Verify tuple arity before decoding its values.
+
+- **D-151. Bound preview directory scans separately from replay.** A pair can
+  have at most 16 digest-named candidates and at most 4,096 total entries.
+  Either excess gives an unchecked label with its own reason.
 <!-- end milestone 8, package C -->
 
 <!-- milestone 8, package D: compatibility labels and update policy (D-140 to D-148, D-154 to D-158) -->
@@ -956,19 +969,6 @@ it, the comparison reports that example as invalidated.
   Rejected: recording it without hashing it, which would put unreviewed content in a
   reviewed record.
 <!-- end milestone 8, package D -->
-
-- **D-149. Preserve attainable client specification policy.** Apply OLD's attained
-  example minima and sealed-contract requirement to every NEW public non-test
-  executable, including additions. A regression leaves the comparison open.
-
-- **D-150. Bound certificate input before replay.** Limit a record to 8 MiB, a
-  machine-integer binding to 39 decimal digits plus its optional sign, and an `int` or
-  `nat` binding to 1,024, which leaves room for the constants of field arithmetic.
-  Verify tuple arity before decoding its values.
-
-- **D-151. Bound preview directory scans separately from replay.** A pair can
-  have at most 16 digest-named candidates and at most 4,096 total entries.
-  Either excess gives an unchecked label with its own reason.
 
 ## Open questions for the project owner
 
