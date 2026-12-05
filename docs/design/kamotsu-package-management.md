@@ -122,6 +122,8 @@ The second command also releases a two-package fixture, runs its locked rebuild,
 
 ### Registry range qualification
 
+The [Kamotsu package tests workflow](../../.github/workflows/kamotsu-package-tests.yml) runs the registry and generator regressions on changes to the compiler, catalog and workflow. It fetches the catalog-pinned `iroha_pasta` checkout so the Vesta reproduction and access checks run alongside the local Git fixtures.
+
 The integration fixture publishes real local Git commits. Its root picks both `left` and `right`. The newest `left` wants `leaf ^2`, while `right` wants `leaf >=1.2, <2`. With `left 1.0.0` available, resolution backtracks to that release and selects `leaf 1.10.0` ahead of `1.2.0`. Reversing every package record and its field order yields the same reviewed index digest, identical source lock bytes and the same release plan digest in separate directories. The released fixture can be verified after removing its index and source checkouts.
 
 With only `left 2.0.0` available, both index orders produce the same refusal. It names `left/Kamotsu.toml [dependencies.leaf]` on the route through `root@1.0.0 -> left@2.0.0` and `right/Kamotsu.toml [dependencies.leaf]` on the route through `root@1.0.0 -> right@1.0.0`, alongside the two requirements. The failed fetch leaves the source lock absent.
