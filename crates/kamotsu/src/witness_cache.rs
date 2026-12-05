@@ -404,12 +404,21 @@ mod tests {
         other.publish(b"other").unwrap();
         let other_path = other.path.clone();
         drop(other);
-        trim(root, 0);
-        assert!(!other_path.exists());
+        // A process that another test spawns at this moment inherits the lease's
+        // descriptor until it executes. Trimming skips a busy key until a later pass.
+        let reclaimed = |path: &Path| {
+            (0..500).any(|_| {
+                trim(root, 0);
+                !path.exists() || {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    false
+                }
+            })
+        };
+        assert!(reclaimed(&other_path));
         assert_eq!(held.read().unwrap(), b"candidate");
         drop(held);
-        trim(root, 0);
-        assert!(!root.join(key.to_hex()).exists());
+        assert!(reclaimed(&root.join(key.to_hex())));
     }
 
     #[test]
