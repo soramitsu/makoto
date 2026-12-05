@@ -705,6 +705,8 @@ fn main()->u8 uses io {
 }"#,
     );
     let run = kamotsu(interpreted.path(), &["run"]);
-    assert_ne!(run.code, 0);
-    assert!(run.summary().contains("os_file_snapshot requires checked native execution"), "{}", run.summary());
+    // Proof enumeration refuses every external host operation before interpretation.
+    assert_eq!(run.code, 1, "{}", run.summary());
+    assert!(run.has_error("U0006"), "{}", run.summary());
+    assert!(run.summary().contains("external host operations: os_file_snapshot"), "{}", run.summary());
 }
