@@ -89,6 +89,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [sm3](https://github.com/soramitsu/makoto-sm3) | Incremental SM3 with bounded range updates and non-destructive finalization. |
 | [sm4](https://github.com/soramitsu/makoto-sm4) | SM4 block encryption and decryption for Iroha Crypto. Both backends reproduced the standard vector and 640 RustCrypto block results. |
 | [soranet_pq](https://github.com/soramitsu/makoto-soranet-pq) | SoraNet ML-KEM suite selection and canonical public key, expanded secret key, pair and ciphertext checks. |
+| [subtle](https://github.com/soramitsu/makoto-subtle) | Byte choices, selection and bounded authentication-tag checks used by SoraNet records and IVM authenticated decryption. |
 | [tempfile](https://github.com/soramitsu/makoto-tempfile) | Exclusively creates a named staging file, writes and syncs its initialized bytes, and installs it without replacing a pre-existing destination. Used for durable observer evidence. |
 | [toml](https://github.com/soramitsu/makoto-toml) | Bounded TOML 1.1 configuration reader with typed values, namespace validation and original value spans. |
 | [unicode_ident](https://github.com/soramitsu/makoto-unicode-ident) | Unicode 18 XID_Start and XID_Continue over the full scalar range. |
