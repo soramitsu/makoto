@@ -280,10 +280,13 @@ fn a_strict_library_is_enforced_inside_a_legacy_consumer() {
     let l = write(tmp.path(), "l", true, &["b"], l_impl);
     let x = write(tmp.path(), "x", false, &["l"], &[("src/main.mkt", "fn main() -> u8 { l::L }\n")]);
     refused(&l, "K0008", "the library itself");
-    for command in ["check", "run"] {
-        let run = kamotsu(&x, &[command]);
-        assert_eq!(run.code, 1, "{command}: {}", run.summary());
-        assert_eq!(run.errors(), ["K0008"], "{command}: {}", run.summary());
+    // Every command that compiles the graph refuses before it proves, builds or runs anything.
+    let commands: [&[&str]; 6] = [&["check"], &["run"], &["build"], &["test"], &["prove"], &["build", "--release"]];
+    for command in commands {
+        let run = kamotsu(&x, command);
+        assert_eq!(run.code, 1, "{command:?}: {}", run.summary());
+        assert_eq!(run.errors(), ["K0008"], "{command:?}: {}", run.summary());
+        assert!(run.record("witness-cache").is_none(), "{command:?}: {}", run.summary());
         let d = run.messages.iter().find(|m| m["code"] == "K0008").unwrap();
         assert_eq!(d["location"]["file"], "dependencies/l/src/l.mkt");
         let message = d["message"].as_str().unwrap();
