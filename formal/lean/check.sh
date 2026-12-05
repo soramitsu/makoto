@@ -26,6 +26,9 @@ lake env leanchecker audit.ParallelMap
 lake env lean -DwarningAsError=true -o .lake/build/lib/lean/audit/ParallelChunkWords.olean audit/ParallelChunkWords.lean
 lake env leanchecker audit.ParallelChunkWords
 python3 -B audit/parallel_dispatch.py
+python3 -B audit/parallel_guards.py
+python3 -B audit/parallel_shift_guards.py
+python3 -B audit/parallel_lanes.py
 lake env lean -DwarningAsError=true -o .lake/build/lib/lean/audit/Crc64Copy.olean audit/Crc64Copy.lean
 lake env leanchecker audit.Crc64Copy
 python3 audit/check_norito_crc16.py

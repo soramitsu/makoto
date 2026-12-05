@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE.parent))
 from flow import linkage, signed, words
 from macho import Image, require
 from norito import digest, sha, write_json
-from faults import remaining, scalar_windows, selection, utf_path
+from faults import format_faults, utf_entry_faults, literal_parse_fault, frame_copy_windows, header_write_faults, crc_window, prefix_write_faults, writer_callers, field_windows, iterator_windows, open_windows, remaining, scalar_windows, selection, utf_path, word_windows
 
 FORMAL = HERE.parents[1] / "lean"
 STATUS = {"bounds": 101, "overflow": 102, "div_zero": 103, "shift": 104, "unreachable": 105}
@@ -163,7 +163,7 @@ def proof(image, corefile, ofuda, out):
             )
             owners[helper] = fid
     cstr = img._section("__TEXT", "__cstring")
-    lines = ["import ArrayGuards", "import UtfPath", "import ScalarWindows", "import Lean", "open Norito.Native.Diagnostics", "namespace Candidate"]
+    lines = ["import FormatFaults", "import UtfEntryFaults", "import LiteralParseFault", "import FrameCopyFaults", "import HeaderWriteFaults", "import SpanWriteFaults", "import PrefixWriteFaults", "import SpanReadFaults", "import CrcWindow", "import OpenWindows", "import FieldWindows", "import IteratorWindows", "import ArrayGuards", "import UtfPath", "import WordWindows", "import Lean", "open Norito.Native.Diagnostics", "namespace Candidate"]
     addresses, blocks = {}, []
     for write, start in sorted(writes.items()):
         pc = write - 28
@@ -232,6 +232,42 @@ def proof(image, corefile, ofuda, out):
     scalars, scalar_sites = scalar_windows.proof(img,core,entries,addresses)
     lines.extend(scalars)
     selected += scalar_sites
+    iterators, iterator_sites = iterator_windows.proof(img,core,entries,addresses)
+    lines.extend(iterators)
+    selected += iterator_sites
+    crc, crc_sites = crc_window.proof(img,core,entries,addresses)
+    lines.extend(crc)
+    selected += crc_sites
+    prefix, prefix_sites = prefix_write_faults.proof(img,core,entries,addresses)
+    lines.extend(prefix)
+    selected += prefix_sites
+    writers, writer_sites = writer_callers.proof(img,core,entries,addresses,stubs)
+    lines.extend(writers)
+    selected += writer_sites
+    frame_copy, frame_copy_sites = frame_copy_windows.proof(img,core,entries,addresses,stubs)
+    lines.extend(frame_copy)
+    selected += frame_copy_sites
+    header, header_sites = header_write_faults.proof(img,core,entries,addresses,stubs)
+    lines.extend(header)
+    selected += header_sites
+    valid, valid_sites = utf_entry_faults.proof(img,core,entries,addresses,stubs)
+    lines.extend(valid)
+    selected += valid_sites
+    parser, parse_sites = literal_parse_fault.proof(img,core,entries,addresses)
+    lines.extend(parser)
+    selected += parse_sites
+    formatter, formatter_sites = format_faults.proof(img,core,entries,addresses,stubs)
+    lines.extend(formatter)
+    selected += formatter_sites
+    openings, open_sites = open_windows.proof(img,core,entries,addresses)
+    lines.extend(openings)
+    selected += open_sites
+    fields, field_sites = field_windows.proof(img,core,entries,addresses,stubs)
+    lines.extend(fields)
+    selected += field_sites
+    scalar_words, word_sites = word_windows.proof(img,core,entries,addresses)
+    lines.extend(scalar_words)
+    selected += word_sites
     utf, utf_linked = utf_path.proof(img,core,entries,addresses)
     lines.extend(utf)
     selected += utf_linked
@@ -262,11 +298,11 @@ def proof(image, corefile, ofuda, out):
               '      unless #[`Classical.choice,`Quot.sound,`propext].contains ax do throwError "unexpected proof dependency {ax}"']
     lines.append("end Candidate")
     out.mkdir()
-    for source in ("Diagnostics.lean","Decisions.lean","ArrayGuards.lean","UtfPath.lean","ScalarWindows.lean"):
+    for source in ("Diagnostics.lean","Decisions.lean","FieldWindows.lean","ArrayGuards.lean","UtfPath.lean","ScalarWindows.lean","FormatFaults.lean","IteratorWindows.lean","OpenWindows.lean","CrcWindow.lean","SpanReadFaults.lean","PrefixWriteFaults.lean","SpanWriteFaults.lean","HeaderWriteFaults.lean","FrameCopyFaults.lean","UtfEntryFaults.lean","LiteralParseFault.lean","WordWindows.lean"):
         shutil.copyfile(HERE / source, out / source)
     (out / "Candidate.lean").write_text("\n".join(lines) + "\n")
     env = dict(os.environ, LEAN_PATH=str(out))
-    for mod in ("Diagnostics", "Decisions", "ArrayGuards", "UtfPath", "ScalarWindows", "Candidate"):
+    for mod in ("Diagnostics", "Decisions", "FieldWindows", "ArrayGuards", "UtfPath", "ScalarWindows", "FormatFaults", "IteratorWindows", "OpenWindows", "CrcWindow", "SpanReadFaults", "PrefixWriteFaults", "SpanWriteFaults", "HeaderWriteFaults", "FrameCopyFaults", "UtfEntryFaults", "LiteralParseFault", "WordWindows", "Candidate"):
         subprocess.run(
             ["lean", "-j1", "-DwarningAsError=true", "-R", out, "-o", out / (mod + ".olean"), out / (mod + ".lean")],
             cwd=FORMAL,
@@ -291,7 +327,7 @@ def proof(image, corefile, ofuda, out):
         "source_sites_with_guard_correspondence": len({b["site"] for b in blocks if b["address"] in selected_pcs}),
         "guard_correspondence_scope": {"from_entry_or_entry_prefix":len(abi_pcs), "at_UTF_loop_head":len(utf_pcs),
                                       "at_other_typed_operand_states_only":len(selected_pcs-abi_pcs-utf_pcs)},
-        "guard_rule_sha256": {f.name:sha(f.read_bytes()) for f in (HERE/"Diagnostics.lean",HERE/"Decisions.lean",HERE/"ArrayGuards.lean",HERE/"UtfPath.lean",HERE/"ScalarWindows.lean",HERE/"scalar_windows.py",HERE/"utf_path.py",HERE/"remaining.py",HERE/"selection.py",HERE/"verify.py")},
+        "guard_rule_sha256": {f.name:sha(f.read_bytes()) for f in (HERE/"Diagnostics.lean",HERE/"Decisions.lean",HERE/"FieldWindows.lean",HERE/"field_windows.py",HERE/"IteratorWindows.lean",HERE/"iterator_windows.py",HERE/"open_windows.py",HERE/"OpenWindows.lean",HERE/"CrcWindow.lean",HERE/"crc_window.py",HERE/"SpanReadFaults.lean",HERE/"PrefixWriteFaults.lean",HERE/"prefix_write_faults.py",HERE/"SpanWriteFaults.lean",HERE/"writer_callers.py",HERE/"FrameCopyFaults.lean",HERE/"frame_copy_windows.py",HERE/"HeaderWriteFaults.lean",HERE/"UtfEntryFaults.lean",HERE/"utf_entry_faults.py",HERE/"LiteralParseFault.lean",HERE/"literal_parse_fault.py",HERE/"header_write_faults.py",HERE.parent/"length_read.py",HERE/"ArrayGuards.lean",HERE/"UtfPath.lean",HERE/"ScalarWindows.lean",HERE/"scalar_windows.py",HERE/"FormatFaults.lean",HERE/"format_faults.py",HERE/"WordWindows.lean",HERE/"word_windows.py",HERE/"utf_path.py",HERE/"remaining.py",HERE/"selection.py",HERE/"verify.py")},
         "generated_proof_sha256":sha((out/"Candidate.lean").read_bytes()),
         "diagnostics_without_guard_correspondence": [b for b in blocks if b["address"] not in selected_pcs],
         "blocks": blocks,

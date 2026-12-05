@@ -32,7 +32,7 @@ structure Access where
   size : Nat
 
 def inside (cap : W) (e : Access) :=
-  !e.guard || (decide (e.offset ≤ cap) && decide (BitVec.ofNat 64 e.size ≤ cap + -e.offset))
+  !e.guard || (decide (e.offset ≤ cap) && decide (BitVec.ofNat 64 e.size ≤ cap-e.offset))
 
 theorem intact {cap : W} {es : List Access} (all : es.all (inside cap) = true)
     (e : Access) (member : e ∈ es) (used : e.guard = true)
@@ -43,7 +43,6 @@ theorem intact {cap : W} {es : List Access} (all : es.all (inside cap) = true)
     (p : W) (lo : top-8 ≤ p.toNat) (hi : p.toNat < top) (width : e.size < 2^64) (nonempty : 0 < e.size) : new p = old p := by
   have bound := List.all_eq_true.mp all e member
   simp only [inside,used,Bool.not_true,Bool.false_or,Bool.and_eq_true,decide_eq_true_eq] at bound
-  rw [← BitVec.sub_eq_add_neg] at bound
   have endBound : (BitVec.ofNat 64 e.size).toNat ≤ (cap-e.offset).toNat := bound.2
   rw [BitVec.toNat_sub_of_le bound.1,show (BitVec.ofNat 64 e.size).toNat = e.size from Nat.mod_eq_of_lt width] at endBound
   have startBound : e.offset.toNat ≤ cap.toNat := bound.1
@@ -84,7 +83,7 @@ run_cmd do
     return compile_module(part, module, source, [part])
 
 
-def project(image, core, entry):
+def project(image, core, entry, *, event_shapes=None):
     fid,(pc,body)=entry
     fn=core['fns'][fid]
     name=fn['name']['module']+'::'+fn['name']['name']
@@ -106,24 +105,27 @@ def project(image, core, entry):
     static={pc+4*i for i,w in enumerate(words(body)) if proposed_kind(w)=='indirect'}
     require(sites<=static,'spurious data store in '+name)
     events=sorted(accesses,key=lambda x:(x[0],x[1].name,x[2].name,x[3]))
+    if event_shapes is not None:
+        event_shapes.extend((pc, size) for pc, _, _, size, _ in events)
     rows='['+','.join(f'⟨{p},{g.name},{offset.name},{size}⟩' for p,g,offset,size,_ in events)+']'
     args=' '.join([*terms.vars,*(['initialBytes'] if terms.memory else []),*sorted(terms.extra_memories)])
     decl=[]
     for key,ty,expr in [('domain','Bool',domain.name),('covered','Bool',coverage.name),('events','List Access',rows)]:
         decl.append(f'def {key} {terms.binders()} : {ty} :=\n'+bindings(terms,expr))
-    # Preserve the lifter's shared SSA nodes during reflection. Expanding the
-    # List of guarded writes inside the solver duplicates large branch prefixes.
-    checks = 'true'
-    for _, guard, offset, size, _ in reversed(events):
-        valid = terms.bind(f'decide ({offset.name} ≤ {cap}) && decide (({size} : BitVec 64) ≤ {cap} + -{offset.name})', 0)
-        step = terms.bind(f'!{guard.name} || {valid.name}', 0)
-        checks = terms.bind(f'{step.name} && {checks}', 0).name
-    accepted = terms.bind(f'!{domain.name} || ({coverage.name} && {checks})', 0)
-    decl.append(f'def certificate {terms.binders()} : Bool :=\n'+bindings(terms,accepted.name))
     return (terms, cap, args, decl), dict(start=pc,machine_sha256=sha(body),
         store_pcs=sorted(sites), excluded_stores=sorted(static-visits),
         other_abi_stores=sorted((static & visits)-sites), path_events=len(events),
         finite_returns=len(returns),excluded_paths=sorted(rejected))
+
+
+def bounds_source(ns, terms, cap, args, decl):
+    claim = f'''theorem checked {terms.binders()} (h : domain {args} = true) :
+    covered {args} = true ∧ (events {args}).all (inside {cap}) = true := by
+  unfold domain at h
+  unfold covered events
+  simp only [inside,W,List.all_cons,List.all_nil,BitVec.sub_eq_add_neg] at *
+  bv_decide (config := {{binaryProofs := false, trimProofs := false, timeout := 300}})'''
+    return '\n'.join([f'namespace {ns}',MODEL,*decl,claim,f'end {ns}'])
 
 
 def prove(image, core, entry, out):
@@ -131,25 +133,96 @@ def prove(image, core, entry, out):
     name = '::'.join(core['fns'][fid]['name'][k] for k in ('module','name'))
     part = out/name.replace('::','-')
     (terms, cap, args, decl), row = project(image, core, entry)
-    ns='SlotScalar'+str(fid)
-    claim=f'''theorem certified {terms.binders()} : certificate {args} = true := by
-  unfold certificate
-  bv_decide (config := {{binaryProofs := false, trimProofs := false, timeout := 300}})
-
-theorem checked {terms.binders()} (h : domain {args} = true) :
-    covered {args} = true ∧ (events {args}).all (inside {cap}) = true := by
-  have ok := certified {args}
-  have align : certificate {args} =
-      (!domain {args} || (covered {args} && (events {args}).all (inside {cap}))) := by
-    rfl
-  simpa only [align,h,Bool.not_true,Bool.false_or,Bool.and_eq_true] using ok'''
-    source='\n'.join([f'namespace {ns}',MODEL,*decl,claim,f'end {ns}'])
-    verify(part,ns+'Proof',ns+'.certified',source,namespace_audit=True)
+    ns = 'SlotScalar'+str(fid)
+    source = bounds_source(ns, terms, cap, args, decl)
+    verify(part, ns+'Proof', ns+'.checked', source, namespace_audit=True)
     composed = join(part, ns, terms.binders(), args, cap)
     row.update(saved_bytes_sha256=composed,
                source_sha256=sha((part/(ns+'Proof.lean')).read_bytes()),
                lrat_sha256=sha((part/'refutation.lrat').read_bytes()))
     return name, row
+
+
+def certify_physical_store(part, ns, binders, args, cap, start, body, row, shapes, paths):
+    """Bind each symbolic event's width to the actual fetched store, then execute it."""
+    insns = words(body)
+    sites = [(pc, insns[(pc-start)//4]) for pc in row['store_pcs']]
+    heads = '\n'.join(f'  | {pc} => {w}' for pc, w in sites)
+    footprint = ','.join(f'({pc},{width})' for pc,width in shapes)
+    module = ns+'Native'
+    source = f"""import {ns}Spill
+import SlotScalarStore
+open {ns}
+open Norito.Release
+namespace {module}
+set_option maxRecDepth 65536
+set_option maxHeartbeats 4000000
+set_option linter.unusedVariables false
+def wordAt : Nat → Nat
+{heads}
+  | _ => 0
+def sizeAt (pc : Nat) := ((StoreEffects.decode (wordAt pc)).join).map StoreEffects.Store.width
+def footprints : List (Nat × Nat) := [{footprint}]
+theorem checkedWidths : footprints.all (fun x => decide (sizeAt x.1 = some x.2 ∧ 0 < x.2 ∧ x.2 < 2^64)) = true := by decide +kernel
+theorem nativeBytes {binders} (valid : domain {args} = true)
+    (e : Access) (member : e ∈ events {args}) (live : e.guard = true)
+    (op : StoreEffects.Store) (fetched : StoreEffects.decode (wordAt e.pc) = some (some op))
+    (regs : Nat → W) (vec : Nat → BitVec 128) (sp : W) (mem : Guards.Memory) (out top : Nat)
+    (address : StoreEffects.address op regs sp = BitVec.ofNat 64 out + e.offset)
+    (mapped : out+{cap}.toNat ≤ 2^64) (apart : out+{cap}.toNat ≤ top-8 ∨ top ≤ out)
+    (p : W) (lo : top-8 ≤ p.toNat) (hi : p.toNat < top) :
+    StoreEffects.execute op regs vec sp mem p = mem p := by
+  have sizes : (events {args}).map (fun x => (x.pc,x.size)) = footprints := rfl
+  have shape : (e.pc,e.size) ∈ footprints := sizes ▸ List.mem_map_of_mem (f := fun x => (x.pc,x.size)) member
+  obtain ⟨matchSize,pos,small⟩ := of_decide_eq_true (List.all_eq_true.mp checkedWidths (e.pc,e.size) shape)
+  have width : op.width = e.size := by simpa [sizeAt,fetched,Option.join] using matchSize
+  have bounds := List.all_eq_true.mp (checked {args} valid).2 e member
+  simp only [inside,live,Bool.not_true,Bool.false_or,Bool.and_eq_true,decide_eq_true_eq] at bounds
+  have room : (BitVec.ofNat 64 e.size).toNat ≤ ({cap}-e.offset).toNat := bounds.2
+  rw [BitVec.toNat_sub_of_le bounds.1,show (BitVec.ofNat 64 e.size).toNat=e.size from Nat.mod_eq_of_lt small] at room
+  exact ScalarStore.byteUnchanged out top address bounds.1 (width ▸ room) (width ▸ pos) mapped apart p lo hi
+end {module}
+open Lean in
+run_cmd do
+  let allowed := #[`propext,`Quot.sound,`Classical.choice] ++ (← collectAxioms ``{ns}.checked)
+  for ax in ← collectAxioms ``{module}.nativeBytes do
+    unless allowed.contains ax do throwError "unexpected axiom {{ax}}"
+"""
+    return compile_module(part,module,source,[part,*paths])
+
+
+def physical_entries(image, core, scalar, models):
+    """Use the independently checked byte decoder in the direct-stack proof archive."""
+    out = scalar.resolve()
+    direct = models.resolve()
+    paths = [out,direct]
+    memory = compile_module(out, 'StoreEffects', (HERE/'store_effects.lean.inc').read_text(), paths)
+    common = compile_module(out, 'SlotScalarStore', (HERE/'slot_scalar_store.lean.inc').read_text(), paths)
+    raw = (out/'link-slot-scalars.json').read_bytes()
+    baseline = json.loads(raw)
+    require(baseline['image_sha256'] == sha(image.data), 'different scalar proof image')
+    done = {}
+    for fid, entry in image.core_entries(core).items():
+        name = '::'.join(core['fns'][fid]['name'][k] for k in ('module','name'))
+        if name not in baseline['entries']:
+            continue
+        part = out/name.replace('::','-')
+        shapes = []
+        (terms, cap, args, _), row = project(image,core,(fid,entry),event_shapes=shapes)
+        ns = 'SlotScalar'+str(fid)
+        previous = baseline['entries'][name]
+        require(all(previous[k] == v for k,v in row.items()) and
+                previous['source_sha256'] == sha((part/(ns+'Proof.lean')).read_bytes()) and
+                previous['saved_bytes_sha256'] == sha((part/(ns+'Spill.lean')).read_bytes()),
+                'different scalar events or compiled spill proof')
+        start, code = entry
+        # Each entry imports both the common byte model and its own scalar proof.
+        done[name] = certify_physical_store(part, ns, terms.binders(), args, cap, start, code, row, shapes, paths)
+    require(set(done) == set(baseline['entries']), 'missing physical scalar store proof')
+    record = dict(image_sha256=sha(image.data), source_receipt_sha256=sha(raw), model_sha256=memory,
+                  common_sha256=common,proofs=done)
+    write_json(out/'physical-scalar-stores.json',record)
+    return record
 
 
 def check_mutation(image, core, out):

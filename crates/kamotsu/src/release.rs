@@ -256,7 +256,7 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
             return Err(open.exit_status());
         }
     };
-    r.status("Saniwa", format!("replay accepted evidence for all {} goals", proved.g.obligations.len()));
+    r.status("Saniwa", format!("{} replay accepted evidence for all {} goals", profile.as_str(), proved.g.obligations.len()));
 
     // 4. Reproduce the release artifact.
     history.enter(Step::Native);

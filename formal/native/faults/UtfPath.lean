@@ -192,3 +192,5 @@ def utfLinks (pc helper : Nat) (chunk tail : List Nat) : Option (List Nat) := do
   return [pc+52,ret,empty,pc+332]
 
 end Norito.Native.Diagnostics
+
+

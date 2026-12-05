@@ -1,0 +1,47 @@
+import audit.NativeProof.LoopExecution
+import Lean
+open NativeProof NativeProof.LoopExecution
+
+namespace ObservedLoop
+def program : Code := @CODE@
+def statements : List AssumptionLedger.Exec := @STMTS@
+theorem assumption_free : AssumptionLedger.freeExecs statements :=
+  (AssumptionLedger.execs_exact _).mp (by rfl)
+
+@GOALS@
+
+/-- Every argument below is a value read, calculated or stored on the actual
+Core path. The initial local keeps its entry value when a fresh loop-cut
+binder is introduced. Each temporary has its own place in the emitted SSA. -/
+theorem checked (n : Int) (input : word n) : Checked program n := by
+  constructor
+  · exact ⟨input,entry n n input rfl input⟩
+  · intro i pre taken
+    exact overflow n n i (condition program n i) i input rfl input pre.1 pre.2 rfl taken rfl pre.1
+  · intro i pre taken safe
+    let val := next program n i
+    exact preserved n n i (condition program n i) i val val input rfl input pre.1 pre.2 rfl taken rfl
+      pre.1 rfl safe rfl safe
+  · intro i pre taken post
+    let val := next program n i
+    exact descent n n i (condition program n i) i val val input rfl input pre.1 pre.2 rfl taken rfl
+      pre.1 rfl post.1 rfl post.1 post.2
+  · intro i pre stopped
+    exact assertion n n i (condition program n i) input rfl input pre.1 pre.2 rfl stopped
+
+theorem all_inputs (input : BitVec 32) :
+    ∃ trace final, Run program input.toNat (first program input.toNat) trace final ∧
+      (∀ i ∈ trace, word i ∧ program.invariant.holds input.toNat i) ∧ final = 0 := by
+  apply terminates
+  apply checked
+  have bound := input.isLt
+  change input.toNat < 4294967296 at bound
+  exact ⟨Int.natCast_nonneg _,by omega⟩
+
+open Lean in
+run_cmd
+  for name in [`ObservedLoop.assumption_free, `ObservedLoop.checked, `ObservedLoop.all_inputs] do
+    for a in ← collectAxioms name do
+      unless #[`propext, `Classical.choice, `Quot.sound].contains a do
+        throwError "Unexpected assumption {a} in {name}"
+end ObservedLoop

@@ -171,7 +171,7 @@ def walk_polarities(source):
         "self.table.insert(s.clone(),self.nodes.len());}letid=self.nodes.len();self.nodes.push(s);id}"
     )
     if interner != expected:
-        raise ValueError("unsupported interning or opaque identity")
+        raise ValueError("unsupported interning or uninterpreted term identity")
     walk = method(source, "walk", "__end_of_file__")
     start = ("Term::Ite(c,a,b)|Term::CIte(_,c,a,b)|Term::Dite(_,c,a,b)|Term::CDite(_,_,c,a,b)"
              "=>{letguard=self.walk(c,depth)?;self.scoped(guard,")

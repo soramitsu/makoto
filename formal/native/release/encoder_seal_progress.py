@@ -39,6 +39,7 @@ def run(image, core, out, seal, header, control, crc):
     lines = ['import SealFrame','import Lean','namespace EncoderSeal',
              'set_option maxRecDepth 32768','set_option maxHeartbeats 0',
              f'def base := {encoder.base}',f'def raw : Array Nat := #{list(encoder.words)}',f'def callIndex := {index}',
+             'def targetPC := SealFrame.start',(HERE/'encoder_seal_machine.lean.inc').read_text(),
              (HERE/'encoder_seal_progress.lean.inc').read_text(), 'end EncoderSeal',
              'open SealPaths.Audit','open Lean in','run_cmd do',
              '  let allowed := (← collectAxioms ``SealFrame.nativeReturns) ++ #[`propext,`Classical.choice,`Quot.sound]',

@@ -15,6 +15,7 @@ fn reify(t: &Term, ids: &BTreeMap<Bid, usize>) -> Value {
         Term::BTrue | Term::BFalse => json!(["bool", matches!(t, Term::BTrue)]),
         Term::True | Term::False => json!(["prop", matches!(t, Term::True)]),
         Term::Const("Makoto.bxor") => json!(["bxor"]),
+        Term::Const("Makoto.pow2") => json!(["pow2"]),
         Term::SpecFn { module, name } => json!(["function", module, name]),
         Term::Infix(op, x, y) => {
             let tag = match op {

@@ -6,7 +6,7 @@
 //! 3. Regenerate Core, definitions, interfaces, capabilities, ledger, examples and the entire
 //!    goal list; take stage, toolchain and kernel identities from the running toolchain.
 //! 4. Compare every regenerated source, goal and toolchain field; any mismatch refuses.
-//! 5. Check the bundle's digests, replay every selected evidence object with Saniwa (no
+//! 5. Check the bundle's digests, replay every selected evidence object under the certificate's proof profile (no
 //!    cache, no search, no script), and compare statuses, axioms, dependencies and summary.
 //! 6. Evaluate the bootstrap floor, the recomputed package policy and *P* (or the built-in
 //!    strict policy), the native predicates pending.
@@ -189,6 +189,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             format!("unsupported replay profile `{}`", presented.toolchain.saniwa_profile)));
         return Outcome3::Refused { step: 4 };
     };
+    let profile_name = profile.as_str();
     let g = match profile.generate(&pkg) {
         Ok(g) => g,
         Err(d) => {
@@ -260,7 +261,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             return refusals.refused().unwrap_or(Outcome3::Inconclusive);
         }
     };
-    r.status("Saniwa", format!("prepared the regenerated replay base {}", base.digest()));
+    r.status("Saniwa", format!("prepared the regenerated {profile_name} replay base {}", base.digest()));
     let selected: Vec<Option<Vec<u8>>> =
         presented.obligations.iter().map(|o| o.evidence.and_then(|d| bundle.get(&d).map(<[u8]>::to_vec))).collect();
     let jobs = options.jobs.unwrap_or_else(prove::default_jobs);
@@ -282,7 +283,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             }
             Some(Outcome::Open { reason, diagnostic }) => refusals.refuse(
                 5,
-                Diagnostic::error(codes::VERIFY_REPLAY, o.span, format!("Saniwa did not accept the selected evidence for `{}`: {}", o.id, reason.as_str()))
+                Diagnostic::error(codes::VERIFY_REPLAY, o.span, format!("{profile_name} did not accept the selected evidence for `{}`: {}", o.id, reason.as_str()))
                     .with_note(format!("{} [{}]", diagnostic.message, diagnostic.code)),
             ),
             None => {}
@@ -432,7 +433,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     r.status(
         "Kotowari",
         format!(
-            "accepted: Ofuda {ofuda_digest}, artifact {}, policy {} — every regenerated field matched, Saniwa accepted every goal, and all three policies passed (stage S0; see the Ofuda for the trusted base and assumptions)",
+            "accepted: Ofuda {ofuda_digest}, artifact {}, policy {} — every regenerated field matched, {profile_name} accepted every goal, and all three policies passed (stage S0; see the Ofuda for the trusted base and assumptions)",
             presented.artifact.digest,
             verifier_policy.digest()
         ),

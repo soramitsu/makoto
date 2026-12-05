@@ -53,7 +53,7 @@ run_cmd
     let n := Lean.Name.str `NativeProof.GeneratedGround ("case" ++ toString i)
     for a in ← collectAxioms n do
       unless #[`propext, `Classical.choice, `Quot.sound].contains a do
-        throwError "Unexpected axiom {a} in {n}"
+        throwError "Disallowed assumption {a} in {n}"
 """
         claims.write_text(header+"\n"+generate()+terms+footer)
         env={**os.environ,"LEAN_PATH":os.pathsep.join([str(work),str(FORMAL/".lake/build/lib/lean")])}

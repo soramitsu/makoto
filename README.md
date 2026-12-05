@@ -15,18 +15,27 @@ obligations. An open obligation stops ordinary checking, building and execution.
 precondition can prove a shift count is in range for every element of an array.
 Once arithmetic safety is established, the native backend checks which elements each
 iteration reads and writes. On macOS it can split a large, independent map across cores.
+A shift count supplied at runtime can qualify in an ordinary build when it stays
+constant throughout the loop. For a 64-bit word, the compiler proves the count is
+below 64 and the emitted code checks it once before dispatch. Removing that bound
+from the mixing example stops ordinary compilation. Ordinary builds of this kind need
+a compiler built from this source. The `0.1.0-proof-compiler.4` download parallelizes
+a runtime shift count only with `--release`.
 A loop that reads an earlier iteration’s result keeps its sequential order. In a
 [checked map](examples/parallel-map/src/map.spec.mkt), the compiler proves that each output word
 equals its input plus 16. Removing one increment leaves that contract unproved and
 stops code generation.
 
-On an M4 Max, a 65,535-word mixing loop took 162 µs with automatic scheduling versus
-239 µs for the same kernel on one thread (medians over 121 runs). A separate probe
-observed four workers. The benchmark’s `--prove-result` option adds a contract specifying
-four rounds of 64-bit arithmetic for every output. The installed compiler checks it during
-ordinary Core and C emission using its embedded checker. It proves all 34 obligations
-for the scalar seed and all 39 for the paired inputs. Changing the last shift from
-31 to 30 fails compilation. [Loop, contract and benchmark](examples/norito/benchmark/README.md#single-core-and-automatic-parallel-execution)
+On an M4 Max, the compiler automatically parallelized a 65,535-word mixing loop.
+With a scalar seed, median time fell from 278 µs on one thread to 131 µs (2.12×).
+With two input slices, it fell from 289 µs to 147 µs (1.96×). Each measurement used
+121 samples and the same kernel in both modes. Both runs used `--prove-result`,
+which adds a contract specifying four rounds of 64-bit arithmetic for every output.
+Ordinary Core and C emission checked all 34 obligations for the scalar seed and all
+39 for the paired inputs. Changing the last shift from 31 to 30 fails compilation.
+An independent audit also proved that every output lane in the emitted C callback
+computes the specified result, including the scalar tail.
+[Loop, contract and benchmark](examples/norito/benchmark/README.md#single-core-and-automatic-parallel-execution)
 
 Proof search is untrusted. A release adds an *Ofuda*, which lets a third party independently
 recheck the source proofs and reproduce the artifact.
@@ -46,7 +55,7 @@ The compiler-enforced distribution is available from this checkout. On macOS or 
 run the following from the repository root. On Windows, use a Linux terminal in WSL.
 
 ```sh
-sh site/makoto-lang.org/install.sh --from-dir site/makoto-lang.org/dist/v0.1.0-proof-compiler.2
+sh site/makoto-lang.org/install.sh --from-dir site/makoto-lang.org/dist/v0.1.0-proof-compiler.4
 ```
 
 Open a new terminal and run your first program.
@@ -117,8 +126,10 @@ kamotsu verify target/release/transfer.ofuda target/release/transfer
 
 `kamotsu proof-coverage --report coverage.json` measures native replay without updating
 the lock. `kamotsu explain <obligation-id>` shows a single claim and its premises.
-The embedded checker replays all 2,804 source obligations at signed Norito revision `00df9543`. Both the native and Lean verifiers independently accepted the same 2,804 source propositions.
+Makoto replayed all 2,747 obligations on signed Norito `5d44e692`, all 2,804 on `00df9543`, and all 317 in the seven acceptance packages. A separate Lean release proved each of the same 5,868 propositions with an empty assumption ledger. Normal native builds and verification use the embedded checker.
 The [native proof task list](docs/native-proof-tasks.md) records the pins, release checks and commands to reproduce them.
+
+To check packages, inspect obligations and verify releases from Codex, [connect the local Makoto MCP server](docs/makoto-mcp.md).
 
 To inspect the Iroha source libraries, run these commands from the repository root.
 The plan shows the packages and declarations that the compiler will use. The second
@@ -126,8 +137,8 @@ command traces every path from Iroha to its selected SHA-2 library. Both work of
 before the package's proofs are complete.
 
 ```sh
-kamotsu --package libraries/norito plan --release
-kamotsu --package libraries/norito why sha2 --all-paths
+kamotsu --package libraries/iroha plan --release
+kamotsu --package libraries/iroha why sha2 --all-paths
 ```
 
 To build several independent roots, list their directories in `Kamotsu.workspace.toml`.
@@ -168,7 +179,7 @@ A pinned package can declare `codec = { registry = "example", version = "^1.2" }
 The source lock records the chosen versions. `why codec --all-paths` shows which
 manifests constrained that choice. [Registry commands and index format](kotowari/05-toolchain.md#registry-version-ranges)
 
-The catalog-pinned `iroha_pasta` package ships its own Wasm generator. Run `kamotsu --package libraries/iroha_pasta generate --check` to reproduce its Vesta source and specification. [Fresh checkout instructions](libraries/generators/iroha_pasta/README.md)
+Packages with generated source can pin a Wasm tool and declare exactly which files it reads and writes. The catalog revision of `iroha_pasta` ships its generator. Run `kamotsu --package libraries/iroha_pasta generate --check` to check that both the Vesta implementation and its contract match the Pallas sources. [Verify Vesta from a fresh checkout](libraries/generators/iroha_pasta/README.md)
 
 Ordinary compilation tries the embedded checker first. A package configured for
 the Lean-backed profile can fall back to its proof scripts and pinned Lean 4.30.0
@@ -216,7 +227,7 @@ The soundness regression fixtures of [`kotowari/06-bootstrap.md`](kotowari/06-bo
 marked, accepted) end to end.
 
 General-purpose heap allocation, generics and traits, enums with payloads, first-class
-references, user-managed threads, native library ABIs, a hosted registry, AI proof providers and verified code
+references, user-managed threads, certified native library ABIs, a hosted package registry, AI proof providers and verified code
 generation are future work. The toolchain rejects programs
 that use them rather than accepting them with weaker checking. Known limits of the bootstrap
 are listed in chapter 06 §6.

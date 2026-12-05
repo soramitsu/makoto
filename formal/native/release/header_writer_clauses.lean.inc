@@ -59,3 +59,4 @@ run_cmd do
     for ax in ← collectAxioms th do
       unless allowed.contains ax do throwError "unexpected writer proof dependency {ax}"
     logInfo "{th}: checked"
+

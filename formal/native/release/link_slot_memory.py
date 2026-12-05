@@ -77,14 +77,20 @@ def runs(start, values):
     return [(start + 4 * i, val) for i, val in enumerate(values) if not i or val != values[i-1]]
 
 
-def run(image, out):
+def compile_model(out):
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     search = [out]
     compile_module(out, 'Flow', (HERE.parent/'Flow.lean').read_text(), search)
     compile_module(out, 'GuardModel', 'import Flow\n' + (HERE/'guards.lean.inc').read_text(), search)
     compile_module(out, 'LinkRegister', (HERE/'link_register.lean.inc').read_text(), search)
-    model = compile_module(out, 'LinkSlotMemory', (HERE/'link_slot_memory.lean.inc').read_text(), search)
+    return compile_module(out, 'LinkSlotMemory', (HERE/'link_slot_memory.lean.inc').read_text(), search)
+
+
+def run(image, out):
+    out = out.resolve()
+    search = [out]
+    model = compile_model(out)
     entries, (imports, probes) = set(image.starts), linkage(image)
     fatal = sorted(pc for pc, name in imports.items() if name in ('_exit','___stack_chk_fail'))
     header = ['import LinkSlotMemory', 'open Norito.Native.Flow Norito.Release.LinkSlotMemory',

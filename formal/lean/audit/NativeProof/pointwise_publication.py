@@ -20,7 +20,7 @@ open Lean in
 def checkMapAxioms (n : Name) : Elab.Command.CommandElabM Unit := do
   for a in ← collectAxioms n do
     unless #[`propext, `Classical.choice, `Quot.sound].contains a do
-      throwError "unexpected axiom {a} in {n}"
+      throwError "disallowed assumption {a} in {n}"
 
 namespace MapPublication
 open NativeProof.PointwiseIds

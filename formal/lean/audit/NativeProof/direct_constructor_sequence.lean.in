@@ -1,0 +1,39 @@
+import audit.NativeProof.DirectConstructorSequence
+import Lean.Data.Json.Parser
+
+open Lean NativeProof NativeProof.DirectConstructorSequence
+
+def tree (nodes : List (ScalarNodes.Node (List Int))) : Nat → Nat → Option Json
+  | 0, _ => none
+  | fuel+1, id => do
+    match ← nodes[id]? with
+    | .literal b => return Json.arr #[.str "constant",toJson b]
+    | .atom row => return Json.arr #[.str "atom",toJson row]
+    | .binary .conj i j => return Json.arr #[.str "and",← tree nodes fuel i,← tree nodes fuel j]
+    | _ => none
+
+def compare (input : Json) : Except String Unit := do
+  let [.str kind,raw,k,ds,ps,expected] := (← input.getArr?).toList | throw "case shape"
+  let declarations ← (← ds.getArr?).toList.mapM fun j => do
+    let [b,carrier] := (← j.getArr?).toList | throw "declaration"
+    let [id,_] := (← b.getArr?).toList | throw "binder"
+    let some carrier := ofJson 256 carrier | throw "carrier"
+    return (← id.getNat?,carrier)
+  let positions : List Nat ← fromJson? ps
+  let some cols := project declarations positions | throw "projected position"
+  let some raw := ofJson 256 raw | throw "raw syntax depth or tag"
+  let some k := ofJson 256 k | throw "carrier depth or tag"
+  let rows := projectedRows cols k
+  let width := cols.length
+  let got := match kind with
+    | "len" => (read 128 width k rows raw).map toJson
+    | "eq" => (readPremise 128 k raw width rows (StructuralIntern.empty _)).bind
+        (fun (arena,i) => tree arena.nodes 8 i)
+    | _ => none
+  unless got == some expected do throw s!"{kind} result mismatch, expected {expected}, found {got}"
+
+def main (args : List String) : IO Unit := do
+  let [input] := args | throw (IO.userError "expected case file")
+  for line in ← IO.FS.lines input do
+    let source ← IO.ofExcept (Json.parse line)
+    IO.ofExcept (compare source)

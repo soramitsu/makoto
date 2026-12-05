@@ -17,7 +17,7 @@ theorem validFields (xs ys : List Byte) (u a : Word) :
   grind
 
 def padRead (xs : List Byte) (s : Nat) : Bool :=
-  Norito.FramePadding.loop (fun i => (atByte xs i).toUInt8) 40 (s-40)
+  Norito.FramePadding.loop (fun i => (⟨atByte xs i⟩ : UInt8)) 40 (s-40)
 
 theorem padIff (xs : List Byte) (s : Nat) (lo : 40 ≤ s) (hi : s ≤ xs.length) :
     padRead xs s = true ↔ sf_padded (X xs) s := by
@@ -32,12 +32,12 @@ theorem padIff (xs : List Byte) (s : Nat) (lo : 40 ≤ s) (hi : s ≤ xs.length)
     have eq : i.toNat=40+k := by dsimp [k];omega
     rw [← Int.toNat_of_nonneg (by omega : 0≤i),atByte_source,eq]
     change ((atByte xs (40+k)).toNat : Int) = 0
-    have eqByte : atByte xs (40+k)=0 := UInt8.ofBitVec_inj.mp read
+    have eqByte : atByte xs (40+k)=0 := congrArg UInt8.toBitVec read
     rw [eqByte];rfl
   · intro spec i active
     have v := spec.2 ((40+i:Nat):Int) ⟨by omega,by omega⟩
     rw [atByte_source] at v
-    have z : atByte xs (40+i) = 0 := BitVec.eq_of_toNat_eq (by omega)
+    have z : atByte xs (40+i) = 0 := BitVec.eq_of_toNat_eq (by change (atByte xs (40+i)).toNat = 0;omega)
     rw [z];rfl
 
 def nativeOffset (l : T_Layout) (a : Word) := offsetValue ((reg l).setWidth 32) a
@@ -59,7 +59,13 @@ def extract (raw : Reply) : HeaderRegs :=
   ⟨raw.extractLsb' 192 64,raw.extractLsb' 128 64,raw.extractLsb' 64 64,raw.extractLsb' 0 64⟩
 
 theorem extracts (tag layout size check : Word) : extract (pack tag layout size check) = ⟨tag,layout,size,check⟩ := by
-  simp [extract,pack,BitVec.extractLsb'_append_eq_ite]
+  unfold extract pack
+  congr 1 <;> ext i hi <;> simp only [BitVec.getElem_extractLsb']
+  all_goals
+    rw [BitVec.getLsbD_append (x:=(tag ++ layout) ++ size) (y:=check)]
+    simp [BitVec.getLsbD_append (x:=tag ++ layout) (y:=size),BitVec.getLsbD_append (x:=tag) (y:=layout),
+      BitVec.getLsbD_eq_getElem,hi,show ¬192+i<64 by omega,show ¬128+i<64 by omega,show ¬64+i<64 by omega,
+      show 192+i-64=128+i by omega,show 128+i-64=64+i by omega,show 64+i-64=i by omega]
 
 def bounded (xs ys : List Byte) : HeaderRegs := extract (HeaderContract.observed (atByte xs) (atByte ys)
   (BitVec.ofNat 64 xs.length) (BitVec.ofNat 64 ys.length) 67108864).2

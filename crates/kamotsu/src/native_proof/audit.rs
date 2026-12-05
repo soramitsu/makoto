@@ -4,7 +4,7 @@ use super::{lower::Formula, Branches};
 use serde_json::{json, Value};
 use std::{cell::RefCell, fs, path::PathBuf};
 use ukehi::{
-    term::{carrier_text, goal_statement, Printer, Term},
+    term::{carrier_text, goal_statement, Op, Printer, Term},
     Goal,
 };
 
@@ -37,22 +37,84 @@ fn scoped(goal: &Goal, term: &Term) -> String {
     printer.finish()
 }
 
-fn describe(goal: &Goal) -> Value {
+fn original_statement(goal: &Goal) -> (String, Vec<String>) {
     let vars: Vec<_> = goal
         .binders
         .iter()
         .map(|b| (b.bv.clone(), b.carrier.clone()))
         .collect();
     let hyps: Vec<_> = goal.hyps.iter().map(|h| h.term.clone()).collect();
-    let (statement, names) =
-        goal_statement(&vars, &hyps, &goal.claim).expect("print regenerated goal");
+    goal_statement(&vars, &hyps, &goal.claim).expect("print regenerated goal")
+}
+
+fn describe(goal: &Goal) -> Value {
+    let (statement, names) = original_statement(goal);
     let show = |term: &Term| scoped(goal, term);
     let bindings: Vec<_> = names
         .iter()
-        .zip(&vars)
-        .map(|(name, (_, ty))| json!([name, carrier_text(ty)]))
+        .zip(&goal.binders)
+        .map(|(name, b)| json!([name, carrier_text(&b.carrier)]))
         .collect();
-    json!({"statement":statement,"binders":bindings,"claim":show(&goal.claim),"hyps":hyps.iter().map(show).collect::<Vec<_>>()})
+    json!({"statement":statement,"binders":bindings,"claim":show(&goal.claim),"hyps":goal.hyps.iter().map(|h| show(&h.term)).collect::<Vec<_>>()})
+}
+
+fn scalar_carrier(t: &ukehi::term::Carrier) -> Option<&'static str> {
+    use ukehi::term::Carrier;
+    match t {
+        Carrier::Int => Some("Int"),
+        Carrier::Bool => Some("Bool"),
+        Carrier::Prop => Some("Prop"),
+        _ => None,
+    }
+}
+
+fn raw_term(t: &Term) -> Option<Value> {
+    Some(match t {
+        Term::Var(i) => json!(["Var", i]),
+        Term::Int(n) => json!(["Int", n.to_string()]),
+        Term::True => json!(["Prop", true]),
+        Term::False => json!(["Prop", false]),
+        Term::BTrue => json!(["Bool", true]),
+        Term::BFalse => json!(["Bool", false]),
+        Term::Infix(op, a, b) => json!(["Infix", format!("{op:?}"), raw_term(a)?, raw_term(b)?]),
+        Term::Not(a) => json!(["Not", raw_term(a)?]),
+        Term::BNot(a) => json!(["BNot", raw_term(a)?]),
+        Term::Neg(a) => json!(["Neg", raw_term(a)?]),
+        Term::Let(bv, k, value, body) => {
+            json!([
+                "Let",
+                bv.id,
+                scalar_carrier(k)?,
+                raw_term(value)?,
+                raw_term(body)?
+            ])
+        }
+        Term::Const(s) => json!(["Const", s]),
+        Term::SpecFn { module, name } => json!(["SpecFn", module, name]),
+        Term::Proj(x, field) => json!(["Proj", raw_term(x)?, field]),
+        Term::App(f, args) => {
+            json!([
+                "App",
+                raw_term(f)?,
+                args.iter().map(raw_term).collect::<Option<Vec<_>>>()?
+            ])
+        }
+        _ => return None,
+    })
+}
+
+/// Scalar Ukehi constructors taken from the same goal passed to ordinary replay.
+fn mixed_source(goal: &Goal) -> Option<Value> {
+    let binders: Option<Vec<_>> = goal
+        .binders
+        .iter()
+        .map(|b| Some(json!([b.bv.id, scalar_carrier(&b.carrier)?])))
+        .collect();
+    let hyps: Option<Vec<_>> = goal.hyps.iter().map(|h| raw_term(&h.term)).collect();
+    let spellings: Vec<_> = goal.binders.iter().map(|b| b.bv.spelling()).collect();
+    Some(
+        json!({"binders": binders?, "spellings": spellings, "hyps": hyps?, "claim": raw_term(&goal.claim)?}),
+    )
 }
 
 fn rows(branches: &[Vec<Vec<i128>>]) -> Value {
@@ -233,6 +295,8 @@ fn export() {
     )
     .unwrap();
     let result = json!({"id":cert.id,"digest":cert.goal,"selector":cert.translation,
+        "expected":{"id":g.obligations.list[i].id,"goal":g.bundle.goal_names[i].digest,"base":base,"profile":super::PROFILE},
+        "mixedSource":mixed_source(&g.obligations.list[i].goal),
         "goal":describe(&g.obligations.list[i].goal),"statement":g.bundle.goal_names[i].statement,
         "definitions":g.bundle.defs,"weights":cert.weights,"dags":trace.dags,"classes":trace.classes,"branches":trace.matrices[0],
         "calls":trace.calls,"kernel":kernel});
@@ -241,4 +305,114 @@ fn export() {
         serde_json::to_vec(&result).unwrap(),
     )
     .unwrap();
+}
+
+// Preserve the original hypothesis index and only descend through positive conjunctions.
+// One quantified sibling must not discard a usable sibling on the other side.
+fn record_conjuncts(index: usize, term: &Term, path: &mut Vec<u8>, out: &mut Vec<Value>) {
+    match term {
+        Term::Infix(Op::And, left, right) => {
+            path.push(0);
+            record_conjuncts(index, left, path, out);
+            path.pop();
+            path.push(1);
+            record_conjuncts(index, right, path, out);
+            path.pop();
+        }
+        leaf => {
+            if let Some(raw) = raw_term(leaf) {
+                out.push(json!([index, path, raw]));
+            }
+        }
+    }
+}
+
+fn selected_source(goal: &Goal) -> Value {
+    let (statement, names) = original_statement(goal);
+    let binders: Vec<_> = goal
+        .binders
+        .iter()
+        .map(|b| (b.bv.id, carrier_text(&b.carrier)))
+        .collect();
+    let spellings: Vec<_> = goal.binders.iter().map(|b| b.bv.spelling()).collect();
+    let raw_premises: Vec<_> = goal.hyps.iter().map(|h| raw_term(&h.term)).collect();
+    let mut conjuncts = Vec::new();
+    for (i, h) in goal.hyps.iter().enumerate() {
+        record_conjuncts(i, &h.term, &mut Vec::new(), &mut conjuncts);
+    }
+    json!({"binders":binders, "names":names, "spellings":spellings, "premises":goal.hyps.len(),
+           "statement":statement, "rawPremises":raw_premises, "conjuncts":conjuncts, "claim":raw_term(&goal.claim)})
+}
+
+/// Export the inputs of the goal and base digests before certificate selection.
+#[test]
+#[ignore = "maintainer audit of released goal identities"]
+fn export_identity_inventory() {
+    let package = PathBuf::from(std::env::var_os("MAKOTO_AUDIT_PACKAGE").unwrap());
+    let output = PathBuf::from(std::env::var_os("MAKOTO_AUDIT_TRACE").unwrap());
+    let pkg = crate::package::load(&package)
+        .unwrap_or_else(|e| panic!("{}", e.diagnostics.render(&e.map)));
+    let generated = crate::prove::generate_goals(&pkg).unwrap();
+    let statements: Vec<_> = generated
+        .obligations
+        .list
+        .iter()
+        .map(|o| {
+            let (statement, _) = original_statement(&o.goal);
+            json!([o.id, statement])
+        })
+        .collect();
+    let selected = std::env::var("MAKOTO_AUDIT_GOAL").ok().map(|id| {
+        let obligation = generated
+            .obligations
+            .list
+            .iter()
+            .find(|o| o.id == id)
+            .expect("unknown audited goal");
+        selected_source(&obligation.goal)
+    });
+    let selections = std::env::var_os("MAKOTO_AUDIT_GOALS").map(|file| {
+        let names: Vec<String> = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        let requested: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(requested.len(), names.len(), "duplicate audited goal");
+        let matrices_for = std::env::var("MAKOTO_AUDIT_SELECTOR").ok().map(|name| {
+            let selector: super::Translation = serde_json::from_value(json!(name)).unwrap();
+            let defs = ukehi::DefinitionBodies::from_program(pkg.program()).unwrap();
+            (selector, defs)
+        });
+        let mut goals = serde_json::Map::new();
+        for o in &generated.obligations.list {
+            if requested.contains(&o.id) {
+                let mut source = selected_source(&o.goal);
+                if let Some((selector, defs)) = &matrices_for {
+                    let (branches, _) = super::matrices(*selector, defs, &o.goal).unwrap();
+                    source["matrices"] = rows(&branches);
+                }
+                goals.insert(o.id.clone(), source);
+            }
+        }
+        assert_eq!(goals.len(), requested.len(), "unknown audited goal");
+        goals
+    });
+    let data = json!({"definitions": generated.bundle.defs, "statements": statements,
+        "selected": selected, "selections": selections});
+    fs::write(output, serde_json::to_vec(&data).unwrap()).unwrap();
+}
+
+mod statement_syntax;
+
+/// Compare every regenerated Ukehi term and binder with an independent statement printer.
+#[test]
+#[ignore = "maintainer audit of canonical statement syntax"]
+fn export_statement_syntax() {
+    statement_syntax::export();
+}
+
+
+mod direct_receipts;
+
+#[test]
+#[ignore = "maintainer audit of all signed direct receipts"]
+fn export_direct_receipts() {
+    direct_receipts::export();
 }

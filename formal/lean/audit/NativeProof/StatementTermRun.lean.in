@@ -1,0 +1,134 @@
+import Lean.Data.Json.Parser
+import Lean.Data.Json.Printer
+import audit.NativeProof.StatementTermCounters
+open Lean NativeProof NativeProof.StatementCarrierSource
+open NativeProof.StatementTermSource (Bv Pat Spelling Printer openB)
+
+/-! Run the generated Rust term printer on observer syntax. Every decoded value is
+re-encoded and compared with its input line, and the fuel used by the independent printer
+is compared with the depth hypothesis of `StatementTerms.goal_agrees`. -/
+
+abbrev T := StatementTermSource.Term
+
+def operators : List Operator :=
+  [.opAdd, .opSub, .opMul, .opDiv, .opMod, .opEq, .opNe, .opLt, .opLe, .opGt, .opGe, .opAnd, .opOr, .opImp,
+   .opIff]
+
+def ty : Nat → Json → Except String Ty
+  | 0, _ => throw "decoder fuel exhausted"
+  | _+1, .arr #[.str "Unit"] => pure .unit
+  | _+1, .arr #[.str "Bool"] => pure .bool
+  | _+1, .arr #[.str "Int"] => pure .int
+  | _+1, .arr #[.str "Prop"] => pure .prop
+  | left+1, .arr #[.str "List", e] => return .list (← ty left e)
+  | left+1, .arr #[.str "Option", e] => return .option (← ty left e)
+  | _+1, .arr #[.str "Named", .str m, .str n] => pure (.named m n)
+  | _+1, j => throw s!"carrier {j.compress}"
+
+def bv : Json → Except String Bv
+  | .arr #[id, .arr #[.str "Fixed", .str s]] => return ⟨← id.getNat?, .Fixed s⟩
+  | .arr #[id, .arr #[.str "Witness"]] => return ⟨← id.getNat?, .Witness⟩
+  | .arr #[id, .arr #[.str "MatchLet"]] => return ⟨← id.getNat?, .MatchLet⟩
+  | j => throw s!"binder {j.compress}"
+
+def pat : Json → Except String Pat
+  | .arr #[.str "Some", .null] => pure (.Some none)
+  | .arr #[.str "Some", b] => return .Some (some (← bv b))
+  | .arr #[.str "None"] => pure .None
+  | .arr #[.str "Ctor", .str m, .str t, .str v] => pure (.Ctor m t v)
+  | .arr #[.str "Wild"] => pure .Wild
+  | j => throw s!"pattern {j.compress}"
+
+def number (n : String) : Except String Int :=
+  match n.toInt? with
+  | some z => pure z
+  | none => throw s!"number {n}"
+
+def term : Nat → Json → Except String T
+  | 0, _ => throw "decoder fuel exhausted"
+  | _+1, .arr #[.str "Var", id] => return .Var (← id.getNat?)
+  | _+1, .arr #[.str "Const", .str n] => pure (.Const n)
+  | _+1, .arr #[.str "Hole"] => pure .Hole
+  | _+1, .arr #[.str "Ctor", .str m, .str t, .str v] => pure (.Ctor m t v)
+  | _+1, .arr #[.str "SpecFn", .str m, .str n] => pure (.SpecFn m n)
+  | _+1, .arr #[.str "Int", .str n] => return .Int (← number n)
+  | _+1, .arr #[.str "Nat", .str n] => return .Nat (← number n)
+  | _+1, .arr #[.str "True"] => pure .True
+  | _+1, .arr #[.str "False"] => pure .False
+  | _+1, .arr #[.str "BTrue"] => pure .BTrue
+  | _+1, .arr #[.str "BFalse"] => pure .BFalse
+  | _+1, .arr #[.str "Unit"] => pure .Unit
+  | left+1, .arr #[.str "Type", c] => return .Type (← ty left c)
+  | left+1, .arr #[.str "App", f, .arr xs] => return .App (← term left f) (← xs.toList.mapM (term left))
+  | left+1, .arr #[.str "Infix", .str op, a, b] => do
+    let some o := operators.find? (operatorTag · == op) | throw s!"operator {op}"
+    return .Infix o (← term left a) (← term left b)
+  | left+1, .arr #[.str "Not", a] => return .Not (← term left a)
+  | left+1, .arr #[.str "Neg", a] => return .Neg (← term left a)
+  | left+1, .arr #[.str "BNot", a] => return .BNot (← term left a)
+  | left+1, .arr #[.str "Forall", b, c, body] => return .Forall (← bv b) (← ty left c) (← term left body)
+  | left+1, .arr #[.str "Exists", b, c, body] => return .Exists (← bv b) (← ty left c) (← term left body)
+  | left+1, .arr #[.str "Let", b, c, v, body] => return .Let (← bv b) (← ty left c) (← term left v) (← term left body)
+  | left+1, .arr #[.str "Ite", c, a, b] => return .Ite (← term left c) (← term left a) (← term left b)
+  | left+1, .arr #[.str "Dite", w, c, a, b] => return .Dite (← bv w) (← term left c) (← term left a) (← term left b)
+  | left+1, .arr #[.str "CIte", k, c, a, b] => return .CIte (← ty left k) (← term left c) (← term left a) (← term left b)
+  | left+1, .arr #[.str "CDite", k, w, c, a, b] => return .CDite (← ty left k) (← bv w) (← term left c) (← term left a) (← term left b)
+  | left+1, .arr #[.str "Match", s, .arr arms] => do
+    let arms ← arms.toList.mapM fun
+      | .arr #[p, body] => return (← pat p, ← term left body)
+      | j => throw s!"match arm {j.compress}"
+    return .Match (← term left s) arms
+  | left+1, .arr #[.str "Proj", e, .str f] => return .Proj (← term left e) f
+  | left+1, .arr #[.str "StructLit", c, .arr fs] => do
+    let fs ← fs.toList.mapM fun
+      | .arr #[.str f, v] => return (f, ← term left v)
+      | j => throw s!"structure field {j.compress}"
+    return .StructLit (← ty left c) fs
+  | left+1, .arr #[.str "StructUpdate", e, .str f, v] => return .StructUpdate (← term left e) f (← term left v)
+  | left+1, .arr #[.str "ListLit", c, .arr xs] => return .ListLit (← ty left c) (← xs.toList.mapM (term left))
+  | left+1, .arr #[.str "NoneLit", c] => return .NoneLit (← ty left c)
+  | _+1, j => throw s!"term {j.compress}"
+
+def declaration (fuel : Nat) : Json → Except String (Bv × Ty)
+  | .arr #[b, c] => return (← bv b, ← ty fuel c)
+  | j => throw s!"declaration {j.compress}"
+
+def require (ok : Bool) (what : String) : IO Unit :=
+  unless ok do throw (IO.userError what)
+
+def main (args : List String) : IO Unit := do
+  let [path] := args | throw (IO.userError "expected a JSONL input")
+  let file ← IO.FS.Handle.mk path .read
+  repeat
+    let line ← file.getLine
+    if line.isEmpty then break
+    let js ← IO.ofExcept (Json.parse line)
+    -- Every nested input array opens with its own byte.
+    let fuel := line.utf8ByteSize
+    let #[bs, hs, claim] ← IO.ofExcept js.getArr? | throw (IO.userError "expected three raw inputs")
+    let bs ← IO.ofExcept bs.getArr?
+    let hs ← IO.ofExcept hs.getArr?
+    let ds ← IO.ofExcept (bs.toList.mapM (declaration fuel))
+    let ps ← IO.ofExcept (hs.toList.mapM (term fuel))
+    let c ← IO.ofExcept (term fuel claim)
+    require (ds.map StatementTermSyntax.declaration == bs.toList) "declaration encoding round trip"
+    require (ps.map StatementTermSyntax.term == hs.toList) "premise encoding round trip"
+    require (StatementTermSyntax.term c == claim) "claim encoding round trip"
+    require (ds.all fun d => StatementCarriers.height d.2 ≤ fuel) "carrier height exceeds the driver fuel"
+    require ((c :: ps).all fun t => StatementTerms.depth t ≤ fuel) "term depth exceeds the driver fuel"
+    let run := (StatementFrameSource.run openB (fun k => StatementTerms.isolate (StatementTermSource.carrier k))
+      (fun t => StatementTerms.isolate (StatementTermSource.term t)) ds ps c).run Printer.new
+    -- `StatementTermCounters.goal_mono`: no counter decreases during a successful run, so final
+    -- values below 2 ^ 32 mean that no Rust `u32` increment of this run starts at `u32::MAX`.
+    if let .ok (_, final) := run then
+      require (final.nextZ < 2 ^ 32 && final.nextWitness < 2 ^ 32 && final.nextLet < 2 ^ 32)
+        "a printer counter leaves the u32 range"
+    let rust := run.map Prod.fst
+    let independent := StatementPrinter.printGoal fuel (ds.map StatementTermSyntax.declaration)
+      (ps.map StatementTermSyntax.term) (StatementTermSyntax.term c)
+    match rust, independent with
+    | .ok (statement, names), .ok independent =>
+      require ((statement, names) == independent) "generated Rust model and independent printer differ"
+      IO.println (Json.arr #[.str statement, Json.arr (names.map Json.str).toArray]).compress
+    | .error e, .error _ => IO.println (Json.mkObj [("error", .str e)]).compress
+    | _, _ => throw (IO.userError "only one printer failed")

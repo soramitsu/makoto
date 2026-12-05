@@ -95,8 +95,9 @@ every other argument (ch. 01 §4.3).
 0.1 checks binaries and source libraries over their complete local dependency closure.
 An accepted source library carries G-Core for its functions under their preconditions.
 Its release publishes canonical Core and evidence. Every consuming binary discharges the
-caller obligations again as part of its linked program. Exporting a native library ABI to
-external callers is future work.
+caller obligations again as part of its linked program. `makotoc emit-c --library` and
+`--header` export public functions as C for external callers (ch. 05). Certifying a native
+library ABI for those callers is future work.
 
 The compiler establishes that the kernel accepted evidence for the entire regenerated goal
 list and that the source assumption ledger is empty. Independent release verification also

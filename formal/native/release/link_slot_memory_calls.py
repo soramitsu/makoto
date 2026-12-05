@@ -88,6 +88,63 @@ def propose(start, code, entries, imports, probes, sizes):
     return loans, missing, required_facts(code, labels, parents, need), owns, depths
 
 
+def verify_joint(calls, arguments, direct):
+    """Join every fixed argument of a call using the callee's full ABI size table."""
+    receipt = (calls/'link-slot-call-loans.json').read_bytes()
+    record = json.loads(receipt)
+    out = calls/'joint'
+    out.mkdir(exist_ok=True)
+    paths = [out,calls,arguments,direct]
+    model = compile_module(out, 'SlotCallJoint', (HERE/'slot_call_joint.lean.inc').read_text(), paths)
+    imports = record['proof_modules']
+    for module, expected in {**imports,'SlotCallTypes':record['abi_table_sha256'],
+                             'SlotCallLoans':record['model_sha256']}.items():
+        require(sha((calls/(module+'.lean')).read_bytes()) == expected, 'changed call proof '+module)
+    lines = ['import SlotCallJoint', *('import '+m for m in imports), 'open SlotArgumentImage',
+             'open Norito.Release.LinkSlotMemory Norito.Release.SlotArguments',
+             'open Norito.Release.SlotCallLoans Norito.Release.SlotCallJoint',
+             'set_option maxRecDepth 65536', 'set_option maxHeartbeats 8000000']
+    multiple = 0
+    controls = []
+    for row in record['routines']:
+        lines += [f"namespace Calls{row['start']}",
+                  'theorem allFixed : loans.all (complete inputSize loans) = true := by decide +kernel',
+                  '''theorem callPreservesBytes (site : Loan) (member : site ∈ loans)
+    (run : Run env f roots ⟨site.pc,d⟩ regs)
+    (mapped : ∀ s ∈ loans, s.pc = site.pc →
+        0 ≤ roots s.root+s.offset ∧ roots s.root+s.offset < 2^64)
+    (privateStack : roots 31 + limit owns ≤ top-8)
+    (separation : ∀ r, r ≠ 31 → roots r+parentSize r ≤ top-8 ∨ top ≤ roots r)
+    (effect : ∀ i, roots 31-d ≤ i →
+        (∀ r : Fin 32, 0 < inputSize site.dest r →
+          i < (regs r).toNat ∨ ((regs r).toNat : Int)+inputSize site.dest r ≤ i) → b i = a i) :
+    Norito.Release.LinkSlotMemory.savedBytes (α := BitVec 8) a b top :=
+  Norito.Release.SlotCallJoint.intact initial edges certified (List.all_eq_true.mp allFixed _ member) member run
+    mapped privateStack separation effect''',
+                  '#print axioms callPreservesBytes']
+        by_pc = {}
+        for loan in row['loans']:
+            by_pc.setdefault(loan['pc'], []).append(loan)
+        for pc, group in by_pc.items():
+            if len(group) <= 1:
+                continue
+            multiple += 1
+            for loan in group:
+                reg = loan['reg']
+                lines.append(f'example : complete inputSize (loans.filter (fun s => !(s.pc == {pc} && s.reg == {reg}))) '
+                             f'{Loan(**loan).lean()} = false := by decide +kernel')
+                controls.append(dict(pc=pc, omitted_register=reg))
+        lines.append(f"end Calls{row['start']}")
+    proof = compile_module(out, 'AllCallLoans', '\n'.join(lines)+'\n', paths)
+    require(not record['unverified_fixed_arguments'], 'incomplete fixed call argument coverage')
+    result = dict(image_sha256=record['image_sha256'], core_sha256=record['core_sha256'],
+                  source_receipt_sha256=sha(receipt), model_sha256=model, proof_sha256=proof,
+                  call_sites=record['call_sites'], arguments=record['checked_arguments'],
+                  calls_with_multiple_loans=multiple, rejected_argument_omissions=controls)
+    write_json(out/'call-footprints.json',result)
+    return result
+
+
 def run(image, corepath, direct, arguments, out):
     direct, arguments, out = direct.resolve(), arguments.resolve(), out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -140,6 +197,7 @@ def run(image, corepath, direct, arguments, out):
                   call_sites=len({s['pc'] for s in claims}), local_stack=sum(s['root']==31 for s in claims),
                   unverified_fixed_arguments=missing)
     write_json(out/'link-slot-call-loans.json', report)
+    verify_joint(out, arguments, direct)
     return report
 
 

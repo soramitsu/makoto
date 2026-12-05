@@ -81,9 +81,16 @@ fn producer_prefers_cli_then_lock_then_manifest_then_embedded_checker() {
 
     fs::remove_file(lock).unwrap();
     edit(&manifest, LEAN, "");
+    let source = pkg.join("src/main.mkt");
+    fs::write(&source, "fn main() { let x: u64 = 2; assert x < 3; }\n").unwrap();
     success(run(&pkg, &["prove"]));
     let recorded = fs::read_to_string(pkg.join("Kamotsu.lock")).unwrap();
     assert!(recorded.contains("saniwa_profile = \"makoto-linear/3\""));
+    assert!(recorded.contains("main::main#s1.assert.1"));
+    edit(&source, "x < 3", "x > 3");
+    let refused = run(&pkg, &["check"]);
+    assert_eq!(refused.code, 1, "{}", refused.summary());
+    assert!(refused.has_error("K0201"), "{}", refused.summary());
 }
 
 #[test]

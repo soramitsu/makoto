@@ -1,0 +1,94 @@
+import SignedDefs
+import audit.NativeProof.ScopedWordCore
+import Lean
+open NativeProof.ScopedWordCore
+
+namespace SignedQuotients
+
+def groupPre : Expr .truth := @groups.pre@
+def groupMeasure : Expr .num := @groups.rank@
+def groupBody : Expr .num := @groups.body@
+def groupArg : Expr .num := @groups.arg@
+def groupId := @groups.id@
+
+def varPre : Expr .truth := @var_bytes.pre@
+def varMeasure : Expr .num := @var_bytes.rank@
+def varBody : Expr .truth := @var_bytes.body@
+def varArg : Expr .num := @var_bytes.arg@
+def varId := @var_bytes.id@
+
+theorem group_guard (@groups.0@ : Int) (xs : List Int) (off : Int) (go : Calls) (e : Locals) :
+    (@groups.domain@) ↔ eval go ⟨xs,off,@groups.0@⟩ e groupPre := by rfl
+
+theorem var_guard (@var_bytes.0@ : List Int) (@var_bytes.1@ @var_bytes.2@ : Int) (go : Calls) (e : Locals) :
+    (@var_bytes.domain@) ↔ bytesOK @var_bytes.0@ ∧ eval go ⟨@var_bytes.0@,@var_bytes.1@,@var_bytes.2@⟩ e varPre := by rfl
+
+theorem group_rank (@groups.0@ : Int) (xs : List Int) (off : Int) (go : Calls) (e : Locals) :
+    (@groups.emittedrank@) = (eval go ⟨xs,off,@groups.0@⟩ e groupMeasure + 1).toNat := by rfl
+
+theorem var_rank (@var_bytes.0@ : List Int) (@var_bytes.1@ @var_bytes.2@ : Int) (go : Calls) (e : Locals) :
+    (@var_bytes.emittedrank@) = (eval go ⟨@var_bytes.0@,@var_bytes.1@,@var_bytes.2@⟩ e varMeasure + 1).toNat := by rfl
+
+theorem operands (a : Args) (go : Calls) (e : Locals) :
+    eval go a e groupArg = a.count / 128 ∧ eval go a e varArg = a.count / 128 := by exact ⟨rfl,rfl⟩
+
+noncomputable def groupCalls : Calls :=
+  fun fn a => if fn = groupId then MakotoPkg.m_payload.sf_groups a.count else 0
+noncomputable def varCalls : Calls := by
+  classical
+  exact fun fn a => if fn = varId ∧ MakotoPkg.m_payload.sf_var_bytes a.data a.offset a.count then 1 else 0
+
+noncomputable def groupStep (a : Args) (e : Locals) : Int := by
+  classical
+  exact if eval groupCalls a e groupPre then eval groupCalls a e groupBody else 0
+
+noncomputable def varStep (a : Args) (e : Locals) : Prop :=
+  (bytesOK a.data ∧ eval varCalls a e varPre) ∧ eval varCalls a e varBody
+
+theorem group_equation (a : Args) (e : Locals) : MakotoPkg.m_payload.sf_groups a.count = groupStep a e := by
+  rw [MakotoPkg.m_payload.sf_groups.eq_1]
+  simp only [groupStep, groupPre, groupBody, eval, groupCalls, groupId, dite_eq_ite]
+  rfl
+
+theorem var_equation (a : Args) (e : Locals) :
+    MakotoPkg.m_payload.sf_var_bytes a.data a.offset a.count ↔ varStep a e := by
+  classical
+  rw [MakotoPkg.m_payload.sf_var_bytes.eq_1]
+  simp [varStep,varPre,varBody,eval,assign,varCalls,varId,bytesOK,dite_eq_ite]
+
+theorem group_reached (a : Args) (e : Locals) (go : Calls) :
+    safe go (fun i b => i = groupId ∧ eval go b e groupPre ∧ rank b < rank a) a e groupBody := by
+  simp [groupId,groupBody,safe,groupPre,eval]
+  intro large
+  have q := quotient_step a {a with count := a.count/128} rfl (by omega) (by decide : (2:Int) ≤ 128)
+  exact ⟨q.1,q.2.2⟩
+
+theorem var_reached (a : Args) (e : Locals) (go : Calls) (bytes : bytesOK a.data) :
+    safe go (fun i b => i = varId ∧ (bytesOK b.data ∧ eval go b e varPre) ∧ rank b < rank a) a e varBody := by
+  simp [varId,varBody,safe,varPre,eval,assign]
+  intro lo hi
+  constructor
+  · intro _; exact ⟨lo,hi⟩
+  · intro large
+    have q := quotient_step a ⟨a.data,a.offset+1,a.count/128⟩ rfl (by omega) (by decide : (2:Int) ≤ 128)
+    exact ⟨⟨lo,hi⟩,fun _ => ⟨⟨bytes,q.1⟩,q.2.2⟩⟩
+
+theorem group_termination : @groups.statement@ := by
+  intro n lo large
+  have q := quotient_step ⟨[],0,n⟩ ⟨[],0,n/128⟩ rfl (by dsimp; omega) (by decide : (2:Int) ≤ 128)
+  exact ⟨lo,q.2.1⟩
+
+theorem var_termination : @var_bytes.statement@ := by
+  intro xs off n bytes lo index large tag
+  have q := quotient_step ⟨xs,off,n⟩ ⟨xs,off+1,n/128⟩ rfl (by dsimp; omega) (by decide : (2:Int) ≤ 128)
+  exact ⟨lo,q.2.1⟩
+
+open Lean in
+run_cmd
+  for name in [`group_guard,`var_guard,`group_rank,`var_rank,`operands,`group_equation,`var_equation,
+      `group_reached,`var_reached,`group_termination,`var_termination] do
+    for a in ← collectAxioms name do
+      unless #[`propext,`Classical.choice,`Quot.sound].contains a do
+        throwError "Unexpected assumption {a} in {name}"
+
+end SignedQuotients

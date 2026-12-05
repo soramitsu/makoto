@@ -170,6 +170,13 @@ pub fn emit(verified: &VerifiedPackage<'_>, mode: Mode) -> Result<String, Diagno
     makoto_cgen::emit_c(verified.program(), mode)
 }
 
+/// Generate the public ABI from the source library's manifest and exact checked Core.
+pub fn emit_library(verified: &VerifiedPackage<'_>, mode: Mode, header: bool) -> Result<String, Diagnostics> {
+    let modules = verified.package().manifest.library.as_ref()
+        .ok_or_else(|| crate::prove::one(codes::USAGE, "native library emission requires a [library] manifest"))?;
+    makoto_cgen::emit_library(verified.program(), mode, modules, header)
+}
+
 /// Generate C and build it under `recipe` into `out_dir`.
 pub(crate) fn build(verified: &VerifiedPackage<'_>, mode: Mode, recipe: &Recipe, out_dir: &Path) -> Result<NativeBuild, Diagnostics> {
     let c = emit(verified, mode)?;

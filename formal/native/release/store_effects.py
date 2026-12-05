@@ -48,6 +48,55 @@ def instruction(mnemonic, operands):
     return f'some ⟨{register(parts[0])},{offset},{change},{str(head in "qds").lower()},{register(src[0])},{second},{len(src)*width}⟩'
 
 
+def mutation_controls(table, out, paths):
+    """Change address scale, index extension, pair mode, and the second stored value."""
+    def select(predicate):
+        return next((pc, w) for pc, w in sorted(table.items()) if predicate(w))
+
+    # The image receipt separately identifies each decoded word with LLVM's full
+    # operands. These witnesses observe the effect of changing a real operand.
+    scale_pc, scale = select(lambda w: w & 0xffe0fc00 == 0xfc207800)
+    ext_pc, ext = select(lambda w: w & 0xffe0fc00 == 0x38204800)
+    pair_pc, pair = select(lambda w: w & 0xffc07fff == 0xa9807bfd)
+    post_pc, post = select(lambda w: w & 0xfffffc00 == 0x38001400 and (w >> 5 & 31) < 31)
+    def index_registers(word, value):
+        base, index = word >> 5 & 31, word >> 16 & 31
+        require(base != index and index < 31 and base < 31, 'unsupported address witness')
+        return f'(fun r => if r = {index} then {value} else if r = {base} then 0x100 else 0)'
+    scale_regs = index_registers(scale, 3)
+    ext_regs = index_registers(ext, 0x80000000)
+    pair_regs = '(fun r => if r = 30 then 0xc7 else 0)'
+    off = ((pair >> 15 & 127) - 128) * 8
+    require(off < 0 and 0x200 + off >= 0,'expected a negative pre-index pair')
+    tests = [
+        ('indexScale',scale_pc,scale,scale ^ (1 << 12),scale_regs,'addressOf','0x118','0x103'),
+        ('indexSign',ext_pc,ext,ext ^ (1 << 15),ext_regs,'addressOf','0x80000100','0xffffffff80000100'),
+        ('pairMode',pair_pc,pair,pair ^ (1 << 24),pair_regs,'addressOf',str(0x200+off),'0x200'),
+        ('pairSecond',pair_pc,pair,pair | (1 << 10),pair_regs,'secondByte','0xc7','0'),
+        ('postIncrement',post_pc,post,post ^ (3 << 12),'(fun _ => 0x100)','baseAfter','0x101','0x102'),
+    ]
+    sources = ['''import StoreEffects
+open Norito.Release.StoreEffects
+namespace StoreMutations
+def addressOf (w : Nat) (r : Nat → W) : Option W := do
+  let some s ← decode w | none
+  return address s r 0x200
+def baseAfter (w : Nat) (r : Nat → W) : Option W := do
+  let some s ← decode w | none
+  updatedBase s r 0x200
+def secondByte (w : Nat) (r : Nat → W) : Option (BitVec 8) := do
+  let some s ← decode w | none
+  return execute s r (fun _ => 0) 0x200 (fun _ => 0x42) (address s r 0x200 + 8)''']
+    rows = []
+    for name, pc, word, changed, regs, observe, before, after in tests:
+        rows.append(dict(name=name,pc=pc,word=word,changed_word=changed))
+        sources.append(f'theorem {name} : {observe} {word} {regs} = some {before} ∧ '
+                       f'{observe} {changed} {regs} = some {after} := by decide +kernel')
+    sources.append('end StoreMutations')
+    proof = compile_module(out,'StoreMutations','\n'.join(sources)+'\n',paths)
+    return dict(source_sha256=proof,controls=rows)
+
+
 def check(image, out, paths):
     table={pc+4*i:w for pc in image.starts for i,w in enumerate(words(image._function_bytes(pc)))}
     with tempfile.TemporaryDirectory(dir=out) as scratch:
@@ -79,4 +128,5 @@ def check(image, out, paths):
                     f'theorem decoded{i} : batch{i}.all (fun (w, want) => decide (decode w = some want)) = true := by decide +kernel'])
     src.append('end StoreImage')
     proof=compile_module(out,name,'\n'.join(src)+'\n',paths)
-    return dict(image_sha256=sha(image.data),instructions=len(seen),distinct_encodings=len(rows),stores=sum(counts.values()),by_opcode=dict(counts),source_sha256=proof)
+    tested = mutation_controls(table, out, paths)
+    return dict(image_sha256=sha(image.data),instructions=len(seen),distinct_encodings=len(rows),stores=sum(counts.values()),by_opcode=dict(counts),source_sha256=proof,mutations=tested)

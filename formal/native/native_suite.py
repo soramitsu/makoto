@@ -17,9 +17,7 @@ def proof_sources():
     lean = HERE.parent / "lean"
     files = [p for p in HERE.iterdir() if p.suffix in {".py", ".lean", ".inc", ".cpp"}]
     files.extend(p for p in (HERE / "saniwa").iterdir() if p.suffix in {".py", ".inc"})
-    files.extend([HERE / "faults/Diagnostics.lean", HERE / "faults/verify.py", HERE / "faults/selection.py",
-                  HERE / "faults/remaining.py", HERE / "faults/Decisions.lean", HERE / "faults/ArrayGuards.lean",
-                  HERE / "faults/UtfPath.lean", HERE / "faults/utf_path.py"])
+    files.extend(p for p in (HERE / "faults").iterdir() if p.suffix in {".py", ".lean"})
     files.append(ROOT / "crates/saniwa/examples/norito_native.rs")
     files.extend((lean / "audit/Norito").glob("*.lean"))
     files.extend((lean / "Makoto").rglob("*.lean"))

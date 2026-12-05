@@ -3,7 +3,7 @@
 //! The recognized body contains one destination, contiguous input streams, a chain of
 //! total elementwise operations and a unit induction step. Any extra effect,
 //! map with a remaining fault obligation, or other induction/write pattern stays scalar.
-//! A guard proves bounds and offset arithmetic for the entire nonempty range
+//! A guard checks bounds, offset arithmetic and invariant shift counts for the entire nonempty range
 //! before the first store. Overlapping streams with a displacement keep their
 //! sequential semantics. The original loop executes the last head, or all
 //! iterations if any guard fails.
@@ -16,9 +16,15 @@ use std::fmt::Write;
 /// invariants and literal constants enter the kernel from outside the loop.
 #[derive(Clone, PartialEq, Eq)]
 struct Step {
-    op: &'static str,
+    op: MapOp,
     lhs: Term,
     rhs: Term,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapOp {
+    Infix(&'static str),
+    SignedShiftRight,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -63,8 +69,8 @@ fn interleave(bits: u32, steps: &[Step]) -> bool {
     }
     let mut depths = Vec::with_capacity(steps.len());
     for step in steps {
-        let depth =
-            step.lhs.depth(&depths).max(step.rhs.depth(&depths)) + usize::from(step.op == "*");
+        let depth = step.lhs.depth(&depths).max(step.rhs.depth(&depths))
+            + usize::from(step.op == MapOp::Infix("*"));
         if depth >= 4 {
             return true;
         }
@@ -123,12 +129,11 @@ impl Kernel {
             for lane in 0..width {
                 let lhs = step.lhs.at(lane);
                 let rhs = step.rhs.at(lane);
-                writeln!(
-                    output,
-                    "        uint64_t t{n}_{lane} = ({ty})({lhs} {} {rhs});",
-                    step.op
-                )
-                .unwrap();
+                let value = match step.op {
+                    MapOp::Infix(op) => format!("{lhs} {op} {rhs}"),
+                    MapOp::SignedShiftRight => format!("mk_i_shr({lhs}, {rhs}, {}, 1)", self.bits),
+                };
+                writeln!(output, "        uint64_t t{n}_{lane} = ({ty})({value});").unwrap();
             }
         }
         let last = steps.len() - 1;
@@ -273,6 +278,13 @@ impl Kernels {
         }
         if self.0.iter().any(|k| k.grain().is_some()) {
             output.push_str(include_str!("parallel.c"));
+        }
+        // Target preludes must stay first for the closed native recipe. The scalar
+        // integer helpers are defined later, after the specialized worker bodies.
+        if self.0.iter().any(|kernel| {
+            matches!(&kernel.action, Action::Map(steps) if steps.iter().any(|s| s.op == MapOp::SignedShiftRight))
+        }) {
+            output.push_str("static inline uint64_t mk_i_shr(uint64_t, uint64_t, unsigned, int);\n");
         }
         for (i, kernel) in self.0.iter().enumerate() {
             kernel.emit(&kernel.name(i), &mut output);
@@ -635,7 +647,7 @@ impl LoopPlan {
             args.push(analysis.scalar(value, dest.elem)?);
             Action::Fill
         } else {
-            analysis.map(&operations, value, dest.elem, &mut args, mode)?
+            analysis.map(&operations, value, dest.elem, &mut args, &mut guard, mode)?
         };
         Some(Self {
             index: *index,
@@ -777,6 +789,7 @@ impl Loop<'_> {
         output: &Operand,
         ty: IntTy,
         captures: &mut Vec<String>,
+        guard: &mut String,
         mode: Mode,
     ) -> Option<Action> {
         if let [stmt] = map {
@@ -793,6 +806,7 @@ impl Loop<'_> {
         // Every accepted operation must be total and feed the final store.
         let mut terms = BTreeMap::new();
         let mut steps = Vec::new();
+        let mut guarded_counts = BTreeSet::new();
         let mut input = 0;
         for stmt in map {
             let StmtKind::Let { dst, rv } = &stmt.kind else {
@@ -811,29 +825,29 @@ impl Loop<'_> {
             // then implement the same value as the ordinary release backend.
             // Checked builds preserve the original first arithmetic fault.
             let operator = match op {
-                BinOp::Add if mode == Mode::Release => "+",
-                BinOp::Sub if mode == Mode::Release => "-",
-                BinOp::Mul if mode == Mode::Release => "*",
-                BinOp::AddWrap => "+",
-                BinOp::SubWrap => "-",
-                BinOp::MulWrap => "*",
-                BinOp::BitXor => "^",
-                BinOp::BitAnd => "&",
-                BinOp::BitOr => "|",
+                BinOp::Add if mode == Mode::Release => MapOp::Infix("+"),
+                BinOp::Sub if mode == Mode::Release => MapOp::Infix("-"),
+                BinOp::Mul if mode == Mode::Release => MapOp::Infix("*"),
+                BinOp::AddWrap => MapOp::Infix("+"),
+                BinOp::SubWrap => MapOp::Infix("-"),
+                BinOp::MulWrap => MapOp::Infix("*"),
+                BinOp::BitXor => MapOp::Infix("^"),
+                BinOp::BitAnd => MapOp::Infix("&"),
+                BinOp::BitOr => MapOp::Infix("|"),
                 BinOp::Shr | BinOp::ShlWrap | BinOp::Shl => {
                     if let Operand::Const(c) = rhs {
-                        let (amount, IntTy::U32) = c.as_int()? else { return None };
+                        let (amount, IntTy::U32) = c.as_int()? else {
+                            return None;
+                        };
                         if !(0..i128::from(ty.bits())).contains(&amount) {
                             return None;
                         }
-                    } else if mode != Mode::Release {
-                        // A checked build must report the first bad count in scalar order.
-                        return None;
                     }
                     match op {
-                        BinOp::Shr if !ty.signed() => ">>",
-                        BinOp::ShlWrap => "<<",
-                        BinOp::Shl if mode == Mode::Release => "<<",
+                        BinOp::Shr if ty.signed() => MapOp::SignedShiftRight,
+                        BinOp::Shr => MapOp::Infix(">>"),
+                        BinOp::ShlWrap => MapOp::Infix("<<"),
+                        BinOp::Shl if mode == Mode::Release => MapOp::Infix("<<"),
                         _ => return None,
                     }
                 }
@@ -859,13 +873,17 @@ impl Loop<'_> {
                 Some(Term::Invariant(format!("a{which}")))
             };
             let lhs = operand(lhs, ty)?;
-            let variable_shift = op.is_shift() && !matches!(rhs, Operand::Const(_));
-            let mut rhs = operand(rhs, if op.is_shift() { IntTy::U32 } else { ty })?;
-            if variable_shift {
-                // Only lift loop-invariant counts. Replay proves the count is in range
-                // on every admitted call. Match scalar release semantics off-domain too.
-                let Term::Invariant(count) = rhs else { return None };
-                rhs = Term::Invariant(format!("({count} & {}U)", ty.bits() - 1));
+            let mut right = operand(rhs, if op.is_shift() { IntTy::U32 } else { ty })?;
+            if let (true, Operand::Copy(id)) = (op.is_shift(), rhs) {
+                let Term::Invariant(count) = right else {
+                    return None;
+                };
+                // A foreign call can violate the proved count bound. In checked mode,
+                // keep the original iteration and fault order if any capture is out of range.
+                if mode == Mode::Checked && guarded_counts.insert(*id) {
+                    write!(guard, " && v{} < {}U", id.0, ty.bits()).unwrap();
+                }
+                right = Term::Invariant(format!("({count} & {}U)", ty.bits() - 1));
             }
             if !elementwise {
                 return None;
@@ -874,7 +892,7 @@ impl Loop<'_> {
             steps.push(Step {
                 op: operator,
                 lhs,
-                rhs,
+                rhs: right,
             });
         }
         let Operand::Copy(result) = output else {
@@ -896,7 +914,7 @@ mod tests {
     fn interleaving_tracks_multiply_depth_on_either_operand_and_bounds_code_size() {
         let mut steps = vec![
             Step {
-                op: "*",
+                op: MapOp::Infix("*"),
                 lhs: Term::Input(0),
                 rhs: Term::Invariant("7".into()),
             };
@@ -908,9 +926,9 @@ mod tests {
         steps[3].rhs = Term::Result(2);
         assert!(interleave(64, &steps));
         assert!(!interleave(32, &steps));
-        steps[2].op = "^";
+        steps[2].op = MapOp::Infix("^");
         assert!(!interleave(64, &steps));
-        steps[2].op = "*";
+        steps[2].op = MapOp::Infix("*");
         steps.resize(64, steps[0].clone());
         assert!(interleave(64, &steps));
         steps.push(steps[0].clone());

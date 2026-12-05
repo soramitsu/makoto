@@ -223,7 +223,7 @@ private theorem loop_result (p : Nat → Option Fn) (aid : Nat) (adder : p aid =
       have low := add_run p aid adder (baseFuel+21) k (d.atD k) lo x (by dsimp [baseFuel]; omega)
       rw [lowerResult p aid (baseFuel+17) k (d.atD k) _ _ d lo hi s _ low]
       by_cases ok : (addPart x k (d.atD k) lo).1 = 0
-      · simp only [ok, decide_true, ↓reduceIte, simulate, bit]
+      · simp only [ok, decide_true, ↓reduceIte, simulate, bit] 
         cases top : nonzero (part hi) with
         | false =>
           rw [skipUpper p aid (baseFuel+16)]

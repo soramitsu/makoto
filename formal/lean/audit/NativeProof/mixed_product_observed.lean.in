@@ -1,0 +1,73 @@
+import audit.NativeProof.MixedProductPremises
+
+open NativeProof NativeProof.MixedProductPremises
+
+private def decls : MixedInteger.Decls := fun j => if j < 5 then some (j,.int) else none
+private def ge (a b : MixedInteger.Expr) : MixedGoal.Formula := .input (.comparison .ge a b)
+private def claim (k : Nat) := ge (.var 2) (.lit (if k == 1 then 2 else 0))
+private def premises (k : Nat) : List MixedGoal.Formula :=
+  let a : MixedInteger.Expr := .var 3
+  let factor := match k with
+    | 3 => .bin .sub a a
+    | 4 => .bin .mul (.lit (2^126)) a
+    | _ => a
+  let other := if k == 4 then .lit 4 else if k == 5 then .lit 2 else .var 1
+  let product := ge (.bin .mul factor other) (.var 0)
+  let useful := ge (.var 2) (.lit 1)
+  match k with
+  | 0 => [useful, product]
+  | 2 => [product]
+  | _ => [product, useful]
+
+private abbrev Observation :=
+  Nat × List Bool × List Nat × List Nat × List (List (List Int)) × List Bool × List Bool × Nat
+
+private def observe (k : Nat) : Option Observation := do
+  let (mid,_) ← MixedScalar.run decls 64 (claim k) (BinderTrace.initial 5 64)
+  let (out,sts) ← MixedProductPremises.scan decls 64 (premises k) mid
+  let (width,rows) ← MixedProductPremises.translate 5 64 decls (claim k) (premises k)
+    .disabled ⟨fun _ => false, fun _ _ => false, fun _ => false⟩ 100
+  let included := sts.map fun (st : TranslateRoots.Result) => match st with | .accepted _ => true | _ => false
+  let positions := (List.range 5).filter out.used.contains
+  let columns := ScopedColumns.columns out.used
+  let cells := rows.map (List.map (fun r => (List.range (width+1)).map r))
+  let ones := rows.map (fun b => Limbs.limbCertifies b (List.replicate b.length 1) width)
+  let selected := rows.map fun (b : List Row) =>
+    let ws := if k == 3 || k == 5 then [1,0,1] else List.replicate b.length 1
+    Limbs.limbCertifies b ws width
+  return (width,included,positions,columns,cells,ones,selected,
+    (MixedProductPremises.visits (claim k) (premises k) sts).length)
+
+private def negations (k : Nat) (e : MixedInteger.Expr) : MixedInteger.Expr :=
+  k.rec e fun _ previous => .neg previous
+
+private def productAt (k : Nat) : MixedGoal.Formula :=
+  ge (.bin .mul (negations k (.var 3)) (.var 1)) (negations 160 (.var 0))
+
+private def budget (k : Nat) : Option Nat :=
+  let ps := if k < 2 then List.replicate 127 (productAt 28) ++ [productAt (25+k)]
+            else [productAt (124+k)]
+  let depths := MixedProductPremises.visits (ge (.var 2) (.lit 0)) ps (List.replicate ps.length .unsupported)
+  MixedVisitLimits.walk 0 depths
+
+private def sourceCounterexample (k : Nat) (x : Int) : Bool :=
+  let rho (pos : Nat) : BinderRead.Source Unit := .num (if pos == 2 then x else 0)
+  (MixedScalar.source decls rho (claim k) == some false) &&
+    (premises k).all (fun p => MixedScalar.source decls rho p == some true)
+
+private theorem noWeights (cells : List (List Int)) (xs : List Int)
+    (ok : cells.all (fun r => decide (0 ≤ value (Prefix.rowOf r) xs)) = true) (ws : List Nat) :
+    Limbs.limbCertifies (cells.map Prefix.rowOf) ws xs.length = false := by
+  cases h : Limbs.limbCertifies (cells.map Prefix.rowOf) ws xs.length with
+  | false => rfl
+  | true =>
+    apply False.elim
+    apply certifies_sound _ ws xs (Limbs.limbCertifies_sound _ _ _ h)
+    intro r mem
+    obtain ⟨row,inside,rfl⟩ := List.mem_map.mp mem
+    exact of_decide_eq_true (List.all_eq_true.mp ok _ inside)
+
+set_option maxRecDepth 16384
+set_option maxHeartbeats 4000000
+
+example : sourceCounterexample 1 1 && sourceCounterexample 2 (-1) := by decide +kernel

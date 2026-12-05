@@ -14,8 +14,11 @@ from macho import require
 from norito import PACKAGE, ROOT, digest, sha, snapshot_source
 
 
-def native_evidence(image, core, ofuda, work, previous=None, *, guards=False):
+def native_evidence(image, core, ofuda, work, previous=None, *, guards=False, widths=False, loops=False, padding=False, tails=False, spans=False, span_transfer=False, crc_step=False):
     """Use only after the matching capability-free source certificate has passed replay."""
+    families = [label for enabled, label in ((guards, "-guards"), (widths, "-widths"), (loops, "-loops"), (padding, "-padding"), (tails, "-tails"), (spans, "-spans"), (span_transfer, "-span-transfer"), (crc_step, "-crc-step")) if enabled]
+    require(len(families) <= 1, "choose one Saniwa evidence family")
+    mode = ("replay" if previous is not None else "produce") + "".join(families)
     work.mkdir()
     bundle = work / "native.a2.json"
     if previous is not None:
@@ -33,7 +36,7 @@ def native_evidence(image, core, ofuda, work, previous=None, *, guards=False):
                 "--example",
                 "norito_native",
                 "--",
-                ("replay" if previous is not None else "produce") + ("-guards" if guards else ""),
+                mode,
                 image,
                 core,
                 ofuda,
@@ -81,7 +84,9 @@ def run(args):
             env=dict(os.environ, KAMOTSU_JOBS=os.getenv("KAMOTSU_JOBS", "10")),
         )
         bundle, result = native_evidence(
-            image, core, ofuda, work / "native", args.evidence if args.mode == "replay" else None, guards=args.guards
+            image, core, ofuda, work / "native", args.evidence if args.mode == "replay" else None,
+            guards=args.guards, widths=args.widths, loops=args.loops, padding=args.padding, tails=args.tails, spans=args.spans,
+            crc_step=args.crc_step,
         )
         if args.mode == "produce":
             args.evidence.parent.mkdir(parents=True, exist_ok=True)
@@ -102,7 +107,14 @@ if __name__ == "__main__":
     p.add_argument("mode", choices=["produce", "replay"])
     for key in ("image", "core", "ofuda", "evidence"):
         p.add_argument("--" + key, type=Path, required=True)
-    p.add_argument("--guards", action="store_true", help="check the release epilogue and fatal branch propositions")
+    families = p.add_mutually_exclusive_group()
+    families.add_argument("--crc-step", action="store_true", help="check the signed streaming CRC byte update")
+    families.add_argument("--spans", action="store_true", help="check the stateful field and byte writer callers")
+    families.add_argument("--tails", action="store_true", help="prove linked tail-call arguments and destinations against Core")
+    families.add_argument("--padding", action="store_true", help="prove the signed SHA padding helpers")
+    families.add_argument("--widths", action="store_true", help="prove full release width and frame alignment entries")
+    families.add_argument("--loops", action="store_true", help="prove the inlined release length-counter transitions and termination")
+    families.add_argument("--guards", action="store_true", help="check the release epilogue and fatal branch propositions")
     p.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
     p.add_argument("--package", type=Path, default=PACKAGE, help="source checkout whose Ofuda is replayed")
     run(p.parse_args())

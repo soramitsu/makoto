@@ -9,15 +9,48 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from literal_io import formatter_cache
 from macho import Image, require
-from norito import sha, write_json
+from norito import digest, sha, write_json
+from release.normal_effects import proof_directory
 from release import (link_slot_memory, link_slot_memory_aliases, link_slot_memory_arguments,
                      link_slot_memory_calls, link_slot_memory_copies, link_slot_memory_header,
                      link_slot_memory_header_result, link_slot_memory_loans, link_slot_memory_tags,
                      link_slot_memory_prefixes, link_slot_memory_frame, link_slot_memory_literal, crc64_memory,
-                     link_slot_memory_arrays, link_slot_memory_scalars, link_slot_memory_sha)
+                     link_slot_memory_arrays, link_slot_memory_scalars, link_slot_memory_sha, physical_call_loans)
 
 
-def summarize(image, corepath, guards, out):
+def guard_archive(guards, image):
+    if (guards/'bodies/package-guards.json').is_file():
+        return guards
+    manifest = guards/'guards.json'
+    report = json.loads(manifest.read_bytes())
+    require(report['image_sha256'] == sha(image.data), 'guard archive belongs to another library')
+    return proof_directory(manifest, report)
+
+
+def release_binding(reportfile, image, canonical):
+    """Bind the footprint inventory to the reproduced library and certified Core."""
+    raw = reportfile.read_bytes()
+    record = json.loads(raw)
+    archive = proof_directory(reportfile, record)
+    meta = record['build']
+    source = archive/'source'
+    require(meta == json.loads((archive/'build/build.json').read_bytes()), 'changed release build receipt')
+    require(image.data == (archive/'build/library.dylib').read_bytes() and
+            record['native_a2']['image_sha256'] == meta['image_sha256'] == sha(image.data), 'release image differs')
+    require((source/'norito.core').read_bytes() == canonical and
+            meta['canonical_core'] == digest('core',canonical), 'release source differs')
+    cert = (source/'norito.ofuda').read_bytes()
+    summary = json.loads(cert)['summary']
+    require(record['all_core_entries_checked'] and
+            record['native_a2']['source_certificate'] == meta['source_certificate'] == digest('ofuda',cert) and
+            record['source_obligations'] == summary and summary['open'] == summary['assumed'] == 0 and
+            summary['total'] == summary['proved'], 'incomplete or different release source certificate')
+    return dict(release_report_sha256=sha(raw),image_sha256=meta['image_sha256'],
+                source_certificate=meta['source_certificate'],canonical_core=meta['canonical_core'],
+                source_obligations=summary)
+
+
+def summarize(image, corepath, guards, out, *, release=None, progress=None):
     core_raw = corepath.read_bytes()
     image_sum, core_sum = sha(image.data), sha(core_raw)
     # emit-core prints one LF after the exact, independently rebuilt package artifact.
@@ -27,19 +60,63 @@ def summarize(image, corepath, guards, out):
     reports = {}
     receipts = {}
     paths = dict(direct='direct-qualified/link-slot-memory.json', loans='loans/link-slot-loans.json',
-                 arguments='arguments-complete/link-slot-arguments.json', calls='calls/link-slot-call-loans.json',
-                 choices='aliases/link-slot-aliases.json', copies='copies/link-slot-copies.json',
+                 arguments='arguments-complete/link-slot-arguments.json', calls='calls-complete/link-slot-call-loans.json',
+                 joint_calls='calls-complete/joint/call-footprints.json',
+                 choices='aliases-complete/link-slot-aliases.json', copies='copies/link-slot-copies.json',
                  header='header/link-slot-header.json', result='header-result-complete/link-slot-header-result.json',
                  tags='tags/link-slot-tags.json', prefixes='prefixes/link-slot-prefixes.json',
                  frame='frame-writer/link-slot-frame-writer.json', literal='literal/link-slot-literal.json',
                  crc='crc-copy/link-slot-crc-copy.json', crc_result='crc-copy/crc64-copy-result.json', arrays='arrays/link-slot-arrays.json',
-                 scalar='scalar-writers/link-slot-scalars.json', sha='compressors/link-slot-sha.json')
+                 scalar='scalar-writers/link-slot-scalars.json', scalar_physical='scalar-writers/physical-scalar-stores.json', sha='compressor-physical/link-slot-sha.json')
     for name, relative in paths.items():
         raw = (out/relative).read_bytes()
         record = json.loads(raw)
         require(record['image_sha256'] == image_sum, f'{name} uses a different linked image')
         require(record.get('core_sha256', core_sum) in core_forms, f'{name} uses another source package')
         receipts[relative], reports[name] = sha(raw), record
+    joint = reports['joint_calls']
+    call_dir = (out/paths['joint_calls']).parent
+    require(joint['source_receipt_sha256'] == receipts[paths['calls']] and
+            joint['proof_sha256'] == sha((call_dir/'AllCallLoans.lean').read_bytes()) and
+            joint['model_sha256'] == sha((call_dir/'SlotCallJoint.lean').read_bytes()) and
+            joint['call_sites'] == reports['calls']['call_sites'] and
+            joint['arguments'] == reports['calls']['checked_arguments'],
+            'different joint call argument certificate')
+    args_dir = (out/paths['arguments']).parent
+    physical = reports['arguments']['physical_stores']
+    require(physical['proof_sha256'] == sha((args_dir/'ArgumentPhysicalStores.lean').read_bytes()) and
+            physical['store_model_sha256'] == sha((args_dir/'SlotArgumentStore.lean').read_bytes()) and
+            physical['byte_model_sha256'] == sha((args_dir/'StoreEffects.lean').read_bytes()),
+            'changed physical argument store proof')
+    compressors = (out/paths['sha']).parent
+    for mod, expected in reports['sha']['models'].items():
+        require(sha((compressors/(mod+'.lean')).read_bytes()) == expected, 'changed SHA proof model '+mod)
+    for name, row in reports['sha']['entries'].items():
+        mod, prop = row['theorem'].split('.')
+        require(prop == 'preservesSpill' and sha((compressors/(mod+'.lean')).read_bytes()) == row['source_sha256'],
+                'changed compressor store proof for '+name)
+        proof = (compressors/(mod+'.lean')).read_text()
+        imports = {line.removeprefix('import ') for line in proof.splitlines() if line.startswith('import ')}
+        parts = {key:val for key,val in reports['sha']['models'].items() if key.startswith(mod+'Part')}
+        base = mod+'Base'
+        require(parts and imports == parts.keys() and
+                row['checkpoint_modules'] == parts | {base:reports['sha']['models'][base]},
+                'incomplete compressor checkpoint evidence for '+name)
+    writers = (out/paths['scalar']).parent
+    physical_scalars = reports['scalar_physical']
+    require(physical_scalars['source_receipt_sha256'] == receipts[paths['scalar']] and
+            physical_scalars['proofs'].keys() == reports['scalar']['entries'].keys(),
+            'different physical scalar store inputs')
+    for name, row in reports['scalar']['entries'].items():
+        directory = writers/name.replace('::','-')
+        proof, = directory.glob('SlotScalar*Proof.lean')
+        joined, = directory.glob('SlotScalar*Spill.lean')
+        native, = directory.glob('SlotScalar*Native.lean')
+        require(sha(native.read_bytes()) == physical_scalars['proofs'][name], 'changed native scalar store proof')
+        require(sha(proof.read_bytes()) == row['source_sha256'] and
+                sha(joined.read_bytes()) == row['saved_bytes_sha256'] and
+                sha((directory/'refutation.lrat').read_bytes()) == row['lrat_sha256'],
+                'changed scalar store proof for '+name)
     crc = reports['crc_result']
     require(crc['symbol'] == '_mk_crc64_xz_copy' and crc['function_words']*4 ==
             len(image._function_bytes(image.address(crc['symbol']))), 'wrong hardware CRC routine')
@@ -50,6 +127,8 @@ def summarize(image, corepath, guards, out):
     require(guard_data['image_sha256'] == image_sum and
             guard_data['source_sha256'] == reports['loans']['guard_module_sha256'], 'guard body changed')
     raw_stores = {p for row in stack['routines'] for p in row['indirect_store_pcs']}
+    require(len(raw_stores) == stack['store_kinds']['indirect'] and
+            stack['instructions'] == sum(stack['store_kinds'].values()), 'incomplete physical store inventory')
     guard_stores = {p for g in guard_data['entries'] for p in raw_stores if g['save'] < p < g['check']}
     # Each group has its stated source-valid domain and writable-loan assumptions.
     # Preserve intersections so that a store covered twice is counted once.
@@ -94,31 +173,39 @@ def summarize(image, corepath, guards, out):
         emit_core_sha256=core_forms[1], entries=stack['entries'], instructions=stack['instructions'],
         store_word_counts=stack['store_kinds'], abi_loan_arguments=reports['calls']['checked_arguments'],
         abi_loan_call_sites=reports['calls']['call_sites'], unverified_fixed_abi_arguments=reports['calls']['unverified_fixed_arguments'],
+        calls_with_multiple_fixed_loans=joint['calls_with_multiple_loans'],
         indirect_store_pcs_covered=len(covered), indirect_store_pcs_open=len(unknown),
         open_in_routines_saving_lr=len(owners),
         scope='Normal Darwin arm64 execution, valid nonwrapping input and writable loans, callee and runtime effects as recorded by each theorem.',
         qualification='Saved link-register slot byte preservation on the recorded physical store and callee domains.',
         group_static_store_pcs={k:len(v) for k,v in coverage.items()}, routines=per_routine,
         receipt_sha256=receipts)
+    if release is not None:
+        summary['verified_release'] = release_binding(release, image, package_bytes)
+    if progress is not None:
+        linked = physical_call_loans.run(out, progress, guards)
+        require(linked['image_sha256'] == image_sum and linked['core_sha256'] in core_forms,
+                'physical call windows refer to another image or Core')
+        summary['physical_call_windows'] = linked
     write_json(out/'link-slot-isolation.json',summary)
     return summary
 
 
-def run(imagefile, corefile, guards, out):
+def run(imagefile, corefile, guards, out, *, release=None, progress=None):
     image = Image(imagefile)
-    out, guards = out.resolve(), guards.resolve()
+    out, guards = out.resolve(), guard_archive(guards.resolve(), image)
     out.mkdir(parents=True, exist_ok=True)
     direct, arguments = out/'direct-qualified', out/'arguments-complete'
 
     def registers():
         link_slot_memory.run(image, direct)
         crc64_memory.run(imagefile, direct, out/'crc-copy')
-        link_slot_memory_sha.certify(image, corefile, direct, out/'compressors')
+        link_slot_memory_sha.certify(image, corefile, direct, out/'compressor-physical')
         link_slot_memory_tags.run(image, corefile, direct, out/'tags')
         link_slot_memory_prefixes.run(image, corefile, direct, out/'prefixes')
         link_slot_memory_arguments.run(image, corefile, direct, arguments)
-        link_slot_memory_calls.run(image, corefile, direct, arguments, out/'calls')
-        link_slot_memory_aliases.run(image, direct, arguments, out/'aliases')
+        link_slot_memory_calls.run(image, corefile, direct, arguments, out/'calls-complete')
+        link_slot_memory_aliases.run(image, direct, arguments, out/'aliases-complete')
 
     def symbolic():
         link_slot_memory_header.run(image, corefile, out/'header')
@@ -134,14 +221,22 @@ def run(imagefile, corefile, guards, out):
                  pool.submit(link_slot_memory_loans.run, image, guards, out/'loans')]
         for job in tasks:
             job.result()
-    return summarize(image, corefile, guards, out)
+    link_slot_memory_scalars.physical_entries(image, json.loads(corefile.read_bytes()), out/'scalar-writers', direct)
+    return summarize(image, corefile, guards, out, release=release, progress=progress)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ('image', 'core', 'guards', 'out'):
         parser.add_argument(arg, type=Path)
+    parser.add_argument('--release', type=Path, help='bind the inventory to a completed native release.json and its artifacts')
+    parser.add_argument('--progress', type=Path, help='join fixed call footprints to the matching physical return proof directory')
+    parser.add_argument('--require-complete', action='store_true',
+                        help='require coverage for every indirect store and fixed internal ABI loan')
     args = parser.parse_args()
-    result = run(args.image, args.core, args.guards, args.out)
+    result = run(args.image, args.core, args.guards, args.out, release=args.release, progress=args.progress)
+    if args.require_complete:
+        require(result['indirect_store_pcs_open'] == 0 and not result['unverified_fixed_abi_arguments'],
+                'saved return slot proof has uncovered stores or ABI loans')
     print(result['entries'],result['indirect_store_pcs_covered'],result['indirect_store_pcs_open'],
           result['open_in_routines_saving_lr'])

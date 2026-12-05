@@ -14,6 +14,7 @@ REQUIRED_LEAVES = {
     "payload::boolean_and_character_payloads",
     "payload::signed_and_nonzero_payloads",
 }
+SCALAR_ENTRIES = KERNEL | {"literal::digit", "encoder::start", "payload::read_bool"}
 ROTATE_WIDTHS = {"sha2::rotate_right": 32, "sha512::rotate_right": 64}
 
 
@@ -52,7 +53,7 @@ def generate(image, corefile):
                     "changed program entry",
                 )
             goals[name] = unit(address)
-        elif name in KERNEL or name == "literal::digit" or (name in ROTATE_WIDTHS and len(code) == 8):
+        elif name in SCALAR_ENTRIES or (name in ROTATE_WIDTHS and len(code) == 8):
             terms, claim, _ = equivalence(core, fid, code, address, img)
             # The symbolic interpreters construct all identifiers from numeric
             # slots and use a closed instruction/operator vocabulary.
@@ -64,7 +65,7 @@ def generate(image, corefile):
             }
             if name in ROTATE_WIDTHS:
                 goals[name]["rotate_width"] = ROTATE_WIDTHS[name]
-    require((REQUIRED_LEAVES | KERNEL | {"_norito_generated_main", "literal::digit"}) <= goals.keys(), "missing linked entry")
+    require((REQUIRED_LEAVES | SCALAR_ENTRIES | {"_norito_generated_main"}) <= goals.keys(), "missing linked entry")
     return goals
 
 

@@ -30,6 +30,7 @@ structure Op where
   change : Change
   control : Norito.Native.FixedRounds.Op
   store : Option Store
+  deriving DecidableEq
 
 def decodeChange (w : Nat) (action : Norito.Native.FixedRounds.Op) (st : Option Store) : Option Change := do
   let rd := bits w 0 5
@@ -82,9 +83,12 @@ def step (c : Change) (r : Array Value) : Array Value :=
 def location (s : Store) (r : Array Value) : Value :=
   match s.offset with
   | .imm off => add r[s.base]! off
-  | .reg rm 3 1 => match r[rm]! with
+  | .reg rm 3 1 => match (if rm = 31 then .number 0 else r[rm]!) with
     | .number n => add r[s.base]! n | _ => .unknown
   | _ => .unknown
+
+/-- Bytes reserved by the linked compressors on the normal Darwin stack. -/
+def frameBytes (len : Nat) : Nat := if len = 32 then 320 else 704
 
 def fits (len : Nat) (regs : Array Value) (s : Store) : Bool :=
   match location s regs with
@@ -93,7 +97,7 @@ def fits (len : Nat) (regs : Array Value) (s : Store) : Bool :=
     | .stack sp =>
       -- A predecrement pair allocates its own stack interval as it writes it.
       let lower := min sp (sp + if s.base == 31 then s.writeback.getD 0 else 0)
-      decide (lower ≤ i ∧ i + s.width ≤ 0)
+      decide (lower ≤ i ∧ -(frameBytes len : Int) ≤ i ∧ i + s.width ≤ 0)
     | _ => false
   | .state i => decide (0 ≤ i ∧ i + s.width ≤ len)
   | _ => false

@@ -1,13 +1,29 @@
 # Native source proof tasks
 
-The compiler uses the embedded Makoto arithmetic witness checker for ordinary source
-verification. Checking, emitting code, building and running require complete replay and
-an empty assumption ledger. For packages using the Lean profile, the compiler sends
-the remaining obligations to `saniwa/0.1` after native replay. If the embedded
-checker cannot admit the definitions, Lean checks the entire regenerated package.
-An unlocked package without a profile uses the embedded checker. Release packaging keeps
-its selected profile and records the evidence for independent verification. The ARM64
-instruction and refinement proofs in `formal/native` have their own Lean dependencies.
+An unlocked package without a proof profile uses the embedded Makoto arithmetic
+witness checker. Checking, emitting code, building and running require complete
+replay and an empty assumption ledger. An unsupported definition or unproved goal
+stops a native build. A release records its selected profile and the evidence
+needed for independent verification.
+
+Packages using the Lean profile, `saniwa/0.1`, send any remaining goals to Lean
+after native replay. For this profile, Lean checks the entire regenerated package
+when the embedded checker cannot admit its definitions. The ARM64 instruction and
+refinement proofs in `formal/native` have their own Lean dependencies.
+
+## Current native qualification
+
+| Package or entry point | Result with Lean, Lake and Elan absent |
+| --- | --- |
+| New project and unlocked manifest without a profile | Native check, run, release, independent verification and locked rebuild are available through the installed ARM64 tools. |
+| Seven acceptance fixtures | 317/317 source obligations. All seven releases passed separate verification and locked reproduction. Each deliberately incorrect source was refused. |
+| Signed Norito libraries | 2,747/2,747 on `5d44e692` and 2,804/2,804 on `00df9543`. Both releases rejected changed proof bytes and false source contracts. |
+| Signed Norito executable | 2,814/2,814 on `00df9543`. The locked rebuild reproduced the executable, Ofuda and lock. |
+| Other shipped examples | `parallel-map` passed 63/63 and `scalar-text` passed 69/69, including independent replay and locked reproduction. |
+| Pointwise mixing benchmarks | Fixed shift, 34/34 scalar and 39/39 paired. Runtime shift, 42/42 scalar and 47/47 paired. Ordinary compilation proves the four-round result for every output. |
+| Typed Norito benchmarks | 2,838/2,838 String and 2,845/2,845 Receipt. |
+
+The installed ARM64 build `fb0606f4…5bcb357` replayed all 317 obligations from the seven acceptance packages and all 2,804 obligations from signed Norito `00df9543`. Every obligation ID and status matched the frozen compiler run. All eight packages passed separate verification before and after locked rebuilds. Norito reproduced all 2,807 files, including its lock, with Ofuda digest `6d6ea8970e52d2c7d23ec1bee9370b7fedcb0671a566c5f3378000119cce92a9`. An earlier distribution build `4f81ace6…bd3e4d` also released a bare manifest with a nonempty assertion, independently verified it, reproduced it with `--locked` and rejected the reversed inequality. [Installed toolchain measurements](#installed-toolchain-measurement) · [Remaining source-soundness work](#remaining-source-soundness-work)
 
 ## Handoff checklist
 
@@ -21,28 +37,149 @@ instruction and refinement proofs in `formal/native` have their own Lean depende
 - [x] Check guarded integer countdowns in both validated Core and the regenerated declaration, including the right-hand side of each local binding. This admits 16 of the 26 recursive definitions in the Norito source closure.
 - [x] Extend recursion checks to interval measures such as `end - start`. Six pinned declarations use this form, including `sha2::zeroed`. Check every path and the actual integer-to-natural termination measure.
 - [x] Cover the other four recursion cases. Resolve the scoped decrement alias in `frame::word`, establish strict decrease for the division by 128 in `payload::groups` and `payload::var_bytes`, and verify the list-length measure in `literal::crc`.
-- [x] Replay every obligation on both immutable Norito revisions. The signed package passed 2,747/2,747 and the catalogue pin passed 2,791/2,791 with Lean and elan outside the tool search path.
+- [x] Replay every obligation on both immutable Norito revisions. The signed package passed 2,747/2,747 and the earlier catalogue pin passed 2,791/2,791 with Lean and elan outside the tool search path.
 - [x] Pass full policy checks, release, separate replay and locked reproduction on both signed Norito revisions (2,747 and 2,804 obligations). Reject the modified witness, incorrect frame alignment and wrong text write destination.
-- [x] Independently replay the updated signed release with the native and Lean verifiers, then compare every original source proposition, identifier and status. All 2,804 ordered obligations matched. The seven acceptance packages also matched on all 317 obligations across fourteen releases. [Paired verification](../formal/lean/audit/NativeProof/cross_profile.py)
+- [x] Compare all nine native releases with separately verified Lean releases. All 5,868 original propositions matched in order, and every reference witness was a Saniwa proof term. Both revisions and the seven fixtures had empty assumption ledgers. [Paired verification](../formal/lean/audit/NativeProof/cross_profile.py)
 - [ ] Independently establish soundness of the trusted goal translation, recursive schemas, witness kernel and its interpreter against the source logic. [Independent audit and remaining correspondence proofs](native-proof-soundness.md)
+  - [x] Connect ordered declarations and raw mixed scalar inputs to sparse matrices, exact witness weights and the fixed interpreter call. Check both acceptance and rejection through an installed compiler.
+  - [x] Check the shared term-count and depth limits for complete mixed visits, including the equality-premise path. Exercise compound hypotheses that retain state from an omitted suffix.
+  - [x] Match reachable scalar countdown arguments to the original operands and prove descent for positive constant subtraction and division by at least two.
+  - [x] Consume every pruned cut in order, check the weighted matrices and transfer the prepared claim back to the original for matched scalar renaming and hypothesis selection.
+  - [x] Recompute each released goal and evidence digest and the complete ordered native replay base from the production statement inventory. Check every object across the seven acceptance packages and both signed Norito releases.
+  - [x] Check four SHA byte-offset assertions and two payload quotient assertions against each signed Norito release. The quotient proofs use the declared variable and the selected nonnegative premise from the original statement.
+  - [x] Check the domain, return equations and unique interpretation of `payload::groups` for all integers against both signed releases. Changing the divisor to one, the recursive increment to two, or the default to one fails the audit.
+  - [x] Match all closed contextual examples to the signed definitions, raw receipt bytes and concrete reader. This covers 217 examples on `5d44e692` and 220 on `00df9543`. Each original proposition passed standalone Lean kernel replay. Changing the writer definition, statement, expected ID, or evidence failed the corresponding check.
+  - [x] Check all 16 failed-writer postconditions in each signed revision against the original branch test, writer and output buffer. Both revisions reject using the live-writer path to justify the failed-writer conclusion.
+  - [x] Check 80 fixed-length and 16 minimum-length index claims against each signed release, including the selected source conjunct, exact array binder, literal index, canonical receipt and actual kernel result. All 576 wrong-array, endpoint and changed-byte controls failed.
+  - [ ] Extend raw source correspondence to the remaining direct Ukehi constructors and failure paths. Compose the source implications for the contextual, bounds, list and other selectors exercised by signed Norito.
+  - [x] Check every emitted recursive declaration, total return equation and actual call site on both signed revisions. All 26 declarations and 27 calls on `5d44e692`, and all 27 declarations and 28 calls on `00df9543`, passed. Each call proves the entire callee domain and strict descent. The newer revision adds `frame::continued`.
+  - [x] Connect the return equation, domain, measure and recursive operand of `frame::word` to the authenticated Core on both pins. The scoped `last = count - 1` also supplies the byte index and shift count. Mutations to the domain, argument, rank and result produce counterexamples, and a dangling binder is refused.
+  - [x] Reconstruct every recursive body, domain, measure, default and reached call from the signed Core. The earlier revision passed all 26 function equations and 27 guarded calls, and the newer one passed all 27 equations and 28 calls. Both reject substitutions of wrong slots, fields, widths, operands or results.
+  - [x] Derive each nonrecursive specification function’s return equation from its signed Core and check it against the emitted definition, for every input. The older pin passed all 57 and the newer pin all 59, including all 12 nonrecursive dependencies of the recursive routines on each pin. Changed UTF-8, hash-width and payload-layout returns produce counterexamples. [Source and command](../formal/lean/audit/NativeProof/nonrecursive_core.py)
+  - [ ] Prove that arbitrary future declarations admitted by each recursive schema preserve the resolved Core interpretation and the source meaning of their callees. The signed Core corpus is complete. [Core projection and release commands](../formal/lean/audit/NativeProof/recursive_core.py)
+  - [x] Derive an assertion from the compiled guarded branch for all signed 32-bit inputs. Check the reached loop state, invariant, arithmetic safety, decrease and exit assertion for every unsigned 32-bit input in the scalar countdown fixture.
+  - [x] Prove Ukehi’s conjunction, disjunction, guarded implication and guarded universal builders preserve their source conditions for arbitrary lists, atoms and bound values, including erasure of syntactic `True`. The audit detects five changed compiler rules. [Source and commands](../formal/lean/audit/NativeProof/goal_connectives.py)
+  - [x] Prove that Ukehi’s implicit type condition describes the intended values at arbitrary nesting of arrays, slices, sequences, options, refinements and records. The proof covers all nine machine integer types, the distinct slice limits, and empty aggregates. It assumes resolved field projections, carrier types and refinement meanings. [Implicit domains](../formal/lean/audit/NativeProof/WellFormedDomain.lean)
+  - [ ] Establish source-to-Core and source-to-Ukehi preservation for arbitrary programs, including statement and loop facts and the complete assumption inventory.
+  - [x] Decode the raw certificate bytes into typed fields with an independent bounded reader. Check the inverse names for all 50 selectors and compare both readers on 110 controls and all 5,868 archived certificates.
+  - [x] Prove the complete byte-to-certificate round trip and uniqueness for every encodable certificate with SHA-256-width digests. An accepted replay through any decoder also succeeds through the concrete reader with the same typed certificate and original goal.
+  - [x] Reconstruct all 5,868 canonical statements from original ordered syntax, including binder identities and preferred spellings. Compare the resulting goal digests, complete replay base and witness identities with each release.
+  - [x] Check the compiled canonical string writer on all 1,112,064 Unicode scalars. Lift that complete alphabet to arbitrary strings and pre-existing output buffers. Changing case in a control escape, the tab escape or the last escaped code point is detected.
+  - [x] Prove that any nonempty suffix changes an accepted canonical certificate into rejected evidence. Check the append case even when the suffix is a second valid object or malformed UTF-8. Prove canonical member order for any enumeration of the certificate’s keys, including all eight combinations of optional fields.
+  - [x] Match the independent printer to the extracted Rust carrier and operator rules for every nested carrier and all 15 infix operators. Five changed compiler rules break the correspondence proof.
+  - [x] Prove that writing the typed certificate fields in sorted UTF-8 key order, formatting its signed integers, and enforcing the output size cap gives exactly the canonical encoding, including every refusal. The concrete byte reader recovers every encodable certificate with properly sized digests.
+  - [x] Prove the outer Rust statement layout for arbitrary lists of premises and binders, including call order and printing errors. The source extractor, independent kernel, 11 altered rules and two discarded-error controls all passed. [Outer statement theorem](../formal/lean/audit/NativeProof/StatementFrame.lean)
+  - [x] Connect the full derived serde certificate to the canonical byte writer for any typed witness, output size, field order and integer payload. Check the actual expanded serializer, 21 build cases and 12 mutations. [Serde correspondence](../formal/lean/audit/NativeProof/SerdeCertificate.lean)
+  - [ ] Establish correspondence of the remaining Rust term-printing, selector dispatch and interpreter code with their models, including the compiled runtime. The serde schema, canonical byte writer, independent decoder, statement frame and carrier rules have independent proofs.
 - [x] Run the scalar and paired-input pointwise mixing benchmarks through `--prove-result` with the native checker. The two public runs checked 34/34 and 39/39 goals and compared 65,535 output words with Rust. Changing the last multiplier, input index or loop increment reopened the prefix obligation in both variants. [Runner and commands](../examples/norito/benchmark/README.md)
-- [x] Qualify both public typed Norito benchmarks with `makoto-linear/2`. Checked and release runs on signed Norito `00df9543`, SHA-2 `cd075577` and SIMD UTF-8 `09845600` replayed all 2,838 String obligations and all 2,845 Receipt obligations with an absent Elan home. Returning 1 on a failed String write and returning 1 for an empty prepared Receipt batch each left the changed postcondition open. The historical `cf2f34d6` String runner reproduced its archived executable, SHA-256 `5608736b3e351b362fde0dac316b3a5bd5a7648d5f92d7faebdada26df708e4d`. [String benchmark](../examples/norito/benchmark/typed.md) · [Receipt benchmark](../examples/norito/benchmark/typed_batch.md)
+- [x] Parallelize an ordinary checked map with a loop-invariant shift count. With `--runtime-shift --prove-result`, the compiler discharged 42 scalar and 47 paired obligations. Removing the shift precondition or changing the last shift blocks C emission. The benchmark covers all 64 legal counts. Removing a guard, swapping two capture slots or narrowing a mask in the emitted C fails the separate guard audit. [Benchmark and timings](../examples/norito/benchmark/README.md#single-core-and-automatic-parallel-execution) · [Guard proof and compiled controls](../formal/lean/audit/parallel_shift_guards.py)
+- [x] Qualify both public typed Norito benchmarks. The installed `makoto-linear/3` compiler replayed the String and Receipt packages, emitted release C and rejected both false postconditions. Earlier checked and release runs on signed Norito `00df9543`, SHA-2 `cd075577` and SIMD UTF-8 `09845600` replayed all 2,838 String obligations and all 2,845 Receipt obligations with an absent Elan home. Returning 1 on a failed String write and returning 1 for an empty prepared Receipt batch each left the changed postcondition open. The historical `cf2f34d6` String runner reproduced its archived executable, SHA-256 `5608736b3e351b362fde0dac316b3a5bd5a7648d5f92d7faebdada26df708e4d`. [String benchmark](../examples/norito/benchmark/typed.md) · [Receipt benchmark](../examples/norito/benchmark/typed_batch.md)
 - [x] Inventory the separate ARM64 qualification proofs and their use of Lean. The [qualification inventory](arm64-qualification-inventory.md) identifies the per-entry, whole-image, release and benchmark checkers and their retained evidence.
 
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
 
+The Boolean traversal proof connects literals, negation, conjunction, disjunction, equivalence and implication over existing inputs to certificate replay. The compiled comparison checks every graph node and result index from 16 calls to the production term lowerer and distinguishes six compiler mutations. Two changes affect node allocation order while preserving the truth value. From `formal/lean`, run `bash audit/NativeProof/check.sh` for the full audit, or `python3 -B audit/NativeProof/boolean_traversal.py --mutations` with the audit modules built. Composing the traversal with production binder allocation, arithmetic leaves and partially lowered premises for arbitrary terms remains open. [Traversal proof](../formal/lean/audit/NativeProof/BooleanTraversal.lean) · [Compiled comparison](../formal/lean/audit/NativeProof/boolean_traversal.py)
+
 | Area | Starting point for the next change |
 | --- | --- |
 | Regenerated source goals | Draft collection, duplicate refusal and statement inputs pass the independent [goal inventory proof](../formal/lean/audit/NativeProof/GoalInventory.lean). Assertion snapshots and guarded joins have a [branch proof](../formal/lean/audit/NativeProof/BranchGoal.lean). The [loop proof](../formal/lean/audit/NativeProof/LoopGoal.lean) checks clause order, both guards and ranking. Connect statement evaluation, binder types, definitions and the facts used at a loop cut to source semantics. Test changes against an original goal and a deliberately false one. [Ukehi](../crates/ukehi/src/enumerate.rs) |
-| Translation rules | Connect each rule’s production term matcher to a proved source implication. Revision `00df9543` used 42 top-level selectors. It chose `direct` for 1,185 witnesses, `contextual` for 444, and `bounds` for 368. The Ofuda and evidence objects identify the exact goal and rule. [Rule dispatch](../crates/kamotsu/src/native_proof/mod.rs) |
-| Recursive declarations | The [Core projection](../formal/lean/audit/NativeProof/CountdownProjection.lean) and [emitted traversal](../formal/lean/audit/NativeProof/CountdownEmitted.lean) preserve their recursive call occurrences. [Measure selection](../formal/lean/audit/NativeProof/CountdownMeasure.lean) connects the checked single rank to the original formals. Relate the typed symbol keys and guard interpretations at those occurrences to the emitted equations, then connect each recursive domain and return schema. [Countdown admission](../crates/ukehi/src/countdown.rs) |
+| Translation rules | The [scheduler theorem](../formal/lean/audit/NativeProof/SchedulerStorage.lean) connects root polarity, allocation, worklist execution and the arithmetic witness check. Connect its graph atoms and binder encounters to the actual typed Ukehi input, then prove the remaining selectors’ source implications. The paired `00df9543` native release `88e0355b…993b79e` used 43 top-level selectors. It chose `direct` for 1,185 witnesses, `contextual` for 444, and `bounds` for 368. The Ofuda and evidence objects identify the exact goal and rule. [Rule dispatch](../crates/kamotsu/src/native_proof/mod.rs) |
+| Recursive declarations | The checker reads the original argument and ordered keys at a reached call and proves a decreasing scalar measure for `n - c` and `n / d` when the observed guards supply the required lower bound. The compiled fixture covers two calls, both branches, and seven refusals. The signed Core audit proves the return equations, original path conditions and strict descent for every signed site, including aliases, intervals and list prefixes. Generalize the typed Core projection and the interpretation of nonrecursive callees to arbitrary admitted declarations. Run `python3 -B formal/lean/audit/NativeProof/countdown_occurrences.py`. [Argument theorem](../formal/lean/audit/NativeProof/CountdownArguments.lean) · [Emitted operands](../formal/lean/audit/NativeProof/CountdownOccurrenceObserved.lean) |
 | Runtime correspondence | Keep the exact Core digest, typed decoder, host adapter and interpreter proofs in agreement. The optional audit exercises both successful execution and refusals. [Kernel audit](../formal/lean/audit/NativeProof/core_witness.py) |
+
+For the direct translation rule, begin at `Lowering::term` in [lower.rs](../crates/kamotsu/src/native_proof/lower.rs). The logical visitor now derives its ordered node requests from raw Boolean syntax. The arithmetic leaf proof takes a finite signed row through normalization and insertion. The composed theorem starts with an empty graph, visits the claim and premises and uses the fixed Makoto checker’s accepted matrices to establish the original logical formula for every assignment. It covers a supplied table of affine tests, successfully translated premises and a permutation of all dense input columns. The installed compiler released and independently verified `x >= 0` implying `2*x + 1 >= 0`. Changing `+ 1` to `- 1` reopened `main::affine#s2.assert.1`. [Raw formula to kernel acceptance](../formal/lean/audit/NativeProof/RawAffineGoal.lean) · [Positive and negative matrices](../formal/lean/audit/NativeProof/DirectAffineCases.lean)
+
+For variables and nested lets, the visitor now derives its binder reads from the term, including reads retained after an unsupported body. Starting with empty storage, two scoped integer operands produce their own rows and declaration-order columns. Replay through the four compiled checker functions proves a sibling-let equality for all integer assignments. Changing its right operand yields two counterexample branches. Each admits a concrete assignment, and every candidate weight vector fails on each branch. Scoped proposition premises also feed the scheduler directly. An unsupported premise can allocate a list-length fact before it is omitted. An invalid premise stops the run. [Scoped equality](../formal/lean/audit/NativeProof/ScopedEquality.lean) · [Positive and negative replay](../formal/lean/audit/NativeProof/ScopedEqualityCases.lean) · [Premise traversal](../formal/lean/audit/NativeProof/ScopedPremises.lean)
+
+The compiled Rust and Lean comparison matched 36 calls in 16 scenarios and three complete goal translations. It distinguished 11 changed implementations. Four additional renderer controls distinguish ordinary substitution from explicit recursive lets. With the static modules built, run `python3 -B formal/lean/audit/NativeProof/direct_let.py --mutations` and `python3 -B formal/lean/audit/NativeProof/scoped_render.py --mutations`.
+
+The stock compiler checked, built and ran three packages with Lean absent. The nested Boolean/arithmetic and guarded two-input packages each proved one assertion. The recursive package with a shadowed binding proved termination and its assertion. For each package a false edit stopped ordinary checking, building, execution and C emission at the changed assertion. Neither false edit produced a debug executable. Both valid releases passed separate verification and reproduced byte-for-byte under a locked rebuild. Run `python3 -B formal/lean/audit/NativeProof/scoped_package.py --kamotsu /path/to/bin/kamotsu --makotoc /path/to/bin/makotoc`.
+
+A partially supported conjunction can allocate rows for its arithmetic left operand and a length gate while visiting its right operand. The checked visitor keeps those effects when a scoped suffix reports an unsupported term, and stops on an invalid suffix. Ten production comparisons checked the exact root, graph, cache, columns and length facts. The general case still needs a source-directed model for a failure inside either arbitrary operand and for nested sequence operations. [Compound premises](../formal/lean/audit/NativeProof/MixedPartial.lean) · [Production comparison](../formal/lean/audit/NativeProof/mixed_partial_cases.py)
+
+The product comparison proof derives a concrete early exit from the two factors' coefficient rows. A nonlinear product omits its enclosing premise, retains the columns visited for both factors, and skips the comparison's right operand. The receipt theorem establishes the original claim for all typed inputs satisfying the original premises. In a source package with `x*y >= z` and `x >= 0`, ordinary compilation proved `x+1 >= 1`. Removing the second premise left a counterexample at `x = -1, y = z = 0`, and stopped checking, building and execution. The valid package also passed separate verification and reproduced its locked release. [Byte-to-source proof](../formal/lean/audit/NativeProof/MixedProductSource.lean) · [Compiler regression](../crates/makotoc/tests/cli.rs)
+
+The direct mixed scalar audit now starts with the ordered binder declarations and raw Ukehi terms. It checks duplicate IDs, declaration and premise counts, carrier agreement and lexical scope. The source visitor builds its own rows, graph, roots and sparse matrices. For every admitted assignment, replay of all matrices establishes the original claim under its original premises. Run the comparisons below from `formal/lean` after building the static audit modules. [Declaration-to-replay proof](../formal/lean/audit/NativeProof/MixedSourceGoal.lean) · [Exact raw input and refusal controls](../formal/lean/audit/NativeProof/MixedParserCases.lean)
+
+| Reproduction command | What it checks |
+| --- | --- |
+| `lake env python3 -B audit/NativeProof/mixed_declarations.py --mutations` | Declaration order, duplicate IDs, all carrier branches, and the 4,096-declaration and 128-premise boundaries. |
+| `lake env python3 -B audit/NativeProof/mixed_integer.py` | 24 integer expressions and seven altered Rust implementations. |
+| `lake env python3 -B audit/NativeProof/mixed_compare.py --mutations --cases` | All six relations, 72 comparison cases including 28 overflow refusals, and four changed rules. |
+| `lake env python3 -B audit/NativeProof/mixed_scalar_cases.py` | 40 successful mixed terms matched on sort, root ID, every node and physical column. Seventeen malformed or unsupported terms were refused. |
+| `lake env python3 -B audit/NativeProof/mixed_visit_limits.py` | Eight real goal traversals with a shared counter. 4,096 visits at depths up to 128 are permitted. Visit 4,097 and depth 129 are refused. |
+| `lake env python3 -B audit/NativeProof/mixed_partial_cases.py` | Ten compound-premise visits including retained list facts, eager traversal under false and refusal of an invalid suffix. |
+| `lake env python3 -B audit/NativeProof/scoped_visits.py --mutations` | The exact state and counter at the first refused visit, including limits reached after a premise is omitted. The observer compares 66 term calls and ten whole-goal search and replay pairs. |
+| `lake env python3 -B audit/NativeProof/sparse_goal.py --mutations` | Exact matrices, witness verdicts and traversal limits for mixed goals, including six product cases, four nonlinear-product limit cases and nine altered implementations. |
+| `python3 -B audit/NativeProof/mixed_receipt.py` on an ARM64 Mac | Ordinary compilation accepts the affine, guarded and product assertions and rejects their false edits. Independent replay connects the 263-, 263- and 270-byte release witnesses to the original assertions for every admitted assignment. |
+| `python3 -B audit/NativeProof/branch_execution.py` | For the guarded fixture, derive the range and branch premises from its compiled Core. Check both arms, operand order and asserted constant against the released certificate and the reference interpreter. |
+| `python3 -B audit/NativeProof/loop_execution.py` | Check the five released countdown obligations, every reachable scalar loop state and its exit assertion for every `u32` input. The guard and assertion mutations fail compilation. |
+| `python3 -B audit/NativeProof/bounds_receipt.py` | Relate a released remainder bound to the original integer assertion. Check its canonical evidence and the concrete counterexample to `(x as int) % 7 < 6` at `x = -1`. |
+| `lake env python3 -B audit/NativeProof/pruned_receipt.py` | Compiles the production abstraction, cut replay and witness search. Compares both sets of declarations, claim and hypotheses, exact branch rows for cuts `[1]` and `[2,3]`, and refusal of altered source, weights and cuts. |
+
+With Lean, Lake and Elan absent, the installed compiler checked `main::compare#s1.assert.1` in an unlocked, profile-free package. Its assertion was `ordered ==> 2*(x as int) - 2*(y as int) + 1 >= 0`, with `ordered = x >= y`. The release carried one witness and an empty assumption ledger. Verification and a locked rebuild in a second directory reproduced the executable, evidence, certificate and lock. Substituting `- 1` for `+ 1` reopened the assertion at `x = y = 7`.
+
+The identity audit regenerates the original statement at every obligation, computes its goal digest and the package-wide replay base, and checks each evidence object against that position and identity. It matched 317 acceptance obligations and both signed Norito inventories of 2,747 and 2,804 obligations. Run `python3 -B formal/lean/audit/NativeProof/receipt_identity.py --package PATH --ofuda FILE` on a verified native release. Duplicate or reordered goals, changed definitions, mismatched evidence and altered bytes are covered by seven refusal controls. [Byte framing and positional theorem](../formal/lean/audit/NativeProof/ReceiptIdentity.lean) · [Release audit](../formal/lean/audit/NativeProof/receipt_identity.py)
+
+To check the production statement printer from raw syntax, run `python3 -B formal/lean/audit/NativeProof/statement_syntax.py --package PATH --ofuda FILE`. The independent model shares the declaration-wide counter across the claim and all premises. It checks every emitted binder name as well as the exact UTF-8 statement and the regenerated receipt identities. [Executable printer](../formal/lean/audit/NativeProof/StatementPrinter.lean) · [Release comparison](../formal/lean/audit/NativeProof/statement_syntax.py)
+
+Run `bash formal/lean/audit/NativeProof/check.sh` from the checkout to reproduce the formal and compiled checks. For the production translator regressions alone, run `cargo test --locked --offline -p kamotsu --lib native_proof::lower::tests`.
 
 ### Signed Norito qualification
 
-Signed Norito `00df9543`, with SHA-2 `cd075577` and SIMD UTF-8 `09845600`, passed all 2,804 source obligations across 409 source files. Independent Lean-profile and native-profile verification regenerated identical Core and source goals with an empty assumption ledger. The frozen native compiler (`3b226f23…b2495b`, Kamotsu) reproduced all 2,807 files in its locked release. The released library Core is `sha256:f578fa16548253868a9e55483144320685cb8c29185eaa7d3a96c55f2ba6c79b`. The public catalogue update depends on publication of the signed SHA-2 revision. Its predecessor lacks the declaration examples required by the public-function admission check. [Optimized ARM64 evidence](../formal/native/README.md#optimized-release-qualification)
+These checks take the original package and its matching Ofuda. The SHA audit covers two assertions each for SHA-256 and SHA-512 output bytes. The quotient audit covers `payload::groups` and `payload::var_bytes`. Together they check 12 archived certificates over the two signed revisions. The recursive audits check the raw `payload::groups` operands and every typed emitted declaration. Add `--inventory FILE` to `recursive_domains.py` to save the result for each declaration and call.
+
+```sh
+python3 -B formal/lean/audit/NativeProof/contextual_receipt.py --package "$pkg" --ofuda "$ofuda"
+python3 -B formal/lean/audit/NativeProof/contextual_closed.py --package "$pkg" --ofuda "$ofuda"
+python3 -B formal/lean/audit/NativeProof/scoped_word.py --package "$pkg" --archive "$ofuda"
+python3 -B formal/lean/audit/NativeProof/quotient_core.py --package "$pkg" --archive "$ofuda"
+python3 -B formal/lean/audit/NativeProof/length_bounds.py --package "$pkg" --ofuda "$ofuda"
+python3 -B formal/lean/audit/NativeProof/signed_bounds.py --package "$pkg" --ofuda "$ofuda"
+python3 -B formal/lean/audit/NativeProof/raw_bound_facts.py --package "$pkg" --ofuda "$ofuda"
+python3 -B formal/lean/audit/NativeProof/countdown_domain.py --package "$pkg" --archive "$ofuda"
+python3 -B formal/lean/audit/NativeProof/recursive_domains.py --package "$pkg" --archive "$ofuda"
+python3 -B formal/lean/audit/NativeProof/recursive_core.py --package "$pkg" --archive "$ofuda"
+python3 -B formal/lean/audit/NativeProof/nonrecursive_core.py --package "$pkg" --archive "$ofuda"
+```
+
+Frozen ARM64 compiler build `95368c4d18528cd5e6085aec9d8bc33362ab8ed26987bf18cff870d37e982082` passed 178 native proof unit tests, 13 ordinary release tests and both opt-in signed release tests. Its executable SHA-256 was `e1442e8f5621ae304b20710cd9a4bcdceedbe67510a3ed9992bc8ea69507091a`. The seven acceptance packages replayed all 317 obligations. Across all nine releases, every source obligation ID, class, span, digest, dependency and status matched build `4f81ace6`. The selector, steps and weights also matched for each of the 5,868 witnesses after removing the build-specific base digest. Both signed packages had empty assumption ledgers, passed independent verification, reproduced their witnesses under a locked rebuild and rejected the changed evidence and source contracts. Lean, Lake and elan were absent from the native commands’ search path.
+
+| Signed revision | Proved | Ofuda SHA-256 for build `95368c4d` |
+| --- | ---: | --- |
+| `5d44e692` | 2,747/2,747 | `1294baf1c47c37df3dbc3af1cb9a93446bd6eddb3cc89d5dc56f85bead9c1f2a` |
+| `00df9543` | 2,804/2,804 | `4daeb9c160a5bdd8eb490e019d9c20ed3d653ce53f95ecd5690876f54546bf5a` |
+
+Frozen Kamotsu `f6f46672…989d9201` passed both signed regressions after the checked-mode scheduling change. Each revision passed independent verification before and after its locked rebuild with an empty assumption ledger. The checker rejected rehashed false evidence and both changed source contracts in each case. The seven acceptance fixtures replayed 317/317. All 2,804 ordered obligation IDs and replay statuses on `00df9543` matched the preceding coverage report.
+
+| Signed revision | Replayed obligations | Ofuda SHA-256 for this build |
+| --- | ---: | --- |
+| `5d44e692` | 2,747 | `6aafc185302a21d41b403cdfdc541c9e0177a6c81c7ac5977f2c06fa2fa822f9` |
+| `00df9543` | 2,804 | `58287b87c5fa9873263eed479153fb8e7037737f2ad9c4c9ad71630f2d8619cd` |
+
+Reproduce the signed runs with `cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored`. Run `cargo test --release --locked --offline -p kamotsu --test parallel_loops` for scheduling and scalar fallback, and `cargo test --release --locked --offline -p makotoc --test cli` for ordinary compiler admission.
+
+The ARM64 installer build `4f81ace6…bd3e4d` and the pinned Lean verifier independently accepted all 2,804 ordered source obligations on signed Norito `00df9543`. Both assumption ledgers were empty. The native Ofuda digest was `88e0355b3998e22c79c547d50e8a0b99e6a71f6853a74e5c6a79863df993b79e` and the matching Lean Ofuda digest was `08677d7e6a39a90cc4bf2330c2dd956f2c716e3044ac12b1fe38536bab053161`.
+
+On `5d44e692`, native Ofuda `9f58958af28be66f650463c6b7e7d3e9cd8c1b11ec7fcbd5335cc9db7ed3295d` and Saniwa Ofuda `9341e1620f45a7620ee7aa16d1ee35eb20c929c933f678f11d94761a6f098d1b` agreed on every original statement, class, span, dependency and status. A clean second Saniwa build reproduced the Ofuda and all 2,747 proof objects byte for byte. The two archives supplied 2,744 candidate proof terms. Saniwa checked those against the regenerated statements and produced the last three using the original tactics. With the seven acceptance packages, all 5,868 reference objects contained Lean proof terms. The native receipts exercised 42 top-level selectors on `5d44e692`, 43 on `00df9543`, and 43 across all nine packages. These counts describe the published corpus. The four general correspondence tasks remain in the checklist above.
+
+For the older revision, supply the original three package exports, both archived Saniwa releases with their adjacent evidence directories, and a fresh cache path to the helper. Use the frozen `4f81ace6` compiler and its own `formal/lean` sources. The paired check verifies each bundle and writes an entry for every obligation. [Candidate preparation](../formal/lean/audit/NativeProof/historical_lean_candidates.py) · [Paired verifier and controls](../formal/lean/audit/NativeProof/cross_profile.py)
+
+```sh
+python3 -B formal/lean/audit/NativeProof/historical_lean_candidates.py \
+  --native "$native_ofuda" --old "$historical_lean_ofuda" --recent "$updated_lean_ofuda" \
+  --packages "$packages" --lean-sources "$frozen/formal/lean" --cache "$fresh_cache"
+KAMOTSU_EVIDENCE_CACHE="$fresh_cache" "$kamotsu" --package "$packages/norito" build --release --lean-proofs
+python3 -B formal/lean/audit/NativeProof/cross_profile.py --package "$packages/norito" \
+  --native "$kamotsu" "$native_ofuda" --reference "$kamotsu" "$packages/norito/target/release/norito.ofuda" \
+  --selector-report "$report" --mutations
+```
+
+Build `f1fc2907…2f955` checked the signed-revision example under `makoto-linear/3`, released and independently verified all 2,814 obligations, reproduced its locked binary, certificate and lock, and printed `Decoded 10 UTF-8 bytes from a 51-byte Norito frame.` All 2,814 original propositions matched the separately checked Lean certificate from the same source. The same native build released, independently verified and reproduced the shipped `parallel-map` (63 goals) and `scalar-text` (69 goals) packages with the Lean tools hidden.
+
+Signed Norito `00df9543`, with SHA-2 `cd075577` and SIMD UTF-8 `09845600`, passed all 2,804 source obligations across 409 source files. Independent Lean-profile and native-profile verification regenerated identical Core and source goals with an empty assumption ledger. The frozen native compiler (`3b226f23…b2495b`, Kamotsu) reproduced all 2,807 files in its locked release. The released library Core is `sha256:f578fa16548253868a9e55483144320685cb8c29185eaa7d3a96c55f2ba6c79b`. The catalogue at `110d6d3` pinned this signed three-library closure. The current catalogue keeps Norito and SIMD UTF-8 and advances SHA-2 to `234a3df9`. Fresh GitHub checkouts passed all three revision and tracked-file SHA-256 checks. The signed SHA-2 prefix work is [commit `cd075577`](https://github.com/soramitsu/makoto-sha2/tree/cd075577ea22a764a9f4b30b2224db24146948c1) on `master`. [Optimized ARM64 evidence](../formal/native/README.md#optimized-release-qualification)
 
 The installer build `8c868ef3…d0068` independently reproduced the updated signed library and its 2,804 evidence objects, certificate and lock. Rehashing a false witness, changing frame alignment and moving the text write each failed the regression. The example also passed release, independent replay of 2,814 witnesses and execution. Its verifier reproduced the ARM64 executable `4c6447d06ecadf217298edb5717e60799b8bec5989306622e585c398b8894d48`. The library Ofuda was `40fe2308f7c05a9bbe00083631de454e4152d71a1458c4fdbe38a560636d8e31` and the example Ofuda was `0cee0dfd4cab1da5d3daea9b0c54aa3a957d348835fa98daaa1fd9a5e9f0a8f0`.
 
@@ -65,9 +202,9 @@ All 26 recursive declarations and all 2,747 obligations at the earlier signed No
 - Ordinary compiler commands enforce public specification and example requirements, proof-kernel restrictions, capability ceilings and the requested assurance stage across the linked source packages. [Compiler admission](../crates/kamotsu/src/compiler.rs) · [CLI regressions](../crates/makotoc/tests/cli.rs)
 - `read_byte` is verified for every byte or EOF response. Call-scoped scratch buffers start with their exact zero-filled contents. Native certificates record the corresponding input-progress and storage assumptions for packages that use them. `os_wipe` has a compiler-owned byte-store implementation. [Input checks](../crates/kamotsu/tests/binary_input.rs) · [Scratch and wipe checks](../crates/kamotsu/tests/host.rs)
 - External file, socket, TLS and crypto operations still require effect contracts and a native runtime covered by the artifact guarantee. The compiler identifies and refuses those operations during goal generation. [Host ABI](../crates/makoto-core/src/host.rs)
-- Eligible pointwise loops can execute across cores after source proof replay, dependency analysis and runtime range checks. Lean checks chunk coverage, preservation of read values, the pointwise output contract for every worker order, the worker's unsigned chunk arithmetic and the byte-distance comparison used to rule out overlapping writes across iterations. The S0 recognizer and machine-code translation remain trusted. [Checked-map theorem](../formal/lean/audit/ParallelMap.lean) · [Guard and schedule proofs](../formal/lean/Makoto/NativeLoops.lean) · [Chunk arithmetic proof](../formal/lean/audit/ParallelChunkWords.lean) · [End-to-end native test](../crates/kamotsu/tests/parallel_loops.rs)
+- Eligible pointwise loops can execute across cores after source proof replay, dependency analysis and runtime range checks. Lean checks chunk coverage, preservation of read values, the pointwise output contract for every worker order, the worker's unsigned chunk arithmetic and the byte-distance comparison used to rule out overlapping writes across iterations. Signed right-shift maps use the scalar helper in workers. Its word-level proof covers 8-, 16-, 32- and 64-bit values and every unsigned 32-bit count. The native regression compares checked faults and dispatches a 65,535-word signed map. The S0 recognizer and machine-code translation remain trusted. [Signed shift proof](../formal/lean/audit/ParallelSignedShift.lean) [Checked-map theorem](../formal/lean/audit/ParallelMap.lean) · [Guard and schedule proofs](../formal/lean/Makoto/NativeLoops.lean) · [Chunk arithmetic proof](../formal/lean/audit/ParallelChunkWords.lean) · [End-to-end native test](../crates/kamotsu/tests/parallel_loops.rs)
 
-- The Darwin ARM64 Norito streaming proofs cover the protocol-default and bounded header, the arbitrary-seed CRC range with its generated source specification, and bounded field backpatch execution. The benchmark results and per-image inventories identify the exact binaries and outstanding native obligations. [Norito release proofs](../formal/native/README.md) · [Prevalidated string measurements](../examples/norito/benchmark/typed.md)
+- The Darwin ARM64 Norito streaming proofs cover the protocol-default and bounded header, arbitrary-seed CRC and bounded field backpatches. The signed-library checks now cover owned UTF-8 assignment, stateful field and byte writes, and the public compact Text encoder’s complete frame or unchanged caller heap on refusal. The complete Text encoder proof follows the argument registers into the linked CRC helper and checks every physical return across the full owned Text range. Whole-package source-to-machine refinement remains open. The benchmark results and per-image inventories identify the exact binaries and outstanding native obligations. [Norito release proofs](../formal/native/README.md) · [Prevalidated string measurements](../examples/norito/benchmark/typed.md)
 
 ## Acceptance fixtures
 
@@ -108,6 +245,38 @@ The signed `literal::prefix_crc` item replayed all 40 obligations. Changing the 
 
 ## Current Norito library pin
 
+The catalogue at `110d6d3` pinned signed Norito `00df9543`, SHA-2 `cd075577`
+and SIMD UTF-8 `09845600`. The current catalogue advances SHA-2 to `234a3df9`;
+the measurements in this section used `cd075577`. The installed version 3
+checker accepted all 2,804 obligations for the library and all 2,814 for the
+executable example. That checkout also supplied the examples required by the
+public String and Receipt benchmarks. Their `typed.py --release` runs verified 2,838 and 2,845
+obligations, respectively, during both Core and release C emission and passed
+their comparisons with Rust. [Catalogue](../libraries/sources.toml) ·
+[Typed benchmark commands](../examples/norito/benchmark/typed.md)
+
+On fresh Git exports of those pins, `proof-coverage` matched the earlier
+signed report on every obligation ID, in order, with zero open goals and zero
+unadmitted definitions. Version 3 selected `pointwise_store` for
+`sha512::finalize#s35.invariant_preserved.2` and
+`literal::format#s38.invariant_preserved.2`. The other 2,802 selectors matched.
+The `110d6d3` catalogue bundle contains 409 files across three packages. To
+reproduce it, set `KAMOTSU_TEST_CATALOG` to that revision's
+`libraries/sources.toml`. Its canonical source lock is `sha256:8c70f18d65d31e35fe7ff70c0195c07f06cca738088698395e8e1a4b0d15873e`.
+[Bundle and relocation check](design/kamotsu-package-management.md#relocated-norito-source-bundle)
+
+The version 3 verifier accepted signed Norito’s 2,804-goal Ofuda
+`88e0355b3998e22c79c547d50e8a0b99e6a71f6853a74e5c6a79863df993b79e`.
+The matching Lean verifier accepted Ofuda
+`08677d7e6a39a90cc4bf2330c2dd956f2c716e3044ac12b1fe38536bab053161`
+on the same package. The two certificates agree on every original proposition,
+in order, and both have empty assumption ledgers. Version 3 also verified the
+earlier 2,747-goal native release. Both native locked builds reproduced their
+artifacts, certificates, locks and individual witnesses byte for byte.
+[Cross-profile check](../formal/lean/audit/NativeProof/cross_profile.py)
+
+### Earlier Norito library pin
+
 Standalone native coverage replayed **2,791 of 2,791 obligations** for revision
 `cf2f34d629a25e3f4bf0e9151d8e8cd38c62d571`. All linked definitions passed admission.
 Native replay accepted every source goal. The catalogue’s separate public-example policy is described below.
@@ -118,7 +287,7 @@ The run used disposable Git exports of the pinned Norito revision, SHA-2 revisio
 `09845600b07faa44e04d6ef9d793fef046bf02f1`.
 
 To compare this source inventory and compiler Core with a relocated exact-pin bundle,
-run `cargo test --release --locked --offline -p kamotsu --test source_bundles -- --ignored --nocapture`
+run `cargo test --release --locked --offline -p kamotsu --test source_bundles pinned_norito_bundle -- --ignored --nocapture`
 with the three repositories available under `libraries/`. The package-management
 qualification records the bundle's lock digest and the independent Git archive comparison.
 [Relocated Norito source bundle](design/kamotsu-package-management.md#relocated-norito-source-bundle)
@@ -183,8 +352,13 @@ postcondition open, with **28/29** proved.
 
 ### Installed toolchain measurement
 
+The local `0.1.0-proof-compiler.4` Apple silicon archive (SHA-256 `ace3a24b590688b38f22f2e4a15a41c6ecf48a23d27f5dffad6ba96105fd397b`) includes the checked-mode runtime-shift optimization. The installed compiler replayed the 42 scalar and 47 paired source obligations before C emission. Both generated kernels matched Rust on 65,535 words for all 64 legal shift counts. Ordinary `kamotsu build` also linked and ran standalone examples with shifts 32 and 63, proving 50 and 55 obligations respectively. Both executables retained the system dispatch import and returned the expected values at both ends of the array. Deleting the loop's shift bound in either package blocked checking, Core and C emission, building and execution. [Benchmark and reproduction commands](../examples/norito/benchmark/README.md#single-core-and-automatic-parallel-execution)
+
+The locally packaged Apple silicon `makoto-linear/3` build `f1fc2907ef078c5721fd293aa4a9a4b1215c26e02ff1f7ca077508916cd2f955` installed and ran in an empty home without Lean, Lake or Elan. Both installed compilers checked the starter. Kamotsu released an unlocked package with its profile line removed, verified its certificate in a separate process and reproduced its locked release. The same binaries passed both pointwise benchmarks and rejected the changed multiplier. The ARM64 archive SHA-256 is `6969b2608d4d2ef7e04b3a36e183d76825eb85c0e19b403382ef98c2a4b3b0c2`. The corresponding 293-entry compiler source archive SHA-256 is `a92e735f13bc4989a4a60e64896b963b0e5df2c601d5ad235399048f9fd9fb53`.
+
 Distribution `0.1.0-proof-compiler.3` uses `makoto-linear/3`. Its build is
-`sha256:7fed1ca09a40fa7146a59b7845fb1c637226d77858f78f91233194634bffcfb1`.
+`sha256:4f81ace63321720fc943440bb58aa5a4699cc2639e23e51ca339f1679bbd3e4d`.
+The ARM64 macOS archive SHA-256 is `6c4870a12a6f3f725da2e600b1056722616f55addce99f2407d81fddbea94e8d`.
 On ARM64 macOS, the installed compiler checked all seven acceptance fixtures
 (317 obligations) and the parallel-map executable (63). Each package passed
 separate verification before and after a byte-identical locked rebuild. The
@@ -200,7 +374,12 @@ all callback orders under the checked memory-range conditions and synchronous
 dispatch semantics. Reproduce it with `python3 formal/lean/audit/parallel_dispatch.py`
 after building the Lean library. [Dispatch proof](../formal/lean/audit/ParallelDispatch.lean)
 
-The Apple silicon installer archive with SHA-256 `7b9436fd4b074a5194ea3805aa24f9a8ad0fa0b9b1e561e9d1b665db31699903` contains compiler build `474380aa3b3795914055f452ad096651728113b34f17cbeefc563ba98cc4bd8b`. In a fresh home without Elan, Lean or Lake, its installed binaries checked and ran the starter and released a package with no manifest profile. That package passed independent verification and a locked rebuild. The installed compiler also checked the scalar and paired map programs (34 and 39 obligations) and rejected a changed multiplier.
+Run `python3 formal/lean/audit/parallel_guards.py --makotoc /path/to/makotoc`
+to check the alias guards emitted for the scalar and paired loops by a particular
+compiler binary. The audit rejects a missing check for the second input and a
+comparison that treats the number of elements as a byte count. [Guard proof](../formal/lean/audit/ParallelGuards.lean)
+
+The earlier `makoto-linear/2` Apple silicon installer archive with SHA-256 `7b9436fd4b074a5194ea3805aa24f9a8ad0fa0b9b1e561e9d1b665db31699903` contains compiler build `474380aa3b3795914055f452ad096651728113b34f17cbeefc563ba98cc4bd8b`. In a fresh home without Elan, Lean or Lake, its installed binaries checked and ran the starter and released a package with no manifest profile. That package passed independent verification and a locked rebuild. The installed compiler also checked the scalar and paired map programs (34 and 39 obligations) and rejected a changed multiplier.
 
 The earlier locally built Apple silicon archive with SHA-256 `0f19d32adabdc43cc5c20a298701a8394ee85bac93767f9ff9725ac26122bd76` passed the real installer’s `--from-dir` path in a fresh home. With the proof tool search path limited to `/usr/bin:/bin`, its default starter completed `check`, `run`, native release and separate verification. The starter’s Ofuda selected `makoto-linear/2`. The same installed build released a disposable copy of `transfer` and the verifier replayed all 28 stored proof objects with the evidence cache disabled.
 
@@ -244,14 +423,12 @@ padding proof unfolds the prefix model used by the current implementation.
 
 The corrected local package passed a native release and independent verification of **2,804/2,804** obligations. The binary built against it passed **2,814/2,814**. The verifier reproduced the executable byte for byte, and it printed `Decoded 10 UTF-8 bytes from a 51-byte Norito frame.` Both releases used the `makoto-linear/2` build `c064d7ee6451cb9457f1346dff15b8a3334ad9f14a0955ecae7f8022c6ed6a4e` with the evidence cache disabled and Lean and elan outside the search path. The released Ofuda digests were `ca3879f425955c8148fd7a1545a672f704dc3882125fd4d96cbccde42d658fca` for the library and `647bf072a5f4b4681941c5be9e45bdbd2d7c37c025a2010fbf36f487f45ddc10` for the example. Follow the release and verification commands below with a disposable copy of the corrected sources.
 
-The earlier archived Lean compiler (`acf10288…30542`) has the same Core, definitions, source tree and obligation IDs for `5d44e692`. It generated 1,731 different proposition digests. For example, its `sha2::update#s3.div_zero.1` hypothesis bounds the input byte slice at 65,535, while the newer compiler uses 67,108,864. The paired native/Lean qualification above checks the same propositions on the updated signed revision.
-
 #### Earlier mixed-profile measurements
 
-The catalogue pins lack both required examples for `frame::inspect_header_bounded`,
-`frame::extend_crc_range` and `sha512::update_prefix`. The local Norito and SHA-2
-working copies supply these pairs. All 13 new obligations replayed natively with Lean
-hidden. The catalogue still identifies the immutable revisions measured above.
+The earlier catalogue pins lacked both required examples for `frame::inspect_header_bounded`,
+`frame::extend_crc_range` and `sha512::update_prefix`. Signed Norito `00df9543` and SHA-2
+`cd075577` supply these pairs. All 13 new obligations replayed natively with Lean
+hidden.
 The local working copies also update the Lean scripts for the streamed-header, CRC and
 SHA-512 prefix obligations. The compiler's audited Lean base replayed serialized proofs
 for the 11 migrated goals left open by build
@@ -285,7 +462,7 @@ that command with the repaired scripts accepted all 2,804 goals (2,764 native,
 
 The signed library completed the policy audit, ordinary check, native release, verification and locked rebuild regression. All 2,747 stored witnesses and the resulting library artifact, certificate and lock reproduced byte for byte. Independent verification rejected a changed mathematical witness after its digest was recomputed. The two source mutations left their expected obligations open. The binary example using this signed library separately released and verified **2,757/2,757** obligations. Its 33,656-byte ARM64 executable printed `Decoded 10 UTF-8 bytes from a 51-byte Norito frame.` The release used build `8c868ef3a8bfc01b0b98a42e43cbc6f6588a36bcd0823a152cdf21b00a5d0068`. [Release regression](../crates/kamotsu/tests/native_proofs.rs)
 
-The earlier archived Lean compiler (`acf10288…30542`) has the same Core, definitions, source tree and obligation IDs for `5d44e692`. It generated 1,731 different proposition digests. For example, its `sha2::update#s3.div_zero.1` hypothesis bounds the input byte slice at 65,535, while the newer compiler uses 67,108,864. The paired native/Lean qualification above checks the same propositions on the updated signed revision.
+The historical Lean compiler `acf10288…30542` generated 1,731 different proposition digests for this revision. Its `sha2::update#s3.div_zero.1` slice bound was 65,535. The paired release above uses the current bound of 67,108,864 and independently checks all 2,747 current propositions.
 
 #### Earlier mixed-profile measurements
 
