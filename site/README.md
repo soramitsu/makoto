@@ -84,11 +84,15 @@ build-directory path for optional BLST lookup, so its native binary bytes can
 differ across checkout paths. The Makoto release verifier compares program artifacts byte for byte.
 [Compiler source archive](makoto-lang.org/dist/v0.1.0-proof-compiler.2/makoto-compiler-source.tar.gz)
 
-Run the **Package Makoto toolchain** GitHub Actions workflow on the release revision to
-build all four archives with Rust 1.94.1. Each job installs its build into a temporary
+The **Package Makoto toolchain** GitHub Actions workflow builds all four archives with
+Rust 1.94.1 on packaging changes to the compiler branch and on manual dispatch.
+Each job installs its build into a temporary
 home, runs the starter and the stdin cases, exercises source diagnostics with an
 obsolete Lean proof script present, and checks the installed compiler entry points
-against false and missing public contracts. Download the four workflow artifacts and
+against false and missing public contracts. The installed Kamotsu resolves the catalog
+pin for `iroha_pasta` through a local registry index. After removing the index and
+source checkout, the test moves the package and checks both Vesta files with Git
+absent from the search path. Download the four workflow artifacts and
 place the archives and checksums in the new distribution directory. Update the installer and the packaging
 script to select that directory together. Deploy it with the corresponding installer.
 
@@ -96,8 +100,8 @@ On Apple silicon, use Python 3.11 or newer to build and test the macOS archive l
 
 ```sh
 rustup target add aarch64-apple-darwin
-python3 scripts/package-toolchain.py aarch64-apple-darwin --include-source
-python3 site/tests/test_install.py --dist site/makoto-lang.org/dist/v0.1.0-proof-compiler.2
+python3 scripts/package-toolchain.py aarch64-apple-darwin --include-source --output built
+python3 site/tests/test_install.py --dist built --check-registry
 ```
 
 ## Motion
