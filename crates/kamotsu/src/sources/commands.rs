@@ -1,7 +1,7 @@
 //! Explicit acquisition and changes to the exact source pins for one root.
 use super::{
     objects,
-    registry::{Bypass, Finding, Index, Skip},
+    registry::{Bypass, Finding, Index, Release, Skip},
     store, RegistrySelection, SourceLock, LOCK_FILE,
 };
 use crate::commands::{Ctx, FAILURE, SUCCESS};
@@ -121,7 +121,7 @@ impl Coverage {
     }
 }
 
-fn read_index(path: &Path, expected: Option<Digest>) -> Result<Index, String> {
+pub(super) fn read_index(path: &Path, expected: Option<Digest>) -> Result<Index, String> {
     let index = Index::read(path)?;
     if let Some(expected) = expected {
         if index.digest != expected {
@@ -134,7 +134,7 @@ fn read_index(path: &Path, expected: Option<Digest>) -> Result<Index, String> {
     Ok(index)
 }
 
-fn check_registry_name(index: &Index, selection: &RegistrySelection) -> Result<(), String> {
+pub(super) fn check_registry_name(index: &Index, selection: &RegistrySelection) -> Result<(), String> {
     if selection.name != index.registry {
         return Err(format!(
             "the source lock selects registry `{}`, supplied index is `{}`",
@@ -335,13 +335,13 @@ pub fn fetch_from(
     result(ctx, fetch_pins(ctx, source, root, requirement, online))
 }
 
-fn resolve_registry(
+pub(super) fn resolve_registry(
     control: &Path,
     file: &Path,
     index: &Index,
     root: &str,
     requirement: &str,
-    update: Option<(&SourceLock, &BTreeSet<String>)>,
+    update: Option<(&SourceLock, Release<'_>)>,
     pins: &BTreeMap<String, String>,
     online: bool,
 ) -> Result<(SourceLock, Vec<Bypass>), String> {
@@ -356,8 +356,8 @@ fn resolve_registry(
         }
     }
     let fetch = BTreeSet::new();
-    let targets = update.map_or(&fetch, |(_, names)| names);
-    let solution = index.resolve(root, requirement, &previous, targets, pins, |name, pin| {
+    let release = update.map_or(Release::Named(&fetch), |(_, release)| release);
+    let solution = index.solve(root, requirement, &previous, release, pins, |name, pin| {
         let object = acquire(
             previous.get(name).map(|(_, old)| old) != Some(pin),
             control,
@@ -406,12 +406,12 @@ fn resolve_registry(
     Ok((lock, solution.bypassed))
 }
 
-/// An update of a format 3 lock: the starting lock, the packages it releases, and the
+/// An update of a format 3 lock: the starting lock, what it releases, and the
 /// reviewed digest when applying.
-struct Reconcile<'a> {
-    old: &'a SourceLock,
-    releasable: &'a BTreeSet<String>,
-    apply: Option<&'a str>,
+pub(super) struct Reconcile<'a> {
+    pub old: &'a SourceLock,
+    pub release: Release<'a>,
+    pub apply: Option<&'a str>,
 }
 
 /// A reviewed preview acquired every object that the same inputs read. Applying it
@@ -434,8 +434,8 @@ fn reviewed_object(
 }
 
 /// Select the registry pins of an editable closure. A first fetch holds nothing. An update
-/// holds every starting pin outside `releasable`, except names that are editable now.
-fn resolve_editable(
+/// holds every starting pin that it does not release, except names that are editable now.
+pub(super) fn resolve_editable(
     control: &Path,
     file: &Path,
     index: &Index,
@@ -447,8 +447,8 @@ fn resolve_editable(
     use super::registry::RootRequest;
     let mut locked = BTreeMap::new();
     let first = BTreeSet::new();
-    let (request, releasable, reviewed) = match &update {
-        None => (RootRequest::Editable(graph), &first, None),
+    let (request, release, reviewed) = match &update {
+        None => (RootRequest::Editable(graph), Release::Named(&first), None),
         Some(update) => {
             let selection = update
                 .old
@@ -463,17 +463,17 @@ fn resolve_editable(
             }
             (
                 RootRequest::EditableUpdate(graph),
-                update.releasable,
+                update.release,
                 update.apply,
             )
         }
     };
     let mut candidates = BTreeMap::new();
-    let solution = index.resolve(
+    let solution = index.solve(
         &graph.root,
         request,
         &locked,
-        releasable,
+        release,
         pins,
         |name, pin| {
             if let Some(reviewed) = reviewed {
@@ -975,7 +975,7 @@ fn update_pin(
                 index,
                 &old.root,
                 &selection.root_requirement,
-                Some((&old, packages)),
+                Some((&old, Release::Named(packages))),
                 pins,
                 online,
             )?;
@@ -1335,7 +1335,7 @@ fn update_editable(
     let releasable: BTreeSet<String> = packages.iter().chain(forced.keys()).cloned().collect();
     let update = Reconcile {
         old,
-        releasable: &releasable,
+        release: Release::Named(&releasable),
         apply,
     };
     let (new, passed) =

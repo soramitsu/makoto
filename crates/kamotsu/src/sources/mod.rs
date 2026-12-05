@@ -1,5 +1,6 @@
 //! Source locks bind rooted graphs to exact, independently verified Git objects.
 
+pub(crate) mod bounds;
 pub mod bundle;
 pub mod commands;
 mod lock;

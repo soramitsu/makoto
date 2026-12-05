@@ -134,6 +134,20 @@ impl<'a> From<&'a str> for RootRequest<'a> {
     }
 }
 
+/// What a resolution may move away from the starting lock.
+#[derive(Clone, Copy)]
+pub(super) enum Release<'a> {
+    /// An update releases exactly these lock entries and holds every other reachable one.
+    Named(&'a BTreeSet<String>),
+    /// A case of `kamotsu test --bounds` (D-123): only the starting root of a pinned lock
+    /// and the starting binding of a package reached solely through path declarations of
+    /// selected packages are held. Every other package is chosen afresh, newest non-yanked
+    /// release first, within the case's pins; an unreached pin imposes nothing.
+    Bounds,
+}
+
+const NOTHING: &BTreeSet<String> = &BTreeSet::new();
+
 mod continuity;
 pub(crate) use continuity::Finding;
 
@@ -250,7 +264,8 @@ impl Index {
 
     /// An update releases exactly the lock entries in `update` and holds every other
     /// reachable one fixed, including yanks. Each released package must remain in the
-    /// selection.
+    /// selection. The commands call [`Index::solve`]; the unit tests use this form.
+    #[cfg(test)]
     pub fn resolve<'a>(
         &self,
         root: &str,
@@ -260,6 +275,33 @@ impl Index {
         pins: &BTreeMap<String, String>,
         read: impl FnMut(&str, &Pin) -> Result<CandidateManifest>,
     ) -> Result<Resolution> {
+        self.solve(root, request, locked, Release::Named(update), pins, read)
+    }
+
+    /// The release of a selected version in this index: `Some(yanked)`, or `None` when the
+    /// index has no such release.
+    pub(crate) fn listed(&self, name: &str, version: &str) -> Option<bool> {
+        self.packages
+            .get(name)?
+            .iter()
+            .find(|c| c.version == version)
+            .map(|c| c.yanked)
+    }
+
+    /// [`Index::resolve`] with an explicit rule for what moves away from `locked`.
+    pub(super) fn solve<'a>(
+        &self,
+        root: &str,
+        request: impl Into<RootRequest<'a>>,
+        locked: &Solution,
+        release: Release<'_>,
+        pins: &BTreeMap<String, String>,
+        read: impl FnMut(&str, &Pin) -> Result<CandidateManifest>,
+    ) -> Result<Resolution> {
+        let (update, bounds) = match release {
+            Release::Named(update) => (update, false),
+            Release::Bounds => (NOTHING, true),
+        };
         if !names::is_package_name(root) {
             return Err(format!("invalid registry root {root:?}"));
         }
@@ -298,6 +340,7 @@ impl Index {
             root,
             locked,
             update,
+            bounds,
             read,
             manifests: BTreeMap::new(),
             bypassed: BTreeSet::new(),
@@ -320,7 +363,7 @@ impl Index {
                 .get(&b.name)
                 .is_none_or(|(version, _)| version != &b.version)
         });
-        for (name, version) in pins {
+        for (name, version) in pins.iter().filter(|_| !bounds) {
             if !selected.contains_key(name) {
                 return Err(with_bypasses(
                     format!(
@@ -821,6 +864,8 @@ struct Solver<'a, F> {
     root: &'a str,
     locked: &'a Solution,
     update: &'a BTreeSet<String>,
+    /// [`Release::Bounds`]: `update` is empty and the holding rule differs.
+    bounds: bool,
     read: F,
     // Include origin, revision and tree digest. Equal bytes at a different revision
     // still require verifying that the claimed commit supplies them.
@@ -852,9 +897,12 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
         }
     }
 
-    fn candidates(&self, name: &str, unbound: bool) -> Result<Vec<Candidate>> {
+    fn candidates(&self, state: &State, name: &str, unbound: bool) -> Result<Vec<Candidate>> {
         let mut candidates = self.index.packages.get(name).cloned().unwrap_or_default();
-        let Some((version, pin)) = self.locked.get(name) else {
+        let starting = self.locked.get(name).filter(|_| {
+            !self.bounds || self.held(name) || self.path_held(state, name)
+        });
+        let Some((version, pin)) = starting else {
             candidates.retain(|c| !c.yanked);
             return Ok(candidates);
         };
@@ -874,9 +922,25 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
         Ok(candidates)
     }
 
-    /// A lock entry that this update does not release.
+    /// A lock entry that this update does not release. In a bounds case, only the root of
+    /// a pinned lock.
     fn held(&self, name: &str) -> bool {
-        self.locked.contains_key(name) && !self.update.contains(name)
+        self.locked.contains_key(name)
+            && if self.bounds {
+                name == self.root
+            } else {
+                !self.update.contains(name)
+            }
+    }
+
+    /// A bounds case holds the starting binding of a package that only path declarations
+    /// reach, with no range from the root and no pin, even when the path edge appears after
+    /// an older candidate of the package was chosen.
+    fn path_held(&self, state: &State, name: &str) -> bool {
+        self.bounds
+            && name != self.root
+            && self.locked.contains_key(name)
+            && self.path_only(state, name)
     }
 
     fn conflict(&self, state: &State, name: &str, candidates: &[Candidate]) -> Conflict {
@@ -898,6 +962,10 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
         };
         let mut message = state.explain(self.root, name, candidates, &problem);
         let mut conflict = Conflict::default();
+        if self.path_held(state, name) {
+            let version = &self.locked[name].0;
+            message.push_str(&format!("\n  {name} is reached only through path declarations, so this case holds its starting binding {version}; pass --pin {name}=VERSION to choose another release"));
+        }
         if held {
             let version = &self.locked[name].0;
             message.push_str(&format!("\n  {name} is held at {version} by the starting lock; changing it requires naming {name} in the update"));
@@ -1132,9 +1200,14 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
     /// Naming a package in the update releases its held pin, so a path declaration
     /// that reaches it needs a range in the root manifest or an exact operator pin.
     fn unbound(&self, state: &State, name: &str) -> bool {
-        if name == self.root || self.held(name) {
+        if name == self.root || self.held(name) || self.path_held(state, name) {
             return false;
         }
+        self.path_only(state, name)
+    }
+
+    /// Reached by a path declaration, with no range from the root and no operator pin.
+    fn path_only(&self, state: &State, name: &str) -> bool {
         let requests = &state.requirements[name];
         requests
             .iter()
@@ -1150,7 +1223,7 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
 
     fn unbound_message(&self, state: &State, name: &str) -> Result<String> {
         let eligible = self
-            .candidates(name, true)?
+            .candidates(state, name, true)?
             .into_iter()
             .filter(|c| state.matches(name, &c.version))
             .collect::<Vec<_>>();
@@ -1176,15 +1249,22 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
             Some(binding) => Some(Pending::Binding(binding)),
             None => self.registry_conflict(&state),
         };
+        // In a bounds case a path declaration can reach a package already chosen afresh.
+        let moved = |name: &str, c: &Candidate| {
+            self.path_held(&state, name) && {
+                let (version, pin) = &self.locked[name];
+                version != &c.version || pin != &c.pin
+            }
+        };
         if let Some((name, _)) = state
             .selected
             .iter()
-            .find(|(name, c)| !state.matches(name, &c.version))
+            .find(|(name, c)| !state.matches(name, &c.version) || moved(name, c))
         {
             if let Some(refusal) = &pending {
                 return Err(refusal.failure());
             }
-            let available = self.candidates(name, false).map_err(Failure::Invalid)?;
+            let available = self.candidates(&state, name, false).map_err(Failure::Invalid)?;
             return Err(Failure::Conflict(self.conflict(&state, name, &available)));
         }
         let next = state
@@ -1205,7 +1285,7 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
             }
             return Ok(state);
         };
-        let candidates = self.candidates(name, false).map_err(Failure::Invalid)?;
+        let candidates = self.candidates(&state, name, false).map_err(Failure::Invalid)?;
         let target = self.update.contains(name);
         let locked = self.locked.get(name).map(|(version, _)| version);
         let newer = |version: &str| {

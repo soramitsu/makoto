@@ -283,6 +283,93 @@ the producer uses the embedded `makoto-linear/3` checker.
 `kamotsu explain` replays nothing: the status it shows is what the lock records for the
 regenerated goal digest, or that the entry is stale or missing.
 
+<!-- milestone 8, package B: frozen closures and `test --bounds` -->
+### 2.4 Frozen closures and floor tests
+
+**Frozen closures.** A comparison or a floor test needs a closure that nothing re-reads or
+re-resolves. Kamotsu captures one rooted source graph once and compiles those buffers through
+the ordinary linked compilation (§3.1): one package per name, one owner per module, each
+package checked with its own dependencies and grants, declared generator outputs reproduced
+from the captured inputs.
+
+| Input directory | Captured |
+| --- | --- |
+| editable, no source lock | the root and every package reachable by path declarations; a registry declaration needs a selection |
+| editable, format 3 lock | the editable closure checked against the lock, and each selected object rehashed with its version and edges |
+| pinned control directory, bundle or release `<name>.sources` | the canonical format 1 or 2 lock and its authenticated reachable objects |
+| any of these with a pinned subject `NAME` | the subgraph of the lock reachable from `NAME` along its recorded edges, rooted at `NAME`, with the exact pins and versions; a format 3 lock needs only that pinned subgraph |
+
+A URL, bare coordinates, a registry range, a file (an artifact or an Ofuda), an entry of an
+object store, a manifest beside a format 1 or 2 lock, missing or inconsistent sources and an
+unsupported edition are refused, as is a subject that is editable or absent.
+
+The closure record is `{root, kind, version, nodes}`. `kind` is `binary` or `library`.
+Each node, sorted by name, is `{name, version, source, policy, modules, edges}`: `source` is
+the package's source digest (its compiler-read snapshot without `Kamotsu.lock`, with the
+generator tool and inputs), `policy` the digest of its resolved package policy, `modules`
+its owned modules, and `edges` its decoded requests, `["path", target]` without the path
+text or `["registry", range]` without the registry name. The closure identity is
+`H("makoto.compat-closure.v1", record)`, where `H(tag, v)` is the source digest of the
+canonical JSON of `[tag, v]`. No lock digest, index digest, registry name, lock format, Git
+pin, proof lock or directory enters it: two projections of one subgraph from any lock format
+or index, and an editable directory holding the same compiler-read files, have one identity,
+and relocating the tree changes nothing. A changed source, version, policy, owned module or
+edge anywhere in the closure changes it.
+
+**`kamotsu test --bounds [--index FILE [--expect-index DIGEST]] [--pin NAME=VERSION]...`**
+checks and tests the root at the floor of each direct registry range of its own manifest,
+one range at a time in package-name order (case `one/NAME`) and then all together (case
+`joint`). A path declaration advertises no range. The floor of a range is its inclusive
+declared stable endpoint:
+
+| Range form | Floor |
+| --- | --- |
+| bare or `^`, `~`, `=`, `>=`, a numeric-prefix wildcard | the stated version with omitted components zero: `1`, `^0.2`, `~1.4`, `=2.3` and `1.2.*` give `1.0.0`, `0.2.0`, `1.4.0`, `2.3.0` and `1.2.0` |
+| `*`, an upper bound, a strict `>`, a prerelease endpoint | none: no successor is invented and no index entry is chosen |
+| a comma conjunction | its greatest endpoint, which must fit `u32` and satisfy the whole range; otherwise none |
+
+A range without a floor, or whose floor is not a non-yanked release of the index (also when
+the active lock holds it), fails each case that forces it at stage `floor` with `K0508`.
+
+With one or more ranges the root needs its active selection and `--index` with that
+selection's index: its registry and digest must match the lock, as must `--expect-index` when
+given, and every locked record must still be in it. Each case solves afresh offline with the
+ordinary resolver. Its exact pins are its floors and every `--pin`; a `--pin` that differs
+from a forced floor fails the case. A format 2 root keeps its version and Git pin. A package
+reached through a path declaration of a selected package, with no range from the root and no
+pin, keeps its starting version and pin, also when the path edge appears only after an older
+candidate was chosen; without a starting binding the case fails with `K0509` and names
+`--pin NAME=VERSION`. Everything else is chosen newest non-yanked release first, with
+backtracking. A starting package or a `--pin` that the case does not reach imposes nothing. A
+release missing from the object store comes from the local Git checkout beside the index file
+and is authenticated as `fetch` does; nothing uses the network.
+
+Each solved case's canonical lock is written, before compiling, to
+`target/kamotsu/bounds/v1/<run>/one/<hex>/Kamotsu.sources.lock` (`<hex>` is the lowercase
+hexadecimal of the package name's bytes) or `…/<run>/joint/Kamotsu.sources.lock`, through a
+temporary file and a rename. An existing file must hold the same bytes, or the case fails with
+`K0509`. `<run>` is the hexadecimal of `H("makoto.bounds-run.v1", [closure, index, proof_lock,
+toolchain_build, pins])`, with the root's frozen closure identity, the index digest, the digest
+of the root's `Kamotsu.lock`, the toolchain build digest and the `--pin` map, absent values
+`null`. The case then compiles the graph reconstructed from exactly that lock and the editable
+buffers frozen once, checks that its selection digest is the written file's, admits the package
+with ordinary compiler checking and runs its tests and examples in the interpreter. A failure
+there is `K0510` at stage `check` or `test`. Every case runs, also after a failure. Neither
+`Kamotsu.sources.lock` nor `Kamotsu.lock` is written.
+
+A root without direct ranges takes no `--index`, `--expect-index` or `--pin`: it checks and
+tests its active selection once as `joint`, which records that lock (format 1, 2 or 3) or, for
+a root without a source lock, `null`.
+
+Each case gives a `bounds_case` record: `case` (`one` or `joint`), `package` (null for
+`joint`), `floors` (each forced package's floor, or null), `lock` (the digest of the written
+file) and `lock_path` (null when unsolved), `stage` (`floor`, `resolve`, `check`, `test` or
+`done`), `passed` and `reason`. A `bounds` record closes the run: `root`, `run`, `index`,
+`cases` (the count), `passed` and `closure`. The exit status is 0 when every case passes, 3
+when every failure is infrastructure (an inconclusive proof or an unavailable tool), and 1
+otherwise. `--native`, `--replace`, workspace selection and plan approval are usage errors.
+<!-- end milestone 8, package B -->
+
 ## 3. `Kamotsu.toml`
 
 ```toml

@@ -681,3 +681,123 @@ fn a_release_is_bypassed_only_when_every_cause_on_its_branch_is_an_r8_rejection(
         "{newest:?}"
     );
 }
+
+fn bounds(
+    entries: &[Package<'_>],
+    locked: &Solution,
+    pins: &[(&str, &str)],
+) -> Result<Resolution> {
+    let pins = pins
+        .iter()
+        .map(|(name, version)| (name.to_string(), version.to_string()))
+        .collect();
+    index(entries).solve(
+        "app",
+        "*",
+        locked,
+        Release::Bounds,
+        &pins,
+        |name, pin| read(entries, name, pin),
+    )
+}
+
+#[test]
+fn a_bounds_case_holds_only_the_pinned_root_and_path_only_bindings() {
+    let mut entries = vec![
+        Package::new("app", "1.0.0", &[("a", "^1"), ("b", "^1")]),
+        Package::new("app", "1.1.0", &[("a", "^1"), ("b", "^1")]),
+        Package::new("a", "1.0.0", &[("leaf", "path")]),
+        Package::new("a", "1.1.0", &[("leaf", "path")]),
+        Package::new("b", "1.0.0", &[]),
+        Package::new("b", "1.2.0", &[]),
+        Package::new("b", "1.3.0", &[]),
+        Package::new("leaf", "1.0.0", &[]),
+        Package::new("leaf", "2.0.0", &[]),
+    ];
+    entries[6].yanked = true;
+    let start = [
+        ("app", "1.0.0"),
+        ("a", "1.0.0"),
+        ("b", "1.0.0"),
+        ("leaf", "1.0.0"),
+    ];
+    let locked = lock(&entries, &start);
+    let versions = |result: &Resolution| {
+        result
+            .selected
+            .iter()
+            .map(|(name, (version, _))| format!("{name} {version}"))
+            .collect::<Vec<_>>()
+    };
+    // The root stays, a pinned floor is forced, every other range is chosen afresh with
+    // yanked releases skipped, and the path-only leaf keeps its starting binding.
+    let floor = bounds(&entries, &locked, &[("a", "1.0.0")]).unwrap();
+    assert_eq!(versions(&floor), ["a 1.0.0", "app 1.0.0", "b 1.2.0", "leaf 1.0.0"]);
+    assert_eq!(floor.selected["leaf"], locked["leaf"]);
+    let fresh = bounds(&entries, &locked, &[]).unwrap();
+    assert_eq!(versions(&fresh), ["a 1.1.0", "app 1.0.0", "b 1.2.0", "leaf 1.0.0"]);
+    // A pin releases the path-only binding, and a pin the case never reaches imposes nothing.
+    let pinned = bounds(&entries, &locked, &[("leaf", "2.0.0"), ("unused", "1.0.0")]).unwrap();
+    assert_eq!(pinned.selected["leaf"].0, "2.0.0");
+    let err = index(&entries)
+        .resolve(
+            "app",
+            "*",
+            &locked,
+            &targets(&["b"]),
+            &BTreeMap::from([("unused".into(), "1.0.0".into())]),
+            |name, pin| read(&entries, name, pin),
+        )
+        .unwrap_err();
+    assert!(err.contains("outside the selected graph"), "{err}");
+
+    // Without a starting binding the path-only package needs a pin.
+    let unbound = lock(&entries, &start[..3]);
+    let err = bounds(&entries, &unbound, &[]).unwrap_err();
+    for expected in [
+        "unranged path dependency leaf",
+        "a/Kamotsu.toml [dependencies.leaf] requires path \"../leaf\"",
+        "--pin leaf=VERSION",
+    ] {
+        assert!(err.contains(expected), "{expected}: {err}");
+    }
+    assert_eq!(
+        bounds(&entries, &unbound, &[("leaf", "1.0.0")]).unwrap().selected["leaf"].0,
+        "1.0.0"
+    );
+
+    // A pin outside the starting root's release cannot move the held root.
+    let err = bounds(&entries, &locked, &[("app", "1.1.0")]).unwrap_err();
+    assert!(err.contains("no compatible registry version of app"), "{err}");
+}
+
+#[test]
+fn a_path_edge_found_after_a_fresh_choice_restores_the_starting_binding() {
+    // `c` is chosen at depth 2 before `n`, whose path declaration reaches it.
+    let entries = [
+        Package::new("app", "1.0.0", &[("a", "^1"), ("m", "^1")]),
+        Package::new("a", "1.0.0", &[("c", "^1")]),
+        Package::new("m", "1.0.0", &[("n", "^1")]),
+        Package::new("n", "1.0.0", &[("c", "path")]),
+        Package::new("c", "1.0.0", &[]),
+        Package::new("c", "1.5.0", &[]),
+    ];
+    let start = [
+        ("app", "1.0.0"),
+        ("a", "1.0.0"),
+        ("m", "1.0.0"),
+        ("n", "1.0.0"),
+        ("c", "1.0.0"),
+    ];
+    let locked = lock(&entries, &start);
+    let result = bounds(&entries, &locked, &[]).unwrap();
+    assert_eq!(result.selected, locked);
+    let passed_over = passed(&result, "c", "1.5.0");
+    assert!(
+        passed_over.reason.contains("c is reached only through path declarations"),
+        "{passed_over:?}"
+    );
+    assert_eq!(bounds(&entries, &locked, &[("c", "1.5.0")]).unwrap().selected["c"].0, "1.5.0");
+    let err = bounds(&entries, &lock(&entries, &start[..4]), &[]).unwrap_err();
+    assert!(err.contains("unranged path dependency c"), "{err}");
+}

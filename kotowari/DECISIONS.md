@@ -583,6 +583,78 @@ project owner.
   proposal's index digest. Rejected: refusing it because a path-only root needs no
   lock, which would force a deleted lock and a fresh fetch when a request returns.
 
+<!-- milestone 8, package B: frozen closures and `test --bounds` (D-120 to D-128) -->
+- **D-120. A closure is identified by what is compiled.** The closure record holds,
+  per package, its version, its source digest (the compiler-read snapshot without
+  `Kamotsu.lock`, generator tool and inputs included), its policy digest, its owned
+  modules and its decoded requests: `["path", target]` and `["registry", range]`.
+  Rejected: binding a Git pin, a lock or index digest, a registry name or a path,
+  any of which gives the same compiled bytes different identities across a mirror,
+  a lock format, an index extension or a relocation. The registry name is left out
+  of registry edges because a resolution uses one registry and renaming it changes
+  nothing compiled.
+
+- **D-121. A projection follows the lock, not a new resolution.** The subgraph of a
+  pinned subject is the set its recorded edges reach, with the lock's exact pins and
+  versions. Every object is rehashed and its manifest requests compared with the
+  recorded edges. No editable directory is opened, so a format 3 lock projects
+  without its editable checkouts. Rejected: writing a projected lock with
+  `root_requirement = "=VERSION"`; the request is used only inside the traversal
+  that checks versions and ranges, and no projected lock exists.
+
+- **D-122. A floor is an inclusive declared stable endpoint.** Caret, tilde, exact,
+  `>=`, bare and numeric-prefix wildcard ranges contribute their stated version with
+  omitted components zero; a conjunction contributes its greatest endpoint only when
+  that version satisfies the whole range. Rejected: the oldest index release inside
+  the range, which tests the index rather than the declaration, and inventing the
+  successor of a strict `>` bound.
+
+- **D-123. A bounds case holds only what it cannot choose.** It keeps a pinned root's
+  version and Git pin and the starting binding of a package that only path
+  declarations reach; every other package is chosen afresh. A path edge found after
+  a fresh choice turns that choice into a conflict, so the search backtracks to the
+  starting binding. A `--pin` that a case does not reach imposes nothing, because one
+  set of pins applies to cases that reach different graphs. Rejected: holding every
+  starting pin, which tests the lock instead of the floor, and the update rule that
+  refuses an unreached pin.
+
+- **D-124. A floor must be a published release, checked before solving.** A floor
+  that the index lacks or yanks fails its cases at stage `floor` with reason
+  `floor NAME@VERSION is not in the index` or `… is yanked`; the name keeps the
+  joint case's reason unambiguous. A `--pin` that differs from a forced floor fails
+  the case at stage `resolve` without a solve.
+
+- **D-125. Case locks are kept and never replaced.** Each lock is written under
+  `target/kamotsu/bounds/v1/<run>/` through a private staging directory and a rename.
+  `<run>` binds the closure identity, the index digest, the root's proof lock digest,
+  the toolchain build and the `--pin` map, in that order. An existing file must hold
+  the same bytes. Rejected: overwriting, which would hide inputs that changed outside
+  the run identity, and cleaning up, because the locks reproduce the cases. A root
+  without ranges records its active lock's bytes as the joint lock.
+
+- **D-126. A case compiles exactly its recorded lock.** A format 3 case completes the
+  frozen editable closure with the case lock; a format 2 case rebuilds the pinned graph
+  from it, with the control directory's proof lock. The graph's and the compiled
+  package's selection digests must equal the written file's. Admission is ordinary
+  `compiler::check`, and the tests run through the loaded-package portion of `test`,
+  so no lock is written. New objects may enter the control directory's object store
+  from the local checkouts beside the index, as during a fetch; the store is
+  content-addressed and is not an active lock.
+
+- **D-127. Stages, codes and usage.** A failed graph reconstruction or compilation
+  counts as stage `check`. Each case reports `K0508` for every unusable floor it
+  forces, `K0509` when it has no selection or cannot record it, and `K0510` after a
+  failure at `check` or `test`. The run exits 3 only when every failed case failed
+  with status 3. `--index` without ranges, ranges without `--index`, `--pin` or
+  `--expect-index` without `--index`, `--native`, `--replace`, `--workspace`,
+  `--member`, `--expect-plan` and `--plan-file` are usage errors (`K0001`). Rejected:
+  `K0006` for `--replace`, whose message lists `test` among the commands that accept it.
+
+- **D-128. The run names its closure.** The `bounds` record carries `closure`, the
+  frozen closure identity, beside `root`, `run`, `index`, `cases` and `passed`, so a
+  floor run can be matched with the closure a compatibility certificate names.
+<!-- end milestone 8, package B -->
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

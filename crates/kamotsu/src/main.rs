@@ -55,6 +55,11 @@ commands:
                                      <name>.sources (2); an editable root binds its format 3 lock (3)
   run                                prove and execute in the reference interpreter
   test [--native]                    prove, then run #[test]s and examples (also natively with --native)
+  test --bounds [--index <file> [--expect-index <digest>]] [--pin NAME=VERSION]...
+                                     check and test at the floor of each direct registry range
+                                     of the root, then at all floors together; each case's lock is
+                                     kept under target/kamotsu/bounds/v1/ and neither active lock
+                                     changes. A root without ranges takes no --index
   fmt [--check]                      format the sources (Misogi)
   lint                               Harae lints
   verify <ofuda> <artifact> [--policy <file>] [--expect-source-lock <digest>]
@@ -392,6 +397,50 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     }
 }
 
+/// `kamotsu test --bounds [--index FILE [--expect-index DIGEST]] [--pin NAME=VERSION]...`.
+fn test_bounds(ctx: &Ctx, args: &[String]) -> i32 {
+    if !ctx.request.replace.is_empty() {
+        return usage("--replace cannot be used with `test --bounds`, which tests the root's own selection at its floors");
+    }
+    if ctx.request.expect.is_some() {
+        return usage("--expect-plan and --plan-file do not apply to `test --bounds`, whose cases select sources no plan names");
+    }
+    let mut options = kamotsu::bounds::Options::default();
+    let mut bounds = false;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--bounds" if !bounds => bounds = true,
+            "--native" => return usage("--native cannot be used with --bounds"),
+            "--workspace" | "--member" => return usage("`test --bounds` tests one root and takes no workspace selection"),
+            "--index" if options.index.is_none() => match args.next().filter(|s| !s.is_empty() && !s.starts_with('-')) {
+                Some(path) => options.index = Some(PathBuf::from(path)),
+                None => return usage("--index takes a file"),
+            },
+            "--expect-index" if options.expect_index.is_none() => match args.next().and_then(|s| s.parse().ok()) {
+                Some(digest) => options.expect_index = Some(digest),
+                None => return usage("--expect-index requires a sha256 digest"),
+            },
+            "--pin" => {
+                let Some((name, version)) = args.next().and_then(|s| s.split_once('=')) else {
+                    return usage("--pin requires NAME=VERSION");
+                };
+                if !ofuda::names::is_package_name(name) || !ofuda::names::is_version(version) {
+                    return usage("--pin requires a package name and an exact MAJOR.MINOR.PATCH version");
+                }
+                if options.pins.insert(name.to_owned(), version.to_owned()).is_some_and(|v| v != version) {
+                    return usage(&format!("conflicting --pin versions for {name}"));
+                }
+            }
+            other => return usage(&format!("unexpected argument `{other}` for `kamotsu test --bounds`")),
+        }
+    }
+    if options.index.is_none() && (options.expect_index.is_some() || !options.pins.is_empty()) {
+        return usage("--expect-index and --pin require --index");
+    }
+    commands::test::bounds(ctx, &options)
+}
+
 fn real_main(args: Vec<String>) -> i32 {
     let mut format = Format::Human;
     let mut package = PathBuf::from(".");
@@ -506,6 +555,7 @@ fn real_main(args: Vec<String>) -> i32 {
             Ok(_) => usage("`kamotsu run` takes no arguments"),
             Err(c) => c,
         },
+        "test" if args.iter().any(|a| a == "--bounds") => test_bounds(&ctx, args),
         "test" => match flags(&["--native"]) {
             Ok(p) if p.iter().all(|a| a == "--native") => commands::test::run(&ctx, !p.is_empty()),
             Ok(_) => usage("`kamotsu test` takes only --native"),

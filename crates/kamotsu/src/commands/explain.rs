@@ -85,6 +85,38 @@ fn code(id: &str) -> Option<&'static str> {
              Remedy: declare the owner with `visibility = \"public\"`, or take the item out of the\n\
              public declaration. The message gives the route through aliases and definitions.\n",
         ),
+        // -- `test --bounds` (milestone 8, package B) --
+        codes::BOUNDS_FLOOR => Some(
+            "K0508: no usable floor (`kamotsu test --bounds`)\n\
+             A floor is the inclusive declared stable endpoint of a direct registry range of the\n\
+             root: `^`, `~`, `=`, `>=`, a bare version or a numeric-prefix wildcard contribute their\n\
+             version with omitted components zero; `*`, upper bounds, strict `>` and prerelease\n\
+             endpoints contribute nothing; a comma conjunction takes its greatest endpoint, which\n\
+             must satisfy the whole range. The floor must also be a non-yanked release of the\n\
+             index, even when the active lock holds it. A note names the yanked or absent release.\n\
+             Remedy: declare the oldest release the root supports with an inclusive lower bound,\n\
+             such as `^1.2` or `>=1.2, <2`, naming a release the index publishes.\n",
+        ),
+        codes::BOUNDS_RESOLVE => Some(
+            "K0509: bounds case without a selection (`kamotsu test --bounds`)\n\
+             The fresh solve of a case found no selection: its floors and every --pin are exact,\n\
+             a pinned root keeps its version and Git pin, and a package reached only through path\n\
+             declarations keeps its starting binding. A package such a path reaches without a\n\
+             starting binding needs --pin NAME=VERSION. The case also fails when its lock file\n\
+             under target/kamotsu/bounds/v1/ exists with different bytes or cannot be written.\n\
+             Remedy: widen or correct the ranges the message names, add --pin, or remove the\n\
+             stale case directory.\n",
+        ),
+        codes::BOUNDS_CASE => Some(
+            "K0510: bounds case failed (`kamotsu test --bounds`)\n\
+             The case resolved and its lock was written, and then the package did not compile,\n\
+             the compiler did not admit it (an open proof, an assumption, a policy), or a test or\n\
+             example failed. The diagnostics before this one give the cause; the case's lock file\n\
+             is kept for reproduction. Neither active lock was changed.\n\
+             Remedy: raise the floor of the range to a release the root works with, or make the\n\
+             root work with the floor.\n",
+        ),
+        // -- end `test --bounds` --
         _ => None,
     }
 }
