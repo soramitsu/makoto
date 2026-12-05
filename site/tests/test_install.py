@@ -32,7 +32,7 @@ class InstallerTest(unittest.TestCase):
         self.stub(
             "curl",
             'while [ "$1" != "-o" ]; do shift; done\n'
-            'case "$3" in https://makoto-lang-org.vercel.app/dist/v0.1.0-proof-compiler.2/*) ;; *) exit 1 ;; esac\n'
+            'case "$3" in https://makoto-lang-org.vercel.app/dist/v0.1.0-proof-compiler.4/*) ;; *) exit 1 ;; esac\n'
             'cp "$TEST_DIST/${3##*/}" "$2"\n',
         )
         cpu = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64"}[platform.machine()]

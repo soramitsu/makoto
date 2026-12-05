@@ -82,7 +82,7 @@ EOF
 )
 
 install_makoto() {
-    version=0.1.0-proof-compiler.2
+    version=0.1.0-proof-compiler.4
     usage='Usage: sh install.sh [--from-dir <directory containing the archive and checksum>]'
     dist_dir=''
     if [ "$#" -gt 0 ]; then
