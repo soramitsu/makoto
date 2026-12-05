@@ -16,6 +16,8 @@ pub(crate) struct Graph {
     pub nodes: BTreeMap<String, Node>,
     order: Vec<String>,
     pub source_lock: Option<SourceLock>,
+    /// Local replacements selected for this run, sorted by package name.
+    pub replaced: Vec<super::replace::Replaced>,
 }
 
 impl Graph {
@@ -86,7 +88,7 @@ pub(crate) enum DependencyRequest {
 }
 
 impl DependencyRequest {
-    fn path(&self) -> Result<&str, String> {
+    pub(super) fn path(&self) -> Result<&str, String> {
         match self {
             Self::Path(path) => Ok(path),
             Self::Registry(req) => Err(format!(
@@ -107,7 +109,7 @@ impl fmt::Display for DependencyRequest {
 }
 
 impl Node {
-    fn read(directory: &Path) -> Result<Self, LoadError> {
+    pub(super) fn read(directory: &Path) -> Result<Self, LoadError> {
         let snapshot = ofuda::scan(directory).map_err(LoadError::without_map)?;
         Self::from_snapshot(directory, snapshot, |path| {
             crate::generator::read_file(directory, path)
@@ -203,6 +205,14 @@ impl Node {
         }
         Ok(())
     }
+}
+
+/// Discover the root's graph and apply the requested local replacements to it.
+pub(crate) fn discover_replaced(
+    root: &Path,
+    replacements: &[super::replace::Replacement],
+) -> Result<Graph, LoadError> {
+    super::replace::apply(discover(root)?, replacements)
 }
 
 pub(crate) fn discover(root: &Path) -> Result<Graph, LoadError> {
@@ -306,7 +316,7 @@ pub(crate) fn catalog_path(
     Ok(parts)
 }
 
-fn discover_with(
+pub(super) fn discover_with(
     directory: &Path,
     read: &mut impl FnMut(&Path) -> Result<Node, LoadError>,
     resolve: &impl Fn(&Path, &Edge) -> Result<PathBuf, String>,
@@ -336,6 +346,7 @@ fn discover_with(
         nodes: discovery.nodes,
         order: discovery.order,
         source_lock: None,
+        replaced: Vec::new(),
     })
 }
 

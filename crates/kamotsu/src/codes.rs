@@ -24,6 +24,12 @@ pub const SOURCE: &str = "K0003";
 pub const NEW: &str = "K0004";
 /// `kamotsu why`: the requested package does not occur in the resolved graph.
 pub const UNKNOWN_PACKAGE: &str = "K0005";
+/// `--replace`: the replacement does not hold the named source library, is unused, or
+/// cannot take every declaration of the package in this root. Nothing was compiled.
+pub const REPLACEMENT: &str = "K0006";
+/// `--expect-plan`: the plan of this operation is not the approved one, is incomplete, or
+/// the supplied plan record is not the approved plan. Refused before any build step.
+pub const PLAN_NOT_APPROVED: &str = "K0007";
 
 // ---- K01xx: toolchain identity and infrastructure --------------------------------------
 

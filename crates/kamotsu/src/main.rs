@@ -1,6 +1,8 @@
 //! `kamotsu` binary (kotowari/05-toolchain.md §2).
 
+use kamotsu::approval::{Expectation, Request, CLASS_NAMES};
 use kamotsu::commands::{self, Ctx, USAGE};
+use kamotsu::package::Replacement;
 use kamotsu::proof_profile::Profile;
 use kamotsu::report::{Format, Reporter};
 use std::path::{Path, PathBuf};
@@ -12,7 +14,9 @@ usage: kamotsu [--message-format human|json] [--package <dir>] <command> [option
 
 commands:
   new <name>                         scaffold a binary package
-  plan [--release]                   show selected sources, dependencies, and build steps
+  plan [--release] [--resolve-tools] [--emit <file> [--for check|build|test-native|release]]
+                                     show selected sources, dependencies, build steps, the source
+                                     plan digest and the approval digest of each command class
   why <package> [--all-paths]        trace dependency paths and their declarations
   why --rebuild <step>               explain a step in this root's latest build
   generate [--check | --inputs-digest]
@@ -48,6 +52,16 @@ build and plan accept --workspace [--member <path>]... to select roots from
 Kamotsu.workspace.toml. Both accept --locked and proof profile flags with --release.
 Rebuild steps: check, goals, search, replay, native, policy, publish.
 
+local replacement (plan, why <package>, check, build, test, run; never a release):
+  --replace <name>=<dir>             select the source library in <dir> for every declaration
+                                     of <name> in this root (repeatable); total or refused.
+                                     Never writes Kamotsu.lock or Kamotsu.sources.lock.
+plan approval (plan, check, build, build --release, test, run):
+  --expect-plan <digest>             refuse before any build step unless this command's
+                                     approval digest (printed by `kamotsu plan`) is <digest>
+  --plan-file <file>                 a record from `plan --emit`; it must recompute to the
+                                     approved digest and then names every changed input
+
 exit status: 0 success; 1 refused or failed; 2 usage; 3 infrastructure unavailable or
 inconclusive; 4 (verify) source-proof replay passed, native checks pending.
 ";
@@ -61,7 +75,130 @@ fn usage(msg: &str) -> i32 {
     USAGE
 }
 
-fn plan_or_build(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
+/// Options of `plan` that are not in the plan.
+#[derive(Default)]
+struct PlanExtras {
+    emit: Option<PathBuf>,
+    class: Option<String>,
+    resolve_tools: bool,
+}
+
+/// Remove the replacement, approval and plan-output options from `args`.
+fn plan_flags(args: &[String]) -> Result<(Request, PlanExtras, Vec<String>), i32> {
+    let mut request = Request::default();
+    let mut extras = PlanExtras::default();
+    let mut expected = None;
+    let mut plan_file = None;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    let value = |it: &mut std::slice::Iter<'_, String>, flag: &str| -> Result<String, i32> {
+        match it.next() {
+            Some(v) if !v.is_empty() && !v.starts_with("--") => Ok(v.clone()),
+            _ => Err(usage(&format!("{flag} takes a value"))),
+        }
+    };
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--replace" => {
+                let text = value(&mut it, "--replace")?;
+                request.replace.push(Replacement::parse(&text).map_err(|e| usage(&e))?);
+            }
+            "--expect-plan" => {
+                let digest = value(&mut it, "--expect-plan")?
+                    .parse()
+                    .map_err(|_| usage("--expect-plan requires a sha256 digest"))?;
+                if expected.replace(digest).is_some() {
+                    return Err(usage("supply --expect-plan once"));
+                }
+            }
+            "--plan-file" => {
+                if plan_file.replace(PathBuf::from(value(&mut it, "--plan-file")?)).is_some() {
+                    return Err(usage("supply --plan-file once"));
+                }
+            }
+            "--emit" => {
+                if extras.emit.replace(PathBuf::from(value(&mut it, "--emit")?)).is_some() {
+                    return Err(usage("supply --emit once"));
+                }
+            }
+            "--for" => {
+                let class = value(&mut it, "--for")?;
+                if !CLASS_NAMES.contains(&class.as_str()) {
+                    return Err(usage(&format!("--for takes one of {}", CLASS_NAMES.join(", "))));
+                }
+                if extras.class.replace(class).is_some() {
+                    return Err(usage("supply --for once"));
+                }
+            }
+            "--resolve-tools" => extras.resolve_tools = true,
+            _ => rest.push(arg.clone()),
+        }
+    }
+    match (expected, plan_file) {
+        (None, Some(_)) => return Err(usage("--plan-file requires --expect-plan")),
+        (Some(digest), plan_file) => request.expect = Some(Expectation { digest, plan_file }),
+        (None, None) => {}
+    }
+    Ok((request, extras, rest))
+}
+
+/// `--replace` with a command that would record, publish or acquire sources.
+fn replace_refused(command: &str) -> i32 {
+    eprintln!(
+        "error[K0006]: --replace cannot be used with `kamotsu {command}`: a replaced plan is never \
+         proved into Kamotsu.lock, released, fetched, updated or bundled. Use --replace with plan, \
+         why, check, build, test or run, and make the change in the source selection instead."
+    );
+    USAGE
+}
+
+/// Check which commands take the options [`plan_flags`] removed.
+fn check_plan_flags(command: &str, args: &[String], request: &Request, extras: &PlanExtras) -> Result<(), i32> {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let workspace = has("--workspace");
+    if !request.replace.is_empty() {
+        match command {
+            "plan" | "check" | "test" | "run" => {}
+            "why" if !has("--rebuild") => {}
+            "why" => return Err(usage("--replace does not apply to `why --rebuild`, which explains a recorded build")),
+            "build" if has("--release") => return Err(replace_refused("build --release")),
+            "build" => {}
+            "prove" | "fetch" | "update" | "bundle" => return Err(replace_refused(command)),
+            other => return Err(usage(&format!("--replace does not apply to `kamotsu {other}`"))),
+        }
+        if workspace {
+            return Err(usage("--replace selects packages within one root and cannot be used with --workspace"));
+        }
+    }
+    if request.expect.is_some() {
+        if !matches!(command, "plan" | "check" | "build" | "test" | "run") {
+            return Err(usage(&format!("--expect-plan does not apply to `kamotsu {command}`")));
+        }
+        if workspace {
+            return Err(usage("--expect-plan approves the plan of one root and cannot be used with --workspace"));
+        }
+    }
+    let plan_only = extras.emit.is_some() || extras.class.is_some() || extras.resolve_tools;
+    if plan_only && command != "plan" {
+        return Err(usage("--emit, --for and --resolve-tools are options of `kamotsu plan`"));
+    }
+    if extras.class.is_some() && extras.emit.is_none() {
+        return Err(usage("--for selects the command class of --emit"));
+    }
+    if extras.emit.is_some() && workspace {
+        return Err(usage("--emit writes the plan of one root and cannot be used with --workspace"));
+    }
+    match extras.class.as_deref() {
+        Some("release") if !has("--release") => return Err(usage("--for release requires --release")),
+        Some(class) if class != "release" && has("--release") => {
+            return Err(usage(&format!("a --release plan approves only `build --release`; use --for release, not --for {class}")))
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn plan_or_build(ctx: &Ctx, command: &str, args: &[String], extras: &PlanExtras) -> i32 {
     let mut release = false;
     let mut locked = false;
     let mut profile = None;
@@ -93,7 +230,17 @@ fn plan_or_build(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
         return usage("--member requires --workspace");
     }
     let run = |root: &Ctx| match command {
-        "plan" => commands::plan::run_with_profile(root, release, locked, profile),
+        "plan" => commands::plan::run_requested(
+            root,
+            &commands::plan::PlanOptions {
+                release,
+                locked,
+                profile,
+                emit: extras.emit.clone(),
+                class: extras.class.clone(),
+                resolve_tools: extras.resolve_tools,
+            },
+        ),
         _ if release => kamotsu::release::run_with_profile(root, locked, profile),
         _ => commands::build::run(root),
     };
@@ -214,10 +361,17 @@ fn real_main(args: Vec<String>) -> i32 {
         }
     }
     let Some(command) = rest.first().cloned() else { return usage("no command given") };
-    let args = &rest[1..];
+    let (request, extras, args) = match plan_flags(&rest[1..]) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    if let Err(code) = check_plan_flags(&command, &args, &request, &extras) {
+        return code;
+    }
+    let args = &args[..];
     let reporter = if command == "run" { Reporter::new(format).with_json_on_stderr() } else { Reporter::new(format) };
     let root = std::fs::canonicalize(&package).unwrap_or(package);
-    let ctx = Ctx { root, reporter: &reporter };
+    let ctx = Ctx { request, ..Ctx::new(root, &reporter) };
     let flags = |allowed: &[&str]| -> Result<Vec<String>, i32> {
         let mut positional = Vec::new();
         for a in args {
@@ -243,7 +397,7 @@ fn real_main(args: Vec<String>) -> i32 {
             [name] => commands::new::run(&ctx, name),
             _ => usage("`kamotsu new` takes exactly one package name"),
         },
-        "plan" | "build" => plan_or_build(&ctx, &command, args),
+        "plan" | "build" => plan_or_build(&ctx, &command, args, &extras),
         "fetch" | "update" | "bundle" | "registry" => source_command(&ctx, &command, args),
         "why" => match args {
             [flag, step] if flag == "--rebuild" && !step.starts_with('-') => kamotsu::history::why(&ctx, step),

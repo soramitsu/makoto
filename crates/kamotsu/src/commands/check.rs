@@ -4,7 +4,7 @@ use super::{Ctx, FAILURE, SUCCESS};
 use serde_json::json;
 
 pub fn run(ctx: &Ctx) -> i32 {
-    let Some(pkg) = ctx.load() else { return FAILURE };
+    let Some(pkg) = ctx.load_for(crate::approval::Operation::source("check")) else { return FAILURE };
     let verified = match crate::compiler::check(ctx, &pkg) {
         Ok(verified) => verified,
         Err(status) => return status,

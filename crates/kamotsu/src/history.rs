@@ -1,6 +1,9 @@
 //! Per-root records of work a build actually attempted. History is advisory. It never
 //! supplies inputs to the compiler, the witness checker, or release verification.
+use crate::approval::Operation;
 use crate::commands::{write_atomic, Ctx, FAILURE, SUCCESS, USAGE};
+use crate::package::graph::Graph;
+use crate::package::plan::{NativeTools, PlanInputs, PlanRecord};
 use crate::package::Package;
 use crate::proof_profile::Profile;
 use crate::report::{Format, Reporter};
@@ -38,7 +41,7 @@ impl Step {
         Self::Publish,
     ];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Check => "check",
             Self::Goals => "goals",
@@ -79,6 +82,10 @@ struct Baseline {
     inputs: Inputs,
     store: Option<PathBuf>,
     available: BTreeMap<String, Digest>,
+    /// The complete plan of this successful build, so that `--expect-plan` can name what
+    /// changed since the approved plan ran here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<PlanRecord>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,6 +159,8 @@ pub(crate) struct Execution {
     root: String,
     mode: Mode,
     plan: Option<Digest>,
+    record: Option<PlanRecord>,
+    replaced: Vec<String>,
     steps: Vec<Step>,
     inputs: Inputs,
     lean_attempted: bool,
@@ -166,6 +175,10 @@ struct Attempt {
     mode: Mode,
     exit_code: i32,
     plan: Option<Digest>,
+    /// `NAME=DIRECTORY` for each local replacement. A replaced attempt is explained like
+    /// any other but never becomes a comparison baseline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replaced: Vec<String>,
     steps: Vec<Step>,
     compared: bool,
     changes: Vec<Change>,
@@ -191,6 +204,8 @@ impl Execution {
                 .into_owned(),
             mode: if release { Mode::Release } else { Mode::Build },
             plan: None,
+            record: None,
+            replaced: Vec::new(),
             steps: vec![Step::Check],
             inputs: Inputs::default(),
             lean_attempted: false,
@@ -210,7 +225,7 @@ impl Execution {
         let exit_code = result.as_ref().err().copied().unwrap_or(SUCCESS);
         let mut event = json!({
             "root": execution.root, "operation": execution.mode, "plan_digest": execution.plan,
-            "exit_code": exit_code, "recorded": false,
+            "exit_code": exit_code, "recorded": false, "replaced": execution.replaced,
         });
         if ctx.root.is_dir() {
             match persist(
@@ -255,39 +270,88 @@ impl Execution {
             .insert(name.to_owned(), (step, Some(value)));
     }
 
+    /// Record the inputs of the graph the compiler is about to consume, including when the
+    /// plan gate or the front end subsequently refuses it.
+    fn observe(&mut self, graph: &Graph, inputs: &PlanInputs, op: Operation) {
+        self.root = graph.root.clone();
+        self.replaced = graph
+            .replaced
+            .iter()
+            .map(|r| format!("{}={}", r.package, r.directory.display()))
+            .collect();
+        let record = inputs.record(op.release, op.profile, op.locked);
+        self.plan = Some(record.digest());
+        self.record = Some(record);
+        self.inputs.files = Some(inputs.files.clone());
+        self.input(
+            "Makoto toolchain",
+            Step::Check,
+            crate::identity::build_digest(),
+        );
+        let profile = op.profile.unwrap_or(inputs.profile).as_str();
+        self.input(
+            "proof profile",
+            Step::Goals,
+            digest(DigestKind::Tool, profile.as_bytes()),
+        );
+        // Unlocked builds write a lock. Its output must not invalidate the next run.
+        self.input(
+            "locked mode",
+            Step::Goals,
+            digest(DigestKind::Source, &[u8::from(op.locked)]),
+        );
+        if op.locked {
+            self.inputs
+                .values
+                .insert("Kamotsu.lock".into(), (Step::Goals, inputs.lock));
+        }
+    }
+
+    /// Load the root for this build or release with the replacements and plan approval of
+    /// `ctx.request`. The plan gate inspects the same discovered graph whose inputs this
+    /// execution records, before the compiler consumes it.
     pub(crate) fn load(
         &mut self,
         ctx: &Ctx,
         requested: Option<Profile>,
         locked: bool,
     ) -> Option<Package> {
-        ctx.report_load(crate::package::load_observed(&ctx.root, |name, inputs| {
-            self.root = name.to_owned();
-            self.plan = Some(inputs.digest(self.mode == Mode::Release, requested, locked));
-            self.inputs.files = Some(inputs.files.clone());
-            self.input(
-                "Makoto toolchain",
-                Step::Check,
-                crate::identity::build_digest(),
+        let op = match self.mode {
+            Mode::Release => Operation::release(requested, locked),
+            Mode::Build => Operation::build(),
+        };
+        if self.mode == Mode::Release && !ctx.request.replace.is_empty() {
+            // The command line refuses this first; a release is never built from a
+            // replaced graph.
+            ctx.reporter.diagnostic(
+                &Diagnostic::error(
+                    crate::codes::REPLACEMENT,
+                    Span::DUMMY,
+                    "--replace cannot be used with a release: a replaced plan is never published or locked",
+                ),
+                &SourceMap::new(),
             );
-            let profile = requested.unwrap_or(inputs.profile).as_str();
-            self.input(
-                "proof profile",
-                Step::Goals,
-                digest(DigestKind::Tool, profile.as_bytes()),
-            );
-            // Unlocked builds write a lock. Its output must not invalidate the next run.
-            self.input(
-                "locked mode",
-                Step::Goals,
-                digest(DigestKind::Source, &[u8::from(locked)]),
-            );
-            if locked {
-                self.inputs
-                    .values
-                    .insert("Kamotsu.lock".into(), (Step::Goals, inputs.lock));
+            return None;
+        }
+        let mut reached = false;
+        let result = crate::package::load_planned(&ctx.root, &ctx.request.replace, |graph| {
+            reached = true;
+            let inputs = PlanInputs::from_graph(graph);
+            self.observe(graph, &inputs, op);
+            if ctx.request.expect.is_some() {
+                match crate::approval::gate(ctx, op, &inputs) {
+                    // Keep the identities the approved plan bound with this run's record.
+                    Ok(record) => self.record = Some(record),
+                    Err(()) => {
+                        // Refused before the front end: no step of this attempt ran.
+                        self.steps.clear();
+                        return Err(());
+                    }
+                }
             }
-        }))
+            Ok(())
+        });
+        ctx.report_planned(result, reached)
     }
 
     pub(crate) fn lean_attempt(&mut self) {
@@ -299,6 +363,9 @@ impl Execution {
     }
 
     pub(crate) fn recipe(&mut self, recipe: &makoto_cgen::Recipe) {
+        if let Some(record) = &mut self.record {
+            record.native = Some(NativeTools::measured(recipe));
+        }
         self.input("native recipe", Step::Native, recipe.digest());
         let tools = recipe.tools();
         self.input("compiler", Step::Native, tools.cc.digest);
@@ -352,18 +419,22 @@ impl Execution {
                     .collect();
             }
         }
+        let replaced = !self.replaced.is_empty();
         history.latest = Some(Attempt {
             root: self.root,
             mode: self.mode,
             exit_code,
             plan: self.plan,
+            replaced: self.replaced,
             steps: self.steps,
             compared: previous.is_some(),
             changes,
             lean_attempted: self.lean_attempted,
             work: self.work,
         });
-        if exit_code == SUCCESS {
+        // A replaced run used sources no lock or manifest selects. The next ordinary build
+        // still compares with the last ordinary success of its kind.
+        if exit_code == SUCCESS && !replaced {
             let available = self
                 .observations
                 .into_iter()
@@ -376,6 +447,7 @@ impl Execution {
                     inputs: self.inputs,
                     store: self.store,
                     available,
+                    plan: self.record,
                 },
             );
         }
@@ -466,6 +538,13 @@ impl Attempt {
             )];
         }
         let mut reasons = Vec::new();
+        if !self.replaced.is_empty() {
+            reasons.push(format!(
+                "This {} used local replacements ({}). Replaced attempts are compared with the last ordinary success but never become a baseline.",
+                self.mode.name(),
+                self.replaced.join(", ")
+            ));
+        }
         if !self.compared {
             reasons.push(format!(
                 "This root has no earlier successful {} to compare.",
@@ -584,7 +663,7 @@ pub fn why(ctx: &Ctx, name: &str) -> i32 {
             "rebuild",
             json!({
                 "root": attempt.root, "operation": attempt.mode, "exit_code": attempt.exit_code,
-                "step": step, "step_status": status, "plan_digest": attempt.plan,
+                "step": step, "step_status": status, "plan_digest": attempt.plan, "replaced": attempt.replaced,
                 "first_affected_step": first, "changes": changes, "has_baseline": attempt.compared,
                 "required_replay": step == Step::Replay && attempt.steps.contains(&step) && attempt.work.as_ref().is_some_and(|w| w.replays > 0),
             "lean_attempted": attempt.lean_attempted,
@@ -593,6 +672,17 @@ pub fn why(ctx: &Ctx, name: &str) -> i32 {
         ),
     }
     SUCCESS
+}
+
+/// The plan of a successful ordinary build or release of this root whose approval digest
+/// is `approved`, if the history still records it. A record names a Lean kernel only when
+/// that run compared an approved plan, so a Lean root's history matches only then.
+pub(crate) fn approved_plan(ctx: &Ctx, approved: Digest) -> Option<PlanRecord> {
+    let history = read(&ctx.target().join("kamotsu").join(FILE)).ok()?;
+    history
+        .baselines
+        .into_values()
+        .find_map(|baseline| baseline.plan.filter(|plan| plan.approval_digest() == approved))
 }
 
 fn missing(ctx: &Ctx) -> i32 {

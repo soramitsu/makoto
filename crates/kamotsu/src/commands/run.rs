@@ -24,7 +24,7 @@ pub fn fault_status(c: FaultClass) -> i32 {
 
 pub fn run(ctx: &Ctx) -> i32 {
     let r = ctx.reporter;
-    let Some(pkg) = ctx.load() else { return FAILURE };
+    let Some(pkg) = ctx.load_for(crate::approval::Operation::source("run")) else { return FAILURE };
     if pkg.manifest.library.is_some() {
         r.diagnostic(&Diagnostic::error(codes::SOURCE, Span::DUMMY, "a source library has no entry point; run a binary consumer or use kamotsu test"), &pkg.map);
         return FAILURE;

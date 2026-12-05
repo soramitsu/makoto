@@ -154,10 +154,7 @@ pub(super) fn call(args: &[makoto_interp::Value; 3]) {
 
 fn released(pkg: &crate::Package, goal: &str) -> Vec<u8> {
     let reporter = crate::Reporter::silent();
-    let ctx = crate::commands::Ctx {
-        root: pkg.root.clone(),
-        reporter: &reporter,
-    };
+    let ctx = crate::commands::Ctx::new(pkg.root.clone(), &reporter);
     assert_eq!(
         crate::release::run_with_profile(&ctx, false, Some(crate::proof_profile::Profile::Linear)),
         0

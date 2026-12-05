@@ -52,8 +52,11 @@ and produces an Ofuda.
 | Command | Meaning | 0.1 |
 | --- | --- | --- |
 | `kamotsu new <name>` | scaffold a binary package with the native proof profile | yes |
-| `kamotsu plan [--release]` | inspect the root's selected source packages, dependency declarations, policies and build steps | yes |
+| `kamotsu plan [--release] [--resolve-tools]` | inspect the root's selected source packages, dependency declarations, policies and build steps; print the source plan digest and the approval digest of each command class (§2.2) | yes |
+| `kamotsu plan [--release] --emit FILE [--for CLASS]` | also write the plan record of one command class (`check`, `build`, `test-native`, `release`) for `--plan-file` | yes |
 | `kamotsu why <package> [--all-paths]` | show how the root reaches the selected package and where each dependency is declared | yes |
+| `… --replace NAME=DIR` | with `plan`, `why <package>`, `check`, `build`, `test` and `run`: select a local source library for every declaration of `NAME` in this root (§2.1) | yes |
+| `… --expect-plan DIGEST [--plan-file FILE]` | with `plan`, `check`, `build`, `build --release`, `test` and `run`: refuse before any build step unless the command's approval digest is `DIGEST` (§2.2) | yes |
 | `kamotsu why --rebuild <step>` | explain the last build attempt for this root, including changed inputs and native proof work | yes |
 | `kamotsu generate` | reproduce the editable root’s declared source files and replace changed outputs | yes |
 | `kamotsu generate --check` | rerun the pinned generator and compare every output with the package sources | yes |
@@ -122,6 +125,132 @@ directories, under the recipe; `codegen.reproducible` records whether the bytes 
 The evidence cache location and the number of parallel producers are settable through the
 environment (`KAMOTSU_EVIDENCE_CACHE=<dir>|off`, `KAMOTSU_JOBS=<n>`); neither can change a
 verdict (ch. 04 §5, §7).
+
+### 2.1 Local replacements
+
+**A local replacement is total or refused.** `--replace NAME=DIR` names a source library in
+`DIR`, resolved against the invocation directory, whose `[package].name` is `NAME`. Every
+replacement of one command applies at once and each name appears once. The root cannot be
+replaced. Kamotsu traverses the graph from the root again: a replaced package's
+declarations come only from the replacement manifest, every declaration of `NAME` selects
+the replacement, and packages no longer reachable are dropped. Only the final graph is
+checked:
+
+- a replacement that is not reachable in it is *unused* and refused, also when the
+  unreplaced graph contains the name;
+- cycles, a package that is not a library, a different `toolchain.makoto` and module
+  ownership conflicts are refused as in any graph;
+- every version requirement must admit the version it selects. Each refusal names the
+  declaring manifest, line, field and requirement.
+
+A root pinned by `Kamotsu.sources.lock` acquires and resolves nothing under `--replace`.
+Each surviving declaration must select another replacement or a package the source lock
+pins, and the pinned version must satisfy the declaration's requirement: a replacement
+that declares `C = "^2"` is refused against a lock that selects C 1.0.0, and so is a
+declaration of a package the lock does not pin.
+
+A replaced plan never shares a digest with the unreplaced one, even when the bytes are
+equal. The graph identity binds, for each replacement, the package name, the source
+identity it displaced (or `absent` when the unreplaced graph selects no such package) and
+the replacement's source identity. `plan` and `why` show the old and new source digests,
+the replacement directory and every declaration that now selects the replacement, in human
+output and in the JSON `replacements` field (`package`, `directory`, `old_directory`,
+`old_version`, `new_version`, `old_source_digest`, `new_source_digest`, `replaced_pin`,
+`declarations`).
+
+A replaced plan is never locked or published. `--replace` is refused with `build
+--release`, `prove`, `fetch`, `update`, `bundle` and `--workspace`; no command writes
+`Kamotsu.lock` or `Kamotsu.sources.lock` from a replaced graph. A replaced build is
+recorded in the build history as the latest attempt, with its replacements, and is
+explained like any other. It never becomes a baseline: the next ordinary build compares
+with the last ordinary success of its kind.
+
+### 2.2 Plan approval
+
+**The approved plan is the plan that runs.** A root has two plan digests:
+
+- the *source plan digest* identifies the selected sources and declarations, the
+  operation (build or release), the proof profile, the locked mode and lock bytes, the
+  toolchain build and the target recipe name. It is portable: no path, timestamp, host
+  tool or cache outcome enters it.
+- the *approval digest* binds the source plan digest to the identity of every external
+  tool the command may run, with an explicit null for each tool it never runs: `native`,
+  the measured identity of the native recipe (compiler, linker, SDK, import inspector),
+  and `kernel`, the measured identity of the Lean kernel (`toolchain.kernel` of an Ofuda).
+
+| Command | `native` | `kernel` |
+| --- | --- | --- |
+| `check`, `run`, `test` | null | measured when the profile in effect is `saniwa/0.1` |
+| `build` | measured for a binary root, null for a library | as above |
+| `test --native` | measured | as above |
+| `build --release` | measured for a binary root, null for a library | measured when the release profile is `saniwa/0.1` |
+
+The profile in effect for ordinary compilation is the profile of its Lean fallback (§2),
+selected by the lock and then `toolchain.proof_profile`. `--expect-plan` compares only
+approval digests. A required identity that cannot be measured is never replaced by null:
+the plan is incomplete and approves nothing, and so is a plan whose sources cannot be
+discovered.
+
+`kamotsu plan` prints the source plan digest and the approval digest of each command
+class, collapsing classes whose digests coincide: for a binary root `check, run, test`
+and `build, test --native`; for a library root `check, run, test, build` and `test
+--native`; with `--release`, `build --release`. Measuring takes time, so `plan` measures
+tool identities only with `--resolve-tools` (or for `--emit` and `--expect-plan`) and
+otherwise names the identities a class still needs. Measured on arm64 macOS with a
+debug toolchain build: plan without measurement about 0.01 s; the native recipe about
+2 s; the Lean kernel about 8 s (its first use after a toolchain build also prepares the
+Saniwa tool programs, about 30 s). A release toolchain is faster.
+
+`plan --emit FILE [--for check|build|test-native|release]` writes the canonical record
+of one class (schema `makoto.package-plan.record.v1`): every file digest, policy,
+declaration, selection, replacement and tool identity the digests are computed from. The
+default class is `build`, or `release` with `--release`. Nothing written in the record is
+trusted: both digests are recomputed from its values.
+
+An executing command computes its plan from the same immutable source snapshots it then
+compiles, measures the identities its class requires, and compares the approval digest
+with `--expect-plan` before any generator, proof search, replay or native compile. A
+command with `--plan-file FILE` first requires that the record recomputes to the approved
+digest; otherwise it refuses: the file is not the approved plan. On a mismatch Kamotsu
+names each changed input with its old and new value and the first step it affects,
+comparing with the plan file, else with a successful build of this root recorded in its
+build history, else printing both digests. When the approved digest belongs to another
+command class of the root, the refusal says which. Refusals are `K0007` with exit status
+1. `--expect-plan` with `--replace` compares the replaced plan, which still cannot be
+released. A command that measured the native recipe builds with exactly that measurement.
+
+### 2.3 Inputs outside the plan
+
+**Nothing ambient.** Each process input either enters a digest, cannot change the bytes or
+verdicts a command produces, or is listed below with what it can change. `plan` prints the
+host settings it uses under *Settings outside the plan* (JSON `settings`: producer jobs,
+native witness store, witness store budget, Lean evidence cache, each with its origin);
+they enter neither digest.
+
+| Input | Read by, and when | What it can change | Proposed fix |
+| --- | --- | --- | --- |
+| working directory | resolving relative `--package`, `--replace`, `--emit` and `--plan-file` paths | nothing in a digest, artifact or verdict: roots are canonicalized and plans hold no paths | — |
+| `HOME`, `XDG_CACHE_HOME` (absolute only) | default native witness store | availability; a store can hold a different valid witness, which changes evidence and Ofuda bytes but never a verdict | — |
+| `KAMOTSU_EVIDENCE_CACHE`, `KAMOTSU_WITNESS_CACHE_BYTES`, `KAMOTSU_JOBS` | cache locations, store budget, producer parallelism | as above; jobs change scheduling only | — |
+| `ELAN_HOME`, else `HOME/.elan` | Saniwa, whenever the Lean profile runs or a kernel identity is measured | availability only: the installation is authenticated against the pinned distribution digest (`W0011`) and its identity is in the approval digest | — |
+| `SANIWA_PRODUCER_SECONDS`, `SANIWA_TEST_WATCHDOG_MS` | Saniwa's producer watchdog, at every Lean producer step | an inconclusive outcome (`W0012`) instead of evidence in that run; never the verdict of accepted evidence | show it among the settings outside the plan |
+| `MAKOTO_BLST_PREFIX`, else a source-tree `target/host-libs/blst` (development builds), `/opt/homebrew/opt/blst`, `/usr/local` | checked native builds (`build`, `test --native`) of a program that uses the BLS signing host operation | the checked executable and native test results of such programs; in neither digest | bind the header and archive digests into the checked-build native identity, or ship blst with the recipe |
+| `/opt/homebrew/opt/openssl@3` (fixed) | checked native builds of programs using TLS or crypto host operations | as above | as above |
+| `PATH` | `git` for `fetch` and `update` | availability only: Kamotsu rehashes every object against its pin; `GIT_*` variables are removed and global and system Git configuration ignored | a fixed or configured Git executable |
+| `TMPDIR` | Saniwa scratch directories for replay and production | availability only | scratch under the package target |
+| process umask | files created without an explicit mode, including published release files and locks | file modes only, never bytes, digests or verdicts | explicit modes when publishing a release |
+| `CC`, `CFLAGS`, `LDFLAGS`, `CPATH`, `SDKROOT`, `DEVELOPER_DIR`, `MACOSX_DEPLOYMENT_TARGET`, other variables | nothing: native tools run from fixed paths with a cleared environment (`LC_ALL=C`, `SOURCE_DATE_EPOCH=0`, `ZERO_AR_DATE=1`) | nothing | — |
+| `TZ`, `LANG`, `LC_*`, `SOURCE_DATE_EPOCH` | nothing in Kamotsu; Saniwa programs get `LC_ALL=C` and `TZ=UTC` | nothing | — |
+
+The test suite plans one package under two environments that differ in each of these
+inputs (home and cache directories, time zone, locale, junk compiler variables, failing
+tools first on `PATH`, working directory, relative and absolute `--package`, separate
+package directories) and requires equal plan and approval digests. On arm64 macOS with
+Xcode it also releases the package in both, each with its own empty witness store and
+evidence cache, and requires equal verdicts, executable, Ofuda and evidence bytes. Equal
+Ofuda and evidence bytes hold only for empty caches: a shared cache can supply a different
+valid witness, which changes evidence and Ofuda bytes without changing a verdict or the
+executable.
 
 Ordinary compiler operations try the built-in `makoto-linear/3` checker first. If it
 cannot verify the program, the compiler can use `saniwa/0.1` when the selected package

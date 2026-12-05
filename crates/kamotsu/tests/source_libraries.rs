@@ -243,10 +243,7 @@ fn library_replay_pins_transitive_sources_and_regenerates_core_without_native_to
         o.core
     );
     let reporter = Reporter::silent();
-    let ctx = Ctx {
-        root: root.clone(),
-        reporter: &reporter,
-    };
+    let ctx = Ctx::new(root.clone(), &reporter);
     let options = VerifyOptions {
         no_native: true,
         jobs: Some(3),

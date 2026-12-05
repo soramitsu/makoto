@@ -317,6 +317,48 @@ project owner.
   Kamotsu uses the safe descriptor-relative filesystem APIs from `rustix` to
   open package inputs and publish generated files under the chosen package.
 
+- **D-69. A local replacement is total or refused.** Within one root a package name
+  selects one node, so `--replace NAME=DIR` substitutes that node on every declaration or
+  the command refuses before compiling. The graph is traversed again through the
+  replacement manifests and pruned before any check, so a replacement that the final graph
+  no longer reaches is unused even when the unreplaced graph names it. A pinned root
+  acquires nothing: every surviving declaration must select a replacement or a locked pin
+  whose version it admits. The plan binds each replacement's name, displaced source
+  identity (or `absent`) and new source identity, so a replaced plan never equals the
+  unreplaced one. Replaced graphs are never locked or published. A replaced build is
+  recorded as the latest attempt but never becomes the comparison baseline; the simpler
+  alternative to keeping a separate replaced history.
+
+- **D-70. One approval digest per command.** `--expect-plan` compares a digest of the
+  source plan digest and the identities of the native recipe and the Lean kernel, with an
+  explicit null for a tool the command never runs. Two digest kinds on the command line
+  (source and resolved) invited approving the wrong one; a single kind with the tools in
+  the record makes the wrong class a mismatch that names the class it belongs to. A
+  required identity that cannot be measured leaves the plan incomplete instead of null.
+  The native recipe measurement is kept for the process, so the command builds with the
+  identities it approved. The kernel identity is measured again by the proof run itself;
+  a kernel changed between the two is recorded in the Ofuda, not hidden.
+
+- **D-71. Plan records are recomputed, never trusted.** `plan --emit` writes every value
+  both digests are computed from. A record supplied with `--plan-file` names changed
+  inputs only after its own recomputed approval digest equals the approved digest, so a
+  stale or edited record cannot vouch for another plan. Without a record, a successful
+  build of the root in its advisory build history serves the same purpose.
+
+- **D-72. `plan` measures tools only on request.** On arm64 macOS a debug toolchain
+  measures the native recipe in about 2 s and the Lean kernel in about 8 s, against about
+  0.01 s for the rest of `plan`. `plan` therefore measures with `--resolve-tools`, and
+  whenever `--emit` or `--expect-plan` needs an identity. An executing command with
+  `--expect-plan` always measures what its class requires.
+
+- **D-73. Host settings are named, not hashed.** Cache locations, producer jobs and the
+  witness store budget come from the environment and are shown by `plan` as settings
+  outside the plan. None enters a digest because none can change a verdict; a shared
+  witness store can change evidence bytes, and the documentation says so. Inputs that can
+  change native bytes outside the recipe (`MAKOTO_BLST_PREFIX`, the fixed OpenSSL path of
+  checked host builds) are listed as open gaps in ch. 05 §2.3 rather than silently
+  accepted.
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

@@ -72,31 +72,39 @@ impl WitnessRun {
     pub fn trim_after_writes(&self) {
         if let Some(dir) = &self.directory {
             if self.goals.values().any(|g| g.stored) {
-                let budget = std::env::var("KAMOTSU_WITNESS_CACHE_BYTES")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(256 << 20);
-                trim(dir, budget);
+                trim(dir, budget_setting().0);
             }
         }
     }
 }
 
-pub(crate) fn default_root() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".cache"))
-        })
-        .map(|p| p.join("kamotsu"))
+/// The byte budget above which published witnesses are reclaimed, and its origin.
+pub(crate) fn budget_setting() -> (u64, &'static str) {
+    match std::env::var("KAMOTSU_WITNESS_CACHE_BYTES").ok().and_then(|s| s.parse::<u64>().ok()) {
+        Some(bytes) => (bytes, "KAMOTSU_WITNESS_CACHE_BYTES"),
+        None => (256 << 20, "default"),
+    }
+}
+
+/// The default shared witness root and the variable that located it.
+pub(crate) fn default_root_setting() -> (Option<PathBuf>, &'static str) {
+    let absolute = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    if let Some(cache) = absolute("XDG_CACHE_HOME") {
+        (Some(cache.join("kamotsu")), "XDG_CACHE_HOME")
+    } else if let Some(home) = absolute("HOME") {
+        (Some(home.join(".cache/kamotsu")), "HOME")
+    } else {
+        (None, "unavailable: neither XDG_CACHE_HOME nor HOME is an absolute path")
+    }
+}
+
+/// The witness store below a cache root, without creating it.
+pub(crate) fn store_path(root: &Path) -> PathBuf {
+    root.join("witnesses/v1")
 }
 
 pub(crate) fn directory(root: &Path) -> PathBuf {
-    let dir = root.join("witnesses/v1");
+    let dir = store_path(root);
     // Resolve the same store identity on its first write and on later reads, even
     // when an ancestor is a symlink (for instance /tmp on macOS).
     let _ = fs::create_dir_all(&dir);

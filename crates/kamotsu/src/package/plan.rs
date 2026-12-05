@@ -1,12 +1,30 @@
 //! Content identities for an individual root, derived before linking from the compiler's
 //! immutable graph. Display paths, selected siblings, file timestamps and cache outcomes
 //! never enter a root's plan.
+//!
+//! A [`PlanRecord`] holds every value the plan digest is computed from, down to each
+//! file digest, and the identities of the external tools one command class may run.
+//! `plan --emit` writes it, and an executing command recomputes both digests of a
+//! supplied record instead of trusting any digest written inside it.
+//!
+//! Two digests exist. The source plan digest is portable: it identifies the sources,
+//! selections, operation, profile and toolchain build. The approval digest binds the
+//! source plan digest to the measured native tools and Lean kernel a command may run,
+//! with an explicit null for each tool the command never runs. `--expect-plan` compares
+//! only approval digests.
 
-use super::graph::{Graph, Node};
+use super::graph::{DependencyRequest, Graph, Node};
+use crate::history::Step;
 use crate::proof_profile::Profile;
 use makoto_base::{digest, to_canonical, Digest, DigestKind};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The schema of the record written by `plan --emit`.
+pub(crate) const RECORD_SCHEMA: &str = "makoto.package-plan.record.v1";
+const PLAN_SCHEMA: &str = "makoto.package-plan.v1";
+const APPROVAL_SCHEMA: &str = "makoto.package-plan.approval.v1";
 
 fn record_digest(kind: DigestKind, record: Value) -> Digest {
     let canonical = to_canonical(&record).expect("plan inputs have canonical JSON encodings");
@@ -42,7 +60,7 @@ fn file_digests(node: &Node) -> Vec<(&str, Digest)> {
     files
 }
 
-fn snapshot_digest(files: &[(&str, Digest)]) -> Digest {
+fn snapshot_digest<P: Serialize>(files: &[(P, Digest)]) -> Digest {
     record_digest(
         DigestKind::SourceTree,
         json!(["makoto.package-snapshot.v1", files]),
@@ -53,12 +71,287 @@ pub(crate) fn source_digest(node: &Node) -> Digest {
     snapshot_digest(&file_digests(node))
 }
 
+/// One package of the graph as its plan identifies it. Files are sorted by path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackageInputs {
+    pub name: String,
+    pub files: BTreeMap<String, Digest>,
+    pub policy: Digest,
+    pub edges: Vec<(String, DependencyRequest)>,
+}
+
+impl PackageInputs {
+    fn source(&self) -> Digest {
+        let files: Vec<_> = self.files.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        snapshot_digest(&files)
+    }
+}
+
+/// Tool identities measured by `kamotsu::native::recipe()`. The recipe digest already
+/// binds every other field; the individual digests let a mismatch name the changed tool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeTools {
+    pub recipe: Digest,
+    pub compiler: Digest,
+    pub linker: Digest,
+    pub sdk: Digest,
+    pub inspector: Digest,
+}
+
+impl NativeTools {
+    pub fn measured(recipe: &makoto_cgen::Recipe) -> Self {
+        let tools = recipe.tools();
+        Self {
+            recipe: recipe.digest(),
+            compiler: tools.cc.digest,
+            linker: tools.linker.digest,
+            sdk: tools.sdk.digest,
+            inspector: tools.inspector,
+        }
+    }
+}
+
+/// The measured identity of the Lean kernel (`identity::locate`), as an Ofuda records it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KernelIdentity {
+    pub name: String,
+    pub version: String,
+    pub build: Digest,
+}
+
+impl KernelIdentity {
+    pub fn measured(record: &ofuda::ofuda::Toolchain) -> Self {
+        Self {
+            name: record.kernel.name.clone(),
+            version: record.kernel.version.clone(),
+            build: record.kernel.build,
+        }
+    }
+}
+
+/// One local replacement: the package, the source identity it displaced (`None` when the
+/// unreplaced graph selects no such package) and the replacement's source identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReplacedInput {
+    pub package: String,
+    pub displaced: Option<Digest>,
+    pub replacement: Digest,
+}
+
+/// Everything the source plan digest is computed from and, with `native` and `kernel`,
+/// the approval digest of one command class. `None` for a tool means the class never runs
+/// it. Nothing in the record is trusted: both digests are recomputed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlanRecord {
+    pub schema: String,
+    pub root: String,
+    pub operation: String,
+    pub profile: String,
+    pub toolchain: Digest,
+    pub recipe: Option<(String, String)>,
+    pub locked: bool,
+    pub lock_input: Option<Digest>,
+    pub source_lock: Option<Digest>,
+    pub replaced: Vec<ReplacedInput>,
+    pub packages: Vec<PackageInputs>,
+    pub native: Option<NativeTools>,
+    pub kernel: Option<KernelIdentity>,
+}
+
+/// One named input whose value differs between two plan records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct PlanChange {
+    pub input: String,
+    pub old: Option<String>,
+    pub new: Option<String>,
+    pub first_affected_step: Step,
+}
+
+impl PlanRecord {
+    fn graph(&self) -> Digest {
+        let packages: Vec<_> = self
+            .packages
+            .iter()
+            .map(|p| json!([p.name, p.source(), p.policy, p.edges]))
+            .collect();
+        let mut record = vec![
+            json!("makoto.package-graph.v1"),
+            json!(self.root),
+            json!(packages),
+        ];
+        if let Some(lock) = self.source_lock {
+            record.push(json!(["source-lock", lock]));
+        }
+        // A replaced graph never shares a digest with the graph its lock or manifests
+        // select, even when the replacement bytes are identical to the displaced ones.
+        if !self.replaced.is_empty() {
+            let replaced: Vec<_> = self
+                .replaced
+                .iter()
+                .map(|r| {
+                    let displaced = r.displaced.map_or(json!("absent"), |d| json!(d));
+                    json!([r.package, displaced, r.replacement])
+                })
+                .collect();
+            record.push(json!(["replaced", replaced]));
+        }
+        record_digest(DigestKind::SourceTree, Value::Array(record))
+    }
+
+    /// The portable source plan digest: identical on every host for the same inputs.
+    pub fn digest(&self) -> Digest {
+        record_digest(
+            DigestKind::Recipe,
+            json!({
+                "schema": PLAN_SCHEMA,
+                "graph": self.graph(),
+                "operation": self.operation,
+                "profile": self.profile,
+                "toolchain": self.toolchain,
+                "recipe": self.recipe,
+                "locked": self.locked,
+                "lock_input": self.lock_input,
+            }),
+        )
+    }
+
+    /// The approval digest: the source plan digest bound to the identity of every external
+    /// tool this record's command class may run, with null for each tool it never runs.
+    pub fn approval_digest(&self) -> Digest {
+        record_digest(
+            DigestKind::Recipe,
+            json!({
+                "schema": APPROVAL_SCHEMA,
+                "plan": self.digest(),
+                "native": self.native,
+                "kernel": self.kernel,
+            }),
+        )
+    }
+
+    /// Parse a record written by `plan --emit`. Any JSON layout is accepted; the digests
+    /// are recomputed from the values.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let record: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if record.schema != RECORD_SCHEMA {
+            return Err(format!(
+                "unsupported plan record schema `{}` (expected `{RECORD_SCHEMA}`)",
+                record.schema
+            ));
+        }
+        Ok(record)
+    }
+
+    pub fn canonical(&self) -> String {
+        to_canonical(&serde_json::to_value(self).expect("serializable plan record"))
+            .expect("canonical plan record")
+    }
+
+    /// Every named input with its displayed value and the first step it affects.
+    fn named(&self) -> BTreeMap<String, (String, Step)> {
+        let mut out = BTreeMap::new();
+        let mut add = |name: String, value: String, step: Step| {
+            out.insert(name, (value, step));
+        };
+        add("root".into(), self.root.clone(), Step::Check);
+        add("operation".into(), self.operation.clone(), Step::Check);
+        add("Makoto toolchain".into(), self.toolchain.to_string(), Step::Check);
+        add("proof profile".into(), self.profile.clone(), Step::Goals);
+        add("locked mode".into(), self.locked.to_string(), Step::Goals);
+        if let Some(lock) = self.lock_input {
+            add("Kamotsu.lock".into(), lock.to_string(), Step::Goals);
+        }
+        if let Some(lock) = self.source_lock {
+            add(crate::sources::LOCK_FILE.into(), lock.to_string(), Step::Check);
+        }
+        for r in &self.replaced {
+            let displaced = r.displaced.map_or_else(|| "absent".to_owned(), |d| d.to_string());
+            add(
+                format!("replacement of {}", r.package),
+                format!("{displaced} → {}", r.replacement),
+                Step::Check,
+            );
+        }
+        if let Some((id, target)) = &self.recipe {
+            add("target recipe".into(), format!("{id} for {target}"), Step::Native);
+        }
+        if let Some(n) = &self.native {
+            for (name, value) in [
+                ("native recipe", n.recipe),
+                ("compiler", n.compiler),
+                ("linker", n.linker),
+                ("SDK", n.sdk),
+                ("native import inspector", n.inspector),
+            ] {
+                add(name.into(), value.to_string(), Step::Native);
+            }
+        }
+        if let Some(k) = &self.kernel {
+            add("Lean kernel".into(), format!("{} {} {}", k.name, k.version, k.build), Step::Goals);
+        }
+        for p in &self.packages {
+            for (path, file) in &p.files {
+                let name = if p.name == self.root {
+                    path.clone()
+                } else {
+                    format!("dependencies/{}/{path}", p.name)
+                };
+                let step = if name.starts_with("proofs/") || name.contains("/proofs/") {
+                    Step::Search
+                } else {
+                    Step::Check
+                };
+                add(name, file.to_string(), step);
+            }
+            add(format!("policy of {}", p.name), p.policy.to_string(), Step::Check);
+            for (to, requested) in &p.edges {
+                add(format!("dependency {} → {to}", p.name), requested.to_string(), Step::Check);
+            }
+        }
+        out
+    }
+
+    /// The named inputs that differ from `previous`, first affected step first.
+    pub fn changes_since(&self, previous: &PlanRecord) -> Vec<PlanChange> {
+        let old = previous.named();
+        let new = self.named();
+        let names: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+        let mut changes: Vec<_> = names
+            .into_iter()
+            .filter_map(|name| {
+                let (before, after) = (old.get(name), new.get(name));
+                if before.map(|v| &v.0) == after.map(|v| &v.0) {
+                    return None;
+                }
+                let step = after.or(before).expect("named in one record").1;
+                Some(PlanChange {
+                    input: name.clone(),
+                    old: before.map(|v| v.0.clone()),
+                    new: after.map(|v| v.0.clone()),
+                    first_affected_step: step,
+                })
+            })
+            .collect();
+        changes.sort_by(|a, b| {
+            (a.first_affected_step, &a.input).cmp(&(b.first_affected_step, &b.input))
+        });
+        changes
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PlanInputs {
     /// File names are logical paths relative to this root. Imported files carry their owner.
     pub files: BTreeMap<String, Digest>,
     pub sources: BTreeMap<String, Digest>,
-    graph: Digest,
+    root: String,
+    packages: Vec<PackageInputs>,
+    replaced: Vec<ReplacedInput>,
     pub profile: Profile,
     pub profile_origin: &'static str,
     library: bool,
@@ -74,41 +367,51 @@ impl PlanInputs {
         let mut sources = BTreeMap::new();
         let mut packages = Vec::new();
         for (name, node) in &graph.nodes {
-            let inputs = file_digests(node);
-            let source = snapshot_digest(&inputs);
-            let edges: Vec<_> = node
-                .edges
-                .iter()
-                .map(|e| (&e.package, &e.requested))
-                .collect();
-            packages.push(json!([name, source, node.policy.digest(), edges]));
-            sources.insert(name.clone(), source);
-            for (path, digest) in inputs {
+            let inputs = PackageInputs {
+                name: name.clone(),
+                files: file_digests(node)
+                    .into_iter()
+                    .map(|(path, d)| (path.to_owned(), d))
+                    .collect(),
+                policy: node.policy.digest(),
+                edges: node
+                    .edges
+                    .iter()
+                    .map(|e| (e.package.clone(), e.requested.clone()))
+                    .collect(),
+            };
+            sources.insert(name.clone(), inputs.source());
+            for (path, digest) in &inputs.files {
                 let logical = if *name == graph.root {
-                    path.to_owned()
+                    path.clone()
                 } else {
                     format!("dependencies/{name}/{path}")
                 };
-                files.insert(logical, digest);
+                files.insert(logical, *digest);
             }
+            packages.push(inputs);
         }
         let source_lock = graph
             .source_lock
             .as_ref()
             .map(|lock| lock.digest().expect("canonical source lock"));
-        let mut graph_record = vec![
-            json!("makoto.package-graph.v1"),
-            json!(graph.root),
-            json!(packages),
-        ];
         if let Some(lock_digest) = source_lock {
-            graph_record.push(json!(["source-lock", lock_digest]));
             files.insert(crate::sources::LOCK_FILE.to_owned(), lock_digest);
         }
         Self {
             files,
             sources,
-            graph: record_digest(DigestKind::SourceTree, Value::Array(graph_record)),
+            root: graph.root.clone(),
+            packages,
+            replaced: graph
+                .replaced
+                .iter()
+                .map(|r| ReplacedInput {
+                    package: r.package.clone(),
+                    displaced: r.old.as_ref().map(|old| old.source),
+                    replacement: r.new_source,
+                })
+                .collect(),
             source_lock,
             profile,
             profile_origin,
@@ -120,27 +423,177 @@ impl PlanInputs {
         }
     }
 
-    /// Identity of the source plan. The release separately resolves and checks installed
-    /// tools. A locked release also binds the exact lock bytes it is asked to enforce.
-    pub fn digest(&self, release: bool, requested: Option<Profile>, locked: bool) -> Digest {
-        let recipe = (!self.library).then(|| {
-            [
-                makoto_cgen::recipe::RECIPE_ID,
-                makoto_cgen::recipe::TARGET_NAME,
-            ]
-        });
-        record_digest(
+    pub fn library(&self) -> bool {
+        self.library
+    }
+
+    /// The complete record of the source plan, without tool identities. A locked release
+    /// also binds the exact lock bytes it is asked to enforce.
+    pub fn record(&self, release: bool, requested: Option<Profile>, locked: bool) -> PlanRecord {
+        PlanRecord {
+            schema: RECORD_SCHEMA.into(),
+            root: self.root.clone(),
+            operation: if release { "release" } else { "build" }.into(),
+            profile: requested.unwrap_or(self.profile).as_str().into(),
+            toolchain: crate::identity::build_digest(),
+            recipe: (!self.library).then(|| {
+                (
+                    makoto_cgen::recipe::RECIPE_ID.to_owned(),
+                    makoto_cgen::recipe::TARGET_NAME.to_owned(),
+                )
+            }),
+            locked,
+            lock_input: if locked { self.lock } else { None },
+            source_lock: self.source_lock,
+            replaced: self.replaced.clone(),
+            packages: self.packages.clone(),
+            native: None,
+            kernel: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> PlanRecord {
+        let file = |text: &str| digest(DigestKind::Source, text.as_bytes());
+        PlanRecord {
+            schema: RECORD_SCHEMA.into(),
+            root: "app".into(),
+            operation: "release".into(),
+            profile: "makoto-linear/3".into(),
+            toolchain: file("toolchain"),
+            recipe: Some(("cc-macos-arm64/1".into(), "arm64-apple-macos".into())),
+            locked: true,
+            lock_input: Some(file("lock")),
+            source_lock: Some(file("source lock")),
+            replaced: Vec::new(),
+            packages: vec![
+                PackageInputs {
+                    name: "app".into(),
+                    files: BTreeMap::from([
+                        ("Kamotsu.toml".into(), file("manifest")),
+                        ("src/main.mkt".into(), file("main")),
+                    ]),
+                    policy: file("app policy"),
+                    edges: vec![("leaf".into(), DependencyRequest::Path("../leaf".into()))],
+                },
+                PackageInputs {
+                    name: "leaf".into(),
+                    files: BTreeMap::from([("src/leaf.mkt".into(), file("leaf"))]),
+                    policy: file("leaf policy"),
+                    edges: Vec::new(),
+                },
+            ],
+            native: None,
+            kernel: None,
+        }
+    }
+
+    /// The record keeps the digest formula that predates it, value for value.
+    #[test]
+    fn record_digest_reproduces_the_original_plan_formula() {
+        let r = sample();
+        let snapshot = |p: &PackageInputs| {
+            let files: Vec<(&str, Digest)> = p.files.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            record_digest(DigestKind::SourceTree, json!(["makoto.package-snapshot.v1", files]))
+        };
+        let packages: Vec<Value> = r
+            .packages
+            .iter()
+            .map(|p| {
+                let edges: Vec<_> = p.edges.iter().map(|(a, b)| (a, b)).collect();
+                json!([&p.name, snapshot(p), p.policy, edges])
+            })
+            .collect();
+        let graph = record_digest(
+            DigestKind::SourceTree,
+            Value::Array(vec![
+                json!("makoto.package-graph.v1"),
+                json!("app"),
+                json!(packages),
+                json!(["source-lock", r.source_lock.unwrap()]),
+            ]),
+        );
+        let expected = record_digest(
             DigestKind::Recipe,
             json!({
                 "schema": "makoto.package-plan.v1",
-                "graph": self.graph,
-                "operation": if release { "release" } else { "build" },
-                "profile": requested.unwrap_or(self.profile).as_str(),
-                "toolchain": crate::identity::build_digest(),
-                "recipe": recipe,
-                "locked": locked,
-                "lock_input": if locked { self.lock } else { None },
+                "graph": graph,
+                "operation": "release",
+                "profile": "makoto-linear/3",
+                "toolchain": r.toolchain,
+                "recipe": Some(["cc-macos-arm64/1", "arm64-apple-macos"]),
+                "locked": true,
+                "lock_input": r.lock_input,
             }),
-        )
+        );
+        assert_eq!(r.digest(), expected);
+        let approval = record_digest(
+            DigestKind::Recipe,
+            json!({ "schema": "makoto.package-plan.approval.v1", "plan": expected, "native": null, "kernel": null }),
+        );
+        assert_eq!(r.approval_digest(), approval);
+    }
+
+    #[test]
+    fn emitted_record_round_trips_and_names_each_changed_input() {
+        let original = sample();
+        let parsed = PlanRecord::parse(original.canonical().as_bytes()).unwrap();
+        assert_eq!(parsed, original);
+        assert_eq!(parsed.digest(), original.digest());
+
+        let mut edited = original.clone();
+        edited.packages[1]
+            .files
+            .insert("src/leaf.mkt".into(), digest(DigestKind::Source, b"other"));
+        assert_ne!(edited.digest(), original.digest());
+        let changes = edited.changes_since(&original);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].input, "dependencies/leaf/src/leaf.mkt");
+        assert_eq!(changes[0].first_affected_step, Step::Check);
+
+        // Replacing a package with identical bytes still changes the plan, and the
+        // displaced identity is bound: "absent" differs from any selected source.
+        let leaf = original.packages[1].source();
+        let mut replaced = original.clone();
+        replaced.replaced = vec![ReplacedInput { package: "leaf".into(), displaced: Some(leaf), replacement: leaf }];
+        assert_ne!(replaced.digest(), original.digest());
+        let mut absent = replaced.clone();
+        absent.replaced[0].displaced = None;
+        assert_ne!(absent.digest(), replaced.digest());
+        assert_eq!(
+            replaced.changes_since(&original)[0].input,
+            "replacement of leaf"
+        );
+
+        let tool = |s: &[u8]| digest(DigestKind::Tool, s);
+        let mut resolved = original.clone();
+        resolved.native = Some(NativeTools {
+            recipe: tool(b"recipe"),
+            compiler: tool(b"cc"),
+            linker: tool(b"ld"),
+            sdk: tool(b"sdk"),
+            inspector: tool(b"dyld_info"),
+        });
+        assert_eq!(resolved.digest(), original.digest());
+        assert_ne!(resolved.approval_digest(), original.approval_digest());
+        let first = resolved.approval_digest();
+        resolved.native.as_mut().unwrap().sdk = tool(b"another sdk");
+        assert_ne!(resolved.approval_digest(), first);
+        let mut lean = original.clone();
+        lean.kernel = Some(KernelIdentity { name: "lean4".into(), version: "4.30.0".into(), build: tool(b"lean") });
+        assert_eq!(lean.digest(), original.digest());
+        assert_ne!(lean.approval_digest(), original.approval_digest());
+        assert_eq!(lean.changes_since(&original)[0].input, "Lean kernel");
+
+        let mut wrong = serde_json::to_value(&original).unwrap();
+        wrong["schema"] = json!("makoto.package-plan.record.v0");
+        assert!(PlanRecord::parse(wrong.to_string().as_bytes()).is_err());
+        let mut extra = serde_json::to_value(&original).unwrap();
+        extra["digest"] = json!(original.digest());
+        assert!(PlanRecord::parse(extra.to_string().as_bytes()).is_err());
     }
 }

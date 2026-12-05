@@ -354,22 +354,38 @@ impl ProveOptions {
 
     /// Native witnesses are shared across independent roots and checkouts by default.
     pub(crate) fn for_profile(root: &Path, profile: crate::proof_profile::Profile) -> ProveOptions {
-        let cache = match std::env::var_os("KAMOTSU_EVIDENCE_CACHE") {
-            Some(v) if v == "off" => None,
-            Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
-            _ if profile == crate::proof_profile::Profile::Linear => crate::witness_cache::default_root(),
-            _ => Some(root.join("target/kamotsu/evidence")),
-        };
-        ProveOptions { cache, jobs: default_jobs(), replay_produced: true }
+        ProveOptions { cache: cache_setting(root, profile).0, jobs: default_jobs(), replay_produced: true }
+    }
+}
+
+/// The evidence cache root for `profile` and the setting that selected it. Host settings
+/// never enter a plan digest, a lock or a verdict.
+pub(crate) fn cache_setting(root: &Path, profile: crate::proof_profile::Profile) -> (Option<PathBuf>, &'static str) {
+    match std::env::var_os("KAMOTSU_EVIDENCE_CACHE") {
+        Some(v) if v == "off" => (None, "KAMOTSU_EVIDENCE_CACHE=off"),
+        Some(v) if !v.is_empty() => (Some(PathBuf::from(v)), "KAMOTSU_EVIDENCE_CACHE"),
+        _ if profile == crate::proof_profile::Profile::Linear => crate::witness_cache::default_root_setting(),
+        _ => (Some(root.join("target/kamotsu/evidence")), "default under the package target"),
     }
 }
 
 pub fn default_jobs() -> usize {
-    std::env::var("KAMOTSU_JOBS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map(usize::from).unwrap_or(1).clamp(1, 4))
+    jobs_setting().0
+}
+
+/// The number of parallel producers and the setting that selected it.
+pub(crate) fn jobs_setting() -> (usize, &'static str) {
+    match std::env::var("KAMOTSU_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0) {
+        Some(jobs) => (jobs, "KAMOTSU_JOBS"),
+        None => (
+            std::thread::available_parallelism().map(usize::from).unwrap_or(1).clamp(1, 4),
+            if std::env::var_os("KAMOTSU_JOBS").is_some() {
+                "default: available parallelism, at most 4 (KAMOTSU_JOBS is not a positive integer)"
+            } else {
+                "default: available parallelism, at most 4"
+            },
+        ),
+    }
 }
 
 fn cache_key(base: &Digest, id: &str, script: &str) -> Digest {

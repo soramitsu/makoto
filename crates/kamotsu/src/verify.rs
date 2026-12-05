@@ -477,7 +477,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let reporter = crate::Reporter::silent();
-        let ctx = Ctx { root: dir.clone(), reporter: &reporter };
+        let ctx = Ctx::new(dir.clone(), &reporter);
         let o = dir.join("p.ofuda");
         let a = dir.join("p");
         assert_eq!(verify(&ctx, &o, &a, None, &VerifyOptions::default()), Outcome3::Refused { step: 1 });
