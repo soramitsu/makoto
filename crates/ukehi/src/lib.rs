@@ -19,6 +19,7 @@
 //!
 //! Diagnostic codes are listed in [`names`].
 
+pub mod compat;
 mod countdown;
 mod datatype;
 mod defs;

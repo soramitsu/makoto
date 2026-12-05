@@ -583,6 +583,38 @@ project owner.
   proposal's index digest. Rejected: refusing it because a path-only root needs no
   lock, which would force a deleted lock and a fresh fetch when a request returns.
 
+<!-- BEGIN milestone 8 A -->
+
+- **D-110. Compare the resolved declaration closure.** Give each module its
+  selected package owner on each side. Length-frame the normalized typed
+  declarations and their dependency edges before hashing. A retained entry
+  with equal closure digests can reuse the baseline's contract. The interface
+  digest continues to identify the original specification bytes.
+
+- **D-111. Reindex the two logical environments independently.** Preserve
+  recursive calls, private definitions and nominal identities. Render and
+  validate a single proof-only program with a synthetic unit entry. A
+  correspondence between distinct nominal carriers must account for their
+  fields or variants recursively before any value crosses sides.
+
+- **D-112. Identify a witness by its full comparison obligation id.** A single
+  public declaration can have several ordered conclusions with the same class.
+  The id identifies the exact failing conclusion, its binder types and the
+  established prefix that must be proved again in the closed goal. The
+  ensures-equivalence comparison reports narrowing independently of the
+  implications required for compatibility.
+
+- **D-113. Preserve assignments to inferred result types.** Given a private
+  refinement `R` and a public `get() -> R`, a client can write
+  `let mut v = get(); v = 4;`. The reassignment checks membership in `R` even
+  though the client never names it. An output implication alone can accept
+  a tighter `R` that rejects this client. When a private refined result lacks
+  an independent invariant comparison, green requires an auxiliary proof that
+  OLD members remain assignable in NEW. An open auxiliary goal yields unknown.
+  The public outcome implication keeps its original direction.
+
+<!-- END milestone 8 A -->
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

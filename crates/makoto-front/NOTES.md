@@ -167,3 +167,36 @@ Where a rule seemed to leave a choice, the stricter reading (reject) was taken.
 None: nothing in `makoto-base`, `makoto-core`, `makoto-validate` or the spec needs to change for
 this crate. (The validator, the interpreter and `build::visit_spec` / `build::intrinsic_func`
 are used as they are.)
+
+<!-- BEGIN milestone 8 A -->
+## Typed compatibility surface
+
+`FrontOutput::surface` records the resolved declarations in the linked module namespace.
+The extractor runs after Core validation while file roles, field access, transparent alias
+targets and declaration references are still available. The two owner maps passed to
+`surface::compare` qualify nominal identities and exports. Each must cover the entry module
+and every linked module. The result preserves the OLD and NEW Core table indices separately.
+
+`Comparison::breaks` contains the definite structural losses, `unknown` includes a reason
+for each unestablished correspondence, and the two addition lists identify new exports
+and modules. Callers use OLD test classification for policy coverage and apply the package
+policy, example-count and exposure-route checks in the driver.
+
+Each semantic entry carries a closure digest for OLD and, when available, one for NEW.
+An aggregate exposed at a particular position has a `slot` within its public key, for
+example `parameter/0` or `field/items`. Its digest follows the type at that position.
+The normalized declarations use positional locals and logical binders, named fields and
+variants, and typed constant trees. Edges follow the specification definitions, type
+definitions, aliases and constants needed by the entry, including private and foreign
+declarations. A deleted OLD sealed observation can still supply a request for its NEW target.
+The technical contract and its declarations survive an edit confined to a source comment.
+
+An inferred return value can expose fields and `Copy` on a privately named record.
+Reachable field and element types contribute their own membership checks. A direct
+private refined result may also appear as the destination of a later assignment to an
+inferred local. The `inferred-result` slot requests the auxiliary transport in D-113.
+
+Changes confined to hidden constant values or an unaligned private layout need a value
+correspondence. The shared fixed-array to slice signature change and distinct anonymous
+source types with the same base, such as `int` and `nat`, also stay open.
+<!-- END milestone 8 A -->
