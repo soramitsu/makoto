@@ -1,6 +1,9 @@
 //! `kamotsu explain <obligation-id>`: the obligation's claim in source terms and in the logic,
 //! the facts in scope, and its provenance and status as the lock records them. `explain`
 //! replays nothing: the recorded status is what `kamotsu prove` last established.
+//!
+//! `kamotsu explain K0008` and `kamotsu explain K0009` explain the two R14 refusals without
+//! loading the package.
 
 use super::{Ctx, FAILURE, SUCCESS};
 use crate::codes;
@@ -9,6 +12,11 @@ use serde_json::json;
 
 pub fn run(ctx: &Ctx, id: &str) -> i32 {
     let r = ctx.reporter;
+    if let Some(text) = code(id) {
+        r.text(text);
+        r.record("explain", json!({ "id": id, "explanation": text }));
+        return SUCCESS;
+    }
     let Some(pkg) = ctx.load() else { return FAILURE };
     let mut g = match crate::prove::generate_goals(&pkg) {
         Ok(g) => g,
@@ -51,4 +59,32 @@ pub fn run(ctx: &Ctx, id: &str) -> i32 {
     r.text(format!("{text}  status: {status}\n  provenance: {provenance}\n"));
     r.record("explain", json!({ "id": id, "goal": goal.map(|d| d.to_string()), "status": status, "provenance": provenance }));
     SUCCESS
+}
+
+/// The explanation of a Kamotsu diagnostic code that has one (`kotowari/05-toolchain.md` §3.2).
+fn code(id: &str) -> Option<&'static str> {
+    match id {
+        codes::UNDECLARED_REFERENCE => Some(
+            "K0008: undeclared reference (R14)\n\
+             A package with `[package] strict_dependencies = true` named, in its own source, an item\n\
+             owned by a package that its [dependencies] do not declare: through `use`, a qualified\n\
+             path, an imported name or `mod name;`. The package is linked only through another\n\
+             dependency, so a change to that dependency could remove it. Selecting a field or a\n\
+             variant of a value, and types the checker infers, are not references.\n\
+             Remedy: add the owner to [dependencies] in the manifest the message names.\n\
+             `kamotsu check --strict-dependencies` measures this over the whole graph.\n",
+        ),
+        codes::PRIVATE_EXPOSURE => Some(
+            "K0009: private exposure (R14)\n\
+             The public surface of a package with `[package] strict_dependencies = true` mentions an\n\
+             item owned by a package it does not declare with `visibility = \"public\"`. The surface is\n\
+             every spec file, the declaration of every `pub` item (signatures, contracts, fields,\n\
+             variants, alias targets, refinement predicates, constant types and initializers,\n\
+             specification bodies), and the package's own definitions reached from them. Function\n\
+             bodies, lemma proof steps and implementation-file examples are not part of it.\n\
+             Remedy: declare the owner with `visibility = \"public\"`, or take the item out of the\n\
+             public declaration. The message gives the route through aliases and definitions.\n",
+        ),
+        _ => None,
+    }
 }

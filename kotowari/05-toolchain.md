@@ -288,12 +288,14 @@ regenerated goal digest, or that the entry is stale or missing.
 name = "ledger"
 version = "0.1.0"
 edition = "2027"
+strict_dependencies = true  # optional, default false: name only declared packages (§3.2)
 
 [toolchain]
 makoto = "0.1.0"            # exact; a different toolchain is a different build
 proof_profile = "makoto-linear/3" # optional, written by kamotsu new
 
 [dependencies]              # optional relative path source libraries
+word = { path = "../word", visibility = "public" } # visibility only with strict_dependencies
 
 [verification]              # the publisher's declared policy; see §5.2
 memory_safety = "required"
@@ -531,6 +533,96 @@ operator pins, bypassed candidates and downgrade labels. Repeat the preview's
 `--previous-index` and `--pin` options when applying its digest.
 
 Source lock format 2 records the registry name, index digest, root requirement, exact selected versions and each manifest edge. Builds and portable verification check the selected versions and requirements against the bundled sources offline. Registry publication and publisher signatures are separate services.
+
+### 3.2 Declared references and edge visibility
+
+The compiler links every module of the closure, so without a rule a package could name a
+module of a transitive dependency, and a later release of the package in between could
+drop it. A package opts in to R14 with `[package] strict_dependencies = true` (default
+`false`). A dependency of a strict package can then say who may see it:
+
+```toml
+[package]
+name = "packet"
+version = "0.1.0"
+edition = "2027"
+strict_dependencies = true
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["packet"]
+
+[dependencies]
+wire = { path = "../wire", visibility = "public" }   # appears in the public surface
+sha2 = { registry = "example", version = "~0.1" }    # private, the default
+```
+
+`visibility` is `"public"` or `"private"`, beside `path` or beside `registry` and
+`version`. Any other value is a manifest error, and so is `visibility` in a manifest that
+is not strict, because there it would change nothing. Both keys are covered by the
+manifest bytes that the plan already binds; they are not written into source locks.
+
+**Declared references (`K0008`).** Every name written in the `.mkt` files of a strict
+package P (implementation, spec and proof files) that resolves to an item owned by another
+package Q requires Q in P's `[dependencies]`, with either visibility. Such names are `mod q;`
+for a linked module, `use q::x;`, a qualified `q::x` in any position (expressions, types,
+patterns, struct literals, contracts, specifications, proofs, examples, proof hints) and an
+unqualified name imported from Q. Selecting a field or variant of a value, an inferred type,
+a built-in and anything the compiler supplies are not references. The diagnostic is at the
+reference and names the item, its owner, the manifest that should declare it and the route
+of declared edges that links the owner today, for example `p → b → q`. One diagnostic
+stands for every occurrence in one module that names one package, and its note gives the count.
+
+**Edge visibility (`K0009`).** Every package Q other than P that owns something in P's public
+surface must be declared by P with `visibility = "public"`. The public surface is what a
+module of another package can come to depend on:
+
+- all of every spec file: each item, public or private, each `use`, and each example;
+- the declaration of every `pub` item of the implementation and proof files: a function's
+  parameter and result types, modes, ghost parameters, `requires`, `ensures`, `decreases`
+  and effects; a specification function's signature, `decreases` and body; a lemma's or
+  axiom's parameters and clauses; every field of a struct, private ones included; the
+  variants of an enum; the target of an alias; the base and predicate of a refinement; the
+  type and written initializer of a constant;
+- P's own definitions that those reach, transitively, private ones included: types with all
+  fields, aliases, refinement predicates, specification function bodies and constant
+  initializers, including constant expressions inside types such as array lengths.
+
+The body of an executable function, the proof steps of a lemma and an example in an
+implementation file are not surface; only the declared-reference rule applies to them. An
+item of another package is recorded with its owner and not opened, since its own package's
+check covers its definition. A transparent alias of another package is that package's item
+too, because a release that changes its target changes P's surface, so it is recorded, and it
+is also followed to its target wherever that is defined. If strict P has
+`pub type Packet = q::Wire;` and Q has `pub type Wire = r::Token;`, P must declare both `q`
+and `r` public, although it never writes `r`. The diagnostic for `r` at `Packet` gives the
+route `p::Packet → q::Wire → r::Token`, and each diagnostic gives the remedy: declare the
+owner with `visibility = "public"`, or take the item out of the public declaration.
+
+Ownership comes from the selected manifests: a library's `[library] modules`, and a binary
+root's own source modules. Each package is judged in its own compilation against its own
+closure, so a library that every consumer compiles again is judged once. The rules apply
+to a strict package wherever it is compiled, as a root or as a dependency, editable or
+pinned, in `check`, `build`, `test`, `run`, `prove`, a release and `verify`; a consumer that
+does not opt in still receives the errors of its strict dependencies. The findings of every
+strict package in the graph are reported together.
+
+**Measuring.** `kamotsu check --strict-dependencies` applies both rules to every package of
+the root's graph as if each had opted in, with private edges where a manifest does not say
+otherwise. The real manifests are validated first. Findings do not stop the run: every
+package whose dependencies could be checked is measured, and a package that could not be
+checked is listed with the reason. Ordinary check failures are reported as diagnostics,
+separately from the findings. Findings are grouped by rule, referring package and module,
+and target package, each with its first occurrence by logical path and position and its
+count of occurrences, in the same order in human and JSON output. A summary gives the
+packages enumerated, measured and not measured, the findings per rule, and per package the
+number of stored proof scripts under `proofs/` that were not examined; this release does not
+examine them. Then the root is checked as by `kamotsu check`, unless a package that opted
+in has findings, which `kamotsu check` refuses. The exit status is 1 when there is a
+finding, when a package could not be measured, or when the check fails.
+`kamotsu explain K0008` and `kamotsu explain K0009` describe the two rules.
 
 ## 4. `Kamotsu.lock`
 

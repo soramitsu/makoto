@@ -30,6 +30,14 @@ pub const REPLACEMENT: &str = "K0006";
 /// `--expect-plan`: the plan of this operation is not the approved one, is incomplete, or
 /// the supplied plan record is not the approved plan. Refused before any build step.
 pub const PLAN_NOT_APPROVED: &str = "K0007";
+/// R14: in a package with `strict_dependencies = true`, a source-written reference names an
+/// item owned by a package its `[dependencies]` do not declare. The message names the item,
+/// the owner, the manifest that should declare it and the route that links it today.
+pub const UNDECLARED_REFERENCE: &str = "K0008";
+/// R14: the public surface of a package with `strict_dependencies = true` exposes an item
+/// owned by a package it does not declare with `visibility = "public"`. The message names the
+/// declaration, the item, the route through aliases and own definitions, and the remedy.
+pub const PRIVATE_EXPOSURE: &str = "K0009";
 
 // ---- K01xx: toolchain identity and infrastructure --------------------------------------
 
