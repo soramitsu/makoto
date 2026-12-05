@@ -29,10 +29,11 @@ commands:
                       [--previous-index <old>] [--pin NAME=VERSION]... [--online]
                                      select the manifest root and its registry dependencies, or
                                      use --root and --version in a separate pinned control directory
-  update <package> (--catalog <file> | --index <file> [--expect-index <digest>]
+  update <package>... (--catalog <file> | --index <file> [--expect-index <digest>]
                                      [--previous-index <old>] [--pin NAME=VERSION]...)
                    (--preview | --apply <proposal-digest>) [--online]
-                                     review or apply a change to a selected pin
+                                     review or apply a change to the pins of the named
+                                     packages; every other locked pin is held
   bundle export <new-dir>            export the complete pinned source closure
   bundle verify <dir> [--expect-source-lock <digest>]
                                      rehash a portable bundle and regenerate its linked Core
@@ -296,7 +297,8 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     let mut root = None;
     let mut preview = false;
     let mut apply = None;
-    let mut package = None;
+    // The packages an update may move, fixed here before any source is read.
+    let mut packages = std::collections::BTreeSet::new();
     fn value<'a>(args: &mut impl Iterator<Item = &'a str>) -> Option<&'a str> {
         args.next().filter(|s| !s.is_empty() && !s.starts_with('-'))
     }
@@ -343,7 +345,11 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
                 Some(s) => apply = Some(s),
                 None => return usage("--apply takes the reviewed proposal digest"),
             },
-            name if command == "update" && !name.starts_with('-') && package.is_none() => package = Some(name),
+            name if command == "update" && !name.starts_with('-') => {
+                if !packages.insert(name.to_owned()) {
+                    return usage(&format!("`{name}` is named twice; name each package to update once"));
+                }
+            }
             _ => return usage(&format!("unexpected argument `{arg}` for `{command}`")),
         }
     }
@@ -370,10 +376,10 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     } else if command == "fetch" {
         commands::fetch_from(ctx, source, root, requirement, online)
     } else {
-        match (package, source, preview, apply) {
-            (Some(name), Some(source), true, None) => commands::update_from(ctx, name, source, None, online),
-            (Some(name), Some(source), false, Some(digest)) => commands::update_from(ctx, name, source, Some(digest), online),
-            _ => usage("update takes a package, a catalog or index, and exactly one of --preview or --apply <digest>"),
+        match (packages.is_empty(), source, preview, apply) {
+            (false, Some(source), true, None) => commands::update_from(ctx, &packages, source, None, online),
+            (false, Some(source), false, Some(digest)) => commands::update_from(ctx, &packages, source, Some(digest), online),
+            _ => usage("update takes one or more packages, a catalog or index, and exactly one of --preview or --apply <digest>"),
         }
     }
 }

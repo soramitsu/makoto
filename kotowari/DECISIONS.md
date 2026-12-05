@@ -396,6 +396,51 @@ project owner.
   cause backtracking. Fetch and update report the bypassed versions and reasons.
   Update proposals bind that list and identify downgrades relative to the lock.
 
+- **D-79. Fix the releasable set before the search.** `update` releases exactly the
+  named packages, each a pin of the starting lock. Every other reached pin keeps its
+  registry, version, origin, commit and tracked-tree digest, and a pin leaves the lock
+  only when no selected manifest declares it. Candidate manifests, search order and
+  `--pin` cannot enlarge the set, so naming more packages never moves a package nobody
+  named. A named package that the proposed selection drops is refused, because the
+  result would not contain what the operator asked to update.
+
+- **D-80. Report a held package that blocks a target.** When a target's newer release
+  needs a held package to move, the update keeps the held package. Kamotsu takes an
+  admissible intermediate release, or refuses when the target could only stay at its
+  locked release. The report names the release not taken, the held package and version
+  and the declaration that needs it to move. A block arises when the held package
+  fails the accumulated ranges while the index offers a release that satisfies them,
+  or when only declarations of held, non-root manifests exclude the newer release of
+  the target. A range in the root manifest is the root's own request. It excludes
+  releases but never blocks an update.
+
+- **D-81. Distinguish three reasons for a release not taken.** A newer release is
+  excluded by a range, bypassed after authentication under R8, or yanked. A release
+  whose branch fails only through R8 rejections, its own or deeper ones, is bypassed,
+  because no range, pin or named package admits it. Any range conflict or held
+  release on the branch makes it excluded. Refusals and update previews label each
+  reason. The fetch record keeps its existing `bypassed` list so that fetch output
+  and digests stay unchanged. Update proposals keep the R8 bypasses in `bypassed` and
+  list range exclusions in `excluded`.
+
+- **D-82. Version update proposals as `makoto.source-update.v2`.** The proposal sorts
+  the named packages and reports a per-target outcome along with the introduced and
+  dropped packages. Kamotsu says that nothing would change only when the proposed lock
+  has the same bytes as the starting lock. A new index snapshot with unchanged versions
+  is a change, and the preview shows both index digests. A digest reviewed under v1 no
+  longer applies, and `--apply` still recomputes the proposal and compares it with the
+  starting lock before it writes.
+
+- **D-83. Name every request in a registry conflict.** When requests for one package
+  disagree about the registry, the report lists each request with its declaring
+  manifest, registry, range or path, and its route from the root. During resolution
+  each request also gives its line and column.
+  Kamotsu keeps collecting declarations from the other bound packages before it
+  reports, so both parent orders give the same list. A foreign request in the root
+  manifest or in a held release refuses the resolution. A foreign request in an
+  authenticated candidate bypasses that candidate under R8, and an older candidate
+  may be selected.
+
 - **D-90. The consuming directory owns the selection.** The root and its
   path-reachable editable libraries contribute requests to one solve. A nested
   source lock cannot choose a second version for part of the graph.

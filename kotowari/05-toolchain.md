@@ -62,11 +62,11 @@ and produces an Ofuda.
 | `kamotsu generate --check` | rerun the pinned generator and compare every output with the package sources | yes |
 | `kamotsu generate --inputs-digest` | print the raw SHA-256 pin for the declared input tree | yes |
 | `kamotsu fetch [--root NAME] [--catalog FILE] [--online]` | import exact Git sources into a separate control directory, or verify and refill an existing source lock | yes |
-| `kamotsu update NAME --catalog FILE (--preview \| --apply DIGEST) [--online]` | review the named package update or apply the reviewed proposal | yes |
+| `kamotsu update NAME... --catalog FILE (--preview \| --apply DIGEST) [--online]` | review an update of the named packages, holding every other pin, or apply the reviewed proposal | yes |
 | `kamotsu registry digest FILE` | print the order-independent digest of a local registry snapshot | yes |
 | `kamotsu registry diff OLD NEW` | compare two local snapshots and report additions, changed notices and rewritten records | yes |
 | `kamotsu fetch --index FILE [--root NAME] [--version RANGE] [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... [--online]` | select registry versions for the editable package in the directory, or use `--root` in a separate pinned control directory. A first selection requires `--expect-index`. Replay preserves the lock | yes |
-| `kamotsu update NAME --index FILE [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... (--preview \| --apply DIGEST) [--online]` | review or apply a targeted registry update | yes |
+| `kamotsu update NAME... --index FILE [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... (--preview \| --apply DIGEST) [--online]` | review or apply a registry update of the named packages, holding every other pin | yes |
 | `kamotsu bundle export DIR` | export the full pinned source graph to a new directory | yes |
 | `kamotsu bundle verify DIR [--expect-source-lock DIGEST]` | rehash a portable bundle, check manifest edges and report the linked source tree and Core digest | yes |
 | `kamotsu plan\|build --workspace [--member <path>]...` | plan or build the selected workspace members with their individual package settings | yes |
@@ -402,9 +402,15 @@ including files outside the compiler inventory.
 
 `DIR/Kamotsu.sources.lock` records those pins and their manifest edges. Each compiler
 load checks them against the bytes in `DIR/objects/`. An ordinary build can run with
-Git absent. A targeted update reports its starting lock, proposed lock and proposal
-digest. Apply it by supplying the proposal digest to `--apply`; changes to the
-reviewed starting lock or proposal require another preview.
+Git absent. `update` names one or more pinned packages, and only their pins may
+change. Kamotsu keeps every other reached pin as the lock holds it and consults the
+catalog only for the named packages and the packages they newly introduce. Two
+packages whose new commits exchange module ownership therefore update only together.
+A name given twice, a name outside the lock and a named package that the proposed
+graph no longer reaches are refused. The preview reports its starting lock, proposed
+lock, the outcome for each named package, the packages it introduces and drops, and
+the proposal digest. Apply it by supplying the proposal digest to `--apply`; changes
+to the reviewed starting lock or proposal require another preview.
 
 Pinned releases ship a `<name>.sources/` directory alongside the artifact, Ofuda,
 and evidence. Version 2 of the Ofuda binds the canonical source lock digest in
@@ -506,9 +512,9 @@ Every supplied pin must occur in the resulting selection at its exact version an
 satisfy all declared ranges. Repeat `--pin` to constrain more than one package.
 An unbound path stops resolution even if there is one eligible version or a transitive
 package declares a range. The refusal shows the declaration routes and eligible
-versions. Updating the path target releases its held version, so a target without
-a root range needs an explicit pin. The lock, `plan` and `why` retain the original
-path declaration.
+versions. Naming the path target in an update releases its held version, so a target
+without a root range needs an explicit pin whatever else the update names. The lock,
+`plan` and `why` retain the original path declaration.
 
 Kamotsu tries eligible versions in descending numeric order. An unavailable candidate
 stops resolution until its objects can be acquired, for example from a local checkout
@@ -518,8 +524,43 @@ a manifest requires another Makoto toolchain, a dependency is a binary, or two p
 claim the same module. A binary root's local source modules count toward this check.
 Successful fetches and update previews report each bypassed candidate with its version
 and reason. Update proposals include these reasons and label every version downgrade.
-A targeted update holds other reachable locked releases fixed, including yanked releases.
 A failed resolution preserves the previous source lock.
+
+Every declaration of a package in a registry root must name the supplied index's
+registry. When requests for one package name different registries, or another
+registry than the index's, the report lists every request for that package: the
+declaring manifest, the registry, the range and the route from the root. During
+resolution it also gives the line and column of each declaration. A request in the
+root manifest or in a held release refuses the resolution.
+A request in the manifest of an authenticated candidate bypasses that candidate, and
+the bypass is reported like the others.
+
+`update` releases exactly the named packages, and Kamotsu fixes that set before it
+reads any candidate. Every other locked package that the new selection reaches keeps
+its version and pin, including a yanked release. A package leaves the lock only when
+no selected manifest declares it any more. A named package that the new selection
+would drop is refused, because the result would not contain what the operator asked
+to update. When a newer release of a named package needs a held package to move,
+Kamotsu leaves the held package where it is. It selects an intermediate release that
+the held packages admit, or refuses the update when the named package could only
+stay at its locked release. In both cases the report names the release not taken,
+the held package and version, and the declaration that needs it to move, so that
+package can be named too. If `a@2` requires `b ^2` and `a@1` requires `b ^1`,
+`update a` and `update b` are each refused, and `update a b` moves both. A
+range in the root manifest is the root's own request and never counts as held: a
+release it excludes is reported and the update proceeds.
+
+For each named package the preview says whether it moved or kept its release, and
+lists every newer release it did not take with one of three reasons: excluded by a
+range that the root, a selected manifest or an operator pin declares; bypassed after
+authentication; or yanked. A release that fails only because the releases it needs are
+bypassed is itself bypassed, and its reason names them; a range or a held release on
+its branch makes it excluded. Kamotsu says that nothing would change only when the
+proposed lock has the same bytes as the starting lock. A newer snapshot with every
+version unchanged is a change, and the preview shows both index digests. Proposals
+use the record `makoto.source-update.v2`, which sorts the names so that their order
+on the command line has no effect. A digest reviewed under `makoto.source-update.v1`
+no longer applies; preview again.
 
 `audit --index FILE` checks each locked pin in the supplied snapshot before auditing
 capabilities and the assumption ledger. A yanked, advised or unknown release produces

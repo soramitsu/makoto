@@ -356,7 +356,7 @@ fn foreign_toolchains_backtrack_and_an_unsatisfied_range_lists_every_rejection()
         review.remove("kind");
         review.remove("applied");
         let canonical =
-            makoto_base::to_canonical(&json!(["makoto.source-update.v1", review])).unwrap();
+            makoto_base::to_canonical(&json!(["makoto.source-update.v2", review])).unwrap();
         assert_eq!(
             proposal,
             makoto_base::digest(makoto_base::DigestKind::Source, canonical.as_bytes()).to_string()
