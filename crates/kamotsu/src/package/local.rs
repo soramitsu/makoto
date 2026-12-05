@@ -1,8 +1,13 @@
 //! Resolve relative path source libraries. Each package is read once and independently
 //! type-checked with just its dependencies and its own capability grants. The final program
 //! compiles the exact same source buffers, with flat, uniquely owned module names.
+//!
+//! A package with `strict_dependencies = true` is held to R14 in its own compilation
+//! ([`super::strict`]). Its findings do not stop the graph: every package that compiles is
+//! still checked, and the run is refused at the end with the findings of all of them.
 
 use super::graph::{self, source_module};
+use super::strict::{self, Measurement, Rules};
 use super::*;
 use makoto_base::{digest, DigestKind};
 use std::rc::Rc;
@@ -19,27 +24,86 @@ pub(super) fn load(root: &Path) -> Result<Package, LoadError> {
     compile_graph(root, graph::discover(root)?)
 }
 
-pub(super) fn compile_graph(control: &Path, mut graph: graph::Graph) -> Result<Package, LoadError> {
+pub(super) fn compile_graph(control: &Path, graph: graph::Graph) -> Result<Package, LoadError> {
+    compile(control, graph, None).map(|pkg| pkg.expect("an enforcing compilation returns the root or an error"))
+}
+
+/// Compile every package that can be compiled and apply R14 to each as if it had opted in
+/// (`check --strict-dependencies`). The root is returned when it compiled.
+pub(super) fn measure_graph(control: &Path, graph: graph::Graph) -> (Measurement, Option<Package>) {
+    let mut measurement = Measurement { enumerated: graph.nodes.len(), ..Measurement::default() };
+    for (name, node) in &graph.nodes {
+        measurement.unexamined_scripts.insert(name.clone(), strict::stored_scripts(&node.snapshot));
+    }
+    let root = compile(control, graph, Some(&mut measurement)).unwrap_or_default();
+    measurement.finish();
+    (measurement, root)
+}
+
+/// Without `measure`, the first failure stops the graph and R14 applies to strict packages;
+/// with it, failures and findings are recorded and every independent package is visited.
+fn compile(control: &Path, mut graph: graph::Graph, mut measure: Option<&mut Measurement>) -> Result<Option<Package>, LoadError> {
+    let rules = Rules::new(&graph);
+    let mut report = strict::Report::default();
     let root_name = graph.root.clone();
     let source_lock = graph.source_lock.take();
     let mut checked = BTreeMap::<String, Closure>::new();
     for node in graph.into_dependency_order() {
-        node.check_generated()?;
-        let mut closure = Closure::new();
-        for edge in &node.edges {
-            closure.extend(
-                checked[&edge.package]
-                    .iter()
-                    .map(|(name, lib)| (name.clone(), Rc::clone(lib))),
-            );
+        let name = node.manifest.name.clone();
+        if let Some(m) = measure.as_deref_mut() {
+            if let Some(edge) = node.edges.iter().find(|e| !checked.contains_key(&e.package)) {
+                m.blocked.push((name, format!("its dependency `{}` could not be checked", edge.package)));
+                continue;
+            }
         }
-
-        if node.manifest.name == root_name {
-            let mut pkg = if node.manifest.library.is_none() && closure.is_empty() {
-                check_snapshot(&node.directory, node.snapshot, &[])?
+        let compiled = node.check_generated().and_then(|()| {
+            let mut closure = Closure::new();
+            for edge in &node.edges {
+                closure.extend(
+                    checked[&edge.package]
+                        .iter()
+                        .map(|(name, lib)| (name.clone(), Rc::clone(lib))),
+                );
+            }
+            let pkg = if name == root_name && node.manifest.library.is_none() && closure.is_empty() {
+                check_snapshot(&node.directory, node.snapshot.clone(), &[])?
             } else {
                 link(&node.directory, &node.snapshot, &node.manifest, &closure)?
             };
+            Ok((pkg, closure))
+        });
+        let (mut pkg, mut closure) = match compiled {
+            Ok(c) => c,
+            Err(error) => match measure.as_deref_mut() {
+                Some(m) => {
+                    m.failures.push(error);
+                    m.blocked.push((name, "it did not pass the ordinary checks reported above".into()));
+                    continue;
+                }
+                None if report.is_empty() => return Err(error),
+                None => return Err(report.merge(&rules, &name, error)),
+            },
+        };
+        match measure.as_deref_mut() {
+            Some(m) => {
+                let findings = rules.check(&name, &node.manifest, &pkg);
+                if node.manifest.strict_dependencies && !findings.is_empty() {
+                    m.refused.push(name.clone());
+                }
+                m.findings.extend(findings);
+                m.measured.push(name.clone());
+            }
+            None if node.manifest.strict_dependencies => {
+                let findings = rules.check(&name, &node.manifest, &pkg);
+                report.add(&rules, &name, &pkg.map, &findings);
+            }
+            None => {}
+        }
+
+        if name == root_name {
+            if !report.is_empty() {
+                return Err(report.into_error());
+            }
             if let Some(lock) = source_lock {
                 pkg.root = control.to_owned();
                 if lock.packages.contains_key(&root_name) {
@@ -52,10 +116,8 @@ pub(super) fn compile_graph(control: &Path, mut graph: graph::Graph) -> Result<P
                 }
                 pkg.source_lock = Some(lock);
             }
-            return Ok(pkg);
+            return Ok(Some(pkg));
         }
-        let pkg = link(&node.directory, &node.snapshot, &node.manifest, &closure)?;
-        let name = node.manifest.name;
         let lib = Library {
             sources: node.snapshot,
             dependency: Dependency {
@@ -69,7 +131,10 @@ pub(super) fn compile_graph(control: &Path, mut graph: graph::Graph) -> Result<P
         closure.insert(name.clone(), Rc::new(lib));
         checked.insert(name, closure);
     }
-    unreachable!("the graph contains the requested root")
+    match measure {
+        Some(_) => Ok(None),
+        None => unreachable!("the graph contains the requested root"),
+    }
 }
 
 fn link(

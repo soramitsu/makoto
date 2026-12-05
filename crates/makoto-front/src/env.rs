@@ -42,7 +42,7 @@ pub(crate) struct Ctx {
 }
 
 /// A definition in a module namespace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Def {
     Fn(usize),
     SpecFn(usize),
@@ -238,6 +238,9 @@ pub(crate) struct Env<'a> {
     pub mod_edges: BTreeMap<(ModId, ModId), Span>,
     /// Per module: the other modules whose spec items its spec file uses.
     pub spec_deps: Vec<BTreeSet<ModId>>,
+    /// Every reference [`Env::check_access`] allowed, by occurrence, with the context it was
+    /// written in. Observation only: nothing the checker decides reads it (see [`crate::refs`]).
+    pub observed: BTreeMap<(Span, Def), Ctx>,
 }
 
 /// The first FnId of a package-defined function (the five output intrinsics come first).
@@ -291,6 +294,7 @@ impl<'a> Env<'a> {
             core_types: Vec::new(),
             mod_edges: BTreeMap::new(),
             spec_deps: vec![BTreeSet::new(); n],
+            observed: BTreeMap::new(),
         };
         for m in 0..n {
             env.collect_module(m);
@@ -515,6 +519,7 @@ impl<'a> Env<'a> {
                 self.spec_deps[cx.module].insert(target);
             }
         }
+        self.observed.entry((span, def)).or_insert(cx);
         true
     }
 

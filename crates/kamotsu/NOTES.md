@@ -140,6 +140,8 @@ diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard 
 | `why` | `root`, `package`, `version`, `directory`, `source_digest`, `pin`, `replaced`, `replacements`, `path_count`, `paths`, `edges`, `truncated`, `streamed` |
 | `why-path` | `root`, `package`, `path`. When `streamed` is true, each complete path follows the summary as one record. |
 | `check` | `package`, `core`, `sources`, `functions`, `spec_functions`, `lemmas`, `examples` |
+| `undeclared-reference`, `private-exposure` | `check --strict-dependencies`, one record per rule, referring package and module, and target package, in that order: `package`, `module`, `target`, `item`, `route`, `location` (`file`, `line`, `column` of the first occurrence by logical path and span), `occurrences`, `manifest`; `private-exposure` also `declaration`. A reference's `route` is the declared route that links `target` today; an exposure's is the declaration, the definitions and aliases opened, and the item |
+| `strict-dependencies` | closes `check --strict-dependencies`: `packages_enumerated`, `packages_measured`, `packages_blocked` (`package`, `reason`), `findings` (count per rule), `unexamined_proof_scripts` (per package, stored scripts under `proofs/` that were not examined) |
 | `obligation` | `id`, `class`, `span`, `status`, `reason`, `proof` (prove; makotoc: `number`, `goal`, `claim`, `depends_on`) |
 | `test`, `example` | `name`, `mode` (`interpreter`/`native`), `passed`; `native` records also `skipped` |
 | `release` | `package`, `ofuda`, `artifact`, `obligations`, `dir`, immutable `generation` path and public `link` |
@@ -149,7 +151,7 @@ diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard 
 | `fetch` | Registry fetches include the selected `registry` and a sorted, de-duplicated `bypassed` list of candidate names, versions and reasons. For an editable root, `packages` and `registry.versions` contain the registry pins only, and `registry` omits `root_requirement`. |
 | `update` | Schema `makoto.source-update.v2`. `packages` sorts the named targets, so their order has no effect on the digest. `targets` gives each one's `outcome` (`moved` or `kept`, with `reason`), `old` and `new` version and pin, and in `not_taken` the newer releases it did not take, each with its `kind` (`excluded`, `bypassed` or `yanked`), `reason` and blocking `held` releases. `introduced` and `dropped` name packages that enter or leave the lock. `unchanged` is true only when the proposed lock has the starting lock's bytes. Registry proposals also include `bypassed` (authenticated candidates refused under R8), `excluded` (releases a range excluded, with any blocking `held` release), old and proposed registry findings, any `operator_pins` and `versions`. A lower proposed version carries `downgrade: true`. The proposal digest covers these fields; a v1 digest no longer applies. |
 | `verify` | `outcome` (`accepted`, `source-proof replay passed`, `refused`), digests or `reasons` |
-| `explain` | `id`, `goal`, `status`, `provenance` |
+| `explain` | `id`, `goal`, `status`, `provenance`; for the code `K0008` or `K0009`, `id` and `explanation` |
 | `audit` | `granted`, `used`, `reachable`, `functions`, `ledger`. With `--index`, `registry` gives the name, index digest and findings, including when package checking fails. |
 | `run` | `exit_status`, `unknown_checks` |
 

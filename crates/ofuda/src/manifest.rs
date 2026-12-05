@@ -5,6 +5,7 @@
 //! name = "ledger"
 //! version = "0.1.0"
 //! edition = "2027"
+//! strict_dependencies = true  # optional: refer only to declared dependencies (§3.2)
 //!
 //! [toolchain]
 //! makoto = "0.1.0"            # exact
@@ -12,7 +13,7 @@
 //!
 //! [dependencies]              # optional source-library dependencies
 //! common = { path = "../common" }
-//! word = { registry = "example", version = "^1.2" }
+//! word = { registry = "example", version = "^1.2", visibility = "public" }
 //!
 //! [verification]              # the publisher's declared policy (§5.2)
 //! memory_safety = "required"
@@ -29,6 +30,12 @@
 //!
 //! Parsing reports unknown tables, keys, invalid requirements and unsupported
 //! capabilities together with their spans.
+//!
+//! `visibility` (`"public"` or `"private"`, default private) is accepted beside `path`, or
+//! beside `registry` and `version`, only when `strict_dependencies = true`: in a manifest
+//! that is not strict it would change nothing, and a key that changes nothing is refused.
+//! Strictness and visibility are manifest policy, covered by the manifest's bytes; they are
+//! kept here and in no lock or graph record.
 //!
 //! The `[verification]` shorthand, exactly as ch. 05 §5.2 defines it for 0.1:
 //!
@@ -77,6 +84,11 @@ pub struct Manifest {
     pub registry_dependencies: BTreeMap<String, RegistryDependency>,
     /// Location of each dependency's declaration in this manifest.
     pub dependency_spans: BTreeMap<String, Span>,
+    /// `[package] strict_dependencies`: the package refers only to packages it declares and
+    /// exposes only public dependencies (`kotowari/05-toolchain.md` §3.2).
+    pub strict_dependencies: bool,
+    /// The dependencies declared with `visibility = "public"` (only in a strict manifest).
+    pub public_dependencies: BTreeSet<String>,
     pub verification: Verification,
     /// `[capabilities]`: the granted set (entries set to `true`).
     pub capabilities: BTreeSet<Capability>,
@@ -165,11 +177,16 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
     let mut name = None;
     let mut version = None;
     let mut edition = None;
+    // `None` when the key is given with the wrong type (already reported).
+    let mut strict_dependencies = Some(false);
     match find(&root, "package") {
         None => cx.missing(&top, "table `[package]` in Kamotsu.toml"),
         Some(pe) => {
             if let toml_doc::Value::Table(t) = &pe.item.value {
-                cx.check_keys(t, &["name", "version", "edition"], codes::UNKNOWN_KEY, "[package]");
+                cx.check_keys(t, &["name", "version", "edition", "strict_dependencies"], codes::UNKNOWN_KEY, "[package]");
+                if let Some(e) = find(t, "strict_dependencies") {
+                    strict_dependencies = cx.boolean(e, "package.strict_dependencies");
+                }
                 let at = pe.key_span.clone();
                 name = required_string(&mut cx, t, &at, "package", "name", |s| {
                     names::is_package_name(s).then_some(()).ok_or_else(|| {
@@ -226,6 +243,7 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
     let mut dependencies = BTreeMap::new();
     let mut registry_dependencies = BTreeMap::new();
     let mut dependency_spans = BTreeMap::new();
+    let mut public_dependencies = BTreeSet::new();
     if let Some(de) = find(&root, "dependencies") {
         if let toml_doc::Value::Table(t) = &de.item.value {
             for e in t {
@@ -238,8 +256,13 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
                 }
                 let declaration = e.key_span.clone().or_else(|| e.value_range());
                 dependency_spans.insert(e.key.clone(), cx.span(&declaration));
+                if let Some(v) = find(fields, "visibility") {
+                    if visibility(&mut cx, v, &e.key, strict_dependencies) {
+                        public_dependencies.insert(e.key.clone());
+                    }
+                }
                 if let Some(path) = find(fields, "path") {
-                    cx.check_keys(fields, &["path"], codes::UNKNOWN_KEY, "local dependency");
+                    cx.check_keys(fields, &["path", "visibility"], codes::UNKNOWN_KEY, "local dependency");
                     if let Some(dir) = cx.string(path, "dependency path") {
                         if dir.is_empty() || dir.starts_with('/') || dir.chars().any(|c| c.is_control() || matches!(c, ':' | '\\')) {
                             cx.value_error(codes::INVALID_VALUE, path, "expected a relative local directory");
@@ -249,7 +272,7 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
                     }
                 } else {
                     let table = format!("dependencies.{}", e.key);
-                    cx.check_keys(fields, &["registry", "version"], codes::UNKNOWN_KEY, &table);
+                    cx.check_keys(fields, &["registry", "version", "visibility"], codes::UNKNOWN_KEY, &table);
                     let registry = required_string(&mut cx, fields, &declaration, &table, "registry", |s| {
                         names::is_package_name(s).then_some(()).ok_or_else(|| "expected a registry name".to_string())
                     });
@@ -342,6 +365,8 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
             dependencies,
             registry_dependencies,
             dependency_spans,
+            strict_dependencies: strict_dependencies.unwrap_or(false),
+            public_dependencies,
         }),
         // Every `None` above has pushed an error, so this arm is not reached; it fails closed.
         _ => Err(into_diagnostics(vec![Diagnostic::error(
@@ -350,6 +375,26 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
             "incomplete manifest",
         )])),
     }
+}
+
+/// `dependencies.<name>.visibility`: whether the edge is public. Reports a value other than
+/// `"public"` or `"private"`, and the key in a manifest without `strict_dependencies = true`.
+fn visibility(cx: &mut Cx, e: &Entry, dependency: &str, strict: Option<bool>) -> bool {
+    let context = format!("dependencies.{dependency}.visibility");
+    let Some(value) = cx.string(e, &context) else { return false };
+    if value != "public" && value != "private" {
+        cx.value_error(codes::INVALID_VALUE, e, format!("`{context}` is \"public\" or \"private\", found \"{}\"", value.escape_debug()));
+        return false;
+    }
+    if strict == Some(false) {
+        cx.key_error(
+            codes::INVALID_VALUE,
+            e,
+            format!("`{context}` has no effect unless `[package] strict_dependencies = true`; set that, or remove `visibility`"),
+        );
+        return false;
+    }
+    value == "public" && strict == Some(true)
 }
 
 fn parse_verification(cx: &mut Cx, t: &[Entry], v: &mut Verification) {
@@ -546,6 +591,33 @@ io = true
         )
         .unwrap();
         assert_eq!(m.verification.allow_unproven_assumptions, Some(true));
+    }
+
+    #[test]
+    fn strict_dependencies_and_edge_visibility() {
+        let deps = "[dependencies]\ncore = { path = \"../core\", visibility = \"public\" }\nword = { registry = \"example\", version = \"^1\", visibility = \"private\" }\nbare = { path = \"../bare\" }";
+        let strict = GOOD.replace("edition = \"2027\"", "edition = \"2027\"\nstrict_dependencies = true").replace("[dependencies]", deps);
+        let m = parse_manifest(&strict, FileId(0)).unwrap();
+        assert!(m.strict_dependencies);
+        assert_eq!(m.public_dependencies, BTreeSet::from(["core".to_owned()]));
+        assert_eq!(m.dependencies.len(), 2);
+        assert_eq!(m.registry_dependencies["word"], RegistryDependency { registry: "example".into(), version: "^1".into() });
+        let plain = parse_manifest(GOOD, FileId(0)).unwrap();
+        assert!(!plain.strict_dependencies && plain.public_dependencies.is_empty());
+        let off = GOOD.replace("edition = \"2027\"", "edition = \"2027\"\nstrict_dependencies = false");
+        assert!(!parse_manifest(&off, FileId(0)).unwrap().strict_dependencies);
+
+        // `visibility` without strictness changes nothing, so it is refused at the key.
+        let loose = GOOD.replace("[dependencies]", deps);
+        let d = parse_manifest(&loose, FileId(0)).unwrap_err();
+        let found: Vec<(String, &str)> = d.iter().map(|x| (x.code.clone(), &loose[x.span.lo as usize..x.span.hi as usize])).collect();
+        assert_eq!(found, [(codes::INVALID_VALUE.to_string(), "visibility"), (codes::INVALID_VALUE.to_string(), "visibility")]);
+        assert!(d.iter().all(|x| x.message.contains("strict_dependencies = true")));
+        // Any other value, and a strictness that is not a Boolean.
+        assert_eq!(codes_of(&strict.replace("\"public\"", "\"open\"")), [codes::INVALID_VALUE]);
+        assert_eq!(codes_of(&strict.replace("\"public\"", "true")), [codes::WRONG_TYPE]);
+        assert_eq!(codes_of(&strict.replace("strict_dependencies = true", "strict_dependencies = \"yes\"")), [codes::WRONG_TYPE]);
+        assert_eq!(codes_of(&strict.replace("visibility = \"public\"", "visible = true")), [codes::UNKNOWN_KEY]);
     }
 
     #[test]

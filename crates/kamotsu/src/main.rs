@@ -38,6 +38,8 @@ commands:
   bundle verify <dir> [--expect-source-lock <digest>]
                                      rehash a portable bundle and regenerate its linked Core
   check                              check the package and prove its obligations
+  check --strict-dependencies        also measure R14 over every package of the graph as if each
+                                     had opted in: undeclared references and private exposures
   prove [--native-proofs|--lean-proofs] [--item <module::item>] [--export <dir>] [--report <file>]
                                      produce evidence, replay it with Saniwa, update the lock
   build                              prove and build with runtime safety checks retained
@@ -458,9 +460,10 @@ fn real_main(args: Vec<String>) -> i32 {
             [flag, name] if flag == "--all-paths" && !name.starts_with('-') => commands::plan::why(&ctx, name, true),
             _ => usage("`kamotsu why` takes <package> [--all-paths] or --rebuild <step>"),
         },
-        "check" => match flags(&[]) {
+        "check" => match flags(&["--strict-dependencies"]) {
             Ok(p) if p.is_empty() => commands::check::run(&ctx),
-            Ok(_) => usage("`kamotsu check` takes no arguments"),
+            Ok(p) if p == ["--strict-dependencies"] => commands::check::run_strict_dependencies(&ctx),
+            Ok(_) => usage("`kamotsu check` takes only --strict-dependencies"),
             Err(c) => c,
         },
         "prove" => {

@@ -441,6 +441,56 @@ project owner.
   authenticated candidate bypasses that candidate under R8, and an older candidate
   may be selected.
 
+- **D-84. Observe references where access is decided.** R14 (ch. 05 §3.2) reads
+  what the front end resolved, not Core, which has erased aliases and inlined
+  constants. `Env::check_access`, through which every item path and `use` passes,
+  records each allowed occurrence once by its span and target, including
+  resolutions run quietly for type probing and lazy definitions forced again.
+  The loader contributes the root's `mod` items. The record is kept apart from the
+  module edges, spec dependencies and interface uses, so the cycle check, interface
+  digests and Core of every package are unchanged, and nothing the checker decides
+  reads it.
+
+- **D-85. Judge each package in its own compilation.** A library is compiled once
+  against its own closure and again inside every consumer. Its references are
+  judged only in the first, so an occurrence counts once however many roots link
+  it. Ownership comes from `[library] modules` and a binary root's own source
+  modules; a library's compiler-supplied entry belongs to the library.
+
+- **D-86. Report one finding per rule, module and target package.** A module that
+  names one undeclared package twenty times has one problem and one remedy. The
+  diagnostic shows the first occurrence by logical path and position, and a note
+  gives the number of distinct occurrences. An exposure occurrence is a written
+  name in the package and the foreign item it leads to, so two public declarations
+  reaching the same item through one private alias count once.
+
+- **D-87. Finish the graph before refusing on R14.** Enforcement records the
+  findings of each strict package and continues; the run is refused when the root
+  is reached, with every strict package's findings rendered against logical paths
+  (`dependencies/<package>/…`). An ordinary failure later in the graph is reported
+  with the findings gathered so far. An all-strict enforcement run and a
+  measurement of the same graph therefore report the same findings.
+
+- **D-88. Record foreign aliases, and follow them.** An item of another package is
+  recorded with its owner and not opened. An alias of another package is that
+  package's item: a release that redefines it changes P's public surface, so its
+  owner must be public. It is also its target, so the traversal follows it,
+  keeping it in the route, and the target's owner must be public as well. The
+  traversal opens P's own types, aliases, refinements, constants and specification
+  functions, never its functions or lemmas, whose declarations are surface only
+  when public. A specification function's `requires` belongs to its signature.
+
+- **D-89. Measure as records, then check.** `check --strict-dependencies` reports
+  findings as `undeclared-reference` and `private-exposure` records (lines in human
+  output), not as diagnostics, so that they stay separate from ordinary failures. A
+  package whose front end fails, or one of whose dependencies could not be checked,
+  is listed as not measured with that reason; its ordinary diagnostics are shown.
+  Afterwards the root, if it compiled, is checked and proved as by `check`, so a
+  later proof failure follows the findings instead of hiding them. When a package
+  that opted in has findings, the measurement stops there instead, because `check`
+  refuses that graph and must not appear to pass. Stored proof scripts are
+  counted, never called clean.
+
 - **D-90. The consuming directory owns the selection.** The root and its
   path-reachable editable libraries contribute requests to one solve. A nested
   source lock cannot choose a second version for part of the graph.

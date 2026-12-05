@@ -19,9 +19,18 @@ pub struct FrontOutput {
     pub public_without_contract: Vec<QName>,
     pub effects: EffectFacts,                   // { per_fn: Vec<FnEffects{func, name, declared, charged}>, used, reachable }
     pub examples: Vec<ExampleFact>,             // { example, callee, callee_name, positive }
+    pub references: refs::References,           // { items, references, declarations }; observation only
 }
 pub mod codes;
+pub mod refs;
 ```
+
+`refs::References` lists every item, every source-written reference that resolution allowed
+(the occurrence's module, file role, span, enclosing top-level item and site: `use`, example,
+declaration or body of an item), and the `mod` items of the root file. `Env::check_access`
+records each allowed occurrence once, keyed by its span and target, whether or not the
+resolution ran quietly, and nothing the checker decides reads the record. Kamotsu's R14
+(`kotowari/05-toolchain.md` §3.2) is its only consumer.
 
 Pipeline (`src/lib.rs`): `load` → `env` (collection, namespaces, imports) → definitions
 (`types`, refinement predicates, `consts`, signatures; lazily, with cycle detection) →
