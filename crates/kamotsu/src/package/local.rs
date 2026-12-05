@@ -15,10 +15,8 @@ struct Library {
 
 type Closure = BTreeMap<String, Rc<Library>>;
 
-pub(super) fn load(root: &Path, observe: impl FnOnce(&graph::Graph)) -> Result<Package, LoadError> {
-    let graph = graph::discover(root)?;
-    observe(&graph);
-    compile_graph(root, graph)
+pub(super) fn load(root: &Path) -> Result<Package, LoadError> {
+    compile_graph(root, graph::discover(root)?)
 }
 
 pub(super) fn compile_graph(control: &Path, mut graph: graph::Graph) -> Result<Package, LoadError> {

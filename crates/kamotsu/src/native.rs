@@ -59,7 +59,21 @@ pub struct NativeBuild {
 
 /// Select the toolchain's own recipe for the 0.1 target. Failing to find the native tools is
 /// [`codes::NATIVE_UNAVAILABLE`] (infrastructure).
+///
+/// The first successful measurement is kept for the rest of the process. A command that
+/// compared an approved plan before building (`--expect-plan`) therefore builds with exactly
+/// the tool identities that plan bound, and no command measures the tools twice. A failed
+/// measurement is not kept.
 pub fn recipe() -> Result<Recipe, Diagnostics> {
+    static MEASURED: std::sync::OnceLock<Recipe> = std::sync::OnceLock::new();
+    if let Some(recipe) = MEASURED.get() {
+        return Ok(recipe.clone());
+    }
+    let recipe = measure()?;
+    Ok(MEASURED.get_or_init(|| recipe).clone())
+}
+
+fn measure() -> Result<Recipe, Diagnostics> {
     Recipe::for_target(Target::Arm64AppleMacos).map_err(|d| {
         let mut out = Diagnostics::new();
         out.push(

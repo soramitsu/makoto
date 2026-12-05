@@ -1,20 +1,22 @@
 //! Inspect the path dependency graph and the requirements for building its selected root.
 
-use super::{exit_for, Ctx, FAILURE, SUCCESS};
+use super::{exit_for, write_atomic, Ctx, FAILURE, SUCCESS};
+use crate::approval::{self, Class, Tools};
 use crate::package::graph::{self, DependencyRequest, Edge, Graph, Node};
-use crate::package::plan::{source_digest, PlanInputs};
+use crate::package::plan::{source_digest, PlanInputs, PlanRecord};
 use crate::proof_profile::Profile;
 use crate::report::Format;
-use makoto_base::{Diagnostic, SourceMap, Span};
+use makoto_base::{Diagnostic, Digest, SourceMap, Span};
 use num_bigint::BigUint;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{ErrorKind, Write};
+use std::path::PathBuf;
 
 fn discover(ctx: &Ctx) -> Result<Graph, i32> {
-    graph::discover(&ctx.root).map_err(|err| {
+    graph::discover_replaced(&ctx.root, &ctx.request.replace).map_err(|err| {
         ctx.diags(&err.diagnostics, &err.map);
         exit_for(&err.diagnostics)
     })
@@ -29,6 +31,10 @@ struct Declaration<'a> {
     registry: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selected_version: Option<&'a str>,
+    /// The content digest of the package this declaration selects in this root.
+    selected_source: Digest,
+    /// Whether a local replacement supplies the selected package.
+    replaced: bool,
     field: String,
     manifest: String,
     line: usize,
@@ -36,7 +42,7 @@ struct Declaration<'a> {
 }
 
 impl<'a> Declaration<'a> {
-    fn new(graph: &'a Graph, node: &'a Node, edge: &'a Edge) -> Self {
+    fn new(graph: &'a Graph, sources: &BTreeMap<String, Digest>, node: &'a Node, edge: &'a Edge) -> Self {
         let (key, requested, registry, selected_version) = match &edge.requested {
             DependencyRequest::Path(path) => ("path", path.as_str(), None, None),
             DependencyRequest::Registry(req) => (
@@ -52,6 +58,8 @@ impl<'a> Declaration<'a> {
             requested,
             registry,
             selected_version,
+            selected_source: sources[&edge.package],
+            replaced: graph.replaced.iter().any(|r| r.package == edge.package),
             field: format!("dependencies.{}.{key}", edge.package),
             manifest: node.directory.join("Kamotsu.toml").display().to_string(),
             line: edge.line,
@@ -66,11 +74,79 @@ impl<'a> Declaration<'a> {
             }
             _ => String::new(),
         };
+        let replaced = if self.replaced { " (replaced)" } else { "" };
         ctx.reporter.text(format!(
-            "  {} → {}  {}:{}:{}  {} = {:?}{selection}\n",
+            "  {} → {}{replaced}  {}:{}:{}  {} = {:?}{selection}\n",
             self.from, self.to, self.manifest, self.line, self.column, self.field, self.requested
         ));
     }
+}
+
+fn sources(graph: &Graph) -> BTreeMap<String, Digest> {
+    graph
+        .nodes
+        .iter()
+        .map(|(name, node)| (name.clone(), source_digest(node)))
+        .collect()
+}
+
+/// Show each replacement with the old and new identities and every declaration it now
+/// satisfies. The JSON form is the same record in `plan` and `why`.
+fn replacements(ctx: &Ctx, graph: &Graph, sources: &BTreeMap<String, Digest>) -> Vec<Value> {
+    let human = ctx.reporter.format() == Format::Human;
+    if human && !graph.replaced.is_empty() {
+        ctx.reporter.text("\nReplacements (a replaced plan is never released or locked)\n");
+    }
+    let mut records = Vec::new();
+    for r in &graph.replaced {
+        let declarations: Vec<_> = graph
+            .nodes
+            .values()
+            .flat_map(|node| {
+                node.edges
+                    .iter()
+                    .filter(|edge| edge.package == r.package)
+                    .map(move |edge| Declaration::new(graph, sources, node, edge))
+            })
+            .collect();
+        let pin = graph.source_lock.as_ref().and_then(|lock| lock.packages.get(&r.package));
+        if human {
+            let (old_version, old_source) = match &r.old {
+                Some(old) => (
+                    old.version.as_str(),
+                    format!("{}  ({})", old.source, old.directory.display()),
+                ),
+                None => ("absent", "absent (the unreplaced graph selects no such package)".to_owned()),
+            };
+            ctx.reporter.text(format!(
+                "  {} {old_version} → {}  {}\n    old source  {old_source}\n    new source  {}\n",
+                r.package,
+                r.new_version,
+                r.directory.display(),
+                r.new_source
+            ));
+            if let Some(pin) = pin {
+                ctx.reporter.text(format!("    replaces git  {} at {}\n", pin.url, pin.revision));
+            }
+            ctx.reporter.text(format!("    declarations selecting the replacement ({})\n", declarations.len()));
+            for declaration in &declarations {
+                ctx.reporter.text("  ");
+                declaration.show(ctx);
+            }
+        }
+        records.push(json!({
+            "package": r.package,
+            "directory": r.directory.display().to_string(),
+            "old_directory": r.old.as_ref().map(|old| old.directory.display().to_string()),
+            "old_version": r.old.as_ref().map(|old| old.version.clone()),
+            "new_version": r.new_version,
+            "old_source_digest": r.old.as_ref().map(|old| old.source.to_string()),
+            "new_source_digest": r.new_source.to_string(),
+            "replaced_pin": pin,
+            "declarations": declarations,
+        }));
+    }
+    records
 }
 
 fn build_steps(release: bool, library: bool) -> Vec<&'static str> {
@@ -99,28 +175,177 @@ fn build_steps(release: bool, library: bool) -> Vec<&'static str> {
     steps
 }
 
+/// Host settings that come from the environment. They never enter a plan digest.
+fn settings(ctx: &Ctx, lean: bool) -> Value {
+    let (jobs, jobs_origin) = crate::prove::jobs_setting();
+    let (native, native_origin) = crate::prove::cache_setting(&ctx.root, Profile::Linear);
+    let (budget, budget_origin) = crate::witness_cache::budget_setting();
+    let store = native.map(|root| crate::witness_cache::store_path(&root).display().to_string());
+    let mut settings = json!({
+        "jobs": { "value": jobs, "origin": jobs_origin },
+        "native_witness_store": { "value": store, "origin": native_origin },
+        "witness_store_bytes": { "value": budget, "origin": budget_origin },
+    });
+    let lean_cache = lean.then(|| crate::prove::cache_setting(&ctx.root, Profile::Lean));
+    if let Some((cache, origin)) = &lean_cache {
+        settings["lean_evidence_cache"] = json!({
+            "value": cache.as_ref().map(|p| p.display().to_string()),
+            "origin": origin,
+        });
+    }
+    if ctx.reporter.format() == Format::Human {
+        let shown = |v: Option<String>| v.unwrap_or_else(|| "disabled".into());
+        ctx.reporter.text(format!(
+            "\nSettings outside the plan (host environment; in neither digest)\n  producer jobs  {jobs}  ({jobs_origin})\n  native witness store  {}  ({native_origin})\n  witness store budget  {budget} bytes  ({budget_origin})\n",
+            shown(store)
+        ));
+        if let Some((cache, origin)) = lean_cache {
+            ctx.reporter.text(format!(
+                "  Lean evidence cache  {}  ({origin})\n",
+                shown(cache.map(|p| p.display().to_string()))
+            ));
+        }
+    }
+    settings
+}
+
+/// Options of [`run_requested`].
+#[derive(Clone, Debug, Default)]
+pub struct PlanOptions {
+    pub release: bool,
+    pub locked: bool,
+    pub profile: Option<Profile>,
+    /// Write the canonical plan record of one command class here (`--emit`).
+    pub emit: Option<PathBuf>,
+    /// The `--for` class of `--emit`; the operation's main command by default.
+    pub class: Option<String>,
+    /// Measure the native tools and the Lean kernel to print every approval digest
+    /// (`--resolve-tools`).
+    pub resolve_tools: bool,
+}
+
+/// One command class of the plan and its approval record.
+enum Approval {
+    Ready(PlanRecord),
+    NotMeasured,
+    Unavailable(String),
+}
+
 /// Inspect graph discovery and build requirements without executing any build step.
 pub fn run(ctx: &Ctx, release: bool) -> i32 {
     run_with_profile(ctx, release, false, None)
 }
 
 pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Option<Profile>) -> i32 {
+    run_requested(ctx, &PlanOptions { release, locked, profile: requested, ..PlanOptions::default() })
+}
+
+pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
+    let PlanOptions { release, locked, profile: requested, .. } = *options;
+    let expect = ctx.request.expect.as_ref();
     let graph = match discover(ctx) {
         Ok(g) => g,
-        Err(code) => return code,
+        Err(code) => {
+            if expect.is_some() {
+                ctx.reporter.diagnostic(
+                    &Diagnostic::error(crate::codes::PLAN_NOT_APPROVED, Span::DUMMY, "the plan of this root is incomplete, so it cannot satisfy --expect-plan"),
+                    &SourceMap::new(),
+                );
+            }
+            return code;
+        }
     };
     let root = &graph.nodes[&graph.root];
     let library = root.manifest.library.is_some();
     let operation = if release { "release" } else { "build" };
     let inputs = PlanInputs::from_graph(&graph);
-    let plan_digest = inputs.digest(release, requested, locked);
+    let base = inputs.record(release, requested, locked);
+    let plan_digest = base.digest();
     let (profile, origin) = requested
         .map(|p| (p, "command line"))
         .unwrap_or((inputs.profile, inputs.profile_origin));
     let first = if release { profile } else { Profile::Linear };
     let fallback = (!release && profile == Profile::Lean).then_some(profile.as_str());
+    let lean = profile == Profile::Lean;
+
+    // Approval digests per command class. Measuring runs the fixed identification of the
+    // recipe tools (version queries, the prelude header inventory, file digests) and
+    // locates the pinned Lean kernel. It compiles no program source.
+    let classes = approval::classes(release, library, lean);
+    let emit_class = match &options.emit {
+        None => None,
+        Some(_) => {
+            let name = options.class.as_deref().unwrap_or(if release { "release" } else { "build" });
+            match classes.iter().position(|c| c.names.contains(&name)) {
+                Some(index) => Some(index),
+                None => {
+                    ctx.reporter.diagnostic(
+                        &Diagnostic::error(
+                            crate::codes::USAGE,
+                            Span::DUMMY,
+                            format!("--for {name} names no command of the {operation} plan; use {}", classes.iter().flat_map(|c| c.names.iter().copied()).collect::<Vec<_>>().join(", ")),
+                        ),
+                        &SourceMap::new(),
+                    );
+                    return super::USAGE;
+                }
+            }
+        }
+    };
+    let measure = options.resolve_tools || expect.is_some();
+    let mut tools = Tools::default();
+    let approvals: Vec<(Class, Approval)> = classes
+        .into_iter()
+        .enumerate()
+        .map(|(index, class)| {
+            let approval = if !(class.native || class.kernel) {
+                Approval::Ready(base.clone())
+            } else if measure || emit_class == Some(index) {
+                match tools.complete(&base, class.native, class.kernel) {
+                    Ok(record) => Approval::Ready(record),
+                    Err(missing) => Approval::Unavailable(missing.describe()),
+                }
+            } else {
+                Approval::NotMeasured
+            };
+            (class, approval)
+        })
+        .collect();
+    let measured = match tools.native_measured() {
+        Some(Ok(_)) => Some(crate::native::recipe()),
+        Some(Err(d)) => Some(Err(d.clone())),
+        None => None,
+    };
+    let native_needed = approvals.iter().any(|(c, _)| c.native);
+    let native_tools = match (&measured, native_needed) {
+        (_, false) => json!({ "status": "not-applicable" }),
+        (None, true) => json!({ "status": "not-measured" }),
+        (Some(Err(d)), true) => json!({
+            "status": "unresolved",
+            "reason": d.iter().map(|x| x.message.clone()).collect::<Vec<_>>().join("; "),
+            "unresolved": ["compiler", "linker", "sdk", "inspector"],
+        }),
+        (Some(Ok(recipe)), true) => {
+            let tools = recipe.tools();
+            json!({
+                "status": "resolved",
+                "recipe_digest": recipe.digest().to_string(),
+                "compiler": { "version": tools.cc.version, "digest": tools.cc.digest.to_string() },
+                "linker": { "version": tools.linker.version, "digest": tools.linker.digest.to_string() },
+                "sdk": { "version": tools.sdk.version, "digest": tools.sdk.digest.to_string() },
+                "inspector": { "digest": tools.inspector.to_string() },
+            })
+        }
+    };
     let recipe = if library {
         json!({ "status": "not-applicable" })
+    } else if let Some(Ok(measured)) = &measured {
+        json!({
+            "id": makoto_cgen::recipe::RECIPE_ID,
+            "target": makoto_cgen::recipe::TARGET_NAME,
+            "status": "resolved",
+            "digest": measured.digest().to_string(),
+        })
     } else {
         json!({
             "id": makoto_cgen::recipe::RECIPE_ID,
@@ -148,7 +373,7 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
         .flat_map(|node| {
             node.edges
                 .iter()
-                .map(|edge| Declaration::new(&graph, node, edge))
+                .map(|edge| Declaration::new(&graph, &inputs.sources, node, edge))
         })
         .collect();
     let mut policies = BTreeMap::new();
@@ -161,17 +386,50 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
             "build": toolchain.to_string(),
         }));
     }
-    if profile == Profile::Lean {
-        kernels.push(json!({
-            "profile": Profile::Lean.as_str(),
-            "status": "unresolved",
-            "required_version": crate::identity::KERNEL_VERSION,
-        }));
+    if lean {
+        kernels.push(match tools.kernel_measured() {
+            Some(Ok(kernel)) => json!({
+                "profile": Profile::Lean.as_str(),
+                "status": "resolved",
+                "name": kernel.name,
+                "version": kernel.version,
+                "build": kernel.build.to_string(),
+            }),
+            Some(Err(d)) => json!({
+                "profile": Profile::Lean.as_str(),
+                "status": "unavailable",
+                "required_version": crate::identity::KERNEL_VERSION,
+                "reason": d.iter().map(|x| x.message.clone()).collect::<Vec<_>>().join("; "),
+            }),
+            None => json!({
+                "profile": Profile::Lean.as_str(),
+                "status": "unresolved",
+                "required_version": crate::identity::KERNEL_VERSION,
+            }),
+        });
     }
     if human {
         ctx.reporter.text(format!(
-            "{operation} plan for {} {}  ({} packages, {} dependency declarations)\nPlan digest  {plan_digest}\nMakoto {}  {toolchain}\n\nPackages\n",
-            graph.root, root.manifest.version, graph.nodes.len(), edges.len(), crate::identity::MAKOTO_VERSION
+            "{operation} plan for {} {}  ({} packages, {} dependency declarations)\nPlan digest  {plan_digest}\n",
+            graph.root, root.manifest.version, graph.nodes.len(), edges.len()
+        ));
+        ctx.reporter.text("Approval digests (--expect-plan)\n");
+        for (class, approval) in &approvals {
+            let shown = match approval {
+                Approval::Ready(record) => record.approval_digest().to_string(),
+                Approval::NotMeasured => format!(
+                    "not measured: requires the identity of the {} (pass --resolve-tools)",
+                    needs(class)
+                ),
+                Approval::Unavailable(missing) => {
+                    format!("unavailable: the identity of the {missing} cannot be measured on this host")
+                }
+            };
+            ctx.reporter.text(format!("  {}  {shown}\n", class.commands()));
+        }
+        ctx.reporter.text(format!(
+            "Makoto {}  {toolchain}\n",
+            crate::identity::MAKOTO_VERSION
         ));
         if let Some(digest) = inputs.source_lock {
             ctx.reporter.text(format!("Source lock  {digest}\n"));
@@ -186,11 +444,17 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
                 selection.name, selection.index_digest, selection.root_requirement
             ));
         }
+        ctx.reporter.text("\nPackages\n");
     }
     for node in graph.nodes.values() {
         let name = &node.manifest.name;
         let source = inputs.sources[name];
-        let pin = graph.source_lock.as_ref().map(|lock| &lock.packages[name]);
+        let replaced = graph.replaced.iter().any(|r| r.package == *name);
+        let pin = graph
+            .source_lock
+            .as_ref()
+            .filter(|_| !replaced)
+            .map(|lock| &lock.packages[name]);
         let kind = if node.manifest.library.is_some() {
             "library"
         } else {
@@ -229,6 +493,9 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
                 "  {name} {} ({kind})  {}\n    source snapshot  {source}\n    capability grants  {grants}\n    policy  {policy_digest}  ({})\n",
                 node.manifest.version, node.directory.display(), origins.join(" + ")
             ));
+            if replaced {
+                ctx.reporter.text("    replaced  local checkout selected by --replace\n");
+            }
             if let Some(pin) = pin {
                 ctx.reporter.text(format!(
                     "    git  {} at {}\n    tracked files  sha256:{}\n",
@@ -250,6 +517,7 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
                 "directory": node.directory.display().to_string(),
                 "source_digest": source.to_string(),
                 "pin": pin,
+                "replaced": replaced,
                 "source_files": node.snapshot.paths().count(),
                 "policy": node.policy.to_json(),
                 "policy_digest": policy_digest.to_string(),
@@ -266,6 +534,7 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
             packages.push(record);
         }
     }
+    let replacements = replacements(ctx, &graph, &inputs.sources);
     if human {
         ctx.reporter.text("\nEffective package policies\n");
         for (digest, policy) in policies {
@@ -292,32 +561,69 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
             ctx.reporter
                 .text(format!("Fallback for remaining obligations  {profile}\n"));
         }
-        if profile == Profile::Lean {
-            ctx.reporter.text(format!(
-                "Lean kernel  {} (installed identity unresolved)\n",
-                crate::identity::KERNEL_VERSION
-            ));
+        if lean {
+            match tools.kernel_measured() {
+                Some(Ok(kernel)) => ctx.reporter.text(format!(
+                    "Lean kernel  {} {}  {}\n",
+                    kernel.name, kernel.version, kernel.build
+                )),
+                Some(Err(_)) => ctx.reporter.text(format!(
+                    "Lean kernel  {} (unavailable on this host)\n",
+                    crate::identity::KERNEL_VERSION
+                )),
+                None => ctx.reporter.text(format!(
+                    "Lean kernel  {} (installed identity not measured; pass --resolve-tools)\n",
+                    crate::identity::KERNEL_VERSION
+                )),
+            }
         }
-        if library {
-            ctx.reporter.text("Native recipe  source library\n");
-        } else {
-            ctx.reporter.text(format!("Native recipe  {} for {} (compiler, linker, SDK and inspector identities unresolved)\n", makoto_cgen::recipe::RECIPE_ID, makoto_cgen::recipe::TARGET_NAME));
+        match (&measured, library) {
+            (Some(Ok(recipe)), _) => {
+                let tools = recipe.tools();
+                ctx.reporter.text(format!(
+                    "Native recipe  {} for {}  {}\n  compiler  {}  {}\n  linker  {}  {}\n  SDK  {}  {}\n  import inspector  {}\n",
+                    makoto_cgen::recipe::RECIPE_ID, makoto_cgen::recipe::TARGET_NAME, recipe.digest(),
+                    tools.cc.version, tools.cc.digest, tools.linker.version, tools.linker.digest,
+                    tools.sdk.version, tools.sdk.digest, tools.inspector
+                ));
+            }
+            (_, true) => ctx.reporter.text("Native recipe  source library\n"),
+            (_, false) => ctx.reporter.text(format!("Native recipe  {} for {} (compiler, linker, SDK and inspector identities unresolved)\n", makoto_cgen::recipe::RECIPE_ID, makoto_cgen::recipe::TARGET_NAME)),
         }
         ctx.reporter.text("\nRequired steps\n");
         for step in &steps {
             ctx.reporter.text(format!("  {step}\n"));
         }
-    } else {
+    }
+    let settings = settings(ctx, lean);
+    let approval_records: Vec<Value> = approvals
+        .iter()
+        .map(|(class, approval)| {
+            let (digest, status, missing) = match approval {
+                Approval::Ready(record) => (Some(record.approval_digest()), "measured", None),
+                Approval::NotMeasured => (None, "not-measured", Some(needs(class))),
+                Approval::Unavailable(missing) => (None, "unavailable", Some(missing.clone())),
+            };
+            json!({
+                "commands": class.commands, "for": class.names,
+                "native_required": class.native, "kernel_required": class.kernel,
+                "approval_digest": digest, "status": status, "unmeasured": missing,
+            })
+        })
+        .collect();
+    if !human {
         ctx.reporter.record(
             "plan",
             json!({
                 "root": graph.root,
                 "plan_digest": plan_digest,
+                "approvals": approval_records,
                 "source_lock": inputs.source_lock,
                 "locked": locked,
                 "operation": operation,
                 "packages": packages,
                 "edges": edges,
+                "replacements": replacements,
                 "proof_profile": {
                     "name": profile.as_str(),
                     "origin": origin,
@@ -326,15 +632,86 @@ pub fn run_with_profile(ctx: &Ctx, release: bool, locked: bool, requested: Optio
                     "kernels": kernels,
                 },
                 "recipe": recipe,
+                "native_tools": native_tools,
                 "steps": steps,
                 "toolchain": {
                     "makoto": crate::identity::MAKOTO_VERSION,
                     "build": toolchain.to_string(),
                 },
+                "settings": settings,
             }),
         );
     }
+    if let (Some(path), Some(index)) = (&options.emit, emit_class) {
+        let (class, approval) = &approvals[index];
+        let record = match approval {
+            Approval::Ready(record) => record,
+            _ => {
+                let missing = match tools.complete(&base, class.native, class.kernel) {
+                    Err(missing) => missing,
+                    Ok(_) => unreachable!("an emitted class is always measured"),
+                };
+                ctx.diags(&missing.diagnostics, &SourceMap::new());
+                ctx.reporter.diagnostic(
+                    &Diagnostic::error(
+                        crate::codes::PLAN_NOT_APPROVED,
+                        Span::DUMMY,
+                        format!(
+                            "no plan record was written for `{}`: the identity of the {} cannot be measured on this host",
+                            class.commands(),
+                            missing.describe()
+                        ),
+                    ),
+                    &SourceMap::new(),
+                );
+                return exit_for(&missing.diagnostics);
+            }
+        };
+        if let Err(e) = write_atomic(path, record.canonical().as_bytes()) {
+            ctx.reporter.diagnostic(
+                &Diagnostic::error(crate::codes::IO, Span::DUMMY, format!("cannot write plan record {}: {e}", path.display())),
+                &SourceMap::new(),
+            );
+            return FAILURE;
+        }
+        ctx.reporter.status(
+            "Kamotsu",
+            format!(
+                "wrote plan record {} for `{}` (approval digest {})",
+                path.display(),
+                class.commands(),
+                record.approval_digest()
+            ),
+        );
+    }
+    if let Some(expect) = expect {
+        let records: Vec<(Class, Result<PlanRecord, String>)> = approvals
+            .into_iter()
+            .map(|(class, approval)| {
+                let result = match approval {
+                    Approval::Ready(record) => Ok(record),
+                    Approval::NotMeasured => Err(needs(&class)),
+                    Approval::Unavailable(missing) => Err(missing),
+                };
+                (class, result)
+            })
+            .collect();
+        if approval::inspect(ctx, expect, (release, locked, requested), &records, &base).is_err() {
+            return FAILURE;
+        }
+    }
     SUCCESS
+}
+
+/// The tool identities a class requires, for display.
+fn needs(class: &Class) -> String {
+    match (class.native, class.kernel) {
+        (true, true) => "native compiler, linker, SDK and import inspector and Lean kernel",
+        (true, false) => "native compiler, linker, SDK and import inspector",
+        (false, true) => "Lean kernel",
+        (false, false) => "no tool",
+    }
+    .to_owned()
 }
 
 const SAMPLE_PATHS: usize = 4;
@@ -431,10 +808,21 @@ fn representative_paths<'a>(
 }
 
 /// Explain source selection, including every declaring edge on a route to `package`.
+/// `why` over the graph the command would build, with any local replacement applied.
 pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
     let graph = match discover(ctx) {
         Ok(g) => g,
         Err(code) => return code,
+    };
+    let digests = sources(&graph);
+    let replaced: BTreeSet<&str> = graph.replaced.iter().map(|r| r.package.as_str()).collect();
+    let mark = |path: &[&str]| {
+        let names: Vec<_> = path.iter().filter(|name| replaced.contains(**name)).copied().collect();
+        if names.is_empty() {
+            String::new()
+        } else {
+            format!("  [replaced: {}]", names.join(", "))
+        }
     };
     let Some(selected) = graph.nodes.get(package) else {
         let diagnostic = Diagnostic::error(
@@ -480,14 +868,16 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
             let shown =
                 visible_edges.contains(&(node.manifest.name.as_str(), edge.package.as_str()));
             if counts[edge.package.as_str()].bits() != 0 && (!human || all_paths || shown) {
-                edges.push(Declaration::new(&graph, node, edge));
+                edges.push(Declaration::new(&graph, &digests, node, edge));
             }
         }
     }
-    let source = source_digest(selected);
+    let source = digests[package];
+    let is_replaced = replaced.contains(package);
     let pin = graph
         .source_lock
         .as_ref()
+        .filter(|_| !is_replaced)
         .map(|lock| &lock.packages[package]);
     let truncated = !all_paths && count > &BigUint::from(paths.len());
     if human {
@@ -510,7 +900,7 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
             ));
         }
         for path in &paths {
-            ctx.reporter.text(format!("  {}\n", path.join(" → ")));
+            ctx.reporter.text(format!("  {}{}\n", path.join(" → "), mark(path)));
         }
         if truncated {
             ctx.reporter.text(format!(
@@ -523,6 +913,7 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
         let path_count = i64::try_from(count)
             .map(Value::from)
             .unwrap_or_else(|_| Value::String(count.to_string()));
+        let replacements = replacements(ctx, &graph, &digests);
         ctx.reporter.record(
             "why",
             json!({
@@ -532,6 +923,8 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
                 "directory": selected.directory.display().to_string(),
                 "source_digest": source.to_string(),
                 "pin": pin,
+                "replaced": is_replaced,
+                "replacements": replacements,
                 "path_count": path_count,
                 "paths": paths,
                 "truncated": truncated,
@@ -549,7 +942,7 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
             &mut vec![&graph.root],
             &mut |path| {
                 written = if human {
-                    ctx.reporter.try_text(format!("  {}\n", path.join(" → ")))
+                    ctx.reporter.try_text(format!("  {}{}\n", path.join(" → "), mark(path)))
                 } else {
                     ctx.reporter.try_record(
                         "why-path",
@@ -579,6 +972,9 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
         for edge in &edges {
             edge.show(ctx);
         }
+    }
+    if human {
+        replacements(ctx, &graph, &digests);
     }
     SUCCESS
 }

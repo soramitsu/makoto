@@ -125,13 +125,14 @@ diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard 
 | --- | --- |
 | `status` | `component`, `message` |
 | `workspace-member` | `member`, `root`, `phase` and the member's `exit_code` on completion |
-| `build-history` | `root`, `operation`, `exit_code`, `plan_digest` (null if discovery failed), and `recorded` |
+| `build-history` | `root`, `operation`, `exit_code`, `plan_digest` (null if discovery failed), `replaced` (`NAME=DIR` per local replacement), and `recorded` |
 | `witness-cache` | `package`, `profile`, `searches`, `replays`, `cache_hits`, `rejected`, `bytes_read`, `bytes_written` |
-| `rebuild` | latest attempt's `root`, `operation`, `exit_code`, `plan_digest`, requested `step`, `step_status`, `changes`, `first_affected_step`, and native proof work |
+| `rebuild` | latest attempt's `root`, `operation`, `exit_code`, `plan_digest`, `replaced`, requested `step`, `step_status`, `changes`, `first_affected_step`, and native proof work |
 | `diagnostic` | `severity`, `code`, `message`, `location` (`file`, `line`, `column`, `end_line`, `end_column` or `null`), `labels`, `notes` (`Diagnostic::to_json`) |
 | `text` | `text` |
-| `plan` | `root`, `operation`, `plan_digest`, `locked`, `packages`, `edges`, `toolchain`, `proof_profile`, `recipe`, `steps` |
-| `why` | `root`, `package`, `version`, `directory`, `source_digest`, `path_count`, `paths`, `edges`, `truncated`, `streamed` |
+| `plan` | `root`, `operation`, `plan_digest`, `approvals` (per command class: `commands`, `for`, `native_required`, `kernel_required`, `approval_digest`, `status` `measured`/`not-measured`/`unavailable`, `unmeasured`), `source_lock`, `locked`, `packages` (with `replaced`), `edges` (with `selected_source`, `replaced`), `replacements`, `toolchain`, `proof_profile`, `recipe`, `native_tools`, `steps`, `settings` (outside the plan) |
+| `plan-approval` | `--expect-plan`: `root`, `command`, `expected`, `actual` (`plan`: `approves`), `source_plan_digest`, `matched`, `complete`, `unmeasured`, `plan_file`, `compared_with` (`plan-file`/`build-history`/null), `changes` (`input`, `old`, `new`, `first_affected_step`) |
+| `why` | `root`, `package`, `version`, `directory`, `source_digest`, `pin`, `replaced`, `replacements`, `path_count`, `paths`, `edges`, `truncated`, `streamed` |
 | `why-path` | `root`, `package`, `path`. When `streamed` is true, each complete path follows the summary as one record. |
 | `check` | `package`, `core`, `sources`, `functions`, `spec_functions`, `lemmas`, `examples` |
 | `obligation` | `id`, `class`, `span`, `status`, `reason`, `proof` (prove; makotoc: `number`, `goal`, `claim`, `depends_on`) |

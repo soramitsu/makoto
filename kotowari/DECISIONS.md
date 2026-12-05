@@ -317,7 +317,49 @@ project owner.
   Kamotsu uses the safe descriptor-relative filesystem APIs from `rustix` to
   open package inputs and publish generated files under the chosen package.
 
-- **D-73. Check a release generation before reusing it.** The Ofuda digest names a
+- **D-69. A local replacement is total or refused.** Within one root a package name
+  selects one node, so `--replace NAME=DIR` substitutes that node on every declaration or
+  the command refuses before compiling. The graph is traversed again through the
+  replacement manifests and pruned before any check, so a replacement that the final graph
+  no longer reaches is unused even when the unreplaced graph names it. A pinned root
+  acquires nothing: every surviving declaration must select a replacement or a locked pin
+  whose version it admits. The plan binds each replacement's name, displaced source
+  identity (or `absent`) and new source identity, so a replaced plan never equals the
+  unreplaced one. Replaced graphs are never locked or published. A replaced build is
+  recorded as the latest attempt but never becomes the comparison baseline; the simpler
+  alternative to keeping a separate replaced history.
+
+- **D-70. One approval digest per command.** `--expect-plan` compares a digest of the
+  source plan digest and the identities of the native recipe and the Lean kernel, with an
+  explicit null for a tool the command never runs. Two digest kinds on the command line
+  (source and resolved) invited approving the wrong one; a single kind with the tools in
+  the record makes the wrong class a mismatch that names the class it belongs to. A
+  required identity that cannot be measured leaves the plan incomplete instead of null.
+  The native recipe measurement is kept for the process, so the command builds with the
+  identities it approved. The kernel identity is measured again by the proof run itself;
+  a kernel changed between the two is recorded in the Ofuda, not hidden.
+
+- **D-71. Plan records are recomputed, never trusted.** `plan --emit` writes every value
+  both digests are computed from. A record supplied with `--plan-file` names changed
+  inputs only after its own recomputed approval digest equals the approved digest, so a
+  stale or edited record cannot vouch for another plan. Without a record, a successful
+  build of the root in its advisory build history serves the same purpose.
+
+- **D-72. `plan` measures tools only on request.** On arm64 macOS a debug toolchain
+  measures the native recipe in about 2 s and the Lean kernel in about 8 s, against about
+  0.01 s for the rest of `plan`. `plan` therefore measures with `--resolve-tools`, and
+  whenever `--emit` or `--expect-plan` needs an identity. An executing command with
+  `--expect-plan` always measures what its class requires.
+
+- **D-73. Host settings are named, not hashed.** Cache locations, producer jobs and the
+  witness store budget come from the environment and are shown by `plan` as settings
+  outside the plan. None enters a digest because none can change a verdict; a shared
+  witness store can change evidence bytes, and the documentation says so. Inputs that can
+  change native bytes outside the recipe (`MAKOTO_BLST_PREFIX`, the fixed OpenSSL path of
+  checked host builds) are listed as open gaps in ch. 05 §2.3 rather than silently
+  accepted.
+
+- **D-74. Check a release generation before reusing it.** The Ofuda digest names a
   generation. On a repeated publication Kamotsu compares the installed tree with
   the freshly reproduced tree, including evidence, source sidecars and executable
   bits. An identical tree stays in place for readers. A difference refuses the
@@ -326,7 +368,7 @@ project owner.
   immutable path alongside the public link. A switch retains its immediate
   predecessor for readers and removes older generations.
 
-- **D-74. Preserve the meaning of a sibling path in a registry solve.** A path
+- **D-75. Preserve the meaning of a sibling path in a registry solve.** A path
   declares where the dependency lived in the author's checkout. Binding its target
   requires a reviewed lock entry held on this command, a registry range in the root
   manifest, the root's own identity, or an operator's exact `--pin NAME=VERSION`.
@@ -334,20 +376,20 @@ project owner.
   releases its held entry. Each operator pin must belong to the final selection at
   its exact version. Locks and dependency explanations retain the original path.
 
-- **D-75. Keep registry release identities permanent.** Each package name retains
+- **D-76. Keep registry release identities permanent.** Each package name retains
   its origin, and each published version retains its revision and tracked-file
   digest. For fetch and update, `--previous-index OLD` authenticates OLD against
   the lock digest and checks the entire earlier snapshot before acquisition. With
   the lock alone, Kamotsu reports how many locked records it checked and that the
   history of unselected versions was not checked.
 
-- **D-76. Bind registry notices to the snapshot.** Yanks govern new selections.
+- **D-77. Bind registry notices to the snapshot.** Yanks govern new selections.
   Advisory text travels with the release record and changes the snapshot digest.
   Audit reports both kinds of notice for a locked root. An update preview shows
   both selections against the same snapshot so its proposal captures the notices
   available at review time.
 
-- **D-77. Choose among admissible verified manifests.** An unavailable candidate
+- **D-78. Choose among admissible verified manifests.** An unavailable candidate
   leaves resolution indeterminate until its objects can be acquired. Failed
   authentication refuses the record. For authenticated candidates, a foreign
   toolchain, a binary in a library position, or a module ownership conflict can

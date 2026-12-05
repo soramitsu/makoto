@@ -83,7 +83,7 @@ fn real_main(args: Vec<String>) -> i32 {
     }
     let reporter = if command == "run" { Reporter::new(format).with_json_on_stderr() } else { Reporter::new(format) };
     let root = std::fs::canonicalize(&dir).unwrap_or(dir);
-    let ctx = Ctx { root, reporter: &reporter };
+    let ctx = Ctx::new(root, &reporter);
     match command.as_str() {
         "check" => kamotsu::commands::check::run(&ctx),
         "run" => kamotsu::commands::run::run(&ctx),

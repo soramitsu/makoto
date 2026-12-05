@@ -25,6 +25,7 @@
 //! | [`report`] | human and JSON output |
 //! | [`codes`] | `K` diagnostic codes |
 
+pub mod approval;
 pub mod certify;
 pub mod codes;
 pub mod commands;

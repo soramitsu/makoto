@@ -11,7 +11,7 @@ use serde_json::json;
 
 pub fn run(ctx: &Ctx, native: bool) -> i32 {
     let r = ctx.reporter;
-    let Some(pkg) = ctx.load() else { return FAILURE };
+    let Some(pkg) = ctx.load_for(crate::approval::Operation::test(native)) else { return FAILURE };
     let verified = match crate::compiler::check(ctx, &pkg) {
         Ok(verified) => verified,
         Err(status) => return status,

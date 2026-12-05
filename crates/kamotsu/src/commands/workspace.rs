@@ -111,10 +111,8 @@ pub fn run(ctx: &Ctx, requested: &[String], mut command: impl FnMut(&Ctx) -> i32
                 json!({"member": member, "root": root.display().to_string(), "phase": "start"}),
             );
         }
-        let member_ctx = Ctx {
-            root,
-            reporter: ctx.reporter,
-        };
+        // Members never inherit replacements or an approved plan: both name one root.
+        let member_ctx = Ctx::new(root, ctx.reporter);
         let status = command(&member_ctx);
         if ctx.reporter.format() == Format::Json {
             ctx.reporter.record("workspace-member", json!({"member": member, "root": member_ctx.root.display().to_string(), "phase": "finish", "exit_code": status}));

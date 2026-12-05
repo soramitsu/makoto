@@ -8,6 +8,9 @@
 pub(crate) mod graph;
 mod local;
 pub(crate) mod plan;
+mod replace;
+
+pub use replace::Replacement;
 
 use crate::codes;
 use makoto_base::{Diagnostic, Diagnostics, FileId, SourceMap, Span};
@@ -176,7 +179,7 @@ fn error(code: &str, msg: impl Into<String>) -> Diagnostic {
 /// Load the package at `root`: snapshot, manifest (with the toolchain check), policy file,
 /// front end, inventory and interface digests. Every error found is reported.
 pub fn load(root: &Path) -> Result<Package, LoadError> {
-    local::load(root, |_| {})
+    local::load(root)
 }
 
 /// Compile the captured lock and its objects. A pinned root can supply a local
@@ -186,10 +189,25 @@ pub(crate) fn load_from_sources(lock: &crate::sources::SourceLock, root: &Path, 
     local::compile_graph(root, graph)
 }
 
-/// Give the build recorder the inputs of the same immutable graph the compiler is about
-/// to consume, including when the front end subsequently rejects that source.
-pub(crate) fn load_observed(root: &Path, observe: impl FnOnce(&str, &plan::PlanInputs)) -> Result<Package, LoadError> {
-    local::load(root, |graph| observe(&graph.root, &plan::PlanInputs::from_graph(graph)))
+/// Why [`load_planned`] stopped.
+pub(crate) enum Stopped {
+    /// Discovery or the compiler front end rejected the sources.
+    Load(LoadError),
+    /// The gate refused the plan and reported why.
+    Refused,
+}
+
+/// Discover the root's graph with the requested replacements, let `gate` inspect the
+/// exact graph the compiler is about to consume, and only then compile it. The gate
+/// runs before any generator replay, proof search or native tool.
+pub(crate) fn load_planned(
+    root: &Path,
+    replacements: &[Replacement],
+    gate: impl FnOnce(&graph::Graph) -> Result<(), ()>,
+) -> Result<Package, Stopped> {
+    let graph = graph::discover_replaced(root, replacements).map_err(Stopped::Load)?;
+    gate(&graph).map_err(|()| Stopped::Refused)?;
+    local::compile_graph(root, graph).map_err(Stopped::Load)
 }
 
 fn read_metadata(snapshot: &Snapshot, map: &mut SourceMap, diags: &mut Diagnostics) -> (Option<Manifest>, Option<Policy>) {

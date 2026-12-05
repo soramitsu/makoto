@@ -15,9 +15,11 @@ pub mod run;
 pub mod test;
 pub mod workspace;
 
-use crate::package::{load, Package};
+use crate::approval::{Operation, Request};
+use crate::codes;
+use crate::package::{load, Package, Stopped};
 use crate::report::Reporter;
-use makoto_base::{Diagnostics, SourceMap};
+use makoto_base::{Diagnostic, Diagnostics, SourceMap, Span};
 use std::path::{Path, PathBuf};
 
 /// Success.
@@ -39,6 +41,16 @@ pub struct Ctx<'a> {
     /// The package directory.
     pub root: PathBuf,
     pub reporter: &'a Reporter,
+    /// Local replacements and the approved plan given on the command line. Only the
+    /// commands that build a root's plan consult it ([`Ctx::load_for`]); others ignore it.
+    pub request: Request,
+}
+
+impl<'a> Ctx<'a> {
+    /// A context with no replacement and no plan approval.
+    pub fn new(root: PathBuf, reporter: &'a Reporter) -> Self {
+        Self { root, reporter, request: Request::default() }
+    }
 }
 
 impl Ctx<'_> {
@@ -65,6 +77,44 @@ impl Ctx<'_> {
             Err(e) => {
                 self.reporter.diagnostics(&e.diagnostics, &e.map);
                 self.reporter.status("Makotoc", "the package did not pass the checks");
+                None
+            }
+        }
+    }
+
+    /// Load the root for `op` with the requested replacements and plan approval. The plan
+    /// gate runs on the discovered graph before the compiler consumes it, so a refusal
+    /// happens before any generator replay, proof search, replay or native compile.
+    pub(crate) fn load_for(&self, op: Operation) -> Option<Package> {
+        let mut reached = false;
+        let result = crate::package::load_planned(&self.root, &self.request.replace, |graph| {
+            reached = true;
+            match &self.request.expect {
+                Some(_) => crate::approval::gate(self, op, &crate::package::plan::PlanInputs::from_graph(graph)).map(drop),
+                None => Ok(()),
+            }
+        });
+        self.report_planned(result, reached)
+    }
+
+    /// Report a planned load. A plan that stopped before the gate is incomplete and can
+    /// never satisfy `--expect-plan`.
+    pub(crate) fn report_planned(&self, result: Result<Package, Stopped>, gated: bool) -> Option<Package> {
+        match result {
+            Ok(pkg) => self.report_load(Ok(pkg)),
+            Err(Stopped::Refused) => None,
+            Err(Stopped::Load(error)) => {
+                self.report_load(Err(error));
+                if self.request.expect.is_some() && !gated {
+                    self.reporter.diagnostic(
+                        &Diagnostic::error(
+                            codes::PLAN_NOT_APPROVED,
+                            Span::DUMMY,
+                            "the plan of this root is incomplete, so it cannot satisfy --expect-plan; nothing was built",
+                        ),
+                        &SourceMap::new(),
+                    );
+                }
                 None
             }
         }
