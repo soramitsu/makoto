@@ -755,6 +755,76 @@ project owner.
   floor run can be matched with the closure a compatibility certificate names.
 <!-- end milestone 8, package B -->
 
+<!-- milestone 8, package D: compatibility labels and update policy (D-140 to D-148) -->
+- **D-140. A row for every changed common pin.** An update preview makes a compatibility
+  row for each name that both selections hold whose Git pin or selected version differs,
+  whatever the reason: a named or forced move, a downgrade, or another commit of the same
+  version. The test is on the pins, not on the proposal's outcome records, so no change
+  of source escapes it. A repin whose closure does not change (a README edit) still has a
+  row and still needs a certificate for its pair. Rejected: labeling equal closures
+  compatible without a certificate; a label states what replayed certificates establish.
+  An introduction or a removal has no pair and keeps its existing record.
+
+- **D-141. Both sides are the actual selections.** Each side is `frozen::project` of the
+  starting or the proposed lock at that package: the subgraph that the consumer compiles,
+  with its own transitive pins. A certificate issued for the same two releases over other
+  transitive pins names other closure identities and does not label the row. Every row
+  carries both identities, also when unchecked, so that the operator can certify exactly
+  that pair. Rejected: keying certificates by name and version, which would let a
+  certificate vouch for a dependency selection it never compiled.
+
+- **D-142. Transitions between a pin and an editable directory.** Both legs have a row.
+  Registry to editable freezes the proposed side from the buffers the update captured:
+  the package and what it reaches in the proposed mixed graph, so equal compiler-read
+  files give the registry release's own identity. Editable to registry has no starting
+  side, because the starting side has no snapshot of editable sources (D-105), and the row
+  is unchecked with that reason. Rejected: reading the editable directory a second time,
+  which could label sources other than the ones the proposal reviewed.
+
+- **D-143. A side that cannot be frozen is unchecked, not an error.** A failed projection
+  gives a null closure and an unchecked row whose reason is the projection's message. Only
+  `label`'s own error, two valid certificates with different verdicts (`K0211`), fails the
+  preview, with that diagnostic unchanged. Rejected: failing the preview, which would block
+  an update that no policy requires certification for. A requiring root still refuses the
+  row.
+
+- **D-144. `require_certified` is not package policy.** `[updates] require_certified` is
+  read into `ofuda::policy::UpdatePolicy`, separately from `Policy`. It never enters
+  `Policy`, its canonical encoding or digest, or an Ofuda, and it is never composed with a
+  dependency's file. A verifier policy that contains the table is refused with `O0202`.
+  Rejected: the earlier draft that made it a package-policy key composed by OR. A
+  dependency would then impose its preference on its consumers' updates, and the key would
+  have entered the policy that releases and verification evaluate.
+
+- **D-145. Whose requirement applies.** The consuming root's: its captured `Kotowari.toml`
+  for an editable root, and both endpoints' files when a pinned root itself moves, either
+  requirement sufficing. Rejected: only the proposed endpoint, which would let an update
+  lift the requirement in the step it governs, and only the starting endpoint, which would
+  ignore a root that adopts the requirement together with its own new release.
+
+- **D-146. Schema v3 binds the labels and the decision.** The review gains `compatibility`,
+  `require_certified` and `apply_allowed`, and the digest is
+  `H("makoto.source-update.v3", review)`. `--apply` recomputes rows, labels, certificate
+  digests and the policy decision, compares the digest, and only then applies the policy
+  and the existing guarded install. A digest mismatch keeps its message (`K0003`); a policy
+  refusal is one `K0012` per refused row, exit 1, before anything is installed. A preview
+  that the policy blocks still succeeds with `apply_allowed: false`, so the operator sees
+  what to certify. Rejected: trusting labels recorded at preview time, which a removed or
+  replaced certificate would make stale.
+
+- **D-147. Where certificates are found.** `--cert-dir DIR` on both `--preview` and
+  `--apply`, relative to the invocation directory, defaulting to
+  `target/kamotsu/compat/v1` under the control directory, where `compat` publishes. The
+  apply needs the same directory as the preview, as it needs the same `--pin` options: a
+  different directory can give different labels and so a different digest. A missing
+  directory holds no certificate.
+
+- **D-148. Words and codes.** Human output says certified compatible, certified
+  incompatible and unchecked, with the deciding certificate or the reason, and the two
+  closure identities (`unavailable` for a missing side). `K0012` is the code the contract
+  allocated for the policy refusal; `O0202` is the next free policy-file code.
+<!-- end milestone 8, package D -->
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

@@ -5,6 +5,8 @@ use super::{
     store, RegistrySelection, SourceLock, LOCK_FILE,
 };
 use crate::commands::{Ctx, FAILURE, SUCCESS};
+use crate::compat::{Label, Labeled};
+use crate::package::frozen::{self, Frozen};
 use crate::package::{graph::{self, Graph}, plan::source_digest};
 use crate::report::Format;
 use makoto_base::{digest, to_canonical, Diagnostic, Digest, DigestKind, SourceMap, Span};
@@ -902,17 +904,30 @@ pub fn update(
     apply: Option<&str>,
     online: bool,
 ) -> i32 {
-    update_from(ctx, packages, SourceFile::Catalog(catalog), apply, online)
+    update_from(ctx, packages, SourceFile::Catalog(catalog), apply, None, online)
 }
 
+/// `cert_dir` is where the preview looks for compatibility certificates, by default
+/// `<CONTROL>/target/kamotsu/compat/v1`.
 pub fn update_from(
     ctx: &Ctx,
     packages: &BTreeSet<String>,
     source: SourceFile<'_>,
     apply: Option<&str>,
+    cert_dir: Option<&Path>,
     online: bool,
 ) -> i32 {
-    result(ctx, update_pin(ctx, packages, source, apply, online))
+    let cert_dir = cert_dir.map_or_else(|| ctx.root.join(CERT_DIR), Path::to_path_buf);
+    match update_pin(ctx, packages, source, apply, &cert_dir, online) {
+        Ok(()) => SUCCESS,
+        Err(Stop::Message(message)) => result(ctx, Err(message)),
+        Err(Stop::Diagnostics(diagnostics)) => {
+            for diagnostic in &diagnostics {
+                ctx.reporter.diagnostic(diagnostic, &SourceMap::new());
+            }
+            FAILURE
+        }
+    }
 }
 
 fn dropped_target(name: &str, root: &str) -> String {
@@ -926,13 +941,14 @@ fn update_pin(
     packages: &BTreeSet<String>,
     source: SourceFile<'_>,
     apply: Option<&str>,
+    cert_dir: &Path,
     online: bool,
-) -> Result<(), String> {
+) -> Result<(), Stop> {
     let control = &ctx.root;
     let old = SourceLock::read_optional(control)?
         .ok_or_else(|| format!("no {LOCK_FILE} for {}; run fetch first", control.display()))?;
     if old.is_editable() {
-        return update_editable(ctx, &old, packages, source, apply, online);
+        return update_editable(ctx, &old, packages, source, apply, cert_dir, online);
     }
     if packages.is_empty() {
         return Err("name at least one package of the source lock to update".into());
@@ -942,7 +958,8 @@ fn update_pin(
             return Err(format!(
                 "package `{package}` is outside the source closure of `{}`",
                 old.root
-            ));
+            )
+            .into());
         }
     }
     let available = source.read_snapshot(ctx, Some(&old))?;
@@ -988,7 +1005,8 @@ fn update_pin(
                     return Err(format!(
                         "no proposed pin for `{package}` in {}",
                         catalog.display()
-                    ));
+                    )
+                    .into());
                 }
             }
             let lock = SourceLock::resolve(&old.root, |name| {
@@ -1015,7 +1033,7 @@ fn update_pin(
                 Ok((pin.clone(), object.node(name)?))
             })?;
             if let Some(name) = packages.iter().find(|n| !lock.packages.contains_key(*n)) {
-                return Err(dropped_target(name, &old.root));
+                return Err(dropped_target(name, &old.root).into());
             }
             (before, lock, Vec::new())
         }
@@ -1029,11 +1047,19 @@ fn update_pin(
         &every_node(&after),
         &passed,
     )?;
-    conclude(ctx, &old, &new, review, source, &available, &passed, apply)
+    // The pinned root is the consuming root; when it moves, either endpoint's policy applies.
+    let gate = Gate {
+        rows: compatibility(&old, &new, &location, None, &|from, to| {
+            crate::compat::label(from, to, cert_dir)
+        })?,
+        require_certified: require_certified(&[&before.nodes[&old.root], &after.nodes[&new.root]])?,
+    };
+    conclude(ctx, &old, &new, review, source, &available, &passed, &gate, apply)
 }
 
-/// Bind continuity coverage, operator pins and both selections' findings into the
-/// proposal digest, and install the proposed lock when `apply` names that digest.
+/// Bind continuity coverage, operator pins, both selections' findings, the compatibility
+/// rows and the update policy's decision into the proposal digest, and install the
+/// proposed lock when `apply` names that digest and the policy admits it.
 #[allow(clippy::too_many_arguments)]
 fn conclude(
     ctx: &Ctx,
@@ -1043,8 +1069,10 @@ fn conclude(
     source: SourceFile<'_>,
     available: &Available<'_>,
     passed: &[Bypass],
+    gate: &Gate,
     apply: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), Stop> {
+    gate.record(&mut review);
     if let Some(coverage) = source.coverage(old) {
         review["registry_coverage"] = json!(coverage);
     }
@@ -1062,11 +1090,15 @@ fn conclude(
         review["registry_findings"] = json!(findings);
     }
     let canonical =
-        to_canonical(&json!(["makoto.source-update.v2", review])).map_err(|e| e.to_string())?;
+        to_canonical(&json!([PROPOSAL_TAG, review])).map_err(|e| e.to_string())?;
     let id = digest(DigestKind::Source, canonical.as_bytes()).to_string();
     if let Some(expected) = apply {
         if expected != id {
-            return Err(format!("update proposal differs from reviewed digest {expected}; current proposal is {id}; run --preview again"));
+            return Err(format!("update proposal differs from reviewed digest {expected}; current proposal is {id}; run --preview again").into());
+        }
+        // The reviewed proposal records the policy's decision; refuse before installing.
+        if !gate.apply_allowed() {
+            return Err(Stop::Diagnostics(gate.refusals()));
         }
         install(&ctx.root, Some(old), new)?;
     }
@@ -1284,25 +1316,29 @@ fn update_editable(
     packages: &BTreeSet<String>,
     source: SourceFile<'_>,
     apply: Option<&str>,
+    cert_dir: &Path,
     online: bool,
-) -> Result<(), String> {
+) -> Result<(), Stop> {
     let control = &ctx.root;
     let SourceFile::Index { path: file, .. } = source else {
         return Err(format!(
             "{LOCK_FILE} format 3 is a registry selection; update the editable root with --index FILE"
-        ));
+        )
+        .into());
     };
     for package in packages {
         if old.editable.binary_search(package).is_ok() {
             return Err(format!(
                 "package `{package}` is editable in {LOCK_FILE}: its sources are read in place and it has no pin to update"
-            ));
+            )
+            .into());
         }
         if !old.packages.contains_key(package) {
             return Err(format!(
                 "package `{package}` is outside the source closure of `{}`",
                 old.root
-            ));
+            )
+            .into());
         }
     }
     let editable = graph::editable_for_fetch(control, None).map_err(render)?;
@@ -1311,21 +1347,24 @@ fn update_editable(
         return Err(format!(
             "{} declares package `{}` but {LOCK_FILE} selects root `{}`; another root needs a fresh selection: remove {LOCK_FILE} and run `kamotsu fetch --index FILE --expect-index DIGEST`",
             base.join("Kamotsu.toml").display(), editable.root, old.root
-        ));
+        )
+        .into());
     }
     for package in packages {
         if let Some(node) = editable.nodes.get(package) {
             return Err(format!(
                 "update target `{package}` is editable at {}; update without naming `{package}`, and the proposal reports its transition",
                 node.directory.join("Kamotsu.toml").display()
-            ));
+            )
+            .into());
         }
     }
     let declarations = Declarations::read(old, &editable, &base);
     if packages.is_empty() && declarations.is_empty() {
         return Err(format!(
             "the source requests of the editable closure match {LOCK_FILE}, so there is nothing to reconcile\n  name the packages to move: `kamotsu update NAME... --index FILE --preview`"
-        ));
+        )
+        .into());
     }
     let available = source.read_snapshot(ctx, Some(old))?;
     let Available::Registry(index, pins) = &available else {
@@ -1376,7 +1415,14 @@ fn update_editable(
             })
         })
         .collect::<Vec<_>>());
-    conclude(ctx, old, &new, review, source, &available, &passed, apply)
+    // The editable root is the consuming root. It has no pin, so its current file applies.
+    let gate = Gate {
+        rows: compatibility(old, &new, &store(control), Some(&after), &|from, to| {
+            crate::compat::label(from, to, cert_dir)
+        })?,
+        require_certified: require_certified(&[&after.nodes[&after.root]])?,
+    };
+    conclude(ctx, old, &new, review, source, &available, &passed, &gate, apply)
 }
 
 fn report_update(
@@ -1556,6 +1602,7 @@ fn report_update(
             str(&package["policy"])
         ));
     }
+    report_compatibility(ctx, review);
     text(format!(
         "Proof impact pending goal regeneration.\nProposal {}\n",
         str(&review["proposal_digest"])
@@ -1581,3 +1628,490 @@ fn request_text(request: &Value) -> String {
         _ => "absent".into(),
     }
 }
+
+// -- compatibility labels and update policy (milestone 8, package D) --
+
+/// The domain tag of a proposal digest, `H(PROPOSAL_TAG, review)`. Version 3 binds the
+/// compatibility rows and the update policy's decision, so a digest reviewed under v2 no
+/// longer applies.
+const PROPOSAL_TAG: &str = "makoto.source-update.v3";
+
+/// Where an update looks for compatibility certificates without `--cert-dir`, relative to
+/// the control directory. It is also where `kamotsu compat` publishes them by default.
+const CERT_DIR: &str = "target/kamotsu/compat/v1";
+
+/// Why an update stopped: a reason, reported as one `K0003` diagnostic, or diagnostics that
+/// keep their own codes (`K0012` from the update policy, `K0211` from the labels).
+enum Stop {
+    Message(String),
+    Diagnostics(Vec<Diagnostic>),
+}
+
+impl From<String> for Stop {
+    fn from(message: String) -> Self {
+        Stop::Message(message)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(message: &str) -> Self {
+        Stop::Message(message.to_owned())
+    }
+}
+
+impl From<Diagnostic> for Stop {
+    fn from(diagnostic: Diagnostic) -> Self {
+        Stop::Diagnostics(vec![diagnostic])
+    }
+}
+
+/// One package whose pin or version the proposal changes, and what the replayed
+/// compatibility certificates establish for its pair of closures.
+struct Row {
+    package: String,
+    old_version: Option<String>,
+    new_version: Option<String>,
+    /// The closure identity of each side, absent for a side that cannot be frozen.
+    from: Option<Digest>,
+    to: Option<Digest>,
+    labeled: Labeled,
+}
+
+impl Row {
+    fn to_json(&self) -> Value {
+        json!({
+            "package": self.package,
+            "old_version": self.old_version,
+            "new_version": self.new_version,
+            "from": self.from,
+            "to": self.to,
+            "label": self.labeled.label.as_str(),
+            "certificate": self.labeled.certificate,
+            "reason": self.labeled.reason,
+        })
+    }
+}
+
+/// One side of a changed package: its frozen closure, or why it has none.
+enum Endpoint {
+    Frozen(Frozen),
+    Unavailable(String),
+}
+
+impl Endpoint {
+    fn id(&self) -> Option<Digest> {
+        match self {
+            Endpoint::Frozen(frozen) => Some(frozen.id),
+            Endpoint::Unavailable(_) => None,
+        }
+    }
+
+    fn version(&self) -> Option<String> {
+        match self {
+            Endpoint::Frozen(frozen) => Some(frozen.closure.version.clone()),
+            Endpoint::Unavailable(_) => None,
+        }
+    }
+
+    /// The pinned package `name` of `lock` with everything it reaches, rooted at it: the
+    /// projection that `kamotsu compat --subject NAME` makes of a control directory.
+    fn pinned(lock: &SourceLock, objects: &Path, name: &str, side: &str) -> Endpoint {
+        match frozen::project(lock, objects, name) {
+            Ok(frozen) => Endpoint::Frozen(frozen),
+            Err(diagnostics) => Endpoint::Unavailable(format!(
+                "cannot freeze the {side} closure of {name}: {}",
+                diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>().join("; ")
+            )),
+        }
+    }
+
+    /// The editable package `name` of the proposed graph with everything it reaches, rooted
+    /// at it: the buffers this update captured, never a second reading of the directory.
+    fn editable(graph: &Graph, name: &str) -> Endpoint {
+        if !graph.nodes.contains_key(name) {
+            return Endpoint::Unavailable(format!("{name} is not in the proposed graph"));
+        }
+        let mut reached = BTreeSet::new();
+        let mut pending = vec![name];
+        while let Some(next) = pending.pop() {
+            if reached.insert(next.to_owned()) {
+                if let Some(node) = graph.nodes.get(next) {
+                    pending.extend(node.edges.iter().map(|edge| edge.package.as_str()));
+                }
+            }
+        }
+        let mut closure = graph.clone();
+        closure.retain(|package| reached.contains(package));
+        closure.root = name.to_owned();
+        closure.source_lock = None;
+        Endpoint::Frozen(Frozen::new(closure))
+    }
+}
+
+/// A row for every package of both complete selections, pinned or editable, whose pin or
+/// version changes or that moves between a registry pin and an editable directory: forced
+/// moves, downgrades and same-version repins included. A name absent from one selection is
+/// an introduction or a removal and has no row, and a package editable on both sides has no
+/// pin and no row. A pinned side is projected from its lock and the authenticated objects;
+/// an editable side is cut from `proposed`, the proposed graph of an editable root; an
+/// earlier editable side was never recorded. Only two frozen sides are labeled. Rows are
+/// sorted by package name. An error of `label` (two valid certificates that disagree) stops
+/// the update.
+fn compatibility(
+    old: &SourceLock,
+    new: &SourceLock,
+    objects: &Path,
+    proposed: Option<&Graph>,
+    label: &dyn Fn(&Frozen, &Frozen) -> Result<Labeled, Diagnostic>,
+) -> Result<Vec<Row>, Diagnostic> {
+    let selected = |lock: &SourceLock| -> BTreeSet<String> {
+        lock.packages.keys().chain(&lock.editable).cloned().collect()
+    };
+    let version = |lock: &SourceLock, name: &str| {
+        lock.registry.as_ref().and_then(|selection| selection.versions.get(name).cloned())
+    };
+    let mut rows = Vec::new();
+    for name in selected(old).intersection(&selected(new)) {
+        let name = name.as_str();
+        let (was, is) = (old.packages.get(name), new.packages.get(name));
+        let changed = match (was, is) {
+            (Some(a), Some(b)) => a != b || version(old, name) != version(new, name),
+            (None, None) => false,
+            _ => true,
+        };
+        if !changed {
+            continue;
+        }
+        let from = match was {
+            Some(_) => Endpoint::pinned(old, objects, name, "starting"),
+            None => Endpoint::Unavailable(format!(
+                "{name} was editable, and {LOCK_FILE} records no snapshot of its earlier sources"
+            )),
+        };
+        let to = match (is, proposed) {
+            (Some(_), _) => Endpoint::pinned(new, objects, name, "proposed"),
+            (None, Some(graph)) => Endpoint::editable(graph, name),
+            (None, None) => Endpoint::Unavailable(format!("{name} is editable in the proposed selection")),
+        };
+        let labeled = match (&from, &to) {
+            (Endpoint::Frozen(a), Endpoint::Frozen(b)) => label(a, b)?,
+            (Endpoint::Unavailable(reason), _) | (_, Endpoint::Unavailable(reason)) => Labeled {
+                label: Label::Unchecked,
+                certificate: None,
+                reason: Some(reason.clone()),
+            },
+        };
+        rows.push(Row {
+            package: name.to_owned(),
+            old_version: version(old, name).or_else(|| from.version()),
+            new_version: version(new, name).or_else(|| to.version()),
+            from: from.id(),
+            to: to.id(),
+            labeled,
+        });
+    }
+    Ok(rows)
+}
+
+/// `[updates] require_certified` of the consuming root, read from the captured
+/// `Kotowari.toml` of each given root snapshot: the starting and the proposed one when a
+/// pinned root moves, so that either endpoint's requirement applies.
+fn require_certified(roots: &[&graph::Node]) -> Result<bool, String> {
+    let mut required = false;
+    for node in roots {
+        let Some(bytes) = node.snapshot.get("Kotowari.toml") else {
+            continue;
+        };
+        let path = node.directory.join("Kotowari.toml").display().to_string();
+        let text = std::str::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8"))?;
+        let mut map = SourceMap::new();
+        let file = map.add(path, text);
+        let policy =
+            ofuda::policy::parse_update_policy(text, file).map_err(|d| d.render(&map))?;
+        required |= policy.require_certified;
+    }
+    Ok(required)
+}
+
+/// The compatibility rows of a proposal and the consuming root's update policy.
+struct Gate {
+    rows: Vec<Row>,
+    require_certified: bool,
+}
+
+impl Gate {
+    /// Without `require_certified` the policy admits every proposal; with it, a proposal
+    /// whose every row is `certified_compatible`. A proposal without rows is admitted.
+    fn apply_allowed(&self) -> bool {
+        !self.require_certified
+            || self.rows.iter().all(|row| row.labeled.label == Label::CertifiedCompatible)
+    }
+
+    /// The fields `compatibility`, `require_certified` and `apply_allowed` of a proposal.
+    fn record(&self, review: &mut Value) {
+        review["compatibility"] = Value::Array(self.rows.iter().map(Row::to_json).collect());
+        review["require_certified"] = json!(self.require_certified);
+        review["apply_allowed"] = json!(self.apply_allowed());
+    }
+
+    /// One `K0012` refusal for each row that the policy does not admit.
+    fn refusals(&self) -> Vec<Diagnostic> {
+        let side = |id: Option<Digest>| id.map_or_else(|| "unavailable".to_owned(), |d| d.to_string());
+        self.rows
+            .iter()
+            .filter(|row| row.labeled.label != Label::CertifiedCompatible)
+            .map(|row| {
+                let message = format!(
+                    "update requires certified compatibility for {}: {}",
+                    row.package,
+                    spoken(row.labeled.label)
+                );
+                let mut diagnostic =
+                    Diagnostic::error(crate::codes::UPDATE_NOT_CERTIFIED, Span::DUMMY, message)
+                        .with_note(format!("closures {} → {}", side(row.from), side(row.to)));
+                if let Some(reason) = &row.labeled.reason {
+                    diagnostic = diagnostic.with_note(reason.clone());
+                }
+                diagnostic.with_note(
+                    "the consuming root's Kotowari.toml sets [updates] require_certified = true; nothing was installed",
+                )
+            })
+            .collect()
+    }
+}
+
+/// A label in the words of the reference.
+fn spoken(label: Label) -> &'static str {
+    match label {
+        Label::CertifiedCompatible => "certified compatible",
+        Label::CertifiedIncompatible => "certified incompatible",
+        Label::Unchecked => "unchecked",
+    }
+}
+
+/// The human lines of the compatibility rows and of the update policy's decision.
+fn report_compatibility(ctx: &Ctx, review: &Value) {
+    let text = |line: String| ctx.reporter.text(line);
+    let str = |value: &Value, absent: &str| value.as_str().unwrap_or(absent).to_owned();
+    for row in review["compatibility"].as_array().into_iter().flatten() {
+        let label = [Label::CertifiedCompatible, Label::CertifiedIncompatible, Label::Unchecked]
+            .into_iter()
+            .find(|label| row["label"] == label.as_str())
+            .unwrap_or(Label::Unchecked);
+        let detail = match label {
+            Label::Unchecked => format!(": {}", str(&row["reason"], "no reason given")),
+            _ => format!(" by certificate {}", str(&row["certificate"], "unknown")),
+        };
+        text(format!(
+            "Compatibility {} {} → {}  {}{detail}\n  closures {} → {}\n",
+            str(&row["package"], ""),
+            str(&row["old_version"], "editable"),
+            str(&row["new_version"], "editable"),
+            spoken(label),
+            str(&row["from"], "unavailable"),
+            str(&row["to"], "unavailable"),
+        ));
+    }
+    if review["require_certified"] == true {
+        text(if review["apply_allowed"] == true {
+            "Update policy requires certified compatibility: every changed package is certified compatible.\n".into()
+        } else {
+            "Update policy requires certified compatibility: --apply is refused until every changed package is certified compatible.\n".into()
+        });
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use crate::package::graph::DependencyRequest;
+    use objects::Pin;
+    use std::cell::RefCell;
+
+    fn manifest(name: &str, version: &str, deps: &[&str]) -> String {
+        let mut text = format!(
+            "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2027\"\n\n\
+             [toolchain]\nmakoto = \"0.1.0\"\n\n[library]\nmodules = [\"{name}\"]\n\n[dependencies]\n"
+        );
+        for dep in deps {
+            text.push_str(&format!("{dep} = {{ path = \"../{dep}\" }}\n"));
+        }
+        text
+    }
+
+    /// Publish a package's files under the store with the tracked-file digest an
+    /// acquisition records, and return its pin.
+    fn object(store: &Path, name: &str, version: &str, deps: &[&str], extra: &[(&str, &str)]) -> Pin {
+        use sha2::{Digest as _, Sha256};
+        let mut files = BTreeMap::from([
+            ("Kamotsu.toml".to_owned(), manifest(name, version, deps)),
+            (format!("src/{name}.mkt"), String::new()),
+        ]);
+        files.extend(extra.iter().map(|(path, text)| (path.to_string(), text.to_string())));
+        let mut hash = Sha256::new();
+        for (path, text) in &files {
+            hash.update(b"100644 ");
+            hash.update(path.as_bytes());
+            hash.update([0]);
+            hash.update(Sha256::digest(text.as_bytes()));
+        }
+        let sha256 = format!("{:x}", hash.finalize());
+        for (path, text) in &files {
+            let file = store.join(&sha256).join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        Pin { url: format!("https://github.com/example/{name}.git"), revision: "a".repeat(40), sha256 }
+    }
+
+    /// A format 1 lock of `(name, pin, path dependencies)` rooted at `app`.
+    fn lock(packages: &[(&str, &Pin, &[&str])]) -> SourceLock {
+        let edges = packages
+            .iter()
+            .map(|(name, _, deps)| {
+                let requests = deps
+                    .iter()
+                    .map(|dep| (dep.to_string(), DependencyRequest::Path(format!("../{dep}"))))
+                    .collect();
+                (name.to_string(), requests)
+            })
+            .collect();
+        let pins = packages.iter().map(|(name, pin, _)| (name.to_string(), (*pin).clone())).collect();
+        SourceLock::new("app", pins, edges, None).unwrap()
+    }
+
+    fn unchecked() -> Labeled {
+        Labeled { label: Label::Unchecked, certificate: None, reason: Some("no certificate".into()) }
+    }
+
+    /// A row for each common package whose pin changes, sorted, with the closure ids of
+    /// both actual selections; the labeler sees exactly those pairs; introductions and
+    /// removals have no row.
+    #[test]
+    fn rows_cover_exactly_the_changed_common_pins() {
+        let tmp = crate::native::WorkDir::create(&std::env::temp_dir()).unwrap();
+        let store = tmp.path().join("objects");
+        fs::create_dir(&store).unwrap();
+        let leaf = object(&store, "leaf", "1.0.0", &[], &[]);
+        let next = object(&store, "leaf", "1.1.0", &[], &[]);
+        let stable = object(&store, "stable", "1.0.0", &[], &[]);
+        // The same version with a tracked file the compiler does not read: a repin.
+        let repinned = object(&store, "stable", "1.0.0", &[], &[("README", "documentation\n")]);
+        let gone = object(&store, "gone", "1.0.0", &[], &[]);
+        let extra = object(&store, "extra", "1.0.0", &[], &[]);
+        let app = object(&store, "app", "1.0.0", &["gone", "leaf", "stable"], &[]);
+        let app2 = object(&store, "app", "1.0.0", &["extra", "leaf", "stable"], &[]);
+        let old = lock(&[
+            ("app", &app, &["gone", "leaf", "stable"]),
+            ("gone", &gone, &[]),
+            ("leaf", &leaf, &[]),
+            ("stable", &stable, &[]),
+        ]);
+        let new = lock(&[
+            ("app", &app2, &["extra", "leaf", "stable"]),
+            ("extra", &extra, &[]),
+            ("leaf", &next, &[]),
+            ("stable", &repinned, &[]),
+        ]);
+        let seen = RefCell::new(Vec::new());
+        let rows = compatibility(&old, &new, &store, None, &|from, to| {
+            seen.borrow_mut().push((from.closure.root.clone(), from.id, to.id));
+            Ok(unchecked())
+        })
+        .unwrap();
+        let id = |lock: &SourceLock, name: &str| frozen::project(lock, &store, name).unwrap().id;
+        let names: Vec<_> = rows.iter().map(|row| row.package.as_str()).collect();
+        assert_eq!(names, ["app", "leaf", "stable"]);
+        for row in &rows {
+            assert_eq!(row.from, Some(id(&old, &row.package)), "{}", row.package);
+            assert_eq!(row.to, Some(id(&new, &row.package)), "{}", row.package);
+            assert_eq!(row.labeled, unchecked());
+        }
+        assert_eq!(
+            *seen.borrow(),
+            rows.iter().map(|row| (row.package.clone(), row.from.unwrap(), row.to.unwrap())).collect::<Vec<_>>()
+        );
+        assert_ne!(rows[1].from, rows[1].to);
+        assert_eq!((rows[1].old_version.as_deref(), rows[1].new_version.as_deref()), (Some("1.0.0"), Some("1.1.0")));
+        // The README is not compiled, so the repin keeps the closure and still has a row.
+        assert_eq!(rows[2].from, rows[2].to);
+        assert_eq!((rows[2].old_version.as_deref(), rows[2].new_version.as_deref()), (Some("1.0.0"), Some("1.0.0")));
+        // The root's closure holds what it reaches on each side.
+        let root = frozen::project(&new, &store, "app").unwrap();
+        assert_eq!(root.closure.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["app", "extra", "leaf", "stable"]);
+        assert!(compatibility(&old, &old, &store, None, &|_, _| panic!("no changed pin")).unwrap().is_empty());
+    }
+
+    /// Two valid certificates with different verdicts stop the preview with the labeler's
+    /// diagnostic; a side that cannot be frozen gives an unchecked row without calling it.
+    #[test]
+    fn a_label_error_stops_and_an_unfrozen_side_is_unchecked() {
+        let tmp = crate::native::WorkDir::create(&std::env::temp_dir()).unwrap();
+        let store = tmp.path().join("objects");
+        fs::create_dir(&store).unwrap();
+        let leaf = object(&store, "leaf", "1.0.0", &[], &[]);
+        let next = object(&store, "leaf", "1.1.0", &[], &[]);
+        let app = object(&store, "app", "1.0.0", &["leaf"], &[]);
+        let old = lock(&[("app", &app, &["leaf"]), ("leaf", &leaf, &[])]);
+        let new = lock(&[("app", &app, &["leaf"]), ("leaf", &next, &[])]);
+        // `K0211` is package C's code; the stub labeler never returns it.
+        let conflict = || {
+            Diagnostic::error("K0211", Span::DUMMY, "compatibility certificate rejected: conflicting valid verdicts")
+        };
+        let error = compatibility(&old, &new, &store, None, &|_, _| Err(conflict())).err().unwrap();
+        assert_eq!(error, conflict());
+        fs::remove_dir_all(store.join(&next.sha256)).unwrap();
+        let rows = compatibility(&old, &new, &store, None, &|_, _| panic!("one side is unavailable")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].from, Some(frozen::project(&old, &store, "leaf").unwrap().id));
+        assert_eq!(rows[0].to, None);
+        assert_eq!(rows[0].new_version, None);
+        assert_eq!(rows[0].labeled.label, Label::Unchecked);
+        let reason = rows[0].labeled.reason.as_deref().unwrap();
+        assert!(reason.starts_with("cannot freeze the proposed closure of leaf: "), "{reason}");
+    }
+
+    /// The policy admits a proposal when it does not require certification, or when every
+    /// row is certified compatible; each other row is one `K0012` refusal.
+    #[test]
+    fn the_gate_admits_only_certified_compatible_rows_when_required() {
+        let row = |package: &str, label: Label| Row {
+            package: package.into(),
+            old_version: Some("1.0.0".into()),
+            new_version: Some("1.1.0".into()),
+            from: Some(digest(DigestKind::Source, b"old")),
+            to: Some(digest(DigestKind::Source, package.as_bytes())),
+            labeled: Labeled {
+                label,
+                certificate: (label != Label::Unchecked).then(|| digest(DigestKind::Source, b"certificate")),
+                reason: (label == Label::Unchecked).then(|| "no certificate".to_owned()),
+            },
+        };
+        let mixed = || vec![row("a", Label::CertifiedCompatible), row("b", Label::CertifiedIncompatible), row("c", Label::Unchecked)];
+        assert!(Gate { rows: mixed(), require_certified: false }.apply_allowed());
+        assert!(Gate { rows: Vec::new(), require_certified: true }.apply_allowed());
+        assert!(Gate { rows: vec![row("a", Label::CertifiedCompatible)], require_certified: true }.apply_allowed());
+        let gate = Gate { rows: mixed(), require_certified: true };
+        assert!(!gate.apply_allowed());
+        let refusals = gate.refusals();
+        let messages: Vec<_> = refusals.iter().map(|d| (d.code.as_str(), d.message.as_str())).collect();
+        assert_eq!(
+            messages,
+            [
+                ("K0012", "update requires certified compatibility for b: certified incompatible"),
+                ("K0012", "update requires certified compatibility for c: unchecked"),
+            ]
+        );
+        assert!(refusals[1].notes.iter().any(|n| n == "no certificate"));
+        assert!(refusals[1].notes[0].starts_with("closures sha256:"));
+        let mut review = json!({"proof_impact":"pending"});
+        gate.record(&mut review);
+        assert_eq!(review["require_certified"], true);
+        assert_eq!(review["apply_allowed"], false);
+        let labels: Vec<_> = review["compatibility"].as_array().unwrap().iter().map(|r| r["label"].clone()).collect();
+        assert_eq!(labels, [json!("certified_compatible"), json!("certified_incompatible"), json!("unchecked")]);
+        assert_eq!(review["compatibility"][2]["certificate"], Value::Null);
+        assert_eq!(review["compatibility"][2]["reason"], "no certificate");
+    }
+}
+// -- end compatibility labels and update policy --

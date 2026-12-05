@@ -31,11 +31,12 @@ commands:
                                      use --root and --version in a separate pinned control directory
   update <package>... (--catalog <file> | --index <file> [--expect-index <digest>]
                                      [--previous-index <old>] [--pin NAME=VERSION]...)
-                   (--preview | --apply <proposal-digest>) [--online]
+                   (--preview | --apply <proposal-digest>) [--cert-dir <dir>] [--online]
                                      review or apply a change to the pins of the named
                                      packages; every other locked pin is held
   update [<package>...] --index <file> [--expect-index <digest>] [--previous-index <old>]
-                   [--pin NAME=VERSION]... (--preview | --apply <proposal-digest>) [--online]
+                   [--pin NAME=VERSION]... (--preview | --apply <proposal-digest>)
+                   [--cert-dir <dir>] [--online]
                                      in an editable root: reconcile the lock with the editable
                                      manifests' requests and move the named packages; a pin
                                      moves only when named or excluded by a declaration
@@ -91,6 +92,10 @@ operator pin. The root has its own version request. With an existing lock, --pre
 checks the full history. Otherwise fetch and update check only the locked records.
 Missing sources require acquisition, and authentication failures stop resolution.
 Fetch and update report candidates bypassed after verification. Preview labels downgrades.
+A preview labels each changed package certified compatible, certified incompatible or
+unchecked from the certificates under --cert-dir (default target/kamotsu/compat/v1 of the
+control directory). With [updates] require_certified = true in the root's Kotowari.toml,
+--apply needs every changed package certified compatible.
 
 exit status: 0 success; 1 refused or failed; 2 usage; 3 infrastructure unavailable or
 inconclusive; 4 (verify) source-proof replay passed, native checks pending.
@@ -314,6 +319,9 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     let mut apply = None;
     // The packages an update may move, fixed here before any source is read.
     let mut packages = std::collections::BTreeSet::new();
+    // -- compatibility labels (milestone 8, package D) --
+    let mut cert_dir = None;
+    // -- end compatibility labels --
     fn value<'a>(args: &mut impl Iterator<Item = &'a str>) -> Option<&'a str> {
         args.next().filter(|s| !s.is_empty() && !s.starts_with('-'))
     }
@@ -360,6 +368,12 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
                 Some(s) => apply = Some(s),
                 None => return usage("--apply takes the reviewed proposal digest"),
             },
+            // -- compatibility labels (milestone 8, package D) --
+            "--cert-dir" if command == "update" && cert_dir.is_none() => match value(&mut args) {
+                Some(s) => cert_dir = Some(Path::new(s)),
+                None => return usage("--cert-dir takes a directory"),
+            },
+            // -- end compatibility labels --
             name if command == "update" && !name.starts_with('-') => {
                 if !packages.insert(name.to_owned()) {
                     return usage(&format!("`{name}` is named twice; name each package to update once"));
@@ -389,8 +403,8 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
         // An editable root may name no package: its manifests can change the selection.
         let editable = kamotsu::sources::has_editable_lock(&ctx.root);
         match (packages.is_empty() && !editable, source, preview, apply) {
-            (false, Some(source), true, None) => commands::update_from(ctx, &packages, source, None, online),
-            (false, Some(source), false, Some(digest)) => commands::update_from(ctx, &packages, source, Some(digest), online),
+            (false, Some(source), true, None) => commands::update_from(ctx, &packages, source, None, cert_dir, online),
+            (false, Some(source), false, Some(digest)) => commands::update_from(ctx, &packages, source, Some(digest), cert_dir, online),
             _ if editable => usage("update of an editable root takes optional packages, --index <file> and exactly one of --preview or --apply <digest>"),
             _ => usage("update takes one or more packages, a catalog or index, and exactly one of --preview or --apply <digest>"),
         }
