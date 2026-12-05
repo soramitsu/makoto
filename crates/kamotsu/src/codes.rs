@@ -39,6 +39,19 @@ pub const UNDECLARED_REFERENCE: &str = "K0008";
 /// declaration, the item, the route through aliases and own definitions, and the remedy.
 pub const PRIVATE_EXPOSURE: &str = "K0009";
 
+// -- `compat` (milestone 8, package C) --
+/// A compatibility input cannot be frozen or independently compiled.
+pub const COMPAT_INPUT: &str = "K0010";
+/// The two frozen inputs have different root package names.
+pub const COMPAT_NAME: &str = "K0011";
+/// A regenerated structural difference or a replayed public counterexample.
+pub const COMPAT_BREAK: &str = "K0209";
+/// Compatibility could not be established.
+pub const COMPAT_UNKNOWN: &str = "K0210";
+/// A supplied compatibility certificate failed binding, coverage or replay.
+pub const COMPAT_CERTIFICATE: &str = "K0211";
+// -- end `compat` --
+
 // ---- K01xx: toolchain identity and infrastructure --------------------------------------
 
 /// The pinned kernel toolchain (Lean 4.30.0 and the tool-owned Saniwa programs) is not

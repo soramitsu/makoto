@@ -467,3 +467,52 @@ Tests:
   failed_proof_after_resolution_with_a_fixed_pinned_root,
   empty_range_set_replays_the_active_selection, path_only_bindings_and_case_files}`.
 <!-- end milestone 8, package B -->
+
+
+<!-- milestone 8, package C: compatibility certificates -->
+## Compatibility certificates (milestone 8, package C)
+
+The command, qualification rules, certificate layout and exit statuses are specified
+in `kotowari/05-toolchain.md` §2.5. Decisions D-130 through D-139 describe the trust
+boundary. The update preview calls the following crate-internal function.
+
+```rust
+fn label(old: &Frozen, new: &Frozen, cert_dir: &Path) -> Result<Labeled, Diagnostic>;
+```
+
+`Labeled` contains `label: Label`, `certificate: Option<Digest>` and
+`reason: Option<String>`. `Label` has three values, `CertifiedCompatible`,
+`CertifiedIncompatible` and `Unchecked`. The pair is oriented. Reversing it
+requires a separate comparison.
+
+`compat/surface.rs` merges the typed findings with `package-kind`, `module-owner`,
+`grants`, `declared-effects`, `strict-dependencies`, `public-dependencies`,
+`alias-exposure` and `policy/<field>` findings. The package facts use
+`(owner, "", fact, "manifest")` as their key. The synthetic library entry is excluded
+from this surface. The linked proof program still has an entry for Core validation.
+
+Green requires full ordinary replay on both sides. Compiler admission and source
+policy apply per package with the existing compiler's dependency scopes. A decrease
+in attained examples prevents green. In the absence of a separately checked break
+this leaves the result unknown. Counting declarations alone could otherwise issue
+a negative certificate without evidence that OLD's examples held.
+
+On semantic red, `old` covers all ordinary rows. The `new` rows cover
+specification functions, refinement types, constants and function and lemma
+declarations. A `refutation` row replays the closed violation of a public rule.
+Structural red regenerates its named difference with zero proof rows. Unknown
+publishes nothing. Issuance and replay both regenerate the source-substitution
+baseline and native proof bases from the requested inputs.
+
+Each optional ensures-equivalence proof covers the whole function, including all
+definedness goals. A green record either supplies that complete group or lists the
+function in `narrowed`. Replay checks the stated coverage using only the supplied
+evidence. Issuance tries public failures in key and goal order. A red replay verifies
+the selected witness, without running a second search for other witnesses.
+`KAMOTSU_COMPAT_NO_SEARCH=1` disables production for offline replay tests.
+
+`K0010` names an input refusal, `K0011` a root name mismatch, `K0209` an established
+break, `K0210` an open comparison and `K0211` a rejected certificate or conflict
+between valid verdicts. The `compat` JSON record carries the directional digests,
+the decision and its details. Input and certificate refusals emit diagnostics.
+<!-- end milestone 8, package C -->

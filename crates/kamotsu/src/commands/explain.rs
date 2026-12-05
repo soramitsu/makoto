@@ -117,6 +117,40 @@ fn code(id: &str) -> Option<&'static str> {
              root work with the floor.\n",
         ),
         // -- end `test --bounds` --
+        // -- `compat` (milestone 8, package C) --
+        codes::COMPAT_INPUT => Some(
+            "K0010: cannot freeze compatibility input\n\
+             OLD and NEW must be local source directories whose complete selected closures\n\
+             pass the front end independently. A registry edge needs a captured selection.\n\
+             --subject NAME selects a pinned package present in both inputs. Check the\n\
+             side, logical source location and underlying error in the diagnostic.\n",
+        ),
+        codes::COMPAT_NAME => Some(
+            "K0011: compatibility inputs name different packages\n\
+             The directional claim compares two releases or edits of one package. Use two\n\
+             roots with the same manifest name, or select their common pinned subject.\n",
+        ),
+        codes::COMPAT_BREAK => Some(
+            "K0209: checked compatibility break\n\
+             NEW removes an OLD source commitment. The certificate gives either a\n\
+             reproducible structural difference or a closed, independently replayed\n\
+             counterexample to a public preservation obligation. Replay record.json\n\
+             with the same ordered --from and --to inputs to check the finding.\n",
+        ),
+        codes::COMPAT_UNKNOWN => Some(
+            "K0210: compatibility unknown\n\
+             The open record names a qualification, correspondence or proof the native\n\
+             profile could not establish. A bounded search can also exhaust its candidates.\n\
+             Unknown issues no certificate and grants no approval.\n",
+        ),
+        codes::COMPAT_CERTIFICATE => Some(
+            "K0211: compatibility certificate rejected\n\
+             Check the oriented closures, the installed toolchain, record.json's canonical\n\
+             bytes and the complete evidence directory. The verifier reconstructs every\n\
+             required row and independently checks its proof. Conflicting valid verdicts\n\
+             for one pair also refuse a certified label.\n",
+        ),
+        // -- end `compat` --
         _ => None,
     }
 }

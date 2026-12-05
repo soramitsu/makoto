@@ -456,7 +456,8 @@ pub(crate) fn err(code: &str, path: &str, msg: impl std::fmt::Display) -> Diagno
 }
 
 impl Toolchain {
-    pub(crate) fn to_json(&self) -> Value {
+    /// The complete identity in the canonical toolchain record.
+    pub fn to_json(&self) -> Value {
         json!({
             "makoto": self.makoto,
             "build": self.build.to_string(),

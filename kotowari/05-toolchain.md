@@ -443,6 +443,87 @@ when every failure is infrastructure (an inconclusive proof or an unavailable to
 otherwise. `--native`, `--replace`, workspace selection and plan approval are usage errors.
 <!-- end milestone 8, package B -->
 
+<!-- milestone 8, package C: compatibility certificates -->
+### 2.5 Compatibility certificates
+
+```text
+kamotsu [--package CONTROL] compat --from OLD --to NEW [--subject NAME] [--cert-dir DIR]
+kamotsu [--package CONTROL] compat --from OLD --to NEW [--subject NAME] --replay CERT
+```
+
+`compatible` certifies that every client that type-checks and proves against OLD
+does so against NEW, with one exception. A client's own `example` naming a subject
+function can cease to hold when NEW narrows its allowed outcomes. The certificate
+and the command record list in `narrowed` each retained public executable function
+for which Kamotsu could not prove equivalence of the two guarantees on OLD-admissible
+inputs. NEW must still preserve OLD's sealed examples of publicly nameable targets and
+the binary entry. Examples of private targets participate in ordinary compilation.
+
+OLD and NEW are local directories relative to the invocation directory. Both must
+freeze under §2.4 and independently pass the front end. Their root names must agree.
+Same-version edits are valid. `--subject NAME` compares the two pinned subgraphs rooted
+at NAME. CONTROL selects the default certificate directory. The comparison uses the
+installed `makoto-linear/3` replay profile independently of either package's proof
+profile preference. The command leaves both proof locks and source selections intact.
+
+| Verdict | Required checks |
+| --- | --- |
+| `compatible` | Both ordinary compilations admit their definitions, replay all obligations with empty assumption ledgers and pass compiler and source-specification policy. Every old structural commitment is preserved. Each changed semantic commitment has replayed preservation evidence. |
+| `incompatible`, structural | Both sides pass the front end. Regenerating the comparison exhibits the recorded break, such as an old public field becoming hidden, an additional owner grant or a weakened policy. This certificate has no proof rows. |
+| `incompatible`, semantic | OLD qualifies in full. NEW admits its definitions, has an empty ledger and replays the obligations of specification functions, refinements and constants and the declaration obligations of functions and lemmas. A closed public counterexample replays with its antecedents and definedness guards. An open executable caller in NEW cannot mask that counterexample. |
+| `unknown` | No break was established and at least one required check remains open. The command names the item, rule, goal when available, and reason. It issues no certificate. |
+
+Comparison includes transitive exports, owned modules, strict dependency opt-ins and
+public dependency promises. It checks declared effects of private functions and tests
+as well as exports, grants by owner, and owners a public transparent alias requires
+a strict client to declare. Resolved stage, example minima, obligation families,
+empty-ledger, verified-dependency, sealed-contract, sequential-execution and
+capability requirements can only strengthen. Compiler and source policy must still
+be attainable on both sides for green. Reviewers, kernel lists and rebuild requirements
+remain in the captured policy for release verification. A retained regular function
+continues to count towards source policy if NEW marks it as a test. A retained public
+function must keep its attained positive and negative example counts. Only NEW's own
+replayed examples count on that side. A count decrease on its own yields `unknown`.
+A structural certificate has no proof rows with which to establish the counts.
+
+For functions and lemmas, every old entry must still be admissible and every allowed
+new outcome on those entries must satisfy OLD's guarantees. Outcomes include the
+result and all final mutable referents. A changed public specification function must
+unfold to the same value even through private helpers. Changed observable type
+membership and old sealed observations have their own obligations. A hidden layout
+with no established correspondence, a change between refinements of a shared base,
+a changed recursive definition, unsupported carrier transport, an exhausted proof
+or witness search, or a package requiring Lean may yield `unknown`. Failure of an
+auxiliary proof or a source policy also leaves the comparison open.
+
+The `compat` record includes `package`, the directional closure digests `from` and
+`to`, `baseline`, `verdict`, `added_modules`, `narrowed`, `break`, `open`,
+`certificate` and `replayed`. A certified label with added modules does not promise
+that a consuming root still resolves. Its ordinary `check` repeats the module
+collision check in the consumer's own closure.
+
+The canonical certificate has schema `makoto.compat-certificate.v1` and checker
+`kamotsu-r15/1`. It includes both full closure records, the installed toolchain,
+phase bases and ordered `[phase, id, goal_digest, evidence_digest]` rows. The
+baseline is `H("makoto.compat-baseline.v1", [oldClosureID, oldRoot, oldVersion,
+oldPolicyDigest, oldInterfaceRecords, oldOrdinaryBase, "source-substitution/1"])`.
+The certificate identity is `H("makoto.compat-certificate.v1", record)`, using
+§2.4's canonical digest framing. A semantic break also records the failing
+public goal and its bindings in binder order. Integers are signed decimal
+strings so the format can represent every machine word exactly.
+
+Issuance atomically publishes `DIR/<oldHex>/<newHex>/<certHex>/record.json` and
+its `evidence/` after replay. DIR defaults to `CONTROL/target/kamotsu/compat/v1`,
+with CONTROL defaulting to the working directory. `--replay` takes the path to
+`record.json`. The verifier reconstructs the frozen closures, baseline, toolchain,
+break or preservation claim, proof bases and required rows. It verifies the supplied
+evidence in regenerated goal order. Exit status is 0 for compatible, 1 for a
+checked break or rejected input or certificate, 2 for usage, and 3 for unknown
+or unavailable infrastructure. `--replace`, workspace selection and plan approval
+are usage errors. `kamotsu explain` describes `K0010`, `K0011`, `K0209`, `K0210`
+and `K0211`.
+<!-- end milestone 8, package C -->
+
 ## 3. `Kamotsu.toml`
 
 ```toml
