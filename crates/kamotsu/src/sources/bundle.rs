@@ -60,13 +60,13 @@ fn read_lock(dir: &Path, expected: Option<Digest>) -> Result<SourceLock, String>
 
 pub(crate) fn load(dir: &Path, expected: Option<Digest>) -> Result<Package, String> {
     let lock = read_lock(dir, expected)?;
-    package::load_from_sources(&lock, &store(dir), dir)
+    package::load_from_sources(&lock, dir, None)
         .map_err(|err| err.diagnostics.render(&err.map))
 }
 
-/// An idempotent publication may reuse an existing sidecar only if it still
-/// contains every tracked byte and manifest edge bound by this certificate.
-pub(crate) fn check_published(dir: &Path, expected: Digest) -> Result<(), String> {
+/// Authenticate the staged sidecar's lock, tracked bytes and manifest edges
+/// against the source lock digest from the release's Ofuda.
+pub(crate) fn check_release_sidecar(dir: &Path, expected: Digest) -> Result<(), String> {
     let lock = read_lock(dir, Some(expected))?;
     lock.checked_graph(&store(dir), None)
         .map(|_| ())

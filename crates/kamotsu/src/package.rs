@@ -20,6 +20,15 @@ use ofuda::{Capability, Declared, Inventory, Manifest, Policy, Role, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+/// Binary roots own their local source modules without a `[library]` declaration.
+pub(crate) fn snapshot_modules(snapshot: &Snapshot) -> BTreeSet<String> {
+    snapshot
+        .paths()
+        .filter_map(graph::source_module)
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Facts regenerated when a dependency was checked under its own grants. Its policy
 /// applies to that library and the modules it imports, including transitive imports.
 #[derive(Clone, Debug)]
@@ -170,9 +179,11 @@ pub fn load(root: &Path) -> Result<Package, LoadError> {
     local::load(root, |_| {})
 }
 
-/// Load explicitly supplied pins and objects, even when no editable checkout exists.
-pub(crate) fn load_from_sources(lock: &crate::sources::SourceLock, store: &Path, control: &Path) -> Result<Package, LoadError> {
-    local::compile_graph(control, lock.checked_graph(store, None)?)
+/// Compile the captured lock and its objects. A pinned root can supply a local
+/// proof lock overlay; a portable bundle uses only the proof locks in its objects.
+pub(crate) fn load_from_sources(lock: &crate::sources::SourceLock, root: &Path, proof_lock_control: Option<&Path>) -> Result<Package, LoadError> {
+    let graph = lock.checked_graph(&crate::sources::store(root), proof_lock_control)?;
+    local::compile_graph(root, graph)
 }
 
 /// Give the build recorder the inputs of the same immutable graph the compiler is about

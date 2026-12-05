@@ -20,9 +20,12 @@ commands:
   fetch [--catalog <sources.toml>] [--root <name>] [--online]
                                      import exact Git pins into a source control directory
   registry digest <index.toml>       print the canonical digest of a local registry snapshot
-  fetch --index <file> --root <name> [--version <range>] [--expect-index <digest>] [--online]
+  registry diff <old> <new>          show additions, changed notices and rewritten registry records
+  fetch --index <file> [--root <name>] [--version <range>] [--expect-index <digest>]
+                      [--previous-index <old>] [--pin NAME=VERSION]... [--online]
                                      resolve manifest ranges against a reviewed registry snapshot
-  update <package> (--catalog <file> | --index <file> [--expect-index <digest>])
+  update <package> (--catalog <file> | --index <file> [--expect-index <digest>]
+                                     [--previous-index <old>] [--pin NAME=VERSION]...)
                    (--preview | --apply <proposal-digest>) [--online]
                                      review or apply a change to a selected pin
   bundle export <new-dir>            export the complete pinned source closure
@@ -34,7 +37,7 @@ commands:
   build                              prove and build with runtime safety checks retained
   proof-coverage [--report <file>]   measure native proof replay without updating the lock
   build --release [--locked] [--native-proofs|--lean-proofs]
-                                     prove, replay, build, write the Ofuda and evidence bundle
+                                     publish the immutable generation and show its path and target/release
   run                                prove and execute in the reference interpreter
   test [--native]                    prove, then run #[test]s and examples (also natively with --native)
   fmt [--check]                      format the sources (Misogi)
@@ -43,10 +46,20 @@ commands:
                                      independent re-verification of a release
   explain <obligation-id>            an obligation in source terms and in the logic
   audit                              capability use and the assumption ledger (Komainu)
+  audit --index <file> [--expect-index <digest>]
+                                     also check locked releases for yanks and advisories
 
 build and plan accept --workspace [--member <path>]... to select roots from
 Kamotsu.workspace.toml. Both accept --locked and proof profile flags with --release.
 Rebuild steps: check, goals, search, replay, native, policy, publish.
+
+Release publication reuses identical generations, refuses divergent ones, and keeps
+the preceding generation when switching target/release.
+Registry path declarations need a held version, a range from the root, or an exact
+operator pin. The root has its own version request. With an existing lock, --previous-index
+checks the full history. Otherwise fetch and update check only the locked records.
+Missing sources require acquisition, and authentication failures stop resolution.
+Fetch and update report candidates bypassed after verification. Preview labels downgrades.
 
 exit status: 0 success; 1 refused or failed; 2 usage; 3 infrastructure unavailable or
 inconclusive; 4 (verify) source-proof replay passed, native checks pending.
@@ -109,7 +122,8 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     if command == "registry" {
         return match args {
             [op, path] if op == "digest" => commands::index_digest(ctx, Path::new(path)),
-            _ => usage("use registry digest <index.toml>"),
+            [op, old, new] if op == "diff" => commands::index_diff(ctx, Path::new(old), Path::new(new)),
+            _ => usage("use registry digest <index.toml> or registry diff <old> <new>"),
         };
     }
     if command == "bundle" {
@@ -127,6 +141,8 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     let mut catalog = None;
     let mut index = None;
     let mut expected_index = None;
+    let mut previous_index = None;
+    let mut pins = std::collections::BTreeMap::new();
     let mut requirement = None;
     let mut online = false;
     let mut root = None;
@@ -138,9 +154,9 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     }
     while let Some(arg) = args.next() {
         match arg {
-            "--online" if !online => online = true,
+            "--online" if command != "audit" && !online => online = true,
             "--preview" if command == "update" && !preview => preview = true,
-            "--catalog" if catalog.is_none() => match value(&mut args) {
+            "--catalog" if command != "audit" && catalog.is_none() => match value(&mut args) {
                 Some(s) => catalog = Some(Path::new(s)),
                 None => return usage("--catalog takes a file"),
             },
@@ -148,6 +164,21 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
                 Some(s) => index = Some(Path::new(s)),
                 None => return usage("--index takes a file"),
             },
+            "--previous-index" if command != "audit" && previous_index.is_none() => match value(&mut args) {
+                Some(s) => previous_index = Some(Path::new(s)),
+                None => return usage("--previous-index takes the snapshot recorded in the existing lock"),
+            },
+            "--pin" if command != "audit" => {
+                let Some((name, version)) = value(&mut args).and_then(|s| s.split_once('=')) else {
+                    return usage("--pin requires NAME=VERSION");
+                };
+                if !ofuda::names::is_package_name(name) || !ofuda::names::is_version(version) {
+                    return usage("--pin requires a package name and an exact MAJOR.MINOR.PATCH version");
+                }
+                if pins.insert(name.to_owned(), version.to_owned()).is_some_and(|v| v != version) {
+                    return usage(&format!("conflicting --pin versions for {name}"));
+                }
+            }
             "--expect-index" if expected_index.is_none() => match value(&mut args).and_then(|s| s.parse().ok()) {
                 Some(digest) => expected_index = Some(digest),
                 None => return usage("--expect-index requires a sha256 digest"),
@@ -170,11 +201,20 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     }
     let source = match (catalog, index) {
         (Some(_), Some(_)) => return usage("choose one of --catalog and --index"),
-        (_, None) if expected_index.is_some() || requirement.is_some() => return usage("--expect-index and root version ranges require --index"),
-        (_, Some(path)) => Some(commands::SourceFile::Index(path, expected_index)),
+        (_, None) if expected_index.is_some() || previous_index.is_some() || requirement.is_some() || !pins.is_empty() => {
+            return usage("--expect-index, --previous-index, --version and --pin require --index");
+        }
+        (_, Some(path)) => Some(commands::SourceFile::Index {
+            path, expected: expected_index, previous: previous_index, pins: &pins,
+        }),
         (path, _) => path.map(commands::SourceFile::Catalog),
     };
-    if command == "fetch" {
+    if command == "audit" {
+        match index {
+            Some(path) => kamotsu::commands::audit::run_with_index(ctx, path, expected_index),
+            None => kamotsu::commands::audit::run(ctx),
+        }
+    } else if command == "fetch" {
         commands::fetch_from(ctx, source, root, requirement, online)
     } else {
         match (package, source, preview, apply) {
@@ -342,11 +382,7 @@ fn real_main(args: Vec<String>) -> i32 {
             [id] => commands::explain::run(&ctx, id),
             _ => usage("`kamotsu explain` takes one obligation id"),
         },
-        "audit" => match flags(&[]) {
-            Ok(p) if p.is_empty() => commands::audit::run(&ctx),
-            Ok(_) => usage("`kamotsu audit` takes no arguments"),
-            Err(c) => c,
-        },
+        "audit" => source_command(&ctx, &command, args),
         "repair" | "add" | "publish" | "doc" => usage(&format!("`kamotsu {command}` is not supported in 0.1")),
         other => usage(&format!("unknown command `{other}`")),
     }

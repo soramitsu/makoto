@@ -88,10 +88,29 @@ Writers publish accepted evidence atomically. After writes, Kamotsu reclaims the
 oldest published witnesses above the byte budget, skipping active keys. The default
 budget is 256 MiB and `KAMOTSU_WITNESS_CACHE_BYTES` overrides it.
 
-Publication: everything is written under `kamotsu/staging/`, moved to
-`releases/<Ofuda digest>`, and `target/release` is switched by renaming a fresh symbolic link
-over the old one — one atomic step. A refused or failed release changes nothing in
-`target/release`; older release directories are removed only after a successful switch.
+Each release stages a fresh generation under `kamotsu/staging/` and authenticates
+any source sidecar. Under the writer lock, Kamotsu compares any existing
+`releases/<Ofuda hex>` with the staged inventory, file types, execute bits and
+bytes. A match reuses the generation. A difference refuses publication and names
+the first differing path. The operator can inspect and remove the divergent
+directory, then release again. A successful switch of `target/release` retains its
+immediate predecessor and removes older generations. Republishing the current
+generation preserves both. The success report includes both paths.
+
+Registry resolution requires a reviewed binding for each path dependency. The
+root's own manifest may declare a registry range, the root itself has its version
+request, a held lock entry can replay even after a yank, and a repeatable
+`--pin NAME=VERSION` supplies an exact operator requirement. Each pin must match
+the final selection. Updating an unranged path target releases its held entry and
+requires a pin. An unbound path refuses the solve at the declaring version.
+Unavailable candidates require acquisition and authentication failures identify
+the failing record. Authenticated candidates can be bypassed for an incompatible
+toolchain, a module ownership conflict or a binary in a library position.
+
+For registry fetch or update over a lock, `--previous-index OLD` must match the
+lock's index digest. Kamotsu checks every record in OLD against the supplied index
+before acquisition. With the lock alone, it reports the checked record count and
+states that it did not check the history of unselected versions.
 
 ### Messages and exit status
 
@@ -117,16 +136,21 @@ diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard 
 | `check` | `package`, `core`, `sources`, `functions`, `spec_functions`, `lemmas`, `examples` |
 | `obligation` | `id`, `class`, `span`, `status`, `reason`, `proof` (prove; makotoc: `number`, `goal`, `claim`, `depends_on`) |
 | `test`, `example` | `name`, `mode` (`interpreter`/`native`), `passed`; `native` records also `skipped` |
+| `release` | `package`, `ofuda`, `artifact`, `obligations`, `dir`, immutable `generation` path and public `link` |
+| `release-divergent` | `package`, `ofuda`, `generation` and first differing relative `path`. A non-UTF-8 path also carries its raw bytes in `path_hex`. |
+| `registry-diff` | `registry`, old and new snapshot digests, `extends`, record `changes` |
+| `registry-coverage` | `locked_records` counts the checked pins. `full_history` records whether the check included unselected history. Indexed fetch and update over a lock also include this object as `registry_coverage`; the update digest binds that scope. |
+| `fetch` | Registry fetches include the selected `registry` and a sorted, de-duplicated `bypassed` list of candidate names, versions and reasons. |
+| `update` | Registry proposals include `bypassed`, old and proposed registry findings, any `operator_pins` and `versions`. A lower proposed version carries `downgrade: true`. The proposal digest covers these fields. |
+| `verify` | `outcome` (`accepted`, `source-proof replay passed`, `refused`), digests or `reasons` |
+| `explain` | `id`, `goal`, `status`, `provenance` |
+| `audit` | `granted`, `used`, `reachable`, `functions`, `ledger`. With `--index`, `registry` gives the name, index digest and findings, including when package checking fails. |
+| `run` | `exit_status`, `unknown_checks` |
 
 `test --native` emits one `native` record for every test and every example, after the
 interpreter's: `passed` is `true` only when the native run agrees with the interpreter's;
 `skipped` is `true` when it was not run natively (the `K0506` cases), and `passed` is then
 `false` — a skipped one never counts as agreeing.
-| `release` | `package`, `ofuda`, `artifact`, `obligations`, `dir` |
-| `verify` | `outcome` (`accepted`, `source-proof replay passed`, `refused`), digests or `reasons` |
-| `explain` | `id`, `goal`, `status`, `provenance` |
-| `audit` | `granted`, `used`, `reachable`, `functions`, `ledger` |
-| `run` | `exit_status`, `unknown_checks` |
 
 Graph edges identify the declaring manifest, dependency field, one-based line and column,
 requested relative path, and selected package. A package's `source_digest` identifies its
@@ -214,7 +238,7 @@ open for reason `inconclusive` (and 1 as soon as one is open for another reason)
 - **`verify` step 6** evaluates the floor and the policies on the regenerated certificate
   with the presented native record (the native fields are regenerated only at step 7);
   the package policy's *digest* is compared at step 6, its *verdict* at step 8.
-- **`audit`** exits 1 when the ledger is non-empty (every release would refuse it).
+- **`audit`** exits 1 for a non-empty ledger or any finding from the requested registry check.
 - **`lint`** exits 1 when any lint fires.
 
 ## Tests

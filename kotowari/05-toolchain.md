@@ -61,8 +61,9 @@ and produces an Ofuda.
 | `kamotsu fetch [--root NAME] [--catalog FILE] [--online]` | import exact Git sources for a root, or verify and refill an existing source lock | yes |
 | `kamotsu update NAME --catalog FILE (--preview \| --apply DIGEST) [--online]` | review the named package update or apply the reviewed proposal | yes |
 | `kamotsu registry digest FILE` | print the order-independent digest of a local registry snapshot | yes |
-| `kamotsu fetch --index FILE --root NAME [--version RANGE] [--expect-index DIGEST] [--online]` | select compatible versions and pin the complete root | yes |
-| `kamotsu update NAME --index FILE [--expect-index DIGEST] (--preview \| --apply DIGEST) [--online]` | review or apply a targeted registry update | yes |
+| `kamotsu registry diff OLD NEW` | compare two local snapshots and report additions, changed notices and rewritten records | yes |
+| `kamotsu fetch --index FILE [--root NAME] [--version RANGE] [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... [--online]` | select versions for a new root, or verify and refill the existing selection | yes |
+| `kamotsu update NAME --index FILE [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... (--preview \| --apply DIGEST) [--online]` | review or apply a targeted registry update | yes |
 | `kamotsu bundle export DIR` | export the full pinned source graph to a new directory | yes |
 | `kamotsu bundle verify DIR [--expect-source-lock DIGEST]` | rehash a portable bundle, check manifest edges and report the linked source tree and Core digest | yes |
 | `kamotsu plan\|build --workspace [--member <path>]...` | plan or build the selected workspace members with their individual package settings | yes |
@@ -80,6 +81,7 @@ and produces an Ofuda.
 | `kamotsu verify <ofuda> <artifact> [--policy <file>] [--expect-source-lock DIGEST]` | independent re-verification (§6.3) | yes |
 | `kamotsu explain <obligation-id>` | claim in source terms and in the logic, facts, status, provenance | yes |
 | `kamotsu audit` | Komainu: capability use and assumption ledger | yes |
+| `kamotsu audit --index FILE [--expect-index DIGEST]` | also check every locked source for registry yanks and advisories | yes |
 | `kamotsu repair`, `kamotsu prove --search` | run an Omoikane/Naobi provider | future |
 | `kamotsu add`, `publish`, `doc`, `new --lib` | registry, Fumi, library scaffolding | future |
 
@@ -90,7 +92,7 @@ choice of goal). `makotoc obligations` exposes goals for diagnosis while a progr
 incomplete. `makotoc check`, `emit-core`, `emit-c` and `run` all require compiler acceptance.
 
 **Exit status.** 0 success; 1 refused or failed (a diagnostic, an open obligation, a policy
-refusal, a lint — `lint` exits 1 when any lint fires, `audit` when the ledger is not empty);
+refusal, a lint — `lint` exits 1 when any lint fires, `audit` for a non-empty ledger or registry findings);
 2 usage; 3 infrastructure unavailable or `inconclusive`, which is never a verdict on the
 program; 4, for `verify` only, *source-proof replay passed*. `kamotsu run` exits with the
 program's status, or with the fault status of §7.1 on a fault.
@@ -106,13 +108,24 @@ one Makoto canonical JSON object per line (§10).
 debug/<name>                       checked build
 release -> releases/<Ofuda hex>    the published release: a symbolic link
 releases/<Ofuda hex>/<name>, <name>.ofuda, <name>.evidence/
+releases/<Ofuda hex>/<name>.sources/   source lock and tracked objects for a pinned root
 kamotsu/…                          build state: replay bases, staging, scratch, the advisory evidence cache
 ```
 
-A release is assembled in a staging directory, moved to `releases/<Ofuda digest>`, and
-published by renaming a fresh symbolic link over `target/release` — one atomic step. A
-refused or failed release changes nothing in `target/release` and does not destroy an
-earlier good release; older release directories are removed only after a successful switch.
+Kamotsu assembles the release in a staging directory and checks the source sidecar of a
+pinned root against the digest in its certificate. If `releases/<Ofuda hex>` already
+exists, Kamotsu compares every relative path, file type, execute bit and file byte with
+the staged generation under the writer lock, without following symbolic links. An
+identical generation stays in place. A difference refuses publication. The diagnostic
+names the generation and its first differing relative path. The installed tree and
+public link remain available for inspection. Remove the named directory and release
+again to publish the reproduced bytes.
+
+Kamotsu publishes the generation by renaming a fresh symbolic link over `target/release`.
+The success report gives both this link and the immutable generation path. A switch
+keeps the generation previously named by the link and removes older generations.
+Republishing the current generation leaves its predecessor in place. A reader that
+needs the bytes beyond the next switch can copy the generation.
 
 **Order of refusals in `build --release`.** Static refusals come before any proving: a policy
 value the toolchain cannot back (§5.2), a non-empty assumption ledger, and under `--locked` a
@@ -309,7 +322,11 @@ A dependency can select a version from a named registry. Each root resolves agai
 sha2 = { registry = "example", version = "~0.1" }
 ```
 
-An index is TOML with `format = 1`, a `registry` name and one `[[packages]]` record per release. Each record carries `name`, `version`, a GitHub HTTPS `url`, the full Git `revision`, and the tracked-file `sha256` from the exact-pin catalog format. Optional `yanked = true` excludes that release from new selections. All versions of a package share its Git origin. Dependency declarations come from the manifests in the verified commits.
+An index is TOML with `format = 1`, a `registry` name and one `[[packages]]` record per release. A registry with no releases can omit the records. Each record carries `name`, `version`, a GitHub HTTPS `url`, the full Git `revision`, and the tracked-file `sha256` from the exact-pin catalog format. All versions of a package share its Git origin. Dependency declarations come from the manifests in the verified commits.
+
+Optional `yanked = true` excludes a release from new selections. An optional nonblank
+`advisory = "…"` supplies a notice about that release. An advised release remains
+eligible unless yanked. Both fields contribute to the index digest.
 
 This one-package index selects a SHA-2 release from the library catalog. Put the
 index beside the `sha2/` Git checkout for offline acquisition.
@@ -332,13 +349,57 @@ INDEX_DIGEST=sha256:e52045db17fb94d2ed3139f9921cc54080ca527006e03b1777ac0ac6bdac
 mkdir consumer
 kamotsu --package consumer fetch --index index.toml --expect-index "$INDEX_DIGEST" --root sha2 --version '~0.1'
 kamotsu --package consumer plan --release
-kamotsu --package consumer update sha2 --index next.toml --expect-index "$NEXT_DIGEST" --preview
-kamotsu --package consumer update sha2 --index next.toml --expect-index "$NEXT_DIGEST" --apply "$PROPOSAL_DIGEST"
+kamotsu registry diff index.toml next.toml
+kamotsu --package consumer audit --index next.toml --expect-index "$NEXT_DIGEST"
+kamotsu --package consumer update sha2 --index next.toml --expect-index "$NEXT_DIGEST" --previous-index index.toml --preview
+kamotsu --package consumer update sha2 --index next.toml --expect-index "$NEXT_DIGEST" --previous-index index.toml --apply "$PROPOSAL_DIGEST"
 ```
 
-Set `INDEX_DIGEST` and `NEXT_DIGEST` to the digests of snapshots you trust. The digest command identifies a snapshot for review. Kamotsu canonicalizes entries before hashing, so TOML field and record order have no effect. An existing lock supplies the expected digest for its own snapshot. A changed index requires an explicitly reviewed digest.
+Set `INDEX_DIGEST` and `NEXT_DIGEST` to the digests of snapshots you trust. The digest command identifies a snapshot for review. Kamotsu canonicalizes entries before hashing, so TOML field and record order have no effect. For fetch and update, the lock supplies the expected digest for its own snapshot. A changed index requires an explicitly reviewed digest.
 
-Kamotsu tries eligible versions in descending numeric order and backtracks when transitive requirements disagree. A targeted update holds other existing pins fixed. A locked or yanked historical release can be reproduced from its exact pin. An unsatisfied diamond reports each declaring manifest field, range and dependency path. A failed resolution leaves the previous source lock intact.
+`registry diff OLD NEW` checks the complete history of the two snapshots. A snapshot
+of the same registry may add releases and change yanks and advisories. Every earlier
+record must keep its name, version, origin, revision and tracked-file digest. A removal
+or rewrite reports the old and new values and exits 1. Before acquisition, `fetch`
+and `update` over an existing lock accept `--previous-index OLD`. OLD must match
+the canonical digest recorded in that lock. Kamotsu checks the full history from
+OLD to the supplied index under the same rules as `registry diff`, including
+unselected versions. Without OLD it checks the locked records, reports their count
+and states that the history of unselected versions was not checked. Fetching an
+existing lock preserves its pins and original index digest.
+
+A sibling path such as `leaf = { path = "../leaf" }` supplies no version range.
+For any package reached through such a declaration, Kamotsu needs a reviewed binding.
+It can replay a held version, including a yanked one. The root can bind the package
+with a registry requirement in its own manifest, and the registry root itself has
+its root request. The operator can also bind a version with `--pin leaf=1.0.0`.
+Every supplied pin must occur in the resulting selection at its exact version and
+satisfy all declared ranges. Repeat `--pin` to constrain more than one package.
+An unbound path stops resolution even if there is one eligible version or a transitive
+package declares a range. The refusal shows the declaration routes and eligible
+versions. Updating the path target releases its held version, so a target without
+a root range needs an explicit pin. The lock, `plan` and `why` retain the original
+path declaration.
+
+Kamotsu tries eligible versions in descending numeric order. An unavailable candidate
+stops resolution until its objects can be acquired, for example from a local checkout
+or with `--online`. A failed authentication stops resolution and identifies the failing
+record. After authentication, Kamotsu can try an older candidate when ranges conflict,
+a manifest requires another Makoto toolchain, a dependency is a binary, or two packages
+claim the same module. A binary root's local source modules count toward this check.
+Successful fetches and update previews report each bypassed candidate with its version
+and reason. Update proposals include these reasons and label every version downgrade.
+A targeted update holds other reachable locked releases fixed, including yanked releases.
+A failed resolution preserves the previous source lock.
+
+`audit --index FILE` checks each locked pin in the supplied snapshot before auditing
+capabilities and the assumption ledger. A yanked, advised or unknown release produces
+a finding and exit status 1. An exact-catalog lock supplies each version through its
+verified manifest. Supply `--expect-index` to require a particular audit snapshot.
+An update preview reports notices for both its old and proposed selections using the
+supplied index. The proposal digest covers both sets of findings, continuity coverage,
+operator pins, bypassed candidates and downgrade labels. Repeat the preview's
+`--previous-index` and `--pin` options when applying its digest.
 
 Source lock format 2 records the registry name, index digest, root requirement, exact selected versions and each manifest edge. Builds and portable verification check the selected versions and requirements against the bundled sources offline. Registry publication and publisher signatures are separate services.
 

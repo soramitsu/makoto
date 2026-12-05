@@ -357,11 +357,15 @@ fn run(command: &mut Command) -> Result<Vec<u8>> {
 /// Read the exact commit's regular blobs with one Git process, independent of worktree
 /// edits, smudge filters, export-ignore attributes and the index's current contents.
 fn from_git(repo: &Path, name: &str, pin: &Pin) -> Result<Object> {
-    let kind = run(git(repo, false).args(["cat-file", "-t", &pin.revision]))?;
+    let missing = |error: String| {
+        format!("pinned source {name} ({}) must be acquired from a complete Git checkout or with --online: {error}", pin.revision)
+    };
+    let kind = run(git(repo, false).args(["cat-file", "-t", &pin.revision])).map_err(&missing)?;
     if kind != b"commit\n" {
         return Err(format!("{} is not a Git commit", pin.revision));
     }
-    let tree = run(git(repo, false).args(["ls-tree", "-r", "-z", "--full-tree", &pin.revision]))?;
+    let tree = run(git(repo, false).args(["ls-tree", "-r", "-z", "--full-tree", &pin.revision]))
+        .map_err(&missing)?;
     let mut child = git(repo, false)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
@@ -392,6 +396,9 @@ fn from_git(repo: &Path, name: &str, pin: &Pin) -> Result<Object> {
             writeln!(input, "{id}").map_err(|e| e.to_string())?;
             let mut header = String::new();
             output.read_line(&mut header).map_err(|e| e.to_string())?;
+            if header.trim_end() == format!("{id} missing") {
+                return Err(missing(format!("missing Git blob {id}")));
+            }
             let prefix = format!("{id} blob ");
             let len: usize = header
                 .trim_end()
@@ -523,7 +530,7 @@ pub(crate) fn fetch_new(
         ]))?;
         from_git(&repo, name, pin)?
     } else {
-        return Err(format!("pinned source {name} ({}) is missing offline; provide its local Git checkout or explicitly allow an online fetch", pin.revision));
+        return Err(format!("pinned source {name} ({}) is missing offline and must be acquired; provide its local Git checkout or pass --online", pin.revision));
     };
     match fs::symlink_metadata(&dest) {
         Ok(_) => return load(store, name, pin),

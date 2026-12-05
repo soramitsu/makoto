@@ -4,18 +4,34 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "registry_audit.rs"]
+mod audit;
+
+#[path = "registry_continuity.rs"]
+mod continuity;
+
+#[path = "registry_resolution.rs"]
+mod resolution;
+
 /// Publish a fixture version in the local Git checkout and return its index fields.
 fn publish(repos: &Path, name: &str, version: &str, deps: &[(&str, &str)]) -> String {
-    let checkout = repos.join(name);
-    if !checkout.exists() {
-        repository(repos, name, &[]);
-    }
-    let mut text =
-        manifest(name, &[]).replace("version = \"0.1.0\"", &format!("version = \"{version}\""));
+    let mut text = versioned_manifest(name, version, &[]);
     for (dep, requirement) in deps {
         text.push_str(&format!(
             "{dep} = {{ registry = \"example\", version = \"{requirement}\" }}\n"
         ));
+    }
+    publish_manifest(repos, name, version, &text)
+}
+
+fn versioned_manifest(name: &str, version: &str, paths: &[&str]) -> String {
+    manifest(name, paths).replace("version = \"0.1.0\"", &format!("version = \"{version}\""))
+}
+
+fn publish_manifest(repos: &Path, name: &str, version: &str, text: &str) -> String {
+    let checkout = repos.join(name);
+    if !checkout.exists() {
+        repository(repos, name, &[]);
     }
     fs::write(checkout.join("Kamotsu.toml"), text).unwrap();
     if name == "leaf" {

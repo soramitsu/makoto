@@ -317,6 +317,43 @@ project owner.
   Kamotsu uses the safe descriptor-relative filesystem APIs from `rustix` to
   open package inputs and publish generated files under the chosen package.
 
+- **D-73. Check a release generation before reusing it.** The Ofuda digest names a
+  generation. On a repeated publication Kamotsu compares the installed tree with
+  the freshly reproduced tree, including evidence, source sidecars and executable
+  bits. An identical tree stays in place for readers. A difference refuses the
+  publication and identifies the generation and first differing path. To retry,
+  remove the divergent generation. Successful publication reports the generation's
+  immutable path alongside the public link. A switch retains its immediate
+  predecessor for readers and removes older generations.
+
+- **D-74. Preserve the meaning of a sibling path in a registry solve.** A path
+  declares where the dependency lived in the author's checkout. Binding its target
+  requires a reviewed lock entry held on this command, a registry range in the root
+  manifest, the root's own identity, or an operator's exact `--pin NAME=VERSION`.
+  An unbound path stops the solve at the declaring version. Updating the target
+  releases its held entry. Each operator pin must belong to the final selection at
+  its exact version. Locks and dependency explanations retain the original path.
+
+- **D-75. Keep registry release identities permanent.** Each package name retains
+  its origin, and each published version retains its revision and tracked-file
+  digest. For fetch and update, `--previous-index OLD` authenticates OLD against
+  the lock digest and checks the entire earlier snapshot before acquisition. With
+  the lock alone, Kamotsu reports how many locked records it checked and that the
+  history of unselected versions was not checked.
+
+- **D-76. Bind registry notices to the snapshot.** Yanks govern new selections.
+  Advisory text travels with the release record and changes the snapshot digest.
+  Audit reports both kinds of notice for a locked root. An update preview shows
+  both selections against the same snapshot so its proposal captures the notices
+  available at review time.
+
+- **D-77. Choose among admissible verified manifests.** An unavailable candidate
+  leaves resolution indeterminate until its objects can be acquired. Failed
+  authentication refuses the record. For authenticated candidates, a foreign
+  toolchain, a binary in a library position, or a module ownership conflict can
+  cause backtracking. Fetch and update report the bypassed versions and reasons.
+  Update proposals bind that list and identify downgrades relative to the lock.
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

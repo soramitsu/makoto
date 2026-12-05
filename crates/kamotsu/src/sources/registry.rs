@@ -4,17 +4,52 @@ use super::objects::{regular, Pin};
 use makoto_base::{digest, to_canonical, Digest, DigestKind};
 use ofuda::{names, Manifest, VersionRange};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, String>;
 type Solution = BTreeMap<String, (String, Pin)>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Resolution {
+    pub selected: Solution,
+    pub bypassed: Vec<Bypass>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(super) struct Bypass {
+    pub name: String,
+    pub version: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Bypass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}: {}", self.name, self.version, self.reason)
+    }
+}
+
+fn with_bypasses(mut reason: String, bypassed: &BTreeSet<Bypass>) -> String {
+    for candidate in bypassed {
+        reason.push_str(&format!("\n  bypassed {candidate}"));
+    }
+    reason
+}
+
+pub(super) struct CandidateManifest {
+    pub manifest: Manifest,
+    pub binary_modules: BTreeSet<String>,
+}
+
+mod continuity;
+pub(crate) use continuity::Finding;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     format: u32,
     registry: String,
+    #[serde(default)]
     packages: Vec<Entry>,
 }
 
@@ -28,13 +63,17 @@ struct Entry {
     sha256: String,
     #[serde(default)]
     yanked: bool,
+    advisory: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 struct Candidate {
     version: String,
     pin: Pin,
     yanked: bool,
+    // Preserve the digest of snapshots published before advisory records existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advisory: Option<String>,
 }
 
 pub(crate) struct Index {
@@ -56,8 +95,8 @@ impl Index {
         if doc.format != 1 {
             return Err(format!("unsupported registry index format {}", doc.format));
         }
-        if !names::is_package_name(&doc.registry) || doc.packages.is_empty() {
-            return Err("an index requires a valid registry name and at least one package".into());
+        if !names::is_package_name(&doc.registry) {
+            return Err("an index requires a valid registry name".into());
         }
         let mut packages = BTreeMap::<String, Vec<Candidate>>::new();
         for e in doc.packages {
@@ -70,21 +109,32 @@ impl Index {
             if !names::is_version(&e.version) {
                 return Err(format!("invalid package version {}@{}", e.name, e.version));
             }
-            let records = packages.entry(e.name.clone()).or_default();
-            if records.first().is_some_and(|c| c.pin.url != pin.url) {
-                return Err(format!(
-                    "registry package {} has multiple Git origins",
-                    e.name
-                ));
+            if e.advisory
+                .as_ref()
+                .is_some_and(|text| text.trim().is_empty())
+            {
+                return Err(format!("empty advisory for {}@{}", e.name, e.version));
             }
-            records.push(Candidate {
+            packages.entry(e.name).or_default().push(Candidate {
                 version: e.version,
                 pin,
                 yanked: e.yanked,
+                advisory: e.advisory,
             });
         }
         for (name, entries) in &mut packages {
             sort_versions(entries);
+            if entries.iter().any(|c| c.pin.url != entries[0].pin.url) {
+                let mut origins: Vec<_> = entries
+                    .iter()
+                    .map(|c| format!("{name}@{} uses {}", c.version, c.pin.url))
+                    .collect();
+                origins.sort_unstable();
+                return Err(format!(
+                    "registry package {name} has multiple Git origins: {}",
+                    origins.join(", ")
+                ));
+            }
             if let Some(pair) = entries.windows(2).find(|p| p[0].version == p[1].version) {
                 return Err(format!(
                     "duplicate registry entry {name}@{}",
@@ -105,25 +155,40 @@ impl Index {
         })
     }
 
-    /// A targeted update holds every other reachable lock entry fixed. Missing historical
-    /// entries can still be reproduced from the reviewed pin and its verified manifest.
+    /// A targeted update holds every other reachable lock entry fixed, including yanks.
     pub fn resolve(
         &self,
         root: &str,
         root_range: &str,
-        locked: &BTreeMap<String, Pin>,
+        locked: &Solution,
         update: Option<&str>,
-        read: impl FnMut(&str, &Pin) -> Result<Manifest>,
-    ) -> Result<Solution> {
+        pins: &BTreeMap<String, String>,
+        read: impl FnMut(&str, &Pin) -> Result<CandidateManifest>,
+    ) -> Result<Resolution> {
         if !names::is_package_name(root) {
             return Err(format!("invalid registry root {root:?}"));
         }
         let mut state = State::default();
         state.requirements.insert(
             root.to_owned(),
-            vec![Requirement::new(None, root_range, None)?],
+            vec![Requirement {
+                from: None,
+                request: Request::range(root_range)?,
+            }],
         );
         state.depth.insert(root.to_owned(), 0);
+        // An operator pin constrains an edge if reached. Only declarations and the
+        // root request put a name in depth (the reachable set).
+        for (name, version) in pins {
+            state
+                .requirements
+                .entry(name.clone())
+                .or_default()
+                .push(Requirement {
+                    from: None,
+                    request: Request::Pin(version.clone()),
+                });
+        }
         let mut solver = Solver {
             index: self,
             root,
@@ -131,11 +196,39 @@ impl Index {
             update,
             read,
             manifests: BTreeMap::new(),
+            bypassed: BTreeSet::new(),
         };
-        solver.search(state).map_err(|err| match err {
-            Failure::Conflict(conflict) => conflict.message,
-            Failure::Invalid(reason) => reason,
-        })
+        let selected = solver.search(state).map_err(|err| match err {
+            Failure::Conflict(conflict) => {
+                let messages: BTreeSet<_> = conflict
+                    .reasons
+                    .iter()
+                    .map(Cause::message)
+                    .chain(solver.bypassed.iter().map(|b| format!("rejected {b}")))
+                    .collect();
+                messages.into_iter().collect::<Vec<_>>().join("\n")
+            }
+            Failure::Invalid(reason) => with_bypasses(reason, &solver.bypassed),
+        })?;
+        // A candidate can fail in one branch and succeed in another. Only name
+        // candidates that this selection actually passed over.
+        solver.bypassed.retain(|b| {
+            selected
+                .get(&b.name)
+                .is_none_or(|(version, _)| version != &b.version)
+        });
+        for (name, version) in pins {
+            if !selected.contains_key(name) {
+                return Err(with_bypasses(
+                    format!(
+                    "operator --pin {name}={version} names a package outside the selected graph"
+                ),
+                    &solver.bypassed,
+                ));
+            }
+        }
+        let bypassed = solver.bypassed.into_iter().collect();
+        Ok(Resolution { selected, bypassed })
     }
 }
 
@@ -148,25 +241,26 @@ fn sort_versions(candidates: &mut [Candidate]) {
 #[derive(Clone)]
 struct Requirement {
     from: Option<String>,
-    text: String,
-    range: VersionRange,
-    path: Option<String>,
+    request: Request,
 }
 
-impl Requirement {
-    fn new(from: Option<&str>, text: &str, path: Option<&str>) -> Result<Self> {
-        Ok(Self {
-            from: from.map(str::to_owned),
-            text: text.to_owned(),
-            range: VersionRange::parse(text)?,
-            path: path.map(str::to_owned),
-        })
+#[derive(Clone)]
+enum Request {
+    Range(String, VersionRange),
+    Path(String),
+    Pin(String),
+}
+
+impl Request {
+    fn range(text: &str) -> Result<Self> {
+        Ok(Self::Range(text.to_owned(), VersionRange::parse(text)?))
     }
 }
 
 #[derive(Clone, Default)]
 struct State {
     selected: BTreeMap<String, Candidate>,
+    module_owners: BTreeMap<String, String>,
     requirements: BTreeMap<String, Vec<Requirement>>,
     depth: BTreeMap<String, usize>,
 }
@@ -202,51 +296,45 @@ impl State {
     }
 
     fn matches(&self, name: &str, version: &str) -> bool {
-        self.requirements[name]
-            .iter()
-            .all(|r| r.range.matches(version))
+        self.requirements[name].iter().all(|r| match &r.request {
+            Request::Range(_, range) => range.matches(version),
+            Request::Path(_) => true,
+            Request::Pin(exact) => version == exact,
+        })
     }
 
-    fn explain(&self, root: &str, name: &str, candidates: &[Candidate], held: bool) -> String {
+    fn explain(&self, root: &str, name: &str, candidates: &[Candidate], problem: &str) -> String {
         let mut reasons = Vec::new();
         for req in &self.requirements[name] {
             if let Some(parent) = &req.from {
                 let path = self.path(&self.ancestors(parent), root);
-                let declaration = match &req.path {
-                    Some(dir) => format!("path {dir:?}"),
-                    None => format!("version {:?}", req.text),
+                let declaration = match &req.request {
+                    Request::Path(dir) => format!("path {dir:?}"),
+                    Request::Range(text, _) => format!("version {text:?}"),
+                    Request::Pin(_) => unreachable!("operator pins have no declaring manifest"),
                 };
                 reasons.push(format!(
                     "  {path}: {parent}/Kamotsu.toml [dependencies.{name}] requires {declaration}"
                 ));
-            } else {
-                reasons.push(format!("  requested root {name} {}", req.text));
+            } else if let Request::Range(text, _) = &req.request {
+                reasons.push(format!("  requested root {name} {text}"));
+            } else if let Request::Pin(version) = &req.request {
+                reasons.push(format!("  operator --pin {name}={version}"));
             }
         }
         reasons.sort();
         let versions: Vec<_> = candidates.iter().map(|c| c.version.as_str()).collect();
-        let problem = match self.selected.get(name) {
-            Some(selected) => format!(
-                "selected {name}@{} conflicts with the accumulated requirements",
-                selected.version
-            ),
-            None => format!("no compatible registry version of {name}"),
-        };
-        let mut explanation = format!(
+        format!(
             "{problem}; eligible versions: [{}]\n{}",
             versions.join(", "),
             reasons.join("\n")
-        );
-        if held {
-            explanation.push_str(&format!("\n  {name} is held at its reviewed pin; changing it requires expanding the update to include {name}"));
-        }
-        explanation
+        )
     }
 
     fn expand(&mut self, name: &str, manifest: &Manifest, registry: &str) -> Result<()> {
         let ancestors = self.ancestors(name);
         let depth = self.depth[name] + 1;
-        let mut add = |to: &String, range: &str, path: Option<&str>| {
+        let mut add = |to: &String, request: Request| {
             if ancestors.contains_key(to) {
                 return Err(format!(
                     "registry dependency cycle: {} -> {to}",
@@ -256,7 +344,10 @@ impl State {
             self.requirements
                 .entry(to.clone())
                 .or_default()
-                .push(Requirement::new(Some(name), range, path)?);
+                .push(Requirement {
+                    from: Some(name.to_owned()),
+                    request,
+                });
             self.depth
                 .entry(to.clone())
                 .and_modify(|d| *d = (*d).min(depth))
@@ -267,7 +358,7 @@ impl State {
             if request.registry != registry {
                 return Err(format!("{name}@{} Kamotsu.toml [dependencies.{dep}] requires registry {:?}, but the selected index is {registry:?}", manifest.version, request.registry));
             }
-            add(dep, &request.version, None)?;
+            add(dep, Request::range(&request.version)?)?;
         }
         for (dep, dir) in &manifest.dependencies {
             crate::package::graph::catalog_path(Path::new(name), dep, dir).map_err(|e| {
@@ -276,39 +367,80 @@ impl State {
                     manifest.version
                 )
             })?;
-            add(dep, "*", Some(dir))?;
+            add(dep, Request::Path(dir.clone()))?;
         }
         Ok(())
     }
 }
 
-#[derive(Clone)]
+#[derive(Default)]
 struct Conflict {
-    message: String,
+    reasons: BTreeSet<Cause>,
     held: bool,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Cause {
+    Rejected(Bypass),
+    Requirements(String),
+}
+
+impl Cause {
+    fn message(&self) -> String {
+        match self {
+            Self::Rejected(b) => format!("rejected {b}"),
+            Self::Requirements(message) => message.clone(),
+        }
+    }
+}
+
+impl Conflict {
+    fn new(cause: Cause, held: bool) -> Self {
+        Self {
+            reasons: BTreeSet::from([cause]),
+            held,
+        }
+    }
+
+    fn bypass_reason(&self, name: &str, version: &str) -> String {
+        self.reasons
+            .iter()
+            .map(|cause| match cause {
+                Cause::Rejected(b) if b.name == name && b.version == version => b.reason.clone(),
+                cause => cause
+                    .message()
+                    .lines()
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
 }
 
 enum Failure {
     /// A different version of a package on this branch can change its requirements.
     Conflict(Conflict),
-    /// Acquisition, index integrity, or manifest identity failed. Never substitute an
-    /// older release merely because the selected bytes could not be authenticated.
+    /// Unreviewed path binding, unavailable source, or failed authentication.
+    /// None can be resolved by choosing a different version on another branch.
     Invalid(String),
 }
 
 struct Solver<'a, F> {
     index: &'a Index,
     root: &'a str,
-    locked: &'a BTreeMap<String, Pin>,
+    locked: &'a Solution,
     update: Option<&'a str>,
     read: F,
     // Include origin, revision and tree digest. Equal bytes at a different revision
     // still require verifying that the claimed commit supplies them.
-    manifests: BTreeMap<(String, String, String, String), Manifest>,
+    manifests: BTreeMap<(String, String, String, String), CandidateManifest>,
+    bypassed: BTreeSet<Bypass>,
 }
 
-impl<F: FnMut(&str, &Pin) -> Result<Manifest>> Solver<'_, F> {
-    fn manifest(&mut self, name: &str, pin: &Pin) -> Result<&Manifest> {
+impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
+    fn manifest(&mut self, name: &str, pin: &Pin) -> Result<&CandidateManifest> {
         let key = (
             name.to_owned(),
             pin.url.clone(),
@@ -318,54 +450,37 @@ impl<F: FnMut(&str, &Pin) -> Result<Manifest>> Solver<'_, F> {
         match self.manifests.entry(key) {
             std::collections::btree_map::Entry::Occupied(e) => Ok(e.into_mut()),
             std::collections::btree_map::Entry::Vacant(e) => {
-                let manifest = (self.read)(name, pin)?;
+                let candidate = (self.read)(name, pin)?;
+                let manifest = &candidate.manifest;
                 if manifest.name != name || !names::is_version(&manifest.version) {
                     return Err(format!(
                         "registry pin for {name} contains unexpected package {}@{}",
                         manifest.name, manifest.version
                     ));
                 }
-                Ok(e.insert(manifest))
+                Ok(e.insert(candidate))
             }
         }
     }
 
-    fn candidates(&mut self, name: &str) -> Result<Vec<Candidate>> {
+    fn candidates(&self, name: &str, unbound: bool) -> Result<Vec<Candidate>> {
         let mut candidates = self.index.packages.get(name).cloned().unwrap_or_default();
-        let Some(pin) = self.locked.get(name) else {
+        let Some((version, pin)) = self.locked.get(name) else {
             candidates.retain(|c| !c.yanked);
             return Ok(candidates);
         };
-        let version = self.manifest(name, pin)?.version.clone();
-        if candidates.first().is_some_and(|c| c.pin.url != pin.url) {
+        if !candidates
+            .iter()
+            .any(|c| &c.version == version && &c.pin == pin)
+        {
             return Err(format!(
-                "registry origin for {name} differs from the reviewed Git origin {}",
-                pin.url
+                "registry index lacks the reviewed Git pin for {name}@{version}"
             ));
         }
-        match candidates.iter().find(|c| c.version == version) {
-            Some(c) if &c.pin != pin => {
-                return Err(format!(
-                    "registry remapped previously locked {name}@{version} to a different Git pin"
-                ))
-            }
-            Some(_) => {}
-            None => candidates.push(Candidate {
-                version,
-                pin: pin.clone(),
-                yanked: true,
-            }),
-        }
-        candidates.retain(|c| {
-            &c.pin == pin || (!c.yanked && self.update.is_none_or(|target| target == name))
-        });
-        sort_versions(&mut candidates);
-        if self.update.is_none() {
-            let position = candidates
-                .iter()
-                .position(|c| &c.pin == pin)
-                .expect("retained lock entry");
-            candidates[..=position].rotate_right(1);
+        if self.update == Some(name) {
+            candidates.retain(|c| !c.yanked || (!unbound && &c.version == version));
+        } else {
+            candidates.retain(|c| &c.version == version);
         }
         Ok(candidates)
     }
@@ -381,10 +496,18 @@ impl<F: FnMut(&str, &Pin) -> Result<Manifest>> Solver<'_, F> {
                     .iter()
                     .any(|c| !c.yanked && state.matches(name, &c.version))
             });
-        Conflict {
-            message: state.explain(self.root, name, candidates, held),
-            held,
+        let problem = match state.selected.get(name) {
+            Some(selected) => format!(
+                "selected {name}@{} conflicts with the accumulated requirements",
+                selected.version
+            ),
+            None => format!("no compatible registry version of {name}"),
+        };
+        let mut message = state.explain(self.root, name, candidates, &problem);
+        if held {
+            message.push_str(&format!("\n  {name} is held at its reviewed pin; changing it requires expanding the update to include {name}"));
         }
+        Conflict::new(Cause::Requirements(message), held)
     }
 
     fn choose(
@@ -392,90 +515,165 @@ impl<F: FnMut(&str, &Pin) -> Result<Manifest>> Solver<'_, F> {
         mut branch: State,
         name: &str,
         candidate: &Candidate,
+        missing_binding: Option<&str>,
     ) -> std::result::Result<Solution, Failure> {
+        let invalid = |reason| {
+            Failure::Invalid(match missing_binding {
+                Some(binding) => format!("{binding}\n{reason}"),
+                None => reason,
+            })
+        };
         let registry = self.index.registry.as_str();
         let dependency = name != self.root;
-        let manifest = self
+        let source = self
             .manifest(name, &candidate.pin)
-            .map_err(Failure::Invalid)?;
+            .map_err(|err| invalid(format!("registry {name}@{}: {err}", candidate.version)))?;
+        let manifest = &source.manifest;
         if manifest.version != candidate.version {
-            return Err(Failure::Invalid(format!(
+            return Err(invalid(format!(
                 "registry selected {name}@{} but its pinned manifest declares {}@{}",
                 candidate.version, manifest.name, manifest.version
             )));
         }
+        let reject = |reason: String| {
+            Failure::Conflict(Conflict::new(
+                Cause::Rejected(Bypass {
+                    name: name.to_owned(),
+                    version: candidate.version.clone(),
+                    reason,
+                }),
+                false,
+            ))
+        };
+        manifest
+            .check_toolchain(crate::identity::MAKOTO_VERSION)
+            .map_err(|diagnostic| reject(diagnostic.message))?;
         if dependency && manifest.library.is_none() {
-            return Err(Failure::Conflict(Conflict {
-                message: format!(
-                    "{name}@{} is a binary package; its dependent requires a source library",
-                    candidate.version
-                ),
-                held: false,
-            }));
+            return Err(reject(
+                "binary package; its dependent requires a source library".into(),
+            ));
+        }
+        for module in manifest.library.as_ref().unwrap_or(&source.binary_modules) {
+            if let Some(owner) = branch.module_owners.insert(module.clone(), name.to_owned()) {
+                return Err(reject(format!(
+                    "module `{module}` is already owned by {owner}@{}",
+                    branch.selected[&owner].version
+                )));
+            }
         }
         branch.selected.insert(name.to_owned(), candidate.clone());
-        branch.expand(name, manifest, registry).map_err(|message| {
-            Failure::Conflict(Conflict {
-                message,
-                held: false,
-            })
-        })?;
-        // A shared dependency selected earlier may just have acquired another constraint.
-        if let Some((dep, _)) = branch
-            .selected
-            .iter()
-            .find(|(dep, c)| !branch.matches(dep, &c.version))
-        {
-            let available = self.candidates(dep).map_err(Failure::Invalid)?;
-            return Err(Failure::Conflict(self.conflict(&branch, dep, &available)));
-        }
+        branch.expand(name, manifest, registry).map_err(reject)?;
         self.search(branch)
     }
 
+    fn unbound(&self, state: &State, name: &str) -> bool {
+        if name == self.root || (self.locked.contains_key(name) && self.update != Some(name)) {
+            return false;
+        }
+        let requests = &state.requirements[name];
+        requests
+            .iter()
+            .any(|r| matches!(r.request, Request::Path(_)))
+            && !requests.iter().any(|r| match &r.request {
+                Request::Range(_, _) => r.from.as_deref() == Some(self.root),
+                Request::Pin(_) => true,
+                Request::Path(_) => false,
+            })
+    }
+
+    fn unbound_message(&self, state: &State, name: &str) -> Result<String> {
+        let eligible = self
+            .candidates(name, true)?
+            .into_iter()
+            .filter(|c| state.matches(name, &c.version))
+            .collect::<Vec<_>>();
+        let problem = format!("unranged path dependency {name} has no reviewed binding");
+        let message = state.explain(self.root, name, &eligible, &problem);
+        Ok(format!(
+            "{message}\n  pass --pin {name}=VERSION, or declare a registry requirement for {name} in the root manifest"
+        ))
+    }
+
     fn search(&mut self, state: State) -> std::result::Result<Solution, Failure> {
-        let unassigned = state
-            .requirements
+        // A later manifest may add a path declaration or a range to a package
+        // already selected. Examine every reached name, including those packages.
+        let missing_binding = state
+            .depth
             .keys()
-            .filter(|name| !state.selected.contains_key(*name))
+            .filter(|name| self.unbound(&state, name))
+            .min_by_key(|name| (state.depth[*name], *name))
+            .map(|name| self.unbound_message(&state, name))
+            .transpose()
+            .map_err(Failure::Invalid)?;
+        if let Some((name, _)) = state
+            .selected
+            .iter()
+            .find(|(name, c)| !state.matches(name, &c.version))
+        {
+            if let Some(binding) = missing_binding {
+                return Err(Failure::Invalid(binding));
+            }
+            let available = self.candidates(name, false).map_err(Failure::Invalid)?;
+            return Err(Failure::Conflict(self.conflict(&state, name, &available)));
+        }
+        let next = state
+            .depth
+            .keys()
+            .filter(|name| !state.selected.contains_key(*name) && !self.unbound(&state, name))
             .min_by_key(|name| (state.depth[*name], *name));
-        let Some(name) = unassigned else {
+        // Collect declarations from the other reachable, bound manifests before
+        // reporting the missing binding. Never acquire an unbound candidate.
+        let Some(name) = next else {
+            if let Some(binding) = missing_binding {
+                return Err(Failure::Invalid(binding));
+            }
             return Ok(state
                 .selected
                 .into_iter()
                 .map(|(name, c)| (name, (c.version, c.pin)))
                 .collect());
         };
-        let candidates = self.candidates(name).map_err(Failure::Invalid)?;
-        let mut first_conflict = None;
-        let mut held_conflict = None;
+        let candidates = self.candidates(name, false).map_err(Failure::Invalid)?;
+        let mut rejected = Conflict::default();
         for candidate in candidates
             .iter()
             .filter(|c| state.matches(name, &c.version))
         {
-            match self.choose(state.clone(), name, candidate) {
+            match self.choose(state.clone(), name, candidate, missing_binding.as_deref()) {
                 Err(Failure::Conflict(conflict)) => {
-                    if conflict.held && held_conflict.is_none() {
-                        held_conflict = Some(conflict.clone());
+                    if let Some(binding) = missing_binding {
+                        return Err(Failure::Invalid(binding));
                     }
-                    first_conflict.get_or_insert(conflict);
+                    self.bypassed.insert(Bypass {
+                        name: name.to_owned(),
+                        version: candidate.version.clone(),
+                        reason: conflict.bypass_reason(name, &candidate.version),
+                    });
+                    rejected.held |= conflict.held;
+                    rejected.reasons.extend(conflict.reasons);
                 }
                 Ok(_)
                     if self.update == Some(name)
-                        && self.locked.get(name) == Some(&candidate.pin)
-                        && held_conflict.is_some() =>
+                        && self
+                            .locked
+                            .get(name)
+                            .is_some_and(|(version, _)| version == &candidate.version)
+                        && rejected.held =>
                 {
                     // A compatible intermediate upgrade is fine. Falling back to exactly
                     // the starting target would conceal the required additional update.
-                    return Err(Failure::Conflict(held_conflict.expect("held conflict")));
+                    return Err(Failure::Conflict(rejected));
                 }
                 other => return other,
             }
         }
-        Err(Failure::Conflict(
-            held_conflict
-                .or(first_conflict)
-                .unwrap_or_else(|| self.conflict(&state, name, &candidates)),
-        ))
+        if let Some(binding) = missing_binding {
+            return Err(Failure::Invalid(binding));
+        }
+        if rejected.reasons.is_empty() {
+            rejected = self.conflict(&state, name, &candidates);
+        }
+        Err(Failure::Conflict(rejected))
     }
 }
 

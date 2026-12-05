@@ -13,10 +13,9 @@
 //!    both pass.
 //! 6. Stage `<name>`, `<name>.ofuda` and `<name>.evidence/` and publish them atomically.
 //!
-//! A refused or failed release leaves nothing new in `target/release/` and does not touch an
-//! earlier release. Source files are never rewritten by a release (a stale script that is
-//! accepted keeps its header; `kamotsu prove` updates it), so the certificate describes the
-//! sources exactly as they are.
+//! A divergent generation refuses publication and preserves the published tree and link.
+//! A successful switch retains the previous generation. A release leaves source files
+//! as they are. An accepted stale script keeps its header until `kamotsu prove` updates it.
 
 use crate::certify;
 use crate::codes;
@@ -31,6 +30,11 @@ use makoto_base::{Diagnostic, Diagnostics, Digest, FileId, Span};
 use makoto_cgen::Mode;
 use ofuda::{EvidenceBundle, Lock, Rebuild};
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// What a successful release produced.
@@ -247,10 +251,11 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
 
     // 4. Reproduce the release artifact.
     history.enter(Step::Native);
-    let staging_root = ctx.target().join("kamotsu/staging");
-    let staging = staging_root.join(format!("release-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging);
-    let cleanup = Cleanup(staging.clone());
+    let work = crate::native::WorkDir::create(&ctx.target().join("kamotsu/staging")).map_err(|e| {
+        refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, format!("cannot stage release: {e}")));
+        FAILURE
+    })?;
+    let staging = work.path();
     let (artifact_bytes, native, reproducible) = if pkg.manifest.library.is_some() {
         let bytes = certify::library_bytes(verified.package()).map_err(|d| {
             ctx.diags(&d, &pkg.map);
@@ -264,7 +269,7 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
         let reproduced = second.source_lock == pkg.source_lock && second.inventory == pkg.inventory && bytes == regenerated;
         (bytes, None, reproduced)
     } else {
-        let (bytes, build, reproduced) = build_native(ctx, &verified, &staging, history)?;
+        let (bytes, build, reproduced) = build_native(ctx, &verified, staging, history)?;
         (bytes, Some(build), reproduced)
     };
 
@@ -342,21 +347,31 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     }
     let pinned = ofuda.sources.lock.map(|digest| (name.as_str(), digest));
     let dir = match publish_release(&ctx.target(), &out, &ofuda_digest, pinned) {
-        Ok(d) => d,
-        Err(e) => {
-            refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, format!("release not published: {e}")));
+        Ok(dir) => dir,
+        Err(error) => {
+            if let PublishError::Divergent { generation, path } = &error {
+                let (display, path_hex) = display_path(path);
+                let mut record = json!({
+                    "package": name, "ofuda": ofuda_digest, "generation": generation.display().to_string(), "path": display,
+                });
+                if let Some(hex) = path_hex {
+                    record["path_hex"] = json!(hex);
+                }
+                r.record("release-divergent", record);
+            }
+            refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, error.to_string()));
             return Err(FAILURE);
         }
     };
-    drop(cleanup);
     let release = ctx.target().join("release");
     r.status("Ofuda", format!("wrote {}/{name}.ofuda ({ofuda_digest}) and the evidence bundle ({} objects)", release.display(), bundle.len()));
-    r.status("Kamotsu", format!("published release {}/{name} ({artifact_digest}); stage S0, back-end evidence {}", release.display(), ofuda.codegen.evidence_kind()));
+    r.status("Kamotsu", format!("published release {}/{name} ({artifact_digest}) from generation {}; stage S0, back-end evidence {}", release.display(), dir.display(), ofuda.codegen.evidence_kind()));
     r.record(
         "release",
         json!({
             "package": name, "ofuda": ofuda_digest.to_string(), "artifact": artifact_digest.to_string(),
             "obligations": proved.g.obligations.len(), "dir": dir.display().to_string(),
+            "link": release.display().to_string(), "generation": dir.display().to_string(),
         }),
     );
     Ok(Released {
@@ -420,57 +435,196 @@ fn build_native(ctx: &Ctx, verified: &VerifiedPackage<'_>, staging: &Path, histo
     Ok((artifact_bytes, first, reproducible))
 }
 
-/// Removes a staging directory when dropped.
-struct Cleanup(PathBuf);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Move the staged release into `target/releases/<ofuda digest>` and point `target/release`
-/// at it by renaming a fresh symbolic link over the old one — a single atomic step. Until
-/// that rename, `target/release` still names the earlier release, untouched.
+/// Install or reuse the checked generation and switch the public release link.
 pub fn publish(target: &Path, staged: &Path, ofuda: &Digest) -> Result<PathBuf, String> {
-    publish_release(target, staged, ofuda, None)
+    publish_release(target, staged, ofuda, None).map_err(|e| e.to_string())
 }
 
-fn publish_release(target: &Path, staged: &Path, ofuda: &Digest, sources: Option<(&str, Digest)>) -> Result<PathBuf, String> {
-    let releases = target.join("releases");
-    std::fs::create_dir_all(&releases).map_err(|e| format!("cannot create {}: {e}", releases.display()))?;
-    let guard = std::fs::File::open(&releases).map_err(|e| format!("cannot open {}: {e}", releases.display()))?;
-    guard.lock().map_err(|e| format!("cannot lock {}: {e}", releases.display()))?;
-    let id = ofuda.to_hex();
-    let dest = releases.join(&id);
-    if dest.exists() {
-        if let Some((name, expected)) = sources {
-            crate::sources::bundle::check_published(&dest.join(format!("{name}.sources")), expected)?;
-        }
-        let _ = std::fs::remove_dir_all(staged);
-    } else {
-        std::fs::rename(staged, &dest).map_err(|e| format!("cannot move the staged release: {e}"))?;
+/// A damaged directory can contain Unix filenames that JSON strings cannot represent.
+fn display_path(path: &Path) -> (String, Option<String>) {
+    if let Some(path) = path.to_str() {
+        return (path.to_owned(), None);
     }
-    let link = target.join("release");
-    if let Ok(m) = std::fs::symlink_metadata(&link) {
-        if !m.file_type().is_symlink() {
-            // A directory from an older layout: keep it, out of the way.
-            let aside = releases.join(format!("previous-{}", std::process::id()));
-            std::fs::rename(&link, &aside).map_err(|e| format!("cannot move the old target/release aside: {e}"))?;
+    let bytes = path.as_os_str().as_bytes();
+    let hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    (bytes.escape_ascii().to_string(), Some(hex))
+}
+
+/// Keep relative paths (including empty directories) and lstat each entry so
+/// symlinks in a damaged generation are compared without following them.
+fn generation_entries(root: &Path) -> Result<BTreeMap<PathBuf, fs::Metadata>, (PathBuf, io::Error)> {
+    let mut entries = BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        let relative = path.strip_prefix(root).expect("walk started at root");
+        let at_path = |e| (relative.to_owned(), e);
+        let meta = fs::symlink_metadata(&path).map_err(at_path)?;
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path).map_err(at_path)? {
+                pending.push(entry.map_err(at_path)?.path());
+            }
         }
+        entries.insert(relative.to_owned(), meta);
+    }
+    Ok(entries)
+}
+
+fn same_bytes(staged: &Path, existing: &Path) -> io::Result<bool> {
+    let mut staged = fs::File::open(staged)?;
+    let Ok(mut existing) = fs::File::open(existing) else { return Ok(false) };
+    let (mut a, mut b) = ([0; 8192], [0; 8192]);
+    loop {
+        let n = staged.read(&mut a)?;
+        if n == 0 {
+            return Ok(matches!(existing.read(&mut b[..1]), Ok(0)));
+        }
+        if existing.read_exact(&mut b[..n]).is_err() || a[..n] != b[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+fn first_difference(staged: &Path, existing: &Path, expected: &BTreeMap<PathBuf, fs::Metadata>) -> io::Result<Option<PathBuf>> {
+    let actual = match generation_entries(existing) {
+        Ok(actual) => actual,
+        Err((path, _)) => return Ok(Some(path)),
+    };
+    for path in expected.keys().chain(actual.keys()).collect::<BTreeSet<_>>() {
+        let equal = match (expected.get(path), actual.get(path)) {
+            (Some(a), Some(b)) if a.file_type() == b.file_type()
+                && (a.permissions().mode() ^ b.permissions().mode()) & 0o111 == 0 => {
+                a.is_dir() || (a.len() == b.len() && same_bytes(&staged.join(path), &existing.join(path))?)
+            }
+            _ => false,
+        };
+        if !equal {
+            return Ok(Some(path.clone()));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Debug)]
+enum PublishError {
+    Divergent { generation: PathBuf, path: PathBuf },
+    Other(String),
+}
+
+impl From<String> for PublishError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Divergent { generation, path } => write!(
+                f, "generation {} does not hold the bytes its name certifies (first differing path: {}). To recover, remove that directory and release again",
+                generation.display(), display_path(path).0,
+            ),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Find the direct entry retained by a link, including absolute or aliased targets.
+fn previous_generation(releases: &Path, path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    if parent == releases {
+        return Some(path.to_owned());
+    }
+    let canonical = releases.canonicalize().ok()?;
+    if parent.canonicalize().ok()? == canonical {
+        return Some(releases.join(path.file_name()?));
+    }
+    let resolved = path.canonicalize().ok()?;
+    let name = resolved.file_name()?;
+    (resolved.parent() == Some(&canonical)).then(|| releases.join(name))
+}
+
+fn is_generation_name(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_bytes();
+    (bytes.len() == 64 && bytes.iter().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        || bytes.strip_prefix(b"previous-").is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit))
+}
+
+fn publish_release(target: &Path, staged: &Path, ofuda: &Digest, sources: Option<(&str, Digest)>) -> Result<PathBuf, PublishError> {
+    let releases = target.join("releases");
+    fs::create_dir_all(&releases).map_err(|e| format!("cannot create {}: {e}", releases.display()))?;
+    let guard = fs::File::open(&releases).map_err(|e| format!("cannot open {}: {e}", releases.display()))?;
+    guard.lock().map_err(|e| format!("cannot lock {}: {e}", releases.display()))?;
+    let expected = generation_entries(staged)
+        .map_err(|(path, e)| format!("cannot inspect staged {}: {e}", staged.join(path).display()))?;
+    if !expected[Path::new("")].is_dir() {
+        return Err(format!("expected a staged directory at {}", staged.display()).into());
+    }
+    // Discarding or renaming a stage must never move or remove published evidence.
+    let store_path = releases.canonicalize().map_err(|e| format!("cannot locate {}: {e}", releases.display()))?;
+    let stage_path = staged.canonicalize().map_err(|e| format!("cannot locate {}: {e}", staged.display()))?;
+    if stage_path.starts_with(&store_path) || store_path.starts_with(&stage_path) {
+        return Err(format!("staging directory {} overlaps release store {}", staged.display(), releases.display()).into());
+    }
+    if let Some((path, _)) = expected.iter().find(|(_, m)| !m.is_dir() && !m.is_file()) {
+        return Err(format!("unexpected file type in staged generation at {}", path.display()).into());
+    }
+    if let Some((name, digest)) = sources {
+        // Authenticate the generation about to be installed. A byte-identical
+        // existing generation inherits this check, including its original edges.
+        crate::sources::bundle::check_release_sidecar(&staged.join(format!("{name}.sources")), digest)?;
+    }
+    let relative_dest = Path::new("releases").join(ofuda.to_hex());
+    let dest = target.join(&relative_dest);
+    let link = target.join("release");
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => {
+            let difference = first_difference(staged, &dest, &expected)
+                .map_err(|e| format!("cannot compare staged release: {e}"))?;
+            fs::remove_dir_all(staged).map_err(|e| format!("cannot discard staged release: {e}"))?;
+            if let Some(path) = difference {
+                let path = if path.as_os_str().is_empty() { PathBuf::from(".") } else { path };
+                return Err(PublishError::Divergent { generation: dest, path });
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::rename(staged, &dest).map_err(|e| format!("cannot move the staged release: {e}"))?;
+        }
+        Err(e) => return Err(format!("cannot inspect {}: {e}", dest.display()).into()),
+    }
+    let previous = match fs::symlink_metadata(&link) {
+        Ok(m) if m.is_symlink() => {
+            let to = fs::read_link(&link).map_err(|e| format!("cannot read {}: {e}", link.display()))?;
+            previous_generation(&releases, &target.join(to))
+        }
+        Ok(_) => {
+            // Preserve a directory from the older layout through this switch.
+            let aside = releases.join(format!("previous-{}", std::process::id()));
+            fs::rename(&link, &aside).map_err(|e| format!("cannot move the old target/release aside: {e}"))?;
+            Some(aside)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot inspect {}: {e}", link.display()).into()),
+    };
+    if previous.as_ref() == Some(&dest) {
+        return Ok(dest);
     }
     let tmp = target.join(format!(".release.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(Path::new("releases").join(&id), &tmp).map_err(|e| format!("cannot create the release link: {e}"))?;
+    std::os::unix::fs::symlink(&relative_dest, &tmp).map_err(|e| format!("cannot create the release link: {e}"))?;
     std::fs::rename(&tmp, &link).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("cannot publish target/release: {e}")
     })?;
-    // Older releases are no longer referenced.
-    if let Ok(rd) = std::fs::read_dir(&releases) {
-        for e in rd.flatten() {
-            if e.file_name().to_string_lossy() != id {
-                let _ = std::fs::remove_dir_all(e.path());
+    // A reader can still open files through the preceding generation's pinned path.
+    let prune_error = |e| format!("published {} to {}, but could not prune older generations: {e}", link.display(), dest.display());
+    for entry in fs::read_dir(&releases).map_err(prune_error)? {
+        let entry = entry.map_err(prune_error)?;
+        let path = entry.path();
+        if path != dest && previous.as_ref() != Some(&path) && is_generation_name(&entry.file_name()) {
+            if entry.file_type().map_err(prune_error)?.is_dir() {
+                fs::remove_dir_all(path).map_err(prune_error)?;
+            } else {
+                fs::remove_file(path).map_err(prune_error)?;
             }
         }
     }
@@ -500,28 +654,179 @@ mod tests {
         std::fs::create_dir_all(s.join("p.evidence")).unwrap();
         std::fs::write(s.join("p"), [n]).unwrap();
         std::fs::write(s.join("p.ofuda"), [n, n]).unwrap();
+        std::fs::write(s.join("p.evidence/witness"), [n; 3]).unwrap();
         s
     }
 
     #[test]
-    fn publication_swaps_one_link_and_keeps_the_old_release_until_then() {
+    fn publication_retains_the_preceding_generation_and_reuses_an_identical_current_one() {
+        use std::os::unix::fs::MetadataExt;
         let t = scratch("swap");
         let d1 = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"1");
         let d2 = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"2");
-        publish(&t, &stage(&t, 1), &d1).unwrap();
-        assert_eq!(std::fs::read(t.join("release/p")).unwrap(), [1]);
-        assert!(std::fs::symlink_metadata(t.join("release")).unwrap().file_type().is_symlink());
-        // A publication that fails (the staged directory is gone) leaves the release as it was.
+        let d3 = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"3");
+        let first = publish(&t, &stage(&t, 1), &d1).unwrap();
+        assert!(fs::symlink_metadata(t.join("release")).unwrap().is_symlink());
         assert!(publish(&t, &t.join("kamotsu/staging/missing"), &d2).is_err());
-        assert_eq!(std::fs::read(t.join("release/p")).unwrap(), [1]);
-        // A successful one replaces it in one step and removes the unreferenced release.
-        publish(&t, &stage(&t, 2), &d2).unwrap();
-        assert_eq!(std::fs::read(t.join("release/p.ofuda")).unwrap(), [2, 2]);
-        assert_eq!(std::fs::read_dir(t.join("releases")).unwrap().count(), 1);
-        // Publishing the same certificate again is idempotent.
-        publish(&t, &stage(&t, 2), &d2).unwrap();
-        assert_eq!(std::fs::read(t.join("release/p")).unwrap(), [2]);
-        let _ = std::fs::remove_dir_all(&t);
+        assert_eq!(fs::read(t.join("release/p")).unwrap(), [1]);
+
+        let second = publish(&t, &stage(&t, 2), &d2).unwrap();
+        assert_eq!(fs::read(t.join("release/p.ofuda")).unwrap(), [2, 2]);
+        assert_eq!(fs::read(first.join("p.ofuda")).unwrap(), [1, 1]);
+        let generation = fs::File::open(&second).unwrap();
+        let artifact = fs::File::open(second.join("p")).unwrap();
+        let staged = stage(&t, 2);
+        assert_eq!(publish(&t, &staged, &d2).unwrap(), second);
+        assert_eq!(fs::metadata(&second).unwrap().ino(), generation.metadata().unwrap().ino());
+        assert_eq!(fs::metadata(second.join("p")).unwrap().ino(), artifact.metadata().unwrap().ino());
+        assert!(!staged.exists());
+        assert_eq!(fs::read(first.join("p")).unwrap(), [1]);
+        assert_eq!(fs::read_dir(t.join("releases")).unwrap().count(), 2);
+
+        // A previous link may have an absolute spelling with an aliased parent.
+        let alias = t.join("release-store");
+        std::os::unix::fs::symlink(t.join("releases"), &alias).unwrap();
+        fs::remove_file(t.join("release")).unwrap();
+        std::os::unix::fs::symlink(alias.join(d2.to_hex()), t.join("release")).unwrap();
+        fs::write(t.join("releases/README"), b"keep").unwrap();
+        fs::create_dir(t.join("releases/inspection")).unwrap();
+        publish(&t, &stage(&t, 3), &d3).unwrap();
+        assert!(!first.exists());
+        assert_eq!(fs::read(second.join("p")).unwrap(), [2]);
+        assert_eq!(fs::read(t.join("release/p")).unwrap(), [3]);
+        assert_eq!(fs::read(t.join("releases/README")).unwrap(), b"keep");
+        assert!(t.join("releases/inspection").is_dir());
+        assert_eq!(fs::read_dir(t.join("releases")).unwrap().count(), 4);
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    // Capture all generations, including the bytes of a symlink's target path.
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, u64, Vec<u8>)> {
+        use std::os::unix::fs::MetadataExt;
+        generation_entries(root).unwrap().into_iter().map(|(path, meta)| {
+            let entry = root.join(&path);
+            let bytes = if meta.is_symlink() {
+                fs::read_link(entry).unwrap().as_os_str().as_bytes().to_vec()
+            } else if meta.is_file() {
+                fs::read(entry).unwrap()
+            } else {
+                Vec::new()
+            };
+            (path, (meta.mode(), meta.ino(), bytes))
+        }).collect()
+    }
+
+    #[test]
+    fn divergence_preserves_every_generation_and_the_link_until_the_operator_removes_it() {
+        let t = scratch("damaged");
+        let id = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"current");
+        let old = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"old");
+        let previous = publish(&t, &stage(&t, 2), &old).unwrap();
+        let dir = publish(&t, &stage(&t, 1), &id).unwrap();
+        let link = t.join("release");
+        let releases = t.join("releases");
+        let refuses = |dest: &Path, staged: PathBuf, id: &Digest, path: &str| {
+            let before = snapshot(&releases);
+            let pointer = fs::read_link(&link).unwrap();
+            let error = publish_release(&t, &staged, id, None).unwrap_err();
+            assert!(matches!(&error, PublishError::Divergent { generation, path: p } if generation == dest && p == Path::new(path)));
+            let message = error.to_string();
+            for part in [dest.to_str().unwrap(), &format!("first differing path: {path}"), "does not hold the bytes its name certifies", "remove that directory and release again"] {
+                assert!(message.contains(part), "{message}");
+            }
+            assert!(!staged.exists());
+            assert_eq!(snapshot(&releases), before);
+            assert_eq!(fs::read_link(&link).unwrap(), pointer);
+        };
+        let refuses_then_recovers = |path: &str| {
+            refuses(&dir, stage(&t, 1), &id, path);
+            if fs::symlink_metadata(&dir).unwrap().is_symlink() {
+                fs::remove_file(&dir).unwrap();
+            } else {
+                fs::remove_dir_all(&dir).unwrap();
+            }
+            let expected = stage(&t, 1);
+            let contents = snapshot(&expected);
+            assert_eq!(publish(&t, &expected, &id).unwrap(), dir);
+            assert_eq!(snapshot(&dir), contents);
+            assert_eq!(fs::read_dir(&releases).unwrap().count(), 2);
+        };
+
+        fs::write(dir.join("p"), [0]).unwrap();
+        refuses_then_recovers("p");
+        fs::remove_file(dir.join("p.evidence/witness")).unwrap();
+        refuses_then_recovers("p.evidence/witness");
+        fs::write(dir.join("extra"), []).unwrap();
+        refuses_then_recovers("extra");
+        fs::create_dir(dir.join("extra")).unwrap();
+        fs::write(dir.join("z"), []).unwrap();
+        refuses_then_recovers("extra");
+        let mode = fs::metadata(dir.join("p")).unwrap().permissions().mode();
+        fs::set_permissions(dir.join("p"), fs::Permissions::from_mode(mode ^ 0o010)).unwrap();
+        refuses_then_recovers("p");
+        fs::remove_file(dir.join("p")).unwrap();
+        fs::create_dir(dir.join("p")).unwrap();
+        refuses_then_recovers("p");
+        fs::rename(dir.join("p"), t.join("outside")).unwrap();
+        std::os::unix::fs::symlink(t.join("outside"), dir.join("p")).unwrap();
+        refuses_then_recovers("p");
+        assert_eq!(fs::read(t.join("outside")).unwrap(), [1]);
+
+        let outside = t.join("outside-tree");
+        fs::rename(&dir, &outside).unwrap();
+        fs::write(outside.join("marker"), b"keep").unwrap();
+        let before = snapshot(&outside);
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        refuses_then_recovers(".");
+        assert_eq!(snapshot(&outside), before);
+
+        fs::write(previous.join("p"), [0]).unwrap();
+        refuses(&previous, stage(&t, 2), &old, "p");
+        fs::remove_dir_all(&previous).unwrap();
+        assert_eq!(publish(&t, &stage(&t, 2), &old).unwrap(), previous);
+        assert_eq!(fs::read(link.join("p")).unwrap(), [2]);
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
+    fn a_published_tree_or_its_parent_cannot_be_discarded_as_staging() {
+        let t = scratch("overlapping-stage");
+        let id = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"current");
+        let dir = publish(&t, &stage(&t, 1), &id).unwrap();
+        let releases = t.join("releases");
+        let alias = t.join("alias");
+        std::os::unix::fs::symlink(&releases, &alias).unwrap();
+        let before = snapshot(&releases);
+        let pointer = fs::read_link(t.join("release")).unwrap();
+        for staged in [&dir, &alias.join(id.to_hex()).join("p.evidence"), &releases, &t] {
+            let error = publish(&t, staged, &id).unwrap_err();
+            assert!(error.contains("overlaps release store"), "{error}");
+            assert_eq!(snapshot(&releases), before);
+            assert_eq!(fs::read_link(t.join("release")).unwrap(), pointer);
+        }
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
+    fn divergence_messages_preserve_the_bytes_of_non_utf8_paths() {
+        use std::ffi::OsStr;
+        let raw = Path::new(OsStr::from_bytes(b"dir/\xff"));
+        assert_eq!(display_path(raw), (r"dir/\xff".into(), Some("6469722fff".into())));
+        assert_eq!(display_path(Path::new(r"dir/\xff")), (r"dir/\xff".into(), None));
+        assert_eq!(display_path(Path::new("証拠")), ("証拠".into(), None));
+    }
+
+    #[test]
+    fn a_staged_generation_requires_ordinary_entries_and_the_bound_sidecar() {
+        let t = scratch("bad-staging");
+        let id = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"bad");
+        let staged = stage(&t, 1);
+        std::os::unix::fs::symlink("p", staged.join("extra")).unwrap();
+        assert!(publish(&t, &staged, &id).unwrap_err().contains("extra"));
+        fs::remove_file(staged.join("extra")).unwrap();
+        assert!(publish_release(&t, &staged, &id, Some(("p", id))).unwrap_err().to_string().contains("p.sources"));
+        assert!(!t.join("release").exists());
+        let _ = fs::remove_dir_all(t);
     }
 
     #[test]

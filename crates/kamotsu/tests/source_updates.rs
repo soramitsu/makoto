@@ -321,14 +321,38 @@ fn pinned_release_and_its_source_export_verify_after_relocation() {
         .join("README.md");
     let intact = fs::read(&published_readme).unwrap();
     fs::write(&published_readme, "corrupted after publication").unwrap();
+    let link = control.join("target/release");
+    let linked = fs::read_link(&link).unwrap();
+    let generation = control.join("target").join(&linked);
+    assert_eq!(release["generation"], generation.to_str().unwrap());
+    assert_eq!(release["link"], link.to_str().unwrap());
+    assert_eq!(release["dir"], release["generation"]);
     let refused = locked();
     assert_eq!(refused.code, 1, "{}", refused.summary());
-    assert!(
-        refused.summary().contains("SHA-256 mismatch"),
-        "{}",
-        refused.summary()
-    );
-    fs::write(published_readme, intact).unwrap();
+    let divergent = refused.record("release-divergent").unwrap();
+    assert_eq!(divergent["package"], "root");
+    assert_eq!(divergent["ofuda"], release["ofuda"]);
+    assert_eq!(divergent["generation"], release["generation"]);
+    let path = published_readme.strip_prefix(&link).unwrap().to_str().unwrap();
+    assert_eq!(divergent["path"], path);
+    let message = refused.messages_of("K0306").join("\n");
+    for part in [generation.to_str().unwrap(), path, "does not hold the bytes its name certifies", "remove that directory and release again"] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert_eq!(fs::read_link(&link).unwrap(), linked);
+    assert_eq!(fs::read(&published_readme).unwrap(), b"corrupted after publication");
+    fs::remove_dir_all(&generation).unwrap();
+    let human = Command::new(env!("CARGO_BIN_EXE_kamotsu"))
+        .current_dir(&control)
+        .args(["build", "--release", "--locked"])
+        .env("ELAN_HOME", control.join("absent-elan"))
+        .env("KAMOTSU_EVIDENCE_CACHE", "off")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(human.status.success(), "{stderr}");
+    assert!(stderr.lines().any(|line| line.contains("published release") && line.contains(link.to_str().unwrap()) && line.contains(generation.to_str().unwrap())), "{stderr}");
+    assert_eq!(fs::read(published_readme).unwrap(), intact);
     let relocated = tmp.path().join("relocated-release");
     fs::rename(
         control.join("target/release").canonicalize().unwrap(),
