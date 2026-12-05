@@ -16,13 +16,14 @@ mod emit;
 mod executable_identity;
 mod integer;
 mod layout;
-mod host_crypto_build;
+mod host_libraries;
 mod parallel_loops;
 mod predicate_reuse;
 mod range_checks;
 pub mod recipe;
 mod utf8_words;
 
+pub use host_libraries::{HostLibraries, HostLibrary, HostNeeds, HostPrefixes};
 pub use recipe::{
     build, build_checked_host, generated_c_digest, Artifact, Recipe, Target, ToolIdentities, ToolIdentity,
 };

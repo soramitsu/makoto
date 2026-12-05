@@ -17,6 +17,8 @@ use super::graph::{DependencyRequest, Graph, Node};
 use crate::history::Step;
 use crate::proof_profile::Profile;
 use makoto_base::{digest, to_canonical, Digest, DigestKind};
+use makoto_cgen::HostNeeds;
+use makoto_core::HostOp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,8 +90,32 @@ impl PackageInputs {
     }
 }
 
+/// One installed library a checked native build links (`kamotsu::native::host_libraries`),
+/// identified by content alone. The directory that supplied the files is not recorded:
+/// the build links verified copies, so the same bytes under two prefixes build the same
+/// program and different bytes under one prefix do not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostLibraryIdentity {
+    pub name: String,
+    /// Digest of the sorted `(path, content digest)` list of the headers a build may read.
+    pub headers: Digest,
+    /// The content digest of each linked archive, by its path below the library's prefix.
+    pub libraries: BTreeMap<String, Digest>,
+}
+
+impl HostLibraryIdentity {
+    pub fn measured(library: &makoto_cgen::HostLibrary) -> Self {
+        Self { name: library.name.to_owned(), headers: library.headers, libraries: library.libraries.clone() }
+    }
+}
+
 /// Tool identities measured by `kamotsu::native::recipe()`. The recipe digest already
-/// binds every other field; the individual digests let a mismatch name the changed tool.
+/// binds every other tool field; the individual digests let a mismatch name the changed
+/// tool. `host_libraries` holds the installed libraries of a checked build whose sources
+/// name a TLS or cryptographic host operation. It is empty, and absent from the record
+/// and its digest, for every other plan, so those approval digests did not change when
+/// the field was added.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeTools {
@@ -98,6 +124,8 @@ pub(crate) struct NativeTools {
     pub linker: Digest,
     pub sdk: Digest,
     pub inspector: Digest,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_libraries: Vec<HostLibraryIdentity>,
 }
 
 impl NativeTools {
@@ -109,8 +137,49 @@ impl NativeTools {
             linker: tools.linker.digest,
             sdk: tools.sdk.digest,
             inspector: tools.inspector,
+            host_libraries: Vec::new(),
         }
     }
+}
+
+/// The installed libraries the host operations named in one module source require.
+///
+/// Approval precedes the front end, so the need is decided from source text. A host
+/// operation is an intrinsic called by its fixed name, so a program that uses one holds
+/// that name as an identifier token in a module of its graph. The words of the raw bytes
+/// include every identifier token. For a text the lexer accepts, comments and literals
+/// are then set aside. The result can name a library the compiled program does not link
+/// (an unused function, a local with an operation's name) and never misses one it does.
+fn source_host_needs(bytes: &[u8]) -> HostNeeds {
+    let of_words = |words: &mut dyn Iterator<Item = &str>| {
+        words.filter_map(HostOp::named).map(HostNeeds::of).fold(HostNeeds::default(), HostNeeds::with)
+    };
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let raw = of_words(&mut bytes.split(|b| !word(b)).filter_map(|w| std::str::from_utf8(w).ok()));
+    let Ok(text) = std::str::from_utf8(bytes) else { return raw };
+    if raw.is_empty() {
+        return raw;
+    }
+    let lexed = makoto_syntax::lexer::lex(makoto_base::FileId(0), text);
+    if lexed.diags.has_errors() {
+        return raw;
+    }
+    of_words(&mut lexed.tokens.iter().filter_map(|token| match &token.kind {
+        makoto_syntax::lexer::TokenKind::Ident(name) => Some(name.as_str()),
+        _ => None,
+    }))
+}
+
+/// The installed libraries a checked native build of this graph may link.
+fn host_needs(graph: &Graph) -> HostNeeds {
+    let mut needs = HostNeeds::default();
+    for node in graph.nodes.values() {
+        for path in node.snapshot.paths().filter(|path| path.starts_with("src/") && path.ends_with(".mkt")) {
+            let bytes = node.snapshot.get(path).expect("path from the same immutable snapshot");
+            needs = needs.with(source_host_needs(bytes));
+        }
+    }
+    needs
 }
 
 /// The measured identity of the Lean kernel (`identity::locate`), as an Ofuda records it.
@@ -234,6 +303,13 @@ impl PlanRecord {
         )
     }
 
+    /// Whether a native build of this operation links installed libraries. A release is
+    /// built under the closed recipe and links none. Every other native build is a
+    /// checked build, which links the libraries its host operations require.
+    pub fn links_host_libraries(&self) -> bool {
+        self.operation != "release"
+    }
+
     /// Parse a record written by `plan --emit`. Any JSON layout is accepted; the digests
     /// are recomputed from the values.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
@@ -289,6 +365,12 @@ impl PlanRecord {
                 ("native import inspector", n.inspector),
             ] {
                 add(name.into(), value.to_string(), Step::Native);
+            }
+            for library in &n.host_libraries {
+                add(format!("host library {} headers", library.name), library.headers.to_string(), Step::Native);
+                for (path, digest) in &library.libraries {
+                    add(format!("host library {} {path}", library.name), digest.to_string(), Step::Native);
+                }
             }
         }
         if let Some(k) = &self.kernel {
@@ -355,6 +437,7 @@ pub(crate) struct PlanInputs {
     pub profile: Profile,
     pub profile_origin: &'static str,
     library: bool,
+    host: HostNeeds,
     pub lock: Option<Digest>,
     pub source_lock: Option<Digest>,
 }
@@ -416,6 +499,7 @@ impl PlanInputs {
             profile,
             profile_origin,
             library: root.manifest.library.is_some(),
+            host: host_needs(graph),
             lock: root
                 .snapshot
                 .lock()
@@ -425,6 +509,12 @@ impl PlanInputs {
 
     pub fn library(&self) -> bool {
         self.library
+    }
+
+    /// The installed libraries a checked native build of this graph may link, decided
+    /// from its module sources.
+    pub fn host_needs(&self) -> HostNeeds {
+        self.host
     }
 
     /// The complete record of the source plan, without tool identities. A locked release
@@ -454,10 +544,10 @@ impl PlanInputs {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn sample() -> PlanRecord {
+    pub(crate) fn sample() -> PlanRecord {
         let file = |text: &str| digest(DigestKind::Source, text.as_bytes());
         PlanRecord {
             schema: RECORD_SCHEMA.into(),
@@ -577,10 +667,24 @@ mod tests {
             linker: tool(b"ld"),
             sdk: tool(b"sdk"),
             inspector: tool(b"dyld_info"),
+            host_libraries: Vec::new(),
         });
         assert_eq!(resolved.digest(), original.digest());
         assert_ne!(resolved.approval_digest(), original.approval_digest());
         let first = resolved.approval_digest();
+        // A plan without host libraries keeps the approval formula that predates them.
+        let native = json!({
+            "recipe": tool(b"recipe"), "compiler": tool(b"cc"), "linker": tool(b"ld"),
+            "sdk": tool(b"sdk"), "inspector": tool(b"dyld_info"),
+        });
+        assert_eq!(
+            first,
+            record_digest(
+                DigestKind::Recipe,
+                json!({ "schema": "makoto.package-plan.approval.v1", "plan": original.digest(), "native": native, "kernel": null }),
+            )
+        );
+        assert!(!resolved.canonical().contains("host_libraries"));
         resolved.native.as_mut().unwrap().sdk = tool(b"another sdk");
         assert_ne!(resolved.approval_digest(), first);
         let mut lean = original.clone();
@@ -595,5 +699,100 @@ mod tests {
         let mut extra = serde_json::to_value(&original).unwrap();
         extra["digest"] = json!(original.digest());
         assert!(PlanRecord::parse(extra.to_string().as_bytes()).is_err());
+    }
+
+    pub(crate) fn fake_tools() -> NativeTools {
+        let tool = |s: &[u8]| digest(DigestKind::Tool, s);
+        NativeTools {
+            recipe: tool(b"recipe"),
+            compiler: tool(b"cc"),
+            linker: tool(b"ld"),
+            sdk: tool(b"sdk"),
+            inspector: tool(b"dyld_info"),
+            host_libraries: Vec::new(),
+        }
+    }
+
+    /// Two prefixes holding an OpenSSL and a blst. `archive` is the blst archive.
+    pub(crate) fn fake_host_libraries(name: &str, archive: &[u8]) -> Result<Vec<HostLibraryIdentity>, makoto_base::Diagnostics> {
+        let root = std::env::temp_dir().join(format!("kamotsu-host-libraries-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str, bytes: &[u8]| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        for header in ["ssl.h", "evp.h"] {
+            write(&format!("ssl/include/openssl/{header}"), header.as_bytes());
+        }
+        write("ssl/lib/libcrypto.a", b"crypto archive");
+        write("blst/include/blst.h", b"blst");
+        write("blst/include/blst_aux.h", b"aux");
+        if !archive.is_empty() {
+            write("blst/lib/libblst.a", archive);
+        }
+        let prefixes = makoto_cgen::HostPrefixes { openssl: vec![root.join("ssl")], blst: vec![root.join("blst")] };
+        let needs = HostNeeds { tls: false, crypto: true, bls: true };
+        let measured = makoto_cgen::HostLibraries::measure(needs, &prefixes);
+        std::fs::remove_dir_all(&root).unwrap();
+        measured.map(|m| m.libraries().iter().map(HostLibraryIdentity::measured).collect())
+    }
+
+    /// Item R3: the installed libraries a checked build links are in its approval digest.
+    #[test]
+    fn two_prefixes_with_different_archives_have_different_approval_digests() {
+        let mut build = sample();
+        build.operation = "build".into();
+        let with = |name: &str, archive: &[u8]| {
+            let mut record = build.clone();
+            record.native = Some(NativeTools { host_libraries: fake_host_libraries(name, archive).unwrap(), ..fake_tools() });
+            record
+        };
+        let (a, same, other) = (with("a", b"archive one"), with("b", b"archive one"), with("c", b"archive two"));
+        // The prefix is not an input: the same bytes elsewhere are the same approval.
+        assert_eq!(a.approval_digest(), same.approval_digest());
+        assert_eq!(a.canonical(), same.canonical());
+        // Other archive bytes are another approval, and the changed file is named.
+        assert_ne!(a.approval_digest(), other.approval_digest());
+        let changes = other.changes_since(&a);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].input, "host library blst lib/libblst.a");
+        assert_eq!(changes[0].first_affected_step, Step::Native);
+        // The libraries are tool identities: the portable source plan digest ignores them,
+        // and a record without them is a different approval.
+        assert_eq!(a.digest(), build.digest());
+        let mut none = a.clone();
+        none.native = Some(fake_tools());
+        assert_ne!(none.approval_digest(), a.approval_digest());
+        let names: Vec<_> = a.changes_since(&none).into_iter().map(|c| c.input).collect();
+        assert_eq!(
+            names,
+            ["host library blst headers", "host library blst lib/libblst.a", "host library openssl headers", "host library openssl lib/libcrypto.a"]
+        );
+        // The record round-trips, and one written before the field existed still parses.
+        assert_eq!(PlanRecord::parse(a.canonical().as_bytes()).unwrap(), a);
+        assert_eq!(PlanRecord::parse(none.canonical().as_bytes()).unwrap(), none);
+        // A library that cannot be found is an error, never an empty identity.
+        assert!(fake_host_libraries("missing", b"").is_err());
+    }
+
+    #[test]
+    fn host_needs_are_read_from_identifier_tokens() {
+        let needs = |text: &str| source_host_needs(text.as_bytes());
+        let none = HostNeeds::default();
+        let bls = HostNeeds { tls: false, crypto: true, bls: true };
+        assert_eq!(needs("fn main() uses io { os_bls_sign(&k, &m, 3, &d, &a, &mut out); }\n"), bls);
+        assert_eq!(needs("fn f() uses io { let n = os_tls_connect(h, &a, 1, &b, 1); }\n"), HostNeeds { tls: true, ..none });
+        assert_eq!(needs("fn f() uses io { os_chacha_seal(&k, &n, &a, 0, &p, 0, &mut c); os_read(h, &mut b, 0, 1); }\n"), HostNeeds { crypto: true, ..none });
+        // Other host operations, comments, strings and longer names need no library.
+        assert_eq!(needs("fn f() uses io { os_read(h, &mut b, 0, 1); os_random(&mut b, 4); }\n"), none);
+        assert_eq!(needs("// os_bls_sign signs\nfn f() -> u8 { 1 }\n"), none);
+        assert_eq!(needs("fn f() -> u8 { let text = \"os_bls_sign\"; 1 }\n"), none);
+        assert_eq!(needs("fn my_os_bls_sign() -> u8 { os_bls_sign2() }\n"), none);
+        // The scan errs toward a library: a name that is not called still counts, and a
+        // text the lexer rejects keeps every word.
+        assert_eq!(needs("fn f() -> u8 { let os_bls_sign = 1; os_bls_sign }\n"), bls);
+        assert_eq!(needs("fn f() -> u8 { \"unterminated os_bls_sign\n"), bls);
+        assert_eq!(source_host_needs(b"\xff os_bls_sign \xfe"), bls);
     }
 }

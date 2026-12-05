@@ -227,6 +227,10 @@ pub(crate) fn check_recorded<'a>(ctx: &Ctx, pkg: &'a Package, mut history: Optio
         (native, None)
     };
     ctx.diags(refusal.diagnostics(), &pkg.map);
+    if refusal.diagnostics().iter().any(|d| d.code == codes::PLAN_NOT_APPROVED) {
+        // The kernel changed during an approved run. That says nothing about the proofs.
+        return Err(FAILURE);
+    }
     let mut summary = Diagnostic::error(
         codes::COMPILATION_REFUSED,
         Span::DUMMY,
@@ -353,6 +357,13 @@ fn attempt(
             if result.is_some() {
                 *outcome = result;
             }
+        }
+    }
+    // Lean ran for the last time in this command. A command that passed --expect-plan
+    // now requires the installation to still be the approved kernel.
+    if profile == Profile::Lean {
+        if let Err(drift) = crate::approval::kernel_after_proofs(ctx, &identity, &base) {
+            return Err(CompileFailure::Base(drift));
         }
     }
     if let Some(h) = history {

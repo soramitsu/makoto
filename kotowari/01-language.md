@@ -684,6 +684,13 @@ cp bindings/blst.h bindings/blst_aux.h "$MAKOTO_BLST_PREFIX/include/"
 cp libblst.a "$MAKOTO_BLST_PREFIX/lib/"
 ```
 
+A checked build links the static archives of these libraries (`lib/libssl.a`,
+`lib/libcrypto.a`, `lib/libblst.a`) from copies whose content it has verified, so the
+executable has no OpenSSL or blst dynamic library dependency. Kamotsu's plan approval
+binds the headers and archives by content, whichever prefix supplied them (ch. 05
+§2.2). When it runs, OpenSSL still reads its configuration file and the default trust
+store from the directory compiled into the archive (ch. 05 §2.3).
+
 A caller can give an ordinary function a fresh
 zeroed mutable byte slice with `&mut scratch_bytes(CAPACITY)`. The capacity
 is a positive compile-time `usize` constant of at most 67,108,864 bytes.

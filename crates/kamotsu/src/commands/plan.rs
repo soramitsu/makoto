@@ -293,7 +293,10 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         }
     };
     let measure = options.resolve_tools || expect.is_some();
-    let mut tools = Tools::default();
+    let mut tools = Tools::new(&inputs);
+    // A checked native build links installed libraries when the sources name a TLS or
+    // cryptographic host operation. Their contents are then part of its native identity.
+    let binds_host_libraries = tools.binds_host_libraries(&base);
     let approvals: Vec<(Class, Approval)> = classes
         .into_iter()
         .enumerate()
@@ -336,6 +339,37 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
                 "inspector": { "digest": tools.inspector.to_string() },
             })
         }
+    };
+    let host_needs = inputs.host_needs();
+    let host_operations = [("TLS", host_needs.tls), ("cryptography", host_needs.crypto), ("BLS signing", host_needs.bls)]
+        .into_iter()
+        .filter_map(|(name, used)| used.then_some(name))
+        .collect::<Vec<_>>();
+    // The measurement is kept for the process, so this returns what the approvals bound.
+    let host_measured = match tools.host_measured() {
+        Some(Ok(_)) => Some(crate::native::host_libraries(host_needs)),
+        Some(Err(d)) => Some(Err(d.clone())),
+        None => None,
+    };
+    let host_libraries = match (&host_measured, binds_host_libraries && native_needed) {
+        (_, false) => json!({ "status": "not-applicable" }),
+        (None, true) => json!({ "status": "not-measured", "operations": host_operations }),
+        (Some(Err(d)), true) => json!({
+            "status": "unresolved",
+            "operations": host_operations,
+            "reason": d.iter().map(|x| x.message.clone()).collect::<Vec<_>>().join("; "),
+        }),
+        (Some(Ok(measured)), true) => json!({
+            "status": "resolved",
+            "operations": host_operations,
+            "libraries": measured.libraries().iter().map(|library| json!({
+                "name": library.name,
+                // Where the files were read. Not part of the identity or of any digest.
+                "location": library.location.display().to_string(),
+                "headers": library.headers.to_string(),
+                "libraries": library.libraries.iter().map(|(path, digest)| (path.clone(), json!(digest.to_string()))).collect::<serde_json::Map<_, _>>(),
+            })).collect::<Vec<_>>(),
+        }),
     };
     let recipe = if library {
         json!({ "status": "not-applicable" })
@@ -419,7 +453,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
                 Approval::Ready(record) => record.approval_digest().to_string(),
                 Approval::NotMeasured => format!(
                     "not measured: requires the identity of the {} (pass --resolve-tools)",
-                    needs(class)
+                    needs(class, binds_host_libraries)
                 ),
                 Approval::Unavailable(missing) => {
                     format!("unavailable: the identity of the {missing} cannot be measured on this host")
@@ -590,6 +624,22 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
             (_, true) => ctx.reporter.text("Native recipe  source library\n"),
             (_, false) => ctx.reporter.text(format!("Native recipe  {} for {} (compiler, linker, SDK and inspector identities unresolved)\n", makoto_cgen::recipe::RECIPE_ID, makoto_cgen::recipe::TARGET_NAME)),
         }
+        if binds_host_libraries && native_needed {
+            let operations = host_operations.join(", ");
+            match &host_measured {
+                Some(Ok(measured)) => {
+                    ctx.reporter.text(format!("Host libraries of checked native builds  (sources name {operations} host operations)\n"));
+                    for library in measured.libraries() {
+                        ctx.reporter.text(format!("  {}  read from {}\n    headers  {}\n", library.name, library.location.display(), library.headers));
+                        for (path, digest) in &library.libraries {
+                            ctx.reporter.text(format!("    {path}  {digest}\n"));
+                        }
+                    }
+                }
+                Some(Err(_)) => ctx.reporter.text(format!("Host libraries of checked native builds  unavailable on this host (sources name {operations} host operations)\n")),
+                None => ctx.reporter.text(format!("Host libraries of checked native builds  not measured; pass --resolve-tools (sources name {operations} host operations)\n")),
+            }
+        }
         ctx.reporter.text("\nRequired steps\n");
         for step in &steps {
             ctx.reporter.text(format!("  {step}\n"));
@@ -601,7 +651,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         .map(|(class, approval)| {
             let (digest, status, missing) = match approval {
                 Approval::Ready(record) => (Some(record.approval_digest()), "measured", None),
-                Approval::NotMeasured => (None, "not-measured", Some(needs(class))),
+                Approval::NotMeasured => (None, "not-measured", Some(needs(class, binds_host_libraries))),
                 Approval::Unavailable(missing) => (None, "unavailable", Some(missing.clone())),
             };
             json!({
@@ -633,6 +683,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
                 },
                 "recipe": recipe,
                 "native_tools": native_tools,
+                "host_libraries": host_libraries,
                 "steps": steps,
                 "toolchain": {
                     "makoto": crate::identity::MAKOTO_VERSION,
@@ -690,7 +741,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
             .map(|(class, approval)| {
                 let result = match approval {
                     Approval::Ready(record) => Ok(record),
-                    Approval::NotMeasured => Err(needs(&class)),
+                    Approval::NotMeasured => Err(needs(&class, binds_host_libraries)),
                     Approval::Unavailable(missing) => Err(missing),
                 };
                 (class, result)
@@ -704,14 +755,21 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
 }
 
 /// The tool identities a class requires, for display.
-fn needs(class: &Class) -> String {
-    match (class.native, class.kernel) {
-        (true, true) => "native compiler, linker, SDK and import inspector and Lean kernel",
-        (true, false) => "native compiler, linker, SDK and import inspector",
-        (false, true) => "Lean kernel",
-        (false, false) => "no tool",
+fn needs(class: &Class, host_libraries: bool) -> String {
+    let mut identities = Vec::new();
+    if class.native {
+        identities.push("native compiler, linker, SDK and import inspector");
+        if host_libraries {
+            identities.push(approval::HOST_LIBRARIES);
+        }
     }
-    .to_owned()
+    if class.kernel {
+        identities.push("Lean kernel");
+    }
+    if identities.is_empty() {
+        return "no tool".to_owned();
+    }
+    identities.join(" and ")
 }
 
 const SAMPLE_PATHS: usize = 4;
