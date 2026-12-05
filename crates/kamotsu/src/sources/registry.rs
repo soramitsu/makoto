@@ -121,7 +121,11 @@ pub(super) fn declaration_lines(text: &str, manifest: &Manifest) -> BTreeMap<Str
 
 pub(super) enum RootRequest<'a> {
     Range(&'a str),
+    /// The editable closure of a first fetch, which needs at least one registry request.
     Editable(&'a Graph),
+    /// The editable closure of an update of its format 3 lock. Removing the last registry
+    /// request leaves an empty selection.
+    EditableUpdate(&'a Graph),
 }
 
 impl<'a> From<&'a str> for RootRequest<'a> {
@@ -244,8 +248,9 @@ impl Index {
         })
     }
 
-    /// An update releases exactly the named lock entries and holds every other reachable
-    /// one fixed, including yanks. Each named package must remain in the selection.
+    /// An update releases exactly the lock entries in `update` and holds every other
+    /// reachable one fixed, including yanks. Each released package must remain in the
+    /// selection.
     pub fn resolve<'a>(
         &self,
         root: &str,
@@ -259,7 +264,10 @@ impl Index {
             return Err(format!("invalid registry root {root:?}"));
         }
         let mut state = match request.into() {
-            RootRequest::Editable(graph) => State::from_editable(graph, &self.registry)?,
+            RootRequest::Editable(graph) => State::from_editable(graph, &self.registry, false)?,
+            RootRequest::EditableUpdate(graph) => {
+                State::from_editable(graph, &self.registry, true)?
+            }
             RootRequest::Range(range) => {
                 let mut state = State::default();
                 state.requirements.insert(
@@ -387,8 +395,10 @@ struct State {
 }
 
 impl State {
-    /// Fix the editable owners and declarations before any candidate acquisition.
-    fn from_editable(graph: &Graph, registry: &str) -> Result<Self> {
+    /// Fix the editable owners and declarations before any candidate acquisition. An
+    /// update stays in its lock's registry, so a request for another one needs a fresh
+    /// selection.
+    fn from_editable(graph: &Graph, registry: &str, update: bool) -> Result<Self> {
         let mut state = State::default();
         let mut depths = BTreeMap::from([(graph.root.clone(), 0)]);
         struct Claim<'a> {
@@ -460,13 +470,14 @@ impl State {
                 }
             }
         }
-        if requests.is_empty() {
+        if requests.is_empty() && !update {
             return Err(format!(
                 "editable root `{}` has only path declarations and needs no source lock",
                 graph.root
             ));
         }
         let mut errors = Vec::new();
+        let mut foreign = false;
         for (target, claims) in requests {
             let declarations = || {
                 claims
@@ -479,6 +490,7 @@ impl State {
                 .iter()
                 .any(|claim| claim.request.registry != registry)
             {
+                foreign = true;
                 errors.push(format!("registry requests for `{target}` must name the supplied index `{registry}`\n{}", declarations()));
             }
             if let Some(local) = state.editable.get(&target) {
@@ -502,6 +514,12 @@ impl State {
                         request: Request::range(&claim.request.version)?,
                     });
             }
+        }
+        if foreign && update {
+            errors.push(format!(
+                "  an update stays in the lock's registry; changing registry needs a fresh selection: remove {} and run `kamotsu fetch --index FILE --expect-index DIGEST`",
+                super::LOCK_FILE
+            ));
         }
         if !errors.is_empty() {
             return Err(errors.join("\n"));

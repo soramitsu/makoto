@@ -521,6 +521,44 @@ project owner.
   sidecar must describe a fully pinned root. A format 3 lock can name a valid
   directory outside a bundle, so the verifier rejects it before following paths.
 
+- **D-99. A declaration forces only the pin it excludes.** A starting pin is
+  released without being named when one registry request of an editable package,
+  naming the lock's registry, does not admit its held version. Every such request
+  is recorded as a cause with the request the lock held for that declarer, or
+  none. Rejected: re-resolving everything a changed declaration reaches, and
+  letting a forced release move the held pins its new release needs. Either would
+  let candidate manifests, the search order or `--pin` decide what moves, so such
+  a conflict refuses the update and names the pin to add.
+
+- **D-100. Review editable packages by reference.** The starting side reads the
+  lock and its pinned objects only, because the editable directories it names may
+  be gone. Source, policy and capability changes are compared over registry pins.
+  Each editable package of the proposed side is listed with its capabilities and
+  policy digest, and each changed request with its manifest path relative to the
+  root, line and column. Rejected: snapshotting editable sources, which are
+  reviewed in their checkouts and have no starting snapshot, and absolute paths,
+  which would tie the digest to the project's location. A layout edit that moves
+  a changed declaration changes the digest.
+
+- **D-101. Applying acquires nothing.** The preview read every object that the
+  same inputs need, so `--apply` refuses before acquiring an object the store
+  lacks. Rejected: acquiring during the recomputation as a format 2 update does,
+  which lets a manifest edited after the preview add objects before the digest
+  comparison refuses. A store pruned between preview and apply is refused the
+  same way; preview again.
+
+- **D-102. Editable names are not pins.** Naming an editable package, or a pin
+  whose name is editable on the proposed side, is refused, and the proposal
+  reports the transition. A starting pin whose name became editable is not held.
+  Rejected: accepting such a name as a no-op, which hides that nothing can move.
+  A manifest whose root name differs from the lock's needs a fresh selection, as
+  a change of registry does, because the lock's root is its identity.
+
+- **D-103. An empty selection is still a selection.** Removing the last registry
+  request yields a format 3 lock with no pins that keeps the registry name and the
+  proposal's index digest. Rejected: refusing it because a path-only root needs no
+  lock, which would force a deleted lock and a fresh fetch when a request returns.
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

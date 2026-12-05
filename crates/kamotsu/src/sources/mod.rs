@@ -54,15 +54,8 @@ pub(crate) fn ensure_store(control: &Path) -> Result<(), String> {
     }
 }
 
-fn check_update(lock: &SourceLock) -> Result<(), String> {
-    if lock.is_editable() {
-        return Err("an editable root is updated with `kamotsu update --index FILE --preview` once editable updates are available".into());
-    }
-    Ok(())
-}
-
-/// Recognize the editable update syntax before requiring a named update target.
-pub fn editable_update_refusal(ctx: &crate::commands::Ctx) -> Option<i32> {
-    let lock = SourceLock::read_optional(&ctx.root).ok()??;
-    check_update(&lock).err().map(|error| commands::result(ctx, Err(error)))
+/// Whether the control directory holds a format 3 lock. Its update may name no package
+/// when the editable manifests ask for something the lock does not record.
+pub fn has_editable_lock(control: &Path) -> bool {
+    matches!(SourceLock::read_optional(control), Ok(Some(lock)) if lock.is_editable())
 }

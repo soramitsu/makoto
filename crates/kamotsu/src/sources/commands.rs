@@ -161,13 +161,6 @@ impl<'a> SourceFile<'a> {
         }
     }
 
-    fn read(self, ctx: &Ctx, old: Option<&SourceLock>) -> Result<Available<'a>, String> {
-        if let Some(lock) = old {
-            super::check_update(lock)?;
-        }
-        self.read_snapshot(ctx, old)
-    }
-
     fn read_snapshot(self, ctx: &Ctx, old: Option<&SourceLock>) -> Result<Available<'a>, String> {
         match self {
             Self::Catalog(path) => {
@@ -413,25 +406,82 @@ fn resolve_registry(
     Ok((lock, solution.bypassed))
 }
 
+/// An update of a format 3 lock: the starting lock, the packages it releases, and the
+/// reviewed digest when applying.
+struct Reconcile<'a> {
+    old: &'a SourceLock,
+    releasable: &'a BTreeSet<String>,
+    apply: Option<&'a str>,
+}
+
+/// A reviewed preview acquired every object that the same inputs read. Applying it
+/// therefore refuses to acquire, and a changed manifest leaves the store as it was.
+fn reviewed_object(
+    control: &Path,
+    name: &str,
+    pin: &objects::Pin,
+    reviewed: &str,
+) -> Result<(), String> {
+    let path = store(control).join(&pin.sha256);
+    match path.symlink_metadata() {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "cannot apply reviewed proposal {reviewed}: {name} at {} is not in the object store, so the inputs differ from its preview; run --preview again",
+            pin.revision
+        )),
+        Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+    }
+}
+
+/// Select the registry pins of an editable closure. A first fetch holds nothing. An update
+/// holds every starting pin outside `releasable`, except names that are editable now.
 fn resolve_editable(
     control: &Path,
     file: &Path,
     index: &Index,
     graph: &Graph,
     pins: &BTreeMap<String, String>,
+    update: Option<Reconcile<'_>>,
     online: bool,
 ) -> Result<(SourceLock, Vec<Bypass>), String> {
-    let request = super::registry::RootRequest::Editable(graph);
+    use super::registry::RootRequest;
+    let mut locked = BTreeMap::new();
+    let first = BTreeSet::new();
+    let (request, releasable, reviewed) = match &update {
+        None => (RootRequest::Editable(graph), &first, None),
+        Some(update) => {
+            let selection = update
+                .old
+                .registry
+                .as_ref()
+                .ok_or("source lock has no registry selection")?;
+            for (name, version) in &selection.versions {
+                if !graph.nodes.contains_key(name) {
+                    let pin = update.old.packages[name].clone();
+                    locked.insert(name.clone(), (version.clone(), pin));
+                }
+            }
+            (
+                RootRequest::EditableUpdate(graph),
+                update.releasable,
+                update.apply,
+            )
+        }
+    };
     let mut candidates = BTreeMap::new();
     let solution = index.resolve(
         &graph.root,
         request,
-        &BTreeMap::new(),
-        &BTreeSet::new(),
+        &locked,
+        releasable,
         pins,
         |name, pin| {
+            if let Some(reviewed) = reviewed {
+                reviewed_object(control, name, pin, reviewed)?;
+            }
             super::ensure_store(control)?;
-            let object = acquire(true, control, Some(file), name, pin, online)?;
+            let new_pin = locked.get(name).map(|(_, old)| old) != Some(pin);
+            let object = acquire(new_pin, control, Some(file), name, pin, online)?;
             let manifest = object.manifest(name)?;
             candidates.insert(
                 (name.to_owned(), manifest.version.clone()),
@@ -592,7 +642,7 @@ fn fetch_pins(
         let (Some(Available::Registry(index, pins)), Some(file)) = (available, file) else {
             unreachable!("an initial editable fetch requires an index")
         };
-        resolve_editable(control, file, &index, graph, pins, online)?
+        resolve_editable(control, file, &index, graph, pins, None, online)?
     } else {
         if manifest.symlink_metadata().is_ok() {
             return Err(format!("{} contains an editable Kamotsu.toml; choose a separate directory for pinned sources", control.display()));
@@ -710,14 +760,25 @@ fn edge_changes(old: &SourceLock, new: &SourceLock) -> Vec<Value> {
     diff
 }
 
-fn graph_values(
-    graph: &Graph,
-    value: impl Fn(&crate::package::graph::Node) -> Value,
-) -> BTreeMap<String, Value> {
+/// The packages whose source snapshots, policies and capabilities a proposal compares.
+/// An editable root's own packages are reviewed in their checkouts instead.
+type Reviewed<'a> = BTreeMap<&'a str, &'a graph::Node>;
+
+fn every_node(graph: &Graph) -> Reviewed<'_> {
     graph
         .nodes
         .iter()
-        .map(|(name, node)| (name.clone(), value(node)))
+        .map(|(name, node)| (name.as_str(), node))
+        .collect()
+}
+
+fn graph_values(
+    nodes: &Reviewed,
+    value: impl Fn(&graph::Node) -> Value,
+) -> BTreeMap<String, Value> {
+    nodes
+        .iter()
+        .map(|(name, node)| ((*name).to_owned(), value(node)))
         .collect()
 }
 
@@ -727,13 +788,13 @@ fn outcomes(
     packages: &BTreeSet<String>,
     old: &SourceLock,
     new: &SourceLock,
-    before: &Graph,
-    after: &Graph,
+    before: &Reviewed,
+    after: &Reviewed,
     passed: &[Bypass],
 ) -> Vec<Value> {
-    let version = |lock: &SourceLock, graph: &Graph, name: &str| match &lock.registry {
+    let version = |lock: &SourceLock, nodes: &Reviewed, name: &str| match &lock.registry {
         Some(selection) => selection.versions[name].clone(),
-        None => graph.nodes[name].manifest.version.clone(),
+        None => nodes[name].manifest.version.clone(),
     };
     packages
         .iter()
@@ -776,21 +837,12 @@ fn proposal(
     packages: &BTreeSet<String>,
     old: &SourceLock,
     new: &SourceLock,
-    before: &Graph,
-    after: &Graph,
+    before: &Reviewed,
+    after: &Reviewed,
     passed: &[Bypass],
 ) -> Result<Value, String> {
     let policy = |g| graph_values(g, |n| n.policy.to_json());
-    let capabilities = |g| {
-        graph_values(g, |n| {
-            json!(n
-                .manifest
-                .capabilities
-                .iter()
-                .map(|c| c.as_str())
-                .collect::<Vec<_>>())
-        })
-    };
+    let capabilities = |g| graph_values(g, capability_names);
     let source = |g| graph_values(g, |n| json!(source_digest(n)));
     let introduced: Vec<_> = new
         .packages
@@ -879,6 +931,9 @@ fn update_pin(
     let control = &ctx.root;
     let old = SourceLock::read_optional(control)?
         .ok_or_else(|| format!("no {LOCK_FILE} for {}; run fetch first", control.display()))?;
+    if old.is_editable() {
+        return update_editable(ctx, &old, packages, source, apply, online);
+    }
     if packages.is_empty() {
         return Err("name at least one package of the source lock to update".into());
     }
@@ -890,7 +945,7 @@ fn update_pin(
             ));
         }
     }
-    let available = source.read(ctx, Some(&old))?;
+    let available = source.read_snapshot(ctx, Some(&old))?;
     let catalog = source.path();
     let location = store(control);
     let starting_graph = || {
@@ -966,18 +1021,41 @@ fn update_pin(
         }
     };
     let after = new.graph(&location, control)?;
-    let mut review = proposal(packages, &old, &new, &before, &after, &passed)?;
-    if let Some(coverage) = source.coverage(&old) {
+    let review = proposal(
+        packages,
+        &old,
+        &new,
+        &every_node(&before),
+        &every_node(&after),
+        &passed,
+    )?;
+    conclude(ctx, &old, &new, review, source, &available, &passed, apply)
+}
+
+/// Bind continuity coverage, operator pins and both selections' findings into the
+/// proposal digest, and install the proposed lock when `apply` names that digest.
+#[allow(clippy::too_many_arguments)]
+fn conclude(
+    ctx: &Ctx,
+    old: &SourceLock,
+    new: &SourceLock,
+    mut review: Value,
+    source: SourceFile<'_>,
+    available: &Available<'_>,
+    passed: &[Bypass],
+    apply: Option<&str>,
+) -> Result<(), String> {
+    if let Some(coverage) = source.coverage(old) {
         review["registry_coverage"] = json!(coverage);
     }
     // Review both selections against the supplied snapshot. The starting lock contains
     // the previous snapshot's digest, but does not include a copy of its notices.
     let mut findings = BTreeMap::new();
-    if let Available::Registry(index, pins) = &available {
+    if let Available::Registry(index, pins) = available {
         if !pins.is_empty() {
             review["operator_pins"] = json!(pins);
         }
-        for (side, lock) in [("old", &old), ("proposed", &new)] {
+        for (side, lock) in [("old", old), ("proposed", new)] {
             let selection = lock.registry.as_ref().expect("registry resolution");
             findings.insert(side, index.findings(&selection.versions, &lock.packages));
         }
@@ -990,16 +1068,315 @@ fn update_pin(
         if expected != id {
             return Err(format!("update proposal differs from reviewed digest {expected}; current proposal is {id}; run --preview again"));
         }
-        install(control, Some(&old), &new)?;
+        install(&ctx.root, Some(old), new)?;
     }
     review["proposal_digest"] = json!(id);
     review["applied"] = json!(apply.is_some());
     if ctx.reporter.format() == Format::Human {
-        report_update(ctx, &review, &passed, findings, apply.is_some());
+        report_update(ctx, &review, passed, findings, apply.is_some());
     } else {
         ctx.reporter.record("update", review);
     }
     Ok(())
+}
+
+fn render(error: crate::package::LoadError) -> String {
+    error.diagnostics.render(&error.map)
+}
+
+/// A manifest named relative to the editable root, so that a proposal does not depend on
+/// where the project lives.
+fn manifest_path(base: &Path, node: &graph::Node) -> String {
+    let from: Vec<_> = base.components().collect();
+    let to: Vec<_> = node.directory.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut path = std::path::PathBuf::new();
+    for _ in common..from.len() {
+        path.push("..");
+    }
+    path.extend(&to[common..]);
+    path.push("Kamotsu.toml");
+    path.display().to_string()
+}
+
+fn capability_names(node: &graph::Node) -> Value {
+    json!(node
+        .manifest
+        .capabilities
+        .iter()
+        .map(|c| c.as_str())
+        .collect::<Vec<_>>())
+}
+
+/// The source requests of the editable closure on disk that differ from the starting
+/// lock, and the editable packages that joined or left the closure. Manifest policy such
+/// as `strict_dependencies` and `visibility` is not a source request.
+struct Declarations {
+    requests: Vec<Value>,
+    added: Vec<Value>,
+    removed: Vec<String>,
+}
+
+impl Declarations {
+    fn read(old: &SourceLock, editable: &Graph, base: &Path) -> Self {
+        let none = BTreeMap::new();
+        let mut requests = Vec::new();
+        let mut added = Vec::new();
+        for (name, node) in &editable.nodes {
+            let manifest = manifest_path(base, node);
+            let recorded = if old.editable.binary_search(name).is_ok() {
+                &old.edges[name]
+            } else {
+                added.push(json!({"package":name, "manifest":manifest}));
+                &none
+            };
+            let current = graph::source_requests(&node.manifest);
+            for change in changes(recorded, &current) {
+                let edge = node.edges.iter().find(|e| e.package == change.package);
+                requests.push(json!({
+                    "package":name, "manifest":manifest, "dependency":change.package,
+                    "line":edge.map(|e| e.line), "column":edge.map(|e| e.column),
+                    "old":change.old, "new":change.new,
+                }));
+            }
+        }
+        let removed = old
+            .editable
+            .iter()
+            .filter(|name| !editable.nodes.contains_key(*name))
+            .cloned()
+            .collect();
+        Self {
+            requests,
+            added,
+            removed,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.requests.is_empty() && self.added.is_empty() && self.removed.is_empty()
+    }
+
+    fn to_json(&self) -> Value {
+        json!({"requests":self.requests, "added":self.added, "removed":self.removed})
+    }
+}
+
+/// Each starting pin whose held version a registry request of an editable package no
+/// longer admits, with every such request: its declaring package and manifest location,
+/// and the request the lock recorded there before.
+fn forced_releases(
+    old: &SourceLock,
+    editable: &Graph,
+    base: &Path,
+) -> Result<BTreeMap<String, Vec<Value>>, String> {
+    let selection = old
+        .registry
+        .as_ref()
+        .ok_or("source lock has no registry selection")?;
+    let mut forced = BTreeMap::<String, Vec<Value>>::new();
+    for (name, node) in &editable.nodes {
+        let recorded = old
+            .editable
+            .binary_search(name)
+            .is_ok()
+            .then(|| &old.edges[name]);
+        for edge in &node.edges {
+            let graph::DependencyRequest::Registry(request) = &edge.requested else {
+                continue;
+            };
+            let Some(held) = selection.versions.get(&edge.package) else {
+                continue;
+            };
+            // Another registry or an editable target refuses the resolution instead.
+            if request.registry != selection.name || editable.nodes.contains_key(&edge.package) {
+                continue;
+            }
+            if ofuda::VersionRange::parse(&request.version)?.matches(held) {
+                continue;
+            }
+            forced.entry(edge.package.clone()).or_default().push(json!({
+                "package":name, "manifest":manifest_path(base, node),
+                "line":edge.line, "column":edge.column,
+                "old":recorded.and_then(|r| r.get(&edge.package)), "new":edge.requested,
+            }));
+        }
+    }
+    Ok(forced)
+}
+
+/// The pinned packages of the starting lock, read from its authenticated objects and
+/// checked against its versions and recorded requests. No editable directory is opened,
+/// so a moved or deleted one does not prevent the update that records its new place.
+fn starting_pins(
+    old: &SourceLock,
+    control: &Path,
+    file: &Path,
+    online: bool,
+    apply: Option<&str>,
+) -> Result<BTreeMap<String, graph::Node>, String> {
+    let location = store(control);
+    let selection = old
+        .registry
+        .as_ref()
+        .ok_or("source lock has no registry selection")?;
+    let mut nodes = BTreeMap::new();
+    for (name, pin) in &old.packages {
+        if let Some(reviewed) = apply {
+            reviewed_object(control, name, pin, reviewed)?;
+        } else if !location
+            .join(&pin.sha256)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            // A control directory may have the reviewed lock before it has the objects.
+            super::ensure_store(control)?;
+            acquire(false, control, Some(file), name, pin, online)?;
+        }
+        let node = objects::load(&location, name, pin)?.node(name)?;
+        let expected = &selection.versions[name];
+        if &node.manifest.version != expected {
+            return Err(format!(
+                "registry selected {name} {expected} but its pinned Kamotsu.toml declares {}",
+                node.manifest.version
+            ));
+        }
+        if graph::source_requests(&node.manifest) != old.edges[name] {
+            return Err(format!(
+                "{LOCK_FILE} edges for `{name}` differ from its pinned Kamotsu.toml"
+            ));
+        }
+        nodes.insert(name.clone(), node);
+    }
+    Ok(nodes)
+}
+
+/// Names that were editable and are registry-selected now, and the reverse.
+fn transitions(old: &SourceLock, new: &SourceLock) -> Vec<Value> {
+    let mut moved = BTreeMap::new();
+    for name in old
+        .editable
+        .iter()
+        .filter(|n| new.packages.contains_key(*n))
+    {
+        moved.insert(name, ("editable", "registry"));
+    }
+    for name in old
+        .packages
+        .keys()
+        .filter(|n| new.editable.binary_search(n).is_ok())
+    {
+        moved.insert(name, ("registry", "editable"));
+    }
+    moved
+        .into_iter()
+        .map(|(name, (from, to))| json!({"package":name, "old":from, "new":to}))
+        .collect()
+}
+
+/// An editable root's update reconciles its format 3 lock with the manifests on disk.
+/// The releasable set is the named packages and every starting pin that an editable
+/// request no longer admits, fixed before any resolution. Every other reached pin is
+/// held, and the update stays in the starting lock's registry.
+fn update_editable(
+    ctx: &Ctx,
+    old: &SourceLock,
+    packages: &BTreeSet<String>,
+    source: SourceFile<'_>,
+    apply: Option<&str>,
+    online: bool,
+) -> Result<(), String> {
+    let control = &ctx.root;
+    let SourceFile::Index { path: file, .. } = source else {
+        return Err(format!(
+            "{LOCK_FILE} format 3 is a registry selection; update the editable root with --index FILE"
+        ));
+    };
+    for package in packages {
+        if old.editable.binary_search(package).is_ok() {
+            return Err(format!(
+                "package `{package}` is editable in {LOCK_FILE}: its sources are read in place and it has no pin to update"
+            ));
+        }
+        if !old.packages.contains_key(package) {
+            return Err(format!(
+                "package `{package}` is outside the source closure of `{}`",
+                old.root
+            ));
+        }
+    }
+    let editable = graph::editable_for_fetch(control, None).map_err(render)?;
+    let base = editable.nodes[&editable.root].directory.clone();
+    if editable.root != old.root {
+        return Err(format!(
+            "{} declares package `{}` but {LOCK_FILE} selects root `{}`; another root needs a fresh selection: remove {LOCK_FILE} and run `kamotsu fetch --index FILE --expect-index DIGEST`",
+            base.join("Kamotsu.toml").display(), editable.root, old.root
+        ));
+    }
+    for package in packages {
+        if let Some(node) = editable.nodes.get(package) {
+            return Err(format!(
+                "update target `{package}` is editable at {}; update without naming `{package}`, and the proposal reports its transition",
+                node.directory.join("Kamotsu.toml").display()
+            ));
+        }
+    }
+    let declarations = Declarations::read(old, &editable, &base);
+    if packages.is_empty() && declarations.is_empty() {
+        return Err(format!(
+            "the source requests of the editable closure match {LOCK_FILE}, so there is nothing to reconcile\n  name the packages to move: `kamotsu update NAME... --index FILE --preview`"
+        ));
+    }
+    let available = source.read_snapshot(ctx, Some(old))?;
+    let Available::Registry(index, pins) = &available else {
+        unreachable!("an index supplies a registry snapshot")
+    };
+    let forced = forced_releases(old, &editable, &base)?;
+    let releasable: BTreeSet<String> = packages.iter().chain(forced.keys()).cloned().collect();
+    let update = Reconcile {
+        old,
+        releasable: &releasable,
+        apply,
+    };
+    let (new, passed) =
+        resolve_editable(control, file, index, &editable, pins, Some(update), online)?;
+    let starting = starting_pins(old, control, file, online, apply)?;
+    let after = graph::complete_mixed(&new, &store(control), editable).map_err(render)?;
+    let before: Reviewed = starting
+        .iter()
+        .map(|(n, node)| (n.as_str(), node))
+        .collect();
+    let pinned: Reviewed = after
+        .nodes
+        .iter()
+        .filter(|(name, _)| new.packages.contains_key(*name))
+        .map(|(name, node)| (name.as_str(), node))
+        .collect();
+    let mut review = proposal(packages, old, &new, &before, &pinned, &passed)?;
+    let names: BTreeSet<String> = forced.keys().cloned().collect();
+    let moved = outcomes(&names, old, &new, &before, &pinned, &passed);
+    review["forced"] = json!(moved
+        .into_iter()
+        .zip(forced.into_values())
+        .map(|(mut outcome, causes)| {
+            outcome["causes"] = json!(causes);
+            outcome
+        })
+        .collect::<Vec<_>>());
+    review["declarations"] = declarations.to_json();
+    review["transitions"] = json!(transitions(old, &new));
+    review["editable"] = json!(new
+        .editable
+        .iter()
+        .map(|name| {
+            let node = &after.nodes[name];
+            json!({
+                "package":name, "manifest":manifest_path(&base, node),
+                "capabilities":capability_names(node), "policy":node.policy.digest(),
+            })
+        })
+        .collect::<Vec<_>>());
+    conclude(ctx, old, &new, review, source, &available, &passed, apply)
 }
 
 fn report_update(
@@ -1018,11 +1395,15 @@ fn report_update(
         .map(str)
         .collect();
     let operation = if applied { "Applied" } else { "Preview" };
-    text(format!(
-        "{operation} update of {} for {}\n",
-        names.join(", "),
-        str(&review["root"])
-    ));
+    if names.is_empty() {
+        text(format!("{operation} update for {}\n", str(&review["root"])));
+    } else {
+        text(format!(
+            "{operation} update of {} for {}\n",
+            names.join(", "),
+            str(&review["root"])
+        ));
+    }
     text(format!(
         "Starting lock {}\nProposed lock {}\n",
         str(&review["starting_lock"]),
@@ -1045,20 +1426,57 @@ fn report_update(
             "{verdict}: the proposed lock equals the starting lock.\n"
         ));
     }
-    for target in review["targets"].as_array().into_iter().flatten() {
+    let declarations = &review["declarations"];
+    for change in declarations["requests"].as_array().into_iter().flatten() {
+        text(format!(
+            "Declaration {} {}{} [dependencies.{}]  {} → {}\n",
+            str(&change["package"]),
+            str(&change["manifest"]),
+            location(change),
+            str(&change["dependency"]),
+            request_text(&change["old"]),
+            request_text(&change["new"])
+        ));
+    }
+    for added in declarations["added"].as_array().into_iter().flatten() {
+        text(format!(
+            "Editable package added {} {}\n",
+            str(&added["package"]),
+            str(&added["manifest"])
+        ));
+    }
+    for removed in declarations["removed"].as_array().into_iter().flatten() {
+        text(format!("Editable package removed {}\n", str(removed)));
+    }
+    let forced = review["forced"].as_array().into_iter().flatten();
+    let targets = review["targets"].as_array().into_iter().flatten();
+    for (title, target) in forced
+        .map(|t| ("Forced", t))
+        .chain(targets.map(|t| ("Target", t)))
+    {
         let name = str(&target["package"]);
         let (old, new) = (
             str(&target["old"]["version"]),
             str(&target["new"]["version"]),
         );
         if target["outcome"] == "moved" && old == new {
-            text(format!("Target {name}  moved to another pin of {new}\n"));
+            text(format!("{title} {name}  moved to another pin of {new}\n"));
         } else if target["outcome"] == "moved" {
-            text(format!("Target {name}  moved {old} → {new}\n"));
+            text(format!("{title} {name}  moved {old} → {new}\n"));
         } else {
             text(format!(
-                "Target {name}  kept {old}: {}\n",
+                "{title} {name}  kept {old}: {}\n",
                 str(&target["reason"])
+            ));
+        }
+        for cause in target["causes"].as_array().into_iter().flatten() {
+            text(format!(
+                "  by {} {}{} [dependencies.{name}]  {} → {}\n",
+                str(&cause["package"]),
+                str(&cause["manifest"]),
+                location(cause),
+                request_text(&cause["old"]),
+                request_text(&cause["new"])
             ));
         }
         for release in target["not_taken"].as_array().into_iter().flatten() {
@@ -1096,6 +1514,14 @@ fn report_update(
             text(format!("{title} {}\n", str(name)));
         }
     }
+    for change in review["transitions"].as_array().into_iter().flatten() {
+        text(format!(
+            "Transition {}  {} → {}\n",
+            str(&change["package"]),
+            str(&change["old"]),
+            str(&change["new"])
+        ));
+    }
     for (field, title) in [
         ("versions", "Version"),
         ("pins", "Pin"),
@@ -1121,8 +1547,37 @@ fn report_update(
             ));
         }
     }
+    for package in review["editable"].as_array().into_iter().flatten() {
+        text(format!(
+            "Editable {} {}  capabilities {}  policy {}\n",
+            str(&package["package"]),
+            str(&package["manifest"]),
+            package["capabilities"],
+            str(&package["policy"])
+        ));
+    }
     text(format!(
         "Proof impact pending goal regeneration.\nProposal {}\n",
         str(&review["proposal_digest"])
     ));
+}
+
+/// `:LINE:COLUMN` of a declaration that is still in its manifest.
+fn location(declaration: &Value) -> String {
+    match (declaration["line"].as_u64(), declaration["column"].as_u64()) {
+        (Some(line), Some(column)) => format!(":{line}:{column}"),
+        _ => String::new(),
+    }
+}
+
+/// A recorded source request as its manifest spells it.
+fn request_text(request: &Value) -> String {
+    match request {
+        Value::String(path) => format!("path {path:?}"),
+        Value::Object(fields) => format!(
+            "version {} from registry {}",
+            fields["version"], fields["registry"]
+        ),
+        _ => "absent".into(),
+    }
 }

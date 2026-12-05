@@ -34,6 +34,11 @@ commands:
                    (--preview | --apply <proposal-digest>) [--online]
                                      review or apply a change to the pins of the named
                                      packages; every other locked pin is held
+  update [<package>...] --index <file> [--expect-index <digest>] [--previous-index <old>]
+                   [--pin NAME=VERSION]... (--preview | --apply <proposal-digest>) [--online]
+                                     in an editable root: reconcile the lock with the editable
+                                     manifests' requests and move the named packages; a pin
+                                     moves only when named or excluded by a declaration
   bundle export <new-dir>            export the complete pinned source closure
   bundle verify <dir> [--expect-source-lock <digest>]
                                      rehash a portable bundle and regenerate its linked Core
@@ -355,11 +360,6 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
             _ => return usage(&format!("unexpected argument `{arg}` for `{command}`")),
         }
     }
-    if command == "update" {
-        if let Some(status) = kamotsu::sources::editable_update_refusal(ctx) {
-            return status;
-        }
-    }
     let source = match (catalog, index) {
         (Some(_), Some(_)) => return usage("choose one of --catalog and --index"),
         (_, None) if expected_index.is_some() || previous_index.is_some() || requirement.is_some() || !pins.is_empty() => {
@@ -378,9 +378,12 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     } else if command == "fetch" {
         commands::fetch_from(ctx, source, root, requirement, online)
     } else {
-        match (packages.is_empty(), source, preview, apply) {
+        // An editable root may name no package: its manifests can change the selection.
+        let editable = kamotsu::sources::has_editable_lock(&ctx.root);
+        match (packages.is_empty() && !editable, source, preview, apply) {
             (false, Some(source), true, None) => commands::update_from(ctx, &packages, source, None, online),
             (false, Some(source), false, Some(digest)) => commands::update_from(ctx, &packages, source, Some(digest), online),
+            _ if editable => usage("update of an editable root takes optional packages, --index <file> and exactly one of --preview or --apply <digest>"),
             _ => usage("update takes one or more packages, a catalog or index, and exactly one of --preview or --apply <digest>"),
         }
     }
