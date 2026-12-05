@@ -1,5 +1,6 @@
 //! Source and policy facts of the two independently compiled frozen closures.
 
+use crate::certify;
 use crate::package::frozen::{Frozen, Kind};
 use crate::package::Package;
 use crate::prove::Generated;
@@ -7,6 +8,8 @@ use makoto_base::{digest, to_canonical, Digest, DigestKind};
 use makoto_core::QName;
 use makoto_front::refs::{ItemKind, Site};
 use makoto_front::surface::{self, Comparison, Finding, Surface};
+use ofuda::ofuda::{ExampleRecord, ExampleUse};
+use ofuda::Policy;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,7 +115,7 @@ pub(super) fn compare(old: &Frozen, a: &Package, new: &Frozen, b: &Package) -> R
             let next = new.closure.nodes.iter().find(|n| n.modules.contains(module));
             if next.map(|n| &n.name) != Some(&node.name) {
                 fact(&mut delta, &node.name, &format!("module/{module}"), "module-owner",
-                    json!(node.name), json!(next.map(|n| &n.name)));
+                    json!(node.name), json!(next.map_or("absent", |n| n.name.as_str())));
             }
         }
     }
@@ -175,10 +178,10 @@ pub(super) fn compare(old: &Frozen, a: &Package, new: &Frozen, b: &Package) -> R
 
 /// Full source qualification, after native admission and replay. The supplied IDs
 /// are successful replays, never the planned ordinary obligation list.
-pub(super) fn qualify(
+pub(super) fn qualify<'a>(
     frozen: &Frozen, pkg: &Package, g: &Generated, kernel: Digest,
-    proved: &BTreeSet<String>, previous: Option<&Package>,
-) -> Result<(), String> {
+    proved: &'a BTreeSet<String>, previous: Option<&Package>,
+) -> Result<Specification<'a>, String> {
     let messages = |d: makoto_base::Diagnostics| d.iter().map(|d| d.message.as_str()).collect::<Vec<_>>().join(", ");
     crate::compiler::check_ledger(g).map_err(messages)?;
     if let Some(o) = g.obligations.list.iter().find(|o| !proved.contains(&o.id)) {
@@ -205,42 +208,68 @@ pub(super) fn qualify(
             }
         }
     }
-    match crate::certify::source_specification_reasons(&view, g).into_iter().next() {
+    let facts = Specification {
+        outside: certify::public_fns_outside_spec_files(&view),
+        records: certify::examples(&view, g),
+        proved: proved.iter().map(String::as_str).collect(),
+    };
+    match certify::scoped_specification_reasons(&view, &facts.outside, &facts.records, &facts.proved).into_iter().next() {
         Some(r) => Err(r.message),
-        None => Ok(()),
+        None => Ok(facts),
     }
 }
 
-/// Count positive and negative examples of each linked public function, including
-/// tests. A closed OLD observation replayed in the comparison is never a NEW example.
-fn attained(pkg: &Package, g: &Generated, proved: &BTreeSet<String>) -> BTreeMap<QName, [usize; 2]> {
-    let mut attained: BTreeMap<_, _> = pkg.program().fns.iter()
-        .filter(|f| f.public && f.intrinsic.is_none()).map(|f| (f.name.clone(), [0, 0])).collect();
-    let mut covered = BTreeMap::new();
-    for o in g.obligations.list.iter().filter(|o| o.class == ukehi::Class::Example) {
-        let all = covered.entry(o.item.as_str()).or_insert(true);
-        *all &= proved.contains(&o.id);
+/// A consuming root sees these same linked records, with tests exempt.
+pub(super) struct Specification<'a> {
+    outside: BTreeSet<String>,
+    records: Vec<ExampleRecord>,
+    proved: BTreeSet<&'a str>,
+}
+
+impl Specification<'_> {
+    fn attained(&self, record: &ExampleRecord) -> [usize; 2] {
+        let counted = |uses: &[ExampleUse]| uses.iter().filter(|u|
+            !u.goals.is_empty() && u.goals.iter().all(|g| self.proved.contains(g.as_str()))).count();
+        [counted(&record.positive), counted(&record.negative)]
     }
-    for ex in &pkg.front.examples {
-        if let Some(count) = attained.get_mut(&ex.callee_name) {
-            if covered.get(ex.example.to_string().as_str()) == Some(&true) {
-                count[usize::from(!ex.positive)] += 1;
-            }
+}
+
+/// Preserve the strictest consuming policy OLD could pass, then each retained
+/// function's own counts. A replayed OLD observation never adds a NEW example.
+pub(super) fn counts(old: &Specification<'_>, new: &Specification<'_>) -> Result<(), (String, String)> {
+    let mut floor = Policy {
+        public_contracts_in_spec_files: old.outside.is_empty(),
+        positive_examples: u32::MAX,
+        negative_examples: u32::MAX,
+        ..Policy::neutral()
+    };
+    let mut retained = BTreeMap::new();
+    for r in &old.records {
+        let counts = old.attained(r);
+        let limit = |n| u32::try_from(n).unwrap_or(u32::MAX);
+        floor.positive_examples = floor.positive_examples.min(limit(counts[0]));
+        if r.exempt.is_none() {
+            floor.negative_examples = floor.negative_examples.min(limit(counts[1]));
+        }
+        retained.insert(r.function.as_str(), counts);
+    }
+    // An empty domain has no finite minimum: any policy passed OLD, and none can be met by all.
+    let neg_unbounded = old.records.iter().all(|r| r.exempt.is_some());
+    for r in &new.records {
+        if old.records.is_empty() || (neg_unbounded && r.exempt.is_none()) {
+            let sign = if old.records.is_empty() { "positive" } else { "negative" };
+            return Err((r.function.clone(), format!("{} has a finite {sign} example count; OLD's floor is unbounded", r.function)));
         }
     }
-    attained
-}
-
-pub(super) fn counts(
-    old: &Package, og: &Generated, old_proved: &BTreeSet<String>,
-    new: &Package, ng: &Generated, new_proved: &BTreeSet<String>,
-) -> Result<(), String> {
-    let after = attained(new, ng, new_proved);
-    for (q, before) in attained(old, og, old_proved) {
-        if let Some(next) = after.get(&q) {
+    if let Some(reason) = ofuda::policy::specification_reasons(&floor, &new.outside, &new.records, &new.proved).into_iter().next() {
+        return Err((reason.subject.expect("a specification reason names a function"), reason.message));
+    }
+    for r in &new.records {
+        if let Some(before) = retained.get(r.function.as_str()) {
+            let next = new.attained(r);
             for (i, sign) in ["positive", "negative"].iter().enumerate() {
                 if next[i] < before[i] {
-                    return Err(format!("{q} has fewer proved {sign} examples ({} to {})", before[i], next[i]));
+                    return Err((r.function.clone(), format!("{} has fewer proved {sign} examples ({} to {})", r.function, before[i], next[i])));
                 }
             }
         }

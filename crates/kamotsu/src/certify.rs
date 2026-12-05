@@ -246,14 +246,18 @@ pub fn package_verdict(pkg: &Package, o: &Ofuda, facts: &ofuda::Facts) -> ofuda:
 
 /// Check source specification policy after every regenerated goal passed replay.
 pub(crate) fn source_specification_reasons(pkg: &Package, g: &Generated) -> Vec<ofuda::policy::Reason> {
-    let outside = public_fns_outside_spec_files(pkg);
-    let examples = examples(pkg, g);
     let proved = g.obligations.list.iter().map(|obligation| obligation.id.as_str()).collect();
+    scoped_specification_reasons(pkg, &public_fns_outside_spec_files(pkg), &examples(pkg, g), &proved)
+}
+
+pub(crate) fn scoped_specification_reasons(
+    pkg: &Package, outside: &BTreeSet<String>, examples: &[ExampleRecord], proved: &BTreeSet<&str>,
+) -> Vec<ofuda::policy::Reason> {
     let reasons = ofuda::policy::specification_reasons;
-    let mut out = reasons(&pkg.policy(), &outside, &examples, &proved);
+    let mut out = reasons(&pkg.policy(), outside, examples, proved);
     for (name, dep) in &pkg.dependencies {
-        let (outside, examples) = scope_specification(&dep.modules, &outside, &examples);
-        out.extend(reasons(&dep.policy, &outside, &examples, &proved).into_iter().map(|mut reason| {
+        let (outside, examples) = scope_specification(&dep.modules, outside, examples);
+        out.extend(reasons(&dep.policy, &outside, &examples, proved).into_iter().map(|mut reason| {
             reason.message = format!("dependency `{name}`: {}", reason.message);
             reason
         }));
@@ -289,6 +293,6 @@ pub fn facts(pkg: &Package, rebuild: ofuda::Rebuild) -> ofuda::Facts {
     }
 }
 
-fn public_fns_outside_spec_files(pkg: &Package) -> BTreeSet<String> {
+pub(crate) fn public_fns_outside_spec_files(pkg: &Package) -> BTreeSet<String> {
     pkg.front.public_without_contract.iter().map(ToString::to_string).collect()
 }
