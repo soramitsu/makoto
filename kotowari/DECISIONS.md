@@ -459,7 +459,10 @@ project owner.
   requirement as the reason and begin by failing when the tool is absent. A default run
   reports them as ignored, a named run (`-- --ignored`) on a host without the tool
   fails, and each test target checks both properties of its own qualifications. The
-  package-test workflow runs the native ones. An opt-in variable that turns a silent
+  package-test workflow runs those targets without asking for the ignored tests: its
+  hosted runner does not resolve recipe `cc-macos-arm64/1` (the one run that asked
+  failed with "unrecognized Apple clang resource directory"), so there the native
+  qualifications are reported as ignored. An opt-in variable that turns a silent
   skip into a failure was rejected: with the variable unset, an arm64 macOS host
   without Xcode would still report a pass. The older `require_tools!` skips in other
   test targets remain and are listed as a follow-up.
