@@ -501,8 +501,8 @@ Tests:
 ## Compatibility certificates (milestone 8, package C)
 
 The command, qualification rules, certificate layout and exit statuses are specified
-in `kotowari/05-toolchain.md` §2.5. Decisions D-130 through D-139 describe the trust
-boundary. The update preview calls the following crate-internal function.
+in `kotowari/05-toolchain.md` §2.5. Decisions D-130 through D-139 and D-149 through
+D-151 describe the rules. The update preview calls the following crate-internal function.
 
 ```rust
 fn label(old: &Frozen, new: &Frozen, cert_dir: &Path) -> Result<Labeled, Diagnostic>;
@@ -520,15 +520,37 @@ requires a separate comparison.
 from this surface. The linked proof program still has an entry for Core validation.
 
 Green requires full ordinary replay on both sides. Compiler admission and source
-policy apply per package with the existing compiler's dependency scopes. A decrease
-in attained examples prevents green. In the absence of a separately checked break
-this leaves the result unknown. Counting declarations alone could otherwise issue
-a negative certificate without evidence that OLD's examples held.
+policy apply per package with the compiler's dependency scopes. The consuming
+root's policy also sees the entire linked closure. The table lists those facts
+and the checks that protect a passing client.
+
+| Policy field or check | Dependency facts read by a client | Compatibility rule |
+|---|---|---|
+| `minimum_stage` | Installed assurance stage | Same toolchain, per-owner profile qualification and `policy/minimum_stage`. |
+| `kernels` | Installed replay kernel | Same kernel on both sides. Every owner's allow-list must admit it. |
+| `public_contracts_in_spec_files` | Linked public non-test executable functions without a spec-file declaration | An empty OLD outside set stays empty. Each owner also qualifies. |
+| `positive_examples` | Replayed positive examples of each linked public non-test executable | NEW meets OLD's minimum and each retained function's count. |
+| `negative_examples` | Replayed negatives of those functions without a singleton exemption | Same checks with exempt functions excluded from the floor. |
+| `review_attestations` | No source fact. A positive request always fails | Per-owner static qualification. |
+| `reviewers` | Not dependency-observable. Verifier-only allow-list with no source predicate | No source comparison. |
+| `capabilities` | Union of granted, used and reachable capabilities. Used includes private and test declarations, reachable is a subset | Per-owner `grants`, `declared-effects`, `policy/capabilities` and compiler qualification. |
+| `rebuild` | Not dependency-observable by source checking. Release reads the root artifact's rebuild outcome and reproducibility flag | Release verifies reproduction separately. |
+| `families` | Statuses of every linked obligation in each required family | Full ordinary replay and `policy/families`. |
+| `sequential_only` | Source execution is sequential, including loops the backend can schedule in parallel | Both front ends enforce the same language. `policy/sequential_only` preserves the declared requirement. |
+| `verified_dependencies` | The resolved dependency closure | Both closures are compiled and fully replayed. `policy/verified_dependencies` preserves the requirement. |
+| `verified_codegen` | No dependency source fact. S0 always refuses this request | Per-owner static and compiler qualification. |
+| `empty_ledger` | All assumptions in the linked closure | Both ledgers must be empty. `policy/empty_ledger` preserves the requirement. |
+| `unproven_assumptions_requested` | No source fact. Requesting unproven assumptions always fails at release | Per-owner static qualification. |
+| `evaluate` | Compiler and specification facts, family statuses, assumptions and release reproduction | Qualification, full replay and empty ledgers cover the source predicates. Release checks native reproduction. |
+| `compiler_reasons` | Stage, kernel and the union of the three capability sets | Same profile, grants and declared-effect subsets. |
+| `specification_reasons` | Outside set, example records, exemptions and proved IDs | Apply OLD's attained policy to NEW's records after full replay. Empty domains have unbounded floors. |
+| `static_refusals` | Each owner's verified-codegen and unproven-assumption requests, attestation count, minimum stage and empty kernel allow-list | Both sides run static qualification for every owner before green. |
+| `check_compiler_profile` | Root's linked capabilities and every dependency's separately compiled capability sets and policy | Run the same check during qualification and preserve per-owner grants and declared effects. |
 
 On semantic red, `old` covers all ordinary rows. The `new` rows cover
 specification functions, refinement types, constants and function and lemma
 declarations. A `refutation` row replays the closed violation of a public rule.
-Structural red regenerates its named difference with zero proof rows. Unknown
+Structural red needs only the two front ends and can issue with an open OLD obligation. Unknown
 publishes nothing. Issuance and replay both regenerate the source-substitution
 baseline and native proof bases from the requested inputs.
 
@@ -538,6 +560,12 @@ function in `narrowed`. Replay checks the stated coverage using only the supplie
 evidence. Issuance tries public failures in key and goal order. A red replay verifies
 the selected witness, without running a second search for other witnesses.
 `KAMOTSU_COMPAT_NO_SEARCH=1` disables production for offline replay tests.
+
+A crash before rename can leave `DIR/run-<pid>-<n>/`. Readers never consult it.
+Conflicting contents at the certificate digest block issuance with exit 3 until
+the named directory is removed. The inventory is exact, so a Finder `.DS_Store`
+inside a certificate invalidates it. At pair level it is ignored for candidate
+selection and counts toward the 4,096-entry scan limit.
 
 `K0010` names an input refusal, `K0011` a root name mismatch, `K0209` an established
 break, `K0210` an open comparison and `K0211` a rejected certificate or conflict

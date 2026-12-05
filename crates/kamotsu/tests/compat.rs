@@ -147,6 +147,57 @@ fn semantic(rec: &Value, rule: &str) -> Vec<Value> {
 }
 
 #[test]
+fn oversized_record_is_rejected_before_json_decoding() {
+    let src = "pub const K: u8 = 1;";
+    let pair = Pair::library("record-limit", src, src);
+    let path = pair.path(&pair.issue("compatible"));
+    // An invalid, sparse record; the size diagnostic must win over JSON decoding.
+    fs::File::create(&path).unwrap().set_len(8 * 1024 * 1024 + 1).unwrap();
+    let run = pair.replay(&path);
+    assert!(run.messages_of("K0211").iter().any(|s|
+        s.contains("record.json exceeds the 8388608-byte limit")), "{}", run.summary());
+    rejected(run);
+}
+
+#[test]
+fn decimal_binding_limit_precedes_native_replay() {
+    let src = "spec fn helper(x: int) -> int { x }\npub spec fn rate(x: int) -> int { helper(x) }";
+    let pair = Pair::library("binding-limit", src, &src.replace("{ x }", "{ x + 1 }"));
+    let msg = pair.issue("incompatible");
+    let mut rec = pair.record(&msg);
+    assert_eq!(semantic(&rec, "spec_equality"), [json!("0")]);
+    for (digits, reason) in [
+        (1024, "native evidence does not match the regenerated profile, base or obligation"),
+        (1025, "decimal binding exceeds the 1024-digit limit"),
+    ] {
+        rec["break"]["bindings"] = json!(["9".repeat(digits)]);
+        let run = pair.replay(&forged(&pair.path(&msg), &rec));
+        assert!(run.messages_of("K0211").iter().any(|s| s.contains(reason)), "{}", run.summary());
+        rejected(run);
+    }
+}
+
+#[test]
+fn conflicting_certificate_directory_names_the_remedy() {
+    let src = "pub const K: u8 = 1;";
+    let pair = Pair::library("certificate-conflict", src, src);
+    let msg = pair.issue("compatible");
+    let path = pair.path(&msg);
+    let dir = path.parent().unwrap();
+    fs::write(dir.join(".DS_Store"), []).unwrap();
+    let replay = pair.replay(&path);
+    assert!(replay.messages_of("K0211").iter().any(|s| s.contains("extra certificate directory entry")),
+        "{}", replay.summary());
+    rejected(replay);
+    let store = pair.tmp.path().join("certificates");
+    let issue = pair.run(&pair.old, &pair.new, &["--cert-dir", store.to_str().unwrap()], false);
+    assert_eq!(issue.code, 3, "{}", issue.summary());
+    assert!(issue.messages_of("K0306").iter().any(|s|
+        s.contains(dir.to_str().unwrap()) && s.contains("Remove that directory")), "{}", issue.summary());
+    assert!(dir.join(".DS_Store").is_file());
+}
+
+#[test]
 fn transfer_comment_replays() {
     let pair = Pair::example("transfer");
     edit(&pair.new.join("src/bank.spec.mkt"), "Acceptance package 2", "Comment-only edit");
@@ -219,13 +270,47 @@ fn rate_unfolds_through_private_helper() {
     assert!(equivalent["goals"].as_array().unwrap().iter().any(|r| r[0] == "comparison" && r[1].as_str().unwrap().contains("::rate#")));
 }
 
+// Look up the actual rule behind each comparison id. Outcome, its definedness guards
+// and the optional equivalence can all carry the same postcondition class in the record.
+fn function_entries(pair: &Pair, name: &str) -> Vec<ukehi::compat::Entry> {
+    use ukehi::compat::{build, Request, Subject};
+    let old = kamotsu::load(&pair.old).unwrap();
+    let new = kamotsu::load(&pair.new).unwrap();
+    let subject = |pkg: &kamotsu::Package| {
+        let index = pkg.program().fns.iter().position(|f| f.name.module == "api" && f.name.name == name).unwrap();
+        Subject::Function(makoto_core::FnId(index as u32))
+    };
+    let owners = std::collections::BTreeMap::from([("api".into(), "sample".into()), ("main".into(), "sample".into())]);
+    let req = Request { key: ("sample".into(), "api".into(), name.into(), "fn".into()), slot: None,
+        old: subject(&old), new: subject(&new) };
+    let ctx = build(old.program(), &owners, new.program(), &owners, &[req]).unwrap();
+    assert!(ctx.unknown.is_empty(), "{:?}", ctx.unknown);
+    ctx.entries
+}
+
 #[test]
 fn pick_replays_old_observation() {
     let body = "pub fn pick() -> u8 { 1 }";
     let pair = Pair::library("pick", body, body);
     let old = "pub fn pick() -> u8 ensures result == 0 || result == 1;\nexample pick() == 0;\nexample pick() != 2;";
     pair.specs(old, &old.replace("result == 0 || result == 1", "result == 1").replace("pick() == 0", "pick() == 1"));
-    assert!(semantic(&pair.checked("incompatible"), "sealed_example").is_empty());
+    let red = pair.checked("incompatible");
+    assert!(semantic(&red, "sealed_example").is_empty());
+    assert_eq!(red["break"]["item"], "sample/api::@example1");
+
+    // Keep the very same narrowing, with a sealed observation admitted by both sides.
+    let kept = old.replace("pick() == 0", "pick() == 1");
+    pair.specs(&kept, &kept.replace("result == 0 || result == 1", "result == 1"));
+    let green = pair.checked("compatible");
+    let goals = green["goals"].as_array().unwrap();
+    let entries = function_entries(&pair, "pick");
+    for rule in [ukehi::compat::Rule::Precondition, ukehi::compat::Rule::Outcome] {
+        let mut required = entries.iter().filter(|entry| entry.rule == rule).peekable();
+        assert!(required.peek().is_some(), "missing {rule:?} comparison");
+        for entry in required {
+            assert!(goals.iter().any(|row| row[0] == "comparison" && row[1] == entry.id), "{}", entry.id);
+        }
+    }
 
     // Widening admits an outcome the old negative example excluded.
     let wider = old.replace("result == 0 || result == 1", "result <= 2").replace("pick() != 2", "pick() != 3");
@@ -353,15 +438,19 @@ fn typed_entry_and_frame() {
             assert_ne!(w[0], w[2]);
         }
         if final_referent {
-            for fake in [
-                json!(["256", "1", "0", "1"]),            // outside the source word
-                json!(["0", "1", "0", "1", "2"]),       // a fictitious final shared referent
-                json!([w[3], w[1], w[2], w[0]]),         // swap entry and final
-                json!(["0", "0", "0", "1"]),            // violates requires
+            // The one shared binding is also its final value. Alter it in place to
+            // violate the precondition. A distinct final shared value has no wire slot.
+            for (bindings, reason) in [
+                (json!([w[0], w[1], w[2], w[0]]), "evidence does not match"), // satisfies OLD too
+                (json!(["256", w[1], w[2], w[3]]), "integer out of range for u8"),
+                (json!([w[3], w[1], w[2], w[0]]), "evidence does not match"), // entry/final swapped
+                (json!([w[0], "0", w[2], w[3]]), "evidence does not match"), // altered shared entry
             ] {
                 let mut modified = rec.clone();
-                modified["break"]["bindings"] = fake;
-                rejected(pair.replay(&forged(&path, &modified)));
+                modified["break"]["bindings"] = bindings;
+                let run = pair.replay(&forged(&path, &modified));
+                assert!(run.messages_of("K0211").iter().any(|m| m.contains(reason)), "{}", run.summary());
+                rejected(run);
             }
         }
     }
@@ -375,9 +464,105 @@ fn typed_entry_and_frame() {
     let path = pair.path(&msg);
     let mut rec = pair.record(&msg);
     let w = semantic(&rec, "outcome");
-    assert_eq!(w[0].as_array().unwrap().len(), w[2].as_array().unwrap().len());
-    rec["break"]["bindings"] = json!([[], "1", ["0"]]);
-    rejected(pair.replay(&forged(&path, &rec)));
+    let mut changed = w.clone();
+    let final_slice = changed[2].as_array_mut().unwrap();
+    assert_eq!(w[0].as_array().unwrap().len(), final_slice.len());
+    final_slice.push(json!("0"));
+    rec["break"]["bindings"] = json!(changed);
+    let run = pair.replay(&forged(&path, &rec));
+    assert!(run.messages_of("K0211").iter().any(|m| m.contains("length")), "{}", run.summary());
+    rejected(run);
+}
+
+#[test]
+fn comparison_search_exhausted() {
+    // The one unsigned solution a = 1111 is outside both sources' seed pools.
+    let head = "pub fn f(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64";
+    let body = format!("{head} {{ 0 }}");
+    let spec = format!("{head} ensures result == 0;\n\
+        example f(0, 0, 0, 0, 0) == 0; example f(0, 0, 0, 0, 0) != 1;");
+    let pair = Pair::library("search-exhausted", &body, &body);
+    pair.specs(&spec, &spec.replace("ensures", "requires a * a != 1234321 ensures"));
+    let msg = pair.issue("unknown");
+    let open = msg["open"].as_array().unwrap();
+    assert!(open.iter().any(|row| row["item"] == "sample/api::f" && row["rule"] == "precondition"
+        && row["goal"].as_str().is_some_and(|s| s.contains("::f#d.precondition."))
+        && row["reason"].as_str().unwrap().contains("Bounded search found no replayed counterexample")), "{msg}");
+    assert!(!pair.tmp.path().join("certificates").exists());
+}
+
+#[test]
+fn semantic_break_needs_qualification() {
+    let old = "pub spec fn rate(x: int) -> int { x }";
+    let new = "pub spec fn rate(x: int) -> int { x + 1 }";
+    for (label, old_extra, new_extra, item, reason) in [
+        ("old-row", "fn bad() -> u8 ensures result == 1 { 0 }", "", "api::bad", "old failed qualification"),
+        ("new-ledger", "", "fn sneaky() { assume false; }", "sample", "assumption ledger"),
+        ("new-spec-row", "", "spec fn bad(x: int) -> int { 1 / x }", "api::bad", "new failed qualification"),
+    ] {
+        let pair = Pair::library(label, &format!("{old}\n{old_extra}"), &format!("{new}\n{new_extra}"));
+        let msg = pair.issue("unknown");
+        assert!(msg["open"].as_array().unwrap().iter().any(|row| row["item"] == item && row["rule"] == "qualification"
+            && row["reason"].as_str().unwrap().contains(reason)), "{msg}");
+    }
+}
+
+#[test]
+fn structural_break_precedes_semantic_change() {
+    let old = "pub const K: u8 = 1; pub spec fn rate(x: int) -> int { x }";
+    let new = "pub spec fn rate(x: int) -> int { x + 1 }";
+    let pair = Pair::library("break-order", old, new);
+    let record = pair.checked("incompatible");
+    assert_eq!(record["break"]["rule"], "removed");
+    assert_eq!(record["break"]["item"], "sample/api::K");
+    assert_eq!(record["goals"], json!([]));
+
+    fs::write(pair.old.join("src/api.mkt"), format!("{old}\nfn bad() -> u8 ensures result == 1 {{ 0 }}")).unwrap();
+    let check = common::kamotsu_without_lean(&pair.old, &["check"]);
+    assert!(check.messages_of("K0201").iter().any(|m| m.contains("api::bad")), "{}", check.summary());
+    let unqualified = pair.checked("incompatible");
+    assert_eq!(unqualified["break"], record["break"]);
+    assert_eq!(unqualified["goals"], json!([]));
+}
+
+#[test]
+fn auxiliary_rows_and_narrowing_on_replay() {
+    use ukehi::compat::Rule;
+    let body = "pub fn pick() -> u8 { 1 }";
+    let old = "spec fn admitted(x: u8) -> bool requires x > 0 { true }\n\
+        pub fn pick() -> u8 ensures result == 1 ensures admitted(result);\n\
+        example pick() == 1; example pick() != 2;";
+    let pair = Pair::library("auxiliary", body, body);
+    pair.specs(old, &old.replace("ensures admitted(result);", "ensures admitted(result) ensures true;"));
+    let msg = pair.issue("compatible");
+    let file = pair.path(&msg);
+    let mut rec = pair.record(&msg);
+    assert_eq!(rec["narrowed"], json!([]));
+    let entries = function_entries(&pair, "pick");
+    let goals = rec["goals"].as_array().unwrap();
+    for (rule, spelling) in [(Rule::Definedness, "definedness"), (Rule::EnsuresEquivalence, "ensures_equivalence")] {
+        let entry = entries.iter().find(|e| e.rule == rule).unwrap();
+        assert!(goals.iter().any(|r| r[0] == "comparison" && r[1] == entry.id));
+        let mut fake = rec.clone();
+        fake["verdict"] = json!("incompatible");
+        fake["break"] = json!({"item": "sample/api::pick", "rule": spelling, "goal": entry.id,
+            "bindings": vec!["1"; entry.binders.len()]});
+        let run = pair.replay(&forged(&file, &fake));
+        assert!(run.messages_of("K0211").iter().any(|m| m.contains("unknown public preservation goal")), "{}", run.summary());
+        rejected(run);
+    }
+
+    let equivalence: std::collections::BTreeSet<_> = entries.iter().filter(|e| e.rule == Rule::EnsuresEquivalence)
+        .map(|e| e.id.as_str()).collect();
+    assert!(equivalence.len() > 1); // includes definedness of admitted(result) and the equivalence itself
+    let rows = rec["goals"].as_array_mut().unwrap();
+    let full = rows.len();
+    rows.retain(|r| r[0] != "comparison" || !equivalence.contains(r[1].as_str().unwrap()));
+    assert_eq!(full - rows.len(), equivalence.len());
+    rec["narrowed"] = json!(["sample/api::pick"]);
+    let replay = verdict(&pair.replay(&forged(&file, &rec)), "compatible");
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["narrowed"], json!(["sample/api::pick"]));
 }
 
 #[test]
@@ -395,6 +580,24 @@ fn unknown_is_not_a_break() {
     assert!(!pair.tmp.path().join("denied").join(exhausted["from"].as_str().unwrap().parse::<Digest>().unwrap().to_hex()).exists());
     let proved = pair.checked("compatible");
     assert_eq!(proved["narrowed"], json!(["sample/api::pick"]));
+}
+
+#[test]
+fn a_client_can_name_a_module_with_only_private_items() {
+    let api = "pub const K: u8 = 1;";
+    let pair = Pair::library("private-module", api, api);
+    fs::write(pair.old.join("Kamotsu.toml"), LIBRARY.replace("['api']", "['api', 'internal']")).unwrap();
+    fs::write(pair.old.join("src/internal.mkt"), "fn helper() -> u8 { 1 }").unwrap();
+    let main = "mod internal; fn main() {}";
+    let old = check_consumer(&pair, "old", main, "", None);
+    assert_eq!(old.code, 0, "{}", old.summary());
+    let new = check_consumer(&pair, "new", main, "", None);
+    assert!(new.code == 1 && new.has_error("E0305"), "{}", new.summary());
+    let record = pair.checked("incompatible");
+    assert_eq!(record["break"], json!({
+        "item":"sample/module/internal", "rule":"module-owner", "old":"sample", "new":"absent"
+    }));
+    assert_eq!(record["goals"], json!([]));
 }
 
 /// Two canonical format-1 snapshots of sample -> leaf. The root and both versions
@@ -509,10 +712,22 @@ fn certificate_cannot_move() {
         }
         rejected(pair.replay(&forged(&file, &modified)));
     }
-    let bytes = fs::read(&file).unwrap();
-    fs::write(&file, [bytes.as_slice(), b"\n"].concat()).unwrap();
-    rejected(pair.replay(&file));
-    fs::write(&file, bytes).unwrap();
+    let canonical = fs::read_to_string(&file).unwrap();
+    let rest = canonical.strip_prefix(r#"{"added_modules":[],"#).unwrap().strip_suffix('}').unwrap();
+    for bytes in [
+        format!("{canonical}\n"),
+        canonical.replacen(':', ": ", 1),
+        format!(r#"{{"added_modules":[],"added_modules":[],{rest}}}"#),
+        format!(r#"{{{rest},"added_modules":[]}}"#),
+    ] {
+        // Each still represents the genuine record under an ordinary JSON decoder.
+        assert_eq!(serde_json::from_str::<Value>(&bytes).unwrap(), rec);
+        fs::write(&file, bytes).unwrap();
+        let run = pair.replay(&file);
+        assert!(run.messages_of("K0211").iter().any(|m| m.contains("canonical form")), "{}", run.summary());
+        rejected(run);
+    }
+    fs::write(&file, canonical).unwrap();
     let evidence = file.parent().unwrap().join("evidence");
     let first = fs::read_dir(&evidence).unwrap().next().unwrap().unwrap().path();
     let original = fs::read(&first).unwrap();
@@ -559,4 +774,129 @@ fn certificate_cannot_move() {
     assert!(different.code == 1 && different.has_error("K0011") && different.record("compat").is_none(), "{}", different.summary());
 
     pinned_replay_control();
+}
+
+/// Check an actual binary client against either library with the embedded prover.
+fn check_consumer(pair: &Pair, dependency: &str, main: &str, manifest_extra: &str, policy: Option<&str>) -> Run {
+    let client = pair.tmp.path().join(format!("consumer-{dependency}"));
+    fs::create_dir_all(client.join("src")).unwrap();
+    let manifest = format!("[package]\nname='consumer'\nversion='1.0.0'\nedition='2027'\n\
+        [toolchain]\nmakoto='0.1.0'\n[dependencies]\nsample={{path='../{dependency}'}}\n{manifest_extra}");
+    fs::write(client.join("Kamotsu.toml"), manifest).unwrap();
+    fs::write(client.join("src/main.mkt"), main).unwrap();
+    if let Some(text) = policy { fs::write(client.join("Kotowari.toml"), text).unwrap(); }
+    common::kamotsu_without_lean(&client, &["check"])
+}
+
+const F_BODY: &str = "pub fn f() -> u8 { 1 }";
+const F_SPEC: &str = "pub fn f() -> u8 ensures result >= 1;\n\
+    example f() == 1; example f() == 2; example f() != 0;";
+const G_BODY: &str = "pub fn g() -> u8 { 2 }";
+const G_SPEC: &str = "pub fn g() -> u8 ensures result >= 2; example g() == 2; example g() != 1;";
+
+#[test]
+fn added_function_must_meet_the_client_example_floor() {
+    let pair = Pair::library("client-minima", F_BODY, &format!("{F_BODY}\n{G_BODY}"));
+    pair.specs(F_SPEC, &format!("{F_SPEC}\n{G_SPEC}"));
+    let client_policy = Some("[specification]\npositive_examples=2\nnegative_examples=1\n");
+    let check = |dep| check_consumer(&pair, dep, "fn main() { let x: u8 = api::f(); }", "", client_policy);
+    let before = check("old");
+    assert_eq!(before.code, 0, "{}", before.summary());
+    let after = check("new");
+    assert!(after.code == 1 && after.has_error("O0913") && after.summary().contains("api::g"), "{}", after.summary());
+    let m = pair.issue("unknown");
+    let row = &m["open"][0];
+    assert_eq!(row["item"], "api::g", "{row}");
+    assert!(row["reason"].as_str().unwrap().contains("policy requires 2"), "{row}");
+    assert!(!pair.tmp.path().join("certificates").exists());
+
+    pair.specs(F_SPEC, &format!("{F_SPEC}\n{G_SPEC} example g() == 3;"));
+    let after = check("new");
+    assert_eq!(after.code, 0, "{}", after.summary());
+    pair.checked("compatible");
+}
+
+#[test]
+fn negative_floor_includes_only_non_exempt_records() {
+    let old = format!("{F_SPEC} example f() != 0;\n pub fn unit(); example unit();");
+    let body = format!("{F_BODY}\npub fn unit() {{}}");
+    let pair = Pair::library("negative-minima", &body, &format!("{body}\n{G_BODY}"));
+    pair.specs(&old, &format!("{old}\n{G_SPEC} example g() == 3;"));
+    let m = pair.issue("unknown");
+    let row = &m["open"][0];
+    assert_eq!(row["item"], "api::g", "{row}");
+    assert!(row["reason"].as_str().unwrap().contains("1 proved negative example(s); the policy requires 2"), "{row}");
+
+    // Even an all-exempt OLD has an unbounded negative floor.
+    let pair = Pair::library("unbounded-negative", "pub fn unit() {}", &format!("pub fn unit() {{}}\n{G_BODY}"));
+    let unit = "pub fn unit(); example unit();";
+    pair.specs(unit, &format!("{unit}\n{G_SPEC}"));
+    let m = pair.issue("unknown");
+    assert_eq!(m["open"][0]["item"], "api::g", "{m}");
+    assert!(m["open"][0]["reason"].as_str().unwrap().contains("finite negative example count; OLD's floor is unbounded"), "{m}");
+}
+
+#[test]
+fn newly_regular_outside_and_first_public_function() {
+    let test = format!("{F_BODY}\n#[test]\npub fn t() {{}}");
+    let regular = format!("{F_BODY}\npub fn t() {{}}");
+    let pair = Pair::library("test-to-regular", &test, &regular);
+    pair.specs(F_SPEC, &format!("{F_SPEC}\npub fn t();"));
+    let m = pair.issue("unknown");
+    assert!(m["open"][0]["reason"].as_str().unwrap().contains("api::t` has 0 proved positive"), "{m}");
+    // One example satisfies NEW's own policy but falls short of OLD's floor.
+    pair.specs(F_SPEC, &format!("{F_SPEC}\npub fn t(); example t();"));
+    let m = pair.issue("unknown");
+    assert_eq!(m["open"][0]["item"], "api::t", "{m}");
+    assert!(m["open"][0]["reason"].as_str().unwrap().contains("policy requires 2"), "{m}");
+
+    let pair = Pair::library("unsealed", F_BODY, &format!("{F_BODY}\n{G_BODY}"));
+    pair.specs(F_SPEC, F_SPEC);
+    let m = pair.issue("unknown");
+    assert!(m["open"][0]["reason"].as_str().unwrap().contains("api::g` is not declared in a .spec.mkt file"), "{m}");
+
+    let pair = Pair::library("first-export", "", G_BODY);
+    pair.specs("", G_SPEC);
+    let m = pair.issue("unknown");
+    assert_eq!(m["open"][0]["item"], "api::g", "{m}");
+    assert!(m["open"][0]["reason"].as_str().unwrap().contains("finite positive example count; OLD's floor is unbounded"), "{m}");
+}
+
+#[test]
+fn a_private_host_use_reaches_the_clients_capability_check() {
+    let pair = Pair::library("private-io", "", "fn log() uses io { println(); }");
+    // Grant io to the library on both sides, so only its private declaration changes.
+    for dir in [&pair.old, &pair.new] {
+        fs::write(dir.join("Kamotsu.toml"), format!("{LIBRARY}\n[capabilities]\nio=true\n")).unwrap();
+    }
+    let check = |dep| check_consumer(&pair, dep, "fn main() {}", "", None);
+    let old = check("old");
+    assert_eq!(old.code, 0, "{}", old.summary());
+    let new = check("new");
+    assert!(new.code == 1 && new.has_error("E0701") && new.summary().contains("api::log"), "{}", new.summary());
+    let record = pair.checked("incompatible");
+    assert_eq!(record["break"]["rule"], "declared-effects", "{record}");
+}
+
+#[test]
+fn a_parallelizable_loop_preserves_the_clients_sequential_source_policy() {
+    // The scheduler reserves parallel dispatch for maps with at least 16 operations.
+    let operations = " +% value".repeat(16);
+    let body = format!("fn transform(out: &mut [u8], value: u8) {{\n\
+        let mut i = 0usize;\n\
+        while i < out.len() invariant i <= out.len() decreases out.len() - i {{\n\
+            out[i] = out[i]{operations}; i += 1;\n\
+        }}\n}}");
+    let source = format!("{body}\nfn main() {{}}");
+    let checked = makoto_front::check_package(&[("src/main.mkt", source.as_bytes())],
+        &makoto_front::Options { package: "loop".into(), granted: None }).unwrap();
+    let c = makoto_cgen::emit_c(&checked.program, makoto_cgen::Mode::Release).unwrap();
+    assert!(c.contains("mk_parallel_apply(out, in, count,"));
+
+    let pair = Pair::library("sequential-source", "", &body);
+    for dep in ["old", "new"] {
+        let client = check_consumer(&pair, dep, "fn main() {}", "[verification]\nconcurrency_safety='required'\n", None);
+        assert_eq!(client.code, 0, "{}", client.summary());
+    }
+    pair.checked("compatible");
 }

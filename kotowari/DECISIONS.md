@@ -917,6 +917,19 @@ it, the comparison reports that example as invalidated.
   allocated for the policy refusal; `O0202` is the next free policy-file code.
 <!-- end milestone 8, package D -->
 
+- **D-149. Preserve attainable client specification policy.** Apply OLD's attained
+  example minima and sealed-contract requirement to every NEW public non-test
+  executable, including additions. A regression leaves the comparison open.
+
+- **D-150. Bound certificate input before replay.** Limit a record to 8 MiB, a
+  machine-integer binding to 39 decimal digits plus its optional sign, and an `int` or
+  `nat` binding to 1,024, which leaves room for the constants of field arithmetic.
+  Verify tuple arity before decoding its values.
+
+- **D-151. Bound preview directory scans separately from replay.** A pair can
+  have at most 16 digest-named candidates and at most 4,096 total entries.
+  Either excess gives an unchecked label with its own reason.
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

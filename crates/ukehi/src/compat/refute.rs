@@ -11,6 +11,11 @@ use serde_json::Value;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
+// Every machine carrier fits in 39 decimal digits. `int` and `nat` get room for the
+// constants of field arithmetic. Either bound keeps decimal parsing negligible.
+const MAX_CARRIER_DIGITS: usize = 39;
+const MAX_MATH_DIGITS: usize = 1024;
+
 /// Regenerate a closed refutation of the comparison obligation with the given full id.
 /// Values follow the goal's binder order. Nominal tags use the OLD owner's qualified name.
 /// The caller must independently replay the resulting obligation.
@@ -111,6 +116,10 @@ impl Decoder<'_> {
             },
             Ty::Int(_) | Ty::MathInt | Ty::MathNat => {
                 let s = value.as_str().ok_or("expected a decimal string")?;
+                let limit = if matches!(ty, Ty::Int(_)) { MAX_CARRIER_DIGITS } else { MAX_MATH_DIGITS };
+                if s.strip_prefix('-').unwrap_or(s).len() > limit {
+                    return Err(format!("decimal binding exceeds the {limit}-digit limit"));
+                }
                 let n = s.parse::<BigInt>().map_err(|_| "invalid decimal string")?;
                 if n.to_string() != s {
                     return Err("noncanonical decimal string".into());
@@ -317,6 +326,26 @@ mod tests {
         let ctx = context(&[(Role::Entry(0), Ty::MathNat), (Role::Result, Ty::MathInt)]);
         assert!(check(&ctx, json!(["0","-99999999999999999999999999"])).is_ok());
         assert!(check(&ctx, json!(["-1", "0"])).is_err());
+    }
+
+    #[test]
+    fn bounds_decimal_digits_before_parsing_and_checks_tuple_length_first() {
+        let ctx = context(&[(Role::Entry(0), Ty::MathInt)]);
+        for sign in ["", "-"] {
+            let at_limit = format!("{sign}{}", "9".repeat(1024));
+            assert!(check(&ctx, json!([at_limit])).is_ok());
+            let over_limit = format!("{at_limit}0");
+            assert_eq!(check(&ctx, json!([over_limit])).unwrap_err(),
+                       "binding 0: decimal binding exceeds the 1024-digit limit");
+            assert_eq!(check(&ctx, json!([over_limit, null])).unwrap_err(),
+                       "expected 1 bindings, received 2");
+        }
+        // A carrier is parsed up to 39 digits and refused by its range, never by its length.
+        let ctx = context(&[(Role::Entry(0), Ty::Int(IntTy::U64))]);
+        assert!(check(&ctx, json!([u64::MAX.to_string()])).is_ok());
+        assert_eq!(check(&ctx, json!(["9".repeat(39)])).unwrap_err(), "binding 0: integer out of range for u64");
+        assert_eq!(check(&ctx, json!(["9".repeat(40)])).unwrap_err(),
+                   "binding 0: decimal binding exceeds the 39-digit limit");
     }
 
     #[test]

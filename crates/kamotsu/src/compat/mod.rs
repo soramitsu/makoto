@@ -25,6 +25,8 @@ use std::path::Path;
 /// Where `kamotsu compat` publishes certificates and an update preview looks for them when
 /// no `--cert-dir` is given, relative to the control directory.
 pub(crate) const DEFAULT_DIR: &str = "target/kamotsu/compat/v1";
+const MAX_CANDIDATES: usize = 16;
+const MAX_PAIR_ENTRIES: usize = 4096;
 
 /// What the replayed certificates establish for one changed package of an update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,11 +77,19 @@ pub(crate) fn label(old: &Frozen, new: &Frozen, cert_dir: &Path) -> Result<Label
         Err(_) => return Ok(unchecked("cannot read certificate directory")),
     };
     let mut candidates = Vec::new();
-    for entry in entries {
+    for (i, entry) in entries.enumerate() {
+        if i == MAX_PAIR_ENTRIES { return Ok(unchecked("too many directory entries")); }
         let Ok(entry) = entry else { return Ok(unchecked("cannot list certificates")) };
-        candidates.push(entry.path());
-        if candidates.len() > 16 { return Ok(unchecked("too many certificates")); }
+        // Finish the bounded scan even after the 17th candidate so the reason
+        // for an overfull directory is independent of filesystem entry order.
+        if candidates.len() > MAX_CANDIDATES { continue; }
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.len() == 64 && bytes.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
+            candidates.push(entry.path());
+        }
     }
+    if candidates.len() > MAX_CANDIDATES { return Ok(unchecked("too many certificates")); }
     if candidates.is_empty() { return Ok(unchecked("no certificate")); }
     candidates.sort();
     let (Ok(a), Ok(b)) = (old.compile(cert_dir), new.compile(cert_dir)) else {

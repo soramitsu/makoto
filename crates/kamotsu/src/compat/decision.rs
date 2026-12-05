@@ -168,7 +168,7 @@ impl<'a> Pair<'a> {
         let mut evidence = Evidence::default();
         let all_old = ordinary_rows(input, "old", &old, |_| true)?;
         let old_proved = append_rows(&mut evidence, "old", &old, all_old);
-        surface::qualify(self.old, &self.a, &old.generated, kernel, &old_proved, None).map_err(old_fail)?;
+        let old_spec = surface::qualify(self.old, &self.a, &old.generated, kernel, &old_proved, None).map_err(old_fail)?;
         record.bases.insert("old".into(), old.base);
         record.bases.insert("new".into(), new.base);
 
@@ -231,8 +231,9 @@ impl<'a> Pair<'a> {
             if src.is_some() { *dst = src; }
         }
         let new_proved = append_rows(&mut evidence, "new", &new, new_rows);
-        surface::qualify(self.new, &self.b, &new.generated, kernel, &new_proved, Some(&self.a)).map_err(new_fail)?;
-        surface::counts(&self.a, &old.generated, &old_proved, &self.b, &new.generated, &new_proved).map_err(new_fail)?;
+        let new_spec = surface::qualify(self.new, &self.b, &new.generated, kernel, &new_proved, Some(&self.a)).map_err(new_fail)?;
+        surface::counts(&old_spec, &new_spec).map_err(|(function, reason)|
+            vec![Open::at(&function, "specification", None, reason)])?;
         // An equivalence can have several definedness goals and a final biconditional.
         // It is one optional claim: include the entire group or name the function in narrowed.
         for (i, entry) in ctx.entries.iter().enumerate() {

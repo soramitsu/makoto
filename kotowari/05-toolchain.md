@@ -478,11 +478,12 @@ kamotsu [--package CONTROL] compat --from OLD --to NEW [--subject NAME] --replay
 
 `compatible` certifies that every client that type-checks and proves against OLD
 does so against NEW, with one exception. A client's own `example` naming a subject
-function can cease to hold when NEW narrows its allowed outcomes. The certificate
-and the command record list in `narrowed` each retained public executable function
-for which Kamotsu could not prove equivalence of the two guarantees on OLD-admissible
-inputs. NEW must still preserve OLD's sealed examples of publicly nameable targets and
-the binary entry. Examples of private targets participate in ordinary compilation.
+function can cease to hold when NEW narrows its allowed outcomes. Replay derives
+`narrowed` from the supplied evidence. A retained public executable function is
+listed when its outcome required comparison and the record lacks a complete proof
+of equivalence on OLD-admissible inputs. NEW must still preserve OLD's sealed
+examples of publicly nameable targets and the binary entry. Examples of private
+targets participate in ordinary compilation.
 
 OLD and NEW are local directories relative to the invocation directory. Both must
 freeze under §2.4 and independently pass the front end. Their root names must agree.
@@ -494,22 +495,25 @@ profile preference. The command leaves both proof locks and source selections in
 | Verdict | Required checks |
 | --- | --- |
 | `compatible` | Both ordinary compilations admit their definitions, replay all obligations with empty assumption ledgers and pass compiler and source-specification policy. Every old structural commitment is preserved. Each changed semantic commitment has replayed preservation evidence. |
-| `incompatible`, structural | Both sides pass the front end. Regenerating the comparison exhibits the recorded break, such as an old public field becoming hidden, an additional owner grant or a weakened policy. This certificate has no proof rows. |
+| `incompatible`, structural | Both sides pass the front end. Regenerating the comparison exhibits the recorded break, such as an old public field becoming hidden, an additional owner grant or a weakened policy. This certificate has no proof rows and can issue even when OLD has an open obligation. |
 | `incompatible`, semantic | OLD qualifies in full. NEW admits its definitions, has an empty ledger and replays the obligations of specification functions, refinements and constants and the declaration obligations of functions and lemmas. A closed public counterexample replays with its antecedents and definedness guards. An open executable caller in NEW cannot mask that counterexample. |
 | `unknown` | No break was established and at least one required check remains open. The command names the item, rule, goal when available, and reason. It issues no certificate. |
 
 Comparison includes transitive exports, owned modules, strict dependency opt-ins and
-public dependency promises. It checks declared effects of private functions and tests
+public dependency promises. A client can name a module with `mod m;` even if all its
+items are private, so removing it or changing its owner breaks that commitment.
+The comparison checks declared effects of private functions and tests
 as well as exports, grants by owner, and owners a public transparent alias requires
 a strict client to declare. Resolved stage, example minima, obligation families,
 empty-ledger, verified-dependency, sealed-contract, sequential-execution and
 capability requirements can only strengthen. Compiler and source policy must still
 be attainable on both sides for green. Reviewers, kernel lists and rebuild requirements
 remain in the captured policy for release verification. A retained regular function
-continues to count towards source policy if NEW marks it as a test. A retained public
-function must keep its attained positive and negative example counts. Only NEW's own
-replayed examples count on that side. A count decrease on its own yields `unknown`.
-A structural certificate has no proof rows with which to establish the counts.
+continues to count towards source policy if NEW marks it as a test. Each retained
+public regular function must keep its proved example counts. NEW's whole closure must
+also meet OLD's attained positive and non-exempt negative minima, including for
+newly regular functions. An empty OLD group must stay empty. If every OLD public
+contract was sealed, NEW must preserve that coverage. A policy regression alone yields `unknown`.
 
 For functions and lemmas, every old entry must still be admissible and every allowed
 new outcome on those entries must satisfy OLD's guarantees. Outcomes include the
@@ -534,14 +538,18 @@ baseline is `H("makoto.compat-baseline.v1", [oldClosureID, oldRoot, oldVersion,
 oldPolicyDigest, oldInterfaceRecords, oldOrdinaryBase, "source-substitution/1"])`.
 The certificate identity is `H("makoto.compat-certificate.v1", record)`, using
 §2.4's canonical digest framing. A semantic break also records the failing
-public goal and its bindings in binder order. Integers are signed decimal
-strings so the format can represent every machine word exactly.
+public goal and its bindings in binder order. The record is limited to 8 MiB.
+A machine-integer binding allows 39 decimal digits and an optional minus sign,
+enough for every machine word. An `int` or `nat` binding allows 1,024.
 
 Issuance atomically publishes `DIR/<oldHex>/<newHex>/<certHex>/record.json` and
 its `evidence/` after replay. DIR defaults to `CONTROL/target/kamotsu/compat/v1`,
-with CONTROL defaulting to the working directory. `--replay` takes the path to
-`record.json`. The verifier reconstructs the frozen closures, baseline, toolchain,
-break or preservation claim, proof bases and required rows. It verifies the supplied
+with CONTROL defaulting to the working directory. A crash can leave an unused
+`DIR/run-<pid>-<n>/`. Extra files such as `.DS_Store` inside a certificate invalidate
+it, and a conflicting directory at its digest must be removed before reissuing.
+`--replay` takes the path to `record.json`. The verifier reconstructs the frozen
+closures, baseline, toolchain, break or preservation claim, proof bases and
+required rows. It verifies the supplied
 evidence in regenerated goal order. Exit status is 0 for compatible, 1 for a
 checked break or rejected input or certificate, 2 for usage, and 3 for unknown
 or unavailable infrastructure. `--replace`, workspace selection and plan approval
@@ -958,13 +966,15 @@ The label comes from the certificates that `kamotsu compat` issued for exactly t
 oriented pair. They are looked up under `DIR/<old>/<new>/`, where `<old>` and `<new>` are
 the hexadecimal closure identities and `DIR` is `--cert-dir DIR` (relative to the
 invocation directory) or, by default, `target/kamotsu/compat/v1` under the control
-directory. Every certificate there is replayed, at most 16, in digest order.
+directory. Only 64-digit lowercase hexadecimal names are candidates. Replay checks
+up to 16 in digest order. More than 4,096 directory entries yields `unchecked`,
+including when stray files account for the excess.
 
 | Label | Human text | Meaning |
 | --- | --- | --- |
 | `certified_compatible` | certified compatible | a valid certificate says `compatible` |
 | `certified_incompatible` | certified incompatible | a valid certificate says `incompatible` |
-| `unchecked` | unchecked | no valid certificate for this pair (none, none valid, or more than 16), or a side without a closure; `reason` says which |
+| `unchecked` | unchecked | no valid certificate, an exceeded directory limit, or a side without a closure. `reason` says which. |
 
 All valid certificates must agree. The one with the smallest digest decides and is named
 in `certificate`. Two valid certificates with different verdicts stop the preview with

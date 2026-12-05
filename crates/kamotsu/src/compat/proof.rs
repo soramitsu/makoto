@@ -39,6 +39,9 @@ pub(super) fn context(
 
 pub(super) fn refutation(ctx: &Context, id: &str, bindings: &[Value]) -> Result<Context, String> {
     let entry = ctx.entries.iter().find(|e| e.id == id).ok_or("unknown comparison obligation")?;
+    if bindings.len() != entry.binders.len() {
+        return Err(format!("expected {} bindings, received {}", entry.binders.len(), bindings.len()));
+    }
     let mut lengths = BTreeMap::new();
     for (binder, value) in entry.binders.iter().zip(bindings) {
         let mut ty = &binder.ty;

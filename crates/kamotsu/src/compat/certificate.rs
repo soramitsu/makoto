@@ -2,6 +2,7 @@
 use super::proof::Phase;
 use crate::{native::WorkDir, native_proof};
 use makoto_base::{digest, from_canonical, to_canonical, Digest, DigestKind};
+use rustix::fs::{open, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +11,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub(super) const SCHEMA: &str = "makoto.compat-certificate.v1";
+// At roughly 200 bytes per goal row, 8 MiB leaves room for around 40,000 rows.
+const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,19 +54,20 @@ pub(super) struct Certificate {
     pub objects: BTreeMap<Digest, Vec<u8>>,
 }
 
-fn regular(path: &Path, limit: Option<usize>) -> Result<Vec<u8>, String> {
-    let err = |e| format!("{}: {e}", path.display());
+fn regular(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
     if !fs::symlink_metadata(path).map_err(err)?.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    let mut file = fs::File::open(path).map_err(err)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = fs::File::from(open(path, flags, Mode::empty()).map_err(|e| err(e.into()))?);
+    let meta = file.metadata().map_err(err)?;
+    if !meta.is_file() { return Err(format!("{} is not a regular file", path.display())); }
+    let oversized = || format!("{} exceeds the {limit}-byte limit", path.display());
+    if meta.len() > limit as u64 { return Err(oversized()); }
     let mut bytes = Vec::new();
-    if let Some(limit) = limit {
-        file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(err)?;
-        if bytes.len() > limit { return Err("evidence exceeds the native profile limit".into()); }
-    } else {
-        file.read_to_end(&mut bytes).map_err(err)?;
-    }
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(err)?;
+    if bytes.len() > limit { return Err(oversized()); }
     Ok(bytes)
 }
 
@@ -101,7 +105,7 @@ impl Certificate {
         if pair.file_name() != Some(new.to_hex().as_ref()) || from.file_name() != Some(old.to_hex().as_ref()) {
             return Err("directory names do not match the requested orientation".into());
         }
-        let bytes = regular(&absolute, None)?;
+        let bytes = regular(&absolute, MAX_RECORD_BYTES)?;
         let source = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
         let value = from_canonical(source).map_err(|e| e.to_string())?;
         let record: Record = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
@@ -125,7 +129,7 @@ impl Certificate {
             let id = format!("sha256:{}", name.to_str().ok_or("invalid evidence name")?)
                 .parse::<Digest>().map_err(|e| e.to_string())?;
             if !expected.remove(&id) { return Err("unreferenced or duplicate evidence".into()); }
-            let bytes = regular(&entry.path(), Some(native_proof::MAX_EVIDENCE_BYTES))?;
+            let bytes = regular(&entry.path(), native_proof::MAX_EVIDENCE_BYTES)?;
             if digest(DigestKind::Evidence, &bytes) != id { return Err("evidence digest differs from its name".into()); }
             cert.objects.insert(id, bytes);
         }
@@ -134,6 +138,10 @@ impl Certificate {
     }
 
     pub fn publish(&self, root: &Path, old: Digest, new: Digest) -> Result<(), String> {
+        let bytes = to_canonical(&json!(self.record)).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(format!("record.json exceeds the {MAX_RECORD_BYTES}-byte limit"));
+        }
         let from = root.join(old.to_hex());
         fs::create_dir_all(&from).map_err(|e| e.to_string())?;
         directory(&from)?;
@@ -148,14 +156,16 @@ impl Certificate {
         for (id, bytes) in &self.objects {
             fs::write(evidence.join(id.to_hex()), bytes).map_err(|e| e.to_string())?;
         }
-        let bytes = to_canonical(&json!(self.record)).map_err(|e| e.to_string())?;
         fs::write(stage.path().join("record.json"), bytes).map_err(|e| e.to_string())?;
         match fs::rename(stage.path(), &dest) {
             Ok(()) => Ok(()),
             Err(_) if dest.is_dir() => {
-                let existing = Self::read(&dest.join("record.json"), old, new)?;
+                let conflict = format!("conflicting contents at certificate digest {}. Remove that directory and retry",
+                    dest.display());
+                let existing = Self::read(&dest.join("record.json"), old, new)
+                    .map_err(|e| format!("{e}. {conflict}"))?;
                 if existing.record == self.record && existing.objects == self.objects { Ok(()) }
-                else { Err("conflicting contents at certificate digest".into()) }
+                else { Err(conflict) }
             }
             Err(e) => Err(e.to_string()),
         }
