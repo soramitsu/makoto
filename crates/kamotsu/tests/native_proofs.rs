@@ -3,7 +3,10 @@ mod common;
 use common::{copy_package, edit, kamotsu_without_lean as without_lean, transfer, Dir, Run};
 use makoto_base::{digest, to_canonical, Digest, DigestKind};
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 const OFUDA: &str = "target/release/transfer.ofuda";
 const ARTIFACT: &str = "target/release/transfer";
@@ -24,22 +27,76 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-// Hosts without the executable recipe can still test a complete library
-// release, whose artifact is canonical Core for the same module.
-fn use_library_on_other_hosts(pkg: &Path, module: &str) {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        && Path::new(
-            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
-        )
-        .is_file()
-    {
-        return;
+/// The artifact a release test publishes. The goals, the lock, the Ofuda and the replay of
+/// `kamotsu verify` take the same route for both, so each release test has two forms, and
+/// each form is a test of its own with the artifact in its name. The library release needs
+/// no native tool and runs on every host. The executable release is a qualification of the
+/// Xcode tools: ignored by default, and a failure where the recipe does not resolve. Neither
+/// stands in for the other on any host.
+#[derive(Clone, Copy)]
+enum Artifact {
+    /// The example as it is: `src/main.mkt` built by recipe `cc-macos-arm64/1`.
+    Executable,
+    /// The example without `src/main.mkt`, as a source library of these modules. Its
+    /// artifact is canonical Core. A library declares every module that has a file under
+    /// `src/` or `proofs/`, so this lists all of the example's modules but `main`.
+    Library(&'static [&'static str]),
+}
+
+impl Artifact {
+    /// Turn the copy of an example at `pkg` into the package that releases this artifact.
+    fn select(self, pkg: &Path) {
+        let Artifact::Library(modules) = self else {
+            return;
+        };
+        fs::remove_file(pkg.join("src/main.mkt")).unwrap();
+        let manifest = pkg.join("Kamotsu.toml");
+        let mut text = fs::read_to_string(&manifest).unwrap();
+        let modules: Vec<String> = modules.iter().map(|module| format!("{module:?}")).collect();
+        text.push_str(&format!(
+            "\n[library]\nmodules = [{}]\n",
+            modules.join(", ")
+        ));
+        fs::write(manifest, text).unwrap();
     }
-    fs::remove_file(pkg.join("src/main.mkt")).unwrap();
-    let manifest = pkg.join("Kamotsu.toml");
-    let mut text = fs::read_to_string(&manifest).unwrap();
-    text.push_str(&format!("\n[library]\nmodules = [\"{module}\"]\n"));
-    fs::write(manifest, text).unwrap();
+
+    /// Release the package at `pkg` and return its Ofuda. The Ofuda says how the artifact
+    /// is rebuilt, which differs between the two, so no test passes on the other artifact.
+    fn release(self, pkg: &Path, ofuda: &str) -> Value {
+        success(without_lean(
+            pkg,
+            &["build", "--release", "--native-proofs"],
+        ));
+        let ofuda = read_json(&pkg.join(ofuda));
+        let codegen = &ofuda["codegen"];
+        match self {
+            Artifact::Executable => {
+                assert_eq!(codegen["evidence_kind"], "trusted-native-rebuild");
+                assert_eq!(codegen["recipe"]["id"], "cc-macos-arm64/1");
+            }
+            Artifact::Library(_) => {
+                assert_eq!(codegen["evidence_kind"], "canonical-core-rebuild");
+            }
+        }
+        ofuda
+    }
+}
+
+/// The modules of the transfer example as a library.
+const TRANSFER_LIBRARY: Artifact = Artifact::Library(&["bank"]);
+
+#[test]
+fn native_qualifications_never_pass_without_the_native_tools() {
+    common::assert_native_qualifications(&[
+        "an_executable_release_binds_the_bytes_of_orphaned_lean_scripts",
+        "an_executable_release_replays_witnesses_and_enforces_the_artifact_and_policy_gates",
+        "search_executable_releases_and_rebuilds_without_lean",
+        "divrem_executable_releases_and_rebuilds_without_lean",
+        "mask_executable_releases_and_rebuilds_without_lean",
+        "codec_executable_releases_and_rebuilds_without_lean",
+        "fill_executable_releases_and_rebuilds_without_lean",
+        "ledger_executable_releases_and_rebuilds_without_lean",
+    ]);
 }
 
 #[test]
@@ -202,10 +259,8 @@ fn prove_and_measure_the_transfer_without_lean() {
     );
 }
 
-#[test]
-fn native_proof_workflows_ignore_orphaned_lean_scripts_but_bind_their_bytes() {
-    let dir = Dir::new("native-with-orphaned-script");
-    let pkg = dir.path();
+/// Copy the transfer example to `pkg` and add a Lean script that no goal of it uses.
+fn transfer_with_an_orphaned_script(pkg: &Path) -> PathBuf {
     copy_package(&transfer(), pkg);
     let scripts = pkg.join("proofs/bank");
     fs::create_dir_all(&scripts).unwrap();
@@ -218,6 +273,35 @@ fn native_proof_workflows_ignore_orphaned_lean_scripts_but_bind_their_bytes() {
         ),
     )
     .unwrap();
+    script
+}
+
+/// The native profile does not read the orphaned script, and the release still binds its
+/// bytes: a verifier refuses the Ofuda once the script changes.
+fn a_release_binds_the_bytes_of_the_orphaned_script(pkg: &Path, script: &Path, released: Artifact) {
+    released.select(pkg);
+    success(without_lean(pkg, &["prove", "--native-proofs"]));
+    released.release(pkg, OFUDA);
+    success(without_lean(pkg, &["verify", OFUDA, ARTIFACT]));
+
+    edit(script, "ukehi_auto", "ukehi_arith");
+    let changed = without_lean(pkg, &["verify", OFUDA, ARTIFACT]);
+    assert_eq!(changed.code, 1, "{}", changed.summary());
+    assert!(
+        changed
+            .messages_of("O0701")
+            .iter()
+            .any(|m| m.contains("sources")),
+        "{}",
+        changed.summary()
+    );
+}
+
+#[test]
+fn native_proof_workflows_ignore_orphaned_lean_scripts_and_a_library_release_binds_their_bytes() {
+    let dir = Dir::new("native-with-orphaned-script");
+    let pkg = dir.path();
+    let script = transfer_with_an_orphaned_script(pkg);
     let lock = fs::read(pkg.join("Kamotsu.lock")).unwrap();
     let coverage = success(without_lean(pkg, &["proof-coverage"]));
     let report = coverage.record("proof-coverage").unwrap();
@@ -243,39 +327,37 @@ fn native_proof_workflows_ignore_orphaned_lean_scripts_but_bind_their_bytes() {
         assert!(refused.has_error("U0104"), "{}", refused.summary());
     }
 
-    use_library_on_other_hosts(pkg, "bank");
-    success(without_lean(pkg, &["prove", "--native-proofs"]));
-    success(without_lean(
-        pkg,
-        &["build", "--release", "--native-proofs"],
-    ));
-    success(without_lean(pkg, &["verify", OFUDA, ARTIFACT]));
-
-    edit(&script, "ukehi_auto", "ukehi_arith");
-    let changed = without_lean(pkg, &["verify", OFUDA, ARTIFACT]);
-    assert_eq!(changed.code, 1, "{}", changed.summary());
-    assert!(
-        changed
-            .messages_of("O0701")
-            .iter()
-            .any(|m| m.contains("sources")),
-        "{}",
-        changed.summary()
-    );
+    a_release_binds_the_bytes_of_the_orphaned_script(pkg, &script, TRANSFER_LIBRARY);
 }
 
 #[test]
-fn independently_replays_witnesses_and_enforces_the_artifact_and_policy_gates() {
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn an_executable_release_binds_the_bytes_of_orphaned_lean_scripts() {
+    common::require_native_tools();
+    let dir = Dir::new("native-executable-with-orphaned-script");
+    let pkg = dir.path();
+    let script = transfer_with_an_orphaned_script(pkg);
+    a_release_binds_the_bytes_of_the_orphaned_script(pkg, &script, Artifact::Executable);
+}
+
+#[test]
+fn a_library_release_replays_witnesses_and_enforces_the_artifact_and_policy_gates() {
+    replays_witnesses_and_enforces_the_artifact_and_policy_gates(TRANSFER_LIBRARY);
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn an_executable_release_replays_witnesses_and_enforces_the_artifact_and_policy_gates() {
+    common::require_native_tools();
+    replays_witnesses_and_enforces_the_artifact_and_policy_gates(Artifact::Executable);
+}
+
+fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifact) {
     let dir = Dir::new("native-proof-gates");
     let pkg = dir.path();
     copy_package(&transfer(), pkg);
-    use_library_on_other_hosts(pkg, "bank");
-    success(without_lean(
-        pkg,
-        &["build", "--release", "--native-proofs"],
-    ));
-    let cert = pkg.join(OFUDA);
-    let ofuda = read_json(&cert);
+    released.select(pkg);
+    let ofuda = released.release(pkg, OFUDA);
     assert_eq!(ofuda["toolchain"]["saniwa_profile"], PROFILE);
     assert_eq!(ofuda["toolchain"]["kernel"]["name"], "makoto-linear");
     assert_eq!(ofuda["toolchain"]["kernel"]["version"], "3");
@@ -376,7 +458,9 @@ fn assert_evidence_refused(changed: &Run, expected: &str) {
     );
 }
 
-fn verify_reproducible_release(example: &str, module: &str, count: usize) {
+/// The example proves all `count` of its goals as it ships, on every host, and its
+/// `modules` release as a library that a verifier accepts and a locked build reproduces.
+fn proves_and_releases_its_library(example: &str, modules: &'static [&'static str], count: usize) {
     let fixture = common::repo().join("examples").join(example);
     let dir = Dir::new(&format!("native-release-{example}"));
     let pkg = dir.path();
@@ -388,17 +472,26 @@ fn verify_reproducible_release(example: &str, module: &str, count: usize) {
     assert!(coverage["definition_admission_error"].is_null());
     success(without_lean(pkg, &["check"]));
 
-    use_library_on_other_hosts(pkg, module);
-    success(without_lean(
-        pkg,
-        &["build", "--release", "--native-proofs"],
-    ));
+    releases_and_rebuilds(pkg, example, Artifact::Library(modules));
+}
+
+/// The qualification beside `proves_and_releases_its_library`: the example as it ships
+/// releases its executable, a verifier rebuilds and accepts it, and a locked build
+/// reproduces it.
+fn releases_its_executable(example: &str) {
+    let fixture = common::repo().join("examples").join(example);
+    let dir = Dir::new(&format!("native-release-{example}-executable"));
+    let pkg = dir.path();
+    copy_package(&fixture, pkg);
+    releases_and_rebuilds(pkg, example, Artifact::Executable);
+}
+
+fn releases_and_rebuilds(pkg: &Path, example: &str, released: Artifact) {
+    released.select(pkg);
     let cert = format!("target/release/{example}.ofuda");
     let artifact = format!("target/release/{example}");
-    assert_eq!(
-        read_json(&pkg.join(&cert))["toolchain"]["saniwa_profile"],
-        PROFILE
-    );
+    let ofuda = released.release(pkg, &cert);
+    assert_eq!(ofuda["toolchain"]["saniwa_profile"], PROFILE);
     let accepted = success(without_lean(pkg, &["verify", &cert, &artifact]));
     assert_eq!(accepted.record("verify").unwrap()["outcome"], "accepted");
 
@@ -417,11 +510,12 @@ fn assert_locked_rebuild(pkg: &Path, cert: &str, artifact: &str) {
     );
 }
 
+// A release with an open goal is refused before any artifact is built, so the mutations
+// below use each example as it ships and need no native tool.
 fn rejects_mutation(example: &str, module: &str, from: &str, to: &str, expected_open: &[&str]) {
     let mutant = Dir::new(&format!("native-{example}-mutation"));
     let pkg = mutant.path();
     copy_package(&common::repo().join("examples").join(example), pkg);
-    use_library_on_other_hosts(pkg, module);
     edit(&pkg.join(format!("src/{module}.mkt")), from, to);
     compiler_refuses(without_lean(pkg, &["check"]), expected_open[0]);
 
@@ -445,8 +539,8 @@ fn rejects_mutation(example: &str, module: &str, from: &str, to: &str, expected_
 }
 
 #[test]
-fn search_releases_rebuilds_and_rejects_a_stalled_loop_without_lean() {
-    verify_reproducible_release("search", "search", 53);
+fn search_library_releases_rebuilds_and_rejects_a_stalled_loop_without_lean() {
+    proves_and_releases_its_library("search", &["search"], 53);
     rejects_mutation(
         "search",
         "search",
@@ -457,8 +551,15 @@ fn search_releases_rebuilds_and_rejects_a_stalled_loop_without_lean() {
 }
 
 #[test]
-fn divrem_releases_rebuilds_and_rejects_an_unguarded_quotient_without_lean() {
-    verify_reproducible_release("divrem", "divrem", 42);
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn search_executable_releases_and_rebuilds_without_lean() {
+    common::require_native_tools();
+    releases_its_executable("search");
+}
+
+#[test]
+fn divrem_library_releases_rebuilds_and_rejects_an_unguarded_quotient_without_lean() {
+    proves_and_releases_its_library("divrem", &["divrem"], 42);
     rejects_mutation(
         "divrem",
         "divrem",
@@ -469,13 +570,19 @@ fn divrem_releases_rebuilds_and_rejects_an_unguarded_quotient_without_lean() {
 }
 
 #[test]
-fn mask_releases_rebuilds_and_rejects_the_or_mutation_without_lean() {
-    verify_reproducible_release("mask", "mask", 11);
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn divrem_executable_releases_and_rebuilds_without_lean() {
+    common::require_native_tools();
+    releases_its_executable("divrem");
+}
+
+#[test]
+fn mask_library_releases_rebuilds_and_rejects_the_or_mutation_without_lean() {
+    proves_and_releases_its_library("mask", &["mask"], 11);
     let fixture = common::repo().join("examples/mask");
     let mutant = Dir::new("native-mask-or");
     let pkg = mutant.path();
     copy_package(&fixture, pkg);
-    use_library_on_other_hosts(pkg, "mask");
     edit(&pkg.join("src/mask.mkt"), "x ^ m", "x | m");
     compiler_refuses(without_lean(pkg, &["check"]), "mask::toggle");
     let original = fs::read(pkg.join("Kamotsu.lock")).unwrap();
@@ -494,12 +601,20 @@ fn mask_releases_rebuilds_and_rejects_the_or_mutation_without_lean() {
 }
 
 #[test]
-fn codec_releases_rebuilds_and_rejects_swapped_bytes_without_lean() {
-    verify_reproducible_release("codec", "codec", 52);
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn mask_executable_releases_and_rebuilds_without_lean() {
+    common::require_native_tools();
+    releases_its_executable("mask");
+}
+
+#[test]
+fn codec_library_releases_rebuilds_and_rejects_swapped_bytes_without_lean() {
+    // `wire` is the second module of this example: a library that left it out would be
+    // refused for the undeclared `src/wire.mkt` (K0003).
+    proves_and_releases_its_library("codec", &["codec", "wire"], 52);
     let mutant = Dir::new("native-codec-byte-order");
     let pkg = mutant.path();
     copy_package(&common::repo().join("examples/codec"), pkg);
-    use_library_on_other_hosts(pkg, "codec");
     edit(
         &pkg.join("src/codec.mkt"),
         "(b[0] as u16) | ((b[1] as u16) << 8)",
@@ -523,12 +638,18 @@ fn codec_releases_rebuilds_and_rejects_swapped_bytes_without_lean() {
 }
 
 #[test]
-fn fill_releases_rebuilds_and_rejects_one_extra_write_without_lean() {
-    verify_reproducible_release("fill", "buffer", 54);
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn codec_executable_releases_and_rebuilds_without_lean() {
+    common::require_native_tools();
+    releases_its_executable("codec");
+}
+
+#[test]
+fn fill_library_releases_rebuilds_and_rejects_one_extra_write_without_lean() {
+    proves_and_releases_its_library("fill", &["buffer"], 54);
     let mutant = Dir::new("native-fill-one-more");
     let pkg = mutant.path();
     copy_package(&common::repo().join("examples/fill"), pkg);
-    use_library_on_other_hosts(pkg, "buffer");
     edit(
         &pkg.join("src/buffer.mkt"),
         "while i < hi\n",
@@ -548,6 +669,13 @@ fn fill_releases_rebuilds_and_rejects_one_extra_write_without_lean() {
     );
     assert_eq!(fs::read(pkg.join("Kamotsu.lock")).unwrap(), original);
     assert!(!pkg.join("target/release").exists());
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn fill_executable_releases_and_rebuilds_without_lean() {
+    common::require_native_tools();
+    releases_its_executable("fill");
 }
 
 #[test]
@@ -615,8 +743,8 @@ fn fully_covered_goals_cannot_admit_an_unsupported_recursive_measure() {
 }
 
 #[test]
-fn ledger_releases_rebuilds_and_rejects_extra_credit_without_lean() {
-    verify_reproducible_release("ledger", "ledger", 77);
+fn ledger_library_releases_rebuilds_and_rejects_extra_credit_without_lean() {
+    proves_and_releases_its_library("ledger", &["ledger"], 77);
     rejects_mutation(
         "ledger",
         "ledger",
@@ -629,6 +757,13 @@ fn ledger_releases_rebuilds_and_rejects_extra_credit_without_lean() {
             "ledger::transfer#s24.postcondition.6",
         ],
     );
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn ledger_executable_releases_and_rebuilds_without_lean() {
+    common::require_native_tools();
+    releases_its_executable("ledger");
 }
 
 /// This gate uses archived historical sources from three independent local Git repositories.

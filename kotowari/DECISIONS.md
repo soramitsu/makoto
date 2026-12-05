@@ -468,10 +468,14 @@ project owner.
   the same way. The Xcode tools count as present when recipe `cc-macos-arm64/1` resolves,
   which is what a build asks, and a refusal is reported with the recipe's reason: a host
   can hold Xcode's clang and still be refused. A test that had a portable part and a
-  tool-dependent part is two tests, so the portable assertions run on every host. One
-  substitution remains and is not a skip: `tests/native_proofs.rs` releases a library in
-  place of the executable on a host without the Xcode tools and reports that under the
-  same test name.
+  tool-dependent part is two tests, so the portable assertions run on every host. No
+  substitution remains: `tests/native_proofs.rs` released a library in place of the
+  executable on a host without the Xcode tools and reported it under the same test name,
+  and each of its eight release tests is now a library release that runs on every host
+  beside an executable release that is a qualification, both named for their artifact and
+  both checking in the Ofuda which one was released; one test that printed its artifact
+  was rejected, because a pass under one name would still mean either artifact, and the
+  library release, which no host with Xcode ran, was refused for the codec example.
 
 ## Open questions for the project owner
 
