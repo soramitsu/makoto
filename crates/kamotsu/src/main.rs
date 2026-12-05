@@ -50,13 +50,16 @@ commands:
   build                              prove and build with runtime safety checks retained
   proof-coverage [--report <file>]   measure native proof replay without updating the lock
   build --release [--locked] [--native-proofs|--lean-proofs]
-                                     publish the immutable generation and show its path and target/release
+                                     publish the immutable generation and show its path and target/release.
+                                     The source lock selects the Ofuda version: a pinned root ships
+                                     <name>.sources (2); an editable root binds its format 3 lock (3)
   run                                prove and execute in the reference interpreter
   test [--native]                    prove, then run #[test]s and examples (also natively with --native)
   fmt [--check]                      format the sources (Misogi)
   lint                               Harae lints
   verify <ofuda> <artifact> [--policy <file>] [--expect-source-lock <digest>]
-                                     independent re-verification of a release
+                                     independent re-verification of a release. Run version 3 in the
+                                     root whose Kamotsu.sources.lock it binds; other locks are refused
   explain <obligation-id>            an obligation in source terms and in the logic
   audit                              capability use and the assumption ledger (Komainu)
   audit --index <file> [--expect-index <digest>]

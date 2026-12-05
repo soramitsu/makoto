@@ -521,6 +521,30 @@ project owner.
   sidecar must describe a fully pinned root. A format 3 lock can name a valid
   directory outside a bundle, so the verifier rejects it before following paths.
 
+- **D-96. The format version is the source mode, held as a value.** The certificate
+  model records its mode (an editable tree, a pinned root, or an editable root with
+  a registry selection) together with the lock digest that versions 2 and 3 bind,
+  and writes the mode as `ofuda`. Only the loaded source lock decides it. Comparison
+  reports `ofuda` among the source fields. A version 2 and a version 3 certificate
+  with the same lock digest are verified from different places, so they must never
+  be equal; a mode derived from the digest or from the files beside the certificate
+  would let one stand for the other.
+
+- **D-97. Check the selection before compiling, in every direction.** `verify`
+  decides from the certificate's version alone where the sources come from, and at
+  step 2 refuses a selection the certificate does not bind before the front end
+  runs: a version 1 certificate in a directory with any source lock, including one
+  that does not parse; a version 2 certificate beside another lock; a version 3
+  certificate without a format 3 lock of the bound digest. The lock is parsed
+  without the directory layout check, so a pinned lock beside a manifest is reported
+  as the wrong format rather than as an ambiguous directory. A lock replaced between
+  the check and the load is still refused at step 4, because the regenerated
+  certificate takes its mode and digest from the lock the compiler loaded.
+
+- **D-98. Name the bound lock in every release that has one.** The human output
+  and the `release` record give the source lock digest for versions 2 and 3. The
+  version 1 record omits the field rather than writing `null`, so its bytes do not
+  change.
 - **D-99. A declaration forces only the pin it excludes.** A starting pin is
   released without being named when one registry request of an editable package,
   naming the lock's registry, does not admit its held version. Every such request

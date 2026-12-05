@@ -97,6 +97,14 @@ directory, then release again. A successful switch of `target/release` retains i
 immediate predecessor and removes older generations. Republishing the current
 generation preserves both. The success report includes both paths.
 
+The source lock the release loaded decides the Ofuda version: none gives version 1,
+a fully pinned lock version 2 with the `<name>.sources/` sidecar, and the format 3
+lock of an editable root version 3 without a sidecar (`certify::source_ofuda`). In
+the model the version is `ofuda::ofuda::SourceMode`, which carries the bound lock
+digest. `verify` checks a version 3 certificate in the root's directory: before
+compiling, it requires a format 3 `Kamotsu.sources.lock` with the bound digest
+(`verify::select_sources`).
+
 Registry resolution requires a reviewed binding for each path dependency. The
 root's own manifest may declare a registry range, the root itself has its version
 request, a held lock entry can replay even after a yank, and a repeatable
@@ -144,7 +152,7 @@ diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard 
 | `strict-dependencies` | closes `check --strict-dependencies`: `packages_enumerated`, `packages_measured`, `packages_blocked` (`package`, `reason`), `findings` (count per rule), `unexamined_proof_scripts` (per package, stored scripts under `proofs/` that were not examined) |
 | `obligation` | `id`, `class`, `span`, `status`, `reason`, `proof` (prove; makotoc: `number`, `goal`, `claim`, `depends_on`) |
 | `test`, `example` | `name`, `mode` (`interpreter`/`native`), `passed`; `native` records also `skipped` |
-| `release` | `package`, `ofuda`, `artifact`, `obligations`, `dir`, immutable `generation` path and public `link` |
+| `release` | `package`, `ofuda`, `artifact`, `obligations`, `dir`, immutable `generation` path and public `link`. A version 2 or 3 certificate also gives the bound `source_lock` digest; a version 1 record has no such field. |
 | `release-divergent` | `package`, `ofuda`, `generation` and first differing relative `path`. A non-UTF-8 path also carries its raw bytes in `path_hex`. |
 | `registry-diff` | `registry`, old and new snapshot digests, `extends`, record `changes` |
 | `registry-coverage` | `locked_records` counts the checked pins. `full_history` records whether the check included unselected history. Indexed fetch and update over a lock also include this object as `registry_coverage`; the update digest binds that scope. |

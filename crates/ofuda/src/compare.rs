@@ -9,7 +9,7 @@
 //!
 //! | [`Part`] | Step | Fields |
 //! | --- | --- | --- |
-//! | `Source` | 4 | `edition`, `stage`, `package`, `entry_points`, `toolchain`, `sources`, `interfaces`, `core`, `definitions`, `base`, `capabilities`, the goal list (`obligations[]` ids and order, `class`, `span`, `goal`), `assumptions`, `examples`, `environment`, `codegen.evidence_kind`, `codegen.target` |
+//! | `Source` | 4 | `ofuda` (the format version, which is the source mode), `edition`, `stage`, `package`, `entry_points`, `toolchain`, `sources`, `interfaces`, `core`, `definitions`, `base`, `capabilities`, the goal list (`obligations[]` ids and order, `class`, `span`, `goal`), `assumptions`, `examples`, `environment`, `codegen.evidence_kind`, `codegen.target` |
 //! | `Replay` | 5 | `obligations[].status`, `.axioms`, `.depends_on`, `summary` |
 //! | `Native` | 7 | `codegen.generated_c`, `codegen.recipe`, `codegen.tools`, `codegen.reproducible`, `artifact` |
 //! | `Policy` | 6 | `package_policy` (the recomputed package policy's digest and verdict) |
@@ -88,7 +88,7 @@ pub fn compare_parts(regenerated: &Ofuda, presented: &Ofuda, parts: &[Part]) -> 
         let mut cx = Cx { part: *part, out: &mut out };
         match part {
             Part::Source => {
-                for key in ["edition", "stage", "package", "entry_points", "toolchain"] {
+                for key in ["ofuda", "edition", "stage", "package", "entry_points", "toolchain"] {
                     cx.diff(key, &r[key], &p[key]);
                 }
                 cx.diff("sources.tree", &r["sources"]["tree"], &p["sources"]["tree"]);
@@ -245,6 +245,18 @@ mod tests {
     fn identical_certificates_have_no_mismatch() {
         let o = sample_ofuda();
         assert!(compare(&o, &o.clone()).is_empty());
+    }
+
+    #[test]
+    fn the_source_mode_is_a_source_field() {
+        let o = sample_ofuda();
+        let mut p = o.clone();
+        p.sources.mode = crate::ofuda::SourceMode::EditableRegistry(d(241));
+        let m = compare(&o, &p);
+        assert_eq!(fields(&m), vec![(codes::FIELD_DIFFERS, "ofuda".into()), (codes::FIELD_DIFFERS, "sources.lock".into())]);
+        assert!(m.iter().all(|m| m.part == Part::Source));
+        assert_eq!((m[0].regenerated.as_deref(), m[0].presented.as_deref()), (Some("1"), Some("3")));
+        assert_eq!((m[1].regenerated.as_deref(), m[1].presented.as_deref()), (Some("null"), Some(format!("\"{}\"", d(241)).as_str())));
     }
 
     #[test]

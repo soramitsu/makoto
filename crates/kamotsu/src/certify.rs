@@ -78,15 +78,14 @@ pub fn source_ofuda(pkg: &Package, g: &Generated, toolchain: &Toolchain, base: D
         environment.insert(EnvAssumption::Workspace);
     }
     let core = p.digest().map_err(|e| crate::prove::one(crate::codes::INTERNAL_MISMATCH, format!("Core is not canonical JSON: {e}")))?;
-    let source_lock = pkg.source_lock.as_ref().map(|lock| lock.digest()).transpose()
-        .map_err(|e| crate::prove::one(crate::codes::SOURCE, e))?;
+    let mode = source_mode(pkg).map_err(|e| crate::prove::one(crate::codes::SOURCE, e))?;
     Ok(Ofuda {
         edition: ofuda::EDITION.to_string(),
         stage: ofuda::TOOLCHAIN_STAGE,
         package: PackageInfo { name: pkg.manifest.name.clone(), version: pkg.manifest.version.clone(), kind: if library { PackageKind::Lib } else { PackageKind::Bin } },
         entry_points: p.entry.filter(|_| !library).map(|e| vec![p.func(e).name.to_string()]).unwrap_or_default(),
         toolchain: toolchain.clone(),
-        sources: Sources { lock: source_lock, tree: pkg.inventory.tree, files: pkg.inventory.files.clone() },
+        sources: Sources { mode, tree: pkg.inventory.tree, files: pkg.inventory.files.clone() },
         interfaces: pkg.interfaces.clone(),
         core,
         definitions: g.bundle.definitions_digest,
@@ -113,6 +112,15 @@ pub fn source_ofuda(pkg: &Package, g: &Generated, toolchain: &Toolchain, base: D
         artifact: ArtifactRecord { name: pkg.manifest.name.clone(), size: 0, digest: UNSET },
         package_policy: PolicyRecord { digest: pkg.policy().digest(), verdict: PolicyOutcome::Fail },
     })
+}
+
+/// The source mode of a certificate for `pkg` (ch. 05 §6.2), decided by the source lock the
+/// package was loaded from: none is version 1, a fully pinned lock version 2, and a format 3
+/// lock of an editable root version 3. Each bound lock is named by its canonical digest.
+fn source_mode(pkg: &Package) -> Result<SourceMode, String> {
+    let Some(lock) = &pkg.source_lock else { return Ok(SourceMode::Editable) };
+    let digest = lock.digest()?;
+    Ok(if lock.is_editable() { SourceMode::EditableRegistry(digest) } else { SourceMode::Pinned(digest) })
 }
 
 /// The example records (ch. 02 §10.2): one per public, non-test executable function of the

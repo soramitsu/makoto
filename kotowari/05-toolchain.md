@@ -126,7 +126,8 @@ public link remain available for inspection. Remove the named directory and rele
 again to publish the reproduced bytes.
 
 Kamotsu publishes the generation by renaming a fresh symbolic link over `target/release`.
-The success report gives both this link and the immutable generation path. A switch
+The success report gives both this link and the immutable generation path, and the
+digest of the source lock that a version 2 or 3 certificate binds (§6.2). A switch
 keeps the generation previously named by the link and removes older generations.
 Republishing the current generation leaves its predecessor in place. A reader that
 needs the bytes beyond the next switch can copy the generation.
@@ -662,8 +663,8 @@ An editable root can fetch before its generator has created the declared
 outputs. Those outputs reserve their module names during selection. Run
 `generate` to create them before checking or building. The root can also
 refresh its own proof-script headers with `prove`.
-Portable bundles and release certificates require fully pinned roots. Release
-certificates for format 3 are reserved for the next pass.
+Portable bundles require fully pinned roots. A release of an editable root is a
+version 3 Ofuda, verified in place in the root's directory (§6.2, §6.3).
 
 ### 3.2 Declared references and edge visibility
 
@@ -932,9 +933,29 @@ The structured preimages, each as canonical JSON:
 
 ### 6.2 Contents
 
-The example shows a version 1 certificate for an editable package. A pinned
-release sets `ofuda` to `2` and adds the required digest `sources.lock`.
-Both versions use the same linked inventory, proof records and artifact fields.
+The example shows a version 1 certificate. The format version `ofuda` is the
+certificate's source mode: it says where a verifier takes the linked sources from.
+
+| `ofuda` | Released from | `sources.lock` | Verified from |
+| --- | --- | --- | --- |
+| `1` | an editable tree without a source lock | absent | the package directory |
+| `2` | a pinned root (source lock format 1 or 2) | required | the portable `<name>.sources/` sidecar |
+| `3` | an editable root with a locked registry selection (source lock format 3) | required | the root's directory, in place |
+
+The source lock the build loaded decides the version; no option chooses it.
+`sources.lock` is the digest of that lock's canonical bytes. All three versions use
+the same linked inventory, proof records and artifact fields. A version 2 and a
+version 3 certificate with the same lock digest are different certificates, because
+they are verified from different places.
+
+A version 3 certificate binds the bytes of every linked source file: the root's, its
+path dependencies' and its registry packages'. Through the lock digest it also binds,
+for the registry packages, the registry, the index snapshot, the versions, the Git
+origins, the commits and the tracked-tree digests. It does not bind where the root
+and its path dependencies came from: they are verified as the bytes present in the
+checkout. It is not portable: a verifier needs the checkout, its source lock and its
+objects. Publishing a package freezes its root as an exact source object; that is a
+later milestone.
 
 ```jsonc
 {
@@ -1027,10 +1048,25 @@ is rejected. The evidence bundle, by contrast, admits nothing but its evidence f
 
 ### 6.3 Independent verification
 
-`kamotsu verify <ofuda> <artifact> [--policy P]` checks one immutable source snapshot.
-Version 1 reads the local package. Version 2 reads the accompanying source bundle,
-checks its lock against the certificate and any supplied `--expect-source-lock`,
-and rehashes the objects before compilation. The following steps apply to both formats.
+`kamotsu verify <ofuda> <artifact> [--policy P] [--expect-source-lock DIGEST]` checks
+one immutable source snapshot. Step 2 takes the sources from where the certificate's
+version says they are. Before anything is compiled, it refuses a source selection the
+certificate does not bind:
+
+- Version 1 reads the package in the invocation directory. A directory with a source
+  lock is refused, because that lock selects sources the certificate does not bind.
+- Version 2 reads the accompanying `<name>.sources/` bundle, checks its lock against the
+  certificate and rehashes its objects. A source lock in the invocation directory must
+  be the bound one, so the certificate is refused in an editable root.
+- Version 3 reads the editable root in the invocation directory. The directory must
+  have a `Kamotsu.sources.lock`, that lock must be format 3, and its digest must be the
+  certificate's. Kamotsu then loads the root as every command does: editable files in
+  place, every object rehashed against its pin. It never reads a sidecar and never
+  uses the network.
+
+`--expect-source-lock` must name the lock the certificate binds; a version 1
+certificate binds none. Each refusal names the condition that failed, with both
+digests where there are two. The following steps apply to every version.
 
 1. **Decode** the Ofuda strictly.
 2. **Inventory the sources by its own rules**, never from the Ofuda's file list: the

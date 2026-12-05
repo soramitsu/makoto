@@ -811,7 +811,7 @@ fn editable_roots_and_portable_bundles_have_distinct_boundaries() {
     common::copy_dir(&f.root, &bundle);
     succeeds(run(&bundle, &["check"]));
     refused(run(&f.root, &["bundle", "verify", bundle_path]), &["editable"]);
-    refused(run(&f.root, &["build", "--release"]), &["editable", "release"]);
+    succeeds(run(&f.root, &["build", "--release"]));
     refused(
         run(
             &f.root,
