@@ -289,8 +289,24 @@ pub fn parse_policy(text: &str, file: FileId, role: PolicyRole) -> Result<Policy
     if role == PolicyRole::Package {
         p.reviewers = None;
     }
-    cx.check_keys(&root, &["policy", "specification", "capabilities", "reproducibility"], codes::UNKNOWN_TABLE, "Kotowari.toml");
+    cx.check_keys(&root, &["policy", "specification", "capabilities", "reproducibility", "updates"], codes::UNKNOWN_TABLE, "Kotowari.toml");
     for e in &root {
+        // -- `[updates]` (milestone 8, package D) --
+        if e.key == "updates" {
+            // The update policy is read on its own (`parse_update_policy`) and is never part
+            // of `Policy`, so it cannot move a policy digest or reach an Ofuda.
+            if role == PolicyRole::Verifier {
+                cx.key_error(
+                    codes::UPDATES_IN_VERIFIER_POLICY,
+                    e,
+                    "`[updates]` belongs to a consuming root's own Kotowari.toml, where it governs `kamotsu update`; a verifier policy cannot contain it",
+                );
+            } else {
+                read_updates(&mut cx, e);
+            }
+            continue;
+        }
+        // -- end `[updates]` --
         let Some(t) = (match e.key.as_str() {
             "policy" | "specification" | "capabilities" | "reproducibility" => cx.table(e, &e.key),
             _ => None,
@@ -424,6 +440,54 @@ pub fn parse_policy(text: &str, file: FileId, role: PolicyRole) -> Result<Policy
         Err(into_diagnostics(cx.errors))
     }
 }
+
+// -- `[updates]` (milestone 8, package D) --
+
+/// The update policy of a consuming root: the `[updates]` table of its own `Kotowari.toml`
+/// (`kotowari/05-toolchain.md`, "Compatibility labels and update policy").
+///
+/// It decides what `kamotsu update --apply` requires before it installs a proposal, and
+/// nothing else. It is not a field of [`Policy`]: it never enters [`Policy::digest`] or an
+/// Ofuda, it is never composed with the policy of a dependency, and a verifier policy that
+/// contains it is refused (`O0202`). A dependency's own `[updates]` table is checked like
+/// the rest of its file and then has no effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdatePolicy {
+    /// `require_certified`: every package whose pin or version an update changes must be
+    /// labeled `certified_compatible` before the update is applied. Default `false`.
+    pub require_certified: bool,
+}
+
+/// Read `[updates]` from a package's `Kotowari.toml`. The whole file must be a valid package
+/// policy ([`parse_policy`] with [`PolicyRole::Package`]), so this reader accepts exactly the
+/// files the package loader accepts. A file without the table, or a table without the key,
+/// gives the default.
+pub fn parse_update_policy(text: &str, file: FileId) -> Result<UpdatePolicy, Diagnostics> {
+    parse_policy(text, file, PolicyRole::Package)?;
+    let root = toml_doc::parse(text, file, "Kotowari.toml").map_err(|d| into_diagnostics(vec![d]))?;
+    let mut cx = Cx::new(file);
+    let updates = find(&root, "updates").map(|e| read_updates(&mut cx, e)).unwrap_or_default();
+    if cx.errors.is_empty() {
+        Ok(updates)
+    } else {
+        Err(into_diagnostics(cx.errors))
+    }
+}
+
+/// The `[updates]` table: `require_certified`, a Boolean, and no other key.
+fn read_updates(cx: &mut Cx, e: &toml_doc::Entry) -> UpdatePolicy {
+    let mut updates = UpdatePolicy::default();
+    if let Some(t) = cx.table(e, "updates") {
+        cx.check_keys(t, &["require_certified"], codes::UNKNOWN_KEY, "[updates]");
+        if let Some(k) = find(t, "require_certified") {
+            if let Some(b) = cx.boolean(k, "updates.require_certified") {
+                updates.require_certified = b;
+            }
+        }
+    }
+    updates
+}
+// -- end `[updates]` --
 
 /// Facts a policy is evaluated over that an Ofuda does not carry: regenerated from the
 /// sources, or established by the rebuild.
@@ -1137,4 +1201,69 @@ rebuild = true
         assert!(makoto_base::from_canonical(&text).is_ok());
         assert!(text.contains("\"minimum_stage\":\"S0\""));
     }
+
+    // -- `[updates]` (milestone 8, package D) --
+
+    /// `[updates]` is read only by [`parse_update_policy`]. In a package's file it is checked
+    /// and leaves the package policy, its canonical record and its digest exactly as they are.
+    #[test]
+    fn the_updates_table_is_not_package_policy() {
+        let m = parse_manifest(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.1.0\"\n",
+            FileId(0),
+        )
+        .unwrap();
+        let base = "[specification]\npositive_examples = 2\n";
+        let without = Policy::package(&m, Some(&parse(base, PolicyRole::Package).unwrap()));
+        // The digest of a package policy whose file has no `[updates]` table. Adding the
+        // table changed neither `Policy` nor its canonical encoding, so this is the digest
+        // the same file had before the table existed.
+        assert_eq!(
+            without.digest().to_string(),
+            "sha256:982b52e7dc0b377bf8f8d81aa329eefe3cd2cccea16769751ca83c36f2d851fc"
+        );
+        for updates in ["[updates]\nrequire_certified = true\n", "[updates]\nrequire_certified = false\n", "[updates]\n"] {
+            let text = format!("{base}{updates}");
+            let with = Policy::package(&m, Some(&parse(&text, PolicyRole::Package).unwrap()));
+            assert_eq!(with, without);
+            assert_eq!(with.to_canonical_json(), without.to_canonical_json());
+            assert!(!with.to_canonical_json().contains("updates"));
+            assert_eq!(with.digest(), without.digest());
+        }
+        let updates = |text: &str| parse_update_policy(text, FileId(0)).map_err(|d| d.iter().map(|d| d.code.clone()).collect::<Vec<_>>());
+        assert_eq!(updates(""), Ok(UpdatePolicy { require_certified: false }));
+        assert_eq!(updates(base), Ok(UpdatePolicy::default()));
+        assert_eq!(updates("[updates]\n"), Ok(UpdatePolicy::default()));
+        assert_eq!(updates("[updates]\nrequire_certified = true\n"), Ok(UpdatePolicy { require_certified: true }));
+        assert_eq!(updates("[updates]\nrequire_certified = false\n"), Ok(UpdatePolicy { require_certified: false }));
+        // The table is checked strictly wherever the file is read.
+        for (text, code) in [
+            ("[updates]\nrequire_certified = \"yes\"\n", codes::WRONG_TYPE),
+            ("[updates]\nrequire = true\n", codes::UNKNOWN_KEY),
+            ("updates = true\n", codes::WRONG_TYPE),
+        ] {
+            assert_eq!(parse(text, PolicyRole::Package).unwrap_err(), vec![code], "{text}");
+            assert_eq!(updates(text).unwrap_err(), vec![code], "{text}");
+        }
+        // The update policy accepts only files that are valid package policies.
+        assert_eq!(
+            updates("[updates]\nrequire_certified = true\n[specification]\nreviewers = []\n").unwrap_err(),
+            vec![codes::REVIEWERS_IN_PACKAGE_POLICY]
+        );
+    }
+
+    /// A verifier policy cannot require certified updates: the table is refused there, with
+    /// either value.
+    #[test]
+    fn a_verifier_policy_with_updates_is_refused() {
+        for text in ["[updates]\nrequire_certified = true\n", "[updates]\nrequire_certified = false\n", "[updates]\n"] {
+            assert_eq!(parse(text, PolicyRole::Verifier).unwrap_err(), vec![codes::UPDATES_IN_VERIFIER_POLICY], "{text}");
+        }
+        assert_eq!(
+            parse(&format!("{STRICT_TEXT}[updates]\nrequire_certified = true\n"), PolicyRole::Verifier).unwrap_err(),
+            vec![codes::UPDATES_IN_VERIFIER_POLICY]
+        );
+        assert_eq!(parse(STRICT_TEXT, PolicyRole::Verifier).unwrap(), Policy::strict());
+    }
+    // -- end `[updates]` --
 }

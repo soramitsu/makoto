@@ -515,7 +515,7 @@ fn a_new_snapshot_alone_is_a_change_and_a_v1_digest_no_longer_applies() {
             let canonical = makoto_base::to_canonical(&json!([schema, record])).unwrap();
             makoto_base::digest(makoto_base::DigestKind::Source, canonical.as_bytes()).to_string()
         };
-        assert_eq!(proposal, digest_of("makoto.source-update.v2"));
+        assert_eq!(proposal, digest_of("makoto.source-update.v3"));
         let v1 = digest_of("makoto.source-update.v1");
         let run = update(&control, &index, &["leaf"], &["--apply", &v1]);
         assert_eq!(run.code, 1, "{}", run.summary());

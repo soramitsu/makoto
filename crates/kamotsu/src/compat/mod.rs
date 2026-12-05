@@ -22,6 +22,10 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 
+/// Where `kamotsu compat` publishes certificates and an update preview looks for them when
+/// no `--cert-dir` is given, relative to the control directory.
+pub(crate) const DEFAULT_DIR: &str = "target/kamotsu/compat/v1";
+
 /// What the replayed certificates establish for one changed package of an update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code, reason = "the certified labels come from replayed certificates")]
@@ -217,7 +221,7 @@ pub fn run(ctx: &Ctx, from: &Path, to: &Path, subject: Option<&str>, cert_dir: O
                 };
                 return report(ctx, &old, &new, Some(&pair), None, &open, false);
             }
-            let default = ctx.root.join("target/kamotsu/compat/v1");
+            let default = ctx.root.join(DEFAULT_DIR);
             if let Err(e) = cert.publish(cert_dir.unwrap_or(&default), old.id, new.id) {
                 ctx.reporter.diagnostic(&Diagnostic::error(codes::PUBLISH, Span::DUMMY,
                     format!("cannot publish compatibility certificate: {e}")), &empty);

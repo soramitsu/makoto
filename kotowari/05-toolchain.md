@@ -68,6 +68,7 @@ and produces an Ofuda.
 | `kamotsu fetch --index FILE [--root NAME] [--version RANGE] [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... [--online]` | select registry versions for the editable package in the directory, or use `--root` in a separate pinned control directory. A first selection requires `--expect-index`. Replay preserves the lock | yes |
 | `kamotsu update NAME... --index FILE [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... (--preview \| --apply DIGEST) [--online]` | review or apply a registry update of the named packages, holding every other pin | yes |
 | `kamotsu update [NAME...] --index FILE [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... (--preview \| --apply DIGEST) [--online]` | in an editable root: reconcile the lock with changed manifest requests and move the named packages, holding every other pin that the requests still admit | yes |
+| `kamotsu update … (--preview \| --apply DIGEST) --cert-dir DIR` | label each changed package from the compatibility certificates under `DIR` instead of the control directory's `target/kamotsu/compat/v1` (§3.1, "Compatibility labels and update policy") | yes |
 | `kamotsu bundle export DIR` | export the full pinned source graph to a new directory | yes |
 | `kamotsu bundle verify DIR [--expect-source-lock DIGEST]` | rehash a portable bundle, check manifest edges and report the linked source tree and Core digest | yes |
 | `kamotsu plan\|build --workspace [--member <path>]...` | plan or build the selected workspace members with their individual package settings | yes |
@@ -825,9 +826,10 @@ bypassed is itself bypassed, and its reason names them; a range or a held releas
 its branch makes it excluded. Kamotsu says that nothing would change only when the
 proposed lock has the same bytes as the starting lock. A newer snapshot with every
 version unchanged is a change, and the preview shows both index digests. Proposals
-use the record `makoto.source-update.v2`, which sorts the names so that their order
-on the command line has no effect. A digest reviewed under `makoto.source-update.v1`
-no longer applies; preview again.
+use the record `makoto.source-update.v3`, which sorts the names so that their order
+on the command line has no effect and binds the compatibility labels and the update
+policy ("Compatibility labels and update policy" below). A digest reviewed under
+`makoto.source-update.v1` or `v2` no longer applies; preview again.
 
 `audit --index FILE` checks each locked pin in the supplied snapshot before auditing
 capabilities and the assumption ledger. A yanked, advised or unknown release produces
@@ -928,6 +930,99 @@ outputs. Those outputs reserve their module names during selection. Run
 refresh its own proof-script headers with `prove`.
 Portable bundles require fully pinned roots. A release of an editable root is a
 version 3 Ofuda, verified in place in the root's directory (§6.2, §6.3).
+
+<!-- milestone 8, package D: compatibility labels and update policy -->
+### Compatibility labels and update policy
+
+Every update preview, of a pinned or an editable root, labels each package whose pin or
+version the proposal changes. A row is made for every name that both the starting and the
+proposed selection hold, pinned or editable, whose Git pin or selected version differs:
+named and forced moves, downgrades, and a move to another commit of the same version alike.
+A move between a registry pin and an editable directory, either way, also has a row. A
+name in only one selection is an introduction or a removal; it keeps its existing record
+and has no row. A package that is editable on both sides has no pin and no row.
+
+Each side of a row is the frozen closure of the package in that side's actual selection
+(§2.4): the subgraph of the lock reachable from the package, rooted at it, with the exact
+pins and versions, each object rehashed from `objects/`. The starting side needs only the
+lock and its authenticated objects, so it works after an editable directory has moved or
+been deleted. A package that becomes editable takes its proposed side from the buffers the
+update captured: the package and everything it reaches in the proposed graph, never a
+second reading of the directory. A package that was editable has no starting side, because
+the lock records no snapshot of editable sources. A side that cannot be frozen is null, and
+its row is `unchecked` with the reason.
+
+The label comes from the certificates that `kamotsu compat` issued for exactly that
+oriented pair. They are looked up under `DIR/<old>/<new>/`, where `<old>` and `<new>` are
+the hexadecimal closure identities and `DIR` is `--cert-dir DIR` (relative to the
+invocation directory) or, by default, `target/kamotsu/compat/v1` under the control
+directory. Every certificate there is replayed, at most 16, in digest order.
+
+| Label | Human text | Meaning |
+| --- | --- | --- |
+| `certified_compatible` | certified compatible | a valid certificate says `compatible` |
+| `certified_incompatible` | certified incompatible | a valid certificate says `incompatible` |
+| `unchecked` | unchecked | no valid certificate for this pair (none, none valid, or more than 16), or a side without a closure; `reason` says which |
+
+All valid certificates must agree. The one with the smallest digest decides and is named
+in `certificate`. Two valid certificates with different verdicts stop the preview with
+`K0211` (`conflicting valid verdicts`). A certificate for the same two releases over
+another transitive selection names other closures and does not label the pair, even when
+it is copied into the pair's directory. An `unchecked` row still carries both closure
+identities, so that the operator can see which pair to certify: `kamotsu compat --from OLD
+--to NEW --subject NAME`, with OLD and NEW pinned control directories of the two
+selections.
+
+A label speaks only about the package's own public commitments. `compatible` allows added
+modules, and a certified label with added modules does not promise that the root still
+resolves: a new module can collide with one that the root or another dependency owns. The
+root's own `check` after the update stays the gate.
+
+The `update` record adds three fields:
+
+- `compatibility`: the rows sorted by package, each `{package, old_version, new_version,
+  from, to, label, certificate, reason}`. A version is the registry selection's, or the
+  authenticated manifest version for an exact catalog. `from` and `to` are closure
+  identities. An unavailable value is null, and `reason` is null for a certified label.
+- `require_certified`: the update policy below.
+- `apply_allowed`: whether that policy admits the proposal.
+
+The proposal digest is `H("makoto.source-update.v3", review)` over the whole review, these
+fields included, computed before `proposal_digest` and `applied` are added. `proof_impact`
+stays `"pending"`. The human preview prints `Compatibility NAME OLD → NEW  LABEL` with the
+deciding certificate or the reason, then `closures FROM → TO`; `editable` stands for an old
+version that was not recorded and `unavailable` for a missing closure.
+
+**`[updates]`.** A consuming root can require certified compatibility for its updates in
+its own `Kotowari.toml`:
+
+```toml
+[updates]
+require_certified = true   # default false
+```
+
+The table is not package policy. Kamotsu reads it into a separate update policy and only
+from the consuming root: from the root's file as the update captures it for an editable
+root, and from the files of both endpoints when a pinned root itself moves, where either
+requirement applies. It is never composed with a dependency's policy and never enters the
+package policy, its digest or an Ofuda; a dependency's `[updates]` has no effect. A
+verifier policy that contains it is refused with `O0202`. The file is still a
+`Kotowari.toml`, in which an absent key takes the strict value (§5.1): a root that had no
+`Kotowari.toml` and adds one only for `[updates]` also takes on the strict package policy.
+An unknown key in the table and a value that is not a Boolean are errors.
+
+Under `require_certified = true` the preview still succeeds, with exit status 0 and
+`apply_allowed: false` when a row is not `certified_compatible`. `--apply` first recomputes
+the rows, replays the certificates, and recomputes the policy decision and the proposal.
+The digest covers every row's label and deciding certificate, the policy decision and the
+starting lock, so a digest reviewed under v2, a removed or replaced deciding certificate, a
+changed `require_certified` or a changed starting lock gives another digest, and the apply is
+refused. When the digest matches and a row is not `certified_compatible`, the apply is
+refused before anything is installed, with one `K0012` per such row, `update requires
+certified compatibility for NAME: LABEL`, and exit status 1; both locks are unchanged. A
+proposal without rows, for example one that only introduces or removes packages, is
+admitted. `fetch` keeps its own selection rules.
+<!-- end milestone 8, package D -->
 
 ### 3.2 Declared references and edge visibility
 
@@ -1115,6 +1210,12 @@ value shown above. `kernels = []` means exactly the running toolchain's kernel, 
 verification enforces by comparing toolchain identities; a non-empty list additionally
 requires membership, and two lists compose by intersection (disjoint lists accept nothing).
 `reviewers` is meaningful only in a verifier policy and is an error in a package's own file.
+
+<!-- milestone 8, package D: `[updates]` -->
+A package's own file may also hold `[updates] require_certified`. It is the update policy of
+a consuming root, read only by `kamotsu update` and never part of the package policy (§3.1,
+"Compatibility labels and update policy"). A verifier policy that contains it is refused.
+<!-- end milestone 8, package D -->
 
 Ordinary compilation enforces the package and dependency requirements for the assurance
 stage, accepted kernel builds, capability ceilings and public specifications. Each

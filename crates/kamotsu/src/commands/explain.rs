@@ -155,6 +155,21 @@ fn code(id: &str) -> Option<&'static str> {
              for one pair also refuse a certified label.\n",
         ),
         // -- end `compat` --
+        // -- update policy (milestone 8, package D) --
+        codes::UPDATE_NOT_CERTIFIED => Some(
+            "K0012: update requires certified compatibility (`kamotsu update --apply`)\n\
+             The consuming root's Kotowari.toml has `[updates] require_certified = true`, so every\n\
+             package whose pin or version the proposal changes must be labeled certified\n\
+             compatible: a valid compatibility certificate for exactly its old and new closures\n\
+             replays and says `compatible`. This one is unchecked (no valid certificate for that\n\
+             pair, or no earlier closure to compare) or certified incompatible. The preview still\n\
+             shows the proposal, with `apply_allowed: false`. Nothing was installed: both locks\n\
+             and the object store are as they were.\n\
+             Remedy: certify the pair of closure identities the preview names with\n\
+             `kamotsu compat --from OLD --to NEW --subject NAME`, preview again and apply the new\n\
+             digest; or choose another release.\n",
+        ),
+        // -- end update policy --
         _ => None,
     }
 }

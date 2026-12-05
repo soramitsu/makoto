@@ -38,6 +38,12 @@ pub const UNDECLARED_REFERENCE: &str = "K0008";
 /// owned by a package it does not declare with `visibility = "public"`. The message names the
 /// declaration, the item, the route through aliases and own definitions, and the remedy.
 pub const PRIVATE_EXPOSURE: &str = "K0009";
+// -- update policy (milestone 8, package D) --
+/// `update --apply`: the consuming root's `[updates] require_certified = true` admits only a
+/// proposal whose every changed package is labeled `certified_compatible`, and this one has
+/// a package that is not. Refused before anything is installed.
+pub const UPDATE_NOT_CERTIFIED: &str = "K0012";
+// -- end update policy --
 
 // -- `compat` (milestone 8, package C) --
 /// A compatibility input cannot be frozen or independently compiled.
