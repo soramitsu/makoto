@@ -847,7 +847,7 @@ it, the comparison reports that example as invalidated.
   module namespace after updating.
 <!-- end milestone 8, package C -->
 
-<!-- milestone 8, package D: compatibility labels and update policy (D-140 to D-148) -->
+<!-- milestone 8, package D: compatibility labels and update policy (D-140 to D-148, D-154 to D-158) -->
 - **D-140. A row for every changed common pin.** An update preview makes a compatibility
   row for each name that both selections hold whose Git pin or selected version differs,
   whatever the reason: a named or forced move, a downgrade, or another commit of the same
@@ -915,6 +915,46 @@ it, the comparison reports that example as invalidated.
   incompatible and unchecked, with the deciding certificate or the reason, and the two
   closure identities (`unavailable` for a missing side). `K0012` is the code the contract
   allocated for the policy refusal; `O0202` is the next free policy-file code.
+
+- **D-154. A refusal keeps the locks, not the store.** A pinned update acquires the
+  proposed sources into the control's content-addressed store while it resolves, before
+  the digest is compared and the policy decides, as every update has since the store
+  existed. A previewed, stale or refused update therefore leaves both locks byte for byte
+  as they were, and the objects it fetched in the store, where no lock names them, as
+  after a preview (D-126). Rejected: promising an unchanged store, which the resolution
+  order does not keep; staging acquisitions for a refusal, which belongs to no milestone
+  yet.
+
+- **D-155. `help` is a command only in the command position.** The global argument scan
+  takes a bare `help` as the help command only before any other non-option argument; after
+  a command it is an operand, so `--cert-dir help`, `--index help` or a package named `help`
+  mean what `./help` means. `-h` and `--help` work anywhere. Rejected: a special case for
+  `--cert-dir`, which would leave every other operand spelled `help` swallowed.
+
+- **D-156. Introduced and dropped compare complete selections.** `introduced` and
+  `dropped` list the names absent from the other complete selection, pinned and editable
+  names together, in JSON and human output. A package that moves between a pin and an
+  editable directory stays selected: it has its `transitions` entry and its compatibility
+  row and is neither introduced nor dropped. Rejected: comparing the pinned maps only, which
+  reported such a package as dropped beside its transition.
+
+- **D-157. Update diagnostics keep their code and location.** An editable root's loader
+  error, among them an invalid `[updates]` table or a `Kotowari.toml` that is not UTF-8,
+  reaches the operator as the diagnostic `check` reports, with its logical path and span,
+  instead of a `K0003` that folds it into its message. `require_certified` returns its own
+  parse errors the same way, with a note naming the endpoint of a moving pinned root.
+  A pinned release's file is checked earlier by the pinned package loader, whose
+  diagnostics are still folded; carrying them needs a structured error through
+  `SourceLock::resolve`, which fetch and bounds share. Exit status stays 1.
+
+- **D-158. `K0012` points at the deciding declaration.** `UpdatePolicy` records the span of
+  the `require_certified` key. Each refusal is reported at that key in the root's file, by
+  its logical path `Kotowari.toml`. When a pinned root moves, the first endpoint that
+  requires certification decides, the starting one before the proposed one, and a note
+  names it. The location stays out of the `update` record and the digest: the decision is
+  `require_certified`, and whitespace or comments that move the key decide nothing.
+  Rejected: recording it without hashing it, which would put unreviewed content in a
+  reviewed record.
 <!-- end milestone 8, package D -->
 
 - **D-149. Preserve attainable client specification policy.** Apply OLD's attained

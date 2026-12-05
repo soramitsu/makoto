@@ -13,7 +13,7 @@ mod common;
 use common::{kamotsu_without_lean as run, Dir, Run};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -287,6 +287,36 @@ fn human(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// A refused human-mode run: exit 1, and its standard error.
+fn human_refused(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_kamotsu"))
+        .current_dir(dir)
+        .env("KAMOTSU_EVIDENCE_CACHE", "off")
+        .args(args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    stderr
+}
+
+/// The entries of a control directory's content-addressed object store.
+fn objects(control: &Path) -> BTreeSet<String> {
+    fs::read_dir(control.join("objects"))
+        .map(|entries| entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect())
+        .unwrap_or_default()
+}
+
+/// The objects a proposal names: the new side of each changed pin.
+fn named(review: &Value) -> BTreeSet<String> {
+    review["pins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|pin| pin["new"]["sha256"].as_str().map(str::to_owned))
+        .collect()
+}
+
 fn ok(result: Run, kind: &str) -> Value {
     assert_eq!(result.code, 0, "{}\n{}", result.summary(), result.stderr);
     result
@@ -310,7 +340,9 @@ fn refused(result: Run, expected: &[&str]) -> String {
     message
 }
 
-/// The policy refusal of `--apply` for exactly these packages and labels.
+/// The policy refusal of `--apply` for exactly these packages and labels, each at the
+/// deciding declaration: every fixture's root `Kotowari.toml` is `[policy]\n` followed by
+/// `UPDATES`, so the key is on line 3.
 fn not_certified(result: Run, rows: &[(&str, &str)]) {
     let message = refused(result, &[]);
     let refusals: Vec<_> = rows
@@ -321,9 +353,13 @@ fn not_certified(result: Run, rows: &[(&str, &str)]) {
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|m| m["code"] == "K0012")
-        .map(|m| m["message"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(found, refusals, "{message}");
+    let messages: Vec<_> = found.iter().map(|m| m["message"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(messages, refusals, "{message}");
+    for m in &found {
+        let location = &m["location"];
+        assert_eq!((&location["file"], &location["line"], &location["column"]), (&json!("Kotowari.toml"), &json!(3), &json!(1)), "{m}");
+    }
     assert!(message.contains("require_certified = true; nothing was installed"), "{message}");
 }
 
@@ -481,7 +517,8 @@ fn forced_moves_and_a_downgrade_get_rows_with_both_closures() {
 /// Both legs of a registry/editable transition have a row. Registry to editable freezes
 /// the proposed editable buffers; equal compiler-read files are one closure. Editable to
 /// registry has no earlier snapshot, so it is unchecked without a starting closure, and a
-/// requiring root refuses it until the policy is lifted.
+/// requiring root refuses it until the policy is lifted. Either way the package stays in
+/// the complete selection, so it is neither introduced nor dropped.
 #[test]
 fn both_legs_of_a_registry_editable_transition_have_a_row() {
     let registry = Registry::new("labels-transition");
@@ -492,9 +529,12 @@ fn both_legs_of_a_registry_editable_transition_have_a_row() {
     editable(&project.root.with_file_name("x"), "x", "");
     common::edit(&project.manifest(), "x = {registry = 'example', version = '^1'}", "x = {path = '../x'}");
 
+    let text = project.human(&registry, &[], &[]);
+    assert!(text.contains("Transition x  registry → editable\n"), "{text}");
+    assert!(!text.contains("Dropped") && !text.contains("Introduced"), "{text}");
     let local = project.reconcile(&registry, &[], &[]);
     assert_eq!(local["transitions"], json!([{"package":"x", "old":"registry", "new":"editable"}]));
-    assert_eq!(local["dropped"], json!(["x"]));
+    assert_eq!((&local["introduced"], &local["dropped"]), (&json!([]), &json!([])));
     let found = rows(&local);
     assert_eq!(found.keys().collect::<Vec<_>>(), ["x"]);
     unchecked(&found["x"], Some("1.0.0"), "1.0.0");
@@ -509,7 +549,7 @@ fn both_legs_of_a_registry_editable_transition_have_a_row() {
     let starting = project.locks();
     let pinned = project.preview(&registry, &[], &[]);
     assert_eq!(pinned["transitions"], json!([{"package":"x", "old":"editable", "new":"registry"}]));
-    assert_eq!(pinned["introduced"], json!(["x"]));
+    assert_eq!((&pinned["introduced"], &pinned["dropped"]), (&json!([]), &json!([])));
     let found = rows(&pinned);
     assert_eq!(found.keys().collect::<Vec<_>>(), ["x"]);
     unchecked(&found["x"], None, "1.0.0");
@@ -521,6 +561,8 @@ fn both_legs_of_a_registry_editable_transition_have_a_row() {
     );
     assert_eq!((&pinned["require_certified"], &pinned["apply_allowed"]), (&json!(true), &json!(false)));
     let text = project.human(&registry, &[], &[]);
+    assert!(text.contains("Transition x  editable → registry\n"), "{text}");
+    assert!(!text.contains("Dropped") && !text.contains("Introduced"), "{text}");
     assert!(text.contains("Compatibility x editable → 1.0.0  unchecked: x was editable"), "{text}");
     assert!(text.contains(&format!("  closures unavailable → {}\n", registry_closure.as_str().unwrap())), "{text}");
     not_certified(project.apply(&registry, &[], &pinned["proposal_digest"], &[]), &[("x", "unchecked")]);
@@ -616,7 +658,20 @@ fn catalog_repins_have_rows_and_a_moving_root_takes_either_endpoints_policy() {
     let moved = preview(&control, &["root"]);
     assert_eq!(rows(&moved).keys().collect::<Vec<_>>(), ["root"]);
     assert_eq!((&moved["require_certified"], &moved["apply_allowed"]), (&json!(true), &json!(false)));
-    not_certified(update(&control, &["root"], &["--apply", moved["proposal_digest"].as_str().unwrap()]), &[("root", "unchecked")]);
+    // Each refusal points at the deciding declaration and names its endpoint.
+    let endpoint = |result: &Run, side: Option<&str>| {
+        let refusals = result.messages_of("K0012");
+        assert!(!refusals.is_empty(), "{}", result.summary());
+        for notes in refusals {
+            match side {
+                Some(side) => assert!(notes.contains(&format!("declared by the {side} release of the root `root`")), "{notes}"),
+                None => assert!(!notes.contains("declared by"), "{notes}"),
+            }
+        }
+    };
+    let refusal = update(&control, &["root"], &["--apply", moved["proposal_digest"].as_str().unwrap()]);
+    endpoint(&refusal, Some("proposed"));
+    not_certified(refusal, &[("root", "unchecked")]);
     assert_eq!(active(&control), starting);
 
     // The starting root requires them, and the proposed one does not.
@@ -629,12 +684,16 @@ fn catalog_repins_have_rows_and_a_moving_root_takes_either_endpoints_policy() {
     let starting = active(&strict);
     let lifted = preview(&strict, &["root"]);
     assert_eq!((&lifted["require_certified"], &lifted["apply_allowed"]), (&json!(true), &json!(false)));
-    not_certified(update(&strict, &["root"], &["--apply", lifted["proposal_digest"].as_str().unwrap()]), &[("root", "unchecked")]);
+    let refusal = update(&strict, &["root"], &["--apply", lifted["proposal_digest"].as_str().unwrap()]);
+    endpoint(&refusal, Some("starting"));
+    not_certified(refusal, &[("root", "unchecked")]);
     // A root that does not move applies its own requirement to every changed package.
     let held = preview(&strict, &["leaf"]);
     assert_eq!(rows(&held).keys().collect::<Vec<_>>(), ["leaf"]);
     assert_eq!((&held["require_certified"], &held["apply_allowed"]), (&json!(true), &json!(false)));
-    not_certified(update(&strict, &["leaf"], &["--apply", held["proposal_digest"].as_str().unwrap()]), &[("leaf", "unchecked")]);
+    let refusal = update(&strict, &["leaf"], &["--apply", held["proposal_digest"].as_str().unwrap()]);
+    endpoint(&refusal, None);
+    not_certified(refusal, &[("leaf", "unchecked")]);
     assert_eq!(active(&strict), starting);
 }
 
@@ -673,6 +732,7 @@ fn require_certified_refuses_the_apply_before_install() {
     all.extend([registry.publish("leaf", "1.1.0", ""), registry.publish("other", "1.1.0", "")]);
     registry.write(&all);
     let policy = project.root.join("Kotowari.toml");
+    let stored = objects(&project.root);
 
     fs::write(&policy, "[policy]\n").unwrap();
     let open = project.preview(&registry, &["leaf"], &[]);
@@ -706,6 +766,9 @@ fn require_certified_refuses_the_apply_before_install() {
     let closures = format!("closures {} → {}", row["from"].as_str().unwrap(), row["to"].as_str().unwrap());
     assert!(notes[0].contains(&closures) && notes[0].contains("no certificate"), "{notes:?}");
     assert_eq!(project.locks(), starting);
+    // The store holds only what the previews fetched to compute the refused proposal.
+    let gained: BTreeSet<_> = objects(&project.root).difference(&stored).cloned().collect();
+    assert!(gained.is_subset(&named(&review)), "{gained:?} {}", review["pins"]);
     // The digest reviewed without the policy does not bypass it.
     refused(
         project.apply(&registry, &["leaf"], &open["proposal_digest"], &[]),
@@ -746,6 +809,123 @@ fn require_certified_refuses_the_apply_before_install() {
     }
     let explained = ok(run(&project.root, &["explain", "K0012"]), "explain");
     assert!(explained["explanation"].as_str().unwrap().starts_with("K0012: update requires certified compatibility"));
+}
+
+/// A pinned registry root `app` that requires certified updates, in two controls with the
+/// same lock and objects. A digest previewed in one and applied in the other is refused with
+/// `K0012`: both locks keep their bytes, and the only objects the second store gains are the
+/// ones the proposal names, fetched to compute it as a preview does.
+#[test]
+fn a_digest_previewed_in_another_control_is_refused_without_writing_a_lock() {
+    let registry = Registry::new("labels-two-controls");
+    let leaf = registry.publish("leaf", "1.0.0", "");
+    let strict = format!("[policy]\n{UPDATES}");
+    let app = registry.release("app", "1.0.0", &range("leaf", "^1"), &[("Kotowari.toml", strict.as_str())]);
+    registry.write(&[leaf.clone(), app.clone()]);
+    let first = registry.control("first", "app", "1.0.0", &[]);
+    let second = registry.control("second", "app", "1.0.0", &[]);
+    assert_eq!((active(&first), objects(&first)), (active(&second), objects(&second)));
+    let next = registry.publish("leaf", "1.1.0", "");
+    let digest = registry.write(&[leaf, app, next.clone()]);
+    let index = registry.index.to_str().unwrap();
+    let update = |control: &Path, mode: &[&str]| {
+        run(control, &[&["update", "leaf", "--index", index, "--expect-index", &digest][..], mode].concat())
+    };
+
+    let review = ok(update(&first, &["--preview"]), "update");
+    assert_eq!((&review["require_certified"], &review["apply_allowed"]), (&json!(true), &json!(false)));
+    assert_eq!(named(&review), BTreeSet::from([next.sha256]));
+    let (starting, stored) = (active(&second), objects(&second));
+    not_certified(update(&second, &["--apply", review["proposal_digest"].as_str().unwrap()]), &[("leaf", "unchecked")]);
+    assert_eq!(active(&second), starting);
+    let gained: BTreeSet<_> = objects(&second).difference(&stored).cloned().collect();
+    assert!(gained.is_subset(&named(&review)), "{gained:?}");
+}
+
+/// After a command, `help` is an operand: `--cert-dir help` and `--cert-dir ./help` name the
+/// same directory, for a preview and for an apply. Only in the command position is `help`
+/// the help command; `-h` and `--help` print the help anywhere.
+#[test]
+fn a_certificate_directory_named_help_is_an_operand() {
+    let registry = Registry::new("labels-help");
+    let records = vec![registry.publish("leaf", "1.0.0", ""), registry.publish("app", "1.0.0", &range("leaf", "^1"))];
+    registry.write(&records);
+    let controls = ["bare", "dotted"].map(|label| registry.control(label, "app", "1.0.0", &[]));
+    let mut all = records.clone();
+    all.push(registry.publish("leaf", "1.1.0", ""));
+    let digest = registry.write(&all);
+    let index = registry.index.to_str().unwrap();
+    let update = |control: &Path, mode: &[&str], dir: &str| {
+        let args = [&["update", "leaf", "--index", index, "--expect-index", &digest][..], mode, &["--cert-dir", dir]];
+        run(control, &args.concat())
+    };
+    for control in &controls {
+        fs::create_dir(control.join("help")).unwrap();
+    }
+    let starting = active(&controls[0]);
+
+    let review = ok(update(&controls[0], &["--preview"], "help"), "update");
+    assert_eq!(ok(update(&controls[1], &["--preview"], "./help"), "update"), review);
+    let id = review["proposal_digest"].as_str().unwrap();
+    let applied = ok(update(&controls[0], &["--apply", id], "help"), "update");
+    assert_eq!(applied["applied"], true);
+    assert_eq!(ok(update(&controls[1], &["--apply", id], "./help"), "update"), applied);
+    assert_ne!(active(&controls[0]), starting);
+    assert_eq!(active(&controls[0]), active(&controls[1]));
+    for args in [&["help"][..], &["-h"], &["--help"], &["update", "leaf", "--help"]] {
+        let text = human(&controls[0], args);
+        assert!(text.starts_with("kamotsu — the Makoto build tool"), "{args:?}: {text}");
+    }
+}
+
+/// An invalid `[updates]` table of an editable root refuses the update with the diagnostic
+/// `check` reports, code and location included, in JSON and in human output: an unknown key,
+/// a value that is not a Boolean, and a file that is not UTF-8.
+#[test]
+fn an_invalid_updates_table_keeps_its_diagnostic() {
+    let registry = Registry::new("labels-invalid-updates");
+    let leaf = registry.publish("leaf", "1.0.0", "");
+    registry.write(std::slice::from_ref(&leaf));
+    let project = registry.project("project", &range("leaf", "^1"), "");
+    project.fetch(&registry);
+    let digest = registry.write(&[leaf, registry.publish("leaf", "1.1.0", "")]);
+    let diagnostics = |result: &Run| -> Vec<Value> {
+        result
+            .messages
+            .iter()
+            .filter(|m| m["kind"] == "diagnostic")
+            .map(|m| json!([m["code"], m["message"], m["location"]]))
+            .collect()
+    };
+    let starting = project.locks();
+    for (bytes, code, line) in [
+        (&b"[updates]\nfuture_key = true\n"[..], "O0003", json!(2)),
+        (b"[updates]\nrequire_certified = 1\n", "O0004", json!(2)),
+        (b"[updates]\n\xff = true\n", "K0003", Value::Null),
+    ] {
+        fs::write(project.root.join("Kotowari.toml"), bytes).unwrap();
+        let checked = run(&project.root, &["check"]);
+        assert_eq!(checked.code, 1, "{}", checked.summary());
+        let update = project.update(&registry, &["leaf"], &["--preview"]);
+        let found = diagnostics(&update);
+        assert_eq!(found, diagnostics(&checked), "{}", update.summary());
+        assert_eq!(found.len(), 1, "{}", update.summary());
+        assert_eq!(found[0][0], code);
+        if line.is_null() {
+            assert_eq!(found[0][1], "`Kotowari.toml` is not UTF-8 (invalid byte at offset 10)");
+            assert_eq!(found[0][2], Value::Null);
+        } else {
+            assert_eq!((&found[0][2]["file"], &found[0][2]["line"]), (&json!("Kotowari.toml"), &line));
+        }
+        refused(update, &[code]);
+        assert_eq!(project.locks(), starting);
+    }
+    fs::write(project.root.join("Kotowari.toml"), "[updates]\nrequire_certified = 1\n").unwrap();
+    let index = registry.index.to_str().unwrap();
+    let text = human_refused(&project.root, &["update", "leaf", "--index", index, "--expect-index", &digest, "--preview"]);
+    assert!(text.contains("error[O0004]: `updates.require_certified` must be a Boolean"), "{text}");
+    assert!(text.contains("--> Kotowari.toml:2:21"), "{text}");
+    assert!(!text.contains("K0003"), "{text}");
 }
 
 // ---- With certificates from `kamotsu compat` ------------------------------------------------
@@ -790,18 +970,21 @@ fn hex(digest: &Value) -> String {
 }
 
 /// The three labels from the certificates of the actual pair, the policy refusing a
-/// certified incompatible update before install and applying a certified compatible one,
-/// and a certificate removed between preview and apply.
+/// certified incompatible update before install, with an unchecked row beside it, each at
+/// the root's declaration, and applying a certified compatible one, and a certificate
+/// removed between preview and apply.
 #[test]
 fn preview_replays_actual_pair() {
     let registry = Registry::new("labels-actual-pair");
     let v1 = leaf(&registry, "1.0.0", "", &value(""));
-    registry.write(std::slice::from_ref(&v1));
-    let project = registry.project("project", &range("leaf", "^1"), "");
+    let other = registry.publish("other", "1.0.0", "");
+    registry.write(&[v1.clone(), other.clone()]);
+    let project = registry.project("project", &format!("{}{}", range("leaf", "^1"), range("other", "^1")), "");
     project.fetch(&registry);
     let v11 = leaf(&registry, "1.1.0", "", &value("// The same function.\n"));
     let v12 = registry.publish("leaf", "1.2.0", "");
-    registry.write(&[v1, v11, v12]);
+    let next = registry.publish("other", "1.1.0", "");
+    let digest = registry.write(&[v1, v11, v12, other, next]);
     let certs = registry.tmp.path().join("certificates");
     let cert_dir = ["--cert-dir", certs.to_str().unwrap()];
     let old = registry.control("leaf-1.0.0", "leaf", "1.0.0", &[]);
@@ -840,6 +1023,23 @@ fn preview_replays_actual_pair() {
     );
     assert_eq!(project.locks(), starting);
 
+    // A certified incompatible and an unchecked row: one `K0012` each, both at the root's
+    // `require_certified` (line 3), in JSON (`not_certified`) and in human output.
+    let mixed = project.preview(&registry, &["leaf", "other"], &incompatible);
+    let labels: Vec<_> = rows(&mixed).into_iter().map(|(name, row)| (name, row["label"].clone())).collect();
+    assert_eq!(labels, [("leaf".to_owned(), json!("certified_incompatible")), ("other".to_owned(), json!("unchecked"))]);
+    let id = mixed["proposal_digest"].as_str().unwrap();
+    not_certified(
+        project.apply(&registry, &["leaf", "other"], &mixed["proposal_digest"], &incompatible),
+        &[("leaf", "certified incompatible"), ("other", "unchecked")],
+    );
+    let index = registry.index.to_str().unwrap();
+    let args = [&["update", "leaf", "other", "--index", index, "--expect-index", &digest, "--apply", id][..], &incompatible[..]].concat();
+    let text = human_refused(&project.root, &args);
+    assert_eq!(text.matches("error[K0012]: update requires certified compatibility for ").count(), 2, "{text}");
+    assert_eq!(text.matches("--> Kotowari.toml:3:1").count(), 2, "{text}");
+    assert_eq!(project.locks(), starting);
+
     let compatible = [&["--pin", "leaf=1.1.0"][..], &cert_dir].concat();
     let review = project.preview(&registry, &["leaf"], &compatible);
     let row = &rows(&review)["leaf"];
@@ -863,7 +1063,7 @@ fn preview_replays_actual_pair() {
     let applied = ok(project.apply(&registry, &["leaf"], &review["proposal_digest"], &compatible), "update");
     assert_eq!(applied["applied"], true);
     let replay = ok(run(&project.root, &["fetch"]), "fetch");
-    assert_eq!(replay["registry"]["versions"], json!({"leaf":"1.1.0"}));
+    assert_eq!(replay["registry"]["versions"], json!({"leaf":"1.1.0", "other":"1.0.0"}));
 }
 
 /// A certificate for the same two releases of the subject over another transitive

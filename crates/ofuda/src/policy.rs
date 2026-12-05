@@ -456,6 +456,9 @@ pub struct UpdatePolicy {
     /// `require_certified`: every package whose pin or version an update changes must be
     /// labeled `certified_compatible` before the update is applied. Default `false`.
     pub require_certified: bool,
+    /// The span of the `require_certified` key, when the table declares it: where a refusal
+    /// under the policy points.
+    pub declared: Option<Span>,
 }
 
 /// Read `[updates]` from a package's `Kotowari.toml`. The whole file must be a valid package
@@ -480,6 +483,7 @@ fn read_updates(cx: &mut Cx, e: &toml_doc::Entry) -> UpdatePolicy {
     if let Some(t) = cx.table(e, "updates") {
         cx.check_keys(t, &["require_certified"], codes::UNKNOWN_KEY, "[updates]");
         if let Some(k) = find(t, "require_certified") {
+            updates.declared = Some(cx.span(&k.key_span));
             if let Some(b) = cx.boolean(k, "updates.require_certified") {
                 updates.require_certified = b;
             }
@@ -1231,11 +1235,16 @@ rebuild = true
             assert_eq!(with.digest(), without.digest());
         }
         let updates = |text: &str| parse_update_policy(text, FileId(0)).map_err(|d| d.iter().map(|d| d.code.clone()).collect::<Vec<_>>());
-        assert_eq!(updates(""), Ok(UpdatePolicy { require_certified: false }));
+        assert_eq!(updates(""), Ok(UpdatePolicy { require_certified: false, declared: None }));
         assert_eq!(updates(base), Ok(UpdatePolicy::default()));
         assert_eq!(updates("[updates]\n"), Ok(UpdatePolicy::default()));
-        assert_eq!(updates("[updates]\nrequire_certified = true\n"), Ok(UpdatePolicy { require_certified: true }));
-        assert_eq!(updates("[updates]\nrequire_certified = false\n"), Ok(UpdatePolicy { require_certified: false }));
+        // `declared` is the span of the key, `require_certified` at bytes 10..27.
+        let key = Some(Span::new(FileId(0), 10, 27));
+        assert_eq!(updates("[updates]\nrequire_certified = true\n"), Ok(UpdatePolicy { require_certified: true, declared: key }));
+        assert_eq!(updates("[updates]\nrequire_certified = false\n"), Ok(UpdatePolicy { require_certified: false, declared: key }));
+        let text = format!("{base}[updates]\nrequire_certified = true\n");
+        let at = parse_update_policy(&text, FileId(0)).unwrap().declared.unwrap();
+        assert_eq!(&text[at.lo as usize..at.hi as usize], "require_certified");
         // The table is checked strictly wherever the file is read.
         for (text, code) in [
             ("[updates]\nrequire_certified = \"yes\"\n", codes::WRONG_TYPE),
