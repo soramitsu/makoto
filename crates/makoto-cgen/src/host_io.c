@@ -18,6 +18,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef MK_OPENSSL
+#include <openssl/crypto.h>
+#endif
 #ifdef MK_TLS
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -41,9 +44,23 @@ static int64_t next_token = 1;
 static int program_argc;
 static char **program_argv;
 
+/* The generated main calls this before anything else.
+ *
+ * OpenSSL loads its configuration file the first time the default library context is
+ * used: openssl.cnf in the directory compiled into the archive, or the file OPENSSL_CONF
+ * names. That file can activate provider modules and engines, which are code, set
+ * default algorithm properties, and apply a TLS policy to every SSL_CTX. Settling the
+ * question here, as the first OpenSSL call of the process, means no later call loads
+ * one: the library runs with its built-in default provider and its own TLS defaults. */
 void mk_os_init(int argc, char **argv) {
     program_argc = argc;
     program_argv = argv;
+#ifdef MK_OPENSSL
+    if (OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) != 1) {
+        fputs("makoto: OpenSSL could not be initialized without its configuration file\n", stderr);
+        exit(EXIT_FAILURE);
+    }
+#endif
 }
 
 static mk_os_entry *lookup(int64_t token) {
@@ -287,7 +304,10 @@ static int handshake(SSL *ssl, const mk_os_entry *entry) {
 }
 
 /* SoraNet authenticates the DER leaf through its signed peer-identity exchange.
- * HTTPS uses the system roots and verifies the requested hostname or IP. */
+ * HTTPS verifies the requested hostname or IP against OpenSSL's default trust store:
+ * the file SSL_CERT_FILE names, else cert.pem in the directory compiled into the
+ * archive, and the hashed directory SSL_CERT_DIR names, else certs in that directory
+ * (Kotowari 01, native host I/O). The store is read here, when the operation runs. */
 static int64_t tls_client(int64_t h, const uint8_t *host, uint64_t cap, uint64_t n,
                           const uint8_t *alpn, uint64_t ac, uint64_t an, int verified) {
     mk_os_entry *e = lookup(h);

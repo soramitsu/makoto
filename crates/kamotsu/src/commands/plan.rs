@@ -294,8 +294,10 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
     };
     let measure = options.resolve_tools || expect.is_some();
     let mut tools = Tools::new(&inputs);
-    // A checked native build links installed libraries when the sources name a TLS or
-    // cryptographic host operation. Their contents are then part of its native identity.
+    // A checked native build compiles the host runtime when the sources name one of its
+    // operations, and links installed libraries when they name a TLS or cryptographic
+    // one. The headers that runtime reads and the libraries' contents are then part of
+    // the build's native identity.
     let binds_host_libraries = tools.binds_host_libraries(&base);
     let approvals: Vec<(Class, Approval)> = classes
         .into_iter()
@@ -341,7 +343,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         }
     };
     let host_needs = inputs.host_needs();
-    let host_operations = [("TLS", host_needs.tls), ("cryptography", host_needs.crypto), ("BLS signing", host_needs.bls)]
+    let host_operations = [("operating system", host_needs.runtime()), ("TLS", host_needs.tls()), ("cryptography", host_needs.crypto()), ("BLS signing", host_needs.bls())]
         .into_iter()
         .filter_map(|(name, used)| used.then_some(name))
         .collect::<Vec<_>>();
@@ -362,6 +364,8 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         (Some(Ok(measured)), true) => json!({
             "status": "resolved",
             "operations": host_operations,
+            // The SDK and compiler headers the sources of the host runtime read.
+            "runtime_headers": measured.runtime_headers().map(|headers| headers.to_string()),
             "libraries": measured.libraries().iter().map(|library| json!({
                 "name": library.name,
                 // Where the files were read. Not part of the identity or of any digest.
@@ -628,7 +632,10 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
             let operations = host_operations.join(", ");
             match &host_measured {
                 Some(Ok(measured)) => {
-                    ctx.reporter.text(format!("Host libraries of checked native builds  (sources name {operations} host operations)\n"));
+                    ctx.reporter.text(format!("Host inputs of checked native builds  (sources name {operations} host operations)\n"));
+                    if let Some(headers) = measured.runtime_headers() {
+                        ctx.reporter.text(format!("  host runtime headers  {headers}\n"));
+                    }
                     for library in measured.libraries() {
                         ctx.reporter.text(format!("  {}  read from {}\n    headers  {}\n", library.name, library.location.display(), library.headers));
                         for (path, digest) in &library.libraries {
@@ -636,8 +643,8 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
                         }
                     }
                 }
-                Some(Err(_)) => ctx.reporter.text(format!("Host libraries of checked native builds  unavailable on this host (sources name {operations} host operations)\n")),
-                None => ctx.reporter.text(format!("Host libraries of checked native builds  not measured; pass --resolve-tools (sources name {operations} host operations)\n")),
+                Some(Err(_)) => ctx.reporter.text(format!("Host inputs of checked native builds  unavailable on this host (sources name {operations} host operations)\n")),
+                None => ctx.reporter.text(format!("Host inputs of checked native builds  not measured; pass --resolve-tools (sources name {operations} host operations)\n")),
             }
         }
         ctx.reporter.text("\nRequired steps\n");

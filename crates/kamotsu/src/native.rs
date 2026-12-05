@@ -94,15 +94,26 @@ struct KeptHostLibraries {
 }
 
 impl KeptHostLibraries {
-    /// The measured libraries of `needs`, and of nothing else this process measured:
-    /// a process may plan several roots, and each root's identity must be the one it
-    /// has alone. `prefixes` is consulted only when something is still unmeasured.
+    /// A command passed plan approval of a record that binds the host inputs of `bound`,
+    /// which is no need at all for a record without host inputs. Nothing more is
+    /// measured, and what the process measured for another root is dropped: the builds
+    /// that follow read only what the approved record binds.
+    fn seal(&mut self, bound: makoto_cgen::HostNeeds) {
+        self.measured = self.measured.restricted(bound).unwrap_or_default();
+        self.sealed = true;
+    }
+
+    /// What was measured for `needs`, and nothing else this process measured: a process
+    /// may plan several roots, and each root's identity must be the one it has alone.
+    /// `prefixes` and `inventory` are consulted only when something `needs` requires is
+    /// still unmeasured: a library, or the headers of a unit of the host runtime.
     fn libraries(
         &mut self,
         needs: makoto_cgen::HostNeeds,
         prefixes: impl FnOnce() -> makoto_cgen::HostPrefixes,
+        inventory: impl FnOnce(&makoto_cgen::HostLibraries) -> Result<makoto_cgen::HostLibraries, Diagnostics>,
     ) -> Result<makoto_cgen::HostLibraries, Diagnostics> {
-        if let Some(measured) = self.measured.restricted(needs) {
+        if let Some(measured) = self.measured.restricted(needs).filter(makoto_cgen::HostLibraries::binds_runtime) {
             return Ok(measured);
         }
         let mut out = Diagnostics::new();
@@ -110,18 +121,18 @@ impl KeptHostLibraries {
             out.push(Diagnostic::error(
                 codes::PLAN_NOT_APPROVED,
                 Span::DUMMY,
-                "the checked native build needs a host library that the approved plan did not bind; nothing was linked",
+                "the checked native build needs a host library or a header of the host runtime that the approved plan did not bind; nothing was linked",
             ));
             return Err(out);
         }
-        match self.measured.extended(needs, &prefixes()) {
+        match self.measured.extended(needs, &prefixes()).and_then(|libraries| inventory(&libraries)) {
             Ok(measured) => {
                 self.measured = measured;
                 Ok(self.measured.restricted(needs).expect("an extension covers the needs it was made for"))
             }
             Err(details) => {
                 out.push(
-                    Diagnostic::error(codes::NATIVE_UNAVAILABLE, Span::DUMMY, "a host library of the checked native build is not available on this host")
+                    Diagnostic::error(codes::NATIVE_UNAVAILABLE, Span::DUMMY, "a host library or the host runtime of the checked native build cannot be measured on this host")
                         .with_note("this is an infrastructure condition, not a verdict on the program"),
                 );
                 out.extend(details);
@@ -138,8 +149,10 @@ fn kept_host_libraries<T>(use_kept: impl FnOnce(&mut KeptHostLibraries) -> T) ->
     use_kept(kept.get_or_insert_with(KeptHostLibraries::default))
 }
 
-/// The installed libraries a checked native build links for `needs`: their headers and
-/// static archives, measured by content. A library that cannot be found is an error.
+/// What a checked native build reads beyond the recipe for `needs`: the headers and
+/// static archives of the installed libraries it links, and the SDK and compiler
+/// headers its host runtime includes, all measured by content. A library that cannot be
+/// found is an error.
 ///
 /// Like the recipe, each file is measured at most once and the measurement is kept for
 /// the process. A command that compared an approved plan before building therefore
@@ -147,15 +160,20 @@ fn kept_host_libraries<T>(use_kept: impl FnOnce(&mut KeptHostLibraries) -> T) ->
 /// files and refuses a copy whose digest differs. After approval nothing more is
 /// measured, so a build that needs a library the approved plan did not bind is refused.
 ///
-/// The result holds what `needs` requires and no other library the process has
-/// measured, so the identity of one root does not depend on the roots planned before it.
+/// The result holds what `needs` requires and nothing else the process has measured,
+/// so the identity of one root does not depend on the roots planned before it.
 pub fn host_libraries(needs: makoto_cgen::HostNeeds) -> Result<makoto_cgen::HostLibraries, Diagnostics> {
-    kept_host_libraries(|kept| kept.libraries(needs, makoto_cgen::HostPrefixes::from_environment))
+    kept_host_libraries(|kept| {
+        // The runtime's units are inventoried with the recipe's compiler, against the
+        // measured library headers.
+        kept.libraries(needs, makoto_cgen::HostPrefixes::from_environment, |libraries| libraries.inventoried(needs, &recipe()?))
+    })
 }
 
-/// A command passed plan approval. Its builds use only what was measured for the plan.
-pub(crate) fn seal_host_libraries() {
-    kept_host_libraries(|kept| kept.sealed = true);
+/// A command passed plan approval of a record that binds the host inputs of `bound`. Its
+/// builds use only what that record binds.
+pub(crate) fn seal_host_libraries(bound: makoto_cgen::HostNeeds) {
+    kept_host_libraries(|kept| kept.seal(bound));
 }
 
 /// The tool identities as the Ofuda records them.
@@ -225,6 +243,7 @@ fn build_checked_core(program: &Program, cases: &[makoto_core::FnId], recipe: &R
 mod tests {
     use super::*;
     use makoto_cgen::{HostLibraries, HostNeeds, HostPrefixes};
+    use makoto_core::HostOp;
 
     fn prefixes(name: &str) -> (PathBuf, HostPrefixes) {
         let root = std::env::temp_dir().join(format!("kamotsu-kept-host-libraries-{}-{name}", std::process::id()));
@@ -246,30 +265,64 @@ mod tests {
         (root, prefixes)
     }
 
-    const CRYPTO: HostNeeds = HostNeeds { tls: false, crypto: true, bls: false };
-    const TLS: HostNeeds = HostNeeds { tls: true, crypto: false, bls: false };
-    const BLS: HostNeeds = HostNeeds { tls: false, crypto: true, bls: true };
+    // The needs of a program with one operation of each kind.
+    fn of_files() -> HostNeeds {
+        HostNeeds::of(HostOp::Open)
+    }
+
+    fn of_crypto() -> HostNeeds {
+        HostNeeds::of(HostOp::ChachaSeal)
+    }
+
+    fn of_tls() -> HostNeeds {
+        HostNeeds::of(HostOp::TlsVerified)
+    }
+
+    fn of_bls() -> HostNeeds {
+        HostNeeds::of(HostOp::BlsSign)
+    }
+
+    /// The header inventory these tests record: the native tools are not consulted.
+    fn inventory(needs: HostNeeds) -> impl FnOnce(&HostLibraries) -> Result<HostLibraries, Diagnostics> {
+        move |libraries| libraries.with_stand_in_inventory(needs, b"headers")
+    }
+
+    fn inventoried_again(_: &HostLibraries) -> Result<HostLibraries, Diagnostics> {
+        panic!("inventoried again")
+    }
 
     /// One process plans every root of a workspace. A root that needs `libcrypto` alone
     /// has the identity it has in a process of its own, whatever was measured before it.
     #[test]
     fn a_root_binds_its_own_host_libraries_whatever_the_process_measured_before() {
         let (root, prefixes) = prefixes("roots");
-        let alone = HostLibraries::measure(CRYPTO, &prefixes).unwrap();
+        let alone = HostLibraries::measure(of_crypto(), &prefixes).and_then(|measured| inventory(of_crypto())(&measured)).unwrap();
+        let files = HostLibraries::measure(of_files(), &prefixes).and_then(|measured| inventory(of_files())(&measured)).unwrap();
         let mut kept = KeptHostLibraries::default();
-        let first = kept.libraries(BLS.with(TLS), || prefixes.clone()).unwrap();
+        let all = of_bls().with(of_tls());
+        let first = kept.libraries(all, || prefixes.clone(), inventory(all)).unwrap();
         assert_eq!(first.libraries().iter().map(|l| l.name).collect::<Vec<_>>(), ["blst", "openssl"]);
         assert_eq!(first.libraries()[1].libraries.len(), 2);
-        // Everything is measured: a later root consults no prefix and gets its own part.
-        let later = kept.libraries(CRYPTO, || panic!("measured again")).unwrap();
+        assert!(first.binds_runtime() && first.runtime_headers().is_some());
+        // Everything is measured: a later root consults no prefix, inventories no unit
+        // and gets its own part.
+        let later = kept.libraries(of_crypto(), || panic!("measured again"), inventoried_again).unwrap();
         assert_eq!(later, alone);
         assert_eq!(later.libraries().iter().map(|l| l.name).collect::<Vec<_>>(), ["openssl"]);
         assert_eq!(later.libraries()[0].libraries.keys().collect::<Vec<_>>(), ["lib/libcrypto.a"]);
-        assert!(kept.libraries(HostNeeds::default(), || panic!("measured again")).unwrap().libraries().is_empty());
+        // A root that only opens files links no library and still binds the runtime's
+        // headers. A root with no host operation binds neither.
+        let plain = kept.libraries(of_files(), || panic!("measured again"), inventoried_again).unwrap();
+        assert_eq!(plain, files);
+        assert!(plain.libraries().is_empty() && plain.runtime_headers().is_some());
+        assert_ne!(plain.runtime_headers(), later.runtime_headers());
+        let none = kept.libraries(HostNeeds::default(), || panic!("measured again"), inventoried_again).unwrap();
+        assert!(none.libraries().is_empty() && none.runtime_headers().is_none());
         // The other order gives the same identities.
         let mut kept = KeptHostLibraries::default();
-        assert_eq!(kept.libraries(CRYPTO, || prefixes.clone()).unwrap(), alone);
-        assert_eq!(kept.libraries(BLS.with(TLS), || prefixes.clone()).unwrap(), first);
+        assert_eq!(kept.libraries(of_files(), || prefixes.clone(), inventory(of_files())).unwrap(), files);
+        assert_eq!(kept.libraries(of_crypto(), || prefixes.clone(), inventory(of_crypto())).unwrap(), alone);
+        assert_eq!(kept.libraries(all, || prefixes.clone(), inventory(all)).unwrap(), first);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -277,23 +330,64 @@ mod tests {
     fn after_approval_nothing_more_is_measured() {
         let (root, prefixes) = prefixes("sealed");
         let mut kept = KeptHostLibraries::default();
-        let approved = kept.libraries(CRYPTO, || prefixes.clone()).unwrap();
-        kept.sealed = true;
-        // What the approved plan bound is still supplied, from the kept measurement.
-        assert_eq!(kept.libraries(CRYPTO, || panic!("measured again")).unwrap(), approved);
+        let approved = kept.libraries(of_crypto(), || prefixes.clone(), inventory(of_crypto())).unwrap();
+        kept.seal(of_crypto());
+        // What the approved plan bound is still supplied, from the kept measurement, and
+        // so is the part of it a program with fewer operations builds against.
+        assert_eq!(kept.libraries(of_crypto(), || panic!("measured again"), inventoried_again).unwrap(), approved);
+        assert!(kept.libraries(of_files(), || panic!("measured again"), inventoried_again).unwrap().binds_runtime());
         // A build that needs more is refused as an approval failure; no prefix is read.
-        for needs in [TLS, BLS] {
-            let refusal = kept.libraries(needs, || panic!("measured after approval")).unwrap_err();
+        let refused = |kept: &mut KeptHostLibraries, needs| {
+            let refusal = kept.libraries(needs, || panic!("measured after approval"), inventoried_again).unwrap_err();
             assert_eq!(refusal.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(), [codes::PLAN_NOT_APPROVED]);
             assert!(refusal.iter().any(|d| d.message.contains("the approved plan did not bind")), "{refusal:?}");
+        };
+        for needs in [of_tls(), of_bls()] {
+            refused(&mut kept, needs);
         }
-        // Without approval a missing library is an infrastructure condition.
+        // The same holds for the runtime's headers. An approved of_tls() plan measured
+        // `libcrypto.a`, which a cryptographic program links too, but it inventoried no
+        // unit of the crypto runtime: that build is refused, not inventoried now. A plan
+        // of a root with no host operation bound nothing, so no host build follows it.
+        let mut kept = KeptHostLibraries::default();
+        let tls = kept.libraries(of_tls(), || prefixes.clone(), inventory(of_tls())).unwrap();
+        assert_eq!(tls.libraries()[0].libraries.keys().collect::<Vec<_>>(), ["lib/libcrypto.a", "lib/libssl.a"]);
+        kept.seal(of_tls());
+        refused(&mut kept, of_crypto());
+        let mut kept = KeptHostLibraries::default();
+        kept.seal(HostNeeds::default());
+        refused(&mut kept, of_files());
+        // One process planned a root with TLS and BLS and then approved a root that only
+        // opens files. The approved record bound the plain runtime's headers and no
+        // library, so what was measured for the other root is not supplied after it.
+        let mut kept = KeptHostLibraries::default();
+        let all = of_bls().with(of_tls());
+        kept.libraries(all, || prefixes.clone(), inventory(all)).unwrap();
+        let plain = kept.libraries(of_files(), || panic!("measured again"), inventoried_again).unwrap();
+        kept.seal(of_files());
+        assert_eq!(kept.libraries(of_files(), || panic!("measured again"), inventoried_again).unwrap(), plain);
+        for needs in [of_tls(), of_crypto(), of_bls(), all] {
+            refused(&mut kept, needs);
+        }
+        // A record without host inputs was approved: no host build follows it, whatever
+        // the process measured before.
+        let mut kept = KeptHostLibraries::default();
+        kept.libraries(all, || prefixes.clone(), inventory(all)).unwrap();
+        kept.seal(HostNeeds::default());
+        for needs in [of_files(), of_tls(), all] {
+            refused(&mut kept, needs);
+        }
+        assert!(kept.libraries(HostNeeds::default(), || panic!("measured again"), inventoried_again).unwrap().libraries().is_empty());
+        // Without approval a missing library is an infrastructure condition, and so is a
+        // runtime that cannot be inventoried.
         std::fs::remove_file(root.join("blst/lib/libblst.a")).unwrap();
         let mut kept = KeptHostLibraries::default();
-        let missing = kept.libraries(BLS, || prefixes.clone()).unwrap_err();
+        let missing = kept.libraries(of_bls(), || prefixes.clone(), inventory(of_bls())).unwrap_err();
         assert_eq!(missing.iter().next().unwrap().code, codes::NATIVE_UNAVAILABLE);
-        // The failed measurement is not kept: nothing was recorded as measured.
-        assert!(kept.measured.libraries().is_empty());
+        let unreadable = kept.libraries(of_files(), || prefixes.clone(), |_| Err(crate::prove::one(codes::IO, "no compiler".to_owned()))).unwrap_err();
+        assert_eq!(unreadable.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(), [codes::NATIVE_UNAVAILABLE, codes::IO]);
+        // A failed measurement is not kept: nothing was recorded as measured.
+        assert_eq!(kept.measured, HostLibraries::default());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

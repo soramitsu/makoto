@@ -13,7 +13,7 @@
 
 use crate::codes;
 use crate::commands::Ctx;
-use crate::package::plan::{HostLibraryIdentity, KernelIdentity, NativeTools, PlanChange, PlanInputs, PlanRecord};
+use crate::package::plan::{HostInputs, KernelIdentity, NativeTools, PlanChange, PlanInputs, PlanRecord};
 use crate::package::Replacement;
 use crate::proof_profile::Profile;
 use makoto_base::{Diagnostic, Diagnostics, Digest, SourceMap, Span};
@@ -165,15 +165,17 @@ pub(crate) fn plan_command(release: bool, locked: bool, profile: Option<Profile>
     command
 }
 
-/// What `Unmeasured` calls the installed libraries of a checked native build.
-pub(crate) const HOST_LIBRARIES: &str = "host libraries of the checked native build";
+/// What `Unmeasured` calls the inputs a checked native build has beyond the recipe: the
+/// installed libraries it links and the headers its host runtime reads.
+pub(crate) const HOST_LIBRARIES: &str = "host libraries and host runtime headers of the checked native build";
 
 /// Tool identities measured at most once per invocation.
 pub(crate) struct Tools {
-    /// The installed libraries a checked native build of the planned root may link.
+    /// What a checked native build of the planned root may need of the host runtime and
+    /// of the installed libraries.
     host_needs: makoto_cgen::HostNeeds,
     native: Option<Result<NativeTools, Diagnostics>>,
-    host: Option<Result<Vec<HostLibraryIdentity>, Diagnostics>>,
+    host: Option<Result<HostInputs, Diagnostics>>,
     kernel: Option<Result<KernelIdentity, Diagnostics>>,
 }
 
@@ -190,20 +192,21 @@ impl Tools {
             .clone()
     }
 
-    /// The installed libraries a checked native build links, by content. A library that
-    /// cannot be found is an error and never an empty list. `native::host_libraries`
-    /// keeps its measurement for the process, so the command later links these bytes.
-    pub fn host(&mut self) -> Result<Vec<HostLibraryIdentity>, Diagnostics> {
+    /// The installed libraries a checked native build links and the headers its host
+    /// runtime reads, by content. A library that cannot be found, or a runtime that
+    /// cannot be inventoried, is an error and never an empty identity.
+    /// `native::host_libraries` keeps its measurement for the process, so the command
+    /// later compiles against these headers and links these bytes.
+    pub fn host(&mut self) -> Result<HostInputs, Diagnostics> {
         let needs = self.host_needs;
         self.host
-            .get_or_insert_with(|| {
-                crate::native::host_libraries(needs)
-                    .map(|measured| measured.libraries().iter().map(HostLibraryIdentity::measured).collect())
-            })
+            .get_or_insert_with(|| crate::native::host_libraries(needs).and_then(|measured| HostInputs::measured(&measured)))
             .clone()
     }
 
-    /// Whether the native identity of `record`'s operation includes installed libraries.
+    /// Whether the native identity of `record`'s operation includes the host runtime's
+    /// headers and the installed libraries: a checked build of sources that name an
+    /// operation of the external host runtime.
     pub fn binds_host_libraries(&self, record: &PlanRecord) -> bool {
         record.links_host_libraries() && !self.host_needs.is_empty()
     }
@@ -220,7 +223,7 @@ impl Tools {
         self.native.as_ref()
     }
 
-    pub fn host_measured(&self) -> Option<&Result<Vec<HostLibraryIdentity>, Diagnostics>> {
+    pub fn host_measured(&self) -> Option<&Result<HostInputs, Diagnostics>> {
         self.host.as_ref()
     }
 
@@ -242,7 +245,7 @@ impl Tools {
             }
             if self.binds_host_libraries(base) {
                 match (self.host(), &mut record.native) {
-                    (Ok(libraries), Some(tools)) => tools.host_libraries = libraries,
+                    (Ok(host), Some(tools)) => tools.bind_host(host),
                     (Ok(_), None) => {}
                     (Err(d), _) => {
                         missing.identities.push(HOST_LIBRARIES);
@@ -438,8 +441,10 @@ pub(crate) fn gate(ctx: &Ctx, op: Operation, inputs: &PlanInputs) -> Result<Plan
     };
     let actual = record.approval_digest();
     if actual == expect.digest {
-        // The build that follows links only the library bytes this record binds.
-        crate::native::seal_host_libraries();
+        // The build that follows reads only the host inputs this record binds, which
+        // are none for a record without the native identity or without host operations.
+        let bound = if native && tools.binds_host_libraries(&base) { tools.host_needs } else { makoto_cgen::HostNeeds::default() };
+        crate::native::seal_host_libraries(bound);
         *approved_kernel() = record.kernel.clone();
         ctx.reporter.status("Kamotsu", format!("approval digest {actual} matches --expect-plan"));
         report(Some(actual), None, &[], &[]);
@@ -635,12 +640,10 @@ pub(crate) fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::package::plan::tests::{fake_host_libraries, fake_tools, sample};
+    use crate::package::plan::tests::{fake_host_inputs, fake_tools, of_bls, of_files, sample};
     use makoto_cgen::HostNeeds;
 
-    const BLS: HostNeeds = HostNeeds { tls: false, crypto: true, bls: true };
-
-    fn tools(host_needs: HostNeeds, host: Option<Result<Vec<HostLibraryIdentity>, Diagnostics>>) -> Tools {
+    fn tools(host_needs: HostNeeds, host: Option<Result<HostInputs, Diagnostics>>) -> Tools {
         Tools { host_needs, native: Some(Ok(fake_tools())), host, kernel: None }
     }
 
@@ -648,31 +651,48 @@ mod tests {
         PlanRecord { operation: "build".into(), ..sample() }
     }
 
-    /// The checked classes of a root whose sources name a cryptographic host operation
-    /// carry the measured libraries. No other class and no other root does.
+    /// The checked classes of a root whose sources name an operation of the external
+    /// host runtime carry what was measured for it: the headers that runtime reads, and
+    /// the libraries of a cryptographic operation. No other class and no other root does.
     #[test]
-    fn checked_native_classes_bind_the_measured_host_libraries() {
-        let a = fake_host_libraries("approval-a", b"archive one").unwrap();
-        let b = fake_host_libraries("approval-b", b"archive two").unwrap();
-        let approval = |libraries: &[HostLibraryIdentity], base: &PlanRecord, native: bool| {
-            let mut tools = tools(BLS, Some(Ok(libraries.to_vec())));
+    fn checked_native_classes_bind_the_measured_host_inputs() {
+        let a = fake_host_inputs("approval-a", b"archive one", b"headers one").unwrap();
+        let b = fake_host_inputs("approval-b", b"archive two", b"headers one").unwrap();
+        let c = fake_host_inputs("approval-c", b"archive one", b"headers two").unwrap();
+        let approval = |host: &HostInputs, needs: HostNeeds, base: &PlanRecord, native: bool| {
+            let mut tools = tools(needs, Some(Ok(host.clone())));
             tools.complete(base, native, false).unwrap_or_else(|m| panic!("{}", m.describe()))
         };
-        let (first, second) = (approval(&a, &build(), true), approval(&b, &build(), true));
-        assert_eq!(first.native.as_ref().unwrap().host_libraries, a);
+        let (first, second, third) = (approval(&a, of_bls(), &build(), true), approval(&b, of_bls(), &build(), true), approval(&c, of_bls(), &build(), true));
+        assert_eq!(first.native.as_ref().unwrap().host_libraries, a.libraries);
+        assert_eq!(first.native.as_ref().unwrap().host_runtime, Some(a.runtime));
+        // Another archive, and other bytes in a header of the runtime: each is another
+        // approval, and the record names what changed.
         assert_ne!(first.approval_digest(), second.approval_digest());
-        assert_eq!(second.changes_since(&first)[0].input, "host library blst lib/libblst.a");
-        // `check`, `run` and `test` run no native tool, and a release links no installed
-        // library: their approvals are the same under both prefixes.
-        assert_eq!(approval(&a, &build(), false), approval(&b, &build(), false));
-        assert_eq!(approval(&a, &build(), false).native, None);
-        let release = approval(&a, &sample(), true);
-        assert_eq!(release, approval(&b, &sample(), true));
-        assert_eq!(release.native, Some(fake_tools()));
-        // A root whose sources name no such operation measures and binds no library.
-        let mut plain = tools(HostNeeds::default(), None);
-        assert_eq!(plain.complete(&build(), true, false).ok().unwrap().native, Some(fake_tools()));
-        assert!(plain.host_measured().is_none());
+        assert_eq!(second.changes_since(&first).into_iter().map(|c| c.input).collect::<Vec<_>>(), ["host library blst lib/libblst.a"]);
+        assert_ne!(first.approval_digest(), third.approval_digest());
+        assert_eq!(third.changes_since(&first).into_iter().map(|c| c.input).collect::<Vec<_>>(), ["host runtime headers"]);
+        // `check`, `run` and `test` run no native tool, and a release compiles no host
+        // runtime and links no installed library: their approvals are the same for all.
+        for other in [&b, &c] {
+            assert_eq!(approval(&a, of_bls(), &build(), false), approval(other, of_bls(), &build(), false));
+            assert_eq!(approval(&a, of_bls(), &sample(), true), approval(other, of_bls(), &sample(), true));
+        }
+        assert_eq!(approval(&a, of_bls(), &build(), false).native, None);
+        assert_eq!(approval(&a, of_bls(), &sample(), true).native, Some(fake_tools()));
+        // A root that only opens files links no library. Its checked classes bind the
+        // runtime's headers, which the approval before this field did not hold.
+        let files = |headers: &[u8]| HostInputs { libraries: Vec::new(), runtime: makoto_base::digest(makoto_base::DigestKind::Tool, headers) };
+        let (plain, changed) = (approval(&files(b"one"), of_files(), &build(), true), approval(&files(b"two"), of_files(), &build(), true));
+        assert_eq!(plain.native.as_ref().unwrap().host_runtime, Some(files(b"one").runtime));
+        assert!(plain.native.as_ref().unwrap().host_libraries.is_empty());
+        assert_ne!(plain.approval_digest(), changed.approval_digest());
+        assert_ne!(plain.approval_digest(), PlanRecord { native: Some(fake_tools()), ..build() }.approval_digest());
+        assert_eq!(approval(&files(b"one"), of_files(), &sample(), true), approval(&files(b"two"), of_files(), &sample(), true));
+        // A root whose sources name no such operation measures and binds nothing more.
+        let mut none = tools(HostNeeds::default(), None);
+        assert_eq!(none.complete(&build(), true, false).ok().unwrap().native, Some(fake_tools()));
+        assert!(none.host_measured().is_none());
     }
 
     /// R11: the kernel identity the run recorded and a fresh inventory of the installation
@@ -703,14 +723,18 @@ mod tests {
     /// A required library that cannot be found leaves the plan incomplete.
     #[test]
     fn a_missing_host_library_is_never_replaced_by_null() {
-        let missing = fake_host_libraries("approval-missing", b"").unwrap_err();
+        let missing = fake_host_inputs("approval-missing", b"", b"headers").unwrap_err();
         assert!(missing.iter().any(|d| d.message.contains("blst")), "{missing:?}");
-        let mut tools = tools(BLS, Some(Err(missing)));
+        let mut tools = tools(of_bls(), Some(Err(missing)));
         let incomplete = tools.complete(&build(), true, false).err().expect("no record without the library");
         assert_eq!(incomplete.identities, [HOST_LIBRARIES]);
         assert!(!incomplete.diagnostics.is_empty());
         // The classes that link no installed library stay complete.
         assert!(tools.complete(&build(), false, false).is_ok());
         assert!(tools.complete(&sample(), true, false).is_ok());
+        // The same holds for a runtime whose headers cannot be inventoried.
+        let mut tools = self::tools(of_files(), Some(Err(crate::prove::one(crate::codes::NATIVE_UNAVAILABLE, "no compiler"))));
+        assert_eq!(tools.complete(&build(), true, false).err().expect("no record without the headers").identities, [HOST_LIBRARIES]);
+        assert!(tools.complete(&build(), false, false).is_ok());
     }
 }
