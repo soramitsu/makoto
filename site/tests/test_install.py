@@ -1,17 +1,18 @@
-"""Offline tests for the public, piped-shell installer."""
+"""Test the piped-shell installer and optionally qualify a real toolchain archive."""
 
+import argparse
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import platform
-import re
 import subprocess
 import sys
 import tarfile
 import tempfile
 import textwrap
+import tomllib
 import unittest
 
 
@@ -155,10 +156,49 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(self.bin.parent.exists())
 
 
-def smoke_release(dist):
+def check_packaged_generator(kamotsu, home, env):
+    """Resolve the catalog pin and replay both generated sources from the moved lock and store."""
+    sys.path.insert(0, str(INSTALLER.parents[2] / "libraries"))
+    from checkout import checkout, load_sources
+
+    name = "iroha_pasta"
+    pin = load_sources(INSTALLER.parents[2] / "libraries")[name]
+    control = home / "consumer"
+    control.mkdir()
+    with tempfile.TemporaryDirectory(dir=home) as tmp:
+        upstream = Path(tmp).resolve()
+        checkout(upstream, name, pin, check=False)
+        manifest = tomllib.loads((upstream / name / "Kamotsu.toml").read_text())
+        version = manifest["package"]["version"]
+        fields = {"name": name, "version": version, **pin}
+        index = upstream / "index.toml"
+        index.write_text('format = 1\nregistry = "catalog"\n[[packages]]\n' +
+                         "".join(f"{k} = {json.dumps(v)}\n" for k, v in fields.items()))
+        digest = subprocess.check_output([kamotsu, "registry", "digest", index],
+                                         cwd=control, env=env, text=True).strip()
+        fetched = subprocess.check_output(
+            [kamotsu, "--message-format", "json", "fetch", "--index", index, "--root", name,
+             "--version", "~0.1", "--expect-index", digest], cwd=control, env=env, text=True)
+        record, = [r for r in map(json.loads, fetched.splitlines()) if r["kind"] == "fetch"]
+        if record["packages"][name] != pin or record["registry"]["versions"] != {name: version}:
+            raise AssertionError(fetched)
+
+    moved = control.rename(home / "relocated")
+    checked = subprocess.check_output(
+        [kamotsu, "--message-format", "json", "generate", "--check"], cwd=moved,
+        env={**env, "PATH": ""}, text=True)
+    result, = [r for r in map(json.loads, checked.splitlines()) if r["kind"] == "generator"]
+    if (result["outputs"] != ["src/vesta.mkt", "src/vesta.spec.mkt"]
+            or result["tool_sha256"] != manifest["generator"]["tool_sha256"]):
+        raise AssertionError(checked)
+    print(f"Installed Kamotsu resolved {name}@{version} ({pin['revision']}) and replayed both Vesta files offline.")
+
+
+def smoke_release(dist, check_registry=False):
     """Install the native release and test proof enforcement through the installed commands."""
     with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, HOME=tmp, SHELL="/bin/bash", ELAN_HOME=str(Path(tmp) / "no-lean"))
+        env = dict(os.environ, HOME=tmp, SHELL="/bin/bash", ELAN_HOME=str(Path(tmp) / "no-lean"),
+                   KAMOTSU_EVIDENCE_CACHE="off")
         subprocess.run(["sh", INSTALLER, "--from-dir", dist], cwd=tmp, env=env, check=True)
         output = subprocess.check_output(
             ["bash", "-c", '. "$HOME/.bashrc"; kamotsu new hello && cd hello && kamotsu run'],
@@ -171,6 +211,8 @@ def smoke_release(dist):
         project = Path(tmp) / "hello"
         main = project / "src/main.mkt"
         bin_dir = Path(tmp) / ".makoto/bin"
+        if check_registry:
+            check_packaged_generator(bin_dir / "kamotsu", Path(tmp), env)
         main.write_text(textwrap.dedent("""\
             fn main() uses io {
                 match read_byte() {
@@ -195,13 +237,17 @@ def smoke_release(dist):
         stale_script.write_text(f"-- @goal main::main#d.postcondition.99 sha256:{'0' * 64}\ntrivial\n")
         manifest = project / "Kamotsu.toml"
         original_manifest = manifest.read_text()
-        lean_manifest, matches = re.subn(
-            r'^proof_profile = "makoto-linear/[123]"$', 'proof_profile = "saniwa/0.1"',
-            original_manifest, flags=re.MULTILINE,
+        native_setting = 'proof_profile = "makoto-linear/3"'
+        if original_manifest.splitlines().count(native_setting) != 1 or (project / "Kamotsu.lock").exists():
+            raise AssertionError("expected an unlocked starter with the current native profile")
+        manifest.write_text(original_manifest.replace(native_setting, ""))
+        ordinary = subprocess.check_output(
+            [bin_dir / "kamotsu", "--message-format", "json", "check"], cwd=project, env=env, text=True,
         )
-        if matches != 1:
-            raise AssertionError("the starter manifest does not select the native profile")
-        manifest.write_text(lean_manifest)
+        if not any(json.loads(line).get("message") == "proof replay accepted all 1 obligations (makoto-linear/3)"
+                   for line in ordinary.splitlines()):
+            raise AssertionError(ordinary)
+        manifest.write_text(original_manifest.replace(native_setting, 'proof_profile = "saniwa/0.1"'))
         subprocess.run([bin_dir / "kamotsu", "proof-coverage"], cwd=project, env=env, check=True)
         obligations = subprocess.check_output(
             [bin_dir / "makotoc", "--message-format", "json", "obligations"],
@@ -255,7 +301,12 @@ def smoke_release(dist):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--dist":
-        smoke_release(Path(sys.argv[2]).resolve(strict=True))
+    if "--dist" in sys.argv[1:]:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--dist", type=Path, required=True)
+        parser.add_argument("--check-registry", action="store_true",
+                            help="fetch the catalog-pinned iroha_pasta and test offline generator replay")
+        args = parser.parse_args()
+        smoke_release(args.dist.resolve(strict=True), args.check_registry)
     else:
         unittest.main()

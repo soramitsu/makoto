@@ -1,0 +1,58 @@
+fn accepts(data: &[u8], at: usize, end: usize) -> bool
+    ensures result ==> at <= end <= data.len()
+    ensures at <= end <= data.len() && (forall |i in at..end| data[i] < 128) ==> result
+    ensures at < end && end <= data.len() && result ==> data[at] < 128 || 194 <= data[at] <= 244
+    ensures at < end && end <= data.len() && end as int == at as int + 1 ==> result == (data[at] < 128)
+{
+    if end > data.len() || at > end {
+        return false;
+    }
+    let mut pos = at;
+    while pos < end
+        invariant at <= pos <= end <= data.len()
+        invariant pos > at ==> data[at] < 128 || 194 <= data[at] <= 244
+        invariant pos > at && end as int == at as int + 1 ==> data[at] < 128
+        decreases end - pos
+    {
+        let lead = data[pos];
+        pos += 1;
+        if lead >= 0x80 {
+            if lead < 0xc2 || lead > 0xf4 {
+                return false;
+            }
+            let tail: usize = if lead < 0xe0 { 1 } else if lead < 0xf0 { 2 } else { 3 };
+            if tail > end - pos {
+                return false;
+            }
+            let second = data[pos];
+            if (lead == 0xe0 && second < 0xa0)
+                || (lead == 0xed && second >= 0xa0)
+                || (lead == 0xf0 && second < 0x90)
+                || (lead == 0xf4 && second >= 0x90) {
+                return false;
+            }
+            let stop = pos + tail;
+            while pos < stop
+                invariant at < pos <= stop <= end <= data.len()
+                invariant data[at] < 128 || 194 <= data[at] <= 244
+                invariant end as int > at as int + 1
+                invariant !(forall |i in at..end| data[i] < 128)
+                decreases stop - pos
+            {
+                let byte = data[pos];
+                if byte < 0x80 || byte > 0xbf {
+                    return false;
+                }
+                pos += 1;
+            }
+        }
+    }
+    true
+}
+
+
+fn main() -> u8 {
+    let good = [0xf0u8, 0x90, 0x80, 0x80];
+    let bad = [0xedu8, 0xa0, 0x80];
+    if accepts(&good, 0, 4) && !accepts(&bad, 0, 3) { 0 } else { 1 }
+}

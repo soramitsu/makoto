@@ -1,0 +1,379 @@
+# Kamotsu package management and reproducible builds
+
+**Design · 4 December 2026 · revision 3**
+
+Kamotsu selects sources, builds and proves a package, and publishes a release that anyone can verify. Revision 1 of this document proposed five changes drawn from Cargo's best-known problems, and milestones 1 to 4 delivered them. Revision 2 widened the comparison to the whole of Cargo's documented problem list, recorded three defects in the delivered code, and set out milestones 5 to 11 from two independently written positions. An adversarial review of that text then found eleven rules that a tool could satisfy while defeating their purpose. This revision replaces those rules, corrects the status claims the code did not support, and records what milestones 5 and 6 delivered. [Round 1 positions](2026-12-04-kamotsu-round1-positions.md) · [Round 2 review and closure](2026-12-04-kamotsu-round2-review.md) · [Toolchain reference](../../kotowari/05-toolchain.md)
+
+A successful compilation proves the program Kamotsu selected. It says nothing about whether the developer tested the checkout they meant to test, whether CI built the plan a reviewer approved, or whether the release a user installs is the one that was verified. The design makes each of those three independently checkable.
+
+## Rules
+
+Each rule is written so that a test can fail it. The status column says where the rule stands today.
+
+| # | Rule | Status |
+| --- | --- | --- |
+| R1 | **One graph.** `plan`, `why`, the compiler and the verifier build the dependency graph with the same code, and one invocation reads each source once. Two invocations share nothing, which is why approving a plan is a separate rule (R11). | Delivered, milestone 1 |
+| R2 | **A root is its own universe.** What a root selects, grants and proves depends on its manifests and locks. It is unaffected by other workspace members, the working directory, the environment and user-level configuration. | Delivered, milestones 2 and 5 |
+| R3 | **Nothing ambient.** Every process Kamotsu starts has a stated list of inputs. The environment, working directory, home directory, locale, time zone and umask can change where data is stored, how many jobs run and how output is displayed. None can change a plan digest, an executable byte or a verdict. | Inventory and hostile-environment test delivered, milestone 5. Two host libraries of checked builds are still outside every digest |
+| R4 | **No package code runs to discover a graph.** Manifests are data, and planning executes nothing a package supplies. Compilation replays each pinned WebAssembly generator with declared inputs and outputs, and every verifier replays it again. | Delivered, milestone 4 |
+| R5 | **Sources are identified by content.** A dependency is a Git commit with a tracked-file digest, and every object is checked against its pin whoever served it. Network access needs `--online`. | Delivered, milestone 3, bound to the recorded origin. Mirror selection in milestone 10 |
+| R6 | **One source per package name in a root, one owner per module.** A conflict names both declarations and both routes. Kamotsu never links two versions of one package. | Delivered, milestones 1 and 4. A conflict between two registries still names one parent, milestone 7 |
+| R7 | **A declaration without a range selects nothing.** In a registry resolution a path-only dependency needs a version that someone reviewed: a pin the lock already holds, a range in the root manifest, or an exact `--pin` on the command. Anything else is refused, however many candidates exist. | Delivered, milestone 6 |
+| R8 | **Resolution is decided by authenticated facts.** An authenticated release that cannot be used is bypassed and reported, on success as well as on failure. A release that cannot be read leaves the resolution undecided, and one that fails authentication aborts it. Neither is a reason to select an older release. | Delivered, milestone 6 |
+| R9 | **History does not change under a lock.** A newer snapshot keeps every record of the reviewed one at the same commit, digest and origin. Yanks and advisories are the only permitted changes. | Delivered, milestone 6: locked records always, the whole previous snapshot when it is supplied. Signed checkpoints in milestone 10 |
+| R10 | **A local replacement is total or refused.** `--replace NAME=PATH` rebuilds the graph from the root through the replacement's own manifest and takes over every edge to that package, or stops before compiling. A replaced plan writes no lock and cannot be released. | Delivered, milestone 5 |
+| R11 | **The approved plan is the plan that runs.** `--expect-plan` compares one approval digest that binds the source plan and the measured identity of every external tool the command may run. A difference is refused before any proof search, generator run or compilation. | Delivered, milestone 5. The proof run measures the Lean kernel a second time |
+| R12 | **A generation's name certifies its bytes.** Publication reuses an identical generation, refuses a divergent one and never rewrites one. `target/release` moves by one atomic switch, and the previous generation stays for its readers. | Delivered, milestone 6. Reader leases in milestone 9 |
+| R13 | **Caches cannot change a verdict.** A cached witness saves search only after it replays. Verification reads the supplied bundle. Collection respects leases. Two valid witnesses for one goal still give different evidence bytes, so byte-identical evidence also needs deterministic selection. | Verdicts delivered, milestone 2. Deterministic selection, sources and generations in milestone 9 |
+| R14 | **A package refers only to what it declares.** Every resolved reference to a module, imported or written with a qualified name, must be owned by the package or by a dependency it declares. A private dependency's types cannot appear in a public declaration. | Milestone 7 |
+| R15 | **Versions are claims the tool checks.** `compat` decides from the complete public surface whether a new version can replace an old one, and answers `unknown` when it cannot decide. `test --bounds` proves each declared floor. | Milestone 8 |
+| R16 | **Configurations are packages.** A variant is a separately named root with its own manifest, grants, lock and Ofuda. No declaration can switch code on or off in another package. | Adopted. Needs no mechanism |
+| R17 | **Updates are reviewed diffs.** A preview shows source, edge, policy, capability and advisory changes, bypassed candidates and downgrades. Applying needs the proposal digest and the unchanged starting lock. | Preview and apply delivered, milestone 3. A first `fetch` has no preview and checks the supplied index digest. Advisories, bypasses and downgrades delivered, milestone 6. Signed reviews in milestone 10 |
+| R18 | **Publication is one reviewed change to a checkpoint, and installation never resolves.** A workspace publishes its eligible packages together or none of them. `tool install` verifies and installs the bytes the checkpoint binds. | Milestones 10 and 11 |
+
+## What to learn from Cargo
+
+Severity is for Makoto. **Critical** means the problem can cross a trust or artifact-identity boundary. **High** means it can change the program, a contract or a reproducibility claim. **Medium** costs development time.
+
+### Selecting sources
+
+| Cargo problem | Severity | Kamotsu |
+| --- | --- | --- |
+| Building two workspace members together gives a shared dependency the union of the features each requested separately. The issue has been open since 2017 and the per-package mode is nightly only. [Issue #4463](https://github.com/rust-lang/cargo/issues/4463) · [Feature unification tracking](https://github.com/rust-lang/cargo/issues/14774) | High | R2. Each root is planned alone and a workspace schedules the plans. Delivered. |
+| Features are additive switches. Mutually exclusive back ends are awkward, and *n* features give 2ⁿ combinations of which Cargo tests one. [Cargo features](https://doc.rust-lang.org/cargo/reference/features.html) · [Issue #2980](https://github.com/rust-lang/cargo/issues/2980) | High | R16. A proof-first language cannot publish a configuration nobody proved. A variant is a package, so the set of configurations is the set of roots the publisher released. |
+| Two incompatible versions of one crate can be linked together with distinct type identities. [Version-incompatibility hazards](https://doc.rust-lang.org/cargo/reference/resolver.html#version-incompatibility-hazards) | High | R6. Delivered. Separate roots may differ. |
+| A library's committed lock is ignored by its consumers, so its CI can pass on a closure nobody else gets. [Cargo FAQ](https://doc.rust-lang.org/stable/cargo/faq.html#why-have-cargolock-in-version-control) | High | Each consumer pins and proves its own linked closure. R15 adds evidence for the range the author advertised. |
+| Normal resolution prefers the newest eligible version, so a declared minimum can go untested for years. Testing minimums needs a nightly flag. [Issue #5657](https://github.com/rust-lang/cargo/issues/5657) · [Direct minimal versions](https://doc.rust-lang.org/cargo/reference/unstable.html#direct-minimal-versions) | High | R15, `test --bounds`. Go builds the declared minimums by construction. Kamotsu keeps newest-first selection and proves both ends of the range. Milestone 8. |
+| The compiler version is outside the lock. `rust-version` is a minimum, and the toolchain file belongs to rustup and is found by walking up from the working directory. [Rust-version resolution](https://doc.rust-lang.org/cargo/reference/resolver.html#rust-version) · [rustup overrides](https://rust-lang.github.io/rustup/overrides.html) | High | The manifest names an exact Makoto version and the proof lock binds the toolchain build. Delivered. R11 adds the native tools. |
+| A `[patch]` can be left unused by a version mismatch or an existing lock, and Cargo's own walkthrough tells the developer to check. One report describes `cargo update` leaving an unused path patch without a warning. [Overriding dependencies](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#testing-a-bugfix) · [Issue #12464](https://github.com/rust-lang/cargo/issues/12464) | High | R10. Milestone 5. |
+| `cargo update` with no argument re-resolves the whole graph. `cargo update SPEC` targets one package and `--precise` chooses its version, and reproducing a historical resolution is an open request. Lock merge conflicts are common enough for the FAQ to mention. [Issue #5221](https://github.com/rust-lang/cargo/issues/5221) · [Cargo FAQ](https://doc.rust-lang.org/cargo/faq.html) | Medium | `update NAME` holds every unrelated pin, and nothing changes without a preview and its digest. Both locks have one canonical byte form. `--locked` rejects a stale proof lock, and an unlocked release rewrites it. Delivered, milestones 3 and 4. |
+| Resolver errors can blame the wrong requirement. [Issue #16393](https://github.com/rust-lang/cargo/issues/16393) | Medium | A conflict prints both manifest fields, ranges and routes. Delivered. R8 adds the rejected candidates and their reasons. |
+| A type from an implementation dependency can leak into a public API, and the lint that would catch it is unstable. [Public dependencies](https://doc.rust-lang.org/cargo/reference/unstable.html#public-dependency) | High | R14. Today Kamotsu is worse than Cargo here: every transitive module is importable by its plain name. Milestone 7. |
+
+### Building and reusing work
+
+| Cargo problem | Severity | Kamotsu |
+| --- | --- | --- |
+| A build script or procedural macro is host code with the developer's privileges. Typosquats uploaded build scripts that attempted exfiltration in 2023, and a compromised `arrayref` release used one to fetch a payload in August 2026. [Issue #5720](https://github.com/rust-lang/cargo/issues/5720) · [2023 postmortem](https://blog.rust-lang.org/inside-rust/2023/09/01/crates-io-malware-postmortem/) · [arrayref incident](https://blog.rust-lang.org/2026/08/20/supply-chain-attack-on-arrayref/) · [Sandboxing goal](https://goals.rust-lang.org/2024h2/sandboxed-build-script.html) | Critical | R4. Delivered. SwiftPM sandboxes its plug-ins the same way. Procedural macros and native library discovery stay out of scope until the compiler has a proof model for them. |
+| Freshness depends on timestamps and on what a build script chose to report. Content checksums are nightly only. Diagnosing a rebuild means enabling logging beforehand, and the request for an explanation has been open since 2016. [Change detection](https://doc.rust-lang.org/cargo/reference/build-scripts.html#change-detection) · [Issue #2904](https://github.com/rust-lang/cargo/issues/2904) · [Checksum freshness](https://github.com/rust-lang/cargo/issues/14136) | High | Content digests and a record of the latest attempt for each root. `why --rebuild` explains that run after the fact. Delivered. |
+| `cargo tree` approximates the graph a build uses. [Cargo tree](https://doc.rust-lang.org/cargo/commands/cargo-tree.html#feature-unification) | Medium | R1. Delivered. |
+| Every worktree rebuilds and stores the same intermediates, and `target/` grows without collection. [Cross-workspace cache goal](https://goals.rust-lang.org/2026/cargo-cross-workspace-cache.html) · [Target directory size goal](https://goals.rust-lang.org/2026/target-dir-size.html) | Medium | R13. Proof witnesses are shared with a byte budget. Source objects are still per control directory. Milestone 9. |
+| An editor check waits behind another command that holds the build-directory lock. [Issue #4282](https://github.com/rust-lang/cargo/issues/4282) · [Target-dir locking](https://blog.rust-lang.org/inside-rust/2026/01/07/this-development-cycle-in-cargo-1.93/#target-dir-locking) | Medium | Witnesses use per-key leases. Release generations get reader leases in milestone 9. |
+| The directory Cargo is started from selects which `.cargo/config.toml` files apply, and environment variables can swap the compiler wrapper and flags. [Configuration](https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure) | Critical | R3. Native commands already run with a cleared, fixed environment. Milestone 5 states the list and tests a hostile environment. |
+| `cargo vendor` gives sources and a configuration snippet. It cannot reproduce an executable by itself. [Cargo vendor](https://doc.rust-lang.org/cargo/commands/cargo-vendor.html) | High | A pinned release ships its sources, and a verifier rehashes them offline and rebuilds the artifact. Delivered. |
+| Absolute paths, including the home directory, end up in binaries and debug information. [RFC 3127](https://rust-lang.github.io/rfcs/3127-trim-paths.html) | High | A release builds twice in fresh directories and compares the bytes, and a second checkout at another path produced an identical executable, Ofuda and evidence. Delivered, milestone 2. |
+
+### Registry and supply chain
+
+| Cargo problem | Severity | Kamotsu |
+| --- | --- | --- |
+| A `.crate` archive has a rewritten manifest and best-effort repository metadata. Reviewing the repository does not establish what the archive contains. [Package format](https://doc.rust-lang.org/cargo/commands/cargo-package.html#cargo_vcs_infojson-format) | Critical | R5. The source is the commit. Delivered. |
+| Names are flat. A prefix confers no ownership and misspellings keep selecting malware. [Namespaces RFC](https://rust-lang.github.io/rfcs/3243-packages-as-optional-namespaces.html) · [rustdecimal, 2022](https://blog.rust-lang.org/2022/05/10/malicious-crate-rustdecimal/) · [faster_log, 2025](https://blog.rust-lang.org/2025/09/24/crates.io-malicious-crates-fasterlog-and-asyncprintln) | Critical | A dependency names its registry and a name has one origin in a snapshot. R9 stops the origin from moving. Owner scopes and reserved look-alike spellings come with the signed registry in milestone 10. |
+| A consumer has no publisher signature over what it downloads. Archive bytes can be checked against a trusted checksum, but a mirror's freshness and the publisher's identity need separate authentication. [Trusted publishing RFC](https://rust-lang.github.io/rfcs/3691-trusted-publishing-cratesio.html) · [Mirroring goal](https://goals.rust-lang.org/2026/mirroring.html) | Critical | Today a reviewer authenticates a snapshot by its digest, and every object is checked against its pin whoever served it. Publisher keys and signed snapshots are milestone 10. |
+| A release from a taken-over account reaches every fresh resolution at once. The malicious `arrayref` versions were live for under two hours. Cargo added a publish-age cooldown in 1.100. [arrayref incident](https://blog.rust-lang.org/2026/08/20/supply-chain-attack-on-arrayref/) · [Cooldown](https://github.com/rust-lang/cargo/pull/17335) | Critical | A root never follows a live index. A new release reaches it through a snapshot whose digest someone reviewed. An update is previewed and applied by digest, and a first `fetch` checks the index digest the operator supplies. Delivered, milestone 4. |
+| A version's bytes are fixed only by the registry's good behaviour. A forum report describes a deleted version republished with other contents. [Report](https://internals.rust-lang.org/t/published-crate-versions-are-not-immutable-and-have-changed/22917) | Critical | R9. Go's checksum database is the model: a version's bytes never change. Milestone 6 checks it between two snapshots, and signed numbered snapshots in milestone 10 make it a property of the registry. |
+| A locked vulnerable version keeps building after a yank, and advisories live in separate tools. [Cargo yank](https://doc.rust-lang.org/cargo/commands/cargo-yank.html) · [RustSec](https://rustsec.org/) | High | Locked yanks stay reproducible. `audit --index` reports locked releases that a snapshot yanks or advises against. Milestone 6. |
+| Who reviewed a dependency change is recorded outside Cargo, if at all. [cargo-vet](https://mozilla.github.io/cargo-vet/) | High | R17. The preview already prints policy and capability changes. Signed reviews are milestone 10. |
+| Any dependency can read files or open sockets, and the tools that restrict it are third-party and partial. [cackle](https://github.com/cackle-rs/cackle) | Critical | Capabilities are denied unless a package's manifest grants them, and a policy sets the ceiling for the linked program. Delivered before this design. |
+
+### Versions, publication and installation
+
+| Cargo problem | Severity | Kamotsu |
+| --- | --- | --- |
+| Compatibility is the maintainer's judgment. A study of the top 1,000 crates found that 17% had shipped at least one release that broke the promise. [SemVer guidance](https://doc.rust-lang.org/cargo/reference/semver.html) · [Study](https://predr.ag/blog/semver-violations-are-common-better-tooling-is-the-answer/) | High | R15. Elm derives the bump from a type diff and cannot see a change in behaviour. Makoto has public contracts the compiler understands, so it can. Milestone 8. |
+| Publishing a workspace can leave part of it public after a server failure. [Cargo 1.90 notes](https://doc.rust-lang.org/stable/cargo/CHANGELOG.html#cargo-190-2025-09-18) | High | R18. Milestone 10. |
+| Until Cargo 1.100, `cargo install` ignored the packaged lock unless `--locked` was given. It still compiles from source, and prebuilt binaries come from a third-party tool with optional signatures. [Issue #7169](https://github.com/rust-lang/cargo/issues/7169) · [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) | High | R18. Milestone 11. |
+
+### What other package managers got right
+
+| Lesson | Where Kamotsu uses it |
+| --- | --- |
+| Go's checksum database fixes the bytes of every version, so an untrusted proxy cannot substitute content. [Go modules reference](https://go.dev/ref/mod) | R5 and R9 |
+| Go selects the highest minimum that any module in the graph requires, so lower bounds are exercised when nothing asks for more. One author's floor can still go untested. [Go modules reference](https://go.dev/ref/mod) | R15, `test --bounds` |
+| Elm diffs the public API and dictates the version bump. | R15, `compat`, extended from types to contracts |
+| pnpm keeps one content-addressed store and lets a package see only the dependencies it declares. [pnpm motivation](https://pnpm.io/motivation) | R13 and R14 |
+| Bazel and Nix key every action by the content of declared inputs. [Bazel hermeticity](https://bazel.build/basics/hermeticity) | R3 and R11 |
+| SwiftPM runs build plug-ins in a sandbox with declared outputs and no network. [SE-0303](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0303-swiftpm-extensible-build-tools.md) | R4 |
+| Deno grants a program no access without an explicit permission. [Deno security](https://docs.deno.com/runtime/fundamentals/security/) | Capability grants and the policy ceiling |
+| Cargo lets a dependency name its registry, which fixes where it is looked up. An omitted registry selects the default. [Cargo registries](https://doc.rust-lang.org/cargo/reference/registries.html) | Kept and made mandatory. A registry edge always names its registry |
+
+## Defects the review found in milestones 1 to 4
+
+| Defect | Evidence | Fix |
+| --- | --- | --- |
+| A successful release can leave stale or damaged bytes published. When `target/releases/<Ofuda digest>` already exists, publication checks only the source sidecar and discards the staged release. Independent verification still catches the difference. | `crates/kamotsu/src/release.rs`, `publish_release` | Fixed in milestone 6 (R12). The whole generation is compared and a divergent one is refused. |
+| Registry resolution turns a path-only dependency into the requirement `*`. A fresh solve can give Norito a new SHA-2 major although Norito's manifest names no version at all. | `crates/kamotsu/src/sources/registry.rs`, `add(dep, "*", …)` | Fixed in milestone 6 (R7). |
+| The digest that `plan --release` prints leaves the compiler, linker, SDK and inspector unresolved. Two machines with different native tools print the same digest, so it cannot be what CI approves for a native build. | `crates/kamotsu/src/package/plan.rs`, `PlanInputs::digest` · `crates/kamotsu/src/commands/plan.rs`, `"status": "unresolved"` | Fixed in milestone 5 (R11). The approval digest binds the measured recipe and the Lean kernel. |
+
+Two gaps are usability rather than soundness. An editable binary cannot depend on a registry library, because the editable loader rejects registry edges and the first `fetch` refuses a directory that holds a `Kamotsu.toml`. And the solver commits to versions before it builds the checked graph, so a newest release that needs another toolchain fails the resolution although an older release would work. Milestones 7 and 6 fix them.
+
+## What the developer sees
+
+```text
+$ kamotsu --package libraries/iroha why sha2
+…
+21 paths from iroha
+  iroha → sha2
+  iroha → ed25519_dalek → sha2
+  iroha → iroha_data_model → sha2
+  iroha → norito → sha2
+Showing 4 paths. Use --all-paths for the complete list.
+```
+
+| Operation | Contract | Milestone |
+| --- | --- | --- |
+| `kamotsu plan [--release]` | Show the root, sources, edges, effective policy and its origin, proof profile, target recipe and required steps. Report missing inputs and conflicts with manifest locations. Planning runs no prover, compiler back end, generator or network request. | 1 |
+| `kamotsu why <package>` | Explain the selected source and every path from the root. On a conflict show both chains, each declaring location and the incompatible requirements. | 1 |
+| `kamotsu why --rebuild <step>` | Read the last recorded attempt. Show the changed named input, both digests and the first affected step. | 2 |
+| `kamotsu update <package> --preview`, `--apply DIGEST` | Show old and new source identities, changed edges, policies and capability grants. Applying needs the same starting lock and the reviewed proposal digest. | 3 |
+| `kamotsu fetch --index FILE`, `registry digest FILE` | Resolve version ranges against a reviewed snapshot and pin the result. | 4 |
+| `kamotsu generate [--check]` | Rerun the pinned generator and compare its outputs with the package sources. | 4 |
+| `--replace NAME=PATH` on `plan`, `why`, `check`, `build`, `test`, `run` | Use the checkout at `PATH` for every edge to `NAME` in this root, and print the old and new digests and each affected declaration. Several replacements apply together. Refuse when the name differs, when the final graph does not reach the replacement, when an edge cannot accept it, and with `--workspace`. | 5 |
+| `--expect-plan DIGEST [--plan-file FILE]`, `plan --resolve-tools`, `plan --emit FILE [--for CLASS]` | `plan` prints the approval digest for each class of command. The command recomputes its plan and refuses before proving when the digest differs. An emitted plan file is a diagnostic aid that must itself hash to the expected digest. With it the refusal names the first changed input. | 5 |
+| `kamotsu registry diff OLD NEW` | Check that the newer snapshot extends the older one and list additions, yanks and advisories. | 6 |
+| `kamotsu audit --index FILE` | Report locked releases that the snapshot yanks or advises against. | 6 |
+| `--pin NAME=VERSION` and `--previous-index OLD` on `fetch` and `update` | Bind a path-only dependency to an exact reviewed version. Check every record of the previous snapshot for rewritten history. | 6 |
+| `kamotsu fetch --index FILE` beside an editable `Kamotsu.toml` | Pin registry dependencies for a package under development. | 7 |
+| `kamotsu compat --from OLD --to NEW`, `kamotsu test --bounds` | Decide whether a new version can replace an old one. Prove each declared floor. | 8 |
+| `kamotsu cache status`, `cache gc --budget BYTES [--dry-run]` | Report and collect the shared stores without touching a leased object. | 9 |
+| `kamotsu review sign`, `publish --workspace --prepare`, `publish --apply DIGEST` | Endorse an update. Stage and expose a set of packages in one step. | 10 |
+| `kamotsu tool install SCOPE/NAME@VERSION` | Verify a published release under the installer's policy and switch a versioned launcher. | 11 |
+
+Use `--message-format json` for CI and editors. Display paths, timings and cache-hit status stay outside every plan identity.
+
+## Resolution and lock behavior
+
+**One graph per root.** Record a node for each selected package and a directed edge for each declaration. Each edge keeps the declaring package, manifest field and source location, the requested source or version, the selected identity and the reason. Resolve a relative path from the declaring manifest. Snapshot source bytes once, then give the graph and those bytes to the library checks and the linker. A failed resolution keeps enough of the graph to explain a missing package, a cycle or a conflicting source. [Package loader](../../crates/kamotsu/src/package.rs) · [Manifest format](../../crates/ofuda/src/manifest.rs)
+
+**One source per name.** Makoto exposes modules by plain names, so loading two versions of a library would need package-qualified module, goal and certificate identities throughout the language. A diamond that selects two sources reports both paths. Separate roots may select different versions.
+
+**Exact sources first.** Each Git pin carries an origin, a full revision and a tracked-file digest that includes file modes and paths. Kamotsu separately computes its inventory of recognized sources, manifests, policy and proofs over the linked closure, and records both. A pinned root lives in a control directory with a canonical `Kamotsu.sources.lock` and an `objects/` directory. Ordinary builds read and rehash local objects with Git absent. [Pin catalog](../../libraries/sources.toml) · [Source inventory](../../crates/ofuda/src/inventory.rs)
+
+**Registry ranges.** A manifest binds a registry dependency to a registry name and a version requirement. The resolver tries higher versions first and backtracks. A targeted update holds unrelated pins. A yanked release that is already locked stays reproducible. The source lock stores the index digest, the selected versions, the Git pins and the original requirements, and a portable verifier rechecks them offline. [Registry format](../../kotowari/05-toolchain.md#registry-version-ranges)
+
+**Unranged edges (R7).** A path-only declaration states no version, so it cannot select one. Inside a registry resolution the dependency it names must be bound to a version someone reviewed: the pin the lock already holds, a range that the root manifest declares for that package, or `--pin NAME=VERSION` on the `fetch` or `update` that creates the selection. A range from another package does not speak for the path-only declarer. The number of candidates does not either: when the release an author developed against is yanked, the only eligible release left can be a new major. An unbound edge refuses the whole resolution and names every path-only declaration, the eligible versions and both remedies. The solver never picks an older version of the declaring package to avoid the question, and a pin that the final selection does not use is refused. Publication will reject path-only edges outright, which ends the case for packages published under these rules.
+
+**Admissible candidates (R8).** The solver authenticates a candidate's index record, commit and tracked tree before it reads the manifest, and keeps three outcomes apart. A candidate that is authenticated and unusable is bypassed and the next one is tried. It is unusable when it names another toolchain version, when it owns a module that a selected package already owns, or when it is a binary where a library is needed. A candidate whose objects are not available leaves the resolution undecided. The command stops and says what to acquire, because otherwise a machine with a partial cache would lock an older release than a machine with a full one. A candidate whose bytes fail their digest aborts the resolution, because an older release is no answer to a corrupted or substituted one. Every bypass is printed and recorded on success as well as failure. An update that would move a package below its locked version is labelled a downgrade in the proposal the reviewer approves.
+
+**Continuity (R9).** `registry diff OLD NEW` accepts additions, yanks and advisories and rejects a changed commit, a changed digest, a removed record or a moved origin. A source lock holds the digest of the snapshot it was resolved against and the records it selected. `update` and `fetch` therefore always check the locked records. With `--previous-index OLD`, where `OLD` must hash to the digest in the lock, they check every record, including the newer version an update is about to select. Each command states which of the two it checked. That is all two snapshots can establish. An unchanged origin URL shows that the spelling did not move, and says nothing about the owner. A first `fetch` has nothing to compare with except the index digest the operator supplies. Signed, numbered checkpoints with consistency proofs make continuity a property of the registry in milestone 10.
+
+**Local replacement (R10).** `--replace sha2=../sha2-fix` snapshots the replacement once. All replacements on a command apply together. Kamotsu rebuilds the graph from the root, takes a replaced package's edges from the replacement's manifest and drops whatever is no longer reachable. Then it checks the result. The replacement must declare the same package name, be a library for the same toolchain, satisfy every incoming range, keep module ownership unique, create no cycle and be reachable. A replacement that the final graph does not use is refused. In a pinned root every surviving dependency must be another replacement or a pin the lock already holds that satisfies the declared requirement, so a replacement that needs a newer major than the lock holds is refused with the edge named. Nothing is acquired or resolved. The digest of a replaced plan binds each replacement's name, the identity it displaced and its own identity, so it differs from the unreplaced plan even when the bytes are equal. A replaced plan writes neither lock and is refused by `--release`, `prove`, `fetch`, `update`, `bundle` and `--workspace`. Promotion to a real dependency goes through a pin and a reviewed update. One limit remains in a pinned root: a path dependency that the replacement declares is resolved by its package name against the lock, and the path it wrote is not checked against the catalog layout.
+
+**Editable roots with registry dependencies (milestone 7).** `fetch --index FILE --expect-index DIGEST` beside an editable manifest writes a source lock that records the editable root, its declarations and the exact transitive pins. Editing a function changes the plan. Editing a dependency declaration needs a new resolution. Publication freezes the root into an exact source object.
+
+## Execution, reuse and verification
+
+**Plan approval (R11).** The source plan digest covers the schema version, the logical root and operation, the sorted source nodes and edges, the effective policies, the toolchain build, the proof profile and the recipe name. A locked build also binds its lock inputs. It is the same on every host. It is not enough to approve a command, because commands run external tools that the source plan does not name. `test --native` compiles harnesses with the host compiler even on a library. `check`, `run` and `test` run Lean when the profile in effect is `saniwa/0.1`. So `--expect-plan` compares an approval digest: the digest of a record that holds the source plan digest and, for each external tool, either its measured identity or an explicit statement that this command never runs it. The native entry is the measured recipe: compiler, linker, SDK inputs, inspector, fixed environment and arguments. The kernel entry is the Lean installation the replay would use. A tool that the command needs and cannot measure makes the plan unapprovable. `plan` prints the approval digest for each class of command. The expected digest belongs in CI configuration that the change under review cannot edit. The command recomputes the plan from the snapshots it is about to compile and compares. A plan file written by `plan --emit` only helps the refusal name the first changed input, and it is used only when it hashes to the expected digest, so yesterday's file cannot approve today's sources. The generated C receives its actual digest when emission runs, and the execution record keeps the bytes each step consumed. Measuring costs time, about 2 seconds for the native recipe and about 8 for the Lean kernel on a debug toolchain, so `plan` measures only with `--resolve-tools` or when `--emit` or `--expect-plan` needs an identity, and otherwise names what each class still needs. An executing command always measures what its class requires. The native recipe is measured once for the process, so the command builds with the tools it approved. One limit remains: the proof run measures the Lean kernel again, so a kernel replaced between the two measurements is recorded in the Ofuda and is not refused.
+
+**Nothing ambient (R3).** Inputs are stated per process. Kamotsu itself reads `KAMOTSU_JOBS`, `KAMOTSU_EVIDENCE_CACHE`, `KAMOTSU_WITNESS_CACHE_BYTES`, `XDG_CACHE_HOME` and `HOME`, and `plan` prints their effective values and origins outside the digest. The first inventory missed five more inputs: `ELAN_HOME`, the two Saniwa timers `SANIWA_PRODUCER_SECONDS` and `SANIWA_TEST_WATCHDOG_MS`, `MAKOTO_BLST_PREFIX`, and Git found through `PATH`. The toolchain reference now lists every input with what it can change. Most can change availability only. `ELAN_HOME` selects a Lean installation that is authenticated against the pinned distribution and whose identity is in the approval digest. The timers can turn an obligation inconclusive and cannot change accepted evidence. Git output is rehashed against the pin. Native tools run from fixed paths with a cleared environment. Two inputs are still open. `MAKOTO_BLST_PREFIX`, with its fallback search of Homebrew and `/usr/local`, and a fixed OpenSSL path supply host libraries to checked builds of programs that use the BLS or TLS host operations. They can change that executable and are in neither digest, so R3 does not yet hold for those programs. The umask can change published file modes and never a byte. The regression plans one package under two environments that differ in every listed input and requires equal digests, then releases it under both. It compares executable bytes and verdicts in every case, and the Ofuda and evidence only when both runs start from empty caches, for the reason given under R13. [Inputs outside the plan](../../kotowari/05-toolchain.md#23-inputs-outside-the-plan)
+
+**Shared proof witnesses (R13).** For `makoto-linear/3`, a candidate witness is keyed by toolchain and producer version, profile, regenerated base, obligation ID and goal digest. A cached witness saves search only after it replays against the verifier-selected goal. A corrupt entry is discarded. A corrupt witness supplied to `verify` causes refusal. Replay makes a cached witness safe. It does not make it unique: doubling the weights of a valid linear contradiction gives a second valid witness, and a cache that holds it supplies different evidence bytes, and so a different Ofuda, for the same plan. A verdict cannot change this way. A claim of byte-for-byte reproduction can. Milestone 9 makes selection deterministic. The producer writes witnesses in one normal form, and a release that claims to reproduce an earlier one is given that release's evidence digests and treats any other cached candidate as a miss. The regression holds two valid witnesses for one goal. [Native base and certificate](../../crates/kamotsu/src/native_proof/mod.rs)
+
+**Checked generations (R12).** A release is staged and compared, under the writer lock, with any existing generation of the same Ofuda digest: the complete inventory without following links, entry types, executable bits and bytes. An identical generation is reused untouched. A divergent one is a directory that does not hold the bytes its name certifies, and the release is refused with the first differing path named. Nothing is rewritten, because a reader may already have opened that generation. The operator removes the directory and releases again. `target/release` moves by one atomic rename. The generation it pointed to before stays until the next publication, and the report names the immutable `target/releases/<digest>` path so that a verifier or installer can pin it. Reader leases replace the keep-one rule in milestone 9. A release still replays the complete linked program, checks each dependency's policy in its own scope, and builds the executable twice in fresh directories. [Release](../../crates/kamotsu/src/release.rs) · [Independent verification](../../crates/kamotsu/src/verify.rs)
+
+**Shared storage (milestone 9).** One user-owned content store holds source trees and witness candidates. Writers stage privately, lock per object and install atomically. `cache gc --budget BYTES` honours registered offline roots, installed tools, current releases and live reader leases, and reports the retained excess when the budget is too small. Private build scratch stays per invocation.
+
+**Pinned releases.** A pinned release writes a version 2 Ofuda with the canonical source lock digest and ships the lock and tracked objects in `<name>.sources/`. Its verifier regenerates the graph from the bundled manifests, rehashes every tracked file and checks the linked inputs before proof replay and artifact reproduction. `--expect-source-lock` supplies an independently reviewed digest.
+
+## Versions as checked claims
+
+**Direct references and visibility (R14, milestone 7).** A package may refer to modules that it owns or that a package in its `[dependencies]` owns. The check runs on every resolved reference and follows aliases and unfoldable definitions, so a qualified name such as `Bmod::f()` cannot pass a rule that looked only at imports. The diagnostic names the reference, the owning package and the manifest that should declare it. An edge is private unless the manifest says `visibility = "public"`, and a type, constant or predicate from a private dependency cannot appear in a public declaration. Enforcement is versioned: an existing manifest keeps today's behaviour until it opts in, and publication requires the strict form. The 28 Iroha packages are measured first, and their manifests gain the missing direct edges.
+
+**Compatibility (R15, milestone 8).** `kamotsu compat --from OLD --to NEW` extracts the typed public surface of both versions before field visibility disappears and constants inline: exported names, signatures and reference modes, public construction and exhaustive matching, constant values, public specification functions and lemmas, modules owned, capabilities granted and the declared policy. A structural break is `incompatible`. The comparison covers complete typed entries: ghost parameters and parameter refinements, the entry state that `old` names, results, the final state of mutable referents, frames and the effects of each callable. For a changed contract it generates ordinary obligations over both frozen definitions, for every old input `x` and outcome `y`:
+
+```text
+Pre_old(x)                   ⇒ Pre_new(x)
+Pre_old(x) ∧ Post_new(x, y)  ⇒ Post_old(x, y)
+effects_new                  ⊆ effects_old
+```
+
+These three lines are necessary and not sufficient, and the review gave two pairs of versions that satisfy them. Changing a public specification function `rate(x)` from `x` to `x + 1` leaves every signature and implication intact and breaks a client that unfolds `rate(0)`. Narrowing the result of `pick()` from `{0, 1}` to `{1}` satisfies both implications and invalidates the old sealed example `pick() == 0`. So `compat` also proves every public unfoldable specification function equal to its old definition on the old domain, rechecks termination measures and policy, and replays the old version's sealed examples against the new one. An obligation it cannot state or prove yields `unknown`. The result is `compatible`, `incompatible` or `unknown`, and only `compatible` is evidence. A certificate binds both frozen closures, the baseline and the checker schema, so a genuine certificate for one pair of versions cannot be attached to another pair. A new module is a compatible change that can still collide in a consumer's root, so the report lists added module names and each consuming root rechecks ownership before it substitutes. The claim covers expressed contracts. Timing and behaviour that no contract mentions still need a human.
+
+**Floors (R15).** `kamotsu test --bounds` proves the root with each direct dependency forced to the inclusive floor its range states, then with all floors together, and keeps the individual and joint locks it tested. A range without a floor, such as `*`, cannot be published. A missing floor, an unsatisfiable assignment or a failed proof blocks publication of that range.
+
+**What the resolver does with this.** `update --preview` labels every proposed upgrade as certified compatible, certified incompatible or unchecked, from certificates that are replayed against the two versions they name. Publication enforces the version bump the certificate supports. A policy key can require certified upgrades. Making certification mandatory for every automatic selection is deferred until the catalog libraries carry certificates, because until then it would refuse every upgrade.
+
+## Registry, review, publication and installation
+
+These are milestones 10 and 11 and depend on one decision the owner has to make: the trust root.
+
+Each scope has a stable identity with delegated publisher keys. Registration reserves case-folded and hyphen/underscore-equivalent spellings. Ownership transfers and key rotations are signed and public. A publisher signs the coordinate, version, commit, tracked tree and release descriptor. Mirrors serve digest-addressed objects and signed, numbered checkpoints under a trust root the consumer pins. A consumer refuses a checkpoint older than the one it last accepted for new selections, and refuses two checkpoints that carry the same number. A signed yank excludes new selections. A signed advisory or key revocation can block deployment under the consumer's policy while historical reproduction from exact locks stays possible, and installation needs revocation information newer than the release. Signatures reuse Ofuda's detached-signature format and the reviewer keys that verifier policies already name.
+
+`review sign PROPOSAL` endorses the starting lock, the proposed lock, the diff, the advisory snapshot and the review policy. `update --apply DIGEST --review FILE` checks the reviewers and compares the starting lock under a file lock. A new capability grant or a weaker policy needs a reviewer other than the publisher. An update endorsement never satisfies an interface attestation and never discharges a proof.
+
+`publish --workspace --prepare` freezes exact sources, rejects path-only edges, runs `compat` against the previous release and `test --bounds`, and verifies every advertised release. Each package states where it may be published, so a private fixture in the workspace is never exposed by accident, and the eligible set is published together. Two digests with separate domains keep the index and a release from hashing each other. A source lock binds the source-selection snapshot: coordinates, commits and tracked trees. A signed publication checkpoint binds its predecessor and one envelope for each release, holding the coordinate, the selection digest, both locks, the Ofuda, the evidence and the artifact identities. `publish --apply DIGEST` moves the checkpoint with one compare-and-swap. An interruption leaves it wholly old or wholly new, and a retry is idempotent. `tool install` requires the published locks, evidence and executable, runs full independent verification under the installer's policy, installs exactly the bytes verified under that checkpoint and then switches a versioned launcher. A failure leaves the installed command as it was.
+
+## What the adversarial review changed
+
+Each row is a rule that revision 2 stated and a way to satisfy it while defeating its purpose. The full review and the answer to every finding are in the [round 2 record](2026-12-04-kamotsu-round2-review.md).
+
+| Rule | Revision 2 said | Counterexample | Now |
+| --- | --- | --- | --- |
+| R7 | A path-only edge is satisfied when the index holds exactly one eligible release. | Yank the release the author used. A new major becomes the only eligible one and a fresh `fetch` selects it. | A reviewed binding is required whatever the candidate count. |
+| R8 | An inadmissible candidate is skipped. | With the newest release missing from a partial cache, the warm machine locks an older release than the cold one. | Unavailable is undecided, unauthenticated aborts, and only an authenticated conflict is bypassed, with a report. |
+| R9 | Check every record the lock holds. | Rewrite an unselected newer version, then run `update`. The check passes and the rewritten release is selected. | The whole previous snapshot is checked when supplied, and the command states its coverage. |
+| R10 | Substitute the replacement for the node. | The replacement drops one dependency and needs a newer major of another. Substitution keeps the dropped edge or accepts the old major. | Rebuild the graph through the replacement's manifest, prune, then check. |
+| R11 | `check`, `run`, `test` and libraries need no native tool. | `test --native` compiles harnesses on a library. Ordinary commands run Lean under the `saniwa/0.1` profile. | One approval digest with an entry for every external tool, measured or explicitly absent. |
+| R11 | A plan file lets the command check the approved plan. | Yesterday's file is self-consistent and approves today's edit. | The live plan is recomputed, and a file is used only if it hashes to the expected digest. |
+| R12 | A different generation is replaced by the staged bytes. | A verifier has opened the certificate of the generation being replaced, or of one being deleted. | Refuse, rewrite nothing, keep the previous generation. |
+| R3 | Kamotsu reads five variables. | `ELAN_HOME`, two Saniwa timers, `MAKOTO_BLST_PREFIX` and Git through `PATH` were not on the list. | Inputs are listed per process across the toolchain. |
+| R13 | Compare every published byte across two environments. | Two valid witnesses for one goal give two Ofudas for one plan. | Verdicts and executables always, evidence under empty caches, deterministic selection in milestone 9. |
+| R15 | Three implications and equivalent public predicates. | A changed unfoldable specification function, and a narrowed result that invalidates an old sealed example. | Complete typed entries, equality of unfoldable functions, replay of old examples, `unknown` when undecided. |
+| R18 | The index and a release never hash each other. | The source lock binds the index, the Ofuda binds the lock, and the index lists the Ofuda. | Two digests with separate domains and a signed checkpoint over release envelopes. |
+
+## Where the two positions differed
+
+| Topic | Codex position | Claude position | Adopted |
+| --- | --- | --- | --- |
+| Variants of a package | Separately named package roots | A closed set of named configurations selected by the root | Package roots (R16). It needs no mechanism and every variant is a proved release. |
+| Plan approval | A toolchain receipt file and a plan file | One digest, checked before proving | One approval digest over the source plan and the measured tools, with an optional plan file. The measured recipe is the receipt. |
+| Compatibility in the resolver | Select above the floor only along certified edges | Check at publication | Labels in the preview and a policy key now. Mandatory certification once the catalog has certificates. |
+| Imports | `visibility` on edges, private by default | Direct-dependency imports | Both (R14). |
+| Names | Owner scopes with delegated keys | Origin binding and continuity | Continuity now (R9). Scopes with the signed registry. |
+| Order of work | Release generations and plan approval first | Replacement and plan approval first | Milestone 5 takes replacement and plan approval. Milestone 6 takes the generation and registry defects. |
+
+## Questions for the owner
+
+- **Should `build --release` be locked by default?** Today it rewrites `Kamotsu.lock` unless `--locked` is given. The Codex position makes locked the default and leaves lock changes to `prove`. It is the safer default for CI and it changes an established workflow, so it waits for a decision.
+- **The trust root for a signed registry.** Milestone 10 needs to know who holds the root keys and how recovery works.
+- **Names** for the registry and the linker driver remain open (Q-1 in the decision log).
+
+## Delivery and acceptance
+
+| Order | Deliverable | Test that earns the next step |
+| --- | --- | --- |
+| 1 | Read-only `plan` and `why` over path libraries, on the compiler's own graph. | The Iroha fixture identifies the direct and transitive SHA-2 edges. The diamond keeps one node and both incoming edges. Conflicts name both declarations. Planning leaves locks untouched and works with Lean hidden. **Qualified.** |
+| 2 | Per-root workspace scheduling, build explanations and a shared witness store. | A root has the same plan digest alone or beside another root. A second checkout of `transfer` replays all 28 obligations with zero searches. A same-timestamp edit invalidates the affected inputs. A tampered bundled proof fails verification. **Qualified.** |
+| 3 | Exact-pin fetch, previewed updates and portable source bundles. | The pinned Norito, SHA-2 and SIMD UTF-8 sources reproduce the linked inventory offline after relocation. A swapped edge or an altered input is detected. **Qualified.** |
+| 4 | Registry ranges and a restricted source generator. | A conflicting diamond explains both constraints. Reordering the index gives the same solution. A stale approval is refused. The Vesta generator is blocked from undeclared reads and writes. **Qualified.** |
+| 5 | Local replacement, plan approval and the environment inventory. | On Iroha, replacing `sha2` with an edited copy shows the new digest on every path and leaves both checkouts untouched. A wrong name, an unused replacement, an excluded range, a replacement that needs a newer major than the lock holds and `--workspace` are refused. A replaced plan cannot release. On `transfer`, the approval digest for `build --release` admits that command and no other class, a stale but self-consistent plan file is refused, and a one-byte edit is refused with the file named and with zero proof searches, generator runs and compilations. A release under a hostile environment matches a clean one in executable bytes and verdicts, and in every byte when both start from empty caches. **Passed.** |
+| 6 | Checked release generations, reviewed bindings for path-only edges, index continuity, advisories and admissible backtracking. | A divergent generation is refused with nothing changed, an identical one is reused, and the previous generation outlives one publication. A path-only edge without a binding is refused with one candidate and with two, in both index orders, and `--pin` binds it. A rewritten record, a removed record and a moved origin are refused, including a rewritten unselected version when the previous snapshot is supplied. A yanked or advised locked release fails `audit --index`. A newest release that needs another toolchain is bypassed with a report, an unavailable one stops the resolution, and a digest mismatch aborts it. **Passed.** |
+| 7 | Editable roots with registry dependencies, direct references and edge visibility, updates of several named packages. | `examples/norito` consumes locked registry libraries through real registry declarations without being published. Strict-reference diagnostics are measured on Iroha and its manifests gain the missing edges. A full `check` with enforcement on is required of a proof-qualified root. A private dependency's type in a public signature is refused. Two packages that each fail to update alone update together, and a third pin is preserved. |
+| 8 | `compat`, `test --bounds` and compatibility labels in the preview. | `compat` answers `compatible` for a comment-only edit of `examples/transfer`. It answers `incompatible`, with a checked counterexample, for the loss of the failed-transfer balance guarantee and for a changed public `sorted` in `examples/search`. A changed unfoldable specification function and an invalidated sealed example are each `incompatible`. A Norito fixture that uses a SHA-2 function above its declared floor fails `test --bounds`, and the individual and joint floor locks are kept. |
+| 9 | Shared source storage, `cache gc`, reader leases, deterministic witness selection and concurrent workspace execution. | Two `transfer` builds and a reader that holds a lease on the first generation are synchronized across a collection that starts with reclaimable bytes above the budget. The exact set of survivors is asserted, the reader completes and an offline-pinned Norito bundle survives. Two valid witnesses for one goal give the same evidence bytes. |
+| 10 | Signed local registry with scopes, review records and atomic publication. | A staged batch that includes `iroha_pasta` reproduces its Vesta outputs. A changed generator pin invalidates the review. A publication interrupted immediately before or immediately after the switch leaves the checkpoint wholly old or wholly new, and a retry is idempotent. A mirror serving an older checkpoint cannot authorize a new selection, and two checkpoints with one number are rejected. |
+| 11 | Verified tool installation. | A packaged `transfer` installs on arm64 macOS with resolution disabled. After each refused install, for a missing proof lock, a revoked publisher and an altered executable, the previous launcher still runs. |
+
+Rows 1 to 4 record qualification runs whose measurements follow. Three limits apply to them. The `shared_witnesses` regression returns success without running on a host that lacks the native tools, so a pass there means something only on arm64 macOS with Xcode configured. The Iroha `check` stops at six `U0006` host operations whose proof rules are open, so it qualifies the graph and the front end and is not a proved root. The catalog pins have moved since the Norito bundle was measured, and the commands under each heading reproduce the measurement at the pins it names.
+
+Deferred, with the reason: a hosted registry until the signed local protocol passes its mirror and recovery tests. Native dependency plug-ins until the compiler has a proof model and a reproducible ABI recipe. Several versions of one package in a root, because that needs new module, obligation and certificate identities throughout the language. A cache of native objects, because proof search dominates build time today.
+
+### Iroha verification
+
+On 4 December 2026, both `plan` and `plan --release` matched an independent walk of the local Iroha manifests. The initial comparison checked 25 package snapshots, 524 input files, and the requested path and manifest location of all 44 dependency declarations. `why sha2 --all-paths` returned all 17 independently enumerated routes. After `iroha_primitives` added a dependency on `norito` during verification, the same comparison found 45 declarations and all 21 routes across the same 25 packages. Both runs worked offline with Lean hidden and preserved every package lock.
+
+On a frozen copy of the updated inputs, the old and new loaders passed the same 62 modules to the same compiler and produced byte-identical linked Core (8,966,480 bytes, `sha256:4775888b00ced86b0c06ad3d74b565bd962f6fa75007d23a295f7a9737a83dfc`). Their 526-file inventories, module order, interfaces, and policies and capability records for all 24 dependencies also matched. The earlier 61-module snapshot likewise produced identical Core. On both snapshots, `check` completed the front end and reported `U0006` for six external host operations whose compiler proof rules remain open.
+
+The exact-pin milestone also rechecked the editable Iroha checkout. An independent manifest walk matched all 28 selected packages, 51 declared edges, and 24 paths from Iroha to SHA-2 reported by `plan --release` and `why sha2 --all-paths`.
+
+### Transfer release in two checkouts
+
+Two independent Git checkouts of `f9909a509106b9baca22e6a8379c9e8a44a84ebcb2e83c835b4add4b19f7c964` started with the same `examples/transfer` sources and separate, empty package targets. The second checkout's input timestamps were changed. Both ran the same immutable Kamotsu executable with Lean hidden and a fresh shared user cache. Each ran `build --release --native-proofs` to select native production over the fixture's committed Lean lock.
+
+| Release | Proof searches | Witness replays | Cache hits | Witness bytes written | Witness bytes retained | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First checkout | 28 | 28 | 0 | 8,953 | 8,953 | 55.1 s |
+| Second checkout | 0 | 28 | 28 | 0 | 8,953 | 82.5 s |
+
+The source plan digests matched. The lock, executable, Ofuda and all bundled evidence were byte-identical across checkouts. Both runs reproduced the executable in two fresh directories. The elapsed times cover the full releases on a host running concurrent tests. The warm release took longer overall in this measurement.
+
+Independent verification accepted all 28 bundled witnesses and reproduced the executable. Editing a literal in `src/main.mkt` and restoring its timestamp changed the proof base. The next release ran 28 searches, and `why --rebuild native` named the file, both content digests and `check` as the first affected step. Corrupting a bundled witness caused verification to refuse the release with `O0804`, even with the shared cache populated.
+
+Run `cargo test --locked --offline -p kamotsu --test shared_witnesses` on arm64 macOS with the configured Xcode tools to repeat the two-directory release, replay and corruption checks.
+
+### Relocated Norito source bundle
+
+The catalog pins Norito `00df9543`, SHA-2 `cd075577` and SIMD UTF-8 `09845600`. Norito declares both dependency edges. The installed compiler exported the graph from fresh checkouts of the three public repositories and verified these bundle identities.
+
+| Measured input or output | Value |
+| --- | --- |
+| Packages / declared edges / linked files | 3 / 2 / 409 |
+| Canonical source lock | `sha256:8c70f18d65d31e35fe7ff70c0195c07f06cca738088698395e8e1a4b0d15873e` |
+| Linked source tree | `sha256:8f584e38e9aaf70288fbe113d5ff4b922bbc6639e466fb33bd27d4d62d638a5d` |
+| Compiler Core | `sha256:f578fa16548253868a9e55483144320685cb8c29185eaa7d3a96c55f2ba6c79b` |
+
+The regression independently compiles Git archives of the same commits through the editable-package loader. It compares the tree, linked file count and Core, then swaps the two edge mappings and checks that verification rejects the change. To reproduce it with the pinned Git objects available locally, run the following commands from the Makoto checkout.
+
+```sh
+cargo test --release --locked --offline -p kamotsu --test source_bundles pinned_norito_bundle -- --ignored --nocapture
+cargo test --release --locked --offline -p kamotsu --test source_updates
+```
+
+The second command also releases a two-package fixture, runs its locked rebuild, moves the release away from its original sources and verifies its bundled proof. Changing a tracked README or supplying the wrong source lock causes refusal. [Native Norito coverage and release policy](../native-proof-tasks.md#current-norito-library-pin)
+
+
+### Registry range qualification
+
+The integration fixture publishes real local Git commits. Its root picks both `left` and `right`. The newest `left` wants `leaf ^2`, while `right` wants `leaf >=1.2, <2`. With `left 1.0.0` available, resolution backtracks to that release and selects `leaf 1.10.0` ahead of `1.2.0`. Reversing every package record and its field order yields the same reviewed index digest, identical source lock bytes and the same release plan digest in separate directories. The released fixture can be verified after removing its index and source checkouts.
+
+With only `left 2.0.0` available, both index orders produce the same refusal. It names `left/Kamotsu.toml [dependencies.leaf]` on the route through `root@1.0.0 -> left@2.0.0` and `right/Kamotsu.toml [dependencies.leaf]` on the route through `root@1.0.0 -> right@1.0.0`, alongside the two requirements. The failed fetch leaves the source lock absent.
+
+```sh
+cargo test --locked --offline -p kamotsu --test source_updates registry_ranges::reordered_index_resolves_to_identical_locks_and_plans -- --exact
+cargo test --locked --offline -p kamotsu --test source_updates registry_ranges::conflicting_diamond_explains_both_declaring_paths_and_ranges -- --exact
+cargo test --locked --offline -p kamotsu --test source_updates registry_ranges::targeted_update_preserves_unrelated_versions_and_rejects_stale_review -- --exact
+```
+
+
+### Vesta generator qualification
+
+The catalog revision of `iroha_pasta` ships its generator declaration and 899-byte Wasm tool. In a fresh checkout, `kamotsu generate --check` reproduces the Vesta implementation and specification from the Pallas sources. The regression also deletes both outputs, regenerates the original 8,725-byte implementation and 2,148-byte specification, and compares the compiled Core with the original.
+
+Removing `src/pallas.spec.mkt` from the inputs and updating the input pin caused an undeclared-read refusal. Removing `src/vesta.spec.mkt` from the outputs caused an undeclared-write refusal. Both refused runs preserved both existing output files. A separate dependency fixture tests a pinned release, locked rebuild and independent verification after moving the release away from the source checkouts. [Fresh checkout and qualification commands](../../libraries/generators/iroha_pasta/README.md)
+
+### Milestone 5 qualification
+
+Commit `68f74ea` on `kamotsu/replace-and-plan-approval`. On 4 December 2026 the reviewer ran the unit tests and seven integration targets on that commit: 267 tests passed and none failed. The arm64 release and hostile-environment tests ran with Xcode and Lean present.
+
+**Replacement on Iroha.** The measurement used the editable Iroha checkout, which other work was changing at the time, so the digests identify that moment only. The root has 38 packages and 63 dependency declarations. `why sha2 --all-paths` lists 24 paths from `iroha`. With `--replace sha2=COPY`, where the copy is SHA-2 with one constant changed in `src/sha2.spec.mkt`, the same 24 paths are listed and every one is marked as replaced.
+
+| Plan | Source plan digest for `plan --release` |
+| --- | --- |
+| Unreplaced | `sha256:063b9525aa2a61deea1f132e012029553555e6cedf110c90cff88099fee22967` |
+| With the replacement | `sha256:49c5d8c571399cc27c7c3aa4488a30dcf9527005e34fc4a04ab90cdf7a5cfa79` |
+
+`--replace sha3=COPY` is refused because the directory holds `sha2`. Replacing `norito` in the SHA-2 root is refused as unused. The status of the Iroha and SHA-2 checkouts was identical before and after.
+
+**Plan approval on `examples/transfer`.** A scratch copy keeps the fixture's Lean lock, so the release needs both the native recipe and the Lean kernel.
+
+| Step | Result |
+| --- | --- |
+| `plan --release --resolve-tools` | Approval digest `sha256:607e790d…c31fa33c` for `build --release`, with Lean 4.30.0 measured |
+| `check --expect-plan` with that digest | Refused, exit 1. The message says the digest belongs to `build --release` and that `check` needs the digest printed for `check, run, test` |
+| `build --release --expect-plan` with that digest | Accepted and published, exit 0 |
+| The same plan after the release rewrote `Kamotsu.lock` | Unchanged approval digest |
+| One byte of `src/bank.mkt` changed, timestamp restored, same command | Refused, exit 1, naming `src/bank.mkt` with both content digests and `check` as the first affected step. No step ran and `target/release` still names the earlier generation |
+
+The refusal took about 90 seconds on a host that was busy with other builds. That time is the measurement of the Lean installation and the native tools, which the command needs before it can compare.
+
+The regressions cover the rest of the contract on fixtures: replacement on every declaration of a diamond, the unused, pruned, duplicate, root and `--workspace` refusals, a pinned root whose lock holds an older major than the replacement needs, plan files that are stale or edited, an unmeasurable Lean kernel that is never replaced by null, wrong-class digests on a library and a binary, and a release under two environments that differ in every listed input. Each refusal is checked for the absence of a front-end pass, a witness-cache record, native code generation and a generator run.
+
+```sh
+cargo test --locked --offline -p kamotsu --test replace_and_approval
+cargo test --locked --offline -p kamotsu --test package_plan
+```
+
+Three limits remain and are stated with the rules above: two host libraries of checked builds are outside every digest, the proof run measures the Lean kernel a second time, and a replacement's path dependencies in a pinned root are resolved by name.
+
+### Milestone 6 qualification
+
+Commit `8887ab3` on `kamotsu/checked-publication-and-index-rules`. On 4 December 2026 the reviewer ran the unit tests and five integration targets on that commit: 269 tests passed and none failed. Every registry fixture publishes real local Git commits and runs with the network unavailable.
+
+| Rule | What the regressions establish |
+| --- | --- |
+| R12 | An identical generation is reused and keeps its directory and file inodes. An edited byte, a removed file, an extra file, an extra directory, a changed executable bit, a file replaced by a directory, a file replaced by a link and a generation replaced by a link are each refused with the first differing path named. After each refusal the divergent generation, the `target/release` link and the other generations are unchanged, and the release succeeds once the directory is removed. The previous generation survives one publication and is removed by the next. |
+| R7 | A path-only edge without a binding is refused with one eligible release and with two, in both index orders, and no lock is written. A range in the root manifest binds it and a range in another package does not. `--pin` binds it, a later plain `fetch` reproduces the pin after the release is yanked, and updating the package needs a new pin. An update whose newest release adds an unbound path-only edge stops, where it used to propose an older release. |
+| R8 | A missing newest candidate stops the resolution as undecided although an older commit is available. A candidate whose bytes fail their digest aborts it. A foreign toolchain, a binary in a library position and a module claim are bypassed, the bypass is printed and recorded on success, and a move below the locked version is labelled a downgrade. |
+| R9 | A changed revision, a changed digest, a removed record and a moved origin are refused by `registry diff`, `fetch`, `update --preview` and `update --apply` before any acquisition, with the lock bytes unchanged. With `--previous-index`, a rewritten newer version that the lock never selected is refused before `update` can select it. Without it the command reports how many locked records it checked and that unselected history was not checked. |
+| R17 | `audit --index` exits 1 for a yanked, advised or unknown locked release and still prints the capability and ledger audit. The update proposal digest covers notices, bypasses, downgrade labels, operator pins and the continuity coverage. |
+
+```sh
+cargo test --locked --offline -p kamotsu --lib release::tests
+cargo test --locked --offline -p kamotsu --test source_updates registry_ranges
+```
+
+Two limits remain. Keeping the previous generation gives a reader a window of one publication, so a verifier that pauses across two publications can still lose a file until milestone 9 adds leases. Acquisition over a live network was not exercised, because every fixture is local.
+
+### Milestones 5 and 6 together
+
+Commit `422e965` on `kamotsu/design-and-milestones-5-6` merges the two. On the merged tree 295 tests passed and none failed: 217 unit tests with two maintainer-only Lean exports ignored, and `source_updates` 33, `gate` 14, `replace_and_approval` 10, `package_plan` 10, `generator` 5, `source_libraries` 5 and `build_history` 1. The `utf8_words` and `crc_loop` targets were not run, because they read library checkouts that a fresh worktree does not have.

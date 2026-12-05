@@ -1,0 +1,67 @@
+name: Package Makoto toolchain
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [makoto-0.1-and-websites]
+    paths:
+      - '.github/workflows/package-toolchain.yml'
+      - 'scripts/package-toolchain.py'
+      - 'site/makoto-lang.org/install.sh'
+      - 'site/tests/test_install.py'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - run: rustup toolchain install 1.94.1 --profile minimal --target ${{ matrix.target }}
+      - run: python3 scripts/package-toolchain.py ${{ matrix.target }} --include-source --output built
+      - name: Rebuild the downloads from their source archive
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/source-rebuild"
+          tar -xzf built/makoto-compiler-source.tar.gz -C "$RUNNER_TEMP/source-rebuild"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/rebuilt-target" python3 \
+            "$RUNNER_TEMP/source-rebuild/makoto-compiler-source/scripts/package-toolchain.py" \
+            "${{ matrix.target }}" --include-source --output "$RUNNER_TEMP/rebuilt"
+          for archive in built/*.tar.gz; do
+            cmp "$archive" "$RUNNER_TEMP/rebuilt/${archive##*/}"
+          done
+      - name: Install the archive and replay the catalog-pinned Vesta generator
+        run: python3 site/tests/test_install.py --dist built --check-registry
+      - name: Check and run both automatically parallelized mixing loops
+        if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          KAMOTSU_EVIDENCE_CACHE: "off"
+          ELAN_HOME: ${{ runner.temp }}/absent-elan
+        run: |
+          mkdir "$RUNNER_TEMP/stock-makoto"
+          tar -xzf "built/makoto-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/stock-makoto"
+          compiler="$RUNNER_TEMP/stock-makoto/bin/makotoc"
+          python3 examples/norito/benchmark/parallel.py --makotoc "$compiler" --prove-result --elements 65535 --samples 2
+          python3 examples/norito/benchmark/parallel.py --makotoc "$compiler" --prove-result --pair --elements 65535 --samples 2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: makoto-${{ matrix.target }}
+          path: built/*
+          if-no-files-found: error

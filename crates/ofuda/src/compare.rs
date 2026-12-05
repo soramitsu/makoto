@@ -1,0 +1,370 @@
+//! Comparison of a regenerated Ofuda with a presented one (`kotowari/05-toolchain.md` §6.3):
+//! every normative field that differs is listed.
+//!
+//! Every field is normative except `obligations[].evidence`, which only identifies the
+//! evidence that was selected. The fields are grouped by the verification step that can
+//! regenerate them, so that a verifier compares each group as soon as it has it
+//! ([`compare_parts`]) and never compares a status before replay or an artifact before the
+//! rebuild:
+//!
+//! | [`Part`] | Step | Fields |
+//! | --- | --- | --- |
+//! | `Source` | 4 | `edition`, `stage`, `package`, `entry_points`, `toolchain`, `sources`, `interfaces`, `core`, `definitions`, `base`, `capabilities`, the goal list (`obligations[]` ids and order, `class`, `span`, `goal`), `assumptions`, `examples`, `environment`, `codegen.evidence_kind`, `codegen.target` |
+//! | `Replay` | 5 | `obligations[].status`, `.axioms`, `.depends_on`, `summary` |
+//! | `Native` | 7 | `codegen.generated_c`, `codegen.recipe`, `codegen.tools`, `codegen.reproducible`, `artifact` |
+//! | `Policy` | 6 | `package_policy` (the recomputed package policy's digest and verdict) |
+//!
+//! `codegen.evidence_kind` and `codegen.target` are fixed by the running toolchain's stage and
+//! its single target, so they are compared with the source fields; the recipe and tool
+//! identities need the native tool environment.
+//!
+//! Keyed lists are matched by key — `sources.files` by path, `interfaces` by module,
+//! `obligations` and `assumptions` by id, `examples` by function — so that a missing entry,
+//! an extra entry, a changed entry and a reordering are each reported as such. The goal list
+//! must be equal: same ids, same goal digests, none missing, none extra, same order.
+
+use crate::ofuda::Ofuda;
+use crate::{canon, codes};
+use makoto_base::{Diagnostic, Span};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// A group of normative fields (see the module documentation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Part {
+    Source,
+    Replay,
+    Native,
+    Policy,
+}
+
+impl Part {
+    pub const ALL: [Part; 4] = [Part::Source, Part::Replay, Part::Native, Part::Policy];
+}
+
+/// One difference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mismatch {
+    pub part: Part,
+    /// [`codes::FIELD_DIFFERS`], [`codes::ENTRY_MISSING`], [`codes::ENTRY_EXTRA`] or
+    /// [`codes::ORDER_DIFFERS`].
+    pub code: &'static str,
+    /// The field, e.g. `toolchain.kernel.build`, `obligations[main::f#s3.bounds.1].goal`,
+    /// `sources.files[src/main.mkt]`.
+    pub field: String,
+    /// Canonical JSON of the regenerated value; `None` when absent there.
+    pub regenerated: Option<String>,
+    /// Canonical JSON of the presented value; `None` when absent there.
+    pub presented: Option<String>,
+}
+
+impl Mismatch {
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        let show = |v: &Option<String>| v.clone().unwrap_or_else(|| "absent".to_string());
+        let what = match self.code {
+            codes::ENTRY_MISSING => "is missing from the presented Ofuda",
+            codes::ENTRY_EXTRA => "is in the presented Ofuda but was not regenerated",
+            codes::ORDER_DIFFERS => "is in a different order",
+            _ => "differs from what was regenerated",
+        };
+        Diagnostic::error(self.code, Span::DUMMY, format!("Ofuda field `{}` {what}", self.field))
+            .with_note(format!("regenerated: {}", show(&self.regenerated)))
+            .with_note(format!("presented:   {}", show(&self.presented)))
+    }
+}
+
+/// Compare every normative field.
+pub fn compare(regenerated: &Ofuda, presented: &Ofuda) -> Vec<Mismatch> {
+    compare_parts(regenerated, presented, &Part::ALL)
+}
+
+/// Compare the normative fields of the given parts only. The result lists mismatches part by
+/// part in the order of `parts`, each part in a fixed field order.
+pub fn compare_parts(regenerated: &Ofuda, presented: &Ofuda, parts: &[Part]) -> Vec<Mismatch> {
+    let r = regenerated.to_json();
+    let p = presented.to_json();
+    let mut out = Vec::new();
+    for part in parts {
+        let mut cx = Cx { part: *part, out: &mut out };
+        match part {
+            Part::Source => {
+                for key in ["edition", "stage", "package", "entry_points", "toolchain"] {
+                    cx.diff(key, &r[key], &p[key]);
+                }
+                cx.diff("sources.tree", &r["sources"]["tree"], &p["sources"]["tree"]);
+                cx.diff("sources.lock", &r["sources"]["lock"], &p["sources"]["lock"]);
+                cx.keyed("sources.files", &r["sources"]["files"], &p["sources"]["files"], "path", None, false);
+                cx.keyed("interfaces", &r["interfaces"], &p["interfaces"], "module", None, false);
+                for key in ["core", "definitions", "base", "capabilities"] {
+                    cx.diff(key, &r[key], &p[key]);
+                }
+                cx.keyed("obligations", &r["obligations"], &p["obligations"], "id", Some(&["class", "span", "goal"]), true);
+                cx.keyed("assumptions", &r["assumptions"], &p["assumptions"], "id", None, true);
+                cx.keyed("examples", &r["examples"], &p["examples"], "function", None, false);
+                cx.diff("environment", &r["environment"], &p["environment"]);
+                for key in ["evidence_kind", "target"] {
+                    cx.diff(&format!("codegen.{key}"), &r["codegen"][key], &p["codegen"][key]);
+                }
+            }
+            Part::Replay => {
+                cx.matched_fields("obligations", &r["obligations"], &p["obligations"], "id", &["status", "axioms", "depends_on"]);
+                cx.diff("summary", &r["summary"], &p["summary"]);
+            }
+            Part::Native => {
+                for key in ["generated_c", "recipe", "tools", "reproducible"] {
+                    cx.diff(&format!("codegen.{key}"), &r["codegen"][key], &p["codegen"][key]);
+                }
+                cx.diff("artifact", &r["artifact"], &p["artifact"]);
+            }
+            Part::Policy => cx.diff("package_policy", &r["package_policy"], &p["package_policy"]),
+        }
+    }
+    out
+}
+
+struct Cx<'a> {
+    part: Part,
+    out: &'a mut Vec<Mismatch>,
+}
+
+impl Cx<'_> {
+    fn push(&mut self, code: &'static str, field: String, r: Option<&Value>, p: Option<&Value>) {
+        self.out.push(Mismatch { part: self.part, code, field, regenerated: r.map(canon), presented: p.map(canon) });
+    }
+
+    /// Recurse through objects with equal key sets down to differing leaves; compare anything
+    /// else (arrays, scalars) as a whole.
+    fn diff(&mut self, field: &str, r: &Value, p: &Value) {
+        if r == p {
+            return;
+        }
+        if let (Value::Object(a), Value::Object(b)) = (r, p) {
+            let mut ka: Vec<&String> = a.keys().collect();
+            let mut kb: Vec<&String> = b.keys().collect();
+            ka.sort();
+            kb.sort();
+            if ka == kb {
+                for k in ka {
+                    self.diff(&format!("{field}.{k}"), &a[k.as_str()], &b[k.as_str()]);
+                }
+                return;
+            }
+        }
+        self.push(codes::FIELD_DIFFERS, field.to_string(), Some(r), Some(p));
+    }
+
+    /// A list keyed by `key`: missing, extra and (if `ordered`) reordered entries, then the
+    /// fields of each common entry — all of them, or only `fields`.
+    fn keyed(&mut self, field: &str, r: &Value, p: &Value, key: &str, fields: Option<&[&str]>, ordered: bool) {
+        let (ra, pa) = (as_list(r), as_list(p));
+        let rk = index(ra, key);
+        let pk = index(pa, key);
+        for (k, i) in &rk {
+            if !pk.contains_key(k) {
+                self.push(codes::ENTRY_MISSING, format!("{field}[{k}]"), Some(&ra[*i]), None);
+            }
+        }
+        for (k, i) in &pk {
+            if !rk.contains_key(k) {
+                self.push(codes::ENTRY_EXTRA, format!("{field}[{k}]"), None, Some(&pa[*i]));
+            }
+        }
+        if ordered {
+            let common_r: Vec<String> = keys_in_order(ra, key).into_iter().filter(|k| pk.contains_key(k)).collect();
+            let common_p: Vec<String> = keys_in_order(pa, key).into_iter().filter(|k| rk.contains_key(k)).collect();
+            if common_r != common_p {
+                let show = |v: &[String]| Value::Array(v.iter().cloned().map(Value::String).collect());
+                self.push(codes::ORDER_DIFFERS, field.to_string(), Some(&show(&common_r)), Some(&show(&common_p)));
+            }
+        }
+        for (k, i) in &rk {
+            let Some(j) = pk.get(k) else { continue };
+            let (a, b) = (&ra[*i], &pa[*j]);
+            match fields {
+                None => self.diff(&format!("{field}[{k}]"), a, b),
+                Some(fs) => {
+                    for f in fs {
+                        self.diff(&format!("{field}[{k}].{f}"), &a[*f], &b[*f]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Only the given fields of entries present on both sides (presence and order belong to
+    /// another part).
+    fn matched_fields(&mut self, field: &str, r: &Value, p: &Value, key: &str, fields: &[&str]) {
+        let (ra, pa) = (as_list(r), as_list(p));
+        let pk = index(pa, key);
+        for (k, i) in index(ra, key) {
+            if let Some(j) = pk.get(&k) {
+                for f in fields {
+                    self.diff(&format!("{field}[{k}].{f}"), &ra[i][*f], &pa[*j][*f]);
+                }
+            }
+        }
+    }
+}
+
+fn as_list(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn key_of(v: &Value, key: &str) -> String {
+    match &v[key] {
+        Value::String(s) => s.clone(),
+        other => canon(other),
+    }
+}
+
+/// Key → first index (duplicates cannot occur in validated certificates).
+fn index(list: &[Value], key: &str) -> BTreeMap<String, usize> {
+    let mut m = BTreeMap::new();
+    for (i, v) in list.iter().enumerate() {
+        m.entry(key_of(v, key)).or_insert(i);
+    }
+    m
+}
+
+fn keys_in_order(list: &[Value], key: &str) -> Vec<String> {
+    list.iter().map(|v| key_of(v, key)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ofuda::Status;
+    use crate::testutil::{d, sample_ofuda};
+    use crate::Stage;
+
+    fn fields(m: &[Mismatch]) -> Vec<(&'static str, String)> {
+        m.iter().map(|m| (m.code, m.field.clone())).collect()
+    }
+
+    #[test]
+    fn identical_certificates_have_no_mismatch() {
+        let o = sample_ofuda();
+        assert!(compare(&o, &o.clone()).is_empty());
+    }
+
+    #[test]
+    fn evidence_digests_are_not_normative() {
+        let o = sample_ofuda();
+        let mut p = o.clone();
+        p.obligations[0].evidence = Some(d(4242));
+        assert!(compare(&o, &p).is_empty());
+    }
+
+    #[test]
+    fn an_obligation_removed_is_a_goal_list_mismatch() {
+        let o = sample_ofuda();
+        let mut p = o.clone();
+        let removed = p.obligations.remove(1);
+        let m = compare_parts(&o, &p, &[Part::Source]);
+        assert_eq!(fields(&m), vec![(codes::ENTRY_MISSING, format!("obligations[{}]", removed.id))]);
+        assert!(m[0].presented.is_none() && m[0].regenerated.is_some());
+        // Presence belongs to the source part: replay compares statuses of common entries only
+        // (the tamperer left the summary as it was, so it still matches).
+        assert!(compare_parts(&o, &p, &[Part::Replay]).is_empty());
+        // A summary edited to match is caught as well.
+        p.summary = crate::ofuda::Summary::of(&p.obligations);
+        let m = compare_parts(&o, &p, &[Part::Replay]);
+        assert_eq!(fields(&m), vec![(codes::FIELD_DIFFERS, "summary.proved".into()), (codes::FIELD_DIFFERS, "summary.total".into())]);
+    }
+
+    #[test]
+    fn extra_reordered_and_changed_goals() {
+        let o = sample_ofuda();
+        let mut p = o.clone();
+        let mut extra = p.obligations[0].clone();
+        extra.id = crate::ObligationId::parse("main::main#s9.overflow.1").unwrap();
+        p.obligations.push(extra);
+        p.obligations.swap(0, 1);
+        p.obligations[0].goal = d(999);
+        let m = compare_parts(&o, &p, &[Part::Source]);
+        let f = fields(&m);
+        assert!(f.contains(&(codes::ENTRY_EXTRA, "obligations[main::main#s9.overflow.1]".into())), "{f:?}");
+        assert!(f.contains(&(codes::ORDER_DIFFERS, "obligations".into())), "{f:?}");
+        let changed = format!("obligations[{}].goal", p.obligations[0].id);
+        assert!(f.contains(&(codes::FIELD_DIFFERS, changed)), "{f:?}");
+    }
+
+    #[test]
+    fn stage_entry_point_and_tool_identity_edits() {
+        let o = sample_ofuda();
+        let mut p = o.clone();
+        p.stage = Stage::S1;
+        p.entry_points = vec!["main::start".into()];
+        p.toolchain.kernel.build = d(31);
+        p.codegen.native.as_mut().unwrap().tools.cc.version = "Apple clang 99".into();
+        let f = fields(&compare(&o, &p));
+        assert_eq!(
+            f,
+            vec![
+                (codes::FIELD_DIFFERS, "stage".into()),
+                (codes::FIELD_DIFFERS, "entry_points".into()),
+                (codes::FIELD_DIFFERS, "toolchain.kernel.build".into()),
+                (codes::FIELD_DIFFERS, "codegen.tools.cc.version".into()),
+            ]
+        );
+        assert_eq!(compare(&o, &p)[3].part, Part::Native);
+    }
+
+    #[test]
+    fn sources_interfaces_and_parts() {
+        let o = sample_ofuda();
+        let mut p = o.clone();
+        p.sources.files[2].digest = d(5);
+        p.interfaces[0].digest = d(6);
+        p.sources.files.remove(0);
+        p.obligations[0].status = Status::Assumed;
+        p.obligations[0].axioms.clear();
+        p.artifact.size += 1;
+        p.package_policy.digest = d(7);
+        let all = compare(&o, &p);
+        let f = fields(&all);
+        let first = &o.sources.files[0].path;
+        let changed = &o.sources.files[2].path;
+        assert!(f.contains(&(codes::ENTRY_MISSING, format!("sources.files[{first}]"))), "{f:?}");
+        assert!(f.contains(&(codes::FIELD_DIFFERS, format!("sources.files[{changed}].digest"))), "{f:?}");
+        assert!(f.contains(&(codes::FIELD_DIFFERS, "interfaces[main].digest".into())), "{f:?}");
+        let id = &o.obligations[0].id;
+        assert!(f.contains(&(codes::FIELD_DIFFERS, format!("obligations[{id}].status"))), "{f:?}");
+        assert!(f.contains(&(codes::FIELD_DIFFERS, format!("obligations[{id}].axioms"))), "{f:?}");
+        assert!(f.contains(&(codes::FIELD_DIFFERS, "artifact.size".into())), "{f:?}");
+        assert!(f.contains(&(codes::FIELD_DIFFERS, "package_policy.digest".into())), "{f:?}");
+        // The base digest is a source field; dependencies are compared after replay.
+        let mut q = o.clone();
+        q.base = d(8);
+        q.obligations[1].depends_on.insert("main::ax".into());
+        assert_eq!(fields(&compare_parts(&o, &q, &[Part::Source])), vec![(codes::FIELD_DIFFERS, "base".into())]);
+        let id1 = &o.obligations[1].id;
+        assert_eq!(fields(&compare_parts(&o, &q, &[Part::Replay])), vec![(codes::FIELD_DIFFERS, format!("obligations[{id1}].depends_on"))]);
+        // Each part reports only its own fields.
+        assert!(compare_parts(&o, &p, &[Part::Source]).iter().all(|m| m.part == Part::Source && !m.field.contains("status")));
+        assert!(compare_parts(&o, &p, &[Part::Native]).iter().all(|m| m.field.starts_with("artifact") || m.field.starts_with("codegen")));
+        assert_eq!(compare_parts(&o, &p, &[Part::Policy]).len(), 1);
+        assert_eq!(compare_parts(&o, &p, &[]), vec![]);
+        // Diagnostics carry the stable codes.
+        assert_eq!(all[0].to_diagnostic().code, all[0].code);
+    }
+
+    #[test]
+    fn examples_and_ledger_are_compared() {
+        let o = sample_ofuda();
+        let mut p = o.clone();
+        p.examples[1].exempt = None;
+        p.examples[0].negative.clear();
+        let f = fields(&compare(&o, &p));
+        assert!(f.contains(&(codes::FIELD_DIFFERS, "examples[main::log].exempt".into())), "{f:?}");
+        assert!(f.contains(&(codes::FIELD_DIFFERS, "examples[main::get].negative".into())), "{f:?}");
+        let mut p = o.clone();
+        p.assumptions.push(crate::ofuda::Assumption {
+            kind: crate::ofuda::AssumptionKind::Assume,
+            id: "main::f#s1".into(),
+            span: "src/main.mkt:2:3".into(),
+            statement: "false".into(),
+        });
+        assert_eq!(fields(&compare(&o, &p)), vec![(codes::ENTRY_EXTRA, "assumptions[main::f#s1]".into())]);
+    }
+}

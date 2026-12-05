@@ -1,0 +1,377 @@
+# kamotsu — notes
+
+Work package K: Kamotsu (the build tool and the pipeline library), `makotoc`, Harae and the
+end-to-end pipeline. `examples/transfer` goes through `check`, `test`, `test --native`,
+`build`, `build --release` and `verify` (built-in strict policy), offline.
+
+## Public API (library `kamotsu`)
+
+```rust
+pub fn package::load(root: &Path) -> Result<Package, LoadError>;      // one snapshot → front end → inventory → interfaces
+pub fn compiler::check<'a>(ctx: &Ctx, pkg: &'a Package) -> Result<VerifiedPackage<'a>, i32>;
+pub fn prove::generate(pkg: &Package) -> Result<Generated, Diagnostics>; // Ukehi: obligations, Defs/Goals, proof store
+impl Generated { pub fn base_digest(&self, kernel: &Digest) -> Digest; pub fn goal_ids(&self) -> Vec<String>; }
+pub fn prove::plan(pkg, g) -> Vec<Plan>;                                // stored script or the hint's default (portfolio)
+pub fn prove::build_base(workdir, g, kernel) -> Result<BaseDir, Diagnostics>; // Saniwa base, digest cross-checked; W0003 explained
+pub fn prove::explain_rejected_module(g, d) -> Diagnostic;              // W0003: Lean's messages → source items
+pub fn prove::attempt(base, plan, cache, replay_produced) -> Outcome;   // produce (or cache) + replay verdict
+pub fn prove::attempt_all(base, plans, selected, options, progress) -> Vec<Option<Outcome>>;
+pub fn prove::replay(base, id, bytes) -> Outcome;                       // replay only (verify)
+pub fn prove::inconclusive(outcome) -> bool;                            // open for reason `inconclusive`
+pub fn commands::prove::lock_entries(proved, only, previous) -> Vec<LockEntry>;
+pub fn certify::source_ofuda(pkg, g, toolchain, base) -> Result<Ofuda, Diagnostics>;
+pub fn certify::{apply_replay, apply_rebuild, apply_policy, package_verdict, facts, examples, singleton_outcome};
+pub fn native::recipe() -> Result<Recipe, Diagnostics>;
+pub fn native::emit(verified: &VerifiedPackage<'_>, mode: Mode) -> Result<String, Diagnostics>;
+pub fn identity::{locate, build_digest, proof_library_digest, support};
+pub fn release::release(ctx, &ReleaseOptions) -> Result<Released, i32>;  pub fn release::publish(target, staged, ofuda_digest);
+pub fn verify::verify(ctx, ofuda, artifact, policy, &VerifyOptions) -> Outcome3; // Accepted{ofuda,artifact,policy} | SourceProofReplayPassed | Refused{step} | Inconclusive
+pub mod commands;   // check, prove, build, run, test, fmt, lint, explain, audit, new — each `run(&Ctx, …) -> i32`
+```
+
+Ordinary compiler commands start with the embedded prover and require proof replay before
+emission or execution. Releases and independent verification use the same compiler admission
+rule and add policy checks, artifact reproduction and certificate handling.
+
+## Decisions
+
+### Toolchain identity and build digest
+
+- `makoto` = the workspace version (`0.1.0`); `stage` = `S0` (`ofuda::TOOLCHAIN_STAGE`).
+- `build` = `digest(tool, inventory)`, where the inventory (computed by `build.rs` at compile
+  time) is the canonical JSON array, sorted by path, of `[workspace-relative path, lower-case
+  SHA-256]` for: the root `Cargo.toml` and `Cargo.lock`; every crate's `Cargo.toml`,
+  `build.rs` and every file under its `src/`; `formal/lean/{lean-toolchain,Makoto.lean,
+  lakefile.toml}` and `formal/lean/Makoto/**/*.lean`; `formal/saniwa/*.lean`, its
+  `lakefile.toml`, `lean-toolchain` and `Saniwa/**/*.lean`; then `["rustc", <rustc -vV>]`.
+  Rust builds are not byte-reproducible across profiles and hosts, so the bootstrap names
+  its build by what it was built from. Tests, docs and generated output are excluded. Any
+  change to any toolchain source is a different toolchain (and makes every lock stale).
+- `kernel` = `lean4` `4.30.0`, build = Saniwa's installed-file inventory digest.
+- `prelude` = Ukehi's prelude digest; checked equal to Saniwa's at run time (`K0103`).
+- `proof_library` = `digest(proof-library, canonical JSON [[path, digest(source, bytes)]])`
+  over `formal/lean/Makoto/Proof/*.lean` (sorted), embedded at compile time and checked at
+  run time to be byte-identical to the sources of the library Saniwa's producer imports
+  (`K0103` otherwise — e.g. when the library was edited between two crate compilations).
+- `portfolio` = `ukehi_auto/1`; `ukehi_rules` = `ukehi::RULE_VERSION`; `saniwa_profile` =
+  `saniwa::evidence::PROFILE`.
+- The base `support` member is `[["Makoto.Proof.Termination", digest(source, bytes)]]`.
+
+### Where the Lean libraries are at run time
+
+Saniwa locates them (Kamotsu does not choose): the pinned Lean distribution under
+`$ELAN_HOME/toolchains/leanprover--lean4---v4.30.0` (`ELAN_HOME` defaults to `~/.elan`), and
+the tool-owned Lean sources in `share/makoto/formal/saniwa` under the installed toolchain.
+Source builds use `formal/saniwa` in the checkout. Saniwa builds the replay programs and
+keeps its verifier receipts under that directory's `.lake`. The binaries embed the Makoto
+proof library sources.
+
+### Layout under `<package>/target/`
+
+```text
+debug/<name>                    checked build (kamotsu build)
+release -> releases/<ofuda hex> the published release: a symbolic link, replaced atomically
+releases/<ofuda hex>/<name>, <name>.ofuda, <name>.evidence/
+kamotsu/base/                   Saniwa replay bases (removed after each command)
+kamotsu/evidence/               default Lean evidence cache
+kamotsu/build-history-v1.json   latest attempt and successful per-operation baselines
+kamotsu/staging/                release staging (removed after each command)
+kamotsu/checked/, kamotsu/native/, kamotsu/verify-<pid>/   scratch of build, test --native, verify
+```
+
+The default native witness store is `$XDG_CACHE_HOME/kamotsu/witnesses/v1`, falling
+back to `$HOME/.cache/kamotsu/witnesses/v1`. `KAMOTSU_EVIDENCE_CACHE=<dir>` sets the
+cache root for either proof profile. `off` disables reuse. The native store keys each
+witness by toolchain build, proof profile, producer version, regenerated proof base,
+obligation ID and goal digest. Each reader holds a per-key lock through replay.
+Writers publish accepted evidence atomically. After writes, Kamotsu reclaims the
+oldest published witnesses above the byte budget, skipping active keys. The default
+budget is 256 MiB and `KAMOTSU_WITNESS_CACHE_BYTES` overrides it.
+
+Each release stages a fresh generation under `kamotsu/staging/` and authenticates
+any source sidecar. Under the writer lock, Kamotsu compares any existing
+`releases/<Ofuda hex>` with the staged inventory, file types, execute bits and
+bytes. A match reuses the generation. A difference refuses publication and names
+the first differing path. The operator can inspect and remove the divergent
+directory, then release again. A successful switch of `target/release` retains its
+immediate predecessor and removes older generations. Republishing the current
+generation preserves both. The success report includes both paths.
+
+Registry resolution requires a reviewed binding for each path dependency. The
+root's own manifest may declare a registry range, the root itself has its version
+request, a held lock entry can replay even after a yank, and a repeatable
+`--pin NAME=VERSION` supplies an exact operator requirement. Each pin must match
+the final selection. Updating an unranged path target releases its held entry and
+requires a pin. An unbound path refuses the solve at the declaring version.
+Unavailable candidates require acquisition and authentication failures identify
+the failing record. Authenticated candidates can be bypassed for an incompatible
+toolchain, a module ownership conflict or a binary in a library position.
+
+For registry fetch or update over a lock, `--previous-index OLD` must match the
+lock's index digest. Kamotsu checks every record in OLD against the supplied index
+before acquisition. With the lock alone, it reports the checked record count and
+states that it did not check the history of unselected versions.
+
+### Messages and exit status
+
+Human output: one line per step, `{component:>12}  {message}`, on standard error;
+diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard output.
+
+`--message-format json`: one Makoto canonical JSON object per line on standard output
+(`kamotsu run`: on standard error, since standard output is the program's). Every object has
+`"schema": "makoto.kamotsu.message.v0"` and a `"kind"`:
+
+| kind | fields |
+| --- | --- |
+| `status` | `component`, `message` |
+| `workspace-member` | `member`, `root`, `phase` and the member's `exit_code` on completion |
+| `build-history` | `root`, `operation`, `exit_code`, `plan_digest` (null if discovery failed), `replaced` (`NAME=DIR` per local replacement), and `recorded` |
+| `witness-cache` | `package`, `profile`, `searches`, `replays`, `cache_hits`, `rejected`, `bytes_read`, `bytes_written` |
+| `rebuild` | latest attempt's `root`, `operation`, `exit_code`, `plan_digest`, `replaced`, requested `step`, `step_status`, `changes`, `first_affected_step`, and native proof work |
+| `diagnostic` | `severity`, `code`, `message`, `location` (`file`, `line`, `column`, `end_line`, `end_column` or `null`), `labels`, `notes` (`Diagnostic::to_json`) |
+| `text` | `text` |
+| `plan` | `root`, `operation`, `plan_digest`, `approvals` (per command class: `commands`, `for`, `native_required`, `kernel_required`, `approval_digest`, `status` `measured`/`not-measured`/`unavailable`, `unmeasured`), `source_lock`, `locked`, `packages` (with `replaced`), `edges` (with `selected_source`, `replaced`), `replacements`, `toolchain`, `proof_profile`, `recipe`, `native_tools`, `steps`, `settings` (outside the plan) |
+| `plan-approval` | `--expect-plan`: `root`, `command`, `expected`, `actual` (`plan`: `approves`), `source_plan_digest`, `matched`, `complete`, `unmeasured`, `plan_file`, `compared_with` (`plan-file`/`build-history`/null), `changes` (`input`, `old`, `new`, `first_affected_step`) |
+| `why` | `root`, `package`, `version`, `directory`, `source_digest`, `pin`, `replaced`, `replacements`, `path_count`, `paths`, `edges`, `truncated`, `streamed` |
+| `why-path` | `root`, `package`, `path`. When `streamed` is true, each complete path follows the summary as one record. |
+| `check` | `package`, `core`, `sources`, `functions`, `spec_functions`, `lemmas`, `examples` |
+| `obligation` | `id`, `class`, `span`, `status`, `reason`, `proof` (prove; makotoc: `number`, `goal`, `claim`, `depends_on`) |
+| `test`, `example` | `name`, `mode` (`interpreter`/`native`), `passed`; `native` records also `skipped` |
+| `release` | `package`, `ofuda`, `artifact`, `obligations`, `dir`, immutable `generation` path and public `link` |
+| `release-divergent` | `package`, `ofuda`, `generation` and first differing relative `path`. A non-UTF-8 path also carries its raw bytes in `path_hex`. |
+| `registry-diff` | `registry`, old and new snapshot digests, `extends`, record `changes` |
+| `registry-coverage` | `locked_records` counts the checked pins. `full_history` records whether the check included unselected history. Indexed fetch and update over a lock also include this object as `registry_coverage`; the update digest binds that scope. |
+| `fetch` | Registry fetches include the selected `registry` and a sorted, de-duplicated `bypassed` list of candidate names, versions and reasons. |
+| `update` | Registry proposals include `bypassed`, old and proposed registry findings, any `operator_pins` and `versions`. A lower proposed version carries `downgrade: true`. The proposal digest covers these fields. |
+| `verify` | `outcome` (`accepted`, `source-proof replay passed`, `refused`), digests or `reasons` |
+| `explain` | `id`, `goal`, `status`, `provenance` |
+| `audit` | `granted`, `used`, `reachable`, `functions`, `ledger`. With `--index`, `registry` gives the name, index digest and findings, including when package checking fails. |
+| `run` | `exit_status`, `unknown_checks` |
+
+`test --native` emits one `native` record for every test and every example, after the
+interpreter's: `passed` is `true` only when the native run agrees with the interpreter's;
+`skipped` is `true` when it was not run natively (the `K0506` cases), and `passed` is then
+`false` — a skipped one never counts as agreeing.
+
+Graph edges identify the declaring manifest, dependency field, one-based line and column,
+requested relative path, and selected package. A package's `source_digest` identifies its
+own snapshot of candidate source files. The release inventory additionally accounts for
+linked dependencies and the compiler's module and item checks. The package lock is
+excluded from the snapshot digest. The proof profile record names the input that selected it.
+Its `kernels` field names each applicable proof checker. The embedded checker has a build
+digest. The Lean checker reports its required version, with its local identity unresolved
+until a build probes the installation.
+
+`why` reports an exact path count and shows up to four representative paths by default.
+`--all-paths` streams results above 128 paths. The JSON count is a decimal string when
+it exceeds the canonical signed integer range. An unknown package yields `K0005`.
+
+Exit status: 0 success; 1 refused/failed; 2 usage; 3 infrastructure unavailable or
+inconclusive (never a verdict on the program); 4 `verify`: source-proof replay passed.
+`run`: the program's status, or 101–105 for a fault (as the checked native build).
+`prove` and a refused `build --release` exit 3 when every obligation that is not proved is
+open for reason `inconclusive` (and 1 as soon as one is open for another reason).
+
+### Other decisions
+
+- **Library release.** The artifact is the exact canonical Core used for proof
+  generation. The producer resolves the sources a second time and checks the inventory
+  and bytes. The verifier regenerates them and checks all evidence independently.
+  Each dependency contributes its own policy over its module closure. The lock records
+  each dependency's source tree. See chapter 05 §3.1 for the certificate fields.
+- **Reproducibility at binary release.** `build --release` builds the release C twice, in two
+  directories, under the recipe; `codegen.reproducible` and `Facts::rebuild` record whether
+  the bytes are equal. `verify` sets `reproducible` from its own rebuild.
+- **`--locked`** compares the complete regenerated lock *before proving*, with each entry's
+  proof the one that will be attempted (script digest or `portfolio/ukehi_auto/1`); an open
+  obligation then refuses the release anyway. `--locked` never writes the lock.
+- **A release never rewrites sources.** A stale script that is accepted again keeps its
+  header in a release (a rewrite would change the certified source tree); `kamotsu prove`
+  rewrites it. Release and prove (without `--item`) rewrite `Kamotsu.lock`.
+- **Ledger first.** A release with a non-empty ledger is refused before proving (`K0302`).
+- **Evidence lookup.** The advisory key binds the proof library, portfolio, generated
+  base, obligation ID and exact script. A native backend edit can reuse a proof term.
+  Saniwa replays each hit. Locks and certificates still bind the full toolchain build.
+- **Evidence production** runs up to `KAMOTSU_JOBS` (default min(4, CPUs)) sandboxed
+  workers in parallel. Saniwa groups up to 16 fixed tactic wrappers or replay
+  requests per worker to share immutable imports. Results stay in goal order. Every
+  status comes from a fresh Saniwa replay of the bytes that are kept. `saniwa::produce`
+  replays the evidence it exports before returning it and returns that replay's audited
+  axiom set (`saniwa::Produced`); `kamotsu prove` uses that verdict for freshly produced
+  evidence instead of replaying every goal a second time (`ProveOptions::replay_produced =
+  false`). `build --release` (the default, `true`) replays freshly produced evidence again,
+  from the bytes it bundles; cached evidence is always replayed (`saniwa::check_many`);
+  `verify` replays every bundled object, with no cache and no production.
+- The host gives each producer step 120 seconds by default. For expensive proofs or a busy
+  host, set `SANIWA_PRODUCER_SECONDS` to a whole number from 1 through 1800. Invalid values
+  use the default. This leaves sandbox startup probes, evidence identity and replay unchanged.
+- **Inconclusive is not a failed proof** (ch. 04 §1.2, §7). A producer stopped by Saniwa's
+  host watchdog (`W0012`), a sandbox that cannot start (`W0005`) and a replay that cannot
+  finish (`W0008`) leave the obligation `open` for reason `inconclusive`: the status line, the
+  `K0201` diagnostic and the `obligation` record say so, and `prove` or a refused release
+  exits 3 when that is the only reason. The lock never records such an attempt as a failure:
+  the obligation keeps the entry of the lock on disk when that lock was written by this
+  toolchain for the same goal digest (otherwise it is recorded as not yet proved, as an
+  unattempted one would be).
+- **`prove --item <module::item>`** rewrites only that item's entries of the lock on disk
+  (ch. 05 §4). With no lock on disk there are no other entries to keep, and a lock lists
+  every obligation of the package, so it writes the *complete* lock — what a full `prove`
+  that proved only that item would write: the item's entries from this run, every other
+  obligation recorded as not yet proved (no `proof`) — and says so in a status line. An
+  unreadable lock on disk stops `--item` (a full `prove` replaces it).
+- **A rejected generated module says why.** When the generated definitions or goals fail
+  trusted elaboration, Saniwa's `W0003` carries the frontend's messages as notes
+  (`MakotoPkg/Defs.lean:<line>:<column>: <severity>: <text>`, bounded) in terms of generated
+  names; `build_base` adds which source item each is about (Ukehi's name map), and when the
+  fixed termination procedure (`makoto_decreasing`) rejected a recursive spec function it
+  says so, names the function and its `termination` obligations, and points the diagnostic
+  at the function's source. `prove`, `build --release` and `verify` print it.
+- **Example records** are made for every public, non-test, non-intrinsic exec function.
+  `exempt = "singleton outcome"` when the outcome carrier is statically a singleton and
+  there are no negative examples.
+- **`test --native`** appends one Core function per case and compiles the suite once in
+  checked mode. Each case runs in a fresh process. Arguments use the interpreter's evaluated
+  entry values, including calls to specification functions. The harness prints the result
+  and every final mutable referent after a marker, traversing arrays in loops. These values
+  must equal those checked by the interpreter, as must the program output. Faults must
+  match the output prefix, fault identity and exit status. A skipped execution is reported
+  as `K0506` and never counts as agreeing.
+- **`verify` step 6** evaluates the floor and the policies on the regenerated certificate
+  with the presented native record (the native fields are regenerated only at step 7);
+  the package policy's *digest* is compared at step 6, its *verdict* at step 8.
+- **`audit`** exits 1 for a non-empty ledger or any finding from the requested registry check.
+- **`lint`** exits 1 when any lint fires.
+
+## Tests
+
+`RUSTC_WRAPPER= CARGO_TARGET_DIR=target/K cargo test -p kamotsu -p makotoc -p harae --offline`
+(12 minutes on a 16-core host with a warm evidence cache, 28 minutes after a toolchain change
+empties it; 42 tests; the end-to-end tests skip with `SKIP …` when the pinned
+Lean or the Xcode tools of the recipe are missing).
+
+- `src/**` unit tests: identity inputs, package loading on one snapshot (and its refusals),
+  atomic publication, verify step 1 and outcome codes, harness generation and rendering.
+- `tests/transfer.rs`: `examples/transfer` through check, fmt, lint, test, test --native,
+  run vs. checked build, release, verify (accepted), explain, audit, and a second release
+  under `--locked` (identical executable, Core and goal list); the stock producer without
+  cache twice (identical evidence and Ofuda); the two rejection fixtures (debit before the
+  failure return → `postcondition` open, earlier release untouched; same balance twice →
+  `E0652`).
+- `tests/gate.rs`: the gate-level rejections of ch. 06 §4 (obligation removed → step 4;
+  evidence rebound to an inequivalent goal → Saniwa `W0007` at step 5; envelope naming
+  another goal → `W0103`; spec changed → step 4; `assume`/`axiom` anywhere → release `K0302`
+  and verify step 4; one executable byte → step 7; non-canonical / unknown field → step 1;
+  stage, entry point, toolchain and kernel identities → step 4; a native tool identity →
+  step 7; `verified_codegen = true` → `O0918` before proving; `io` without the capability →
+  `E0701`; stale lock under `--locked` → `K0305` before proving), a stricter verifier policy
+  (step 6), and *source-proof replay passed* without the native environment.
+- `tests/order.rs`: the order fixture of ch. 06 §5 item 3 (interpreter, checked build, open
+  `bounds` obligation ahead of the right-hand side).
+- `tests/scripts.rs`: committed scripts (lock records the script digest), a stale script
+  retried and its header rewritten, `native_decide` refused by the producer (obligation
+  open), an orphan entry (`U0104`).
+- `tests/lock.rs`: `prove --item` with no lock writes the complete lock (and with a lock,
+  only the item's entries); a committed script that loops forever, with the watchdog
+  shortened, is `inconclusive` (`W0012`) in `prove` and `build --release` (exit 3, nothing
+  published, the lock byte-identical to the one before); next to a genuinely open
+  obligation the same run exits 1.
+- `tests/native_records.rs`: `test --native --message-format json` gives one native record
+  per test and example, with `passed` and `skipped` (a `K0506` example).
+- `tests/soundness.rs` rows 13–15 assert the admission failure from the tool's own `W0003`:
+  Lean's message (the termination procedure, on the raw judgment, and nothing else), the
+  note naming the recursive spec function, and the diagnostic's source location.
+- Environment: `KAMOTSU_JOBS`, `KAMOTSU_EVIDENCE_CACHE` (the tests share one advisory cache
+  under the cargo tmp dir; the determinism test turns it `off`), `KAMOTSU_KEEP_TEST_DIRS`;
+  Saniwa's test-only `SANIWA_TEST_WATCHDOG_MS` can only shorten the configured producer
+  deadline in `tests/lock.rs`.
+
+## For the other six acceptance packages
+
+Survey of 2026-12-01 on copies of the front end's fixtures
+(`crates/makoto-front/tests/packages/<p>`, no scripts, portfolio as it was then — another
+engineer is tuning `ukehi_auto`): `kamotsu test` and `kamotsu test --native` pass and agree
+on all six; `kamotsu prove`:
+
+| Package | Obligations | Closed by `ukehi_auto` | Open (all `no_evidence`, W0006) |
+| --- | ---: | ---: | --- |
+| search | 53 | 53 | — |
+| codec | 52 | 50 | `codec::encode_decode#d.lemma.1`, `codec::decode#s8.postcondition.1` |
+| fill | 54 | 54 | — |
+| divrem | 42 | 38 | `divrem::truncation#d.lemma.2`, `#d.lemma.3`, `divrem::rem#s11.div_zero.1`, `divrem::rem#s13.postcondition.1` |
+| mask | 11 | 11 | — |
+| ledger | 77 | 73 | `ledger::sum_update#s2.assert.1`, `#s4.assert.1`, `#d.lemma.1`, `ledger::@example1#d.example.3` |
+
+To bring one up: copy it to `examples/<p>`; add the `[verification]` table (see
+`examples/transfer/Kamotsu.toml`); `kamotsu check`, `fmt --check`, `lint`, `test --native`;
+`makotoc obligations` lists ids and goal digests, `kamotsu explain <id>` the binder and
+hypothesis names, `kamotsu prove --export <dir>` the open goals; write
+`proofs/<module>/<item>.proof` entries (`-- @goal <id> <digest>`); `kamotsu build --release`
+then `kamotsu verify target/release/<p>.ofuda target/release/<p>`. Put the rejection fixture
+in `crates/kamotsu/tests/` as a mutation of a copy (see `tests/transfer.rs`), so the lock is
+regenerated and a stale lock never counts as the refusal.
+
+## Spec questions
+
+1. **What the build digest identifies** (ch. 05 §6.2 `toolchain.build`, ch. 06 §3) is not
+   defined. Reading: the toolchain's source inventory plus the compiler version (above).
+2. **Where `codegen.reproducible` comes from** at release time is not stated. Reading: two
+   builds under the recipe in separate directories, compared byte for byte.
+3. **`--locked` vs. production.** The lock records the proof that *proved* an obligation;
+   before proving, only the intended proof is known. Reading: compare with the intended
+   proofs first (fail fast); unproved obligations refuse the release anyway.
+4. **Stale scripts in `build --release`.** Ch. 04 §5 says `prove` rewrites the recorded digest;
+   a release that did so would certify bytes other than the ones on disk afterwards.
+   Reading: a release never rewrites sources.
+5. **`kamotsu explain` "status"**: explain replays nothing; it reports what the lock records
+   for the regenerated goal digest (or that the entry is stale/missing) and says so.
+6. **"Public exec function"** for example records and the strict policy: tests are excluded
+   (they are not part of the interface). Reading recorded; `main` is included if `pub`.
+7. **`kamotsu verify` and the lock**: verification does not read the lock (the snapshot
+   reads it, nothing uses it).
+8. **The acceptance triple's policy digest** is the verifier policy's (`--policy` file or the
+   built-in strict policy), resolved as `ofuda::Policy::digest`.
+9. **A native tool identity that differs at step 7.** Ch. 05 §7.3 says a verifier whose tools
+   do not match the recorded identities "can complete only the source-proof replay"; ch. 06
+   §4 says an edited tool identity MUST be *refused* by step 7. A verifier cannot tell an
+   edited record from a different host. Reading: refused (exit 1), and the diagnostic says
+   that steps 1–6 passed and that the native checks could not be completed here. The
+   *source-proof replay passed* outcome is reserved for a verifier with no native tool
+   environment at all.
+
+## Requests
+
+1. **Root `Cargo.toml`**: add `kamotsu = { path = "crates/kamotsu" }` to
+   `[workspace.dependencies]`. `makotoc` uses the pipeline library through a direct path
+   dependency until then (the brief asks `makotoc` to call it).
+2. **saniwa**: installed toolchains resolve the tool-owned Lean directory from the
+   executable's installation prefix. See *Where the Lean libraries are at run time*.
+3. **saniwa**: `Toolchain::proof_library_sources() -> &[(&str, &[u8])]` (or a digest) so that
+   Kamotsu does not embed a second copy of the proof library to compute `proof_library`.
+4. ~~**saniwa**: `produce` replays the evidence before returning it but drops the verdict;
+   returning the audited axioms would save one replay per goal.~~ Done: `saniwa::Produced`;
+   `prove` uses it, a release still replays (see *Evidence production*).
+5. **saniwa / proof library**: a failed `ukehi_auto` reports "left an open goal" as an error,
+   not as `Tactic.unsolvedGoals`, so `W0006` carries no residue and `prove --export` has none
+   to pass on. Surfacing the portfolio's own failure message as a residue note would help.
+6. ~~**saniwa**: when provisioning compiles the pinned library and Lean fails
+   (`W0002 pinned library generation failed for Makoto/Proof/Auto.lean`), the Lean messages
+   are dropped; including them (as notes) would make a broken library edit diagnosable.~~
+   Done: `W0002` (library and Lake build) and `W0003` (generated modules) carry Lean's
+   messages as bounded notes.
+
+## Defects found
+
+None that blocks `examples/transfer`. Observations recorded for the owners:
+
+- (saniwa, provisioning) The first run of `cargo test -p saniwa` failed in 4 base tests with
+  `W0002 pinned library generation failed for Makoto/Proof/Auto.lean`: the test binary had
+  been compiled while `formal/lean/Makoto/Proof/Auto.lean` was being edited by another
+  engineer, and the embedded copy did not compile. A rerun after the edit passed. Not a
+  defect of Saniwa's logic; see request 6.
+- (ukehi, cosmetic) In the name map a value equation and the well-formedness fact that
+  follows it carry the same origin text (`explain` shows e.g. `h6: s3: temporary 1 = …` and
+  `h7: s3: temporary 1 = …`, where `h7` is the range fact of `t1_0`). Not a soundness issue;
+  "range of temporary 1" for the second would read better.
+- (makoto-cgen, not a defect) For `transfer`, the checked and the release executables are
+  byte-identical: every runtime check of the checked build is provably dead and clang
+  removes it. Expected; worth knowing before reading anything into equal digests.

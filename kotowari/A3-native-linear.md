@@ -1,0 +1,645 @@
+# Appendix A3 — Makoto linear integer evidence
+
+Normative for replay profile **`makoto-linear/3`**. This profile verifies an
+obligation by ruling out every arithmetic case in which the claim could be false.
+Kamotsu embeds the Makoto checker and runs it through the reference interpreter.
+
+## 1. Profile selection and base
+
+New packages created by `kamotsu new` declare `proof_profile = "makoto-linear/3"`
+in their manifest's `[toolchain]` section. The compiler tries the native profile
+first for ordinary checking, emission, builds and execution. A package that selects
+the Lean profile can fall back to that checker if the native profile cannot verify
+the linked program. Explicit `prove` and `build --release` use the selected profile.
+The `--native-proofs` or `--lean-proofs` flag selects a profile for production.
+Without a flag, the producer uses a recognized profile from the package lock,
+then the optional root manifest profile, then the embedded `makoto-linear/3` default.
+Each release uses one profile for every goal. Verification selects the locally
+implemented profile named by the Ofuda's `toolchain.saniwa_profile` and
+compares the entire regenerated toolchain identity. [Profile selection](05-toolchain.md#2-commands) · [Lean proof-term replay](A2-evidence.md)
+
+Existing manifests and locks naming `makoto-linear/1` or `makoto-linear/2`
+continue to select native proof production. An unlocked build writes fresh
+version 3 evidence. Reproducing an earlier locked release or replaying its
+Ofuda requires the compiler it names. Version 2 introduced the `cuts` and
+`steps` fields. Version 3 gives preservation of a verified prefix across a
+single store its own `pointwise_store` selector.
+The verifier checks the exact profile and kernel build before accepting evidence.
+
+The kernel name is `makoto-linear`, its version is `3`, and its build digest is
+the Makoto toolchain build digest. That inventory includes the checker source
+and its implementation dependencies. The proof library digest is
+`digest(proof-library, "[]")` over the two ASCII bytes. The stock producer
+records portfolio `linear-elimination/3`. The base digest uses the A1 §9
+construction with this kernel build, an empty support list, Ukehi's prelude and
+definitions digests, and every regenerated obligation ID and goal digest in order.
+
+Before admitting a base, Kamotsu MUST inspect every recursive specification
+function in the linked program, including unused declarations. It admits two
+bounded schemas. The **guarded sum** has one `Seq<u64>` parameter, mathematical integer result,
+no explicit precondition and the single measure `len(s)`. For a nonempty
+sequence let `last = len(s) − 1`. Its body returns zero on an empty sequence,
+and otherwise calls itself on `subrange(s, 0, last)` and adds `int(s[last])`.
+The verifier matches the exact validated Core tree, the declaration ID of the
+self-call, and the complete Ukehi-emitted definition. It checks the generated
+guard on **every** in-range element (`0 ≤ s[i] ≤ 2⁶⁴−1`), zero result outside
+the guard, and emitted measure `(len(s) + 1).toNat`. [Recursive schema recognition](../crates/ukehi/src/sum.rs)
+
+This schema is total. On nonempty lists the prefix has one fewer element and
+inherits the element bounds. Induction on length identifies the result on the
+guarded domain with the mathematical sum of the elements. This justifies the
+sum and update rules in §3. The verifier still regenerates and checks the
+package's obligations, including those concerning recursive calls.
+
+The **integer countdown** has a single source measure that is a mathematical
+integer parameter `m` and an emitted measure exactly `(m + 1).toNat`.
+Every direct self-call must pass `m − c` at the same argument position, for
+a positive integer literal `c`. At each such call the verifier must establish
+`m ≥ 0` using the declaration's precondition or guards on that path. It
+recognizes sufficient comparisons against literals under branch polarity,
+negation and positive conjunction. For example, in the false branch of
+`m < 0` the current `m` is nonnegative. The next natural measure
+`max(0, m − c + 1)` is then strictly smaller than `m + 1`, including when
+the subtraction steps past zero.
+
+The verifier traverses the original Core preconditions and body and independently
+checks the complete Ukehi-generated declaration, including the guard and
+default. Direct self-calls must be applied at the original arity, must occur at
+least once and must have the same count in both representations. Recursive
+calls in a precondition, an unsupported source binding form, or failure to
+justify even one call prevents countdown admission. Each traversal permits
+32,768 visits and depth 128. Countdown admission establishes totality only.
+The checker also admits interval measures with strict endpoint progress under the
+actual path predicates, scoped subtraction aliases, positive integer quotients
+with strict decrease, and strict list prefixes on nonempty inputs. Every
+recursive declaration in the regenerated base must pass both the Core and
+emitted-term checks. [Recursive admission](../crates/ukehi/src/countdown.rs)
+
+The verifier can unfold eligible nonrecursive functions over the generated
+carriers using Ukehi's own terms and declaration table. Up to 32 parameters are
+admitted by the bounded symbolic expansion. Eligible bodies include options,
+records, fieldless enums, projections, typed literals and pattern matches.
+Each use freshens the binding identities of universals, existentials and
+`some` patterns. A local `let` substitutes its value in the body after
+interpreting that value in the enclosing scope. The relational translation
+can expand only the outer application in the claim, keeping nested calls
+available for congruence. The pinned syntax
+checker limits a body to 128 nodes and depth 32. Expansion permits 12 nested
+calls, term depth 256 and 65,536 node visits per goal. [Definition unfolding](../crates/ukehi/src/unfold.rs)
+
+## 2. Evidence object
+
+An object MUST be in Makoto canonical JSON, fit in 1,048,576 bytes, and contain
+the following members. The optional component array appears only in a composite derivation. The evidence digest and bundle filenames follow
+the usual Ofuda rules.
+
+| Member | Required value |
+| --- | --- |
+| `profile` | The string `makoto-linear/3` |
+| `base` | The verifier's regenerated base digest |
+| `id` | The externally selected obligation ID |
+| `goal` | Its regenerated goal digest |
+| `translation` | The selected derivation in §3 |
+| `cuts` | For `pruned`, the strictly increasing split positions at which the verifier must emit prefix rows. Omitted for ordinary derivations. |
+| `components` | For a composite derivation, one noncomposite translation per regenerated leaf, in order. Omitted for every other derivation. |
+| `steps` | For a tree derivation, the ordered inference rules and the selected translation for every leaf. |
+| `weights` | One array per regenerated branch, in order, and one integer per row in that branch, in order |
+
+Each weight ranges from 0 through 9,223,372,036,854,775,807 inclusive. This is
+the nonnegative part of the signed 64-bit canonical JSON integer range.
+The verifier MUST compare the envelope with its own inputs, require canonical
+bytes and check both array dimensions against the regenerated matrices.
+
+## 3. Generating counterexample branches
+
+Every translation starts from the same verifier-selected goal. The producer tries supported translations. Replay runs exactly the one named in
+the evidence and regenerates its branches.
+
+| Translation | Operations in order |
+| --- | --- |
+| `direct` | Lower the original goal to arithmetic branches. |
+| `expanded` | Unfold eligible definitions, introduce leading universals and implications, normalize Euclidean division and XOR, then lower. |
+| `contextual` | Unfold eligible definitions, then perform steps 1–4 below. |
+| `focused` | Perform the contextual steps with additional premise selection for large contexts and context simplification immediately before the first universal instantiation. This exposes indices found by substituting earlier assignments into reads. |
+| `case_components` | Propagate unconditional constructor equalities, specialize on an observed constructor or guard, and discharge each regenerated conjunct and universal introduction in every case. |
+| `word_cases` | Interpret an exact low mask as Euclidean remainder. Dropping a positive remainder on its identity interval requires both inclusive lower and exclusive upper bounds. If the bounds are undecided, replay the complementary case as well. |
+| `integer_relations` | Use guarded Euclidean quotient identities and close integer difference constraints on observed equality classes. Edge costs add along paths, and a negative cycle is inconsistent. |
+| `grounded`, `predicate_facts` | Evaluate actual declaration bodies under unconditional concrete equalities. A partially observed list supplies its known length and cells. Reconstruction needs every index inside that length. Positive predicate facts can contribute observations through their checked guards. |
+| `concrete_encodings` | Establish an option constructor from its discriminator or a positive match with an impossible alternative. Reuse observations on its arbitrary payload. To recover an encoded value and endpoint, verify the proposed value against the complete admitted encoding on the same inputs, then apply codec uniqueness. |
+| `sliced` | Keep the connected component of premises sharing variables with the claim, then expose predicate definitions and evaluate concrete observations in that component. |
+| `integer_cuts`, `focused_cuts` | Add integer inequalities obtained by adding rows with nonnegative weights and dividing by a positive common divisor of all variable coefficients, rounding the constant down. |
+| `arithmetic_classes` | Propagate equalities and Boolean gates in the counterexample. Generate linear identities and signed Euclidean quotient bounds over the resulting integer classes. Refute each branch, including both strict orders of a selected disequality. |
+| `affine_classes` | Collect opposite inequality rows as integer equations. Reduce by unit pivots and propagate equality of identical affine forms through function applications, then refute every counterexample branch. All coefficient arithmetic is checked. |
+| `affine` | Normalize integer offsets and literal multiples inside observed arguments before applying equality and order congruence. |
+| `finite_range` | Enumerate the integers from zero up to an observed small boundary of a word operation. Replay every individual case and both unbounded tails. |
+| `control` | Propagate Boolean guard assignments before splitting an observed constructor, then replay the resulting guarded obligations. |
+| `tree` | Replay the selected introductions, constructor cases, existential witnesses and declaration rewrites in preorder. Rebuild the exact branches locally and require every leaf and every arithmetic witness. |
+| `inverted_cases` | Refute the negated conclusion by opening positive existential premises, expanding observed contracts and eliminating conditional return values excluded by the actual comparison. Check every case of the finite controls chosen from those contracts. |
+| `contract_cases` | Recover an option from a false presence test and split the option that selects a joined return. Invert each contract and specialize negated existence at in-scope witnesses, retaining the original range and all guards. |
+| `discrete_cases` | Check that the observed integer predicate is exactly a disjunction of literal equalities. Replay one case for each value and the complement in which the predicate is false. |
+| `discrete_ranges` | After an exhaustive width split, expand checked predicate declarations, prove every positive conjunct and introduce each universal range index in its original scope. Instantiate positive universal premises at that same arbitrary index with their range guards intact. |
+| `bounded_words` | Bound observed integer declarations on context-specific input intervals, expand packed unsigned word identities under their guards, and refute the resulting arithmetic branches. |
+| `function_bounds` | Evaluate admitted integer functions on inclusive input intervals. Each undecided conditional includes both return paths. The result interval is conditional on all input bounds. |
+| `computed` | Evaluate closed expressions and conditional specification definitions with their actual bodies, domain checks, defaults and scoped environments. Retain any expression for which evaluation reaches its work limit. Continue with focused translation. |
+| `bounds` | Derive interval bounds from positive conjuncts and the prelude definitions. A missing bound or arithmetic overflow gives no corresponding finite endpoint. |
+| `congruence` | Apply equality congruence, constructor discrimination, conditional reduction and propositional case analysis to the asserted premises and negated conclusion. Bound syntax stays opaque. |
+| `pointwise_store` | Extend a proved prefix by one element. Check the store position against the previous prefix end, the upper bound against the destination length, and the stored value against the specified result at that index. Compare the old and new pointwise expressions at the same symbolic index. |
+| `sparse`, `thin` | Select up to fourteen or four relevant premises after context simplification, then apply focused translation. |
+| `relational` | Expose the head predicate of the claim and preserve repeated typed applications while simplifying record or option observations. |
+| `polynomial` | Normalize bounded integer polynomials. Treat the observed monomials as independent integer columns and add products of pairs of nonnegative rows whose monomials are already represented. Arithmetic replay must refute each resulting branch. |
+| `recursive` | Regenerate a bounded set of one-step equations at observed admitted recursive calls. Retain every domain and branch guard. |
+| `abstract` | Preserve connectives while abstracting unsupported propositions and observed data. Interpret each fresh proposition by its original truth value and each integer atom by its original value. Retain the original guards on instantiations. |
+| `pruned` | At the selected split positions in the abstract arithmetic problem, emit the current conjunction as an obligation. Each prefix covers every continuation and requires a contradiction witness. Independent replay performs no search for split positions. |
+| `cases` | Regenerate all constructor branches of a selected outer datatype, both truth values of a condition, or every alternative of a positive disjunction. A `some` payload is an arbitrary fresh value of the exact carrier. |
+| `call_footprint` | Transport a pure application across equal observed reads. Reconstruct every finite index or the entire recursive read interval, with the original predicate’s length, scalar arguments and full element domains. |
+| `checked_call_value` | Reuse the value of a pure call from a positive equality after checking its scalar arguments, list domains and every read in its regenerated footprint. |
+| `frame_return` | Decompose a constructor return into its full set of obligations, including both arms when an earlier option controls the result. Check read-footprint equalities and all complete integer partitions used to establish scalar flags. |
+| `copy_step` | Split a read after a point write at indices with a shared additive offset. In the equality case check the write is in bounds and its source cell is correct. In the disequality case require the earlier copied range. |
+| `rejected_cell` | Under a negated predicate or established `none` return arm, specialize a universal equality from the assumed predicate at a positively observed unequal cell. Prove every original index guard. |
+| `guarded_calculation` | Select a guarded branch of a regenerated integer recurrence, expand its actual pure helpers, and compare the resulting update with the executable expression using prior positive equations. |
+| `packed_word` | Reassemble one, two, four or eight bytes using the complete regenerated unsigned bitwise recurrence, its actual domain at every count, and the established value of every contributing byte. |
+| `frame_observations` | Specialize positive cell equalities at observed indices, follow guarded reads through point writes, and verify all path conditions and the rewritten claim. |
+| `read_chain` | Compose guarded equalities at a single read index through up to eight links. Regenerate each quantified range condition and require the arithmetic evidence to establish every guard, including index disequalities for point updates. |
+| `frames` | Specialize positive frame premises at matching observations and retain their range guards. Check the resulting read and arithmetic obligations. |
+| `components` | Split conjunctions after right introduction. Check both branches of propositional conditionals under complementary premises. Every resulting leaf must replay. |
+| `induction` | Generate the return-path obligations for a result property of an admitted definition with fresh parameters. Each smaller self-call's property is guarded by its own domain. Require every step and the original caller strengthened by the conditional property to replay. |
+
+The contextual and focused steps continue below. Record projections, finite
+enum cases, options and integer-list equality can introduce fresh
+observations. A possible original counterexample must extend to the generated
+observations. An equal-length pair of distinct integer lists has a differing
+in-range index. Every rule that uses this fact preserves the index and range
+constraint. [Typed declaration information](../crates/ukehi/src/datatype.rs)
+· [Records and options](../crates/kamotsu/src/native_proof/records.rs)
+· [Sequence comparison](../crates/kamotsu/src/native_proof/list_equality.rs)
+
+1. Substitute literal integer lists established by whole equalities into a
+   leading universal claim. Evaluate closed expressions and introduce leading
+   universal quantifiers and implications.
+2. Instantiate universal premises, simplify the context, simplify integer
+   options, simplify the resulting context again, then evaluate closed
+   expressions. Introduce any newly exposed leading universals and
+   implications. If the claim began this second introduction with a universal,
+   instantiate premises again using the new arbitrary indices.
+3. Normalize Euclidean division, then apply implications whose exact
+   antecedents occur among the known hypotheses. Normalize guarded sums,
+   sequence prefixes, integer-list equality, sequence reads and packed words, in that order.
+4. Normalize signed truncating division and remainder, integer conditionals,
+   Euclidean division and fixed-width XOR, in that order. Lower to the
+   arithmetic branches in the pinned order. [Replay pipeline](../crates/kamotsu/src/native_proof/mod.rs)
+
+**Large contexts.** The focused translation selects whole hypotheses before
+unfolding, after its extra context simplification, before its second right
+introduction, and after XOR normalization before lowering. At each point,
+a context of at most 128 hypotheses passes through. For larger contexts,
+the pass accepts up to 4,096 binders and 4,096 hypotheses. It retains the
+claim, every binder, and up to 40 original hypotheses in their original order.
+Every valuation satisfying the original premises satisfies the selected subset,
+so a refutation of the weakened context still establishes the original claim.
+
+Candidate selection starts with outer binding identities appearing in the
+claim. In groups of up to eight, it selects whole facts by overlap with these
+bindings and those introduced by earlier selections. A premise equal to the
+claim or to false has priority, followed by assignments to a relevant binder,
+greater overlap, fewer distinct dependencies and later position. Eligibility
+uses a budget of 512 nodes per term and 131,072 visits per pass. An uninspected
+premise can be omitted. Source labels and proof scripts play no role.
+[Premise selection](../crates/kamotsu/src/native_proof/premises.rs)
+
+The verifier translates the hypotheses together with the negated claim. It
+expands their Boolean structure into branches of simultaneous inequalities.
+Each row `[c, a₁, …, aₙ]` means `c + Σ aᵢxᵢ ≥ 0` over mathematical integers.
+In particular the negation of `r ≥ 0` becomes `−1 − r ≥ 0`. Lowering uses checked
+signed 128-bit arithmetic for coefficients. Boolean and propositional variables
+can take either truth value. Scoped variable identities distinguish binders.
+For a nonconstant row, let `g` be the greatest common divisor of the absolute
+variable coefficients. When `g > 1`, the verifier divides each variable
+coefficient by `g` and rounds the constant down to `floor(c/g)`. This preserves
+the inequality for every integer assignment.
+
+Affine sums, differences, constant multiples, comparisons and their supported
+logical combinations can be lowered. An unsupported premise is dropped
+in its entirety. This enlarges the possible counterexample set, so a refutation
+still rules out a counterexample to the original goal. The claim must translate
+in full. A resource limit or coefficient overflow makes that translation
+unavailable. The obligation stays open if no translation produces accepted
+evidence. If propositional simplification rules out all branches, the verifier
+emits one constant contradiction row with constant −1 and zero coefficients.
+It folds Boolean constants and identical or complementary tests, then
+propagates truth assignments in both directions through the shared graph
+of negations, conjunctions, disjunctions and equivalences. An inconsistent
+assignment removes the case. At a fixed point the verifier can partition
+the remaining cases by both truth values of an unresolved input. The
+expansion budget allows 65,536 gate evaluations.
+If two rows already collected in one branch have opposite variable coefficients
+and a strictly negative sum of constants, the verifier can finish that branch
+early. The resulting prefix still requires an independently checked witness.
+Other branches continue to expand.
+The retained columns follow original binder order. The pinned lowering
+implementation supplies branch and row order. [Goal lowering](../crates/kamotsu/src/native_proof/lower.rs)
+
+**Closed evaluation.** The contextual translation first evaluates supported
+scalar expressions, including literal-list lengths and reads. A false left
+operand decides conjunction and implication, and a true left operand decides
+disjunction, including when the right operand remains symbolic. For a universal
+over integers with explicit bounds `lo ≤ i < hi`, it can evaluate the predicate
+at every index of a concrete half-open range of up to 256 elements. An empty
+range satisfies the universal. A symbolic bound or an unknown evaluation
+leaves the expression available to later rules. The evaluator permits 131,072
+visits and depth 192. [Closed evaluation](../crates/kamotsu/src/native_proof/closed.rs)
+
+**Right introduction.** The verifier opens up to 128 leading universal
+quantifiers and implications on the right of the goal.
+Each universal introduces an arbitrary variable with its scoped binder identity.
+Each implication adds its antecedent as a hypothesis. Earlier hypotheses retain
+their original scope, and the enlarged context must fit the binder and hypothesis
+limits below. [Quantifier introduction](../crates/kamotsu/src/native_proof/quantifiers.rs)
+
+**Universal instantiation.** In the contextual translation, a whole positive
+integer universal premise can supply an instance of its entire binder-free
+body, including any range guard. Candidates are integer literals or outer
+integer variables in the current claim. Variables and literals at read and
+update indices take priority. Ordinary candidates are used when no index
+candidate occurs. For a frame claim ending in equality between two reads, the
+verifier selects universal premises with that same conclusion shape when any
+are available. A two-index ordered-read premise can also be specialized.
+For example, a claim `s[i] < target` and another observed read `s[mid]` can use
+the instance relating `s[i]` to `s[mid]`. A lower bound can use the opposite
+order. The second index comes from a positive equality, disequality or
+comparison on the same integer-list binder, possibly within a conjunction.
+Substitution uses binding identities, keeps every guard on both indices,
+and leaves each antecedent before the inner universal in its original scope.
+Each pass considers up to eight candidates per collection and adds at most 16
+instances, subject to 128 total hypotheses, 4,096 traversal visits and depth 128. [Universal instantiation](../crates/kamotsu/src/native_proof/instantiate.rs)
+
+**Context simplification.** Split conjunctions in a whole positive premise
+into their conjuncts. An unconditional equality with an outer variable on the
+left can rewrite subsequent premises and the claim using its binder-free right
+side. Reflexive equality and equivalence simplify to true, and reflexive
+disequality to false. Substitutions stay within their scope. A copied expression
+has at most 32 nodes. The pass permits 32,768 units for visiting and copying,
+with traversal depth 128. The length of a `List.replicate` with a natural
+literal count is that count. Supported pushes, constant-position reads and equality
+of literal integer lists can simplify directly. Element-by-element equality
+expansion accepts up to 64 elements. An integer universal can receive an outer
+substitution when its fresh binder cannot capture the replacement. The later
+implication pass scans whole positive implications once, adding an exact
+consequent when its antecedent is already known. It stops at 128 hypotheses. [Context simplification](../crates/kamotsu/src/native_proof/context.rs)
+
+**Records, fieldless enums and typed applications.** Ukehi reconstructs field
+names, field carriers, constructor names and function signatures from the
+checked declarations using the same names and types as the generated module.
+A field observation belongs to one outer binder and its declared field.
+Updating a field preserves all the others. Two records of the same type are
+equal exactly when all their fields agree, including fields that are lists,
+options and nested records. A conditional record selects the corresponding
+branch for each projected field. Fieldless enum values have one tag per
+constructor, constrained to the declared finite range. Matches must cover
+the variants, optionally with a final wildcard. [Declaration table](../crates/ukehi/src/datatype.rs)
+
+For outer options of other eligible carriers, a fresh proposition denotes
+presence and a fresh value of the declared element type denotes the payload.
+A universal of the form `∀ x, o = some x → P(x)` with a fixed option checks
+`P` on its payload when present. Trusted observations of a specification
+function have its declared result type. Identical applications share a
+result. For two calls of the same function the verifier can derive equality
+of their results under equality of every differing argument. This also
+applies to propositional results through logical equivalence. The relational
+translation uses up to four differing arguments per pair and other datatype
+passes use one. If relational preprocessing fails on a context of more than
+24 premises, it can retry with 24 whole premises selected by the dependency
+rule above. Up to three comparisons per call, 24 congruence facts,
+160 fresh observations, 131,072 visits and traversal depth 192 are supported.
+[Datatype and application normalization](../crates/kamotsu/src/native_proof/records.rs)
+
+**Integer options.** An arbitrary outer `Option Int` can be represented by a
+Boolean presence tag and an integer payload. Two options are equal precisely
+when their tags agree and their payloads agree whenever present. Supported
+constructor, presence-test and match expressions use these same rules.
+When a match produces data, its tag selects a branch and its `some` binder
+receives the actual payload. An absent option places no constraint on its unused payload. The pass permits
+32 fresh pairs, 32 nodes per copied payload expression, 65,536 visits and depth
+128. Closed evaluation and right introduction run again on the simplified
+goal. [Integer option simplification](../crates/kamotsu/src/native_proof/options.rs)
+
+**Sequence lengths.** Each list binder has its own nonnegative length. A list
+literal has its element count as length. An update preserves length at every
+index, a push increases length by one, and concatenation adds both lengths.
+These rules compose through supported operations and local bindings. A whole
+positive equality premise between sequences of the same element carrier
+implies equality of their lengths. A claim about equality of sequence contents
+requires evidence about the elements. [Sequence definitions](../formal/lean/Makoto/Prelude.lean)
+
+**Integer-list equality.** The verifier can assign each observed outer
+integer-list expression an integer identity. In a concrete model equal lists
+receive the same identity and distinct observed lists receive distinct
+identities. A comparison from the claim also introduces an index. If the two
+lists have the same length and differ, this index can be chosen in bounds at
+a differing element. The verifier can specialize a positive pointwise
+equality premise at this index with all its original guards. An equality in
+a premise implies equality of lengths. Two literals compare element by
+element. Replicated lists of the same positive length compare their repeated
+elements, and all zero-length replications agree. Comparing a list with its
+own point update checks whether the index misses or already holds the
+replacement. A conditional chooses the comparison in its selected branch.
+The observation pass permits 64 list expressions and 32 pairs, 192 nodes per
+copied operand, 16,384 visits and depth 128. [Sequence comparison](../crates/kamotsu/src/native_proof/list_equality.rs)
+
+**Sequence reads.** The contextual translation can represent an observed
+integer-list lookup by a fresh integer. Out-of-range reads yield zero. A read
+of an update yields the stored value when both indices coincide and the write
+is in bounds. Otherwise it yields the old read. Equal observed indices in the
+same sequence imply equal reads. A known index disequality can exclude the
+hit case of an update, in either operand order. The verifier can follow positive
+list aliases and compute concrete-index reads of integer literals with up to
+128 elements. It can enumerate every possible index for literals of up to 16
+elements. A repeated list yields its element at each in-range index. Appending
+an element or another list selects the old prefix or appended portion at the
+corresponding index. In `subrange(s,a,b)`, lookup at `i ≥ 0` reads
+`s[max(0,a)+i]` when that source index is less than `b`. All other reads
+return zero. The source list itself also gives zero past its end. A conditional
+list selects its branch before looking up the element. The pass permits
+48 symbolic read values, 128 derived facts, 16,384 visits
+and depth 128. The enlarged context must also fit the lowering limits.
+[Sequence read normalization](../crates/kamotsu/src/native_proof/reads.rs)
+
+**Frame invariants and byte copies.** For an integer list updated at one
+index, the verifier may specialize positive universal premises at the indices
+observed in the conclusion. Each instance retains its complete implication,
+including its range guard. Read-over-update distinguishes the written index
+from every other index. A repeated byte-extraction expression can be represented
+by one arbitrary integer in the outer scope. Different expressions retain
+different representatives. The verifier can compare two lists by proving
+length equality and equality of every in-range element. For an unclipped slice
+it proves both endpoint bounds, the common width and the pointwise relation
+with the actual source offsets. A point write outside a slice leaves that
+slice, and any pure call receiving it, unchanged.
+
+Boolean assignments and their guards can supply additional whole premises.
+A tree beginning with the `guards` step runs this pass on the original
+sequent before simplifying constructor assignments. Other trees retain their
+ordinary initial constructor simplification.
+The verifier extracts clauses from positive hypotheses and runs bounded unit
+propagation. A trial assignment whose clauses contradict supplies its opposite.
+A known option constructor can select its matching return arm. An arbitrary
+payload introduced for a known `some` is tied to the original payload by
+equality. A negated predicate on a `none` path supplies its whole regenerated
+definition as a counterexample hypothesis. Each conjunct of a positive
+postcondition requires its own checked evidence. The frame translation permits
+4,096 binders and initial hypotheses, 131,072 input nodes, depth 192, 10
+candidate indices, six selected frame instances, 12 supporting definitions,
+and 1,024 final branches. Boolean propagation permits 192 variables, 1,024
+clauses and 262,144 propagation steps. [Frame translation](../crates/kamotsu/src/native_proof/frames.rs) · [Guard propagation](../crates/kamotsu/src/native_proof/frames/guards.rs)
+
+A positive universal asserting equal reads outside a half-open write interval
+can establish a wider agreement on the same two lists. Two such universals
+can establish agreement through a common intermediate list. The checker
+requires each original write interval to lie within the claimed interval
+and each original universal's length bound to cover the claimed indices.
+It checks the identity of the intermediate list and the scopes of the lists
+and endpoints. A contiguous interval of equal reads can also establish an
+outside-write agreement when the range guards cover every claimed index.
+The search considers at most 48 agreements and unfolds up to
+24 positive predicate applications to obtain them. For a single read index,
+`read_chain` can use up to 64 positive quantified equalities and 48 point
+updates. Each link from a quantified premise retains up to six antecedents.
+Every point-update link requires the write to miss the selected read.
+[Composition of write intervals](../crates/kamotsu/src/native_proof/frames/encoding/chain.rs) · [Guarded read-equality paths](../crates/kamotsu/src/native_proof/frames/read_chain.rs)
+
+**Pure calls after a point write.** The verifier can determine which reads of
+one integer-list argument affect a pure call by interpreting its admitted,
+regenerated body. Two executions have equal other arguments and equal list
+lengths. Concrete integer expressions select known branches and resolve read
+indices. An unknown guard requires both branches. Each recursive invocation
+uses its complete domain test and off-domain default. A bounded universal
+can inspect each of up to 32 concrete integer indices. A universal element
+interval on the distinguished list adds a separate requirement that its truth
+value agree between the two lists. A whole-list comparison, a forwarded list
+whose declaration cannot be traversed, or a data-dependent read index prevents
+this rule from deriving the equality.
+
+For a point write, sufficient conditions are that its index lie outside the
+span of all finite observations and that the old and new elements satisfy each
+required interval. A positive whole-list range premise can establish the old
+element bound, since an out-of-range write preserves the list. A new element
+read from a list with a known range containing zero is also bounded at negative
+and past-end indices. For example, a recursive eight-byte read on a sequence
+of bytes can retain its value after a later header write. Writing 256 elsewhere
+can change the domain test, and the equality then needs separate evidence.
+The pass permits 64 calls, 8,192 evaluations, depth 160, 64 observed positions
+and four element intervals per application. Each frame component considers up
+to 24 applications and adds at most 12 call-preservation premises. [Finite read discovery](../crates/ukehi/src/footprint.rs) · [Point-write conditions](../crates/kamotsu/src/native_proof/frames/footprints.rs)
+
+**Cell observations.** The verifier can unfold the source predicates in a
+claim and handle each resulting conjunct separately. It can also enumerate
+all constructors of a relevant generated enum with at most six variants.
+For each conjunct, positive quantified equalities can relate different
+offsets into different lists. The verifier specializes both sides at the
+same in-scope witness and retains every original antecedent. A point write
+supplies either the stored value, when the indices match and the slot is in
+bounds, or the original cell, when the indices differ. Checked finite
+footprints can also relate the results of pure calls. A rewritten conjunct
+requires both its original path guards and the resulting assertion to
+replay. The search admits at most 384 equalities and ten links per path.
+[Cell observations](../crates/kamotsu/src/native_proof/frames/observations.rs)
+
+At a constructor return, the verifier can use each conjunct of a positive
+specification separately and split on a copy loop’s actual guard. Both
+branches keep their original conditions. To relate reads at differently
+written offsets, it can propose links between cells of the same list and
+require an explicit proof that their original integer indices are equal.
+Every pointwise path retains its range, shifted-copy and frame conditions.
+[Return decomposition](../crates/kamotsu/src/native_proof/frames/accepted.rs) · [Index equalities](../crates/kamotsu/src/native_proof/frames/cells.rs)
+
+For a one-step recursive calculation, the verifier can select up to four
+nested conditional branches that contain the recursive call. Every selected
+test becomes a separate arithmetic or domain obligation. Exact positive
+equations for earlier calls may replace those values; the verifier expands
+nonrecursive helpers from the current package. Integer normalization and
+equality congruence then establish the executable update. Substitution
+stops on a cycle, with a limit of 65,536 visits and depth 64.
+[Guarded recursive calculations](../crates/kamotsu/src/native_proof/frames/recurrence.rs)
+
+**Little-endian word reconstruction.** For a word of `8n` bits, where
+`n` is 1, 2, 4 or 8, the verifier recognizes a base value of zero and
+an unsigned bitwise OR of the preceding word with the next byte shifted
+left by eight times its position. It checks the recursive call, the list
+and start index, the exact byte offset, the shift, the modulus and word
+width. Each regenerated domain condition must hold at every count, including
+zero. A positive quantified equality supplies the byte at index `start+j`
+as `(value / 2^(8j)) % 256`; every antecedent is checked at all `n`
+positions. At step `j`, the existing low `8j` bits and the shifted digit
+occupy disjoint positions, so their OR is `value % 2^(8(j+1))`. The value's
+proved range `0 ≤ value < 2^(8n)` yields the final equality.
+[Word reconstruction](../crates/kamotsu/src/native_proof/frames/packed.rs)
+
+**Length-prefixed encodings.** The frame translation can preserve a previously
+established encoding predicate across a disjoint write. The verifier checks
+the complete regenerated wrapper and its callees. The variable-width arm must
+identify its end as `at + W(v)` and use a predicate whose only list observations
+are length, its full element-domain test and reads at the current byte. For
+`v ≥ 0`, the width function must satisfy `W(v) = 1` for `v < r` and
+`W(v) = 1 + W(v / r)` otherwise, for a literal integer radix `r ≥ 2`.
+A recursive read is allowed only in that second branch, on the same list at
+`at + 1` and argument `v / r`. Induction on `v` places every read in the
+half-open interval from `at` to `at + W(v)`. The fixed-width arm uses the
+analogous induction on a nonnegative width, with an empty interval at zero
+and advancement by one byte when the width decreases by one. Each body walk
+allows 1,024 nodes and depth 64. [Regenerated prefix schemas](../crates/ukehi/src/footprint/prefix.rs)
+
+Application requires a positive encoding of the old list and a complete
+pointwise agreement premise outside the write. The verifier checks the list
+identities, every binder and the write bounds. Remaining obligations include
+equal lengths, the original interval in bounds, nonnegative value, equal
+unchanged scalar arguments, required element domains on both lists, and
+disjointness of the encoded bytes and the write. The width equations and
+mode selected by the original positive encoding determine which induction
+applies. The verifier can separately identify an injective radix encoding
+from the stricter body in which the last digit equals the nonnegative
+value below the radix, and a continuation digit equals the radix plus the
+low remainder and recurses on the quotient. The interval alone establishes
+preservation across a disjoint write. The digit equalities permit uniqueness.
+[Encoding preservation](../crates/kamotsu/src/native_proof/frames/encoding.rs)
+
+A tag update can preserve a positive byte-field wrapper whose regenerated
+body consists of its bounds, an admitted encoding predicate and a slice
+equal to the field bytes. The verifier checks the exact old and updated
+applications, both slice endpoints, the updated value’s element range and
+that the update falls outside the prefix and data. [Byte-field preservation](../crates/kamotsu/src/native_proof/frames/field.rs)
+
+For a source-defined fold of an interval, the verifier checks the base case,
+the guard, the recursive call with the end decreased by one and the body’s
+reads. Preservation requires agreement on every read and both applications’
+domains. For shifted intervals it additionally requires a literal base,
+equal interval lengths and a step whose only arguments are the previous
+result and the byte at the new interval’s last slot. Under those conditions
+induction uses relative positions in the two intervals. [Interval fold schemas](../crates/ukehi/src/footprint/fold.rs) · [Application obligations](../crates/kamotsu/src/native_proof/frames/transport.rs)
+
+**Guarded sums.** Calls to the guarded sum schema in §1 on the same list can
+share a fresh integer. A literal list of up to 32 integers yields the exact
+sum on its domain and zero if an element lies outside `u64`. For a symbolic
+point update, the verifier can add this conditional equality.
+
+```text
+all elements of s fit u64 ∧ 0 ≤ v ≤ 2⁶⁴−1 ∧ 0 ≤ i < len(s)
+  → sum(update(s,i,v)) = sum(s) − get(s,i) + v
+```
+
+The equality follows by separating the replaced element in the finite sum.
+The verifier obtains the element-domain condition from Ukehi's complete
+quantified premise, elementwise bounds on a small literal list, or sufficient
+bounds for the base and value of an earlier update. A symbolic sum may remain
+an unconstrained integer where no applicable equation is available. The pass
+allows 32 symbolic sums, 8,192 visits and depth 128. [Guarded sum normalization](../crates/kamotsu/src/native_proof/sums.rs)
+
+**Sequence prefixes.** For an integer list `s`, the pinned half-open
+`subrange(s, 0, len(s) − 1)` drops the last element. Its length is
+`max(0, len(s) − 1)`. A fresh prefix list agrees with its source at each
+observed in-range index. The ordinary zero default applies outside the
+prefix, including at the original last slot. Point updates preserve length
+and commute with dropping the last element. Updating a prefix yields the
+same prefix exactly when the index misses it or the stored element already
+equals the replacement. These rules can be iterated for nested prefixes.
+Recognition requires the same length source after removing point updates from
+both operands. The pass bounds fresh prefixes at 32, read observations at 48,
+copied operand groups at 32 nodes and traversal at 16,384 visits and depth 128.
+[Prefix normalization](../crates/kamotsu/src/native_proof/prefixes.rs) · [Pinned sequence operations](../formal/lean/Makoto/Prelude.lean)
+
+**Packed words.** In an unsigned word of width `w`, masking the low `k` bits
+of an integer with `2^k − 1` gives its Euclidean remainder modulo `2^k`, for
+`0 ≤ k ≤ w ≤ 64` and positive width. An unsigned OR of `lo` and
+`hi * 2^k` yields a word in `[0, 2^w)`. The verifier can equate the result to
+`lo + hi * 2^k` when `0 ≤ lo < 2^k` and `0 ≤ hi < 2^(w−k)`. Either operand
+order is supported. Two concrete operands can be masked and evaluated directly.
+The pass permits 64 symbolic word results, 16,384 visits and depth 128.
+[Packed word normalization](../crates/kamotsu/src/native_proof/packed.rs)
+
+**Euclidean division.** For an eligible integer expression `n` and a positive
+signed-128-bit literal divisor `d`, the verifier can introduce a fresh integer
+`q` with the premise `d*q ≤ n < d*q + d`. The quotient is `q` and the
+remainder is `n − d*q`. Repeated occurrences of the same dividend and divisor
+share a quotient. Concrete operands use exact Euclidean division, including for
+negative dividends. Division by one yields its dividend, and remainder by one
+yields zero. This rule applies to the Euclidean operators on logic integers.
+Source signed truncating division and remainder have distinct operations in the
+prelude. The pass permits 32 fresh quotients, 4,096 visits and depth 128.
+[Division normalization](../crates/kamotsu/src/native_proof/division.rs)
+
+**Signed truncation.** For `q = Int.tdiv(x,y)` and `r = Int.tmod(x,y)` in the
+pinned integer logic, division truncates toward zero. At `y = 0` the total
+operations give `q = 0` and `r = x`. For a symbolic pair the verifier may
+represent `q`, `r` and their matching product `p = q*y` by fresh integers.
+Where the decomposition is used it imposes `x = p + r`, `p = 0` for a zero
+divisor, the sign of the dividend on the remainder, and `−|y| < r < |y|`
+for nonzero divisors. A literal divisor allows the linear equality `p = q*y`.
+Repeated occurrences share these values. A concrete pair is evaluated with
+checked arithmetic. The verifier can recognize the exact definition
+`if x ≥ 0 then x / y else −((−x) / y)` using Euclidean division. It can also
+use an established sign of the dividend to relate the two kinds of division.
+An implication's sign premise applies only to its consequent. Executable
+division still produces the language's separate domain and overflow
+obligations. The pass permits 16 operand pairs, 32 nodes per operand,
+32,768 visits and depth 128. [Truncating division](../crates/kamotsu/src/native_proof/truncation.rs) · [Pinned integer lemmas](../formal/lean/Makoto/Proof/Word.lean)
+
+**Integer conditionals.** A nondependent integer `if c then a else b` over
+the outer scope can be represented by a fresh `v` and the hypothesis
+`(c ∧ v = a) ∨ (¬c ∧ v = b)`. Repeated occurrences of the same conditional
+share that value. The pass permits 32 such values, 8,192 visits and depth
+128. [Conditional normalization](../crates/kamotsu/src/native_proof/conditionals.rs)
+
+**Fixed-width XOR.** The verifier evaluates `Makoto.bxor` with a literal width
+from 1 through 64 and a literal signedness. It truncates integer operands to
+that width, XORs their low bits and interprets the result according to signedness.
+At a common width it combines literal masks and cancels identical symbolic
+operands in pairs. A symbolic result has the corresponding signed or unsigned
+integer range. When cancellation leaves one variable, recovering its original
+integer value requires that variable to lie in the output range. The verifier
+can also use a constant established by an earlier unconditional equality
+premise. This normalization admits up to 64 distinct symbolic results,
+16,384 term visits and a traversal depth of 128. Its derived binders and facts
+also count toward the arithmetic lowering limits. [XOR normalization](../crates/kamotsu/src/native_proof/words.rs)
+
+| Lowering limit | Maximum |
+| --- | ---: |
+| Outer binder declarations | 4,096 |
+| Integer columns, excluding the constant | 64 |
+| Goal hypotheses | 128 |
+| Term visits | 4,096 |
+| Term depth, with the root at depth zero | 128 |
+| Expansion steps | 65,536 |
+| Surviving branches | 128 |
+| Inequality rows per branch | 128 |
+
+## 4. Arithmetic replay and release
+
+For each branch the embedded Makoto program MUST check that the weighted sum
+has coefficient zero for **every** variable and a **strictly negative** constant.
+For example, the rows of `x − 1 ≥ 0` and `−x ≥ 0` with weights `[1, 1]` sum to
+`−1 ≥ 0`. Nonnegative weights preserve every inequality in a satisfiable branch,
+so this result excludes that branch. Every branch must pass.
+
+The host passes the sign and two magnitude words of each selected coefficient.
+Zero-weight rows contribute nothing. The Makoto checker uses exact, bounded
+integer arithmetic and permits at most 65,536 cells per matrix including its
+constant column. The replay profile counts an interpreter fault, exhausted
+budget, malformed evidence or an unsupported goal as a failure to establish
+the obligation. Successful replay reports an empty axiom set. [Embedded Makoto checker](../crates/kamotsu/src/native_proof/kernel.mkt) · [Host adapter](../crates/kamotsu/src/native_proof/kernel.rs)
+
+Proof search is untrusted. The Fourier–Motzkin producer proposes weights, and
+the verifier regenerates every row and rechecks the weights without running
+search or executing package scripts. The trusted code includes the frontend
+and Core validation, Ukehi, every preprocessing rule in the selected
+translation, the construction of the counterexample matrices,
+the evidence decoder and host adapter, the Makoto checker and its reference
+interpreter. Before the first matrix call, the interpreter adapter compares the
+canonical Core digest of the embedded checker with the independently qualified
+digest for this build. A mismatch prevents arithmetic replay. The toolchain
+build digest pins those implementations. A verifier
+MUST regenerate the typed terms and matrices with that build, including their
+order, bounds and prelude semantics. The evidence supplies only the translation
+selector, per-leaf choices for a composite derivation, and multipliers for that regenerated problem. Release retains the shared S0 gates, including an empty assumption
+ledger, proof of every obligation, package policy, and reproducible artifact
+checks for executable acceptance. `kamotsu proof-coverage --report FILE` reports
+per-goal replay results, the base admission error if present, and the
+`unadmitted_definitions` list with a reason for each refused declaration. Coverage alone cannot
+authorize a release.

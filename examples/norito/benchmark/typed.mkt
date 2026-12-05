@@ -1,0 +1,62 @@
+mod encoder;
+mod frame;
+mod payload;
+mod sha256;
+mod text;
+
+use payload::Layout;
+
+// The benchmark retains this protocol identity between calls.
+pub fn string_schema(out: &mut [u8]) {
+    if out.len() != 16 { return; }
+    let name = b"alloc::string::String";
+    let digest = sha256::schema_hash(&name);
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        out[i] = digest[i];
+        i += 1;
+    }
+}
+
+pub fn encode_text(out: &mut [u8], schema: &[u8], text: &[u8], align: usize) -> usize {
+    let mut writer = encoder::start(Layout::Compact, align);
+    encoder::write_string(&mut writer, &mut out, &text);
+    let written = encoder::seal(&writer, &mut out, &schema);
+    match written {
+        Some(used) => used,
+        None => 0,
+    }
+}
+
+// On success the complete UTF-8 string occupies input[start..input.len()].
+// Zero is unambiguous because every string frame starts with a Norito header.
+pub fn borrow_text(input: &[u8], schema: &[u8], align: usize) -> usize {
+    let end = input.len();
+    let header = match frame::open_frame(&input, end, &schema, align) {
+        Some(f) => f,
+        None => { return 0; },
+    };
+    match payload::read_string(&input, header.start, end, header.layout) {
+        Some(s) => if s.end == end { s.start } else { 0 },
+        None => 0,
+    }
+}
+
+fn main() {}
+
+pub fn prepare(value: &mut text::Text, bytes: &[u8]) -> bool {
+    text::assign(&mut value, &bytes)
+}
+
+pub fn encode_prepared(out: &mut [u8], schema: &[u8], value: &text::Text, align: usize) -> usize {
+    let mut writer = encoder::start(Layout::Compact, align);
+    encoder::write_text(&mut writer, &mut out, &value);
+    let written = encoder::seal(&writer, &mut out, &schema);
+    match written {
+        Some(used) => used,
+        None => 0,
+    }
+}

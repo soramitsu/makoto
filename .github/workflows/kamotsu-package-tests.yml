@@ -1,0 +1,50 @@
+name: Kamotsu package tests
+
+on:
+  push:
+    branches: [makoto-0.1-and-websites]
+    paths: &package_inputs
+      - '.github/workflows/kamotsu-package-tests.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'formal/lean/**'
+      - 'formal/saniwa/**'
+      - 'libraries/checkout.py'
+      - 'libraries/sources.toml'
+  pull_request:
+    branches: [makoto-0.1-and-websites]
+    paths: *package_inputs
+
+permissions:
+  contents: read
+
+jobs:
+  package-tests:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - run: rustup toolchain install 1.94.1 --profile minimal
+      - name: Fetch and verify the catalog-pinned iroha_pasta
+        working-directory: libraries
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from checkout import checkout, load_sources
+
+          root = Path.cwd().resolve()
+          checkout(root, "iroha_pasta", load_sources(root)["iroha_pasta"], check=False)
+          PY
+      - name: Test registry resolution, source locks and generator replay
+        run: |
+          cargo test --release --locked -p kamotsu \
+            --test source_updates --test generator --test iroha_pasta_generator \
+            -- --include-ignored

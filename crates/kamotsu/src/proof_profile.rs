@@ -1,0 +1,199 @@
+//! Select a locally implemented replay profile. Each certificate identifies the exact
+//! kernel, while goal selection, source regeneration and release policy stay shared.
+use crate::commands::prove::snapshot_lock;
+use crate::native_proof;
+use crate::witness_cache::{self, WitnessRun};
+use crate::package::Package;
+use crate::prove::{self, BaseDir, Generated, Outcome, Plan, ProveOptions};
+use makoto_base::{Diagnostics, Digest};
+use ofuda::ofuda::Toolchain;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Lean,
+    Linear,
+}
+
+impl Profile {
+    pub(crate) fn for_package(pkg: &Package, requested: Option<Self>) -> Self {
+        requested.unwrap_or_else(|| Self::from_inputs(&pkg.snapshot, &pkg.manifest).0)
+    }
+
+    /// The producer profile and the input that selected it, without loading a proof tool.
+    pub(crate) fn from_inputs(snapshot: &ofuda::Snapshot, manifest: &ofuda::Manifest) -> (Self, &'static str) {
+        if let Some(profile) = snapshot_lock(snapshot)
+            .and_then(Result::ok)
+            .and_then(|lock| Self::requested(&lock.toolchain.saniwa_profile))
+        {
+            return (profile, "Kamotsu.lock");
+        }
+        match manifest.proof_profile.as_deref().and_then(Self::requested) {
+            Some(profile) => (profile, "Kamotsu.toml"),
+            None => (Self::Linear, "default"),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Lean => saniwa::evidence::PROFILE,
+            Self::Linear => native_proof::PROFILE,
+        }
+    }
+
+    /// A legacy native preference selects the current native producer.
+    fn requested(name: &str) -> Option<Self> {
+        match name {
+            "makoto-linear/1" | "makoto-linear/2" => Some(Self::Linear),
+            _ => Self::named(name),
+        }
+    }
+
+    /// Resolve the exact replay profile named by an Ofuda.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        match name {
+            native_proof::PROFILE => Some(Self::Linear),
+            saniwa::evidence::PROFILE => Some(Self::Lean),
+            _ => None,
+        }
+    }
+
+    /// Source inventory is independent of how the selected profile produces evidence.
+    pub(crate) fn generate(self, pkg: &Package) -> Result<Generated, Diagnostics> {
+        match self {
+            Self::Lean => prove::generate(pkg),
+            Self::Linear => prove::generate_goals(pkg),
+        }
+    }
+
+    pub(crate) fn identity(self) -> Result<Toolchain, Diagnostics> {
+        match self {
+            Self::Lean => crate::identity::locate().map(|id| id.record),
+            Self::Linear => Ok(native_proof::identity()),
+        }
+    }
+
+    pub(crate) fn base_digest(self, g: &Generated, kernel: &Digest) -> Digest {
+        match self {
+            Self::Lean => g.base_digest(kernel),
+            Self::Linear => native_proof::base(g, kernel),
+        }
+    }
+
+    pub(crate) fn plans(self, pkg: &Package, g: &Generated) -> Vec<Plan> {
+        match self {
+            Self::Lean => prove::plan(pkg, g),
+            Self::Linear => g
+                .obligations
+                .list
+                .iter()
+                .map(|o| Plan {
+                    id: o.id.clone(),
+                    script: String::new(),
+                    file: None,
+                    stale: None,
+                    proof: ofuda::ProofRef::Portfolio(native_proof::PORTFOLIO.into()),
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn prepare(
+        self,
+        dir: &Path,
+        g: &Generated,
+        kernel: &Digest,
+        cached: bool,
+        program: &makoto_core::Program,
+    ) -> Result<ReplayBase, Diagnostics> {
+        match self {
+            Self::Lean => {
+                let build = if cached {
+                    prove::build_proof_base
+                } else {
+                    prove::build_base
+                };
+                build(dir, g, kernel).map(|b| ReplayBase::Lean(Box::new(b)))
+            }
+            Self::Linear => {
+                let definitions = ukehi::DefinitionBodies::from_program(program).map_err(|d| {
+                    let mut errors = Diagnostics::new();
+                    errors.push(d);
+                    errors
+                })?;
+                native_proof::check_definitions(g, &definitions)?;
+                Ok(ReplayBase::Linear(
+                    native_proof::base(g, kernel),
+                    definitions,
+                ))
+            }
+        }
+    }
+}
+
+pub(crate) enum ReplayBase {
+    Lean(Box<BaseDir>),
+    Linear(Digest, ukehi::DefinitionBodies),
+}
+
+impl ReplayBase {
+    pub(crate) fn digest(&self) -> Digest {
+        match self {
+            Self::Lean(b) => b.digest(),
+            Self::Linear(d, _) => *d,
+        }
+    }
+
+    pub(crate) fn attempt(
+        &self,
+        g: &Generated,
+        plans: &[Plan],
+        selected: &(dyn Fn(&Plan) -> bool + Sync),
+        options: &ProveOptions,
+        progress: &(dyn Fn(&Plan, &Outcome) + Sync),
+    ) -> (Vec<Option<Outcome>>, Option<WitnessRun>) {
+        match self {
+            Self::Lean(b) => (prove::attempt_all(b, plans, selected, options, progress), None),
+            Self::Linear(digest, definitions) => {
+                let directory = options.cache.as_deref().map(witness_cache::directory);
+                let toolchain = crate::identity::build_digest();
+                let results = prove::parallel(plans.len(), options.jobs, &|i| selected(&plans[i]), &|i| {
+                    let (outcome, usage) = witness_cache::attempt(directory.as_deref(), toolchain, definitions, g, *digest, i);
+                    progress(&plans[i], &outcome);
+                    (outcome, usage)
+                });
+                let mut run = WitnessRun { directory, goals: Default::default() };
+                let outcomes = results.into_iter().zip(plans).map(|(result, plan)| {
+                    result.map(|(outcome, usage)| {
+                        run.goals.insert(plan.id.clone(), usage);
+                        outcome
+                    })
+                }).collect();
+                run.trim_after_writes();
+                (outcomes, Some(run))
+            }
+        }
+    }
+
+    pub(crate) fn replay(
+        &self,
+        g: &Generated,
+        objects: &[Option<Vec<u8>>],
+        jobs: usize,
+    ) -> Vec<Option<Outcome>> {
+        match self {
+            Self::Lean(b) => prove::replay_all(b, &g.goal_ids(), objects, jobs),
+            Self::Linear(d, definitions) => {
+                prove::parallel(g.obligations.len(), jobs, &|i| objects[i].is_some(), &|i| {
+                    native_proof::replay(
+                        definitions,
+                        g,
+                        *d,
+                        i,
+                        objects[i].as_deref().unwrap_or_default(),
+                    )
+                })
+            }
+        }
+    }
+}

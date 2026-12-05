@@ -1,0 +1,59 @@
+mod payload;
+mod encoder;
+mod frame;
+mod sha256;
+mod collections;
+
+use payload::Layout;
+
+// Frame a UTF-8 string with the Rust String identity, then decode it using
+// only the layout returned by frame validation.
+fn main() -> u8
+    uses io
+{
+    let text = b"Norito 誠";
+    let schema_name = b"alloc::string::String";
+    let digest = sha256::schema_hash(&schema_name);
+    let mut archive = [0u8; 72];
+    let mut writer = encoder::start(Layout::Compact, 8);
+    encoder::write_string(&mut writer, &mut archive, &text);
+    let written_used = encoder::seal(&writer, &mut archive, &digest);
+    let used = match written_used {
+        Some(n) => n,
+        None => {
+            return 1;
+        }
+    };
+    let opened = match frame::open_frame(&archive, used, &digest, 8) {
+        Some(v) => v,
+        None => {
+            return 1;
+        }
+    };
+    let decoded = match payload::read_string(&archive, opened.start, used, opened.layout) {
+        Some(s) => s,
+        None => {
+            return 1;
+        }
+    };
+    if decoded.end != used || decoded.end - decoded.start != text.len() {
+        return 1;
+    }
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant i <= text.len()
+        decreases text.len() - i
+    {
+        if archive[decoded.start + i] != text[i] {
+            return 1;
+        }
+        i += 1;
+    }
+    print_str("Decoded ");
+    print_uint(text.len() as u64);
+    print_str(" UTF-8 bytes from a ");
+    print_uint(used as u64);
+    print_str("-byte Norito frame.");
+    println();
+    0
+}

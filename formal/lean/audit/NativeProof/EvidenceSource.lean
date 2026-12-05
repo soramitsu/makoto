@@ -1,0 +1,169 @@
+-- Generated from the Rust certificate schema and dispatch by evidence_decoder.py.
+namespace NativeProof.EvidenceSource
+inductive Selector where
+  | direct
+  | expanded
+  | contextual
+  | focused
+  | computed
+  | sparse
+  | thin
+  | components
+  | cases
+  | induction
+  | bounds
+  | recursive
+  | recursiveCore
+  | congruence
+  | pointwiseStore
+  | relational
+  | polynomial
+  | abstract
+  | frames
+  | readChain
+  | packedWord
+  | frameObservations
+  | guardedCalculation
+  | rejectedCell
+  | callFootprint
+  | checkedCallValue
+  | frameReturn
+  | copyStep
+  | pruned
+  | grounded
+  | concreteEncodings
+  | wordCases
+  | caseComponents
+  | integerRelations
+  | predicateFacts
+  | functionBounds
+  | boundedWords
+  | tree
+  | sliced
+  | integerCuts
+  | focusedCuts
+  | control
+  | finiteRange
+  | invertedCases
+  | contractCases
+  | discreteCases
+  | discreteRanges
+  | affine
+  | arithmeticClasses
+  | affineClasses
+  deriving DecidableEq
+
+inductive Step where
+  | by (p0 : Selector)
+  | guards
+  | intro
+  | split (p0 : BitVec 16)
+  | premise (p0 : BitVec 16)
+  | codec
+  | refute
+  | invert
+  | specialize (p0 : BitVec 16) (p1 : BitVec 16)
+  | witnessVar (p0 : BitVec 16)
+  | exists (p0 : BitVec 16)
+  | left
+  | right
+  | contracts
+  | call (p0 : BitVec 16)
+  | condition (p0 : BitVec 16)
+  | recurrence
+  | records
+  deriving DecidableEq
+
+def selectorName : Selector → String
+  | .direct => "direct"
+  | .expanded => "expanded"
+  | .contextual => "contextual"
+  | .focused => "focused"
+  | .computed => "computed"
+  | .sparse => "sparse"
+  | .thin => "thin"
+  | .components => "components"
+  | .cases => "cases"
+  | .induction => "induction"
+  | .bounds => "bounds"
+  | .recursive => "recursive"
+  | .recursiveCore => "recursive_core"
+  | .congruence => "congruence"
+  | .pointwiseStore => "pointwise_store"
+  | .relational => "relational"
+  | .polynomial => "polynomial"
+  | .abstract => "abstract"
+  | .frames => "frames"
+  | .readChain => "read_chain"
+  | .packedWord => "packed_word"
+  | .frameObservations => "frame_observations"
+  | .guardedCalculation => "guarded_calculation"
+  | .rejectedCell => "rejected_cell"
+  | .callFootprint => "call_footprint"
+  | .checkedCallValue => "checked_call_value"
+  | .frameReturn => "frame_return"
+  | .copyStep => "copy_step"
+  | .pruned => "pruned"
+  | .grounded => "grounded"
+  | .concreteEncodings => "concrete_encodings"
+  | .wordCases => "word_cases"
+  | .caseComponents => "case_components"
+  | .integerRelations => "integer_relations"
+  | .predicateFacts => "predicate_facts"
+  | .functionBounds => "function_bounds"
+  | .boundedWords => "bounded_words"
+  | .tree => "tree"
+  | .sliced => "sliced"
+  | .integerCuts => "integer_cuts"
+  | .focusedCuts => "focused_cuts"
+  | .control => "control"
+  | .finiteRange => "finite_range"
+  | .invertedCases => "inverted_cases"
+  | .contractCases => "contract_cases"
+  | .discreteCases => "discrete_cases"
+  | .discreteRanges => "discrete_ranges"
+  | .affine => "affine"
+  | .arithmeticClasses => "arithmetic_classes"
+  | .affineClasses => "affine_classes"
+
+inductive Payload where
+  | text (s : String) | num (z : Int) | pair (a b : Nat)
+
+def stepEncoding : Step → String × Option Payload
+  | .by p0 => ("by", some (.text (selectorName p0)))
+  | .guards => ("guards", none)
+  | .intro => ("intro", none)
+  | .split p0 => ("split", some (.num p0.toNat))
+  | .premise p0 => ("premise", some (.num p0.toNat))
+  | .codec => ("codec", none)
+  | .refute => ("refute", none)
+  | .invert => ("invert", none)
+  | .specialize p0 p1 => ("specialize", some (.pair p0.toNat p1.toNat))
+  | .witnessVar p0 => ("witness_var", some (.num p0.toNat))
+  | .exists p0 => ("exists", some (.num p0.toInt))
+  | .left => ("left", none)
+  | .right => ("right", none)
+  | .contracts => ("contracts", none)
+  | .call p0 => ("call", some (.num p0.toNat))
+  | .condition p0 => ("condition", some (.num p0.toNat))
+  | .recurrence => ("recurrence", none)
+  | .records => ("records", none)
+
+inductive Kind where
+  | tree | pruned | components | leaf
+  deriving DecidableEq
+
+def kind : Selector → Kind
+  | .tree => .tree
+  | .pruned => .pruned
+  | .components | .cases | .induction | .caseComponents | .discreteRanges | .discreteCases | .contractCases | .invertedCases | .finiteRange | .control | .wordCases => .components
+  | _ => .leaf
+
+inductive Field where
+  | profile | base | id | goal
+
+def identityFields : List Field := [.profile, .base, .id, .goal]
+def byteLimit : Nat := 2^20
+def profile : String := "makoto-linear/3"
+
+end NativeProof.EvidenceSource

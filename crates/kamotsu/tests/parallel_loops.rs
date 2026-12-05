@@ -1,0 +1,511 @@
+//! Independent-store scheduling through ordinary Makoto source and both C modes.
+mod common;
+
+use makoto_cgen::{emit_c, Mode};
+use makoto_front::{check_package, Options};
+use std::process::{Command, Output};
+
+const MAP: &str = r#"
+fn transform(out: &mut [u16], input: &[u16], offset: usize, start: usize, end: usize, scalar: u16) -> usize {
+    let mut i = start;
+    while i < end
+        invariant start <= i <= end
+        decreases end - i
+    {
+        out[i + offset] = input[i] *% scalar;
+        i += 1;
+    }
+    i
+}
+fn main() {}
+"#;
+
+fn emit(source: &str, mode: Mode) -> (String, u32) {
+    let program = check_package(
+        &[("src/main.mkt", source.as_bytes())],
+        &Options {
+            package: "schedule".into(),
+            granted: None,
+        },
+    )
+    .expect("input must reach codegen")
+    .program;
+    let id = program
+        .fns
+        .iter()
+        .position(|f| f.name.name == "transform")
+        .unwrap();
+    (emit_c(&program, mode).unwrap(), id as u32)
+}
+
+#[test]
+fn accepts_only_independent_total_loop_bodies() {
+    for mode in [Mode::Checked, Mode::Release] {
+        for (expr, symbol) in [
+            ("input[i]", "copy"),
+            ("scalar", "fill"),
+            ("input[i] +% scalar", "map"),
+            ("input[i] -% scalar", "map"),
+            ("input[i] *% scalar", "map"),
+            ("scalar ^ input[i]", "map"),
+            ("input[i] & scalar", "map"),
+            ("input[i] | scalar", "map"),
+        ] {
+            for bits in [8, 16, 32, 64] {
+                let source = MAP
+                    .replace("input[i] *% scalar", expr)
+                    .replace("u16", &format!("u{bits}"));
+                let c = emit(&source, mode).0;
+                assert!(
+                    c.contains(&format!("&& mk_bulk_{symbol}{bits}")),
+                    "{bits} {expr}"
+                );
+            }
+        }
+    }
+    for (old, new) in [
+        ("i += 1", "i += 2"),
+        ("i < end", "i <= end"),
+        ("input[i] *% scalar", "input[i] * scalar"),
+        ("input[i] *% scalar", "input[i] >> 16"),
+        ("input[i]", "input[end - i]"),
+        ("out[i + offset]", "out[offset]"),
+        ("i += 1;", "out[0] = 5; i += 1;"),
+        ("i += 1;", "let extra = end / (end - i - 1); i += 1;"),
+    ] {
+        assert!(
+            !emit(&MAP.replace(old, new), Mode::Checked)
+                .0
+                .contains("&& mk_bulk_"),
+            "{new}"
+        );
+    }
+}
+
+fn compile(source: &str) -> common::Dir {
+    let dir = common::Dir::new("parallel-loop");
+    std::fs::write(dir.path().join("program.c"), source).unwrap();
+    let cc = Command::new("cc")
+        .current_dir(dir.path())
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fno-strict-aliasing",
+            "-fno-builtin",
+            "program.c",
+            "-o",
+            "program",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    dir
+}
+
+fn run(dir: &common::Dir, arg: &str) -> Output {
+    Command::new(dir.path().join("program"))
+        .arg(arg)
+        .output()
+        .unwrap()
+}
+
+const HOST: &str = r#"
+static uint16_t dest[10];
+static void dump(void) {
+    for (size_t i = 0; i < 10; i++) printf("%u ", (unsigned)dest[i]);
+}
+int main(int argc, char **argv) {
+    (void)argc;
+    uint16_t src[] = {65535, 4097, 2, 32769, 4, 5, 6, 7};
+    for (size_t k = 0; k < 10; k++) dest[k] = (uint16_t)(k + 1);
+    mk_slice_uint16_t d = {dest, 10}, s = {src, 8};
+    size_t start = 1, end = 8, offset = 2;
+    switch (argv[1][0]) {
+    case 'd': d.len = 5; break;
+    case 's': s.len = 4; break;
+    case 'o': offset = SIZE_MAX - 1; start = 2; break;
+    case 'e': start = 12; end = 11; break;
+    case 'z': d.data = NULL; s.data = NULL; d.len = s.len = end = start = 0; break;
+    case 'a': s.data = dest; break;
+    case 'r': s.data = dest + 2; offset = 0; break;
+    case 'i': s.data = dest; offset = 0; break;
+    }
+    if (atexit(dump) != 0) abort();
+    printf("index=%llu ", (unsigned long long)TRANSFORM(&d, &s, offset, start, end, 65001));
+    return 0;
+}
+"#;
+
+#[test]
+fn native_results_fault_sites_and_partial_writes_match_sequential_execution() {
+    // The additional total computation after the increment changes no result,
+    // span or site of an earlier bounds check or overflow.
+    let scalar = MAP.replace("i += 1;", "i += 1; let extra = i / 1;");
+    for mode in [Mode::Checked, Mode::Release] {
+        let binaries: Vec<_> = [MAP, &scalar]
+            .iter()
+            .map(|s| {
+                let (c, id) = emit(s, mode);
+                compile(&format!(
+                    "#define main package_main\n{c}\n#undef main\n{}",
+                    HOST.replace("TRANSFORM", &format!("mk_fn{id}"))
+                ))
+            })
+            .collect();
+        let cases = if mode == Mode::Checked {
+            "nedsoriza"
+        } else {
+            "neriza"
+        };
+        for arg in cases.chars() {
+            let fast = run(&binaries[0], &arg.to_string());
+            let slow = run(&binaries[1], &arg.to_string());
+            let expected = match arg {
+                'd' | 's' => 101,
+                'o' => 102,
+                _ => 0,
+            };
+            assert_eq!(fast.status.code(), Some(expected), "{arg}");
+            assert_eq!(fast.status.code(), slow.status.code(), "{arg}");
+            assert_eq!(fast.stderr, slow.stderr, "{arg}");
+            assert_eq!(fast.stdout, slow.stdout, "{arg}");
+        }
+    }
+}
+
+#[test]
+fn len_head_and_in_place_vectorized_map() {
+    let source = r#"
+fn transform(out: &mut [u32], start: usize, mask: u32) {
+    let mut i = start;
+    while i < out.len()
+        invariant i <= out.len()
+        decreases out.len() - i
+    {
+        out[i] = out[i] ^ mask;
+        i = i + 1;
+    }
+}
+fn main() {}
+"#;
+    let (c, id) = emit(source, Mode::Checked);
+    assert!(c.contains("&& mk_bulk_map32_"));
+    let host = r#"
+int main(void) {
+    const size_t lengths[] = {0, 1, 2, 4095, 4096, 4097, 65535};
+    for (size_t t = 0; t < sizeof(lengths) / sizeof(lengths[0]); t++) {
+        size_t n = lengths[t];
+        uint32_t *p = malloc((n + 1) * sizeof(*p));
+        if (!p) return 1;
+        for (size_t i = 0; i <= n; i++) p[i] = (uint32_t)i;
+        mk_slice_uint32_t d = {p, n};
+        TRANSFORM(&d, 1, UINT32_C(0xaf436c59));
+        for (size_t i = 0; i <= n; i++) {
+            uint32_t mask = i > 0 && i < n ? UINT32_C(0xaf436c59) : 0;
+            if (p[i] != ((uint32_t)i ^ mask)) return 2;
+        }
+        free(p);
+    }
+    return 0;
+}
+"#;
+    let c = format!(
+        "#define main package_main\n{c}\n#undef main\n{}",
+        host.replace("TRANSFORM", &format!("mk_fn{id}"))
+    );
+    assert!(run(&compile(&c), "").status.success());
+}
+
+#[test]
+fn multi_input_maps_guard_every_read_and_preserve_ordered_faults() {
+    let source = r#"
+fn transform(data: &mut [u16], dst: usize, a: usize, b: usize, end: usize) {
+    let mut i = 0usize;
+    while i < end invariant i <= end decreases end - i {
+        let left = data[i + a] ^ 255;
+        data[i + dst] = left +% data[i + b];
+        i += 1;
+    }
+}
+fn main() {}
+"#;
+    let host = r#"
+static uint16_t data[16];
+static void dump(void) {
+    for (size_t i = 0; i < 4; ++i) printf("%u ", (unsigned)data[i]);
+}
+int main(int argc, char **argv) {
+    mk_slice_uint16_t s = {data, 16};
+    if (argc > 1) {
+        atexit(dump);
+        TRANSFORM(&s, 0, 4, argv[1][0] == 'b' ? 14 : SIZE_MAX, 4);
+        return 3;
+    }
+    for (size_t dst = 0; dst <= 8; ++dst)
+    for (size_t a = 0; a <= 8; ++a)
+    for (size_t b = 0; b <= 8; ++b)
+    for (size_t n = 0; n <= 8; ++n) {
+        uint16_t ref[16];
+        for (size_t i = 0; i < 16; ++i) ref[i] = data[i] = (uint16_t)(65000 + 27*i);
+        for (size_t i = 0; i < n; ++i)
+            ref[dst+i] = (uint16_t)((ref[a+i] ^ 255) + ref[b+i]);
+        chunks = 0;
+        TRANSFORM(&s, dst, a, b, n);
+        for (size_t i = 0; i < 16; ++i) if (data[i] != ref[i]) return 1;
+        size_t da = dst > a ? dst-a : a-dst, db = dst > b ? dst-b : b-dst;
+        if (chunks != (size_t)(n && (!da || da >= n) && (!db || db >= n))) return 2;
+    }
+    return 0;
+}
+"#;
+    for mode in [Mode::Checked, Mode::Release] {
+        let (code, id) = emit(source, mode);
+        assert!(code.contains("&& mk_bulk_map16_"));
+        let mut counted = String::from("static unsigned chunks;\n#define main package_main\n");
+        for line in code.lines() {
+            counted.push_str(line);
+            counted.push('\n');
+            if line.starts_with("static void mk_bulk_map16_") && line.contains("_chunk(") {
+                counted.push_str("    ++chunks;\n");
+            }
+        }
+        counted.push_str("#undef main\n");
+        counted.push_str(&host.replace("TRANSFORM", &format!("mk_fn{id}")));
+        let bin = compile(&counted);
+        assert!(Command::new(bin.path().join("program"))
+            .status()
+            .unwrap()
+            .success());
+        if mode == Mode::Checked {
+            for (arg, committed) in [("bounds", "255 255 0 0 "), ("oversize", "0 0 0 0 ")] {
+                let fault = run(&bin, arg);
+                assert_eq!(fault.status.code(), Some(101));
+                assert!(String::from_utf8_lossy(&fault.stderr).contains(".bounds."));
+                assert_eq!(fault.stdout, committed.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn expensive_map_dispatch_and_portable_kernel_agree_at_chunk_boundaries() {
+    let source = include_str!("../../../examples/norito/benchmark/map.mkt")
+        .replace("fn mix", "fn transform");
+    // The two read-only slices overlap by n-1 words. The third input is the
+    // destination itself. Neither form of aliasing creates a dependency.
+    let three_inputs = source
+        .replace("seed: u64", "other: &[u64], seed: u64")
+        .replace(
+            "out.len() == input.len()",
+            "out.len() == input.len() && out.len() == other.len()",
+        )
+        .replace(
+            "input[i] ^ seed",
+            "((input[i] ^ seed) +% other[i]) ^ out[i]",
+        );
+    // All slices obey the language profile's 65535-element upper bound.
+    let host = r#"
+static WORD sample(size_t i) { return (WORD)(i * UINT64_C(0xc2f0d4ce3205b760)); }
+int main(void) {
+    const size_t ops = THREE_INPUTS ? 35 : 33;
+    const size_t threshold = 4 * ((131072 + ops - 1) / ops);
+    // Exercise every scalar tail both before and after a full batch.
+    const size_t large[] = {threshold - 1, threshold, threshold + 1, 65535};
+    for (size_t k = 0; k < 18 + sizeof(large) / sizeof(large[0]); k++) {
+        size_t n = k < 18 ? k : large[k - 18];
+        WORD *in = malloc((n + 1) * sizeof(*in)), *out = calloc(n + 1, sizeof(*out));
+        if (!in || !out) return 1;
+        for (size_t i = 0; i <= n; i++) in[i] = sample(i);
+        mk_slice_WORD source = {in, n}, dest = {out, n};
+        dispatches = 0;
+#if THREE_INPUTS
+        for (size_t i = 0; i < n; i++) out[i] = (WORD)(17 * i + k);
+        mk_slice_WORD other = {in + 1, n};
+        TRANSFORM(&dest, &source, &other, 43);
+#else
+        TRANSFORM(&dest, &source, 43);
+#endif
+        if (dispatches != (SCHEDULE && n >= threshold)) return 4;
+        for (size_t i = 0; i < n; i++) {
+            if (in[i] != sample(i)) return 5;
+            uint64_t x = sample(i) ^ 43;
+#if THREE_INPUTS
+            x = (x + sample(i + 1)) ^ (17 * i + k);
+#endif
+            for (size_t step = 0; step < 4; step++) {
+                x = (WORD)((x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9));
+                x = (WORD)((x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb));
+                x ^= x >> 31;
+            }
+            if (out[i] != x) return 2;
+        }
+        if (out[n] != 0 || in[n] != sample(n)) return 3;
+        free(in); free(out);
+    }
+    return 0;
+}
+"#;
+    let narrow = |s: &str| {
+        s.replace("u64", "u8")
+            .replace("0xbf58476d1ce4e5b9", "0xb9")
+            .replace("0x94d049bb133111eb", "0xeb")
+            .replace(">> 30", ">> 3")
+            .replace(">> 27", ">> 5")
+            .replace(">> 31", ">> 2")
+    };
+    let wide = host.replace("WORD", "uint64_t");
+    let byte = narrow(host).replace("WORD", "uint8_t");
+    let batch = "for (; count - i >= 8; i += 8)";
+    let cheap = MAP.replace("u16", "u64");
+    assert!(!emit(&cheap, Mode::Checked).0.contains(batch));
+    for (src, host, multi, batched, mode) in [
+        (&source, &wide, 0, true, Mode::Checked),
+        (&narrow(&source), &byte, 0, false, Mode::Checked),
+        (&three_inputs, &wide, 1, true, Mode::Checked),
+        (&three_inputs, &wide, 1, true, Mode::Release),
+    ] {
+        let (code, id) = emit(src, mode);
+        assert!(code.contains("dispatch_apply_f(chunks,"));
+        assert_eq!(code.contains(batch), batched);
+        let code = code.replace(
+            "dispatch_apply_f(chunks,",
+            "dispatches++; dispatch_apply_f(chunks,",
+        );
+        for portable in [false, true] {
+            // Exercise the scalar tail over the whole range without dispatch.
+            let code = if portable {
+                code.replace("#if defined(__APPLE__)", "#if 0")
+                    .replace("#if defined(__aarch64__) || defined(__arm64__)", "#if 0")
+            } else {
+                code.clone()
+            };
+            let expect_native = cfg!(target_vendor = "apple") && !portable;
+            let host = host
+                .replace("TRANSFORM", &format!("mk_fn{id}"))
+                .replace("SCHEDULE", if expect_native { "1" } else { "0" });
+            let c = format!("static unsigned dispatches;\n#define main package_main\n{code}\n#undef main\n#define THREE_INPUTS {multi}\n{host}");
+            let status = run(&compile(&c), "").status;
+            assert!(status.success(), "status {status}");
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn closed_recipe_retains_and_runs_the_dispatch_import() {
+    let dir = common::Dir::new("parallel-recipe");
+    let source_dir = dir.path().join("src");
+    std::fs::create_dir(&source_dir).unwrap();
+    std::fs::write(dir.path().join("Kamotsu.toml"), include_str!("fixtures/checked-map/Kamotsu.toml")).unwrap();
+    let entry = r#"
+fn main() -> u8 {
+    let input = [1u64; 65535];
+    let mut out = [0u64; 65535];
+    mix(&mut out, &input, 3);
+    if out[0] == 7537781398004257750u64 && out[65534] == 7537781398004257750u64 { 0 } else { 1 }
+}
+"#;
+    let source = include_str!("../../../examples/norito/benchmark/map.mkt")
+        .replace("fn main() {}", entry);
+    std::fs::write(source_dir.join("main.mkt"), source).unwrap();
+    let built = common::kamotsu(dir.path(), &["build"]);
+    assert_eq!(built.code, 0, "{}", built.summary());
+    let artifact = dir.path().join("target/debug/checked-map");
+    let imports = Command::new("/usr/bin/xcrun")
+        .args(["dyld_info", "-imports"])
+        .arg(&artifact)
+        .output()
+        .unwrap();
+    assert!(
+        imports.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imports.stderr)
+    );
+    assert!(String::from_utf8_lossy(&imports.stdout).contains("_dispatch_apply_f"));
+    let signed = Command::new("/usr/bin/codesign")
+        .arg("--verify")
+        .arg(&artifact)
+        .status()
+        .unwrap();
+    assert!(signed.success());
+    assert!(Command::new(artifact).status().unwrap().success());
+}
+
+#[test]
+fn release_maps_use_discharged_arithmetic_obligations() {
+    for op in [
+        "input[i] + scalar",
+        "input[i] - scalar",
+        "input[i] * scalar",
+        "input[i] << 2",
+    ] {
+        for word in ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64"] {
+            let source = MAP.replace("input[i] *% scalar", op).replace("u16", word);
+            assert!(
+                !emit(&source, Mode::Checked).0.contains("&& mk_bulk_"),
+                "{word} {op}"
+            );
+            assert!(
+                emit(&source, Mode::Release).0.contains("&& mk_bulk_map"),
+                "{word} {op}"
+            );
+        }
+    }
+    let ordinary = include_str!("../../../examples/norito/benchmark/map.mkt")
+        .replace("fn mix", "fn transform")
+        .replace("*%", "*");
+    assert!(!emit(&ordinary, Mode::Checked)
+        .0
+        .contains("dispatch_apply_f(chunks,"));
+    assert!(emit(&ordinary, Mode::Release)
+        .0
+        .contains("dispatch_apply_f(chunks,"));
+
+    let source = include_str!("fixtures/checked-map/src/main.mkt");
+    let host = r#"
+static uint16_t out[4] = {0, 0, 0, 0};
+static void dump(void) {
+    for (size_t i = 0; i < 4; i++) printf("%u ", (unsigned)out[i]);
+}
+int main(int argc, char **argv) {
+    (void)argc;
+    uint16_t in[] = {9,65534,1,7};
+    if (argv[1][0] == 'f') in[2] = 65535;
+    mk_slice_uint16_t d = {out, 4}, s = {in, 4};
+    if (atexit(dump) != 0) abort();
+    TRANSFORM(&d,&s);
+    return 0;
+}
+"#;
+    for mode in [Mode::Checked, Mode::Release] {
+        let (code, id) = emit(source, mode);
+        assert_eq!(code.contains("&& mk_bulk_map16_"), mode == Mode::Release);
+        let c = format!(
+            "#define main package_main\n{code}\n#undef main\n{}",
+            host.replace("TRANSFORM", &format!("mk_fn{id}"))
+        );
+        let bin = compile(&c);
+        let normal = run(&bin, "valid");
+        assert!(normal.status.success());
+        assert_eq!(normal.stdout, b"10 65535 2 8 ");
+        let invalid = run(&bin, "fault");
+        if mode == Mode::Checked {
+            assert_eq!(invalid.status.code(), Some(102));
+            assert!(String::from_utf8(invalid.stderr)
+                .unwrap()
+                .contains(".overflow.1"));
+            assert_eq!(invalid.stdout, b"10 65535 0 0 ");
+        } else {
+            // Release arithmetic uses total unsigned carriers even off-domain.
+            assert!(invalid.status.success());
+            assert_eq!(invalid.stdout, b"10 65535 0 8 ");
+        }
+    }
+}

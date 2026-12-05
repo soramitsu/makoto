@@ -1,0 +1,144 @@
+// Add a 64-bit summand at a base-2^32 limb offset. Each limb stays below
+// 2^32, so the limb plus the low half of carry fits in a u64.
+fn add_at(sum: &mut [u64; 7], offset: usize, value: u64) -> bool {
+    let mut i = offset;
+    let mut carry = value;
+    while carry != 0 && i < 7
+        decreases 7 - i
+    {
+        let next = sum[i] + (carry & 0xffffffff);
+        sum[i] = next & 0xffffffff;
+        carry = (carry >> 32) + (next >> 32);
+        i += 1;
+    }
+    carry == 0
+}
+
+// Add the product of an unsigned 128-bit magnitude and a u64 weight.
+fn add_product(sum: &mut [u64; 7], lo: u64, hi: u64, weight: u64) -> bool {
+    if weight == 1 {
+        let low_ok = add_at(&mut sum, 0, lo);
+        let high_ok = add_at(&mut sum, 2, hi);
+        return low_ok && high_ok;
+    }
+    let digits = [lo & 0xffffffff, lo >> 32, hi & 0xffffffff, hi >> 32];
+    let lower = weight & 0xffffffff;
+    let upper = weight >> 32;
+    let mut i: usize = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        if digits[i] != 0 {
+            let low_ok = add_at(&mut sum, i, digits[i] * lower);
+            if !low_ok {
+                return false;
+            }
+            if upper != 0 {
+                let high_ok = add_at(&mut sum, i + 1, digits[i] * upper);
+                if !high_ok {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn greater(left: &[u64; 7], right: &[u64; 7]) -> bool {
+    let mut i: usize = 7;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if left[i] != right[i] {
+            return left[i] > right[i];
+        }
+    }
+    false
+}
+
+// Each input row denotes constant + sum(coeff_i * x_i) >= 0. A nonnegative
+// weighted sum implying a strictly negative constant establishes a contradiction.
+// A cell is (negative flag, low magnitude word, high magnitude word), row-major.
+// Seven 32-bit limbs suffice for 65,536 summands of at most (2^128-1)*(2^64-1).
+fn contradiction(cells: &[u64], weights: &[u64], columns: usize) -> bool {
+    let rows = weights.len();
+    if rows == 0 || rows > 65536 || columns == 0 || columns > 65536 / rows {
+        return false;
+    }
+    if cells.len() != 3 * rows * columns {
+        return false;
+    }
+    let mut col: usize = 0;
+    while col < columns
+        decreases columns - col
+    {
+        let mut positive: [u64; 7] = [0; 7];
+        let mut negative: [u64; 7] = [0; 7];
+        let mut small_positive: u64 = 0;
+        let mut small_negative: u64 = 0;
+        let mut has_wide = false;
+        let mut row: usize = 0;
+        while row < rows
+            decreases rows - row
+        {
+            let weight = weights[row];
+            if weight != 0 {
+                let at = 3 * (row * columns + col);
+                let sign = cells[at];
+                let lo = cells[at + 1];
+                let hi = cells[at + 2];
+                if sign > 1 {
+                    return false;
+                }
+                // With at most 2^16 rows, the sum of these short products
+                // is strictly below 2^64 even if every sign is the same.
+                if hi == 0 && lo <= 0xffffffff && weight <= 0xffff {
+                    if sign == 1 {
+                        small_negative += lo * weight;
+                    } else {
+                        small_positive += lo * weight;
+                    }
+                } else if lo != 0 || hi != 0 {
+                    has_wide = true;
+                    if sign == 1 {
+                        let ok = add_product(&mut negative, lo, hi, weight);
+                        if !ok {
+                            return false;
+                        }
+                    } else {
+                        let ok = add_product(&mut positive, lo, hi, weight);
+                        if !ok {
+                            return false;
+                        }
+                    }
+                }
+            }
+            row += 1;
+        }
+        if !has_wide {
+            if (col == 0 && small_negative <= small_positive)
+                || (col != 0 && small_negative != small_positive) {
+                return false;
+            }
+        } else {
+            let positive_ok = add_at(&mut positive, 0, small_positive);
+            let negative_ok = add_at(&mut negative, 0, small_negative);
+            if !positive_ok || !negative_ok {
+                return false;
+            }
+            if col == 0 {
+                if !greater(&negative, &positive) {
+                    return false;
+                }
+            } else if negative != positive {
+                return false;
+            }
+        }
+        col += 1;
+    }
+    true
+}
+
+fn main() {}

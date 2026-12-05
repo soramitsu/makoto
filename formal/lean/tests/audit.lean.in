@@ -1,0 +1,58 @@
+import TEST_MODULE
+import Lean
+
+open Lean
+
+-- Run in a fresh process per suite. Its generated MakotoPkg.Goals namespace can
+-- then use the actual printer names even when another package also has a G1.
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let testModule := `TEST_MODULE
+  let modules := env.header.moduleNames
+  let roots : Array Name := env.constants.fold (init := #[]) fun acc n ci =>
+    match ci with
+    | .thmInfo _ =>
+      if (env.getModuleIdxFor? n).bind (modules[·]?) == some testModule
+      then acc.push n else acc
+    | _ => acc
+  if roots.isEmpty then throwError "no theorem declarations found in {testModule}"
+  let allowed := #[`propext, `Quot.sound, `Classical.choice]
+  for n in roots do
+    for dep in ← collectAxioms n do
+      unless allowed.contains dep do throwError "{n} depends on disallowed constant {dep}"
+
+  -- Traverse types and bodies outside the environment of generated definitions.
+  -- In these fixtures the generated package declarations are themselves safe
+  -- definitions, so they can be checked along with the proof helpers.
+  let base ← importModules #[{module := `BASE_MODULE}] {}
+  let baseModules := base.header.moduleNames
+  for n in baseModules do
+    if `Makoto.Proof |>.isPrefixOf n then
+      unless n == `Makoto.Proof.Termination do throwError "producer dependency in replay base: {n}"
+  let mut seen : NameSet := {}
+  let mut todo := roots.toList
+  let mut helpers := 0
+  repeat
+    let n :: rest := todo | break
+    todo := rest
+    if seen.contains n then continue
+    -- Follow reachable support lemmas through their types and values too.
+    let mod := (env.getModuleIdxFor? n).bind (modules[·]?)
+    if base.contains n && mod != some `Makoto.Proof.Termination then continue
+    seen := seen.insert n
+    let some ci := env.find? n | throwError "unresolved proof dependency {n}"
+    let body ← match ci with
+      | .thmInfo v => pure v.value
+      | .defnInfo v =>
+        unless v.safety == .safe do throwError "non-safe definition in evidence: {n}"
+        pure v.value
+      | _ => throwError "unsupported auxiliary declaration {n}"
+    helpers := helpers + 1
+    for e in #[ci.type, body] do
+      let refs ← IO.mkRef todo
+      e.forEach fun sub => do
+        match sub with
+        | .const dep _ | .proj dep _ _ => refs.modify (dep :: ·)
+        | _ => pure ()
+      todo ← refs.get
+  logInfo m!"{testModule}: audited {roots.size} theorem declarations and {helpers} auxiliary and termination-support declarations"

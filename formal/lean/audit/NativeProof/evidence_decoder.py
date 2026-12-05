@@ -1,0 +1,438 @@
+"""Extract the native certificate schema and replay body and exercise the real serde decoder."""
+import argparse
+import json
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+from host_matrix import TOKEN
+from runtime_arithmetic import block
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+MODULE = ROOT / "crates/kamotsu/src/native_proof/mod.rs"
+DERIVATION = MODULE.with_name("derivation.rs")
+CERT = """#[derive(Serialize, Deserialize)] #[serde(deny_unknown_fields)] struct Certificate {
+profile:String,base:Digest,id:String,goal:Digest,translation:Translation,
+#[serde(default,skip_serializing_if="Vec::is_empty")] components:Vec<Translation>,
+#[serde(default,skip_serializing_if="Vec::is_empty")] cuts:Vec<u32>,
+#[serde(default,skip_serializing_if="Vec::is_empty")] steps:Vec<derivation::Step>,
+weights:Vec<Vec<u64>>,}"""
+ENCODE = """impl Certificate {fn encode(&self)->Result<Vec<u8>,String> {
+let value=serde_json::to_value(self).map_err(|e|e.to_string())?;
+let bytes=to_canonical(&value).map_err(|e|e.to_string())?.into_bytes();
+if bytes.len()>MAX_EVIDENCE_BYTES {return Err("native proof exceeds the evidence byte limit".into());}
+Ok(bytes)}}"""
+# In these templates FAIL captures only the diagnostic text. Each failure
+# must still return an error and cannot fall through or fabricate a result.
+FLOW = """
+if bytes.len()>MAX_EVIDENCE_BYTES {return Err(FAIL.into());}
+let cert:Certificate=serde_json::from_slice(bytes).map_err(|e|format!(FAIL))?;
+let obligation=&g.obligations.list[i];
+if IDENTITY {return Err(FAIL.into(),);}
+if cert.encode()?!=bytes {return Err(FAIL.into());}
+if !matches!(cert.translation,Translation::Pruned)&&!cert.cuts.is_empty(){return Err(FAIL.into());}
+if !matches!(cert.translation,Translation::Tree)&&!cert.steps.is_empty(){return Err(FAIL.into());}
+let branches=if matches!(cert.translation,Translation::Tree){
+ if !cert.components.is_empty(){return Err(FAIL.into());}
+ derivation::replay(&obligation.goal,definitions,&cert.steps,cert.weights.len(),)?
+} else if matches!(cert.translation,Translation::Pruned){
+ if !cert.components.is_empty() || cert.cuts.is_empty(){return Err(FAIL.into());}
+ lower::replay_cuts(&abstraction::prepare(&obligation.goal,definitions)?,&cert.cuts,)?
+} else if matches!(cert.translation,COMPOSITES){
+ let goals=component_goals(cert.translation,&obligation.goal,definitions)?;
+ if goals.len()!=cert.components.len(){return Err(FAIL.into());}
+ let mut branches=Vec::new();
+ for(goal,&translation)in goals.iter().zip(&cert.components){
+ let(part,_)=matrices(translation,definitions,goal)?;
+ branches.extend(part);
+ if branches.len()>cert.weights.len(){return Err(FAIL.into());}}
+ branches
+} else {if !cert.components.is_empty(){return Err(FAIL.into());}
+ matrices(cert.translation,definitions,&obligation.goal)?.0};
+if branches.is_empty() || branches.len()!=cert.weights.len(){return Err(FAIL.into());}
+#[cfg(test)] audit::matrices(&branches);
+for(branch,weights) in branches.iter().zip(&cert.weights){
+ if !kernel::check(branch,weights).map_err(ReplayError::Inconclusive)?{return Err(FAIL.into());}}
+Ok(())"""
+RETURN = """
+match check(definitions,g,base,i,bytes){
+ Ok(())=>Outcome::Accepted{evidence:bytes.to_vec(),digest:digest(DigestKind::Evidence,bytes),
+ axioms:Default::default(),cached:false,},
+ Err(ReplayError::Rejected(msg))=>open(OpenReason::Rejected,msg),
+ Err(ReplayError::Inconclusive(msg))=>open(OpenReason::Inconclusive,msg),}"""
+
+
+def item(source, name):
+    signature = re.search(r"(?:pub(?:\([^)]*\))? )?fn " + name + r"\([^{}]+?\)\s*->[^{}]+?\{", source)
+    if not signature:
+        raise ValueError(f"missing Rust function {name}")
+    return block(source, signature[0])
+
+
+def declaration(source, kind, name):
+    found = re.search(r"#\[derive\([^()]*\)\]\s*(?:#\[serde\([^()]*\)\]\s*)?(?:pub\(super\) )?"
+                      + kind + " " + name + r"\s*\{", source)
+    if not found:
+        raise ValueError(f"missing schema for {name}")
+    return block(source, found[0])
+
+
+# Treat Rust character literals as single tokens, including the quote
+# character in the canonical string writer and Unicode control escapes.
+LEXER = re.compile(r"'(?:[^'\\]|\\(?:u\{[0-9a-fA-F]+\}|.))'|" + TOKEN.pattern)
+
+
+def tokens(source):
+    return [t for t in LEXER.findall(source) if not t.isspace() and not t.startswith("//")]
+
+
+def require(actual, expected):
+    if tokens(actual) != tokens(expected):
+        raise ValueError("unrecognized Rust path: " + actual[:100])
+
+
+def inner(fn):
+    return fn.split("{", 1)[1][:-1]
+
+
+def ident(s):
+    return s[0].lower() + s[1:]
+
+
+def snake(word):
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", word).lower()
+
+
+def extract(source, derivation):
+    cert = declaration(source, "struct", "Certificate")
+    require(cert, CERT)
+    encode = block(source, "impl Certificate {")
+    require(encode, ENCODE)
+    selectors = declaration(source, "enum", "Translation")
+    step = declaration(derivation, "enum", "Step")
+    attrs = '#[derive(Clone, Copy, Serialize, Deserialize)] #[serde(rename_all = "snake_case")]'
+    require(selectors.split("{")[0], attrs + "enum Translation")
+    require(step.split("{")[0], attrs + "pub(super) enum Step")
+    names = [x.strip() for x in inner(selectors).split(",") if x.strip()]
+    if not all(re.fullmatch("[A-Z][A-Za-z0-9]*", x) for x in names):
+        raise ValueError("unknown selector payload")
+    step_types = {"Translation": "Selector", "u16": "BitVec 16", "i16": "BitVec 16"}
+    steps = []
+    step_encoding = []
+    for line in inner(step).strip().splitlines():
+        m = re.fullmatch(r"\s*([A-Z][A-Za-z0-9]*)(?:\(([^()]*)\))?,", line)
+        if not m:
+            raise ValueError("unknown step payload")
+        ty = [x.strip() for x in m[2].split(",")] if m[2] else []
+        args = [step_types[x] for x in ty]
+        variant = ident(m[1])
+        if ty == ["Translation"]:
+            payload = "some (.text (selectorName p0))"
+        elif ty == ["u16", "u16"]:
+            payload = "some (.pair p0.toNat p1.toNat)"
+        elif ty == ["i16"]:
+            payload = "some (.num p0.toInt)"
+        elif ty == ["u16"]:
+            payload = "some (.num p0.toNat)"
+        elif not ty:
+            payload = "none"
+        else:
+            raise ValueError(f"unknown externally tagged variant {ty}")
+        arguments = "".join(f" p{i}" for i in range(len(ty)))
+        step_encoding.append(f'  | .{variant}{arguments} => ("{snake(m[1])}", {payload})')
+        steps.append("  | " + ident(m[1]) + "".join(f" (p{i} : {t})" for i,t in enumerate(args)))
+    check = item(source, "check")
+    flow = inner(check)
+    identity = re.search(r"if cert\.profile[^{}]*\{", flow)[0][3:-1].strip()
+    known = {"cert.profile!=PROFILE":"profile", "cert.base!=base":"base",
+             "cert.id!=obligation.id":"id", "cert.goal!=g.bundle.goal_names[i].digest":"goal"}
+    keys = [known["".join(tokens(term))] for term in identity.split("||")]
+    # The first candidate can be the singleton Pruned. Select the enum union.
+    choices = re.findall(r"else if matches!\(\s*cert\.translation,\s*([\w:\s|]+?)\s*\)\s*\{", flow)
+    groups = [text.strip() for text in choices if "|" in text]
+    if len(groups) != 1:
+        raise ValueError("missing composite routing")
+    composite = groups[0]
+    tags = [t.strip().removeprefix("Translation::") for t in composite.split("|")]
+    normalized = re.sub(r'"[^"\\]*"', "FAIL", flow)
+    require(normalized, FLOW.replace("IDENTITY", identity).replace("COMPOSITES", composite))
+    replay = item(source, "replay")
+    require(inner(replay), RETURN)
+    limit = re.search(r"const MAX_EVIDENCE_BYTES: usize = 1 << (\d+);", source)
+    profile = re.search(r'const PROFILE: &str = ("[^"]+");', source)
+    if not limit or not profile:
+        raise ValueError("unknown evidence cap or profile")
+    lean = """-- Generated from the Rust certificate schema and dispatch by evidence_decoder.py.
+namespace NativeProof.EvidenceSource
+inductive Selector where
+""" + "".join("  | " + ident(name) + "\n" for name in names)
+    lean += "  deriving DecidableEq\n\ninductive Step where\n" + "\n".join(steps) + "\n  deriving DecidableEq\n"
+    lean += "\ndef selectorName : Selector → String\n" + "\n".join(
+        f'  | .{ident(name)} => "{snake(name)}"' for name in names
+    ) + "\n"
+    lean += """
+inductive Payload where
+  | text (s : String) | num (z : Int) | pair (a b : Nat)
+
+def stepEncoding : Step → String × Option Payload
+""" + "\n".join(step_encoding) + "\n"
+    lean += """
+inductive Kind where
+  | tree | pruned | components | leaf
+  deriving DecidableEq
+
+def kind : Selector → Kind
+  | .tree => .tree
+  | .pruned => .pruned
+  | """ + " | ".join("." + ident(t) for t in tags) + """ => .components
+  | _ => .leaf
+
+inductive Field where
+  | profile | base | id | goal
+
+def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
+    lean += f"def byteLimit : Nat := 2^{limit[1]}\ndef profile : String := {profile[1]}\n"
+    lean += "\nend NativeProof.EvidenceSource\n"
+    return lean, (selectors, step, cert, encode, check, replay, limit[0], profile[0]), names, tags
+
+
+def source_writer():
+    src= (ROOT/"crates/makoto-base/src/canon.rs").read_text()
+    require(inner(item(src,"to_canonical")), "let mut out=String::new();write_value(&mut out,value)?;Ok(out)")
+    actual=block(src,"fn write_value(out: &mut String, value: &Value) -> Result<(), CanonError> {")
+    require(inner(actual),r"""
+    match value {
+      Value::Null=>out.push_str("null"),Value::Bool(true)=>out.push_str("true"),Value::Bool(false)=>out.push_str("false"),
+      Value::Number(n)=>match n.as_i64(){Some(i)=>out.push_str(&i.to_string()),None=>return Err(CanonError::Number(n.to_string())),},
+      Value::String(s)=>write_string(out,s),
+      Value::Array(items)=>{out.push('[');for(i,item) in items.iter().enumerate(){
+        if i>0{out.push(',');}write_value(out,item)?;}out.push(']');}
+      Value::Object(map)=>{let mut keys:Vec<&String>=map.keys().collect();
+        keys.sort_by(|a,b|a.as_bytes().cmp(b.as_bytes()));out.push('{');
+        for(i,key) in keys.iter().enumerate(){if i>0{out.push(',');}
+          write_string(out,key);out.push(':');write_value(out,&map[key.as_str()])?;}
+        out.push('}');}}Ok(())""".replace("String>=","String> ="))
+    actual=block(src,"fn write_string(out: &mut String, s: &str) {")
+    require(inner(actual),r"""
+      out.push('"'); for c in s.chars(){match c {
+      '"'=>out.push_str("\\\""),'\\'=>out.push_str("\\\\"),
+      '\u{08}'=>out.push_str("\\b"),'\t'=>out.push_str("\\t"),'\n'=>out.push_str("\\n"),
+      '\u{0C}'=>out.push_str("\\f"),'\r'=>out.push_str("\\r"),
+      c if (c as u32)<0x20=>out.push_str(&format!("\\u{:04x}",c as u32)),c=>out.push(c),}}
+      out.push('"');""")
+    digest=(ROOT/"crates/makoto-base/src/digest.rs").read_text()
+    require(inner(block(digest,"pub fn to_hex(&self) -> String {")),
+            'let mut s=String::with_capacity(64);for b in self.0{s.push_str(&format!("{b:02x}"));}s')
+    require(block(digest,"impl fmt::Display for Digest {"),
+            'impl fmt::Display for Digest {fn fmt(&self,f:&mut fmt::Formatter<\'_>)->fmt::Result{write!(f,"sha256:{}",self.to_hex())}}')
+    require(block(digest,"impl Serialize for Digest {"),
+            'impl Serialize for Digest{fn serialize<S:Serializer>(&self,s:S)->Result<S::Ok,S::Error>{s.serialize_str(&self.to_string())}}')
+
+
+def wire_cases(names,tags,profile):
+    # One typed value for every externally tagged step or selector. The same
+    # byte strings are also submitted to serde and the actual Rust dispatcher.
+    cases=payloads(names,tags,profile)
+    examples=[]
+    for name, (raw, status, trace) in cases.items():
+        if status!="accepted" and not name.startswith("select-") and name not in {"max-i64","empty-branches","wire-steps"}:
+            continue
+        c=json.loads(raw)
+        def selector(s):
+            parts=s.split("_")
+            return "."+parts[0]+"".join(t.title() for t in parts[1:])
+        def array(values):
+            return "["+",".join(values)+"]"
+        def step(s):
+            if isinstance(s,str): return selector(s)
+            key,arg=next(iter(s.items()))
+            if isinstance(arg,list): suffix=" ".join(map(str,arg))
+            elif isinstance(arg,str): suffix=selector(arg)
+            else: suffix=str(arg) if arg>=0 else f"(BitVec.ofInt 16 ({arg}))"
+            return selector(key)+" "+suffix
+        def digest(d):
+            return array(map(str,bytes.fromhex(d.removeprefix("sha256:"))))
+        cert="{ toExpected := ⟨"+",".join([json.dumps(c["profile"]),digest(c["base"]),
+                json.dumps(c["id"],ensure_ascii=False),digest(c["goal"])])+"⟩, translation := "+selector(c["translation"])
+        cert+=", parts := "+array(map(selector,c.get("components",[])))+", cuts := "+array(map(str,c.get("cuts",[])))
+        cert+=", steps := "+array(map(step,c.get("steps",[])))+", weights := "+array(array(map(str,w)) for w in c["weights"])+" }"
+        examples.append((cert,raw))
+    # Universal acceptance and serialization theorems go through leanchecker.
+    # Here evaluate their encoder directly and compare every byte with the Rust
+    # fixture. Checking outside Lean avoids adding runtime-evaluation axioms.
+    with tempfile.TemporaryDirectory(prefix="makoto-evidence-wire-") as tmp:
+        audit=Path(tmp)/"Audit.lean"
+        audit.write_text(
+            "import audit.NativeProof.EvidenceWire\nopen NativeProof.EvidenceReplay NativeProof.EvidenceWire\n"
+            "def main : IO Unit := do\n  let cases : List Cert := [\n    "+
+            ",\n    ".join(cert for cert,_ in examples)+"]\n  for c in cases do\n"
+            "    let some bytes := canonical c | throw (IO.userError \"encoding rejected\")\n"
+            "    let some text := String.fromUTF8? (ByteArray.mk bytes.toArray) | throw (IO.userError \"invalid UTF8\")\n"
+            "    IO.println text\n")
+        output=subprocess.check_output(["lake","env","lean","-DwarningAsError=true","--run",str(audit)],cwd=HERE.parents[1])
+        if output.splitlines() != [raw for _,raw in examples]:
+            raise ValueError("independent Lean serialization differs from Rust-checked fixture bytes")
+        # Also reduce one complete, non-ASCII, accepted certificate in the
+        # Lean kernel. The wider selector corpus uses the evaluator above.
+        cert, raw = examples[0]
+        text = json.dumps(raw.decode(), ensure_ascii=False)
+        audit.write_text(
+            "import audit.NativeProof.EvidenceWire\nopen NativeProof.EvidenceReplay NativeProof.EvidenceWire\n"
+            "set_option maxRecDepth 8192\nset_option cbv.maxSteps 4000000\nset_option maxHeartbeats 12000000\n"
+            f"theorem exactBytes : canonical ({cert} : Cert) = some {text}.toUTF8.toList := by cbv\n"
+        )
+        subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", str(audit)], cwd=HERE.parents[1], check=True)
+    print(f"Independent Lean encoder matched {len(examples)} Rust-checked serialized certificate encodings")
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--write", action="store_true")
+    parser.add_argument("--schema-only", action="store_true")
+    parser.add_argument("--wire", action="store_true")
+    opts=parser.parse_args()
+    source_writer()
+    lean, items, names, tags=extract(MODULE.read_text(), DERIVATION.read_text())
+    path=HERE/"EvidenceSource.lean"
+    if opts.write: path.write_text(lean)
+    elif path.read_text() != lean: raise ValueError("native evidence source lift changed")
+    if opts.wire:
+        wire_cases(names, tags, items[-1].split('"')[1])
+    elif not opts.schema_only:
+        replay_cases(items,names,tags)
+
+def payloads(names, tags, profile):
+
+    initial = dict(profile=profile, base="sha256:"+"ab"*32, id="audit::λ", goal="sha256:"+"cd"*32,
+                   translation="direct", weights=[[17]])
+    wire = lambda obj: json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    cases = {}
+    def add(name, status="rejected", trace=None, **changes):
+        cases[name] = (wire({**initial, **changes}), status, trace)
+
+    add("direct", "accepted", "leaf(17,direct);kernel(17,[17])")
+    add("two-leaves", "accepted", "leaf(17,expanded);kernel(18,[18]);kernel(19,[19])",
+        translation="expanded", weights=[[18],[19]])
+    for tag in tags:
+        label=snake(tag)
+        add(label, "accepted",
+            f"components(17,{label});leaf(18,direct);leaf(19,expanded);kernel(18,[18]);kernel(20,[20]);kernel(21,[21])",
+            translation=label, components=["direct","expanded"], weights=[[18],[20],[21]])
+    add("tree", "accepted", "tree(17,3,1);kernel(20,[20])", translation="tree",
+        steps=["intro", {"exists":-32768}, {"by":"direct"}], weights=[[20]])
+    add("wire-steps", "accepted", "tree(17,18,1);kernel(20,[20])", translation="tree",
+        steps=[{"by":"direct"},"guards","intro",{"split":65535},{"premise":0},"codec","refute","invert",
+               {"specialize":[3,65535]},{"witness_var":2},{"exists":32767},"left","right","contracts",
+               {"call":8},{"condition":9},"recurrence","records"], weights=[[20]])
+    add("pruned", "accepted", "prepare(17);cuts(37,2);kernel(37,[37])", translation="pruned",
+        cuts=[0,4294967295], weights=[[37]])
+    for name in names:
+        if name not in {"Tree","Pruned"} and name not in tags:
+            label=snake(name)
+            if name not in {"Direct","Expanded","Thin"}:
+                add("select-"+label, trace=f"leaf(17,{label})", translation=label)
+    for field,wrong in [("id","another"),("base",initial["goal"]),("goal",initial["base"]),("profile","other")]:
+        add("wrong-"+field,trace="",**{field:wrong})
+    for field in initial:
+        cases["missing-"+field]=(wire({k:v for k,v in initial.items() if k!=field}),"rejected","")
+    add("unknown-field", trace="", forged=True)
+    add("unknown-selector", trace="", translation="exact_source")
+    add("bad-digest", trace="", goal="a"*64)
+    add("uppercase-digest", trace="", goal=initial["goal"].upper())
+    add("wrong-weights-type", trace="", weights=["17"])
+    for name,n in [("negative",-1),("float",17.0),("oversized",2**64),
+                   ("above-signed",2**63),("max-u64",2**64-1)]:
+        add(name, trace="", weights=[[n]])
+    add("max-i64", trace=f"leaf(17,direct);kernel(17,[{2**63-1}])", weights=[[2**63-1]])
+    add("empty-branches", translation="thin", weights=[])
+    add("unused-component", trace="", components=["direct"])
+    add("wrong-group-size", translation="components", components=["direct"], weights=[[18]])
+    add("missing-part-weight",translation="components",components=["direct","expanded"],weights=[[18],[20]])
+    add("extra-kernel-weight",weights=[[17],[99]])
+    add("last-weight-false",translation="expanded",weights=[[18],[100]])
+    add("runtime-error","inconclusive","leaf(17,direct);kernel(17,[999])",weights=[[999]])
+    add("tree-declined", translation="tree", trace="tree(17,0,1)")
+    add("step-wrong-shape",translation="tree",steps=[{"specialize":[1]}])
+    add("step-out-of-range",translation="tree",steps=[{"exists":32768}])
+    add("tree-has-parts",translation="tree",steps=["intro"],components=["direct"])
+    add("unselected-step",steps=["intro"])
+    add("unselected-cut",cuts=[0])
+    add("missing-cut",translation="pruned")
+    add("bad-cut-width",translation="pruned",cuts=[2**32])
+    for optional in ("cuts","components","steps"):
+        add("empty-"+optional, trace="", **{optional:[]})
+    raw=wire(initial)
+    for name,contents in [
+        ("space",b" "+raw), ("trailing",raw+b"\n"),("reordered",json.dumps(initial,ensure_ascii=False).encode()),
+        ("duplicate",raw[:-1]+b',"weights":[[17]]}'),("utf8-escape",raw.replace("λ".encode(),br"\u03bb")),
+        ("bad-utf8",raw.replace("λ".encode(),b"\xff")),("null",b"null"),("too-long",b" "*(2**20+1)),
+        ("zero-padded-number",raw.replace(b"[17]",b"[017]")),
+    ]: cases[name]=(contents,"rejected","")
+    return cases
+
+
+def replay_cases(items, names, tags):
+    selectors, step, cert, encode, check, replay, limit, profile=items
+    cases=payloads(names,tags,profile.split('"')[1])
+    mutations=[
+        ("cert.encode()? != bytes", "false && cert.encode()? != bytes", "space"),
+        ("cert.goal != g.bundle.goal_names[i].digest", "false && cert.goal != g.bundle.goal_names[i].digest", "wrong-goal"),
+        ("goals.len() != cert.components.len()", "false && goals.len() != cert.components.len()", "wrong-group-size"),
+        ("branches.iter().zip(&cert.weights)", "branches.iter().zip(&cert.weights).take(1)", "last-weight-false"),
+        ("kernel::check(branch, weights).map_err(ReplayError::Inconclusive)?", "kernel::check(branch, weights).unwrap_or(true)", "runtime-error"),
+    ]
+    functions=[]
+    wrappers=[]
+    for index,mut in enumerate([None,*mutations]):
+        current=check
+        if mut:
+            before, after, _=mut
+            if current.count(before)!=1: raise ValueError(f"absent mutation {before}")
+            current=current.replace(before,after)
+            # A changed control path must change the generated artifact or fail the lift.
+            source=MODULE.read_text()
+            try: changed=extract(source.replace(before,after),DERIVATION.read_text())[0]
+            except (KeyError, ValueError): pass
+            else:
+                if changed==extract(source,DERIVATION.read_text())[0]: raise ValueError("untracked replay mutation")
+        functions.append(current.replace("fn check(",f"fn check{index}(",1))
+        wrappers.append(f"replay{index}")
+        functions.append(replay.replace("fn replay(",f"fn replay{index}(",1).replace("match check(",f"match check{index}("))
+    harness=(HERE/"evidence_decoder.rs").read_text()
+    harness=harness.replace("// SCHEMA","\n".join([limit,profile,selectors,cert,encode]))
+    harness=harness.replace("// STEPS",step).replace("// CHECKERS","\n".join(functions))
+    harness=harness.replace("/* RUNNERS */",",".join(wrappers))
+    # Obtain the exact locked cargo units, including serde's proc-macro crate.
+    cmd=["cargo","build","--offline","--locked","-p","makoto-base","--message-format=json"]
+    artifacts=subprocess.run(cmd,cwd=ROOT,check=True,text=True,stdout=subprocess.PIPE).stdout
+    libs={}
+    for line in artifacts.splitlines():
+        message=json.loads(line)
+        if message["reason"]=="compiler-artifact":
+            for path in message["filenames"]:
+                if path.endswith(".rlib"): libs[message["target"]["name"]]=Path(path)
+    with tempfile.TemporaryDirectory(prefix="makoto-serialized-evidence-") as temp:
+        temp=Path(temp)
+        (temp/"main.rs").write_text(harness)
+        executable=temp/"audit"
+        rust=["rustc","--edition=2021",str(temp/"main.rs"),"-o",str(executable),
+              "-L","dependency="+str(libs["serde"].parent)]
+        for lib in ["serde","serde_json","makoto_base"]:
+            rust.extend(["--extern",lib+"="+str(libs[lib])])
+        subprocess.run(rust,check=True)
+        for name,(wire,_,_) in cases.items(): (temp/name).write_bytes(wire)
+        for index,mut in enumerate([None,*mutations]):
+            active=[mut[2]] if mut else list(cases)
+            result=subprocess.check_output([executable,temp,str(index),*active],text=True)
+            for line, expected in zip(result.splitlines(), active, strict=True):
+                actual,status,trace=line.split("|")
+                _,want,expect_trace=cases[expected]
+                if mut: want,expect_trace="accepted",None
+                if actual!=expected or status!=want or (expect_trace is not None and trace!=expect_trace):
+                    raise ValueError(f"{expected}: got {status} {trace}; expected {want} {expect_trace}")
+    print(f"Rust certificate audit: {len(cases)} inputs, {len(names)} selectors, {len(mutations)} replay mutations")
+
+
+if __name__=="__main__": main()

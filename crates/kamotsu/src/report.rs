@@ -1,0 +1,150 @@
+//! Tool output: human-readable lines naming the component that acts, or one JSON object per
+//! line with `--message-format json` (schema `makoto.kamotsu.message.v0`, documented in
+//! `crates/kamotsu/NOTES.md`).
+//!
+//! Wording follows `kotowari/00-charter.md` §3: trusted steps are "generated", Saniwa
+//! "accepted" evidence, and nothing is called verified or validated that was not.
+
+use makoto_base::{Diagnostic, Diagnostics, Severity, SourceMap};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::sync::Mutex;
+
+/// The JSON message schema identifier.
+pub const SCHEMA: &str = "makoto.kamotsu.message.v0";
+
+/// Where messages go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Human,
+    Json,
+}
+
+/// A sink for tool output. Human status lines and diagnostics go to standard error, results
+/// to standard output; JSON messages go to standard output, except when `json_to_stderr` is
+/// set (`kamotsu run`, whose standard output is the program's).
+pub struct Reporter {
+    format: Format,
+    json_to_stderr: bool,
+    quiet: bool,
+    lock: Mutex<()>,
+    errors: Mutex<usize>,
+}
+
+impl Reporter {
+    pub fn new(format: Format) -> Reporter {
+        Reporter { format, json_to_stderr: false, quiet: false, lock: Mutex::new(()), errors: Mutex::new(0) }
+    }
+
+    /// A reporter that prints nothing (library callers and tests).
+    pub fn silent() -> Reporter {
+        Reporter { quiet: true, ..Reporter::new(Format::Human) }
+    }
+
+    pub fn with_json_on_stderr(mut self) -> Reporter {
+        self.json_to_stderr = true;
+        self
+    }
+
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// The number of error diagnostics reported so far.
+    pub fn error_count(&self) -> usize {
+        self.errors.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    fn write_json(&self, mut v: Value) -> std::io::Result<()> {
+        if self.quiet {
+            return Ok(());
+        }
+        v["schema"] = json!(SCHEMA);
+        let line = makoto_base::to_canonical(&v).unwrap_or_else(|_| v.to_string());
+        let _g = self.lock.lock();
+        if self.json_to_stderr {
+            writeln!(std::io::stderr(), "{line}")
+        } else {
+            writeln!(std::io::stdout(), "{line}")
+        }
+    }
+
+    fn emit_json(&self, v: Value) {
+        let _ = self.write_json(v);
+    }
+
+    /// `   Component  message` — a step a component performed.
+    pub fn status(&self, component: &str, message: impl AsRef<str>) {
+        match self.format {
+            Format::Json => self.emit_json(json!({ "kind": "status", "component": component, "message": message.as_ref() })),
+            Format::Human => {
+                if self.quiet {
+                    return;
+                }
+                let _g = self.lock.lock();
+                let _ = writeln!(std::io::stderr(), "{component:>12}  {}", message.as_ref());
+            }
+        }
+    }
+
+    pub fn diagnostic(&self, d: &Diagnostic, map: &SourceMap) {
+        if d.severity == Severity::Error {
+            if let Ok(mut n) = self.errors.lock() {
+                *n += 1;
+            }
+        }
+        match self.format {
+            Format::Json => {
+                let mut v = d.to_json(map);
+                v["kind"] = json!("diagnostic");
+                self.emit_json(v);
+            }
+            Format::Human => {
+                if self.quiet {
+                    return;
+                }
+                let _g = self.lock.lock();
+                let _ = write!(std::io::stderr(), "{}", d.render(map));
+            }
+        }
+    }
+
+    pub fn diagnostics(&self, ds: &Diagnostics, map: &SourceMap) {
+        for d in ds.iter() {
+            self.diagnostic(d, map);
+        }
+    }
+
+    /// Plain text for the user (standard output); in JSON mode a `text` message.
+    pub fn text(&self, text: impl AsRef<str>) {
+        let _ = self.try_text(text);
+    }
+
+    /// Stream output whose producer can stop when the reader closes its pipe.
+    pub(crate) fn try_text(&self, text: impl AsRef<str>) -> std::io::Result<()> {
+        match self.format {
+            Format::Json => self.write_json(json!({ "kind": "text", "text": text.as_ref() })),
+            Format::Human => {
+                if self.quiet {
+                    return Ok(());
+                }
+                let _g = self.lock.lock();
+                write!(std::io::stdout(), "{}", text.as_ref())
+            }
+        }
+    }
+
+    /// A machine-readable record (JSON mode only): `kind` plus the given fields.
+    pub fn record(&self, kind: &str, fields: Value) {
+        let _ = self.try_record(kind, fields);
+    }
+
+    pub(crate) fn try_record(&self, kind: &str, mut fields: Value) -> std::io::Result<()> {
+        if self.format == Format::Json {
+            fields["kind"] = json!(kind);
+            self.write_json(fields)
+        } else {
+            Ok(())
+        }
+    }
+}

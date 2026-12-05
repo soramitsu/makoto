@@ -1,0 +1,71 @@
+mod encoder;
+mod frame;
+mod payload;
+mod text;
+
+use payload::Layout;
+
+fn begin_receipt(writer: &mut encoder::Writer, out: &mut [u8], counter: u64) -> encoder::Mark {
+    let counter_field = encoder::begin_field(&mut writer, &mut out);
+    encoder::write_word(&mut writer, &mut out, 8, counter);
+    encoder::finish_field(&mut writer, &mut out, counter_field);
+    encoder::begin_field(&mut writer, &mut out)
+}
+
+fn seal_receipt(writer: &mut encoder::Writer, out: &mut [u8], schema: &[u8], text_field: encoder::Mark, expected: usize) -> bool {
+    encoder::finish_field(&mut writer, &mut out, text_field);
+    let sealed = encoder::seal(&writer, &mut out, &schema);
+    match sealed {
+        Some(n) => n == expected && n > 31,
+        None => false,
+    }
+}
+
+pub fn prepare(value: &mut text::Text, bytes: &[u8]) -> bool {
+    text::assign(&mut value, &bytes)
+}
+
+// The caller supplies the declared Receipt identity and its archived alignment.
+// Every receipt has a different counter and checksum. The borrowed text is stable
+// for this call, including every invocation of the public String writer below.
+pub fn receipt_batch(out: &mut [u8], schema: &[u8], text: &[u8], align: usize, expected: usize, first: u64, count: usize) -> u64 {
+    if !simdutf8::valid_utf8(&text, 0, text.len()) { return u64::MAX; }
+    let mut i: usize = 0;
+    let mut sum: u64 = 0;
+    while i < count
+        invariant i <= count
+        invariant count == 0 ==> sum == 0
+        decreases count - i
+    {
+        let mut writer = encoder::start(Layout::Compact, align);
+        let text_field = begin_receipt(&mut writer, &mut out, first +% (i as u64));
+        encoder::write_string(&mut writer, &mut out, &text);
+        let sealed = seal_receipt(&mut writer, &mut out, &schema, text_field, expected);
+        if !sealed { return u64::MAX; }
+        sum = sum +% (out[31] as u64);
+        i += 1;
+    }
+    sum
+}
+
+// The caller retains this validated value across batches.
+pub fn receipt_batch_prepared(out: &mut [u8], schema: &[u8], value: &text::Text, align: usize, expected: usize, first: u64, count: usize) -> u64 {
+    let mut i: usize = 0;
+    let mut sum: u64 = 0;
+    while i < count
+        invariant i <= count
+        invariant count == 0 ==> sum == 0
+        decreases count - i
+    {
+        let mut writer = encoder::start(Layout::Compact, align);
+        let text_field = begin_receipt(&mut writer, &mut out, first +% (i as u64));
+        encoder::write_text(&mut writer, &mut out, &value);
+        let sealed = seal_receipt(&mut writer, &mut out, &schema, text_field, expected);
+        if !sealed { return u64::MAX; }
+        sum = sum +% (out[31] as u64);
+        i += 1;
+    }
+    sum
+}
+
+fn main() {}
