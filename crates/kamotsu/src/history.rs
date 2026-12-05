@@ -3,7 +3,7 @@
 use crate::approval::Operation;
 use crate::commands::{write_atomic, Ctx, FAILURE, SUCCESS, USAGE};
 use crate::package::graph::Graph;
-use crate::package::plan::{NativeTools, PlanInputs, PlanRecord};
+use crate::package::plan::{HostLibraryIdentity, NativeTools, PlanInputs, PlanRecord};
 use crate::package::Package;
 use crate::proof_profile::Profile;
 use crate::report::{Format, Reporter};
@@ -160,6 +160,7 @@ pub(crate) struct Execution {
     mode: Mode,
     plan: Option<Digest>,
     record: Option<PlanRecord>,
+    host_needs: makoto_cgen::HostNeeds,
     replaced: Vec<String>,
     steps: Vec<Step>,
     inputs: Inputs,
@@ -205,6 +206,7 @@ impl Execution {
             mode: if release { Mode::Release } else { Mode::Build },
             plan: None,
             record: None,
+            host_needs: makoto_cgen::HostNeeds::default(),
             replaced: Vec::new(),
             steps: vec![Step::Check],
             inputs: Inputs::default(),
@@ -282,6 +284,7 @@ impl Execution {
         let record = inputs.record(op.release, op.profile, op.locked);
         self.plan = Some(record.digest());
         self.record = Some(record);
+        self.host_needs = inputs.host_needs();
         self.inputs.files = Some(inputs.files.clone());
         self.input(
             "Makoto toolchain",
@@ -363,8 +366,26 @@ impl Execution {
     }
 
     pub(crate) fn recipe(&mut self, recipe: &makoto_cgen::Recipe) {
-        if let Some(record) = &mut self.record {
-            record.native = Some(NativeTools::measured(recipe));
+        if let Some(mut record) = self.record.take() {
+            // An approved plan already bound the host libraries of a checked build. A
+            // run without approval records them, so that its history names the same
+            // identity `plan` prints for the build.
+            let mut native = NativeTools::measured(recipe);
+            native.host_libraries = record.native.take().map(|tools| tools.host_libraries).unwrap_or_default();
+            let mut complete = true;
+            if native.host_libraries.is_empty() && record.links_host_libraries() && !self.host_needs.is_empty() {
+                match crate::native::host_libraries(self.host_needs) {
+                    Ok(measured) => native.host_libraries = measured.libraries().iter().map(HostLibraryIdentity::measured).collect(),
+                    // The sources name a library that cannot be measured here, and the
+                    // program built without it. A record that omits the libraries is
+                    // not the plan of this build, so the run keeps no record.
+                    Err(_) => complete = false,
+                }
+            }
+            if complete {
+                record.native = Some(native);
+                self.record = Some(record);
+            }
         }
         self.input("native recipe", Step::Native, recipe.digest());
         let tools = recipe.tools();

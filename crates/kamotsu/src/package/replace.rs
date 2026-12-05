@@ -2,7 +2,7 @@
 //! node, so a replacement substitutes that node on every incoming declaration or the
 //! command refuses before anything is compiled. A replaced graph is never published.
 
-use super::graph::{discover_with, DependencyRequest, Edge, Graph, Node};
+use super::graph::{catalog_path, discover_with, DependencyRequest, Edge, Graph, Node};
 use super::plan::source_digest;
 use super::LoadError;
 use crate::{codes, sources};
@@ -272,6 +272,7 @@ pub(crate) fn apply(mut original: Graph, requested: &[Replacement]) -> Result<Gr
             nodes.extend(fresh);
             let mut reached = BTreeSet::new();
             let mut unselected = Vec::new();
+            let mut misplaced = Vec::new();
             let mut stack = vec![root.clone()];
             while let Some(name) = stack.pop() {
                 if !reached.insert(name.clone()) {
@@ -279,6 +280,18 @@ pub(crate) fn apply(mut original: Graph, requested: &[Replacement]) -> Result<Gr
                 }
                 let node = &nodes[&name];
                 for edge in &node.edges {
+                    // A pinned graph resolves a path inside its catalog, where each package
+                    // occupies the directory of its name. A replacement's declarations get
+                    // the check a pinned package's declarations passed when it was locked.
+                    // An editable root has real directories beside the catalog, and the
+                    // mixed check below covers its declarations.
+                    if !lock.is_editable() {
+                        if let DependencyRequest::Path(path) = &edge.requested {
+                            if let Err(reason) = catalog_path(Path::new(&name), &edge.package, path) {
+                                misplaced.push(format!("{}: {reason}", declaration(node, edge)));
+                            }
+                        }
+                    }
                     if let Some(target) = nodes.get(&edge.package) {
                         if lock.is_editable() && !directories.contains_key(&edge.package) {
                             if let Err(problem) = check_mixed_source(
@@ -297,6 +310,16 @@ pub(crate) fn apply(mut original: Graph, requested: &[Replacement]) -> Result<Gr
                         ));
                     }
                 }
+            }
+            if !misplaced.is_empty() {
+                return Err(refusal(
+                    format!(
+                        "--replace cannot be applied to pinned root `{root}`: {} path {} not select the catalog directory of the package it names; a pinned graph resolves `NAME = {{ path = \"../NAME\" }}` and no other path",
+                        misplaced.len(),
+                        if misplaced.len() == 1 { "declaration does" } else { "declarations do" },
+                    ),
+                    misplaced.into_iter().chain([context]).collect(),
+                ));
             }
             if let Some(name) = directories.keys().find(|name| !reached.contains(*name)) {
                 return Err(unused(name, &unselected));

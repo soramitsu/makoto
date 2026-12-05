@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// What a successful release produced.
@@ -205,6 +205,15 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
         run.report(r, pkg.name());
         history.witnesses(run);
     }
+    // Lean ran for the last time in this release. A release that passed --expect-plan
+    // now requires the installation to still be the approved kernel, before the lock is
+    // written and before anything is compiled or published.
+    if profile == Profile::Lean {
+        if let Err(drift) = crate::approval::kernel_after_proofs(ctx, &identity, &base) {
+            ctx.diags(&drift, &pkg.map);
+            return Err(FAILURE);
+        }
+    }
     history.enter(Step::Replay);
     let proved = Proved { g, identity, base_digest: base.digest(), plans, outcomes };
     let admission = compiler::admit(&pkg, &proved.g, &proved.outcomes);
@@ -358,10 +367,11 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     let dir = match publish_release(&ctx.target(), &out, &ofuda_digest, pinned) {
         Ok(dir) => dir,
         Err(error) => {
-            if let PublishError::Divergent { generation, path } = &error {
+            if let PublishError::Divergent { generation, path, difference } = &error {
                 let (display, path_hex) = display_path(path);
                 let mut record = json!({
                     "package": name, "ofuda": ofuda_digest, "generation": generation.display().to_string(), "path": display,
+                    "difference": match difference { Difference::Content => "content", Difference::Permissions => "permissions" },
                 });
                 if let Some(hex) = path_hex {
                     record["path_hex"] = json!(hex);
@@ -501,29 +511,66 @@ fn same_bytes(staged: &Path, existing: &Path) -> io::Result<bool> {
     }
 }
 
-fn first_difference(staged: &Path, existing: &Path, expected: &BTreeMap<PathBuf, fs::Metadata>) -> io::Result<Option<PathBuf>> {
+/// How the first differing entry of an existing generation differs from the staged one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Difference {
+    /// A missing or extra entry, another entry type, or other bytes.
+    Content,
+    /// The same entry with the same bytes and other execute or search bits.
+    Permissions,
+}
+
+fn first_difference(staged: &Path, existing: &Path, expected: &BTreeMap<PathBuf, fs::Metadata>) -> io::Result<Option<(PathBuf, Difference)>> {
     let actual = match generation_entries(existing) {
         Ok(actual) => actual,
-        Err((path, _)) => return Ok(Some(path)),
+        Err((path, _)) => return Ok(Some((path, Difference::Content))),
     };
     for path in expected.keys().chain(actual.keys()).collect::<BTreeSet<_>>() {
-        let equal = match (expected.get(path), actual.get(path)) {
-            (Some(a), Some(b)) if a.file_type() == b.file_type()
-                && (a.permissions().mode() ^ b.permissions().mode()) & 0o111 == 0 => {
-                a.is_dir() || (a.len() == b.len() && same_bytes(&staged.join(path), &existing.join(path))?)
+        let difference = match (expected.get(path), actual.get(path)) {
+            (Some(a), Some(b)) if a.file_type() == b.file_type() => {
+                if !a.is_dir() && !(a.len() == b.len() && same_bytes(&staged.join(path), &existing.join(path))?) {
+                    Some(Difference::Content)
+                } else if (a.permissions().mode() ^ b.permissions().mode()) & 0o111 != 0 {
+                    Some(Difference::Permissions)
+                } else {
+                    None
+                }
             }
-            _ => false,
+            _ => Some(Difference::Content),
         };
-        if !equal {
-            return Ok(Some(path.clone()));
+        if let Some(difference) = difference {
+            return Ok(Some((path.clone(), difference)));
         }
     }
     Ok(None)
 }
 
+/// The permission bits of a published entry. They follow from the entry alone, so the
+/// umask of the publishing process never reaches a generation: directories and
+/// executable files are 0755 and every other file is 0644.
+fn published_mode(meta: &fs::Metadata) -> u32 {
+    if meta.is_dir() || meta.permissions().mode() & 0o111 != 0 {
+        0o755
+    } else {
+        0o644
+    }
+}
+
+/// Give every entry of a staged generation its published mode. The caller has already
+/// refused links and special files, so no permission change follows a link.
+fn set_published_modes(staged: &Path, entries: &BTreeMap<PathBuf, fs::Metadata>) -> io::Result<()> {
+    for (path, meta) in entries {
+        let mode = published_mode(meta);
+        if meta.permissions().mode() & 0o7777 != mode {
+            fs::set_permissions(staged.join(path), fs::Permissions::from_mode(mode))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 enum PublishError {
-    Divergent { generation: PathBuf, path: PathBuf },
+    Divergent { generation: PathBuf, path: PathBuf, difference: Difference },
     Other(String),
 }
 
@@ -536,8 +583,14 @@ impl From<String> for PublishError {
 impl std::fmt::Display for PublishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Divergent { generation, path } => write!(
+            Self::Divergent { generation, path, difference: Difference::Content } => write!(
                 f, "generation {} does not hold the bytes its name certifies (first differing path: {}). To recover, remove that directory and release again",
+                generation.display(), display_path(path).0,
+            ),
+            // An earlier publication under a umask that removes execute or search bits
+            // (077, 027) leaves such a generation. Its bytes may be the certified ones.
+            Self::Divergent { generation, path, difference: Difference::Permissions } => write!(
+                f, "generation {} does not have the permissions a release publishes: an execute or search bit differs (first differing path: {}). It is not rewritten. To recover, remove that directory and release again",
                 generation.display(), display_path(path).0,
             ),
             Self::Other(message) => f.write_str(message),
@@ -585,6 +638,16 @@ fn publish_release(target: &Path, staged: &Path, ofuda: &Digest, sources: Option
     if let Some((path, _)) = expected.iter().find(|(_, m)| !m.is_dir() && !m.is_file()) {
         return Err(format!("unexpected file type in staged generation at {}", path.display()).into());
     }
+    // A staged file with a second name shares its inode with a file outside the stage,
+    // so fixing its mode would also change that file. Staging never creates such a file.
+    if let Some((path, _)) = expected.iter().find(|(_, m)| m.is_file() && m.nlink() != 1) {
+        return Err(format!("staged file {} has another hard link", staged.join(path).display()).into());
+    }
+    // Staging creates files under the process umask. Fix the modes before the generation
+    // is compared or installed, then read the inventory that will be published.
+    set_published_modes(staged, &expected).map_err(|e| format!("cannot set the modes of staged {}: {e}", staged.display()))?;
+    let expected = generation_entries(staged)
+        .map_err(|(path, e)| format!("cannot inspect staged {}: {e}", staged.join(path).display()))?;
     if let Some((name, digest)) = sources {
         // Authenticate the generation about to be installed. A byte-identical
         // existing generation inherits this check, including its original edges.
@@ -598,9 +661,9 @@ fn publish_release(target: &Path, staged: &Path, ofuda: &Digest, sources: Option
             let difference = first_difference(staged, &dest, &expected)
                 .map_err(|e| format!("cannot compare staged release: {e}"))?;
             fs::remove_dir_all(staged).map_err(|e| format!("cannot discard staged release: {e}"))?;
-            if let Some(path) = difference {
+            if let Some((path, difference)) = difference {
                 let path = if path.as_os_str().is_empty() { PathBuf::from(".") } else { path };
-                return Err(PublishError::Divergent { generation: dest, path });
+                return Err(PublishError::Divergent { generation: dest, path, difference });
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -742,15 +805,24 @@ mod tests {
         let dir = publish(&t, &stage(&t, 1), &id).unwrap();
         let link = t.join("release");
         let releases = t.join("releases");
+        // Set before a case in which the generation differs in a permission bit alone.
+        let permissions = std::cell::Cell::new(false);
         let refuses = |dest: &Path, staged: PathBuf, id: &Digest, path: &str| {
             let before = snapshot(&releases);
             let pointer = fs::read_link(&link).unwrap();
             let error = publish_release(&t, &staged, id, None).unwrap_err();
-            assert!(matches!(&error, PublishError::Divergent { generation, path: p } if generation == dest && p == Path::new(path)));
+            let PublishError::Divergent { generation, path: p, difference } = &error else { panic!("{error:?}") };
+            assert!(generation == dest && p == Path::new(path), "{error:?}");
             let message = error.to_string();
-            for part in [dest.to_str().unwrap(), &format!("first differing path: {path}"), "does not hold the bytes its name certifies", "remove that directory and release again"] {
+            // The refusal says whether bytes or only permission bits differ.
+            let stated = match difference {
+                Difference::Content => "does not hold the bytes its name certifies",
+                Difference::Permissions => "does not have the permissions a release publishes",
+            };
+            for part in [dest.to_str().unwrap(), &format!("first differing path: {path}"), stated, "remove that directory and release again"] {
                 assert!(message.contains(part), "{message}");
             }
+            assert_eq!(*difference == Difference::Permissions, permissions.get(), "{message}");
             assert!(!staged.exists());
             assert_eq!(snapshot(&releases), before);
             assert_eq!(fs::read_link(&link).unwrap(), pointer);
@@ -763,7 +835,10 @@ mod tests {
                 fs::remove_dir_all(&dir).unwrap();
             }
             let expected = stage(&t, 1);
-            let contents = snapshot(&expected);
+            // Publication moves the staged entries into place with their published modes.
+            let contents: BTreeMap<_, _> = generation_entries(&expected).unwrap().into_iter().zip(snapshot(&expected))
+                .map(|((_, meta), (path, (mode, inode, bytes)))| (path, (mode & !0o7777 | published_mode(&meta), inode, bytes)))
+                .collect();
             assert_eq!(publish(&t, &expected, &id).unwrap(), dir);
             assert_eq!(snapshot(&dir), contents);
             assert_eq!(fs::read_dir(&releases).unwrap().count(), 2);
@@ -780,7 +855,9 @@ mod tests {
         refuses_then_recovers("extra");
         let mode = fs::metadata(dir.join("p")).unwrap().permissions().mode();
         fs::set_permissions(dir.join("p"), fs::Permissions::from_mode(mode ^ 0o010)).unwrap();
+        permissions.set(true);
         refuses_then_recovers("p");
+        permissions.set(false);
         fs::remove_file(dir.join("p")).unwrap();
         fs::create_dir(dir.join("p")).unwrap();
         refuses_then_recovers("p");
@@ -802,6 +879,105 @@ mod tests {
         fs::remove_dir_all(&previous).unwrap();
         assert_eq!(publish(&t, &stage(&t, 2), &old).unwrap(), previous);
         assert_eq!(fs::read(link.join("p")).unwrap(), [2]);
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    /// The permission bits of every entry below `root`, by relative path.
+    fn modes(root: &Path) -> BTreeMap<PathBuf, u32> {
+        generation_entries(root).unwrap().into_iter().map(|(path, meta)| (path, meta.permissions().mode() & 0o7777)).collect()
+    }
+
+    #[test]
+    fn a_generation_has_the_same_modes_whatever_modes_its_stage_was_created_with() {
+        let id = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"modes");
+        // The modes staging produces under umask 022, 077 and 002, and one arbitrary set.
+        let stagings: [(u32, u32, u32); 4] = [(0o755, 0o644, 0o755), (0o700, 0o600, 0o700), (0o775, 0o664, 0o775), (0o711, 0o640, 0o710)];
+        let mut published = Vec::new();
+        for (n, (directory, file, executable)) in stagings.into_iter().enumerate() {
+            let t = scratch(&format!("modes-{n}"));
+            let staged = stage(&t, 1);
+            fs::create_dir(staged.join("p.sources")).unwrap();
+            fs::write(staged.join("p.sources/tool"), [7]).unwrap();
+            for (path, mode) in [
+                ("p", executable), ("p.sources/tool", executable), ("p.ofuda", file), ("p.evidence/witness", file),
+                ("p.evidence", directory), ("p.sources", directory), ("", directory),
+            ] {
+                fs::set_permissions(staged.join(path), fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let dir = publish(&t, &staged, &id).unwrap();
+            published.push(modes(&dir));
+            // A generation staged with other modes is the same generation: it is reused.
+            let again = stage(&t, 1);
+            fs::create_dir(again.join("p.sources")).unwrap();
+            fs::write(again.join("p.sources/tool"), [7]).unwrap();
+            for path in ["p", "p.sources/tool"] {
+                fs::set_permissions(again.join(path), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            assert_eq!(publish(&t, &again, &id).unwrap(), dir);
+            assert_eq!(modes(&dir), published[n]);
+            fs::remove_dir_all(t).unwrap();
+        }
+        let expected: BTreeMap<PathBuf, u32> = [
+            ("", 0o755), ("p", 0o755), ("p.ofuda", 0o644), ("p.evidence", 0o755), ("p.evidence/witness", 0o644),
+            ("p.sources", 0o755), ("p.sources/tool", 0o755),
+        ]
+        .into_iter()
+        .map(|(path, mode)| (PathBuf::from(path), mode))
+        .collect();
+        for modes in &published {
+            assert_eq!(modes, &expected);
+        }
+    }
+
+    #[test]
+    fn a_generation_published_with_other_modes_is_reused_or_refused_and_never_rewritten() {
+        let t = scratch("legacy-modes");
+        let id = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"legacy");
+        let dir = publish(&t, &stage(&t, 1), &id).unwrap();
+        // An earlier Kamotsu under umask 077 left files without group and other access.
+        // Their execute bits and bytes are those of the generation, so it is reused as it is.
+        for path in ["p", "p.ofuda", "p.evidence/witness"] {
+            fs::set_permissions(dir.join(path), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let legacy = modes(&dir);
+        assert_eq!(publish(&t, &stage(&t, 1), &id).unwrap(), dir);
+        assert_eq!(modes(&dir), legacy);
+        // Its directories were 0700. A directory's search bits take part in the comparison,
+        // so that generation is refused, named with the path, and left untouched.
+        for path in ["p.evidence", ""] {
+            fs::set_permissions(dir.join(path), fs::Permissions::from_mode(0o700)).unwrap();
+            let legacy = modes(&dir);
+            let error = publish_release(&t, &stage(&t, 1), &id, None).unwrap_err();
+            let expected = if path.is_empty() { "." } else { path };
+            assert!(
+                matches!(&error, PublishError::Divergent { generation, path, difference: Difference::Permissions } if generation == &dir && path == Path::new(expected)),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("does not have the permissions a release publishes") && !error.to_string().contains("bytes"), "{error}");
+            assert_eq!(modes(&dir), legacy);
+            fs::set_permissions(dir.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The stated recovery installs the generation with its published modes.
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(publish(&t, &stage(&t, 1), &id).unwrap(), dir);
+        assert!(modes(&dir).iter().all(|(path, mode)| *mode == if dir.join(path).is_dir() { 0o755 } else { 0o644 }));
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
+    fn a_staged_file_with_another_hard_link_is_refused_before_its_mode_changes() {
+        let t = scratch("linked-stage");
+        let id = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"linked");
+        let staged = stage(&t, 1);
+        let outside = t.join("outside");
+        fs::remove_file(staged.join("p.ofuda")).unwrap();
+        fs::write(&outside, [1, 1]).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&outside, staged.join("p.ofuda")).unwrap();
+        let error = publish(&t, &staged, &id).unwrap_err();
+        assert!(error.contains("p.ofuda has another hard link"), "{error}");
+        assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert!(!t.join("releases").join(id.to_hex()).exists() && !t.join("release").exists());
         fs::remove_dir_all(t).unwrap();
     }
 

@@ -5,13 +5,15 @@
 //! The approval digest binds the portable source plan digest to the identity of every
 //! external tool the command may run: the measured native recipe when the command can
 //! compile or link native code, and the measured Lean kernel when the proof profile in
-//! effect is `saniwa/0.1`. A tool the command never runs is an explicit null. A required
-//! identity that cannot be measured leaves the plan incomplete, and an incomplete plan
-//! satisfies no digest.
+//! effect is `saniwa/0.1`. A checked native build of a program whose sources name a TLS
+//! or cryptographic host operation also links installed libraries; their header and
+//! archive contents are part of its native identity. A tool the command never runs is an
+//! explicit null. A required identity that cannot be measured leaves the plan
+//! incomplete, and an incomplete plan satisfies no digest.
 
 use crate::codes;
 use crate::commands::Ctx;
-use crate::package::plan::{KernelIdentity, NativeTools, PlanChange, PlanInputs, PlanRecord};
+use crate::package::plan::{HostLibraryIdentity, KernelIdentity, NativeTools, PlanChange, PlanInputs, PlanRecord};
 use crate::package::Replacement;
 use crate::proof_profile::Profile;
 use makoto_base::{Diagnostic, Diagnostics, Digest, SourceMap, Span};
@@ -163,20 +165,47 @@ pub(crate) fn plan_command(release: bool, locked: bool, profile: Option<Profile>
     command
 }
 
+/// What `Unmeasured` calls the installed libraries of a checked native build.
+pub(crate) const HOST_LIBRARIES: &str = "host libraries of the checked native build";
+
 /// Tool identities measured at most once per invocation.
-#[derive(Default)]
 pub(crate) struct Tools {
+    /// The installed libraries a checked native build of the planned root may link.
+    host_needs: makoto_cgen::HostNeeds,
     native: Option<Result<NativeTools, Diagnostics>>,
+    host: Option<Result<Vec<HostLibraryIdentity>, Diagnostics>>,
     kernel: Option<Result<KernelIdentity, Diagnostics>>,
 }
 
 impl Tools {
+    pub fn new(inputs: &PlanInputs) -> Self {
+        Self { host_needs: inputs.host_needs(), native: None, host: None, kernel: None }
+    }
+
     /// The identity of the native recipe. `native::recipe` keeps its measurement for the
     /// process, so the command later builds with exactly these tools.
     pub fn native(&mut self) -> Result<NativeTools, Diagnostics> {
         self.native
             .get_or_insert_with(|| crate::native::recipe().map(|r| NativeTools::measured(&r)))
             .clone()
+    }
+
+    /// The installed libraries a checked native build links, by content. A library that
+    /// cannot be found is an error and never an empty list. `native::host_libraries`
+    /// keeps its measurement for the process, so the command later links these bytes.
+    pub fn host(&mut self) -> Result<Vec<HostLibraryIdentity>, Diagnostics> {
+        let needs = self.host_needs;
+        self.host
+            .get_or_insert_with(|| {
+                crate::native::host_libraries(needs)
+                    .map(|measured| measured.libraries().iter().map(HostLibraryIdentity::measured).collect())
+            })
+            .clone()
+    }
+
+    /// Whether the native identity of `record`'s operation includes installed libraries.
+    pub fn binds_host_libraries(&self, record: &PlanRecord) -> bool {
+        record.links_host_libraries() && !self.host_needs.is_empty()
     }
 
     /// The identity of the pinned Lean kernel, as an Ofuda would record it.
@@ -189,6 +218,10 @@ impl Tools {
     /// Whether each identity was measured, and with what result.
     pub fn native_measured(&self) -> Option<&Result<NativeTools, Diagnostics>> {
         self.native.as_ref()
+    }
+
+    pub fn host_measured(&self) -> Option<&Result<Vec<HostLibraryIdentity>, Diagnostics>> {
+        self.host.as_ref()
     }
 
     pub fn kernel_measured(&self) -> Option<&Result<KernelIdentity, Diagnostics>> {
@@ -207,6 +240,16 @@ impl Tools {
                     missing.diagnostics.extend(d);
                 }
             }
+            if self.binds_host_libraries(base) {
+                match (self.host(), &mut record.native) {
+                    (Ok(libraries), Some(tools)) => tools.host_libraries = libraries,
+                    (Ok(_), None) => {}
+                    (Err(d), _) => {
+                        missing.identities.push(HOST_LIBRARIES);
+                        missing.diagnostics.extend(d);
+                    }
+                }
+            }
         }
         if kernel {
             match self.kernel() {
@@ -222,18 +265,6 @@ impl Tools {
         } else {
             Err(missing)
         }
-    }
-
-    /// `base` with the identities of a class if every one is already measured.
-    fn measured(&self, base: &PlanRecord, native: bool, kernel: bool) -> Option<PlanRecord> {
-        let mut record = base.clone();
-        if native {
-            record.native = Some(self.native.as_ref()?.as_ref().ok()?.clone());
-        }
-        if kernel {
-            record.kernel = Some(self.kernel.as_ref()?.as_ref().ok()?.clone());
-        }
-        Some(record)
     }
 }
 
@@ -343,13 +374,7 @@ fn class_hints(ctx: &Ctx, op: Operation, inputs: &PlanInputs, record: &PlanRecor
         let base = inputs.record(release, profile, locked);
         let lean = profile.unwrap_or(inputs.profile) == Profile::Lean;
         for class in classes(release, inputs.library(), lean) {
-            if class.native {
-                let _ = tools.native();
-            }
-            if class.kernel {
-                let _ = tools.kernel();
-            }
-            let Some(candidate) = tools.measured(&base, class.native, class.kernel) else { continue };
+            let Ok(candidate) = tools.complete(&base, class.native, class.kernel) else { continue };
             if candidate.approval_digest() == expected {
                 let required = classes(op.release, inputs.library(), op.kernel(inputs))
                     .into_iter()
@@ -393,7 +418,7 @@ pub(crate) fn gate(ctx: &Ctx, op: Operation, inputs: &PlanInputs) -> Result<Plan
             }),
         );
     };
-    let mut tools = Tools::default();
+    let mut tools = Tools::new(inputs);
     let record = match tools.complete(&base, native, kernel) {
         Ok(record) => record,
         Err(missing) => {
@@ -413,6 +438,9 @@ pub(crate) fn gate(ctx: &Ctx, op: Operation, inputs: &PlanInputs) -> Result<Plan
     };
     let actual = record.approval_digest();
     if actual == expect.digest {
+        // The build that follows links only the library bytes this record binds.
+        crate::native::seal_host_libraries();
+        *approved_kernel() = record.kernel.clone();
         ctx.reporter.status("Kamotsu", format!("approval digest {actual} matches --expect-plan"));
         report(Some(actual), None, &[], &[]);
         return Ok(record);
@@ -440,6 +468,85 @@ pub(crate) fn gate(ctx: &Ctx, op: Operation, inputs: &PlanInputs) -> Result<Plan
     );
     report(Some(actual), compared, &changes, &[]);
     Err(())
+}
+
+/// The Lean kernel the passed gate of this command approved, when its class runs one.
+fn approved_kernel() -> std::sync::MutexGuard<'static, Option<KernelIdentity>> {
+    static APPROVED: std::sync::Mutex<Option<KernelIdentity>> = std::sync::Mutex::new(None);
+    APPROVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Why the installation a proof run executed is not the approved kernel, if it is not.
+/// `run` is the identity the run recorded, as its lock or Ofuda would hold it, and `now`
+/// is a fresh inventory of the installation taken after the run's last use of it.
+fn kernel_drift(approved: &KernelIdentity, run: &KernelIdentity, now: &Result<Digest, String>) -> Option<String> {
+    if run != approved {
+        return Some(format!(
+            "the proof run recorded the kernel {} {} {}, and the plan approved {} {} {}",
+            run.name, run.version, run.build, approved.name, approved.version, approved.build
+        ));
+    }
+    match now {
+        Ok(digest) if *digest == approved.build => None,
+        Ok(digest) => Some(format!(
+            "after the proof run the Lean installation measures {digest}, and the plan approved {}",
+            approved.build
+        )),
+        Err(reason) => Some(format!(
+            "after the proof run the Lean installation could not be measured again ({reason}), so it is not known to be the approved kernel {}",
+            approved.build
+        )),
+    }
+}
+
+/// The second kernel check of a command that passed `--expect-plan`, made after the
+/// last use of Lean in its proof run and before anything is admitted, locked, compiled
+/// or published.
+///
+/// The gate and the run share one measurement: Saniwa inventories the installation once
+/// per process, so comparing the run's record with the approved one cannot show a file
+/// that changed after that inventory. This check therefore inventories the installation
+/// again, at the same canonical directory the run executed, and refuses unless that
+/// inventory and the run's record both equal the approved kernel. A change that is
+/// undone before this inventory is not detected.
+///
+/// A refusal withdraws the receipt of `base`, the replay base the run built, so that
+/// no later run reuses modules compiled by the changed installation.
+pub(crate) fn kernel_after_proofs(ctx: &Ctx, run: &ofuda::ofuda::Toolchain, base: &crate::proof_profile::ReplayBase) -> Result<(), Diagnostics> {
+    let Some(approved) = approved_kernel().clone() else { return Ok(()) };
+    let now = crate::identity::locate()
+        .and_then(|identity| identity.saniwa.remeasure_kernel())
+        .map_err(|d| d.iter().map(|x| x.message.clone()).collect::<Vec<_>>().join("; "));
+    let drift = kernel_drift(&approved, &KernelIdentity::measured(run), &now);
+    ctx.reporter.record(
+        "kernel-recheck",
+        json!({
+            "approved": approved.build, "run": run.kernel.build,
+            "measured": now.as_ref().ok(), "matched": drift.is_none(),
+        }),
+    );
+    let Some(reason) = drift else {
+        ctx.reporter.status("Kamotsu", format!("the Lean installation still measures the approved kernel {} after the proof run", approved.build));
+        return Ok(());
+    };
+    let refusal = Diagnostic::error(
+        codes::PLAN_NOT_APPROVED,
+        Span::DUMMY,
+        format!("refused after the proof run: the Lean kernel is not the one --expect-plan approved; {reason}"),
+    )
+    .with_note("the plan matched before the run; this second check found that the installation the proofs ran on changed since")
+    .with_note("the verdicts of this run are discarded: nothing was admitted, locked, compiled or published");
+    let mut out = Diagnostics::new();
+    match base.revoke() {
+        Ok(()) => out.push(refusal.with_note("the receipt of the replay base this run built is withdrawn, so its compiled modules are not reused")),
+        Err(failure) => {
+            out.push(refusal.with_note(
+                "the receipt of the replay base this run built could not be withdrawn; remove target/kamotsu/base of this package before another run",
+            ));
+            out.extend(failure);
+        }
+    }
+    Err(out)
 }
 
 /// `kamotsu plan --expect-plan`: whether the approved digest is the approval digest of a
@@ -523,4 +630,87 @@ pub(crate) fn inspect(
     );
     report(None, compared, &changes);
     Err(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::plan::tests::{fake_host_libraries, fake_tools, sample};
+    use makoto_cgen::HostNeeds;
+
+    const BLS: HostNeeds = HostNeeds { tls: false, crypto: true, bls: true };
+
+    fn tools(host_needs: HostNeeds, host: Option<Result<Vec<HostLibraryIdentity>, Diagnostics>>) -> Tools {
+        Tools { host_needs, native: Some(Ok(fake_tools())), host, kernel: None }
+    }
+
+    fn build() -> PlanRecord {
+        PlanRecord { operation: "build".into(), ..sample() }
+    }
+
+    /// The checked classes of a root whose sources name a cryptographic host operation
+    /// carry the measured libraries. No other class and no other root does.
+    #[test]
+    fn checked_native_classes_bind_the_measured_host_libraries() {
+        let a = fake_host_libraries("approval-a", b"archive one").unwrap();
+        let b = fake_host_libraries("approval-b", b"archive two").unwrap();
+        let approval = |libraries: &[HostLibraryIdentity], base: &PlanRecord, native: bool| {
+            let mut tools = tools(BLS, Some(Ok(libraries.to_vec())));
+            tools.complete(base, native, false).unwrap_or_else(|m| panic!("{}", m.describe()))
+        };
+        let (first, second) = (approval(&a, &build(), true), approval(&b, &build(), true));
+        assert_eq!(first.native.as_ref().unwrap().host_libraries, a);
+        assert_ne!(first.approval_digest(), second.approval_digest());
+        assert_eq!(second.changes_since(&first)[0].input, "host library blst lib/libblst.a");
+        // `check`, `run` and `test` run no native tool, and a release links no installed
+        // library: their approvals are the same under both prefixes.
+        assert_eq!(approval(&a, &build(), false), approval(&b, &build(), false));
+        assert_eq!(approval(&a, &build(), false).native, None);
+        let release = approval(&a, &sample(), true);
+        assert_eq!(release, approval(&b, &sample(), true));
+        assert_eq!(release.native, Some(fake_tools()));
+        // A root whose sources name no such operation measures and binds no library.
+        let mut plain = tools(HostNeeds::default(), None);
+        assert_eq!(plain.complete(&build(), true, false).ok().unwrap().native, Some(fake_tools()));
+        assert!(plain.host_measured().is_none());
+    }
+
+    /// R11: the kernel identity the run recorded and a fresh inventory of the installation
+    /// must both be the approved kernel.
+    #[test]
+    fn a_kernel_that_differs_after_the_proof_run_is_reported() {
+        let kernel = |build: &[u8]| KernelIdentity {
+            name: "lean4".into(),
+            version: "4.30.0".into(),
+            build: makoto_base::digest(makoto_base::DigestKind::Tool, build),
+        };
+        let approved = kernel(b"pinned");
+        assert_eq!(kernel_drift(&approved, &approved, &Ok(approved.build)), None);
+        // The run's record equals the approved one whenever both come from the one
+        // measurement Saniwa keeps. Only the fresh inventory can show a later change.
+        let changed = kernel(b"a file was added").build;
+        let reason = kernel_drift(&approved, &approved, &Ok(changed)).expect("a changed installation");
+        assert!(reason.contains(&changed.to_string()) && reason.contains(&approved.build.to_string()), "{reason}");
+        let reason = kernel_drift(&approved, &approved, &Err("a file is unreadable".into())).expect("an unmeasurable installation");
+        assert!(reason.contains("could not be measured again") && reason.contains("a file is unreadable"), "{reason}");
+        // A run that recorded another kernel is refused whatever the installation holds now.
+        let other = kernel(b"other");
+        assert!(kernel_drift(&approved, &other, &Ok(approved.build)).expect("another recorded kernel").contains("recorded the kernel"));
+        let version = KernelIdentity { version: "4.31.0".into(), ..approved.clone() };
+        assert!(kernel_drift(&approved, &version, &Ok(approved.build)).is_some());
+    }
+
+    /// A required library that cannot be found leaves the plan incomplete.
+    #[test]
+    fn a_missing_host_library_is_never_replaced_by_null() {
+        let missing = fake_host_libraries("approval-missing", b"").unwrap_err();
+        assert!(missing.iter().any(|d| d.message.contains("blst")), "{missing:?}");
+        let mut tools = tools(BLS, Some(Err(missing)));
+        let incomplete = tools.complete(&build(), true, false).err().expect("no record without the library");
+        assert_eq!(incomplete.identities, [HOST_LIBRARIES]);
+        assert!(!incomplete.diagnostics.is_empty());
+        // The classes that link no installed library stay complete.
+        assert!(tools.complete(&build(), false, false).is_ok());
+        assert!(tools.complete(&sample(), true, false).is_ok());
+    }
 }

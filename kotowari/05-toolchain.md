@@ -117,13 +117,25 @@ kamotsu/…                          build state: replay bases, staging, scratch
 ```
 
 Kamotsu assembles the release in a staging directory and checks the source sidecar of a
-pinned root against the digest in its certificate. If `releases/<Ofuda hex>` already
-exists, Kamotsu compares every relative path, file type, execute bit and file byte with
-the staged generation under the writer lock, without following symbolic links. An
-identical generation stays in place. A difference refuses publication. The diagnostic
+pinned root against the digest in its certificate. Under the writer lock it then gives
+every staged entry its published mode: 0755 for a directory and for a file with an
+execute bit, 0644 for every other file. A generation therefore has the same modes
+whatever the umask of the publishing process. A staged file that has a second hard link
+is refused first, since changing its mode would change the other name's too. If
+`releases/<Ofuda hex>` already exists, Kamotsu compares every relative path, file type,
+execute bit and file byte with the staged generation, without following symbolic links.
+An identical generation stays in place. A difference refuses publication. The diagnostic
 names the generation and its first differing relative path. The installed tree and
 public link remain available for inspection. Remove the named directory and release
 again to publish the reproduced bytes.
+
+A generation published by an earlier Kamotsu under another umask is never rewritten. It
+is reused when its execute and search bits equal the published ones, as under umask 002
+(files 0664, directories 0775). A umask that removes a search bit from directories, 077
+or 027, left directories 0700 or 0750, including the generation directory itself. Such a
+generation is refused, and the diagnostic says that a permission bit differs and not
+that the bytes do (JSON `release-divergent`, `difference`: `permissions` or `content`).
+The recovery is the one above.
 
 Kamotsu publishes the generation by renaming a fresh symbolic link over `target/release`.
 The success report gives both this link and the immutable generation path, and the
@@ -190,15 +202,50 @@ with the last ordinary success of its kind.
   tool or cache outcome enters it.
 - the *approval digest* binds the source plan digest to the identity of every external
   tool the command may run, with an explicit null for each tool it never runs: `native`,
-  the measured identity of the native recipe (compiler, linker, SDK, import inspector),
-  and `kernel`, the measured identity of the Lean kernel (`toolchain.kernel` of an Ofuda).
+  the measured identity of the native recipe (compiler, linker, SDK, import inspector)
+  and, for a checked build, of the host libraries it links (below), and `kernel`, the
+  measured identity of the Lean kernel (`toolchain.kernel` of an Ofuda).
 
 | Command | `native` | `kernel` |
 | --- | --- | --- |
 | `check`, `run`, `test` | null | measured when the profile in effect is `saniwa/0.1` |
-| `build` | measured for a binary root, null for a library | as above |
-| `test --native` | measured | as above |
-| `build --release` | measured for a binary root, null for a library | measured when the release profile is `saniwa/0.1` |
+| `build` | measured for a binary root, with its host libraries; null for a library | as above |
+| `test --native` | measured, with its host libraries | as above |
+| `build --release` | measured for a binary root, null for a library; never a host library | measured when the release profile is `saniwa/0.1` |
+
+**Host libraries of checked builds.** A checked native build (`build`, `test --native`)
+of a program that uses a TLS or cryptographic host operation links installed libraries:
+OpenSSL (`libcrypto`, and `libssl` for TLS) and, for `os_bls_sign`, blst. Their identity
+is part of `native` for those classes: per library, a digest over the sorted list of
+header paths and content digests (every file under `include/openssl`; `blst.h` and
+`blst_aux.h`), and the content digest of each static archive the build links
+(`lib/libcrypto.a`, `lib/libssl.a`, `lib/libblst.a`). The identity is content alone. The
+directory that supplied the files is printed by `plan` (`host_libraries`, with each
+`location`) and enters no digest, so the same bytes under two prefixes give one approval
+digest and different bytes under one prefix give two. `MAKOTO_BLST_PREFIX` therefore
+chooses where blst is read and cannot choose what is linked without changing the digest.
+
+Approval precedes the front end, so the need is decided from source text: a host
+operation is an intrinsic called by its fixed name, and the plan needs a library when
+that name is an identifier token in any module of the graph. This can name a library
+the compiled program does not link (an unused function, a local with an operation's
+name) and never misses one it does. A root whose sources name no such operation has no
+`host_libraries` entry, and its approval digests are the ones it had before the entry
+existed. A release is built under the closed recipe and never links a host library. A
+required library that cannot be found is never replaced by an empty entry: the plan of
+the checked classes is incomplete, as for an unmeasurable recipe.
+
+The build uses what the plan measured. Each file is measured at most once per process.
+The checked host build passes no installed prefix to the compiler or linker: it copies
+the measured headers and archives into its private stage, refuses a copy whose digest
+differs from the measurement, compiles and links against the copies, and refuses a
+compile that read a header outside the stage, the SDK and the compiler's own headers.
+The archives are static, so the executable holds the measured code and its only dynamic
+library dependency is `libSystem`. What OpenSSL itself reads when the executable runs
+is a separate input and is not bound (§2.3). After `--expect-plan` passes nothing more is
+measured: a build that needs a library the approved plan did not bind is refused. One
+process may plan several roots, and each root binds the libraries of its own needs
+alone, so its digests do not depend on the roots planned before it.
 
 The profile in effect for ordinary compilation is the profile of its Lean fallback (§2),
 selected by the lock and then `toolchain.proof_profile`. `--expect-plan` compares only
@@ -234,6 +281,25 @@ command class of the root, the refusal says which. Refusals are `K0007` with exi
 1. `--expect-plan` with `--replace` compares the replaced plan, which still cannot be
 released. A command that measured the native recipe builds with exactly that measurement.
 
+**The kernel is checked again after the proof run.** Saniwa inventories the Lean
+installation once per process, so the identity the gate compares and the identity the
+proof run records (the Ofuda's `toolchain.kernel` on the release path) are one
+measurement. Comparing them cannot show a file that changed after the inventory. A
+command that passed `--expect-plan` and ran Lean therefore inventories the installation
+a second time, at the canonical directory it executed, after its last use of Lean: after
+the Lean fallback of `check`, `run`, `test` and `build`, and in a release after replay
+and before the lock is written, anything is compiled or the generation is published. It
+refuses with `K0007` unless that inventory and the run's recorded kernel both equal the
+approved kernel. The refusal discards the run's verdicts, withdraws the local receipt of
+the replay base the run built (so its compiled modules are not reused) and writes no
+lock and no generation. The JSON record is `kernel-recheck` (`approved`, `run`,
+`measured`, `matched`). The second inventory costs what the first does (about 8 s with a
+debug toolchain build). If the receipt cannot be withdrawn the refusal says so and
+names the directory to remove. The inventory is taken when a proof run completes: a run
+that fails earlier, for example because the replay base cannot be prepared, is a failed
+command that writes nothing, and it takes no second inventory. One window stays open: a
+change that is undone before the second inventory is not detected.
+
 ### 2.3 Inputs outside the plan
 
 **Nothing ambient.** Each process input either enters a digest, cannot change the bytes or
@@ -247,22 +313,29 @@ they enter neither digest.
 | working directory | resolving relative `--package`, `--replace`, `--emit` and `--plan-file` paths | nothing in a digest, artifact or verdict: roots are canonicalized and plans hold no paths | — |
 | `HOME`, `XDG_CACHE_HOME` (absolute only) | default native witness store | availability; a store can hold a different valid witness, which changes evidence and Ofuda bytes but never a verdict | — |
 | `KAMOTSU_EVIDENCE_CACHE`, `KAMOTSU_WITNESS_CACHE_BYTES`, `KAMOTSU_JOBS` | cache locations, store budget, producer parallelism | as above; jobs change scheduling only | — |
-| `ELAN_HOME`, else `HOME/.elan` | Saniwa, whenever the Lean profile runs or a kernel identity is measured | availability only: the installation is authenticated against the pinned distribution digest (`W0011`) and its identity is in the approval digest | — |
+| `ELAN_HOME`, else `HOME/.elan` | Saniwa, whenever the Lean profile runs or a kernel identity is measured | availability only: the installation is authenticated against the pinned distribution digest (`W0011`), its identity is in the approval digest, and a command that passed `--expect-plan` inventories it again after its proof run (§2.2) | — |
 | `SANIWA_PRODUCER_SECONDS`, `SANIWA_TEST_WATCHDOG_MS` | Saniwa's producer watchdog, at every Lean producer step | an inconclusive outcome (`W0012`) instead of evidence in that run; never the verdict of accepted evidence | show it among the settings outside the plan |
-| `MAKOTO_BLST_PREFIX`, else a source-tree `target/host-libs/blst` (development builds), `/opt/homebrew/opt/blst`, `/usr/local` | checked native builds (`build`, `test --native`) of a program that uses the BLS signing host operation | the checked executable and native test results of such programs; in neither digest | bind the header and archive digests into the checked-build native identity, or ship blst with the recipe |
-| `/opt/homebrew/opt/openssl@3` (fixed) | checked native builds of programs using TLS or crypto host operations | as above | as above |
+| `MAKOTO_BLST_PREFIX`, else a source-tree `target/host-libs/blst` (development builds), `/opt/homebrew/opt/blst`, `/usr/local` | the plan and the checked native builds (`build`, `test --native`) of a program whose sources name the BLS signing host operation | where blst is read, and availability. The header and archive contents are in the approval digest of the checked classes and the build links verified copies (§2.2), so other bytes are another digest | — |
+| `/opt/homebrew/opt/openssl@3` (fixed) | the plan and the checked native builds of programs whose sources name a TLS or cryptographic host operation | availability; its header and static archive contents are bound as above | — |
+| SDK headers of the checked host runtime beyond the generated prelude's (`sys/socket.h`, `netdb.h`, …), and the compiler runtime archive the clang driver adds when it links a checked host build | checked native builds of programs that use host operations | the checked executable of such programs. The recipe's SDK identity covers the prelude headers and the `libSystem` stubs only, so these files are in neither digest; the compile is confined to the SDK, the compiler's headers and the staged library copies | build the host runtime under the closed recipe: inventory its headers and check the linker's dependency file |
+| OpenSSL's run-time files: `openssl.cnf` in the directory compiled into the measured archive (`/opt/homebrew/etc/openssl@3` for Homebrew), any provider module that file activates, and the default trust store that `os_tls_verified` verifies against | a checked executable that uses a TLS or cryptographic host operation, when it runs: the program a `build` produces and the harnesses of `test --native` (which run with a cleared environment, so `OPENSSL_CONF` does not reach them) | what those operations do at run time: which providers are active and which certificates are trusted. Never the executable's bytes or a plan digest | initialize OpenSSL without its configuration file in a private library context, and name the trust source explicitly |
 | `PATH` | `git` for `fetch` and `update` | availability only: Kamotsu rehashes every object against its pin; `GIT_*` variables are removed and global and system Git configuration ignored | a fixed or configured Git executable |
 | `TMPDIR` | Saniwa scratch directories for replay and production | availability only | scratch under the package target |
-| process umask | files created without an explicit mode, including published release files and locks | file modes only, never bytes, digests or verdicts | explicit modes when publishing a release |
+| process umask | files created without an explicit mode: locks, plan records, build outputs outside a release generation | their modes only, never bytes, digests or verdicts. A published generation does not follow it: publication sets every directory and executable file to 0755 and every other file to 0644 (§2, layout under `target/`) | — |
 | `CC`, `CFLAGS`, `LDFLAGS`, `CPATH`, `SDKROOT`, `DEVELOPER_DIR`, `MACOSX_DEPLOYMENT_TARGET`, other variables | nothing: native tools run from fixed paths with a cleared environment (`LC_ALL=C`, `SOURCE_DATE_EPOCH=0`, `ZERO_AR_DATE=1`) | nothing | — |
 | `TZ`, `LANG`, `LC_*`, `SOURCE_DATE_EPOCH` | nothing in Kamotsu; Saniwa programs get `LC_ALL=C` and `TZ=UTC` | nothing | — |
 
 The test suite plans one package under two environments that differ in each of these
 inputs (home and cache directories, time zone, locale, junk compiler variables, failing
 tools first on `PATH`, working directory, relative and absolute `--package`, separate
-package directories) and requires equal plan and approval digests. On arm64 macOS with
-Xcode it also releases the package in both, each with its own empty witness store and
-evidence cache, and requires equal verdicts, executable, Ofuda and evidence bytes. Equal
+package directories) and requires equal plan and approval digests. It releases a
+library under umask 022, 077 and 027 and requires the same generation with the same
+mode on every entry. The tests that need the Xcode tools of the recipe are ignored by
+default with that requirement as their reason and fail when they are asked to run on a
+host without the tools (`-- --ignored`; the package-test workflow runs them), so a
+missing tool is never reported as a pass. On arm64 macOS with Xcode they release the
+package in both environments, each with its own empty witness store and
+evidence cache, and require equal verdicts, executable, Ofuda and evidence bytes. Equal
 Ofuda and evidence bytes hold only for empty caches: a shared cache can supply a different
 valid witness, which changes evidence and Ofuda bytes without changing a verdict or the
 executable.

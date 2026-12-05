@@ -21,35 +21,81 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | Package | Implemented surface |
 | --- | --- |
 | [adler2](https://github.com/soramitsu/makoto-adler2) | Whole-slice and incremental Adler-32 with initial or resumed checksum state. |
+| [aead](https://github.com/soramitsu/makoto-aead) | Nonce and tag widths, bounded record sizing and authenticated-encryption buffer operations. |
+| [aes](https://github.com/soramitsu/makoto-aes) | AES-128, AES-192, AES-256, equivalent inverse and IVM round operations. Each backend matched 5,280 RustCrypto block and round outputs. |
+| [argon2](https://github.com/soramitsu/makoto-argon2) | Argon2id v1.3 for SoraNet admission, with tested memory costs through 128 MiB. |
+| [arrayvec](https://github.com/soramitsu/makoto-arrayvec) | Fixed-capacity byte vectors for collecting exact-quorum BLS public keys. Matches 2,002 Rust operations at seven capacities, including overflow, invalid input ranges and preservation of initialized bytes. |
 | [base64](https://github.com/soramitsu/makoto-base64) | Standard padded and URL-safe unpadded Base64, canonical decoding and caller-provided buffers. |
-| [blake2](https://github.com/soramitsu/makoto-blake2) | Unkeyed sequential BLAKE2b with caller-selected digest widths from 1 to 64 bytes and incremental BLAKE2b-256. |
+| [bech32](https://github.com/soramitsu/makoto-bech32) | BIP-173 and BIP-350 checksums for I105 accounts and ZIP32 seed fingerprints. |
+| [blake2](https://github.com/soramitsu/makoto-blake2) | Unkeyed sequential BLAKE2b with caller-selected digest widths from 1 to 64 bytes and incremental BLAKE2b-256. Supports 16-byte personalization for native PLONK descriptors and verifier keys. |
+| [blake3](https://github.com/soramitsu/makoto-blake3) | Streaming unkeyed BLAKE3 digests, key derivation and extended output checked against Rust. |
+| [blst](https://github.com/soramitsu/makoto-blst) | Portable BLS12-381 min-pk verification, including subgroup checks, Iroha signature domains and same-message aggregates and grouped multi-message aggregates. Caches decoded, subgroup-checked G1 points for repeated verification by the same PoP-admitted committee. |
 | [byteorder](https://github.com/soramitsu/makoto-byteorder) | Little- and big-endian signed and unsigned integers, widths one through eight bytes. |
 | [bytes](https://github.com/soramitsu/makoto-bytes) | Bounded read and write cursors, split spans, integer fields and compaction over caller storage. |
+| [chacha20](https://github.com/soramitsu/makoto-chacha20) | RFC 8439 block and stream operations and HChaCha20 subkey derivation. |
+| [chacha20poly1305](https://github.com/soramitsu/makoto-chacha20poly1305) | Authenticated IETF and extended-nonce encryption and decryption. |
 | [crc32fast](https://github.com/soramitsu/makoto-crc32fast) | Portable CRC-32/ISO-HDLC with seed, updates, reset, length tracking and checksum combination. |
+| [ctr](https://github.com/soramitsu/makoto-ctr) | Big-endian 32-bit counter mode for GCM, preserving the fixed nonce prefix through rollover. Matched 195 RustCrypto counter blocks. |
 | [curve25519_dalek](https://github.com/soramitsu/makoto-curve25519-dalek) | Public Edwards25519 arithmetic, prime-order key admission and strict verification equations compared with Rust Dalek. |
 | [ed25519](https://github.com/soramitsu/makoto-ed25519) | Binary signature representation, component conversion and exact-length parsing. |
-| [ed25519_dalek](https://github.com/soramitsu/makoto-ed25519-dalek) | Strict Ed25519 and prime-order verification of public messages compared with Rust Dalek. |
+| [ed25519_dalek](https://github.com/soramitsu/makoto-ed25519-dalek) | RFC 8032 deterministic signing and public key derivation, strict verification and prime-order admission, compared with Rust Dalek. |
+| [getrandom](https://github.com/soramitsu/makoto-getrandom) | OS-generated nonce buffers and integers for signed ledger reads. |
+| [ghash](https://github.com/soramitsu/makoto-ghash) | GHASH field multiplication and separately padded segments for GCM. Both backends matched the NIST vector and 384 RustCrypto results. |
 | [hex](https://github.com/soramitsu/makoto-hex) | Lowercase and uppercase hexadecimal encoding, mixed-case decoding and invalid-digit positions. |
 | [hkdf](https://github.com/soramitsu/makoto-hkdf) | HKDF-SHA-256 extraction and expansion through 8,160 bytes. |
 | [hmac](https://github.com/soramitsu/makoto-hmac) | HMAC-SHA-256 generation and full-tag comparison. |
-| [iroha_core](https://github.com/soramitsu/makoto-iroha-core) | Read Kura publication markers and resident indexes, check journal entries and pinned header ancestry. |
-| [iroha_crypto](https://github.com/soramitsu/makoto-iroha-crypto) | Marked BLAKE2b-256 and incremental V1 typed Merkle roots. |
-| [iroha_data_model](https://github.com/soramitsu/makoto-iroha-data-model) | Check the deployment identity and read creation time, lifetime and nonce. Compare the embedded payload of a signed envelope with a separately framed payload and encode the compact external-entrypoint hash input. Verify single Ed25519 transaction signatures against a pinned deployment. Stream compact signed blocks, check external entrypoint roots and directly hashed bundles, and reconstruct header hashes. |
+| [http](https://github.com/soramitsu/makoto-http) | HTTP status classes, canonical three-digit statuses and bounded header-name and header-value validation. |
+| [httparse](https://github.com/soramitsu/makoto-httparse) | Bounded HTTP/1 response headers, fixed and chunked entity framing, media type offsets and hexadecimal chunk sizes. |
+| [iroha](https://github.com/soramitsu/makoto-iroha) | Native authenticated Torii reads, signed queries for holdings, asset definitions and governance parameters, and signed State row requests. Keeps a stock block WebSocket subscription open across consecutive heights and reconnects at the first missing block. |
+| [iroha_config](https://github.com/soramitsu/makoto-iroha-config) | SoraNet puzzle, ticket, work capacity and revocation configuration. Reads observer identities, trusted source endpoints, genesis pins and negotiated capabilities from the operator configuration. Derives the SORA Nexus deployment policy from the genesis fee policy and supported operator settings, including AXT timing, retention and auditing. |
+| [iroha_config_base](https://github.com/soramitsu/makoto-iroha-config-base) | Inherited configuration files, stable source snapshots, relative paths and stock peer address literals. |
+| [iroha_core](https://github.com/soramitsu/makoto-iroha-core) | Read Kura publication markers and resident indexes, check journal entries and pinned header ancestry. Compute transfer balances and verify account membership, asset precision and holdings against the complete baseline World snapshot. Derive the baseline confidential-handshake policy digest from the compiled release rules. |
+| [iroha_core_zk](https://github.com/soramitsu/makoto-iroha-core-zk) | Depth-16 confidential commitment tree, frontier recovery and path authentication. Verifies the three retained monetary proofs and Kaigi authorization and usage against the compiled registry keys, expected public statement and pinned Vesta setup. Derives the public columns for transfer and unshield. |
+| [iroha_crypto](https://github.com/soramitsu/makoto-iroha-crypto) | Marked BLAKE2b-256 and incremental V1 typed Merkle roots. Iroha-domain BLS proofs of possession. SM4-CCM and SM4-GCM supply the authenticated encryption calls used by the IVM host. Both match RFC 8998. |
+| [iroha_data_model](https://github.com/soramitsu/makoto-iroha-data-model) | Check the deployment identity and read creation time, lifetime and nonce. Compare the embedded payload of a signed envelope with a separately framed payload and encode the compact external-entrypoint hash input. Verify single Ed25519, secp256k1 and SM2 transaction signatures against a pinned deployment. Stream compact signed blocks, check external entrypoint roots and directly hashed bundles, and reconstruct header hashes. Decode authenticated global quantity transfers and recover the World root, ordered input root and transaction outcomes from a certified executed block. Reads transaction creation time from the original signed VerifyProof envelope. Carries the elected committee’s admitted keys from the authenticated boundary into the next epoch. |
+| [iroha_executor_data_model](https://github.com/soramitsu/makoto-iroha-executor-data-model) | Canonical compact permission sets and exact holding or definition-wide Global mint and burn grants. |
+| [iroha_genesis](https://github.com/soramitsu/makoto-iroha-genesis) | Height-one header and sorted BLS validator registrations from a pinned signed genesis. |
 | [iroha_model_base](https://github.com/soramitsu/makoto-iroha-model-base) | Compact ChainId and Ed25519 PeerId encoding and decoding against Rust fixtures. |
-| [iroha_p2p](https://github.com/soramitsu/makoto-iroha-p2p) | Offline receive-credit offer framing and geometry checks. |
+| [iroha_observer_store](https://github.com/soramitsu/makoto-iroha-observer-store) | Locked, filesystem-backed observer history with atomic height publication and exact replay of original frames. |
+| [iroha_p2p](https://github.com/soramitsu/makoto-iroha-p2p) | Build the public observer profile from signed genesis, operator configuration and release policy. Authenticate SoraNet v5 peers over TLS, negotiate bidirectional receive credit, and handle grants and encrypted records. |
 | [iroha_pasta](https://github.com/soramitsu/makoto-iroha-pasta) | Pasta Fp and Fq field arithmetic, Pallas and Vesta group operations, and persistent RP57 Poseidon sponges for the PIPA-R verifier. [Generate the Vesta specialization](generators/iroha_pasta/README.md) |
-| [iroha_primitives](https://github.com/soramitsu/makoto-iroha-primitives) | Bounded ASCII chain label validation compared with Rust. |
-| [iroha_sumeragi](https://github.com/soramitsu/makoto-iroha-sumeragi) | Committee shape, exact quorum, signer bitmaps and certificate structure. |
+| [iroha_plonk](https://github.com/soramitsu/makoto-iroha-plonk) | PIPA-R transcript, direct instance evaluation and terminal IPA opening for Pallas and Vesta. Verifies all five stock native PIPA-R relations at Vesta k=12 and k=13, including constraint evaluation, multiopening and the folded generator. |
+| [iroha_primitives](https://github.com/soramitsu/makoto-iroha-primitives) | Bounded ASCII chain label validation compared with Rust. Compact RS16 stripe geometry, encoding and verified erasure reconstruction, including wide four-data, two-parity stripes. Canonical Iroha quantities and exact scale-aligned addition and subtraction. |
+| [iroha_sccp](https://github.com/soramitsu/makoto-iroha-sccp) | Canonical SCCP light-client profile commitments and ordered genesis selections for Ethereum, BSC and TON. |
+| [iroha_sumeragi](https://github.com/soramitsu/makoto-iroha-sumeragi) | Committee and signer bitmap rules, canonical CommitQC, view-bound PrepareQC and TimeoutCert verification and signed availability manifests and rows. Uses fixed-capacity byte vectors to collect signers for BLS fast and grouped aggregate verification. Binds the reusable committee to its canonical roster and epoch. Checks each certificate’s exact signer set and signature independently. |
+| [iroha_torii_shared](https://github.com/soramitsu/makoto-iroha-torii-shared) | Signed network GET and single-row State POST requests, account headers and the native resource-names World carrier. |
+| [iroha_version](https://github.com/soramitsu/makoto-iroha-version) | First-release version dispatch, bounded encoding and exact Norito unsupported-version diagnostics. |
 | [itoa](https://github.com/soramitsu/makoto-itoa) | Decimal ASCII formatting for signed and unsigned integers through 128 bits. |
+| [ivm](https://github.com/soramitsu/makoto-ivm) | Executes baseline scalar and memory instructions, C10 public scalar packets and selected DefaultHost calls. Loads indexed literals, supports signed Unit-returning Boolean entrypoints and reads the logical time and height supplied by the execution owner. SM4-CCM and SM4-GCM host calls matched 118 original stock images and 12 signed contract cases on both backends. Standalone JALS writes its return link and branches to the signed word displacement. |
+| [ivm_abi](https://github.com/soramitsu/makoto-ivm-abi) | Selected IVM program headers, v1 pointer ABI envelopes and marked digests. Check nested pointer bounds, authenticate the original baseline ABI, gas and host descriptors, and apply the baseline syscall allowlist. |
+| [ivm_artifact_admission](https://github.com/soramitsu/makoto-ivm-artifact-admission) | Profile-selected literal table admission, typed pointer envelopes and literal load descriptors. |
+| [k256](https://github.com/soramitsu/makoto-k256) | SEC1 public keys and low-S secp256k1 ECDSA verification over 32-byte prehashes. |
+| [kaigi_zk](https://github.com/soramitsu/makoto-kaigi-zk) | Encodes and checks the typed Kaigi authorization and usage public statements against the stock Rust circuits. |
 | [keccak](https://github.com/soramitsu/makoto-keccak) | Keccak-f[1600] and Keccak-p[1600] with zero to 24 rounds. |
 | [memchr](https://github.com/soramitsu/makoto-memchr) | Forward and reverse byte searches and linear substring search with caller-provided scratch. |
+| [ml_dsa](https://github.com/soramitsu/makoto-ml-dsa) | FIPS 204 ML-DSA-65 relay signature verification with explicit message and context lengths. |
+| [ml_kem](https://github.com/soramitsu/makoto-ml-kem) | ML-KEM-768 key derivation, encapsulation and decapsulation for the hybrid peer handshake. |
+| [module_lattice](https://github.com/soramitsu/makoto-module-lattice) | Polynomial coefficient encoding at widths 1 through 16 and FIPS 203 decoding in the field of order 3329. |
 | [norito](https://github.com/soramitsu/makoto-norito) | Uncompressed framing, incremental CRC64-XZ, header inspection, typed payload primitives, collection traversal, reusable validated UTF-8 values, schema identity and checksummed text literals. |
+| [num_bigint](https://github.com/soramitsu/makoto-num-bigint) | Compare, add and subtract unsigned magnitudes and multiply or divide by a small integer. Iroha uses these operations for scale-aligned transfer quantities. |
 | [percent_encoding](https://github.com/soramitsu/makoto-percent-encoding) | Custom ASCII escape sets, percent encoding and byte decoding. |
+| [poly1305](https://github.com/soramitsu/makoto-poly1305) | Streaming one-time authentication, including partial final blocks. |
+| [polyval](https://github.com/soramitsu/makoto-polyval) | POLYVAL field hashing and doubling for the GHASH key conversion. Both backends matched the published vectors and RustCrypto. |
 | [sha1](https://github.com/soramitsu/makoto-sha1) | One-shot and incremental SHA-1 for existing protocol fields. |
 | [sha2](https://github.com/soramitsu/makoto-sha2) | SHA-224, SHA-256 and all four SHA-512 family variants, including SHA-384. |
 | [sha3](https://github.com/soramitsu/makoto-sha3) | SHA3-224/256/384/512, Keccak-256 and streaming SHAKE128/256. |
 | [simdutf8](https://github.com/soramitsu/makoto-simdutf8) | UTF-8 validity on a bounded byte span with scalar execution and native backend specialization. |
+| [sm2](https://github.com/soramitsu/makoto-sm2) | Verifies Iroha SM2 public keys, SM3 identity hashes and fixed-width signatures. |
+| [sm3](https://github.com/soramitsu/makoto-sm3) | Incremental SM3 with bounded range updates and non-destructive finalization. |
+| [sm4](https://github.com/soramitsu/makoto-sm4) | SM4 block encryption and decryption for Iroha Crypto. Both backends reproduced the standard vector and 640 RustCrypto block results. |
+| [soranet_pq](https://github.com/soramitsu/makoto-soranet-pq) | SoraNet ML-KEM suite selection and canonical public key, expanded secret key, pair and ciphertext checks. |
+| [subtle](https://github.com/soramitsu/makoto-subtle) | Byte choices, selection and bounded authentication-tag checks used by SoraNet records and IVM authenticated decryption. |
+| [tempfile](https://github.com/soramitsu/makoto-tempfile) | Exclusively creates a named staging file, writes and syncs its initialized bytes, and installs it without replacing a pre-existing destination. Used for durable observer evidence. |
+| [toml](https://github.com/soramitsu/makoto-toml) | Bounded TOML 1.1 configuration reader with typed values, namespace validation and original value spans. |
 | [unicode_ident](https://github.com/soramitsu/makoto-unicode-ident) | Unicode 18 XID_Start and XID_Continue over the full scalar range. |
+| [x25519_dalek](https://github.com/soramitsu/makoto-x25519-dalek) | RFC 7748 public keys, shared secrets and contributory checks used by the SoraNet handshake. |
+| [tungstenite](https://github.com/soramitsu/makoto-tungstenite) | WebSocket client upgrades, masking, fragmented binary messages and control frames for signed Torii block subscriptions. |
+| [zeroize](https://github.com/soramitsu/makoto-zeroize) | Explicit non-elidable wiping of caller-owned secret byte arrays and slices. |
 
 The [Rust comparison for codecs and checksums](conformance/codecs/README.md) exercises real packages through Kamotsu. The [Norito comparison](../examples/norito/README.md) exchanges frames with Iroha's Rust codec. These checks measure functional agreement for the listed surfaces. Release assurance and target-specific performance have their own qualification.
 

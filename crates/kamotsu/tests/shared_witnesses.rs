@@ -18,12 +18,17 @@ fn expect_work(run: &Run, searches: u64, replays: u64, hits: u64) {
     assert_eq!(run.record("release").unwrap()["obligations"], 28);
 }
 
+/// The qualification below builds a binary release. Without the native tools it must be
+/// reported as ignored or as failed, and never as passed.
 #[test]
+fn the_qualification_never_passes_without_the_native_tools() {
+    common::assert_native_qualifications(&["a_second_transfer_checkout_replays_all_28_without_search"]);
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn a_second_transfer_checkout_replays_all_28_without_search() {
-    if let Some(reason) = common::missing_native_tools() {
-        eprintln!("SKIP transfer binary release: {reason}");
-        return;
-    }
+    common::require_native_tools();
     let temp = Dir::new("shared-transfer");
     let cold = temp.path().join("first");
     let warm = temp.path().join("second");

@@ -138,13 +138,13 @@ const INSPECT: &[&str] = &["-imports", "-linked_dylibs", "program"];
 /// C0710 — the locally selected native toolchain or SDK cannot supply the recipe.
 const ENV: &str = "C0710";
 /// C0711 — creating, reading, or publishing a native build file failed.
-const IO: &str = "C0711";
+pub(crate) const IO: &str = "C0711";
 /// C0712 — the compiler or linker failed, or a build input differs from the recipe.
-const BUILD: &str = "C0712";
+pub(crate) const BUILD: &str = "C0712";
 /// C0713 — the linked import inventory is missing, malformed, or outside the runtime set.
 const CLOSURE: &str = "C0713";
 
-fn diagnostic(code: &str, message: &str) -> Diagnostics {
+pub(crate) fn diagnostic(code: &str, message: &str) -> Diagnostics {
     let mut errors = Diagnostics::new();
     errors.error(code, Span::DUMMY, message);
     errors
@@ -834,53 +834,98 @@ fn publish(stage: &Stage, out_dir: &Path, c_source: &str) -> Result<Artifact, Di
 }
 
 
+/// Whether a checked host compile may have read `path`: the staged source, a staged copy
+/// of a measured host library, or a file below one of `roots` (the recipe's SDK and the
+/// compiler's own headers). Below a root only plain components are accepted: a `..`
+/// there names a file outside the root, which a comparison of leading components
+/// alone would still accept.
+fn host_header_allowed(path: &Path, source: &str, roots: &[&Path]) -> bool {
+    let plain = |p: &Path| p.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if path.is_relative() {
+        return plain(path) && (path.starts_with("host-libs") || path == Path::new(source));
+    }
+    roots.iter().any(|root| path.strip_prefix(root).is_ok_and(plain))
+}
+
+/// Decide which paths a checked host compile may have read. Every path is the staged
+/// source, a staged copy of a measured host library, or a header of the recipe's SDK or
+/// compiler. An installed prefix, or any other directory, is refused.
+fn check_host_headers(stage: &Stage, depfile: &str, source: &str, recipe: &Recipe) -> Result<(), Diagnostics> {
+    let bytes = fs::read(stage.0.join(depfile))
+        .map_err(|_| diagnostic(IO, "could not read compiler dependency inventory"))?;
+    let sdk = sdk();
+    let mut saw_source = false;
+    for path in header_paths(&bytes)? {
+        saw_source |= path == Path::new(source);
+        if !host_header_allowed(&path, source, &[&sdk, &recipe.resource]) {
+            return Err(diagnostic(
+                BUILD,
+                &format!(
+                    "the checked host build read {}, which is outside the measured host libraries, the SDK and the compiler",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if !saw_source {
+        return Err(diagnostic(BUILD, "missing checked host source in compiler inventory"));
+    }
+    Ok(())
+}
+
 /// Build only well-formed Core with checked OS calls, through the native host ABI.
-/// This development path uses system services and optional installed providers;
-/// it does not produce a release or a replayable closed-recipe record.
+/// This development path uses system services and the installed libraries measured in
+/// `libraries`; it does not produce a release or a replayable closed-recipe record.
+///
+/// The compiler and the linker are given no installed prefix. The measured headers and
+/// static archives are copied into the private stage, each copy is checked against its
+/// measured digest, and the executable holds the archive code it was linked with.
 pub fn build_checked_host(
     program: &makoto_core::Program,
     cases: &[makoto_core::FnId],
     recipe: &Recipe,
+    libraries: &crate::HostLibraries,
     out_dir: &Path,
 ) -> Result<Artifact, Diagnostics> {
-    use makoto_core::{HostOp, Intrinsic};
-    let tls = program.fns.iter().any(|f| matches!(f.intrinsic,
-        Some(Intrinsic::Host(HostOp::TlsConnect | HostOp::TlsVerified | HostOp::TlsPeerDer))));
-    let bls = program.fns.iter().any(|f| f.intrinsic == Some(Intrinsic::Host(HostOp::BlsSign)));
-    let crypto = program.fns.iter().any(|f| matches!(f.intrinsic,
-        Some(Intrinsic::Host(op)) if op.is_crypto()));
+    let needs = crate::HostNeeds::of_program(program);
     let c = if cases.is_empty() { crate::emit_c(program, crate::Mode::Checked)? }
             else { crate::emit_test_suite(program, cases)? };
     check_translation_unit(&c)?;
     let stage = Stage::new(out_dir)?;
+    let staged = libraries.stage(needs, &stage.0)?;
+    let library = |name: &str| staged.get(name).cloned()
+        .ok_or_else(|| diagnostic(BUILD, "a host library of the checked host build was not staged"));
     let write = |name: &str, data: &str| fs::write(stage.0.join(name), data)
         .map_err(|_| diagnostic(IO, "could not stage checked host sources"));
     write("program.c", &c)?;
     write("host.c", include_str!("host_io.c"))?;
     let mut sources = vec![("program.c", "program.o"), ("host.c", "host.o")];
-    if crypto {
+    if needs.crypto {
         write("host_crypto.c", include_str!("host_crypto.c"))?;
         sources.push(("host_crypto.c", "host_crypto.o"));
     }
-    const SSL_ROOT: &str = "/opt/homebrew/opt/openssl@3";
     for &(source, obj) in &sources {
         let mut cc = command("clang");
         substitute(&mut cc, CC_ARGS, &recipe.resource, &recipe.tools.sdk.version);
-        if source == "host.c" && tls { cc.arg("-DMK_TLS"); }
-        if source != "program.c" && (crypto || tls) {
-            cc.arg("-I").arg(Path::new(SSL_ROOT).join("include"));
+        if source == "host.c" && needs.tls { cc.arg("-DMK_TLS"); }
+        if source != "program.c" && (needs.crypto || needs.tls) {
+            cc.arg("-I").arg(library("openssl")?.join("include"));
         }
-        if source == "host_crypto.c" && bls { cc.arg("-DMK_BLS"); crate::host_crypto_build::configure_cc(&mut cc)?; }
-        cc.args(["-c", source, "-o", obj]);
+        if source == "host_crypto.c" && needs.bls {
+            cc.arg("-DMK_BLS").arg("-I").arg(library("blst")?.join("include"));
+        }
+        let depfile = format!("{obj}.d");
+        cc.args(["-MD", "-MF", &depfile, "-MT", "program.o", "-c", source, "-o", obj]);
         run(&mut cc, &stage.0, BUILD, "could not compile checked native host program")?;
+        check_host_headers(&stage, &depfile, source, recipe)?;
     }
     let mut link = command("clang");
     link.args(["--no-default-config", "-target", "arm64-apple-macos14.0", "-isysroot"])
         .arg(sdk()).args(["-Wl,-dead_strip", "-o", "program"]);
     for &(_, obj) in &sources { link.arg(obj); }
-    if tls { link.arg(Path::new(SSL_ROOT).join("lib/libssl.dylib")); }
-    if crypto || tls { link.arg(Path::new(SSL_ROOT).join("lib/libcrypto.dylib")); }
-    if bls { crate::host_crypto_build::configure_link(&mut link)?; }
+    if needs.tls { link.arg(library("openssl")?.join("lib/libssl.a")); }
+    if needs.crypto || needs.tls { link.arg(library("openssl")?.join("lib/libcrypto.a")); }
+    if needs.bls { link.arg(library("blst")?.join("lib/libblst.a")); }
     run(&mut link, &stage.0, BUILD, "could not link checked native host program")?;
     publish(&stage, out_dir, &c)
 }
@@ -888,6 +933,40 @@ pub fn build_checked_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checked_host_compile_reads_only_the_stage_the_sdk_and_the_compiler() {
+        let sdk = Path::new("/tools/SDKs/MacOSX.sdk");
+        let resource = Path::new("/tools/usr/bin/../lib/clang/17");
+        let allowed = |path: &str| host_header_allowed(Path::new(path), "program.c", &[sdk, resource]);
+        for path in [
+            "program.c",
+            "host-libs/openssl/include/openssl/evp.h",
+            "host-libs/blst/include/blst.h",
+            "/tools/SDKs/MacOSX.sdk/usr/include/sys/socket.h",
+            // The recipe's own spelling of a root may hold `..`; what follows it may not.
+            "/tools/usr/bin/../lib/clang/17/include/stdint.h",
+        ] {
+            assert!(allowed(path), "{path}");
+        }
+        for path in [
+            // An installed prefix, the working directory and other staged files.
+            "/opt/homebrew/opt/openssl@3/include/openssl/evp.h",
+            "/usr/local/include/blst.h",
+            "other.h",
+            "host_io.h",
+            // A path that begins inside a root and leaves it.
+            "/tools/SDKs/MacOSX.sdk/../../../tmp/x.h",
+            "/tools/SDKs/MacOSX.sdk/usr/include/../../../../tmp/x.h",
+            "/tools/usr/bin/../lib/clang/17/../../../../tmp/x.h",
+            "host-libs/../x.h",
+            "host-libs/openssl/../../../x.h",
+            "./program.c",
+            "/tools/SDKs/MacOSX.sdk.other/usr/include/x.h",
+        ] {
+            assert!(!allowed(path), "{path}");
+        }
+    }
 
     #[test]
     fn compiler_inputs_are_closed() {

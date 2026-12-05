@@ -85,6 +85,15 @@ impl Toolchain {
         Ok(tc)
     }
 
+    /// Inventory again the installation this toolchain runs, at the canonical root kept
+    /// when it was located. [`Self::locate`] keeps its first measurement for the process
+    /// and [`Self::kernel_digest`] returns that one. This measurement is never kept: it is
+    /// what the installation holds now, so a caller can tell whether the files a run
+    /// executed are still the ones that were authenticated before it.
+    pub fn remeasure_kernel(&self) -> Result<Digest, Diagnostics> {
+        kernel_inventory(&self.root).map_err(diagnostics)
+    }
+
     pub(crate) fn base_builder_digest(&self) -> Digest {
         self.builder
     }
@@ -239,6 +248,15 @@ fn freeze_program(build: &Path, name: &str) -> Result<(PathBuf, Digest), Diagnos
     Ok((dest, id))
 }
 
+/// The identity of the Lean installation at `root`: every file of its program, header,
+/// library and data directories, by relative path and content.
+fn kernel_inventory(root: &Path) -> Result<Digest, Diagnostic> {
+    let files = inventory(root, &["bin", "include", "lib", "share"])?;
+    let preimage = to_canonical(&json!(files.into_iter().collect::<Vec<_>>()))
+        .map_err(|_| error("W0002", "invalid toolchain inventory"))?;
+    Ok(digest(DigestKind::Tool, preimage.as_bytes()))
+}
+
 fn locate() -> Result<Toolchain, Diagnostic> {
     let elan = std::env::var_os("ELAN_HOME")
         .map(PathBuf::from)
@@ -256,10 +274,7 @@ fn locate() -> Result<Toolchain, Diagnostic> {
         })?;
     // Authenticate executable code and the installed module artifacts (including private
     // parts) before running even --version. Record relative paths, never installation paths.
-    let files = inventory(&root, &["bin", "include", "lib", "share"])?;
-    let preimage = to_canonical(&json!(files.into_iter().collect::<Vec<_>>()))
-        .map_err(|_| error("W0002", "invalid toolchain inventory"))?;
-    let kernel = digest(DigestKind::Tool, preimage.as_bytes());
+    let kernel = kernel_inventory(&root)?;
     if kernel.to_hex() != DISTRIBUTION {
         return Err(error(
             "W0011",

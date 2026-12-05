@@ -131,3 +131,63 @@ fn rebuild_uses_recorded_bytes_and_distinguishes_cache_loss_from_replay() {
         serde_json::json!([])
     );
 }
+
+/// The permission bits of every entry of the generation `target/release` selects.
+fn generation_modes(root: &Path) -> (String, std::collections::BTreeMap<String, u32>) {
+    use std::os::unix::fs::PermissionsExt;
+    let generation = fs::canonicalize(root.join("target/release")).unwrap();
+    let mut modes = std::collections::BTreeMap::new();
+    let mut pending = vec![generation.clone()];
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.is_dir() {
+            pending.extend(fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+        }
+        let relative = path.strip_prefix(&generation).unwrap().to_str().unwrap().to_owned();
+        modes.insert(relative, meta.permissions().mode() & 0o7777);
+    }
+    (generation.file_name().unwrap().to_str().unwrap().to_owned(), modes)
+}
+
+#[test]
+fn a_release_generation_has_the_same_modes_under_every_umask() {
+    let tmp = Dir::new("release-umask");
+    let store = tmp.path().join("cache");
+    let mut published = Vec::new();
+    for umask in ["022", "077", "027"] {
+        let root = tmp.path().join(umask).join("word");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("Kamotsu.toml"), "[package]\nname = \"word\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.1.0\"\nproof_profile = \"makoto-linear/2\"\n[library]\nmodules = [\"word\"]\n").unwrap();
+        fs::write(root.join("src/word.mkt"), "pub fn value() -> u8 { 12 }\n").unwrap();
+        fs::write(root.join("src/word.spec.mkt"), "pub fn value() -> u8 ensures result == 12;\nexample value() == 12;\nexample value() != 11;\n").unwrap();
+        // The shell sets the mask of the process that stages and publishes the release.
+        let run = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("umask {umask} && exec \"$0\" \"$@\""))
+            .arg(env!("CARGO_BIN_EXE_kamotsu"))
+            .args(["--message-format", "json", "--package"])
+            .arg(&root)
+            .args(["build", "--release"])
+            .current_dir(&root)
+            .env("ELAN_HOME", root.join("absent-lean"))
+            .env("KAMOTSU_EVIDENCE_CACHE", &store)
+            .env("KAMOTSU_JOBS", "3")
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "umask {umask}: {}", String::from_utf8_lossy(&run.stdout));
+        // The mask did reach the process: what it writes outside a generation follows it.
+        use std::os::unix::fs::PermissionsExt;
+        let lock = fs::metadata(root.join("Kamotsu.lock")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(lock, 0o666 & !u32::from_str_radix(umask, 8).unwrap(), "umask {umask}");
+        published.push(generation_modes(&root));
+    }
+    let (name, modes) = &published[0];
+    assert!(modes.len() > 3, "{modes:?}");
+    for (path, mode) in modes {
+        let directory = path.is_empty() || path.ends_with(".evidence") || modes.keys().any(|other| other.starts_with(&format!("{path}/")));
+        assert_eq!(*mode, if directory { 0o755 } else { 0o644 }, "{path}");
+    }
+    for (other, found) in &published[1..] {
+        assert_eq!((other, found), (name, modes));
+    }
+}

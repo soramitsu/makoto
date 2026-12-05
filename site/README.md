@@ -12,7 +12,7 @@ document root as it is deployed.
 
 ## Before launch
 
-- The source links and clone command use the public `makoto-0.1-and-websites` branch,
+- The source links and clone command use the public `master` branch,
   which contains the toolchain, examples and specification for these sites.
 - **Fonts** load from Google Fonts (Shippori Mincho B1, IBM Plex Sans, IBM Plex Mono, all
   under the SIL Open Font License). To avoid the third-party request, self-host the
@@ -72,35 +72,32 @@ project. The installer fetches archives from the project's permanent public addr
 contains `kamotsu`, `makotoc`, the Saniwa verifier sources and the license. The Linux
 binaries are statically linked. The macOS archives contain native binaries for each CPU.
 
-Download generation `0.1.0-proof-compiler.2` uses `makoto-linear/2` during ordinary
-compilation. The previous generation can verify version 1 evidence. Package manifests
-continue to specify Makoto `0.1.0`. Keep published generations available under their
-original directory names.
+Download generation `0.1.0-proof-compiler.4` uses `makoto-linear/3` for new projects.
+Kamotsu accepts registry version ranges and can check generated files with
+`kamotsu generate --check`. Package manifests still specify Makoto `0.1.0`.
+Keep each published generation at its original URL so existing releases can use
+their matching compiler.
 
-The source archive contains the 279 recorded compiler inputs, the Rust toolchain identity, the license and
-the packaging script. A clean ARM64 macOS build with Rust 1.94.1 reproduced the
-compiler identity and the source archive byte for byte. The Rust driver embeds a
-build-directory path for optional BLST lookup, so its native binary bytes can
-differ across checkout paths. The Makoto release verifier compares program artifacts byte for byte.
-[Compiler source archive](makoto-lang.org/dist/v0.1.0-proof-compiler.2/makoto-compiler-source.tar.gz)
+Each platform has a source archive under `source/<target>/` in the distribution
+directory. All four contain the same 298 compiler inputs, plus the license and
+packaging script. Each inventory records the Rust 1.94.1 build host. The install
+page links each archive and its SHA-256 checksum.
+[Source downloads](makoto-lang.org/install/index.html#source)
 
-The **Package Makoto toolchain** GitHub Actions workflow builds all four archives with
-Rust 1.94.1 on packaging changes to the compiler branch and on manual dispatch.
-Each job installs its build into a temporary
-home, runs the starter and the stdin cases, exercises source diagnostics with an
-obsolete Lean proof script present, and checks the installed compiler entry points
-against false and missing public contracts. The installed Kamotsu resolves the catalog
-pin for `iroha_pasta` through a local registry index. After removing the index and
-source checkout, the test moves the package and checks both Vesta files with Git
-absent from the search path. Download the four workflow artifacts and
-place the archives and checksums in the new distribution directory. Update the installer and the packaging
-script to select that directory together. Deploy it with the corresponding installer.
+The packaging workflow rebuilt both archives byte for byte from the source
+archive on each platform. It also installed Kamotsu, resolved the catalog range
+for `iroha_pasta`, and checked both generators after relocating the consumer
+project and registry cache for offline use.
+[Packaging run](https://github.com/soramitsu/makoto/actions/runs/47492046648)
 
-On Apple silicon, use Python 3.11 or newer to build and test the macOS archive locally.
+To repeat the Apple silicon build, run these commands from the qualified compiler
+checkout with Python 3.11 or newer. The registry check needs Git and network
+access for the initial fetch.
+[Compiler revision](https://github.com/soramitsu/makoto/tree/61b2e55d59866ccd9332cabebeb625bdacf041c627c22f8175b597a7904d9b68)
 
 ```sh
-rustup target add aarch64-apple-darwin
-python3 scripts/package-toolchain.py aarch64-apple-darwin --include-source --output built
+rustup toolchain install 1.94.1 --profile minimal --target aarch64-apple-darwin
+RUSTUP_TOOLCHAIN=1.94.1 python3 scripts/package-toolchain.py aarch64-apple-darwin --include-source --output built
 python3 site/tests/test_install.py --dist built --check-registry
 ```
 

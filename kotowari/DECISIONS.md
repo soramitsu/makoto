@@ -336,8 +336,8 @@ project owner.
   the record makes the wrong class a mismatch that names the class it belongs to. A
   required identity that cannot be measured leaves the plan incomplete instead of null.
   The native recipe measurement is kept for the process, so the command builds with the
-  identities it approved. The kernel identity is measured again by the proof run itself;
-  a kernel changed between the two is recorded in the Ofuda, not hidden.
+  identities it approved. The kernel measurement is kept for the process too, so the
+  gate and the proof run hold the same value; D-80 adds the check after the run.
 
 - **D-71. Plan records are recomputed, never trusted.** `plan --emit` writes every value
   both digests are computed from. A record supplied with `--plan-file` names changed
@@ -355,9 +355,9 @@ project owner.
   witness store budget come from the environment and are shown by `plan` as settings
   outside the plan. None enters a digest because none can change a verdict; a shared
   witness store can change evidence bytes, and the documentation says so. Inputs that can
-  change native bytes outside the recipe (`MAKOTO_BLST_PREFIX`, the fixed OpenSSL path of
-  checked host builds) are listed as open gaps in ch. 05 §2.3 rather than silently
-  accepted.
+  change native bytes outside the recipe are listed as open gaps in ch. 05 §2.3 rather
+  than silently accepted. `MAKOTO_BLST_PREFIX` and the fixed OpenSSL path of checked host
+  builds were the first two; D-79 binds them.
 
 - **D-74. Check a release generation before reusing it.** The Ofuda digest names a
   generation. On a repeated publication Kamotsu compares the installed tree with
@@ -396,7 +396,75 @@ project owner.
   cause backtracking. Fetch and update report the bypassed versions and reasons.
   Update proposals bind that list and identify downgrades relative to the lock.
 
-- **D-79. Fix the releasable set before the search.** `update` releases exactly the
+- **D-79. A checked build binds its host libraries by content.** The `native` identity
+  of the checked classes (`build`, `test --native`) holds, for OpenSSL and blst, a digest
+  of the headers a build may read and the digest of each static archive it links. The
+  need is read from identifier tokens of the module sources, because approval precedes
+  the front end; it can name a library the program does not link and cannot miss one.
+  The measurement is kept for the process, the build links verified copies in its
+  private stage, and after approval nothing more is measured. A library that cannot be
+  found leaves the plan incomplete. Three alternatives were rejected. Recording the
+  supplying directory in the identity: the same bytes under two prefixes would be two
+  approvals although the build links copies, and the task of an approval is to bind
+  bytes. Keeping the dynamic link: the executable would load whatever file the install
+  name selects at launch, so the measured bytes would not be the bytes that run.
+  Deciding the need from Core: that requires the front end, which a refusal must
+  precede. Plans without these operations keep their digests: the entry is absent when
+  empty. A process that plans several roots gives each the libraries of its own needs
+  alone. Still open: the SDK headers of the host runtime beyond the prelude's, the
+  compiler runtime archive the driver links, and the files OpenSSL reads when the
+  executable runs, namely its configuration file and the default trust store (ch. 05
+  §2.3). Today no command reaches the
+  checked host build of such a program (`U0006` refuses it before any native step), so
+  the binding acts on plans and refusals and the build path is exercised by the
+  back-end component tests.
+
+- **D-80. An approved proof run inventories the kernel again.** The limit was recorded
+  as "the kernel is measured twice", and the proposed fix was to compare the kernel
+  identity the run recorded with the approved one. That comparison cannot fail: Saniwa
+  inventories the installation once per process and accepts only the pinned
+  distribution digest, so both records are one value. Counterexample: a file added
+  under the installation after the gate passes is executed by the run, the Ofuda
+  records the pinned digest, and the comparison passes. Instead a command that passed
+  `--expect-plan` and ran Lean takes a fresh inventory at the canonical directory it
+  executed, after its last use of Lean, and refuses with `K0007` unless that inventory
+  and the run's record both equal the approved kernel. The check precedes the lock, the
+  native build and publication, and a refusal withdraws the receipt of the replay base
+  the run built. A run that fails before its proofs complete writes nothing and takes
+  no second inventory. Running Lean from an immutable snapshot of the installation would also
+  close the remaining window (a change undone before the second inventory) and was
+  rejected for now: it copies 2.5 GB per command where clones are unavailable.
+
+- **D-81. A replacement's path declarations select catalog siblings in a pinned root.**
+  A pinned graph resolves `NAME = { path = "../NAME" }` inside its logical catalog and
+  refuses every other path when it is locked. A replacement's manifest is not in the
+  lock, so the same check now runs on each path declaration reached through one, and a
+  refusal names the manifest, the field and the path as written. Resolving such an edge
+  by name alone, as before, let `foo = { path = "../bar" }` select the pinned `foo`.
+
+- **D-82. A published generation has fixed modes.** Publication sets 0755 on directories
+  and on files with an execute bit and 0644 on every other file, under the writer lock
+  and before the generation is compared or installed. A staged file with a second hard
+  link is refused, since the change would reach the other name. The comparison with an
+  existing generation is unchanged (types, execute and search bits, bytes). Requiring
+  equal permission bits was rejected: a read or write bit says nothing about the bytes,
+  and the rule would refuse generations an earlier Kamotsu published under umask 002.
+  A generation published under a umask that removes a search bit from directories (077,
+  027) does differ under the existing comparison. It is refused with a diagnostic that
+  names the permission difference, the recovery is the usual one, and it is never
+  rewritten.
+
+- **D-83. A test that lacks its tools is ignored or fails; it does not pass.** The
+  qualifications that need the Xcode tools or the pinned Lean are `#[ignore]`d with the
+  requirement as the reason and begin by failing when the tool is absent. A default run
+  reports them as ignored, a named run (`-- --ignored`) on a host without the tool
+  fails, and each test target checks both properties of its own qualifications. The
+  package-test workflow runs the native ones. An opt-in variable that turns a silent
+  skip into a failure was rejected: with the variable unset, an arm64 macOS host
+  without Xcode would still report a pass. The older `require_tools!` skips in other
+  test targets remain and are listed as a follow-up.
+
+- **D-84. Fix the releasable set before the search.** `update` releases exactly the
   named packages, each a pin of the starting lock. Every other reached pin keeps its
   registry, version, origin, commit and tracked-tree digest, and a pin leaves the lock
   only when no selected manifest declares it. Candidate manifests, search order and
@@ -404,7 +472,7 @@ project owner.
   named. A named package that the proposed selection drops is refused, because the
   result would not contain what the operator asked to update.
 
-- **D-80. Report a held package that blocks a target.** When a target's newer release
+- **D-85. Report a held package that blocks a target.** When a target's newer release
   needs a held package to move, the update keeps the held package. Kamotsu takes an
   admissible intermediate release, or refuses when the target could only stay at its
   locked release. The report names the release not taken, the held package and version
@@ -414,7 +482,7 @@ project owner.
   the target. A range in the root manifest is the root's own request. It excludes
   releases but never blocks an update.
 
-- **D-81. Distinguish three reasons for a release not taken.** A newer release is
+- **D-86. Distinguish three reasons for a release not taken.** A newer release is
   excluded by a range, bypassed after authentication under R8, or yanked. A release
   whose branch fails only through R8 rejections, its own or deeper ones, is bypassed,
   because no range, pin or named package admits it. Any range conflict or held
@@ -423,7 +491,7 @@ project owner.
   and digests stay unchanged. Update proposals keep the R8 bypasses in `bypassed` and
   list range exclusions in `excluded`.
 
-- **D-82. Version update proposals as `makoto.source-update.v2`.** The proposal sorts
+- **D-87. Version update proposals as `makoto.source-update.v2`.** The proposal sorts
   the named packages and reports a per-target outcome along with the introduced and
   dropped packages. Kamotsu says that nothing would change only when the proposed lock
   has the same bytes as the starting lock. A new index snapshot with unchanged versions
@@ -431,7 +499,7 @@ project owner.
   longer applies, and `--apply` still recomputes the proposal and compares it with the
   starting lock before it writes.
 
-- **D-83. Name every request in a registry conflict.** When requests for one package
+- **D-88. Name every request in a registry conflict.** When requests for one package
   disagree about the registry, the report lists each request with its declaring
   manifest, registry, range or path, and its route from the root. During resolution
   each request also gives its line and column.
@@ -441,7 +509,7 @@ project owner.
   authenticated candidate bypasses that candidate under R8, and an older candidate
   may be selected.
 
-- **D-84. Observe references where access is decided.** R14 (ch. 05 §3.2) reads
+- **D-89. Observe references where access is decided.** R14 (ch. 05 §3.2) reads
   what the front end resolved, not Core, which has erased aliases and inlined
   constants. `Env::check_access`, through which every item path and `use` passes,
   records each allowed occurrence once by its span and target, including
@@ -451,27 +519,27 @@ project owner.
   digests and Core of every package are unchanged, and nothing the checker decides
   reads it.
 
-- **D-85. Judge each package in its own compilation.** A library is compiled once
+- **D-90. Judge each package in its own compilation.** A library is compiled once
   against its own closure and again inside every consumer. Its references are
   judged only in the first, so an occurrence counts once however many roots link
   it. Ownership comes from `[library] modules` and a binary root's own source
   modules; a library's compiler-supplied entry belongs to the library.
 
-- **D-86. Report one finding per rule, module and target package.** A module that
+- **D-91. Report one finding per rule, module and target package.** A module that
   names one undeclared package twenty times has one problem and one remedy. The
   diagnostic shows the first occurrence by logical path and position, and a note
   gives the number of distinct occurrences. An exposure occurrence is a written
   name in the package and the foreign item it leads to, so two public declarations
   reaching the same item through one private alias count once.
 
-- **D-87. Finish the graph before refusing on R14.** Enforcement records the
+- **D-92. Finish the graph before refusing on R14.** Enforcement records the
   findings of each strict package and continues; the run is refused when the root
   is reached, with every strict package's findings rendered against logical paths
   (`dependencies/<package>/…`). An ordinary failure later in the graph is reported
   with the findings gathered so far. An all-strict enforcement run and a
   measurement of the same graph therefore report the same findings.
 
-- **D-88. Record foreign aliases, and follow them.** An item of another package is
+- **D-93. Record foreign aliases, and follow them.** An item of another package is
   recorded with its owner and not opened. An alias of another package is that
   package's item: a release that redefines it changes P's public surface, so its
   owner must be public. It is also its target, so the traversal follows it,
@@ -480,7 +548,7 @@ project owner.
   functions, never its functions or lemmas, whose declarations are surface only
   when public. A specification function's `requires` belongs to its signature.
 
-- **D-89. Measure as records, then check.** `check --strict-dependencies` reports
+- **D-94. Measure as records, then check.** `check --strict-dependencies` reports
   findings as `undeclared-reference` and `private-exposure` records (lines in human
   output), not as diagnostics, so that they stay separate from ordinary failures. A
   package whose front end fails, or one of whose dependencies could not be checked,
@@ -491,37 +559,37 @@ project owner.
   refuses that graph and must not appear to pass. Stored proof scripts are
   counted, never called clean.
 
-- **D-90. The consuming directory owns the selection.** The root and its
+- **D-95. The consuming directory owns the selection.** The root and its
   path-reachable editable libraries contribute requests to one solve. A nested
   source lock cannot choose a second version for part of the graph.
 
-- **D-91. Seed the solver with editable ownership.** Editable packages already
+- **D-96. Seed the solver with editable ownership.** Editable packages already
   own their names and modules, including local modules of a binary root. A
   declared generator output reserves its module even before the first generation.
   Testing candidates against these facts lets an older admissible release win.
   Only the root's ranges and explicit operator pins bind registry sibling paths
   on a first fetch.
 
-- **D-92. Record source requests as decoded values.** Format 3 records each
+- **D-97. Record source requests as decoded values.** Format 3 records each
   editable name, each registry pin and every outgoing path or registry request.
   Comparing these values on load allows TOML formatting changes and detects a
   change to the reviewed selection. The plan binds the canonical lock digest.
 
-- **D-93. Reserve the consuming root's control paths.** An editable dependency,
+- **D-98. Reserve the consuming root's control paths.** An editable dependency,
   replacement or generator must acquire its inputs outside the root's object
   store and source lock. Other packages can use the same filenames for their
   own files.
 
-- **D-94. Resolve replacement edges in the target's source space.** Editable
+- **D-99. Resolve replacement edges in the target's source space.** Editable
   path targets have captured directories. Pinned path targets have logical
   catalog names. An unreplaced registry target needs a matching locked request.
   These identities let the driver check the replacement without acquisition.
 
-- **D-95. Keep portable verification self-contained.** A bundle or release
+- **D-100. Keep portable verification self-contained.** A bundle or release
   sidecar must describe a fully pinned root. A format 3 lock can name a valid
   directory outside a bundle, so the verifier rejects it before following paths.
 
-- **D-96. The format version is the source mode, held as a value.** The certificate
+- **D-101. The format version is the source mode, held as a value.** The certificate
   model records its mode (an editable tree, a pinned root, or an editable root with
   a registry selection) together with the lock digest that versions 2 and 3 bind,
   and writes the mode as `ofuda`. Only the loaded source lock decides it. Comparison
@@ -530,7 +598,7 @@ project owner.
   be equal; a mode derived from the digest or from the files beside the certificate
   would let one stand for the other.
 
-- **D-97. Check the selection before compiling, in every direction.** `verify`
+- **D-102. Check the selection before compiling, in every direction.** `verify`
   decides from the certificate's version alone where the sources come from, and at
   step 2 refuses a selection the certificate does not bind before the front end
   runs: a version 1 certificate in a directory with any source lock, including one
@@ -541,11 +609,11 @@ project owner.
   the check and the load is still refused at step 4, because the regenerated
   certificate takes its mode and digest from the lock the compiler loaded.
 
-- **D-98. Name the bound lock in every release that has one.** The human output
+- **D-103. Name the bound lock in every release that has one.** The human output
   and the `release` record give the source lock digest for versions 2 and 3. The
   version 1 record omits the field rather than writing `null`, so its bytes do not
   change.
-- **D-99. A declaration forces only the pin it excludes.** A starting pin is
+- **D-104. A declaration forces only the pin it excludes.** A starting pin is
   released without being named when one registry request of an editable package,
   naming the lock's registry, does not admit its held version. Every such request
   is recorded as a cause with the request the lock held for that declarer, or
@@ -554,7 +622,7 @@ project owner.
   let candidate manifests, the search order or `--pin` decide what moves, so such
   a conflict refuses the update and names the pin to add.
 
-- **D-100. Review editable packages by reference.** The starting side reads the
+- **D-105. Review editable packages by reference.** The starting side reads the
   lock and its pinned objects only, because the editable directories it names may
   be gone. Source, policy and capability changes are compared over registry pins.
   Each editable package of the proposed side is listed with its capabilities and
@@ -564,21 +632,21 @@ project owner.
   which would tie the digest to the project's location. A layout edit that moves
   a changed declaration changes the digest.
 
-- **D-101. Applying acquires nothing.** The preview read every object that the
+- **D-106. Applying acquires nothing.** The preview read every object that the
   same inputs need, so `--apply` refuses before acquiring an object the store
   lacks. Rejected: acquiring during the recomputation as a format 2 update does,
   which lets a manifest edited after the preview add objects before the digest
   comparison refuses. A store pruned between preview and apply is refused the
   same way; preview again.
 
-- **D-102. Editable names are not pins.** Naming an editable package, or a pin
+- **D-107. Editable names are not pins.** Naming an editable package, or a pin
   whose name is editable on the proposed side, is refused, and the proposal
   reports the transition. A starting pin whose name became editable is not held.
   Rejected: accepting such a name as a no-op, which hides that nothing can move.
   A manifest whose root name differs from the lock's needs a fresh selection, as
   a change of registry does, because the lock's root is its identity.
 
-- **D-103. An empty selection is still a selection.** Removing the last registry
+- **D-108. An empty selection is still a selection.** Removing the last registry
   request yields a format 3 lock with no pins that keeps the registry name and the
   proposal's index digest. Rejected: refusing it because a path-only root needs no
   lock, which would force a deleted lock and a fresh fetch when a request returns.
