@@ -22,6 +22,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | --- | --- |
 | [adler2](https://github.com/soramitsu/makoto-adler2) | Whole-slice and incremental Adler-32 with initial or resumed checksum state. |
 | [aead](https://github.com/soramitsu/makoto-aead) | Nonce and tag widths, bounded record sizing and authenticated-encryption buffer operations. |
+| [aes](https://github.com/soramitsu/makoto-aes) | AES-128, AES-192, AES-256, equivalent inverse and IVM round operations. Each backend matched 5,280 RustCrypto block and round outputs. |
 | [argon2](https://github.com/soramitsu/makoto-argon2) | Argon2id v1.3 for SoraNet admission, with tested memory costs through 128 MiB. |
 | [arrayvec](https://github.com/soramitsu/makoto-arrayvec) | Fixed-capacity byte vectors for collecting exact-quorum BLS public keys. Matches 2,002 Rust operations at seven capacities, including overflow, invalid input ranges and preservation of initialized bytes. |
 | [base64](https://github.com/soramitsu/makoto-base64) | Standard padded and URL-safe unpadded Base64, canonical decoding and caller-provided buffers. |
@@ -79,6 +80,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 | [num_bigint](https://github.com/soramitsu/makoto-num-bigint) | Compare, add and subtract unsigned magnitudes and multiply or divide by a small integer. Iroha uses these operations for scale-aligned transfer quantities. |
 | [percent_encoding](https://github.com/soramitsu/makoto-percent-encoding) | Custom ASCII escape sets, percent encoding and byte decoding. |
 | [poly1305](https://github.com/soramitsu/makoto-poly1305) | Streaming one-time authentication, including partial final blocks. |
+| [polyval](https://github.com/soramitsu/makoto-polyval) | POLYVAL field hashing and doubling for the GHASH key conversion. Both backends matched the published vectors and RustCrypto. |
 | [sha1](https://github.com/soramitsu/makoto-sha1) | One-shot and incremental SHA-1 for existing protocol fields. |
 | [sha2](https://github.com/soramitsu/makoto-sha2) | SHA-224, SHA-256 and all four SHA-512 family variants, including SHA-384. |
 | [sha3](https://github.com/soramitsu/makoto-sha3) | SHA3-224/256/384/512, Keccak-256 and streaming SHAKE128/256. |
