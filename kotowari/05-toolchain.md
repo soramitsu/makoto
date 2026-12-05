@@ -333,8 +333,10 @@ package directories) and requires equal plan and approval digests. It releases a
 library under umask 022, 077 and 027 and requires the same generation with the same
 mode on every entry. The tests that need the Xcode tools of the recipe are ignored by
 default with that requirement as their reason and fail when they are asked to run on a
-host without the tools (`-- --ignored`; the package-test workflow runs them), so a
-missing tool is never reported as a pass. On arm64 macOS with Xcode they release the
+host without the tools (`-- --ignored`), so a missing tool is never reported as a
+pass. The package-test workflow does not ask for them, because its hosted runner does
+not resolve the recipe; there they are reported as ignored. On a host that resolves
+the recipe (arm64 macOS with Xcode at `/Applications/Xcode.app`) they release the
 package in both environments, each with its own empty witness store and
 evidence cache, and require equal verdicts, executable, Ofuda and evidence bytes. Equal
 Ofuda and evidence bytes hold only for empty caches: a shared cache can supply a different
