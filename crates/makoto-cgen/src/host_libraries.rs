@@ -577,6 +577,11 @@ fn unmeasured() -> Diagnostics {
 impl HostLibrary {
     /// Copy `files` of this library into `stage/host-libs/<name>` and return that
     /// directory relative to `stage`. A file that is not the measured one is refused.
+    ///
+    /// Each copy is a new file. Two measured files whose names differ only in case are
+    /// one name in a stage on a volume that ignores case, where the second copy would
+    /// replace the verified first: that is refused, and nothing in a stage is ever
+    /// written twice.
     fn stage<'a>(&self, files: impl Iterator<Item = (&'a str, &'a Digest)>, stage: &Path) -> Result<PathBuf, Diagnostics> {
         let relative = Path::new("host-libs").join(self.name);
         for (path, expected) in files {
@@ -591,8 +596,14 @@ impl HostLibrary {
             }
             let copy = stage.join(&relative).join(path);
             fs::create_dir_all(copy.parent().expect("a staged file has a directory"))
-                .and_then(|()| fs::write(&copy, bytes))
-                .map_err(|_| diagnostic(IO, "could not stage a host library"))?;
+                .and_then(|()| fs::OpenOptions::new().write(true).create_new(true).open(&copy))
+                .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+                .map_err(|error| match error.kind() {
+                    std::io::ErrorKind::AlreadyExists => {
+                        diagnostic(BUILD, &format!("{path} of the {} library has the name of another staged file in the build stage", self.name))
+                    }
+                    _ => diagnostic(IO, "could not stage a host library"),
+                })?;
         }
         Ok(relative)
     }
@@ -781,6 +792,31 @@ mod tests {
         assert!(header("header").contains("include/openssl/err.h of the openssl library"));
         fs::remove_file(ssl.join("include/openssl/err.h")).unwrap();
         assert!(header("removed").contains("no longer readable"));
+        write(&ssl, "include/openssl/err.h", b"err.h");
+        // A prefix on a volume that distinguishes case can hold `blst.h` and `BLST.h`.
+        // In a stage on a volume that does not, the second copy would replace the
+        // verified first. No staged file is written twice: the build is refused there,
+        // and where the stage distinguishes case too, both files are staged.
+        let folds = prefix.join("include/BLST.h").exists();
+        let mut twice = measured.clone();
+        let blst = twice.libraries.iter_mut().find(|library| library.name == "blst").unwrap();
+        let other = b"#include \"blst_aux.h\"\n/* other */\n";
+        blst.header_files.insert("include/BLST.h".to_owned(), if folds { blst.header_files["include/blst.h"] } else { digest(DigestKind::Tool, other) });
+        if !folds {
+            write(&prefix, "include/BLST.h", other);
+        }
+        let collided = twice.stage_headers(&CRYPTO_BLS, &t.join("collision"));
+        if folds {
+            let collided = message(collided.unwrap_err());
+            assert!(collided.contains("of the blst library has the name of another staged file"), "{collided}");
+        } else {
+            collided.unwrap();
+            assert_eq!(fs::read(t.join("collision/host-libs/blst/include/BLST.h")).unwrap(), other);
+            assert_eq!(fs::read(t.join("collision/host-libs/blst/include/blst.h")).unwrap(), b"#include \"blst_aux.h\"\n");
+        }
+        // Nor is a stage that already holds a copy staged into again.
+        let again = message(measured.stage_archives(BLS, &stage).unwrap_err());
+        assert!(again.contains("has the name of another staged file"), "{again}");
         fs::remove_dir_all(t).unwrap();
     }
 

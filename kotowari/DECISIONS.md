@@ -542,7 +542,10 @@ project owner.
   links: each unit sees its own libraries alone. A library header that includes
   `openssl/BuildConfig.h` where the measured file is `openssl/buildconfig.h` finds it
   in a stage on a volume that ignores case and not on another: the names of the
-  library headers a unit reads are in its list. The lists are hashed per unit and not
+  library headers a unit reads are in its list. For the same reason every staged copy
+  is a new file: a prefix that holds `Config.h` and `config.h` is refused in such a
+  stage, where the second copy would replace the verified first. The lists are hashed
+  per unit and not
   as one union: with a union, an inventory that moved an optional header from the TLS
   unit's list to the plain unit's would have the approved digest, and a TLS unit
   compiled after that header was removed would match its list. The inventory does not
@@ -581,7 +584,10 @@ project owner.
   and the SDK's `libSystem` stub as inputs, and then checks the linker's dependency
   report as a closed build does: every staged input was opened, and every other opened
   file is an input of the recipe with unchanged bytes. The linked dynamic libraries
-  must be `libSystem` alone. `-fatal_warnings` is replaced by an explicit check that
+  must be `libSystem` alone, which the build checks on the linked program before it
+  publishes it. That check is also what refuses a dynamic library stored as
+  `lib/libblst.a`: measurement binds the bytes of that file and not its kind, and a
+  link against it records an install name that is resolved when the program runs. `-fatal_warnings` is replaced by an explicit check that
   admits one report, a staged archive member built for a newer macOS than the
   deployment target, since Homebrew builds its archives for the macOS it runs on.
   `-S` omits the debug map, because a staged archive member built with debug

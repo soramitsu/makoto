@@ -243,7 +243,8 @@ a unit does not depend on what else the root links. The compiler searches its ow
 `include` directory and the SDK's `usr/include`, and reports the SDK's
 `SDKSettings.json` with the headers. Every reported file must lie below the SDK root or
 the compiler's resource directory, and is recorded by its name there and its content
-digest. One name has one content digest in a plan: a header that changes while the
+digest. The name is the reported spelling; a symbolic link is followed, and the bytes
+of its target are what the digest binds. One name has one content digest in a plan: a header that changes while the
 units are inventoried stops the measurement. The report also names the staged library
 headers the unit read, as the including text spells them. Their contents are in
 `host_libraries`; which of them a unit reads is part of this identity, because a stage
@@ -280,7 +281,9 @@ The build uses what the plan measured. Each library file is measured, and each u
 the runtime inventoried, at most once per process.
 The checked host build passes no installed prefix to the compiler or linker: it copies
 the measured headers and archives into its private stage and refuses a copy whose
-digest differs from the measurement. The generated unit is compiled as in a closed
+digest differs from the measurement. Every copy is a new file: two measured files whose
+names differ only in case are one file in a stage on a volume that ignores case, and
+that build is refused rather than left with the second copy in place of the first. The generated unit is compiled as in a closed
 build and may read the recipe's prelude headers only. Each unit of the host runtime is
 compiled as it was inventoried, in a directory of its own with the headers of the
 libraries it includes, and its dependency report must be its inventory: its own source,
@@ -305,7 +308,9 @@ file it opened must be an input of the recipe with unchanged bytes. The linker m
 report one thing: that a member of a staged archive was built for a newer macOS than
 the deployment target, because an installed archive is built for the macOS it was
 installed on. Any other report stops the build, and so does a linked dynamic library
-other than `libSystem`.
+other than `libSystem`. The name `lib/libblst.a` does not make a file a static archive:
+a dynamic library stored under it is measured like any file, and a program linked
+against it is refused here before it is published.
 
 The archives are static, so the executable holds the measured code. When it runs, the
 host runtime initializes OpenSSL without a configuration file before any other OpenSSL
@@ -425,8 +430,10 @@ against its inventory and requires a refusal when the inventory holds other byte
 `sys/socket.h`, does not hold it, or holds a header the compile does not read; it
 requires a refusal of a unit with an `.incbin` directive; it links a program that calls
 `__builtin_available`, whose helper only the compiler runtime archive defines, and
-requires the link to fail; and it links an object with debug information in two stages
-and requires equal bytes. The plan qualification requires two `host_runtime` digests
+requires the link to fail; it links an object with debug information in two stages and
+requires equal bytes; and it requires a refusal of a link against a dynamic library
+stored under an archive's name, and of a stage in which two library files would have
+one name. The plan qualification requires two `host_runtime` digests
 for two blst prefixes whose `blst.h` differ by one included SDK header, and a
 `host_runtime` without libraries for a root that only reads the clock. The host
 component tests run built programs under OpenSSL configuration files that the OpenSSL

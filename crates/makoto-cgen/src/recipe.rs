@@ -1375,6 +1375,13 @@ mod tests {
         other.files.insert(socket.clone(), digest(DigestKind::Tool, b"another socket.h"));
         let changed = refusal(compile(host, &other));
         assert!(changed.starts_with(BUILD) && changed.contains("sys/socket.h") && changed.contains("changed after it was measured"), "{changed}");
+        // The same holds for a header that the recipe measured for the prelude: a unit's
+        // headers are compared with the unit's inventory, and none is accepted by name.
+        let shared = inventory.files.keys().find(|path| recipe.inputs.contains_key(*path) && path.extension().is_some_and(|e| e == "h")).unwrap().clone();
+        let mut stale = inventory.clone();
+        stale.files.insert(shared.clone(), digest(DigestKind::Tool, b"another prelude header"));
+        let changed = refusal(compile(host, &stale));
+        assert!(changed.starts_with(BUILD) && changed.contains(shared.to_str().unwrap()) && changed.contains("changed after it was measured"), "{changed}");
         // The compile reads a header the inventory does not hold.
         let mut without = inventory.clone();
         without.files.remove(&socket);
@@ -1450,6 +1457,29 @@ mod tests {
         let refused = link("int main(void) { if (__builtin_available(macOS 99.0, *)) { return 1; } return 0; }\n").unwrap_err();
         let refused = refusal(Err(refused));
         assert!(refused.starts_with(BUILD) && refused.contains("could not link checked native host program") && refused.contains("___isPlatformVersionAtLeast"), "{refused}");
+    }
+
+    /// A file named `.a` need not be a static archive. A dynamic library under that
+    /// name is measured by content like any other file, and a link against it records
+    /// its install name, so the program would load whatever is at that path when it
+    /// runs. The checked host link inspects what it linked and refuses a program whose
+    /// dynamic libraries are not `libSystem` alone, so no such program is published.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_dynamic_library_named_as_an_archive_is_not_linked_into_a_program() {
+        let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+        let stage = Stage::new(&std::env::temp_dir()).unwrap();
+        compile_program(&stage, "extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n", &recipe).unwrap();
+        let archive = Path::new("host-libs/blst/lib/libblst.a");
+        fs::create_dir_all(stage.0.join(archive).parent().unwrap()).unwrap();
+        fs::write(stage.0.join("next.c"), "int next(int n) { return n + 1; }\n").unwrap();
+        let mut cc = command("clang");
+        cc.args(["--no-default-config", "-target", &format!("arm64-apple-macos{DEPLOYMENT}"), "-isysroot"]).arg(sdk());
+        cc.args(["-dynamiclib", "-install_name", "/nonexistent/libnext.dylib", "next.c", "-o"]).arg(archive);
+        run(&mut cc, &stage.0, BUILD, "could not build a dynamic library").unwrap();
+        assert!(!fs::read(stage.0.join(archive)).unwrap().starts_with(b"!<arch>\n"));
+        let refused = refusal(link_host(&stage, &[], &[archive.to_path_buf()], &recipe));
+        assert!(refused.starts_with(CLOSURE) && refused.contains("links a dynamic library other than libSystem"), "{refused}");
     }
 
     /// The output of a checked host link does not name its stage. An object with debug
