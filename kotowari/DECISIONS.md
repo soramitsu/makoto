@@ -336,8 +336,8 @@ project owner.
   the record makes the wrong class a mismatch that names the class it belongs to. A
   required identity that cannot be measured leaves the plan incomplete instead of null.
   The native recipe measurement is kept for the process, so the command builds with the
-  identities it approved. The kernel identity is measured again by the proof run itself;
-  a kernel changed between the two is recorded in the Ofuda, not hidden.
+  identities it approved. The kernel measurement is kept for the process too, so the
+  gate and the proof run hold the same value; D-80 adds the check after the run.
 
 - **D-71. Plan records are recomputed, never trusted.** `plan --emit` writes every value
   both digests are computed from. A record supplied with `--plan-file` names changed
@@ -355,9 +355,9 @@ project owner.
   witness store budget come from the environment and are shown by `plan` as settings
   outside the plan. None enters a digest because none can change a verdict; a shared
   witness store can change evidence bytes, and the documentation says so. Inputs that can
-  change native bytes outside the recipe (`MAKOTO_BLST_PREFIX`, the fixed OpenSSL path of
-  checked host builds) are listed as open gaps in ch. 05 §2.3 rather than silently
-  accepted.
+  change native bytes outside the recipe are listed as open gaps in ch. 05 §2.3 rather
+  than silently accepted. `MAKOTO_BLST_PREFIX` and the fixed OpenSSL path of checked host
+  builds were the first two; D-79 binds them.
 
 - **D-74. Check a release generation before reusing it.** The Ofuda digest names a
   generation. On a repeated publication Kamotsu compares the installed tree with
@@ -395,6 +395,74 @@ project owner.
   toolchain, a binary in a library position, or a module ownership conflict can
   cause backtracking. Fetch and update report the bypassed versions and reasons.
   Update proposals bind that list and identify downgrades relative to the lock.
+
+- **D-79. A checked build binds its host libraries by content.** The `native` identity
+  of the checked classes (`build`, `test --native`) holds, for OpenSSL and blst, a digest
+  of the headers a build may read and the digest of each static archive it links. The
+  need is read from identifier tokens of the module sources, because approval precedes
+  the front end; it can name a library the program does not link and cannot miss one.
+  The measurement is kept for the process, the build links verified copies in its
+  private stage, and after approval nothing more is measured. A library that cannot be
+  found leaves the plan incomplete. Three alternatives were rejected. Recording the
+  supplying directory in the identity: the same bytes under two prefixes would be two
+  approvals although the build links copies, and the task of an approval is to bind
+  bytes. Keeping the dynamic link: the executable would load whatever file the install
+  name selects at launch, so the measured bytes would not be the bytes that run.
+  Deciding the need from Core: that requires the front end, which a refusal must
+  precede. Plans without these operations keep their digests: the entry is absent when
+  empty. A process that plans several roots gives each the libraries of its own needs
+  alone. Still open: the SDK headers of the host runtime beyond the prelude's, the
+  compiler runtime archive the driver links, and the files OpenSSL reads when the
+  executable runs, namely its configuration file and the default trust store (ch. 05
+  §2.3). Today no command reaches the
+  checked host build of such a program (`U0006` refuses it before any native step), so
+  the binding acts on plans and refusals and the build path is exercised by the
+  back-end component tests.
+
+- **D-80. An approved proof run inventories the kernel again.** The limit was recorded
+  as "the kernel is measured twice", and the proposed fix was to compare the kernel
+  identity the run recorded with the approved one. That comparison cannot fail: Saniwa
+  inventories the installation once per process and accepts only the pinned
+  distribution digest, so both records are one value. Counterexample: a file added
+  under the installation after the gate passes is executed by the run, the Ofuda
+  records the pinned digest, and the comparison passes. Instead a command that passed
+  `--expect-plan` and ran Lean takes a fresh inventory at the canonical directory it
+  executed, after its last use of Lean, and refuses with `K0007` unless that inventory
+  and the run's record both equal the approved kernel. The check precedes the lock, the
+  native build and publication, and a refusal withdraws the receipt of the replay base
+  the run built. A run that fails before its proofs complete writes nothing and takes
+  no second inventory. Running Lean from an immutable snapshot of the installation would also
+  close the remaining window (a change undone before the second inventory) and was
+  rejected for now: it copies 2.5 GB per command where clones are unavailable.
+
+- **D-81. A replacement's path declarations select catalog siblings in a pinned root.**
+  A pinned graph resolves `NAME = { path = "../NAME" }` inside its logical catalog and
+  refuses every other path when it is locked. A replacement's manifest is not in the
+  lock, so the same check now runs on each path declaration reached through one, and a
+  refusal names the manifest, the field and the path as written. Resolving such an edge
+  by name alone, as before, let `foo = { path = "../bar" }` select the pinned `foo`.
+
+- **D-82. A published generation has fixed modes.** Publication sets 0755 on directories
+  and on files with an execute bit and 0644 on every other file, under the writer lock
+  and before the generation is compared or installed. A staged file with a second hard
+  link is refused, since the change would reach the other name. The comparison with an
+  existing generation is unchanged (types, execute and search bits, bytes). Requiring
+  equal permission bits was rejected: a read or write bit says nothing about the bytes,
+  and the rule would refuse generations an earlier Kamotsu published under umask 002.
+  A generation published under a umask that removes a search bit from directories (077,
+  027) does differ under the existing comparison. It is refused with a diagnostic that
+  names the permission difference, the recovery is the usual one, and it is never
+  rewritten.
+
+- **D-83. A test that lacks its tools is ignored or fails; it does not pass.** The
+  qualifications that need the Xcode tools or the pinned Lean are `#[ignore]`d with the
+  requirement as the reason and begin by failing when the tool is absent. A default run
+  reports them as ignored, a named run (`-- --ignored`) on a host without the tool
+  fails, and each test target checks both properties of its own qualifications. The
+  package-test workflow runs the native ones. An opt-in variable that turns a silent
+  skip into a failure was rejected: with the variable unset, an arm64 macOS host
+  without Xcode would still report a pass. The older `require_tools!` skips in other
+  test targets remain and are listed as a follow-up.
 
 ## Open questions for the project owner
 

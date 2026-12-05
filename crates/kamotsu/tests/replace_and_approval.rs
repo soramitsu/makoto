@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{kamotsu, kamotsu_without_lean, missing_native_tools, Dir, Run};
+use common::{kamotsu, kamotsu_without_lean, require_native_tools, Dir, Run};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
@@ -444,6 +444,33 @@ fn pinned_root_replacements_use_only_locked_pins() {
     refused(&run, "K0006");
     mentions(&run, "K0006", &["dependencies.leaf.version", "\"^2\"", "leaf 1.2.0, the version Kamotsu.sources.lock selects"]);
 
+    // A path declared by a replacement must select the catalog directory of the package
+    // it names, as every pinned package's path does. The lock pins `leaf`, so resolving
+    // these declarations by name alone would accept each of them.
+    let path_only = |dir: &str, path: &str| {
+        let root = local(tmp.path(), dir, "right", "1.0.0", &[]);
+        let manifest = format!("{}leaf = {{ path = \"{path}\" }}\n", registry_manifest("right", "1.0.0", &[]));
+        fs::write(root.join("Kamotsu.toml"), manifest).unwrap();
+        root
+    };
+    for (dir, path, reason) in [
+        ("local/right-bar", "../bar", "path selects `bar`, expected sibling `leaf`"),
+        ("local/right-nested", "../vendor/leaf", "path selects `vendor/leaf`, expected sibling `leaf`"),
+        ("local/right-above", "../../leaf", "path leaves the source catalog"),
+    ] {
+        let stray = path_only(dir, path);
+        for command in ["plan", "check"] {
+            let run = kamotsu_without_lean(&control, &[command, "--replace", &format!("right={}", stray.display())]);
+            refused(&run, "K0006");
+            let declared = format!("{}:", stray.canonicalize().unwrap().join("Kamotsu.toml").display());
+            mentions(&run, "K0006", &["pinned root `root`", &declared, &format!("dependencies.leaf.path = \"{path}\""), reason]);
+        }
+    }
+    let sibling = path_only("local/right-sibling", "../leaf");
+    let replaced = plan(&control, &["--replace", &format!("right={}", sibling.display())]);
+    assert_eq!(replaced["replacements"][0]["package"], "right");
+    assert_eq!(source_of(&replaced, "leaf"), source_of(&base, "leaf"));
+
     // A replaced check or build writes neither lock, and the next ordinary build still
     // compares with the last ordinary success.
     let proved = kamotsu_without_lean(&control, &["prove", "--native-proofs"]);
@@ -671,12 +698,21 @@ fn library_class_digests_do_not_approve_other_commands() {
     assert!(!app.join("target/release").exists());
 }
 
+/// The tests that need the native tools must be reported as ignored or as failed on a
+/// host without them, and never as passed.
 #[test]
+fn native_qualifications_never_pass_without_the_native_tools() {
+    common::assert_native_qualifications(&[
+        "binary_classes_and_the_approved_release_on_arm64",
+        "checked_build_approvals_bind_the_host_libraries",
+        "host_environment_does_not_change_releases",
+    ]);
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn binary_classes_and_the_approved_release_on_arm64() {
-    if let Some(reason) = missing_native_tools() {
-        eprintln!("skipping: {reason}");
-        return;
-    }
+    require_native_tools();
     let tmp = Dir::new("approval-release");
     let app = diamond(tmp.path(), true);
     let ordinary = plan(&app, &["--resolve-tools"]);
@@ -710,6 +746,126 @@ fn binary_classes_and_the_approved_release_on_arm64() {
 }
 
 // ---- nothing ambient -------------------------------------------------------------------
+
+/// A binary that signs with BLS: its checked build links the installed OpenSSL and blst.
+const SIGNER: &str = "fn main() -> u8 uses io {
+    let scalar = [1u8; 32];
+    let dst = [100u8];
+    let aug = [97u8];
+    let message = [98u8, 99u8];
+    let mut signature = [0u8; 96];
+    let signed = os_bls_sign(&scalar, &message, 2, &dst, &aug, &mut signature);
+    0
+}
+";
+
+/// R3: the installed libraries a checked build links are in its approval digest, by
+/// content. `MAKOTO_BLST_PREFIX` chooses where blst is read and cannot choose its bytes.
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn checked_build_approvals_bind_the_host_libraries() {
+    require_native_tools();
+    let openssl = Path::new("/opt/homebrew/opt/openssl@3");
+    assert!(
+        openssl.join("lib/libcrypto.a").is_file() && openssl.join("include/openssl/evp.h").is_file(),
+        "this native qualification was asked to run, but OpenSSL 3 with its static archives is not installed in {}",
+        openssl.display()
+    );
+    let tmp = Dir::new("approval-host-libraries");
+    let app = package(tmp.path(), "app", "app", None, &[]);
+    fs::write(app.join("src/main.mkt"), SIGNER).unwrap();
+    let blst = |dir: &str, archive: &[u8]| {
+        let prefix = tmp.path().join(dir);
+        fs::create_dir_all(prefix.join("include")).unwrap();
+        fs::create_dir_all(prefix.join("lib")).unwrap();
+        fs::write(prefix.join("include/blst.h"), "#include \"blst_aux.h\"\n").unwrap();
+        fs::write(prefix.join("include/blst_aux.h"), "/* aux */\n").unwrap();
+        fs::write(prefix.join("lib/libblst.a"), archive).unwrap();
+        prefix
+    };
+    let absent = app.join("absent-elan");
+    let run = |prefix: &Path, args: &[&str]| {
+        common::kamotsu_env(
+            &app,
+            args,
+            &[
+                ("ELAN_HOME", absent.to_str().unwrap()),
+                ("KAMOTSU_EVIDENCE_CACHE", "off"),
+                ("MAKOTO_BLST_PREFIX", prefix.to_str().unwrap()),
+            ],
+        )
+    };
+    let planned = |prefix: &Path, args: &[&str]| {
+        let mut all = vec!["plan", "--resolve-tools"];
+        all.extend_from_slice(args);
+        ok(run(prefix, &all), "plan")
+    };
+    let location = |plan: &Value| {
+        let libraries = plan["host_libraries"]["libraries"].as_array().unwrap();
+        assert_eq!(libraries.iter().map(|l| l["name"].as_str().unwrap()).collect::<Vec<_>>(), ["blst", "openssl"], "{plan}");
+        assert_eq!(libraries[1]["libraries"].as_object().unwrap().keys().collect::<Vec<_>>(), ["lib/libcrypto.a"]);
+        libraries[0]["location"].as_str().unwrap().to_owned()
+    };
+
+    // The same bytes under two prefixes: every approval digest is the same.
+    let first = blst("first", b"archive one");
+    let second = blst("elsewhere/second", b"archive one");
+    let (a, b) = (planned(&first, &[]), planned(&second, &[]));
+    assert_eq!(a["host_libraries"]["status"], "resolved", "{a}");
+    assert_ne!(location(&a), location(&b));
+    assert_eq!(a["approvals"], b["approvals"]);
+    let (check, build) = (approval(&a, "check"), approval(&a, "build"));
+    assert_eq!(build, approval(&a, "test --native"));
+    let release = planned(&first, &["--release"]);
+    assert_eq!(release["host_libraries"]["status"], "not-applicable", "{release}");
+    let file = tmp.path().join("build.plan.json");
+    ok(run(&first, &["plan", "--emit", file.to_str().unwrap(), "--for", "build"]), "plan");
+
+    // Another archive under the second prefix: the checked classes change, and the
+    // classes that link no installed library do not.
+    fs::write(second.join("lib/libblst.a"), b"archive two").unwrap();
+    let c = planned(&second, &[]);
+    assert_eq!(approval(&c, "check"), check);
+    assert_ne!(approval(&c, "build"), build);
+    assert_eq!(approval(&c, "build"), approval(&c, "test --native"));
+    assert_eq!(planned(&second, &["--release"])["approvals"], release["approvals"]);
+
+    // The approved digest is refused under the changed archive before anything is
+    // compiled, and the approved record names the changed library file.
+    for command in [&["build"][..], &["test", "--native"]] {
+        let mut args = command.to_vec();
+        args.extend_from_slice(&["--expect-plan", &build, "--plan-file", file.to_str().unwrap()]);
+        let run = run(&second, &args);
+        refused(&run, "K0007");
+        mentions(&run, "K0007", &["refused before building", "host library blst lib/libblst.a", "first affects native"]);
+        let record = run.record("plan-approval").unwrap();
+        assert_eq!(record["matched"], false, "{record}");
+        assert_eq!(record["changes"].as_array().unwrap().len(), 1, "{record}");
+    }
+    assert!(!app.join("target/debug").exists());
+
+    // A prefix that does not hold the library leaves the checked classes incomplete.
+    let empty = tmp.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let run_empty = run(&empty, &["build", "--expect-plan", &build]);
+    refused(&run_empty, "K0007");
+    mentions(&run_empty, "K0007", &["is incomplete", "host libraries of the checked native build", "never replaced by null"]);
+    let incomplete = planned(&empty, &[]);
+    assert_eq!(approval(&incomplete, "check"), check);
+    let class = incomplete["approvals"].as_array().unwrap().iter().find(|c| c["commands"].as_array().unwrap().contains(&Value::from("build"))).unwrap();
+    assert_eq!(class["status"], "unavailable", "{class}");
+    assert!(class["approval_digest"].is_null(), "{class}");
+    assert_eq!(incomplete["host_libraries"]["status"], "unresolved", "{incomplete}");
+
+    // The approved bytes pass the gate under either prefix that holds them.
+    fs::write(second.join("lib/libblst.a"), b"archive one").unwrap();
+    for prefix in [&first, &second] {
+        let run = run(prefix, &["build", "--expect-plan", &build]);
+        assert_eq!(run.record("plan-approval").unwrap()["matched"], true, "{}", run.summary());
+    }
+    let run = run(&first, &["check", "--expect-plan", &check]);
+    assert_eq!(run.record("plan-approval").unwrap()["matched"], true, "{}", run.summary());
+}
 
 struct Host<'a> {
     cwd: &'a Path,
@@ -750,9 +906,21 @@ fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
+/// Plans need no native tool, so every host compares them.
 #[test]
-fn host_environment_changes_neither_plans_nor_releases() {
-    let tmp = Dir::new("approval-hostile");
+fn host_environment_does_not_change_plans() {
+    hostile_environment("approval-hostile", false);
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn host_environment_does_not_change_releases() {
+    require_native_tools();
+    hostile_environment("approval-hostile-release", true);
+}
+
+fn hostile_environment(name: &str, release: bool) {
+    let tmp = Dir::new(name);
     let base = tmp.path();
     let first = base.join("first");
     let second = base.join("elsewhere/second");
@@ -829,8 +997,7 @@ fn host_environment_changes_neither_plans_nor_releases() {
         assert_eq!(digests(&b, args), expected, "{args:?}");
         assert_eq!(digests(&c, args), expected, "{args:?}");
     }
-    if let Some(reason) = missing_native_tools() {
-        eprintln!("skipping the release comparison: {reason}");
+    if !release {
         return;
     }
     // The measured tool identities are the same under both environments.

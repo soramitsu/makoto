@@ -139,6 +139,24 @@ impl Base {
         .map_err(diagnostics)
     }
 
+    /// Withdraw the local verifier receipt of this base. Without it no later run opens
+    /// the cached copy of its compiled modules; the base is elaborated again. For a
+    /// caller that learns the kernel installation changed while this base was in use.
+    pub fn revoke(&self) -> Result<(), Diagnostics> {
+        (|| {
+            let bytes = canonical(json!(self.record))?;
+            let seal = self
+                .tc
+                .receipt_directory(bytes.len() as u64)
+                .join(digest(DigestKind::Tool, bytes.as_bytes()).to_hex());
+            match fs::remove_file(seal) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error(e)),
+                _ => Ok(()),
+            }
+        })()
+        .map_err(diagnostics)
+    }
+
     pub fn directory(&self) -> &Path {
         &self.dir
     }
