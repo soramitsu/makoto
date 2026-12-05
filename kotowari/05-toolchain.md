@@ -688,6 +688,10 @@ and `r` public, although it never writes `r`. The diagnostic for `r` at `Packet`
 route `p::Packet → q::Wire → r::Token`, and each diagnostic gives the remedy: declare the
 owner with `visibility = "public"`, or take the item out of the public declaration.
 
+Both diagnostics name the manifest that should change. When the package was read from a
+pinned object, the consumer cannot edit that manifest, so the diagnostic names a release of
+the package as the place for the change.
+
 Ownership comes from the selected manifests: a library's `[library] modules`, and a binary
 root's own source modules. Each package is judged in its own compilation against its own
 closure, so a library that every consumer compiles again is judged once. The rules apply

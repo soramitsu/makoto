@@ -97,6 +97,9 @@ pub(crate) struct Rules {
     root_modules: BTreeSet<String>,
     edges: BTreeMap<String, Vec<String>>,
     manifests: BTreeMap<String, PathBuf>,
+    /// Packages read from pinned objects. Their manifests cannot be edited in place, so the
+    /// remedy for a finding is a release of the package.
+    pinned: BTreeSet<String>,
 }
 
 impl Rules {
@@ -113,7 +116,8 @@ impl Rules {
         }
         let root = &graph.nodes[&graph.root];
         let root_modules = if root.manifest.library.is_none() { snapshot_modules(&root.snapshot) } else { BTreeSet::new() };
-        Rules { root: graph.root.clone(), owners, root_modules, edges, manifests }
+        let pinned = graph.source_lock.as_ref().map(|lock| lock.packages.keys().cloned().collect()).unwrap_or_default();
+        Rules { root: graph.root.clone(), owners, root_modules, edges, manifests, pinned }
     }
 
     /// The package that owns `module` in the compilation of `package`. `main` is the binary
@@ -256,17 +260,21 @@ impl Rules {
                 Rule::Undeclared => self.route(package, &target),
                 Rule::Exposure => first.route.clone(),
             };
-            let manifest_text = manifest.display();
+            let place = if self.pinned.contains(package) {
+                format!("a release of `{package}` (its pinned manifest {} cannot be edited in place)", manifest.display())
+            } else {
+                manifest.display().to_string()
+            };
             let message = match rule {
                 Rule::Undeclared => format!(
-                    "`{}` is owned by package `{target}`, which `{package}` does not declare: add `{target}` to [dependencies] in {manifest_text} (today it is linked only through {})",
+                    "`{}` is owned by package `{target}`, which `{package}` does not declare: add `{target}` to [dependencies] in {place} (today it is linked only through {})",
                     first.item,
                     route.join(" → ")
                 ),
                 Rule::Exposure => {
                     let through = if route.len() > 2 { format!(" through {}", route.join(" → ")) } else { String::new() };
                     format!(
-                        "`{}`, in the public surface of `{package}`, exposes `{}`{through}, owned by package `{target}`: declare `{target}` with `visibility = \"public\"` in [dependencies] of {manifest_text}, or take `{}` out of the public declaration",
+                        "`{}`, in the public surface of `{package}`, exposes `{}`{through}, owned by package `{target}`: declare `{target}` with `visibility = \"public\"` in [dependencies] of {place}, or take `{}` out of the public declaration",
                         first.declaration.as_deref().unwrap_or(""),
                         first.item,
                         first.item

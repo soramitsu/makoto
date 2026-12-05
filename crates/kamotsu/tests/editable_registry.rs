@@ -90,10 +90,21 @@ fn publish(repos: &Path, name: &str, version: &str, module: &str, deps: &str) ->
     fs::write(dir.join("Kamotsu.toml"), manifest(name, version, module, deps)).unwrap();
     fs::write(dir.join(format!("src/{module}.mkt")), "").unwrap();
     fs::write(dir.join("README"), "tracked documentation\n").unwrap();
-    git(&dir, &["add", "--all"]);
-    git(&dir, &["commit", "--quiet", "-m", version]);
+    commit(&dir, name, version)
+}
+
+/// Change the files of a published package and record the new commit under the same version.
+fn amend(repos: &Path, name: &str, version: &str, edit: impl FnOnce(&Path)) -> Record {
+    let dir = repos.join(name);
+    edit(&dir);
+    commit(&dir, name, version)
+}
+
+fn commit(dir: &Path, name: &str, version: &str) -> Record {
+    git(dir, &["add", "--all"]);
+    git(dir, &["commit", "--quiet", "-m", version]);
     let mut hash = Sha256::new();
-    for line in git(&dir, &["ls-files", "--stage"]).lines() {
+    for line in git(dir, &["ls-files", "--stage"]).lines() {
         let (metadata, path) = line.split_once('\t').unwrap();
         hash.update(metadata.split_once(' ').unwrap().0);
         hash.update(b" ");
@@ -105,7 +116,7 @@ fn publish(repos: &Path, name: &str, version: &str, module: &str, deps: &str) ->
         name: name.into(),
         version: version.into(),
         sha256: format!("{:x}", hash.finalize()),
-        revision: git(&dir, &["rev-parse", "HEAD"]),
+        revision: git(dir, &["rev-parse", "HEAD"]),
     }
 }
 
@@ -632,6 +643,42 @@ fn fixed_module_ownership_bypasses_only_an_authenticated_newest_candidate() {
         assert_eq!(bypass["version"], "1.1.0");
         assert!(bypass["reason"].as_str().unwrap().contains("local"), "{bypass}");
     }
+}
+
+/// R14 applies to a strict package wherever it is compiled. A consumer cannot edit the
+/// manifest of a pinned object, so the remedy it is given is a release of that package.
+#[test]
+fn a_finding_in_a_pinned_package_names_a_release_as_the_remedy() {
+    let f = Fixture::new("pinned-strict");
+    publish(&f.repos, "base", "1.0.0", "base", "");
+    let base = amend(&f.repos, "base", "1.0.0", |dir| {
+        fs::write(dir.join("src/base.mkt"), "pub struct S { pub v: u8 }\n").unwrap();
+    });
+    publish(&f.repos, "leaf", "1.0.0", "leaf", "base = {registry = 'example', version = '^1'}\n");
+    let leaf = amend(&f.repos, "leaf", "1.0.0", |dir| {
+        let manifest = fs::read_to_string(dir.join("Kamotsu.toml")).unwrap();
+        let strict = manifest.replace("edition = '2027'\n", "edition = '2027'\nstrict_dependencies = true\n");
+        assert_ne!(strict, manifest);
+        fs::write(dir.join("Kamotsu.toml"), strict).unwrap();
+        fs::write(dir.join("src/leaf.mkt"), "pub struct T { pub s: base::S }\n").unwrap();
+    });
+    let digest = f.index(&[base, leaf.clone()]);
+    ok(f.fetch(&digest, &[]), "fetch");
+
+    let result = run(&f.root, &["check"]);
+    assert_eq!(result.code, 1, "{}", result.summary());
+    assert_eq!(result.errors(), ["K0009"], "{}", result.summary());
+    let finding = result.messages.iter().find(|m| m["code"] == "K0009").unwrap();
+    assert_eq!(finding["location"]["file"], "dependencies/leaf/src/leaf.mkt");
+    let message = finding["message"].as_str().unwrap();
+    let pinned = format!("objects/{}/Kamotsu.toml", leaf.sha256);
+    assert!(
+        message.contains("declare `base` with `visibility = \"public\"` in [dependencies] of a release of `leaf`")
+            && message.contains(&pinned)
+            && message.contains("cannot be edited in place"),
+        "{message}"
+    );
+    assert!(result.record("witness-cache").is_none(), "{}", result.summary());
 }
 
 #[test]
