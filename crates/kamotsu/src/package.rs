@@ -5,6 +5,7 @@
 //! The front end never reads the file system: it is given the bytes [`ofuda::scan`] read, so
 //! what is checked is exactly what is hashed into `sources`.
 
+pub(crate) mod frozen;
 pub(crate) mod graph;
 mod local;
 pub(crate) mod plan;

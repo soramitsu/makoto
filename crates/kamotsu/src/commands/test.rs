@@ -1,27 +1,63 @@
 //! `kamotsu test [--native]`: establish the compiler's proofs, then run every `#[test]`
 //! function and spec `example` with dynamic contract checks. With `--native`, compare with
-//! a checked build of the generated test harnesses.
+//! a checked build of the generated test harnesses. `kamotsu test --bounds` runs the same
+//! loaded-package portion on each floor assignment ([`crate::bounds`]).
 
 use super::{exit_for, Ctx, FAILURE, SUCCESS};
 use crate::codes;
 use crate::native::harness;
+use crate::package::Package;
 use makoto_base::{Diagnostic, Span};
 use makoto_interp::{Interpreter, Outcome, Verdict};
 use serde_json::json;
 
 pub fn run(ctx: &Ctx, native: bool) -> i32 {
-    let r = ctx.reporter;
     let Some(pkg) = ctx.load_for(crate::approval::Operation::test(native)) else { return FAILURE };
-    let verified = match crate::compiler::check(ctx, &pkg) {
+    match loaded(ctx, &pkg, native) {
+        Ok(()) => SUCCESS,
+        Err(stop) => stop.status,
+    }
+}
+
+/// `kamotsu test --bounds`.
+pub fn bounds(ctx: &Ctx, options: &crate::bounds::Options) -> i32 {
+    crate::bounds::run(ctx, options)
+}
+
+/// The step of the loaded-package portion of `test` that stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Ordinary linked `compiler::check`: goals, ledger, proofs, policy.
+    Check,
+    /// The interpreted tests and examples (and the native comparison).
+    Test,
+}
+
+/// Why the loaded-package portion of `test` stopped: its diagnostics are reported already.
+#[derive(Debug)]
+pub(crate) struct Stop {
+    pub stage: Stage,
+    pub status: i32,
+    pub reason: String,
+}
+
+/// Admit `pkg` with ordinary `compiler::check`, then run its tests and examples in the
+/// interpreter (and natively with `native`). Nothing is written to either lock.
+pub(crate) fn loaded(ctx: &Ctx, pkg: &Package, native: bool) -> Result<(), Stop> {
+    let r = ctx.reporter;
+    let stop = |stage, status, reason: String| Stop { stage, status, reason };
+    let verified = match crate::compiler::check(ctx, pkg) {
         Ok(verified) => verified,
-        Err(status) => return status,
+        Err(status) => {
+            return Err(stop(Stage::Check, status, "the compiler did not admit the package".into()))
+        }
     };
     let p = verified.program();
     let interp = match Interpreter::new(p) {
         Ok(i) => i,
         Err(e) => {
             r.diagnostic(&Diagnostic::error(codes::INTERPRETER, Span::DUMMY, e.to_string()), &pkg.map);
-            return FAILURE;
+            return Err(stop(Stage::Test, FAILURE, e.to_string()));
         }
     };
     let mut failed = 0;
@@ -29,7 +65,7 @@ pub fn run(ctx: &Ctx, native: bool) -> i32 {
         Ok(t) => t,
         Err(e) => {
             r.diagnostic(&Diagnostic::error(codes::INTERPRETER, Span::DUMMY, e.to_string()), &pkg.map);
-            return FAILURE;
+            return Err(stop(Stage::Test, FAILURE, e.to_string()));
         }
     };
     for c in &tests.constants.inconsistencies {
@@ -51,7 +87,7 @@ pub fn run(ctx: &Ctx, native: bool) -> i32 {
         Ok(e) => e,
         Err(e) => {
             r.diagnostic(&Diagnostic::error(codes::INTERPRETER, Span::DUMMY, e.to_string()), &pkg.map);
-            return FAILURE;
+            return Err(stop(Stage::Test, FAILURE, e.to_string()));
         }
     };
     for e in &examples.examples {
@@ -79,14 +115,15 @@ pub fn run(ctx: &Ctx, native: bool) -> i32 {
             Ok(disagreements) => failed += disagreements,
             Err(d) => {
                 ctx.diags(&d, &pkg.map);
-                return exit_for(&d);
+                let reason = d.iter().next().map_or_else(String::new, |d| d.message.clone());
+                return Err(stop(Stage::Test, exit_for(&d), reason));
             }
         }
     }
     if failed == 0 {
-        SUCCESS
+        Ok(())
     } else {
-        FAILURE
+        Err(stop(Stage::Test, FAILURE, format!("{failed} of {total} tests and examples failed")))
     }
 }
 

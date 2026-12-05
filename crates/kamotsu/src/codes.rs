@@ -126,6 +126,16 @@ pub const NATIVE_SKIPPED: &str = "K0506";
 /// The interpreter hit a deterministic resource limit or could not run the program.
 pub const INTERPRETER: &str = "K0507";
 
+// -- `test --bounds` (milestone 8, package B) --
+/// `test --bounds`: a direct registry range of the root has no usable declared inclusive
+/// floor, or its floor is not a non-yanked release of the index.
+pub const BOUNDS_FLOOR: &str = "K0508";
+/// `test --bounds`: a case has no selection, or its lock cannot be recorded.
+pub const BOUNDS_RESOLVE: &str = "K0509";
+/// `test --bounds`: a resolved case failed during check or test.
+pub const BOUNDS_CASE: &str = "K0510";
+// -- end `test --bounds` --
+
 // ---- K06xx: fmt, explain, new ----------------------------------------------------------
 
 /// `fmt --check`: a source file is not in canonical format.

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub(crate) struct Graph {
     pub root: String,
     pub nodes: BTreeMap<String, Node>,
@@ -26,6 +27,14 @@ impl Graph {
         &self.order
     }
 
+    /// Keep only the named packages, in the same dependency order. `test --bounds` uses
+    /// this to recover the editable closure from the captured mixed graph, so the editable
+    /// buffers are read exactly once.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.nodes.retain(|name, _| keep(name));
+        self.order.retain(|name| keep(name));
+    }
+
     pub(super) fn into_dependency_order(self) -> impl Iterator<Item = Node> {
         let mut nodes = self.nodes;
         self.order
@@ -34,6 +43,7 @@ impl Graph {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Node {
     pub directory: PathBuf,
     pub snapshot: Snapshot,
@@ -47,6 +57,7 @@ pub(crate) struct Node {
 
 /// A generator receives exactly these captured bytes, regardless of whether its
 /// package came from an editable checkout or a rehashed Git object in a bundle.
+#[derive(Clone)]
 pub(crate) struct GeneratorFiles {
     pub tool: Vec<u8>,
     pub inputs: BTreeMap<String, Vec<u8>>,

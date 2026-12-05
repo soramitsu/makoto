@@ -390,3 +390,80 @@ None that blocks `examples/transfer`. Observations recorded for the owners:
 - (makoto-cgen, not a defect) For `transfer`, the checked and the release executables are
   byte-identical: every runtime check of the checked build is provably dead and clang
   removes it. Expected; worth knowing before reading anything into equal digests.
+
+<!-- milestone 8, package B: frozen closures and `test --bounds` -->
+## Frozen closures and `test --bounds` (milestone 8, package B)
+
+Reference: `kotowari/05-toolchain.md` §2.4. Decisions D-120 to D-128.
+
+Crate-internal API for packages C (`compat`) and D (preview labels):
+
+```rust
+// crate::package::frozen
+pub(crate) type CapturedGraph = graph::Graph;
+pub(crate) struct Frozen { pub closure: ClosureRecord, pub id: Digest, pub graph: CapturedGraph }
+pub(crate) fn freeze(dir: &Path, subject: Option<&str>) -> Result<Frozen, Diagnostics>;
+pub(crate) fn project(lock: &SourceLock, objects: &Path, subject: &str) -> Result<Frozen, Diagnostics>;
+impl Frozen {
+    pub(crate) fn new(graph: Graph) -> Frozen;                                // record and identify
+    pub(crate) fn compile(&self, control: &Path) -> Result<Package, LoadError>; // ordinary linked compilation
+    pub(crate) fn owners(&self) -> BTreeMap<String, Owner>;                  // per-owner manifest facts
+}
+pub(crate) fn compile(control: &Path, graph: Graph) -> Result<Package, LoadError>;
+pub(crate) struct ClosureRecord { pub root, pub kind: Kind, pub version, pub nodes: Vec<ClosureNode> }
+impl ClosureRecord { fn of(&Graph) -> Self; fn canonical(&self) -> String; fn id(&self) -> Digest }
+pub(crate) struct Owner { version, kind, granted, policy, strict_dependencies, public_edges, modules }
+// ofuda
+impl VersionRange { pub fn floor(&self) -> Option<String> }
+// crate::bounds (public)
+pub struct Options { pub index: Option<PathBuf>, pub expect_index: Option<Digest>, pub pins: BTreeMap<String, String> }
+pub fn run(ctx: &Ctx, options: &Options) -> i32;
+// crate::commands::test
+pub fn bounds(ctx: &Ctx, options: &crate::bounds::Options) -> i32;
+pub(crate) fn loaded(ctx: &Ctx, pkg: &Package, native: bool) -> Result<(), Stop>; // the loaded-package portion of `test`
+```
+
+`freeze` returns each refusal as one `K0003` diagnostic whose message is the reason, and
+keeps the code of a front-end or manifest diagnostic, with its location moved into a note
+(`at path:line:col`). A caller that needs `K0010` wraps it with the side and the path.
+`compile` clones nothing from disk: it compiles the captured buffers. `control` becomes the
+package root when the closure came with a source lock; a projection has none.
+
+The bounds solve is the ordinary resolver with `registry::Release::Bounds`
+(`sources/registry.rs`); `Index::solve` takes the release rule and `Index::resolve`, the
+update form, remains for the unit tests. `sources/bounds.rs` opens the index for the active
+lock and runs `resolve_editable` (format 3) or `resolve_registry` (format 2) offline.
+`Graph` derives `Clone` and gains `retain`, so a case clones the frozen editable buffers
+instead of reading them again.
+
+| kind | fields |
+| --- | --- |
+| `bounds_case` | `case` (`one`/`joint`), `package` (null for `joint`), `floors` (forced package → floor or null), `lock` (digest of the written file or null), `lock_path` (null when unsolved), `stage` (`floor`/`resolve`/`check`/`test`/`done`), `passed`, `reason` |
+| `bounds` | `root`, `run` (hex), `index` (digest or null), `cases` (count), `passed`, `closure` (frozen closure identity) |
+
+Codes: `K0508` (no usable floor; a note gives a yanked or absent release and the case),
+`K0509` (no selection, or the case lock cannot be recorded), `K0510` (failure at `check` or
+`test`). `kamotsu explain K0508` … `K0510` describe them.
+
+Tests:
+
+- `src/package/frozen.rs`: one identity for projections from format 2, format 3 and another
+  index with mirrored pins; equal source digests and identity for an editable directory and a
+  format 1 pinned object with equal compiler-read files (and through `freeze` of the control
+  directory and of a subject); relocation; a changed transitive source, version, policy,
+  owned module or edge, and every record field, each move the identity; strict decoding;
+  refusals (URL, bare coordinates, file, object-store entry, manifest beside a pinned lock,
+  registry edge without a selection, unsupported edition, subject without a lock, editable
+  or absent subject, a changed object byte).
+- `src/sources/registry/tests.rs`: the bounds holding rule, yanked releases skipped, an
+  unreached pin ignored (and still refused by an update), a path-only package without a
+  starting binding, a held root, and a path edge found after a fresh choice.
+- `ofuda` `names::tests::range_floors_are_inclusive_declared_endpoints`: every row of the
+  floor table, conjunctions that do and do not match, values beyond `u32`, parse errors.
+- `tests/bounds.rs`: `norito_sha2_floor_matrix::{editable_root, pinned_root}` (the matrix
+  of §11.6 in both modes, lock files parsed, both active locks byte-identical, relocation
+  keeps the closure, the run and every case lock); `floor_forms_and_conflicts::{range_rows,
+  absent_and_yanked_floors, conflicting_diamond_and_joint_only_conflict,
+  failed_proof_after_resolution_with_a_fixed_pinned_root,
+  empty_range_set_replays_the_active_selection, path_only_bindings_and_case_files}`.
+<!-- end milestone 8, package B -->
