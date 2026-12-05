@@ -12,7 +12,7 @@ document root as it is deployed.
 
 ## Before launch
 
-- The source links and clone command use the public `makoto-0.1-and-websites` branch,
+- The source links and clone command use the public `master` branch,
   which contains the toolchain, examples and specification for these sites.
 - **Fonts** load from Google Fonts (Shippori Mincho B1, IBM Plex Sans, IBM Plex Mono, all
   under the SIL Open Font License). To avoid the third-party request, self-host the
