@@ -319,12 +319,14 @@ fn attempt(
     let identity = profile.identity().map_err(CompileFailure::Base)?;
     pkg.check_compiler_profile(identity.kernel.build)
         .map_err(CompileFailure::Base)?;
+    // A command whose gate approved a Lean kernel elaborates afresh and keeps no copy.
+    // Every other command reuses and keeps the audited elaboration across proof edits.
     let base = profile
         .prepare(
             &ctx.target().join("kamotsu/base"),
             g,
             &identity.kernel.build,
-            true,
+            !crate::approval::approves_lean_kernel(),
             pkg.program(),
         )
         .map_err(CompileFailure::Base)?;

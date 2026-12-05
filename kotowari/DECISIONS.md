@@ -430,10 +430,37 @@ project owner.
   executed, after its last use of Lean, and refuses with `K0007` unless that inventory
   and the run's record both equal the approved kernel. The check precedes the lock, the
   native build and publication, and a refusal withdraws the receipt of the replay base
-  the run built. A run that fails before its proofs complete writes nothing and takes
-  no second inventory. Running Lean from an immutable snapshot of the installation would also
-  close the remaining window (a change undone before the second inventory) and was
-  rejected for now: it copies 2.5 GB per command where clones are unavailable.
+  the run built. Such a command elaborates its replay base afresh and keeps no copy of
+  it, as a release does. A copy cached by an earlier run was compiled under that run's
+  one inventory, and a copy published before the second inventory would be trusted by a
+  later run if this one were killed before it could refuse. Publishing the copy only
+  after the second inventory was rejected: it leaves the first of those two open. The
+  cost is one elaboration per approved command. Saniwa issues the receipt when
+  elaboration ends, whether or not a copy is kept. The run does not need it: its proof
+  processes get their imports from the base it holds, and the receipt authorizes only
+  opening a base from disk. Withholding it from a command that keeps no copy would end
+  the receipts listed below as left open; that changes Saniwa and is a follow-up. The
+  receipt is named by the base's manifest, which lists the digests of the compiled
+  modules: a withdrawal also covers a copy with the same manifest that a command without
+  approval cached, and a later run that elaborates the same base issues the receipt
+  again. A run whose replay base cannot be prepared takes no second inventory and writes
+  no lock and no generation. Only `build` and `build --release` record build history,
+  and they record a refused run too. Running Lean from an immutable snapshot of the
+  installation would also close the remaining window (a change undone before the second
+  inventory) and was rejected for now: it copies 2.5 GB per command where clones are
+  unavailable. Left open: a command without approval, other than a release, keeps and
+  reuses its base under one inventory; a receipt outlives a process killed before its
+  second inventory, a withdrawal that fails and a preparation that fails after
+  elaboration ended, and under it a command without approval reuses a cached copy with
+  the same manifest, while no Kamotsu command opens the working directory a killed
+  process leaves and `saniwa check` opens it only when it is supplied; the evidence
+  cache may keep proof bytes a refused run produced, and every use replays them. The
+  approved kernel is held in a process-wide slot. That is sound while a process runs one
+  gated command, which the command line guarantees (`--expect-plan` is refused with
+  `--workspace`); command-owned state is a follow-up. The qualification changes the
+  installation when the gate reports approval. It shows that such a change is refused
+  before the lock is written and before a generation is published, and it does not show
+  that the inventory follows the last replay, which the call sites fix.
 
 - **D-81. A replacement's path declarations select catalog siblings in a pinned root.**
   A pinned graph resolves `NAME = { path = "../NAME" }` inside its logical catalog and
@@ -452,7 +479,27 @@ project owner.
   A generation published under a umask that removes a search bit from directories (077,
   027) does differ under the existing comparison. It is refused with a diagnostic that
   names the permission difference, the recovery is the usual one, and it is never
-  rewritten.
+  rewritten. The modes are set through descriptors: each entry is opened below its
+  parent directory without following a link, and its type, link count and mode are read
+  and changed on that descriptor. A change by path would follow a link that took an
+  entry's place after the inspection and would reach a file outside the stage. A release
+  creates its stage root itself with mode 0700 and holds a descriptor of it from then
+  on; the walk starts there, and both inventories must be of that directory, so a stage
+  path that leads elsewhere when publication starts is refused before a mode changes. A
+  directory gets its mode after its entries: the mode bits keep other users out of the
+  root until the entries below it have modes that only their owner can change. One
+  descriptor is open per level of the tree. The inventory read after the change must
+  pass the rules of the first and show the published mode on every entry. An entry that
+  cannot be read, staged or existing, is reported as that error with its path, not as a
+  generation that holds other bytes. Limits: a staged entry that its owner cannot open
+  for reading is refused, where a change by path would have repaired it. An
+  access-control list inherited from the scratch directory can admit another user to a
+  root with mode 0700. The descriptors guard the mode change and nothing else: staging
+  writes, both inventories and the installation name the stage by path, so a user who
+  can write the release's scratch directory under `target/kamotsu` can still change what
+  is staged, inventoried or installed, as before this decision. `publish` without a held
+  descriptor, which no command calls, opens the root at its path and relies on the
+  caller's control of the stage.
 
 - **D-83. A test that lacks its tools is ignored or fails; it does not pass.** The
   qualifications that need the Xcode tools or the pinned Lean are `#[ignore]`d with the
