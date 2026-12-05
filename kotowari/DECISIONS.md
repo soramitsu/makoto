@@ -672,14 +672,29 @@ project owner.
   ensures-equivalence comparison reports narrowing independently of the
   implications required for compatibility.
 
-- **D-113. Preserve assignments to inferred result types.** Given a private
-  refinement `R` and a public `get() -> R`, a client can write
-  `let mut v = get(); v = 4;`. The reassignment checks membership in `R` even
-  though the client never names it. An output implication alone can accept
-  a tighter `R` that rejects this client. When a private refined result lacks
-  an independent invariant comparison, green requires an auxiliary proof that
-  OLD members remain assignable in NEW. An open auxiliary goal yields unknown.
-  The public outcome implication keeps its original direction.
+- **D-113. An executable function's result type is invariant.** A client can
+  bind `let mut v = get();` and assign `v = 3;` in a loop. At the loop cut,
+  the inferred type of `v` still gives `v < 5` in OLD. Widening the private
+  refinement to `v < 10` loses that proof. The one-way assignment rule accepts
+  this widening because every OLD member remains assignable in NEW. We require
+  equivalent membership in both directions, including the hidden fields of a
+  returned struct. Specification functions produce immutable ghost bindings.
+
+- **D-114. A difference confined to refinement declarations is unknown.**
+  For a parameter, result, public field, alias target or refinement base, strip
+  refinements recursively and retain struct and enum identities. If the source
+  types differ but those bases agree, a client may still type-check by proving
+  a coercion. The difference alone establishes no break.
+
+- **D-115. Compare a constant's type as clients receive it.** A constant use
+  erases a refinement to its base and applies the same erasure to elements of
+  arrays and options. A private refinement reached only through an erased leaf
+  needs no membership comparison. Struct and enum types retain their identity
+  and remain invariant.
+
+A sealed example must state a well-formed outcome for either polarity. If NEW
+narrows its result type so that an OLD negative example's outcome falls outside
+it, the comparison reports that example as invalidated.
 
 <!-- END milestone 8 A -->
 

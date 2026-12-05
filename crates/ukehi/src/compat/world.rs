@@ -3,7 +3,7 @@
 
 use makoto_base::Span;
 use makoto_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct World<'a> {
     pub source: &'a Program,
@@ -15,18 +15,25 @@ pub(super) struct World<'a> {
 impl<'a> World<'a> {
     pub fn new(source: &'a Program, owners: &BTreeMap<String, String>, side: &str,
                type_offset: u32, spec_offset: u32) -> Result<Self, String> {
-        let modules: BTreeMap<_, _> = owners.keys().enumerate()
-            .map(|(k, name)| (name.clone(), format!("compat_{side}_{k}"))).collect();
-        let names = source.types.iter().map(TypeDef::name)
+        let declarations = source.types.iter().map(TypeDef::name)
             .chain(source.consts.iter().map(|c| &c.name))
             .chain(source.spec_fns.iter().map(|f| &f.name))
             .chain(source.fns.iter().filter(|f| f.intrinsic.is_none()).map(|f| &f.name))
             .chain(source.lemmas.iter().map(|l| &l.name))
             .chain(source.examples.iter().map(|e| &e.name));
-        for q in names {
-            if !modules.contains_key(&q.module) {
-                return Err(format!("missing {side} owner for module {}", q.module));
+        // An empty module or one containing only transparent aliases has no Core item.
+        // Its implementation file still places it in the program's module order.
+        let source_modules = source.files.iter().filter_map(|path| {
+            let name = path.strip_prefix("src/")?.strip_suffix(".mkt")?;
+            (!name.is_empty() && !name.contains(['/', '.'])).then_some(name)
+        });
+        let names: BTreeSet<_> = declarations.map(|q| q.module.as_str()).chain(source_modules).collect();
+        let mut modules = BTreeMap::new();
+        for (k, name) in names.into_iter().enumerate() {
+            if !owners.contains_key(name) {
+                return Err(format!("missing {side} owner for module {name}"));
             }
+            modules.insert(name.to_owned(), format!("compat_{side}_{k}"));
         }
         Ok(Self { source, modules, type_offset, spec_offset })
     }

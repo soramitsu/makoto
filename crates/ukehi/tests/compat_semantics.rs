@@ -94,6 +94,24 @@ fn closed_old_examples_use_old_arguments_ghosts_final_values_and_results() {
 }
 
 #[test]
+fn negative_sealed_example_requires_its_outcome_to_fit_the_new_result_type() {
+    let package = |spec: &str| check(&[("src/main.mkt", "mod m; fn main() {}"),
+        ("src/m.spec.mkt", spec), ("src/m.mkt", "pub fn get() -> R { 1 }")]);
+    let spec = "type R = u8 where self < 10; pub fn get() -> R ensures result == 1;";
+    let old = package(&format!("{spec} example get() != 7;"));
+    for (bound, invalidated) in [(5, true), (8, false)] {
+        let new = package(&spec.replace("< 10", &format!("< {bound}")));
+        let (_, ctx) = comparison(&old, &new);
+        let row = ctx.entries.iter().find(|e| e.key.2 == "@example1" && e.rule == Rule::SealedExample
+            && ctx.obligations.get(&e.id).unwrap().1.description == "NEW result is well-formed").unwrap();
+        let closed = refutation(&ctx, &row.id, &[]).unwrap();
+        let mut goal = closed.obligations.list[0].goal.clone();
+        DefinitionBodies::from_program(&closed.program).unwrap().compute(&mut goal);
+        assert_eq!(goal.claim, if invalidated { Term::True } else { Term::False });
+    }
+}
+
+#[test]
 fn changed_refinement_behind_the_same_name_compares_membership_both_ways() {
     let src = "const END: u8 = 7;
         pub type Digit = u8 where self < END;
@@ -150,11 +168,13 @@ fn lemma_has_one_unit_outcome_and_no_mutable_referents() {
 #[test]
 fn private_refinements_on_value_inputs_and_results_use_the_correct_domain() {
     let src = "type Small = u8 where self < 4;
-        pub fn pass(x: Small) -> Small { x } fn main() {}";
+        type Input = u8 where self < 4;
+        pub fn pass(x: Input) -> Small { x } fn main() {}";
     let old = main_file(src);
     let wide = main_file(&src.replace("< 4", "< 5"));
     let (facts, ctx) = comparison(&old, &wide);
-    assert!(facts.entries.iter().all(|e| e.key.2 != "Small"));
+    assert!(facts.entries.iter().all(|e| e.key.2 != "Input"));
+    assert!(refutes(&ctx, "Small", Rule::TypeCorrespondence, json!(["4"])));
     assert!(refutes(&ctx, "pass", Rule::Outcome, json!(["1","4"])));
     assert!(!refutes(&ctx, "pass", Rule::Outcome, json!(["1","3"])));
     let outcome = ctx.entries.iter().find(|e| e.key.2 == "pass" && e.rule == Rule::Outcome).unwrap();
@@ -163,8 +183,37 @@ fn private_refinements_on_value_inputs_and_results_use_the_correct_domain() {
         assert!(refutation(&ctx, &outcome.id, invalid.as_array().unwrap()).is_err());
     }
     let (_, ctx) = comparison(&wide, &old);
+    assert!(refutes(&ctx, "Small", Rule::TypeCorrespondence, json!(["4"])));
     assert!(refutes(&ctx, "pass", Rule::Precondition, json!(["4"])));
     assert!(!refutes(&ctx, "pass", Rule::Precondition, json!(["3"])));
+}
+
+#[test]
+fn private_struct_result_correspondence_includes_hidden_fields() {
+    let client = "mod m;
+        fn main() {
+            let mut s = m::get();
+            let mut i: u8 = 0;
+            while i < 2 invariant i <= 2 decreases 2 - i { s = m::get(); i = i + 1; }
+            assert m::peek(s) < 5 by unfold(m::peek);
+        }";
+    let spec = "type R = u8 where self < 5;
+        #[derive(Copy)] struct S { secret: R }
+        pub spec fn peek(s: S) -> u8 { s.secret }
+        pub fn get() -> S ensures peek(result) == 1;
+        example get() == S { secret: 1 };
+        example get() != S { secret: 2 };";
+    let package = |spec: &str| check(&[("src/main.mkt", client), ("src/m.spec.mkt", spec),
+        ("src/m.mkt", "pub fn get() -> S { S { secret: 1 } }")]);
+    let a = package(spec);
+    let b = package(&spec.replace("< 5", "< 10"));
+    let tag = format!("{}/m::S", a.program.package);
+    for (old, new) in [(&a, &b), (&b, &a)] {
+        let (facts, ctx) = comparison(old, new);
+        assert!(facts.breaks.is_empty() && facts.unknown.is_empty() && ctx.unknown.is_empty());
+        assert!(refutes(&ctx, "S", Rule::TypeCorrespondence, json!([[tag, {"secret":"5"}]])));
+        assert!(!refutes(&ctx, "S", Rule::TypeCorrespondence, json!([[tag, {"secret":"3"}]])));
+    }
 }
 
 #[test]
