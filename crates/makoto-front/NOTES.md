@@ -19,9 +19,18 @@ pub struct FrontOutput {
     pub public_without_contract: Vec<QName>,
     pub effects: EffectFacts,                   // { per_fn: Vec<FnEffects{func, name, declared, charged}>, used, reachable }
     pub examples: Vec<ExampleFact>,             // { example, callee, callee_name, positive }
+    pub references: refs::References,           // { items, references, declarations }; observation only
 }
 pub mod codes;
+pub mod refs;
 ```
+
+`refs::References` lists every item, every source-written reference that resolution allowed
+(the occurrence's module, file role, span, enclosing top-level item and site: `use`, example,
+declaration or body of an item), and the `mod` items of the root file. `Env::check_access`
+records each allowed occurrence once, keyed by its span and target, whether or not the
+resolution ran quietly, and nothing the checker decides reads the record. Kamotsu's R14
+(`kotowari/05-toolchain.md` §3.2) is its only consumer.
 
 Pipeline (`src/lib.rs`): `load` → `env` (collection, namespaces, imports) → definitions
 (`types`, refinement predicates, `consts`, signatures; lazily, with cycle detection) →
@@ -158,3 +167,51 @@ Where a rule seemed to leave a choice, the stricter reading (reject) was taken.
 None: nothing in `makoto-base`, `makoto-core`, `makoto-validate` or the spec needs to change for
 this crate. (The validator, the interpreter and `build::visit_spec` / `build::intrinsic_func`
 are used as they are.)
+
+<!-- BEGIN milestone 8 A -->
+## Typed compatibility surface
+
+`FrontOutput::surface` records the resolved declarations in the linked module namespace.
+The extractor runs after Core validation while file roles, field access, transparent alias
+targets and declaration references are still available. The two owner maps passed to
+`surface::compare` qualify nominal identities and exports. Each must cover the entry module
+and every linked module. The result preserves the OLD and NEW Core table indices separately.
+
+`Comparison::breaks` contains the definite structural losses, `unknown` includes a reason
+for each unestablished correspondence, and the two addition lists identify new exports
+and modules. Callers use OLD test classification for policy coverage and apply the package
+policy, example-count and exposure-route checks in the driver.
+
+Each semantic entry carries a closure digest for OLD and, when available, one for NEW.
+An aggregate exposed at a particular position has a `slot` within its public key, for
+example `parameter/0` or `field/items`. Its digest follows the type at that position.
+The normalized declarations use positional locals and logical binders, named fields and
+variants, and typed constant trees. Edges follow the specification definitions, type
+definitions, aliases and constants needed by the entry, including private and foreign
+declarations. A deleted OLD sealed observation can still supply a request for its NEW target.
+The technical contract and its declarations survive an edit confined to a source comment.
+
+An executable function's result type is invariant (D-113). For example, a client
+can assign to `let mut v = get();` in a loop and use the inferred refinement to prove
+`v < 5` after the loop cut. Checking only that OLD members remain assignable accepts
+a widening to `v < 10` and loses the client's proof. A changed result type closure
+therefore requires two-way membership, including hidden fields of a returned struct.
+Ghost bindings of specification results are immutable.
+
+When a parameter, result, public field, alias target or refinement base changes source
+type, compare the types again with refinements recursively replaced by their bases.
+Structs and enums keep their nominal identities. A difference confined to refinements
+of one base is `unknown` because the language can insert a coercion with a proof
+obligation (D-114). A shared fixed-array reference becoming a slice reference also
+stays open.
+
+Compare a constant using the type of a constant use (D-115). A refined type erases
+to its base, and arrays and options apply the same rule to their elements. A private
+refinement reached only through an erased leaf introduces no invariant obligation.
+Struct and enum types remain invariant. Changes confined to hidden constant values
+or an unaligned private layout still need a value correspondence.
+
+An OLD negative sealed example is reported as invalidated if its stated outcome
+falls outside NEW's narrowed result type. The language requires a well-formed
+outcome even for a negative example.
+<!-- END milestone 8 A -->

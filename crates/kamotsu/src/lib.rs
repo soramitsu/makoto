@@ -26,9 +26,11 @@
 //! | [`codes`] | `K` diagnostic codes |
 
 pub mod approval;
+pub mod bounds;
 pub mod certify;
 pub mod codes;
 pub mod commands;
+pub mod compat;
 pub mod compiler;
 pub mod generator;
 pub mod history;

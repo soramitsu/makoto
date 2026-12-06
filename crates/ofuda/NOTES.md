@@ -94,6 +94,12 @@ chapters 00–04 and to fail closed).
     ignored, not rejected, so OS and editor litter (`.DS_Store`) does not break verification;
     they are never read, so they cannot influence anything hashed or compiled. The evidence
     bundle, by contrast, rejects *anything* else (as specified).
+<!-- milestone 8, package D: `[updates]` -->
+26. **`[updates]` in a `Kotowari.toml`** (D-144) is the update policy of a consuming root,
+    read by `parse_update_policy` into `UpdatePolicy { require_certified }`. `parse_policy`
+    checks the table for the package role and leaves `Policy` untouched, so no policy record
+    or digest moves; for the verifier role the table is refused (`O0202`).
+<!-- end milestone 8, package D -->
 
 ## Requests
 

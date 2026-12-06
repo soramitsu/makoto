@@ -5,10 +5,12 @@
 //! The front end never reads the file system: it is given the bytes [`ofuda::scan`] read, so
 //! what is checked is exactly what is hashed into `sources`.
 
+pub(crate) mod frozen;
 pub(crate) mod graph;
 mod local;
 pub(crate) mod plan;
 mod replace;
+pub(crate) mod strict;
 
 pub use replace::Replacement;
 
@@ -208,6 +210,19 @@ pub(crate) fn load_planned(
     let graph = graph::discover_replaced(root, replacements).map_err(Stopped::Load)?;
     gate(&graph).map_err(|()| Stopped::Refused)?;
     local::compile_graph(root, graph).map_err(Stopped::Load)
+}
+
+/// Discover and gate the root's graph exactly as [`load_planned`] does, then compile every
+/// package that can be compiled and apply R14 to each as if it had opted in
+/// (`check --strict-dependencies`). The root is returned when it compiled.
+pub(crate) fn measure_planned(
+    root: &Path,
+    replacements: &[Replacement],
+    gate: impl FnOnce(&graph::Graph) -> Result<(), ()>,
+) -> Result<(strict::Measurement, Option<Package>), Stopped> {
+    let graph = graph::discover_replaced(root, replacements).map_err(Stopped::Load)?;
+    gate(&graph).map_err(|()| Stopped::Refused)?;
+    Ok(local::measure_graph(root, graph))
 }
 
 fn read_metadata(snapshot: &Snapshot, map: &mut SourceMap, diags: &mut Diagnostics) -> (Option<Manifest>, Option<Policy>) {

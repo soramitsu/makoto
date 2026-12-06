@@ -7,7 +7,7 @@ use kamotsu::proof_profile::Profile;
 use kamotsu::report::{Format, Reporter};
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "\
+const HELP: &str = concat!("\
 kamotsu — the Makoto build tool (toolchain 0.1.0, stage S0)
 
 usage: kamotsu [--message-format human|json] [--package <dir>] <command> [options]
@@ -27,27 +27,52 @@ commands:
   registry diff <old> <new>          show additions, changed notices and rewritten registry records
   fetch --index <file> [--root <name>] [--version <range>] [--expect-index <digest>]
                       [--previous-index <old>] [--pin NAME=VERSION]... [--online]
-                                     resolve manifest ranges against a reviewed registry snapshot
-  update <package> (--catalog <file> | --index <file> [--expect-index <digest>]
+                                     select the manifest root and its registry dependencies, or
+                                     use --root and --version in a separate pinned control directory
+  update <package>... (--catalog <file> | --index <file> [--expect-index <digest>]
                                      [--previous-index <old>] [--pin NAME=VERSION]...)
-                   (--preview | --apply <proposal-digest>) [--online]
-                                     review or apply a change to a selected pin
+                   (--preview | --apply <proposal-digest>) [--cert-dir <dir>] [--online]
+                                     review or apply a change to the pins of the named
+                                     packages; every other locked pin is held
+  update [<package>...] --index <file> [--expect-index <digest>] [--previous-index <old>]
+                   [--pin NAME=VERSION]... (--preview | --apply <proposal-digest>)
+                   [--cert-dir <dir>] [--online]
+                                     in an editable root: reconcile the lock with the editable
+                                     manifests' requests and move the named packages; a pin
+                                     moves only when named or excluded by a declaration
   bundle export <new-dir>            export the complete pinned source closure
   bundle verify <dir> [--expect-source-lock <digest>]
                                      rehash a portable bundle and regenerate its linked Core
-  check                              check the package and prove its obligations
+",
+    // -- compat (milestone 8, package C) --
+    "  compat --from <old> --to <new> [--subject <name>] [--cert-dir <dir> | --replay <record.json>]
+                                     compare two local source closures, issue a compatibility
+                                     certificate or replay its supplied evidence
+",
+    // -- end compat --
+    "  check                              check the package and prove its obligations
+  check --strict-dependencies        also measure R14 over every package of the graph as if each
+                                     had opted in: undeclared references and private exposures
   prove [--native-proofs|--lean-proofs] [--item <module::item>] [--export <dir>] [--report <file>]
                                      produce evidence, replay it with Saniwa, update the lock
   build                              prove and build with runtime safety checks retained
   proof-coverage [--report <file>]   measure native proof replay without updating the lock
   build --release [--locked] [--native-proofs|--lean-proofs]
-                                     publish the immutable generation and show its path and target/release
+                                     publish the immutable generation and show its path and target/release.
+                                     The source lock selects the Ofuda version: a pinned root ships
+                                     <name>.sources (2); an editable root binds its format 3 lock (3)
   run                                prove and execute in the reference interpreter
   test [--native]                    prove, then run #[test]s and examples (also natively with --native)
+  test --bounds [--index <file> [--expect-index <digest>]] [--pin NAME=VERSION]...
+                                     check and test at the floor of each direct registry range
+                                     of the root, then at all floors together; each case's lock is
+                                     kept under target/kamotsu/bounds/v1/ and neither active lock
+                                     changes. A root without ranges takes no --index
   fmt [--check]                      format the sources (Misogi)
   lint                               Harae lints
   verify <ofuda> <artifact> [--policy <file>] [--expect-source-lock <digest>]
-                                     independent re-verification of a release
+                                     independent re-verification of a release. Run version 3 in the
+                                     root whose Kamotsu.sources.lock it binds; other locks are refused
   explain <obligation-id>            an obligation in source terms and in the logic
   audit                              capability use and the assumption ledger (Komainu)
   audit --index <file> [--expect-index <digest>]
@@ -74,10 +99,14 @@ operator pin. The root has its own version request. With an existing lock, --pre
 checks the full history. Otherwise fetch and update check only the locked records.
 Missing sources require acquisition, and authentication failures stop resolution.
 Fetch and update report candidates bypassed after verification. Preview labels downgrades.
+A preview labels each changed package certified compatible, certified incompatible or
+unchecked from the certificates under --cert-dir (default target/kamotsu/compat/v1 of the
+control directory). With [updates] require_certified = true in the root's Kotowari.toml,
+--apply needs every changed package certified compatible.
 
 exit status: 0 success; 1 refused or failed; 2 usage; 3 infrastructure unavailable or
 inconclusive; 4 (verify) source-proof replay passed, native checks pending.
-";
+");
 
 fn main() {
     std::process::exit(real_main(std::env::args().skip(1).collect()));
@@ -295,7 +324,11 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     let mut root = None;
     let mut preview = false;
     let mut apply = None;
-    let mut package = None;
+    // The packages an update may move, fixed here before any source is read.
+    let mut packages = std::collections::BTreeSet::new();
+    // -- compatibility labels (milestone 8, package D) --
+    let mut cert_dir = None;
+    // -- end compatibility labels --
     fn value<'a>(args: &mut impl Iterator<Item = &'a str>) -> Option<&'a str> {
         args.next().filter(|s| !s.is_empty() && !s.starts_with('-'))
     }
@@ -342,7 +375,17 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
                 Some(s) => apply = Some(s),
                 None => return usage("--apply takes the reviewed proposal digest"),
             },
-            name if command == "update" && !name.starts_with('-') && package.is_none() => package = Some(name),
+            // -- compatibility labels (milestone 8, package D) --
+            "--cert-dir" if command == "update" && cert_dir.is_none() => match value(&mut args) {
+                Some(s) => cert_dir = Some(Path::new(s)),
+                None => return usage("--cert-dir takes a directory"),
+            },
+            // -- end compatibility labels --
+            name if command == "update" && !name.starts_with('-') => {
+                if !packages.insert(name.to_owned()) {
+                    return usage(&format!("`{name}` is named twice; name each package to update once"));
+                }
+            }
             _ => return usage(&format!("unexpected argument `{arg}` for `{command}`")),
         }
     }
@@ -364,12 +407,87 @@ fn source_command(ctx: &Ctx, command: &str, args: &[String]) -> i32 {
     } else if command == "fetch" {
         commands::fetch_from(ctx, source, root, requirement, online)
     } else {
-        match (package, source, preview, apply) {
-            (Some(name), Some(source), true, None) => commands::update_from(ctx, name, source, None, online),
-            (Some(name), Some(source), false, Some(digest)) => commands::update_from(ctx, name, source, Some(digest), online),
-            _ => usage("update takes a package, a catalog or index, and exactly one of --preview or --apply <digest>"),
+        // An editable root may name no package: its manifests can change the selection.
+        let editable = kamotsu::sources::has_editable_lock(&ctx.root);
+        match (packages.is_empty() && !editable, source, preview, apply) {
+            (false, Some(source), true, None) => commands::update_from(ctx, &packages, source, None, cert_dir, online),
+            (false, Some(source), false, Some(digest)) => commands::update_from(ctx, &packages, source, Some(digest), cert_dir, online),
+            _ if editable => usage("update of an editable root takes optional packages, --index <file> and exactly one of --preview or --apply <digest>"),
+            _ => usage("update takes one or more packages, a catalog or index, and exactly one of --preview or --apply <digest>"),
         }
     }
+}
+
+// -- compat (milestone 8, package C) --
+fn compat(ctx: &Ctx, args: &[String]) -> i32 {
+    let (mut from, mut to, mut subject, mut directory, mut replay) = (None, None, None, None, None);
+    let mut args = args.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        let slot = match flag {
+            "--from" => &mut from,
+            "--to" => &mut to,
+            "--subject" => &mut subject,
+            "--cert-dir" => &mut directory,
+            "--replay" => &mut replay,
+            _ => return usage(&format!("unexpected argument `{flag}` for `kamotsu compat`")),
+        };
+        let Some(value) = args.next().filter(|s| !s.is_empty() && !s.starts_with('-')) else {
+            return usage(&format!("{flag} takes a value"));
+        };
+        if slot.replace(value).is_some() {
+            return usage(&format!("supply {flag} once"));
+        }
+    }
+    let (Some(from), Some(to)) = (from, to) else { return usage("compat requires --from OLD and --to NEW") };
+    if directory.is_some() && replay.is_some() {
+        return usage("choose one of --cert-dir and --replay");
+    }
+    kamotsu::compat::run(ctx, Path::new(from), Path::new(to), subject, directory.map(Path::new), replay.map(Path::new))
+}
+// -- end compat --
+
+/// `kamotsu test --bounds [--index FILE [--expect-index DIGEST]] [--pin NAME=VERSION]...`.
+fn test_bounds(ctx: &Ctx, args: &[String]) -> i32 {
+    if !ctx.request.replace.is_empty() {
+        return usage("--replace cannot be used with `test --bounds`, which tests the root's own selection at its floors");
+    }
+    if ctx.request.expect.is_some() {
+        return usage("--expect-plan and --plan-file do not apply to `test --bounds`, whose cases select sources no plan names");
+    }
+    let mut options = kamotsu::bounds::Options::default();
+    let mut bounds = false;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--bounds" if !bounds => bounds = true,
+            "--native" => return usage("--native cannot be used with --bounds"),
+            "--workspace" | "--member" => return usage("`test --bounds` tests one root and takes no workspace selection"),
+            "--index" if options.index.is_none() => match args.next().filter(|s| !s.is_empty() && !s.starts_with('-')) {
+                Some(path) => options.index = Some(PathBuf::from(path)),
+                None => return usage("--index takes a file"),
+            },
+            "--expect-index" if options.expect_index.is_none() => match args.next().and_then(|s| s.parse().ok()) {
+                Some(digest) => options.expect_index = Some(digest),
+                None => return usage("--expect-index requires a sha256 digest"),
+            },
+            "--pin" => {
+                let Some((name, version)) = args.next().and_then(|s| s.split_once('=')) else {
+                    return usage("--pin requires NAME=VERSION");
+                };
+                if !ofuda::names::is_package_name(name) || !ofuda::names::is_version(version) {
+                    return usage("--pin requires a package name and an exact MAJOR.MINOR.PATCH version");
+                }
+                if options.pins.insert(name.to_owned(), version.to_owned()).is_some_and(|v| v != version) {
+                    return usage(&format!("conflicting --pin versions for {name}"));
+                }
+            }
+            other => return usage(&format!("unexpected argument `{other}` for `kamotsu test --bounds`")),
+        }
+    }
+    if options.index.is_none() && (options.expect_index.is_some() || !options.pins.is_empty()) {
+        return usage("--expect-index and --pin require --index");
+    }
+    commands::test::bounds(ctx, &options)
 }
 
 fn real_main(args: Vec<String>) -> i32 {
@@ -388,7 +506,9 @@ fn real_main(args: Vec<String>) -> i32 {
                 Some(p) => package = PathBuf::from(p),
                 None => return usage("--package takes a directory"),
             },
-            "-h" | "--help" | "help" => {
+            // A bare `help` is the command only in the command position; after a command it
+            // is an operand, such as `--cert-dir help` or a package named `help`.
+            "-h" | "--help" | "help" if a != "help" || rest.is_empty() => {
                 print!("{HELP}");
                 return commands::SUCCESS;
             }
@@ -423,6 +543,9 @@ fn real_main(args: Vec<String>) -> i32 {
         Ok(positional)
     };
     match command.as_str() {
+        // -- compat (milestone 8, package C) --
+        "compat" => compat(&ctx, args),
+        // -- end compat --
         "generate" => {
             use kamotsu::generator::{self, Mode};
             let mode = match args {
@@ -446,9 +569,10 @@ fn real_main(args: Vec<String>) -> i32 {
             [flag, name] if flag == "--all-paths" && !name.starts_with('-') => commands::plan::why(&ctx, name, true),
             _ => usage("`kamotsu why` takes <package> [--all-paths] or --rebuild <step>"),
         },
-        "check" => match flags(&[]) {
+        "check" => match flags(&["--strict-dependencies"]) {
             Ok(p) if p.is_empty() => commands::check::run(&ctx),
-            Ok(_) => usage("`kamotsu check` takes no arguments"),
+            Ok(p) if p == ["--strict-dependencies"] => commands::check::run_strict_dependencies(&ctx),
+            Ok(_) => usage("`kamotsu check` takes only --strict-dependencies"),
             Err(c) => c,
         },
         "prove" => {
@@ -485,6 +609,7 @@ fn real_main(args: Vec<String>) -> i32 {
             Ok(_) => usage("`kamotsu run` takes no arguments"),
             Err(c) => c,
         },
+        "test" if args.iter().any(|a| a == "--bounds") => test_bounds(&ctx, args),
         "test" => match flags(&["--native"]) {
             Ok(p) if p.iter().all(|a| a == "--native") => commands::test::run(&ctx, !p.is_empty()),
             Ok(_) => usage("`kamotsu test` takes only --native"),

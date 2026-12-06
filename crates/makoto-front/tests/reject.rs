@@ -194,6 +194,19 @@ fn types() {
     rejects(&with_main("type P = u8 where self + 1;"), TYPE_MISMATCH);
 }
 
+#[test]
+fn mutable_referents_cannot_refine_a_slice_or_array() {
+    for (base, code, reason) in [
+        ("[u8]", makoto_syntax::codes::MISPLACED_REFERENCE_TYPE, "a slice type is only allowed behind a reference"),
+        ("[u8; 2]", BAD_TYPE_POSITION, "the base of a refinement must be a scalar"),
+    ] {
+        let src = with_main(&format!("type R = {base} where true; pub fn touch(xs: &mut R) {{}}"));
+        let errors = check_main(&src).err().expect("aggregate refinement base must be rejected");
+        assert!(errors.iter().any(|d| d.code == code && d.message.contains(reason)),
+            "{}", render(&[("src/main.mkt", &src)], &errors));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Constants
 

@@ -31,8 +31,10 @@ mod items;
 mod load;
 mod patterns;
 mod proof;
+pub mod refs;
 mod shimenawa;
 mod spec;
+pub mod surface;
 mod types;
 
 pub use load::source_map;
@@ -107,6 +109,8 @@ pub struct ExampleFact {
 pub struct FrontOutput {
     /// The lowered program; `makoto_validate::validate` accepts it.
     pub program: Program,
+    /// Resolved source facts used by cross-version comparison.
+    pub surface: surface::Surface,
     /// The package's source files, numbered as `Program.files` (byte order of the paths).
     pub source_map: SourceMap,
     /// Per module, in module order.
@@ -117,6 +121,9 @@ pub struct FrontOutput {
     pub effects: EffectFacts,
     /// In `Program.examples` order.
     pub examples: Vec<ExampleFact>,
+    /// Every item and source-written reference, for the driver's dependency rules
+    /// (observation only; [`refs`]).
+    pub references: refs::References,
 }
 
 /// Check a package and lower it to Core.
@@ -506,7 +513,9 @@ fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Option
         .iter()
         .map(|e| ExampleFact { example: e.name.clone(), callee: e.callee, callee_name: program.func(e.callee).name.clone(), positive: e.positive })
         .collect();
-    let out = FrontOutput { program, source_map: loaded.source_map.clone(), interfaces, public_without_contract, effects, examples };
+    let references = refs::collect(env, loaded);
+    let surface = surface::Surface::collect(env, &program, &references);
+    let out = FrontOutput { program, surface, source_map: loaded.source_map.clone(), interfaces, public_without_contract, effects, examples, references };
     if let Some(granted) = &options.granted {
         let d = check_capabilities(&out, granted);
         if !d.is_empty() {

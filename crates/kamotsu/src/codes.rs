@@ -30,6 +30,33 @@ pub const REPLACEMENT: &str = "K0006";
 /// `--expect-plan`: the plan of this operation is not the approved one, is incomplete, or
 /// the supplied plan record is not the approved plan. Refused before any build step.
 pub const PLAN_NOT_APPROVED: &str = "K0007";
+/// R14: in a package with `strict_dependencies = true`, a source-written reference names an
+/// item owned by a package its `[dependencies]` do not declare. The message names the item,
+/// the owner, the manifest that should declare it and the route that links it today.
+pub const UNDECLARED_REFERENCE: &str = "K0008";
+/// R14: the public surface of a package with `strict_dependencies = true` exposes an item
+/// owned by a package it does not declare with `visibility = "public"`. The message names the
+/// declaration, the item, the route through aliases and own definitions, and the remedy.
+pub const PRIVATE_EXPOSURE: &str = "K0009";
+// -- update policy (milestone 8, package D) --
+/// `update --apply`: the consuming root's `[updates] require_certified = true` admits only a
+/// proposal whose every changed package is labeled `certified_compatible`, and this one has
+/// a package that is not. Refused before anything is installed.
+pub const UPDATE_NOT_CERTIFIED: &str = "K0012";
+// -- end update policy --
+
+// -- `compat` (milestone 8, package C) --
+/// A compatibility input cannot be frozen or independently compiled.
+pub const COMPAT_INPUT: &str = "K0010";
+/// The two frozen inputs have different root package names.
+pub const COMPAT_NAME: &str = "K0011";
+/// A regenerated structural difference or a replayed public counterexample.
+pub const COMPAT_BREAK: &str = "K0209";
+/// Compatibility could not be established.
+pub const COMPAT_UNKNOWN: &str = "K0210";
+/// A supplied compatibility certificate failed binding, coverage or replay.
+pub const COMPAT_CERTIFICATE: &str = "K0211";
+// -- end `compat` --
 
 // ---- K01xx: toolchain identity and infrastructure --------------------------------------
 
@@ -117,6 +144,16 @@ pub const NATIVE_DISAGREES: &str = "K0505";
 pub const NATIVE_SKIPPED: &str = "K0506";
 /// The interpreter hit a deterministic resource limit or could not run the program.
 pub const INTERPRETER: &str = "K0507";
+
+// -- `test --bounds` (milestone 8, package B) --
+/// `test --bounds`: a direct registry range of the root has no usable declared inclusive
+/// floor, or its floor is not a non-yanked release of the index.
+pub const BOUNDS_FLOOR: &str = "K0508";
+/// `test --bounds`: a case has no selection, or its lock cannot be recorded.
+pub const BOUNDS_RESOLVE: &str = "K0509";
+/// `test --bounds`: a resolved case failed during check or test.
+pub const BOUNDS_CASE: &str = "K0510";
+// -- end `test --bounds` --
 
 // ---- K06xx: fmt, explain, new ----------------------------------------------------------
 

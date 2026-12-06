@@ -9,8 +9,9 @@ use crate::names::{ObligationClass, ObligationId};
 use crate::ofuda::{
     err, ArtifactRecord, Assumption, AssumptionKind, CapabilitySets, Codegen, NativeCodegen,
     EnvAssumption, ExampleRecord, ExampleUse, Exemption, InterfaceRecord, Kernel, Ofuda,
-    ObligationRecord, PackageInfo, PackageKind, PolicyOutcome, PolicyRecord, RecipeRecord, Sources,
-    Status, Summary, ToolRecord, Tools, Toolchain, FORMAT_VERSION,
+    ObligationRecord, PackageInfo, PackageKind, PolicyOutcome, PolicyRecord, RecipeRecord, SourceMode,
+    Sources, Status, Summary, ToolRecord, Tools, Toolchain, EDITABLE_REGISTRY_FORMAT_VERSION,
+    FORMAT_VERSION, PINNED_FORMAT_VERSION,
 };
 use crate::{Capability, Stage, FUTURE_CAPABILITIES};
 use makoto_base::{Diagnostic, Digest};
@@ -133,7 +134,7 @@ const TOP: &[&str] = &[
 pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
     let m = object(v, "$", TOP)?;
     let version = int(&m["ofuda"], "ofuda")?;
-    if version != FORMAT_VERSION && version != crate::ofuda::PINNED_FORMAT_VERSION {
+    if ![FORMAT_VERSION, PINNED_FORMAT_VERSION, EDITABLE_REGISTRY_FORMAT_VERSION].contains(&version) {
         return Err(err(codes::OFUDA_VERSION, "ofuda", format!("unsupported format version {version}")));
     }
     let edition = string(&m["edition"], "edition")?.to_string();
@@ -154,9 +155,15 @@ pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
 
     let toolchain = toolchain(&m["toolchain"], "toolchain")?;
 
+    // Version 1 binds no source lock; versions 2 and 3 require one.
     let fields: &[&str] = if version == FORMAT_VERSION { &["tree", "files"] } else { &["tree", "files", "lock"] };
     let s = object(&m["sources"], "sources", fields)?;
-    let lock = s.get("lock").map(|value| digest(value, "sources.lock")).transpose()?;
+    let lock = || digest(&s["lock"], "sources.lock");
+    let mode = match version {
+        PINNED_FORMAT_VERSION => SourceMode::Pinned(lock()?),
+        EDITABLE_REGISTRY_FORMAT_VERSION => SourceMode::EditableRegistry(lock()?),
+        _ => SourceMode::Editable,
+    };
     let mut files = Vec::new();
     for (i, f) in array(&s["files"], "sources.files")?.iter().enumerate() {
         let p = format!("sources.files[{i}]");
@@ -167,7 +174,7 @@ pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
             digest: digest(&r["digest"], &format!("{p}.digest"))?,
         });
     }
-    let sources = Sources { lock, tree: digest(&s["tree"], "sources.tree")?, files };
+    let sources = Sources { mode, tree: digest(&s["tree"], "sources.tree")?, files };
 
     let mut interfaces = Vec::new();
     for (i, f) in array(&m["interfaces"], "interfaces")?.iter().enumerate() {

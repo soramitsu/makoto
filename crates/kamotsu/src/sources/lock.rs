@@ -1,11 +1,12 @@
 //! Canonical source selection for a single rooted package. Manifest edges are recorded
-//! verbatim and regenerated from independently rehashed source objects on every load.
+//! as decoded source requests and checked against captured manifests on every load.
 use super::objects::{self, Pin};
 use super::LOCK_FILE;
 use crate::package::{graph, LoadError};
 use makoto_base::{digest, Digest, DigestKind};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::collections::{BTreeMap, BTreeSet};
+use std::{fs, io, path::Path};
 
 type Edges = BTreeMap<String, BTreeMap<String, graph::DependencyRequest>>;
 
@@ -14,6 +15,7 @@ type Edges = BTreeMap<String, BTreeMap<String, graph::DependencyRequest>>;
 pub(crate) struct RegistrySelection {
     pub name: String,
     pub index_digest: Digest,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub root_requirement: String,
     pub versions: BTreeMap<String, String>,
 }
@@ -41,6 +43,8 @@ impl RegistrySelection {
 pub(crate) struct SourceLock {
     format: u32,
     pub root: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub editable: Vec<String>,
     pub packages: BTreeMap<String, Pin>,
     pub edges: Edges,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,12 +61,36 @@ impl SourceLock {
         let lock = Self {
             format: if registry.is_some() { 2 } else { 1 },
             root: root.into(),
+            editable: Vec::new(),
             packages,
             edges,
             registry,
         };
         lock.validate()?;
         Ok(lock)
+    }
+
+    pub(crate) fn new_editable(
+        root: &str,
+        editable: Vec<String>,
+        packages: BTreeMap<String, Pin>,
+        edges: Edges,
+        registry: RegistrySelection,
+    ) -> Result<Self, String> {
+        let lock = Self {
+            format: 3,
+            root: root.into(),
+            editable,
+            packages,
+            edges,
+            registry: Some(registry),
+        };
+        lock.validate()?;
+        Ok(lock)
+    }
+
+    pub(crate) fn is_editable(&self) -> bool {
+        self.format == 3
     }
 
     pub fn resolve(
@@ -94,9 +122,45 @@ impl SourceLock {
     }
 
     pub fn bytes(&self) -> Result<Vec<u8>, String> {
+        if self.is_editable() {
+            return self.editable_bytes().map_err(|e| e.to_string());
+        }
         toml::to_string(self)
             .map(String::into_bytes)
             .map_err(|e| e.to_string())
+    }
+
+    /// Format 3 gives every declarer an explicit table, including packages with
+    /// no edges. Each request occupies one entry in that table.
+    fn editable_bytes(&self) -> Result<Vec<u8>, toml::ser::Error> {
+        #[derive(Serialize)]
+        struct Header<'a> {
+            format: u32,
+            root: &'a str,
+            editable: &'a [String],
+            packages: &'a BTreeMap<String, Pin>,
+        }
+
+        let mut text = toml::to_string(&Header {
+            format: self.format,
+            root: &self.root,
+            editable: &self.editable,
+            packages: &self.packages,
+        })?;
+        for (name, requests) in &self.edges {
+            // Validation restricts package names to bare TOML keys.
+            text.push_str(&format!("\n[edges.{name}]\n"));
+            for (target, request) in requests {
+                text.push_str(target);
+                text.push_str(" = ");
+                request.serialize(toml::ser::ValueSerializer::new(&mut text))?;
+                text.push('\n');
+            }
+        }
+        text.push('\n');
+        let registry = self.registry.as_ref().expect("validated format 3 registry");
+        text.push_str(&toml::to_string(&BTreeMap::from([("registry", registry)]))?);
+        Ok(text.into_bytes())
     }
 
     pub fn digest(&self) -> Result<Digest, String> {
@@ -115,8 +179,8 @@ impl SourceLock {
 
     fn validate(&self) -> Result<(), String> {
         match (self.format, &self.registry) {
-            (1, None) => (),
-            (2, Some(selection)) => {
+            (1, None) if self.editable.is_empty() => (),
+            (2 | 3, Some(selection)) => {
                 if !ofuda::names::is_package_name(&selection.name)
                     || selection.versions.keys().ne(self.packages.keys())
                     || selection
@@ -128,7 +192,16 @@ impl SourceLock {
                         "{LOCK_FILE} requires a named registry and one exact version per package"
                     ));
                 }
-                selection.check_range(&self.root, &selection.root_requirement)?;
+                if self.is_editable() {
+                    if !selection.root_requirement.is_empty() {
+                        return Err(format!("{LOCK_FILE} format 3 has no root_requirement"));
+                    }
+                } else {
+                    if !self.editable.is_empty() {
+                        return Err(format!("{LOCK_FILE} format 2 cannot contain editable packages"));
+                    }
+                    selection.check_range(&self.root, &selection.root_requirement)?;
+                }
             }
             _ => {
                 return Err(format!(
@@ -137,15 +210,36 @@ impl SourceLock {
                 ))
             }
         }
-        if !self.packages.contains_key(&self.root) || self.packages.keys().ne(self.edges.keys()) {
+        if self.is_editable() {
+            if self.editable.binary_search(&self.root).is_err()
+                || self.editable.windows(2).any(|pair| pair[0] >= pair[1])
+                || self.editable.iter().any(|name| !ofuda::names::is_package_name(name)
+                    || self.packages.contains_key(name))
+            {
+                return Err(format!("{LOCK_FILE} requires sorted unique editable names including the root, disjoint from its pins"));
+            }
+            if self.edges.len() != self.editable.len() + self.packages.len()
+                || self.editable.iter().chain(self.packages.keys()).any(|n| !self.edges.contains_key(n))
+            {
+                return Err(format!("{LOCK_FILE} requires one edge table per editable and pinned package"));
+            }
+        } else if !self.packages.contains_key(&self.root) || self.packages.keys().ne(self.edges.keys()) {
             return Err(format!(
                 "{LOCK_FILE} must include the root pin and an edge table for each package"
             ));
         }
         for (name, pin) in &self.packages {
             pin.validate(name)?;
-            for (target, requested) in &self.edges[name] {
-                if !self.packages.contains_key(target) {
+        }
+        for (name, edges) in &self.edges {
+            for (target, requested) in edges {
+                if self.is_editable() && matches!(requested, graph::DependencyRequest::Path(_)) {
+                    if !self.edges.contains_key(target)
+                        || self.packages.contains_key(name) != self.packages.contains_key(target)
+                    {
+                        return Err(format!("{LOCK_FILE} has invalid path edge `{name} -> {target}` across source closures or to an absent package"));
+                    }
+                } else if !self.packages.contains_key(target) {
                     return Err(format!("{LOCK_FILE} has no pin for `{name} -> {target}`"));
                 }
                 if let graph::DependencyRequest::Registry(req) = requested {
@@ -155,7 +249,12 @@ impl SourceLock {
                         ));
                     };
                     if selection.name != req.registry {
-                        return Err(format!("{name} requires {target} from registry `{}` but {LOCK_FILE} selects `{}`", req.registry, selection.name));
+                        return Err(format!(
+                            "{name} requires {target} from registry `{}` but {LOCK_FILE} selects `{}`\n{}",
+                            req.registry,
+                            selection.name,
+                            self.requests_for(target)
+                        ));
                     }
                     selection
                         .check_range(target, &req.version)
@@ -163,10 +262,103 @@ impl SourceLock {
                 }
             }
         }
+        if self.is_editable() {
+            // Reject surplus records before a replaying fetch acquires their objects.
+            let mut reached = BTreeSet::new();
+            let mut pending = vec![&self.root];
+            while let Some(name) = pending.pop() {
+                if reached.insert(name) {
+                    pending.extend(self.edges[name].keys());
+                }
+            }
+            if let Some(name) = self.edges.keys().find(|name| !reached.contains(name)) {
+                return Err(format!("{LOCK_FILE} contains package `{name}` unreachable from `{}`", self.root));
+            }
+        }
         Ok(())
     }
 
+    /// Every recorded request for `target`, with its declaring manifest, requested
+    /// registry and range or path, and a route from the root to the declarer.
+    fn requests_for(&self, target: &str) -> String {
+        let label = |name: &str| match self.registry.as_ref().and_then(|s| s.versions.get(name)) {
+            Some(version) => format!("{name}@{version}"),
+            None => name.to_owned(),
+        };
+        // Breadth first from the root: each reached package keeps its first parent.
+        let mut parent: BTreeMap<&str, &str> = BTreeMap::from([(self.root.as_str(), "")]);
+        let mut queue = std::collections::VecDeque::from([self.root.as_str()]);
+        while let Some(name) = queue.pop_front() {
+            for child in self.edges.get(name).into_iter().flat_map(BTreeMap::keys) {
+                if !parent.contains_key(child.as_str()) {
+                    parent.insert(child.as_str(), name);
+                    queue.push_back(child.as_str());
+                }
+            }
+        }
+        let route = |start: &str| {
+            let mut hops = Vec::new();
+            let mut name = parent.get_key_value(start).map(|(name, _)| *name);
+            while let Some(current) = name.filter(|n| !n.is_empty()) {
+                hops.push(label(current));
+                name = parent.get(current).copied();
+            }
+            if hops.is_empty() {
+                hops.push(label(start));
+            }
+            hops.reverse();
+            hops.join(" -> ")
+        };
+        let mut lines: Vec<_> = self
+            .edges
+            .iter()
+            .filter_map(|(from, deps)| Some((from, deps.get(target)?)))
+            .map(|(from, request)| {
+                let declaration = match request {
+                    graph::DependencyRequest::Path(path) => format!("path {path:?}"),
+                    graph::DependencyRequest::Registry(req) => {
+                        format!("version {:?} from registry {:?}", req.version, req.registry)
+                    }
+                };
+                format!(
+                    "  {}: {from}/Kamotsu.toml [dependencies.{target}] requires {declaration}",
+                    route(from)
+                )
+            })
+            .collect();
+        lines.sort();
+        lines.join("\n")
+    }
+
+    pub(crate) fn check_layout(&self, control: &Path) -> Result<(), String> {
+        let path = control.join("Kamotsu.toml");
+        match fs::symlink_metadata(&path) {
+            Ok(_) if !self.is_editable() => Err(format!(
+                "ambiguous package directory: {} is beside a format {} {LOCK_FILE}",
+                path.display(), self.format
+            )),
+            Ok(meta) if meta.is_file() => Ok(()),
+            Ok(_) => Err(format!("expected a regular file at {}", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if self.is_editable() {
+                    Err(format!("format 3 {LOCK_FILE} requires an editable {}", path.display()))
+                } else {
+                    Ok(())
+                }
+            }
+            Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+        }
+    }
+
     pub fn read_optional(control: &Path) -> Result<Option<Self>, String> {
+        let lock = Self::read_at(control)?;
+        if let Some(lock) = &lock {
+            lock.check_layout(control)?;
+        }
+        Ok(lock)
+    }
+
+    pub(crate) fn read_at(control: &Path) -> Result<Option<Self>, String> {
         optional_file(&control.join(LOCK_FILE))?
             .as_deref()
             .map(Self::parse)
@@ -188,6 +380,10 @@ impl SourceLock {
         store: &Path,
         control: Option<&Path>,
     ) -> Result<graph::Graph, LoadError> {
+        if self.is_editable() {
+            let directory = control.ok_or_else(|| LoadError::source("format 3 requires an editable root directory"))?;
+            return graph::mixed_graph(self, store, directory);
+        }
         let mut proof_lock = match control {
             Some(dir) => optional_file(&dir.join("Kamotsu.lock")).map_err(LoadError::source)?,
             None => None,
@@ -218,6 +414,25 @@ impl SourceLock {
                     "{LOCK_FILE} edges for `{name}` differ from its pinned Kamotsu.toml"
                 )));
             }
+        }
+        Ok(graph)
+    }
+
+    /// [`Self::checked_graph`] of a pinned lock (format 1 or 2) whose root proof lock is
+    /// given as bytes instead of read from a control directory: `test --bounds` gives every
+    /// case the bytes it captured once.
+    pub(crate) fn checked_pinned_graph(
+        &self,
+        store: &Path,
+        proof_lock: Option<&[u8]>,
+    ) -> Result<graph::Graph, LoadError> {
+        if self.is_editable() {
+            return Err(LoadError::source("format 3 requires an editable root directory"));
+        }
+        let mut graph = self.checked_graph(store, None)?;
+        if let Some(bytes) = proof_lock {
+            let root = graph.nodes.get_mut(&self.root).expect("a pinned graph holds its root");
+            root.snapshot = root.snapshot.clone().with_lock(bytes.to_vec());
         }
         Ok(graph)
     }

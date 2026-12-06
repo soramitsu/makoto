@@ -102,6 +102,34 @@ impl VersionRange {
             self.0.matches(&semver::Version::new(major.into(), minor.into(), patch.into()))
         })
     }
+
+    /// The floor of the range: its inclusive declared stable endpoint, the release
+    /// `kamotsu test --bounds` forces (`kotowari/05-toolchain.md` §2.4).
+    ///
+    /// Each comparator written with `^` (also the bare default), `~`, `=`, `>=` or a numeric
+    /// prefix and a wildcard contributes its numeric endpoint, omitted components filled
+    /// with zero, so `1`, `^0.2`, `~1.4`, `=2.3` and `1.2.*` contribute `1.0.0`, `0.2.0`,
+    /// `1.4.0`, `2.3.0` and `1.2.0`. A strict `>`, an upper bound, a prerelease endpoint
+    /// and `*` contribute nothing. The floor is the greatest contribution, provided it is a
+    /// Makoto version (`u32` components) that the entire range admits; otherwise there is
+    /// none. No successor is ever invented and no index is consulted.
+    pub fn floor(&self) -> Option<String> {
+        use semver::Op;
+        let endpoint = self
+            .0
+            .comparators
+            .iter()
+            .filter(|c| {
+                c.pre.is_empty()
+                    && matches!(c.op, Op::Caret | Op::Tilde | Op::Exact | Op::GreaterEq | Op::Wildcard)
+            })
+            .map(|c| [c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0)])
+            .max()?;
+        let [major, minor, patch] = endpoint;
+        let floor = format!("{major}.{minor}.{patch}");
+        // `matches` refuses a component beyond `u32`, so this also checks that it fits.
+        self.matches(&floor).then_some(floor)
+    }
 }
 
 /// A toolchain identity token: non-empty ASCII letters, digits and `. _ / + -`, at most 128
@@ -411,6 +439,74 @@ mod tests {
         assert!(version_components("1.10.0") > version_components("1.9.100"));
         assert!(version_components("1.02.0").is_none());
         assert!(VersionRange::parse(">=1.0,,<2.0").is_err());
+    }
+
+    /// Every row of the floor table (`kotowari/05-toolchain.md` §2.4).
+    #[test]
+    fn range_floors_are_inclusive_declared_endpoints() {
+        for (requirement, floor) in [
+            // Bare and explicit caret, tilde, exact, greater-or-equal, numeric wildcards.
+            ("1", Some("1.0.0")),
+            ("1.2", Some("1.2.0")),
+            ("1.2.3", Some("1.2.3")),
+            ("^0.2", Some("0.2.0")),
+            ("^0", Some("0.0.0")),
+            ("^0.0.3", Some("0.0.3")),
+            ("^1.2.3", Some("1.2.3")),
+            ("~1.4", Some("1.4.0")),
+            ("~1", Some("1.0.0")),
+            ("~1.4.7", Some("1.4.7")),
+            ("=2.3", Some("2.3.0")),
+            ("=2", Some("2.0.0")),
+            ("=2.3.4", Some("2.3.4")),
+            (">=1.1", Some("1.1.0")),
+            (">=1", Some("1.0.0")),
+            (">=1.*", Some("1.0.0")),
+            ("1.2.*", Some("1.2.0")),
+            ("1.*", Some("1.0.0")),
+            ("1.x", Some("1.0.0")),
+            ("1.*.*", Some("1.0.0")),
+            (">=4294967295.0.0", Some("4294967295.0.0")),
+            // No inclusive Makoto release: the wildcard, upper bounds, strict lower bounds,
+            // prerelease endpoints, and endpoints beyond the Makoto version space.
+            ("*", None),
+            ("<2", None),
+            ("<=1.5", None),
+            (">1.0", None),
+            (">1.0.0", None),
+            (">=1.0.0-alpha", None),
+            ("^1.2.3-rc.1", None),
+            ("=1.0.0-beta", None),
+            ("~1.4.0-pre", None),
+            ("4294967296.0.0", None),
+            ("=1.4294967296", None),
+            // Comma conjunctions: the greatest contribution, if the whole range admits it.
+            (">=1.2, <1.11", Some("1.2.0")),
+            (">=1.2, >=1.5", Some("1.5.0")),
+            ("^1.2, >=1.4, <2", Some("1.4.0")),
+            ("<2, ~1.4", Some("1.4.0")),
+            ("=1.2.3, ^1.0", Some("1.2.3")),
+            (">1.0.0, >=1.0.1", Some("1.0.1")),
+            (">1.0, >=1.0.1", None),
+            (">=1.0.0-alpha, >=1.0.0", Some("1.0.0")),
+            ("^1.2, >1.5", None),
+            (">=1.2, <1.2", None),
+            ("~1.4, =1.3", None),
+            (">=2, <1", None),
+            (">=1.0.0-alpha, <2", None),
+            (">1.0, <2", None),
+            ("<1.5, <=2", None),
+        ] {
+            let range = VersionRange::parse(requirement).unwrap_or_else(|e| panic!("{requirement}: {e}"));
+            assert_eq!(range.floor().as_deref(), floor, "floor of {requirement:?}");
+            if let Some(floor) = floor {
+                assert!(range.matches(floor), "{requirement} must admit its floor {floor}");
+            }
+        }
+        // Other syntax follows the pinned parser, which refuses it before any floor exists.
+        for refused in ["", ">=1.0,,<2.0", "^1.0 || ^2.0", "1.0.0 - 2.0.0", "latest"] {
+            assert!(VersionRange::parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

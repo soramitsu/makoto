@@ -13,6 +13,10 @@
 //!    both pass.
 //! 6. Stage `<name>`, `<name>.ofuda` and `<name>.evidence/` and publish them atomically.
 //!
+//! The loaded source lock decides the certificate version (§6.2): none is version 1, a
+//! fully pinned lock version 2, which also stages and checks the `<name>.sources/` sidecar,
+//! and the format 3 lock of an editable root version 3, which has no sidecar.
+//!
 //! A divergent generation refuses publication and preserves the published tree and link.
 //! A successful switch retains the previous generation. A release leaves source files
 //! as they are. An accepted stale script keeps its header until `kamotsu prove` updates it.
@@ -28,6 +32,7 @@ use crate::proof_profile::Profile;
 use crate::prove::{Outcome, Plan, ProveOptions};
 use makoto_base::{Diagnostic, Diagnostics, Digest, FileId, Span};
 use makoto_cgen::Mode;
+use ofuda::ofuda::SourceMode;
 use ofuda::{EvidenceBundle, Lock, Rebuild};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -358,13 +363,17 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
         refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, format!("release not published: staging failed: {e}")));
         return Err(FAILURE);
     }
-    if let Some(lock) = &pkg.source_lock {
+    // A pinned root ships its sources. An editable root's are directories, verified in place.
+    if let Some(lock) = pkg.source_lock.as_ref().filter(|lock| !lock.is_editable()) {
         if let Err(e) = crate::sources::bundle::write(lock, &crate::sources::store(&ctx.root), &out.join(format!("{name}.sources"))) {
             refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, format!("could not stage pinned release sources: {e}")));
             return Err(FAILURE);
         }
     }
-    let pinned = ofuda.sources.lock.map(|digest| (name.as_str(), digest));
+    let pinned = match ofuda.sources.mode {
+        SourceMode::Pinned(digest) => Some((name.as_str(), digest)),
+        SourceMode::Editable | SourceMode::EditableRegistry(_) => None,
+    };
     let dir = match publish_release(&ctx.target(), &out, &ofuda_digest, pinned, Some(&root)) {
         Ok(dir) => dir,
         Err(error) => {
@@ -385,15 +394,23 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     };
     let release = ctx.target().join("release");
     r.status("Ofuda", format!("wrote {}/{name}.ofuda ({ofuda_digest}) and the evidence bundle ({} objects)", release.display(), bundle.len()));
+    match ofuda.sources.mode {
+        SourceMode::Editable => {}
+        SourceMode::Pinned(lock) => r.status("Ofuda", format!("version 2 binds source lock {lock}; {name}.sources ships the pinned sources")),
+        SourceMode::EditableRegistry(lock) => r.status("Ofuda", format!(
+            "version 3 binds source lock {lock}; verify it in place in {}, with its Kamotsu.sources.lock and objects/", ctx.root.display(),
+        )),
+    }
     r.status("Kamotsu", format!("published release {}/{name} ({artifact_digest}) from generation {}; stage S0, back-end evidence {}", release.display(), dir.display(), ofuda.codegen.evidence_kind()));
-    r.record(
-        "release",
-        json!({
-            "package": name, "ofuda": ofuda_digest.to_string(), "artifact": artifact_digest.to_string(),
-            "obligations": proved.g.obligations.len(), "dir": dir.display().to_string(),
-            "link": release.display().to_string(), "generation": dir.display().to_string(),
-        }),
-    );
+    let mut record = json!({
+        "package": name, "ofuda": ofuda_digest.to_string(), "artifact": artifact_digest.to_string(),
+        "obligations": proved.g.obligations.len(), "dir": dir.display().to_string(),
+        "link": release.display().to_string(), "generation": dir.display().to_string(),
+    });
+    if let Some(lock) = ofuda.sources.mode.lock() {
+        record["source_lock"] = json!(lock.to_string());
+    }
+    r.record("release", record);
     Ok(Released {
         artifact: release.join(&name),
         ofuda: release.join(format!("{name}.ofuda")),

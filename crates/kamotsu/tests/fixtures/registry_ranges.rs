@@ -10,6 +10,9 @@ mod audit;
 #[path = "registry_continuity.rs"]
 mod continuity;
 
+#[path = "registry_joint.rs"]
+mod joint;
+
 #[path = "registry_resolution.rs"]
 mod resolution;
 

@@ -58,12 +58,14 @@ and produces an Ofuda.
 | `… --replace NAME=DIR` | with `plan`, `why <package>`, `check`, `build`, `test` and `run`: select a local source library for every declaration of `NAME` in this root (§2.1) | yes |
 | `… --expect-plan DIGEST [--plan-file FILE]` | with `plan`, `check`, `build`, `build --release`, `test` and `run`: refuse before any build step unless the command's approval digest is `DIGEST` (§2.2) | yes |
 | `kamotsu why --rebuild <step>` | explain the last build attempt for this root, including changed inputs and native proof work | yes |
-| `kamotsu fetch [--root NAME] [--catalog FILE] [--online]` | import exact Git sources for a root, or verify and refill an existing source lock | yes |
-| `kamotsu update NAME --catalog FILE (--preview \| --apply DIGEST) [--online]` | review the named package update or apply the reviewed proposal | yes |
+| `kamotsu fetch [--root NAME] [--catalog FILE] [--online]` | import exact Git sources into a separate control directory, or verify and refill an existing source lock | yes |
+| `kamotsu update NAME... --catalog FILE (--preview \| --apply DIGEST) [--online]` | review an update of the named packages, holding every other pin, or apply the reviewed proposal | yes |
 | `kamotsu registry digest FILE` | print the order-independent digest of a local registry snapshot | yes |
 | `kamotsu registry diff OLD NEW` | compare two local snapshots and report additions, changed notices and rewritten records | yes |
-| `kamotsu fetch --index FILE [--root NAME] [--version RANGE] [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... [--online]` | select versions for a new root, or verify and refill the existing selection | yes |
-| `kamotsu update NAME --index FILE [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... (--preview \| --apply DIGEST) [--online]` | review or apply a targeted registry update | yes |
+| `kamotsu fetch --index FILE [--root NAME] [--version RANGE] [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... [--online]` | select registry versions for the editable package in the directory, or use `--root` in a separate pinned control directory. A first selection requires `--expect-index`. Replay preserves the lock | yes |
+| `kamotsu update NAME... --index FILE [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... (--preview \| --apply DIGEST) [--online]` | review or apply a registry update of the named packages, holding every other pin | yes |
+| `kamotsu update [NAME...] --index FILE [--expect-index DIGEST] [--previous-index OLD] [--pin NAME=VERSION]... (--preview \| --apply DIGEST) [--online]` | in an editable root: reconcile the lock with changed manifest requests and move the named packages, holding every other pin that the requests still admit | yes |
+| `kamotsu update … (--preview \| --apply DIGEST) --cert-dir DIR` | label each changed package from the compatibility certificates under `DIR` instead of the control directory's `target/kamotsu/compat/v1` (§3.1, "Compatibility labels and update policy") | yes |
 | `kamotsu bundle export DIR` | export the full pinned source graph to a new directory | yes |
 | `kamotsu bundle verify DIR [--expect-source-lock DIGEST]` | rehash a portable bundle, check manifest edges and report the linked source tree and Core digest | yes |
 | `kamotsu plan\|build --workspace [--member <path>]...` | plan or build the selected workspace members with their individual package settings | yes |
@@ -149,7 +151,8 @@ that the bytes do (JSON `release-divergent`, `difference`: `permissions` or `con
 The recovery is the one above.
 
 Kamotsu publishes the generation by renaming a fresh symbolic link over `target/release`.
-The success report gives both this link and the immutable generation path. A switch
+The success report gives both this link and the immutable generation path, and the
+digest of the source lock that a version 2 or 3 certificate binds (§6.2). A switch
 keeps the generation previously named by the link and removes older generations.
 Republishing the current generation leaves its predecessor in place. A reader that
 needs the bytes beyond the next switch can copy the generation.
@@ -383,6 +386,204 @@ the producer uses the embedded `makoto-linear/3` checker.
 `kamotsu explain` replays nothing: the status it shows is what the lock records for the
 regenerated goal digest, or that the entry is stale or missing.
 
+<!-- milestone 8, package B: frozen closures and `test --bounds` -->
+### 2.4 Frozen closures and floor tests
+
+**Frozen closures.** A comparison or a floor test needs a closure that nothing re-reads or
+re-resolves. Kamotsu captures one rooted source graph once and compiles those buffers through
+the ordinary linked compilation (§3.1): one package per name, one owner per module, each
+package checked with its own dependencies and grants, declared generator outputs reproduced
+from the captured inputs.
+
+| Input directory | Captured |
+| --- | --- |
+| editable, no source lock | the root and every package reachable by path declarations; a registry declaration needs a selection |
+| editable, format 3 lock | the editable closure checked against the lock, and each selected object rehashed with its version and edges |
+| pinned control directory, bundle or release `<name>.sources` | the canonical format 1 or 2 lock and its authenticated reachable objects |
+| any of these with a pinned subject `NAME` | the subgraph of the lock reachable from `NAME` along its recorded edges, rooted at `NAME`, with the exact pins and versions; a format 3 lock needs only itself and that pinned subgraph, not the editable root's manifest |
+
+A URL, bare coordinates, a registry range, a file (an artifact or an Ofuda), any path in or
+under an object store entry `objects/<64 lowercase hex digits>` (with or without a lock beside
+the store), a manifest beside a format 1 or 2 lock, an object store of a pinned lock that is
+not an ordinary directory (as `bundle verify` checks it), missing or inconsistent sources and
+an unsupported edition are refused. A subject is refused when it is editable or absent, or
+when the lock's recorded edges do not reach it from the lock's root or, in format 3, from one
+of its editable packages; that check reads only the lock. The capture uses the ordinary
+package scan, which reads `Kamotsu.lock` wherever a package has one; those bytes enter no
+closure identity, and only the root's are used, by `test --bounds` for admission.
+
+The closure record is `{root, kind, version, nodes}`. `kind` is `binary` or `library`.
+Each node, sorted by name, is `{name, version, source, policy, modules, edges}`: `source` is
+the package's source digest (its compiler-read snapshot without `Kamotsu.lock`, with the
+generator tool and inputs), `policy` the digest of its resolved package policy, `modules`
+its owned modules, and `edges` its decoded requests, `["path", target]` without the path
+text or `["registry", range]` without the registry name. The closure identity is
+`H("makoto.compat-closure.v1", record)`, where `H(tag, v)` is the source digest of the
+canonical JSON of `[tag, v]`. No lock digest, index digest, registry name, lock format, Git
+pin, proof lock or directory enters it: two projections of one subgraph from any lock format
+or index, and an editable directory holding the same compiler-read files, have one identity,
+and relocating the tree changes nothing. A changed source, version, policy, owned module or
+edge anywhere in the closure changes it.
+
+**`kamotsu test --bounds [--index FILE [--expect-index DIGEST]] [--pin NAME=VERSION]...`**
+checks and tests the root at the floor of each direct registry range of its own manifest,
+one range at a time in package-name order (case `one/NAME`) and then all together (case
+`joint`). A path declaration advertises no range. The floor of a range is its inclusive
+declared stable endpoint:
+
+| Range form | Floor |
+| --- | --- |
+| bare or `^`, `~`, `=`, `>=`, a numeric-prefix wildcard | the stated version with omitted components zero: `1`, `^0.2`, `~1.4`, `=2.3` and `1.2.*` give `1.0.0`, `0.2.0`, `1.4.0`, `2.3.0` and `1.2.0` |
+| `*`, an upper bound, a strict `>`, a prerelease endpoint | none: no successor is invented and no index entry is chosen |
+| a comma conjunction | its greatest endpoint, which must fit `u32` and satisfy the whole range; otherwise none |
+
+A range without a floor, or whose floor is not a non-yanked release of the index (also when
+the active lock holds it), fails each case that forces it at stage `floor` with `K0508`.
+
+With one or more ranges the root needs its active selection and `--index` with that
+selection's index: its registry and digest must match the lock, as must `--expect-index` when
+given, and every locked record must still be in it. A start that fails these checks, for
+example because a record of the active lock is not in the index, is a start error (`K0003`,
+exit 1) before any case; `K0508` at stage `floor` is for a floor of a valid starting
+selection. A `--pin` that names an editable package of the closure is refused the same way,
+because an editable name is not a pin (D-107). Each case solves afresh offline with the
+ordinary resolver. Its exact pins are its floors and every `--pin`; a `--pin` that differs
+from a forced floor fails the case. A format 2 root keeps its version and Git pin. A package
+that a path declaration of a selected package reaches, and that neither a root range nor a
+pin reaches, keeps its starting version and pin, also when a range from another package
+reaches it too and when the path edge appears only after another candidate was chosen;
+without a starting binding the case fails with `K0509` and names `--pin NAME=VERSION`.
+Everything else is chosen newest non-yanked release first, with backtracking; a locked
+package's exact starting release stays a candidate even when yanked, and a completed
+selection may keep a yanked release only where it holds it as above (or as the pinned root),
+so the search order never decides whether a held yanked release survives. A starting package
+or a `--pin` that the case does not reach imposes nothing. A release missing from the object
+store comes from the local Git checkout beside the index file and is authenticated as `fetch`
+does; nothing uses the network. A missing Git executable fails the case at `resolve` with
+exit 1, as `fetch` and `update` report it.
+
+Each solved case's canonical lock is written, before compiling, to
+`target/kamotsu/bounds/v1/<run>/one/<hex>/Kamotsu.sources.lock` (`<hex>` is the lowercase
+hexadecimal of the package name's bytes) or `…/<run>/joint/Kamotsu.sources.lock`. The bytes
+are staged in a private directory beside the file and linked to its name, which never
+replaces a file there: a file that an earlier or a concurrent run published must hold the same
+bytes, or the case fails with `K0509`. `<run>` is the hexadecimal of
+`H("makoto.bounds-run.v1", [closure, source_lock, index, proof_lock, toolchain_build, pins])`,
+with the root's frozen closure identity, the digest of the active `Kamotsu.sources.lock`, the
+index digest, the digest of the root's `Kamotsu.lock`, the toolchain build digest and the
+`--pin` map, absent values `null`; two selections of one compiled closure with different pins
+or root request run in different directories. The case then compiles the graph
+reconstructed from exactly that lock and the buffers frozen once (the editable packages, and
+for a pinned root the root's `Kamotsu.lock` bytes captured with the closure, which the case
+does not read again), checks that its selection digest is the written file's, admits the
+package with ordinary compiler checking and runs its tests and examples in the interpreter. A
+failure there is `K0510` at stage `check` or `test`. Every case runs, also after a failure.
+Neither `Kamotsu.sources.lock` nor `Kamotsu.lock` is written.
+
+A root without direct ranges takes no `--index`, `--expect-index` or `--pin`: it checks and
+tests its active selection once as `joint`, which records that lock (format 1, 2 or 3) or, for
+a root without a source lock, `null`.
+
+Each case gives a `bounds_case` record: `case` (`one` or `joint`), `package` (null for
+`joint`), `floors` (each forced package's floor, or null), `lock` (the digest of the written
+file) and `lock_path` (both null when unsolved and for a root without a source lock), `stage`
+(`floor`, `resolve`, `check`, `test` or `done`), `passed` and `reason`. A `bounds` record
+closes the run: `root`, `run`, `index`, `cases` (the count), `passed` and `closure`. The exit
+status is 0 when every case passes, 3 when every failure is infrastructure, and 1 otherwise;
+status 3 is for unavailable proof or native infrastructure that check and test report.
+`--native`, `--replace`, workspace selection and plan approval are usage errors; usage errors
+from the argument parser print the usual help, as for every other command.
+<!-- end milestone 8, package B -->
+
+<!-- milestone 8, package C: compatibility certificates -->
+### 2.5 Compatibility certificates
+
+```text
+kamotsu [--package CONTROL] compat --from OLD --to NEW [--subject NAME] [--cert-dir DIR]
+kamotsu [--package CONTROL] compat --from OLD --to NEW [--subject NAME] --replay CERT
+```
+
+`compatible` certifies that every client that type-checks and proves against OLD
+does so against NEW, with one exception. A client's own `example` naming a subject
+function can cease to hold when NEW narrows its allowed outcomes. Replay derives
+`narrowed` from the supplied evidence. A retained public executable function is
+listed when its outcome required comparison and the record lacks a complete proof
+of equivalence on OLD-admissible inputs. NEW must still preserve OLD's sealed
+examples of publicly nameable targets and the binary entry. Examples of private
+targets participate in ordinary compilation.
+
+OLD and NEW are local directories relative to the invocation directory. Both must
+freeze under §2.4 and independently pass the front end. Their root names must agree.
+Same-version edits are valid. `--subject NAME` compares the two pinned subgraphs rooted
+at NAME. CONTROL selects the default certificate directory. The comparison uses the
+installed `makoto-linear/3` replay profile independently of either package's proof
+profile preference. The command leaves both proof locks and source selections intact.
+
+| Verdict | Required checks |
+| --- | --- |
+| `compatible` | Both ordinary compilations admit their definitions, replay all obligations with empty assumption ledgers and pass compiler and source-specification policy. Every old structural commitment is preserved. Each changed semantic commitment has replayed preservation evidence. |
+| `incompatible`, structural | Both sides pass the front end. Regenerating the comparison exhibits the recorded break, such as an old public field becoming hidden, an additional owner grant or a weakened policy. This certificate has no proof rows and can issue even when OLD has an open obligation. |
+| `incompatible`, semantic | OLD qualifies in full. NEW admits its definitions, has an empty ledger and replays the obligations of specification functions, refinements and constants and the declaration obligations of functions and lemmas. A closed public counterexample replays with its antecedents and definedness guards. An open executable caller in NEW cannot mask that counterexample. |
+| `unknown` | No break was established and at least one required check remains open. The command names the item, rule, goal when available, and reason. It issues no certificate. |
+
+Comparison includes transitive exports, owned modules, strict dependency opt-ins and
+public dependency promises. A client can name a module with `mod m;` even if all its
+items are private, so removing it or changing its owner breaks that commitment.
+The comparison checks declared effects of private functions and tests
+as well as exports, grants by owner, and owners a public transparent alias requires
+a strict client to declare. Resolved stage, example minima, obligation families,
+empty-ledger, verified-dependency, sealed-contract, sequential-execution and
+capability requirements can only strengthen. Compiler and source policy must still
+be attainable on both sides for green. Reviewers, kernel lists and rebuild requirements
+remain in the captured policy for release verification. A retained regular function
+continues to count towards source policy if NEW marks it as a test. Each retained
+public regular function must keep its proved example counts. NEW's whole closure must
+also meet OLD's attained positive and non-exempt negative minima, including for
+newly regular functions. An empty OLD group must stay empty. If every OLD public
+contract was sealed, NEW must preserve that coverage. A policy regression alone yields `unknown`.
+
+For functions and lemmas, every old entry must still be admissible and every allowed
+new outcome on those entries must satisfy OLD's guarantees. Outcomes include the
+result and all final mutable referents. A changed public specification function must
+unfold to the same value even through private helpers. Changed observable type
+membership and old sealed observations have their own obligations. A hidden layout
+with no established correspondence, a change between refinements of a shared base,
+a changed recursive definition, unsupported carrier transport, an exhausted proof
+or witness search, or a package requiring Lean may yield `unknown`. Failure of an
+auxiliary proof or a source policy also leaves the comparison open.
+
+The `compat` record includes `package`, the directional closure digests `from` and
+`to`, `baseline`, `verdict`, `added_modules`, `narrowed`, `break`, `open`,
+`certificate` and `replayed`. A certified label with added modules does not promise
+that a consuming root still resolves. Its ordinary `check` repeats the module
+collision check in the consumer's own closure.
+
+The canonical certificate has schema `makoto.compat-certificate.v1` and checker
+`kamotsu-r15/1`. It includes both full closure records, the installed toolchain,
+phase bases and ordered `[phase, id, goal_digest, evidence_digest]` rows. The
+baseline is `H("makoto.compat-baseline.v1", [oldClosureID, oldRoot, oldVersion,
+oldPolicyDigest, oldInterfaceRecords, oldOrdinaryBase, "source-substitution/1"])`.
+The certificate identity is `H("makoto.compat-certificate.v1", record)`, using
+§2.4's canonical digest framing. A semantic break also records the failing
+public goal and its bindings in binder order. The record is limited to 8 MiB.
+A machine-integer binding allows 39 decimal digits and an optional minus sign,
+enough for every machine word. An `int` or `nat` binding allows 1,024.
+
+Issuance atomically publishes `DIR/<oldHex>/<newHex>/<certHex>/record.json` and
+its `evidence/` after replay. DIR defaults to `CONTROL/target/kamotsu/compat/v1`,
+with CONTROL defaulting to the working directory. A crash can leave an unused
+`DIR/run-<pid>-<n>/`. Extra files such as `.DS_Store` inside a certificate invalidate
+it, and a conflicting directory at its digest must be removed before reissuing.
+`--replay` takes the path to `record.json`. The verifier reconstructs the frozen
+closures, baseline, toolchain, break or preservation claim, proof bases and
+required rows. It verifies the supplied
+evidence in regenerated goal order. Exit status is 0 for compatible, 1 for a
+checked break or rejected input or certificate, 2 for usage, and 3 for unknown
+or unavailable infrastructure. `--replace`, workspace selection and plan approval
+are usage errors. `kamotsu explain` describes `K0010`, `K0011`, `K0209`, `K0210`
+and `K0211`.
+<!-- end milestone 8, package C -->
+
 ## 3. `Kamotsu.toml`
 
 ```toml
@@ -390,12 +591,14 @@ regenerated goal digest, or that the entry is stale or missing.
 name = "ledger"
 version = "0.1.0"
 edition = "2027"
+strict_dependencies = true  # optional, default false: name only declared packages (§3.2)
 
 [toolchain]
 makoto = "0.1.0"            # exact; a different toolchain is a different build
 proof_profile = "makoto-linear/3" # optional, written by kamotsu new
 
 [dependencies]              # optional relative path source libraries
+word = { path = "../word", visibility = "public" } # visibility only with strict_dependencies
 
 [verification]              # the publisher's declared policy; see §5.2
 memory_safety = "required"
@@ -529,9 +732,15 @@ including files outside the compiler inventory.
 
 `DIR/Kamotsu.sources.lock` records those pins and their manifest edges. Each compiler
 load checks them against the bytes in `DIR/objects/`. An ordinary build can run with
-Git absent. A targeted update reports its starting lock, proposed lock and proposal
-digest. Apply it by supplying the proposal digest to `--apply`; changes to the
-reviewed starting lock or proposal require another preview.
+Git absent. `update` names one or more pinned packages, and only their pins may
+change. Kamotsu keeps every other reached pin as the lock holds it and consults the
+catalog only for the named packages and the packages they newly introduce. Two
+packages whose new commits exchange module ownership therefore update only together.
+A name given twice, a name outside the lock and a named package that the proposed
+graph no longer reaches are refused. The preview reports its starting lock, proposed
+lock, the outcome for each named package, the packages it introduces and drops, and
+the proposal digest. Apply it by supplying the proposal digest to `--apply`; changes
+to the reviewed starting lock or proposal require another preview.
 
 Pinned releases ship a `<name>.sources/` directory alongside the artifact, Ofuda,
 and evidence. Version 2 of the Ofuda binds the canonical source lock digest in
@@ -634,9 +843,9 @@ Every supplied pin must occur in the resulting selection at its exact version an
 satisfy all declared ranges. Repeat `--pin` to constrain more than one package.
 An unbound path stops resolution even if there is one eligible version or a transitive
 package declares a range. The refusal shows the declaration routes and eligible
-versions. Updating the path target releases its held version, so a target without
-a root range needs an explicit pin. The lock, `plan` and `why` retain the original
-path declaration.
+versions. Naming the path target in an update releases its held version, so a target
+without a root range needs an explicit pin whatever else the update names. The lock,
+`plan` and `why` retain the original path declaration.
 
 Kamotsu tries eligible versions in descending numeric order. An unavailable candidate
 stops resolution until its objects can be acquired, for example from a local checkout
@@ -646,8 +855,44 @@ a manifest requires another Makoto toolchain, a dependency is a binary, or two p
 claim the same module. A binary root's local source modules count toward this check.
 Successful fetches and update previews report each bypassed candidate with its version
 and reason. Update proposals include these reasons and label every version downgrade.
-A targeted update holds other reachable locked releases fixed, including yanked releases.
 A failed resolution preserves the previous source lock.
+
+Every declaration of a package in a registry root must name the supplied index's
+registry. When requests for one package name different registries, or another
+registry than the index's, the report lists every request for that package: the
+declaring manifest, the registry, the range and the route from the root. During
+resolution it also gives the line and column of each declaration. A request in the
+root manifest or in a held release refuses the resolution.
+A request in the manifest of an authenticated candidate bypasses that candidate, and
+the bypass is reported like the others.
+
+`update` releases exactly the named packages, and Kamotsu fixes that set before it
+reads any candidate. Every other locked package that the new selection reaches keeps
+its version and pin, including a yanked release. A package leaves the lock only when
+no selected manifest declares it any more. A named package that the new selection
+would drop is refused, because the result would not contain what the operator asked
+to update. When a newer release of a named package needs a held package to move,
+Kamotsu leaves the held package where it is. It selects an intermediate release that
+the held packages admit, or refuses the update when the named package could only
+stay at its locked release. In both cases the report names the release not taken,
+the held package and version, and the declaration that needs it to move, so that
+package can be named too. If `a@2` requires `b ^2` and `a@1` requires `b ^1`,
+`update a` and `update b` are each refused, and `update a b` moves both. A
+range in the root manifest is the root's own request and never counts as held: a
+release it excludes is reported and the update proceeds.
+
+For each named package the preview says whether it moved or kept its release, and
+lists every newer release it did not take with one of three reasons: excluded by a
+range that the root, a selected manifest or an operator pin declares; bypassed after
+authentication; or yanked. A release that fails only because the releases it needs are
+bypassed is itself bypassed, and its reason names them; a range or a held release on
+its branch makes it excluded. Kamotsu says that nothing would change only when the
+proposed lock has the same bytes as the starting lock. A newer snapshot with every
+version unchanged is a change, and the preview shows both index digests. Proposals
+use the record `makoto.source-update.v3`, which sorts the names so that their order
+on the command line has no effect and binds the compatibility labels and the update
+policy ("Compatibility labels and update policy" below). A digest reviewed under
+`makoto.source-update.v1` or `v2` no longer applies; preview again.
 
 `audit --index FILE` checks each locked pin in the supplied snapshot before auditing
 capabilities and the assumption ledger. A yanked, advised or unknown release produces
@@ -659,6 +904,294 @@ operator pins, bypassed candidates and downgrade labels. Repeat the preview's
 `--previous-index` and `--pin` options when applying its digest.
 
 Source lock format 2 records the registry name, index digest, root requirement, exact selected versions and each manifest edge. Builds and portable verification check the selected versions and requirements against the bundled sources offline. Registry publication and publisher signatures are separate services.
+
+### Editable roots with registry dependencies
+
+Run `kamotsu fetch --index FILE --expect-index DIGEST` in the consuming
+package's directory. Its manifest supplies the root. The command refuses
+`--root` and `--version` there. A project whose reachable declarations are all
+paths needs no source lock.
+
+Fetch reads the root and follows its editable path dependencies relative to each
+declaring manifest. It resolves their registry requests together against the
+named index. Every editable package contributes its name and module ownership
+before the solver tries a release. An authenticated release that would shadow
+an editable module can therefore be bypassed in favor of an older release.
+A name must have one source throughout the graph. Inside a registry package a
+sibling path addresses the logical catalog. On first fetch it needs a registry
+range in the consuming root's manifest or an exact `--pin NAME=VERSION`.
+
+Format 3 of `Kamotsu.sources.lock` records the editable names in sorted order,
+the registry pins and versions, the reviewed index digest and each package's
+decoded source requests. Loading follows the manifests again and checks the
+complete reachable graph against those records. The consuming root owns this
+selection even if an editable dependency has a lock of its own. Acquisition
+happens during fetch. Ordinary commands read editable files in place and rehash
+each selected object under the consuming root's `objects/` directory.
+That subtree and the adjacent source lock are reserved control paths.
+
+Source edits take effect on the next command. Changing a decoded path, registry
+or range requires a new selection: every loading command and `fetch` refuse and
+name `kamotsu update --index FILE --preview`. Changes to TOML layout keep the
+selection valid. A replaying fetch can refill missing objects under the existing selection.
+The source plan binds the canonical lock digest and the logical source inputs,
+so relocating the project and store together preserves the plan.
+
+`kamotsu update [NAME...] --index FILE` in the root's directory reconciles the
+lock with the manifests. It compares two sides. The starting side comes from the
+lock and its authenticated objects alone, so it works after an editable
+directory the lock names has moved or been deleted. The proposed side is the
+editable closure as a first fetch captures it, resolved against the supplied
+index. Without names the command needs a changed source request: one added,
+removed or changed, or a change in the set of editable packages. Otherwise there
+is nothing to reconcile, and the packages to move must be named.
+`strict_dependencies` and `visibility` are manifest policy, not source requests.
+`--catalog` is refused, because format 3 is a registry selection.
+
+The update may move exactly the named pins and every starting pin whose version a
+registry request of an editable package no longer admits. Kamotsu fixes this set
+before it reads a candidate and records the cause of each forced release: the
+declaring package, its manifest location, and the old and new request. Every
+other reached pin keeps its version and Git pin, including a yanked release. A
+pin leaves the lock only when nothing reaches it, and a newly requested package
+is selected as in a first fetch. When the release chosen for a named or forced
+package needs a held pin to move, the update is refused and names that pin, its
+version and the declaration, so that the pin can be named too. If the root
+changes its request for `a` from `^1` to `^2` and `a@2` requires `c ^2`, `update`
+alone is refused and names `c`, and `update c` moves `a` as forced and `c` as
+named. A forced release loses its held binding as a named one does, so a path
+declaration to it inside a registry package needs a range in the root manifest
+or an exact `--pin`.
+
+An update stays in the lock's registry. The supplied index must be of that
+registry, and `--previous-index` checks every starting pin, including the pins
+the update drops. A request for another registry is refused with every request
+for that package; changing registry needs a fresh selection, so remove the lock
+and fetch again. Removing the last registry request leaves a valid lock with no
+pins under the same registry and the proposal's index digest, and a later update
+can add to it.
+
+The proposal is the joint-update record with four additions: the forced releases
+and their causes, every changed request with its manifest path relative to the
+root, the names that changed between editable and registry-selected, and the
+capabilities and policy digest of each editable package. An editable package's
+sources are reviewed in its own checkout, so the proposal does not snapshot
+them. `--apply` recomputes the proposal from the manifests and index on disk and
+acquires nothing: the preview read every object that the same inputs need, so an
+edit made after the preview leaves the lock and the object store unchanged.
+
+For `--replace NAME=PATH`, every incoming registry range must admit the
+replacement's version. An edge from a replacement to an editable dependency
+must resolve to the selected directory. A registry request for an unreplaced
+pin must use a registry, name and range recorded in the lock. A path to a
+pinned sibling is interpreted in the logical catalog. The command traverses
+the resulting graph and prunes packages it no longer reaches.
+
+An editable root can fetch before its generator has created the declared
+outputs. Those outputs reserve their module names during selection. Run
+`generate` to create them before checking or building. The root can also
+refresh its own proof-script headers with `prove`.
+Portable bundles require fully pinned roots. A release of an editable root is a
+version 3 Ofuda, verified in place in the root's directory (§6.2, §6.3).
+
+<!-- milestone 8, package D: compatibility labels and update policy -->
+### Compatibility labels and update policy
+
+Every update preview, of a pinned or an editable root, labels each package whose pin or
+version the proposal changes. A row is made for every name that both the starting and the
+proposed selection hold, pinned or editable, whose Git pin or selected version differs:
+named and forced moves, downgrades, and a move to another commit of the same version alike.
+A move between a registry pin and an editable directory, either way, also has a row. A
+name in only one selection is an introduction or a removal; it keeps its existing record
+and has no row. `introduced` and `dropped` compare the complete selections, pinned and
+editable names together, so a package that moves between a pin and an editable directory
+is listed only under `transitions`. A package that is editable on both sides has no pin
+and no row.
+
+Each side of a row is the frozen closure of the package in that side's actual selection
+(§2.4): the subgraph of the lock reachable from the package, rooted at it, with the exact
+pins and versions, each object rehashed from `objects/`. The starting side needs only the
+lock and its authenticated objects, so it works after an editable directory has moved or
+been deleted. A package that becomes editable takes its proposed side from the buffers the
+update captured: the package and everything it reaches in the proposed graph, never a
+second reading of the directory. A package that was editable has no starting side, because
+the lock records no snapshot of editable sources. A side that cannot be frozen is null, and
+its row is `unchecked` with the reason.
+
+The label comes from the certificates that `kamotsu compat` issued for exactly that
+oriented pair. They are looked up under `DIR/<old>/<new>/`, where `<old>` and `<new>` are
+the hexadecimal closure identities and `DIR` is `--cert-dir DIR` (relative to the
+invocation directory) or, by default, `target/kamotsu/compat/v1` under the control
+directory. Only 64-digit lowercase hexadecimal names are candidates. Replay checks
+up to 16 in digest order. More than 4,096 directory entries yields `unchecked`,
+including when stray files account for the excess.
+
+| Label | Human text | Meaning |
+| --- | --- | --- |
+| `certified_compatible` | certified compatible | a valid certificate says `compatible` |
+| `certified_incompatible` | certified incompatible | a valid certificate says `incompatible` |
+| `unchecked` | unchecked | no valid certificate, an exceeded directory limit, or a side without a closure. `reason` says which. |
+
+All valid certificates must agree. The one with the smallest digest decides and is named
+in `certificate`. Two valid certificates with different verdicts stop the preview with
+`K0211` (`conflicting valid verdicts`). A certificate for the same two releases over
+another transitive selection names other closures and does not label the pair, even when
+it is copied into the pair's directory. An `unchecked` row still carries both closure
+identities, so that the operator can see which pair to certify: `kamotsu compat --from OLD
+--to NEW --subject NAME`, with OLD and NEW pinned control directories of the two
+selections.
+
+A label speaks only about the package's own public commitments. `compatible` allows added
+modules, and a certified label with added modules does not promise that the root still
+resolves: a new module can collide with one that the root or another dependency owns. The
+root's own `check` after the update stays the gate.
+
+The `update` record adds three fields:
+
+- `compatibility`: the rows sorted by package, each `{package, old_version, new_version,
+  from, to, label, certificate, reason}`. A version is the registry selection's, or the
+  authenticated manifest version for an exact catalog. `from` and `to` are closure
+  identities. An unavailable value is null, and `reason` is null for a certified label.
+- `require_certified`: the update policy below.
+- `apply_allowed`: whether that policy admits the proposal.
+
+The proposal digest is `H("makoto.source-update.v3", review)` over the whole review, these
+fields included, computed before `proposal_digest` and `applied` are added. `proof_impact`
+stays `"pending"`. The human preview prints `Compatibility NAME OLD → NEW  LABEL` with the
+deciding certificate or the reason, then `closures FROM → TO`; `editable` stands for an old
+version that was not recorded and `unavailable` for a missing closure.
+
+**`[updates]`.** A consuming root can require certified compatibility for its updates in
+its own `Kotowari.toml`:
+
+```toml
+[updates]
+require_certified = true   # default false
+```
+
+The table is not package policy. Kamotsu reads it into a separate update policy and only
+from the consuming root: from the root's file as the update captures it for an editable
+root, and from the files of both endpoints when a pinned root itself moves, where either
+requirement applies. It is never composed with a dependency's policy and never enters the
+package policy, its digest or an Ofuda; a dependency's `[updates]` has no effect. A
+verifier policy that contains it is refused with `O0202`. The file is still a
+`Kotowari.toml`, in which an absent key takes the strict value (§5.1): a root that had no
+`Kotowari.toml` and adds one only for `[updates]` also takes on the strict package policy.
+An unknown key in the table and a value that is not a Boolean are errors. An editable
+root's update reports them, and a file that is not UTF-8, with the code and location that
+`check` gives.
+
+Under `require_certified = true` the preview still succeeds, with exit status 0 and
+`apply_allowed: false` when a row is not `certified_compatible`. `--apply` first recomputes
+the rows, replays the certificates, and recomputes the policy decision and the proposal.
+The digest covers every row's label and deciding certificate, the policy decision and the
+starting lock, so a digest reviewed under v2, a removed or replaced deciding certificate, a
+changed `require_certified` or a changed starting lock gives another digest, and the apply is
+refused. When the digest matches and a row is not `certified_compatible`, the apply is
+refused before anything is installed, with one `K0012` per such row, `update requires
+certified compatibility for NAME: LABEL`, and exit status 1. Each `K0012` points at the
+deciding `require_certified` key, by the logical path `Kotowari.toml` of the root's file.
+When a pinned root moves, the first endpoint that requires certification decides, the
+starting one before the proposed one, and a note names it. That location is in neither
+the record nor the digest. Both locks keep their bytes. Sources fetched to compute the
+proposal stay in the content-addressed object store, exactly as after a preview, and no
+lock names them. A proposal without rows, for example one that only introduces or removes
+packages, is admitted. `fetch` keeps its own selection rules.
+<!-- end milestone 8, package D -->
+
+### 3.2 Declared references and edge visibility
+
+The compiler links every module of the closure, so without a rule a package could name a
+module of a transitive dependency, and a later release of the package in between could
+drop it. A package opts in to R14 with `[package] strict_dependencies = true` (default
+`false`). A dependency of a strict package can then say who may see it:
+
+```toml
+[package]
+name = "packet"
+version = "0.1.0"
+edition = "2027"
+strict_dependencies = true
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["packet"]
+
+[dependencies]
+wire = { path = "../wire", visibility = "public" }   # appears in the public surface
+sha2 = { registry = "example", version = "~0.1" }    # private, the default
+```
+
+`visibility` is `"public"` or `"private"`, beside `path` or beside `registry` and
+`version`. Any other value is a manifest error, and so is `visibility` in a manifest that
+is not strict, because there it would change nothing. Both keys are covered by the
+manifest bytes that the plan already binds; they are not written into source locks.
+
+**Declared references (`K0008`).** Every name written in the `.mkt` files of a strict
+package P (implementation, spec and proof files) that resolves to an item owned by another
+package Q requires Q in P's `[dependencies]`, with either visibility. Such names are `mod q;`
+for a linked module, `use q::x;`, a qualified `q::x` in any position (expressions, types,
+patterns, struct literals, contracts, specifications, proofs, examples, proof hints) and an
+unqualified name imported from Q. Selecting a field or variant of a value, an inferred type,
+a built-in and anything the compiler supplies are not references. The diagnostic is at the
+reference and names the item, its owner, the manifest that should declare it and the route
+of declared edges that links the owner today, for example `p → b → q`. One diagnostic
+stands for every occurrence in one module that names one package, and its note gives the count.
+
+**Edge visibility (`K0009`).** Every package Q other than P that owns something in P's public
+surface must be declared by P with `visibility = "public"`. The public surface is what a
+module of another package can come to depend on:
+
+- all of every spec file: each item, public or private, each `use`, and each example;
+- the declaration of every `pub` item of the implementation and proof files: a function's
+  parameter and result types, modes, ghost parameters, `requires`, `ensures`, `decreases`
+  and effects; a specification function's signature, `decreases` and body; a lemma's or
+  axiom's parameters and clauses; every field of a struct, private ones included; the
+  variants of an enum; the target of an alias; the base and predicate of a refinement; the
+  type and written initializer of a constant;
+- P's own definitions that those reach, transitively, private ones included: types with all
+  fields, aliases, refinement predicates, specification function bodies and constant
+  initializers, including constant expressions inside types such as array lengths.
+
+The body of an executable function, the proof steps of a lemma and an example in an
+implementation file are not surface; only the declared-reference rule applies to them. An
+item of another package is recorded with its owner and not opened, since its own package's
+check covers its definition. A transparent alias of another package is that package's item
+too, because a release that changes its target changes P's surface, so it is recorded, and it
+is also followed to its target wherever that is defined. If strict P has
+`pub type Packet = q::Wire;` and Q has `pub type Wire = r::Token;`, P must declare both `q`
+and `r` public, although it never writes `r`. The diagnostic for `r` at `Packet` gives the
+route `p::Packet → q::Wire → r::Token`, and each diagnostic gives the remedy: declare the
+owner with `visibility = "public"`, or take the item out of the public declaration.
+
+Both diagnostics name the manifest that should change. When the package was read from a
+pinned object, the consumer cannot edit that manifest, so the diagnostic names a release of
+the package as the place for the change.
+
+Ownership comes from the selected manifests: a library's `[library] modules`, and a binary
+root's own source modules. Each package is judged in its own compilation against its own
+closure, so a library that every consumer compiles again is judged once. The rules apply
+to a strict package wherever it is compiled, as a root or as a dependency, editable or
+pinned, in `check`, `build`, `test`, `run`, `prove`, a release and `verify`; a consumer that
+does not opt in still receives the errors of its strict dependencies. The findings of every
+strict package in the graph are reported together.
+
+**Measuring.** `kamotsu check --strict-dependencies` applies both rules to every package of
+the root's graph as if each had opted in, with private edges where a manifest does not say
+otherwise. The real manifests are validated first. Findings do not stop the run: every
+package whose dependencies could be checked is measured, and a package that could not be
+checked is listed with the reason. Ordinary check failures are reported as diagnostics,
+separately from the findings. Findings are grouped by rule, referring package and module,
+and target package, each with its first occurrence by logical path and position and its
+count of occurrences, in the same order in human and JSON output. A summary gives the
+packages enumerated, measured and not measured, the findings per rule, and per package the
+number of stored proof scripts under `proofs/` that were not examined; this release does not
+examine them. Then the root is checked as by `kamotsu check`, unless a package that opted
+in has findings, which `kamotsu check` refuses. The exit status is 1 when there is a
+finding, when a package could not be measured, or when the check fails.
+`kamotsu explain K0008` and `kamotsu explain K0009` describe the two rules.
 
 ## 4. `Kamotsu.lock`
 
@@ -753,6 +1286,12 @@ verification enforces by comparing toolchain identities; a non-empty list additi
 requires membership, and two lists compose by intersection (disjoint lists accept nothing).
 `reviewers` is meaningful only in a verifier policy and is an error in a package's own file.
 
+<!-- milestone 8, package D: `[updates]` -->
+A package's own file may also hold `[updates] require_certified`. It is the update policy of
+a consuming root, read only by `kamotsu update` and never part of the package policy (§3.1,
+"Compatibility labels and update policy"). A verifier policy that contains it is refused.
+<!-- end milestone 8, package D -->
+
 Ordinary compilation enforces the package and dependency requirements for the assurance
 stage, accepted kernel builds, capability ceilings and public specifications. Each
 kernel contributing a proof must be allowed by the linked policies. Release and independent
@@ -833,9 +1372,29 @@ The structured preimages, each as canonical JSON:
 
 ### 6.2 Contents
 
-The example shows a version 1 certificate for an editable package. A pinned
-release sets `ofuda` to `2` and adds the required digest `sources.lock`.
-Both versions use the same linked inventory, proof records and artifact fields.
+The example shows a version 1 certificate. The format version `ofuda` is the
+certificate's source mode: it says where a verifier takes the linked sources from.
+
+| `ofuda` | Released from | `sources.lock` | Verified from |
+| --- | --- | --- | --- |
+| `1` | an editable tree without a source lock | absent | the package directory |
+| `2` | a pinned root (source lock format 1 or 2) | required | the portable `<name>.sources/` sidecar |
+| `3` | an editable root with a locked registry selection (source lock format 3) | required | the root's directory, in place |
+
+The source lock the build loaded decides the version; no option chooses it.
+`sources.lock` is the digest of that lock's canonical bytes. All three versions use
+the same linked inventory, proof records and artifact fields. A version 2 and a
+version 3 certificate with the same lock digest are different certificates, because
+they are verified from different places.
+
+A version 3 certificate binds the bytes of every linked source file: the root's, its
+path dependencies' and its registry packages'. Through the lock digest it also binds,
+for the registry packages, the registry, the index snapshot, the versions, the Git
+origins, the commits and the tracked-tree digests. It does not bind where the root
+and its path dependencies came from: they are verified as the bytes present in the
+checkout. It is not portable: a verifier needs the checkout, its source lock and its
+objects. Publishing a package freezes its root as an exact source object; that is a
+later milestone.
 
 ```jsonc
 {
@@ -928,10 +1487,25 @@ is rejected. The evidence bundle, by contrast, admits nothing but its evidence f
 
 ### 6.3 Independent verification
 
-`kamotsu verify <ofuda> <artifact> [--policy P]` checks one immutable source snapshot.
-Version 1 reads the local package. Version 2 reads the accompanying source bundle,
-checks its lock against the certificate and any supplied `--expect-source-lock`,
-and rehashes the objects before compilation. The following steps apply to both formats.
+`kamotsu verify <ofuda> <artifact> [--policy P] [--expect-source-lock DIGEST]` checks
+one immutable source snapshot. Step 2 takes the sources from where the certificate's
+version says they are. Before anything is compiled, it refuses a source selection the
+certificate does not bind:
+
+- Version 1 reads the package in the invocation directory. A directory with a source
+  lock is refused, because that lock selects sources the certificate does not bind.
+- Version 2 reads the accompanying `<name>.sources/` bundle, checks its lock against the
+  certificate and rehashes its objects. A source lock in the invocation directory must
+  be the bound one, so the certificate is refused in an editable root.
+- Version 3 reads the editable root in the invocation directory. The directory must
+  have a `Kamotsu.sources.lock`, that lock must be format 3, and its digest must be the
+  certificate's. Kamotsu then loads the root as every command does: editable files in
+  place, every object rehashed against its pin. It never reads a sidecar and never
+  uses the network.
+
+`--expect-source-lock` must name the lock the certificate binds; a version 1
+certificate binds none. Each refusal names the condition that failed, with both
+digests where there are two. The following steps apply to every version.
 
 1. **Decode** the Ofuda strictly.
 2. **Inventory the sources by its own rules**, never from the Ofuda's file list: the

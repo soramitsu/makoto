@@ -44,6 +44,11 @@ pub const TOOLCHAIN_MISMATCH: &str = "O0101";
 
 /// `reviewers` appears in a package policy; it belongs to the verifier policy only.
 pub const REVIEWERS_IN_PACKAGE_POLICY: &str = "O0201";
+// -- `[updates]` (milestone 8, package D) --
+/// `[updates]` appears in a verifier policy; it belongs to a consuming root's own
+/// `Kotowari.toml`, where it governs `kamotsu update` and nothing else.
+pub const UPDATES_IN_VERIFIER_POLICY: &str = "O0202";
+// -- end `[updates]` --
 
 // ---- O03xx: lock --------------------------------------------------------------------------
 

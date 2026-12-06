@@ -514,6 +514,509 @@ project owner.
   without Xcode would still report a pass. The older `require_tools!` skips in other
   test targets remain and are listed as a follow-up.
 
+- **D-84. Fix the releasable set before the search.** `update` releases exactly the
+  named packages, each a pin of the starting lock. Every other reached pin keeps its
+  registry, version, origin, commit and tracked-tree digest, and a pin leaves the lock
+  only when no selected manifest declares it. Candidate manifests, search order and
+  `--pin` cannot enlarge the set, so naming more packages never moves a package nobody
+  named. A named package that the proposed selection drops is refused, because the
+  result would not contain what the operator asked to update.
+
+- **D-85. Report a held package that blocks a target.** When a target's newer release
+  needs a held package to move, the update keeps the held package. Kamotsu takes an
+  admissible intermediate release, or refuses when the target could only stay at its
+  locked release. The report names the release not taken, the held package and version
+  and the declaration that needs it to move. A block arises when the held package
+  fails the accumulated ranges while the index offers a release that satisfies them,
+  or when only declarations of held, non-root manifests exclude the newer release of
+  the target. A range in the root manifest is the root's own request. It excludes
+  releases but never blocks an update.
+
+- **D-86. Distinguish three reasons for a release not taken.** A newer release is
+  excluded by a range, bypassed after authentication under R8, or yanked. A release
+  whose branch fails only through R8 rejections, its own or deeper ones, is bypassed,
+  because no range, pin or named package admits it. Any range conflict or held
+  release on the branch makes it excluded. Refusals and update previews label each
+  reason. The fetch record keeps its existing `bypassed` list so that fetch output
+  and digests stay unchanged. Update proposals keep the R8 bypasses in `bypassed` and
+  list range exclusions in `excluded`.
+
+- **D-87. Version update proposals as `makoto.source-update.v2`.** The proposal sorts
+  the named packages and reports a per-target outcome along with the introduced and
+  dropped packages. Kamotsu says that nothing would change only when the proposed lock
+  has the same bytes as the starting lock. A new index snapshot with unchanged versions
+  is a change, and the preview shows both index digests. A digest reviewed under v1 no
+  longer applies, and `--apply` still recomputes the proposal and compares it with the
+  starting lock before it writes.
+
+- **D-88. Name every request in a registry conflict.** When requests for one package
+  disagree about the registry, the report lists each request with its declaring
+  manifest, registry, range or path, and its route from the root. During resolution
+  each request also gives its line and column.
+  Kamotsu keeps collecting declarations from the other bound packages before it
+  reports, so both parent orders give the same list. A foreign request in the root
+  manifest or in a held release refuses the resolution. A foreign request in an
+  authenticated candidate bypasses that candidate under R8, and an older candidate
+  may be selected.
+
+- **D-89. Observe references where access is decided.** R14 (ch. 05 §3.2) reads
+  what the front end resolved, not Core, which has erased aliases and inlined
+  constants. `Env::check_access`, through which every item path and `use` passes,
+  records each allowed occurrence once by its span and target, including
+  resolutions run quietly for type probing and lazy definitions forced again.
+  The loader contributes the root's `mod` items. The record is kept apart from the
+  module edges, spec dependencies and interface uses, so the cycle check, interface
+  digests and Core of every package are unchanged, and nothing the checker decides
+  reads it.
+
+- **D-90. Judge each package in its own compilation.** A library is compiled once
+  against its own closure and again inside every consumer. Its references are
+  judged only in the first, so an occurrence counts once however many roots link
+  it. Ownership comes from `[library] modules` and a binary root's own source
+  modules; a library's compiler-supplied entry belongs to the library.
+
+- **D-91. Report one finding per rule, module and target package.** A module that
+  names one undeclared package twenty times has one problem and one remedy. The
+  diagnostic shows the first occurrence by logical path and position, and a note
+  gives the number of distinct occurrences. An exposure occurrence is a written
+  name in the package and the foreign item it leads to, so two public declarations
+  reaching the same item through one private alias count once.
+
+- **D-92. Finish the graph before refusing on R14.** Enforcement records the
+  findings of each strict package and continues; the run is refused when the root
+  is reached, with every strict package's findings rendered against logical paths
+  (`dependencies/<package>/…`). An ordinary failure later in the graph is reported
+  with the findings gathered so far. An all-strict enforcement run and a
+  measurement of the same graph therefore report the same findings.
+
+- **D-93. Record foreign aliases, and follow them.** An item of another package is
+  recorded with its owner and not opened. An alias of another package is that
+  package's item: a release that redefines it changes P's public surface, so its
+  owner must be public. It is also its target, so the traversal follows it,
+  keeping it in the route, and the target's owner must be public as well. The
+  traversal opens P's own types, aliases, refinements, constants and specification
+  functions, never its functions or lemmas, whose declarations are surface only
+  when public. A specification function's `requires` belongs to its signature.
+
+- **D-94. Measure as records, then check.** `check --strict-dependencies` reports
+  findings as `undeclared-reference` and `private-exposure` records (lines in human
+  output), not as diagnostics, so that they stay separate from ordinary failures. A
+  package whose front end fails, or one of whose dependencies could not be checked,
+  is listed as not measured with that reason; its ordinary diagnostics are shown.
+  Afterwards the root, if it compiled, is checked and proved as by `check`, so a
+  later proof failure follows the findings instead of hiding them. When a package
+  that opted in has findings, the measurement stops there instead, because `check`
+  refuses that graph and must not appear to pass. Stored proof scripts are
+  counted, never called clean.
+
+- **D-95. The consuming directory owns the selection.** The root and its
+  path-reachable editable libraries contribute requests to one solve. A nested
+  source lock cannot choose a second version for part of the graph.
+
+- **D-96. Seed the solver with editable ownership.** Editable packages already
+  own their names and modules, including local modules of a binary root. A
+  declared generator output reserves its module even before the first generation.
+  Testing candidates against these facts lets an older admissible release win.
+  Only the root's ranges and explicit operator pins bind registry sibling paths
+  on a first fetch.
+
+- **D-97. Record source requests as decoded values.** Format 3 records each
+  editable name, each registry pin and every outgoing path or registry request.
+  Comparing these values on load allows TOML formatting changes and detects a
+  change to the reviewed selection. The plan binds the canonical lock digest.
+
+- **D-98. Reserve the consuming root's control paths.** An editable dependency,
+  replacement or generator must acquire its inputs outside the root's object
+  store and source lock. Other packages can use the same filenames for their
+  own files.
+
+- **D-99. Resolve replacement edges in the target's source space.** Editable
+  path targets have captured directories. Pinned path targets have logical
+  catalog names. An unreplaced registry target needs a matching locked request.
+  These identities let the driver check the replacement without acquisition.
+
+- **D-100. Keep portable verification self-contained.** A bundle or release
+  sidecar must describe a fully pinned root. A format 3 lock can name a valid
+  directory outside a bundle, so the verifier rejects it before following paths.
+
+- **D-101. The format version is the source mode, held as a value.** The certificate
+  model records its mode (an editable tree, a pinned root, or an editable root with
+  a registry selection) together with the lock digest that versions 2 and 3 bind,
+  and writes the mode as `ofuda`. Only the loaded source lock decides it. Comparison
+  reports `ofuda` among the source fields. A version 2 and a version 3 certificate
+  with the same lock digest are verified from different places, so they must never
+  be equal; a mode derived from the digest or from the files beside the certificate
+  would let one stand for the other.
+
+- **D-102. Check the selection before compiling, in every direction.** `verify`
+  decides from the certificate's version alone where the sources come from, and at
+  step 2 refuses a selection the certificate does not bind before the front end
+  runs: a version 1 certificate in a directory with any source lock, including one
+  that does not parse; a version 2 certificate beside another lock; a version 3
+  certificate without a format 3 lock of the bound digest. The lock is parsed
+  without the directory layout check, so a pinned lock beside a manifest is reported
+  as the wrong format rather than as an ambiguous directory. A lock replaced between
+  the check and the load is still refused at step 4, because the regenerated
+  certificate takes its mode and digest from the lock the compiler loaded.
+
+- **D-103. Name the bound lock in every release that has one.** The human output
+  and the `release` record give the source lock digest for versions 2 and 3. The
+  version 1 record omits the field rather than writing `null`, so its bytes do not
+  change.
+- **D-104. A declaration forces only the pin it excludes.** A starting pin is
+  released without being named when one registry request of an editable package,
+  naming the lock's registry, does not admit its held version. Every such request
+  is recorded as a cause with the request the lock held for that declarer, or
+  none. Rejected: re-resolving everything a changed declaration reaches, and
+  letting a forced release move the held pins its new release needs. Either would
+  let candidate manifests, the search order or `--pin` decide what moves, so such
+  a conflict refuses the update and names the pin to add.
+
+- **D-105. Review editable packages by reference.** The starting side reads the
+  lock and its pinned objects only, because the editable directories it names may
+  be gone. Source, policy and capability changes are compared over registry pins.
+  Each editable package of the proposed side is listed with its capabilities and
+  policy digest, and each changed request with its manifest path relative to the
+  root, line and column. Rejected: snapshotting editable sources, which are
+  reviewed in their checkouts and have no starting snapshot, and absolute paths,
+  which would tie the digest to the project's location. A layout edit that moves
+  a changed declaration changes the digest.
+
+- **D-106. Applying acquires nothing.** The preview read every object that the
+  same inputs need, so `--apply` refuses before acquiring an object the store
+  lacks. Rejected: acquiring during the recomputation as a format 2 update does,
+  which lets a manifest edited after the preview add objects before the digest
+  comparison refuses. A store pruned between preview and apply is refused the
+  same way; preview again.
+
+- **D-107. Editable names are not pins.** Naming an editable package, or a pin
+  whose name is editable on the proposed side, is refused, and the proposal
+  reports the transition. A starting pin whose name became editable is not held.
+  Rejected: accepting such a name as a no-op, which hides that nothing can move.
+  A manifest whose root name differs from the lock's needs a fresh selection, as
+  a change of registry does, because the lock's root is its identity.
+
+- **D-108. An empty selection is still a selection.** Removing the last registry
+  request yields a format 3 lock with no pins that keeps the registry name and the
+  proposal's index digest. Rejected: refusing it because a path-only root needs no
+  lock, which would force a deleted lock and a fresh fetch when a request returns.
+
+<!-- BEGIN milestone 8 A -->
+
+- **D-110. Compare the resolved declaration closure.** Give each module its
+  selected package owner on each side. Length-frame the normalized typed
+  declarations and their dependency edges before hashing. A retained entry
+  with equal closure digests can reuse the baseline's contract. The interface
+  digest continues to identify the original specification bytes.
+
+- **D-111. Reindex the two logical environments independently.** Preserve
+  recursive calls, private definitions and nominal identities. Render and
+  validate a single proof-only program with a synthetic unit entry. A
+  correspondence between distinct nominal carriers must account for their
+  fields or variants recursively before any value crosses sides.
+
+- **D-112. Identify a witness by its full comparison obligation id.** A single
+  public declaration can have several ordered conclusions with the same class.
+  The id identifies the exact failing conclusion, its binder types and the
+  established prefix that must be proved again in the closed goal. The
+  ensures-equivalence comparison reports narrowing independently of the
+  implications required for compatibility.
+
+- **D-113. An executable function's result type is invariant.** A client can
+  bind `let mut v = get();` and assign `v = 3;` in a loop. At the loop cut,
+  the inferred type of `v` still gives `v < 5` in OLD. Widening the private
+  refinement to `v < 10` loses that proof. The one-way assignment rule accepts
+  this widening because every OLD member remains assignable in NEW. We require
+  equivalent membership in both directions, including the hidden fields of a
+  returned struct. Specification functions produce immutable ghost bindings.
+
+- **D-114. A difference confined to refinement declarations is unknown.**
+  For a parameter, result, public field, alias target or refinement base, strip
+  refinements recursively and retain struct and enum identities. If the source
+  types differ but those bases agree, a client may still type-check by proving
+  a coercion. The difference alone establishes no break.
+
+- **D-115. Compare a constant's type as clients receive it.** A constant use
+  erases a refinement to its base and applies the same erasure to elements of
+  arrays and options. A private refinement reached only through an erased leaf
+  needs no membership comparison. Struct and enum types retain their identity
+  and remain invariant.
+
+A sealed example must state a well-formed outcome for either polarity. If NEW
+narrows its result type so that an OLD negative example's outcome falls outside
+it, the comparison reports that example as invalidated.
+
+<!-- END milestone 8 A -->
+
+<!-- milestone 8, package B: frozen closures and `test --bounds` (D-120 to D-128) -->
+- **D-120. A closure is identified by what is compiled.** The closure record holds,
+  per package, its version, its source digest (the compiler-read snapshot without
+  `Kamotsu.lock`, generator tool and inputs included), its policy digest, its owned
+  modules and its decoded requests: `["path", target]` and `["registry", range]`.
+  Rejected: binding a Git pin, a lock or index digest, a registry name or a path,
+  any of which gives the same compiled bytes different identities across a mirror,
+  a lock format, an index extension or a relocation. The registry name is left out
+  of registry edges because a resolution uses one registry and renaming it changes
+  nothing compiled.
+
+- **D-121. A projection follows the lock, not a new resolution.** The subgraph of a
+  pinned subject is the set its recorded edges reach, with the lock's exact pins and
+  versions; the subject itself must be reached by those edges from the lock's root or,
+  in format 3, from an editable package, which roots the pinned subgraphs (a format 3
+  lock already requires every record to be reachable from its root, so the two starts
+  agree there). Every object is rehashed and its manifest requests compared with the
+  recorded edges. No editable directory or manifest is opened, so a format 3 lock
+  projects without its editable checkouts. Rejected: writing a projected lock with
+  `root_requirement = "=VERSION"`; the request is used only inside the traversal
+  that checks versions and ranges, and no projected lock exists.
+
+- **D-122. A floor is an inclusive declared stable endpoint.** Caret, tilde, exact,
+  `>=`, bare and numeric-prefix wildcard ranges contribute their stated version with
+  omitted components zero; a conjunction contributes its greatest endpoint only when
+  that version satisfies the whole range. Rejected: the oldest index release inside
+  the range, which tests the index rather than the declaration, and inventing the
+  successor of a strict `>` bound.
+
+- **D-123. A bounds case holds only what it cannot choose.** It keeps a pinned root's
+  version and Git pin and the starting binding of a package that a path declaration
+  reaches and neither a root range nor a pin does (a range from another package may
+  reach it as well); every other package is chosen afresh. A path edge found after
+  a fresh choice turns that choice into a conflict, so the search backtracks to the
+  starting binding. That binding may be yanked, so a locked package's exact starting
+  release stays a candidate while backtracking, and a completed selection may keep a
+  yanked release only where it holds it; the order in which the search meets the path
+  declaration decides nothing. A `--pin` that a case does not reach imposes nothing,
+  because one set of pins applies to cases that reach different graphs; a `--pin`
+  naming an editable package is refused before any case (D-107). Rejected: holding every
+  starting pin, which tests the lock instead of the floor, and the update rule that
+  refuses an unreached pin.
+
+- **D-124. A floor must be a published release, checked before solving.** A floor
+  that the index lacks or yanks fails its cases at stage `floor` with reason
+  `floor NAME@VERSION is not in the index` or `… is yanked`; the name keeps the
+  joint case's reason unambiguous. A `--pin` that differs from a forced floor fails
+  the case at stage `resolve` without a solve.
+
+- **D-125. Case locks are kept and never replaced.** Each lock is written under
+  `target/kamotsu/bounds/v1/<run>/` through a private staging directory and a hard link
+  to its name, which fails instead of replacing a file there, also when two runs race.
+  `<run>` binds the closure identity, the active source lock's digest, the index digest,
+  the root's proof lock digest, the toolchain build and the `--pin` map, in that order.
+  An existing file must hold the same bytes. Rejected: overwriting, which would hide
+  inputs that changed outside the run identity; a rename, which replaces a file that a
+  concurrent run published after this one found the name free; and cleaning up,
+  because the locks reproduce the cases. A root without ranges records its active
+  lock's bytes as the joint lock.
+
+- **D-126. A case compiles exactly its recorded lock.** A format 3 case completes the
+  frozen editable closure with the case lock; a format 2 case rebuilds the pinned graph
+  from it with the root's proof lock bytes captured at the freeze and never reads
+  `Kamotsu.lock` again, so every case admits under the proof inputs the run identity
+  names. The graph's and the compiled
+  package's selection digests must equal the written file's. Admission is ordinary
+  `compiler::check`, and the tests run through the loaded-package portion of `test`,
+  so no lock is written. New objects may enter the control directory's object store
+  from the local checkouts beside the index, as during a fetch; the store is
+  content-addressed and is not an active lock.
+
+- **D-127. Stages, codes and usage.** A failed graph reconstruction or compilation
+  counts as stage `check`. Each case reports `K0508` for every unusable floor it
+  forces, `K0509` when it has no selection or cannot record it, and `K0510` after a
+  failure at `check` or `test`. The run exits 3 only when every failed case failed
+  with status 3. `--index` without ranges, ranges without `--index`, `--pin` or
+  `--expect-index` without `--index`, `--native`, `--replace`, `--workspace`,
+  `--member`, `--expect-plan` and `--plan-file` are usage errors (`K0001`). Rejected:
+  `K0006` for `--replace`, whose message lists `test` among the commands that accept it.
+
+- **D-128. The run names its closure and its selection.** The `bounds` record carries
+  `closure`, the frozen closure identity, beside `root`, `run`, `index`, `cases` and
+  `passed`, so a floor run can be matched with the closure a compatibility certificate
+  names. The run identity also binds the active source lock's digest (null without
+  one), after the closure: two locks that select the same compiled closure with
+  different pin metadata or root request start from different selections, so their
+  cases run in different directories. Rejected: the closure alone, under which such
+  runs share case files.
+<!-- end milestone 8, package B -->
+
+<!-- milestone 8, package C: compatibility certificates (D-130 to D-139, D-149 to D-151) -->
+- **D-130. Compatibility is directional.** Compare two frozen closures of one
+  package, including same-version edits. A selected pinned subject is rooted at its
+  own package. Both compilations consume their own captured buffers.
+
+- **D-131. A client's own examples are the exception.** Clients can rely on every
+  OLD entry remaining admissible and its guarantees holding for all NEW outcomes.
+  A client-authored example can select an outcome NEW excludes. Record in
+  `narrowed` each retained public executable function for which ensures equivalence
+  on OLD entries was unproved. Preserve OLD's sealed examples of public targets
+  and the binary entry individually, including examples no longer in NEW.
+
+- **D-132. Structural findings precede semantic findings.** Regenerate typed and
+  manifest differences from both front-end outputs. Order findings by owner, module,
+  name and kind, then rule or obligation. A structural break has zero proof rows.
+
+- **D-133. Compare the promises of every owner.** Preserve grants, effects of all
+  declared functions, public edges, strictness, module ownership and the package
+  owners exposed by a public alias to a strict client. Apply the policy composition
+  rule field by field to source promises. Kernel lists, reviewers and rebuild
+  requirements stay recorded for release verification.
+
+- **D-134. Qualify each claimed verdict separately.** A positive claim needs full
+  qualification on each side. A semantic break needs full OLD qualification, NEW
+  definition and specification qualification with an empty ledger, and the replayed
+  closed refutation. NEW's executable proofs and compiler policy can fail after a
+  genuine break. They are unnecessary to establish that break.
+
+- **D-135. Source policy counts proved examples.** Each example contributes to its
+  declared polarity only when all its ordinary example goals have replayed.
+  Comparing an old observation against NEW creates no example for NEW's policy.
+  An old regular public function keeps its source-policy coverage if marked as a test.
+
+- **D-136. One installed replay profile verifies every phase.** Regenerate each
+  goal and its base from the typed program under `makoto-linear/3`. Independent
+  evidence replay supplies every proof row. A package requiring Lean remains open.
+
+- **D-137. Closed public counterexamples certify semantic breaks.** Enumerate
+  candidate entries and outcomes independently, including final referents. Decode
+  bindings by regenerated type. Replay the goal asserting the antecedents, the
+  required guards and the negated conclusion. An exhausted search or a failed
+  transport goal provides no counterexample.
+
+- **D-138. Publication binds the full record and evidence.** Bind OLD's closure,
+  root, version, policy, sealed interfaces and ordinary proof base into the
+  baseline. Bind both closures, the toolchain, verdict, break, added modules,
+  narrowed functions and ordered proofs into the certificate. Publish its canonical
+  record together with the evidence only after replay.
+
+- **D-139. Labels come from replay of the actual pair.** Replay at most sixteen
+  candidates in digest order. Use the smallest valid digest among agreeing
+  certificates. An empty valid set or an overfull directory yields unchecked.
+  Conflicting valid verdicts refuse the preview. The consuming root checks its own
+  module namespace after updating.
+
+- **D-149. Preserve attainable client specification policy.** Apply OLD's attained
+  example minima and sealed-contract requirement to every NEW public non-test
+  executable, including additions. A regression leaves the comparison open.
+
+- **D-150. Bound certificate input before replay.** Limit a record to 8 MiB, a
+  machine-integer binding to 39 decimal digits plus its optional sign, and an `int` or
+  `nat` binding to 1,024, which leaves room for the constants of field arithmetic.
+  Verify tuple arity before decoding its values.
+
+- **D-151. Bound preview directory scans separately from replay.** A pair can
+  have at most 16 digest-named candidates and at most 4,096 total entries.
+  Either excess gives an unchecked label with its own reason.
+<!-- end milestone 8, package C -->
+
+<!-- milestone 8, package D: compatibility labels and update policy (D-140 to D-148, D-154 to D-158) -->
+- **D-140. A row for every changed common pin.** An update preview makes a compatibility
+  row for each name that both selections hold whose Git pin or selected version differs,
+  whatever the reason: a named or forced move, a downgrade, or another commit of the same
+  version. The test is on the pins, not on the proposal's outcome records, so no change
+  of source escapes it. A repin whose closure does not change (a README edit) still has a
+  row and still needs a certificate for its pair. Rejected: labeling equal closures
+  compatible without a certificate; a label states what replayed certificates establish.
+  An introduction or a removal has no pair and keeps its existing record.
+
+- **D-141. Both sides are the actual selections.** Each side is `frozen::project` of the
+  starting or the proposed lock at that package: the subgraph that the consumer compiles,
+  with its own transitive pins. A certificate issued for the same two releases over other
+  transitive pins names other closure identities and does not label the row. Every row
+  carries both identities, also when unchecked, so that the operator can certify exactly
+  that pair. Rejected: keying certificates by name and version, which would let a
+  certificate vouch for a dependency selection it never compiled.
+
+- **D-142. Transitions between a pin and an editable directory.** Both legs have a row.
+  Registry to editable freezes the proposed side from the buffers the update captured:
+  the package and what it reaches in the proposed mixed graph, so equal compiler-read
+  files give the registry release's own identity. Editable to registry has no starting
+  side, because the starting side has no snapshot of editable sources (D-105), and the row
+  is unchecked with that reason. Rejected: reading the editable directory a second time,
+  which could label sources other than the ones the proposal reviewed.
+
+- **D-143. A side that cannot be frozen is unchecked, not an error.** A failed projection
+  gives a null closure and an unchecked row whose reason is the projection's message. Only
+  `label`'s own error, two valid certificates with different verdicts (`K0211`), fails the
+  preview, with that diagnostic unchanged. Rejected: failing the preview, which would block
+  an update that no policy requires certification for. A requiring root still refuses the
+  row.
+
+- **D-144. `require_certified` is not package policy.** `[updates] require_certified` is
+  read into `ofuda::policy::UpdatePolicy`, separately from `Policy`. It never enters
+  `Policy`, its canonical encoding or digest, or an Ofuda, and it is never composed with a
+  dependency's file. A verifier policy that contains the table is refused with `O0202`.
+  Rejected: the earlier draft that made it a package-policy key composed by OR. A
+  dependency would then impose its preference on its consumers' updates, and the key would
+  have entered the policy that releases and verification evaluate.
+
+- **D-145. Whose requirement applies.** The consuming root's: its captured `Kotowari.toml`
+  for an editable root, and both endpoints' files when a pinned root itself moves, either
+  requirement sufficing. Rejected: only the proposed endpoint, which would let an update
+  lift the requirement in the step it governs, and only the starting endpoint, which would
+  ignore a root that adopts the requirement together with its own new release.
+
+- **D-146. Schema v3 binds the labels and the decision.** The review gains `compatibility`,
+  `require_certified` and `apply_allowed`, and the digest is
+  `H("makoto.source-update.v3", review)`. `--apply` recomputes rows, labels, certificate
+  digests and the policy decision, compares the digest, and only then applies the policy
+  and the existing guarded install. A digest mismatch keeps its message (`K0003`); a policy
+  refusal is one `K0012` per refused row, exit 1, before anything is installed. A preview
+  that the policy blocks still succeeds with `apply_allowed: false`, so the operator sees
+  what to certify. Rejected: trusting labels recorded at preview time, which a removed or
+  replaced certificate would make stale.
+
+- **D-147. Where certificates are found.** `--cert-dir DIR` on both `--preview` and
+  `--apply`, relative to the invocation directory, defaulting to
+  `target/kamotsu/compat/v1` under the control directory, where `compat` publishes. The
+  apply needs the same directory as the preview, as it needs the same `--pin` options: a
+  different directory can give different labels and so a different digest. A missing
+  directory holds no certificate.
+
+- **D-148. Words and codes.** Human output says certified compatible, certified
+  incompatible and unchecked, with the deciding certificate or the reason, and the two
+  closure identities (`unavailable` for a missing side). `K0012` is the code the contract
+  allocated for the policy refusal; `O0202` is the next free policy-file code.
+
+- **D-154. A refusal keeps the locks, not the store.** A pinned update acquires the
+  proposed sources into the control's content-addressed store while it resolves, before
+  the digest is compared and the policy decides, as every update has since the store
+  existed. A previewed, stale or refused update therefore leaves both locks byte for byte
+  as they were, and the objects it fetched in the store, where no lock names them, as
+  after a preview (D-126). Rejected: promising an unchanged store, which the resolution
+  order does not keep; staging acquisitions for a refusal, which belongs to no milestone
+  yet.
+
+- **D-155. `help` is a command only in the command position.** The global argument scan
+  takes a bare `help` as the help command only before any other non-option argument; after
+  a command it is an operand, so `--cert-dir help`, `--index help` or a package named `help`
+  mean what `./help` means. `-h` and `--help` work anywhere. Rejected: a special case for
+  `--cert-dir`, which would leave every other operand spelled `help` swallowed.
+
+- **D-156. Introduced and dropped compare complete selections.** `introduced` and
+  `dropped` list the names absent from the other complete selection, pinned and editable
+  names together, in JSON and human output. A package that moves between a pin and an
+  editable directory stays selected: it has its `transitions` entry and its compatibility
+  row and is neither introduced nor dropped. Rejected: comparing the pinned maps only, which
+  reported such a package as dropped beside its transition.
+
+- **D-157. Update diagnostics keep their code and location.** An editable root's loader
+  error, among them an invalid `[updates]` table or a `Kotowari.toml` that is not UTF-8,
+  reaches the operator as the diagnostic `check` reports, with its logical path and span,
+  instead of a `K0003` that folds it into its message. `require_certified` returns its own
+  parse errors the same way, with a note naming the endpoint of a moving pinned root.
+  A pinned release's file is checked earlier by the pinned package loader, whose
+  diagnostics are still folded; carrying them needs a structured error through
+  `SourceLock::resolve`, which fetch and bounds share. Exit status stays 1.
+
+- **D-158. `K0012` points at the deciding declaration.** `UpdatePolicy` records the span of
+  the `require_certified` key. Each refusal is reported at that key in the root's file, by
+  its logical path `Kotowari.toml`. When a pinned root moves, the first endpoint that
+  requires certification decides, the starting one before the proposed one, and a note
+  names it. The location stays out of the `update` record and the digest: the decision is
+  `require_certified`, and whitespace or comments that move the key decide nothing.
+  Rejected: recording it without hashing it, which would put unreviewed content in a
+  reviewed record.
+<!-- end milestone 8, package D -->
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

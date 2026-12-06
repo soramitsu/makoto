@@ -35,6 +35,41 @@ use std::collections::BTreeSet;
 pub const FORMAT_VERSION: i64 = 1;
 /// A pinned release binds the source lock included in its portable bundle.
 pub const PINNED_FORMAT_VERSION: i64 = 2;
+/// An editable root binds its locked registry selection and is verified in place.
+pub const EDITABLE_REGISTRY_FORMAT_VERSION: i64 = 3;
+
+/// The certificate's source mode, written as its format version (ch. 05 §6.2): where a
+/// verifier takes the linked sources from. The digest of a bound lock never decides the mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceMode {
+    /// Version 1: an editable tree with no source selection, verified in place.
+    Editable,
+    /// Version 2: a pinned root. The lock with this digest and its objects ship in the
+    /// portable `<name>.sources` sidecar.
+    Pinned(Digest),
+    /// Version 3: an editable root whose registry packages the format 3 lock with this
+    /// digest selects. It is verified in place, in a checkout with that lock and its objects.
+    EditableRegistry(Digest),
+}
+
+impl SourceMode {
+    /// The `ofuda` format version.
+    pub fn version(self) -> i64 {
+        match self {
+            SourceMode::Editable => FORMAT_VERSION,
+            SourceMode::Pinned(_) => PINNED_FORMAT_VERSION,
+            SourceMode::EditableRegistry(_) => EDITABLE_REGISTRY_FORMAT_VERSION,
+        }
+    }
+
+    /// The bound source lock digest, `sources.lock`.
+    pub fn lock(self) -> Option<Digest> {
+        match self {
+            SourceMode::Editable => None,
+            SourceMode::Pinned(lock) | SourceMode::EditableRegistry(lock) => Some(lock),
+        }
+    }
+}
 
 /// One certificate (ch. 05 §6.2). Every field is normative and regenerable, except the
 /// evidence digests, which identify the evidence that was selected.
@@ -130,8 +165,9 @@ pub struct Kernel {
 /// `sources`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sources {
-    /// Digest of the exact source acquisition lock, present in version 2.
-    pub lock: Option<Digest>,
+    /// The format version and, in versions 2 and 3, the digest of the canonical source
+    /// lock the build loaded (`sources.lock`).
+    pub mode: SourceMode,
     /// Digest (kind `source-tree`) over the sorted `(path, role, digest)` records
     /// ([`crate::tree_digest`]).
     pub tree: Digest,
@@ -420,7 +456,8 @@ pub(crate) fn err(code: &str, path: &str, msg: impl std::fmt::Display) -> Diagno
 }
 
 impl Toolchain {
-    pub(crate) fn to_json(&self) -> Value {
+    /// The complete identity in the canonical toolchain record.
+    pub fn to_json(&self) -> Value {
         json!({
             "makoto": self.makoto,
             "build": self.build.to_string(),
@@ -485,14 +522,11 @@ impl Ofuda {
             "tree": self.sources.tree.to_string(),
             "files": self.sources.files.iter().map(SourceRecord::to_json).collect::<Vec<_>>(),
         });
-        let format = if let Some(lock) = self.sources.lock {
+        if let Some(lock) = self.sources.mode.lock() {
             sources["lock"] = json!(lock);
-            PINNED_FORMAT_VERSION
-        } else {
-            FORMAT_VERSION
-        };
+        }
         json!({
-            "ofuda": format,
+            "ofuda": self.sources.mode.version(),
             "edition": self.edition,
             "stage": self.stage.as_str(),
             "package": { "name": self.package.name, "version": self.package.version, "kind": self.package.kind.as_str() },
@@ -792,8 +826,81 @@ mod tests {
         assert_ne!(o2.digest().unwrap(), o.digest().unwrap());
     }
 
+    /// The canonical bytes of the sample certificate in versions 1 and 2, as written before
+    /// version 3 existed: their length and Ofuda digest.
+    const VERSION_1_BYTES: (usize, &str) = (4802, "sha256:b91d907d949d12c73c648f7242f9da81dbe82ac0d2bb97a88bceb99d625508c3");
+    const VERSION_2_BYTES: (usize, &str) = (4883, "sha256:a4ced00188cd6115b5af6a63fe39b76398e5b77239230aa570376d5920964d90");
+
     #[test]
-    fn source_lock_is_required_only_in_version_two_and_compared_before_replay() {
+    fn versions_one_and_two_keep_their_bytes_and_digests() {
+        let mut certificate = sample_ofuda();
+        for (mode, (len, expected)) in [
+            (SourceMode::Editable, VERSION_1_BYTES),
+            (SourceMode::Pinned(crate::testutil::d(241)), VERSION_2_BYTES),
+        ] {
+            certificate.sources.mode = mode;
+            let bytes = certificate.to_canonical_bytes().unwrap();
+            assert_eq!((bytes.len(), certificate.digest().unwrap().to_string().as_str()), (len, expected), "version {}", mode.version());
+            let back = read_ofuda(&bytes).unwrap();
+            assert_eq!(back, certificate);
+            assert_eq!(back.to_canonical_bytes().unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn version_three_binds_the_lock_and_differs_from_version_two_with_the_same_digest() {
+        let lock = crate::testutil::d(241);
+        let mut pinned = sample_ofuda();
+        pinned.sources.mode = SourceMode::Pinned(lock);
+        let mut editable = sample_ofuda();
+        editable.sources.mode = SourceMode::EditableRegistry(lock);
+
+        let bytes = editable.to_canonical_bytes().unwrap();
+        let mut expected = pinned.to_json();
+        expected["ofuda"] = json!(3);
+        assert_eq!(bytes, makoto_base::to_canonical(&expected).unwrap().as_bytes());
+        let back = read_ofuda(&bytes).unwrap();
+        assert_eq!(back, editable);
+        assert_eq!(back.sources.mode, SourceMode::EditableRegistry(lock));
+        assert_eq!(back.to_canonical_bytes().unwrap(), bytes);
+
+        assert_eq!(pinned.sources.mode.lock(), editable.sources.mode.lock());
+        assert_ne!(pinned, editable);
+        assert_ne!(pinned.to_canonical_bytes().unwrap(), bytes);
+        assert_ne!(pinned.digest().unwrap(), editable.digest().unwrap());
+        for (regenerated, presented, r, p) in [(&pinned, &editable, "2", "3"), (&editable, &pinned, "3", "2")] {
+            let mismatches = crate::compare(regenerated, presented);
+            assert_eq!(mismatches.len(), 1, "{mismatches:?}");
+            assert_eq!(mismatches[0].part, crate::Part::Source);
+            assert_eq!(mismatches[0].code, codes::FIELD_DIFFERS);
+            assert_eq!(mismatches[0].field, "ofuda");
+            assert_eq!((mismatches[0].regenerated.as_deref(), mismatches[0].presented.as_deref()), (Some(r), Some(p)));
+        }
+    }
+
+    #[test]
+    fn decoding_requires_the_lock_exactly_in_versions_two_and_three() {
+        let lock = json!(crate::testutil::d(241));
+        assert_eq!(reject(&edited(|v| v["sources"]["lock"] = lock.clone())), codes::OFUDA_UNKNOWN_FIELD);
+        for version in [2, 3] {
+            assert_eq!(reject(&edited(|v| v["ofuda"] = json!(version))), codes::OFUDA_MISSING_FIELD, "version {version}");
+            let decoded = read_ofuda(edited(|v| {
+                v["ofuda"] = json!(version);
+                v["sources"]["lock"] = lock.clone();
+            }).as_bytes()).unwrap();
+            assert_eq!(decoded.sources.mode.version(), version);
+            assert_eq!(decoded.sources.mode.lock(), Some(crate::testutil::d(241)));
+        }
+        for version in [0, 4, -1] {
+            assert_eq!(reject(&edited(|v| {
+                v["ofuda"] = json!(version);
+                v["sources"]["lock"] = lock.clone();
+            })), codes::OFUDA_VERSION, "version {version}");
+        }
+    }
+
+    #[test]
+    fn source_lock_is_refused_in_version_one_required_in_version_two_and_compared_before_replay() {
         let mut certificate = sample_ofuda();
         let legacy = certificate.to_json();
         assert_eq!(legacy["ofuda"], 1);
@@ -804,7 +911,7 @@ mod tests {
         assert_eq!(reject(&edited(|v| v["sources"]["lock"] = json!(lock))), codes::OFUDA_UNKNOWN_FIELD);
         assert_eq!(reject(&edited(|v| v["ofuda"] = json!(2))), codes::OFUDA_MISSING_FIELD);
 
-        certificate.sources.lock = Some(lock);
+        certificate.sources.mode = SourceMode::Pinned(lock);
         let bytes = certificate.to_canonical_bytes().unwrap();
         let mut expected = legacy;
         expected["ofuda"] = json!(2);
@@ -812,7 +919,7 @@ mod tests {
         assert_eq!(bytes, makoto_base::to_canonical(&expected).unwrap().as_bytes());
         let mut presented = read_ofuda(&bytes).unwrap();
         assert_eq!(presented, certificate);
-        presented.sources.lock = Some(crate::testutil::d(242));
+        presented.sources.mode = SourceMode::Pinned(crate::testutil::d(242));
         let mismatches = crate::compare(&certificate, &presented);
         assert_eq!(mismatches.len(), 1);
         assert_eq!(mismatches[0].part, crate::Part::Source);
@@ -886,7 +993,7 @@ mod tests {
         assert_eq!(reject(&edited(|v| { v["entry_points"] = json!("main::main"); })), codes::OFUDA_WRONG_TYPE);
         assert_eq!(reject(&edited(|v| { v["summary"] = json!([]); })), codes::OFUDA_WRONG_TYPE);
         assert_eq!(reject(&edited(|v| { v["artifact"]["size"] = json!(-1); })), codes::OFUDA_INVALID_VALUE);
-        assert_eq!(reject(&edited(|v| { v["ofuda"] = json!(3); })), codes::OFUDA_VERSION);
+        assert_eq!(reject(&edited(|v| { v["ofuda"] = json!(4); })), codes::OFUDA_VERSION);
     }
 
     #[test]

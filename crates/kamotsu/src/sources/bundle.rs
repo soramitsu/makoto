@@ -22,11 +22,26 @@ fn directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn require_pinned(lock: &SourceLock) -> Result<(), String> {
+    if lock.is_editable() {
+        return Err("source bundles require a fully pinned root (lock format 1 or 2); format 3 contains editable packages".into());
+    }
+    Ok(())
+}
+
+fn read_pinned_lock(dir: &Path) -> Result<SourceLock, String> {
+    let lock = SourceLock::read_at(dir)?
+        .ok_or_else(|| format!("missing {}", dir.join(LOCK_FILE).display()))?;
+    require_pinned(&lock)?;
+    lock.check_layout(dir)?;
+    Ok(lock)
+}
+
 /// Use only objects shipped inside this bundle. A verifier must never fill gaps from a
 /// user's source store, Git configuration, original repository or network.
 fn read_lock(dir: &Path, expected: Option<Digest>) -> Result<SourceLock, String> {
     directory(dir)?;
-    let lock = SourceLock::read(dir)?;
+    let lock = read_pinned_lock(dir)?;
     let actual = lock.digest()?;
     if let Some(expected) = expected {
         if expected != actual {
@@ -76,6 +91,7 @@ pub(crate) fn check_release_sidecar(dir: &Path, expected: Digest) -> Result<(), 
 /// Prepare a complete new directory, then publish it in one rename. The supplied lock
 /// was already captured by the build, so a simultaneous update cannot change the release.
 pub(crate) fn write(lock: &SourceLock, source_store: &Path, dest: &Path) -> Result<(), String> {
+    require_pinned(lock)?;
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -112,7 +128,7 @@ pub fn export(ctx: &Ctx, dest: &Path) -> i32 {
     result(
         ctx,
         (|| {
-            let lock = SourceLock::read(&ctx.root)?;
+            let lock = read_pinned_lock(&ctx.root)?;
             write(&lock, &store(&ctx.root), dest)?;
             let digest = lock.digest()?;
             ctx.reporter.status(
