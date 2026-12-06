@@ -3,7 +3,7 @@
 use crate::approval::Operation;
 use crate::commands::{write_atomic, Ctx, FAILURE, SUCCESS, USAGE};
 use crate::package::graph::Graph;
-use crate::package::plan::{HostLibraryIdentity, NativeTools, PlanInputs, PlanRecord};
+use crate::package::plan::{HostInputs, NativeTools, PlanInputs, PlanRecord};
 use crate::package::Package;
 use crate::proof_profile::Profile;
 use crate::report::{Format, Reporter};
@@ -367,18 +367,21 @@ impl Execution {
 
     pub(crate) fn recipe(&mut self, recipe: &makoto_cgen::Recipe) {
         if let Some(mut record) = self.record.take() {
-            // An approved plan already bound the host libraries of a checked build. A
-            // run without approval records them, so that its history names the same
-            // identity `plan` prints for the build.
+            // An approved plan already bound the host libraries and the host runtime's
+            // headers of a checked build. A run without approval records them, so that
+            // its history names the same identity `plan` prints for the build.
             let mut native = NativeTools::measured(recipe);
-            native.host_libraries = record.native.take().map(|tools| tools.host_libraries).unwrap_or_default();
+            if let Some(approved) = record.native.take() {
+                native.host_libraries = approved.host_libraries;
+                native.host_runtime = approved.host_runtime;
+            }
             let mut complete = true;
-            if native.host_libraries.is_empty() && record.links_host_libraries() && !self.host_needs.is_empty() {
-                match crate::native::host_libraries(self.host_needs) {
-                    Ok(measured) => native.host_libraries = measured.libraries().iter().map(HostLibraryIdentity::measured).collect(),
+            if native.host_runtime.is_none() && record.links_host_libraries() && !self.host_needs.is_empty() {
+                match crate::native::host_libraries(self.host_needs).and_then(|measured| HostInputs::measured(&measured)) {
+                    Ok(host) => native.bind_host(host),
                     // The sources name a library that cannot be measured here, and the
-                    // program built without it. A record that omits the libraries is
-                    // not the plan of this build, so the run keeps no record.
+                    // program built without it. A record that omits what the sources
+                    // require is not the plan of this build, so the run keeps no record.
                     Err(_) => complete = false,
                 }
             }

@@ -216,20 +216,26 @@ with the last ordinary success of its kind.
 - the *approval digest* binds the source plan digest to the identity of every external
   tool the command may run, with an explicit null for each tool it never runs: `native`,
   the measured identity of the native recipe (compiler, linker, SDK, import inspector)
-  and, for a checked build, of the host libraries it links (below), and `kernel`, the
-  measured identity of the Lean kernel (`toolchain.kernel` of an Ofuda).
+  and, for a checked build, of its host inputs (below): the headers its host runtime
+  reads and the host libraries it links. `kernel` is the measured identity of the Lean
+  kernel (`toolchain.kernel` of an Ofuda).
 
 | Command | `native` | `kernel` |
 | --- | --- | --- |
 | `check`, `run`, `test` | null | measured when the profile in effect is `saniwa/0.1` |
-| `build` | measured for a binary root, with its host libraries; null for a library | as above |
-| `test --native` | measured, with its host libraries | as above |
-| `build --release` | measured for a binary root, null for a library; never a host library | measured when the release profile is `saniwa/0.1` |
+| `build` | measured for a binary root, with its host inputs; null for a library | as above |
+| `test --native` | measured, with its host inputs | as above |
+| `build --release` | measured for a binary root, null for a library; never a host input | measured when the release profile is `saniwa/0.1` |
 
-**Host libraries of checked builds.** A checked native build (`build`, `test --native`)
-of a program that uses a TLS or cryptographic host operation links installed libraries:
-OpenSSL (`libcrypto`, and `libssl` for TLS) and, for `os_bls_sign`, blst. Their identity
-is part of `native` for those classes: per library, a digest over the sorted list of
+**Host inputs of checked builds.** A checked native build (`build`, `test --native`) of
+a program that uses an operation of the external host runtime (every `os_` operation but
+`os_wipe`, which is compiled into the program) compiles that runtime from the
+toolchain's own sources, `host_io.c` and, for a cryptographic operation,
+`host_crypto.c`. A TLS or cryptographic operation also links installed libraries:
+OpenSSL (`libcrypto`, and `libssl` for TLS) and, for `os_bls_sign`, blst. Both kinds of
+input are part of `native` for those classes.
+
+*Host libraries* (`host_libraries`): per library, a digest over the sorted list of
 header paths and content digests (every file under `include/openssl`; `blst.h` and
 `blst_aux.h`), and the content digest of each static archive the build links
 (`lib/libcrypto.a`, `lib/libssl.a`, `lib/libblst.a`). The identity is content alone. The
@@ -238,27 +244,101 @@ directory that supplied the files is printed by `plan` (`host_libraries`, with e
 digest and different bytes under one prefix give two. `MAKOTO_BLST_PREFIX` therefore
 chooses where blst is read and cannot choose what is linked without changing the digest.
 
-Approval precedes the front end, so the need is decided from source text: a host
-operation is an intrinsic called by its fixed name, and the plan needs a library when
-that name is an identifier token in any module of the graph. This can name a library
-the compiled program does not link (an unused function, a local with an operation's
-name) and never misses one it does. A root whose sources name no such operation has no
-`host_libraries` entry, and its approval digests are the ones it had before the entry
-existed. A release is built under the closed recipe and never links a host library. A
-required library that cannot be found is never replaced by an empty entry: the plan of
-the checked classes is incomplete, as for an unmeasurable recipe.
+*Host runtime headers* (`host_runtime`): the runtime's sources include SDK headers that
+the generated prelude does not (`sys/socket.h`, `netdb.h`, `dirent.h` and others; 23 of
+the 168 files `host_io.c` reads on the measured host), so the recipe's SDK identity
+does not cover them. Which headers a source reads depends on its definitions and on the
+library headers it includes (on the measured host 168 files for `host.c`, 187 with
+OpenSSL, 196 with TLS, and 197 over the five units), so the inventory is not a list in
+the toolchain: it is the recipe compiler's own dependency report (`-M`) for each
+translation unit. A unit is inventoried with the recipe's arguments in a scratch
+directory of its own, which holds its source and verified copies of the measured
+headers of the libraries that unit includes, and of no other library, so the report of
+a unit does not depend on what else the root links. The compiler searches its own
+`include` directory and the SDK's `usr/include`, and reports the SDK's
+`SDKSettings.json` with the headers. Every reported file must lie below the SDK root or
+the compiler's resource directory, and is recorded by its name there and its content
+digest. The name is the reported spelling; a symbolic link is followed, and the bytes
+of its target are what the digest binds. One name has one content digest in a plan: a header that changes while the
+units are inventoried stops the measurement. The report also names the staged library
+headers the unit read, as the including text spells them. Their contents are in
+`host_libraries`; which of them a unit reads is part of this identity, because a stage
+on a volume that ignores case finds a header that a stage on another volume misses.
+`host_runtime` is the digest of one list per unit a build of the root may compile, in
+the order of the units' names: the unit's name, the sorted names of the library headers
+it reads, and the sorted `(name, content digest)` list of the SDK and compiler files it
+reads. The identity therefore says which unit reads which file. The units are:
 
-The build uses what the plan measured. Each file is measured at most once per process.
+| Unit | Compiled when the program uses |
+| --- | --- |
+| `host.c` | host operations and neither TLS nor cryptography |
+| `host.c -DMK_OPENSSL` | a cryptographic operation and no TLS |
+| `host.c -DMK_OPENSSL -DMK_TLS` | a TLS operation |
+| `host_crypto.c` | a cryptographic operation other than `os_bls_sign` |
+| `host_crypto.c -DMK_BLS` | `os_bls_sign` |
+
+Approval precedes the front end, so the need is decided from source text: a host
+operation is an intrinsic called by its fixed name, and the plan needs a host input when
+that name is an identifier token in any module of the graph. This can name an input the
+compiled program does not use (an unused function, a local with an operation's name)
+and never misses one it does. The compiled program then needs less than its plan, and
+compiles other units: a root whose sources name a TLS operation it never calls compiles
+`host.c` alone. A plan therefore binds the headers of every unit that some smaller need
+compiles. A root whose sources name no operation of the external host runtime has
+neither entry, and its approval digests are the ones it had before the entries existed.
+A root that names only operations without a library (`os_open`, `os_unix_seconds`) has
+`host_runtime` and no `host_libraries`. A release is built under the closed recipe: it
+compiles no host runtime and links no host library. A required input that cannot be
+measured is never replaced by an empty entry: the plan of the checked classes is
+incomplete, as for an unmeasurable recipe.
+
+The build uses what the plan measured. Each library file is measured, and each unit of
+the runtime inventoried, at most once per process.
 The checked host build passes no installed prefix to the compiler or linker: it copies
-the measured headers and archives into its private stage, refuses a copy whose digest
-differs from the measurement, compiles and links against the copies, and refuses a
-compile that read a header outside the stage, the SDK and the compiler's own headers.
-The archives are static, so the executable holds the measured code and its only dynamic
-library dependency is `libSystem`. What OpenSSL itself reads when the executable runs
-is a separate input and is not bound (§2.3). After `--expect-plan` passes nothing more is
-measured: a build that needs a library the approved plan did not bind is refused. One
-process may plan several roots, and each root binds the libraries of its own needs
-alone, so its digests do not depend on the roots planned before it.
+the measured headers and archives into its private stage and refuses a copy whose
+digest differs from the measurement. Every copy is a new file: two measured files whose
+names differ only in case are one file in a stage on a volume that ignores case, and
+that build is refused rather than left with the second copy in place of the first. The generated unit is compiled as in a closed
+build and may read the recipe's prelude headers only. Each unit of the host runtime is
+compiled as it was inventoried, in a directory of its own with the headers of the
+libraries it includes, and its dependency report must be its inventory: its own source,
+exactly the inventoried library headers under their inventoried names, and exactly the
+inventoried SDK and compiler files with their inventoried bytes. A header outside the
+inventory, one with other bytes, and an inventoried header the compile did not read (one the unit only tested for with
+`__has_include`, and which is gone) each stop the build. Inline assembly is disabled in
+these units (`-fno-gnu-inline-asm`): an assembler `.incbin` directive reads a file that
+no dependency report names. One window stays open, as in a closed build: a header that
+is changed and restored between the compile and the comparison is not detected.
+
+The link is the recipe's linker, not the compiler driver. It runs with the closed
+link's arguments (no library search directory, no automatic linking), `-dead_strip` and
+`-S`, and as inputs the generated object, the runtime's objects, the staged archives
+and the SDK's `libSystem` stub. `-S` leaves out the debug map: an archive member built
+with debug information would otherwise put the absolute path of its staged archive
+into the executable, and the stage has another path in every build. The driver would add the compiler runtime archive
+(`libclang_rt.osx.a`), which no digest covers; this link is not given it, so a symbol
+that only that archive defines is an undefined symbol and the link fails. The linker's
+dependency report must name every object and archive of the stage, and every other
+file it opened must be an input of the recipe with unchanged bytes. The linker may
+report one thing: that a member of a staged archive was built for a newer macOS than
+the deployment target, because an installed archive is built for the macOS it was
+installed on. Any other report stops the build, and so does a linked dynamic library
+other than `libSystem`. The name `lib/libblst.a` does not make a file a static archive:
+a dynamic library stored under it is measured like any file, and a program linked
+against it is refused here before it is published.
+
+The archives are static, so the executable holds the measured code. When it runs, the
+host runtime initializes OpenSSL without a configuration file before any other OpenSSL
+call, so no configuration file, provider module or engine is loaded, whatever the
+environment names (D-159). The trust store of `os_tls_verified` is a run-time input of
+the program and is not bound (§2.3, D-160). After `--expect-plan` passes nothing more is
+measured, and what the process measured for another root is dropped: a build that needs
+a library or a runtime unit the approved record did not bind is refused. One process
+may plan several roots, and each root binds the inputs of its
+own needs alone, so its digests do not depend on the roots planned before it. `plan`
+shows the operations the sources name (`operating system`, `TLS`, `cryptography`, `BLS
+signing`), the `runtime_headers` digest and each library; a mismatch names the changed
+input (`host runtime headers`, `host library blst lib/libblst.a`).
 
 The profile in effect for ordinary compilation is the profile of its Lean fallback (§2),
 selected by the lock and then `toolchain.proof_profile`. `--expect-plan` compares only
@@ -273,8 +353,11 @@ and `build, test --native`; for a library root `check, run, test, build` and `te
 tool identities only with `--resolve-tools` (or for `--emit` and `--expect-plan`) and
 otherwise names the identities a class still needs. Measured on arm64 macOS with a
 debug toolchain build: plan without measurement about 0.01 s; the native recipe about
-2 s; the Lean kernel about 8 s (its first use after a toolchain build also prepares the
-Saniwa tool programs, about 30 s). A release toolchain is faster.
+2 s; the header inventory of a host runtime about 0.15 s for each translation unit a
+build of the root may compile (at most five; a header that several units read is
+digested once for each); the Lean kernel about 8 s (its first use
+after a toolchain build also prepares the Saniwa tool programs, about 30 s). A release
+toolchain is faster.
 
 `plan --emit FILE [--for check|build|test-native|release]` writes the canonical record
 of one class (schema `makoto.package-plan.record.v1`): every file digest, policy,
@@ -345,10 +428,14 @@ they enter neither digest.
 | `SANIWA_PRODUCER_SECONDS`, `SANIWA_TEST_WATCHDOG_MS` | Saniwa's producer watchdog, at every Lean producer step | an inconclusive outcome (`W0012`) instead of evidence in that run; never the verdict of accepted evidence | show it among the settings outside the plan |
 | `MAKOTO_BLST_PREFIX`, else a source-tree `target/host-libs/blst` (development builds), `/opt/homebrew/opt/blst`, `/usr/local` | the plan and the checked native builds (`build`, `test --native`) of a program whose sources name the BLS signing host operation | where blst is read, and availability. The header and archive contents are in the approval digest of the checked classes and the build links verified copies (§2.2), so other bytes are another digest | — |
 | `/opt/homebrew/opt/openssl@3` (fixed) | the plan and the checked native builds of programs whose sources name a TLS or cryptographic host operation | availability; its header and static archive contents are bound as above | — |
-| SDK headers of the checked host runtime beyond the generated prelude's (`sys/socket.h`, `netdb.h`, …), and the compiler runtime archive the clang driver adds when it links a checked host build | checked native builds of programs that use host operations | the checked executable of such programs. The recipe's SDK identity covers the prelude headers and the `libSystem` stubs only, so these files are in neither digest; the compile is confined to the SDK, the compiler's headers and the staged library copies | build the host runtime under the closed recipe: inventory its headers and check the linker's dependency file |
-| OpenSSL's run-time files: `openssl.cnf` in the directory compiled into the measured archive (`/opt/homebrew/etc/openssl@3` for Homebrew), any provider module that file activates, and the default trust store that `os_tls_verified` verifies against | a checked executable that uses a TLS or cryptographic host operation, when it runs: the program a `build` produces and the harnesses of `test --native` (which run with a cleared environment, so `OPENSSL_CONF` does not reach them) | what those operations do at run time: which providers are active and which certificates are trusted. Never the executable's bytes or a plan digest | initialize OpenSSL without its configuration file in a private library context, and name the trust source explicitly |
+| SDK and compiler headers the checked host runtime reads beyond the generated prelude's (`sys/socket.h`, `netdb.h`, …) | the plan and the checked native builds of programs whose sources name an operation of the external host runtime | nothing outside a digest: their names and contents are `host_runtime` in the approval digest of the checked classes, and the build refuses a header outside the inventory or with other bytes (§2.2, D-161) | — |
+| the compiler runtime archive (`libclang_rt.osx.a`) | nothing: the checked host link is the recipe's linker, which is not given the archive, and every file the linker opened is checked against the stage and the recipe (§2.2, D-162) | nothing | — |
+| `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`, else `openssl.cnf` in the directory compiled into the measured archive (`/opt/homebrew/etc/openssl@3` for Homebrew); `OPENSSL_MODULES`, `OPENSSL_ENGINES` | nothing: the host runtime initializes OpenSSL with `OPENSSL_INIT_NO_LOAD_CONFIG` before any other OpenSSL call, so no configuration file is read and no provider module or engine is loaded (D-159) | nothing | — |
+| the trust store of `os_tls_verified`: the file `SSL_CERT_FILE` names, else `cert.pem` in the directory compiled into the measured `libcrypto.a`; the directories `SSL_CERT_DIR` names, else `certs` in that directory | a checked executable, each time it runs `os_tls_verified` | which certificate authorities that operation trusts. Never the executable's bytes or a plan digest. It is a run-time input of the program by decision, like the peer and the clock (ch. 01 §6.4, D-160). A set-user-ID or set-group-ID process ignores the two variables and uses the compiled-in locations. The harnesses of `test --native` run with a cleared environment, so the two variables do not reach them | — |
+| the operating system's random source, as the measured `libcrypto.a` reads it: `CCRandomGenerateBytes`, else the random devices it names (`/dev/urandom`, `/dev/random`) | a checked executable that links `libcrypto`, when OpenSSL seeds its random generator: a TLS handshake | the secrets of the handshake, and availability. Never the executable's bytes or a plan digest. `os_random` asks the operating system directly (`arc4random_buf`) | — |
+| `OPENSSL_armcap` | OpenSSL's processor capability setup, in a checked executable that links `libcrypto`, before `main` | which implementation of an algorithm runs, and availability: a value that names an instruction the processor lacks stops the program. Never a result, the executable's bytes or a plan digest. `QLOGDIR` and `OSSL_QFILTER`, which the archive also names, are read only for QUIC connections, and the runtime opens none | — |
 | `PATH` | `git` for `fetch` and `update` | availability only: Kamotsu rehashes every object against its pin; `GIT_*` variables are removed and global and system Git configuration ignored | a fixed or configured Git executable |
-| `TMPDIR` | Saniwa scratch directories for replay and production | availability only | scratch under the package target |
+| `TMPDIR` | Saniwa scratch directories for replay and production; the scratch stage in which the headers of the host runtime are inventoried | availability only: the stage holds verified copies of measured files and the toolchain's own sources | scratch under the package target |
 | process umask | files created without an explicit mode: locks, plan records, build outputs outside a release generation | their modes only, never bytes, digests or verdicts. A published generation does not follow it: publication sets every directory and executable file to 0755 and every other file to 0644 (§2, layout under `target/`) | — |
 | `CC`, `CFLAGS`, `LDFLAGS`, `CPATH`, `SDKROOT`, `DEVELOPER_DIR`, `MACOSX_DEPLOYMENT_TARGET`, other variables | nothing: native tools run from fixed paths with a cleared environment (`LC_ALL=C`, `SOURCE_DATE_EPOCH=0`, `ZERO_AR_DATE=1`) | nothing | — |
 | `TZ`, `LANG`, `LC_*`, `SOURCE_DATE_EPOCH` | nothing in Kamotsu; Saniwa programs get `LC_ALL=C` and `TZ=UTC` | nothing | — |
@@ -369,6 +456,24 @@ evidence cache, and require equal verdicts, executable, Ofuda and evidence bytes
 Ofuda and evidence bytes hold only for empty caches: a shared cache can supply a different
 valid witness, which changes evidence and Ofuda bytes without changing a verdict or the
 executable.
+
+The host inputs have their own regressions. The back end compiles the real `host_io.c`
+against its inventory and requires a refusal when the inventory holds other bytes for
+`sys/socket.h`, does not hold it, or holds a header the compile does not read; it
+requires a refusal of a unit with an `.incbin` directive; it links a program that calls
+`__builtin_available`, whose helper only the compiler runtime archive defines, and
+requires the link to fail; it links an object with debug information in two stages and
+requires equal bytes; and it requires a refusal of a link against a dynamic library
+stored under an archive's name, and of a stage in which two library files would have
+one name. The plan qualification requires two `host_runtime` digests
+for two blst prefixes whose `blst.h` differ by one included SDK header, and a
+`host_runtime` without libraries for a root that only reads the clock. The host
+component tests run built programs under OpenSSL configuration files that the OpenSSL
+command line demonstrably obeys: the TLS program under one that activates the null
+provider alone and under one that restricts TLS 1.3 to a ciphersuite the server does
+not offer, requiring successful handshakes and the same peer certificate, and the
+cryptographic program under the first, requiring the same output bytes. Without the
+runtime's initialization the null-provider runs fail.
 
 Ordinary compiler operations try the built-in `makoto-linear/3` checker first. If it
 cannot verify the program, the compiler can use `saniwa/0.1` when the selected package

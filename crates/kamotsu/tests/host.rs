@@ -376,6 +376,41 @@ fn openssl(dir: &Dir, args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
+/// The `openssl` command with `configuration` as its configuration file.
+fn openssl_configured(dir: &Dir, configuration: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(OPENSSL).args(args).env("OPENSSL_CONF", configuration).current_dir(dir.path()).output().unwrap()
+}
+
+/// An OpenSSL configuration file that activates the null provider alone, so a process
+/// whose OpenSSL loads it can fetch no algorithm, and the check that this OpenSSL does
+/// load it.
+fn null_provider_configuration(dir: &Dir) -> std::path::PathBuf {
+    let path = dir.path().join("null-provider.cnf");
+    fs::write(&path, "openssl_conf = init\n[init]\nproviders = provs\n[provs]\nnull = null_sect\n[null_sect]\nactivate = 1\n").unwrap();
+    assert!(!openssl_configured(dir, &path, &["dgst", "-sha256", "null-provider.cnf"]).status.success(), "the null provider configuration was not loaded");
+    path
+}
+
+/// An OpenSSL configuration file that restricts every TLS 1.3 client whose OpenSSL
+/// loads it to a ciphersuite the test server does not offer, and the check that this
+/// OpenSSL does load it.
+fn ciphersuite_configuration(dir: &Dir) -> std::path::PathBuf {
+    let path = dir.path().join("ciphersuites.cnf");
+    fs::write(&path, "openssl_conf = init\n[init]\nssl_conf = ssl_sect\n[ssl_sect]\nsystem_default = sys\n[sys]\nCiphersuites = TLS_AES_128_CCM_SHA256\n").unwrap();
+    assert_eq!(openssl_configured(dir, &path, &["ciphers", "-s", "-tls1_3"]).stdout, b"TLS_AES_128_CCM_SHA256\n", "the ciphersuite configuration was not loaded");
+    path
+}
+
+/// The environment of a process whose OpenSSL would load `configuration`, and would
+/// look for provider modules and engines where there are none.
+fn hostile_openssl_environment(command: &mut Command, configuration: &Path) {
+    command
+        .env("OPENSSL_CONF", configuration)
+        .env("OPENSSL_CONF_INCLUDE", configuration.parent().unwrap())
+        .env("OPENSSL_MODULES", "/nonexistent/ossl-modules")
+        .env("OPENSSL_ENGINES", "/nonexistent/engines");
+}
+
 #[test]
 #[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS and Homebrew OpenSSL 3; run with `-- --ignored`"]
 fn tls13_alpn_leaf_and_failure_closes_socket() {
@@ -476,7 +511,7 @@ fn main() -> u8 uses io {
             "x",
             "-www",
             "-naccept",
-            "6",
+            "11",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -506,6 +541,34 @@ fn main() -> u8 uses io {
         let output = verified.output().unwrap();
         assert!(output.status.success(), "verified TLS mode {mode}: {output:?}");
     }
+    // The certificate the first, unverified handshake wrote, before the runs below
+    // replace the file.
+    let peer = fs::read(dir.path().join("d"));
+    // The host runtime loads no OpenSSL configuration file (D-159). A configuration that
+    // would leave the client without algorithms, or with a ciphersuite the server does
+    // not offer, changes neither a verified nor an unverified handshake.
+    for configuration in [null_provider_configuration(&dir), ciphersuite_configuration(&dir)] {
+        for mode in ["v", "x"] {
+            // Mode `x` creates the file it writes the peer's certificate to.
+            let _ = fs::remove_file(dir.path().join("d"));
+            let mut hostile = Command::new(cmd.get_program());
+            hostile.current_dir(dir.path()).arg(mode).env("SSL_CERT_FILE", dir.path().join("crt"));
+            hostile_openssl_environment(&mut hostile, &configuration);
+            let output = hostile.output().unwrap();
+            assert!(output.status.success(), "TLS mode {mode} under {}: {output:?}", configuration.display());
+        }
+        assert_eq!(fs::read(dir.path().join("d")).unwrap(), want, "under {}", configuration.display());
+    }
+    // The trust store of `os_tls_verified` is OpenSSL's default one (D-160): the file
+    // `SSL_CERT_FILE` names, and the hashed directories `SSL_CERT_DIR` names. Here the
+    // test certificate is trusted through a directory alone.
+    let hash = String::from_utf8(openssl(&dir, &["x509", "-in", "crt", "-noout", "-subject_hash"])).unwrap();
+    fs::create_dir(dir.path().join("roots")).unwrap();
+    fs::copy(dir.path().join("crt"), dir.path().join("roots").join(format!("{}.0", hash.trim()))).unwrap();
+    let mut directory = Command::new(cmd.get_program());
+    directory.current_dir(dir.path()).arg("v").env("SSL_CERT_DIR", dir.path().join("roots"));
+    let output = directory.output().unwrap();
+    assert!(output.status.success(), "verified TLS with a trusted directory: {output:?}");
     let mut server = server;
     let _ = server.kill();
     let _ = server.wait();
@@ -519,7 +582,7 @@ fn main() -> u8 uses io {
         "{}",
         String::from_utf8_lossy(&wrong.stderr)
     );
-    assert_eq!(fs::read(dir.path().join("d")).unwrap(), want);
+    assert_eq!(peer.unwrap(), want);
 }
 
 fn hex(text: &str) -> Vec<u8> {
@@ -536,6 +599,7 @@ fn native_crypto_matches_vectors_and_independent_openssl_cli() {
     require_native_tools_openssl_and_blst();
     let dir = package(include_str!("fixtures/host_crypto.mkt"));
     let cmd = build(&dir);
+    let program = cmd.get_program().to_owned();
     // RFC 7748 §6.1, Alice's public key and shared secret with Bob.
     let mut input = hex(
         "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a
@@ -654,6 +718,19 @@ fn native_crypto_matches_vectors_and_independent_openssl_cli() {
     for (i, (got, expected)) in result.iter().zip(want).enumerate() {
         assert_eq!(*got, expected, "provider output byte {i}");
     }
+    // The host runtime loads no OpenSSL configuration file (D-159): a configuration that
+    // would leave the default library context without algorithms changes no output byte.
+    // A ciphersuite configuration applies to TLS contexts, which this program has none
+    // of, so that one is exercised by the TLS test alone.
+    let configuration = null_provider_configuration(&dir);
+    // The program creates its output file.
+    fs::remove_file(dir.path().join("o")).unwrap();
+    let mut hostile = Command::new(&program);
+    hostile.current_dir(dir.path());
+    hostile_openssl_environment(&mut hostile, &configuration);
+    let output = hostile.output().unwrap();
+    assert!(output.status.success(), "under {}: {}", configuration.display(), String::from_utf8_lossy(&output.stderr));
+    assert_eq!(fs::read(dir.path().join("o")).unwrap(), result, "under {}", configuration.display());
 }
 
 #[test]

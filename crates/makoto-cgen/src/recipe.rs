@@ -8,6 +8,7 @@
 //! The only allowed dynamic library is libSystem. Its only allowed imports are Darwin's
 //! stream, termination, memory and synchronous parallel-loop operations in IMPORTS.
 
+use crate::host_libraries::{compiled_units, Unit, UnitHeaders};
 use makoto_base::{
     digest, from_canonical, to_canonical, Diagnostic, Diagnostics, Digest, DigestKind, Span,
 };
@@ -134,6 +135,41 @@ const LINK: &[&str] = &[
     "{sdk}/usr/lib/libSystem.tbd",
 ];
 const INSPECT: &[&str] = &["-imports", "-linked_dylibs", "program"];
+// The link of a checked host program: the linker and the settings of LINK, with the host
+// runtime objects and the staged archives of the measured libraries as further inputs,
+// which follow these arguments, and `libSystem.tbd` last. `-Z` leaves no search directory
+// and `-ignore_auto_link` no library an object could ask for, so the linker opens what
+// is named here and what `libSystem.tbd` reexports. The compiler runtime archive that
+// the clang driver would add is not among them. `-fatal_warnings` is absent because an
+// installed archive is built for the macOS it was installed on, which the linker reports
+// for each member; `check_host_link_warnings` accepts that report and nothing else.
+// `-S` leaves out the debug map: an archive member built with debug information would
+// otherwise put the path of its staged archive, which names this process, in the output.
+const HOST_LINK: &[&str] = &[
+    "-arch",
+    "arm64",
+    "-platform_version",
+    "macos",
+    DEPLOYMENT,
+    "{sdk_version}",
+    "-syslibroot",
+    "{sdk}",
+    "-Z",
+    "-ignore_auto_link",
+    "-e",
+    "_main",
+    "-exported_symbol",
+    "_main",
+    "-adhoc_codesign",
+    "-reproducible",
+    "-dead_strip",
+    "-S",
+    "-dependency_info",
+    "link.d",
+    "-o",
+    "program",
+];
+const HOST_INSPECT: &[&str] = &["-linked_dylibs", "program"];
 
 /// C0710 — the locally selected native toolchain or SDK cannot supply the recipe.
 const ENV: &str = "C0710";
@@ -365,6 +401,30 @@ fn prelude_headers(resource: &Path) -> Result<Vec<PathBuf>, Diagnostics> {
     header_paths(&output.stdout)
 }
 
+/// The name of an SDK or compiler file in an identity: `sdk/…` below the SDK and
+/// `resource/…` below the compiler's resource directory. Only plain components follow
+/// the root, so a name never leaves it.
+fn logical_name(path: &Path, resource: &Path) -> Result<String, Diagnostics> {
+    let (prefix, relative) = path
+        .strip_prefix(sdk())
+        .map(|p| ("sdk", p))
+        .or_else(|_| path.strip_prefix(resource).map(|p| ("resource", p)))
+        .map_err(|_| diagnostic(ENV, "unexpected input in Apple prelude header search"))?;
+    if relative
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(diagnostic(
+            ENV,
+            "invalid path in the native input inventory",
+        ));
+    }
+    let name = relative
+        .to_str()
+        .ok_or_else(|| diagnostic(ENV, "invalid SDK file name"))?;
+    Ok(format!("{prefix}/{name}"))
+}
+
 fn sdk_inputs(resource: &Path) -> Result<(BTreeMap<PathBuf, Digest>, Digest), Diagnostics> {
     let mut paths = prelude_headers(resource)?;
     paths.push(sdk().join("SDKSettings.json"));
@@ -388,25 +448,9 @@ fn sdk_inputs(resource: &Path) -> Result<(BTreeMap<PathBuf, Digest>, Digest), Di
         if inputs.contains_key(&path) {
             continue;
         }
-        let (prefix, relative) = path
-            .strip_prefix(sdk())
-            .map(|p| ("sdk", p))
-            .or_else(|_| path.strip_prefix(resource).map(|p| ("resource", p)))
-            .map_err(|_| diagnostic(ENV, "unexpected input in Apple prelude header search"))?;
-        if relative
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
-            return Err(diagnostic(
-                ENV,
-                "invalid path in the native input inventory",
-            ));
-        }
-        let name = relative
-            .to_str()
-            .ok_or_else(|| diagnostic(ENV, "invalid SDK file name"))?;
+        let name = logical_name(&path, resource)?;
         let value = file_digest(&path)?;
-        logical.insert(format!("{prefix}/{name}"), value.to_string());
+        logical.insert(name, value.to_string());
         inputs.insert(path, value);
     }
     let mut object = from_canonical("{}").map_err(|_| diagnostic(ENV, "invalid SDK record"))?;
@@ -546,6 +590,11 @@ impl Drop for Stage {
 }
 
 fn run(cmd: &mut Command, cwd: &Path, code: &str, message: &str) -> Result<Vec<u8>, Diagnostics> {
+    run_output(cmd, cwd, code, message).map(|output| output.stdout)
+}
+
+/// As `run`, with what a successful command wrote to its standard error.
+fn run_output(cmd: &mut Command, cwd: &Path, code: &str, message: &str) -> Result<std::process::Output, Diagnostics> {
     let output = cmd
         .current_dir(cwd)
         .output()
@@ -562,7 +611,7 @@ fn run(cmd: &mut Command, cwd: &Path, code: &str, message: &str) -> Result<Vec<u
         );
         return Err(errors);
     }
-    Ok(output.stdout)
+    Ok(output)
 }
 
 fn check_inputs(
@@ -588,12 +637,14 @@ fn check_inputs(
 
 // Apple's ld dependency_info format consists of an opcode byte and a NUL-terminated
 // string per record. The 0x10 entries are successfully opened inputs. Missing candidates
-// (0x11) and outputs (0x40) are not inputs.
-fn link_inputs(bytes: &[u8], object: &Path) -> Result<BTreeSet<PathBuf>, Diagnostics> {
+// (0x11) and outputs (0x40) are not inputs. `staged` are the inputs the build itself put
+// in its stage, by canonical path: the linker must have opened each of them, and the
+// result is every other input it opened.
+fn link_inputs(bytes: &[u8], staged: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>, Diagnostics> {
     let err = || diagnostic(BUILD, "unrecognized linker dependency inventory");
     let mut rest = bytes;
     let mut paths = BTreeSet::new();
-    let mut saw_object = false;
+    let mut opened = BTreeSet::new();
     let mut saw_version = false;
     while let Some((&op, data)) = rest.split_first() {
         let end = data.iter().position(|b| *b == 0).ok_or_else(err)?;
@@ -603,15 +654,19 @@ fn link_inputs(bytes: &[u8], object: &Path) -> Result<BTreeSet<PathBuf>, Diagnos
             0x00 if !saw_version && name.starts_with("@(#)PROGRAM:ld PROJECT:") => {
                 saw_version = true
             }
-            0x10 if Path::new(name) == object => saw_object = true,
-            0x10 => {
-                paths.insert(PathBuf::from(name));
-            }
+            0x10 => match staged.get(Path::new(name)) {
+                Some(input) => {
+                    opened.insert(input);
+                }
+                None => {
+                    paths.insert(PathBuf::from(name));
+                }
+            },
             0x11 | 0x40 => {}
             _ => return Err(err()),
         }
     }
-    if !saw_version || !saw_object || !paths.contains(&sdk().join("usr/lib/libSystem.tbd")) {
+    if !saw_version || opened.len() != staged.len() || !paths.contains(&sdk().join("usr/lib/libSystem.tbd")) {
         return Err(err());
     }
     Ok(paths)
@@ -736,6 +791,45 @@ fn check_translation_unit(source: &str) -> Result<(), Diagnostics> {
 /// own artifacts. A failed compile, link or import check publishes nothing.
 pub fn build(c_source: &str, recipe: &Recipe, out_dir: &Path) -> Result<Artifact, Diagnostics> {
     check_translation_unit(c_source)?;
+    check_tools(recipe)?;
+    let stage = Stage::new(out_dir)?;
+    compile_program(&stage, c_source, recipe)?;
+
+    let mut linker = command("ld");
+    substitute(
+        &mut linker,
+        LINK,
+        &recipe.resource,
+        &recipe.tools.sdk.version,
+    );
+    run(
+        &mut linker,
+        &stage.0,
+        BUILD,
+        "Apple ld did not link the generated object",
+    )?;
+    let depfile = fs::read(stage.0.join("link.d"))
+        .map_err(|_| diagnostic(IO, "could not read linker dependency inventory"))?;
+    let object = stage
+        .0
+        .join("program.o")
+        .canonicalize()
+        .map_err(|_| diagnostic(IO, "could not locate generated object"))?;
+    check_inputs(&recipe.inputs, link_inputs(&depfile, &BTreeSet::from([object]))?)?;
+
+    let report = run(
+        command("dyld_info").args(INSPECT),
+        &stage.0,
+        CLOSURE,
+        "could not inspect linked import inventory",
+    )?;
+    check_imports(&report)?;
+    publish(&stage, out_dir, c_source)
+}
+
+/// Refuse a native tool, or a library a tool loads, that changed since the recipe was
+/// selected. Every build starts here.
+fn check_tools(recipe: &Recipe) -> Result<(), Diagnostics> {
     for (name, expected) in [
         ("clang", recipe.tools.cc.digest),
         ("ld", recipe.tools.linker.digest),
@@ -756,7 +850,12 @@ pub fn build(c_source: &str, recipe: &Recipe, out_dir: &Path) -> Result<Artifact
             ));
         }
     }
-    let stage = Stage::new(out_dir)?;
+    Ok(())
+}
+
+/// Compile the generated unit in `stage` under the recipe, and require that it read the
+/// recipe's prelude headers and nothing else.
+fn compile_program(stage: &Stage, c_source: &str, recipe: &Recipe) -> Result<(), Diagnostics> {
     fs::write(stage.0.join("program.c"), c_source)
         .map_err(|_| diagnostic(IO, "could not write generated C in the build stage"))?;
     let mut cc = command("clang");
@@ -783,38 +882,7 @@ pub fn build(c_source: &str, recipe: &Recipe, out_dir: &Path) -> Result<Artifact
             "missing generated translation unit in compiler inventory",
         ));
     }
-    check_inputs(&recipe.inputs, headers)?;
-
-    let mut linker = command("ld");
-    substitute(
-        &mut linker,
-        LINK,
-        &recipe.resource,
-        &recipe.tools.sdk.version,
-    );
-    run(
-        &mut linker,
-        &stage.0,
-        BUILD,
-        "Apple ld did not link the generated object",
-    )?;
-    let depfile = fs::read(stage.0.join("link.d"))
-        .map_err(|_| diagnostic(IO, "could not read linker dependency inventory"))?;
-    let object = stage
-        .0
-        .join("program.o")
-        .canonicalize()
-        .map_err(|_| diagnostic(IO, "could not locate generated object"))?;
-    check_inputs(&recipe.inputs, link_inputs(&depfile, &object)?)?;
-
-    let report = run(
-        command("dyld_info").args(INSPECT),
-        &stage.0,
-        CLOSURE,
-        "could not inspect linked import inventory",
-    )?;
-    check_imports(&report)?;
-    publish(&stage, out_dir, c_source)
+    check_inputs(&recipe.inputs, headers)
 }
 
 fn publish(stage: &Stage, out_dir: &Path, c_source: &str) -> Result<Artifact, Diagnostics> {
@@ -833,42 +901,221 @@ fn publish(stage: &Stage, out_dir: &Path, c_source: &str) -> Result<Artifact, Di
     })
 }
 
-
-/// Whether a checked host compile may have read `path`: the staged source, a staged copy
-/// of a measured host library, or a file below one of `roots` (the recipe's SDK and the
-/// compiler's own headers). Below a root only plain components are accepted: a `..`
-/// there names a file outside the root, which a comparison of leading components
-/// alone would still accept.
-fn host_header_allowed(path: &Path, source: &str, roots: &[&Path]) -> bool {
-    let plain = |p: &Path| p.components().all(|c| matches!(c, std::path::Component::Normal(_)));
-    if path.is_relative() {
-        return plain(path) && (path.starts_with("host-libs") || path == Path::new(source));
+/// Stage one unit of the host runtime in the empty directory `dir`: its source, and
+/// verified copies of the headers of the libraries it is compiled against. Returns the
+/// compiler invocation of the unit up to its output arguments: the recipe's compile
+/// arguments, the unit's definitions, and the staged `include` directories.
+///
+/// The inventory of a unit and its compilation both start here, each in a directory of
+/// its own, so both search the same directories and find the same files in them,
+/// whatever else a program links. Inline assembly is refused: an assembler directive
+/// can read a file (`.incbin`) that no dependency report names.
+fn unit_compiler(dir: &Path, unit: &Unit, recipe: &Recipe, libraries: &crate::HostLibraries) -> Result<Command, Diagnostics> {
+    fs::create_dir(dir)
+        .and_then(|()| fs::write(dir.join(unit.source), unit.text))
+        .map_err(|_| diagnostic(IO, "could not stage a host runtime source"))?;
+    let staged = libraries.stage_headers(unit, dir)?;
+    let mut cc = command("clang");
+    substitute(&mut cc, CC_ARGS, &recipe.resource, &recipe.tools.sdk.version);
+    cc.arg("-fno-gnu-inline-asm");
+    for define in unit.defines {
+        cc.arg(format!("-D{define}"));
     }
-    roots.iter().any(|root| path.strip_prefix(root).is_ok_and(plain))
+    for &library in unit.includes {
+        let directory = staged
+            .get(library)
+            .ok_or_else(|| diagnostic(BUILD, "a host library of the checked host build was not staged"))?;
+        cc.arg("-I").arg(directory.join("include"));
+    }
+    Ok(cc)
 }
 
-/// Decide which paths a checked host compile may have read. Every path is the staged
-/// source, a staged copy of a measured host library, or a header of the recipe's SDK or
-/// compiler. An installed prefix, or any other directory, is refused.
-fn check_host_headers(stage: &Stage, depfile: &str, source: &str, recipe: &Recipe) -> Result<(), Diagnostics> {
-    let bytes = fs::read(stage.0.join(depfile))
-        .map_err(|_| diagnostic(IO, "could not read compiler dependency inventory"))?;
-    let sdk = sdk();
+/// The name of a staged copy of a measured library header in a unit's dependency
+/// report: a relative path below `host-libs`, as the including text spells it. A unit's
+/// directory holds nothing else there, and only plain components are accepted, so the
+/// path cannot leave it.
+fn staged_header(path: &Path) -> Option<String> {
+    let plain = |name: &str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(name) => names.push(name.to_str().filter(|name| plain(name))?),
+            _ => return None,
+        }
+    }
+    (names.len() > 1 && names[0] == "host-libs").then(|| names.join("/"))
+}
+
+fn outside_host_inputs(path: &Path) -> Diagnostics {
+    diagnostic(
+        BUILD,
+        &format!(
+            "the checked host build read {}, which is outside the measured host libraries and the header inventory of the host runtime",
+            path.display()
+        ),
+    )
+}
+
+/// Inventory, for each of `units`, the SDK and compiler headers it reads: the compiler's
+/// own dependency report for the unit, compiled as `unit_compiler` has it, in a scratch
+/// stage that holds verified copies of the measured library headers and nothing else.
+/// A header anywhere else is refused.
+///
+/// The tools are not digested again here. A build is what relies on the inventory, and
+/// it checks the tools first and then every header its own compile reads: a header the
+/// inventory lacks stops that build, and one it holds needlessly is only bound.
+pub(crate) fn inventory_units(units: &[&Unit], libraries: &crate::HostLibraries, recipe: &Recipe) -> Result<Vec<UnitHeaders>, Diagnostics> {
+    let stage = Stage::new(&std::env::temp_dir())?;
+    let mut inventories = Vec::new();
+    for (index, unit) in units.iter().enumerate() {
+        let dir = stage.0.join(format!("unit-{index}"));
+        let mut cc = unit_compiler(&dir, unit, recipe, libraries)?;
+        cc.args(["-M", "-MT", "program.o", unit.source]);
+        let report = run(&mut cc, &dir, ENV, "could not inventory the headers of the checked host runtime")?;
+        let mut headers = UnitHeaders::default();
+        let mut saw_source = false;
+        for path in header_paths(&report)? {
+            if path.is_relative() {
+                if path == Path::new(unit.source) {
+                    saw_source = true;
+                } else {
+                    headers.staged.insert(staged_header(&path).ok_or_else(|| outside_host_inputs(&path))?);
+                }
+                continue;
+            }
+            let name = logical_name(&path, &recipe.resource).map_err(|_| outside_host_inputs(&path))?;
+            let value = file_digest(&path)?;
+            headers.logical.insert(name, value);
+            headers.files.insert(path, value);
+        }
+        if !saw_source {
+            return Err(diagnostic(BUILD, "missing host runtime source in compiler inventory"));
+        }
+        inventories.push(headers);
+    }
+    Ok(inventories)
+}
+
+/// Require that a unit's compile read its own source and exactly what the unit's
+/// inventory names: the staged copies of measured library headers under the inventoried
+/// names, and the SDK and compiler headers, whose bytes are still the inventoried ones.
+/// Any other path, any changed header and any inventoried header the compile did not
+/// read stops the build: a header can choose its text by whether another one exists
+/// (`__has_include`), so a header that is gone is a changed input too.
+fn check_unit_headers(paths: Vec<PathBuf>, unit: &Unit, measured: &UnitHeaders) -> Result<(), Diagnostics> {
     let mut saw_source = false;
-    for path in header_paths(&bytes)? {
-        saw_source |= path == Path::new(source);
-        if !host_header_allowed(&path, source, &[&sdk, &recipe.resource]) {
+    let mut read = BTreeSet::new();
+    let mut staged = BTreeSet::new();
+    for path in paths {
+        if path.is_relative() {
+            if path == Path::new(unit.source) {
+                saw_source = true;
+                continue;
+            }
+            match staged_header(&path).filter(|name| measured.staged.contains(name)) {
+                Some(name) => staged.insert(name),
+                None => return Err(outside_host_inputs(&path)),
+            };
+            continue;
+        }
+        let expected = measured.files.get(&path).ok_or_else(|| outside_host_inputs(&path))?;
+        if file_digest(&path)? != *expected {
             return Err(diagnostic(
                 BUILD,
-                &format!(
-                    "the checked host build read {}, which is outside the measured host libraries, the SDK and the compiler",
-                    path.display()
-                ),
+                &format!("{}, a header of the host runtime, changed after it was measured", path.display()),
             ));
         }
+        read.insert(path);
     }
     if !saw_source {
         return Err(diagnostic(BUILD, "missing checked host source in compiler inventory"));
+    }
+    let unread = measured
+        .files
+        .keys()
+        .filter(|path| !read.contains(*path))
+        .map(|path| path.display().to_string())
+        .chain(measured.staged.difference(&staged).cloned())
+        .next();
+    if let Some(unread) = unread {
+        return Err(diagnostic(BUILD, &format!("the checked host build did not read {unread}, a header of the inventory of the host runtime")));
+    }
+    Ok(())
+}
+
+/// Compile one unit of the host runtime in a directory of its own below `stage`, write
+/// its object into `stage`, and require of what the compiler read what
+/// `check_unit_headers` states.
+fn compile_unit(stage: &Stage, unit: &Unit, recipe: &Recipe, libraries: &crate::HostLibraries, measured: &UnitHeaders) -> Result<(), Diagnostics> {
+    let dir = stage.0.join(format!("{}.unit", unit.object));
+    let mut cc = unit_compiler(&dir, unit, recipe, libraries)?;
+    cc.args(["-MD", "-MF", "unit.d", "-MT", "program.o", "-c", unit.source, "-o"]).arg(Path::new("..").join(unit.object));
+    run(&mut cc, &dir, BUILD, "could not compile checked native host program")?;
+    let report = fs::read(dir.join("unit.d")).map_err(|_| diagnostic(IO, "could not read compiler dependency inventory"))?;
+    check_unit_headers(header_paths(&report)?, unit, measured)
+}
+
+/// Link `program.o`, the runtime's `objects` and the staged `archives` (paths relative
+/// to `stage`) with the recipe's linker under `HOST_LINK`.
+///
+/// The compiler driver is not involved, so the linker is given no compiler runtime
+/// archive: a symbol that only that archive defines stays undefined and the link fails.
+/// The linker's dependency report must name every object and archive of the stage, and
+/// every other file it opened must be an input of the recipe with unchanged bytes.
+fn link_host(stage: &Stage, objects: &[&str], archives: &[PathBuf], recipe: &Recipe) -> Result<(), Diagnostics> {
+    let mut link = command("ld");
+    substitute(&mut link, HOST_LINK, &recipe.resource, &recipe.tools.sdk.version);
+    link.arg("program.o").args(objects).args(archives).arg(sdk().join("usr/lib/libSystem.tbd"));
+    let linked = run_output(&mut link, &stage.0, BUILD, "could not link checked native host program")?;
+    // The linker reports its inputs by canonical path.
+    let root = stage.0.canonicalize().map_err(|_| diagnostic(IO, "could not locate the build stage"))?;
+    let archives: BTreeSet<_> = archives.iter().map(|archive| root.join(archive)).collect();
+    check_host_link_warnings(&linked.stderr, &archives)?;
+    let mut inputs = archives;
+    inputs.insert(root.join("program.o"));
+    inputs.extend(objects.iter().map(|object| root.join(object)));
+    let report = fs::read(stage.0.join("link.d"))
+        .map_err(|_| diagnostic(IO, "could not read linker dependency inventory"))?;
+    check_inputs(&recipe.inputs, link_inputs(&report, &inputs)?)?;
+    let dylibs = run(command("dyld_info").args(HOST_INSPECT), &stage.0, CLOSURE, "could not inspect the linked libraries")?;
+    check_linked_dylibs(&dylibs)
+}
+
+/// A successful checked host link may report one thing: that a member of a staged
+/// archive was built for a newer macOS than the deployment target. An installed archive
+/// is built for the macOS it was installed on, and its bytes are the measured ones
+/// either way. Every other report stops the build, as `-fatal_warnings` does in a
+/// closed link.
+fn check_host_link_warnings(stderr: &[u8], archives: &BTreeSet<PathBuf>) -> Result<(), Diagnostics> {
+    let text = String::from_utf8_lossy(stderr);
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        // The member is `<archive>[<index>](<name>)`. The known archive path is taken
+        // off first, since the path of a stage may hold any text of the report.
+        let member_of_staged_archive = line.strip_prefix("ld: warning: object file (").is_some_and(|rest| {
+            archives.iter().filter_map(|archive| archive.to_str()).any(|archive| {
+                rest.strip_prefix(archive)
+                    .filter(|member| member.starts_with('['))
+                    .and_then(|member| member.split_once(") was built for newer 'macOS' version ("))
+                    .is_some_and(|(_, versions)| versions.ends_with(&format!(") than being linked ({DEPLOYMENT})")))
+            })
+        });
+        if !member_of_staged_archive {
+            let mut errors = Diagnostics::new();
+            errors.push(
+                Diagnostic::error(BUILD, Span::DUMMY, "Apple ld reported an unexpected condition while linking the checked host program")
+                    .with_note(line.to_owned()),
+            );
+            return Err(errors);
+        }
+    }
+    Ok(())
+}
+
+/// The only dynamic library of a checked host program is `libSystem`.
+fn check_linked_dylibs(bytes: &[u8]) -> Result<(), Diagnostics> {
+    let lines: Vec<_> = std::str::from_utf8(bytes).unwrap_or("").lines().map(str::trim).collect();
+    if lines != ["program [arm64]:", "-linked_dylibs:", "attributes       load path", "/usr/lib/libSystem.B.dylib"] {
+        return Err(diagnostic(CLOSURE, "the checked host program links a dynamic library other than libSystem"));
     }
     Ok(())
 }
@@ -877,9 +1124,15 @@ fn check_host_headers(stage: &Stage, depfile: &str, source: &str, recipe: &Recip
 /// This development path uses system services and the installed libraries measured in
 /// `libraries`; it does not produce a release or a replayable closed-recipe record.
 ///
-/// The compiler and the linker are given no installed prefix. The measured headers and
-/// static archives are copied into the private stage, each copy is checked against its
-/// measured digest, and the executable holds the archive code it was linked with.
+/// Every file the compiler and the linker read is bound. The generated unit is compiled
+/// as in a closed build and may read the recipe's prelude headers only. The measured
+/// library headers and static archives are copied into the private stage, each copy is
+/// checked against its measured digest, and no installed prefix is passed to a tool.
+/// Each unit of the host runtime is compiled in a directory of its own and reads the
+/// copies of its libraries' headers and exactly the SDK and compiler headers of its
+/// inventory in `libraries`, unchanged. The link is the recipe's linker under
+/// `HOST_LINK`: its dependency report must name the stage's objects and archives and
+/// inputs of the recipe, and nothing else.
 pub fn build_checked_host(
     program: &makoto_core::Program,
     cases: &[makoto_core::FnId],
@@ -891,42 +1144,28 @@ pub fn build_checked_host(
     let c = if cases.is_empty() { crate::emit_c(program, crate::Mode::Checked)? }
             else { crate::emit_test_suite(program, cases)? };
     check_translation_unit(&c)?;
+    check_tools(recipe)?;
+    let units = compiled_units(needs);
+    let inventories = units
+        .iter()
+        .map(|unit| libraries.unit_headers(unit))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| diagnostic(BUILD, "the checked host build needs a header inventory of the host runtime that was not measured for this command"))?;
     let stage = Stage::new(out_dir)?;
-    let staged = libraries.stage(needs, &stage.0)?;
+    let staged = libraries.stage_archives(needs, &stage.0)?;
     let library = |name: &str| staged.get(name).cloned()
         .ok_or_else(|| diagnostic(BUILD, "a host library of the checked host build was not staged"));
-    let write = |name: &str, data: &str| fs::write(stage.0.join(name), data)
-        .map_err(|_| diagnostic(IO, "could not stage checked host sources"));
-    write("program.c", &c)?;
-    write("host.c", include_str!("host_io.c"))?;
-    let mut sources = vec![("program.c", "program.o"), ("host.c", "host.o")];
-    if needs.crypto {
-        write("host_crypto.c", include_str!("host_crypto.c"))?;
-        sources.push(("host_crypto.c", "host_crypto.o"));
+    compile_program(&stage, &c, recipe)?;
+    for (unit, measured) in units.iter().zip(inventories) {
+        compile_unit(&stage, unit, recipe, libraries, measured)?;
     }
-    for &(source, obj) in &sources {
-        let mut cc = command("clang");
-        substitute(&mut cc, CC_ARGS, &recipe.resource, &recipe.tools.sdk.version);
-        if source == "host.c" && needs.tls { cc.arg("-DMK_TLS"); }
-        if source != "program.c" && (needs.crypto || needs.tls) {
-            cc.arg("-I").arg(library("openssl")?.join("include"));
-        }
-        if source == "host_crypto.c" && needs.bls {
-            cc.arg("-DMK_BLS").arg("-I").arg(library("blst")?.join("include"));
-        }
-        let depfile = format!("{obj}.d");
-        cc.args(["-MD", "-MF", &depfile, "-MT", "program.o", "-c", source, "-o", obj]);
-        run(&mut cc, &stage.0, BUILD, "could not compile checked native host program")?;
-        check_host_headers(&stage, &depfile, source, recipe)?;
-    }
-    let mut link = command("clang");
-    link.args(["--no-default-config", "-target", "arm64-apple-macos14.0", "-isysroot"])
-        .arg(sdk()).args(["-Wl,-dead_strip", "-o", "program"]);
-    for &(_, obj) in &sources { link.arg(obj); }
-    if needs.tls { link.arg(library("openssl")?.join("lib/libssl.a")); }
-    if needs.crypto || needs.tls { link.arg(library("openssl")?.join("lib/libcrypto.a")); }
-    if needs.bls { link.arg(library("blst")?.join("lib/libblst.a")); }
-    run(&mut link, &stage.0, BUILD, "could not link checked native host program")?;
+
+    let mut archives = Vec::new();
+    if needs.tls() { archives.push(library("openssl")?.join("lib/libssl.a")); }
+    if needs.crypto() || needs.tls() { archives.push(library("openssl")?.join("lib/libcrypto.a")); }
+    if needs.bls() { archives.push(library("blst")?.join("lib/libblst.a")); }
+    let objects: Vec<_> = units.iter().map(|unit| unit.object).collect();
+    link_host(&stage, &objects, &archives, recipe)?;
     publish(&stage, out_dir, &c)
 }
 
@@ -934,38 +1173,338 @@ pub fn build_checked_host(
 mod tests {
     use super::*;
 
+    fn unit(source: &'static str) -> Unit {
+        Unit { name: source, source, object: "unit.o", text: "", defines: &[], includes: &[] }
+    }
+
     #[test]
-    fn a_checked_host_compile_reads_only_the_stage_the_sdk_and_the_compiler() {
-        let sdk = Path::new("/tools/SDKs/MacOSX.sdk");
-        let resource = Path::new("/tools/usr/bin/../lib/clang/17");
-        let allowed = |path: &str| host_header_allowed(Path::new(path), "program.c", &[sdk, resource]);
-        for path in [
-            "program.c",
-            "host-libs/openssl/include/openssl/evp.h",
-            "host-libs/blst/include/blst.h",
-            "/tools/SDKs/MacOSX.sdk/usr/include/sys/socket.h",
-            // The recipe's own spelling of a root may hold `..`; what follows it may not.
-            "/tools/usr/bin/../lib/clang/17/include/stdint.h",
-        ] {
-            assert!(allowed(path), "{path}");
-        }
-        for path in [
+    fn a_host_runtime_compile_reads_its_inventory_and_staged_library_headers_only() {
+        let temp = Stage::new(&std::env::temp_dir()).unwrap();
+        let header = |name: &str, bytes: &[u8]| {
+            let path = temp.0.join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        };
+        let (socket, netdb) = (header("socket.h", b"socket"), header("netdb.h", b"netdb"));
+        let mut measured = UnitHeaders::default();
+        measured.files.insert(socket.clone(), file_digest(&socket).unwrap());
+        measured.staged = ["host-libs/openssl/include/openssl/evp.h", "host-libs/blst/include/blst.h"].map(str::to_owned).into();
+        let host = unit("host.c");
+        let check = |paths: &[&Path]| check_unit_headers(paths.iter().map(|p| p.to_path_buf()).collect(), &host, &measured);
+        let refusal = |paths: &[&Path]| check(paths).unwrap_err().iter().map(|d| format!("{} {}", d.code, d.message)).collect::<String>();
+        let source = Path::new("host.c");
+        check(&[
+            source,
+            &socket,
+            Path::new("host-libs/openssl/include/openssl/evp.h"),
+            Path::new("host-libs/blst/include/blst.h"),
+        ])
+        .unwrap();
+        // A header of the SDK that the inventory does not hold: the old check accepted
+        // every file below the SDK and the compiler.
+        assert!(refusal(&[source, &netdb]).contains("outside the measured host libraries and the header inventory"));
+        for outside in [
             // An installed prefix, the working directory and other staged files.
             "/opt/homebrew/opt/openssl@3/include/openssl/evp.h",
             "/usr/local/include/blst.h",
             "other.h",
             "host_io.h",
-            // A path that begins inside a root and leaves it.
-            "/tools/SDKs/MacOSX.sdk/../../../tmp/x.h",
-            "/tools/SDKs/MacOSX.sdk/usr/include/../../../../tmp/x.h",
-            "/tools/usr/bin/../lib/clang/17/../../../../tmp/x.h",
+            "program.c",
+            // A path that begins in the stage's library copies and leaves them.
             "host-libs/../x.h",
             "host-libs/openssl/../../../x.h",
-            "./program.c",
-            "/tools/SDKs/MacOSX.sdk.other/usr/include/x.h",
+            "./host.c",
         ] {
-            assert!(!allowed(path), "{path}");
+            let refused = refusal(&[source, Path::new(outside)]);
+            assert!(refused.starts_with(BUILD) && refused.contains(outside) && refused.contains("outside the measured"), "{outside}: {refused}");
         }
+        // A spelling of an inventoried header through `..` is another path, and is refused.
+        let detour = temp.0.join("sub/../socket.h");
+        assert!(refusal(&[source, &detour]).contains("outside the measured"));
+        // The inventoried path with other bytes.
+        fs::write(&socket, b"another socket.h").unwrap();
+        let changed = refusal(&[source, &socket]);
+        assert!(changed.starts_with(BUILD) && changed.contains("socket.h") && changed.contains("changed after it was measured"), "{changed}");
+        fs::write(&socket, b"socket").unwrap();
+        // A report that does not name the unit's own source is not a report of the unit.
+        assert!(refusal(&[&socket]).contains("missing checked host source"));
+        assert!(refusal(&[Path::new("host_crypto.c"), &socket]).contains("outside the measured"));
+        // An inventoried header the compile did not read: a header that tests for it
+        // with `__has_include` took its other branch.
+        let (evp, blst) = (Path::new("host-libs/openssl/include/openssl/evp.h"), Path::new("host-libs/blst/include/blst.h"));
+        let unread = refusal(&[source, evp, blst]);
+        assert!(unread.starts_with(BUILD) && unread.contains("did not read") && unread.contains("socket.h"), "{unread}");
+        // The same holds for a library header: the unit was inventoried reading it.
+        let unread = refusal(&[source, &socket, evp]);
+        assert!(unread.starts_with(BUILD) && unread.contains("did not read host-libs/blst/include/blst.h"), "{unread}");
+        // A library header the unit was not inventoried with, though the stage holds it,
+        // and another spelling of one it was: a volume that ignores case resolves both.
+        for other in ["host-libs/openssl/include/openssl/ssl.h", "host-libs/openssl/include/openssl/EVP.h", "host-libs/blst/include/sub dir/blst.h", "host-libs"] {
+            let refused = refusal(&[source, &socket, evp, blst, Path::new(other)]);
+            assert!(refused.starts_with(BUILD) && refused.contains(other) && refused.contains("outside the measured"), "{other}: {refused}");
+        }
+        assert_eq!(staged_header(Path::new("host-libs/openssl/include/./openssl//evp.h")).as_deref(), Some("host-libs/openssl/include/openssl/evp.h"));
+    }
+
+    #[test]
+    fn the_host_link_is_the_closed_link_with_staged_inputs_and_one_known_report() {
+        // The closed recipe's link without `-fatal_warnings`, with `-dead_strip`, and with
+        // its inputs supplied by the build: the same linker settings and search rules.
+        let closed: Vec<_> = LINK.iter().copied().filter(|arg| !matches!(*arg, "-fatal_warnings" | "program.o" | "{sdk}/usr/lib/libSystem.tbd")).collect();
+        let host: Vec<_> = HOST_LINK.iter().copied().filter(|arg| !matches!(*arg, "-dead_strip" | "-S")).collect();
+        assert_eq!(host, closed);
+        assert!(HOST_LINK.contains(&"-dead_strip") && HOST_LINK.contains(&"-S"));
+        assert!(HOST_LINK.contains(&"-Z") && HOST_LINK.contains(&"-ignore_auto_link") && HOST_LINK.contains(&"-dependency_info"));
+
+        let archive = PathBuf::from("/stage/host-libs/openssl/lib/libssl.a");
+        let archives = BTreeSet::from([archive.clone()]);
+        let newer = |path: &str, linked: &str| format!("ld: warning: object file ({path}[3](libssl-lib-d1_lib.o)) was built for newer 'macOS' version (27.0) than being linked ({linked})\n");
+        let known = newer("/stage/host-libs/openssl/lib/libssl.a", DEPLOYMENT);
+        check_host_link_warnings(b"", &archives).unwrap();
+        check_host_link_warnings(format!("{known}\n{known}").as_bytes(), &archives).unwrap();
+        for unexpected in [
+            // The same report about an archive that is not a staged copy.
+            newer("/opt/homebrew/Cellar/openssl@3/3.5.10/lib/libssl.a", DEPLOYMENT),
+            // Another deployment target than the recipe's.
+            newer("/stage/host-libs/openssl/lib/libssl.a", "13.0"),
+            "ld: warning: ignoring duplicate libraries: 'libcrypto.a'\n".to_owned(),
+            "ld: warning: object file (/stage/host-libs/openssl/lib/libssl.a[3](x.o)) has no symbols\n".to_owned(),
+            format!("{known}ld: warning: search path '/usr/local/lib' not found\n"),
+            // A path that only begins like the staged archive's.
+            newer("/stage/host-libs/openssl/lib/libssl.a.other", DEPLOYMENT),
+        ] {
+            let refused = check_host_link_warnings(unexpected.as_bytes(), &archives).unwrap_err();
+            let refused = refused.iter().next().unwrap();
+            assert_eq!(refused.code, BUILD, "{unexpected}");
+            assert!(refused.notes.iter().any(|note| unexpected.contains(note.as_str())), "{unexpected}: {refused:?}");
+        }
+
+        // A stage whose own path holds a bracket: the archive is matched whole.
+        let bracket = BTreeSet::from([PathBuf::from("/out/build[arm]/stage/host-libs/blst/lib/libblst.a")]);
+        check_host_link_warnings(newer("/out/build[arm]/stage/host-libs/blst/lib/libblst.a", DEPLOYMENT).as_bytes(), &bracket).unwrap();
+        assert!(check_host_link_warnings(newer("/out/build", DEPLOYMENT).as_bytes(), &bracket).is_err());
+        // Nor does the text of the report itself in the path of a stage end the path.
+        let quoting = "/out/x) was built for newer 'macOS' version (1/host-libs/blst/lib/libblst.a";
+        check_host_link_warnings(newer(quoting, DEPLOYMENT).as_bytes(), &BTreeSet::from([PathBuf::from(quoting)])).unwrap();
+
+        let dylibs = "program [arm64]:\n    -linked_dylibs:\n        attributes       load path\n                         /usr/lib/libSystem.B.dylib\n";
+        check_linked_dylibs(dylibs.as_bytes()).unwrap();
+        for other in [
+            format!("{dylibs}                         /usr/lib/libz.1.dylib\n"),
+            dylibs.replace("/usr/lib/libSystem.B.dylib", "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib"),
+            String::new(),
+        ] {
+            assert_eq!(check_linked_dylibs(other.as_bytes()).unwrap_err().iter().next().unwrap().code, CLOSURE);
+        }
+    }
+
+    #[test]
+    fn a_link_report_names_every_staged_input_and_nothing_else_outside_the_recipe() {
+        let record = |op: u8, name: &str| [&[op][..], name.as_bytes(), &[0]].concat();
+        let stub = sdk().join("usr/lib/libSystem.tbd");
+        let stub = stub.to_str().unwrap();
+        let (object, host, archive) = ("/stage/program.o", "/stage/host.o", "/stage/host-libs/openssl/lib/libcrypto.a");
+        let staged: BTreeSet<_> = [object, host, archive].into_iter().map(PathBuf::from).collect();
+        let report = |inputs: &[&str]| {
+            let mut bytes = record(0x00, "@(#)PROGRAM:ld PROJECT:ld-1\n");
+            for input in inputs {
+                bytes.extend(record(0x10, input));
+            }
+            bytes.extend(record(0x11, "/absent/libSystem.dylib"));
+            bytes.extend(record(0x40, "/stage/program"));
+            bytes
+        };
+        // What the stage supplied is accounted for; the rest is checked against the recipe.
+        let rest = link_inputs(&report(&[object, host, archive, stub]), &staged).unwrap();
+        assert_eq!(rest, BTreeSet::from([PathBuf::from(stub)]));
+        // The compiler runtime archive, or any other file, is an input outside the stage:
+        // it is returned, and `check_inputs` refuses it because the recipe does not hold it.
+        let runtime = "/toolchain/lib/clang/21/lib/darwin/libclang_rt.osx.a";
+        let rest = link_inputs(&report(&[object, host, archive, stub, runtime]), &staged).unwrap();
+        assert!(rest.contains(Path::new(runtime)));
+        let recipe = BTreeMap::from([(PathBuf::from(stub), digest(DigestKind::Tool, b"stub"))]);
+        let refused = check_inputs(&recipe, BTreeSet::from([PathBuf::from(runtime)])).unwrap_err();
+        assert!(refused.iter().any(|d| d.code == BUILD && d.message.contains("outside the selected recipe")), "{refused:?}");
+        // A staged input the linker did not open, and a report without the umbrella stub.
+        assert!(link_inputs(&report(&[object, archive, stub]), &staged).is_err());
+        assert!(link_inputs(&report(&[object, host, archive]), &staged).is_err());
+        // One object, as in a closed link.
+        let closed = BTreeSet::from([PathBuf::from(object)]);
+        assert_eq!(link_inputs(&report(&[object, stub]), &closed).unwrap().len(), 1);
+        assert!(link_inputs(&report(&[stub]), &closed).is_err());
+    }
+
+    fn refusal(result: Result<(), Diagnostics>) -> String {
+        result.unwrap_err().iter().map(|d| format!("{} {} {}\n", d.code, d.message, d.notes.join("\n"))).collect()
+    }
+
+    /// The real host runtime under the recipe's tools. `host.c` reads SDK headers that
+    /// the generated prelude does not, so the recipe's inputs do not cover them. Its
+    /// compile is accepted against exactly its inventory, and refused when the inventory
+    /// holds other bytes for one header, does not hold it, or holds one more.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_host_runtime_compiles_against_its_inventoried_headers_and_no_others() {
+        let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+        let files = crate::HostNeeds::of(makoto_core::HostOp::Open);
+        let libraries = crate::HostLibraries::measure(files, &crate::HostPrefixes { openssl: Vec::new(), blst: Vec::new() }).unwrap();
+        let units = compiled_units(files);
+        let [host] = units[..] else { panic!("a program of file operations compiles the host runtime alone") };
+        let inventory = inventory_units(&units, &libraries, &recipe).unwrap().remove(0);
+        assert_eq!(inventory.files.len(), inventory.logical.len());
+        for name in ["sdk/usr/include/sys/socket.h", "sdk/usr/include/netdb.h", "sdk/usr/include/dirent.h", "sdk/usr/include/stdio.h"] {
+            assert!(inventory.logical.contains_key(name), "{name}");
+        }
+        let socket = sdk().join("usr/include/sys/socket.h");
+        assert_eq!(inventory.files.get(&socket), Some(&file_digest(&socket).unwrap()));
+        // The recipe's SDK identity is the prelude's headers: it does not hold this one.
+        assert!(!recipe.inputs.contains_key(&socket));
+        assert!(inventory.logical.keys().all(|name| name.starts_with("sdk/") || name.starts_with("resource/")));
+        // The same compiler and the same files: the inventory is reproducible.
+        assert_eq!(inventory_units(&units, &libraries, &recipe).unwrap(), [inventory.clone()]);
+
+        let compile = |unit: &Unit, measured: &UnitHeaders| {
+            let stage = Stage::new(&std::env::temp_dir()).unwrap();
+            compile_unit(&stage, unit, &recipe, &libraries, measured)?;
+            assert!(stage.0.join(unit.object).is_file());
+            Ok(())
+        };
+        compile(host, &inventory).unwrap();
+        // The header on disk is not the one the inventory measured.
+        let mut other = inventory.clone();
+        other.files.insert(socket.clone(), digest(DigestKind::Tool, b"another socket.h"));
+        let changed = refusal(compile(host, &other));
+        assert!(changed.starts_with(BUILD) && changed.contains("sys/socket.h") && changed.contains("changed after it was measured"), "{changed}");
+        // The same holds for a header that the recipe measured for the prelude: a unit's
+        // headers are compared with the unit's inventory, and none is accepted by name.
+        let shared = inventory.files.keys().find(|path| recipe.inputs.contains_key(*path) && path.extension().is_some_and(|e| e == "h")).unwrap().clone();
+        let mut stale = inventory.clone();
+        stale.files.insert(shared.clone(), digest(DigestKind::Tool, b"another prelude header"));
+        let changed = refusal(compile(host, &stale));
+        assert!(changed.starts_with(BUILD) && changed.contains(shared.to_str().unwrap()) && changed.contains("changed after it was measured"), "{changed}");
+        // The compile reads a header the inventory does not hold.
+        let mut without = inventory.clone();
+        without.files.remove(&socket);
+        let outside = refusal(compile(host, &without));
+        assert!(outside.starts_with(BUILD) && outside.contains("sys/socket.h") && outside.contains("outside the measured host libraries and the header inventory"), "{outside}");
+        // The inventory holds a header the compile does not read, as when a header that
+        // was probed with `__has_include` at measurement time is gone at build time.
+        let fnmatch = sdk().join("usr/include/fnmatch.h");
+        assert!(!inventory.files.contains_key(&fnmatch));
+        let mut wider = inventory.clone();
+        wider.files.insert(fnmatch.clone(), file_digest(&fnmatch).unwrap());
+        let unread = refusal(compile(host, &wider));
+        assert!(unread.starts_with(BUILD) && unread.contains("fnmatch.h") && unread.contains("did not read"), "{unread}");
+        // The prelude's inventory, which is all the recipe binds, does not admit the unit.
+        let prelude = UnitHeaders { files: recipe.inputs.clone(), ..UnitHeaders::default() };
+        assert!(refusal(compile(host, &prelude)).contains("outside the measured host libraries and the header inventory"));
+
+        // A probe is a dependency: the report of a unit names a header it only tested
+        // for, so the inventory holds it and its removal is noticed.
+        let probing = Unit { name: "probe.c", source: "probe.c", object: "probe.o", text: "#if __has_include(<fnmatch.h>)\nint found;\n#endif\n", defines: &[], includes: &[] };
+        let probed = inventory_units(&[&probing], &libraries, &recipe).unwrap().remove(0);
+        // The compiler reads the settings of the SDK for every unit and reports them.
+        let settings = sdk().join("SDKSettings.json");
+        assert_eq!(probed.files.keys().collect::<Vec<_>>(), [&settings, &fnmatch]);
+        compile(&probing, &probed).unwrap();
+        let mut unprobed = probed.clone();
+        unprobed.files.remove(&fnmatch);
+        let absent = refusal(compile(&probing, &unprobed));
+        assert!(absent.contains("fnmatch.h") && absent.contains("outside the measured"), "{absent}");
+        // Inline assembly is refused in a unit of the host runtime: `.incbin` reads a
+        // file that no dependency report names. Assembler labels, which the SDK's
+        // headers use to rename symbols, are not inline assembly.
+        let assembling = Unit {
+            name: "asm.c",
+            source: "asm.c",
+            object: "asm.o",
+            text: "extern int renamed(void) __asm(\"_other\");\n__asm__(\".incbin \\\"/etc/hosts\\\"\");\n",
+            defines: &[],
+            includes: &[],
+        };
+        let refused = refusal(compile(&assembling, &UnitHeaders::default()));
+        assert!(refused.starts_with(BUILD) && refused.contains("inline assembly is disabled"), "{refused}");
+        let labelled = Unit { text: "extern int renamed(void) __asm(\"_other\");\n", ..assembling };
+        let bare = inventory_units(&[&labelled], &libraries, &recipe).unwrap().remove(0);
+        assert_eq!(bare.files.keys().collect::<Vec<_>>(), [&settings]);
+        compile(&labelled, &bare).unwrap();
+    }
+
+    /// The checked host link is the recipe's linker, so no compiler runtime archive is
+    /// among its inputs. The clang driver adds `libclang_rt.osx.a`, which no digest
+    /// covers, and takes from it what a program asks for.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_host_link_has_no_compiler_runtime_archive_to_read() {
+        let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+        // The imports of the linked program, which exits with zero.
+        let link = |source: &str| {
+            let stage = Stage::new(&std::env::temp_dir()).unwrap();
+            compile_program(&stage, source, &recipe)?;
+            link_host(&stage, &[], &[], &recipe)?;
+            let status = Command::new(stage.0.join("program")).status().unwrap();
+            assert_eq!(status.code(), Some(0));
+            run(command("dyld_info").args(INSPECT), &stage.0, CLOSURE, "could not inspect linked import inventory").map(|imports| String::from_utf8(imports).unwrap())
+        };
+        // Everything this link opened is the stage's object or an input of the recipe.
+        assert!(!link("int main(void) { return 0; }\n").unwrap().contains("___udivti3"));
+        // A helper that libSystem exports is resolved there, as in a closed link.
+        let division = "unsigned __int128 quotient(unsigned __int128 a, unsigned __int128 b) { return a / b; }\nint main(int argc, char **argv) { (void)argv; unsigned __int128 n = (unsigned __int128)argc << 70; return (int)quotient(n, n + (unsigned)argc); }\n";
+        let imports = link(division).unwrap();
+        assert!(imports.contains("___udivti3") && imports.contains("/usr/lib/libSystem.B.dylib"), "{imports}");
+        // `__builtin_available` calls a function that only the compiler runtime archive
+        // defines. A driver link takes it from that archive; this link has no such input.
+        let refused = link("int main(void) { if (__builtin_available(macOS 99.0, *)) { return 1; } return 0; }\n").unwrap_err();
+        let refused = refusal(Err(refused));
+        assert!(refused.starts_with(BUILD) && refused.contains("could not link checked native host program") && refused.contains("___isPlatformVersionAtLeast"), "{refused}");
+    }
+
+    /// A file named `.a` need not be a static archive. A dynamic library under that
+    /// name is measured by content like any other file, and a link against it records
+    /// its install name, so the program would load whatever is at that path when it
+    /// runs. The checked host link inspects what it linked and refuses a program whose
+    /// dynamic libraries are not `libSystem` alone, so no such program is published.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_dynamic_library_named_as_an_archive_is_not_linked_into_a_program() {
+        let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+        let stage = Stage::new(&std::env::temp_dir()).unwrap();
+        compile_program(&stage, "extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n", &recipe).unwrap();
+        let archive = Path::new("host-libs/blst/lib/libblst.a");
+        fs::create_dir_all(stage.0.join(archive).parent().unwrap()).unwrap();
+        fs::write(stage.0.join("next.c"), "int next(int n) { return n + 1; }\n").unwrap();
+        let mut cc = command("clang");
+        cc.args(["--no-default-config", "-target", &format!("arm64-apple-macos{DEPLOYMENT}"), "-isysroot"]).arg(sdk());
+        cc.args(["-dynamiclib", "-install_name", "/nonexistent/libnext.dylib", "next.c", "-o"]).arg(archive);
+        run(&mut cc, &stage.0, BUILD, "could not build a dynamic library").unwrap();
+        assert!(!fs::read(stage.0.join(archive)).unwrap().starts_with(b"!<arch>\n"));
+        let refused = refusal(link_host(&stage, &[], &[archive.to_path_buf()], &recipe));
+        assert!(refused.starts_with(CLOSURE) && refused.contains("links a dynamic library other than libSystem"), "{refused}");
+    }
+
+    /// The output of a checked host link does not name its stage. An object with debug
+    /// information would put its own path in the debug map; `-S` leaves the map out.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_host_link_of_objects_with_debug_information_is_reproducible() {
+        let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+        let linked = || {
+            let stage = Stage::new(&std::env::temp_dir()).unwrap();
+            compile_program(&stage, "extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n", &recipe).unwrap();
+            fs::write(stage.0.join("debug.c"), "int next(int n) { return n + 1; }\n").unwrap();
+            let mut cc = command("clang");
+            substitute(&mut cc, CC_ARGS, &recipe.resource, &recipe.tools.sdk.version);
+            cc.args(["-g", "-c", "debug.c", "-o", "debug.o"]);
+            run(&mut cc, &stage.0, BUILD, "could not compile an object with debug information").unwrap();
+            link_host(&stage, &["debug.o"], &[], &recipe).unwrap();
+            let bytes = fs::read(stage.0.join("program")).unwrap();
+            let name = stage.0.file_name().unwrap().as_encoded_bytes().to_vec();
+            (bytes, name)
+        };
+        let ((first, first_stage), (second, second_stage)) = (linked(), linked());
+        assert_ne!(first_stage, second_stage);
+        assert!(!first.windows(first_stage.len()).any(|window| window == first_stage));
+        assert_eq!(first, second);
     }
 
     #[test]
@@ -1039,8 +1578,9 @@ mod tests {
         }
         assert!(header_paths(b"unexpected: program.c").is_err());
         assert!(header_paths(b"program.o: program.c\nextra.o: different.c").is_err());
+        let object = BTreeSet::from([PathBuf::from("program.o")]);
         for malformed in [&b""[..], b"\x10missing-terminator", b"\x55unknown-record\0"] {
-            assert!(link_inputs(malformed, Path::new("program.o")).is_err());
+            assert!(link_inputs(malformed, &object).is_err());
         }
     }
 

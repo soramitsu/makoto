@@ -759,8 +759,16 @@ const SIGNER: &str = "fn main() -> u8 uses io {
 }
 ";
 
-/// R3: the installed libraries a checked build links are in its approval digest, by
-/// content. `MAKOTO_BLST_PREFIX` chooses where blst is read and cannot choose its bytes.
+/// A binary whose one host operation needs the host runtime and no installed library.
+const CLOCK: &str = "fn main() -> u8 uses io {
+    let now = os_unix_seconds();
+    0
+}
+";
+
+/// R3: the installed libraries a checked build links, and the SDK and compiler headers
+/// its host runtime reads, are in its approval digest, by content. `MAKOTO_BLST_PREFIX`
+/// chooses where blst is read and cannot choose its bytes.
 #[test]
 #[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn checked_build_approvals_bind_the_host_libraries() {
@@ -784,9 +792,9 @@ fn checked_build_approvals_bind_the_host_libraries() {
         prefix
     };
     let absent = app.join("absent-elan");
-    let run = |prefix: &Path, args: &[&str]| {
+    let run_in = |root: &Path, prefix: &Path, args: &[&str]| {
         common::kamotsu_env(
-            &app,
+            root,
             args,
             &[
                 ("ELAN_HOME", absent.to_str().unwrap()),
@@ -795,6 +803,7 @@ fn checked_build_approvals_bind_the_host_libraries() {
             ],
         )
     };
+    let run = |prefix: &Path, args: &[&str]| run_in(&app, prefix, args);
     let planned = |prefix: &Path, args: &[&str]| {
         let mut all = vec!["plan", "--resolve-tools"];
         all.extend_from_slice(args);
@@ -820,6 +829,50 @@ fn checked_build_approvals_bind_the_host_libraries() {
     assert_eq!(release["host_libraries"]["status"], "not-applicable", "{release}");
     let file = tmp.path().join("build.plan.json");
     ok(run(&first, &["plan", "--emit", file.to_str().unwrap(), "--for", "build"]), "plan");
+
+    // The headers the host runtime's sources read have one identity under both
+    // prefixes, and the approved record of the checked build holds it.
+    let headers = |plan: &Value| plan["host_libraries"]["runtime_headers"].as_str().unwrap_or_else(|| panic!("no runtime headers in {plan}")).to_owned();
+    assert_eq!(headers(&a), headers(&b));
+    assert_eq!(a["host_libraries"]["operations"], serde_json::json!(["operating system", "cryptography", "BLS signing"]), "{a}");
+    let record = |file: &Path| serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(record(&file)["native"]["host_runtime"], headers(&a), "{}", record(&file));
+    // The inventory is what the compiler reads, through the library headers too. A
+    // `blst.h` that includes one more SDK header gives the runtime another identity.
+    let including = blst("including", b"archive one");
+    fs::write(including.join("include/blst.h"), "#include <fnmatch.h>\n#include \"blst_aux.h\"\n").unwrap();
+    let wider = planned(&including, &[]);
+    assert_ne!(headers(&wider), headers(&a));
+    assert_ne!(approval(&wider, "build"), build);
+    assert_eq!(approval(&wider, "check"), check);
+
+    // A root whose one host operation links no library still compiles the host
+    // runtime: its checked classes bind the runtime's headers, with no prefix read.
+    let clock = package(tmp.path(), "clock", "clock", None, &[]);
+    fs::write(clock.join("src/main.mkt"), CLOCK).unwrap();
+    let nowhere = tmp.path().join("nowhere");
+    let timed = ok(run_in(&clock, &nowhere, &["plan", "--resolve-tools"]), "plan");
+    assert_eq!(timed["host_libraries"]["status"], "resolved", "{timed}");
+    assert_eq!(timed["host_libraries"]["operations"], serde_json::json!(["operating system"]), "{timed}");
+    assert_eq!(timed["host_libraries"]["libraries"], serde_json::json!([]), "{timed}");
+    // Fewer units than the signer's runtime, so fewer headers and another identity.
+    assert_ne!(headers(&timed), headers(&a));
+    let clock_file = tmp.path().join("clock.plan.json");
+    ok(run_in(&clock, &nowhere, &["plan", "--emit", clock_file.to_str().unwrap(), "--for", "build"]), "plan");
+    let native = record(&clock_file)["native"].clone();
+    assert_eq!(native["host_runtime"], headers(&timed), "{native}");
+    assert!(native.get("host_libraries").is_none(), "{native}");
+    assert_eq!(ok(run_in(&clock, &nowhere, &["plan", "--resolve-tools", "--release"]), "plan")["host_libraries"]["status"], "not-applicable");
+    // The same root without the operation binds no host input: its record is the one
+    // that predates the field, and its checked approval is another digest.
+    fs::write(clock.join("src/main.mkt"), CLOCK.replace("os_unix_seconds()", "7u8")).unwrap();
+    let plain = ok(run_in(&clock, &nowhere, &["plan", "--resolve-tools"]), "plan");
+    assert_eq!(plain["host_libraries"]["status"], "not-applicable", "{plain}");
+    let plain_file = tmp.path().join("plain.plan.json");
+    ok(run_in(&clock, &nowhere, &["plan", "--emit", plain_file.to_str().unwrap(), "--for", "build"]), "plan");
+    let native = record(&plain_file)["native"].clone();
+    assert!(native.get("host_runtime").is_none() && native.get("host_libraries").is_none(), "{native}");
+    assert_eq!(native.as_object().unwrap().keys().collect::<Vec<_>>(), ["compiler", "inspector", "linker", "recipe", "sdk"]);
 
     // Another archive under the second prefix: the checked classes change, and the
     // classes that link no installed library do not.
@@ -849,7 +902,7 @@ fn checked_build_approvals_bind_the_host_libraries() {
     fs::create_dir(&empty).unwrap();
     let run_empty = run(&empty, &["build", "--expect-plan", &build]);
     refused(&run_empty, "K0007");
-    mentions(&run_empty, "K0007", &["is incomplete", "host libraries of the checked native build", "never replaced by null"]);
+    mentions(&run_empty, "K0007", &["is incomplete", "host libraries and host runtime headers of the checked native build", "never replaced by null"]);
     let incomplete = planned(&empty, &[]);
     assert_eq!(approval(&incomplete, "check"), check);
     let class = incomplete["approvals"].as_array().unwrap().iter().find(|c| c["commands"].as_array().unwrap().contains(&Value::from("build"))).unwrap();

@@ -1,5 +1,6 @@
-//! The installed libraries of a checked host build: which of them a program needs, the
-//! measured content of each, and the private copies a build compiles and links against.
+//! The inputs of a checked host build beyond the recipe's: which installed libraries a
+//! program needs, the measured content of each, the private copies a build compiles and
+//! links against, and the SDK and compiler headers the host runtime's own sources read.
 //!
 //! A library is identified by content alone: the digest of every header a build may read
 //! and of every archive it links. The directory that supplied the files is kept for
@@ -9,11 +10,17 @@
 //! A build never passes an installed prefix to the compiler or linker. It copies the
 //! measured files into its stage, checks each copy against the measurement, and uses
 //! only the copies. A file that changed after it was measured stops the build.
+//!
+//! The host runtime is compiled from this crate's sources (`host_io.c`, `host_crypto.c`),
+//! which include SDK headers the generated prelude does not. Which headers a unit reads
+//! depends on its definitions and on the library headers it includes, so the inventory
+//! is taken from the compiler's own dependency report for each unit, against the staged
+//! library headers, and the build accepts no header outside it.
 
 use crate::recipe::{diagnostic, BUILD, IO};
 use makoto_base::{digest, Diagnostic, Diagnostics, Digest, DigestKind, Span};
 use makoto_core::{HostOp, Intrinsic, Program};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -21,22 +28,45 @@ use std::path::{Path, PathBuf};
 pub const BLST_PREFIX: &str = "MAKOTO_BLST_PREFIX";
 const OPENSSL_ROOT: &str = "/opt/homebrew/opt/openssl@3";
 
-/// The installed libraries the host operations of a program require.
+/// What the host operations of a program require of a checked host build.
+///
+/// A value is built from host operations alone (`of`, `of_program`, `with`), so a
+/// library need never comes without the runtime, nor BLS without cryptography.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostNeeds {
-    /// A TLS operation: the host runtime is compiled against OpenSSL and links `libssl`.
-    pub tls: bool,
-    /// A cryptographic operation: the crypto runtime is compiled and `libcrypto` linked.
-    pub crypto: bool,
-    /// BLS signing: the crypto runtime is compiled against blst and links its archive.
-    pub bls: bool,
+    runtime: bool,
+    tls: bool,
+    crypto: bool,
+    bls: bool,
 }
 
 impl HostNeeds {
+    /// An operation of the external host runtime, which is every host operation but the
+    /// byte wipe: the runtime is compiled and linked.
+    pub fn runtime(self) -> bool {
+        self.runtime
+    }
+
+    /// A TLS operation: the host runtime is compiled against OpenSSL and links `libssl`.
+    pub fn tls(self) -> bool {
+        self.tls
+    }
+
+    /// A cryptographic operation: the crypto runtime is compiled and `libcrypto` linked.
+    pub fn crypto(self) -> bool {
+        self.crypto
+    }
+
+    /// BLS signing: the crypto runtime is compiled against blst and links its archive.
+    pub fn bls(self) -> bool {
+        self.bls
+    }
+
     /// What one host operation requires. The checked host build and the plan of a
     /// command both decide from this function.
     pub fn of(op: HostOp) -> Self {
         Self {
+            runtime: op.needs_external_runtime(),
             tls: matches!(op, HostOp::TlsConnect | HostOp::TlsVerified | HostOp::TlsPeerDer),
             crypto: op.is_crypto(),
             bls: op == HostOp::BlsSign,
@@ -56,17 +86,125 @@ impl HostNeeds {
     }
 
     pub fn with(self, other: Self) -> Self {
-        Self { tls: self.tls || other.tls, crypto: self.crypto || other.crypto, bls: self.bls || other.bls }
+        Self {
+            runtime: self.runtime || other.runtime,
+            tls: self.tls || other.tls,
+            crypto: self.crypto || other.crypto,
+            bls: self.bls || other.bls,
+        }
     }
 
     pub fn is_empty(self) -> bool {
         self == Self::default()
     }
 
-    /// Whether every library `other` requires is required here too.
+    /// Whether everything `other` requires is required here too.
     pub fn covers(self, other: Self) -> bool {
         self.with(other) == self
     }
+}
+
+/// One translation unit of the host runtime, as a checked host build compiles it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unit {
+    /// The source and its definitions: what identifies the unit in a measurement.
+    pub name: &'static str,
+    /// The file the source is staged as.
+    pub source: &'static str,
+    pub object: &'static str,
+    pub text: &'static str,
+    pub defines: &'static [&'static str],
+    /// The staged libraries whose `include` directory the unit is compiled against.
+    pub includes: &'static [&'static str],
+}
+
+const HOST_IO: &str = include_str!("host_io.c");
+const HOST_CRYPTO: &str = include_str!("host_crypto.c");
+
+const HOST: Unit = Unit { name: "host.c", source: "host.c", object: "host.o", text: HOST_IO, defines: &[], includes: &[] };
+/// `MK_OPENSSL` makes the runtime's start-up settle OpenSSL's configuration.
+const HOST_OPENSSL: Unit =
+    Unit { name: "host.c -DMK_OPENSSL", source: "host.c", object: "host.o", text: HOST_IO, defines: &["MK_OPENSSL"], includes: &["openssl"] };
+const HOST_TLS: Unit = Unit {
+    name: "host.c -DMK_OPENSSL -DMK_TLS",
+    source: "host.c",
+    object: "host.o",
+    text: HOST_IO,
+    defines: &["MK_OPENSSL", "MK_TLS"],
+    includes: &["openssl"],
+};
+const CRYPTO: Unit =
+    Unit { name: "host_crypto.c", source: "host_crypto.c", object: "host_crypto.o", text: HOST_CRYPTO, defines: &[], includes: &["openssl"] };
+const CRYPTO_BLS: Unit = Unit {
+    name: "host_crypto.c -DMK_BLS",
+    source: "host_crypto.c",
+    object: "host_crypto.o",
+    text: HOST_CRYPTO,
+    defines: &["MK_BLS"],
+    includes: &["openssl", "blst"],
+};
+
+/// The units a build compiles for a program whose host operations need exactly `needs`.
+pub(crate) fn compiled_units(needs: HostNeeds) -> Vec<&'static Unit> {
+    if !needs.runtime {
+        return Vec::new();
+    }
+    let mut units = vec![if needs.tls {
+        &HOST_TLS
+    } else if needs.crypto {
+        &HOST_OPENSSL
+    } else {
+        &HOST
+    }];
+    if needs.crypto {
+        units.push(if needs.bls { &CRYPTO_BLS } else { &CRYPTO });
+    }
+    units
+}
+
+/// Every set of needs a program can have: what some set of host operations requires.
+fn every_needs() -> impl Iterator<Item = HostNeeds> {
+    let kinds = [HostOp::Open, HostOp::TlsVerified, HostOp::ChachaSeal, HostOp::BlsSign].map(HostNeeds::of);
+    (0u8..16).map(move |bits| {
+        kinds.iter().enumerate().filter(|(kind, _)| bits >> kind & 1 != 0).fold(HostNeeds::default(), |all, (_, kind)| all.with(*kind))
+    })
+}
+
+/// The units a build may compile for any program whose needs lie within `needs`.
+///
+/// A plan reads its needs from source text, before the front end, and that reading can
+/// name more than the compiled program uses: a local called `os_tls_verified` in a
+/// program that only opens files. The build then compiles the units of the smaller
+/// needs, here `host.c` without OpenSSL, and those must be in the approved inventory too.
+pub(crate) fn reachable_units(needs: HostNeeds) -> Vec<&'static Unit> {
+    let mut units: Vec<&'static Unit> = Vec::new();
+    for part in every_needs().filter(|part| needs.covers(*part)) {
+        for unit in compiled_units(part) {
+            if !units.contains(&unit) {
+                units.push(unit);
+            }
+        }
+    }
+    units.sort_by_key(|unit| unit.name);
+    units
+}
+
+/// What one unit reads beyond its own source: SDK and compiler headers, and staged
+/// copies of measured library headers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnitHeaders {
+    /// Each SDK or compiler header by the path the compiler reports, which a build
+    /// compares.
+    pub files: BTreeMap<PathBuf, Digest>,
+    /// The same headers by their names below the SDK and the compiler (`sdk/usr/include/
+    /// netdb.h`, `resource/include/stdarg.h`), which the identity is computed from.
+    pub logical: BTreeMap<String, Digest>,
+    /// The library headers the unit read, by their names in the unit's directory as the
+    /// including text spells them (`host-libs/openssl/include/openssl/ssl.h`). Their
+    /// contents are in the library's identity. Which of them a unit reads, and under
+    /// which spelling, is bound here: a stage on a volume that ignores case finds a
+    /// header that one on a volume that does not would miss.
+    pub staged: BTreeSet<String>,
 }
 
 /// Where each library is looked for, first match first.
@@ -107,11 +245,14 @@ pub struct HostLibrary {
     pub libraries: BTreeMap<String, Digest>,
 }
 
-/// The measured libraries of one set of needs.
+/// What was measured for one set of needs: the installed libraries and, once
+/// [`HostLibraries::inventoried`], the headers of the host runtime's units.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostLibraries {
     needs: HostNeeds,
     libraries: Vec<HostLibrary>,
+    /// The inventoried units of the host runtime, by [`Unit::name`].
+    runtime: BTreeMap<&'static str, UnitHeaders>,
 }
 
 fn unavailable(message: String) -> Diagnostics {
@@ -271,12 +412,101 @@ impl HostLibraries {
             }
             libraries.insert(layout.name, entry);
         }
-        Ok(Self { needs, libraries: libraries.into_values().collect() })
+        Ok(Self { needs, libraries: libraries.into_values().collect(), runtime: self.runtime.clone() })
     }
 
-    /// The part of this measurement a build with `needs` uses: the libraries it reads and
-    /// the archives it links, and nothing else that was measured. `None` when `needs`
-    /// asks for something that was not measured.
+    /// This measurement with the header inventory of every unit of the host runtime
+    /// that a build within `needs` may compile. A unit already inventoried is kept and
+    /// never read again. The libraries of `needs` must be measured: a unit is
+    /// inventoried against their staged headers. A header that two units read with
+    /// different bytes changed while the runtime was inventoried, and is an error.
+    pub fn inventoried(&self, needs: HostNeeds, recipe: &crate::Recipe) -> Result<Self, Diagnostics> {
+        self.inventoried_by(needs, |units| crate::recipe::inventory_units(units, self, recipe))
+    }
+
+    /// As [`Self::inventoried`], with the inventory of the missing units supplied by
+    /// `inventory`, one result per unit in order.
+    pub(crate) fn inventoried_by(
+        &self,
+        needs: HostNeeds,
+        inventory: impl FnOnce(&[&'static Unit]) -> Result<Vec<UnitHeaders>, Diagnostics>,
+    ) -> Result<Self, Diagnostics> {
+        if !self.needs.covers(needs) {
+            return Err(diagnostic(BUILD, "the host runtime can be inventoried only against host libraries that were measured"));
+        }
+        let missing: Vec<_> = reachable_units(needs).into_iter().filter(|unit| !self.runtime.contains_key(unit.name)).collect();
+        let mut measured = self.clone();
+        if !missing.is_empty() {
+            let headers = inventory(&missing)?;
+            assert_eq!(headers.len(), missing.len(), "one inventory per unit");
+            measured.runtime.extend(missing.iter().map(|unit| unit.name).zip(headers));
+        }
+        // One name, one content: a header that two units read with different bytes
+        // changed while they were inventoried, and no build could read both.
+        let mut contents: BTreeMap<&str, Digest> = BTreeMap::new();
+        for (name, value) in measured.runtime.values().flat_map(|unit| &unit.logical) {
+            if contents.insert(name, *value).is_some_and(|other| other != *value) {
+                return Err(diagnostic(BUILD, &format!("{name}, a header of the host runtime, changed while the runtime was inventoried")));
+            }
+        }
+        Ok(measured)
+    }
+
+    /// This measurement with a stand-in for the header inventory, for tests of callers
+    /// that keep and compare measurements where the native tools are absent: each unit
+    /// within `needs` is recorded as reading one header of its own whose content is
+    /// `bytes`. A stand-in names no file a compiler reads, so a build against it is
+    /// refused.
+    #[doc(hidden)]
+    pub fn with_stand_in_inventory(&self, needs: HostNeeds, bytes: &[u8]) -> Result<Self, Diagnostics> {
+        let stand_in = |unit: &&Unit| UnitHeaders {
+            logical: BTreeMap::from([(format!("stand-in/{}", unit.name), digest(DigestKind::Tool, bytes))]),
+            ..UnitHeaders::default()
+        };
+        self.inventoried_by(needs, |units| Ok(units.iter().map(stand_in).collect()))
+    }
+
+    /// The identity of what the host runtime reads in a build within these needs: a
+    /// digest of, for every unit such a build may compile in the order of their names,
+    /// the unit's name, the sorted names of the library headers it reads, and the
+    /// sorted `(name, content digest)` list of the SDK and compiler headers it reads.
+    /// Each unit has its own list, so the identity says which unit reads which header:
+    /// a build compares the report of each unit with that unit's list. `None` when the
+    /// needs include no external host operation, or when a unit has not been
+    /// inventoried.
+    pub fn runtime_headers(&self) -> Option<Digest> {
+        let units = reachable_units(self.needs);
+        if units.is_empty() {
+            return None;
+        }
+        let mut inventory = String::from("makoto.host-runtime.headers.v1\n");
+        for unit in units {
+            let headers = self.runtime.get(unit.name)?;
+            inventory.push_str(&format!("unit {}\n", unit.name));
+            for name in &headers.staged {
+                inventory.push_str(&format!("library {name}\n"));
+            }
+            for (name, digest) in &headers.logical {
+                inventory.push_str(&format!("{name} {digest}\n"));
+            }
+        }
+        Some(digest(DigestKind::Tool, inventory.as_bytes()))
+    }
+
+    /// Whether a build within these needs can check every header it reads: the needs
+    /// include no external host operation, or each of its units is inventoried.
+    pub fn binds_runtime(&self) -> bool {
+        reachable_units(self.needs).iter().all(|unit| self.runtime.contains_key(unit.name))
+    }
+
+    /// The header inventory of one unit, if it was taken.
+    pub(crate) fn unit_headers(&self, unit: &Unit) -> Option<&UnitHeaders> {
+        self.runtime.get(unit.name)
+    }
+
+    /// The part of this measurement a build with `needs` uses: the libraries it reads,
+    /// the archives it links and the inventoried units it may compile, and nothing else
+    /// that was measured. `None` when `needs` asks for a library that was not measured.
     ///
     /// A process keeps one growing measurement and may plan several roots. Each root's
     /// identity is the restriction to its own needs, so it does not depend on which
@@ -297,7 +527,9 @@ impl HostLibraries {
                 })
             })
             .collect();
-        Some(Self { needs, libraries })
+        let units = reachable_units(needs);
+        let runtime = self.runtime.iter().filter(|(name, _)| units.iter().any(|unit| unit.name == **name)).map(|(name, headers)| (*name, headers.clone())).collect();
+        Some(Self { needs, libraries, runtime })
     }
 
     /// Measure the libraries `needs` requires.
@@ -305,41 +537,75 @@ impl HostLibraries {
         Self::none().extended(needs, prefixes)
     }
 
-    /// Copy what a build with `needs` reads and links into `stage/host-libs/<name>`,
+    /// Copy the archives a build with `needs` links into `stage/host-libs/<name>`,
     /// refusing any file whose bytes are not the measured ones. Returns each staged
     /// library's directory relative to `stage`, by name.
-    pub(crate) fn stage(&self, needs: HostNeeds, stage: &Path) -> Result<BTreeMap<&'static str, PathBuf>, Diagnostics> {
+    pub(crate) fn stage_archives(&self, needs: HostNeeds, stage: &Path) -> Result<BTreeMap<&'static str, PathBuf>, Diagnostics> {
         if !self.needs.covers(needs) {
-            return Err(diagnostic(BUILD, "the checked host build needs a host library that was not measured for this command"));
+            return Err(unmeasured());
         }
         let mut staged = BTreeMap::new();
         for library in &self.libraries {
             let archives = archives(library.name, needs);
-            if archives.is_empty() {
-                continue;
+            if !archives.is_empty() {
+                let files = archives.iter().map(|&path| (path, library.libraries.get(path).expect("an archive of covered needs is measured")));
+                staged.insert(library.name, library.stage(files, stage)?);
             }
-            let relative = Path::new("host-libs").join(library.name);
-            let files = library.header_files.iter().map(|(path, digest)| (path.as_str(), digest)).chain(archives.iter().map(|&path| {
-                (path, library.libraries.get(path).expect("an archive of covered needs is measured"))
-            }));
-            for (path, expected) in files {
-                let bytes = fs::read(library.location.join(path)).map_err(|_| {
-                    diagnostic(BUILD, &format!("{path} of the {} library is no longer readable in {}", library.name, library.location.display()))
-                })?;
-                if digest(DigestKind::Tool, &bytes) != *expected {
-                    return Err(diagnostic(
-                        BUILD,
-                        &format!("{path} of the {} library in {} changed after it was measured", library.name, library.location.display()),
-                    ));
-                }
-                let copy = stage.join(&relative).join(path);
-                fs::create_dir_all(copy.parent().expect("a staged file has a directory"))
-                    .and_then(|()| fs::write(&copy, bytes))
-                    .map_err(|_| diagnostic(IO, "could not stage a host library"))?;
-            }
-            staged.insert(library.name, relative);
         }
         Ok(staged)
+    }
+
+    /// Copy the headers of the libraries `unit` is compiled against into
+    /// `stage/host-libs/<name>`, with the same check and result. A unit is inventoried
+    /// and compiled in a directory that holds these copies and its source and nothing
+    /// else, so what it reads does not depend on the other libraries of a program.
+    pub(crate) fn stage_headers(&self, unit: &Unit, stage: &Path) -> Result<BTreeMap<&'static str, PathBuf>, Diagnostics> {
+        let mut staged = BTreeMap::new();
+        for &name in unit.includes {
+            let library = self.libraries.iter().find(|library| library.name == name).ok_or_else(unmeasured)?;
+            let files = library.header_files.iter().map(|(path, digest)| (path.as_str(), digest));
+            staged.insert(library.name, library.stage(files, stage)?);
+        }
+        Ok(staged)
+    }
+}
+
+fn unmeasured() -> Diagnostics {
+    diagnostic(BUILD, "the checked host build needs a host library that was not measured for this command")
+}
+
+impl HostLibrary {
+    /// Copy `files` of this library into `stage/host-libs/<name>` and return that
+    /// directory relative to `stage`. A file that is not the measured one is refused.
+    ///
+    /// Each copy is a new file. Two measured files whose names differ only in case are
+    /// one name in a stage on a volume that ignores case, where the second copy would
+    /// replace the verified first: that is refused, and nothing in a stage is ever
+    /// written twice.
+    fn stage<'a>(&self, files: impl Iterator<Item = (&'a str, &'a Digest)>, stage: &Path) -> Result<PathBuf, Diagnostics> {
+        let relative = Path::new("host-libs").join(self.name);
+        for (path, expected) in files {
+            let bytes = fs::read(self.location.join(path)).map_err(|_| {
+                diagnostic(BUILD, &format!("{path} of the {} library is no longer readable in {}", self.name, self.location.display()))
+            })?;
+            if digest(DigestKind::Tool, &bytes) != *expected {
+                return Err(diagnostic(
+                    BUILD,
+                    &format!("{path} of the {} library in {} changed after it was measured", self.name, self.location.display()),
+                ));
+            }
+            let copy = stage.join(&relative).join(path);
+            fs::create_dir_all(copy.parent().expect("a staged file has a directory"))
+                .and_then(|()| fs::OpenOptions::new().write(true).create_new(true).open(&copy))
+                .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+                .map_err(|error| match error.kind() {
+                    std::io::ErrorKind::AlreadyExists => {
+                        diagnostic(BUILD, &format!("{path} of the {} library has the name of another staged file in the build stage", self.name))
+                    }
+                    _ => diagnostic(IO, "could not stage a host library"),
+                })?;
+        }
+        Ok(relative)
     }
 }
 
@@ -376,8 +642,10 @@ mod tests {
         root.to_owned()
     }
 
-    const BLS: HostNeeds = HostNeeds { tls: false, crypto: true, bls: true };
-    const TLS: HostNeeds = HostNeeds { tls: true, crypto: false, bls: false };
+    const FILES: HostNeeds = HostNeeds { runtime: true, tls: false, crypto: false, bls: false };
+    const CRYPTO: HostNeeds = HostNeeds { crypto: true, ..FILES };
+    const BLS: HostNeeds = HostNeeds { bls: true, ..CRYPTO };
+    const TLS: HostNeeds = HostNeeds { tls: true, ..FILES };
 
     fn identity(libraries: &HostLibraries) -> Vec<(&str, Digest, BTreeMap<String, Digest>)> {
         libraries.libraries().iter().map(|l| (l.name, l.headers, l.libraries.clone())).collect()
@@ -385,11 +653,15 @@ mod tests {
 
     #[test]
     fn needs_follow_the_host_operations() {
-        assert!(HostNeeds::of(HostOp::Read).is_empty() && HostNeeds::of(HostOp::Random).is_empty());
+        // The byte wipe is compiled into the program; every other operation is the runtime's.
+        assert!(HostNeeds::of(HostOp::Wipe).is_empty());
+        assert_eq!(HostNeeds::of(HostOp::Read), FILES);
+        assert_eq!(HostNeeds::of(HostOp::Random), FILES);
         assert_eq!(HostNeeds::of(HostOp::TlsPeerDer), TLS);
-        assert_eq!(HostNeeds::of(HostOp::ChachaSeal), HostNeeds { crypto: true, ..HostNeeds::default() });
+        assert_eq!(HostNeeds::of(HostOp::ChachaSeal), CRYPTO);
         assert_eq!(HostNeeds::of(HostOp::BlsSign), BLS);
         assert!(BLS.with(TLS).covers(TLS) && !BLS.covers(TLS) && TLS.covers(HostNeeds::default()));
+        assert!(TLS.covers(FILES) && !FILES.covers(TLS));
     }
 
     #[test]
@@ -444,7 +716,7 @@ mod tests {
         let t = scratch("extended");
         let ssl = openssl(&t.join("ssl"), b"crypto archive");
         let prefixes = HostPrefixes { openssl: vec![ssl.clone()], blst: vec![blst(&t.join("blst"), b"archive")] };
-        let crypto = HostLibraries::measure(HostNeeds { crypto: true, ..HostNeeds::default() }, &prefixes).unwrap();
+        let crypto = HostLibraries::measure(CRYPTO, &prefixes).unwrap();
         // The archive changes on disk; the kept measurement does not follow it.
         write(&ssl, "lib/libcrypto.a", b"another archive");
         let all = crypto.extended(BLS.with(TLS), &prefixes).unwrap();
@@ -460,10 +732,10 @@ mod tests {
     fn a_restriction_is_what_its_needs_alone_would_measure() {
         let t = scratch("restricted");
         let prefixes = HostPrefixes { openssl: vec![openssl(&t.join("ssl"), b"crypto archive")], blst: vec![blst(&t.join("blst"), b"archive")] };
-        let crypto = HostNeeds { crypto: true, ..HostNeeds::default() };
+        let crypto = CRYPTO;
         let all = HostLibraries::measure(BLS.with(TLS), &prefixes).unwrap();
         // Whatever else a process measured first, each set of needs has one identity.
-        for needs in [HostNeeds::default(), crypto, TLS, BLS, BLS.with(TLS)] {
+        for needs in [HostNeeds::default(), FILES, crypto, TLS, BLS, BLS.with(TLS)] {
             assert_eq!(all.restricted(needs).unwrap(), HostLibraries::measure(needs, &prefixes).unwrap(), "{needs:?}");
         }
         let part = all.restricted(crypto).unwrap();
@@ -482,32 +754,249 @@ mod tests {
         let prefix = blst(&t.join("blst"), b"archive");
         let prefixes = HostPrefixes { openssl: vec![ssl.clone()], blst: vec![prefix.clone()] };
         let measured = HostLibraries::measure(BLS, &prefixes).unwrap();
+        // A link reads the archives of its needs, and a unit's compile the headers of the
+        // libraries the unit is compiled against. Neither stage holds anything else.
         let stage = t.join("stage");
-        let staged = measured.stage(BLS, &stage).unwrap();
+        let staged = measured.stage_archives(BLS, &stage).unwrap();
         assert_eq!(staged["blst"], Path::new("host-libs/blst"));
-        for (path, bytes) in [
-            ("host-libs/blst/lib/libblst.a", &b"archive"[..]),
-            ("host-libs/blst/include/blst_aux.h", b"/* aux */\n"),
-            ("host-libs/openssl/include/openssl/evp.h", b"evp.h"),
-            ("host-libs/openssl/lib/libcrypto.a", b"crypto archive"),
-        ] {
-            assert_eq!(fs::read(stage.join(path)).unwrap(), bytes, "{path}");
-        }
+        assert_eq!(fs::read(stage.join("host-libs/blst/lib/libblst.a")).unwrap(), b"archive");
+        assert_eq!(fs::read(stage.join("host-libs/openssl/lib/libcrypto.a")).unwrap(), b"crypto archive");
+        assert!(!stage.join("host-libs/blst/include").exists() && !stage.join("host-libs/openssl/include").exists());
         // A crypto-only program stages no blst and no libssl.
         let crypto = t.join("crypto");
-        let staged = measured.stage(HostNeeds { crypto: true, ..HostNeeds::default() }, &crypto).unwrap();
+        let staged = measured.stage_archives(CRYPTO, &crypto).unwrap();
         assert_eq!(staged.keys().copied().collect::<Vec<_>>(), ["openssl"]);
         assert!(!crypto.join("host-libs/blst").exists() && !crypto.join("host-libs/openssl/lib/libssl.a").exists());
+        let headers = t.join("headers");
+        assert_eq!(measured.stage_headers(&CRYPTO_BLS, &headers).unwrap(), staged_names(&["blst", "openssl"]));
+        assert_eq!(fs::read(headers.join("host-libs/blst/include/blst_aux.h")).unwrap(), b"/* aux */\n");
+        assert_eq!(fs::read(headers.join("host-libs/openssl/include/openssl/evp.h")).unwrap(), b"evp.h");
+        assert!(!headers.join("host-libs/blst/lib").exists() && !headers.join("host-libs/openssl/lib").exists());
+        // The TLS unit of the same program is compiled against OpenSSL alone, and the
+        // plain unit against no library: blst's headers are not in their directories.
+        let tls = t.join("tls-unit");
+        assert_eq!(measured.stage_headers(&HOST_OPENSSL, &tls).unwrap(), staged_names(&["openssl"]));
+        assert!(tls.join("host-libs/openssl/include/openssl/evp.h").is_file() && !tls.join("host-libs/blst").exists());
+        assert!(measured.stage_headers(&HOST, &t.join("plain-unit")).unwrap().is_empty() && !t.join("plain-unit").exists());
         // Needs outside the measurement are refused, as is every file changed since.
-        let refusal = |needs, stage: &str| measured.stage(needs, &t.join(stage)).unwrap_err().iter().map(|d| d.message.clone()).collect::<String>();
+        let message = |refused: Diagnostics| refused.iter().map(|d| d.message.clone()).collect::<String>();
+        let refusal = |needs, stage: &str| message(measured.stage_archives(needs, &t.join(stage)).unwrap_err());
         assert!(refusal(TLS, "tls").contains("was not measured for this command"));
+        let files = HostLibraries::measure(FILES, &prefixes).unwrap();
+        assert!(message(files.stage_headers(&super::CRYPTO, &t.join("unmeasured")).unwrap_err()).contains("was not measured for this command"));
         write(&prefix, "lib/libblst.a", b"replaced");
         assert!(refusal(BLS, "archive").contains("lib/libblst.a of the blst library") && refusal(BLS, "archive").contains("changed after it was measured"));
         write(&prefix, "lib/libblst.a", b"archive");
+        let header = |stage: &str| message(measured.stage_headers(&super::CRYPTO, &t.join(stage)).unwrap_err());
         write(&ssl, "include/openssl/err.h", b"replaced");
-        assert!(refusal(BLS, "header").contains("include/openssl/err.h of the openssl library"));
+        assert!(header("header").contains("include/openssl/err.h of the openssl library"));
         fs::remove_file(ssl.join("include/openssl/err.h")).unwrap();
-        assert!(refusal(BLS, "removed").contains("no longer readable"));
+        assert!(header("removed").contains("no longer readable"));
+        write(&ssl, "include/openssl/err.h", b"err.h");
+        // A prefix on a volume that distinguishes case can hold `blst.h` and `BLST.h`.
+        // In a stage on a volume that does not, the second copy would replace the
+        // verified first. No staged file is written twice: the build is refused there,
+        // and where the stage distinguishes case too, both files are staged.
+        let folds = prefix.join("include/BLST.h").exists();
+        let mut twice = measured.clone();
+        let blst = twice.libraries.iter_mut().find(|library| library.name == "blst").unwrap();
+        let other = b"#include \"blst_aux.h\"\n/* other */\n";
+        blst.header_files.insert("include/BLST.h".to_owned(), if folds { blst.header_files["include/blst.h"] } else { digest(DigestKind::Tool, other) });
+        if !folds {
+            write(&prefix, "include/BLST.h", other);
+        }
+        let collided = twice.stage_headers(&CRYPTO_BLS, &t.join("collision"));
+        if folds {
+            let collided = message(collided.unwrap_err());
+            assert!(collided.contains("of the blst library has the name of another staged file"), "{collided}");
+        } else {
+            collided.unwrap();
+            assert_eq!(fs::read(t.join("collision/host-libs/blst/include/BLST.h")).unwrap(), other);
+            assert_eq!(fs::read(t.join("collision/host-libs/blst/include/blst.h")).unwrap(), b"#include \"blst_aux.h\"\n");
+        }
+        // Nor is a stage that already holds a copy staged into again.
+        let again = message(measured.stage_archives(BLS, &stage).unwrap_err());
+        assert!(again.contains("has the name of another staged file"), "{again}");
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    fn staged_names(names: &[&'static str]) -> BTreeMap<&'static str, PathBuf> {
+        names.iter().map(|&name| (name, Path::new("host-libs").join(name))).collect()
+    }
+
+    fn names(units: Vec<&'static Unit>) -> Vec<&'static str> {
+        units.into_iter().map(|unit| unit.name).collect()
+    }
+
+    fn headers(entries: &[(&str, &[u8])]) -> UnitHeaders {
+        let mut headers = UnitHeaders::default();
+        for (name, bytes) in entries {
+            let value = digest(DigestKind::Tool, bytes);
+            headers.files.insert(Path::new("/sdk").join(name), value);
+            headers.logical.insert(format!("sdk/{name}"), value);
+        }
+        headers
+    }
+
+    /// One inventory per unit, from a table of what each unit reads.
+    fn inventory(table: &'static [(&'static str, &'static [(&'static str, &'static [u8])])]) -> impl Fn(&[&'static Unit]) -> Result<Vec<UnitHeaders>, Diagnostics> {
+        move |units| Ok(units.iter().map(|unit| headers(table.iter().find(|(name, _)| *name == unit.name).expect("a unit of the table").1)).collect())
+    }
+
+    #[test]
+    fn a_build_compiles_the_units_of_its_needs_and_a_plan_binds_every_unit_within_them() {
+        assert!(compiled_units(HostNeeds::default()).is_empty() && reachable_units(HostNeeds::default()).is_empty());
+        assert_eq!(names(compiled_units(FILES)), ["host.c"]);
+        assert_eq!(names(compiled_units(CRYPTO)), ["host.c -DMK_OPENSSL", "host_crypto.c"]);
+        assert_eq!(names(compiled_units(BLS)), ["host.c -DMK_OPENSSL", "host_crypto.c -DMK_BLS"]);
+        assert_eq!(names(compiled_units(TLS)), ["host.c -DMK_OPENSSL -DMK_TLS"]);
+        assert_eq!(names(compiled_units(BLS.with(TLS))), ["host.c -DMK_OPENSSL -DMK_TLS", "host_crypto.c -DMK_BLS"]);
+        // Every unit that uses OpenSSL settles its configuration at start-up, and only
+        // the units of a need are compiled against that need's library.
+        for unit in reachable_units(BLS.with(TLS)) {
+            assert_eq!(unit.includes.contains(&"openssl"), unit.source == "host_crypto.c" || unit.defines.contains(&"MK_OPENSSL"), "{}", unit.name);
+            assert_eq!(unit.includes.contains(&"blst"), unit.defines.contains(&"MK_BLS"), "{}", unit.name);
+            assert!(!unit.defines.contains(&"MK_TLS") || unit.defines.contains(&"MK_OPENSSL"), "{}", unit.name);
+        }
+        // A plan reads its needs from source text and may overstate them. The program
+        // then compiles the units of smaller needs, which the plan must have bound.
+        assert_eq!(names(reachable_units(FILES)), ["host.c"]);
+        assert_eq!(names(reachable_units(TLS)), ["host.c", "host.c -DMK_OPENSSL -DMK_TLS"]);
+        assert_eq!(names(reachable_units(CRYPTO)), ["host.c", "host.c -DMK_OPENSSL", "host_crypto.c"]);
+        assert_eq!(reachable_units(BLS.with(TLS)).len(), 5);
+        // Needs come from host operations: a library never without the runtime, BLS
+        // never without cryptography. Seven sets exist, and for each the plan's units
+        // hold the units of every program within it.
+        let every: Vec<_> = every_needs().collect();
+        for needs in &every {
+            assert!(needs.is_empty() || needs.runtime(), "{needs:?}");
+            assert!(!needs.bls() || needs.crypto(), "{needs:?}");
+            assert_eq!(*needs, [HostOp::Open, HostOp::TlsVerified, HostOp::ChachaSeal, HostOp::BlsSign]
+                .into_iter()
+                .map(HostNeeds::of)
+                .filter(|kind| needs.covers(*kind))
+                .fold(HostNeeds::default(), HostNeeds::with));
+            for part in every.iter().filter(|part| needs.covers(**part)) {
+                let within = reachable_units(*needs);
+                assert!(compiled_units(*part).iter().all(|unit| within.contains(unit)), "{needs:?} {part:?}");
+                assert!(reachable_units(*part).iter().all(|unit| within.contains(unit)), "{needs:?} {part:?}");
+            }
+        }
+        let mut distinct = every.clone();
+        distinct.sort_by_key(|needs| (needs.runtime(), needs.tls(), needs.crypto(), needs.bls()));
+        distinct.dedup();
+        assert_eq!(distinct.len(), 7);
+        // The union of two plans reaches no unit that neither reaches, so a process
+        // that planned both has inventoried every unit of their union.
+        for (a, b) in every.iter().flat_map(|a| every.iter().map(move |b| (a, b))) {
+            let (left, right) = (reachable_units(*a), reachable_units(*b));
+            assert!(reachable_units(a.with(*b)).iter().all(|unit| left.contains(unit) || right.contains(unit)), "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn the_runtime_identity_is_the_content_of_the_headers_its_units_read() {
+        let t = scratch("runtime");
+        let prefixes = HostPrefixes { openssl: vec![openssl(&t.join("ssl"), b"crypto archive")], blst: vec![blst(&t.join("blst"), b"archive")] };
+        let measured = HostLibraries::measure(BLS.with(TLS), &prefixes).unwrap();
+        // Libraries alone bind no header of the runtime, and a build finds no inventory.
+        assert_eq!(measured.runtime_headers(), None);
+        assert!(!measured.binds_runtime() && measured.unit_headers(&HOST).is_none());
+        assert!(HostLibraries::none().binds_runtime() && HostLibraries::none().runtime_headers().is_none());
+
+        const SOCKET: &[(&str, &[u8])] = &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"socket")];
+        const TABLE: &[(&str, &[(&str, &[u8])])] = &[
+            ("host.c", SOCKET),
+            ("host.c -DMK_OPENSSL", &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"socket"), ("usr/include/pthread.h", b"pthread")]),
+            ("host.c -DMK_OPENSSL -DMK_TLS", &[("usr/include/sys/socket.h", b"socket"), ("usr/include/inttypes.h", b"inttypes")]),
+            ("host_crypto.c", &[("usr/include/errno.h", b"errno")]),
+            ("host_crypto.c -DMK_BLS", &[("usr/include/errno.h", b"errno"), ("usr/include/stddef.h", b"stddef")]),
+        ];
+        const CHANGED: &[(&str, &[(&str, &[u8])])] = &[("host.c", &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"another socket.h")])];
+        const MORE: &[(&str, &[(&str, &[u8])])] = &[("host.c", &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"socket"), ("usr/include/netdb.h", b"netdb")])];
+
+        let plain = HostLibraries::measure(FILES, &prefixes).unwrap();
+        let files = plain.inventoried_by(FILES, inventory(TABLE)).unwrap();
+        let identity = files.runtime_headers().expect("an inventoried runtime");
+        assert!(files.binds_runtime() && files.libraries().is_empty());
+        assert_eq!(files.unit_headers(&HOST), Some(&headers(SOCKET)));
+        // Two inventories that differ in one header's bytes, or in one header, are two
+        // identities; the same inventory is one.
+        let changed = plain.inventoried_by(FILES, inventory(CHANGED)).unwrap();
+        let more = plain.inventoried_by(FILES, inventory(MORE)).unwrap();
+        assert_ne!(changed.runtime_headers(), Some(identity));
+        assert_ne!(more.runtime_headers(), Some(identity));
+        assert_ne!(more.runtime_headers(), changed.runtime_headers());
+        assert_eq!(plain.inventoried_by(FILES, inventory(TABLE)).unwrap().runtime_headers(), Some(identity));
+        // The identity says which unit reads which header. Two inventories of the TLS
+        // needs hold the same headers with the same bytes, and differ in the unit that
+        // reads `inttypes.h`: a build of the TLS unit compares its report with the list
+        // of that unit, so the two are different inputs.
+        const MOVED: &[(&str, &[(&str, &[u8])])] = &[
+            ("host.c", &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"socket"), ("usr/include/inttypes.h", b"inttypes")]),
+            ("host.c -DMK_OPENSSL -DMK_TLS", &[("usr/include/sys/socket.h", b"socket")]),
+        ];
+        let tls = HostLibraries::measure(TLS, &prefixes).unwrap();
+        let (approved, moved) = (tls.inventoried_by(TLS, inventory(TABLE)).unwrap(), tls.inventoried_by(TLS, inventory(MOVED)).unwrap());
+        let union = |measured: &HostLibraries| measured.runtime.values().flat_map(|unit| unit.logical.clone()).collect::<BTreeMap<_, _>>();
+        assert_eq!(union(&approved), union(&moved));
+        assert_ne!(approved.runtime_headers(), moved.runtime_headers());
+        // The library headers a unit reads are part of its list, by the names the
+        // compiler reported: a stage on a volume that ignores case finds
+        // `openssl/BuildConfig.h` where another finds nothing.
+        let reading = |names: &[&str]| {
+            tls.inventoried_by(TLS, |units| {
+                let mut inventories = inventory(TABLE)(units)?;
+                inventories.last_mut().unwrap().staged = names.iter().map(|name| (*name).to_owned()).collect();
+                Ok(inventories)
+            })
+            .unwrap()
+            .runtime_headers()
+        };
+        let (exact, folded) = (reading(&["host-libs/openssl/include/openssl/ssl.h"]), reading(&["host-libs/openssl/include/openssl/BuildConfig.h", "host-libs/openssl/include/openssl/ssl.h"]));
+        assert_ne!(exact, approved.runtime_headers());
+        assert_ne!(exact, folded);
+        assert_eq!(exact, reading(&["host-libs/openssl/include/openssl/ssl.h"]));
+
+        // A unit is inventoried once: a later request reads nothing again.
+        let all = measured.inventoried_by(BLS.with(TLS), inventory(TABLE)).unwrap();
+        assert_eq!(all.inventoried_by(TLS, |_| panic!("inventoried again")).unwrap(), all);
+        assert_eq!(files.inventoried_by(FILES, |_| panic!("inventoried again")).unwrap(), files);
+        // Whatever a process inventoried first, each set of needs has the identity it
+        // has alone: the headers of the units a build within those needs may compile.
+        for needs in [FILES, CRYPTO, TLS, BLS, BLS.with(TLS)] {
+            let alone = HostLibraries::measure(needs, &prefixes).unwrap().inventoried_by(needs, inventory(TABLE)).unwrap();
+            assert_eq!(all.restricted(needs).unwrap(), alone, "{needs:?}");
+            assert!(alone.binds_runtime() && alone.runtime_headers().is_some(), "{needs:?}");
+        }
+        assert_eq!(all.restricted(FILES).unwrap().runtime_headers(), Some(identity));
+        assert_eq!(all.restricted(HostNeeds::default()).unwrap().runtime_headers(), None);
+        // More units, more headers: TLS adds what the TLS unit reads to what the plain
+        // unit reads, since a plan of TLS needs binds both.
+        assert_ne!(all.restricted(TLS).unwrap().runtime_headers(), Some(identity));
+        assert_ne!(all.restricted(TLS).unwrap().runtime_headers(), all.restricted(CRYPTO).unwrap().runtime_headers());
+        // A stand-in is an inventory of no file: it has an identity that follows its
+        // bytes, and a build finds none of the headers it reads in it.
+        let (one, two) = (plain.with_stand_in_inventory(FILES, b"one").unwrap(), plain.with_stand_in_inventory(FILES, b"two").unwrap());
+        assert!(one.binds_runtime() && one.runtime_headers().is_some());
+        assert_ne!(one.runtime_headers(), two.runtime_headers());
+        assert_eq!(one.runtime_headers(), plain.with_stand_in_inventory(FILES, b"one").unwrap().runtime_headers());
+        assert!(one.unit_headers(&HOST).unwrap().files.is_empty());
+        // One header has one content. A unit inventoried after the header changed
+        // disagrees with the units inventoried before, and the measurement is refused:
+        // its identity would name bytes that one of its units was not compiled against.
+        const LATER: &[(&str, &[(&str, &[u8])])] = &[
+            ("host.c", SOCKET),
+            ("host.c -DMK_OPENSSL -DMK_TLS", &[("usr/include/sys/socket.h", b"another socket.h"), ("usr/include/inttypes.h", b"inttypes")]),
+        ];
+        let tls = HostLibraries::measure(TLS, &prefixes).unwrap();
+        let conflict = tls.inventoried_by(TLS, inventory(LATER)).unwrap_err();
+        assert!(conflict.iter().any(|d| d.message.contains("sdk/usr/include/sys/socket.h") && d.message.contains("changed while the runtime was inventoried")), "{conflict:?}");
+        let conflict = files.extended(TLS, &prefixes).unwrap().inventoried_by(TLS, inventory(LATER)).unwrap_err();
+        assert!(conflict.iter().any(|d| d.message.contains("changed while the runtime was inventoried")), "{conflict:?}");
+        // An inventory is taken against measured library headers only.
+        let unmeasured = plain.inventoried_by(TLS, inventory(TABLE)).unwrap_err();
+        assert!(unmeasured.iter().any(|d| d.message.contains("only against host libraries that were measured")), "{unmeasured:?}");
         fs::remove_dir_all(t).unwrap();
     }
 }

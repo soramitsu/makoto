@@ -110,12 +110,36 @@ impl HostLibraryIdentity {
     }
 }
 
+/// What a checked native build reads beyond the recipe when its sources name an
+/// operation of the external host runtime, as `kamotsu::native::host_libraries` measured
+/// it: the installed libraries it links, and the SDK and compiler headers the sources of
+/// the host runtime read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostInputs {
+    pub libraries: Vec<HostLibraryIdentity>,
+    /// `makoto_cgen::HostLibraries::runtime_headers`.
+    pub runtime: Digest,
+}
+
+impl HostInputs {
+    /// A measurement that inventoried no header of the runtime is an error, and never
+    /// an identity without the headers.
+    pub fn measured(measured: &makoto_cgen::HostLibraries) -> Result<Self, makoto_base::Diagnostics> {
+        let runtime = measured.runtime_headers().ok_or_else(|| {
+            crate::prove::one(crate::codes::NATIVE_UNAVAILABLE, "the headers of the host runtime of the checked native build were not inventoried")
+        })?;
+        Ok(Self { libraries: measured.libraries().iter().map(HostLibraryIdentity::measured).collect(), runtime })
+    }
+}
+
 /// Tool identities measured by `kamotsu::native::recipe()`. The recipe digest already
 /// binds every other tool field; the individual digests let a mismatch name the changed
-/// tool. `host_libraries` holds the installed libraries of a checked build whose sources
-/// name a TLS or cryptographic host operation. It is empty, and absent from the record
-/// and its digest, for every other plan, so those approval digests did not change when
-/// the field was added.
+/// tool. The two host fields belong to a checked build whose sources name an operation
+/// of the external host runtime: `host_runtime` is the identity of the SDK and compiler
+/// headers that runtime's sources read, and `host_libraries` holds the installed
+/// libraries of the TLS and cryptographic operations, if the sources name one. Both are
+/// absent from the record and its digest for every other plan, so those approval
+/// digests did not change when the fields were added.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeTools {
@@ -126,6 +150,8 @@ pub(crate) struct NativeTools {
     pub inspector: Digest,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_libraries: Vec<HostLibraryIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_runtime: Option<Digest>,
 }
 
 impl NativeTools {
@@ -138,11 +164,19 @@ impl NativeTools {
             sdk: tools.sdk.digest,
             inspector: tools.inspector,
             host_libraries: Vec::new(),
+            host_runtime: None,
         }
+    }
+
+    /// Bind what a checked host build reads beyond the recipe.
+    pub fn bind_host(&mut self, host: HostInputs) {
+        self.host_libraries = host.libraries;
+        self.host_runtime = Some(host.runtime);
     }
 }
 
-/// The installed libraries the host operations named in one module source require.
+/// What the host operations named in one module source require of a checked native
+/// build: the host runtime, and the installed libraries of some operations.
 ///
 /// Approval precedes the front end, so the need is decided from source text. A host
 /// operation is an intrinsic called by its fixed name, so a program that uses one holds
@@ -170,7 +204,8 @@ fn source_host_needs(bytes: &[u8]) -> HostNeeds {
     }))
 }
 
-/// The installed libraries a checked native build of this graph may link.
+/// What a checked native build of this graph may need of the host runtime and of the
+/// installed libraries.
 fn host_needs(graph: &Graph) -> HostNeeds {
     let mut needs = HostNeeds::default();
     for node in graph.nodes.values() {
@@ -303,9 +338,10 @@ impl PlanRecord {
         )
     }
 
-    /// Whether a native build of this operation links installed libraries. A release is
-    /// built under the closed recipe and links none. Every other native build is a
-    /// checked build, which links the libraries its host operations require.
+    /// Whether a native build of this operation compiles the host runtime and links
+    /// installed libraries. A release is built under the closed recipe and does neither.
+    /// Every other native build is a checked build, which does what its host operations
+    /// require.
     pub fn links_host_libraries(&self) -> bool {
         self.operation != "release"
     }
@@ -371,6 +407,9 @@ impl PlanRecord {
                 for (path, digest) in &library.libraries {
                     add(format!("host library {} {path}", library.name), digest.to_string(), Step::Native);
                 }
+            }
+            if let Some(headers) = n.host_runtime {
+                add("host runtime headers".into(), headers.to_string(), Step::Native);
             }
         }
         if let Some(k) = &self.kernel {
@@ -668,11 +707,13 @@ pub(crate) mod tests {
             sdk: tool(b"sdk"),
             inspector: tool(b"dyld_info"),
             host_libraries: Vec::new(),
+            host_runtime: None,
         });
         assert_eq!(resolved.digest(), original.digest());
         assert_ne!(resolved.approval_digest(), original.approval_digest());
         let first = resolved.approval_digest();
-        // A plan without host libraries keeps the approval formula that predates them.
+        // A plan without host operations keeps the approval formula that predates the
+        // host fields.
         let native = json!({
             "recipe": tool(b"recipe"), "compiler": tool(b"cc"), "linker": tool(b"ld"),
             "sdk": tool(b"sdk"), "inspector": tool(b"dyld_info"),
@@ -684,7 +725,7 @@ pub(crate) mod tests {
                 json!({ "schema": "makoto.package-plan.approval.v1", "plan": original.digest(), "native": native, "kernel": null }),
             )
         );
-        assert!(!resolved.canonical().contains("host_libraries"));
+        assert!(!resolved.canonical().contains("host_libraries") && !resolved.canonical().contains("host_runtime"));
         resolved.native.as_mut().unwrap().sdk = tool(b"another sdk");
         assert_ne!(resolved.approval_digest(), first);
         let mut lean = original.clone();
@@ -710,11 +751,36 @@ pub(crate) mod tests {
             sdk: tool(b"sdk"),
             inspector: tool(b"dyld_info"),
             host_libraries: Vec::new(),
+            host_runtime: None,
         }
+    }
+
+    // The needs of a program with one operation of each kind.
+    pub(crate) fn of_files() -> HostNeeds {
+        HostNeeds::of(HostOp::Open)
+    }
+
+    pub(crate) fn of_crypto() -> HostNeeds {
+        HostNeeds::of(HostOp::ChachaSeal)
+    }
+
+    pub(crate) fn of_bls() -> HostNeeds {
+        HostNeeds::of(HostOp::BlsSign)
+    }
+
+    /// What a checked build of a of_bls() signer reads beyond the recipe, with a stand-in
+    /// for the header inventory whose content is `headers`.
+    pub(crate) fn fake_host_inputs(name: &str, archive: &[u8], headers: &[u8]) -> Result<HostInputs, makoto_base::Diagnostics> {
+        let measured = fake_measurement(name, archive)?.with_stand_in_inventory(of_bls(), headers)?;
+        HostInputs::measured(&measured)
     }
 
     /// Two prefixes holding an OpenSSL and a blst. `archive` is the blst archive.
     pub(crate) fn fake_host_libraries(name: &str, archive: &[u8]) -> Result<Vec<HostLibraryIdentity>, makoto_base::Diagnostics> {
+        fake_measurement(name, archive).map(|m| m.libraries().iter().map(HostLibraryIdentity::measured).collect())
+    }
+
+    fn fake_measurement(name: &str, archive: &[u8]) -> Result<makoto_cgen::HostLibraries, makoto_base::Diagnostics> {
         let root = std::env::temp_dir().join(format!("kamotsu-host-libraries-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let write = |path: &str, bytes: &[u8]| {
@@ -732,10 +798,9 @@ pub(crate) mod tests {
             write("blst/lib/libblst.a", archive);
         }
         let prefixes = makoto_cgen::HostPrefixes { openssl: vec![root.join("ssl")], blst: vec![root.join("blst")] };
-        let needs = HostNeeds { tls: false, crypto: true, bls: true };
-        let measured = makoto_cgen::HostLibraries::measure(needs, &prefixes);
+        let measured = makoto_cgen::HostLibraries::measure(of_bls(), &prefixes);
         std::fs::remove_dir_all(&root).unwrap();
-        measured.map(|m| m.libraries().iter().map(HostLibraryIdentity::measured).collect())
+        measured
     }
 
     /// Item R3: the installed libraries a checked build links are in its approval digest.
@@ -776,16 +841,64 @@ pub(crate) mod tests {
         assert!(fake_host_libraries("missing", b"").is_err());
     }
 
+    /// Item R3: the SDK and compiler headers the host runtime's sources read are in the
+    /// approval digest of a checked build, whether or not it links a library.
+    #[test]
+    fn two_header_inventories_have_different_approval_digests() {
+        let mut build = sample();
+        build.operation = "build".into();
+        let with = |host: HostInputs| {
+            let mut record = build.clone();
+            let mut native = fake_tools();
+            native.bind_host(host);
+            record.native = Some(native);
+            record
+        };
+        let signer = |name: &str, headers: &[u8]| with(fake_host_inputs(name, b"archive one", headers).unwrap());
+        let (a, same, other) = (signer("headers-a", b"one"), signer("headers-b", b"one"), signer("headers-c", b"two"));
+        assert_eq!(a.approval_digest(), same.approval_digest());
+        // The same libraries and other header bytes: another approval, and the one
+        // changed input is the runtime's headers.
+        assert_eq!(a.native.as_ref().unwrap().host_libraries, other.native.as_ref().unwrap().host_libraries);
+        assert_ne!(a.approval_digest(), other.approval_digest());
+        let changes = other.changes_since(&a);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].input, "host runtime headers");
+        assert_eq!(changes[0].first_affected_step, Step::Native);
+        assert_eq!(a.digest(), build.digest());
+        // A program that only opens files links no library and binds the headers alone.
+        let prefixes = makoto_cgen::HostPrefixes { openssl: Vec::new(), blst: Vec::new() };
+        let files = |headers: &[u8]| {
+            let measured = makoto_cgen::HostLibraries::measure(of_files(), &prefixes).unwrap().with_stand_in_inventory(of_files(), headers).unwrap();
+            with(HostInputs::measured(&measured).unwrap())
+        };
+        let (plain, changed) = (files(b"one"), files(b"two"));
+        assert!(plain.native.as_ref().unwrap().host_libraries.is_empty());
+        assert_ne!(plain.approval_digest(), changed.approval_digest());
+        assert_eq!(changed.changes_since(&plain).into_iter().map(|c| c.input).collect::<Vec<_>>(), ["host runtime headers"]);
+        let mut none = plain.clone();
+        none.native = Some(fake_tools());
+        assert_ne!(none.approval_digest(), plain.approval_digest());
+        // The record round-trips, and a measurement without an inventory is an error.
+        assert_eq!(PlanRecord::parse(plain.canonical().as_bytes()).unwrap(), plain);
+        assert_eq!(PlanRecord::parse(a.canonical().as_bytes()).unwrap(), a);
+        assert!(plain.canonical().contains("host_runtime") && !plain.canonical().contains("host_libraries"));
+        assert!(HostInputs::measured(&makoto_cgen::HostLibraries::measure(of_files(), &prefixes).unwrap()).is_err());
+    }
+
     #[test]
     fn host_needs_are_read_from_identifier_tokens() {
         let needs = |text: &str| source_host_needs(text.as_bytes());
         let none = HostNeeds::default();
-        let bls = HostNeeds { tls: false, crypto: true, bls: true };
+        let bls = of_bls();
         assert_eq!(needs("fn main() uses io { os_bls_sign(&k, &m, 3, &d, &a, &mut out); }\n"), bls);
-        assert_eq!(needs("fn f() uses io { let n = os_tls_connect(h, &a, 1, &b, 1); }\n"), HostNeeds { tls: true, ..none });
-        assert_eq!(needs("fn f() uses io { os_chacha_seal(&k, &n, &a, 0, &p, 0, &mut c); os_read(h, &mut b, 0, 1); }\n"), HostNeeds { crypto: true, ..none });
-        // Other host operations, comments, strings and longer names need no library.
-        assert_eq!(needs("fn f() uses io { os_read(h, &mut b, 0, 1); os_random(&mut b, 4); }\n"), none);
+        assert_eq!(needs("fn f() uses io { let n = os_tls_connect(h, &a, 1, &b, 1); }\n"), HostNeeds::of(HostOp::TlsConnect));
+        assert_eq!(needs("fn f() uses io { os_chacha_seal(&k, &n, &a, 0, &p, 0, &mut c); os_read(h, &mut b, 0, 1); }\n"), of_crypto());
+        // Other host operations need the host runtime and no library. The byte wipe is
+        // compiled into the program and needs neither.
+        assert_eq!(needs("fn f() uses io { os_read(h, &mut b, 0, 1); os_random(&mut b, 4); }\n"), of_files());
+        assert_eq!(needs("fn f() uses io { os_wipe(&mut b); }\n"), none);
+        // Comments, strings and longer names need nothing.
         assert_eq!(needs("// os_bls_sign signs\nfn f() -> u8 { 1 }\n"), none);
         assert_eq!(needs("fn f() -> u8 { let text = \"os_bls_sign\"; 1 }\n"), none);
         assert_eq!(needs("fn my_os_bls_sign() -> u8 { os_bls_sign2() }\n"), none);

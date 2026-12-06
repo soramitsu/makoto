@@ -357,7 +357,8 @@ project owner.
   witness store can change evidence bytes, and the documentation says so. Inputs that can
   change native bytes outside the recipe are listed as open gaps in ch. 05 §2.3 rather
   than silently accepted. `MAKOTO_BLST_PREFIX` and the fixed OpenSSL path of checked host
-  builds were the first two; D-79 binds them.
+  builds were the first two; D-79 binds them, and D-159 to D-162 settle the three that
+  D-79 left open.
 
 - **D-74. Check a release generation before reusing it.** The Ofuda digest names a
   generation. On a repeated publication Kamotsu compares the installed tree with
@@ -411,10 +412,11 @@ project owner.
   Deciding the need from Core: that requires the front end, which a refusal must
   precede. Plans without these operations keep their digests: the entry is absent when
   empty. A process that plans several roots gives each the libraries of its own needs
-  alone. Still open: the SDK headers of the host runtime beyond the prelude's, the
-  compiler runtime archive the driver links, and the files OpenSSL reads when the
-  executable runs, namely its configuration file and the default trust store (ch. 05
-  §2.3). Today no command reaches the
+  alone. Three inputs were left open here: the SDK headers of the host runtime beyond
+  the prelude's (bound by D-161), the compiler runtime archive the driver links (removed
+  by D-162), and the files OpenSSL reads when the executable runs (its configuration
+  file, closed by D-159; the default trust store, stated by D-160). Today no command
+  reaches the
   checked host build of such a program (`U0006` refuses it before any native step), so
   the binding acts on plans and refusals and the build path is exercised by the
   back-end component tests.
@@ -1029,6 +1031,144 @@ it, the comparison reports that example as invalidated.
   Rejected: recording it without hashing it, which would put unreviewed content in a
   reviewed record.
 <!-- end milestone 8, package D -->
+
+- **D-159. The host runtime loads no OpenSSL configuration file.** A checked executable
+  that links `libcrypto` calls `OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL)`
+  first in `mk_os_init`, before any other OpenSSL call, and stops if the call fails.
+  OpenSSL settles its configuration once per process, so the later implicit requests
+  (every algorithm fetch, and `OPENSSL_init_ssl` as `SSL_CTX_new` calls it, which asks
+  for the configuration unless its caller passes `OPENSSL_INIT_NO_LOAD_CONFIG`) load
+  nothing. Neither `OPENSSL_CONF` nor the `openssl.cnf` in the
+  directory compiled into the archive is read, and with them go provider modules,
+  engines, default properties and the `ssl_conf` policy. The default library context
+  then holds the default provider built into the measured archive and nothing else.
+  Measured on OpenSSL 3.5.10 before the change: a configuration that activates the null
+  provider alone made `os_x25519_public` return an error and left the program's output
+  zero, and one whose `system_default` section sets `Ciphersuites =
+  TLS_AES_128_CCM_SHA256` made `os_tls_verified` fail against a server with default
+  suites. Both files are now regressions of the host component tests.
+  Two alternatives were rejected. A private `OSSL_LIB_CTX` with the default provider
+  loaded explicitly, on its own: `SSL_CTX_new_ex` on a private context still runs
+  `OPENSSL_init_ssl`, which loads the process configuration and applies its
+  `system_default` section to the new context, so the same `Ciphersuites` file changes
+  the handshake of a client that never touches the default context (reproduced with a
+  119-byte file that selects `TLS_AES_128_GCM_SHA256`); and `EVP_chacha20_poly1305()`
+  in `host_crypto.c` fetches from the default context, so the null-provider file still
+  breaks the AEAD. Both together: once no configuration is loaded the two contexts hold
+  the same provider, so the private one binds nothing more, while it adds a start-up
+  allocation that can fail and requires every fetch and the TLS context to be rewritten
+  to the explicit-context forms. What OpenSSL still reads at run time is listed in ch.
+  05 §2.3: the trust store (D-160), the operating system's random source and
+  `OPENSSL_armcap`.
+
+- **D-160. `os_tls_verified` trusts OpenSSL's default certificate store, and the
+  language chapter says which files that is.** The operation keeps the trust source it
+  was documented with ("the OpenSSL trust store"), now stated exactly in ch. 01 §6.4:
+  the file `SSL_CERT_FILE` names, else `cert.pem` in the directory compiled into the
+  linked `libcrypto`; and the hashed directories `SSL_CERT_DIR` names, else `certs`
+  there. A set-user-ID or set-group-ID process ignores the two variables, so a private
+  authority named there is not trusted in such a process. The compiled-in directory is
+  part of the measured archive bytes. The store's
+  content is read when the operation runs and is in no digest: it is an input of the
+  running program, like its peer and the clock, and the party that runs the program
+  chooses it. Four alternatives were rejected, each a change of the language's meaning
+  of the operation. A fixed file such as `/etc/ssl/cert.pem`: the TLS qualification
+  trusts a private test authority through `SSL_CERT_FILE` alone, which would then
+  require editing a system file, and existing programs would silently move from
+  Homebrew's root set to Apple's. The macOS keychain: a root an administrator added to
+  the keychain would be trusted with no file to inspect, and the Security framework
+  would be a second dynamic library, which the checked link refuses (D-162). Anchors
+  supplied by the program: `os_tls_verified(handle, host, n, alpn, alpn_len)` has no
+  parameter for them; that is a new operation, to be proposed as one. Roots bound into
+  the build and its approval digest: an authority withdrawn after the build stays
+  trusted until every program is rebuilt, and each root-store update invalidates the
+  approvals of unchanged programs.
+
+- **D-161. A checked build binds the headers its host runtime reads.** `native` gains
+  `host_runtime` for the checked classes of a root whose sources name an operation of
+  the external host runtime: the digest of one list per translation unit of the
+  runtime, holding the unit's name, the names of the staged library headers it reads
+  and the sorted `(name, content digest)` list of the SDK and compiler files it reads.
+  A list is the recipe compiler's dependency report for its unit, taken at measurement
+  time against verified copies of the measured library headers, for every unit a build
+  of the root may compile (a plan reads its needs from source text and can overstate
+  them, so the units of every smaller need are included). A unit is inventoried, and
+  later compiled, in a directory of its own with the headers of the libraries it
+  includes and no other. The build requires the dependency report of each unit to be
+  its own source, staged library headers and exactly the inventoried files with
+  unchanged bytes. The generated unit stays under the prelude inventory. Four cases
+  shaped these rules. A library header that tests for an optional SDK header with
+  `__has_include` reads other code once that header is removed, and its report then
+  names fewer files, none of them changed: the report must equal the inventory, not
+  lie within it. An assembler `.incbin` directive reads a file that no report names:
+  inline assembly is disabled in the runtime's units. A header that changes between
+  the inventories of two units would leave one name with two contents, of which the
+  digest could hold one: the measurement stops. A header of one library that tests for
+  a header of another would make a unit's report depend on which libraries the root
+  links: each unit sees its own libraries alone. A library header that includes
+  `openssl/BuildConfig.h` where the measured file is `openssl/buildconfig.h` finds it
+  in a stage on a volume that ignores case and not on another: the names of the
+  library headers a unit reads are in its list. For the same reason every staged copy
+  is a new file: a prefix that holds `Config.h` and `config.h` is refused in such a
+  stage, where the second copy would replace the verified first. The lists are hashed
+  per unit and not
+  as one union: with a union, an inventory that moved an optional header from the TLS
+  unit's list to the plain unit's would have the approved digest, and a TLS unit
+  compiled after that header was removed would match its list. The inventory does not
+  measure the compiler again. It uses the compiler the process measured for the
+  recipe. A build checks the tools again and requires the report of each unit to equal
+  that unit's list, which the digest holds, so an inventory taken with a compiler
+  replaced in between leads to another digest or to a refusal. Known limit, unchanged:
+  the generated unit is checked as a closed build checks it. Its report must lie within
+  the recipe's prelude inventory, so neither the exact-set rule nor the inline-assembly
+  restriction applies to it; applying them changes the recipe's arguments and with
+  them every release identity, which is a decision of its own.
+  Rejected, each with its counterexample. Extending the recipe's SDK identity: the
+  recipe digest is in every release approval and Ofuda, so an edit of `netdb.h` would
+  change the identity of pure programs that never read it, and the set depends on the
+  installed OpenSSL headers, which the recipe does not know. A list of headers written
+  into the toolchain: `host.c` reads 168 headers without `MK_TLS` and 196 with it,
+  because `openssl/ssl.h` includes SDK headers of its own, so a fixed list is wrong
+  after the next OpenSSL or SDK update, and a list that is too long admits files no
+  compile read. The whole `usr/include` tree (3,528 files): an unrelated header changes
+  every approval, and the compiler's own `stdarg.h` and `stddef.h` lie outside it.
+  Attaching the digest to each host-library entry: a program that only opens files
+  links no library and has no entry, and its `host.c` still reads 23 headers outside
+  the prelude. Consequence: the checked records of roots that name a host operation
+  gain the field, including roots that link no library, which now have a host entry.
+  Records of roots without such an operation, and of all releases, have the fields they
+  had; their digests are equal only for an equal toolchain build, which every record
+  names and which changes with any change of the toolchain's sources. After approval
+  the process supplies only what the approved record binds: a measurement it took for
+  another root is dropped. The inventory compiles in a scratch directory under `TMPDIR`
+  (availability only).
+
+- **D-162. The checked host link is the recipe's linker.** The checked host build no
+  longer links through the clang driver. It runs `ld` with the closed link's arguments
+  (`-Z`, `-ignore_auto_link`, the fixed platform version and SDK root) plus
+  `-dead_strip` and `-S`, with the generated object, the runtime's objects, the staged archives
+  and the SDK's `libSystem` stub as inputs, and then checks the linker's dependency
+  report as a closed build does: every staged input was opened, and every other opened
+  file is an input of the recipe with unchanged bytes. The linked dynamic libraries
+  must be `libSystem` alone, which the build checks on the linked program before it
+  publishes it. That check is also what refuses a dynamic library stored as
+  `lib/libblst.a`: measurement binds the bytes of that file and not its kind, and a
+  link against it records an install name that is resolved when the program runs. `-fatal_warnings` is replaced by an explicit check that
+  admits one report, a staged archive member built for a newer macOS than the
+  deployment target, since Homebrew builds its archives for the macOS it runs on.
+  `-S` omits the debug map, because a staged archive member built with debug
+  information would put the path of the stage, which differs in every build, into the
+  executable.
+  Rejected: keeping the driver and adding the digest of `libclang_rt.osx.a` to the
+  identity. The driver, not the recipe, composes that link line (library search
+  directories, the runtime archive, automatic linking requested by objects), so one
+  more digest does not close its inputs, and a program whose object calls
+  `__builtin_available` takes `___isPlatformVersionAtLeast` from that archive, as
+  measured with the recipe's compiler. Under the recipe's linker the same program
+  fails to link, which is the regression. Helpers that `libSystem` exports, such as
+  `___udivti3`, resolve there as in a closed link. Known limit, unchanged by this
+  decision: the executable is stamped for macOS 14.0 while Homebrew's archive members
+  target the installed macOS, so it is only known to run on the build host's version.
 
 ## Open questions for the project owner
 

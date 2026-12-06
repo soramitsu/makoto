@@ -661,7 +661,7 @@ error codes. Inputs denoted `bytes` are shared `&[u8]` borrows and outputs are
 | `os_steady_ms()`, `os_unix_seconds()` | Monotonic milliseconds or wall-clock Unix seconds. |
 | `os_connect(host, n, port: u16, timeout_ms: u32)` | Connected TCP handle. The timeout bounds address connection attempts after resolution, and individual socket read/write waits. |
 | `os_tls_connect(handle, host, n, alpn, alpn_len)` | Zero after upgrading the existing socket to TLS 1.3 and confirming the exact ALPN. The connection timeout bounds the whole TLS handshake. A failed upgrade closes the socket. |
-| `os_tls_verified(handle, host, n, alpn, alpn_len)` | TLS 1.3 with the OpenSSL trust store and DNS name or IP address verification. When the server selects ALPN it must match the requested protocol. Failure closes the socket. |
+| `os_tls_verified(handle, host, n, alpn, alpn_len)` | TLS 1.3 with the OpenSSL trust store (below) and DNS name or IP address verification. When the server selects ALPN it must match the requested protocol. Failure closes the socket. |
 | `os_tls_peer_der(handle, out)` | Encoded byte length of the TLS peer's X.509 leaf. This TLS mode uses application-layer identity authentication. Callers must bind the DER leaf to a trusted application peer before accepting application messages. |
 
 Native crypto provides X25519, ML-KEM-768 seed expansion and decapsulation,
@@ -688,9 +688,25 @@ cp libblst.a "$MAKOTO_BLST_PREFIX/lib/"
 A checked build links the static archives of these libraries (`lib/libssl.a`,
 `lib/libcrypto.a`, `lib/libblst.a`) from copies whose content it has verified, so the
 executable has no OpenSSL or blst dynamic library dependency. Kamotsu's plan approval
-binds the headers and archives by content, whichever prefix supplied them (ch. 05
-§2.2). When it runs, OpenSSL still reads its configuration file and the default trust
-store from the directory compiled into the archive (ch. 05 §2.3).
+binds the headers and archives by content, whichever prefix supplied them, and the
+SDK headers the host runtime's own sources read (ch. 05 §2.2).
+
+When the executable runs, the host runtime initializes OpenSSL without a configuration
+file before any other OpenSSL call. No `openssl.cnf` is read, whatever `OPENSSL_CONF`
+names, so no provider module or engine is loaded and no configured TLS policy applies:
+the algorithms are those of the default provider built into the linked archive, and
+the TLS settings are those of the runtime (D-159).
+
+**The trust store of `os_tls_verified`** is OpenSSL's default certificate store, read
+when the operation runs: the certificates in the file the `SSL_CERT_FILE` environment
+variable names, else in `cert.pem` in the directory compiled into the linked
+`libcrypto` (`/opt/homebrew/etc/openssl@3` for Homebrew's OpenSSL), together with the
+hashed certificate directories `SSL_CERT_DIR` names (separated by colons), else `certs`
+in that directory. A set-user-ID or set-group-ID process ignores the two variables and
+reads the compiled-in locations. The operation trusts no other source: not the macOS
+keychain, and no certificate bundled with the toolchain or the program. The store is an input of the
+running program, as its peer and the clock are. It is not part of a build or of a plan
+digest, and whoever runs the program chooses it (ch. 05 §2.3, D-160).
 
 A caller can give an ordinary function a fresh
 zeroed mutable byte slice with `&mut scratch_bytes(CAPACITY)`. The capacity
