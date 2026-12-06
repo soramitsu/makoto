@@ -476,6 +476,15 @@ fn approved_kernel() -> std::sync::MutexGuard<'static, Option<KernelIdentity>> {
     APPROVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Whether this command passed a gate that approved a Lean kernel. Such a command
+/// elaborates its replay base afresh and keeps no copy of it, as a release does. A base
+/// cached by an earlier run was compiled under that run's one inventory, and a copy
+/// published before the second inventory of this run would be trusted by a later run
+/// even if this one is killed before it can refuse.
+pub(crate) fn approves_lean_kernel() -> bool {
+    approved_kernel().is_some()
+}
+
 /// Why the installation a proof run executed is not the approved kernel, if it is not.
 /// `run` is the identity the run recorded, as its lock or Ofuda would hold it, and `now`
 /// is a fresh inventory of the installation taken after the run's last use of it.
@@ -510,8 +519,11 @@ fn kernel_drift(approved: &KernelIdentity, run: &KernelIdentity, now: &Result<Di
 /// inventory and the run's record both equal the approved kernel. A change that is
 /// undone before this inventory is not detected.
 ///
-/// A refusal withdraws the receipt of `base`, the replay base the run built, so that
-/// no later run reuses modules compiled by the changed installation.
+/// A refusal withdraws the receipt of `base`, the replay base the run built. The run
+/// kept no copy of that base ([`approves_lean_kernel`]). A receipt is named by the
+/// contents of a base, so the withdrawal also covers a copy with the same contents that
+/// a run without approval cached. Saniwa issues the receipt when elaboration ends, so
+/// it exists during the proof run; a process killed in that time leaves it.
 pub(crate) fn kernel_after_proofs(ctx: &Ctx, run: &ofuda::ofuda::Toolchain, base: &crate::proof_profile::ReplayBase) -> Result<(), Diagnostics> {
     let Some(approved) = approved_kernel().clone() else { return Ok(()) };
     let now = crate::identity::locate()
@@ -535,13 +547,14 @@ pub(crate) fn kernel_after_proofs(ctx: &Ctx, run: &ofuda::ofuda::Toolchain, base
         format!("refused after the proof run: the Lean kernel is not the one --expect-plan approved; {reason}"),
     )
     .with_note("the plan matched before the run; this second check found that the installation the proofs ran on changed since")
-    .with_note("the verdicts of this run are discarded: nothing was admitted, locked, compiled or published");
+    .with_note("the verdicts of this run are discarded: nothing was admitted, locked, compiled or published")
+    .with_note("the evidence cache may keep proof bytes this run produced; every later use replays them against that run's own base");
     let mut out = Diagnostics::new();
     match base.revoke() {
         Ok(()) => out.push(refusal.with_note("the receipt of the replay base this run built is withdrawn, so its compiled modules are not reused")),
         Err(failure) => {
             out.push(refusal.with_note(
-                "the receipt of the replay base this run built could not be withdrawn; remove target/kamotsu/base of this package before another run",
+                "the receipt of the replay base this run built could not be withdrawn; the run kept no copy of that base, but a copy with the same contents that a run without approval cached stays usable",
             ));
             out.extend(failure);
         }

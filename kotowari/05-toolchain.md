@@ -117,18 +117,30 @@ releases/<Ofuda hex>/<name>.sources/   source lock and tracked objects for a pin
 kamotsu/…                          build state: replay bases, staging, scratch, the advisory evidence cache
 ```
 
-Kamotsu assembles the release in a staging directory and checks the source sidecar of a
-pinned root against the digest in its certificate. Under the writer lock it then gives
+Kamotsu assembles the release in a staging directory. Under the writer lock it gives
 every staged entry its published mode: 0755 for a directory and for a file with an
 execute bit, 0644 for every other file. A generation therefore has the same modes
 whatever the umask of the publishing process. A staged file that has a second hard link
-is refused first, since changing its mode would change the other name's too. If
-`releases/<Ofuda hex>` already exists, Kamotsu compares every relative path, file type,
-execute bit and file byte with the staged generation, without following symbolic links.
-An identical generation stays in place. A difference refuses publication. The diagnostic
-names the generation and its first differing relative path. The installed tree and
-public link remain available for inspection. Remove the named directory and release
-again to publish the reproduced bytes.
+is refused first, since changing its mode would change the other name's too. A release
+creates its stage root itself with mode 0700 and holds a descriptor of it from then on.
+The modes are changed through descriptors opened below that one without following links,
+each directory after its entries. A link that takes an entry's place therefore cannot
+carry the change to a file outside the stage, a stage path that leads to another
+directory when publication starts is refused, and the mode bits keep other users out of
+the root until every entry below it has its published mode. The inventory read
+afterwards must be of the same directory, pass the rules of the first and show the
+published mode on every entry. A staged entry that its owner cannot open for reading is
+refused. Kamotsu then checks the source sidecar of a pinned root against the digest in
+its certificate. These steps guard the mode change. They do not protect a release from a
+user who can write its scratch directory under `target/kamotsu`: staging, the
+inventories and the installation name the stage by path, and such a user can change what
+is published. If `releases/<Ofuda hex>` already exists, Kamotsu compares every relative
+path, file type, execute bit and file byte with the staged generation, without following
+symbolic links. An identical generation stays in place. A difference refuses
+publication. The diagnostic names the generation and its first differing relative path.
+The installed tree and public link remain available for inspection. Remove the named
+directory and release again to publish the reproduced bytes. An entry that cannot be
+read, on either side, is reported as that error with its path and is not a difference.
 
 A generation published by an earlier Kamotsu under another umask is never rewritten. It
 is reused when its execute and search bits equal the published ones, as under umask 002
@@ -292,14 +304,29 @@ the Lean fallback of `check`, `run`, `test` and `build`, and in a release after 
 and before the lock is written, anything is compiled or the generation is published. It
 refuses with `K0007` unless that inventory and the run's recorded kernel both equal the
 approved kernel. The refusal discards the run's verdicts, withdraws the local receipt of
-the replay base the run built (so its compiled modules are not reused) and writes no
-lock and no generation. The JSON record is `kernel-recheck` (`approved`, `run`,
-`measured`, `matched`). The second inventory costs what the first does (about 8 s with a
-debug toolchain build). If the receipt cannot be withdrawn the refusal says so and
-names the directory to remove. The inventory is taken when a proof run completes: a run
-that fails earlier, for example because the replay base cannot be prepared, is a failed
-command that writes nothing, and it takes no second inventory. One window stays open: a
-change that is undone before the second inventory is not detected.
+the replay base the run built and writes no lock and no generation. Such a command
+elaborates its replay base afresh and keeps no copy of it, as a release does: it does
+not reuse a base that an earlier run cached under one inventory, and it leaves no copy
+for a later run. Saniwa issues the receipt when elaboration ends, whether or not a copy
+is kept, so the receipt exists during the proof run. The run does not need it: its
+proof processes get their imports from the base it holds, and the receipt authorizes
+only opening a base from disk. It is named by the base's manifest, which lists the
+digests of the compiled modules. A withdrawal therefore also covers a copy with the
+same manifest that a command without approval cached, and a later run that elaborates
+the same base issues the receipt again. The JSON record is `kernel-recheck`
+(`approved`, `run`, `measured`, `matched`). The second inventory costs what the first
+does (about 8 s with a debug toolchain build). If the receipt cannot be withdrawn the
+refusal says so. The inventory is taken when a proof run completes: a run whose replay
+base cannot be prepared takes no second inventory and writes no lock and no generation.
+Only `build` and `build --release` record build history, and they record a refused run
+too. The evidence cache may keep proof bytes that a refused run produced, and every
+later use replays them against that run's own base. These stay open: a change that is
+undone before the second inventory is not detected; a command without approval, other
+than a release, keeps and reuses its base under one inventory; and a receipt outlives a
+process that is killed before its second inventory, a withdrawal that fails and a
+preparation that fails after elaboration ended. No Kamotsu command opens the working
+directory a killed process leaves. Under such a receipt a command without approval
+reuses a cached copy with the same manifest.
 
 ### 2.3 Inputs outside the plan
 

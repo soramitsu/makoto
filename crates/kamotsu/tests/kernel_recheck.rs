@@ -1,23 +1,45 @@
 //! R11: a command that passed `--expect-plan` measures the Lean installation again after
 //! its proof run and refuses if the files it ran are no longer the approved kernel. The
 //! installation is changed here after the gate has passed, on a private copy of it.
+//!
+//! What this shows and what it does not: the change is made when the gate reports its
+//! approval, so a refusal shows that a change made after the gate is found before the
+//! lock is written and before anything is published. It does not show that the second
+//! inventory follows the last replay: an inventory taken earlier in the run would
+//! refuse this change too. That order is fixed by the call sites (`compiler::attempt`,
+//! `release`), which call `approval::kernel_after_proofs` after the last
+//! `ReplayBase::attempt`.
+//!
+//! The sources are unique to each run of this test, so the replay bases and their
+//! receipts are too: a receipt that an earlier run left cannot stand in for one of
+//! this run. The receipt directory is shared with other Lean runs in this checkout;
+//! one that issues a receipt while a refused command runs here fails this test.
 
 mod common;
 
 use common::{kamotsu_env, Dir, Run};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const TOOLCHAIN: &str = "toolchains/leanprover--lean4---v4.30.0";
-/// An obligation the embedded checker leaves to Lean (a recursive spec function).
-const COUNT: &str = "spec fn count(n: int) -> int decreases n + 1 {\n  if n > 0 { 1 + count(n - 1) } else { 0 }\n}\n";
+/// An obligation the embedded checker leaves to Lean (a recursive spec function). Its
+/// name is unique to this run of the test, and so is every replay base built from it.
+fn count() -> &'static str {
+    static COUNT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    COUNT.get_or_init(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let name = format!("count_{}_{now}", std::process::id());
+        format!("spec fn {name}(n: int) -> int decreases n + 1 {{\n  if n > 0 {{ 1 + {name}(n - 1) }} else {{ 0 }}\n}}\n")
+    })
+}
 
 fn package(base: &Path, name: &str, library: bool) -> PathBuf {
+    let count = count();
     let root = base.join(name);
     fs::create_dir_all(root.join("src")).unwrap();
     let mut manifest = format!(
@@ -25,9 +47,9 @@ fn package(base: &Path, name: &str, library: bool) -> PathBuf {
     );
     if library {
         manifest.push_str(&format!("\n[library]\nmodules = [\"{name}\"]\n"));
-        fs::write(root.join(format!("src/{name}.mkt")), COUNT).unwrap();
+        fs::write(root.join(format!("src/{name}.mkt")), count).unwrap();
     } else {
-        fs::write(root.join("src/main.mkt"), format!("{COUNT}\nfn main() {{}}\n")).unwrap();
+        fs::write(root.join("src/main.mkt"), format!("{count}\nfn main() {{}}\n")).unwrap();
     }
     fs::write(root.join("Kamotsu.toml"), manifest).unwrap();
     root
@@ -119,36 +141,63 @@ fn package_state(pkg: &Path) -> BTreeMap<PathBuf, String> {
     state
 }
 
-/// For each replay base kept under `pkg`, whether Saniwa still holds the local receipt
-/// that lets a later run reuse its compiled modules. The receipt of a base is named by
-/// the length and digest of its `base.json`, below the verifier build's own directory.
-/// Ordinary compilation keeps a copy of its base for later runs; a release elaborates
-/// afresh and keeps none.
-fn base_receipts(pkg: &Path) -> Vec<bool> {
-    fn bases(dir: &Path, found: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).into_iter().flatten() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                bases(&path, found);
-            } else if path.file_name().is_some_and(|name| name == "base.json") {
-                found.push(path);
-            }
+/// Saniwa's directory of local receipts. A receipt lets a run trust the compiled modules
+/// of one replay base. It is named by the length and digest of that base's `base.json`,
+/// below the verifier build's own directory.
+fn receipt_directory() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/saniwa/.lake/base-receipts")
+}
+
+fn files(dir: &Path, found: &mut BTreeSet<PathBuf>) {
+    for entry in fs::read_dir(dir).into_iter().flatten() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files(&path, found);
+        } else {
+            found.insert(path);
         }
     }
-    let mut found = Vec::new();
-    bases(&pkg.join("target/kamotsu/base"), &mut found);
-    let receipts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/saniwa/.lake/base-receipts");
+}
+
+/// Every receipt Saniwa holds now.
+fn receipts() -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    files(&receipt_directory(), &mut found);
     found
-        .iter()
-        .map(|base| {
-            let bytes = fs::read(base).unwrap();
-            let name = makoto_base::digest(makoto_base::DigestKind::Tool, &bytes).to_hex();
-            fs::read_dir(&receipts)
-                .into_iter()
-                .flatten()
-                .any(|builder| builder.unwrap().path().join(bytes.len().to_string()).join(&name).is_file())
-        })
-        .collect()
+}
+
+/// The replay bases kept under `pkg` for later runs, by their `base.json`. A command
+/// without approval keeps a copy of the base it elaborated. A release and a command
+/// whose gate approved a Lean kernel elaborate afresh and keep none.
+fn bases(pkg: &Path) -> Vec<PathBuf> {
+    let mut found = BTreeSet::new();
+    files(&pkg.join("target/kamotsu/base"), &mut found);
+    found.into_iter().filter(|path| path.file_name().is_some_and(|name| name == "base.json")).collect()
+}
+
+/// The receipt Saniwa holds for the replay base with this `base.json`, if it holds one.
+/// A receipt is named by content, so two bases with the same `base.json` share it.
+fn receipt_of(base: &Path) -> Option<PathBuf> {
+    let bytes = fs::read(base).unwrap();
+    let name = makoto_base::digest(makoto_base::DigestKind::Tool, &bytes).to_hex();
+    fs::read_dir(receipt_directory())
+        .into_iter()
+        .flatten()
+        .map(|builder| builder.unwrap().path().join(bytes.len().to_string()).join(&name))
+        .find(|receipt| receipt.is_file())
+}
+
+/// For each replay base kept under `pkg`, whether Saniwa still holds its receipt.
+fn base_receipts(pkg: &Path) -> Vec<bool> {
+    bases(pkg).iter().map(|base| receipt_of(base).is_some()).collect()
+}
+
+/// No receipt is held now that was not held `before`. A refused run withdraws the
+/// receipt of the base it built. That base is unique to this run of the test, so a
+/// withdrawal that did nothing would leave a receipt that was not there before.
+fn no_receipt_was_left(before: &BTreeSet<PathBuf>, run: &Run) {
+    let left: Vec<_> = receipts().difference(before).cloned().collect();
+    assert_eq!(left, Vec::<PathBuf>::new(), "{}", run.summary());
 }
 
 fn refused_after_the_proof_run(run: &Run) {
@@ -162,6 +211,7 @@ fn refused_after_the_proof_run(run: &Run) {
         "after the proof run the Lean installation measures",
         "and the plan approved",
         "nothing was admitted, locked, compiled or published",
+        "the evidence cache may keep proof bytes this run produced",
         "the receipt of the replay base this run built is withdrawn",
     ] {
         assert!(text.contains(words), "`{words}` missing from {text}");
@@ -182,35 +232,54 @@ fn the_qualification_never_passes_without_lean() {
 fn a_kernel_changed_during_an_approved_proof_run_is_refused() {
     common::require_lean();
     let tmp = Dir::new("kernel-recheck");
-    // A private copy of the installation (a clone where the file system has them).
+    // A private copy of the installation (a clone where the file system has them). The
+    // source is the resolved directory and the destination is named in full: `cp -R` of
+    // a path that is a link would copy the link, and the file added below would then
+    // land in the installation itself.
     let installed = std::env::var_os("ELAN_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".elan"))
         .join(TOOLCHAIN);
+    let installed = installed.canonicalize().unwrap_or_else(|e| panic!("cannot locate {}: {e}", installed.display()));
     let elan = tmp.path().join("elan");
+    let copy = elan.join(TOOLCHAIN);
     fs::create_dir_all(elan.join("toolchains")).unwrap();
     let copied = ["-c", ""].iter().any(|clone| {
-        let _ = fs::remove_dir_all(elan.join(TOOLCHAIN));
+        let _ = fs::remove_dir_all(&copy);
         let mut cp = Command::new("/bin/cp");
         if !clone.is_empty() {
             cp.arg(clone);
         }
-        cp.arg("-R").arg(&installed).arg(elan.join("toolchains")).status().is_ok_and(|s| s.success())
+        cp.arg("-R").arg(&installed).arg(&copy).status().is_ok_and(|s| s.success())
     });
     assert!(copied, "cannot copy {}", installed.display());
-    // The added file is inside a directory of the kernel inventory.
-    let added = elan.join(TOOLCHAIN).join("lib/added-after-approval");
+    // The added file is inside a directory of the kernel inventory, and that directory
+    // is inside the private copy whatever links the installation holds.
+    let added = copy.join("lib/added-after-approval");
+    assert!(!fs::symlink_metadata(&copy).unwrap().file_type().is_symlink(), "{} is a link", copy.display());
+    let private = copy.canonicalize().unwrap();
+    let directory = added.parent().unwrap().canonicalize().unwrap();
+    assert!(
+        private.starts_with(tmp.path().canonicalize().unwrap()) && directory.starts_with(&private) && directory != private,
+        "{} is not a directory inside the private copy {}",
+        directory.display(),
+        private.display()
+    );
+    let add = || fs::OpenOptions::new().write(true).create_new(true).open(&added).unwrap().write_all(b"added").unwrap();
     let env = [("ELAN_HOME", elan.to_str().unwrap()), ("KAMOTSU_EVIDENCE_CACHE", "off")];
 
     // Ordinary compilation: the Lean fallback of `check`.
     let app = package(tmp.path(), "app", false);
     let check = approval(&app, &env, &[], "check");
-    let run = run_changing(&app, &["check", "--expect-plan", &check], &env, || fs::write(&added, "added").unwrap());
+    let held = receipts();
+    let run = run_changing(&app, &["check", "--expect-plan", &check], &env, add);
     refused_after_the_proof_run(&run);
     assert!(run.record("check").is_none(), "{}", run.summary());
     assert!(run.messages.iter().any(|m| m["message"].as_str().is_some_and(|s| s.contains("using the Lean profile"))), "{}", run.summary());
-    // The base the changed installation compiled is on disk and no receipt admits it.
-    assert_eq!(base_receipts(&app), [false], "{}", run.summary());
+    // An approved command keeps no copy of the base it elaborated, and the refusal
+    // withdrew the receipt of that base: a later run finds nothing of it to trust.
+    assert_eq!(bases(&app), Vec::<PathBuf>::new(), "{}", run.summary());
+    no_receipt_was_left(&held, &run);
     fs::remove_file(&added).unwrap();
 
     // A first release: refused before the lock is written and before anything is
@@ -220,12 +289,15 @@ fn a_kernel_changed_during_an_approved_proof_run_is_refused() {
     let release = approval(&library, &env, &["--release"], "build --release");
     let args = ["build", "--release", "--expect-plan", &release];
     let before = package_state(&library);
-    let run = run_changing(&library, &args, &env, || fs::write(&added, "added").unwrap());
+    let held = receipts();
+    let run = run_changing(&library, &args, &env, add);
     refused_after_the_proof_run(&run);
     assert!(run.record("release").is_none(), "{}", run.summary());
     assert_eq!(package_state(&library), before, "{}", run.summary());
     assert!(!library.join("Kamotsu.lock").exists() && !library.join("target/release").exists() && !library.join("target/releases").exists());
-    assert_eq!(base_receipts(&library), [false; 0], "a release keeps no replay base");
+    // A release keeps no replay base, and the receipt of the one it built is withdrawn.
+    assert_eq!(bases(&library), Vec::<PathBuf>::new(), "{}", run.summary());
+    no_receipt_was_left(&held, &run);
     fs::remove_file(&added).unwrap();
 
     // The unchanged installation is measured again and the same release is published.
@@ -238,21 +310,35 @@ fn a_kernel_changed_during_an_approved_proof_run_is_refused() {
 
     // A later release of changed sources: refused with the lock not rewritten, the
     // `target/release` link not moved and the published generation untouched.
-    fs::write(library.join("src/word.mkt"), COUNT.replace("else { 0 }", "else { 0 + 0 }")).unwrap();
+    fs::write(library.join("src/word.mkt"), count().replace("else { 0 }", "else { 0 + 0 }")).unwrap();
     let next = approval(&library, &env, &["--release"], "build --release");
     assert_ne!(next, release);
     let before = package_state(&library);
     assert!(before.contains_key(Path::new("Kamotsu.lock")) && before[Path::new("target/release")].starts_with("link to "), "{before:?}");
-    let run = run_changing(&library, &["build", "--release", "--expect-plan", &next], &env, || fs::write(&added, "added").unwrap());
+    let held = receipts();
+    let run = run_changing(&library, &["build", "--release", "--expect-plan", &next], &env, add);
     refused_after_the_proof_run(&run);
     assert!(run.record("release").is_none(), "{}", run.summary());
     assert_eq!(package_state(&library), before, "{}", run.summary());
+    assert_eq!(bases(&library), Vec::<PathBuf>::new(), "{}", run.summary());
+    no_receipt_was_left(&held, &run);
     fs::remove_file(&added).unwrap();
 
     // A command without --expect-plan has no approved kernel to compare with.
     let run = kamotsu_env(&app, &["check"], &env);
     assert_eq!(run.code, 0, "{}", run.summary());
     assert!(run.record("kernel-recheck").is_none(), "{}", run.summary());
-    // The base was elaborated again by the unchanged installation and has its receipt.
-    assert!(base_receipts(&app).contains(&true), "{:?}", base_receipts(&app));
+    // It keeps a copy of the base it elaborated, with its receipt, for later runs.
+    assert_eq!(base_receipts(&app), [true]);
+
+    // An approved command does not use that copy. It elaborates the same base afresh,
+    // which issues the receipt anew as another file, and it keeps no copy of its own.
+    let cached = bases(&app);
+    let issued = receipt_of(&cached[0]).unwrap();
+    let earlier = fs::metadata(&issued).unwrap().ino();
+    let run = run_changing(&app, &["check", "--expect-plan", &check], &env, || {});
+    assert_eq!(run.code, 0, "{}", run.summary());
+    assert_eq!(run.record("kernel-recheck").unwrap()["matched"], true, "{}", run.summary());
+    assert_ne!(fs::metadata(&issued).unwrap().ino(), earlier, "the approved command reused the cached base: {}", run.summary());
+    assert_eq!((bases(&app), base_receipts(&app)), (cached, vec![true]), "{}", run.summary());
 }

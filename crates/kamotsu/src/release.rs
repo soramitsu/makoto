@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// What a successful release produced.
@@ -343,8 +343,18 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     history.enter(Step::Publish);
     let name = pkg.name().to_string();
     let out = staging.join("out");
-    let staged = std::fs::create_dir_all(&out)
-        .and_then(|_| std::fs::write(out.join(&name), &artifact_bytes))
+    // This command creates the stage root itself, exclusively and private to its owner,
+    // and keeps a descriptor of it. No other principal can reach an entry below it
+    // until publication has fixed the modes, and that work starts at this descriptor,
+    // whatever a path leads to by then.
+    let root = match std::fs::DirBuilder::new().mode(0o700).create(&out).and_then(|()| open_stage(&out)) {
+        Ok(root) => root,
+        Err(e) => {
+            refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, format!("release not published: staging failed: {e}")));
+            return Err(FAILURE);
+        }
+    };
+    let staged = std::fs::write(out.join(&name), &artifact_bytes)
         .and_then(|_| if native.is_some() { crate::commands::build::set_executable(&out.join(&name)) } else { Ok(()) })
         .and_then(|_| std::fs::write(out.join(format!("{name}.ofuda")), &bytes))
         .map_err(|e| e.to_string())
@@ -364,7 +374,7 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
         SourceMode::Pinned(digest) => Some((name.as_str(), digest)),
         SourceMode::Editable | SourceMode::EditableRegistry(_) => None,
     };
-    let dir = match publish_release(&ctx.target(), &out, &ofuda_digest, pinned) {
+    let dir = match publish_release(&ctx.target(), &out, &ofuda_digest, pinned, Some(&root)) {
         Ok(dir) => dir,
         Err(error) => {
             if let PublishError::Divergent { generation, path, difference } = &error {
@@ -464,7 +474,7 @@ fn build_native(ctx: &Ctx, verified: &VerifiedPackage<'_>, staging: &Path, histo
 
 /// Install or reuse the checked generation and switch the public release link.
 pub fn publish(target: &Path, staged: &Path, ofuda: &Digest) -> Result<PathBuf, String> {
-    publish_release(target, staged, ofuda, None).map_err(|e| e.to_string())
+    publish_release(target, staged, ofuda, None, None).map_err(|e| e.to_string())
 }
 
 /// A damaged directory can contain Unix filenames that JSON strings cannot represent.
@@ -496,17 +506,31 @@ fn generation_entries(root: &Path) -> Result<BTreeMap<PathBuf, fs::Metadata>, (P
     Ok(entries)
 }
 
+/// Whether two files hold the same bytes. A file that cannot be opened or read has
+/// unknown bytes: that is an error naming the file, never a difference. Only an existing
+/// file that is gone or shorter differs.
 fn same_bytes(staged: &Path, existing: &Path) -> io::Result<bool> {
-    let mut staged = fs::File::open(staged)?;
-    let Ok(mut existing) = fs::File::open(existing) else { return Ok(false) };
+    let at = |path: &Path, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let mut staged_file = fs::File::open(staged).map_err(|e| at(staged, e))?;
+    let mut existing_file = match fs::File::open(existing) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(at(existing, e)),
+    };
     let (mut a, mut b) = ([0; 8192], [0; 8192]);
     loop {
-        let n = staged.read(&mut a)?;
+        let n = staged_file.read(&mut a).map_err(|e| at(staged, e))?;
         if n == 0 {
-            return Ok(matches!(existing.read(&mut b[..1]), Ok(0)));
+            return match existing_file.read(&mut b[..1]) {
+                Ok(extra) => Ok(extra == 0),
+                Err(e) => Err(at(existing, e)),
+            };
         }
-        if existing.read_exact(&mut b[..n]).is_err() || a[..n] != b[..n] {
-            return Ok(false);
+        match existing_file.read_exact(&mut b[..n]) {
+            Ok(()) if a[..n] == b[..n] => {}
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(at(existing, e)),
         }
     }
 }
@@ -521,9 +545,13 @@ enum Difference {
 }
 
 fn first_difference(staged: &Path, existing: &Path, expected: &BTreeMap<PathBuf, fs::Metadata>) -> io::Result<Option<(PathBuf, Difference)>> {
+    // An existing entry that cannot be inspected (another owner's 0700 directory, an
+    // I/O error) is reported as that error. Its bytes are unknown, so it is not called a
+    // generation that holds other bytes. Only an entry that is gone differs.
     let actual = match generation_entries(existing) {
         Ok(actual) => actual,
-        Err((path, _)) => return Ok(Some((path, Difference::Content))),
+        Err((path, e)) if e.kind() == io::ErrorKind::NotFound => return Ok(Some((path, Difference::Content))),
+        Err((path, e)) => return Err(io::Error::new(e.kind(), format!("{}: {e}", existing.join(path).display()))),
     };
     for path in expected.keys().chain(actual.keys()).collect::<BTreeSet<_>>() {
         let difference = match (expected.get(path), actual.get(path)) {
@@ -556,16 +584,97 @@ fn published_mode(meta: &fs::Metadata) -> u32 {
     }
 }
 
-/// Give every entry of a staged generation its published mode. The caller has already
-/// refused links and special files, so no permission change follows a link.
-fn set_published_modes(staged: &Path, entries: &BTreeMap<PathBuf, fs::Metadata>) -> io::Result<()> {
-    for (path, meta) in entries {
-        let mode = published_mode(meta);
+/// Why a staged entry cannot be published, if it cannot. A generation holds directories
+/// and files with one name each. A file with a second name shares its inode with a file
+/// outside the stage, so fixing its mode would also change that file.
+fn unpublishable(meta: &fs::Metadata) -> Option<&'static str> {
+    if meta.is_dir() || (meta.is_file() && meta.nlink() == 1) {
+        None
+    } else if meta.is_file() {
+        Some("has another hard link")
+    } else {
+        Some("is neither a file nor a directory")
+    }
+}
+
+/// Open a stage root for the work publication does through descriptors.
+fn open_stage(staged: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{open, Mode, OFlags};
+    let flags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+    Ok(fs::File::from(open(staged, flags, Mode::empty())?))
+}
+
+/// Give every entry of a staged generation its published mode, starting at `root`, a
+/// descriptor of the stage root. `staged` only names entries in errors.
+///
+/// Each entry is opened below the descriptor of its parent directory without following
+/// a link, and its type, link count and mode are read and changed through the
+/// descriptor that open returned. The inspection and the change therefore concern one
+/// file, and no path is resolved again: a change by path would follow a link that took
+/// an entry's place after it was inspected and would reach a file outside the stage.
+///
+/// A directory gets its mode after its entries. A stage root that was created private
+/// (as `release` creates it) therefore stays unreachable for other principals until
+/// every entry below it has its published mode, which no other principal can change.
+/// One descriptor is open per level of the tree, however many entries a directory holds.
+fn set_published_modes(staged: &Path, root: &fs::File) -> io::Result<()> {
+    use rustix::fs::{openat, Dir, Mode, OFlags};
+    // NONBLOCK: opening a FIFO in an entry's place must not wait for a writer.
+    const ENTRY: OFlags = OFlags::RDONLY.union(OFlags::NOFOLLOW).union(OFlags::NONBLOCK).union(OFlags::CLOEXEC);
+    fn fix(staged: &Path, relative: &Path, entry: &fs::File) -> io::Result<()> {
+        let at = |path: &Path, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", staged.join(path).display()));
+        let meta = entry.metadata().map_err(|e| at(relative, e))?;
+        if let Some(problem) = unpublishable(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("staged entry {} {problem}", staged.join(relative).display()),
+            ));
+        }
+        if meta.is_dir() {
+            let mut names = Vec::new();
+            for child in Dir::read_from(entry).map_err(|e| at(relative, e.into()))? {
+                let child = child.map_err(|e| at(relative, e.into()))?;
+                if !matches!(child.file_name().to_bytes(), b"." | b"..") {
+                    names.push(child.file_name().to_owned());
+                }
+            }
+            for name in names {
+                let path = relative.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+                // NOFOLLOW refuses a link here, whatever an earlier inspection saw.
+                let opened = openat(entry, name.as_c_str(), ENTRY, Mode::empty()).map_err(|e| at(&path, e.into()))?;
+                fix(staged, &path, &fs::File::from(opened))?;
+            }
+        }
+        let mode = published_mode(&meta);
         if meta.permissions().mode() & 0o7777 != mode {
-            fs::set_permissions(staged.join(path), fs::Permissions::from_mode(mode))?;
+            entry.set_permissions(fs::Permissions::from_mode(mode)).map_err(|e| at(relative, e))?;
+        }
+        Ok(())
+    }
+    fix(staged, Path::new(""), root)
+}
+
+/// Refuse a staged inventory that holds anything but directories and singly linked
+/// files. The inventory read after the modes were fixed (`published`) must also show
+/// those modes on every entry: an entry that arrived since would not have one.
+fn check_staged_entries(staged: &Path, entries: &BTreeMap<PathBuf, fs::Metadata>, published: bool) -> Result<(), String> {
+    if let Some((path, _)) = entries.iter().find(|(_, m)| !m.is_dir() && !m.is_file()) {
+        return Err(format!("unexpected file type in staged generation at {}", path.display()));
+    }
+    if let Some((path, _)) = entries.iter().find(|(_, m)| m.is_file() && m.nlink() != 1) {
+        return Err(format!("staged file {} has another hard link", staged.join(path).display()));
+    }
+    if published {
+        if let Some((path, _)) = entries.iter().find(|(_, m)| m.permissions().mode() & 0o7777 != published_mode(m)) {
+            return Err(format!("staged entry {} does not have its published mode; the stage changed while it was published", staged.join(path).display()));
         }
     }
     Ok(())
+}
+
+/// Whether `entries`, an inventory read by path, has the directory `root` at its root.
+fn inventory_of(entries: &BTreeMap<PathBuf, fs::Metadata>, root: &fs::Metadata) -> bool {
+    entries.get(Path::new("")).is_some_and(|m| m.is_dir() && (m.dev(), m.ino()) == (root.dev(), root.ino()))
 }
 
 #[derive(Debug)]
@@ -619,7 +728,9 @@ fn is_generation_name(name: &std::ffi::OsStr) -> bool {
         || bytes.strip_prefix(b"previous-").is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit))
 }
 
-fn publish_release(target: &Path, staged: &Path, ofuda: &Digest, sources: Option<(&str, Digest)>) -> Result<PathBuf, PublishError> {
+/// `anchor` is a descriptor of the stage root that the caller has held since it created
+/// that directory. Without one the root is opened here, at the path as it is now.
+fn publish_release(target: &Path, staged: &Path, ofuda: &Digest, sources: Option<(&str, Digest)>, anchor: Option<&fs::File>) -> Result<PathBuf, PublishError> {
     let releases = target.join("releases");
     fs::create_dir_all(&releases).map_err(|e| format!("cannot create {}: {e}", releases.display()))?;
     let guard = fs::File::open(&releases).map_err(|e| format!("cannot open {}: {e}", releases.display()))?;
@@ -635,19 +746,34 @@ fn publish_release(target: &Path, staged: &Path, ofuda: &Digest, sources: Option
     if stage_path.starts_with(&store_path) || store_path.starts_with(&stage_path) {
         return Err(format!("staging directory {} overlaps release store {}", staged.display(), releases.display()).into());
     }
-    if let Some((path, _)) = expected.iter().find(|(_, m)| !m.is_dir() && !m.is_file()) {
-        return Err(format!("unexpected file type in staged generation at {}", path.display()).into());
-    }
-    // A staged file with a second name shares its inode with a file outside the stage,
-    // so fixing its mode would also change that file. Staging never creates such a file.
-    if let Some((path, _)) = expected.iter().find(|(_, m)| m.is_file() && m.nlink() != 1) {
-        return Err(format!("staged file {} has another hard link", staged.join(path).display()).into());
+    // Staging never creates a link, a special file or a file with a second name.
+    check_staged_entries(staged, &expected, false)?;
+    // The modes are fixed through a descriptor of the stage root. The inventory above
+    // must be an inventory of that directory, so a path that was redirected since the
+    // root was created or inspected stops here.
+    let opened;
+    let root = match anchor {
+        Some(root) => root,
+        None => {
+            opened = open_stage(staged).map_err(|e| format!("cannot open staged {}: {e}", staged.display()))?;
+            &opened
+        }
+    };
+    let identity = root.metadata().map_err(|e| format!("cannot inspect staged {}: {e}", staged.display()))?;
+    let replaced = || format!("staging directory {} was replaced while the release was prepared; nothing was published", staged.display());
+    if !inventory_of(&expected, &identity) {
+        return Err(replaced().into());
     }
     // Staging creates files under the process umask. Fix the modes before the generation
-    // is compared or installed, then read the inventory that will be published.
-    set_published_modes(staged, &expected).map_err(|e| format!("cannot set the modes of staged {}: {e}", staged.display()))?;
+    // is compared or installed, then read the inventory that will be published and
+    // require of it what was required of the first one, and the published modes.
+    set_published_modes(staged, root).map_err(|e| format!("cannot set the modes of staged {}: {e}", staged.display()))?;
     let expected = generation_entries(staged)
         .map_err(|(path, e)| format!("cannot inspect staged {}: {e}", staged.join(path).display()))?;
+    if !inventory_of(&expected, &identity) {
+        return Err(replaced().into());
+    }
+    check_staged_entries(staged, &expected, true)?;
     if let Some((name, digest)) = sources {
         // Authenticate the generation about to be installed. A byte-identical
         // existing generation inherits this check, including its original edges.
@@ -810,7 +936,7 @@ mod tests {
         let refuses = |dest: &Path, staged: PathBuf, id: &Digest, path: &str| {
             let before = snapshot(&releases);
             let pointer = fs::read_link(&link).unwrap();
-            let error = publish_release(&t, &staged, id, None).unwrap_err();
+            let error = publish_release(&t, &staged, id, None, None).unwrap_err();
             let PublishError::Divergent { generation, path: p, difference } = &error else { panic!("{error:?}") };
             assert!(generation == dest && p == Path::new(path), "{error:?}");
             let message = error.to_string();
@@ -883,6 +1009,13 @@ mod tests {
     }
 
     /// The permission bits of every entry below `root`, by relative path.
+    /// Give the test stage the modes that staging under a umask of 077 leaves.
+    fn make_private(staged: &Path) {
+        for (path, mode) in [("p", 0o600), ("p.ofuda", 0o600), ("p.evidence/witness", 0o600), ("p.evidence", 0o700), ("", 0o700)] {
+            fs::set_permissions(staged.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
     fn modes(root: &Path) -> BTreeMap<PathBuf, u32> {
         generation_entries(root).unwrap().into_iter().map(|(path, meta)| (path, meta.permissions().mode() & 0o7777)).collect()
     }
@@ -947,7 +1080,7 @@ mod tests {
         for path in ["p.evidence", ""] {
             fs::set_permissions(dir.join(path), fs::Permissions::from_mode(0o700)).unwrap();
             let legacy = modes(&dir);
-            let error = publish_release(&t, &stage(&t, 1), &id, None).unwrap_err();
+            let error = publish_release(&t, &stage(&t, 1), &id, None, None).unwrap_err();
             let expected = if path.is_empty() { "." } else { path };
             assert!(
                 matches!(&error, PublishError::Divergent { generation, path, difference: Difference::Permissions } if generation == &dir && path == Path::new(expected)),
@@ -978,6 +1111,139 @@ mod tests {
         assert!(error.contains("p.ofuda has another hard link"), "{error}");
         assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o7777, 0o600);
         assert!(!t.join("releases").join(id.to_hex()).exists() && !t.join("release").exists());
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
+    fn a_link_that_takes_a_staged_entrys_place_never_carries_a_mode_change_outside_the_stage() {
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        for (n, entry) in ["p.ofuda", "p.evidence"].into_iter().enumerate() {
+            let t = scratch(&format!("swapped-entry-{n}"));
+            let staged = stage(&t, 1);
+            // A private file and a private directory of the publisher, outside the stage.
+            let outside = t.join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("witness"), [9]).unwrap();
+            fs::set_permissions(outside.join("witness"), fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+            // Publication inspected the stage; then a link takes the place of one entry.
+            let inspected = generation_entries(&staged).unwrap();
+            check_staged_entries(&staged, &inspected, false).unwrap();
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).unwrap();
+            let root = open_stage(&staged).unwrap();
+            let target = if entry == "p.ofuda" { outside.join("witness") } else { outside.clone() };
+            if staged.join(entry).is_dir() {
+                fs::remove_dir_all(staged.join(entry)).unwrap();
+            } else {
+                fs::remove_file(staged.join(entry)).unwrap();
+            }
+            std::os::unix::fs::symlink(&target, staged.join(entry)).unwrap();
+            let error = set_published_modes(&staged, &root).unwrap_err().to_string();
+            assert!(error.contains(entry), "{error}");
+            assert_eq!((mode(&outside), mode(&outside.join("witness"))), (0o700, 0o600));
+            // A directory gets its mode after its entries: the root is still private.
+            assert_eq!(mode(&staged), 0o700);
+            // The publication as a whole refuses the stage and installs nothing.
+            let id = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"swapped");
+            assert!(publish(&t, &staged, &id).is_err());
+            assert_eq!((mode(&outside), mode(&outside.join("witness"))), (0o700, 0o600));
+            assert!(!t.join("releases").join(id.to_hex()).exists() && !t.join("release").exists());
+            fs::remove_dir_all(t).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stage_path_that_leads_elsewhere_stops_before_any_mode_changes() {
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let t = scratch("redirected-stage");
+        let id = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"redirected");
+        // The command created this stage root and has held its descriptor since.
+        let staged = stage(&t, 1);
+        make_private(&staged);
+        let root = open_stage(&staged).unwrap();
+        // The path now leads to another directory of the publisher with a private file.
+        fs::rename(&staged, t.join("moved")).unwrap();
+        let held = modes(&t.join("moved"));
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("private"), [9]).unwrap();
+        fs::set_permissions(staged.join("private"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = publish_release(&t, &staged, &id, None, Some(&root)).unwrap_err().to_string();
+        assert!(error.contains("was replaced while the release was prepared"), "{error}");
+        assert_eq!((mode(&staged), mode(&staged.join("private"))), (0o700, 0o600));
+        // The refusal came before the walk: the directory the descriptor names kept
+        // its modes as well.
+        assert_eq!(modes(&t.join("moved")), held);
+        assert!(!t.join("releases").join(id.to_hex()).exists() && !t.join("release").exists());
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
+    fn the_modes_change_on_the_tree_the_descriptor_names_whatever_the_path_names() {
+        let t = scratch("descriptor-not-path");
+        // The stage as a umask of 077 leaves it, and a second tree with the same names.
+        let (staged, other) = (stage(&t, 1), stage(&t, 2));
+        make_private(&staged);
+        make_private(&other);
+        let before = modes(&other);
+        // The walk gets the descriptor of the stage and the path of the other tree: a
+        // path can come to name another tree after the descriptor was opened, at any
+        // point of the walk. A change made by path would land in that tree.
+        set_published_modes(&other, &open_stage(&staged).unwrap()).unwrap();
+        assert_eq!(modes(&other), before);
+        assert!(modes(&staged).iter().all(|(path, mode)| *mode == if staged.join(path).is_dir() { 0o755 } else { 0o644 }));
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
+    fn an_entry_without_its_published_mode_after_the_modes_were_fixed_is_refused() {
+        let t = scratch("late-entry");
+        let staged = stage(&t, 1);
+        set_published_modes(&staged, &open_stage(&staged).unwrap()).unwrap();
+        check_staged_entries(&staged, &generation_entries(&staged).unwrap(), true).unwrap();
+        // An entry that arrives after the modes were fixed has whatever mode it came with.
+        fs::write(staged.join("late"), [3]).unwrap();
+        fs::set_permissions(staged.join("late"), fs::Permissions::from_mode(0o600)).unwrap();
+        let error = check_staged_entries(&staged, &generation_entries(&staged).unwrap(), true).unwrap_err();
+        assert!(error.contains("late does not have its published mode"), "{error}");
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
+    fn a_directory_with_many_entries_needs_one_descriptor_per_level() {
+        let t = scratch("wide-stage");
+        let id = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"wide");
+        let staged = stage(&t, 1);
+        // More entries in one directory than a process may hold descriptors by default
+        // on macOS (256) and Linux (1024). Where the limit was raised above this count,
+        // the test shows only that such a directory is published.
+        for n in 0..1500 {
+            fs::write(staged.join("p.evidence").join(format!("object-{n}")), [1]).unwrap();
+        }
+        fs::set_permissions(staged.join("p.evidence/object-7"), fs::Permissions::from_mode(0o600)).unwrap();
+        let dir = publish(&t, &staged, &id).unwrap();
+        assert!(modes(&dir).iter().all(|(path, mode)| *mode == if dir.join(path).is_dir() { 0o755 } else { 0o644 }));
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
+    fn a_generation_that_cannot_be_read_is_an_access_error_and_not_other_bytes() {
+        let t = scratch("unreadable-generation");
+        let id = makoto_base::digest(makoto_base::DigestKind::Ofuda, b"unreadable");
+        let dir = publish(&t, &stage(&t, 1), &id).unwrap();
+        // Another owner's private directory looks like this to a second publisher.
+        for (path, mode) in [("p.evidence", 0o000), ("p.ofuda", 0o000)] {
+            let restore = fs::metadata(dir.join(path)).unwrap().permissions();
+            fs::set_permissions(dir.join(path), fs::Permissions::from_mode(mode)).unwrap();
+            // A privileged user reads such an entry, and then this test shows nothing.
+            let denied = if dir.join(path).is_dir() { fs::read_dir(dir.join(path)).is_err() } else { fs::File::open(dir.join(path)).is_err() };
+            let error = publish_release(&t, &stage(&t, 1), &id, None, None);
+            fs::set_permissions(dir.join(path), restore).unwrap();
+            assert!(denied, "this test needs a user who is denied access by mode 000; run it without privileges");
+            let error = error.unwrap_err();
+            assert!(matches!(&error, PublishError::Other(message) if message.contains("cannot compare staged release") && message.contains(path)), "{error:?}");
+            assert!(!error.to_string().contains("does not hold the bytes"), "{error}");
+        }
         fs::remove_dir_all(t).unwrap();
     }
 
@@ -1017,7 +1283,7 @@ mod tests {
         std::os::unix::fs::symlink("p", staged.join("extra")).unwrap();
         assert!(publish(&t, &staged, &id).unwrap_err().contains("extra"));
         fs::remove_file(staged.join("extra")).unwrap();
-        assert!(publish_release(&t, &staged, &id, Some(("p", id))).unwrap_err().to_string().contains("p.sources"));
+        assert!(publish_release(&t, &staged, &id, Some(("p", id)), None).unwrap_err().to_string().contains("p.sources"));
         assert!(!t.join("release").exists());
         let _ = fs::remove_dir_all(t);
     }
