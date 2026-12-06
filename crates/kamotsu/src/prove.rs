@@ -183,9 +183,13 @@ impl std::ops::Deref for BaseDir {
 }
 
 /// Have Saniwa elaborate the generated modules into a replay base (in `workdir`), and check
-/// that the base digest it computed is the one computed from Ukehi's goal list.
+/// that the base digest it computed is the one computed from Ukehi's goal list. The base
+/// is used only through the returned value: Saniwa issues no receipt for it and keeps no
+/// copy, so a run that stops early, or whose check here fails, leaves no receipt of its
+/// own. A receipt that another build issued for the same manifest still opens the
+/// working directory a killed run leaves behind.
 pub fn build_base(workdir: &Path, g: &Generated, kernel: &Digest) -> Result<BaseDir, Diagnostics> {
-    elaborate(workdir, g, kernel, saniwa::Base::build_generated)
+    elaborate(workdir, g, kernel, saniwa::Base::build_generated_live)
 }
 
 /// Reuse authenticated elaboration across proof edits. Every proof still undergoes replay.

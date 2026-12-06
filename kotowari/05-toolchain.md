@@ -386,17 +386,19 @@ a second time, at the canonical directory it executed, after its last use of Lea
 the Lean fallback of `check`, `run`, `test` and `build`, and in a release after replay
 and before the lock is written, anything is compiled or the generation is published. It
 refuses with `K0007` unless that inventory and the run's recorded kernel both equal the
-approved kernel. The refusal discards the run's verdicts, withdraws the local receipt of
-the replay base the run built and writes no lock and no generation. Such a command
-elaborates its replay base afresh and keeps no copy of it, as a release does: it does
-not reuse a base that an earlier run cached under one inventory, and it leaves no copy
-for a later run. Saniwa issues the receipt when elaboration ends, whether or not a copy
-is kept, so the receipt exists during the proof run. The run does not need it: its
-proof processes get their imports from the base it holds, and the receipt authorizes
-only opening a base from disk. It is named by the base's manifest, which lists the
-digests of the compiled modules. A withdrawal therefore also covers a copy with the
-same manifest that a command without approval cached, and a later run that elaborates
-the same base issues the receipt again. The JSON record is `kernel-recheck`
+approved kernel. The refusal discards the run's verdicts, withdraws a local receipt held
+for a base with the contents of the one the run built and writes no lock and no
+generation. Such a command elaborates its replay base afresh and keeps no copy of it, as
+a release does: it does not reuse a base that an earlier run cached under one inventory,
+and it leaves no copy for a later run. Saniwa issues no receipt for that base either:
+the run does not need one, because its proof processes get their imports from the base
+it holds and a receipt authorizes only opening a base from disk. A process killed before
+its second inventory, a withdrawal that fails and a preparation that fails after
+elaboration therefore leave no receipt of the run. A receipt is named by the base's
+manifest, which lists the digests of the compiled modules, so a copy with the same
+manifest that a command without approval cached holds one; that is the receipt a
+refusal withdraws, and the refusal says whether one was held. A later command that
+caches the same base issues it again. The JSON record is `kernel-recheck`
 (`approved`, `run`, `measured`, `matched`). The second inventory costs what the first
 does (about 8 s with a debug toolchain build). If the receipt cannot be withdrawn the
 refusal says so. The inventory is taken when a proof run completes: a run whose replay
@@ -404,12 +406,10 @@ base cannot be prepared takes no second inventory and writes no lock and no gene
 Only `build` and `build --release` record build history, and they record a refused run
 too. The evidence cache may keep proof bytes that a refused run produced, and every
 later use replays them against that run's own base. These stay open: a change that is
-undone before the second inventory is not detected; a command without approval, other
-than a release, keeps and reuses its base under one inventory; and a receipt outlives a
-process that is killed before its second inventory, a withdrawal that fails and a
-preparation that fails after elaboration ended. No Kamotsu command opens the working
-directory a killed process leaves. Under such a receipt a command without approval
-reuses a cached copy with the same manifest.
+undone before the second inventory is not detected; and a command without approval,
+other than a release and `verify`, keeps and reuses its base under one inventory, and an
+approved run withdraws the receipt of such a copy only when it refuses and the
+withdrawal succeeds.
 
 ### 2.3 Inputs outside the plan
 

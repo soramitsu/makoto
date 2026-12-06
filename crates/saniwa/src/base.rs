@@ -1,5 +1,6 @@
 //! Only a verifier's closed emitter may supply Lean to this module. A base manifest is
-//! sealed in the local toolchain's receipt directory after compilation and declaration audit.
+//! sealed in the local toolchain's receipt directory after compilation and declaration audit,
+//! except by a live build, which issues no receipt and publishes no copy.
 use crate::driver::worker_result;
 use crate::process::{command, io_error, run, Scratch};
 use crate::{diagnostics, error, Toolchain, Verdict};
@@ -84,19 +85,35 @@ impl Base {
         goals: GeneratedGoals<'_>,
     ) -> Result<Self, Diagnostics> {
         let tc = Toolchain::locate()?;
-        build(tc, workdir, defs_text, goals, false).map_err(diagnostics)
+        build(tc, workdir, defs_text, goals, Keep::Receipt).map_err(diagnostics)
     }
 
     /// Reuse an audited elaboration while editing proof scripts. Regenerate the
     /// ordered goal identity every time and authenticate every imported byte.
-    /// Independent verification uses `build_generated` for fresh elaboration.
+    /// Independent verification elaborates afresh (`build_generated`, or
+    /// `build_generated_live` when it must leave nothing behind).
     pub fn build_generated_cached(
         workdir: &Path,
         defs_text: &str,
         goals: GeneratedGoals<'_>,
     ) -> Result<Self, Diagnostics> {
         let tc = Toolchain::locate()?;
-        build(tc, workdir, defs_text, goals, true).map_err(diagnostics)
+        build(tc, workdir, defs_text, goals, Keep::Cache).map_err(diagnostics)
+    }
+
+    /// Elaborate afresh, as `build_generated` does, and leave nothing a later process
+    /// could trust: no local receipt and no cached copy. Proofs are produced and checked
+    /// from the returned value, which holds the manifest its imports are checked against.
+    /// `Base::open` and `saniwa check` refuse its directory unless another build issued a
+    /// receipt for the same manifest. For a caller that must leave no authority behind
+    /// when it stops before it has finished with the base.
+    pub fn build_generated_live(
+        workdir: &Path,
+        defs_text: &str,
+        goals: GeneratedGoals<'_>,
+    ) -> Result<Self, Diagnostics> {
+        let tc = Toolchain::locate()?;
+        build(tc, workdir, defs_text, goals, Keep::Nothing).map_err(diagnostics)
     }
 
     /// Open a frozen base directory. The caller keeps its input files stable while they
@@ -139,22 +156,26 @@ impl Base {
         .map_err(diagnostics)
     }
 
-    /// Withdraw the local verifier receipt of this base. Without it no later run opens
-    /// the cached copy of its compiled modules; the base is elaborated again. For a
-    /// caller that learns the kernel installation changed while this base was in use.
-    pub fn revoke(&self) -> Result<(), Diagnostics> {
-        (|| {
-            let bytes = canonical(json!(self.record))?;
-            let seal = self
-                .tc
-                .receipt_directory(bytes.len() as u64)
-                .join(digest(DigestKind::Tool, bytes.as_bytes()).to_hex());
-            match fs::remove_file(seal) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error(e)),
-                _ => Ok(()),
-            }
+    /// Withdraw the local verifier receipt named by this base's manifest, whichever build
+    /// issued it, and say whether one was held. Without it no later run opens a copy of
+    /// these compiled modules, the cached one included; the base is elaborated again. For
+    /// a caller that learns the kernel installation changed while this base was in use.
+    pub fn revoke(&self) -> Result<bool, Diagnostics> {
+        (|| match fs::remove_file(self.seal()?) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io_error(e)),
         })()
         .map_err(diagnostics)
+    }
+
+    /// Where the local receipt of this base's manifest is, or would be.
+    fn seal(&self) -> Result<PathBuf, Diagnostic> {
+        let bytes = canonical(json!(self.record))?;
+        Ok(self
+            .tc
+            .receipt_directory(bytes.len() as u64)
+            .join(digest(DigestKind::Tool, bytes.as_bytes()).to_hex()))
     }
 
     pub fn directory(&self) -> &Path {
@@ -295,12 +316,24 @@ fn publish(base: &Base, workdir: &Path, cache: &Path) -> Result<(), Diagnostic> 
     fs::rename(stage.path(), cache).map_err(io_error)
 }
 
+/// What a successful build leaves for later processes besides the returned directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// The local receipt, so that the returned directory can be opened from disk.
+    Receipt,
+    /// The receipt and a cached copy, which a later cached build reuses.
+    Cache,
+    /// Neither. The returned directory opens only under a receipt that another build
+    /// issued for the same manifest.
+    Nothing,
+}
+
 fn build(
     tc: Toolchain,
     workdir: &Path,
     defs: &str,
     goals: GeneratedGoals<'_>,
-    cache_enabled: bool,
+    keep: Keep,
 ) -> Result<Base, Diagnostic> {
     tc.authenticate_support()?;
     let expected_defs = definitions_inventory(defs)?;
@@ -331,7 +364,7 @@ fn build(
         tc.base_builder_digest().to_hex(),
         base.to_hex()
     ));
-    if cache_enabled && cache.is_dir() {
+    if keep == Keep::Cache && cache.is_dir() {
         if let Some(hit) = reuse(&cache, workdir, base, defs, goals.text) {
             return Ok(hit);
         }
@@ -402,21 +435,23 @@ fn build(
     };
     let bytes = canonical(json!(record))?;
     fs::write(dir.join("base.json"), &bytes).map_err(io_error)?;
-    let receipts = tc.receipt_directory(bytes.len() as u64);
-    fs::create_dir_all(&receipts).map_err(io_error)?;
-    let seal = receipts.join(digest(DigestKind::Tool, bytes.as_bytes()).to_hex());
-    // Publish a private verifier copy atomically, even for concurrent identical
-    // compilations. Its inode must not be shared with a caller-writable base.
-    let pending = Scratch::new(&receipts)?;
-    let private = pending.path().join("record");
-    fs::write(&private, bytes).map_err(io_error)?;
-    fs::rename(private, seal).map_err(io_error)?;
+    if keep != Keep::Nothing {
+        let receipts = tc.receipt_directory(bytes.len() as u64);
+        fs::create_dir_all(&receipts).map_err(io_error)?;
+        let seal = receipts.join(digest(DigestKind::Tool, bytes.as_bytes()).to_hex());
+        // Publish a private verifier copy atomically, even for concurrent identical
+        // compilations. Its inode must not be shared with a caller-writable base.
+        let pending = Scratch::new(&receipts)?;
+        let private = pending.path().join("record");
+        fs::write(&private, bytes).map_err(io_error)?;
+        fs::rename(private, seal).map_err(io_error)?;
+    }
     let built = Base {
         tc,
         dir: stage.persist(),
         record,
     };
-    if cache_enabled {
+    if keep == Keep::Cache {
         let _ = publish(&built, workdir, &cache);
     }
     Ok(built)
@@ -522,6 +557,110 @@ fn goal_statements(text: &str) -> Result<Vec<String>, Diagnostic> {
         statements.push(rhs.join("\n"));
     }
     Ok(statements)
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::evidence::Evidence;
+    use std::os::unix::fs::MetadataExt;
+
+    const DEFS: &str = "import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\nend\nend MakotoPkg\n";
+    const GOALS: &str = "import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n\ndef G1 : Prop :=\n  True\n\nend MakotoPkg.Goals\n";
+
+    const LIVE: &str = "base::live_tests::a_live_base_leaves_no_receipt_and_takes_no_cached_copy";
+
+    /// The qualification below is ignored by default and fails when it is asked to run
+    /// without the pinned Lean (D-83). Lean is hidden by an empty `ELAN_HOME`.
+    #[test]
+    fn the_live_base_qualification_never_passes_without_lean() {
+        let empty = Scratch::new(&std::env::temp_dir()).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(args)
+                .env("ELAN_HOME", empty.path())
+                .env_remove("RUST_TEST_NOCAPTURE")
+                .output()
+                .unwrap();
+            let text = [out.stdout, out.stderr].concat();
+            (out.status.success(), String::from_utf8_lossy(&text).into_owned())
+        };
+        let (listed, tests) = run(&["--list", "--ignored"]);
+        assert!(listed && tests.lines().any(|line| line == format!("{LIVE}: test")), "{tests}");
+        let (passed, output) = run(&["--exact", LIVE]);
+        assert!(passed && output.contains("0 passed; 0 failed; 1 ignored"), "{output}");
+        let (passed, output) = run(&["--ignored", "--exact", LIVE]);
+        assert!(!passed, "the qualification passed without Lean:\n{output}");
+        assert!(
+            output.contains("this Lean qualification was asked to run, but")
+                && output.contains("0 passed; 1 failed"),
+            "{output}"
+        );
+    }
+
+    /// A live base checks proofs from the value it returns and leaves no receipt and no
+    /// cached copy, so its directory cannot be opened. It elaborates afresh beside a warm
+    /// cache and leaves the cached copy's receipt as it was. The goal ID is unique to this
+    /// run of the test, so no earlier build issued a receipt for this manifest.
+    #[test]
+    #[ignore = "requires the pinned Lean 4.30.0 installation; run with `-- --ignored`"]
+    fn a_live_base_leaves_no_receipt_and_takes_no_cached_copy() {
+        if let Err(ds) = Toolchain::locate() {
+            panic!("this Lean qualification was asked to run, but the pinned Lean 4.30.0 is not usable: {ds:?}");
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ids = [format!(
+            "main::live_{}_{now}#s0.assert.1",
+            std::process::id()
+        )];
+        let goals = || GeneratedGoals {
+            text: GOALS,
+            ids: &ids,
+        };
+        let work = Scratch::new(&std::env::temp_dir()).unwrap();
+        let copies = || {
+            fs::read_dir(work.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("audited-"))
+                .collect::<Vec<_>>()
+        };
+
+        let live = Base::build_generated_live(work.path(), DEFS, goals()).unwrap();
+        let seal = live.seal().unwrap();
+        assert!(!seal.exists(), "a live build issued {seal:?}");
+        assert_eq!(copies(), Vec::<PathBuf>::new(), "a live build published a copy");
+        let refused = Base::open(live.directory()).unwrap_err().into_vec();
+        assert_eq!(
+            (refused[0].code.as_str(), refused[0].message.as_str()),
+            ("W0003", "base has no local verifier receipt")
+        );
+        let mut ev = Evidence::decode(include_bytes!("../tests/wire/true-intro.json")).unwrap();
+        ev.base = live.digest();
+        ev.goal.id = ids[0].as_str().into();
+        ev.goal.digest = live.goals()[0].1;
+        let verdict = crate::check(&live, &ids[0], &ev);
+        assert!(matches!(verdict, crate::Verdict::Accepted { .. }), "{verdict:?}");
+        assert!(!seal.exists());
+        assert!(!live.revoke().unwrap(), "no receipt was held");
+
+        // A warm cache: the copy is published and opens under its receipt.
+        let cached = Base::build_generated_cached(work.path(), DEFS, goals()).unwrap();
+        assert_eq!(cached.digest(), live.digest());
+        let [copy] = copies().try_into().expect("one published copy");
+        assert_eq!(Base::open(&copy).unwrap().digest(), live.digest());
+        let issued = fs::metadata(&seal).unwrap().ino();
+        let again = Base::build_generated_live(work.path(), DEFS, goals()).unwrap();
+        // A reused copy has no `expected.json`; a fresh elaboration writes one.
+        assert!(again.directory().join("expected.json").is_file());
+        assert_eq!(fs::metadata(&seal).unwrap().ino(), issued);
+        assert!(again.revoke().unwrap(), "the cached copy's receipt was held");
+        assert!(!seal.exists());
+        assert!(Base::open(&copy).is_err());
+    }
 }
 
 #[cfg(test)]

@@ -524,11 +524,10 @@ fn kernel_drift(approved: &KernelIdentity, run: &KernelIdentity, now: &Result<Di
 /// inventory and the run's record both equal the approved kernel. A change that is
 /// undone before this inventory is not detected.
 ///
-/// A refusal withdraws the receipt of `base`, the replay base the run built. The run
-/// kept no copy of that base ([`approves_lean_kernel`]). A receipt is named by the
-/// contents of a base, so the withdrawal also covers a copy with the same contents that
-/// a run without approval cached. Saniwa issues the receipt when elaboration ends, so
-/// it exists during the proof run; a process killed in that time leaves it.
+/// The run issued no receipt for `base`, the replay base it built, and kept no copy of
+/// it ([`approves_lean_kernel`], [`crate::prove::build_base`]). A receipt is named by the
+/// contents of a base, so another base with the same contents, such as a copy that a run
+/// without approval cached, can hold one; a refusal withdraws it.
 pub(crate) fn kernel_after_proofs(ctx: &Ctx, run: &ofuda::ofuda::Toolchain, base: &crate::proof_profile::ReplayBase) -> Result<(), Diagnostics> {
     let Some(approved) = approved_kernel().clone() else { return Ok(()) };
     let now = crate::identity::locate()
@@ -556,10 +555,13 @@ pub(crate) fn kernel_after_proofs(ctx: &Ctx, run: &ofuda::ofuda::Toolchain, base
     .with_note("the evidence cache may keep proof bytes this run produced; every later use replays them against that run's own base");
     let mut out = Diagnostics::new();
     match base.revoke() {
-        Ok(()) => out.push(refusal.with_note("the receipt of the replay base this run built is withdrawn, so its compiled modules are not reused")),
+        Ok(false) => out.push(refusal.with_note("this run issued no receipt for its replay base and kept no copy of it, and no receipt was held for a base with the same contents")),
+        Ok(true) => out.push(refusal.with_note(
+            "this run issued no receipt for its replay base and kept no copy of it; a receipt held for a base with the same contents, such as a copy cached by a run without approval, is withdrawn (a later run that caches the same base issues it again)",
+        )),
         Err(failure) => {
             out.push(refusal.with_note(
-                "the receipt of the replay base this run built could not be withdrawn; the run kept no copy of that base, but a copy with the same contents that a run without approval cached stays usable",
+                "this run issued no receipt for its replay base and kept no copy of it; the receipt for a base with the same contents, if one is held, could not be withdrawn, so a copy with those contents may stay usable",
             ));
             out.extend(failure);
         }
