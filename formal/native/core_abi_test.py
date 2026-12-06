@@ -11,7 +11,7 @@ from core_closed import ClosedCalls
 from core_expr import Terms, num
 from core_verify import FORMAL, KERNEL, ROOT, check_one
 from macho import Image
-from norito import NATIVE_FLAGS
+from norito import link_library
 
 MANIFEST = """[package]
 name = "small-signed-abi"
@@ -21,6 +21,16 @@ edition = "2027"
 makoto = "0.1.0"
 [library]
 modules = ["probe"]
+"""
+SPEC = """pub fn raw8(value: i8) -> u32
+    ensures result == ((value as% u8) as u32);
+pub fn raw16(value: i16) -> u32
+    ensures result == ((value as% u16) as u32);
+
+example raw8(-1) == 255;
+example raw8(-1) != 0;
+example raw16(-1) == 65535;
+example raw16(-1) != 255;
 """
 SOURCE = """pub fn raw8(value: i8) -> u32 { (value as% u8) as u32 }
 pub fn raw16(value: i16) -> u32 { (value as% u16) as u32 }
@@ -38,6 +48,7 @@ def main():
         d = Path(tmp)
         (d / "Kamotsu.toml").write_text(MANIFEST)
         (d / "src").mkdir()
+        (d / "src/probe.spec.mkt").write_text(SPEC)
         (d / "src/probe.mkt").write_text(SOURCE)
         core = json.loads(subprocess.check_output([compiler, "emit-core", d]))
         c = subprocess.check_output([compiler, "emit-c", d]).decode()
@@ -52,7 +63,7 @@ def main():
             + ", ".join(rows)
             + "};\n"
         )
-        subprocess.run(["cc", *NATIVE_FLAGS, "probe.c", "-o", "probe.dylib"], cwd=d, check=True)
+        link_library(d, "probe.c", "probe.dylib")
         image = Image(d / "probe.dylib")
         records = image.core_entries(core)
         names = {"probe::raw8", "probe::raw16"}

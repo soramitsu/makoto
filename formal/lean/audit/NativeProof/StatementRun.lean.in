@@ -1,0 +1,21 @@
+import Lean.Data.Json.Parser
+import Lean.Data.Json.Printer
+import audit.NativeProof.StatementPrinter
+open Lean NativeProof.StatementPrinter
+
+-- Each line carries only the original ordered declarations, hypotheses and
+-- claim. The release statement is compared after printing by the caller.
+def main (args : List String) : IO Unit := do
+  let [path] := args | throw (IO.userError "expected a JSONL input")
+  let file ← IO.FS.Handle.mk path .read
+  repeat
+    let line ← file.getLine
+    if line.isEmpty then break
+    let js ← IO.ofExcept (Json.parse line)
+    let #[bs,hs,claim] ← IO.ofExcept js.getArr? | throw (IO.userError "expected three raw inputs")
+    let binders ← IO.ofExcept bs.getArr?
+    let premises ← IO.ofExcept hs.getArr?
+    -- Every AST constructor consumes at least one byte in this representation.
+    match printGoal line.utf8ByteSize binders.toList premises.toList claim with
+    | .ok (statement,names) => IO.println (Json.arr #[.str statement,Json.arr (names.map Json.str).toArray]).compress
+    | .error e => IO.println (Json.mkObj [("error",.str e)]).compress

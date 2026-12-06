@@ -20,6 +20,8 @@ def test(artifact, core_file, *, release=False):
     wrapper = entries[ids["payload","valid_utf8"]][0]
     cases = [
         ("span validation", start+0x24, 1),
+        ("empty span return register", start+0x30, 1 << 5),
+        ("invalid span return register", start+0x38, 1 << 5),
         ("ASCII load offset", start+0x84, 1<<15),
         ("ASCII maximum lane", start+0x90, 1<<5),
         ("table address", start+0xdc, 1<<10),
@@ -32,6 +34,8 @@ def test(artifact, core_file, *, release=False):
         ("tail importer",start+0x178,1),
         ("partial-vector spill offset",start+0x170,1<<15),
         ("end sentinel mask",start+0x1e8,1<<10),
+        ("final vector zero comparison",start+0x1ec,1<<12),
+        ("scalar rejection return register",start+0x418,1<<5),
         ("scalar minimum leading byte",start+0x37c,1<<10),
         ("truncated scalar",start+0x398,1),
         ("surrogate boundary",start+0x3b8,1<<10),

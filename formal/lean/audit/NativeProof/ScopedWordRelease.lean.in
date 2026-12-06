@@ -1,0 +1,76 @@
+import SignedDefs
+import audit.NativeProof.ScopedWordCore
+import Lean
+open NativeProof.ScopedWordCore
+
+namespace SignedWord
+
+def pre : Expr .truth := @PRE@
+def measure : Expr .num := @MEASURE@
+def body : Expr .num := @BODY@
+def operand : Expr .num := @OPERAND@
+def self := @INDEX@
+noncomputable def emitted (a : Args) := MakotoPkg.m_frame.sf_word a.data a.offset a.count
+noncomputable def calls : Calls := fun i a => if i = self then emitted a else 0
+
+theorem raw_domain (a : Args) (go : Calls) (env : Locals) :
+    (bytesOK a.data ∧ eval go a env pre) ↔ domain 8 a := by rfl
+
+theorem raw_rank (a : Args) (go : Calls) (env : Locals) :
+    (eval go a env measure + 1).toNat = rank a := by rfl
+
+theorem emitted_guard @BINDERS@ (go : Calls) (env : Locals) :
+    (@DOMAIN@) ↔ bytesOK @XS@ ∧ eval go ⟨@XS@,@OFFSET@,@COUNT@⟩ env pre := by rfl
+
+theorem emitted_rank @BINDERS@ (go : Calls) (env : Locals) :
+    (@RANK@) = (eval go ⟨@XS@,@OFFSET@,@COUNT@⟩ env measure + 1).toNat := by rfl
+
+theorem raw_operand (a : Args) (go : Calls) (env : Locals) :
+    eval go a env operand = a.count - 1 := scoped_argument go a env _ 1
+
+theorem reached (a : Args) (go : Calls) (env : Locals) (h : domain 8 a) :
+    safe go (fun i b => i = self ∧ domain 8 b ∧ rank b < rank a) a env body := by
+  have bounds := h
+  rcases bounds with ⟨bytes,⟨atLo,countLo,countHi⟩,endHi⟩
+  by_cases z : a.count = 0
+  · simp [body, safe, eval, z]
+  · have ⟨callee,strict,indexLo,indexHi⟩ := alias_step a h (delta := 1) (by decide) (by omega)
+    have byte := bytes _ indexLo indexHi
+    have byteHi : Makoto.Seq.get a.data (a.offset + (a.count - 1)) < 18446744073709551616 := by omega
+    have shiftLo : 0 ≤ (a.count-1) * 8 := by omega
+    have shiftHi : (a.count-1) * 8 < 64 := by omega
+    have castHi : (a.count-1) * 8 < 4294967296 := by omega
+    simp [body, safe, eval, assign, self, z]
+    exact ⟨⟨callee,strict⟩,⟨⟨indexLo,indexHi⟩,byte.1,byteHi⟩,⟨shiftLo,castHi⟩,shiftLo,shiftHi⟩
+
+noncomputable def rawStep (a : Args) (env : Locals) : Int := by
+  classical
+  exact if bytesOK a.data ∧ eval calls a env pre then eval calls a env body else 0
+
+theorem return_equation (a : Args) (env : Locals) : emitted a = rawStep a env := by
+  classical
+  rcases a with ⟨xs,off,n⟩
+  unfold emitted
+  rw [MakotoPkg.m_frame.sf_word.eq_1]
+  simp only [rawStep, pre, body, eval, assign, shift, calls, self, emitted, bytesOK, dite_eq_ite]
+  rfl
+
+theorem termination : @STATEMENT@ := by
+  intro xs off n bytes guard nonzero
+  let a : Args := ⟨xs,off,n⟩
+  have h : domain 8 a := ⟨bytes,guard⟩
+  have checked : 0 ≤ a.count ∧ eval calls a (fun _ => 0) operand < eval calls a (fun _ => 0) measure := by
+    rw [raw_operand]
+    change 0 ≤ a.count ∧ a.count-1 < a.count
+    exact ⟨h.2.1.2.1,by omega⟩
+  simpa only [raw_operand] using checked
+
+
+open Lean in
+run_cmd
+  for name in [`raw_domain, `emitted_guard, `emitted_rank, `raw_rank, `raw_operand, `reached, `return_equation, `termination] do
+    for a in ← collectAxioms name do
+      unless #[`propext, `Classical.choice, `Quot.sound].contains a do
+        throwError "Unexpected assumption {a} in {name}"
+
+end SignedWord

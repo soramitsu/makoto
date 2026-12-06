@@ -18,6 +18,44 @@ from release.prevalidated import ReleaseFrame
 from release.crc64_progress import run as crc_progress
 
 
+def machine_contracts(binary, corefile, stage, replay=None):
+    """Prove the encoder's effects and termination on the bytes of one linked image."""
+    prefix = preflight(binary, corefile, stage / "preflight", release=True)
+    paths = {}
+
+    def finished(name, state):
+        rejected = name in {"bad-alignment", "short-or-oversize"}
+        # Success traces start at function entry. Rejection traces start
+        # after the separately verified, finite preflight decision.
+        extra = prefix["max_steps_to_partition"][name] if rejected else 0
+        require(state.caller_instructions > 0, "empty encoder trace")
+        require(state.crc_calls == (0 if rejected else (2 if state.nonempty else 1)),
+                "unexpected number of checksum calls")
+        require(state.zero_calls == int(not rejected and state.padded), "unexpected padding call count")
+        paths[name] = {"caller_instructions_at_most": state.caller_instructions + extra,
+                       "crc_calls": state.crc_calls, "darwin_bzero_calls": state.zero_calls}
+
+    report = {
+        "core_json_sha256": sha(corefile.read_bytes()),
+        "preflight": prefix,
+        "crc64": crc64(binary, "_mk_crc64_update", True),
+        "crc64_progress": crc_progress(binary, None, stage / "crc-progress"),
+        "complete_frame": frame(binary, stage / "frame", replay, path_type=ReleaseFrame, on_verified=finished),
+    }
+    digest = sha(binary.read_bytes())
+    require(all(report[k]["image_sha256"] == digest for k in
+                ("preflight", "crc64", "crc64_progress", "complete_frame")),
+            "machine proofs refer to different binaries")
+    require(paths.keys() == report["complete_frame"]["partitions"].keys(), "incomplete encoder progress")
+    report["completion"] = {
+        "image_sha256": digest, "partitions": paths,
+        "property": "every admitted execution reaches RET; counts include the caller and exclude callee instructions",
+        "domain": "valid disjoint ABI loans, modeled ARM64 execution and a returning Darwin bzero",
+        "checksum_termination_proof": report["crc64_progress"]["obligation_sha256"],
+    }
+    return report
+
+
 def run(image, core, log, out, replay, sweep="standard", short_log=None, program_core=None, *, record_all=False):
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out, prefix=".checking-") as tmp:
@@ -33,40 +71,10 @@ def run(image, core, log, out, replay, sweep="standard", short_log=None, program
             archived_short = stage / "short.log"
             shutil.copyfile(short_log, archived_short)
             short = timings(binary, archived_short, "short", require_all_faster=not record_all)
-        prefix = preflight(binary, corefile, stage / "preflight", release=True)
-        paths = {}
-
-        def finished(name, state):
-            rejected = name in {"bad-alignment", "short-or-oversize"}
-            # Success traces start at function entry. Rejection traces start
-            # after the separately verified, finite preflight decision.
-            extra = prefix["max_steps_to_partition"][name] if rejected else 0
-            require(state.caller_instructions > 0, "empty encoder trace")
-            require(state.crc_calls == (0 if rejected else (2 if state.nonempty else 1)),
-                    "unexpected number of checksum calls")
-            require(state.zero_calls == int(not rejected and state.padded), "unexpected padding call count")
-            paths[name] = {"caller_instructions_at_most": state.caller_instructions + extra,
-                           "crc_calls": state.crc_calls, "darwin_bzero_calls": state.zero_calls}
-
-        report = {
-            "core_json_sha256": sha(corefile.read_bytes()),
-            "timings": standard,
-            "preflight": prefix,
-            "crc64": crc64(binary, "_mk_crc64_update", True),
-            "crc64_progress": crc_progress(binary, None, stage / "crc-progress"),
-            "complete_frame": frame(binary, stage / "frame", replay, path_type=ReleaseFrame, on_verified=finished),
-        }
-        digest = sha(binary.read_bytes())
-        require(all(report[k]["image_sha256"] == digest for k in
-                    ("timings", "preflight", "crc64", "crc64_progress", "complete_frame")),
-                "mixed release benchmark binaries")
-        require(paths.keys() == report["complete_frame"]["partitions"].keys(), "incomplete encoder progress")
-        report["completion"] = {
-            "image_sha256": digest, "partitions": paths,
-            "property": "every admitted execution reaches RET; counts include the caller and exclude callee instructions",
-            "domain": "valid disjoint ABI loans, modeled ARM64 execution and a returning Darwin bzero",
-            "checksum_termination_proof": report["crc64_progress"]["obligation_sha256"],
-        }
+        report = machine_contracts(binary, corefile, stage, replay)
+        require(report["preflight"]["image_sha256"] == standard["image_sha256"],
+                "timings and proofs refer to different binaries")
+        report["timings"] = standard
         if short is not None:
             report["short_timings"] = short
         if program_core is not None:

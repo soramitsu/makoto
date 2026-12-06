@@ -442,6 +442,19 @@ def module(trace, ids, source_bridge):
     return "\n".join(bits)
 
 
+def cargo_executable(args, target_kind):
+    output = subprocess.check_output(
+        ["cargo", *args, "--message-format=json-render-diagnostics"], cwd=ROOT, text=True,
+    )
+    (binary,) = [x["executable"] for x in map(json.loads, output.splitlines())
+                 if x.get("executable") and x["target"]["kind"] == [target_kind]]
+    return Path(binary)
+
+
+def lib_test_harness():
+    return cargo_executable(["test", "--locked", "--offline", "-p", "kamotsu", "--lib", "--no-run"], "lib")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--package", type=Path, required=True)
@@ -468,29 +481,7 @@ def main():
     p.add_argument("--runner", type=Path, help="prebuilt native_kernel_audit example")
     p.add_argument("--controls", action="store_true")
     args = p.parse_args()
-    if args.harness:
-        harness = args.harness.resolve(strict=True)
-    else:
-        build = subprocess.check_output(
-            [
-                "cargo",
-                "test",
-                "--locked",
-                "--offline",
-                "-p",
-                "kamotsu",
-                "--lib",
-                "--no-run",
-                "--message-format=json-render-diagnostics",
-            ],
-            cwd=ROOT,
-            text=True,
-        )
-        (harness,) = [
-            x["executable"]
-            for x in map(json.loads, build.splitlines())
-            if x.get("executable") and x["target"]["kind"] == ["lib"]
-        ]
+    harness = args.harness.resolve(strict=True) if args.harness else lib_test_harness()
     with tempfile.TemporaryDirectory(prefix="makoto-lowering-replay-") as tmp:
         where = Path(tmp).resolve()
         output = where / "trace.json"

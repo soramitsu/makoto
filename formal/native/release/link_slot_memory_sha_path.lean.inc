@@ -22,11 +22,6 @@ theorem abi {stack state : Int} (input : Nat → W)
     (arg : input 0 = BitVec.ofInt 64 state) (sp : input 31 = BitVec.ofInt 64 stack) :
     representsRegs stack state initial input := by
   let zero : Nat → W := fun _ => 0
-  have any : representsRegs stack state (Array.replicate 32 .unknown) zero := by
-    intro i
-    by_cases h : i < 32
-    · simp [getElem!_pos, h,represents,Array.getElem_replicate]
-    · rw [getElem!_neg (Array.replicate 32 Value.unknown) i (by simpa using h)]; trivial
   let args := fun i => if i = 31 then zero i else input i
   have general : representsRegs stack state (Array.replicate 32 .unknown) args := by
     intro i
@@ -60,5 +55,25 @@ theorem simulation {prog len fuel stack state input ctrl now}
         · simpa [←pc] using target.symm
         · simpa [check,word,safe,ordinary,next,jumped] using pass
         · simpa [←pc] using newControl
+
+/-- For an execution beginning at the public ABI, every decoded store preserves the
+    caller's live return word for every message/state, vector payload, and initial heap. -/
+theorem nativeSaved {prog len fuel input ctrl now o s}
+    (complete : check prog len fuel entry = true) (state stack top : Nat)
+    (base : input 0 = BitVec.ofNat 64 state) (sp : input 31 = BitVec.ofNat 64 stack)
+    (path : PhysicalPath prog input ctrl now) (fetch : prog[now.pc]? = some o)
+    (stored : o.store = some s)
+    (stackBelow : stack ≤ top-8) (stackMapped : stack ≤ 2^64) (stateMapped : state+len ≤ 2^64)
+    (privateMapped : frameBytes len ≤ stack) (separate : state+len ≤ top-8 ∨ top ≤ state)
+    (vec : Nat → BitVec 128) (m : Guards.Memory) (p : W) (lo : top-8 ≤ p.toNat) (hi : p.toNat < top) :
+    execute s now.reg vec (now.reg 31) m p = m p := by
+  obtain ⟨a,k,pc,ok,live,_⟩ := simulation complete (stack := (stack : Int)) (state := (state : Int))
+    (by simpa using base) (by simpa using sp) path
+  have safe := current ok (pc ▸ fetch)
+  rw [stored] at safe
+  refine physicalSaved safe state stack top stackBelow stackMapped stateMapped separate privateMapped
+      now.reg vec (now.reg 31) m ?_ p lo hi
+  intro i
+  by_cases eq : i = 31 <;> simpa [eq] using live i
 
 end Norito.Release.ShaSlot

@@ -30,6 +30,7 @@ pub use recipe::{
 
 use makoto_base::{Diagnostic, Diagnostics, Span};
 use makoto_core::Program;
+use std::collections::BTreeSet;
 
 /// Whether executable fault sites report their obligation at runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +64,25 @@ fn emit_program(program: &Program, mode: Mode, cases: &[makoto_core::FnId]) -> R
     if program.entry.is_none() {
         return Err(diagnostics([unsupported(Span::DUMMY, "library packages")]));
     }
-    makoto_validate::validate(program).map_err(|errors| {
+    validate_native(makoto_validate::validate(program))?;
+    emit::translation_unit(program, mode, cases, None).map_err(|error| diagnostics([error]))
+}
+
+/// Emit a C11 translation unit or header for the public interface of a proved source library.
+pub fn emit_library(program: &Program, mode: Mode, modules: &BTreeSet<String>, header: bool) -> Result<String, Diagnostics> {
+    // The source-library frontend supplies its private synthetic main in the
+    // checked Core. Apply every ordinary validator rule before exposing functions.
+    validate_native(makoto_validate::validate(program))?;
+    let generated = if header {
+        emit::library_header(program, modules)
+    } else {
+        emit::translation_unit(program, mode, &[], Some(modules))
+    };
+    generated.map_err(|error| diagnostics([error]))
+}
+
+fn validate_native(validation: Result<(), Vec<Diagnostic>>) -> Result<(), Diagnostics> {
+    validation.map_err(|errors| {
         use makoto_validate::validate::{E_CALL_GRAPH, E_TYPE_FORMATION};
         diagnostics(errors.into_iter().map(|error| match error.code.as_str() {
             E_TYPE_FORMATION => {
@@ -72,8 +91,7 @@ fn emit_program(program: &Program, mode: Mode, cases: &[makoto_core::FnId]) -> R
             E_CALL_GRAPH => error.with_note("this call structure is not supported in 0.1"),
             _ => error,
         }))
-    })?;
-    emit::translation_unit(program, mode, cases).map_err(|error| diagnostics([error]))
+    })
 }
 
 type GenResult<T> = Result<T, Diagnostic>;

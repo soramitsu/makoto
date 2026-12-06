@@ -55,11 +55,14 @@ Use `Artifact.path` to read the atomically published executable.
   A copy can traverse in either direction.
   A safe overlap uses `memmove` when the source order reads each original
   element before overwriting it. A copy with loop-carried dependencies takes
-  the original loop. Checked builds vectorize total arithmetic. After proof
-  replay, release builds also admit ordinary addition, subtraction, multiplication and
-  checked left shifts. Eligible shifts can use a proved loop-invariant count. The
-  generated kernel masks a captured count to the word width, matching scalar release
-  semantics even off-domain. The macOS backend estimates work from the number of
+  the original loop. Checked builds vectorize total arithmetic. For signed and unsigned right
+  shifts and wrapping left shifts, checked builds can capture a loop-invariant count.
+  The caller tests each distinct count against the element width before dispatch.
+  On a failed guard the original loop reports the first fault in source order.
+  After proof replay, release builds also admit ordinary addition, subtraction,
+  multiplication and checked left shifts. The kernel masks captured shift counts
+  to the word width, matching scalar release semantics even off-domain.
+  The macOS backend estimates work from the number of
   operations per element and the element count. It uses joined workers for
   sufficiently large, compute-heavy maps. Simpler maps, copies and fills run
   on one thread. The interpreter executes source order.

@@ -1,0 +1,39 @@
+import audit.NativeProof.DirectConstructorRefusal
+import Lean.Data.Json.Parser
+open Lean
+
+private def reason : Nat → NativeProof.DirectConstructorRefusal.TermWire → Option String
+  | 0,_ => none
+  | n+1,t =>
+    match NativeProof.DirectConstructorRefusal.step t with
+    | .unknown => none
+    | .first child => reason n child
+    | .unsupported =>
+      match NativeProof.DirectConstructorSequence.entries t with
+      | [.str "App",h,_] =>
+        match NativeProof.DirectConstructorSequence.entries h with
+        | [.str "Const",.str name] => some ("App/" ++ name)
+        | .str tag :: _ => some ("App/" ++ tag)
+        | _ => none
+      | .str tag :: _ => some tag
+      | _ => none
+
+def main (args : List String) : IO Unit := do
+  let [file] := args | throw (IO.userError "expected premise file")
+  let mut counts : Std.TreeMap String (Nat × Nat) := {}
+  let mut stops := 0
+  let mut untouched := 0
+  let mut longer := 0
+  for line in ← IO.FS.lines file do
+    let j ← IO.ofExcept (Json.parse line)
+    let #[.bool included,input] := (← IO.ofExcept j.getArr?) | throw (IO.userError "case shape")
+    let some raw := NativeProof.DirectConstructorSequence.ofJson 512 input | throw (IO.userError "term shape")
+    if let some n := NativeProof.DirectConstructorRefusal.path 129 raw then
+      if included then throw (IO.userError "recognized an unsupported prefix in a retained input")
+      let some tag := reason 129 raw | throw (IO.userError "missing terminal reason")
+      let (a,b) := counts.getD tag (0,0)
+      counts := counts.insert tag (if n = 1 then (a+1,b) else (a,b+1))
+      stops := stops+1
+      if n = 1 then untouched := untouched+1 else longer := longer+1
+  for (tag,a,b) in counts.toList do IO.println s!"{tag}: {a} root, {b} prefix"
+  IO.println s!"{stops} omitted premises matched ({untouched} root refusals, {longer} strict prefixes)"

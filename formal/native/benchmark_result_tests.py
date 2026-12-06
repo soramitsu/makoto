@@ -2,10 +2,16 @@
 
 import hashlib
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from benchmark_result import check, sweep_cases
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples/norito/benchmark"))
+import rust_reference
 
 
 class TimingReport(unittest.TestCase):
@@ -64,6 +70,49 @@ class TimingReport(unittest.TestCase):
         self.lines[index] = self.lines[index].removesuffix("100") + "99"
         with self.assertRaisesRegex(ValueError, "output checksum"):
             self.report()
+
+
+class RustReference(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.source = self.root / "crates/norito/src/lib.rs"
+        self.source.parent.mkdir(parents=True)
+        self.source.write_text("pub const FLAG: u8 = 2;")
+        self.archive = self.root / "libnorito.rlib"
+        self.archive.write_bytes(b"!<arch>\nreference")
+        self.log = self.root / "build.log"
+        revision = "1" * 40
+        identity = patch.object(rust_reference, "checkout_id", return_value=revision)
+        identity.start()
+        self.addCleanup(identity.stop)
+        self.log.write_text(
+            f"Iroha {revision}; crates/norito source SHA-256 {rust_reference.rust_sources(self.root)}\n"
+            f"Rust Norito rlib SHA-256 {hashlib.sha256(self.archive.read_bytes()).hexdigest()}\n"
+            "rustc 1.99.1 (example 2026-12-01)\n"
+        )
+
+    def check(self):
+        return rust_reference.check_reference(self.log, self.root, self.archive)
+
+    def test_same_revision_with_changed_crate_source(self):
+        self.assertEqual(self.check()["iroha_revision"], "1" * 40)
+        self.source.write_text("pub const FLAG: u8 = 1;")
+        with self.assertRaisesRegex(ValueError, "sources differ"):
+            self.check()
+
+    def test_replaced_compiled_library(self):
+        self.archive.write_bytes(b"!<arch>\ndifferent")
+        with self.assertRaisesRegex(ValueError, "rlib differs"):
+            self.check()
+
+    def test_source_changed_during_recorded_build(self):
+        with self.log.open("a") as log:
+            log.write("Rust crate sources changed during the build\n")
+        with self.assertRaisesRegex(ValueError, "changed during"):
+            self.check()
 
 
 if __name__ == "__main__":

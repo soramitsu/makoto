@@ -373,6 +373,19 @@ def payloads(names, tags, profile):
     return cases
 
 
+def rust_dependencies():
+    # Obtain the exact locked cargo units, including serde's proc-macro crate.
+    cmd=["cargo","build","--offline","--locked","-p","makoto-base","--message-format=json"]
+    artifacts=subprocess.run(cmd,cwd=ROOT,check=True,text=True,stdout=subprocess.PIPE).stdout
+    libs={}
+    for line in artifacts.splitlines():
+        message=json.loads(line)
+        if message["reason"]=="compiler-artifact":
+            for path in message["filenames"]:
+                if path.endswith(".rlib"): libs[message["target"]["name"]]=Path(path)
+    return libs
+
+
 def replay_cases(items, names, tags):
     selectors, step, cert, encode, check, replay, limit, profile=items
     cases=payloads(names,tags,profile.split('"')[1])
@@ -404,15 +417,7 @@ def replay_cases(items, names, tags):
     harness=harness.replace("// SCHEMA","\n".join([limit,profile,selectors,cert,encode]))
     harness=harness.replace("// STEPS",step).replace("// CHECKERS","\n".join(functions))
     harness=harness.replace("/* RUNNERS */",",".join(wrappers))
-    # Obtain the exact locked cargo units, including serde's proc-macro crate.
-    cmd=["cargo","build","--offline","--locked","-p","makoto-base","--message-format=json"]
-    artifacts=subprocess.run(cmd,cwd=ROOT,check=True,text=True,stdout=subprocess.PIPE).stdout
-    libs={}
-    for line in artifacts.splitlines():
-        message=json.loads(line)
-        if message["reason"]=="compiler-artifact":
-            for path in message["filenames"]:
-                if path.endswith(".rlib"): libs[message["target"]["name"]]=Path(path)
+    libs = rust_dependencies()
     with tempfile.TemporaryDirectory(prefix="makoto-serialized-evidence-") as temp:
         temp=Path(temp)
         (temp/"main.rs").write_text(harness)

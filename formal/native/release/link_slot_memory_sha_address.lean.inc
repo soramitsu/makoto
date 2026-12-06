@@ -37,7 +37,7 @@ def representsRegs (stack state : Int) (r : Array Value) (actual : Nat → W) :=
 
 theorem locationWord {stack state regs} (s : Store) (gpr : Nat → W) (sp : W)
     (live : representsRegs stack state regs (fun r => if r = 31 then sp else gpr r))
-    (indexReg : ∀ rm ext scale, s.offset = .reg rm ext scale → rm ≠ 31) :
+    :
     represents stack state (location s regs) (address s gpr sp) := by
   have base := live s.base
   cases off : s.offset with
@@ -47,13 +47,14 @@ theorem locationWord {stack state regs} (s : Store) (gpr : Nat → W) (sp : W)
     by_cases x : ext = 3 <;> by_cases unit : scale = 1
     all_goals try (simp [location,off,x,unit,represents]; done)
     subst ext; subst scale
+    by_cases zero : rm = 31
+    · simpa [address,location,baseValue,StoreEffects.gpr,off,zero] using adds base 0
     cases known : regs[rm]! with
     | number n =>
       have exactIndex := live rm
-      have nonzero := indexReg _ _ _ off
-      simp [known,represents,nonzero] at exactIndex
-      simpa [address,location,baseValue,StoreEffects.gpr,off,known,nonzero,exactIndex] using adds base (n : Int)
-    | unknown | stack | state => simp [location,off,known,represents]
+      simp [known,represents,zero] at exactIndex
+      simpa [address,location,baseValue,StoreEffects.gpr,off,known,zero,exactIndex] using adds base (n : Int)
+    | unknown | stack | state => simp [location,off,known,zero,represents]
 
 /-- Resolve the physical byte address from the abstract registers and ABI mappings.
     The private stack must be mapped down to the accessed offset. No hypothesis gives
@@ -61,33 +62,37 @@ theorem locationWord {stack state regs} (s : Store) (gpr : Nat → W) (sp : W)
 theorem physicalSaved {len regs s} (safe : fits len regs s = true)
     (state stack top : Nat) (stackBelow : stack ≤ top-8) (stackMapped : stack ≤ 2^64)
     (stateMapped : state+len ≤ 2^64) (separate : state+len ≤ top-8 ∨ top ≤ state)
-    (stackLow : ∀ off, location s regs = .stack off → 0 ≤ (stack : Int)+off)
+    (privateMapped : frameBytes len ≤ stack)
     (actual : Nat → W) (vec : Nat → BitVec 128) (sp : W) (mem : Guards.Memory)
     (live : representsRegs stack state regs (fun r => if r = 31 then sp else actual r))
-    (indexReg : ∀ rm ext scale, s.offset = .reg rm ext scale → rm ≠ 31)
     (p : W) (lo : top-8 ≤ p.toNat) (hi : p.toNat < top) :
     execute s actual vec sp mem p = mem p := by
   by_cases empty : s.width = 0
   · simp [execute,empty]
-  have word := locationWord s actual sp live indexReg
+  have word := locationWord s actual sp live
   have asInt (u : Int) (low : 0 ≤ u) (high : u < 2^64) :
       ((BitVec.ofInt 64 u).toNat : Int) = u := by
     rw [BitVec.toNat_ofInt]
     change ((u % (2^64 : Int)).toNat : Int) = u
     rw [Int.emod_eq_of_lt low high,Int.toNat_of_nonneg low]
-  apply savedBytes safe state stack top stackBelow stateMapped separate actual vec sp mem _ stackMapped p lo hi
   cases whereAt : location s regs with
   | unknown | number => simp [fits,whereAt] at safe
   | stack k =>
     simp [fits,whereAt] at safe
-    obtain low := stackLow k whereAt
-    simp [whereAt,represents] at word
-    rw [word]
-    apply asInt _ low
-    split at safe <;> simp_all <;> omega
+    have bounds : -(frameBytes len : Int) ≤ k ∧ k+s.width ≤ 0 := by
+      split at safe <;> simp_all
+    have low : 0 ≤ (stack : Int)+k := by omega
+    have high : (stack : Int)+k < 2^64 := by omega
+    have phys := asInt ((stack : Int)+k) low high
+    simp only [whereAt,represents] at word
+    rw [←word] at phys
+    apply outside <;> omega
   | state k =>
     simp [fits,whereAt] at safe
-    simp [whereAt,represents] at word
-    rw [word]
-    apply asInt <;> omega
+    have low : 0 ≤ (state : Int)+k := by omega
+    have high : (state : Int)+k < 2^64 := by omega
+    have phys := asInt ((state : Int)+k) low high
+    simp only [whereAt,represents] at word
+    rw [←word] at phys
+    apply outside <;> omega
 end Norito.Release.ShaSlot

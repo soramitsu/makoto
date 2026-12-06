@@ -92,7 +92,7 @@ def extraction(source, differences, verify=True):
     if not diff.startswith(tokens("pub(super) fn conflicts(&self,rows:&[(usize,bool)],budget:&mut usize)->bool {")):
         raise ValueError("the difference heuristic must have read-only access to the arithmetic prefix")
     if "unsafe" in tokens(differences).split():
-        raise ValueError("unsafe difference oracle")
+        raise ValueError("difference oracle uses unchecked Rust")
     translate = tokens(source[source.index("let mut branches = expand_with_cuts(&ctx.formulas"):source.index("super::audit::dag(")])
     projection=tokens('''if branches.is_empty() { branches.push(vec![ctx.constant(-1)]); }
       let columns: Vec<_> = std::iter::once(0).chain(ctx.columns.values().map(|(c,_)| *c)).collect();

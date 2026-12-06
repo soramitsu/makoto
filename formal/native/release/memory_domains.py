@@ -72,7 +72,7 @@ def clear_tail(r,width,site):
     fixed(r,36,"a8c17bfd 52800000 d65f03c0")
 
 
-def bulk_path(r, text, positive, site):
+def bulk_path(r, text, positive, site, *, predicates=False):
     """Lift the admitted prefix-end block, retaining branch conditions and actual C arguments."""
     pc = 0x150 if text else 0x13c
     x = {1:"src",2:"n",10:"outLen",11:"out"} if not text else {3:"src",8:"outLen",9:"out"}
@@ -124,6 +124,8 @@ def bulk_path(r, text, positive, site):
         pc = advance
     else:
         raise ValueError("cycle in bulk dispatch")
+    if predicates:
+        return decls,goals
     return text_copy.theorem(f"bulk_{int(text)}_{int(positive)}",decls,goals,positive)
 
 

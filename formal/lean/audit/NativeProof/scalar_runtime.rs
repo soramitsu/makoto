@@ -160,5 +160,52 @@ pub(super) fn agrees() -> bool {
             }
         }
     }
-    true
+    partial_sequence_roots()
+}
+
+// A direct premise can allocate a length atom before its unsupported right
+// operand drops the entire premise. Only the true length fact survives.
+fn partial_sequence_roots() -> bool {
+    use ukehi::term::{and, eq, infix, int, seq_get, seq_len, Bv};
+
+    let n = Bv::new("n");
+    let left = Bv::new("left");
+    let right = Bv::new("right");
+    let mut ctx = Lowering {
+        width: 4,
+        bound: BTreeMap::from([
+            (left.id, (0, Sort::List(&Carrier::Bool))),
+            (n.id, (1, Sort::Int)),
+            (right.id, (2, Sort::List(&Carrier::Int))),
+        ]),
+        locals: BTreeMap::new(),
+        columns: BTreeMap::new(),
+        length_facts: vec![],
+        formulas: vec![],
+        interned: HashMap::new(),
+        terms: 0,
+    };
+    let claim = infix(Op::Ge, n.var(), int(2));
+    let original_claim = ctx.term(&claim, 0).unwrap().prop().unwrap();
+    let unsupported_read = eq(seq_get(right.var(), int(0)), int(5));
+    for binder in [&right, &left, &right] {
+        let guard = infix(Op::Le, seq_len(binder.var()), n.var());
+        let hyp = and(guard, unsupported_read.clone());
+        if !matches!(ctx.hypothesis(&hyp), Err(LowerError::Unsupported(_))) {
+            return false;
+        }
+    }
+    if ctx.term(&claim, 0).unwrap().prop().unwrap() != original_claim || ctx.length_facts.len() != 2
+    {
+        return false;
+    }
+    // n, right and left are encountered in that order. Each atom refers to
+    // the first-use column of its actual binder, including on a cache hit.
+    let basis = [[0, 0, 1, 0], [0, 0, 0, 1]];
+    for (&gate, expected) in ctx.length_facts.iter().zip(basis) {
+        if !matches!(ctx.formulas.get(gate), Some(Formula::Nonnegative(row)) if row == &expected) {
+            return false;
+        }
+    }
+    matches!(ctx.formulas.get(original_claim), Some(Formula::Nonnegative(row)) if row == &[-2, 1, 0, 0])
 }

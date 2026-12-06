@@ -12,7 +12,7 @@ def native(image,core,mode):
               Sample(length=125829120,cap=134217728,src=134217728),Sample(schema=9),Sample(src=3),
               Sample(length=80,src=100),Sample(align=3),Sample(align=3,length=100000000)]:
         st=PathProof(image,ids,t,mode,s);cond,holds=st.result(names[mode]); word=t.resize(st.reg[0].term,8)
-        path=(cond,holds,word,boolean(bool(st.events)),st.reg[1].term if st.events else num(0,64))
+        path=(cond,holds,word,boolean(bool(st.events)),st.reg[1].term)
         if path not in selected:selected.append(path)
     coverage=boolean(False); claims=boolean(True); calls=boolean(False);tag=num(0,8);used=num(0,64)
     for guard,holds,value,changes,count in selected:

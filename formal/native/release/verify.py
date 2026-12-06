@@ -25,7 +25,12 @@ from flow import run as check_flow
 from macho import Image, require
 from norito import PACKAGE, ROOT, build, command, sha, snapshot_source, write_json
 from saniwa.verify import native_evidence
+from saniwa.entry_mutations import check as entry_controls
 from saniwa.guard_mutations import check as guard_controls
+from saniwa.width_mutations import check as width_controls
+from saniwa.padding_mutations import check as padding_controls
+from saniwa.span_controls import DOMAIN as SPAN_DOMAIN, check as span_controls
+from saniwa.tail_mutations import check as tail_controls
 
 def build_release(work, compiler, ofuda, artifact, candidate, *, package=PACKAGE):
     # Both modes use the same signed Core and retained Core-to-native entry table.
@@ -44,7 +49,7 @@ def verification_sources():
     # Capture the inputs of this verifier. Standalone verification experiments
     # can run in the same directory without changing these proof obligations.
     stems = {"normal_effects", "guards", "benchmark", "prevalidated", "verify", "crc_span", "CrcSpan", "FieldRelease",
-             "fields", "control_bounds", "ControlBounds", "acyclic_progress", "fixtures", "frames", "literals", "progress", "scalars", "sha"}
+             "fields", "encoder_span_rows", "encoder_text_rows", "control_bounds", "ControlBounds", "acyclic_progress", "fixtures", "frames", "literals", "progress", "scalars", "sha"}
     files = [path for path in (HERE / "release").iterdir()
              if path.suffix in {".py", ".inc", ".lean"} and
              (path.name.split(".")[0] in stems or path.name.startswith(("container", "call_graph", "streaming_")))]
@@ -95,6 +100,11 @@ def qualify(args, stage):
         guards_future = pool.submit(
             native_evidence, imagefile, artifact, certfile, stage / "saniwa-guards", args.replay_guard_a2, guards=True
         )
+        extra_futures = {
+            family: pool.submit(native_evidence, imagefile, artifact, certfile, stage / ("saniwa-" + family),
+                                getattr(args, "replay_" + family + "_a2", None), **{family: True})
+            for family in ("widths", "loops", "padding", "tails", "spans")
+        }
         with (stage / "scalar.log").open("wb") as log:
             scalar = normal_effects.check_scalar(imagefile, corefile, stage/"scalar", scalar_replay, log)
         helper = check_crc64(imagefile, "_mk_crc64_xz_copy", True)
@@ -103,18 +113,29 @@ def qualify(args, stage):
         contract = checksum_contract(args.package, retain_definitions=definitions)
         require(contract["ofuda_definitions"] == certificate["definitions"], "wrong CRC64 Core definitions")
         flow, (_, a2), (_, guards) = flow_future.result(), a2_future.result(), guards_future.result()
+        additional = {family: job.result()[1] for family, job in extra_futures.items()}
+    bundles = [a2, guards, *additional.values()]
     require(
-        all(check["image_sha256"] == meta["image_sha256"] for check in [flow, scalar, helper, a2, guards]),
+        all(check["image_sha256"] == meta["image_sha256"] for check in [flow, scalar, helper, *bundles]),
         "release proofs refer to different images",
     )
     require(
-        a2["source_certificate"] == meta["source_certificate"]
-        and guards["source_certificate"] == a2["source_certificate"]
-        and guards["core_sha256"] == a2["core_sha256"] == sha(artifact.read_bytes())
+        all(bundle["source_certificate"] == meta["source_certificate"]
+            and bundle["core_sha256"] == sha(artifact.read_bytes()) for bundle in bundles)
         and scalar["core_sha256"] == sha(corefile.read_bytes()),
         "release source identities differ",
     )
     guards["rejected_changes"] = guard_controls(imagefile, artifact, stage / "guard-mutations")
+    controls = {
+        "scalar_entries": entry_controls(imagefile, artifact, stage / "entry-mutations"),
+        "widths_and_loops": width_controls(imagefile, artifact, stage / "width-mutations"),
+        "tails": tail_controls(imagefile, artifact, stage / "tail-mutations"),
+        "padding": padding_controls(imagefile, artifact, stage / "padding-mutations"),
+    }
+    span_bundle = additional["spans"]
+    span_bundle["scope"] = SPAN_DOMAIN
+    controls["spans"] = span_controls(imagefile,artifact,certfile,stage/"saniwa-spans/native.a2.json",
+                                     span_bundle,stage/"span-mutations")
     require({row["name"] for row in scalar["entries"]} == SELECTED, "incomplete release scalar checks")
     graph = graph_future.result()
     require(graph["image_sha256"] == meta["image_sha256"] and graph["routines"] == len(flow["routines"])
@@ -133,6 +154,10 @@ def qualify(args, stage):
         "saniwa-a2": [{"name": n} for n in a2["entries"] if n != "_norito_generated_main"],
         "crc64": [wrapper],
     }
+    # These two families prove complete entry effects. The local loop-transition
+    # certificates are recorded separately from whole-entry return evidence.
+    for family in ("widths", "padding"):
+        groups["saniwa-a2"].extend({"name": name, "bundle": family} for name in additional[family]["entries"])
     for name, produce in normal_effects.leaf_producers(image,core,stage,imagefile,corefile,definitions).items():
         groups[name] = produce()
     normal_effects.dependent_groups(image,core,stage,groups,previous/"containers/reader-domains/domains.json" if previous else None)
@@ -161,6 +186,8 @@ def qualify(args, stage):
         "normal_effect_replay_sha256": prior_effects,
         "native_a2": a2,
         "native_guard_a2": guards,
+        **{"native_" + family + "_a2": bundle for family, bundle in additional.items()},
+        "native_a2_mutations": controls,
         "call_graph_a2": graph,
         "compiler_generated_routines": helpers,
         "verification_sources_sha256": sha(json.dumps(rules,sort_keys=True).encode()),
@@ -200,6 +227,8 @@ if __name__ == "__main__":
     parser.add_argument("--replay-effects", type=Path, help="recheck native normal-effect receipts on the reproduced signed image")
     parser.add_argument("--replay-scalar", type=Path, help="previous release-mode scalar proof manifest")
     parser.add_argument("--replay-guard-a2", type=Path, help="Saniwa protected return versus fatal branch evidence")
+    for family in ("widths", "loops", "padding", "tails", "spans"):
+        parser.add_argument(f"--replay-{family}-a2", type=Path, help=f"recheck the portable {family} bundle")
     parser.add_argument("--replay-native-a2", type=Path, help="previous release-mode native A2 bundle")
     args = parser.parse_args()
     args.ofuda = args.ofuda or args.package / "target/release/norito.ofuda"

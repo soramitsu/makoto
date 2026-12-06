@@ -181,6 +181,187 @@ fn native_results_fault_sites_and_partial_writes_match_sequential_execution() {
 }
 
 #[test]
+fn checked_maps_guard_each_invariant_shift_and_preserve_scalar_faults() {
+    let source = MAP
+        .replace("scalar: u16", "first: u32, second: u32")
+        .replace(
+            "input[i] *% scalar",
+            "((input[i] >> first) <<% second) >> first",
+        );
+    let scalar = source.replace("i += 1;", "i += 1; let extra = i / 1;");
+    let host = r#"
+static uint16_t dest[3] = {7,7,7};
+static void dump(void) {
+    for (size_t i = 0; i < 3; ++i) printf("%u ", (unsigned)dest[i]);
+}
+int main(int argc, char **argv) {
+    (void)argc;
+    uint16_t in[] = {48,32,16};
+    mk_slice_uint16_t d = {dest, 3}, s = {in, 3};
+    uint32_t first = 1, second = 1;
+    size_t end = 3;
+    switch (argv[1][0]) {
+    case 'm': first = 0; second = 15; break;
+    case 'a': first = 16; break;
+    case 'b': second = 16; break;
+    case 'h': second = UINT32_MAX; break;
+    case 'o': first = second = 16; break;
+    case 's': s.len = 0; second = 16; break;
+    case 'p': s.len = 1; break;
+    case 'z': end = 0; d.data = s.data = NULL; first = second = 16; break;
+    }
+    if (atexit(dump) != 0) abort();
+    (void)TRANSFORM(&d, &s, 0, 0, end, first, second);
+    return 0;
+}
+"#;
+    let [(fast, id), (slow, scalar_id)] = [&source, &scalar].map(|s| emit(s, Mode::Checked));
+    let call = fast
+        .lines()
+        .find(|line| line.contains("&& mk_bulk_map16_"))
+        .unwrap();
+    assert_eq!(call.matches(" < 16U").count(), 2, "{call}");
+    assert!(!slow.contains("&& mk_bulk_"));
+    let [fast, slow] = [(fast, id), (slow, scalar_id)].map(|(code, id)| {
+        compile(&format!(
+            "#define main package_main\n{code}\n#undef main\n{}",
+            host.replace("TRANSFORM", &format!("mk_fn{id}"))
+        ))
+    });
+    for case in ["v", "m", "a", "b", "h", "o", "s", "p", "z"] {
+        let expected = match case {
+            "a" | "b" | "h" | "o" => 104,
+            "s" | "p" => 101,
+            _ => 0,
+        };
+        let actual = run(&fast, case);
+        let reference = run(&slow, case);
+        assert_eq!(actual.status.code(), Some(expected), "{case}");
+        assert_eq!(actual.status.code(), reference.status.code(), "{case}");
+        assert_eq!(actual.stderr, reference.stderr, "{case}");
+        assert_eq!(actual.stdout, reference.stdout, "{case}");
+        if case == "p" {
+            assert_eq!(actual.stdout, b"24 7 7 ");
+        }
+    }
+}
+
+#[test]
+fn checked_shift_maps_require_total_operations_and_invariant_counts() {
+    for (word, expression, eligible) in [
+        ("u32", "input[i] >> scalar", true),
+        ("u32", "input[i] <<% scalar", true),
+        ("i32", "input[i] <<% scalar", true),
+        ("i32", "input[i] >> scalar", true),
+        ("u32", "input[i] << scalar", false),
+        ("u32", "input[i] >> input[i]", false),
+        ("u32", "input[i] <<% (input[i] & scalar)", false),
+    ] {
+        let source = MAP
+            .replace("input[i] *% scalar", expression)
+            .replace("u16", word)
+            .replace(&format!("scalar: {word}"), "scalar: u32");
+        assert_eq!(
+            emit(&source, Mode::Checked).0.contains("&& mk_bulk_map32_"),
+            eligible,
+            "{word} {expression}"
+        );
+    }
+}
+
+#[test]
+fn signed_shift_maps_match_scalar_results_and_faults() {
+    let host = r#"
+int main(int argc, char **argv) {
+    (void)argc;
+    WORD input[] = {0, 1, (WORD)(MAX / 2), (WORD)(MAX / 2 + 1), (WORD)(MAX - 1), MAX};
+    WORD out[6] = {0};
+    SLICE d = {out, 6}, s = {input, 6};
+    uint32_t k = (uint32_t)strtoul(argv[1], NULL, 10);
+    TRANSFORM(&d, &s, 0, 0, 6, k);
+    for (size_t i = 0; i < 6; ++i) printf("%llu ", (unsigned long long)out[i]);
+    return 0;
+}
+"#;
+    for width in [8, 16, 32, 64] {
+        let source = MAP
+            .replace("u16", &format!("i{width}"))
+            .replace(&format!("scalar: i{width}"), "scalar: u32")
+            .replace("input[i] *% scalar", "input[i] >> scalar");
+        let scalar = source.replace("i += 1;", "i += 1; let extra = i / 1;");
+        for mode in [Mode::Checked, Mode::Release] {
+            let [fast, slow] = [&source, &scalar].map(|src| {
+                let (code, id) = emit(src, mode);
+                assert_eq!(code.contains("&& mk_bulk_map"), src == &source);
+                let driver = host
+                    .replace("SLICE", &format!("mk_slice_uint{width}_t"))
+                    .replace("WORD", &format!("uint{width}_t"))
+                    .replace("MAX", &format!("UINT{width}_MAX"))
+                    .replace("TRANSFORM", &format!("mk_fn{id}"));
+                compile(&format!(
+                    "#define main package_main\n{code}\n#undef main\n{driver}"
+                ))
+            });
+            for k in [0, 1, width - 1, width, width + 1, u32::MAX] {
+                let a = run(&fast, &k.to_string());
+                let b = run(&slow, &k.to_string());
+                let expected = if mode == Mode::Checked && k >= width {
+                    104
+                } else {
+                    0
+                };
+                assert_eq!(a.status.code(), Some(expected), "i{width} >> {k}");
+                assert_eq!(a.status, b.status);
+                assert_eq!(a.stdout, b.stdout);
+                assert_eq!(a.stderr, b.stderr);
+            }
+        }
+    }
+}
+
+#[test]
+fn signed_shift_dispatch_preserves_every_word() {
+    let expression = (0..16).fold("input[i]".to_owned(), |term, _| {
+        format!("({term} >> scalar)")
+    });
+    let source = MAP
+        .replace("u16", "i32")
+        .replace("scalar: i32", "scalar: u32")
+        .replace("input[i] *% scalar", &expression);
+    let (code, id) = emit(&source, Mode::Release);
+    let call = "dispatch_apply_f(chunks,";
+    assert!(code.contains(call));
+    let observed = code.replace(call, "dispatches++; dispatch_apply_f(chunks,");
+    let host = r#"
+static uint32_t words[65535], out[65535];
+int main(void) {
+    for (size_t i = 0; i < 65535; ++i) words[i] = (uint32_t)i * UINT32_C(2654435761);
+    mk_slice_uint32_t d = {out, 65535}, s = {words, 65535};
+    TRANSFORM(&d, &s, 0, 0, 65535, 1);
+    if (dispatches != EXPECT_DISPATCH) return 1;
+    for (size_t i = 0; i < 65535; ++i) {
+        uint32_t fill = (words[i] >> 31) ? UINT32_C(0xffff0000) : 0;
+        if (out[i] != (fill | (words[i] >> 16))) return 2;
+    }
+    return 0;
+}
+"#
+    .replace("TRANSFORM", &format!("mk_fn{id}"))
+    .replace(
+        "EXPECT_DISPATCH",
+        if cfg!(target_vendor = "apple") {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    let program = compile(&format!(
+        "static unsigned dispatches;\n#define main package_main\n{observed}\n#undef main\n{host}"
+    ));
+    assert!(run(&program, "").status.success());
+}
+
+#[test]
 fn len_head_and_in_place_vectorized_map() {
     let source = r#"
 fn transform(out: &mut [u32], start: usize, mask: u32) {

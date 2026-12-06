@@ -11,7 +11,7 @@ struct Scope<'a> {
 }
 
 impl Scope<'_> {
-    // Only the marked predicate's extra domain conjuncts are opaque. The
+    // Only the marked predicate's extra domain conjuncts are uninterpreted. The
     // actual Ukehi printer closes this proposition in the same fresh arguments;
     // Lean checks its resulting semantics against the emitted declaration.
     fn guard(&mut self, t: &Term, count: &Term) -> String {
@@ -31,7 +31,7 @@ impl Scope<'_> {
         }
         printer
             .term(t)
-            .expect("opaque guard with unbound identifier");
+            .expect("abstract guard with unbound identifier");
         let tag = self.guards.len();
         self.guards.push(printer.finish());
         format!("(.other {tag})")

@@ -10,6 +10,8 @@ import sys
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[1] / "examples/norito/benchmark"))
+from rust_reference import check_reference
 from benchmark_result import check as timings
 from macho import Image, require, span, unpack
 from norito import sha, write_json
@@ -107,7 +109,8 @@ def reject_mutations(image):
         raise ValueError("accepted a different padding import")
     return failures
 
-def run(reference_report, reference_digest, binary, core, program, log, short_log, out):
+def run(reference_report, reference_digest, binary, core, program, log, short_log, out,
+        *, build_log=None, require_faster=False, rust_checkout=None, rust_rlib=None):
     data = reference_report.read_bytes()
     require(sha(data) == reference_digest, "reference proof report digest differs")
     prior = json.loads(data)
@@ -126,11 +129,22 @@ def run(reference_report, reference_digest, binary, core, program, log, short_lo
     current_goal = obligation(image, json.loads(core.read_bytes()), release=True)
     require(old_goal == current_goal, "the current Core yields a different preflight obligation")
     build_logs = [p for p in (log, short_log) if "Core sha256:" in p.read_text()]
-    require(build_logs, "neither timing log identifies the original benchmark build")
+    if build_log is not None and build_log not in build_logs:
+        build_logs.append(build_log)
+    require(build_logs, "a build log identifying the benchmark executable and its Core is required")
     programs = [bind_program(binary, core, program, p) for p in build_logs]
     main = programs[0]
-    standard = timings(binary, log, "standard", require_all_faster=False)
-    short = timings(binary, short_log, "short", require_all_faster=False)
+    require((rust_checkout is None) == (rust_rlib is None),
+            "supply both the Iroha checkout and the Rust release rlib for a reference check")
+    rust_reference = None
+    if rust_checkout is not None:
+        for original in build_logs:
+            reference_build = check_reference(original, rust_checkout, rust_rlib)
+            require(rust_reference is None or rust_reference == reference_build,
+                    "the original build logs identify different Rust references")
+            rust_reference = reference_build
+    standard = timings(binary, log, "standard", require_all_faster=require_faster)
+    short = timings(binary, short_log, "short", require_all_faster=require_faster)
     result = {"method":"same modeled Mach-O program and Core preflight as the referenced native proof",
               "image_sha256":sha(image.data), "reference_image_sha256":digest,
               "reference_report_sha256":reference_digest, "reference_report":str(reference_report.resolve()),
@@ -139,6 +153,8 @@ def run(reference_report, reference_digest, binary, core, program, log, short_lo
               "completion_partitions":prior["completion"]["partitions"],
               "crc64_progress_obligation":prior["crc64_progress"]["obligation_sha256"],
               "timings":standard, "short_timings":short}
+    if rust_reference is not None:
+        result["rust_reference"] = rust_reference
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json(out, result)
     return result
@@ -149,6 +165,11 @@ if __name__ == "__main__":
     for key in ("reference-report","image","core","benchmark-core","log","short-log","out"):
         p.add_argument("--"+key, type=Path, required=True)
     p.add_argument("--reference-sha256", required=True, help="digest of an independently replayed benchmark proof report")
+    p.add_argument("--build-log", type=Path, help="original compiler log when retiming an existing executable")
+    p.add_argument("--require-faster", action="store_true", help="require every process/case median to beat Rust on both clocks")
+    p.add_argument("--rust-checkout", type=Path, help="check the original Iroha revision and crates/norito contents")
+    p.add_argument("--rust-rlib", type=Path, help="the release Norito rlib used to link the Rust reference")
     a = p.parse_args()
-    r = run(a.reference_report, a.reference_sha256, a.image, a.core, a.benchmark_core, a.log, a.short_log, a.out)
+    r = run(a.reference_report, a.reference_sha256, a.image, a.core, a.benchmark_core, a.log, a.short_log, a.out,
+            build_log=a.build_log, require_faster=a.require_faster, rust_checkout=a.rust_checkout, rust_rlib=a.rust_rlib)
     print(f"Transferred {len(r['completion_partitions'])} return proofs across {r['identical_executable_instruction_bytes']} identical instruction bytes")

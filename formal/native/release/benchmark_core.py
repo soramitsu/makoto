@@ -13,18 +13,11 @@ from norito import digest, sha, write_json
 from prepared import obligation
 
 
-def check(binary, library_core, benchmark_core, build_log):
+def bind_encoder(binary, library_core, benchmark_core):
+    """Resolve the verified preflight against the public encoder in the emitted program."""
     encoded = benchmark_core.read_bytes().removesuffix(b"\n")
     program_id = digest("core", encoded)
-    log = build_log.read_text()
-    # A retiming log can name the same binary. The original build log must
-    # also identify the program from which its encoder was emitted.
-    ids = set(re.findall(r"\bCore (sha256:[0-9a-f]{64})(?:\)|$)", log, re.MULTILINE))
-    require(ids == {program_id}, "build log and benchmark Core identity differ")
     image = Image(binary)
-    require(re.findall(r"^Benchmark executable SHA-256 ([0-9a-f]{64})$", log, re.MULTILINE)
-            == [sha(image.data)], "build log identifies a different executable")
-
     program = json.loads(encoded)
     main, = (fn for fn in program["fns"] if fn["name"] == {"module": "main", "name": "encode_prepared"})
     require(main["public"] and [p["mode"] for p in main["params"]] == ["RefMut", "Ref", "Ref", "Value"],
@@ -42,10 +35,19 @@ def check(binary, library_core, benchmark_core, build_log):
     library_goal, library_info = obligation(image, json.loads(library_bytes), release=True)
     require(benchmark_goal == library_goal and benchmark_info == library_info,
             "benchmark Core and library Core yield different native preflight obligations")
-    return {"image_sha256":sha(image.data), "benchmark_core":program_id,
-            "library_core":digest("core",library_bytes), "entry_calls":calls,
-            "preflight_proposition_sha256":sha(benchmark_goal.encode()),
-            "build_log_sha256":sha(build_log.read_bytes())}
+    return {"image_sha256": sha(image.data), "benchmark_core": program_id,
+            "library_core": digest("core", library_bytes), "entry_calls": calls,
+            "preflight_proposition_sha256": sha(benchmark_goal.encode())}
+
+
+def check(binary, library_core, benchmark_core, build_log):
+    result = bind_encoder(binary, library_core, benchmark_core)
+    log = build_log.read_text()
+    ids = set(re.findall(r"\bCore (sha256:[0-9a-f]{64})(?:\)|$)", log, re.MULTILINE))
+    require(ids == {result["benchmark_core"]}, "build log and benchmark Core identity differ")
+    require(re.findall(r"^Benchmark executable SHA-256 ([0-9a-f]{64})$", log, re.MULTILINE)
+            == [result["image_sha256"]], "build log identifies a different executable")
+    return result | {"build_log_sha256": sha(build_log.read_bytes())}
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ from macho import Image, require
 from norito import sha, write_json
 from release.acyclic_progress import compile_module
 from release.crc64_memory_decode import physical_lanes
-from release.link_slot_memory_crc import SYMBOL, get_blocks, scalar_proof
+from release.link_slot_memory_crc import SYMBOL, get_blocks
 
 
 def vector_binding(code, first, stop):

@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 # The download generation is independent of the toolchain version in package manifests.
-DISTRIBUTION_VERSION = "0.1.0-proof-compiler.3"  # Keep in sync with site/makoto-lang.org/install.sh.
+DISTRIBUTION_VERSION = "0.1.0-proof-compiler.4"  # Keep in sync with site/makoto-lang.org/install.sh.
 TARGETS = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",

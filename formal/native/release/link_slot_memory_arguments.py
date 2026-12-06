@@ -247,6 +247,55 @@ def function_claim(start, code, sites, facts, owns, depths, sizes):
     return '\n'.join(lines)
 
 
+def compose_stores(out, search, modules, routines):
+    """Apply the physical byte-write semantics to every certified argument store."""
+    memory = compile_module(out, 'StoreEffects', (HERE/'store_effects.lean.inc').read_text(), search)
+    model = compile_module(out, 'SlotArgumentStore', (HERE/'slot_argument_store.lean.inc').read_text(), search)
+    source = [*(f'import {mod}' for mod in sorted(modules)), 'import SlotArgumentStore', 'import Lean',
+              'open SlotArgumentImage Norito.Release.SlotArguments Norito.Release.StoreEffects']
+    for row in routines:
+        start = row['start']
+        source.extend([f'namespace Entry{start}',
+            'theorem bases : sites.all (fun s => decide (s.base ≠ 31)) = true := by decide +kernel',
+            '''theorem physical {roots d regs s op} (atSite : s ∈ sites) (run : Run env f roots ⟨s.pc,d⟩ regs)
+    (decoded : Norito.Release.StoreEffects.decode s.word = some (some op))
+    (top : Nat) (valid : top ≤ 2^64)
+    (mapped : 0 ≤ roots s.root+s.rootOffset ∧ roots s.root+s.rootOffset < 2^64)
+    (stack : roots 31 + Norito.Release.LinkSlotMemory.limit owns ≤ (top : Int)-8)
+    (loan : s.root ≠ 31 → roots s.root+bytes s.root ≤ 2^64 ∧
+        (roots s.root+bytes s.root ≤ (top : Int)-8 ∨ (top : Int) ≤ roots s.root))
+    (vec : Nat → BitVec 128) (sp : W) (mem : Norito.Release.Guards.Memory) (p : Nat)
+    (lo : top-8 ≤ p) (hi : p < top) :
+    execute op regs vec sp mem (BitVec.ofNat 64 p) = mem (BitVec.ofNat 64 p) := by
+  obtain ⟨addr,shape,bound⟩ := addresses atSite run
+  exact physicalStore (of_decide_eq_true (List.all_eq_true.mp bases s atSite)) addr shape bound
+      decoded top valid mapped stack loan vec sp mem p lo hi''', '#print axioms physical', f'end Entry{start}'])
+    proof = compile_module(out, 'ArgumentPhysicalStores', '\n'.join(source)+'\n', search)
+    return dict(byte_model_sha256=memory, store_model_sha256=model, proof_sha256=proof)
+
+
+def check_conditional_compares(image, out, search):
+    flags = {pc+4*i: w for pc in image.starts for i,w in enumerate(words(image._function_bytes(pc)))
+             if w & 0x3fe00410 == 0x3a400000}
+    require(flags, 'no conditional compares in linked image')
+    # Keep the NZCV literal and change the instruction class to ADDS X0,X10,#4.
+    # This really writes the record-pointer register on the concrete encoder path.
+    candidate = next(pc for pc,w in flags.items() if w == 0xfa442940)
+    changed = 0xb1001140
+    source = f"""import SlotArguments
+open Norito.Release.SlotArguments
+namespace FlagsOnly
+def words : List Nat := {sorted(set(flags.values()))}
+def preserved (w : Nat) := (List.range 31).all fun r => decide (source w r = some (r,0))
+theorem flagsOnly : words.all preserved = true := by decide +kernel
+theorem lostOrigin : source {flags[candidate]} 0 = some (0,0) ∧ source {changed} 0 = none := by decide +kernel
+end FlagsOnly
+"""
+    proof = compile_module(out,'ConditionalCompareOrigins',source,search)
+    return dict(instructions=len(flags),mutated_pc=candidate, original=flags[candidate],
+                changed_word=changed,source_sha256=proof)
+
+
 def run(image, corepath, direct, out):
     direct, out = direct.resolve(), out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -295,7 +344,10 @@ def run(image, corepath, direct, out):
     with ThreadPoolExecutor(max_workers=3) as pool:
         results = dict(pool.map(certify, enumerate(groups)))
     stores = [s for r in routines for s in r['writes']]
+    physical = compose_stores(out, search, results, routines)
+    comparisons = check_conditional_compares(image, out, search)
     report = dict(image_sha256=image_hash, core_sha256=sha(core_raw), model_sha256=model, proof_modules=results,
+                  conditional_compares=comparisons, physical_stores=physical,
                   routines=routines, indirect_stores=len(stores), private_stack=sum(s['root']==31 for s in stores),
                   incoming_loan=sum(s['root']!=31 for s in stores))
     write_json(out/'link-slot-arguments.json', report)

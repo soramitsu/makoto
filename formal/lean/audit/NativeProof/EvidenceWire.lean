@@ -4,8 +4,8 @@ namespace NativeProof.EvidenceWire
 open EvidenceReplay EvidenceSource
 
 private def hexDigit (n : Nat) : Char := Char.ofNat (if n < 10 then 48+n else 87+n)
-private def byteHex (n : Nat) := String.ofList [hexDigit (n/16), hexDigit (n%16)]
-private def escape (c : Char) : String :=
+def byteHex (n : Nat) := String.ofList [hexDigit (n/16), hexDigit (n%16)]
+def escape (c : Char) : String :=
   match c.toNat with
   | 34 => "\\\"" | 92 => "\\\\" | 8 => "\\b" | 9 => "\\t" | 10 => "\\n" | 12 => "\\f" | 13 => "\\r"
   | n => if n < 32 then "\\u00" ++ byteHex n else String.singleton c

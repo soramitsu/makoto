@@ -50,7 +50,7 @@ def CorrectGates (m : α → Bool) : Schedule α → Prop
   | .fork _ _ a b => CorrectGates m a ∧ CorrectGates m b
 
 /-- For any identifier type, any finite sequence of local visits and forks,
-and any satisfying model, at least one emitted partial state agrees with it.
+and any satisfying model, at least one emitted intermediate state agrees with it.
 The schedule can repeat nodes, alias port IDs, or stop at a prefix. -/
 theorem leaves_cover [DecidableEq α] (s : Known α) (m : α → Bool) (t : Schedule α)
     (hs : Agrees s m) (valid : CorrectGates m t) : ∃ out ∈ Leaves t s, Agrees out m := by

@@ -133,9 +133,12 @@ to the input word XOR the seed, or XOR its corresponding key with `--pair`.
 The benchmark adds a matching prefix invariant to the original map source.
 The compiler replayed 34 obligations for the scalar seed and 39 for the
 separate key array. Replacing the final shift of 31 with 30 broke the prefix
-invariant in both variants. In each passing case, the resulting release C
-was byte-identical to the original benchmark C, including its parallel
-dispatch call. The timing harness also compares every output byte with the
+invariant in both variants. Ordinary `kamotsu check`, `kamotsu build` and
+`makotoc emit-c` each refused the changed program at
+`main::mix#s1.invariant_preserved.2`. C emission produced no output in
+either ordinary or release mode. In each passing case, the resulting release C was
+byte-identical to the original benchmark C, including its parallel dispatch
+call. The timing harness also compares every output byte with the
 serial kernel and Rust. [Mixing specification](map.spec.mkt)
 
 Both variants select the embedded `makoto-linear/3` checker. With
@@ -143,10 +146,65 @@ Both variants select the embedded `makoto-linear/3` checker. With
 pointwise invariant. Use `--makotoc PATH` to select an installed compiler.
 Run both variants from the repository root on ARM64 macOS.
 
+An independent audit reads the callback emitted for each variant in ordinary
+and release mode. It proves that all eight interleaved output lanes and each
+scalar tail word equal the package's `mix_word` specification for every input
+and seed or key. For the runtime-shift variants, the proof covers every count
+from 0 through 63. It also checks that the caller passes the guarded count in
+the slot read by the callback. Run `python3 -B formal/lean/audit/parallel_lanes.py`
+from the repository root. [Emitted callback audit](../../../formal/lean/audit/parallel_lanes.py) · [Fixed shift](../../../formal/lean/audit/ParallelMixLanes.lean) · [Runtime shift](../../../formal/lean/audit/ParallelRuntimeMixLanes.lean)
+
 ```sh
 python3 examples/norito/benchmark/parallel.py --prove-result --elements 65535 --samples 3
 python3 examples/norito/benchmark/parallel.py --prove-result --pair --elements 65535 --samples 3
 ```
+
+With `--runtime-shift`, the caller supplies the first shift in each round. The
+loop and its specification require `shift < 64`. The ordinary compiler proves
+42 obligations for the scalar seed and 47 for two slices, including the
+four-round result for every permitted shift. Removing the bound reopens a
+shift obligation. Changing the final shift reopens the loop invariant.
+
+```sh
+python3 examples/norito/benchmark/parallel.py --runtime-shift --prove-result --native-cpu --elements 65535 --samples 121
+python3 examples/norito/benchmark/parallel.py --runtime-shift --prove-result --native-cpu --pair --elements 65535 --samples 121
+```
+
+On a shared M4 Max, frozen `makotoc` build `dba77c8a…f9d717c` produced the
+following median elapsed times in microseconds. Both implementations ran the
+same kernel. The harness varied the count through all 64 legal values and
+compared every output word with Rust. Brackets show the 25th and 75th percentiles.
+
+| Runtime-shift inputs | Automatic | Same kernel on one thread | Serial time / automatic time |
+| --- | ---: | ---: | ---: |
+| Slice and seed | 118 [108, 131] | 112 [107, 161] | 0.94× |
+| Two slices | 118 [102, 132] | 293 [117, 298] | 2.49× |
+
+The following comparison times the ordinary `mix` entry point compiled by
+two frozen versions of `makotoc`. Build `72e34bec…40b214e72` executed the
+runtime-shift loop sequentially. Build `dba77c8a…f9d717c` emitted the
+guarded parallel map. These ratios include both the generated map kernel
+and its scheduling. Each compiler replayed all 42 or 47 source obligations
+and emitted identical Core for the corresponding input variant.
+
+| Runtime-shift inputs | Run | Previous entry, µs | Updated entry, µs | Previous / updated |
+| --- | ---: | ---: | ---: | ---: |
+| Slice and seed | 1 | 168.71 [155.96, 489.04] | 148.08 [120.21, 206.79] | 1.14× |
+| Slice and seed | 2 | 226.58 [154.38, 485.79] | 123.21 [89.17, 203.54] | 1.84× |
+| Two slices | 1 | 162.58 [160.58, 209.12] | 145.12 [125.17, 222.88] | 1.12× |
+| Two slices | 2 | 186.50 [162.04, 527.42] | 143.17 [105.38, 182.50] | 1.30× |
+
+To repeat the comparison, generate each runtime-shift package above once
+and run ordinary `emit-core` and `emit-c` on it with each compiler. Build
+the two C files as separate shared libraries with the driver's `automatic`
+entry, Apple Clang 21.0.0, and the same flags (`-O3`, `-mcpu=native`,
+`-fno-builtin`, `-fno-strict-aliasing`, `-fwrapv`). Use the same buffers of 65,535
+words and user-initiated QoS for both calls. After eight warm-ups, time 121
+samples, cycling through shifts 0 to 63 and alternating which entry runs
+first. Repeat with the call and variant order reversed. Each timed output
+was compared with untimed Rust after prefilling the destination with the
+bitwise complement of the expected output. Brackets give the interquartile
+range. [Source generator and timing bridge](parallel.py)
 
 The [parallel-map example](../../parallel-map/src/map.spec.mkt) shows how a
 pointwise contract governs the same scheduling decision. Run
@@ -195,6 +253,26 @@ The compiler in `0.1.0-proof-compiler.3` replayed the exact four-round result
 contract with an empty evidence cache and with Lean, Lake and Elan outside
 the tool search path. Both 65,535-word runs emitted concrete parallel dispatch
 and matched serial Makoto and Rust on every output byte.
+
+On a shared M4 Max, installed build `4f81ace6…bd3e4d` produced the following
+median elapsed times in microseconds. Each row uses 121 samples with host tuning.
+Brackets give the 25th and 75th percentiles. The worker probe ran outside
+the timing samples.
+
+| Inputs | Automatic | Same kernel on one thread | Serial time / automatic time | Workers observed |
+| --- | ---: | ---: | ---: | ---: |
+| Slice and seed | 132 [98, 166] | 277 [177, 279] | 2.10× | 3 |
+| Two slices | 127 [91, 157] | 287 [185, 291] | 2.26× | 5 |
+
+The installed `makotoc` executable with SHA-256
+`72e34bec4d08565ac6c87c4277a102637db35c9f00cd8be1c47992540b214e72`
+replayed the same contracts on an M4 Max. With the same 121-sample protocol,
+automatic and serial median times were 131 and 278 µs for the scalar seed
+(2.12×), and 147 and 289 µs for two slices (1.96×). The untimed probes observed
+five and four workers respectively. Every output word matched serial Makoto and Rust.
+
+Repeat with `--makotoc PATH --prove-result --native-cpu --elements 65535 --samples 121`.
+Add `--pair` for the second row.
 
 The Makoto compiler SHA-256 for the original table was
 `6438537424a9ef78b9dac449a63a078a4632f57ae2733956f808181144d61e62`.

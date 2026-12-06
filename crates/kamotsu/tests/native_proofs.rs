@@ -286,6 +286,9 @@ fn independently_replays_witnesses_and_enforces_the_artifact_and_policy_gates() 
         .all(|a| a != "E-INPUT"));
     let check = success(without_lean(pkg, &["verify", OFUDA, ARTIFACT]));
     assert_eq!(check.record("verify").unwrap()["outcome"], "accepted");
+    let accepted = format!("{PROFILE} accepted every goal");
+    assert!(check.messages.iter().any(|m| m["component"] == "Kotowari"
+        && m["message"].as_str().is_some_and(|s| s.contains(&accepted))));
     assert_locked_rebuild(pkg, OFUDA, ARTIFACT);
 
     fs::write(

@@ -112,7 +112,7 @@ def source(source):
     binary = item(source,"binary")
     numeric = item(source,"int_binary")
     # Only the left and right input slopes can influence control flow. The
-    # symbolic row API exposes only opaque head coefficients, so no other
+    # symbolic row API exposes only uninterpreted head coefficients, so no other
     # coordinate can be read or compared in the extracted operator functions.
     probe = "[1..].iter().all(|&x| x == 0)"
     if numeric.count(probe) != 2 or numeric.count("[1..]") != 2 or numeric.count(".iter()") != 2:
@@ -214,8 +214,12 @@ def main():
     elif file.read_text()!=lean:raise ValueError("Rust scalar operator translation differs")
     concrete(rust,[*mutations,("let decisive = matches!(formula, Formula::Or(..));",
                                "let decisive = matches!(formula, Formula::And(..));","complement"),
-                   ("let column = self.columns.len() + 1;", "let column = 1;", "aliasedColumn")])
-    print("Rust scalar DAG source: 540 symbolic dispatches, 100 concrete valuations, six mutations distinguished")
+                   ("let column = self.columns.len() + 1;", "let column = 1;", "aliasedColumn"),
+                   ("self.length_facts.push(nonnegative);", "let _ = nonnegative; self.length_facts.push(0);", "claimAsLength"),
+                   ("self.length_facts.push(nonnegative);", "let _ = nonnegative;", "dropLength"),
+                   ("let nonnegative = self.nonnegative(row.clone());",
+                    "let nonnegative = self.nonnegative(row.iter().map(|v| -*v).collect());", "negatedLength")])
+    print("Rust scalar DAG source: 540 symbolic dispatches, 100 concrete valuations, partially lowered list premises, nine mutations distinguished")
 
 
 if __name__=="__main__":main()

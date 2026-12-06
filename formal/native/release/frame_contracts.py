@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from macho import Image, require
 from norito import PACKAGE, ROOT, digest, sha, write_json
-from release import frame_primitives, frame_success, frame_word_source, header_contract, header_writer, streaming_range, streaming_range_contract
+from release import crc64_memory, frame_open_source, frame_success_crc, link_slot_memory, frame_primitives, frame_success, frame_word_source, header_contract, header_writer, streaming_range, streaming_range_contract
 
 
 def release_inputs(location):
@@ -25,7 +25,42 @@ def release_inputs(location):
     return archive
 
 
-def check(stage, released, replay, kamotsu, package):
+def attach_crc(stage, caller, cached=None):
+    direct = stage/'native'/'direct-qualified'
+    checksum = stage/'native'/'crc-copy'
+    if cached is None:
+        link_slot_memory.compile_model(direct)
+        crc64_memory.run(stage/'inputs/image',direct,checksum)
+    else:
+        shutil.copytree(cached,checksum)
+        direct.mkdir(parents=True)
+        for name in ('Flow','GuardModel','LinkRegister','LinkSlotMemory'):
+            for ext in ('.lean','.olean'):
+                filename = name+ext
+                shutil.copyfile(cached.parent/'direct-qualified'/filename,direct/filename)
+    native = frame_success_crc.run(stage,checksum,stage/'native-frame',caller=caller)
+    out = dict(caller)
+    out['entries'] = caller['entries'] | native['entries']
+    out['public_writer_results'] = {
+        name:[*results[:-1],native['entries'][name]] for name,results in caller['public_writer_results'].items()}
+    out['public_writer_crc_boundary'] = native['domain']
+    out['reader_checksum'] = native['reader_checksum']
+    out['receipts'] = caller['receipts'] | {'native_frame':sha((stage/'native-frame/frame-success-crc.json').read_bytes()),
+                                            'native_crc':sha((checksum/'crc64-copy-result.json').read_bytes())}
+    return out
+
+
+def with_reader(caller, reader_receipt):
+    opened=json.loads(reader_receipt)
+    require(all(caller[key]==opened[key] for key in ('core','ofuda','image_sha256')) and
+            opened['crc_caller_sha256']==caller['receipts']['native_frame'] and
+            opened['signed_headers_sha256']==caller['receipts']['headers'],
+            'signed reader proof does not belong to the frame release')
+    return caller | {'entries':caller['entries'] | {opened['entry']:opened['theorem']},
+                     'receipts':caller['receipts'] | {'opened':sha(reader_receipt)}}
+
+
+def check(stage, released, replay, kamotsu, package, crc_proof=None):
     paths = release_inputs(released.resolve())
     files = {'image':'build/library.dylib','core':'build/library.core.json', 'artifact':'source/norito.core',
              'ofuda':'source/norito.ofuda','definitions':'PackageDefs.lean','build':'build/build.json'}
@@ -67,6 +102,9 @@ def check(stage, released, replay, kamotsu, package):
                          'frame::extend_crc':primitives['theorems'][1]},
                 receipts={name:sha((stage/path).read_bytes()) for name,path in [
                     ('success','success/frame-success.json'),('word','word/frame-word.json'),('writers','writers/header-writer.json'),('headers','header/header-source.json'),('primitives','primitives/frame-primitives.json'),('crc_range','range-source/source-bridge.json')]})
+    report=attach_crc(stage,report,crc_proof)
+    frame_open_source.run(stage,stage/'frame-reader',caller=report)
+    report=with_reader(report,(stage/'frame-reader/open-frame-source.json').read_bytes())
     write_json(stage/'frame-contracts.json',report)
     return report
 
@@ -76,12 +114,13 @@ if __name__=='__main__':
     cli.add_argument('release',type=Path,help='release.json, its parent directory, or the reproduced release proof directory')
     cli.add_argument('out',type=Path)
     cli.add_argument('--source-replay',type=Path,help='accepted Kamotsu JSON replay of this exact release')
+    cli.add_argument('--crc-proof',type=Path,help='reuse a completed crc64_memory proof for the same image')
     cli.add_argument('--kamotsu',type=Path,default=ROOT/'target/release/kamotsu')
     cli.add_argument('--package',type=Path,default=PACKAGE)
     args=cli.parse_args();out=args.out.resolve();out.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out,prefix='.checking-') as tmp:
         stage=Path(tmp)/'proofs'
-        report=check(stage,args.release,args.source_replay,args.kamotsu,args.package)
+        report=check(stage,args.release,args.source_replay,args.kamotsu,args.package,args.crc_proof)
         archive=Path(tempfile.mkdtemp(dir=out,prefix='proofs-'))
         stage.replace(archive)
         write_json(out/'frame-contracts.json',report|{'proof_directory':archive.name})

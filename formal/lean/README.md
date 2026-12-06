@@ -1,6 +1,6 @@
 # Makoto 0.1 Lean proof library
 
-Run `./check.sh` from `formal/lean/` with the installed Lean 4.30.0 toolchain and Python 3. The Lake manifest has no package dependencies. The check builds with `lake build --wfail`, compiles the fixtures offline, audits the proofs, runs the real-goal harness on Ukehi's golden modules and scans the authored source tree for prohibited tokens. It takes about two minutes on a 16-core host.
+Run `./check.sh` from `formal/lean/` with the installed Lean 4.30.0 toolchain and Python 3. The Lake manifest has no package dependencies. The check builds with `lake build --wfail`, compiles the fixtures offline, audits the proofs and runs the real-goal harness on Ukehi's golden modules. The token scan covers authored sources and embedded Lean, with narrow exceptions for literal Rust linker flags and named Rust source probes in the host-side audit scripts.
 
 ## Replay base and termination
 

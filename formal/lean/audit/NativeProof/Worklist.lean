@@ -3,7 +3,7 @@ import audit.NativeProof.WorklistTable
 
 /-! Whole-graph soundness of repeated calls to the restricted Rust Boolean
 worklist methods, given their local transfer table. The audit compiles the
-actual source with opaque ports and an append-only interface to both queues.
+actual source with abstract ports and an append-only interface to both queues.
 The proof is independent of scheduling and permits every port alias pattern. -/
 namespace NativeProof.Worklist
 

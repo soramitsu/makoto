@@ -2,6 +2,8 @@
 
 import argparse
 import os
+import platform
+import sys
 from collections import Counter
 import hashlib
 import json
@@ -26,9 +28,9 @@ NATIVE_FLAGS = [
     "-D_FORTIFY_SOURCE=0",
     "-dynamiclib",
     "-Wl,-no_fixup_chains",
-    "-Wl,-no_uuid",
+    "-Wl,-no_adhoc_codesign",
     "-install_name",
-    "@rpath/library.dylib",
+    "@rpath/norito",
 ]
 
 
@@ -90,6 +92,22 @@ def source_obligations(compiler, package, certificate):
             "ordered_statements_sha256": sha(json.dumps(emitted, separators=(",", ":"), sort_keys=True).encode())}
 
 
+def link_library(folder, source, output):
+    """Produce a loadable ARM64 image without moving the proof-bound sections."""
+    # The short provisional ID reserves the original code layout while ld emits
+    # its deterministic LC_UUID. Finalize the install ID in reserved header space
+    # before signing. The signature authenticates the final load commands.
+    command(["cc", *NATIVE_FLAGS, source, "-o", output], cwd=folder)
+    command(["install_name_tool", "-id", "@rpath/library.dylib", output], cwd=folder)
+    command(["codesign", "--sign", "-", "--identifier", output, "--timestamp=none", output], cwd=folder)
+    command(["codesign", "--verify", "--strict", output], cwd=folder)
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        # A fresh dyld namespace also checks a second build at the same path.
+        probe = ("import ctypes,sys; image=ctypes.CDLL(sys.argv[1]); "
+                 "ctypes.c_void_p.in_dll(image,'makoto_core_entries')")
+        command([sys.executable, "-c", probe, str((folder/output).resolve())], cwd=folder)
+
+
 def build(folder, compiler, ofuda, artifact, *, package=PACKAGE, release=False):
     folder.mkdir(parents=True, exist_ok=True)
     cert_bytes = ofuda.read_bytes()
@@ -130,7 +148,7 @@ def build(folder, compiler, ofuda, artifact, *, package=PACKAGE, release=False):
         + table
         + "};\n"
     )
-    command(["cc", *NATIVE_FLAGS, "all.c", "-o", "library.dylib"], cwd=folder)
+    link_library(folder, "all.c", "library.dylib")
     image = Image(folder / "library.dylib")
     entries = image.core_entries(core)
     meta = {
@@ -144,6 +162,8 @@ def build(folder, compiler, ofuda, artifact, *, package=PACKAGE, release=False):
         "entries": len(entries),
         "functions": len(image.starts),
         "c_flags": NATIVE_FLAGS,
+        "install_name": "@rpath/library.dylib",
+        "codesign_identifier": "library.dylib",
     }
     write_json(folder / "build.json", meta)
     return core, meta

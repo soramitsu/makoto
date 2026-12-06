@@ -1,4 +1,4 @@
-"""Lift the argument guards on congruence facts generated for opaque applications."""
+"""Lift the argument guards on congruence facts for uninterpreted applications."""
 
 import argparse
 import hashlib

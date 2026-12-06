@@ -27,16 +27,19 @@ def unite_audits(frame, crc, out):
             shutil.copyfile(root/'audit/Norito'/filename,package/filename)
 
 
-def run(frame, crc, out):
+def run(frame, crc, out, caller=None):
     frame, crc, out = (path.resolve() for path in (frame, crc, out))
-    if (frame/'frame-contracts.json').is_file():
+    if caller is None:
         metadata = json.loads((frame/'frame-contracts.json').read_bytes())
         if 'proof_directory' in metadata:
             directory = metadata['proof_directory']
             require(Path(directory).name == directory and directory.startswith('proofs-'), 'invalid frame proof directory')
             frame = frame/directory
-    frame_receipt = (frame/'frame-contracts.json').read_bytes()
-    frame_meta = json.loads(frame_receipt)
+        caller = json.loads((frame/'frame-contracts.json').read_bytes())
+    # The aggregate may include the checksum proof itself. Bind the signed
+    # inputs and the lower-level caller receipts needed by this proof.
+    frame_meta = {key:caller[key] for key in ('image_sha256','core','ofuda')}
+    frame_meta['receipts'] = {key:caller['receipts'][key] for key in ('headers','primitives','writers','word','success')}
     public = (frame/'success/frame-success.json').read_bytes()
     crc_receipt = (crc/'crc64-copy-result.json').read_bytes()
     crc_meta = json.loads(crc_receipt)
@@ -53,6 +56,10 @@ def run(frame, crc, out):
     address,words=binary.symbol('_mk_crc64_xz_copy')
     require(crc_meta['symbol']=='_mk_crc64_xz_copy' and crc_meta['address']==address and
             crc_meta['function_words']*4==len(words),'CRC proof bound another native symbol')
+    required_modules = {'CrcCopyMemory','CrcCopyBytes','CrcScalarBytes','CrcAffine','CrcEdgeRegs',
+                        'CrcLaneStep','CrcLaneImage','CrcLaneDecode','CrcCopyResult','CrcStoreMutants'}
+    require(crc_meta['theorem']=='CrcCopyResult.returned' and set(crc_meta['modules'])==required_modules and
+            set(crc_meta['module_sha256'])==required_modules, 'incomplete native CRC register or memory evidence')
     for mod, digest in crc_meta['modules'].items():
         require(mod.isidentifier() and sha((crc/(mod+'.lean')).read_bytes())==digest and
                 sha((crc/(mod+'.olean')).read_bytes())==crc_meta['module_sha256'][mod],
@@ -67,16 +74,19 @@ def run(frame, crc, out):
              ('Plain','Padded','word','bits','seal_frame','write_frame','physical/Plain','physical/Padded')),
              frame/'header', frame/'primitives', frame/'primitives/offset', frame/'primitives/crc',
              crc, crc/'machine', crc.parent/'direct-qualified', PIN/'.lake/build/lib/lean']
+    write_json(out/'frame-caller.json',frame_meta)
     modules = {}
     for name, suffix in [('FrameSuccessLink','link'),('FrameSuccessPhysical','physical'),('FrameSuccessCalls','calls'),('FrameSuccessCrc','crc')]:
         source = (HERE/f'frame_success_{suffix}.lean.inc').read_text()
         modules[name] = compile_module(out,name,source,paths)
+    modules['FrameOpenChecksum'] = compile_module(out,'FrameOpenChecksum',(HERE/'frame_open_crc.lean.inc').read_text(),paths)
     controls={mode:missing_call_controls(binary,core,mode) for mode in ('seal_frame','write_frame')}
     result = dict(missing_call_controls=controls,image_sha256=image,core=frame_meta['core'],ofuda=frame_meta['ofuda'],
-                  dependencies={'frame':sha(frame_receipt),'public_writers':sha(public),'native_crc':sha(crc_receipt)},
+                  dependencies={'frame':sha((out/'frame-caller.json').read_bytes()),'public_writers':sha(public),'native_crc':sha(crc_receipt)},
                   modules=modules,module_sha256={name:sha((out/(name+'.olean')).read_bytes()) for name in modules},
                   entries={'frame::seal_frame':'Norito.Release.FrameSuccess.sealNative',
                                            'frame::write_frame':'Norito.Release.FrameSuccess.copyNative'},
+                  reader_checksum='Norito.Release.FrameOpen.rangeCheck',
                   domain='Valid Darwin caller slices and private stack, schema and payload bytes in the same physical memory, and a normally returning linked CRC execution for a positive payload.',
                   conclusion='The native result is Some with the signed length. Every caller-visible byte matches the signed output, including the checksum of the original payload, the requested copy, and the unchanged suffix.')
     write_json(out/'frame-success-crc.json',result)

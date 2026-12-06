@@ -1,0 +1,66 @@
+import Receipt
+import audit.NativeProof.BranchExecution
+open NativeProof NativeProof.BranchExecution ObservedSource
+
+namespace ExecutedGuard
+
+private def code : Assertion := @ASSERTION@
+private def binder (i : Nat) := if i = 0 then @X@ else @Y@
+private def frame (x y : Int) (i : Nat) := if i=0 then x else y
+private def state (x y : Int) (p : Nat) : BinderRead.Source Unit :=
+  if p=0 then .num x else if p=1 then .num y else .boolean (decide (x≥y))
+private def env (x y : Int) := MixedGoal.sourceEnv ds (state x y)
+
+theorem source_run (x y : Int) (xmin : -2147483648 ≤ x) (xmax : x ≤ 2147483647)
+    (ymin : -2147483648 ≤ y) (ymax : y ≤ 2147483647) :
+    ∀ b ∈ observations @LEFT@ @RIGHT@ @ARM@ code (frame x y), b = true := by
+  apply asserted_on_path
+  intro chosen
+  have left : env x y @X@ = some (.z x) := rfl
+  have right : env x y @Y@ = some (.z y) := rfl
+  have written : env x y @SSA@ = some (.b (decide (x≥y))) := rfl
+  have selected : decide (x≥y) = true := chosen
+  have typ : MixedDeclarations.Typed ds (state x y) := by
+    intro n id t found _
+    match n with
+    | 0 | 1 | 2 => cases found; rfl
+    | k+3 => simp [ds] at found
+  have hyps : ∀ p ∈ ps, DirectFormula.original 32 p (env x y) = some (.p true) := by
+    intro p member
+    simp only [ps,List.mem_cons,List.not_mem_nil,or_false] at member
+    rcases member with rfl | rfl | rfl | rfl
+    · exact range_holds _ _ _ left xmin xmax
+    · exact range_holds _ _ _ right ymin ymax
+    · exact assignment_holds _ _ _ _ _ _ left right written
+    · exact selected_holds _ _ _ (written.trans (by rw [selected]))
+  have checked := released_claim (state x y) typ hyps
+  have leftReady : code.left.ready binder (env x y) (frame x y) 31 := by
+    simp [code,Expr.ready,binder,frame,left,right]
+  have rightReady : code.right.ready binder (env x y) (frame x y) 31 := by
+    simp [code,Expr.ready]
+  have lifted := assertion code binder (env x y) (frame x y) 31 leftReady rightReady
+  change DirectFormula.original 32 (code.raw binder) (env x y) = some (.p true) at checked
+  rw [lifted] at checked
+  exact RawGround.V.p.inj (Option.some.inj checked)
+
+theorem trace_exact (x y : Int) (xmin : -2147483648 ≤ x) (xmax : x ≤ 2147483647)
+    (ymin : -2147483648 ≤ y) (ymax : y ≤ 2147483647) :
+    observations @LEFT@ @RIGHT@ @ARM@ code (frame x y) = if x ≥ y then [true] else [] := by
+  by_cases taken : y ≤ x
+  · have member : code.eval (frame x y) ∈ observations @LEFT@ @RIGHT@ @ARM@ code (frame x y) := by
+      simp [observations,frame,taken]
+    have result := source_run _ _ xmin xmax ymin ymax _ member
+    unfold observations
+    change (if decide (y ≤ x) = true then [code.eval (frame x y)] else []) = _
+    simp [taken,result]
+  · simp [observations,frame,taken]
+
+theorem all_i32_inputs (x y : BitVec 32) :
+    observations @LEFT@ @RIGHT@ @ARM@ code (frame x.toInt y.toInt) =
+      if x.toInt ≥ y.toInt then [true] else [] :=
+  trace_exact _ _ x.le_toInt BitVec.toInt_le y.le_toInt BitVec.toInt_le
+
+run_cmd checkNativeProofAxioms `ExecutedGuard.all_i32_inputs
+run_cmd checkNativeProofAxioms `ExecutedGuard.source_run
+run_cmd checkNativeProofAxioms `ExecutedGuard.trace_exact
+end ExecutedGuard

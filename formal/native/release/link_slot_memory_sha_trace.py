@@ -93,17 +93,15 @@ def certificates(code, commit, steps, length):
     # Keep at most one kernel reduction per small interval. The certificate
     # contains no digest-based skips, including repeated SHA rounds.
     states = checkpoints(code,steps)
-    lines = []
+    cuts = []
     for i, (_, state) in enumerate(states):
-        lines.append(f'def cut{i} : State := {lean_state(state)}')
+        cuts.append(f'def cut{i} : State := {lean_state(state)}')
+    lines = []
     lines.append('theorem start : entry = cut0 := by decide +kernel')
     for i, ((at,_), (end,_)) in enumerate(zip(states,states[1:])):
         lines.append(f'theorem hop{i} : segment program {length} {end-at} cut{i} = some cut{i+1} := by decide +kernel')
     last = len(states)-1
     lines.append(f'theorem good{last} : check program {length} 1 cut{last} = true := by decide +kernel')
-    for i in reversed(range(last)):
-        at = states[i][0]
-        lines.append(f'theorem good{i} : check program {length} {steps-at} cut{i} = true := segmentThen hop{i} good{i+1}')
     # Identify an actual step of the changed machine, with the same pre-store
     # state reached by the original. Both programs are checked over the prefix.
     pc_when = next(i for i, (_, st) in enumerate(states) if st[0] >= commit)
@@ -112,6 +110,16 @@ def certificates(code, commit, steps, length):
         n = states[i+1][0]-states[i][0]
         lines.append(f'theorem changedHop{i} : segment changed {length} {n} cut{i} = some cut{i+1} := by decide +kernel')
     lines.append(f'theorem bad{before} : check changed {length} {steps-states[before][0]} cut{before} = false := by decide +kernel')
-    for i in reversed(range(before)):
-        lines.append(f'theorem bad{i} : check changed {length} {steps-states[i][0]} cut{i} = false := segmentThenReject changedHop{i} bad{i+1}')
-    return '\n'.join(lines)
+    # Each local equality above was reduced in the kernel. Link those equalities
+    # by their precise fuel and endpoints so elaboration never unfolds the
+    # entire compressor when inferring an implicit checkpoint.
+    joins = []
+    joins.append('attribute [local irreducible] check segment')
+    for stop, prog, name, truth, join, hop in (
+            (last,'program','good','true','segmentThen','hop'),
+            (before,'changed','bad','false','segmentThenReject','changedHop')):
+        for i in reversed(range(stop)):
+            at, end = states[i][0], states[i+1][0]
+            joins.append(f'theorem {name}{i} : check {prog} {length} {steps-at} cut{i} = {truth} := '
+                         f'@{join} {prog} {length} {end-at} {steps-end} cut{i} cut{i+1} {hop}{i} {name}{i+1}')
+    return cuts, lines, joins

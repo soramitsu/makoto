@@ -58,9 +58,6 @@ and produces an Ofuda.
 | `… --replace NAME=DIR` | with `plan`, `why <package>`, `check`, `build`, `test` and `run`: select a local source library for every declaration of `NAME` in this root (§2.1) | yes |
 | `… --expect-plan DIGEST [--plan-file FILE]` | with `plan`, `check`, `build`, `build --release`, `test` and `run`: refuse before any build step unless the command's approval digest is `DIGEST` (§2.2) | yes |
 | `kamotsu why --rebuild <step>` | explain the last build attempt for this root, including changed inputs and native proof work | yes |
-| `kamotsu generate` | reproduce the editable root’s declared source files and replace changed outputs | yes |
-| `kamotsu generate --check` | rerun the pinned generator and compare every output with the package sources | yes |
-| `kamotsu generate --inputs-digest` | print the raw SHA-256 pin for the declared input tree | yes |
 | `kamotsu fetch [--root NAME] [--catalog FILE] [--online]` | import exact Git sources into a separate control directory, or verify and refill an existing source lock | yes |
 | `kamotsu update NAME... --catalog FILE (--preview \| --apply DIGEST) [--online]` | review an update of the named packages, holding every other pin, or apply the reviewed proposal | yes |
 | `kamotsu registry digest FILE` | print the order-independent digest of a local registry snapshot | yes |
@@ -72,6 +69,9 @@ and produces an Ofuda.
 | `kamotsu bundle export DIR` | export the full pinned source graph to a new directory | yes |
 | `kamotsu bundle verify DIR [--expect-source-lock DIGEST]` | rehash a portable bundle, check manifest edges and report the linked source tree and Core digest | yes |
 | `kamotsu plan\|build --workspace [--member <path>]...` | plan or build the selected workspace members with their individual package settings | yes |
+| `kamotsu generate` | reproduce the editable root’s declared source files and replace changed outputs | yes |
+| `kamotsu generate --check` | rerun the pinned generator and compare every output with the package sources | yes |
+| `kamotsu generate --inputs-digest` | print the raw SHA-256 pin for the declared input tree | yes |
 | `kamotsu check` | verify the linked program through the compiler, including static checks and proof replay | yes |
 | `kamotsu prove [--item <path>]` | produce and replay evidence with the selected proof profile, update the lock and report open obligations. With `--item`, only that item's lock entries are updated | yes |
 | `kamotsu prove --export <dir>` | write open obligations as AI-protocol requests (ch. 04 §8) | yes |
@@ -660,7 +660,32 @@ For a library, `build --release` publishes the canonical linked Core bytes under
 `target/release/<name>`, a certificate and the complete evidence bundle. The internal
 empty entry belongs to the generated Core and is omitted from the source inventory.
 The certificate declares no executable entry point. Each consuming binary independently
-proves its linked closure and rebuilds its executable. Native library ABIs remain on the 0.2 roadmap.
+proves its linked closure and rebuilds its executable.
+
+For a standalone native consumer, `makotoc emit-c --library [--release] PACKAGE` emits
+ordinary C11 definitions for each public executable function in the manifest’s library
+modules. The source package and dependencies pass the same obligation replay before
+emission. `makotoc emit-c --header PACKAGE` emits matching C11 declarations and the
+transitive layouts of their parameter and result types. Link the C translation unit as a
+shared library with the host toolchain. This output mode is separate from source-library
+release certification. A native refinement claim must identify the linked image used by
+its machine proof.
+
+Public symbols include the package, module and function names. Package and module
+lengths delimit the components. Packages containing a hyphen use a separate hexadecimal
+encoding of the complete package name. Each header also puts its aggregate types in a
+per-package namespace. A root module exports its public functions. Dependency functions,
+private helpers, test entry points and intrinsics have no symbols in this interface.
+The C compiler implements the target’s aggregate return and argument conventions from
+the generated declarations. A by-value Core parameter uses a C value, a mutable loan
+uses a pointer and a shared loan uses a const-qualified pointer. Ghost values are erased.
+
+Foreign callers provide valid initialized Makoto values, live storage for every loan
+and the separation required by a mutable borrow, including its reachable bytes. A shared
+slice borrows its data for reading. Its descriptor contains a data pointer and a
+64-bit length. C callers must preserve module invariants for owned values, including
+the validated bytes and stored length of a `text::Text`. Use the header produced for
+the same package build. [Native string consumer](../examples/norito/native_string/README.md)
 
 The producer and verifier resolve every dependency from its declaring manifest and
 apply each dependency's policy to its own grants, interfaces and examples in its
@@ -741,7 +766,8 @@ Optional `yanked = true` excludes a release from new selections. An optional non
 `advisory = "…"` supplies a notice about that release. An advised release remains
 eligible unless yanked. Both fields contribute to the index digest.
 
-This one-package index selects a SHA-2 release from the library catalog. Put the
+This one-package index selects SHA-2 `cd075577`, the library catalog's pin before
+`234a3df9`. Put the
 index beside the `sha2/` Git checkout for offline acquisition.
 
 ```toml
@@ -752,13 +778,13 @@ registry = "example"
 name = "sha2"
 version = "0.1.0"
 url = "https://github.com/soramitsu/makoto-sha2.git"
-revision = "b6d8dbc248bc61a219b3a70238fa664677696983"
-sha256 = "cca5848df52dfe334ee01713e741722006c0d11e9e96728f06701b9694830235"
+revision = "cd075577ea22a764a9f4b30b2224db24146948c1"
+sha256 = "5eb7ac8bace9f973cc694feb66ca4d151e487b2cbee4ab32ebe86f451beb810a"
 ```
 
 ```sh
 kamotsu registry digest index.toml
-INDEX_DIGEST=sha256:e52045db17fb94d2ed3139f9921cc54080ca527006e03b1777ac0ac6bdacdf2e
+INDEX_DIGEST=sha256:2a5b26645c439e801f5aa104f7e6c82f4edeac794db18e38a8f359ba0482caca
 mkdir consumer
 kamotsu --package consumer fetch --index index.toml --expect-index "$INDEX_DIGEST" --root sha2 --version '~0.1'
 kamotsu --package consumer plan --release

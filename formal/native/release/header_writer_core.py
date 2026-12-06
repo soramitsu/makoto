@@ -96,7 +96,7 @@ class HeaderBody:
         return '\n'.join(["def coreByte (layout start : Nat) (size : BitVec 64) (schema : Nat → BitVec 8) (j : Nat) (old : BitVec 8) :=",*parts,'  '+previous])
 
 
-def signed_clauses(core,word_only=False,public_some=False):
+def signed_clauses(core,word_only=False,public_some=False,span=False,owned_text=False,span_wrapper=None):
     """Render the signed clauses in Ukehi's List Int and mathematical integer representation."""
     functions={f['name']['name']:f for f in core['fns'] if f['name']['module']=='frame'}
     def expression(term,ids):
@@ -114,7 +114,8 @@ def signed_clauses(core,word_only=False,public_some=False):
         if op=='Not':return '(¬ '+sub(value)+')'
         if op=='Binary':
             operator,left,right=value
-            infix={'And':'∧','Or':'∨','Eq':'=','Gt':'>','Le':'≤','Add':'+','Mul':'*','Sub':'-'}[operator]
+            if operator=='Ne':return f'(decide ({sub(left)} ≠ {sub(right)}))'
+            infix={'Lt':'<','And':'∧','Or':'∨','Eq':'=','Gt':'>','Le':'≤','Add':'+','Mul':'*','Sub':'-'}[operator]
             return f'({sub(left)} {infix} {sub(right)})'
         if op=='Call':
             fid,args=value;name=core['spec_fns'][fid]['name'];require(name['module'] in ('frame','payload'),'unexpected writer predicate')
@@ -123,6 +124,23 @@ def signed_clauses(core,word_only=False,public_some=False):
             binding,rhs,body=value
             return f"(let b{binding['id']} : Int := {sub(rhs)}; {sub(body)})"
         if op=='SeqLen':return '(Makoto.Seq.len '+sub(value)+')'
+        if op=='SeqSubrange':return '(Makoto.Seq.subrange '+' '.join(map(sub,value))+')'
+        if op=='Field':
+            base,index=value
+            require(owned_text and base['kind']=={'Local':3},'unexpected Text field access')
+            fields=core['types'][base['ty']['Struct']]['Struct']
+            require(fields['name']=={'module':'text','name':'Text'},'different text object')
+            name=fields['fields'][index]['name']
+            require(name in ('used','bytes'),'unexpected signed Text field')
+            return f'value.f_{name}'
+        if op=='Variant':
+            tid,index=value
+            enum=core['types'][tid]['Enum']
+            require(enum['name']=={'module':'payload','name':'Layout'} and enum['variants']==['Fixed','Compact','Dense'],'different layout')
+            return 'MakotoPkg.m_payload.T_Layout.v_'+enum['variants'][index]
+        if op=='If':
+            test,yes,no=map(sub,value)
+            return f'(if {test} then {yes} else {no})'
         if op=='SeqIndex':return '(Makoto.Seq.get '+' '.join(map(sub,value))+')'
         if op=='Machine':
             k,ty,vals=value;args=list(map(sub,vals))
@@ -148,6 +166,32 @@ def signed_clauses(core,word_only=False,public_some=False):
             src='src ' if name=='write_frame' else ''
             lines+=['',f'def {title} (before out schema {src}: List Int) (l : MakotoPkg.m_payload.T_Layout) (alignment n returned : Int) : Prop :=','  '+' ∧\n  '.join(predicates)]
         return '\n'.join(lines)
+    if span_wrapper is not None:
+        require(span_wrapper in ('write_bytes','write_field'), 'unexpected signed span wrapper')
+        fn, = (f for f in core['fns'] if f['name']=={'module':'payload','name':span_wrapper})
+        clause, = fn['ensures']
+        result, (some,none) = clause['prop']['kind']['Match']
+        require(result['kind']=='Result' and none['pattern']=='None' and
+                some['pattern']['Some']['ty']=={'Int':'Usize'}, 'unexpected signed span writer result')
+        bound = some['pattern']['Some']['id']
+        ids = {0:'out',1:'off',2:'layout',3:'bytes'}
+        return (f'def {span_wrapper} (before out bytes : List Int) (off b{bound} : Int) '
+                '(layout : MakotoPkg.m_payload.T_Layout) (ok : Bool) : Prop :=\n'
+                f'  if ok then {expression(some["body"],ids)} else {expression(none["body"],ids)}')
+    if span or owned_text:
+        name = {'module':'text','name':'write'} if owned_text else {'module':'payload','name':'put_span'}
+        fn, = (f for f in core['fns'] if f['name']==name)
+        clause, = fn['ensures']
+        result, (success, failure) = clause['prop']['kind']['Match']
+        require(result['kind'] == 'Result' and failure['pattern'] == 'None' and
+                set(success['pattern']) == {'Some'}, 'different signed span result')
+        bound = success['pattern']['Some']['id']
+        ids = {0:'out',1:'off',2:'layout',3:'value'} if owned_text else {0:'out',1:'off',2:'compact',3:'bytes'}
+        params = (f'(before out : List Int) (off b{bound} : Int) (layout : MakotoPkg.m_payload.T_Layout) '
+                  '(value : MakotoPkg.m_text.T_Text) (ok : Bool)' if owned_text else
+                  f'(before out bytes : List Int) (off b{bound} : Int) (compact ok : Bool)')
+        return (f'def signedPost {params} : Prop :=\n'
+                f'  if ok then {expression(success["body"],ids)} else {expression(failure["body"],ids)}')
     if word_only:
         clauses=[expression(e['prop'],{0:'out',1:'off',2:'n'}) for e in functions['write_word']['ensures']]
         return 'def wordPost (before out : List Int) (off n : Int) : Prop :=\n  '+' ∧\n  '.join(clauses)

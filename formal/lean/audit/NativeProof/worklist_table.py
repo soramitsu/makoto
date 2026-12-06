@@ -39,7 +39,7 @@ def extract(source, signature):
         raise ValueError("unclosed method body")
     # Include only the pure local expressions/control flow available to the
     # production methods. In particular there are no invocation paths via a
-    # module, macros other than matches!, globals, allocation, or unsafe code.
+    # module, macros other than matches!, globals, allocation, or unchecked Rust.
     allowed = set(
         """if let Some None self known id value return true false changed push result match
         formulas Formula Constant Nonnegative Not And Or Iff a b decisive matches left right equal
@@ -148,7 +148,7 @@ def main():
     header = "-- Generated from Case::assign and Case::propagate by worklist_table.py.\nnamespace NativeProof.Worklist\n\n"
     entries = ",\n".join("  #[" + ", ".join(map(str, row)) + "]" for row in values)
     # The negative controls use three distinct ports and complete the unknown
-    # operand or result from otherwise consistent partial Boolean assignments.
+    # operand or result from otherwise consistent incomplete Boolean assignments.
     result = (
         header
         + "def transfers : Array (Array Nat) := #[\n"

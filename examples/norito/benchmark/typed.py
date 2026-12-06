@@ -14,25 +14,11 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parent / "conformance"))
+from rust_reference import checkout_id, rust_sources
 from compare import MAKOTO, cargo_artifact, run, write_probe_manifest
 
 
-def rust_sources(iroha):
-    """Hash the Rust crate's tracked and unignored input files in Git path order."""
-    paths = subprocess.check_output(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--",
-         "crates/norito"], cwd=iroha
-    )
-    digest = hashlib.sha256()
-    for name in sorted(filter(None, paths.split(b"\0"))):
-        path = iroha / os.fsdecode(name)
-        if path.is_file():
-            with path.open("rb") as source:
-                digest.update(name + b"\0" + hashlib.file_digest(source, "sha256").digest())
-    return digest.hexdigest()
-
-
-def build_adapter(tmp, makotoc, batch=False, compare_utf8=False, release=False, archived=False, norito=None):
+def build_adapter(tmp, makotoc, batch=False, compare_utf8=False, release=False, archived=False, norito=None, compiler_log=None):
     src = tmp / "src"
     src.mkdir()
     write_probe_manifest(tmp, proof_profile=None if archived else "makoto-linear/3", norito=norito)
@@ -42,7 +28,8 @@ def build_adapter(tmp, makotoc, batch=False, compare_utf8=False, release=False, 
         shutil.copy(HERE / f"{probe}.spec.mkt", src / "main.spec.mkt")
     compiler_env = os.environ.copy()
     compiler_env.setdefault("KAMOTSU_EVIDENCE_CACHE", str(MAKOTO / "target" / "norito-benchmark-evidence"))
-    encoded_core = run([makotoc, "emit-core"], cwd=tmp, env=compiler_env, stdout=subprocess.PIPE).stdout.encode()
+    encoded_core = run([makotoc, "emit-core"], cwd=tmp, env=compiler_env, stdout=subprocess.PIPE,
+                       stderr=compiler_log).stdout.encode()
     core = json.loads(encoded_core)
     (tmp / "benchmark.core.json").write_bytes(encoded_core)
     core_hash = hashlib.sha256(b"makoto.core.v1\0" + encoded_core.removesuffix(b"\n")).hexdigest()
@@ -50,7 +37,8 @@ def build_adapter(tmp, makotoc, batch=False, compare_utf8=False, release=False, 
     ids = {f["name"]["name"]: i for i, f in enumerate(core["fns"])
            if f["name"]["module"] == "main"}
     flags = ["--release"] if release else []
-    generated = run([makotoc, "emit-c", *flags], cwd=tmp, env=compiler_env, stdout=subprocess.PIPE).stdout
+    generated = run([makotoc, "emit-c", *flags], cwd=tmp, env=compiler_env, stdout=subprocess.PIPE,
+                       stderr=compiler_log).stdout
     if compare_utf8 and "if (mk_utf8_vector_available &&" not in generated:
         raise RuntimeError("the selected compiler did not emit a switchable UTF-8 fast path")
     (tmp / "codec.c").write_text(generated)
@@ -168,14 +156,14 @@ def main():
     cargo = [iroha / "scripts/cargo_fast.sh", "--stable-local-metadata", "--incremental"]
     if args.target_slot:
         cargo.extend(["--target-slot", args.target_slot])
+    revision = checkout_id(iroha)
     rust_before = rust_sources(iroha)
     lib = cargo_artifact(iroha, cargo + ["--", "build", "--release", "--locked", "-p", "norito",
                                          "--lib"], "norito", features={"simd-accel": True})
     rust_after = rust_sources(iroha)
-    revision = run(["git", "rev-parse", "HEAD"], cwd=iroha, stdout=subprocess.PIPE).stdout.strip()
     print(f"Iroha {revision}; crates/norito source SHA-256 {rust_after}", flush=True)
-    if rust_before != rust_after:
-        print(f"Rust crate sources changed during the build from {rust_before} to {rust_after}", flush=True)
+    if rust_before != rust_after or revision != checkout_id(iroha):
+        raise RuntimeError("Rust revision or crate sources changed during the benchmark build")
     deps = lib.parent if lib.parent.name == "deps" else lib.parent / "deps"
     selected = args.archived_compiler or args.makotoc
     makotoc = selected.resolve() if selected else cargo_artifact(

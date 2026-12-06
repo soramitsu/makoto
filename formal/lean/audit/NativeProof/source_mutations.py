@@ -43,3 +43,4 @@ def check_mutations(source, extract, source_name, modules, cases):
                     raise ValueError(f"{name} failed before the expected rejection {broken}: {checked.stdout}")
             if broken is not None:
                 print(f"Mutation rejected by {broken}: {old} -> {new}")
+

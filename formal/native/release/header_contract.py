@@ -94,7 +94,7 @@ def native_check(image, entries, stage):
 
 
 def postcondition(core, fn, name):
-    """Lower the exact matched arms from the two public Core ensures clauses into Lean."""
+    """Lower the exact matched arms of a public frame reader Core postcondition into Lean."""
     clause, = fn['ensures']
     require(clause['origin'] == 'SpecFile', 'expected public header postcondition')
     opened = fn['name']['name'] == 'open_frame'

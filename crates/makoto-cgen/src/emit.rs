@@ -60,7 +60,7 @@ impl Code {
     }
 }
 
-pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId]) -> GenResult<String> {
+pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], library: Option<&BTreeSet<String>>) -> GenResult<String> {
     if program.files.iter().any(|path| {
         path.is_empty()
             || path.contains('\\')
@@ -69,27 +69,6 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId]) ->
         return Err(bad_core(
             Span::DUMMY,
             "expected package-relative Core file paths",
-        ));
-    }
-    let entry = program
-        .entry
-        .and_then(|id| program.fns.get(id.index()).map(|f| (id, f)))
-        .ok_or_else(|| {
-            bad_core(
-                Span::DUMMY,
-                "library packages are not supported in 0.1: missing main::main",
-            )
-        })?;
-    let (entry_id, main) = entry;
-    if main.name != QName::new("main", "main")
-        || !main.params.is_empty()
-        || !main.requires.is_empty()
-        || main.intrinsic.is_some()
-        || !matches!(main.ret, Ty::Unit | Ty::Int(IntTy::U8))
-    {
-        return Err(bad_core(
-            main.span,
-            "expected a parameterless main::main returning () or u8 with no precondition",
         ));
     }
     let mut layout = Layout::new(program);
@@ -256,42 +235,100 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId]) ->
         emitter.block(body)?;
         code.end();
     }
-    code.begin(if cases.is_empty() && host_ops.is_empty() {
-        "int main(void)"
-    } else {
-        "int main(int argc, char **argv)"
-    });
-    if !host_ops.is_empty() { code.line("mk_os_init(argc, argv);"); }
-    for (index, f) in program.fns.iter().enumerate() {
-        if f.intrinsic.is_none() {
-            // Uncalled functions, including #[test] functions, still have internal linkage.
-            code.line(format!("(void)&mk_fn{index};"));
+    if let Some(modules) = library {
+        if !host_ops.is_empty() {
+            return Err(unsupported(Span::DUMMY, "native library using a process-initialized host runtime"));
         }
-    }
-    if !cases.is_empty() {
-        // The checked runtime has a fixed import inventory. Parse the harness
-        // index locally and reject malformed or overflowing selections.
-        code.line("if (argc != 2 || !argv[1][0]) return 2;");
-        code.line("size_t selected = 0;");
-        code.begin("for (const char *p = argv[1]; *p; ++p)");
-        code.line("if (*p < '0' || *p > '9') return 2;");
-        code.line("size_t digit = (size_t)(*p - '0');");
-        code.line("if (selected > (SIZE_MAX - digit) / 10) return 2;");
-        code.line("selected = selected * 10 + digit;");
-        code.end();
-        code.begin("switch (selected)");
-        for (index, id) in cases.iter().enumerate() {
-            code.line(format!("case {index}: (void)mk_fn{}(); return 0;", id.0));
+        // Keep unused source helpers warning-clean under the checked -Werror toolchain.
+        // The private function itself and uncalled helpers can disappear under optimization.
+        code.begin("static __attribute__((unused)) void mk_library_inventory(void)");
+        for (index, func) in program.fns.iter().enumerate() {
+            if func.intrinsic.is_none() {
+                code.line(format!("(void)&mk_fn{index};"));
+            }
         }
-        code.line("default: return 2;");
         code.end();
-    } else if main.ret == Ty::Unit {
-        code.line(format!("(void)mk_fn{}();", entry_id.0));
-        code.line("return 0;");
+        for (index, func) in public_functions(program, modules) {
+            let name = public_symbol(&program.package, &func.name);
+            let declaration = public_signature(&mut layout, func, &name)?;
+            let mut args = Vec::new();
+            for param in &func.params {
+                let id = param.local.0;
+                match param.mode {
+                    ParamMode::Ghost => {}
+                    ParamMode::Ref => {
+                        // The internal C convention predates const-qualified exports.
+                        // Core loans enforce immutability of the referenced value.
+                        let ty = layout.name(&func.locals[param.local.index()].ty, func.span)?;
+                        args.push(format!("({ty} *)v{id}"));
+                    }
+                    _ => args.push(format!("v{id}")),
+                }
+            }
+            let args = args.join(", ");
+            code.begin(&format!("__attribute__((visibility(\"default\"))) {declaration}"));
+            code.line(format!("return mk_fn{index}({args});"));
+            code.end();
+        }
     } else {
-        code.line(format!("return (int)mk_fn{}();", entry_id.0));
+        let entry = program
+            .entry
+            .and_then(|id| program.fns.get(id.index()).map(|f| (id, f)))
+            .ok_or_else(|| {
+                bad_core(
+                    Span::DUMMY,
+                    "library packages are not supported in 0.1: missing main::main",
+                )
+            })?;
+        let (entry_id, main) = entry;
+        if main.name != QName::new("main", "main")
+            || !main.params.is_empty()
+            || !main.requires.is_empty()
+            || main.intrinsic.is_some()
+            || !matches!(main.ret, Ty::Unit | Ty::Int(IntTy::U8))
+        {
+            return Err(bad_core(
+                main.span,
+                "expected a parameterless main::main returning () or u8 with no precondition",
+            ));
+        }
+        code.begin(if cases.is_empty() && host_ops.is_empty() {
+            "int main(void)"
+        } else {
+            "int main(int argc, char **argv)"
+        });
+        if !host_ops.is_empty() { code.line("mk_os_init(argc, argv);"); }
+        for (index, f) in program.fns.iter().enumerate() {
+            if f.intrinsic.is_none() {
+                // Uncalled functions, including #[test] functions, still have internal linkage.
+                code.line(format!("(void)&mk_fn{index};"));
+            }
+        }
+        if !cases.is_empty() {
+            // The checked runtime has a fixed import inventory. Parse the harness
+            // index locally and reject malformed or overflowing selections.
+            code.line("if (argc != 2 || !argv[1][0]) return 2;");
+            code.line("size_t selected = 0;");
+            code.begin("for (const char *p = argv[1]; *p; ++p)");
+            code.line("if (*p < '0' || *p > '9') return 2;");
+            code.line("size_t digit = (size_t)(*p - '0');");
+            code.line("if (selected > (SIZE_MAX - digit) / 10) return 2;");
+            code.line("selected = selected * 10 + digit;");
+            code.end();
+            code.begin("switch (selected)");
+            for (index, id) in cases.iter().enumerate() {
+                code.line(format!("case {index}: (void)mk_fn{}(); return 0;", id.0));
+            }
+            code.line("default: return 2;");
+            code.end();
+        } else if main.ret == Ty::Unit {
+            code.line(format!("(void)mk_fn{}();", entry_id.0));
+            code.line("return 0;");
+        } else {
+            code.line(format!("return (int)mk_fn{}();", entry_id.0));
+        }
+        code.end();
     }
-    code.end();
     let mut algorithms = String::new();
     if needs_utf8 {
         algorithms.push_str(include_str!("utf8.c"));
@@ -320,17 +357,66 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId]) ->
     .join("\n"))
 }
 
-fn signature(
-    layout: &mut Layout<'_>,
-    func: &Func,
-    id: FnId,
-    caches: usize,
-    route: Option<Path>,
-) -> GenResult<String> {
+
+fn public_functions<'a>(
+    program: &'a Program,
+    modules: &'a BTreeSet<String>,
+) -> impl Iterator<Item = (usize, &'a Func)> {
+    program.fns.iter().enumerate().filter(move |(_, f)| {
+        f.public && !f.test && f.intrinsic.is_none() && modules.contains(&f.name.module)
+    })
+}
+
+// Package names can include '-' while C identifiers cannot. Preserve ordinary names
+// and use a separate, fully encoded namespace for every other byte string.
+fn package_component(package: &str) -> String {
+    if package.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return format!("{}{package}", package.len());
+    }
+    let mut encoded = format!("x{}_", package.len());
+    for byte in package.bytes() {
+        write!(encoded, "{byte:02x}").expect("String write");
+    }
+    encoded
+}
+
+fn public_symbol(package: &str, name: &QName) -> String {
+    format!("makoto_{}_{}{}_{}", package_component(package), name.module.len(), name.module, name.name)
+}
+
+fn public_signature(layout: &mut Layout<'_>, func: &Func, name: &str) -> GenResult<String> {
     if matches!(func.ret, Ty::Slice(_)) {
         return Err(unsupported(func.span, "returning a slice"));
     }
     let result = layout.name(&func.ret, func.span)?;
+    let mut params = parameters(layout, func, true)?;
+    if params.is_empty() {
+        params.push("void".into());
+    }
+    Ok(format!("{result} {name}({})", params.join(", ")))
+}
+
+pub(crate) fn library_header(program: &Program, modules: &BTreeSet<String>) -> GenResult<String> {
+    let mut layout = Layout::new(program);
+    let mut declarations = String::new();
+    for (_, func) in public_functions(program, modules) {
+        let signature = public_signature(&mut layout, func, &public_symbol(&program.package, &func.name))?;
+        writeln!(declarations, "{signature};").expect("String write");
+    }
+    // Each library has a separate type table. Qualify its type names so headers from
+    // different packages can be consumed together even when both contain e.g. mk_s0.
+    let prefix = format!("makoto_{}_", package_component(&program.package));
+    let qualify = |line: &str| {
+        line.split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|token| token.strip_prefix("mk_").map_or_else(|| token.to_owned(), |ty| format!("{prefix}{ty}")))
+            .collect::<String>()
+    };
+    let guard = format!("MAKOTO_HEADER_{}", package_component(&program.package));
+    Ok(format!("#ifndef {guard}\n#define {guard}\n{HEADER}{}{}#endif\n",
+        qualify(&layout.definitions), qualify(&declarations)))
+}
+
+fn parameters(layout: &mut Layout<'_>, func: &Func, public: bool) -> GenResult<Vec<String>> {
     let mut params = Vec::new();
     for param in &func.params {
         if param.mode == ParamMode::Ghost {
@@ -349,8 +435,24 @@ fn signature(
         } else {
             ""
         };
-        params.push(format!("{name} {pointer}v{}", param.local.0));
+        let qualifier = if public && param.mode == ParamMode::Ref { "const " } else { "" };
+        params.push(format!("{qualifier}{name} {pointer}v{}", param.local.0));
     }
+    Ok(params)
+}
+
+fn signature(
+    layout: &mut Layout<'_>,
+    func: &Func,
+    id: FnId,
+    caches: usize,
+    route: Option<Path>,
+) -> GenResult<String> {
+    if matches!(func.ret, Ty::Slice(_)) {
+        return Err(unsupported(func.span, "returning a slice"));
+    }
+    let result = layout.name(&func.ret, func.span)?;
+    let mut params = parameters(layout, func, false)?;
     params.extend((0..caches).map(|i| format!("mk_predicate_cache *cache{i}")));
     if route.is_some() {
         params.push("mk_pending_copy *pending".to_owned());
