@@ -9,8 +9,13 @@
    - builds the hero: the kanji becomes an extruded slab that turns toward the pointer and tips
      back as the page scrolls, the dandara hem rises into place, and sakura petals drift
      (makoto-lang.org) or cargo crates float around the kanji (kamotsu.io);
+   - checks the hero's proof card: the contract, the code and its obligations arrive in turn and
+     the seal lands as the slab settles (makoto-lang.org);
    - reveals sections as they enter the viewport, counts the figures up, types the terminal
-     transcripts and draws the chart, the route and the roadmaps;
+     transcripts, seals the closing invitation when its transcript finishes, and draws the
+     charts, the route and the roadmaps;
+   - draws a table marked data-chart="pairs" as paired bars, and plays the parallel-loop
+     schematic (figure.par) for each scenario in its JSON;
    - adds scroll parallax to large background kanji, a marquee of names that runs with the
      scroll, tilt and a foil glare on the Ofuda, magnetic buttons and a reading-progress line.
    Under .still it builds only the static parts (the slab at rest, the crates, the marquee and
@@ -19,9 +24,12 @@
    stays hidden if the script fails; motion.css also shows the hero after 2.5 s on its own.
 
    - plays the explainers beside the steps of a toolchain run, under .still too: there they show
-     the end of the run, and a chosen step, without moving.
-   The explainers' words and data are in the pages. Everything else is found by the pages'
-   existing class names, so the HTML carries no motion markup. */
+     the end of the run, and a chosen step, without moving. Each reserves the height of its
+     tallest state, so playing it never moves the page.
+   The explainers' words and data are in the pages, including the names of their button groups
+   (data-ctl-label, or the heading above). A .hero-side around the banner and the proof card
+   sinks as one with the scroll. Everything else is found by the pages' existing class names,
+   so the HTML carries no motion markup. */
 (() => {
   'use strict';
   const root = document.documentElement;
@@ -155,7 +163,8 @@
       };
       size();
       new ResizeObserver(size).observe(glyph);
-      parallax.push({ el: banner, k: 0.12, sink: true, wideOnly: true });
+      // A .hero-side holding the banner and the proof card sinks as one, so they never meet
+      parallax.push({ el: banner.closest('.hero-side') || banner, k: 0.12, sink: true, wideOnly: true });
       if (site === 'kamotsu') crates(stage);
     }
 
@@ -195,9 +204,44 @@
       });
     }
     hero.classList.add('built');
+
+    // The proof card: CSS plays .pc-play; the count of obligations runs up as its tiles arrive.
+    const card = $('.proof-card', hero);
+    if (card && moving) {
+      const nEl = $('.pc-n', card);
+      const total = nEl ? parseInt(nEl.textContent, 10) || 0 : 0;
+      let timer = 0;
+      const playCard = () => {
+        clearTimeout(timer);
+        card.classList.remove('pc-play');
+        void card.offsetWidth;
+        card.classList.add('pc-play');
+        if (!nEl) return;
+        nEl.textContent = '0';
+        timer = setTimeout(() => {
+          const t0 = performance.now();
+          const step = (now) => {
+            const p = clamp((now - t0) / 560, 0, 1);
+            nEl.textContent = String(Math.round(p * total));
+            if (p < 1) requestAnimationFrame(step);
+          };
+          requestAnimationFrame(step);
+        }, 1050);
+      };
+      playCard();
+      const again = $('.pc-replay', card);
+      if (again) {
+        again.hidden = false;
+        again.addEventListener('click', playCard);
+      }
+    }
   }
 
-  /* Cargo crates around 貨, each a CSS cube labelled with a library packaged for Kamotsu. */
+  /* Cargo crates around 貨, each a CSS cube labelled with a library packaged for Kamotsu. Nothing
+     passes in front of the character: a crate that overlaps it stands at least 240px behind the
+     slab's plane, deeper than any part of the slab reaches when it turns or tips, and a crate in
+     front keeps clear of it, to its right or on the ground below it (kamotsu.io reserves that
+     band under the kanji on wide pages). */
   function crates(stage) {
     const have = $$('#libs .lib a').map((a) => a.textContent.trim());
     const labels = ['sha2', 'norito', 'blake2', 'ed25519', 'base64', 'keccak', 'hex'].filter((l) => have.includes(l));
@@ -205,13 +249,13 @@
     // left and top in hundredths of the kanji's width and height, depth in px, size in hundredths
     // of the width, seconds per turn, tilt
     const spots = [
-      [-6, 6, 90, 15, 28, 18],
-      [92, -4, -140, 17, 36, -14],
-      [88, 74, 160, 12, 22, 24],
-      [2, 80, -180, 15, 32, -20],
-      [44, -16, -300, 11, 44, 12],
-      [108, 34, 40, 9, 20, -26],
-      [26, 102, 80, 8, 26, 30],
+      [-8, 4, -240, 15, 28, 18],
+      [86, -8, -260, 16, 36, -14],
+      [110, 44, 120, 12, 22, 24],
+      [-2, 72, -280, 15, 32, -20],
+      [44, -14, -340, 11, 44, 12],
+      [112, 6, 50, 9, 20, -26],
+      [110, 104, 40, 9, 26, 30],
     ];
     spots.forEach(([x, y, z, s, t, ax], i) => {
       const label = labels[i % labels.length];
@@ -386,6 +430,7 @@
     float.append(ofuda);
     float.dataset.reveal = 'flip';
     float.dataset.tilt = '9';
+    $$('dl > *', ofuda).forEach((e, i) => e.style.setProperty('--i', i));
     const stage = float.parentElement;
     if (stage && stage.classList.contains('ofuda-stage')) parallax.push({ el: stage, k: -0.07 });
   }
@@ -422,6 +467,16 @@
      stage, so CSS transitions do the moving; to jump to a step, the stage takes those classes
      with transitions off (.xp-snap). Under .still nothing plays: the drawing shows the end of
      the run, and choosing a step shows the state after it. */
+  // Name a button group from the page: its own label if the markup gives one, otherwise the
+  // heading it sits under (given an id if it has none).
+  let named = 0;
+  const nameGroup = (group, label, heading) => {
+    if (label) group.setAttribute('aria-label', label);
+    else if (heading) {
+      if (!heading.id) heading.id = `fx-group-${++named}`;
+      group.setAttribute('aria-labelledby', heading.id);
+    }
+  };
   const tweens = new WeakMap();
   // fn(t) for t from 0 to 1 over ms, starting after delay; a later call for el cancels it
   const tween = (el, ms, fn, delay = 0) => {
@@ -476,8 +531,8 @@
       '<div class="xc-core"><span class="xc-lbl">Core</span><span><span class="xc-dg"></span><span class="xc-ell">…</span></span><span class="xc-chg">a different program</span></div>' +
       '<div class="xc-obl"><div class="xc-meter"><span><b class="xc-n">0</b>obligations</span><span><b class="xc-r">0</b>replayed</span></div>' +
       '<div class="xc-groups"></div><div class="xc-foot"><span class="xc-read"></span><span class="xc-key">' +
-      '<span><i class="tk"></i>derived</span><span><i class="tk ev"></i>evidence found</span><span><i class="tk ok"></i>replayed</span></span></div>' +
-      '<div class="xc-seal">誠</div></div><div class="xc-res"><div></div></div>'));
+      '<span><i class="tk"></i></span><span><i class="tk ev"></i></span><span><i class="tk ok"></i></span></span></div>' +
+      '<div class="xc-seal">誠</div><div class="xc-no"><b>誠</b><small>not sealed</small></div></div><div class="xc-res"><div></div></div>'));
     // The loop of the binary search, without its comment, from the source the page shows above
     const impl = $('#file-impl');
     const src = impl ? impl.innerHTML.split('\n') : [];
@@ -492,6 +547,9 @@
         return `<span class="xl${cls}" style="--k:${k}">${line || ' '}</span>`;
       }).join('');
     }
+    // The legend's three words come from the page: obligation generated, evidence found, replayed
+    const legend = Array.isArray(data.legend) && data.legend.length === 3 ? data.legend : ['derived', 'evidence found', 'replayed'];
+    $$('.xc-key > span', stage).forEach((k, j) => k.append(legend[j]));
     $('.xc-file', stage).textContent = data.file;
     $('.xc-files', stage).textContent = `${data.sources} source files`;
     const groups = $('.xc-groups', stage);
@@ -583,6 +641,13 @@
         }
         if (i === 6) return { ms: 900, fail: open.length > 0 };
         return { ms: [scn === 'bug' ? 2300 : 1300, 2000, 1700][i] };
+      },
+      end() {
+        // The page's outcome sentence, or for a refusal what is still open; the seal hangs over
+        // the obligations unstamped.
+        const open = list.filter((o) => o.open);
+        if (data[scn].outcome) say(data[scn].outcome, open.length > 0);
+        else if (open.length) say(`open obligation ${open[0].id}: ${data[scn].claim || data[scn].open}`, true);
       },
     };
   };
@@ -778,24 +843,85 @@
     const run = XP[box.dataset.xp](stage, data, box);
     const cap = make('div', 'xp-cap');
     stage.append(cap);
+    // data-ctl-label on the .xp names the button group (otherwise the side's heading does); each
+    // .xp-out's data-label (`code` in backticks) is its button's words and data-label-aria its
+    // accessible name.
     const ctl = make('div', 'xp-ctl');
     ctl.setAttribute('role', 'group');
-    ctl.setAttribute('aria-label', 'Scenario');
+    nameGroup(ctl, box.dataset.ctlLabel, $('h2, h3', side));
     let scn = outs[0].dataset.scn;
     const buttons = outs.map((o) => {
-      const b = make('button', 'xp-scn', o.dataset.label || o.dataset.scn);
+      const b = make('button', 'xp-scn');
+      String(o.dataset.label || o.dataset.scn).split('`').forEach((part, j) => {
+        if (part) b.append(j % 2 ? make('code', '', part) : part);
+      });
+      if (o.dataset.labelAria) b.setAttribute('aria-label', o.dataset.labelAria);
       b.type = 'button';
       b.dataset.scn = o.dataset.scn;
       ctl.append(b);
       return b;
     });
-    const again = make('button', 'xp-replay', 'Replay');
+    const again = make('button', 'xp-replay', box.dataset.replayLabel || 'Replay');
     again.type = 'button';
     if (moving) ctl.append(again);
     list.before(ctl);
     side.after(stage);
     outs[0].parentElement.setAttribute('aria-live', 'polite');
     box.classList.add('xp-on');
+
+    // Reserve the height of the tallest state, measured by taking every step of every scenario
+    // at once (and every caption), so that playing the run never moves the page. Measured while
+    // idle: at first, once the fonts arrive, and again before or after a run if the width has
+    // changed. Afterwards the stage is put back in the state it showed.
+    let running = false;
+    let measuredAt = -1;
+    let lastUpto = null;
+    const caps = [...steps.map((li, j) => `<span class="xp-cap-n">${j + 1}</span>` + li.innerHTML), ...outs.map((o) => o.innerHTML)];
+    const outsBox = outs[0].parentElement;
+    const reserve = (restore = true) => {
+      const w = stage.clientWidth;
+      if (running || !w || w === measuredAt) return;
+      measuredAt = w;
+      const keep = cap.innerHTML;
+      stage.style.minHeight = '';
+      cap.style.minHeight = '';
+      stage.classList.add('xp-snap');
+      let capH = 0;
+      for (const html of caps) {
+        cap.innerHTML = html;
+        capH = Math.max(capH, cap.offsetHeight);
+      }
+      cap.innerHTML = keep;
+      if (capH) cap.style.minHeight = `${capH}px`;
+      // The outcome shown for each scenario; on narrow screens it sits below the stage
+      outsBox.style.minHeight = '';
+      let outH = 0;
+      for (const o of outs) {
+        for (const p of outs) p.classList.toggle('on', p === o);
+        outH = Math.max(outH, outsBox.offsetHeight);
+      }
+      for (const o of outs) o.classList.toggle('on', o.dataset.scn === scn);
+      if (outH) outsBox.style.minHeight = `${outH}px`;
+      let h = stage.offsetHeight;
+      for (const o of outs) {
+        run.reset(o.dataset.scn);
+        for (let i = 0; i < run.n; i++) {
+          const r = run.at(i, true);
+          h = Math.max(h, stage.offsetHeight);
+          if (r.stop) break;
+        }
+        if (run.end) run.end();
+        stage.classList.add('end');
+        h = Math.max(h, stage.offsetHeight);
+        stage.classList.remove('end');
+      }
+      stage.style.minHeight = `${h}px`;
+      stage.classList.remove('xp-snap');
+      if (!restore) return;
+      if (lastUpto === null) run.reset(scn);
+      else play(Infinity, lastUpto);
+    };
+    new ResizeObserver(() => reserve()).observe(stage);
 
     const status = [];
     const paint = (cur) => {
@@ -814,7 +940,11 @@
     let gen = 0;
     // Steps before `from` take their state at once; the rest, up to `upto`, play in turn
     const play = async (from, upto) => {
+      running = false;
+      reserve(false);
       const g = ++gen;
+      running = true;
+      lastUpto = upto;
       status.length = 0;
       stage.classList.remove('end');
       stage.classList.add('xp-snap');
@@ -839,6 +969,7 @@
       }
       void stage.offsetWidth;
       stage.classList.remove('xp-snap');
+      running = false;
       if (stop || last === run.n - 1) {
         for (let j = last + 1; j < run.n; j++) status[j] = 'skip';
         paint(-1);
@@ -850,6 +981,7 @@
         status[last] = undefined;
         paint(last);
       }
+      reserve();
     };
     const start = (k) => (moving ? play(k || 0, Infinity) : play(Infinity, k ?? Infinity));
     for (const b of buttons) {
@@ -862,6 +994,8 @@
     again.addEventListener('click', () => start());
     steps.forEach((li, k) => li.addEventListener('click', () => start(k)));
     choose();
+    reserve();
+    if (document.fonts) document.fonts.ready.then(() => { measuredAt = -2; reserve(); });
     if (moving) {
       run.reset(scn);
       const io = new IntersectionObserver((entries) => {
@@ -871,6 +1005,329 @@
       }, { threshold: 0.4 });
       io.observe(stage);
     } else start();
+  }
+
+  /* ------------------------------------------------------------------ paired bars
+     A table marked data-chart="pairs" (per row: a label, two timings and their ratio, with the
+     column names in its head) is also drawn as bars. Each pair is drawn to its own scale; the
+     timings count up as the bars grow and the ratio lands last. A second measure draws the
+     ratios on one scale. The table stays in the page for assistive technology, and the display
+     buttons show it in place of the bars. The table's data attributes hold the chart's words:
+     data-views and data-measures ("A · B" button pairs), data-legend (the two series),
+     data-axis-time, data-axis-ratio and data-summary (the drawing's accessible description). */
+  const numOf = (s) => parseFloat(String(s).replace(/,/g, ''));
+  const fmt = (v, like) => {
+    const d = ((/\.(\d+)/.exec(like) || [])[1] || '').length;
+    return v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  };
+  const pair = (s, fallback) => {
+    const a = String(s || '').split('·').map((x) => x.trim()).filter(Boolean);
+    return a.length === 2 ? a : fallback;
+  };
+  const segment = (labels, pick) => {
+    const g = make('div', 'bench-seg');
+    const bs = labels.map((label, k) => {
+      const b = make('button', '', label);
+      b.type = 'button';
+      b.setAttribute('aria-pressed', String(k === 0));
+      b.addEventListener('click', () => {
+        bs.forEach((x, j) => x.setAttribute('aria-pressed', String(j === k)));
+        pick(k);
+      });
+      g.append(b);
+      return b;
+    });
+    return g;
+  };
+  for (const table of $$('table[data-chart=pairs]')) {
+    const heads = $$('thead th', table).map((th) => th.textContent.trim());
+    const rows = $$('tbody tr', table).map((tr) => [$('th', tr), ...$$('td', tr)].map((c) => (c ? c.textContent.trim() : '')));
+    if (heads.length < 4 || !rows.length || rows.some((r) => r.length < 4 || !(numOf(r[1]) > 0) || !(numOf(r[2]) > 0))) continue;
+    const ds = table.dataset;
+    const legend = pair(ds.legend, [heads[1], heads[2]]);
+    const chart = make('div', 'bench');
+    chart.dataset.measure = 'time';
+    if (ds.summary) {
+      chart.setAttribute('role', 'img');
+      chart.setAttribute('aria-label', ds.summary);
+    } else decor(chart);
+    if (table.caption) chart.append(make('p', 'bench-cap', table.caption.textContent.trim()));
+    const key = make('div', 'bench-key');
+    legend.forEach((name, j) => {
+      const k = make('span');
+      k.append(make('i', j ? 'rs' : 'mk'), name);
+      key.append(k);
+    });
+    const axis = make('p', 'bench-axis', ds.axisTime || '');
+    chart.append(key, axis);
+    const vals = [];
+    const top = Math.max(...rows.map((r) => numOf(r[3]) || 0)) || 1;
+    rows.forEach(([label, a, b, x], i) => {
+      const row = make('div', 'bench-row');
+      row.style.setProperty('--i', i);
+      const max = Math.max(numOf(a), numOf(b));
+      const bars = make('div', 'bench-bars');
+      [[heads[1], a, 'mk'], [heads[2], b, 'rs']].forEach(([who, v, cls], j) => {
+        const line = make('div', `bench-bar ${cls}`);
+        line.style.setProperty('--j', j);
+        const track = make('span', 'bench-track');
+        const fill = make('i');
+        fill.style.setProperty('--v', (numOf(v) / max).toFixed(4));
+        track.append(fill);
+        const out = make('b', 'bench-v', v);
+        vals.push([out, v, i, j]);
+        line.append(make('span', 'bench-who', who), track, out);
+        bars.append(line);
+      });
+      const sp = make('div', 'bench-sp');
+      const spTrack = make('span', 'bench-track');
+      const spFill = make('i');
+      spFill.style.setProperty('--v', ((numOf(x) || 0) / top).toFixed(4));
+      spTrack.append(spFill);
+      sp.append(spTrack, make('b', 'bench-v', x));
+      const ratio = make('div', 'bench-x');
+      ratio.append(make('b', '', x), make('small', '', heads[3]));
+      row.append(make('div', 'bench-l', label), bars, sp, ratio);
+      chart.append(row);
+    });
+    const replay = () => {
+      if (!moving) return;
+      chart.classList.remove('in');
+      void chart.offsetWidth;
+      chart.classList.add('in');
+    };
+    const tools = make('div', 'bench-tools');
+    const measure = segment(pair(ds.measures, null) || [heads[1] + ' / ' + heads[2], heads[3]], (k) => {
+      chart.dataset.measure = k ? 'ratio' : 'time';
+      axis.textContent = (k ? ds.axisRatio : ds.axisTime) || '';
+      replay();
+    });
+    const view = segment(pair(ds.views, ['Chart', 'Table']), (k) => {
+      table.classList.toggle('bench-src', !k);
+      chart.hidden = !!k;
+      measure.hidden = !!k;
+    });
+    if (!ds.measures) measure.hidden = true;
+    tools.append(view, measure);
+    table.before(tools);
+    table.after(chart);
+    table.classList.add('bench-src');
+    if (!moving) {
+      chart.classList.add('in');
+      continue;
+    }
+    const show = () => {
+      chart.classList.add('in');
+      for (const [el, v, i, j] of vals) {
+        const target = numOf(v);
+        const unit = v.replace(/^[\d,.]+/, '');
+        const t0 = performance.now() + 150 + i * 160 + j * 100;
+        el.textContent = fmt(0, v) + unit;
+        const step = (now) => {
+          const p = clamp((now - t0) / 1300, 0, 1);
+          el.textContent = p >= 1 ? v : fmt(target * (1 - (1 - p) ** 4), v) + unit;
+          if (p < 1) requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      }
+    };
+    const io = new IntersectionObserver((entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      io.disconnect();
+      show();
+    }, { threshold: 0.3 });
+    io.observe(chart);
+  }
+
+  /* ------------------------------------------------------------------ parallel loop
+     figure.par holds schematic SVGs (.par-svg; the page shows a wide one or, on a narrow screen,
+     a tall one) drawn at their end state, a list of the run's six steps (.par-steps) and, in a
+     JSON script, the scenarios: whether the iterations are independent, whether there is enough
+     work, and what to tell the reader. This adds a button per scenario. Choosing one marks each
+     step passed (.is-ok), failed (.is-no) or skipped (.is-skip) and opens or shuts the gate;
+     under .motion the steps light in turn and the words travel: through the gate and across the
+     lanes together, or one after another along the single track. In each drawing word i starts
+     in the i-th .par-in slot and ends where its .par-chip is drawn. */
+  const parRig = (svg) => {
+    const main = $('.par-main', svg);
+    const chips = $$('.par-chip', svg);
+    if (!main || !chips.length) return null;
+    const ins = $$('.par-in', svg);
+    const pos = chips.map((c) => {
+      const m = /translate\(\s*([-\d.]+)[\s,]+([-\d.]+)\s*\)/.exec(c.getAttribute('transform') || '');
+      return m ? [+m[1], +m[2]] : [0, 0];
+    });
+    const from = chips.map((c, i) => (ins[i] ? [+ins[i].getAttribute('x'), +ins[i].getAttribute('y')] : pos[i]));
+    let pts = null;
+    // Sampled when first needed, from whichever drawing is shown
+    const sample = () => {
+      if (pts) return pts;
+      const at = (path, n) => {
+        const L = path.getTotalLength();
+        return Array.from({ length: n + 1 }, (_, k) => {
+          const p = path.getPointAtLength((L * k) / n);
+          return [p.x, p.y];
+        });
+      };
+      const one = $('.par-one', svg);
+      pts = { main: at(main, 1), lanes: $$('.par-lane', svg).map((p) => at(p, 24)), one: one ? at(one, 32) : null };
+      return pts;
+    };
+    return { svg, chips, pos, from, sample };
+  };
+  // Keyframes at even speed: each offset is the distance travelled so far
+  const frames = (list) => {
+    const d = [0];
+    for (let k = 1; k < list.length; k++) d.push(d[k - 1] + Math.hypot(list[k][0] - list[k - 1][0], list[k][1] - list[k - 1][1]));
+    const total = d[d.length - 1] || 1;
+    return list.map(([x, y], k) => ({ transform: `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)`, offset: d[k] / total }));
+  };
+  for (const fig of $$('figure.par')) {
+    let data = null;
+    try {
+      data = JSON.parse($('.par-data', fig).textContent);
+    } catch (err) {
+      data = null;
+    }
+    const sc = data && Array.isArray(data.scenarios) ? data.scenarios : [];
+    const rigs = $$('.par-svg', fig).map(parRig).filter(Boolean);
+    if (!sc.length || !rigs.length) continue;
+    const steps = $$('.par-steps > li', fig);
+    const ctl = make('div', 'par-ctl');
+    ctl.setAttribute('role', 'group');
+    nameGroup(ctl, fig.dataset.ctlLabel || data.label, fig.closest('section')?.querySelector('h2'));
+    const buttons = sc.map((s) => {
+      const b = make('button', '', s.label);
+      b.type = 'button';
+      b.dataset.key = s.key;
+      ctl.append(b);
+      return b;
+    });
+    const again = make('button', 'par-replay', data.replay || 'Replay');
+    again.type = 'button';
+    if (moving) ctl.append(again);
+    const read = make('p', 'par-read');
+    read.setAttribute('aria-live', 'polite');
+    fig.prepend(ctl);
+    ($('.par-race', fig) || rigs[rigs.length - 1].svg).after(read);
+    let anims = [];
+    let timers = [];
+    let cur = sc[0];
+    // Each step's outcome: the contract always holds; independence, then size, decide the split
+    const verdicts = (s) => {
+      const open = !!(s.independent && s.enough);
+      return ['ok', s.independent ? 'ok' : 'no', !s.independent ? 'skip' : s.enough ? 'ok' : 'no', open ? 'ok' : 'skip', open ? 'ok' : 'skip', 'ok'];
+    };
+    const mark = (k, state) => {
+      const li = steps[k];
+      if (!li) return;
+      for (const c of ['is-now', 'is-ok', 'is-no', 'is-skip']) li.classList.toggle(c, c === 'is-' + state);
+    };
+    const later = (ms, f) => timers.push(setTimeout(f, ms));
+    const travel = (rig, open) => {
+      let P;
+      try {
+        P = rig.sample();
+      } catch (err) {
+        return 0;
+      }
+      if (!rig.svg.getBoundingClientRect().width) return 0;
+      const per = Math.ceil(rig.chips.length / Math.max(1, P.lanes.length));
+      let end = 0;
+      rig.chips.forEach((c, i) => {
+        const w2 = (+c.getAttribute('width') || 0) / 2;
+        const h2 = (+c.getAttribute('height') || 0) / 2;
+        const at = (p) => [p[0] - w2, p[1] - h2];
+        let path;
+        let delay;
+        let ms;
+        if (open && P.lanes.length) {
+          const lane = Math.min(P.lanes.length - 1, Math.floor(i / per));
+          path = [rig.from[i], at(P.main[0]), ...P.lanes[lane].map(at), rig.pos[i]];
+          delay = 900 + (i % per) * 230 + lane * 40;
+          ms = 1250;
+        } else if (P.one) {
+          path = [rig.from[i], at(P.main[0]), ...P.one.map(at), rig.pos[i]];
+          delay = 900 + i * 170;
+          ms = 1150;
+        } else return;
+        end = Math.max(end, delay + ms);
+        anims.push(c.animate(frames(path), { duration: ms, delay, easing: 'cubic-bezier(.45,.05,.3,1)', fill: 'backwards' }));
+      });
+      return end;
+    };
+    const set = (s, animate) => {
+      cur = s;
+      for (const a of anims) a.cancel();
+      for (const t of timers) clearTimeout(t);
+      anims = [];
+      timers = [];
+      const open = !!(s.independent && s.enough);
+      const v = verdicts(s);
+      fig.dataset.scn = s.key;
+      read.textContent = s.read || '';
+      for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.key === s.key));
+      fig.classList.remove('par-go');
+      for (const r of rigs) for (const c of r.chips) c.style.transform = '';
+      if (!animate) {
+        fig.classList.toggle('shut', !open);
+        v.forEach((state, k) => mark(k, state));
+        return;
+      }
+      fig.classList.add('shut');
+      steps.forEach((li, k) => mark(k, null));
+      void fig.offsetWidth;
+      fig.classList.add('par-go');
+      // The checks take a quarter second each; the gate answers after the third
+      [0, 1, 2].forEach((k) => {
+        later(k * 250, () => mark(k, 'now'));
+        later(k * 250 + 230, () => mark(k, v[k]));
+      });
+      later(700, () => fig.classList.toggle('shut', !open));
+      const end = Math.max(...rigs.map((r) => travel(r, open))) || 2900;
+      if (open) {
+        later(750, () => mark(3, 'now'));
+        later(900, () => {
+          mark(3, 'ok');
+          mark(4, 'now');
+        });
+        later(end - 250, () => mark(4, 'ok'));
+      } else {
+        later(750, () => {
+          mark(3, 'skip');
+          mark(4, 'skip');
+        });
+      }
+      later(open ? end - 250 : 900, () => mark(5, 'now'));
+      later(end, () => mark(5, 'ok'));
+    };
+    for (const b of buttons) {
+      b.addEventListener('click', () => set(sc.find((s) => s.key === b.dataset.key) || sc[0], moving));
+    }
+    again.addEventListener('click', () => set(cur, true));
+    if (!moving) {
+      set(cur, false);
+      continue;
+    }
+    // Until it is seen: the words wait at the start, the gate is shut and no step has run.
+    set(cur, false);
+    fig.classList.add('shut');
+    steps.forEach((li, k) => mark(k, null));
+    for (const r of rigs) r.chips.forEach((c, i) => { c.style.transform = `translate(${r.from[i][0]}px,${r.from[i][1]}px)`; });
+    const startIO = new IntersectionObserver((entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      startIO.disconnect();
+      set(cur, true);
+    }, { threshold: 0.35 });
+    // Watch the drawings, not the whole figure: on a phone the figure is taller than the screen
+    for (const r of rigs) startIO.observe(r.svg);
+    new IntersectionObserver(([e]) => {
+      fig.classList.toggle('par-paused', !e.isIntersecting);
+      for (const a of anims) {
+        if (!e.isIntersecting && a.playState === 'running') a.pause();
+        else if (e.isIntersecting && a.playState === 'paused') a.play();
+      }
+    }).observe(fig);
   }
 
   if (!moving) return;
@@ -911,7 +1368,7 @@
     ['main h2', 'reveal', 'wipe'],
     ['.head > p', 'reveal', 'up', { d: '.12s' }],
     ['main .lede', 'reveal', 'up', { d: '.1s' }],
-    ['.note, .limits, .filters, main .command', 'reveal', 'up'],
+    ['.note, .limits, main .command', 'reveal', 'up'],
     ['.pair > .editor, .shell', 'reveal', 'rise'],
     ['.pair > .term, .cmd-grid .term', 'reveal', 'rise', { d: '.12s' }],
     ['.claims, .points', 'stagger', 'right', { gap: 110 }],
@@ -922,9 +1379,12 @@
     ['.names', 'stagger', 'up', { gap: 40, cap: 14 }],
     ['.after, .kamotsu-grid, .makoto-grid', 'stagger', 'up', { gap: 120 }],
     ['.cmds', 'stagger', 'up', { gap: 50, cap: 12, pairs: true }],
-    ['.libs', 'stagger', 'up', { gap: 30, cap: 18 }],
     ['.use', 'stagger', 'rise', { gap: 120 }],
     ['.chart, .route, .road, .tags, main .saw', 'in', ''],
+    ['.glance', 'stagger', 'up', { gap: 110 }],
+    ['.why-grid', 'stagger', 'noren', { gap: 90 }],
+    ['.tour, .par, .faq, .not-yet', 'reveal', 'up'],
+    ['.path', 'stagger', 'right', { gap: 90 }],
   ];
   const marked = (e) => e.matches('[data-reveal],[data-stagger],[data-in]');
   for (const [sel, kind, value, opt = {}] of plan) {
@@ -937,7 +1397,7 @@
       if (kind !== 'reveal') {
         [...e.children].forEach((c, i) => c.style.setProperty('--i', opt.pairs ? i >> 1 : i));
       }
-      if (value === 'rise' || value === 'flip') {
+      if (value === 'rise' || value === 'flip' || value === 'noren') {
         const host = kind === 'stagger' ? e : e.parentElement;
         if (host) host.style.perspective = '1600px';
       }
@@ -975,7 +1435,7 @@
   /* ------------------------------------------------------------------ counters */
   const NUM = /\d+(?:\.\d+)?/g;
   const places = (m) => (m.split('.')[1] || '').length;
-  const counters = $$('.findings b, .chart .num.p b, .ofuda .big').map((el) => {
+  const counters = $$('.findings b, .glance b, .chart .num.p b, .ofuda .big').map((el) => {
     const texts = [];
     const tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     for (let t; (t = tw.nextNode());) {
@@ -1009,7 +1469,8 @@
   for (const c of counters) countIO.observe(c.el);
 
   /* ------------------------------------------------------------------ typed terminals
-     The command types itself out; each line of output follows, and a fresh prompt waits. */
+     Each command types itself out, with any continuation lines; each line of output follows,
+     and a fresh prompt waits. The terminal then gains .done. */
   function splitLines(pre) {
     const lines = [[]];
     (function walk(node, chain) {
@@ -1047,44 +1508,60 @@
     end.append(make('span', 'p', '$'), ' ');
     pre.append('\n', end);
     const caret = decor(make('i', 'caret'));
-    let first = lines.findIndex((l) => l.querySelector('.cmp'));
-    if (first < 1) first = 1;
-    const typed = [];
-    lines.slice(0, first).forEach((ln, i) => {
-      const tw = document.createTreeWalker(ln, NodeFilter.SHOW_TEXT);
-      for (let t; (t = tw.nextNode());) {
-        if (t.parentElement.closest('.p')) continue;
-        typed.push({ ln, t, full: t.data });
-        t.data = '';
+    let more = false; // the last command ended with a backslash and continues on this line
+    const steps = lines.map((ln) => {
+      const typed = [];
+      const cmd = more || !!ln.querySelector('.p');
+      more = cmd && /\\\s*$/.test(ln.textContent);
+      if (cmd) {
+        const tw = document.createTreeWalker(ln, NodeFilter.SHOW_TEXT);
+        for (let t; (t = tw.nextNode());) {
+          if (!t.parentElement.closest('.p')) typed.push({ t, full: t.data });
+        }
+        for (const x of typed) x.t.data = '';
       }
-      if (i === 0) {
+      return { ln, cmd, typed };
+    });
+    if (lines[0]) {
+      lines[0].classList.add('on');
+      lines[0].append(caret);
+    }
+    pre.classList.add('typing');
+    return { pre, steps, end, caret };
+  });
+  async function play(term) {
+    const { pre, steps, end, caret } = term;
+    await wait(600);
+    let after = false; // output has been shown since the last command
+    for (const { ln, cmd, typed } of steps) {
+      if (cmd) {
+        if (after) await wait(380);
+        after = false;
+        ln.classList.add('on');
+        ln.append(caret);
+        for (const { t, full } of typed) {
+          t.after(caret);
+          for (let i = 1; i <= full.length; i++) {
+            t.data = full.slice(0, i);
+            await wait(16 + Math.random() * 40);
+          }
+        }
+        await wait(/\\\s*$/.test(ln.textContent) ? 60 : 420);
+      } else {
+        after = true;
+        await wait((ln.querySelector('.ok') ? 240 : ln.querySelector('.cmp') ? 110 : 60) + Math.random() * 60);
         ln.classList.add('on');
         ln.append(caret);
       }
-    });
-    pre.classList.add('typing');
-    return { pre, lines, first, typed, end, caret };
-  });
-  async function play(term) {
-    const { lines, first, typed, end, caret } = term;
-    await wait(600);
-    for (const { ln, t, full } of typed) {
-      ln.classList.add('on');
-      t.after(caret);
-      for (let i = 1; i <= full.length; i++) {
-        t.data = full.slice(0, i);
-        await wait(16 + Math.random() * 40);
-      }
-    }
-    await wait(420);
-    for (const ln of lines.slice(first)) {
-      await wait((ln.querySelector('.ok') ? 240 : ln.querySelector('.cmp') ? 110 : 60) + Math.random() * 60);
-      ln.classList.add('on');
-      ln.append(caret);
     }
     await wait(300);
     end.classList.add('on');
     end.append(caret);
+    const box = pre.closest('.term');
+    if (box) box.classList.add('done');
+    // The closing invitation takes its seal when its program has run.
+    const cta = pre.closest('.cta');
+    if (cta) cta.classList.add('sealed');
   }
   const typeIO = new IntersectionObserver((entries) => {
     for (const en of entries) {
@@ -1153,31 +1630,6 @@
         );
       });
     }
-  }
-
-  /* ------------------------------------------------------------------ library filter
-     Libraries that appear after a search pop in; a category chip re-deals the whole list. */
-  const libs = $('#libs');
-  if (libs) {
-    let chip = false;
-    document.addEventListener('click', (e) => {
-      if (e.target.closest && e.target.closest('.chip')) {
-        chip = true;
-        setTimeout(() => { chip = false; });
-      }
-    }, true);
-    new MutationObserver((records) => {
-      const items = chip
-        ? $$('.lib:not([hidden])', libs)
-        : [...new Set(records.map((r) => r.target))].filter((li) => li.matches('.lib') && !li.hidden);
-      chip = false;
-      for (const li of items) li.classList.remove('pop');
-      void libs.offsetWidth;
-      items.forEach((li, j) => {
-        li.style.setProperty('--j', j);
-        li.classList.add('pop');
-      });
-    }).observe(libs, { subtree: true, attributes: true, attributeFilter: ['hidden'] });
   }
 
   root.classList.add('ready');

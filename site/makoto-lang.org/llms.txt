@@ -1,0 +1,57 @@
+# Makoto
+
+> Makoto (誠, sincerity) is a systems programming language. You write the specification. A person or an AI agent can supply the implementation and proof annotations. Ordinary compilation checks memory safety, termination and functional correctness against the specification. Version 0.1 targets sequential source programs with fixed-size arrays, borrowed slices and call-scoped scratch buffers.
+
+## For coding agents
+
+- [Public specifications](https://github.com/soramitsu/makoto/blob/master/kotowari/02-specification.md) — Put public function contracts and their examples in the module’s `.spec.mkt` file. Never weaken a contract to make a proof pass. If the requirement needs to change, propose the change to its author.
+- [Inspect an open obligation](https://kamotsu.io/#commands) — Run `kamotsu check` and treat each `K0201` as one item to resolve. Pass the quoted obligation ID to `kamotsu explain` to read the claim and its premises. Revise the implementation or its proof annotations and check again.
+- [Assumption ledger](https://github.com/soramitsu/makoto/blob/master/kotowari/00-charter.md) — Keep `allow_unproven_assumptions = false` under `[verification]` in `Kamotsu.toml`. Do not add `assume` or `axiom`. Assuming `true` in the starter’s main function produced ``error[K0203]: assumption ledger: assume `main::main#s0`: true`` and then `error[K0208]: compilation refused: the package contains unproven assumptions`.
+
+## Create a binary package
+
+- [Install Makoto](https://makoto-lang.org/install/) — Install the compiler and Kamotsu on macOS or Linux. On Windows use WSL.
+- [A tour of Makoto](https://makoto-lang.org/learn/) — Run `kamotsu new hello`, then `cd hello` and `kamotsu run`. The starter prints `hello, world`.
+- [Language, §7 Modules and packages](https://github.com/soramitsu/makoto/blob/master/kotowari/01-language.md) — A binary starts at `src/main.mkt`. Declare a module with `mod cursor;` and put the body in `src/cursor.mkt`. Put its reviewed public contracts and examples in `src/cursor.spec.mkt`. A module can have a `.proof.mkt` companion.
+- [Toolchain, §3 Package manifest](https://github.com/soramitsu/makoto/blob/master/kotowari/05-toolchain.md) — Keep the generated `Kamotsu.toml`. Its `[package]` table names the package, version and edition (`2027`). The starter selects Makoto `0.1.0` and the built-in `makoto-linear/3` proof profile in `[toolchain]`. The `[verification]` table declares the required guarantees. Its `[capabilities]` table grants `io = true` for printing.
+
+## Write a function with a contract
+
+- [Specification and proof](https://github.com/soramitsu/makoto/blob/master/kotowari/02-specification.md) — Callers must establish `requires`. Every return must satisfy `ensures`. The identifier `result` denotes the returned value. For loops, state what stays true with `invariant` and show progress with `decreases`.
+- [Examples and public specifications](https://github.com/soramitsu/makoto/blob/master/kotowari/05-toolchain.md) — For a public function like `advance`, the starter policy requires a companion spec file and examples of an allowed and a forbidden outcome. The helper below is private. Replace `src/main.mkt` with the entire block, then run `kamotsu check` and `kamotsu run`. The program prints `42`.
+
+```makoto
+fn advance(i: usize) -> usize
+    requires i < usize::MAX
+    ensures result == i + 1
+{
+    i + 1
+}
+
+example advance(0) == 1;
+example advance(41) != 41;
+
+fn main() uses io {
+    print_uint(advance(41) as u64);
+    println();
+}
+```
+
+## Check, prove, build and verify
+
+- [Kamotsu commands](https://kamotsu.io/#commands) — In `hello`, run `kamotsu check` after edits. It checks the linked program and replays the proofs. Run `kamotsu prove` to inspect and record proof results in `Kamotsu.lock`.
+- [Native builds](https://makoto-lang.org/install/#native) — On an Apple silicon Mac with Xcode at `/Applications/Xcode.app`, run `kamotsu build --release`. Keep the source, executable, Ofuda certificate and evidence together for verification.
+- [How to verify a release](https://makoto-lang.org/#evidence) — From the source package, run `kamotsu verify target/release/hello.ofuda target/release/hello`. The verifier regenerates the obligations, replays the evidence and compares its rebuilt executable byte for byte.
+- [Charter and trust model](https://github.com/soramitsu/makoto/blob/master/kotowari/00-charter.md) — At stage S0 the kernel checks the proofs. The front end, the obligation generator, the C back end and the system C compiler remain trusted.
+
+## Read a diagnostic
+
+- [Compiler diagnostics](https://github.com/soramitsu/makoto/blob/master/crates/makoto-front/src/codes.rs) — `E0330` means a name could not be resolved. Check its spelling and module. `E0500` means the expected and actual types differ. `E0701` means the package lacks a capability it needs.
+- [A failing postcondition](https://makoto-lang.org/learn/) — `K0201` identifies an open obligation. Give `kamotsu explain` the quoted obligation ID in the message. It shows the claim and the facts in scope. `K0208` reports that compilation stopped. Read the preceding diagnostic to find the cause.
+- [Specification policy](https://github.com/soramitsu/makoto/blob/master/kotowari/05-toolchain.md) — `O0913` means too few proved positive examples. `O0914` means too few proved negative examples. Use a valid input in both. A negative example names an outcome the contract rules out.
+
+## Read working programs
+
+- [Range fill](https://github.com/soramitsu/makoto/tree/master/examples/fill) — Prove that an update preserves every element outside the requested range.
+- [Binary search](https://github.com/soramitsu/makoto/tree/master/examples/search) — Compare the sorted-slice contract with the invariants that narrow the interval.
+- [Roadmap](https://github.com/soramitsu/makoto/blob/master/kotowari/08-roadmap.md) — Heap allocation, generics, source-level threads and the Omoikane and Naobi AI assistants are planned.
