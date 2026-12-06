@@ -554,7 +554,7 @@ cargo test --locked --offline -p kamotsu --lib --test compat --test compat_label
 cargo test --locked --offline -p ukehi
 ```
 
-**With master at `0021320`.** Commit `4ace295` merges master, which had gained the native-proof audits, the Makoto MCP server and the Norito string work, into the qualified commit. On the merged tree 860 tests passed and none failed: the `ofuda`, `ukehi`, `makoto-front`, `makoto-interp`, `makoto-cgen` and `makotoc` suites, and the `kamotsu` unit tests with eighteen integration targets, six maintainer-only audits ignored. Asked to run, the native and Lean qualifications passed again: `replace_and_approval` 13, `kernel_recheck` 2 and `shared_witnesses` 2. The measurements above were not repeated on the merged tree.
+**With master at `aa28a60`.** Commits `4ace295` and `e5116b0` merge master into the qualified commit. Master had gained the native-proof audits, the Makoto MCP server and the Norito string work, and then the corrections to the closure of the milestone 5 and 6 limits. On the merged tree 871 tests passed and none failed: the `ofuda`, `ukehi`, `makoto-front`, `makoto-interp`, `makoto-cgen` and `makotoc` suites, and the `kamotsu` unit tests with nineteen integration targets, the native and Lean qualifications asked to run. Six maintainer-only audits were ignored. The measurements above were not repeated on the merged tree.
 
 These limits remain.
 
