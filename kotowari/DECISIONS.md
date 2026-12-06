@@ -511,8 +511,21 @@ project owner.
   failed with "unrecognized Apple clang resource directory"), so there the native
   qualifications are reported as ignored. An opt-in variable that turns a silent
   skip into a failure was rejected: with the variable unset, an arm64 macOS host
-  without Xcode would still report a pass. The older `require_tools!` skips in other
-  test targets remain and are listed as a follow-up.
+  without Xcode would still report a pass. Every Kamotsu test target follows the rule:
+  the `require_tools!` macro and the tests that printed `SKIP` and returned are gone. A
+  test that needs both Lean and the Xcode tools names both and fails when either is
+  absent; the host-operation tests name Homebrew OpenSSL 3 and the static blst archive
+  the same way. The Xcode tools count as present when recipe `cc-macos-arm64/1` resolves,
+  which is what a build asks, and a refusal is reported with the recipe's reason: a host
+  can hold Xcode's clang and still be refused. A test that had a portable part and a
+  tool-dependent part is two tests, so the portable assertions run on every host. No
+  substitution remains: `tests/native_proofs.rs` released a library in place of the
+  executable on a host without the Xcode tools and reported it under the same test name,
+  and each of its eight release tests is now a library release that runs on every host
+  beside an executable release that is a qualification, both named for their artifact and
+  both checking in the Ofuda which one was released; one test that printed its artifact
+  was rejected, because a pass under one name would still mean either artifact, and the
+  library release, which no host with Xcode ran, was refused for the codec example.
 
 - **D-84. Fix the releasable set before the search.** `update` releases exactly the
   named packages, each a pin of the starting lock. Every other reached pin keeps its

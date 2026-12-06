@@ -3,7 +3,8 @@
 //! dropped from `quot`, the obligations are regenerated, a `div_zero` obligation stays open
 //! and no release is produced.
 //!
-//! Skips with a message when the pinned Lean or the native tools are unavailable.
+//! The tests that need the pinned Lean or the native tools are ignored by default and fail
+//! when they are asked to run without them (`-- --include-ignored` runs everything).
 //! `KAMOTSU_JOBS` is passed through (default 2).
 
 mod common;
@@ -43,13 +44,18 @@ const SCRIPTED: [&str; 4] = [
 
 const OUTPUT: &[u8] = b"-3\n-1\n-3\n1\nundefined\nundefined\nundefined\n";
 
+/// The tests that prove with the kernel of the committed lock, and the one that also
+/// builds the executable, are reported as ignored or as failed on a host without what
+/// they need, and never as passed.
 #[test]
-fn divrem_check_test_build_release_and_verify() {
-    require_tools!();
-    let d = Dir::new("divrem");
-    let pkg = d.path();
-    copy_package(&divrem(), pkg);
+fn qualifications_never_pass_without_their_tools() {
+    assert_lean_and_native_qualifications(&["divrem_check_test_build_release_and_verify"]);
+    assert_lean_qualifications(&["dropping_the_min_by_minus_one_guard_leaves_div_zero_open"]);
+}
 
+/// What every host checks of the package: these commands need neither the kernel nor a
+/// native tool.
+fn check_fmt_lint_and_test(pkg: &Path) {
     let r = run(pkg, &["check"]);
     assert_eq!(r.code, 0, "check: {}", r.summary());
     let r = run(pkg, &["fmt", "--check"]);
@@ -60,6 +66,24 @@ fn divrem_check_test_build_release_and_verify() {
     assert_eq!(r.code, 0, "test: {}", r.summary());
     assert_eq!(r.messages.iter().filter(|m| m["kind"] == "test").count(), 2);
     assert_eq!(r.messages.iter().filter(|m| m["kind"] == "example").count(), 7);
+}
+
+#[test]
+fn divrem_check_fmt_lint_and_test() {
+    let d = Dir::new("divrem-portable");
+    copy_package(&divrem(), d.path());
+    check_fmt_lint_and_test(d.path());
+}
+
+#[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn divrem_check_test_build_release_and_verify() {
+    require_lean_and_native_tools();
+    let d = Dir::new("divrem");
+    let pkg = d.path();
+    copy_package(&divrem(), pkg);
+
+    check_fmt_lint_and_test(pkg);
     let r = run(pkg, &["test", "--native"]);
     assert_eq!(r.code, 0, "test --native: {}", r.summary());
     assert!(!r.has_error("K0505") && !r.messages.iter().any(|m| m["code"] == "K0506"), "{}", r.summary());
@@ -125,8 +149,9 @@ fn divrem_check_test_build_release_and_verify() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
 fn dropping_the_min_by_minus_one_guard_leaves_div_zero_open() {
-    require_tools!();
+    require_lean();
     let d = Dir::new("divrem-guard");
     let pkg = d.path();
     copy_package(&divrem(), pkg);

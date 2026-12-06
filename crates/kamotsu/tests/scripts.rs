@@ -8,9 +8,17 @@ mod common;
 
 use common::*;
 
+/// The test runs committed scripts in the Lean producer: it is reported as ignored or as
+/// failed on a host without Lean, and never as passed.
 #[test]
+fn the_qualification_never_passes_without_lean() {
+    assert_lean_qualifications(&["scripts_stale_scripts_and_a_native_decision_procedure"]);
+}
+
+#[test]
+#[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
 fn scripts_stale_scripts_and_a_native_decision_procedure() {
-    require_tools!();
+    require_lean();
     let d = Dir::new("scripts");
     let pkg = d.path();
     copy_package(&transfer(), pkg);

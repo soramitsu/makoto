@@ -2,7 +2,8 @@
 //! `kotowari/06-bootstrap.md` §4), its two rejection fixtures, reproducibility (§5 item 4),
 //! and the atomicity of a release (`kotowari/05-toolchain.md` §2).
 //!
-//! Skips with a message when the pinned Lean or the native tools are unavailable.
+//! The tests that need the pinned Lean or the native tools are ignored by default and fail
+//! when they are asked to run without them (`-- --include-ignored` runs everything).
 
 mod common;
 
@@ -18,13 +19,20 @@ fn release_files(pkg: &Path) -> (Vec<u8>, Vec<u8>) {
     (read(&rel.join("transfer")), read(&rel.join("transfer.ofuda")))
 }
 
+/// The tests that release the package are reported as ignored or as failed on a host
+/// without Lean or without the native tools, and never as passed.
 #[test]
-fn transfer_check_test_build_release_and_verify() {
-    require_tools!();
-    let d = Dir::new("transfer");
-    let pkg = d.path();
-    copy_package(&transfer(), pkg);
+fn release_qualifications_never_pass_without_lean_and_the_native_tools() {
+    assert_lean_and_native_qualifications(&[
+        "transfer_check_test_build_release_and_verify",
+        "the_stock_producer_is_deterministic",
+        "a_debit_before_the_failure_return_is_refused_and_keeps_the_earlier_release",
+    ]);
+}
 
+/// What every host checks of the package: these commands need neither the kernel nor a
+/// native tool.
+fn check_fmt_lint_and_test(pkg: &Path) {
     let r = kamotsu(pkg, &["check"]);
     assert_eq!(r.code, 0, "check: {}", r.summary());
     let r = kamotsu(pkg, &["fmt", "--check"]);
@@ -35,6 +43,24 @@ fn transfer_check_test_build_release_and_verify() {
     assert_eq!(r.code, 0, "test: {}", r.summary());
     assert_eq!(r.messages.iter().filter(|m| m["kind"] == "test").count(), 2);
     assert_eq!(r.messages.iter().filter(|m| m["kind"] == "example").count(), 4);
+}
+
+#[test]
+fn transfer_check_fmt_lint_and_test() {
+    let d = Dir::new("transfer-portable");
+    copy_package(&transfer(), d.path());
+    check_fmt_lint_and_test(d.path());
+}
+
+#[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn transfer_check_test_build_release_and_verify() {
+    require_lean_and_native_tools();
+    let d = Dir::new("transfer");
+    let pkg = d.path();
+    copy_package(&transfer(), pkg);
+
+    check_fmt_lint_and_test(pkg);
     let r = kamotsu(pkg, &["test", "--native"]);
     assert_eq!(r.code, 0, "test --native: {}", r.summary());
     assert!(!r.has_error("K0505") && !r.messages.iter().any(|m| m["code"] == "K0506"), "{}", r.summary());
@@ -99,8 +125,9 @@ fn transfer_check_test_build_release_and_verify() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn the_stock_producer_is_deterministic() {
-    require_tools!();
+    require_lean_and_native_tools();
     // Reproducibility (b): with no evidence cache, two productions give byte-identical
     // evidence and therefore a byte-identical Ofuda.
     let (a, b) = (Dir::new("det-a"), Dir::new("det-b"));
@@ -126,8 +153,9 @@ fn the_stock_producer_is_deterministic() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn a_debit_before_the_failure_return_is_refused_and_keeps_the_earlier_release() {
-    require_tools!();
+    require_lean_and_native_tools();
     let d = Dir::new("debit-first");
     let pkg = d.path();
     copy_package(&transfer(), pkg);
@@ -157,7 +185,6 @@ fn a_debit_before_the_failure_return_is_refused_and_keeps_the_earlier_release() 
 
 #[test]
 fn passing_the_same_balance_twice_is_a_loan_error() {
-    require_tools!();
     let d = Dir::new("same-balance");
     let pkg = d.path();
     copy_package(&transfer(), pkg);

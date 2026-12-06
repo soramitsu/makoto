@@ -2,7 +2,9 @@
 //! one release of `examples/transfer`, plus the verifier policy and the *source-proof replay
 //! passed* outcome. Every tampering must be refused at the stated point.
 //!
-//! Skips with a message when the pinned Lean or the native tools are unavailable.
+//! The tests that tamper with the release need the pinned Lean (the committed lock of the
+//! package selects it) and the native tools: they are ignored by default and fail when they
+//! are asked to run without either. The two refusals that precede every proof run everywhere.
 
 mod common;
 
@@ -70,9 +72,30 @@ fn refused_at(r: &Run, step: u8) {
     assert_eq!(first.as_deref(), Some(step.to_string().as_str()), "{}", r.summary());
 }
 
+/// The tests of the shared release are reported as ignored or as failed on a host without
+/// Lean or without the native tools, and never as passed.
 #[test]
+fn release_qualifications_never_pass_without_lean_and_the_native_tools() {
+    assert_lean_and_native_qualifications(&[
+        "an_unmodified_release_is_accepted_and_the_outcomes_are_distinct",
+        "an_obligation_removed_from_the_ofuda",
+        "a_non_canonical_ofuda",
+        "stage_entry_point_and_toolchain_identities_edited",
+        "a_native_tool_identity_edited",
+        "one_byte_of_the_executable_changed",
+        "evidence_for_one_goal_presented_for_an_inequivalent_goal",
+        "evidence_whose_envelope_names_another_goal",
+        "a_spec_changed_after_the_ofuda_was_written",
+        "an_assume_or_axiom_anywhere_in_the_package",
+        "a_stale_lock_under_locked",
+        "a_stricter_verifier_policy_refuses",
+    ]);
+}
+
+#[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn an_unmodified_release_is_accepted_and_the_outcomes_are_distinct() {
-    require_tools!();
+    require_lean_and_native_tools();
     let (_d, o, a) = release_copy("accept");
     let pkg = &released().pkg;
     let r = verify_cli(pkg, &o, &a, &[]);
@@ -87,8 +110,9 @@ fn an_unmodified_release_is_accepted_and_the_outcomes_are_distinct() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn an_obligation_removed_from_the_ofuda() {
-    require_tools!();
+    require_lean_and_native_tools();
     let (_d, o, a) = release_copy("removed");
     let mut v = ofuda_json(&o);
     v["obligations"].as_array_mut().unwrap().remove(3);
@@ -99,8 +123,9 @@ fn an_obligation_removed_from_the_ofuda() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn a_non_canonical_ofuda() {
-    require_tools!();
+    require_lean_and_native_tools();
     let (_d, o, a) = release_copy("noncanonical");
     let bytes = std::fs::read(&o).unwrap();
     let text = String::from_utf8(bytes).unwrap();
@@ -123,8 +148,9 @@ fn a_non_canonical_ofuda() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn stage_entry_point_and_toolchain_identities_edited() {
-    require_tools!();
+    require_lean_and_native_tools();
     let (_d, o, a) = release_copy("identity");
     let orig = ofuda_json(&o);
     for (field, edit) in [
@@ -143,8 +169,9 @@ fn stage_entry_point_and_toolchain_identities_edited() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn a_native_tool_identity_edited() {
-    require_tools!();
+    require_lean_and_native_tools();
     let (_d, o, a) = release_copy("tool");
     let mut v = ofuda_json(&o);
     v["codegen"]["tools"]["cc"]["version"] = json!("Apple clang version 99.0.0");
@@ -155,8 +182,9 @@ fn a_native_tool_identity_edited() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn one_byte_of_the_executable_changed() {
-    require_tools!();
+    require_lean_and_native_tools();
     let (_d, o, a) = release_copy("byte");
     let mut bytes = std::fs::read(&a).unwrap();
     let i = bytes.len() / 2;
@@ -203,8 +231,9 @@ fn two_goals(o: &Path) -> (usize, usize) {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn evidence_for_one_goal_presented_for_an_inequivalent_goal() {
-    require_tools!();
+    require_lean_and_native_tools();
     let (_d, o, a) = release_copy("swap-kernel");
     let (t, s) = two_goals(&o);
     // The envelope is rebound to the target goal: only the kernel can refuse it.
@@ -217,8 +246,9 @@ fn evidence_for_one_goal_presented_for_an_inequivalent_goal() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn evidence_whose_envelope_names_another_goal() {
-    require_tools!();
+    require_lean_and_native_tools();
     let (_d, o, a) = release_copy("swap-envelope");
     let (t, s) = two_goals(&o);
     substitute_evidence(&o, t, s, false);
@@ -230,8 +260,9 @@ fn evidence_whose_envelope_names_another_goal() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn a_spec_changed_after_the_ofuda_was_written() {
-    require_tools!();
+    require_lean_and_native_tools();
     let (_d, o, a) = release_copy("spec-changed");
     let pkg = Dir::new("spec-changed-pkg");
     copy_package(&released().pkg, pkg.path());
@@ -245,8 +276,9 @@ fn a_spec_changed_after_the_ofuda_was_written() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn an_assume_or_axiom_anywhere_in_the_package() {
-    require_tools!();
+    require_lean_and_native_tools();
     let (_d, o, a) = release_copy("ledger");
     for (what, file, from, to) in [
         ("assume in an uncalled helper", "src/main.mkt", "#[test]\nfn insufficient", "fn helper() {\n    assume false;\n}\n\n#[test]\nfn insufficient"),
@@ -268,7 +300,6 @@ fn an_assume_or_axiom_anywhere_in_the_package() {
 
 #[test]
 fn verified_codegen_is_refused_by_the_release_build() {
-    require_tools!();
     let pkg = Dir::new("verified-codegen");
     copy_package(&transfer(), pkg.path());
     edit(&pkg.path().join("Kamotsu.toml"), "verified_codegen = false", "verified_codegen = true");
@@ -280,7 +311,6 @@ fn verified_codegen_is_refused_by_the_release_build() {
 
 #[test]
 fn a_function_using_io_without_the_capability() {
-    require_tools!();
     let pkg = Dir::new("no-io");
     copy_package(&transfer(), pkg.path());
     edit(&pkg.path().join("Kamotsu.toml"), "[capabilities]\nio = true\n", "");
@@ -290,8 +320,9 @@ fn a_function_using_io_without_the_capability() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn a_stale_lock_under_locked() {
-    require_tools!();
+    require_lean_and_native_tools();
     let pkg = Dir::new("stale-lock");
     copy_package(&released().pkg, pkg.path());
     // The lock written by the release is current: --locked passes its comparison...
@@ -308,8 +339,9 @@ fn a_stale_lock_under_locked() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn a_stricter_verifier_policy_refuses() {
-    require_tools!();
+    require_lean_and_native_tools();
     let (d, o, a) = release_copy("policy");
     let policy = d.path().join("Kotowari.toml");
     std::fs::write(&policy, "[specification]\npositive_examples = 3\n").unwrap();

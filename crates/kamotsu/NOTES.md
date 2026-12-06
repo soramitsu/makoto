@@ -261,8 +261,10 @@ open for reason `inconclusive` (and 1 as soon as one is open for another reason)
 
 `RUSTC_WRAPPER= CARGO_TARGET_DIR=target/K cargo test -p kamotsu -p makotoc -p harae --offline`
 (12 minutes on a 16-core host with a warm evidence cache, 28 minutes after a toolchain change
-empties it; 42 tests; the end-to-end tests skip with `SKIP …` when the pinned
-Lean or the Xcode tools of the recipe are missing).
+empties it; 42 tests). A test that needs the pinned Lean, the Xcode tools of the recipe,
+Homebrew OpenSSL 3 or a static blst archive is ignored by default with that requirement as
+its reason; `-- --include-ignored` runs it, and it fails on a host without the prerequisite
+(D-83). No test returns early because a prerequisite is missing.
 
 - `src/**` unit tests: identity inputs, package loading on one snapshot (and its refusals),
   atomic publication, verify step 1 and outcome codes, harness generation and rendering.

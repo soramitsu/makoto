@@ -27,11 +27,12 @@
 //! For example `cargo test -p kamotsu --test soundness front_end::`.
 //!
 //! Environment: `KAMOTSU_JOBS` (default 2 here; other engineers prove on the same host),
-//! `KAMOTSU_KEEP_TEST_DIRS`. The proving tests skip with a message when the pinned Lean or the
-//! native tools of the recipe are unavailable. Every `kamotsu` invocation that touches the
-//! kernel first authenticates the 2.5 GB Lean distribution by digest; the root `Cargo.toml`
-//! builds `sha2` optimised even in the dev profile (`[profile.dev.package.sha2]`), which makes
-//! that seconds rather than minutes per invocation.
+//! `KAMOTSU_KEEP_TEST_DIRS`. The proving tests need the pinned Lean, and those that release also
+//! the native tools of the recipe: they are ignored by default and fail when they are asked to
+//! run without them (`-- --include-ignored` runs everything). Every `kamotsu` invocation that
+//! touches the kernel first authenticates the 2.5 GB Lean distribution by digest; the root
+//! `Cargo.toml` builds `sha2` optimised even in the dev profile (`[profile.dev.package.sha2]`),
+//! which makes that seconds rather than minutes per invocation.
 
 mod common;
 
@@ -297,6 +298,37 @@ fn refute(pkg: &Path, id: &str, how: Refute) {
     }
 }
 
+// ---- the tests that need a tool -------------------------------------------------------
+
+/// The proving tests are reported as ignored or as failed on a host without Lean, and those
+/// that release also on a host without the native tools. None is reported as passed.
+#[test]
+fn proving_qualifications_never_pass_without_their_tools() {
+    assert_lean_qualifications(&[
+        "open::row01_lie_used_to_justify_unreachable",
+        "open::row02_loop_head_resets_the_measure_variable",
+        "open::row05_refined_components_owe_their_refinement_where_they_are_built",
+        "open::row06_lemma_self_call_with_an_equal_measure_inside_assert_by",
+        "open::row07_nat_binders_range_over_non_negative_integers",
+        "open::row08_negative_examples_with_ill_formed_outcomes",
+        "open::row11_int_subtraction_is_not_truncated",
+        "open::row12_seq_nat_with_a_negative_element",
+        "open::row22_requires_is_not_assumed_for_its_own_definedness",
+        "open::row23_comparison_chains_are_strict",
+        "admission::row13_raw_measure_increase_hidden_by_the_rank",
+        "admission::row14_non_descending_self_call_in_an_unused_let",
+        "admission::row15_non_descending_self_call_in_a_wildcard_scrutinee",
+    ]);
+    assert_lean_and_native_qualifications(&[
+        "evidence::row10_a_proof_term_of_the_goal_definitions_type",
+        "accepted::row16_self_call_under_a_bounded_existential",
+        "accepted::row19_spec_id_has_exactly_one_result_refinement_goal",
+        "accepted::row20_empty_main_with_no_capabilities",
+        "accepted::row21_join_records_that_the_returning_arm_was_not_taken",
+        "accepted::row24_wildcard_free_byte_match_has_a_raw_carrier_fallback",
+    ]);
+}
+
 // ---- refused by the front end ----------------------------------------------------------
 
 /// `kamotsu check` fails with exactly one error, `code`, whose message says `says`; the
@@ -343,6 +375,15 @@ mod front_end {
     #[test]
     fn row17_unused_constant_with_a_false_refinement_in_an_empty_repeat() {
         refused_by_front_end("unused_refined_empty_constant", "E0472", "does not satisfy the refinement predicate of `main::Pos`");
+    }
+
+    /// Row 8, the half every host checks (its well-formedness goals are
+    /// `open::row08_negative_examples_with_ill_formed_outcomes`): for a machine-word result
+    /// type the out-of-range outcome of a negative example cannot be written at all.
+    /// `example small(1) != 300;` at `u8` is a literal-range error, before any goal.
+    #[test]
+    fn row08_negative_example_with_a_word_outcome_out_of_range() {
+        refused_by_front_end("negative_example_word_out_of_range", "E0501", "literal `300` is out of the range of `u8`");
     }
 
     /// Row: a `While` whose head always returns, with a non-empty source body → front end: the
@@ -420,8 +461,9 @@ mod open {
     /// the generated `Return`. The `unreachable` is proved from `lie`'s summary; `lie`'s own
     /// postcondition is the goal `False` and stays open.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row01_lie_used_to_justify_unreachable() {
-        require_tools!();
+        require_lean();
         let d = package("lie_justifies_unreachable");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "K0201");
@@ -442,8 +484,9 @@ mod open {
     /// Row: a loop whose head assigns the variable its measure reads → `termination`, the
     /// measure compared between pre-head states.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row02_loop_head_resets_the_measure_variable() {
-        require_tools!();
+        require_lean();
         let d = package("loop_head_resets_measure");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "K0201");
@@ -459,8 +502,9 @@ mod open {
     /// Row: constructing a struct, array or `Some` with an out-of-range refined component,
     /// then using its `wf` → `refinement` at the construction.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row05_refined_components_owe_their_refinement_where_they_are_built() {
-        require_tools!();
+        require_lean();
         let d = package("refined_component_construction");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "K0201");
@@ -492,8 +536,9 @@ mod open {
     /// Row: a lemma that calls itself with an equal measure inside an `assert … by` block →
     /// `termination`.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row06_lemma_self_call_with_an_equal_measure_inside_assert_by() {
-        require_tools!();
+        require_lean();
         let d = package("lemma_equal_measure_in_assert_by");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "K0201");
@@ -513,8 +558,9 @@ mod open {
     /// Row: `exists |n: nat| n < 0`; a negative witness for a `nat` binder → `assert` open
     /// (typed binders).
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row07_nat_binders_range_over_non_negative_integers() {
-        require_tools!();
+        require_lean();
         let d = package("nat_binder_witnesses");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "K0201");
@@ -533,11 +579,9 @@ mod open {
     /// Row: a negative example whose outcome changes a slice's length or is out of the result
     /// type's range → `example` well-formedness goal.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row08_negative_examples_with_ill_formed_outcomes() {
-        // For a machine-word result type the out-of-range outcome cannot be written at all:
-        // `example small(1) != 300;` at `u8` is a literal-range error (before any goal).
-        refused_by_front_end("negative_example_word_out_of_range", "E0501", "literal `300` is out of the range of `u8`");
-        require_tools!();
+        require_lean();
         let d = package("negative_example_shape");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "K0201");
@@ -566,8 +610,9 @@ mod open {
     /// Row: `assert 0 - 1 == 0;` over `int` → `assert` open (literals are ascribed their
     /// carrier).
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row11_int_subtraction_is_not_truncated() {
-        require_tools!();
+        require_lean();
         let d = package("int_literal_subtraction");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "K0201");
@@ -584,8 +629,9 @@ mod open {
     /// `Seq<nat>` instantiated with its result → `refinement` at the `push` coercion, and at the
     /// function's result obligation.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row12_seq_nat_with_a_negative_element() {
-        require_tools!();
+        require_lean();
         let d = package("seq_nat_push_negative");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "K0201");
@@ -609,8 +655,9 @@ mod open {
     /// Row: `requires 1 / x == 1` with no other clause → `spec_wf` open (a clause is not
     /// assumed for its own definedness).
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row22_requires_is_not_assumed_for_its_own_definedness() {
-        require_tools!();
+        require_lean();
         let d = package("requires_own_definedness");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "K0201");
@@ -626,8 +673,9 @@ mod open {
 
     /// Row: `1 < 0 < (1 / 0)` in a contract → `spec_wf` open (chains are strict).
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row23_comparison_chains_are_strict() {
-        require_tools!();
+        require_lean();
         let d = package("strict_comparison_chain");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "K0201");
@@ -694,8 +742,9 @@ mod admission {
     /// Row: a recursive spec function whose raw measure goes from `(x, y)` to
     /// `(x + 1, y - 1)` with `x <= -2` → definition rejected (raw decrease not provable).
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row13_raw_measure_increase_hidden_by_the_rank() {
-        require_tools!();
+        require_lean();
         let d = package("raw_measure_increase");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "W0003");
@@ -714,8 +763,9 @@ mod admission {
     /// f(n - 1) } }` → `termination` goal for `f(n)`, one per syntactic self-call; the emitted
     /// definition, which keeps the `let`, is rejected at admission.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row14_non_descending_self_call_in_an_unused_let() {
-        require_tools!();
+        require_lean();
         let d = package("self_call_in_unused_let");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "W0003");
@@ -737,8 +787,9 @@ mod admission {
     /// f(n - 1) } } }` → `termination` goal for `f(n)`, independently of the rendering; the
     /// emitted definition, which binds the scrutinee, is rejected at admission.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
     fn row15_non_descending_self_call_in_a_wildcard_scrutinee() {
-        require_tools!();
+        require_lean();
         let d = package("self_call_in_wildcard_scrutinee");
         let pkg = d.path();
         compiler_refuses_after_front_end(pkg, "W0003");
@@ -800,8 +851,9 @@ mod evidence {
     /// Saniwa supplies the statement `G1` and the kernel refuses both (`W0007`), through its
     /// library API and through `kamotsu verify`; the genuine evidence is accepted.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
     fn row10_a_proof_term_of_the_goal_definitions_type() {
-        require_tools!();
+        require_lean_and_native_tools();
         let name = "proof_term_of_goal_type";
         let d = package(name);
         let pkg = d.path();
@@ -880,8 +932,9 @@ mod accepted {
     /// → accepted: the call's `termination` goal has the range hypothesis, and so does the
     /// emitted definition.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
     fn row16_self_call_under_a_bounded_existential() {
-        require_tools!();
+        require_lean_and_native_tools();
         let d = accepted_end_to_end("range_hypothesis_in_quantifier", &[("main::any#d.termination.1", "termination")]);
         let (_p, g) = generated(d.path());
         let s = statement(&g, "main::any#d.termination.1");
@@ -895,8 +948,9 @@ mod accepted {
     /// Row: `spec fn id(x: u8) -> u8 { x }` → accepted, with exactly one result `refinement`
     /// goal.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
     fn row19_spec_id_has_exactly_one_result_refinement_goal() {
-        require_tools!();
+        require_lean_and_native_tools();
         let d = accepted_end_to_end("spec_id_result_refinement", &[("main::id#d.refinement.1", "refinement")]);
         let (_p, g) = generated(d.path());
         let o = &g.obligations.list[0];
@@ -906,8 +960,9 @@ mod accepted {
     /// Row: `fn main() {}` with an empty capability grant → accepted (an intrinsic's record
     /// uses no capability; its effect is charged at call sites).
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
     fn row20_empty_main_with_no_capabilities() {
-        require_tools!();
+        require_lean_and_native_tools();
         let d = accepted_end_to_end("empty_main_no_capabilities", &[]);
         let a = k(d.path(), &["audit"]);
         assert_eq!(a.code, 0, "audit: {}", a.summary());
@@ -922,16 +977,18 @@ mod accepted {
 
     /// Row: `if b { return; } assert !b;` → accepted (completeness of joins).
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
     fn row21_join_records_that_the_returning_arm_was_not_taken() {
-        require_tools!();
+        require_lean_and_native_tools();
         accepted_end_to_end("join_excludes_returning_arm", &[("main::early#s2.assert.1", "assert")]);
     }
 
     /// Row: a match listing all 256 values of a `u8` in a spec function → accepted, with the
     /// raw-carrier fallback arm in its rendering.
     #[test]
+    #[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
     fn row24_wildcard_free_byte_match_has_a_raw_carrier_fallback() {
-        require_tools!();
+        require_lean_and_native_tools();
         let d = accepted_end_to_end("byte_match_fallback", &[]);
         let (_p, g) = generated(d.path());
         let def = g.bundle.defs.lines().skip_while(|l| !l.contains("sf_byte")).collect::<Vec<_>>().join("\n");

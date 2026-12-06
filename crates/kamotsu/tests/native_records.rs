@@ -2,7 +2,8 @@
 //! every test and every example gets exactly one native record, with `passed` — and
 //! `skipped` when it was not run natively (`K0506`), which never counts as agreeing.
 //!
-//! Skips with a message when the native tools (or the pinned Lean) are unavailable.
+//! The test needs the native tools: it is ignored by default and fails when it is asked to
+//! run without them.
 
 mod common;
 
@@ -16,8 +17,14 @@ const CALC: &str = "pub fn id(x: u64) -> u64 {\n    x\n}\n";
 const CALC_SPEC: &str = "spec fn two() -> u64 {\n    2\n}\n\npub fn id(x: u64) -> u64\n    ensures result == x;\n\nexample id(5) == 5;\nexample id(two()) != 3;\n";
 
 #[test]
+fn the_qualification_never_passes_without_the_native_tools() {
+    assert_native_qualifications(&["every_native_test_and_example_has_one_record"]);
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn every_native_test_and_example_has_one_record() {
-    require_tools!();
+    require_native_tools();
     let d = Dir::new("native-records");
     let pkg = d.path();
     std::fs::create_dir_all(pkg.join("src")).unwrap();

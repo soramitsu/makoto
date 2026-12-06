@@ -16,13 +16,14 @@ fn package(d: &Dir) {
     std::fs::write(d.path().join("src/main.mkt"), MAIN).unwrap();
 }
 
-#[test]
-fn the_bounds_check_precedes_the_right_hand_side_everywhere() {
-    let d = Dir::new("order");
-    package(&d);
+fn load(d: &Dir) -> kamotsu::Package {
+    kamotsu::load(d.path()).unwrap_or_else(|e| panic!("{:?}", e.diagnostics.iter().map(|x| &x.message).collect::<Vec<_>>()))
+}
 
+/// The identity of the open `bounds` obligation, after checking its place in Core.
+fn bounds_obligation(d: &Dir) -> String {
     // Core: the BoundsCheck's site precedes the call of print_bool.
-    let pkg = kamotsu::load(d.path()).unwrap_or_else(|e| panic!("{:?}", e.diagnostics.iter().map(|x| &x.message).collect::<Vec<_>>()));
+    let pkg = load(d);
     let p = pkg.program();
     let main = p.func(p.entry.unwrap());
     let mut bounds = None;
@@ -40,6 +41,14 @@ fn the_bounds_check_precedes_the_right_hand_side_everywhere() {
     let g = kamotsu::prove::generate(&pkg).unwrap();
     let pos = |pred: &dyn Fn(&str) -> bool| g.obligations.list.iter().position(|o| pred(&o.id));
     assert!(pos(&|x| x == id).is_some(), "obligation {id} is generated");
+    id
+}
+
+#[test]
+fn the_bounds_check_precedes_the_right_hand_side_in_core_the_compiler_and_the_interpreter() {
+    let d = Dir::new("order");
+    package(&d);
+    let id = bounds_obligation(&d);
 
     for args in [&["check"][..], &["run"], &["build"], &["test"], &["build", "--release", "--native-proofs"]] {
         let run = kamotsu(d.path(), args);
@@ -53,14 +62,28 @@ fn the_bounds_check_precedes_the_right_hand_side_everywhere() {
     assert!(!d.path().join("target/release").exists());
 
     let mut output = Vec::new();
-    let run = makoto_interp::Interpreter::new(p).unwrap().run_entry(&mut output).unwrap();
+    let run = makoto_interp::Interpreter::new(load(&d).program()).unwrap().run_entry(&mut output).unwrap();
     let makoto_interp::Outcome::Fault(fault) = run.run.outcome else {
         panic!("expected a bounds fault: {run:?}");
     };
     assert!(output.is_empty());
     assert_eq!(fault.id(), id);
+}
 
-    require_tools!();
+/// The checked native component is reported as ignored or as failed on a host without the
+/// native tools, and never as passed.
+#[test]
+fn the_native_qualification_never_passes_without_the_native_tools() {
+    assert_native_qualifications(&["the_checked_native_component_faults_at_the_bounds_check_first"]);
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn the_checked_native_component_faults_at_the_bounds_check_first() {
+    require_native_tools();
+    let d = Dir::new("order-native");
+    package(&d);
+    let id = bounds_obligation(&d);
     let out = std::process::Command::new(build_checked_component(d.path(), false)).output().unwrap();
     assert_eq!(out.status.code(), Some(101));
     assert!(out.stdout.is_empty());

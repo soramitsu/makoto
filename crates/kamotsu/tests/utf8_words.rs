@@ -126,11 +126,18 @@ fn changing_any_reachable_operation_rejects_the_rule() {
 }
 
 // Two builds of the very same Core make exact fault IDs and source locations comparable.
+// The comparison is made on arm64 macOS only. Another host reports the test as ignored,
+// and fails it when it is asked to run, so it is never reported there as passed.
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires an arm64 macOS host; run with `-- --ignored`"
+)]
 fn native_spans_and_out_of_domain_faults_preserve_source_behavior() {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return;
-    }
+    assert!(
+        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        "this qualification was asked to run, but this host is not arm64 macOS"
+    );
     let p = program(words());
     let id = p
         .fns

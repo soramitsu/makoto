@@ -8,7 +8,8 @@
 //!   `prove` and a refused release exit with status 3 (infrastructure or inconclusive).
 //!
 //! The watchdog is shortened through Saniwa's test-only hook `SANIWA_TEST_WATCHDOG_MS`.
-//! Skips with a message when the pinned Lean or the native tools are unavailable.
+//! The tests that run the Lean producer need the pinned Lean: they are ignored by default and
+//! fail when they are asked to run without it (`-- --include-ignored` runs everything).
 
 mod common;
 
@@ -48,9 +49,19 @@ fn records<'a>(r: &'a Run, kind: &str) -> Vec<&'a Value> {
 
 const PORTFOLIO: &str = "portfolio/ukehi_auto/1";
 
+/// The tests that run the Lean producer are reported as ignored or as failed on a host
+/// without Lean, and never as passed.
+#[test]
+fn lean_qualifications_never_pass_without_lean() {
+    assert_lean_qualifications(&[
+        "ordinary_compilation_reports_only_the_remaining_inconclusive_goal",
+        "a_producer_stopped_by_the_watchdog_is_inconclusive_and_not_recorded_as_a_failure",
+        "an_inconclusive_obligation_next_to_a_failed_one_is_a_refusal",
+    ]);
+}
+
 #[test]
 fn prove_item_without_a_lock_writes_the_complete_lock() {
-    require_tools!();
     // Two items: `main::use_lie` (its `unreachable` is provable from `lie`'s summary) and
     // `main::lie` (its `ensures false` stays open).
     let d = package("lie_justifies_unreachable");
@@ -97,8 +108,9 @@ fn write_script(pkg: &Path, item: &str, id: &str, goal: &makoto_base::Digest, sc
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
 fn ordinary_compilation_reports_only_the_remaining_inconclusive_goal() {
-    require_tools!();
+    require_lean();
     let d = package("join_excludes_returning_arm");
     let pkg = d.path();
     std::fs::write(pkg.join("src/main.mkt"),
@@ -122,8 +134,9 @@ fn ordinary_compilation_reports_only_the_remaining_inconclusive_goal() {
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
 fn a_producer_stopped_by_the_watchdog_is_inconclusive_and_not_recorded_as_a_failure() {
-    require_tools!();
+    require_lean();
     // One obligation, proved by the portfolio.
     let d = package("join_excludes_returning_arm");
     let pkg = d.path();
@@ -158,8 +171,9 @@ fn a_producer_stopped_by_the_watchdog_is_inconclusive_and_not_recorded_as_a_fail
 }
 
 #[test]
+#[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
 fn an_inconclusive_obligation_next_to_a_failed_one_is_a_refusal() {
-    require_tools!();
+    require_lean();
     // `main::lie#s0.postcondition.1` is false (no evidence); `main::use_lie`'s obligation gets
     // a script that never finishes (inconclusive). Something was decided: exit status 1.
     // The watchdog keeps its full 120 s here: a shortened one would also apply to the

@@ -4,7 +4,8 @@
 //! stay open and no release is produced; on the package's own inputs, which do not make the
 //! mutant overflow, the interpreter refuses it at the postcondition.
 //!
-//! Skips with a message when the pinned Lean or the native tools are unavailable.
+//! The tests that need the pinned Lean or the native tools are ignored by default and fail
+//! when they are asked to run without them (`-- --include-ignored` runs everything).
 //! `KAMOTSU_JOBS` is passed through (default 2).
 
 mod common;
@@ -44,13 +45,18 @@ const SCRIPTED: [&str; 4] = [
 
 const OUTPUT: &[u8] = b"true\n70\n50\n30\nfalse\n";
 
+/// The tests that prove with the kernel of the committed lock, and the one that also
+/// builds the executable, are reported as ignored or as failed on a host without what
+/// they need, and never as passed.
 #[test]
-fn ledger_check_test_build_release_and_verify() {
-    require_tools!();
-    let d = Dir::new("ledger");
-    let pkg = d.path();
-    copy_package(&ledger(), pkg);
+fn qualifications_never_pass_without_their_tools() {
+    assert_lean_and_native_qualifications(&["ledger_check_test_build_release_and_verify"]);
+    assert_lean_qualifications(&["crediting_one_unit_too_many_leaves_the_postconditions_open"]);
+}
 
+/// What every host checks of the package: these commands need neither the kernel nor a
+/// native tool.
+fn check_fmt_lint_and_test(pkg: &Path) {
     let r = run(pkg, &["check"]);
     assert_eq!(r.code, 0, "check: {}", r.summary());
     let r = run(pkg, &["fmt", "--check"]);
@@ -61,6 +67,24 @@ fn ledger_check_test_build_release_and_verify() {
     assert_eq!(r.code, 0, "test: {}", r.summary());
     assert_eq!(r.messages.iter().filter(|m| m["kind"] == "test").count(), 2);
     assert_eq!(r.messages.iter().filter(|m| m["kind"] == "example").count(), 3);
+}
+
+#[test]
+fn ledger_check_fmt_lint_and_test() {
+    let d = Dir::new("ledger-portable");
+    copy_package(&ledger(), d.path());
+    check_fmt_lint_and_test(d.path());
+}
+
+#[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn ledger_check_test_build_release_and_verify() {
+    require_lean_and_native_tools();
+    let d = Dir::new("ledger");
+    let pkg = d.path();
+    copy_package(&ledger(), pkg);
+
+    check_fmt_lint_and_test(pkg);
     let r = run(pkg, &["test", "--native"]);
     assert_eq!(r.code, 0, "test --native: {}", r.summary());
     assert!(!r.has_error("K0505") && !r.messages.iter().any(|m| m["code"] == "K0506"), "{}", r.summary());
@@ -127,15 +151,18 @@ fn ledger_check_test_build_release_and_verify() {
     assert_eq!(v.record("verify").expect("a verify record")["outcome"], "accepted");
 }
 
-#[test]
-fn crediting_one_unit_too_many_leaves_the_postconditions_open() {
-    require_tools!();
-    let d = Dir::new("ledger-credit");
-    let pkg = d.path();
-    copy_package(&ledger(), pkg);
+/// The rejection fixture of ch. 06 §4 #7: the credit is `amount + 1`.
+fn credit_one_too_many(name: &str) -> Dir {
+    let d = Dir::new(name);
+    copy_package(&ledger(), d.path());
+    edit(&d.path().join("src/ledger.mkt"), "    ledger[to] += amount;\n", "    ledger[to] += amount + 1;\n");
+    d
+}
 
-    // The rejection fixture of ch. 06 §4 #7: the credit is `amount + 1`.
-    edit(&pkg.join("src/ledger.mkt"), "    ledger[to] += amount;\n", "    ledger[to] += amount + 1;\n");
+#[test]
+fn crediting_one_unit_too_many_is_refused_by_the_compiler_and_caught_by_the_interpreter() {
+    let d = credit_one_too_many("ledger-credit-interpreter");
+    let pkg = d.path();
 
     // The compiler refuses the mutant before the interpreter can execute the tests or examples.
     let r = kamotsu_without_lean(pkg, &["test"]);
@@ -157,6 +184,14 @@ fn crediting_one_unit_too_many_leaves_the_postconditions_open() {
     let failed: Vec<_> = examples.examples.iter().filter(|example| !example.passed()).collect();
     assert_eq!(failed.len(), 2);
     assert!(failed.iter().all(|example| violations(example.run.as_ref().unwrap()) == both));
+}
+
+#[test]
+#[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
+fn crediting_one_unit_too_many_leaves_the_postconditions_open() {
+    require_lean();
+    let d = credit_one_too_many("ledger-credit");
+    let pkg = d.path();
 
     // Statically, with the obligations regenerated: the credit and conservation clauses are
     // open at the successful return. (The two additions of the mutant can also overflow on
