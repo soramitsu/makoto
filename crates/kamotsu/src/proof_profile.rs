@@ -137,13 +137,13 @@ pub(crate) enum ReplayBase {
 }
 
 impl ReplayBase {
-    /// Withdraw what this base left for later runs to trust. A Lean base keeps a local
-    /// receipt that authorizes reuse of its compiled modules; the embedded checker
-    /// keeps nothing.
-    pub(crate) fn revoke(&self) -> Result<(), Diagnostics> {
+    /// Withdraw what later runs could trust of this base, and say whether anything was
+    /// held. A Lean receipt, named by the base's contents, authorizes reuse of a copy of
+    /// its compiled modules; the embedded checker keeps nothing.
+    pub(crate) fn revoke(&self) -> Result<bool, Diagnostics> {
         match self {
             Self::Lean(base) => base.revoke(),
-            Self::Linear(..) => Ok(()),
+            Self::Linear(..) => Ok(false),
         }
     }
 

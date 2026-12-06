@@ -10,10 +10,10 @@
 //! `release`), which call `approval::kernel_after_proofs` after the last
 //! `ReplayBase::attempt`.
 //!
-//! The sources are unique to each run of this test, so the replay bases and their
-//! receipts are too: a receipt that an earlier run left cannot stand in for one of
-//! this run. The receipt directory is shared with other Lean runs in this checkout;
-//! one that issues a receipt while a refused command runs here fails this test.
+//! The sources are unique to each run of this test, so the replay bases are too: no
+//! receipt that an earlier run left names one of them. An approved command issues no
+//! receipt. The receipt directory is shared with other Lean runs in this checkout; one
+//! that issues a receipt while an approved command runs here fails this test.
 
 mod common;
 
@@ -192,15 +192,20 @@ fn base_receipts(pkg: &Path) -> Vec<bool> {
     bases(pkg).iter().map(|base| receipt_of(base).is_some()).collect()
 }
 
-/// No receipt is held now that was not held `before`. A refused run withdraws the
-/// receipt of the base it built. That base is unique to this run of the test, so a
-/// withdrawal that did nothing would leave a receipt that was not there before.
-fn no_receipt_was_left(before: &BTreeSet<PathBuf>, run: &Run) {
-    let left: Vec<_> = receipts().difference(before).cloned().collect();
-    assert_eq!(left, Vec::<PathBuf>::new(), "{}", run.summary());
+/// No receipt is held now that was not held `before`. An approved command issues no
+/// receipt for the base it builds, whether it passes or is refused. That base is unique
+/// to this run of the test, so a receipt issued for it was not there before.
+fn no_receipt_was_issued(before: &BTreeSet<PathBuf>, run: &Run) {
+    let issued: Vec<_> = receipts().difference(before).cloned().collect();
+    assert_eq!(issued, Vec::<PathBuf>::new(), "{}", run.summary());
 }
 
-fn refused_after_the_proof_run(run: &Run) {
+/// What a refusal says when no receipt is held for a base with the contents of the one
+/// the run built.
+const NO_RECEIPT: &str = "this run issued no receipt for its replay base and kept no copy of it, and no receipt was held for a base with the same contents";
+
+/// `receipt` is the refusal's note about receipts.
+fn refused_after_the_proof_run(run: &Run, receipt: &str) {
     assert_eq!(run.code, 1, "{}", run.summary());
     // The gate itself matched: the plan was the approved one when the command started.
     assert_eq!(run.record("plan-approval").unwrap()["matched"], true, "{}", run.summary());
@@ -212,7 +217,7 @@ fn refused_after_the_proof_run(run: &Run) {
         "and the plan approved",
         "nothing was admitted, locked, compiled or published",
         "the evidence cache may keep proof bytes this run produced",
-        "the receipt of the replay base this run built is withdrawn",
+        receipt,
     ] {
         assert!(text.contains(words), "`{words}` missing from {text}");
     }
@@ -224,7 +229,44 @@ fn refused_after_the_proof_run(run: &Run) {
 
 #[test]
 fn the_qualification_never_passes_without_lean() {
-    common::assert_lean_qualifications(&["a_kernel_changed_during_an_approved_proof_run_is_refused"]);
+    common::assert_lean_qualifications(&[
+        "a_kernel_changed_during_an_approved_proof_run_is_refused",
+        "a_base_built_without_caching_leaves_no_receipt",
+    ]);
+}
+
+/// The replay base of a release or an approved command (`prove::build_base`) gets no
+/// receipt, also when Kamotsu's check after Saniwa's elaboration fails. The probe built
+/// first has the same manifest as the refused one: it opens only if some build issued a
+/// receipt for that manifest, and none did before, because the sources are unique to
+/// this run of the test.
+#[test]
+#[ignore = "requires the pinned Lean 4.30.0 installation; run with `-- --ignored`"]
+fn a_base_built_without_caching_leaves_no_receipt() {
+    common::require_lean();
+    let messages = |ds: makoto_base::Diagnostics| ds.into_vec().into_iter().map(|d| format!("{}: {}", d.code, d.message)).collect::<Vec<_>>();
+    let tmp = Dir::new("live-base");
+    let pkg = package(tmp.path(), "probe", false);
+    // A spec function of its own: the other qualification caches a base of `count()`
+    // with its receipt while this test may run.
+    fs::write(pkg.join("src/main.mkt"), format!("{}\nfn main() {{}}\n", count().replace("count_", "probe_count_"))).unwrap();
+    let p = kamotsu::load(&pkg).unwrap_or_else(|e| panic!("load: {:?}", e.diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()));
+    let g = kamotsu::prove::generate(&p).unwrap_or_else(|ds| panic!("generate: {:?}", messages(ds)));
+    let identity = kamotsu::identity::locate().unwrap_or_else(|ds| panic!("{:?}", messages(ds)));
+    let work = tmp.path().join("bases");
+    let unopenable = |dir: &Path| {
+        let refused = messages(saniwa::Base::open(dir).err().expect("a base with no receipt opened"));
+        assert_eq!(refused, ["W0003: base has no local verifier receipt"]);
+    };
+
+    let probe = kamotsu::prove::build_base(&work, &g, &identity.record.kernel.build).unwrap_or_else(|ds| panic!("{:?}", messages(ds)));
+    unopenable(probe.directory());
+    // Saniwa elaborates the same base again, and Kamotsu then refuses it: the digest
+    // Ukehi's goal list gives under another kernel is not the one Saniwa computed.
+    let other = makoto_base::digest(makoto_base::DigestKind::Tool, b"another kernel");
+    let refused = messages(kamotsu::prove::build_base(&work, &g, &other).err().expect("a base checked against another kernel"));
+    assert!(refused.len() == 1 && refused[0].starts_with("K0104"), "{refused:?}");
+    unopenable(probe.directory());
 }
 
 #[test]
@@ -273,13 +315,13 @@ fn a_kernel_changed_during_an_approved_proof_run_is_refused() {
     let check = approval(&app, &env, &[], "check");
     let held = receipts();
     let run = run_changing(&app, &["check", "--expect-plan", &check], &env, add);
-    refused_after_the_proof_run(&run);
+    refused_after_the_proof_run(&run, NO_RECEIPT);
     assert!(run.record("check").is_none(), "{}", run.summary());
     assert!(run.messages.iter().any(|m| m["message"].as_str().is_some_and(|s| s.contains("using the Lean profile"))), "{}", run.summary());
-    // An approved command keeps no copy of the base it elaborated, and the refusal
-    // withdrew the receipt of that base: a later run finds nothing of it to trust.
+    // An approved command keeps no copy of the base it elaborated and issues no receipt
+    // for it: a later run finds nothing of it to trust.
     assert_eq!(bases(&app), Vec::<PathBuf>::new(), "{}", run.summary());
-    no_receipt_was_left(&held, &run);
+    no_receipt_was_issued(&held, &run);
     fs::remove_file(&added).unwrap();
 
     // A first release: refused before the lock is written and before anything is
@@ -291,22 +333,26 @@ fn a_kernel_changed_during_an_approved_proof_run_is_refused() {
     let before = package_state(&library);
     let held = receipts();
     let run = run_changing(&library, &args, &env, add);
-    refused_after_the_proof_run(&run);
+    refused_after_the_proof_run(&run, NO_RECEIPT);
     assert!(run.record("release").is_none(), "{}", run.summary());
     assert_eq!(package_state(&library), before, "{}", run.summary());
     assert!(!library.join("Kamotsu.lock").exists() && !library.join("target/release").exists() && !library.join("target/releases").exists());
-    // A release keeps no replay base, and the receipt of the one it built is withdrawn.
+    // A release keeps no replay base and issues no receipt for the one it built.
     assert_eq!(bases(&library), Vec::<PathBuf>::new(), "{}", run.summary());
-    no_receipt_was_left(&held, &run);
+    no_receipt_was_issued(&held, &run);
     fs::remove_file(&added).unwrap();
 
     // The unchanged installation is measured again and the same release is published.
+    // An approved release that passes issues no receipt either.
+    let held = receipts();
     let run = run_changing(&library, &args, &env, || {});
     assert_eq!(run.code, 0, "{}", run.summary());
     let recheck = run.record("kernel-recheck").unwrap();
     assert_eq!(recheck["matched"], true, "{recheck}");
     assert_eq!(recheck["approved"], recheck["measured"], "{recheck}");
     assert!(library.join("Kamotsu.lock").is_file() && library.join("target/release/word.ofuda").is_file());
+    assert_eq!(bases(&library), Vec::<PathBuf>::new(), "{}", run.summary());
+    no_receipt_was_issued(&held, &run);
 
     // A later release of changed sources: refused with the lock not rewritten, the
     // `target/release` link not moved and the published generation untouched.
@@ -317,11 +363,11 @@ fn a_kernel_changed_during_an_approved_proof_run_is_refused() {
     assert!(before.contains_key(Path::new("Kamotsu.lock")) && before[Path::new("target/release")].starts_with("link to "), "{before:?}");
     let held = receipts();
     let run = run_changing(&library, &["build", "--release", "--expect-plan", &next], &env, add);
-    refused_after_the_proof_run(&run);
+    refused_after_the_proof_run(&run, NO_RECEIPT);
     assert!(run.record("release").is_none(), "{}", run.summary());
     assert_eq!(package_state(&library), before, "{}", run.summary());
     assert_eq!(bases(&library), Vec::<PathBuf>::new(), "{}", run.summary());
-    no_receipt_was_left(&held, &run);
+    no_receipt_was_issued(&held, &run);
     fs::remove_file(&added).unwrap();
 
     // A command without --expect-plan has no approved kernel to compare with.
@@ -332,13 +378,46 @@ fn a_kernel_changed_during_an_approved_proof_run_is_refused() {
     assert_eq!(base_receipts(&app), [true]);
 
     // An approved command does not use that copy. It elaborates the same base afresh,
-    // which issues the receipt anew as another file, and it keeps no copy of its own.
+    // issues no receipt and keeps no copy of its own, so the copy's receipt is the same
+    // file afterwards. A changed compiled module makes the copy unusable: a command that
+    // tried to reuse it would elaborate afresh too and issue the receipt anew as another
+    // file.
     let cached = bases(&app);
+    let module = cached[0].parent().unwrap().join("MakotoPkg/Goals.olean");
+    let compiled = fs::read(&module).unwrap();
+    let mut changed = compiled.clone();
+    changed[0] ^= 1;
+    fs::write(&module, &changed).unwrap();
     let issued = receipt_of(&cached[0]).unwrap();
     let earlier = fs::metadata(&issued).unwrap().ino();
+    let held = receipts();
     let run = run_changing(&app, &["check", "--expect-plan", &check], &env, || {});
     assert_eq!(run.code, 0, "{}", run.summary());
     assert_eq!(run.record("kernel-recheck").unwrap()["matched"], true, "{}", run.summary());
-    assert_ne!(fs::metadata(&issued).unwrap().ino(), earlier, "the approved command reused the cached base: {}", run.summary());
-    assert_eq!((bases(&app), base_receipts(&app)), (cached, vec![true]), "{}", run.summary());
+    assert_eq!(fs::metadata(&issued).unwrap().ino(), earlier, "the approved command issued a receipt: {}", run.summary());
+    assert_eq!((bases(&app), base_receipts(&app)), (cached.clone(), vec![true]), "{}", run.summary());
+    no_receipt_was_issued(&held, &run);
+    fs::write(&module, &compiled).unwrap();
+
+    // Refused, the approved command withdraws the receipt of that copy, which has the
+    // contents of the base it built. Every file of the copy stays as it was, and no later
+    // run reuses it until one that caches the same base issues the receipt again.
+    let copy = cached[0].parent().unwrap();
+    let contents = || {
+        let mut found = BTreeSet::new();
+        files(copy, &mut found);
+        found.into_iter().map(|path| (fs::read(&path).unwrap(), path)).collect::<Vec<_>>()
+    };
+    let before = contents();
+    let held = receipts();
+    let run = run_changing(&app, &["check", "--expect-plan", &check], &env, add);
+    refused_after_the_proof_run(
+        &run,
+        "this run issued no receipt for its replay base and kept no copy of it; a receipt held for a base with the same contents, such as a copy cached by a run without approval, is withdrawn",
+    );
+    assert!(!issued.exists(), "the copy's receipt is still held: {}", run.summary());
+    assert_eq!(bases(&app), cached, "{}", run.summary());
+    assert!(contents() == before, "the cached copy changed: {}", run.summary());
+    no_receipt_was_issued(&held, &run);
+    fs::remove_file(&added).unwrap();
 }

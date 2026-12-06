@@ -429,38 +429,37 @@ project owner.
   `--expect-plan` and ran Lean takes a fresh inventory at the canonical directory it
   executed, after its last use of Lean, and refuses with `K0007` unless that inventory
   and the run's record both equal the approved kernel. The check precedes the lock, the
-  native build and publication, and a refusal withdraws the receipt of the replay base
-  the run built. Such a command elaborates its replay base afresh and keeps no copy of
-  it, as a release does. A copy cached by an earlier run was compiled under that run's
-  one inventory, and a copy published before the second inventory would be trusted by a
-  later run if this one were killed before it could refuse. Publishing the copy only
-  after the second inventory was rejected: it leaves the first of those two open. The
-  cost is one elaboration per approved command. Saniwa issues the receipt when
-  elaboration ends, whether or not a copy is kept. The run does not need it: its proof
-  processes get their imports from the base it holds, and the receipt authorizes only
-  opening a base from disk. Withholding it from a command that keeps no copy would end
-  the receipts listed below as left open; that changes Saniwa and is a follow-up. The
-  receipt is named by the base's manifest, which lists the digests of the compiled
-  modules: a withdrawal also covers a copy with the same manifest that a command without
-  approval cached, and a later run that elaborates the same base issues the receipt
+  native build and publication, and a refusal withdraws a receipt held for a base with
+  the contents of the one the run built. Such a command elaborates its replay base
+  afresh and keeps no copy of it, as a release does. A copy cached by an earlier run was
+  compiled under that run's one inventory, and a copy published before the second
+  inventory would be trusted by a later run if this one were killed before it could
+  refuse. Publishing the copy only after the second inventory was rejected: it leaves the
+  first of those two open. The cost is one elaboration per approved command. Such a
+  command and a release also get no receipt for their base (`Base::build_generated_live`).
+  The run does not need one: its proof processes get their imports from the base it
+  holds, and a receipt authorizes only opening a base from disk. So a process killed
+  before its second inventory, a withdrawal that fails and a preparation that fails
+  after elaboration leave no receipt of that run. Saniwa's other builders still issue
+  one, because `saniwa check` opens the directory they return. A receipt is named by the
+  base's manifest, which lists the digests of the compiled modules, so a copy with the
+  same manifest that a command without approval cached holds one; a refusal withdraws it
+  and says whether one was held, and a later command that caches the same base issues it
   again. A run whose replay base cannot be prepared takes no second inventory and writes
   no lock and no generation. Only `build` and `build --release` record build history,
   and they record a refused run too. Running Lean from an immutable snapshot of the
   installation would also close the remaining window (a change undone before the second
   inventory) and was rejected for now: it copies 2.5 GB per command where clones are
-  unavailable. Left open: a command without approval, other than a release, keeps and
-  reuses its base under one inventory; a receipt outlives a process killed before its
-  second inventory, a withdrawal that fails and a preparation that fails after
-  elaboration ended, and under it a command without approval reuses a cached copy with
-  the same manifest, while no Kamotsu command opens the working directory a killed
-  process leaves and `saniwa check` opens it only when it is supplied; the evidence
-  cache may keep proof bytes a refused run produced, and every use replays them. The
-  approved kernel is held in a process-wide slot. That is sound while a process runs one
-  gated command, which the command line guarantees (`--expect-plan` is refused with
-  `--workspace`); command-owned state is a follow-up. The qualification changes the
-  installation when the gate reports approval. It shows that such a change is refused
-  before the lock is written and before a generation is published, and it does not show
-  that the inventory follows the last replay, which the call sites fix.
+  unavailable. Left open: a command without approval, other than a release and `verify`,
+  keeps and reuses its base under one inventory, and an approved run withdraws the
+  receipt of such a copy only when it refuses and the withdrawal succeeds;
+  the evidence cache may keep proof bytes a refused run produced, and every use replays
+  them. The approved kernel is held in a process-wide slot. That is sound while a
+  process runs one gated command, which the command line guarantees (`--expect-plan` is
+  refused with `--workspace`); command-owned state is a follow-up. The qualification
+  changes the installation when the gate reports approval. It shows that such a change
+  is refused before the lock is written and before a generation is published, and it
+  does not show that the inventory follows the last replay, which the call sites fix.
 
 - **D-81. A replacement's path declarations select catalog siblings in a pinned root.**
   A pinned graph resolves `NAME = { path = "../NAME" }` inside its logical catalog and
