@@ -43,6 +43,7 @@ fn native_qualifications_never_pass_without_their_prerequisites() {
         "a_release_with_scratch_loans_certifies_its_workspace_condition",
         "a_byte_wipe_release_runs_and_verifies",
         "file_handles_bounds_and_durable_links",
+        "file_snapshot_agrees_with_descriptor_metadata_and_preserves_failed_outputs",
     ]);
     common::assert_qualifications(
         &["tls13_alpn_leaf_and_failure_closes_socket", "silent_tls_peer_obeys_deadline"],
@@ -768,10 +769,11 @@ fn main() uses io {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn file_snapshot_agrees_with_descriptor_metadata_and_preserves_failed_outputs() {
     use std::os::unix::fs::MetadataExt;
 
-    require_tools!();
+    require_native_tools();
     let dir = package(
         r#"
 fn main()->u8 uses io {
@@ -829,7 +831,10 @@ fn main()->u8 uses io {
         .map(|line| line.parse().unwrap())
         .collect();
     assert_eq!(bytes, expected);
+}
 
+#[test]
+fn proof_enumeration_refuses_file_snapshot_before_interpretation() {
     let interpreted = package(
         r#"fn main() uses io {
     let mut out = [0u8;64];

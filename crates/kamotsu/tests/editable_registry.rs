@@ -983,8 +983,14 @@ fn a_binarys_declared_generator_output_owns_its_module_before_first_generation()
 }
 
 #[test]
+fn lean_qualifications_never_pass_without_their_prerequisite() {
+    common::assert_lean_qualifications(&["prove_refreshes_only_the_editable_roots_script_headers"]);
+}
+
+#[test]
+#[ignore = "requires the pinned Lean 4.30.0; run with `-- --ignored`"]
 fn prove_refreshes_only_the_editable_roots_script_headers() {
-    require_tools!();
+    common::require_lean();
     let f = Fixture::new("editable-proof-headers");
     let transfer = common::transfer();
     fs::remove_file(f.root.join("src/app.mkt")).unwrap();
@@ -992,6 +998,11 @@ fn prove_refreshes_only_the_editable_roots_script_headers() {
     let root_manifest = f.root.join("Kamotsu.toml");
     let text = fs::read_to_string(&root_manifest).unwrap();
     fs::write(root_manifest, format!("{text}\n[dependencies]\n{LOCAL}")).unwrap();
+    common::edit(
+        &f.root.join("Kamotsu.toml"),
+        "[toolchain]\n",
+        "[toolchain]\nproof_profile = \"saniwa/0.1\"\n",
+    );
     fs::remove_file(f.local.join("src/local.mkt")).unwrap();
     fs::write(f.local.join("Kamotsu.toml"), manifest("local", "1.0.0", "bank", LEAF)).unwrap();
     for file in ["bank.mkt", "bank.spec.mkt"] {

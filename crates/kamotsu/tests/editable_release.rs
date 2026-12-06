@@ -382,11 +382,14 @@ fn a_changed_editable_source_is_refused_at_comparison_and_a_changed_object_at_lo
 }
 
 #[test]
+fn native_qualifications_never_pass_without_their_prerequisite() {
+    common::assert_native_qualifications(&["a_binary_root_releases_and_verifies_in_place"]);
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn a_binary_root_releases_and_verifies_in_place() {
-    if let Some(why) = common::missing_native_tools() {
-        eprintln!("SKIP {}: {why}", module_path!());
-        return;
-    }
+    common::require_native_tools();
     let f = Fixture::new("editable-release-binary");
     for file in ["src/app.mkt", "src/app.spec.mkt"] {
         fs::remove_file(f.root.join(file)).unwrap();
