@@ -554,6 +554,8 @@ cargo test --locked --offline -p kamotsu --lib --test compat --test compat_label
 cargo test --locked --offline -p ukehi
 ```
 
+**With master at `0021320`.** Commit `4ace295` merges master, which had gained the native-proof audits, the Makoto MCP server and the Norito string work, into the qualified commit. On the merged tree 860 tests passed and none failed: the `ofuda`, `ukehi`, `makoto-front`, `makoto-interp`, `makoto-cgen` and `makotoc` suites, and the `kamotsu` unit tests with eighteen integration targets, six maintainer-only audits ignored. Asked to run, the native and Lean qualifications passed again: `replace_and_approval` 13, `kernel_recheck` 2 and `shared_witnesses` 2. The measurements above were not repeated on the merged tree.
+
 These limits remain.
 
 - `compat` decides the contracts a package states. Timing, and behaviour that no contract mentions, still need a human. A difference confined to refinements of one base type, a decrease in proved examples, and an obligation the search cannot refute are `unknown`.
