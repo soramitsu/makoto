@@ -15,6 +15,7 @@ pub(super) fn write(
     pkg: &Package,
     spans: impl IntoIterator<Item = (Span, bool)>,
     path: &Path,
+    relative_to: &Path,
 ) -> io::Result<()> {
     // Linking flattens the module files of dependencies into the same source map.
     // Library packages also get a synthetic main which is absent from the inventory.
@@ -39,7 +40,7 @@ pub(super) fn write(
     // object can be tested from a control directory without a source checkout.
     let mut prefix = String::new();
     if !pkg.source_lock.as_ref().is_some_and(|lock| lock.packages.contains_key(pkg.name())) {
-        let cwd = std::env::current_dir()?.canonicalize()?;
+        let cwd = relative_to.canonicalize()?;
         if let Ok(relative) = pkg.root.strip_prefix(cwd) {
             for component in relative.iter() {
                 let name = component.to_str().filter(|s| !s.contains(['\r', '\n']))
@@ -75,3 +76,6 @@ pub(super) fn write(
     ctx.reporter.record("coverage", json!({ "covered": covered, "total": total, "report": path }));
     Ok(())
 }
+
+#[cfg(test)]
+mod parallel_map;

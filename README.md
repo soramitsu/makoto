@@ -238,6 +238,17 @@ returns a failing exit status. With `--native`, Kamotsu also checks native execu
 against the interpreter and reports the interpreter’s line coverage. Source paths are relative to the
 working directory when it contains the package, otherwise to the package itself.
 
+The parallel-map regression exports two reports from the repository root.
+
+```sh
+KAMOTSU_PARALLEL_MAP_COVERAGE_DIR="$PWD/target" cargo test --locked -p kamotsu --lib parallel_map_full_entry_coverage
+```
+
+`target/parallel-map.info` records the checked unit tests and spec examples (25/28
+executable lines). `target/parallel-map-full.info` also records the 65,535-word
+entry point (28/28 lines). The regression replays the source proofs, executes the
+full entry with runtime contract reevaluation disabled, and checks its exit status.
+
 **Rust compiler workspace.** Run `cargo unit` from this repository to test the
 libraries and binaries. The C backend tests use the host compiler listed under
 [Build from source](#build-from-source). For coverage, install the Rust LLVM tools and
