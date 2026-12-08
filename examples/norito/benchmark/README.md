@@ -209,7 +209,7 @@ range. [Source generator and timing bridge](parallel.py)
 The [parallel-map example](../../parallel-map/src/map.spec.mkt) shows how a
 pointwise contract governs the same scheduling decision. Run
 `kamotsu --package examples/parallel-map check` from the repository root to
-replay its 63 obligations. Its entry point checks all 65,535 output words and
+replay its 89 obligations. Its entry point checks all 65,535 output words and
 proves that it returns success. Removing one addition from the loop body
 breaks its invariant and prevents compilation.
 

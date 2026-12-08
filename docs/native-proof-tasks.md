@@ -19,19 +19,32 @@ refinement proofs in `formal/native` have their own Lean dependencies.
 | Seven acceptance fixtures | 317/317 source obligations. All seven releases passed separate verification and locked reproduction. Each deliberately incorrect source was refused. |
 | Signed Norito libraries | 2,747/2,747 on `5d44e692` and 2,804/2,804 on `00df9543`. Both releases rejected changed proof bytes and false source contracts. |
 | Signed Norito executable | 2,814/2,814 on `00df9543`. The locked rebuild reproduced the executable, Ofuda and lock. |
-| Other shipped examples | `parallel-map` passed 72/72 and `scalar-text` passed 69/69, including independent replay and locked reproduction. |
+| Other shipped examples | `parallel-map` passed 89/89 and `scalar-text` passed 69/69, including independent replay and locked reproduction. |
 | Pointwise mixing benchmarks | Fixed shift, 34/34 scalar and 39/39 paired. Runtime shift, 42/42 scalar and 47/47 paired. Ordinary compilation proves the four-round result for every output. |
 | Typed Norito benchmarks | 2,838/2,838 String and 2,845/2,845 Receipt. |
 
 The installed ARM64 build `fb0606f4…5bcb357` replayed all 317 obligations from the seven acceptance packages and all 2,804 obligations from signed Norito `00df9543`. Every obligation ID and status matched the frozen compiler run. All eight packages passed separate verification before and after locked rebuilds. Norito reproduced all 2,807 files, including its lock, with Ofuda digest `6d6ea8970e52d2c7d23ec1bee9370b7fedcb0671a566c5f3378000119cce92a9`. An earlier distribution build `4f81ace6…bd3e4d` also released a bare manifest with a nonempty assertion, independently verified it, reproduced it with `--locked` and rejected the reversed inequality. [Installed toolchain measurements](#installed-toolchain-measurement) · [Remaining source-soundness work](#remaining-source-soundness-work)
 
-The two unit tests in `examples/parallel-map` exercise empty slices and a nonzero
-destination at the largest permitted input value. Run `kamotsu test --native --coverage`
-in a temporary copy of the package. Both tests and both spec examples agreed across
-the interpreter and the native executable, reaching all 13 executable lines in
-`src/map.mkt` and 13/21 across the package. The 72-obligation release passed
-independent verification and reproduced its 74 release files and lock bytes.
-The historical 63-obligation measurements below predate the new tests.
+The four `parallel-map` unit tests and two spec examples exercise empty buffers,
+replacement of existing words, the largest admissible input, and validation of
+every mapped word. Run `kamotsu test --native --coverage` in a temporary package
+copy. All six cases agreed with native execution and reached 25/28 executable
+lines, including all 13 in `src/map.mkt`. The three remaining lines allocate the
+65,535-word buffers and invoke the shared workload. The full-entry regression
+executes those lines after static proof replay, with runtime contract reevaluation
+disabled. It checks exit status zero and records 28/28 lines. The native regression
+also executes the release-mode program and compares its output and status.
+[Report reproduction](../README.md#unit-tests-and-line-coverage)
+
+Frozen macOS ARM64 compiler build `e268d001…0917f84b` replayed all 89 obligations.
+All 56 `map` module obligations retained their IDs and replayed after the entry
+loop moved into `map_and_check`. The independently verified release reproduced
+all 91 release files and the lock in a clean `--locked` rebuild. Removing one
+addition reopened the map invariant. Reproduce with `kamotsu build --release
+--native-proofs`, then `kamotsu verify target/release/parallel-map.ofuda
+target/release/parallel-map`. Move the temporary package’s `target` directory
+aside, run `kamotsu build --release --locked`, and repeat verification. The
+historical 63-obligation measurements below predate the unit tests.
 
 ### Linux executable releases
 
