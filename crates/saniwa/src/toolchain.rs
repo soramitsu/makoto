@@ -418,3 +418,6 @@ fn locate() -> Result<Toolchain, Diagnostic> {
         base_receipts: build.join("base-receipts"),
     })
 }
+
+#[cfg(test)]
+mod protocol_tests;

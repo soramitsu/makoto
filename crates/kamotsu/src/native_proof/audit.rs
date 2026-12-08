@@ -416,3 +416,50 @@ mod direct_receipts;
 fn export_direct_receipts() {
     direct_receipts::export();
 }
+
+#[test]
+fn replay_trace_connects_original_premises_to_the_exact_nonzero_kernel_rows() {
+    use super::replay_tests::{certificate, generate};
+
+    let (g, defs) = generate("fn test(a: u8) requires a > 5 { assert a >= 6; } fn main() {}");
+    let i = g.obligations.get("main::test#s0.assert.1").unwrap().0 - 1;
+    let goal = &g.obligations.list[i].goal;
+    let raw = mixed_source(goal).unwrap();
+    let selected = selected_source(goal);
+    assert_eq!(selected["statement"], g.bundle.goal_names[i].statement);
+    assert_eq!(selected["rawPremises"], raw["hyps"]);
+    assert_eq!(selected["claim"], raw["claim"]);
+    assert_eq!(
+        selected["conjuncts"],
+        json!([
+            [0, [0], raw["hyps"][0][2]],
+            [0, [1], raw["hyps"][0][3]],
+            [1, [], raw["hyps"][1]]
+        ])
+    );
+
+    // The negated claim gives a <= 5. Its coefficient cancels that of
+    // a >= 6 only with matching weights. Both unsigned byte bounds are unused.
+    let mut cert = certificate(&g, &defs, i, super::Translation::Direct);
+    for weight in [2, 1] {
+        cert.weights = vec![vec![2, 0, 0, weight]];
+        TRACE.set(Some(Trace::default()));
+        let result = super::replay(&defs, &g, cert.base, i, &cert.encode().unwrap());
+        let trace = TRACE.take().unwrap();
+        assert_eq!(result.accepted(), weight == 2, "{result:?}");
+        let rows = json!([[["5", "-1"], ["255", "-1"], ["0", "1"], ["-6", "1"]]]);
+        assert_eq!(trace.matrices, [rows.clone()]);
+        assert_eq!(trace.dags.len(), 1);
+        assert_eq!(trace.dags[0]["branches"], rows);
+        assert_eq!(trace.dags[0]["goal"]["statement"], selected["statement"]);
+        assert_eq!(
+            trace.calls,
+            [json!({
+                "op": "contradiction",
+                "columns": 2,
+                "weights": [2, weight],
+                "cells": [0,5,0, 1,1,0, 1,6,0, 0,1,0]
+            })]
+        );
+    }
+}
