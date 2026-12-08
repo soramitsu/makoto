@@ -23,10 +23,12 @@
 //! overflow. Runs execute on a dedicated thread with a large stack.
 
 pub mod candidate;
+mod coverage;
 mod exec;
 mod spec_eval;
 mod value;
 
+pub use coverage::ExecutionCoverage;
 pub use value::{fits, to_exec, FaultClass, SpecValue, Value};
 
 use makoto_base::{Diagnostic, Span};
@@ -381,6 +383,7 @@ pub struct Interpreter<'p> {
     limits: Limits,
     check_contracts: bool,
     constants: OnceLock<ConstantsReport>,
+    coverage: Option<ExecutionCoverage>,
 }
 
 /// Stack size of the interpreter thread. Deep Core recursion and recursive specification
@@ -410,7 +413,7 @@ impl<'p> Interpreter<'p> {
     /// absent when only functions, tests or examples are run).
     pub fn new(program: &'p Program) -> Result<Self, Error> {
         makoto_validate::validate_partial(program).map_err(Error::IllFormed)?;
-        Ok(Interpreter { program, limits: Limits::default(), check_contracts: true, constants: OnceLock::new() })
+        Ok(Interpreter { program, limits: Limits::default(), check_contracts: true, constants: OnceLock::new(), coverage: None })
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -429,8 +432,19 @@ impl<'p> Interpreter<'p> {
         self.program
     }
 
-    fn machine(&self) -> exec::Machine<'p> {
-        exec::Machine::new(self.program, self.limits, self.check_contracts)
+    /// Start recording reached executable source spans across subsequent runs.
+    pub fn with_coverage(mut self) -> Self {
+        self.coverage = Some(ExecutionCoverage::new(self.program));
+        self
+    }
+
+    /// The accumulated span coverage, when recording was enabled.
+    pub fn coverage(&self) -> Option<&ExecutionCoverage> {
+        self.coverage.as_ref()
+    }
+
+    fn machine(&self) -> exec::Machine<'_> {
+        exec::Machine::new(self.program, self.limits, self.check_contracts, self.coverage())
     }
 
     /// Execute the entry point with empty input and write its completed output to `sink`.
@@ -482,11 +496,10 @@ impl<'p> Interpreter<'p> {
         for (args, ghost) in inputs {
             bound.push(exec::bind_arguments(self.program, f, args, ghost)?);
         }
-        let (p, limits, check) = (self.program, self.limits, self.check_contracts);
         on_big_stack(move || {
             bound
                 .into_iter()
-                .map(|slots| exec::Machine::new(p, limits, check).run_function(f, slots, true))
+                .map(|slots| self.machine().run_function(f, slots, true))
                 .collect::<Result<Vec<Run>, Error>>()
         })?
     }

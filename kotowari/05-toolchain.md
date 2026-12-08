@@ -80,7 +80,7 @@ and produces an Ofuda.
 | `kamotsu build` | verify the linked program and build with defensive runtime safety checks | yes |
 | `kamotsu build --release [--locked]` | verify the linked program, enforce release policy, build a reproducible artifact and write its Ofuda and evidence bundle. `--locked` preserves the lock and refuses an out-of-date lock | yes |
 | `kamotsu run` | verify the linked program and execute it in the reference interpreter | yes |
-| `kamotsu test` | verify the linked program, then run `#[test]` functions and spec `example`s in the interpreter. `--native` also compares back-end execution | yes |
+| `kamotsu test` | verify the linked program, then run `#[test]` functions and spec `example`s in the interpreter. `--coverage` exports executable line coverage. `--native` also compares back-end execution | yes |
 | `kamotsu fmt [--check]` | Misogi | yes |
 | `kamotsu lint` | Harae | yes |
 | `kamotsu verify <ofuda> <artifact> [--policy <file>] [--expect-source-lock DIGEST]` | independent re-verification (§6.3) | yes |
@@ -1831,6 +1831,10 @@ back-end conformance tests.
   storage from the supplied value, the function is executed, and its actual outcome —
   result and all final `&mut` referents — is checked against the contract. (The actual
   outcome may differ from an admitted example's outcome when the contract permits several.)
+- `kamotsu test --coverage` records executable statement start lines reached by the
+  interpreter in the root package and writes LCOV to `target/coverage/lcov.info`.
+  `--coverage-report FILE` chooses the output path. Both forms include uncalled
+  executable lines as misses and report the union of test and example execution.
 - `kamotsu test --native` runs tests and examples through the back end as well and compares
   with the interpreter: on normal return, the output bytes, the result and all final `&mut`
   referents; on a fault, the output prefix and the originating fault identity (final

@@ -297,11 +297,58 @@ mod tests {
     }
 
     #[test]
-    fn generated_object_imports_are_checked_before_static_linking() {
+    fn entry_needs_a_full_instruction_and_exactly_one_stack_header() {
+        let mut bytes = image(AARCH64);
+        // The executable segment still maps the entry, but only three of its four
+        // instruction bytes are present in the file.
+        bytes[96..104].copy_from_slice(&0x103u64.to_le_bytes());
+        assert_eq!(
+            inspect(&bytes, AARCH64),
+            Err("ELF needs a file-backed entry point and a non-executable stack"),
+        );
+        bytes[18..20].copy_from_slice(&X86_64.to_le_bytes());
+        inspect(&bytes, X86_64).unwrap();
+
+        bytes[56..58].copy_from_slice(&3u16.to_le_bytes());
+        bytes[176..180].copy_from_slice(&4u32.to_le_bytes()); // A PT_NOTE may accompany PT_GNU_STACK.
+        inspect(&bytes, X86_64).unwrap();
+        bytes[176..180].copy_from_slice(&PT_GNU_STACK.to_le_bytes());
+        bytes[180..184].copy_from_slice(&6u32.to_le_bytes());
+        assert_eq!(inspect(&bytes, X86_64), Err("invalid or executable ELF stack"));
+        bytes[120..124].copy_from_slice(&0u32.to_le_bytes());
+        bytes[176..180].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            inspect(&bytes, X86_64),
+            Err("ELF needs a file-backed entry point and a non-executable stack"),
+        );
+    }
+
+    #[test]
+    fn unstripped_images_need_a_bounded_section_table() {
+        let mut bytes = image(AARCH64);
+        bytes[40..48].copy_from_slice(&384u64.to_le_bytes());
+        bytes[58..60].copy_from_slice(&64u16.to_le_bytes());
+        bytes[60..62].copy_from_slice(&2u16.to_le_bytes());
+        bytes[452..456].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+        inspect(&bytes, AARCH64).unwrap();
+        bytes[62..64].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            inspect(&bytes, AARCH64),
+            Err("invalid ELF section header table"),
+        );
+        bytes[62..64].fill(0);
+        bytes[40..48].copy_from_slice(&385u64.to_le_bytes());
+        assert_eq!(
+            inspect(&bytes, AARCH64),
+            Err("ELF header table exceeds file bounds"),
+        );
+    }
+
+    fn object(machine: u16) -> Vec<u8> {
         let mut bytes = vec![0; 512];
         bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         bytes[16..18].copy_from_slice(&1u16.to_le_bytes());
-        bytes[18..20].copy_from_slice(&X86_64.to_le_bytes());
+        bytes[18..20].copy_from_slice(&machine.to_le_bytes());
         bytes[40..48].copy_from_slice(&64u64.to_le_bytes());
         bytes[58..60].copy_from_slice(&64u16.to_le_bytes());
         bytes[60..62].copy_from_slice(&3u16.to_le_bytes());
@@ -316,7 +363,14 @@ mod tests {
         strtab[24..32].copy_from_slice(&304u64.to_le_bytes());
         strtab[32..40].copy_from_slice(&32u64.to_le_bytes());
         bytes[280..284].copy_from_slice(&1u32.to_le_bytes());
+        bytes[284] = 0x10; // STB_GLOBAL | STT_NOTYPE
         bytes[305..312].copy_from_slice(b"memcpy\0");
+        bytes
+    }
+
+    #[test]
+    fn generated_object_imports_are_checked_before_static_linking() {
+        let mut bytes = object(X86_64);
         inspect_object(&bytes, X86_64).unwrap();
         bytes[305..312].copy_from_slice(b"getpid\0");
         assert!(inspect_object(&bytes, X86_64).is_err());
@@ -324,5 +378,46 @@ mod tests {
         inspect_object(&bytes, X86_64).unwrap();
         bytes[18..20].copy_from_slice(&AARCH64.to_le_bytes());
         assert!(inspect_object(&bytes, AARCH64).is_err());
+    }
+
+    #[test]
+    fn elf_object_symbols_need_a_unique_table_and_bounded_names() {
+        let clean = object(AARCH64);
+        for (offset, value, diagnostic) in [
+            (132, 1u32.to_le_bytes(), "missing ELF symbol table"),
+            (196, 2u32.to_le_bytes(), "unexpected ELF symbol table"),
+            (184, 16u32.to_le_bytes(), "unexpected ELF symbol table"),
+            (168, 3u32.to_le_bytes(), "missing ELF symbol string table"),
+            (216, 512u32.to_le_bytes(), "ELF section exceeds file bounds"),
+            (160, 47u32.to_le_bytes(), "malformed ELF symbol table"),
+            (256, 1u32.to_le_bytes(), "malformed ELF symbol table"),
+            (280, 33u32.to_le_bytes(), "invalid ELF symbol name offset"),
+        ] {
+            let mut changed = clean.clone();
+            changed[offset..offset + value.len()].copy_from_slice(&value);
+            assert_eq!(
+                inspect_object(&changed, AARCH64),
+                Err(diagnostic),
+                "field at {offset}",
+            );
+        }
+        let mut unterminated = clean;
+        unterminated[305..336].fill(b'a');
+        assert_eq!(inspect_object(&unterminated, AARCH64), Err("unterminated ELF symbol name"));
+    }
+
+    #[test]
+    fn defined_absolute_symbols_are_not_undefined_imports() {
+        let mut bytes = object(X86_64);
+        bytes[305..312].copy_from_slice(b"getpid\0");
+        bytes[286..288].copy_from_slice(&0xfff1u16.to_le_bytes()); // SHN_ABS
+        bytes[288..296].copy_from_slice(&7u64.to_le_bytes());
+        inspect_object(&bytes, X86_64).unwrap();
+
+        bytes[286..288].fill(0); // SHN_UNDEF
+        assert_eq!(
+            inspect_object(&bytes, X86_64),
+            Err("generated Linux object references an unsupported external symbol"),
+        );
     }
 }

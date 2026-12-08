@@ -3,6 +3,8 @@
 //! a checked build of the generated test harnesses. `kamotsu test --bounds` runs the same
 //! loaded-package portion on each floor assignment ([`crate::bounds`]).
 
+mod coverage;
+
 use super::{exit_for, Ctx, FAILURE, SUCCESS};
 use crate::codes;
 use crate::native::harness;
@@ -10,10 +12,15 @@ use crate::package::Package;
 use makoto_base::{Diagnostic, Span};
 use makoto_interp::{Interpreter, Outcome, Verdict};
 use serde_json::json;
+use std::path::Path;
 
 pub fn run(ctx: &Ctx, native: bool) -> i32 {
+    run_with_report(ctx, native, None)
+}
+
+pub fn run_with_report(ctx: &Ctx, native: bool, report: Option<&Path>) -> i32 {
     let Some(pkg) = ctx.load_for(crate::approval::Operation::test(native)) else { return FAILURE };
-    match loaded(ctx, &pkg, native) {
+    match run_loaded(ctx, &pkg, native, report) {
         Ok(()) => SUCCESS,
         Err(stop) => stop.status,
     }
@@ -44,6 +51,10 @@ pub(crate) struct Stop {
 /// Admit `pkg` with ordinary `compiler::check`, then run its tests and examples in the
 /// interpreter (and natively with `native`). Nothing is written to either lock.
 pub(crate) fn loaded(ctx: &Ctx, pkg: &Package, native: bool) -> Result<(), Stop> {
+    run_loaded(ctx, pkg, native, None)
+}
+
+fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>) -> Result<(), Stop> {
     let r = ctx.reporter;
     let stop = |stage, status, reason: String| Stop { stage, status, reason };
     let verified = match crate::compiler::check(ctx, pkg) {
@@ -60,6 +71,7 @@ pub(crate) fn loaded(ctx: &Ctx, pkg: &Package, native: bool) -> Result<(), Stop>
             return Err(stop(Stage::Test, FAILURE, e.to_string()));
         }
     };
+    let interp = if report.is_some() { interp.with_coverage() } else { interp };
     let mut failed = 0;
     let tests = match interp.run_tests(&mut std::io::sink()) {
         Ok(t) => t,
@@ -109,6 +121,15 @@ pub(crate) fn loaded(ctx: &Ctx, pkg: &Package, native: bool) -> Result<(), Stop>
     }
     let total = tests.tests.len() + examples.examples.len();
     r.status("Interpreter", format!("{} of {total} tests and examples passed", total - failed.min(total)));
+
+    if let Some(path) = report {
+        let coverage = interp.coverage().expect("coverage enabled for this interpreter");
+        if let Err(error) = coverage::write(ctx, pkg, coverage.spans(), path) {
+            let reason = format!("cannot write coverage report {}: {error}", path.display());
+            r.diagnostic(&Diagnostic::error(codes::IO, Span::DUMMY, &reason), &pkg.map);
+            return Err(stop(Stage::Test, FAILURE, reason));
+        }
+    }
 
     if native {
         match harness::compare_all(&verified, &tests, &examples, &ctx.target().join("kamotsu/native"), r) {

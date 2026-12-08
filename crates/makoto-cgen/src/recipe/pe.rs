@@ -384,7 +384,6 @@ mod tests {
             for (offset, value) in [
                 (72, 1),                     // Timestamp
                 (88 + 16, 0x2000),           // Entry in data
-                (88 + 112 + 13 * 8, 0x2000), // Delay imports
                 (328 + 36, 0xe0000020),      // Writable code
                 (368 + 12, 0x1000),          // Overlapping sections
                 (1024, 0xffff_ffff),         // Unmapped lookup table
@@ -408,17 +407,97 @@ mod tests {
     }
 
     #[test]
+    fn import_descriptors_and_thunks_must_consume_the_address_table() {
+        const OPTIONAL_HEADER: usize = 88;
+        const IMPORT_SECTION: usize = 1024;
+        let clean = image(X86_64);
+        for (offset, value, diagnostic) in [
+            (OPTIONAL_HEADER + 124, 19, "empty PE imports"),
+            (IMPORT_SECTION + 20, 0x2030, "invalid PE import descriptor terminator"),
+            (IMPORT_SECTION + 4, 1, "bound, forwarded, or noncontiguous PE import descriptor"),
+            (IMPORT_SECTION + 8, 1, "bound, forwarded, or noncontiguous PE import descriptor"),
+            (IMPORT_SECTION + 16, 0x2048, "bound, forwarded, or noncontiguous PE import descriptor"),
+            (OPTIONAL_HEADER + 212, 24, "unexpected entries in PE import address table"),
+        ] {
+            let mut changed = clean.clone();
+            put32(&mut changed, offset, value);
+            assert_eq!(inspect(&changed, X86_64), Err(diagnostic), "field at {offset}");
+        }
+
+        // A valid lookup entry followed only by on-disk alignment bytes must not
+        // borrow its null terminator from beyond the section's virtual extent.
+        let mut changed = clean;
+        put32(&mut changed, IMPORT_SECTION, 0x2078);
+        put32(&mut changed, IMPORT_SECTION + 0x78, 0x2060);
+        assert_eq!(inspect(&changed, X86_64), Err("unterminated PE import table"));
+    }
+
+    #[test]
+    fn loader_directories_need_initialized_non_executable_bytes() {
+        const OPTIONAL_HEADER: usize = 88;
+        let mut clean = image(ARM64);
+        let mut no_imports = clean.clone();
+        no_imports[OPTIONAL_HEADER + 120..OPTIONAL_HEADER + 128].fill(0);
+        no_imports[OPTIONAL_HEADER + 208..OPTIONAL_HEADER + 216].fill(0);
+        inspect(&no_imports, ARM64).unwrap();
+
+        let mut executable_directory = clean.clone();
+        put32(&mut executable_directory, OPTIONAL_HEADER + 120, 0x1000);
+        assert_eq!(
+            inspect(&executable_directory, ARM64),
+            Err("PE loader directory in executable section"),
+        );
+
+        // An in-bounds delay-import directory is still outside the known loader closure.
+        let mut delay = clean.clone();
+        put32(&mut delay, OPTIONAL_HEADER + 112 + 13 * 8, 0x2060);
+        put32(&mut delay, OPTIONAL_HEADER + 116 + 13 * 8, 32);
+        assert_eq!(inspect(&delay, ARM64), Err("unsupported PE data directory"));
+
+        // A pure BSS section is valid to load but cannot supply import descriptors.
+        put16(&mut clean, 70, 3);
+        put32(&mut clean, OPTIONAL_HEADER + 56, 0x4000);
+        let bss = &mut clean[408..448];
+        bss[..4].copy_from_slice(b".bss");
+        put32(bss, 8, 512);
+        put32(bss, 12, 0x3000);
+        put32(bss, 36, 0xc0000080);
+        inspect(&clean, ARM64).unwrap();
+
+        put32(&mut clean, OPTIONAL_HEADER + 120, 0x3004);
+        assert_eq!(inspect(&clean, ARM64), Err("PE RVA refers to zero-fill"));
+    }
+
+    #[test]
+    fn virtual_extent_and_file_backing_are_checked_separately() {
+        let clean = image(ARM64);
+        let mut wrapped = clean.clone();
+        put32(&mut wrapped, 368 + 12, 0xfffff000);
+        put32(&mut wrapped, 368 + 8, 0x2000);
+        assert_eq!(inspect(&wrapped, ARM64), Err("PE virtual section wraps"));
+
+        let mut overlapping = clean;
+        put32(&mut overlapping, 368 + 20, 512);
+        assert_eq!(inspect(&overlapping, ARM64), Err("overlapping or unaligned PE file sections"));
+    }
+
+    fn object(machine: u16) -> Vec<u8> {
+        let mut object = vec![0; 96];
+        put16(&mut object, 0, machine);
+        put16(&mut object, 2, 1);
+        put32(&mut object, 8, 60);
+        put32(&mut object, 12, 1);
+        object[20..25].copy_from_slice(b".text");
+        object[60..66].copy_from_slice(b"fwrite");
+        object[76] = 2; // External symbol.
+        put32(&mut object, 78, 18);
+        object
+    }
+
+    #[test]
     fn checks_generated_object_symbols_and_directives() {
         for machine in [ARM64, X86_64] {
-            let mut obj = vec![0; 96];
-            put16(&mut obj, 0, machine);
-            put16(&mut obj, 2, 1);
-            put32(&mut obj, 8, 60);
-            put32(&mut obj, 12, 1);
-            obj[20..25].copy_from_slice(b".text");
-            obj[60..66].copy_from_slice(b"fwrite");
-            obj[76] = 2; // External symbol
-            put32(&mut obj, 78, 18);
+            let mut obj = object(machine);
             inspect_object(&obj, machine).unwrap();
             obj[60..67].copy_from_slice(b"WinExec");
             assert!(inspect_object(&obj, machine).is_err());
@@ -429,5 +508,48 @@ mod tests {
             obj[20..28].copy_from_slice(b".drectve");
             assert!(inspect_object(&obj, machine).is_err());
         }
+    }
+
+    #[test]
+    fn long_coff_section_names_cannot_hide_linker_directives() {
+        let mut object = object(ARM64);
+        object[20..28].fill(0);
+        object[20..22].copy_from_slice(b"/4");
+        object[82..91].copy_from_slice(b".text$run");
+        inspect_object(&object, ARM64).unwrap();
+
+        object[82..91].copy_from_slice(b".drectve\0");
+        assert_eq!(
+            inspect_object(&object, ARM64),
+            Err("generated COFF object contains linker directives"),
+        );
+        object[21] = b'x';
+        assert_eq!(inspect_object(&object, ARM64), Err("invalid COFF section name"));
+    }
+
+    #[test]
+    fn coff_auxiliary_records_are_bounded_and_followed_by_symbols() {
+        let mut object = object(X86_64);
+        object[60..68].copy_from_slice(b".text\0\0\0");
+        put16(&mut object, 72, 1);
+        object[76] = 3; // Static section symbol.
+        object[77] = 1; // One auxiliary section-definition record.
+        assert_eq!(
+            inspect_object(&object, X86_64),
+            Err("truncated COFF auxiliary symbol records"),
+        );
+
+        object.resize(118, 0);
+        put32(&mut object, 12, 3);
+        object[78..96].fill(0);
+        object[96..102].copy_from_slice(b"fwrite");
+        object[112] = 2;
+        put32(&mut object, 114, 4);
+        inspect_object(&object, X86_64).unwrap();
+        object[96..103].copy_from_slice(b"WinExec");
+        assert_eq!(
+            inspect_object(&object, X86_64),
+            Err("generated COFF object references an unsupported external symbol"),
+        );
     }
 }

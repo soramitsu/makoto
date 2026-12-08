@@ -10,6 +10,19 @@ use makoto_validate::build::{ret_unit, FnBuilder, ProgramBuilder};
 
 #[test]
 fn equality_ignores_padding_and_inactive_option_payloads() {
+    check_padding_and_inactive_option_payloads(false);
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "requires the optional Windows Clang ASan and UBSan runtimes"
+)]
+fn equality_ignores_padding_and_inactive_option_payloads_under_sanitizers() {
+    check_padding_and_inactive_option_payloads(true);
+}
+
+fn check_padding_and_inactive_option_payloads(sanitize: bool) {
     let mut pb = ProgramBuilder::new("padded");
     let padded = pb.add_struct(
         "main",
@@ -65,13 +78,11 @@ int main(void) {{
         types = layout.definitions,
         helpers = layout.helpers
     );
-    for sanitize in [false, true] {
-        let output = native::compile_and_run(&source, sanitize);
-        assert!(
-            output.stderr.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.status.code(), Some(0));
-    }
+    let output = native::compile_and_run(&source, sanitize);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0));
 }

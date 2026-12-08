@@ -8,6 +8,7 @@ on:
     paths: &package_inputs
       - '.github/workflows/kamotsu-package-tests.yml'
       - '.gitattributes'
+      - '.cargo/config.toml'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
@@ -65,6 +66,32 @@ jobs:
           cargo test --release --locked -p kamotsu \
             --test shared_witnesses --test replace_and_approval
 
+  unit-coverage:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.94.1 --profile minimal --component llvm-tools-preview
+      - run: cargo install cargo-llvm-cov --version 0.6.21 --locked
+      - name: Run Rust unit tests and export line coverage
+        run: cargo codecov
+      - name: Test Makoto coverage through the CLI
+        run: cargo test --locked -p kamotsu --test test_coverage --test scalar_text_boundaries
+      - name: Measure the parallel-map package
+        run: cargo run --locked -p kamotsu -- --package examples/parallel-map test --coverage-report target/parallel-map.info
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: line-coverage
+          path: |
+            target/rust-unit.info
+            target/parallel-map.info
+          if-no-files-found: error
+
   linux-native-release:
     if: github.event_name != 'workflow_dispatch'
     strategy:
@@ -112,12 +139,12 @@ jobs:
           Write-Host "Native Windows host $actual"
           rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
       - run: cargo build --release --locked -p kamotsu -p makotoc
-      - run: cargo test --release --locked -p makoto-cgen --lib recipe::pe::tests
+      - name: Run workspace unit tests on native Windows
+        run: cargo unit --release
       - run: cargo test --release --locked -p makoto-cgen --lib both_windows_images_are_reproducible_and_restrict_imports -- --ignored
       - run: cargo test --release --locked -p makoto-cgen --lib windows_emitted_harness_dispatches_only_valid_selectors -- --ignored
-      - run: cargo test --release --locked -p kamotsu --lib release::windows::tests
-      - run: cargo test --release --locked -p kamotsu --lib witness_cache::tests
-      - run: cargo test --release --locked -p kamotsu --lib sources::objects::tests
-      - run: cargo test --release --locked -p kamotsu --test generator
+      - run: cargo test --release --locked -p kamotsu --test generator --test test_coverage --test scalar_text_boundaries
+      - name: Run the parallel-map package tests with native execution and coverage
+        run: ./target/release/kamotsu.exe --package examples/parallel-map test --native --coverage
       - name: Qualify the seven executable releases and reject changed evidence
         run: python scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }}

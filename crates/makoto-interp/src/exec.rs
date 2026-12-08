@@ -104,6 +104,7 @@ impl Recorder {
 }
 
 pub(crate) struct Machine<'p> {
+    coverage: Option<&'p crate::ExecutionCoverage>,
     p: &'p Program,
     limits: Limits,
     check: bool,
@@ -223,8 +224,8 @@ fn is_aggregate(p: &Program, t: &Ty) -> bool {
 }
 
 impl<'p> Machine<'p> {
-    pub(crate) fn new(p: &'p Program, limits: Limits, check: bool) -> Self {
-        Machine { p, limits, check, input: None, stream: None, out: Vec::new(), steps: 0, workspace_bytes: 0, depth: 0, rec: Recorder { max: limits.max_records, ..Recorder::default() }, memo: Memo::default() }
+    pub(crate) fn new(p: &'p Program, limits: Limits, check: bool, coverage: Option<&'p crate::ExecutionCoverage>) -> Self {
+        Machine { p, limits, check, coverage, input: None, stream: None, out: Vec::new(), steps: 0, workspace_bytes: 0, depth: 0, rec: Recorder { max: limits.max_records, ..Recorder::default() }, memo: Memo::default() }
     }
 
     pub(crate) fn with_io(mut self, input: &'p mut (dyn Read + Send), output: &'p mut (dyn Write + Send)) -> Self {
@@ -575,6 +576,9 @@ impl<'p> Machine<'p> {
     }
 
     fn stmt(&mut self, fr: &mut Frame<'p>, s: &'p Stmt) -> X<Flow> {
+        if let Some(coverage) = self.coverage {
+            coverage.record(s);
+        }
         match &s.kind {
             StmtKind::Let { dst, rv } => {
                 let v = self.rvalue(fr, s, *dst, rv)?;
