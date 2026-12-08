@@ -377,3 +377,274 @@ fn executable_aggregate_constructors_check_the_declared_layout_and_payload() {
         rejects(&changed, E_EXEC_TYPING, message);
     }
 }
+
+#[test]
+fn example_observations_must_match_the_callee_even_when_every_value_is_closed() {
+    let original = crate::samples::transfer();
+    validate(&original).unwrap();
+    let changed = |edit: fn(&mut Example)| {
+        let mut p = original.clone();
+        edit(&mut p.examples[0]);
+        p
+    };
+    rejects(
+        &changed(|e| e.name.name = "@example2".into()),
+        E_EXAMPLE,
+        "must be named",
+    );
+    rejects(
+        &changed(|e| e.callee = FnId(u32::MAX)),
+        E_STRUCTURE,
+        "does not exist",
+    );
+    rejects(
+        &changed(|e| e.callee = FnId(0)),
+        E_EXAMPLE,
+        "example of an intrinsic",
+    );
+    rejects(&changed(|e| e.args.clear()), E_EXAMPLE, "example gives 0");
+    rejects(
+        &changed(|e| e.args[0].before = s_bool(true)),
+        E_EXAMPLE,
+        "argument 0 has type",
+    );
+    rejects(
+        &changed(|e| e.args[0].after = None),
+        E_EXAMPLE,
+        "needs `before => after`",
+    );
+    rejects(
+        &changed(|e| e.args[0].after = Some(s_bool(true))),
+        E_EXAMPLE,
+        "outcome of argument 0 has type",
+    );
+    rejects(
+        &changed(|e| e.args[2].after = Some(e.args[2].before.clone())),
+        E_EXAMPLE,
+        "cannot have an outcome",
+    );
+    rejects(
+        &changed(|e| e.outcome = None),
+        E_EXAMPLE,
+        "needs an outcome",
+    );
+    rejects(
+        &changed(|e| e.outcome = Some(s_int(0))),
+        E_SPEC_TYPING,
+        "example outcome",
+    );
+}
+
+#[test]
+fn switch_validation_checks_the_domain_before_accepting_a_default_arm() {
+    use Pattern::{Bool, Int, Variant, Wildcard};
+    let program = |ty: Ty, patterns: Vec<Pattern>| {
+        let mut builder = ProgramBuilder::new("switches");
+        builder.add_enum("main", "Light", &["Red", "Green"]);
+        let mut f = FnBuilder::new("main", "choose", Ty::Unit);
+        let x = f.param("x", ty, ParamMode::Value);
+        let arms = patterns
+            .into_iter()
+            .map(|pattern| (pattern, vec![ret_unit()]))
+            .collect();
+        builder.add_fn(f.finish(vec![switch(copy(x), arms)]));
+        builder.finish()
+    };
+    let color = Ty::Enum(TypeId(0));
+    validate_partial(&program(color.clone(), vec![Variant(0), Variant(1)])).unwrap();
+    validate_partial(&program(U8, vec![Int("255".into()), Wildcard])).unwrap();
+    for (ty, patterns, message) in [
+        (U8, vec![], "no arms"),
+        (
+            U8,
+            vec![Int("01".into()), Wildcard],
+            "not a canonical decimal",
+        ),
+        (U8, vec![Int("-1".into()), Wildcard], "outside"),
+        (U8, vec![Int("256".into()), Wildcard], "outside"),
+        (U8, vec![Bool(true), Wildcard], "does not fit"),
+        (color.clone(), vec![Variant(2), Wildcard], "no variant"),
+        (color, vec![Variant(0)], "not exhaustive"),
+        (Ty::Bool, vec![Bool(true), Bool(true), Wildcard], "repeats"),
+        (Ty::Bool, vec![Wildcard, Bool(true)], "follows a wildcard"),
+        (
+            Ty::Bool,
+            vec![Bool(false), Bool(true), Wildcard],
+            "wildcard arm is unreachable",
+        ),
+    ] {
+        rejects(&program(ty, patterns), E_PATTERNS, message);
+    }
+}
+
+#[test]
+fn invalid_type_tables_are_rejected_even_if_no_function_mentions_the_type() {
+    let mut builder = ProgramBuilder::new("schema");
+    let flag = builder.add_enum("main", "Flag", &["Off", "On"]);
+    let pair = builder.add_struct("main", "Pair", &[("flag", Ty::Enum(flag)), ("n", U8)], true);
+    let holder = builder.add_struct("main", "Holder", &[("pair", Ty::Struct(pair))], false);
+    let original = builder.finish();
+    validate_partial(&original).unwrap();
+
+    let mut cyclic = original.clone();
+    let TypeDef::Struct(s) = &mut cyclic.types[pair.index()] else {
+        unreachable!()
+    };
+    s.fields[0].ty = Ty::Struct(holder);
+    rejects(&cyclic, E_TYPE_FORMATION, "contains itself by value");
+
+    let mut repeated = original.clone();
+    let TypeDef::Struct(s) = &mut repeated.types[pair.index()] else {
+        unreachable!()
+    };
+    s.fields[1].name = "flag".into();
+    rejects(&repeated, E_TYPE_FORMATION, "duplicate field");
+
+    for (variants, message) in [
+        (vec![], "no variants"),
+        (vec!["On".into(), "On".into()], "duplicate variant"),
+    ] {
+        let mut changed = original.clone();
+        let TypeDef::Enum(e) = &mut changed.types[flag.index()] else {
+            unreachable!()
+        };
+        e.variants = variants;
+        rejects(&changed, E_TYPE_FORMATION, message);
+    }
+}
+
+#[test]
+fn recursive_and_entry_function_metadata_cannot_override_the_body() {
+    let original = crate::samples::factorial();
+    validate(&original).unwrap();
+    let fact = find_fn(&original, "main", "fact").unwrap();
+    let changed = |edit: fn(&mut Func)| {
+        let mut p = original.clone();
+        edit(&mut p.fns[fact.index()]);
+        p
+    };
+    rejects(
+        &changed(|f| f.inline_always = true),
+        E_CALL_GRAPH,
+        "recursive function cannot use",
+    );
+    rejects(
+        &changed(|f| f.decreases.clear()),
+        E_CALL_GRAPH,
+        "must be present exactly",
+    );
+    rejects(
+        &changed(|f| f.test = true),
+        E_STRUCTURE,
+        "takes no parameters",
+    );
+    rejects(&changed(|f| f.body = None), E_STRUCTURE, "has no body");
+    rejects(
+        &changed(|f| f.body = Some(vec![])),
+        E_EXITS,
+        "completes without",
+    );
+    rejects(
+        &changed(|f| f.effects = vec![Effect::Io, Effect::Io]),
+        E_EFFECTS,
+        "without duplicates",
+    );
+    rejects(
+        &changed(|f| f.params[0].local = LocalId(1)),
+        E_LOCALS,
+        "parameters must be locals",
+    );
+}
+
+#[test]
+fn recursive_specs_and_lemmas_require_measures_on_the_actual_self_calls() {
+    let mut builder = ProgramBuilder::new("induction");
+    let count = builder.reserve_spec_fn();
+    let call = |arg| s_call(count, vec![arg], Ty::MathInt);
+    let mut f = SpecFnBuilder::new("main", "count", Ty::MathInt);
+    let n = s_local(f.param("n", Ty::MathInt), Ty::MathInt);
+    f.public()
+        .requires(s_ge(n.clone(), s_int(0)))
+        .decreases(n.clone());
+    let body = s_if(
+        s_eq(n.clone(), s_int(0)),
+        s_int(0),
+        s_add(s_int(1), call(s_sub(n, s_int(1)))),
+    );
+    builder.define_spec_fn(count, f.finish(Some(count), body));
+
+    let induction = builder.reserve_lemma();
+    let mut lemma = LemmaBuilder::new("main", "identity");
+    let n = s_local(lemma.param("n", Ty::MathInt), Ty::MathInt);
+    lemma
+        .public()
+        .requires(s_ge(n.clone(), s_int(0)))
+        .ensures(s_eq(call(n.clone()), n.clone()))
+        .decreases(n.clone());
+    let proof = vec![step(GhostKind::If {
+        cond: s_gt(n.clone(), s_int(0)),
+        then_steps: vec![step(GhostKind::LemmaCall {
+            lemma: induction,
+            args: vec![s_sub(n, s_int(1))],
+        })],
+        else_steps: vec![],
+    })];
+    builder.define_lemma(induction, lemma.finish(Some(proof)));
+    let program = builder.finish();
+    validate_partial(&program).unwrap();
+    assert_eq!(find_spec_fn(&program, "main", "count"), Some(count));
+    assert!(program.spec_fns[count.index()].recursive);
+
+    // Self-reference is valid in the body, but forbidden in argument,
+    // precondition and measure positions, even under another expression.
+    let mut nested = program.clone();
+    nested.spec_fns[count.index()].body = call(s_add(s_int(1), call(s_int(0))));
+    rejects(&nested, E_CALL_GRAPH, "arguments of another self-call");
+    let mut pre = program.clone();
+    pre.spec_fns[count.index()].requires[0].prop = s_eq(call(s_int(0)), s_int(0));
+    rejects(&pre, E_CALL_GRAPH, "requires clause calls");
+    let mut measure = program.clone();
+    measure.spec_fns[count.index()].decreases[0] = s_add(s_int(1), call(s_int(0)));
+    rejects(&measure, E_CALL_GRAPH, "measure calls");
+    let mut flag = program.clone();
+    flag.spec_fns[count.index()].recursive = false;
+    rejects(&flag, E_CALL_GRAPH, "`recursive` is false");
+    let mut missing = program.clone();
+    missing.lemmas[induction.index()].decreases.clear();
+    rejects(
+        &missing,
+        E_CALL_GRAPH,
+        "exactly when the lemma calls itself",
+    );
+    let mut extra = program;
+    extra.lemmas[induction.index()].body = Some(vec![]);
+    rejects(&extra, E_CALL_GRAPH, "exactly when the lemma calls itself");
+}
+
+#[test]
+fn refined_array_constants_must_be_fully_evaluated_at_every_leaf() {
+    let mut builder = ProgramBuilder::new("digits");
+    let byte = |n| s_mint(n, IntTy::U8);
+    let digit = builder.add_refine("main", "Digit", U8, s_le(s_lift(s_self(U8)), s_int(9)));
+    let ty = Ty::Refined(digit);
+    let one = s_coerce(byte(1), ty.clone());
+    let value = s_array(ty.clone(), vec![one.clone(), one.clone()]);
+    let index = builder.add_const("main", "DIGITS", value.ty.clone(), value);
+    let program = builder.finish();
+    validate_partial(&program).unwrap();
+
+    // Even equivalent, well-typed expressions aren't canonical constant values.
+    let mut repeated = program.clone();
+    repeated.consts[index].value = s_repeat(one.clone(), 2);
+    rejects(&repeated, E_CONSTANTS, "never `Repeat`");
+    let mut conditional = program.clone();
+    let computed = s_coerce(s_if(s_bool(true), byte(1), byte(0)), ty.clone());
+    conditional.consts[index].value = s_array(ty.clone(), vec![one, computed]);
+    rejects(&conditional, E_CONSTANTS, "Coerce");
+    let mut cyclic = program;
+    let TypeDef::Refine(r) = &mut cyclic.types[digit.index()] else {
+        unreachable!()
+    };
+    r.base = ty;
+    rejects(&cyclic, E_TYPE_FORMATION, "is cyclic");
+}

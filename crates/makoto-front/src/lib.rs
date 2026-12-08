@@ -528,3 +528,6 @@ fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Option
     let _: BTreeMap<(), ()> = BTreeMap::new();
     Ok(out)
 }
+
+#[cfg(test)]
+mod language_tests;

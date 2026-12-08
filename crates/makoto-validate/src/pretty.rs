@@ -821,3 +821,6 @@ fn spec_in(p: &Program, locals: &[LocalDecl], names: &std::collections::BTreeMap
         SpecKind::Variant(t, i) => variant_name(p, *t, *i),
     }
 }
+
+#[cfg(test)]
+mod tests;
