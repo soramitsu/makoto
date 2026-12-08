@@ -1720,3 +1720,6 @@ pub(crate) fn spec_children(e: &Spec) -> Vec<&Spec> {
         SpecKind::Forall(_, b) | SpecKind::Exists(_, b) => vec![b],
     }
 }
+
+#[cfg(test)]
+mod tests;
