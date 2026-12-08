@@ -642,6 +642,9 @@ pub(super) fn build(
 }
 
 #[cfg(test)]
+mod input_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

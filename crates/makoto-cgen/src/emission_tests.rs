@@ -1,0 +1,38 @@
+mod crc;
+mod identity;
+mod loops;
+mod lowering;
+mod optimizations;
+mod reductions;
+
+use makoto_core::{FnId, Program};
+
+fn program(source: &str) -> Program {
+    let options = makoto_front::Options {
+        package: "cgen-tests".into(),
+        granted: None,
+    };
+    makoto_front::check_package(&[("src/main.mkt", source.as_bytes())], &options)
+        .unwrap_or_else(|diagnostics| panic!("{diagnostics:?}\n{source}"))
+        .program
+}
+
+fn function(program: &Program, name: &str) -> FnId {
+    FnId(
+        program
+            .fns
+            .iter()
+            .position(|f| f.name.name == name)
+            .unwrap_or_else(|| panic!("missing {name}")) as u32,
+    )
+}
+
+fn implementation<'a>(c: &'a str, program: &Program, name: &str) -> &'a str {
+    let signature = format!(" mk_fn{}(", function(program, name).0);
+    let offset = c
+        .lines()
+        .find(|line| line.contains(&signature) && line.ends_with(" {"))
+        .unwrap_or_else(|| panic!("missing definition of {name}"));
+    let body = c.split_once(offset).unwrap().1;
+    body.split_once("\n}").unwrap().0
+}
