@@ -87,8 +87,7 @@ pub const MISPLACED_REFERENCE_TYPE: &str = "E0115";
 /// `ghost let mut`, or `let mut` in a proof block: ghost and proof bindings are immutable
 /// (ch. 02 §1 rule 1).
 pub const IMMUTABLE_GHOST: &str = "E0116";
-/// An attribute other than `#[test]` on a function or `#[derive(Copy)]` on a struct, or a
-/// duplicate attribute (ch. 01 §7).
+/// An unknown, malformed, misplaced or duplicate item attribute (ch. 01 §7).
 pub const BAD_ATTRIBUTE: &str = "E0117";
 /// `pub` or attributes on an `example`, `mod` or `use` item (ch. 01 §2 `Item`).
 pub const MODIFIER_NOT_ALLOWED: &str = "E0118";

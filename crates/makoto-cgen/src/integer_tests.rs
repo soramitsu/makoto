@@ -119,6 +119,9 @@ fn inputs(ty: IntTy, op: Operator) -> Vec<(i128, i128)> {
     let mut lhs = boundary_values(ty);
     let rhs = match op {
         Operator::Cast(to, _) => {
+            if ty.bits() == 8 {
+                lhs.extend(ty.min()..=ty.max());
+            }
             for v in [to.min(), to.max()] {
                 lhs.extend([v - 1, v, v + 1].into_iter().filter(|x| ty.contains(*x)));
             }
@@ -127,7 +130,13 @@ fn inputs(ty: IntTy, op: Operator) -> Vec<(i128, i128)> {
         Operator::Neg | Operator::BitNot => vec![0],
         Operator::Binary(op) if op.is_shift() => {
             let w = i128::from(ty.bits());
-            let counts = [0, 1, w / 2, w - 1, w, w + 1, i128::from(u32::MAX)];
+            let mut counts = BTreeSet::from([0, 1, w / 2, w - 1, w, w + 1, i128::from(u32::MAX)]);
+            if op == BinOp::Shr && ty.signed() {
+                counts.extend(0..w);
+                if ty == IntTy::I8 {
+                    lhs.extend(ty.min()..=ty.max());
+                }
+            }
             for count in counts.iter().copied().filter(|n| *n < w) {
                 for edge in [ty.min() >> count, ty.max() >> count] {
                     lhs.extend(
@@ -137,7 +146,22 @@ fn inputs(ty: IntTy, op: Operator) -> Vec<(i128, i128)> {
                     );
                 }
             }
-            counts.to_vec()
+            counts.into_iter().collect()
+        }
+        Operator::Binary(BinOp::Mul) if ty.signed() => {
+            // The quotient and its neighbors straddle the positive or negative
+            // product limit for each divisor. Include i64 values beyond f64 precision.
+            for divisor in [-17, -3, -2, -1, 2, 3, 17] {
+                for limit in [ty.min(), ty.max()] {
+                    let edge = limit / divisor;
+                    lhs.extend(
+                        [edge - 1, edge, edge + 1, divisor]
+                            .into_iter()
+                            .filter(|x| ty.contains(*x)),
+                    );
+                }
+            }
+            lhs.iter().copied().collect()
         }
         Operator::Binary(_) => lhs.iter().copied().collect(),
     };
@@ -171,6 +195,9 @@ fn generated_case(ty: IntTy, op: Operator, id: usize) -> String {
         Operator::Cast(to, wrapping) => cast(ty, to, wrapping, &lhs),
     };
     let mut case = format!("case {id}: got = {};\n", expression.value);
+    if matches!(op, Operator::Binary(BinOp::Add | BinOp::Sub | BinOp::Div | BinOp::Rem | BinOp::Shr) | Operator::Cast(_, false)) {
+        case.push_str("check_fault_value = 1;\n");
+    }
     for (index, (class, predicate)) in expression.faults.into_iter().enumerate() {
         if index > 0 {
             case.push_str("else ");
@@ -179,6 +206,17 @@ fn generated_case(ty: IntTy, op: Operator, id: usize) -> String {
     }
     case.push_str("break;\n");
     case
+}
+
+#[test]
+fn representable_casts_need_no_runtime_check() {
+    for from in IntTy::ALL {
+        for to in IntTy::ALL {
+            let fits = to.contains(from.min()) && to.contains(from.max());
+            assert_eq!(cast(from, to, false, "x").faults.is_empty(), fits, "{from} to {to}");
+            assert!(cast(from, to, true, "x").faults.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -208,7 +246,24 @@ fn execute_words_against_model(sanitize: bool) {
             for (a, b) in inputs(ty, op) {
                 let (fault, value) = match model(ty, op, a, b) {
                     Ok(v) => (0, v),
-                    Err(class) => (fault_number(class), 0),
+                    Err(class) => {
+                        // Release shifts mask the count. Division returns the low
+                        // word for MIN / -1 and zero for the other faulting cases.
+                        let value = match op {
+                            // Release casts still return the low destination word.
+                            Operator::Cast(to, _) => encoded(to, a),
+                            Operator::Binary(BinOp::Add) => encoded(ty, a + b),
+                            Operator::Binary(BinOp::Sub) => encoded(ty, a - b),
+                            Operator::Binary(BinOp::Shr) => {
+                                encoded(ty, a >> (b % i128::from(ty.bits())))
+                            }
+                            Operator::Binary(BinOp::Div) if a == ty.min() && b == -1 => {
+                                encoded(ty, a)
+                            }
+                            _ => 0,
+                        };
+                        (fault_number(class), value)
+                    }
                 };
                 let lhs = encoded(ty, a);
                 let rhs = if matches!(op, Operator::Binary(b) if b.is_shift()) {
@@ -231,11 +286,12 @@ int main(void) {{
                            &id, &a, &b, &expected_fault, &expected)) == 5) {{
         volatile uint64_t got;
         int fault = 0;
+        int check_fault_value = 0;
         switch (id) {{
             {cases}
             default: return 2;
         }}
-        if (fault != expected_fault || (fault == 0 && got != expected)) {{
+        if (fault != expected_fault || ((fault == 0 || check_fault_value) && got != expected)) {{
             fprintf(stderr, "%u %" PRIx64 " %" PRIx64 " expected=%d:%" PRIx64
                     " got=%d:%" PRIx64 "\n", id, a, b, expected_fault, expected, fault, got);
             return 1;
@@ -245,8 +301,22 @@ int main(void) {{
 }}
 "#
     );
+    // Keep wrapping word expressions usable directly in 32-bit arithmetic.
+    // Each boundary result is checked before any assignment can narrow it.
+    let mut word_assertions = String::new();
+    for (op, a, b, expected) in [
+        (BinOp::AddWrap, "UINT32_MAX", "1", "0"),
+        (BinOp::SubWrap, "0", "1", "UINT32_MAX"),
+        (BinOp::MulWrap, "UINT32_MAX", "UINT32_MAX", "1"),
+    ] {
+        let expr = binary(op, IntTy::U32, a, b).value;
+        assert!(!expr.contains("uint64_t") && !expr.contains("mk_i_narrow"), "{expr}");
+        writeln!(word_assertions,
+            "_Static_assert(_Generic(({expr}), uint32_t: 1, default: 0) && ({expr}) == {expected}, \"wrapping u32\");"
+        ).unwrap();
+    }
     let source = format!(
-        "#include <inttypes.h>\n#include <stdio.h>\n{}\n{main_body}",
+        "#include <inttypes.h>\n#include <stdio.h>\n{PRODUCT_PRELUDE}\n{SUM_PRELUDE}\n{}\n{word_assertions}{main_body}",
         prelude(&main_body),
     );
     let mode = if sanitize { "sanitized" } else { "optimized" };
@@ -261,60 +331,62 @@ int main(void) {{
     let _cleanup = Cleanup(dir.clone());
     fs::write(dir.join("words.c"), source).unwrap();
     fs::write(dir.join("cases"), vectors).unwrap();
-    #[cfg(windows)]
-    let (mut compiler, executable) = {
-        let mut clang = Command::new(r"C:\Program Files\LLVM\bin\clang.exe");
-        clang
-            .arg(format!(
-                "--target={}-pc-windows-msvc",
-                std::env::consts::ARCH
-            ))
-            .args(["-fuse-ld=lld", "-D_CRT_SECURE_NO_WARNINGS"]);
-        (clang, "words.exe")
-    };
-    #[cfg(not(windows))]
-    let (mut compiler, executable) = (Command::new("/usr/bin/cc"), "words");
-    if sanitize {
-        compiler.args(["-fsanitize=undefined,address", "-fno-sanitize-recover=all"]);
+    for portable in [false, true] {
+        #[cfg(windows)]
+        let (mut cc, executable) = {
+            let mut clang = Command::new(r"C:\Program Files\LLVM\bin\clang.exe");
+            clang
+                .arg(format!("--target={}-pc-windows-msvc", std::env::consts::ARCH))
+                .args(["-fuse-ld=lld", "-D_CRT_SECURE_NO_WARNINGS"]);
+            (clang, "words.exe")
+        };
+        #[cfg(not(windows))]
+        let (mut cc, executable) = (Command::new("/usr/bin/cc"), "words");
+        if sanitize {
+            cc.args(["-fsanitize=undefined,address", "-fno-sanitize-recover=all"]);
+        }
+        if portable {
+            cc.args(["-DMK_MUL_TEST_PORTABLE=1", "-DMK_SUM_TEST_PORTABLE=1"]);
+        }
+        let compile = cc
+            .args([
+                "-std=c11",
+                "-O2",
+                // Keep the sanitizer sensitive to an accidental signed operation after a
+                // narrow unsigned carrier undergoes C's integer promotions.
+                "-fno-wrapv",
+                "-fno-strict-aliasing",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "words.c",
+                "-o",
+                executable,
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = Command::new(dir.join(executable))
+            .current_dir(&dir)
+            .stdin(Stdio::from(fs::File::open(dir.join("cases")).unwrap()))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        let failed_op = stderr
+            .split_whitespace()
+            .next()
+            .and_then(|id| id.parse::<usize>().ok())
+            .and_then(|id| descriptions.get(id));
+        assert!(
+            run.status.success() && stderr.is_empty(),
+            "{failed_op:?}: {stderr}"
+        );
     }
-    let compile = compiler
-        .args([
-            "-std=c11",
-            "-O2",
-            // Keep the sanitizer sensitive to an accidental signed operation after a
-            // narrow unsigned carrier undergoes C's integer promotions.
-            "-fno-wrapv",
-            "-fno-strict-aliasing",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "words.c",
-            "-o",
-            executable,
-        ])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert!(
-        compile.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    let run = Command::new(dir.join(executable))
-        .current_dir(&dir)
-        .stdin(Stdio::from(fs::File::open(dir.join("cases")).unwrap()))
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    let failed_op = stderr
-        .split_whitespace()
-        .next()
-        .and_then(|id| id.parse::<usize>().ok())
-        .and_then(|id| descriptions.get(id));
-    assert!(
-        run.status.success() && stderr.is_empty(),
-        "{failed_op:?}: {stderr}"
-    );
 }
 
 #[test]

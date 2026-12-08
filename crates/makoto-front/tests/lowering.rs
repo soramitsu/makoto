@@ -17,6 +17,43 @@ fn assert_fn(src: &str, qname: &str, expected: &str) {
 const PRINT: &str = "fn p(x: u8) -> u8 uses io { print_uint(x as u64); x }\nfn main() {}\n";
 
 #[test]
+fn unroll_encodes_only_the_annotated_loop() {
+    let source = "fn main() { let mut i: u8 = 3; #[unroll] while i > 0 decreases i as int { i -= 1; }
+                             while i > 0 decreases i as int { i -= 1; } }";
+    let program = ok(source).program;
+    let main = program.fns.iter().find(|f| f.name == QName::new("main", "main")).unwrap();
+    let hints: Vec<bool> = main.body.as_ref().unwrap().iter()
+        .filter_map(|s| match s.kind {
+            StmtKind::While { unroll, .. } => Some(unroll),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hints, [true, false]);
+    let json = program.to_canonical_json().unwrap();
+    assert_eq!(json.matches("\"unroll\":true").count(), 1);
+    assert!(!json.contains("\"unroll\":false"));
+    assert!(!ok(&source.replace("#[unroll]", "")).program.to_canonical_json().unwrap().contains("unroll"));
+}
+
+#[test]
+fn inline_always_is_recorded_on_the_implementation() {
+    let output = ok_files(&[
+        ("src/main.mkt", "mod math; fn main() -> u8 { math::value() }"),
+        ("src/math.spec.mkt", "pub fn value() -> u8 ensures result == 1;"),
+        ("src/math.mkt", "#[inline(always)] pub fn value() -> u8 { 1 }"),
+    ]);
+    let mut program = output.program;
+    let annotated: Vec<_> = program.fns.iter().filter(|f| f.inline_always).collect();
+    assert_eq!(annotated.len(), 1);
+    assert_eq!(annotated[0].name, QName::new("math", "value"));
+    assert!(program.to_canonical_json().unwrap().contains("\"inline_always\":true"));
+    for f in &mut program.fns {
+        f.inline_always = false;
+    }
+    assert!(!program.to_canonical_json().unwrap().contains("inline_always"));
+}
+
+#[test]
 fn array_updates_preserve_length_and_still_coerce_to_sequences() {
     ok("spec fn replace(a: [u8; 2]) -> [u8; 2] { a.update(0, 1).update(1, 2) }
         spec fn view(a: [u8; 2]) -> Seq<u8> { a.update(0, 1) }

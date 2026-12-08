@@ -35,7 +35,7 @@ use crate::pretty;
 use makoto_base::{Diagnostic, Span};
 use makoto_core::*;
 use num_bigint::BigInt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const E_STRUCTURE: &str = "E0900";
 pub const E_TYPE_FORMATION: &str = "E0901";
@@ -227,7 +227,7 @@ impl<'p> V<'p> {
         ));
     }
 
-    fn span_ok(&mut self, span: Span, what: &str) {
+    fn span_ok(&mut self, span: Span, what: impl std::fmt::Display) {
         if span.is_dummy() {
             return;
         }
@@ -391,7 +391,7 @@ impl<'p> V<'p> {
                 TypeDef::Enum(e) => e.span,
                 TypeDef::Refine(r) => r.span,
             };
-            self.span_ok(span, &format!("type #{i} {name}"));
+            self.span_ok(span, format_args!("type #{i} {name}"));
             match d {
                 TypeDef::Struct(s) => {
                     let mut names = BTreeSet::new();
@@ -1187,15 +1187,13 @@ impl<'p> V<'p> {
             }
         }
         let mode_of = |l: usize| params.iter().find(|(x, _)| x.index() == l).and_then(|(_, m)| *m);
-        let mut origins = BTreeSet::new();
+        // LocalOrigin already distinguishes user names, shadow numbers and temporaries.
+        // Only membership matters here. Report duplicates in declaration order.
+        let mut origins = HashSet::with_capacity(locals.len());
         for (i, d) in locals.iter().enumerate() {
-            let name = pretty::local(locals, LocalId(i as u32));
-            self.span_ok(d.span, &format!("{item}: local {name}"));
-            let key = match &d.origin {
-                LocalOrigin::Source { name, shadow } => format!("s:{name}:{shadow}"),
-                LocalOrigin::Temp(n) => format!("t:{n}"),
-            };
-            if !origins.insert(key) {
+            let name = pretty::local_label(locals, LocalId(i as u32));
+            self.span_ok(d.span, format_args!("{item}: local {name}"));
+            if !origins.insert(&d.origin) {
                 self.err(E_LOCALS, Span::DUMMY, format!("{item}: local {name} repeats the origin of an earlier local"));
             }
             let is_param = i < params.len();
@@ -1362,7 +1360,7 @@ impl<'p> V<'p> {
         let modes: Vec<Option<ParamMode>> =
             (0..f.locals.len()).map(|i| f.params.get(i).map(|p| p.mode)).collect();
         let inits = prescan(body, f.locals.len());
-        let mut b = Body::new(self, &item, &f.locals, nparams, modes, Some((id, f, inits)), seen);
+        let mut b = Body::new(self, &item, &f.locals, nparams, modes, Some((id, f, &inits)), seen);
         b.check_init_sites();
         let mut st = vec![false; f.locals.len()];
         for s in st.iter_mut().take(nparams) {
@@ -1376,6 +1374,9 @@ impl<'p> V<'p> {
         check_sites(self, &item, body);
         if calls_self == f.decreases.is_empty() {
             self.err(E_CALL_GRAPH, f.span, format!("{item}: `decreases` must be present exactly when the function calls itself"));
+        }
+        if calls_self && f.inline_always {
+            self.err(E_CALL_GRAPH, f.span, format!("{item}: a recursive function cannot use #[inline(always)]"));
         }
     }
 
@@ -1711,7 +1712,7 @@ fn check_ghost_sites(v: &mut V, item: &str, body: &[GhostStmt]) {
 
 fn report_sites(v: &mut V, item: &str, sites: &[(Site, Span)]) {
     for (k, (site, span)) in sites.iter().enumerate() {
-        v.span_ok(*span, &format!("{item}: s{}", site.0));
+        v.span_ok(*span, format_args!("{item}: s{}", site.0));
         if site.0 as usize != k {
             v.err(
                 E_SITES,
@@ -1790,7 +1791,7 @@ struct Body<'a, 'p> {
     /// Parameter mode per local (`None` for non-parameters and in lemmas).
     modes: Vec<Option<ParamMode>>,
     /// For an executable function: its id, the function and the initializations per local.
-    func: Option<(FnId, &'p Func, Vec<Vec<InitBy>>)>,
+    func: Option<(FnId, &'p Func, &'a [Vec<InitBy>])>,
     seen: BTreeSet<u32>,
     /// While positive, diagnostics are suppressed and specifications are not checked (the
     /// fixpoint iterations of loop initialization).
@@ -1806,7 +1807,7 @@ impl<'a, 'p> Body<'a, 'p> {
         locals: &'p [LocalDecl],
         nparams: usize,
         modes: Vec<Option<ParamMode>>,
-        func: Option<(FnId, &'p Func, Vec<Vec<InitBy>>)>,
+        func: Option<(FnId, &'p Func, &'a [Vec<InitBy>])>,
         seen: BTreeSet<u32>,
     ) -> Self {
         Body { v, item, locals, nparams, modes, func, seen, quiet: 0, calls_self: false, lemma_calls: BTreeSet::new() }
@@ -1854,23 +1855,16 @@ impl<'a, 'p> Body<'a, 'p> {
     }
 
     fn check_init_sites(&mut self) {
-        let Some((_, _, inits)) = &self.func else { return };
-        let inits = inits.clone();
+        let Some((_, _, inits)) = self.func else { return };
         for (i, by) in inits.iter().enumerate() {
-            let l = LocalId(i as u32);
-            let name = self.lname(l);
-            if by.contains(&InitBy::CallDst) && by.len() != 1 {
-                self.err(E_LOCALS, Span::DUMMY, format!("call destination {name} is initialized by another statement as well"));
-            }
-            let checks: Vec<&Place> = by
-                .iter()
-                .filter_map(|b| match b {
-                    InitBy::BoundsCheck(p) => Some(p),
-                    _ => None,
-                })
-                .collect();
-            if !checks.is_empty() && by.len() != 1 {
-                self.err(E_BOUNDS, Span::DUMMY, format!("checked index {name} must be assigned by its `BoundsCheck` statement only"));
+            let name = pretty::local_label(self.locals, LocalId(i as u32));
+            if by.len() > 1 {
+                if by.contains(&InitBy::CallDst) {
+                    self.err(E_LOCALS, Span::DUMMY, format!("call destination {name} is initialized by another statement as well"));
+                }
+                if by.iter().any(|b| matches!(b, InitBy::BoundsCheck(_))) {
+                    self.err(E_BOUNDS, Span::DUMMY, format!("checked index {name} must be assigned by its `BoundsCheck` statement only"));
+                }
             }
             if i < self.nparams && by.iter().any(|b| *b != InitBy::WholeAssign) {
                 self.err(E_INIT, Span::DUMMY, format!("parameter {name} is the destination of an initialization"));
@@ -2032,15 +2026,16 @@ impl<'a, 'p> Body<'a, 'p> {
                             if !Self::is_init(st, *l) {
                                 self.serr(E_INIT, s, format!("index {} is not definitely initialized", self.lname(*l)));
                             }
-                            let prefix = Place { local: pl.local, proj: pl.proj[..k].to_vec() };
                             let checked = match &self.func {
                                 Some((_, _, inits)) => {
                                     let by = &inits[l.index()];
-                                    !by.is_empty() && by.iter().all(|b| *b == InitBy::BoundsCheck(prefix.clone()))
+                                    !by.is_empty() && by.iter().all(|b| matches!(b, InitBy::BoundsCheck(p)
+                                        if p.local == pl.local && p.proj == pl.proj[..k]))
                                 }
                                 None => false,
                             };
                             if !checked {
+                                let prefix = Place { local: pl.local, proj: pl.proj[..k].to_vec() };
                                 let pp = pretty::place(self.p(), self.locals, &prefix);
                                 self.serr(E_BOUNDS, s, format!("index {} is not a checked index for `{pp}` (it must be bound only by `BoundsCheck` statements of exactly that place)", self.lname(*l)));
                             }
@@ -2334,7 +2329,7 @@ impl<'a, 'p> Body<'a, 'p> {
                 }
                 out
             }
-            StmtKind::While { head, cond, invariants, decreases, body } => {
+            StmtKind::While { head, cond, invariants, decreases, body, .. } => {
                 if decreases.is_empty() {
                     self.serr(E_LOOPS, s, "a loop without `decreases`".into());
                 }

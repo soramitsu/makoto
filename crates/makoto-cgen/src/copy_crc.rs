@@ -137,7 +137,7 @@ impl Routes {
                         StmtKind::While {
                             head, cond, body, ..
                         } => {
-                            if let Some((dst, src)) = LoopPlan::analyze(f, head, cond, body, mode)
+                            if let Some((dst, src)) = LoopPlan::analyze(f, head, cond, body, mode, None)
                                 .and_then(|plan| plan.byte_copy())
                             {
                                 let r = Route {

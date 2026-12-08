@@ -27,6 +27,21 @@ fn corpus_and_fixtures_parse_cleanly() {
 }
 
 #[test]
+fn unroll_is_an_argument_free_attribute_on_one_executable_loop() {
+    assert_eq!(exec_stmt("#[unroll] while true {}"), "(unroll-while true (block))");
+    assert_eq!(exec_stmt("while true {}"), "(while true (block))");
+    for bad in [
+        "#[unroll(always)] while true {}",
+        "#[unroll] #[unroll] while true {}",
+        "#[unroll] let x = 0;",
+        "#[unroll] return;",
+    ] {
+        assert!(exec_errs(bad).iter().any(|code| code == codes::BAD_ATTRIBUTE), "{bad}");
+    }
+    assert!(errs(IMPL, "#[unroll] fn f() {}").iter().any(|code| code == codes::BAD_ATTRIBUTE));
+}
+
+#[test]
 fn file_roles_from_paths() {
     assert_eq!(FileRole::from_path("src/main.mkt"), Some((IMPL, "main")));
     assert_eq!(FileRole::from_path("src/codec.spec.mkt"), Some((SPEC, "codec")));
@@ -375,6 +390,10 @@ fn items_attributes_and_modifiers() {
     assert_eq!(ok(IMPL, "enum E { A, B, }"), "(file impl (item (enum E A B)))");
     assert_eq!(ok(IMPL, "mod m; use m::x;"), "(file impl (item (mod m)) (item (use m x)))");
     assert_eq!(ok(IMPL, "#[test] fn t() {}"), "(file impl (item (attr test) (fn t (params) (body (block)))))");
+    assert_eq!(
+        ok(IMPL, "#[inline(always)] fn f() {}"),
+        "(file impl (item (attr inline always) (fn f (params) (body (block)))))"
+    );
     assert_eq!(ok(IMPL, "const N: usize = 4;"), "(file impl (item (const N usize 4)))");
     assert_eq!(
         ok(IMPL, "fn f(ghost g: int, r: &mut [u8], s: &[u8; 4], t: &P) {}"),
@@ -382,6 +401,11 @@ fn items_attributes_and_modifiers() {
          (param t (ref P))) (body (block)))))"
     );
     assert_eq!(errs(IMPL, "#[inline] fn f() {}"), [codes::BAD_ATTRIBUTE]);
+    assert_eq!(errs(IMPL, "#[inline(never)] fn f() {}"), [codes::BAD_ATTRIBUTE]);
+    assert_eq!(errs(IMPL, "#[inline(always, always)] fn f() {}"), [codes::BAD_ATTRIBUTE]);
+    assert_eq!(errs(IMPL, "#[inline(always)] #[inline(always)] fn f() {}"), [codes::BAD_ATTRIBUTE]);
+    assert_eq!(errs(IMPL, "#[inline(always)] struct S {}"), [codes::BAD_ATTRIBUTE]);
+    assert_eq!(errs(SPEC, "#[inline(always)] fn f();"), [codes::BAD_ATTRIBUTE]);
     assert_eq!(errs(IMPL, "#[test] struct S {}"), [codes::BAD_ATTRIBUTE]);
     assert_eq!(errs(IMPL, "#[derive(Clone)] struct S {}"), [codes::BAD_ATTRIBUTE]);
     assert_eq!(errs(IMPL, "#[derive(Copy)] fn f() {}"), [codes::BAD_ATTRIBUTE]);

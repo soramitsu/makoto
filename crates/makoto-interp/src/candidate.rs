@@ -17,7 +17,7 @@ pub fn evaluate(
     let mut current = old.clone();
     for (id, value) in final_values { *current.get_mut(id.index())? = Slot::Ghost(value.clone()); }
     let mut env = Env::new(&current, Some(&old));
-    env.result = result;
+    env.result = result.map(crate::spec_eval::ResultValue::Specification);
     let limits = Limits { max_spec_steps: 2048, max_spec_depth: 24, ..Limits::default() };
     Evaluator::new(program, limits).eval(&env, clause).ok()
 }

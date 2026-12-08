@@ -998,6 +998,13 @@ impl<'a> Printer<'a> {
                 }
             }
             StmtKind::While(w) => {
+                if w.unroll {
+                    self.tok("#");
+                    self.tok("[");
+                    self.tok("unroll");
+                    self.tok("]");
+                    self.hardline();
+                }
                 self.tok("while");
                 self.space();
                 self.expr(&w.cond);

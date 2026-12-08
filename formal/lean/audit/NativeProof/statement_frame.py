@@ -17,7 +17,7 @@ def quoted(rust):
 
 
 def function(source, name):
-    start = rf'^([ \t]*)pub fn {name}\('
+    start = rf'^([ \t]*)pub(?:\(crate\))? fn {name}(?:<[^>]+>)?\('
     matches = list(re.finditer(start, source, re.M))
     if len(matches) != 1:
         raise ValueError(f'expected one Rust {name}')
@@ -91,24 +91,33 @@ def extract(source):
     }.items():
         if ' '.join(function(source.split('impl Printer {', 1)[1], name).split()) != body:
             raise ValueError(f'unrecognized Printer::{name}')
-    body = function(source, 'goal_statement')
-    head = re.fullmatch(r'pub fn goal_statement\(\s*binders: &\[\(Bv, Carrier\)\],\s*hyps: &\[Term\],\s*'
-                        r'claim: &Term,\s*\) -> Result<\(String, Vec<String>\), PrintError> \{(.*)', body, re.S)
+    wrapper = ' '.join(function(source, 'goal_statement').split())
+    if wrapper != ('pub fn goal_statement( binders: &[(Bv, Carrier)], hyps: &[Term], claim: &Term, '
+                   ') -> Result<(String, Vec<String>), PrintError> { '
+                   'goal_statement_parts(binders.iter().map(|(b, c)| (b, c)), hyps.iter(), claim)'):
+        raise ValueError('unrecognized goal_statement adapter')
+    body = function(source, 'goal_statement_parts')
+    head = re.fullmatch(r"pub\(crate\) fn goal_statement_parts<'a>\(\s*"
+                        r"binders: impl ExactSizeIterator<Item = \(&'a Bv, &'a Carrier\)>,\s*"
+                        r"hyps: impl Iterator<Item = &'a Term>,\s*claim: &Term,\s*"
+                        r"\) -> Result<\(String, Vec<String>\), PrintError> \{(.*)", body, re.S)
     if not head:
-        raise ValueError('unrecognized goal_statement signature')
+        raise ValueError('unrecognized borrowed statement signature')
     src = Lines(head[1])
     src.exact('let mut p = Printer::new();')
     src.exact('let mut names = Vec::new();')
-    empty, nonempty = src.take(r'let indent = if binders\.is_empty\(\) \{ (' + STRING +
+    src.exact('let has_binders = binders.len() != 0;')
+    nonempty, empty = src.take(r'let indent = if has_binders \{ (' + STRING +
                                r') \} else \{ (' + STRING + r') \};')
-    (neg,) = src.take(r'if (!?)binders\.is_empty\(\) \{')
+    (invert,) = src.take(r'if (!?)has_binders \{')
+    neg = '' if invert else '!'
     (before,) = src.take(r'p\.push_str\((' + STRING + r')\);')
-    (binder_order,) = src.take(r'for \(b, c\) in binders(\.iter\(\)\.rev\(\))? \{')
+    (binder_order,) = src.take(r'for \(b, c\) in binders(\.collect::<Vec<_>>\(\)\.into_iter\(\)\.rev\(\))? \{')
     src.exact('let n = p.open(b);')
     binder = writes(src.block('}'), 'binder')
     (after,) = src.take(r'p\.push_str\((' + STRING + r')\);')
     src.exact('}')
-    (hyp_order,) = src.take(r'for \(k, h\) in hyps\.iter\(\)(\.rev\(\))?\.enumerate\(\) \{')
+    (hyp_order,) = src.take(r'for \(k, h\) in hyps(\.collect::<Vec<_>>\(\)\.into_iter\(\)\.rev\(\))?\.enumerate\(\) \{')
     hyp = writes(src.block('}'), 'hyp')
     claim = writes(src.block('Ok((p.finish(), names))'), 'claim')
     if src.lines:
@@ -138,15 +147,15 @@ def extract(source):
 
 
 MUTATIONS = [
-    ('if binders.is_empty() { "" } else { "  " }', 'if binders.is_empty() { " " } else { "  " }'),
-    ('if !binders.is_empty() {', 'if binders.is_empty() {'),
+    ('if has_binders { "  " } else { "" }', 'if has_binders { "  " } else { " " }'),
+    ('    if has_binders {\n', '    if !has_binders {\n'),
     ('p.push_str("∀");', 'p.push_str("∃");'),
-    ('for (b, c) in binders {', 'for (b, c) in binders.iter().rev() {'),
+    ('for (b, c) in binders {', 'for (b, c) in binders.collect::<Vec<_>>().into_iter().rev() {'),
     ('p.push_str(&n);\n            p.push_str(" : ");\n            p.carrier(c);',
      'p.carrier(c);\n            p.push_str(" : ");\n            p.push_str(&n);'),
     ('            names.push(n);', '            p.push_str("");'),
     ('p.push_str(",\\n");', 'p.push_str(",");'),
-    ('hyps.iter().enumerate()', 'hyps.iter().rev().enumerate()'),
+    ('hyps.enumerate()', 'hyps.collect::<Vec<_>>().into_iter().rev().enumerate()'),
     ('p.push_str(&format!("(h{} : ", k + 1));', 'p.push_str(&format!("(h{} : ", k + 0));'),
     ('p.push_str(") →\\n");', 'p.push_str(") ∧\\n");'),
     ('p.term(claim)?;\n    Ok((p.finish(), names))',

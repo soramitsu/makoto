@@ -18,7 +18,11 @@ fn main() uses io {
         decreases remaining
     {
         match read_byte() {
-            Some(b) => { print_uint(b as u64); println(); },
+            Some(b) => {
+                print_uint(b as u64); print_str(" ");
+                print_uint(10000000000000000000u64 +% (b as u64)); print_str(" ");
+                print_int(i64::MIN +% (b as i64)); println();
+            },
             None => { print_str("end"); println(); return; },
         };
         remaining -= 1;
@@ -68,7 +72,7 @@ fn exercise_command(mut command: Command) {
         // writer here would hide a buffered println or an eager read to EOF.
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(20)).unwrap(),
-            byte.to_string()
+            format!("{byte} {} {}", 10_000_000_000_000_000_000u64 + u64::from(byte), i64::MIN + i64::from(byte))
         );
     }
     drop(input);

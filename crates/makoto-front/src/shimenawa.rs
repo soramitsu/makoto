@@ -314,7 +314,7 @@ impl<'f> Checker<'f> {
                 }
                 out
             }
-            StmtKind::While { head, cond, invariants, decreases, body } => {
+            StmtKind::While { head, cond, invariants, decreases, body, .. } => {
                 let mut pre = st;
                 self.quiet += 1;
                 for _ in 0..=self.f.locals.len() + 1 {

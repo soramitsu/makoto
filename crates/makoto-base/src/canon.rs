@@ -80,18 +80,15 @@ fn write_value(out: &mut String, value: &Value) -> Result<(), CanonError> {
             out.push(']');
         }
         Value::Object(map) => {
-            // Sort explicitly: the iteration order of `serde_json::Map` depends on a cargo
-            // feature that another crate in the build could switch on.
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
             out.push('{');
-            for (i, key) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_string(out, key);
-                out.push(':');
-                write_value(out, &map[key.as_str()])?;
+            // Maps normally use a BTreeMap. Cargo feature unification can enable
+            // serde_json's insertion-ordered representation in downstream builds.
+            if map.keys().is_sorted() {
+                write_members(out, map)?;
+            } else {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                write_members(out, entries)?;
             }
             out.push('}');
         }
@@ -99,21 +96,48 @@ fn write_value(out: &mut String, value: &Value) -> Result<(), CanonError> {
     Ok(())
 }
 
+fn write_members<'a>(
+    out: &mut String,
+    entries: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> Result<(), CanonError> {
+    for (i, (key, value)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_string(out, key);
+        out.push(':');
+        write_value(out, value)?;
+    }
+    Ok(())
+}
+
 fn write_string(out: &mut String, s: &str) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let mut start = 0;
+    for (i, b) in s.bytes().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
         }
+        // Every escaped byte is ASCII, so both slice endpoints are UTF-8 boundaries.
+        out.push_str(&s[start..i]);
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            b'\t' => out.push_str("\\t"),
+            b'\n' => out.push_str("\\n"),
+            0x0c => out.push_str("\\f"),
+            b'\r' => out.push_str("\\r"),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(char::from(HEX[usize::from(b >> 4)]));
+                out.push(char::from(HEX[usize::from(b & 15)]));
+            }
+        }
+        start = i + 1;
     }
+    out.push_str(&s[start..]);
     out.push('"');
 }
 
@@ -132,6 +156,25 @@ mod tests {
     fn escapes_exactly() {
         let v = json!("a\"b\\c\n\t\u{01}/é\u{7f}");
         assert_eq!(to_canonical(&v).unwrap(), "\"a\\\"b\\\\c\\n\\t\\u0001/é\u{7f}\"");
+    }
+
+    #[test]
+    fn sorts_utf8_keys_and_preserves_their_values() {
+        let entries = [("𐀀", 1), ("é", 2), ("aa", 3), ("", 4), ("a", 5), ("\0", 6)];
+        let value = Value::Object(entries.into_iter().map(|(k, v)| (k.into(), json!(v))).collect());
+        assert_eq!(
+            to_canonical(&value).unwrap(),
+            r#"{"":4,"\u0000":6,"a":5,"aa":3,"é":2,"𐀀":1}"#
+        );
+    }
+
+    #[test]
+    fn escapes_adjacent_controls_between_multibyte_runs() {
+        let text = "\u{1f}東京🌱\n\t\0\\\"é\u{b}\u{10}";
+        let mut out = String::from("prefix");
+        write_string(&mut out, text);
+        assert_eq!(out, r#"prefix"\u001f東京🌱\n\t\u0000\\\"é\u000b\u0010""#);
+        assert_eq!(from_canonical(&out[6..]).unwrap(), json!(text));
     }
 
     #[test]

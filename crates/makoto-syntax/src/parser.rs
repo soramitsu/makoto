@@ -621,7 +621,7 @@ impl<'s> Parser<'s> {
         Ok(Attr { name, args, span: self.sp(lo) })
     }
 
-    /// ch. 01 §7: only `#[derive(Copy)]` on structs and `#[test]` on functions.
+    /// Check each supported attribute's arguments, item kind and uniqueness (ch. 01 §7).
     fn check_attrs(&mut self, item: &Item) {
         if matches!(item.kind, ItemKind::Example(_) | ItemKind::Use(_) | ItemKind::Mod(_)) {
             return; // already reported
@@ -632,16 +632,21 @@ impl<'s> Parser<'s> {
                 "test" if !matches!(item.kind, ItemKind::Fn(_)) => {
                     Some("`#[test]` applies only to exec functions".to_string())
                 }
+                "inline" if a.args.len() != 1 || a.args[0].name != "always" => {
+                    Some("expected `#[inline(always)]`".to_string())
+                }
+                "inline" if !matches!(&item.kind, ItemKind::Fn(f) if f.body.is_some()) => {
+                    Some("`#[inline(always)]` applies only to exec function definitions".to_string())
+                }
                 "derive" if a.args.len() != 1 || a.args[0].name != "Copy" => {
                     Some("the only derive is `#[derive(Copy)]`".to_string())
                 }
                 "derive" if !matches!(item.kind, ItemKind::Struct(_)) => {
                     Some("`#[derive(Copy)]` applies only to structs".to_string())
                 }
-                "test" | "derive" => None,
+                "test" | "inline" | "derive" => None,
                 other => Some(format!(
-                    "unknown attribute `{other}`; the only attributes are `#[derive(Copy)]` and \
-                     `#[test]`"
+                    "unknown attribute `{other}`; expected `#[derive(Copy)]`, `#[test]` or `#[inline(always)]`"
                 )),
             };
             let msg = msg.or_else(|| {
@@ -1324,7 +1329,11 @@ impl<'s> Parser<'s> {
             if self.is_punct(P::RBrace) {
                 break;
             }
-            if self.at_eof() || self.at_item_start() {
+            // An item attribute normally marks a recovery boundary for a missing brace.
+            let loop_attr = self.is_punct(P::Hash)
+                && self.is_punct_at(1, P::LBracket)
+                && matches!(self.kind_at(2), T::Ident(name) if name == "unroll");
+            if self.at_eof() || (self.at_item_start() && !loop_attr) {
                 return Err(self.unexpected("`}`"));
             }
             let start = self.pos;
@@ -1470,7 +1479,18 @@ impl<'s> Parser<'s> {
         let kind = match self.kind() {
             T::Kw(K::Let) => StmtKind::Let(self.let_stmt(mode)?),
             T::Kw(K::Ghost) => StmtKind::GhostLet(self.ghost_let()?),
-            T::Kw(K::While) => StmtKind::While(self.while_stmt(mode)?),
+            T::Kw(K::While) => StmtKind::While(self.while_stmt(mode, false)?),
+            T::Punct(P::Hash) => {
+                let attr = self.attr()?;
+                if attr.name.name != "unroll" || !attr.args.is_empty() || !self.is_kw(K::While) {
+                    return Err(self.err(
+                        codes::BAD_ATTRIBUTE,
+                        attr.span,
+                        "expected one `#[unroll]` immediately before `while`",
+                    ));
+                }
+                StmtKind::While(self.while_stmt(mode, true)?)
+            }
             T::Kw(K::Return) => {
                 self.bump();
                 let value = if self.is_punct(P::Semi) || self.is_punct(P::RBrace) {
@@ -1672,7 +1692,7 @@ impl<'s> Parser<'s> {
     }
 
     /// `While ::= 'while' Cond LoopClause* Block`.
-    fn while_stmt(&mut self, mode: Mode) -> PResult<WhileStmt> {
+    fn while_stmt(&mut self, mode: Mode, unroll: bool) -> PResult<WhileStmt> {
         self.expect_kw(K::While)?;
         let cond = self.cond(mode)?;
         let saved = self.allow_result;
@@ -1684,7 +1704,7 @@ impl<'s> Parser<'s> {
             return Err(self.unexpected("`invariant`, `decreases` or the `{` of the loop body"));
         }
         let body = self.exec_block(mode)?;
-        Ok(WhileStmt { cond, clauses, body })
+        Ok(WhileStmt { unroll, cond, clauses, body })
     }
 
     /// `Cond ::= Expr` with struct literals disallowed in undelimited position (ch. 01 §2.4).

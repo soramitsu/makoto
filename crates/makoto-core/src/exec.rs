@@ -13,6 +13,9 @@ pub struct Func {
     pub public: bool,
     /// Marked `#[test]`.
     pub test: bool,
+    /// Request inlining for this executable definition in release code.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline_always: bool,
     /// In declaration order; each refers to an entry of `locals`.
     pub params: Vec<Param>,
     pub ret: Ty,
@@ -152,7 +155,16 @@ pub enum StmtKind {
     /// path through it ends in `Return` or `Unreachable`), then `body` is empty and `cond`
     /// is `Const(Bool(false))`: the loop has no condition read, body edge, back edge or
     /// continuation.
-    While { head: Block, cond: Operand, invariants: Vec<Clause>, decreases: Vec<Spec>, body: Block },
+    While {
+        head: Block,
+        cond: Operand,
+        invariants: Vec<Clause>,
+        decreases: Vec<Spec>,
+        body: Block,
+        /// Optional release code-generation hint. An ordinary loop keeps its canonical encoding.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unroll: bool,
+    },
     /// Every path through a function body ends in `Return`, `Unreachable` or a fault: there
     /// is no implicit exit. `value` is absent exactly when the function returns `()`.
     Return { value: Option<Operand> },

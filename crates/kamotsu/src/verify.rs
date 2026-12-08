@@ -289,7 +289,14 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
         }
     };
     let base_digest = profile.base_digest(&g, &identity.kernel.build);
-    let mut regen = match certify::source_ofuda(&pkg, &g, &identity, base_digest) {
+    let library_core = match pkg.manifest.library.as_ref().map(|_| certify::library_bytes(&pkg)).transpose() {
+        Ok(bytes) => bytes,
+        Err(d) => {
+            refusals.all(3, &d);
+            return refusals.refused().unwrap_or(Outcome3::Inconclusive);
+        }
+    };
+    let mut regen = match certify::source_ofuda_with_core(&pkg, &g, &identity, base_digest, library_core.as_deref()) {
         Ok(o) => o,
         Err(d) => {
             refusals.all(3, &d);
@@ -429,14 +436,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     };
 
     // Step 7. Rebuild the artifact selected by the regenerated package kind.
-    let (rebuilt_bytes, native) = if pkg.manifest.library.is_some() {
-        let bytes = match certify::library_bytes(verified.package()) {
-            Ok(bytes) => bytes,
-            Err(d) => {
-                refusals.all(7, &d);
-                return Outcome3::Refused { step: 7 };
-            }
-        };
+    let (rebuilt_bytes, native) = if let Some(bytes) = library_core {
         (bytes, None)
     } else {
         let recipe = if options.no_native { None } else { crate::native::recipe().ok() };

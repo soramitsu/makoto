@@ -209,22 +209,27 @@ def source_writer():
       Value::String(s)=>write_string(out,s),
       Value::Array(items)=>{out.push('[');for(i,item) in items.iter().enumerate(){
         if i>0{out.push(',');}write_value(out,item)?;}out.push(']');}
-      Value::Object(map)=>{let mut keys:Vec<&String>=map.keys().collect();
-        keys.sort_by(|a,b|a.as_bytes().cmp(b.as_bytes()));out.push('{');
-        for(i,key) in keys.iter().enumerate(){if i>0{out.push(',');}
-          write_string(out,key);out.push(':');write_value(out,&map[key.as_str()])?;}
-        out.push('}');}}Ok(())""".replace("String>=","String> ="))
+      Value::Object(map)=>{out.push('{');if map.keys().is_sorted(){write_members(out,map)?;}
+        else{let mut entries:Vec<_> =map.iter().collect();
+          entries.sort_unstable_by(|(a,_),(b,_)|a.cmp(b));write_members(out,entries)?;}
+        out.push('}');}}Ok(())""")
+    require(inner(item(src,"write_members<'a>")),r"""
+      for(i,(key,value)) in entries.into_iter().enumerate(){if i>0{out.push(',');}
+        write_string(out,key);out.push(':');write_value(out,value)?;} Ok(())""")
     actual=block(src,"fn write_string(out: &mut String, s: &str) {")
     require(inner(actual),r"""
-      out.push('"'); for c in s.chars(){match c {
-      '"'=>out.push_str("\\\""),'\\'=>out.push_str("\\\\"),
-      '\u{08}'=>out.push_str("\\b"),'\t'=>out.push_str("\\t"),'\n'=>out.push_str("\\n"),
-      '\u{0C}'=>out.push_str("\\f"),'\r'=>out.push_str("\\r"),
-      c if (c as u32)<0x20=>out.push_str(&format!("\\u{:04x}",c as u32)),c=>out.push(c),}}
-      out.push('"');""")
+      out.push('"');let mut start=0;for(i,b) in s.bytes().enumerate(){
+        if b>=0x20 && b!=b'"' && b!=b'\\'{continue;} out.push_str(&s[start..i]);
+        match b { b'"'=>out.push_str("\\\""),b'\\'=>out.push_str("\\\\"),
+          0x08=>out.push_str("\\b"),b'\t'=>out.push_str("\\t"),b'\n'=>out.push_str("\\n"),
+          0x0c=>out.push_str("\\f"),b'\r'=>out.push_str("\\r"),
+          _=>{const HEX:&[u8;16]=b"0123456789abcdef";out.push_str("\\u00");
+            out.push(char::from(HEX[usize::from(b>>4)]));out.push(char::from(HEX[usize::from(b&15)]));}}
+        start=i+1;} out.push_str(&s[start..]);out.push('"');""")
     digest=(ROOT/"crates/makoto-base/src/digest.rs").read_text()
     require(inner(block(digest,"pub fn to_hex(&self) -> String {")),
-            'let mut s=String::with_capacity(64);for b in self.0{s.push_str(&format!("{b:02x}"));}s')
+            'const HEX:&[u8;16]=b"0123456789abcdef";let mut s=String::with_capacity(64);'
+            'for b in self.0{s.push(char::from(HEX[usize::from(b>>4)]));s.push(char::from(HEX[usize::from(b&15)]));}s')
     require(block(digest,"impl fmt::Display for Digest {"),
             'impl fmt::Display for Digest {fn fmt(&self,f:&mut fmt::Formatter<\'_>)->fmt::Result{write!(f,"sha256:{}",self.to_hex())}}')
     require(block(digest,"impl Serialize for Digest {"),

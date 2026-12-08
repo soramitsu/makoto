@@ -641,6 +641,13 @@ fn decreases_exactly_for_self_recursion() {
     rejects(&p, "E0910");
 }
 
+#[test]
+fn recursive_functions_cannot_be_forced_inline() {
+    let mut p = samples::factorial();
+    func_mut(&mut p, "fact").inline_always = true;
+    rejects(&p, "E0910");
+}
+
 // ---- E0911 ghost separation ------------------------------------------------------------------
 
 #[test]

@@ -59,9 +59,9 @@ def observed(source, directory):
         "  | _ => String.singleton c", "", "end NativeProof.CanonicalStringSource", ""])
 
 MUTATIONS = [
-    (r"""'\t' => out.push_str("\\t")""", r"""'\t' => out.push_str("\\n")"""),
-    (r'\u{:04x}', r'\u{:04X}'),
-    ("(c as u32) < 0x20", "(c as u32) <= 0x20"),
+    (r"""b'\t' => out.push_str("\\t")""", r"""b'\t' => out.push_str("\\n")"""),
+    ("0123456789abcdef", "0123456789ABCDEF"),
+    ("b >= 0x20", "b > 0x20"),
 ]
 
 def main():

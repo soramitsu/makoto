@@ -37,7 +37,7 @@ modules, build scripts.
 | **Ukehi** | Total, ordered enumeration of obligations with canonical goals from Core; the closed emitter of trusted definitions and goals; digests; the proof-script store; the AI-protocol request writer; the provisional proof report (`ukehi`) |
 | **Logic prelude and proof library** | The trusted prelude; the pinned termination-support module; the untrusted lemma library and the `ukehi_auto` portfolio, with a regression harness over generated goals (`formal/lean`) |
 | **Saniwa** | Evidence format (appendix A2), strict decoder, pre-admission screen, kernel replay driver, axiom audit, exporter, sandboxed production; the `saniwa` binary (`saniwa`, `formal/saniwa`) |
-| **Back end** | Restricted C11 emitter, the recipe for the 0.1 target, checked and release modes, import check, reproducible build (`makoto-cgen`) |
+| **Back end** | Restricted C11 emitter, host-target recipes, checked and release modes, import check, reproducible build (`makoto-cgen`) |
 | **Ofuda and policy** | Manifest, lock, source inventory, interface digests, Ofuda writer and strict reader, certificate comparison, evidence bundle, Kotowari policy evaluation (`ofuda`); canonical JSON and domain-separated digests (`makoto-base`) |
 | **Kamotsu** | The compiler's shared acceptance pipeline, release packaging and independent artifact verification, and the commands of ch. 05 §2 marked 0.1 (`kamotsu`) |
 | **Misogi, Harae** | Formatter (in `makoto-syntax`); the lints of ch. 05 §9 (`harae`) |
@@ -68,7 +68,7 @@ is computed and recorded; a policy that *requires* attestations fails closed).
   guarded recursive sum and direct integer countdowns with a checked natural-valued
   decrease at every self-call. A definition outside these schemas prevents the native
   profile from accepting the linked program. [Appendix A3](A3-native-linear.md)
-- **Target**: `arm64-apple-macos`, system `cc`, one recipe template.
+- **Native release targets** use one host-selected recipe each for macOS ARM64, Linux ARM64 and x86-64, and Windows ARM64 and x86-64. [Native build recipes](05-toolchain.md#73-build-recipes-01)
 - **Offline**: no command of the toolchain touches the network.
 - **One Core**: the interpreter, Ukehi and the back end consume the same Core value; none of
   them reads the AST.

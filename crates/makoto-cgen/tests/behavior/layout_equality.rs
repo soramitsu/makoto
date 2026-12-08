@@ -86,3 +86,54 @@ int main(void) {{
     );
     assert_eq!(output.status.code(), Some(0));
 }
+
+#[test]
+fn scalar_array_equality_handles_every_lane_and_tail() {
+    check_scalar_array_equality(false);
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "requires the optional Windows Clang ASan and UBSan runtimes"
+)]
+fn scalar_array_equality_handles_every_lane_and_tail_under_sanitizers() {
+    check_scalar_array_equality(true);
+}
+
+fn check_scalar_array_equality(sanitize: bool) {
+    use std::fmt::Write as _;
+
+    let mut builder = ProgramBuilder::new("array_comparisons");
+    let state = builder.add_enum("main", "State", &["Off", "On"]);
+    let program = builder.finish();
+    let mut layout = Layout::new(&program);
+    let mut probes = String::new();
+    for (element, len) in [
+        (Ty::Bool, 17), (Ty::Int(IntTy::U8), 15), (Ty::Int(IntTy::I8), 16),
+        (Ty::Int(IntTy::U16), 19), (Ty::Int(IntTy::I32), 9),
+        (Ty::Int(IntTy::U64), 4), (Ty::Int(IntTy::I64), 5),
+        (Ty::Enum(state), 3), (Ty::Enum(state), 4), (Ty::Enum(state), 17),
+    ] {
+        let member = if matches!(element, Ty::Enum(_)) { ".tag" } else { "" };
+        let ty = Ty::Array(Box::new(element), len);
+        let name = layout.name(&ty, Span::DUMMY).unwrap();
+        let eq = layout.equality(&ty, "x.arr", "y.arr", Span::DUMMY).unwrap();
+        writeln!(probes, r#"{{
+    struct {{ unsigned char prefix; {name} arr; }} x = {{0}}, y = {{0}};
+    for (size_t i = 0; i < {len}; ++i) x.arr.data[i]{member} = y.arr.data[i]{member} = i & 1;
+    if (!{eq}) return 1;
+    for (size_t i = 0; i < {len}; ++i) {{
+        y.arr.data[i]{member} ^= 1;
+        if ({eq}) return 2;
+        y.arr.data[i]{member} ^= 1;
+    }}
+}}"#).unwrap();
+    }
+    let source = format!(
+        "#include <stdint.h>\n#include <stddef.h>\n{}\n{}\nint main(void) {{\n{probes}return 0;\n}}",
+        layout.definitions, layout.helpers
+    );
+    let run = native::compile_and_run(&source, sanitize);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}

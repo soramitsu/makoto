@@ -74,7 +74,7 @@ LocalDecl := origin: LocalOrigin, ty, ghost, mutable, span
 LocalOrigin := Source { name, shadow } | Temp(n)
 Clause    := prop: Spec, origin: SpecFile | Inline | Refinement, span
 
-Func      := name, public, test, params: [Param], ret: Ty, locals: [LocalDecl],
+Func      := name, public, test, inline_always?, params: [Param], ret: Ty, locals: [LocalDecl],
              requires: [Clause], ensures: [Clause], decreases: [Spec],
              effects: [Effect], body: Block?, intrinsic: Intrinsic?, span
 Param     := local: LocalId, mode: Value | Ref | RefMut | Ghost
@@ -98,7 +98,7 @@ StmtKind  := Let    { dst: LocalId, rv: Rvalue }
            | If     { cond: Operand, then_block: Block, else_block: Block }
            | Switch { scrutinee: Operand, arms: [SwitchArm] }
            | While  { head: Block, cond: Operand,
-                      invariants: [Clause], decreases: [Spec], body: Block }
+                      invariants: [Clause], decreases: [Spec], body: Block, unroll: bool }
            | Return { value: Operand? }
            | Unreachable
            | Ghost  (GhostKind)
@@ -177,7 +177,9 @@ Notes on the model:
   or re-initializes a whole local when the projection is empty; it cannot fault.
   `While.head` is the block that computes the loop condition; it runs before every test of
   `cond`, so the condition may contain calls and faultable operations; `invariants` and
-  `decreases` are stated of the state before `head` runs. A ghost statement in an executable
+  `decreases` are stated of the state before `head` runs. `While.unroll` records the
+  optional release hint. It defaults to false and is omitted from canonical Core when false.
+  A ghost statement in an executable
   block is **one** statement: `StmtKind::Ghost` holds the `GhostKind` directly and uses the
   enclosing `Stmt`'s site and span. `GhostStmt` — with its own site and span — is a step
   nested inside another ghost statement, or a step of a lemma body.
@@ -233,6 +235,9 @@ Notes on the model:
   coercion; in executable Core the needed temporaries are allocated in left-to-right
   postorder with the use-site span. There is no constant-reference operand and no generated
   definition in the logic.
+- **Inlining.** The `inline_always` code generation flag is true on a nonrecursive executable
+  definition marked `#[inline(always)]`. Its default is false and canonical Core omits the
+  field at that value.
 - **Intrinsics** are `Func` entries with `intrinsic` set, no body, effect `Io`, no clauses
   and a fixed result. The five output records return `()` and come first in `fns`,
   in `Intrinsic` order. Checked input uses one additional `ReadByte` record with

@@ -192,11 +192,19 @@ pub fn emit(verified: &VerifiedPackage<'_>, mode: Mode) -> Result<String, Diagno
     makoto_cgen::emit_c(verified.program(), mode)
 }
 
+fn library_modules<'a>(verified: &VerifiedPackage<'a>) -> Result<&'a std::collections::BTreeSet<String>, Diagnostics> {
+    verified.package().manifest.library.as_ref()
+        .ok_or_else(|| crate::prove::one(codes::USAGE, "native library emission requires a [library] manifest"))
+}
+
 /// Generate the public ABI from the source library's manifest and exact checked Core.
 pub fn emit_library(verified: &VerifiedPackage<'_>, mode: Mode, header: bool) -> Result<String, Diagnostics> {
-    let modules = verified.package().manifest.library.as_ref()
-        .ok_or_else(|| crate::prove::one(codes::USAGE, "native library emission requires a [library] manifest"))?;
-    makoto_cgen::emit_library(verified.program(), mode, modules, header)
+    makoto_cgen::emit_library(verified.program(), mode, library_modules(verified)?, header)
+}
+
+/// Generate both C artifacts from one proof-admitted package snapshot.
+pub fn emit_library_pair(verified: &VerifiedPackage<'_>, mode: Mode) -> Result<(String, String), Diagnostics> {
+    makoto_cgen::emit_library_pair(verified.program(), mode, library_modules(verified)?)
 }
 
 /// Generate C and build it under `recipe` into `out_dir`.

@@ -294,6 +294,7 @@ pub(crate) fn patterns_and_loops() -> Program {
     let cond = f.slots.temp(Ty::Bool);
     let next = f.slots.temp(u8_ty.clone());
     f.push(StmtKind::While {
+        unroll: false,
         head: vec![stmt(let_at(cond, binary(BinOp::Gt, copy(state), byte(0))))],
         cond: copy(cond),
         invariants: vec![],
@@ -543,6 +544,7 @@ pub(crate) fn returning_loop_head() -> Program {
     let done = main.slots.temp(Ty::Bool);
     let keep_running = main.slots.temp(Ty::Bool);
     main.push(StmtKind::While {
+        unroll: false,
         head: vec![
             stmt(let_at(done, binary(BinOp::Eq, copy(n), byte(0)))),
             stmt(let_at(

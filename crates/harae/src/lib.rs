@@ -228,7 +228,7 @@ fn block_uses(b: &[Stmt], used: &mut BTreeSet<LocalId>, written: &mut BTreeSet<L
                 operand_uses(scrutinee, used);
                 arms.iter().for_each(|a| block_uses(&a.body, used, written));
             }
-            StmtKind::While { head, cond, invariants, decreases, body } => {
+            StmtKind::While { head, cond, invariants, decreases, body, .. } => {
                 block_uses(head, used, written);
                 operand_uses(cond, used);
                 invariants.iter().for_each(|c| spec_uses(&c.prop, used));

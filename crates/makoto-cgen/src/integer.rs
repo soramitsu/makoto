@@ -1,7 +1,10 @@
-//! Machine values are N-bit words in exact-width unsigned carriers. Operations widen
-//! before applying C operators, including for 8- and 16-bit multiplication. The
+//! Machine values are N-bit words in exact-width unsigned carriers. Arithmetic
+//! uses unsigned operands, widening where needed to avoid signed C promotions. The
 //! result expressions are total even when their checked-mode predicates report a fault.
 use makoto_core::{BinOp, IntTy};
+
+pub(crate) const SUM_PRELUDE: &str = include_str!("checked_sum.h");
+pub(crate) const PRODUCT_PRELUDE: &str = include_str!("checked_product.h");
 
 pub(crate) struct Operation {
     pub value: String,
@@ -41,8 +44,6 @@ pub(crate) fn bit_not(ty: IntTy, arg: &str) -> Operation {
 pub(crate) fn cast(from: IntTy, to: IntTy, wrapping: bool, arg: &str) -> Operation {
     let src = from.bits();
     let dst = to.bits();
-    let signed_src = u8::from(from.signed());
-    let signed_dst = u8::from(to.signed());
     // Widen the mathematical value modulo 2^64 before masking to the new width.
     let extended = if from.signed() {
         format!("(uint64_t)mk_i_signed({arg}, {src})")
@@ -50,11 +51,18 @@ pub(crate) fn cast(from: IntTy, to: IntTy, wrapping: bool, arg: &str) -> Operati
         format!("(uint64_t)({arg})")
     };
     let mut faults = Vec::new();
-    if !wrapping {
-        faults.push((
-            "overflow",
-            format!("mk_i_cast_fails({arg}, {src}, {signed_src}, {dst}, {signed_dst})"),
-        ));
+    // A cast can fault only if its destination excludes values of the source type.
+    if !wrapping && (from.min() < to.min() || from.max() > to.max()) {
+        let predicate = if from.signed() && to.signed() {
+            // The source can exceed the destination only for a narrowing cast.
+            format!("mk_i_signed_narrow_fails({arg}, {src}, {dst})")
+        } else {
+            // In the source carrier, negative values are above the largest
+            // positive source value. One upper bound therefore excludes them too.
+            let max = from.max().min(to.max());
+            format!("((uint64_t)({arg}) > UINT64_C({max}))")
+        };
+        faults.push(("overflow", predicate));
     }
     Operation {
         value: format!("mk_i_narrow({extended}, {dst})"),
@@ -83,18 +91,27 @@ pub(crate) fn binary(op: BinOp, ty: IntTy, lhs: &str, rhs: &str) -> Operation {
                 _ => "^",
             };
             let predicate = match op {
-                Add => Some("mk_i_add_fails"),
-                Sub => Some("mk_i_sub_fails"),
-                Mul => Some("mk_i_mul_fails"),
+                Add | Sub if ty.signed() && width >= 32 => {
+                    Some(("mk_i_signed_sum_fails", u8::from(op == Sub)))
+                }
+                Add => Some(("mk_i_add_fails", signed)),
+                Sub => Some(("mk_i_sub_fails", signed)),
+                Mul => Some(("mk_i_mul_fails", signed)),
                 _ => None,
             };
-            if let Some(pred) = predicate {
+            if let Some((pred, flag)) = predicate {
                 faults.push((
                     "overflow",
-                    format!("{pred}({lhs}, {rhs}, {width}, {signed})"),
+                    format!("{pred}({lhs}, {rhs}, {width}, {flag})"),
                 ));
             }
-            format!("mk_i_narrow({a} {symbol} {b}, {width})")
+            if ty == IntTy::U32 && matches!(op, AddWrap | SubWrap | MulWrap) {
+                // 0U keeps the operation unsigned even if uint32_t promotes to a
+                // wider signed int. The final cast reduces its result modulo 2^32.
+                format!("(uint32_t)((0U + (uint32_t)({lhs})) {symbol} (uint32_t)({rhs}))")
+            } else {
+                format!("mk_i_narrow({a} {symbol} {b}, {width})")
+            }
         }
         Shl | ShlWrap => {
             let shifted = format!("mk_i_narrow({a} << ({b} & {}U), {width})", width - 1);
@@ -121,7 +138,11 @@ pub(crate) fn binary(op: BinOp, ty: IntTy, lhs: &str, rhs: &str) -> Operation {
             };
             faults.push(("div_zero", invalid));
             let remainder = u8::from(op == Rem);
-            format!("mk_i_divrem({lhs}, {rhs}, {width}, {signed}, {remainder})")
+            if ty.signed() {
+                format!("mk_i_sdivrem({lhs}, {rhs}, {width}, {remainder})")
+            } else {
+                format!("mk_i_udivrem({lhs}, {rhs}, {remainder})")
+            }
         }
         Eq | Ne | Lt | Le | Gt | Ge => {
             let symbol = match op {
@@ -171,7 +192,12 @@ const HELPERS: &[(&str, &str)] = &[
         r#"static inline int64_t mk_i_signed(uint64_t x, unsigned width) {
     uint64_t mask = mk_i_mask(width);
     x &= mask;
-    if (x > (mask >> 1)) return -INT64_C(1) - (int64_t)(mask - x);
+    if (width < 64) {
+        // Bias the unsigned word around zero. Both cast operands fit in int64_t.
+        uint64_t sign = (mask >> 1) + 1;
+        return (int64_t)(x ^ sign) - (int64_t)sign;
+    }
+    if (x > (mask >> 1)) return -1 - (int64_t)(mask - x);
     return (int64_t)x;
 }
 "#,
@@ -191,10 +217,9 @@ const HELPERS: &[(&str, &str)] = &[
 "#,
     ),
     (
-        "mk_i_limit(",
-        r#"static inline uint64_t mk_i_limit(unsigned width, int is_signed, int negative) {
-    uint64_t mask = mk_i_mask(width);
-    return is_signed ? (mask >> 1) + (uint64_t)negative : mask;
+        "mk_i_signed_sum_fails(",
+        r#"static inline int mk_i_signed_sum_fails(uint64_t a, uint64_t b, unsigned width, int subtract) {
+    return mk_signed_sum_overflows(mk_i_signed(a, width), mk_i_signed(b, width), width, subtract);
 }
 "#,
     ),
@@ -221,45 +246,59 @@ const HELPERS: &[(&str, &str)] = &[
     (
         "mk_i_mul_fails(",
         r#"static inline int mk_i_mul_fails(uint64_t a, uint64_t b, unsigned width, int is_signed) {
-    int a_neg = mk_i_negative(a, width, is_signed);
-    int b_neg = mk_i_negative(b, width, is_signed);
-    uint64_t magnitude;
-    if (__builtin_mul_overflow(mk_i_magnitude(a, width, a_neg),
-                               mk_i_magnitude(b, width, b_neg), &magnitude)) return 1;
-    return magnitude > mk_i_limit(width, is_signed, a_neg != b_neg);
+    if (!is_signed) return mk_u64_product_exceeds(a, b, mk_i_mask(width));
+    int64_t x = mk_i_signed(a, width), y = mk_i_signed(b, width);
+    if (width == 64) return mk_i64_product_overflows(x, y);
+    // Every product of two signed words of at most 32 bits fits in int64_t.
+    int64_t product = x * y;
+    int64_t max = (int64_t)(mk_i_mask(width) >> 1);
+    return product < -max - 1 || product > max;
 }
 "#,
     ),
     (
-        "mk_i_cast_fails(",
-        r#"static inline int mk_i_cast_fails(uint64_t x, unsigned src, int signed_src, unsigned dst, int signed_dst) {
-    int negative = mk_i_negative(x, src, signed_src);
-    if (negative && !signed_dst) return 1;
-    return mk_i_magnitude(x, src, negative) > mk_i_limit(dst, signed_dst, negative);
+        "mk_i_signed_narrow_fails(",
+        r#"static inline int mk_i_signed_narrow_fails(uint64_t x, unsigned src, unsigned dst) {
+    uint64_t mask = mk_i_mask(dst);
+    uint64_t bias = (mask >> 1) + 1;
+    // Adding the bias modulo the source width maps the valid signed interval to [0, mask].
+    return mk_i_narrow(x + bias, src) > mask;
 }
 "#,
     ),
     (
         "mk_i_shr(",
         r#"static inline uint64_t mk_i_shr(uint64_t x, uint64_t k, unsigned width, int is_signed) {
-    uint64_t mask = mk_i_mask(width);
     k &= (width - 1U) & 63U;
-    if (mk_i_negative(x, width, is_signed)) return mask ^ ((mask ^ x) >> k);
-    return x >> k;
+    if (!is_signed) return x >> k;
+    uint64_t mask = mk_i_mask(width);
+    uint64_t sign = (mask >> 1) + 1;
+    // x ^ sign biases the signed value by 2^(width-1), a multiple of 2^k.
+    // Subtracting the shifted bias recovers the floor quotient, modulo the word width.
+    return (((x ^ sign) >> k) - (sign >> k)) & mask;
 }
 "#,
     ),
     (
-        "mk_i_divrem(",
-        r#"static inline uint64_t mk_i_divrem(uint64_t a, uint64_t b, unsigned width, int is_signed, int remainder) {
-    int a_neg = mk_i_negative(a, width, is_signed);
-    int b_neg = mk_i_negative(b, width, is_signed);
-    uint64_t numerator = mk_i_magnitude(a, width, a_neg);
-    uint64_t denominator = mk_i_magnitude(b, width, b_neg);
-    if (denominator == 0) return 0;
-    uint64_t result = remainder ? numerator % denominator : numerator / denominator;
-    int negative = remainder ? a_neg : (a_neg != b_neg);
-    return negative ? mk_i_neg(result, width) : result;
+        "mk_i_udivrem(",
+        r#"static inline uint64_t mk_i_udivrem(uint64_t a, uint64_t b, int remainder) {
+    if (b == 0) return 0;
+    return remainder ? a % b : a / b;
+}
+"#,
+    ),
+    (
+        "mk_i_sdivrem(",
+        r#"static inline uint64_t mk_i_sdivrem(uint64_t a, uint64_t b, unsigned width, int remainder) {
+    if (b == 0) return 0;
+    // Signed MIN / -1 and MIN % -1 are undefined in C. Word negation wraps.
+    if (width >= 32 && b == mk_i_mask(width)) return remainder ? 0 : mk_i_neg(a, width);
+    int64_t numerator = mk_i_signed(a, width), denominator = mk_i_signed(b, width);
+    if (width <= 32) {
+        int32_t n = (int32_t)numerator, d = (int32_t)denominator;
+        return mk_i_narrow((uint64_t)(remainder ? n % d : n / d), width);
+    }
+    return (uint64_t)(remainder ? numerator % denominator : numerator / denominator);
 }
 "#,
     ),

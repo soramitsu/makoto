@@ -256,6 +256,39 @@ fn short_circuit_guards_well_definedness() {
 }
 
 #[test]
+fn moved_results_retain_postconditions_and_ordered_aggregate_well_formedness_checks() {
+    let mut pb = ProgramBuilder::new("t");
+    let (pct, _) = refinements(&mut pb);
+    let field = Ty::Refined(pct);
+    let record = pb.add_struct("main", "Packet", &[("tag", field.clone())], false);
+    let packet = Ty::Struct(record);
+    let bytes = Ty::Array(Box::new(field.clone()), 1);
+    let mut f = FnBuilder::new("main", "relay", packet.clone());
+    let x = f.param("packet", packet, ParamMode::Value);
+    f.param("other", bytes.clone(), ParamMode::RefMut);
+    let tag = s_lift(s_field(f.result(), 0, field.clone()));
+    f.ensures(s_eq(tag.clone(), s_lift(s_field(f.var(x), 0, field))));
+    f.ensures(s_le(tag, s_int(10)));
+    pb.add_fn(f.finish(vec![ret(mov(x))]));
+    let mut g = FnBuilder::new("main", "unobserved_result", u8t());
+    g.param("other", bytes, ParamMode::RefMut);
+    pb.add_fn(g.finish(vec![ret(cint(7, U8))]));
+    let p = finish(pb);
+    let original = Value::Struct(record, vec![int(200, U8)]);
+    let referent = Value::Array(vec![int(201, U8)]);
+    let r = run(&p, "relay", &[original.clone(), referent.clone()]);
+    assert_eq!(r.outcome, Outcome::Returned(original));
+    assert_eq!(r.referents, vec![None, Some(referent.clone())]);
+    assert_eq!(r.stats.held, 1);
+    assert_eq!(ids(&r.violations), vec![
+        "main::relay#s0.postcondition.2", "main::relay#s0.refinement.1", "main::relay#s0.refinement.2",
+    ]);
+    let r = run(&p, "unobserved_result", &[referent]);
+    assert_eq!(r.outcome, Outcome::Returned(int(7, U8)));
+    assert_eq!(ids(&r.violations), vec!["main::unobserved_result#s0.refinement.1"]);
+}
+
+#[test]
 fn refinements_at_coercions_and_at_returns() {
     let mut pb = ProgramBuilder::new("t");
     let (pct, small) = refinements(&mut pb);

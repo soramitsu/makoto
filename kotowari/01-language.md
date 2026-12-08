@@ -33,7 +33,8 @@ word. (Unicode identifiers: [future].)
 `result` and `old` are meaningful only in specification contexts, and `self` only in a
 refinement predicate. **Contextual words** are ordinary identifiers except in the one position
 that gives them meaning: the hint names `auto arith bits compute unfold` after `by`; effect
-names after `uses`; the attribute names `derive`, `Copy`, `test`; `MIN` and `MAX` after
+names after `uses`; the attribute names and arguments `derive`, `Copy`, `test`, `inline`,
+`always`; `MIN` and `MAX` after
 `IntType ::`; and the built-in operation names `len update subrange push concat empty` in the
 postfix productions of §2.1.
 
@@ -81,7 +82,7 @@ remainder is returned to the lexer. Expressions have no generic-argument syntax.
 File        ::= Item*
 Item        ::= Attr* 'pub'? ( Fn | SpecFn | Lemma | Axiom | Struct | Enum | TypeAlias | Const )
               | Example | Use | Mod
-Attr        ::= '#' '[' Ident ( '(' Ident ( ',' Ident )* ')' )? ']'      -- derive(Copy), test
+Attr        ::= '#' '[' Ident ( '(' Ident ( ',' Ident )* ')' )? ']'      -- derive(Copy), test, inline(always)
 Mod         ::= 'mod' Ident ';'
 Use         ::= 'use' Ident '::' Ident ';'
 Path        ::= Ident ( '::' Ident )?
@@ -134,7 +135,7 @@ AssignOp    ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<
 If          ::= 'if' Cond Block ( 'else' ( If | Block ) )?
 Match       ::= 'match' Cond '{' Arm* '}'
 Arm         ::= Pattern '=>' Expr ','?                 -- comma rule in §2.3
-While       ::= 'while' Cond LoopClause* Block
+While       ::= ( '#' '[' 'unroll' ']' )? 'while' Cond LoopClause* Block
 LoopClause  ::= 'invariant' SpecExpr | Decreases
 Cond        ::= Expr                                   -- parsed under the restriction of §2.4
 
@@ -742,8 +743,15 @@ that byte as status. Its effect set MUST be within the manifest's capabilities.
   re-exports and no nested modules in 0.1.
 - The module dependency graph MUST be acyclic.
 - Duplicate definitions, imports, fields, variants and parameter names are errors.
-- Attributes: `#[derive(Copy)]` on eligible structs; `#[test]` on a parameterless exec
-  function returning `()` with no `requires`. Every other attribute is an error.
+- Eligible structs accept `#[derive(Copy)]`. A parameterless exec function returning
+  `()` with no `requires` accepts `#[test]`. A nonrecursive exec function definition
+  accepts `#[inline(always)]` to request inlining at its call sites in release code.
+  The attribute belongs on the implementation when the function has a separate contract.
+  Execution, proof obligations and the public signature are independent of this hint.
+  An executable `while` loop accepts one argument-free `#[unroll]` immediately before
+  `while`. The hint requests unrolling during release code generation and can be useful
+  when the trip count is fixed after inlining. The loop retains its ordinary evaluation
+  order, invariants and termination obligations. Every other attribute is an error.
 - An exec function has ordered `requires` and `ensures` clauses, at most one `uses` and at
   most one `decreases`. `result` is an error where the function returns `()`.
 - The toolchain links local path source libraries as flat modules. A certified release

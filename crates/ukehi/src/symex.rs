@@ -785,7 +785,7 @@ impl<'p> Exec<'p> {
                 }
                 self.join(&st, out, &format!("s{}", s.site.0), span)
             }
-            StmtKind::While { head, cond, invariants, decreases, body } => {
+            StmtKind::While { head, cond, invariants, decreases, body, .. } => {
                 self.while_(st, s, head, cond, invariants, decreases, body)
             }
             StmtKind::Return { value } => {

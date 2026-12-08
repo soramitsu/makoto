@@ -180,6 +180,7 @@ def negative_source(work, native, cli, pkg, name, old, new, assertion_id):
 
 
 def check_interpreter():
+    # The branch audit checks the whole-local assignment used on the back-edge.
     branch_execution.check_interpreter(mixed.core.ROOT)
     if loop_goals.extract(loop_goals.SOURCE.read_text()) != loop_goals.OUTPUT.read_text():
         raise ValueError("Ukehi's loop obligation rules have changed")
@@ -190,7 +191,6 @@ def check_interpreter():
         raise ValueError("review the reference interpreter's loop execution and contract-event order")
     rules = {
         "exec.rs": ["Rvalue::Load(pl) => Self::read_place(fr, pl),",
-                    "let v = self.operand(fr, src)?; Self::write_place(fr, place, v)?;",
                     "return n < o && !o.is_negative();"],
         "value.rs": ["let fit = |v: i128| if t.contains(v) { Ok(v) } else { Err(FaultClass::Overflow) };",
                      "BinOp::Sub => fit(a - b),"],

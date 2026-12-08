@@ -93,13 +93,15 @@ fn saved_subscript_reports_one_fault_site_for_multiple_accesses() {
     let byte = Ty::Int(IntTy::U8);
     let mut f = FnBuilder::new("main", "main", byte.clone());
     let array = f.local_mut("a", Ty::Array(Box::new(byte.clone()), 1));
+    let cursor = f.local_mut("cursor", Ty::Int(IntTy::Usize));
     let index = f.temp(Ty::Int(IntTy::Usize));
     let first = f.temp(byte.clone());
     let second = f.temp(byte);
     let element = pl_index(pl(array), index);
     let p = package(f.finish(vec![
         let_(array, Rvalue::Array(vec![cint(7, IntTy::U8)])),
-        bounds_check(index, cint(0, IntTy::Usize), pl(array)),
+        let_(cursor, use_(cint(0, IntTy::Usize))),
+        bounds_check(index, copy(cursor), pl(array)),
         let_(first, Rvalue::Load(element.clone())),
         assign(element.clone(), copy(first)),
         let_(second, Rvalue::Load(element)),
@@ -108,7 +110,7 @@ fn saved_subscript_reports_one_fault_site_for_multiple_accesses() {
     makoto_validate::validate(&p).unwrap();
     let checked = emit_c(&p, Mode::Checked).unwrap();
     assert_eq!(checked.matches(", stderr);").count(), 1);
-    assert_eq!(checked.matches("exit(101);").count(), 1);
+    assert_eq!(checked.matches("mk_checked_fault(\"").count(), 1);
     let release = emit_c(&p, Mode::Release).unwrap();
     assert!(!release.contains(", stderr);"));
     assert!(!release.contains("exit("));

@@ -48,7 +48,11 @@ impl Prerequisite {
             return Some(self.absent.to_owned());
         }
         let detail = (self.refusal)()?;
-        Some(if detail.is_empty() { self.absent.to_owned() } else { format!("{}: {detail}", self.absent) })
+        Some(if detail.is_empty() {
+            self.absent.to_owned()
+        } else {
+            format!("{}: {detail}", self.absent)
+        })
     }
 }
 
@@ -61,7 +65,10 @@ pub const LEAN: Prerequisite = Prerequisite {
         let elan = std::env::var_os("ELAN_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")));
-        let installed = elan.is_some_and(|e| e.join("toolchains/leanprover--lean4---v4.30.0/bin/lean").is_file());
+        let installed = elan.is_some_and(|e| {
+            e.join("toolchains/leanprover--lean4---v4.30.0/bin/lean")
+                .is_file()
+        });
         (!installed).then(String::new)
     },
 };
@@ -103,7 +110,11 @@ pub const NATIVE_RELEASE_TOOLS: Prerequisite = Prerequisite {
 /// one of its prerequisites fails here and is told everything that is missing.
 pub fn require(prerequisites: &[&Prerequisite]) {
     let missing: Vec<String> = prerequisites.iter().filter_map(|p| p.missing()).collect();
-    assert!(missing.is_empty(), "this qualification was asked to run, but {}", missing.join(", and "));
+    assert!(
+        missing.is_empty(),
+        "this qualification was asked to run, but {}",
+        missing.join(", and ")
+    );
 }
 
 pub fn require_lean() {
@@ -136,27 +147,55 @@ pub fn assert_lean_and_native_qualifications(names: &[&str]) {
 pub fn assert_qualifications(names: &[&str], prerequisites: &[&Prerequisite]) {
     let harness = std::env::current_exe().unwrap();
     let run = |args: &[&str], hide: &str| {
-        let out = Command::new(&harness).args(args).env(hide, "1").output().unwrap();
-        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+        let out = Command::new(&harness)
+            .args(args)
+            .env(hide, "1")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
     };
     assert!(!names.is_empty() && !prerequisites.is_empty());
     for hidden in prerequisites {
         let (listed, tests) = run(&["--list", "--ignored"], hidden.hide);
         assert!(listed, "{tests}");
         for name in names {
-            assert!(tests.lines().any(|line| line == format!("{name}: test")), "`{name}` is not ignored by default:\n{tests}");
+            assert!(
+                tests.lines().any(|line| line == format!("{name}: test")),
+                "`{name}` is not ignored by default:\n{tests}"
+            );
             // A default run reports the test as ignored, says why, and runs none of it.
             let (passed, output) = run(&["--exact", name], hidden.hide);
             let report = format!("test {name} ... ignored, requires ");
-            let reason = output.lines().find_map(|line| line.strip_prefix(report.as_str())).unwrap_or_else(|| panic!("`{name}` does not say what it requires:\n{output}"));
+            let reason = output
+                .lines()
+                .find_map(|line| line.strip_prefix(report.as_str()))
+                .unwrap_or_else(|| panic!("`{name}` does not say what it requires:\n{output}"));
             for required in prerequisites {
-                assert!(reason.contains(required.named), "the reason `{name}` is ignored for does not name {}: requires {reason}", required.named);
+                assert!(
+                    reason.contains(required.named),
+                    "the reason `{name}` is ignored for does not name {}: requires {reason}",
+                    required.named
+                );
             }
-            assert!(passed && output.contains("0 passed; 0 failed; 1 ignored"), "{output}");
+            assert!(
+                passed && output.contains("0 passed; 0 failed; 1 ignored"),
+                "{output}"
+            );
             // Asked to run where one prerequisite is absent, it fails and says which.
             let (passed, output) = run(&["--ignored", "--exact", name], hidden.hide);
-            assert!(!passed, "`{name}` passed without {}:\n{output}", hidden.named);
-            assert!(output.contains("this qualification was asked to run, but") && output.contains(hidden.absent), "{output}");
+            assert!(
+                !passed,
+                "`{name}` passed without {}:\n{output}",
+                hidden.named
+            );
+            assert!(
+                output.contains("this qualification was asked to run, but")
+                    && output.contains(hidden.absent),
+                "{output}"
+            );
             assert!(output.contains("0 passed; 1 failed"), "{output}");
         }
     }
@@ -225,8 +264,9 @@ pub fn build_checked_component(pkg: &Path, host: bool) -> PathBuf {
     std::fs::create_dir_all(&work).unwrap();
     let program = package.program();
     let artifact = if host {
-        let libraries = kamotsu::native::host_libraries(makoto_cgen::HostNeeds::of_program(program))
-            .unwrap_or_else(|d| panic!("{d:?}"));
+        let libraries =
+            kamotsu::native::host_libraries(makoto_cgen::HostNeeds::of_program(program))
+                .unwrap_or_else(|d| panic!("{d:?}"));
         makoto_cgen::build_checked_host(program, &[], &recipe, &libraries, &work)
     } else {
         let c = makoto_cgen::emit_c(program, makoto_cgen::Mode::Checked)

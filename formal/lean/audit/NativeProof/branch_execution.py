@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 import mixed_receipt as receipt
+from runtime_rvalues import check_slot_transfers
 
 HERE = Path(__file__).resolve().parent
 I32 = {"Int": "I32"}
@@ -56,13 +57,54 @@ def observe(function, obligation):
     raise ValueError("unexpected statement at the observed assertion site")
 
 
+def check_assignment_dispatch(machine):
+    """Match the destination of Let and the two kinds of place assignment."""
+    rules = [
+        """StmtKind::Let { dst, rv } => {
+            fr.slots[dst.index()] = self.rvalue(fr, s, *dst, rv)?;
+            Ok(Flow::Normal)
+        }""",
+        """StmtKind::Assign { place, src } => {
+            if place.proj.is_empty() {
+                let value = self.operand_slot(fr, src)?;
+                let Some(dst) = fr.slots.get_mut(place.local.index()) else { return internal("no such local") };
+                *dst = value;
+            } else {
+                let v = self.operand(fr, src)?;
+                Self::write_place(fr, place, v)?;
+            }
+            Ok(Flow::Normal)
+        }""",
+    ]
+    text = " ".join(machine.split())
+    if any(" ".join(rule.split()) not in text for rule in rules):
+        raise ValueError("reference interpreter changed Let or assignment dispatch")
+
+
 def check_interpreter(root):
     # Changes in these projected Rust rules require checking the corresponding
     # independent value and observation functions in BranchExecution.
+    directory = root / "crates/makoto-interp/src"
+    machine = (directory / "exec.rs").read_text()
+    check_slot_transfers((directory / "value.rs").read_text(), machine)
+    check_assignment_dispatch(machine)
+    # Redirect the Let destination or exchange the projected/whole assignment routes.
+    for old, new in [
+        ("fr.slots[dst.index()] = self.rvalue(", "fr.slots[0] = self.rvalue("),
+        ("if place.proj.is_empty() {\n                    let value = self.operand_slot(",
+         "if !place.proj.is_empty() {\n                    let value = self.operand_slot("),
+    ]:
+        if machine.count(old) != 1:
+            raise ValueError("ambiguous assignment mutation")
+        try:
+            check_assignment_dispatch(machine.replace(old, new))
+        except ValueError:
+            continue
+        raise ValueError("changed assignment dispatch passed its source check")
+
     checks = {
         "exec.rs": [
             "Operand::Copy(l) => Self::slot_value(fr, *l).cloned(),",
-            "let v = self.rvalue(fr, s, *dst, rv)?; fr.slots[dst.index()] = Slot::Val(v);",
             "let a = self.operand(fr, lhs)?; let b = self.operand(fr, rhs)?;",
             "let ((x, _), (y, _)) = (Self::int_of(&a)?, Self::int_of(&b)?); Ok(Value::Bool(compare(*op, x, y)))",
             "Value::Bool(true) => self.block(fr, then_block), Value::Bool(false) => self.block(fr, else_block),",
@@ -75,7 +117,7 @@ def check_interpreter(root):
         ],
     }
     for file, rules in checks.items():
-        text = " ".join((root / "crates/makoto-interp/src" / file).read_text().split())
+        text = " ".join((directory / file).read_text().split())
         for rule in rules:
             if rule not in text:
                 raise ValueError(f"reference interpreter rule changed in {file}: {rule}")

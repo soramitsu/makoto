@@ -400,6 +400,7 @@ impl<'p> Gen<'p> {
             name: QName::new("main", "harness"),
             public: false,
             test: false,
+            inline_always: false,
             params: Vec::new(),
             ret: Ty::Unit,
             locals: self.locals,

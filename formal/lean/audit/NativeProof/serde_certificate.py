@@ -230,8 +230,8 @@ def mutations(program, selectors, steps, members, module, derivation, work):
     for old, new in [
         ("n.as_i64()", "n.as_u64()"),
         ("if i > 0", "if i > 1"),
-        ("a.as_bytes().cmp(b.as_bytes())", "b.as_bytes().cmp(a.as_bytes())"),
-        ("&map[key.as_str()]", "&Value::Null"),
+        ("a.cmp(b)", "b.cmp(a)"),
+        ("write_value(out, value)?;", "write_value(out, &Value::Null)?;"),
     ]:
         (copy_dir / "canon.rs").write_text(changed(writer, old, new))
         with patch.object(rust, "ROOT", work):

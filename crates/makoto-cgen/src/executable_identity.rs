@@ -1,4 +1,4 @@
-//! Canonical identity of a closed integer/byte-slice call graph after ghost erasure.
+//! Canonical identity of a closed scalar/array/byte-slice call graph after ghost erasure.
 use makoto_base::{Digest, Span};
 use makoto_core::*;
 
@@ -36,9 +36,11 @@ fn normalize_block(body: &mut Block, ids: &mut Vec<FnId>) -> Option<()> {
                 head,
                 invariants,
                 decreases,
+                unroll,
                 body,
                 ..
             } => {
+                *unroll = false;
                 invariants.clear();
                 decreases.clear();
                 normalize_block(head, ids)?;
@@ -72,6 +74,7 @@ pub(crate) fn executable_identity(program: &Program, entry: FnId) -> Option<(usi
         f.span = Span::DUMMY;
         f.public = false;
         f.test = false;
+        f.inline_always = false;
         f.name = QName::new("", "");
         f.requires.clear();
         f.ensures.clear();
@@ -80,6 +83,7 @@ pub(crate) fn executable_identity(program: &Program, entry: FnId) -> Option<(usi
             // Named types would require their definitions in this closed graph.
             if !matches!(local.ty, Ty::Int(_) | Ty::Bool)
                 && !matches!(&local.ty, Ty::Slice(t) if **t == Ty::Int(IntTy::U8))
+                && !matches!(&local.ty, Ty::Array(t, _) if matches!(**t, Ty::Int(_)))
             {
                 return None;
             }

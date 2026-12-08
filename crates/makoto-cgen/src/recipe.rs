@@ -817,6 +817,11 @@ fn check_translation_unit(source: &str) -> Result<(), Diagnostics> {
                 .unwrap_or(after_crc);
         }
         rest = rest.strip_prefix(include_str!("crc16.c")).unwrap_or(rest);
+        rest = rest.strip_prefix(include_str!("sha256.c")).unwrap_or(rest);
+        rest = rest.strip_prefix(include_str!("unroll.h")).unwrap_or(rest);
+        rest = rest.strip_prefix(crate::integer::PRODUCT_PRELUDE).unwrap_or(rest);
+        rest = rest.strip_prefix(crate::integer::SUM_PRELUDE).unwrap_or(rest);
+        rest = rest.strip_prefix(crate::emit::LOCAL_DECLARATIONS).unwrap_or(rest);
         rest = rest.strip_prefix('\n').unwrap_or(rest);
         let rest = rest
             .strip_prefix(crate::parallel_loops::INTERLEAVE_TARGET)
@@ -851,7 +856,12 @@ fn check_translation_unit(source: &str) -> Result<(), Diagnostics> {
             return Err(error());
         }
     }
-    for word in source.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+    // Only this exact declaration prefix uses an attribute in generated executables.
+    // Continue screening the result type, name, parameters and body as usual.
+    for word in source.lines().flat_map(|line| {
+        line.strip_prefix(crate::emit::INLINE_ALWAYS).unwrap_or(line)
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+    }) {
         if matches!(word, "asm" | "_Pragma")
             || (word.starts_with("__")
                 && !matches!(
@@ -1619,6 +1629,10 @@ mod tests {
             assert!(check_translation_unit(bad).is_err(), "accepted {bad:?}");
         }
         check_translation_unit("#include <stdint.h>\nint main(void){ return 0; }").unwrap();
+        let hinted = "static inline __attribute__((always_inline)) int mk_fn5(void);";
+        check_translation_unit(hinted).unwrap();
+        assert!(check_translation_unit(&hinted.replace("always_inline", "constructor")).is_err());
+        assert!(check_translation_unit(&hinted.replace("int mk_fn5", "__attribute__((constructor)) int mk_fn5")).is_err());
         let prelude = [
             crate::emit::HEADER,
             include_str!("utf8.c"),
@@ -1634,6 +1648,31 @@ mod tests {
             assert!(check_translation_unit(&unit.replace("__arm64__", "__OTHER__")).is_err());
         }
         assert!(check_translation_unit(&prelude.replacen("mk_utf8_scalar", "other", 1)).is_err());
+        let sha256 = include_str!("sha256.c");
+        for before in ["", include_str!("crc16.c")] {
+            let unit = format!("{}\n{before}{sha256}\n", crate::emit::HEADER);
+            check_translation_unit(&unit).unwrap();
+            let changed = unit.replacen("MK_SHA256_TEST_PORTABLE", "MK_CHANGED", 1);
+            assert!(check_translation_unit(&changed).is_err());
+        }
+        for before in ["", sha256] {
+            let unit = format!("{}\n{before}{}\n", crate::emit::HEADER, include_str!("unroll.h"));
+            check_translation_unit(&unit).unwrap();
+            assert!(check_translation_unit(&unit.replace("unroll(full)", "unroll(disable)")).is_err());
+        }
+        let product = format!("{}\n{}\n", crate::emit::HEADER, crate::integer::PRODUCT_PRELUDE);
+        check_translation_unit(&product).unwrap();
+        assert!(check_translation_unit(&product.replace("limit / left", "left / limit")).is_err());
+        for preceding in ["", crate::integer::PRODUCT_PRELUDE] {
+            let unit = format!("{}\n{preceding}{}\n", crate::emit::HEADER, crate::integer::SUM_PRELUDE);
+            check_translation_unit(&unit).unwrap();
+            assert!(check_translation_unit(&unit.replace("__builtin_sub_overflow", "__builtin_trap")).is_err());
+        }
+        for prefix in ["", sha256, include_str!("unroll.h")] {
+            let unit = format!("{}\n{prefix}{}\n", crate::emit::HEADER, crate::emit::LOCAL_DECLARATIONS);
+            check_translation_unit(&unit).unwrap();
+            assert!(check_translation_unit(&unit.replace("((unused))", "((constructor))")).is_err());
+        }
         for utf8 in ["", include_str!("utf8.c")] {
             let fused = [include_str!("crc64.c"), include_str!("copy_crc.c")].concat();
             for crc in ["", include_str!("crc64.c"), fused.as_str()] {

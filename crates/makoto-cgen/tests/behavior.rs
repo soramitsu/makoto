@@ -12,7 +12,7 @@ mod native;
 mod samples;
 
 use fixtures::*;
-use makoto_cgen::{emit_c, Mode};
+use makoto_cgen::{emit_c, emit_library, Mode};
 use makoto_core::*;
 use native::Directory;
 use std::fs;
@@ -46,14 +46,127 @@ const CONSOLE_BYTES: &[u8] = b"-9223372036854775808\n-1\n0\n9223372036854775807\
 fn console_bytes_including_limits_nul_and_non_utf8() {
     expect_normal(console(), 0, CONSOLE_BYTES);
 }
+
+#[test]
+fn console_output_pairs_keep_exact_bytes_and_explicit_flushes() {
+    let p = builder();
+    let mut main = Function::new("main", Ty::Unit);
+    main.slots.uses(Effect::Io);
+    let print = p.intrinsic(Intrinsic::PrintStr);
+    let number = p.intrinsic(Intrinsic::PrintUint);
+    let newline = p.intrinsic(Intrinsic::Println);
+    for separator in [0, 255, b'\n'] {
+        main.push(call(None, number, vec![Arg::Value(int(u64::MAX.into(), IntTy::U64))]));
+        main.push(call(None, print, vec![Arg::Value(Operand::Const(ConstVal::Bytes(vec![separator])))]));
+    }
+    main.push(call(None, p.intrinsic(Intrinsic::PrintInt), vec![Arg::Value(int(i64::MIN.into(), IntTy::I64))]));
+    main.push(call(None, newline, vec![]));
+    main.push(call(None, newline, vec![]));
+    main.push(call(None, number, vec![Arg::Value(int(7, IntTy::U64))]));
+    main.push(call(None, print, vec![Arg::Value(Operand::Const(ConstVal::Bytes(b"..".to_vec())))]));
+    let flag = p.intrinsic(Intrinsic::PrintBool);
+    let boolean = |b| vec![Arg::Value(Operand::Const(ConstVal::Bool(b)))];
+    let literal = |s: &[u8]| vec![Arg::Value(Operand::Const(ConstVal::Bytes(s.to_vec())))];
+    main.push(call(None, flag, boolean(false)));
+    main.push(call(None, print, literal(&[0, 255])));
+    main.push(call(None, flag, boolean(true)));
+    main.push(call(None, newline, vec![]));
+    main.push(call(None, print, literal(b"a\0")));
+    main.push(call(None, print, literal(&[255])));
+    main.push(call(None, flag, boolean(false)));
+    main.push(call(None, print, literal(&[b'x'; 33])));
+    main.push(call(None, newline, vec![]));
+    main.push(ret(None));
+    let p = entry(p, main.finish());
+    let observe = r#"#include <stdio.h>
+static size_t observed_write(const void *p, size_t size, size_t count, FILE *out) {
+    fputc('W', stderr);
+    return fwrite(p, size, count, out);
+}
+static int observed_flush(FILE *out) {
+    fputc('F', stderr);
+    return fflush(out);
+}
+#define fwrite observed_write
+#define fflush observed_flush
+"#;
+    for mode in [Mode::Checked, Mode::Release] {
+        let source = emit_c(&p, mode).unwrap();
+        let out = native::compile_and_run(&format!("{observe}{source}"), true);
+        assert!(out.status.success());
+        assert_eq!(out.stderr, [b"WWWWFWFWW".as_slice(), b"WWFWWWF"].concat());
+        assert_eq!(out.stdout, b"18446744073709551615\x0018446744073709551615\xff18446744073709551615\n-9223372036854775808\n\n7..false\x00\xfftrue\na\x00\xfffalsexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n");
+    }
+}
+
 #[test]
 fn aggregate_copies_slice_forwarding_and_nested_field_writeback() {
     expect_normal(aggregates(), 255, b"");
 }
+
+#[test]
+fn inline_always_changes_only_the_private_release_signature() {
+    let mut program = aggregates();
+    let index = program.fns.iter().position(|f| f.name.name == "write_first").unwrap();
+    program.fns[index].public = true;
+    let modules = ["main".to_owned()].into_iter().collect();
+    let plain = emit_library(&program, Mode::Release, &modules, false).unwrap();
+    let header = emit_library(&program, Mode::Release, &modules, true).unwrap();
+    let checked = emit_c(&program, Mode::Checked).unwrap();
+
+    program.fns[index].inline_always = true;
+    let release = emit_library(&program, Mode::Release, &modules, false).unwrap();
+    let signature = format!("static inline __attribute__((always_inline)) uint64_t mk_fn{index}(");
+    assert_eq!(release.matches(&signature).count(), 2);
+    assert_eq!(release.replace("static inline __attribute__((always_inline)) ", "static "), plain);
+    assert_eq!(emit_library(&program, Mode::Release, &modules, true).unwrap(), header);
+    assert_eq!(emit_c(&program, Mode::Checked).unwrap(), checked);
+    assert_eq!(run(&program, Mode::Release, false).status.code(), Some(255));
+}
+
 #[test]
 fn direct_recursion() {
     expect_normal(recursive(), 120, b"");
 }
+#[test]
+fn unroll_is_emitted_only_at_the_annotated_release_loop() {
+    let mut program = patterns_and_loops();
+    let plain = emit_c(&program, Mode::Release).unwrap();
+    let checked = emit_c(&program, Mode::Checked).unwrap();
+    let hint = program.fns.iter_mut()
+        .filter_map(|f| f.body.as_mut())
+        .flatten()
+        .find_map(|s| match &mut s.kind {
+            StmtKind::While { unroll, .. } => Some(unroll),
+            _ => None,
+        })
+        .unwrap();
+    *hint = true;
+    let optimized = emit_c(&program, Mode::Release).unwrap();
+    let mut lines = optimized.lines();
+    assert!(lines.any(|line| line.trim() == "MK_UNROLL_LOOP"));
+    assert_eq!(lines.next().unwrap().trim(), "for (;;) {");
+    assert!(!plain.contains("MK_UNROLL_LOOP"));
+    assert_eq!(emit_c(&program, Mode::Checked).unwrap(), checked);
+    assert_eq!(run(&program, Mode::Release, false).status.code(), Some(1));
+}
+
+#[test]
+fn dynamic_unroll_misses_still_compile_with_warnings_as_errors() {
+    let prelude = include_str!("../src/unroll.h");
+    let source = format!(r#"{prelude}
+volatile unsigned count = 9;
+static inline __attribute__((always_inline)) unsigned sum(unsigned n) {{
+    volatile unsigned total = 0;
+    MK_UNROLL_LOOP
+    for (unsigned i = 0; i < n; ++i) total += i;
+    return total;
+}}
+int main(void) {{ return (int)sum(count); }}
+"#);
+    assert_eq!(native::compile_and_run(&source, false).status.code(), Some(36));
+}
+
 #[test]
 fn loop_heads_and_nested_switch_payloads() {
     expect_normal(patterns_and_loops(), 1, b"");
@@ -113,6 +226,195 @@ fn bounds_failure(length: u32) -> Program {
     let value = f.bind(Ty::Int(IntTy::U8), Rvalue::Load(at_index));
     f.push(ret(Some(copy(value))));
     entry(p, f.finish())
+}
+
+#[test]
+fn single_use_scalar_call_results_keep_their_snapshot_and_fault_site() {
+    let ty = Ty::Int(IntTy::U8);
+    let mut p = builder();
+    let mut bump = Function::new("bump", ty.clone());
+    let x = bump.slots.param("x", ty.clone(), ParamMode::RefMut);
+    let old = bump.bind(ty.clone(), Rvalue::Load(Place::local(x)));
+    let next = bump.bind(ty.clone(), binary(BinOp::Add, copy(old), byte(1)));
+    bump.push(StmtKind::Assign { place: Place::local(x), src: copy(next) });
+    bump.push(ret(Some(copy(old))));
+    let callee = p.add_fn(bump.finish());
+
+    let mut main = Function::new("main", ty.clone());
+    let counter = main.slots.local_mut("counter", ty.clone());
+    main.push(let_at(counter, Rvalue::Use(byte(41))));
+    let arg = Arg::Mut(Place::local(counter));
+    let first = main.slots.temp(ty.clone());
+    main.push(call(Some(first), callee, vec![arg.clone()]));
+    let saved = main.bind(ty.clone(), Rvalue::Use(copy(first)));
+
+    let twice = main.slots.temp(ty.clone());
+    main.push(call(Some(twice), callee, vec![arg.clone()]));
+    let second = main.bind(ty.clone(), Rvalue::Use(copy(twice)));
+    let extra = main.slots.temp(ty.clone());
+    main.push(StmtKind::If {
+        cond: Operand::Const(ConstVal::Bool(true)),
+        then_block: vec![stmt(let_at(extra, Rvalue::Use(copy(twice))))],
+        else_block: vec![],
+    });
+
+    let third = main.slots.temp(ty.clone());
+    main.push(call(Some(third), callee, vec![arg]));
+    main.eq(copy(counter), byte(44));
+    let last = main.bind(ty, Rvalue::Use(copy(third)));
+    main.eq(copy(last), byte(43));
+    main.eq(copy(second), byte(42));
+    main.push(ret(Some(copy(saved))));
+    let mut program = entry(p, main.finish());
+
+    for mode in [Mode::Checked, Mode::Release] {
+        let c = emit_c(&program, mode).unwrap();
+        let target = |id: LocalId| format!("v{} = mk_fn{}(", id.0, callee.0);
+        assert!(c.contains(&target(saved)));
+        assert!(!c.contains(&target(first)));
+        assert!(c.contains(&target(twice)));
+        assert!(c.contains(&target(third)));
+        let out = run(&program, mode, true);
+        assert_eq!(out.status.code(), Some(41));
+        assert!(out.stderr.is_empty());
+    }
+
+    let main = &mut program.fns[program.entry.unwrap().index()];
+    main.body.as_mut().unwrap()[0].kind = let_at(counter, Rvalue::Use(byte(255)));
+    let out = run(&program, Mode::Checked, true);
+    assert_eq!(out.status.code(), Some(102));
+    assert_eq!(out.stderr, b"main::bump#s1.overflow.1 src/main.mkt:17..23\n");
+}
+
+#[test]
+fn constant_subscripts_keep_out_of_range_and_empty_array_behavior() {
+    for (length, exit) in [(7, 7), (0, 0)] {
+        let program = bounds_failure(length);
+        let c = emit_c(&program, Mode::Release).unwrap();
+        assert!(!c.contains("% UINT64_C("));
+        if length != 0 { assert!(c.contains(".data[1]")); } // u64::MAX % 7
+        let output = run(&program, Mode::Release, true);
+        assert_eq!(output.status.code(), Some(exit));
+        assert_eq!(output.stdout, b"beforeafter");
+        let checked = run(&program, Mode::Checked, true);
+        assert_eq!(checked.status.code(), Some(101));
+        assert_eq!(checked.stdout, b"before");
+        assert_eq!(checked.stderr, b"main::main#s2.bounds.1 src/main.mkt:17..23\n");
+    }
+}
+
+#[test]
+fn checked_literal_subscripts_follow_only_immutable_aliases() {
+    for mutable in [false, true] {
+        let mut f = Function::new("main", Ty::Int(IntTy::U8));
+        let array = f.bind(Ty::Array(Box::new(Ty::Int(IntTy::U8)), 2),
+            Rvalue::Array(vec![byte(19), byte(73)]));
+        let ty = Ty::Int(IntTy::Usize);
+        let index = if mutable { f.slots.local_mut("i", ty.clone()) } else { f.slots.local("i", ty.clone()) };
+        f.push(let_at(index, Rvalue::Use(int(1, IntTy::Usize))));
+        let alias = f.bind(ty.clone(), Rvalue::Use(copy(index)));
+        if mutable {
+            f.push(StmtKind::Assign { place: Place::local(index), src: int(2, IntTy::Usize) });
+        }
+        let checked = f.slots.temp(ty);
+        f.push(StmtKind::BoundsCheck { dst: checked, index: copy(alias), place: Place::local(array) });
+        let value = f.bind(Ty::Int(IntTy::U8), Rvalue::Load(Place { local: array, proj: vec![Proj::Index(checked)] }));
+        f.push(ret(Some(copy(value))));
+        let mut p = standalone(f.finish());
+        let c = emit_c(&p, Mode::Checked).unwrap();
+        let subscript = if mutable { format!("v{}", checked.0) } else { "1".into() };
+        assert!(c.contains(&format!(".data[{subscript}]")));
+        assert_eq!(c.contains("mk_checked_fault("), mutable);
+        let out = run(&p, Mode::Checked, true);
+        assert_eq!(out.status.code(), Some(73));
+        assert!(out.stderr.is_empty());
+        if mutable {
+            let body = p.fns[p.entry.unwrap().index()].body.as_mut().unwrap();
+            body[1].kind = let_at(index, Rvalue::Use(int(2, IntTy::Usize)));
+            let out = run(&p, Mode::Checked, true);
+            assert_eq!(out.status.code(), Some(101));
+            assert_eq!(out.stderr, b"main::main#s4.bounds.1 src/main.mkt:17..23\n");
+        }
+    }
+}
+
+#[test]
+fn checked_index_read_as_a_value_keeps_its_binding() {
+    let mut program = bounds_failure(7);
+    let main = program.fns[program.entry.unwrap().index()].body.as_mut().unwrap();
+    let checked = main.iter_mut().find_map(|s| match &mut s.kind {
+        StmtKind::BoundsCheck { dst, index, .. } => {
+            *index = int(1, IntTy::Usize);
+            Some(*dst)
+        }
+        _ => None,
+    }).unwrap();
+    let StmtKind::Let { rv, .. } = &mut main.iter_mut().rev().nth(1).unwrap().kind else { panic!() };
+    *rv = Rvalue::Cast { arg: copy(checked), to: IntTy::U8, wrapping: true };
+    for mode in [Mode::Checked, Mode::Release] {
+        let c = emit_c(&program, mode).unwrap();
+        assert!(c.contains(&format!(".data[v{}]", checked.0)));
+        assert_eq!(run(&program, mode, true).status.code(), Some(1));
+    }
+    let body = program.fns[program.entry.unwrap().index()].body.as_mut().unwrap();
+    let StmtKind::BoundsCheck { index, .. } = &mut body[2].kind else { panic!() };
+    *index = int(7, IntTy::Usize);
+    let out = run(&program, Mode::Checked, true);
+    assert_eq!(out.status.code(), Some(101));
+    assert_eq!(out.stdout, b"before");
+    assert_eq!(out.stderr, b"main::main#s2.bounds.1 src/main.mkt:17..23\n");
+}
+
+#[test]
+fn grouped_local_declarations_preserve_unused_assignments_and_checked_fault_sites() {
+    let mut f = Function::new("main", Ty::Int(IntTy::U8));
+    for value in 0..17 {
+        f.bind(Ty::Int(IntTy::U8), Rvalue::Use(byte(value)));
+    }
+    f.bind(Ty::Int(IntTy::U32), Rvalue::Use(int(0, IntTy::U32)));
+    f.bind(Ty::Int(IntTy::U8), binary(BinOp::Add, byte(255), byte(1)));
+    f.push(ret(Some(byte(7))));
+    let program = standalone(f.finish());
+
+    for mode in [Mode::Checked, Mode::Release] {
+        let source = emit_c(&program, mode).unwrap();
+        let groups: Vec<_> = source.lines()
+            .filter(|line| line.trim_start().starts_with("MK_UNUSED_LOCAL uint8_t "))
+            .collect();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].split(',').count(), 16);
+        assert!(groups[1].ends_with("v16, v18;"));
+        assert!(source.contains("MK_UNUSED_LOCAL uint32_t v17;"));
+        assert!(!source.contains("(void)&v0;"));
+        let output = run(&program, mode, true);
+        if mode == Mode::Checked {
+            assert_eq!(output.status.code(), Some(102));
+            assert_eq!(output.stderr, b"main::main#s18.overflow.1 src/main.mkt:17..23\n");
+        } else {
+            assert_eq!(output.status.code(), Some(7));
+            assert!(output.stderr.is_empty());
+        }
+    }
+    let tiny = arithmetic_fault(binary(BinOp::Add, byte(1), byte(1)), IntTy::U8);
+    assert!(!emit_c(&tiny, Mode::Release).unwrap().contains("MK_UNUSED_LOCAL"));
+}
+
+#[test]
+fn checked_fault_writer_is_shared_and_emitted_only_when_used() {
+    let mut f = Function::new("main", Ty::Unit);
+    f.push(ret(None));
+    let clean = standalone(f.finish());
+    assert!(!emit_c(&clean, Mode::Checked).unwrap().contains("mk_checked_fault"));
+
+    let mut f = Function::new("main", Ty::Unit);
+    f.bind(Ty::Int(IntTy::U8), binary(BinOp::Div, byte(1), byte(0)));
+    f.bind(Ty::Int(IntTy::U8), binary(BinOp::Add, byte(255), byte(1)));
+    f.push(ret(None));
+    let p = standalone(f.finish());
+    let checked = emit_c(&p, Mode::Checked).unwrap();
+    assert_eq!(checked.matches("static _Noreturn void mk_checked_fault(").count(), 1);
+    assert_eq!(checked.matches("mk_checked_fault(\"").count(), 2);
+    assert!(!emit_c(&p, Mode::Release).unwrap().contains("mk_checked_fault"));
 }
 
 #[test]

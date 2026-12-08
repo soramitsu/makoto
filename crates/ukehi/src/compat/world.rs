@@ -163,7 +163,7 @@ impl<'a> World<'a> {
     pub fn function(&self, id: FnId) -> Func {
         let f = self.source.func(id);
         let mut contract = Func {
-            name: f.name.clone(), public: f.public, test: f.test, params: f.params.clone(),
+            name: f.name.clone(), public: f.public, test: f.test, inline_always: false, params: f.params.clone(),
             ret: f.ret.clone(), locals: f.locals[..f.params.len()].to_vec(),
             requires: f.requires.clone(), ensures: f.ensures.clone(), decreases: f.decreases.clone(),
             effects: f.effects.clone(), body: None, intrinsic: None, span: Span::DUMMY,

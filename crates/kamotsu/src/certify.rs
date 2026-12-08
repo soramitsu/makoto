@@ -27,6 +27,14 @@ fn location(pkg: &Package, span: makoto_base::Span) -> String {
 /// toolchain. Statuses are `open` and native and policy fields are placeholders until
 /// [`apply_replay`], [`apply_native`] and [`apply_policy`] fill them.
 pub fn source_ofuda(pkg: &Package, g: &Generated, toolchain: &Toolchain, base: Digest) -> Result<Ofuda, makoto_base::Diagnostics> {
+    source_ofuda_with_core(pkg, g, toolchain, base, None)
+}
+
+/// The library release and verifier already serialize their own source-derived Core.
+/// Reuse that serialization when computing the receipt's domain-separated Core digest.
+pub(crate) fn source_ofuda_with_core(
+    pkg: &Package, g: &Generated, toolchain: &Toolchain, base: Digest, canonical_core: Option<&[u8]>,
+) -> Result<Ofuda, makoto_base::Diagnostics> {
     let p = pkg.program();
     let mut errs = makoto_base::Diagnostics::new();
     let mut obligations = Vec::new();
@@ -77,7 +85,10 @@ pub fn source_ofuda(pkg: &Package, g: &Generated, toolchain: &Toolchain, base: D
     if crate::native::uses_scratch(p) {
         environment.insert(EnvAssumption::Workspace);
     }
-    let core = p.digest().map_err(|e| crate::prove::one(crate::codes::INTERNAL_MISMATCH, format!("Core is not canonical JSON: {e}")))?;
+    let core = match canonical_core {
+        Some(bytes) => makoto_base::digest(makoto_base::DigestKind::Core, bytes),
+        None => p.digest().map_err(|e| crate::prove::one(crate::codes::INTERNAL_MISMATCH, format!("Core is not canonical JSON: {e}")))?,
+    };
     let mode = source_mode(pkg).map_err(|e| crate::prove::one(crate::codes::SOURCE, e))?;
     Ok(Ofuda {
         edition: ofuda::EDITION.to_string(),

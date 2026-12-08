@@ -81,8 +81,52 @@ impl SpecValue {
 pub(crate) enum Slot {
     Uninit,
     Val(Value),
+    /// A whole aggregate shared with another local, a loan, or a contract snapshot.
+    Shared(Arc<Value>),
     Ghost(SpecValue),
     GhostUnknown(String),
+}
+
+impl Slot {
+    pub fn value(&self) -> Option<&Value> {
+        match self {
+            Self::Val(v) => Some(v),
+            Self::Shared(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Move the executable value out, leaving any snapshots of the old slot intact.
+    pub fn take_value(&mut self) -> Option<Value> {
+        self.value()?;
+        match std::mem::replace(self, Self::Uninit) {
+            Self::Val(v) => Some(v),
+            Self::Shared(v) => Some(Arc::unwrap_or_clone(v)),
+            _ => unreachable!("checked executable slot"),
+        }
+    }
+
+    pub fn value_mut(&mut self) -> Option<&mut Value> {
+        match self {
+            Self::Val(v) => Some(v),
+            Self::Shared(v) => Some(Arc::make_mut(v)),
+            _ => None,
+        }
+    }
+
+    /// Keep an independent slot, sharing aggregate storage until a write.
+    pub fn snapshot(&mut self) -> Self {
+        if let Self::Val(v @ (Value::Array(_) | Value::Struct(..))) = self {
+            let value = std::mem::replace(v, Value::Unit);
+            *self = Self::Shared(Arc::new(value));
+        }
+        self.clone()
+    }
+
+    pub fn shared_loan(&mut self) -> Option<Self> {
+        self.value()?;
+        Some(self.snapshot())
+    }
 }
 
 /// Strip refinements (never loops: the program was validated).
@@ -344,6 +388,34 @@ pub fn machine(op: MachineOp, t: IntTy, args: &[i128]) -> Option<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moved_arrays_reuse_owned_storage_and_preserve_live_snapshots() {
+        let make = || Slot::Val(Value::Array(vec![Value::Int(7, IntTy::U8); 4]));
+        let data = |slot: &Slot| match slot.value().unwrap() {
+            Value::Array(xs) => xs.as_ptr(),
+            _ => unreachable!(),
+        };
+        for share_then_drop in [false, true] {
+            let mut slot = make();
+            let pointer = data(&slot);
+            if share_then_drop {
+                drop(slot.snapshot());
+            }
+            let Some(Value::Array(xs)) = slot.take_value() else { panic!("expected array") };
+            assert_eq!(xs.as_ptr(), pointer);
+            assert_eq!(slot, Slot::Uninit);
+        }
+        let mut slot = make();
+        let snapshot = slot.snapshot();
+        let Some(Value::Array(mut xs)) = slot.take_value() else { panic!("expected array") };
+        xs[0] = Value::Int(9, IntTy::U8);
+        assert_eq!(snapshot.value(), make().value());
+        assert_eq!(slot, Slot::Uninit);
+        let mut ghost = Slot::Ghost(SpecValue::Bool(true));
+        assert_eq!(ghost.take_value(), None);
+        assert_eq!(ghost, Slot::Ghost(SpecValue::Bool(true)));
+    }
 
     #[test]
     fn division_truncates_and_remainder_follows_the_dividend() {

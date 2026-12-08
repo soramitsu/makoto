@@ -10,13 +10,13 @@
 //! operand of `&&`, `||`, `==>` after an unknown left operand), that operand is evaluated
 //! *speculatively*: a domain violation there is unknown, not reported.
 
-use crate::value::{machine, missing_refinements, Slot, SpecValue};
+use crate::value::{machine, missing_refinements, Slot, SpecValue, Value};
 use crate::Limits;
 use makoto_base::Span;
 use makoto_core::*;
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -33,13 +33,76 @@ pub(crate) enum Stop {
 
 pub(crate) type R<T> = Result<T, Stop>;
 
+/// Read a sequence element from its existing representation. Executable arrays and
+/// slices contain scalars, so converting one selected element takes constant space.
+enum SequenceView<'a> {
+    Executable(&'a [Value]),
+    Spec(Arc<Vec<SpecValue>>),
+}
+
+impl SequenceView<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Executable(elements) => elements.len(),
+            Self::Spec(elements) => elements.len(),
+        }
+    }
+
+    fn at(&self, index: usize) -> SpecValue {
+        match self {
+            Self::Executable(elements) => elements[index].to_spec(),
+            Self::Spec(elements) => elements[index].clone(),
+        }
+    }
+}
+
+/// A return from execution can be inspected in place. Whole-value checks and
+/// refinement checks share one conversion when they need specification storage.
+#[derive(Clone, Copy)]
+pub(crate) enum ResultValue<'a> {
+    Specification(&'a SpecValue),
+    Executable(&'a Value, &'a OnceCell<SpecValue>),
+}
+
+impl<'a> ResultValue<'a> {
+    pub fn specification(self) -> &'a SpecValue {
+        match self {
+            Self::Specification(v) => v,
+            Self::Executable(v, cache) => cache.get_or_init(|| v.to_spec()),
+        }
+    }
+}
+
+enum Projection<'a> {
+    Executable(&'a Value),
+    Specification(SpecValue),
+}
+
+impl<'a> Projection<'a> {
+    fn field(self, index: u32) -> R<Self> {
+        let item = match self {
+            Self::Executable(Value::Struct(_, fields)) => fields.get(index as usize).map(Self::Executable),
+            Self::Specification(SpecValue::Struct(_, fields)) => fields.get(index as usize).cloned().map(Self::Specification),
+            _ => return unknown("internal: field of a non-struct"),
+        };
+        item.ok_or_else(|| Stop::Unknown("internal: no such field".into()))
+    }
+
+    fn into_spec(self) -> SpecValue {
+        match self {
+            Self::Executable(v) => v.to_spec(),
+            Self::Specification(v) => v,
+        }
+    }
+}
+
 /// The state a specification expression is evaluated in.
 pub(crate) struct Env<'a> {
     /// Locals at the evaluation point.
     pub cur: &'a [Slot],
     /// The entry snapshot, for `old(·)`.
     pub old: Option<&'a [Slot]>,
-    pub result: Option<&'a SpecValue>,
+    pub result: Option<ResultValue<'a>>,
     pub self_value: Option<&'a SpecValue>,
     cache: RefCell<BTreeMap<(bool, u32), SpecValue>>,
 }
@@ -49,7 +112,12 @@ impl<'a> Env<'a> {
         Env { cur, old, result: None, self_value: None, cache: RefCell::new(BTreeMap::new()) }
     }
 
-    pub fn with_result(mut self, r: &'a SpecValue) -> Self {
+    fn local_slot(&self, id: LocalId, in_old: bool) -> Option<&Slot> {
+        let slots = if in_old { self.old.unwrap_or(self.cur) } else { self.cur };
+        slots.get(id.index())
+    }
+
+    pub fn with_result(mut self, r: ResultValue<'a>) -> Self {
         self.result = Some(r);
         self
     }
@@ -185,14 +253,65 @@ impl<'p> Evaluator<'p> {
         }
     }
 
+    /// Follow only selectors and transparent views. Computed expressions use
+    /// ordinary evaluation, including its errors, coercions and resource costs.
+    fn projection<'a>(&mut self, env: &'a Env<'_>, e: &Spec) -> R<Projection<'a>> {
+        match &e.kind {
+            SpecKind::Local(id) => {
+                if let Some(v) = env.local_slot(*id, self.in_old).and_then(Slot::value) {
+                    self.step()?;
+                    return Ok(Projection::Executable(v));
+                }
+            }
+            SpecKind::Result => {
+                if let Some(ResultValue::Executable(v, _)) = env.result {
+                    self.step()?;
+                    return Ok(Projection::Executable(v));
+                }
+            }
+            SpecKind::Field(parent, i) => {
+                self.step()?;
+                return self.projection(env, parent)?.field(*i);
+            }
+            SpecKind::View(inner) => {
+                self.step()?;
+                return self.projection(env, inner);
+            }
+            SpecKind::Old(inner) => {
+                self.step()?;
+                return self.at_entry(env, |ev| ev.projection(env, inner));
+            }
+            _ => {}
+        }
+        self.eval(env, e).map(Projection::Specification)
+    }
+
+    fn sequence_view<'a>(&mut self, env: &'a Env<'_>, e: &Spec) -> R<SequenceView<'a>> {
+        match self.projection(env, e)? {
+            Projection::Executable(Value::Array(elements)) => Ok(SequenceView::Executable(elements)),
+            Projection::Specification(SpecValue::Seq(elements)) => Ok(SequenceView::Spec(elements)),
+            other => unknown(format!("internal: a sequence expression evaluated to {:?}", other.into_spec())),
+        }
+    }
+
+    fn at_entry<T>(&mut self, env: &Env, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        if env.old.is_none() {
+            return unknown("no entry snapshot for `old`");
+        }
+        let saved = std::mem::replace(&mut self.in_old, true);
+        let result = f(self);
+        self.in_old = saved;
+        result
+    }
+
     fn local(&mut self, env: &Env, l: LocalId) -> R<SpecValue> {
         let old = self.in_old;
         if let Some(v) = env.cache.borrow().get(&(old, l.0)) {
             return Ok(v.clone());
         }
-        let slots = if old { env.old.unwrap_or(env.cur) } else { env.cur };
-        let v = match slots.get(l.index()) {
+        let v = match env.local_slot(l, old) {
             Some(Slot::Val(v)) => v.to_spec(),
+            Some(Slot::Shared(v)) => v.to_spec(),
             Some(Slot::Ghost(v)) => v.clone(),
             Some(Slot::GhostUnknown(r)) => return unknown(r.clone()),
             Some(Slot::Uninit) | None => return unknown(format!("local #{} has no value here", l.0)),
@@ -294,19 +413,10 @@ impl<'p> Evaluator<'p> {
                 None => unknown("internal: `self` outside a refinement predicate"),
             },
             SpecKind::Result => match env.result {
-                Some(v) => Ok(v.clone()),
+                Some(v) => Ok(v.specification().clone()),
                 None => unknown("internal: `result` without a result"),
             },
-            SpecKind::Old(x) => {
-                if env.old.is_none() {
-                    return unknown("no entry snapshot for `old`");
-                }
-                let saved = self.in_old;
-                self.in_old = true;
-                let r = self.eval(env, x);
-                self.in_old = saved;
-                r
-            }
+            SpecKind::Old(x) => self.at_entry(env, |ev| ev.eval(env, x)),
             SpecKind::Int(s) => match parse_int(s) {
                 Some(v) => Ok(SpecValue::Int(v)),
                 None => unknown(format!("internal: bad integer literal {s}")),
@@ -359,20 +469,23 @@ impl<'p> Evaluator<'p> {
                     None => self.domain(e.span, format!("{op:?} at {t} outside its domain")),
                 }
             }
-            SpecKind::Field(x, i) => match self.eval(env, x)? {
-                SpecValue::Struct(_, fs) => match fs.get(*i as usize) {
-                    Some(v) => Ok(v.clone()),
-                    None => unknown("internal: no such field"),
-                },
-                _ => unknown("internal: field of a non-struct"),
-            },
+            SpecKind::Field(x, i) => {
+                // Whole aggregate fields reuse the materialized root across
+                // clauses. A scalar field or a further projection needs no copy.
+                let parent = if matches!(e.ty, Ty::Array(..) | Ty::Struct(_) | Ty::Option(_)) {
+                    Projection::Specification(self.eval(env, x)?)
+                } else {
+                    self.projection(env, x)?
+                };
+                Ok(parent.field(*i)?.into_spec())
+            }
             SpecKind::View(x) => self.eval(env, x),
-            SpecKind::SeqLen(x) => Ok(SpecValue::Int(BigInt::from(self.seq(env, x)?.len()))),
+            SpecKind::SeqLen(x) => Ok(SpecValue::Int(BigInt::from(self.sequence_view(env, x)?.len()))),
             SpecKind::SeqIndex(s, i) => {
-                let s = self.seq(env, s)?;
+                let s = self.sequence_view(env, s)?;
                 let i = self.int(env, i)?;
                 match index_of(&i, s.len()) {
-                    Some(k) => Ok(s[k].clone()),
+                    Some(k) => Ok(s.at(k)),
                     None => self.domain(e.span, format!("index {i} outside 0..{}", s.len())),
                 }
             }
@@ -795,6 +908,143 @@ pub(crate) fn same_modulo_spans(a: &Spec, b: &Spec) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_sequence_lengths_preserve_snapshots_and_step_limits() {
+        use makoto_validate::build::{s_len, s_local, s_old, s_view, ProgramBuilder};
+
+        let p = ProgramBuilder::new("lengths").finish();
+        let arg = s_view(s_local(LocalId(0), Ty::Slice(Box::new(Ty::Bool))));
+        let length = s_len(arg.clone());
+        let current = [Slot::Val(Value::Array(vec![Value::Bool(true); 5]))];
+        let entry = [Slot::Val(Value::Array(vec![]))];
+        let env = Env::new(&current, Some(&entry));
+        for budget in 0..=4 {
+            let limits = Limits { max_spec_steps: budget, ..Limits::default() };
+            for (expr, nodes, expected) in [(&length, 3, 5), (&s_old(length.clone()), 4, 0)] {
+                let result = Evaluator::new(&p, limits).eval(&env, expr);
+                if budget < nodes {
+                    assert_eq!(result, unknown(format!("evaluation step limit ({budget}) reached")));
+                } else {
+                    assert_eq!(result, Ok(SpecValue::int(expected)));
+                }
+            }
+        }
+        assert!(env.cache.borrow().is_empty());
+        for slot in [Slot::GhostUnknown("undecided".into()), Slot::Uninit, Slot::Val(Value::Bool(false))] {
+            let slots = [slot];
+            let env = Env::new(&slots, None);
+            let mut ev = Evaluator::new(&p, Limits::default());
+            assert_eq!(ev.sequence_view(&env, &arg).map(|s| s.len()), ev.seq(&env, &arg).map(|xs| xs.len()));
+        }
+    }
+
+    #[test]
+    fn local_sequence_index_matches_materialized_sequence() {
+        use makoto_validate::build::{s_index, s_int, s_local, s_old, s_view, ProgramBuilder};
+
+        let p = ProgramBuilder::new("index").finish();
+        let arg = s_view(s_local(LocalId(0), Ty::Slice(Box::new(Ty::Int(IntTy::I16)))));
+        let current = Value::Array(vec![Value::int(3, IntTy::I16), Value::int(-7, IntTy::I16)]);
+        let entry = Value::Array(vec![Value::int(8, IntTy::I16)]);
+        let ghost = [Slot::Ghost(current.to_spec())];
+        let ghost_entry = [Slot::Ghost(entry.to_spec())];
+        let materialized = Env::new(&ghost, Some(&ghost_entry));
+        let cur = [Slot::Val(current)];
+        let old = [Slot::Val(entry)];
+        let executable = Env::new(&cur, Some(&old));
+        for k in [-1, 0, 1, 2, i128::MAX] {
+            let index = s_index(arg.clone(), s_int(k));
+            for expr in [&index, &s_old(index.clone())] {
+                for budget in 0..=5 {
+                    let limits = Limits { max_spec_steps: budget, ..Limits::default() };
+                    assert_eq!(Evaluator::new(&p, limits).eval(&executable, expr),
+                               Evaluator::new(&p, limits).eval(&materialized, expr));
+                }
+            }
+        }
+        assert!(executable.cache.borrow().is_empty());
+        // The sequence is evaluated first, even if evaluating the index would fail.
+        let slots = [Slot::GhostUnknown("missing sequence".into()), Slot::Uninit];
+        let expr = s_index(arg, s_local(LocalId(1), Ty::MathInt));
+        assert_eq!(Evaluator::new(&p, Limits::default()).eval(&Env::new(&slots, None), &expr), unknown("missing sequence"));
+    }
+
+    #[test]
+    fn projected_fields_match_whole_values_at_every_step_budget() {
+        use makoto_validate::build::{s_field, s_index, s_int, s_len, s_local, s_old, s_result, s_view, ProgramBuilder};
+
+        let mut pb = ProgramBuilder::new("fields");
+        let byte = Ty::Int(IntTy::U8);
+        let bytes = Ty::Array(Box::new(byte.clone()), 3);
+        let inner = pb.add_struct("main", "Inner", &[("tag", byte.clone()), ("data", bytes.clone())], false);
+        let outer = pb.add_struct("main", "Outer", &[("payload", bytes.clone()), ("inner", Ty::Struct(inner))], false);
+        let p = pb.finish();
+        let record = |tag| {
+            let v = Value::int(tag, IntTy::U8);
+            let data = Value::Array(vec![v.clone(); 3]);
+            Value::Struct(outer, vec![data.clone(), Value::Struct(inner, vec![v, data])])
+        };
+        let cur = [Slot::Shared(Arc::new(record(10)))];
+        let old = [Slot::Val(record(20))];
+        let ret = record(30);
+        let converted = OnceCell::new();
+        let env = Env::new(&cur, Some(&old)).with_result(ResultValue::Executable(&ret, &converted));
+        let ghost_cur = [Slot::Ghost(record(10).to_spec())];
+        let ghost_old = [Slot::Ghost(record(20).to_spec())];
+        let spec_ret = ret.to_spec();
+        let materialized = Env::new(&ghost_cur, Some(&ghost_old)).with_result(ResultValue::Specification(&spec_ret));
+        let local = s_local(LocalId(0), Ty::Struct(outer));
+        let result = s_result(Ty::Struct(outer));
+        for (base, expected) in [(local.clone(), 10), (s_old(local.clone()), 20), (result.clone(), 30)] {
+            let nested = s_field(base, 1, Ty::Struct(inner));
+            let tag = s_field(nested.clone(), 0, byte.clone());
+            let field = s_view(s_field(nested.clone(), 1, bytes.clone()));
+            let first = s_index(field.clone(), s_int(0));
+            let bad = s_index(field.clone(), s_int(3));
+            let missing = s_field(nested, 99, byte.clone());
+            for (expr, want) in [(&tag, expected), (&first, expected), (&s_len(field.clone()), 3)] {
+                assert_eq!(Evaluator::new(&p, Limits::default()).eval(&env, expr), Ok(SpecValue::int(want)));
+            }
+            for expr in [&tag, &first, &bad, &s_old(first.clone()), &missing, &s_len(field)] {
+                for budget in 0..=9 {
+                    let limits = Limits { max_spec_steps: budget, ..Limits::default() };
+                    let mut projected = Evaluator::new(&p, limits);
+                    let mut full = Evaluator::new(&p, limits);
+                    assert_eq!(projected.eval(&env, expr), full.eval(&materialized, expr));
+                    assert_eq!(projected.steps, full.steps);
+                    assert!(!projected.in_old);
+                }
+            }
+            assert_eq!(Evaluator::new(&p, Limits::default()).eval(&env, &missing), unknown("internal: no such field"));
+        }
+        assert!(env.cache.borrow().is_empty() && converted.get().is_none());
+        // A contract comparing whole aggregate fields can share the full return
+        // conversion across clauses, just as a whole-result equality can.
+        let payload = s_field(result, 0, bytes);
+        let mut ev = Evaluator::new(&p, Limits::default());
+        let (Ok(SpecValue::Seq(a)), Ok(SpecValue::Seq(b))) = (ev.eval(&env, &payload), ev.eval(&env, &payload)) else {
+            panic!("expected an aggregate field");
+        };
+        assert!(Arc::ptr_eq(&a, &b) && converted.get().is_some());
+    }
+
+    #[test]
+    fn projection_errors_precede_index_evaluation_and_restore_old_state() {
+        use makoto_validate::build::{s_field, s_index, s_local, s_old, s_view, ProgramBuilder};
+        let p = ProgramBuilder::new("absent_field").finish();
+        let bytes = Ty::Array(Box::new(Ty::Bool), 4);
+        let malformed = s_view(s_field(s_local(LocalId(0), Ty::Bool), 0, bytes));
+        let expr = s_index(malformed, s_local(LocalId(1), Ty::MathInt));
+        let cur = [Slot::Val(Value::Bool(true)), Slot::Uninit];
+        let old = [Slot::GhostUnknown("old value unavailable".into())];
+        let env = Env::new(&cur, Some(&old));
+        let mut ev = Evaluator::new(&p, Limits::default());
+        assert_eq!(ev.eval(&env, &s_old(expr.clone())), unknown("old value unavailable"));
+        assert!(!ev.in_old);
+        assert_eq!(ev.eval(&env, &expr), unknown("internal: field of a non-struct"));
+        assert_eq!(ev.eval(&Env::new(&cur, None), &s_old(expr)), unknown("no entry snapshot for `old`"));
+    }
 
     #[test]
     fn euclidean_division() {

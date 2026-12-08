@@ -117,7 +117,14 @@ releases/<Ofuda hex>/<name>.sources/   source lock and tracked objects for a pin
 kamotsu/…                          build state: replay bases, staging, scratch, the advisory evidence cache
 ```
 
-Kamotsu assembles the release in a staging directory. Under the writer lock it gives
+Windows publishes the executable as `<name>.exe`. Its `target/release` is a regular
+file containing the current generation's 64 lowercase hexadecimal digits followed by LF.
+The release reports the full generation path. The publisher serializes writers, checks
+the staged tree and any existing generation, and replaces the pointer by rename.
+NTFS stores a tracked Git executable mode in the file's `makoto.git-mode` alternate
+data stream. The tracked-file digest authenticates that mode when pinned sources are loaded.
+
+On Unix, Kamotsu assembles the release in a staging directory. Under the writer lock it gives
 every staged entry its published mode: 0755 for a directory and for a file with an
 execute bit, 0644 for every other file. A generation therefore has the same modes
 whatever the umask of the publishing process. A staged file that has a second hard link
@@ -164,7 +171,9 @@ directories, under the recipe; `codegen.reproducible` records whether the bytes 
 
 The evidence cache location and the number of parallel producers are settable through the
 environment (`KAMOTSU_EVIDENCE_CACHE=<dir>|off`, `KAMOTSU_JOBS=<n>`); neither can change a
-verdict (ch. 04 §5, §7).
+verdict (ch. 04 §5, §7). Large bundles also use up to four of the configured jobs to print
+and hash independent goals. A single job processes every goal in source order.
+Parallel builds assemble the same ordered bundle and report the first source-order printing error.
 
 ### 2.1 Local replacements
 
@@ -798,7 +807,11 @@ For a standalone native consumer, `makotoc emit-c --library [--release] PACKAGE`
 ordinary C11 definitions for each public executable function in the manifest’s library
 modules. The source package and dependencies pass the same obligation replay before
 emission. `makotoc emit-c --header PACKAGE` emits matching C11 declarations and the
-transitive layouts of their parameter and result types. Link the C translation unit as a
+transitive layouts of their parameter and result types. For both outputs, run
+`makotoc emit-c --library-json [--release] PACKAGE`. It proves one package snapshot
+and prints a JSON object with the C implementation in `source` and its declarations in
+`header`. Each string contains the same bytes as its standalone output. Diagnostics go
+to standard error, including with `--message-format json`. Link the C translation unit as a
 shared library with the host toolchain. This output mode is separate from source-library
 release certification. A native refinement claim must identify the linked image used by
 its machine proof.
@@ -1666,7 +1679,7 @@ Guarantee G of chapter 00.
 ### 7.1 Bootstrap: restricted C11 [0.1]
 
 Makotoc emits one closed C11 translation unit per package, in a stable order, from Core, and
-invokes the system C compiler for a single target (`arm64-apple-macos` in 0.1). C was chosen
+invokes the native C compiler using its host target recipe (§7.3). C was chosen
 over a Cranelift-style generator (which adds a dependency while leaving semantic preservation
 exactly as unproved) and over a bespoke native emitter (which would put instruction selection
 and the ABI ahead of the proof language).
@@ -1675,7 +1688,14 @@ The emitter is kept small enough to inspect, and obeys:
 
 - **Order.** Core's explicit temporaries are emitted as C locals and Core's statements as C
   statements, in Core order — calls and initializers included. The emitter never relies on
-  C's argument or operand evaluation order.
+  C's argument or operand evaluation order. When an integer or boolean call result is copied
+  immediately into a local and that copy is its only executable use, checked and release C
+  write the result directly to that local. The call executes at its original statement.
+- **Local declarations.** In checked and release C, a function with eight or more executable
+  local slots groups declarations by their complete C type, up to 16 names per declaration.
+  Scalar values and aggregate values retain their own slots. Reference parameters retain
+  their individual pointer declarations. Clang and GCC mark the grouped locals as possibly
+  unused, so a value can be computed solely for its effects or checks.
 - **No reliance on undefined behaviour being absent.** Proofs remove *checks*, never
   definedness margins. Words are held in exact-width unsigned carriers. An operation is
   performed on operands first widened to an unsigned type at least as wide as `unsigned int`
@@ -1689,21 +1709,83 @@ The emitter is kept small enough to inspect, and obeys:
   for `u64` and `usize` the fit of a checked product is decided with a 128-bit unsigned
   product or an equivalent overflow predicate, a wrapping product is the low 64 bits of the
   unsigned multiplication, and a signed interpretation is taken only after the width
-  reduction. Compiled with `-fwrapv -fno-strict-aliasing`.
+  reduction. For checked signed 32- and 64-bit addition and subtraction, the emitter
+  uses compiler overflow builtins when available. The portable path checks the sign
+  bits of the operands and the unsigned sum or difference. Checked signed multiplication through 32 bits tests the exact 64-bit product
+  against the destination range. At 64 bits the backend uses a compiler overflow predicate
+  when available, or divides the permitted magnitude by a nonzero operand before comparing.
+  For a checked integer cast the emitter compares the source and destination
+  type ranges during compilation. It emits an overflow guard only when some source value
+  falls outside the destination range. For signed narrowing the guard adds a bias
+  modulo the source width to map the valid interval onto an unsigned interval starting
+  at zero. Casts involving an unsigned type test the common upper bound directly.
+  Compiled with `-fwrapv -fno-strict-aliasing`.
+- **Widening sums.** A unit-stride loop that adds unsigned slice elements to a
+  local 64-bit unsigned accumulator can sum groups using a partial sum twice
+  the width of an element. Each group fits its partial-sum type. Checked additions replay a group
+  in source order if its total could overflow the accumulator. The original
+  loop handles the remaining elements and any span that fails the range guard.
+- **Byte counts.** A loop that compares consecutive bytes against a threshold
+  and increments an unsigned counter on each match can sum the matches in
+  groups of 16 or 64. The guard checks the input extent and that the counter
+  can accommodate a hit at every remaining position. Otherwise the loop
+  executes its original bounds and arithmetic checks in order.
+- **Slice comparisons.** A loop that advances one byte at a time and returns a
+  boolean or integer constant on the first mismatch can compare eight or 32 bytes
+  at once. The emitter checks both spans, including any starting offsets, before
+  loading a group. A short or invalid span follows the original byte-by-byte loop
+  so that an early mismatch can still return before a later bounds fault.
+  When a unit-stride loop returns the first differing index of two integer slices
+  or arrays, it can skip 64-byte groups of equal elements. It compares the first
+  element in source order, checks both extents, then resumes the original loop at
+  the first group with a difference. Wider integer comparisons that return a
+  constant on mismatch can return that constant as soon as a group differs.
+- **Integer searches.** A unit-stride loop over a shared byte slice that returns
+  its cursor when a byte equals a literal or immutable byte parameter can skip groups
+  of 16 or 64 bytes. This applies with the test immediately before or after the cursor
+  increment. The emitter checks the range before loading whole words and leaves the
+  matching group and tail to the original loop, preserving its return value and faults.
+  A scan for the first byte that differs from a literal or a byte parameter can
+  also skip groups of equal bytes. The first scalar iteration handles an immediate
+  mismatch. The grouped path checks its full span before loading it.
+  The same equality and inequality searches over 16-, 32- and 64-bit integers
+  can compare 64 bytes of elements at a time. The first scalar iteration handles
+  an immediate hit. If a group contains a hit, the scalar loop locates its first
+  position. Signed and unsigned needles use their full element width.
 - **Layout.** Arrays are structs wrapping fixed arrays (value semantics); `()`, empty
   structs and zero-length arrays have a one-byte sentinel representation; `Option` and enums
   are tagged structs; slices are a base pointer and a length; reference parameters are
   pointers. Equality compares members individually and only active payloads; padding is
   never read or compared. Byte width, integer widths and the layout assumptions are asserted
-  with `_Static_assert`.
+  with `_Static_assert`. For fixed arrays of integers, booleans or fieldless enums,
+  equality compares complete groups of 16 bytes and stops at the first differing
+  group. Each enum comparison reads its tag. Any remaining elements are compared
+  separately using the array length known at compile time.
 - **Console.** Output intrinsics write exactly the bytes of ch. 01 §6.4, with explicit
-  lengths. `println()` flushes the stream. `read_byte` reads one byte or clean EOF,
+  lengths. Integer output converts two decimal digits at a time and writes the signed or
+  unsigned result in one call. An immediately following single-byte literal or
+  `println()` can share that write. A boolean followed immediately by a short
+  literal or `println()` can also use one write. Two adjacent string literals,
+  or a string literal followed by `println()`, can be joined at compile time.
+  Every `println()` flushes the stream after its newline. `read_byte` reads one byte or clean EOF,
   subject to `E-INPUT`.
 - **Host operations.** `os_wipe` clears the supplied slice using volatile byte stores.
   Calls that require the external host runtime are refused during proof generation.
+- **Slice loop bounds.** For a flat reduction such as `while i < end`, checked and release
+  C can compare `end` with the input slice lengths once before the loop. A saved length
+  or computed prefix in an immutable `usize` local is eligible when the loop head reads
+  it before doing other work. In a forward loop that ends with `i += 1`, the body
+  may also contain short `if` or `match` arms that preserve the cursor. One guard
+  covers the slice bounds used by those arms. A countdown `while i > start` that begins with `i -= 1`
+  can check the initial cursor against the slice lengths when the rest of the body
+  preserves the cursor. A failing comparison selects the original ordered loop,
+  including its per-access checks. Array offsets computed inside the loop keep their
+  original evaluation order.
 - **Automatic parallelization.** A pointwise map reads only its own input elements and
   loop-invariant scalars and writes a distinct output element. The native back end
-  recognizes such loops in Core. In release mode the source proofs also justify checked
+  recognizes such loops in Core. Contiguous fills of at least 512 bytes can use a
+  byte fill when every byte of the integer value is equal, including runtime zero.
+  In release mode the source proofs also justify checked
   addition, subtraction, multiplication and eligible shifts, including a shift count
   captured from a function parameter. The generated range and overlap guards select the
   fast path. On macOS the runtime partitions sufficiently large maps with substantial
@@ -1720,13 +1802,19 @@ The emitter is kept small enough to inspect, and obeys:
   place or disjoint from the writes. Pointer provenance and machine-code translation
   still rely on the trusted back end.
   [Scheduling proofs](../formal/lean/Makoto/NativeLoops.lean) · [Checked-map proof](../formal/lean/audit/ParallelMap.lean) · [Chunk arithmetic proof](../formal/lean/audit/ParallelChunkWords.lean)
-- **Closure.** The linked artifact's imported symbols are checked against the allowed
-  libSystem runtime set. The native recipe permits the standard stream objects and
+- **Closure.** On macOS the linked artifact's imported symbols are checked against the allowed
+  libSystem runtime set. The macOS recipe permits the standard stream objects and
   console and exit calls (`___stdinp`, `___stdoutp`, `___stderrp`, `_fgetc`, `_ferror`,
   `_fflush`, `_fputs`, `_fwrite`, `_exit`), bulk memory operations
   (`_memcpy`, `_memmove`, `_memset`, `_bzero`), call-scoped allocation and release
   (`_calloc`, `_free`), and joined worker scheduling
   (`_dispatch_apply_f`). Any other import refuses the build.
+- **Fixed-array subscripts.** For a literal index or a chain of immutable local copies of
+  that literal, checked and release C use the subscript directly when it falls inside the
+  fixed array, including one stored in a struct field. Checked C keeps the original fault, source span and evaluation order for an
+  index outside the array, including every access to an empty array. Release C uses its
+  defined modulo reduction or zero-length scratch path. A checked-index slot observed
+  outside an element projection keeps its ordinary binding.
 - **Erased checks stay defined.** In a release build a checked index is still reduced into
   range where it is bound (modulo the length; an empty sequence uses a live, aligned scratch
   element), so loads and stores through it are defined for every input, and an erased
@@ -1739,13 +1827,68 @@ Both build modes require compiler acceptance before code generation.
 
 - **Checked build** (`kamotsu build`) retains runtime guards for `bounds`, `overflow`,
   `div_zero`, `shift` and `unreachable` sites as a defense against faults in trusted
-  components. A guard may establish safety for several operations together. Execution preserves the fault's identity (the obligation id: originating
+  components. All reporting sites in a checked C unit share one C11 function that writes
+  the record to standard error and exits. A guard may establish safety for several operations together. Execution preserves the fault's identity (the obligation id: originating
   item, site, class and ordinal) and source span on standard error, flushes the output
   already written, and exits with the status of its class: 101 `bounds`, 102 `overflow`,
   103 `div_zero`, 104 `shift`, 105 `unreachable`. (A `u8`-returning `main` can produce any
   status, so it is the record on standard error that identifies a fault.) The span is
   reported as the package-relative path and half-open byte offsets, `path:lo..hi`.
 - **Release build** erases those runtime guards after proof replay.
+
+Checked and release C share a file-scope constant object for equal fixed
+integer lookup tables. A local qualifies when its single initializer is an
+explicit array of integer literals occupying at least 32 bytes and at least
+one use reads an element. Other permitted uses are bounds checks and length
+queries. A write, loan, whole-array copy or return keeps the ordinary local
+representation. Sharing requires equal element types and equal values in
+the same order. Bounds checks retain their source sites.
+
+Release C may inline a call to a pure function returning two to eight scalar
+array elements when the caller reads a single element at a constant index.
+The emitter traces arithmetic dependencies in a straight-line producer,
+including small by-value scalar leaf calls. It selects projections that discard
+at least eight operations and a quarter of the arithmetic used by the whole
+result. Inlining is limited to four projected call sites and 32,768 estimated
+Core statements per producer, including its scalar callees. Full-array callers
+and public exports retain the ordinary calling convention.
+
+For the SHA-256 compression transition in `makoto-sha2` revision `234a3df9`, the
+release C emitter recognizes the executable bodies of both the block function and
+its rotate helper, including the round constants, message schedule and feedforward.
+On little-endian AArch64, Clang and GCC targets that guarantee SHA2 and NEON can
+accelerate this transition with the SHA256H, SHA256H2, SHA256SU0 and SHA256SU1
+instructions. Other targets execute the original scalar body.
+
+For adjacent calls on whole arrays, release C also recognizes the word-oriented
+encoder that supplies the same compression function with 16 big-endian message
+words. When the calls update independent states, the backend can interleave their
+rounds. Both calls may read the same message. Separate local arrays establish
+independence at compile time. When both arguments could refer to external
+storage, the generated code checks for overlap between the first state and
+the second state or message and preserves source order on overlap.
+
+For a source loop marked `#[unroll]`, release C asks Clang to fully unroll the
+remaining scalar loop. GCC 8 and later receive an unroll factor of 64. A backend
+may retain the loop. Checked C and other C compilers use the ordinary loop.
+
+Release C can infer the same loop hint for a function with one top-level
+unsigned counter, a strict upper bound, and a final unit increment. A loop
+with literal endpoints qualifies for up to 64 iterations and a small body
+of at most 32 estimated Core operations. Its function keeps ordinary linkage
+and inlining policy.
+
+For a private helper with a by-value parameter supplying either bound, the
+compiler inspects every direct call in the package. It can resolve a bound through
+up to 32 immutable local copies of an integer literal. A mutable loan or multiple
+definitions disqualify the copied local. It requests inlining and unrolling when
+all bounds resolve to literals, with at most four call sites, 64
+iterations per call and 128 across the sites. The estimate charges for
+callee bodies and aggregate initializers, with a 192-operation limit per
+iteration and 16,384 across the sites. The body may contain conditionals.
+Nested loops, escaping or modified bounds, recursion and opaque calls
+disqualify inference. The original function and loop are still emitted, with
+the same verified behavior if the target compiler declines a hint.
 
 Checked and release builds have identical source semantics.
 
@@ -1786,6 +1929,27 @@ can select deterministic bulk operations, concurrent disjoint maps and CPU instr
 kernels from validated Core. A failed optimization guard preserves sequential behavior.
 Compiler-inserted stack helpers are disabled (`E-STACK`).
 
+On Linux the build host selects `cc-linux-arm64-musl/1` for `aarch64-unknown-linux-musl`
+or `cc-linux-x86_64-musl/1` for `x86_64-unknown-linux-musl`. Clang compiles the generated
+C and LLD links a static executable against musl. The recipe measures the compiler, linker,
+their shared libraries, the C headers, musl startup objects, libc and compiler runtime archives.
+Before the link it checks the generated object's external references against the runtime
+allowlist. After the link it checks the ELF machine, load segments, entry point and absence
+of a dynamic loader. The verifier replays the source evidence,
+repeats the native build with its locally measured recipe, inspects the resulting ELF image
+and compares its bytes with the released artifact. Linux executable releases use the S0
+`trusted-native-rebuild` assurance level.
+
+On Windows, `cc-windows-arm64/1` selects `aarch64-pc-windows-msvc`, and
+`cc-windows-x86_64/1` selects `x86_64-pc-windows-msvc`. The recipe compiles the
+generated C with Clang and links with LLD. It binds the compiler, linker, LLVM
+installation DLLs, recipe headers, runtime, stack probes and Kernel32 import definitions.
+The generated object's external references must belong to the runtime allowlist.
+The PE32+ inspector checks the target machine, console entry point, section layout,
+data directories and named Kernel32 imports. Windows supplies the loader and system DLLs.
+Independent verification replays the source proofs and rebuilds the executable using
+the verifier's own recipe. The certificate records `trusted-native-rebuild` at S0.
+
 Release builds MUST be reproducible under the recipe: same sources, toolchain and target,
 same artifact bytes.
 
@@ -1799,7 +1963,21 @@ back-end conformance tests.
 - **State.** A frame holds initialized values and moved slots, and an immutable entry
   snapshot of the parameters for `old`. `Return`, `fault(site)` and normal completion
   propagate through every block, loop heads included. `&mut` arguments keep alias identity,
-  or use copy-in/copy-out, which whole-root exclusion makes equivalent.
+  or use copy-in/copy-out, which whole-root exclusion makes equivalent. A read-only
+  loan of a whole array, slice or struct can share its storage across calls.
+  Whole-local copies and by-value calls can also share array or struct storage.
+  Writing to either copy gives it independent storage, preserving value semantics.
+  A whole mutable loan transfers the slot to the callee and back. A checked
+  call retains an entry snapshot when contracts, proof code or recursive
+  termination checks may read it. A write to shared storage preserves any existing snapshots.
+  A contract can read a scalar struct field, an array or slice length, or a single
+  element directly from an executable value. These projections can follow nested
+  fields of a local, its entry snapshot selected by `old`, or the return value.
+  Each expression node consumes its usual step. A move transfers owned storage
+  and preserves live snapshots. Executable `==` and `!=` on two copyable locals
+  compare their values in place, which avoids cloning arrays or structs before
+  checking their contents. Whole-value postconditions and checks on refined
+  aggregate results share a conversion to the specification representation.
 - **Faults.** It stops on every fault. A fault carries its identity — originating item,
   site, class and within-site ordinal, the id of the obligation it violates — unchanged
   through every caller; the source span is obtained from that identity. Arithmetic is exact:

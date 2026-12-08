@@ -1797,7 +1797,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         if failed {
             return Err(());
         }
-        self.emit(StmtKind::While { head, cond, invariants, decreases, body }, span);
+        self.emit(StmtKind::While { head, cond, invariants, decreases, body, unroll: w.unroll }, span);
         self.reachable = head_reach;
         Ok(())
     }

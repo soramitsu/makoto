@@ -302,7 +302,8 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     // 5. The Ofuda and the policies.
     history.enter(Step::Policy);
     let base_digest = proved.base_digest;
-    let mut ofuda = match certify::source_ofuda(&pkg, &proved.g, &proved.identity, base_digest) {
+    let library_core = pkg.manifest.library.is_some().then_some(artifact_bytes.as_slice());
+    let mut ofuda = match certify::source_ofuda_with_core(&pkg, &proved.g, &proved.identity, base_digest, library_core) {
         Ok(o) => o,
         Err(d) => {
             ctx.diags(&d, &pkg.map);

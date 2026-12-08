@@ -167,6 +167,11 @@ impl Kernel {
                     "    (void)in; {ty} *dst = ({ty} *)out + first; {ty} value = ({ty})args[0];"
                 )
                 .unwrap();
+                // A word whose bytes all match has the same representation in
+                // either byte order. Keep small fills in the typed store loop.
+                writeln!(output, "    if (count >= 512 / sizeof(*dst) && value == (UINT{}_MAX / UINT8_MAX) * (uint8_t)value) {{", self.bits).unwrap();
+                writeln!(output, "        __builtin_memset(dst, (uint8_t)value, count * sizeof(*dst));").unwrap();
+                writeln!(output, "        return;\n    }}").unwrap();
                 writeln!(
                     output,
                     "    for (size_t i = 0; i < count; i++) dst[i] = value;"
@@ -336,6 +341,7 @@ impl Stream {
 }
 
 struct Loop<'a> {
+    tables: Option<&'a crate::constant_tables::Bindings>,
     func: &'a Func,
     index: LocalId,
     /// Values written anywhere in this loop cannot be hoisted as invariant
@@ -371,7 +377,9 @@ impl Loop<'_> {
         let indirect = self.func.params.iter().any(|arg| {
             arg.local == p.local && matches!(arg.mode, ParamMode::Ref | ParamMode::RefMut)
         });
-        let base = if indirect {
+        let base = if let Some(table) = self.tables.and_then(|b| b.name(p.local)) {
+            table
+        } else if indirect {
             format!("(*v{})", p.local.0)
         } else {
             format!("v{}", p.local.0)
@@ -452,6 +460,29 @@ pub(crate) fn before_increment<'a>(
     strip_step(body, index, step, BinOp::Add)
 }
 
+/// Reverse traversal consumes a leading checked decrement before the element.
+pub(crate) fn after_decrement<'a>(
+    body: &'a [Stmt],
+    index: LocalId,
+    step: &Operand,
+) -> Option<(&'a [Stmt], Site)> {
+    let step_len = if matches!(
+        body.first()?.kind,
+        StmtKind::Let {
+            rv: Rvalue::Load(_),
+            ..
+        }
+    ) {
+        3
+    } else {
+        2
+    };
+    let (prefix, rest) = body.split_at_checked(step_len)?;
+    strip_step(prefix, index, step, BinOp::Sub)?
+        .is_empty()
+        .then_some((rest, prefix[step_len - 2].site))
+}
+
 fn strip_step<'a>(
     body: &'a [Stmt],
     index: LocalId,
@@ -511,6 +542,7 @@ impl LoopPlan {
         cond: &Operand,
         body: &[Stmt],
         mode: Mode,
+        tables: Option<&crate::constant_tables::Bindings>,
     ) -> Option<Self> {
         let (condition, length) = head.split_last()?;
         let StmtKind::Let {
@@ -548,6 +580,7 @@ impl LoopPlan {
             }
         }
         let analysis = Loop {
+            tables,
             func,
             index: *index,
             defined,
@@ -573,23 +606,7 @@ impl LoopPlan {
         let one = Operand::Const(ConstVal::int(1, IntTy::Usize));
         let descending = *order == BinOp::Gt;
         let work = if descending {
-            // Reverse traversal decrements before reading or writing the element.
-            let step_len = if matches!(
-                body.first()?.kind,
-                StmtKind::Let {
-                    rv: Rvalue::Load(_),
-                    ..
-                }
-            ) {
-                3
-            } else {
-                2
-            };
-            let (step, rest) = body.split_at_checked(step_len)?;
-            if !strip_step(step, *index, &one, BinOp::Sub)?.is_empty() {
-                return None;
-            }
-            rest
+            after_decrement(body, *index, &one)?.0
         } else {
             before_increment(body, *index, &one)?
         };

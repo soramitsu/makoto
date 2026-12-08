@@ -1,14 +1,30 @@
 //! Statement-oriented translation of the executable portion of Core.
+#[path = "integer_count.rs"]
+mod integer_count;
+pub(crate) use integer_count::is_grouped_count;
+#[path = "slice_sum.rs"]
+mod slice_sum;
+#[path = "slice_compare.rs"]
+mod slice_compare;
+
 use crate::copy_crc::{Path, Route, Routes};
 use crate::integer::{self, Operation};
 use crate::layout::Layout;
 use crate::{bad_core, unsupported, GenResult, Mode};
 use makoto_base::Span;
 use makoto_core::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+pub(crate) const INLINE_ALWAYS: &str = "static inline __attribute__((always_inline)) ";
 pub(crate) const MAIN_WITH_ARGS: &str = "int main(int argc, char **argv)";
+
+pub(crate) const LOCAL_DECLARATIONS: &str = r#"#if defined(__clang__) || defined(__GNUC__)
+#define MK_UNUSED_LOCAL __attribute__((unused))
+#else
+#define MK_UNUSED_LOCAL
+#endif
+"#;
 
 pub(crate) const HEADER: &str = r#"/* Generated from Makoto Core. */
 #include <stdint.h>
@@ -26,17 +42,72 @@ _Static_assert(sizeof(void *) == 8 && sizeof(uintptr_t) == 8 &&
                sizeof(size_t) == 8, "target pointer and length widths");
 "#;
 
-const DECIMAL: &str = r#"static void mk_decimal(uint64_t magnitude, uint8_t negative) {
-    unsigned char bytes[21];
-    size_t i = sizeof bytes;
-    do {
-        bytes[--i] = (unsigned char)(0x30u + magnitude % UINT64_C(10));
-        magnitude /= UINT64_C(10);
-    } while (magnitude != 0);
+const CHECKED_FAULT: &str = r#"static _Noreturn void mk_checked_fault(const char *message, size_t length, int status) {
+    (void)fwrite(message, 1, length, stderr);
+    exit(status);
+}
+"#;
+
+const DECIMAL_PAIRS: &str = r#"static void mk_decimal_pair(unsigned char *out, unsigned pair) {
+    static const unsigned char pairs[] =
+        "00010203040506070809" "10111213141516171819" "20212223242526272829"
+        "30313233343536373839" "40414243444546474849" "50515253545556575859"
+        "60616263646566676869" "70717273747576777879" "80818283848586878889"
+        "90919293949596979899";
+    /* Console bytes are ASCII even with a different C execution character set. */
+    out[0] = (unsigned char)(0x30u + (pairs[2u * pair] - (unsigned char)'0'));
+    out[1] = (unsigned char)(0x30u + (pairs[2u * pair + 1u] - (unsigned char)'0'));
+}
+"#;
+
+const DECIMAL_DIGITS: &str = r#"    while (magnitude >= UINT64_C(100)) {
+        i -= 2;
+        mk_decimal_pair(bytes + i, (unsigned)(magnitude % UINT64_C(100)));
+        magnitude /= UINT64_C(100);
+    }
+    if (magnitude >= UINT64_C(10)) {
+        i -= 2;
+        mk_decimal_pair(bytes + i, (unsigned)magnitude);
+    } else {
+        bytes[--i] = (unsigned char)(0x30u + magnitude);
+    }
     if (negative) bytes[--i] = 0x2d;
     (void)fwrite(bytes + i, 1, sizeof bytes - i, stdout);
 }
 "#;
+
+#[derive(Default)]
+struct DecimalOutput {
+    plain: bool,
+    with_byte: bool,
+}
+
+impl DecimalOutput {
+    fn prelude(&self) -> String {
+        let mut out = String::new();
+        if self.plain || self.with_byte {
+            out.push_str(DECIMAL_PAIRS);
+        }
+        if self.plain {
+            out.push_str(r#"
+static void mk_decimal(uint64_t magnitude, uint8_t negative) {
+    unsigned char bytes[21];
+    size_t i = sizeof bytes;
+"#);
+            out.push_str(DECIMAL_DIGITS);
+        }
+        if self.with_byte {
+            out.push_str(r#"
+static void mk_decimal_byte(uint64_t magnitude, uint8_t negative, unsigned char byte) {
+    unsigned char bytes[22];
+    size_t i = sizeof bytes;
+    bytes[--i] = byte;
+"#);
+            out.push_str(DECIMAL_DIGITS);
+        }
+        out
+    }
+}
 
 #[derive(Default)]
 struct Code {
@@ -75,6 +146,8 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
     }
     let mut layout = Layout::new(program);
     let mut declarations = String::new();
+    let mut table_pool = crate::constant_tables::Pool::default();
+    let table_bindings: Vec<_> = program.fns.iter().map(|f| table_pool.bind(f)).collect();
     let mut host_ops = BTreeSet::new();
     for f in &program.fns {
         if let Some(Intrinsic::Host(op)) = f.intrinsic {
@@ -100,7 +173,8 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
         }
     }
     let mut code = Code::default();
-    let mut decimal = false;
+    let mut decimal = DecimalOutput::default();
+    let mut needs_checked_fault = false;
     let mut kernels = crate::parallel_loops::Kernels::default();
     let reuse = crate::predicate_reuse::Reuse::analyze(program);
     if (0..program.fns.len()).any(|i| !reuse.slots(i).is_empty()) {
@@ -109,6 +183,18 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
     let checksums: Vec<_> = program.fns.iter().map(crate::crc_loop::recognize).collect();
     let mut needs_utf8 = false;
     let mut needs_crc16 = false;
+    let mut needs_sha256 = false;
+    let word_compressors: Vec<_> = (0..program.fns.len())
+        .map(|i| mode == Mode::Release && crate::sha256::recognize_words(program, FnId(i as u32)))
+        .collect();
+    let mut needs_unroll = false;
+    let mut grouped_locals = false;
+    let counted = (mode == Mode::Release).then(|| crate::counted_calls::infer(program));
+    let projections = if mode == Mode::Release {
+        crate::projected_calls::Plan::analyze(program, &reuse)
+    } else {
+        Default::default()
+    };
     let routes = Routes::analyze(program, &checksums, &reuse, mode);
     let mut requested = BTreeSet::new();
     let mut emitted = BTreeSet::new();
@@ -129,14 +215,19 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             continue;
         }
         let id = FnId(index as u32);
-        let ordinary = signature(&mut layout, func, id, 0, route)?;
+        let inferred = counted.as_ref().and_then(|plans| plans[index]);
+        let inline = mode == Mode::Release && (func.inline_always || inferred.is_some_and(|hint| hint.inline));
+        let name = route.map_or_else(|| format!("mk_fn{index}"), |r: Path| r.name(id));
+        let ordinary = signature(&mut layout, func, &name, 0, route, inline)?;
         writeln!(declarations, "{ordinary};").expect("String write");
         let count = reuse.slots(index).len();
-        if count == 0 {
+        let projected = route.is_none() && projections.body(id);
+        if count == 0 && !projected {
             code.begin(&ordinary);
         } else {
-            let shared = signature(&mut layout, func, id, count, None)?;
-            writeln!(declarations, "{shared};").expect("String write");
+            let body_name = if projected { format!("mk_project_fn{index}") } else { format!("mk_reuse_fn{index}") };
+            let implementation = signature(&mut layout, func, &body_name, count, None, inline || projected)?;
+            writeln!(declarations, "{implementation};").expect("String write");
             code.begin(&ordinary);
             let mut args: Vec<_> = func
                 .params
@@ -145,9 +236,9 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
                 .map(|p| format!("v{}", p.local.0))
                 .collect();
             args.extend((0..count).map(|_| "&(mk_predicate_cache){0}".to_owned()));
-            code.line(format!("return mk_reuse_fn{index}({});", args.join(", ")));
+            code.line(format!("return {body_name}({});", args.join(", ")));
             code.end();
-            code.begin(&shared);
+            code.begin(&implementation);
         }
         if route.is_some() {
             code.line("(void)pending;");
@@ -166,24 +257,14 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
                 code.line(format!("v{id} = &view{id};"));
             }
         }
-        for (i, local) in func.locals.iter().enumerate() {
-            if local.ghost {
-                continue;
-            }
-            if !func.params.iter().any(|p| p.local.index() == i) {
-                if matches!(local.ty, Ty::Slice(_)) {
-                    return Err(unsupported(local.span, "local slice bindings"));
-                }
-                let name = layout.name(&local.ty, local.span)?;
-                code.line(format!("{name} v{i};"));
-            }
-            // Taking the address consumes no value, including for an uninitialized slot.
-            code.line(format!("(void)&v{i};"));
-        }
         let body = func
             .body
             .as_ref()
             .ok_or_else(|| bad_core(func.span, "missing function body"))?;
+        let indices = crate::fixed_indices::FixedIndices::analyze(program, func, body, mode);
+        let tables = &table_bindings[index];
+        let results = crate::call_results::CallResults::analyze(func, body);
+        grouped_locals |= declare_locals(&mut code, &mut layout, func, &indices, tables, &results)?;
         if crate::utf8_words::recognize(program, id) {
             needs_utf8 = true;
             let data = func.params[0].local.0;
@@ -202,6 +283,15 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             let end = func.params[1].local.0;
             // An oversized prefix must reach the original bounds fault and its site.
             code.line(format!("if (mk_ccitt_available && v{end} <= v{data}->len) return mk_crc16_ccitt(v{data}->data, v{end});"));
+        }
+        if mode == Mode::Release && crate::sha256::recognize(program, id) {
+            needs_sha256 = true;
+            let state = func.params[0].local.0;
+            let block = func.params[1].local.0;
+            code.begin("if (mk_sha256_available)");
+            code.line(format!("mk_sha256_block(v{state}->data, v{block}->data);"));
+            code.line("return (mk_unit){0};");
+            code.end();
         }
         if let Some(range) = &checksums[index] {
             let (data, start, end) = (range.data.0, range.start.0, range.end.0);
@@ -225,10 +315,18 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             mode,
             out: &mut code,
             decimal: &mut decimal,
+            needs_checked_fault: &mut needs_checked_fault,
+            needs_unroll: &mut needs_unroll,
+            inferred_loop: inferred.map(|hint| hint.site),
+            fixed_indices: &indices,
+            call_results: &results,
+            tables,
             in_range: Default::default(),
             kernels: &mut kernels,
             checksums: &checksums,
+            word_compressors: &word_compressors,
             reuse: &reuse,
+            projections: &projections,
             routes: &routes,
             requested: &mut requested,
             route,
@@ -345,6 +443,25 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
     if needs_crc16 {
         algorithms.push_str(include_str!("crc16.c"));
     }
+    if needs_sha256 {
+        algorithms.push_str(include_str!("sha256.c"));
+    }
+    if needs_unroll {
+        algorithms.push_str(include_str!("unroll.h"));
+    }
+    if code.text.contains("mk_i_mul_fails(") {
+        algorithms.push_str(integer::PRODUCT_PRELUDE);
+    }
+    if code.text.contains("mk_i_signed_sum_fails(") {
+        algorithms.push_str(integer::SUM_PRELUDE);
+    }
+    if grouped_locals {
+        algorithms.push_str(LOCAL_DECLARATIONS);
+    }
+    if needs_checked_fault {
+        declarations.push_str(CHECKED_FAULT);
+    }
+    declarations.insert_str(0, &table_pool.declarations(&mut layout)?);
     Ok([
         HEADER,
         &algorithms,
@@ -353,7 +470,7 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
         &declarations,
         &integer::prelude(&code.text),
         &layout.helpers,
-        if decimal { DECIMAL } else { "" },
+        &decimal.prelude(),
         &code.text,
     ]
     .join("\n"))
@@ -384,6 +501,55 @@ fn package_component(package: &str) -> String {
 
 fn public_symbol(package: &str, name: &QName) -> String {
     format!("makoto_{}_{}{}_{}", package_component(package), name.module.len(), name.module, name.name)
+}
+
+/// Declare each Core slot independently. Large functions avoid a separate
+/// address-taking statement for every local, including destinations that are
+/// assigned but never read. All executable initializers remain at their sites.
+fn declare_locals(
+    code: &mut Code, layout: &mut Layout<'_>, func: &Func, indices: &crate::fixed_indices::FixedIndices,
+    tables: &crate::constant_tables::Bindings, results: &crate::call_results::CallResults,
+) -> GenResult<bool> {
+    let (params, locals) = func.locals.split_at(func.params.len());
+    for (i, _) in params.iter().enumerate().filter(|(_, p)| !p.ghost) {
+        code.line(format!("(void)&v{i};"));
+    }
+    // One short function is cheaper to spell without a prelude. Bound each
+    // declaration line for readability and C implementations' line limits.
+    let slots = locals.iter().enumerate().filter(|(i, local)| {
+        let id = LocalId((params.len() + i) as u32);
+        !local.ghost && indices.get(id).is_none() && !tables.contains(id) && results.target(id).is_none()
+    });
+    let grouped = slots.clone().take(8).count() == 8;
+    let mut by_type = BTreeMap::<String, Vec<usize>>::new();
+    for (i, local) in slots {
+        if matches!(local.ty, Ty::Slice(_)) {
+            return Err(unsupported(local.span, "local slice bindings"));
+        }
+        let id = params.len() + i;
+        let ty = layout.name(&local.ty, local.span)?;
+        // Current local layouts have complete typedef names. If a future
+        // layout spells a pointer or other declarator inline, keep it separate
+        // so a declarator such as `T *a, b` cannot change the type of b.
+        if grouped && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            by_type.entry(ty).or_default().push(id);
+        } else {
+            code.line(format!("{ty} v{id};"));
+            code.line(format!("(void)&v{id};"));
+        }
+    }
+    let emitted_groups = !by_type.is_empty();
+    for (ty, ids) in by_type {
+        for chunk in ids.chunks(16) {
+            let mut line = format!("MK_UNUSED_LOCAL {ty} v{}", chunk[0]);
+            for id in &chunk[1..] {
+                write!(line, ", v{id}").expect("String write");
+            }
+            line.push(';');
+            code.line(line);
+        }
+    }
+    Ok(emitted_groups)
 }
 
 fn public_signature(layout: &mut Layout<'_>, func: &Func, name: &str) -> GenResult<String> {
@@ -446,9 +612,10 @@ fn parameters(layout: &mut Layout<'_>, func: &Func, public: bool) -> GenResult<V
 fn signature(
     layout: &mut Layout<'_>,
     func: &Func,
-    id: FnId,
+    name: &str,
     caches: usize,
     route: Option<Path>,
+    inline: bool,
 ) -> GenResult<String> {
     if matches!(func.ret, Ty::Slice(_)) {
         return Err(unsupported(func.span, "returning a slice"));
@@ -464,17 +631,24 @@ fn signature(
     } else {
         params.join(", ")
     };
-    let prefix = if caches == 0 { "mk_fn" } else { "mk_reuse_fn" };
-    let name = route.map_or_else(|| format!("{prefix}{}", id.0), |r| r.name(id));
-    Ok(format!("static {result} {name}({params})"))
+    let storage = if inline {
+        INLINE_ALWAYS
+    } else {
+        "static "
+    };
+    Ok(format!("{storage}{result} {name}({params})"))
 }
 
 // Fixed-width octal escapes encode every byte, including NUL, independently of the
 // compiler execution character set, preprocessing trigraphs and adjacent digits.
 fn c_bytes(bytes: &[u8]) -> String {
-    let mut text = String::from("\"");
-    for byte in bytes {
-        write!(text, "\\{byte:03o}").expect("String write");
+    let mut text = String::with_capacity(4 * bytes.len() + 2);
+    text.push('"');
+    for &byte in bytes {
+        text.push('\\');
+        text.push(char::from(b'0' + (byte >> 6)));
+        text.push(char::from(b'0' + ((byte >> 3) & 7)));
+        text.push(char::from(b'0' + (byte & 7)));
     }
     text.push('"');
     text
@@ -486,11 +660,19 @@ struct Function<'p, 'e> {
     func: &'p Func,
     mode: Mode,
     out: &'e mut Code,
-    decimal: &'e mut bool,
+    decimal: &'e mut DecimalOutput,
+    needs_checked_fault: &'e mut bool,
+    needs_unroll: &'e mut bool,
+    inferred_loop: Option<Site>,
+    fixed_indices: &'e crate::fixed_indices::FixedIndices,
+    call_results: &'e crate::call_results::CallResults,
+    tables: &'e crate::constant_tables::Bindings,
     in_range: std::collections::BTreeSet<Site>,
     kernels: &'e mut crate::parallel_loops::Kernels,
     checksums: &'e [Option<crate::crc_loop::CrcRange>],
+    word_compressors: &'e [bool],
     reuse: &'e crate::predicate_reuse::Reuse,
+    projections: &'e crate::projected_calls::Plan,
     routes: &'e Routes,
     requested: &'e mut BTreeSet<(usize, Path)>,
     route: Option<Path>,
@@ -510,7 +692,9 @@ impl Function<'_, '_> {
             .params
             .iter()
             .any(|p| p.local == id && matches!(p.mode, ParamMode::Ref | ParamMode::RefMut));
-        let name = if indirect {
+        let name = if let Some(table) = self.tables.name(id) {
+            table
+        } else if indirect {
             format!("(*v{})", id.0)
         } else {
             format!("v{}", id.0)
@@ -558,7 +742,11 @@ impl Function<'_, '_> {
                     ty = *elem.clone();
                 }
                 (Proj::Index(i), Ty::Array(elem, _) | Ty::Slice(elem)) => {
-                    let (_, subscript) = self.slot(*i, span)?;
+                    let subscript = if let Some(n) = self.fixed_indices.get(*i) {
+                        n.to_string()
+                    } else {
+                        self.slot(*i, span)?.1
+                    };
                     expr.push_str(&format!(".data[{subscript}]"));
                     ty = *elem.clone();
                 }
@@ -614,7 +802,11 @@ impl Function<'_, '_> {
                 }
             }
             if let Some((next, after)) = rest.split_first() {
-                if self.route.is_none() && self.fuse_copy_crc(stmt, next)? {
+                if self.route.is_none()
+                    && (self.fuse_console_output(stmt, next)?
+                        || self.fuse_copy_crc(stmt, next)?
+                        || self.fuse_sha_pair(stmt, next)?)
+                {
                     remaining = after;
                     continue;
                 }
@@ -637,6 +829,65 @@ impl Function<'_, '_> {
             remaining = rest;
         }
         Ok(())
+    }
+
+    fn fuse_sha_pair(&mut self, first: &Stmt, second: &Stmt) -> GenResult<bool> {
+        let Some(args) = crate::sha256::adjacent_pair(self.word_compressors, first, second) else {
+            return Ok(false);
+        };
+        // Distinct owned roots have separate storage. Only borrowed roots can
+        // alias each other at a foreign C entry.
+        let borrowed = |local| self.func.params.iter().any(|p| {
+            p.local == local && matches!(p.mode, ParamMode::Ref | ParamMode::RefMut)
+        });
+        let may_alias = borrowed(args[0]) && (borrowed(args[2]) || borrowed(args[3]));
+        let mut fields = Vec::with_capacity(5);
+        for local in args {
+            fields.push(format!("{}.data", self.slot(local, first.span)?.1));
+        }
+        fields.push(u8::from(may_alias).to_string());
+        self.out.begin(&format!("if (!(mk_sha256_available && mk_sha256_pair_words({})))", fields.join(", ")));
+        self.statement(first)?;
+        self.statement(second)?;
+        self.out.end();
+        Ok(true)
+    }
+
+    /// Coalesce adjacent output calls. A flush ends the pair and is emitted
+    /// immediately, before any subsequent input, checked operation or call.
+    fn fuse_console_output(&mut self, first: &Stmt, second: &Stmt) -> GenResult<bool> {
+        let StmtKind::Call { dst: None, callee: Callee::Fn(id), args, .. } = &first.kind else {
+            return Ok(false);
+        };
+        let Some(op @ (Intrinsic::PrintInt | Intrinsic::PrintUint | Intrinsic::PrintBool | Intrinsic::PrintStr)) =
+            self.program.fns[id.index()].intrinsic else { return Ok(false) };
+        let StmtKind::Call { dst: None, callee: Callee::Fn(next), args: tail, .. } = &second.kind else {
+            return Ok(false);
+        };
+        let (suffix, flush) = match (self.program.fns[next.index()].intrinsic, tail.as_slice()) {
+            (Some(Intrinsic::Println), []) => (&b"\n"[..], true),
+            (Some(Intrinsic::PrintStr), [Arg::Value(Operand::Const(ConstVal::Bytes(bytes)))]) => (bytes.as_slice(), false),
+            _ => return Ok(false),
+        };
+        let [Arg::Value(value)] = args.as_slice() else { return Ok(false) };
+        match (op, value) {
+            (Intrinsic::PrintInt | Intrinsic::PrintUint, _) => {
+                let [byte] = suffix else { return Ok(false) };
+                self.write_decimal(value, first.span, op == Intrinsic::PrintInt, Some(*byte))?;
+            }
+            // Both boolean spellings contain the suffix. Bound the duplicated literal data.
+            (Intrinsic::PrintBool, _) if suffix.len() <= 32 => self.write_bool(value, first.span, suffix)?,
+            // Keep the joined literal within the C11 minimum translation limit.
+            (Intrinsic::PrintStr, Operand::Const(ConstVal::Bytes(text))) if text.len().saturating_add(suffix.len()) <= 4095 => {
+                let joined = [text.as_slice(), suffix].concat();
+                self.out.line(format!("(void)fwrite({}, 1, {}, stdout);", c_bytes(&joined), joined.len()));
+            }
+            _ => return Ok(false),
+        }
+        if flush {
+            self.out.line("(void)fflush(stdout);");
+        }
+        Ok(true)
     }
 
     fn fuse_copy_crc(&mut self, traversal: &Stmt, call: &Stmt) -> GenResult<bool> {
@@ -682,13 +933,14 @@ impl Function<'_, '_> {
             return Ok(false);
         }
         let Some(plan) =
-            crate::parallel_loops::LoopPlan::analyze(self.func, head, cond, body, self.mode)
+            crate::parallel_loops::LoopPlan::analyze(self.func, head, cond, body, self.mode, Some(self.tables))
         else {
             return Ok(false);
         };
         let start = self.operand(start, call.span)?.1;
         let end = self.operand(end, call.span)?.1;
-        let Some((guard, advance)) = plan.checksum_copy(data.local, &start, &end, *dst) else {
+        let result = self.call_results.target(*dst).unwrap_or(*dst);
+        let Some((guard, advance)) = plan.checksum_copy(data.local, &start, &end, result) else {
             return Ok(false);
         };
 
@@ -726,10 +978,11 @@ impl Function<'_, '_> {
                     }
                 }
                 StmtKind::While {
-                    head, cond, body, ..
+                    head, cond, body, unroll, ..
                 } => {
+                    let unroll = *unroll || self.inferred_loop == Some(stmt.site);
                     let plan = crate::parallel_loops::LoopPlan::analyze(
-                        self.func, head, cond, body, self.mode,
+                        self.func, head, cond, body, self.mode, Some(self.tables),
                     );
                     if let Some(shift) =
                         plan.as_ref().and_then(|plan| plan.shift_pending(route.dst))
@@ -738,7 +991,7 @@ impl Function<'_, '_> {
                     } else if route.src.is_none() {
                         // Arbitrary loop bodies may access the pending region or fault.
                         // Instrument ordinary accesses and bypass unchecked bulk readers.
-                        return self.emit_loop(head, cond, body, span);
+                        return self.emit_loop(head, cond, body, span, unroll);
                     } else {
                         self.out.line("mk_commit_copy(pending);");
                         if let Some(plan) = plan.filter(|plan| {
@@ -769,6 +1022,9 @@ impl Function<'_, '_> {
                 }
             }
             StmtKind::BoundsCheck { dst, index, place } => {
+                if self.fixed_indices.get(*dst).is_some() {
+                    return Ok(());
+                }
                 let (_, dst) = self.slot(*dst, span)?;
                 let (_, index) = self.operand(index, span)?;
                 let (len, fixed) = self.length(place, span)?;
@@ -852,26 +1108,31 @@ impl Function<'_, '_> {
             }
             StmtKind::Switch { scrutinee, arms } => self.switch(scrutinee, arms, span)?,
             StmtKind::While {
-                head, cond, body, ..
+                head, cond, body, unroll, ..
             } => {
+                let unroll = *unroll || self.inferred_loop == Some(stmt.site);
                 if let Some(plan) =
-                    crate::parallel_loops::LoopPlan::analyze(self.func, head, cond, body, self.mode)
+                    crate::parallel_loops::LoopPlan::analyze(self.func, head, cond, body, self.mode, Some(self.tables))
                 {
                     self.out.line(plan.emit(self.kernels));
                 } else if let Some(checks) =
                     crate::range_checks::analyze(self.func, head, cond, body)
                 {
-                    self.out.begin(&format!("if ({})", checks.guard));
+                    if let Some(guard) = &checks.guard {
+                        self.out.begin(&format!("if ({guard})"));
+                    }
                     let previous = std::mem::replace(&mut self.in_range, checks.sites);
-                    self.emit_loop(head, cond, body, span)?;
+                    self.emit_loop(head, cond, body, span, unroll)?;
                     self.in_range = previous;
-                    self.out.end();
-                    self.out.begin("else");
-                    self.emit_loop(head, cond, body, span)?;
-                    self.out.end();
+                    if checks.guard.is_some() {
+                        self.out.end();
+                        self.out.begin("else");
+                        self.emit_loop(head, cond, body, span, unroll)?;
+                        self.out.end();
+                    }
                     return Ok(());
                 }
-                self.emit_loop(head, cond, body, span)?;
+                self.emit_loop(head, cond, body, span, unroll)?;
             }
             StmtKind::Return { value } => {
                 let ret = match value {
@@ -898,36 +1159,78 @@ impl Function<'_, '_> {
         cond: &Operand,
         body: &Block,
         span: Span,
+        unroll: bool,
     ) -> GenResult<()> {
+        if self.route.is_none() {
+            self.sum_slice_groups(head, cond, body, span)?;
+            self.count_integer_groups(head, cond, body, span)?;
+            self.compare_slice_groups(head, cond, body, span)?;
+        }
+        let scan = crate::byte_scan::recognize(self.func, head, cond, body)
+            .filter(|_| !matches!(self.route, Some(Path::Loan(_))));
+        if let Some(scan) = &scan {
+            use crate::byte_scan::Predicate;
+            let peeled = match &scan.predicate {
+                Predicate::FirstMismatch(n) => Some((n, "!=")),
+                Predicate::Equal(n) if scan.element.bits() > 8 => Some((n, "==")),
+                _ => None,
+            };
+            if let Some((needle, op)) = peeled {
+                let data = scan.data.0;
+                let i = scan.index.0;
+                let end = &scan.end;
+                // An immediate match or invalid starting index takes the original
+                // return/fault before any work on the rest of the range.
+                self.out.begin(&format!("if (v{i} < {end})"));
+                self.block(body)?;
+                let len = format!("v{data}->len");
+                if *end != len {
+                    self.out.begin(&format!("if ({end} <= {len})"));
+                }
+                if scan.element.bits() == 8 {
+                    self.out.line(format!("uint64_t delimiter = UINT64_C(0x0101010101010101) * {needle};"));
+                    self.skip_byte_groups(scan);
+                } else {
+                    self.skip_word_groups(scan, needle, op);
+                }
+                if *end != len {
+                    self.out.end();
+                }
+                self.out.end();
+            } else if let crate::byte_scan::Predicate::Equal(byte) = &scan.predicate {
+                let data = scan.data.0;
+                let i = scan.index.0;
+                let end = &scan.end;
+                let len = format!("v{data}->len");
+                let bound = if *end == len {
+                    String::new()
+                } else {
+                    format!("{end} <= {len} && ")
+                };
+                self.out.begin(&format!(
+                    "if (v{i} < {end} && {bound}{end} - v{i} > 32 && v{data}->data[v{i}] != {byte})"
+                ));
+                self.out.line(format!(
+                    "uint64_t delimiter = UINT64_C(0x0101010101010101) * {byte};"
+                ));
+                self.skip_byte_groups(scan);
+                self.out.end();
+            }
+        }
+        if unroll && self.mode == Mode::Release {
+            *self.needs_unroll = true;
+            self.out.line("MK_UNROLL_LOOP");
+        }
         self.out.begin("for (;;)");
         self.block(head)?;
         let (_, condition) = self.operand(cond, span)?;
         self.out.line(format!("if (!({condition})) break;"));
-        if let Some(scan) = crate::byte_scan::recognize(self.func, head, cond, body)
-            .filter(|_| !matches!(self.route, Some(Path::Loan(_))))
+        if let Some(scan) =
+            scan.filter(|s| !matches!(s.predicate, crate::byte_scan::Predicate::Equal(_) | crate::byte_scan::Predicate::FirstMismatch(_)))
         {
-            let i = scan.index.0;
-            let data = scan.data.0;
-            let end = scan.end;
-            // Leave one iteration for the ordinary body so every live Core
-            // binding, including the last checked index, has the original value.
-            self.out.begin(&format!("if ({end} <= v{data}->len)"));
-            self.out.begin(&format!("while ({end} - v{i} > 16)"));
-            let skip_words = |out: &mut Code, count| {
-                out.line(format!("uint64_t words[{count}];"));
-                out.line(format!(
-                    "__builtin_memcpy(words, v{data}->data + v{i}, sizeof words);"
-                ));
-                out.line(format!("if ({}) break;", scan.predicate.affected(count)));
-                out.line(format!("v{i} += {};", count * 8));
-            };
-            // Probe the small group first. Use wider loads for a continuing
-            // run, then locate its first affected byte in order.
-            skip_words(self.out, 2);
-            self.out.begin(&format!("while ({end} - v{i} > 64)"));
-            skip_words(self.out, 8);
-            self.out.end();
-            self.out.end();
+            self.out
+                .begin(&format!("if ({} <= v{}->len)", scan.end, scan.data.0));
+            self.skip_byte_groups(&scan);
             self.out.end();
         }
         self.block(body)?;
@@ -935,7 +1238,56 @@ impl Function<'_, '_> {
         Ok(())
     }
 
+    /// Compare complete, in-range groups using the element's native C type.
+    /// A group containing any hit is left to the original loop so its first
+    /// return, cursor convention and all live temporaries are preserved.
+    fn skip_word_groups(&mut self, scan: &crate::byte_scan::Scan, needle: &str, op: &str) {
+        let i = scan.index.0;
+        let data = scan.data.0;
+        let end = &scan.end;
+        let lanes = 512 / scan.element.bits();
+        // Leave one scalar iteration even after a wholly hit-free group.
+        self.out.begin(&format!("while ({end} - v{i} > {lanes})"));
+        self.out.line("uint8_t word_hit = 0;");
+        self.out.line(format!("for (unsigned k = 0; k < {lanes}; ++k) word_hit |= v{data}->data[v{i} + k] {op} {needle};"));
+        self.out.line("if (word_hit) break;");
+        self.out.line(format!("v{i} += {lanes};"));
+        self.out.end();
+    }
+
+    fn skip_byte_groups(&mut self, scan: &crate::byte_scan::Scan) {
+        let i = scan.index.0;
+        let data = scan.data.0;
+        let end = &scan.end;
+        let skip_words = |out: &mut Code, count| {
+            out.line(format!("uint64_t words[{count}];"));
+            out.line(format!(
+                "__builtin_memcpy(words, v{data}->data + v{i}, sizeof words);"
+            ));
+            if matches!(scan.predicate, crate::byte_scan::Predicate::Equal(_) | crate::byte_scan::Predicate::FirstMismatch(_)) {
+                out.line(format!(
+                    "for (unsigned j = 0; j < {count}; ++j) words[j] ^= delimiter;"
+                ));
+            }
+            out.line(format!("if ({}) break;", scan.predicate.affected(count)));
+            out.line(format!("v{i} += {};", count * 8));
+        };
+        // Leave at least one original iteration to initialize all live Core slots.
+        self.out.begin(&format!("while ({end} - v{i} > 16)"));
+        skip_words(self.out, 2);
+        self.out.begin(&format!("while ({end} - v{i} > 64)"));
+        skip_words(self.out, 8);
+        self.out.end();
+        self.out.end();
+    }
+
     fn initialize(&mut self, dst: LocalId, rv: &Rvalue, stmt: &Stmt) -> GenResult<()> {
+        if self.tables.contains(dst) { return Ok(()); }
+        if let Rvalue::Use(Operand::Copy(src)) = rv {
+            if self.call_results.target(*src) == Some(dst) {
+                return Ok(());
+            }
+        }
         let span = stmt.span;
         let (ty, target) = self.slot(dst, span)?;
         let ty = ty.clone();
@@ -1057,12 +1409,12 @@ impl Function<'_, '_> {
         if self.route.is_some() {
             self.out.line("mk_commit_copy(pending);");
         }
+        *self.needs_checked_fault = true;
         self.out.line(format!(
-            "(void)fwrite({}, 1, {}, stderr);",
+            "mk_checked_fault({}, {}, {status});",
             c_bytes(message.as_bytes()),
             message.len()
         ));
-        self.out.line(format!("exit({status});"));
         if predicate.is_some() {
             self.out.end();
         }
@@ -1122,6 +1474,7 @@ impl Function<'_, '_> {
         span: Span,
         route: Option<(Path, &str)>,
     ) -> GenResult<()> {
+        let dst = dst.map(|d| self.call_results.target(d).unwrap_or(d));
         let f = self
             .program
             .fns
@@ -1237,6 +1590,8 @@ impl Function<'_, '_> {
             self.requested.insert((id.index(), path));
             actuals.push(state.into());
             path.name(id)
+        } else if self.projections.direct(self.id, site) {
+            format!("mk_project_fn{}", id.0)
         } else {
             format!("{prefix}{}", id.0)
         };
@@ -1265,6 +1620,35 @@ impl Function<'_, '_> {
         Ok(())
     }
 
+    fn write_decimal(&mut self, value: &Operand, span: Span, signed: bool, suffix: Option<u8>) -> GenResult<()> {
+        let (_, value) = self.operand(value, span)?;
+        let arguments = if signed {
+            let negative = format!("mk_i_negative({value}, 64, 1)");
+            format!("mk_i_magnitude({value}, 64, {negative}), {negative}")
+        } else {
+            format!("{value}, 0")
+        };
+        if let Some(byte) = suffix {
+            self.decimal.with_byte = true;
+            self.out.line(format!("mk_decimal_byte({arguments}, {byte});"));
+        } else {
+            self.decimal.plain = true;
+            self.out.line(format!("mk_decimal({arguments});"));
+        }
+        Ok(())
+    }
+
+    fn write_bool(&mut self, operand: &Operand, span: Span, suffix: &[u8]) -> GenResult<()> {
+        let (_, value) = self.operand(operand, span)?;
+        let yes = [b"true".as_slice(), suffix].concat();
+        let no = [b"false".as_slice(), suffix].concat();
+        self.out.line(format!(
+            "(void)fwrite(({value}) ? {} : {}, 1, ({value}) ? {} : {}, stdout);",
+            c_bytes(&yes), c_bytes(&no), yes.len(), no.len()
+        ));
+        Ok(())
+    }
+
     fn console(&mut self, op: Intrinsic, args: &[Arg], span: Span) -> GenResult<()> {
         let text = match (op, args) {
             (Intrinsic::PrintStr, [Arg::Value(Operand::Const(ConstVal::Bytes(bytes)))]) => format!(
@@ -1275,27 +1659,10 @@ impl Function<'_, '_> {
             (Intrinsic::Println, []) => {
                 "(void)fwrite(\"\\012\", 1, 1, stdout); (void)fflush(stdout);".to_owned()
             }
-            (
-                Intrinsic::PrintInt | Intrinsic::PrintUint | Intrinsic::PrintBool,
-                [Arg::Value(o)],
-            ) => {
-                let (_, value) = self.operand(o, span)?;
-                match op {
-                    Intrinsic::PrintInt => {
-                        *self.decimal = true;
-                        format!("mk_decimal(mk_i_magnitude({value}, 64, mk_i_negative({value}, 64, 1)), mk_i_negative({value}, 64, 1));")
-                    }
-                    Intrinsic::PrintUint => {
-                        *self.decimal = true;
-                        format!("mk_decimal({value}, 0);")
-                    }
-                    _ => format!(
-                        "(void)fwrite(({value}) ? {} : {}, 1, ({value}) ? 4 : 5, stdout);",
-                        c_bytes(b"true"),
-                        c_bytes(b"false")
-                    ),
-                }
+            (Intrinsic::PrintInt | Intrinsic::PrintUint, [Arg::Value(value)]) => {
+                return self.write_decimal(value, span, op == Intrinsic::PrintInt, None);
             }
+            (Intrinsic::PrintBool, [Arg::Value(o)]) => return self.write_bool(o, span, &[]),
             _ => return Err(bad_core(span, "invalid console intrinsic arguments")),
         };
         self.out.line(text);

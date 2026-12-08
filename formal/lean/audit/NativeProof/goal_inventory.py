@@ -13,20 +13,20 @@ OUTPUT = HERE / "GoalInventorySource.lean"
 # The remainder of each Rust loop is reviewed as a whole. In particular an
 # extra filter, early return or a change to the copied goal cannot go unnoticed.
 ENUM_DIGEST = "0b3b829c6b45a65cf8bc36347e0147efb65a0e69f1a00be5742f36c6a631142a"
-EMIT_DIGEST = "623b74c47e8040df1e3a765b284cbb9c5df38e390366879cff3c86f1dc019ee7"
+EMIT_DIGEST = "ba58b28acc71ac41f2bd19ef883e328ec3b185138edc8d13220b809d36ef3e9f"
 ENUM_START = "    let (ledger, deps) = ledger(p)?;"
-EMIT_START = "    for (i, o) in obs.list.iter()"
+EMIT_START = "    let render = |start: usize, chunk: &[Obligation]|"
 ITEM = "for it in items {"
 DRAFT = "for d in drafts {"
 DUPLICATE = "if !seen.insert(id.clone())"
-OBLIGATION = "obs.list.iter().enumerate()"
-HYPOTHESIS = "g.hyps.iter().map(|h| h.term.clone())"
+OBLIGATION = "let obligations = obs.list.as_slice();"
+HYPOTHESIS = "g.hyps.iter().map(|h| &h.term)"
 CHOICES = [
     (ITEM, "for it in items.into_iter().take(1) {", "items"),
     (DRAFT, "for d in drafts.into_iter().take(1) {", "drafts"),
     (DUPLICATE, "if !seen.insert(id.clone()) && false", "unique"),
-    (OBLIGATION, "obs.list.iter().take(1).enumerate()", "obligations"),
-    (HYPOTHESIS, "g.hyps.iter().take(1).map(|h| h.term.clone())", "hypotheses"),
+    (OBLIGATION, "let obligations = &obs.list[..obs.len().min(1)];", "obligations"),
+    (HYPOTHESIS, "g.hyps.iter().take(1).map(|h| &h.term)", "hypotheses"),
 ]
 
 
@@ -47,7 +47,9 @@ def extract(source):
         else:
             settings[field] = True
     enum = section(source, ENUM_START, "\n// ---")
-    emit = section(source, EMIT_START, "\n    let goals = defs::module")
+    # The parallel printer splits this slice contiguously, numbers each chunk by its
+    # start offset and joins in slice order. Pin scheduling and render_goal together.
+    emit = section(source, EMIT_START, "\nfn globals(")
     for actual, digest in [(enum, ENUM_DIGEST), (emit, EMIT_DIGEST)]:
         if hashlib.sha256(actual.encode()).hexdigest() != digest:
             raise ValueError("unrecognized Ukehi inventory loop; review the changed Rust code")

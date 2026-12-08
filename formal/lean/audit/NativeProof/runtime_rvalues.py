@@ -13,7 +13,58 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 
 
+def check_slot_transfers(value, exec_source):
+    # TypeErasure.TOp observes copies and constants as values. Sharing preserves
+    # that model when reads see the same payload and writes first detach it.
+    value = re.sub(r"//[^\n]*", "", value)
+    machine = re.sub(r"//[^\n]*", "", exec_source)
+    rules = [
+        (machine, "fn operand_slot(&mut self, fr: &mut Frame, o: &Operand) -> X<Slot> {", """
+            let (Operand::Copy(l) | Operand::Move(l)) = o else {
+                return self.operand(fr, o).map(Slot::Val);
+            };
+            let Some(slot) = fr.slots.get_mut(l.index()).filter(|slot| slot.value().is_some()) else {
+                return internal(format!("{}: local #{} has no executable value", fr.f.name, l.0));
+            };
+            Ok(if matches!(o, Operand::Move(_)) {
+                std::mem::replace(slot, Slot::Uninit)
+            } else {
+                slot.snapshot()
+            })
+        """),
+        (value, "#[derive(Clone, Debug, PartialEq)]\npub(crate) enum Slot {", """
+            Uninit, Val(Value), Shared(Arc<Value>), Ghost(SpecValue), GhostUnknown(String),
+        """),
+        (value, "pub fn value(&self) -> Option<&Value> {", """
+            match self { Self::Val(v) => Some(v), Self::Shared(v) => Some(v), _ => None, }
+        """),
+        (value, "pub fn value_mut(&mut self) -> Option<&mut Value> {", """
+            match self { Self::Val(v) => Some(v), Self::Shared(v) => Some(Arc::make_mut(v)), _ => None, }
+        """),
+        (value, "pub fn snapshot(&mut self) -> Self {", """
+            if let Self::Val(v @ (Value::Array(_) | Value::Struct(..))) = self {
+                let value = std::mem::replace(v, Value::Unit);
+                *self = Self::Shared(Arc::new(value));
+            }
+            self.clone()
+        """),
+    ]
+    for source, sig, body in rules:
+        if compact(block(source, sig)) != compact(sig + body + "}"):
+            raise ValueError(f"unsupported executable slot representation or transfer: {sig}")
+
+    sig = "fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot> {"
+    function = block(machine, sig)
+    dispatch = block(function, "match rv {")
+    use = "Rvalue::Use(o) => return self.operand_slot(fr, o),"
+    if (compact(function) != compact(sig + dispatch + ".map(Slot::Val)}")
+            or not compact(dispatch).startswith(compact("match rv {" + use))
+            or len(re.findall(r"\breturn\b", dispatch)) != 1):
+        raise ValueError("unsupported rvalue slot wrapping or operand dispatch")
+
+
 def paths(value, types, exec_source):
+    check_slot_transfers(value, exec_source)
     value = re.sub(r"//[^\n]*", "", value)
 
     def arm(signature, pattern, src=value):
@@ -63,7 +114,6 @@ def paths(value, types, exec_source):
     for arm_source in (
         "Rvalue::Load(pl) => Self::read_place(fr,pl),",
         "Rvalue::Len(pl) => Ok(Value::Int(Self::array_len(fr,pl)? as i128, IntTy::Usize)),",
-        "Rvalue::Use(o) => self.operand(fr,o),",
         'UnOp::Not => match v {Value::Bool(b)=>Ok(Value::Bool(!b)),_=>internal("`!` of a non-bool"),},',
     ):
         if compact(arm_source) not in compact(exec_source):
@@ -87,6 +137,23 @@ def main():
     changed = paths(val.replace("Ok(a >> b)", "Ok(a << b)"), ty, machine)
     if source == changed:
         raise ValueError("missing direction mutant")
+    # The representation change should reject a consuming copy, loss of the
+    # source payload, and a second rvalue arm bypassing the normal slot wrapper.
+    for original, wrong, in_machine in [
+        ("matches!(o, Operand::Move(_))", "matches!(o, Operand::Copy(_))", True),
+        ("Self::Shared(Arc::new(value))", "Self::Shared(Arc::new(Value::Unit))", False),
+        ("Rvalue::None => Ok(Value::Option(None)),", "Rvalue::None => return Ok(Slot::Uninit),", True),
+    ]:
+        candidate = machine if in_machine else val
+        if candidate.count(original) != 1:
+            raise ValueError(f"expected unique slot mutant target: {original}")
+        mutant = candidate.replace(original, wrong)
+        mutant_inputs = (val, mutant) if in_machine else (mutant, machine)
+        try:
+            check_slot_transfers(*mutant_inputs)
+        except ValueError:
+            continue
+        raise ValueError(f"accepted slot transfer mutant: {wrong}")
     text = """-- Generated from the Rust interpreter by runtime_rvalues.py.
 namespace NativeProof.RuntimeBits
 
@@ -124,7 +191,7 @@ end NativeProof.RuntimeBits
             "runtime division, shift or mask changed; regenerate and verify the proof"
         )
     print(
-        "Matched source division, signed shift, mask and aggregate arms; lifted a reversed shift control."
+        "Matched division, shift, mask, aggregates and whole-slot transfers; lifted a reversed shift and rejected three slot mutants."
     )
 
 

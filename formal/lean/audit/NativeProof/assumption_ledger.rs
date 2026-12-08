@@ -61,7 +61,7 @@ pub fn observes() -> bool {
         SwitchArm { pattern: Pattern::Bool(false), body: vec![inline(9)] },
         SwitchArm { pattern: Pattern::Wildcard, body: vec![inline(10)] },
     ] });
-    let loop_stmt = statement(StmtKind::While { head: vec![inline(11)], cond, body: vec![inline(12)],
+    let loop_stmt = statement(StmtKind::While { unroll: false, head: vec![inline(11)], cond, body: vec![inline(12)],
         invariants: vec![], decreases: vec![] });
     p.fns.push(function("uncalled",vec![statement(StmtKind::Unreachable),branch,switch,loop_stmt]));
     let entries = ledger(&p).unwrap().0;

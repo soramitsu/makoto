@@ -144,7 +144,8 @@ pub struct DocComment {
 }
 
 /// `Attr ::= '#' '[' Ident ( '(' Ident ( ',' Ident )* ')' )? ']'`. The parser accepts only
-/// `#[test]` on a `fn` and `#[derive(Copy)]` on a `struct` (ch. 01 §7).
+/// `#[test]` on a `fn`, `#[inline(always)]` on an exec function definition, and
+/// `#[derive(Copy)]` on a `struct` (ch. 01 §7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attr {
     pub name: Ident,
@@ -645,6 +646,8 @@ pub struct ExprStmt {
 /// `While ::= 'while' Cond LoopClause* Block`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhileStmt {
+    /// Request unrolling in optimized code.
+    pub unroll: bool,
     /// Parsed with struct literals disallowed in undelimited position (ch. 01 §2.4).
     pub cond: Expr,
     /// `invariant` clauses and at most one `decreases`, in source order.

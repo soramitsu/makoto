@@ -103,6 +103,7 @@ pub fn intrinsic_func(i: Intrinsic) -> Func {
         name: QName::new(INTRINSIC_MODULE, intrinsic_name(i)),
         public: true,
         test: false,
+        inline_always: false,
         params,
         ret: i.return_type(),
         locals,
@@ -323,6 +324,7 @@ fn placeholder_func() -> Func {
         name: QName::new("", ""),
         public: false,
         test: false,
+        inline_always: false,
         params: Vec::new(),
         ret: Ty::Unit,
         locals: Vec::new(),
@@ -618,6 +620,7 @@ impl FnBuilder {
             name: self.name,
             public: self.public,
             test: self.test,
+            inline_always: false,
             params: self.params,
             ret: self.ret,
             locals: self.locals.decls,
@@ -1067,6 +1070,7 @@ pub fn switch(scrutinee: Operand, arms: Vec<(Pattern, Block)>) -> Stmt {
 /// [`while_exiting_head`] (the body must then be empty and the condition `false`).
 pub fn while_(head: Block, cond: Operand, invariants: Vec<Spec>, decreases: Vec<Spec>, body: Block) -> Stmt {
     stmt(StmtKind::While {
+        unroll: false,
         head,
         cond,
         invariants: invariants.into_iter().map(|p| clause(p, ClauseOrigin::Inline)).collect(),

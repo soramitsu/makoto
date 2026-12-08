@@ -723,10 +723,20 @@ pub fn goal_statement(
     hyps: &[Term],
     claim: &Term,
 ) -> Result<(String, Vec<String>), PrintError> {
+    goal_statement_parts(binders.iter().map(|(b, c)| (b, c)), hyps.iter(), claim)
+}
+
+/// Print the original hypotheses in order without copying their term trees.
+pub(crate) fn goal_statement_parts<'a>(
+    binders: impl ExactSizeIterator<Item = (&'a Bv, &'a Carrier)>,
+    hyps: impl Iterator<Item = &'a Term>,
+    claim: &Term,
+) -> Result<(String, Vec<String>), PrintError> {
     let mut p = Printer::new();
     let mut names = Vec::new();
-    let indent = if binders.is_empty() { "" } else { "  " };
-    if !binders.is_empty() {
+    let has_binders = binders.len() != 0;
+    let indent = if has_binders { "  " } else { "" };
+    if has_binders {
         p.push_str("∀");
         for (b, c) in binders {
             let n = p.open(b);
@@ -739,7 +749,7 @@ pub fn goal_statement(
         }
         p.push_str(",\n");
     }
-    for (k, h) in hyps.iter().enumerate() {
+    for (k, h) in hyps.enumerate() {
         p.push_str(indent);
         p.push_str(&format!("(h{} : ", k + 1));
         p.term(h)?;

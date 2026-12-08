@@ -302,3 +302,106 @@ int main(int argc, char **argv) {
         }
     }
 }
+
+#[test]
+fn word_fills_use_bytes_only_for_large_repeated_byte_patterns() {
+    let template = r#"fn fillBITS(data: &mut [uBITS], start: usize, end: usize, value: uBITS) -> usize {
+        let mut i = start;
+        while i < end invariant start <= i <= end decreases end - i {
+            data[i] = value;
+            i += 1;
+        }
+        i
+    }"#;
+    let source = [16, 32, 64]
+        .map(|bits| template.replace("BITS", &bits.to_string()))
+        .join("\n")
+        + "\nfn main() {}";
+    let observer = r#"#include <string.h>
+static unsigned calls;
+static void *observe_fill(void *dst, int byte, size_t n) {
+    ++calls;
+    return memset(dst, byte, n);
+}"#;
+    let exercise = r#"
+    {
+        uintBITS_t data[320];
+        mk_slice_uintBITS_t view = {data, 320}, empty = {NULL, 0};
+        size_t threshold = 512 / sizeof(data[0]);
+        size_t counts[] = {0, 1, threshold - 1, threshold, threshold + 1, 300};
+        for (size_t k = 0; k < sizeof(counts)/sizeof(counts[0]); ++k) {
+            size_t n = counts[k], start = 3;
+            for (unsigned byte = 0; byte < 256; ++byte) {
+                uintBITS_t uniform;
+                memset(&uniform, byte, sizeof uniform);
+                for (unsigned change = 0; change < 2; ++change) {
+                    uintBITS_t value = uniform ^ change;
+                    for (size_t i=0; i<320; ++i) data[i] = (uintBITS_t)i;
+                    calls=0;
+                    if (FILL(&view, start, start+n, value) != start+n) return 1;
+                    if (calls != (unsigned)(n >= threshold && !change)) return 2;
+                    for (size_t i=0; i<320; ++i) {
+                        if (data[i] != (i >= start && i < start+n ? value : (uintBITS_t)i)) return 3;
+                    }
+                }
+            }
+        }
+        if (FILL(&empty, SIZE_MAX, 0, 0) != SIZE_MAX) return 4;
+    }
+"#;
+    let dir = common::Dir::new("word-fill");
+    for mode in [Mode::Release, Mode::Checked] {
+        let (c, names) = generated(&source, mode);
+        let fn_name = |bits: u32| {
+            format!(
+                "mk_fn{}",
+                names
+                    .iter()
+                    .position(|n| n == &format!("fill{bits}"))
+                    .unwrap()
+            )
+        };
+        let checks = [16, 32, 64]
+            .map(|bits| {
+                exercise
+                    .replace("BITS", &bits.to_string())
+                    .replace("FILL", &fn_name(bits))
+            })
+            .join("\n");
+        // The ordered fallback writes the in-bounds prefix before a checked
+        // fault. Release normalization wraps the remaining two writes around.
+        let fault = r#"
+static uint32_t state[140];
+static void prefix(void) {
+    unsigned first = 0;
+    while (first < 140 && state[first] == 0) ++first;
+    for (unsigned i = first; i < 140; ++i) if (state[i] != 0xa5a5a5a5) _Exit(9);
+    printf("%u %u", first, calls);
+}
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) {
+        mk_slice_uint32_t view = {state, 140};
+        atexit(prefix);
+        FILL(&view, 2, 142, UINT32_C(0xa5a5a5a5));
+        return 0;
+    }
+"#
+        .replace("FILL", &fn_name(32));
+        let unit = c.replace("__builtin_memset(", "observe_fill(");
+        std::fs::write(dir.path().join("copy.c"),format!("#define main package_main\n{observer}\n{unit}\n#undef main\n{fault}{checks} return 0; }}")).unwrap();
+        compile_native(&dir, "fill");
+        let exe = dir.path().join("fill");
+        let ok = Command::new(&exe).output().unwrap();
+        assert!(ok.status.success(), "{ok:?}");
+        let failed = Command::new(exe).arg("bounds").output().unwrap();
+        if mode == Mode::Checked {
+            assert_eq!(failed.status.code(), Some(101));
+            assert_eq!(failed.stdout, b"2 0");
+            assert!(String::from_utf8_lossy(&failed.stderr).contains(".bounds.1 src/main.mkt:"));
+        } else {
+            assert!(failed.status.success());
+            assert_eq!(failed.stdout, b"0 0");
+        }
+    }
+}

@@ -9,19 +9,27 @@
 //! (overflow), 103 (div_zero), 104 (shift), or 105 (unreachable). A program
 //! returning a u8 can also return any of these bytes normally.
 mod byte_scan;
+mod call_results;
 mod copy_crc;
+mod counted_calls;
+mod constant_tables;
 mod crc16;
 mod crc_loop;
 mod emit;
 mod executable_identity;
 mod integer;
 mod layout;
+mod literal_inputs;
+mod fixed_indices;
 mod host_libraries;
 mod parallel_loops;
 mod predicate_reuse;
+mod projected_calls;
 mod range_checks;
+mod sha256;
 pub mod recipe;
 mod utf8_words;
+mod walk;
 
 pub use host_libraries::{HostLibraries, HostLibrary, HostNeeds, HostPrefixes};
 pub use recipe::{
@@ -79,6 +87,14 @@ pub fn emit_library(program: &Program, mode: Mode, modules: &BTreeSet<String>, h
         emit::translation_unit(program, mode, &[], Some(modules))
     };
     generated.map_err(|error| diagnostics([error]))
+}
+
+/// Emit a matching implementation and header after validating the same Core once.
+pub fn emit_library_pair(program: &Program, mode: Mode, modules: &BTreeSet<String>) -> Result<(String, String), Diagnostics> {
+    validate_native(makoto_validate::validate(program))?;
+    let source = emit::translation_unit(program, mode, &[], Some(modules)).map_err(|e| diagnostics([e]))?;
+    let header = emit::library_header(program, modules).map_err(|e| diagnostics([e]))?;
+    Ok((source, header))
 }
 
 fn validate_native(validation: Result<(), Vec<Diagnostic>>) -> Result<(), Diagnostics> {

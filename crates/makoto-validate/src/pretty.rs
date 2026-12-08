@@ -151,6 +151,9 @@ fn func(out: &mut String, p: &Program, id: FnId, f: &Func) {
     if f.test {
         flags.push("test".to_string());
     }
+    if f.inline_always {
+        flags.push("inline(always)".to_string());
+    }
     if let Some(i) = f.intrinsic {
         flags.push(format!("intrinsic {i:?}"));
     }
@@ -251,7 +254,8 @@ fn stmt(out: &mut String, p: &Program, locals: &[LocalDecl], s: &Stmt, depth: us
             pad(out, depth);
             out.push_str("}\n");
         }
-        StmtKind::While { head, cond, invariants, decreases, body } => {
+        StmtKind::While { head, cond, invariants, decreases, body, unroll } => {
+            if *unroll { out.push_str("#[unroll] "); }
             out.push_str("while {\n");
             block(out, p, locals, head, depth + 1);
             pad(out, depth);
@@ -461,14 +465,16 @@ pub fn ty(p: &Program, t: &Ty) -> String {
 
 /// A local's name as rendered everywhere (`name#id`, `name'k#id`, `%tN#id`).
 pub fn local(locals: &[LocalDecl], l: LocalId) -> String {
-    match locals.get(l.index()) {
-        Some(d) => match &d.origin {
-            LocalOrigin::Source { name, shadow } if *shadow == 0 => format!("{name}#{}", l.0),
-            LocalOrigin::Source { name, shadow } => format!("{name}'{shadow}#{}", l.0),
-            LocalOrigin::Temp(n) => format!("%t{n}#{}", l.0),
-        },
-        None => format!("?local#{}", l.0),
-    }
+    local_label(locals, l).to_string()
+}
+
+pub(crate) fn local_label(locals: &[LocalDecl], l: LocalId) -> impl std::fmt::Display + '_ {
+    std::fmt::from_fn(move |f| match locals.get(l.index()).map(|d| &d.origin) {
+        Some(LocalOrigin::Source { name, shadow: 0 }) => write!(f, "{name}#{}", l.0),
+        Some(LocalOrigin::Source { name, shadow }) => write!(f, "{name}'{shadow}#{}", l.0),
+        Some(LocalOrigin::Temp(n)) => write!(f, "%t{n}#{}", l.0),
+        None => write!(f, "?local#{}", l.0),
+    })
 }
 
 fn local_ty(p: &Program, locals: &[LocalDecl], l: LocalId) -> String {

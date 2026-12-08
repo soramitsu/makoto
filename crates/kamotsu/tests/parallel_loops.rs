@@ -116,6 +116,152 @@ fn run(dir: &common::Dir, arg: &str) -> Output {
         .unwrap()
 }
 
+fn unroll_hints(c: &str) -> usize {
+    c.lines().filter(|line| line.trim() == "MK_UNROLL_LOOP").count()
+}
+
+fn inlines_checksum(c: &str, id: u32) -> bool {
+    c.contains(&format!("static inline __attribute__((always_inline)) uint8_t mk_fn{id}("))
+}
+
+const CHECKSUM: &str = r#"
+fn transform(start: usize, end: usize, seed: u8) -> u8
+    requires start <= end
+{
+    let mut acc = seed;
+    let mut i = start;
+    while i < end invariant i <= end decreases end - i {
+        acc = (acc *% 3) +% (i as% u8);
+        i += 1;
+    }
+    acc
+}
+fn main() -> u8 {
+    let first = transform(1025, 1031, 7);
+    transform(8, 12, first)
+}
+"#;
+
+#[test]
+fn fixed_array_fields_and_literal_aliases_use_direct_subscripts() {
+    let source = r#"
+        struct Buffer { bytes: [u8; 3] }
+        fn transform(b: &mut Buffer, i: usize) -> u8 requires i < 3 {
+            let literal = 2usize;
+            let lane = literal;
+            b.bytes[lane] = b.bytes[i];
+            b.bytes[2]
+        }
+        fn main() -> u8 {
+            let mut b = Buffer { bytes: [5, 9, 11] };
+            transform(&mut b, 1)
+        }
+    "#;
+    let (release, _) = emit(source, Mode::Release);
+    assert_eq!(release.matches(".f0.data[2]").count(), 2);
+    assert_eq!(release.matches("% UINT64_C(3)").count(), 1);
+    assert_eq!(run(&compile(&release), "").status.code(), Some(9));
+    let (checked, _) = emit(source, Mode::Checked);
+    assert_eq!(checked.matches(".f0.data[2]").count(), 2);
+    assert_eq!(checked.lines().filter(|l| l.contains("mk_checked_fault(") && l.ends_with(", 101);")).count(), 1);
+    assert_eq!(run(&compile(&checked), "").status.code(), Some(9));
+}
+
+#[test]
+fn automatic_unroll_specializes_short_literal_ranges_only_in_release() {
+    let expected = (1025u32..1031).chain(8..12)
+        .fold(7u8, |acc, i| acc.wrapping_mul(3).wrapping_add(i as u8));
+    for mode in [Mode::Release, Mode::Checked] {
+        let (c, id) = emit(CHECKSUM, mode);
+        assert_eq!(unroll_hints(&c), usize::from(mode == Mode::Release));
+        assert_eq!(inlines_checksum(&c, id), mode == Mode::Release);
+        assert_eq!(run(&compile(&c), "").status.code(), Some(i32::from(expected)));
+    }
+}
+
+#[test]
+fn automatic_unroll_resolves_immutable_literal_aliases_at_calls() {
+    let replace_call = |bindings: &str| CHECKSUM.replace(
+        "transform(8, 12, first)",
+        &format!("{bindings} transform(lo, hi, first)"),
+    );
+    let constant = replace_call("let lo = 8usize; let stop = 12usize; let hi = stop;");
+    let (c, id) = emit(&constant, Mode::Release);
+    assert_eq!(unroll_hints(&c), 1);
+    assert!(inlines_checksum(&c, id));
+    let baseline = emit(CHECKSUM, Mode::Release).0;
+    let expected = run(&compile(&baseline), "").status.code();
+    assert_eq!(run(&compile(&c), "").status.code(), expected);
+
+    for bindings in [
+        "let lo = 8usize; let runtime = first as usize; let hi = runtime;",
+        "let lo = 8usize; let hi = if first < 15 { 12usize } else { 13usize };",
+        "let lo = 8usize; let mut stop = 12usize; stop += 1; let hi = stop;",
+        "let lo = 8usize; let mut stop = 12usize; update(&mut stop); let hi = stop;",
+    ] {
+        let source = format!("fn update(x: &mut usize) {{ x += 1; }}\n{}", replace_call(bindings));
+        let (c, id) = emit(&source, Mode::Release);
+        assert_eq!(unroll_hints(&c), 0, "{bindings}");
+        assert!(!inlines_checksum(&c, id), "{bindings}");
+    }
+}
+
+#[test]
+fn automatic_unroll_declines_open_or_unbounded_call_sites() {
+    let mutates_counter = CHECKSUM.replace("i += 1;", "bump(&mut i); i += 1;");
+    for source in [
+        CHECKSUM.replace("fn transform", "pub fn transform"),
+        CHECKSUM.replace("transform(8, 12, first)",
+                         "if first > 8 { transform(8, first as usize, first) } else { transform(8, 12, first) }"),
+        CHECKSUM.replace("1025, 1031", "1025, 1090"),
+        CHECKSUM.replace("i += 1;", "i += 2;"),
+        format!("fn bump(x: &mut usize) {{ x += 1; }}\n{mutates_counter}"),
+        // Three individually small ranges, exceeding the total expansion budget.
+        CHECKSUM.replace("let first = transform(1025, 1031, 7);",
+                         "let seed = transform(0, 64, 7); let first = transform(0, 64, seed);"),
+    ] {
+        let (c, id) = emit(&source, Mode::Release);
+        assert_eq!(unroll_hints(&c), 0, "{source}");
+        assert!(!inlines_checksum(&c, id), "{source}");
+    }
+}
+
+const LITERAL_CHECKSUM: &str = r#"
+pub fn transform(seed: u8) -> u8 {
+    let mut acc = seed;
+    let mut i = 2u8;
+    while i < 5 invariant i <= 5 decreases 5 - i {
+        acc = (acc *% 3) +% i;
+        i += 1;
+    }
+    acc
+}
+fn main() -> u8 { transform(7) }
+"#;
+
+#[test]
+fn automatic_unroll_hints_small_literal_loops_without_forcing_inlining() {
+    let expected = (2..5).fold(7u8, |acc, i| acc.wrapping_mul(3).wrapping_add(i));
+    for mode in [Mode::Release, Mode::Checked] {
+        let (c, id) = emit(LITERAL_CHECKSUM, mode);
+        assert_eq!(unroll_hints(&c), usize::from(mode == Mode::Release));
+        assert!(!inlines_checksum(&c, id));
+        assert_eq!(run(&compile(&c), "").status.code(), Some(i32::from(expected)));
+    }
+
+    let unused = LITERAL_CHECKSUM.replace("pub fn transform", "fn transform")
+        .replace("fn main() -> u8 { transform(7) }", "fn main() {}");
+    assert_eq!(unroll_hints(&emit(&unused, Mode::Release).0), 1);
+    let update = "acc = (acc *% 3) +% i;";
+    for source in [
+        LITERAL_CHECKSUM.replace("5", "80"),
+        LITERAL_CHECKSUM.replace(update, &update.repeat(10)),
+        LITERAL_CHECKSUM.replace(update, "let mut j = 0u8; while j < 2 invariant j <= 2 decreases 2 - j { acc = acc +% j; j += 1; }"),
+    ] {
+        assert_eq!(unroll_hints(&emit(&source, Mode::Release).0), 0, "{source}");
+    }
+}
+
 const HOST: &str = r#"
 static uint16_t dest[10];
 static void dump(void) {

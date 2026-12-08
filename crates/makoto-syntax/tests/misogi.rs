@@ -20,6 +20,14 @@ fn assert_formats(input: &str, expected: &str) {
 }
 
 #[test]
+fn unroll_formats_on_the_loop() {
+    assert_formats(
+        "fn f(){#[unroll]while true{}}",
+        "fn f() {\n    #[unroll]\n    while true {}\n}\n",
+    );
+}
+
+#[test]
 fn canonical_layout_of_functions() {
     assert_formats("fn   main( )->u8{let x=1;x}", "fn main() -> u8 {\n    let x = 1;\n    x\n}\n");
     assert_formats(

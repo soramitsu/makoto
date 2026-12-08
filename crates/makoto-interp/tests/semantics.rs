@@ -176,6 +176,99 @@ fn lengths_of_field_and_slice_loans_preserve_index_faults() {
     assert_eq!(fault_id(&run(&p, "read_field", &[arg, int(3, USIZE)])), "main::read_field#s0.bounds.1");
 }
 
+#[test]
+fn read_only_reborrow_preserves_snapshots_and_mutable_results() {
+    let mut pb = ProgramBuilder::new("t");
+    let slice = Ty::Slice(Box::new(Ty::Int(U8)));
+    let first = |id| s_index(s_view(s_local(id, slice.clone())), s_int(0));
+    let mut peek = FnBuilder::new("main", "peek", Ty::Int(U8));
+    let data = peek.param("data", slice.clone(), ParamMode::Ref);
+    peek.ensures(s_eq(s_result(Ty::Int(U8)), first(data)));
+    let i = peek.temp(Ty::Int(USIZE));
+    let value = peek.temp(Ty::Int(U8));
+    let peek = pb.add_fn(peek.finish(vec![
+        bounds_check(i, cint(0, USIZE), pl(data)),
+        let_(value, Rvalue::Load(pl_index(pl(data), i))), ret(copy(value)),
+    ]));
+
+    let mut replace = FnBuilder::new("main", "replace", Ty::Int(U8));
+    let data = replace.param("data", slice.clone(), ParamMode::RefMut);
+    replace.ensures(s_eq(s_result(Ty::Int(U8)), s_old(first(data))));
+    replace.ensures(s_eq(first(data), s_mint(9, U8)));
+    let before = replace.temp(Ty::Int(U8));
+    let j = replace.temp(Ty::Int(USIZE));
+    let replace = pb.add_fn(replace.finish(vec![
+        call(Some(before), peek, vec![Arg::Shared(pl(data))]),
+        bounds_check(j, cint(0, USIZE), pl(data)),
+        assign(pl_index(pl(data), j), cint(9, U8)), ret(copy(before)),
+    ]));
+    let mut forward = FnBuilder::new("main", "forward", Ty::Int(U8));
+    let data = forward.param("data", slice, ParamMode::RefMut);
+    let result = forward.temp(Ty::Int(U8));
+    pb.add_fn(forward.finish(vec![call(Some(result), replace, vec![Arg::Mut(pl(data))]), ret(copy(result))]));
+    let p = pb.finish();
+    let r = run(&p, "forward", &[Value::Array(vec![int(3, U8)])]);
+    assert_eq!(r.outcome, Outcome::Returned(int(3, U8)));
+    assert_eq!(r.referents, vec![Some(Value::Array(vec![int(9, U8)]))]);
+    assert_eq!((r.stats.held, r.stats.failed, r.stats.unknown, r.stats.ill_defined), (3, 0, 0, 0));
+    assert_eq!(fault_id(&run(&p, "forward", &[Value::Array(vec![])])), "main::peek#s0.bounds.1");
+}
+
+#[test]
+fn a_ghost_argument_observes_a_mutable_slices_entry_value() {
+    let mut pb = ProgramBuilder::new("t");
+    let mut check = FnBuilder::new("main", "check", Ty::Unit);
+    let original = check.param("original", Ty::Int(U8), ParamMode::Ghost);
+    check.requires(s_eq(check.var(original), s_mint(3, U8)));
+    let check = pb.add_fn(check.finish(vec![ret_unit()]));
+
+    let mut f = FnBuilder::new("main", "overwrite", Ty::Unit);
+    let data = f.param("data", Ty::Slice(Box::new(Ty::Int(U8))), ParamMode::RefMut);
+    let index = f.temp(Ty::Int(USIZE));
+    let old_first = s_old(s_index(s_view(f.var(data)), s_int(0)));
+    let overwrite = pb.add_fn(f.finish(vec![
+        bounds_check(index, cint(0, USIZE), pl(data)),
+        assign(pl_index(pl(data), index), cint(7, U8)),
+        if_(cbool(true), vec![call_ghost(None, check, vec![], vec![old_first])], vec![]),
+        ret_unit(),
+    ]));
+    let p = pb.finish();
+    for checking in [true, false] {
+        let runner = Interpreter::new(&p).unwrap().with_contract_checking(checking);
+        let r = runner.run_function(overwrite, &[Value::Array(vec![int(3, U8)])], &[], &mut Vec::new()).unwrap();
+        assert_eq!(r.outcome, Outcome::Returned(Value::Unit));
+        assert_eq!(r.referents, vec![Some(Value::Array(vec![int(7, U8)]))]);
+        assert_eq!((r.stats.held, r.stats.failed, r.stats.unknown, r.stats.ill_defined), (checking.into(), 0, 0, 0));
+    }
+}
+
+#[test]
+fn recursive_reborrow_measures_the_value_before_the_write() {
+    let mut pb = ProgramBuilder::new("t");
+    let id = pb.reserve_fn();
+    let mut f = FnBuilder::new("main", "drain", Ty::Unit);
+    let data = f.param("data", Ty::Slice(Box::new(Ty::Int(U8))), ParamMode::RefMut);
+    f.decreases(s_lift(s_index(s_view(f.var(data)), s_int(0))));
+    let i = f.temp(Ty::Int(USIZE));
+    let value = f.temp(Ty::Int(U8));
+    let done = f.temp(Ty::Bool);
+    let next = f.temp(Ty::Int(U8));
+    pb.define_fn(id, f.finish(vec![
+        bounds_check(i, cint(0, USIZE), pl(data)),
+        let_(value, Rvalue::Load(pl_index(pl(data), i))),
+        let_(done, bin(BinOp::Eq, copy(value), cint(0, U8))),
+        if_(copy(done), vec![ret_unit()], vec![]),
+        let_(next, bin(BinOp::Sub, copy(value), cint(1, U8))),
+        assign(pl_index(pl(data), i), copy(next)),
+        call(None, id, vec![Arg::Mut(pl(data))]), ret_unit(),
+    ]));
+    let p = pb.finish();
+    let r = run(&p, "drain", &[Value::Array(vec![int(3, U8)])]);
+    assert_eq!(r.outcome, Outcome::Returned(Value::Unit));
+    assert_eq!(r.referents, vec![Some(Value::Array(vec![int(0, U8)]))]);
+    assert_eq!((r.stats.held, r.stats.failed, r.stats.unknown, r.stats.ill_defined), (3, 0, 0, 0));
+}
+
 /// Write-back through two levels of `&mut` forwarding and a field loan.
 #[test]
 fn reference_write_back() {

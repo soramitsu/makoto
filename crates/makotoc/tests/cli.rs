@@ -271,6 +271,7 @@ fn usage_errors() {
     assert_eq!(makotoc(&[]).0, 2);
     assert_eq!(makotoc(&["frobnicate"]).0, 2);
     assert_eq!(makotoc(&["emit-c", "--pretty"]).0, 2);
+    assert_eq!(makotoc(&["emit-c", "--header", "--library-json"]).0, 2);
     let (code, _, err) = makotoc(&["check", "/nonexistent/package"]);
     assert_eq!(code, 1, "{err}");
 }
@@ -310,6 +311,21 @@ example select(0 => 4, 4, [7], Triple { a: 1, b: 2, c: 3 }) != Triple { a: 1, b:
         assert_eq!(status, 0, "{error}");
         let (status, header, error) = makotoc(&["emit-c", "--header", path]);
         assert_eq!(status, 0, "{error}");
+        let (status, combined, log) = makotoc(&["--message-format", "json", "emit-c", "--library-json", "--release", path]);
+        assert_eq!(status, 0, "{log}");
+        let artifacts: serde_json::Value = serde_json::from_slice(&combined).unwrap();
+        assert_eq!(artifacts["source"].as_str().unwrap().as_bytes(), c);
+        assert_eq!(artifacts["header"].as_str().unwrap().as_bytes(), header);
+        assert_eq!(log.matches("proof replay accepted all").count(), 1);
+        if name == "a-b" {
+            let (status, checked, error) = makotoc(&["emit-c", "--library", path]);
+            assert_eq!(status, 0, "{error}");
+            let (status, combined, error) = makotoc(&["emit-c", "--library-json", path]);
+            assert_eq!(status, 0, "{error}");
+            let artifacts: serde_json::Value = serde_json::from_slice(&combined).unwrap();
+            assert_eq!(artifacts["source"].as_str().unwrap().as_bytes(), checked);
+            assert_eq!(artifacts["header"].as_str().unwrap().as_bytes(), header);
+        }
         assert!(!String::from_utf8_lossy(&header).contains("hidden"));
         assert!(!String::from_utf8_lossy(&c).contains("int main("));
         fs::write(root.join(format!("{stem}.c")), c).unwrap();
@@ -344,7 +360,7 @@ int main(void) {
     let spec_path = root.join("a-b/src/m.spec.mkt");
     let invalid = fs::read_to_string(&spec_path).unwrap().replace("ensures result == input", "ensures false");
     fs::write(spec_path, invalid).unwrap();
-    for option in ["--header", "--library"] {
+    for option in ["--header", "--library", "--library-json"] {
         let (status, bytes, _) = makotoc(&["emit-c", option, root.join("a-b").to_str().unwrap()]);
         assert_ne!(status, 0);
         assert!(bytes.is_empty());
@@ -359,7 +375,7 @@ pub fn make() -> Field ensures result == expected();
 example make() == expected();
 example make() != Field { value: None };
 "#).unwrap();
-    for option in ["--header", "--library"] {
+    for option in ["--header", "--library", "--library-json"] {
         let (status, bytes, err) = makotoc(&["emit-c", option, pkg.to_str().unwrap()]);
         assert_eq!(status, 1, "{err}");
         assert!(bytes.is_empty());

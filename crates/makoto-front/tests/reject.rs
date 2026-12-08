@@ -435,6 +435,7 @@ fn totality() {
     rejects(&with_main("fn f(n: u8) -> u8 { if n == 0 { 0 } else { f(n - 1) } }"), RECURSION_WITHOUT_DECREASES);
     rejects(&with_main("fn f(n: u8) -> u8 decreases n { n }"), DECREASES_WITHOUT_RECURSION);
     ok(&with_main("fn f(n: u8) -> u8 decreases n { if n == 0 { 0 } else { f(n - 1) } }"));
+    rejects(&with_main("#[inline(always)] fn f(n: u8) -> u8 decreases n { if n == 0 { 0 } else { f(n - 1) } }"), RECURSIVE_INLINE);
     rejects(&with_main("fn f(n: u8) { g(n); }\nfn g(n: u8) { f(n); }"), UNSUPPORTED_MUTUAL_RECURSION);
     rejects(&with_main("spec fn a(n: int) -> int { b(n) }\nspec fn b(n: int) -> int { a(n) }"), UNSUPPORTED_MUTUAL_RECURSION);
     rejects(&with_main("lemma a(n: int) { b(n); }\nlemma b(n: int) { a(n); }"), UNSUPPORTED_MUTUAL_RECURSION);

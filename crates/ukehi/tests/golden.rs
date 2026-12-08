@@ -63,6 +63,25 @@ fn check(name: &str, p: &Program) {
 }
 
 #[test]
+fn large_bundle_retains_goal_order_and_first_print_error() {
+    let program = makoto_validate::samples::binary_search();
+    let mut obs = enumerate(&program).unwrap();
+    obs.list = obs.list.iter().cycle().take(513).cloned().collect();
+    for (i, obligation) in obs.list.iter_mut().enumerate() {
+        obligation.id = format!("goal-{i}");
+    }
+    assert_eq!(emit_with_jobs(&program, &obs, 4), emit(&program, &obs));
+
+    // Invalid binders in two different worker chunks must report the earlier goal.
+    for i in [158, 401] {
+        obs.list[i].goal.claim = term::Term::Var(u64::MAX);
+    }
+    let error = emit_with_jobs(&program, &obs, 4).unwrap_err();
+    assert_eq!(error, emit(&program, &obs).unwrap_err());
+    assert!(error[0].message.contains("goal-158"));
+}
+
+#[test]
 fn binary_search() {
     check("binary_search", &makoto_validate::samples::binary_search());
 }

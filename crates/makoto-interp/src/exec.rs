@@ -1,6 +1,6 @@
 //! Execution of Core statements (ch. 03 §4.2) and the dynamic contract checks.
 
-use crate::spec_eval::{coerce_obligations, same_modulo_spans, Env, Evaluator, Memo, Stop};
+use crate::spec_eval::{coerce_obligations, same_modulo_spans, Env, Evaluator, Memo, ResultValue, Stop};
 use crate::value::{
     arith, bitnot, cast, compare, fits, has_refinement, missing_refinements, neg, strip, to_exec, FaultClass, Slot,
     SpecValue, Value,
@@ -116,6 +116,8 @@ pub(crate) struct Machine<'p> {
     depth: u32,
     rec: Recorder,
     memo: Memo,
+    /// Computed on the first checked call with a mutable parameter.
+    mut_entry_needed: std::collections::BTreeMap<FnId, bool>,
 }
 
 /// Bind harness arguments to the parameters of `f`, validating their shapes.
@@ -223,9 +225,33 @@ fn is_aggregate(p: &Program, t: &Ty) -> bool {
     matches!(strip(p, t), Ty::Array(..) | Ty::Slice(_) | Ty::Struct(_) | Ty::Option(_))
 }
 
+fn uses_old(expr: &Spec) -> bool {
+    let mut found = false;
+    makoto_validate::build::visit_spec(expr, &mut |node| found |= matches!(node.kind, SpecKind::Old(_)));
+    found
+}
+
+/// Preconditions run before the body. Afterwards only an old-expression or
+/// a recursive call's entry measure can observe the original mutable value.
+/// Retain the snapshot for proof blocks, which can contain nested assertions.
+fn body_needs_entry(body: &[Stmt]) -> bool {
+    body.iter().any(|stmt| match &stmt.kind {
+        StmtKind::Ghost(_) => true,
+        StmtKind::While { head, body, invariants, decreases, .. } => {
+            invariants.iter().any(|c| uses_old(&c.prop)) || decreases.iter().any(uses_old)
+                || body_needs_entry(head) || body_needs_entry(body)
+        }
+        StmtKind::If { then_block, else_block, .. } => body_needs_entry(then_block) || body_needs_entry(else_block),
+        StmtKind::Switch { arms, .. } => arms.iter().any(|arm| body_needs_entry(&arm.body)),
+        StmtKind::Call { ghost_args, .. } => ghost_args.iter().any(uses_old),
+        StmtKind::Let { .. } | StmtKind::BoundsCheck { .. } | StmtKind::Assign { .. }
+        | StmtKind::Return { .. } | StmtKind::Unreachable => false,
+    })
+}
+
 impl<'p> Machine<'p> {
     pub(crate) fn new(p: &'p Program, limits: Limits, check: bool, coverage: Option<&'p crate::ExecutionCoverage>) -> Self {
-        Machine { p, limits, check, coverage, input: None, stream: None, out: Vec::new(), steps: 0, workspace_bytes: 0, depth: 0, rec: Recorder { max: limits.max_records, ..Recorder::default() }, memo: Memo::default() }
+        Machine { p, limits, check, coverage, input: None, stream: None, out: Vec::new(), steps: 0, workspace_bytes: 0, depth: 0, rec: Recorder { max: limits.max_records, ..Recorder::default() }, memo: Memo::default(), mut_entry_needed: Default::default() }
     }
 
     pub(crate) fn with_io(mut self, input: &'p mut (dyn Read + Send), output: &'p mut (dyn Write + Send)) -> Self {
@@ -280,8 +306,8 @@ impl<'p> Machine<'p> {
                     .params
                     .iter()
                     .enumerate()
-                    .map(|(k, prm)| match (prm.mode, finals.get(k)) {
-                        (ParamMode::RefMut, Some(Slot::Val(v))) => Some(v.clone()),
+                    .map(|(k, prm)| match prm.mode {
+                        ParamMode::RefMut => finals.get(k).and_then(Slot::value).cloned(),
                         _ => None,
                     })
                     .collect();
@@ -344,7 +370,7 @@ impl<'p> Machine<'p> {
 
     /// Execute a package-defined function on its parameter slots; returns the result and the
     /// final parameter slots.
-    fn call_function(&mut self, fid: FnId, params: Vec<Slot>) -> X<(Value, Vec<Slot>)> {
+    fn call_function(&mut self, fid: FnId, mut slots: Vec<Slot>) -> X<(Value, Vec<Slot>)> {
         let p = self.p;
         let Some(f) = p.fns.get(fid.index()) else { return internal("no such function") };
         let Some(body) = &f.body else { return internal(format!("{} has no body", f.name)) };
@@ -352,10 +378,23 @@ impl<'p> Machine<'p> {
             return Err(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));
         }
         self.depth += 1;
-        let nparams = params.len();
-        let mut slots = params.clone();
+        let nparams = slots.len();
+        let mut entry = Vec::new();
+        if self.check {
+            entry.reserve(nparams);
+            for (prm, slot) in f.params.iter().zip(&mut slots) {
+                if prm.mode == ParamMode::RefMut && matches!(slot.value(), Some(Value::Array(_) | Value::Struct(..))) {
+                    let needed = self.mut_entry_needed.entry(fid).or_insert_with(|| {
+                        !f.decreases.is_empty() || f.ensures.iter().any(|c| uses_old(&c.prop)) || body_needs_entry(body)
+                    });
+                    entry.push(if *needed { slot.snapshot() } else { Slot::Uninit });
+                } else {
+                    entry.push(slot.snapshot());
+                }
+            }
+        }
         slots.resize(f.locals.len(), Slot::Uninit);
-        let mut fr = Frame { fid, f, slots, entry: params, entry_measure: None };
+        let mut fr = Frame { fid, f, slots, entry, entry_measure: None };
         let flow = self.block(&mut fr, body)?;
         self.depth -= 1;
         match flow {
@@ -382,8 +421,8 @@ impl<'p> Machine<'p> {
     }
 
     fn slot_value<'a>(fr: &'a Frame, l: LocalId) -> X<&'a Value> {
-        match fr.slots.get(l.index()) {
-            Some(Slot::Val(v)) => Ok(v),
+        match fr.slots.get(l.index()).and_then(Slot::value) {
+            Some(v) => Ok(v),
             _ => internal(format!("{}: local #{} has no executable value", fr.f.name, l.0)),
         }
     }
@@ -392,9 +431,10 @@ impl<'p> Machine<'p> {
         match o {
             Operand::Copy(l) => Self::slot_value(fr, *l).cloned(),
             Operand::Move(l) => {
-                let v = Self::slot_value(fr, *l)?.clone();
-                fr.slots[l.index()] = Slot::Uninit;
-                Ok(v)
+                match fr.slots.get_mut(l.index()).and_then(Slot::take_value) {
+                    Some(v) => Ok(v),
+                    None => internal(format!("{}: local #{} has no executable value", fr.f.name, l.0)),
+                }
             }
             Operand::Const(c) => match c {
                 ConstVal::Unit => Ok(Value::Unit),
@@ -406,6 +446,21 @@ impl<'p> Machine<'p> {
                 ConstVal::Bytes(_) => internal("a byte string as an ordinary operand"),
             },
         }
+    }
+
+    /// Transfer between whole slots without materializing a private aggregate until a write.
+    fn operand_slot(&mut self, fr: &mut Frame, o: &Operand) -> X<Slot> {
+        let (Operand::Copy(l) | Operand::Move(l)) = o else {
+            return self.operand(fr, o).map(Slot::Val);
+        };
+        let Some(slot) = fr.slots.get_mut(l.index()).filter(|slot| slot.value().is_some()) else {
+            return internal(format!("{}: local #{} has no executable value", fr.f.name, l.0));
+        };
+        Ok(if matches!(o, Operand::Move(_)) {
+            std::mem::replace(slot, Slot::Uninit)
+        } else {
+            slot.snapshot()
+        })
     }
 
     fn operand_ty(fr: &Frame, o: &Operand) -> Ty {
@@ -469,7 +524,7 @@ impl<'p> Machine<'p> {
             *slot = Slot::Val(new);
             return Ok(());
         }
-        let Slot::Val(root) = slot else { return internal("store into an uninitialized root") };
+        let Some(root) = slot.value_mut() else { return internal("store into an uninitialized root") };
         let mut v: &mut Value = root;
         for (pr, ix) in pl.proj.iter().zip(idx) {
             v = match (pr, v, ix) {
@@ -495,9 +550,9 @@ impl<'p> Machine<'p> {
         }
     }
 
-    fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Value> {
+    fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot> {
         match rv {
-            Rvalue::Use(o) => self.operand(fr, o),
+            Rvalue::Use(o) => return self.operand_slot(fr, o),
             Rvalue::Coerce(o) => {
                 let from = Self::operand_ty(fr, o);
                 let v = self.operand(fr, o)?;
@@ -529,12 +584,22 @@ impl<'p> Machine<'p> {
                     }
                 }
             }
+            Rvalue::Binary { op: op @ (BinOp::Eq | BinOp::Ne), lhs, rhs } => {
+                let equal = match (lhs, rhs) {
+                    (Operand::Copy(left), Operand::Copy(right)) => {
+                        // Equality observes both values without consuming or modifying either slot.
+                        let a = Self::slot_value(fr, *left)?;
+                        let b = Self::slot_value(fr, *right)?;
+                        std::ptr::eq(a, b) || a == b
+                    }
+                    _ => self.operand(fr, lhs)? == self.operand(fr, rhs)?,
+                };
+                Ok(Value::Bool(if *op == BinOp::Eq { equal } else { !equal }))
+            }
             Rvalue::Binary { op, lhs, rhs } => {
                 let a = self.operand(fr, lhs)?;
                 let b = self.operand(fr, rhs)?;
                 match op {
-                    BinOp::Eq => Ok(Value::Bool(a == b)),
-                    BinOp::Ne => Ok(Value::Bool(a != b)),
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         let ((x, _), (y, _)) = (Self::int_of(&a)?, Self::int_of(&b)?);
                         Ok(Value::Bool(compare(*op, x, y)))
@@ -572,7 +637,7 @@ impl<'p> Machine<'p> {
             Rvalue::Some(o) => Ok(Value::Option(Some(Box::new(self.operand(fr, o)?)))),
             Rvalue::None => Ok(Value::Option(None)),
             Rvalue::Variant { ty, index } => Ok(Value::Enum(*ty, *index)),
-        }
+        }.map(Slot::Val)
     }
 
     fn stmt(&mut self, fr: &mut Frame<'p>, s: &'p Stmt) -> X<Flow> {
@@ -581,8 +646,7 @@ impl<'p> Machine<'p> {
         }
         match &s.kind {
             StmtKind::Let { dst, rv } => {
-                let v = self.rvalue(fr, s, *dst, rv)?;
-                fr.slots[dst.index()] = Slot::Val(v);
+                fr.slots[dst.index()] = self.rvalue(fr, s, *dst, rv)?;
                 Ok(Flow::Normal)
             }
             StmtKind::BoundsCheck { dst, index, place } => {
@@ -595,8 +659,14 @@ impl<'p> Machine<'p> {
                 Ok(Flow::Normal)
             }
             StmtKind::Assign { place, src } => {
-                let v = self.operand(fr, src)?;
-                Self::write_place(fr, place, v)?;
+                if place.proj.is_empty() {
+                    let value = self.operand_slot(fr, src)?;
+                    let Some(dst) = fr.slots.get_mut(place.local.index()) else { return internal("no such local") };
+                    *dst = value;
+                } else {
+                    let v = self.operand(fr, src)?;
+                    Self::write_place(fr, place, v)?;
+                }
                 Ok(Flow::Normal)
             }
             StmtKind::Call { dst, callee, args, ghost_args } => {
@@ -620,7 +690,7 @@ impl<'p> Machine<'p> {
                 }
                 internal("no switch arm matches")
             }
-            StmtKind::While { head, cond, invariants, decreases, body } => {
+            StmtKind::While { head, cond, invariants, decreases, body, .. } => {
                 self.run_loop(fr, s, head, cond, invariants, decreases, body)
             }
             StmtKind::Return { value } => {
@@ -711,15 +781,43 @@ impl<'p> Machine<'p> {
 
     /// The checks at a `Return` (ch. 04 §2.5): every `ensures` clause, then the result and
     /// `&mut` referents of aggregate types containing a refinement.
-    fn check_return(&mut self, fr: &Frame<'p>, s: &Stmt, v: &Value) {
+    fn check_return(&mut self, fr: &mut Frame<'p>, s: &Stmt, v: &Value) {
+        let f = fr.f;
+        let converted = std::cell::OnceCell::new();
+        let result = ResultValue::Executable(v, &converted);
+        let mut r = if f.ensures.is_empty() {
+            0
+        } else {
+            self.check_postconditions(fr, s, result)
+        };
+        let mut wf_checks: Vec<(SpecValue, Ty)> = Vec::new();
+        if is_aggregate(self.p, &f.ret) && has_refinement(self.p, &f.ret) {
+            wf_checks.push((result.specification().clone(), f.ret.clone()));
+        }
+        for (k, prm) in f.params.iter().enumerate() {
+            let ty = &f.locals[k].ty;
+            if prm.mode == ParamMode::RefMut && is_aggregate(self.p, ty) && has_refinement(self.p, ty) {
+                if let Some(x) = fr.slots[k].value() {
+                    wf_checks.push((x.to_spec(), ty.clone()));
+                }
+            }
+        }
+        for (x, ty) in wf_checks {
+            r += 1;
+            let res = self.ev().wf(&x, &ty);
+            let id = CheckId { item: f.name.clone(), loc: CheckLoc::Site(s.site), class: CheckClass::Refinement, ordinal: r };
+            self.rec.check(id, s.span, res, true);
+        }
+    }
+
+    fn check_postconditions(&mut self, fr: &mut Frame<'p>, s: &Stmt, result: ResultValue<'_>) -> u32 {
         let f = fr.f;
         let n = f.params.len();
         let mut view = vec![Slot::Uninit; n];
         for (k, prm) in f.params.iter().enumerate() {
-            view[k] = if prm.mode == ParamMode::RefMut { fr.slots[k].clone() } else { fr.entry[k].clone() };
+            view[k] = if prm.mode == ParamMode::RefMut { fr.slots[k].snapshot() } else { fr.entry[k].clone() };
         }
-        let result = v.to_spec();
-        let env = Env::new(&view, Some(&fr.entry)).with_result(&result);
+        let env = Env::new(&view, Some(&fr.entry)).with_result(result);
         // Each `ensures` clause; an expanded refinement clause identical to one already raised
         // at this `Return` is raised once (ch. 04 §2.5).
         let (mut post, mut r) = (0u32, 0u32);
@@ -740,24 +838,7 @@ impl<'p> Machine<'p> {
             let id = CheckId { item: f.name.clone(), loc: CheckLoc::Site(s.site), class, ordinal };
             self.rec.check(id, c.span, res, true);
         }
-        let mut wf_checks: Vec<(SpecValue, Ty)> = Vec::new();
-        if is_aggregate(self.p, &f.ret) && has_refinement(self.p, &f.ret) {
-            wf_checks.push((result.clone(), f.ret.clone()));
-        }
-        for (k, prm) in f.params.iter().enumerate() {
-            let ty = &f.locals[k].ty;
-            if prm.mode == ParamMode::RefMut && is_aggregate(self.p, ty) && has_refinement(self.p, ty) {
-                if let Slot::Val(x) = &fr.slots[k] {
-                    wf_checks.push((x.to_spec(), ty.clone()));
-                }
-            }
-        }
-        for (x, ty) in wf_checks {
-            r += 1;
-            let res = self.ev().wf(&x, &ty);
-            let id = CheckId { item: f.name.clone(), loc: CheckLoc::Site(s.site), class: CheckClass::Refinement, ordinal: r };
-            self.rec.check(id, s.span, res, true);
-        }
+        r
     }
 
     fn call(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: Option<LocalId>, callee: &Callee, args: &[Arg], ghost_args: &[Spec]) -> X<()> {
@@ -784,7 +865,7 @@ impl<'p> Machine<'p> {
                 Slot::GhostUnknown("contracts are not checked".into())
             });
         }
-        // Value arguments and loans, in order (copy-in).
+        // Evaluate value arguments and acquire loans in source order.
         let mut params: Vec<Slot> = Vec::with_capacity(target.params.len());
         let mut writeback: Vec<(usize, &Place)> = Vec::new();
         let initial_workspace = self.workspace_bytes;
@@ -800,11 +881,23 @@ impl<'p> Machine<'p> {
                         }
                         Slot::Val(Value::Array(vec![Value::Int(0, IntTy::U8); *n as usize]))
                     }
-                    Some(Arg::Value(o)) => Slot::Val(self.operand(fr, o)?),
+                    Some(Arg::Value(o)) => self.operand_slot(fr, o)?,
+                    Some(Arg::Shared(pl)) if pl.proj.is_empty() => {
+                        match fr.slots.get_mut(pl.local.index()).and_then(Slot::shared_loan) {
+                            Some(slot) => slot,
+                            None => return internal(format!("{}: local #{} has no executable value", fr.f.name, pl.local.0)),
+                        }
+                    }
                     Some(Arg::Shared(pl)) => Slot::Val(Self::read_place(fr, pl)?),
                     Some(Arg::Mut(pl)) => {
                         writeback.push((k, pl));
-                        Slot::Val(Self::read_place(fr, pl)?)
+                        if pl.proj.is_empty() {
+                            // Validation makes this root exclusive for the duration of the call.
+                            Self::slot_value(fr, pl.local)?;
+                            std::mem::replace(&mut fr.slots[pl.local.index()], Slot::Uninit)
+                        } else {
+                            Slot::Val(Self::read_place(fr, pl)?)
+                        }
                     }
                     None => return internal("missing argument"),
                 },
@@ -823,11 +916,15 @@ impl<'p> Machine<'p> {
         }
         let result = self.call_function(*fid, params);
         self.workspace_bytes = initial_workspace;
-        let (v, finals) = result?;
+        let (v, mut finals) = result?;
         for (k, pl) in writeback {
-            match finals.get(k) {
-                Some(Slot::Val(x)) => Self::write_place(fr, pl, x.clone())?,
-                _ => return internal("a &mut referent has no value at return"),
+            let Some(value) = finals.get(k).and_then(Slot::value) else {
+                return internal("a &mut referent has no value at return");
+            };
+            if pl.proj.is_empty() {
+                fr.slots[pl.local.index()] = std::mem::replace(&mut finals[k], Slot::Uninit);
+            } else {
+                Self::write_place(fr, pl, value.clone())?;
             }
         }
         if let Some(d) = dst {
@@ -1167,7 +1264,7 @@ impl<'p> Machine<'p> {
             .collect();
         let unit = SpecValue::Unit;
         let result = outcome.as_ref().unwrap_or(&unit);
-        let env = Env::new(&fin, Some(&entry)).with_result(result);
+        let env = Env::new(&fin, Some(&entry)).with_result(ResultValue::Specification(result));
         let props: Vec<&Spec> = f.ensures.iter().map(|c| &c.prop).collect();
         let r = Evaluator::new(p, limits).conjunction(&env, &props);
         let n = f.requires.len() as u32 + 2;
@@ -1219,6 +1316,94 @@ impl<'p> Machine<'p> {
 mod place_tests {
     use super::*;
     use makoto_validate::build::{pl_field, pl_index, ret_unit, FnBuilder};
+
+    #[test]
+    fn executable_equality_preserves_borrowed_and_consumed_operands() {
+        use makoto_validate::build::ProgramBuilder;
+        let program = ProgramBuilder::new("equality").finish();
+        let f = FnBuilder::new("main", "compare", Ty::Unit).finish(vec![ret_unit()]);
+        let mut machine = Machine::new(&program, Limits::default(), true, None);
+        let data = |bits: &[bool]| Value::Struct(TypeId(0), vec![Value::Array(bits.iter().copied().map(Value::Bool).collect())]);
+        let mut source = Slot::Val(data(&[true, false, true]));
+        let snapshot = source.snapshot();
+        let mut fr = Frame {
+            fid: FnId(0), f: &f, entry: vec![], entry_measure: None,
+            slots: vec![source, snapshot, Slot::Val(data(&[true, false, true])),
+                        Slot::Val(data(&[false, false, true])), Slot::Val(data(&[true, false, false])), Slot::Uninit],
+        };
+        fn cmp<'p>(m: &mut Machine<'p>, fr: &mut Frame<'p>, op: BinOp, lhs: Operand, rhs: Operand) -> X<Value> {
+            m.rvalue(fr, &ret_unit(), LocalId(0), &Rvalue::Binary { op, lhs, rhs })
+                .map(|mut slot| slot.take_value().unwrap())
+        }
+        let c = |i| Operand::Copy(LocalId(i));
+        for (left, right, equal) in [(0, 0, true), (0, 1, true), (0, 2, true), (0, 3, false), (0, 4, false)] {
+            for (op, expected) in [(BinOp::Eq, equal), (BinOp::Ne, !equal)] {
+                assert!(matches!(cmp(&mut machine, &mut fr, op, c(left), c(right)), Ok(Value::Bool(x)) if x == expected));
+            }
+        }
+        assert!(std::ptr::eq(fr.slots[0].value().unwrap(), fr.slots[1].value().unwrap()));
+        // A write after the comparison must still detach from the other shared slot.
+        *fr.slots[0].value_mut().unwrap() = data(&[]);
+        assert!(matches!(cmp(&mut machine, &mut fr, BinOp::Ne, c(0), c(1)), Ok(Value::Bool(true))));
+        assert!(matches!(cmp(&mut machine, &mut fr, BinOp::Eq, c(5), c(8)), Err(Abort::Internal(m)) if m.contains("local #5")));
+        assert!(matches!(cmp(&mut machine, &mut fr, BinOp::Eq, c(0), c(5)), Err(Abort::Internal(m)) if m.contains("local #5")));
+        let yes = Operand::Const(ConstVal::Bool(true));
+        assert!(matches!(cmp(&mut machine, &mut fr, BinOp::Eq, yes.clone(), yes), Ok(Value::Bool(true))));
+        let moved = Operand::Move(LocalId(2));
+        assert!(matches!(cmp(&mut machine, &mut fr, BinOp::Eq, moved, c(2)), Err(Abort::Internal(m)) if m.contains("local #2")));
+        assert_eq!(fr.slots[2], Slot::Uninit);
+    }
+
+    #[test]
+    fn whole_local_copy_and_move_preserve_aggregate_snapshots() {
+        use makoto_validate::build::{assign, copy, let_, mov, pl, use_, ProgramBuilder};
+        let program = ProgramBuilder::new("transfer").finish();
+        let f = FnBuilder::new("main", "copy", Ty::Unit).finish(vec![ret_unit()]);
+        let mut machine = Machine::new(&program, Limits::default(), true, None);
+        let (src, dst, moved, index) = (LocalId(0), LocalId(1), LocalId(2), LocalId(3));
+        let packet = || Value::Struct(TypeId(0), vec![Value::Array(vec![Value::Bool(true)])]);
+        let mut fr = Frame {
+            fid: FnId(0), f: &f, entry: vec![], entry_measure: None,
+            slots: vec![Slot::Val(packet()), Slot::Uninit, Slot::Uninit, Slot::Val(Value::int(0, IntTy::Usize))],
+        };
+        let copy_let = let_(dst, use_(copy(src)));
+        let move_assign = assign(pl(moved), mov(dst));
+        let self_assign = assign(pl(src), copy(src));
+        for statement in [&copy_let, &move_assign, &self_assign] {
+            assert!(matches!(machine.stmt(&mut fr, statement), Ok(Flow::Normal)));
+        }
+        assert_eq!(fr.slots[dst.index()], Slot::Uninit);
+        assert!(std::ptr::eq(fr.slots[src.index()].value().unwrap(), fr.slots[moved.index()].value().unwrap()));
+        let cell = pl_index(pl_field(moved, &[0]), index);
+        assert!(Machine::write_place(&mut fr, &cell, Value::Bool(false)).is_ok());
+        assert_eq!(fr.slots[src.index()].value(), Some(&packet()));
+        assert_eq!(Machine::read_place(&fr, &cell).ok(), Some(Value::Bool(false)));
+        for invalid in [Slot::Uninit, Slot::Ghost(SpecValue::Bool(true))] {
+            fr.slots[dst.index()] = invalid.clone();
+            for op in [copy(dst), mov(dst)] {
+                assert!(matches!(machine.operand_slot(&mut fr, &op), Err(Abort::Internal(m)) if m.contains("local #1")));
+            }
+            assert_eq!(fr.slots[dst.index()], invalid);
+        }
+    }
+
+    #[test]
+    fn projected_write_preserves_earlier_shared_loans() {
+        let f = FnBuilder::new("main", "test", Ty::Unit).finish(vec![ret_unit()]);
+        let mut root = Slot::Val(Value::Struct(TypeId(0), vec![Value::Array(vec![Value::Bool(true)])]));
+        let first = root.shared_loan().unwrap();
+        let second = root.shared_loan().unwrap();
+        assert!(std::ptr::eq(first.value().unwrap(), second.value().unwrap()));
+        let mut fr = Frame {
+            fid: FnId(0), f: &f, entry: vec![first.clone()], entry_measure: None,
+            slots: vec![root, Slot::Val(Value::int(0, IntTy::Usize))],
+        };
+        let cell = pl_index(pl_field(LocalId(0), &[0]), LocalId(1));
+        assert!(Machine::write_place(&mut fr, &cell, Value::Bool(false)).is_ok());
+        assert_eq!(Machine::read_place(&fr, &cell).ok(), Some(Value::Bool(false)));
+        assert_eq!(first.value(), Some(&Value::Struct(TypeId(0), vec![Value::Array(vec![Value::Bool(true)])])));
+        assert!(std::ptr::eq(first.value().unwrap(), fr.entry[0].value().unwrap()));
+    }
 
     #[test]
     fn malformed_projections_keep_the_same_read_and_length_errors() {

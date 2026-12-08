@@ -3,7 +3,7 @@
 use crate::defs::{self, GOALS_FOOTER, GOALS_PROLOGUE};
 use crate::model::*;
 use crate::names::{self, U_PRINT};
-use crate::term::{carrier_text, goal_statement, Bv, Term};
+use crate::term::{carrier_text, goal_statement_parts};
 use makoto_base::{digest, to_canonical, Diagnostic, Digest, DigestKind};
 use makoto_core::*;
 use serde_json::{json, Value};
@@ -141,39 +141,50 @@ pub fn emit(p: &Program, obs: &Obligations) -> Result<LeanBundle, Vec<Diagnostic
 
 /// As [`emit`], with an explicit prelude digest.
 pub fn emit_with_prelude(p: &Program, obs: &Obligations, prelude: &Digest) -> Result<LeanBundle, Vec<Diagnostic>> {
+    emit_bundle(p, obs, prelude, 1)
+}
+
+/// Generate the bundle using up to `jobs` workers for independent goal statements.
+pub fn emit_with_jobs(p: &Program, obs: &Obligations, jobs: usize) -> Result<LeanBundle, Vec<Diagnostic>> {
+    emit_bundle(p, obs, &prelude_digest(), jobs)
+}
+
+fn emit_bundle(p: &Program, obs: &Obligations, prelude: &Digest, jobs: usize) -> Result<LeanBundle, Vec<Diagnostic>> {
     let defs = defs::defs_text(p).map_err(|d| vec![d])?;
     let definitions = definitions_digest(&defs);
-    let mut blocks = Vec::new();
-    let mut goal_names = Vec::new();
-    for (i, o) in obs.list.iter().enumerate() {
-        let n = i + 1;
-        let g = &o.goal;
-        let binders: Vec<(Bv, crate::term::Carrier)> = g.binders.iter().map(|b| (b.bv.clone(), b.carrier.clone())).collect();
-        let hyps: Vec<Term> = g.hyps.iter().map(|h| h.term.clone()).collect();
-        let (statement, names) = goal_statement(&binders, &hyps, &g.claim).map_err(|e| {
-            vec![Diagnostic::error(U_PRINT, o.span, format!("goal `{}` could not be printed: {}", o.id, e.0))]
-        })?;
-        let mut block = format!("def G{n} : Prop :=\n");
-        for line in statement.split('\n') {
-            block.push_str("  ");
-            block.push_str(line);
-            block.push('\n');
-        }
-        blocks.push(block);
-        goal_names.push(GoalName {
-            number: n,
-            lean_name: format!("MakotoPkg.Goals.G{n}"),
-            id: o.id.clone(),
-            digest: goal_digest(prelude, &definitions, &statement),
-            statement,
-            binders: names
-                .into_iter()
-                .zip(&g.binders)
-                .map(|(name, b)| (name, carrier_text(&b.carrier), b.source.clone()))
-                .collect(),
-            hypotheses: g.hyps.iter().enumerate().map(|(k, h)| (format!("h{}", k + 1), h.origin.clone())).collect(),
-        });
-    }
+    let render = |start: usize, chunk: &[Obligation]| -> Result<Vec<GoalName>, Vec<Diagnostic>> {
+        chunk.iter().enumerate().map(|(i, o)| render_goal(start + i + 1, o, prelude, &definitions)).collect()
+    };
+    // For small bundles thread startup costs more than printing. Limit simultaneous
+    // printers as each holds the statement and its canonical digest input in memory.
+    let obligations = obs.list.as_slice();
+    let workers = jobs.min(4).min(obligations.len().div_ceil(128));
+    let goal_names = if workers <= 1 {
+        render(0, obligations)?
+    } else {
+        let width = obligations.len().div_ceil(workers);
+        std::thread::scope(|scope| -> Result<_, Vec<Diagnostic>> {
+            let (first, rest) = obligations.split_at(width);
+            let pending: Vec<_> = rest.chunks(width).enumerate().map(|(i, chunk)| {
+                let start = (i + 1) * width;
+                // The printer recurses through nested terms.
+                let handle = std::thread::Builder::new().stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || render(start, chunk));
+                (start, chunk, handle)
+            }).collect();
+            let mut names = render(0, first)?;
+            // Joining in source order also preserves which diagnostic is reported first.
+            for (start, chunk, handle) in pending {
+                let part = match handle {
+                    Ok(worker) => worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                    Err(_) => render(start, chunk),
+                };
+                names.extend(part?);
+            }
+            Ok(names)
+        })?
+    };
+    let blocks = goal_names.iter().map(goal_block).collect::<Vec<_>>();
     let goals = defs::module(GOALS_PROLOGUE, &blocks, GOALS_FOOTER);
     Ok(LeanBundle {
         defs,
@@ -182,6 +193,28 @@ pub fn emit_with_prelude(p: &Program, obs: &Obligations, prelude: &Digest) -> Re
         goal_names,
         prelude_digest: *prelude,
         definitions_digest: definitions,
+    })
+}
+
+fn render_goal(n: usize, o: &Obligation, prelude: &Digest, definitions: &Digest) -> Result<GoalName, Vec<Diagnostic>> {
+    let g = &o.goal;
+    let binders = g.binders.iter().map(|b| (&b.bv, &b.carrier));
+    let hyps = g.hyps.iter().map(|h| &h.term);
+    let (statement, names) = goal_statement_parts(binders, hyps, &g.claim).map_err(|e| {
+        vec![Diagnostic::error(U_PRINT, o.span, format!("goal `{}` could not be printed: {}", o.id, e.0))]
+    })?;
+    Ok(GoalName {
+        number: n,
+        lean_name: format!("MakotoPkg.Goals.G{n}"),
+        id: o.id.clone(),
+        digest: goal_digest(prelude, definitions, &statement),
+        statement,
+        binders: names
+            .into_iter()
+            .zip(&g.binders)
+            .map(|(name, b)| (name, carrier_text(&b.carrier), b.source.clone()))
+            .collect(),
+        hypotheses: g.hyps.iter().enumerate().map(|(k, h)| (format!("h{}", k + 1), h.origin.clone())).collect(),
     })
 }
 

@@ -342,6 +342,9 @@ fn check_call_graphs(env: &mut Env, fns: &[Func], spec_fns: &[SpecFn], lemmas: &
         .collect();
     for (i, f) in fns.iter().enumerate() {
         let recursive = edges[i].contains(&i);
+        if recursive && f.inline_always {
+            env.err(codes::RECURSIVE_INLINE, f.span, format!("`#[inline(always)]` requires a nonrecursive function, but `{}` calls itself", f.name));
+        }
         if recursive && f.decreases.is_empty() {
             env.err(codes::RECURSION_WITHOUT_DECREASES, f.span, format!("`{}` calls itself and needs a `decreases` measure", f.name));
         }

@@ -95,10 +95,11 @@ fn predicate(f: &Func) -> bool {
     slices == 1
 }
 
-// Length temporaries can be initialized in a loop. A single immutable Core definition
-// always denotes the same length here because a slice formal cannot be rebound.
-fn inputs<'a>(f: &Func, body: &'a Block) -> Inputs<'a> {
-    type Producers<'a> = BTreeMap<LocalId, Option<&'a Rvalue>>;
+/// A missing key is a local that is never written. A present, empty entry
+/// represents a mutable or ambiguous definition and cannot be followed.
+pub(super) type Producers<'a> = BTreeMap<LocalId, Option<&'a Rvalue>>;
+
+pub(super) fn immutable_producers<'a>(f: &Func, body: &'a Block) -> Producers<'a> {
     fn visit<'a>(body: &'a Block, defs: &mut Producers<'a>) {
         for stmt in body {
             match &stmt.kind {
@@ -150,6 +151,18 @@ fn inputs<'a>(f: &Func, body: &'a Block) -> Inputs<'a> {
 
     let mut defs = Producers::new();
     visit(body, &mut defs);
+    for (id, value) in &mut defs {
+        if f.locals[id.index()].mutable {
+            *value = None;
+        }
+    }
+    defs
+}
+
+// Length temporaries can be initialized in a loop. A single immutable Core definition
+// always denotes the same length here because a slice formal cannot be rebound.
+fn inputs<'a>(f: &Func, body: &'a Block) -> Inputs<'a> {
+    let defs = immutable_producers(f, body);
     let mut roots = BTreeMap::new();
     for p in &f.params {
         if defs.contains_key(&p.local) {
@@ -172,13 +185,7 @@ fn inputs<'a>(f: &Func, body: &'a Block) -> Inputs<'a> {
     }
     let defs: BTreeMap<_, _> = defs
         .into_iter()
-        .filter_map(|(id, rv)| {
-            if f.locals[id.index()].mutable {
-                None
-            } else {
-                Some((id, rv?))
-            }
-        })
+        .filter_map(|(id, rv)| Some((id, rv?)))
         .collect();
     // Top-level unique initialization ensures the allocated bytes have one
     // value for the entire live interval. A second producer, a mutable loan,

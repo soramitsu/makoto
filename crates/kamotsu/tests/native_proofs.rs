@@ -408,13 +408,27 @@ fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifa
     assert!(strict.has_error("O0913"), "{}", strict.summary());
 
     let mut artifact = fs::read(pkg.join(executable)).unwrap();
+    if matches!(released, Artifact::Library(_)) {
+        assert_eq!(ofuda["core"], json!(digest(DigestKind::Core, &artifact)));
+    }
     artifact.push(0);
-    fs::write(pkg.join("changed-artifact"), artifact).unwrap();
+    fs::write(pkg.join("changed-artifact"), &artifact).unwrap();
     let changed = without_lean(pkg, &["verify", cert, "changed-artifact"]);
     assert_eq!(changed.code, 1, "{}", changed.summary());
     assert!(changed.has_error("K0403"), "{}", changed.summary());
 
-    if matches!(released, Artifact::Executable) {
+    if matches!(released, Artifact::Library(_)) {
+        // A receipt and artifact agreeing with one another must still match the source Core.
+        let mut forged = ofuda.clone();
+        forged["core"] = json!(digest(DigestKind::Core, &artifact));
+        forged["artifact"]["digest"] = json!(digest(DigestKind::Artifact, &artifact));
+        forged["artifact"]["size"] = json!(artifact.len());
+        fs::write(pkg.join("forged.ofuda"), to_canonical(&forged).unwrap()).unwrap();
+        let refused = without_lean(pkg, &["verify", "forged.ofuda", "changed-artifact"]);
+        assert_eq!(refused.code, 1, "{}", refused.summary());
+        assert!(refused.has_error("O0701"), "{}", refused.summary());
+        assert!(refused.summary().contains("field `core` differs"), "{}", refused.summary());
+    } else {
         let output = std::process::Command::new(executable).output().unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"true 70 50\nfalse 70 50\nfalse 70 18446744073709551614\n");

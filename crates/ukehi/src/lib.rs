@@ -42,7 +42,7 @@ pub mod term;
 pub use countdown::Countdowns;
 pub use datatype::Datatypes;
 pub use emit::{
-    base_digest, definitions_digest, emit, emit_with_prelude, goal_digest, prelude_digest, prelude_digest_of,
+    base_digest, definitions_digest, emit, emit_with_jobs, emit_with_prelude, goal_digest, prelude_digest, prelude_digest_of,
     support_digest, GoalName, LeanBundle, NameMap, LEAN_OPTIONS, PRELUDE_LEAN, RULE_VERSION,
 };
 pub use enumerate::enumerate;

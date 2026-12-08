@@ -89,9 +89,11 @@ pub fn digest(kind: DigestKind, bytes: &[u8]) -> Digest {
 
 impl Digest {
     pub fn to_hex(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut s = String::with_capacity(64);
         for b in self.0 {
-            s.push_str(&format!("{b:02x}"));
+            s.push(char::from(HEX[usize::from(b >> 4)]));
+            s.push(char::from(HEX[usize::from(b & 15)]));
         }
         s
     }
@@ -177,6 +179,15 @@ mod tests {
         h.update(b"makoto.goal.v1\0hello");
         let expect: [u8; 32] = h.finalize().into();
         assert_eq!(digest(DigestKind::Goal, b"hello").0, expect);
+    }
+
+    #[test]
+    fn renders_every_byte_in_lowercase_hex() {
+        for group in 0..8 {
+            let bytes = std::array::from_fn(|i| (32 * group + i) as u8);
+            let expected: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(Digest(bytes).to_hex(), expected);
+        }
     }
 
     #[test]

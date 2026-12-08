@@ -336,7 +336,7 @@ impl Printer {
                 let mut v = vec![self.expr(&w.cond)];
                 self.clauses(&w.clauses, &mut v);
                 v.push(self.block(&w.body));
-                self.list("while", s.span, v)
+                self.list(if w.unroll { "unroll-while" } else { "while" }, s.span, v)
             }
             StmtKind::Return(e) => self.list("return", s.span, e.iter().map(|e| self.expr(e)).collect()),
             StmtKind::Assert(a) => self.assert(a, s.span),

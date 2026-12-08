@@ -520,6 +520,7 @@ pub(crate) fn lower_fn(env: &mut Env, idx: usize) -> R<(Func, FnFacts)> {
         name: qname,
         public: sig.public,
         test: sig.test,
+        inline_always: imp_src.item.attrs.iter().any(|a| a.name.name == "inline"),
         params,
         ret: sig.ret.clone(),
         locals,

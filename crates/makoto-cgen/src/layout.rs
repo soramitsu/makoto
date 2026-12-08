@@ -158,6 +158,33 @@ impl<'a> Layout<'a> {
         }
     }
 
+    fn array_equality(&mut self, element: &Ty, len: u32, span: Span) -> GenResult<String> {
+        let scalar = match element.base(self.program) {
+            Ty::Bool => Some((8, "")),
+            Ty::Int(t) => Some((t.bits(), "")),
+            Ty::Enum(_) => Some((32, ".tag")),
+            _ => None,
+        };
+        if let Some((bits, field)) = scalar {
+            // Separate the statically known tail so every main-loop reduction has
+            // a constant width. Read values through their declared element type.
+            let lanes = 128 / bits;
+            let end = len - len % lanes;
+            if end != 0 {
+                let tail = if end == len {
+                    String::new()
+                } else {
+                    format!("for (size_t i = {end}; i < {len}; ++i) {{ if (a->data[i]{field} != b->data[i]{field}) return 0; }}\n    ")
+                };
+                return Ok(format!(
+                    "for (size_t i = 0; i < {end}; i += {lanes}) {{\n        uint{bits}_t diff = 0;\n        for (size_t j = 0; j < {lanes}; ++j) {{\n            diff |= a->data[i + j]{field} ^ b->data[i + j]{field};\n        }}\n        if (diff) return 0;\n    }}\n    {tail}return 1;"
+                ));
+            }
+        }
+        let same = self.equality(element, "a->data[i]", "b->data[i]", span)?;
+        Ok(format!("for (size_t i = 0; i < {len}; ++i) {{ if (!{same}) return 0; }}\n    return 1;"))
+    }
+
     // Only aggregate comparisons need helpers. Inline scalar comparisons never touch
     // padding. For a None, short-circuit before observing the payload.
     pub fn equality(&mut self, ty: &Ty, a: &str, b: &str, span: Span) -> GenResult<String> {
@@ -176,10 +203,7 @@ impl<'a> Layout<'a> {
         if self.equalities.insert(name.clone()) {
             let body = match ty {
                 Ty::Array(_, 0) => "(void)a; (void)b; return 1;".to_owned(),
-                Ty::Array(elem, n) => {
-                    let same = self.equality(elem, "a->data[i]", "b->data[i]", span)?;
-                    format!("for (size_t i = 0; i < {n}; ++i) {{ if (!{same}) return 0; }}\n    return 1;")
-                }
+                Ty::Array(elem, n) => self.array_equality(elem, *n, span)?,
                 Ty::Option(payload) => {
                     let same = self.equality(payload, "a->value", "b->value", span)?;
                     format!("return a->tag == b->tag && (!a->tag || {same});")

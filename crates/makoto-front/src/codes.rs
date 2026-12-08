@@ -246,6 +246,8 @@ pub const BAD_TEST: &str = "E0771";
 /// arguments, a misplaced or missing `before => after`, or a missing or forbidden outcome
 /// (ch. 02 §10.2).
 pub const BAD_EXAMPLE: &str = "E0772";
+/// A recursive function marked `#[inline(always)]`.
+pub const RECURSIVE_INLINE: &str = "E0773";
 
 // ---------------------------------------------------------------------------------------------
 // Outside the 0.1 profile

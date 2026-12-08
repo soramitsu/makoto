@@ -82,7 +82,7 @@ fn to_diagnostics(items: Vec<Diagnostic>) -> Diagnostics {
 pub fn generate_goals(pkg: &Package) -> Result<Generated, Diagnostics> {
     let program = pkg.program();
     let obligations = ukehi::enumerate(program).map_err(to_diagnostics)?;
-    let bundle = ukehi::emit(program, &obligations).map_err(to_diagnostics)?;
+    let bundle = ukehi::emit_with_jobs(program, &obligations, default_jobs()).map_err(to_diagnostics)?;
     if bundle.goal_names.len() != obligations.list.len()
         || bundle.goal_names.iter().zip(&obligations.list).any(|(g, o)| g.id != o.id)
     {
