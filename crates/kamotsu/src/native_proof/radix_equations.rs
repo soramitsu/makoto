@@ -653,3 +653,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "radix_tests.rs"]
+mod radix_tests;

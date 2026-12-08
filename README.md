@@ -268,6 +268,9 @@ With the pinned libraries from the source-build instructions and the host’s na
 tools installed, run `cargo coverage --tests --release` to include the workspace
 integration suites. Add `--fail-under-lines PERCENT` to enforce a line-coverage floor.
 CI publishes the Rust and sample Makoto reports together in the `line-coverage` artifact.
+The Ubuntu coverage job reports the workspace total and requires Rust unit tests to
+cover more than 80% of lines. It divides the sum of the LCOV hit counts (`LH`) by
+the sum of the line counts (`LF`) in `rust-unit.info`.
 [More report formats](https://github.com/taiki-e/cargo-llvm-cov#usage)
 
 ## Compiler assurance and release verification

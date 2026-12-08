@@ -182,3 +182,10 @@ fn print_out(text: &str) -> i32 {
     }
     SUCCESS
 }
+
+#[cfg(test)]
+#[path = "../../kamotsu/tests/common/cli_unit.rs"]
+mod cli_fixture;
+
+#[cfg(test)]
+mod cli_tests;

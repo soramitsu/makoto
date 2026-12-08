@@ -317,3 +317,54 @@ pub(super) fn export() {
     let data = json!({"definitions":"","goals":goals,"unbound":unbound});
     fs::write(output, serde_json::to_vec(&data).unwrap()).unwrap();
 }
+
+#[test]
+fn shadowing_uses_the_original_identity_in_the_trace_and_fresh_names_in_lean() {
+    let row = observation(bindings(), true);
+    let taken = &row[1][0][0][0];
+    let outer = &row[3][1][0];
+    let local = &row[3][3][1][0];
+    let exists = &row[3][4][3][1][0];
+    assert_ne!(taken, outer);
+    assert_ne!(local, outer);
+    assert_ne!(exists, taken);
+    assert_eq!(row[3][3][3], json!(["Var", taken]));
+    assert_eq!(row[3][3][4], json!(["Var", local]));
+    assert_eq!(
+        row[3][4][3][3],
+        json!(["Infix", "Eq", ["Var", exists], ["Var", outer]])
+    );
+    assert_eq!(row[5], json!(["m0", "z0"]));
+    assert_eq!(
+        row[4],
+        "∀ (m0 : Int) (z0 : Int),\n  (h1 : ∀ z1 : Int, z1 = z1) →\n  let z2 : Int := let m1 : Int := m0; m1; (z2 = m0) ∧ (∃ z3 : Int, z3 = z2)"
+    );
+    for (site, ds, ps, claim) in unbound() {
+        let error = goal_statement(&ds, &ps, &claim).unwrap_err();
+        assert!(
+            error.0.starts_with("unbound variable #"),
+            "{site}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn printer_controls_preserve_types_scope_and_grouping() {
+    for (fixture, expected) in [
+        (
+            applications(),
+            "(@id (Option (List Unit)) (none : Option (List Unit)))",
+        ),
+        (conditions(), "(if c2 : c1 then (c2 = c2) else (c2 = c2))"),
+        (patterns(), "| some z0 => (z0 = x) | none => (x = x)"),
+        (
+            structures(),
+            "(((MakotoPkg.m_printer.sf_copy x).f_row).f_number)",
+        ),
+        (operators(), "((((¬False) ∧ True) ∨ True) → True) ↔ True"),
+    ] {
+        let row = observation(fixture, true);
+        let printed = row[4].as_str().unwrap();
+        assert!(printed.contains(expected), "{printed}");
+    }
+}

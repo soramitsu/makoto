@@ -687,3 +687,10 @@ fn real_main(args: Vec<String>) -> i32 {
         other => usage(&format!("unknown command `{other}`")),
     }
 }
+
+#[cfg(test)]
+mod cli_tests;
+
+#[cfg(test)]
+#[path = "../tests/common/cli_unit.rs"]
+mod cli_fixture;

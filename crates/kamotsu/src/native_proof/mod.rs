@@ -904,3 +904,6 @@ pub fn coverage(ctx: &Ctx, report: Option<&Path>) -> i32 {
     ctx.reporter.record("proof-coverage", data);
     SUCCESS
 }
+
+#[cfg(test)]
+mod replay_tests;

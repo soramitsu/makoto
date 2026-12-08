@@ -30,6 +30,8 @@ mod sha256;
 pub mod recipe;
 mod utf8_words;
 mod walk;
+#[cfg(test)]
+mod emission_tests;
 
 pub use host_libraries::{HostLibraries, HostLibrary, HostNeeds, HostPrefixes};
 pub use recipe::{
