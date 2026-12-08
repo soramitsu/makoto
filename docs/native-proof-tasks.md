@@ -54,9 +54,19 @@ Wine. The seven packages replayed 317/317 obligations on each architecture. All
 14 PE32+ executables matched the interpreter's output and exit status, passed separate
 verification, and reproduced their executable, Ofuda, evidence and lock bytes. On
 both targets, the verifier rejected changed executable bytes, a certificate naming
-the other architecture and damaged evidence. Formal refinement of Windows machine
-code back to Core remains open for both targets.
-[Build requirements](../README.md#trying-it) · [CI matrix](../.github/workflows/kamotsu-package-tests.yml)
+the other architecture and damaged evidence.
+
+The native GitHub-hosted Windows jobs qualified commit `90a2dd1` on
+[`windows-2025` x86-64](https://github.com/soramitsu/makoto/actions/runs/48050592845/job/147423002281)
+and [`windows-11-arm` ARM64](https://github.com/soramitsu/makoto/actions/runs/48050592845/job/147423002991).
+Each host passed the seven-fixture gate above with 317/317 obligations, including
+locked reproduction and all three rejection checks. The receipts record compiler
+builds `c76f03a9…8eb31cb1` (x86-64) and `5a9091b6…66e938c2` (ARM64).
+To repeat both jobs, run `gh workflow run kamotsu-package-tests.yml --ref <branch>`
+on a branch containing the Windows workflow.
+
+Formal refinement of Windows machine code back to Core remains open for both targets.
+[Build requirements](../README.md#build-from-source) · [CI matrix](../.github/workflows/kamotsu-package-tests.yml)
 
 ## Handoff checklist
 
