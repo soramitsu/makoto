@@ -1974,13 +1974,16 @@ fn report_compatibility(ctx: &Ctx, review: &Value) {
 }
 
 #[cfg(test)]
+mod workflow_tests;
+
+#[cfg(test)]
 mod compatibility_tests {
     use super::*;
     use crate::package::graph::DependencyRequest;
     use objects::Pin;
     use std::cell::RefCell;
 
-    fn manifest(name: &str, version: &str, deps: &[&str]) -> String {
+    pub(super) fn manifest(name: &str, version: &str, deps: &[&str]) -> String {
         let mut text = format!(
             "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2027\"\n\n\
              [toolchain]\nmakoto = \"0.1.0\"\n\n[library]\nmodules = [\"{name}\"]\n\n[dependencies]\n"
@@ -1993,7 +1996,13 @@ mod compatibility_tests {
 
     /// Publish a package's files under the store with the tracked-file digest an
     /// acquisition records, and return its pin.
-    fn object(store: &Path, name: &str, version: &str, deps: &[&str], extra: &[(&str, &str)]) -> Pin {
+    pub(super) fn object(
+        store: &Path,
+        name: &str,
+        version: &str,
+        deps: &[&str],
+        extra: &[(&str, &str)],
+    ) -> Pin {
         use sha2::{Digest as _, Sha256};
         let mut files = BTreeMap::from([
             ("Kamotsu.toml".to_owned(), manifest(name, version, deps)),
@@ -2017,7 +2026,7 @@ mod compatibility_tests {
     }
 
     /// A format 1 lock of `(name, pin, path dependencies)` rooted at `app`.
-    fn lock(packages: &[(&str, &Pin, &[&str])]) -> SourceLock {
+    pub(super) fn lock(packages: &[(&str, &Pin, &[&str])]) -> SourceLock {
         let edges = packages
             .iter()
             .map(|(name, _, deps)| {

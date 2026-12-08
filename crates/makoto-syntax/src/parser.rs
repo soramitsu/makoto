@@ -2196,14 +2196,16 @@ impl<'s> Parser<'s> {
         Ok(Expr { kind, span: self.sp(lo) })
     }
 
-    /// `'(' args ')'` of a built-in operation, with exactly `arity` arguments.
+    /// A built-in operation's argument list has exactly `arity` arguments and no trailing comma.
     fn builtin_args(&mut self, ctx: Ctx, name: &str, arity: usize, name_span: Span) -> PResult<Vec<Expr>> {
         let open = self.expect_punct(P::LParen)?;
         let mut args = Vec::new();
-        while !self.is_punct(P::RParen) {
-            args.push(self.expr(ctx.lifted())?);
-            if self.eat_punct(P::Comma).is_none() {
-                break;
+        if !self.is_punct(P::RParen) {
+            loop {
+                args.push(self.expr(ctx.lifted())?);
+                if self.eat_punct(P::Comma).is_none() {
+                    break;
+                }
             }
         }
         let close = self.expect_punct(P::RParen)?;
@@ -2745,3 +2747,6 @@ impl<'s> Parser<'s> {
         Ok(Quant { kind, binders, body: Box::new(body) })
     }
 }
+
+#[cfg(test)]
+mod tests;

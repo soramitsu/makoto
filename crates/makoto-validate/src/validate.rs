@@ -37,6 +37,9 @@ use makoto_core::*;
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+#[cfg(test)]
+mod tests;
+
 pub const E_STRUCTURE: &str = "E0900";
 pub const E_TYPE_FORMATION: &str = "E0901";
 pub const E_EXEC_TYPING: &str = "E0902";
