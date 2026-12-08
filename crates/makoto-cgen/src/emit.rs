@@ -8,6 +8,8 @@ use makoto_core::*;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
+pub(crate) const MAIN_WITH_ARGS: &str = "int main(int argc, char **argv)";
+
 pub(crate) const HEADER: &str = r#"/* Generated from Makoto Core. */
 #include <stdint.h>
 #include <stddef.h>
@@ -295,7 +297,7 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
         code.begin(if cases.is_empty() && host_ops.is_empty() {
             "int main(void)"
         } else {
-            "int main(int argc, char **argv)"
+            MAIN_WITH_ARGS
         });
         if !host_ops.is_empty() { code.line("mk_os_init(argc, argv);"); }
         for (index, f) in program.fns.iter().enumerate() {

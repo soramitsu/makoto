@@ -379,8 +379,8 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         json!({ "status": "not-applicable" })
     } else if let Some(Ok(measured)) = &measured {
         json!({
-            "id": makoto_cgen::recipe::RECIPE_ID,
-            "target": makoto_cgen::recipe::TARGET_NAME,
+            "id": measured.id(),
+            "target": measured.target().name(),
             "status": "resolved",
             "digest": measured.digest().to_string(),
         })
@@ -624,7 +624,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
                 let tools = recipe.tools();
                 ctx.reporter.text(format!(
                     "Native recipe  {} for {}  {}\n  compiler  {}  {}\n  linker  {}  {}\n  SDK  {}  {}\n  import inspector  {}\n",
-                    makoto_cgen::recipe::RECIPE_ID, makoto_cgen::recipe::TARGET_NAME, recipe.digest(),
+                    recipe.id(), recipe.target().name(), recipe.digest(),
                     tools.cc.version, tools.cc.digest, tools.linker.version, tools.linker.digest,
                     tools.sdk.version, tools.sdk.digest, tools.inspector
                 ));

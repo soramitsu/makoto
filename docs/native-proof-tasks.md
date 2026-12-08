@@ -25,6 +25,39 @@ refinement proofs in `formal/native` have their own Lean dependencies.
 
 The installed ARM64 build `fb0606f4…5bcb357` replayed all 317 obligations from the seven acceptance packages and all 2,804 obligations from signed Norito `00df9543`. Every obligation ID and status matched the frozen compiler run. All eight packages passed separate verification before and after locked rebuilds. Norito reproduced all 2,807 files, including its lock, with Ofuda digest `6d6ea8970e52d2c7d23ec1bee9370b7fedcb0671a566c5f3378000119cce92a9`. An earlier distribution build `4f81ace6…bd3e4d` also released a bare manifest with a nonempty assertion, independently verified it, reproduced it with `--locked` and rejected the reversed inequality. [Installed toolchain measurements](#installed-toolchain-measurement) · [Remaining source-soundness work](#remaining-source-soundness-work)
 
+### Linux executable releases
+
+Frozen compiler build `0a4ea268…7d7994b7` released all seven acceptance packages with
+317/317 source obligations on each Linux target. The ARM64 run used an Ubuntu 26.04 VM
+with Clang 21. The x86-64 run used Ubuntu 24.04 userspace with Clang 18 under QEMU.
+Each executable ran, passed independent verification and reproduced its binary, Ofuda,
+evidence and lock under a locked rebuild. Changed transfer executable bytes and an
+Ofuda naming the other architecture were refused on both targets.
+
+On either supported build host, run `cargo test --release --locked -p kamotsu --test native_proofs executable -- --ignored --test-threads=1`.
+The Linux recipes establish S0 source-proof replay and native reproduction.
+Functional refinement from Core to the final Linux machine code remains open for both targets.
+[Build requirements](../README.md#trying-it) · [CI matrix](../.github/workflows/kamotsu-package-tests.yml)
+
+### Windows executable releases
+
+The Windows release gate covers x86-64 and ARM64. From a native Windows checkout
+with LLVM installed, run `cargo build --release --locked -p kamotsu`, then
+`python scripts/check-windows-release.py target/release/kamotsu.exe x86_64`
+or the same command with `aarch64` on ARM64. A fresh Kamotsu process verifies each
+Ofuda, and the gate rebuilds from the lock after moving the original build directory
+aside. It compares the complete release tree and checks that a changed executable,
+target triple or evidence object is refused.
+
+Frozen compiler build `3ad43780…c77639e5` used Windows Clang and LLD 20.1.8 under
+Wine. The seven packages replayed 317/317 obligations on each architecture. All
+14 PE32+ executables matched the interpreter's output and exit status, passed separate
+verification, and reproduced their executable, Ofuda, evidence and lock bytes. On
+both targets, the verifier rejected changed executable bytes, a certificate naming
+the other architecture and damaged evidence. Formal refinement of Windows machine
+code back to Core remains open for both targets.
+[Build requirements](../README.md#trying-it) · [CI matrix](../.github/workflows/kamotsu-package-tests.yml)
+
 ## Handoff checklist
 
 - [x] Require compiler proof replay before ordinary check, emission, build, run and test. Verify all seven acceptance packages with Lean hidden and reject false contracts, unsafe operations, unproven dependencies and unused assumptions before execution or publication.

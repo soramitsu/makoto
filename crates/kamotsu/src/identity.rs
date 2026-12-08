@@ -25,7 +25,7 @@ use std::path::Path;
 pub const MAKOTO_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The portfolio identity recorded in locks and Ofudas.
 pub const PORTFOLIO: &str = "ukehi_auto/1";
-/// The single 0.1 target.
+/// The binary target recorded by this toolchain's native release recipe.
 pub const TARGET: &str = makoto_cgen::recipe::TARGET_NAME;
 /// The kernel of the 0.1 profile.
 pub const KERNEL_NAME: &str = "lean4";

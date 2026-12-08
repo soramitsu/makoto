@@ -64,7 +64,7 @@ pub const COMPAT_CERTIFICATE: &str = "K0211";
 /// available on this host, so nothing about proofs can be decided here. Infrastructure, not
 /// a verdict on the program.
 pub const KERNEL_UNAVAILABLE: &str = "K0101";
-/// The native tool environment of the 0.1 recipe (Xcode clang, ld, SDK) is not available.
+/// The native release recipe or its required tools are unavailable on this host.
 /// Infrastructure, not a verdict on the program.
 pub const NATIVE_UNAVAILABLE: &str = "K0102";
 /// The components of the running toolchain disagree about a pinned input (prelude, proof

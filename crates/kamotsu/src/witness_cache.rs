@@ -9,6 +9,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -94,7 +95,11 @@ pub(crate) fn default_root_setting() -> (Option<PathBuf>, &'static str) {
     } else if let Some(home) = absolute("HOME") {
         (Some(home.join(".cache/kamotsu")), "HOME")
     } else {
-        (None, "unavailable: neither XDG_CACHE_HOME nor HOME is an absolute path")
+        #[cfg(windows)]
+        if let Some(local) = absolute("LOCALAPPDATA") {
+            return (Some(local.join("kamotsu")), "LOCALAPPDATA");
+        }
+        (None, "unavailable: no absolute user cache or home directory")
     }
 }
 
@@ -134,11 +139,14 @@ fn key(toolchain: Digest, base: Digest, id: &str, goal: Digest) -> Digest {
 /// The directory inode is the per-object lock. GC may unlink an idle directory, so a
 /// waiting producer checks that it acquired the inode which is still at this path.
 struct Slot {
+    #[cfg(windows)]
+    directory: Option<crate::windows_fs::Directory>,
     path: PathBuf,
     _lease: File,
 }
 
 impl Slot {
+    #[cfg(unix)]
     fn acquire(root: &Path, key: Digest) -> io::Result<Self> {
         let path = root.join(key.to_hex());
         loop {
@@ -165,6 +173,21 @@ impl Slot {
         }
     }
 
+    #[cfg(windows)]
+    fn acquire(root: &Path, key: Digest) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
+        let _root = crate::windows_fs::Directory::open(root)?;
+        let path = root.join(key.to_hex());
+        let lease = stripe(&path)?;
+        lease.lock()?;
+        match fs::create_dir(&path) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let directory = Some(crate::windows_fs::Directory::open(&path)?);
+        Ok(Self { path, directory, _lease: lease })
+    }
+
     fn read(&self) -> io::Result<Vec<u8>> {
         let path = self.path.join("evidence");
         let meta = fs::symlink_metadata(&path)?;
@@ -175,8 +198,11 @@ impl Slot {
             ));
         }
         let mut bytes = Vec::new();
-        File::open(path)?
-            .take(native_proof::MAX_EVIDENCE_BYTES as u64 + 1)
+        #[cfg(unix)]
+        let file = File::open(path)?;
+        #[cfg(windows)]
+        let file = crate::windows_fs::regular(&path)?;
+        file.take(native_proof::MAX_EVIDENCE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() > native_proof::MAX_EVIDENCE_BYTES {
             return Err(io::Error::new(
@@ -207,11 +233,14 @@ impl Drop for Slot {
         // must not retain a directory forever. Waiting producers recheck its inode.
         let _ = fs::remove_file(self.path.join(".staging"));
         if !self.path.join("evidence").exists() {
+            #[cfg(windows)]
+            drop(self.directory.take());
             let _ = fs::remove_dir(&self.path);
         }
     }
 }
 
+#[cfg(unix)]
 fn same_directory(file: &File, path: &Path) -> io::Result<bool> {
     let current = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -297,7 +326,11 @@ pub(crate) fn attempt(
 fn trim(root: &Path, budget: u64) {
     // Concurrent size scans could each evict more than necessary. This lease covers
     // only collectors. Reading, producing and publishing witnesses use per-key leases.
-    let Ok(collector) = File::open(root) else {
+    #[cfg(unix)]
+    let collector = File::open(root);
+    #[cfg(windows)]
+    let collector = crate::release::lock_file(&root.join(".collect.lock"));
+    let Ok(collector) = collector else {
         return;
     };
     if collector.lock().is_err() {
@@ -318,6 +351,11 @@ fn trim(root: &Path, budget: u64) {
             continue;
         }
         let path = entry.path();
+        #[cfg(windows)]
+        if fs::symlink_metadata(&path).map_or(true, |m| {
+            use std::os::windows::fs::MetadataExt;
+            m.file_attributes() & 0x400 != 0
+        }) { continue; }
         let Ok(meta) = fs::symlink_metadata(path.join("evidence")) else {
             // A producer could have exited between staging and publication. A
             // live producer holds this directory lease and keeps its staging.
@@ -354,10 +392,29 @@ fn trim(root: &Path, budget: u64) {
     }
 }
 
+#[cfg(unix)]
 fn try_lease(path: &Path) -> Option<File> {
     let file = File::open(path).ok()?;
     file.try_lock().ok()?;
     same_directory(&file, path).ok()?.then_some(file)
+}
+
+// LockFileEx operates on files. Stable stripes let an idle key directory be
+// collected while a producer waits without allowing two locks for the same key.
+#[cfg(windows)]
+fn stripe(path: &Path) -> io::Result<File> {
+    let prefix = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.get(..2))
+        .filter(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid witness key"))?;
+    crate::release::lock_file(&path.with_file_name(format!(".slot-{prefix}.lock")))
+}
+
+#[cfg(windows)]
+fn try_lease(path: &Path) -> Option<Slot> {
+    let lease = stripe(path).ok()?;
+    lease.try_lock().ok()?;
+    let directory = Some(crate::windows_fs::Directory::open(path).ok()?);
+    Some(Slot { path: path.to_owned(), directory, _lease: lease })
 }
 
 #[cfg(test)]
@@ -432,7 +489,10 @@ mod tests {
             .unwrap();
         assert_eq!(slot.read().unwrap_err().kind(), io::ErrorKind::InvalidData);
         fs::remove_file(&evidence).unwrap();
-        std::os::unix::fs::symlink("elsewhere", &evidence).unwrap();
-        assert_eq!(slot.read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("elsewhere", &evidence).unwrap();
+            assert_eq!(slot.read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
     }
 }

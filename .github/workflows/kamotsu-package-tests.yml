@@ -1,15 +1,20 @@
 name: Kamotsu package tests
 
 on:
+  # A manual run qualifies the two native Windows hosts.
+  workflow_dispatch:
   push:
     branches: [master]
     paths: &package_inputs
       - '.github/workflows/kamotsu-package-tests.yml'
+      - '.gitattributes'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
       - 'formal/lean/**'
       - 'formal/saniwa/**'
+      - 'scripts/check-windows-release.py'
+      - 'examples/**'
       - 'libraries/checkout.py'
       - 'libraries/sources.toml'
   pull_request:
@@ -21,6 +26,7 @@ permissions:
 
 jobs:
   package-tests:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 30
     env:
@@ -58,3 +64,60 @@ jobs:
         run: |
           cargo test --release --locked -p kamotsu \
             --test shared_witnesses --test replace_and_approval
+
+  linux-native-release:
+    if: github.event_name != 'workflow_dispatch'
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.94.1 --profile minimal
+      - run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
+      - name: Build, run, independently verify, and reproduce a Linux release
+        run: |
+          cargo test --release --locked -p makoto-cgen --lib recipe::
+          cargo test --release --locked -p makoto-cgen --lib static_libc_does_not_expand_generated_program_runtime -- --ignored
+          cargo test --release --locked -p kamotsu --test native_proofs executable -- --ignored --test-threads=1
+
+  windows-native-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2025, arch: x86_64 }
+          - { runner: windows-11-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1-${{ matrix.arch }}-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Confirm the native Windows host and install Rust
+        run: |
+          $expected = if ('${{ matrix.arch }}' -eq 'aarch64') { 'Arm64' } else { 'X64' }
+          $actual = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          if ($actual.ToString() -ne $expected) { throw "Expected $expected Windows, found $actual" }
+          Write-Host "Native Windows host $actual"
+          rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo build --release --locked -p kamotsu -p makotoc
+      - run: cargo test --release --locked -p makoto-cgen --lib recipe::pe::tests
+      - run: cargo test --release --locked -p makoto-cgen --lib both_windows_images_are_reproducible_and_restrict_imports -- --ignored
+      - run: cargo test --release --locked -p makoto-cgen --lib windows_emitted_harness_dispatches_only_valid_selectors -- --ignored
+      - run: cargo test --release --locked -p kamotsu --lib release::windows::tests
+      - run: cargo test --release --locked -p kamotsu --lib witness_cache::tests
+      - run: cargo test --release --locked -p kamotsu --lib sources::objects::tests
+      - run: cargo test --release --locked -p kamotsu --test generator
+      - name: Qualify the seven executable releases and reject changed evidence
+        run: python scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }}

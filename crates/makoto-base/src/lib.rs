@@ -13,3 +13,6 @@ pub use canon::{from_canonical, to_canonical, CanonError};
 pub use diag::{Diagnostic, Diagnostics, Severity};
 pub use digest::{digest, Digest, DigestKind};
 pub use span::{FileId, LineCol, SourceFile, SourceMap, Span};
+
+#[cfg(windows)]
+pub mod windows_fs;

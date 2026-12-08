@@ -52,7 +52,8 @@ pub fn binary_search(data: &[u32], target: u32) -> Option<usize>
 ## Install Makoto
 
 The compiler-enforced distribution is available from this checkout. On macOS or Linux,
-run the following from the repository root. On Windows, use a Linux terminal in WSL.
+run the following from the repository root. On Windows, this shell installer runs in WSL.
+For native Windows executables, use the Windows build instructions below.
 
 ```sh
 sh site/makoto-lang.org/install.sh --from-dir site/makoto-lang.org/dist/v0.1.0-proof-compiler.4
@@ -94,8 +95,19 @@ Core and its evidence. A binary release also records the reproducible native exe
 
 ## Build from source
 
-Building the compiler requires stable Rust 1.94 or later. Certified native executables
-use the system C compiler on arm64 macOS. Fetch the independent [Kamotsu library repositories](libraries/README.md) once with Git and Python 3.11 or newer. After the dependencies are available, the compiler works locally.
+Building the compiler requires stable Rust 1.94 or later. Native executable builds and
+verification use the C-to-Clang recipe for the build host.
+
+| Host | Native tools | Executable |
+| --- | --- | --- |
+| Apple silicon macOS | Xcode | ARM64 Mach-O |
+| ARM64 or x86-64 Linux | Debian-style Clang, LLD and musl. On Ubuntu install `clang lld musl-dev libclang-rt-dev`. | Static musl ELF |
+| ARM64 or x86-64 Windows | Rust's native MSVC toolchain to build Kamotsu. Install LLVM with `clang.exe` and `lld-link.exe` under `C:\Program Files\LLVM\bin`. | PE32+ console `.exe` |
+
+On Windows, use an NTFS volume for pinned source exports that contain executable Git files.
+Kamotsu preserves their executable mode in a named stream and checks it on reload.
+
+Fetch the independent [Kamotsu library repositories](libraries/README.md) once with Git and Python 3.11 or newer. After the dependencies are available, the compiler works locally.
 
 ```bash
 python3 libraries/checkout.py
@@ -103,8 +115,8 @@ cargo build --workspace
 ```
 
 This source build uses the embedded checker by default for projects with no proof profile or lock.
-New projects also select it in `Kamotsu.toml`. The starter checks and runs without Lean or elan. On an Apple silicon Mac with the supported C compiler, you can
-also build and independently verify its release.
+New projects also select it in `Kamotsu.toml`. The starter checks and runs without Lean or elan.
+On macOS and Linux, build and verify the starter with these commands.
 
 ```sh
 kamotsu new hello
@@ -113,6 +125,20 @@ kamotsu check
 kamotsu run
 kamotsu build --release
 kamotsu verify target/release/hello.ofuda target/release/hello
+```
+
+On Windows, Kamotsu prints the generation directory after the build. The
+`target/release` file contains its digest. Create the starter, run its executable and
+independently verify it from PowerShell.
+
+```powershell
+kamotsu new hello
+Set-Location hello
+kamotsu build --release
+$generation = Join-Path 'target/releases' (Get-Content 'target/release')
+& "$generation/hello.exe"
+kamotsu verify "$generation/hello.ofuda" "$generation/hello.exe"
+kamotsu build --release --locked
 ```
 
 For an existing example such as `examples/transfer`, run the following in a working copy

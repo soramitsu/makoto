@@ -421,6 +421,7 @@ mod tests {
         assert_eq!(codes(&development), [crate::codes::SOURCE]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symbolic_link_is_not_a_source() {
         let p = Pkg::new("symlink", &[("Kamotsu.toml", MANIFEST), ("src/main.mkt", MAIN), ("elsewhere.mkt", "pub fn f() {}\n")]);

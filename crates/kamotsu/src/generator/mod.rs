@@ -1,5 +1,9 @@
 //! A content-pinned, deterministic source generator. The interpreter sees only
 //! named byte buffers. Only the trusted publisher can touch package files.
+#[cfg(unix)]
+mod fs;
+#[cfg(windows)]
+#[path = "windows_fs.rs"]
 mod fs;
 mod wasm;
 
@@ -123,10 +127,7 @@ fn report(ctx: &Ctx, recipe: &Generator, changed: Option<usize>) {
 
 fn generate(ctx: &Ctx, mode: Mode) -> Result<(), String> {
     let root = fs::directory(&ctx.root).map_err(|e| e.to_string())?;
-    match mode {
-        Mode::Write => root.lock(),
-        _ => root.lock_shared(),
-    }
+    let _lock = fs::lock(&root, matches!(mode, Mode::Write))
     .map_err(|e| format!("cannot lock package directory: {e}"))?;
 
     if let Some(lock) = sources::SourceLock::read_optional(&ctx.root)? {
@@ -171,7 +172,7 @@ fn generate(ctx: &Ctx, mode: Mode) -> Result<(), String> {
     Ok(())
 }
 
-fn generate_graph(ctx: &Ctx, mode: Mode, root: &std::fs::File) -> Result<(), String> {
+fn generate_graph(ctx: &Ctx, mode: Mode, root: &fs::Directory) -> Result<(), String> {
     let graph = package::graph::discover_for_generate(&ctx.root)
         .map_err(|e| e.diagnostics.render(&e.map))?;
     let node = &graph.nodes[&graph.root];

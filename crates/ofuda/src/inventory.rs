@@ -239,6 +239,14 @@ struct DirEntry {
 /// List a directory, sorted by name. Names that are not UTF-8 are reported when `strict`
 /// (inside `src/` and `proofs/`) and skipped otherwise.
 fn list(dir: &Path, shown: &str, strict: bool, errs: &mut Vec<Diagnostic>) -> Vec<DirEntry> {
+    #[cfg(windows)]
+    let _directory = match makoto_base::windows_fs::Directory::open(dir) {
+        Ok(directory) => directory,
+        Err(e) => {
+            errs.push(dummy(codes::INVENTORY_IO, format!("cannot open `{shown}`: {e}")));
+            return Vec::new();
+        }
+    };
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
@@ -285,7 +293,18 @@ fn read_candidate(dir: &Path, e: &DirEntry, path: &str, errs: &mut Vec<Diagnosti
         errs.push(dummy(codes::NOT_REGULAR, format!("`{path}` is not a regular file")));
         return None;
     }
-    match fs::read(dir.join(&e.name)) {
+    #[cfg(windows)]
+    let bytes = (|| {
+        use std::io::Read;
+        let directory = makoto_base::windows_fs::Directory::open(dir)?;
+        makoto_base::windows_fs::check_component(&e.name)?;
+        let mut bytes = Vec::new();
+        makoto_base::windows_fs::regular(&directory.path().join(&e.name))?.read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    })();
+    #[cfg(unix)]
+    let bytes = fs::read(dir.join(&e.name));
+    match bytes {
         Ok(b) => Some(b),
         Err(err) => {
             errs.push(dummy(codes::INVENTORY_IO, format!("cannot read `{path}`: {err}")));
@@ -296,6 +315,16 @@ fn read_candidate(dir: &Path, e: &DirEntry, path: &str, errs: &mut Vec<Diagnosti
 
 /// Read the candidate sources of the package at `root` into a snapshot (step 1 above).
 pub fn scan(root: &Path) -> Result<Snapshot, Diagnostics> {
+    scan_inputs(root, true)
+}
+
+/// Capture existing inputs before a generator creates the first source directory.
+#[cfg(windows)]
+pub fn scan_for_generation(root: &Path) -> Result<Snapshot, Diagnostics> {
+    scan_inputs(root, false)
+}
+
+fn scan_inputs(root: &Path, require_src: bool) -> Result<Snapshot, Diagnostics> {
     let mut errs = Vec::new();
     match fs::metadata(root) {
         Ok(m) if m.is_dir() => {}
@@ -311,7 +340,7 @@ pub fn scan(root: &Path) -> Result<Snapshot, Diagnostics> {
         ("Kamotsu.toml", true, false),
         ("Kotowari.toml", false, false),
         ("Kamotsu.lock", false, false),
-        ("src", true, true),
+        ("src", require_src, true),
         ("proofs", false, true),
     ] {
         for e in top.iter().filter(|e| e.name != want && e.name.eq_ignore_ascii_case(want)) {

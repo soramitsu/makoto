@@ -132,6 +132,7 @@ impl fmt::Display for DependencyRequest {
 /// Capture the existing sources after scan found only an absent src/ directory.
 /// Proof scripts still claim their modules while fetch selects libraries and
 /// while generate checks the editable root's graph.
+#[cfg(unix)]
 fn generation_snapshot_without_src(directory: &Path) -> Result<Snapshot, String> {
     use rustix::fs::{open, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
     use std::fs::File;
@@ -188,6 +189,11 @@ fn generation_snapshot_without_src(directory: &Path) -> Result<Snapshot, String>
     };
     let files = capture().map_err(|e| format!("cannot capture {}: {e}", directory.display()))?;
     Snapshot::from_files(files, None).map_err(|d| d.render(&SourceMap::new()))
+}
+
+#[cfg(windows)]
+fn generation_snapshot_without_src(directory: &Path) -> Result<Snapshot, String> {
+    ofuda::inventory::scan_for_generation(directory).map_err(|d| d.render(&SourceMap::new()))
 }
 
 pub(crate) fn source_requests(manifest: &Manifest) -> BTreeMap<String, DependencyRequest> {

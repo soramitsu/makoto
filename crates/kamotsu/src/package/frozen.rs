@@ -864,6 +864,7 @@ mod tests {
 
     /// A pinned directory's object store must be an ordinary directory for the whole root,
     /// as for a subject and for `bundle verify`.
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_object_store_is_refused() {
         let tmp = WorkDir::create(&std::env::temp_dir()).unwrap();

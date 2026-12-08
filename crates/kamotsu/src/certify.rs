@@ -211,7 +211,7 @@ pub(crate) fn library_bytes(pkg: &Package) -> Result<Vec<u8>, makoto_base::Diagn
 /// Bind the artifact bytes to the appropriate rebuild inputs.
 pub fn apply_rebuild(o: &mut Ofuda, bytes: &[u8], native: Option<&NativeBuild>, reproduced: bool) {
     o.codegen.native = native.map(|b| NativeCodegen {
-        target: crate::identity::TARGET.to_string(),
+        target: b.target.name().to_owned(),
         generated_c: b.generated_c,
         recipe: RecipeRecord { id: b.recipe_id.clone(), digest: b.recipe_digest },
         tools: b.tools.clone(),

@@ -37,8 +37,14 @@ fn install(
     previous: Option<&SourceLock>,
     proposed: &SourceLock,
 ) -> Result<(), String> {
+    #[cfg(windows)]
+    let _guard = crate::windows_fs::Directory::open(control)
+        .and_then(|dir| crate::windows_host::package_lock(&dir, true))
+        .map_err(|e| format!("cannot lock {}: {e}", control.display()))?;
+    #[cfg(unix)]
     let guard = fs::File::open(control)
         .map_err(|e| format!("cannot open source control directory: {e}"))?;
+    #[cfg(unix)]
     guard
         .lock()
         .map_err(|e| format!("cannot lock {}: {e}", control.display()))?;

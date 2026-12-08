@@ -327,6 +327,10 @@ fn inspection_accepts_broken_source_without_proving_or_writing() {
     assert_eq!(plan["proof_profile"]["origin"], "Kamotsu.lock");
     assert_eq!(plan["proof_profile"]["first"], "saniwa/0.1");
     assert_eq!(plan["recipe"]["status"], "unresolved");
+    if let Some(target) = makoto_cgen::Target::native() {
+        assert_eq!(plan["recipe"]["id"], target.recipe_id());
+        assert_eq!(plan["recipe"]["target"], target.name());
+    }
     let ordinary = inspect(&app, &["plan"], "plan");
     assert_eq!(ordinary["proof_profile"]["first"], "makoto-linear/3");
     assert_eq!(ordinary["proof_profile"]["fallback"], "saniwa/0.1");

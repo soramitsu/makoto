@@ -10,6 +10,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(super) type Directory = File;
+
+pub(super) fn lock(directory: &Directory, write: bool) -> io::Result<()> {
+    if write { directory.lock() } else { directory.lock_shared() }
+}
+
 const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC)

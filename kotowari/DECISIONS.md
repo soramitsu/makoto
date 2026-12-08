@@ -1169,6 +1169,15 @@ it, the comparison reports that example as invalidated.
   decision: the executable is stamped for macOS 14.0 while Homebrew's archive members
   target the installed macOS, so it is only known to run on the build host's version.
 
+- **D-163. Windows publication switches a generation pointer file.** Windows permits
+  atomic replacement of a regular file and restricts directory replacement. The
+  publisher writes the Ofuda digest to `target/release` at the final commit step.
+  It reports the immutable paths under `target/releases/<digest>` and retains
+  the preceding generation. This works with ordinary user privileges. The Windows-only
+  `winapi-util` dependency supplies the volume, file identity and hard-link count
+  for an opened handle. The publisher uses those values to detect a replaced
+  stage root and reject multiply linked staged files.
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

@@ -76,10 +76,26 @@ pub const NATIVE_TOOLS: Prerequisite = Prerequisite {
     absent: "the native tools of recipe cc-macos-arm64/1 (`cc`: Xcode clang on arm64 macOS) are not available",
     hide: "KAMOTSU_TEST_WITHOUT_NATIVE_TOOLS",
     refusal: || {
-        let refused = kamotsu::native::recipe().err()?;
-        // The first diagnostic is the K0102 line, which `absent` restates. The ones after
-        // it say what the recipe did not find or did not recognize.
-        Some(refused.iter().skip(1).map(|d| d.message.as_str()).collect::<Vec<_>>().join("; "))
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Some(String::new());
+        }
+        (NATIVE_RELEASE_TOOLS.refusal)()
+    },
+};
+
+/// A release test that can exercise any supported host, including Linux.
+pub const NATIVE_RELEASE_TOOLS: Prerequisite = Prerequisite {
+    named: "the host native release tools",
+    absent: "the host native release tools are unavailable",
+    hide: "KAMOTSU_TEST_WITHOUT_NATIVE_TOOLS",
+    refusal: || {
+        kamotsu::native::recipe().err().map(|diagnostics| {
+            diagnostics
+                .iter()
+                .map(|d| d.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
     },
 };
 

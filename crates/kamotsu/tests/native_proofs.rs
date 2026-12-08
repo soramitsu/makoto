@@ -8,8 +8,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const OFUDA: &str = "target/release/transfer.ofuda";
-const ARTIFACT: &str = "target/release/transfer";
 const PROFILE: &str = "makoto-linear/3";
 
 fn success(run: Run) -> Run {
@@ -23,6 +21,20 @@ fn compiler_refuses(run: Run, expected: &str) {
     assert!(run.summary().contains(expected), "{}", run.summary());
 }
 
+fn release_directory(pkg: &Path) -> PathBuf {
+    let pointer = pkg.join("target/release");
+    #[cfg(unix)]
+    { fs::canonicalize(pointer).unwrap() }
+    #[cfg(windows)]
+    {
+        let generation = fs::read_to_string(pointer).unwrap();
+        let id = generation.strip_suffix('\n').unwrap();
+        assert_eq!(id.len(), 64);
+        assert!(id.bytes().all(|c| c.is_ascii_hexdigit()));
+        pkg.join("target/releases").join(id)
+    }
+}
+
 fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
@@ -31,11 +43,11 @@ fn read_json(path: &Path) -> Value {
 /// `kamotsu verify` take the same route for both, so each release test has two forms, and
 /// each form is a test of its own with the artifact in its name. The library release needs
 /// no native tool and runs on every host. The executable release is a qualification of the
-/// Xcode tools: ignored by default, and a failure where the recipe does not resolve. Neither
+/// host’s native release recipe: ignored by default, and a failure where the recipe does not resolve. Neither
 /// stands in for the other on any host.
 #[derive(Clone, Copy)]
 enum Artifact {
-    /// The example as it is: `src/main.mkt` built by recipe `cc-macos-arm64/1`.
+    /// The example as it is: `src/main.mkt` built by the host’s C-to-Clang recipe.
     Executable,
     /// The example without `src/main.mkt`, as a source library of these modules. Its
     /// artifact is canonical Core. A library declares every module that has a file under
@@ -62,23 +74,31 @@ impl Artifact {
 
     /// Release the package at `pkg` and return its Ofuda. The Ofuda says how the artifact
     /// is rebuilt, which differs between the two, so no test passes on the other artifact.
-    fn release(self, pkg: &Path, ofuda: &str) -> Value {
+    fn release(self, pkg: &Path, name: &str) -> (Value, String, String) {
         success(without_lean(
             pkg,
             &["build", "--release", "--native-proofs"],
         ));
-        let ofuda = read_json(&pkg.join(ofuda));
+        let directory = release_directory(pkg);
+        let cert = directory.join(format!("{name}.ofuda"));
+        let artifact = if cfg!(windows) && matches!(self, Artifact::Executable) {
+            directory.join(format!("{name}.exe"))
+        } else {
+            directory.join(name)
+        };
+        let ofuda = read_json(&cert);
         let codegen = &ofuda["codegen"];
         match self {
             Artifact::Executable => {
                 assert_eq!(codegen["evidence_kind"], "trusted-native-rebuild");
-                assert_eq!(codegen["recipe"]["id"], "cc-macos-arm64/1");
+                assert_eq!(codegen["recipe"]["id"], makoto_cgen::recipe::RECIPE_ID);
+                assert_eq!(codegen["target"], makoto_cgen::recipe::TARGET_NAME);
             }
             Artifact::Library(_) => {
                 assert_eq!(codegen["evidence_kind"], "canonical-core-rebuild");
             }
         }
-        ofuda
+        (ofuda, cert.to_str().unwrap().to_owned(), artifact.to_str().unwrap().to_owned())
     }
 }
 
@@ -87,7 +107,7 @@ const TRANSFER_LIBRARY: Artifact = Artifact::Library(&["bank"]);
 
 #[test]
 fn native_qualifications_never_pass_without_the_native_tools() {
-    common::assert_native_qualifications(&[
+    common::assert_qualifications(&[
         "an_executable_release_binds_the_bytes_of_orphaned_lean_scripts",
         "an_executable_release_replays_witnesses_and_enforces_the_artifact_and_policy_gates",
         "search_executable_releases_and_rebuilds_without_lean",
@@ -96,7 +116,7 @@ fn native_qualifications_never_pass_without_the_native_tools() {
         "codec_executable_releases_and_rebuilds_without_lean",
         "fill_executable_releases_and_rebuilds_without_lean",
         "ledger_executable_releases_and_rebuilds_without_lean",
-    ]);
+    ], &[&common::NATIVE_RELEASE_TOOLS]);
 }
 
 #[test]
@@ -281,11 +301,12 @@ fn transfer_with_an_orphaned_script(pkg: &Path) -> PathBuf {
 fn a_release_binds_the_bytes_of_the_orphaned_script(pkg: &Path, script: &Path, released: Artifact) {
     released.select(pkg);
     success(without_lean(pkg, &["prove", "--native-proofs"]));
-    released.release(pkg, OFUDA);
-    success(without_lean(pkg, &["verify", OFUDA, ARTIFACT]));
+    let (_, cert, artifact) = released.release(pkg, "transfer");
+    let (cert, artifact) = (cert.as_str(), artifact.as_str());
+    success(without_lean(pkg, &["verify", cert, artifact]));
 
     edit(script, "ukehi_auto", "ukehi_arith");
-    let changed = without_lean(pkg, &["verify", OFUDA, ARTIFACT]);
+    let changed = without_lean(pkg, &["verify", cert, artifact]);
     assert_eq!(changed.code, 1, "{}", changed.summary());
     assert!(
         changed
@@ -331,9 +352,9 @@ fn native_proof_workflows_ignore_orphaned_lean_scripts_and_a_library_release_bin
 }
 
 #[test]
-#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+#[ignore = "requires the host native release tools; run with `-- --ignored`"]
 fn an_executable_release_binds_the_bytes_of_orphaned_lean_scripts() {
-    common::require_native_tools();
+    common::require(&[&common::NATIVE_RELEASE_TOOLS]);
     let dir = Dir::new("native-executable-with-orphaned-script");
     let pkg = dir.path();
     let script = transfer_with_an_orphaned_script(pkg);
@@ -346,9 +367,9 @@ fn a_library_release_replays_witnesses_and_enforces_the_artifact_and_policy_gate
 }
 
 #[test]
-#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+#[ignore = "requires the host native release tools; run with `-- --ignored`"]
 fn an_executable_release_replays_witnesses_and_enforces_the_artifact_and_policy_gates() {
-    common::require_native_tools();
+    common::require(&[&common::NATIVE_RELEASE_TOOLS]);
     replays_witnesses_and_enforces_the_artifact_and_policy_gates(Artifact::Executable);
 }
 
@@ -357,7 +378,8 @@ fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifa
     let pkg = dir.path();
     copy_package(&transfer(), pkg);
     released.select(pkg);
-    let ofuda = released.release(pkg, OFUDA);
+    let (ofuda, cert, executable) = released.release(pkg, "transfer");
+    let (cert, executable) = (cert.as_str(), executable.as_str());
     assert_eq!(ofuda["toolchain"]["saniwa_profile"], PROFILE);
     assert_eq!(ofuda["toolchain"]["kernel"]["name"], "makoto-linear");
     assert_eq!(ofuda["toolchain"]["kernel"]["version"], "3");
@@ -366,12 +388,12 @@ fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifa
         .unwrap()
         .iter()
         .all(|a| a != "E-INPUT"));
-    let check = success(without_lean(pkg, &["verify", OFUDA, ARTIFACT]));
+    let check = success(without_lean(pkg, &["verify", cert, executable]));
     assert_eq!(check.record("verify").unwrap()["outcome"], "accepted");
     let accepted = format!("{PROFILE} accepted every goal");
     assert!(check.messages.iter().any(|m| m["component"] == "Kotowari"
         && m["message"].as_str().is_some_and(|s| s.contains(&accepted))));
-    assert_locked_rebuild(pkg, OFUDA, ARTIFACT);
+    assert_locked_rebuild(pkg, cert, executable);
 
     fs::write(
         pkg.join("stricter.toml"),
@@ -380,35 +402,61 @@ fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifa
     .unwrap();
     let strict = without_lean(
         pkg,
-        &["verify", OFUDA, ARTIFACT, "--policy", "stricter.toml"],
+        &["verify", cert, executable, "--policy", "stricter.toml"],
     );
     assert_eq!(strict.code, 1, "{}", strict.summary());
     assert!(strict.has_error("O0913"), "{}", strict.summary());
 
-    let mut artifact = fs::read(pkg.join(ARTIFACT)).unwrap();
+    let mut artifact = fs::read(pkg.join(executable)).unwrap();
     artifact.push(0);
     fs::write(pkg.join("changed-artifact"), artifact).unwrap();
-    let changed = without_lean(pkg, &["verify", OFUDA, "changed-artifact"]);
+    let changed = without_lean(pkg, &["verify", cert, "changed-artifact"]);
     assert_eq!(changed.code, 1, "{}", changed.summary());
     assert!(changed.has_error("K0403"), "{}", changed.summary());
+
+    if matches!(released, Artifact::Executable) {
+        let output = std::process::Command::new(executable).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"true 70 50\nfalse 70 50\nfalse 70 18446744073709551614\n");
+
+        let mut changed_target = ofuda.clone();
+        changed_target["codegen"]["target"] = if ofuda["codegen"]["target"] == "x86_64-unknown-linux-musl" {
+            json!("aarch64-unknown-linux-musl")
+        } else {
+            json!("x86_64-unknown-linux-musl")
+        };
+        fs::write(pkg.join("foreign.ofuda"), to_canonical(&changed_target).unwrap()).unwrap();
+        let refused = without_lean(pkg, &["verify", "foreign.ofuda", executable]);
+        assert_eq!(refused.code, 1, "{}", refused.summary());
+        assert!(refused.summary().contains("field `codegen.target` differs"), "{}", refused.summary());
+
+        let original = fs::read(pkg.join(cert)).unwrap();
+        let mut changed_recipe = ofuda.clone();
+        changed_recipe["codegen"]["recipe"]["id"] = json!("changed-recipe/1");
+        fs::write(pkg.join(cert), to_canonical(&changed_recipe).unwrap()).unwrap();
+        let refused = without_lean(pkg, &["verify", cert, executable]);
+        fs::write(pkg.join(cert), original).unwrap();
+        assert_eq!(refused.code, 1, "{}", refused.summary());
+        assert!(refused.summary().contains("field `codegen.recipe.id` differs"), "{}", refused.summary());
+    }
 
     for profile in ["makoto-linear/1", "makoto-linear/2"] {
         let mut legacy = ofuda.clone();
         legacy["toolchain"]["saniwa_profile"] = json!(profile);
         fs::write(pkg.join("legacy.ofuda"), to_canonical(&legacy).unwrap()).unwrap();
-        let changed = without_lean(pkg, &["verify", "legacy.ofuda", ARTIFACT]);
+        let changed = without_lean(pkg, &["verify", "legacy.ofuda", executable]);
         assert_eq!(changed.code, 1, "{}", changed.summary());
         assert!(changed
             .summary()
             .contains(&format!("unsupported replay profile `{profile}`")));
 
-        let changed = verify_changed_evidence(pkg, OFUDA, ARTIFACT, |evidence| {
+        let changed = verify_changed_evidence(pkg, cert, executable, |evidence| {
             assert_eq!(evidence["profile"], PROFILE);
             evidence["profile"] = json!(profile);
         });
         assert_evidence_refused(&changed, "does not match the regenerated profile");
     }
-    rejects_zero_weight_evidence(pkg, OFUDA, ARTIFACT);
+    rejects_zero_weight_evidence(pkg, cert, executable);
 }
 
 fn rejects_zero_weight_evidence(pkg: &Path, cert_path: &str, artifact: &str) {
@@ -491,9 +539,7 @@ fn releases_its_executable(example: &str) {
 
 fn releases_and_rebuilds(pkg: &Path, example: &str, released: Artifact) {
     released.select(pkg);
-    let cert = format!("target/release/{example}.ofuda");
-    let artifact = format!("target/release/{example}");
-    let ofuda = released.release(pkg, &cert);
+    let (ofuda, cert, artifact) = released.release(pkg, example);
     assert_eq!(ofuda["toolchain"]["saniwa_profile"], PROFILE);
     let accepted = success(without_lean(pkg, &["verify", &cert, &artifact]));
     assert_eq!(accepted.record("verify").unwrap()["outcome"], "accepted");
@@ -505,7 +551,9 @@ fn assert_locked_rebuild(pkg: &Path, cert: &str, artifact: &str) {
     let release_files =
         || [cert, artifact, "Kamotsu.lock"].map(|name| fs::read(pkg.join(name)).unwrap());
     let before = release_files();
+    let generation = release_directory(pkg);
     success(without_lean(pkg, &["build", "--release", "--locked"]));
+    assert_eq!(release_directory(pkg), generation);
     let after = release_files();
     assert_eq!(
         before, after,
@@ -554,9 +602,9 @@ fn search_library_releases_rebuilds_and_rejects_a_stalled_loop_without_lean() {
 }
 
 #[test]
-#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+#[ignore = "requires the host native release tools; run with `-- --ignored`"]
 fn search_executable_releases_and_rebuilds_without_lean() {
-    common::require_native_tools();
+    common::require(&[&common::NATIVE_RELEASE_TOOLS]);
     releases_its_executable("search");
 }
 
@@ -573,9 +621,9 @@ fn divrem_library_releases_rebuilds_and_rejects_an_unguarded_quotient_without_le
 }
 
 #[test]
-#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+#[ignore = "requires the host native release tools; run with `-- --ignored`"]
 fn divrem_executable_releases_and_rebuilds_without_lean() {
-    common::require_native_tools();
+    common::require(&[&common::NATIVE_RELEASE_TOOLS]);
     releases_its_executable("divrem");
 }
 
@@ -604,9 +652,9 @@ fn mask_library_releases_rebuilds_and_rejects_the_or_mutation_without_lean() {
 }
 
 #[test]
-#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+#[ignore = "requires the host native release tools; run with `-- --ignored`"]
 fn mask_executable_releases_and_rebuilds_without_lean() {
-    common::require_native_tools();
+    common::require(&[&common::NATIVE_RELEASE_TOOLS]);
     releases_its_executable("mask");
 }
 
@@ -641,9 +689,9 @@ fn codec_library_releases_rebuilds_and_rejects_swapped_bytes_without_lean() {
 }
 
 #[test]
-#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+#[ignore = "requires the host native release tools; run with `-- --ignored`"]
 fn codec_executable_releases_and_rebuilds_without_lean() {
-    common::require_native_tools();
+    common::require(&[&common::NATIVE_RELEASE_TOOLS]);
     releases_its_executable("codec");
 }
 
@@ -675,9 +723,9 @@ fn fill_library_releases_rebuilds_and_rejects_one_extra_write_without_lean() {
 }
 
 #[test]
-#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+#[ignore = "requires the host native release tools; run with `-- --ignored`"]
 fn fill_executable_releases_and_rebuilds_without_lean() {
-    common::require_native_tools();
+    common::require(&[&common::NATIVE_RELEASE_TOOLS]);
     releases_its_executable("fill");
 }
 
@@ -763,9 +811,9 @@ fn ledger_library_releases_rebuilds_and_rejects_extra_credit_without_lean() {
 }
 
 #[test]
-#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+#[ignore = "requires the host native release tools; run with `-- --ignored`"]
 fn ledger_executable_releases_and_rebuilds_without_lean() {
-    common::require_native_tools();
+    common::require(&[&common::NATIVE_RELEASE_TOOLS]);
     releases_its_executable("ledger");
 }
 
@@ -839,8 +887,10 @@ fn qualify_signed_norito(norito: &str, sha2: &str, source_tree: &str, expected_g
         pkg,
         &["build", "--release", "--native-proofs"],
     ));
-    let cert = "target/release/norito.ofuda";
-    let artifact = "target/release/norito";
+    let published = release_directory(pkg);
+    let cert = published.join("norito.ofuda");
+    let artifact = published.join("norito");
+    let (cert, artifact) = (cert.to_str().unwrap(), artifact.to_str().unwrap());
     let verify = || {
         let result = success(without_lean(pkg, &["verify", cert, artifact]));
         assert_eq!(result.record("verify").unwrap()["outcome"], "accepted");
@@ -848,7 +898,7 @@ fn qualify_signed_norito(norito: &str, sha2: &str, source_tree: &str, expected_g
     verify();
     let inventory = || {
         let mut files = std::collections::BTreeMap::new();
-        for file in fs::read_dir(pkg.join("target/release/norito.evidence")).unwrap() {
+        for file in fs::read_dir(published.join("norito.evidence")).unwrap() {
             let f = file.unwrap();
             files.insert(f.file_name(), fs::read(f.path()).unwrap());
         }

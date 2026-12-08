@@ -35,10 +35,15 @@ use makoto_cgen::Mode;
 use ofuda::ofuda::SourceMode;
 use ofuda::{EvidenceBundle, Lock, Rebuild};
 use serde_json::json;
+#[cfg(unix)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
+#[cfg(unix)]
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -59,6 +64,13 @@ pub struct ReleaseOptions {
     pub locked: bool,
     pub prove: ProveOptions,
 }
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{open_stage, publish_release};
+#[cfg(windows)]
+pub(crate) use windows::lock_file;
 
 pub fn run(ctx: &Ctx, locked: bool) -> i32 {
     run_with_profile(ctx, locked, None)
@@ -342,21 +354,38 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     // 6. Stage and publish.
     history.enter(Step::Publish);
     let name = pkg.name().to_string();
+    let filename = if native.as_ref().is_some_and(|build| build.target.is_windows()) {
+        format!("{name}.exe")
+    } else {
+        name.clone()
+    };
+    #[cfg(windows)]
+    crate::windows_fs::check_component(&name).map_err(|e| {
+        refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, format!("invalid release filename: {e}")));
+        FAILURE
+    })?;
     let out = staging.join("out");
-    // This command creates the stage root itself, exclusively and private to its owner,
-    // and keeps a descriptor of it. No other principal can reach an entry below it
-    // until publication has fixed the modes, and that work starts at this descriptor,
-    // whatever a path leads to by then.
-    let root = match std::fs::DirBuilder::new().mode(0o700).create(&out).and_then(|()| open_stage(&out)) {
+    // The publisher keeps a handle to the exclusively created stage root. On
+    // Unix it is owner-private until the publisher applies the release modes.
+    #[cfg(unix)]
+    let created = fs::DirBuilder::new().mode(0o700).create(&out);
+    #[cfg(windows)]
+    let created = fs::create_dir(&out);
+    let root = match created.and_then(|()| open_stage(&out)) {
         Ok(root) => root,
         Err(e) => {
             refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, format!("release not published: staging failed: {e}")));
             return Err(FAILURE);
         }
     };
-    let staged = std::fs::write(out.join(&name), &artifact_bytes)
-        .and_then(|_| if native.is_some() { crate::commands::build::set_executable(&out.join(&name)) } else { Ok(()) })
-        .and_then(|_| std::fs::write(out.join(format!("{name}.ofuda")), &bytes))
+    #[cfg(windows)]
+    let write_guard = crate::windows_fs::Directory::open(&out).map_err(|e| {
+        refuse(ctx, &pkg, Diagnostic::error(codes::PUBLISH, Span::DUMMY, format!("cannot pin staging directory: {e}")));
+        FAILURE
+    })?;
+    let staged = fs::File::create_new(out.join(&filename)).and_then(|mut f| f.write_all(&artifact_bytes))
+        .and_then(|_| if native.is_some() { crate::commands::build::set_executable(&out.join(&filename)) } else { Ok(()) })
+        .and_then(|_| fs::File::create_new(out.join(format!("{name}.ofuda"))).and_then(|mut f| f.write_all(&bytes)))
         .map_err(|e| e.to_string())
         .and_then(|_| bundle.write(&out.join(format!("{name}.evidence"))).map_err(|d| d.message));
     if let Err(e) = staged {
@@ -374,6 +403,8 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
         SourceMode::Pinned(digest) => Some((name.as_str(), digest)),
         SourceMode::Editable | SourceMode::EditableRegistry(_) => None,
     };
+    #[cfg(windows)]
+    drop(write_guard);
     let dir = match publish_release(&ctx.target(), &out, &ofuda_digest, pinned, Some(&root)) {
         Ok(dir) => dir,
         Err(error) => {
@@ -381,7 +412,7 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
                 let (display, path_hex) = display_path(path);
                 let mut record = json!({
                     "package": name, "ofuda": ofuda_digest, "generation": generation.display().to_string(), "path": display,
-                    "difference": match difference { Difference::Content => "content", Difference::Permissions => "permissions" },
+                    "difference": match difference { Difference::Content => "content", #[cfg(unix)] Difference::Permissions => "permissions" },
                 });
                 if let Some(hex) = path_hex {
                     record["path_hex"] = json!(hex);
@@ -392,7 +423,11 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
             return Err(FAILURE);
         }
     };
-    let release = ctx.target().join("release");
+    let current = ctx.target().join("release");
+    #[cfg(unix)]
+    let release = &current;
+    #[cfg(windows)]
+    let release = &dir;
     r.status("Ofuda", format!("wrote {}/{name}.ofuda ({ofuda_digest}) and the evidence bundle ({} objects)", release.display(), bundle.len()));
     match ofuda.sources.mode {
         SourceMode::Editable => {}
@@ -401,18 +436,18 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
             "version 3 binds source lock {lock}; verify it in place in {}, with its Kamotsu.sources.lock and objects/", ctx.root.display(),
         )),
     }
-    r.status("Kamotsu", format!("published release {}/{name} ({artifact_digest}) from generation {}; stage S0, back-end evidence {}", release.display(), dir.display(), ofuda.codegen.evidence_kind()));
+    r.status("Kamotsu", format!("published release {}/{filename} ({artifact_digest}) from generation {}; stage S0, back-end evidence {}", release.display(), dir.display(), ofuda.codegen.evidence_kind()));
     let mut record = json!({
         "package": name, "ofuda": ofuda_digest.to_string(), "artifact": artifact_digest.to_string(),
         "obligations": proved.g.obligations.len(), "dir": dir.display().to_string(),
-        "link": release.display().to_string(), "generation": dir.display().to_string(),
+        "link": current.display().to_string(), "generation": dir.display().to_string(),
     });
     if let Some(lock) = ofuda.sources.mode.lock() {
         record["source_lock"] = json!(lock.to_string());
     }
     r.record("release", record);
     Ok(Released {
-        artifact: release.join(&name),
+        artifact: release.join(&filename),
         ofuda: release.join(format!("{name}.ofuda")),
         evidence: release.join(format!("{name}.evidence")),
         dir,
@@ -482,13 +517,14 @@ fn display_path(path: &Path) -> (String, Option<String>) {
     if let Some(path) = path.to_str() {
         return (path.to_owned(), None);
     }
-    let bytes = path.as_os_str().as_bytes();
+    let bytes = path.as_os_str().as_encoded_bytes();
     let hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     (bytes.escape_ascii().to_string(), Some(hex))
 }
 
 /// Keep relative paths (including empty directories) and lstat each entry so
 /// symlinks in a damaged generation are compared without following them.
+#[cfg(unix)]
 fn generation_entries(root: &Path) -> Result<BTreeMap<PathBuf, fs::Metadata>, (PathBuf, io::Error)> {
     let mut entries = BTreeMap::new();
     let mut pending = vec![root.to_owned()];
@@ -509,6 +545,7 @@ fn generation_entries(root: &Path) -> Result<BTreeMap<PathBuf, fs::Metadata>, (P
 /// Whether two files hold the same bytes. A file that cannot be opened or read has
 /// unknown bytes: that is an error naming the file, never a difference. Only an existing
 /// file that is gone or shorter differs.
+#[cfg(unix)]
 fn same_bytes(staged: &Path, existing: &Path) -> io::Result<bool> {
     let at = |path: &Path, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
     let mut staged_file = fs::File::open(staged).map_err(|e| at(staged, e))?;
@@ -541,9 +578,11 @@ enum Difference {
     /// A missing or extra entry, another entry type, or other bytes.
     Content,
     /// The same entry with the same bytes and other execute or search bits.
+    #[cfg(unix)]
     Permissions,
 }
 
+#[cfg(unix)]
 fn first_difference(staged: &Path, existing: &Path, expected: &BTreeMap<PathBuf, fs::Metadata>) -> io::Result<Option<(PathBuf, Difference)>> {
     // An existing entry that cannot be inspected (another owner's 0700 directory, an
     // I/O error) is reported as that error. Its bytes are unknown, so it is not called a
@@ -576,6 +615,7 @@ fn first_difference(staged: &Path, existing: &Path, expected: &BTreeMap<PathBuf,
 /// The permission bits of a published entry. They follow from the entry alone, so the
 /// umask of the publishing process never reaches a generation: directories and
 /// executable files are 0755 and every other file is 0644.
+#[cfg(unix)]
 fn published_mode(meta: &fs::Metadata) -> u32 {
     if meta.is_dir() || meta.permissions().mode() & 0o111 != 0 {
         0o755
@@ -587,6 +627,7 @@ fn published_mode(meta: &fs::Metadata) -> u32 {
 /// Why a staged entry cannot be published, if it cannot. A generation holds directories
 /// and files with one name each. A file with a second name shares its inode with a file
 /// outside the stage, so fixing its mode would also change that file.
+#[cfg(unix)]
 fn unpublishable(meta: &fs::Metadata) -> Option<&'static str> {
     if meta.is_dir() || (meta.is_file() && meta.nlink() == 1) {
         None
@@ -598,6 +639,7 @@ fn unpublishable(meta: &fs::Metadata) -> Option<&'static str> {
 }
 
 /// Open a stage root for the work publication does through descriptors.
+#[cfg(unix)]
 fn open_stage(staged: &Path) -> io::Result<fs::File> {
     use rustix::fs::{open, Mode, OFlags};
     let flags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
@@ -617,6 +659,7 @@ fn open_stage(staged: &Path) -> io::Result<fs::File> {
 /// (as `release` creates it) therefore stays unreachable for other principals until
 /// every entry below it has its published mode, which no other principal can change.
 /// One descriptor is open per level of the tree, however many entries a directory holds.
+#[cfg(unix)]
 fn set_published_modes(staged: &Path, root: &fs::File) -> io::Result<()> {
     use rustix::fs::{openat, Dir, Mode, OFlags};
     // NONBLOCK: opening a FIFO in an entry's place must not wait for a writer.
@@ -657,6 +700,7 @@ fn set_published_modes(staged: &Path, root: &fs::File) -> io::Result<()> {
 /// Refuse a staged inventory that holds anything but directories and singly linked
 /// files. The inventory read after the modes were fixed (`published`) must also show
 /// those modes on every entry: an entry that arrived since would not have one.
+#[cfg(unix)]
 fn check_staged_entries(staged: &Path, entries: &BTreeMap<PathBuf, fs::Metadata>, published: bool) -> Result<(), String> {
     if let Some((path, _)) = entries.iter().find(|(_, m)| !m.is_dir() && !m.is_file()) {
         return Err(format!("unexpected file type in staged generation at {}", path.display()));
@@ -673,6 +717,7 @@ fn check_staged_entries(staged: &Path, entries: &BTreeMap<PathBuf, fs::Metadata>
 }
 
 /// Whether `entries`, an inventory read by path, has the directory `root` at its root.
+#[cfg(unix)]
 fn inventory_of(entries: &BTreeMap<PathBuf, fs::Metadata>, root: &fs::Metadata) -> bool {
     entries.get(Path::new("")).is_some_and(|m| m.is_dir() && (m.dev(), m.ino()) == (root.dev(), root.ino()))
 }
@@ -698,6 +743,7 @@ impl std::fmt::Display for PublishError {
             ),
             // An earlier publication under a umask that removes execute or search bits
             // (077, 027) leaves such a generation. Its bytes may be the certified ones.
+            #[cfg(unix)]
             Self::Divergent { generation, path, difference: Difference::Permissions } => write!(
                 f, "generation {} does not have the permissions a release publishes: an execute or search bit differs (first differing path: {}). It is not rewritten. To recover, remove that directory and release again",
                 generation.display(), display_path(path).0,
@@ -708,6 +754,7 @@ impl std::fmt::Display for PublishError {
 }
 
 /// Find the direct entry retained by a link, including absolute or aliased targets.
+#[cfg(unix)]
 fn previous_generation(releases: &Path, path: &Path) -> Option<PathBuf> {
     let parent = path.parent()?;
     if parent == releases {
@@ -723,13 +770,14 @@ fn previous_generation(releases: &Path, path: &Path) -> Option<PathBuf> {
 }
 
 fn is_generation_name(name: &std::ffi::OsStr) -> bool {
-    let bytes = name.as_bytes();
+    let bytes = name.as_encoded_bytes();
     (bytes.len() == 64 && bytes.iter().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
         || bytes.strip_prefix(b"previous-").is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit))
 }
 
 /// `anchor` is a descriptor of the stage root that the caller has held since it created
 /// that directory. Without one the root is opened here, at the path as it is now.
+#[cfg(unix)]
 fn publish_release(target: &Path, staged: &Path, ofuda: &Digest, sources: Option<(&str, Digest)>, anchor: Option<&fs::File>) -> Result<PathBuf, PublishError> {
     let releases = target.join("releases");
     fs::create_dir_all(&releases).map_err(|e| format!("cannot create {}: {e}", releases.display()))?;
@@ -844,7 +892,7 @@ pub fn diagnostics(items: Vec<Diagnostic>) -> Diagnostics {
     d
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

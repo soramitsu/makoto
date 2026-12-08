@@ -25,7 +25,7 @@ Use `Artifact.path` to read the atomically published executable.
   element as well. This leaves every in-domain subscript unchanged and allows
   both loads and stores to use the saved subscript without a second check.
   Release `Unreachable` returns a zero-initialized result.
-- The native recipe selects Apple clang and ld from Xcode in its standard install
+- The macOS recipe selects Apple clang and ld from Xcode in its standard install
   location, with macOS 14.0 as the deployment target. The SDK identity covers
   the version and settings, the target header dependencies and libSystem link
   stubs. The recipe also binds Xcode's libtapi, libcodedirectory, libLTO and
@@ -35,6 +35,16 @@ Use `Artifact.path` to read the atomically published executable.
   memory operations (`_memcpy`, `_memmove`, `_memset`, `_bzero`) and synchronous
   scheduling (`_dispatch_apply_f`). The recipe assumes sufficient stack under
   E-STACK and disables compiler-inserted stack helpers.
+
+- On ARM64 and x86-64 Linux, the host recipe selects the distribution's Clang, LLD,
+  musl headers, startup objects and static runtime archives. Its object-file check
+  bounds the generated program's runtime references before static linking resolves them.
+  The final ELF check covers the target and loader-facing layout. [Release recipes](../../kotowari/05-toolchain.md#73-build-recipes-01)
+
+- On ARM64 and x86-64 Windows, Clang emits COFF and LLD links a PE32+ console image.
+  The embedded runtime supplies byte I/O, memory operations and stack probes for the
+  chosen ABI. The recipe checks the program object before linking and inspects the
+  final machine type, section layout and Kernel32 imports. [Windows recipe](src/recipe/windows.rs)
 
 ## Native loop optimizations
 

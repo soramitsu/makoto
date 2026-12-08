@@ -4,6 +4,7 @@ mod common;
 use common::{kamotsu, Dir, Run};
 use sha2::{Digest, Sha256};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
@@ -114,14 +115,20 @@ fn publishing_keeps_files_outside_the_package_untouched() {
     fs::create_dir(&outside).unwrap();
     let sentinel = outside.join("out.mkt");
     fs::write(&sentinel, b"original").unwrap();
-    symlink(&outside, root.join("src")).unwrap();
-    refused(kamotsu(&root, &["generate"]), "cannot publish");
-    fs::remove_file(root.join("src")).unwrap();
+    #[cfg(unix)]
+    {
+        symlink(&outside, root.join("src")).unwrap();
+        refused(kamotsu(&root, &["generate"]), "cannot publish");
+        fs::remove_file(root.join("src")).unwrap();
+    }
     fs::create_dir(root.join("src")).unwrap();
     let output = root.join("src/out.mkt");
-    symlink(&sentinel, &output).unwrap();
-    refused(kamotsu(&root, &["generate"]), "regular file");
-    fs::remove_file(&output).unwrap();
+    #[cfg(unix)]
+    {
+        symlink(&sentinel, &output).unwrap();
+        refused(kamotsu(&root, &["generate"]), "regular file");
+        fs::remove_file(&output).unwrap();
+    }
     fs::hard_link(&sentinel, &output).unwrap();
     let generated = kamotsu(&root, &["generate"]);
     assert_eq!(generated.code, 0, "{}", generated.summary());

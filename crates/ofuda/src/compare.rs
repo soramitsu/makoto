@@ -14,9 +14,9 @@
 //! | `Native` | 7 | `codegen.generated_c`, `codegen.recipe`, `codegen.tools`, `codegen.reproducible`, `artifact` |
 //! | `Policy` | 6 | `package_policy` (the recomputed package policy's digest and verdict) |
 //!
-//! `codegen.evidence_kind` and `codegen.target` are fixed by the running toolchain's stage and
-//! its single target, so they are compared with the source fields; the recipe and tool
-//! identities need the native tool environment.
+//! The verifier selects its stage and native target locally before inspecting build tools.
+//! Step 4 can therefore compare `codegen.evidence_kind` and `codegen.target` immediately.
+//! Step 7 measures the tools, rebuilds for that target and compares the artifact bytes.
 //!
 //! Keyed lists are matched by key — `sources.files` by path, `interfaces` by module,
 //! `obligations` and `assumptions` by id, `examples` by function — so that a missing entry,

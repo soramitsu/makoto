@@ -33,6 +33,23 @@ use ofuda::policy::PolicyRole;
 use ofuda::{compare_parts, EvidenceBundle, Ofuda, Part, Policy, Rebuild, Verdict};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::fs::read as read_input;
+
+#[cfg(windows)]
+fn read_input(path: &Path) -> std::io::Result<Vec<u8>> {
+    use crate::windows_fs::{check_component, regular, Directory};
+    use std::io::{self, Read};
+
+    let name = path.file_name().and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a file name"))?;
+    check_component(name)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = Directory::open(parent)?;
+    let mut bytes = Vec::new();
+    regular(&dir.path().join(name))?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
 
 /// The outcome of a verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,7 +215,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     let verifier_policy = match policy_path {
         None => Policy::strict(),
         Some(p) => {
-            let text = match std::fs::read(p) {
+            let text = match read_input(p) {
                 Ok(b) => String::from_utf8_lossy(&b).into_owned(),
                 Err(e) => {
                     refusals.refuse(6, Diagnostic::error(codes::IO, Span::DUMMY, format!("cannot read the verifier policy {}: {e}", p.display())));
@@ -219,7 +236,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     };
 
     // Step 1: decode strictly.
-    let bytes = match std::fs::read(ofuda_path) {
+    let bytes = match read_input(ofuda_path) {
         Ok(b) => b,
         Err(e) => {
             refusals.refuse(1, Diagnostic::error(codes::IO, Span::DUMMY, format!("cannot read {}: {e}", ofuda_path.display())));
@@ -444,7 +461,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
         }
     };
     let same_as_recorded = makoto_base::digest(DigestKind::Artifact, &rebuilt_bytes) == presented.artifact.digest;
-    let same_as_presented = match std::fs::read(artifact_path) {
+    let same_as_presented = match read_input(artifact_path) {
         Ok(bytes) if bytes == rebuilt_bytes => true,
         Ok(bytes) => {
             let first = bytes.iter().zip(&rebuilt_bytes).position(|(a, b)| a != b);

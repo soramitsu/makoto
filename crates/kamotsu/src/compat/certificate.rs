@@ -2,6 +2,7 @@
 use super::proof::Phase;
 use crate::{native::WorkDir, native_proof};
 use makoto_base::{digest, from_canonical, to_canonical, Digest, DigestKind};
+#[cfg(unix)]
 use rustix::fs::{open, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -59,7 +60,11 @@ fn regular(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     if !fs::symlink_metadata(path).map_err(err)?.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
+    #[cfg(unix)]
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    #[cfg(windows)]
+    let file = crate::windows_fs::regular(path).map_err(err)?;
+    #[cfg(unix)]
     let file = fs::File::from(open(path, flags, Mode::empty()).map_err(|e| err(e.into()))?);
     let meta = file.metadata().map_err(err)?;
     if !meta.is_file() { return Err(format!("{} is not a regular file", path.display())); }
@@ -72,6 +77,8 @@ fn regular(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
 }
 
 fn directory(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    crate::windows_fs::Directory::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.is_dir() {
         return Err(format!("{} is not a directory", path.display()));
     }

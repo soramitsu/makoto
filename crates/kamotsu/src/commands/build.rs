@@ -47,7 +47,12 @@ fn build(ctx: &Ctx, history: &mut Execution) -> i32 {
     r.status("Makotoc", "native code generated (trusted back end, stage S0; checked build: runtime safety checks preserve each fault site)");
     history.enter(Step::Publish);
     let dest_dir = ctx.target().join("debug");
-    let dest = dest_dir.join(pkg.name());
+    #[cfg(windows)]
+    if let Err(e) = crate::windows_fs::check_component(pkg.name()) {
+        r.diagnostic(&Diagnostic::error(codes::IO, Span::DUMMY, format!("invalid executable name: {e}")), &pkg.map);
+        return FAILURE;
+    }
+    let dest = if recipe.target().is_windows() { dest_dir.join(format!("{}.exe", pkg.name())) } else { dest_dir.join(pkg.name()) };
     let publish = std::fs::create_dir_all(&dest_dir)
         .and_then(|_| set_executable(&built.path))
         .and_then(|_| std::fs::rename(&built.path, &dest));
@@ -59,9 +64,15 @@ fn build(ctx: &Ctx, history: &mut Execution) -> i32 {
     SUCCESS
 }
 
+#[cfg(unix)]
 pub fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut perm = std::fs::metadata(path)?.permissions();
     perm.set_mode(0o755);
     std::fs::set_permissions(path, perm)
+}
+
+#[cfg(windows)]
+pub fn set_executable(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
 }

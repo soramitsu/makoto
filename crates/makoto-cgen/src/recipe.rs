@@ -1,4 +1,4 @@
-//! Native recipe `cc-macos-arm64/1` (Kotowari 05 §7.3).
+//! Native build recipes (Kotowari 05 §7.3). Linux recipes produce static musl ELF images.
 //!
 //! Apple clang compiles a single generated unit. Apple's linker uses LC_MAIN and signs the
 //! image ad hoc itself. There are no startup objects, response files or shell commands.
@@ -7,6 +7,11 @@
 //!
 //! The only allowed dynamic library is libSystem. Its only allowed imports are Darwin's
 //! stream, termination, memory and synchronous parallel-loop operations in IMPORTS.
+
+mod elf;
+mod linux;
+mod pe;
+mod windows;
 
 use crate::host_libraries::{compiled_units, Unit, UnitHeaders};
 use makoto_base::{
@@ -20,8 +25,13 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Static identity of the native recipe, available before probing the host toolchain.
-pub const RECIPE_ID: &str = "cc-macos-arm64/1";
-pub const TARGET_NAME: &str = "arm64-apple-macos";
+// Unsupported hosts can still replay source proofs and describe the bootstrap recipe.
+const DEFAULT_TARGET: Target = match Target::native() {
+    Some(target) => target,
+    None => Target::Arm64AppleMacos,
+};
+pub const RECIPE_ID: &str = DEFAULT_TARGET.recipe_id();
+pub const TARGET_NAME: &str = DEFAULT_TARGET.name();
 const DEVELOPER: &str = "/Applications/Xcode.app/Contents/Developer";
 const TOOLCHAIN: &str = "Toolchains/XcodeDefault.xctoolchain/usr";
 const SDK: &str = "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
@@ -189,6 +199,52 @@ pub(crate) fn diagnostic(code: &str, message: &str) -> Diagnostics {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Arm64AppleMacos,
+    Arm64LinuxMusl,
+    X86_64LinuxMusl,
+    Arm64Windows,
+    X86_64Windows,
+}
+
+impl Target {
+    pub const fn native() -> Option<Self> {
+        if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            Some(Self::Arm64LinuxMusl)
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some(Self::X86_64LinuxMusl)
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Some(Self::Arm64AppleMacos)
+        } else if cfg!(all(windows, target_arch = "aarch64")) {
+            Some(Self::Arm64Windows)
+        } else if cfg!(all(windows, target_arch = "x86_64")) {
+            Some(Self::X86_64Windows)
+        } else {
+            None
+        }
+    }
+
+    pub const fn is_windows(self) -> bool {
+        matches!(self, Self::Arm64Windows | Self::X86_64Windows)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Arm64AppleMacos => "arm64-apple-macos",
+            Self::Arm64LinuxMusl => "aarch64-unknown-linux-musl",
+            Self::X86_64LinuxMusl => "x86_64-unknown-linux-musl",
+            Self::Arm64Windows => "aarch64-pc-windows-msvc",
+            Self::X86_64Windows => "x86_64-pc-windows-msvc",
+        }
+    }
+
+    pub const fn recipe_id(self) -> &'static str {
+        match self {
+            Self::Arm64AppleMacos => "cc-macos-arm64/1",
+            Self::Arm64LinuxMusl => "cc-linux-arm64-musl/1",
+            Self::X86_64LinuxMusl => "cc-linux-x86_64-musl/1",
+            Self::Arm64Windows => "cc-windows-arm64/1",
+            Self::X86_64Windows => "cc-windows-x86_64/1",
+        }
+    }
 }
 
 /// `version` is the native tool's version line, or the SDK's product version.
@@ -203,7 +259,7 @@ pub struct ToolIdentities {
     pub cc: ToolIdentity,
     pub linker: ToolIdentity,
     pub sdk: ToolIdentity,
-    /// Digest of Apple's dyld_info, the program which reads the final loader import tables.
+    /// Identity of the recipe's linked image inspector.
     pub inspector: Digest,
 }
 
@@ -211,8 +267,21 @@ pub struct ToolIdentities {
 /// paths, flags, environment variables, include paths or linker arguments.
 #[derive(Clone)]
 pub struct Recipe {
-    tools: ToolIdentities,
+    target: Target,
     digest: Digest,
+    platform: PlatformRecipe,
+}
+
+#[derive(Clone)]
+enum PlatformRecipe {
+    Darwin(DarwinRecipe),
+    Linux(linux::LinuxRecipe, ToolIdentities),
+    Windows(windows::WindowsRecipe, ToolIdentities),
+}
+
+#[derive(Clone)]
+struct DarwinRecipe {
+    tools: ToolIdentities,
     resource: PathBuf,
     tool_libraries: BTreeMap<&'static str, Digest>,
     inputs: BTreeMap<PathBuf, Digest>,
@@ -223,7 +292,7 @@ impl std::fmt::Debug for Recipe {
         f.debug_struct("Recipe")
             .field("id", &self.id())
             .field("digest", &self.digest)
-            .field("tools", &self.tools)
+            .field("tools", self.tools())
             .finish_non_exhaustive()
     }
 }
@@ -462,16 +531,18 @@ fn sdk_inputs(resource: &Path) -> Result<(BTreeMap<PathBuf, Digest>, Digest), Di
 }
 
 impl Recipe {
-    /// Select and identify the stage-S0 template in the local Xcode installation.
+    /// Measure the toolchain for the selected recipe. The package CLI selects its native target.
     pub fn for_target(target: Target) -> Result<Self, Diagnostics> {
-        match target {
-            Target::Arm64AppleMacos if !cfg!(all(target_os = "macos", target_arch = "aarch64")) => {
-                return Err(diagnostic(
-                    ENV,
-                    "arm64-apple-macos native tools are unavailable on this host",
-                ));
-            }
-            Target::Arm64AppleMacos => {}
+        if target.is_windows() {
+            let (recipe, tools, digest) = windows::measure(target)?;
+            return Ok(Self { target, digest, platform: PlatformRecipe::Windows(recipe, tools) });
+        }
+        if Some(target) != Target::native() {
+            return Err(diagnostic(ENV, &format!("{} native tools are unavailable on this host", target.name())));
+        }
+        if target != Target::Arm64AppleMacos {
+            let (recipe, tools, digest) = linux::measure(target)?;
+            return Ok(Self { target, digest, platform: PlatformRecipe::Linux(recipe, tools) });
         }
         let resource = resource_dir()?;
         let (inputs, sdk_digest) = sdk_inputs(&resource)?;
@@ -486,8 +557,8 @@ impl Recipe {
         };
         let err = || diagnostic(ENV, "invalid build recipe identity");
         let mut object = from_canonical("{}").map_err(|_| err())?;
-        object["id"] = RECIPE_ID.into();
-        object["target"] = TARGET_NAME.into();
+        object["id"] = target.recipe_id().into();
+        object["target"] = target.name().into();
         object["stage"] = "S0".into();
         object["environment"] = ENVIRONMENT
             .iter()
@@ -532,22 +603,34 @@ impl Recipe {
         }
         let bytes = to_canonical(&object).map_err(|_| err())?;
         Ok(Recipe {
-            tools,
+            target,
             digest: digest(DigestKind::Recipe, bytes.as_bytes()),
-            resource,
-            tool_libraries,
-            inputs,
+            platform: PlatformRecipe::Darwin(DarwinRecipe { tools, resource, tool_libraries, inputs }),
         })
+    }
+
+    pub fn target(&self) -> Target {
+        self.target
     }
 
     pub fn digest(&self) -> Digest {
         self.digest
     }
     pub fn id(&self) -> &'static str {
-        RECIPE_ID
+        self.target.recipe_id()
     }
     pub fn tools(&self) -> &ToolIdentities {
-        &self.tools
+        match &self.platform {
+            PlatformRecipe::Darwin(recipe) => &recipe.tools,
+            PlatformRecipe::Linux(_, tools) | PlatformRecipe::Windows(_, tools) => tools,
+        }
+    }
+
+    fn darwin(&self) -> Result<&DarwinRecipe, Diagnostics> {
+        match &self.platform {
+            PlatformRecipe::Darwin(recipe) => Ok(recipe),
+            PlatformRecipe::Linux(..) | PlatformRecipe::Windows(..) => Err(diagnostic(ENV, "checked builds using external host libraries require the macOS recipe")),
+        }
     }
 }
 
@@ -791,6 +874,11 @@ fn check_translation_unit(source: &str) -> Result<(), Diagnostics> {
 /// own artifacts. A failed compile, link or import check publishes nothing.
 pub fn build(c_source: &str, recipe: &Recipe, out_dir: &Path) -> Result<Artifact, Diagnostics> {
     check_translation_unit(c_source)?;
+    let recipe = match &recipe.platform {
+        PlatformRecipe::Linux(linux, tools) => return linux::build(c_source, linux, tools, out_dir),
+        PlatformRecipe::Windows(recipe, tools) => return windows::build(c_source, recipe, tools, out_dir),
+        PlatformRecipe::Darwin(recipe) => recipe,
+    };
     check_tools(recipe)?;
     let stage = Stage::new(out_dir)?;
     compile_program(&stage, c_source, recipe)?;
@@ -829,7 +917,7 @@ pub fn build(c_source: &str, recipe: &Recipe, out_dir: &Path) -> Result<Artifact
 
 /// Refuse a native tool, or a library a tool loads, that changed since the recipe was
 /// selected. Every build starts here.
-fn check_tools(recipe: &Recipe) -> Result<(), Diagnostics> {
+fn check_tools(recipe: &DarwinRecipe) -> Result<(), Diagnostics> {
     for (name, expected) in [
         ("clang", recipe.tools.cc.digest),
         ("ld", recipe.tools.linker.digest),
@@ -855,7 +943,7 @@ fn check_tools(recipe: &Recipe) -> Result<(), Diagnostics> {
 
 /// Compile the generated unit in `stage` under the recipe, and require that it read the
 /// recipe's prelude headers and nothing else.
-fn compile_program(stage: &Stage, c_source: &str, recipe: &Recipe) -> Result<(), Diagnostics> {
+fn compile_program(stage: &Stage, c_source: &str, recipe: &DarwinRecipe) -> Result<(), Diagnostics> {
     fs::write(stage.0.join("program.c"), c_source)
         .map_err(|_| diagnostic(IO, "could not write generated C in the build stage"))?;
     let mut cc = command("clang");
@@ -910,7 +998,7 @@ fn publish(stage: &Stage, out_dir: &Path, c_source: &str) -> Result<Artifact, Di
 /// its own, so both search the same directories and find the same files in them,
 /// whatever else a program links. Inline assembly is refused: an assembler directive
 /// can read a file (`.incbin`) that no dependency report names.
-fn unit_compiler(dir: &Path, unit: &Unit, recipe: &Recipe, libraries: &crate::HostLibraries) -> Result<Command, Diagnostics> {
+fn unit_compiler(dir: &Path, unit: &Unit, recipe: &DarwinRecipe, libraries: &crate::HostLibraries) -> Result<Command, Diagnostics> {
     fs::create_dir(dir)
         .and_then(|()| fs::write(dir.join(unit.source), unit.text))
         .map_err(|_| diagnostic(IO, "could not stage a host runtime source"))?;
@@ -965,6 +1053,7 @@ fn outside_host_inputs(path: &Path) -> Diagnostics {
 /// it checks the tools first and then every header its own compile reads: a header the
 /// inventory lacks stops that build, and one it holds needlessly is only bound.
 pub(crate) fn inventory_units(units: &[&Unit], libraries: &crate::HostLibraries, recipe: &Recipe) -> Result<Vec<UnitHeaders>, Diagnostics> {
+    let recipe = recipe.darwin()?;
     let stage = Stage::new(&std::env::temp_dir())?;
     let mut inventories = Vec::new();
     for (index, unit) in units.iter().enumerate() {
@@ -1046,7 +1135,7 @@ fn check_unit_headers(paths: Vec<PathBuf>, unit: &Unit, measured: &UnitHeaders) 
 /// Compile one unit of the host runtime in a directory of its own below `stage`, write
 /// its object into `stage`, and require of what the compiler read what
 /// `check_unit_headers` states.
-fn compile_unit(stage: &Stage, unit: &Unit, recipe: &Recipe, libraries: &crate::HostLibraries, measured: &UnitHeaders) -> Result<(), Diagnostics> {
+fn compile_unit(stage: &Stage, unit: &Unit, recipe: &DarwinRecipe, libraries: &crate::HostLibraries, measured: &UnitHeaders) -> Result<(), Diagnostics> {
     let dir = stage.0.join(format!("{}.unit", unit.object));
     let mut cc = unit_compiler(&dir, unit, recipe, libraries)?;
     cc.args(["-MD", "-MF", "unit.d", "-MT", "program.o", "-c", unit.source, "-o"]).arg(Path::new("..").join(unit.object));
@@ -1062,7 +1151,7 @@ fn compile_unit(stage: &Stage, unit: &Unit, recipe: &Recipe, libraries: &crate::
 /// archive: a symbol that only that archive defines stays undefined and the link fails.
 /// The linker's dependency report must name every object and archive of the stage, and
 /// every other file it opened must be an input of the recipe with unchanged bytes.
-fn link_host(stage: &Stage, objects: &[&str], archives: &[PathBuf], recipe: &Recipe) -> Result<(), Diagnostics> {
+fn link_host(stage: &Stage, objects: &[&str], archives: &[PathBuf], recipe: &DarwinRecipe) -> Result<(), Diagnostics> {
     let mut link = command("ld");
     substitute(&mut link, HOST_LINK, &recipe.resource, &recipe.tools.sdk.version);
     link.arg("program.o").args(objects).args(archives).arg(sdk().join("usr/lib/libSystem.tbd"));
@@ -1140,6 +1229,7 @@ pub fn build_checked_host(
     libraries: &crate::HostLibraries,
     out_dir: &Path,
 ) -> Result<Artifact, Diagnostics> {
+    let recipe = recipe.darwin()?;
     let needs = crate::HostNeeds::of_program(program);
     let c = if cases.is_empty() { crate::emit_c(program, crate::Mode::Checked)? }
             else { crate::emit_test_suite(program, cases)? };
@@ -1334,6 +1424,7 @@ mod tests {
         assert!(link_inputs(&report(&[stub]), &closed).is_err());
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn refusal(result: Result<(), Diagnostics>) -> String {
         result.unwrap_err().iter().map(|d| format!("{} {} {}\n", d.code, d.message, d.notes.join("\n"))).collect()
     }
@@ -1346,6 +1437,7 @@ mod tests {
     #[test]
     fn the_host_runtime_compiles_against_its_inventoried_headers_and_no_others() {
         let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+        let darwin = recipe.darwin().unwrap();
         let files = crate::HostNeeds::of(makoto_core::HostOp::Open);
         let libraries = crate::HostLibraries::measure(files, &crate::HostPrefixes { openssl: Vec::new(), blst: Vec::new() }).unwrap();
         let units = compiled_units(files);
@@ -1358,14 +1450,14 @@ mod tests {
         let socket = sdk().join("usr/include/sys/socket.h");
         assert_eq!(inventory.files.get(&socket), Some(&file_digest(&socket).unwrap()));
         // The recipe's SDK identity is the prelude's headers: it does not hold this one.
-        assert!(!recipe.inputs.contains_key(&socket));
+        assert!(!darwin.inputs.contains_key(&socket));
         assert!(inventory.logical.keys().all(|name| name.starts_with("sdk/") || name.starts_with("resource/")));
         // The same compiler and the same files: the inventory is reproducible.
         assert_eq!(inventory_units(&units, &libraries, &recipe).unwrap(), [inventory.clone()]);
 
         let compile = |unit: &Unit, measured: &UnitHeaders| {
             let stage = Stage::new(&std::env::temp_dir()).unwrap();
-            compile_unit(&stage, unit, &recipe, &libraries, measured)?;
+            compile_unit(&stage, unit, darwin, &libraries, measured)?;
             assert!(stage.0.join(unit.object).is_file());
             Ok(())
         };
@@ -1377,7 +1469,7 @@ mod tests {
         assert!(changed.starts_with(BUILD) && changed.contains("sys/socket.h") && changed.contains("changed after it was measured"), "{changed}");
         // The same holds for a header that the recipe measured for the prelude: a unit's
         // headers are compared with the unit's inventory, and none is accepted by name.
-        let shared = inventory.files.keys().find(|path| recipe.inputs.contains_key(*path) && path.extension().is_some_and(|e| e == "h")).unwrap().clone();
+        let shared = inventory.files.keys().find(|path| darwin.inputs.contains_key(*path) && path.extension().is_some_and(|e| e == "h")).unwrap().clone();
         let mut stale = inventory.clone();
         stale.files.insert(shared.clone(), digest(DigestKind::Tool, b"another prelude header"));
         let changed = refusal(compile(host, &stale));
@@ -1396,7 +1488,7 @@ mod tests {
         let unread = refusal(compile(host, &wider));
         assert!(unread.starts_with(BUILD) && unread.contains("fnmatch.h") && unread.contains("did not read"), "{unread}");
         // The prelude's inventory, which is all the recipe binds, does not admit the unit.
-        let prelude = UnitHeaders { files: recipe.inputs.clone(), ..UnitHeaders::default() };
+        let prelude = UnitHeaders { files: darwin.inputs.clone(), ..UnitHeaders::default() };
         assert!(refusal(compile(host, &prelude)).contains("outside the measured host libraries and the header inventory"));
 
         // A probe is a dependency: the report of a unit names a header it only tested
@@ -1437,11 +1529,12 @@ mod tests {
     #[test]
     fn the_host_link_has_no_compiler_runtime_archive_to_read() {
         let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+        let darwin = recipe.darwin().unwrap();
         // The imports of the linked program, which exits with zero.
         let link = |source: &str| {
             let stage = Stage::new(&std::env::temp_dir()).unwrap();
-            compile_program(&stage, source, &recipe)?;
-            link_host(&stage, &[], &[], &recipe)?;
+            compile_program(&stage, source, darwin)?;
+            link_host(&stage, &[], &[], darwin)?;
             let status = Command::new(stage.0.join("program")).status().unwrap();
             assert_eq!(status.code(), Some(0));
             run(command("dyld_info").args(INSPECT), &stage.0, CLOSURE, "could not inspect linked import inventory").map(|imports| String::from_utf8(imports).unwrap())
@@ -1468,8 +1561,9 @@ mod tests {
     #[test]
     fn a_dynamic_library_named_as_an_archive_is_not_linked_into_a_program() {
         let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+        let darwin = recipe.darwin().unwrap();
         let stage = Stage::new(&std::env::temp_dir()).unwrap();
-        compile_program(&stage, "extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n", &recipe).unwrap();
+        compile_program(&stage, "extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n", darwin).unwrap();
         let archive = Path::new("host-libs/blst/lib/libblst.a");
         fs::create_dir_all(stage.0.join(archive).parent().unwrap()).unwrap();
         fs::write(stage.0.join("next.c"), "int next(int n) { return n + 1; }\n").unwrap();
@@ -1478,7 +1572,7 @@ mod tests {
         cc.args(["-dynamiclib", "-install_name", "/nonexistent/libnext.dylib", "next.c", "-o"]).arg(archive);
         run(&mut cc, &stage.0, BUILD, "could not build a dynamic library").unwrap();
         assert!(!fs::read(stage.0.join(archive)).unwrap().starts_with(b"!<arch>\n"));
-        let refused = refusal(link_host(&stage, &[], &[archive.to_path_buf()], &recipe));
+        let refused = refusal(link_host(&stage, &[], &[archive.to_path_buf()], darwin));
         assert!(refused.starts_with(CLOSURE) && refused.contains("links a dynamic library other than libSystem"), "{refused}");
     }
 
@@ -1488,15 +1582,16 @@ mod tests {
     #[test]
     fn a_host_link_of_objects_with_debug_information_is_reproducible() {
         let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+        let darwin = recipe.darwin().unwrap();
         let linked = || {
             let stage = Stage::new(&std::env::temp_dir()).unwrap();
-            compile_program(&stage, "extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n", &recipe).unwrap();
+            compile_program(&stage, "extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n", darwin).unwrap();
             fs::write(stage.0.join("debug.c"), "int next(int n) { return n + 1; }\n").unwrap();
             let mut cc = command("clang");
-            substitute(&mut cc, CC_ARGS, &recipe.resource, &recipe.tools.sdk.version);
+            substitute(&mut cc, CC_ARGS, &darwin.resource, &recipe.tools().sdk.version);
             cc.args(["-g", "-c", "debug.c", "-o", "debug.o"]);
             run(&mut cc, &stage.0, BUILD, "could not compile an object with debug information").unwrap();
-            link_host(&stage, &["debug.o"], &[], &recipe).unwrap();
+            link_host(&stage, &["debug.o"], &[], darwin).unwrap();
             let bytes = fs::read(stage.0.join("program")).unwrap();
             let name = stage.0.file_name().unwrap().as_encoded_bytes().to_vec();
             (bytes, name)

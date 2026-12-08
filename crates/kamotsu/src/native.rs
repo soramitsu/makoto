@@ -47,6 +47,7 @@ impl Drop for WorkDir {
 /// What a native build established.
 #[derive(Clone, Debug)]
 pub struct NativeBuild {
+    pub target: Target,
     pub generated_c: Digest,
     pub recipe_id: String,
     pub recipe_digest: Digest,
@@ -57,7 +58,7 @@ pub struct NativeBuild {
     pub path: PathBuf,
 }
 
-/// Select the toolchain's own recipe for the 0.1 target. Failing to find the native tools is
+/// Select the toolchain's own recipe for this host. Failing to find the native tools is
 /// [`codes::NATIVE_UNAVAILABLE`] (infrastructure).
 ///
 /// The first successful measurement is kept for the rest of the process. A command that
@@ -74,11 +75,14 @@ pub fn recipe() -> Result<Recipe, Diagnostics> {
 }
 
 fn measure() -> Result<Recipe, Diagnostics> {
-    Recipe::for_target(Target::Arm64AppleMacos).map_err(|d| {
+    let target = Target::native().ok_or_else(|| crate::prove::one(
+        codes::NATIVE_UNAVAILABLE,
+        format!("no native release recipe for {} on {}", std::env::consts::ARCH, std::env::consts::OS),
+    ))?;
+    Recipe::for_target(target).map_err(|d| {
         let mut out = Diagnostics::new();
         out.push(
-            Diagnostic::error(codes::NATIVE_UNAVAILABLE, Span::DUMMY, "the native tool environment of recipe cc-macos-arm64/1 is not available on this host")
-                .with_note("this is an infrastructure condition, not a verdict on the program"),
+            Diagnostic::error(codes::NATIVE_UNAVAILABLE, Span::DUMMY, format!("cannot load the native tool environment for recipe {}", target.recipe_id())),
         );
         out.extend(d);
         out
@@ -206,6 +210,7 @@ pub(crate) fn build_c(c: &str, recipe: &Recipe, out_dir: &Path) -> Result<Native
     std::fs::create_dir_all(out_dir).map_err(|e| crate::prove::one(codes::IO, format!("cannot create `{}`: {e}", out_dir.display())))?;
     let a = makoto_cgen::build(c, recipe, out_dir)?;
     Ok(NativeBuild {
+        target: recipe.target(),
         generated_c: a.generated_c,
         recipe_id: recipe.id().to_string(),
         recipe_digest: recipe.digest(),

@@ -109,7 +109,12 @@ pub(crate) fn write(lock: &SourceLock, source_store: &Path, dest: &Path) -> Resu
     // Check declared edges as well as object digests. Source-only exports also work
     // before the root can compile or its proofs can be completed.
     lock.graph(&staged_objects, &bundle)?;
+    // On Windows rename refuses to replace an existing directory, including an empty one.
+    #[cfg(windows)]
+    let _guard = crate::windows_fs::Directory::open(parent).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     let guard = fs::File::open(parent).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     guard.lock().map_err(|e| e.to_string())?;
     match fs::symlink_metadata(dest) {
         Ok(_) => {

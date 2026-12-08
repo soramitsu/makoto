@@ -44,6 +44,10 @@ pub mod release;
 pub mod report;
 pub mod sources;
 pub mod verify;
+#[cfg(windows)]
+pub(crate) use makoto_base::windows_fs;
+#[cfg(windows)]
+mod windows_host;
 pub(crate) mod witness_cache;
 
 pub use package::{load, LoadError, Package};

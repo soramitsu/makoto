@@ -16,7 +16,7 @@ use makoto_base::{digest, Diagnostic, Diagnostics, Digest, DigestKind, Span};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 /// Evidence objects by digest.
@@ -61,8 +61,11 @@ fn read_object(dir: &Path, name: Digest, max_bytes: Option<usize>) -> Result<Vec
     let shown = name.to_hex();
     let path = dir.join(&shown);
     let read_error = |e| dummy(codes::BUNDLE_IO, format!("cannot read evidence file `{shown}`: {e}"));
+    #[cfg(unix)]
+    let mut file = fs::File::open(&path).map_err(read_error)?;
+    #[cfg(windows)]
+    let mut file = makoto_base::windows_fs::regular(&path).map_err(read_error)?;
     let bytes = if let Some(limit) = max_bytes {
-        let file = fs::File::open(path).map_err(read_error)?;
         let metadata = file.metadata().map_err(read_error)?;
         if !metadata.is_file() {
             return Err(dummy(codes::BUNDLE_UNEXPECTED, format!("`{shown}` in the evidence bundle is not a regular file")));
@@ -79,7 +82,9 @@ fn read_object(dir: &Path, name: Digest, max_bytes: Option<usize>) -> Result<Vec
         }
         bytes
     } else {
-        fs::read(path).map_err(read_error)?
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(read_error)?;
+        bytes
     };
     let actual = digest(DigestKind::Evidence, &bytes);
     if actual != name {
@@ -120,6 +125,9 @@ impl EvidenceBundle {
 
     /// Read a bundle directory strictly.
     pub fn read(dir: &Path) -> Result<EvidenceBundle, Diagnostics> {
+        #[cfg(windows)]
+        let _directory = makoto_base::windows_fs::Directory::open(dir)
+            .map_err(|e| into_diagnostics(vec![dummy(codes::BUNDLE_NOT_DIR, format!("cannot open evidence directory: {e}"))]))?;
         let mut errs = Vec::new();
         let mut entries = Vec::new();
         for entry in directory_entries(dir)? {
@@ -143,6 +151,9 @@ impl EvidenceBundle {
     /// Each selected object is read through the profile's byte limit.
     pub fn read_selected(dir: &Path, ofuda: &Ofuda, max_bytes: usize) -> Result<EvidenceBundle, Diagnostics> {
         let one = |d| into_diagnostics(vec![d]);
+        #[cfg(windows)]
+        let _directory = makoto_base::windows_fs::Directory::open(dir)
+            .map_err(|e| one(dummy(codes::BUNDLE_NOT_DIR, format!("cannot open evidence directory: {e}"))))?;
         let mut selected: BTreeMap<Digest, bool> = ofuda.obligations.iter()
             .filter_map(|o| o.evidence.map(|d| (d, false))).collect();
         for entry in directory_entries(dir)? {
@@ -177,8 +188,11 @@ impl EvidenceBundle {
             return Err(dummy(codes::BUNDLE_NOT_DIR, format!("`{}` already exists", dir.display())));
         }
         fs::create_dir(dir).map_err(|e| dummy(codes::BUNDLE_IO, format!("cannot create the evidence bundle: {e}")))?;
+        #[cfg(windows)]
+        let _directory = makoto_base::windows_fs::Directory::open(dir)
+            .map_err(|e| dummy(codes::BUNDLE_IO, format!("cannot open evidence directory: {e}")))?;
         for (d, bytes) in &self.objects {
-            fs::write(dir.join(d.to_hex()), bytes)
+            fs::File::create_new(dir.join(d.to_hex())).and_then(|mut f| f.write_all(bytes))
                 .map_err(|e| dummy(codes::BUNDLE_IO, format!("cannot write evidence {d}: {e}")))?;
         }
         Ok(())

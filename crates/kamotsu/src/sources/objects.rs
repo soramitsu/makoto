@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -94,6 +96,7 @@ fn error(path: &Path, err: io::Error) -> String {
     format!("{}: {err}", path.display())
 }
 
+#[cfg(unix)]
 pub(super) fn regular(path: &Path) -> Result<(Vec<u8>, bool)> {
     let meta = fs::symlink_metadata(path).map_err(|e| error(path, e))?;
     if !meta.is_file() {
@@ -112,8 +115,40 @@ pub(super) fn regular(path: &Path) -> Result<(Vec<u8>, bool)> {
     Ok((bytes, opened.mode() & 0o100 != 0))
 }
 
+// NTFS has no POSIX executable bit. Keep the Git mode on exported executable
+// blobs in an alternate stream; the pinned digest authenticates this bit along
+// with the bytes when we read an exported tree again.
+#[cfg(windows)]
+fn git_mode_stream(path: &Path) -> std::path::PathBuf {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":makoto.git-mode");
+    stream.into()
+}
+
+#[cfg(windows)]
+pub(super) fn regular(path: &Path) -> Result<(Vec<u8>, bool)> {
+    let mut file = crate::windows_fs::regular(path).map_err(|e| error(path, e))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| error(path, e))?;
+    let executable = match File::open(git_mode_stream(path)) {
+        Ok(mode) => {
+            let mut data = Vec::new();
+            mode.take(7).read_to_end(&mut data).map_err(|e| error(path, e))?;
+            if data != b"100755" { return Err(format!("invalid tracked executable mode at {}", path.display())); }
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(error(path, e)),
+    };
+    Ok((bytes, executable))
+}
+
 fn check_path(name: &OsStr) -> Result<()> {
-    let raw = name.as_bytes();
+    #[cfg(windows)]
+    for component in name.to_str().ok_or("unrepresentable tracked path")?.split('/') {
+        crate::windows_fs::check_component(component).map_err(|e| e.to_string())?;
+    }
+    let raw = name.as_encoded_bytes();
     if raw.contains(&b'\\')
         || raw
             .split(|b| *b == b'/')
@@ -147,7 +182,7 @@ impl Object {
             } else {
                 b"100644 "
             });
-            hash.update(name.as_bytes());
+            hash.update(name.as_encoded_bytes());
             hash.update([0]);
             hash.update(Sha256::digest(&blob.bytes));
         }
@@ -197,7 +232,7 @@ impl Object {
         let mut files = Vec::new();
         let mut lock = None;
         for (name, file) in &self.files {
-            let parts: Vec<_> = name.as_bytes().split(|b| *b == b'/').collect();
+            let parts: Vec<_> = name.as_encoded_bytes().split(|b| *b == b'/').collect();
             let first = parts[0];
             let listed_components = match first {
                 b"src" => 2,
@@ -251,7 +286,7 @@ impl Object {
                 files.push((path.to_owned(), file.bytes.clone()));
             }
         }
-        if !self.files.keys().any(|p| p.as_bytes().starts_with(b"src/")) {
+        if !self.files.keys().any(|p| p.as_encoded_bytes().starts_with(b"src/")) {
             return Err("pinned package has no tracked src directory".into());
         }
         ofuda::Snapshot::from_files(files, lock)
@@ -268,6 +303,11 @@ impl Object {
                     .map_err(|e| error(&path, e))?;
                 let mut output = File::create_new(&path).map_err(|e| error(&path, e))?;
                 output.write_all(&blob.bytes).map_err(|e| error(&path, e))?;
+                #[cfg(windows)]
+                if blob.executable {
+                    fs::write(git_mode_stream(&path), b"100755").map_err(|e| error(&path, e))?;
+                }
+                #[cfg(unix)]
                 output
                     .set_permissions(fs::Permissions::from_mode(if blob.executable {
                         0o755
@@ -289,6 +329,8 @@ impl Object {
 pub(crate) fn read_directory(directory: &Path, name: &str, pin: &Pin) -> Result<Object> {
     pin.validate(name)?;
     fn collect(root: &Path, dir: &Path, object: &mut Object) -> Result<()> {
+        #[cfg(windows)]
+        let _directory = crate::windows_fs::Directory::open(dir).map_err(|e| error(dir, e))?;
         if !fs::symlink_metadata(dir)
             .map_err(|e| error(dir, e))?
             .is_dir()
@@ -299,6 +341,10 @@ pub(crate) fn read_directory(directory: &Path, name: &str, pin: &Pin) -> Result<
             let entry = entry.map_err(|e| error(dir, e))?;
             let path = entry.path();
             let name = path.strip_prefix(root).expect("inside object").as_os_str();
+            #[cfg(windows)]
+            let portable = name.to_str().ok_or("unrepresentable tracked path")?.replace('\\', "/");
+            #[cfg(windows)]
+            let name = OsStr::new(&portable);
             check_path(name)?;
             if entry.file_type().map_err(|e| error(&path, e))?.is_dir() {
                 collect(root, &path, object)?;
@@ -327,7 +373,7 @@ fn git(repo: &Path, online: bool) -> Command {
     let mut c = Command::new("git");
     // Ignore inherited Git repository/transport settings. A local partial-clone must
     // never lazily contact its promisor, and local replace refs cannot change a pin.
-    for (name, _) in std::env::vars_os().filter(|(n, _)| n.as_bytes().starts_with(b"GIT_")) {
+    for (name, _) in std::env::vars_os().filter(|(n, _)| n.as_encoded_bytes().starts_with(b"GIT_")) {
         c.env_remove(name);
     }
     c.env("GIT_CONFIG_NOSYSTEM", "1")
@@ -388,6 +434,9 @@ fn from_git(repo: &Path, name: &str, pin: &Pin) -> Result<Object> {
                 .iter()
                 .position(|b| *b == b'\t')
                 .ok_or("invalid Git tree record")?;
+            #[cfg(windows)]
+            let name = OsString::from(std::str::from_utf8(&entry[tab + 1..]).map_err(|_| "tracked path is not representable on Windows")?);
+            #[cfg(unix)]
             let name = OsString::from_vec(entry[tab + 1..].to_vec());
             check_path(&name)?;
             let metadata = std::str::from_utf8(&entry[..tab])
@@ -574,9 +623,12 @@ mod tests {
         fs::write(repo.join("Kamotsu.toml"), MANIFEST).unwrap();
         fs::write(repo.join("src/main.mkt"), "fn main() {}\n").unwrap();
         fs::write(repo.join("tools/run"), "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(repo.join("tools/run"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(repo.join("tools.txt"), "not a source\n").unwrap();
         run(git(&repo, false).args(["add", "."])).unwrap();
+        #[cfg(windows)]
+        run(git(&repo, false).args(["update-index", "--chmod=+x", "tools/run"])).unwrap();
         run(git(&repo, false).args([
             "-c",
             "user.name=Fixture",
@@ -610,6 +662,8 @@ mod tests {
         fs::write(repo.join("src/main.mkt"), "dirty\n").unwrap();
         fs::write(repo.join("src/untracked.mkt"), "untracked\n").unwrap();
         run(git(&repo, false).args(["add", "."])).unwrap();
+        #[cfg(windows)]
+        run(git(&repo, false).args(["update-index", "--chmod=+x", "tools/run"])).unwrap();
         std::thread::scope(|scope| {
             let imports: Vec<_> = (0..2)
                 .map(|_| scope.spawn(|| fetch(&store, "sample", &pin, Some(&repo), false)))
@@ -645,6 +699,9 @@ mod tests {
             .unwrap()
             .write_to(&relocated)
             .is_err());
+        #[cfg(windows)]
+        fs::remove_file(git_mode_stream(&relocated.join("tools/run"))).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(
             relocated.join("tools/run"),
             fs::Permissions::from_mode(0o644),
