@@ -373,3 +373,6 @@ fn attempt(
     }
     Ok(outcomes)
 }
+
+#[cfg(test)]
+mod tests;

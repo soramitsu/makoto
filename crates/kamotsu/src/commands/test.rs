@@ -124,7 +124,7 @@ fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>) -> 
 
     if let Some(path) = report {
         let coverage = interp.coverage().expect("coverage enabled for this interpreter");
-        if let Err(error) = coverage::write(ctx, pkg, coverage.spans(), path) {
+        if let Err(error) = coverage::write(ctx, pkg, coverage.spans(), path, Path::new(".")) {
             let reason = format!("cannot write coverage report {}: {error}", path.display());
             r.diagnostic(&Diagnostic::error(codes::IO, Span::DUMMY, &reason), &pkg.map);
             return Err(stop(Stage::Test, FAILURE, reason));
