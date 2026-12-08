@@ -31,7 +31,19 @@ impl Drop for Directory {
 pub(crate) fn compile_and_run(source: &str, sanitize: bool) -> Output {
     let dir = Directory::new();
     fs::write(dir.0.join("program.c"), source).unwrap();
-    let mut cc = Command::new("/usr/bin/clang");
+    #[cfg(windows)]
+    let (mut cc, executable) = {
+        let mut clang = Command::new(r"C:\Program Files\LLVM\bin\clang.exe");
+        clang
+            .arg(format!(
+                "--target={}-pc-windows-msvc",
+                std::env::consts::ARCH
+            ))
+            .arg("-fuse-ld=lld");
+        (clang, "program.exe")
+    };
+    #[cfg(not(windows))]
+    let (mut cc, executable) = (Command::new("/usr/bin/clang"), "program");
     cc.current_dir(&dir.0).args([
         "-std=c11",
         if sanitize { "-O0" } else { "-O2" },
@@ -48,13 +60,13 @@ pub(crate) fn compile_and_run(source: &str, sanitize: bool) -> Output {
             "-fno-omit-frame-pointer",
         ]);
     }
-    let compiled = cc.args(["program.c", "-o", "program"]).output().unwrap();
+    let compiled = cc.args(["program.c", "-o", executable]).output().unwrap();
     assert!(
         compiled.status.success(),
         "clang: {}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    Command::new(dir.0.join("program"))
+    Command::new(dir.0.join(executable))
         .current_dir(&dir.0)
         .env("UBSAN_OPTIONS", "halt_on_error=1")
         .env("ASAN_OPTIONS", "halt_on_error=1")

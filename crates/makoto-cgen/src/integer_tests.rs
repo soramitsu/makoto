@@ -182,7 +182,21 @@ fn generated_case(ty: IntTy, op: Operator, id: usize) -> String {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "requires the optional Windows Clang ASan and UBSan runtimes"
+)]
 fn words_execute_against_model_under_sanitizers() {
+    execute_words_against_model(true);
+}
+
+#[cfg(windows)]
+#[test]
+fn words_execute_against_model_on_windows() {
+    execute_words_against_model(false);
+}
+
+fn execute_words_against_model(sanitize: bool) {
     let mut cases = String::new();
     let mut vectors = String::new();
     let mut descriptions = Vec::new();
@@ -235,7 +249,8 @@ int main(void) {{
         "#include <inttypes.h>\n#include <stdio.h>\n{}\n{main_body}",
         prelude(&main_body),
     );
-    let dir = std::env::temp_dir().join(format!("makoto-cgen-words-{}", std::process::id()));
+    let mode = if sanitize { "sanitized" } else { "optimized" };
+    let dir = std::env::temp_dir().join(format!("makoto-cgen-words-{}-{mode}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     struct Cleanup(std::path::PathBuf);
     impl Drop for Cleanup {
@@ -246,7 +261,23 @@ int main(void) {{
     let _cleanup = Cleanup(dir.clone());
     fs::write(dir.join("words.c"), source).unwrap();
     fs::write(dir.join("cases"), vectors).unwrap();
-    let compile = Command::new("/usr/bin/cc")
+    #[cfg(windows)]
+    let (mut compiler, executable) = {
+        let mut clang = Command::new(r"C:\Program Files\LLVM\bin\clang.exe");
+        clang
+            .arg(format!(
+                "--target={}-pc-windows-msvc",
+                std::env::consts::ARCH
+            ))
+            .args(["-fuse-ld=lld", "-D_CRT_SECURE_NO_WARNINGS"]);
+        (clang, "words.exe")
+    };
+    #[cfg(not(windows))]
+    let (mut compiler, executable) = (Command::new("/usr/bin/cc"), "words");
+    if sanitize {
+        compiler.args(["-fsanitize=undefined,address", "-fno-sanitize-recover=all"]);
+    }
+    let compile = compiler
         .args([
             "-std=c11",
             "-O2",
@@ -257,11 +288,9 @@ int main(void) {{
             "-Wall",
             "-Wextra",
             "-Werror",
-            "-fsanitize=undefined,address",
-            "-fno-sanitize-recover=all",
             "words.c",
             "-o",
-            "words",
+            executable,
         ])
         .current_dir(&dir)
         .output()
@@ -271,7 +300,7 @@ int main(void) {{
         "{}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let run = Command::new(dir.join("words"))
+    let run = Command::new(dir.join(executable))
         .current_dir(&dir)
         .stdin(Stdio::from(fs::File::open(dir.join("cases")).unwrap()))
         .output()

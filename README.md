@@ -214,6 +214,51 @@ toolchain. To build its formal libraries, run `(cd formal/lean && lake build)`.
 The Lean producer's default timeout is 120 seconds per step and can be set with
 `SANIWA_PRODUCER_SECONDS` from 1 through 1800.
 
+## Unit tests and line coverage
+
+**Makoto packages.** From the directory containing `Kamotsu.toml`, run `kamotsu test`
+to prove the package and execute its `#[test]` functions and spec examples. Add
+`--coverage` to print the fraction of executable lines reached and write a
+Codecov-compatible LCOV report to `target/coverage/lcov.info`. From a source checkout,
+this command runs the shipped parallel-map suite.
+
+```sh
+cargo run --locked -p kamotsu -- --package examples/parallel-map test --coverage
+```
+
+Use `--coverage-report FILE` to choose the LCOV destination relative to the current
+directory. For examples of writing tests, see the [transfer test functions](examples/transfer/src/main.mkt)
+and [input/output examples](examples/transfer/src/bank.spec.mkt).
+
+Each line where an executable Core statement starts in the root package
+gets a hit (1) or a miss (0), including lines in uncalled functions. Tests and
+examples contribute to one report. Proofs and spec declarations have no executable
+line entries. A completed suite with a failing test still writes its report and
+returns a failing exit status. With `--native`, Kamotsu also checks native execution
+against the interpreter and reports the interpreter’s line coverage. Source paths are relative to the
+working directory when it contains the package, otherwise to the package itself.
+
+**Rust compiler workspace.** Run `cargo unit` from this repository to test the
+libraries and binaries. The C backend tests use the host compiler listed under
+[Build from source](#build-from-source). For coverage, install the Rust LLVM tools and
+`cargo-llvm-cov` once for the active toolchain.
+
+```sh
+rustup component add llvm-tools-preview
+cargo install --locked cargo-llvm-cov --version 0.6.21
+cargo coverage
+```
+
+`cargo coverage` prints Rust unit-test coverage per file and for the workspace.
+`cargo codecov` runs the same tests and writes LCOV to `target/rust-unit.info`.
+After a coverage run, `cargo llvm-cov report --lcov --output-path target/rust-unit.info`
+exports the existing measurements without rerunning the tests.
+With the pinned libraries from the source-build instructions and the host’s native build
+tools installed, run `cargo coverage --tests --release` to include the workspace
+integration suites. Add `--fail-under-lines PERCENT` to enforce a line-coverage floor.
+CI publishes the Rust and sample Makoto reports together in the `line-coverage` artifact.
+[More report formats](https://github.com/taiki-e/cargo-llvm-cov#usage)
+
 ## Compiler assurance and release verification
 
 Successful compilation guarantees the program meets its explicit specification under

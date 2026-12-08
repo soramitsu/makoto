@@ -563,7 +563,10 @@ fn goal_statements(text: &str) -> Result<Vec<String>, Diagnostic> {
 mod live_tests {
     use super::*;
     use crate::evidence::Evidence;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
 
     const DEFS: &str = "import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\nend\nend MakotoPkg\n";
     const GOALS: &str = "import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n\ndef G1 : Prop :=\n  True\n\nend MakotoPkg.Goals\n";
@@ -652,11 +655,18 @@ mod live_tests {
         assert_eq!(cached.digest(), live.digest());
         let [copy] = copies().try_into().expect("one published copy");
         assert_eq!(Base::open(&copy).unwrap().digest(), live.digest());
+        #[cfg(unix)]
         let issued = fs::metadata(&seal).unwrap().ino();
+        // Deny write and delete sharing while the live build consults the existing receipt.
+        #[cfg(windows)]
+        let issued = fs::File::options().read(true).share_mode(1).open(&seal).unwrap();
         let again = Base::build_generated_live(work.path(), DEFS, goals()).unwrap();
         // A reused copy has no `expected.json`; a fresh elaboration writes one.
         assert!(again.directory().join("expected.json").is_file());
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&seal).unwrap().ino(), issued);
+        #[cfg(windows)]
+        drop(issued);
         assert!(again.revoke().unwrap(), "the cached copy's receipt was held");
         assert!(!seal.exists());
         assert!(Base::open(&copy).is_err());

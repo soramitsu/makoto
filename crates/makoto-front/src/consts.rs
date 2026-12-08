@@ -1334,6 +1334,47 @@ mod tests {
         exec_binop(o, t, &b(a), &b(c)).map(|v| v.to_i128().unwrap())
     }
 
+    // Enter through the front end so the predicate is checked after its source has
+    // been typed and lowered. Even an unused constant must satisfy its declared type.
+    fn check_refined_constant(predicate: &str, initializer: &str, refusal: Option<&str>) {
+        let prefix = format!("type R = i8 where {predicate};\nconst C: R = ");
+        let source = format!("{prefix}{initializer};\nfn main() {{}}");
+        let result = crate::check_package(&[("src/main.mkt", source.as_bytes())], &crate::Options::default());
+        match refusal {
+            None => assert!(result.is_ok(), "{source}\n{:?}", result.err()),
+            Some(reason) => {
+                let errors = result.expect_err("invalid constant accepted");
+                let errors: Vec<_> = errors.iter().collect();
+                assert_eq!(errors.len(), 1, "{source}\n{errors:?}");
+                let error = errors[0];
+                assert_eq!(error.code, codes::CONST_REFINEMENT, "{error:?}");
+                assert!(error.message.contains(reason), "{error:?}");
+                assert_eq!(error.span.lo as usize, prefix.len());
+                assert_eq!(error.span.hi as usize, prefix.len() + initializer.len());
+            }
+        }
+    }
+
+    #[test]
+    fn constant_refinements_use_euclidean_division_even_for_negative_operands() {
+        let bucket = "self / 3 == -2 && self % 3 == 1 && self / -3 == 2 && self % -3 == 1";
+        check_refined_constant(bucket, "-5", None);
+        check_refined_constant(bucket, "-4", Some("does not satisfy"));
+        // Division in the initializer uses executable semantics: it truncates towards zero.
+        check_refined_constant("self == -1", "-5 / 3", None);
+    }
+
+    #[test]
+    fn constant_refinements_only_evaluate_reached_sequence_operations() {
+        let lookup = "{ let table: Seq<int> = [10, 20, 30]; \
+                      let row = table.update(1, 99).subrange(1, 3); \
+                      table[1] == 20 && (self >= row.len() || row[self] == 99) }";
+        check_refined_constant(lookup, "0", None);
+        check_refined_constant(lookup, "1", Some("does not satisfy"));
+        check_refined_constant(lookup, "2", None);
+        check_refined_constant(lookup, "-1", Some("sequence index out of range"));
+    }
+
     #[test]
     fn checked_and_wrapping_arithmetic() {
         assert_eq!(op(BinaryOp::Add, IntTy::U8, 200, 55), Ok(255));

@@ -62,7 +62,9 @@ commands:
                                      The source lock selects the Ofuda version: a pinned root ships
                                      <name>.sources (2); an editable root binds its format 3 lock (3)
   run                                prove and execute in the reference interpreter
-  test [--native]                    prove, then run #[test]s and examples (also natively with --native)
+  test [--native] [--coverage | --coverage-report <file>]
+                                     prove and run #[test]s and spec examples
+                                     --coverage writes target/coverage/lcov.info
   test --bounds [--index <file> [--expect-index <digest>]] [--pin NAME=VERSION]...
                                      check and test at the floor of each direct registry range
                                      of the root, then at all floors together; each case's lock is
@@ -446,6 +448,29 @@ fn compat(ctx: &Ctx, args: &[String]) -> i32 {
 }
 // -- end compat --
 
+fn test(ctx: &Ctx, args: &[String]) -> i32 {
+    let mut native = false;
+    let mut coverage = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--native" => native = true,
+            "--coverage" if coverage.is_none() => {
+                coverage = Some(ctx.target().join("coverage/lcov.info"));
+            }
+            "--coverage-report" if coverage.is_none() => {
+                let Some(path) = args.next().filter(|s| !s.is_empty() && !s.starts_with('-')) else {
+                    return usage("--coverage-report requires a file");
+                };
+                coverage = Some(PathBuf::from(path));
+            }
+            "--coverage" | "--coverage-report" => return usage("supply one coverage output"),
+            other => return usage(&format!("unexpected argument `{other}` for `kamotsu test`")),
+        }
+    }
+    commands::test::run_with_report(ctx, native, coverage.as_deref())
+}
+
 /// `kamotsu test --bounds [--index FILE [--expect-index DIGEST]] [--pin NAME=VERSION]...`.
 fn test_bounds(ctx: &Ctx, args: &[String]) -> i32 {
     if !ctx.request.replace.is_empty() {
@@ -610,11 +635,7 @@ fn real_main(args: Vec<String>) -> i32 {
             Err(c) => c,
         },
         "test" if args.iter().any(|a| a == "--bounds") => test_bounds(&ctx, args),
-        "test" => match flags(&["--native"]) {
-            Ok(p) if p.iter().all(|a| a == "--native") => commands::test::run(&ctx, !p.is_empty()),
-            Ok(_) => usage("`kamotsu test` takes only --native"),
-            Err(c) => c,
-        },
+        "test" => test(&ctx, args),
         "fmt" => match flags(&["--check"]) {
             Ok(p) if p.iter().all(|a| a == "--check") => commands::fmt::run(&ctx, !p.is_empty()),
             Ok(_) => usage("`kamotsu fmt` takes only --check"),
