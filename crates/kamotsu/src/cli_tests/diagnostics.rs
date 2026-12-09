@@ -279,3 +279,78 @@ fn stricter_verifier_policy_and_damaged_evidence_refuse_the_same_library_indepen
     fs::write(&witness, bytes).unwrap();
     assert_eq!(run(root, &verify, 0).get("verify")["outcome"], "accepted");
 }
+
+#[test]
+fn stale_approval_explains_changes_against_history_or_the_supplied_record() {
+    let tmp = Scratch::new();
+    let root = &tmp.0;
+    word(root);
+    let why = ["why", "--rebuild", "publish"];
+    assert!(invoke(root, &why, 1).contains("no build history"));
+    let emit = |file| {
+        run(
+            root,
+            &["plan", "--release", "--emit", file, "--for", "release"],
+            0,
+        )
+    };
+    let first = emit("original.json");
+    let expected = approval(first.get("plan"), "release")["approval_digest"]
+        .as_str()
+        .unwrap();
+    let build = ["build", "--release", "--expect-plan", expected];
+    let built = run(root, &build, 0);
+    assert_eq!(built.get("plan-approval")["matched"], true);
+    let lock = fs::read(root.join("Kamotsu.lock")).unwrap();
+    fs::write(root.join("src/word.mkt"), "pub fn value() -> u8 { 13 }\n").unwrap();
+    let next = emit("changed.json");
+    let actual = &approval(next.get("plan"), "release")["approval_digest"];
+    assert_ne!(actual, expected);
+    let from_history = run(root, &build, 1);
+    let with_file = |file| {
+        run(
+            root,
+            &[
+                "build",
+                "--release",
+                "--expect-plan",
+                expected,
+                "--plan-file",
+                file,
+            ],
+            1,
+        )
+    };
+    let from_file = with_file("original.json");
+    let history = from_history.get("plan-approval");
+    let file = from_file.get("plan-approval");
+    assert_eq!(history["compared_with"], "build-history");
+    assert_eq!(file["compared_with"], "plan-file");
+    assert_eq!(file["actual"], *actual);
+    assert_eq!(history["changes"], file["changes"]);
+    assert!(file["changes"].to_string().contains("src/word.mkt"));
+    let wrong = with_file("changed.json");
+    assert!(wrong
+        .get("diagnostic")
+        .to_string()
+        .contains("recomputed approval digest"));
+    fs::write(root.join("changed.json"), b"{}").unwrap();
+    assert!(with_file("changed.json")
+        .get("diagnostic")
+        .to_string()
+        .contains("cannot use plan record"));
+
+    // An unreadable history loses the comparison but never grants approval.
+    fs::write(
+        root.join("target/kamotsu/build-history-v1.json"),
+        b"invalid",
+    )
+    .unwrap();
+    assert!(invoke(root, &why, 1).contains("cannot read build history"));
+    let unknown = run(root, &build, 1);
+    let compared = unknown.get("plan-approval");
+    assert_eq!(compared["matched"], false);
+    assert_eq!(compared["actual"], *actual);
+    assert!(compared["compared_with"].is_null());
+    assert_eq!(fs::read(root.join("Kamotsu.lock")).unwrap(), lock);
+}

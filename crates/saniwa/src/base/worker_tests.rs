@@ -46,6 +46,12 @@ fn build_pair(tc: &Toolchain, ids: &[&str], keep: Keep) -> Result<Base, Diagnost
     )
 }
 
+pub(crate) fn export_fixture(root: &Path) -> (Base, [&'static str; 2], Vec<u8>) {
+    let base = build_pair(&fixture(root), &IDS, Keep::Nothing).unwrap();
+    let bytes = evidence(&base, IDS[0]).encode().unwrap();
+    (base, IDS, bytes)
+}
+
 fn evidence(base: &Base, id: &str) -> Evidence {
     let mut e = Evidence::decode(include_bytes!("../../tests/wire/true-intro.json")).unwrap();
     e.base = base.digest();

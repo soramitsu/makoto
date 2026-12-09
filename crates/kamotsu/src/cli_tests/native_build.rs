@@ -1,14 +1,5 @@
 use super::*;
 
-fn approval<'a>(plan: &'a Value, class: &str) -> &'a Value {
-    plan["approvals"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["for"].as_array().unwrap().contains(&json!(class)))
-        .unwrap()
-}
-
 fn preview(root: &Path) -> (String, Vec<u8>) {
     word(root);
     fs::write(

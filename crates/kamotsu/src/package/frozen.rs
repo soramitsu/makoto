@@ -440,14 +440,14 @@ fn detach(error: LoadError) -> Diagnostics {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::native::WorkDir;
     use crate::package::graph::RegistryRequest;
     use objects::Pin;
     use std::fs;
 
-    fn manifest(name: &str, version: &str, modules: &[&str], deps: &str) -> String {
+    pub(in crate::package) fn manifest(name: &str, version: &str, modules: &[&str], deps: &str) -> String {
         let modules: Vec<_> = modules.iter().map(|m| format!("{m:?}")).collect();
         format!(
             "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2027\"\n\n\
@@ -456,7 +456,7 @@ mod tests {
         )
     }
 
-    fn write(dir: &Path, files: &[(&str, String)]) {
+    pub(in crate::package) fn write(dir: &Path, files: &[(&str, String)]) {
         for (path, text) in files {
             let file = dir.join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -466,7 +466,7 @@ mod tests {
 
     /// Publish tracked files under the store with the tracked-file digest of
     /// `libraries/checkout.py`, as an acquisition would.
-    fn object(store: &Path, name: &str, origin: &str, files: &[(&str, String)]) -> Pin {
+    pub(in crate::package) fn object(store: &Path, name: &str, origin: &str, files: &[(&str, String)]) -> Pin {
         use sha2::{Digest as _, Sha256};
         let sorted: BTreeMap<&str, &str> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
         let mut hash = Sha256::new();
@@ -484,25 +484,25 @@ mod tests {
         Pin { url: format!("https://github.com/{origin}/{name}.git"), revision: "a".repeat(40), sha256 }
     }
 
-    fn leaf_files(version: &str) -> Vec<(&'static str, String)> {
+    pub(in crate::package) fn leaf_files(version: &str) -> Vec<(&'static str, String)> {
         vec![
             ("Kamotsu.toml", manifest("leaf", version, &["leaf"], "")),
             ("src/leaf.mkt", "pub fn value() -> u8 { 1 }\n".into()),
         ]
     }
 
-    fn util_files() -> Vec<(&'static str, String)> {
+    pub(in crate::package) fn util_files() -> Vec<(&'static str, String)> {
         vec![
             ("Kamotsu.toml", manifest("util", "2.0.0", &["util"], "leaf = { path = \"../leaf\" }\n")),
             ("src/util.mkt", "pub fn twice(x: u8) -> u8 { x }\n".into()),
         ]
     }
 
-    fn registry(range: &str) -> DependencyRequest {
+    pub(in crate::package) fn registry(range: &str) -> DependencyRequest {
         DependencyRequest::Registry(RegistryRequest { registry: "example".into(), version: range.into() })
     }
 
-    fn selection(index: &[u8], root_requirement: &str, versions: &[(&str, &str)]) -> RegistrySelection {
+    pub(in crate::package) fn selection(index: &[u8], root_requirement: &str, versions: &[(&str, &str)]) -> RegistrySelection {
         RegistrySelection {
             name: "example".into(),
             index_digest: digest(DigestKind::Source, index),
@@ -511,7 +511,7 @@ mod tests {
         }
     }
 
-    fn edges(rows: &[(&str, &[(&str, DependencyRequest)])]) -> BTreeMap<String, BTreeMap<String, DependencyRequest>> {
+    pub(in crate::package) fn edges(rows: &[(&str, &[(&str, DependencyRequest)])]) -> BTreeMap<String, BTreeMap<String, DependencyRequest>> {
         rows.iter()
             .map(|(name, deps)| {
                 (name.to_string(), deps.iter().map(|(t, r)| (t.to_string(), r.clone())).collect())

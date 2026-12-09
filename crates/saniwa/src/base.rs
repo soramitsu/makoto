@@ -722,4 +722,4 @@ mod streaming_tests {
 mod protocol_tests;
 
 #[cfg(all(test, unix))]
-mod worker_tests;
+pub(crate) mod worker_tests;

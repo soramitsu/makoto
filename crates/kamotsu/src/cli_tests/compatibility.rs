@@ -1,8 +1,7 @@
 use super::*;
 use std::path::PathBuf;
 
-fn record(root: &Path, outcome: &Value) -> PathBuf {
-    let mut path = root.join("certs");
+pub(super) fn record(mut path: PathBuf, outcome: &Value) -> PathBuf {
     for key in ["from", "to", "certificate"] {
         path.push(
             outcome[key]
@@ -27,7 +26,7 @@ fn compare(root: &Path, from: &str, to: &str, code: i32) -> Value {
         assert!(result["certificate"].is_null());
         assert!(!result["open"].as_array().unwrap().is_empty());
     } else {
-        let path = record(root, result);
+        let path = record(root.join("certs"), result);
         let checked = run(
             root,
             &[
@@ -71,7 +70,7 @@ fn reversing_a_narrower_result_contract_produces_a_replayable_counterexample() {
     assert!(value <= 2 && value != 1);
 
     // A compatible verdict must still replay every referenced proof object.
-    let path = record(root, &green);
+    let path = record(root.join("certs"), &green);
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let row = saved["goals"]
         .as_array()

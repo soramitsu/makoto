@@ -250,12 +250,7 @@ fn replacement_approval_tracks_both_paths_and_rejects_a_changed_dependency() {
         ],
         0,
     );
-    let approval = plan.get("plan")["approvals"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["for"].as_array().unwrap().contains(&json!("check")))
-        .unwrap();
+    let approval = approval(plan.get("plan"), "check");
     let check = [
         "check",
         "--replace",
@@ -416,17 +411,7 @@ fn compatibility_replay_binds_the_ordered_source_pair_and_detects_a_removed_type
     let issued = run(root, &compare, 0);
     let result = issued.get("compat");
     assert_eq!(result["verdict"], "compatible");
-    let mut path = root.join("records");
-    for field in ["from", "to", "certificate"] {
-        path.push(
-            result[field]
-                .as_str()
-                .unwrap()
-                .strip_prefix("sha256:")
-                .unwrap(),
-        );
-    }
-    let record = path.join("record.json");
+    let record = compatibility::record(root.join("records"), result);
     let replay = [
         "compat",
         "--from",
@@ -471,7 +456,16 @@ fn package_diagnostic_help_is_available_outside_a_project() {
     }
 }
 
-mod native_build;
-mod selection;
+fn approval<'a>(plan: &'a Value, class: &str) -> &'a Value {
+    plan["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["for"].as_array().unwrap().contains(&json!(class)))
+        .unwrap()
+}
+
 mod compatibility;
 mod diagnostics;
+mod native_build;
+mod selection;

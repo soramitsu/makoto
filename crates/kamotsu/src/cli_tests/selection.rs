@@ -399,3 +399,93 @@ fn reconciliation_explains_forced_versions_and_both_changes_of_source() {
     assert_eq!(why.get("why")["version"], "2.0.0");
     run(&root, &["check"], 0);
 }
+
+#[test]
+fn release_verification_distinguishes_portable_pins_from_in_place_editable_locks() {
+    use std::path::PathBuf;
+    let tmp = Scratch::new();
+    let repos = tmp.0.join("repos");
+    let plain = tmp.0.join("plain");
+    let mixed = tmp.0.join("mixed");
+    let pinned = tmp.0.join("pinned");
+    library(&plain, "leaf", "", "");
+    library(&mixed, "app", "leaf={registry='example',version='^1'}", "");
+    fs::create_dir(&pinned).unwrap();
+    let leaf = version(&repos, "leaf", "1.0.0", "");
+    let later = version(&repos, "leaf", "1.1.0", "");
+    let expected = index(&repos, "index.toml", &[&leaf, &later]);
+    let fetch = |root: &Path, extra: &[&str]| {
+        let mut args = vec![
+            "fetch",
+            "--index",
+            "../repos/index.toml",
+            "--expect-index",
+            &expected,
+        ];
+        args.extend_from_slice(extra);
+        run(root, &args, 0).get("fetch")["source_lock"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let local = fetch(&mixed, &["--pin", "leaf=1.0.0"]);
+    let portable = fetch(&pinned, &["--root", "leaf", "--version", "^1"]);
+    let build = |root: &Path, name: &str| {
+        let report = run(root, &["build", "--release"], 0);
+        PathBuf::from(report.get("release")["generation"].as_str().unwrap()).join(name)
+    };
+    let v1 = build(&plain, "leaf");
+    let v2 = build(&pinned, "leaf");
+    let v3 = build(&mixed, "app");
+    let verify = |root: &Path, artifact: &Path, expected: Option<&str>, code| {
+        let cert = artifact.with_extension("ofuda");
+        let mut args = vec!["verify", cert.to_str().unwrap(), artifact.to_str().unwrap()];
+        if let Some(pin) = expected {
+            args.extend(["--expect-source-lock", pin]);
+        }
+        run(root, &args, code)
+    };
+    // The pinned release carries its sources even after the original checkout disappears.
+    fs::rename(&repos, tmp.0.join("offline")).unwrap();
+    for (root, artifact, pin) in [
+        (&plain, &v1, None),
+        (&plain, &v2, Some(portable.as_str())),
+        (&mixed, &v3, Some(local.as_str())),
+    ] {
+        assert_eq!(
+            verify(root, artifact, pin, 0).get("verify")["outcome"],
+            "accepted"
+        );
+    }
+    for (root, artifact, pin, reason) in [
+        (&mixed, &v1, None, "version 1 certificate does not bind"),
+        (
+            &plain,
+            &v1,
+            Some(local.as_str()),
+            "does not bind the expected",
+        ),
+        (&mixed, &v2, None, "project selects source lock"),
+        (
+            &plain,
+            &v2,
+            Some(local.as_str()),
+            "does not bind the expected",
+        ),
+        (&plain, &v3, None, "verified in place"),
+        (&pinned, &v3, None, "fully pinned root"),
+        (
+            &mixed,
+            &v3,
+            Some(portable.as_str()),
+            "--expect-source-lock requires",
+        ),
+    ] {
+        let failed = verify(root, artifact, pin, 1);
+        let diagnostic = failed.get("diagnostic").to_string();
+        assert!(
+            diagnostic.contains(reason) && diagnostic.contains("verification step 2"),
+            "{diagnostic}"
+        );
+    }
+}
