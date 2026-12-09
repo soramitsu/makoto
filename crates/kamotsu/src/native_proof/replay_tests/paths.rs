@@ -262,3 +262,76 @@ fn conditional_copy_needs_both_the_element_and_the_unchanged_list_paths() {
         );
     }
 }
+
+const BOUNDED: &str = r#"
+spec fn value(x:int) -> int { if x < 4 { x + 1 } else { 2 * x } }
+fn test(a:&[u8], candidate:Option<u8>)
+    requires a.len() == 2
+    requires a[0] >= 1
+    requires a[0] < 6
+    requires match candidate {
+        Some(k) => k == 1 && value(a[0] as int + 1) == 13,
+        None => true,
+    }
+{
+    assert match candidate { Some(_) => false, None => true };
+}
+fn main() {}
+"#;
+const COMPARE: &str = r#"
+fn test(a:&[u8])
+    requires a.len() == 3
+    requires 1 <= a[0]
+    requires a[0] < 5
+    requires 5 <= a[1]
+    requires a[1] <= 9
+{
+    assert a[0] < a[1] && a[1] > a[0] && !(a[1] <= a[0]);
+}
+fn main() {}
+"#;
+const LET_SUM: &str = r#"
+fn test(x:u8,y:u8,a:&[u8])
+    requires a.len() == 2
+    requires a[1] == 12
+    requires ({ let sum = a[1] as int; (x as int + y as int == sum && x == 4) })
+{
+    assert y == 8;
+}
+fn main() {}
+"#;
+const RANGE_REFUTE: &str = r#"
+fn test(a:&[u8])
+    requires a.len() == 3
+    requires a[1] == 9
+{
+    assert exists |i in 0..a.len()| a[i] == 9;
+}
+fn main() {}
+"#;
+#[test]
+fn partial_contexts_only_determine_observed_values() {
+    for (src, correct, wrong) in [
+        (BOUNDED, "== 13", "== 12"),
+        (COMPARE, "5 <= a[1]", "4 <= a[1]"),
+        (LET_SUM, "a[1] == 12", "a[1] == 11"),
+        (RANGE_REFUTE, "a[1] == 9", "a[1] == 8"),
+    ] {
+        let reduced = |s: &str| {
+            let (g, d) = generate(s);
+            let mut o = g
+                .obligations
+                .list
+                .into_iter()
+                .find(|o| o.class == Class::Assert)
+                .unwrap()
+                .goal;
+            d.evaluate_encodings(&mut o);
+            o.claim
+        };
+        assert_eq!(reduced(src), ukehi::term::Term::True);
+        let changed = src.replace(correct, wrong);
+        assert_ne!(reduced(&changed), ukehi::term::Term::True);
+        exercise(src, &changed, Class::Assert, Translation::ConcreteEncodings);
+    }
+}

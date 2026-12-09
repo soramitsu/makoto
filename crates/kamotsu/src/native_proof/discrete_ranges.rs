@@ -246,3 +246,55 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn derived_quotient_shifts_require_a_multiple_and_keep_the_universal_guard() {
+    let n = Bv::new("n");
+    let i = Bv::new("i");
+    let guarded = |x: Term| imp(lt(int(0), x.clone()), lt(int(-1), x));
+    let div = |x| infix(Op::Div, x, int(4));
+    let x = Term::Var(n.id);
+    let q = div(x.clone());
+    for offset in [7, 8] {
+        let shifted = infix(Op::Add, x.clone(), int(offset));
+        let other = div(shifted.clone());
+        let divisible = eq(infix(Op::Mod, shifted, int(4)), int(0));
+        let mut g = Goal {
+            binders: vec![ukehi::GoalBinder {
+                bv: n.clone(),
+                carrier: Carrier::Int,
+                source: "n".into(),
+            }],
+            hyps: [
+                Term::Forall(i.clone(), Carrier::Int, Box::new(guarded(Term::Var(i.id)))),
+                eq(q.clone(), other.clone()),
+                divisible.clone(),
+            ]
+            .into_iter()
+            .map(|term| Hyp {
+                term,
+                origin: String::new(),
+            })
+            .collect(),
+            claim: Term::False,
+        };
+        quotient_facts(&mut g);
+        let has = |fact| g.hyps.iter().any(|h| h.term == fact);
+        assert!(has(guarded(q.clone())));
+        assert!(has(guarded(other.clone())));
+        assert!(!has(lt(int(-1), q.clone())));
+        assert_eq!(
+            has(eq(other, infix(Op::Add, q.clone(), int(2)))),
+            offset == 8,
+            "{:?}",
+            g.hyps
+        );
+        assert_eq!(
+            has(imp(
+                divisible,
+                eq(infix(Op::Mul, q.clone(), int(4)), x.clone())
+            )),
+            offset == 8
+        );
+    }
+}

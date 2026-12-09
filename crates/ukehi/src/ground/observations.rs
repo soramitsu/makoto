@@ -331,3 +331,50 @@ fn main() {}
         }
     }
 }
+
+#[test]
+fn record_updates_preserve_sibling_fields_and_require_declared_carriers() {
+    let d = definitions(TYPES);
+    let mode = |variant: &str| Term::Ctor {
+        module: "main".into(),
+        ty: "Mode".into(),
+        variant: variant.into(),
+    };
+    let bytes = Term::ListLit(Carrier::Int, vec![int(13), int(21)]);
+    // Deliberately supply fields in the opposite order to the type declaration.
+    let original = Term::StructLit(
+        Carrier::Named {
+            module: "main".into(),
+            name: "Cell".into(),
+        },
+        vec![
+            ("f_bytes".into(), bytes.clone()),
+            ("f_mode".into(), mode("Empty")),
+        ],
+    );
+    let update = |field: &str, value| {
+        Term::StructUpdate(Box::new(original.clone()), field.into(), Box::new(value))
+    };
+    let field = |record, name: &str| Term::Proj(Box::new(record), name.into());
+    let changed = update("f_mode", mode("Full"));
+    assert_eq!(
+        normalized(&d, eq(field(changed.clone(), "f_mode"), mode("Full"))),
+        Term::True
+    );
+    assert_eq!(
+        normalized(&d, eq(field(changed.clone(), "f_bytes"), bytes)),
+        Term::True
+    );
+    assert_eq!(normalized(&d, eq(original.clone(), changed)), Term::False);
+    // An ill-typed update must not prove even an observation of a sibling.
+    for bad in [
+        update("f_missing", int(1)),
+        update("f_bytes", int(1)),
+        update("f_mode", mode("Missing")),
+    ] {
+        assert_ne!(
+            normalized(&d, eq(field(bad, "f_mode"), mode("Empty"))),
+            Term::True
+        );
+    }
+}

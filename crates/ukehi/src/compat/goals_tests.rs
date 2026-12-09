@@ -160,3 +160,116 @@ fn narrowing_ranges_over_old_entries_and_old_typed_outcomes() {
         }
     }
 }
+
+#[test]
+fn comparison_keeps_the_old_examples_and_nested_calls_in_their_own_definition_world() {
+    let source = r#"
+#[derive(Copy)]
+pub struct Cell { pub data: [u8; 2] }
+pub const START: u8 = 1;
+spec fn make(n: u8) -> Cell { Cell { data: [n,n] } }
+pub spec fn valid(n: u8) -> bool {
+    let candidate: Option<Cell> = Some(make(n));
+    match candidate {
+        Some(c) => forall |i in 0..2| c.data[i] == START,
+        None => false,
+    }
+}
+"#;
+    let spec = "pub fn set(x: &mut u8) ensures x == START;\nexample set(0 => START);\n";
+    let proof =
+        "pub lemma check(n: u8) requires valid(n) ensures n == START { assert n == START; }";
+    let load = |s: &str| {
+        let spec = format!("{s}\n{spec}");
+        let files = [
+            (
+                "src/main.mkt",
+                "pub fn set(x: &mut u8) { x = 1; } fn main() {}".as_bytes(),
+            ),
+            ("src/main.spec.mkt", spec.as_bytes()),
+            ("src/main.proof.mkt", proof.as_bytes()),
+        ];
+        check_package(
+            &files,
+            &Options {
+                package: "fixture".into(),
+                granted: None,
+            },
+        )
+        .unwrap_or_else(|ds| panic!("{}", ds.render(&source_map(&files))))
+        .program
+    };
+    let old = load(source);
+    let new = load(&source.replace("START: u8 = 1", "START: u8 = 2"));
+    let owners = BTreeMap::from([("main".into(), "fixture".into())]);
+    let request = |name: &str, kind: &str, old, new| Request {
+        slot: None,
+        key: ("fixture".into(), "main".into(), name.into(), kind.into()),
+        old,
+        new,
+    };
+    let valid = |p: &Program| {
+        Subject::SpecFunction(SpecFnId(
+            p.spec_fns
+                .iter()
+                .position(|s| s.name.name == "valid")
+                .unwrap() as u32,
+        ))
+    };
+    let checks = [
+        request("valid", "spec", valid(&old), valid(&new)),
+        request(
+            "check",
+            "lemma",
+            Subject::Lemma(LemmaId(0)),
+            Subject::Lemma(LemmaId(0)),
+        ),
+        request(
+            &old.examples[0].name.name,
+            "example",
+            Subject::Example(0),
+            Subject::Function(new.examples[0].callee),
+        ),
+    ];
+    let ctx = build(&old, &owners, &new, &owners, &checks).unwrap();
+    assert!(ctx.unknown.is_empty(), "{:?}", ctx.unknown);
+    assert_eq!(ctx.qualified_type(TypeId(0)), Some("fixture/main::Cell"));
+    assert_eq!(ctx.qualified_type(TypeId(1)), Some("fixture/main::Cell"));
+    let defs = DefinitionBodies::from_program(&ctx.program).unwrap();
+    for (side, expected) in [("old", 1), ("new", 2)] {
+        for n in [1, 2] {
+            let head = Term::SpecFn {
+                module: format!("compat_{side}_0"),
+                name: "valid".into(),
+            };
+            let mut goal = crate::Goal {
+                binders: vec![],
+                hyps: vec![],
+                claim: crate::term::app(head, vec![crate::term::int(n)]),
+            };
+            defs.compute(&mut goal);
+            assert_eq!(
+                goal.claim,
+                if n == expected {
+                    Term::True
+                } else {
+                    Term::False
+                }
+            );
+        }
+    }
+    for rule in [Rule::SpecEquality, Rule::Outcome] {
+        assert!(ctx.entries.iter().any(|e| e.rule == rule));
+    }
+    let (entry, observation) = ctx
+        .entries
+        .iter()
+        .zip(&ctx.obligations.list)
+        .find(|(_, o)| o.description == "NEW admits OLD observation")
+        .unwrap();
+    assert_eq!(entry.rule, Rule::SealedExample);
+    assert_eq!(
+        observation.goal.claim,
+        crate::term::eq(crate::term::int(1), crate::term::int(2))
+    );
+}

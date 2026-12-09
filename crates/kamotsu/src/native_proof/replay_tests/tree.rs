@@ -146,3 +146,62 @@ fn equal_coverage_totals_can_hide_different_open_goals() {
     assert_eq!(coverage(&ctx, Some(&source.parent().unwrap())), FAILURE);
     assert!(source.is_file());
 }
+
+#[test]
+fn serialized_prefix_selections_cannot_mix_proof_formats_or_change_the_replay_identity() {
+    let src = r#"
+fn test(x:u8,y:u8,z:u8)
+    requires z == 3 || z == 5
+{ assert x as int + y as int >= 0; }
+fn main() {}
+"#;
+    let (g, d) = generate(src);
+    let i = g
+        .obligations
+        .list
+        .iter()
+        .position(|o| o.class == Class::Assert)
+        .unwrap();
+    let mut cert = certificate(&g, &d, i, Translation::Direct);
+    let prepared = abstraction::prepare(&g.obligations.list[i].goal, &d).unwrap();
+    let (cuts, branches) = lower::find_cuts(&prepared).unwrap();
+    assert!(!cuts.is_empty());
+    cert.translation = Translation::Pruned;
+    cert.cuts = cuts;
+    cert.weights = branches
+        .iter()
+        .map(|m| search::refute(m).unwrap())
+        .collect();
+    let bytes = cert.encode().unwrap();
+    assert!(replay(&d, &g, cert.base, i, &bytes).accepted());
+    let expected = |input: &[u8]| {
+        let out = replay(&d, &g, cert.base, i, input);
+        assert!(
+            matches!(
+                out,
+                Outcome::Open {
+                    reason: OpenReason::Rejected,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+    };
+    expected(&[bytes.as_slice(), b"\n"].concat());
+    for (field, value) in [
+        ("profile", json!("saniwa/0.1")),
+        ("id", json!("main::other#s0.assert.1")),
+        ("base", json!(Digest([0; 32]))),
+        ("goal", json!(Digest([0; 32]))),
+        ("translation", json!("direct")),
+        ("components", json!(["direct"])),
+        ("steps", json!(["intro"])),
+        ("cuts", json!([])),
+        ("cuts", json!([u32::MAX])),
+        ("unknown", json!(false)),
+    ] {
+        let mut candidate = serde_json::to_value(&cert).unwrap();
+        candidate[field] = value;
+        expected(to_canonical(&candidate).unwrap().as_bytes());
+    }
+}
