@@ -273,11 +273,18 @@ The Ubuntu coverage job reports the workspace total and requires Rust unit tests
 cover more than 90% of lines. It divides the sum of the LCOV hit counts (`LH`) by
 the sum of the line counts (`LF`) in `rust-unit.info`.
 
-To reproduce the Ubuntu coverage job on Ubuntu 24.04, install `clang`, `lld`,
-`musl-dev` and `libclang-rt-dev`, then run `cargo codecov --features linux-recipe-tests`.
-This enables the Linux unit tests for native builds and release verification.
-Ordinary unit runs mark these tests as ignored so they can run without release tools.
-Coverage varies by host and installed tools.
+To reproduce the CI measurement on Ubuntu 24.04, install the native release
+tools and enable the Linux recipe tests.
+
+```sh
+sudo apt-get install clang lld musl-dev libclang-rt-dev
+cargo codecov --features linux-recipe-tests
+```
+
+Use `cargo coverage --features linux-recipe-tests` for a terminal summary.
+Without this feature, the Linux tests that need the release toolchain are marked
+as ignored. Coverage varies by host and installed tools.
+
 [More report formats](https://github.com/taiki-e/cargo-llvm-cov#usage)
 
 ## Compiler assurance and release verification
