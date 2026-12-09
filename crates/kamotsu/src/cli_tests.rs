@@ -350,7 +350,16 @@ fn generator_repair_restores_the_pinned_output_and_rejects_changed_inputs() {
     let output = root.join("src/out.mkt");
     run(root, &["generate", "--check"], 1);
     assert_eq!(fs::read(&output).unwrap(), b"stale");
+    // A fresh checkout can have policy and proof files but no generated src/ yet.
+    fs::remove_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("Kotowari.toml"), "[specification]\npositive_examples = 1\n").unwrap();
+    let proofs = root.join("proofs/out");
+    fs::create_dir_all(&proofs).unwrap();
+    let script = proofs.join("unused.proof");
+    fs::write(&script, "existing script").unwrap();
     assert_eq!(run(root, &["generate"], 0).get("generator")["updated"], 1);
+    assert_eq!(fs::read(&script).unwrap(), b"existing script");
+    fs::remove_file(script).unwrap();
     run(root, &["generate", "--check"], 0);
     run(root, &["check"], 0);
     fs::write(root.join("input.txt"), b"changed").unwrap();
@@ -461,3 +470,8 @@ fn package_diagnostic_help_is_available_outside_a_project() {
         assert!(text.starts_with(code) && text.contains(subject), "{text}");
     }
 }
+
+mod native_build;
+mod selection;
+mod compatibility;
+mod diagnostics;

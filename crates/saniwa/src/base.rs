@@ -720,3 +720,6 @@ mod streaming_tests {
 
 #[cfg(test)]
 mod protocol_tests;
+
+#[cfg(all(test, unix))]
+mod worker_tests;

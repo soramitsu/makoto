@@ -913,4 +913,28 @@ mod tests {
         assert_eq!(interface_digests("2026", &[]).unwrap_err().code, codes::INTERFACE_INVALID);
         assert!(interface_digests(EDITION, &[]).unwrap().is_empty());
     }
+
+    #[test]
+    fn snapshots_reject_duplicate_sources_and_misplaced_proofs() {
+        let main = ("src/main.mkt".to_owned(), b"fn main() {}".to_vec());
+        for (path, code) in [
+            ("src/main.mkt", codes::INVALID_NAME),
+            ("proofs/bad-module/f.proof", codes::INVALID_NAME),
+            ("proofs/main/bad-item.proof", codes::INVALID_NAME),
+            ("proofs/f.proof", codes::MISPLACED_SCRIPT),
+        ] {
+            let files = vec![main.clone(), (path.to_owned(), vec![])];
+            assert_eq!(codes_of(Snapshot::from_files(files, None).unwrap_err()), [code], "{path}");
+        }
+    }
+
+    #[test]
+    fn scanning_distinguishes_missing_roots_non_directories_and_wrong_extensions() {
+        let s = package("root-kinds");
+        assert_eq!(codes_of(scan(&s.0.join("missing")).unwrap_err()), [codes::INVENTORY_IO]);
+        assert_eq!(codes_of(scan(&s.0.join("Kamotsu.toml")).unwrap_err()), [codes::NOT_REGULAR]);
+        s.write("src/extra.MKT", "");
+        s.write("proofs/codec/extra.PROOF", "");
+        assert_eq!(codes_of(scan(&s.0).unwrap_err()), [codes::INVALID_NAME, codes::INVALID_NAME]);
+    }
 }

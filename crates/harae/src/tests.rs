@@ -103,3 +103,38 @@ fn output_is_sorted_and_deterministic() {
     assert_eq!(a, b);
     assert!(a.windows(2).all(|w| (w[0].span.file, w[0].span.lo) <= (w[1].span.file, w[1].span.lo)));
 }
+
+#[test]
+fn nested_proofs_and_loop_annotations_count_as_parameter_uses() {
+    let source = r#"
+        lemma observe(n:int) {}
+        fn walk(a:&mut [u8], choice:Option<u8>, limit:usize, bound:usize,
+                enabled:bool, expected:u8, fallback:u8, unused:u8) uses io {
+            let mut i:usize=0;
+            while i<a.len() invariant i<=limit decreases a.len()-i {
+                match choice {
+                    Some(n) => { a[i]=n; },
+                    None => { if i==0 { println(); } },
+                };
+                i+=1;
+            }
+            assert forall |j in 0..bound| enabled ==> a[j]==expected by {
+                if enabled {
+                    match choice {
+                        Some(n) => { assert n==expected by { observe(n as int); }; },
+                        None => { let other=fallback as int; observe(other); },
+                    }
+                }
+            };
+        }
+        fn main() {}
+    "#;
+    let diagnostics = lint_files(&[("src/main.mkt", source)]);
+    let unused: Vec<_> = diagnostics.iter().filter(|d| d.code == UNUSED).map(|d| d.message.as_str()).collect();
+    assert_eq!(unused, ["unused parameter `unused` in `main::walk`"]);
+    assert!(!codes(&diagnostics).contains(&WIDE_USES));
+    // The effect is charged through a loop, a match and an if. Removing the
+    // innermost call makes the declaration unnecessarily broad.
+    let quiet = source.replace("println();", "");
+    assert!(codes(&lint_files(&[("src/main.mkt", &quiet)])).contains(&WIDE_USES));
+}

@@ -908,3 +908,6 @@ mod tests {
         assert_eq!(reduced(guarded(4, 6)), Term::False);
     }
 }
+
+#[cfg(test)]
+mod observations;

@@ -1059,3 +1059,6 @@ mod tests {
         assert_eq!(e(0, 5), (0, 0));
     }
 }
+
+#[cfg(test)]
+mod semantics;

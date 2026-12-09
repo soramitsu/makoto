@@ -648,3 +648,6 @@ fn refined_array_constants_must_be_fully_evaluated_at_every_leaf() {
     r.base = ty;
     rejects(&cyclic, E_TYPE_FORMATION, "is cyclic");
 }
+
+#[path = "malformed.rs"]
+mod malformed;
