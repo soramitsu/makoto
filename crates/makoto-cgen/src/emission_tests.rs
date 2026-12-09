@@ -4,10 +4,11 @@ mod loops;
 mod lowering;
 mod optimizations;
 mod reductions;
+mod window_guards;
 
 use makoto_core::{FnId, Program};
 
-fn program(source: &str) -> Program {
+pub(super) fn program(source: &str) -> Program {
     let options = makoto_front::Options {
         package: "cgen-tests".into(),
         granted: None,
@@ -17,7 +18,7 @@ fn program(source: &str) -> Program {
         .program
 }
 
-fn function(program: &Program, name: &str) -> FnId {
+pub(super) fn function(program: &Program, name: &str) -> FnId {
     FnId(
         program
             .fns

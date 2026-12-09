@@ -66,6 +66,27 @@ const PROGRAM_FLAGS: &[&str] = &[
     "-DMK_CCITT_TEST_PORTABLE",
 ];
 const HARNESS_FLAG: &str = "-DMAKOTO_HARNESS";
+const STACK_PREPROCESS: &[&str] = &[
+    "-MD",
+    "-MF",
+    "stack.d",
+    "-MT",
+    "program.o",
+    "-E",
+    "-P",
+    "stack.S",
+    "-o",
+    "stack-preprocessed.s",
+];
+const STACK_ASSEMBLE: &[&str] = &[
+    "-Wno-unused-command-line-argument",
+    "-c",
+    "-x",
+    "assembler",
+    "stack-preprocessed.s",
+    "-o",
+    "stack.obj",
+];
 const LINK_FLAGS: &[&str] = &[
     "/nodefaultlib",
     "/subsystem:console",
@@ -395,6 +416,8 @@ pub(super) fn measure(
         .into();
     if let Some(loader) = host.linux_loader {
         identity["tool_loader"] = vec![loader, LINUX_LOADER_ARG].into();
+        identity["stack_preprocess"] = STACK_PREPROCESS.to_vec().into();
+        identity["stack_assemble"] = STACK_ASSEMBLE.to_vec().into();
     }
     if cfg!(target_os = "windows") {
         identity["stage_environment"] = WINDOWS_TEMP_VARS
@@ -479,6 +502,15 @@ fn checked_run(
     Ok(())
 }
 
+fn compiler_driver(recipe: &WindowsRecipe) -> Command {
+    let mut compiler = recipe.host.command(recipe.host.compiler);
+    compiler
+        .args(COMMON_CLANG)
+        .args(["-target", recipe.platform.target.name()])
+        .arg(format!("-march={}", recipe.platform.march));
+    compiler
+}
+
 fn compile(
     recipe: &WindowsRecipe,
     directory: &Path,
@@ -486,11 +518,7 @@ fn compile(
     flags: &[&str],
     c: bool,
 ) -> Result<Vec<u8>, Diagnostics> {
-    let mut compiler = recipe.host.command(recipe.host.compiler);
-    compiler
-        .args(COMMON_CLANG)
-        .args(["-target", recipe.platform.target.name()])
-        .arg(format!("-march={}", recipe.platform.march));
+    let mut compiler = compiler_driver(recipe);
     if c {
         compiler.args(C_FLAGS).args(flags);
     }
@@ -521,6 +549,40 @@ fn compile(
     check_compile_inputs(&report, &source_name)?;
     fs::read(directory.join(object_name))
         .map_err(|_| diagnostic(IO, "could not read a Windows COFF object"))
+}
+
+fn compile_stack(recipe: &WindowsRecipe, directory: &Path) -> Result<(), Diagnostics> {
+    if recipe.host.linux_loader.is_none() {
+        return compile(recipe, directory, "stack", &[], false).map(drop);
+    }
+    // A combined .S compilation may launch a second Clang driver job. Under
+    // an explicit ELF loader that would re-execute the loader as the compiler.
+    // Run one integrated job per invocation under the measured loader.
+    let mut preprocess = compiler_driver(recipe);
+    preprocess.args(STACK_PREPROCESS);
+    checked_run(
+        recipe,
+        &mut preprocess,
+        directory,
+        recipe.host.compiler,
+        &recipe.compiler_libraries,
+        "Clang did not preprocess the Windows stack probe",
+    )?;
+    let report = fs::read(directory.join("stack.d"))
+        .map_err(|_| diagnostic(IO, "could not read Windows stack probe dependencies"))?;
+    check_compile_inputs(&report, "stack.S")?;
+
+    let mut assemble = compiler_driver(recipe);
+    assemble.args(STACK_ASSEMBLE);
+    checked_run(
+        recipe,
+        &mut assemble,
+        directory,
+        recipe.host.compiler,
+        &recipe.compiler_libraries,
+        "Clang did not assemble the Windows stack probe",
+    )?;
+    Ok(())
 }
 
 fn check_compile_inputs(report: &[u8], source: &str) -> Result<(), Diagnostics> {
@@ -588,7 +650,7 @@ pub(super) fn build(
         &[]
     };
     compile(recipe, path, "runtime", runtime_flags, true)?;
-    compile(recipe, path, "stack", &[], false)?;
+    compile_stack(recipe, path)?;
 
     let mut linker = recipe.host.command(recipe.host.linker);
     linker.arg(recipe.platform.link_machine).args(IMPORT_FLAGS);

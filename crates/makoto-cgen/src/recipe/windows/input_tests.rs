@@ -80,3 +80,59 @@ fn darwin_cross_tool_inventory_requires_the_tool_and_every_external_dylib() {
         );
     }
 }
+
+// Linux can exercise the Windows compile/link and import audit with its pinned
+// Clang and lld-link; execution of PE images belongs to the native Windows job.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[test]
+#[cfg_attr(
+    not(feature = "linux-recipe-tests"),
+    ignore = "requires the Linux release toolchain"
+)]
+fn configured_linux_cross_tools_compile_and_validate_both_windows_images() {
+    let program = crate::emission_tests::program(
+        r#"
+        fn first() uses io { print_str("one"); }
+        fn second() uses io { print_str("two"); }
+        fn main() {}
+    "#,
+    );
+    let cases = ["first", "second"].map(|name| crate::emission_tests::function(&program, name));
+    let source = crate::emit_test_suite(&program, &cases).unwrap();
+    assert!(has_harness_entry(&source));
+    for (target, machine) in [
+        (Target::Arm64Windows, pe::ARM64),
+        (Target::X86_64Windows, pe::X86_64),
+    ] {
+        let recipe = super::super::Recipe::for_target(target).unwrap();
+        let first = Stage::new(&std::env::temp_dir()).unwrap();
+        let second = Stage::new(&std::env::temp_dir()).unwrap();
+        let denied = "#include <stdio.h>\nextern int open_resource(void);\nint main(void) { return open_resource(); }";
+        let err = super::super::build(denied, &recipe, &first.0).unwrap_err();
+        assert!(
+            err.iter()
+                .any(|d| d.code == CLOSURE && d.message.contains("unsupported external symbol")),
+            "{err:?}"
+        );
+        assert!(fs::read_dir(&first.0).unwrap().next().is_none());
+        let invalid =
+            super::super::build("int main(void) { return; }", &recipe, &first.0).unwrap_err();
+        assert!(invalid.iter().any(|d| {
+            d.code == BUILD
+                && d.message
+                    .contains("Clang did not produce the selected Windows COFF object")
+        }));
+        assert!(fs::read_dir(&first.0).unwrap().next().is_none());
+        let a = super::super::build(&source, &recipe, &first.0).unwrap();
+        let b = super::super::build(&source, &recipe, &second.0).unwrap();
+        let content = fs::read(&a.path).unwrap();
+        pe::inspect(&content, machine).unwrap();
+        assert_eq!(content, fs::read(b.path).unwrap());
+        assert_eq!(a.digest, b.digest);
+        assert_eq!(a.digest, digest(DigestKind::Artifact, &content));
+        assert_eq!(a.generated_c, super::super::generated_c_digest(&source));
+    }
+}

@@ -154,3 +154,38 @@ fn sha_pair_alias_checks_depend_on_owned_or_borrowed_state() {
     assert!(guard("together").ends_with(", 1))) {"));
     assert!(guard("with_owned").ends_with(", 0))) {"));
 }
+
+#[test]
+fn utf8_substitution_binds_the_scalar_decoder_and_contains_invalid_ranges() {
+    let source = include_str!("../../../../examples/scalar-text/src/main.mkt");
+    let fixture = program(source);
+    let accepts = function(&fixture, "accepts");
+    assert!(crate::utf8_words::recognize(&fixture, accepts));
+    let renamed = source
+        .replace("accepts(", "recognizes_utf8(")
+        .replace("lead", "head_byte");
+    let moved = program(&renamed);
+    assert!(crate::utf8_words::recognize(
+        &moved,
+        function(&moved, "recognizes_utf8")
+    ));
+
+    let changed = source.replace("second >= 0x90", "second > 0x90");
+    assert_ne!(source, changed);
+    let changed = program(&changed);
+    assert!(!crate::utf8_words::recognize(
+        &changed,
+        function(&changed, "accepts")
+    ));
+    for mode in [Mode::Checked, Mode::Release] {
+        let original = emit_c(&fixture, mode).unwrap();
+        let body = implementation(&original, &fixture, "accepts");
+        let guard = body
+            .lines()
+            .find(|line| line.contains("mk_utf8_vector_available"))
+            .unwrap();
+        assert!(guard.contains("v1 <= v2 && v2 <= v0->len"));
+        assert!(body.contains("v1 == v2 || mk_utf8_valid(v0->data + v1, v2 - v1)"));
+        assert!(!emit_c(&changed, mode).unwrap().contains("mk_utf8_valid("));
+    }
+}
