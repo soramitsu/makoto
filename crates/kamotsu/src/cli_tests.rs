@@ -357,6 +357,15 @@ fn generator_repair_restores_the_pinned_output_and_rejects_changed_inputs() {
     fs::remove_file(script).unwrap();
     run(root, &["generate", "--check"], 0);
     run(root, &["check"], 0);
+    let planned = run(root, &["plan"], 0);
+    let plan = planned.get("plan");
+    assert!(plan["steps"][0].as_str().unwrap().contains("generated sources"));
+    let generator = &plan["packages"][0]["generator"];
+    assert_eq!(generator["inputs_sha256"], hash);
+    assert_eq!(generator["actual_inputs_sha256"], hash);
+    assert_eq!(generator["actual_tool_sha256"], format!("{:x}", Sha256::digest(wasm)));
+    let human = invoke(root, &["plan"], 0);
+    assert!(human.contains("copy.wasm") && human.contains(hash) && human.contains("src/out.mkt"));
     fs::write(root.join("input.txt"), b"changed").unwrap();
     let refused = run(root, &["generate"], 1);
     assert!(refused

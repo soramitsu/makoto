@@ -81,6 +81,34 @@ fn absent_lean_is_reported_during_resolution_and_does_not_change_the_native_lock
     let approval = &plan["approvals"][0];
     assert!(approval["approval_digest"].is_null());
     assert_eq!(approval["status"], "unavailable");
+    let plain = invoke(root, &["plan", "--release", "--lean-proofs"], 0);
+    assert!(plain.contains("installed identity not measured"));
+    let measured = invoke(
+        root,
+        &["plan", "--release", "--lean-proofs", "--resolve-tools"],
+        0,
+    );
+    assert!(measured.contains("unavailable on this host"));
+    let record = root.join("approved.json");
+    fs::write(&record, b"prior approval").unwrap();
+    let failed = run(
+        root,
+        &[
+            "plan",
+            "--release",
+            "--lean-proofs",
+            "--emit",
+            "approved.json",
+            "--for",
+            "release",
+        ],
+        3,
+    );
+    assert!(failed
+        .0
+        .iter()
+        .any(|r| r.to_string().contains("no plan record was written")));
+    assert_eq!(fs::read(record).unwrap(), b"prior approval");
     for args in [
         &["prove", "--lean-proofs"][..],
         &["build", "--release", "--lean-proofs"],
@@ -353,4 +381,50 @@ fn stale_approval_explains_changes_against_history_or_the_supplied_record() {
     assert_eq!(compared["actual"], *actual);
     assert!(compared["compared_with"].is_null());
     assert_eq!(fs::read(root.join("Kamotsu.lock")).unwrap(), lock);
+}
+
+#[test]
+fn failed_admission_and_divergent_publication_preserve_existing_generation_bytes() {
+    let tmp = Scratch::new();
+    let root = &tmp.0;
+    word(root);
+    let build = |code| run(root, &["build", "--release"], code);
+    let built = build(0);
+    let generation = Path::new(built.get("release")["generation"].as_str().unwrap());
+    let cert = generation.join("word.ofuda");
+    let bytes = fs::read(&cert).unwrap();
+    let refused = |code, step| {
+        let failed = build(1);
+        assert!(failed.0.iter().any(|d| d["code"] == code), "{:?}", failed.0);
+        let why = run(root, &["why", "--rebuild", step], 0);
+        assert_eq!(
+            why.get("rebuild")["step_status"],
+            "failed",
+            "{step} {:?}",
+            why.0
+        );
+        failed
+    };
+    fs::write(root.join("src/word.mkt"), "pub fn value() -> u8 { 0 }\n").unwrap();
+    refused("K0301", "replay");
+    word(root);
+    let policy = root.join("Kotowari.toml");
+    fs::write(&policy, "[specification]\npositive_examples = 3\n").unwrap();
+    // Source specification policy runs during admission, before artifact policy.
+    refused("K0303", "replay");
+    let later = run(root, &["why", "--rebuild", "policy"], 0);
+    assert_eq!(later.get("rebuild")["step_status"], "not-run");
+    fs::remove_file(policy).unwrap();
+    assert_eq!(fs::read(&cert).unwrap(), bytes);
+    fs::write(&cert, b"different").unwrap();
+    let failed = refused("K0306", "publish");
+    let diff = failed.get("release-divergent");
+    assert_eq!(diff["difference"], "content");
+    assert!(diff["path"].as_str().unwrap().ends_with("word.ofuda"));
+    assert_eq!(fs::read(&cert).unwrap(), b"different");
+    fs::write(&cert, bytes).unwrap();
+    assert_eq!(
+        build(0).get("release")["ofuda"],
+        built.get("release")["ofuda"]
+    );
 }

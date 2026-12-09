@@ -163,3 +163,32 @@ fn native_approval_binds_the_recipe_and_reproduces_the_executable() {
         .unwrap()
         .contains("differs from the presented artifact"));
 }
+
+#[test]
+fn a_clock_read_changes_the_checked_build_host_requirements() {
+    let tmp = Scratch::new();
+    run(&tmp.0, &["new", "clock"], 0);
+    let root = tmp.0.join("clock");
+    let source = root.join("src/main.mkt");
+    fs::write(
+        &source,
+        "fn main() -> u8 uses io { let now = os_unix_seconds(); 0 }\n",
+    )
+    .unwrap();
+    let preview = run(&root, &["plan"], 0);
+    let host = &preview.get("plan")["host_libraries"];
+    assert_eq!(host["status"], "not-measured");
+    assert_eq!(host["operations"], json!(["operating system"]));
+    assert!(invoke(&root, &["plan"], 0).contains("operating system host operations"));
+    let release = run(&root, &["plan", "--release"], 0);
+    assert_eq!(
+        release.get("plan")["host_libraries"]["status"],
+        "not-applicable"
+    );
+    fs::write(source, "fn main() -> u8 uses io { 0 }\n").unwrap();
+    let plain = run(&root, &["plan"], 0);
+    assert_eq!(
+        plain.get("plan")["host_libraries"]["status"],
+        "not-applicable"
+    );
+}
