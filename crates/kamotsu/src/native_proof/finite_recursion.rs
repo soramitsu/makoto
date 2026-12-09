@@ -269,3 +269,102 @@ pub(super) fn matrices(src: &Goal, defs: &DefinitionBodies) -> Option<Branches> 
     }
     Some(result)
 }
+
+#[cfg(test)]
+mod simplification {
+    use super::*;
+    use ukehi::term::{eq, Bv};
+
+    fn folded(mut value: Term) -> Term {
+        simplify(&mut value);
+        value
+    }
+
+    #[test]
+    fn folding_a_countdown_uses_euclidean_remainders_and_never_wraps_constants() {
+        for n in -8i128..=8 {
+            for d in 1i128..=4 {
+                let rem = n.rem_euclid(d);
+                let quot = (n - rem) / d;
+                assert_eq!(folded(infix(Op::Div, int(n), int(d))), int(quot));
+                assert_eq!(folded(infix(Op::Mod, int(n), int(d))), int(rem));
+                for (op, yes) in [
+                    (Op::Eq, n == d),
+                    (Op::Ne, n != d),
+                    (Op::Lt, n < d),
+                    (Op::Le, n <= d),
+                    (Op::Gt, n > d),
+                    (Op::Ge, n >= d),
+                ] {
+                    assert_eq!(
+                        folded(infix(op, int(n), int(d))),
+                        if yes { Term::True } else { Term::False }
+                    );
+                }
+            }
+        }
+        let n = Bv::new("n").var();
+        let nested = |op, a, b| infix(op, infix(op, n.clone(), int(a)), int(b));
+        assert_eq!(
+            folded(nested(Op::Div, 3, 4)),
+            infix(Op::Div, n.clone(), int(12))
+        );
+        assert_eq!(
+            folded(nested(Op::Add, -3, 4)),
+            infix(Op::Add, n.clone(), int(1))
+        );
+        for stuck in [
+            infix(Op::Add, int(i128::MAX), int(1)),
+            infix(Op::Mul, int(i128::MAX), int(2)),
+            infix(Op::Div, int(1), int(0)),
+            infix(Op::Mod, int(1), int(-2)),
+            nested(Op::Div, 0, 2),
+            nested(Op::Div, -1, 2),
+            nested(Op::Div, i128::MAX, 2),
+            nested(Op::Add, i128::MIN, -1),
+        ] {
+            assert_eq!(folded(stuck.clone()), stuck);
+        }
+    }
+
+    #[test]
+    fn simplifying_a_conditional_with_a_constant_arm_preserves_its_truth_table() {
+        let prop = |b| if b { Term::True } else { Term::False };
+        for guard in [false, true] {
+            for value in [false, true] {
+                for constant in [false, true] {
+                    let test = eq(int(guard as i32), int(1));
+                    let other = eq(int(value as i32), int(1));
+                    for (yes, no, expected) in [
+                        (
+                            prop(constant),
+                            other.clone(),
+                            if guard { constant } else { value },
+                        ),
+                        (
+                            other.clone(),
+                            prop(constant),
+                            if guard { value } else { constant },
+                        ),
+                    ] {
+                        let original = Term::CIte(
+                            Carrier::Prop,
+                            Box::new(test.clone()),
+                            Box::new(yes),
+                            Box::new(no),
+                        );
+                        let claim = folded(original.clone());
+                        assert_ne!(claim, original);
+                        let mut g = Goal {
+                            binders: vec![],
+                            hyps: vec![],
+                            claim,
+                        };
+                        DefinitionBodies::default().compute(&mut g);
+                        assert_eq!(g.claim, prop(expected));
+                    }
+                }
+            }
+        }
+    }
+}

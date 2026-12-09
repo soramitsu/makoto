@@ -377,5 +377,6 @@ fn concrete_recursion_needs_the_last_cell() {
 }
 
 mod frames;
+mod paths;
 mod structural;
 mod tree;
