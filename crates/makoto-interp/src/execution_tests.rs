@@ -160,11 +160,14 @@ fn invalid_refined_constants_are_distinct_from_exhausted_evaluation() {
     let interpreter = Interpreter::new(&program).unwrap();
     let valid = interpreter.check_constants().unwrap();
     assert!(valid.ok() && valid.undecided.is_empty());
-    let limited = Interpreter::new(&program).unwrap().with_limits(Limits { max_spec_steps: 0, ..Limits::default() });
+    let limited = interpreter.with_limits(Limits { max_spec_steps: 0, ..Limits::default() });
     let undecided = limited.check_constants().unwrap();
     assert!(undecided.ok());
     assert_eq!(undecided.undecided.len(), 1);
     assert_eq!(undecided.undecided[0].0.to_string(), "main::LAST");
+
+    let restored = limited.with_limits(Limits::default()).check_constants().unwrap();
+    assert!(restored.ok() && restored.undecided.is_empty());
 
     program.consts[0].value = value(10);
     let inconsistent = Interpreter::new(&program).unwrap().check_constants().unwrap();
