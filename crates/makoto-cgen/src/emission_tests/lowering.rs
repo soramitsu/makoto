@@ -207,3 +207,38 @@ fn scratch_storage_is_private_to_the_call_and_keeps_the_return_value() {
     );
     assert!(!checked.contains("mk_os_init"));
 }
+
+#[test]
+fn enum_and_signed_literal_patterns_lower_to_exact_carrier_values() {
+    let p = program(
+        r#"
+        enum Route { Input, Output, Closed }
+        fn route(input: Route) -> u8 {
+            match input { Route::Closed => 255, Route::Input => 1, Route::Output => 9 }
+        }
+        fn signed(input: i16) -> u8 {
+            match input { -1 => 7, -32768 => 8, 0 => 10, _ => 11 }
+        }
+        fn option(input: Option<i16>) -> i16 {
+            match input { None => -1, Some(data) => data }
+        }
+        fn classify(input: bool) -> u8 {
+            match input { false => 0, true => 255 }
+        }
+        fn main() {}
+    "#,
+    );
+    let c = emit_c(&p, Mode::Checked).unwrap();
+    let routes = implementation(&c, &p, "route");
+    assert!(routes.contains(".tag == UINT32_C(2)") && routes.contains(".tag == UINT32_C(0)"));
+    assert!(!routes.contains(".tag == UINT32_C(1)"), "{routes}");
+    let signed = implementation(&c, &p, "signed");
+    for word in [65535, 32768, 0] {
+        assert!(signed.contains(&format!("== UINT64_C({word})")), "{signed}");
+    }
+    let option = implementation(&c, &p, "option");
+    assert!(option.contains("!(v0).tag"));
+    assert!(option.contains("= (v0).value"));
+    let boolean = implementation(&c, &p, "classify");
+    assert!(boolean.contains("if ((v0) == 0)"));
+}

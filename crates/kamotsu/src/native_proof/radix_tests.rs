@@ -227,3 +227,54 @@ fn assembling_a_read_needs_alignment_capacity_and_the_exact_mask() {
     g.hyps.pop();
     assert_eq!(construction(&g, &defs), None);
 }
+
+#[test]
+fn terminal_write_rechecks_the_nonzero_guard_against_the_original_context() {
+    use crate::native_proof::{kernel, search};
+    let (_, defs) = generate(DIGITS);
+    let s = Bv::new("bytes");
+    let v = Bv::new("value");
+    let power = call("power", vec![int(4), count()]);
+    let digit = infix(Op::Div, v.var(), power);
+    let after = app(
+        Term::Const("Makoto.Seq.update"),
+        vec![s.var(), int(1), digit.clone()],
+    );
+    let (bytes, size) = encoding(after.clone(), v.var());
+    for minimum in [1, 0] {
+        let mut g = goal(
+            vec![
+                marked(s.var(), v.var()),
+                eq(
+                    Term::ListLit(Carrier::Int, vec![int(7), digit.clone()]),
+                    after.clone(),
+                ),
+                byte_cells(after.clone()),
+                le(int(0), v.var()),
+                lt(int(1), seq_len(s.var())),
+                le(int(minimum), digit.clone()),
+                lt(digit.clone(), int(4)),
+            ],
+            and(bytes.clone(), size.clone()),
+        );
+        g.binders = vec![
+            ukehi::GoalBinder {
+                bv: s.clone(),
+                carrier: Carrier::List(Box::new(Carrier::Int)),
+                source: "before".into(),
+            },
+            ukehi::GoalBinder {
+                bv: v.clone(),
+                carrier: Carrier::Int,
+                source: "value".into(),
+            },
+        ];
+        let rows = super::super::construction(&g, &defs);
+        let accepted = rows.as_ref().is_some_and(|branches| {
+            branches
+                .iter()
+                .all(|m| search::refute(m).is_some_and(|w| kernel::check(m, &w).unwrap()))
+        });
+        assert_eq!(accepted, minimum == 1, "{rows:?}");
+    }
+}

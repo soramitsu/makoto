@@ -44,7 +44,10 @@ Use `Artifact.path` to read the atomically published executable.
 - On ARM64 and x86-64 Windows, Clang emits COFF and LLD links a PE32+ console image.
   The embedded runtime supplies byte I/O, memory operations and stack probes for the
   chosen ABI. The recipe checks the program object before linking and inspects the
-  final machine type, section layout and Kernel32 imports. [Windows recipe](src/recipe/windows.rs)
+  final machine type, section layout and Kernel32 imports. Linux cross builds
+  preprocess and assemble the stack probe in separate Clang invocations under
+  the measured ELF loader. Both steps are recorded in the recipe identity.
+  [Windows recipe](src/recipe/windows.rs)
 
 ## Native loop optimizations
 

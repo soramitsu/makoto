@@ -482,11 +482,14 @@ fn example_harness(p: &Program, ex: &Example, inputs: &[SpecValue]) -> Result<(F
 }
 
 #[cfg(test)]
+mod comparison_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use makoto_interp::Interpreter;
 
-    fn program(src: &str, spec: &str) -> Program {
+    pub(super) fn program(src: &str, spec: &str) -> Program {
         let files: Vec<(&str, &[u8])> = vec![("src/main.mkt", b"mod m;\n\nfn main() {\n}\n"), ("src/m.mkt", src.as_bytes()), ("src/m.spec.mkt", spec.as_bytes())];
         makoto_front::check_package(&files, &makoto_front::Options { package: "p".into(), granted: None })
             .unwrap_or_else(|d| panic!("{:?}", d.iter().map(|x| x.message.clone()).collect::<Vec<_>>()))

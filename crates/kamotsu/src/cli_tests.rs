@@ -250,12 +250,7 @@ fn replacement_approval_tracks_both_paths_and_rejects_a_changed_dependency() {
         ],
         0,
     );
-    let approval = plan.get("plan")["approvals"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["for"].as_array().unwrap().contains(&json!("check")))
-        .unwrap();
+    let approval = approval(plan.get("plan"), "check");
     let check = [
         "check",
         "--replace",
@@ -351,8 +346,30 @@ fn generator_repair_restores_the_pinned_output_and_rejects_changed_inputs() {
     run(root, &["generate", "--check"], 1);
     assert_eq!(fs::read(&output).unwrap(), b"stale");
     assert_eq!(run(root, &["generate"], 0).get("generator")["updated"], 1);
+    assert_eq!(fs::read(&output).unwrap(), input);
+    assert_eq!(run(root, &["generate"], 0).get("generator")["updated"], 0);
+
+    // A fresh checkout can have policy and proof files but no generated src/ yet.
+    fs::remove_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("Kotowari.toml"), "[specification]\npositive_examples = 1\n").unwrap();
+    let proofs = root.join("proofs/out");
+    fs::create_dir_all(&proofs).unwrap();
+    let script = proofs.join("unused.proof");
+    fs::write(&script, "existing script").unwrap();
+    assert_eq!(run(root, &["generate"], 0).get("generator")["updated"], 1);
+    assert_eq!(fs::read(&script).unwrap(), b"existing script");
+    fs::remove_file(script).unwrap();
     run(root, &["generate", "--check"], 0);
     run(root, &["check"], 0);
+    let planned = run(root, &["plan"], 0);
+    let plan = planned.get("plan");
+    assert!(plan["steps"][0].as_str().unwrap().contains("generated sources"));
+    let generator = &plan["packages"][0]["generator"];
+    assert_eq!(generator["inputs_sha256"], hash);
+    assert_eq!(generator["actual_inputs_sha256"], hash);
+    assert_eq!(generator["actual_tool_sha256"], format!("{:x}", Sha256::digest(wasm)));
+    let human = invoke(root, &["plan"], 0);
+    assert!(human.contains("copy.wasm") && human.contains(hash) && human.contains("src/out.mkt"));
     fs::write(root.join("input.txt"), b"changed").unwrap();
     let refused = run(root, &["generate"], 1);
     assert!(refused
@@ -407,17 +424,7 @@ fn compatibility_replay_binds_the_ordered_source_pair_and_detects_a_removed_type
     let issued = run(root, &compare, 0);
     let result = issued.get("compat");
     assert_eq!(result["verdict"], "compatible");
-    let mut path = root.join("records");
-    for field in ["from", "to", "certificate"] {
-        path.push(
-            result[field]
-                .as_str()
-                .unwrap()
-                .strip_prefix("sha256:")
-                .unwrap(),
-        );
-    }
-    let record = path.join("record.json");
+    let record = compatibility::record(root.join("records"), result);
     let replay = [
         "compat",
         "--from",
@@ -461,3 +468,17 @@ fn package_diagnostic_help_is_available_outside_a_project() {
         assert!(text.starts_with(code) && text.contains(subject), "{text}");
     }
 }
+
+fn approval<'a>(plan: &'a Value, class: &str) -> &'a Value {
+    plan["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["for"].as_array().unwrap().contains(&json!(class)))
+        .unwrap()
+}
+
+mod compatibility;
+mod diagnostics;
+mod native_build;
+mod selection;

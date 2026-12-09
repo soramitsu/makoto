@@ -75,3 +75,101 @@ fn linux_tool_commands_use_only_staged_includes_and_explicit_static_inputs() {
     }
     assert!(!ld.iter().any(|input| input.starts_with("-l")));
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[test]
+#[cfg_attr(
+    not(feature = "linux-recipe-tests"),
+    ignore = "requires the Linux release toolchain"
+)]
+fn configured_linux_recipe_rebuilds_the_exact_emitted_static_executable() {
+    let target = Target::native().unwrap();
+    let recipe = super::super::Recipe::for_target(target).unwrap();
+    let fixture = crate::emission_tests::program(
+        r#"
+        fn main() -> u8 uses io {
+            print_str("bounded image");
+            println();
+            7
+        }
+    "#,
+    );
+    let source = crate::emit_c(&fixture, crate::Mode::Release).unwrap();
+    let first = Stage::new(&std::env::temp_dir()).unwrap();
+    let second = Stage::new(&std::env::temp_dir()).unwrap();
+    let rebuilt = super::super::Recipe::for_target(target).unwrap();
+    assert_eq!(recipe.target(), target);
+    assert_eq!(recipe.digest(), rebuilt.digest());
+    let a = super::super::build(&source, &recipe, &first.0).unwrap();
+    let b = super::super::build(&source, &rebuilt, &second.0).unwrap();
+    let content = fs::read(&a.path).unwrap();
+    let machine = Platform::select(target).unwrap().machine;
+    elf::inspect(&content, machine).unwrap();
+    assert_eq!(content, fs::read(b.path).unwrap());
+    assert_eq!(a.digest, b.digest);
+    assert_eq!(a.digest, digest(DigestKind::Artifact, &content));
+    assert_eq!(a.generated_c, super::super::generated_c_digest(&source));
+    let output = Command::new(&a.path).env_clear().output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, b"bounded image\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[test]
+#[cfg_attr(
+    not(feature = "linux-recipe-tests"),
+    ignore = "requires the Linux release toolchain"
+)]
+fn configured_linux_recipe_checks_measured_bytes_before_limiting_object_imports() {
+    let target = Target::native().unwrap();
+    let (mut recipe, tools, _) = measure(target).unwrap();
+    let stage = Stage::new(&std::env::temp_dir()).unwrap();
+    let output = stage.0.join("out");
+    let refusal = |input: &str, recipe: &LinuxRecipe, code, message| {
+        let err = build(input, recipe, &tools, &output).unwrap_err();
+        assert!(
+            err.iter()
+                .any(|d| d.code == code && d.message.contains(message)),
+            "{err:?}"
+        );
+        assert!(fs::read_dir(&output).unwrap().next().is_none());
+    };
+    refusal(
+        "#include <stdio.h>\nint main(void) { return fopen(\"unused\", \"r\") != 0; }",
+        &recipe,
+        CLOSURE,
+        "unsupported external symbol",
+    );
+    refusal(
+        "int main(void) { return; }",
+        &recipe,
+        BUILD,
+        "Clang did not compile the generated C for Linux",
+    );
+    let filename = stage.0.join("replaced-header.h");
+    fs::write(&filename, b"changed after selection").unwrap();
+    recipe.headers.values_mut().next().unwrap().path = filename.clone();
+    refusal(
+        "int main(void) { return 0; }",
+        &recipe,
+        BUILD,
+        "native input changed",
+    );
+    let (mut recipe, _, _) = measure(target).unwrap();
+    let input = recipe.link_inputs.get_mut(Path::new("crt1.o")).unwrap();
+    input.digest = file_digest(&filename).unwrap();
+    input.path = filename;
+    refusal(
+        "int main(void) { return 0; }",
+        &recipe,
+        BUILD,
+        "not a regular archive or a relocatable ELF object",
+    );
+}

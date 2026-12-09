@@ -68,3 +68,6 @@ pub fn decode_source(file: FileId, bytes: &[u8]) -> Result<&str, Diagnostic> {
 
 #[cfg(test)]
 mod source_tests;
+
+#[cfg(test)]
+mod diagnostic_tests;

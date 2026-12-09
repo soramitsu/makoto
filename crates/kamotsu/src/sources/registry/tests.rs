@@ -846,3 +846,74 @@ fn a_yanked_starting_release_survives_a_bounds_case_exactly_where_a_path_holds_i
     let err = bounds(&entries, &locked, &[]).unwrap_err();
     assert!(err.contains("selected helper@1.0.0 is yanked in the supplied index and this case does not hold it"), "{err}");
 }
+
+#[test]
+fn index_validates_records_before_canonicalizing_their_order() {
+    let header = "format=1\nregistry='examples'\n";
+    let first = Package::new("leaf", "1.0.0", &[]).entry();
+    let second = Package::new("leaf", "2.0.0", &[]).entry();
+    let valid = format!("{header}{first}{second}");
+    assert_eq!(
+        Index::parse(&valid).unwrap().digest,
+        Index::parse(&format!("{header}{second}{first}"))
+            .unwrap()
+            .digest
+    );
+    let moved = second.replace("/fixtures/", "/other/");
+    for (text, reason) in [
+        (valid.replace("format=1", "format=2"), "unsupported registry index format 2"),
+        (valid.replace("examples", "two words"), "valid registry name"),
+        (valid.replace("1.0.0", "latest"), "invalid package version leaf@latest"),
+        (format!("{valid}advisory='   '\n"), "empty advisory for leaf@2.0.0"),
+        (format!("{valid}{first}"), "duplicate registry entry leaf@1.0.0"),
+        (format!("{header}{moved}{first}"), "registry package leaf has multiple Git origins: leaf@1.0.0 uses https://github.com/fixtures/leaf, leaf@2.0.0 uses https://github.com/other/leaf"),
+    ] {
+        let error = Index::parse(&text).err().expect("invalid registry accepted");
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn a_new_version_at_a_different_origin_is_a_rewrite_even_after_removal() {
+    let old = index(&[
+        Package::new("leaf", "1.0.0", &[]),
+        Package::new("other", "1.0.0", &[]),
+    ]);
+    let moved = Package::new("leaf", "2.0.0", &[])
+        .entry()
+        .replace("/fixtures/", "/other/");
+    let notice = Package::new("other", "1.0.0", &[]).entry();
+    let extra = Package::new("extra", "1.0.0", &[]).entry();
+    let text = format!("format=1\nregistry='examples'\n{notice}advisory='review'\n{moved}{extra}");
+    let next = Index::parse(&text).unwrap();
+    let changes = old.diff(&next).unwrap();
+    let labels: Vec<_> = changes
+        .iter()
+        .map(|c| {
+            (
+                c.to_string().lines().next().unwrap().to_owned(),
+                c.rewritten(),
+            )
+        })
+        .collect();
+    assert_eq!(labels, [
+        ("added extra@1.0.0".into(), false),
+        ("removed leaf@1.0.0".into(), true),
+        ("moved origin for leaf@2.0.0 from https://github.com/fixtures/leaf to https://github.com/other/leaf".into(), true),
+        ("changed metadata for other@1.0.0".into(), false),
+    ]);
+    let wire = serde_json::to_value(&changes).unwrap();
+    assert_eq!(wire[2]["kind"], "moved");
+    assert_eq!(wire[2]["old_origin"], "https://github.com/fixtures/leaf");
+    assert!(wire[2]["old"].is_null());
+    assert_eq!(
+        wire[2]["new"]["pin"]["url"],
+        "https://github.com/other/leaf"
+    );
+    let foreign = Index::parse(&text.replace("examples", "another")).unwrap();
+    assert!(old
+        .diff(&foreign)
+        .err()
+        .unwrap()
+        .contains("registry name changed"));
+}

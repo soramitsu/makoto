@@ -48,3 +48,32 @@ fn relinking_preserves_the_old_program_and_corrupt_snapshots_are_refused() {
     assert_eq!(freeze_program(build, "replay").unwrap_err().code, "W0011");
     assert_eq!(fs::read(second.0).unwrap(), b"foreign");
 }
+
+#[cfg(unix)]
+impl Toolchain {
+    /// Private directories for testing the Rust worker protocol. No installed
+    /// tool or receipt directory is shared with a real verifier.
+    pub(crate) fn protocol_fixture(root: &Path) -> Self {
+        let support = root.join("support");
+        let producer = root.join("producer");
+        let lib = root.join("lib");
+        for directory in [&support, &producer, &lib] {
+            fs::create_dir(directory).unwrap();
+        }
+        Self {
+            root: root.into(),
+            lib,
+            support_files: tree_digest(&support).unwrap(),
+            producer_files: tree_digest(&producer).unwrap(),
+            support,
+            producer,
+            replay: root.join("replay"),
+            frontend: root.join("frontend"),
+            exporter: root.join("exporter"),
+            lean: root.join("lean"),
+            kernel: digest(DigestKind::Tool, b"fixture kernel"),
+            builder: digest(DigestKind::Tool, b"fixture builder"),
+            base_receipts: root.join("receipts"),
+        }
+    }
+}

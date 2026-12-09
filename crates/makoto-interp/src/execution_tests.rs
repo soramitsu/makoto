@@ -147,3 +147,70 @@ fn wrapping_cast_and_negation_differ_at_signed_boundaries() {
         }
     }
 }
+
+#[test]
+fn invalid_refined_constants_are_distinct_from_exhausted_evaluation() {
+    use makoto_validate::build::*;
+    let mut builder = ProgramBuilder::new("constants");
+    let byte = Ty::Int(IntTy::U8);
+    let digit = Ty::Refined(builder.add_refine("main", "Digit", byte.clone(), s_lt(s_lift(s_self(byte)), s_int(10))));
+    let value = |n| s_coerce(s_mint(n, IntTy::U8), digit.clone());
+    builder.add_const("main", "LAST", digit.clone(), value(9));
+    let mut program = builder.finish();
+    let interpreter = Interpreter::new(&program).unwrap();
+    let valid = interpreter.check_constants().unwrap();
+    assert!(valid.ok() && valid.undecided.is_empty());
+    let limited = interpreter.with_limits(Limits { max_spec_steps: 0, ..Limits::default() });
+    let undecided = limited.check_constants().unwrap();
+    assert!(undecided.ok());
+    assert_eq!(undecided.undecided.len(), 1);
+    assert_eq!(undecided.undecided[0].0.to_string(), "main::LAST");
+
+    let restored = limited.with_limits(Limits::default()).check_constants().unwrap();
+    assert!(restored.ok() && restored.undecided.is_empty());
+
+    program.consts[0].value = value(10);
+    let inconsistent = Interpreter::new(&program).unwrap().check_constants().unwrap();
+    assert!(!inconsistent.ok());
+    assert_eq!(inconsistent.inconsistencies.len(), 1);
+    assert_eq!(inconsistent.inconsistencies[0].constant.to_string(), "main::LAST");
+    assert!(inconsistent.undecided.is_empty());
+}
+
+#[test]
+fn diagnostics_keep_entry_declaration_and_statement_identities_distinct() {
+    use CheckClass::*;
+    for (loc, class, suffix) in [
+        (CheckLoc::Entry, Precondition, "entry.precondition"),
+        (CheckLoc::Decl, Example, "d.example"),
+        (CheckLoc::Site(Site(4)), Postcondition, "s4.postcondition"),
+        (CheckLoc::Site(Site(4)), InvariantEntry, "s4.invariant_entry"),
+        (CheckLoc::Site(Site(4)), InvariantPreserved, "s4.invariant_preserved"),
+        (CheckLoc::Site(Site(4)), Refinement, "s4.refinement"),
+        (CheckLoc::Site(Site(4)), Assert, "s4.assert"),
+        (CheckLoc::Site(Site(4)), Lemma, "s4.lemma"),
+        (CheckLoc::Site(Site(4)), Termination, "s4.termination"),
+    ] {
+        let id = CheckId { item: QName::new("ledger", "apply"), loc, class, ordinal: 2 };
+        assert_eq!(id.to_string(), format!("ledger::apply#{suffix}.2"));
+    }
+}
+
+#[test]
+fn partial_program_diagnostics_preserve_the_failing_identity_and_bound_output() {
+    let mut program = samples::factorial();
+    program.entry = None;
+    let interpreter = Interpreter::new(&program).unwrap();
+    let no_entry = interpreter.run_entry(&mut io::sink()).unwrap_err();
+    assert_eq!(no_entry.to_string(), "the program has no entry point");
+    let call = |id| interpreter.run_function(id, &[], &[], &mut io::sink()).unwrap_err().to_string();
+    assert_eq!(call(FnId(999)), "no function #999");
+    assert!(call(FnId(0)).contains("is an intrinsic"));
+    assert!(call(find_fn(&program, "main", "fact").unwrap()).contains("takes 1 executable and 0 ghost arguments"));
+    program.fns.clear();
+    let Err(Error::IllFormed(diagnostics)) = Interpreter::new(&program) else { panic!("accepted missing intrinsics") };
+    let count = diagnostics.len();
+    let shown = Error::IllFormed(diagnostics).to_string();
+    assert!(shown.contains(&format!("({count} diagnostics)")));
+    assert_eq!(shown.lines().count(), 1 + count.min(5));
+}

@@ -49,6 +49,23 @@ fn execute(source: &str, status: u8) -> String {
     makoto_validate::pretty(&output.program)
 }
 
+fn rejected_items(prelude: &str, cases: &[(&str, &str)]) {
+    let mut failures = vec![];
+    for &(item, code) in cases {
+        let source = format!("{prelude}\n{item}\nfn main() {{}}");
+        match check(&[("src/main.mkt", &source)]) {
+            Err(d) if d.iter().any(|error| error.code == code) => {}
+            Err(d) => failures.push(format!("{item}: expected {code}, got {d:?}")),
+            Ok(_) => failures.push(format!("{item}: expected {code}, but accepted")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 mod constants;
 mod contracts;
 mod diagnostics;
+mod inference;
+mod modules;
+mod runtime;
+mod typing;

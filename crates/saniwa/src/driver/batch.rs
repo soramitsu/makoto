@@ -231,6 +231,49 @@ mod tests {
         assert!(!fixed_script("run_tac pure ()\nukehi_auto"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn only_completed_exports_with_matching_goal_bytes_survive_a_worker_stop() {
+        let tmp = Scratch::new(&std::env::temp_dir()).unwrap();
+        let cwd = tmp.path();
+        let (base, [a, b], bytes) = crate::base::worker_tests::export_fixture(cwd);
+        let jobs = [(a, "ukehi_auto"), (b, "ukehi_auto"), (a, "ukehi_auto")];
+        // All three markers exist. The middle file contains bytes for the wrong goal.
+        for i in 0..3 {
+            fs::write(cwd.join(format!("{i}.ok")), b"").unwrap();
+            fs::write(cwd.join(format!("{i}.json")), &bytes).unwrap();
+        }
+        let read = |out| read_exports(&base, cwd, &jobs, 2, out);
+        let stopped = read(Err(error(WATCHDOG, "stopped"))).unwrap();
+        assert_eq!(stopped.len(), 2);
+        assert_eq!(stopped[0].as_ref().unwrap().1, bytes);
+        assert_eq!(stopped[1].as_ref().unwrap_err().diagnostic().code, WATCHDOG);
+
+        let clean = || Output {
+            ok: true,
+            code: Some(0),
+            stdout: vec![],
+            stderr: vec![],
+        };
+        let finished = read(Ok(clean())).unwrap();
+        assert_eq!(finished.len(), 3);
+        assert!(finished[0].is_ok() && finished[2].is_ok());
+        let mismatch = finished[1].as_ref().unwrap_err().diagnostic();
+        assert_eq!(mismatch.code, "W0103");
+        fs::remove_file(cwd.join("1.ok")).unwrap();
+        let missing = read(Ok(clean())).unwrap();
+        assert_eq!(missing[1].as_ref().unwrap_err().diagnostic().code, "W0006");
+        let noisy = Output {
+            stderr: b"unexpected".to_vec(),
+            ..clean()
+        };
+        assert_eq!(read(Ok(noisy)).unwrap_err().code, "W0006");
+        assert_eq!(
+            read(Err(error("W0008", "worker lost"))).unwrap_err().code,
+            "W0008"
+        );
+    }
+
     #[test]
     fn stock_jobs_and_replay_start_from_fresh_environments() {
         match Toolchain::locate() {

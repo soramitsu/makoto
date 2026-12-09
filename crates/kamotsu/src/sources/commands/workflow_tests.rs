@@ -584,3 +584,453 @@ fn pinned_replacements_must_preserve_the_catalog_layout_and_reach_every_override
     assert_eq!(plan::run(&ctx, false), FAILURE);
     assert_eq!(SourceLock::read(&ctx.root).unwrap(), original);
 }
+
+#[test]
+fn fetching_an_index_checks_both_reviewed_digests_and_the_registry_identity() {
+    let fixture = EditableRegistry::new(&[]);
+    let reporter = Reporter::silent();
+    let ctx = Ctx::new(fixture.root.path().to_owned(), &reporter);
+    let before = fixture.lock_bytes();
+    let next = ctx.root.join("next.toml");
+    let old_digest = Index::read(&fixture.index).unwrap().digest;
+    let updated = format!(
+        "{}advisory='review before upgrading'\n",
+        fixture.held_record
+    );
+    let new_digest = write_index(&next, &[&updated]);
+    assert_ne!(old_digest, new_digest);
+    assert_eq!(index_digest(&ctx, &next), SUCCESS);
+    assert_eq!(index_diff(&ctx, &fixture.index, &next), SUCCESS);
+    let pins = BTreeMap::new();
+    let source = |expected, previous| SourceFile::Index {
+        path: &next,
+        expected,
+        previous,
+        pins: &pins,
+    };
+    let locked = Some(&fixture.starting);
+    for (expected, previous, lock, reason) in [
+        (None, None, None, "supply --expect-index"),
+        (
+            Some(new_digest),
+            Some(&fixture.index as &Path),
+            None,
+            "--previous-index requires",
+        ),
+        (
+            Some(old_digest),
+            None,
+            locked,
+            "registry index digest differs: expected",
+        ),
+        (None, None, locked, "supply --expect-index after review"),
+        (
+            Some(new_digest),
+            Some(&next),
+            locked,
+            "is not the snapshot this lock was resolved against",
+        ),
+    ] {
+        let error = source(expected, previous)
+            .read_snapshot(&ctx, lock)
+            .err()
+            .expect("unreviewed index accepted");
+        assert!(error.contains(reason), "{error}");
+    }
+    source(Some(new_digest), None)
+        .read_snapshot(&ctx, None)
+        .unwrap();
+    source(Some(new_digest), Some(&fixture.index))
+        .read_snapshot(&ctx, locked)
+        .unwrap();
+    let renamed = fs::read_to_string(&next)
+        .unwrap()
+        .replace("registry = 'example'", "registry = 'other'");
+    fs::write(&next, renamed).unwrap();
+    assert_eq!(index_diff(&ctx, &fixture.index, &next), FAILURE);
+    let error = source(None, None)
+        .read_snapshot(&ctx, locked)
+        .err()
+        .unwrap();
+    assert!(error.contains("supplied index is `other`"), "{error}");
+    assert_eq!(fixture.lock_bytes(), before);
+}
+
+#[test]
+fn a_registry_replay_refuses_root_changes_and_reports_every_replaced_pin() {
+    let root = WorkDir::create(&std::env::temp_dir()).unwrap();
+    let reporter = Reporter::silent();
+    let ctx = Ctx::new(root.path().to_owned(), &reporter);
+    let (lock, index) = pinned_registry(root.path());
+    let before = fs::read(ctx.root.join(LOCK_FILE)).unwrap();
+    for (name, range, reason) in [
+        (Some("other"), None, "selects root `app`"),
+        (None, Some("*"), "root version requirement differs"),
+    ] {
+        let error = fetch_pins(&ctx, None, name, range, false).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    let replay = |name: &str, version: &str| {
+        let pins = BTreeMap::from([(name.to_owned(), version.to_owned())]);
+        let source = SourceFile::Index {
+            path: &index,
+            expected: None,
+            previous: None,
+            pins: &pins,
+        };
+        fetch_pins(&ctx, Some(source), Some("app"), Some("^1"), false)
+    };
+    replay("app", "1.0.0").unwrap();
+    assert!(replay("app", "2.0.0")
+        .unwrap_err()
+        .contains("requested root app ^1"));
+    assert!(replay("extra", "1.0.0")
+        .unwrap_err()
+        .contains("outside the locked selection"));
+
+    let mut app = lock.packages["app"].clone();
+    app.revision = "b".repeat(40);
+    let mut leaf = lock.packages["leaf"].clone();
+    leaf.url = "https://github.com/another/leaf.git".into();
+    let digest = write_index(
+        &index,
+        &[
+            &index_entry("app", "1.0.0", &app),
+            &index_entry("leaf", "2.0.0", &leaf),
+        ],
+    );
+    let pins = BTreeMap::new();
+    let source = SourceFile::Index {
+        path: &index,
+        expected: Some(digest),
+        previous: None,
+        pins: &pins,
+    };
+    let error = fetch_pins(&ctx, Some(source), None, None, false).unwrap_err();
+    assert!(
+        error.contains("registry record app@1.0.0 differs") && error.contains(&app.revision),
+        "{error}"
+    );
+    assert!(
+        error.contains("registry record leaf@1.0.0 differs")
+            && error.contains(&format!(
+                "absent; registry origin for leaf is now {}",
+                leaf.url
+            )),
+        "{error}"
+    );
+    assert_eq!(fs::read(ctx.root.join(LOCK_FILE)).unwrap(), before);
+}
+
+#[test]
+fn a_first_fetch_distinguishes_catalog_roots_from_editable_and_registry_requests() {
+    let root = WorkDir::create(&std::env::temp_dir()).unwrap();
+    let reporter = Reporter::silent();
+    let ctx = Ctx::new(root.path().to_owned(), &reporter);
+    let missing = Ctx::new(ctx.root.join("missing"), &reporter);
+    assert!(fetch_pins(&missing, None, None, None, false)
+        .unwrap_err()
+        .contains("does not exist"));
+    assert!(fetch_pins(&ctx, None, None, None, false)
+        .unwrap_err()
+        .contains("initial fetch requires --root"));
+    let app = object(&store(root.path()), "app", "1.0.0", &[], &[]);
+    let catalog = ctx.root.join("catalog.toml");
+    let write = |pin: &Pin| {
+        fs::write(
+            &catalog,
+            toml::to_string(&BTreeMap::from([(
+                "libraries",
+                BTreeMap::from([("app", pin)]),
+            )]))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    write(&app);
+    let source = Some(SourceFile::Catalog(&catalog));
+    for (name, range, reason) in [
+        ("app", Some("^1"), "root version ranges require --index"),
+        ("other", None, "catalog lacks required package"),
+    ] {
+        let error = fetch_pins(&ctx, source, Some(name), range, false).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    write_editable(root.path(), "app", "");
+    for (file, name, reason) in [
+        (None, Some("app"), "omit --root and --version"),
+        (None, None, "use `kamotsu fetch --index"),
+        (
+            source,
+            Some("app"),
+            "choose a separate directory for pinned sources",
+        ),
+    ] {
+        let error = fetch_pins(&ctx, file, name, None, false).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    assert!(!ctx.root.join(LOCK_FILE).exists());
+    fs::remove_file(ctx.root.join("Kamotsu.toml")).unwrap();
+    // A new selection requires a checkout even if its content is already in the store.
+    let error = fetch_pins(&ctx, source, Some("app"), None, false).unwrap_err();
+    assert!(
+        error.contains("is missing offline and must be acquired"),
+        "{error}"
+    );
+    install(root.path(), None, &lock(&[("app", &app, &[])])).unwrap();
+    fetch_pins(&ctx, source, Some("app"), None, false).unwrap();
+    let held = SourceLock::read(root.path()).unwrap();
+    assert_eq!(held.packages["app"], app);
+    let mut alternate = app;
+    alternate.revision = "c".repeat(40);
+    write(&alternate);
+    let error = fetch_pins(&ctx, source, None, None, false).unwrap_err();
+    assert!(error.contains("catalog pin for `app` differs"), "{error}");
+    assert_eq!(SourceLock::read(root.path()).unwrap(), held);
+}
+
+#[test]
+fn replay_validates_the_manifest_graph_and_overlays_only_the_root_proof_lock() {
+    let root = WorkDir::create(&std::env::temp_dir()).unwrap();
+    let (lock, _) = pinned_registry(root.path());
+    let objects = store(root.path());
+    let frozen: &[u8] = b"captured proof lock";
+    fs::write(root.path().join("Kamotsu.lock"), b"later edit").unwrap();
+    let graph = lock
+        .checked_pinned_graph(&objects, Some(frozen))
+        .unwrap_or_else(|e| panic!("{}", e.diagnostics.render(&e.map)));
+    assert_eq!(graph.nodes["app"].snapshot.lock(), Some(frozen));
+    assert_eq!(graph.nodes["leaf"].snapshot.lock(), None);
+    let from_disk = lock.graph(&objects, root.path()).unwrap();
+    assert_eq!(
+        from_disk.nodes["app"].snapshot.lock().unwrap(),
+        b"later edit"
+    );
+
+    // The lock is structurally valid in both cases. Re-reading the exact
+    // manifests is what detects stale edges and pins outside the closure.
+    let mut stale = lock.clone();
+    stale.edges.get_mut("app").unwrap().clear();
+    let surplus = SourceLock::new("leaf", lock.packages, lock.edges, None).unwrap();
+    for (edited, reason) in [
+        (stale, "edges for `app` differ"),
+        (surplus, "packages unreachable from `leaf`"),
+    ] {
+        let parsed = SourceLock::parse(&edited.bytes().unwrap()).unwrap();
+        let error = parsed.graph(&objects, root.path()).err().unwrap();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn format_three_rejects_malformed_source_boundaries_before_loading_objects() {
+    let fixture = EditableRegistry::new(&[]);
+    let held = &fixture.starting;
+    let rejected = |change: fn(&mut SourceLock), reason: &str| {
+        let mut edited = held.clone();
+        change(&mut edited);
+        let error = SourceLock::parse(&edited.bytes().unwrap()).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    };
+    rejected(
+        |l| l.registry.as_mut().unwrap().root_requirement = "*".into(),
+        "format 3 has no root_requirement",
+    );
+    rejected(
+        |l| l.editable.push("app".into()),
+        "sorted unique editable names",
+    );
+    rejected(|l| l.editable.push("leaf".into()), "disjoint from its pins");
+    rejected(
+        |l| {
+            l.edges.remove("leaf");
+        },
+        "one edge table per editable and pinned package",
+    );
+    rejected(
+        |l| {
+            l.edges.get_mut("app").unwrap().clear();
+        },
+        "package `leaf` unreachable from `app`",
+    );
+    rejected(
+        |l| {
+            l.edges.get_mut("app").unwrap().insert(
+                "leaf".into(),
+                graph::DependencyRequest::Path("../leaf".into()),
+            );
+        },
+        "invalid path edge `app -> leaf`",
+    );
+    rejected(
+        |l| {
+            let edges = l.edges.get_mut("app").unwrap();
+            let request = edges.remove("leaf").unwrap();
+            edges.insert("missing".into(), request);
+        },
+        "no pin for `app -> missing`",
+    );
+
+    let error = held
+        .checked_pinned_graph(&store(fixture.root.path()), None)
+        .err()
+        .unwrap();
+    assert!(error
+        .diagnostics
+        .render(&error.map)
+        .contains("requires an editable root directory"));
+    assert_eq!(SourceLock::parse(&fixture.lock_bytes()).unwrap(), *held);
+}
+
+#[test]
+fn registry_selection_and_editable_names_cannot_be_grafted_onto_exact_locks() {
+    let root = WorkDir::create(&std::env::temp_dir()).unwrap();
+    let (mut selected, _) = pinned_registry(root.path());
+    selected.editable.push("app".into());
+    assert!(SourceLock::parse(&selected.bytes().unwrap())
+        .unwrap_err()
+        .contains("format 2 cannot contain editable packages"));
+    selected.editable.clear();
+    selected.registry = None;
+    assert!(SourceLock::parse(&selected.bytes().unwrap())
+        .unwrap_err()
+        .contains("invalid registry fields"));
+
+    let mut exact = SourceLock::new("app", selected.packages, selected.edges, None).unwrap();
+    let registry_edge = graph::DependencyRequest::Registry(graph::RegistryRequest {
+        registry: "example".into(),
+        version: "^1".into(),
+    });
+    exact
+        .edges
+        .get_mut("app")
+        .unwrap()
+        .insert("leaf".into(), registry_edge);
+    assert!(SourceLock::parse(&exact.bytes().unwrap())
+        .unwrap_err()
+        .contains("registry edge without a registry selection"));
+    exact.edges.remove("leaf");
+    assert!(SourceLock::parse(&exact.bytes().unwrap())
+        .unwrap_err()
+        .contains("edge table for each package"));
+}
+
+#[test]
+fn editable_fetch_reports_the_conflicting_declarations_before_acquisition() {
+    let root = WorkDir::create(&std::env::temp_dir()).unwrap();
+    let reporter = Reporter::silent();
+    let app = root.path().join("app");
+    let ctx = Ctx::new(app.clone(), &reporter);
+    let index = root.path().join("index.toml");
+    let leaf = object(&store(root.path()), "leaf", "1.0.0", &[], &[]);
+    let expected = Some(write_index(&index, &[&index_entry("leaf", "1.0.0", &leaf)]));
+    let pins = BTreeMap::new();
+    let source = Some(SourceFile::Index {
+        path: &index,
+        expected,
+        previous: None,
+        pins: &pins,
+    });
+    let refusal = || {
+        let error = fetch_pins(&ctx, source, None, None, false).unwrap_err();
+        assert!(!app.join(LOCK_FILE).exists());
+        error
+    };
+    write_editable(
+        &app,
+        "app",
+        "left={path='../left'}\nleaf={path='../leaf'}\n",
+    );
+    write_editable(&root.path().join("left"), "left", "");
+    write_editable(&root.path().join("leaf"), "leaf", "");
+    assert!(refusal().contains("has only path declarations and needs no source lock"));
+    write_editable(
+        &root.path().join("left"),
+        "left",
+        "leaf={registry='foreign',version='^1'}\n",
+    );
+    let error = refusal();
+    for expected in [
+        "must name the supplied index `example`",
+        "both editable and registry-selected",
+        "app -> left -> leaf",
+        "[dependencies.leaf] path \"../leaf\"",
+        "registry \"foreign\", version \"^1\"",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn editing_a_registry_request_requires_reconciliation_in_the_original_registry() {
+    let fixture = EditableRegistry::new(&[]);
+    let reporter = Reporter::silent();
+    let ctx = Ctx::new(fixture.root.path().to_owned(), &reporter);
+    let before = fixture.lock_bytes();
+    let pins = BTreeMap::new();
+    let source = SourceFile::Index {
+        path: &fixture.index,
+        expected: None,
+        previous: None,
+        pins: &pins,
+    };
+    let refuse = |names: &[&str], file, expected: &str| {
+        let targets = names.iter().map(|n| n.to_string()).collect();
+        let Err(Stop::Message(error)) =
+            update_pin(&ctx, &targets, file, None, &ctx.root.join(CERT_DIR), false)
+        else {
+            panic!("expected update refusal: {expected}");
+        };
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(fixture.lock_bytes(), before);
+    };
+    refuse(&[], source, "nothing to reconcile");
+    refuse(&["app"], source, "has no pin to update");
+    refuse(&["other"], source, "outside the source closure");
+    refuse(
+        &["leaf"],
+        SourceFile::Catalog(&fixture.index),
+        "update the editable root with --index",
+    );
+    write_editable(&ctx.root, "app", "leaf={registry='another',version='^1'}\n");
+    refuse(&[], source, "changing registry needs a fresh selection");
+    write_editable(&ctx.root, "app", "leaf={path='leaf'}\n");
+    write_editable(&ctx.root.join("leaf"), "leaf", "");
+    refuse(&["leaf"], source, "update target `leaf` is editable at");
+}
+
+#[test]
+fn applying_an_editable_review_requires_the_original_objects_and_manifest_claims() {
+    let fixture = EditableRegistry::new(&[]);
+    let root = fixture.root.path();
+    let load =
+        |lock: &SourceLock| starting_pins(lock, root, &fixture.index, false, Some("reviewed"));
+    let lock = &fixture.starting;
+    assert!(load(lock).unwrap().contains_key("leaf"));
+    let mut stale = lock.clone();
+    stale
+        .registry
+        .as_mut()
+        .unwrap()
+        .versions
+        .insert("leaf".into(), "1.1.0".into());
+    assert!(load(&stale)
+        .err()
+        .unwrap()
+        .contains("registry selected leaf 1.1.0 but its pinned Kamotsu.toml declares 1.0.0"));
+    let mut stale = lock.clone();
+    stale.edges.insert("leaf".into(), lock.edges["app"].clone());
+    assert!(load(&stale)
+        .err()
+        .unwrap()
+        .contains("edges for `leaf` differ"));
+    let object = store(root).join(&lock.packages["leaf"].sha256);
+    fs::rename(&object, root.join("held-aside")).unwrap();
+    let error = load(lock).err().unwrap();
+    assert!(
+        error.contains("cannot apply reviewed proposal reviewed")
+            && error.contains("run --preview again"),
+        "{error}"
+    );
+    assert!(!object.exists());
+}

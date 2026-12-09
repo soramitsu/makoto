@@ -417,7 +417,11 @@ impl<'p> Interpreter<'p> {
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
-        self.limits = limits;
+        if self.limits != limits {
+            // A refinement check can be undecided under one budget and finish under another.
+            self.constants.take();
+            self.limits = limits;
+        }
         self
     }
 
@@ -504,8 +508,8 @@ impl<'p> Interpreter<'p> {
         })?
     }
 
-    /// Re-check every constant's value against its declared type once (cached). A failure
-    /// is an internal inconsistency of the toolchain, not an obligation of the program.
+    /// Re-check every constant's value against its declared type. The report is cached until
+    /// the limits change. A failure indicates an internal inconsistency of the toolchain.
     pub fn check_constants(&self) -> Result<ConstantsReport, Error> {
         if let Some(r) = self.constants.get() {
             return Ok(r.clone());

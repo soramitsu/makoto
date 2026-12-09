@@ -250,7 +250,8 @@ entry point (28/28 lines). The regression replays the source proofs, executes th
 full entry with runtime contract reevaluation disabled, and checks its exit status.
 
 **Rust compiler workspace.** Run `cargo unit` from this repository to test the
-libraries and binaries. The C backend tests use the host compiler listed under
+libraries and binaries. Source selection tests use Git with local repositories.
+The C backend tests use the host compiler listed under
 [Build from source](#build-from-source). For coverage, install the Rust LLVM tools and
 `cargo-llvm-cov` once for the active toolchain.
 
@@ -269,8 +270,21 @@ tools installed, run `cargo coverage --tests --release` to include the workspace
 integration suites. Add `--fail-under-lines PERCENT` to enforce a line-coverage floor.
 CI publishes the Rust and sample Makoto reports together in the `line-coverage` artifact.
 The Ubuntu coverage job reports the workspace total and requires Rust unit tests to
-cover more than 80% of lines. It divides the sum of the LCOV hit counts (`LH`) by
+cover more than 90% of lines. It divides the sum of the LCOV hit counts (`LH`) by
 the sum of the line counts (`LF`) in `rust-unit.info`.
+
+To reproduce the CI measurement on Ubuntu 24.04, install the native release
+tools and enable the Linux recipe tests.
+
+```sh
+sudo apt-get install clang lld musl-dev libclang-rt-dev
+cargo codecov --features linux-recipe-tests
+```
+
+Use `cargo coverage --features linux-recipe-tests` for a terminal summary.
+Without this feature, the Linux tests that need the release toolchain are marked
+as ignored. Coverage varies by host and installed tools.
+
 [More report formats](https://github.com/taiki-e/cargo-llvm-cov#usage)
 
 ## Compiler assurance and release verification

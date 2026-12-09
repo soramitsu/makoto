@@ -102,6 +102,9 @@ pub(super) fn certificate(
         Translation::Induction
             | Translation::DiscreteRanges
             | Translation::DiscreteCases
+            | Translation::Cases
+            | Translation::CaseComponents
+            | Translation::Control
             | Translation::InvertedCases
     ) {
         let goals = component_goals(rule, &obligation.goal, defs).unwrap();
@@ -372,3 +375,8 @@ fn concrete_recursion_needs_the_last_cell() {
         Translation::Grounded,
     );
 }
+
+mod frames;
+mod paths;
+mod structural;
+mod tree;

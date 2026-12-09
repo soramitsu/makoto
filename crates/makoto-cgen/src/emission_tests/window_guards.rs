@@ -1,0 +1,97 @@
+use super::{function, implementation, program};
+use crate::{Mode, emit_c, range_checks};
+use makoto_core::{Program, StmtKind};
+
+fn range_plan(p: &Program, name: &str) -> Option<range_checks::RangeChecks> {
+    let f = p.func(function(p, name));
+    let found = f
+        .body
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find_map(|stmt| match &stmt.kind {
+            StmtKind::While {
+                head, cond, body, ..
+            } => Some((head, cond, body)),
+            _ => None,
+        })
+        .unwrap();
+    range_checks::analyze(f, found.0, found.1, found.2)
+}
+
+#[test]
+fn remaining_window_bounds_guard_proves_only_the_offsets_within_its_stride() {
+    const SOURCE: &str = r#"
+        fn fold(bytes: &[u8], start: usize, limit: usize) -> u64 {
+            let mut pos = start;
+            let mut sum = 1u64;
+            while limit - pos >= 4 decreases limit - pos {
+                let first = bytes[pos];
+                let last = bytes[pos + OFFSET];
+                sum = (sum *% 17) +% (first as u64) +% (last as u64);
+                if first == 255 { return sum; }
+                pos += STEP;
+            }
+            sum
+        }
+        fn main() {}
+    "#;
+    let source = SOURCE.replace("OFFSET", "3").replace("STEP", "4");
+    let p = program(&source);
+    let inside = range_plan(&p, "fold").unwrap();
+    assert_eq!(inside.guard.as_deref(), Some("v3 <= v2 && v2 <= v0->len"));
+    let c = emit_c(&p, Mode::Checked).unwrap();
+    let emitted = implementation(&c, &p, "fold");
+    let (fast, original) = emitted.split_once("\n    else {").unwrap();
+    assert!(!fast.contains("mk_checked_fault("));
+    assert!(original.lines().any(|line| line.ends_with(", 101);")));
+    assert!(original.lines().any(|line| line.ends_with(", 102);")));
+
+    let beyond = program(&source.replace("bytes[pos + 3]", "bytes[pos + 4]"));
+    let outside = range_plan(&beyond, "fold").unwrap();
+    assert_eq!(inside.sites.len(), outside.sites.len());
+    assert!(
+        outside
+            .guard
+            .unwrap()
+            .contains("v2 <= v0->len - UINT64_C(4)")
+    );
+    for changed in [
+        source.replace("pos += 4", "pos += 3"),
+        source.replace("return sum;", "pos += 4;"),
+    ] {
+        assert!(range_plan(&program(&changed), "fold").is_none());
+    }
+}
+
+#[test]
+fn descending_reductions_bind_the_initial_cursor_and_reject_cursor_rewrites() {
+    const SOURCE: &str = r#"
+        fn reverse(bytes: &[u8], low: usize, high: usize) -> u64 {
+            let mut pos = high;
+            let mut sum = 1u64;
+            while pos > low decreases pos - low {
+                pos -= 1;
+                sum = sum *% 3 +% (bytes[pos] as u64);
+            }
+            sum
+        }
+        fn main() {}
+    "#;
+    let p = program(SOURCE);
+    let reversed = range_plan(&p, "reverse").unwrap();
+    assert_eq!(reversed.guard.as_deref(), Some("v3 <= v0->len"));
+    assert_eq!(reversed.sites.len(), 2);
+    let c = emit_c(&p, Mode::Checked).unwrap();
+    let body = implementation(&c, &p, "reverse");
+    assert!(!body.contains("&& mk_bulk_"));
+    let (fast, fallback) = body.split_once("\n    else {").unwrap();
+    assert!(!fast.contains("mk_checked_fault("));
+    assert!(fallback.lines().any(|line| line.ends_with(", 101);")));
+    for changed in [
+        SOURCE.replace("pos -= 1;", "pos -= 2;"),
+        SOURCE.replace("pos -= 1;", "pos -= 1; pos = low;"),
+    ] {
+        assert!(range_plan(&program(&changed), "reverse").is_none());
+    }
+}

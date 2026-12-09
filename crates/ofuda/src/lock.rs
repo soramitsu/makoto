@@ -543,4 +543,27 @@ mod tests {
     fn new_dup() -> LockEntry {
         LockEntry { id: id("main::f#s0.bounds.1"), goal: d(1), proof: None }
     }
+
+    #[test]
+    fn malformed_lock_tables_report_the_schema_error_before_canonicality() {
+        let text = sample().to_text();
+        let (toolchain, _) = text.split_once("[[obligation]]").unwrap();
+        let (without_kernel, _) = toolchain.split_once("[toolchain.kernel]").unwrap();
+        for altered in [
+            "lock = 1\n".to_owned(),
+            without_kernel.to_owned(),
+            text.replace("ukehi_rules = 1\n", ""),
+            text.lines().filter(|line| !line.starts_with("goal =")).collect::<Vec<_>>().join("\n"),
+            text.lines().filter(|line| !line.starts_with("id =")).collect::<Vec<_>>().join("\n"),
+        ] {
+            let codes = codes_of(&altered);
+            assert!(!codes.is_empty() && codes.iter().all(|c| c == codes::MISSING), "{codes:?}");
+        }
+        for value in ["1", "[1]", "[\"entry\"]"] {
+            let changed = toolchain.replace("lock = 1", &format!("lock = 1\nobligation = {value}"));
+            assert_eq!(codes_of(&changed), [codes::WRONG_TYPE]);
+        }
+        let invalid = text.replace("name = \"lean4\"", "name = \"two words\"");
+        assert_eq!(codes_of(&invalid), [codes::INVALID_VALUE]);
+    }
 }

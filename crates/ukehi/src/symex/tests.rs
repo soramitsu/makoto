@@ -193,3 +193,6 @@ fn recursive_pattern_payload_and_let_feed_the_second_lexicographic_measure() {
         assert_eq!(none.claim, claim(infix(Op::Sub, n.clone(), int(1)), m.clone()));
     }
 }
+
+#[path = "flows.rs"]
+mod flows;

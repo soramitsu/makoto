@@ -217,3 +217,57 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn derived_laws_hold_even_when_the_observed_comparison_is_false() {
+    use ukehi::term::{and, app, app1, imp, infix, lt};
+    let (_, defs) =
+        super::replay_tests::generate("spec fn double(n: int) -> int { n * 2 } fn main() {}");
+    for n in -9..=9 {
+        let p = lt(int(n), int(0));
+        let call = app(
+            Term::SpecFn {
+                module: "main".into(),
+                name: "double".into(),
+            },
+            vec![int(n)],
+        );
+        let rem = infix(Op::Mod, int(n), int(4));
+        for flag in [Term::BTrue, Term::BFalse] {
+            let test = eq(flag.clone(), app1("decide", p.clone()));
+            let claim = and(
+                test.clone(),
+                and(eq(rem.clone(), int(0)), eq(call.clone(), int(2 * n))),
+            );
+            let mut g = Goal {
+                binders: vec![],
+                hyps: vec![],
+                claim,
+            };
+            arithmetic_laws(&mut g, &defs);
+            let expected = imp(
+                test,
+                if flag == Term::BTrue {
+                    p.clone()
+                } else {
+                    not(p.clone())
+                },
+            );
+            assert!(g.hyps.iter().any(|h| h.term == expected));
+            assert!(g
+                .hyps
+                .iter()
+                .any(|h| matches!(&h.term,Term::Infix(Op::Eq,a,_) if **a==call)));
+            assert_eq!(g.hyps.len(), 6); // Decision, definition, divisibility, and three adjacent intervals.
+            for h in g.hyps {
+                let mut closed = Goal {
+                    binders: vec![],
+                    hyps: vec![],
+                    claim: h.term.clone(),
+                };
+                defs.compute(&mut closed);
+                assert_eq!(closed.claim, Term::True, "{:?}", h.term);
+            }
+        }
+    }
+}
