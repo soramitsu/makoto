@@ -345,6 +345,10 @@ fn generator_repair_restores_the_pinned_output_and_rejects_changed_inputs() {
     let output = root.join("src/out.mkt");
     run(root, &["generate", "--check"], 1);
     assert_eq!(fs::read(&output).unwrap(), b"stale");
+    assert_eq!(run(root, &["generate"], 0).get("generator")["updated"], 1);
+    assert_eq!(fs::read(&output).unwrap(), input);
+    assert_eq!(run(root, &["generate"], 0).get("generator")["updated"], 0);
+
     // A fresh checkout can have policy and proof files but no generated src/ yet.
     fs::remove_dir_all(root.join("src")).unwrap();
     fs::write(root.join("Kotowari.toml"), "[specification]\npositive_examples = 1\n").unwrap();
