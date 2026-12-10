@@ -121,7 +121,7 @@ stated point:
 | S2-16 assuming `os_recv` filled the buffer: asserting `out[n-1]` equals a sent byte | `assert` open |
 | S2-17 `u128` multiplication without a range fact; the same with `*%` | `overflow` open; *accepted* |
 | S2-18 two `os_env_get` reads of one name asserted equal; the same through `env::snapshot` | `assert` open; *accepted* |
-| S2-19 `f` calls `g` through a function value and `g` calls `f` | `E0910` (cycle) |
+| S2-19 `f` calls `g` through a function value and `g` calls `f` | front end `E0740`; the Core form → validator `E0910` |
 | S2-20 a value moved on one branch and live on the other, run natively under `--sanitize` | *accepted*, with no sanitizer report (static drop elaboration) |
 | S2-21 a write through `Shared<T>`: `&mut *s` | Shimenawa (`E0662`); validator `E0927` |
 | S2-22 the seven 0.1 acceptance packages and `libraries/norito` under the 0.2 front end | *accepted*, with Core digests byte-identical to those of the 0.1 front end |
