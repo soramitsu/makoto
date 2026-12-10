@@ -1,5 +1,7 @@
 # 06 — Bootstrap 0.1
 
+(The next profile, 0.2, is chapter 09. This chapter stays the definition of 0.1.)
+
 The first working toolchain verifies memory safety and conformance to the program's
 explicit specification during compilation. Verification runs offline. A release also
 lets a third party replay the proofs and reproduce the artifact. The bootstrap supports

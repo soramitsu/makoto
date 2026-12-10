@@ -643,3 +643,36 @@ checks for executable acceptance. `kamotsu proof-coverage --report FILE` reports
 per-goal replay results, the base admission error if present, and the
 `unadmitted_definitions` list with a reason for each refused declaration. Coverage alone cannot
 authorize a release.
+
+## 5. Profile `makoto-linear/4` [0.2]
+
+`makoto-linear/4` with portfolio `linear-elimination/4` is the native profile for Ukehi
+rules version 2 (D-193). Version 3 is not selectable by a 0.2 toolchain. A 0.2 program that
+uses no 0.2 construct gets the same translation as under version 3, with the new identity
+in its base. The kernel's checked arithmetic is unchanged. Integers up to `2^128` already
+fit the two-word magnitude encoding, because 128-bit bounds produce constants of at most
+129 bits and coefficient magnitudes stay within the existing limit. The kernel does not
+change unless a qualification shows a bound must grow. If it does change, the AGENTS.md
+procedure applies: `core_witness.py --candidate-core` and a new `AUDITED_CORE_DIGEST`.
+
+The translation gains these preprocessing rules, each trusted and each leaving a goal open
+when its pattern does not match exactly:
+
+- **Tags and projectors.** `tag(e) = k` facts are integer facts over a fresh variable per
+  distinct `tag(e)` term, with `0 ≤ tag < variants`. Projector terms are opaque variables,
+  related to a constructor only by an explicit equation in the goal.
+- **Disjointness.** A `disjoint` goal is a disjunction of at most four linear atoms. It is
+  proved by refuting the conjunction of their negations: one matrix per goal, with integer
+  negations (`¬(a < b)` as `b ≤ a`, and `≠` split into two branches).
+- **Lists.** `len(list_set l i x) = len l`. `len(list_splice l lo hi m) = len l` under
+  `len m = hi − lo` and `0 ≤ lo ≤ hi ≤ len l`. `get(list_set l i x, j)` is case-split on
+  `j = i`. A splice read is case-split on the three intervals. Each rule fires only on the
+  exact term shapes emitted by ch. 04 §9.3.
+- **Vec.** `len(v.elems)` and `cap v` are integer variables with `len ≤ cap` from `wf`.
+- **Unsupported.** Map and set reasoning beyond `wf` and literal equalities, quantified
+  facts over projectors, and trait-law instantiation inside a matrix are not supported.
+  Such goals stay open for `saniwa/0.2` or proof scripts.
+
+Qualification follows AGENTS.md: a supported goal, a false goal and malformed evidence for
+each new rule, and a build-and-verify round trip of the `split`, `fees` and `amount`
+acceptance packages with the Lean installation hidden.

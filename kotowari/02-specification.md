@@ -66,6 +66,7 @@ the proposition (appendix A1); the interpreter can compute it only when the prop
 executable (ch. 05 §8).
 
 [future] `Set<T>`, `Map<K, V>`, `Multiset<T>`, function types, inductive predicates.
+[0.2] `Map<K, V>` and `Set<T>` are added by §11.1.
 
 ### 2.1 Lifting of executable values
 
@@ -283,6 +284,8 @@ A clause is never assumed while proving its own well-definedness.
 
 ## 6. Struct invariants [future]
 
+[0.2] Replaced by §11.4.
+
 Invariants attached to struct types, with explicit opening for multi-field updates and
 re-establishment at whole-value uses. Deferred from 0.1 because the open/close discipline
 interacts with borrowing and deserves its own treatment; in 0.1 the same properties are
@@ -339,7 +342,7 @@ A refinement predicate calls no spec function and uses no quantifier and no `old
 be decidable by evaluation on a closed value (ch. 01 §3.2).
 
 [future] Refinements of aggregates (`type Sorted = [u32; 8] where is_sorted(self)`), and
-generic refinements (`NonZero<T>`).
+generic refinements (`NonZero<T>`). [0.2] Both are added by §11.4.
 
 ## 8. Proof constructs
 
@@ -555,3 +558,119 @@ None of this establishes that a specification is *right*. A function specified o
 an even number may always return zero. Sealed interfaces make the specification small and
 stable, examples make it demonstrably non-empty, and attestation makes its review explicit;
 the judgment of adequacy stays with the requirement's owner.
+
+## 11. Specification extensions [0.2]
+
+These extend §1 to §10 for the services profile (ch. 09). Their obligations are in ch. 04
+§9.
+
+### 11.1 Views of the new executable types
+
+Lifting (§2.1) extends as follows. A specification sees:
+
+| Executable type | Specification value |
+| --- | --- |
+| `u128`, `i128` | lifted to `int` like the other machine integers |
+| tuple, payload enum, `Result` | the same structure; `match` with binding patterns; `t.0` |
+| `Box<T>` | the value of `T` (`*b` and `b` denote the same value) |
+| `Vec<T>` | `Seq<T>`, written `v@` or implicitly where a `Seq` is expected; `v.len()`; `capacity(v)`, an `int` with `len ≤ capacity` |
+| `String`, `str` | `Seq<u8>` with `utf8(s@)` |
+| `Shared<T>` | the value of `T` |
+| `Mutex<T>`, `Atomic<T>` | **no value.** They may not be mentioned in a specification except as a field that is not read |
+| `Task<T>` | no value |
+| function values | no value. A specification cannot call a function value |
+| `std` collections | the `@` view the collection declares (`VecDeque<T>@: Seq<T>`, `HashMap<K, V>@: Map<K, V>`, `BTreeMap<K, V>@: Map<K, V>`, `HashSet<T>@: Set<T>`) |
+
+A type declares its view with a `spec fn view(&self) -> V` in an inherent `impl`, and `x@`
+is sugar for it. The `std` collections are verified against their views (D-172).
+
+`Map<K, V>` and `Set<T>` join the mathematical types (they were [future] in §2):
+
+| Operation | Meaning |
+| --- | --- |
+| `Map::empty()`, `m.insert(k, v)`, `m.remove(k)` | as in mathematics; `insert` replaces |
+| `m.get(k)` | `Option<V>` |
+| `m.contains_key(k)`, `m.dom()` | membership; the domain as a `Set<K>` |
+| `Set::empty()`, `s.insert(x)`, `s.remove(x)`, `s.contains(x)`, `s.len()` | finite sets; `len` is an `int` |
+
+`==` on maps and sets is extensional. Both are finite. `Multiset<T>` stays future.
+
+### 11.2 Patterns, `Result` and `?` in specifications
+
+`match` in a specification accepts every exec pattern of ch. 01 §8.2. It binds values, not
+places. `e?` is not a specification expression. Contracts state `Result` outcomes with
+`match result { Ok(x) => …, Err(e) => … }`, or with the `std` spec functions
+`is_ok(r)`, `is_err(r)`, `unwrap_spec(r)` and `err_spec(r)`, which are total and return
+an arbitrary default value outside their domain (§5 applies).
+
+### 11.3 Traits and their laws
+
+A trait's `spec fn` and `lemma` items are the vocabulary and the laws of the trait. In an
+impl, each spec function gets a body and each lemma a proof. A lemma without a proof in an
+impl is a static error, not an assumption. A generic function may call a law as
+`T::law(args)` in proof code. In each instance this is a call of the impl's lemma. Trait
+method contracts are written over the trait's spec functions. The `Ord` laws in `std`:
+
+```
+trait Ord: Eq {
+    spec fn le(a: Self, b: Self) -> bool;
+    fn cmp(&self, other: &Self) -> Ordering
+        ensures (result == Ordering::Less) == (Self::le(*self, *other) && *self != *other),
+                (result == Ordering::Equal) == (*self == *other);
+    lemma le_refl(a: Self) ensures Self::le(a, a);
+    lemma le_antisym(a: Self, b: Self) requires Self::le(a, b) && Self::le(b, a) ensures a == b;
+    lemma le_trans(a: Self, b: Self, c: Self) requires Self::le(a, b) && Self::le(b, c) ensures Self::le(a, c);
+    lemma le_total(a: Self, b: Self) ensures Self::le(a, b) || Self::le(b, a);
+}
+```
+
+`==` in a law is structural equality. `Eq` therefore has no law beyond structural equality
+in 0.2: a type whose intended equality is not structural defines a separate trait.
+
+### 11.4 Struct invariants and aggregate refinements
+
+§6 is replaced. `struct S { … } invariant |s| φ(s)` and `type A = T where φ(self)` with any
+executable `T` both define refinements of an aggregate (D-177). `φ` may call spec
+functions and use bounded quantifiers. It is not required to be decidable by evaluation,
+except in a `const` initializer, which is evaluated: a constant of a refined aggregate
+type whose predicate the evaluator cannot decide is an error (`E0472`). `wf_A(v)` is
+`wf_T(v) ∧ φ(v)`, and the table of §7 applies with these additions:
+
+| Where | Meaning |
+| --- | --- |
+| struct literal of an invariant struct; `S { …, ..base }` | `refinement` obligation for the whole new value |
+| assignment to a field, element or payload inside a value of refined type, at any depth below the refined root | `refinement` obligation for the **whole updated refined value**, from the facts before the statement. There is no window in which `φ` is false |
+| a `&mut` loan of a component inside a refined value | allowed only when the callee's postcondition gives the component's new value. The `refinement` obligation for the whole refined value is raised at the write-back (ch. 04 §9.4) |
+| shared loans and reads | the fact `φ`, from `wf` |
+
+A struct invariant may mention only the struct's own fields. Fields of an invariant struct
+are private to its module, so only that module can write them.
+
+### 11.5 Lock and atomic invariants
+
+The invariant of `Mutex<T>` is the refinement of `T`, and that of `Atomic<T>` the
+refinement of its integer type (D-188, D-189). Inside a lock body the content is `wf` at
+`T`, so its invariant holds on entry. Every write in the body owes it by §7 and §11.4, and
+the body therefore leaves it established. No contract of the enclosing code can mention
+the content (§11.1). Facts learned inside one lock body do not survive it.
+
+### 11.6 Contracts of function types and closures
+
+A contracted function type (ch. 01 §8.8) has `requires`, `ensures` and `uses` over its
+named parameters and `result`, like a function signature, and is declared in a spec file
+when it is `pub` (§10.1 applies: the clauses are part of the sealed interface). A closure's
+written contract follows its parameter list. The coercion obligations are in ch. 04 §9.5.
+
+### 11.7 Partial functions and examples
+
+A `partial fn` has `requires` and `ensures` like a total one, and no `decreases`.
+Examples (§10.2) of a partial function are permitted. An example's outcome is a claim about
+the executions that return. The interpreter evaluates it with the step bound of ch. 05
+§8, and a bound exhausted before return makes the example `inconclusive`, never passed.
+
+### 11.8 The trusted boundary in 0.2
+
+§9 is unchanged: no `unsafe`, no `trusted fn`, no `extern fn`. The intrinsic contracts in
+`std::intrinsics` are part of the toolchain, not of any package. They are not ledger
+entries, because no package can write or change one. They are listed in the Ofuda
+(ch. 05 §11.5) and count toward the trusted base of the stage (ch. 00 §4).

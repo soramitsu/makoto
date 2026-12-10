@@ -46,6 +46,8 @@ at different sites are two obligations.
 | `spec_wf` | well-definedness of specification expressions (ch. 02 §5) | spec_wellformedness |
 | `example` | `example` items (ch. 02 §10.2) | specification_evidence |
 
+[0.2] Rules version 2 add `variant`, `disjoint` and `impl_contract` (§9.1).
+
 Ownership, loans, typing, modes, initialization, exhaustiveness, effect confinement and the
 acyclicity of the call graph are **static checks**: decided by the front end and Shimenawa,
 they produce errors, not obligations, and tools report them separately from goals. Struct and
@@ -1003,3 +1005,206 @@ subgoals); the attempt history.
    refutation.
 5. The protocol is a JSON exchange over a subprocess's standard streams, so that providers
    are pluggable and sandboxable. The toolchain ships no model and requires none.
+
+## 9. Rules for the 0.2 extensions [0.2]
+
+Ukehi rules version 2 (D-193) are the rules of §1 to §8 together with this section. A
+program that uses no 0.2 construct gets exactly its rules-version-1 goals, with the new
+rule version recorded in the base. Each rule below names the Core construct of ch. 03 §6.
+
+### 9.1 New classes and families
+
+| Class | Raised by | Family |
+| --- | --- | --- |
+| `variant` | `VariantCheck`: the place holds the named variant | memory_safety |
+| `disjoint` | a call whose argument list lends two index or range paths of one root (§9.3) | memory_safety |
+| `impl_contract` | an impl method that states its own contract: it must refine the trait method's (§9.6) | functional_correctness |
+
+`RangeCheck` raises `bounds`. Write-backs into refined roots and loans at refined slice
+formals raise `refinement`. Partial functions raise no `termination` for loops and
+self-calls (§9.10). The Ofuda's class vocabulary (ch. 05 §6.2) and the obligation-id
+grammar of ch. 03 §3.1 accept the new classes unchanged.
+
+### 9.2 Well-formedness of the new types
+
+The table of §2.2 extends:
+
+| Type | `wf` |
+| --- | --- |
+| `u128`, `i128` | `min_T ≤ v ≤ max_T` |
+| enum with payloads | for the active variant, `wf` of each payload field at its type |
+| `Box<T>`, `Shared<T>` | `wf_T(v)` |
+| `Vec<T>` | `len(v) ≤ cap(v) ≤ 2^64 − 1`, and `wf_T` of every element at a valid position |
+| slice `[T]` | `0 ≤ len(v) ≤ 2^64 − 1`, and `wf_T` of every element at a valid position. This replaces the 0.1 bounds, which existed because 0.1 slices came only from arrays and scratch storage |
+| `Mutex<T>`, `Atomic<T>`, `Task<T>`, function-type enums' payload-free part | true. These carriers have no logical content beyond their payload captures |
+| `Map<K, V>`, `Set<T>` | finiteness, and `wf` of every key and value in the domain |
+| aggregate refinement | `wf_T(v) ∧ φ(v)` (ch. 02 §11.4) |
+
+The rules of §2.2 for when a `wf` fact is added apply unchanged.
+
+### 9.3 Tags, variant checks, ranges and projected loans
+
+- **Tag.** `Let { dst, Tag(p) }` adds `dst = tag(p)` and `0 ≤ dst < k`, where `k` is the
+  number of variants. A `Switch` on a tag adds `tag(p) = j` on arm `j`'s path.
+- **VariantCheck.** At site *s* it raises `variant`: `tag(p) = k`, from the facts before
+  it. A read through `Proj::Variant(k)` then `Field(i)` yields `field_k_i(p)`, the
+  projector of A1 §11.2. Its `wf` comes from the `wf` of `p` together with the checked
+  tag.
+- **Binding patterns.** On arm `k` of a `Switch` with `Bind`, each bound local gets the
+  version `field_k_i(scrutinee)` and its `wf`, and the arm's path has `tag = k`.
+- **RangeCheck.** It raises `bounds` twice, in order: `lo ≤ hi`, then `hi ≤ len(p)`. The
+  checked ends then have versions equal to `lo` and `hi`.
+- **Unbox, Deref.** `Unbox(Move b)` yields the value of `b`, since `Box` is erased.
+  `Deref` is the identity projection on values.
+- **Entry snapshot of a projected loan.** Step 1 of the in-out rule (§2.4) binds a
+  reference formal to the current value of its entire projected place: `list_get(r, i)` for
+  an index, `list_slice(r, lo, hi)` for a range, and the projector for a payload.
+- **Disjointness** (a new step 1b of §2.4, after the snapshot and before step 2). For
+  every pair of loans `(a, b)` on one root, with `a` before `b` in argument order and at
+  least one exclusive, compare the two paths at the first depth where they differ. At
+  that depth there may be two indices, an index and a range, or two ranges. Then raise
+  `disjoint`:
+  - for index `i` and index `j`: `i ≠ j`;
+  - for index `i` and range `[lo, hi)`: `i < lo ∨ hi ≤ i`;
+  - for range `[lo₁, hi₁)` and range `[lo₂, hi₂)`: `lo₁ = hi₁ ∨ lo₂ = hi₂ ∨ hi₁ ≤ lo₂ ∨
+    hi₂ ≤ lo₁`.
+
+  Different fields or tuple fields at that depth raise nothing. A pair on which Shimenawa
+  already decided disjointness statically raises nothing. Pairs are visited in increasing
+  `(a, b)` order, and each raises at most one goal.
+- **Write-back** (step 4 of §2.4). The new version of the root replaces the component at the
+  projected place: through an index by `list_set(r, i, cw)`, through a range by
+  `list_splice(r, lo, hi, cw)` = `take lo r ++ cw ++ drop hi r`, through a payload by the
+  variant's constructor applied to the old fields with one replaced, and through `Deref`
+  by `cw` itself. Step 5 adds `len(cw) = hi − lo` for a range. A slice's length is
+  preserved (D-39), so the splice preserves the root's length. Disjointness makes the
+  updates of distinct loans commute, and they are applied in argument order.
+- **Vec loans.** A `Vec` lent at a `[T]` formal is snapshotted as `v@`, and its write-back
+  replaces `v@` with the capacity unchanged. A `Vec` lent at a `&mut Vec<T>` formal is an
+  ordinary whole-value write-back of the vector, capacity included.
+
+### 9.4 Refinements of aggregates
+
+- A store into a place below a refined root at site *s* raises, after the store's own
+  obligations, `refinement` for the predicate of each refined type on the path from the
+  root to the stored component, outermost last, evaluated on the updated value. Only then
+  is the updated root's `wf` a fact.
+- A call that writes back into a component below a refined root raises the same
+  obligations at the call, after step 5, for each written root in formal-position order.
+  They are discharged from the callee's postcondition.
+- A loan of a place of type `T` at a formal of refined type `A = T where φ` (`&str` from
+  `&[u8]`, for instance) raises `refinement` for `φ` of the snapshot, after step 1b and
+  before step 2. This is permitted only for shared loans (D-39).
+
+### 9.5 Function values
+
+A coercion of a function item or closure `g` to a function type `F` adds a variant to `F`'s
+generated enum and an arm to its dispatch function `{fn#d}::call` (ch. 03 §6.1). The
+dispatch function carries `F`'s contract and is verified like any function. Its arm for
+`g` calls `g`, raising `g`'s `precondition` goals from `F`'s `requires` and `wf`, and its
+`Return` raises `F`'s `postcondition` goals from `g`'s `ensures`. These goals are
+attributed to the dispatch function's sites, but their spans are those of the **first
+coercion** of `g` to `F` in canonical order, so that a failure is reported where the
+programmer coerced. A call through a value of type `F` is an ordinary call of the dispatch
+function. A closure's body function is verified against its own contract. The automatic
+`ensures result == e` of ch. 01 §8.8 is proved like any written clause.
+
+### 9.6 Traits
+
+For an impl method `m` that states its own contract, against the trait method `m*`, and with
+parameters `x̄` at the impl's types, Ukehi emits declaration goals of class `impl_contract`
+on the impl method's item:
+
+1. for each `requires` clause `ρ` of `m`, in order: `∀ x̄. wf(x̄) ∧ requires(m*)(x̄) → ρ(x̄)`;
+2. for each `ensures` clause `ε` of `m*`, in order: `∀ x̄ r ȳ. wf(x̄, r, ȳ) ∧
+   requires(m*)(x̄) ∧ ensures(m)(x̄, r, ȳ) → ε(x̄, r, ȳ)`, where `r` is the result and `ȳ`
+   the final referents of the `&mut` formals.
+
+An impl method without its own contract inherits `m*`'s and raises nothing. A trait lemma's
+proof in an impl is an ordinary lemma (§2.9 and class `lemma`). Trait spec functions in an
+impl are ordinary spec functions. Instances of generic code are verified by the rules of
+§1 to §8 with calls resolved to concrete functions (D-166). A goal's id names the instance
+item, so two instances never share an id.
+
+### 9.7 `Break` and `Continue`
+
+Extend §2.6. In `body` or in a nested statement of `body` of the `While` at depth `d`:
+
+- `Continue { depth: d }` at site *s* ends its path. At the state there, it raises,
+  attributed to *s* and in the order of step 4, the `invariant_preserved` goals of the
+  loop's invariants and the `termination` goal of its measure against `m₀`. In a partial
+  function, the `termination` goal is omitted (§9.10).
+- `Break { depth: d }` ends its path. Its state becomes an incoming edge of the **loop exit
+  join**.
+- The loop exit join has as incoming edges the false edge of step 5, then each `Break`
+  targeting this loop, in pre-order of their sites. It is a join of §2.1 with the edge
+  guards, under D-37's guarded single assignment. Facts true on only some edges reach the
+  continuation only under their guard. In particular, `cond = false` is a fact of the
+  false edge only.
+- The modified set *M* of §2.6 includes everything modified on any path to a `Break` or
+  `Continue`.
+
+### 9.8 Heap operations and intrinsics
+
+Every heap, host and synchronisation intrinsic is a callee with a trusted contract
+(D-181), handled by the in-out rule. In particular:
+
+- `vec_try_reserve(v, n)` yields `cr`, with `cw@ = old(v)@` and `cr ⇒ cap(cw) ≥ len + n`,
+  and `¬cr ⇒ cap(cw) = cap(old(v))`;
+- `vec_push(v, x)` raises the `precondition` `len(v) < cap(v)`, then `cw@ =
+  old(v)@.push(x)`;
+- `box_try_new(x)` and `shared_try_new(x)` yield `cr` with `cr = Some(y) ⇒ y = x`. No
+  assumption says the result is `Some`.
+
+`Drop` raises nothing and adds nothing. The dropped local simply has no later version.
+`Unbox` is §9.3. Allocation failure is an ordinary outcome of these contracts. No fact
+ever states that an allocation succeeded unless the program tested for it.
+
+Host intrinsic contracts state only per-call shape. `os_recv(h, out, start, n, d)`, for
+example, ensures `cr < 0 ∨ cr ≤ n`. It also ensures that `cw` equals `old(out)` outside
+`[start, start + cr)` and that `cr` is `wf` at `i64`. The received bytes are arbitrary
+well-formed bytes. Two calls are never related. A program's correctness therefore never
+rests on an input's content without a check in the program.
+
+### 9.9 Tasks, locks and atomics
+
+- **Spawn** at site *s*: raise the callee's `precondition` goals at the moved arguments,
+  as step 2 of §2.4. Introduce `dst` with no fact beyond its type. The moved operands
+  have no later versions. The spawning function's frame is otherwise unchanged.
+- **task_join(t)** yields `cr` with `wf` at the result type only. A refinement on the
+  result type is how a task returns a proved property (ch. 01 §8.12).
+- **WithLock** at site *s*: introduce fresh `lk<s>_in` with `wf_T`, which includes the lock
+  invariant. Raise the callee's `precondition` goals with the content formal bound to
+  `lk<s>_in` and the other formals bound by §2.4. Introduce fresh `lk<s>_out` with `wf_T`
+  and `cr<s>`. Add the callee's `ensures` with the content's final value `lk<s>_out`.
+  Neither symbol is bound to any place: the content is a cell, not part of the frame.
+  The callee's own goals establish `wf_T` of the content at each of its returns, so the
+  lock invariant is preserved (ch. 02 §11.5).
+- **Atomics**: each operation is a call with a contract whose results are fresh `wf`
+  symbols. Store and compare-exchange operands raise `refinement` when the atomic's type
+  is refined, by the ordinary argument coercion.
+- **Blocking and switching.** A blocking intrinsic, `task_yield` and `task_park` change
+  nothing in the frame except through their `Mut` arguments (frame rule). No fact about a
+  cell exists to be invalidated, so other tasks cannot falsify a fact (D-187).
+
+### 9.10 Partial functions
+
+In a function with `partial = true`: §2.6 step 4 and §9.7 raise no `termination` goal,
+the measure is absent and step 2 records no `m₀`, and §2.7 raises no descent goals for
+self-calls. Every other obligation is unchanged. A total function's summary (§2.4, last
+paragraph) is total correctness. A partial function's summary is partial correctness:
+the facts of step 5 hold on return, and nothing is concluded about returning. The
+validator guarantees that only partial functions use partial summaries (ch. 03 §6.3).
+
+### 9.11 Encoding and proof profiles
+
+Appendix A1 §11 fixes the carriers and helper functions used above: the Vec structure,
+`list_get`, `list_set`, `list_slice`, `list_splice`, constructor-index `tag`, the
+projectors, maps, sets and the 128-bit bounds. The Lean profile for rules version 2 is
+`saniwa/0.2`, with prelude version 2. The native profile is `makoto-linear/4`
+(appendix A3 §5). It extends version 3 with tag and projector facts, case splits on the
+disjunctions of `disjoint` goals, and the length equations of `list_set` and
+`list_splice`. Each profile leaves a goal it does not support open (AGENTS.md
+qualification rules apply). `U0006` now refuses only a host operation whose record has no
+contract. All 0.1 host operations, and every operation of ch. 01 §8.11, have contracts
+in 0.2.

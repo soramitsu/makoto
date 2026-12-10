@@ -761,3 +761,69 @@ is in range under `i < a.len()`.) Quantified invariants need one step more: a pr
 binary search's invariant preservation instantiates the sortedness hypothesis at the
 midpoint before linear arithmetic closes it — the instantiation step the baseline portfolio
 must perform on its own (ch. 04 §6.2).
+
+## 11. Carriers and helpers for rules version 2 [0.2]
+
+These extend §3 to §8 for the constructs of ch. 03 §6. Prelude version 2 (`saniwa/0.2`)
+defines the helpers in the trusted prelude module `Makoto.V2`. Everything in §1 to §10
+is unchanged for programs that use no 0.2 construct.
+
+### 11.1 Carriers
+
+| Core type | Carrier |
+| --- | --- |
+| `Int(U128)`, `Int(I128)` | `Int` |
+| `Box(T)`, `Shared(T)` | `⟦T⟧` (erased) |
+| `Vec(T)` | `Makoto.V2.Vec ⟦T⟧`, the structure `{ elems : List α, cap : Int }`. Default `{ elems := [], cap := 0 }` |
+| `Mutex(T)`, `Atomic(T)`, `Task(T)` | `Unit` |
+| enum with payloads | the generated inductive with one constructor per variant, taking the payload carriers in order: `| v_Some (p0 : Int)` |
+| `MathMap(K, V)` | `⟦K⟧ → Option ⟦V⟧` |
+| `MathSet(T)` | `⟦T⟧ → Bool` |
+
+A recursive Core type (through `Box` or `Vec`) is a recursive or nested inductive. Mutually
+recursive types are emitted in one `mutual` block, in Core table order. Positivity holds
+because Core has no function types in data: function values are defunctionalised enums
+(D-168). `deriving DecidableEq` is requested for every generated inductive and structure.
+A type for which Lean cannot derive it (one with a `MathMap` or `MathSet` field, which Core
+forbids in executable types) does not occur.
+
+### 11.2 Helpers
+
+| Helper | Definition |
+| --- | --- |
+| `tag_<E> : T_<E> → Int` | the constructor index, by `match` |
+| `field_<E>_<k>_<i> : T_<E> → ⟦F⟧` | the `i`-th payload of variant `k`, and the carrier default on other variants |
+| `Makoto.V2.list_set l i x` | `List.set` at `i.toNat` when `0 ≤ i < len`, else `l` |
+| `Makoto.V2.list_slice l lo hi` | `(l.drop lo.toNat).take (hi - lo).toNat` |
+| `Makoto.V2.list_splice l lo hi m` | `l.take lo.toNat ++ m ++ l.drop hi.toNat` |
+| `Makoto.V2.cap v`, `v.elems` | the capacity, and the `Seq` view (`v@`) |
+| `Makoto.V2.Map.*`, `Makoto.V2.Set.*` | `empty`, `insert`, `remove`, `get`, `contains`, `dom`, `len` on the function carriers; `len` of a set is defined through a canonical duplicate-free list witness, and `Set.finite s` is `∃ l : List α, ∀ x, s x = true ↔ x ∈ l` |
+
+Each helper's well-definedness follows §6.2. Outside its domain, it returns the value
+stated, the same in every verifier.
+
+### 11.3 Well-formedness additions
+
+| Type | `wf(e)` |
+| --- | --- |
+| `Int(U128)` | `(0 : Int) ≤ e ∧ e ≤ (340282366920938463463374607431768211455 : Int)` |
+| `Int(I128)` | `(-170141183460469231731687303715884105728 : Int) ≤ e ∧ e ≤ (170141183460469231731687303715884105727 : Int)` |
+| `Vec(T)` | `Makoto.Seq.len e.elems ≤ Makoto.V2.cap e ∧ Makoto.V2.cap e ≤ (18446744073709551615 : Int) ∧ ∀ w<d>, … wf_T(Makoto.Seq.get e.elems w<d>)` |
+| `Slice(T)` | the 0.1 form with upper bound `(18446744073709551615 : Int)` in place of `65535` or `67108864` (ch. 04 §9.2) |
+| enum with payloads | `match e with` over the constructors, each arm the conjunction of `wf` of its payloads. An arm whose conjunction is `True` is `True`, and an enum whose arms are all `True` has `wf` `True` |
+| `MathMap(K, V)` | `Makoto.V2.Set.finite (Makoto.V2.Map.dom e) ∧ ∀ w<d> v<d>, e w<d> = some v<d> → wf_K(w<d>) ∧ wf_V(v<d>)` |
+| `MathSet(T)` | `Makoto.V2.Set.finite e ∧ ∀ w<d>, e w<d> = true → wf_T(w<d>)` |
+| `Box(T)`, `Shared(T)` | `wf_T(e)` |
+| `Mutex`, `Atomic`, `Task` | `True` |
+
+The binder for map values at depth `d` is `v<d>`, alongside `w<d>`. The hygiene rules of
+§5 apply.
+
+### 11.4 Statements
+
+The path facts of §8.3 extend with the equations of ch. 04 §9.3 and §9.7 to §9.9, written
+with these helpers. The fresh symbols `lk<s>_in` and `lk<s>_out` are named like `cr<s>`
+(§8.2) and allocated after `cr<s>` and before the `cw<s>_<j>` of the same statement. The
+names of monomorphised items, closures and function-type enums (ch. 03 §6.1) are encoded
+by §2's escaping of non-identifier characters. Their injectivity follows from that of the
+Core names.

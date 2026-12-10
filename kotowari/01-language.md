@@ -28,7 +28,8 @@ word. (Unicode identifiers: [future].)
   Some None`;
 - the single identifier `_`;
 - reserved for future use: `break continue extern for impl loop partial trait trusted isize
-  i128 u128 char str f32 f64`.
+  i128 u128 char str f32 f64`. ([0.2] §8.1 turns some of these into keywords and type
+  names.)
 
 `result` and `old` are meaningful only in specification contexts, and `self` only in a
 refinement predicate. **Contextual words** are ordinary identifiers except in the one position
@@ -361,6 +362,11 @@ generics, traits with laws, methods and `impl` blocks, closures and function typ
 `str`, floating point, heap types (`Box`, `Vec`, `String`), raw pointers with ghost
 permissions, lifetimes and first-class references, struct invariants, concurrency types.
 
+[0.2] §8 adds 128-bit integers, tuples, enums with payloads, `Result`, generics, traits
+with laws, methods, closures and function types, `str` and `String`, `Box`, `Vec`,
+`Shared`, struct invariants, and tasks, mutexes and atomics. `isize`, `char`, floating
+point, raw pointers and first-class references stay future.
+
 ### 3.1 Copy and move [0.1]
 
 A type is **Copy** if it is `bool`, a machine integer, `()`, a fieldless enum, a refinement
@@ -493,9 +499,9 @@ and the absence of any other mutation follows from ownership.
 | Effect | Meaning | 0.1 |
 | --- | --- | --- |
 | `io` | console byte input and console output | yes |
-| `alloc` | heap allocation | future |
-| `fs`, `net`, `time`, `rand`, `env` | filesystem, network, clocks, entropy, process environment | future |
-| `thread` | spawn or synchronise threads | future |
+| `alloc` | heap allocation | 0.2 (§8.11) |
+| `fs`, `net`, `time`, `rand`, `env` | filesystem, network, clocks, entropy, process environment | 0.2 (§8.11) |
+| `thread` | spawn or synchronise tasks | 0.2 (§8.12) |
 | `ffi` | call `extern` functions | future |
 | `hw` | memory-mapped I/O, privileged instructions | future |
 
@@ -528,7 +534,8 @@ dependencies are rejected.
 [future] `partial fn`: a function that promises safety of every finite execution prefix and
 its postcondition on return, but not termination. Callers of a partial function must be
 partial. Liveness of reactive programs needs separate theorems with explicit fairness
-assumptions.
+assumptions. [0.2] Defined in §8.13. A call cycle through function values counts as a
+cycle (§8.8).
 
 ## 6. Dynamic semantics [0.1]
 
@@ -644,7 +651,11 @@ the supplied buffer. Copies made elsewhere have their own lifetimes.
 The arm64 macOS back end implements the following additional host calls under `uses io`.
 They operate on files and sockets with the OS permissions of the process. The
 interpreter diagnoses a call to the native host. Ukehi refuses these effects
-during compilation pending a proof model. Every call returns `i64`. Errors are negative system
+during compilation pending a proof model. (Ground truth: 0.1 Ukehi refuses every host
+operation except `os_wipe` with `U0006`, so no command builds a program that calls one.
+[0.2] §8.11 charges each operation to its effect and gives it a trusted contract, after
+which Ukehi treats it like any callee and `uses io` no longer covers it. The 0.2 host
+runtime also targets Linux, ch. 05 §11.6.) Every call returns `i64`. Errors are negative system
 error codes. Inputs denoted `bytes` are shared `&[u8]` borrows and outputs are
 `&mut [u8]`. Explicit span lengths, offsets and indices have type `usize`.
 
@@ -768,3 +779,411 @@ that byte as status. Its effect set MUST be within the manifest's capabilities.
 - A contract declaration and its definition must agree in visibility, parameter names,
   order and modes, and in the resolved parameter and result types (aliases expanded); the
   definition states no clause, `uses` included. `#[test]` may be on either.
+
+## 8. Services profile extensions [0.2]
+
+This section is normative for the 0.2 services profile (ch. 09). A 0.1 implementation
+rejects everything in it, as before. A 0.2 implementation accepts what is listed here,
+together with all of §1 to §7. It rejects the exclusions of ch. 09 §1, each with a
+`not supported in 0.2: <feature>` diagnostic. Where §1 to §7 say "0.1" for a restriction
+that this section lifts, this section governs. The Core form of each construct is in
+ch. 03 §6, and its obligations are in ch. 04 §9.
+
+### 8.1 Lexical changes
+
+- `break continue for impl loop partial trait` become keywords. `move` and `Self` are
+  added as keywords. `extern trusted isize char str f32 f64` remain reserved.
+- `u128` and `i128` become type names, with literal suffixes `u128` and `i128`.
+- A **label** is `'` followed by an identifier, immediately before `loop`, `while` or
+  `for` and followed by `:`, or after `break` or `continue`. A `'` in any other position is
+  a lifetime and stays unsupported (`E0227`).
+- A string literal may now appear wherever an expression of type `&str` is expected in a
+  call argument, as a `const` initializer of type `str`, and as a `print_str` argument. A
+  byte string literal `b"…"` may also appear where `&[u8]` is expected in a call argument.
+- `<` opens type arguments after any type name in a type position, and after `::` in an
+  expression (turbofish, `parse::<u64>(s)`). The `>` splitting rule of §1 applies.
+
+### 8.2 Grammar additions
+
+```ebnf
+Item        +=  Attr* 'pub'? ( Trait | Impl ) | Attr* 'pub'? 'partial' Fn
+Generics    ::= '<' GParam ( ',' GParam )* ','? '>'
+GParam      ::= Ident ( ':' Bound ( '+' Bound )* )?
+              | 'const' Ident ':' 'usize'
+Bound       ::= Path GArgs?
+              | ( 'Fn' | 'FnMut' | 'FnOnce' ) '(' ( Type ( ',' Type )* )? ')' ( '->' Type )?
+GArgs       ::= '<' ( Type | Expr ) ( ',' ( Type | Expr ) )* ','? '>'
+Fn          ::= 'fn' Ident Generics? '(' ( SelfParam ','? )? Params? ')' ( '->' Type )?
+                FnClause* ( Block | ';' )
+SelfParam   ::= 'self' | '&' 'self' | '&' 'mut' 'self'
+Struct      ::= 'struct' Ident Generics? '{' ( Field ( ',' Field )* ','? )? '}'
+                ( 'invariant' '|' Ident '|' SpecExpr )?
+              | 'struct' Ident Generics? '(' Type ( ',' Type )* ','? ')' ';'   -- tuple struct
+Enum        ::= 'enum' Ident Generics? '{' Variant ( ',' Variant )* ','? '}'
+Variant     ::= Ident ( '(' Type ( ',' Type )* ','? ')'
+                      | '{' Field ( ',' Field )* ','? '}' )?
+TypeAlias   ::= 'type' Ident Generics? '=' Type ( 'where' SpecExpr )? ';'
+              | 'type' Ident Generics? '=' FnType FnClause* ';'                 -- contracted function type
+FnType      ::= 'fn' '(' ( FnTypeParam ( ',' FnTypeParam )* ','? )? ')' ( '->' Type )?
+FnTypeParam ::= ( Ident ':' )? Type
+Trait       ::= 'trait' Ident Generics? ( ':' Bound ( '+' Bound )* )? '{' TraitItem* '}'
+TraitItem   ::= Fn | SpecFn | Lemma
+Impl        ::= 'impl' Generics? ( Path GArgs? 'for' )? Type '{' ImplItem* '}'
+ImplItem    ::= Attr* 'pub'? ( Fn | SpecFn | Lemma )
+
+Type        +=  '(' Type ',' ( Type ( ',' Type )* ','? )? ')'             -- tuple
+              | Path GArgs                                               -- generic instance
+              | FnType                                                   -- uncontracted function type
+              | 'Self' | 'u128' | 'i128'
+
+Stmt        +=  Label? 'loop' LoopClause* Block
+              | Label? 'for' ForPat 'in' Expr LoopClause* Block
+              | 'break' LabelRef? ';' | 'continue' LabelRef? ';'
+              | 'let' Pattern ( ':' Type )? '=' Expr ( 'else' Block )? ';'  -- destructuring; else must diverge
+While       ::= ( '#' '[' 'unroll' ']' )? Label? 'while' Cond LoopClause* Block
+Label       ::= '\'' Ident ':'
+LabelRef    ::= '\'' Ident
+ForPat      ::= Ident | '(' Ident ( ',' Ident )* ')' | '_'
+
+Pattern     +=  Path '(' ( SubPat ( ',' SubPat )* ','? )? ')'            -- tuple variant or tuple struct
+              | Path '{' ( Ident ( ':' SubPat )? ( ',' Ident ( ':' SubPat )? )* ( ',' '..' )? ','? )? '}'
+              | '(' SubPat ',' ( SubPat ( ',' SubPat )* ','? )? ')'      -- tuple
+              | 'Ok' '(' SubPat ')' | 'Err' '(' SubPat ')'
+              | Pattern '|' Pattern                                      -- or-pattern, no bindings
+              | IntLiteral '..=' IntLiteral                              -- inclusive integer range
+SubPat      ::= Ident | 'mut' Ident | '_' | Pattern
+
+Postfix     +=  Primary '?'                                              -- error propagation
+              | Primary '.' Ident GArgs? '(' ( Arg ( ',' Arg )* ','? )? ')'   -- method call
+              | Primary '.' IntLiteral                                   -- tuple field
+Primary     +=  '(' Expr ',' ( Expr ( ',' Expr )* ','? )? ')'            -- tuple literal
+              | Path GArgs? '(' ( Arg ( ',' Arg )* ','? )? ')'           -- call or tuple-variant constructor
+              | Closure
+              | 'Self'
+Closure     ::= 'move'? '|' ( ClosureParam ( ',' ClosureParam )* )? '|' ( '->' Type FnClause* Block | Expr )
+ClosureParam::= Ident ( ':' Type )?
+Arg         +=  '&' 'mut'? Expr '[' Expr? '..' Expr? ']'                 -- subslice borrow
+```
+
+`Call` now also admits a local or parameter of function type in callee position. Struct
+expressions accept the functional update `S { a: e, ..base }`. Spec contexts also accept
+`v@` for the `Seq` view of an array, slice or `Vec`, and `m@` for the `Map` view of a map
+type that declares one (ch. 02 §11.1). `if let Pattern = Expr Block (else …)?` and
+`while let Pattern = Expr …` are sugar for a two-armed `match` and a `loop` with a
+`match` and `break`.
+
+### 8.3 Types
+
+| Type | Values | Copy |
+| --- | --- | --- |
+| `u128`, `i128` | integers in `[0, 2^128)` and `[-2^127, 2^127)` | yes |
+| `(A, B, …)` | tuples of two or more elements; `()` stays the unit type | if every element is Copy |
+| `enum` with payloads | tagged union; each variant has zero or more positional or named fields | with `#[derive(Copy)]` and Copy payloads |
+| `Option<T>` | any executable `T` | if `T` is Copy |
+| `Result<T, E>` | `Ok(T)` or `Err(E)`, a `std` enum | if both are Copy |
+| `Box<T>` | an owned `T` stored on the heap | no |
+| `Vec<T>` | an owned growable sequence | no |
+| `String` | an owned UTF-8 byte string (`std`) | no |
+| `str` | UTF-8 bytes: the refinement of `[u8]`, behind references only | — |
+| `Shared<T>` | a shared, immutable, reference-counted `T` (the `Arc` role) | no; `clone` shares |
+| `Mutex<T>`, `Atomic<T>` | interior-mutable cells (§8.12) | no |
+| `Task<T>` | handle of a spawned task producing `T`; linear | no |
+| function types | contracted or plain function values (§8.8) | no |
+| generic instances `S<A, …>` | monomorphised at each use | as for the instance |
+
+A non-Copy type is **affine**, so it may be dropped implicitly, unless it is **linear**. A
+struct marked `#[linear]`, any type with a linear component, and `Task<T>` are linear
+(§8.9). Struct fields, enum payloads, array elements, `Option` payloads and `Vec` elements
+may be any executable type except a slice or reference. An array element type is no longer
+restricted to scalars. Types may be recursive through `Box` or `Vec`. Refinement aliases
+may refine any executable type (ch. 02 §11.4).
+
+### 8.4 Tuples, enums with payloads, `match`, `Result` and `?`
+
+- A tuple `(a, b)` is an anonymous struct with fields `0`, `1`, …. Projection is `t.0`. Two
+  tuple types are equal when their element types are equal. A tuple struct `struct P(u8,
+  u8);` is a named struct with fields `0` and `1`.
+- A variant constructor is `E::V(a, b)` or `E::V { x: a, y: b }`. A unit variant is `E::V`.
+- `match` is exhaustive over the scrutinee's type. Arms are tried in order. A binding
+  pattern binds a field **by move** when the scrutinee is an owned value expression that
+  the match consumes. It binds **by copy** when the field is Copy. It binds **in place**
+  when the scrutinee is a place that is not moved (a local, a field path, or a reference
+  parameter): an in-place binding of a non-Copy field is an alias for that payload place,
+  usable as a borrowable place in call arguments (§8.10) and readable by copy for Copy
+  components. It cannot be moved out of. Writing through an in-place binding requires the
+  scrutinee place to be writable. Or-patterns bind nothing. Integer range patterns are
+  inclusive.
+- `let Pattern = e else { … };` requires the `else` block to never complete normally.
+- `e?` requires `e: Result<T, E1>` in a function returning `Result<U, E2>`, or
+  `e: Option<T>` in a function returning `Option<U>`. On `Ok(x)` it yields `x`. On
+  `Err(y)` it returns `Err(<E2 as From<E1>>::from(y))`. `std` provides the reflexive
+  `From` impl. On `None` it returns `None`.
+
+### 8.5 Methods, `impl`, generics and traits
+
+- `impl T { … }` defines inherent methods and associated functions of a type declared in
+  the same package. A method has a `self`, `&self` or `&mut self` receiver. `x.m(a)`
+  resolves inherent methods first, then methods of traits in scope, and auto-borrows the
+  receiver as the method declares. The receiver borrow is a loan of the argument list
+  (§4.3, §8.10).
+- **Generics.** Functions, structs, enums, type aliases, traits and impls take type
+  parameters, and `const N: usize` parameters for array lengths. Every use is
+  monomorphised (D-166). Type arguments are inferred from argument and expected types
+  within one call, or given by turbofish. A bound `T: Tr` makes `Tr`'s methods, spec
+  functions and lemmas available on `T`. Polymorphic recursion, and instantiation chains
+  deeper than 64, are errors (`E0419`).
+- **Traits.** A trait declares exec methods with contracts, `spec fn`s, `lemma`s and
+  supertraits. A method may have a default body. An `impl Tr for T` gives each method
+  without a default, a body for each spec function, and a proof for each lemma. It may
+  state its own contract for a method, which must refine the trait's (D-167; the
+  obligations are in ch. 04 §9.6). The impl must be in the package of `Tr` or of `T`.
+  At most one impl of `Tr` for `T` exists in the linked program. Generic impls
+  (`impl<T: Ord> Ord for Vec<T>`) are allowed. Blanket impls over a bare type parameter
+  are not. Calls on a type parameter are statically dispatched in each instance.
+- `std` declares the traits `Eq`, `Ord`, `Hash`, `Clone`, `Default`, `From<T>` and
+  `Into<T>`, with the reflexive `From` impl. JSON traits belong to makoto-serde-json.
+  `Ord` and `Eq` carry their laws as lemmas. `#[derive(Clone, Eq)]` generates
+  source-level impls, and their law proofs, from the structure.
+
+### 8.6 Strings and byte strings
+
+- `String` (`std`) is `struct String { bytes: Vec<u8> } invariant |s| utf8(s.bytes@)`.
+  `str` is the refinement alias `type str = [u8] where utf8(self@);`, used as `&str`.
+- `&String` and `&str` are lent wherever `&[u8]` is expected (weakening). Lending `&[u8]`
+  or `&Vec<u8>` where `&str` is expected raises a `refinement` obligation at the call
+  (ch. 04 §9.4). `std::utf8::validate(&b) -> bool` makes it dischargeable.
+- A string literal in argument position is a constant loan (`Arg::Const`). Each distinct
+  literal is one package constant of type `str` (or `[u8; N]` for `b"…"`), stored once.
+- There is no `char`. `std::utf8` decodes and encodes code points as `u32`.
+- `std::fmt::Writer` builds text into a `String` with fallible appends: `str`, `bytes`,
+  `u64`, `i64`, `u128`, `i128`, hex and fixed-point decimal. There is no `format!`
+  (D-176).
+
+### 8.7 Loops
+
+- `for i in a..b` (and `a..=b`) over integers lowers to a `while` with the conjoined
+  invariant `a ≤ i ≤ b` (`i ≤ b + 1` for inclusive ranges, computed without overflow) and
+  `decreases b - i`. The user's `invariant` clauses may mention `i`, and inside the body
+  `a ≤ i < b` holds.
+- `for x in &v` and `for x in &mut v`, over an array, slice or `Vec`, lower to an index
+  loop. `x` is an in-place binding of `v[i]` (§8.4). The loan on `v` lasts for the whole
+  loop, so the body cannot otherwise use `v`. The conjoined invariant includes
+  `v.len() == old_len`. In a `&mut v` loop, the user writes an invariant relating
+  `v@.subrange(0, i)` to its new values, as for any loop. `for (i, x) in v.enumerate()`
+  binds the index too.
+- `for x in v` with `v: Vec<T>` consumes `v`. It lowers to `vec_reverse` followed by a
+  `vec_pop` loop with `decreases v.len()`.
+- `loop` is `while true`. In a total function it needs `decreases`. In a `partial fn` it
+  may omit it.
+- `break` and `continue` apply to the innermost loop or to the labelled one. At a
+  `continue`, the loop's invariants and decrease are owed. A `break` leaves the loop with
+  its current state, and the condition is not assumed false after the loop on that path.
+  `break` carries no value.
+
+### 8.8 Function values and closures
+
+- A **plain function type** `fn(A, B) -> R` has the contract `requires true`, `ensures
+  true` and no effects. A **contracted function type** is declared by an alias with
+  clauses over named parameters: `type Handler = fn(req: &Request, st: &AppState) ->
+  Result<Response, AppError> uses alloc, net requires wf_request(req) ensures …;`.
+  Function-typed values are owned and not Copy. They may be stored in structs, enums and
+  `Vec`s, which is what route tables and task queues need.
+- A function item, or a `move` closure, **coerces** to a function type when the
+  signatures match exactly, its effects are within the type's, and its contract refines
+  the type's (ch. 04 §9.5). Calling a function value uses the type's contract.
+- A **closure** `|x| e` or `|x: T| -> R requires … ensures … { … }` has a unique
+  anonymous type. Without a declared contract it has `requires true`. It has `ensures
+  result == e` when its body is a single expression that is also a valid specification
+  expression, and `ensures true` otherwise.
+  - A `move` closure owns its captures, which are moved or copied in. It is `Fn` when its
+    body only reads captures, `FnMut` when it writes them, and `FnOnce` when it moves out
+    of them. It may be stored, returned, coerced to a function type, or spawned.
+  - A closure without `move` captures by shared or exclusive borrow. It is **call-scoped**:
+    it may only appear directly as an argument for a parameter whose type is a type
+    parameter bounded by `Fn`, `FnMut` or `FnOnce`, and that parameter may only be called,
+    forwarded as such an argument, or dropped. The borrows it captures are loans of the
+    enclosing argument list (§4.3, §8.10).
+- A generic parameter `F: Fn(A) -> R` is called as `f(a)`. In each instance, the call uses
+  the concrete closure's or function's own contract (D-166).
+- A call cycle through function values or closures is a call-graph cycle (§5.3).
+
+### 8.9 Heap values, ownership and drops
+
+- `Box<T>`, `Vec<T>`, `Shared<T>` and `String` own heap storage. Their values behave as
+  plain values: `Box<T>` as its `T`, `Vec<T>` as a sequence, `Shared<T>` as an
+  immutable `T` (D-172). `*b` is the `Box` payload place, readable, writable through a
+  writable root, borrowable, and movable as a whole (`let x = *b;` consumes `b`).
+  `&*s` lends a `Shared` payload for reading only. A `Shared` payload is never writable.
+- **Allocation is fallible** (D-173). The allocating intrinsics below return a failure
+  value, and `std` wraps them in `Result<_, AllocError>`: `Vec::try_push`,
+  `Vec::try_with_capacity`, `Box::try_new`, `Shared::try_new`, `String::try_push_str`,
+  and so on. No operation aborts on exhaustion.
+- **Drops.** An affine value is dropped implicitly when its owner goes out of scope or is
+  overwritten. On the branch that did not move it, the compiler inserts the drop
+  (ch. 03 §6.2). A drop releases memory and has no other effect. Users cannot define
+  `Drop`.
+- **Linear values** (`#[linear]` structs, types containing them, `Task<T>`) must be
+  consumed explicitly: moved into a call, constructor, return or `Spawn`. Reaching the end
+  of their scope, being overwritten, or being left behind on one branch is an error
+  (`E0665`). `std`'s OS handle types are linear, and their consuming operation is
+  `close`. `Vec<T>` and the other `std` collections require affine `T`.
+- `mem_replace(&mut p, x) -> T` and `mem_swap(&mut a, &mut b)` move values out of and into
+  places that cannot be moved from directly, such as fields, elements and payloads.
+
+The heap intrinsics, with their schemas (`T` any executable type unless stated). Their
+trusted contracts are in `std::intrinsics` (D-181). `cap(v)` is the capacity view.
+
+| Intrinsic | Effect | Contract summary |
+| --- | --- | --- |
+| `vec_new<T>() -> Vec<T>` | — | empty, `cap = 0` |
+| `vec_try_reserve<T>(v: &mut Vec<T>, n: usize) -> bool` | `alloc` | `v@` unchanged; `true` ⇒ `cap(v) ≥ len + n`; `false` ⇒ `cap` unchanged |
+| `vec_push<T>(v: &mut Vec<T>, x: T)` | — | requires `len < cap`; `v@ = old(v)@.push(x)`; `cap` unchanged |
+| `vec_pop<T>(v: &mut Vec<T>) -> Option<T>` | — | last element removed and returned, or `None` on empty |
+| `vec_insert<T>(v: &mut Vec<T>, i: usize, x: T)` | — | requires `i ≤ len < cap` |
+| `vec_remove<T>(v: &mut Vec<T>, i: usize) -> T` | — | requires `i < len`; order preserved |
+| `vec_swap_remove<T>(v: &mut Vec<T>, i: usize) -> T` | — | requires `i < len` |
+| `vec_truncate<T>(v: &mut Vec<T>, n: usize)` | — | `v@ = old(v)@.subrange(0, min(n, len))`; removed elements dropped |
+| `vec_extend_from_slice<T: Copy>(v: &mut Vec<T>, s: &[T])` | — | requires `len + s.len() ≤ cap` |
+| `vec_reverse<T>(v: &mut [T])` | — | reversed |
+| `vec_capacity<T>(v: &Vec<T>) -> usize` | — | `= cap(v)` |
+| `slice_swap<T>(s: &mut [T], i: usize, j: usize)` | — | requires `i, j < len` |
+| `box_try_new<T>(x: T) -> Option<Box<T>>` | `alloc` | `Some(b)` with `*b = x`, or `None` (`x` dropped) |
+| `shared_try_new<T>(x: T) -> Option<Shared<T>>` | `alloc` | as for `Box` |
+| `shared_clone<T>(s: &Shared<T>) -> Shared<T>` | — | equal value; no allocation |
+| `mem_replace<T>(p: &mut T, x: T) -> T` | — | returns the old value; `*p = x` |
+| `mem_swap<T>(a: &mut T, b: &mut T)` | — | exchanges |
+
+`len()` applies to `Vec` as to slices.
+
+### 8.10 Loans of elements, subslices and payloads
+
+§4.3 rule 3 is replaced. A **borrowable place** is a local, a reference parameter, an
+in-place binding, or a `Box` payload `*b`, followed by any sequence of field selections,
+tuple fields, element indexings `[i]`, `Box` payloads `*`, and at most one final subslice
+`[lo..hi]` (with `lo` defaulting to 0 and `hi` to the length). Rule 4's root exclusion
+becomes **path exclusion**. Two occurrences on one root conflict, by the same table as
+before, unless their paths are disjoint:
+
+- different fields, or different tuple fields, at the same depth are disjoint;
+- two indexings, an indexing and a subslice, or two subslices at the same depth are
+  disjoint when the `disjoint` obligation holds (ch. 04 §9.3). Shimenawa accepts them, and
+  Ukehi raises the obligation at the call;
+- a path and its prefix are not disjoint.
+
+Indices and range ends are evaluated as value arguments, before any loan is taken. A
+subslice borrow `&mut a[lo..hi]` lends a slice of length `hi - lo`, and its length cannot
+change. A `&mut v` loan of a `Vec` at a `&mut Vec<T>` parameter lends the vector, and its
+length can change. At a `&mut [T]` parameter it lends the elements only. A reference
+parameter whose referent is a `Shared` payload cannot be lent exclusively.
+
+### 8.11 Effects, intrinsics and capabilities
+
+The effects of §5.1 marked future become available, except `ffi` and `hw`:
+
+| Effect | Meaning |
+| --- | --- |
+| `io` | console input and output only: `print_*`, `println`, `print_bytes`, `eprint_bytes`, `read_byte` |
+| `alloc` | heap allocation (the allocating intrinsics of §8.9, `Spawn`) |
+| `fs` | files and directories |
+| `net` | TCP and TLS |
+| `time` | clocks, sleeps and deadlines |
+| `rand` | the OS entropy source |
+| `env` | process arguments and environment variables |
+| `thread` | tasks, locks, atomics |
+
+`print_bytes(b: &[u8])` and `eprint_bytes(b: &[u8])` append `b` to standard output and
+standard error, respectively. The host operations of §6.4 keep their signatures and
+meanings, are charged to these effects, and gain the contracts of `std::intrinsics`
+(D-181). The interpreter refuses `fs` and `net` (D-197). The table below assigns each
+operation, existing and new, to its effect:
+
+| Effect | Operations |
+| --- | --- |
+| `env` | `os_arg`, `os_env_get(name: &[u8], out: &mut [u8]) -> i64` (the value's full length, with `min(result, out.len())` bytes written; `-ENOENT` when unset) |
+| `fs` | `os_open`, `os_read_at`, `os_read`, `os_write`, `os_sync`, `os_close`, `os_mkdir`, `os_unlink`, `os_link`, `os_file_snapshot`, `os_dir_next`, `os_tempfile` |
+| `time` | `os_steady_ms`, `os_unix_seconds`, `os_unix_ms() -> i64`, `os_sleep_ms`, `os_sleep_until(deadline_ms: u64) -> i64` |
+| `rand` | `os_random` |
+| `net` | `os_connect`, `os_tls_connect`, `os_tls_verified`, `os_tls_peer_der`, and the operations below |
+| none | `os_wipe`; the crypto operations (contracts with uninterpreted results, D-181) |
+
+New `net` operations. Every one returns `i64`, negative on error. `deadline_ms` is an
+absolute `os_steady_ms` value, and `u64::MAX` means no deadline. A blocking operation
+suspends only the calling task.
+
+| Operation | Result on success |
+| --- | --- |
+| `os_listen(host: &[u8], n: usize, port: u16, backlog: u32)` | Listener handle bound with `SO_REUSEADDR`. Port 0 picks a free port |
+| `os_local_port(handle)` | The bound port |
+| `os_accept(listener, deadline_ms: u64)` | Connected stream handle |
+| `os_recv(handle, out: &mut [u8], start: usize, n: usize, deadline_ms: u64)` | Bytes received into `out[start..start+n]`; 0 at end of stream |
+| `os_send(handle, bytes: &[u8], start: usize, n: usize, deadline_ms: u64)` | Bytes sent from `bytes[start..start+n]`, ≥ 1 |
+| `os_shutdown(handle, how: u8)` | 0; `how` 0 read, 1 write, 2 both |
+| `os_net_close(handle)` | 0. The handle is invalid afterwards |
+| `os_tls_client(handle, host: &[u8], n: usize, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64)` | 0 after a TLS 1.3 handshake that verifies the peer's chain against `ca_pem` (the default store of §6.4 when empty) and its DNS name or IP address, presenting the client certificate chain and key when `cert_pem` is non-empty, and offering the ALPN wire-format list `alpn`. Failure closes the socket |
+| `os_tls_alpn(handle, out: &mut [u8])` | Length of the selected ALPN protocol, 0 for none |
+
+`os_recv` and `os_send` work on TCP and TLS handles alike. Handles of every kind are
+generation-tagged, are never reused within a process, and are refused with `-EBADF` after
+close or when forged (D-183). There is no TLS server (D-183).
+
+Every intrinsic's effect is charged at its call sites (§5.2). `[capabilities]` accepts
+the eight effect names (ch. 05 §11.1).
+
+### 8.12 Concurrency
+
+- **Tasks.** `std::task::spawn(f)` takes an owned `FnOnce() -> R` value with effects `E`.
+  It lowers to `Spawn` (ch. 03 §6.2), returns `Result<Task<R>, AllocError>`, and needs
+  `uses thread, alloc, E`. The closure must own its captures: a borrowing closure cannot
+  be spawned (`E0703`). `task_join(t)` consumes `t` and returns the task's result.
+  `task_detach(t)` consumes `t` and discards the result when it arrives. It requires `R`
+  to be affine. A `Task<R>` that is neither joined nor detached is a linearity error.
+  The joined value is `wf` at `R`, including any refinement of `R`. That is how a task
+  hands back a proved property.
+- **Sharing.** Data reaches another task only by move into `spawn`, through a channel, or
+  through a `Shared<T>`. A `Shared<T>` gives read access to `T`. Mutation of shared state
+  needs a `Mutex` or an `Atomic` inside it. There are no `Send` or `Sync` traits: every
+  0.2 type may cross a task boundary by move and may be shared (D-187).
+- **Mutex.** `Mutex::new(x)` (no effect) and `m.into_inner()` (consumes) construct and
+  destroy one. `m.with_lock(|v: &mut T| …)` lowers to `WithLock`. The closure's captures
+  become the statement's further arguments. The callee must be total, with effects ⊆ {`alloc`}, so it cannot block,
+  sleep, do I/O, spawn, join or take another lock (`E0702`). The **lock invariant** is the
+  refinement of `T`: declare `Mutex<Counters>` with `struct Counters { … } invariant |c|
+  …`, and every write in a lock body keeps it (ch. 02 §11.5). There are no lock guard
+  values.
+- **Atomics.** `Atomic<T>` for an integer type `T`, or a refinement of one:
+  `atomic_new`, `atomic_load`, `atomic_store`, `atomic_swap`,
+  `atomic_compare_exchange(a, expected, new) -> T` (returns the previous value; the
+  exchange happened iff it equals `expected`), `atomic_fetch_add_wrap` (unrefined `T`
+  only) and `atomic_into_inner`. All are sequentially consistent and charged to
+  `thread`.
+- **Parking.** `task_current() -> u64`, `task_park(deadline_ms: u64) -> i64` (0 when
+  unparked, `-ETIMEDOUT`, `-ECANCELED`), `task_unpark(id: u64)` (a permit is kept if the
+  target is not parked), `task_yield()`, `task_cancel(t: &Task<R>)`, `task_id(t: &Task<R>)
+  -> u64` and `runtime_workers() -> u32`, all charged to `thread`. A cancelled task's
+  current or next blocking call returns `-ECANCELED`.
+- **Guarantee boundary.** Under every interleaving, each task satisfies G-Core for its
+  functions. Data races cannot occur (D-187). Mutex deadlock cannot occur (D-188).
+  Deadlocks through channels, joins or parking, starvation, and fairness are **not**
+  claimed.
+
+### 8.13 Partial functions
+
+`partial fn` replaces the [future] text of §5.3. A partial function's loops and self-calls
+may omit `decreases`, and it may call partial functions. A function that is not partial
+may not call a partial function (`E0738`), and may not coerce one to a function type whose
+calls it makes. Function types and trait methods may be declared `partial`. `main` and
+spawned callees may be partial. What is proved of a partial function: every finite prefix
+of every execution is fault-free, confined to the declared effects and writes, with every
+assertion and invariant true where observed, and the postcondition holds whenever the
+function returns (D-179). Termination is not proved, and the Ofuda lists the function as
+partial.
+
+### 8.14 Dynamic semantics of the additions
+
+Ch. 03 §6.4 defines the semantics. For the surface language: evaluation stays strict and
+left to right. A `match` evaluates its scrutinee once. `?` evaluates its operand, then
+returns or continues. A closure expression evaluates its captures in textual order of
+first mention. Drops happen at the end of the enclosing block in reverse order of
+declaration, before the block's value is used by the enclosing expression. A drop is not
+observable. In the interpreter, task scheduling is deterministic for a given seed
+(D-197), and the allocation oracle succeeds unless failure injection is requested.

@@ -497,3 +497,256 @@ The numbering that feeds it is fixed:
 The Core digest is the digest of kind `core` over those bytes. `makotoc emit-core` prints the
 canonical serialization. Two toolchain builds of the same version MUST produce byte-identical
 Core for the same sources.
+
+## 6. Core extensions [0.2]
+
+The services profile (ch. 09) adds the constructs below to the data model of §2. Everything
+else in 0.2 desugars to Core that §2 and this section define: generics (monomorphised),
+traits, tuples, `Result`, methods, closures and function values (defunctionalised), `for`,
+`?`, `String` and the collections (ch. 01 §8). Core stays **monomorphic**. It has no type
+variables, trait dictionaries, function pointers or coroutines (D-165).
+
+Ground truth: the 0.1 crate already has `Intrinsic::Host(HostOp)` and `Arg::Scratch`.
+§2 lists neither, and both are described by ch. 01 §6.4 and the notes above. This section
+treats them as part of the 0.1 model.
+
+### 6.1 Additions to the data model
+
+```
+IntTy     += U128 | I128
+
+Ty        += Box(Ty) | Vec(Ty) | Shared(Ty) | Mutex(Ty) | Atomic(Ty) | Task(Ty)
+           | MathMap(Ty, Ty) | MathSet(Ty)                  -- specification only
+
+TypeDef   :  Struct { name, fields, copy, linear?, origin?, span }
+                                               -- linear: default false; origin: Tuple | Closure | FnType | Instance, default absent
+           | Enum   { name, variants: [name], payloads?: [[Ty]], origin?, span }
+                                               -- payloads: one list per variant, absent when all are empty
+           | Refine { name, base: Ty, pred: Spec, span }    -- base may now be an aggregate (§6.3)
+
+Func      += partial?                          -- default false
+Effect    := Io | Alloc | Fs | Net | Time | Rand | Env | Thread     -- declaration order is the sort order
+Intrinsic += Host(HostOp) | Heap(HeapOp) | Sync(SyncOp)
+
+StmtKind  += Break    { depth: u32 }
+           | Continue { depth: u32 }
+           | VariantCheck { place: Place, variant: u32 }
+           | RangeCheck   { place: Place, lo: Operand, hi: Operand, lo_dst: LocalId, hi_dst: LocalId }
+           | Drop     { place: Place }
+           | Spawn    { dst: LocalId, callee: FnId, args: [Operand] }
+           | WithLock { dst: LocalId?, mutex: Place, callee: FnId, args: [Arg] }
+
+Rvalue    += Tag(Place)                        -- result type u32
+           | Unbox(Operand)                    -- operand: Move of a Box<T> local; result T
+           | Variant { ty, index, fields?: [Operand] }   -- fields absent when empty
+
+Pattern   += Bind { variant: u32, binds: [LocalId?] }    -- on an owned or Copy enum or Option scrutinee
+
+Proj      += Deref                             -- Box<T> or Shared<T> to T
+           | Variant(u32)                      -- enum or Option place to its payload record
+           | Range(LocalId, LocalId)           -- checked lo and hi: [T] / [T; N] / Vec<T> to [T]
+
+Arg       += Const(u32)                        -- shared loan of package constant number n
+
+SpecKind  += MapEmpty | MapInsert(Spec, Spec, Spec) | MapRemove(Spec, Spec) | MapGet(Spec, Spec)
+           | MapDom(Spec) | SetEmpty | SetInsert(Spec, Spec) | SetRemove(Spec, Spec)
+           | SetContains(Spec, Spec) | SetLen(Spec) | Tag(Spec) | Capacity(Spec)
+           | Variant(TypeId, index, [Spec])    -- payload operands, absent when empty
+SpecPattern += Bind { variant: u32, binders: [Binder?] }
+```
+
+**Canonical-form rule.** Every new field above that has a default (`linear`, `origin`,
+`payloads`, `partial`, `fields`) is omitted from canonical Core at its default. New
+enumeration variants serialize as new tags. A program that uses no 0.2 construct therefore
+has exactly its 0.1 bytes and digest. A 0.2 toolchain MUST pass the golden-Core test of
+ch. 06 §5 item 6 unchanged, and the Core digests of the seven acceptance packages and
+`libraries/norito` MUST be byte-identical under the 0.1 and 0.2 front ends (fixture
+S2-22, ch. 09 §4).
+
+**Instance and synthetic names.** Item names stay `QName { module, name }`. A monomorphised
+item's `name` is its source name followed by the canonical type arguments in angle
+brackets, separated by `,` with no spaces: `swap<u64>`, `Pair<u8,main::Key>`. A canonical
+type argument is written with scalars by keyword, nominal types as
+`module::Name` with their own arguments, `[T;N]`, `[T]`, tuples as `(A,B)`, and
+`Box<T>`, `Vec<T>`, `Shared<T>`, `Mutex<T>`, `Atomic<T>`, `Task<T>`. An impl method is
+named `<Type as module::Trait>::method`, and an inherent method `Type::method`. A
+closure's environment struct and body function are named
+`<enclosing item>::{closure#k}`, with `k` counting closures from 0 in pre-order within the
+item. A function type's defunctionalised enum is named `{fn#d}` and its dispatch function
+`{fn#d}::call`, where `d` is the first 16 lower-case hex digits of the digest of the
+function type's canonical text. These names are injective (`<`, `{`, `#` and spaces cannot
+occur in identifiers). Appendix A1 §2 encodes them like any other name. Instances are
+created in the order of first demand during lowering, which is deterministic. The item
+tables of §5 place each instance at the position of its generic declaration, ordered by
+canonical name among instances of one declaration.
+
+### 6.2 Notes on the additions
+
+- **Integers.** `U128` and `I128` follow §2 and ch. 01 §6.1 unchanged, with
+  `2^128` and `2^127` bounds. Integer constants remain decimal strings.
+- **Heap types.** `Box(T)`, `Vec(T)` and `Shared(T)` are owned, non-Copy types with value
+  semantics (§6.4). `Mutex(T)` and `Atomic(T)` are non-Copy and may be locals, fields,
+  payloads and elements. Their content is reached only by `WithLock` and the atomic
+  intrinsics, and never by a projection. `Atomic(T)` requires `T` to be an integer type or
+  a refinement of one. `Task(T)` is the handle of a spawned task. It is
+  linear (§6.3). `MathMap` and `MathSet` are specification types, like `Seq`.
+- **Enums.** `payloads[k]` lists the field types of variant `k`. `Rvalue::Variant`
+  supplies exactly those fields as operands. A variant's payload is addressed as a record
+  by `Proj::Variant(k)`, followed by `Proj::Field(i)`. `Option(T)` is the built-in enum
+  with variants `None` (0) and `Some` (1), payload `[T]`. `T` may now be any executable
+  type.
+- **Tags and variant checks.** `Tag(p)` reads the variant index of the enum or `Option`
+  at place `p` without moving it. `VariantCheck { place, variant }` faults with class
+  `variant` unless the place holds that variant. A `Proj::Variant(k)` on place `p` is
+  valid only where a `VariantCheck { place: p, variant: k }` dominates it. The relation
+  is the one between `BoundsCheck` and `Index` in §3, and no assignment to the root of
+  `p` may intervene. The front end lowers `match` on a non-moved place to `Tag`, a
+  `Switch` on the tag, and a `VariantCheck` at the head of each arm that projects. Ukehi
+  discharges the check from the arm's fact. Checked native builds keep the guard, with
+  exit status 106, and release builds erase it.
+- **Binding patterns.** `Pattern::Bind { variant, binds }` matches a scrutinee operand
+  that is moved, or copied when Copy. It initialises each present bind local with the
+  corresponding payload field. Fields without a bind local are dropped (§6.4, `Drop`).
+  `Pattern::Some(l)` is retained as the 0.1 spelling of `Bind { variant: 1, binds: [l] }`
+  for Copy payloads, and the front end emits `Some` in exactly the 0.1 cases.
+- **Ranges.** `RangeCheck` evaluates `lo` and `hi` (`usize`), faults with class `bounds`
+  unless `lo ≤ hi ≤ len(place)`, and initialises `lo_dst` and `hi_dst` as checked range
+  ends for that place. `Proj::Range(lo_dst, hi_dst)` names them and is the last
+  projection of its place. It yields a place of slice type of length `hi − lo`.
+- **Element, range and payload places in loans.** `Arg::Shared` and `Arg::Mut` places may
+  now contain `Field`, `Index`, `Range`, `Variant` and `Deref` projections. The loan rule
+  of §3 becomes **path-disjointness**. Two occurrences on one root conflict only if
+  neither path is a strict field-, variant- or deref-prefix-disjoint extension of the
+  other. Different `Field` indices at the same depth are disjoint. `Index` and `Range`
+  at the same depth are disjoint only by the `disjoint` obligation of ch. 04 §9.3, which
+  Ukehi raises at the call. A `Deref` through `Shared` is a shared path, and an
+  exclusive loan through it is ill-formed.
+- **Vec places.** A `Vec(T)` place is indexable by `BoundsCheck` and `Index` and
+  rangeable by `RangeCheck` and `Range` like a slice. A `Vec(T)` place lent to a `[T]`
+  formal lends its elements (unsizing). Its length cannot change during that loan. An
+  `Arg::Mut` of a `Vec(T)` place at a `Vec(T)` formal lends the vector itself, and the
+  callee may change its length.
+- **Constant loans.** `Arg::Const(n)` lends package constant `n` (`Program.consts[n]`)
+  for reading. Its formal is `&T` at the constant's type, or `&[T]`, or `&str`
+  (ch. 01 §8.6). The constant is stored once in read-only data. `ConstDef` stops being
+  merely informational for constants that are lent: their `value` is the stored value.
+  `ConstVal::Bytes` may now also occur as the value of a `[u8; N]` constant.
+- **Break and continue.** `Break { depth }` exits the `depth`-th enclosing `While` of the
+  same function body, counted from 0 for the innermost. `Continue { depth }` goes to the
+  head of that loop. Both never complete normally. Neither may occur in a `While.head`
+  that belongs to the loop they name.
+- **Drop.** `Drop { place }` releases the heap storage owned by the value at an
+  initialised place of affine type and leaves the place uninitialised. On a value with no
+  heap storage it does nothing. It never runs code of the program. The front end inserts
+  `Drop` at every scope exit, before every overwrite of an initialised affine place, and
+  on each branch that leaves a value initialised where another branch moved it (static
+  drop elaboration, D-174). Every path therefore leaves each affine local uninitialised
+  at `Return`, except the returned value.
+- **Linear types.** A struct with `linear = true`, a struct or enum containing a linear
+  component, and `Task(T)` are linear. A linear local may not reach `Return` initialised
+  unless it is returned, and may not be the place of a `Drop`. It must be moved: into a
+  call, a constructor, `Spawn`, a returned value, or a consuming intrinsic.
+- **Spawn.** `Spawn { dst, callee, args }` starts a task that runs `callee(args…)`. The
+  args are moved or copied operands: no loan, scratch or constant borrow. Every parameter
+  of `callee` is a `Value` parameter. `dst` has type `Option(Task(R))`, where `R` is the
+  callee's return type. It is `None` when the runtime cannot allocate the task (the
+  allocation oracle), and the moved arguments are then dropped. `callee` may be partial. The spawning function's effects contain
+  `thread`, `alloc` and the callee's effects.
+- **WithLock.** `WithLock { dst, mutex, callee, args }` acquires the mutex at place `mutex`
+  (a `Mutex(T)` component reached through a shared or exclusive loan, or through
+  `Shared`), then calls `callee` with an exclusive loan of the content as its first
+  argument followed by `args`, then releases the mutex. `callee` is total, its first
+  parameter is `RefMut` of type `T`, and its effects ⊆ {`alloc`}. The statement's
+  effects are the callee's plus `thread`.
+- **Partial.** `Func.partial` marks a `partial fn`. A function that is not partial calls
+  no partial function. A partial function needs no `decreases` on its loops or
+  self-calls, and §3's rule that every `While` has a non-empty `decreases` is relaxed for
+  it accordingly.
+- **Polymorphic intrinsic records.** A `Heap` or `Sync` intrinsic is a family. Each use
+  creates one `Func` record per instantiation, in module `@builtin`, named
+  `<op><T,…>` (for example `vec_try_reserve<u8>`), with the parameter and result types of
+  its schema in ch. 01 §8.9 at that instantiation. The record carries the intrinsic's
+  trusted contract as its `requires` and `ensures` clauses with origin `Intrinsic`
+  (D-181). Host records likewise carry their contracts in 0.2. A record exists only if
+  used, and records are ordered after the user functions by canonical name.
+
+### 6.3 Well-formedness additions
+
+These extend §3. The validator code range is `E0920`–`E0939` (ch. 05 §11.7).
+
+- **Type formation.** `Box`, `Vec`, `Shared`, `Mutex`, `Atomic` and `Task` payloads are
+  executable types. A type may be recursive only through `Box` or `Vec` (no infinite
+  size). Struct fields, array elements, enum payloads and `Option` payloads may have any
+  executable type except a slice. Slices stay behind loans. A `Refine` base may be any
+  executable type, including `Slice(T)` (used only behind loans, as for `str`).
+  `MathMap` and `MathSet` occur only in specifications.
+- **Variant provenance.** As stated in §6.2. A violation is `E0920`.
+- **Range provenance.** The checked ends of `Range` name the `lo_dst` and `hi_dst` of a
+  dominating `RangeCheck` for exactly the place projected (`E0921`).
+- **Loop exits.** `Break` and `Continue` depths name an enclosing `While` of the same body
+  and do not occur in that loop's `head` (`E0922`). `Exits` in §3 treats both as never
+  completing normally.
+- **Drops and linearity.** `Drop` places are initialised, affine and not behind a shared
+  loan. At every `Return`, every affine or linear local other than the returned operand
+  is uninitialised. A linear value is never the place of a `Drop` (`E0923`).
+- **Spawn and WithLock.** The signatures are as in §6.2. No `Arg::Shared`, `Arg::Mut`,
+  `Scratch` or `Const` reaches a `Spawn`. The `WithLock` callee is total, and its effect
+  set is ⊆ {`alloc`} (`E0924`).
+- **Intrinsic schemas.** Every `Heap`, `Sync` and `Host` record matches its schema at its
+  instantiation, and every call matches the record (`E0925`).
+- **Partial.** Total functions call no partial function. Self-recursion and loops in a
+  partial function may omit `decreases` (`E0926`).
+- **Shared is read-only.** No `Arg::Mut`, `Assign` or `Drop` place passes through a
+  `Deref` of `Shared` (`E0927`).
+- **Effects.** `effects` is sorted in `Effect` declaration order. §3's containment rule
+  applies to the new effects, and to `Spawn` and `WithLock` as in §6.2 (`E0909`).
+- **Call graph.** The graph includes `Spawn` and `WithLock` callees. Defunctionalised
+  dispatch functions make calls through function values ordinary edges, so a cycle
+  through function values is a cycle (`E0910`).
+
+### 6.4 Semantics of the additions
+
+Values gain: 128-bit integers; enum variants with payload tuples; `Vec` values, which are a
+finite sequence of element values together with a capacity `c ≥ len`; and `Box` and
+`Shared` values, which are their payload value. A `Mutex` value is an opaque cell
+identifier, and an `Atomic` value is an opaque cell identifier. The cell's content lives
+in a global store of cells, shared by all tasks. A `Task` value is an opaque task
+identifier. There are still no addresses visible to the program.
+
+- `Tag(p)` yields the variant index. `VariantCheck` faults (`variant`) on a different
+  variant. `Proj::Variant(k)` addresses the payload record of variant `k`.
+- `RangeCheck` faults (`bounds`) unless `lo ≤ hi ≤ len`. `Range(lo, hi)` addresses the
+  elements `[lo, hi)` as a slice place. Write-back through it replaces exactly those
+  elements.
+- `Drop` sets the place to ⊥. Releasing storage is not observable.
+- `Unbox(Move b)` yields the payload of `b` and sets `b` to ⊥.
+- `Break` and `Continue` produce the outcomes *break(d)* and *continue(d)*, which propagate
+  outwards through blocks until the `While` at depth `d`. That `While` completes normally
+  on *break*. On *continue* it runs its head again.
+- **Heap intrinsics** act on the value view: `vec_try_reserve(v, n)` either returns
+  `false` and changes nothing, or returns `true` and sets the capacity to some `c ≥
+  len + n`. `vec_push(v, x)` requires `len < cap` and appends. The others are listed in
+  ch. 01 §8.9. `box_try_new(x)`, `shared_try_new(x)` and `Spawn` may fail at any call.
+  The outcome is part of the input of an execution, like a `ReadByte` response (an
+  *allocation oracle*).
+- **Tasks.** An execution is a set of tasks, each with its own frame stack, over the one
+  store of cells. A step of the program is a step of one runnable task, chosen by the
+  scheduler. `Spawn` adds a task. `task_join` blocks until the target has returned, then
+  yields its value. Blocking intrinsics (`fs`, `net`, `time` sleeps, `task_park`,
+  `task_join`) may switch tasks. `WithLock` runs its callee as one atomic step with
+  respect to other `WithLock`s on the same cell. Atomic intrinsics are atomic steps. A
+  fault in any task ends the execution with that fault's identity. Returning from the
+  entry function ends the execution, and tasks still running are discarded.
+- **Partial.** A partial function may diverge. Its outcome set adds *divergence*, which
+  produces no exit status.
+
+The correctness statement of §4.3 extends as follows. For a task-free program, it is
+unchanged, except that the allocation oracle joins the input. For a program that spawns
+tasks, it holds **for every scheduler choice**: in every execution, every invocation of a
+package-defined function, in any task, satisfies the §4.3 statement, with *terminates*
+replaced by *terminates or diverges* when the function is partial. The returned value and
+final referents of a call that returns are well-formed and satisfy `ensures`. Facts about
+cells are not part of any frame, so the statement never depends on a cell's content
+beyond the `wf` of its type, which includes the lock or atomic refinement. Ch. 04 §9 gives
+the obligations whose joint truth implies this statement. At S0 the implication is argued
+on paper, as in §4.3.

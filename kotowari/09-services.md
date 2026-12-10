@@ -1,0 +1,209 @@
+# 09 — Services profile 0.2
+
+The second toolchain profile lets Makoto programs be network services: heap values,
+generics, traits, `Result`, function values, tasks, locks and the operating-system boundary
+of a server. The owner pulled these features ahead of S1 (D-164). Every 0.2 feature
+therefore lands at assurance stage **S0**, with the larger trusted base of §3, until S1
+formalises the 0.2 Core. The motivating workload is the Rust services of the Niue payment
+gateway: about 129K non-test lines of actix-web, tokio, reqwest and serde code, using
+Kasumi as the only state store. The rule of ch. 06 is kept: a feature whose verification
+story is not sound is refused by the compiler, never accepted with weaker checking.
+
+## 1. Language profile
+
+| Area | Added in 0.2 (in addition to ch. 06 §1) |
+| --- | --- |
+| Types | `u128`, `i128`; tuples; enums with payloads; `Option<T>` of any executable type; `Result<T, E>`; `Box<T>`, `Vec<T>`, `String`, `str`, `Shared<T>`; `Mutex<T>`, `Atomic<T>`, `Task<T>`; plain and contracted function types; aggregate refinements and struct invariants; `#[linear]` structs; arrays and fields of any executable type |
+| Statements | `for` over ranges and collections; `loop`; labelled `break` and `continue`; `let` with patterns and `let … else`; `if let`, `while let`; `match` with binding, tuple, struct, or- and range patterns; `?` |
+| Expressions | tuple literals and fields; variant constructors; method calls; closures (`move` and call-scoped); string and byte-string literals as arguments; functional struct update |
+| Functions | generics with trait and `Fn` bounds and `const N: usize`, monomorphised; methods and `impl` blocks; traits with spec functions, laws as lemmas, default methods, supertraits; `partial fn` |
+| Ownership | path-disjoint loans of fields, elements, subslices, payloads and `Box` payloads with proved disjointness; static drops; linear values |
+| Specification | `Vec`, `String` and collection views; `Map<K, V>`, `Set<T>`; trait laws; lock and atomic invariants as refinements; contracts on function types and closures |
+| Effects | `alloc fs net time rand env thread`; the reclassified host table and the new `net` operations of ch. 01 §8.11; `print_bytes`, `eprint_bytes` |
+| Concurrency | stackful tasks (`spawn`, `join`, `detach`, `cancel`, `park`, `unpark`); closure-scoped `Mutex`; sequentially consistent integer atomics |
+| Library | `std` (prelude types, traits, `String`, collections, `fmt` builder, `utf8`, `task`, `sync`, `time`, `env`, `fs`, `net` wrappers), carried by the toolchain and verified with each program |
+| Targets | host effects on `arm64-apple-macos`, `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` |
+
+Excluded, each refused with a `not supported in 0.2: <feature>` diagnostic that names the
+feature (D-199): `dyn Trait`, `async`/`await`, returned or stored references, lifetimes,
+raw pointers, `trusted fn`, `extern fn`, floating point, `char`, `isize`, macros (including
+`format!` and derive macros beyond `Copy`, `Clone` and `Eq`), user `Drop` impls, associated
+types and constants, blanket impls, specialisation, mutable statics, borrowing scoped tasks,
+relaxed atomics, TLS servers, parameterised capabilities, host effects on Windows, generic or
+effectful C exports, mutual recursion, nested modules, build scripts and independently
+compiled libraries.
+
+## 2. Deliverables
+
+| Component | Deliverable |
+| --- | --- |
+| `makoto-core` | the additions of ch. 03 §6, with skip-if-default serialization and golden digests |
+| `makoto-syntax` | the grammar of ch. 01 §8.1–§8.2, Misogi formatting for it, the 0.2 unsupported codes |
+| `makoto-front` | generics and monomorphisation, traits and coherence, methods, payload enums and patterns, closures and defunctionalisation, path-disjoint loans, drop elaboration, linearity, the new effects, `partial`, lowering of every construct to 0.2 Core |
+| `makoto-validate` | the rules of ch. 03 §6.3, intrinsic schemas, the printer |
+| `ukehi` | rules version 2 (ch. 04 §9), the encoding of appendix A1 §11 |
+| `formal/lean`, `saniwa` | prelude version 2 and profile `saniwa/0.2`, with portfolio lemmas for lists, constructors and maps |
+| native profile | `makoto-linear/4` (appendix A3 §5), with its qualification |
+| `makoto-interp` | the semantics of ch. 03 §6.4: tasks with a seeded scheduler, the allocation oracle, the world file |
+| `makoto-cgen` | the layouts and lowering of ch. 05 §11.6; the host runtime with scheduler and context switch; recipes `/2` |
+| `ofuda`, `kamotsu` | manifest, policy and Ofuda fields of ch. 05 §11; the commands of §11.3; `emit-rust` |
+| `std` | the toolchain library, including `std::intrinsics` with every intrinsic contract |
+| frameworks | makoto-tokio, makoto-actix-web and makoto-serde-json at the acceptance level of §5 |
+
+## 3. Trusted base at 0.2
+
+The table of ch. 00 §4 applies with the S0 column grown as follows. Each item is named in
+the certificate (ch. 05 §11.5) or in the toolchain identity.
+
+| Component | 0.1 (S0) | 0.2 (S0) |
+| --- | --- | --- |
+| Front end | parse, resolve, type, ownership, lowering | also monomorphisation, trait resolution, closure conversion and defunctionalisation, drop elaboration, desugaring of `for`, `?`, methods and patterns |
+| Core semantics | sequential, total | also tasks, cells, the allocation oracle and divergence (ch. 03 §6.4) |
+| Ukehi | rules version 1 | rules version 2 |
+| Intrinsic contracts | console output, `read_byte`, `os_wipe` | the `std::intrinsics` module: heap, host and synchronisation contracts (D-181) |
+| Proof profiles | `makoto-linear/3`, `saniwa/0.1` prelude | `makoto-linear/4`, `saniwa/0.2` prelude version 2 |
+| Back end | restricted C11 emitter | also enum unions, heap layouts, drop glue, `Spawn` and `WithLock` lowering, 128-bit integers, `restrict` |
+| Runtime | `host_io.c`, OpenSSL, blst | also `host_net.c`, `rt_sched.c`, the context-switch assembly, and mimalloc on Linux |
+
+Not trusted: `std` and the framework packages, which are verified source; the `.proto`
+and codec generators, whose output is checked source; the interpreter's scheduler, which is
+a test oracle.
+
+## 4. Acceptance suite
+
+Seven packages MUST pass ordinary compiler checking, build with `kamotsu build --release`
+on `cc-macos-arm64/2` and on both Linux `/2` recipes, and pass `kamotsu verify`. The
+verifier policy is the strict built-in policy with `[capabilities] allow` set to the
+package's grant and, for `echo` only, `allow_partial = true`. The conventions of ch. 06 §4
+apply: harness `main`, positive and negative examples, `#[test]`s, and a rejection
+fixture checked with obligations regenerated.
+
+| # | Package | What is proved | Rejection fixture → expected refusal |
+| --- | --- | --- | --- |
+| 1 | `amount` — NZD amount codec (`parse(&str) -> Result<u128, AmountError>`, `format(u128, &mut [u8]) -> usize`) using a payload error enum, `?`, methods, `for` with `break`, string literals and `u128` | parse ∘ format is the identity on minor units; format ∘ parse is the identity on canonical strings; at most two decimals, no sign, no leading zeros, nonzero; no overflow | accept a leading `+` → `postcondition` open (canonical-string clause) |
+| 2 | `split` — in-place merge of two sorted halves of `&mut [u32]` through `&mut a[..m]`, `&mut a[m..]` and element loans | the result is sorted and a permutation of the input (multiset view by counting); both halves are disjoint | lend `&mut a[0..m + 1]` with `&mut a[m..n]` → `disjoint` open |
+| 3 | `sorted` — generic `insertion_sort<T: Ord>(&mut [T])` and `binary_search<T: Ord>(&[T], &T) -> Result<usize, usize>`, instantiated at `u64` and at a user struct `Key` whose `Ord` impl proves the four laws | sortedness and permutation; `Ok(i)` points at an equal element; `Err(i)` is the insertion point; generic code uses only the trait laws | weaken `Key::cmp`'s `ensures` → `impl_contract` open; delete the `le_trans` proof → static error `E0431` |
+| 4 | `router` — a `Vec` of routes holding a contracted `Handler` function type, handlers as functions and `move` closures, dispatch by method and path | every dispatched response satisfies `Handler`'s `ensures` (status in `100..600`, `content_length == body.len()`); an unmatched path yields 404 | coerce a handler that may return status 0 → `postcondition` open at the coercion span |
+| 5 | `kvstore` — `HashMap<String, Vec<u8>>` from `std` with get, put and delete, and a `Box`-linked undo list | each operation meets the `Map` view model; on allocation failure `put` returns `Err` and leaves the map unchanged; the undo list replays to the previous view | `vec_push` without `vec_try_reserve` → `precondition` open (`len < cap`) |
+| 6 | `fees` — the retail fee schedule over `u128` with `struct Schedule { … } invariant` (ascending tiers) | `payment_fee(u, c) = overage · (max(0, u + c − I) − max(0, u − I))`; additivity over splits; zero within the allowance; monotone tier selection; scheduled fee `= collected + waived` | compute the overage product in `u64` → `overflow` open |
+| 7 | `echo` — a `partial` `main` that listens on loopback (port from `ECHO_PORT`), spawns one task per connection, frames lines with makoto-net's `lines::frame`, counts connections in an `Atomic<u64>` and bytes in a `Mutex<Stats>` with invariant `sent ≤ received` | each connection task sends back exactly the framed lines it received, in order; the stats invariant holds; data-race freedom and mutex deadlock freedom by construction; partial correctness only | a lock body calling `os_send` → `E0702`; verifying with `allow_partial = false` → policy refusal |
+
+Gate-level tests, in addition to ch. 06 §4:
+
+| Tampering | MUST be refused by |
+| --- | --- |
+| an entry removed from or added to `intrinsics`, or a contract digest edited | verify step 4 (regenerated certificate differs) |
+| a runtime component digest edited, or `[runtime]` changed after release | verify step 4, and step 7 for the artifact |
+| a function removed from `partial` | verify step 4 |
+| a 0.2 certificate given to a 0.1 reader | strict decoder (unknown field) |
+| a 0.2 package with `proof_profile = "makoto-linear/3"` | `O0920` before any build step |
+
+Soundness regression fixtures. Unless marked *accepted*, each MUST NOT verify, at the
+stated point:
+
+| Fixture | MUST be refused by |
+| --- | --- |
+| S2-1 `match` on a borrowed enum that moves a non-Copy payload out | Shimenawa (`E0661`) |
+| S2-2 `f(&mut a[i], &mut a[j])` with no fact relating `i` and `j` | `disjoint` open |
+| S2-3 after `g(&mut a[0..2])`, asserting a fact about `a[1]` from before the call | `assert` open (the splice replaces `[0, 2)`); the same assertion about `a[3]` is *accepted* |
+| S2-4 Core with a `Proj::Variant(1)` not dominated by a `VariantCheck` (Core fixture) | validator `E0920` |
+| S2-5 a loop left by `break`, then asserting the negated loop condition | `assert` open (no `cond = false` on the break edge) |
+| S2-6 `continue` before the invariant is re-established | `invariant_preserved` open at the `continue` site |
+| S2-7 an impl method whose `requires` is stronger than the trait method's | `impl_contract` open |
+| S2-8 a closure coerced to a contracted function type whose `requires` is weaker than the closure needs | `precondition` open at the coercion span |
+| S2-9 a field write that breaks a struct invariant, restored by the next statement | `refinement` open at the first write |
+| S2-10 code that indexes a `Vec` after `try_push` without testing the result | `bounds` open |
+| S2-11 use of a `Box` after it is moved; a `Drop` of a moved place (Core fixture) | Shimenawa; validator `E0923` |
+| S2-12 `&mut v` and `&v[0]` in one argument list | Shimenawa (`E0660`) |
+| S2-13 a lock body with effect `net`; a lock body that breaks the content's refinement | `E0702`; `refinement` open in the body |
+| S2-14 `spawn` of a closure that captures `&x` | `E0703`; and Core `Spawn` with a loan argument → validator `E0924` |
+| S2-15 a total function calling a `partial fn`; a `loop` without `decreases` in a total function | `E0738`; `E0737` |
+| S2-16 assuming `os_recv` filled the buffer: asserting `out[n-1]` equals a sent byte | `assert` open |
+| S2-17 `u128` multiplication without a range fact; the same with `*%` | `overflow` open; *accepted* |
+| S2-18 two `os_env_get` reads of one name asserted equal; the same through `env::snapshot` | `assert` open; *accepted* |
+| S2-19 `f` calls `g` through a function value and `g` calls `f` | `E0910` (cycle) |
+| S2-20 a value moved on one branch and live on the other, run natively under `--sanitize` | *accepted*, with no sanitizer report (static drop elaboration) |
+| S2-21 a write through `Shared<T>`: `&mut *s` | Shimenawa (`E0662`); validator `E0927` |
+| S2-22 the seven 0.1 acceptance packages and `libraries/norito` under the 0.2 front end | *accepted*, with Core digests byte-identical to those of the 0.1 front end |
+| S2-23 an atomic store of a value outside the atomic's refinement | `refinement` open |
+| S2-24 a fact about a `Mutex` content carried past the `WithLock` | `assert` open (the content has no logical value outside the body) |
+| S2-25 a linear `TcpStream` that goes out of scope on an error path | `E0665` |
+| S2-26 polymorphic recursion `f<T>` calling `f<Vec<T>>` | `E0419` |
+| S2-27 a forged handle `os_recv(12345, …)` in a native test | *accepted* by the compiler; at run time the call returns `-EBADF` |
+
+## 5. Framework packages
+
+Each framework package is ordinary verified Makoto in its own repository (D-190). It MUST
+pass `kamotsu check` and `kamotsu test --native` on both host targets, and its examples
+MUST meet the strict example minima.
+
+| Package | Repository | Acceptance |
+| --- | --- | --- |
+| `tokio` | soramitsu/makoto-tokio | `mpsc` FIFO and no loss (each sent value received at most once, by linearity, and in order); `oneshot`; `Semaphore` permits linear and never above the bound (lock invariant); `JoinSet`; `select` over two channels and a deadline; `TcpListener`/`TcpStream` wrappers whose `close` consumes them; a 10,000-task spawn-and-join test with seeds 0 to 15 in the interpreter |
+| `actix_web` | soramitsu/makoto-actix-web | HTTP/1.1 request parsing proved total and bounded (header count, line length, body limit), with the parser's accept set specified; response writer `Content-Length` equal to the body length; router matching proved deterministic (first match in declaration order); JSON extractor with a size limit; CORS and default-header middleware; native keep-alive test against a reference client |
+| `serde_json` | soramitsu/makoto-serde-json | tokenizer total and bounded by depth and size; exact-object decoding rejects unknown and duplicate keys; numbers as `u64`, `i64`, `u128` or decimal strings, never floats; canonical writer (sorted keys) proved to round-trip the value tree |
+
+## 6. Performance gate
+
+"At least as fast as the Rust it replaces" is a gate on **replacing a service**, not on a
+language release. On one Linux x86-64 host, with the Makoto `/2` release build against the
+Rust release build of the same function and the same worker count:
+
+| Benchmark | Threshold |
+| --- | --- |
+| P1 HTTP/1.1 keep-alive, 64 connections, `GET /healthz` and a 1 KiB JSON echo route | throughput ≥ 1.00× actix-web 4; p99 latency ≤ 1.10× |
+| P2 decode, validate and canonically re-encode the services' DTO corpus | ≥ 1.00× serde_json |
+| P3 Ed25519 verify, AES-256-GCM over 64 KiB chunks, SHA-256 and HMAC-SHA-256 | ≥ 1.00× the services' crates (aws-lc-rs, RustCrypto) |
+| P4 fee reconciliation over 10⁶ synthetic receipts | ≥ 1.00× |
+| P5 resident memory with 10,000 idle keep-alive connections | ≤ 2.0× |
+
+A service is replaced only when its port meets every threshold that applies to it and
+replays the conformance corpus of D-198.
+
+## 7. Definition of done
+
+1. `cargo build --workspace` and `cargo test --workspace` pass with no warnings.
+2. The Lean project builds for both preludes, and the forbidden-token check passes.
+3. Fixture S2-22: the ch. 06 suite and `libraries/norito` pass under the 0.2 toolchain,
+   with byte-identical Core digests.
+4. The seven packages of §4 pass checking, release build on the three host recipes, and
+   verification. Every rejection fixture, gate-level test and soundness fixture is refused
+   at the stated point.
+5. `kamotsu test --native` agrees with the interpreter on every admitted test and example,
+   for scheduler seeds 0 to 15. `kvstore` passes with allocation failure injected at every
+   allocation index of its tests.
+6. `kamotsu test --native --sanitize` (AddressSanitizer and ThreadSanitizer builds) is
+   clean on every acceptance package.
+7. Two release builds of `echo` on each Linux recipe are byte-identical.
+8. Every trusted-component change has passed the AGENTS.md native-proof qualification:
+   supported goal, false goal, malformed evidence, and a build-and-verify round trip with
+   Lean hidden, under `makoto-linear/4`; the gate list of AGENTS.md; and
+   `core_witness.py --candidate-core` with an updated `AUDITED_CORE_DIGEST`.
+9. Every library under `libraries/` that called a host operation has migrated from `uses
+   io` to the effects of ch. 01 §8.11 and passes `kamotsu check`. Before 0.2 these
+   libraries were refused with `U0006`.
+10. The framework packages meet §5.
+11. Tool output and documentation satisfy the wording rules of ch. 00 §3 and ch. 05 §11.5.
+
+## 8. Known limits of 0.2, stated for the record
+
+- Stage S0, with a larger base than 0.1 (§3). An error in monomorphisation, closure
+  conversion or drop elaboration would produce a certificate over the wrong program. The
+  mitigations are those of ch. 06 §6, plus the instance names in Core, sanitizer builds and
+  the S2 fixtures. S1 must cover the 0.2 Core (Q-9).
+- Generic code is verified at each instance. A generic library function is checked only
+  where it is instantiated, so its own tests must instantiate it.
+- Without returned references, lookups copy or use closure-scoped access. Some Rust idioms
+  cost a copy or a restructuring.
+- For a concurrent program, the claim covers every interleaving the runtime permits.
+  Channel and join deadlocks, starvation and fairness are not claimed. A partial program
+  is claimed partially correct only.
+- Intrinsic contracts describe the shape of each call, never the world. The behaviour of
+  peers, files and clocks is input, and a property that depends on it must be checked by
+  the program.
+- Crypto host operations are uninterpreted. The Makoto crypto libraries remain development
+  implementations until their timing behaviour, memory wiping and test vectors are
+  qualified.
+- No TLS server and no host effects on Windows. Tasks do not migrate between workers.
+- Performance parity for crypto kernels (P3) depends on back-end instruction kernels (ch. 05
+  §7.3) and is the gate most likely to fail.
