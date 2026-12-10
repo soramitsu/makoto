@@ -1,0 +1,68 @@
+// Proposed soundness fixture S2-40 (beyond kotowari/09-services.md §4; ch. 03 §6.2 static
+// drop elaboration; plan §6 risk "drop on every exit path including `?` and `break`"):
+// affine `Vec`s live at a `?` exit and at a `break`, built natively with
+// AddressSanitizer. Static drop elaboration must drop `v` on the `?` exit and `w` on the
+// `break` exit, exactly once each.
+//
+// An unsound elaboration that drops only at the normal end of a scope leaks on both exits
+// (LeakSanitizer); one that also drops at the end of the scope after an early exit frees
+// twice (AddressSanitizer). Neither is visible to a proof.
+//
+// Required: accepted (`check`, `test`, `test --native --sanitize`), with no sanitizer
+// report.
+
+fn parse_len(n: u64) -> Result<u64, u8> {
+    if n > 4 {
+        Err(1)
+    } else {
+        Ok(n)
+    }
+}
+
+fn fill(n: u64) -> Result<u64, u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    if vec_try_reserve(&mut v, 8) {
+        vec_push(&mut v, 1);
+    }
+    let k: u64 = parse_len(n)?;
+    Ok(k)
+}
+
+fn scan(n: u64) -> u64
+    uses alloc
+{
+    let mut i: u64 = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        let mut w: Vec<u8> = vec_new();
+        if vec_try_reserve(&mut w, 2) {
+            vec_push(&mut w, 2);
+        }
+        if i == 2 {
+            break;
+        }
+        i = i + 1;
+    }
+    i
+}
+
+#[test]
+fn early_exits_release_storage()
+    uses alloc
+{
+    let a = fill(9);
+    let b = fill(1);
+    let c: u64 = scan(5);
+}
+
+fn main()
+    uses alloc
+{
+    let a = fill(9);
+    let b = fill(1);
+    let c: u64 = scan(5);
+}
