@@ -1,0 +1,157 @@
+/// A request handler: any status in `100..600`, and a `Content-Length` equal to the body
+/// length.
+type Handler = fn(req: &Request) -> Response
+    uses alloc
+    ensures 100 <= result.status && result.status < 600
+    ensures result.content_length == result.body.len();
+
+struct Route {
+    method: u8,
+    path: Vec<u8>,
+    handler: Handler,
+}
+
+struct Router {
+    routes: Vec<Route>,
+}
+
+/// The response for an unmatched request. It allocates nothing, so it cannot fail.
+fn not_found() -> Response
+    ensures result.status == 404 && result.content_length == 0 && result.body.len() == 0
+{
+    Response { status: 404, content_length: 0, body: vec_new() }
+}
+
+/// A response with `text` as its body, or an empty 503 when the body cannot be allocated.
+fn respond(status: u16, text: &[u8]) -> Response
+    uses alloc
+    requires 100 <= status && status < 600
+    ensures result.status == status || result.status == 503
+    ensures 100 <= result.status && result.status < 600
+    ensures result.content_length == result.body.len()
+    ensures result.body.len() <= text.len()
+{
+    let mut body: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut body, text.len()) {
+        return Response { status: 503, content_length: 0, body: body };
+    }
+    vec_extend_from_slice(&mut body, &text);
+    let n: usize = body.len();
+    Response { status: status, content_length: n, body: body }
+}
+
+/// `a` and `b` hold the same bytes.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool
+    ensures result == (a@ == b@)
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len()
+        invariant a.len() == b.len() && forall |k in 0..i| a[k] == b[k]
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// A copy of `b` in a fresh vector.
+fn bytes(b: &[u8]) -> Result<Vec<u8>, AllocError>
+    uses alloc
+    ensures is_ok(result) ==> unwrap_spec(result)@ == b@
+{
+    let mut v: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut v, b.len()) {
+        return Err(AllocError);
+    }
+    vec_extend_from_slice(&mut v, &b);
+    Ok(v)
+}
+
+pub fn request(method: u8, path: &[u8]) -> Result<Request, AllocError> {
+    let p: Vec<u8> = bytes(&path)?;
+    Ok(Request { method: method, path: p, body: vec_new() })
+}
+
+/// Calls a handler through its function value.
+// SPEC-QUESTION: ch. 01 §8.8 admits "a local or parameter of function type" in callee
+// position; this calls a reference parameter `h: &Handler` (the handler stays in the table).
+fn invoke(h: &Handler, req: &Request) -> Response
+    uses alloc
+    ensures 100 <= result.status && result.status < 600
+    ensures result.content_length == result.body.len()
+{
+    h(&req)
+}
+
+/// Appends a route. On allocation failure the table is unchanged.
+fn add(r: &mut Router, method: u8, path: &[u8], h: Handler) -> Result<(), AllocError>
+    uses alloc
+    ensures is_ok(result) ==> r.routes.len() == old(r).routes.len() + 1
+        && r.routes[old(r).routes.len()].method == method
+        && r.routes[old(r).routes.len()].path@ == path@
+    ensures is_err(result) ==> r.routes.len() == old(r).routes.len()
+    ensures forall |k in 0..old(r).routes.len()| r.routes[k].method == old(r).routes[k].method
+        && r.routes[k].path@ == old(r).routes[k].path@
+{
+    let p: Vec<u8> = bytes(&path)?;
+    if !vec_try_reserve(&mut r.routes, 1) {
+        return Err(AllocError);
+    }
+    vec_push(&mut r.routes, Route { method: method, path: p, handler: h });
+    Ok(())
+}
+
+/// Runs the first route whose method and path match; 404 when none does.
+fn dispatch(r: &Router, req: &Request) -> Response
+    uses alloc
+    ensures 100 <= result.status && result.status < 600
+    ensures result.content_length == result.body.len()
+    ensures (forall |k in 0..r.routes.len()| !(r.routes[k].method == req.method && r.routes[k].path@ == req.path@))
+        ==> result.status == 404
+{
+    let n: usize = r.routes.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == r.routes.len()
+        invariant forall |k in 0..i| !(r.routes[k].method == req.method && r.routes[k].path@ == req.path@)
+        decreases n - i
+    {
+        if r.routes[i].method == req.method && same_bytes(&r.routes[i].path, &req.path) {
+            return invoke(&r.routes[i].handler, &req);
+        }
+        i = i + 1;
+    }
+    not_found()
+}
+
+/// The health check, as a function item.
+fn health(req: &Request) -> Response
+    uses alloc
+    ensures 100 <= result.status && result.status < 600
+    ensures result.content_length == result.body.len()
+{
+    respond(200, b"ok")
+}
+
+pub fn serve(req: &Request) -> Response {
+    let mut r: Router = Router { routes: vec_new() };
+    let health_handler: Handler = health;
+    let added = add(&mut r, GET, &HEALTH, health_handler);
+    let code: u16 = 418;
+    let teapot: Handler = move |q: &Request| -> Response
+        uses alloc
+        ensures 100 <= result.status && result.status < 600 && result.body.len() <= 64
+        ensures result.content_length == result.body.len()
+    {
+        if 100 <= code && code < 600 {
+            respond(code, b"I'm a teapot")
+        } else {
+            respond(500, b"bad status")
+        }
+    };
+    let added_too = add(&mut r, GET, &TEAPOT, teapot);
+    dispatch(&r, &req)
+}

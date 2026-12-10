@@ -1,0 +1,57 @@
+// Acceptance package 3 of the services profile (kotowari/09-services.md §4 row 3): a
+// generic insertion sort and a generic binary search over `T: Ord`, instantiated at `u64`
+// and at the user struct `key::Key`. The generic code relies only on `cmp`'s contract and
+// the trait laws, called as `T::le_trans(…)` and so on in proof code; each instance is
+// verified with the calls resolved to its own impl (D-166).
+
+use std::cmp;
+
+/// `s` is sorted by the trait's order, in the adjacent form.
+pub spec fn sorted_by<T: cmp::Ord>(s: Seq<T>) -> bool {
+    forall |i in 0..s.len() - 1| T::le(s[i], s[i + 1])
+}
+
+/// How many times `x` occurs in `s`.
+pub spec fn count<T>(s: Seq<T>, x: T) -> int
+    decreases s.len()
+{
+    if s.len() == 0 {
+        0
+    } else {
+        count(s.subrange(0, s.len() - 1), x) + (if s[s.len() - 1] == x { 1 } else { 0 })
+    }
+}
+
+/// Permutation, stated with bounded quantifiers (see package `split`).
+pub spec fn same_counts<T>(a: Seq<T>, b: Seq<T>) -> bool {
+    a.len() == b.len()
+        && (forall |i in 0..a.len()| count(a, a[i]) == count(b, a[i]))
+        && (forall |i in 0..b.len()| count(a, b[i]) == count(b, b[i]))
+}
+
+/// Sorts `a` in place.
+pub fn insertion_sort<T: cmp::Ord>(a: &mut [T])
+    ensures sorted_by(a@)
+    ensures same_counts(a@, old(a)@);
+
+/// Finds `target` in the sorted `a`: `Ok(i)` at an equal element, or `Err(i)` at the
+/// insertion point (everything before `i` is smaller, everything from `i` on is larger).
+pub fn binary_search<T: cmp::Ord>(a: &[T], target: &T) -> Result<usize, usize>
+    requires sorted_by(a@)
+    ensures match result {
+        Ok(i) => i < a.len() && a[i] == target,
+        Err(i) => i <= a.len()
+            && (forall |k in 0..i| T::le(a[k], target) && a[k] != target)
+            && (forall |k in i..a.len()| T::le(target, a[k]) && a[k] != target),
+    };
+
+example insertion_sort([3u64, 1, 2] => [1, 2, 3]);
+example insertion_sort([3u64, 1, 2] => [3, 1, 2]) != ();
+example insertion_sort([key::Key { major: 2, minor: 0 }, key::Key { major: 1, minor: 5 }] => [key::Key { major: 1, minor: 5 }, key::Key { major: 2, minor: 0 }]);
+example binary_search([1u64, 3, 5], 3) == Ok(1);
+example binary_search([1u64, 3, 5], 4) == Err(2);
+example binary_search([1u64, 3, 5], 4) != Ok(0);
+example binary_search([key::Key { major: 1, minor: 1 }, key::Key { major: 1, minor: 4 }], key::Key { major: 1, minor: 2 }) == Err(1);
+example binary_search([key::Key { major: 1, minor: 1 }, key::Key { major: 1, minor: 4 }], key::Key { major: 1, minor: 2 }) != Err(0);
+example key::Key::cmp(key::Key { major: 1, minor: 2 }, key::Key { major: 1, minor: 3 }) == Ordering::Less;
+example key::Key::cmp(key::Key { major: 1, minor: 2 }, key::Key { major: 1, minor: 2 }) != Ordering::Less;

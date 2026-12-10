@@ -1,0 +1,119 @@
+// Acceptance package 1 of the services profile (kotowari/09-services.md §4 row 1): an NZD
+// amount codec. An amount is a count of minor units (cents) in `u128`. The text form is
+// decimal with at most two decimals, no sign, no leading zeros and a nonzero value;
+// `format` writes the canonical form, with exactly two decimals.
+//
+// Exercised: a payload error enum, `?`, methods, `for` with `break`, string literals as
+// arguments, subslice loans and `u128`.
+
+/// Why a string is not an amount.
+#[derive(Copy)]
+pub enum AmountError {
+    Empty,
+    BadByte(usize),
+    LeadingZero,
+    TooManyDecimals,
+    Zero,
+    Overflow,
+}
+
+impl AmountError {
+    /// A stable numeric code for logs and foreign callers.
+    pub fn code(&self) -> u8
+        ensures 1 <= result && result <= 6;
+}
+
+pub spec fn is_digit(b: u8) -> bool {
+    48 <= b && b <= 57
+}
+
+/// Every byte of `s[lo..hi)` is an ASCII digit.
+pub spec fn digits_in(s: Seq<u8>, lo: int, hi: int) -> bool {
+    forall |i in lo..hi| is_digit(s[i])
+}
+
+/// The value of the decimal digits `s[lo..hi)`.
+pub spec fn dec(s: Seq<u8>, lo: int, hi: int) -> int
+    decreases hi - lo
+{
+    if hi <= lo { 0 } else { dec(s, lo, hi - 1) * 10 + (s[hi - 1] - 48) }
+}
+
+/// The length of the run of digits at the start of `s.subrange(0, n)`.
+pub spec fn run(s: Seq<u8>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if run(s, n - 1) == n - 1 && is_digit(s[n - 1]) {
+        n
+    } else {
+        run(s, n - 1)
+    }
+}
+
+/// An integer part without leading zeros, then optionally `.` and one or two digits.
+pub spec fn well_formed(s: Seq<u8>) -> bool {
+    let p = run(s, s.len());
+    1 <= p
+        && (s[0] != 48 || p == 1)
+        && (p == s.len()
+            || (s[p] == 46 && p + 2 <= s.len() && s.len() <= p + 3 && digits_in(s, p + 1, s.len())))
+}
+
+/// The minor units a well-formed string denotes.
+pub spec fn amount(s: Seq<u8>) -> int {
+    let p = run(s, s.len());
+    let f = s.len() - p - 1;
+    dec(s, 0, p) * 100 + (if f <= 0 { 0 } else if f == 1 { dec(s, p + 1, s.len()) * 10 } else { dec(s, p + 1, s.len()) })
+}
+
+/// The strings `parse` accepts.
+pub spec fn accepted(s: Seq<u8>) -> bool {
+    well_formed(s) && 0 < amount(s) && amount(s) <= 340282366920938463463374607431768211455
+}
+
+/// The strings `format` writes: accepted, with exactly two decimals.
+pub spec fn canonical(s: Seq<u8>) -> bool {
+    accepted(s) && s.len() == run(s, s.len()) + 3
+}
+
+/// The number of decimal digits of `n >= 0`.
+pub spec fn width(n: int) -> int
+    decreases n
+{
+    if n < 10 { 1 } else { width(n / 10) + 1 }
+}
+
+/// Parses an amount. Clause 1: every accepted string parses to its amount. Clause 2 (the
+/// accept-set clause: at most two decimals, no sign, no leading zeros, nonzero, no
+/// overflow): nothing else parses.
+pub fn parse(s: &str) -> Result<u128, AmountError>
+    ensures accepted(s@) ==> is_ok(result) && unwrap_spec(result) == amount(s@)
+    ensures is_ok(result) ==> accepted(s@);
+
+/// Writes the canonical form of `m` at the start of `out` and returns its length.
+pub fn format(m: u128, out: &mut [u8]) -> usize
+    requires 0 < m && (40 <= out.len() || width(m / 100) + 3 <= out.len())
+    ensures result == width(m / 100) + 3
+    ensures canonical(out@.subrange(0, result))
+    ensures amount(out@.subrange(0, result)) == m
+    ensures result <= 40
+    ensures out@.subrange(result, out.len()) == old(out)@.subrange(result, out.len());
+
+example parse("12.50") == Ok(1250);
+example parse("7") == Ok(700);
+example parse("0.05") == Ok(5);
+example parse("3.5") == Ok(350);
+example parse("") == Err(AmountError::Empty);
+example parse("012") == Err(AmountError::LeadingZero);
+example parse("1.234") == Err(AmountError::TooManyDecimals);
+example parse("0.00") == Err(AmountError::Zero);
+example parse("1x") == Err(AmountError::BadByte(1));
+example parse("+5") != Ok(500);
+example parse("1.5") != Ok(15);
+example format(1250, [0, 0, 0, 0, 0] => [49, 50, 46, 53, 48]) == 5;
+example format(5, [0, 0, 0, 0, 9] => [48, 46, 48, 53, 9]) == 4;
+example format(700, [0, 0, 0, 0] => [55, 46, 48, 48]) != 3;
+example AmountError::code(AmountError::Zero) == 5;
+example AmountError::code(AmountError::BadByte(3)) != 1;

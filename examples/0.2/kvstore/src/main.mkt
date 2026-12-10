@@ -1,0 +1,92 @@
+mod kvstore;
+
+use kvstore::delete;
+use kvstore::get;
+use kvstore::new;
+use kvstore::put;
+use kvstore::undo;
+
+/// Prints the value of `key`, or `-` when absent or when the copy cannot be allocated.
+fn show(s: &kvstore::Store, key: &str) -> usize
+    uses io, alloc
+{
+    match get(&s, &key) {
+        Ok(Some(v)) => {
+            print_bytes(&v);
+            println();
+            v.len()
+        }
+        Ok(None) => {
+            print_str("-");
+            println();
+            0
+        }
+        Err(_) => {
+            print_str("out of memory");
+            println();
+            0
+        }
+    }
+}
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut s = new();
+    let a = put(&mut s, "colour", b"red");
+    let b = put(&mut s, "colour", b"green");
+    let shown: usize = show(&s, "colour");
+    let c = delete(&mut s, "colour");
+    let gone: usize = show(&s, "colour");
+    let d = undo(&mut s);
+    let back: usize = show(&s, "colour");
+    if shown == 5 && gone == 0 && back == 5 {
+        0
+    } else {
+        1
+    }
+}
+
+#[test]
+fn put_then_get_returns_the_value()
+    uses alloc
+{
+    let mut s = new();
+    match put(&mut s, "k", b"v") {
+        Ok(()) => {
+            match get(&s, "k") {
+                Ok(r) => assert r == Some([118]),
+                Err(_) => {}
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+#[test]
+fn undo_restores_the_previous_view()
+    uses alloc
+{
+    let mut s = new();
+    let first = put(&mut s, "k", b"1");
+    match put(&mut s, "k", b"2") {
+        Ok(()) => {
+            match undo(&mut s) {
+                Ok(done) => assert done,
+                Err(_) => {}
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+#[test]
+fn delete_of_an_absent_key_reports_false()
+    uses alloc
+{
+    let mut s = new();
+    match delete(&mut s, "nothing") {
+        Ok(was) => assert !was,
+        Err(_) => {}
+    }
+}

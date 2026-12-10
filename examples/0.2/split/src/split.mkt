@@ -1,0 +1,77 @@
+/// Exchanges two cells.
+fn swap(x: &mut u32, y: &mut u32)
+    ensures x == old(y) && y == old(x)
+{
+    let t: u32 = x;
+    x = y;
+    y = t;
+}
+
+/// Moves `r[0]` right until `r` is sorted (insertion of one element). The new head is the
+/// smaller of the old first two elements.
+fn sink(r: &mut [u32])
+    requires r.len() >= 1 && sorted_from(r@, 1, r.len())
+    ensures sorted_from(r@, 0, r.len())
+    ensures r[0] == old(r)[0] || (old(r).len() >= 2 && r[0] == old(r)[1])
+    ensures forall |x: u32| count(r@, x) == count(old(r)@, x)
+{
+    for k in 1..r.len()
+        invariant sorted_from(r@, 0, k) && sorted_from(r@, k, r.len())
+        invariant k >= 2 ==> r[k - 2] <= r[k]
+        invariant r[0] == old(r)[0] || (old(r).len() >= 2 && r[0] == old(r)[1])
+        invariant forall |x: u32| count(r@, x) == count(old(r)@, x)
+    {
+        if r[k - 1] <= r[k] {
+            break;
+        }
+        ghost let before = r@;
+        swap(&mut r[k - 1], &mut r[k]);
+        proof {
+            count_swap_all(before, k - 1, k);
+            sorted_swap_step(before, k);
+        }
+    }
+}
+
+/// Merges two sorted slices so that every element of `left` is at most every element of
+/// `right`, keeping both sorted.
+fn merge_halves(left: &mut [u32], right: &mut [u32])
+    requires sorted_from(left@, 0, left.len()) && sorted_from(right@, 0, right.len())
+    ensures sorted_from(left@, 0, left.len()) && sorted_from(right@, 0, right.len())
+    ensures left.len() == 0 || right.len() == 0 || left[left.len() - 1] <= right[0]
+    ensures forall |x: u32| count(left@, x) + count(right@, x) == count(old(left)@, x) + count(old(right)@, x)
+{
+    if right.len() == 0 {
+        return;
+    }
+    for i in 0..left.len()
+        invariant sorted_from(left@, 0, left.len()) && sorted_from(right@, 0, right.len())
+        invariant i == 0 || left[i - 1] <= right[0]
+        invariant forall |x: u32| count(left@, x) + count(right@, x) == count(old(left)@, x) + count(old(right)@, x)
+    {
+        if left[i] > right[0] {
+            ghost let l0 = left@;
+            ghost let r0 = right@;
+            swap(&mut left[i], &mut right[0]);
+            proof {
+                sorted_update(l0, 0, l0.len(), i, r0[0]);
+                sorted_outside_update(r0, 1, r0.len(), 0, l0[i]);
+                count_exchange_all(l0, r0, i);
+            }
+            sink(&mut right);
+        }
+    }
+}
+
+pub fn merge(a: &mut [u32], m: usize) {
+    ghost let before = a@;
+    merge_halves(&mut a[0..m], &mut a[m..a.len()]);
+    proof {
+        count_concat_all(a@.subrange(0, m), a@.subrange(m, a.len()));
+        count_concat_all(before.subrange(0, m), before.subrange(m, before.len()));
+        assert a@ == a@.subrange(0, m).concat(a@.subrange(m, a.len()));
+        assert before == before.subrange(0, m).concat(before.subrange(m, before.len()));
+        counts_to_same(a@, before);
+        sorted_concat(a@.subrange(0, m), a@.subrange(m, a.len()));
+    }
+}
