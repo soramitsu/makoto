@@ -230,3 +230,139 @@ fn an_input_loop_needs_to_decrease_even_when_eof_never_arrives() {
         refused.summary()
     );
 }
+
+const READER: &str = r#"
+pub fn next_byte() -> u32 uses io {
+    match read_byte() { Some(b) => b as u32, None => 256u32 }
+}
+"#;
+
+fn reader_program(main: &str) -> makoto_core::Program {
+    let source = format!("{READER}\n{main}");
+    let options = makoto_front::Options {
+        package: "input".into(),
+        granted: None,
+    };
+    makoto_front::check_package(&[("src/main.mkt", source.as_bytes())], &options)
+        .unwrap()
+        .program
+}
+
+#[test]
+fn stdin_fast_path_is_scoped_to_standalone_entries_without_external_host_calls() {
+    use makoto_cgen::{Mode, emit_c, emit_library, emit_test_suite};
+    let ordinary = reader_program("fn main() uses io { let b = next_byte(); }");
+    let host = reader_program(
+        r#"fn main() uses io {
+        let mut name = [0u8; 8];
+        let n = os_arg(0, &mut name);
+        let b = next_byte();
+    }"#,
+    );
+    let modules = ["main".to_string()].into_iter().collect();
+    for mode in [Mode::Checked, Mode::Release] {
+        assert!(emit_c(&ordinary, mode).unwrap().contains("getc_unlocked"));
+        let library = emit_library(&ordinary, mode, &modules, false).unwrap();
+        assert!(!library.contains("getc_unlocked"));
+        assert!(library.contains("fgetc(stdin)"));
+    }
+    let external = emit_c(&host, Mode::Checked).unwrap();
+    let harness = emit_test_suite(&ordinary, &[ordinary.entry.unwrap()]).unwrap();
+    for borrowed in [external, harness] {
+        assert!(!borrowed.contains("getc_unlocked"));
+        assert!(borrowed.contains("fgetc(stdin)"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn compiled_reads_preserve_stream_position_refills_and_repeated_eof() {
+    use makoto_cgen::{Mode, emit_c, emit_library_pair};
+    let p = reader_program(
+        r#"fn main() -> u8 uses io {
+        let mut count = 0u32;
+        let mut hash = 0u32;
+        while count < 200000u32 invariant count <= 200000u32 decreases 200000u32 - count {
+            let b = next_byte();
+            if b == 256 {
+                print_uint(count as u64); println();
+                print_uint(hash as u64); println();
+                print_uint(next_byte() as u64); println();
+                return 37;
+            }
+            hash = (hash *% 257u32) +% b;
+            count += 1;
+        }
+        1
+    }"#,
+    );
+    let host = r#"
+#include "reader.h"
+#include <stdio.h>
+int main(void) {
+    static char buffer[37];
+    if (setvbuf(stdin, buffer, _IOFBF, sizeof buffer)) return 1;
+    for (unsigned i=0; i<131089; ++i) {
+        unsigned expected = (i*151 + (i>>8)) & 255;
+        // The host and two successive calls into the library share one FILE position.
+        int actual = i%3==0 ? fgetc(stdin) : (int)makoto_5input_4main_next_byte();
+        if (actual != (int)expected) return 2;
+    }
+    if (makoto_5input_4main_next_byte()!=256 || fgetc(stdin)!=EOF || !feof(stdin)) return 3;
+    if (makoto_5input_4main_next_byte()!=256 || ferror(stdin)) return 4;
+    // Pushing a byte back clears EOF. A subsequent host seek restores normal reading.
+    if (ungetc(255,stdin)!=255 || makoto_5input_4main_next_byte()!=255) return 5;
+    if (fseek(stdin,1,SEEK_SET) || makoto_5input_4main_next_byte()!=151) return 6;
+    return 0;
+}
+"#;
+    let dir = Dir::new("compiled-input");
+    let file = dir.path().join("data");
+    let bytes: Vec<u8> = (0u32..131089).map(|i| (i * 151 + (i >> 8)) as u8).collect();
+    let hash = bytes
+        .iter()
+        .fold(0u32, |h, b| h.wrapping_mul(257).wrapping_add(u32::from(*b)));
+    fs::write(&file, &bytes).unwrap();
+    fs::write(dir.path().join("reader_host.c"), host).unwrap();
+    let modules = ["main".to_string()].into_iter().collect();
+    for mode in [Mode::Checked, Mode::Release] {
+        let (c, header) = emit_library_pair(&p, mode, &modules).unwrap();
+        fs::write(dir.path().join("reader.c"), c).unwrap();
+        fs::write(dir.path().join("reader.h"), header).unwrap();
+        fs::write(dir.path().join("app.c"), emit_c(&p, mode).unwrap()).unwrap();
+        for (name, sources) in [
+            ("app", &["app.c"][..]),
+            ("host", &["reader.c", "reader_host.c"][..]),
+        ] {
+            let cc = Command::new("cc")
+                .current_dir(dir.path())
+                .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+                .args(sources)
+                .args(["-o", name])
+                .output()
+                .unwrap();
+            assert!(
+                cc.status.success(),
+                "{}",
+                String::from_utf8_lossy(&cc.stderr)
+            );
+            let exe = dir.path().join(name);
+            let out = Command::new(&exe)
+                .stdin(fs::File::open(&file).unwrap())
+                .output()
+                .unwrap();
+            if name == "app" {
+                assert_eq!(out.status.code(), Some(37), "{mode:?} {out:?}");
+                assert_eq!(
+                    out.stdout,
+                    format!("{}\n{hash}\n256\n", bytes.len()).as_bytes()
+                );
+                let empty = Command::new(exe).stdin(Stdio::null()).output().unwrap();
+                assert_eq!(empty.status.code(), Some(37));
+                assert_eq!(empty.stdout, b"0\n0\n256\n");
+            } else {
+                assert!(out.status.success(), "{mode:?} {out:?}");
+            }
+        }
+    }
+}

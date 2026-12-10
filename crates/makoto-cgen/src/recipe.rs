@@ -56,6 +56,7 @@ const HEADERS: &[&str] = &[
     "string.h",
 ];
 const IMPORTS: &[&str] = &[
+    "___srget",
     "___stderrp",
     "___stdinp",
     "___stdoutp",
@@ -66,8 +67,10 @@ const IMPORTS: &[&str] = &[
     "_ferror",
     "_fflush",
     "_fgetc",
+    "_flockfile",
     "_fputs",
     "_free",
+    "_funlockfile",
     "_fwrite",
     "_memcpy",
     "_memmove",
@@ -821,6 +824,7 @@ fn check_translation_unit(source: &str) -> Result<(), Diagnostics> {
         rest = rest.strip_prefix(include_str!("unroll.h")).unwrap_or(rest);
         rest = rest.strip_prefix(crate::integer::PRODUCT_PRELUDE).unwrap_or(rest);
         rest = rest.strip_prefix(crate::integer::SUM_PRELUDE).unwrap_or(rest);
+        rest = rest.strip_prefix(crate::emit::OWNED_STDIN).unwrap_or(rest);
         rest = rest.strip_prefix(crate::emit::LOCAL_DECLARATIONS).unwrap_or(rest);
         rest = rest.strip_prefix('\n').unwrap_or(rest);
         let rest = rest
@@ -1651,6 +1655,9 @@ mod tests {
             assert!(check_translation_unit(&unit.replace("__arm64__", "__OTHER__")).is_err());
         }
         assert!(check_translation_unit(&prelude.replacen("mk_utf8_scalar", "other", 1)).is_err());
+        let owned_stdin = format!("{}\n{}", crate::emit::HEADER, crate::emit::OWNED_STDIN);
+        check_translation_unit(&owned_stdin).unwrap();
+        assert!(check_translation_unit(&owned_stdin.replace("flockfile(stdin)", "flockfile(stdout)")).is_err());
         let sha256 = include_str!("sha256.c");
         for before in ["", include_str!("crc16.c")] {
             let unit = format!("{}\n{before}{sha256}\n", crate::emit::HEADER);

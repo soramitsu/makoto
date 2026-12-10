@@ -10,20 +10,25 @@ pub(crate) struct Scan {
 }
 
 pub(crate) enum Predicate {
+    ByteGroup(ByteTest),
+    FirstHit { op: BinOp, threshold: String },
+}
+
+pub(crate) enum ByteTest {
     HighBitSet,
     HighBitClear,
     NotEqual(u8),
-    Equal(String),
-    FirstMismatch(String),
+    Equal,
+    FirstMismatch,
 }
 
-impl Predicate {
+impl ByteTest {
     /// Nonzero if any byte in these words takes the branch, on either byte order.
     pub fn affected(&self, words: usize) -> String {
         const HIGH: &str = "UINT64_C(0x8080808080808080)";
         let terms = (0..words).map(|i| format!("words[{i}]"));
         match self {
-            Self::Equal(_) => {
+            Self::Equal => {
                 // The words have been XORed with the repeated delimiter. Subtracting
                 // 1 from every byte sets a high bit in a zero byte. A borrow can
                 // also flag its neighbor, so only test for existence in the group.
@@ -34,7 +39,7 @@ impl Predicate {
                 format!("({any}) & {HIGH}")
             }
             // XOR with the repeated expected byte leaves any differing bit set.
-            Self::FirstMismatch(_) => terms.collect::<Vec<_>>().join(" | "),
+            Self::FirstMismatch => terms.collect::<Vec<_>>().join(" | "),
             Self::HighBitSet => format!("({}) & {HIGH}", terms.collect::<Vec<_>>().join(" | ")),
             Self::HighBitClear => format!("~({}) & {HIGH}", terms.collect::<Vec<_>>().join(" & ")),
             Self::NotEqual(byte) => {
@@ -137,12 +142,7 @@ pub(crate) fn recognize(f: &Func, head: &[Stmt], cond: &Operand, body: &[Stmt]) 
     };
     let Let {
         dst: decision,
-        rv:
-            Rvalue::Binary {
-                op,
-                lhs: Copy(tested),
-                rhs: limit,
-            },
+        rv: Rvalue::Binary { op, lhs, rhs },
     } = &predicate.kind
     else {
         return None;
@@ -155,7 +155,9 @@ pub(crate) fn recognize(f: &Func, head: &[Stmt], cond: &Operand, body: &[Stmt]) 
     else {
         return None;
     };
-    let Ty::Slice(item) = &f.locals[data.local.index()].ty else { return None };
+    let Ty::Slice(item) = &f.locals[data.local.index()].ty else {
+        return None;
+    };
     let Ty::Int(word) = **item else { return None };
     if at != index
         || !data.proj.is_empty()
@@ -171,33 +173,71 @@ pub(crate) fn recognize(f: &Func, head: &[Stmt], cond: &Operand, body: &[Stmt]) 
         || i != old
         || new != next
         || one.as_int() != Some((1, IntTy::Usize))
-        || tested != byte
         || take != decision
         || (tail.len() != 2 && !else_block.is_empty())
     {
         return None;
     }
-    let op = match (*op, inverted) {
-        (BinOp::Eq, true) => BinOp::Ne,
-        (BinOp::Ne, true) => BinOp::Eq,
-        (_, true) => return None,
-        (op, false) => op,
+    // Normalize to "element OP threshold", with true meaning take the hit arm.
+    let (op, limit) = match (lhs, rhs) {
+        (Copy(id), limit) if id == byte && op.is_comparison() => (*op, limit),
+        (limit, Copy(id)) if id == byte => (
+            match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                BinOp::Eq | BinOp::Ne => *op,
+                _ => return None,
+            },
+            limit,
+        ),
+        _ => return None,
+    };
+    let op = if inverted {
+        match op {
+            BinOp::Eq => BinOp::Ne,
+            BinOp::Ne => BinOp::Eq,
+            BinOp::Lt => BinOp::Ge,
+            BinOp::Le => BinOp::Gt,
+            BinOp::Gt => BinOp::Le,
+            BinOp::Ge => BinOp::Lt,
+            _ => return None,
+        }
+    } else {
+        op
     };
     let exit = if inverted { else_block } else { then_block };
-    let returns_cursor = matches!(exit.as_slice(), [Stmt { kind: StmtKind::Return { value: Some(Copy(id)) }, .. }] if id == index);
-    // A literal comparison following an increment may have a continuing branch;
-    // keep the existing in-loop lowering for that case.
-    let first_mismatch = op == BinOp::Ne
-        && returns_cursor
-        && (word != IntTy::U8 || branch_first || !setup.is_empty() || !matches!(limit, Operand::Const(_)));
-    let predicate = if op == BinOp::Eq || first_mismatch {
-        // A hit exits with the current cursor. Both the test-then-increment and
-        // increment-then-test spellings resume at the unchanged scalar loop.
-        if !returns_cursor {
+
+    // These literal byte predicates can also accelerate a hit arm that
+    // continues the loop. They only skip bytes before the next affected one.
+    let packed = match limit {
+        Operand::Const(c) if word == IntTy::U8 && !branch_first && setup.is_empty() => {
+            match (op, c.as_int()?) {
+                (BinOp::Ge, (128, _)) | (BinOp::Gt, (127, _)) => Some(ByteTest::HighBitSet),
+                (BinOp::Lt, (128, _)) | (BinOp::Le, (127, _)) => Some(ByteTest::HighBitClear),
+                (BinOp::Ne, (value, _)) => Some(ByteTest::NotEqual(u8::try_from(value).ok()?)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let predicate = if let Some(test) = packed {
+        Predicate::ByteGroup(test)
+    } else {
+        if !matches!(
+            exit.as_slice(),
+            [Stmt {
+                kind: StmtKind::Return { .. },
+                ..
+            }]
+        ) {
             return None;
         }
-        let needle = match limit {
-            Operand::Const(ConstVal::Int { ty, value }) if *ty == word => crate::integer::literal(word, value)?,
+        let threshold = match limit {
+            Operand::Const(ConstVal::Int { ty, value }) if *ty == word => {
+                crate::integer::literal(word, value)?
+            }
             Copy(id)
                 if !f.locals[id.index()].mutable
                     && f.locals[id.index()].ty == Ty::Int(word)
@@ -209,27 +249,7 @@ pub(crate) fn recognize(f: &Func, head: &[Stmt], cond: &Operand, body: &[Stmt]) 
             }
             _ => return None,
         };
-        if first_mismatch {
-            Predicate::FirstMismatch(needle)
-        } else {
-            Predicate::Equal(needle)
-        }
-    } else {
-        if word != IntTy::U8 || branch_first || !setup.is_empty() {
-            return None;
-        }
-        let Operand::Const(c) = limit else {
-            return None;
-        };
-        let (value, IntTy::U8) = c.as_int()? else {
-            return None;
-        };
-        match (op, u8::try_from(value).ok()?) {
-            (BinOp::Ge, 128) | (BinOp::Gt, 127) => Predicate::HighBitSet,
-            (BinOp::Lt, 128) | (BinOp::Le, 127) => Predicate::HighBitClear,
-            (BinOp::Ne, byte) => Predicate::NotEqual(byte),
-            _ => return None,
-        }
+        Predicate::FirstHit { op, threshold }
     };
     // Skipped bindings must not overwrite an incoming delimiter, limit or cursor.
     let scratch = |id: LocalId| {

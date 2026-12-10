@@ -32,7 +32,11 @@ fn line(data: &[u8], start: usize) -> usize {
 }
 fn main() {}"#;
 
-fn compile(source: &str, mode: Mode) -> (String, usize, usize) {
+fn compile_named<const N: usize>(
+    source: &str,
+    mode: Mode,
+    names: [&str; N],
+) -> (String, [usize; N]) {
     let p = check_package(
         &[("src/main.mkt", source.as_bytes())],
         &Options {
@@ -43,13 +47,18 @@ fn compile(source: &str, mode: Mode) -> (String, usize, usize) {
     .unwrap()
     .program;
     let id = |name| p.fns.iter().position(|f| f.name.name == name).unwrap();
-    (emit_c(&p, mode).unwrap(), id("find"), id("line"))
+    (emit_c(&p, mode).unwrap(), names.map(id))
+}
+
+fn compile(source: &str, mode: Mode) -> (String, usize, usize) {
+    let (c, [find, line]) = compile_named(source, mode, ["find", "line"]);
+    (c, find, line)
 }
 
 #[test]
 fn changed_predicates_or_loop_effects_keep_the_scalar_path() {
     for source in [
-        SEARCH.replace("byte == needle", "byte < needle"),
+        SEARCH.replace("byte == needle", "byte == needle +% 1"),
         SEARCH.replace(
             "let byte = data[i];\n        if",
             "let byte = data[start];\n        if",
@@ -72,6 +81,7 @@ fn changed_predicates_or_loop_effects_keep_the_scalar_path() {
         let (c, _, _) = compile(&source, Mode::Release);
         // The unchanged literal line search still qualifies in each package.
         assert_eq!(c.matches("uint64_t delimiter =").count(), 1);
+        assert!(!c.contains("uint8_t word_hit = 0;"));
     }
 }
 
@@ -186,7 +196,7 @@ fn main() {}
 fn first_mismatch_requires_a_stable_byte_and_only_a_cursor_update() {
     for changed in [
         MISMATCH.replace("i += 1;", "i += 2;"),
-        MISMATCH.replace("return i;", "return start;"),
+        MISMATCH.replace("return i;", "let observed = data[start]; return i;"),
         MISMATCH.replace("data[i]", "data[start]"),
         MISMATCH.replace("i += 1;", "let touched = data[start]; i += 1;"),
     ] {
@@ -313,6 +323,46 @@ int main(int argc, char **argv) {
 }
 
 #[cfg(unix)]
+fn check_native_scan(dir: &common::Dir, source: &str, mode: Mode, c: &str, host: &str) {
+    let path = dir.path().join("typed.c");
+    let exe = dir.path().join("typed");
+    fs::write(&path,format!("#define _GNU_SOURCE\n#define _DARWIN_C_SOURCE\n#include <sys/mman.h>\n#include <unistd.h>\n#define main package_main\n{c}\n#undef main\n{host}")).unwrap();
+    let cc = Command::new("cc")
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ])
+        .arg(&path)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let normal = Command::new(&exe).output().unwrap();
+    assert!(normal.status.success(), "{mode:?} {normal:?}");
+    let invalid = Command::new(&exe).arg("invalid").output().unwrap();
+    if mode == Mode::Checked {
+        let start = source.find("data[i]").unwrap();
+        assert_eq!(invalid.status.code(), Some(101));
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr)
+                .ends_with(&format!(".bounds.1 src/main.mkt:{start}..{}\n", start + 7))
+        );
+    } else {
+        assert!(invalid.status.success());
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn integer_sentinel_scans_preserve_first_position_fault_site_and_page_boundaries() {
     const HOST: &str = r#"
@@ -370,70 +420,35 @@ int main(int argc, char **argv) {
                 .replace("WORD", &format!("uint{bits}_t"))
                 .replace("FIND", &format!("mk_fn{find}"))
                 .replace("LINE", &format!("mk_fn{line}"));
-            let path = dir.path().join("typed.c");
-            let exe = dir.path().join("typed");
-            fs::write(&path,format!("#define _GNU_SOURCE\n#define _DARWIN_C_SOURCE\n#include <sys/mman.h>\n#include <unistd.h>\n#define main package_main\n{c}\n#undef main\n{host}")).unwrap();
-            let cc = Command::new("cc")
-                .args([
-                    "-std=c11",
-                    "-O2",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-fsanitize=address,undefined",
-                    "-fno-sanitize-recover=all",
-                ])
-                .arg(&path)
-                .arg("-o")
-                .arg(&exe)
-                .output()
-                .unwrap();
-            assert!(
-                cc.status.success(),
-                "{}",
-                String::from_utf8_lossy(&cc.stderr)
-            );
-            assert!(
-                Command::new(&exe).status().unwrap().success(),
-                "{ty} {mode:?}"
-            );
-            let invalid = Command::new(&exe).arg("invalid").output().unwrap();
-            if mode == Mode::Checked {
-                let start = source.find("data[i]").unwrap();
-                assert_eq!(invalid.status.code(), Some(101));
-                assert!(
-                    String::from_utf8_lossy(&invalid.stderr)
-                        .ends_with(&format!(".bounds.1 src/main.mkt:{start}..{}\n", start + 7))
-                );
-            } else {
-                assert!(invalid.status.success());
-            }
+            check_native_scan(&dir, &source, mode, &c, &host);
         }
     }
 }
 
 #[test]
-fn word_scan_requires_a_stable_equality_and_only_cursor_effects() {
-    let src = SEARCH.replace("u8", "u32");
+fn word_scan_requires_a_stable_comparison_and_only_cursor_effects() {
+    let src = SEARCH
+        .replace("u8", "u32")
+        .replace("byte == needle", "byte < needle");
     for changed in [
-        src.replace("byte == needle", "byte < needle"),
+        src.replace("byte < needle", "byte < needle +% 1"),
         src.replace(
             "let byte = data[i];\n        if",
             "let byte = data[start];\n        if",
         ),
         src.replace(
-            "if byte == needle",
-            "let observed = data[start]; if byte == needle",
+            "if byte < needle",
+            "let observed = data[start]; if byte < needle",
         ),
         src.replace(
             "return i; }\n        i += 1;",
-            "return start; }\n        i += 1;",
+            "let observed = data[start]; return i; }\n        i += 1;",
         ),
         src.replace(
             "let mut i = start;\n    while i < end",
             "let mut key = needle; let mut i = start;\n    while i < end",
         )
-        .replace("if byte == needle", "key = key +% 1; if byte == key"),
+        .replace("if byte < needle", "key = key +% 1; if byte < key"),
     ] {
         // Only the unchanged line routine qualifies.
         assert_eq!(
@@ -456,6 +471,13 @@ fn signed_byte_searches_compare_full_bit_patterns_for_negative_needles() {
         compile(&signed_order, Mode::Checked)
             .0
             .matches("uint64_t delimiter =")
+            .count(),
+        1
+    );
+    assert_eq!(
+        compile(&signed_order, Mode::Checked)
+            .0
+            .matches("uint8_t word_hit = 0;")
             .count(),
         1
     );
@@ -508,6 +530,133 @@ int main(int argc, char **argv) {
             assert!(String::from_utf8_lossy(&bad.stderr).contains(".bounds.1"));
         } else {
             assert!(bad.status.success());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ordered_scans_match_scalar_results_with_guarded_pages_and_invalid_ends() {
+    const SOURCE: &str = r#"
+fn find(data: &[WORD], start: usize, end: usize, key: WORD) -> usize {
+    let mut i = start;
+    while i < end decreases end - i {
+        if data[i] < key { return i; }
+        i += 1;
+    }
+    i
+}
+fn line(data: &[WORD], start: usize) -> usize {
+    let mut i = start;
+    while i < data.len() decreases data.len() - i {
+        let byte = data[i];
+        i += 1;
+        if MARKER <= byte { return i; }
+    }
+    i
+}
+fn any_greater(data: &[WORD], start: usize, end: usize, key: WORD) -> bool {
+    let mut i = start;
+    while i < end decreases end - i {
+        if key >= data[i] { i += 1; } else { return true; }
+    }
+    false
+}
+fn first_at_most(data: &[WORD], start: usize, end: usize) -> usize {
+    let mut i = start;
+    while i < end decreases end - i {
+        if data[i] > 10 { i += 1; } else { return i; }
+    }
+    i
+}
+fn main() {}"#;
+    const HOST: &str = r#"
+// Signed Makoto integers have an unsigned C storage type. Decode using the
+// corresponding native integer type so the scalar oracle uses ordinary C comparisons.
+static ORDER_T decode(WORD raw) {
+    ORDER_T result;
+    memcpy(&result, &raw, sizeof result);
+    return result;
+}
+int main(int argc, char **argv) {
+    (void)argv;
+    WORD small[] = {20,30,40};
+    mk_slice_WORD tiny = {small,3}, empty = {NULL,0};
+    if (FIND(&empty,UINT64_MAX,0,0) != UINT64_MAX || LINE(&empty,0) != 0) return 1;
+    if (FIND(&tiny,0,95,30) != 0 || !ANY(&tiny,0,95,25)) return 2;
+    if (argc > 1) return FIND(&tiny,2,95,20) != 95;
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t *base = mmap(NULL,2*page,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (base==MAP_FAILED || mprotect(base,page,PROT_READ|PROT_WRITE)) return 3;
+    const WORD sign = (WORD)(UINT64_C(1) << (sizeof(WORD)*8-1));
+    const WORD values[] = {0,1,9,10,11,sign-1,sign,sign+1,(WORD)-1,(WORD)-7};
+    const size_t lengths[] = {0,1,7,15,16,17,31,32,33,63,64,65,129};
+    for (size_t l=0;l<sizeof lengths / sizeof lengths[0];++l) {
+        size_t n=lengths[l];
+        WORD *p=(WORD*)(base+page)-n;
+        mk_slice_WORD data={p,n};
+        const size_t starts[]={0,1,13,n/2,n,n+1};
+        const size_t hits[]={0,n/2,n ? n-1 : n,n};
+        for (size_t a=0;a<sizeof values/sizeof values[0];++a)
+        for (size_t h=0;h<sizeof hits/sizeof hits[0];++h) {
+            for (size_t k=0;k<n;++k) p[k]=values[a];
+            if (hits[h]<n) p[hits[h]]=~values[a];
+            if (hits[h]+3<n) p[hits[h]+3]=~values[a];
+            for (size_t j=0;j<sizeof starts/sizeof starts[0];++j) {
+                size_t start=starts[j], line=start, end=j%2 ? n/2 : n, first=start;
+                while (line<n && decode(p[line])<MARKER) ++line;
+                while (first<end && decode(p[first])>10) ++first;
+                if (LINE(&data,start)!=line+(line<n) || ATMOST(&data,start,end)!=first) return 4;
+                for (size_t b=0;b<sizeof values/sizeof values[0];++b) {
+                    size_t less=start, greater=start;
+                    while (less<end && decode(p[less])>=decode(values[b])) ++less;
+                    while (greater<end && decode(p[greater])<=decode(values[b])) ++greater;
+                    if (FIND(&data,start,end,values[b])!=less ||
+                        ANY(&data,start,end,values[b])!=(greater<end)) return 5;
+                }
+            }
+        }
+    }
+    return munmap(base,2*page)!=0;
+}"#;
+    let dir = common::Dir::new("ordered-scan");
+    for (ty, bits) in [
+        ("u8", 8),
+        ("i8", 8),
+        ("u16", 16),
+        ("i16", 16),
+        ("u32", 32),
+        ("i32", 32),
+        ("u64", 64),
+        ("i64", 64),
+        ("usize", 64),
+    ] {
+        let signed = ty.starts_with('i');
+        let marker = if signed { "-7" } else { "10" };
+        let source = SOURCE.replace("WORD", ty).replace("MARKER", marker);
+        for mode in [Mode::Checked, Mode::Release] {
+            let (c, [find, line, any, at_most]) = compile_named(
+                &source,
+                mode,
+                ["find", "line", "any_greater", "first_at_most"],
+            );
+            assert_eq!(
+                c.matches("uint8_t word_hit = 0;").count(),
+                4,
+                "{ty} {mode:?}"
+            );
+            let host = HOST
+                .replace("WORD", &format!("uint{bits}_t"))
+                .replace(
+                    "ORDER_T",
+                    &format!("{}int{bits}_t", if signed { "" } else { "u" }),
+                )
+                .replace("MARKER", marker)
+                .replace("FIND", &format!("mk_fn{find}"))
+                .replace("LINE", &format!("mk_fn{line}"))
+                .replace("ANY", &format!("mk_fn{any}"))
+                .replace("ATMOST", &format!("mk_fn{at_most}"));
+            check_native_scan(&dir, &source, mode, &c, &host);
         }
     }
 }

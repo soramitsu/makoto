@@ -42,6 +42,19 @@ _Static_assert(sizeof(void *) == 8 && sizeof(uintptr_t) == 8 &&
                sizeof(size_t) == 8, "target pointer and length widths");
 "#;
 
+// A standalone entry owns stdin across all its calls. Use the SDK's stdio
+// buffer so an interactive read can return as soon as the next byte arrives.
+pub(crate) const OWNED_STDIN: &str = r#"#if defined(__APPLE__) && defined(getc_unlocked)
+#define MK_STDIN_LOCK() flockfile(stdin)
+#define MK_STDIN_BYTE() getc_unlocked(stdin)
+#define MK_STDIN_UNLOCK() funlockfile(stdin)
+#else
+#define MK_STDIN_LOCK() ((void)0)
+#define MK_STDIN_BYTE() fgetc(stdin)
+#define MK_STDIN_UNLOCK() ((void)0)
+#endif
+"#;
+
 const CHECKED_FAULT: &str = r#"static _Noreturn void mk_checked_fault(const char *message, size_t length, int status) {
     (void)fwrite(message, 1, length, stderr);
     exit(status);
@@ -113,6 +126,7 @@ static void mk_decimal_byte(uint64_t magnitude, uint8_t negative, unsigned char 
 struct Code {
     text: String,
     depth: usize,
+    reads_owned_stdin: bool,
 }
 
 impl Code {
@@ -172,6 +186,8 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             writeln!(declarations, "extern int64_t mk_{}({args});", op.name()).expect("String write");
         }
     }
+    // Library callers, host operations and test harnesses may share stdin.
+    let standalone = library.is_none() && host_ops.is_empty() && cases.is_empty();
     let mut code = Code::default();
     let mut decimal = DecimalOutput::default();
     let mut needs_checked_fault = false;
@@ -314,6 +330,7 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             func,
             mode,
             out: &mut code,
+            standalone,
             decimal: &mut decimal,
             needs_checked_fault: &mut needs_checked_fault,
             needs_unroll: &mut needs_unroll,
@@ -392,7 +409,9 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
                 "expected a parameterless main::main returning () or u8 with no precondition",
             ));
         }
-        code.begin(if cases.is_empty() && host_ops.is_empty() {
+        code.begin(if code.reads_owned_stdin {
+            "static int mk_run_with_stdin(void)"
+        } else if cases.is_empty() && host_ops.is_empty() {
             "int main(void)"
         } else {
             MAIN_WITH_ARGS
@@ -428,6 +447,14 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             code.line(format!("return (int)mk_fn{}();", entry_id.0));
         }
         code.end();
+        if code.reads_owned_stdin {
+            code.begin("int main(void)");
+            code.line("MK_STDIN_LOCK();");
+            code.line("int status = mk_run_with_stdin();");
+            code.line("MK_STDIN_UNLOCK();");
+            code.line("return status;");
+            code.end();
+        }
     }
     let mut algorithms = String::new();
     if needs_utf8 {
@@ -454,6 +481,9 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
     }
     if code.text.contains("mk_i_signed_sum_fails(") {
         algorithms.push_str(integer::SUM_PRELUDE);
+    }
+    if code.reads_owned_stdin {
+        algorithms.push_str(OWNED_STDIN);
     }
     if grouped_locals {
         algorithms.push_str(LOCAL_DECLARATIONS);
@@ -660,6 +690,7 @@ struct Function<'p, 'e> {
     func: &'p Func,
     mode: Mode,
     out: &'e mut Code,
+    standalone: bool,
     decimal: &'e mut DecimalOutput,
     needs_checked_fault: &'e mut bool,
     needs_unroll: &'e mut bool,
@@ -1168,52 +1199,52 @@ impl Function<'_, '_> {
         }
         let scan = crate::byte_scan::recognize(self.func, head, cond, body)
             .filter(|_| !matches!(self.route, Some(Path::Loan(_))));
-        if let Some(scan) = &scan {
-            use crate::byte_scan::Predicate;
-            let peeled = match &scan.predicate {
-                Predicate::FirstMismatch(n) => Some((n, "!=")),
-                Predicate::Equal(n) if scan.element.bits() > 8 => Some((n, "==")),
-                _ => None,
-            };
-            if let Some((needle, op)) = peeled {
-                let data = scan.data.0;
-                let i = scan.index.0;
-                let end = &scan.end;
-                // An immediate match or invalid starting index takes the original
-                // return/fault before any work on the rest of the range.
-                self.out.begin(&format!("if (v{i} < {end})"));
-                self.block(body)?;
-                let len = format!("v{data}->len");
-                if *end != len {
-                    self.out.begin(&format!("if ({end} <= {len})"));
-                }
-                if scan.element.bits() == 8 {
-                    self.out.line(format!("uint64_t delimiter = UINT64_C(0x0101010101010101) * {needle};"));
-                    self.skip_byte_groups(scan);
-                } else {
-                    self.skip_word_groups(scan, needle, op);
-                }
-                if *end != len {
-                    self.out.end();
-                }
-                self.out.end();
-            } else if let crate::byte_scan::Predicate::Equal(byte) = &scan.predicate {
-                let data = scan.data.0;
-                let i = scan.index.0;
-                let end = &scan.end;
-                let len = format!("v{data}->len");
+        use crate::byte_scan::{ByteTest, Predicate, Scan};
+        if let Some(
+            scan @ Scan {
+                predicate: Predicate::FirstHit { op, threshold },
+                ..
+            },
+        ) = &scan
+        {
+            let data = scan.data.0;
+            let i = scan.index.0;
+            let end = &scan.end;
+            let len = format!("v{data}->len");
+            if scan.element.bits() == 8 && *op == BinOp::Eq {
                 let bound = if *end == len {
                     String::new()
                 } else {
                     format!("{end} <= {len} && ")
                 };
                 self.out.begin(&format!(
-                    "if (v{i} < {end} && {bound}{end} - v{i} > 32 && v{data}->data[v{i}] != {byte})"
+                    "if (v{i} < {end} && {bound}{end} - v{i} > 32 && v{data}->data[v{i}] != {threshold})"
                 ));
                 self.out.line(format!(
-                    "uint64_t delimiter = UINT64_C(0x0101010101010101) * {byte};"
+                    "uint64_t delimiter = UINT64_C(0x0101010101010101) * {threshold};"
                 ));
-                self.skip_byte_groups(scan);
+                self.skip_byte_groups(scan, &ByteTest::Equal);
+                self.out.end();
+            } else {
+                // Execute the first iteration, including bindings a hit may
+                // return, before attempting to read a complete in-range group.
+                self.out.begin(&format!("if (v{i} < {end})"));
+                self.block(head)?;
+                self.block(body)?;
+                if *end != len {
+                    self.out.begin(&format!("if ({end} <= {len})"));
+                }
+                if scan.element.bits() == 8 && *op == BinOp::Ne {
+                    self.out.line(format!(
+                        "uint64_t delimiter = UINT64_C(0x0101010101010101) * {threshold};"
+                    ));
+                    self.skip_byte_groups(scan, &ByteTest::FirstMismatch);
+                } else {
+                    self.skip_word_groups(scan, threshold, *op);
+                }
+                if *end != len {
+                    self.out.end();
+                }
                 self.out.end();
             }
         }
@@ -1225,12 +1256,16 @@ impl Function<'_, '_> {
         self.block(head)?;
         let (_, condition) = self.operand(cond, span)?;
         self.out.line(format!("if (!({condition})) break;"));
-        if let Some(scan) =
-            scan.filter(|s| !matches!(s.predicate, crate::byte_scan::Predicate::Equal(_) | crate::byte_scan::Predicate::FirstMismatch(_)))
+        if let Some(
+            scan @ Scan {
+                predicate: Predicate::ByteGroup(test),
+                ..
+            },
+        ) = &scan
         {
             self.out
                 .begin(&format!("if ({} <= v{}->len)", scan.end, scan.data.0));
-            self.skip_byte_groups(&scan);
+            self.skip_byte_groups(scan, test);
             self.out.end();
         }
         self.block(body)?;
@@ -1241,7 +1276,7 @@ impl Function<'_, '_> {
     /// Compare complete, in-range groups using the element's native C type.
     /// A group containing any hit is left to the original loop so its first
     /// return, cursor convention and all live temporaries are preserved.
-    fn skip_word_groups(&mut self, scan: &crate::byte_scan::Scan, needle: &str, op: &str) {
+    fn skip_word_groups(&mut self, scan: &crate::byte_scan::Scan, needle: &str, op: BinOp) {
         let i = scan.index.0;
         let data = scan.data.0;
         let end = &scan.end;
@@ -1249,13 +1284,25 @@ impl Function<'_, '_> {
         // Leave one scalar iteration even after a wholly hit-free group.
         self.out.begin(&format!("while ({end} - v{i} > {lanes})"));
         self.out.line("uint8_t word_hit = 0;");
-        self.out.line(format!("for (unsigned k = 0; k < {lanes}; ++k) word_hit |= v{data}->data[v{i} + k] {op} {needle};"));
+        let value = format!("v{data}->data[v{i} + k]");
+        let comparison = match op {
+            BinOp::Eq => format!("{value} == {needle}"),
+            BinOp::Ne => format!("{value} != {needle}"),
+            _ => integer::binary(op, scan.element, &value, needle).value,
+        };
+        self.out.line(format!(
+            "for (unsigned k = 0; k < {lanes}; ++k) word_hit |= {comparison};"
+        ));
         self.out.line("if (word_hit) break;");
         self.out.line(format!("v{i} += {lanes};"));
         self.out.end();
     }
 
-    fn skip_byte_groups(&mut self, scan: &crate::byte_scan::Scan) {
+    fn skip_byte_groups(
+        &mut self,
+        scan: &crate::byte_scan::Scan,
+        test: &crate::byte_scan::ByteTest,
+    ) {
         let i = scan.index.0;
         let data = scan.data.0;
         let end = &scan.end;
@@ -1264,12 +1311,15 @@ impl Function<'_, '_> {
             out.line(format!(
                 "__builtin_memcpy(words, v{data}->data + v{i}, sizeof words);"
             ));
-            if matches!(scan.predicate, crate::byte_scan::Predicate::Equal(_) | crate::byte_scan::Predicate::FirstMismatch(_)) {
+            if matches!(
+                test,
+                crate::byte_scan::ByteTest::Equal | crate::byte_scan::ByteTest::FirstMismatch
+            ) {
                 out.line(format!(
                     "for (unsigned j = 0; j < {count}; ++j) words[j] ^= delimiter;"
                 ));
             }
-            out.line(format!("if ({}) break;", scan.predicate.affected(count)));
+            out.line(format!("if ({}) break;", test.affected(count)));
             out.line(format!("v{i} += {};", count * 8));
         };
         // Leave at least one original iteration to initialize all live Core slots.
@@ -1482,7 +1532,12 @@ impl Function<'_, '_> {
             .ok_or_else(|| bad_core(span, "unknown callee"))?;
         if f.intrinsic == Some(Intrinsic::ReadByte) {
             self.out.begin("");
-            self.out.line("int byte = fgetc(stdin);");
+            if self.standalone {
+                self.out.reads_owned_stdin = true;
+                self.out.line("int byte = MK_STDIN_BYTE();");
+            } else {
+                self.out.line("int byte = fgetc(stdin);");
+            }
             self.out.line(r#"if (byte == EOF && ferror(stdin)) { fputs("read_byte: stdin read failed\012", stderr); exit(EXIT_FAILURE); }"#);
             if let Some(dst) = dst {
                 let (_, target) = self.slot(dst, span)?;

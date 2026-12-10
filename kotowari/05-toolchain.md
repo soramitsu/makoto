@@ -1807,7 +1807,8 @@ The emitter is kept small enough to inspect, and obeys:
   console and exit calls (`___stdinp`, `___stdoutp`, `___stderrp`, `_fgetc`, `_ferror`,
   `_fflush`, `_fputs`, `_fwrite`, `_exit`), bulk memory operations
   (`_memcpy`, `_memmove`, `_memset`, `_bzero`), call-scoped allocation and release
-  (`_calloc`, `_free`), and joined worker scheduling
+  (`_calloc`, `_free`), stdin locking and the SDK's unlocked buffer refill
+  (`_flockfile`, `_funlockfile`, `___srget`), and joined worker scheduling
   (`_dispatch_apply_f`). Any other import refuses the build.
 - **Fixed-array subscripts.** For a literal index or a chain of immutable local copies of
   that literal, checked and release C use the subscript directly when it falls inside the
