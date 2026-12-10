@@ -181,7 +181,7 @@ fn site_of(item: &ast::Item, span: Span, declared: Option<usize>) -> Site {
         ast::ItemKind::Use(_) => return Site::Use,
         ast::ItemKind::Example(_) => return Site::Example,
         ast::ItemKind::Fn(f) => f.body.as_ref().map(|b| b.span),
-        ast::ItemKind::Lemma(l) => Some(l.body.span),
+        ast::ItemKind::Lemma(l) => l.body.as_ref().map(|b| b.span),
         _ => None,
     };
     match declared {

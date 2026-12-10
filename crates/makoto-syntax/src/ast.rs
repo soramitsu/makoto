@@ -1,8 +1,12 @@
-//! The span-carrying abstract syntax tree of Makoto 0.1 source files.
+//! The span-carrying abstract syntax tree of Makoto source files: the 0.1 grammar and the
+//! additions of the 0.2 services profile.
 //!
 //! This module is the interface between the parser and the front end. It follows the grammar
-//! of `kotowari/01-language.md` §2 production by production; each type's doc comment names
-//! the production it represents.
+//! of `kotowari/01-language.md` §2 production by production, and the additions of ch. 01 §8.2
+//! (marked **[0.2]**); each type's doc comment names the production it represents. A 0.1
+//! program parses to exactly the tree it parsed to before the 0.2 additions: every new field
+//! is empty or `None` for it, and [`crate::profile::constructs_beyond_0_1`] finds every node
+//! that a 0.1 front end does not lower.
 //!
 //! # Conventions
 //!
@@ -51,6 +55,13 @@
 //! * **Partial trees.** When the returned diagnostics contain an error, the tree is
 //!   incomplete (items or statements with fatal errors are omitted) and may violate the
 //!   invariants above. The front end must not lower a file with parse errors.
+//! * **[0.2] checks.** In 0.2 the parser also accepts: the effects `alloc fs net time rand env
+//!   thread`; `self` in the signature, clauses and body of a function, spec function or lemma
+//!   that declares a receiver; closures (except in specifications); string literals as the
+//!   whole argument of any call or method call and as the whole initializer of a `const`;
+//!   borrows as a `for` sequence and of places built with tuple fields, indexing, `*` and one
+//!   final subslice; reference types also as the outermost type of a closure parameter, a
+//!   function type parameter and a `Fn` bound parameter; `&self`/`&mut self` receivers.
 
 pub use makoto_base::Span;
 
@@ -197,10 +208,14 @@ pub enum ItemKind {
     Example(ExampleItem),
     Use(UseItem),
     Mod(ModItem),
+    /// [0.2] `Trait`.
+    Trait(TraitItem),
+    /// [0.2] `Impl`.
+    Impl(ImplItem),
 }
 
 impl ItemKind {
-    /// The declared name; `None` for `example` and `use`.
+    /// The declared name; `None` for `example`, `use` and `impl`.
     pub fn name(&self) -> Option<&Ident> {
         match self {
             ItemKind::Fn(i) => Some(&i.name),
@@ -212,7 +227,8 @@ impl ItemKind {
             ItemKind::TypeAlias(i) => Some(&i.name),
             ItemKind::Const(i) => Some(&i.name),
             ItemKind::Mod(i) => Some(&i.name),
-            ItemKind::Example(_) | ItemKind::Use(_) => None,
+            ItemKind::Trait(i) => Some(&i.name),
+            ItemKind::Example(_) | ItemKind::Use(_) | ItemKind::Impl(_) => None,
         }
     }
 
@@ -230,17 +246,27 @@ impl ItemKind {
             ItemKind::Example(_) => "example",
             ItemKind::Use(_) => "use",
             ItemKind::Mod(_) => "mod",
+            ItemKind::Trait(_) => "trait",
+            ItemKind::Impl(_) => "impl",
         }
     }
 }
 
-/// `Fn ::= 'fn' Ident '(' Params? ')' ( '->' Type )? FnClause* ( Block | ';' )`.
+/// `Fn ::= 'fn' Ident '(' Params? ')' ( '->' Type )? FnClause* ( Block | ';' )`, and in 0.2
+/// `'partial'? 'fn' Ident Generics? '(' ( SelfParam ','? )? Params? ')' …` (ch. 01 §8.2).
 ///
 /// Without a body this is a *contract declaration*, which the parser accepts only in a
-/// `.spec.mkt` file; with a body it is accepted only outside one.
+/// `.spec.mkt` file; with a body it is accepted only outside one. Inside a trait a function
+/// without a body is a required method, and the file-role rule does not apply to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnItem {
+    /// [0.2] The span of `partial`, if written (ch. 01 §8.13).
+    pub partial: Option<Span>,
     pub name: Ident,
+    /// [0.2] `None` when no `<…>` is written.
+    pub generics: Option<Generics>,
+    /// [0.2] `self`, `&self` or `&mut self`.
+    pub self_param: Option<SelfParam>,
     pub params: Vec<Param>,
     /// `None` when no `-> T` is written (the function returns `()`).
     pub ret: Option<Type>,
@@ -251,31 +277,49 @@ pub struct FnItem {
 }
 
 /// `SpecFn ::= 'spec' 'fn' Ident '(' Params? ')' '->' Type SpecFnClause* SpecBlock`.
+///
+/// [0.2] With generics and a receiver like [`FnItem`]; without a body (`;`) only inside a
+/// trait or an impl (the vocabulary of a trait, ch. 02 §11.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpecFnItem {
     pub name: Ident,
+    /// [0.2]
+    pub generics: Option<Generics>,
+    /// [0.2] `&self` of a view function (ch. 02 §11.1).
+    pub self_param: Option<SelfParam>,
     pub params: Vec<Param>,
     pub ret: Type,
     /// `requires` and at most one `decreases`, in source order.
     pub clauses: Vec<Clause>,
-    /// The `SpecBlock`; `body.expr.kind` is always [`ExprKind::Block`].
-    pub body: SpecExpr,
+    /// The `SpecBlock`; `body.expr.kind` is always [`ExprKind::Block`]. `None` only inside a
+    /// trait or an impl.
+    pub body: Option<SpecExpr>,
 }
 
 /// `Lemma ::= 'lemma' Ident '(' Params? ')' LemmaClause* ProofBlock`.
+///
+/// [0.2] With generics and a receiver like [`FnItem`]; without a proof (`;`) only inside a
+/// trait or an impl (a law of a trait, ch. 02 §11.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LemmaItem {
     pub name: Ident,
+    /// [0.2]
+    pub generics: Option<Generics>,
+    /// [0.2]
+    pub self_param: Option<SelfParam>,
     pub params: Vec<Param>,
     /// `requires`, `ensures` and at most one `decreases`, in source order.
     pub clauses: Vec<Clause>,
-    pub body: ProofBlock,
+    /// `None` only inside a trait or an impl.
+    pub body: Option<ProofBlock>,
 }
 
 /// `Axiom ::= 'axiom' Ident '(' Params? ')' AxiomClause* ';'`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AxiomItem {
     pub name: Ident,
+    /// [0.2]
+    pub generics: Option<Generics>,
     pub params: Vec<Param>,
     /// `requires` and `ensures`, in source order.
     pub clauses: Vec<Clause>,
@@ -291,11 +335,31 @@ pub struct Param {
     pub span: Span,
 }
 
-/// `Struct ::= 'struct' Ident '{' ( Field ( ',' Field )* ','? )? '}'`.
+/// `Struct ::= 'struct' Ident '{' ( Field ( ',' Field )* ','? )? '}'`, and in 0.2
+/// `'struct' Ident Generics? '{' … '}' ( 'invariant' '|' Ident '|' SpecExpr )?` and the tuple
+/// struct `'struct' Ident Generics? '(' Type ( ',' Type )* ','? ')' ';'` (ch. 01 §8.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructItem {
     pub name: Ident,
+    /// [0.2]
+    pub generics: Option<Generics>,
+    /// Empty for a tuple struct.
     pub fields: Vec<FieldDecl>,
+    /// [0.2] The element types of a tuple struct (never empty); `None` for a struct with
+    /// named fields.
+    pub tuple: Option<Vec<Type>>,
+    /// [0.2] The struct invariant (ch. 02 §11.4).
+    pub invariant: Option<StructInvariant>,
+}
+
+/// [0.2] `'invariant' '|' Ident '|' SpecExpr` after the fields of a struct. The predicate has
+/// no terminator: it ends where the next item begins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructInvariant {
+    pub binder: Ident,
+    pub pred: SpecExpr,
+    /// From `invariant` to the end of the predicate.
+    pub span: Span,
 }
 
 /// `Field ::= 'pub'? Ident ':' Type`.
@@ -307,21 +371,53 @@ pub struct FieldDecl {
     pub span: Span,
 }
 
-/// `Enum ::= 'enum' Ident '{' Ident ( ',' Ident )* ','? '}'` — fieldless, at least one
-/// variant.
+/// `Enum ::= 'enum' Ident '{' Ident ( ',' Ident )* ','? '}'` — at least one variant; in 0.2
+/// `'enum' Ident Generics? '{' Variant ( ',' Variant )* ','? '}'` (ch. 01 §8.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnumItem {
     pub name: Ident,
-    pub variants: Vec<Ident>,
+    /// [0.2]
+    pub generics: Option<Generics>,
+    pub variants: Vec<Variant>,
+}
+
+/// `Variant ::= Ident ( '(' Type ( ',' Type )* ','? ')' | '{' Field ( ',' Field )* ','? '}' )?`.
+/// In 0.1 every variant is [`VariantFields::Unit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variant {
+    pub name: Ident,
+    pub fields: VariantFields,
+    /// From the name to the end of the payload.
+    pub span: Span,
+}
+
+/// [0.2] The payload of an enum variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VariantFields {
+    /// No payload.
+    Unit,
+    /// `( Type, … )` — never empty.
+    Tuple(Vec<Type>),
+    /// `{ Field, … }` — never empty.
+    Named(Vec<FieldDecl>),
 }
 
 /// `TypeAlias ::= 'type' Ident '=' Type ( 'where' SpecExpr )? ';'`. With a `where`
 /// predicate it is a refinement alias; `self` is legal only inside that predicate.
+///
+/// [0.2] With generics, and the contracted function type
+/// `'type' Ident Generics? '=' FnType FnClause* ';'` (ch. 01 §8.2, §8.8): `ty` is a
+/// [`TypeKind::Fn`] and `clauses` holds its `requires`, `ensures` and `uses`. A contracted
+/// function type exists only as the right-hand side of an alias.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeAliasItem {
     pub name: Ident,
+    /// [0.2]
+    pub generics: Option<Generics>,
     pub ty: Type,
     pub refinement: Option<SpecExpr>,
+    /// [0.2] The clauses of a contracted function type; empty otherwise.
+    pub clauses: Vec<Clause>,
 }
 
 /// `Const ::= 'const' Ident ':' Type '=' Expr ';'`. The initializer is an executable
@@ -383,6 +479,141 @@ pub struct ModItem {
     pub name: Ident,
 }
 
+/// [0.2] `Trait ::= 'trait' Ident Generics? ( ':' Bound ( '+' Bound )* )? '{' TraitItem* '}'`,
+/// `TraitItem ::= Fn | SpecFn | Lemma` (ch. 01 §8.2, §8.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitItem {
+    pub name: Ident,
+    pub generics: Option<Generics>,
+    /// The supertraits.
+    pub bounds: Vec<Bound>,
+    /// Each an [`Item`] of kind `Fn`, `SpecFn` or `Lemma`, with no attributes and private
+    /// visibility; a function may lack a body (a required method), a spec function or lemma
+    /// may lack one too.
+    pub items: Vec<Item>,
+}
+
+/// [0.2] `Impl ::= 'impl' Generics? ( Path GArgs? 'for' )? Type '{' ImplItem* '}'`,
+/// `ImplItem ::= Attr* 'pub'? ( Fn | SpecFn | Lemma )` (ch. 01 §8.2, §8.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImplItem {
+    pub generics: Option<Generics>,
+    /// The implemented trait of `impl Tr for T`; `None` for an inherent impl.
+    pub trait_ref: Option<TraitRef>,
+    pub self_ty: Type,
+    /// Each an [`Item`] of kind `Fn`, `SpecFn` or `Lemma`.
+    pub items: Vec<Item>,
+}
+
+/// [0.2] `Path GArgs?` naming a trait.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitRef {
+    pub path: Path,
+    pub args: Option<GenericArgs>,
+    pub span: Span,
+}
+
+/// [0.2] `Generics ::= '<' GParam ( ',' GParam )* ','? '>'` — never empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Generics {
+    pub params: Vec<GenericParam>,
+    /// From `<` to `>`.
+    pub span: Span,
+}
+
+/// [0.2] `GParam ::= Ident ( ':' Bound ( '+' Bound )* )? | 'const' Ident ':' 'usize'`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenericParam {
+    pub kind: GenericParamKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GenericParamKind {
+    /// A type parameter and its bounds (possibly none).
+    Type { name: Ident, bounds: Vec<Bound> },
+    /// `const N: usize` — an array length parameter.
+    Const { name: Ident },
+}
+
+/// [0.2] `Bound ::= Path GArgs? | ( 'Fn' | 'FnMut' | 'FnOnce' ) '(' ( Type ( ',' Type )* )? ')'
+/// ( '->' Type )?`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub kind: BoundKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoundKind {
+    /// A trait.
+    Trait(TraitRef),
+    /// A closure bound; the parameter types may be references.
+    Fn { kind: FnTrait, params: Vec<Type>, ret: Option<Box<Type>> },
+}
+
+/// [0.2] The three closure traits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FnTrait {
+    Fn,
+    FnMut,
+    FnOnce,
+}
+
+impl FnTrait {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FnTrait::Fn => "Fn",
+            FnTrait::FnMut => "FnMut",
+            FnTrait::FnOnce => "FnOnce",
+        }
+    }
+
+    pub fn lookup(s: &str) -> Option<FnTrait> {
+        match s {
+            "Fn" => Some(FnTrait::Fn),
+            "FnMut" => Some(FnTrait::FnMut),
+            "FnOnce" => Some(FnTrait::FnOnce),
+            _ => None,
+        }
+    }
+}
+
+/// [0.2] `GArgs ::= '<' ( Type | Expr ) ( ',' ( Type | Expr ) )* ','? '>'` — never empty. In
+/// an expression it follows `::` (turbofish, ch. 01 §8.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenericArgs {
+    pub args: Vec<GenericArg>,
+    /// From `<` to `>`.
+    pub span: Span,
+}
+
+/// [0.2] One generic argument. A name is always parsed as a type (resolution decides whether
+/// it names a `const` parameter); an expression argument is an integer literal, a negated
+/// one, or a block `{ … }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GenericArg {
+    Type(Type),
+    Const(Expr),
+}
+
+/// [0.2] `SelfParam ::= 'self' | '&' 'self' | '&' 'mut' 'self'`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelfParam {
+    pub kind: SelfKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfKind {
+    /// `self`: the receiver by value.
+    Value,
+    /// `&self`.
+    Ref,
+    /// `&mut self`.
+    RefMut,
+}
+
 // =============================================================================================
 // Clauses
 // =============================================================================================
@@ -404,7 +635,8 @@ pub enum ClauseKind {
     Ensures(SpecExpr),
     /// `'decreases' SpecExpr ( ',' SpecExpr )*` — never empty.
     Decreases(Vec<SpecExpr>),
-    /// `'uses' Ident ( ',' Ident )*` — distinct effect names; only `io` in 0.1.
+    /// `'uses' Ident ( ',' Ident )*` — distinct effect names; only `io` in 0.1, and in 0.2 also
+    /// `alloc fs net time rand env thread` (ch. 01 §8.11).
     Uses(Vec<Ident>),
     /// `'invariant' SpecExpr` (loops only).
     Invariant(SpecExpr),
@@ -455,11 +687,43 @@ pub enum TypeKind {
     Nat,
     /// `'Seq' '<' Type '>'` (specification only).
     Seq(Box<Type>),
-    /// A struct, enum or alias name.
+    /// A struct, enum or alias name (and in 0.2 a type parameter or a generic type used
+    /// without arguments).
     Path(Path),
+    /// [0.2] `'(' Type ',' Type ( ',' Type )* ','? ')'` — two or more elements.
+    Tuple(Vec<Type>),
+    /// [0.2] `Path GArgs`: a generic instance such as `Vec<u8>` or `Result<T, E>`.
+    Instance { path: Path, args: Box<GenericArgs> },
+    /// [0.2] `FnType`, optionally `partial`; contracted only as the right-hand side of an
+    /// alias ([`TypeAliasItem::clauses`]).
+    Fn(FnType),
+    /// [0.2] `Self`, inside a trait or an impl.
+    SelfType,
+    /// [0.2] `str`, behind a reference (ch. 01 §8.6).
+    Str,
 }
 
-/// `IntType ::= 'i8' | 'i16' | 'i32' | 'i64' | 'u8' | 'u16' | 'u32' | 'u64' | 'usize'`.
+/// [0.2] `FnType ::= 'fn' '(' ( FnTypeParam ( ',' FnTypeParam )* ','? )? ')' ( '->' Type )?`,
+/// optionally preceded by `partial` (ch. 01 §8.13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnType {
+    pub partial: Option<Span>,
+    pub params: Vec<FnTypeParam>,
+    /// `None` when no `-> T` is written (the function returns `()`).
+    pub ret: Option<Box<Type>>,
+}
+
+/// [0.2] `FnTypeParam ::= ( Ident ':' )? Type`. Named parameters are what the clauses of a
+/// contracted function type refer to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnTypeParam {
+    pub name: Option<Ident>,
+    pub ty: Type,
+    pub span: Span,
+}
+
+/// `IntType ::= 'i8' | 'i16' | 'i32' | 'i64' | 'u8' | 'u16' | 'u32' | 'u64' | 'usize'`, and
+/// in 0.2 `'u128' | 'i128'` (ch. 01 §8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IntType {
     I8,
@@ -471,10 +735,12 @@ pub enum IntType {
     U32,
     U64,
     Usize,
+    U128,
+    I128,
 }
 
 impl IntType {
-    pub const ALL: [IntType; 9] = [
+    pub const ALL: [IntType; 11] = [
         IntType::I8,
         IntType::I16,
         IntType::I32,
@@ -484,6 +750,8 @@ impl IntType {
         IntType::U32,
         IntType::U64,
         IntType::Usize,
+        IntType::U128,
+        IntType::I128,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -497,6 +765,8 @@ impl IntType {
             IntType::U32 => "u32",
             IntType::U64 => "u64",
             IntType::Usize => "usize",
+            IntType::U128 => "u128",
+            IntType::I128 => "i128",
         }
     }
 
@@ -552,6 +822,85 @@ pub enum StmtKind {
     Assume(SpecExpr),
     /// `'proof' ProofBlock`.
     Proof(ProofBlock),
+    /// [0.2] `Label? 'loop' LoopClause* Block`.
+    Loop(LoopStmt),
+    /// [0.2] `Label? 'for' ForPat 'in' Expr LoopClause* Block`.
+    For(ForStmt),
+    /// [0.2] `'break' LabelRef? ';'`.
+    Break(Option<Label>),
+    /// [0.2] `'continue' LabelRef? ';'`.
+    Continue(Option<Label>),
+    /// [0.2] `'let' Pattern ( ':' Type )? '=' Expr ( 'else' Block )? ';'` with a pattern that is
+    /// not a plain (possibly `mut`) name, or with `else`. `let x = e;` and `let mut x = e;` stay
+    /// [`StmtKind::Let`].
+    LetPattern(Box<LetPatternStmt>),
+}
+
+/// [0.2] `Label ::= '\'' Ident ':'` before a loop, and `LabelRef ::= '\'' Ident` after `break`
+/// or `continue`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Label {
+    /// The name without the quote.
+    pub name: String,
+    /// The `'name` token (without the `:` of a definition).
+    pub span: Span,
+}
+
+/// [0.2] `Label? 'loop' LoopClause* Block`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopStmt {
+    pub label: Option<Label>,
+    /// `invariant` clauses and at most one `decreases`, in source order.
+    pub clauses: Vec<Clause>,
+    pub body: Block,
+}
+
+/// [0.2] `Label? 'for' ForPat 'in' Expr LoopClause* Block`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForStmt {
+    pub label: Option<Label>,
+    pub pat: ForPat,
+    pub iter: ForIter,
+    /// `invariant` clauses and at most one `decreases`, in source order.
+    pub clauses: Vec<Clause>,
+    pub body: Block,
+}
+
+/// [0.2] `ForPat ::= Ident | '(' Ident ( ',' Ident )* ')' | '_'`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForPat {
+    pub kind: ForPatKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForPatKind {
+    Name(Ident),
+    /// Never empty.
+    Tuple(Vec<Ident>),
+    Wildcard,
+}
+
+/// [0.2] What a `for` loop iterates over (ch. 01 §8.7). The operands are parsed with struct
+/// literals disallowed in undelimited position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForIter {
+    /// `lo..hi` or `lo..=hi`.
+    Range { lo: Box<Expr>, hi: Box<Expr>, inclusive: bool },
+    /// `&v` or `&mut v` — a borrowable place.
+    Borrow { kind: BorrowKind, place: Box<Expr>, span: Span },
+    /// Any other expression: a `Vec` that is consumed, or `v.enumerate()`.
+    Expr(Box<Expr>),
+}
+
+/// [0.2] A destructuring `let`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LetPatternStmt {
+    pub pattern: Pattern,
+    pub ty: Option<Type>,
+    pub init: Expr,
+    /// The `else` block, which must diverge.
+    pub else_block: Option<Block>,
 }
 
 /// `'let' 'mut'? Ident ( ':' Type )? '=' Expr ';'` — also the `let` of a specification
@@ -643,11 +992,16 @@ pub struct ExprStmt {
     pub semi: bool,
 }
 
-/// `While ::= 'while' Cond LoopClause* Block`.
+/// `While ::= 'while' Cond LoopClause* Block`, and in 0.2
+/// `( '#' '[' 'unroll' ']' )? Label? 'while' ( 'let' Pattern '=' )? Cond LoopClause* Block`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhileStmt {
     /// Request unrolling in optimized code.
     pub unroll: bool,
+    /// [0.2]
+    pub label: Option<Label>,
+    /// [0.2] The pattern of `while let Pattern = Expr`; `cond` is then the scrutinee.
+    pub let_pattern: Option<Box<Pattern>>,
     /// Parsed with struct literals disallowed in undelimited position (ch. 01 §2.4).
     pub cond: Expr,
     /// `invariant` clauses and at most one `decreases`, in source order.
@@ -793,7 +1147,8 @@ pub enum ExprKind {
     Int(IntLit),
     /// `'true' | 'false'`.
     Bool(bool),
-    /// `StringLiteral` — only as the whole argument of a call of `print_str`.
+    /// `StringLiteral` — only as the whole argument of a call (in 0.1 only of `print_str`)
+    /// and as the whole initializer of a `const` of type `str` (ch. 01 §8.1).
     Str(StrLit),
     /// A byte string literal of type `[u8; N]`.
     ByteString(StrLit),
@@ -860,6 +1215,23 @@ pub enum ExprKind {
     Cast { expr: Box<Expr>, kind: CastKind, kw_span: Span, ty: Type },
     /// ✦ `forall |binders| e`, `exists |binders| e` (level 1).
     Quant(Quant),
+    /// [0.2] `'(' Expr ',' Expr ( ',' Expr )* ','? ')'` — two or more elements.
+    Tuple(Vec<Expr>),
+    /// [0.2] `Postfix '.' IntLiteral` — a tuple or tuple-struct field.
+    TupleField { base: Box<Expr>, index: u32, index_span: Span },
+    /// [0.2] `Postfix '.' Ident ( '::' GArgs )? '(' ( Arg ( ',' Arg )* ','? )? ')'`.
+    MethodCall(MethodCall),
+    /// [0.2] `Postfix '?'` — error propagation (executable only).
+    Try(Box<Expr>),
+    /// [0.2] `Closure` (not in specifications).
+    Closure(Box<Closure>),
+    /// [0.2] `'*' Unary` — a `Box` payload or the referent of a receiver (level 14).
+    Deref(Box<Expr>),
+    /// [0.2] ✦ `Postfix '@'` — the view of a `Vec`, array, slice or collection (ch. 02 §11.1).
+    View(Box<Expr>),
+    /// [0.2] `Postfix '[' Expr? '..' Expr? ']'` — a subslice, legal only as the final
+    /// projection of a borrowed place (an executable call argument or a `for` sequence).
+    Subslice { base: Box<Expr>, lo: Option<Box<Expr>>, hi: Option<Box<Expr>> },
 }
 
 /// An integer literal (ch. 01 §1).
@@ -907,12 +1279,47 @@ impl IntBound {
     }
 }
 
-/// `Call ::= Path '(' ( Arg ( ',' Arg )* ','? )? ')'`. Only named functions, lemmas and
-/// built-ins are called; there are no function values in 0.1.
+/// `Call ::= Path '(' ( Arg ( ',' Arg )* ','? )? ')'`. In 0.1 only named functions, lemmas and
+/// built-ins are called. In 0.2 the callee may also be a tuple variant, a tuple struct, or a
+/// local of function type, and turbofish arguments `f::<T>(…)` may follow the path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
     pub callee: Path,
+    /// [0.2] `::<…>` after the callee.
+    pub generics: Option<Box<GenericArgs>>,
     pub args: Vec<Arg>,
+}
+
+/// [0.2] `receiver.method::<…>(args)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MethodCall {
+    pub receiver: Box<Expr>,
+    pub method: Ident,
+    pub generics: Option<GenericArgs>,
+    pub args: Vec<Arg>,
+}
+
+/// [0.2] `Closure ::= 'move'? '|' ( ClosureParam ( ',' ClosureParam )* )? '|'
+/// ( '->' Type FnClause* Block | Expr )`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Closure {
+    /// The span of `move`, if written.
+    pub is_move: Option<Span>,
+    pub params: Vec<ClosureParam>,
+    /// `-> T`; when present, `body` is a [`ExprKind::Block`].
+    pub ret: Option<Type>,
+    /// `requires`, `ensures` and `uses`, only after `-> T`.
+    pub clauses: Vec<Clause>,
+    /// An executable expression.
+    pub body: Box<Expr>,
+}
+
+/// [0.2] `ClosureParam ::= Ident ( ':' Type )?`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosureParam {
+    pub name: Ident,
+    pub ty: Option<Type>,
+    pub span: Span,
 }
 
 impl Call {
@@ -942,12 +1349,14 @@ pub enum BorrowKind {
     Mut,
 }
 
-/// A struct literal.
+/// A struct literal (in 0.2 also a struct-like variant `E::V { … }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructLit {
     pub path: Path,
-    /// In source order (any order is legal; all fields are required).
+    /// In source order (any order is legal; all fields are required without `..base`).
     pub fields: Vec<FieldInit>,
+    /// [0.2] The functional update `..base`, after the fields.
+    pub base: Option<Box<Expr>>,
 }
 
 /// `Ident ':' Expr` in a struct literal.
@@ -959,9 +1368,12 @@ pub struct FieldInit {
 }
 
 /// `If ::= 'if' Cond Block ( 'else' ( If | Block ) )?`. In specification mode the blocks
-/// are spec blocks.
+/// are spec blocks. [0.2] `if let Pattern = Expr Block …`: `let_pattern` is the pattern and
+/// `cond` the scrutinee.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IfExpr {
+    /// [0.2]
+    pub let_pattern: Option<Box<Pattern>>,
     /// Parsed with struct literals disallowed in undelimited position (ch. 01 §2.4).
     pub cond: Box<Expr>,
     pub then_block: Block,
@@ -997,7 +1409,7 @@ pub struct Arm {
 }
 
 /// `Pattern ::= '_' | 'Some' '(' ( Ident | '_' ) ')' | 'None' | Ident '::' Ident
-///            | '-'? IntLiteral | 'true' | 'false'`.
+///            | '-'? IntLiteral | 'true' | 'false'`, and the additions of ch. 01 §8.2.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pattern {
     pub kind: PatternKind,
@@ -1018,6 +1430,36 @@ pub enum PatternKind {
     Int { negative: bool, lit: IntLit },
     /// `true` / `false`.
     Bool(bool),
+    /// [0.2] A binding `x` or `mut x`, only as a sub-pattern (`SubPat`) or the whole pattern
+    /// of a `let`.
+    Binding { mutable: Option<Span>, name: Ident },
+    /// [0.2] `Path '(' SubPat, … ')'` — a tuple variant, tuple struct, `Ok(…)` or `Err(…)`.
+    TupleStruct { path: Path, elems: Vec<Pattern> },
+    /// [0.2] `Path '{' Ident ( ':' SubPat )?, … ( ',' '..' )? '}'`.
+    Struct { path: Path, fields: Vec<FieldPattern>, rest: bool },
+    /// [0.2] `'(' SubPat ',' SubPat, … ')'` — two or more elements.
+    Tuple(Vec<Pattern>),
+    /// [0.2] `Pattern '|' Pattern …` — two or more alternatives; they bind nothing.
+    Or(Vec<Pattern>),
+    /// [0.2] `'-'? IntLiteral '..=' '-'? IntLiteral` — inclusive.
+    Range { lo: RangeBound, hi: RangeBound },
+}
+
+/// [0.2] One end of a range pattern.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeBound {
+    pub negative: bool,
+    pub lit: IntLit,
+    pub span: Span,
+}
+
+/// [0.2] `Ident ( ':' SubPat )?` in a struct pattern; without a sub-pattern it binds the field
+/// to a variable of the same name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldPattern {
+    pub name: Ident,
+    pub pattern: Option<Pattern>,
+    pub span: Span,
 }
 
 /// The payload pattern of `Some(…)`.
@@ -1027,6 +1469,8 @@ pub enum SomeBinding {
     Name(Ident),
     /// `_`: binds nothing. The span is that of `_`.
     Wildcard(Span),
+    /// [0.2] Any other sub-pattern: `Some(mut x)`, `Some((a, b))`, `Some(E::V(x))`, ….
+    Pattern(Box<Pattern>),
 }
 
 /// One `op eᵢ` link of a comparison chain.

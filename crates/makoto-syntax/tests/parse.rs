@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use makoto_base::FileId;
 use makoto_syntax::ast::{ExprKind, ItemKind, StmtKind};
-use makoto_syntax::{codes, debug, decode_source, parse_file, FileRole};
+use makoto_syntax::{codes, debug, decode_source, parse_file, profile, FileRole};
 
 const IMPL: FileRole = FileRole::Impl;
 const SPEC: FileRole = FileRole::Spec;
@@ -210,7 +210,8 @@ fn statements_and_tails() {
     // A `;` missing at the end of a line is reported once and the parse goes on.
     assert_eq!(exec_errs("let a = 1\nlet b = 2;"), [codes::MISSING_SEMICOLON]);
     assert_eq!(exec_errs("let x;"), [codes::LET_WITHOUT_INIT]);
-    assert_eq!(exec_errs("let _ = 1;"), [codes::UNEXPECTED_TOKEN]);
+    // 0.2 (ch. 01 §8.2): `let Pattern = e;`, so `_` discards the value.
+    assert_eq!(exec_stmt("let _ = 1;"), "(let-pat _ 1)");
     assert_eq!(exec_errs("g() = 1;"), [codes::NOT_A_PLACE]);
     assert_eq!(exec_errs("(x) = 1;"), [codes::NOT_A_PLACE]);
     assert_eq!(exec_stmt("a[i].f = 1;"), "(= (. (index a i) f) 1)");
@@ -239,9 +240,12 @@ fn match_arms_and_commas() {
     assert_eq!(exec_errs("let v = match x { _ => return };"), [codes::ARM_NEEDS_BLOCK]);
     assert_eq!(exec_errs("match x { _ => y = 1 }"), [codes::ARM_NEEDS_BLOCK]);
     assert_eq!(exec_errs("match x { y => 1 }"), [codes::BAD_PATTERN]);
-    assert_eq!(exec_errs("match x { Some(Some(y)) => 1 }"), [codes::BAD_PATTERN]);
-    assert_eq!(exec_errs("match x { Some(1) => 1 }"), [codes::BAD_PATTERN]);
-    assert_eq!(exec_errs("match x { 1 | 2 => 1 }"), [codes::BAD_PATTERN]);
+    // 0.2 (ch. 01 §8.2): nested patterns, or-patterns and inclusive ranges; a half-open range
+    // is still not a pattern.
+    assert_eq!(
+        exec_expr("match x { Some(Some(y)) => 1, Some(1) => 2, 1 | 2 => 3, 4..=5 => 4 }"),
+        "(match x (arm (Some (Some y)) 1) (arm (Some 1) 2) (arm (or 1 2) 3) (arm (range 4 5) 4))"
+    );
     assert_eq!(exec_errs("match x { 1..5 => 1 }"), [codes::BAD_PATTERN]);
 }
 
@@ -326,12 +330,15 @@ fn calls_borrows_and_strings() {
     assert_eq!(exec_stmt("print_str(\"a\\n\");"), "(expr (call print_str \"a\\n\"))");
     assert_eq!(exec_errs("let s = \"x\";"), [codes::Unsupported::StringValues.code()]);
     assert_eq!(exec_errs("print_str(\"x\" );"), Vec::<String>::new());
-    assert_eq!(exec_errs("f(\"x\");"), [codes::Unsupported::StringValues.code()]);
+    // 0.2 (ch. 01 §8.1): a string literal is a whole call argument of any call.
+    assert_eq!(exec_errs("f(\"x\");"), Vec::<String>::new());
+    assert_eq!(exec_errs("f(\"x\" == y);"), [codes::Unsupported::StringValues.code()]);
     assert_eq!(exec_errs("let x = 1 + &y;"), [codes::MISPLACED_BORROW]);
     assert_eq!(exec_errs("assert g(&x);"), [codes::MISPLACED_BORROW]);
     assert_eq!(exec_errs("g(&(a + b));"), [codes::NOT_A_PLACE]);
     assert_eq!(exec_errs("g(&f());"), [codes::NOT_A_PLACE]);
-    assert_eq!(exec_errs("let v = *x;"), [codes::UNEXPECTED_TOKEN]);
+    // 0.2: `*` dereferences a `Box` or a receiver.
+    assert_eq!(exec_expr("*x + 1"), "(+ (deref x) 1)");
 }
 
 #[test]
@@ -341,8 +348,6 @@ fn spec_only_syntax_in_exec_contexts() {
         "let x = a ==> b;",
         "let x = a <==> b;",
         "let y = old(x);",
-        "let y = s.push(1);",
-        "let y = s.update(0, 1);",
         "let y = Seq::empty();",
         "let y = result;",
     ] {
@@ -351,6 +356,10 @@ fn spec_only_syntax_in_exec_contexts() {
     assert_eq!(errs(SPEC, "spec fn f() -> int { unreachable }"), [codes::EXEC_ONLY_IN_SPEC]);
     // Context-neutral arguments accept specification syntax.
     exec_stmt("f(x, forall |i: int| i == i, old(y), s.push(1));");
+    // 0.2: in executable positions `push`, `update`, `concat` and `subrange` are method calls
+    // (of `Vec`, for example); `len()` stays the built-in.
+    assert_eq!(exec_expr("s.push(1)"), "(method s push 1)");
+    assert_eq!(exec_expr("s.update(0, 1).len()"), "(len (method s update 0 1))");
 }
 
 #[test]
@@ -376,7 +385,8 @@ fn clauses_per_item_kind() {
     assert_eq!(errs(IMPL, "fn f() decreases 1 decreases 2 {}"), [codes::DUPLICATE_CLAUSE]);
     assert_eq!(errs(IMPL, "fn f() uses foo {}"), [codes::BAD_EFFECT]);
     assert_eq!(errs(IMPL, "fn f() uses io, io {}"), [codes::BAD_EFFECT]);
-    assert_eq!(errs(IMPL, "fn f() uses alloc {}"), [codes::Unsupported::Effect.code()]);
+    assert_eq!(errs(IMPL, "fn f() uses ffi {}"), [codes::Unsupported::Effect.code()]);
+    ok(IMPL, "fn f() uses alloc, thread {}");
     assert_eq!(errs(SPEC, "spec fn f() { 1 }"), [codes::UNEXPECTED_TOKEN]);
     ok(IMPL, "fn f() requires a ensures b requires c decreases d uses io ensures e {}");
 }
@@ -407,7 +417,7 @@ fn items_attributes_and_modifiers() {
     assert_eq!(errs(IMPL, "#[inline(always)] struct S {}"), [codes::BAD_ATTRIBUTE]);
     assert_eq!(errs(SPEC, "#[inline(always)] fn f();"), [codes::BAD_ATTRIBUTE]);
     assert_eq!(errs(IMPL, "#[test] struct S {}"), [codes::BAD_ATTRIBUTE]);
-    assert_eq!(errs(IMPL, "#[derive(Clone)] struct S {}"), [codes::BAD_ATTRIBUTE]);
+    assert_eq!(errs(IMPL, "#[derive(Debug)] struct S {}"), [codes::Unsupported::Macros.code()]);
     assert_eq!(errs(IMPL, "#[derive(Copy)] fn f() {}"), [codes::BAD_ATTRIBUTE]);
     assert_eq!(errs(IMPL, "#[test(x)] fn f() {}"), [codes::BAD_ATTRIBUTE]);
     assert_eq!(errs(IMPL, "#[test] #[test] fn f() {}"), [codes::BAD_ATTRIBUTE]);
@@ -456,7 +466,9 @@ fn file_role_restrictions() {
 #[test]
 fn constructs_outside_0_1_are_named() {
     use codes::Unsupported as U;
-    let cases: &[(&str, U)] = &[
+    // Lifted by 0.2 (ch. 01 §8): the parser accepts them and `profile::constructs_beyond_0_1`
+    // names them with the code and message 0.1 refused them with.
+    let lifted: &[(&str, U)] = &[
         ("fn f() { let t = (1, 2); }", U::Tuples),
         ("fn f() { let (a, b) = g(); }", U::Tuples),
         ("struct S(u8);", U::Tuples),
@@ -471,7 +483,6 @@ fn constructs_outside_0_1_are_named() {
         ("fn f(x: Wrapper<u8>) {}", U::Generics),
         ("fn f() { let x = g::<u8>(); }", U::Generics),
         ("trait T {}", U::Traits),
-        ("fn f(x: impl T) {}", U::Traits),
         ("impl S { fn f() {} }", U::Methods),
         ("fn f(self) {}", U::Methods),
         ("fn f(&mut self) {}", U::Methods),
@@ -482,27 +493,47 @@ fn constructs_outside_0_1_are_named() {
         ("fn f() { loop {} }", U::LoopLoops),
         ("fn f() { break; }", U::Break),
         ("fn f() { continue; }", U::Continue),
+        ("fn f(a: [u8; 2]) { g(&a[0]); }", U::ElementBorrows),
+        ("fn f(a: [u8; 2]) { g(&a[0..1]); }", U::ElementBorrows),
+        ("fn f(x: Box<u8>) {}", U::HeapAllocation),
+        ("fn f(x: Vec<u8>) {}", U::HeapAllocation),
+        ("fn f(s: &str) {}", U::StringValues),
+        ("fn f() { g(\"x\"); }", U::StringValues),
+        ("fn f(x: i128) {}", U::WideIntegers),
+        ("fn f() { let x = 1u128; }", U::WideIntegers),
+        ("partial fn f() {}", U::PartialFn),
+        ("fn f() uses net {}", U::Effect),
+    ];
+    for (src, u) in lifted {
+        let (file, d) = parse_file(FileId(0), IMPL, src);
+        assert!(d.is_empty(), "{src}: {}", render(src, &d));
+        let beyond = profile::constructs_beyond_0_1(&file);
+        let got: Vec<_> = beyond.iter().map(|x| (x.code.as_str(), x.message.as_str())).collect();
+        assert_eq!(got.len(), 1, "{src}: {got:?}");
+        assert_eq!(got[0].0, u.code(), "{src}: {got:?}");
+        if *u != U::Effect {
+            assert_eq!(got[0].1, u.message(), "{src}");
+        } else {
+            assert_eq!(got[0].1, "not supported in 0.1: effect `net`");
+        }
+        assert!(got[0].1.starts_with("not supported in 0.1: "), "{src}");
+    }
+    // Still excluded by 0.2: refused by the parser under the 0.1 code, with the 0.2 message.
+    let excluded: &[(&str, U)] = &[
+        ("fn f(x: impl T) {}", U::Traits),
         ("fn f(x: u8) { let r = &x; }", U::LocalReferences),
         ("fn f(x: u8) { let r: &u8 = g(); }", U::LocalReferences),
-        ("fn f(a: [u8; 2]) { g(&a[0]); }", U::ElementBorrows),
-        ("fn f(a: [u8; 2]) { g(a[0..1]); }", U::ElementBorrows),
         ("fn f() -> &u8 {}", U::StoredReferences),
         ("struct S { r: &u8 }", U::StoredReferences),
         ("type R = &u8;", U::StoredReferences),
         ("fn f(x: &&u8) {}", U::StoredReferences),
         ("fn f(x: Option<&u8>) {}", U::StoredReferences),
         ("fn f(x: &[&u8]) {}", U::StoredReferences),
-        ("fn f(x: Box<u8>) {}", U::HeapAllocation),
-        ("fn f(x: Vec<u8>) {}", U::HeapAllocation),
         ("fn f() { let s = \"x\"; }", U::StringValues),
-        ("fn f(s: &str) {}", U::StringValues),
         ("fn f() { let x = 1.5; }", U::FloatingPoint),
         ("fn f(x: f64) {}", U::FloatingPoint),
         ("fn f() { let x = 2f32; }", U::FloatingPoint),
-        ("fn f(x: i128) {}", U::WideIntegers),
         ("fn f(x: isize) {}", U::WideIntegers),
-        ("fn f() { let x = 1u128; }", U::WideIntegers),
-        ("partial fn f() {}", U::PartialFn),
         ("trusted fn f() {}", U::TrustedFn),
         ("extern fn f();", U::ExternFn),
         ("fn f(p: *const u8) {}", U::RawPointers),
@@ -515,30 +546,37 @@ fn constructs_outside_0_1_are_named() {
         ("fn f(c: char) {}", U::CharType),
         ("fn f() { let c = 'a'; }", U::CharType),
         ("fn f(x: &'a u8) {}", U::Lifetimes),
-        ("fn f() uses net {}", U::Effect),
+        ("fn f() uses ffi {}", U::Effect),
         ("pub use a::b;", U::ReExports),
+        ("fn f(x: &dyn T) {}", U::DynTrait),
+        ("async fn f() {}", U::AsyncAwait),
+        ("trait T { type Item; }", U::AssociatedItems),
+        ("impl Drop for S {}", U::DropImpls),
+        ("fn f() { 'a: { } }", U::NonLoopLabels),
     ];
-    for (src, u) in cases {
+    for (src, u) in excluded {
         let (_, d) = parse_file(FileId(0), IMPL, src);
         let got: Vec<_> = d.iter().map(|x| (x.code.as_str(), x.message.as_str())).collect();
         assert_eq!(got.len(), 1, "{src}: {got:?}");
         assert_eq!(got[0].0, u.code(), "{src}: {got:?}");
         if *u != U::Effect {
-            assert_eq!(got[0].1, u.message(), "{src}");
+            assert_eq!(got[0].1, profile::refusal(*u), "{src}");
         } else {
-            assert_eq!(got[0].1, "not supported in 0.1: effect `net`");
+            assert_eq!(got[0].1, "not supported in 0.2: effect `ffi`");
         }
-        assert!(got[0].1.starts_with("not supported in 0.1: "), "{src}");
     }
+    assert_eq!(profile::refusal(U::WideIntegers), "not supported in 0.2: `isize`");
+    assert_eq!(profile::refusal(U::Traits), "not supported in 0.2: `impl Trait` types");
+    assert_eq!(profile::refusal(U::Lifetimes), "not supported in 0.2: lifetimes");
 }
 
 #[test]
 fn unsupported_items_do_not_cascade() {
-    // The unsupported item is skipped as a whole; the next item parses.
-    let src = "impl S {\n    fn f() {}\n}\nfn g() {}\ntrait T { fn h(); }\nfn k() {}\n";
+    // An excluded item is skipped as a whole; the next item parses.
+    let src = "async fn s() {\n    f();\n}\nfn g() {}\nextern fn h() { k(); }\nfn k() {}\n";
     let (f, d) = parse_file(FileId(0), IMPL, src);
     let codes: Vec<_> = d.iter().map(|x| x.code.as_str()).collect();
-    assert_eq!(codes, ["E0206", "E0205"]);
+    assert_eq!(codes, ["E0231", "E0221"]);
     let names: Vec<_> = f.items.iter().map(|i| i.kind.name().unwrap().name.as_str()).collect();
     assert_eq!(names, ["g", "k"]);
 }

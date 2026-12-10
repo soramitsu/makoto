@@ -571,7 +571,13 @@ pub(crate) fn lower_spec_fn(env: &mut Env, idx: usize) -> R<SpecFn> {
             _ => {}
         }
     }
-    let body = icx.spec_at(&f.body.expr, &sig.ret, SMode::params());
+    // A spec function without a body is a trait or impl member, refused at load.
+    let Some(f_body) = &f.body else {
+        let (code, msg) = crate::beyond_0_1(makoto_syntax::codes::Unsupported::Traits);
+        icx.err(code, f.name.span, msg);
+        return Err(());
+    };
+    let body = icx.spec_at(&f_body.expr, &sig.ret, SMode::params());
     let Ok(body) = body else { return Err(()) };
     if failed {
         return Err(());
@@ -708,7 +714,14 @@ pub(crate) fn lower_lemma(env: &mut Env, idx: usize) -> R<Lemma> {
     }
     let body = match kind {
         LemmaSrc::Axiom(_) => None,
-        LemmaSrc::Lemma(l) => match icx.proof_steps(&l.body, SMode::proof()) {
+        // A lemma without a proof is a trait or impl member, refused at load.
+        LemmaSrc::Lemma(ast::LemmaItem { body: None, name, .. }) => {
+            let (code, msg) = crate::beyond_0_1(makoto_syntax::codes::Unsupported::Traits);
+            icx.err(code, name.span, msg);
+            failed = true;
+            None
+        }
+        LemmaSrc::Lemma(ast::LemmaItem { body: Some(proof), .. }) => match icx.proof_steps(proof, SMode::proof()) {
             Ok(mut steps) => {
                 let mut next = 0;
                 number_steps(&mut steps, &mut next);

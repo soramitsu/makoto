@@ -20,6 +20,9 @@ pub(crate) fn int_ty(t: IntType) -> IntTy {
         IntType::U32 => IntTy::U32,
         IntType::U64 => IntTy::U64,
         IntType::Usize => IntTy::Usize,
+        // Refused at load with E0218 (`makoto_syntax::profile::constructs_beyond_0_1`), so no
+        // checked tree contains them.
+        IntType::U128 | IntType::I128 => unreachable!("128-bit integers are refused before resolution"),
     }
 }
 
@@ -64,6 +67,23 @@ impl<'a> Env<'a> {
                         Err(())
                     }
                 }
+            }
+            TypeKind::Tuple(_) | TypeKind::Instance { .. } | TypeKind::Fn(_) | TypeKind::SelfType | TypeKind::Str => {
+                use makoto_syntax::codes::Unsupported as U;
+                let u = match &t.kind {
+                    TypeKind::Tuple(_) => U::Tuples,
+                    TypeKind::Instance { path, .. } => match path.name.name.as_str() {
+                        "Result" => U::ResultType,
+                        "Box" | "Vec" | "String" => U::HeapAllocation,
+                        _ => U::Generics,
+                    },
+                    TypeKind::Fn(_) => U::Closures,
+                    TypeKind::SelfType => U::Methods,
+                    _ => U::StringValues,
+                };
+                let (code, msg) = crate::beyond_0_1(u);
+                self.err(code, t.span, msg);
+                Err(())
             }
         }
     }
@@ -153,11 +173,16 @@ impl<'a> Env<'a> {
                 let mut seen = BTreeSet::new();
                 let mut vs = Vec::new();
                 for v in &e.variants {
-                    if !seen.insert(v.name.clone()) {
-                        self.err(codes::DUPLICATE_MEMBER, v.span, format!("duplicate variant `{}`", v.name));
+                    if !matches!(v.fields, ast::VariantFields::Unit) {
+                        let (code, msg) = crate::beyond_0_1(makoto_syntax::codes::Unsupported::EnumPayloads);
+                        self.err(code, v.span, msg);
                         return Err(());
                     }
-                    vs.push(v.name.clone());
+                    if !seen.insert(v.name.name.clone()) {
+                        self.err(codes::DUPLICATE_MEMBER, v.name.span, format!("duplicate variant `{}`", v.name.name));
+                        return Err(());
+                    }
+                    vs.push(v.name.name.clone());
                 }
                 Ok(Resolved::Variants(vs))
             }

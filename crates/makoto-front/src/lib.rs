@@ -45,6 +45,46 @@ use makoto_core::*;
 use makoto_syntax::ast::{ClauseKind, FileRole};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The code and message of a construct of the 0.2 syntax (ch. 01 §8) that this front end
+/// does not check: what 0.1 refused it with. Loading refuses every file that has one
+/// ([`makoto_syntax::profile::constructs_beyond_0_1`]), so the arms that call this are a
+/// second line of defence; no arm accepts such a construct silently.
+pub(crate) fn beyond_0_1(u: makoto_syntax::codes::Unsupported) -> (&'static str, String) {
+    (u.code(), u.message())
+}
+
+/// [`beyond_0_1`] for the expressions and statements of the 0.2 syntax; the ones 0.1 had no
+/// refusal code for are unexpected tokens there.
+pub(crate) fn node_beyond_0_1(what: Beyond<'_>) -> (&'static str, String) {
+    use makoto_syntax::ast::{ExprKind as E, StmtKind as S};
+    use makoto_syntax::codes::{Unsupported as U, UNEXPECTED_TOKEN};
+    let u = match what {
+        Beyond::Expr(E::Tuple(_) | E::TupleField { .. }) => U::Tuples,
+        Beyond::Expr(E::MethodCall(_)) => U::Methods,
+        Beyond::Expr(E::Closure(_)) => U::Closures,
+        Beyond::Expr(E::Subslice { .. }) => U::ElementBorrows,
+        Beyond::Expr(E::Try(_)) => return (UNEXPECTED_TOKEN, "not supported in 0.1: the `?` operator".into()),
+        Beyond::Expr(E::Deref(_)) => return (UNEXPECTED_TOKEN, "not supported in 0.1: the dereference operator".into()),
+        Beyond::Expr(E::View(_)) => return (UNEXPECTED_TOKEN, "not supported in 0.1: views `e@`".into()),
+        Beyond::Stmt(S::Loop(_)) => U::LoopLoops,
+        Beyond::Stmt(S::For(_)) => U::ForLoops,
+        Beyond::Stmt(S::Break(_)) => U::Break,
+        Beyond::Stmt(S::Continue(_)) => U::Continue,
+        Beyond::Stmt(S::LetPattern(_)) => {
+            return (makoto_syntax::codes::BAD_PATTERN, "not supported in 0.1: destructuring `let`".into())
+        }
+        Beyond::Expr(_) | Beyond::Stmt(_) => return (UNEXPECTED_TOKEN, "not supported in 0.1".into()),
+    };
+    beyond_0_1(u)
+}
+
+/// A node for [`node_beyond_0_1`].
+#[derive(Clone, Copy)]
+pub(crate) enum Beyond<'a> {
+    Expr(&'a makoto_syntax::ast::ExprKind),
+    Stmt(&'a makoto_syntax::ast::StmtKind),
+}
+
 /// Options of [`check_package`].
 #[derive(Clone, Debug, Default)]
 pub struct Options {

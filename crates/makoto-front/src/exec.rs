@@ -482,6 +482,18 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 self.err(codes::SPEC_IN_EXEC, span, "a specification-only construct cannot be used in executable code");
                 Err(())
             }
+            ExprKind::Tuple(_)
+            | ExprKind::TupleField { .. }
+            | ExprKind::MethodCall(_)
+            | ExprKind::Try(_)
+            | ExprKind::Closure(_)
+            | ExprKind::Deref(_)
+            | ExprKind::View(_)
+            | ExprKind::Subslice { .. } => {
+                let (code, msg) = crate::node_beyond_0_1(crate::Beyond::Expr(&e.kind));
+                self.err(code, span, msg);
+                Err(())
+            }
         }
     }
 
@@ -1611,6 +1623,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     self.emit(StmtKind::Ghost(g.kind), g.span);
                 }
                 Ok(())
+            }
+            AStmt::Loop(_) | AStmt::For(_) | AStmt::Break(_) | AStmt::Continue(_) | AStmt::LetPattern(_) => {
+                let (code, msg) = crate::node_beyond_0_1(crate::Beyond::Stmt(&s.kind));
+                self.err(code, span, msg);
+                Err(())
             }
         }
     }

@@ -35,7 +35,7 @@ fn specification_operators_keep_their_binding_across_formatting() {
             assert!(parsed.diags.is_empty(), "{expression}: {:?}", parsed.diags);
             let [item] = parsed.file.items.as_slice() else { panic!("{text}") };
             let ItemKind::SpecFn(f) = &item.kind else { panic!("{text}") };
-            let ExprKind::Block(b) = &f.body.expr.kind else { panic!("{text}") };
+            let ExprKind::Block(b) = &f.body.as_ref().unwrap().expr.kind else { panic!("{text}") };
             let tail = b.tail.as_ref().unwrap();
             assert_eq!(debug::print_expr(tail, false), expected, "{expression}");
         }
@@ -80,7 +80,15 @@ fn recoverable_errors_identify_the_original_bytes_and_keep_the_following_item() 
         (Proof, "lemma p() { assert ok by «unknown»; }", codes::UNKNOWN_HINT),
         (Proof, "lemma p() { let «mut» a = 1; }", codes::IMMUTABLE_GHOST),
         (Impl, "fn f() { check(&mut «m::scratch_bytes(n)»); }", codes::NOT_A_PLACE),
-        (Impl, "fn f() { check(&mut «p.data[i].tag»); }", Unsupported::ElementBorrows.code()),
+        (Impl, "fn f() { check(&mut «p.data(i).tag»); }", codes::NOT_A_PLACE),
+        (Impl, "fn f() { check(&mut «p.data[..i][0]»); }", codes::NOT_A_PLACE),
+        (Impl, "fn f() { let s = «a[1..]»; }", codes::MISPLACED_BORROW),
+        (Impl, "fn f() { let x = g().«await»; }", Unsupported::AsyncAwait.code()),
+        (Impl, "fn f() { «'a»: { g(); } }", Unsupported::NonLoopLabels.code()),
+        (Spec, "spec fn f() -> bool { g(«|»x| x) }", codes::EXEC_ONLY_IN_SPEC),
+        (Impl, "#[derive(Copy, «Debug»)] struct S {}", Unsupported::Macros.code()),
+        (Impl, "impl «Drop» for S {}", Unsupported::DropImpls.code()),
+        (Impl, "fn f() uses «ffi» {}", Unsupported::Effect.code()),
         (Impl, "fn f() { let b = x < y «<=» z; }", codes::EXEC_COMPARISON_CHAIN),
         (Impl, "fn f() ensures old(«result») <= result {}", codes::MISPLACED_RESULT),
         (Impl, "fn f() { let b = «self» == 0; }", codes::MISPLACED_SELF),
@@ -116,7 +124,7 @@ fn recovers_outside_nested_delimiters_in_executable_and_proof_blocks() {
     let code = "fn f() {
         let bad = g(1, [2, (3 + )], h({ inner(); 4 }));
         check(&mut scratch_bytes(16));
-        let bad2 = if (*bad) { skipped(); } else { skipped_too(); };
+        let bad2 = if (+bad) { skipped(); } else { skipped_too(); };
         return 7;
     }";
     let parsed = parse(FileId(5), Some(FileRole::Impl), code);
@@ -141,8 +149,7 @@ fn recovers_outside_nested_delimiters_in_executable_and_proof_blocks() {
 fn unsupported_declarations_do_not_publish_their_nested_items() {
     let file = FileId(37);
     for (declaration, kind, token) in [
-        ("impl Container { fn leaked() { if ok { f(); } } }", Unsupported::Methods, "impl"),
-        ("trait Internal { fn leaked(); }", Unsupported::Traits, "trait"),
+        ("async fn leaked() { if ok { f(); } }", Unsupported::AsyncAwait, "async"),
         ("extern fn leaked();", Unsupported::ExternFn, "extern"),
         ("macro_rules! emit { () => { fn leaked() {} } }", Unsupported::Macros, "macro_rules"),
         ("mod nested { pub const LEAK: u8 = 0; }", Unsupported::NestedModules, "{"),

@@ -67,6 +67,7 @@ fn resolve_one(env: &mut Env, cx: Ctx, dom: &Dom, scrut: &Ty, p: &ast::Pattern) 
         (PatternKind::OptionSome(b), Dom::Option) => Ok(Pat::Some(match b {
             SomeBinding::Name(n) => Some(n.clone()),
             SomeBinding::Wildcard(_) => None,
+            SomeBinding::Pattern(x) => return beyond_0_1(env, x, "nested patterns"),
         })),
         (PatternKind::OptionNone, Dom::Option) => Ok(Pat::None),
         (PatternKind::Bool(b), Dom::Bool) => Ok(Pat::Bool(*b)),
@@ -121,7 +122,25 @@ fn resolve_one(env: &mut Env, cx: Ctx, dom: &Dom, scrut: &Ty, p: &ast::Pattern) 
         (PatternKind::Bool(_), _) => mismatch(env, "a Boolean literal"),
         (PatternKind::Variant { .. }, _) => mismatch(env, "an enum variant"),
         (PatternKind::Int { .. }, _) => mismatch(env, "an integer literal"),
+        (PatternKind::Binding { .. }, _) => beyond_0_1(env, p, "binding patterns"),
+        (PatternKind::TupleStruct { .. } | PatternKind::Struct { .. }, _) => beyond_0_1(env, p, "enums with payloads"),
+        (PatternKind::Tuple(_), _) => beyond_0_1(env, p, "tuples"),
+        (PatternKind::Or(_), _) => beyond_0_1(env, p, "or-patterns"),
+        (PatternKind::Range { .. }, _) => beyond_0_1(env, p, "range patterns"),
     }
+}
+
+/// A pattern of the 0.2 syntax (ch. 01 §8.2), refused at load
+/// (`makoto_syntax::profile::constructs_beyond_0_1`); never accepted here.
+fn beyond_0_1<T>(env: &mut Env, p: &ast::Pattern, what: &str) -> R<T> {
+    use makoto_syntax::codes::Unsupported as U;
+    let (code, msg) = match &p.kind {
+        PatternKind::TupleStruct { .. } | PatternKind::Struct { .. } => crate::beyond_0_1(U::EnumPayloads),
+        PatternKind::Tuple(_) => crate::beyond_0_1(U::Tuples),
+        _ => (codes::BAD_PATTERN, format!("not supported in 0.1: {what}")),
+    };
+    env.err(code, p.span, msg);
+    Err(())
 }
 
 /// Resolve and check the patterns of one `match`. Returns them in arm order.

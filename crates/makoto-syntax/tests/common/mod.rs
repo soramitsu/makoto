@@ -31,7 +31,7 @@ pub fn spec_expr(src: &str) -> String {
     let (f, d) = parse_file(FileId(0), FileRole::Spec, &file);
     assert!(d.is_empty(), "unexpected diagnostics for {src:?}:\n{}", render(&file, &d));
     let ItemKind::SpecFn(sf) = &f.items[0].kind else { panic!("not a spec fn") };
-    let ExprKind::Block(b) = &sf.body.expr.kind else { panic!("body is not a block") };
+    let ExprKind::Block(b) = &sf.body.as_ref().expect("body").expr.kind else { panic!("body is not a block") };
     debug::print_expr(b.tail.as_ref().expect("tail"), false)
 }
 

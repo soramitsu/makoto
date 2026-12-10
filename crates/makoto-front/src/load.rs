@@ -15,7 +15,10 @@
 //!   `src/name.spec.mkt` / `src/name.proof.mkt`; the root module may have `main.spec.mkt` and
 //!   `main.proof.mkt`;
 //! * `mod` anywhere else, a duplicate `mod`, `mod main;`, a missing module file and a source
-//!   file that belongs to no declared module are errors.
+//!   file that belongs to no declared module are errors;
+//! * a file that parses but uses syntax beyond 0.1 (ch. 01 §8) is refused, construct by
+//!   construct, by [`makoto_syntax::profile::constructs_beyond_0_1`]; like a parse error, that
+//!   stops the package before resolution.
 
 use crate::codes;
 use makoto_base::{Diagnostic, Diagnostics, FileId, SourceMap, Span};
@@ -160,6 +163,14 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], diags: &mut Diagn
         let (tree, pd) = makoto_syntax::parse_file(file, role, text);
         if pd.has_errors() {
             parse_failed = true;
+        } else {
+            // The parser accepts the 0.2 syntax (ch. 01 §8); this front end checks the 0.1
+            // language and refuses everything beyond it with the 0.1 codes.
+            let beyond = makoto_syntax::profile::constructs_beyond_0_1(&tree);
+            if !beyond.is_empty() {
+                parse_failed = true;
+                beyond.into_iter().for_each(|d| diags.push(d));
+            }
         }
         diags.extend(pd);
         by_module.insert((module.to_string(), role_slot(role)), file);
