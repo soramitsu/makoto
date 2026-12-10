@@ -310,7 +310,7 @@ fn executable_aggregate_constructors_check_the_declared_layout_and_payload() {
         ),
         let_(maybe, Rvalue::Some(byte())),
         let_(empty, Rvalue::None),
-        let_(tag, Rvalue::Variant { ty: kind, index: 1 }),
+        let_(tag, Rvalue::Variant { ty: kind, index: 1, fields: Vec::new() }),
         ret_unit(),
     ]));
     let program = builder.finish();
@@ -355,7 +355,7 @@ fn executable_aggregate_constructors_check_the_declared_layout_and_payload() {
         (5, Rvalue::None, "`None` into a non-Option destination"),
         (
             5,
-            Rvalue::Variant { ty: kind, index: 2 },
+            Rvalue::Variant { ty: kind, index: 2, fields: Vec::new() },
             "has no variant 2",
         ),
         (
@@ -363,6 +363,7 @@ fn executable_aggregate_constructors_check_the_declared_layout_and_payload() {
             Rvalue::Variant {
                 ty: record,
                 index: 0,
+                fields: Vec::new(),
             },
             "is not an enum",
         ),
@@ -651,3 +652,6 @@ fn refined_array_constants_must_be_fully_evaluated_at_every_leaf() {
 
 #[path = "malformed.rs"]
 mod malformed;
+
+#[path = "profile_02.rs"]
+mod profile_02;

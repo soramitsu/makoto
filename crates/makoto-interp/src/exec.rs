@@ -246,6 +246,10 @@ fn body_needs_entry(body: &[Stmt]) -> bool {
         StmtKind::Call { ghost_args, .. } => ghost_args.iter().any(uses_old),
         StmtKind::Let { .. } | StmtKind::BoundsCheck { .. } | StmtKind::Assign { .. }
         | StmtKind::Return { .. } | StmtKind::Unreachable => false,
+        // [0.2] No nested block or ghost argument; executing one is refused in `stmt`.
+        StmtKind::Break { .. } | StmtKind::Continue { .. } | StmtKind::VariantCheck { .. }
+        | StmtKind::RangeCheck { .. } | StmtKind::Drop { .. } | StmtKind::Spawn { .. }
+        | StmtKind::WithLock { .. } => false,
     })
 }
 
@@ -517,6 +521,9 @@ impl<'p> Machine<'p> {
             idx.push(match pr {
                 Proj::Index(l) => Some(Self::index_value(fr, *l)?),
                 Proj::Field(_) => None,
+                Proj::Deref | Proj::Variant(_) | Proj::Range(..) => {
+                    return internal(format!("projection {pr:?}: not supported in 0.1"))
+                }
             });
         }
         let Some(slot) = fr.slots.get_mut(pl.local.index()) else { return internal("no such local") };
@@ -636,7 +643,8 @@ impl<'p> Machine<'p> {
             }
             Rvalue::Some(o) => Ok(Value::Option(Some(Box::new(self.operand(fr, o)?)))),
             Rvalue::None => Ok(Value::Option(None)),
-            Rvalue::Variant { ty, index } => Ok(Value::Enum(*ty, *index)),
+            Rvalue::Variant { ty, index, fields } if fields.is_empty() => Ok(Value::Enum(*ty, *index)),
+            Rvalue::Variant { .. } | Rvalue::Tag(_) | Rvalue::Unbox(_) => internal(format!("{rv:?}: not supported in 0.1")),
         }.map(Slot::Val)
     }
 
@@ -711,6 +719,13 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Flow::Normal)
             }
+            StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::VariantCheck { .. }
+            | StmtKind::RangeCheck { .. }
+            | StmtKind::Drop { .. }
+            | StmtKind::Spawn { .. }
+            | StmtKind::WithLock { .. } => internal(format!("`{}`: not supported in 0.1", s.kind.kind_name())),
         }
     }
 
@@ -882,6 +897,7 @@ impl<'p> Machine<'p> {
                         Slot::Val(Value::Array(vec![Value::Int(0, IntTy::U8); *n as usize]))
                     }
                     Some(Arg::Value(o)) => self.operand_slot(fr, o)?,
+                    Some(Arg::Const(n)) => return internal(format!("a loan of constant {n}: not supported in 0.1")),
                     Some(Arg::Shared(pl)) if pl.proj.is_empty() => {
                         match fr.slots.get_mut(pl.local.index()).and_then(Slot::shared_loan) {
                             Some(slot) => slot,
@@ -960,6 +976,9 @@ impl<'p> Machine<'p> {
                 return Ok(());
             }
             Intrinsic::Host(op) => return Err(Abort::Io(std::io::Error::other(format!("{} requires checked native execution", op.name())))),
+            Intrinsic::PrintBytes | Intrinsic::EprintBytes | Intrinsic::Heap(_) | Intrinsic::Sync(_) => {
+                return internal(format!("intrinsic {i:?}: not supported in 0.1"))
+            }
             Intrinsic::ReadByte => {
                 let byte = self.read_byte()?;
                 if let Some(d) = dst {

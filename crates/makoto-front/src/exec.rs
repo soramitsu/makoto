@@ -239,7 +239,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 self.env.quiet -= 1;
                 match r {
                     Ok(ValueDef::Fn(i)) => self.env.force_fn_sig(i).ok().map(|s| s.ret),
-                    Ok(ValueDef::Intrinsic(i)) => Some(i.return_type()),
+                    Ok(ValueDef::Intrinsic(i)) => i.return_type(),
                     _ => None,
                 }
             }
@@ -524,7 +524,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 let (ty, v) = self.env.force_const(i, span)?;
                 Ok(Some(self.const_exec(&v, &ty, hint, span)))
             }
-            ValueDef::Variant(id, index) => Ok(Some(Val { lo: Lo::Rv(Rvalue::Variant { ty: id, index }), ty: Ty::Enum(id) })),
+            ValueDef::Variant(id, index) => Ok(Some(Val { lo: Lo::Rv(Rvalue::Variant { ty: id, index, fields: Vec::new() }), ty: Ty::Enum(id) })),
             other => {
                 let what = match other {
                     ValueDef::Fn(_) | ValueDef::Intrinsic(_) | ValueDef::SpecFn(_) => "a function (there are no function values in 0.1)",
@@ -594,7 +594,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     CValue::Variant(i) => *i,
                     _ => 0,
                 };
-                Val { lo: Lo::Rv(Rvalue::Variant { ty: *id, index }), ty: ty.clone() }
+                Val { lo: Lo::Rv(Rvalue::Variant { ty: *id, index, fields: Vec::new() }), ty: ty.clone() }
             }
             Ty::Array(et, _) => {
                 let xs = match v {
@@ -1255,6 +1255,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             Intrinsic::PrintUint => Some(Ty::Int(IntTy::U64)),
             Intrinsic::PrintBool => Some(Ty::Bool),
             Intrinsic::PrintStr | Intrinsic::Println | Intrinsic::ReadByte => None,
+            // [0.2] Name resolution finds none of these in 0.1 (`intrinsic_by_name`).
+            Intrinsic::PrintBytes | Intrinsic::EprintBytes | Intrinsic::Heap(_) | Intrinsic::Sync(_) => {
+                self.err(codes::INTERNAL, span, format!("`{name}`: not supported in 0.1"));
+                return Err(());
+            }
         };
         let want = if matches!(i, Intrinsic::Println | Intrinsic::ReadByte) { 0 } else { 1 };
         if c.args.len() != want {
@@ -1285,7 +1290,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         if i == Intrinsic::ReadByte {
             // Append the optional record after user functions to preserve existing Core identities.
             let fid = self.env.optional_id(i);
-            let ty = i.return_type();
+            let ty = i.return_type().expect("read_byte has a fixed result type");
             let dst = self.temp(ty.clone(), span);
             self.emit(StmtKind::Call { dst: Some(dst), callee: Callee::Fn(fid), args, ghost_args: Vec::new() }, span);
             return Ok(op_val(self.copy_or_move(dst), ty));

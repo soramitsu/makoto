@@ -383,7 +383,7 @@ fn literal(p: &Program, e: &Spec) -> Value {
         SpecKind::None => Value::None,
         SpecKind::Array(es) => Value::Array(es.iter().map(|e| literal(p, e)).collect()),
         SpecKind::Coerce(e) => literal(p, e),
-        SpecKind::Variant(id, v) => {
+        SpecKind::Variant(id, v, payload) if payload.is_empty() => {
             let TypeDef::Enum(t) = p.ty(*id) else { unreachable!() };
             Value::Variant(t.name.clone(), t.variants[*v as usize].clone())
         }
@@ -467,6 +467,9 @@ impl Normalizer<'_> {
             Ty::Slice(t) => node("slice", vec![self.ty(t)]),
             Ty::Seq(t) => node("seq", vec![self.ty(t)]),
             Ty::Option(t) => node("option", vec![self.ty(t)]),
+            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) | Ty::MathMap(..) | Ty::MathSet(_) => {
+                unreachable!("validated 0.1 Core: 0.2 nodes are refused by the validator")
+            }
         }
     }
 
@@ -591,6 +594,7 @@ impl Normalizer<'_> {
                         SpecPattern::Int(i) => node("int", vec![atom(i)]),
                         SpecPattern::Bool(b) => node("bool", vec![atom(b)]),
                         SpecPattern::Wildcard => atom("_"),
+                        SpecPattern::Bind { .. } => unreachable!("validated 0.1 Core: 0.2 nodes are refused by the validator"),
                     };
                     children.push(node("arm", vec![pat, self.expr(&arm.body)]));
                     self.scope.truncate(depth);
@@ -620,10 +624,12 @@ impl Normalizer<'_> {
             Repeat(a, n) => node("repeat", vec![self.expr(a), atom(n)]),
             Some(a) => node("some", vec![self.expr(a)]),
             None => atom("none"),
-            Variant(id, v) => {
+            Variant(id, v, payload) if payload.is_empty() => {
                 let TypeDef::Enum(t) = self.p.ty(*id) else { unreachable!() };
                 node("variant", vec![atom(&t.variants[*v as usize])])
             }
+            Variant(..) | MapEmpty | MapInsert(..) | MapRemove(..) | MapGet(..) | MapDom(_) | SetEmpty | SetInsert(..)
+            | SetRemove(..) | SetContains(..) | SetLen(_) | Tag(_) | Capacity(_) => unreachable!("validated 0.1 Core: 0.2 nodes are refused by the validator"),
         };
         node("typed", vec![self.ty(&e.ty), kind])
     }
@@ -708,6 +714,9 @@ impl World<'_> {
             Ty::Slice(t) => format!("[{}]", self.source_type(t, base)),
             Ty::Option(t) => format!("Option<{}>", self.source_type(t, base)),
             Ty::Seq(t) => format!("Seq<{}>", self.source_type(t, base)),
+            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) | Ty::MathMap(..) | Ty::MathSet(_) => {
+                unreachable!("validated 0.1 Core: 0.2 nodes are refused by the validator")
+            }
         }
     }
 
@@ -715,7 +724,9 @@ impl World<'_> {
         match t {
             Ty::Struct(i) | Ty::Enum(i) | Ty::Refined(i) => !self.surface.nameable.contains(i),
             Ty::Array(t, _) | Ty::Slice(t) | Ty::Option(t) | Ty::Seq(t) => self.hidden_type(t),
-            _ => false,
+            Ty::Box(t) | Ty::Vec(t) | Ty::Shared(t) | Ty::Mutex(t) | Ty::Atomic(t) | Ty::Task(t) | Ty::MathSet(t) => self.hidden_type(t),
+            Ty::MathMap(k, v) => self.hidden_type(k) || self.hidden_type(v),
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::MathInt | Ty::MathNat => false,
         }
     }
 

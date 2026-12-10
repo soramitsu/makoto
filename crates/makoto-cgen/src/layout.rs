@@ -43,6 +43,7 @@ impl<'a> Layout<'a> {
                 "sizeof(mk_unit) == 1".to_owned(),
             ),
             Ty::Bool => ("uint8_t".to_owned(), String::new(), String::new()),
+            Ty::Int(t) if t.is_wide() => return Err(unsupported(span, "128-bit integers")),
             Ty::Int(t) => (format!("uint{}_t", t.bits()), String::new(), String::new()),
             Ty::Refined(id) => {
                 let Some(TypeDef::Refine(r)) = self.program.types.get(id.index()) else {
@@ -57,6 +58,9 @@ impl<'a> Layout<'a> {
                 };
                 if e.variants.is_empty() {
                     return Err(unsupported(span, "empty enums"));
+                }
+                if e.has_payloads() {
+                    return Err(unsupported(span, "enums with payloads"));
                 }
                 let name = format!("mk_e{}", id.0);
                 let check = format!("offsetof({name}, tag) == 0 && sizeof({name}) == 4");
@@ -132,11 +136,14 @@ impl<'a> Layout<'a> {
                 );
                 (name, format!("uint8_t tag; {payload} value;"), check)
             }
-            Ty::Seq(_) | Ty::MathInt | Ty::MathNat => {
+            Ty::Seq(_) | Ty::MathInt | Ty::MathNat | Ty::MathMap(..) | Ty::MathSet(_) => {
                 return Err(unsupported(
                     span,
                     "specification types in executable storage",
                 ));
+            }
+            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => {
+                return Err(unsupported(span, "heap, lock, atomic and task types"));
             }
         };
         if !members.is_empty() && self.defined.insert(name.clone()) {

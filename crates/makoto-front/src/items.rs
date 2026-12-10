@@ -530,6 +530,7 @@ pub(crate) fn lower_fn(env: &mut Env, idx: usize) -> R<(Func, FnFacts)> {
         effects: sig.effects.clone(),
         body: Some(body),
         intrinsic: None,
+        partial: false,
         span: imp_src.item.span,
     };
     Ok((func, FnFacts { charged }))

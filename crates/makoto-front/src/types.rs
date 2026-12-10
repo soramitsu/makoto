@@ -289,6 +289,9 @@ impl<'a> Env<'a> {
             Ty::Struct(id) => self.struct_is_copy(*id),
             Ty::Slice(_) => false,
             Ty::MathInt | Ty::MathNat | Ty::Seq(_) => true,
+            // [0.2] Never formed by the 0.1 front end (`formation` refuses them).
+            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => false,
+            Ty::MathMap(..) | Ty::MathSet(_) => true,
         }
     }
 
@@ -318,6 +321,14 @@ impl<'a> Env<'a> {
             Ty::MathInt => "int".into(),
             Ty::MathNat => "nat".into(),
             Ty::Seq(e) => format!("Seq<{}>", self.ty_str(e)),
+            Ty::Box(e) => format!("Box<{}>", self.ty_str(e)),
+            Ty::Vec(e) => format!("Vec<{}>", self.ty_str(e)),
+            Ty::Shared(e) => format!("Shared<{}>", self.ty_str(e)),
+            Ty::Mutex(e) => format!("Mutex<{}>", self.ty_str(e)),
+            Ty::Atomic(e) => format!("Atomic<{}>", self.ty_str(e)),
+            Ty::Task(e) => format!("Task<{}>", self.ty_str(e)),
+            Ty::MathMap(k, v) => format!("Map<{}, {}>", self.ty_str(k), self.ty_str(v)),
+            Ty::MathSet(e) => format!("Set<{}>", self.ty_str(e)),
         }
     }
 
@@ -341,7 +352,11 @@ impl<'a> Env<'a> {
 
     fn formation(&mut self, t: &Ty, spec_ok: bool) -> Result<(), String> {
         match t {
+            Ty::Int(i) if i.is_wide() => Err(format!("`{}`: not supported in 0.1", i.name())),
             Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Struct(_) | Ty::Enum(_) | Ty::Refined(_) => Ok(()),
+            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) | Ty::MathMap(..) | Ty::MathSet(_) => {
+                Err(format!("`{}`: not supported in 0.1", self.ty_str(t)))
+            }
             Ty::Array(e, _) => {
                 self.formation(e, spec_ok)?;
                 if !self.is_scalar(e) {

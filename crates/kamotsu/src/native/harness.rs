@@ -240,7 +240,7 @@ impl<'p> Gen<'p> {
             (Value::Unit, Ty::Unit) => Rvalue::Use(Operand::Const(ConstVal::Unit)),
             (Value::Bool(x), Ty::Bool) => Rvalue::Use(Operand::Const(ConstVal::Bool(*x))),
             (Value::Int(x, it), Ty::Int(bt)) if it == bt => Rvalue::Use(Operand::Const(ConstVal::int(*x, *it))),
-            (Value::Enum(id, k), Ty::Enum(_)) => Rvalue::Variant { ty: *id, index: *k },
+            (Value::Enum(id, k), Ty::Enum(_)) => Rvalue::Variant { ty: *id, index: *k, fields: Vec::new() },
             (Value::Option(None), Ty::Option(_)) => Rvalue::None,
             (Value::Option(Some(x)), Ty::Option(e)) => {
                 let l = self.value(out, x, e, false)?;
@@ -410,6 +410,7 @@ impl<'p> Gen<'p> {
             effects: vec![Effect::Io],
             body: Some(body),
             intrinsic: None,
+            partial: false,
             span: Span::DUMMY,
         }
     }

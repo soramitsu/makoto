@@ -162,9 +162,15 @@ impl Package {
     }
 }
 
+/// The manifest capability of an effect of a loaded package. The 0.1 front end charges only
+/// `io` (the seven other effects are refused at the `uses` clause, and the Core validator
+/// refuses them with E0909), so the 0.2 effects cannot reach this function yet.
 pub fn capability_of(e: Effect) -> Capability {
     match e {
         Effect::Io => Capability::Io,
+        Effect::Alloc | Effect::Fs | Effect::Net | Effect::Time | Effect::Rand | Effect::Env | Effect::Thread => {
+            unreachable!("effect `{}`: not supported in 0.1 (validated 0.1 Core charges only io)", e.name())
+        }
     }
 }
 

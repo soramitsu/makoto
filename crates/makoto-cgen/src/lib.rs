@@ -131,3 +131,14 @@ fn bad_core(span: Span, message: &str) -> Diagnostic {
 fn unsupported(span: Span, feature: &str) -> Diagnostic {
     Diagnostic::error("C0102", span, format!("{feature}: not supported in 0.1"))
 }
+
+/// [0.2] C0720 — a `u128` or `i128` value on a recipe whose C compiler has no 128-bit
+/// integer type (`kotowari/05-toolchain.md` §11.7).
+pub const C_WIDE_INT_RECIPE: &str = "C0720";
+/// [0.2] C0721 — a program with a host effect or `thread` on a target without the Makoto host
+/// runtime (the Windows recipes; ch. 05 §11.6).
+pub const C_NO_HOST_RUNTIME: &str = "C0721";
+/// [0.2] C0722 — `emit-c --library` refuses to export a generic or partial function, a
+/// function with an effect other than `io` and `alloc`, or a function with a heap-typed
+/// parameter (ch. 05 §11.3, §11.9).
+pub const C_REFUSED_EXPORT: &str = "C0722";

@@ -167,8 +167,15 @@ fn spec_uses(s: &Spec, used: &mut BTreeSet<LocalId>) {
 fn place_uses(p: &Place, used: &mut BTreeSet<LocalId>) {
     used.insert(p.local);
     for x in &p.proj {
-        if let Proj::Index(l) = x {
-            used.insert(*l);
+        match x {
+            Proj::Index(l) => {
+                used.insert(*l);
+            }
+            Proj::Range(lo, hi) => {
+                used.insert(*lo);
+                used.insert(*hi);
+            }
+            Proj::Field(_) | Proj::Deref | Proj::Variant(_) => {}
         }
     }
 }
@@ -193,7 +200,11 @@ fn block_uses(b: &[Stmt], used: &mut BTreeSet<LocalId>, written: &mut BTreeSet<L
                 Rvalue::Struct { fields, .. } => fields.iter().for_each(|o| operand_uses(o, used)),
                 Rvalue::Array(xs) => xs.iter().for_each(|o| operand_uses(o, used)),
                 Rvalue::Repeat { elem, .. } => operand_uses(elem, used),
-                Rvalue::None | Rvalue::Variant { .. } => {}
+                Rvalue::None => {}
+                // [0.2] Validated 0.1 Core has none of these; the uses are still exact.
+                Rvalue::Variant { fields, .. } => fields.iter().for_each(|o| operand_uses(o, used)),
+                Rvalue::Tag(p) => place_uses(p, used),
+                Rvalue::Unbox(o) => operand_uses(o, used),
             },
             StmtKind::BoundsCheck { index, place, .. } => {
                 operand_uses(index, used);
@@ -212,7 +223,7 @@ fn block_uses(b: &[Stmt], used: &mut BTreeSet<LocalId>, written: &mut BTreeSet<L
             StmtKind::Call { args, ghost_args, .. } => {
                 for a in args {
                     match a {
-                        Arg::Scratch(_) => {},
+                        Arg::Scratch(_) | Arg::Const(_) => {},
                         Arg::Value(o) => operand_uses(o, used),
                         Arg::Shared(p) | Arg::Mut(p) => place_uses(p, used),
                     }
@@ -242,6 +253,25 @@ fn block_uses(b: &[Stmt], used: &mut BTreeSet<LocalId>, written: &mut BTreeSet<L
             }
             StmtKind::Unreachable => {}
             StmtKind::Ghost(g) => ghost_uses(g, used),
+            // [0.2] Validated 0.1 Core has none of these; the uses are still exact.
+            StmtKind::Break { .. } | StmtKind::Continue { .. } => {}
+            StmtKind::VariantCheck { place, .. } | StmtKind::Drop { place } => place_uses(place, used),
+            StmtKind::RangeCheck { place, lo, hi, .. } => {
+                place_uses(place, used);
+                operand_uses(lo, used);
+                operand_uses(hi, used);
+            }
+            StmtKind::Spawn { args, .. } => args.iter().for_each(|o| operand_uses(o, used)),
+            StmtKind::WithLock { mutex, args, .. } => {
+                place_uses(mutex, used);
+                for a in args {
+                    match a {
+                        Arg::Scratch(_) | Arg::Const(_) => {}
+                        Arg::Value(o) => operand_uses(o, used),
+                        Arg::Shared(p) | Arg::Mut(p) => place_uses(p, used),
+                    }
+                }
+            }
         }
     }
 }

@@ -216,8 +216,21 @@ impl<'p> Exec<'p> {
             | SpecKind::IntMin(_)
             | SpecKind::IntMax(_)
             | SpecKind::SeqEmpty
-            | SpecKind::None
-            | SpecKind::Variant(..) => Ok(()),
+            | SpecKind::None => Ok(()),
+            SpecKind::Variant(_, _, payload) if payload.is_empty() => Ok(()),
+            SpecKind::Variant(..)
+            | SpecKind::MapEmpty
+            | SpecKind::MapInsert(..)
+            | SpecKind::MapRemove(..)
+            | SpecKind::MapGet(..)
+            | SpecKind::MapDom(_)
+            | SpecKind::SetEmpty
+            | SpecKind::SetInsert(..)
+            | SpecKind::SetRemove(..)
+            | SpecKind::SetContains(..)
+            | SpecKind::SetLen(_)
+            | SpecKind::Tag(_)
+            | SpecKind::Capacity(_) => Err(shape(span, "a 0.2 specification term: not supported by rules version 1")),
             SpecKind::Old(a) => self.wd(st, env, true, a, key),
             SpecKind::Lift(a)
             | SpecKind::View(a)
@@ -567,6 +580,7 @@ impl<'p> Exec<'p> {
             SpecPattern::Int(n) => eq(sv.clone(), Term::Int(parse_int(n).ok_or_else(|| shape(span, "integer pattern"))?)),
             SpecPattern::Bool(b) => eq(sv.clone(), if *b { Term::BTrue } else { Term::BFalse }),
             SpecPattern::Wildcard => conj_keep(earlier.iter().map(|t| not(t.clone())).collect()),
+            SpecPattern::Bind { .. } => return Err(shape(span, "a binding pattern: not supported by rules version 1")),
         })
     }
 
@@ -659,6 +673,9 @@ impl<'p> Exec<'p> {
                     t = seq_get(t, idx);
                     ty = el;
                 }
+                Proj::Deref | Proj::Variant(_) | Proj::Range(..) => {
+                    return Err(shape(span, format!("projection {pr:?}: not supported by rules version 1")))
+                }
             }
         }
         Ok((t, ty))
@@ -685,6 +702,9 @@ impl<'p> Exec<'p> {
                 };
                 let inner = self.update(st, seq_get(root.clone(), idx.clone()), &el, rest, v, span)?;
                 Ok(app(Term::Const("Makoto.Seq.update"), vec![root, idx, inner]))
+            }
+            Some((pr @ (Proj::Deref | Proj::Variant(_) | Proj::Range(..)), _)) => {
+                Err(shape(span, format!("projection {pr:?}: not supported by rules version 1")))
             }
         }
     }
@@ -769,6 +789,7 @@ impl<'p> Exec<'p> {
                         Pattern::Int(n) => eq(sv.clone(), Term::Int(parse_int(n).ok_or_else(|| shape(span, "integer pattern"))?)),
                         Pattern::Bool(b) => eq(sv.clone(), if *b { Term::BTrue } else { Term::BFalse }),
                         Pattern::Wildcard => conj_keep(tests.iter().map(|t| not(t.clone())).collect()),
+                        Pattern::Bind { .. } => return Err(shape(span, "a binding pattern: not supported by rules version 1")),
                     };
                     tests.push(tag.clone());
                     let mut a = st.clone();
@@ -800,6 +821,13 @@ impl<'p> Exec<'p> {
                 self.ghost(&mut st, k, s.site, span)?;
                 Ok(Some(st))
             }
+            StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::VariantCheck { .. }
+            | StmtKind::RangeCheck { .. }
+            | StmtKind::Drop { .. }
+            | StmtKind::Spawn { .. }
+            | StmtKind::WithLock { .. } => Err(shape(span, format!("`{}`: not supported by rules version 1", s.kind.kind_name()))),
         }
     }
 
@@ -888,7 +916,10 @@ impl<'p> Exec<'p> {
                 Ty::Option(pl) => Term::NoneLit(carrier(self.p, pl, span)?),
                 _ => return Err(shape(span, "`None` of a non-Option destination")),
             },
-            Rvalue::Variant { ty, index } => variant_term(self.p, *ty, *index, span)?,
+            Rvalue::Variant { ty, index, fields } if fields.is_empty() => variant_term(self.p, *ty, *index, span)?,
+            Rvalue::Variant { .. } | Rvalue::Tag(_) | Rvalue::Unbox(_) => {
+                return Err(shape(span, format!("`{}`: not supported by rules version 1", pretty::rvalue(self.p, self.locals, rv))))
+            }
         };
         Self::moved(st, &ops);
         let d = self.alloc(st, dst, &format!("let at s{}", s.site.0), span)?;
@@ -1524,7 +1555,9 @@ pub(crate) fn modified_set(b: &[Stmt], out: &mut BTreeSet<LocalId>) {
                     }
                     Rvalue::Struct { fields: xs, .. } | Rvalue::Array(xs) => xs.iter().for_each(|o| op(o, out)),
                     Rvalue::Repeat { elem, .. } => op(elem, out),
-                    _ => {}
+                    Rvalue::Variant { fields: xs, .. } => xs.iter().for_each(|o| op(o, out)),
+                    Rvalue::Unbox(o) => op(o, out),
+                    Rvalue::Load(_) | Rvalue::Len(_) | Rvalue::None | Rvalue::Tag(_) => {}
                 }
             }
             StmtKind::BoundsCheck { dst, index, .. } => {
@@ -1545,7 +1578,7 @@ pub(crate) fn modified_set(b: &[Stmt], out: &mut BTreeSet<LocalId>) {
                         Arg::Mut(pl) => {
                             out.insert(pl.local);
                         }
-                        Arg::Shared(_) | Arg::Scratch(_) => {}
+                        Arg::Shared(_) | Arg::Scratch(_) | Arg::Const(_) => {}
                     }
                 }
             }
@@ -1571,6 +1604,36 @@ pub(crate) fn modified_set(b: &[Stmt], out: &mut BTreeSet<LocalId>) {
             StmtKind::Return { value: Some(o) } => op(o, out),
             StmtKind::Ghost(k) => ghost(k, out),
             StmtKind::Return { value: None } | StmtKind::Unreachable => {}
+            // [0.2] Refused by `stmt` under rules version 1; the set is still complete.
+            StmtKind::Break { .. } | StmtKind::Continue { .. } | StmtKind::VariantCheck { .. } => {}
+            StmtKind::RangeCheck { lo, hi, lo_dst, hi_dst, .. } => {
+                op(lo, out);
+                op(hi, out);
+                out.insert(*lo_dst);
+                out.insert(*hi_dst);
+            }
+            StmtKind::Drop { place } => {
+                out.insert(place.local);
+            }
+            StmtKind::Spawn { dst, args, .. } => {
+                args.iter().for_each(|o| op(o, out));
+                out.insert(*dst);
+            }
+            StmtKind::WithLock { dst, mutex, args, .. } => {
+                out.insert(mutex.local);
+                for a in args {
+                    match a {
+                        Arg::Value(o) => op(o, out),
+                        Arg::Mut(pl) => {
+                            out.insert(pl.local);
+                        }
+                        Arg::Shared(_) | Arg::Scratch(_) | Arg::Const(_) => {}
+                    }
+                }
+                if let Some(d) = dst {
+                    out.insert(*d);
+                }
+            }
         }
     }
 }
@@ -1623,7 +1686,9 @@ pub(crate) fn init_after(b: &[Stmt], mut init: BTreeSet<LocalId>) -> Option<BTre
                     }
                     Rvalue::Struct { fields: xs, .. } | Rvalue::Array(xs) => xs.iter().for_each(|o| mv(o, &mut init)),
                     Rvalue::Repeat { elem, .. } => mv(elem, &mut init),
-                    _ => {}
+                    Rvalue::Variant { fields: xs, .. } => xs.iter().for_each(|o| mv(o, &mut init)),
+                    Rvalue::Unbox(o) => mv(o, &mut init),
+                    Rvalue::Load(_) | Rvalue::Len(_) | Rvalue::None | Rvalue::Tag(_) => {}
                 }
                 init.insert(*dst);
             }
@@ -1681,6 +1746,34 @@ pub(crate) fn init_after(b: &[Stmt], mut init: BTreeSet<LocalId>) -> Option<BTre
             }
             StmtKind::Return { .. } | StmtKind::Unreachable => return None,
             StmtKind::Ghost(k) => ghost(k, &mut init),
+            // [0.2] Refused by `stmt` under rules version 1; the analysis is still exact.
+            StmtKind::Break { .. } | StmtKind::Continue { .. } => return None,
+            StmtKind::VariantCheck { .. } => {}
+            StmtKind::RangeCheck { lo, hi, lo_dst, hi_dst, .. } => {
+                mv(lo, &mut init);
+                mv(hi, &mut init);
+                init.insert(*lo_dst);
+                init.insert(*hi_dst);
+            }
+            StmtKind::Drop { place } => {
+                if place.proj.is_empty() {
+                    init.remove(&place.local);
+                }
+            }
+            StmtKind::Spawn { dst, args, .. } => {
+                args.iter().for_each(|o| mv(o, &mut init));
+                init.insert(*dst);
+            }
+            StmtKind::WithLock { dst, args, .. } => {
+                for a in args {
+                    if let Arg::Value(o) = a {
+                        mv(o, &mut init);
+                    }
+                }
+                if let Some(d) = dst {
+                    init.insert(*d);
+                }
+            }
         }
     }
     Some(init)
@@ -1701,7 +1794,9 @@ pub(crate) fn spec_children(e: &Spec) -> Vec<&Spec> {
         | SpecKind::IntMax(_)
         | SpecKind::SeqEmpty
         | SpecKind::None
-        | SpecKind::Variant(..) => Vec::new(),
+        | SpecKind::MapEmpty
+        | SpecKind::SetEmpty => Vec::new(),
+        SpecKind::Variant(_, _, xs) => xs.iter().collect(),
         SpecKind::Old(a)
         | SpecKind::Lift(a)
         | SpecKind::Coerce(a)
@@ -1711,9 +1806,21 @@ pub(crate) fn spec_children(e: &Spec) -> Vec<&Spec> {
         | SpecKind::View(a)
         | SpecKind::SeqLen(a)
         | SpecKind::Repeat(a, _)
-        | SpecKind::Some(a) => vec![a],
-        SpecKind::Binary(_, a, b) | SpecKind::SeqIndex(a, b) | SpecKind::SeqPush(a, b) | SpecKind::SeqConcat(a, b) => vec![a, b],
-        SpecKind::SeqUpdate(a, b, c) | SpecKind::SeqSubrange(a, b, c) | SpecKind::If(a, b, c) => vec![a, b, c],
+        | SpecKind::Some(a)
+        | SpecKind::MapDom(a)
+        | SpecKind::SetLen(a)
+        | SpecKind::Tag(a)
+        | SpecKind::Capacity(a) => vec![a],
+        SpecKind::Binary(_, a, b)
+        | SpecKind::SeqIndex(a, b)
+        | SpecKind::SeqPush(a, b)
+        | SpecKind::SeqConcat(a, b)
+        | SpecKind::MapRemove(a, b)
+        | SpecKind::MapGet(a, b)
+        | SpecKind::SetInsert(a, b)
+        | SpecKind::SetRemove(a, b)
+        | SpecKind::SetContains(a, b) => vec![a, b],
+        SpecKind::SeqUpdate(a, b, c) | SpecKind::SeqSubrange(a, b, c) | SpecKind::If(a, b, c) | SpecKind::MapInsert(a, b, c) => vec![a, b, c],
         SpecKind::Machine(_, _, xs) | SpecKind::SeqLit(xs) | SpecKind::Call(_, xs) | SpecKind::Struct(_, xs) | SpecKind::Array(xs) => xs.iter().collect(),
         SpecKind::Match(s, arms) => std::iter::once(&**s).chain(arms.iter().map(|a| &a.body)).collect(),
         SpecKind::Let(_, v, b) => vec![v, b],

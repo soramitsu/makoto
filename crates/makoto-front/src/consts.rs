@@ -267,7 +267,7 @@ impl<'a> Env<'a> {
                     CValue::Variant(i) => *i,
                     _ => 0,
                 };
-                Spec::new(SpecKind::Variant(*id, i), ty.clone(), span)
+                Spec::new(SpecKind::Variant(*id, i, Vec::new()), ty.clone(), span)
             }
             Ty::Array(et, _) => {
                 let xs = match v {
@@ -1295,10 +1295,23 @@ impl SpecEval<'_, '_> {
             SpecKind::Struct(_, xs) => SVal::Struct(xs.iter().map(|x| self.eval(x)).collect::<Result<_, _>>()?),
             SpecKind::Some(x) => SVal::Some(Box::new(self.eval(x)?)),
             SpecKind::None => SVal::None,
-            SpecKind::Variant(_, i) => SVal::Variant(*i),
+            SpecKind::Variant(_, i, payload) if payload.is_empty() => SVal::Variant(*i),
             SpecKind::Local(_) | SpecKind::Result | SpecKind::Old(_) => return Err("not a closed expression".into()),
             SpecKind::Call(..) => return Err("a call".into()),
             SpecKind::Forall(..) | SpecKind::Exists(..) => return Err("a quantifier".into()),
+            SpecKind::Variant(..)
+            | SpecKind::MapEmpty
+            | SpecKind::MapInsert(..)
+            | SpecKind::MapRemove(..)
+            | SpecKind::MapGet(..)
+            | SpecKind::MapDom(_)
+            | SpecKind::SetEmpty
+            | SpecKind::SetInsert(..)
+            | SpecKind::SetRemove(..)
+            | SpecKind::SetContains(..)
+            | SpecKind::SetLen(_)
+            | SpecKind::Tag(_)
+            | SpecKind::Capacity(_) => return Err("a 0.2 specification term: not supported in 0.1".into()),
         })
     }
 }

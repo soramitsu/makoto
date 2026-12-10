@@ -861,7 +861,7 @@ pub fn aggregates() -> Program {
     for variant in [1u32, 2] {
         let cv = m.temp(Ty::Enum(color));
         let r = m.temp(u8t.clone());
-        body.push(let_(cv, Rvalue::Variant { ty: color, index: variant }));
+        body.push(let_(cv, Rvalue::Variant { ty: color, index: variant, fields: Vec::new() }));
         body.push(call(Some(r), code, vec![Arg::Value(copy(cv))]));
         print_i(&mut m, &mut body, copy(r), U8);
         nl(&mut body);

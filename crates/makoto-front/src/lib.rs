@@ -416,9 +416,9 @@ fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Option
         let def = match env.types[idx].kind {
             env::TypeSrc::Struct(_) => {
                 let fields = env.struct_fields(id).into_iter().map(|f| FieldDef { name: f.name, ty: f.ty }).collect();
-                TypeDef::Struct(StructDef { name, fields, copy: env.struct_is_copy(id), span })
+                TypeDef::Struct(StructDef { name, fields, copy: env.struct_is_copy(id), linear: false, origin: None, span })
             }
-            env::TypeSrc::Enum(_) => TypeDef::Enum(EnumDef { name, variants: env.enum_variants(id), span }),
+            env::TypeSrc::Enum(_) => TypeDef::Enum(EnumDef { name, variants: env.enum_variants(id), payloads: Vec::new(), origin: None, span }),
             env::TypeSrc::Alias(_) => {
                 let base = env.refine_base(id).unwrap_or(Ty::Bool);
                 let pred = env.force_pred(idx).unwrap_or_else(|()| Spec::new(SpecKind::Bool(true), Ty::Bool, span));

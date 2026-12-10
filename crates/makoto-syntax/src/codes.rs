@@ -6,7 +6,11 @@
 //! * `E0100`–`E0199`: syntax errors (ch. 01 §2, ch. 02), file-role restrictions
 //!   (ch. 02 §10.1) and formatter failures;
 //! * `E0200`–`E0299`: constructs outside the 0.1 profile (ch. 06 §1), each reported as
-//!   `not supported in 0.1: <feature>` with one code per feature (see [`Unsupported`]).
+//!   `not supported in 0.1: <feature>` with one code per feature (see [`Unsupported`]);
+//!   within it, `E0230`–`E0249` are constructs outside the 0.2 profile (ch. 05 §11.7), each
+//!   reported as `not supported in 0.2: <feature>`. The 0.1 codes `E0201`–`E0229` keep their
+//!   meaning and a 0.2 front end still issues them for the features ch. 09 §1 keeps
+//!   excluded.
 //!
 //! A code is never reused for a different meaning. Every diagnostic produced by this crate is
 //! an error.
@@ -139,6 +143,10 @@ pub const FORMATTER_INTERNAL: &str = "E0199";
 
 /// A construct of the full language that 0.1 recognises and rejects. The diagnostic message
 /// is exactly `not supported in 0.1: <feature>`; [`Unsupported::Effect`] names the effect.
+///
+/// [0.2] The variants marked `[0.2]` (`E0230`–`E0234`) are constructs that the 0.2 profile
+/// still excludes; their message is `not supported in 0.2: <feature>`
+/// ([`Unsupported::is_02_exclusion`]). The 0.1 parser does not issue them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unsupported {
     /// `E0201` tuples: tuple types and expressions, tuple structs, `.0` fields, tuple patterns.
@@ -202,6 +210,16 @@ pub enum Unsupported {
     Effect,
     /// `E0229` re-exports: `pub use`.
     ReExports,
+    /// [0.2] `E0230` `dyn Trait`: trait objects (D-165).
+    DynTrait,
+    /// [0.2] `E0231` `async` and `await`: tasks are written with `spawn` and blocking calls.
+    AsyncAwait,
+    /// [0.2] `E0232` associated types and constants in traits and impls.
+    AssociatedItems,
+    /// [0.2] `E0233` user `Drop` impls (`impl Drop for T`): drops never run program code.
+    DropImpls,
+    /// [0.2] `E0234` a label in a position other than a loop: `'a: { … }`.
+    NonLoopLabels,
 }
 
 impl Unsupported {
@@ -238,6 +256,11 @@ impl Unsupported {
             Lifetimes => "E0227",
             Effect => "E0228",
             ReExports => "E0229",
+            DynTrait => "E0230",
+            AsyncAwait => "E0231",
+            AssociatedItems => "E0232",
+            DropImpls => "E0233",
+            NonLoopLabels => "E0234",
         }
     }
 
@@ -274,11 +297,31 @@ impl Unsupported {
             Lifetimes => "lifetimes",
             Effect => "effects other than `io`",
             ReExports => "re-exports",
+            DynTrait => "`dyn Trait`",
+            AsyncAwait => "`async`/`await`",
+            AssociatedItems => "associated types and constants",
+            DropImpls => "user `Drop` impls",
+            NonLoopLabels => "labels in a non-loop position",
         }
     }
 
-    /// The diagnostic message, `not supported in 0.1: <feature>`.
+    /// Whether this is one of the constructs that the 0.2 profile excludes (`E0230`–`E0249`).
+    pub fn is_02_exclusion(self) -> bool {
+        use Unsupported::*;
+        match self {
+            DynTrait | AsyncAwait | AssociatedItems | DropImpls | NonLoopLabels => true,
+            Tuples | EnumPayloads | ResultType | Generics | Traits | Methods | Closures | ForLoops
+            | LoopLoops | Break | Continue | LocalReferences | ElementBorrows | StoredReferences
+            | HeapAllocation | StringValues | FloatingPoint | WideIntegers | PartialFn | TrustedFn
+            | ExternFn | RawPointers | Macros | NestedModules | UnicodeIdentifiers | CharType
+            | Lifetimes | Effect | ReExports => false,
+        }
+    }
+
+    /// The diagnostic message: `not supported in 0.1: <feature>`, or
+    /// `not supported in 0.2: <feature>` for a 0.2 exclusion.
     pub fn message(self) -> String {
-        format!("not supported in 0.1: {}", self.feature())
+        let profile = if self.is_02_exclusion() { "0.2" } else { "0.1" };
+        format!("not supported in {profile}: {}", self.feature())
     }
 }

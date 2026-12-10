@@ -3,7 +3,7 @@
 
 use super::proof::{refutation, Phase};
 use crate::package::Package;
-use makoto_core::{IntTy, LocalId, Program, QName, Spec, Ty, TypeDef};
+use makoto_core::{LocalId, Program, QName, Spec, Ty, TypeDef};
 use makoto_front::surface::Data;
 use makoto_interp::{candidate::evaluate, SpecValue};
 use makoto_syntax::lexer::{lex, Punct, TokenKind};
@@ -52,7 +52,7 @@ fn pool(ctx: &Context, ty: &Ty, numbers: &[BigInt], limit: usize, nodes: usize, 
         Ty::Bool => [json!(false), json!(true)].into_iter().take(limit).collect(),
         Ty::Int(_) | Ty::MathInt | Ty::MathNat => {
             let range = match ty {
-                Ty::Int(t) => Some((BigInt::from(IntTy::min(*t)), BigInt::from(IntTy::max(*t)))),
+                Ty::Int(t) => Some((t.min_big(), t.max_big())),
                 _ => None,
             };
             numbers.iter().filter(|n| {
@@ -98,6 +98,8 @@ fn pool(ctx: &Context, ty: &Ty, numbers: &[BigInt], limit: usize, nodes: usize, 
             values.truncate(limit);
             values
         }
+        // [0.2] No candidate values: compatibility search of these types is not supported in 0.1.
+        Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) | Ty::MathMap(..) | Ty::MathSet(_) => Vec::new(),
     }
 }
 

@@ -47,6 +47,12 @@ impl<'a> World<'a> {
             Ty::Struct(id) | Ty::Refined(id) | Ty::Enum(id) => id.0 += self.type_offset,
             Ty::Seq(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::Option(t) => self.ty(t),
             Ty::Unit | Ty::Int(_) | Ty::MathInt | Ty::MathNat | Ty::Bool => {}
+            // [0.2] Renumbering is total; validation refuses these types before this point.
+            Ty::Box(t) | Ty::Vec(t) | Ty::Shared(t) | Ty::Mutex(t) | Ty::Atomic(t) | Ty::Task(t) | Ty::MathSet(t) => self.ty(t),
+            Ty::MathMap(k, v) => {
+                self.ty(k);
+                self.ty(v);
+            }
         }
     }
 
@@ -64,15 +70,19 @@ impl<'a> World<'a> {
         self.ty(&mut s.ty);
         match &mut s.kind {
             Local(_) | Bound(_) | SelfValue | Result | Int(_) | Bool(_) | Unit
-            | IntMin(_) | IntMax(_) | SeqEmpty | None => {}
-            Variant(id, _) => id.0 += self.type_offset,
+            | IntMin(_) | IntMax(_) | SeqEmpty | None | MapEmpty | SetEmpty => {}
+            Variant(id, _, payload) => {
+                id.0 += self.type_offset;
+                for a in payload { self.spec(a); }
+            }
             Old(e) | Lift(e) | Coerce(e) | Not(e) | Neg(e) | Field(e, _) | View(e)
-            | SeqLen(e) | Repeat(e, _) | Some(e) => self.spec(e),
-            Binary(_, a, b) | SeqIndex(a, b) | SeqPush(a, b) | SeqConcat(a, b) => {
+            | SeqLen(e) | Repeat(e, _) | Some(e) | MapDom(e) | SetLen(e) | Tag(e) | Capacity(e) => self.spec(e),
+            Binary(_, a, b) | SeqIndex(a, b) | SeqPush(a, b) | SeqConcat(a, b) | MapRemove(a, b) | MapGet(a, b)
+            | SetInsert(a, b) | SetRemove(a, b) | SetContains(a, b) => {
                 self.spec(a);
                 self.spec(b);
             }
-            SeqUpdate(a, b, c) | SeqSubrange(a, b, c) | If(a, b, c) => {
+            SeqUpdate(a, b, c) | SeqSubrange(a, b, c) | If(a, b, c) | MapInsert(a, b, c) => {
                 self.spec(a);
                 self.spec(b);
                 self.spec(c);
@@ -91,7 +101,12 @@ impl<'a> World<'a> {
             Match(e, arms) => {
                 self.spec(e);
                 for arm in arms {
-                    if let SpecPattern::Some(Option::Some(b)) = &mut arm.pattern { self.binder(b); }
+                    match &mut arm.pattern {
+                        SpecPattern::Some(Option::Some(b)) => self.binder(b),
+                        SpecPattern::Bind { binders, .. } => binders.iter_mut().flatten().for_each(|b| self.binder(b)),
+                        SpecPattern::Some(Option::None) | SpecPattern::None | SpecPattern::Variant(_)
+                        | SpecPattern::Int(_) | SpecPattern::Bool(_) | SpecPattern::Wildcard => {}
+                    }
                     self.spec(&mut arm.body);
                 }
             }
@@ -166,7 +181,7 @@ impl<'a> World<'a> {
             name: f.name.clone(), public: f.public, test: f.test, inline_always: false, params: f.params.clone(),
             ret: f.ret.clone(), locals: f.locals[..f.params.len()].to_vec(),
             requires: f.requires.clone(), ensures: f.ensures.clone(), decreases: f.decreases.clone(),
-            effects: f.effects.clone(), body: None, intrinsic: None, span: Span::DUMMY,
+            effects: f.effects.clone(), body: None, intrinsic: None, partial: f.partial, span: Span::DUMMY,
         };
         self.name(&mut contract.name);
         self.ty(&mut contract.ret);

@@ -102,7 +102,7 @@ fn reads_constructions_and_stores_raise_nothing() {
         let_(t3, Rvalue::Repeat { elem: cint(0, U8), len: 4 }),
         let_(t4, Rvalue::Some(cint(1, U8))),
         let_(t5, Rvalue::None),
-        let_(t6, Rvalue::Variant { ty: colour, index: 1 }),
+        let_(t6, Rvalue::Variant { ty: colour, index: 1, fields: Vec::new() }),
         let_(t7, use_(copy(a))),
         assign(pl_field(p, &[1]), copy(t0)),
         ret_unit(),

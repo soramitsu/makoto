@@ -19,6 +19,9 @@
 mod exec;
 mod host;
 pub use host::*;
+mod intrinsics;
+pub use intrinsics::*;
+pub mod names;
 mod spec;
 mod ty;
 
@@ -112,7 +115,9 @@ pub struct Program {
     /// Lemmas and axioms.
     pub lemmas: Vec<Lemma>,
     /// The five output intrinsics first, in [`Intrinsic`] declaration order, then the
-    /// package's functions. A package reading stdin appends the input record.
+    /// package's functions. A package reading stdin appends the input record. [0.2] The
+    /// records of the polymorphic `Heap` and `Sync` families, one per instantiation, follow
+    /// the user functions, ordered by canonical name (ch. 03 §6.2).
     /// An intrinsic record has module `@builtin`, its source name
     /// (`print_int`, …), `public = true`, `test = false`, `Span::DUMMY`, effect `Io`, no body
     /// and no contract; its one typed parameter, when it has one, is local 0 with origin
@@ -171,12 +176,24 @@ impl TypeDef {
     }
 }
 
+/// A record type. In 0.2 a struct may also be the Core form of a tuple, a closure
+/// environment, a function-type payload or a monomorphised instance (`origin`).
+///
+/// Canonical form (ch. 03 §6.1): `linear` is omitted when `false` and `origin` when absent,
+/// so a 0.1 struct serializes to exactly its 0.1 bytes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StructDef {
     pub name: QName,
     pub fields: Vec<FieldDef>,
     /// Declared `#[derive(Copy)]`.
     pub copy: bool,
+    /// [0.2] Declared `#[linear]`: values must be consumed explicitly (ch. 03 §6.2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linear: bool,
+    /// [0.2] The construct this struct was generated from, when it was not declared as a
+    /// struct in the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<TypeOrigin>,
     pub span: Span,
 }
 
@@ -186,17 +203,65 @@ pub struct FieldDef {
     pub ty: Ty,
 }
 
-/// A fieldless enumeration with at least one variant.
+/// An enumeration with at least one variant. In 0.1 every variant is fieldless. In 0.2 a
+/// variant may carry a payload: `payloads[k]` lists the field types of variant `k`, which a
+/// [`Rvalue::Variant`] supplies as operands and [`Proj::Variant`]`(k)` addresses as a record
+/// (ch. 03 §6.2).
+///
+/// Canonical form: `payloads` is omitted when every variant is fieldless, so a 0.1 enum
+/// serializes to exactly its 0.1 bytes. It is then empty after deserialization; otherwise
+/// it has exactly one (possibly empty) list per variant. Read it through
+/// [`EnumDef::payload`], which treats both forms alike.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EnumDef {
     pub name: QName,
     pub variants: Vec<String>,
+    /// [0.2] One list of field types per variant; omitted when all are empty.
+    #[serde(default, skip_serializing_if = "all_empty")]
+    pub payloads: Vec<Vec<Ty>>,
+    /// [0.2] The construct this enum was generated from, when it was not declared as an enum
+    /// in the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<TypeOrigin>,
     pub span: Span,
+}
+
+impl EnumDef {
+    /// The payload field types of variant `k`: empty for a fieldless variant, and for every
+    /// variant of an enum whose `payloads` is omitted.
+    pub fn payload(&self, k: u32) -> &[Ty] {
+        self.payloads.get(k as usize).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Whether some variant carries a payload.
+    pub fn has_payloads(&self) -> bool {
+        !all_empty(&self.payloads)
+    }
+}
+
+/// [0.2] The source construct a generated struct or enum stands for (ch. 03 §6.1). Instance
+/// and synthetic names are described in [`names`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TypeOrigin {
+    /// A tuple type `(A, B, …)`: an anonymous struct with fields `0`, `1`, ….
+    Tuple,
+    /// A closure's environment struct, named `<enclosing item>::{closure#k}`.
+    Closure,
+    /// A function type's defunctionalised enum, named `{fn#<16 hex>}`.
+    FnType,
+    /// A monomorphised instance of a generic struct or enum, named `Name<A,B>`.
+    Instance,
+}
+
+fn all_empty(lists: &[Vec<Ty>]) -> bool {
+    lists.iter().all(Vec::is_empty)
 }
 
 /// `type A = T where φ;` — the values of scalar type `base` satisfying `pred`
 /// (`kotowari/02-specification.md` §7). `pred` is a quantifier-free specification expression
-/// of type `Bool` over [`SpecKind::SelfValue`] and constants.
+/// of type `Bool` over [`SpecKind::SelfValue`] and constants. [0.2] `base` may be any
+/// executable type, including an aggregate or a slice (ch. 03 §6.3); that is a validator
+/// rule, not a change of this record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RefineDef {
     pub name: QName,
@@ -267,6 +332,9 @@ pub enum ClauseOrigin {
     Inline,
     /// Expanded from a refinement type on a parameter, result or `&mut` referent.
     Refinement,
+    /// [0.2] The trusted contract of an intrinsic record, instantiated from
+    /// `std::intrinsics` (D-181, ch. 03 §6.2).
+    Intrinsic,
 }
 
 /// One `requires`, `ensures` or `invariant` clause: a specification expression of type `Bool`.

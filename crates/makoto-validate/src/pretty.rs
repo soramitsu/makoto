@@ -205,6 +205,7 @@ fn clauses(out: &mut String, p: &Program, locals: &[LocalDecl], kw: &str, cs: &[
             ClauseOrigin::Inline => "",
             ClauseOrigin::SpecFile => " [spec file]",
             ClauseOrigin::Refinement => " [refinement]",
+            ClauseOrigin::Intrinsic => " [intrinsic]",
         };
         let _ = writeln!(out, "  {kw}{origin} {}", spec(p, locals, &c.prop));
     }
@@ -320,6 +321,14 @@ fn stmt_line(p: &Program, locals: &[LocalDecl], s: &Stmt) -> String {
         },
         StmtKind::Unreachable => "unreachable".to_string(),
         StmtKind::Ghost(k) => format!("ghost {}", ghost_line(p, locals, k)),
+        // [0.2] Placeholders until the printer covers the 0.2 statements (plan lane L5).
+        StmtKind::Break { .. }
+        | StmtKind::Continue { .. }
+        | StmtKind::VariantCheck { .. }
+        | StmtKind::RangeCheck { .. }
+        | StmtKind::Drop { .. }
+        | StmtKind::Spawn { .. }
+        | StmtKind::WithLock { .. } => format!("[0.2] {} …", s.kind.kind_name()),
     }
 }
 
@@ -460,6 +469,14 @@ pub fn ty(p: &Program, t: &Ty) -> String {
         Ty::MathInt => "int".into(),
         Ty::MathNat => "nat".into(),
         Ty::Seq(e) => format!("Seq<{}>", ty(p, e)),
+        Ty::Box(e) => format!("Box<{}>", ty(p, e)),
+        Ty::Vec(e) => format!("Vec<{}>", ty(p, e)),
+        Ty::Shared(e) => format!("Shared<{}>", ty(p, e)),
+        Ty::Mutex(e) => format!("Mutex<{}>", ty(p, e)),
+        Ty::Atomic(e) => format!("Atomic<{}>", ty(p, e)),
+        Ty::Task(e) => format!("Task<{}>", ty(p, e)),
+        Ty::MathMap(k, v) => format!("Map<{}, {}>", ty(p, k), ty(p, v)),
+        Ty::MathSet(e) => format!("Set<{}>", ty(p, e)),
     }
 }
 
@@ -572,6 +589,19 @@ pub fn place(p: &Program, locals: &[LocalDecl], pl: &Place) -> String {
                     _ => None,
                 };
             }
+            // [0.2] Placeholders until the printer covers the 0.2 projections (plan lane L5).
+            Proj::Deref => {
+                s.push_str(".[0.2 deref]");
+                cur = None;
+            }
+            Proj::Variant(k) => {
+                let _ = write!(s, ".[0.2 variant {k}]");
+                cur = None;
+            }
+            Proj::Range(lo, hi) => {
+                let _ = write!(s, "[{}..{}]", local(locals, *lo), local(locals, *hi));
+                cur = None;
+            }
         }
     }
     s
@@ -583,6 +613,7 @@ fn arg(p: &Program, locals: &[LocalDecl], a: &Arg) -> String {
         Arg::Value(o) => operand(locals, o),
         Arg::Shared(pl) => format!("&{}", place(p, locals, pl)),
         Arg::Mut(pl) => format!("&mut {}", place(p, locals, pl)),
+        Arg::Const(n) => format!("&[0.2 const {n}]"),
     }
 }
 
@@ -656,7 +687,14 @@ pub fn rvalue(p: &Program, locals: &[LocalDecl], rv: &Rvalue) -> String {
         Rvalue::Repeat { elem, len } => format!("[{}; {len}]", op(elem)),
         Rvalue::Some(o) => format!("Some({})", op(o)),
         Rvalue::None => "None".into(),
-        Rvalue::Variant { ty: t, index } => variant_name(p, *t, *index),
+        Rvalue::Variant { ty: t, index, fields } if fields.is_empty() => variant_name(p, *t, *index),
+        // [0.2] Placeholders until the printer covers the 0.2 rvalues (plan lane L5).
+        Rvalue::Variant { ty: t, index, fields } => {
+            let parts: Vec<String> = fields.iter().map(op).collect();
+            format!("{}({})", variant_name(p, *t, *index), parts.join(", "))
+        }
+        Rvalue::Tag(pl) => format!("[0.2 tag]({})", place(p, locals, pl)),
+        Rvalue::Unbox(o) => format!("[0.2 unbox]({})", op(o)),
     }
 }
 
@@ -670,6 +708,10 @@ fn pattern(p: &Program, locals: &[LocalDecl], pat: &Pattern) -> String {
         Pattern::Int(s) => s.clone(),
         Pattern::Bool(b) => b.to_string(),
         Pattern::Wildcard => "_".into(),
+        Pattern::Bind { variant, binds } => {
+            let parts: Vec<String> = binds.iter().map(|b| b.map_or("_".into(), |l| local(locals, l))).collect();
+            format!("[0.2] variant {variant}({})", parts.join(", "))
+        }
     }
 }
 
@@ -682,6 +724,10 @@ fn spec_pattern(p: &Program, locals: &[LocalDecl], pat: &SpecPattern) -> String 
         SpecPattern::Int(s) => s.clone(),
         SpecPattern::Bool(b) => b.to_string(),
         SpecPattern::Wildcard => "_".into(),
+        SpecPattern::Bind { variant, binders } => {
+            let parts: Vec<String> = binders.iter().map(|b| b.as_ref().map_or("_".into(), |b| binder(p, locals, b))).collect();
+            format!("[0.2] variant {variant}({})", parts.join(", "))
+        }
     }
 }
 
@@ -818,7 +864,21 @@ fn spec_in(p: &Program, locals: &[LocalDecl], names: &std::collections::BTreeMap
         SpecKind::Repeat(x, n) => format!("[{}; {n}]", s(x)),
         SpecKind::Some(x) => format!("Some({})", s(x)),
         SpecKind::None => "None".into(),
-        SpecKind::Variant(t, i) => variant_name(p, *t, *i),
+        SpecKind::Variant(t, i, xs) if xs.is_empty() => variant_name(p, *t, *i),
+        // [0.2] Placeholders until the printer covers the 0.2 terms (plan lane L5).
+        SpecKind::Variant(t, i, xs) => format!("{}({})", variant_name(p, *t, *i), list(xs)),
+        SpecKind::MapEmpty => "[0.2 Map::empty]()".into(),
+        SpecKind::MapInsert(m, k, v) => format!("[0.2 Map::insert]({}, {}, {})", s(m), s(k), s(v)),
+        SpecKind::MapRemove(m, k) => format!("[0.2 Map::remove]({}, {})", s(m), s(k)),
+        SpecKind::MapGet(m, k) => format!("[0.2 Map::get]({}, {})", s(m), s(k)),
+        SpecKind::MapDom(m) => format!("[0.2 Map::dom]({})", s(m)),
+        SpecKind::SetEmpty => "[0.2 Set::empty]()".into(),
+        SpecKind::SetInsert(m, x) => format!("[0.2 Set::insert]({}, {})", s(m), s(x)),
+        SpecKind::SetRemove(m, x) => format!("[0.2 Set::remove]({}, {})", s(m), s(x)),
+        SpecKind::SetContains(m, x) => format!("[0.2 Set::contains]({}, {})", s(m), s(x)),
+        SpecKind::SetLen(m) => format!("[0.2 Set::len]({})", s(m)),
+        SpecKind::Tag(x) => format!("[0.2 tag]({})", s(x)),
+        SpecKind::Capacity(x) => format!("[0.2 capacity]({})", s(x)),
     }
 }
 

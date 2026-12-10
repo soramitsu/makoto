@@ -45,7 +45,9 @@ pub(crate) fn children(e: &Spec) -> Vec<&Spec> {
         | SpecKind::IntMax(_)
         | SpecKind::SeqEmpty
         | SpecKind::None
-        | SpecKind::Variant(..) => {}
+        | SpecKind::MapEmpty
+        | SpecKind::SetEmpty => {}
+        SpecKind::Variant(_, _, xs) => out.extend(xs.iter()),
         SpecKind::Old(a)
         | SpecKind::Lift(a)
         | SpecKind::Coerce(a)
@@ -55,12 +57,24 @@ pub(crate) fn children(e: &Spec) -> Vec<&Spec> {
         | SpecKind::View(a)
         | SpecKind::SeqLen(a)
         | SpecKind::Repeat(a, _)
-        | SpecKind::Some(a) => out.push(a),
-        SpecKind::Binary(_, a, b) | SpecKind::SeqIndex(a, b) | SpecKind::SeqPush(a, b) | SpecKind::SeqConcat(a, b) => {
+        | SpecKind::Some(a)
+        | SpecKind::MapDom(a)
+        | SpecKind::SetLen(a)
+        | SpecKind::Tag(a)
+        | SpecKind::Capacity(a) => out.push(a),
+        SpecKind::Binary(_, a, b)
+        | SpecKind::SeqIndex(a, b)
+        | SpecKind::SeqPush(a, b)
+        | SpecKind::SeqConcat(a, b)
+        | SpecKind::MapRemove(a, b)
+        | SpecKind::MapGet(a, b)
+        | SpecKind::SetInsert(a, b)
+        | SpecKind::SetRemove(a, b)
+        | SpecKind::SetContains(a, b) => {
             out.push(a);
             out.push(b);
         }
-        SpecKind::SeqUpdate(a, b, c) | SpecKind::SeqSubrange(a, b, c) | SpecKind::If(a, b, c) => {
+        SpecKind::SeqUpdate(a, b, c) | SpecKind::SeqSubrange(a, b, c) | SpecKind::If(a, b, c) | SpecKind::MapInsert(a, b, c) => {
             out.push(a);
             out.push(b);
             out.push(c);
@@ -174,7 +188,14 @@ impl<'f> Checker<'f> {
                     self.operand(o, st, span);
                 }
             }
-            Rvalue::None | Rvalue::Variant { .. } => {}
+            Rvalue::None => {}
+            Rvalue::Variant { fields, .. } => {
+                for o in fields {
+                    self.operand(o, st, span);
+                }
+            }
+            Rvalue::Tag(p) => self.place(p, st, span),
+            Rvalue::Unbox(o) => self.operand(o, st, span),
         }
     }
 
@@ -286,7 +307,7 @@ impl<'f> Checker<'f> {
                 }
                 for a in args {
                     match a {
-                        Arg::Scratch(_) => {},
+                        Arg::Scratch(_) | Arg::Const(_) => {},
                         Arg::Value(o) => self.operand(o, &mut st, span),
                         Arg::Shared(p) | Arg::Mut(p) => self.place(p, &pre, span),
                     }
@@ -356,6 +377,22 @@ impl<'f> Checker<'f> {
             StmtKind::Ghost(k) => {
                 self.ghost(k, &mut st, span);
                 Some(st)
+            }
+            // [0.2] The 0.1 lowering emits none of these; drop and loan analysis of the 0.2
+            // statements belongs to plan lane L4.
+            StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::VariantCheck { .. }
+            | StmtKind::RangeCheck { .. }
+            | StmtKind::Drop { .. }
+            | StmtKind::Spawn { .. }
+            | StmtKind::WithLock { .. } => {
+                self.diags.push(Diagnostic::error(
+                    codes::INTERNAL,
+                    span,
+                    format!("`{}`: not supported in 0.1", s.kind.kind_name()),
+                ));
+                None
             }
         }
     }

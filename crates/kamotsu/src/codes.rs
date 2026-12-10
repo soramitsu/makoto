@@ -11,6 +11,7 @@
 //! | `K04xx` | `kamotsu verify` |
 //! | `K05xx` | run, test, `test --native` |
 //! | `K06xx` | fmt, explain, new |
+//! | `W0921` | [0.2] proof-time warning about instance counts (letter and number fixed by ch. 05 §11.7) |
 
 // ---- K00xx: command line and I/O -------------------------------------------------------
 
@@ -161,3 +162,10 @@ pub const BOUNDS_CASE: &str = "K0510";
 pub const NOT_FORMATTED: &str = "K0601";
 /// `explain`: no obligation with this id.
 pub const UNKNOWN_OBLIGATION: &str = "K0602";
+
+// ---- [0.2] Proof economy (`kotowari/05-toolchain.md` §11.10) ---------------------------------
+
+/// [0.2] Warning: one generic item has more than 32 instances in the program. It concerns proof
+/// time only and never changes a verdict. Ch. 05 §11.7 assigns this Kamotsu warning the code
+/// `W0921`, outside Kamotsu's `K` letter.
+pub const MANY_INSTANCES: &str = "W0921";

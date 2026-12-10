@@ -165,6 +165,9 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
     let mut host_ops = BTreeSet::new();
     for f in &program.fns {
         if let Some(Intrinsic::Host(op)) = f.intrinsic {
+            if op.is_02() {
+                return Err(unsupported(f.span, &format!("host operation `{}`", op.name())));
+            }
             if op.needs_external_runtime() {
                 host_ops.insert(op);
             } else {
@@ -182,6 +185,7 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             let args = op.params().iter().map(|p| match p {
                 Byte => "uint8_t", Port => "uint16_t", U32 => "uint32_t", Word => "uint64_t",
                 Handle => "int64_t", Bytes => "const uint8_t *, uint64_t", Buffer => "uint8_t *, uint64_t",
+                U64 => "uint64_t",
             }).collect::<Vec<_>>().join(", ");
             writeln!(declarations, "extern int64_t mk_{}({args});", op.name()).expect("String write");
         }
@@ -781,6 +785,9 @@ impl Function<'_, '_> {
                     expr.push_str(&format!(".data[{subscript}]"));
                     ty = *elem.clone();
                 }
+                (Proj::Deref | Proj::Variant(_) | Proj::Range(..), _) => {
+                    return Err(unsupported(span, "`Deref`, `Variant` and `Range` projections"))
+                }
                 _ => return Err(bad_core(span, "invalid place projection")),
             }
         }
@@ -1180,6 +1187,15 @@ impl Function<'_, '_> {
                 self.out.line(format!("return ({ret}){{0}};"));
             }
             StmtKind::Ghost(_) => {}
+            StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::VariantCheck { .. }
+            | StmtKind::RangeCheck { .. }
+            | StmtKind::Drop { .. }
+            | StmtKind::Spawn { .. }
+            | StmtKind::WithLock { .. } => {
+                return Err(unsupported(span, &format!("`{}`", stmt.kind.kind_name())))
+            }
         }
         Ok(())
     }
@@ -1411,7 +1427,9 @@ impl Function<'_, '_> {
                 self.operand(payload, span)?.1
             ),
             Rvalue::None => format!("({name}){{0}}"),
-            Rvalue::Variant { index, .. } => format!("({name}){{ .tag = UINT32_C({index}) }}"),
+            Rvalue::Variant { index, fields, .. } if fields.is_empty() => format!("({name}){{ .tag = UINT32_C({index}) }}"),
+            Rvalue::Variant { .. } => return Err(unsupported(span, "enum variants with payloads")),
+            Rvalue::Tag(_) | Rvalue::Unbox(_) => return Err(unsupported(span, "`Tag` and `Unbox`")),
         };
         self.out.line(format!("{target} = {value};"));
         Ok(())
@@ -1500,6 +1518,7 @@ impl Function<'_, '_> {
                     Pattern::Wildcard => {
                         return Err(bad_core(span, "wildcard before final switch arm"))
                     }
+                    Pattern::Bind { .. } => return Err(unsupported(span, "binding patterns")),
                 };
                 let keyword = if i > 0 { "else if" } else { "if" };
                 format!("{keyword} ({test})")
@@ -1553,6 +1572,7 @@ impl Function<'_, '_> {
             for (a, kind) in args.iter().zip(op.params()) {
                 match a {
                     Arg::Scratch(_) => return Err(bad_core(span, "scratch workspace passed to a host intrinsic")),
+                    Arg::Const(_) => return Err(unsupported(span, "constant loans")),
                     Arg::Value(o) => {
                         let v = self.operand(o, span)?.1;
                         actual.push(if matches!(kind, HostParam::Handle) { format!("mk_i_signed({v}, 64)") } else { v });
@@ -1598,6 +1618,7 @@ impl Function<'_, '_> {
                 .ok_or_else(|| bad_core(span, "unknown formal parameter"))?;
             let actual = match arg {
                 Arg::Value(o) => self.operand(o, span)?.1,
+                Arg::Const(_) => return Err(unsupported(span, "constant loans")),
                 Arg::Scratch(n) => {
                     if *n == 0 || *n > MAX_SCRATCH_BYTES || formal.ty != Ty::Slice(Box::new(Ty::Int(IntTy::U8))) {
                         return Err(bad_core(span, "invalid call-scoped host workspace"));
