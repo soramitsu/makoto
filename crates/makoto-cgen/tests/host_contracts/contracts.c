@@ -1,0 +1,1479 @@
+/* The host-contract conformance suite (Kotowari 04 §9.12, plan lane L10b): every mk_os_*
+ * entry point is called with random arguments, windows outside the buffer, forged, closed,
+ * wrong-kind and busy handles, and canary bytes around and inside each lent buffer. After
+ * every call it checks H2 (the result lies in [-4095, -1] or the row's success range) and
+ * H3 (bytes outside the row's window are unchanged), and for invalid arguments H1 (nothing
+ * at all is written). Crypto rows also get known-answer vectors and the H4 double call.
+ * This is evidence for trusted code, not proof.
+ *
+ * usage: contracts thread|tasks [GROUP...]
+ *   thread: no task runtime (mk_rt_main with task_stack_kib 0), max_handles 128
+ *   tasks:  4 workers; adds busy handles, close/accept/recv races and cancellation
+ *   GROUP:  run only the named groups (see root), to rerun one in isolation
+ * MK_CONTRACT_STACK_KIB overrides the task stack size of tasks mode.
+ * Built with MK_OPENSSL, MK_TLS and MK_RT_TESTING (allocation failure injection).
+ *
+ * The suite stays on this machine: sockets are loopback, and every host name it resolves
+ * is a numeric address, `localhost`, or a name no DNS query can carry. */
+#include "../runtime/check.h"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/kdf.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+
+uint64_t mk_rt_test_fail_alloc(uint64_t index, bool persistent, unsigned classes);
+enum { ALLOC_HEAP = 1, ALLOC_SPAWN = 2, ALLOC_INTERNAL = 4, ALLOC_ALL = 7 };
+
+static bool tasks_mode;
+static uint64_t seed = 0x5EED;
+static char dir_path[512];
+static const uint64_t SLACK_MS = 120000;
+static uint64_t now_ms(void) { return (uint64_t)mk_os_steady_ms(); }
+
+/* --- canaried buffers ----------------------------------------------------------------- */
+
+enum { GUARD = 64 };
+typedef struct { uint8_t *mem, *copy, *buf; uint64_t len; } lent;
+
+static lent lent_new(uint64_t len) {
+    lent b = {malloc(len + 2 * GUARD), malloc(len + 2 * GUARD), NULL, len};
+    CHECK(b.mem && b.copy);
+    for (uint64_t i = 0; i < len + 2 * GUARD; ++i) b.mem[i] = (uint8_t)rng_next(&seed);
+    memcpy(b.copy, b.mem, len + 2 * GUARD);
+    b.buf = b.mem + GUARD;
+    return b;
+}
+
+/* H3: only [a, b) of the slice may differ; a = b means nothing may. */
+static void lent_check(const lent *b, uint64_t a, uint64_t e, const char *row) {
+    for (uint64_t i = 0; i < b->len + 2 * GUARD; ++i) {
+        bool inside = i >= GUARD + a && i < GUARD + e;
+        if (!inside && b->mem[i] != b->copy[i]) {
+            fprintf(stderr, "%s: byte %lld outside the window [%llu, %llu) changed\n", row,
+                    (long long)i - GUARD, (unsigned long long)a, (unsigned long long)e);
+            abort();
+        }
+    }
+}
+
+static void lent_free(lent *b) {
+    free(b->mem);
+    free(b->copy);
+}
+
+/* H2 */
+static void range(int64_t rc, int64_t lo, int64_t hi, const char *row) {
+    if (!((rc >= -4095 && rc <= -1) || (rc >= lo && rc <= hi))) {
+        fprintf(stderr, "%s: result %lld outside [-4095, -1] and [%lld, %lld]\n", row,
+                (long long)rc, (long long)lo, (long long)hi);
+        abort();
+    }
+}
+
+static uint64_t pick_len(void) {
+    static const uint64_t lens[] = {0, 1, 2, 7, 16, 63, 64, 65, 255, 256, 1000, 4096};
+    return lens[rng_next(&seed) % (sizeof lens / sizeof lens[0])];
+}
+
+/* A count or offset: usually inside [0, limit], sometimes far outside. */
+static uint64_t pick_count(uint64_t limit) {
+    switch (rng_next(&seed) % 8) {
+        case 0: return limit + 1 + rng_next(&seed) % 4;
+        case 1: return UINT64_MAX - rng_next(&seed) % 4;
+        case 2: return (uint64_t)INT64_MAX + rng_next(&seed) % 4;
+        case 3: return 0;
+        default: return limit ? rng_next(&seed) % (limit + 1) : 0;
+    }
+}
+
+/* A used-prefix count that is never valid for a slice of length `cap`, nor for a name. */
+static uint64_t pick_bad_count(uint64_t cap) {
+    switch (rng_next(&seed) % 3) {
+        case 0: return 0;
+        case 1: return cap + 1 + rng_next(&seed) % 4;
+        default: return UINT64_MAX - rng_next(&seed) % 4;
+    }
+}
+
+/* Handles that must be refused with -EBADF. */
+static int64_t forged(int64_t valid) {
+    switch (rng_next(&seed) % 7) {
+        case 0: return 0;
+        case 1: return -1 - (int64_t)(rng_next(&seed) % 1000);
+        case 2: return INT64_MIN;
+        case 3: return INT64_MAX;
+        case 4: return valid + ((int64_t)1 << 24); /* a later generation of the same slot */
+        case 5: return valid ^ 1;                  /* another slot */
+        default: return (int64_t)(rng_next(&seed) >> 1) | 1;
+    }
+}
+
+static void make_path(char *out, size_t cap, const char *name) {
+    CHECK((size_t)snprintf(out, cap, "%s/%s", dir_path, name) < cap);
+}
+
+static int64_t open_path(const char *path, uint8_t mode) {
+    return mk_os_open((const uint8_t *)path, strlen(path), strlen(path), mode);
+}
+
+/* --- env ------------------------------------------------------------------------------ */
+
+static int saved_argc;
+static char **saved_argv;
+
+static void rows_env(void) {
+    for (int k = 0; k < 400; ++k) {
+        uint64_t len = pick_len();
+        lent out = lent_new(len);
+        uint64_t i = rng_next(&seed) % 2 ? rng_next(&seed) % ((uint64_t)saved_argc + 2) : rng_next(&seed);
+        int64_t rc = mk_os_arg(i, out.buf, len);
+        range(rc, 0, (int64_t)len, "os_arg");
+        if (i >= (uint64_t)saved_argc) CHECK_EQ(rc, -ENOENT);
+        if (rc >= 0) CHECK(!memcmp(out.buf, saved_argv[i], (size_t)rc) && strlen(saved_argv[i]) == (size_t)rc);
+        lent_check(&out, 0, rc >= 0 ? len : 0, "os_arg");
+        lent_free(&out);
+    }
+    static const char *names[] = {"MK_CONTRACT_VALUE", "MK_CONTRACT_EMPTY", "MK_CONTRACT_UNSET",
+                                  "", "MK_CONTRACT_VALUE=", "A=B", "PATH"};
+    for (int k = 0; k < 400; ++k) {
+        const char *name = names[rng_next(&seed) % 7];
+        uint8_t raw[64];
+        size_t nlen = strlen(name);
+        memcpy(raw, name, nlen);
+        if (k % 13 == 0 && nlen) raw[nlen / 2] = 0; /* an interior NUL */
+        uint64_t len = pick_len();
+        lent out = lent_new(len);
+        int64_t rc = mk_os_env_get(raw, nlen, out.buf, len);
+        range(rc, 0, INT64_MAX, "os_env_get");
+        const char *want = memchr(raw, 0, nlen) || !nlen || memchr(raw, '=', nlen) ? NULL : getenv(name);
+        if (!nlen || memchr(raw, 0, nlen) || memchr(raw, '=', nlen)) CHECK_EQ(rc, -EINVAL);
+        else if (!want) CHECK_EQ(rc, -ENOENT);
+        else {
+            CHECK_EQ(rc, (int64_t)strlen(want));
+            uint64_t n = (uint64_t)rc < len ? (uint64_t)rc : len;
+            CHECK(!memcmp(out.buf, want, n));
+        }
+        lent_check(&out, 0, rc >= 0 ? len : 0, "os_env_get");
+        lent_free(&out);
+    }
+    note("env rows: os_arg, os_env_get");
+}
+
+/* --- fs ------------------------------------------------------------------------------- */
+
+static int64_t make_file(const char *name, const char *content) {
+    char path[600];
+    make_path(path, sizeof path, name);
+    unlink(path);
+    int64_t h = open_path(path, 5);
+    CHECK(h >= 1);
+    if (content) CHECK_EQ(mk_os_write(h, (const uint8_t *)content, strlen(content), 0, strlen(content)), (int64_t)strlen(content));
+    return h;
+}
+
+static void rows_open_paths(void) {
+    char path[600];
+    make_path(path, sizeof path, "row-open");
+    unlink(path);
+    for (int k = 0; k < 300; ++k) {
+        uint64_t cap = strlen(path) + 8;
+        lent in = lent_new(cap);
+        memcpy(in.buf, path, strlen(path));
+        memcpy(in.copy + GUARD, path, strlen(path));
+        uint64_t n = rng_next(&seed) % 3 ? strlen(path) : pick_count(cap);
+        uint8_t mode = (uint8_t)(rng_next(&seed) % 4 ? rng_next(&seed) % 6 : rng_next(&seed));
+        if (k % 17 == 0 && n > 2 && n <= cap) in.buf[1] = in.copy[GUARD + 1] = 0;
+        int64_t rc = mk_os_open(in.buf, cap, n, mode);
+        range(rc, 1, INT64_MAX, "os_open");
+        if (n == 0 || n > cap || mode > 5) CHECK_EQ(rc, -EINVAL);
+        lent_check(&in, 0, 0, "os_open (input)");
+        if (rc >= 1) CHECK_EQ(mk_os_close(rc), 0);
+        if (n == strlen(path)) unlink(path);
+        lent_free(&in);
+    }
+    int64_t h;
+    CHECK_EQ(open_path("/nonexistent-dir-mk/x", 0), -ENOENT);
+    char big[PATH_MAX + 10];
+    memset(big, 'a', sizeof big);
+    CHECK_EQ(mk_os_open((const uint8_t *)big, sizeof big, sizeof big, 0), -ENAMETOOLONG);
+    make_path(path, sizeof path, "row-sym");
+    unlink(path);
+    CHECK(symlink("/etc/hosts", path) == 0);
+    CHECK(open_path(path, 0) < 0); /* O_NOFOLLOW */
+    unlink(path);
+    make_path(path, sizeof path, "row-lock");
+    unlink(path);
+    h = open_path(path, 3);
+    CHECK(h >= 1);
+    CHECK(open_path(path, 3) < 0); /* exclusively locked */
+    CHECK_EQ(mk_os_close(h), 0);
+    h = open_path(path, 3);
+    CHECK(h >= 1);
+    CHECK_EQ(mk_os_close(h), 0);
+    chmod(path, 0644);
+    CHECK_EQ(open_path(path, 4), -EACCES); /* not owner-only */
+    chmod(path, 0600);
+    h = open_path(path, 4);
+    CHECK(h >= 1);
+    CHECK_EQ(mk_os_close(h), 0);
+    CHECK_EQ(open_path(dir_path, 0), -EINVAL); /* a directory is not a file */
+    unlink(path);
+
+    for (int k = 0; k < 200; ++k) {
+        char a[600], b[600];
+        make_path(a, sizeof a, "row-dir");
+        make_path(b, sizeof b, "row-dir-link");
+        rmdir(a);
+        unlink(b);
+        uint64_t n = k % 4 ? strlen(a) : pick_count(strlen(a));
+        int64_t rc = mk_os_mkdir((const uint8_t *)a, strlen(a), n);
+        range(rc, 0, 0, "os_mkdir");
+        if (n == 0 || n > strlen(a)) CHECK_EQ(rc, -EINVAL);
+        if (n == strlen(a)) {
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(mk_os_mkdir((const uint8_t *)a, strlen(a), n), -EEXIST);
+            rmdir(a);
+        }
+        int64_t f = make_file("row-link-src", "x");
+        CHECK_EQ(mk_os_close(f), 0);
+        make_path(a, sizeof a, "row-link-src");
+        uint64_t m = k % 4 ? strlen(b) : pick_count(strlen(b));
+        rc = mk_os_link((const uint8_t *)a, strlen(a), strlen(a), (const uint8_t *)b, strlen(b), m);
+        range(rc, 0, 0, "os_link");
+        if (m == 0 || m > strlen(b)) CHECK_EQ(rc, -EINVAL);
+        rc = mk_os_unlink((const uint8_t *)b, strlen(b), m);
+        range(rc, 0, 0, "os_unlink");
+        if (m == strlen(b)) CHECK_EQ(rc, 0);
+        CHECK_EQ(mk_os_unlink((const uint8_t *)a, strlen(a), strlen(a)), 0);
+        CHECK_EQ(mk_os_unlink((const uint8_t *)a, strlen(a), strlen(a)), -ENOENT);
+    }
+    note("fs rows: os_open modes and paths, os_mkdir, os_link, os_unlink");
+}
+
+static int64_t wrong_kinds[8];
+static int wrong_count;
+
+static void rows_file_io(void) {
+    static const char text[] = "the quick brown fox jumps over the lazy dog";
+    int64_t f = make_file("row-io", text), fw = make_file("row-io-writes", NULL);
+    int64_t stale = make_file("row-stale", NULL);
+    CHECK_EQ(mk_os_close(stale), 0);
+    uint64_t size = sizeof text - 1;
+    for (int k = 0; k < 1500; ++k) {
+        uint64_t len = pick_len();
+        lent out = lent_new(len);
+        uint64_t start = pick_count(len), n = pick_count(len - (start <= len ? start : len));
+        int choice = (int)(rng_next(&seed) % 10);
+        int64_t h = choice == 0 ? forged(f) : choice == 1 ? stale : choice == 2 && wrong_count ? wrong_kinds[rng_next(&seed) % (uint64_t)wrong_count] : f;
+        bool bad_handle = h != f;
+        bool bad_span = !(start <= len && n <= len - start);
+        uint64_t pos = rng_next(&seed) % 3 ? rng_next(&seed) % (size + 4) : pick_count(INT64_MAX);
+        int64_t rc;
+        if (k % 2) {
+            rc = mk_os_read_at(h, out.buf, len, start, n, pos);
+            range(rc, 0, (int64_t)n, "os_read_at");
+            bool bad_pos = pos > INT64_MAX || n > (uint64_t)INT64_MAX - pos;
+            if (bad_handle) CHECK_EQ(rc, -EBADF);
+            else if (bad_span || bad_pos) CHECK_EQ(rc, -EINVAL);
+            else {
+                uint64_t want = pos >= size ? 0 : size - pos < n ? size - pos : n;
+                CHECK_EQ(rc, (int64_t)want);
+                CHECK(!memcmp(out.buf + start, text + pos, (size_t)want));
+            }
+        } else {
+            rc = mk_os_read(h, out.buf, len, start, n);
+            range(rc, 0, (int64_t)n, "os_read");
+            if (bad_handle) CHECK_EQ(rc, -EBADF);
+            else if (bad_span) CHECK_EQ(rc, -EINVAL);
+        }
+        lent_check(&out, rc >= 0 ? start : 0, rc >= 0 ? start + n : 0, k % 2 ? "os_read_at" : "os_read");
+        lent_free(&out);
+
+        lent in = lent_new(len);
+        int64_t w = mk_os_write(h == f ? fw : h, in.buf, len, start, n);
+        range(w, 0, (int64_t)n, "os_write");
+        if (bad_handle) CHECK_EQ(w, -EBADF);
+        else if (bad_span) CHECK_EQ(w, -EINVAL);
+        else CHECK_EQ(w, (int64_t)n);
+        lent_check(&in, 0, 0, "os_write (input)");
+        lent_free(&in);
+
+        int64_t s = mk_os_sync(h);
+        range(s, 0, 0, "os_sync");
+        if (h == f || h == wrong_kinds[2]) CHECK_EQ(s, 0); /* files and directories */
+        else CHECK_EQ(s, -EBADF);
+    }
+    for (int i = 0; i < wrong_count; ++i) {
+        uint8_t b[8];
+        CHECK_EQ(mk_os_read(wrong_kinds[i], b, 8, 0, 8), -EBADF); /* sockets, listeners, directories, locks */
+        CHECK_EQ(mk_os_write(wrong_kinds[i], b, 8, 0, 8), -EBADF);
+    }
+    CHECK_EQ(mk_os_close(f), 0);
+    CHECK_EQ(mk_os_close(fw), 0);
+    CHECK_EQ(mk_os_close(f), -EBADF);
+    CHECK_EQ(mk_os_read(f, (uint8_t[1]){0}, 1, 0, 1), -EBADF);
+    note("fs rows: os_read, os_read_at, os_write, os_sync with canaries and bad handles");
+}
+
+static void rows_dir_snapshot_temp(void) {
+    char sub[600], path[700];
+    make_path(sub, sizeof sub, "row-listing");
+    mkdir(sub, 0700);
+    static const char *names[] = {"a", "bb", "ccccccccccccccccccccccccccccccccccccccc"};
+    for (int i = 0; i < 3; ++i) {
+        CHECK((size_t)snprintf(path, sizeof path, "%s/%s", sub, names[i]) < sizeof path);
+        int fd = open(path, O_CREAT | O_WRONLY, 0600);
+        CHECK(fd >= 0);
+        close(fd);
+    }
+    for (int k = 0; k < 60; ++k) {
+        int64_t d = open_path(sub, 2);
+        CHECK(d >= 1);
+        CHECK_EQ(mk_os_sync(d), 0);
+        int seen = 0;
+        for (;;) {
+            uint64_t len = pick_len();
+            lent out = lent_new(len);
+            int64_t rc = mk_os_dir_next(k % 9 == 0 ? forged(d) : d, out.buf, len);
+            range(rc, 0, (int64_t)len, "os_dir_next");
+            lent_check(&out, 0, rc >= 0 ? len : 0, "os_dir_next");
+            lent_free(&out);
+            if (k % 9 == 0) {
+                CHECK_EQ(rc, -EBADF);
+                break;
+            }
+            if (rc == 0) break;
+            CHECK(rc > 0 || rc == -ENOBUFS);
+            if (++seen > 10) break;
+        }
+        CHECK(k % 9 == 0 || seen == 3);
+        uint8_t b[64];
+        CHECK_EQ(mk_os_file_snapshot(d, b, 64), -EBADF); /* a directory is not a file */
+        CHECK_EQ(mk_os_close(d), 0);
+    }
+    int64_t f = make_file("row-snap", "12345");
+    for (int k = 0; k < 300; ++k) {
+        uint64_t len = pick_len();
+        lent out = lent_new(len);
+        int64_t h = k % 5 == 0 ? forged(f) : f;
+        int64_t rc = mk_os_file_snapshot(h, out.buf, len);
+        range(rc, 64, 64, "os_file_snapshot");
+        if (len < 64) CHECK(rc < 0);
+        else if (h != f) CHECK_EQ(rc, -EBADF);
+        else {
+            CHECK_EQ(rc, 64);
+            uint64_t sz = 0;
+            for (int j = 0; j < 8; ++j) sz |= (uint64_t)out.buf[24 + j] << (8 * j);
+            CHECK_EQ(sz, 5);
+        }
+        lent_check(&out, 0, rc >= 0 ? len : 0, "os_file_snapshot");
+        lent_free(&out);
+    }
+    CHECK_EQ(mk_os_close(f), 0);
+    for (int k = 0; k < 50; ++k) {
+        int64_t t = mk_os_tempfile();
+        range(t, 1, INT64_MAX, "os_tempfile");
+        CHECK(t >= 1);
+        CHECK_EQ(mk_os_write(t, (const uint8_t *)"zz", 2, 0, 2), 2);
+        uint8_t b[2];
+        CHECK_EQ(mk_os_read_at(t, b, 2, 0, 2, 0), 2);
+        CHECK_EQ(mk_os_close(t), 0);
+    }
+    note("fs rows: os_dir_next, os_file_snapshot, os_tempfile, directory os_sync");
+}
+
+/* --- time, rand, console -------------------------------------------------------------- */
+
+static void rows_time_rand_console(void) {
+    for (int k = 0; k < 200; ++k) {
+        range(mk_os_steady_ms(), 0, INT64_MAX, "os_steady_ms");
+        int64_t s = mk_os_unix_seconds(), ms = mk_os_unix_ms();
+        CHECK(s > 1700000000 && ms / 1000 >= s - 2 && ms / 1000 <= s + 2);
+    }
+    for (int k = 0; k < 20; ++k) {
+        uint64_t start = now_ms();
+        CHECK_EQ(mk_os_sleep_ms((uint32_t)(k % 5)), 0);
+        CHECK(now_ms() >= start + (uint64_t)(k % 5));
+        CHECK_EQ(mk_os_sleep_until(k % 2 ? 0 : now_ms() + 3), 0);
+    }
+    for (int k = 0; k < 1000; ++k) {
+        uint64_t len = pick_len(), n = pick_count(len);
+        lent out = lent_new(len);
+        int64_t rc = mk_os_random(out.buf, len, n);
+        range(rc, 0, 0, "os_random");
+        if (n > len) CHECK_EQ(rc, -EINVAL);
+        else CHECK_EQ(rc, 0);
+        lent_check(&out, 0, rc == 0 ? n : 0, "os_random");
+        if (rc == 0 && n >= 32) CHECK(memcmp(out.buf, out.copy + GUARD, (size_t)n) != 0);
+        lent_free(&out);
+    }
+    CHECK_EQ(mk_print_bytes((const uint8_t *)"print_bytes row\n", 16), 0);
+    CHECK_EQ(mk_eprint_bytes((const uint8_t *)"eprint_bytes row\n", 17), 0);
+    CHECK_EQ(mk_print_bytes(NULL, 0), 0);
+    note("time, rand and console rows");
+}
+
+/* --- net ------------------------------------------------------------------------------ */
+
+static int64_t listen_loopback(void) {
+    int64_t l = mk_os_listen((const uint8_t *)"127.0.0.1", 9, 9, 0, 16);
+    CHECK(l >= 1);
+    return l;
+}
+
+static int64_t port_of(int64_t h) {
+    int64_t p = mk_os_local_port(h);
+    range(p, 1, 65535, "os_local_port");
+    CHECK(p >= 1);
+    return p;
+}
+
+static int64_t connect_port(int64_t port) {
+    return mk_os_connect((const uint8_t *)"127.0.0.1", 9, 9, (uint16_t)port, 60000);
+}
+
+/* A connected pair: client handle and accepted handle. */
+static void tcp_pair(int64_t listener, int64_t *client, int64_t *server) {
+    *client = connect_port(port_of(listener));
+    CHECK(*client >= 1);
+    *server = mk_os_accept(listener, now_ms() + SLACK_MS);
+    CHECK(*server >= 1);
+}
+
+static void rows_net(void) {
+    for (int k = 0; k < 100; ++k) {
+        static const char *hosts[] = {"127.0.0.1", "localhost", "::1", "0.0.0.0"};
+        const char *host = hosts[k % 4];
+        /* The name is the used prefix of a longer slice; the bytes after it are not read. */
+        char slice[32];
+        uint64_t len = strlen(host), cap = len + 6;
+        memcpy(slice, host, len);
+        memcpy(slice + len, "#tail!", 6);
+        uint64_t n = k % 5 ? len : pick_bad_count(cap);
+        int64_t l = mk_os_listen((const uint8_t *)slice, cap, n, 0, (uint32_t)rng_next(&seed));
+        range(l, 1, INT64_MAX, "os_listen");
+        if (n != len) CHECK_EQ(l, -EINVAL);
+        else CHECK(l >= 1);
+        if (l >= 1) {
+            port_of(l);
+            CHECK_EQ(mk_os_net_close(l), 0);
+        }
+    }
+    int64_t l = listen_loopback(), port = port_of(l);
+    for (int k = 0; k < 60; ++k) {
+        uint16_t p = (uint16_t)(k % 6 == 0 ? 0 : port);
+        uint32_t ms = k % 7 == 0 ? 0 : k % 11 == 0 ? (uint32_t)INT_MAX + 1u : 60000;
+        uint64_t n = k % 5 == 0 ? pick_bad_count(15) : 9;
+        int64_t c = mk_os_connect((const uint8_t *)"127.0.0.1#tail!", 15, n, p, ms);
+        range(c, 1, INT64_MAX, "os_connect");
+        if (!p || !ms || ms > INT_MAX || n != 9) {
+            CHECK_EQ(c, -EINVAL);
+            continue;
+        }
+        CHECK(c >= 1);
+        int64_t s = mk_os_accept(l, now_ms() + SLACK_MS);
+        range(s, 1, INT64_MAX, "os_accept");
+        CHECK(s >= 1);
+        CHECK(port_of(c) != port);
+        CHECK_EQ(mk_os_net_close(c), 0);
+        CHECK_EQ(mk_os_net_close(s), 0);
+    }
+    CHECK_EQ(mk_os_accept(l, now_ms() + 30) , -ETIMEDOUT);
+    CHECK_EQ(mk_os_accept(l, 0), -ETIMEDOUT);
+    /* A name that does not resolve. Its label is longer than the 63 bytes a DNS query can
+     * carry, so the resolver refuses it without asking any server. */
+    char unresolvable[81];
+    memset(unresolvable, 'x', 80);
+    unresolvable[80] = 0;
+    CHECK_EQ(mk_os_connect((const uint8_t *)unresolvable, 80, 80, 80, 1000), -EHOSTUNREACH);
+    CHECK_EQ(mk_os_listen((const uint8_t *)unresolvable, 80, 80, 0, 1), -EHOSTUNREACH);
+
+    int64_t c, s;
+    tcp_pair(l, &c, &s);
+    uint8_t pattern[4096];
+    for (size_t i = 0; i < sizeof pattern; ++i) pattern[i] = (uint8_t)i;
+    for (int k = 0; k < 2000; ++k) {
+        uint64_t len = pick_len();
+        lent in = lent_new(len);
+        uint64_t start = pick_count(len), n = pick_count(len - (start <= len ? start : len));
+        int choice = (int)(rng_next(&seed) % 8);
+        int64_t h = choice == 0 ? forged(c) : choice == 1 ? l : c;
+        bool bad_span = !(start <= len && n <= len - start) || n == 0;
+        int64_t rc = mk_os_send(h, in.buf, len, start, n, now_ms() + SLACK_MS);
+        range(rc, 0, (int64_t)n, "os_send");
+        if (bad_span) CHECK_EQ(rc, -EINVAL);
+        else if (h != c) CHECK_EQ(rc, -EBADF);
+        else CHECK(rc >= 1);
+        lent_check(&in, 0, 0, "os_send (input)");
+        lent_free(&in);
+        uint64_t sent = rc > 0 ? (uint64_t)rc : 0;
+        while (sent) {
+            uint64_t olen = pick_len();
+            lent out = lent_new(olen);
+            uint64_t ostart = pick_count(olen), on = pick_count(olen - (ostart <= olen ? ostart : olen));
+            int64_t oh = rng_next(&seed) % 9 == 0 ? forged(s) : s;
+            bool obad = !(ostart <= olen && on <= olen - ostart);
+            int64_t r = mk_os_recv(oh, out.buf, olen, ostart, on, now_ms() + SLACK_MS);
+            range(r, 0, (int64_t)on, "os_recv");
+            if (obad) CHECK_EQ(r, -EINVAL);
+            else if (oh != s) CHECK_EQ(r, -EBADF);
+            else if (on == 0) CHECK_EQ(r, 0);
+            else CHECK(r >= 1);
+            lent_check(&out, r >= 0 ? ostart : 0, r >= 0 ? ostart + on : 0, "os_recv");
+            lent_free(&out);
+            if (r > 0) sent -= (uint64_t)r < sent ? (uint64_t)r : sent;
+        }
+    }
+    uint8_t b[16];
+    uint64_t t0 = now_ms();
+    CHECK_EQ(mk_os_recv(s, b, 16, 0, 16, t0 + 40), -ETIMEDOUT);
+    CHECK(now_ms() >= t0 + 40);
+    CHECK_EQ(mk_os_send(c, pattern, 10, 0, 10, MK_NO_DEADLINE_FOR_TESTS), 10);
+    int64_t ready; /* a past deadline still takes bytes that are ready */
+    uint64_t until = now_ms() + SLACK_MS;
+    while ((ready = mk_os_recv(s, b, 16, 0, 16, 0)) == -ETIMEDOUT && now_ms() < until) mk_os_sleep_ms(1);
+    CHECK_EQ(ready, 10);
+    CHECK(!memcmp(b, pattern, 10));
+    for (int how = 0; how < 260; how += 37) {
+        int64_t rc = mk_os_shutdown(c, (uint8_t)how);
+        range(rc, 0, 0, "os_shutdown");
+        if (how > 2) CHECK_EQ(rc, -EINVAL);
+    }
+    CHECK_EQ(mk_os_shutdown(l, 1), -EBADF);
+    int64_t f = make_file("row-netkind", NULL);
+    CHECK_EQ(mk_os_local_port(f), -EBADF);
+    CHECK_EQ(mk_os_net_close(f), -EBADF);   /* files are closed with os_close */
+    CHECK_EQ(mk_os_recv(f, b, 16, 0, 1, 0), -EBADF);
+    CHECK_EQ(mk_os_accept(c, 0), -EBADF);
+    CHECK_EQ(mk_os_close(f), 0);
+    CHECK_EQ(mk_os_shutdown(s, 1), 0);
+    CHECK_EQ(mk_os_recv(c, b, 16, 0, 16, now_ms() + SLACK_MS), 0); /* end of stream */
+    CHECK_EQ(mk_os_net_close(c), 0);
+    CHECK_EQ(mk_os_net_close(c), -EBADF);
+    CHECK_EQ(mk_os_send(c, b, 1, 0, 1, 0), -EBADF);
+    CHECK_EQ(mk_os_close(s), 0); /* os_close accepts every kind, as in 0.1 */
+    CHECK_EQ(mk_os_net_close(l), 0);
+    CHECK_EQ(mk_os_local_port(l), -EBADF);
+    note("net rows: listen, connect, accept, local_port, send, recv, shutdown, close");
+}
+
+/* --- TLS: an OpenSSL server on a plain thread, certificates made here ----------------- */
+
+typedef struct { EVP_PKEY *key; X509 *cert; char *pem, *key_pem; } identity;
+static identity root_ca, inter_ca, server_id, client_id, other_ca;
+
+static char *to_pem(void *obj, bool is_key) {
+    BIO *bio = BIO_new(BIO_s_mem());
+    CHECK(bio);
+    CHECK(is_key ? PEM_write_bio_PrivateKey(bio, obj, NULL, NULL, 0, NULL, NULL)
+                 : PEM_write_bio_X509(bio, obj));
+    char *data;
+    long len = BIO_get_mem_data(bio, &data);
+    char *copy = malloc((size_t)len + 1);
+    memcpy(copy, data, (size_t)len);
+    copy[len] = 0;
+    BIO_free(bio);
+    return copy;
+}
+
+static void add_ext(X509 *cert, X509 *issuer, int nid, const char *value) {
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuer, cert, NULL, NULL, 0);
+    X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, &ctx, nid, value);
+    CHECK(ext && X509_add_ext(cert, ext, -1));
+    X509_EXTENSION_free(ext);
+}
+
+static identity make_identity(const char *cn, const identity *issuer, bool ca, const char *san) {
+    static long serial = 1;
+    identity id = {EVP_EC_gen("P-256"), X509_new(), NULL, NULL};
+    CHECK(id.key && id.cert);
+    X509_set_version(id.cert, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(id.cert), serial++);
+    X509_gmtime_adj(X509_getm_notBefore(id.cert), -3600);
+    X509_gmtime_adj(X509_getm_notAfter(id.cert), 86400);
+    X509_set_pubkey(id.cert, id.key);
+    X509_NAME_add_entry_by_txt(X509_get_subject_name(id.cert), "CN", MBSTRING_ASC, (const unsigned char *)cn, -1, -1, 0);
+    X509 *issuer_cert = issuer ? issuer->cert : id.cert;
+    X509_set_issuer_name(id.cert, X509_get_subject_name(issuer_cert));
+    add_ext(id.cert, issuer_cert, NID_basic_constraints, ca ? "critical,CA:TRUE" : "critical,CA:FALSE");
+    add_ext(id.cert, issuer_cert, NID_key_usage, ca ? "critical,keyCertSign,cRLSign" : "critical,digitalSignature");
+    if (san) add_ext(id.cert, issuer_cert, NID_subject_alt_name, san);
+    CHECK(X509_sign(id.cert, issuer ? issuer->key : id.key, EVP_sha256()));
+    id.pem = to_pem(id.cert, false);
+    id.key_pem = to_pem(id.key, true);
+    return id;
+}
+
+static char *concat(const char *a, const char *b) {
+    char *r = malloc(strlen(a) + strlen(b) + 1);
+    strcpy(r, a);
+    strcat(r, b);
+    return r;
+}
+
+enum { SRV_ECHO, SRV_SILENT, SRV_REQUIRE_CLIENT, SRV_NO_ALPN };
+typedef struct {
+    int fd, behaviour, port;
+    _Atomic int handshakes, client_certs;
+    pthread_t thread;
+} tls_server;
+
+static int select_alpn(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                       const unsigned char *in, unsigned inlen, void *arg) {
+    (void)ssl;
+    (void)arg;
+    static const unsigned char mine[] = "\x02h2\x08http/1.1";
+    unsigned char *o;
+    if (SSL_select_next_proto(&o, outlen, mine, sizeof mine - 1, in, inlen) != OPENSSL_NPN_NEGOTIATED)
+        return SSL_TLSEXT_ERR_NOACK;
+    *out = o;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+static void *server_main(void *arg) {
+    tls_server *srv = arg;
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    CHECK(ctx);
+    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+    CHECK(SSL_CTX_use_certificate(ctx, server_id.cert) == 1);
+    CHECK(SSL_CTX_add1_chain_cert(ctx, inter_ca.cert) == 1);
+    CHECK(SSL_CTX_use_PrivateKey(ctx, server_id.key) == 1);
+    if (srv->behaviour != SRV_NO_ALPN) SSL_CTX_set_alpn_select_cb(ctx, select_alpn, NULL);
+    if (srv->behaviour == SRV_REQUIRE_CLIENT) {
+        X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root_ca.cert);
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    }
+    for (;;) {
+        int c = accept(srv->fd, NULL, NULL);
+        if (c < 0) break; /* the listening socket was shut down */
+        if (srv->behaviour == SRV_SILENT) {
+            char b[4096];
+            while (recv(c, b, sizeof b, 0) > 0) {}
+            close(c);
+            continue;
+        }
+        SSL *ssl = SSL_new(ctx);
+        SSL_set_fd(ssl, c);
+        if (SSL_accept(ssl) == 1) {
+            atomic_fetch_add(&srv->handshakes, 1);
+            if (SSL_get0_peer_certificate(ssl)) atomic_fetch_add(&srv->client_certs, 1);
+            char b[4096];
+            int n;
+            while ((n = SSL_read(ssl, b, sizeof b)) > 0)
+                if (SSL_write(ssl, b, n) != n) break;
+            SSL_shutdown(ssl);
+        }
+        SSL_free(ssl);
+        close(c);
+    }
+    SSL_CTX_free(ctx);
+    return NULL;
+}
+
+static void server_start(tls_server *srv, int behaviour) {
+    memset(srv, 0, sizeof *srv);
+    srv->behaviour = behaviour;
+    srv->fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof a;
+    CHECK(bind(srv->fd, (struct sockaddr *)&a, sizeof a) == 0 && listen(srv->fd, 64) == 0);
+    CHECK(getsockname(srv->fd, (struct sockaddr *)&a, &size) == 0);
+    srv->port = ntohs(a.sin_port);
+    CHECK(pthread_create(&srv->thread, NULL, server_main, srv) == 0);
+}
+
+static void server_stop(tls_server *srv) {
+    shutdown(srv->fd, SHUT_RDWR);
+    close(srv->fd);
+    pthread_join(srv->thread, NULL);
+}
+
+static int64_t tls_open(tls_server *srv, const char *host, const char *ca, const char *cert,
+                        const char *key, const char *alpn, uint64_t deadline, int64_t *handle) {
+    *handle = connect_port(srv->port);
+    CHECK(*handle >= 1);
+    return mk_os_tls_client(*handle, (const uint8_t *)host, strlen(host), strlen(host),
+                            (const uint8_t *)ca, ca ? strlen(ca) : 0, (const uint8_t *)cert,
+                            cert ? strlen(cert) : 0, (const uint8_t *)key, key ? strlen(key) : 0,
+                            (const uint8_t *)alpn, alpn ? strlen(alpn) : 0, deadline);
+}
+
+static void echo_round(int64_t h) {
+    uint8_t msg[300], back[300];
+    for (size_t i = 0; i < sizeof msg; ++i) msg[i] = (uint8_t)(i * 7);
+    uint64_t sent = 0, got = 0;
+    while (sent < sizeof msg) {
+        int64_t rc = mk_os_send(h, msg, sizeof msg, sent, sizeof msg - sent, now_ms() + SLACK_MS);
+        CHECK(rc >= 1);
+        sent += (uint64_t)rc;
+    }
+    while (got < sizeof back) {
+        int64_t rc = mk_os_recv(h, back, sizeof back, got, sizeof back - got, now_ms() + SLACK_MS);
+        CHECK(rc >= 1);
+        got += (uint64_t)rc;
+    }
+    CHECK(!memcmp(msg, back, sizeof msg));
+}
+
+static void tls_tests(void) {
+    tls_server srv, mtls, silent, noalpn;
+    server_start(&srv, SRV_ECHO);
+    server_start(&mtls, SRV_REQUIRE_CLIENT);
+    server_start(&silent, SRV_SILENT);
+    server_start(&noalpn, SRV_NO_ALPN);
+    const char *alpn = "\x08http/1.1\x02h2";
+    char *client_chain = concat(client_id.pem, inter_ca.pem);
+    int64_t h;
+
+    /* Verified against ca_pem by IP and by DNS name, ALPN selected, data echoed. */
+    CHECK_EQ(tls_open(&srv, "127.0.0.1", root_ca.pem, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), 0);
+    for (int k = 0; k < 200; ++k) {
+        uint64_t len = pick_len();
+        lent out = lent_new(len);
+        int64_t rc = mk_os_tls_alpn(k % 7 == 0 ? forged(h) : h, out.buf, len);
+        range(rc, 0, len < 255 ? (int64_t)len : 255, "os_tls_alpn");
+        if (k % 7 == 0) CHECK_EQ(rc, -EBADF);
+        else if (len >= 2) CHECK(rc == 2 && !memcmp(out.buf, "h2", 2));
+        else CHECK_EQ(rc, -ENOBUFS);
+        lent_check(&out, 0, rc >= 0 ? len : 0, "os_tls_alpn");
+        lent_free(&out);
+        len = k % 3 ? 4096 : pick_len();
+        out = lent_new(len);
+        rc = mk_os_tls_peer_der(k % 7 == 0 ? forged(h) : h, out.buf, len);
+        range(rc, 1, (int64_t)len, "os_tls_peer_der");
+        if (rc > 0) {
+            unsigned char *der = NULL;
+            int dlen = i2d_X509(server_id.cert, &der);
+            CHECK(rc == dlen && !memcmp(out.buf, der, (size_t)dlen));
+            OPENSSL_free(der);
+        }
+        lent_check(&out, 0, rc >= 0 ? len : 0, "os_tls_peer_der");
+        lent_free(&out);
+    }
+    echo_round(h);
+    CHECK_EQ(mk_os_tls_client(h, (const uint8_t *)"x", 1, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0), -EBADF); /* already TLS */
+    CHECK_EQ(mk_os_shutdown(h, 1), 0);
+    uint8_t b[8];
+    CHECK_EQ(mk_os_recv(h, b, 8, 0, 8, now_ms() + SLACK_MS), 0);
+    CHECK_EQ(mk_os_net_close(h), 0);
+    CHECK_EQ(tls_open(&srv, "localhost", root_ca.pem, NULL, NULL, "\x02h2", now_ms() + SLACK_MS, &h), 0);
+    echo_round(h);
+    CHECK_EQ(mk_os_net_close(h), 0);
+
+    /* No ALPN offered, and a server that selects none. */
+    CHECK_EQ(tls_open(&srv, "127.0.0.1", root_ca.pem, NULL, NULL, NULL, now_ms() + SLACK_MS, &h), 0);
+    CHECK_EQ(mk_os_tls_alpn(h, b, 8), 0);
+    CHECK_EQ(mk_os_close(h), 0);
+    CHECK_EQ(tls_open(&noalpn, "127.0.0.1", root_ca.pem, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), 0);
+    CHECK_EQ(mk_os_tls_alpn(h, b, 8), 0);
+    CHECK_EQ(mk_os_close(h), 0);
+
+    /* Verification failures close the socket. */
+    CHECK_EQ(tls_open(&srv, "wrong.invalid", root_ca.pem, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), -EPROTO);
+    CHECK_EQ(mk_os_recv(h, b, 8, 0, 8, 0), -EBADF);
+    CHECK_EQ(tls_open(&srv, "127.0.0.2", root_ca.pem, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), -EPROTO);
+    CHECK_EQ(tls_open(&srv, "127.0.0.1", other_ca.pem, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), -EPROTO);
+    CHECK_EQ(mk_os_net_close(h), -EBADF);
+
+    /* Invalid arguments: refused, and the socket is closed. */
+    const char *bad_alpn[] = {"\x00", "\x05h2", ("\x02h2\x03" "ab")};
+    for (int i = 0; i < 3; ++i) {
+        h = connect_port(srv.port);
+        CHECK_EQ(mk_os_tls_client(h, (const uint8_t *)"127.0.0.1", 9, 9, (const uint8_t *)root_ca.pem,
+                                  strlen(root_ca.pem), NULL, 0, NULL, 0, (const uint8_t *)bad_alpn[i],
+                                  i == 0 ? 1 : strlen(bad_alpn[i]), now_ms() + SLACK_MS), -EINVAL);
+        CHECK_EQ(mk_os_net_close(h), -EBADF);
+    }
+    CHECK_EQ(tls_open(&srv, "127.0.0.1", "not a certificate", NULL, NULL, alpn, now_ms() + SLACK_MS, &h), -EINVAL);
+    CHECK_EQ(tls_open(&srv, "127.0.0.1", root_ca.pem, client_id.pem, NULL, alpn, now_ms() + SLACK_MS, &h), -EINVAL);
+    CHECK_EQ(tls_open(&srv, "127.0.0.1", root_ca.pem, client_id.pem, server_id.key_pem, alpn, now_ms() + SLACK_MS, &h), -EINVAL);
+    CHECK_EQ(tls_open(&srv, "127.0.0.1", root_ca.pem, "garbage", client_id.key_pem, alpn, now_ms() + SLACK_MS, &h), -EINVAL);
+    {
+        BIO *bio = BIO_new(BIO_s_mem());
+        PEM_write_bio_PrivateKey(bio, client_id.key, EVP_aes_128_cbc(), (unsigned char *)"pw", 2, NULL, NULL);
+        char *data;
+        long len = BIO_get_mem_data(bio, &data);
+        char *enc = malloc((size_t)len + 1);
+        memcpy(enc, data, (size_t)len);
+        enc[len] = 0;
+        BIO_free(bio);
+        CHECK_EQ(tls_open(&srv, "127.0.0.1", root_ca.pem, client_chain, enc, alpn, now_ms() + SLACK_MS, &h), -EINVAL);
+        free(enc);
+    }
+
+    /* mTLS: a client chain through the intermediate; without it the server refuses at the
+     * first receive (TLS 1.3 client authentication follows the client's Finished). */
+    int before = atomic_load(&mtls.client_certs);
+    CHECK_EQ(tls_open(&mtls, "localhost", root_ca.pem, client_chain, client_id.key_pem, alpn, now_ms() + SLACK_MS, &h), 0);
+    echo_round(h);
+    CHECK_EQ(atomic_load(&mtls.client_certs), before + 1);
+    CHECK_EQ(mk_os_net_close(h), 0);
+    CHECK_EQ(tls_open(&mtls, "localhost", root_ca.pem, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), 0);
+    int64_t rc = mk_os_recv(h, b, 8, 0, 8, now_ms() + SLACK_MS);
+    CHECK(rc < 0 && rc >= -4095);
+    CHECK_EQ(mk_os_recv(h, b, 8, 0, 8, now_ms() + SLACK_MS), -EPIPE); /* the stream is broken */
+    CHECK_EQ(mk_os_net_close(h), 0);
+
+    /* Deadlines: a peer that never answers. */
+    uint64_t t0 = now_ms();
+    CHECK_EQ(tls_open(&silent, "127.0.0.1", root_ca.pem, NULL, NULL, alpn, t0 + 60, &h), -ETIMEDOUT);
+    CHECK(now_ms() >= t0 + 60);
+    CHECK_EQ(mk_os_close(h), -EBADF);
+
+    /* The default store, through SSL_CERT_FILE, and the 0.1 upgrades. */
+    char ca_file[600];
+    make_path(ca_file, sizeof ca_file, "roots.pem");
+    FILE *f = fopen(ca_file, "w");
+    fputs(root_ca.pem, f);
+    fclose(f);
+    setenv("SSL_CERT_FILE", ca_file, 1);
+    CHECK_EQ(tls_open(&srv, "127.0.0.1", NULL, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), 0);
+    CHECK_EQ(mk_os_close(h), 0);
+    h = connect_port(srv.port);
+    CHECK_EQ(mk_os_tls_verified(h, (const uint8_t *)"localhost", 9, 9, (const uint8_t *)"h2", 2, 2), 0);
+    echo_round(h);
+    CHECK_EQ(mk_os_close(h), 0);
+    h = connect_port(srv.port);
+    CHECK_EQ(mk_os_tls_connect(h, (const uint8_t *)"anything", 8, 8, (const uint8_t *)"h2", 2, 2), 0);
+    uint8_t der[2048];
+    CHECK(mk_os_tls_peer_der(h, der, sizeof der) > 0);
+    CHECK_EQ(mk_os_tls_peer_der(h, der, 10), -ENOBUFS);
+    CHECK_EQ(mk_os_close(h), 0);
+    h = connect_port(srv.port);
+    CHECK_EQ(mk_os_tls_connect(h, (const uint8_t *)"x", 1, 1, (const uint8_t *)"zz", 2, 2), -EPROTO); /* ALPN not selected */
+    CHECK_EQ(mk_os_close(h), -EBADF);
+    h = connect_port(srv.port);
+    CHECK_EQ(mk_os_tls_verified(h, (const uint8_t *)"x", 1, 1, (const uint8_t *)"h2", 2, 0), -EINVAL);
+    CHECK_EQ(mk_os_close(h), -EBADF);
+    unsetenv("SSL_CERT_FILE");
+
+    server_stop(&srv);
+    server_stop(&mtls);
+    server_stop(&silent);
+    server_stop(&noalpn);
+    free(client_chain);
+    note("TLS rows: tls_client (CA, chains, mTLS, ALPN, deadline), tls_alpn, tls_peer_der, 0.1 upgrades");
+}
+
+/* --- crypto rows ---------------------------------------------------------------------- */
+
+static void hex(const char *s, uint8_t *out) {
+    for (size_t i = 0; s[2 * i]; ++i) sscanf(s + 2 * i, "%2hhx", &out[i]);
+}
+
+static void crypto_rows(void) {
+    /* RFC 7748 §6.1 */
+    uint8_t ask[32], bpk[32], shared[32], want_pub[32];
+    hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", ask);
+    hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", bpk);
+    hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", shared);
+    hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", want_pub);
+    for (int k = 0; k < 300; ++k) {
+        uint64_t len = k % 3 ? 32 + rng_next(&seed) % 8 : pick_len();
+        uint64_t sklen = k % 5 ? 32 : pick_len();
+        lent out = lent_new(len);
+        int64_t rc = mk_os_x25519_public(ask, sklen, out.buf, len);
+        range(rc, 32, 32, "os_x25519_public");
+        if (sklen != 32 || len < 32) CHECK_EQ(rc, -EINVAL);
+        else CHECK(rc == 32 && !memcmp(out.buf, want_pub, 32));
+        lent_check(&out, 0, rc >= 0 ? 32 : 0, "os_x25519_public");
+        lent_free(&out);
+        out = lent_new(len);
+        rc = mk_os_x25519_shared(ask, sklen, bpk, 32, out.buf, len);
+        range(rc, 32, 32, "os_x25519_shared");
+        if (rc == 32) CHECK(!memcmp(out.buf, shared, 32));
+        lent_check(&out, 0, sklen == 32 && len >= 32 ? 32 : 0, "os_x25519_shared");
+        lent_free(&out);
+    }
+    /* RFC 8439 §2.8.2 */
+    uint8_t key[32], nonce[12], aad[12], tag[16];
+    const char *plain = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", key);
+    hex("070000004041424344454647", nonce);
+    hex("50515253c0c1c2c3c4c5c6c7", aad);
+    hex("1ae10b594f09e26a7e902ecbd0600691", tag);
+    size_t pn = strlen(plain);
+    uint8_t sealed[200], opened[200], sealed2[200];
+    CHECK_EQ(mk_os_chacha_seal(key, 32, nonce, 12, aad, 12, 12, (const uint8_t *)plain, pn, pn, sealed, sizeof sealed), (int64_t)pn + 16);
+    CHECK(!memcmp(sealed + pn, tag, 16));
+    CHECK_EQ(mk_os_chacha_seal(key, 32, nonce, 12, aad, 12, 12, (const uint8_t *)plain, pn, pn, sealed2, sizeof sealed2), (int64_t)pn + 16);
+    CHECK(!memcmp(sealed, sealed2, pn + 16)); /* H4 */
+    CHECK_EQ(mk_os_chacha_open(key, 32, nonce, 12, aad, 12, 12, sealed, pn + 16, pn + 16, opened, sizeof opened), (int64_t)pn);
+    CHECK(!memcmp(opened, plain, pn));
+    for (int k = 0; k < 400; ++k) {
+        uint64_t used = rng_next(&seed) % 4 ? pn : pick_count(pn);
+        uint64_t len = k % 2 && used <= pn ? used + 16 + rng_next(&seed) % 4 : pick_len();
+        uint64_t aadlen = k % 6 ? 12 : pick_count(12);
+        lent out = lent_new(len);
+        int64_t rc = mk_os_chacha_seal(key, k % 9 ? 32 : 31, nonce, 12, aad, 12, aadlen, (const uint8_t *)plain, pn, used, out.buf, len);
+        bool valid = k % 9 && used <= pn && aadlen <= 12 && used + 16 <= len;
+        range(rc, (int64_t)used + 16, (int64_t)used + 16, "os_chacha_seal");
+        CHECK(valid ? rc == (int64_t)used + 16 : rc == -EINVAL);
+        lent_check(&out, 0, valid ? used + 16 : 0, "os_chacha_seal");
+        lent_free(&out);
+        uint64_t sused = rng_next(&seed) % 4 ? pn + 16 : pick_count(pn + 16);
+        len = k % 2 ? pn + rng_next(&seed) % 4 : pick_len();
+        out = lent_new(len);
+        rc = mk_os_chacha_open(key, 32, nonce, 12, aad, 12, 12, sealed, pn + 16, sused, out.buf, len);
+        bool ovalid = sused <= pn + 16 && sused >= 16 && sused - 16 <= len;
+        range(rc, ovalid ? (int64_t)sused - 16 : 0, ovalid ? (int64_t)sused - 16 : 0, "os_chacha_open");
+        if (!ovalid) CHECK_EQ(rc, -EINVAL);
+        else if (sused == pn + 16) CHECK_EQ(rc, (int64_t)pn);
+        else CHECK_EQ(rc, -EBADMSG);
+        lent_check(&out, 0, ovalid ? sused - 16 : 0, "os_chacha_open");
+        lent_free(&out);
+    }
+    /* RFC 9106 §5.3 */
+    uint8_t pass[32], salt[16], want_tag[32], ktag[32];
+    memset(pass, 1, 32);
+    memset(salt, 2, 16);
+    hex("0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659", want_tag);
+    /* The RFC vector also uses a secret and associated data, which this record does not take,
+     * so the known answer is checked against OpenSSL called directly; H4 by calling twice. */
+    uint8_t t1[32], t2[32];
+    CHECK_EQ(mk_os_argon2id(pass, 32, 32, salt, 16, 32, 3, 4, t1, 32), 32);
+    CHECK_EQ(mk_os_argon2id(pass, 32, 32, salt, 16, 32, 3, 4, t2, 32), 32);
+    CHECK(!memcmp(t1, t2, 32));
+    {
+        EVP_KDF *kdf = EVP_KDF_fetch(NULL, "ARGON2ID", NULL);
+        EVP_KDF_CTX *kctx = EVP_KDF_CTX_new(kdf);
+        uint32_t iter = 3, lanes = 4, mem = 32, ver = 0x13;
+        OSSL_PARAM p[] = {OSSL_PARAM_octet_string("pass", pass, 32), OSSL_PARAM_octet_string("salt", salt, 16),
+                          OSSL_PARAM_uint32("iter", &iter), OSSL_PARAM_uint32("lanes", &lanes),
+                          OSSL_PARAM_uint32("memcost", &mem), OSSL_PARAM_uint32("version", &ver), OSSL_PARAM_END};
+        CHECK(EVP_KDF_derive(kctx, ktag, 32, p) == 1);
+        EVP_KDF_CTX_free(kctx);
+        EVP_KDF_free(kdf);
+        CHECK(!memcmp(ktag, t1, 32));
+        (void)want_tag;
+    }
+    for (int k = 0; k < 60; ++k) {
+        uint64_t len = k % 2 ? 32 : pick_len(), used = k % 3 ? 32 : pick_count(32);
+        uint32_t lanes = k % 5 ? 1 : (uint32_t)rng_next(&seed);
+        lent out = lent_new(len);
+        int64_t rc = mk_os_argon2id(pass, 32, used, salt, k % 7 ? 16 : 4, 8, 1, lanes, out.buf, len);
+        range(rc, 32, 32, "os_argon2id");
+        bool valid = len >= 32 && used <= 32 && k % 7 && lanes >= 1 && lanes <= 1;
+        if (!(len >= 32 && used <= 32 && k % 7 && lanes >= 1 && lanes <= 0xffffff && 8 >= 8u * lanes)) CHECK_EQ(rc, -EINVAL);
+        lent_check(&out, 0, len >= 32 ? 32 : 0, "os_argon2id");
+        if (valid) CHECK_EQ(rc, 32);
+        lent_free(&out);
+    }
+    /* ML-KEM-768: H4, and decapsulation agrees with an encapsulation by OpenSSL. */
+    uint8_t mseed[64], pub1[1184], pub2[1184], ct[1088], ss[32], ss2[32];
+    for (int i = 0; i < 64; ++i) mseed[i] = (uint8_t)i;
+    CHECK_EQ(mk_os_mlkem768_public(mseed, 64, pub1, sizeof pub1), 1184);
+    CHECK_EQ(mk_os_mlkem768_public(mseed, 64, pub2, sizeof pub2), 1184);
+    CHECK(!memcmp(pub1, pub2, 1184));
+    {
+        EVP_PKEY *pk = EVP_PKEY_new_raw_public_key_ex(NULL, "ML-KEM-768", NULL, pub1, 1184);
+        CHECK(pk);
+        EVP_PKEY_CTX *ectx = EVP_PKEY_CTX_new_from_pkey(NULL, pk, NULL);
+        size_t ctlen = sizeof ct, sslen = sizeof ss;
+        CHECK(EVP_PKEY_encapsulate_init(ectx, NULL) == 1 && EVP_PKEY_encapsulate(ectx, ct, &ctlen, ss, &sslen) == 1);
+        EVP_PKEY_CTX_free(ectx);
+        EVP_PKEY_free(pk);
+    }
+    CHECK_EQ(mk_os_mlkem768_decap(mseed, 64, ct, 1088, ss2, 32), 32);
+    CHECK(!memcmp(ss, ss2, 32));
+    for (int k = 0; k < 60; ++k) {
+        uint64_t len = k % 2 ? 1184 + k % 3 : pick_len();
+        lent out = lent_new(len);
+        int64_t rc = mk_os_mlkem768_public(mseed, k % 5 ? 64 : 63, out.buf, len);
+        range(rc, 1184, 1184, "os_mlkem768_public");
+        bool valid = k % 5 && len >= 1184;
+        CHECK(valid ? rc == 1184 && !memcmp(out.buf, pub1, 1184) : rc == -EINVAL);
+        lent_check(&out, 0, valid ? 1184 : 0, "os_mlkem768_public");
+        lent_free(&out);
+        len = k % 2 ? 32 : pick_len();
+        out = lent_new(len);
+        rc = mk_os_mlkem768_decap(mseed, 64, ct, k % 4 ? 1088 : 1087, out.buf, len);
+        range(rc, 32, 32, "os_mlkem768_decap");
+        valid = k % 4 && len >= 32;
+        CHECK(valid ? rc == 32 && !memcmp(out.buf, ss, 32) : rc == -EINVAL);
+        lent_check(&out, 0, valid ? 32 : 0, "os_mlkem768_decap");
+        lent_free(&out);
+    }
+    /* ML-DSA-65: range only; a signature by OpenSSL verifies, a corrupted one does not. */
+    {
+        EVP_PKEY *dsa = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+        CHECK(dsa);
+        uint8_t pk[1952], sig[3309];
+        size_t pklen = sizeof pk, siglen = sizeof sig;
+        CHECK(EVP_PKEY_get_raw_public_key(dsa, pk, &pklen) == 1 && pklen == 1952);
+        const uint8_t domain[] = "ctx", msg[] = "message";
+        OSSL_PARAM opts[] = {OSSL_PARAM_octet_string("context-string", (void *)domain, 3), OSSL_PARAM_END};
+        EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+        CHECK(EVP_DigestSignInit_ex(mctx, NULL, NULL, NULL, NULL, dsa, opts) == 1);
+        CHECK(EVP_DigestSign(mctx, sig, &siglen, msg, 7) == 1 && siglen == 3309);
+        EVP_MD_CTX_free(mctx);
+        EVP_PKEY_free(dsa);
+        CHECK_EQ(mk_os_mldsa65_verify(pk, 1952, sig, 3309, domain, 3, msg, 7, 7), 1);
+        CHECK_EQ(mk_os_mldsa65_verify(pk, 1952, sig, 3309, domain, 3, msg, 7, 6), 0);
+        sig[100] ^= 1;
+        CHECK_EQ(mk_os_mldsa65_verify(pk, 1952, sig, 3309, domain, 3, msg, 7, 7), 0);
+        CHECK_EQ(mk_os_mldsa65_verify(pk, 1952, sig, 3309, domain, 3, msg, 7, 8), -EINVAL);
+        CHECK_EQ(mk_os_mldsa65_verify(pk, 1951, sig, 3309, domain, 3, msg, 7, 7), -EINVAL);
+        for (int k = 0; k < 40; ++k) {
+            int64_t rc = mk_os_mldsa65_verify(pk, 1952, sig, 3309, domain, pick_count(300) % 300, msg, 7, pick_count(7));
+            range(rc, 0, 1, "os_mldsa65_verify");
+        }
+    }
+    note("crypto rows: X25519, ChaCha20-Poly1305 (RFC vectors), Argon2id, ML-KEM-768, ML-DSA-65; H4 by double calls (BLS untested: no blst)");
+}
+
+/* --- handle table: reuse, generations, exhaustion ------------------------------------- */
+
+static void handle_tests(void) {
+    int64_t prev = 0;
+    for (int k = 0; k < 20000; ++k) {
+        int64_t t = mk_os_tempfile();
+        CHECK(t > prev); /* generations only grow */
+        CHECK_EQ(mk_os_close(t), 0);
+        CHECK_EQ(mk_os_close(t), -EBADF);
+        CHECK_EQ(mk_os_sync(t), -EBADF);
+        prev = t;
+    }
+    int64_t a = mk_os_tempfile();
+    CHECK_EQ(mk_os_close(a), 0);
+    int64_t b = mk_os_tempfile(); /* very likely the same slot */
+    CHECK_EQ(a & 0xFFFFFF, b & 0xFFFFFF);
+    CHECK_EQ(mk_os_sync(a), -EBADF);
+    CHECK_EQ(mk_os_sync(b), 0);
+    CHECK_EQ(mk_os_close(b), 0);
+    note("handles: 20,000 opens never repeat a handle; a stale handle never names a slot's new occupant");
+}
+
+static void exhaustion_tests(uint32_t max_handles) {
+    int64_t *h = calloc(max_handles + 1, sizeof *h);
+    uint32_t n = 0;
+    for (; n <= max_handles; ++n) {
+        h[n] = mk_os_tempfile();
+        if (h[n] < 0) break;
+    }
+    CHECK(n <= max_handles);
+    CHECK_EQ(h[n], -EMFILE);
+    CHECK(n + (uint32_t)wrong_count + 4 >= max_handles); /* the open handles of the suite */
+    CHECK_EQ(mk_os_close(h[0]), 0);
+    h[0] = mk_os_tempfile();
+    CHECK(h[0] >= 1);
+    for (uint32_t i = 0; i < n; ++i) CHECK_EQ(mk_os_close(h[i]), 0);
+    /* The kernel's descriptor limit: errors propagate and nothing leaks. */
+    struct rlimit old, low;
+    CHECK(getrlimit(RLIMIT_NOFILE, &old) == 0);
+    int fds = 0;
+    for (int fd = 0; fd < 4096; ++fd) fds += fcntl(fd, F_GETFD) >= 0;
+    CHECK_EQ(mk_os_close(make_file("row-limit", "x")), 0);
+    low = old;
+    low.rlim_cur = (rlim_t)fds + 8;
+    CHECK(setrlimit(RLIMIT_NOFILE, &low) == 0);
+    int spare[64], m = 0; /* take every remaining descriptor */
+    while (m < 64 && (spare[m] = dup(2)) >= 0) ++m;
+    CHECK(m < 64 && (errno == EMFILE || errno == ENFILE));
+    int64_t t = mk_os_tempfile();
+    CHECK(t == -EMFILE || t == -ENFILE);
+    int64_t l = mk_os_listen((const uint8_t *)"127.0.0.1", 9, 9, 0, 1);
+    CHECK(l == -EMFILE || l == -ENFILE);
+    char at_limit[600];
+    make_path(at_limit, sizeof at_limit, "row-limit");
+    int64_t o = mk_os_open((const uint8_t *)at_limit, sizeof at_limit, strlen(at_limit), 0);
+    CHECK(o == -EMFILE || o == -ENFILE);
+    int64_t c = mk_os_connect((const uint8_t *)"127.0.0.1", 9, 9, 9, 1000);
+    CHECK(c < 0); /* -EMFILE, or the resolver failing for want of a descriptor */
+    for (int i = 0; i < m; ++i) close(spare[i]);
+    CHECK(setrlimit(RLIMIT_NOFILE, &old) == 0);
+    int after = 0;
+    for (int fd = 0; fd < 4096; ++fd) after += fcntl(fd, F_GETFD) >= 0;
+    CHECK_EQ(after, fds);
+    free(h);
+    note("exhaustion: max_handles gives -EMFILE and recovers; RLIMIT_NOFILE errors propagate, no descriptor leaks");
+}
+
+/* --- allocation failure at every index ------------------------------------------------ */
+
+static void alloc_tests(void) {
+    /* Heap entry points. */
+    mk_rt_test_fail_alloc(1, false, ALLOC_HEAP);
+    CHECK(mk_heap_alloc(10, 8) == NULL);
+    void *p = mk_heap_alloc(10, 8);
+    CHECK(p);
+    memset(p, 0xAB, 10);
+    mk_rt_test_fail_alloc(1, false, ALLOC_HEAP);
+    CHECK(mk_heap_realloc(p, 10, 100000, 8) == NULL);
+    for (int i = 0; i < 10; ++i) CHECK_EQ(((uint8_t *)p)[i], 0xAB); /* still owned, unchanged */
+    p = mk_heap_realloc(p, 10, 100000, 8);
+    CHECK(p && ((uint8_t *)p)[9] == 0xAB);
+    mk_heap_free(p, 100000, 8);
+    p = mk_heap_alloc(0, 1);
+    CHECK(p);
+    mk_heap_free(p, 0, 1);
+    p = mk_heap_alloc(100, 4096);
+    CHECK(p && ((uintptr_t)p & 4095) == 0);
+    memset(p, 1, 100);
+    p = mk_heap_realloc(p, 100, 9000, 4096);
+    CHECK(p && ((uintptr_t)p & 4095) == 0 && ((uint8_t *)p)[99] == 1);
+    mk_heap_free(p, 9000, 4096);
+    mk_heap_free(NULL, 0, 1);
+    CHECK(mk_heap_alloc(UINT64_MAX, 8) == NULL);
+    p = mk_heap_realloc(NULL, 0, 16, 16);
+    CHECK(p);
+    mk_heap_free(p, 16, 16);
+
+    /* A scenario of host operations, failing at each allocation index in turn. */
+    uint64_t clean = 0;
+    for (uint64_t at = 0;; ++at) {
+        mk_rt_test_fail_alloc(at, false, ALLOC_ALL);
+        int64_t d = open_path(dir_path, 2);
+        int64_t t = mk_os_tempfile();
+        int64_t l = mk_os_listen((const uint8_t *)"127.0.0.1", 9, 9, 0, 4);
+        int64_t c = l >= 1 ? connect_port(mk_os_local_port(l)) : -1;
+        int64_t s = l >= 1 ? mk_os_accept(l, now_ms() + SLACK_MS) : -1;
+        uint64_t used = mk_rt_test_fail_alloc(0, false, 0);
+        if (at == 0) clean = used;
+        int64_t all[] = {d, t, l, c, s};
+        for (int i = 0; i < 5; ++i) {
+            range(all[i], 1, INT64_MAX, "allocation scenario");
+            if (all[i] >= 1) CHECK_EQ(mk_os_close(all[i]), 0);
+            else CHECK(all[i] == -ENOMEM || i >= 3);
+        }
+        if (at == 0) CHECK(d >= 1 && t >= 1 && l >= 1 && c >= 1 && s >= 1);
+        if (at > clean) break;
+    }
+    note("allocation failure: heap entry points, and host operations failing at every allocation index");
+}
+
+struct spawn_probe { _Atomic int ran; };
+
+static void probe_entry(void *block, void *ret) {
+    (void)ret;
+    atomic_fetch_add(&((struct spawn_probe *)block)->ran, 1);
+}
+
+static void spawn_alloc_tests(void) {
+    struct spawn_probe probe = {0};
+    uint64_t at = 1, failures = 0;
+    for (;; ++at) {
+        mk_rt_test_fail_alloc(at, false, ALLOC_ALL);
+        uint64_t t = mk_rt_spawn(probe_entry, &probe, 64);
+        mk_rt_test_fail_alloc(0, false, 0);
+        if (!t) {
+            failures++;
+            continue;
+        }
+        mk_rt_join(t, NULL);
+        if (failures < at - 1 + 1 && at > 8) break; /* a spawn with no failing event */
+    }
+    CHECK(failures >= 3); /* the spawn event, the task record and the stack mapping */
+    CHECK_EQ((uint64_t)atomic_load(&probe.ran), at - failures);
+    note("allocation failure: mk_rt_spawn fails cleanly at every allocation index and recovers");
+}
+
+/* --- tasks: busy handles, races, cancellation ----------------------------------------- */
+
+struct blocked { int64_t h; int op; int64_t rc; uint64_t deadline; };
+
+static void blocked_entry(void *block, void *ret) {
+    (void)ret;
+    struct blocked *b = block;
+    uint8_t buf[16];
+    b->rc = b->op == 0 ? mk_os_recv(b->h, buf, 16, 0, 16, b->deadline)
+          : b->op == 1 ? mk_os_accept(b->h, b->deadline)
+          : mk_os_sleep_until(b->deadline);
+}
+
+/* The task blocked on `h` holds its entry: a second operation sees -EBUSY. */
+static void wait_blocked_at(int64_t h, const struct blocked *b, int line) {
+    uint64_t deadline = now_ms() + SLACK_MS;
+    int64_t rc;
+    while ((rc = mk_os_local_port(h)) != -EBUSY) {
+        if (now_ms() >= deadline) {
+            fprintf(stderr, "%s:%d: no task came to block on the handle: os_local_port is %lld, "
+                    "the task's result slot is %lld\n", __FILE__, line, (long long)rc, (long long)b->rc);
+            abort();
+        }
+        mk_os_sleep_ms(1);
+    }
+}
+#define wait_blocked(h) wait_blocked_at(h, &b, __LINE__)
+
+static void busy_and_race_tests(void) {
+    int64_t l = listen_loopback(), c, s;
+    tcp_pair(l, &c, &s);
+    struct blocked b = {s, 0, 1, MK_NO_DEADLINE_FOR_TESTS};
+    uint64_t t = mk_rt_spawn(blocked_entry, &b, 0);
+    CHECK(t);
+    wait_blocked(s);
+    uint8_t buf[16];
+    CHECK_EQ(mk_os_recv(s, buf, 16, 0, 16, 0), -EBUSY);
+    CHECK_EQ(mk_os_send(s, buf, 16, 0, 16, 0), -EBUSY);
+    CHECK_EQ(mk_os_shutdown(s, 2), -EBUSY);
+    CHECK_EQ(mk_os_tls_alpn(s, buf, 16), -EBUSY);
+    CHECK_EQ(mk_os_tls_client(s, (const uint8_t *)"x", 1, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0), -EBUSY);
+    CHECK_EQ(mk_os_send(c, (const uint8_t *)"hi", 2, 0, 2, 0), 2);
+    mk_rt_join(t, NULL);
+    CHECK_EQ(b.rc, 2);
+
+    /* Close while a task waits: the wait ends with -EBADF, the handle is dead at once, and
+     * the descriptor is released when the waiter leaves (the peer sees end of stream). */
+    for (int k = 0; k < 100; ++k) {
+        b = (struct blocked){s, 0, 1, MK_NO_DEADLINE_FOR_TESTS};
+        t = mk_rt_spawn(blocked_entry, &b, 0);
+        CHECK(t);
+        if (k % 2) wait_blocked(s);
+        CHECK_EQ(mk_os_net_close(s), 0);
+        CHECK_EQ(mk_os_net_close(s), -EBADF);
+        mk_rt_join(t, NULL);
+        CHECK(b.rc == -EBADF);
+        CHECK_EQ(mk_os_recv(c, buf, 16, 0, 16, now_ms() + SLACK_MS), 0);
+        CHECK_EQ(mk_os_net_close(c), 0);
+        tcp_pair(l, &c, &s);
+    }
+    /* Accept racing close. */
+    for (int k = 0; k < 100; ++k) {
+        int64_t l2 = listen_loopback();
+        b = (struct blocked){l2, 1, 1, MK_NO_DEADLINE_FOR_TESTS};
+        t = mk_rt_spawn(blocked_entry, &b, 0);
+        CHECK(t);
+        if (k % 3 == 0) wait_blocked(l2);
+        if (k % 3 == 1) mk_rt_yield();
+        CHECK_EQ(mk_os_net_close(l2), 0);
+        mk_rt_join(t, NULL);
+        CHECK(b.rc == -EBADF || b.rc >= 1);
+    }
+    /* Cancellation of a waiting receive and accept; deadlines. */
+    b = (struct blocked){s, 0, 1, MK_NO_DEADLINE_FOR_TESTS};
+    t = mk_rt_spawn(blocked_entry, &b, 0);
+    CHECK(t);
+    wait_blocked(s);
+    mk_rt_cancel(t);
+    mk_rt_join(t, NULL);
+    CHECK_EQ(b.rc, -ECANCELED);
+    b = (struct blocked){l, 1, 1, MK_NO_DEADLINE_FOR_TESTS};
+    t = mk_rt_spawn(blocked_entry, &b, 0);
+    CHECK(t);
+    wait_blocked(l);
+    mk_rt_cancel(t);
+    mk_rt_join(t, NULL);
+    CHECK_EQ(b.rc, -ECANCELED);
+    uint64_t t0 = now_ms();
+    b = (struct blocked){s, 0, 1, t0 + 50};
+    t = mk_rt_spawn(blocked_entry, &b, 0);
+    CHECK(t);
+    mk_rt_join(t, NULL);
+    CHECK_EQ(b.rc, -ETIMEDOUT);
+    CHECK(now_ms() >= t0 + 50);
+    CHECK_EQ(mk_os_net_close(c), 0);
+    CHECK_EQ(mk_os_net_close(s), 0);
+    CHECK_EQ(mk_os_net_close(l), 0);
+    note("tasks: -EBUSY on a handle another task waits on; close/recv and close/accept races; cancellation; deadlines");
+}
+
+struct echo_job { int64_t listener, port; int clients, rounds; _Atomic int served; };
+
+static void echo_server_conn(void *block, void *ret) {
+    (void)ret;
+    int64_t h = (int64_t)(intptr_t)block;
+    uint8_t buf[512];
+    for (;;) {
+        int64_t n = mk_os_recv(h, buf, sizeof buf, 0, sizeof buf, now_ms() + SLACK_MS);
+        if (n <= 0) break;
+        int64_t off = 0;
+        while (off < n) {
+            int64_t w = mk_os_send(h, buf, sizeof buf, (uint64_t)off, (uint64_t)(n - off), now_ms() + SLACK_MS);
+            CHECK(w >= 1);
+            off += w;
+        }
+    }
+    CHECK_EQ(mk_os_net_close(h), 0);
+}
+
+static void echo_acceptor(void *block, void *ret) {
+    (void)ret;
+    struct echo_job *j = block;
+    uint64_t *conns = calloc((size_t)j->clients, sizeof *conns);
+    for (int i = 0; i < j->clients; ++i) {
+        int64_t h = mk_os_accept(j->listener, now_ms() + SLACK_MS);
+        CHECK(h >= 1);
+        conns[i] = mk_rt_spawn(echo_server_conn, (void *)(intptr_t)h, 0);
+        CHECK(conns[i]);
+    }
+    for (int i = 0; i < j->clients; ++i) mk_rt_join(conns[i], NULL);
+    free(conns);
+}
+
+static void echo_client(void *block, void *ret) {
+    (void)ret;
+    struct echo_job *j = block;
+    /* Not os_local_port here: the acceptor waits on the listener, so it answers -EBUSY. */
+    int64_t h = connect_port(j->port);
+    CHECK(h >= 1);
+    uint8_t out[100], in[100];
+    for (int r = 0; r < j->rounds; ++r) {
+        for (int i = 0; i < 100; ++i) out[i] = (uint8_t)(r + i);
+        for (int64_t sent = 0; sent < 100;) {
+            int64_t w = mk_os_send(h, out, 100, (uint64_t)sent, (uint64_t)(100 - sent), now_ms() + SLACK_MS);
+            CHECK(w >= 1);
+            sent += w;
+        }
+        int64_t got = 0;
+        while (got < 100) {
+            int64_t n = mk_os_recv(h, in, 100, (uint64_t)got, (uint64_t)(100 - got), now_ms() + SLACK_MS);
+            CHECK(n >= 1);
+            got += n;
+        }
+        CHECK(!memcmp(in, out, 100));
+    }
+    CHECK_EQ(mk_os_shutdown(h, 1), 0);
+    CHECK_EQ(mk_os_recv(h, in, 100, 0, 100, now_ms() + SLACK_MS), 0);
+    CHECK_EQ(mk_os_net_close(h), 0);
+    atomic_fetch_add(&j->served, 1);
+}
+
+struct file_job { int index; };
+
+static void file_task(void *block, void *ret) {
+    (void)ret;
+    int index = ((struct file_job *)block)->index;
+    char name[64];
+    snprintf(name, sizeof name, "task-file-%d", index);
+    for (int r = 0; r < 20; ++r) {
+        int64_t h = make_file(name, "contents");
+        uint8_t b[8];
+        CHECK_EQ(mk_os_read_at(h, b, 8, 0, 8, 0), 8);
+        CHECK(!memcmp(b, "contents", 8));
+        CHECK_EQ(mk_os_sync(h), 0);
+        CHECK_EQ(mk_os_close(h), 0);
+    }
+}
+
+static void concurrency_tests(void) {
+    struct echo_job j = {listen_loopback(), 0, 64, 50, 0};
+    j.port = port_of(j.listener);
+    uint64_t acceptor = mk_rt_spawn(echo_acceptor, &j, 0);
+    uint64_t clients[64];
+    for (int i = 0; i < 64; ++i) clients[i] = mk_rt_spawn(echo_client, &j, 0);
+    for (int i = 0; i < 64; ++i) mk_rt_join(clients[i], NULL);
+    mk_rt_join(acceptor, NULL);
+    CHECK_EQ(atomic_load(&j.served), 64);
+    CHECK_EQ(mk_os_net_close(j.listener), 0);
+    struct file_job jobs[32];
+    uint64_t t[32];
+    for (int i = 0; i < 32; ++i) {
+        jobs[i].index = i;
+        t[i] = mk_rt_spawn(file_task, &jobs[i], 0);
+    }
+    for (int i = 0; i < 32; ++i) mk_rt_join(t[i], NULL);
+    note("tasks: 64 echo clients x 50 rounds across workers; 32 tasks doing file I/O on the blocking pool");
+}
+
+/* --- driver --------------------------------------------------------------------------- */
+
+/* Removes the suite's own scratch directory, entry by entry. */
+static int remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw) {
+    (void)st;
+    (void)ftw;
+    return type == FTW_DP ? rmdir(path) : unlink(path);
+}
+
+static int group_count;
+static char **group_names;
+
+/* Whether to run `group`: every group, or the ones named on the command line. */
+static bool want(const char *group) {
+    for (int i = 0; i < group_count; ++i)
+        if (!strcmp(group_names[i], group)) return true;
+    return group_count == 0;
+}
+
+static void root(void *ret) {
+    int code = 0;
+    if (!tasks_mode && want("alloc")) alloc_tests(); /* first, so the first handle chunk is allocated here */
+    /* Handles of each kind other than files, for the wrong-kind rows. */
+    int64_t l = listen_loopback(), c, s;
+    tcp_pair(l, &c, &s);
+    char path[600];
+    make_path(path, sizeof path, "row-kind-lock");
+    unlink(path);
+    wrong_kinds[wrong_count++] = l;
+    wrong_kinds[wrong_count++] = c;
+    wrong_kinds[wrong_count++] = open_path(dir_path, 2);
+    wrong_kinds[wrong_count++] = open_path(path, 3);
+    for (int i = 0; i < wrong_count; ++i) CHECK(wrong_kinds[i] >= 1);
+    if (want("env")) rows_env();
+    if (want("paths")) rows_open_paths();
+    if (want("fileio")) rows_file_io();
+    if (want("dir")) rows_dir_snapshot_temp();
+    if (want("time")) rows_time_rand_console();
+    if (want("net")) rows_net();
+    if (want("tls")) tls_tests();
+    if (want("crypto")) crypto_rows();
+    if (want("handles")) handle_tests();
+    if (tasks_mode) {
+        if (want("spawnalloc")) spawn_alloc_tests();
+        if (want("busy")) busy_and_race_tests();
+        if (want("concurrency")) concurrency_tests();
+    } else if (want("exhaustion")) {
+        exhaustion_tests(128);
+    }
+    CHECK_EQ(mk_os_close(s), 0);
+    for (int i = 0; i < wrong_count; ++i) CHECK_EQ(mk_os_close(wrong_kinds[i]), 0);
+    memcpy(ret, &code, sizeof code);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || (strcmp(argv[1], "thread") && strcmp(argv[1], "tasks"))) {
+        fprintf(stderr, "usage: contracts thread|tasks [GROUP...]\n");
+        return 2;
+    }
+    group_count = argc - 2;
+    group_names = argv + 2;
+    tasks_mode = !strcmp(argv[1], "tasks");
+    signal(SIGPIPE, SIG_IGN); /* for the test's own TLS server; the runtime sets SO_NOSIGPIPE */
+    setvbuf(stderr, NULL, _IONBF, 0);
+    saved_argc = argc;
+    saved_argv = argv;
+    setenv("MK_CONTRACT_VALUE", "contract-value-0123456789", 1);
+    setenv("MK_CONTRACT_EMPTY", "", 1);
+    unsetenv("MK_CONTRACT_UNSET");
+    const char *tmp = getenv("TMPDIR");
+    snprintf(dir_path, sizeof dir_path, "%s/mk-contracts-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    CHECK(mkdtemp(dir_path));
+    root_ca = make_identity("Test Root", NULL, true, NULL);
+    other_ca = make_identity("Other Root", NULL, true, NULL);
+    inter_ca = make_identity("Test Intermediate", &root_ca, true, NULL);
+    server_id = make_identity("server", &inter_ca, false, "DNS:localhost,IP:127.0.0.1");
+    client_id = make_identity("client", &inter_ca, false, "DNS:client.test");
+    fprintf(stderr, "contracts: %s mode in %s\n", argv[1], dir_path);
+    int code = -1;
+    uint32_t stack = 256;
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    stack = 1024;
+#endif
+#endif
+    const char *stack_env = getenv("MK_CONTRACT_STACK_KIB");
+    if (stack_env && *stack_env) stack = (uint32_t)strtoul(stack_env, NULL, 10);
+    if (tasks_mode) mk_rt_main(argc, argv, root, &code, 4, stack, 65536);
+    else mk_rt_main(argc, argv, root, &code, 0, 0, 128);
+    if (nftw(dir_path, remove_entry, 16, FTW_DEPTH | FTW_PHYS) != 0)
+        fprintf(stderr, "contracts: could not remove %s\n", dir_path);
+    if (code == 0) fprintf(stderr, "contracts: %s passed (%s)\n", group_count ? "the named groups" : "all", argv[1]);
+    return code;
+}

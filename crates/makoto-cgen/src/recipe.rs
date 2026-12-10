@@ -192,6 +192,8 @@ pub(crate) const IO: &str = "C0711";
 pub(crate) const BUILD: &str = "C0712";
 /// C0713 — the linked import inventory is missing, malformed, or outside the runtime set.
 const CLOSURE: &str = "C0713";
+/// C0721 — host effects on a target without a host runtime: the Windows recipes (D-185).
+const NO_HOST_RUNTIME: &str = "C0721";
 
 pub(crate) fn diagnostic(code: &str, message: &str) -> Diagnostics {
     let mut errors = Diagnostics::new();
@@ -632,7 +634,8 @@ impl Recipe {
     fn darwin(&self) -> Result<&DarwinRecipe, Diagnostics> {
         match &self.platform {
             PlatformRecipe::Darwin(recipe) => Ok(recipe),
-            PlatformRecipe::Linux(..) | PlatformRecipe::Windows(..) => Err(diagnostic(ENV, "checked builds using external host libraries require the macOS recipe")),
+            PlatformRecipe::Linux(..) => Err(diagnostic(ENV, "checked builds using external host libraries require the macOS recipe")),
+            PlatformRecipe::Windows(..) => Err(diagnostic(NO_HOST_RUNTIME, "programs with host effects are refused on Windows recipes, which have no host runtime")),
         }
     }
 }
@@ -1003,23 +1006,30 @@ fn publish(stage: &Stage, out_dir: &Path, c_source: &str) -> Result<Artifact, Di
     })
 }
 
-/// Stage one unit of the host runtime in the empty directory `dir`: its source, and
-/// verified copies of the headers of the libraries it is compiled against. Returns the
-/// compiler invocation of the unit up to its output arguments: the recipe's compile
-/// arguments, the unit's definitions, and the staged `include` directories.
+/// Stage one unit of the host runtime in the empty directory `dir`: its source, the
+/// runtime's own headers, and verified copies of the headers of the libraries it is
+/// compiled against. Returns the compiler invocation of the unit up to its output
+/// arguments: the recipe's compile arguments, stack probes, the unit's definitions, and
+/// the staged `include` directories.
 ///
 /// The inventory of a unit and its compilation both start here, each in a directory of
 /// its own, so both search the same directories and find the same files in them,
 /// whatever else a program links. Inline assembly is refused: an assembler directive
-/// can read a file (`.incbin`) that no dependency report names.
+/// can read a file (`.incbin`) that no dependency report names; the one assembly source
+/// of the runtime, its context switch, is this crate's own text.
+///
+/// Runtime code runs on task stacks, whose guard page is one page: `-fstack-check`
+/// turns the recipe's `-fno-stack-check` back into probes (`___chkstk_darwin`, in
+/// `libSystem`) so that a frame larger than a page cannot step over the guard.
 fn unit_compiler(dir: &Path, unit: &Unit, recipe: &DarwinRecipe, libraries: &crate::HostLibraries) -> Result<Command, Diagnostics> {
     fs::create_dir(dir)
         .and_then(|()| fs::write(dir.join(unit.source), unit.text))
+        .and_then(|()| unit.headers.iter().try_for_each(|(name, text)| fs::write(dir.join(name), text)))
         .map_err(|_| diagnostic(IO, "could not stage a host runtime source"))?;
     let staged = libraries.stage_headers(unit, dir)?;
     let mut cc = command("clang");
     substitute(&mut cc, CC_ARGS, &recipe.resource, &recipe.tools.sdk.version);
-    cc.arg("-fno-gnu-inline-asm");
+    cc.args(["-fno-gnu-inline-asm", "-fstack-check"]);
     for define in unit.defines {
         cc.arg(format!("-D{define}"));
     }
@@ -1046,6 +1056,11 @@ fn staged_header(path: &Path) -> Option<String> {
         }
     }
     (names.len() > 1 && names[0] == "host-libs").then(|| names.join("/"))
+}
+
+/// One of the runtime's own headers, staged beside the unit's source by its plain name.
+fn own_header(path: &Path, unit: &Unit) -> bool {
+    unit.headers.iter().any(|(name, _)| path == Path::new(name))
 }
 
 fn outside_host_inputs(path: &Path) -> Diagnostics {
@@ -1081,7 +1096,7 @@ pub(crate) fn inventory_units(units: &[&Unit], libraries: &crate::HostLibraries,
             if path.is_relative() {
                 if path == Path::new(unit.source) {
                     saw_source = true;
-                } else {
+                } else if !own_header(&path, unit) {
                     headers.staged.insert(staged_header(&path).ok_or_else(|| outside_host_inputs(&path))?);
                 }
                 continue;
@@ -1113,6 +1128,9 @@ fn check_unit_headers(paths: Vec<PathBuf>, unit: &Unit, measured: &UnitHeaders) 
         if path.is_relative() {
             if path == Path::new(unit.source) {
                 saw_source = true;
+                continue;
+            }
+            if own_header(&path, unit) {
                 continue;
             }
             match staged_header(&path).filter(|name| measured.staged.contains(name)) {
@@ -1281,7 +1299,7 @@ mod tests {
     use super::*;
 
     fn unit(source: &'static str) -> Unit {
-        Unit { name: source, source, object: "unit.o", text: "", defines: &[], includes: &[] }
+        Unit { name: source, source, object: "unit.o", text: "", defines: &[], includes: &[], headers: &[] }
     }
 
     #[test]
@@ -1446,10 +1464,11 @@ mod tests {
         result.unwrap_err().iter().map(|d| format!("{} {} {}\n", d.code, d.message, d.notes.join("\n"))).collect()
     }
 
-    /// The real host runtime under the recipe's tools. `host.c` reads SDK headers that
-    /// the generated prelude does not, so the recipe's inputs do not cover them. Its
-    /// compile is accepted against exactly its inventory, and refused when the inventory
-    /// holds other bytes for one header, does not hold it, or holds one more.
+    /// The real host runtime under the recipe's tools. Its units read SDK headers that
+    /// the generated prelude does not, so the recipe's inputs do not cover them. Each
+    /// unit's compile is accepted against exactly its inventory, and that of the network
+    /// unit is refused when the inventory holds other bytes for one header, does not hold
+    /// it, or holds one more.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn the_host_runtime_compiles_against_its_inventoried_headers_and_no_others() {
@@ -1458,10 +1477,16 @@ mod tests {
         let files = crate::HostNeeds::of(makoto_core::HostOp::Open);
         let libraries = crate::HostLibraries::measure(files, &crate::HostPrefixes { openssl: Vec::new(), blst: Vec::new() }).unwrap();
         let units = compiled_units(files);
-        let [host] = units[..] else { panic!("a program of file operations compiles the host runtime alone") };
-        let inventory = inventory_units(&units, &libraries, &recipe).unwrap().remove(0);
+        assert_eq!(units.iter().map(|unit| unit.name).collect::<Vec<_>>(), ["host.c", "host_net.c", "rt_sched.c", "rt_switch_arm64.S"]);
+        let inventories = inventory_units(&units, &libraries, &recipe).unwrap();
+        // Each unit reads the headers of its own operations: files and directories in the
+        // host unit, sockets in the network unit, which the checks below compile.
+        for name in ["sdk/usr/include/dirent.h", "sdk/usr/include/stdio.h", "sdk/usr/include/sys/stat.h"] {
+            assert!(inventories[0].logical.contains_key(name), "{name}");
+        }
+        let (net, inventory) = (units[1], inventories[1].clone());
         assert_eq!(inventory.files.len(), inventory.logical.len());
-        for name in ["sdk/usr/include/sys/socket.h", "sdk/usr/include/netdb.h", "sdk/usr/include/dirent.h", "sdk/usr/include/stdio.h"] {
+        for name in ["sdk/usr/include/sys/socket.h", "sdk/usr/include/netdb.h", "sdk/usr/include/stdio.h"] {
             assert!(inventory.logical.contains_key(name), "{name}");
         }
         let socket = sdk().join("usr/include/sys/socket.h");
@@ -1470,7 +1495,11 @@ mod tests {
         assert!(!darwin.inputs.contains_key(&socket));
         assert!(inventory.logical.keys().all(|name| name.starts_with("sdk/") || name.starts_with("resource/")));
         // The same compiler and the same files: the inventory is reproducible.
-        assert_eq!(inventory_units(&units, &libraries, &recipe).unwrap(), [inventory.clone()]);
+        assert_eq!(inventory_units(&units, &libraries, &recipe).unwrap(), inventories);
+        // The runtime's own headers are its text, not inventoried inputs; the context
+        // switch reads nothing but the SDK's settings.
+        assert!(inventories.iter().all(|unit| unit.staged.is_empty() && unit.logical.keys().all(|name| !name.contains("rt_"))));
+        assert_eq!(inventories[3].logical.keys().collect::<Vec<_>>(), ["sdk/SDKSettings.json"]);
 
         let compile = |unit: &Unit, measured: &UnitHeaders| {
             let stage = Stage::new(&std::env::temp_dir()).unwrap();
@@ -1478,23 +1507,25 @@ mod tests {
             assert!(stage.0.join(unit.object).is_file());
             Ok(())
         };
-        compile(host, &inventory).unwrap();
+        for (unit, measured) in units.iter().zip(&inventories) {
+            compile(unit, measured).unwrap();
+        }
         // The header on disk is not the one the inventory measured.
         let mut other = inventory.clone();
         other.files.insert(socket.clone(), digest(DigestKind::Tool, b"another socket.h"));
-        let changed = refusal(compile(host, &other));
+        let changed = refusal(compile(net, &other));
         assert!(changed.starts_with(BUILD) && changed.contains("sys/socket.h") && changed.contains("changed after it was measured"), "{changed}");
         // The same holds for a header that the recipe measured for the prelude: a unit's
         // headers are compared with the unit's inventory, and none is accepted by name.
         let shared = inventory.files.keys().find(|path| darwin.inputs.contains_key(*path) && path.extension().is_some_and(|e| e == "h")).unwrap().clone();
         let mut stale = inventory.clone();
         stale.files.insert(shared.clone(), digest(DigestKind::Tool, b"another prelude header"));
-        let changed = refusal(compile(host, &stale));
+        let changed = refusal(compile(net, &stale));
         assert!(changed.starts_with(BUILD) && changed.contains(shared.to_str().unwrap()) && changed.contains("changed after it was measured"), "{changed}");
         // The compile reads a header the inventory does not hold.
         let mut without = inventory.clone();
         without.files.remove(&socket);
-        let outside = refusal(compile(host, &without));
+        let outside = refusal(compile(net, &without));
         assert!(outside.starts_with(BUILD) && outside.contains("sys/socket.h") && outside.contains("outside the measured host libraries and the header inventory"), "{outside}");
         // The inventory holds a header the compile does not read, as when a header that
         // was probed with `__has_include` at measurement time is gone at build time.
@@ -1502,15 +1533,15 @@ mod tests {
         assert!(!inventory.files.contains_key(&fnmatch));
         let mut wider = inventory.clone();
         wider.files.insert(fnmatch.clone(), file_digest(&fnmatch).unwrap());
-        let unread = refusal(compile(host, &wider));
+        let unread = refusal(compile(net, &wider));
         assert!(unread.starts_with(BUILD) && unread.contains("fnmatch.h") && unread.contains("did not read"), "{unread}");
         // The prelude's inventory, which is all the recipe binds, does not admit the unit.
         let prelude = UnitHeaders { files: darwin.inputs.clone(), ..UnitHeaders::default() };
-        assert!(refusal(compile(host, &prelude)).contains("outside the measured host libraries and the header inventory"));
+        assert!(refusal(compile(net, &prelude)).contains("outside the measured host libraries and the header inventory"));
 
         // A probe is a dependency: the report of a unit names a header it only tested
         // for, so the inventory holds it and its removal is noticed.
-        let probing = Unit { name: "probe.c", source: "probe.c", object: "probe.o", text: "#if __has_include(<fnmatch.h>)\nint found;\n#endif\n", defines: &[], includes: &[] };
+        let probing = Unit { name: "probe.c", source: "probe.c", object: "probe.o", text: "#if __has_include(<fnmatch.h>)\nint found;\n#endif\n", defines: &[], includes: &[], headers: &[] };
         let probed = inventory_units(&[&probing], &libraries, &recipe).unwrap().remove(0);
         // The compiler reads the settings of the SDK for every unit and reports them.
         let settings = sdk().join("SDKSettings.json");
@@ -1530,6 +1561,7 @@ mod tests {
             text: "extern int renamed(void) __asm(\"_other\");\n__asm__(\".incbin \\\"/etc/hosts\\\"\");\n",
             defines: &[],
             includes: &[],
+            headers: &[],
         };
         let refused = refusal(compile(&assembling, &UnitHeaders::default()));
         assert!(refused.starts_with(BUILD) && refused.contains("inline assembly is disabled"), "{refused}");
