@@ -667,7 +667,15 @@ canonical name among instances of one declaration.
   `<op><T,…>` (for example `vec_try_reserve<u8>`), with the parameter and result types of
   its schema in ch. 01 §8.9 at that instantiation. The record carries the intrinsic's
   trusted contract as its `requires` and `ensures` clauses with origin `Intrinsic`
-  (D-181). Host records likewise carry their contracts in 0.2. A record exists only if
+  (D-181). Host records likewise carry their contracts in 0.2, under the discipline H1–H6
+  of ch. 04 §9.12. No new clause node is needed. The window clause `writes out[a .. b]` is
+  stored as the ordinary `ensures`
+  `out@.len() == old(out)@.len() && out@.subrange(0, a) == old(out)@.subrange(0, a) &&
+  out@.subrange(b, out@.len()) == old(out)@.subrange(b, old(out)@.len())` under the guard
+  `0 <= a && a <= b && b <= old(out)@.len()`, with `out@ == old(out)@ && result < 0`
+  otherwise. `written(out)` is stored as `out@.subrange(a, b)`. Ukehi recognises exactly these shapes in a host
+  record. It encodes them as the equivalent write-back `list_splice(old, a, b, w)` with a
+  fresh `w`, and refuses any other host clause shape (`U0008`). A record exists only if
   used, and records are ordered after the user functions by canonical name.
 
 ### 6.3 Well-formedness additions

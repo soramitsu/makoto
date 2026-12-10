@@ -1352,7 +1352,7 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   view. It MUST NOT promise anything about the content of the outside world (bytes read,
   time values beyond their range, peer behaviour), success, or a relation between two
   calls, except the identity of the handle it was given. Ukehi treats an intrinsic with
-  a contract like any callee, so U0006 now refuses only an intrinsic without a contract.
+  a contract like any callee, so the whole-program U0006 refusal is replaced (D-200).
   Crypto host operations get uninterpreted spec functions as results. This allows proofs
   of plumbing and determinism, never of cryptographic properties. Rejected: modelling the
   outside world as ghost state. It would make the trusted contracts larger than the code
@@ -1447,8 +1447,9 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   proved kernel is exported with `makotoc emit-c --library` and `--header` (ch. 05 §3.1).
   `makotoc emit-rust` generates a binding crate whose safe wrappers take `&[T]` and
   `&mut [T]`, so Rust's borrow checker discharges the separation requirement. 0.2 exports
-  only monomorphic, total functions with effects ⊆ {`alloc`}, plus generated free
-  functions for returned heap values. The host process does not run the Makoto runtime.
+  only monomorphic, total functions with effects ⊆ {`io`, `alloc`}, plus generated drop
+  functions for returned heap values (D-201). The host process does not run the Makoto
+  runtime.
   The claim is G-Core for the kernel under its precondition. The Rust caller's
   precondition is unchecked, and the binding is not a certified ABI, which stays in 0.3.
   The binding crate documents both.
@@ -1479,8 +1480,60 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   returned or stored references, lifetimes, raw pointers, `trusted fn`, `extern fn`,
   floating point, `char`, `isize`, macros, user `Drop`, associated types and constants,
   blanket impls, specialisation, mutable statics, scoped tasks that borrow, relaxed
-  atomics, TLS server, parameterised capabilities, host effects on Windows, generic or
-  effectful C exports, nested modules, and the 0.1 exclusions not lifted by ch. 09 §1.
+  atomics, TLS server, parameterised capabilities, host effects on Windows, C exports that
+  are generic or partial, take heap parameters, or use effects beyond `io` and `alloc`,
+  nested modules, and the 0.1 exclusions not lifted by ch. 09 §1.
+- **D-200. `U0006` is lifted by three Ukehi rules and a closed contract table.** The rules
+  are: per-record contract lookup in `std::intrinsics` (`U0007` without one); the ordinary
+  call rule; and per-function generation, so an unused dependency function no longer
+  blocks a program. That is all (ch. 04 §9.12). Every host contract follows H1–H6: no
+  preconditions, because the runtime validates every argument and returns a negative code
+  without writing; one result-range clause; each lent buffer treated as a subslice loan
+  of a stated window with unconstrained new content; determinism of the eight pure crypto
+  records (six algorithms) as the only cross-call fact; nothing about the world; `os_wipe` unchanged.
+  Ukehi refuses a contract outside these shapes (`U0008`). The table covers all 31 host
+  operations of 0.1 and the 12 new ones. The runtime is ported to the two Linux recipes
+  (`getrandom(2)` for `os_random`) and keeps each contract there. A conformance suite
+  checks every `mk_os_*` function against its contract on each recipe. The 128-entry
+  handle table becomes `[runtime] max_handles`, by default 65,536, with generation-tagged
+  handles. `os_read` and `os_write` take files only, so network I/O is always charged to
+  `net`. Rejected: keeping per-call preconditions on buffers. They would add goals at
+  every I/O site for a check the runtime makes anyway, and would make memory safety rest
+  on proofs that a 0.1 caller could not supply. A program under rules version 1 keeps
+  `U0006` unchanged, so no 0.1 goal or digest moves.
+- **D-201. The emitted C interface keeps its 0.1 symbols and layouts.** Kernels are being
+  ported now through `makotoc emit-c --library` and `--header`, called from C and Rust.
+  The 0.2 toolchain emits a byte-identical header for a package whose exported signatures
+  use only 0.1 types and effects ⊆ {`io`} (fixture X-1). 0.2 adds `u128`/`i128`, payload
+  enums, tuples and owned heap results, released through `makoto_<pkg>_drop_<T>`. That
+  namespace cannot collide with function symbols or type names. In library mode the heap
+  uses the embedding process's C allocator. Generic kernels are exported through
+  monomorphic wrappers. Heap parameters, host effects other than console `io`, `thread`
+  and partial functions are refused (`C0722`) until the certified ABI of 0.3. `emit-rust`
+  generates the binding crate. Hand-written bindings stay valid. Rejected: per-function
+  `_free_<k>` names, which can collide with a user function named like `f_free_0`.
+- **D-202. Instance proofs are shared by content, never by argument.** D-166 stands:
+  every instance's goals are regenerated and replayed in every build. Cost is controlled
+  only by untrusted producer rules (ch. 05 §11.10). The witness key drops the program base
+  digest and the obligation identity, and keeps the goal and its transitive definitions,
+  so a goal shared across instances, programs and edits is searched once. Further rules:
+  a seeded store of `std` witnesses, sibling-instance replay first, `saniwa` scripts keyed
+  per generic item, and per-item instance reports with `W0921`. Instance identities use the
+  canonical instance name, so they are stable (ch. 04 §9.13). Rejected for 0.2:
+  verifying a generic body once with abstract type parameters. It needs a trusted
+  argument that one proof covers every instance, which belongs with S1 and roadmap 0.4.
+- **D-203. Native checker work is part of each feature, and the gate is native-only.**
+  Measured on 2026-12-10: under `makoto-linear/3` with Lean absent, only 2 of 57 catalog
+  libraries pass outright. Open obligations come from nested quantifiers, non-linear
+  arithmetic and known-answer `assert`s. `makoto-linear/4` therefore gains, with
+  the features: tag and projector variables, disjointness case splits, list
+  read-over-write and splice rules, McCormick product bounds with constant bounds
+  (needed for `u128` fee and amount products), and map and set read-over-write rules
+  (needed for `HashMap` views). Contracts are written so that their facts stay
+  quantifier-free (window splices, not `∀` frame clauses). Trait laws are used by explicit
+  lemma calls. All seven acceptance packages must pass with the Lean installation hidden
+  and no open obligation (ch. 09 §7, item 4). A feature that only parses is not
+  delivered.
 
 ## Open questions for the project owner
 
@@ -1525,3 +1578,10 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   libraries from the critical path. Kasumi belongs to the owner.
 - **Q-13. Floating point.** No ported service path needs `f64` except metrics.
   Confirm that metrics may use fixed-point integers.
+- **Q-14. Known-answer tests.** 394 of the 1,056 open obligations in the catalog sweep are
+  `assert`s in `#[test]` functions over hash, MAC or cipher vectors. Closed evaluation
+  within the checker's budget cannot discharge them. Should `#[test]` functions gain a
+  run-time `expect(cond)`, which raises no obligation, fails the test when false, and is
+  refused outside tests? It changes no claim about the program, because tests are not
+  part of the release. It does change the 0.1 reading that every test assertion is
+  proved. Until decided, vectors go in differential harnesses (`conformance/`).

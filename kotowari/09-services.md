@@ -130,6 +130,11 @@ stated point:
 | S2-25 a linear `TcpStream` that goes out of scope on an error path | `E0665` |
 | S2-26 polymorphic recursion `f<T>` calling `f<Vec<T>>` | `E0419` |
 | S2-27 a forged handle `os_recv(12345, …)` in a native test | *accepted* by the compiler; at run time the call returns `-EBADF` |
+| S2-28 after `os_recv(h, out, 4, 8, d)`, asserting that `out[11]` kept its old value; the same about `out[2]` | `assert` open (inside the window even when `cr < 8`); *accepted* |
+| S2-29 a dependency whose never-called function calls `os_connect`, with the root granting `net`; the same root not granting `net` | *accepted* (no `U0006`); `E0701` |
+| S2-30 a package with manifest `0.1.0` calling `os_read`, under the 0.2 toolchain | `U0006` (rules version 1 unchanged) |
+| S2-31 a `std::intrinsics` build in which `os_recv` has a `requires`, or a non-crypto record uses `written(out)` in an `ensures` | `U0008` |
+| S2-32 two successful `os_x25519_public` calls on equal keys, asserting equal outputs; the same with two `os_random` calls | *accepted* (H4); `assert` open |
 
 ## 5. Framework packages
 
@@ -167,8 +172,10 @@ replays the conformance corpus of D-198.
 3. Fixture S2-22: the ch. 06 suite and `libraries/norito` pass under the 0.2 toolchain,
    with byte-identical Core digests.
 4. The seven packages of §4 pass checking, release build on the three host recipes, and
-   verification. Every rejection fixture, gate-level test and soundness fixture is refused
-   at the stated point.
+   verification, under `makoto-linear/4` with the Lean installation hidden and no open
+   obligation. A feature is usable only when its package passes this way, not merely when
+   it parses (A3 §5). Every rejection fixture, gate-level test and soundness fixture is
+   refused at the stated point.
 5. `kamotsu test --native` agrees with the interpreter on every admitted test and example,
    for scheduler seeds 0 to 15. `kvstore` passes with allocation failure injected at every
    allocation index of its tests.
@@ -183,7 +190,16 @@ replays the conformance corpus of D-198.
    io` to the effects of ch. 01 §8.11 and passes `kamotsu check`. Before 0.2 these
    libraries were refused with `U0006`.
 10. The framework packages meet §5.
-11. Tool output and documentation satisfy the wording rules of ch. 00 §3 and ch. 05 §11.5.
+11. Fixture X-1: the headers that the 0.1 toolchain emits for the export test package and for
+    `examples/norito/native_string` are byte-identical to the 0.2 output (ch. 05 §11.9). A
+    C caller and a Rust caller of each link and run unchanged.
+12. The host-contract conformance suite (ch. 04 §9.12) passes on the three host recipes for
+    every `mk_os_*` function, including known-answer and determinism checks for the
+    crypto records.
+13. Proof economy (ch. 05 §11.10): cold and warm proof times of each acceptance package are
+    recorded. A warm check after an edit to one function searches only the goals whose
+    closure changed. Cold and warm releases produce byte-identical evidence.
+14. Tool output and documentation satisfy the wording rules of ch. 00 §3 and ch. 05 §11.5.
 
 ## 8. Known limits of 0.2, stated for the record
 
@@ -201,6 +217,13 @@ replays the conformance corpus of D-198.
 - Intrinsic contracts describe the shape of each call, never the world. The behaviour of
   peers, files and clocks is input, and a property that depends on it must be checked by
   the program.
+- The native checker is linear arithmetic with exact-shape preprocessing. Nested
+  quantifiers, products without constant bounds, map extensionality and long closed
+  evaluations stay open under `makoto-linear/4`. On the 2026-12-10 catalog sweep, only 2
+  of 57 libraries passed `makoto-linear/3` outright. Of 1,056 open obligations, 394 were
+  known-answer `assert`s in tests. Libraries that need more use `saniwa/0.2` scripts or
+  are restructured. Known-answer vectors belong in differential harnesses until Q-14 is
+  decided.
 - Crypto host operations are uninterpreted. The Makoto crypto libraries remain development
   implementations until their timing behaviour, memory wiping and test vectors are
   qualified.

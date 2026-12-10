@@ -669,10 +669,33 @@ when its pattern does not match exactly:
   `j = i`. A splice read is case-split on the three intervals. Each rule fires only on the
   exact term shapes emitted by ch. 04 §9.3.
 - **Vec.** `len(v.elems)` and `cap v` are integer variables with `len ≤ cap` from `wf`.
-- **Unsupported.** Map and set reasoning beyond `wf` and literal equalities, quantified
-  facts over projectors, and trait-law instantiation inside a matrix are not supported.
-  Such goals stay open for `saniwa/0.2` or proof scripts.
+- **Products.** Each product `x · y` of two non-constant atoms becomes one opaque variable
+  `p`, shared by its occurrences, with the four McCormick inequalities
+  `p ≥ x_L·y + x·y_L − x_L·y_L`, `p ≥ x_U·y + x·y_U − x_U·y_U`,
+  `p ≤ x_U·y + x·y_L − x_U·y_L` and `p ≤ x_L·y + x·y_U − x_L·y_U`. They are linear in `x`,
+  `y` and `p`. The constant bounds `[x_L, x_U]` and `[y_L, y_U]` are the tightest of the
+  atom's `wf` range and the hypotheses of the exact shapes `c ≤ x` and `x ≤ c` with a
+  literal `c`. Each inequality follows from a product of two non-negative factors, such as
+  `(x − x_L)(y − y_L) ≥ 0`, so each is a valid integer fact. The rule fires only when every
+  constant product stays within the kernel's existing magnitude limit (`|·| < 2^129`).
+  Otherwise `p` stays unconstrained and the goal may remain open. This discharges the
+  overflow goals of `u64 × u64` products and narrower products computed in `u128`, which
+  is the pattern of fees and amounts (ch. 09 §4, packages 1 and 6). It proves nothing
+  that needs the exact product, such as divisibility.
+- **Maps and sets.** `Map.get (Map.insert m k v) k'`, `Map.get (Map.remove m k) k'` and
+  `Map.contains` of either are case-split on `k = k'`. `Map.len (Map.insert m k v)` is
+  `Map.len m + (if Map.contains m k then 0 else 1)`, and similarly for `remove` and for
+  sets. Key equality is an integer atom for integer keys. For byte-sequence keys it is a
+  Boolean atom, decided by evaluation only when both keys are closed. Each rule fires only
+  on the exact helper terms of A1 §11.
+- **Unsupported.** Map and set reasoning beyond these rules (extensionality, `dom`
+  comprehension), quantified facts over projectors, nested quantifiers (K0207, as in
+  version 3), and trait-law instantiation inside a matrix are not supported. A trait law
+  is used by calling it as a lemma in a `proof` block, which gives a ground instance.
+  Unsupported goals stay open for `saniwa/0.2` or proof scripts.
 
 Qualification follows AGENTS.md: a supported goal, a false goal and malformed evidence for
-each new rule, and a build-and-verify round trip of the `split`, `fees` and `amount`
-acceptance packages with the Lean installation hidden.
+each new rule, and a build-and-verify round trip of all seven acceptance packages of
+ch. 09 §4 with the Lean installation hidden. The round trip is the usability gate: a
+feature whose acceptance package leaves an obligation open under this profile is not done
+(ch. 09 §7).

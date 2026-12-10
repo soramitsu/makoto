@@ -1160,11 +1160,12 @@ Every heap, host and synchronisation intrinsic is a callee with a trusted contra
 `Unbox` is §9.3. Allocation failure is an ordinary outcome of these contracts. No fact
 ever states that an allocation succeeded unless the program tested for it.
 
-Host intrinsic contracts state only per-call shape. `os_recv(h, out, start, n, d)`, for
-example, ensures `cr < 0 ∨ cr ≤ n`. It also ensures that `cw` equals `old(out)` outside
-`[start, start + cr)` and that `cr` is `wf` at `i64`. The received bytes are arbitrary
-well-formed bytes. Two calls are never related. A program's correctness therefore never
-rests on an input's content without a check in the program.
+Host intrinsic contracts state only per-call shape, under the discipline of §9.12.
+`os_recv(h, out, start, n, d)`, for example, ensures `−4095 ≤ cr ≤ n` and nothing
+more about `cr`. Its buffer behaves as a subslice loan of `out[start .. start + n]` whose new
+content is unconstrained, so `out` is unchanged outside that window. The received bytes
+are arbitrary well-formed bytes. Two calls are never related. A program's correctness
+therefore never rests on an input's content without a check in the program.
 
 ### 9.9 Tasks, locks and atomics
 
@@ -1205,6 +1206,122 @@ projectors, maps, sets and the 128-bit bounds. The Lean profile for rules versio
 (appendix A3 §5). It extends version 3 with tag and projector facts, case splits on the
 disjunctions of `disjoint` goals, and the length equations of `list_set` and
 `list_splice`. Each profile leaves a goal it does not support open (AGENTS.md
-qualification rules apply). `U0006` now refuses only a host operation whose record has no
-contract. All 0.1 host operations, and every operation of ch. 01 §8.11, have contracts
-in 0.2.
+qualification rules apply). §9.12 states exactly what replaces the `U0006` refusal. All
+0.1 host operations, and every operation of ch. 01 §8.11, have contracts in 0.2.
+
+### 9.12 Host intrinsic contracts: what lifts `U0006`
+
+Rules version 1 refuses every program whose linked Core contains an external host record
+(`U0006`), even when only an unused dependency function calls it. Rules version 2 replaces
+that whole-program refusal with exactly three rules. Nothing else changes in Ukehi.
+
+1. **Contract lookup.** Each intrinsic record carries the clauses of its declaration in
+   `std::intrinsics` (origin `Intrinsic`). A record without one is refused with `U0007`,
+   which names the record and its first caller. A host record whose clauses fall outside
+   H1–H6 below is refused with `U0008`. A program under rules version 1 (manifest
+   `0.1.0`) keeps the 0.1 behaviour, `U0006` included, so its goals and digests do not
+   change.
+2. **The ordinary call rule.** A call to a host record is §2.4 with the record's clauses: a
+   fresh `cr<s>`, `wf` at `i64`; a fresh version of each lent buffer, encoded as in item
+   H3; the `ensures` facts; and the frame rule for every other place. By H1 no host call
+   raises a goal.
+3. **Per-function generation.** Obligations are generated for every function of the linked
+   closure, as in 0.1. A dependency function that calls a host operation and is never
+   called is verified like any other, and it no longer blocks the program. Its effects
+   still count against the capability ceiling of every package above it (ch. 01 §5.2,
+   unchanged). A library that mixes pure and I/O modules therefore forces its consumers
+   to grant the I/O effects. Such libraries are split: the I/O modules go in their own
+   package.
+
+**Contract discipline.** The clauses of every host record satisfy H1–H6. Ukehi checks the
+shape conditions when it loads `std::intrinsics` (`U0008`). Review checks the rest (two
+reviewers, plan §1.8). Conformance tests check that the runtime keeps each clause (plan
+lane L10b).
+
+- **H1 — no preconditions.** `requires` is absent. The runtime validates every argument
+  itself. A count larger than its slice, a window outside the lent buffer, an unknown
+  mode, or a closed, forged, wrong-kind or busy handle makes the call return a negative
+  code without writing anything. No runtime check depends on a proof.
+- **H2 — result range.** One clause `cr ∈ [−4095, −1] ∪ S`, where `S` is the success range
+  in the table below, written with linear bounds over argument lengths and integer
+  arguments. The runtime maps any error number outside `1..=4095` to `EIO`.
+- **H3 — buffer window.** For each lent `&mut [u8]` the table gives a window `[a, b)`. The
+  buffer is treated as a subslice loan of `[a, b)` to a callee that gives no fact about
+  the subslice's final value: the write-back of §9.3, with `len` preserved, and `list_splice`
+  over a fresh sequence `w<s>` of length `b − a` that is `wf` at `Seq(u8)`. When `[a, b)`
+  is not within the buffer, the buffer is unchanged and `cr < 0`. In the file this clause
+  is written `writes out[a .. b];`, and `written(out)` names `w<s>`. Both forms exist only
+  in `std::intrinsics`.
+- **H4 — determinism of pure crypto.** For the crypto records only, one clause
+  `cr ≥ 0 ⇒ written(out) = F(x₁, …, x_k)`, where `F` is an uninterpreted spec function
+  over the used prefixes of the input byte slices and the integer arguments. Two
+  successful calls with equal inputs therefore write equal bytes. This is the only clause
+  that relates two calls. It holds because each of these operations is a deterministic
+  function of its inputs: X25519, ML-KEM-768 key generation from a seed and decapsulation,
+  ChaCha20-Poly1305 with an explicit nonce, Argon2id, and BLS signing. ML-DSA-65
+  verification promises its range only.
+- **H5 — nothing else.** No clause about the content of the outside world, about success,
+  about the order of clock readings, or relating two calls (except H4). In particular,
+  steady-clock monotonicity is not promised. A program that needs it takes the maximum
+  itself.
+- **H6 — `os_wipe`.** It keeps its 0.1 contract: the buffer becomes all zeros. That is the
+  only content clause, and it concerns memory the program owns.
+
+Notation in the table: `(b, n)` is a byte slice with the length of its used prefix (the
+runtime refuses `n > len b`), and `out` is a lent `&mut [u8]` of length `L`. "—" means the
+record lends no buffer.
+
+| Record | Effect | Success range `S` | Window |
+| --- | --- | --- | --- |
+| `os_arg(i, out)` | `env` | `0 ≤ cr ≤ L` | `[0, L)` |
+| `os_env_get(name, out)` | `env` | `0 ≤ cr` (the value's full length) | `[0, L)` |
+| `os_open(path, n, mode)`, `os_tempfile()` | `fs` | `cr ≥ 1` | — |
+| `os_read(h, out, start, n)`, `os_read_at(h, out, start, n, pos)` | `fs` | `0 ≤ cr ≤ n` | `[start, start + n)` |
+| `os_write(h, b, start, n)` | `fs` | `0 ≤ cr ≤ n` | — |
+| `os_sync(h)`, `os_close(h)`, `os_mkdir(p, n)`, `os_unlink(p, n)`, `os_link(p, n, q, m)` | `fs` | `cr = 0` | — |
+| `os_dir_next(h, out)` | `fs` | `0 ≤ cr ≤ L` (0 at the end) | `[0, L)` |
+| `os_file_snapshot(h, out)` | `fs` | `cr = 64` | `[0, L)` |
+| `os_steady_ms()` | `time` | `cr ≥ 0` | — |
+| `os_unix_seconds()`, `os_unix_ms()` | `time` | any `i64` (no clause beyond `wf`) | — |
+| `os_sleep_ms(ms)`, `os_sleep_until(d)` | `time` | `cr = 0` | — |
+| `os_random(out, n)` | `rand` | `cr = 0` | `[0, n)` |
+| `os_connect(host, n, port, ms)`, `os_listen(host, n, port, backlog)`, `os_accept(l, d)` | `net` | `cr ≥ 1` | — |
+| `os_local_port(h)` | `net` | `1 ≤ cr ≤ 65535` | — |
+| `os_recv(h, out, start, n, d)` | `net` | `0 ≤ cr ≤ n` | `[start, start + n)` |
+| `os_send(h, b, start, n, d)` | `net` | `0 ≤ cr ≤ n` | — |
+| `os_shutdown(h, how)`, `os_net_close(h)`, `os_tls_connect(…)`, `os_tls_verified(…)`, `os_tls_client(…)` | `net` | `cr = 0` | — |
+| `os_tls_peer_der(h, out)` | `net` | `1 ≤ cr ≤ L` | `[0, L)` |
+| `os_tls_alpn(h, out)` | `net` | `0 ≤ cr ≤ min(255, L)` | `[0, L)` |
+| `os_x25519_public(sk, out)`, `os_x25519_shared(sk, pk, out)`, `os_mlkem768_decap(seed, ct, out)`, `os_argon2id(…, out)` | none | `cr = 32` | `[0, 32)`, H4 |
+| `os_mlkem768_public(seed, out)` | none | `cr = 1184` | `[0, 1184)`, H4 |
+| `os_bls_sign(…, out)` | none | `cr = 96` | `[0, 96)`, H4 |
+| `os_chacha_seal(key, nonce, aad, an, data, n, out)` | none | `cr = n + 16` | `[0, n + 16)`, H4 |
+| `os_chacha_open(key, nonce, aad, an, data, n, out)` | none | `cr = n − 16` | `[0, n − 16)`, H4 |
+| `os_mldsa65_verify(…)` | none | `cr ∈ {0, 1}` | — |
+| `os_wipe(out)` | none | `cr = 0` | H6 |
+
+In 0.2, `os_read`, `os_write` and `os_sync` accept file handles only. A socket or TLS handle
+returns `−EBADF`, so network I/O is always charged to `net` through `os_recv` and `os_send`.
+No 0.1 program could observe the difference, because `U0006` refused them all. A
+blocking call on a handle that another task is blocked on returns `−EBUSY`.
+
+**What stays trusted.** For each record: its clauses (the `std::intrinsics` digest is in the
+toolchain identity, and each reachable record's contract digest is in the Ofuda), and the C
+function that implements it on each recipe (the runtime components in the Ofuda).
+`G-Core` for a program with host calls holds relative to these. The conformance suite of
+plan lane L10b calls every `mk_os_*` function on every host recipe. It uses random
+arguments, windows outside the buffer, forged, closed and busy handles, and canary bytes
+around the window, and it checks H2 and H3 after every call. For crypto records it also
+checks known-answer vectors and H4 by calling twice. This is evidence, not proof. The
+runtime stays in the base, as at 0.1.
+
+Soundness fixtures S2-16, S2-18 and S2-27 to S2-32 (ch. 09 §4) cover this section.
+
+### 9.13 Obligation identities of instances
+
+An instance's obligations use its canonical instance name (ch. 03 §6.1) as the item
+component of the identity (§1.1). For example, `sorted::insertion_sort<u64>#s4.bounds.1`.
+Adding or removing other instances, or other items, does not change an instance's
+identities. Every instance's goals are regenerated and replayed in every build (D-166).
+Evidence reuse across instances is a producer matter and never changes a verdict (ch. 05
+§11.10).

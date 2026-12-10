@@ -2093,13 +2093,17 @@ This section amends §1 to §10 for 0.2 (ch. 09). Where it is silent, the 0.1 te
 - New optional table:
 
   ```toml
-  [runtime]                   # binary packages with the `thread` capability only
-  workers = 0                 # worker threads; 0 = the number of online CPUs at start-up
-  task_stack_kib = 256        # virtual reservation per task, 64..=8192, plus one guard page
+  [runtime]                   # binary packages with `thread` or a host effect only
+  workers = 0                 # `thread` only: worker threads; 0 = online CPUs at start-up
+  task_stack_kib = 256        # `thread` only: reservation per task, 64..=8192, plus a guard page
+  max_handles = 65536         # open host handles, 128..=16777216; exhaustion returns -EMFILE
   ```
 
   `[runtime]` is part of the build: it is in the plan and the Ofuda (§11.5), and changing
-  it changes the artifact. In a package without `thread`, `[runtime]` is an error.
+  it changes the artifact. It is an error in a library, in a package with neither `thread`
+  nor a host effect, and `workers` or `task_stack_kib` without `thread`. The 0.1 table of
+  128 handles becomes this bound. Handles are `(generation << 24) | slot`, never repeat
+  within a process, and are checked on every call (ch. 04 §9.12).
 
 ### 11.2 Policy
 
@@ -2109,6 +2113,11 @@ This section amends §1 to §10 for 0.2 (ch. 09). Where it is silent, the 0.1 te
 - New key `[policy] allow_partial = false` (strict default). When it is `false`, any
   reachable partial function refuses the evaluation. Composition: `false` wins (mandatory
   Booleans are or-ed as "deny").
+- **Example minima for generic functions.** The minima of §5 (one proved positive and one
+  proved negative example per public exec function) are met for a generic function by
+  examples at any of its instances. An impl's methods meet them per impl. `std` meets the
+  minima for every public function, so a consumer is never refused (`O0913`, `O0914`)
+  because of `std`.
 - `[verification] concurrency_safety = "required"` in 0.2 means: every spawned task's
   functions satisfy G-Core under every interleaving the runtime permits; data-race
   freedom follows from the type rules (D-187); mutex deadlock freedom follows by
@@ -2126,8 +2135,9 @@ This section amends §1 to §10 for 0.2 (ch. 09). Where it is silent, the 0.1 te
 | `kamotsu test --native --sanitize` | also build the checked native tests with AddressSanitizer and ThreadSanitizer as separate builds (development only; never a release) |
 | `makotoc emit-rust PACKAGE` | emit a Rust binding crate for the `emit-c --library` interface (§11.9) |
 
-`makotoc emit-c --library` refuses to export a generic, partial or effectful function, or one
-with effects other than `alloc` (`C0722`).
+`makotoc emit-c --library` refuses to export a generic or partial function, a function with
+an effect other than `io` and `alloc`, or a function with a heap-typed parameter (`C0722`,
+§11.9).
 
 ### 11.4 Kamotsu pipeline
 
@@ -2239,7 +2249,9 @@ loan rules). Layout, all trusted (ch. 00 §4):
 | `E0737`–`E0745` | `loop`/`break`/`continue`, partial calls (`E0738`), cycles through function values |
 | `E0820`–`E0849` | 0.2 exclusions found by the front end (`not supported in 0.2: …`) |
 | `E0920`–`E0939` | ill-formed 0.2 Core: internal compiler errors (ch. 03 §6.3) |
-| `U0007` | Ukehi: an intrinsic record without a contract (replaces the 0.2 use of `U0006`) |
+| `U0007` | Ukehi: an intrinsic record without a contract (replaces, under rules version 2, the whole-program `U0006`) |
+| `U0008` | Ukehi: a host intrinsic contract outside the permitted shapes H1–H6 (ch. 04 §9.12) |
+| `W0921` | Kamotsu: one generic item has more than 32 instances in a program (a warning about proof time only) |
 | `C0720`–`C0729` | back end: 128-bit integers unsupported by the recipe, host effects on a target without a host runtime, refused exports |
 | `O0920`–`O0939` | manifest, policy and Ofuda fields of 0.2 |
 
@@ -2257,14 +2269,75 @@ fault.
 
 ### 11.9 C and Rust export
 
-`makotoc emit-c --library` and `--header` (§3.1) are the sanctioned incremental route for
-calling proved kernels from existing native programs (D-192). In 0.2 they export public,
-monomorphic, total functions whose effects are ⊆ {`alloc`}. For each exported function
-that returns or takes ownership of a heap value, the header declares
-`makoto_<pkg>_<mod>_<fn>_free_<k>` to release it with the runtime allocator.
-`makotoc emit-rust PACKAGE` emits a crate with `extern "C"` declarations and safe wrappers.
-The wrappers take `&[T]` and `&mut [T]`, so the Rust borrow checker establishes the
-separation the C interface requires, and they own returned heap values through the free
-functions. The crate's documentation states the claim: G-Core for each kernel under its
-`requires`, which the Rust caller must establish and nothing checks, at stage S0 with the
-C toolchain trusted, and **not** a certified ABI (0.3).
+`makotoc emit-c --library`, `--header` and `--library-json` (§3.1) are the sanctioned
+incremental route for calling proved kernels from existing native programs (D-192, D-201).
+
+- **Compatibility.** The 0.1 interface is kept. Public symbols stay
+  `makoto_<package component>_<module length><module>_<function>`, aggregate types stay
+  in the per-package `makoto_<package component>_` namespace, and parameter conventions are
+  unchanged: value, pointer for `&mut`, const pointer for `&`, slices through a
+  `{ data, len }` descriptor. For a package whose exported signatures use only 0.1 types and
+  whose functions have effects ⊆ {`io`}, the 0.2 header is byte-identical to the 0.1
+  header, and the emitted functions have the same ABI. Kernels exported today keep
+  working unchanged (fixture X-1, ch. 09 §7).
+- **What 0.2 exports.** Public, monomorphic, total functions whose effects are ⊆ {`io`,
+  `alloc`}. A generic kernel is exported through a monomorphic public wrapper. Parameters
+  may be 0.1 types, `u128`/`i128`, tuples, and payload enums and structs of these, all by
+  value or by loan, and slices. Results may additionally own heap values (`Vec`, `String`,
+  `Box`, and enums and structs containing them). Heap-typed parameters are refused,
+  because a foreign caller cannot build a Makoto heap value with the right allocator and
+  invariants. Inputs arrive as slices.
+- **New layouts in the header.** The layouts of §11.6, named in the same namespace:
+  `makoto_<pkg>_vec_<T>`, `makoto_<pkg>_box_<T>`, `makoto_<pkg>_e<k>` for payload enums
+  (tag and union), and `unsigned __int128` / `__int128`, which match Rust's `u128` and
+  `i128` on the three host targets from rustc 1.77.
+- **Releasing results.** For each heap-owning type in an exported result, the header
+  declares `void makoto_<pkg>_drop_<T>(makoto_<pkg>_<T> *)`. These names cannot collide
+  with function symbols, which have a digit after the package component, or with type
+  names, none of which begins with `drop_`. In library mode, the heap intrinsics call the
+  embedding process's C `malloc`, `realloc` and `free`, through `static` functions in the
+  emitted unit. The drop functions are the only correct way to release a result.
+- **Not exported in 0.2.** `fs`, `net`, `time`, `rand`, `env` and `thread` need the Makoto host
+  runtime (handle table, scheduler), which the embedding process does not run. Partial
+  functions carry no termination claim. These stay with the certified ABI of 0.3.
+
+`makotoc emit-rust PACKAGE` emits a crate with `extern "C"` declarations, `#[repr(C)]` mirrors
+of the header's types, and safe wrappers. The wrappers take `&[T]` and `&mut [T]`, so the
+Rust borrow checker establishes the separation the C interface requires. They convert
+result enums to Rust enums and own returned heap values through the drop functions. The
+crate's documentation states the claim: G-Core for each kernel under its `requires`, which
+the Rust caller must establish and nothing checks, at stage S0 with the C toolchain
+trusted. It is **not** a certified ABI (0.3). Hand-written bindings against the header, as
+used today, remain valid.
+
+### 11.10 Proof economy for instances and `std`
+
+Generic code multiplies obligations: every instance is verified (D-166), `std` is verified
+with every program, and trait laws and heap views add goals. None of the following changes
+what is proved. Every goal of every instance is regenerated by Ukehi and its evidence
+replayed in every build. These are producer and cache rules, and are not trusted (D-202).
+
+- **Goal-local witness keys.** The native witness store key becomes
+  `makoto.witness-key.v2`: the toolchain, the profile and portfolio, and the digest of the
+  goal's canonical statement together with the canonical definitions it references
+  transitively (spec functions, datatypes, lemma statements). The program base digest and
+  the obligation identity leave the key (they are in `v1`). The same goal in two programs,
+  in two instances, or before and after an unrelated edit therefore shares one witness. A
+  stale or colliding entry costs a search, never a verdict, because replay against the
+  regenerated goal decides every hit. The native search MUST be a function of the key's
+  inputs, so a stored witness is byte-identical to a fresh one. A test compares cold and
+  warm release evidence for the acceptance packages.
+- **Seeded store.** The toolchain carries witnesses for the `std` instances its own test
+  package uses (`u8` to `u128`, `i64`, `usize`, `String`, `Vec<u8>`). It installs them into
+  the witness store on first use. They are data and are replayed like any witness.
+- **Sibling replay.** For an instance goal with no stored witness, the producer first tries
+  the witnesses of the same generic item, site and class at other instances, then searches.
+- **Scripts per generic item.** A `saniwa` proof script whose key names the generic item
+  with `<*>` in place of the type arguments (`sorted::insertion_sort<*>#s4.overflow.1`)
+  applies to every instance. Each application is checked separately.
+- **Reporting.** `kamotsu proof-coverage` groups instance obligations by generic item, with
+  instance count, searches, replays and time. `W0921` warns when one item has more than 32
+  instances in a program.
+- **Budget gate.** Ch. 09 §7 records cold and warm proof times for the acceptance packages.
+  After an edit to one function, a warm check searches only the goals whose closure
+  changed.

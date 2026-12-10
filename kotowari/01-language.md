@@ -1122,9 +1122,19 @@ suspends only the calling task.
 | `os_tls_client(handle, host: &[u8], n: usize, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64)` | 0 after a TLS 1.3 handshake that verifies the peer's chain against `ca_pem` (the default store of §6.4 when empty) and its DNS name or IP address, presenting the client certificate chain and key when `cert_pem` is non-empty, and offering the ALPN wire-format list `alpn`. Failure closes the socket |
 | `os_tls_alpn(handle, out: &mut [u8])` | Length of the selected ALPN protocol, 0 for none |
 
-`os_recv` and `os_send` work on TCP and TLS handles alike. Handles of every kind are
-generation-tagged, are never reused within a process, and are refused with `-EBADF` after
-close or when forged (D-183). There is no TLS server (D-183).
+`os_recv` and `os_send` work on TCP and TLS handles alike. `os_read`, `os_write` and
+`os_sync` take file handles only in 0.2. Handles of every kind are generation-tagged, are
+never reused within a process, and are refused with `-EBADF` after close, when forged, or
+when of the wrong kind (D-183). A blocking call on a handle another task is blocked on
+returns `-EBUSY`. At most `[runtime] max_handles` handles are open at once (ch. 05
+§11.1). Further opens return `-EMFILE`. There is no TLS server (D-183).
+
+Every host operation has no precondition: the runtime checks its arguments and returns a
+negative code without writing anything when they are invalid. Its contract gives only a
+result range and the window of each lent buffer that it may overwrite. Ch. 04 §9.12 lists
+each operation's contract and states the rules that replace the 0.1 refusal `U0006`.
+`G-Core` holds relative to these contracts and to the runtime that implements them, which
+are part of the trusted base (ch. 09 §3).
 
 Every intrinsic's effect is charged at its call sites (§5.2). `[capabilities]` accepts
 the eight effect names (ch. 05 §11.1).
