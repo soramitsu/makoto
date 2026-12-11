@@ -37,6 +37,7 @@ fn type_deps(p: &Program, t: &Ty, out: &mut BTreeSet<usize>, span: Span) -> R<()
         }
         Ty::Refined(id) => type_deps(p, &refine_def(p, *id, span)?.base, out, span)?,
         Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) => type_deps(p, e, out, span)?,
+        Ty::Box(e) | Ty::Shared(e) | Ty::Vec(e) => type_deps(p, e, out, span)?,
         _ => {}
     }
     Ok(())
@@ -89,6 +90,9 @@ fn binder_types(e: &Spec, out: &mut Vec<Ty>) {
                 if let SpecPattern::Some(Some(b)) = &a.pattern {
                     out.push(b.ty.clone());
                 }
+                if let SpecPattern::Bind { binders, .. } = &a.pattern {
+                    out.extend(binders.iter().flatten().map(|b| b.ty.clone()));
+                }
             }
         }
         _ => {}
@@ -126,10 +130,18 @@ pub(crate) fn defs_text(p: &Program) -> R<String> {
                 type_deps(p, &f.ty, &mut tdeps[i], s.span)?;
             }
         }
+        if let TypeDef::Enum(e) = t {
+            for k in 0..e.variants.len() as u32 {
+                for f in e.payload(k) {
+                    type_deps(p, f, &mut tdeps[i], e.span)?;
+                }
+            }
+        }
     }
     for i in ready_order(nt, &tdeps, "struct and enum types")? {
         match &p.types[i] {
             TypeDef::Struct(s) => blocks.push(struct_block(p, TypeId(i as u32), s)?),
+            TypeDef::Enum(e) if e.has_payloads() => blocks.push(payload_enum_block(p, TypeId(i as u32), e)?),
             TypeDef::Enum(e) => blocks.push(enum_block(e)?),
             TypeDef::Refine(_) => {}
         }
@@ -197,6 +209,71 @@ fn enum_block(e: &EnumDef) -> R<String> {
     out.push_str("\nderiving DecidableEq\n");
     out.push_str(&format!("instance : Inhabited MakotoPkg.m_{m}.T_{n} := ⟨MakotoPkg.m_{m}.T_{n}.v_{first}⟩\n"));
     Ok(out)
+}
+
+/// [0.2] An enum with payloads (A1 §11.1, §11.2): the inductive with one constructor per
+/// variant taking the payload carriers in order, its `Inhabited` instance (the default of
+/// variant 0), the tag helper `tag_<E>` and one projector `field_<E>_<k>_<i>` per payload
+/// field, which returns the carrier default on the other variants.
+fn payload_enum_block(p: &Program, id: TypeId, e: &EnumDef) -> R<String> {
+    let m = names::ident(&e.name.module, "module", e.span)?;
+    let n = names::ident(&e.name.name, "type", e.span)?;
+    let full = format!("MakotoPkg.m_{m}.T_{n}");
+    let mut variants = Vec::new();
+    for v in &e.variants {
+        variants.push(names::ident(v, "variant", e.span)?);
+    }
+    if variants.is_empty() {
+        return Err(shape(e.span, "an enum without variants"));
+    }
+    let mut pr = Printer::new();
+    pr.push_str(&format!("inductive m_{m}.T_{n} where\n"));
+    for (k, v) in variants.iter().enumerate() {
+        pr.push_str(&format!("  | v_{v}"));
+        for (i, f) in e.payload(k as u32).iter().enumerate() {
+            pr.push_str(&format!(" (p{i} : "));
+            pr.carrier(&carrier(p, f, e.span)?);
+            pr.push_str(")");
+        }
+        pr.push_str("\n");
+    }
+    pr.push_str("deriving DecidableEq\n");
+    pr.push_str(&format!("instance : Inhabited {full} :=\n  ⟨"));
+    pr.term(&default_term(p, &Ty::Enum(id), e.span)?).map_err(|x| print_err(e.span, x))?;
+    pr.push_str("⟩\n");
+    // The constructor pattern of variant `k`, naming payload `i` as `p<i>` when `keep`.
+    let pat = |k: usize, keep: Option<usize>| {
+        let mut s = format!("  | .v_{}", variants[k]);
+        for i in 0..e.payload(k as u32).len() {
+            if keep == Some(i) {
+                s.push_str(&format!(" p{i}"));
+            } else {
+                s.push_str(" _");
+            }
+        }
+        s
+    };
+    pr.push_str(&format!("def m_{m}.tag_{n} : {full} → Int\n"));
+    for k in 0..variants.len() {
+        pr.push_str(&format!("{} => ({k} : Int)\n", pat(k, None)));
+    }
+    for k in 0..variants.len() {
+        for (i, f) in e.payload(k as u32).iter().enumerate() {
+            pr.push_str(&format!("def m_{m}.field_{n}_{k}_{i} : {full} → "));
+            pr.carrier(&carrier(p, f, e.span)?);
+            pr.push_str("\n");
+            pr.push_str(&format!("{} => p{i}\n", pat(k, Some(i))));
+            // A wildcard alternative only where another variant exists (Lean rejects a
+            // redundant alternative).
+            if variants.len() > 1 {
+                pr.push_str("  | _ => ");
+                pr.term(&default_term(p, f, e.span)?).map_err(|x| print_err(e.span, x))?;
+                pr.push_str("\n");
+            }
+        }
+    }
+    let _ = id;
+    Ok(pr.finish())
 }
 
 /// Typed components shared by the canonical printer and native unfolding.

@@ -28,6 +28,9 @@ impl Datatypes {
                     out.records
                         .insert(carrier(p, &Ty::Struct(id), s.span)?, fields);
                 }
+                // [0.2] An enum with payloads has no fieldless constructor values: it is not
+                // offered for case splits over constructors (`variants` answers `None`).
+                TypeDef::Enum(e) if e.has_payloads() => {}
                 TypeDef::Enum(e) => {
                     let mut variants = Vec::new();
                     for j in 0..e.variants.len() {
