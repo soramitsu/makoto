@@ -10,6 +10,8 @@
 //! | `U0004` | the generated definitions have no dependency-ready order (a cycle the validator should have rejected) |
 //! | `U0005` | a generated term could not be printed (an unbound variable; internal error) |
 //! | `U0006` | an external host operation has no compiler proof rule |
+//! | `U0007` | [0.2, rules version 2] an intrinsic record without an `Intrinsic`-origin contract (ch. 04 §9.12 rule 1); names the record and its first caller |
+//! | `U0008` | [0.2, rules version 2] a host intrinsic contract outside the shapes H1–H6 of ch. 04 §9.12, found when `std::intrinsics` is loaded |
 //! | `U0101` | proof script file: a line beginning with `-- @goal` is not a well-formed header |
 //! | `U0102` | proof script file: text other than blank and `--` comment lines before the first header |
 //! | `U0103` | proof script files: two entries for one obligation id |
@@ -29,6 +31,14 @@ pub const U_DUP_ID: &str = "U0003";
 pub const U_DEFS_ORDER: &str = "U0004";
 pub const U_PRINT: &str = "U0005";
 pub const U_CHECKED_ONLY: &str = "U0006";
+/// [0.2] Rules version 2: an intrinsic record (`Heap`, `Sync` or `Host`) carries no
+/// `Intrinsic`-origin clause set. Replaces, under rules version 2, the whole-program
+/// `U0006`; a program under rules version 1 (manifest `0.1.0`) keeps `U0006` unchanged.
+pub const U_NO_CONTRACT: &str = "U0007";
+/// [0.2] Rules version 2: the clauses of a host record fall outside H1–H6 (a `requires`, a
+/// second result-range clause, a window clause of another shape, `written(out)` outside the
+/// eight crypto records, …; ch. 04 §9.12, fixture S2-31).
+pub const U_HOST_CONTRACT_SHAPE: &str = "U0008";
 pub const U_PROOF_HEADER: &str = "U0101";
 pub const U_PROOF_PREAMBLE: &str = "U0102";
 pub const U_PROOF_DUPLICATE: &str = "U0103";

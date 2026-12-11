@@ -592,7 +592,20 @@ impl<'p> Evaluator<'p> {
             }
             SpecKind::Some(x) => Ok(SpecValue::Option(Some(Arc::new(self.eval(env, x)?)))),
             SpecKind::None => Ok(SpecValue::Option(None)),
-            SpecKind::Variant(id, i) => Ok(SpecValue::Enum(*id, *i)),
+            SpecKind::Variant(id, i, payload) if payload.is_empty() => Ok(SpecValue::Enum(*id, *i)),
+            SpecKind::Variant(..)
+            | SpecKind::MapEmpty
+            | SpecKind::MapInsert(..)
+            | SpecKind::MapRemove(..)
+            | SpecKind::MapGet(..)
+            | SpecKind::MapDom(_)
+            | SpecKind::SetEmpty
+            | SpecKind::SetInsert(..)
+            | SpecKind::SetRemove(..)
+            | SpecKind::SetContains(..)
+            | SpecKind::SetLen(_)
+            | SpecKind::Tag(_)
+            | SpecKind::Capacity(_) => unknown("internal: a 0.2 specification term: not supported in 0.1"),
         }
     }
 
@@ -855,7 +868,9 @@ pub(crate) fn same_modulo_spans(a: &Spec, b: &Spec) -> bool {
             | SpecKind::IntMax(_)
             | SpecKind::SeqEmpty
             | SpecKind::None
-            | SpecKind::Variant(..) => {}
+            | SpecKind::MapEmpty
+            | SpecKind::SetEmpty => {}
+            SpecKind::Variant(_, _, xs) => xs.iter_mut().for_each(erase),
             SpecKind::Old(a)
             | SpecKind::Lift(a)
             | SpecKind::Coerce(a)
@@ -865,12 +880,24 @@ pub(crate) fn same_modulo_spans(a: &Spec, b: &Spec) -> bool {
             | SpecKind::View(a)
             | SpecKind::SeqLen(a)
             | SpecKind::Repeat(a, _)
-            | SpecKind::Some(a) => erase(a),
-            SpecKind::Binary(_, a, b) | SpecKind::SeqIndex(a, b) | SpecKind::SeqPush(a, b) | SpecKind::SeqConcat(a, b) => {
+            | SpecKind::Some(a)
+            | SpecKind::MapDom(a)
+            | SpecKind::SetLen(a)
+            | SpecKind::Tag(a)
+            | SpecKind::Capacity(a) => erase(a),
+            SpecKind::Binary(_, a, b)
+            | SpecKind::SeqIndex(a, b)
+            | SpecKind::SeqPush(a, b)
+            | SpecKind::SeqConcat(a, b)
+            | SpecKind::MapRemove(a, b)
+            | SpecKind::MapGet(a, b)
+            | SpecKind::SetInsert(a, b)
+            | SpecKind::SetRemove(a, b)
+            | SpecKind::SetContains(a, b) => {
                 erase(a);
                 erase(b);
             }
-            SpecKind::SeqUpdate(a, b, c) | SpecKind::SeqSubrange(a, b, c) | SpecKind::If(a, b, c) => {
+            SpecKind::SeqUpdate(a, b, c) | SpecKind::SeqSubrange(a, b, c) | SpecKind::If(a, b, c) | SpecKind::MapInsert(a, b, c) => {
                 erase(a);
                 erase(b);
                 erase(c);

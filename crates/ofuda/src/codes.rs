@@ -15,6 +15,9 @@
 //! | `O07xx` | Ofuda comparison (regenerated against presented) |
 //! | `O08xx` | evidence bundle |
 //! | `O09xx` | policy refusal reasons (bootstrap floor, package and verifier policy) |
+//!
+//! [0.2] `O0920`–`O0939` are the manifest, policy and Ofuda fields of the 0.2 services profile
+//! (`kotowari/05-toolchain.md` §11.7). A 0.1 toolchain issues none of them.
 
 // ---- O00xx: TOML documents ----------------------------------------------------------------
 
@@ -206,3 +209,17 @@ pub const FAMILY_NOT_PROVED: &str = "O0917";
 pub const VERIFIED_CODEGEN: &str = "O0918";
 /// `allow_unproven_assumptions = true`: refused for release builds in 0.1.
 pub const UNPROVEN_ASSUMPTIONS: &str = "O0919";
+
+// ---- [0.2] O0920–O0939: manifest, policy and Ofuda fields of 0.2 ------------------------------
+
+/// [0.2] A 0.1 profile was requested from a 0.2 toolchain in a way it cannot honour.
+pub const PROFILE_01_REQUESTED: &str = "O0920";
+/// [0.2] `[runtime]` is invalid (a value outside its range, an unknown key), appears in a
+/// library, appears in a package with neither `thread` nor a host effect, or sets `workers`
+/// or `task_stack_kib` without `thread` (ch. 05 §11.1; front-end side `E0434`).
+pub const RUNTIME_TABLE: &str = "O0921";
+/// [0.2] `[policy] allow_partial = false` and a partial function is reachable (ch. 05 §11.2).
+pub const PARTIAL_NOT_ALLOWED: &str = "O0922";
+/// [0.2] A capability name in a manifest or policy that is none of the eight effect names
+/// `io alloc fs net time rand env thread`.
+pub const UNKNOWN_CAPABILITY: &str = "O0923";

@@ -717,7 +717,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 let (ty, v) = self.env.force_const(i, span)?;
                 Ok(self.const_spec(&v, &ty, hint, span))
             }
-            ValueDef::Variant(id, i) => Ok(sp(SpecKind::Variant(id, i), Ty::Enum(id), span)),
+            ValueDef::Variant(id, i) => Ok(sp(SpecKind::Variant(id, i, Vec::new()), Ty::Enum(id), span)),
             other => {
                 let what = match other {
                     ValueDef::Fn(_) | ValueDef::Intrinsic(_) | ValueDef::SpecFn(_) => "a function",

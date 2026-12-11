@@ -65,23 +65,40 @@ pub fn intrinsic_name(i: Intrinsic) -> &'static str {
         Intrinsic::PrintStr => "print_str",
         Intrinsic::Println => "println",
         Intrinsic::ReadByte => "read_byte",
+        Intrinsic::PrintBytes => "print_bytes",
+        Intrinsic::EprintBytes => "eprint_bytes",
         Intrinsic::Host(op) => op.name(),
+        Intrinsic::Heap(op) => op.name(),
+        Intrinsic::Sync(op) => op.name(),
     }
 }
 
 /// The exact `Func` record of a console intrinsic (`Program::fns`): module `@builtin`, its
 /// source name, `public`, not a test, `Span::DUMMY`, effect `io`, no clauses, no body, and one
 /// by-value parameter `x` of the printed type as local 0 for the typed print operations.
+///
+/// [0.2] `print_bytes` and `eprint_bytes` get one `Ref` parameter `x` of referent type
+/// `[u8]`. A record of a 0.2 host operation has the shape of the 0.1 host records (effect
+/// `io`, no clauses); its 0.2 effect and contract are added by later lanes.
+///
+/// # Panics
+///
+/// For a `Heap` or `Sync` intrinsic: those are families with one record per instantiation,
+/// whose signature is [`HeapOp::signature`] or [`SyncOp::signature`] at the type arguments.
 pub fn intrinsic_func(i: Intrinsic) -> Func {
-    let param_ty = match i {
-        Intrinsic::PrintInt => Some(Ty::Int(IntTy::I64)),
-        Intrinsic::PrintUint => Some(Ty::Int(IntTy::U64)),
-        Intrinsic::PrintBool => Some(Ty::Bool),
+    let param = match i {
+        Intrinsic::PrintInt => Some((ParamMode::Value, Ty::Int(IntTy::I64))),
+        Intrinsic::PrintUint => Some((ParamMode::Value, Ty::Int(IntTy::U64))),
+        Intrinsic::PrintBool => Some((ParamMode::Value, Ty::Bool)),
+        Intrinsic::PrintBytes | Intrinsic::EprintBytes => Some((ParamMode::Ref, Ty::Slice(Box::new(Ty::Int(IntTy::U8))))),
         Intrinsic::PrintStr | Intrinsic::Println | Intrinsic::ReadByte | Intrinsic::Host(_) => None,
+        Intrinsic::Heap(_) | Intrinsic::Sync(_) => {
+            panic!("intrinsic_func({i:?}): polymorphic intrinsics have one record per instantiation")
+        }
     };
     let mut locals = Vec::new();
     let mut params = Vec::new();
-    if let Some(ty) = param_ty {
+    if let Some((mode, ty)) = param {
         locals.push(LocalDecl {
             origin: LocalOrigin::Source { name: "x".into(), shadow: 0 },
             ty,
@@ -89,7 +106,7 @@ pub fn intrinsic_func(i: Intrinsic) -> Func {
             mutable: false,
             span: Span::DUMMY,
         });
-        params.push(Param { local: LocalId(0), mode: ParamMode::Value });
+        params.push(Param { local: LocalId(0), mode });
     }
     if let Intrinsic::Host(op) = i {
         for (k, kind) in op.params().iter().enumerate() {
@@ -105,7 +122,7 @@ pub fn intrinsic_func(i: Intrinsic) -> Func {
         test: false,
         inline_always: false,
         params,
-        ret: i.return_type(),
+        ret: i.return_type().expect("a monomorphic intrinsic"),
         locals,
         requires: Vec::new(),
         ensures: Vec::new(),
@@ -113,6 +130,7 @@ pub fn intrinsic_func(i: Intrinsic) -> Func {
         effects: vec![Effect::Io],
         body: None,
         intrinsic: Some(i),
+        partial: false,
         span: Span::DUMMY,
     }
 }
@@ -174,6 +192,8 @@ impl ProgramBuilder {
                 .map(|(n, t)| FieldDef { name: n.to_string(), ty: t.clone() })
                 .collect(),
             copy,
+            linear: false,
+            origin: None,
             span: Span::DUMMY,
         }));
         TypeId(self.program.types.len() as u32 - 1)
@@ -183,6 +203,8 @@ impl ProgramBuilder {
         self.program.types.push(TypeDef::Enum(EnumDef {
             name: QName::new(module, name),
             variants: variants.iter().map(|v| v.to_string()).collect(),
+            payloads: Vec::new(),
+            origin: None,
             span: Span::DUMMY,
         }));
         TypeId(self.program.types.len() as u32 - 1)
@@ -334,6 +356,7 @@ fn placeholder_func() -> Func {
         effects: Vec::new(),
         body: None,
         intrinsic: None,
+        partial: false,
         span: Span::DUMMY,
     }
 }
@@ -630,6 +653,7 @@ impl FnBuilder {
             effects: self.effects,
             body: Some(body),
             intrinsic: None,
+            partial: false,
             span: Span::DUMMY,
         }
     }
@@ -750,7 +774,9 @@ pub fn visit_spec(e: &Spec, visit: &mut dyn FnMut(&Spec)) {
         | SpecKind::IntMax(_)
         | SpecKind::SeqEmpty
         | SpecKind::None
-        | SpecKind::Variant(..) => {}
+        | SpecKind::MapEmpty
+        | SpecKind::SetEmpty => {}
+        SpecKind::Variant(_, _, xs) => xs.iter().for_each(go),
         SpecKind::Old(a)
         | SpecKind::Lift(a)
         | SpecKind::Coerce(a)
@@ -760,15 +786,24 @@ pub fn visit_spec(e: &Spec, visit: &mut dyn FnMut(&Spec)) {
         | SpecKind::View(a)
         | SpecKind::SeqLen(a)
         | SpecKind::Repeat(a, _)
-        | SpecKind::Some(a) => go(a),
+        | SpecKind::Some(a)
+        | SpecKind::MapDom(a)
+        | SpecKind::SetLen(a)
+        | SpecKind::Tag(a)
+        | SpecKind::Capacity(a) => go(a),
         SpecKind::Binary(_, a, b)
         | SpecKind::SeqIndex(a, b)
         | SpecKind::SeqPush(a, b)
-        | SpecKind::SeqConcat(a, b) => {
+        | SpecKind::SeqConcat(a, b)
+        | SpecKind::MapRemove(a, b)
+        | SpecKind::MapGet(a, b)
+        | SpecKind::SetInsert(a, b)
+        | SpecKind::SetRemove(a, b)
+        | SpecKind::SetContains(a, b) => {
             go(a);
             go(b);
         }
-        SpecKind::SeqUpdate(a, b, c) | SpecKind::SeqSubrange(a, b, c) | SpecKind::If(a, b, c) => {
+        SpecKind::SeqUpdate(a, b, c) | SpecKind::SeqSubrange(a, b, c) | SpecKind::If(a, b, c) | SpecKind::MapInsert(a, b, c) => {
             go(a);
             go(b);
             go(c);
@@ -1385,7 +1420,7 @@ pub fn s_none(payload: Ty) -> Spec {
 }
 
 pub fn s_variant(ty: TypeId, index: u32) -> Spec {
-    sp(SpecKind::Variant(ty, index), Ty::Enum(ty))
+    sp(SpecKind::Variant(ty, index, Vec::new()), Ty::Enum(ty))
 }
 
 /// An array of machine integer literals of type `t` (a convenience for examples).

@@ -48,8 +48,13 @@ pub(crate) fn operand(op: &Operand, read: &mut impl FnMut(LocalId, LocalUse)) {
 fn place(p: &Place, read: &mut impl FnMut(LocalId, LocalUse)) {
     read(p.local, LocalUse::Value);
     for proj in &p.proj {
-        if let Proj::Index(id) = proj {
-            read(*id, LocalUse::Subscript);
+        match proj {
+            Proj::Index(id) => read(*id, LocalUse::Subscript),
+            Proj::Range(lo, hi) => {
+                read(*lo, LocalUse::Subscript);
+                read(*hi, LocalUse::Subscript);
+            }
+            Proj::Field(_) | Proj::Deref | Proj::Variant(_) => {}
         }
     }
 }
@@ -75,7 +80,15 @@ pub(crate) fn inputs(stmt: &Stmt, mut read: impl FnMut(LocalId, LocalUse)) {
                     operand(f, &mut read);
                 }
             }
-            Rvalue::None | Rvalue::Variant { .. } => {}
+            Rvalue::None => {}
+            // [0.2] Emission refuses these; the uses are still exact.
+            Rvalue::Variant { fields, .. } => {
+                for f in fields {
+                    operand(f, &mut read);
+                }
+            }
+            Rvalue::Tag(p) => place(p, &mut read),
+            Rvalue::Unbox(a) => operand(a, &mut read),
         },
         StmtKind::BoundsCheck {
             index, place: p, ..
@@ -92,7 +105,7 @@ pub(crate) fn inputs(stmt: &Stmt, mut read: impl FnMut(LocalId, LocalUse)) {
                 match arg {
                     Arg::Value(a) => operand(a, &mut read),
                     Arg::Mut(p) | Arg::Shared(p) => place(p, &mut read),
-                    Arg::Scratch(_) => {}
+                    Arg::Scratch(_) | Arg::Const(_) => {}
                 }
             }
         }
@@ -103,5 +116,28 @@ pub(crate) fn inputs(stmt: &Stmt, mut read: impl FnMut(LocalId, LocalUse)) {
         }
         | StmtKind::Return { value: Some(cond) } => operand(cond, &mut read),
         StmtKind::Ghost(_) | StmtKind::Return { value: None } | StmtKind::Unreachable => {}
+        // [0.2] Emission refuses these; the uses are still exact.
+        StmtKind::Break { .. } | StmtKind::Continue { .. } => {}
+        StmtKind::VariantCheck { place: p, .. } | StmtKind::Drop { place: p } => place(p, &mut read),
+        StmtKind::RangeCheck { place: p, lo, hi, .. } => {
+            place(p, &mut read);
+            operand(lo, &mut read);
+            operand(hi, &mut read);
+        }
+        StmtKind::Spawn { args, .. } => {
+            for a in args {
+                operand(a, &mut read);
+            }
+        }
+        StmtKind::WithLock { mutex, args, .. } => {
+            place(mutex, &mut read);
+            for arg in args {
+                match arg {
+                    Arg::Value(a) => operand(a, &mut read),
+                    Arg::Mut(p) | Arg::Shared(p) => place(p, &mut read),
+                    Arg::Scratch(_) | Arg::Const(_) => {}
+                }
+            }
+        }
     }
 }

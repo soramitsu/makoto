@@ -234,6 +234,8 @@ pub(crate) fn aggregates() -> Program {
         TypeDef::Struct(StructDef {
             name: QName::new("main", name),
             copy: true,
+            linear: false,
+            origin: None,
             span: SPAN,
             fields: fields
                 .into_iter()
@@ -334,6 +336,7 @@ pub(crate) fn patterns_and_loops() -> Program {
         Rvalue::Variant {
             ty: enum_id,
             index: 1,
+            fields: Vec::new(),
         },
     );
     let option = Ty::Option(Box::new(Ty::Enum(enum_id)));
@@ -378,6 +381,8 @@ pub(crate) fn patterns_and_loops() -> Program {
         name: QName::new("main", "Color"),
         span: SPAN,
         variants: vec!["Blue".into(), "Red".into()],
+        payloads: Vec::new(),
+        origin: None,
     }));
     p
 }
@@ -440,6 +445,8 @@ pub(crate) fn move_and_writeback() -> Program {
         }],
         span: SPAN,
         copy: false,
+        linear: false,
+        origin: None,
     }));
     program
 }

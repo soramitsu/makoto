@@ -50,7 +50,7 @@ fn expression_annotations_do_not_override_constructor_types() {
         (node(Repeat(x(), 1)), "repeat whose type"),
         (node(Some(x())), "Some of a non-Option"),
         (node(None), "None of a non-Option"),
-        (node(Variant(pair, 0)), "non-enum"),
+        (node(Variant(pair, 0, Vec::new())), "non-enum"),
         (s_variant(light, 2), "no variant 2"),
     ] {
         rejects(&expression(bad), E_SPEC_TYPING, message);

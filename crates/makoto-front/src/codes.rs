@@ -18,6 +18,19 @@
 //! * `E0800`–`E0819`: constructs outside the 0.1 profile detected by the front end, reported as
 //!   `not supported in 0.1: <feature>` (ch. 06 §1);
 //! * `E0890`: internal compiler error (the lowered Core failed validation).
+//!
+//! [0.2] Sub-ranges of the 0.2 services profile (ch. 05 §11.7), within the areas above. Every
+//! constant of these ranges is marked `[0.2]`; a 0.1 front end issues none of them.
+//!
+//! * `E0410`–`E0449`: generics, traits, impls, coherence, instantiation;
+//! * `E0520`–`E0559`: patterns, payload enums, tuples, methods, closures, `?`, function-type
+//!   coercion;
+//! * `E0660`–`E0679`: path-disjoint loans, in-place bindings, linear values, drops, closure
+//!   captures;
+//! * `E0702`–`E0715`: lock body effects, spawn of a borrowing closure, intrinsic effects;
+//! * `E0737`–`E0745`: `loop`/`break`/`continue`, partial calls, cycles through function values;
+//! * `E0820`–`E0849`: 0.2 exclusions found by the front end, reported as
+//!   `not supported in 0.2: <feature>`.
 
 // ---------------------------------------------------------------------------------------------
 // Package and module structure
@@ -105,6 +118,50 @@ pub const BAD_DERIVE_COPY: &str = "E0404";
 pub const BAD_REFINEMENT: &str = "E0405";
 
 // ---------------------------------------------------------------------------------------------
+// [0.2] Generics, traits, impls, coherence, instantiation (ch. 01 §8)
+// ---------------------------------------------------------------------------------------------
+
+/// [0.2] A method call or path that names no method of the traits in scope, or names methods
+/// of more than one.
+pub const UNKNOWN_TRAIT_METHOD: &str = "E0410";
+/// [0.2] A type argument that does not satisfy a bound of its type parameter (`T: Ord` with no
+/// `impl Ord` for the argument).
+pub const UNSATISFIED_BOUND: &str = "E0411";
+/// [0.2] Two impls of one trait that may apply to the same type (coherence).
+pub const CONFLICTING_IMPLS: &str = "E0412";
+/// [0.2] An impl that is in neither the trait's package nor the implementing type's package
+/// (orphan rule).
+pub const ORPHAN_IMPL: &str = "E0413";
+/// [0.2] A blanket impl over a bare type parameter (`impl<T> Trait for T`).
+pub const BLANKET_IMPL: &str = "E0414";
+/// [0.2] An impl that omits a trait method without a default body.
+pub const MISSING_TRAIT_METHOD: &str = "E0415";
+/// [0.2] An impl method whose signature (parameters, modes, result, effects or `partial`)
+/// differs from the trait's declaration.
+pub const IMPL_SIGNATURE_MISMATCH: &str = "E0416";
+/// [0.2] The type arguments of a generic call or constructor cannot be inferred and are not
+/// written.
+pub const CANNOT_INFER_TYPE_ARGUMENTS: &str = "E0417";
+/// [0.2] A path with the wrong number of type or const arguments.
+pub const WRONG_TYPE_ARGUMENT_COUNT: &str = "E0418";
+/// [0.2] Polymorphic recursion (`f<T>` calling `f<Vec<T>>`), or a chain of instantiations
+/// deeper than 64 (ch. 01 §8, fixture S2-26).
+pub const INSTANTIATION_LIMIT: &str = "E0419";
+/// [0.2] An impl that omits the body of a trait `spec fn` without a default body.
+pub const MISSING_TRAIT_SPEC_FN: &str = "E0430";
+/// [0.2] An impl that omits the proof of a trait lemma (a law), for example `le_trans` of
+/// `Ord` (ch. 09 §4, package 3).
+pub const MISSING_TRAIT_LEMMA_PROOF: &str = "E0431";
+/// [0.2] A recursive type whose recursion does not go through `Box` or `Vec`.
+pub const UNBOXED_RECURSIVE_TYPE: &str = "E0432";
+/// [0.2] `Atomic<T>` where `T` is not an integer type or a refinement of one.
+pub const NON_INTEGER_ATOMIC: &str = "E0433";
+/// [0.2] A `[runtime]` table where the package may not have one: in a library, in a package
+/// with neither `thread` nor a host effect, or `workers` or `task_stack_kib` without `thread`
+/// (ch. 05 §11.1). The front-end side of `O0921`.
+pub const BAD_RUNTIME_TABLE: &str = "E0434";
+
+// ---------------------------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------------------------
 
@@ -152,6 +209,35 @@ pub const UNIT_EXPECTED: &str = "E0510";
 pub const NOT_WRITABLE: &str = "E0511";
 /// Equality on a non-Copy type in executable code.
 pub const EQ_NOT_COPY: &str = "E0513";
+
+// ---------------------------------------------------------------------------------------------
+// [0.2] Patterns, payload enums, tuples, methods, closures, `?`, coercion (ch. 01 §8)
+// ---------------------------------------------------------------------------------------------
+
+/// [0.2] A `match` over 0.2 patterns (payload variants, tuples, bindings, nested patterns)
+/// that does not cover every value. The 0.1 form keeps `E0508`.
+pub const NON_EXHAUSTIVE_PATTERNS: &str = "E0520";
+/// [0.2] A pattern that no value can reach because earlier arms cover it.
+pub const UNREACHABLE_PATTERN: &str = "E0521";
+/// [0.2] A pattern whose shape does not fit the scrutinee's type.
+pub const PATTERN_TYPE_MISMATCH: &str = "E0522";
+/// [0.2] `?` in a function whose return type is not `Result` or `Option` compatible with the
+/// operand.
+pub const BAD_TRY_RETURN: &str = "E0523";
+/// [0.2] `?` on a `Result<_, E>` in a function returning `Result<_, F>` with no
+/// `impl From<E> for F`.
+pub const NO_FROM_FOR_TRY: &str = "E0524";
+/// [0.2] A method call whose method is found neither inherent nor in a trait in scope.
+pub const METHOD_NOT_FOUND: &str = "E0525";
+/// [0.2] A coercion of a function or closure to a function type whose signature or effects
+/// differ.
+pub const FN_COERCION_MISMATCH: &str = "E0526";
+/// [0.2] A call-scoped closure (one that captures a loan) used outside an argument position.
+pub const ESCAPING_SCOPED_CLOSURE: &str = "E0527";
+/// [0.2] A tuple index `.k` with `k` not less than the tuple's arity.
+pub const TUPLE_INDEX_RANGE: &str = "E0528";
+/// [0.2] A `let … else` whose `else` block can complete normally.
+pub const LET_ELSE_COMPLETES: &str = "E0529";
 
 // ---------------------------------------------------------------------------------------------
 // Modes (ch. 02 §1–§2)
@@ -205,6 +291,24 @@ pub const NOT_BORROWABLE: &str = "E0656";
 /// pre-head state (ch. 02 §3.1).
 pub const CLAUSE_UNINIT: &str = "E0657";
 
+/// [0.2] Two loans in one call whose paths overlap, at least one exclusive (path-disjointness,
+/// ch. 03 §6.2; fixture S2-12).
+pub const PATH_LOAN_CONFLICT: &str = "E0660";
+/// [0.2] A move out of an in-place binding, a borrowed place, or a payload behind a loan
+/// (fixture S2-1).
+pub const MOVE_OUT_OF_BORROW: &str = "E0661";
+/// [0.2] A write or an exclusive loan through `Shared<T>` (fixture S2-21).
+pub const WRITE_THROUGH_SHARED: &str = "E0662";
+/// [0.2] A subslice `p[a..b]` of a place that is not an array, slice or `Vec`.
+pub const NOT_SLICEABLE: &str = "E0663";
+/// [0.2] A drop of a value that is still lent. An internal consistency check of drop
+/// elaboration.
+pub const DROP_WHILE_LENT: &str = "E0664";
+/// [0.2] A linear value that is not consumed on some path (fixture S2-25).
+pub const LINEAR_NOT_CONSUMED: &str = "E0665";
+/// [0.2] A linear element type in a collection or position that requires affine elements.
+pub const LINEAR_ELEMENT: &str = "E0666";
+
 // ---------------------------------------------------------------------------------------------
 // Effects and capabilities (ch. 01 §5)
 // ---------------------------------------------------------------------------------------------
@@ -214,6 +318,15 @@ pub const EFFECT_NOT_DECLARED: &str = "E0700";
 /// A package-defined function whose declared effects exceed the granted capabilities
 /// (Komainu).
 pub const CAPABILITY_DENIED: &str = "E0701";
+
+/// [0.2] A lock callee with an effect outside `alloc`, or a partial lock callee: a lock body
+/// may not sleep, do I/O, spawn, join or take another lock (ch. 01 §8.12, fixture S2-13).
+pub const LOCK_BODY_EFFECT: &str = "E0702";
+/// [0.2] `spawn` of a closure that captures a borrow (ch. 01 §8.12, fixture S2-14).
+pub const SPAWN_CAPTURES_BORROW: &str = "E0703";
+/// [0.2] A `uses` clause that names a 0.2 effect which the function's callee chain lacks
+/// (plan §1.4).
+pub const UNUSED_EFFECT: &str = "E0704";
 
 // ---------------------------------------------------------------------------------------------
 // Totality and control flow (ch. 01 §5.3, §6.3)
@@ -233,6 +346,17 @@ pub const BAD_SPEC_RECURSION: &str = "E0734";
 pub const UNREACHABLE_CODE: &str = "E0735";
 /// A function with a non-unit result has a path that ends without a value.
 pub const MISSING_RETURN: &str = "E0736";
+
+/// [0.2] A `loop` without `decreases` in a total function (fixture S2-15).
+pub const LOOP_KEYWORD_WITHOUT_DECREASES: &str = "E0737";
+/// [0.2] A total function that calls a partial function, or coerces one to a function type
+/// whose functions are total (ch. 01 §8, fixture S2-15).
+pub const PARTIAL_CALL_IN_TOTAL: &str = "E0738";
+/// [0.2] `break` or `continue` outside a loop, or naming an unknown label.
+pub const BAD_BREAK_TARGET: &str = "E0739";
+/// [0.2] A call cycle through function values or closures (fixture S2-19). Reported before
+/// the validator's `E0910` would see the defunctionalised form.
+pub const FN_VALUE_CYCLE: &str = "E0740";
 
 // ---------------------------------------------------------------------------------------------
 // Attributes, main, tests, examples
@@ -258,6 +382,18 @@ pub const UNSUPPORTED_LIBRARY: &str = "E0800";
 /// `not supported in 0.1: mutual recursion`: a call cycle through more than one function,
 /// lemma or spec function (direct self-recursion is allowed with `decreases`).
 pub const UNSUPPORTED_MUTUAL_RECURSION: &str = "E0801";
+
+/// [0.2] `not supported in 0.2: effectful C export`: a function exported to C with an effect
+/// other than `io` and `alloc` (ch. 05 §11.9; the back-end side is `C0722`).
+pub const UNSUPPORTED_EFFECTFUL_EXPORT: &str = "E0820";
+/// [0.2] `not supported in 0.2: generic C export`: a generic function exported to C; a
+/// monomorphic public wrapper is exported instead (ch. 05 §11.9).
+pub const UNSUPPORTED_GENERIC_EXPORT: &str = "E0821";
+/// [0.2] `not supported in 0.2: scoped borrowing task`: a task that borrows from its
+/// spawner's frame (scoped threads).
+pub const UNSUPPORTED_SCOPED_TASK: &str = "E0822";
+/// [0.2] `not supported in 0.2: mutable static`: `static mut` and other mutable globals.
+pub const UNSUPPORTED_MUTABLE_STATIC: &str = "E0823";
 
 // ---------------------------------------------------------------------------------------------
 // Internal

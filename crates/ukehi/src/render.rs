@@ -53,6 +53,7 @@ pub(crate) fn carrier(p: &Program, t: &Ty, span: Span) -> R<Carrier> {
         Ty::Enum(id) | Ty::Struct(id) => named(p, *id, span)?,
         Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) => Carrier::List(Box::new(carrier(p, e, span)?)),
         Ty::Option(e) => Carrier::Option(Box::new(carrier(p, e, span)?)),
+        Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) | Ty::MathMap(..) | Ty::MathSet(_) => return Err(shape(span, format!("type `{}`: not supported by rules version 1", makoto_validate::pretty::ty(p, t)))),
     })
 }
 
@@ -102,6 +103,7 @@ pub(crate) fn default_term(p: &Program, t: &Ty, span: Span) -> R<Term> {
         }
         Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) => Term::ListLit(carrier(p, e, span)?, Vec::new()),
         Ty::Option(e) => Term::NoneLit(carrier(p, e, span)?),
+        Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) | Ty::MathMap(..) | Ty::MathSet(_) => return Err(shape(span, format!("type `{}`: not supported by rules version 1", makoto_validate::pretty::ty(p, t)))),
     })
 }
 
@@ -148,6 +150,7 @@ pub(crate) fn wf(p: &Program, t: &Ty, e: &Term, depth: u32, span: Span) -> R<Ter
     let w = || Bv::new(format!("w{depth}"));
     Ok(match t {
         Ty::Unit | Ty::Bool | Ty::Enum(_) | Ty::MathInt => Term::True,
+        Ty::Int(it) if it.is_wide() => return Err(shape(span, format!("type `{}`: not supported by rules version 1", makoto_validate::pretty::ty(p, t)))),
         Ty::Int(it) => conj(vec![le(int(IntTy::min(*it)), e.clone()), le(e.clone(), int(IntTy::max(*it)))]),
         Ty::MathNat => le(int(0), e.clone()),
         Ty::Refined(id) => {
@@ -186,6 +189,7 @@ pub(crate) fn wf(p: &Program, t: &Ty, e: &Term, depth: u32, span: Span) -> R<Ter
             }
             conj(parts)
         }
+        Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) | Ty::MathMap(..) | Ty::MathSet(_) => return Err(shape(span, format!("type `{}`: not supported by rules version 1", makoto_validate::pretty::ty(p, t)))),
     })
 }
 
@@ -482,6 +486,9 @@ impl<'a> Rn<'a> {
                 (Mode::Data, false) => Term::BFalse,
             },
             SpecKind::Unit => Term::Unit,
+            SpecKind::IntMin(t) | SpecKind::IntMax(t) if t.is_wide() => {
+                return Err(shape(span, "a 128-bit integer bound: not supported by rules version 1"))
+            }
             SpecKind::IntMin(t) => int(IntTy::min(*t)),
             SpecKind::IntMax(t) => int(IntTy::max(*t)),
             SpecKind::Lift(a) | SpecKind::Coerce(a) | SpecKind::View(a) => self.render(a, mode)?,
@@ -640,7 +647,20 @@ impl<'a> Rn<'a> {
                 Ty::Option(pl) => Term::NoneLit(self.carrier(pl, span)?),
                 _ => return Err(shape(span, "`None` of a non-Option type")),
             },
-            SpecKind::Variant(id, i) => variant_term(p, *id, *i, span)?,
+            SpecKind::Variant(id, i, payload) if payload.is_empty() => variant_term(p, *id, *i, span)?,
+            SpecKind::Variant(..) => return Err(shape(span, "an enum variant with a payload: not supported by rules version 1")),
+            SpecKind::MapEmpty
+            | SpecKind::MapInsert(..)
+            | SpecKind::MapRemove(..)
+            | SpecKind::MapGet(..)
+            | SpecKind::MapDom(_)
+            | SpecKind::SetEmpty
+            | SpecKind::SetInsert(..)
+            | SpecKind::SetRemove(..)
+            | SpecKind::SetContains(..)
+            | SpecKind::SetLen(_)
+            | SpecKind::Tag(_)
+            | SpecKind::Capacity(_) => return Err(shape(span, "a 0.2 specification term: not supported by rules version 1")),
         })
     }
 
@@ -766,6 +786,9 @@ impl<'a> Rn<'a> {
                         SpecPattern::Wildcard => (Pat::Wild, None),
                         SpecPattern::Int(_) | SpecPattern::Bool(_) => {
                             return Err(shape(span, "literal pattern on an Option or enum"))
+                        }
+                        SpecPattern::Bind { .. } => {
+                            return Err(shape(span, "a binding pattern: not supported by rules version 1"))
                         }
                     };
                     let body = self.render(&arm.body, mode);

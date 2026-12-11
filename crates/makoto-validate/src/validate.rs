@@ -29,6 +29,22 @@
 //! | `E0917` | locals tables: parameters first, unique origins, temporaries immutable |
 //! | `E0918` | loops: non-empty `decreases`; clauses over definitely initialized locals; a head that never completes normally has an empty body and the condition `false` |
 //! | `E0919` | constants: `ConstDef.value` is a closed literal tree of type `ty` |
+//!
+//! [0.2] The range `E0920`–`E0939` holds the well-formedness rules of the 0.2 additions
+//! (ch. 03 §6.3). This validator implements the 0.1 profile: it refuses every 0.2 type with
+//! `E0901` and every other 0.2 node with the code of the rule that would check it, with the
+//! message `… not supported in 0.1`. The rules themselves are plan lane L5.
+//!
+//! | Code | Rule |
+//! | --- | --- |
+//! | `E0920` | variant provenance: every `Proj::Variant(k)` is dominated by a matching `VariantCheck`; `Tag` and `VariantCheck` on enum or `Option` places |
+//! | `E0921` | range provenance: every `Proj::Range(lo, hi)` names the checked ends of a dominating `RangeCheck` on the same place, and is the last projection |
+//! | `E0922` | `Break`/`Continue` depth: an enclosing `While` of the same body exists, outside its own head |
+//! | `E0923` | drops and linearity: `Drop` only on initialised affine places; every affine local uninitialised at `Return` except the result; linear values consumed |
+//! | `E0924` | `Spawn` and `WithLock`: callee signatures, no loan arguments to `Spawn`, lock callee total with effects ⊆ {`alloc`}, statement effects |
+//! | `E0925` | intrinsic schema: every `Heap`, `Sync` and `Host` record matches its schema at its instantiation, with `Intrinsic`-origin clauses |
+//! | `E0926` | partial call graph: a function that is not partial calls no partial function |
+//! | `E0927` | writes: no write or exclusive loan through a `Deref` of `Shared` |
 
 use crate::build::{intrinsic_func, INTRINSICS};
 use crate::pretty;
@@ -60,6 +76,22 @@ pub const E_BOUNDS: &str = "E0916";
 pub const E_LOCALS: &str = "E0917";
 pub const E_LOOPS: &str = "E0918";
 pub const E_CONSTANTS: &str = "E0919";
+/// [0.2] Variant provenance (`Tag`, `VariantCheck`, `Proj::Variant`).
+pub const E_VARIANT_PROVENANCE: &str = "E0920";
+/// [0.2] Range provenance (`RangeCheck`, `Proj::Range`).
+pub const E_RANGE_PROVENANCE: &str = "E0921";
+/// [0.2] `Break`/`Continue` depth.
+pub const E_LOOP_DEPTH: &str = "E0922";
+/// [0.2] Drops and linearity.
+pub const E_DROPS: &str = "E0923";
+/// [0.2] `Spawn`/`WithLock` signatures, loan arguments and lock effects.
+pub const E_TASKS: &str = "E0924";
+/// [0.2] Intrinsic schema of `Heap`, `Sync` and `Host` records.
+pub const E_INTRINSIC_SCHEMA: &str = "E0925";
+/// [0.2] Partial call graph: a total function calls no partial function.
+pub const E_PARTIAL: &str = "E0926";
+/// [0.2] Write or exclusive loan through `Shared`.
+pub const E_SHARED_WRITE: &str = "E0927";
 
 /// Validate a complete 0.1 program: every rule of ch. 03 §3, including that `entry` is the
 /// root module's `main`.
@@ -119,7 +151,8 @@ pub fn canonical_decimal(s: &str) -> Option<BigInt> {
 }
 
 fn int_in_range(t: IntTy, v: &BigInt) -> bool {
-    *v >= BigInt::from(t.min()) && *v <= BigInt::from(t.max())
+    // Exact for every integer type, so that a 128-bit type in untrusted Core never panics.
+    *v >= t.min_big() && *v <= t.max_big()
 }
 
 fn truncate(s: String) -> String {
@@ -193,6 +226,8 @@ enum Pat {
     Int(String),
     Bool(bool),
     Wildcard,
+    /// [0.2] A binding pattern on a payload variant; refused by this 0.1 validator.
+    Bind(u32),
 }
 
 impl From<&Pattern> for Pat {
@@ -204,6 +239,7 @@ impl From<&Pattern> for Pat {
             Pattern::Int(s) => Pat::Int(s.clone()),
             Pattern::Bool(b) => Pat::Bool(*b),
             Pattern::Wildcard => Pat::Wildcard,
+            Pattern::Bind { variant, .. } => Pat::Bind(*variant),
         }
     }
 }
@@ -217,6 +253,7 @@ impl From<&SpecPattern> for Pat {
             SpecPattern::Int(s) => Pat::Int(s.clone()),
             SpecPattern::Bool(b) => Pat::Bool(*b),
             SpecPattern::Wildcard => Pat::Wildcard,
+            SpecPattern::Bind { variant, .. } => Pat::Bind(*variant),
         }
     }
 }
@@ -288,6 +325,9 @@ impl<'p> V<'p> {
             Ty::Struct(id) => matches!(self.def(*id), Some(TypeDef::Struct(s)) if s.copy),
             Ty::Slice(_) => false,
             Ty::MathInt | Ty::MathNat | Ty::Seq(_) => true,
+            // [0.2] Refused by type formation (`wf_ty`); the answer only keeps this total.
+            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => false,
+            Ty::MathMap(..) | Ty::MathSet(_) => true,
         }
     }
 
@@ -315,7 +355,12 @@ impl<'p> V<'p> {
             false
         };
         match t {
+            Ty::Int(it) if it.is_wide() => bad(self, "128-bit integers: not supported in 0.1"),
             Ty::Unit | Ty::Bool | Ty::Int(_) => true,
+            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => {
+                bad(self, "heap, lock, atomic and task types: not supported in 0.1")
+            }
+            Ty::MathMap(..) | Ty::MathSet(_) => bad(self, "`Map` and `Set`: not supported in 0.1"),
             Ty::Array(e, n) => {
                 if *n > 65535 {
                     return bad(self, "array length exceeds 65535");
@@ -397,6 +442,9 @@ impl<'p> V<'p> {
             self.span_ok(span, format_args!("type #{i} {name}"));
             match d {
                 TypeDef::Struct(s) => {
+                    if s.linear || s.origin.is_some() {
+                        self.err(E_TYPE_FORMATION, s.span, format!("struct {name}: linear and synthetic structs: not supported in 0.1"));
+                    }
                     let mut names = BTreeSet::new();
                     for f in &s.fields {
                         if !names.insert(f.name.as_str()) {
@@ -420,6 +468,9 @@ impl<'p> V<'p> {
                 TypeDef::Enum(e) => {
                     if e.variants.is_empty() {
                         self.err(E_TYPE_FORMATION, e.span, format!("enum {name} has no variants"));
+                    }
+                    if !e.payloads.is_empty() || e.origin.is_some() {
+                        self.err(E_TYPE_FORMATION, e.span, format!("enum {name}: payload and synthetic enums: not supported in 0.1"));
                     }
                     let mut names = BTreeSet::new();
                     for v in &e.variants {
@@ -524,6 +575,10 @@ impl<'p> V<'p> {
         let mut optional = Vec::new();
         for (k, f) in p.fns.iter().enumerate().skip(INTRINSICS.len()) {
             let Some(i) = f.intrinsic else { continue };
+            if i.is_02() {
+                self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({}): intrinsic {i:?}: not supported in 0.1", f.name));
+                continue;
+            }
             if !matches!(i, Intrinsic::ReadByte | Intrinsic::Host(_)) || optional.contains(&i) || *f != intrinsic_func(i) {
                 self.err(E_INTRINSIC, f.span, format!("fns[{k}] ({}) is an invalid or duplicate input intrinsic", f.name));
             }
@@ -578,7 +633,8 @@ impl<'p> V<'p> {
             let (a, b) = (self.ty_s(&e.ty), self.ty_s(t));
             return Some(format!("a node of type `{a}` where `{b}` is expected"));
         }
-        let leaf = |e: &Spec| matches!(e.kind, SpecKind::Int(_) | SpecKind::Bool(_) | SpecKind::Variant(..));
+        let unit_variant = |e: &Spec| matches!(&e.kind, SpecKind::Variant(_, _, payload) if payload.is_empty());
+        let leaf = |e: &Spec| matches!(e.kind, SpecKind::Int(_) | SpecKind::Bool(_)) || unit_variant(e);
         match t {
             Ty::Refined(_) => match &e.kind {
                 SpecKind::Coerce(inner) if leaf(inner) && inner.ty == *self.strip(t) => None,
@@ -587,7 +643,7 @@ impl<'p> V<'p> {
             Ty::Unit => (!matches!(e.kind, SpecKind::Unit)).then(|| "expected `()`".into()),
             Ty::Bool => (!matches!(e.kind, SpecKind::Bool(_))).then(|| "expected a Boolean literal".into()),
             Ty::Int(_) => (!matches!(e.kind, SpecKind::Int(_))).then(|| "expected an integer literal".into()),
-            Ty::Enum(_) => (!matches!(e.kind, SpecKind::Variant(..))).then(|| "expected a variant".into()),
+            Ty::Enum(_) => (!unit_variant(e)).then(|| "expected a variant without payload".into()),
             Ty::Array(elem, _) => match &e.kind {
                 SpecKind::Array(xs) => xs.iter().find_map(|x| self.literal_tree(x, elem)),
                 _ => Some("an array value must be an `Array` literal (never `Repeat`)".into()),
@@ -1077,7 +1133,24 @@ impl<'p> V<'p> {
                     self.spec_err(E_SPEC_TYPING, cx, e, "None of a non-Option type".into());
                 }
             }
-            SpecKind::Variant(id, i) => match self.enum_def(*id) {
+            SpecKind::Variant(_, _, payload) if !payload.is_empty() => {
+                self.spec_err(E_SPEC_TYPING, cx, e, "a variant with a payload: not supported in 0.1".into())
+            }
+            SpecKind::MapEmpty
+            | SpecKind::MapInsert(..)
+            | SpecKind::MapRemove(..)
+            | SpecKind::MapGet(..)
+            | SpecKind::MapDom(_)
+            | SpecKind::SetEmpty
+            | SpecKind::SetInsert(..)
+            | SpecKind::SetRemove(..)
+            | SpecKind::SetContains(..)
+            | SpecKind::SetLen(_)
+            | SpecKind::Tag(_)
+            | SpecKind::Capacity(_) => {
+                self.spec_err(E_SPEC_TYPING, cx, e, "`Map`, `Set`, tag and capacity terms: not supported in 0.1".into())
+            }
+            SpecKind::Variant(id, i, _) => match self.enum_def(*id) {
                 None => self.spec_err(E_SPEC_TYPING, cx, e, "variant of a non-enum type".into()),
                 Some(ed) => {
                     if *i as usize >= ed.variants.len() {
@@ -1154,6 +1227,10 @@ impl<'p> V<'p> {
                         v.to_string()
                     }
                 },
+                (Pat::Bind(i), _) => {
+                    self.err(E_PATTERNS, span, format!("{item}: arm {k}: binding pattern on variant {i}: not supported in 0.1"));
+                    continue;
+                }
                 (pat, _) => {
                     let s = self.ty_s(scrut);
                     self.err(E_PATTERNS, span, format!("{item}: arm {k}: pattern {pat:?} does not fit a scrutinee of type `{s}`"));
@@ -1318,6 +1395,15 @@ impl<'p> V<'p> {
             if w[0] >= w[1] {
                 self.err(E_EFFECTS, f.span, format!("{item}: effects are not sorted without duplicates"));
             }
+        }
+        if let Some(e) = f.effects.iter().find(|e| e.is_02()) {
+            self.err(E_EFFECTS, f.span, format!("{item}: effect `{}`: not supported in 0.1", e.name()));
+        }
+        if f.partial {
+            self.err(E_PARTIAL, f.span, format!("{item}: `partial`: not supported in 0.1"));
+        }
+        if let Some(c) = f.requires.iter().chain(&f.ensures).find(|c| c.origin == ClauseOrigin::Intrinsic) {
+            self.err(E_INTRINSIC_SCHEMA, c.span, format!("{item}: an `Intrinsic`-origin clause: not supported in 0.1"));
         }
         if f.intrinsic.is_some() {
             // Checked as a whole record by `intrinsic_records`.
@@ -1953,6 +2039,9 @@ impl<'a, 'p> Body<'a, 'p> {
                 ConstVal::Unit => Some(Ty::Unit),
                 ConstVal::Bool(_) => Some(Ty::Bool),
                 ConstVal::Int { value, ty } => {
+                    if ty.is_wide() {
+                        self.serr(E_TYPE_FORMATION, s, format!("{ty} constant: 128-bit integers: not supported in 0.1"));
+                    }
                     match canonical_decimal(value) {
                         Some(v) if int_in_range(*ty, &v) => {}
                         Some(_) => self.serr(E_EXEC_TYPING, s, format!("constant {value} out of range of {ty}")),
@@ -2045,6 +2134,18 @@ impl<'a, 'p> Body<'a, 'p> {
                         }
                     }
                     cur = elem;
+                }
+                Proj::Deref => {
+                    self.serr(E_EXEC_TYPING, s, "a `Deref` projection: not supported in 0.1".into());
+                    return None;
+                }
+                Proj::Variant(_) => {
+                    self.serr(E_VARIANT_PROVENANCE, s, "a `Variant` projection: not supported in 0.1".into());
+                    return None;
+                }
+                Proj::Range(..) => {
+                    self.serr(E_RANGE_PROVENANCE, s, "a `Range` projection: not supported in 0.1".into());
+                    return None;
                 }
             }
         }
@@ -2145,6 +2246,9 @@ impl<'a, 'p> Body<'a, 'p> {
                 }
             }
             Rvalue::Cast { arg, to, .. } => {
+                if to.is_wide() {
+                    self.serr(E_TYPE_FORMATION, s, format!("cast to {to}: 128-bit integers: not supported in 0.1"));
+                }
                 if let Some(t) = self.operand(s, arg, st) {
                     if !exact_int(&t) {
                         self.serr(E_EXEC_TYPING, s, "cast of a value that is not a machine integer".into());
@@ -2226,7 +2330,12 @@ impl<'a, 'p> Body<'a, 'p> {
                     self.serr(E_EXEC_TYPING, s, "`None` into a non-Option destination".into());
                 }
             }
-            Rvalue::Variant { ty, index } => match self.v.enum_def(*ty) {
+            Rvalue::Variant { fields, .. } if !fields.is_empty() => {
+                self.serr(E_EXEC_TYPING, s, "a variant with payload fields: not supported in 0.1".into())
+            }
+            Rvalue::Tag(_) => self.serr(E_VARIANT_PROVENANCE, s, "`Tag`: not supported in 0.1".into()),
+            Rvalue::Unbox(_) => self.serr(E_EXEC_TYPING, s, "`Unbox`: not supported in 0.1".into()),
+            Rvalue::Variant { ty, index, .. } => match self.v.enum_def(*ty) {
                 None => self.serr(E_EXEC_TYPING, s, format!("type #{} is not an enum", ty.0)),
                 Some(ed) => {
                     if *index as usize >= ed.variants.len() {
@@ -2408,6 +2517,26 @@ impl<'a, 'p> Body<'a, 'p> {
                 self.ghost(k, s.span, &mut st, &mut Vec::new(), true);
                 Some(st)
             }
+            StmtKind::Break { .. } | StmtKind::Continue { .. } => {
+                self.serr(E_LOOP_DEPTH, s, "`Break` and `Continue`: not supported in 0.1".into());
+                None
+            }
+            StmtKind::VariantCheck { .. } => {
+                self.serr(E_VARIANT_PROVENANCE, s, "`VariantCheck`: not supported in 0.1".into());
+                Some(st)
+            }
+            StmtKind::RangeCheck { .. } => {
+                self.serr(E_RANGE_PROVENANCE, s, "`RangeCheck`: not supported in 0.1".into());
+                Some(st)
+            }
+            StmtKind::Drop { .. } => {
+                self.serr(E_DROPS, s, "`Drop`: not supported in 0.1".into());
+                Some(st)
+            }
+            StmtKind::Spawn { .. } | StmtKind::WithLock { .. } => {
+                self.serr(E_TASKS, s, "`Spawn` and `WithLock`: not supported in 0.1".into());
+                Some(st)
+            }
         }
     }
 
@@ -2536,6 +2665,9 @@ impl<'a, 'p> Body<'a, 'p> {
                 (ParamMode::RefMut, Arg::Mut(pl)) => {
                     self.loan(s, pl, &pre, false, &formal, k);
                     occ.push((pl.local, Occ::Mut));
+                }
+                (_, Arg::Const(n)) => {
+                    self.serr(E_LOANS, s, format!("argument {k}: a loan of constant {n}: not supported in 0.1"));
                 }
                 (mode, _) => {
                     self.serr(E_LOANS, s, format!("argument {k} does not match the parameter mode {mode:?}"));
@@ -2757,7 +2889,23 @@ fn collect_children<'e>(e: &'e Spec, out: &mut Vec<&'e Spec>) {
         | SpecKind::IntMax(_)
         | SpecKind::SeqEmpty
         | SpecKind::None
-        | SpecKind::Variant(..) => {}
+        | SpecKind::MapEmpty
+        | SpecKind::SetEmpty => {}
+        SpecKind::Variant(_, _, xs) => out.extend(xs.iter()),
+        SpecKind::MapDom(a) | SpecKind::SetLen(a) | SpecKind::Tag(a) | SpecKind::Capacity(a) => out.push(a),
+        SpecKind::MapRemove(a, b)
+        | SpecKind::MapGet(a, b)
+        | SpecKind::SetInsert(a, b)
+        | SpecKind::SetRemove(a, b)
+        | SpecKind::SetContains(a, b) => {
+            out.push(a);
+            out.push(b);
+        }
+        SpecKind::MapInsert(a, b, c) => {
+            out.push(a);
+            out.push(b);
+            out.push(c);
+        }
         SpecKind::Old(a)
         | SpecKind::Lift(a)
         | SpecKind::Coerce(a)
