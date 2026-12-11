@@ -80,6 +80,10 @@ pub(crate) struct Exec<'p> {
     pub drafts: Vec<Draft>,
     /// [0.2] The loops being executed, innermost last (ch. 04 §9.7).
     loops: Vec<LoopFrame>,
+    /// [0.2] In a dispatch function `{fn#d}::call` (ch. 04 §9.5): the span of the statement
+    /// being executed, which the front end sets to the first coercion of the arm's function.
+    /// Goals raised by a statement of a dispatch function carry it, not a clause's span.
+    dispatch_span: Option<Option<Span>>,
 }
 
 /// [0.2] A loop being executed: what a `Continue` re-establishes, and the `Break` edges of
@@ -124,7 +128,17 @@ pub(crate) fn descent_claim(new: &[Term], old: &[Term]) -> Term {
 
 impl<'p> Exec<'p> {
     pub fn new(p: &'p Program, locals: &'p [LocalDecl], this: This) -> Exec<'p> {
-        Exec { p, locals, entry: vec![None; locals.len()], this, next_version: vec![0; locals.len()], drafts: Vec::new(), loops: Vec::new() }
+        let dispatch = matches!(this, This::Fn(f) if p.fns.get(f.index()).is_some_and(|f| names::is_dispatch_name(&f.name.name)));
+        Exec {
+            p,
+            locals,
+            entry: vec![None; locals.len()],
+            this,
+            next_version: vec![0; locals.len()],
+            drafts: Vec::new(),
+            loops: Vec::new(),
+            dispatch_span: dispatch.then_some(None),
+        }
     }
 
     /// [0.2] Whether the item is a partial function (ch. 04 §9.10): no `termination` goals,
@@ -189,6 +203,10 @@ impl<'p> Exec<'p> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn raise(&mut self, st: &State, key: Key, class: Class, span: Span, description: String, hint: Option<Hint>, claim: Term) {
+        let span = match self.dispatch_span {
+            Some(Some(at)) => at,
+            _ => span,
+        };
         self.drafts.push(Draft {
             key,
             class,
@@ -852,7 +870,15 @@ impl<'p> Exec<'p> {
         }
     }
 
-    fn stmt(&mut self, mut st: State, s: &Stmt) -> R<Option<State>> {
+    fn stmt(&mut self, st: State, s: &Stmt) -> R<Option<State>> {
+        let Some(outer) = self.dispatch_span else { return self.stmt_at(st, s) };
+        self.dispatch_span = Some(Some(s.span));
+        let out = self.stmt_at(st, s);
+        self.dispatch_span = Some(outer);
+        out
+    }
+
+    fn stmt_at(&mut self, mut st: State, s: &Stmt) -> R<Option<State>> {
         let key = site_key(s.site);
         let span = s.span;
         match &s.kind {

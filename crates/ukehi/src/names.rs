@@ -109,6 +109,14 @@ pub(crate) fn is_canonical_item(s: &str) -> bool {
     open.is_empty()
 }
 
+/// [0.2] Whether `s` is the name of a dispatch function, `{fn#d}::call` with `d` sixteen
+/// lower-case hex digits (`makoto_core::names::fn_type_call_name`, ch. 03 §6.1).
+pub(crate) fn is_dispatch_name(s: &str) -> bool {
+    s.strip_prefix("{fn#")
+        .and_then(|r| r.strip_suffix("}::call"))
+        .is_some_and(|d| d.len() == 16 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
 /// The spelling of version `k` of a local (A1 §2): `x<k>_<name>`, `x<k>s<d>_<name>`,
 /// `t<n>_<k>`.
 pub(crate) fn version(origin: &LocalOrigin, k: u32, span: Span) -> R<String> {

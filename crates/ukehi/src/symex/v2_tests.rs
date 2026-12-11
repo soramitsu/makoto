@@ -71,6 +71,8 @@ struct Cx {
     ctors: BTreeMap<String, u32>,
     /// The integers of the small domain.
     ints: std::ops::RangeInclusive<i32>,
+    /// The longest list of the small domain (elements 0 and 1).
+    max_len: usize,
 }
 
 impl Cx {
@@ -83,12 +85,17 @@ impl Cx {
                 }
             }
         }
-        Cx { ctors, ints: -1..=3 }
+        Cx { ctors, ints: -1..=3, max_len: 2 }
     }
 
     /// The same, with integers `0..=2` only (for goals with many list binders).
     fn narrow(p: &Program) -> Cx {
         Cx { ints: 0..=2, ..Cx::new(p) }
+    }
+
+    /// The same as [`Cx::new`], with lists of length at most 1.
+    fn short(p: &Program) -> Cx {
+        Cx { max_len: 1, ..Cx::new(p) }
     }
 
     fn ev(&self, t: &Term, env: &BTreeMap<Bid, V>) -> V {
@@ -171,6 +178,15 @@ impl Cx {
                         L(out)
                     }
                     Term::Ctor { variant, .. } => E(self.ctors[variant], xs),
+                    // An uninterpreted host function (§9.12 H4): one fixed interpretation that
+                    // separates inputs by their first element and writes one byte.
+                    Term::Const(c) if c.starts_with("Makoto.V2.Host.") => {
+                        let first = xs.iter().find_map(|x| match x {
+                            L(l) => Some(l.first().cloned().unwrap_or(I(0.into()))),
+                            _ => None,
+                        });
+                        L(vec![first.unwrap_or(I(0.into()))])
+                    }
                     Term::Const(c) if c.contains(".tag_") => match &xs[0] {
                         E(k, _) => I((*k).into()),
                         other => panic!("tag of {other:?}"),
@@ -239,90 +255,142 @@ impl Cx {
     }
 
     /// A counterexample over a small domain (integers −1..=3, both truth values, enum
-    /// values with payloads in 0..=1), if there is one.
+    /// values with payloads in 0..=1, short lists over {0, 1}), if there is one. A binder
+    /// that a hypothesis `x = t` defines from other binders is computed, not enumerated:
+    /// every assignment that satisfies the hypotheses satisfies that equation. The search
+    /// assigns the other binders in order and checks each hypothesis as soon as its binders
+    /// have values, so it is exhaustive over the domain without visiting every assignment.
     fn counterexample(&self, p: &Program, g: &Goal) -> Option<Vec<(String, V)>> {
-        let mut domains: Vec<Vec<V>> = Vec::new();
-        for b in &g.binders {
-            domains.push(match &b.carrier {
-                Carrier::Int => self.ints.clone().map(|n: i32| V::I(n.into())).collect(),
-                Carrier::Bool => vec![V::B(false), V::B(true)],
-                Carrier::Unit => vec![V::I(0.into())],
-                Carrier::List(e) if **e == Carrier::Int => {
-                    let mut vs = vec![V::L(vec![])];
-                    for a in 0..2 {
-                        vs.push(V::L(vec![i(a)]));
-                        for b in 0..2 {
-                            vs.push(V::L(vec![i(a), i(b)]));
-                        }
-                    }
-                    vs
-                }
-                Carrier::Named { name, .. } if p.types.iter().any(|t| matches!(t, TypeDef::Struct(st) if &st.name.name == name)) => {
-                    let sd = p
-                        .types
-                        .iter()
-                        .find_map(|t| match t {
-                            TypeDef::Struct(st) if &st.name.name == name => Some(st),
-                            _ => None,
-                        })
-                        .expect("a struct carrier");
-                    let mut vs = vec![BTreeMap::new()];
-                    for fd in &sd.fields {
-                        let mut next = Vec::new();
-                        for m in &vs {
-                            for n in self.ints.clone() {
-                                let mut m2: BTreeMap<String, V> = m.clone();
-                                m2.insert(format!("f_{}", fd.name), V::I(n.into()));
-                                next.push(m2);
-                            }
-                        }
-                        vs = next;
-                    }
-                    vs.into_iter().map(V::S).collect()
-                }
-                Carrier::Named { name, .. } => {
-                    let e = p
-                        .types
-                        .iter()
-                        .find_map(|t| match t {
-                            TypeDef::Enum(e) if &e.name.name == name => Some(e),
-                            _ => None,
-                        })
-                        .expect("an enum carrier");
-                    let mut vs = Vec::new();
-                    for k in 0..e.variants.len() as u32 {
-                        let n = e.payload(k).len() as u32;
-                        for bits in 0..(1u32 << n) {
-                            vs.push(V::E(k, (0..n).map(|i| V::I(((bits >> i) & 1).into())).collect()));
-                        }
-                    }
-                    vs
-                }
-                other => panic!("no small domain for {other:?}"),
-            });
+        let ids: BTreeSet<Bid> = g.binders.iter().map(|b| b.bv.id).collect();
+        let mut defined: Vec<(Bid, &Term, BTreeSet<Bid>)> = Vec::new();
+        let mut is_defined = BTreeSet::new();
+        let mut pinned = BTreeSet::new();
+        for h in &g.hyps {
+            let Term::Infix(Op::Eq, l, r) = &h.term else { continue };
+            let Term::Var(x) = &**l else { continue };
+            if !ids.contains(x) || is_defined.contains(x) || pinned.contains(x) {
+                continue;
+            }
+            let deps: BTreeSet<Bid> = var_ids(r).intersection(&ids).copied().collect();
+            if deps.contains(x) {
+                continue;
+            }
+            pinned.extend(deps.iter().copied().filter(|d| !is_defined.contains(d)));
+            defined.push((*x, &**r, deps));
+            is_defined.insert(*x);
         }
-        let total: usize = domains.iter().map(Vec::len).product();
-        assert!(total <= 2_000_000, "domain too large: {total}");
-        let mut idx = vec![0usize; domains.len()];
-        loop {
-            let env: BTreeMap<Bid, V> = g.binders.iter().zip(&idx).zip(&domains).map(|((b, i), d)| (b.bv.id, d[*i].clone())).collect();
-            if g.hyps.iter().all(|h| self.ev(&h.term, &env) == V::B(true)) && self.ev(&g.claim, &env) != V::B(true) {
-                return Some(g.binders.iter().map(|b| (b.bv.spelling().to_string(), env[&b.bv.id].clone())).collect());
+        let free: Vec<&GoalBinder> = g.binders.iter().filter(|b| !is_defined.contains(&b.bv.id)).collect();
+        // The search depth at which each binder has its value.
+        let mut depth: BTreeMap<Bid, usize> = free.iter().enumerate().map(|(k, b)| (b.bv.id, k + 1)).collect();
+        for (x, _, deps) in &defined {
+            let d = deps.iter().map(|v| depth[v]).max().unwrap_or(0);
+            depth.insert(*x, d);
+        }
+        let at = |t: &Term| var_ids(t).intersection(&ids).map(|v| depth[v]).max().unwrap_or(0);
+        let mut checks: Vec<Vec<&Term>> = vec![Vec::new(); free.len() + 1];
+        for h in &g.hyps {
+            checks[at(&h.term)].push(&h.term);
+        }
+        let mut computes: Vec<Vec<(Bid, &Term)>> = vec![Vec::new(); free.len() + 1];
+        for (x, t, _) in &defined {
+            computes[depth[x]].push((*x, *t));
+        }
+        let domains: Vec<Vec<V>> = free.iter().map(|b| self.domain(p, &b.carrier)).collect();
+        let mut env: BTreeMap<Bid, V> = BTreeMap::new();
+        let found = self.search(0, &free, &domains, &computes, &checks, &g.claim, &mut env);
+        found.then(|| g.binders.iter().map(|b| (b.bv.spelling().to_string(), env[&b.bv.id].clone())).collect())
+    }
+
+    /// Depth-first search for an assignment of `free[level..]` that satisfies every check and
+    /// falsifies `claim`; on success `env` holds it.
+    #[allow(clippy::too_many_arguments)]
+    fn search(&self, level: usize, free: &[&GoalBinder], domains: &[Vec<V>], computes: &[Vec<(Bid, &Term)>], checks: &[Vec<&Term>], claim: &Term, env: &mut BTreeMap<Bid, V>) -> bool {
+        let settle = |env: &mut BTreeMap<Bid, V>, k: usize| {
+            for (x, t) in &computes[k] {
+                let v = self.ev(t, env);
+                env.insert(*x, v);
             }
-            let mut j = 0;
-            loop {
-                if j == idx.len() {
-                    return None;
-                }
-                idx[j] += 1;
-                if idx[j] < domains[j].len() {
-                    break;
-                }
-                idx[j] = 0;
-                j += 1;
+            checks[k].iter().all(|h| self.ev(h, env) == V::B(true))
+        };
+        if level == 0 && !settle(env, 0) {
+            return false;
+        }
+        if level == free.len() {
+            return self.ev(claim, env) != V::B(true);
+        }
+        for v in &domains[level] {
+            env.insert(free[level].bv.id, v.clone());
+            if settle(env, level + 1) && self.search(level + 1, free, domains, computes, checks, claim, env) {
+                return true;
             }
+        }
+        false
+    }
+
+    fn domain(&self, p: &Program, c: &Carrier) -> Vec<V> {
+        match c {
+            Carrier::Int => self.ints.clone().map(|n: i32| V::I(n.into())).collect(),
+            Carrier::Bool => vec![V::B(false), V::B(true)],
+            Carrier::Unit => vec![V::I(0.into())],
+            Carrier::List(e) if **e == Carrier::Int => {
+                let mut vs = vec![vec![]];
+                let mut last = vec![vec![]];
+                for _ in 0..self.max_len {
+                    last = last.iter().flat_map(|l: &Vec<V>| (0..2).map(move |a| [l.clone(), vec![i(a)]].concat())).collect();
+                    vs.extend(last.clone());
+                }
+                vs.into_iter().map(V::L).collect()
+            }
+            Carrier::Named { name, .. } if p.types.iter().any(|t| matches!(t, TypeDef::Struct(st) if &st.name.name == name)) => {
+                let sd = p
+                    .types
+                    .iter()
+                    .find_map(|t| match t {
+                        TypeDef::Struct(st) if &st.name.name == name => Some(st),
+                        _ => None,
+                    })
+                    .expect("a struct carrier");
+                let mut vs = vec![BTreeMap::new()];
+                for fd in &sd.fields {
+                    let mut next = Vec::new();
+                    for m in &vs {
+                        for n in self.ints.clone() {
+                            let mut m2: BTreeMap<String, V> = m.clone();
+                            m2.insert(format!("f_{}", fd.name), V::I(n.into()));
+                            next.push(m2);
+                        }
+                    }
+                    vs = next;
+                }
+                vs.into_iter().map(V::S).collect()
+            }
+            Carrier::Named { name, .. } => {
+                let e = p
+                    .types
+                    .iter()
+                    .find_map(|t| match t {
+                        TypeDef::Enum(e) if &e.name.name == name => Some(e),
+                        _ => None,
+                    })
+                    .expect("an enum carrier");
+                let mut vs = Vec::new();
+                for k in 0..e.variants.len() as u32 {
+                    let n = e.payload(k).len() as u32;
+                    for bits in 0..(1u32 << n) {
+                        vs.push(V::E(k, (0..n).map(|i| V::I(((bits >> i) & 1).into())).collect()));
+                    }
+                }
+                vs
+            }
+            other => panic!("no small domain for {other:?}"),
         }
     }
+}
+
+/// The binder identities a term mentions (bound ones included; callers intersect).
+fn var_ids(t: &Term) -> BTreeSet<Bid> {
+    let text = format!("{t:?}");
+    text.match_indices("Var(").filter_map(|(k, _)| text[k + 4..].split(')').next()?.parse().ok()).collect()
 }
 
 fn i(n: i64) -> V {
@@ -1241,4 +1309,171 @@ fn atomic_reads_are_fresh_symbols() {
     let mut bare = two_loads(false);
     bare.fns.iter_mut().find(|f| matches!(f.intrinsic, Some(Intrinsic::Sync(_)))).expect("the record").ensures.clear();
     assert_eq!(v2(&bare).unwrap_err().code, names::U_NO_CONTRACT);
+}
+
+// -------------------------------------------------------------------------------------------
+// §9.12 H4: determinism of pure crypto
+
+fn bytes() -> Ty {
+    Ty::Slice(Box::new(Ty::Int(IntTy::U8)))
+}
+
+fn byte_seq() -> Ty {
+    Ty::Seq(Box::new(Ty::Int(IntTy::U8)))
+}
+
+fn rec_local(f: &Func, k: usize) -> Spec {
+    s_local(LocalId(k as u32), f.locals[k].ty.clone())
+}
+
+fn host_result() -> Spec {
+    s_lift(s_result(Ty::Int(IntTy::I64)))
+}
+
+/// H2 with the success range `result == k`.
+fn h2(k: i128) -> Spec {
+    s_or(s_and(s_le(s_int(-4095), host_result()), s_le(host_result(), s_int(-1))), s_eq(host_result(), s_int(k)))
+}
+
+/// H3 for the buffer local `buf` of `f` and the window `[a, b)` (ch. 03 §6.2).
+fn h3(f: &Func, buf: usize, a: Spec, b: Spec) -> Spec {
+    let out = || s_view(rec_local(f, buf));
+    let old_out = || s_view(s_old(rec_local(f, buf)));
+    let guard = s_and(s_and(s_le(s_int(0), a.clone()), s_le(a.clone(), b.clone())), s_le(b.clone(), s_len(old_out())));
+    let then = s_and(
+        s_and(s_eq(s_len(out()), s_len(old_out())), s_eq(s_subrange(out(), s_int(0), a.clone()), s_subrange(old_out(), s_int(0), a))),
+        s_eq(s_subrange(out(), b.clone(), s_len(out())), s_subrange(old_out(), b, s_len(old_out()))),
+    );
+    let otherwise = s_and(s_eq(out(), old_out()), s_lt(host_result(), s_int(0)));
+    s_if(guard, then, otherwise)
+}
+
+/// `os_x25519_public(sk, out)` with success `result == 1`, the window `[0, 1)` and
+/// `result >= 0 ==> written(out) == x_of(sk@)`, or `x_of(prefix(sk@, 0))` when `prefix`
+/// names the used-prefix function (`lossy` for one that is not).
+fn x25519(pb: &mut ProgramBuilder, prefix: Option<&str>) -> FnId {
+    let mut fb = SpecFnBuilder::new("main", "x_of", byte_seq());
+    let s = fb.param("s", byte_seq());
+    let body = fb.var(s);
+    let x_of = pb.add_spec_fn(fb.finish(None, body));
+    let mut rec = intrinsic_func(Intrinsic::Host(HostOp::X25519Public));
+    let mut arg = s_view(rec_local(&rec, 0));
+    if let Some(name) = prefix {
+        let mut fb = SpecFnBuilder::new("main", name, byte_seq());
+        let s = fb.param("s", byte_seq());
+        fb.param("n", Ty::MathInt);
+        let body = fb.var(s);
+        let pid = pb.add_spec_fn(fb.finish(None, body));
+        arg = s_call(pid, vec![arg, s_int(0)], byte_seq());
+    }
+    let written = s_subrange(s_view(rec_local(&rec, 1)), s_int(0), s_int(1));
+    let h4 = s_implies(s_ge(host_result(), s_int(0)), s_eq(written, s_call(x_of, vec![arg], byte_seq())));
+    let window = h3(&rec, 1, s_int(0), s_int(1));
+    for prop in [h2(1), window, h4] {
+        rec.ensures.push(Clause { prop, origin: ClauseOrigin::Intrinsic, span: Span::DUMMY });
+    }
+    pb.add_fn(rec)
+}
+
+/// `fn twice(sk: &[u8], sk2: &[u8], a: &mut [u8], b: &mut [u8]) -> i64
+///   requires a.len() == 1 && b.len() == 1  ensures result >= 0 ==> a@ == b@
+/// { let r1 = os_x25519_public(sk, a); let r2 = os_x25519_public(sk or sk2, b);
+///   if r1 >= 0 { if r2 >= 0 { return 0 } } return -1 }`
+fn twice(same_key: bool) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let x = x25519(&mut pb, None);
+    let mut f = FnBuilder::new("main", "twice", Ty::Int(IntTy::I64));
+    let sk = f.param("sk", bytes(), ParamMode::Ref);
+    let sk2 = f.param("sk2", bytes(), ParamMode::Ref);
+    let a = f.param("a", bytes(), ParamMode::RefMut);
+    let b = f.param("b", bytes(), ParamMode::RefMut);
+    let r1 = f.local("r1", Ty::Int(IntTy::I64));
+    let r2 = f.local("r2", Ty::Int(IntTy::I64));
+    let c1 = f.local("c1", Ty::Bool);
+    let c2 = f.local("c2", Ty::Bool);
+    let pre = s_and(s_eq(s_len(s_view(f.var(a))), s_int(1)), s_eq(s_len(s_view(f.var(b))), s_int(1)));
+    f.requires(pre);
+    let res = f.result();
+    let post = s_implies(s_ge(s_lift(res), s_int(0)), s_eq(s_view(f.var(a)), s_view(f.var(b))));
+    f.ensures(post);
+    let key2 = if same_key { sk } else { sk2 };
+    let body = vec![
+        call(Some(r1), x, vec![Arg::Shared(pl(sk)), Arg::Mut(pl(a))]),
+        call(Some(r2), x, vec![Arg::Shared(pl(key2)), Arg::Mut(pl(b))]),
+        let_(c1, bin(BinOp::Ge, copy(r1), cint(0, IntTy::I64))),
+        if_(
+            copy(c1),
+            vec![let_(c2, bin(BinOp::Ge, copy(r2), cint(0, IntTy::I64))), if_(copy(c2), vec![ret(cint(0, IntTy::I64))], vec![ret(cint(-1, IntTy::I64))])],
+            vec![ret(cint(-1, IntTy::I64))],
+        ),
+    ];
+    pb.add_fn(f.finish(body));
+    pb.finish()
+}
+
+#[test]
+fn equal_crypto_inputs_write_equal_bytes() {
+    let p = twice(true);
+    let obs = ok(&p);
+    let bundle = statements(&p, &obs);
+    let post = goal(&obs, Class::Postcondition, 0);
+    let text = &bundle.goal(&post.id).unwrap().statement;
+    assert!(text.contains("((0 : Int) ≤ cr0) → (w0 = (Makoto.V2.Host.os_x25519_public x0_sk))"), "{text}");
+    assert!(text.contains("((0 : Int) ≤ cr1) → (w1 = (Makoto.V2.Host.os_x25519_public x0_sk))"), "{text}");
+    // The spec function of the clause never reaches the goal: its body would be an axiom.
+    assert!(!text.contains("x_of"), "{text}");
+    let cx = Cx::short(&p);
+    for o in obs.list.iter().filter(|o| o.class == Class::Postcondition) {
+        assert_eq!(cx.counterexample(&p, &o.goal), None, "{}", bundle.goal(&o.id).unwrap().statement);
+    }
+    // False: different keys may write different bytes.
+    let p = twice(false);
+    let obs = ok(&p);
+    let post = goal(&obs, Class::Postcondition, 0);
+    assert!(Cx::short(&p).counterexample(&p, &post.goal).is_some());
+    // The used prefix is accepted only as `prefix(q@, n)`.
+    let with = |name: &str| {
+        let mut pb = ProgramBuilder::new("t");
+        x25519(&mut pb, Some(name));
+        pb.finish()
+    };
+    assert!(crate::enumerate::admit(&with("prefix"), Rules::V2).is_ok());
+    assert_eq!(crate::enumerate::admit(&with("lossy"), Rules::V2).unwrap_err()[0].code, names::U_HOST_CONTRACT_SHAPE);
+}
+
+// -------------------------------------------------------------------------------------------
+// §9.5 function values: dispatch goals carry the first coercion's span
+
+/// `<name>(y: u32) { g(y); }` with `g` requiring `x < 10`; the front end gives the arm's
+/// statements the span of the first coercion of `g`.
+fn dispatching(name: &str) -> (Program, Span) {
+    let coercion = Span { file: makoto_base::FileId(3), lo: 40, hi: 52 };
+    let mut pb = ProgramBuilder::new("t");
+    let mut g = FnBuilder::new("main", "g", Ty::Unit);
+    let x = g.param("x", u32t(), ParamMode::Value);
+    let pre = s_lt(s_lift(g.var(x)), s_int(10));
+    g.requires(pre);
+    let gid = pb.add_fn(g.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", name, Ty::Unit);
+    let y = f.param("y", u32t(), ParamMode::Value);
+    let mut func = f.finish(vec![call(None, gid, vec![Arg::Value(copy(y))]), ret_unit()]);
+    for s in func.body.as_mut().unwrap() {
+        s.span = coercion;
+    }
+    pb.add_fn(func);
+    (pb.finish(), coercion)
+}
+
+#[test]
+fn dispatch_goals_carry_the_coercion_span() {
+    let (p, coercion) = dispatching("{fn#0123456789abcdef}::call");
+    let obs = ok(&p);
+    let pre = goal(&obs, Class::Precondition, 0);
+    assert_eq!(pre.span, coercion);
+    assert_eq!(pre.id, "main::{fn#0123456789abcdef}::call#s0.precondition.1");
+    // An ordinary function keeps the clause's span.
+    let (p, coercion) = dispatching("h");
+    let obs = ok(&p);
+    assert_ne!(goal(&obs, Class::Precondition, 0).span, coercion);
+    assert!(!names::is_dispatch_name("{fn#0123}::call") && !names::is_dispatch_name("{fn#0123456789ABCDEF}::call"));
 }

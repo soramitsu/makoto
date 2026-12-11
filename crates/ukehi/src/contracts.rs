@@ -35,7 +35,8 @@
 //!      `os_argon2id`, `os_bls_sign`), at most one clause
 //!      `result >= 0 ==> out@.subrange(a, b) == f(x1, …, xk)` where `[a, b)` is `out`'s window,
 //!      `f` is any spec function and each `xi` is a linear term or a byte-slice parameter
-//!      (`q@` or `q@.subrange(lo, hi)` with linear `lo`, `hi`). Ukehi never uses `f`'s body:
+//!      (`q@`, `q@.subrange(lo, hi)` with linear `lo`, `hi`, or `prefix(q@, n)`, the
+//!      used prefix of `std::intrinsics`, with linear `n`). Ukehi never uses `f`'s body:
 //!      the call is encoded as the uninterpreted function `Makoto.V2.Host.<record>` of the
 //!      prelude (the spec has no Core node for an uninterpreted spec function; the body of `f`
 //!      would otherwise become an axiom).
@@ -173,7 +174,7 @@ fn refuse(f: &Func, span: Span, msg: impl Into<String>) -> Diagnostic {
 }
 
 /// Classify the clauses of a host record, refusing any shape outside H1–H6 (`U0008`).
-pub(crate) fn host_contract<'p>(_p: &Program, f: &'p Func, op: HostOp) -> R<HostContract<'p>> {
+pub(crate) fn host_contract<'p>(p: &'p Program, f: &'p Func, op: HostOp) -> R<HostContract<'p>> {
     if op == HostOp::Wipe {
         // H6: no clause (a 0.1 record), or exactly the two clauses of its 0.1 contract, which
         // the built-in encoding states (symex.rs, `HostOp::Wipe`).
@@ -203,7 +204,7 @@ pub(crate) fn host_contract<'p>(_p: &Program, f: &'p Func, op: HostOp) -> R<Host
         .map(|prm| (prm.local, prm.mode, &f.locals[prm.local.index()].ty))
         .collect();
     let buffers: Vec<LocalId> = params.iter().filter(|(_, m, _)| *m == ParamMode::RefMut).map(|(l, _, _)| *l).collect();
-    let cx = Shape { f, params: &params };
+    let cx = Shape { p, f, params: &params };
     let mut out = HostContract::default();
     for c in &f.ensures {
         if c.origin != ClauseOrigin::Intrinsic {
@@ -325,6 +326,7 @@ fn int_lit(e: &Spec) -> Option<i128> {
 }
 
 struct Shape<'a, 'p> {
+    p: &'p Program,
     f: &'p Func,
     params: &'a [(LocalId, ParamMode, &'p Ty)],
 }
@@ -537,7 +539,10 @@ impl<'a, 'p> Shape<'a, 'p> {
         Some((buf, args.as_slice()))
     }
 
-    /// A shared byte-slice parameter `q@`, or `q@.subrange(lo, hi)` with linear ends.
+    /// A shared byte-slice parameter `q@`, `q@.subrange(lo, hi)` with linear ends, or
+    /// `prefix(q@, n)` with linear `n`: the used prefix as `std::intrinsics` writes it (a
+    /// total spec function, defined, not uninterpreted). Host clauses come only from that
+    /// reviewed file, so the name resolves to its `prefix`.
     fn input_bytes(&self, e: &Spec) -> bool {
         let is_input = |s: &Spec| match &bare(s).kind {
             SpecKind::Local(l) => matches!(self.param(*l), Some((ParamMode::Ref, Ty::Slice(el))) if **el == Ty::Int(IntTy::U8)),
@@ -546,6 +551,10 @@ impl<'a, 'p> Shape<'a, 'p> {
         match &bare(e).kind {
             SpecKind::SeqSubrange(v, lo, hi) => {
                 is_input(v) && self.linear(lo, false) == Some(false) && self.linear(hi, false) == Some(false)
+            }
+            SpecKind::Call(id, xs) => {
+                let named = self.p.spec_fns.get(id.index()).is_some_and(|sf| sf.name.name == "prefix");
+                matches!(xs.as_slice(), [v, n] if named && is_input(v) && self.linear(n, false) == Some(false))
             }
             _ => is_input(e),
         }
