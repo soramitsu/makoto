@@ -1,0 +1,98 @@
+/// Counting distributes over concatenation.
+pub lemma count_concat(s: Seq<u32>, t: Seq<u32>, x: u32)
+    ensures count(s.concat(t), x) == count(s, x) + count(t, x)
+    decreases t.len()
+{
+    if t.len() > 0 {
+        let u = t.subrange(0, t.len() - 1);
+        assert s.concat(t).subrange(0, s.len() + t.len() - 1) == s.concat(u);
+        count_concat(s, u, x);
+    }
+}
+
+pub lemma count_concat_all(s: Seq<u32>, t: Seq<u32>)
+    ensures forall |x: u32| count(s.concat(t), x) == count(s, x) + count(t, x)
+{
+    assert forall |x: u32| count(s.concat(t), x) == count(s, x) + count(t, x) by {
+        count_concat(s, t, x);
+    };
+}
+
+/// Replacing one element changes one count up and one down.
+pub lemma count_update(s: Seq<u32>, i: int, v: u32, x: u32)
+    requires 0 <= i && i < s.len()
+    ensures count(s.update(i, v), x)
+        == count(s, x) - (if s[i] == x { 1 } else { 0 }) + (if v == x { 1 } else { 0 })
+    decreases s.len()
+{
+    let n = s.len();
+    if i < n - 1 {
+        count_update(s.subrange(0, n - 1), i, v, x);
+        assert s.update(i, v).subrange(0, n - 1) == s.subrange(0, n - 1).update(i, v);
+    } else {
+        assert s.update(i, v).subrange(0, n - 1) == s.subrange(0, n - 1);
+    }
+}
+
+/// Exchanging two elements keeps every count.
+pub lemma count_swap_all(s: Seq<u32>, i: int, j: int)
+    requires 0 <= i && i < s.len() && 0 <= j && j < s.len()
+    ensures forall |x: u32| count(s.update(i, s[j]).update(j, s[i]), x) == count(s, x)
+{
+    assert forall |x: u32| count(s.update(i, s[j]).update(j, s[i]), x) == count(s, x) by {
+        count_update(s, i, s[j], x);
+        count_update(s.update(i, s[j]), j, s[i], x);
+    };
+}
+
+/// Exchanging `l[i]` with `r[0]` keeps every summed count.
+pub lemma count_exchange_all(l: Seq<u32>, r: Seq<u32>, i: int)
+    requires 0 <= i && i < l.len() && 0 < r.len()
+    ensures forall |x: u32|
+        count(l.update(i, r[0]), x) + count(r.update(0, l[i]), x) == count(l, x) + count(r, x)
+{
+    assert forall |x: u32|
+        count(l.update(i, r[0]), x) + count(r.update(0, l[i]), x) == count(l, x) + count(r, x) by {
+        count_update(l, i, r[0], x);
+        count_update(r, 0, l[i], x);
+    };
+}
+
+/// Equal counts for every value give the bounded permutation statement.
+pub lemma counts_to_same(a: Seq<u32>, b: Seq<u32>)
+    requires a.len() == b.len() && forall |x: u32| count(a, x) == count(b, x)
+    ensures same_counts(a, b)
+{}
+
+/// Replacing an element of a sorted range by a value that fits between its neighbours
+/// keeps the range sorted.
+pub lemma sorted_update(s: Seq<u32>, lo: int, hi: int, i: int, v: u32)
+    requires 0 <= lo && lo <= i && i < hi && hi <= s.len() && sorted_from(s, lo, hi)
+    requires i == lo || s[i - 1] <= v
+    requires i == hi - 1 || v <= s[i + 1]
+    ensures sorted_from(s.update(i, v), lo, hi)
+{}
+
+/// Replacing an element outside a range keeps the range as it was.
+pub lemma sorted_outside_update(s: Seq<u32>, lo: int, hi: int, i: int, v: u32)
+    requires 0 <= lo && hi <= s.len() && 0 <= i && i < s.len() && (i < lo || hi <= i)
+    requires sorted_from(s, lo, hi)
+    ensures sorted_from(s.update(i, v), lo, hi)
+{}
+
+/// One step of `sink`: exchanging `r[k-1] > r[k]` extends the sorted prefix by one and
+/// keeps the bridge over the moving element.
+pub lemma sorted_swap_step(s: Seq<u32>, k: int)
+    requires 1 <= k && k < s.len() && s[k - 1] > s[k]
+    requires sorted_from(s, 0, k) && sorted_from(s, k, s.len()) && (k >= 2 ==> s[k - 2] <= s[k])
+    ensures sorted_from(s.update(k - 1, s[k]).update(k, s[k - 1]), 0, k + 1)
+    ensures sorted_from(s.update(k - 1, s[k]).update(k, s[k - 1]), k + 1, s.len())
+    ensures k + 1 < s.len() ==> s.update(k - 1, s[k]).update(k, s[k - 1])[k - 1] <= s[k + 1]
+{}
+
+/// Two sorted runs whose boundary is ordered concatenate to a sorted run.
+pub lemma sorted_concat(l: Seq<u32>, r: Seq<u32>)
+    requires sorted_from(l, 0, l.len()) && sorted_from(r, 0, r.len())
+    requires l.len() == 0 || r.len() == 0 || l[l.len() - 1] <= r[0]
+    ensures sorted_from(l.concat(r), 0, l.len() + r.len())
+{}

@@ -1,0 +1,100 @@
+mod fees;
+
+use fees::Tier;
+use fees::charge;
+use fees::new;
+use fees::payment_fee;
+use fees::tier_index;
+
+/// Prints a fee (fees in this harness fit in `u64`).
+fn show(x: u128)
+    uses io
+{
+    if x <= 18446744073709551615 {
+        print_uint(x as u64);
+    } else {
+        print_str("more than u64::MAX");
+    }
+}
+
+fn main() -> u8
+    uses io
+{
+    let tiers: [Tier; 3] = [
+        Tier { from: 0, waive_cap: 0 },
+        Tier { from: 1000, waive_cap: 50 },
+        Tier { from: 5000, waive_cap: 500 },
+    ];
+    match new(200, 7, tiers) {
+        Some(s) => {
+            let small = charge(&s, 100, 50);
+            let large = charge(&s, 4000, 3000);
+            let top: u128 = payment_fee(&s, 0, u64::MAX);
+            show(small.scheduled);
+            println();
+            show(large.scheduled);
+            print_str(" ");
+            show(large.collected);
+            print_str(" ");
+            show(large.waived);
+            println();
+            show(top);
+            println();
+            if small.scheduled == 0 && large.scheduled == 21000 && large.waived == 50 {
+                0
+            } else {
+                1
+            }
+        }
+        None => 2,
+    }
+}
+
+#[test]
+fn free_within_the_allowance() {
+    let tiers: [Tier; 3] = [
+        Tier { from: 0, waive_cap: 0 },
+        Tier { from: 10, waive_cap: 1 },
+        Tier { from: 20, waive_cap: 2 },
+    ];
+    match new(100, 9, tiers) {
+        Some(s) => {
+            let f: u128 = payment_fee(&s, 40, 60);
+            assert f == 0;
+        }
+        None => {}
+    }
+}
+
+#[test]
+fn charges_split_into_collected_and_waived() {
+    let tiers: [Tier; 3] = [
+        Tier { from: 0, waive_cap: 0 },
+        Tier { from: 10, waive_cap: 1 },
+        Tier { from: 20, waive_cap: 2 },
+    ];
+    match new(5, 2, tiers) {
+        Some(s) => {
+            let c = charge(&s, 15, 10);
+            assert c.scheduled == c.collected + c.waived && c.scheduled == 20;
+        }
+        None => {}
+    }
+}
+
+#[test]
+fn tiers_follow_usage() {
+    let tiers: [Tier; 3] = [
+        Tier { from: 0, waive_cap: 0 },
+        Tier { from: 10, waive_cap: 1 },
+        Tier { from: 20, waive_cap: 2 },
+    ];
+    match new(5, 2, tiers) {
+        Some(s) => {
+            let a: usize = tier_index(&s, 9);
+            let b: usize = tier_index(&s, 25);
+            assert a == 0 && b == 2;
+        }
+        None => {}
+    }
+}

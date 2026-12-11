@@ -1,0 +1,144 @@
+// Acceptance package 5 of the services profile (kotowari/09-services.md §4 row 5): a
+// key-value store over `std`'s `HashMap<String, Vec<u8>>`, with get, put and delete, and
+// a `Box`-linked undo list. Each operation meets the `Map` view model; on allocation
+// failure an operation returns `Err` and leaves the store unchanged; replaying the undo
+// list from the current view gives back the view the store started from.
+//
+// SPEC-QUESTION: the `std` collection and string APIs are not specified (plan §1.9 names
+// the modules only). This package assumes, with these contracts on the views:
+//   `HashMap::new() -> HashMap<K, V>` (empty, no allocation);
+//   `HashMap::try_insert(&mut self, k: K, v: V) -> Result<Option<V>, AllocError>` (uses
+//     alloc; `Ok(p)`: `self@ == old(self)@.insert(k, v)` and `p == old(self)@.get(k)`;
+//     `Err`: `self@ == old(self)@`);
+//   `HashMap::remove(&mut self, k: &K) -> Option<V>` (`self@ == old(self)@.remove(k)`,
+//     `result == old(self)@.get(k)`);
+//   `HashMap::try_get_clone(&self, k: &K) -> Result<Option<V>, AllocError>` (uses alloc;
+//     `Ok(r)`: `r == self@.get(k)`);
+//   `String::try_from(s: &str) -> Result<String, AllocError>` (uses alloc; `Ok(t)`:
+//     `t@ == s@`).
+//
+// SPEC-QUESTION: ch. 01 §8.3 allows types recursive through `Box`, but ch. 02 says
+// nothing about termination measures of spec functions over such types; `replay` below
+// uses an explicit fuel argument (the list length, which the store tracks).
+
+// SPEC-QUESTION: paths have at most two segments (ch. 01 §8.2; the L1 parser refuses this
+// line with `E0224`), so `std::collections::HashMap` cannot be named; the std naming is an
+// owner decision (L1 contract §5 point 2).
+use std::collections::HashMap;
+
+/// One undone step: the key and its value before the step (`None`: it was absent). `depth`
+/// counts the steps from the oldest, and strictly decreases along the list, which is the
+/// termination measure of `replay`.
+pub struct UndoNode {
+    pub key: String,
+    pub prev: Option<Vec<u8>>,
+    pub rest: Option<Box<UndoNode>>,
+    pub depth: u64,
+} invariant |n| match n.rest {
+    Some(r) => r.depth < n.depth,
+    None => true,
+}
+
+pub struct Store {
+    map: HashMap<String, Vec<u8>>,
+    undo: Option<Box<UndoNode>>,
+}
+
+/// The store's contents.
+pub spec fn view(s: Store) -> Map<Seq<u8>, Seq<u8>> {
+    s.map@
+}
+
+/// The view with one step undone.
+pub spec fn restore(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, prev: Option<Vec<u8>>) -> Map<Seq<u8>, Seq<u8>> {
+    match prev {
+        Some(v) => m.insert(k, v@),
+        None => m.remove(k),
+    }
+}
+
+/// The measure of a history list.
+pub spec fn depth_of(u: Option<Box<UndoNode>>) -> int {
+    match u {
+        Some(n) => n.depth + 1,
+        None => 0,
+    }
+}
+
+/// The view after undoing every step of `u`.
+pub spec fn replay(m: Map<Seq<u8>, Seq<u8>>, u: Option<Box<UndoNode>>) -> Map<Seq<u8>, Seq<u8>>
+    decreases depth_of(u)
+{
+    match u {
+        None => m,
+        Some(n) => replay(restore(m, n.key@, n.prev), n.rest),
+    }
+}
+
+/// The view the store started from.
+pub spec fn origin(s: Store) -> Map<Seq<u8>, Seq<u8>> {
+    replay(s.map@, s.undo)
+}
+
+/// An empty store with an empty history.
+pub fn new() -> Store
+    ensures view(result) == Map::empty() && origin(result) == Map::empty();
+
+/// The value of `key`, copied. `Err` only on allocation failure.
+pub fn get(s: &Store, key: &str) -> Result<Option<Vec<u8>>, AllocError>
+    uses alloc
+    ensures match result {
+        Ok(Some(v)) => view(s).get(key@) == Some(v@),
+        Ok(None) => !view(s).contains_key(key@),
+        Err(_) => true,
+    };
+
+/// Sets `key` to `val`, recording the old value for `undo`.
+// SPEC-QUESTION: these contracts compare `Map` views, which needs map extensionality; ch. 09
+// §8 says such goals stay open under `makoto-linear/4`, while §7 item 4 requires this
+// package to verify under that profile with no open obligation.
+pub fn put(s: &mut Store, key: &str, val: &[u8]) -> Result<(), AllocError>
+    uses alloc
+    ensures is_ok(result) ==> view(s) == view(old(s)).insert(key@, val@)
+    ensures is_err(result) ==> view(s) == view(old(s))
+    ensures is_ok(result) ==> s.undo != None
+    ensures origin(s) == origin(old(s));
+
+/// Removes `key`; `Ok(true)` if it was present.
+pub fn delete(s: &mut Store, key: &str) -> Result<bool, AllocError>
+    uses alloc
+    ensures match result {
+        Ok(was) => view(s) == view(old(s)).remove(key@) && was == view(old(s)).contains_key(key@),
+        Err(_) => view(s) == view(old(s)),
+    }
+    ensures origin(s) == origin(old(s));
+
+/// Undoes the latest step. `Ok(false)` when there is nothing to undo.
+pub fn undo(s: &mut Store) -> Result<bool, AllocError>
+    uses alloc
+    ensures match old(s).undo {
+        Some(n) => is_ok(result) ==> result == Ok(true) && view(s) == restore(view(old(s)), n.key@, n.prev),
+        None => result == Ok(false) && view(s) == view(old(s)),
+    }
+    ensures is_err(result) ==> view(s) == view(old(s))
+    ensures origin(s) == origin(old(s));
+
+/// Appends one byte, reserving room first. `Err` leaves `v` unchanged.
+pub fn push_byte(v: &mut Vec<u8>, b: u8) -> Result<(), AllocError>
+    uses alloc
+    ensures is_ok(result) ==> v@ == old(v)@.push(b)
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example new() == Store { map: Map::empty(), undo: None };
+example new() != Store { map: Map::empty().insert([107], [1]), undo: None };
+example get(Store { map: Map::empty().insert([107], [1]), undo: None }, "k") == Ok(Some([1]));
+example get(Store { map: Map::empty().insert([107], [1]), undo: None }, "k") != Ok(None);
+example put(Store { map: Map::empty(), undo: None } => Store { map: Map::empty().insert([107], [1]), undo: Some(UndoNode { key: [107], prev: None, rest: None, depth: 0 }) }, "k", [1]) == Ok(());
+example put(Store { map: Map::empty(), undo: None } => Store { map: Map::empty(), undo: None }, "k", [1]) != Ok(());
+example delete(Store { map: Map::empty().insert([107], [1]), undo: None } => Store { map: Map::empty(), undo: Some(UndoNode { key: [107], prev: Some([1]), rest: None, depth: 0 }) }, "k") == Ok(true);
+example delete(Store { map: Map::empty().insert([107], [1]), undo: None } => Store { map: Map::empty(), undo: Some(UndoNode { key: [107], prev: Some([1]), rest: None, depth: 0 }) }, "k") != Ok(false);
+example undo(Store { map: Map::empty().insert([107], [1]), undo: Some(UndoNode { key: [107], prev: None, rest: None, depth: 0 }) } => Store { map: Map::empty(), undo: None }) == Ok(true);
+example undo(Store { map: Map::empty(), undo: None } => Store { map: Map::empty(), undo: None }) != Ok(true);
+example push_byte([1] => [1, 2], 2) == Ok(());
+example push_byte([1] => [1], 2) == Err(AllocError);
+example push_byte([1] => [2, 1], 2) != Ok(());

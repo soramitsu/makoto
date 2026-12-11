@@ -1,0 +1,75 @@
+use std::cmp;
+
+pub fn insertion_sort<T: cmp::Ord>(a: &mut [T]) {
+    if a.len() < 2 {
+        return;
+    }
+    for i in 1..a.len()
+        invariant sorted_by(a@.subrange(0, i))
+        invariant forall |x: T| count(a@, x) == count(old(a)@, x)
+        invariant a.len() == old(a).len()
+    {
+        let mut j: usize = i;
+        while j > 0
+            invariant j <= i
+            invariant sorted_by(a@.subrange(0, j)) && sorted_by(a@.subrange(j, i + 1))
+            invariant 0 < j && j < i ==> T::le(a[j - 1], a[j + 1])
+            invariant forall |x: T| count(a@, x) == count(old(a)@, x)
+            invariant a.len() == old(a).len()
+            decreases j
+        {
+            if a[j - 1].cmp(&a[j]) != Ordering::Greater {
+                proof {
+                    T::le_refl(a[j]);
+                    sorted_join(a@.subrange(0, i + 1), j);
+                }
+                break;
+            }
+            ghost let before = a@;
+            proof {
+                T::le_total(before[j - 1], before[j]);
+            }
+            slice_swap(&mut a, j - 1, j);
+            proof {
+                count_swap_all(before, j - 1, j);
+                sink_step(before, j, i);
+            }
+            j = j - 1;
+        }
+    }
+    proof {
+        counts_to_same(a@, old(a)@);
+    }
+}
+
+pub fn binary_search<T: cmp::Ord>(a: &[T], target: &T) -> Result<usize, usize> {
+    let mut lo: usize = 0;
+    let mut hi: usize = a.len();
+    while lo < hi
+        invariant lo <= hi && hi <= a.len()
+        invariant forall |k in 0..lo| T::le(a[k], target) && a[k] != target
+        invariant forall |k in hi..a.len()| T::le(target, a[k]) && a[k] != target
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        match a[mid].cmp(&target) {
+            Ordering::Less => {
+                proof {
+                    below_mid(a@, mid, target);
+                }
+                lo = mid + 1;
+            }
+            Ordering::Greater => {
+                proof {
+                    T::le_total(a[mid], target);
+                    above_mid(a@, mid, target);
+                }
+                hi = mid;
+            }
+            Ordering::Equal => {
+                return Ok(mid);
+            }
+        }
+    }
+    Err(lo)
+}

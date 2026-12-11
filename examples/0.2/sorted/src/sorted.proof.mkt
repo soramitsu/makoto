@@ -1,0 +1,98 @@
+use std::cmp;
+
+/// Adjacent sortedness gives the order between any two positions (by the trait laws).
+pub lemma sorted_le<T: cmp::Ord>(s: Seq<T>, i: int, j: int)
+    requires sorted_by(s) && 0 <= i && i <= j && j < s.len()
+    ensures T::le(s[i], s[j])
+    decreases j - i
+{
+    if i == j {
+        T::le_refl(s[i]);
+    } else {
+        sorted_le(s, i, j - 1);
+        T::le_trans(s[i], s[j - 1], s[j]);
+    }
+}
+
+/// `a[mid] < target` puts everything up to `mid` strictly below the target.
+pub lemma below_mid<T: cmp::Ord>(s: Seq<T>, mid: int, target: T)
+    requires sorted_by(s) && 0 <= mid && mid < s.len()
+    requires T::le(s[mid], target) && s[mid] != target
+    ensures forall |k in 0..mid + 1| T::le(s[k], target) && s[k] != target
+{
+    assert forall |k in 0..mid + 1| T::le(s[k], target) && s[k] != target by {
+        sorted_le(s, k, mid);
+        T::le_trans(s[k], s[mid], target);
+        if s[k] == target {
+            T::le_antisym(s[mid], target);
+        }
+    };
+}
+
+/// `a[mid] > target` puts everything from `mid` on strictly above the target.
+pub lemma above_mid<T: cmp::Ord>(s: Seq<T>, mid: int, target: T)
+    requires sorted_by(s) && 0 <= mid && mid < s.len()
+    requires T::le(target, s[mid]) && s[mid] != target
+    ensures forall |k in mid..s.len()| T::le(target, s[k]) && s[k] != target
+{
+    assert forall |k in mid..s.len()| T::le(target, s[k]) && s[k] != target by {
+        sorted_le(s, mid, k);
+        T::le_trans(target, s[mid], s[k]);
+        if s[k] == target {
+            T::le_antisym(target, s[mid]);
+        }
+    };
+}
+
+/// When `s[j-1] <= s[j]`, the two sorted parts around `j` join into one.
+pub lemma sorted_join<T: cmp::Ord>(s: Seq<T>, j: int)
+    requires 0 < j && j < s.len()
+    requires sorted_by(s.subrange(0, j)) && sorted_by(s.subrange(j, s.len()))
+    requires T::le(s[j - 1], s[j])
+    ensures sorted_by(s)
+{}
+
+/// One exchange of insertion sort: the moving element passes `s[j-1]`.
+pub lemma sink_step<T: cmp::Ord>(s: Seq<T>, j: int, i: int)
+    requires 0 < j && j <= i && i < s.len()
+    requires sorted_by(s.subrange(0, j)) && sorted_by(s.subrange(j, i + 1))
+    requires 0 < j && j < i ==> T::le(s[j - 1], s[j + 1])
+    requires T::le(s[j], s[j - 1])
+    ensures sorted_by(s.update(j - 1, s[j]).update(j, s[j - 1]).subrange(0, j - 1))
+    ensures sorted_by(s.update(j - 1, s[j]).update(j, s[j - 1]).subrange(j - 1, i + 1))
+    ensures 1 < j ==> T::le(s[j - 2], s[j - 1])
+{
+    if 1 < j {
+        sorted_le(s.subrange(0, j), j - 2, j - 1);
+    }
+}
+
+pub lemma count_update<T>(s: Seq<T>, i: int, v: T, x: T)
+    requires 0 <= i && i < s.len()
+    ensures count(s.update(i, v), x)
+        == count(s, x) - (if s[i] == x { 1 } else { 0 }) + (if v == x { 1 } else { 0 })
+    decreases s.len()
+{
+    let n = s.len();
+    if i < n - 1 {
+        count_update(s.subrange(0, n - 1), i, v, x);
+        assert s.update(i, v).subrange(0, n - 1) == s.subrange(0, n - 1).update(i, v);
+    } else {
+        assert s.update(i, v).subrange(0, n - 1) == s.subrange(0, n - 1);
+    }
+}
+
+pub lemma count_swap_all<T>(s: Seq<T>, i: int, j: int)
+    requires 0 <= i && i < s.len() && 0 <= j && j < s.len()
+    ensures forall |x: T| count(s.update(i, s[j]).update(j, s[i]), x) == count(s, x)
+{
+    assert forall |x: T| count(s.update(i, s[j]).update(j, s[i]), x) == count(s, x) by {
+        count_update(s, i, s[j], x);
+        count_update(s.update(i, s[j]), j, s[i], x);
+    };
+}
+
+pub lemma counts_to_same<T>(a: Seq<T>, b: Seq<T>)
+    requires a.len() == b.len() && forall |x: T| count(a, x) == count(b, x)
+    ensures same_counts(a, b)
+{}

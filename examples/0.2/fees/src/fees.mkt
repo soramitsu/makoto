@@ -1,0 +1,33 @@
+pub fn new(allowance: u64, overage: u64, tiers: [Tier; 3]) -> Option<Schedule> {
+    if tiers[0].from == 0 && tiers[0].from < tiers[1].from && tiers[1].from < tiers[2].from {
+        Some(Schedule { allowance: allowance, overage: overage, tiers: tiers })
+    } else {
+        None
+    }
+}
+
+/// Usage beyond the allowance.
+fn excess(s: &Schedule, x: u64) -> u64
+    ensures result == over(s, x)
+{
+    if x <= s.allowance { 0 } else { x - s.allowance }
+}
+
+pub fn payment_fee(s: &Schedule, u: u64, c: u64) -> u128 {
+    let after: u64 = excess(&s, u + c);
+    let before: u64 = excess(&s, u);
+    let diff: u64 = after - before;
+    (s.overage as u128) * (diff as u128)
+}
+
+pub fn tier_index(s: &Schedule, u: u64) -> usize {
+    if u >= s.tiers[2].from { 2 } else if u >= s.tiers[1].from { 1 } else { 0 }
+}
+
+pub fn charge(s: &Schedule, u: u64, c: u64) -> Charge {
+    let scheduled: u128 = payment_fee(&s, u, c);
+    let t: usize = tier_index(&s, u);
+    let cap: u128 = s.tiers[t].waive_cap as u128;
+    let waived: u128 = if scheduled < cap { scheduled } else { cap };
+    Charge { scheduled: scheduled, collected: scheduled - waived, waived: waived }
+}

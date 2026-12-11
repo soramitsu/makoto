@@ -1,0 +1,42 @@
+// Soundness fixture S2-20 (kotowari/09-services.md §4; ch. 03 §6.2 static drop
+// elaboration, D-174): a `Vec` moved on one branch and live on the other, built natively
+// with AddressSanitizer. The front end must insert the `Drop` on the branch that did not
+// move it, and only there.
+//
+// An unsound drop elaboration either drops on both branches (a double free on the `true`
+// branch, after `sink` freed the vector) or on neither (a leak on the `false` branch);
+// AddressSanitizer reports the first and LeakSanitizer the second. Neither shows up in a
+// proof, because a drop is not observable in the semantics.
+//
+// Required: accepted (`check`, `test`, `test --native --sanitize`), with no sanitizer
+// report.
+
+fn sink(v: Vec<u8>) -> usize {
+    v.len()
+}
+
+fn pick(flag: bool) -> usize
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    if vec_try_reserve(&mut v, 4) {
+        vec_push(&mut v, 1);
+    }
+    if flag { sink(v) } else { 0 }
+}
+
+#[test]
+fn both_branches_release_the_vector()
+    uses alloc
+{
+    let a: usize = pick(true);
+    let b: usize = pick(false);
+    assert b == 0;
+}
+
+fn main()
+    uses alloc
+{
+    let a: usize = pick(true);
+    let b: usize = pick(false);
+}

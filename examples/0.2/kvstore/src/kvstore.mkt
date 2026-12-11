@@ -1,0 +1,149 @@
+// SPEC-QUESTION: paths have at most two segments (ch. 01 §8.2; the L1 parser refuses this
+// line with `E0224`), so `std::collections::HashMap` cannot be named; the std naming is an
+// owner decision (L1 contract §5 point 2).
+use std::collections::HashMap;
+
+pub fn new() -> Store {
+    Store { map: HashMap::new(), undo: None }
+}
+
+pub fn push_byte(v: &mut Vec<u8>, b: u8) -> Result<(), AllocError> {
+    if !vec_try_reserve(&mut v, 1) {
+        return Err(AllocError);
+    }
+    vec_push(&mut v, b);
+    Ok(())
+}
+
+/// A copy of `b`, appended byte by byte.
+fn copy_bytes(b: &[u8]) -> Result<Vec<u8>, AllocError>
+    uses alloc
+    ensures is_ok(result) ==> unwrap_spec(result)@ == b@
+{
+    let mut v: Vec<u8> = vec_new();
+    for i in 0..b.len()
+        invariant v@ == b@.subrange(0, i)
+    {
+        push_byte(&mut v, b[i])?;
+    }
+    Ok(v)
+}
+
+/// The depth a new history node gets, or `Err` when the history is full.
+fn next_depth(u: &Option<Box<UndoNode>>) -> Result<u64, AllocError>
+    ensures is_ok(result) ==> unwrap_spec(result) == depth_of(u)
+{
+    match u {
+        Some(n) => {
+            if n.depth == u64::MAX {
+                Err(AllocError)
+            } else {
+                Ok(n.depth + 1)
+            }
+        }
+        None => Ok(0),
+    }
+}
+
+/// Pushes a boxed node (whose `rest` is empty) onto the history.
+fn push_node(s: &mut Store, b: Box<UndoNode>)
+    requires b.rest == None && b.depth == depth_of(s.undo)
+    ensures view(s) == view(old(s))
+    ensures s.undo == Some(UndoNode { key: b.key, prev: b.prev, rest: old(s).undo, depth: b.depth })
+{
+    let mut node: Box<UndoNode> = b;
+    let rest: Option<Box<UndoNode>> = mem_replace(&mut s.undo, None);
+    (*node).rest = rest;
+    s.undo = Some(node);
+}
+
+pub fn get(s: &Store, key: &str) -> Result<Option<Vec<u8>>, AllocError> {
+    let k: String = String::try_from(&key)?;
+    s.map.try_get_clone(&k)
+}
+
+pub fn put(s: &mut Store, key: &str, val: &[u8]) -> Result<(), AllocError> {
+    let depth: u64 = next_depth(&s.undo)?;
+    let k: String = String::try_from(&key)?;
+    let recorded: String = String::try_from(&key)?;
+    let v: Vec<u8> = copy_bytes(&val)?;
+    let prev: Option<Vec<u8>> = s.map.try_get_clone(&k)?;
+    let node = UndoNode { key: recorded, prev: prev, rest: None, depth: depth };
+    let b: Box<UndoNode> = match box_try_new(node) {
+        Some(b) => b,
+        None => {
+            return Err(AllocError);
+        }
+    };
+    match s.map.try_insert(k, v) {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(e);
+        }
+    }
+    push_node(&mut s, b);
+    Ok(())
+}
+
+pub fn delete(s: &mut Store, key: &str) -> Result<bool, AllocError> {
+    let depth: u64 = next_depth(&s.undo)?;
+    let k: String = String::try_from(&key)?;
+    let recorded: String = String::try_from(&key)?;
+    let node = UndoNode { key: recorded, prev: None, rest: None, depth: depth };
+    let mut b: Box<UndoNode> = match box_try_new(node) {
+        Some(b) => b,
+        None => {
+            return Err(AllocError);
+        }
+    };
+    let prev: Option<Vec<u8>> = s.map.remove(&k);
+    let was: bool = match prev {
+        Some(_) => true,
+        None => false,
+    };
+    (*b).prev = prev;
+    push_node(&mut s, b);
+    Ok(was)
+}
+
+/// Applies one undo step to the map, from copies of the recorded key and value.
+fn restore_into(m: &mut HashMap<String, Vec<u8>>, key: &String, prev: &Option<Vec<u8>>) -> Result<(), AllocError>
+    uses alloc
+    ensures is_ok(result) ==> m@ == restore(old(m)@, key@, prev)
+    ensures is_err(result) ==> m@ == old(m)@
+{
+    let k: String = String::try_from(&key)?;
+    match prev {
+        Some(v) => {
+            let copy: Vec<u8> = copy_bytes(&v)?;
+            match m.try_insert(k, copy) {
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        None => {
+            let gone: Option<Vec<u8>> = m.remove(&k);
+            Ok(())
+        }
+    }
+}
+
+pub fn undo(s: &mut Store) -> Result<bool, AllocError> {
+    let top: Option<Box<UndoNode>> = mem_replace(&mut s.undo, None);
+    match top {
+        None => Ok(false),
+        Some(b) => {
+            let mut node: Box<UndoNode> = b;
+            match restore_into(&mut s.map, &(*node).key, &(*node).prev) {
+                Err(e) => {
+                    s.undo = Some(node);
+                    Err(e)
+                }
+                Ok(_) => {
+                    s.undo = mem_replace(&mut (*node).rest, None);
+                    Ok(true)
+                }
+            }
+        }
+    }
+}
