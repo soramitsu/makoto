@@ -39,9 +39,13 @@ pub(super) struct LoopFrame {
 
 /// A place reached by a `Range` projection is not an lvalue but a slice descriptor value.
 fn range_descriptor(slice: &str, base: &str, lo: &str, hi: &str) -> String {
-    // A null data pointer occurs only for an empty vector, whose only range is [0, 0),
-    // and C defines no arithmetic on a null pointer, not even adding zero.
-    format!("(({slice}){{ .data = ({lo}) ? ({base}) + ({lo}) : ({base}), .len = ({hi}) - ({lo}) }})")
+    format!("(({slice}){{ .data = ({base}) + ({lo}), .len = ({hi}) - ({lo}) }})")
+}
+
+/// The element pointer of a vector, never null: the empty vector has no storage, and a
+/// lent slice, like every 0.1 slice, points at a live object even when it is empty.
+fn vector_data(element: &str, vector: &str) -> String {
+    format!("(({vector}).ptr ? ({vector}).ptr : &({element}){{0}})")
 }
 
 impl Function<'_, '_> {
@@ -110,10 +114,11 @@ impl Function<'_, '_> {
             (Proj::Range(lo, hi), Ty::Slice(elem) | Ty::Vec(elem)) => {
                 let slice = Ty::Slice(elem.clone());
                 let name = self.layout.name(&slice, span)?;
+                let element = self.layout.name(elem, span)?;
                 let (_, lo) = self.slot(*lo, span)?;
                 let (_, hi) = self.slot(*hi, span)?;
-                let field = if matches!(shape, Ty::Vec(_)) { "ptr" } else { "data" };
-                (slice, range_descriptor(&name, &format!("({expr}).{field}"), &lo, &hi))
+                let base = if matches!(shape, Ty::Vec(_)) { vector_data(&element, &expr) } else { format!("({expr}).data") };
+                (slice, range_descriptor(&name, &base, &lo, &hi))
             }
             _ => return Err(bad_core(span, "invalid place projection")),
         })
@@ -353,9 +358,10 @@ impl Function<'_, '_> {
                         Ok(format!("&({descriptor}){{ .data = {ptr}, .len = UINT64_C({n}) }}"))
                     }
                     // A vector lent at a slice formal lends its elements (unsizing).
-                    (Ty::Vec(_), Ty::Slice(_)) => {
+                    (Ty::Vec(element), Ty::Slice(_)) => {
                         let descriptor = self.layout.name(&formal_shape, span)?;
-                        Ok(format!("&({descriptor}){{ .data = ({place}).ptr, .len = ({place}).len }}"))
+                        let data = vector_data(&self.layout.name(&element, span)?, &place);
+                        Ok(format!("&({descriptor}){{ .data = {data}, .len = ({place}).len }}"))
                     }
                     _ => Ok(format!("&({place})")),
                 }

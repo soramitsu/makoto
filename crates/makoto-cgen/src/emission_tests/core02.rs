@@ -1105,6 +1105,9 @@ fn tasks_locks_and_atomics_follow_the_runtime_protocol() {
     assert!(c.contains(&format!("mk_fn{}(uint64_t *restrict v0, uint64_t v1)", bump.0)), "{c}");
     assert!(c.contains("mk_rt_main(argc, argv, mk_entry, &status, UINT32_C(0), UINT32_C(256), UINT32_C(65536));"), "{c}");
     assert!(c.contains("mk_rt_lock(&(v"), "{c}");
+    let runtime = crate::Runtime { workers: 4, task_stack_kib: 512, max_handles: 1024 };
+    let tuned = crate::emit::translation_unit_with(&program, Mode::Release, &[], None, &runtime).unwrap();
+    assert!(tuned.contains("mk_entry, &status, UINT32_C(4), UINT32_C(512), UINT32_C(1024));"), "{tuned}");
 }
 
 #[test]

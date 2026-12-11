@@ -62,6 +62,17 @@ pub fn emit_c(program: &Program, mode: Mode) -> Result<String, Diagnostics> {
     emit_program(program, mode, &[])
 }
 
+/// [0.2] As [`emit_c`], with the manifest's `[runtime]` values (`kotowari/05-toolchain.md`
+/// §11.1) compiled into the `main` of a program that runs under the host runtime. Every other
+/// program gets exactly the output of [`emit_c`].
+pub fn emit_c_with_runtime(program: &Program, mode: Mode, runtime: &Runtime) -> Result<String, Diagnostics> {
+    if program.entry.is_none() {
+        return Err(diagnostics([unsupported(Span::DUMMY, "library packages")]));
+    }
+    validate_native(makoto_validate::validate(program))?;
+    emit::translation_unit_with(program, mode, &[], None, runtime).map_err(|error| diagnostics([error]))
+}
+
 /// Emit one checked test executable. Each invocation runs exactly one parameterless
 /// harness selected by its decimal index, so output, process state and faults stay isolated.
 pub fn emit_test_suite(program: &Program, cases: &[makoto_core::FnId]) -> Result<String, Diagnostics> {
