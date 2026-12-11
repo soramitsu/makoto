@@ -254,7 +254,7 @@ impl<'a> Env<'a> {
                             _ => ok = false,
                         }
                     }
-                    vs.push(VariantInfo { name: v.name.name.clone(), span: v.span, shape, fields });
+                    vs.push(VariantInfo { name: v.name.name.clone(), shape, fields });
                 }
                 if ok {
                     Ok(Resolved::Variants(vs))
@@ -376,7 +376,6 @@ impl<'a> Env<'a> {
             let (a, b) = (a.clone(), b.clone());
             let one = |name: &str, ty: Ty| VariantInfo {
                 name: name.into(),
-                span: Span::DUMMY,
                 shape: VariantShape::Tuple,
                 fields: vec![FieldInfo { name: "0".into(), span: Span::DUMMY, ty, public: true }],
             };

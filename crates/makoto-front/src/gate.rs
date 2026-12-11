@@ -232,7 +232,9 @@ impl Gate {
                     self.ty(r);
                 }
             }
-            TypeKind::Str => self.refuse(U::StringValues, t.span),
+            // `str` is the bytes `[u8]` behind a reference (types.rs); its `utf8` refinement
+            // comes with `std` (plan lane L12).
+            TypeKind::Str => {}
         }
     }
 
@@ -492,10 +494,9 @@ impl Gate {
                 self.refuse_other(scodes::UNEXPECTED_TOKEN, e.span, "the dereference operator `*` (heap values)");
                 self.expr(x);
             }
-            ExprKind::View(x) => {
-                self.refuse_other(scodes::UNEXPECTED_TOKEN, e.span, "views `e@`");
-                self.expr(x);
-            }
+            // Views `e@` of arrays and slices are checked (spec.rs); the parser refuses them in
+            // executable code.
+            ExprKind::View(x) => self.expr(x),
             ExprKind::Subslice { base, lo, hi } => {
                 self.expr(base);
                 if let Some(x) = lo {

@@ -83,6 +83,10 @@ impl<'a> Env<'a> {
                     return Ok((t, ParamMode::Ghost));
                 }
                 match &p.ty.kind {
+                    // [0.2] `&str`: the bytes, `[u8]` (the `utf8` refinement comes with `std`).
+                    TypeKind::Ref { mutable, referent } if self.v02() && matches!(referent.kind, TypeKind::Str) => {
+                        Ok((Ty::Slice(Box::new(Ty::Int(IntTy::U8))), if *mutable { ParamMode::RefMut } else { ParamMode::Ref }))
+                    }
                     TypeKind::Ref { mutable, referent } => {
                         let t = self.resolve_type(cx, referent)?;
                         if !self.check_formation(&t, Pos::Exec, referent.span) {

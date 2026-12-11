@@ -97,7 +97,6 @@ impl Src<'_> {
 pub(crate) struct ImplRec<'a> {
     pub module: ModId,
     pub role: FileRole,
-    pub item: &'a Item,
     pub imp: &'a ast::ImplItem,
     /// The `Self` type: a struct or enum defined in this package.
     pub self_ty: Lazy<Ty>,
@@ -231,7 +230,6 @@ pub(crate) enum VariantShape {
 #[derive(Clone, Debug)]
 pub(crate) struct VariantInfo {
     pub name: String,
-    pub span: Span,
     pub shape: VariantShape,
     pub fields: Vec<FieldInfo>,
 }
@@ -301,6 +299,9 @@ pub(crate) struct Env<'a> {
     pub impls: Vec<ImplRec<'a>>,
     /// [0.2] Per function record: the inherent `impl` block it is a method of.
     pub method_of: BTreeMap<usize, usize>,
+    /// [0.2] The bytes of each distinct string literal lent as a constant (`Arg::Const`), in
+    /// order of first use. Literal `k` is package constant `consts.len() + k`.
+    pub lit_consts: Vec<Vec<u8>>,
 }
 
 /// The first FnId of a package-defined function (the five output intrinsics come first).
@@ -336,6 +337,19 @@ impl<'a> Env<'a> {
             }
         };
         TypeId((self.core_types.len() + k) as u32)
+    }
+
+    /// [0.2] The package constant number of a string literal's bytes (one per distinct
+    /// literal).
+    pub fn literal_const(&mut self, bytes: Vec<u8>) -> u32 {
+        let k = match self.lit_consts.iter().position(|b| *b == bytes) {
+            Some(k) => k,
+            None => {
+                self.lit_consts.push(bytes);
+                self.lit_consts.len() - 1
+            }
+        };
+        (self.consts.len() + k) as u32
     }
 
     /// The synthetic type behind a Core type id, if it is one.
@@ -382,6 +396,7 @@ impl<'a> Env<'a> {
             methods: BTreeMap::new(),
             impls: Vec::new(),
             method_of: BTreeMap::new(),
+            lit_consts: Vec::new(),
         };
         for m in 0..n {
             env.collect_module(m);
@@ -500,9 +515,9 @@ impl<'a> Env<'a> {
     /// [0.2] An inherent `impl` block: each method becomes a function record (not a module
     /// item: methods are found through their type). A method declared in the spec file and
     /// implemented in the implementation file is paired by `Self` type name and method name.
-    fn collect_impl(&mut self, m: ModId, role: FileRole, item: &'a Item, i: &'a ast::ImplItem) {
+    fn collect_impl(&mut self, m: ModId, role: FileRole, _item: &'a Item, i: &'a ast::ImplItem) {
         let k = self.impls.len();
-        self.impls.push(ImplRec { module: m, role, item, imp: i, self_ty: Lazy::Todo });
+        self.impls.push(ImplRec { module: m, role, imp: i, self_ty: Lazy::Todo });
         let key = impl_key(i);
         for member in &i.items {
             let src = Src { module: m, role, item: member, imp: Some(k) };

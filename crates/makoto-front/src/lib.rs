@@ -24,12 +24,20 @@
 
 mod body;
 pub mod codes;
+#[allow(dead_code)]
+mod conc;
 mod consts;
+mod control;
+mod data;
+mod drops;
 mod env;
 mod exec;
 mod gate;
 mod items;
 mod load;
+mod loans;
+mod matching;
+mod mono;
 mod patterns;
 mod proof;
 pub mod refs;
@@ -496,7 +504,38 @@ fn name_synthetic_items(env: &Env, program: &mut Program) {
     }
 }
 
+/// [0.2] Test support: check a package under the 0.2 profile and return its Core program
+/// before validation (the 0.1 validator refuses every 0.2 node until plan lane L5 extends it).
+#[cfg(test)]
+pub(crate) fn lower_02(files: &[(&str, &str)]) -> Result<Program, Diagnostics> {
+    let inputs: Vec<(&str, &[u8])> = files.iter().map(|(p, t)| (*p, t.as_bytes())).collect();
+    let options = Options { package: "probe".into(), ..Options::default() };
+    let mut diags = Diagnostics::new();
+    let loaded = match load::load(&inputs, &[], LanguageProfile::V0_2, &mut diags) {
+        Some(l) if !diags.has_errors() => l,
+        _ => return Err(sorted(diags)),
+    };
+    let mut env = Env::new(&loaded, LanguageProfile::V0_2);
+    let parts = elaborate(&mut env);
+    diags.extend(std::mem::take(&mut env.diags));
+    let Some(parts) = parts.filter(|_| !diags.has_errors()) else { return Err(failure(diags)) };
+    assemble_program(&mut env, &loaded, parts, &options).map(|(p, _)| p)
+}
+
 fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Options) -> Result<FrontOutput, Diagnostics> {
+    let (program, parts) = assemble_program(env, loaded, parts, options)?;
+    finish(env, loaded, program, parts, options)
+}
+
+/// What `finish` needs of the elaborated parts after the program is built.
+struct Rest {
+    charged: Vec<BTreeSet<Effect>>,
+    entry: FnId,
+}
+
+/// Build the Core program: types (source-defined, then synthetic), constants (source, then
+/// lent literals), functions, examples; then name the synthetic items.
+fn assemble_program(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Options) -> Result<(Program, Rest), Diagnostics> {
     // Types.
     let mut types = Vec::new();
     for k in 0..env.core_types.len() {
@@ -557,6 +596,19 @@ fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Option
             span: src.item.span,
         });
     }
+    // [0.2] String literals lent as constants, after the source constants (ch. 03 §6.2).
+    for (k, bytes) in env.lit_consts.iter().enumerate() {
+        let u8t = Ty::Int(IntTy::U8);
+        let ty = Ty::Array(Box::new(u8t.clone()), bytes.len() as u32);
+        let elems = bytes.iter().map(|b| Spec::new(SpecKind::Int(b.to_string()), u8t.clone(), Span::DUMMY)).collect();
+        consts.push(ConstDef {
+            name: QName::new(env.module_name(0), format!("{{str#{k}}}")),
+            ty: ty.clone(),
+            value: Spec::new(SpecKind::Array(elems), ty, Span::DUMMY),
+            public: false,
+            span: Span::DUMMY,
+        });
+    }
     let mut fns: Vec<Func> = makoto_validate::build::INTRINSICS.iter().map(|i| makoto_validate::build::intrinsic_func(*i)).collect();
     fns.extend(parts.fns);
     for &i in &env.optional_intrinsics {
@@ -574,6 +626,11 @@ fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Option
         entry: Some(parts.entry),
     };
     name_synthetic_items(env, &mut program);
+    Ok((program, Rest { charged: parts.charged, entry: parts.entry }))
+}
+
+/// Validate the program and collect the facts for the driver.
+fn finish(env: &mut Env, loaded: &load::Loaded, program: Program, parts: Rest, options: &Options) -> Result<FrontOutput, Diagnostics> {
     if let Err(ds) = makoto_validate::validate(&program) {
         let mut out = Diagnostics::new();
         for d in ds {

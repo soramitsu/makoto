@@ -19,6 +19,36 @@ pub(crate) enum Var {
     Poisoned,
     /// A binding seen only while synthesizing a type (never lowered).
     Synth(Option<Ty>),
+    /// [0.2] An in-place binding (ch. 01 §8.4): an alias for a place, by index into
+    /// `ItemCx::aliases`.
+    Alias(usize),
+}
+
+/// [0.2] An in-place binding: a payload, field or element place of a scrutinee that is not
+/// moved. A non-Copy alias can be lent and its Copy components read; it cannot be moved out
+/// of. Its `Proj::Variant` projections need a dominating `VariantCheck` with no intervening
+/// write to the root, so a use after a possible write re-emits `checks`.
+#[derive(Clone, Debug)]
+pub(crate) struct Alias {
+    pub place: Place,
+    pub ty: Ty,
+    /// Whether the scrutinee place is writable (a `let mut` local or a `&mut` parameter).
+    pub writable: bool,
+    /// The variant checks the place depends on, outermost first.
+    pub checks: Vec<(Place, u32)>,
+    /// The log position after which a write to the root invalidates the checks; `None` when
+    /// they must be re-emitted before the next use (after a loop head or a branch).
+    pub valid_from: Option<usize>,
+}
+
+/// [0.2] An enclosing `While` of the body being lowered (for `break` and `continue`).
+#[derive(Clone, Debug)]
+pub(crate) struct LoopCx {
+    pub label: Option<String>,
+    /// False while lowering the loop's own head, where it cannot be named (ch. 03 §6.2).
+    pub targetable: bool,
+    /// Whether a `break` names this loop (its exit is then reachable).
+    pub broken: bool,
 }
 
 /// What kind of item is being elaborated.
@@ -75,6 +105,16 @@ pub(crate) struct ItemCx<'e, 'a> {
     pub log: Vec<Access>,
     /// Effects charged by the calls of a function body.
     pub charged: BTreeSet<Effect>,
+    /// [0.2] In-place bindings, referred to by `Var::Alias`.
+    pub aliases: Vec<Alias>,
+    /// [0.2] Enclosing loops, innermost last.
+    pub loops: Vec<LoopCx>,
+    /// [0.2] Roots lent for the whole of an enclosing `for x in &v` loop: the body may reach
+    /// them only through the loop's binding.
+    pub loop_lent: Vec<(LocalId, Span)>,
+    /// [0.2] The projections of the place behind an entry of `log` (by index), for path
+    /// exclusion (ch. 01 §8.10). An entry without one covers its whole root.
+    pub paths: BTreeMap<usize, Vec<Proj>>,
 }
 
 pub(crate) type R<T> = Result<T, ()>;
@@ -96,6 +136,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             reachable: true,
             log: Vec::new(),
             charged: BTreeSet::new(),
+            aliases: Vec::new(),
+            loops: Vec::new(),
+            loop_lent: Vec::new(),
+            paths: BTreeMap::new(),
         }
     }
 
@@ -192,11 +236,18 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     pub fn sub_block<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (Vec<Stmt>, bool, T) {
         let saved = std::mem::take(&mut self.cur);
         let saved_reach = self.reachable;
+        // [0.2] A variant check re-emitted inside the block does not dominate what follows it.
+        let marks: Vec<Option<usize>> = self.aliases.iter().map(|a| a.valid_from).collect();
         self.reachable = true;
         let r = f(self);
         let block = std::mem::replace(&mut self.cur, saved);
         let reach = self.reachable;
         self.reachable = saved_reach;
+        for (a, m) in self.aliases.iter_mut().zip(marks) {
+            if a.valid_from != m {
+                a.valid_from = None;
+            }
+        }
         (block, reach, r)
     }
 
@@ -231,6 +282,9 @@ pub(crate) fn resolve_value(env: &mut Env, cx: Ctx, p: &ast::Path) -> R<ValueDef
         if is_mod && enum_def.is_some() {
             env.err(codes::AMBIGUOUS_PATH, prefix.span, format!("`{}` names both a module and a type in scope", prefix.name));
             return Err(());
+        }
+        if !is_mod && env.v02() {
+            return resolve_assoc(env, cx, prefix, &p.name);
         }
         if !is_mod {
             let tp = ast::Path { prefix: None, name: prefix.clone(), span: prefix.span };
@@ -267,6 +321,54 @@ pub(crate) fn resolve_value(env: &mut Env, cx: Ctx, p: &ast::Path) -> R<ValueDef
         Def::Const(i) => ValueDef::Const(i),
         Def::Type(i) => ValueDef::Type(i),
     })
+}
+
+/// [0.2] `T::x` for a type `T` (or `Self` in an `impl`): a variant of an enum, or an
+/// associated function or method of an inherent `impl` (ch. 01 §8.5).
+fn resolve_assoc(env: &mut Env, cx: Ctx, prefix: &ast::Ident, name: &ast::Ident) -> R<ValueDef> {
+    let t = if prefix.name == "Self" {
+        match env.impl_self_ty(cx) {
+            Some(t) => t,
+            None => {
+                env.err(codes::UNKNOWN_NAME, prefix.span, "`Self` is the type of an `impl` block and is not available here");
+                return Err(());
+            }
+        }
+    } else {
+        let tp = ast::Path { prefix: None, name: prefix.clone(), span: prefix.span };
+        let def = env.resolve_item(cx, &tp)?;
+        let Def::Type(idx) = def else {
+            let n = env.def_name(def);
+            env.err(codes::WRONG_KIND, prefix.span, format!("`{n}` is not a type"));
+            return Err(());
+        };
+        env.type_of_def(idx, prefix.span)?
+    };
+    let id = match &t {
+        Ty::Enum(id) => {
+            if let Some(i) = env.enum_variants(*id).iter().position(|v| *v == name.name) {
+                return Ok(ValueDef::Variant(*id, i as u32));
+            }
+            *id
+        }
+        Ty::Struct(id) => *id,
+        _ => {
+            let n = env.ty_str(&t);
+            env.err(codes::WRONG_KIND, prefix.span, format!("`{n}` has no variants or associated functions"));
+            return Err(());
+        }
+    };
+    let Some(fi) = env.methods.get(&(id, name.name.clone())).copied() else {
+        let n = env.ty_str(&t);
+        let what = if matches!(t, Ty::Enum(_)) { "variant or associated function" } else { "associated function" };
+        env.err(codes::METHOD_NOT_FOUND, name.span, format!("`{n}` has no {what} `{}`", name.name));
+        return Err(());
+    };
+    if env.fns[fi].module != cx.module && !env.fns[fi].head().0.item.vis.is_pub() {
+        env.err(codes::PRIVATE_ITEM, name.span, format!("`{}` is private to its module", name.name));
+        return Err(());
+    }
+    Ok(ValueDef::Fn(fi))
 }
 
 // ---------------------------------------------------------------------------------------------
