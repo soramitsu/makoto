@@ -152,7 +152,10 @@ Each entry states the question and the reading implemented.
     borrow operand may end in one subslice `[lo..hi]` (`Arg` of §8.2; also the sequence of a
     `for`). A subslice anywhere else is `E0114`.
 39. **Strings.** A string literal is accepted as a whole call argument of any call and as the
-    whole initializer of a `const` (§8.1); elsewhere it stays `E0216`. `str` is a type name
+    whole initializer of a `const` (§8.1); elsewhere it stays `E0216`. That includes the
+    arguments and outcome of an `example`: they are specification expressions (`ExArg ::=
+    SpecExpr`, ch. 02 §10.2), not call arguments, and §8.1 does not say what a string denotes
+    in a specification (an open owner decision). `str` is a type name
     (`&str`); it remains a reserved word, so the std declaration `type str = [u8] where …`
     of §8.6 is not expressible in source (nor is the bare slice type `[u8]`); the compiler
     must provide `str`.
@@ -181,7 +184,9 @@ Each entry states the question and the reading implemented.
     excluded, `E0224`), so the three-segment spellings in the prose of §8.6 and §8.12
     (`std::utf8::validate`, `std::task::spawn`) are not source text: a module of `std` is
     named like any other module (`task::spawn`). `Self::f(…)`, `T::f(…)` and `E::V { … }` are
-    two-segment paths.
+    two-segment paths. This matches ch. 05 §11.4 (`std` is linked like a path dependency,
+    whose modules are flat, §3.1) but not the prose `std::m::x` of ch. 01, 02 and 09; which
+    one governs is an open owner decision.
 
 ## Requests
 
