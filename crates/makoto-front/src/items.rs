@@ -500,6 +500,16 @@ pub(crate) fn lower_fn(env: &mut Env, idx: usize) -> R<(Func, FnFacts)> {
                 }
             }
             ClauseKind::Uses(_) | ClauseKind::Invariant(_) => {}
+            // The window clause of `std::intrinsics` (ch. 04 §9.12 H3), refused at load
+            // (`makoto_syntax::profile::constructs_beyond_0_1`); never accepted here.
+            ClauseKind::Writes { .. } => {
+                icx.err(
+                    makoto_syntax::codes::UNEXPECTED_TOKEN,
+                    c.span,
+                    "not supported in 0.1: `writes` clauses",
+                );
+                failed = true;
+            }
         }
     }
     // The body, in the implementation file's context.
@@ -571,7 +581,8 @@ pub(crate) fn lower_spec_fn(env: &mut Env, idx: usize) -> R<SpecFn> {
             _ => {}
         }
     }
-    // A spec function without a body is a trait or impl member, refused at load.
+    // A spec function without a body (a trait or impl member, or an uninterpreted declaration)
+    // is refused at load.
     let Some(f_body) = &f.body else {
         let (code, msg) = crate::beyond_0_1(makoto_syntax::codes::Unsupported::Traits);
         icx.err(code, f.name.span, msg);

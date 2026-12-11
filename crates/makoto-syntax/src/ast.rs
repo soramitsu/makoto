@@ -278,8 +278,11 @@ pub struct FnItem {
 
 /// `SpecFn ::= 'spec' 'fn' Ident '(' Params? ')' '->' Type SpecFnClause* SpecBlock`.
 ///
-/// [0.2] With generics and a receiver like [`FnItem`]; without a body (`;`) only inside a
-/// trait or an impl (the vocabulary of a trait, ch. 02 §11.3).
+/// [0.2] With generics and a receiver like [`FnItem`]. Without a body (`;`) it is either a
+/// member of a trait or an impl (the vocabulary of a trait, ch. 02 §11.3), or an
+/// uninterpreted spec function in a `.spec.mkt` file. The H4 functions of ch. 04 §9.12 are
+/// of that second kind; the spec allows them only in `std::intrinsics`, which the front end
+/// checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpecFnItem {
     pub name: Ident,
@@ -291,8 +294,8 @@ pub struct SpecFnItem {
     pub ret: Type,
     /// `requires` and at most one `decreases`, in source order.
     pub clauses: Vec<Clause>,
-    /// The `SpecBlock`; `body.expr.kind` is always [`ExprKind::Block`]. `None` only inside a
-    /// trait or an impl.
+    /// The `SpecBlock`; `body.expr.kind` is always [`ExprKind::Block`]. `None` inside a trait
+    /// or an impl, and for an uninterpreted spec function.
     pub body: Option<SpecExpr>,
 }
 
@@ -640,6 +643,11 @@ pub enum ClauseKind {
     Uses(Vec<Ident>),
     /// `'invariant' SpecExpr` (loops only).
     Invariant(SpecExpr),
+    /// [0.2] `'writes' Ident '[' SpecExpr '..' SpecExpr ']'`: the window clause of a host
+    /// record (ch. 04 §9.12 H3, ch. 03 §6.2). It is accepted on a `fn` only, and `writes` is
+    /// not a keyword. The spec allows it only in `std::intrinsics`; the front end checks that.
+    /// Its companion term `written(out)` parses as an ordinary call.
+    Writes { buf: Ident, lo: SpecExpr, hi: SpecExpr },
 }
 
 impl ClauseKind {
@@ -650,6 +658,7 @@ impl ClauseKind {
             ClauseKind::Decreases(_) => "decreases",
             ClauseKind::Uses(_) => "uses",
             ClauseKind::Invariant(_) => "invariant",
+            ClauseKind::Writes { .. } => "writes",
         }
     }
 }

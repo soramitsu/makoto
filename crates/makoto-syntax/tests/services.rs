@@ -140,11 +140,13 @@ fn traits_and_impls() {
     assert_eq!(errs(IMPL, "fn f() -> Self::Item {}"), [code(Unsupported::AssociatedItems)]);
     assert_eq!(errs(IMPL, "impl Drop for S { fn drop(&mut self) {} }"), [code(Unsupported::DropImpls)]);
     // The grammar admits a receiver on any function (the front end requires an impl or
-    // trait); bodies may be omitted only in a trait or impl.
+    // trait); bodies may be omitted only in a trait or impl, and a spec fn's also in a .spec.mkt
+    // file (an uninterpreted spec function).
     assert_eq!(accept(IMPL, "fn f(&self) -> u8 { self.x }"), "(file impl (item (fn f (self &) (params) (ret u8) (body (block (tail (. self x)))))))");
     assert_eq!(errs(PROOF, "axiom a(self);"), [codes::MISPLACED_SELF]);
     assert_eq!(errs(IMPL, "fn f() -> u8 { self.x }"), [codes::MISPLACED_SELF]);
-    assert_eq!(errs(SPEC, "spec fn f() -> bool;"), [codes::UNEXPECTED_TOKEN]);
+    accept(SPEC, "spec fn f() -> bool;");
+    assert_eq!(errs(IMPL, "lemma l() ensures true;"), [codes::UNEXPECTED_TOKEN]);
     assert_eq!(errs(IMPL, "impl S { fn f(self: Self) {} }"), [codes::UNEXPECTED_TOKEN]);
     // Roles: a trait may be declared in an interface file; an impl only in an implementation.
     accept(SPEC, "pub trait Show { fn show(&self) -> u8; }");
@@ -583,4 +585,71 @@ fn the_0_1_corpus_and_fixtures_are_within_0_1() {
     for (path, role, src) in fixtures() {
         assert_eq!(beyond_0_1(role, &src), Vec::<String>::new(), "{}", path.display());
     }
+}
+
+// ---- forms of `std` (L12's requests settled by the spec) -------------------------------------
+
+#[test]
+fn host_record_window_clause_and_written_term() {
+    // ch. 04 §9.12 H3/H4: `writes out[a .. b]` on a fn, and `written(out)` as an ordinary call.
+    let tree = accept(
+        SPEC,
+        "pub fn os_x25519_public(sk: &[u8], out: &mut [u8]) -> i64
+             ensures (-4095 <= result && result <= -1) || (result == 32)
+             writes out[0 .. 32]
+             ensures result >= 0 ==> written(out) == x25519_public_of(sk@);",
+    );
+    assert!(tree.contains("(writes out (spec 0) (spec 32))"), "{tree}");
+    assert!(tree.contains("(call written out)"), "{tree}");
+    let tree = accept(SPEC, "pub fn os_read(h: i64, out: &mut [u8], start: usize, n: usize) -> i64 uses fs writes out[start .. start + n];");
+    assert!(tree.contains("(uses fs) (writes out (spec start) (spec (+ start n)))"), "{tree}");
+    // Canonical form: like a subslice, on its own clause line.
+    assert_eq!(
+        format("pub fn r(out: &mut [u8]) -> i64 writes out[0 .. out.len()];\n").unwrap(),
+        "pub fn r(out: &mut [u8]) -> i64\n    writes out[0..out.len()];\n"
+    );
+    // `writes` is not a keyword.
+    accept_stmt("let writes = 1;");
+    // Only a fn takes it.
+    assert_eq!(errs(SPEC, "spec fn f(x: Seq<u8>) -> u8 writes x[0..1] { 1 }"), [codes::CLAUSE_NOT_ALLOWED]);
+    assert_eq!(exec_errs("while c invariant true writes b[0..1] decreases n {}"), [codes::CLAUSE_NOT_ALLOWED]);
+    assert_eq!(beyond_0_1(SPEC, "pub fn r(out: &mut [u8]) -> i64 writes out[0..1];"), [codes::UNEXPECTED_TOKEN]);
+}
+
+#[test]
+fn uninterpreted_spec_functions_in_spec_files() {
+    // ch. 04 §9.12 H4: `F` is an uninterpreted spec function, declared without a body.
+    let tree = accept(SPEC, "pub spec fn x25519_public_of(sk: Seq<u8>) -> Seq<u8>;");
+    assert_eq!(tree, "(file spec (item pub (spec-fn x25519_public_of (params (param sk (Seq u8))) (ret (Seq u8)))))");
+    // Like a contract declaration, it belongs in a .spec.mkt file.
+    assert_eq!(errs(IMPL, "spec fn f(x: u8) -> u8;"), [codes::FN_BODY_ROLE]);
+    assert_eq!(errs(PROOF, "spec fn f(x: u8) -> u8;"), [codes::FN_BODY_ROLE]);
+    assert_eq!(beyond_0_1(SPEC, "spec fn f(x: u8) -> u8;"), [codes::UNEXPECTED_TOKEN]);
+}
+
+#[test]
+fn built_in_type_names_begin_paths() {
+    // The functions of the impls `std` gives the built-in types (ch. 01 §8.5, ch. 05 §11.2).
+    let tree = accept(SPEC, "example u64::cmp(1u64, 2u64) == Ordering::Less;\nexample Option::is_some(Some(1u8)) == true;");
+    assert!(tree.contains("(example u64::cmp"), "{tree}");
+    assert!(tree.contains("(example Option::is_some"), "{tree}");
+    assert_eq!(accept_expr("u8::default()"), "(call u8::default)");
+    assert_eq!(accept_expr("u128::from(x)"), "(call u128::from x)");
+    assert_eq!(accept_expr("bool::eq(&a, &b)"), "(call bool::eq (& a) (& b))");
+    assert_eq!(accept_expr("Option::map(o, f)"), "(call Option::map o f)");
+    // The integer bounds stay what they were.
+    assert_eq!(accept_expr("u64::MAX"), "u64::MAX");
+    assert_eq!(accept_expr("i128::MIN"), "i128::MIN");
+    // A type is still not an expression.
+    assert_eq!(exec_errs("let v = u64;"), [codes::UNEXPECTED_TOKEN]);
+    assert_eq!(beyond_0_1(SPEC, "example u64::cmp(1u64, 2u64) == Ordering::Less;"), [code(Unsupported::Methods)]);
+    assert_eq!(beyond_0_1(IMPL, "fn f() { let x = u8::default(); }"), [code(Unsupported::Methods)]);
+}
+
+#[test]
+fn linear_structs_in_spec_files() {
+    // ch. 01 §8.3: the parser takes `#[linear]`; only the 0.1 gate refuses it.
+    let tree = accept(SPEC, "#[linear]\npub struct File {\n    h: i64,\n}\n");
+    assert_eq!(tree, "(file spec (item (attr linear) pub (struct File (field h i64))))");
+    assert_eq!(beyond_0_1(SPEC, "#[linear] pub struct File { h: i64 }"), [codes::BAD_ATTRIBUTE]);
 }

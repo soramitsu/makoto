@@ -27,6 +27,11 @@ pub fn refusal(u: Unsupported) -> String {
     format!("not supported in 0.2: {feature}")
 }
 
+/// The built-in type names that may begin a path in 0.2 (`u64::cmp`, `Option::map`); none is
+/// an identifier, so a 0.1 path never begins with one.
+const BUILTIN_TYPE_PREFIXES: [&str; 13] =
+    ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "bool", "Option"];
+
 /// The effects of 0.2 beyond `io` (ch. 01 §8.13); 0.1 refused them as future effects.
 const NEW_EFFECTS: [&str; 7] = ["alloc", "fs", "net", "time", "rand", "env", "thread"];
 
@@ -85,8 +90,13 @@ impl Gate {
                 self.params(&f.params);
                 self.ty(&f.ret);
                 self.clauses(&f.clauses);
-                if let Some(b) = &f.body {
-                    self.expr(&b.expr);
+                match &f.body {
+                    Some(b) => self.expr(&b.expr),
+                    None => self.other(
+                        codes::UNEXPECTED_TOKEN,
+                        f.name.span,
+                        "spec functions without a body",
+                    ),
                 }
             }
             ItemKind::Lemma(l) => {
@@ -152,6 +162,7 @@ impl Gate {
                 }
             }
             ItemKind::Example(e) => {
+                self.path(&e.callee);
                 for a in &e.args {
                     self.expr(&a.before.expr);
                     if let Some(x) = &a.after {
@@ -219,6 +230,11 @@ impl Gate {
                     self.expr(&e.expr)
                 }
                 ClauseKind::Decreases(es) => es.iter().for_each(|e| self.expr(&e.expr)),
+                ClauseKind::Writes { lo, hi, .. } => {
+                    self.other(codes::UNEXPECTED_TOKEN, c.span, "`writes` clauses");
+                    self.expr(&lo.expr);
+                    self.expr(&hi.expr);
+                }
                 ClauseKind::Uses(effects) => {
                     for e in effects {
                         if NEW_EFFECTS.contains(&e.name.as_str()) {
@@ -239,7 +255,8 @@ impl Gate {
 
     fn path(&mut self, p: &Path) {
         if let Some(prefix) = &p.prefix {
-            if prefix.name == "Self" {
+            // `Self::f` and `u64::cmp`: associated functions of a type.
+            if prefix.name == "Self" || BUILTIN_TYPE_PREFIXES.contains(&prefix.name.as_str()) {
                 self.unsupported(Unsupported::Methods, prefix.span);
             }
         }

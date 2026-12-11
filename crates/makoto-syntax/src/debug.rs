@@ -277,6 +277,7 @@ impl Printer {
             }
             ClauseKind::Decreases(es) => es.iter().map(|e| self.spec(e)).collect(),
             ClauseKind::Uses(ids) => ids.iter().map(|i| self.ident(i)).collect(),
+            ClauseKind::Writes { buf, lo, hi } => vec![self.ident(buf), self.spec(lo), self.spec(hi)],
         };
         self.list(c.kind.keyword(), c.span, children)
     }

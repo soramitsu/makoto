@@ -266,7 +266,7 @@ fn integer_bounds_and_literals() {
     assert_eq!(exec_expr("u64::MAX - 1"), "(- u64::MAX 1)");
     assert_eq!(exec_expr("usize::MAX"), "usize::MAX");
     assert_eq!(exec_expr("-128i8"), "(neg 128i8)");
-    assert_eq!(exec_errs("let v = i32::FOO;"), [codes::UNEXPECTED_TOKEN]);
+    assert_eq!(exec_errs("let v = i32::3;"), [codes::UNEXPECTED_TOKEN]);
     assert_eq!(exec_errs("let v = i32;"), [codes::UNEXPECTED_TOKEN]);
     assert_eq!(exec_errs("let v = Option;"), [codes::UNEXPECTED_TOKEN]);
     let (f, _) = parse_file(FileId(0), IMPL, "const X: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;");

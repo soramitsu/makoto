@@ -1045,6 +1045,15 @@ impl<'a> Printer<'a> {
                         self.tok(&e.name);
                     }
                 }
+                ClauseKind::Writes { buf, lo, hi } => {
+                    // Like a subslice: `writes out[a..b]`.
+                    self.tok(&buf.name);
+                    self.tok("[");
+                    self.expr(&lo.expr);
+                    self.tok("..");
+                    self.expr(&hi.expr);
+                    self.tok("]");
+                }
             }
         }
         self.close();
