@@ -213,13 +213,7 @@ pub(crate) fn translation_unit_with(
         if mode != Mode::Checked && !runtime_main { return Err(unsupported(Span::DUMMY, "native host calls require checked execution")); }
         if !runtime_main { declarations.push_str("extern void mk_os_init(int, char **);\n"); }
         for op in &host_ops {
-            use HostParam::*;
-            let args = op.params().iter().map(|p| match p {
-                Byte => "uint8_t", Port => "uint16_t", U32 => "uint32_t", Word => "uint64_t",
-                Handle => "int64_t", Bytes => "const uint8_t *, uint64_t", Buffer => "uint8_t *, uint64_t",
-                U64 => "uint64_t",
-            }).collect::<Vec<_>>().join(", ");
-            writeln!(declarations, "extern int64_t mk_{}({args});", op.name()).expect("String write");
+            writeln!(declarations, "{}", host_declaration(*op)).expect("String write");
         }
     }
     // Library callers, host operations and test harnesses may share stdin.
@@ -481,12 +475,11 @@ pub(crate) fn translation_unit_with(
             code.line(format!("if (selected >= {}) return 2;", cases.len()));
             code.line("mk_selected_case = selected;");
         }
+        // Without `thread` there is no task stack and no worker: the entry runs on this thread.
         let (workers, stack) = if threads { (runtime.workers, runtime.task_stack_kib) } else { (0, 0) };
         code.line("uint8_t status = 0;");
-        code.line(format!(
-            "mk_rt_main(argc, argv, mk_entry, &status, UINT32_C({workers}), UINT32_C({stack}), UINT32_C({}));",
-            runtime.max_handles
-        ));
+        code.line(format!("mk_rt_set_max_handles(UINT32_C({}));", runtime.max_handles));
+        code.line(format!("mk_rt_main(argc, argv, mk_entry, &status, UINT32_C({workers}), UINT32_C({stack}));"));
         code.line("return (int)status;");
         code.end();
     } else {
@@ -652,6 +645,27 @@ pub(crate) fn translation_unit_with(
     }
     sections.push(&code.text);
     Ok(sections.join("\n"))
+}
+
+/// The declaration of a host operation with the parameter types of `rt_abi.h`.
+pub(crate) fn host_declaration(op: HostOp) -> String {
+    use HostParam::*;
+    let args = op
+        .params()
+        .iter()
+        .map(|p| match p {
+            Byte => "uint8_t",
+            Port => "uint16_t",
+            U32 => "uint32_t",
+            Word => "uint64_t",
+            Handle => "int64_t",
+            Bytes => "const uint8_t *, uint64_t",
+            Buffer => "uint8_t *, uint64_t",
+            U64 => "uint64_t",
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("extern int64_t mk_{}({args});", op.name())
 }
 
 fn entry_point(program: &Program) -> GenResult<(FnId, &Func)> {

@@ -183,9 +183,11 @@ uint64_t mk_rt_task_id(uint64_t t) { return t; }
 uint32_t mk_rt_workers(void) { return 1; }
 void mk_rt_lock(mk_lock *l) { if (l->word) abort(); l->word = 1; }
 void mk_rt_unlock(mk_lock *l) { if (!l->word) abort(); l->word = 0; }
-void mk_rt_main(int argc, char **argv, void (*entry)(void *), void *ret, uint32_t workers, uint32_t stack_kib, uint32_t max_handles) {
+static uint32_t handles;
+void mk_rt_set_max_handles(uint32_t max_handles) { handles = max_handles; }
+void mk_rt_main(int argc, char **argv, void (*entry)(void *), void *ret, uint32_t workers, uint32_t stack_kib) {
     (void)argc; (void)argv;
-    if (workers != 0 || stack_kib != 256 || max_handles != 65536) abort();
+    if (workers != 0 || stack_kib != 256 || handles != 65536) abort();
     entry(ret);
 }
 "#;
@@ -1103,11 +1105,14 @@ fn tasks_locks_and_atomics_follow_the_runtime_protocol() {
     let c = emit(&program, Mode::Release);
     // The exclusive loan of the lock content is the callee's only access path.
     assert!(c.contains(&format!("mk_fn{}(uint64_t *restrict v0, uint64_t v1)", bump.0)), "{c}");
-    assert!(c.contains("mk_rt_main(argc, argv, mk_entry, &status, UINT32_C(0), UINT32_C(256), UINT32_C(65536));"), "{c}");
+    let limit = c.find("mk_rt_set_max_handles(UINT32_C(65536));").expect("handle bound");
+    let start = c.find("mk_rt_main(argc, argv, mk_entry, &status, UINT32_C(0), UINT32_C(256));").expect("entry");
+    assert!(limit < start, "{c}");
     assert!(c.contains("mk_rt_lock(&(v"), "{c}");
     let runtime = crate::Runtime { workers: 4, task_stack_kib: 512, max_handles: 1024 };
     let tuned = crate::emit::translation_unit_with(&program, Mode::Release, &[], None, &runtime).unwrap();
-    assert!(tuned.contains("mk_entry, &status, UINT32_C(4), UINT32_C(512), UINT32_C(1024));"), "{tuned}");
+    assert!(tuned.contains("mk_rt_set_max_handles(UINT32_C(1024));"), "{tuned}");
+    assert!(tuned.contains("mk_entry, &status, UINT32_C(4), UINT32_C(512));"), "{tuned}");
 }
 
 #[test]
@@ -1171,4 +1176,222 @@ fn windows_targets_refuse_programs_that_need_the_host_runtime() {
     assert!(crate::check_target(&program, crate::Target::Arm64LinuxMusl).is_ok());
     let plain = super::program("fn main() uses io { println(); }");
     assert!(crate::check_target(&plain, crate::Target::Arm64Windows).is_ok());
+}
+
+/// L10b's runtime sources: in this crate once the lanes are merged, else the directory named
+/// by `MAKOTO_RUNTIME_SRC` (for example an export of `lang/L10b-runtime`'s
+/// `crates/makoto-cgen/src`). `None` skips the tests that need them.
+fn runtime_sources() -> Option<PathBuf> {
+    let in_crate = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    if in_crate.join("rt_sched.c").exists() {
+        return Some(in_crate);
+    }
+    std::env::var_os("MAKOTO_RUNTIME_SRC").map(PathBuf::from).filter(|dir| dir.join("rt_sched.c").exists())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Sanitizer {
+    None,
+    Address,
+    Thread,
+}
+
+/// Compile `source` with the runtime units the scheduler tests of `tests/runtime/run.sh` link
+/// (no TLS), with the same warning flags, and run it.
+fn on_runtime(source: &str, runtime: &std::path::Path, sanitizer: Sanitizer) -> Output {
+    let dir = Directory::new();
+    fs::write(dir.0.join("program.c"), source).unwrap();
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" };
+    let mut cc = Command::new("/usr/bin/clang");
+    cc.current_dir(&dir.0).args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fwrapv", "-fno-strict-aliasing", "-g"]);
+    cc.args(match sanitizer {
+        Sanitizer::None => &["-O2"][..],
+        Sanitizer::Address => &["-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"][..],
+        Sanitizer::Thread => &["-O1", "-fsanitize=thread", "-fno-omit-frame-pointer"][..],
+    });
+    cc.arg("program.c");
+    for unit in ["rt_sched.c", "host_io.c", "host_net.c", &format!("rt_switch_{arch}.S")] {
+        cc.arg(runtime.join(unit));
+    }
+    if cfg!(target_os = "linux") {
+        cc.args(["-pthread", "-ldl"]);
+    }
+    let compiled = cc.args(["-o", "program"]).output().unwrap();
+    assert!(compiled.status.success(), "clang ({sanitizer:?}): {}", String::from_utf8_lossy(&compiled.stderr));
+    Command::new(dir.0.join("program"))
+        .current_dir(&dir.0)
+        .env("UBSAN_OPTIONS", "halt_on_error=1")
+        .env("ASAN_OPTIONS", "halt_on_error=1")
+        .env("TSAN_OPTIONS", "halt_on_error=1")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn runtime_declarations_agree_with_rt_abi_h() {
+    let Some(runtime) = runtime_sources() else {
+        eprintln!("skipped: no runtime sources (set MAKOTO_RUNTIME_SRC)");
+        return;
+    };
+    // A redeclaration with different types is an error, so this checks every entry point the
+    // emitter declares against the header the runtime's units are compiled with.
+    let mut unit = String::from("#include <stdint.h>\n#include \"rt_abi.h\"\n");
+    unit.push_str(crate::tasks::RUNTIME_DECLARATIONS);
+    unit.push_str(crate::tasks::LOCK_DECLARATIONS);
+    unit.push_str(&crate::tasks::heap_declarations(crate::tasks::HeapSource::Runtime, false, ""));
+    for op in HostOp::ALL.iter().filter(|op| op.needs_external_runtime()) {
+        unit.push_str(&crate::emit::host_declaration(*op));
+        unit.push('\n');
+    }
+    let dir = Directory::new();
+    fs::write(dir.0.join("check.c"), &unit).unwrap();
+    let out = Command::new("/usr/bin/clang")
+        .current_dir(&dir.0)
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-I"])
+        .arg(&runtime)
+        .arg("check.c")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}\n{unit}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn spawned_tasks_share_a_lock_and_an_atomic_on_the_real_runtime() {
+    use BinOp::*;
+    let Some(runtime) = runtime_sources() else {
+        eprintln!("skipped: no runtime sources (set MAKOTO_RUNTIME_SRC)");
+        return;
+    };
+    let mutex = Ty::Mutex(bx(u64t()));
+    let atomic = Ty::Atomic(bx(u64t()));
+    let shared_mutex = Ty::Shared(bx(mutex.clone()));
+    let shared_atomic = Ty::Shared(bx(atomic.clone()));
+    let mut b = ProgramBuilder::new("contention");
+    let mut bump = FnBuilder::new("main", "bump", u64t());
+    let cell = bump.param("c", u64t(), ParamMode::RefMut);
+    let t = bump.temp(u64t());
+    let bump = b.add_fn(bump.finish(vec![let_(t, bin(Add, copy(cell), n64(1))), assign(pl(cell), copy(t)), ret(copy(t))]));
+    let mut get = FnBuilder::new("main", "get", u64t());
+    let cell = get.param("c", u64t(), ParamMode::RefMut);
+    let get = b.add_fn(get.finish(vec![ret(copy(cell))]));
+    let fetch_add = sync(&mut b, SyncOp::AtomicFetchAddWrap, &[u64t()]);
+    let load = sync(&mut b, SyncOp::AtomicLoad, &[u64t()]);
+    let yield_ = sync(&mut b, SyncOp::TaskYield, &[]);
+    // worker(m, a, n): n times, bump the counter under the lock and add 1 to the atomic.
+    let mut worker = FnBuilder::new("main", "worker", u64t());
+    worker.uses(Effect::Alloc).uses(Effect::Thread);
+    let m = worker.param("m", shared_mutex.clone(), ParamMode::Value);
+    let a = worker.param("a", shared_atomic.clone(), ParamMode::Value);
+    let n = worker.param("n", u64t(), ParamMode::Value);
+    let i = worker.local_mut("i", u64t());
+    let more = worker.local("more", Ty::Bool);
+    let r = worker.local("r", u64t());
+    let old = worker.local("old", u64t());
+    let i1 = worker.local("i1", u64t());
+    let worker = b.add_fn(worker.finish(vec![
+        let_(i, use_(n64(0))),
+        while_(
+            vec![let_(more, bin(Lt, copy(i), copy(n)))],
+            copy(more),
+            vec![],
+            vec![],
+            vec![
+                st(StmtKind::WithLock { dst: Some(r), mutex: at(m, vec![Proj::Deref]), callee: bump, args: vec![] }),
+                call(Some(old), fetch_add, vec![Arg::Shared(at(a, vec![Proj::Deref])), val(n64(1))]),
+                call(None, yield_, vec![]),
+                let_(i1, bin(Add, copy(i), n64(1))),
+                assign(pl(i), copy(i1)),
+            ],
+        ),
+        st(StmtKind::Drop { place: pl(m) }),
+        st(StmtKind::Drop { place: pl(a) }),
+        ret(copy(n)),
+    ]));
+    let mutex_new = sync(&mut b, SyncOp::MutexNew, &[u64t()]);
+    let atomic_new = sync(&mut b, SyncOp::AtomicNew, &[u64t()]);
+    let new_mutex_cell = heap(&mut b, HeapOp::SharedTryNew, mutex);
+    let new_atomic_cell = heap(&mut b, HeapOp::SharedTryNew, atomic.clone());
+    let clone_mutex = heap(&mut b, HeapOp::SharedClone, Ty::Mutex(bx(u64t())));
+    let clone_atomic = heap(&mut b, HeapOp::SharedClone, atomic);
+    let join = sync(&mut b, SyncOp::TaskJoin, &[u64t()]);
+    let task = Ty::Task(bx(u64t()));
+    let mut f = FnBuilder::new("main", "main", Ty::Unit);
+    f.uses(Effect::Io).uses(Effect::Alloc).uses(Effect::Thread);
+    let m0 = f.local("m0", Ty::Mutex(bx(u64t())));
+    let a0 = f.local("a0", Ty::Atomic(bx(u64t())));
+    let om = f.local("om", Ty::Option(bx(shared_mutex.clone())));
+    let oa = f.local("oa", Ty::Option(bx(shared_atomic.clone())));
+    let sm = f.local("sm", shared_mutex.clone());
+    let sa = f.local("sa", shared_atomic.clone());
+    let total = f.local("total", u64t());
+    let counted = f.local("counted", u64t());
+    const TASKS: usize = 4;
+    let mut spawns = Vec::new();
+    let mut joins = Vec::new();
+    for k in 0..TASKS {
+        let cm = f.local(&format!("cm{k}"), shared_mutex.clone());
+        let ca = f.local(&format!("ca{k}"), shared_atomic.clone());
+        let ot = f.local(&format!("ot{k}"), Ty::Option(bx(task.clone())));
+        let h = f.local(&format!("h{k}"), task.clone());
+        let done = f.local(&format!("done{k}"), u64t());
+        spawns.extend([
+            call(Some(cm), clone_mutex, vec![Arg::Shared(pl(sm))]),
+            call(Some(ca), clone_atomic, vec![Arg::Shared(pl(sa))]),
+            st(StmtKind::Spawn { dst: ot, callee: worker, args: vec![mov(cm), mov(ca), n64(1000)] }),
+        ]);
+        joins.push(switch(
+            mov(ot),
+            vec![
+                (Pattern::Some(Some(h)), vec![call(Some(done), join, vec![val(mov(h))])]),
+                (Pattern::None, vec![]),
+            ],
+        ));
+    }
+    let inner = [
+        spawns,
+        joins,
+        vec![
+            st(StmtKind::WithLock { dst: Some(total), mutex: at(sm, vec![Proj::Deref]), callee: get, args: vec![] }),
+            call(Some(counted), load, vec![Arg::Shared(at(sa, vec![Proj::Deref]))]),
+        ],
+        put(total),
+        put(counted),
+        vec![st(StmtKind::Drop { place: pl(sm) }), st(StmtKind::Drop { place: pl(sa) })],
+    ]
+    .concat();
+    let body = vec![
+        call(Some(m0), mutex_new, vec![val(n64(0))]),
+        call(Some(a0), atomic_new, vec![val(n64(0))]),
+        call(Some(om), new_mutex_cell, vec![val(mov(m0))]),
+        call(Some(oa), new_atomic_cell, vec![val(mov(a0))]),
+        switch(
+            mov(om),
+            vec![
+                (
+                    Pattern::Some(Some(sm)),
+                    vec![switch(
+                        mov(oa),
+                        vec![(Pattern::Some(Some(sa)), inner), (Pattern::None, vec![st(StmtKind::Drop { place: pl(sm) })])],
+                    )],
+                ),
+                (Pattern::None, vec![]),
+            ],
+        ),
+    ];
+    main_fn(&mut b, f, body);
+    let program = b.finish();
+    // Sanitizers need deeper task stacks, as in tests/runtime/run.sh.
+    let config = crate::Runtime { workers: 4, task_stack_kib: 1024, max_handles: 65536 };
+    for mode in [Mode::Checked, Mode::Release] {
+        let c = crate::emit::translation_unit_with(&program, mode, &[], None, &config).unwrap();
+        for sanitizer in [Sanitizer::None, Sanitizer::Address, Sanitizer::Thread] {
+            let out = on_runtime(&c, &runtime, sanitizer);
+            assert_eq!(
+                (out.status.code(), String::from_utf8_lossy(&out.stdout).as_ref()),
+                (Some(0), "4000\n4000\n"),
+                "{mode:?} {sanitizer:?}\n{}\n{c}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }
