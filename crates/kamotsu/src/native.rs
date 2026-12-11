@@ -251,19 +251,38 @@ fn needs_scratch(block: &makoto_core::Block) -> bool {
     })
 }
 
-/// Build a proof-admitted executable with runtime safety checks retained.
+/// Build a proof-admitted executable with runtime safety checks retained, with the
+/// manifest's `[runtime]` values (ch. 05 §11.1).
 pub(crate) fn build_checked(verified: &VerifiedPackage<'_>, recipe: &Recipe, out_dir: &Path) -> Result<makoto_cgen::Artifact, Diagnostics> {
-    build_checked_core(verified.program(), &[], recipe, out_dir)
+    build_checked_with(verified.program(), &[], &crate::compiler::runtime_of(verified.package()), recipe, out_dir)
 }
 
-// The compiler also uses this for its own synthetic harnesses over a proved package.
+// The compiler also uses this for its own synthetic harnesses over a proved package. A test
+// suite has no `[runtime]` variant in the back end, so suites run with the default values.
 fn build_checked_core(program: &Program, cases: &[makoto_core::FnId], recipe: &Recipe, out_dir: &Path) -> Result<makoto_cgen::Artifact, Diagnostics> {
+    build_checked_with(program, cases, &makoto_cgen::Runtime::default(), recipe, out_dir)
+}
+
+fn build_checked_with(
+    program: &Program,
+    cases: &[makoto_core::FnId],
+    runtime: &makoto_cgen::Runtime,
+    recipe: &Recipe,
+    out_dir: &Path,
+) -> Result<makoto_cgen::Artifact, Diagnostics> {
     makoto_cgen::check_target(program, recipe.target())?;
-    if program.fns.iter().any(|f| matches!(f.intrinsic, Some(makoto_core::Intrinsic::Host(op)) if op.needs_external_runtime())) {
-        let libraries = host_libraries(makoto_cgen::HostNeeds::of_program(program))?;
-        return makoto_cgen::build_checked_host(program, cases, recipe, &libraries, out_dir);
+    // A 0.1 program needs the host runtime exactly when it calls an external host operation;
+    // a 0.2 program with the `thread` effect needs it too (it starts through `mk_rt_main`).
+    let needs = makoto_cgen::HostNeeds::of_program(program);
+    if needs.runtime() {
+        let libraries = host_libraries(needs)?;
+        return if cases.is_empty() {
+            makoto_cgen::recipe::build_checked_host_with_runtime(program, runtime, recipe, &libraries, out_dir)
+        } else {
+            makoto_cgen::build_checked_host(program, cases, recipe, &libraries, out_dir)
+        };
     }
-    let c = if cases.is_empty() { makoto_cgen::emit_c(program, Mode::Checked)? } else { makoto_cgen::emit_test_suite(program, cases)? };
+    let c = if cases.is_empty() { makoto_cgen::emit_c_with_runtime(program, Mode::Checked, runtime)? } else { makoto_cgen::emit_test_suite(program, cases)? };
     makoto_cgen::build(&c, recipe, out_dir)
 }
 

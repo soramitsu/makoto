@@ -51,9 +51,12 @@ use std::path::{Path, PathBuf};
 /// runtime inputs of the recipe the artifact links, ascending by id. A verifier regenerates
 /// them from its own recipe at step 4.
 ///
-/// The measurement belongs to the host runtime (`makoto_cgen::HostLibraries::
-/// runtime_components`, lane L10b). Until that runtime is in this tree there is no measured
-/// component to list, so the list is empty; the call site and the comparison are final.
+/// The list is `makoto_cgen::HostLibraries::runtime_components()` of the host libraries the
+/// release build measured and linked (`HostNeeds::of_program`, then `native::host_libraries`).
+/// No release links the host runtime yet: a release builds under the closed recipe, which
+/// refuses a program that needs the runtime, and whether a release may link it is an open
+/// owner decision. Until then no released artifact has a component to list, so the list is
+/// empty; the call site and the comparison are final.
 pub(crate) fn runtime_components(pkg: &Package) -> Vec<ofuda::ofuda::RuntimeComponent> {
     let _ = pkg;
     Vec::new()

@@ -213,8 +213,23 @@ fn host_needs(graph: &Graph) -> HostNeeds {
             let bytes = node.snapshot.get(path).expect("path from the same immutable snapshot");
             needs = needs.with(source_host_needs(bytes));
         }
+        needs = needs.with(manifest_host_needs(&node.manifest));
     }
     needs
+}
+
+/// [0.2] What a package's grant requires of a checked host build before its source is
+/// compiled: a package granted `thread` may start tasks, and a program that does starts
+/// through the host runtime (`HostNeeds::thread`). Every function is checked under the
+/// grant of its own package, so a program that uses `thread` has such a package in its
+/// graph; a grant that no reachable code uses binds the runtime's units needlessly, never
+/// too few. A 0.1 manifest cannot grant `thread`, so a 0.1 plan is unchanged.
+fn manifest_host_needs(manifest: &ofuda::Manifest) -> HostNeeds {
+    if manifest.capabilities.contains(&ofuda::Capability::Thread) {
+        HostNeeds::thread()
+    } else {
+        HostNeeds::default()
+    }
 }
 
 /// The measured identity of the Lean kernel (`identity::locate`), as an Ofuda records it.
@@ -585,6 +600,24 @@ impl PlanInputs {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_granted_thread_binds_the_runtime_units() {
+        let manifest = |toolchain: &str, caps: &str| {
+            let text = format!(
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\n{toolchain}\n\n[dependencies]\n\n\
+                 [verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\n\
+                 functional_correctness = \"required\"\nconcurrency_safety = \"required\"\n\n[capabilities]\n{caps}"
+            );
+            ofuda::parse_manifest(&text, makoto_base::FileId(0)).unwrap_or_else(|d| panic!("{:?}", d.iter().map(|x| x.message.clone()).collect::<Vec<_>>()))
+        };
+        let v01 = "makoto = \"0.1.0\"";
+        let v02 = "makoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"";
+        assert_eq!(manifest_host_needs(&manifest(v01, "io = true\n")), HostNeeds::default());
+        assert_eq!(manifest_host_needs(&manifest(v02, "io = true\nalloc = true\n")), HostNeeds::default());
+        assert_eq!(manifest_host_needs(&manifest(v02, "alloc = true\nthread = true\n")), HostNeeds::thread());
+        assert!(HostNeeds::thread().runtime());
+    }
 
     pub(crate) fn sample() -> PlanRecord {
         let file = |text: &str| digest(DigestKind::Source, text.as_bytes());
