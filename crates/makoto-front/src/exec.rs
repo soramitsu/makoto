@@ -831,7 +831,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             self.err(codes::BAD_PROJECTION, span, "array elements are scalars and cannot be indexed");
             return Err(());
         }
+        let before = self.log.len();
         let Some(io) = self.exec_operand_at(index, &Ty::Int(IntTy::Usize))? else { return Ok(None) };
+        if self.env.v02() {
+            self.index_reads.extend(before..self.log.len());
+        }
         let t = self.temp(Ty::Int(IntTy::Usize), index.span);
         self.emit(StmtKind::BoundsCheck { dst: t, index: io, place: px.place.clone() }, span);
         px.place.proj.push(Proj::Index(t));

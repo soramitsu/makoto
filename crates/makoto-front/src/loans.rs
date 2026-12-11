@@ -77,6 +77,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 }
             };
             let usize_t = Ty::Int(IntTy::Usize);
+            let before = self.log.len();
             let lo_op = match lo {
                 Some(e) => match self.exec_operand_at(e, &usize_t)? {
                     Some(o) => o,
@@ -95,6 +96,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     Operand::Copy(t)
                 }
             };
+            self.index_reads.extend(before..self.log.len());
             let lo_dst = self.temp(usize_t.clone(), a.expr.span);
             let hi_dst = self.temp(usize_t, a.expr.span);
             self.emit(StmtKind::RangeCheck { place: px.place.clone(), lo: lo_op, hi: hi_op, lo_dst, hi_dst }, a.expr.span);
@@ -134,6 +136,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
             for (j, b) in accesses.iter().enumerate() {
                 if i == j || a.root != b.root {
+                    continue;
+                }
+                // A read inside an index or bound happens before every loan of the list.
+                if b.kind == Acc::Read && self.index_reads.contains(&(start + j)) {
                     continue;
                 }
                 let conflict = match a.kind {

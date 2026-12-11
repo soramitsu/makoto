@@ -115,6 +115,10 @@ pub(crate) struct ItemCx<'e, 'a> {
     /// [0.2] The projections of the place behind an entry of `log` (by index), for path
     /// exclusion (ch. 01 §8.10). An entry without one covers its whole root.
     pub paths: BTreeMap<usize, Vec<Proj>>,
+    /// [0.2] The entries of `log` made while evaluating an index or subslice bound of a place:
+    /// indices are evaluated before any loan of the argument list is taken (ch. 01 §8.10), so
+    /// their reads do not conflict with those loans.
+    pub index_reads: BTreeSet<usize>,
 }
 
 pub(crate) type R<T> = Result<T, ()>;
@@ -140,6 +144,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             loops: Vec::new(),
             loop_lent: Vec::new(),
             paths: BTreeMap::new(),
+            index_reads: BTreeSet::new(),
         }
     }
 
