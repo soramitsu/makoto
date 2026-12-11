@@ -135,6 +135,82 @@ pub fn intrinsic_func(i: Intrinsic) -> Func {
     }
 }
 
+/// [0.2] The `Func` record of an intrinsic at the type arguments `args`, without its contract
+/// (`kotowari/03-core.md` §6.2): module `@builtin`, public, not a test, `Span::DUMMY`, no body,
+/// no clauses, not partial.
+///
+/// - `Heap` and `Sync` families: the record of one instantiation, named `<op><T,…>`
+///   ([`makoto_core::names::instance_name_of`]), with the parameters of
+///   [`HeapOp::signature`] / [`SyncOp::signature`] (locals `0..n`, origin
+///   `Source { name, shadow: 0 }` with the schema's parameter names) and the family's effect.
+/// - `Host`: the 0.2 form of a host record, which is charged to the operation's effect of
+///   ch. 01 §8.11 (none for `os_wipe` and the crypto operations) instead of `io`. Parameters are
+///   named `arg0`, `arg1`, … as in the 0.1 form. `args` must be empty.
+/// - the console records: [`intrinsic_func`]; `args` must be empty.
+///
+/// The front end adds the trusted contract from `std::intrinsics` as clauses with origin
+/// [`ClauseOrigin::Intrinsic`]. `None` when `args` does not fit the operation.
+pub fn intrinsic_record(p: &Program, i: Intrinsic, args: &[Ty]) -> Option<Func> {
+    let (name, sig_params, ret, effects) = match i {
+        Intrinsic::Heap(op) => {
+            let sig = op.signature(args)?;
+            let params: Vec<(String, ParamMode, Ty)> =
+                sig.params.into_iter().map(|x| (x.name.to_string(), x.mode, x.ty)).collect();
+            (names::instance_name_of(p, op.name(), args), params, sig.ret, op.effect().into_iter().collect())
+        }
+        Intrinsic::Sync(op) => {
+            let sig = op.signature(args)?;
+            let params: Vec<(String, ParamMode, Ty)> =
+                sig.params.into_iter().map(|x| (x.name.to_string(), x.mode, x.ty)).collect();
+            (names::instance_name_of(p, op.name(), args), params, sig.ret, op.effect().into_iter().collect())
+        }
+        Intrinsic::Host(op) => {
+            if !args.is_empty() {
+                return None;
+            }
+            let params: Vec<(String, ParamMode, Ty)> = op
+                .params()
+                .iter()
+                .enumerate()
+                .map(|(k, kind)| {
+                    let (mode, ty) = kind.formal();
+                    (format!("arg{k}"), mode, ty)
+                })
+                .collect();
+            (op.name().to_string(), params, op.return_type(), op.effect().into_iter().collect())
+        }
+        _ => return args.is_empty().then(|| intrinsic_func(i)),
+    };
+    let locals = sig_params
+        .iter()
+        .map(|(n, _, ty)| LocalDecl {
+            origin: LocalOrigin::Source { name: n.clone(), shadow: 0 },
+            ty: ty.clone(),
+            ghost: false,
+            mutable: false,
+            span: Span::DUMMY,
+        })
+        .collect();
+    let params = sig_params.iter().enumerate().map(|(k, (_, mode, _))| Param { local: LocalId(k as u32), mode: *mode }).collect();
+    Some(Func {
+        name: QName::new(INTRINSIC_MODULE, name),
+        public: true,
+        test: false,
+        inline_always: false,
+        params,
+        ret,
+        locals,
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        decreases: Vec::new(),
+        effects,
+        body: None,
+        intrinsic: Some(i),
+        partial: false,
+        span: Span::DUMMY,
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
 // Program
 
@@ -208,6 +284,53 @@ impl ProgramBuilder {
             span: Span::DUMMY,
         }));
         TypeId(self.program.types.len() as u32 - 1)
+    }
+
+    /// [0.2] A struct with the 0.2 attributes: `#[linear]` and the construct it was generated
+    /// from (`origin`).
+    pub fn add_struct_02(
+        &mut self,
+        module: &str,
+        name: &str,
+        fields: &[(&str, Ty)],
+        copy: bool,
+        linear: bool,
+        origin: Option<TypeOrigin>,
+    ) -> TypeId {
+        let id = self.add_struct(module, name, fields, copy);
+        if let TypeDef::Struct(s) = &mut self.program.types[id.index()] {
+            s.linear = linear;
+            s.origin = origin;
+        }
+        id
+    }
+
+    /// [0.2] An enum whose variants may carry payloads: one `(name, field types)` per variant.
+    /// `payloads` is stored empty when every variant is fieldless (the canonical form).
+    pub fn add_payload_enum(&mut self, module: &str, name: &str, variants: &[(&str, Vec<Ty>)]) -> TypeId {
+        let payloads: Vec<Vec<Ty>> = variants.iter().map(|(_, p)| p.clone()).collect();
+        let all_empty = payloads.iter().all(Vec::is_empty);
+        self.program.types.push(TypeDef::Enum(EnumDef {
+            name: QName::new(module, name),
+            variants: variants.iter().map(|(v, _)| v.to_string()).collect(),
+            payloads: if all_empty { Vec::new() } else { payloads },
+            origin: None,
+            span: Span::DUMMY,
+        }));
+        TypeId(self.program.types.len() as u32 - 1)
+    }
+
+    /// [0.2] Append the contract-free record of an intrinsic instantiation
+    /// ([`intrinsic_record`]) and return its index. Records of the polymorphic families and of
+    /// 0.2 host operations follow the user functions, ordered by name (ch. 03 §6.2): add them
+    /// last, in that order.
+    ///
+    /// # Panics
+    ///
+    /// When `args` does not fit the operation.
+    pub fn add_intrinsic_record(&mut self, i: Intrinsic, args: &[Ty]) -> FnId {
+        let f = intrinsic_record(&self.program, i, args).expect("type arguments fit the intrinsic");
+        self.add_fn(f)
     }
 
     /// `type name = base where pred;` — build `pred` over [`s_self`]`(base)`.
@@ -542,6 +665,7 @@ pub struct FnBuilder {
     ensures: Vec<Clause>,
     decreases: Vec<Spec>,
     effects: Vec<Effect>,
+    partial: bool,
 }
 
 impl Deref for FnBuilder {
@@ -570,11 +694,18 @@ impl FnBuilder {
             ensures: Vec::new(),
             decreases: Vec::new(),
             effects: Vec::new(),
+            partial: false,
         }
     }
 
     pub fn public(&mut self) -> &mut Self {
         self.public = true;
+        self
+    }
+
+    /// [0.2] Mark as `#[partial]`: termination is not claimed, and `decreases` may be omitted.
+    pub fn partial(&mut self) -> &mut Self {
+        self.partial = true;
         self
     }
 
@@ -653,7 +784,7 @@ impl FnBuilder {
             effects: self.effects,
             body: Some(body),
             intrinsic: None,
-            partial: false,
+            partial: self.partial,
             span: Span::DUMMY,
         }
     }
@@ -1036,6 +1167,50 @@ pub fn pl_index(base: Place, idx: LocalId) -> Place {
     p
 }
 
+/// [0.2] `base.*`: the payload of a `Box` or `Shared` place.
+pub fn pl_deref(base: Place) -> Place {
+    let mut p = base;
+    p.proj.push(Proj::Deref);
+    p
+}
+
+/// [0.2] `base.<variant k>.field`: payload field `field` of variant `k` (valid under a
+/// dominating `VariantCheck` of `base`).
+pub fn pl_payload(base: Place, k: u32, field: u32) -> Place {
+    let mut p = base;
+    p.proj.push(Proj::Variant(k));
+    p.proj.push(Proj::Field(field));
+    p
+}
+
+/// [0.2] `base[lo..hi]` at the checked range ends of a `RangeCheck` of `base`.
+pub fn pl_range(base: Place, lo: LocalId, hi: LocalId) -> Place {
+    let mut p = base;
+    p.proj.push(Proj::Range(lo, hi));
+    p
+}
+
+/// A 128-bit (or any) integer constant given exactly.
+pub fn cint_big(v: &num_bigint::BigInt, ty: IntTy) -> Operand {
+    assert!(ty.contains_big(v), "constant {v} out of range of {ty}");
+    Operand::Const(ConstVal::Int { value: v.to_string(), ty })
+}
+
+/// [0.2] Variant `index` of enum `ty` with payload operands.
+pub fn variant(ty: TypeId, index: u32, fields: Vec<Operand>) -> Rvalue {
+    Rvalue::Variant { ty, index, fields }
+}
+
+/// [0.2] The variant index of the enum or `Option` at `place` (type `u32`).
+pub fn tag(place: Place) -> Rvalue {
+    Rvalue::Tag(place)
+}
+
+/// [0.2] The payload of the `Box` local `b`, which is moved.
+pub fn unbox(b: LocalId) -> Rvalue {
+    Rvalue::Unbox(Operand::Move(b))
+}
+
 pub fn use_(o: Operand) -> Rvalue {
     Rvalue::Use(o)
 }
@@ -1130,6 +1305,41 @@ pub fn ret_unit() -> Stmt {
 
 pub fn unreachable() -> Stmt {
     stmt(StmtKind::Unreachable)
+}
+
+/// [0.2] `break` out of the `depth`-th enclosing loop (0 = innermost).
+pub fn break_(depth: u32) -> Stmt {
+    stmt(StmtKind::Break { depth })
+}
+
+/// [0.2] `continue` with the `depth`-th enclosing loop (0 = innermost).
+pub fn continue_(depth: u32) -> Stmt {
+    stmt(StmtKind::Continue { depth })
+}
+
+/// [0.2] Fault with class `variant` unless `place` holds variant `variant`.
+pub fn variant_check(place: Place, variant: u32) -> Stmt {
+    stmt(StmtKind::VariantCheck { place, variant })
+}
+
+/// [0.2] Check `lo <= hi <= len(place)` and bind the checked range ends `lo_dst`, `hi_dst`.
+pub fn range_check(place: Place, lo: Operand, hi: Operand, lo_dst: LocalId, hi_dst: LocalId) -> Stmt {
+    stmt(StmtKind::RangeCheck { place, lo, hi, lo_dst, hi_dst })
+}
+
+/// [0.2] Release the value at `place` and leave it uninitialised.
+pub fn drop_(place: Place) -> Stmt {
+    stmt(StmtKind::Drop { place })
+}
+
+/// [0.2] Start a task running `callee(args…)`; `dst` has type `Option<Task<R>>`.
+pub fn spawn(dst: LocalId, callee: FnId, args: Vec<Operand>) -> Stmt {
+    stmt(StmtKind::Spawn { dst, callee, args })
+}
+
+/// [0.2] Run `callee(&mut content, args…)` under the mutex at `mutex`.
+pub fn with_lock(dst: Option<LocalId>, mutex: Place, callee: FnId, args: Vec<Arg>) -> Stmt {
+    stmt(StmtKind::WithLock { dst, mutex, callee, args })
 }
 
 /// A ghost statement in an executable block.

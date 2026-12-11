@@ -33,14 +33,34 @@ pub fn pretty(p: &Program) -> String {
         let _ = write!(out, "type #{i} ");
         match t {
             TypeDef::Struct(s) => {
-                let _ = write!(out, "struct {}{} {{", s.name, if s.copy { " copy" } else { "" });
+                let _ = write!(
+                    out,
+                    "struct {}{}{}{} {{",
+                    s.name,
+                    if s.copy { " copy" } else { "" },
+                    if s.linear { " linear" } else { "" },
+                    type_origin(s.origin)
+                );
                 for (k, fd) in s.fields.iter().enumerate() {
                     let _ = write!(out, "{} {}: {}", if k == 0 { "" } else { "," }, fd.name, ty(p, &fd.ty));
                 }
                 out.push_str(if s.fields.is_empty() { "}\n" } else { " }\n" });
             }
             TypeDef::Enum(e) => {
-                let _ = writeln!(out, "enum {} {{ {} }}", e.name, e.variants.join(", "));
+                // A fieldless variant prints as its bare name, so a 0.1 enum prints as before.
+                let vs: Vec<String> = e
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(k, v)| match e.payload(k as u32) {
+                        [] => v.clone(),
+                        fs => {
+                            let fs: Vec<String> = fs.iter().map(|t| ty(p, t)).collect();
+                            format!("{v}({})", fs.join(", "))
+                        }
+                    })
+                    .collect();
+                let _ = writeln!(out, "enum {}{} {{ {} }}", e.name, type_origin(e.origin), vs.join(", "));
             }
             TypeDef::Refine(r) => {
                 let _ = writeln!(
@@ -125,6 +145,17 @@ pub fn pretty(p: &Program) -> String {
     out
 }
 
+/// The ` [origin]` marker of a generated type; empty for a declared one.
+fn type_origin(o: Option<TypeOrigin>) -> &'static str {
+    match o {
+        None => "",
+        Some(TypeOrigin::Tuple) => " [tuple]",
+        Some(TypeOrigin::Closure) => " [closure]",
+        Some(TypeOrigin::FnType) => " [fn type]",
+        Some(TypeOrigin::Instance) => " [instance]",
+    }
+}
+
 fn vis(public: bool) -> &'static str {
     if public {
         "pub "
@@ -153,6 +184,9 @@ fn func(out: &mut String, p: &Program, id: FnId, f: &Func) {
     }
     if f.inline_always {
         flags.push("inline(always)".to_string());
+    }
+    if f.partial {
+        flags.push("partial".to_string());
     }
     if let Some(i) = f.intrinsic {
         flags.push(format!("intrinsic {i:?}"));
@@ -321,14 +355,37 @@ fn stmt_line(p: &Program, locals: &[LocalDecl], s: &Stmt) -> String {
         },
         StmtKind::Unreachable => "unreachable".to_string(),
         StmtKind::Ghost(k) => format!("ghost {}", ghost_line(p, locals, k)),
-        // [0.2] Placeholders until the printer covers the 0.2 statements (plan lane L5).
-        StmtKind::Break { .. }
-        | StmtKind::Continue { .. }
-        | StmtKind::VariantCheck { .. }
-        | StmtKind::RangeCheck { .. }
-        | StmtKind::Drop { .. }
-        | StmtKind::Spawn { .. }
-        | StmtKind::WithLock { .. } => format!("[0.2] {} …", s.kind.kind_name()),
+        StmtKind::Break { depth } => format!("break {depth}"),
+        StmtKind::Continue { depth } => format!("continue {depth}"),
+        StmtKind::VariantCheck { place: pl, variant } => {
+            let shown = match place_ty(p, locals, pl) {
+                Some(t) => variant_label(p, &t, *variant),
+                None => format!("variant {variant}"),
+            };
+            format!("variant_check({} is {shown})", place(p, locals, pl))
+        }
+        StmtKind::RangeCheck { place: pl, lo, hi, lo_dst, hi_dst } => format!(
+            "let ({}, {}) = range_check({} <= {} <= len({}))",
+            local(locals, *lo_dst),
+            local(locals, *hi_dst),
+            operand(locals, lo),
+            operand(locals, hi),
+            place(p, locals, pl)
+        ),
+        StmtKind::Drop { place: pl } => format!("drop {}", place(p, locals, pl)),
+        StmtKind::Spawn { dst, callee, args } => {
+            let parts: Vec<String> = args.iter().map(|a| operand(locals, a)).collect();
+            format!("let {} = spawn {}({})", local(locals, *dst), fn_name(p, *callee), parts.join(", "))
+        }
+        StmtKind::WithLock { dst, mutex, callee, args } => {
+            let mut parts = vec![format!("&mut lock {}", place(p, locals, mutex))];
+            parts.extend(args.iter().map(|a| arg(p, locals, a)));
+            let call = format!("with_lock {}({})", fn_name(p, *callee), parts.join(", "));
+            match dst {
+                Some(d) => format!("let {} = {call}", local(locals, *d)),
+                None => call,
+            }
+        }
     }
 }
 
@@ -551,8 +608,23 @@ fn const_val(c: &ConstVal) -> String {
     }
 }
 
+/// `t` without refinements.
+fn strip<'t>(p: &'t Program, t: &'t Ty) -> &'t Ty {
+    let mut t = t;
+    for _ in 0..=p.types.len() {
+        match t {
+            Ty::Refined(id) => match p.types.get(id.index()) {
+                Some(TypeDef::Refine(r)) => t = &r.base,
+                _ => return t,
+            },
+            _ => return t,
+        }
+    }
+    t
+}
+
 fn field_name(p: &Program, struct_ty: &Ty, i: u32) -> String {
-    if let Ty::Struct(id) = struct_ty {
+    if let Ty::Struct(id) = strip(p, struct_ty) {
         if let Some(TypeDef::Struct(s)) = p.types.get(id.index()) {
             if let Some(f) = s.fields.get(i as usize) {
                 return f.name.clone();
@@ -563,7 +635,7 @@ fn field_name(p: &Program, struct_ty: &Ty, i: u32) -> String {
 }
 
 fn field_ty(p: &Program, struct_ty: &Ty, i: u32) -> Option<Ty> {
-    if let Ty::Struct(id) = struct_ty {
+    if let Ty::Struct(id) = strip(p, struct_ty) {
         if let Some(TypeDef::Struct(s)) = p.types.get(id.index()) {
             return s.fields.get(i as usize).map(|f| f.ty.clone());
         }
@@ -571,39 +643,146 @@ fn field_ty(p: &Program, struct_ty: &Ty, i: u32) -> Option<Ty> {
     None
 }
 
-/// A place, with field names where they can be resolved.
+/// The payload field types of variant `k` of an enum or `Option` type.
+fn payload_tys(p: &Program, t: &Ty, k: u32) -> Option<Vec<Ty>> {
+    match strip(p, t) {
+        Ty::Option(x) => match k {
+            0 => Some(Vec::new()),
+            1 => Some(vec![(**x).clone()]),
+            _ => None,
+        },
+        Ty::Enum(id) => match p.types.get(id.index()) {
+            Some(TypeDef::Enum(e)) if (k as usize) < e.variants.len() => Some(e.payload(k).to_vec()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The name of variant `k` of an enum (`E::V`) or `Option` (`None`, `Some`) type.
+fn variant_label(p: &Program, t: &Ty, k: u32) -> String {
+    match strip(p, t) {
+        Ty::Option(_) => match k {
+            0 => "None".into(),
+            1 => "Some".into(),
+            _ => format!("Option::?{k}"),
+        },
+        Ty::Enum(id) => variant_name(p, *id, k),
+        _ => format!("variant {k}"),
+    }
+}
+
+/// The short name of variant `k` (`V`, `None`, `Some`), for a projection.
+fn variant_short(p: &Program, t: &Ty, k: u32) -> String {
+    match strip(p, t) {
+        Ty::Enum(id) => match p.types.get(id.index()) {
+            Some(TypeDef::Enum(e)) => e.variants.get(k as usize).cloned().unwrap_or_else(|| format!("?{k}")),
+            _ => format!("?{k}"),
+        },
+        other => variant_label(p, other, k),
+    }
+}
+
+/// What a place prefix denotes while it is rendered: a value of a type, or the payload record
+/// of one variant after `Proj::Variant`.
+enum Cur {
+    Ty(Ty),
+    Payload(Vec<Ty>),
+    Unknown,
+}
+
+fn place_cur(p: &Program, locals: &[LocalDecl], pl: &Place, mut out: Option<&mut String>) -> Cur {
+    let mut cur = match locals.get(pl.local.index()) {
+        Some(d) => Cur::Ty(d.ty.clone()),
+        None => Cur::Unknown,
+    };
+    for pr in &pl.proj {
+        cur = match (pr, cur) {
+            (Proj::Field(i), Cur::Payload(fs)) => {
+                if let Some(s) = out.as_deref_mut() {
+                    let _ = write!(s, ".{i}");
+                }
+                fs.get(*i as usize).cloned().map_or(Cur::Unknown, Cur::Ty)
+            }
+            (Proj::Field(i), cur) => {
+                let t = match cur {
+                    Cur::Ty(t) => t,
+                    _ => Ty::Unit,
+                };
+                if let Some(s) = out.as_deref_mut() {
+                    let _ = write!(s, ".{}", field_name(p, &t, *i));
+                }
+                field_ty(p, &t, *i).map_or(Cur::Unknown, Cur::Ty)
+            }
+            (Proj::Index(l), cur) => {
+                if let Some(s) = out.as_deref_mut() {
+                    let _ = write!(s, "[{}]", local(locals, *l));
+                }
+                match cur {
+                    Cur::Ty(t) => match strip(p, &t) {
+                        Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e) => Cur::Ty((**e).clone()),
+                        _ => Cur::Unknown,
+                    },
+                    _ => Cur::Unknown,
+                }
+            }
+            (Proj::Deref, cur) => {
+                if let Some(s) = out.as_deref_mut() {
+                    s.push_str(".*");
+                }
+                match cur {
+                    Cur::Ty(t) => match strip(p, &t) {
+                        Ty::Box(x) | Ty::Shared(x) => Cur::Ty((**x).clone()),
+                        _ => Cur::Unknown,
+                    },
+                    _ => Cur::Unknown,
+                }
+            }
+            (Proj::Variant(k), cur) => match cur {
+                Cur::Ty(t) => {
+                    if let Some(s) = out.as_deref_mut() {
+                        let _ = write!(s, ".<{}>", variant_short(p, &t, *k));
+                    }
+                    payload_tys(p, &t, *k).map_or(Cur::Unknown, Cur::Payload)
+                }
+                _ => {
+                    if let Some(s) = out.as_deref_mut() {
+                        let _ = write!(s, ".<?{k}>");
+                    }
+                    Cur::Unknown
+                }
+            },
+            (Proj::Range(lo, hi), cur) => {
+                if let Some(s) = out.as_deref_mut() {
+                    let _ = write!(s, "[{}..{}]", local(locals, *lo), local(locals, *hi));
+                }
+                match cur {
+                    Cur::Ty(t) => match strip(p, &t) {
+                        Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e) => Cur::Ty(Ty::Slice(e.clone())),
+                        _ => Cur::Unknown,
+                    },
+                    _ => Cur::Unknown,
+                }
+            }
+        };
+    }
+    cur
+}
+
+/// The type of a place, where the printer can resolve it.
+fn place_ty(p: &Program, locals: &[LocalDecl], pl: &Place) -> Option<Ty> {
+    match place_cur(p, locals, pl, None) {
+        Cur::Ty(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// A place, with field and variant names where they can be resolved: `x.f`, `a[i]`,
+/// [0.2] `b.*` (through a `Box` or `Shared`), `e.<V>.0` (payload field 0 of variant `V`),
+/// `v[lo..hi]`.
 pub fn place(p: &Program, locals: &[LocalDecl], pl: &Place) -> String {
     let mut s = local(locals, pl.local);
-    let mut cur: Option<Ty> = locals.get(pl.local.index()).map(|d| d.ty.clone());
-    for pr in &pl.proj {
-        match pr {
-            Proj::Field(i) => {
-                let t = cur.clone().unwrap_or(Ty::Unit);
-                let _ = write!(s, ".{}", field_name(p, &t, *i));
-                cur = field_ty(p, &t, *i);
-            }
-            Proj::Index(l) => {
-                let _ = write!(s, "[{}]", local(locals, *l));
-                cur = match cur {
-                    Some(Ty::Array(e, _)) | Some(Ty::Slice(e)) => Some(*e),
-                    _ => None,
-                };
-            }
-            // [0.2] Placeholders until the printer covers the 0.2 projections (plan lane L5).
-            Proj::Deref => {
-                s.push_str(".[0.2 deref]");
-                cur = None;
-            }
-            Proj::Variant(k) => {
-                let _ = write!(s, ".[0.2 variant {k}]");
-                cur = None;
-            }
-            Proj::Range(lo, hi) => {
-                let _ = write!(s, "[{}..{}]", local(locals, *lo), local(locals, *hi));
-                cur = None;
-            }
-        }
-    }
+    place_cur(p, locals, pl, Some(&mut s));
     s
 }
 
@@ -613,7 +792,7 @@ fn arg(p: &Program, locals: &[LocalDecl], a: &Arg) -> String {
         Arg::Value(o) => operand(locals, o),
         Arg::Shared(pl) => format!("&{}", place(p, locals, pl)),
         Arg::Mut(pl) => format!("&mut {}", place(p, locals, pl)),
-        Arg::Const(n) => format!("&[0.2 const {n}]"),
+        Arg::Const(n) => format!("&const {}", const_name(p, *n)),
     }
 }
 
@@ -639,6 +818,14 @@ fn binop(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+    }
+}
+
+/// The name of package constant `n` (`&const` arguments).
+fn const_name(p: &Program, n: u32) -> String {
+    match p.consts.get(n as usize) {
+        Some(c) => c.name.to_string(),
+        None => format!("?const#{n}"),
     }
 }
 
@@ -688,13 +875,12 @@ pub fn rvalue(p: &Program, locals: &[LocalDecl], rv: &Rvalue) -> String {
         Rvalue::Some(o) => format!("Some({})", op(o)),
         Rvalue::None => "None".into(),
         Rvalue::Variant { ty: t, index, fields } if fields.is_empty() => variant_name(p, *t, *index),
-        // [0.2] Placeholders until the printer covers the 0.2 rvalues (plan lane L5).
         Rvalue::Variant { ty: t, index, fields } => {
             let parts: Vec<String> = fields.iter().map(op).collect();
             format!("{}({})", variant_name(p, *t, *index), parts.join(", "))
         }
-        Rvalue::Tag(pl) => format!("[0.2 tag]({})", place(p, locals, pl)),
-        Rvalue::Unbox(o) => format!("[0.2 unbox]({})", op(o)),
+        Rvalue::Tag(pl) => format!("tag({})", place(p, locals, pl)),
+        Rvalue::Unbox(o) => format!("unbox({})", op(o)),
     }
 }
 
@@ -710,7 +896,7 @@ fn pattern(p: &Program, locals: &[LocalDecl], pat: &Pattern) -> String {
         Pattern::Wildcard => "_".into(),
         Pattern::Bind { variant, binds } => {
             let parts: Vec<String> = binds.iter().map(|b| b.map_or("_".into(), |l| local(locals, l))).collect();
-            format!("[0.2] variant {variant}({})", parts.join(", "))
+            format!("variant {variant}({})", parts.join(", "))
         }
     }
 }
@@ -726,7 +912,7 @@ fn spec_pattern(p: &Program, locals: &[LocalDecl], pat: &SpecPattern) -> String 
         SpecPattern::Wildcard => "_".into(),
         SpecPattern::Bind { variant, binders } => {
             let parts: Vec<String> = binders.iter().map(|b| b.as_ref().map_or("_".into(), |b| binder(p, locals, b))).collect();
-            format!("[0.2] variant {variant}({})", parts.join(", "))
+            format!("variant {variant}({})", parts.join(", "))
         }
     }
 }
@@ -798,8 +984,10 @@ fn collect_binder_names(e: &Spec, names: &mut std::collections::BTreeMap<u32, St
             SpecKind::Forall(bs, _) | SpecKind::Exists(bs, _) => bs.iter().for_each(add),
             SpecKind::Match(_, arms) => {
                 for a in arms {
-                    if let SpecPattern::Some(Some(b)) = &a.pattern {
-                        add(b);
+                    match &a.pattern {
+                        SpecPattern::Some(Some(b)) => add(b),
+                        SpecPattern::Bind { binders, .. } => binders.iter().flatten().for_each(&mut add),
+                        _ => {}
                     }
                 }
             }
@@ -865,20 +1053,17 @@ fn spec_in(p: &Program, locals: &[LocalDecl], names: &std::collections::BTreeMap
         SpecKind::Some(x) => format!("Some({})", s(x)),
         SpecKind::None => "None".into(),
         SpecKind::Variant(t, i, xs) if xs.is_empty() => variant_name(p, *t, *i),
-        // [0.2] Placeholders until the printer covers the 0.2 terms (plan lane L5).
         SpecKind::Variant(t, i, xs) => format!("{}({})", variant_name(p, *t, *i), list(xs)),
-        SpecKind::MapEmpty => "[0.2 Map::empty]()".into(),
-        SpecKind::MapInsert(m, k, v) => format!("[0.2 Map::insert]({}, {}, {})", s(m), s(k), s(v)),
-        SpecKind::MapRemove(m, k) => format!("[0.2 Map::remove]({}, {})", s(m), s(k)),
-        SpecKind::MapGet(m, k) => format!("[0.2 Map::get]({}, {})", s(m), s(k)),
-        SpecKind::MapDom(m) => format!("[0.2 Map::dom]({})", s(m)),
-        SpecKind::SetEmpty => "[0.2 Set::empty]()".into(),
-        SpecKind::SetInsert(m, x) => format!("[0.2 Set::insert]({}, {})", s(m), s(x)),
-        SpecKind::SetRemove(m, x) => format!("[0.2 Set::remove]({}, {})", s(m), s(x)),
-        SpecKind::SetContains(m, x) => format!("[0.2 Set::contains]({}, {})", s(m), s(x)),
-        SpecKind::SetLen(m) => format!("[0.2 Set::len]({})", s(m)),
-        SpecKind::Tag(x) => format!("[0.2 tag]({})", s(x)),
-        SpecKind::Capacity(x) => format!("[0.2 capacity]({})", s(x)),
+        SpecKind::MapEmpty | SpecKind::SetEmpty => format!("{}::empty()", ty(p, &e.ty)),
+        SpecKind::MapInsert(m, k, v) => format!("{}.insert({}, {})", s(m), s(k), s(v)),
+        SpecKind::MapRemove(m, k) | SpecKind::SetRemove(m, k) => format!("{}.remove({})", s(m), s(k)),
+        SpecKind::MapGet(m, k) => format!("{}.get({})", s(m), s(k)),
+        SpecKind::MapDom(m) => format!("{}.dom()", s(m)),
+        SpecKind::SetInsert(m, x) => format!("{}.insert({})", s(m), s(x)),
+        SpecKind::SetContains(m, x) => format!("{}.contains({})", s(m), s(x)),
+        SpecKind::SetLen(m) => format!("{}.len()", s(m)),
+        SpecKind::Tag(x) => format!("tag({})", s(x)),
+        SpecKind::Capacity(x) => format!("capacity({})", s(x)),
     }
 }
 

@@ -131,10 +131,11 @@ fn slice_outside_reference_parameter() {
 }
 
 #[test]
-fn array_of_non_scalars_and_oversized_arrays() {
+fn array_of_slices_and_oversized_arrays() {
+    // [0.2] Elements may have any executable type except a slice.
     rejects(
         &with_fn(Ty::Unit, |_, f| {
-            f.local("x", Ty::Array(Box::new(Ty::Unit), 2));
+            f.local("x", Ty::Array(Box::new(Ty::Slice(Box::new(u8t()))), 2));
             vec![ret_unit()]
         }),
         "E0901",
@@ -176,9 +177,11 @@ fn derive_copy_with_non_copy_field() {
 }
 
 #[test]
-fn option_is_not_a_field_type() {
+fn a_slice_is_not_a_field_type() {
+    // [0.2] Fields may have any executable type except a slice (an `Option` is fine).
     let mut pb = ProgramBuilder::new("t");
     pb.add_struct("main", "S", &[("o", Ty::Option(Box::new(u8t())))], true);
+    pb.add_struct("main", "T", &[("s", Ty::Slice(Box::new(u8t())))], false);
     let main = pb.add_fn(FnBuilder::new("main", "main", Ty::Unit).finish(vec![ret_unit()]));
     pb.set_entry(main);
     rejects(&pb.finish(), "E0901");
@@ -497,7 +500,7 @@ fn mutable_referent_type_is_exact() {
 }
 
 #[test]
-fn elements_are_not_borrowable() {
+fn elements_are_borrowable_only_at_checked_indices() {
     let mut p = samples::faults();
     let main = func_mut(&mut p, "main");
     let body = main.body.as_mut().unwrap();
@@ -517,7 +520,7 @@ fn elements_are_not_borrowable() {
             }
         }
     }
-    rejects(&p, "E0905");
+    rejects(&p, "E0916");
 }
 
 // ---- E0906 writes ----------------------------------------------------------------------------
@@ -916,10 +919,11 @@ fn lift_only_from_machine_integers_and_nat() {
 }
 
 #[test]
-fn byte_strings_only_for_print_str() {
+fn byte_strings_are_byte_arrays_outside_print_str() {
+    // [0.2] A byte string is a `[u8; N]` value (ch. 03 §6.2), so it does not return a `u8`.
     rejects(
         &with_fn(u8t(), |_, _| vec![ret(cbytes(b"x"))]),
-        "E0914",
+        "E0902",
     );
 }
 
