@@ -23,6 +23,8 @@ pub(super) struct Extra {
     /// Read-only constants by `Program.consts` index.
     pub consts: BTreeMap<u32, String>,
     pub heap: bool,
+    /// `mk_vec_grow` is called.
+    pub grow: bool,
     pub intrinsic_fault: bool,
     pub tasks: bool,
     pub locks: bool,
@@ -682,6 +684,7 @@ impl Function<'_, '_> {
                 let p = self.layout.name(&t, span)?;
                 let (_, v) = self.loan_arg(&args[0], span)?;
                 let n = self.value_arg(&args[1], span)?;
+                self.extra.grow = true;
                 self.out.begin("");
                 self.out.line("uint8_t ok;");
                 self.out.line(format!("({v}).ptr = mk_vec_grow(({v}).ptr, ({v}).len, &({v}).cap, {n}, sizeof({p}), _Alignof({p}), &ok);"));

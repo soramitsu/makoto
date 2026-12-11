@@ -172,6 +172,11 @@ pub(crate) fn translation_unit_with(
             "expected package-relative Core file paths",
         ));
     }
+    if let Some(modules) = library {
+        for (_, func) in public_functions(program, modules) {
+            refuse_export(program, func)?;
+        }
+    }
     // [0.2] A program with a 0.2 construct takes the 0.2 paths; every other program is
     // emitted by exactly the 0.1 paths. The release analyses below were qualified for 0.1
     // shapes only and are disabled for 0.2 programs.
@@ -604,7 +609,12 @@ pub(crate) fn translation_unit_with(
     if extra.locks {
         runtime_declarations.push_str(crate::tasks::LOCK_DECLARATIONS);
     }
-    if extra.heap || !glue_prototypes.is_empty() {
+    let mut support = glue_prototypes;
+    support.push_str(&glue_definitions);
+    for thunk in extra.thunks.values() {
+        support.push_str(thunk);
+    }
+    if extra.heap || !support.is_empty() {
         let source = if library.is_some() {
             crate::tasks::HeapSource::Library
         } else if runtime_main {
@@ -612,7 +622,8 @@ pub(crate) fn translation_unit_with(
         } else {
             crate::tasks::HeapSource::Process
         };
-        runtime_declarations.push_str(&crate::tasks::heap_declarations(source));
+        let calls = format!("{support}{}", code.text);
+        runtime_declarations.push_str(&crate::tasks::heap_declarations(source, extra.grow, &calls));
     }
     if extra.intrinsic_fault {
         runtime_declarations.push_str(crate::tasks::INTRINSIC_FAULT);
@@ -621,13 +632,10 @@ pub(crate) fn translation_unit_with(
         runtime_declarations.push_str(constant);
     }
     declarations.insert_str(0, &runtime_declarations);
-    let mut support = glue_prototypes;
-    support.push_str(&glue_definitions);
-    for thunk in extra.thunks.values() {
-        support.push_str(thunk);
-    }
-    let (kernel_prelude, integer_prelude, decimal_prelude) =
+    let (kernel_prelude, mut integer_prelude, decimal_prelude) =
         (kernels.prelude(), integer::prelude(&code.text), decimal.prelude());
+    // [0.2] Empty for every unit without a 128-bit operation.
+    integer_prelude.push_str(&crate::int128::helpers(&code.text));
     let mut sections = vec![
         HEADER,
         &algorithms,
@@ -673,6 +681,36 @@ fn public_functions<'a>(
     program.fns.iter().enumerate().filter(move |(_, f)| {
         f.public && !f.test && f.intrinsic.is_none() && modules.contains(&f.name.module)
     })
+}
+
+/// [0.2] C0722: what `emit-c --library` cannot export (`kotowari/05-toolchain.md` §11.3,
+/// §11.9). Every 0.1 public function passes.
+fn refuse_export(program: &Program, func: &Func) -> GenResult<()> {
+    let runtime_typed = |ty: &Ty| {
+        crate::drop_glue::needs_drop(program, ty)
+            || matches!(ty.base(program), Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_))
+    };
+    let reason = if func.name.name.contains('<') {
+        "a generic function instance"
+    } else if func.partial {
+        "a partial function"
+    } else if func.effects.iter().any(|e| !matches!(e, Effect::Io | Effect::Alloc)) {
+        "a function with an effect other than `io` and `alloc`"
+    } else if func
+        .params
+        .iter()
+        .any(|p| p.mode != ParamMode::Ghost && runtime_typed(&func.locals[p.local.index()].ty))
+        || runtime_typed(&func.ret)
+    {
+        "a function whose parameters or result own heap or runtime storage"
+    } else {
+        return Ok(());
+    };
+    Err(makoto_base::Diagnostic::error(
+        crate::C_REFUSED_EXPORT,
+        func.span,
+        format!("`{}::{}` is {reason}, which a native library cannot export", func.name.module, func.name.name),
+    ))
 }
 
 // Package names can include '-' while C identifiers cannot. Preserve ordinary names
@@ -757,6 +795,7 @@ pub(crate) fn library_header(program: &Program, modules: &BTreeSet<String>) -> G
     let mut layout = Layout::new(program);
     let mut declarations = String::new();
     for (_, func) in public_functions(program, modules) {
+        refuse_export(program, func)?;
         let signature = public_signature(&mut layout, func, &public_symbol(&program.package, &func.name))?;
         writeln!(declarations, "{signature};").expect("String write");
     }

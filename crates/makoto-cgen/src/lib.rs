@@ -104,6 +104,29 @@ pub fn emit_library_pair(program: &Program, mode: Mode, modules: &BTreeSet<Strin
     Ok((source, header))
 }
 
+/// [0.2] Refuse a program that the recipe of `target` cannot build (`kotowari/05-toolchain.md`
+/// §11.6, §11.7). C0721: `thread` or a 0.2 host effect on a target without the Makoto host
+/// runtime (the Windows recipes). C0720 is reserved for a recipe whose C compiler has no
+/// 128-bit integer type; every current recipe has one, and the emitted 128-bit helpers call
+/// no compiler support routine. The build driver calls this before it emits C.
+pub fn check_target(program: &Program, target: Target) -> Result<(), Diagnostics> {
+    use makoto_core::Effect;
+    if matches!(target, Target::Arm64Windows | Target::X86_64Windows) {
+        let runtime = |e: &Effect| matches!(e, Effect::Thread | Effect::Fs | Effect::Net | Effect::Time | Effect::Rand | Effect::Env);
+        if let Some(f) = program.fns.iter().find(|f| f.body.is_some() && f.effects.iter().any(runtime)) {
+            return Err(diagnostics([Diagnostic::error(
+                C_NO_HOST_RUNTIME,
+                f.span,
+                format!(
+                    "`{}::{}` needs the Makoto host runtime, which target {target:?} does not provide",
+                    f.name.module, f.name.name
+                ),
+            )]));
+        }
+    }
+    Ok(())
+}
+
 fn validate_native(validation: Result<(), Vec<Diagnostic>>) -> Result<(), Diagnostics> {
     validation.map_err(|errors| {
         use makoto_validate::validate::{E_CALL_GRAPH, E_TYPE_FORMATION};

@@ -79,12 +79,14 @@ extern void mk_heap_free(void *, uint64_t, uint64_t);
 ";
 
 // The C allocators return storage aligned for every object type of fundamental alignment,
-// which covers every emitted layout (no layout requests an extended alignment).
-const PROCESS_HEAP: &str = r#"static inline void *mk_heap_alloc(uint64_t size, uint64_t align) {
+// which covers every emitted layout (no layout requests an extended alignment). Each
+// function is emitted only when called: an unused `static` function is a warning.
+const PROCESS_ALLOC: &str = r#"static inline void *mk_heap_alloc(uint64_t size, uint64_t align) {
     (void)align;
     return calloc(1, size ? (size_t)size : 1);
 }
-static inline void *mk_heap_realloc(void *p, uint64_t old_size, uint64_t new_size, uint64_t align) {
+"#;
+const PROCESS_REALLOC: &str = r#"static inline void *mk_heap_realloc(void *p, uint64_t old_size, uint64_t new_size, uint64_t align) {
     void *q = mk_heap_alloc(new_size, align);
     if (q && p) {
         memcpy(q, p, (size_t)(old_size < new_size ? old_size : new_size));
@@ -92,23 +94,19 @@ static inline void *mk_heap_realloc(void *p, uint64_t old_size, uint64_t new_siz
     }
     return q;
 }
-static inline void mk_heap_free(void *p, uint64_t size, uint64_t align) {
-    (void)size;
-    (void)align;
-    free(p);
-}
 "#;
-
-const LIBRARY_HEAP: &str = r#"static inline void *mk_heap_alloc(uint64_t size, uint64_t align) {
+const LIBRARY_ALLOC: &str = r#"static inline void *mk_heap_alloc(uint64_t size, uint64_t align) {
     (void)align;
     return malloc(size ? (size_t)size : 1);
 }
-static inline void *mk_heap_realloc(void *p, uint64_t old_size, uint64_t new_size, uint64_t align) {
+"#;
+const LIBRARY_REALLOC: &str = r#"static inline void *mk_heap_realloc(void *p, uint64_t old_size, uint64_t new_size, uint64_t align) {
     (void)old_size;
     (void)align;
     return realloc(p, new_size ? (size_t)new_size : 1);
 }
-static inline void mk_heap_free(void *p, uint64_t size, uint64_t align) {
+"#;
+const C_FREE: &str = r#"static inline void mk_heap_free(void *p, uint64_t size, uint64_t align) {
     (void)size;
     (void)align;
     free(p);
@@ -143,11 +141,34 @@ pub(crate) const INTRINSIC_FAULT: &str = r#"static _Noreturn void mk_intrinsic_f
 }
 "#;
 
-pub(crate) fn heap_declarations(source: HeapSource) -> String {
-    let allocator = match source {
-        HeapSource::Runtime => RUNTIME_HEAP,
-        HeapSource::Process => PROCESS_HEAP,
-        HeapSource::Library => LIBRARY_HEAP,
-    };
-    format!("{allocator}{VEC_GROW}")
+/// The allocator entry points that `body` (the generated functions, glue and thunks) calls,
+/// and the vector growth helper when `grow`.
+pub(crate) fn heap_declarations(source: HeapSource, grow: bool, body: &str) -> String {
+    let realloc = grow || body.contains("mk_heap_realloc(");
+    let alloc = body.contains("mk_heap_alloc(") || (realloc && source == HeapSource::Process);
+    let free = body.contains("mk_heap_free(") || (realloc && source == HeapSource::Process);
+    let mut out = String::new();
+    match source {
+        HeapSource::Runtime => out.push_str(RUNTIME_HEAP),
+        HeapSource::Process | HeapSource::Library => {
+            let (alloc_text, realloc_text) = if source == HeapSource::Process {
+                (PROCESS_ALLOC, PROCESS_REALLOC)
+            } else {
+                (LIBRARY_ALLOC, LIBRARY_REALLOC)
+            };
+            if alloc {
+                out.push_str(alloc_text);
+            }
+            if realloc {
+                out.push_str(realloc_text);
+            }
+            if free {
+                out.push_str(C_FREE);
+            }
+        }
+    }
+    if grow {
+        out.push_str(VEC_GROW);
+    }
+    out
 }

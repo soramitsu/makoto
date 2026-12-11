@@ -3,60 +3,123 @@
 //! Both types live in the unsigned carrier `mk_u128`, as every narrower integer lives in its
 //! unsigned word, so wrapping arithmetic is plain unsigned C arithmetic modulo 2^128. Signed
 //! meaning is given by explicit helpers. Every expression is total, also when its checked
-//! predicate reports a fault. The only identifiers outside the restricted C subset
-//! (`__int128`, `__builtin_mul_overflow` on 128-bit operands) occur in [`PRELUDE`], a fixed
-//! compiler-owned text that the recipe's translation-unit screen strips before it checks
-//! the remaining code (request to L10b: `recipe.rs::check_translation_unit`).
+//! predicate reports a fault. The only identifier outside the restricted C subset, `__int128`,
+//! occurs in [`PRELUDE`], a fixed compiler-owned text that the recipe's translation-unit
+//! screen must strip before it checks the remaining code (request to L10b:
+//! `recipe.rs::check_translation_unit`).
 use crate::integer::Operation;
 use makoto_core::{BinOp, IntTy};
 
-/// Emitted once, before the type definitions, by every unit that stores a 128-bit integer.
+/// Emitted once, after the fixed 0.1 preludes, by every unit that stores a 128-bit integer.
 pub(crate) const PRELUDE: &str = r#"typedef unsigned __int128 mk_u128;
 typedef __int128 mk_s128;
 _Static_assert(sizeof(mk_u128) == 16 && sizeof(mk_s128) == 16, "128-bit integer widths");
-/* Two's complement reading of a carrier without an implementation-defined conversion. */
-static inline mk_s128 mk_w_signed(mk_u128 x) {
-    if (x >> 127) return -(mk_s128)(~x) - 1;
-    return (mk_s128)x;
-}
-static inline int mk_w_add_fails(mk_u128 a, mk_u128 b, int is_signed) {
+"#;
+
+/// Helpers in dependency order, each emitted only when the generated code names it (an
+/// unused `static` function is a warning under the test toolchain's `-Werror`). They use no
+/// identifier outside the restricted subset, and no operation that a C compiler lowers to a
+/// support-library call (128-bit division, overflow-checked 128-bit multiplication), so a
+/// recipe's import allowlist needs no new entry.
+const HELPERS: [(&str, &str); 7] = [
+    (
+        "mk_w_add_fails(",
+        r#"static inline int mk_w_add_fails(mk_u128 a, mk_u128 b, int is_signed) {
     mk_u128 r = a + b;
     if (is_signed) return (((a ^ r) & (b ^ r)) >> 127) != 0;
     return r < a;
 }
-static inline int mk_w_sub_fails(mk_u128 a, mk_u128 b, int is_signed) {
+"#,
+    ),
+    (
+        "mk_w_sub_fails(",
+        r#"static inline int mk_w_sub_fails(mk_u128 a, mk_u128 b, int is_signed) {
     mk_u128 r = a - b;
     if (is_signed) return (((a ^ b) & (a ^ r)) >> 127) != 0;
     return a < b;
 }
+"#,
+    ),
+    (
+        "mk_w_mul_fails(",
+        r#"/* Magnitudes multiplied in 64-bit halves: no compiler support routine is called. */
 static inline int mk_w_mul_fails(mk_u128 a, mk_u128 b, int is_signed) {
-    if (is_signed) {
-        mk_s128 r;
-        return __builtin_mul_overflow(mk_w_signed(a), mk_w_signed(b), &r);
-    }
-    mk_u128 r;
-    return __builtin_mul_overflow(a, b, &r);
+    int negative = 0;
+    if (is_signed && (a >> 127)) { a = (mk_u128)0 - a; negative = !negative; }
+    if (is_signed && (b >> 127)) { b = (mk_u128)0 - b; negative = !negative; }
+    uint64_t ah = (uint64_t)(a >> 64), al = (uint64_t)a, bh = (uint64_t)(b >> 64), bl = (uint64_t)b;
+    if (ah && bh) return 1;
+    mk_u128 cross = (mk_u128)ah * bl + (mk_u128)al * bh;
+    if (cross >> 64) return 1;
+    mk_u128 low = (mk_u128)al * bl;
+    mk_u128 product = (cross << 64) + low;
+    if (product < low) return 1;
+    if (!is_signed) return 0;
+    return product > ((mk_u128)1 << 127) - (mk_u128)(negative ? 0 : 1);
 }
-static inline int mk_w_lt(mk_u128 a, mk_u128 b, int is_signed) {
+"#,
+    ),
+    (
+        "mk_w_lt(",
+        r#"static inline int mk_w_lt(mk_u128 a, mk_u128 b, int is_signed) {
     mk_u128 bias = is_signed ? (mk_u128)1 << 127 : 0;
     return (a ^ bias) < (b ^ bias);
 }
-static inline mk_u128 mk_w_shr(mk_u128 x, uint64_t k, int is_signed) {
+"#,
+    ),
+    (
+        "mk_w_shr(",
+        r#"static inline mk_u128 mk_w_shr(mk_u128 x, uint64_t k, int is_signed) {
     k &= 127U;
     if (!is_signed) return x >> k;
     mk_u128 sign = (mk_u128)1 << 127;
     /* x ^ sign biases the value by 2^127, a multiple of 2^k (see mk_i_shr). */
     return ((x ^ sign) >> k) - (sign >> k);
 }
-static inline mk_u128 mk_w_divrem(mk_u128 a, mk_u128 b, int is_signed, int remainder) {
-    if (b == 0) return 0;
-    if (!is_signed) return remainder ? a % b : a / b;
-    /* MIN / -1 and MIN % -1 are undefined in C. Negation of the carrier wraps. */
-    if (b == ~(mk_u128)0) return remainder ? 0 : (mk_u128)0 - a;
-    mk_s128 n = mk_w_signed(a), d = mk_w_signed(b);
-    return (mk_u128)(remainder ? n % d : n / d);
+"#,
+    ),
+    (
+        "mk_w_udivrem(",
+        r#"/* Restoring division of magnitudes, d != 0: no compiler support routine is called. */
+static inline mk_u128 mk_w_udivrem(mk_u128 n, mk_u128 d, mk_u128 *remainder) {
+    if (d > n) { *remainder = n; return 0; }
+    if (!(n >> 64)) { *remainder = (uint64_t)n % (uint64_t)d; return (uint64_t)n / (uint64_t)d; }
+    mk_u128 q = 0, r = 0;
+    for (int i = 127; i >= 0; --i) {
+        int carry = (int)(r >> 127);
+        r = (r << 1) | ((n >> i) & 1U);
+        if (carry || r >= d) { r -= d; q |= (mk_u128)1 << i; }
+    }
+    *remainder = r;
+    return q;
 }
-"#;
+"#,
+    ),
+    (
+        "mk_w_divrem(",
+        r#"static inline mk_u128 mk_w_divrem(mk_u128 a, mk_u128 b, int is_signed, int remainder) {
+    if (b == 0) return 0;
+    int negative_a = is_signed && (a >> 127), negative_b = is_signed && (b >> 127);
+    mk_u128 r, q = mk_w_udivrem(negative_a ? (mk_u128)0 - a : a, negative_b ? (mk_u128)0 - b : b, &r);
+    /* Truncating division: the remainder takes the dividend's sign. MIN / -1 wraps to MIN. */
+    if (remainder) return negative_a ? (mk_u128)0 - r : r;
+    return negative_a != negative_b ? (mk_u128)0 - q : q;
+}
+"#,
+    ),
+];
+
+/// The helpers that `body` calls, with their dependencies, in definition order.
+pub(crate) fn helpers(body: &str) -> String {
+    let mut needed: Vec<&str> = Vec::new();
+    for &(name, code) in HELPERS.iter().rev() {
+        if body.contains(name) || needed.iter().any(|other| other.contains(name)) {
+            needed.push(code);
+        }
+    }
+    needed.reverse();
+    needed.concat()
+}
 
 const SIGN: &str = "((mk_u128)1 << 127)";
 
@@ -220,6 +283,17 @@ mod tests {
         assert!(literal(IntTy::U128, "-1").is_none());
         assert!(literal(IntTy::I128, &u128::MAX.to_string()).is_none());
         assert!(literal(IntTy::U64, "1").is_none());
+    }
+
+    #[test]
+    fn helpers_are_emitted_with_their_dependencies_only() {
+        assert_eq!(helpers("x = 1;"), "");
+        let div = helpers("x = mk_w_divrem(a, b, 1, 0);");
+        assert!(div.find("mk_w_udivrem(mk_u128 n").unwrap() < div.find("mk_w_divrem(mk_u128 a").unwrap());
+        assert!(!div.contains("mk_w_add_fails"));
+        assert!(!HELPERS.iter().any(|(_, code)| code.contains("__")));
+        // No 128-bit `/` or `%` that would need `__udivti3` and its relatives.
+        assert!(!HELPERS.iter().any(|(_, code)| code.contains("a / b") || code.contains("a % b")));
     }
 
     #[test]
