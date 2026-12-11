@@ -15,8 +15,10 @@ mod counted_calls;
 mod constant_tables;
 mod crc16;
 mod crc_loop;
+mod drop_glue;
 mod emit;
 mod executable_identity;
+mod int128;
 mod integer;
 mod layout;
 mod literal_inputs;
@@ -24,9 +26,11 @@ mod fixed_indices;
 mod host_libraries;
 mod parallel_loops;
 mod predicate_reuse;
+mod profile;
 mod projected_calls;
 mod range_checks;
 mod sha256;
+mod tasks;
 pub mod recipe;
 mod utf8_words;
 mod walk;
@@ -34,6 +38,7 @@ mod walk;
 mod emission_tests;
 
 pub use host_libraries::{HostLibraries, HostLibrary, HostNeeds, HostPrefixes};
+pub use tasks::Runtime;
 pub use recipe::{
     build, build_checked_host, generated_c_digest, Artifact, Recipe, Target, ToolIdentities, ToolIdentity,
 };
@@ -54,12 +59,30 @@ pub enum Mode {
 /// The shared validator establishes the provenance of every checked subscript,
 /// the initialization of slots and the exclusivity of mutable references.
 pub fn emit_c(program: &Program, mode: Mode) -> Result<String, Diagnostics> {
-    emit_program(program, mode, &[])
+    emit_program(program, mode, &[], &Runtime::default())
+}
+
+/// [0.2] As [`emit_c`], with the manifest's `[runtime]` values (`kotowari/05-toolchain.md`
+/// §11.1) compiled into the `main` of a program that runs under the host runtime. Every other
+/// program gets exactly the output of [`emit_c`].
+pub fn emit_c_with_runtime(program: &Program, mode: Mode, runtime: &Runtime) -> Result<String, Diagnostics> {
+    emit_program(program, mode, &[], runtime)
 }
 
 /// Emit one checked test executable. Each invocation runs exactly one parameterless
 /// harness selected by its decimal index, so output, process state and faults stay isolated.
 pub fn emit_test_suite(program: &Program, cases: &[makoto_core::FnId]) -> Result<String, Diagnostics> {
+    emit_test_suite_with_runtime(program, cases, &Runtime::default())
+}
+
+/// [0.2] As [`emit_test_suite`], with the manifest's `[runtime]` values compiled into the
+/// `main` of a suite that runs under the host runtime. Every other suite gets exactly the
+/// output of [`emit_test_suite`].
+pub fn emit_test_suite_with_runtime(
+    program: &Program,
+    cases: &[makoto_core::FnId],
+    runtime: &Runtime,
+) -> Result<String, Diagnostics> {
     if cases.is_empty() || cases.iter().any(|id| {
         program.fns.get(id.index()).is_none_or(|f| {
             !f.params.is_empty() || !f.requires.is_empty() || f.intrinsic.is_some() || f.ret != makoto_core::Ty::Unit
@@ -67,15 +90,15 @@ pub fn emit_test_suite(program: &Program, cases: &[makoto_core::FnId]) -> Result
     }) {
         return Err(diagnostics([bad_core(Span::DUMMY, "expected nonempty list of parameterless unit test harnesses")]));
     }
-    emit_program(program, Mode::Checked, cases)
+    emit_program(program, Mode::Checked, cases, runtime)
 }
 
-fn emit_program(program: &Program, mode: Mode, cases: &[makoto_core::FnId]) -> Result<String, Diagnostics> {
+fn emit_program(program: &Program, mode: Mode, cases: &[makoto_core::FnId], runtime: &Runtime) -> Result<String, Diagnostics> {
     if program.entry.is_none() {
         return Err(diagnostics([unsupported(Span::DUMMY, "library packages")]));
     }
     validate_native(makoto_validate::validate(program))?;
-    emit::translation_unit(program, mode, cases, None).map_err(|error| diagnostics([error]))
+    emit::translation_unit_with(program, mode, cases, None, runtime).map_err(|error| diagnostics([error]))
 }
 
 /// Emit a C11 translation unit or header for the public interface of a proved source library.
@@ -97,6 +120,29 @@ pub fn emit_library_pair(program: &Program, mode: Mode, modules: &BTreeSet<Strin
     let source = emit::translation_unit(program, mode, &[], Some(modules)).map_err(|e| diagnostics([e]))?;
     let header = emit::library_header(program, modules).map_err(|e| diagnostics([e]))?;
     Ok((source, header))
+}
+
+/// [0.2] Refuse a program that the recipe of `target` cannot build (`kotowari/05-toolchain.md`
+/// §11.6, §11.7). C0721: `thread` or a 0.2 host effect on a target without the Makoto host
+/// runtime (the Windows recipes). C0720 is reserved for a recipe whose C compiler has no
+/// 128-bit integer type; every current recipe has one, and the emitted 128-bit helpers call
+/// no compiler support routine. The build driver calls this before it emits C.
+pub fn check_target(program: &Program, target: Target) -> Result<(), Diagnostics> {
+    use makoto_core::Effect;
+    if matches!(target, Target::Arm64Windows | Target::X86_64Windows) {
+        let runtime = |e: &Effect| matches!(e, Effect::Thread | Effect::Fs | Effect::Net | Effect::Time | Effect::Rand | Effect::Env);
+        if let Some(f) = program.fns.iter().find(|f| f.body.is_some() && f.effects.iter().any(runtime)) {
+            return Err(diagnostics([Diagnostic::error(
+                C_NO_HOST_RUNTIME,
+                f.span,
+                format!(
+                    "`{}::{}` needs the Makoto host runtime, which target {target:?} does not provide",
+                    f.name.module, f.name.name
+                ),
+            )]));
+        }
+    }
+    Ok(())
 }
 
 fn validate_native(validation: Result<(), Vec<Diagnostic>>) -> Result<(), Diagnostics> {

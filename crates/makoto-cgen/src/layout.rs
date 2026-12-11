@@ -1,9 +1,21 @@
 //! Target C representations. The definition order follows Core traversal, with each
 //! member's complete type emitted before the aggregate that contains it.
+//!
+//! [0.2] The layouts of `kotowari/05-toolchain.md` §11.6. A heap pointer needs only a
+//! declared pointee, so a type that is recursive through `Box` or `Vec` gets a forward
+//! `typedef struct` at the point where the recursion is found and is then defined with its
+//! tag. Every 0.1 type keeps its 0.1 name and definition text.
 use crate::{bad_core, unsupported, GenResult};
 use makoto_base::Span;
 use makoto_core::{Program, Ty, TypeDef};
 use std::collections::{HashMap, HashSet};
+
+/// The C carrier of `u128` and `i128`. Like every narrower integer, both are stored in an
+/// unsigned carrier of their width; `int128.rs` gives the signed meaning.
+pub(crate) const WIDE: &str = "mk_u128";
+
+/// The runtime lock word of `rt_abi.h` (plan §1.7). Zero is unlocked.
+const LOCK: &str = "typedef struct { uint32_t word; } mk_lock;\n_Static_assert(sizeof(mk_lock) == 4, \"mk_lock layout\");\n";
 
 pub(crate) struct Layout<'a> {
     program: &'a Program,
@@ -12,8 +24,17 @@ pub(crate) struct Layout<'a> {
     active: HashSet<Ty>,
     defined: HashSet<String>,
     equalities: HashSet<String>,
+    /// [0.2] Nominal types declared with a forward `typedef struct` because a heap pointer
+    /// reached them during their own definition.
+    tagged: HashSet<String>,
     pub definitions: String,
     pub helpers: String,
+    /// [0.2] A 128-bit integer occurs, so the unit needs `INT128_PRELUDE`.
+    pub wide: bool,
+    /// [0.2] An `Atomic` cell or a `Shared` count occurs, so the unit needs `ATOMIC_PRELUDE`.
+    pub atomics: bool,
+    /// [0.2] Exclusive reference parameters are declared `restrict` (0.2 programs only).
+    pub restrict: bool,
 }
 
 impl<'a> Layout<'a> {
@@ -24,9 +45,17 @@ impl<'a> Layout<'a> {
             active: HashSet::new(),
             defined: HashSet::new(),
             equalities: HashSet::new(),
+            tagged: HashSet::new(),
             definitions: String::new(),
             helpers: String::new(),
+            wide: false,
+            atomics: false,
+            restrict: false,
         }
+    }
+
+    pub fn program(&self) -> &'a Program {
+        self.program
     }
 
     pub fn name(&mut self, ty: &Ty, span: Span) -> GenResult<String> {
@@ -36,6 +65,14 @@ impl<'a> Layout<'a> {
         if !self.active.insert(ty.clone()) {
             return Err(bad_core(span, "recursive by-value layout"));
         }
+        let result = self.define(ty, span);
+        self.active.remove(ty);
+        let name = result?;
+        self.names.insert(ty.clone(), name.clone());
+        Ok(name)
+    }
+
+    fn define(&mut self, ty: &Ty, span: Span) -> GenResult<String> {
         let (name, members, assertion) = match ty {
             Ty::Unit => (
                 "mk_unit".to_owned(),
@@ -43,13 +80,21 @@ impl<'a> Layout<'a> {
                 "sizeof(mk_unit) == 1".to_owned(),
             ),
             Ty::Bool => ("uint8_t".to_owned(), String::new(), String::new()),
-            Ty::Int(t) if t.is_wide() => return Err(unsupported(span, "128-bit integers")),
+            Ty::Int(t) if t.is_wide() => {
+                self.wide = true;
+                return Ok(WIDE.to_owned());
+            }
             Ty::Int(t) => (format!("uint{}_t", t.bits()), String::new(), String::new()),
             Ty::Refined(id) => {
                 let Some(TypeDef::Refine(r)) = self.program.types.get(id.index()) else {
                     return Err(bad_core(span, "unknown refinement type"));
                 };
-                let base = self.scalar_name(&r.base, span)?;
+                // [0.2] A refinement of an aggregate or slice shares its base's layout.
+                let base = if r.base.is_scalar(self.program) {
+                    self.scalar_name(&r.base, span)?
+                } else {
+                    self.name(&r.base, span)?
+                };
                 (base, String::new(), String::new())
             }
             Ty::Enum(id) => {
@@ -59,12 +104,28 @@ impl<'a> Layout<'a> {
                 if e.variants.is_empty() {
                     return Err(unsupported(span, "empty enums"));
                 }
-                if e.has_payloads() {
-                    return Err(unsupported(span, "enums with payloads"));
-                }
                 let name = format!("mk_e{}", id.0);
-                let check = format!("offsetof({name}, tag) == 0 && sizeof({name}) == 4");
-                (name, "uint32_t tag;".to_owned(), check)
+                if e.has_payloads() {
+                    if e.payloads.len() != e.variants.len() {
+                        return Err(bad_core(e.span, "enum payload lists differ from its variants"));
+                    }
+                    let mut arms = Vec::new();
+                    for (k, payload) in e.payloads.iter().enumerate() {
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        let mut fields = Vec::new();
+                        for (i, field) in payload.iter().enumerate() {
+                            fields.push(format!("{} f{i};", self.member(field, e.span)?));
+                        }
+                        arms.push(format!("struct {{ {} }} v{k};", fields.join(" ")));
+                    }
+                    let check = format!("offsetof({name}, tag) == 0");
+                    (name, format!("uint32_t tag; union {{ {} }} u;", arms.join(" ")), check)
+                } else {
+                    let check = format!("offsetof({name}, tag) == 0 && sizeof({name}) == 4");
+                    (name, "uint32_t tag;".to_owned(), check)
+                }
             }
             Ty::Struct(id) => {
                 let Some(TypeDef::Struct(s)) = self.program.types.get(id.index()) else {
@@ -73,21 +134,7 @@ impl<'a> Layout<'a> {
                 let name = format!("mk_s{}", id.0);
                 let mut members = Vec::new();
                 for (i, field) in s.fields.iter().enumerate() {
-                    if !matches!(
-                        field.ty,
-                        Ty::Bool
-                            | Ty::Int(_)
-                            | Ty::Enum(_)
-                            | Ty::Refined(_)
-                            | Ty::Array(_, _)
-                            | Ty::Struct(_)
-                    ) {
-                        return Err(unsupported(
-                            s.span,
-                            "struct fields other than scalars, arrays or structs",
-                        ));
-                    }
-                    members.push(format!("{} f{i};", self.name(&field.ty, s.span)?));
+                    members.push(format!("{} f{i};", self.member(&field.ty, s.span)?));
                 }
                 if members.is_empty() {
                     (
@@ -107,7 +154,11 @@ impl<'a> Layout<'a> {
                 if *n > 65535 {
                     return Err(unsupported(span, "array lengths above 65535"));
                 }
-                let element = self.scalar_name(element, span)?;
+                let element = if element.is_scalar(self.program) {
+                    self.scalar_name(element, span)?
+                } else {
+                    self.member(element, span)?
+                };
                 let name = format!("mk_a{n}_{element}");
                 if *n == 0 {
                     (
@@ -123,13 +174,21 @@ impl<'a> Layout<'a> {
                 }
             }
             Ty::Slice(element) => {
-                let element = self.scalar_name(element, span)?;
+                let element = if element.is_scalar(self.program) {
+                    self.scalar_name(element, span)?
+                } else {
+                    self.member(element, span)?
+                };
                 let name = format!("mk_slice_{element}");
                 let check = format!("offsetof({name}, data) == 0 && offsetof({name}, len) == 8 && sizeof({name}) == 16");
                 (name, format!("{element} *data; uint64_t len;"), check)
             }
             Ty::Option(payload) => {
-                let payload = self.name(payload, span)?;
+                if self.niche(ty) {
+                    // [0.2] `None` is the null pointer and `Some(p)` is `p` itself.
+                    return self.name(payload, span);
+                }
+                let payload = self.member(payload, span)?;
                 let name = format!("mk_opt_{payload}");
                 let check = format!(
                     "offsetof({name}, tag) == 0 && offsetof({name}, value) >= sizeof(uint8_t)"
@@ -142,16 +201,105 @@ impl<'a> Layout<'a> {
                     "specification types in executable storage",
                 ));
             }
-            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => {
-                return Err(unsupported(span, "heap, lock, atomic and task types"));
+            Ty::Box(payload) => {
+                let pointee = self.pointee(payload, span)?;
+                let name = format!("mk_box_{pointee}");
+                self.emit(&name, format!("typedef {pointee} *{name};\n"));
+                return Ok(name);
             }
+            Ty::Vec(element) => {
+                let pointee = self.pointee(element, span)?;
+                let name = format!("mk_vec_{pointee}");
+                let check = format!("offsetof({name}, ptr) == 0 && offsetof({name}, len) == 8 && offsetof({name}, cap) == 16 && sizeof({name}) == 24");
+                (name, format!("{pointee} *ptr; uint64_t len; uint64_t cap;"), check)
+            }
+            Ty::Shared(payload) => {
+                // The reference count precedes the value in one allocation.
+                self.atomics = true;
+                let value = self.member(payload, span)?;
+                let cell = format!("mk_rc_{value}");
+                if self.defined.insert(cell.clone()) {
+                    self.definitions.push_str(&format!(
+                        "typedef struct {{ _Atomic uint64_t rc; {value} value; }} {cell};\n_Static_assert(offsetof({cell}, rc) == 0, \"{cell} layout\");\n"
+                    ));
+                }
+                let name = format!("mk_shared_{value}");
+                self.emit(&name, format!("typedef {cell} *{name};\n"));
+                return Ok(name);
+            }
+            Ty::Mutex(payload) => {
+                let value = self.member(payload, span)?;
+                if self.defined.insert("mk_lock".to_owned()) {
+                    self.definitions.push_str(LOCK);
+                }
+                let name = format!("mk_mutex_{value}");
+                let check = format!("offsetof({name}, lock) == 0");
+                (name, format!("mk_lock lock; {value} value;"), check)
+            }
+            Ty::Atomic(payload) => {
+                let Some(int) = payload.as_int(self.program) else {
+                    return Err(bad_core(span, "atomic cell of a non-integer type"));
+                };
+                if int.is_wide() {
+                    return Err(unsupported(span, "128-bit atomic cells"));
+                }
+                // A one-member struct keeps by-value moves and returns free of qualified
+                // return types. Its representation is that of `_Atomic` of the carrier.
+                self.atomics = true;
+                let carrier = format!("uint{}_t", int.bits());
+                let name = format!("mk_atomic_{carrier}");
+                let check = format!("offsetof({name}, value) == 0 && sizeof({name}) == sizeof({carrier})");
+                (name, format!("_Atomic {carrier} value;"), check)
+            }
+            // A task handle is the runtime's `uint64_t`, never 0 for a live task.
+            Ty::Task(_) => ("uint64_t".to_owned(), String::new(), String::new()),
         };
         if !members.is_empty() && self.defined.insert(name.clone()) {
-            self.definitions.push_str(&format!("typedef struct {{ {members} }} {name};\n_Static_assert({assertion}, \"{name} layout\");\n"));
+            if self.tagged.contains(&name) {
+                self.definitions.push_str(&format!("struct {name} {{ {members} }};\n_Static_assert({assertion}, \"{name} layout\");\n"));
+            } else {
+                self.definitions.push_str(&format!("typedef struct {{ {members} }} {name};\n_Static_assert({assertion}, \"{name} layout\");\n"));
+            }
         }
-        self.active.remove(ty);
-        self.names.insert(ty.clone(), name.clone());
         Ok(name)
+    }
+
+    fn emit(&mut self, name: &str, text: String) {
+        if self.defined.insert(name.to_owned()) {
+            self.definitions.push_str(&text);
+        }
+    }
+
+    /// [0.2] The name of a component stored by value: a field, payload, element or
+    /// content. Slices stay behind loans.
+    fn member(&mut self, ty: &Ty, span: Span) -> GenResult<String> {
+        if matches!(ty.base(self.program), Ty::Slice(_)) {
+            return Err(bad_core(span, "slice stored by value"));
+        }
+        self.name(ty, span)
+    }
+
+    /// [0.2] The name of a heap pointee. Its declaration suffices, so a nominal type that
+    /// is being defined is forward-declared here and later defined with its tag.
+    fn pointee(&mut self, ty: &Ty, span: Span) -> GenResult<String> {
+        if !self.active.contains(ty) {
+            return self.member(ty, span);
+        }
+        let name = match ty {
+            Ty::Struct(id) => format!("mk_s{}", id.0),
+            Ty::Enum(id) => format!("mk_e{}", id.0),
+            _ => return Err(bad_core(span, "recursive layout through a non-nominal type")),
+        };
+        if self.tagged.insert(name.clone()) {
+            self.definitions.push_str(&format!("typedef struct {name} {name};\n"));
+        }
+        Ok(name)
+    }
+
+    /// [0.2] `Option<Box<T>>` and `Option<Shared<T>>` use the null pointer for `None`.
+    pub fn niche(&self, ty: &Ty) -> bool {
+        matches!(ty.base(self.program), Ty::Option(payload)
+            if matches!(payload.base(self.program), Ty::Box(_) | Ty::Shared(_)))
     }
 
     fn scalar_name(&mut self, ty: &Ty, span: Span) -> GenResult<String> {
@@ -168,8 +316,8 @@ impl<'a> Layout<'a> {
     fn array_equality(&mut self, element: &Ty, len: u32, span: Span) -> GenResult<String> {
         let scalar = match element.base(self.program) {
             Ty::Bool => Some((8, "")),
-            Ty::Int(t) => Some((t.bits(), "")),
-            Ty::Enum(_) => Some((32, ".tag")),
+            Ty::Int(t) if !t.is_wide() => Some((t.bits(), "")),
+            Ty::Enum(id) if !self.has_payloads(*id) => Some((32, ".tag")),
             _ => None,
         };
         if let Some((bits, field)) = scalar {
@@ -192,6 +340,10 @@ impl<'a> Layout<'a> {
         Ok(format!("for (size_t i = 0; i < {len}; ++i) {{ if (!{same}) return 0; }}\n    return 1;"))
     }
 
+    fn has_payloads(&self, id: makoto_core::TypeId) -> bool {
+        matches!(self.program.types.get(id.index()), Some(TypeDef::Enum(e)) if e.has_payloads())
+    }
+
     // Only aggregate comparisons need helpers. Inline scalar comparisons never touch
     // padding. For a None, short-circuit before observing the payload.
     pub fn equality(&mut self, ty: &Ty, a: &str, b: &str, span: Span) -> GenResult<String> {
@@ -204,11 +356,11 @@ impl<'a> Layout<'a> {
         match ty.base(self.program) {
             Ty::Unit => return Ok("1".to_owned()),
             Ty::Bool | Ty::Int(_) => return Ok(format!("(({a}) == ({b}))")),
-            Ty::Enum(_) => return Ok(format!("(({a}).tag == ({b}).tag)")),
+            Ty::Enum(id) if !self.has_payloads(*id) => return Ok(format!("(({a}).tag == ({b}).tag)")),
             _ => {}
         }
         if self.equalities.insert(name.clone()) {
-            let body = match ty {
+            let body = match ty.base(self.program) {
                 Ty::Array(_, 0) => "(void)a; (void)b; return 1;".to_owned(),
                 Ty::Array(elem, n) => self.array_equality(elem, *n, span)?,
                 Ty::Option(payload) => {
@@ -233,6 +385,29 @@ impl<'a> Layout<'a> {
                     } else {
                         format!("return {};", terms.join(" && "))
                     }
+                }
+                Ty::Enum(id) => {
+                    // [0.2] Compare only the payload of the variant both values hold.
+                    let TypeDef::Enum(e) = self.program.ty(*id) else {
+                        return Err(bad_core(span, "expected an enum for equality"));
+                    };
+                    let mut arms = String::new();
+                    for (k, payload) in e.payloads.iter().enumerate() {
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        let mut terms = Vec::new();
+                        for (i, field) in payload.iter().enumerate() {
+                            terms.push(self.equality(
+                                field,
+                                &format!("a->u.v{k}.f{i}"),
+                                &format!("b->u.v{k}.f{i}"),
+                                span,
+                            )?);
+                        }
+                        arms.push_str(&format!("    if (a->tag == UINT32_C({k})) return {};\n", terms.join(" && ")));
+                    }
+                    format!("if (a->tag != b->tag) return 0;\n{arms}    return 1;")
                 }
                 _ => return Err(bad_core(span, "expected a comparable executable type")),
             };
