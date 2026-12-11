@@ -293,7 +293,7 @@ static void rows_file_io(void) {
             else {
                 uint64_t want = pos >= size ? 0 : size - pos < n ? size - pos : n;
                 CHECK_EQ(rc, (int64_t)want);
-                CHECK(!memcmp(out.buf + start, text + pos, (size_t)want));
+                if (want) CHECK(!memcmp(out.buf + start, text + pos, (size_t)want)); /* pos < size */
             }
         } else {
             rc = mk_os_read(h, out.buf, len, start, n);
@@ -1031,8 +1031,9 @@ static void crypto_rows(void) {
         CHECK_EQ(mk_os_mldsa65_verify(pk, 1952, sig, 3309, domain, 3, msg, 7, 7), 0);
         CHECK_EQ(mk_os_mldsa65_verify(pk, 1952, sig, 3309, domain, 3, msg, 7, 8), -EINVAL);
         CHECK_EQ(mk_os_mldsa65_verify(pk, 1951, sig, 3309, domain, 3, msg, 7, 7), -EINVAL);
+        uint8_t long_domain[300] = {'c', 't', 'x'}; /* a slice's length is never more than its bytes */
         for (int k = 0; k < 40; ++k) {
-            int64_t rc = mk_os_mldsa65_verify(pk, 1952, sig, 3309, domain, pick_count(300) % 300, msg, 7, pick_count(7));
+            int64_t rc = mk_os_mldsa65_verify(pk, 1952, sig, 3309, long_domain, pick_count(300) % 300, msg, 7, pick_count(7));
             range(rc, 0, 1, "os_mldsa65_verify");
         }
     }
