@@ -157,7 +157,7 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     }
 
     // 2. The identity and, with --locked, the lock.
-    let identity = match profile.identity() {
+    let identity = match profile.identity(&g) {
         Ok(i) => i,
         Err(d) => {
             ctx.diags(&d, &pkg.map);
@@ -288,7 +288,7 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
             return Err(open.exit_status());
         }
     };
-    r.status("Saniwa", format!("{} replay accepted evidence for all {} goals", profile.as_str(), proved.g.obligations.len()));
+    r.status("Saniwa", format!("{} replay accepted evidence for all {} goals", profile.name_for(&proved.g), proved.g.obligations.len()));
 
     // 4. Reproduce the release artifact.
     history.enter(Step::Native);

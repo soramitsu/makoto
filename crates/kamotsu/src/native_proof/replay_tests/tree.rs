@@ -24,6 +24,7 @@ fn tree(src: &str, steps: Vec<Step>) -> (Generated, DefinitionBodies, usize, Cer
         components: vec![],
         cuts: vec![],
         steps,
+        prepared: false,
         weights,
     };
     assert!(replay(&d, &g, cert.base, i, &cert.encode().unwrap()).accepted());

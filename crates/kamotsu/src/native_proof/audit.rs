@@ -274,6 +274,7 @@ fn export() {
             components: vec![],
             steps: vec![],
             cuts: vec![],
+            prepared: false,
             weights,
         };
         let bytes = cert.encode().unwrap();
