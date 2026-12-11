@@ -309,7 +309,19 @@ fn stmt(out: &mut String, p: &Program, locals: &[LocalDecl], s: &Stmt, depth: us
             out.push_str("}\n");
         }
         StmtKind::Ghost(k) => ghost_kind(out, p, locals, k, depth),
-        _ => {
+        StmtKind::Let { .. }
+        | StmtKind::BoundsCheck { .. }
+        | StmtKind::Assign { .. }
+        | StmtKind::Call { .. }
+        | StmtKind::Return { .. }
+        | StmtKind::Unreachable
+        | StmtKind::Break { .. }
+        | StmtKind::Continue { .. }
+        | StmtKind::VariantCheck { .. }
+        | StmtKind::RangeCheck { .. }
+        | StmtKind::Drop { .. }
+        | StmtKind::Spawn { .. }
+        | StmtKind::WithLock { .. } => {
             out.push_str(&stmt_line(p, locals, s));
             out.push('\n');
         }
@@ -987,10 +999,11 @@ fn collect_binder_names(e: &Spec, names: &mut std::collections::BTreeMap<u32, St
                     match &a.pattern {
                         SpecPattern::Some(Some(b)) => add(b),
                         SpecPattern::Bind { binders, .. } => binders.iter().flatten().for_each(&mut add),
-                        _ => {}
+                        SpecPattern::Some(None) | SpecPattern::None | SpecPattern::Variant(_) | SpecPattern::Bool(_) | SpecPattern::Int(_) | SpecPattern::Wildcard => {}
                     }
                 }
             }
+            // No other node binds a name; `visit_spec` reaches the children of every node.
             _ => {}
         }
     });

@@ -398,9 +398,15 @@ impl<'p> V<'p> {
             return true;
         }
         match t {
-            Ty::Array(e, _) | Ty::Option(e) | Ty::Box(e) | Ty::Vec(e) | Ty::Shared(e) | Ty::Mutex(e) | Ty::Slice(e) => {
-                self.components_any(e, visiting, pred)
-            }
+            Ty::Array(e, _)
+            | Ty::Option(e)
+            | Ty::Box(e)
+            | Ty::Vec(e)
+            | Ty::Shared(e)
+            | Ty::Mutex(e)
+            | Ty::Atomic(e)
+            | Ty::Task(e)
+            | Ty::Slice(e) => self.components_any(e, visiting, pred),
             Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => {
                 if visiting.contains(id) {
                     return false;
@@ -415,7 +421,8 @@ impl<'p> V<'p> {
                 visiting.pop();
                 r
             }
-            _ => false,
+            // Scalars, and specification types (which no executable value has).
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => false,
         }
     }
 
@@ -551,7 +558,7 @@ impl<'p> V<'p> {
             }
             // `Box` and `Vec` hold their content out of line; a slice is never stored.
             Ty::Box(_) | Ty::Vec(_) | Ty::Slice(_) => {}
-            _ => {}
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => {}
         }
     }
 
@@ -934,7 +941,18 @@ impl<'p> V<'p> {
                     Intrinsic::Sync(SyncOp::AtomicFetchAddWrap) => matches!(t, Ty::Int(_)),
                     Intrinsic::Sync(op) if op.is_atomic() => matches!(self.strip(t), Ty::Int(_)),
                     Intrinsic::Sync(SyncOp::TaskDetach) => !self.is_linear(t),
-                    _ => true,
+                    // Every other family member admits any executable type argument.
+                    Intrinsic::Heap(_) | Intrinsic::Sync(_) => true,
+                    // Not a family (this function is called for `Heap` and `Sync` records only).
+                    Intrinsic::PrintInt
+                    | Intrinsic::PrintUint
+                    | Intrinsic::PrintBool
+                    | Intrinsic::PrintStr
+                    | Intrinsic::Println
+                    | Intrinsic::ReadByte
+                    | Intrinsic::Host(_)
+                    | Intrinsic::PrintBytes
+                    | Intrinsic::EprintBytes => true,
                 };
                 if !admissible {
                     self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({item}): `{ts}` is not an admissible type argument of `{source}`"));
@@ -1584,6 +1602,7 @@ impl<'p> V<'p> {
                 let want = match &e.kind {
                     SpecKind::MapGet(..) => Ty::Option(Box::new(vt)),
                     SpecKind::MapDom(_) => Ty::MathSet(Box::new(kt)),
+                    // `MapInsert` and `MapRemove` (the arm matches the map operations only).
                     _ => m.ty.clone(),
                 };
                 self.expect_ty(cx, e, &want, "map operation");
@@ -2064,7 +2083,20 @@ impl<'p> V<'p> {
                         StmtKind::Spawn { callee, .. } | StmtKind::WithLock { callee, .. } => {
                             out.insert(callee.index());
                         }
-                        _ => {}
+                        StmtKind::Let { .. }
+                        | StmtKind::BoundsCheck { .. }
+                        | StmtKind::Assign { .. }
+                        | StmtKind::If { .. }
+                        | StmtKind::Switch { .. }
+                        | StmtKind::While { .. }
+                        | StmtKind::Return { .. }
+                        | StmtKind::Unreachable
+                        | StmtKind::Ghost(_)
+                        | StmtKind::Break { .. }
+                        | StmtKind::Continue { .. }
+                        | StmtKind::VariantCheck { .. }
+                        | StmtKind::RangeCheck { .. }
+                        | StmtKind::Drop { .. } => {}
                     });
                 }
                 out
@@ -2178,7 +2210,21 @@ fn walk_stmts(b: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
                 walk_stmts(head, f);
                 walk_stmts(body, f);
             }
-            _ => {}
+            // No nested executable block (ghost steps are walked by `walk_ghost_kind`).
+            StmtKind::Let { .. }
+            | StmtKind::BoundsCheck { .. }
+            | StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::Return { .. }
+            | StmtKind::Unreachable
+            | StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::VariantCheck { .. }
+            | StmtKind::RangeCheck { .. }
+            | StmtKind::Drop { .. }
+            | StmtKind::Spawn { .. }
+            | StmtKind::WithLock { .. }
+            | StmtKind::Ghost(_) => {}
         }
     }
 }
@@ -2227,7 +2273,19 @@ fn check_sites(v: &mut V, item: &str, body: &[Stmt]) {
                     block(body, out);
                 }
                 StmtKind::Ghost(k) => ghost_kind_sites(k, out),
-                _ => {}
+                StmtKind::Let { .. }
+                | StmtKind::BoundsCheck { .. }
+                | StmtKind::Assign { .. }
+                | StmtKind::Call { .. }
+                | StmtKind::Return { .. }
+                | StmtKind::Unreachable
+                | StmtKind::Break { .. }
+                | StmtKind::Continue { .. }
+                | StmtKind::VariantCheck { .. }
+                | StmtKind::RangeCheck { .. }
+                | StmtKind::Drop { .. }
+                | StmtKind::Spawn { .. }
+                | StmtKind::WithLock { .. } => {}
             }
         }
     }
@@ -2317,7 +2375,7 @@ fn prescan(body: &[Stmt], nlocals: usize) -> Vec<Vec<InitBy>> {
                 match &a.pattern {
                     Pattern::Some(Some(l)) => put(*l, InitBy::SwitchBinder),
                     Pattern::Bind { binds, .. } => binds.iter().flatten().for_each(|l| put(*l, InitBy::SwitchBinder)),
-                    _ => {}
+                    Pattern::Some(None) | Pattern::None | Pattern::Variant(_) | Pattern::Int(_) | Pattern::Bool(_) | Pattern::Wildcard => {}
                 }
             }
         }
@@ -2326,7 +2384,17 @@ fn prescan(body: &[Stmt], nlocals: usize) -> Vec<Vec<InitBy>> {
                 put(*dst, InitBy::GhostLet);
             }
         }),
-        _ => {}
+        StmtKind::Call { dst: None, .. }
+        | StmtKind::WithLock { dst: None, .. }
+        | StmtKind::Assign { .. }
+        | StmtKind::If { .. }
+        | StmtKind::While { .. }
+        | StmtKind::Return { .. }
+        | StmtKind::Unreachable
+        | StmtKind::Break { .. }
+        | StmtKind::Continue { .. }
+        | StmtKind::VariantCheck { .. }
+        | StmtKind::Drop { .. } => {}
     });
     out
 }
@@ -4092,7 +4160,12 @@ impl<'a, 'p> Body<'a, 'p> {
                             match &a.pattern {
                                 SpecPattern::Some(Some(b)) => scope.push((b.id, b.ty.clone())),
                                 SpecPattern::Bind { binders, .. } => binders.iter().flatten().for_each(|b| scope.push((b.id, b.ty.clone()))),
-                                _ => {}
+                                SpecPattern::Some(None)
+                                | SpecPattern::None
+                                | SpecPattern::Variant(_)
+                                | SpecPattern::Bool(_)
+                                | SpecPattern::Int(_)
+                                | SpecPattern::Wildcard => {}
                             }
                         }
                     }
@@ -4124,8 +4197,9 @@ fn mentioned_outside_old(e: &Spec, f: &mut dyn FnMut(LocalId)) {
     match &e.kind {
         SpecKind::Old(_) => {}
         SpecKind::Local(l) => f(*l),
+        // Every other node, including the 0.2 map, set, tag and capacity terms: its direct
+        // children through `collect_children` (an exhaustive match), skipping `Old` subtrees.
         _ => {
-            // Visit direct children only through the generic walker, skipping `Old` subtrees.
             let mut children: Vec<&Spec> = Vec::new();
             collect_children(e, &mut children);
             for c in children {

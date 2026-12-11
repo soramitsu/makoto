@@ -81,10 +81,14 @@ pub fn intrinsic_name(i: Intrinsic) -> &'static str {
 /// `[u8]`. A record of a 0.2 host operation has the shape of the 0.1 host records (effect
 /// `io`, no clauses); its 0.2 effect and contract are added by later lanes.
 ///
+/// [0.2] A `Sync` operation without type parameters (`task_yield`, `task_park`,
+/// `task_unpark`, `task_current`, `runtime_workers`) has exactly one record, the one
+/// [`intrinsic_record`] builds for it.
+///
 /// # Panics
 ///
-/// For a `Heap` or `Sync` intrinsic: those are families with one record per instantiation,
-/// whose signature is [`HeapOp::signature`] or [`SyncOp::signature`] at the type arguments.
+/// For a `Heap` intrinsic or a `Sync` intrinsic with a type parameter: those are families with
+/// one record per instantiation. Build it with [`intrinsic_record`] at the type arguments.
 pub fn intrinsic_func(i: Intrinsic) -> Func {
     let param = match i {
         Intrinsic::PrintInt => Some((ParamMode::Value, Ty::Int(IntTy::I64))),
@@ -92,8 +96,12 @@ pub fn intrinsic_func(i: Intrinsic) -> Func {
         Intrinsic::PrintBool => Some((ParamMode::Value, Ty::Bool)),
         Intrinsic::PrintBytes | Intrinsic::EprintBytes => Some((ParamMode::Ref, Ty::Slice(Box::new(Ty::Int(IntTy::U8))))),
         Intrinsic::PrintStr | Intrinsic::Println | Intrinsic::ReadByte | Intrinsic::Host(_) => None,
+        Intrinsic::Sync(op) if op.type_params() == 0 => {
+            let parts = record_parts(i, &[], &|name, _| name.to_string());
+            return record_func(i, parts.expect("an operation without type parameters fits no type arguments"));
+        }
         Intrinsic::Heap(_) | Intrinsic::Sync(_) => {
-            panic!("intrinsic_func({i:?}): polymorphic intrinsics have one record per instantiation")
+            panic!("intrinsic_func({i:?}): a family with one record per instantiation; use intrinsic_record with its type arguments")
         }
     };
     let mut locals = Vec::new();
@@ -151,24 +159,45 @@ pub fn intrinsic_func(i: Intrinsic) -> Func {
 /// The front end adds the trusted contract from `std::intrinsics` as clauses with origin
 /// [`ClauseOrigin::Intrinsic`]. `None` when `args` does not fit the operation.
 pub fn intrinsic_record(p: &Program, i: Intrinsic, args: &[Ty]) -> Option<Func> {
-    let (name, sig_params, ret, effects) = match i {
+    match i {
+        Intrinsic::Heap(_) | Intrinsic::Sync(_) | Intrinsic::Host(_) => {
+            record_parts(i, args, &|name, args| names::instance_name_of(p, name, args)).map(|parts| record_func(i, parts))
+        }
+        Intrinsic::PrintInt
+        | Intrinsic::PrintUint
+        | Intrinsic::PrintBool
+        | Intrinsic::PrintStr
+        | Intrinsic::Println
+        | Intrinsic::ReadByte
+        | Intrinsic::PrintBytes
+        | Intrinsic::EprintBytes => args.is_empty().then(|| intrinsic_func(i)),
+    }
+}
+
+/// The name, formals (name, mode, type), result and effects of a record.
+type RecordParts = (String, Vec<(String, ParamMode, Ty)>, Ty, Vec<Effect>);
+
+/// The parts of the 0.2 record of a `Heap`, `Sync` or `Host` intrinsic at `args`; `None` when
+/// `args` does not fit or `i` is a console intrinsic. `name_of` names an instantiation from the
+/// operation's source name and the type arguments.
+fn record_parts(i: Intrinsic, args: &[Ty], name_of: &dyn Fn(&str, &[Ty]) -> String) -> Option<RecordParts> {
+    let formals = |params: Vec<makoto_core::IntrinsicParam>| -> Vec<(String, ParamMode, Ty)> {
+        params.into_iter().map(|x| (x.name.to_string(), x.mode, x.ty)).collect()
+    };
+    match i {
         Intrinsic::Heap(op) => {
             let sig = op.signature(args)?;
-            let params: Vec<(String, ParamMode, Ty)> =
-                sig.params.into_iter().map(|x| (x.name.to_string(), x.mode, x.ty)).collect();
-            (names::instance_name_of(p, op.name(), args), params, sig.ret, op.effect().into_iter().collect())
+            Some((name_of(op.name(), args), formals(sig.params), sig.ret, op.effect().into_iter().collect()))
         }
         Intrinsic::Sync(op) => {
             let sig = op.signature(args)?;
-            let params: Vec<(String, ParamMode, Ty)> =
-                sig.params.into_iter().map(|x| (x.name.to_string(), x.mode, x.ty)).collect();
-            (names::instance_name_of(p, op.name(), args), params, sig.ret, op.effect().into_iter().collect())
+            Some((name_of(op.name(), args), formals(sig.params), sig.ret, op.effect().into_iter().collect()))
         }
         Intrinsic::Host(op) => {
             if !args.is_empty() {
                 return None;
             }
-            let params: Vec<(String, ParamMode, Ty)> = op
+            let params = op
                 .params()
                 .iter()
                 .enumerate()
@@ -177,10 +206,21 @@ pub fn intrinsic_record(p: &Program, i: Intrinsic, args: &[Ty]) -> Option<Func> 
                     (format!("arg{k}"), mode, ty)
                 })
                 .collect();
-            (op.name().to_string(), params, op.return_type(), op.effect().into_iter().collect())
+            Some((op.name().to_string(), params, op.return_type(), op.effect().into_iter().collect()))
         }
-        _ => return args.is_empty().then(|| intrinsic_func(i)),
-    };
+        Intrinsic::PrintInt
+        | Intrinsic::PrintUint
+        | Intrinsic::PrintBool
+        | Intrinsic::PrintStr
+        | Intrinsic::Println
+        | Intrinsic::ReadByte
+        | Intrinsic::PrintBytes
+        | Intrinsic::EprintBytes => None,
+    }
+}
+
+/// The bodiless `Func` record with the given parts (locals `0..n` are the formals).
+fn record_func(i: Intrinsic, (name, sig_params, ret, effects): RecordParts) -> Func {
     let locals = sig_params
         .iter()
         .map(|(n, _, ty)| LocalDecl {
@@ -192,7 +232,7 @@ pub fn intrinsic_record(p: &Program, i: Intrinsic, args: &[Ty]) -> Option<Func> 
         })
         .collect();
     let params = sig_params.iter().enumerate().map(|(k, (_, mode, _))| Param { local: LocalId(k as u32), mode: *mode }).collect();
-    Some(Func {
+    Func {
         name: QName::new(INTRINSIC_MODULE, name),
         public: true,
         test: false,
@@ -208,7 +248,7 @@ pub fn intrinsic_record(p: &Program, i: Intrinsic, args: &[Ty]) -> Option<Func> 
         intrinsic: Some(i),
         partial: false,
         span: Span::DUMMY,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1089,7 +1129,19 @@ pub fn number_block(block: &mut [Stmt], next: &mut u32) {
                 number_block(body, next);
             }
             StmtKind::Ghost(k) => number_ghost_kind(k, next),
-            _ => {}
+            StmtKind::Let { .. }
+            | StmtKind::BoundsCheck { .. }
+            | StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::Return { .. }
+            | StmtKind::Unreachable
+            | StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::VariantCheck { .. }
+            | StmtKind::RangeCheck { .. }
+            | StmtKind::Drop { .. }
+            | StmtKind::Spawn { .. }
+            | StmtKind::WithLock { .. } => {}
         }
     }
 }

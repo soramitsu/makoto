@@ -515,6 +515,19 @@ fn intrinsic_records_match_their_schemas() {
     let empty = ProgramBuilder::new("x").finish();
     accepts(&clock(crate::build::intrinsic_record(&empty, unix, &[]).unwrap()));
     rejects(&clock(intrinsic_func(unix)), E_INTRINSIC_SCHEMA, "not the 0.2 record of host operation");
+    // A `Sync` operation without type parameters has one record, which `intrinsic_func` builds.
+    let yield_now = Intrinsic::Sync(SyncOp::TaskYield);
+    let record = intrinsic_func(yield_now);
+    assert_eq!(Some(record.clone()), crate::build::intrinsic_record(&empty, yield_now, &[]));
+    assert_eq!(record.name.to_string(), "@builtin::task_yield");
+    assert_eq!(record.effects, vec![Effect::Thread]);
+    let mut b = ProgramBuilder::new("records");
+    let f = b.reserve_fn();
+    let r = b.add_fn(record);
+    let mut fb = FnBuilder::new("main", "f", Ty::Unit);
+    fb.uses(Effect::Thread);
+    b.define_fn(f, fb.finish(vec![call(None, r, vec![]), ret_unit()]));
+    accepts(&b.finish());
 }
 
 #[test]
