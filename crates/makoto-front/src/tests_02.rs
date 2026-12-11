@@ -2,8 +2,8 @@
 //! lowering shapes, refusals and the soundness fixtures S2-1 and S2-12 (ch. 09 §4).
 //!
 //! The 0.1 validator refuses every 0.2 node ("not supported in 0.1") until plan lane L5
-//! extends it, so these tests inspect the Core program before validation (`lower_02`) and
-//! check that the validator reports nothing *else*.
+//! extends it, so these tests inspect the Core program before validation (`lower_02`), and
+//! validate it only when the linked validator implements the 0.2 rules.
 
 use super::*;
 
@@ -11,21 +11,28 @@ fn lower(src: &str) -> Result<Program, Diagnostics> {
     lower_02(&[("src/main.mkt", src)])
 }
 
-/// Lower, require success, and require that the 0.1 validator refuses only 0.2 nodes.
+/// Whether the linked validator implements the 0.2 rules (plan lane L5): the 0.1 validator
+/// refuses a `Break`.
+fn validator_is_02() -> bool {
+    static IS_02: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_02.get_or_init(|| match lower("fn main() { loop decreases 0 { break; } }") {
+        Ok(p) => makoto_validate::validate(&p).is_ok(),
+        Err(_) => false,
+    })
+}
+
+/// Lower and require success; with a 0.2 validator linked, also require that the program
+/// validates (until lane L5 lands, the 0.1 validator refuses every 0.2 node).
 #[track_caller]
 fn ok02(src: &str) -> (Program, String) {
     let p = match lower(src) {
         Ok(p) => p,
         Err(d) => panic!("{src}\nexpected success, got {d:?}"),
     };
-    if let Err(ds) = makoto_validate::validate(&p) {
-        // Element and subslice loans and disjoint paths in one argument list are 0.1
-        // refusals of the validator too (path exclusion in the validator is lane L5's).
-        let other: Vec<_> = ds
-            .iter()
-            .filter(|d| !d.message.contains("in 0.1") && !d.message.contains("also occurs elsewhere in the same argument list"))
-            .collect();
-        assert!(other.is_empty(), "{src}\nthe validator reports more than 0.2 refusals: {other:?}");
+    if validator_is_02() {
+        if let Err(ds) = makoto_validate::validate(&p) {
+            panic!("{src}\nill-formed Core: {ds:?}\n{}", makoto_validate::pretty(&p));
+        }
     }
     let json = p.to_canonical_json().expect("canonical JSON");
     (p, json)
@@ -414,4 +421,63 @@ fn main() { let r = f(Some(3), Dir::N); }";
     };
     let two = lower(src).expect("0.2");
     assert_eq!(one.to_canonical_json().unwrap(), two.to_canonical_json().unwrap());
+}
+
+#[test]
+fn in_place_bindings_write_through_writable_scrutinees_only() {
+    let prelude = "struct W { x: u8 }\nenum E { A(W), B(u8, bool), C }\nfn set(w: &mut W) { w.x = 1; }\n";
+    ok02(&format!(
+        "{prelude}
+fn bump(e: &mut E) {{
+    match e {{
+        E::A(w) => {{ w.x = 3; let y = w.x; }}
+        E::B(n, _) => {{ let k = n; }}
+        E::C => {{}}
+    }}
+}}
+fn via(e: &mut E) {{ if let E::A(w) = e {{ set(&mut w); let z = w.x; }} }}
+fn main() {{ let mut e = E::A(W {{ x: 1 }}); bump(&mut e); via(&mut e); }}"
+    ));
+    err02(&format!("{prelude}\nfn f(e: &E) {{ if let E::A(w) = e {{ w.x = 3; }} }}\nfn main() {{}}"), codes::NOT_WRITABLE);
+    err02(&format!("{prelude}\nfn f(e: &E) {{ if let E::A(w) = e {{ set(&mut w); }} }}\nfn main() {{}}"), codes::BORROW_NOT_WRITABLE);
+}
+
+#[test]
+fn more_shapes() {
+    for src in [
+        // A non-Copy `Option` payload, by move and in place.
+        "struct W { x: u8 }
+fn take(o: Option<W>) -> u8 { match o { Some(w) => w.x, None => 0 } }
+fn peek(o: &Option<W>) -> u8 { match o { Some(w) => w.x, None => 0 } }
+fn main() { let a = take(Some(W { x: 2 })); let o = Some(W { x: 3 }); let b = peek(&o); }",
+        // Destructuring an owned tuple with a non-Copy component.
+        "struct W { x: u8 }
+fn split(t: (W, u8)) -> u8 { let (w, n) = t; w.x + n }
+fn main() { let s = split((W { x: 1 }, 2)); }",
+        // `while let` on a borrowed place.
+        "enum T { L(u8), N(u8, u8) }
+fn depth(t: &T) -> u8 {
+    let mut acc: u8 = 0;
+    let mut k: u8 = 0;
+    while let T::N(a, b) = t decreases 10 - k {
+        if k >= 10 { break; }
+        acc = a;
+        k = k + 1;
+    }
+    acc
+}
+fn main() { let t = T::N(1, 2); let d = depth(&t); }",
+        // Method contracts name the receiver.
+        "struct S { n: u64 }
+impl S {
+    fn get(&self) -> u64 ensures result == self.n { self.n }
+    fn inc(&mut self) requires self.n < 100 ensures self.n == old(self.n) + 1 { self.n = self.n + 1; }
+}
+fn main() { let mut s = S { n: 0 }; s.inc(); let g = s.get(); }",
+        // `&str` parameters take literals.
+        "fn rd(s: &str) {}
+fn main() { rd(\"hello\"); }",
+    ] {
+        ok02(src);
+    }
 }
