@@ -40,6 +40,14 @@ pub(crate) struct WitnessUse {
 pub(crate) struct WitnessRun {
     pub directory: Option<PathBuf>,
     pub goals: BTreeMap<String, WitnessUse>,
+    /// The native profile the goals were searched under (A3 §5: version 4 for rules
+    /// version 2).
+    #[serde(default = "default_profile")]
+    pub profile: String,
+}
+
+fn default_profile() -> String {
+    native_proof::PROFILE.into()
 }
 
 impl WitnessRun {
@@ -63,7 +71,7 @@ impl WitnessRun {
         reporter.record(
             "witness-cache",
             json!({
-                "package": package, "profile": native_proof::PROFILE,
+                "package": package, "profile": self.profile,
                 "searches": searches, "replays": replays, "cache_hits": cache_hits,
                 "rejected": rejected, "bytes_read": bytes_read, "bytes_written": bytes_written,
             }),
@@ -118,12 +126,12 @@ pub(crate) fn directory(root: &Path) -> PathBuf {
         .unwrap_or(dir)
 }
 
-fn key(toolchain: Digest, base: Digest, id: &str, goal: Digest) -> Digest {
+fn key(toolchain: Digest, version: native_proof::Version, base: Digest, id: &str, goal: Digest) -> Digest {
     let fields = json!([
         "makoto.witness-key.v1",
         toolchain,
-        native_proof::PROFILE,
-        native_proof::PORTFOLIO,
+        version.profile(),
+        version.portfolio(),
         base,
         id,
         goal
@@ -265,7 +273,7 @@ pub(crate) fn attempt(
     i: usize,
 ) -> (Outcome, WitnessUse) {
     let goal = &g.bundle.goal_names[i];
-    let key = key(toolchain, base, &goal.id, goal.digest);
+    let key = key(toolchain, native_proof::Version::of(g), base, &goal.id, goal.digest);
     let slot = directory.and_then(|dir| Slot::acquire(dir, key).ok());
     let mut used = WitnessUse {
         key,
@@ -425,12 +433,14 @@ mod tests {
     fn candidate_key_binds_toolchain_base_goal_and_obligation() {
         let first = Digest([1; 32]);
         let other = Digest([2; 32]);
-        let original = key(first, first, "a", first);
-        assert_eq!(original, key(first, first, "a", first));
-        assert_ne!(original, key(other, first, "a", first));
-        assert_ne!(original, key(first, other, "a", first));
-        assert_ne!(original, key(first, first, "b", first));
-        assert_ne!(original, key(first, first, "a", other));
+        let original = key(first, native_proof::Version::V3, first, "a", first);
+        assert_eq!(original, key(first, native_proof::Version::V3, first, "a", first));
+        assert_ne!(original, key(other, native_proof::Version::V3, first, "a", first));
+        assert_ne!(original, key(first, native_proof::Version::V3, other, "a", first));
+        assert_ne!(original, key(first, native_proof::Version::V3, first, "b", first));
+        assert_ne!(original, key(first, native_proof::Version::V3, first, "a", other));
+        // A version 4 witness never answers a version 3 lookup.
+        assert_ne!(original, key(first, native_proof::Version::V4, first, "a", first));
     }
 
     #[test]

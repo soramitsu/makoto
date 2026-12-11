@@ -95,6 +95,7 @@ pub(super) fn certificate(
         components: vec![],
         cuts: vec![],
         steps: vec![],
+        prepared: false,
         weights: vec![],
     };
     if matches!(
@@ -377,6 +378,7 @@ fn concrete_recursion_needs_the_last_cell() {
 }
 
 mod frames;
+mod linear4;
 mod paths;
 mod structural;
 mod tree;

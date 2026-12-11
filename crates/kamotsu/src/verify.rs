@@ -273,7 +273,6 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             format!("unsupported replay profile `{}`", presented.toolchain.saniwa_profile)));
         return Outcome3::Refused { step: 4 };
     };
-    let profile_name = profile.as_str();
     let g = match profile.generate(&pkg) {
         Ok(g) => g,
         Err(d) => {
@@ -281,7 +280,8 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             return refusals.refused().unwrap_or(Outcome3::Inconclusive);
         }
     };
-    let identity = match profile.identity() {
+    let profile_name = profile.name_for(&g);
+    let identity = match profile.identity(&g) {
         Ok(i) => i,
         Err(d) => {
             r.diagnostics(&d, &pkg.map);

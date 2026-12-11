@@ -21,6 +21,7 @@ mod instances;
 mod instantiate;
 mod integers;
 mod kernel;
+mod linear4;
 mod linear_slice;
 mod list_equality;
 mod lower;
@@ -59,9 +60,68 @@ use ukehi::OpenReason;
 
 pub(crate) const PROFILE: &str = "makoto-linear/3";
 pub(crate) const PORTFOLIO: &str = "linear-elimination/3";
+/// [0.2] The native profile of Ukehi rules version 2 (A3 §5, D-193).
+pub(crate) const PROFILE_4: &str = "makoto-linear/4";
+pub(crate) const PORTFOLIO_4: &str = "linear-elimination/4";
 pub(crate) const MAX_EVIDENCE_BYTES: usize = 1 << 20;
 
+/// The native profile version a goal list is replayed under. It follows the Ukehi rules the
+/// goals were generated under, which the package manifest selects: rules version 1 (a
+/// `makoto = "0.1.0"` package) keeps `makoto-linear/3` byte for byte, and rules version 2
+/// selects `makoto-linear/4` (A3 §5: version 3 is not selectable for rules version 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Version {
+    V3,
+    V4,
+}
+
+impl Version {
+    pub(crate) fn of_rules(rules: ukehi::Rules) -> Self {
+        match rules {
+            ukehi::Rules::V1 => Self::V3,
+            ukehi::Rules::V2 => Self::V4,
+        }
+    }
+
+    pub(crate) fn of(g: &Generated) -> Self {
+        Self::of_rules(g.obligations.rules)
+    }
+
+    pub(crate) fn profile(self) -> &'static str {
+        match self {
+            Self::V3 => PROFILE,
+            Self::V4 => PROFILE_4,
+        }
+    }
+
+    pub(crate) fn portfolio(self) -> &'static str {
+        match self {
+            Self::V3 => PORTFOLIO,
+            Self::V4 => PORTFOLIO_4,
+        }
+    }
+
+    fn kernel_version(self) -> &'static str {
+        match self {
+            Self::V3 => "3",
+            Self::V4 => "4",
+        }
+    }
+
+    fn ukehi_rules(self) -> u32 {
+        match self {
+            Self::V3 => ukehi::RULE_VERSION,
+            Self::V4 => ukehi::RULE_VERSION_2,
+        }
+    }
+}
+
+/// The `makoto-linear/3` identity of a 0.1 package.
 pub(crate) fn identity() -> ofuda::ofuda::Toolchain {
+    identity_of(Version::V3)
+}
+
+pub(crate) fn identity_of(version: Version) -> ofuda::ofuda::Toolchain {
     let build = crate::identity::build_digest();
     // The source inventory covers the Makoto kernel, interpreter and host lowering.
     ofuda::ofuda::Toolchain {
@@ -69,14 +129,14 @@ pub(crate) fn identity() -> ofuda::ofuda::Toolchain {
         build,
         kernel: ofuda::ofuda::Kernel {
             name: "makoto-linear".into(),
-            version: "3".into(),
+            version: version.kernel_version().into(),
             build,
         },
         prelude: ukehi::prelude_digest(),
         proof_library: digest(DigestKind::ProofLibrary, b"[]"),
-        portfolio: PORTFOLIO.into(),
-        ukehi_rules: ukehi::RULE_VERSION,
-        saniwa_profile: PROFILE.into(),
+        portfolio: version.portfolio().into(),
+        ukehi_rules: version.ukehi_rules(),
+        saniwa_profile: version.profile().into(),
     }
 }
 
@@ -114,7 +174,8 @@ pub(crate) fn check_definitions(
         return Err(prove::one(
             crate::codes::NATIVE_PROOF,
             format!(
-                "{PROFILE} cannot admit the recursive specification definition `{name}`: {reason}"
+                "{} cannot admit the recursive specification definition `{name}`: {reason}",
+                Version::of(g).profile()
             ),
         ));
     }
@@ -192,6 +253,11 @@ struct Certificate {
     cuts: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     steps: Vec<derivation::Step>,
+    /// [0.2] `makoto-linear/4` only: the translation applies to the goal after the version 4
+    /// preparation of A3 §5 ([`linear4::prepare`]). Absent (false) under version 3, and for a
+    /// version 4 goal replayed by the version 3 translation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    prepared: bool,
     weights: Vec<Vec<u64>>,
 }
 
@@ -447,7 +513,8 @@ fn check(
     let cert: Certificate =
         serde_json::from_slice(bytes).map_err(|e| format!("invalid native evidence: {e}"))?;
     let obligation = &g.obligations.list[i];
-    if cert.profile != PROFILE
+    let version = Version::of(g);
+    if cert.profile != version.profile()
         || cert.base != base
         || cert.id != obligation.id
         || cert.goal != g.bundle.goal_names[i].digest
@@ -459,6 +526,16 @@ fn check(
     if cert.encode()? != bytes {
         return Err("noncanonical native evidence".into());
     }
+    if cert.prepared && version != Version::V4 {
+        return Err("native goal preparation outside makoto-linear/4".into());
+    }
+    let prepared_goal;
+    let goal = if cert.prepared {
+        prepared_goal = linear4::prepare(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else {
+        &obligation.goal
+    };
     if !matches!(cert.translation, Translation::Pruned) && !cert.cuts.is_empty() {
         return Err("unexpected native prefix selections".into());
     }
@@ -469,20 +546,12 @@ fn check(
         if !cert.components.is_empty() {
             return Err("unexpected tree component selections".into());
         }
-        derivation::replay(
-            &obligation.goal,
-            definitions,
-            &cert.steps,
-            cert.weights.len(),
-        )?
+        derivation::replay(goal, definitions, &cert.steps, cert.weights.len())?
     } else if matches!(cert.translation, Translation::Pruned) {
         if !cert.components.is_empty() || cert.cuts.is_empty() {
             return Err("invalid native prefix derivation".into());
         }
-        lower::replay_cuts(
-            &abstraction::prepare(&obligation.goal, definitions)?,
-            &cert.cuts,
-        )?
+        lower::replay_cuts(&abstraction::prepare(goal, definitions)?, &cert.cuts)?
     } else if matches!(
         cert.translation,
         Translation::Components
@@ -497,7 +566,7 @@ fn check(
             | Translation::Control
             | Translation::WordCases
     ) {
-        let goals = component_goals(cert.translation, &obligation.goal, definitions)?;
+        let goals = component_goals(cert.translation, goal, definitions)?;
         if goals.len() != cert.components.len() {
             return Err("native component count does not match the regenerated goal".into());
         }
@@ -514,7 +583,7 @@ fn check(
         if !cert.components.is_empty() {
             return Err("unexpected native component selections".into());
         }
-        matrices(cert.translation, definitions, &obligation.goal)?.0
+        matrices(cert.translation, definitions, goal)?.0
     };
     if branches.is_empty() || branches.len() != cert.weights.len() {
         return Err("native evidence has the wrong number of branches".into());
@@ -558,6 +627,10 @@ pub(crate) fn produce(
 }
 
 /// Count each invocation of the same serialized-evidence checker used by independent verify.
+///
+/// Under `makoto-linear/4` the version 3 translations are tried first on the goal as
+/// generated, so a goal that uses no version 4 shape gets the version 3 evidence (A3 §5).
+/// Only then is the goal prepared by the version 4 rules and searched again.
 pub(crate) fn search(
     definitions: &ukehi::DefinitionBodies,
     g: &Generated,
@@ -565,11 +638,33 @@ pub(crate) fn search(
     i: usize,
     replays: &mut usize,
 ) -> Outcome {
+    let goal = &g.obligations.list[i].goal;
+    let first = search_goal(definitions, g, base, i, goal, false, replays);
+    if Version::of(g) != Version::V4 || matches!(first, Outcome::Accepted { .. }) {
+        return first;
+    }
+    match linear4::prepare(goal, definitions) {
+        Ok(prepared) if prepared != *goal => {
+            search_goal(definitions, g, base, i, &prepared, true, replays)
+        }
+        _ => first,
+    }
+}
+
+fn search_goal(
+    definitions: &ukehi::DefinitionBodies,
+    g: &Generated,
+    base: Digest,
+    i: usize,
+    goal: &ukehi::Goal,
+    prepared: bool,
+    replays: &mut usize,
+) -> Outcome {
     let mut replay_candidate = |bytes: &[u8]| {
         *replays += 1;
         replay(definitions, g, base, i, bytes)
     };
-    let goal = &g.obligations.list[i].goal;
+    let profile = Version::of(g).profile();
     let mut failure = None;
     for translation in [
         Translation::Direct,
@@ -613,7 +708,7 @@ pub(crate) fn search(
         match witness(translation, definitions, goal) {
             Ok(weights) => {
                 let cert = Certificate {
-                    profile: PROFILE.into(),
+                    profile: profile.into(),
                     base,
                     id: g.obligations.list[i].id.clone(),
                     goal: g.bundle.goal_names[i].digest,
@@ -621,6 +716,7 @@ pub(crate) fn search(
                     components: Vec::new(),
                     steps: Vec::new(),
                     cuts: Vec::new(),
+                    prepared,
                     weights,
                 };
                 return match cert.encode() {
@@ -642,7 +738,7 @@ pub(crate) fn search(
                 .collect::<Option<Vec<_>>>()
             {
                 let cert = Certificate {
-                    profile: PROFILE.into(),
+                    profile: profile.into(),
                     base,
                     id: g.obligations.list[i].id.clone(),
                     goal: g.bundle.goal_names[i].digest,
@@ -650,6 +746,7 @@ pub(crate) fn search(
                     components: vec![],
                     steps: Vec::new(),
                     cuts,
+                    prepared,
                     weights,
                 };
                 return match cert.encode() {
@@ -722,7 +819,7 @@ pub(crate) fn search(
         }
         if components.len() == goals.len() {
             let cert = Certificate {
-                profile: PROFILE.into(),
+                profile: profile.into(),
                 base,
                 id: g.obligations.list[i].id.clone(),
                 goal: g.bundle.goal_names[i].digest,
@@ -730,6 +827,7 @@ pub(crate) fn search(
                 components,
                 steps: Vec::new(),
                 cuts: Vec::new(),
+                prepared,
                 weights,
             };
             return match cert.encode() {
@@ -740,7 +838,7 @@ pub(crate) fn search(
     }
     if let Some((steps, weights)) = derivation::produce(goal, definitions) {
         let cert = Certificate {
-            profile: PROFILE.into(),
+            profile: profile.into(),
             base,
             id: g.obligations.list[i].id.clone(),
             goal: g.bundle.goal_names[i].digest,
@@ -748,6 +846,7 @@ pub(crate) fn search(
             steps,
             components: Vec::new(),
             cuts: Vec::new(),
+            prepared,
             weights,
         };
         return match cert.encode() {
@@ -876,7 +975,8 @@ pub fn coverage(ctx: &Ctx, report: Option<&Path>) -> i32 {
     let unadmitted: Vec<_> = unadmitted(&g, &definitions)
         .map(|(name, reason)| json!({"definition": name, "reason": reason}))
         .collect();
-    let data = json!({"profile":PROFILE,"package":pkg.name(),"source_tree":pkg.inventory.tree,"base":base,
+    let profile = Version::of(&g).profile();
+    let data = json!({"profile":profile,"package":pkg.name(),"source_tree":pkg.inventory.tree,"base":base,
         "replayed":accepted,"total":total,"open":total-accepted,"open_reasons":reasons,
         "definition_admission_error":admission,"unadmitted_definitions":unadmitted,"obligations":details});
     if let Some(path) = report {
@@ -897,7 +997,7 @@ pub fn coverage(ctx: &Ctx, report: Option<&Path>) -> i32 {
     ctx.reporter.status(
         "Saniwa",
         format!(
-            "{PROFILE} replayed {accepted}/{total} goals; {} open (coverage only)",
+            "{profile} replayed {accepted}/{total} goals; {} open (coverage only)",
             total - accepted
         ),
     );

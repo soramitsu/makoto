@@ -158,7 +158,7 @@ pub(crate) fn check_recorded<'a>(ctx: &Ctx, pkg: &'a Package, mut history: Optio
             outcomes = attempted;
             match admit(pkg, &g, &outcomes) {
                 Ok(verified) => {
-                    report_accepted(ctx, &g, crate::native_proof::PROFILE);
+                    report_accepted(ctx, &g, Profile::Linear.name_for(&g));
                     return check_specification(ctx, verified, &g, history);
                 }
                 Err(open) => CompileFailure::Goals(open),
@@ -316,7 +316,7 @@ fn attempt(
     selected: &(dyn Fn(&prove::Plan) -> bool + Sync),
     mut history: Option<&mut Execution>,
 ) -> Result<Vec<Option<Outcome>>, CompileFailure> {
-    let identity = profile.identity().map_err(CompileFailure::Base)?;
+    let identity = profile.identity(g).map_err(CompileFailure::Base)?;
     pkg.check_compiler_profile(identity.kernel.build)
         .map_err(CompileFailure::Base)?;
     // A command whose gate approved a Lean kernel elaborates afresh and keeps no copy.

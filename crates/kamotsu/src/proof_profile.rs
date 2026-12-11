@@ -49,12 +49,23 @@ impl Profile {
         }
     }
 
-    /// Resolve the exact replay profile named by an Ofuda.
+    /// Resolve the exact replay profile named by an Ofuda. Both native versions resolve to
+    /// the embedded checker; which one a package's goals use follows their Ukehi rules
+    /// ([`native_proof::Version::of`]), and verification compares the regenerated identity.
     pub(crate) fn named(name: &str) -> Option<Self> {
         match name {
-            native_proof::PROFILE => Some(Self::Linear),
+            native_proof::PROFILE | native_proof::PROFILE_4 => Some(Self::Linear),
             saniwa::evidence::PROFILE => Some(Self::Lean),
             _ => None,
+        }
+    }
+
+    /// The exact replay profile this selection uses for a goal list: `makoto-linear/4`
+    /// for goals generated under Ukehi rules version 2 (A3 §5).
+    pub(crate) fn name_for(self, g: &Generated) -> &'static str {
+        match self {
+            Self::Lean => saniwa::evidence::PROFILE,
+            Self::Linear => native_proof::Version::of(g).profile(),
         }
     }
 
@@ -66,10 +77,12 @@ impl Profile {
         }
     }
 
-    pub(crate) fn identity(self) -> Result<Toolchain, Diagnostics> {
+    /// The toolchain identity for a goal list. The native identity follows the goals'
+    /// Ukehi rules: `makoto-linear/3` for rules version 1, `makoto-linear/4` for 2.
+    pub(crate) fn identity(self, g: &Generated) -> Result<Toolchain, Diagnostics> {
         match self {
             Self::Lean => crate::identity::locate().map(|id| id.record),
-            Self::Linear => Ok(native_proof::identity()),
+            Self::Linear => Ok(native_proof::identity_of(native_proof::Version::of(g))),
         }
     }
 
@@ -92,7 +105,7 @@ impl Profile {
                     script: String::new(),
                     file: None,
                     stale: None,
-                    proof: ofuda::ProofRef::Portfolio(native_proof::PORTFOLIO.into()),
+                    proof: ofuda::ProofRef::Portfolio(native_proof::Version::of(g).portfolio().into()),
                 })
                 .collect(),
         }
@@ -172,7 +185,7 @@ impl ReplayBase {
                     progress(&plans[i], &outcome);
                     (outcome, usage)
                 });
-                let mut run = WitnessRun { directory, goals: Default::default() };
+                let mut run = WitnessRun { directory, goals: Default::default(), profile: native_proof::Version::of(g).profile().into() };
                 let outcomes = results.into_iter().zip(plans).map(|(result, plan)| {
                     result.map(|(outcome, usage)| {
                         run.goals.insert(plan.id.clone(), usage);
