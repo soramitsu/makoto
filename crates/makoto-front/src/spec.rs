@@ -211,8 +211,14 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::Paren(x) | ExprKind::Old(x) => self.spec_synth(x),
             ExprKind::IntBound { ty, .. } => Some(Ty::Int(int_ty(*ty))),
             ExprKind::Result => self.result_ty(),
+            // [0.2] `self` in a method's contract is the receiver parameter (lane L2).
+            ExprKind::SelfValue if self.self_ty().is_none() && self.lookup("self").is_some() => self.synth_path(&receiver(e.span)),
             ExprKind::SelfValue => self.self_ty(),
             ExprKind::Path(p) => self.synth_path(p),
+            // [0.2] Lane L2 (spec02.rs).
+            ExprKind::View(x) if self.env.v02() => self.synth_view(x),
+            ExprKind::TupleField { base, index, .. } if self.env.v02() => self.synth_tuple_field(base, *index),
+            ExprKind::Call(c) if self.env.v02() && self.synth_ctor(c).is_some() => self.synth_ctor(c),
             ExprKind::Call(c) => {
                 self.env.quiet += 1;
                 let r = self.resolve_value(&c.callee);
@@ -337,6 +343,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     Var::Bound(_, t) => Some(t),
                     Var::Synth(t) => t,
                     Var::Poisoned => None,
+                    Var::Alias(k) => Some(self.aliases[k].ty.clone()),
                 };
             }
         }
@@ -382,6 +389,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 Ok(sp(k, Ty::Int(t), span))
             }
             ExprKind::Path(p) => self.spec_path(p, hint, m),
+            ExprKind::Call(c) if self.env.v02() => self.spec_ctor(c, hint, span, m).unwrap_or_else(|| self.spec_call(c, span, m)),
             ExprKind::Call(c) => self.spec_call(c, span, m),
             ExprKind::Unreachable => {
                 self.err(codes::SPEC_IN_EXEC, span, "`unreachable` is executable code and cannot occur in a specification");
@@ -410,6 +418,8 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     Some(t) => Ok(sp(SpecKind::Result, t, span)),
                 }
             }
+            // [0.2] `self` in a method's contract is the receiver parameter (lane L2).
+            ExprKind::SelfValue if self.self_ty().is_none() && self.lookup("self").is_some() => self.spec_path(&receiver(span), hint, m),
             ExprKind::SelfValue => match self.self_ty() {
                 Some(t) => Ok(sp(SpecKind::SelfValue, t, span)),
                 None => {
@@ -568,6 +578,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 }
             },
             ExprKind::If(i) => self.spec_if(i, hint, m),
+            ExprKind::Match(mm) if self.env.v02() => self.spec_match_02(mm, hint, span, m),
             ExprKind::Match(mm) => self.spec_match(mm, hint, span, m),
             ExprKind::Block(b) => self.spec_block(b, hint, m),
             ExprKind::Quant(q) => {
@@ -593,6 +604,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 };
                 Ok(sp(k, Ty::Bool, span))
             }
+            // [0.2] Lane L2 (spec02.rs).
+            ExprKind::Tuple(xs) if self.env.v02() => self.spec_tuple(xs, hint, span, m),
+            ExprKind::TupleField { base, index, index_span } if self.env.v02() => self.spec_tuple_field(base, *index, *index_span, m),
+            ExprKind::View(x) if self.env.v02() => self.spec_view(x, span, m),
             ExprKind::Tuple(_)
             | ExprKind::TupleField { .. }
             | ExprKind::MethodCall(_)
@@ -653,7 +668,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             },
         };
         if let Ty::Int(t) = &ty {
-            if v < num_bigint::BigInt::from(IntTy::min(*t)) || v > num_bigint::BigInt::from(IntTy::max(*t)) {
+            if !t.contains_big(&v) {
                 self.err(codes::LITERAL_RANGE, span, format!("literal `{}{}` is out of the range of `{t}`", if negative { "-" } else { "" }, l.text));
                 return Err(());
             }
@@ -684,6 +699,15 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 return match v {
                     Var::Bound(id, t) => Ok(sp(SpecKind::Bound(id), t, span)),
                     Var::Poisoned | Var::Synth(_) => Err(()),
+                    // [0.2] (lane L2) An in-place binding has no specification term yet.
+                    Var::Alias(_) => {
+                        self.err(
+                            codes::WRONG_KIND,
+                            span,
+                            format!("not yet supported by this 0.2 front end: the in-place binding `{}` in a specification (mention the scrutinee instead)", p.name.name),
+                        );
+                        Err(())
+                    }
                     Var::Local(l) => {
                         if m.in_old && l.index() >= self.nparams {
                             self.err(codes::BAD_OLD, span, format!("inside `old` only parameters may occur, and `{}` is not one", p.name.name));
@@ -1184,4 +1208,9 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
         Ok(body)
     }
+}
+
+/// [0.2] The path naming a method's receiver parameter (lane L2).
+fn receiver(span: Span) -> ast::Path {
+    ast::Path { prefix: None, name: ast::Ident { name: "self".into(), span }, span }
 }

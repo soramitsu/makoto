@@ -39,6 +39,8 @@ pub(crate) fn intrinsic_by_name(name: &str) -> Option<Intrinsic> {
 pub(crate) struct Ctx {
     pub module: ModId,
     pub role: FileRole,
+    /// [0.2] The inherent `impl` block the reference is in (index in `Env::impls`).
+    pub imp: Option<usize>,
 }
 
 /// A definition in a module namespace.
@@ -81,12 +83,23 @@ pub(crate) struct Src<'a> {
     pub module: ModId,
     pub role: FileRole,
     pub item: &'a Item,
+    /// [0.2] The inherent `impl` block that contains the item (index in `Env::impls`).
+    pub imp: Option<usize>,
 }
 
 impl Src<'_> {
     pub fn ctx(&self) -> Ctx {
-        Ctx { module: self.module, role: self.role }
+        Ctx { module: self.module, role: self.role, imp: self.imp }
     }
+}
+
+/// [0.2] An inherent `impl` block (ch. 01 §8.5).
+pub(crate) struct ImplRec<'a> {
+    pub module: ModId,
+    pub role: FileRole,
+    pub imp: &'a ast::ImplItem,
+    /// The `Self` type: a struct or enum defined in this package.
+    pub self_ty: Lazy<Ty>,
 }
 
 pub(crate) struct FnRec<'a> {
@@ -197,10 +210,44 @@ pub(crate) struct TypeRec<'a> {
 #[derive(Clone, Debug)]
 pub(crate) enum Resolved {
     Fields(Vec<FieldInfo>),
-    Variants(Vec<String>),
+    Variants(Vec<VariantInfo>),
     Alias(Ty),
     Base(Ty),
 }
+
+/// How a variant's payload is written (ch. 01 §8.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VariantShape {
+    /// `V`: no payload.
+    Unit,
+    /// `V(A, B)`: positional fields `0`, `1`, ….
+    Tuple,
+    /// `V { x: A }`: named fields.
+    Named,
+}
+
+/// One variant of an enum: its name and payload fields (empty for a unit variant).
+#[derive(Clone, Debug)]
+pub(crate) struct VariantInfo {
+    pub name: String,
+    pub shape: VariantShape,
+    pub fields: Vec<FieldInfo>,
+}
+
+/// [0.2] A type the front end creates on demand: it has no source item. Its Core type id
+/// follows every source-defined type (`Env::synth_id`), in order of first demand, which is
+/// deterministic (ch. 03 §6.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SynthType {
+    /// A tuple type `(A, B, …)`: a struct with origin `Tuple` and fields `0`, `1`, ….
+    Tuple(Vec<Ty>),
+    /// `Result<T, E>` (`Ok(T)`, `Err(E)`): an enum with origin `Instance`. Built in until the
+    /// `std` prelude (plan lane L12) and the monomorphiser (lane L3) provide it.
+    Result(Ty, Ty),
+}
+
+/// The module of the built-in `Result` instances (the `std` prelude's module).
+pub(crate) const PRELUDE_MODULE: &str = "prelude";
 
 pub(crate) struct ConstRec<'a> {
     pub src: Src<'a>,
@@ -241,6 +288,20 @@ pub(crate) struct Env<'a> {
     /// Every reference [`Env::check_access`] allowed, by occurrence, with the context it was
     /// written in. Observation only: nothing the checker decides reads it (see [`crate::refs`]).
     pub observed: BTreeMap<(Span, Def), Ctx>,
+    /// The language profile of the package.
+    pub profile: crate::LanguageProfile,
+    /// [0.2] Types created on demand, in order of first demand (see [`SynthType`]).
+    pub synth: Vec<SynthType>,
+    /// [0.2] Inherent methods per Core type id of a source-defined struct or enum: method name
+    /// to index in `fns` (ch. 01 §8.5).
+    pub methods: BTreeMap<(TypeId, String), usize>,
+    /// [0.2] Inherent `impl` blocks, in collection order.
+    pub impls: Vec<ImplRec<'a>>,
+    /// [0.2] Per function record: the inherent `impl` block it is a method of.
+    pub method_of: BTreeMap<usize, usize>,
+    /// [0.2] The bytes of each distinct string literal lent as a constant (`Arg::Const`), in
+    /// order of first use. Literal `k` is package constant `consts.len() + k`.
+    pub lit_consts: Vec<Vec<u8>>,
 }
 
 /// The first FnId of a package-defined function (the five output intrinsics come first).
@@ -261,6 +322,41 @@ impl<'a> Env<'a> {
         &self.loaded.modules[m].name
     }
 
+    /// Whether the package is checked against the 0.2 services profile.
+    pub fn v02(&self) -> bool {
+        self.profile == crate::LanguageProfile::V0_2
+    }
+
+    /// The Core type id of a synthetic type, created on first demand.
+    pub fn synth_id(&mut self, t: SynthType) -> TypeId {
+        let k = match self.synth.iter().position(|x| *x == t) {
+            Some(k) => k,
+            None => {
+                self.synth.push(t);
+                self.synth.len() - 1
+            }
+        };
+        TypeId((self.core_types.len() + k) as u32)
+    }
+
+    /// [0.2] The package constant number of a string literal's bytes (one per distinct
+    /// literal).
+    pub fn literal_const(&mut self, bytes: Vec<u8>) -> u32 {
+        let k = match self.lit_consts.iter().position(|b| *b == bytes) {
+            Some(k) => k,
+            None => {
+                self.lit_consts.push(bytes);
+                self.lit_consts.len() - 1
+            }
+        };
+        (self.consts.len() + k) as u32
+    }
+
+    /// The synthetic type behind a Core type id, if it is one.
+    pub fn synth_of(&self, id: TypeId) -> Option<&SynthType> {
+        id.index().checked_sub(self.core_types.len()).and_then(|k| self.synth.get(k))
+    }
+
     pub fn optional_id(&mut self, i: Intrinsic) -> FnId {
         let pos = self.optional_intrinsics.iter().position(|v| *v == i).unwrap_or_else(|| {
             self.optional_intrinsics.push(i);
@@ -276,7 +372,7 @@ impl<'a> Env<'a> {
     // -----------------------------------------------------------------------------------------
     // Collection
 
-    pub fn new(loaded: &'a Loaded) -> Env<'a> {
+    pub fn new(loaded: &'a Loaded, profile: crate::LanguageProfile) -> Env<'a> {
         let n = loaded.modules.len();
         let mut env = Env {
             loaded,
@@ -295,6 +391,12 @@ impl<'a> Env<'a> {
             mod_edges: BTreeMap::new(),
             spec_deps: vec![BTreeSet::new(); n],
             observed: BTreeMap::new(),
+            profile,
+            synth: Vec::new(),
+            methods: BTreeMap::new(),
+            impls: Vec::new(),
+            method_of: BTreeMap::new(),
+            lit_consts: Vec::new(),
         };
         for m in 0..n {
             env.collect_module(m);
@@ -302,6 +404,7 @@ impl<'a> Env<'a> {
         for m in 0..n {
             env.collect_uses(m);
         }
+        env.collect_methods();
         env
     }
 
@@ -346,7 +449,7 @@ impl<'a> Env<'a> {
         let mut example_k = 0u32;
         for (role, _file, tree) in self.files_of(m) {
             for item in &tree.items {
-                let src = Src { module: m, role, item };
+                let src = Src { module: m, role, item, imp: None };
                 match &item.kind {
                     ItemKind::Fn(f) => {
                         let is_decl = f.body.is_none();
@@ -397,6 +500,7 @@ impl<'a> Env<'a> {
                         self.examples.push(ExampleRec { src, k: example_k, ex });
                     }
                     ItemKind::Use(_) | ItemKind::Mod(_) => {}
+                    ItemKind::Impl(i) if self.v02() && i.trait_ref.is_none() && i.generics.is_none() => self.collect_impl(m, role, item, i),
                     ItemKind::Trait(_) | ItemKind::Impl(_) => {
                         use makoto_syntax::codes::Unsupported as U;
                         let u = if matches!(item.kind, ItemKind::Trait(_)) { U::Traits } else { U::Methods };
@@ -406,6 +510,124 @@ impl<'a> Env<'a> {
                 }
             }
         }
+    }
+
+    /// [0.2] An inherent `impl` block: each method becomes a function record (not a module
+    /// item: methods are found through their type). A method declared in the spec file and
+    /// implemented in the implementation file is paired by `Self` type name and method name.
+    fn collect_impl(&mut self, m: ModId, role: FileRole, _item: &'a Item, i: &'a ast::ImplItem) {
+        let k = self.impls.len();
+        self.impls.push(ImplRec { module: m, role, imp: i, self_ty: Lazy::Todo });
+        let key = impl_key(i);
+        for member in &i.items {
+            let src = Src { module: m, role, item: member, imp: Some(k) };
+            let ItemKind::Fn(f) = &member.kind else {
+                let what = member.kind.keyword();
+                self.err(codes::WRONG_KIND, member.span, format!("not yet supported by this 0.2 front end: `{what}` items in an inherent `impl` block"));
+                continue;
+            };
+            let is_decl = f.body.is_none();
+            if !is_decl && role == FileRole::Impl {
+                let pair = self.method_of.iter().find_map(|(&fi, &ii)| {
+                    let rec = &self.fns[fi];
+                    (rec.module == m && rec.name == f.name.name && impl_key(self.impls[ii].imp) == key && rec.decl.is_some() && rec.imp.is_none())
+                        .then_some(fi)
+                });
+                if let Some(fi) = pair {
+                    self.fns[fi].imp = Some((src, f));
+                    continue;
+                }
+            }
+            let dup = self.method_of.iter().find_map(|(&fi, &ii)| {
+                let rec = &self.fns[fi];
+                (rec.module == m && rec.name == f.name.name && impl_key(self.impls[ii].imp) == key).then(|| rec.head().1.name.span)
+            });
+            if let Some(prev) = dup {
+                self.push_diag(
+                    Diagnostic::error(codes::DUPLICATE_DEFINITION, f.name.span, format!("method `{}` is defined twice for `{key}`", f.name.name))
+                        .with_label(prev, "first defined here"),
+                );
+                continue;
+            }
+            let idx = self.fns.len();
+            self.fns.push(FnRec {
+                module: m,
+                name: f.name.name.clone(),
+                decl: if is_decl { Some((src, f)) } else { None },
+                imp: if is_decl { None } else { Some((src, f)) },
+                sig: Lazy::Todo,
+            });
+            self.method_of.insert(idx, k);
+        }
+    }
+
+    /// [0.2] Resolve each inherent `impl` block's `Self` type and index its methods.
+    fn collect_methods(&mut self) {
+        for k in 0..self.impls.len() {
+            let Some(id) = self.impl_type_id(k) else { continue };
+            let fns: Vec<usize> = self.method_of.iter().filter(|(_, &ii)| ii == k).map(|(&fi, _)| fi).collect();
+            for fi in fns {
+                let name = self.fns[fi].name.clone();
+                match self.methods.get(&(id, name.clone())) {
+                    Some(&prev) if prev != fi => {
+                        let span = self.fns[fi].head().1.name.span;
+                        let first = self.fns[prev].head().1.name.span;
+                        self.push_diag(
+                            Diagnostic::error(codes::DUPLICATE_DEFINITION, span, format!("method `{name}` is defined twice for this type"))
+                                .with_label(first, "first defined here"),
+                        );
+                    }
+                    _ => {
+                        self.methods.insert((id, name), fi);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The `Self` type of an inherent `impl` block: a struct or enum defined in this package.
+    fn impl_type_id(&mut self, k: usize) -> Option<TypeId> {
+        match &self.impls[k].self_ty {
+            Lazy::Done(Ty::Struct(id) | Ty::Enum(id)) => return Some(*id),
+            Lazy::Done(_) | Lazy::Failed | Lazy::Busy => return None,
+            Lazy::Todo => {}
+        }
+        self.impls[k].self_ty = Lazy::Busy;
+        let (m, role, imp) = (self.impls[k].module, self.impls[k].role, self.impls[k].imp);
+        let cx = Ctx { module: m, role, imp: None };
+        let r = match &imp.self_ty.kind {
+            ast::TypeKind::Path(p) => match self.resolve_item(cx, p) {
+                Ok(Def::Type(idx)) => match (self.types[idx].kind, self.types[idx].core) {
+                    (TypeSrc::Struct(_), Some(id)) => Some(Ty::Struct(id)),
+                    (TypeSrc::Enum(_), Some(id)) => Some(Ty::Enum(id)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        match r {
+            Some(t @ (Ty::Struct(id) | Ty::Enum(id))) => {
+                self.impls[k].self_ty = Lazy::Done(t);
+                Some(id)
+            }
+            _ => {
+                self.err(
+                    codes::ORPHAN_IMPL,
+                    imp.self_ty.span,
+                    "an inherent `impl` block is for a struct or enum defined in this package (ch. 01 §8.5)",
+                );
+                self.impls[k].self_ty = Lazy::Failed;
+                None
+            }
+        }
+    }
+
+    /// [0.2] The `Self` type at `cx`, if `cx` is inside an inherent `impl` block.
+    pub fn impl_self_ty(&mut self, cx: Ctx) -> Option<Ty> {
+        let k = cx.imp?;
+        self.impl_type_id(k)?;
+        self.impls[k].self_ty.done().cloned()
     }
 
     fn add_type(&mut self, src: Src<'a>, name: &'a ast::Ident, kind: TypeSrc<'a>, in_core: bool) {
@@ -479,7 +701,7 @@ impl<'a> Env<'a> {
                     );
                     continue;
                 };
-                let cx = Ctx { module: m, role };
+                let cx = Ctx { module: m, role, imp: None };
                 if !self.check_access(cx, entry.def, item.span) {
                     continue;
                 }
@@ -582,5 +804,16 @@ impl<'a> Env<'a> {
     /// Whether `name` is a module of the package.
     pub fn is_module(&self, name: &str) -> bool {
         self.module_ids.contains_key(name)
+    }
+}
+
+/// [0.2] The pairing key of an inherent `impl` block: the written `Self` type.
+fn impl_key(i: &ast::ImplItem) -> String {
+    match &i.self_ty.kind {
+        ast::TypeKind::Path(p) => match &p.prefix {
+            Some(m) => format!("{}::{}", m.name, p.name.name),
+            None => p.name.name.clone(),
+        },
+        _ => format!("{:?}", i.self_ty.kind),
     }
 }

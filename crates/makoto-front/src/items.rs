@@ -49,6 +49,25 @@ impl<'a> Env<'a> {
         let mut params = Vec::new();
         let mut names = BTreeSet::new();
         let mut ok = true;
+        if let Some(sp) = &f.self_param {
+            // [0.2] A receiver: the first parameter, named `self` (ch. 01 §8.5). Only methods
+            // of an inherent `impl` block have one here.
+            match self.impl_self_ty(cx) {
+                Some(t) => {
+                    let mode = match sp.kind {
+                        ast::SelfKind::Value => ParamMode::Value,
+                        ast::SelfKind::Ref => ParamMode::Ref,
+                        ast::SelfKind::RefMut => ParamMode::RefMut,
+                    };
+                    names.insert("self".to_string());
+                    params.push(ParamSig { name: "self".into(), span: sp.span, ty: t, mode });
+                }
+                None => {
+                    self.err(codes::WRONG_KIND, sp.span, "a receiver `self` is allowed only on a method of an `impl` block");
+                    ok = false;
+                }
+            }
+        }
         for p in &f.params {
             if !names.insert(p.name.name.clone()) {
                 self.err(codes::DUPLICATE_MEMBER, p.name.span, format!("duplicate parameter `{}`", p.name.name));
@@ -64,6 +83,10 @@ impl<'a> Env<'a> {
                     return Ok((t, ParamMode::Ghost));
                 }
                 match &p.ty.kind {
+                    // [0.2] `&str`: the bytes, `[u8]` (the `utf8` refinement comes with `std`).
+                    TypeKind::Ref { mutable, referent } if self.v02() && matches!(referent.kind, TypeKind::Str) => {
+                        Ok((Ty::Slice(Box::new(Ty::Int(IntTy::U8))), if *mutable { ParamMode::RefMut } else { ParamMode::Ref }))
+                    }
                     TypeKind::Ref { mutable, referent } => {
                         let t = self.resolve_type(cx, referent)?;
                         if !self.check_formation(&t, Pos::Exec, referent.span) {
@@ -76,7 +99,8 @@ impl<'a> Env<'a> {
                         if !self.check_formation(&e, Pos::Exec, elem.span) {
                             return Err(());
                         }
-                        if !self.is_scalar(&e) {
+                        // [0.2] Slice elements may have any executable type except a slice.
+                        if !self.is_scalar(&e) && !(self.v02() && !matches!(e, Ty::Slice(_))) {
                             let es = self.ty_str(&e);
                             self.err(codes::BAD_TYPE_POSITION, elem.span, format!("slice elements must be scalars, not `{es}`"));
                             return Err(());
@@ -443,8 +467,9 @@ pub(crate) fn lower_fn(env: &mut Env, idx: usize) -> R<(Func, FnFacts)> {
     let module = env.fns[idx].module;
     let qname = QName::new(env.module_name(module), env.fns[idx].name.clone());
     let mut icx = ItemCx::new(env, head_src.ctx(), Kind::Fn { ret: sig.ret.clone(), effects: sig.effects.clone() });
-    for (p, ap) in sig.params.iter().zip(&imp.params) {
-        icx.add_param(&p.name, p.ty.clone(), p.mode, ap.span);
+    let spans = imp.self_param.iter().map(|sp| sp.span).chain(imp.params.iter().map(|ap| ap.span));
+    for (p, span) in sig.params.iter().zip(spans) {
+        icx.add_param(&p.name, p.ty.clone(), p.mode, span);
     }
     let mut requires = Vec::new();
     let mut ensures = Vec::new();

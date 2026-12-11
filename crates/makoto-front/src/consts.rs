@@ -40,14 +40,14 @@ fn big(v: i128) -> BigInt {
 }
 
 fn in_range(t: IntTy, v: &BigInt) -> bool {
-    *v >= big(t.min()) && *v <= big(t.max())
+    t.contains_big(v)
 }
 
 /// `v` modulo `2^N`, reinterpreted in `t`.
 pub(crate) fn wrap(t: IntTy, v: &BigInt) -> BigInt {
     let m = BigInt::one() << t.bits();
     let mut r = ((v % &m) + &m) % &m;
-    if t.signed() && r > big(t.max()) {
+    if t.signed() && r > t.max_big() {
         r -= &m;
     }
     r
@@ -100,7 +100,7 @@ pub(crate) fn exec_binop(op: BinaryOp, t: IntTy, a: &BigInt, b: &BigInt) -> Resu
             if b.is_zero() {
                 return Err("division by zero");
             }
-            if t.signed() && *a == big(t.min()) && *b == big(-1) {
+            if t.signed() && *a == t.min_big() && *b == big(-1) {
                 return Err("division overflow (`MIN / -1`)");
             }
             let (q, r) = trunc_divrem(a, b);
@@ -574,10 +574,10 @@ impl<'e, 'a> ConstEval<'e, 'a> {
             ExprKind::IntBound { ty, bound } => {
                 let t = int_ty(*ty);
                 let v = match bound {
-                    IntBound::Min => t.min(),
-                    IntBound::Max => t.max(),
+                    IntBound::Min => t.min_big(),
+                    IntBound::Max => t.max_big(),
                 };
-                Ok((Ty::Int(t), CValue::Int(big(v))))
+                Ok((Ty::Int(t), CValue::Int(v)))
             }
             ExprKind::Path(p) => match self.resolve_value(p)? {
                 ValueRef::Variant(id, i) => Ok((Ty::Enum(id), CValue::Variant(i))),

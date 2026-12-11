@@ -24,16 +24,26 @@
 
 mod body;
 pub mod codes;
+#[allow(dead_code)]
+mod conc;
 mod consts;
+mod control;
+mod data;
+mod drops;
 mod env;
 mod exec;
+mod gate;
 mod items;
 mod load;
+mod loans;
+mod matching;
+mod mono;
 mod patterns;
 mod proof;
 pub mod refs;
 mod shimenawa;
 mod spec;
+mod spec02;
 pub mod surface;
 mod types;
 
@@ -83,6 +93,19 @@ pub(crate) fn node_beyond_0_1(what: Beyond<'_>) -> (&'static str, String) {
 pub(crate) enum Beyond<'a> {
     Expr(&'a makoto_syntax::ast::ExprKind),
     Stmt(&'a makoto_syntax::ast::StmtKind),
+}
+
+/// The language profile a package is checked against (ch. 09, ch. 05 §11.1): the manifest's
+/// `toolchain.makoto`. `0.1.0` packages keep the 0.1 language exactly, with byte-identical
+/// Core (fixture S2-22); `0.2.0` packages may use the services profile (ch. 01 §8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LanguageProfile {
+    /// The 0.1 language: everything beyond it is refused at load with the 0.1 codes.
+    #[default]
+    V0_1,
+    /// The 0.2 services profile. The constructs this front end does not check yet are
+    /// refused at load, each by name (module `gate`).
+    V0_2,
 }
 
 /// Options of [`check_package`].
@@ -179,12 +202,24 @@ pub fn check_package(files: &[(&str, &[u8])], options: &Options) -> Result<Front
 /// Check a package with additional module declarations supplied by local library manifests.
 /// An explicit declaration in the root retains its original position.
 pub fn check_linked_package(files: &[(&str, &[u8])], options: &Options, linked: &[String]) -> Result<FrontOutput, Diagnostics> {
+    check_linked_package_as(LanguageProfile::V0_1, files, options, linked)
+}
+
+/// [`check_linked_package`] against an explicit language profile. The driver passes the
+/// profile of the manifest's `toolchain.makoto` (plan lane L11); [`check_package`] and
+/// [`check_linked_package`] check the 0.1 language.
+pub fn check_linked_package_as(
+    profile: LanguageProfile,
+    files: &[(&str, &[u8])],
+    options: &Options,
+    linked: &[String],
+) -> Result<FrontOutput, Diagnostics> {
     let mut diags = Diagnostics::new();
-    let loaded = match load::load(files, linked, &mut diags) {
+    let loaded = match load::load(files, linked, profile, &mut diags) {
         Some(l) if !diags.has_errors() => l,
         _ => return Err(sorted(diags)),
     };
-    let mut env = Env::new(&loaded);
+    let mut env = Env::new(&loaded, profile);
     let parts = elaborate(&mut env);
     diags.extend(std::mem::take(&mut env.diags));
     let Some(parts) = parts.filter(|_| !diags.has_errors()) else { return Err(failure(diags)) };
@@ -444,7 +479,64 @@ fn check_module_graph(env: &mut Env) {
     }
 }
 
+/// [0.2] Name the synthetic types and the inherent methods by canonical text (ch. 03 §6.1):
+/// a tuple `(A,B)` and a `Result` instance `Result<T,E>` in the prelude module, a method
+/// `Type::method` in the module of its `impl` block. Synthetic types are named in order of
+/// creation, so an element's name exists before the type that contains it.
+fn name_synthetic_items(env: &Env, program: &mut Program) {
+    use makoto_core::names::{canonical_type, inherent_method_name, instance_name};
+    let base = env.core_types.len();
+    for k in 0..env.synth.len() {
+        let name = match &env.synth[k] {
+            env::SynthType::Tuple(_) => canonical_type(program, &Ty::Struct(TypeId((base + k) as u32))),
+            env::SynthType::Result(ok, err) => instance_name("Result", &[canonical_type(program, ok), canonical_type(program, err)]),
+        };
+        match &mut program.types[base + k] {
+            TypeDef::Struct(s) => s.name.name = name,
+            TypeDef::Enum(e) => e.name.name = name,
+            TypeDef::Refine(_) => unreachable!("synthetic types are structs and enums"),
+        }
+    }
+    for (&fi, &ii) in &env.method_of {
+        let Some(self_ty) = env.impls[ii].self_ty.done() else { continue };
+        let text = canonical_type(program, self_ty);
+        let f = &mut program.fns[Env::fn_id(fi).index()];
+        f.name.name = inherent_method_name(&text, &env.fns[fi].name);
+    }
+}
+
+/// [0.2] Test support: check a package under the 0.2 profile and return its Core program
+/// before validation (the 0.1 validator refuses every 0.2 node until plan lane L5 extends it).
+#[cfg(test)]
+pub(crate) fn lower_02(files: &[(&str, &str)]) -> Result<Program, Diagnostics> {
+    let inputs: Vec<(&str, &[u8])> = files.iter().map(|(p, t)| (*p, t.as_bytes())).collect();
+    let options = Options { package: "probe".into(), ..Options::default() };
+    let mut diags = Diagnostics::new();
+    let loaded = match load::load(&inputs, &[], LanguageProfile::V0_2, &mut diags) {
+        Some(l) if !diags.has_errors() => l,
+        _ => return Err(sorted(diags)),
+    };
+    let mut env = Env::new(&loaded, LanguageProfile::V0_2);
+    let parts = elaborate(&mut env);
+    diags.extend(std::mem::take(&mut env.diags));
+    let Some(parts) = parts.filter(|_| !diags.has_errors()) else { return Err(failure(diags)) };
+    assemble_program(&mut env, &loaded, parts, &options).map(|(p, _)| p)
+}
+
 fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Options) -> Result<FrontOutput, Diagnostics> {
+    let (program, parts) = assemble_program(env, loaded, parts, options)?;
+    finish(env, loaded, program, parts, options)
+}
+
+/// What `finish` needs of the elaborated parts after the program is built.
+struct Rest {
+    charged: Vec<BTreeSet<Effect>>,
+    entry: FnId,
+}
+
+/// Build the Core program: types (source-defined, then synthetic), constants (source, then
+/// lent literals), functions, examples; then name the synthetic items.
+fn assemble_program(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Options) -> Result<(Program, Rest), Diagnostics> {
     // Types.
     let mut types = Vec::new();
     for k in 0..env.core_types.len() {
@@ -458,12 +550,35 @@ fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Option
                 let fields = env.struct_fields(id).into_iter().map(|f| FieldDef { name: f.name, ty: f.ty }).collect();
                 TypeDef::Struct(StructDef { name, fields, copy: env.struct_is_copy(id), linear: false, origin: None, span })
             }
-            env::TypeSrc::Enum(_) => TypeDef::Enum(EnumDef { name, variants: env.enum_variants(id), payloads: Vec::new(), origin: None, span }),
+            env::TypeSrc::Enum(_) => TypeDef::Enum(EnumDef { name, variants: env.enum_variants(id), payloads: env.enum_payloads(id), origin: None, span }),
             env::TypeSrc::Alias(_) => {
                 let base = env.refine_base(id).unwrap_or(Ty::Bool);
                 let pred = env.force_pred(idx).unwrap_or_else(|()| Spec::new(SpecKind::Bool(true), Ty::Bool, span));
                 TypeDef::Refine(RefineDef { name, base, pred, span })
             }
+        };
+        types.push(def);
+    }
+    // [0.2] Synthetic types, after the source-defined ones in order of first demand. Their
+    // names are canonical texts, set below once the program exists.
+    for k in 0..env.synth.len() {
+        let id = TypeId((env.core_types.len() + k) as u32);
+        let def = match env.synth[k].clone() {
+            env::SynthType::Tuple(ts) => TypeDef::Struct(StructDef {
+                name: QName::new(env::PRELUDE_MODULE, ""),
+                fields: ts.into_iter().enumerate().map(|(i, ty)| FieldDef { name: i.to_string(), ty }).collect(),
+                copy: env.struct_is_copy(id),
+                linear: false,
+                origin: Some(TypeOrigin::Tuple),
+                span: Span::DUMMY,
+            }),
+            env::SynthType::Result(ok, err) => TypeDef::Enum(EnumDef {
+                name: QName::new(env::PRELUDE_MODULE, ""),
+                variants: vec!["Ok".into(), "Err".into()],
+                payloads: vec![vec![ok], vec![err]],
+                origin: Some(TypeOrigin::Instance),
+                span: Span::DUMMY,
+            }),
         };
         types.push(def);
     }
@@ -482,12 +597,25 @@ fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Option
             span: src.item.span,
         });
     }
+    // [0.2] String literals lent as constants, after the source constants (ch. 03 §6.2).
+    for (k, bytes) in env.lit_consts.iter().enumerate() {
+        let u8t = Ty::Int(IntTy::U8);
+        let ty = Ty::Array(Box::new(u8t.clone()), bytes.len() as u32);
+        let elems = bytes.iter().map(|b| Spec::new(SpecKind::Int(b.to_string()), u8t.clone(), Span::DUMMY)).collect();
+        consts.push(ConstDef {
+            name: QName::new(env.module_name(0), format!("{{str#{k}}}")),
+            ty: ty.clone(),
+            value: Spec::new(SpecKind::Array(elems), ty, Span::DUMMY),
+            public: false,
+            span: Span::DUMMY,
+        });
+    }
     let mut fns: Vec<Func> = makoto_validate::build::INTRINSICS.iter().map(|i| makoto_validate::build::intrinsic_func(*i)).collect();
     fns.extend(parts.fns);
     for &i in &env.optional_intrinsics {
         fns.push(makoto_validate::build::intrinsic_func(i));
     }
-    let program = Program {
+    let mut program = Program {
         package: options.package.clone(),
         files: loaded.paths.clone(),
         types,
@@ -498,6 +626,12 @@ fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Option
         examples: parts.examples,
         entry: Some(parts.entry),
     };
+    name_synthetic_items(env, &mut program);
+    Ok((program, Rest { charged: parts.charged, entry: parts.entry }))
+}
+
+/// Validate the program and collect the facts for the driver.
+fn finish(env: &mut Env, loaded: &load::Loaded, program: Program, parts: Rest, options: &Options) -> Result<FrontOutput, Diagnostics> {
     if let Err(ds) = makoto_validate::validate(&program) {
         let mut out = Diagnostics::new();
         for d in ds {
@@ -571,3 +705,5 @@ fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Option
 
 #[cfg(test)]
 mod language_tests;
+#[cfg(test)]
+mod tests_02;
