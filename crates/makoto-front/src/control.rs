@@ -369,13 +369,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         };
         let root = px.place.local;
         let usize_t = Ty::Int(IntTy::Usize);
+        // The length on entry (`old_len` of ch. 01 §8.7).
+        let len = self.temp(usize_t.clone(), place.span);
+        self.emit(StmtKind::Let { dst: len, rv: Rvalue::Len(px.place.clone()) }, place.span);
         // The window: `0..len`, or the checked bounds of the subslice.
         let (start, n) = match sub {
-            None => {
-                let n = self.temp(usize_t.clone(), place.span);
-                self.emit(StmtKind::Let { dst: n, rv: Rvalue::Len(px.place.clone()) }, place.span);
-                (Operand::Const(ConstVal::int(0, IntTy::Usize)), n)
-            }
+            None => (Operand::Const(ConstVal::int(0, IntTy::Usize)), len),
             Some((lo, hi)) => {
                 let before = self.log.len();
                 let lo_op = match lo {
@@ -390,11 +389,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                         Some(o) => o,
                         None => return Err(()),
                     },
-                    None => {
-                        let t = self.temp(usize_t.clone(), whole.span);
-                        self.emit(StmtKind::Let { dst: t, rv: Rvalue::Len(px.place.clone()) }, whole.span);
-                        Operand::Copy(t)
-                    }
+                    None => Operand::Copy(len),
                 };
                 self.index_reads.extend(before..self.log.len());
                 let lo_dst = self.temp(usize_t.clone(), whole.span);
@@ -417,7 +412,13 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         let int = |l: LocalId| sp(SpecKind::Lift(bx(sp(SpecKind::Local(l), Ty::Int(IntTy::Usize), span))), Ty::MathInt, span);
         let le = |a: Spec, b: Spec| sp(SpecKind::Binary(SpecBinOp::Le, bx(a), bx(b)), Ty::Bool, span);
         let and = |a: Spec, b: Spec| sp(SpecKind::Binary(SpecBinOp::And, bx(a), bx(b)), Ty::Bool, span);
-        invariants.insert(0, Clause { prop: and(le(start_spec, int(c)), le(int(c), int(n))), origin: ClauseOrigin::Inline, span: f.pat.span });
+        let mut window = and(le(start_spec, int(c)), le(int(c), int(n)));
+        // `v.len() == old_len`: the loan keeps the length (stated for the provers' frame).
+        if let Some(v) = self.place_spec(&px.place, span) {
+            let now = sp(SpecKind::SeqLen(bx(sp(SpecKind::View(bx(v)), Ty::Seq(Box::new(et.clone())), span))), Ty::MathInt, span);
+            window = and(sp(SpecKind::Binary(SpecBinOp::Eq, bx(now), bx(int(len))), Ty::Bool, span), window);
+        }
+        invariants.insert(0, Clause { prop: window, origin: ClauseOrigin::Inline, span: f.pat.span });
         if !has_decreases {
             decreases.push(sp(SpecKind::Binary(SpecBinOp::Sub, bx(int(n)), bx(int(c))), Ty::MathInt, span));
         }
@@ -462,6 +463,32 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         self.emit(StmtKind::While { head, cond, invariants, decreases, body, unroll: false }, span);
         self.reachable = true;
         Ok(())
+    }
+
+    /// The specification value of a place made of field selections and indexings (`None` for
+    /// payload, subslice and dereference projections).
+    fn place_spec(&mut self, p: &Place, span: Span) -> Option<Spec> {
+        let mut s = sp(SpecKind::Local(p.local), self.local_ty(p.local), span);
+        for pr in &p.proj {
+            s = match pr {
+                Proj::Field(k) => {
+                    let Ty::Struct(id) = self.env.strip(&s.ty) else { return None };
+                    let t = self.env.struct_fields(id).get(*k as usize)?.ty.clone();
+                    sp(SpecKind::Field(bx(s), *k), t, span)
+                }
+                Proj::Index(i) => {
+                    let et = match self.env.strip(&s.ty) {
+                        Ty::Array(t, _) | Ty::Slice(t) => *t,
+                        _ => return None,
+                    };
+                    let seq = sp(SpecKind::View(bx(s)), Ty::Seq(Box::new(et.clone())), span);
+                    let ix = sp(SpecKind::Lift(bx(sp(SpecKind::Local(*i), Ty::Int(IntTy::Usize), span))), Ty::MathInt, span);
+                    sp(SpecKind::SeqIndex(bx(seq), bx(ix)), et, span)
+                }
+                _ => return None,
+            };
+        }
+        Some(s)
     }
 
     /// `E0660` if `l` is lent for the whole of an enclosing `for` loop.

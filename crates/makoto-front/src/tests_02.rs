@@ -393,6 +393,8 @@ fn the_gate_names_what_is_not_checked_yet() {
         ("trait T { fn m(&self); }\nfn main() {}", makoto_syntax::codes::Unsupported::Traits.code()),
         ("fn f(v: Vec<u8>) {}\nfn main() {}", makoto_syntax::codes::Unsupported::HeapAllocation.code()),
         ("fn f() uses net {}\nfn main() {}", makoto_syntax::codes::Unsupported::Effect.code()),
+        ("fn f(out: &mut [u8]) writes out[0 .. 1] {}\nfn main() {}", makoto_syntax::codes::UNEXPECTED_TOKEN),
+        ("fn main() { let x = u64::default(); }", makoto_syntax::codes::Unsupported::Methods.code()),
     ] {
         match lower(src) {
             Ok(_) => panic!("{src}: accepted"),
@@ -595,9 +597,11 @@ fn sum(a: &[u64; 6], lo: usize) -> u64
     s
 }
 fn main() { let v: [u64; 6] = [1, 2, 3, 4, 5, 6]; let s = sum(&v, 2); }";
-    let (p, _) = ok02(src);
+    let (p, json) = ok02(src);
     let checks = stmts(&p).iter().filter(|s| matches!(s, StmtKind::RangeCheck { .. })).count();
     assert_eq!(checks, 2);
+    // The conjoined invariant `v.len() == old_len` (ch. 01 §8.7).
+    assert!(json.contains("\"SeqLen\""), "{json}");
     err02("fn f(o: u8) -> u8 { let x = o else { return 0; }; x }\nfn main() {}", codes::UNREACHABLE_PATTERN);
 }
 
@@ -633,4 +637,13 @@ fn main() { let mut a: [u64; 4] = [5, 6, 7, 8]; scribble(&mut a[0..2]); assert a
     while i < 10 invariant i <= 10 invariant total == 2 * i decreases 10 - i { i = i + 1; if i == 5 { continue; } total = total + 2; } }",
     );
     assert!(stmts(&p).iter().any(|s| matches!(s, StmtKind::Continue { depth: 0 })));
+}
+
+#[test]
+fn the_gate_refuses_uninterpreted_spec_functions() {
+    let files = [("src/main.mkt", "mod m;\nfn main() {}"), ("src/m.mkt", "fn g() {}"), ("src/m.spec.mkt", "pub spec fn h(x: u8) -> bool;")];
+    match lower_02(&files) {
+        Ok(_) => panic!("accepted"),
+        Err(d) => assert!(d.iter().any(|x| x.message.contains("spec functions without a body")), "{d:?}"),
+    }
 }
