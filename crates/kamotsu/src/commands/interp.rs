@@ -17,7 +17,8 @@
 //!
 //! The options describe the interpreter's environment; the interpreter (`makoto-interp`)
 //! applies them. A 0.1 program has no task, no allocation and no host effect, so for it they
-//! change nothing.
+//! change nothing. An interpreter that cannot apply them refuses a run that asks for anything
+//! but the defaults ([`refuse_unapplied`]); it never runs as if the options were absent.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -125,6 +126,30 @@ impl InterpOptions {
 }
 
 /// Read a world file strictly (see the module documentation).
+/// Whether the reference interpreter linked into this build applies the options. The 0.1
+/// interpreter has no scheduler, allocation oracle or world; the 0.2 one takes them as
+/// `makoto_interp::RunOptions` (`Interpreter::with_run_options`).
+pub const APPLIED: bool = false;
+
+/// Refuse, before anything is loaded or written, a run that asks for options the interpreter
+/// of this build cannot apply: `K0507` and exit 3, an infrastructure condition rather than a
+/// verdict on the program. The defaults are always accepted.
+pub fn refuse_unapplied(ctx: &super::Ctx, options: &InterpOptions) -> Option<i32> {
+    if APPLIED || options.is_default() {
+        return None;
+    }
+    ctx.reporter.diagnostic(
+        &makoto_base::Diagnostic::error(
+            crate::codes::INTERPRETER,
+            makoto_base::Span::DUMMY,
+            "this toolchain's interpreter cannot apply `--sched-seed`, `--alloc-fail-at`, `--alloc-fail-seed` or `--world`",
+        )
+        .with_note("nothing was run; omit the options to run with the defaults"),
+        &makoto_base::SourceMap::new(),
+    );
+    Some(super::INFRASTRUCTURE)
+}
+
 pub fn read_world(path: &Path) -> Result<World, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read the world file {}: {e}", path.display()))?;
     parse_world(&bytes).map_err(|e| format!("world file {}: {e}", path.display()))

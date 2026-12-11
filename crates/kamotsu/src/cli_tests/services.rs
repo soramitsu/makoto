@@ -53,6 +53,17 @@ fn interpreter_options_are_checked_before_loading_a_package() {
         let message = invoke(&tmp.0, &args, super::super::USAGE);
         assert!(message.contains("error[K000"), "{args:?}: {message}");
     }
+    // Well-formed options the interpreter of this build cannot apply: refused before loading.
+    fs::write(tmp.0.join("world.json"), r#"{"env":{},"args":[],"steady_ms":[],"unix_ms":[],"random_hex":""}"#).unwrap();
+    for args in ["run --sched-seed 7", "test --alloc-fail-at 2", "run --alloc-fail-seed 1", "test --world world.json"] {
+        let args: Vec<_> = args.split_whitespace().collect();
+        let message = invoke(&tmp.0, &args, 3);
+        assert!(message.contains("K0507") && message.contains("nothing was run"), "{args:?}: {message}");
+        assert!(!tmp.0.join("target").exists());
+    }
+    // The defaults are accepted (the run then fails only because there is no package here).
+    let message = invoke(&tmp.0, &["run", "--sched-seed", "0"], 1);
+    assert!(!message.contains("K0507"), "{message}");
     fs::write(tmp.0.join("bad.json"), r#"{"env":{},"args":[],"steady_ms":[],"unix_ms":[]}"#).unwrap();
     let message = invoke(&tmp.0, &["run", "--world", "bad.json"], super::super::USAGE);
     assert!(message.contains("missing key `random_hex`"), "{message}");

@@ -33,10 +33,13 @@ pub struct Options {
 }
 
 pub fn run_with_options(ctx: &Ctx, native: bool, report: Option<&Path>, options: &Options) -> i32 {
-    let Some(pkg) = ctx.load_for(crate::approval::Operation::test(native)) else { return FAILURE };
     if !options.interp.is_default() {
         ctx.reporter.record("interpreter-options", options.interp.to_json());
     }
+    if let Some(status) = super::interp::refuse_unapplied(ctx, &options.interp) {
+        return status;
+    }
+    let Some(pkg) = ctx.load_for(crate::approval::Operation::test(native)) else { return FAILURE };
     if let Err(stop) = run_loaded(ctx, &pkg, native, report) {
         return stop.status;
     }
