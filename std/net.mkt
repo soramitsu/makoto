@@ -1,0 +1,159 @@
+// std::net bodies. A failed TLS upgrade has already closed the socket (01 §6.4), so the
+// consumed `TcpStream` needs no further close on that path.
+
+fn code_to_unit(r: i64) -> Result<(), i64>
+    requires (-4095 <= r && r <= -1) || r == 0
+    ensures match result {
+        Ok(_) => r == 0,
+        Err(e) => e == r,
+    }
+{
+    if r < 0 { Err(r) } else { Ok(()) }
+}
+
+impl TcpListener {
+    pub fn bind(host: &[u8], port: u16, backlog: u32) -> Result<TcpListener, i64> {
+        let r: i64 = os_listen(host, host.len(), port, backlog);
+        if r < 0 { Err(r) } else { Ok(TcpListener { h: r }) }
+    }
+
+    pub fn accept(&self, d: &Deadline) -> Result<TcpStream, i64> {
+        let r: i64 = os_accept(self.h, d.millis());
+        if r < 0 { Err(r) } else { Ok(TcpStream { h: r }) }
+    }
+
+    pub fn local_port(&self) -> Result<u16, i64> {
+        let r: i64 = os_local_port(self.h);
+        if r < 0 { Err(r) } else { Ok(r as u16) }
+    }
+
+    pub fn close(self) -> Result<(), i64> {
+        let TcpListener { h } = self;
+        code_to_unit(os_net_close(h))
+    }
+}
+
+impl TcpStream {
+    pub fn connect(host: &[u8], port: u16, timeout_ms: u32) -> Result<TcpStream, i64> {
+        let r: i64 = os_connect(host, host.len(), port, timeout_ms);
+        if r < 0 { Err(r) } else { Ok(TcpStream { h: r }) }
+    }
+
+    pub fn upgrade_tls_pinned(self, host: &[u8], alpn: &[u8]) -> Result<TlsStream, i64> {
+        let TcpStream { h } = self;
+        let r: i64 = os_tls_connect(h, host, host.len(), alpn, alpn.len());
+        if r < 0 { Err(r) } else { Ok(TlsStream { h: h }) }
+    }
+
+    pub fn upgrade_tls_verified(self, host: &[u8], alpn: &[u8]) -> Result<TlsStream, i64> {
+        let TcpStream { h } = self;
+        let r: i64 = os_tls_verified(h, host, host.len(), alpn, alpn.len());
+        if r < 0 { Err(r) } else { Ok(TlsStream { h: h }) }
+    }
+
+    pub fn upgrade_tls_client(
+        self,
+        host: &[u8],
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        alpn: &[u8],
+        d: &Deadline,
+    ) -> Result<TlsStream, i64> {
+        let TcpStream { h } = self;
+        let r: i64 = os_tls_client(h, host, host.len(), ca_pem, cert_pem, key_pem, alpn, d.millis());
+        if r < 0 { Err(r) } else { Ok(TlsStream { h: h }) }
+    }
+
+    pub fn recv(&mut self, out: &mut [u8], start: usize, n: usize, d: &Deadline) -> Result<usize, i64> {
+        let r: i64 = os_recv(self.h, out, start, n, d.millis());
+        if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+
+    pub fn send(&mut self, b: &[u8], start: usize, n: usize, d: &Deadline) -> Result<usize, i64> {
+        let r: i64 = os_send(self.h, b, start, n, d.millis());
+        if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+
+    pub fn send_all(&mut self, b: &[u8], d: &Deadline) -> Result<(), i64> {
+        let mut at: usize = 0;
+        while at < b.len()
+            invariant at <= b@.len()
+            decreases b@.len() - at
+        {
+            let k: usize = self.send(b, at, b.len() - at, d)?;
+            if k == 0 {
+                // The host promises at least one byte (01 §8.11); 0 is reported as `-EIO`.
+                return Err(-5);
+            }
+            at = at + k;
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self, how: Shutdown) -> Result<(), i64> {
+        let w: u8 = match how {
+            Shutdown::Read => 0,
+            Shutdown::Write => 1,
+            Shutdown::Both => 2,
+        };
+        code_to_unit(os_shutdown(self.h, w))
+    }
+
+    pub fn close(self) -> Result<(), i64> {
+        let TcpStream { h } = self;
+        code_to_unit(os_net_close(h))
+    }
+}
+
+impl TlsStream {
+    pub fn peer_der(&mut self, out: &mut [u8]) -> Result<usize, i64> {
+        let r: i64 = os_tls_peer_der(self.h, out);
+        if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+
+    pub fn alpn(&mut self, out: &mut [u8]) -> Result<usize, i64> {
+        let r: i64 = os_tls_alpn(self.h, out);
+        if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+
+    pub fn recv(&mut self, out: &mut [u8], start: usize, n: usize, d: &Deadline) -> Result<usize, i64> {
+        let r: i64 = os_recv(self.h, out, start, n, d.millis());
+        if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+
+    pub fn send(&mut self, b: &[u8], start: usize, n: usize, d: &Deadline) -> Result<usize, i64> {
+        let r: i64 = os_send(self.h, b, start, n, d.millis());
+        if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+
+    pub fn send_all(&mut self, b: &[u8], d: &Deadline) -> Result<(), i64> {
+        let mut at: usize = 0;
+        while at < b.len()
+            invariant at <= b@.len()
+            decreases b@.len() - at
+        {
+            let k: usize = self.send(b, at, b.len() - at, d)?;
+            if k == 0 {
+                // The host promises at least one byte (01 §8.11); 0 is reported as `-EIO`.
+                return Err(-5);
+            }
+            at = at + k;
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self, how: Shutdown) -> Result<(), i64> {
+        let w: u8 = match how {
+            Shutdown::Read => 0,
+            Shutdown::Write => 1,
+            Shutdown::Both => 2,
+        };
+        code_to_unit(os_shutdown(self.h, w))
+    }
+
+    pub fn close(self) -> Result<(), i64> {
+        let TlsStream { h } = self;
+        code_to_unit(os_net_close(h))
+    }
+}

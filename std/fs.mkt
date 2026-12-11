@@ -1,0 +1,114 @@
+// std::fs bodies.
+
+fn code_to_unit(r: i64) -> Result<(), i64>
+    requires (-4095 <= r && r <= -1) || r == 0
+    ensures match result {
+        Ok(_) => r == 0,
+        Err(e) => e == r,
+    }
+{
+    if r < 0 { Err(r) } else { Ok(()) }
+}
+
+fn mode_byte(m: OpenMode) -> u8
+    ensures result as int == mode_code(m)
+{
+    match m {
+        OpenMode::Read => 0,
+        OpenMode::CreateNew => 1,
+        OpenMode::Locked => 3,
+        OpenMode::ReadOwnerOnly => 4,
+        OpenMode::CreateNewReadWrite => 5,
+    }
+}
+
+impl File {
+    pub fn open(path: &[u8], mode: OpenMode) -> Result<File, i64> {
+        let r: i64 = os_open(path, path.len(), mode_byte(mode));
+        if r < 0 { Err(r) } else { Ok(File { h: r }) }
+    }
+
+    pub fn tempfile() -> Result<File, i64> {
+        let r: i64 = os_tempfile();
+        if r < 0 { Err(r) } else { Ok(File { h: r }) }
+    }
+
+    pub fn read(&mut self, out: &mut [u8], start: usize, n: usize) -> Result<usize, i64> {
+        let r: i64 = os_read(self.h, out, start, n);
+        if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+
+    pub fn read_at(&mut self, out: &mut [u8], start: usize, n: usize, pos: usize) -> Result<usize, i64> {
+        let r: i64 = os_read_at(self.h, out, start, n, pos);
+        if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+
+    pub fn write(&mut self, b: &[u8], start: usize, n: usize) -> Result<usize, i64> {
+        let r: i64 = os_write(self.h, b, start, n);
+        if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+
+    pub fn write_all(&mut self, b: &[u8]) -> Result<(), i64> {
+        let mut at: usize = 0;
+        // `partial`-free: a zero-byte write is reported as `-EIO` rather than retried
+        // forever, so the loop decreases.
+        while at < b.len()
+            invariant at <= b@.len()
+            decreases b@.len() - at
+        {
+            let k: usize = self.write(b, at, b.len() - at)?;
+            if k == 0 {
+                return Err(-5);
+            }
+            at = at + k;
+        }
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> Result<(), i64> {
+        code_to_unit(os_sync(self.h))
+    }
+
+    pub fn snapshot(&mut self, out: &mut [u8; 64]) -> Result<(), i64> {
+        let r: i64 = os_file_snapshot(self.h, out);
+        if r < 0 { Err(r) } else { Ok(()) }
+    }
+
+    pub fn close(self) -> Result<(), i64> {
+        let File { h } = self;
+        code_to_unit(os_close(h))
+    }
+}
+
+impl Dir {
+    pub fn open(path: &[u8]) -> Result<Dir, i64> {
+        let r: i64 = os_open(path, path.len(), 2);
+        if r < 0 { Err(r) } else { Ok(Dir { h: r }) }
+    }
+
+    pub fn next(&mut self, out: &mut [u8]) -> Result<usize, i64> {
+        let r: i64 = os_dir_next(self.h, out);
+        if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+
+    pub fn sync(&mut self) -> Result<(), i64> {
+        code_to_unit(os_sync(self.h))
+    }
+
+    pub fn close(self) -> Result<(), i64> {
+        let Dir { h } = self;
+        code_to_unit(os_close(h))
+    }
+}
+
+pub fn create_dir(path: &[u8]) -> Result<(), i64> {
+    code_to_unit(os_mkdir(path, path.len()))
+}
+
+pub fn remove_file(path: &[u8]) -> Result<(), i64> {
+    code_to_unit(os_unlink(path, path.len()))
+}
+
+pub fn hard_link(src: &[u8], dst: &[u8]) -> Result<(), i64> {
+    code_to_unit(os_link(src, src.len(), dst, dst.len()))
+}

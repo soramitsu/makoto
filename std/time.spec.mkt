@@ -1,0 +1,107 @@
+// std::time: steady and wall clocks, sleeping and deadlines (01 §8.11 `time`).
+//
+// The host promises no steady-clock monotonicity (04 §9.12 H5), so `Clock` keeps the
+// largest reading it has returned and never goes back. A `Deadline` is an absolute steady
+// value as `deadline_ms` arguments take it (01 §8.11); `Deadline::never()` is `u64::MAX`.
+// Errors are host codes in `[-4095, -1]`.
+//
+// Waiting on: F4a `time` effect and host contracts (L4, L6, L10b); F1a `Result`, methods
+// (L2). Every body is 0.1-expressible apart from `Result` and `uses time`.
+
+use io::os_code;
+
+pub struct Instant {
+    ms: u64,
+}
+
+pub struct Deadline {
+    at_ms: u64,
+}
+
+/// Remembers the largest steady reading so `now` is monotonic.
+pub struct Clock {
+    last: u64,
+}
+
+impl Instant {
+    pub spec fn millis(&self) -> int {
+        self.ms as int
+    }
+
+    /// Milliseconds from `earlier` to `self`, 0 when `earlier` is later.
+    pub fn since(&self, earlier: &Instant) -> u64
+        ensures self.ms >= earlier.ms ==> result == self.ms - earlier.ms
+        ensures self.ms < earlier.ms ==> result == 0;
+}
+
+impl Deadline {
+    pub fn never() -> Deadline
+        ensures result.at_ms == 18446744073709551615;
+
+    /// `ms` after `t`, saturating at `never()`.
+    pub fn after(t: &Instant, ms: u64) -> Deadline
+        ensures t.ms as int + ms as int <= 18446744073709551615 ==> result.at_ms == t.ms + ms
+        ensures t.ms as int + ms as int > 18446744073709551615 ==> result.at_ms == 18446744073709551615;
+
+    pub fn millis(&self) -> u64
+        ensures result == self.at_ms;
+
+    pub fn expired(&self, now: &Instant) -> bool
+        ensures result == (now.ms >= self.at_ms);
+}
+
+impl Clock {
+    pub fn new() -> Clock
+        ensures result.last == 0;
+
+    pub fn now(&mut self) -> Result<Instant, i64>
+        uses time
+        ensures match result {
+            Ok(t) => t.ms >= old(*self).last && self.last == t.ms,
+            Err(e) => os_code(e) && self.last == old(*self).last,
+        };
+}
+
+/// Wall-clock Unix seconds and milliseconds: arbitrary values (H5), not monotonic.
+pub fn unix_seconds() -> i64
+    uses time
+    ensures true;
+
+pub fn unix_ms() -> i64
+    uses time
+    ensures true;
+
+pub fn sleep_ms(ms: u32) -> Result<(), i64>
+    uses time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => os_code(e),
+    };
+
+pub fn sleep_until(d: &Deadline) -> Result<(), i64>
+    uses time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => os_code(e),
+    };
+
+example Instant::since(Instant { ms: 10 }, Instant { ms: 4 }) == 6;
+example Instant::since(Instant { ms: 4 }, Instant { ms: 10 }) != 6;
+example Deadline::never() == Deadline { at_ms: 18446744073709551615 };
+example Deadline::never() != Deadline { at_ms: 0 };
+example Deadline::after(Instant { ms: 10 }, 5) == Deadline { at_ms: 15 };
+example Deadline::after(Instant { ms: 18446744073709551610 }, 10) != Deadline { at_ms: 4 };
+example Deadline::millis(Deadline { at_ms: 15 }) == 15;
+example Deadline::millis(Deadline { at_ms: 15 }) != 16;
+example Deadline::expired(Deadline { at_ms: 15 }, Instant { ms: 15 }) == true;
+example Deadline::expired(Deadline { at_ms: 15 }, Instant { ms: 14 }) != true;
+example Clock::new() == Clock { last: 0 };
+example Clock::new() != Clock { last: 1 };
+example Clock::now(Clock { last: 5 } => Clock { last: 7 }) == Ok(Instant { ms: 7 });
+example Clock::now(Clock { last: 5 } => Clock { last: 4 }) != Ok(Instant { ms: 4 });
+example sleep_ms(0) == Ok(());
+example sleep_ms(0) != Err(0);
+example sleep_until(Deadline { at_ms: 0 }) == Ok(());
+example sleep_until(Deadline { at_ms: 0 }) != Err(1);
+example unix_seconds() == 0;
+example unix_ms() == 0;

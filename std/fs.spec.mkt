@@ -1,0 +1,217 @@
+// std::fs: files and directories over the `fs` host operations (01 §6.4 table, §8.11).
+//
+// `File` and `Dir` are linear (01 §8.9): each is consumed by `close` exactly once, on every
+// path (`E0665`). Paths are byte strings; the final component must be free of symlinks.
+// Every transfer may be short: `read` and `write` return the count, and `write_all` loops.
+// Results are host codes in `[-4095, -1]` on failure (04 §9.12 H2); the bytes a read writes
+// are arbitrary (H3), and only their window is stated.
+//
+// Waiting on: F4a `fs` effect and host contracts (L4, L6, L10b); `#[linear]` and E0665
+// (L4); F1a `Result` (L2).
+
+use io::os_code;
+
+/// How `File::open` opens a path (01 §6.4 modes 0, 1, 3, 4, 5; mode 2 is `Dir::open`).
+pub enum OpenMode {
+    /// An existing regular file, for reading.
+    Read,
+    /// A new 0600 file, created exclusively, for writing.
+    CreateNew,
+    /// A 0600 regular file, created or opened, under an exclusive nonblocking writer lock.
+    Locked,
+    /// An existing owner-only regular file, for reading.
+    ReadOwnerOnly,
+    /// A new 0600 file, created exclusively, for reading and writing.
+    CreateNewReadWrite,
+}
+
+pub spec fn mode_code(m: OpenMode) -> int {
+    match m {
+        OpenMode::Read => 0,
+        OpenMode::CreateNew => 1,
+        OpenMode::Locked => 3,
+        OpenMode::ReadOwnerOnly => 4,
+        OpenMode::CreateNewReadWrite => 5,
+    }
+}
+
+#[linear]
+pub struct File {
+    h: i64,
+} invariant |f| f.h >= 1
+
+#[linear]
+pub struct Dir {
+    h: i64,
+} invariant |d| d.h >= 1
+
+impl File {
+    pub fn open(path: &[u8], mode: OpenMode) -> Result<File, i64>
+        uses fs
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => os_code(e),
+        };
+
+    /// An anonymous temporary file, deleted when closed.
+    pub fn tempfile() -> Result<File, i64>
+        uses fs
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => os_code(e),
+        };
+
+    /// Reads at most `n` bytes into `out[start..start + n]`; 0 at end of file.
+    pub fn read(&mut self, out: &mut [u8], start: usize, n: usize) -> Result<usize, i64>
+        uses fs
+        requires start as int + n as int <= out@.len()
+        ensures out@.subrange(0, start as int) == old(out)@.subrange(0, start as int)
+        ensures out@.subrange(start as int + n as int, out@.len())
+            == old(out)@.subrange(start as int + n as int, old(out)@.len())
+        ensures match result {
+            Ok(k) => k <= n,
+            Err(e) => os_code(e),
+        };
+
+    /// As `read`, at byte offset `pos`, without moving the sequential position.
+    pub fn read_at(&mut self, out: &mut [u8], start: usize, n: usize, pos: usize) -> Result<usize, i64>
+        uses fs
+        requires start as int + n as int <= out@.len()
+        ensures out@.subrange(0, start as int) == old(out)@.subrange(0, start as int)
+        ensures out@.subrange(start as int + n as int, out@.len())
+            == old(out)@.subrange(start as int + n as int, old(out)@.len())
+        ensures match result {
+            Ok(k) => k <= n,
+            Err(e) => os_code(e),
+        };
+
+    /// Writes at most `n` bytes of `b[start..start + n]`.
+    pub fn write(&mut self, b: &[u8], start: usize, n: usize) -> Result<usize, i64>
+        uses fs
+        requires start as int + n as int <= b@.len()
+        ensures match result {
+            Ok(k) => k <= n,
+            Err(e) => os_code(e),
+        };
+
+    /// Writes all of `b`, looping over short writes. On `Err` an unknown prefix was written.
+    pub fn write_all(&mut self, b: &[u8]) -> Result<(), i64>
+        uses fs
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => os_code(e),
+        };
+
+    pub fn sync(&mut self) -> Result<(), i64>
+        uses fs
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => os_code(e),
+        };
+
+    /// Device, inode, link count, size, mtime s/ns, ctime s/ns as eight little-endian words.
+    pub fn snapshot(&mut self, out: &mut [u8; 64]) -> Result<(), i64>
+        uses fs
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => os_code(e),
+        };
+
+    /// Consumes the file. The handle is released even when the result is `Err`.
+    pub fn close(self) -> Result<(), i64>
+        uses fs
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => os_code(e),
+        };
+}
+
+impl Dir {
+    pub fn open(path: &[u8]) -> Result<Dir, i64>
+        uses fs
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => os_code(e),
+        };
+
+    /// The next entry name (never `.` or `..`) into `out`: its length, 0 at the end.
+    pub fn next(&mut self, out: &mut [u8]) -> Result<usize, i64>
+        uses fs
+        ensures match result {
+            Ok(k) => k <= out@.len(),
+            Err(e) => os_code(e),
+        };
+
+    pub fn sync(&mut self) -> Result<(), i64>
+        uses fs
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => os_code(e),
+        };
+
+    pub fn close(self) -> Result<(), i64>
+        uses fs
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => os_code(e),
+        };
+}
+
+/// Creates a 0700 directory.
+pub fn create_dir(path: &[u8]) -> Result<(), i64>
+    uses fs
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => os_code(e),
+    };
+
+pub fn remove_file(path: &[u8]) -> Result<(), i64>
+    uses fs
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => os_code(e),
+    };
+
+/// A hard link; fails when `dst` exists (the atomic-publish primitive).
+pub fn hard_link(src: &[u8], dst: &[u8]) -> Result<(), i64>
+    uses fs
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => os_code(e),
+    };
+
+// Host outcomes are inputs: each positive example states one outcome the contract admits
+// and each negative one an outcome it refuses (a code outside the host range, or a count
+// above the request). A `File` / `Dir` value is written by its handle.
+example File::open(b"a", OpenMode::Read) == Err(-2);
+example File::open(b"a", OpenMode::Read) != Err(0);
+example File::tempfile() == Ok(File { h: 3 });
+example File::tempfile() != Err(-4096);
+example File::read(File { h: 3 }, [0u8; 2] => [7u8, 0u8], 0, 1) == Ok(1);
+example File::read(File { h: 3 }, [0u8; 2] => [7u8, 0u8], 0, 1) != Ok(2);
+example File::read_at(File { h: 3 }, [0u8; 2] => [0u8, 7u8], 1, 1, 0) == Ok(1);
+example File::read_at(File { h: 3 }, [0u8; 2] => [7u8, 7u8], 1, 1, 0) != Ok(1);
+example File::write(File { h: 3 }, b"ab", 0, 2) == Ok(2);
+example File::write(File { h: 3 }, b"ab", 0, 2) != Ok(3);
+example File::write_all(File { h: 3 }, b"ab") == Ok(());
+example File::write_all(File { h: 3 }, b"ab") != Err(1);
+example File::sync(File { h: 3 }) == Ok(());
+example File::sync(File { h: 3 }) != Err(0);
+example File::snapshot(File { h: 3 }, [0u8; 64] => [0u8; 64]) == Ok(());
+example File::snapshot(File { h: 3 }, [0u8; 64] => [0u8; 64]) != Err(-5000);
+example File::close(File { h: 3 }) == Ok(());
+example File::close(File { h: 3 }) != Err(0);
+example Dir::open(b"d") == Ok(Dir { h: 4 });
+example Dir::open(b"d") != Err(0);
+example Dir::next(Dir { h: 4 }, [0u8; 2] => [97u8, 0u8]) == Ok(1);
+example Dir::next(Dir { h: 4 }, [0u8; 2] => [97u8, 0u8]) != Ok(3);
+example Dir::sync(Dir { h: 4 }) == Ok(());
+example Dir::sync(Dir { h: 4 }) != Err(0);
+example Dir::close(Dir { h: 4 }) == Ok(());
+example Dir::close(Dir { h: 4 }) != Err(0);
+example create_dir(b"d") == Err(-17);
+example create_dir(b"d") != Err(0);
+example remove_file(b"a") == Ok(());
+example remove_file(b"a") != Err(0);
+example hard_link(b"a", b"b") == Err(-17);
+example hard_link(b"a", b"b") != Err(0);
