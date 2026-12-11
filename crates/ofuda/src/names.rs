@@ -505,6 +505,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_obligation_ids_ukehi_generates_under_rules_version_2() {
+        // Taken verbatim from Ukehi's rules version 2 tests (L6).
+        for (id, item, class) in [
+            ("main::<main::P as main::Tr>::m#s0.bounds.1", "main::<main::P as main::Tr>::m", ObligationClass::Bounds),
+            ("main::sum<u32>#s0.bounds.1", "main::sum<u32>", ObligationClass::Bounds),
+            ("main::{closure#0}#s0.bounds.1", "main::{closure#0}", ObligationClass::Bounds),
+            ("main::{fn#0123456789abcdef}::call#s0.precondition.1", "main::{fn#0123456789abcdef}::call", ObligationClass::Precondition),
+            ("main::swap<(u8,main::Key)>#s3.disjoint.1", "main::swap<(u8,main::Key)>", ObligationClass::Disjoint),
+            ("main::fill<[u8;4]>#s1.variant.2", "main::fill<[u8;4]>", ObligationClass::Variant),
+            ("main::<main::K as cmp::Ord>::cmp#d.impl_contract.1", "main::<main::K as cmp::Ord>::cmp", ObligationClass::ImplContract),
+        ] {
+            let parsed = ObligationId::parse(id).unwrap_or_else(|e| panic!("{id}: {e:?}"));
+            assert_eq!(parsed.to_string(), id);
+            assert_eq!(parsed.item(), item, "{id}");
+            assert_eq!(parsed.class(), class, "{id}");
+            assert!(!parsed.is_01(), "{id}");
+        }
+    }
+
+    #[test]
     fn item_names_of_02_programs() {
         for ok in [
             "swap", "swap<u64>", "Pair<u8,main::Key>", "<main::Key as cmp::Ord>::cmp", "main::Key::get",

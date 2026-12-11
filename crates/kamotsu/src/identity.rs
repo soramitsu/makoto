@@ -63,11 +63,14 @@ pub fn intrinsic_contracts_digest() -> Digest {
 }
 
 /// [0.2] The toolchain record a certificate of a package written in `language` carries: the
-/// running toolchain's identity with `makoto` naming the language (ch. 05 §11.5). A 0.1
-/// package's record is the running identity unchanged.
+/// running toolchain's identity with `makoto` naming the language (ch. 05 §11.5) and
+/// `ukehi_rules` the rules its goals were generated under (`ukehi::RULE_VERSION_2`; see
+/// [`crate::Package::rules`]). A 0.1 package's record is the running identity unchanged
+/// (`ukehi::RULE_VERSION`, 1).
 pub fn for_language(mut record: ofuda::ofuda::Toolchain, language: ofuda::Language) -> ofuda::ofuda::Toolchain {
     if language.is_02() {
         record.makoto = language.as_str().to_string();
+        record.ukehi_rules = ukehi::RULE_VERSION_2;
     }
     record
 }
@@ -224,5 +227,7 @@ mod tests {
         };
         assert_eq!(for_language(record.clone(), ofuda::Language::V0_1), record);
         assert_eq!(for_language(record.clone(), ofuda::Language::V0_2).makoto, "0.2.0");
+        assert_eq!(for_language(record.clone(), ofuda::Language::V0_2).ukehi_rules, 2);
+        assert_eq!(for_language(record.clone(), ofuda::Language::V0_1).ukehi_rules, ukehi::RULE_VERSION);
     }
 }

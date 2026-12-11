@@ -132,6 +132,19 @@ impl Package {
         self.manifest.language
     }
 
+    /// The Ukehi rules the package's obligations are generated under: rules version 2
+    /// (ch. 04 §9) for a package written in Makoto 0.2.0, version 1 (exactly the 0.1 rules,
+    /// with `U0006` for external host records) for a 0.1.0 package. Every caller that
+    /// enumerates a package's obligations, the native profile included, selects through
+    /// this function.
+    pub fn rules(&self) -> ukehi::Rules {
+        if self.language().is_02() {
+            ukehi::Rules::V2
+        } else {
+            ukehi::Rules::V1
+        }
+    }
+
     pub(crate) fn capabilities(&self) -> ofuda::ofuda::CapabilitySets {
         let caps = |es: &[Effect]| es.iter().map(|e| capability_of(*e)).collect();
         ofuda::ofuda::CapabilitySets {
@@ -390,6 +403,19 @@ mod tests {
 
     fn codes(e: &LoadError) -> Vec<String> {
         e.diagnostics.iter().map(|d| d.code.clone()).collect()
+    }
+
+    #[test]
+    fn a_02_package_generates_its_goals_under_rules_version_2() {
+        let v02 = MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"");
+        let source = "pub fn f(a: [u8; 4], i: usize) -> u8\n    requires i < 4\n{\n    a[i]\n}\n";
+        for (name, manifest, rules) in [("rules1", MANIFEST.to_string(), ukehi::Rules::V1), ("rules2", v02, ukehi::Rules::V2)] {
+            let p = Pkg::new(name, &[("Kamotsu.toml", &manifest), ("src/main.mkt", MAIN), ("src/m.mkt", source)]);
+            let pkg = load(&p.0).unwrap_or_else(|e| panic!("{name}: {:?}", codes(&e)));
+            assert_eq!(pkg.rules(), rules);
+            let g = crate::prove::generate_goals(&pkg).unwrap_or_else(|d| panic!("{name}: {:?}", d.iter().map(|x| x.message.clone()).collect::<Vec<_>>()));
+            assert_eq!(g.obligations.rules, rules, "{name}");
+        }
     }
 
     #[test]
