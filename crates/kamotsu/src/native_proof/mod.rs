@@ -705,7 +705,7 @@ fn search_goal(
         Translation::Recursive,
         Translation::RecursiveCore,
     ] {
-        match witness(translation, definitions, goal) {
+        match witness_with(translation, definitions, goal, prepared) {
             Ok(weights) => {
                 let cert = Certificate {
                     profile: profile.into(),
@@ -734,7 +734,7 @@ fn search_goal(
         if !cuts.is_empty() {
             if let Some(weights) = branches
                 .iter()
-                .map(|r| search::refute(r))
+                .map(|r| if prepared { search::refute_wide(r) } else { search::refute(r) })
                 .collect::<Option<Vec<_>>>()
             {
                 let cert = Certificate {
@@ -810,7 +810,7 @@ fn search_goal(
             ];
             let Some((choice, found)) = choices
                 .into_iter()
-                .find_map(|choice| witness(choice, definitions, part).ok().map(|w| (choice, w)))
+                .find_map(|choice| witness_with(choice, definitions, part, prepared).ok().map(|w| (choice, w)))
             else {
                 break;
             };
@@ -900,10 +900,20 @@ fn witness(
     definitions: &ukehi::DefinitionBodies,
     goal: &ukehi::Goal,
 ) -> Result<Vec<Vec<u64>>, String> {
+    witness_with(translation, definitions, goal, false)
+}
+
+/// [0.2] A prepared `makoto-linear/4` goal is searched with exact combined constants.
+fn witness_with(
+    translation: Translation,
+    definitions: &ukehi::DefinitionBodies,
+    goal: &ukehi::Goal,
+    prepared: bool,
+) -> Result<Vec<Vec<u64>>, String> {
     let (branches, omitted) = matrices(translation, definitions, goal)?;
     branches
         .iter()
-        .map(|rows| search::refute(rows))
+        .map(|rows| if prepared { search::refute_wide(rows) } else { search::refute(rows) })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| {
             omitted.map_or_else(

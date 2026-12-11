@@ -11,18 +11,56 @@ const MAX_PAIRS: usize = 4096;
 // The canonical JSON evidence format represents integers through i64::MAX.
 const MAX_WEIGHT: u64 = i64::MAX as u64;
 
-struct Witness {
-    constant: i128,
+/// The constant of a combined row. Version 3 keeps it in `i128` and drops a combination
+/// whose constant leaves that range. [0.2] The `makoto-linear/4` search over a prepared goal
+/// keeps it exact up to [`WIDE_BITS`]: the kernel checks constants up to `2^128 − 1` in
+/// magnitude, and the refutation of a `u128` bound with slack needs a constant near
+/// `−2^128`. The kernel rejects a final constant outside its range.
+trait Constant: Clone + Ord + Sized {
+    fn row(c: i128) -> Self;
+    fn scaled_sum(p: &Self, f: u64, n: &Self, g: u64) -> Option<Self>;
+    fn negative(&self) -> bool;
+}
+
+impl Constant for i128 {
+    fn row(c: i128) -> Self {
+        c
+    }
+    fn scaled_sum(p: &Self, f: u64, n: &Self, g: u64) -> Option<Self> {
+        p.checked_mul(i128::from(f))?.checked_add(n.checked_mul(i128::from(g))?)
+    }
+    fn negative(&self) -> bool {
+        *self < 0
+    }
+}
+
+const WIDE_BITS: u64 = 192;
+
+impl Constant for num_bigint::BigInt {
+    fn row(c: i128) -> Self {
+        c.into()
+    }
+    fn scaled_sum(p: &Self, f: u64, n: &Self, g: u64) -> Option<Self> {
+        let sum = p * f + n * g;
+        (sum.bits() <= WIDE_BITS).then_some(sum)
+    }
+    fn negative(&self) -> bool {
+        self.sign() == num_bigint::Sign::Minus
+    }
+}
+
+struct Witness<C> {
+    constant: C,
     weights: Vec<u64>,
 }
 
 // The key holds the variable coefficients. A smaller constant gives a
 // stronger inequality when the coefficients match.
-type Frontier = BTreeMap<Vec<i128>, Witness>;
+type Frontier<C> = BTreeMap<Vec<i128>, Witness<C>>;
 
-fn insert(frontier: &mut Frontier, coefficients: Vec<i128>, witness: Witness) -> Option<Vec<u64>> {
+fn insert<C: Constant>(frontier: &mut Frontier<C>, coefficients: Vec<i128>, witness: Witness<C>) -> Option<Vec<u64>> {
     if coefficients.iter().all(|&x| x == 0) {
-        return (witness.constant < 0).then_some(witness.weights);
+        return witness.constant.negative().then_some(witness.weights);
     }
     if let Some(existing) = frontier.get_mut(&coefficients) {
         if witness.constant < existing.constant {
@@ -41,11 +79,11 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
-fn combine(
-    (pos, positive_witness): &(Vec<i128>, Witness),
-    (neg, negative_witness): &(Vec<i128>, Witness),
+fn combine<C: Constant>(
+    (pos, positive_witness): &(Vec<i128>, Witness<C>),
+    (neg, negative_witness): &(Vec<i128>, Witness<C>),
     column: usize,
-) -> Option<(Vec<i128>, Witness)> {
+) -> Option<(Vec<i128>, Witness<C>)> {
     let a = pos[column].unsigned_abs();
     let b = neg[column].unsigned_abs();
     let common = gcd(a, b);
@@ -55,7 +93,12 @@ fn combine(
         p.checked_mul(i128::from(positive_factor))?
             .checked_add(n.checked_mul(i128::from(negative_factor))?)
     };
-    let constant = scaled_sum(positive_witness.constant, negative_witness.constant)?;
+    let constant = C::scaled_sum(
+        &positive_witness.constant,
+        positive_factor,
+        &negative_witness.constant,
+        negative_factor,
+    )?;
     let coefficients = pos
         .iter()
         .zip(neg)
@@ -76,7 +119,7 @@ fn combine(
 
 // Eliminating a one-sided variable simply drops its rows. Otherwise prefer
 // the variable yielding the fewest pairs to keep intermediate systems small.
-fn best_column(frontier: &Frontier, variables: usize) -> Option<usize> {
+fn best_column<C>(frontier: &Frontier<C>, variables: usize) -> Option<usize> {
     let mut counts = vec![(0usize, 0usize); variables];
     for coefficients in frontier.keys() {
         for (&coefficient, (positive, negative)) in coefficients.iter().zip(&mut counts) {
@@ -95,6 +138,15 @@ fn best_column(frontier: &Frontier, variables: usize) -> Option<usize> {
 /// Each input is `constant + coefficients · variables ≥ 0`, constant first.
 /// Failure to find a combination leaves the branch open.
 pub(super) fn refute(rows: &[Vec<i128>]) -> Option<Vec<u64>> {
+    refute_with::<i128>(rows)
+}
+
+/// [0.2] [`refute`] with exact combined constants, for `makoto-linear/4` prepared goals.
+pub(super) fn refute_wide(rows: &[Vec<i128>]) -> Option<Vec<u64>> {
+    refute_with::<num_bigint::BigInt>(rows)
+}
+
+fn refute_with<C: Constant>(rows: &[Vec<i128>]) -> Option<Vec<u64>> {
     let width = rows.first()?.len();
     if rows.len() > MAX_INPUT_ROWS
         || !(1..=MAX_VARIABLES + 1).contains(&width)
@@ -111,10 +163,7 @@ pub(super) fn refute(rows: &[Vec<i128>]) -> Option<Vec<u64>> {
             .as_ref()
             .and_then(|coefficients| frontier.get(coefficients))
         {
-            if row[0]
-                .checked_add(other.constant)
-                .is_some_and(|sum| sum < 0)
-            {
+            if C::scaled_sum(&C::row(row[0]), 1, &other.constant, 1).is_some_and(|sum| sum.negative()) {
                 let mut weights = other.weights.clone();
                 weights[index] = 1;
                 return Some(weights);
@@ -126,7 +175,7 @@ pub(super) fn refute(rows: &[Vec<i128>]) -> Option<Vec<u64>> {
             &mut frontier,
             row[1..].to_vec(),
             Witness {
-                constant: row[0],
+                constant: C::row(row[0]),
                 weights,
             },
         ) {
@@ -190,6 +239,20 @@ mod tests {
             vec![-90, 0, 0, 1],
         ]);
         verify_witness(&[vec![0], vec![-1]]);
+    }
+
+    #[test]
+    fn wide_constants_keep_combinations_past_the_i128_range() {
+        // 3x ≥ 2^126 + 1 and 2x ≤ 2^125: the only combination scales the first constant past
+        // i128::MIN, although the final constant −2^125 − 2 is within the kernel's range.
+        let rows = [vec![-(1i128 << 126) - 1, 3], vec![1i128 << 125, -2]];
+        assert_eq!(refute(&rows), None);
+        assert_eq!(refute_wide(&rows), Some(vec![2, 3]));
+        assert!(kernel_accepts(&rows, &[2, 3]));
+    }
+
+    fn kernel_accepts(rows: &[Vec<i128>], weights: &[u64]) -> bool {
+        super::super::kernel::check(rows, weights).unwrap()
     }
 
     #[test]
