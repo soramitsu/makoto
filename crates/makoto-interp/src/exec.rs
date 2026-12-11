@@ -213,7 +213,7 @@ pub(crate) struct Machine<'p> {
     mut_entry_needed: BTreeMap<FnId, bool>,
     /// The locals whose types are linear or may own heap storage, per function: the locals
     /// the conformance check at `Return` inspects.
-    owning_locals: BTreeMap<FnId, Vec<usize>>,
+    owning_locals: Vec<Option<Box<[usize]>>>,
     /// Evaluated package constants lent by `Arg::Const`.
     consts: BTreeMap<u32, Value>,
     // --- [0.2] the inputs of an execution beyond the console: allocation oracle, world.
@@ -460,7 +460,7 @@ impl<'p> Machine<'p> {
             rec: Recorder { max: limits.max_records, ..Recorder::default() },
             memo: Memo::default(),
             mut_entry_needed: BTreeMap::new(),
-            owning_locals: BTreeMap::new(),
+            owning_locals: Vec::new(),
             consts: BTreeMap::new(),
             alloc_failure: options.alloc_failure,
             alloc_rng: crate::sched::SplitMix64::new(alloc_seed ^ 0xa110_c0de),
@@ -1296,7 +1296,10 @@ impl<'p> Machine<'p> {
     fn check_consumed(&mut self, fr: &mut Frame<'p>, s: &Stmt) {
         let p = self.p;
         let f = fr.f;
-        let locals = self.owning_locals.entry(fr.fid).or_insert_with(|| {
+        if self.owning_locals.len() <= fr.fid.index() {
+            self.owning_locals.resize(fr.fid.index() + 1, None);
+        }
+        let locals = self.owning_locals[fr.fid.index()].get_or_insert_with(|| {
             f.locals
                 .iter()
                 .enumerate()
