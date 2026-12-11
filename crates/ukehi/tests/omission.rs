@@ -355,6 +355,9 @@ fn every_class_is_reachable() {
     l.ensures(s_bool(true));
     pb.add_lemma(l.finish(Some(vec![])));
     add(finish(pb));
-    let missing: Vec<&str> = Class::ALL.iter().filter(|c| !seen.contains(c)).map(|c| c.as_str()).collect();
+    // Rules version 1 raises every class it knows; the classes of ch. 04 §9.1 are covered by
+    // the rules-version-2 tests.
+    let missing: Vec<&str> = Class::ALL.iter().filter(|c| c.since() == Rules::V1 && !seen.contains(c)).map(|c| c.as_str()).collect();
     assert!(missing.is_empty(), "classes never produced: {missing:?}");
+    assert!(seen.iter().all(|c| c.since() == Rules::V1), "rules version 1 raised a rules-version-2 class");
 }

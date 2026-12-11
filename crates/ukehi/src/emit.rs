@@ -8,8 +8,20 @@ use makoto_base::{digest, to_canonical, Diagnostic, Digest, DigestKind};
 use makoto_core::*;
 use serde_json::{json, Value};
 
-/// The Ukehi rule version (ch. 04 §1): the obligation rules and the printer of appendix A1.
+/// The Ukehi rule version of the 0.1 toolchain (ch. 04 §1): the obligation rules and the
+/// printer of appendix A1. It is what [`crate::enumerate`] generates, and what the toolchain
+/// identity records for a package under manifest `makoto = "0.1.0"`.
+///
+/// [0.2] Rules version 2 (ch. 04 §9) is [`RULE_VERSION_2`], selected with
+/// [`crate::enumerate_with`]`(p, Rules::V2)`. The version a goal list was generated under is
+/// [`Obligations::rules`], and goal digests record that one. Plan §1.6 names
+/// `RULE_VERSION = 2`; this constant keeps the value the toolchain identity of a 0.1 package
+/// records (`kamotsu/src/identity.rs`, `native_proof/mod.rs`), so that no 0.1 digest moves
+/// (D-200) until the manifest-driven selection lands (lane L11).
 pub const RULE_VERSION: u32 = 1;
+
+/// [0.2] Ukehi rules version 2 (ch. 04 §9, D-193).
+pub const RULE_VERSION_2: u32 = 2;
 
 /// The trusted logic prelude this toolchain ships (`formal/lean/Makoto/Prelude.lean`).
 pub const PRELUDE_LEAN: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../formal/lean/Makoto/Prelude.lean"));
@@ -33,11 +45,16 @@ pub fn definitions_digest(defs: &str) -> Digest {
     digest(DigestKind::Definitions, defs.as_bytes())
 }
 
-/// The goal digest (A1 §9): over the rule version, the prelude and definitions digests, and
-/// the goal's canonical statement.
+/// The goal digest (A1 §9) under rules version 1: over the rule version, the prelude and
+/// definitions digests, and the goal's canonical statement.
 pub fn goal_digest(prelude: &Digest, definitions: &Digest, statement: &str) -> Digest {
+    goal_digest_with(Rules::V1, prelude, definitions, statement)
+}
+
+/// The goal digest (A1 §9) under the given rule version.
+pub fn goal_digest_with(rules: Rules, prelude: &Digest, definitions: &Digest, statement: &str) -> Digest {
     let v = json!({
-        "rules": RULE_VERSION,
+        "rules": rules.number(),
         "prelude": prelude.to_string(),
         "definitions": definitions.to_string(),
         "statement": statement,
@@ -120,6 +137,8 @@ pub struct LeanBundle {
     pub goal_names: Vec<GoalName>,
     pub prelude_digest: Digest,
     pub definitions_digest: Digest,
+    /// The rule version of the obligation list the bundle was generated from.
+    pub rules: Rules,
 }
 
 impl LeanBundle {
@@ -150,10 +169,14 @@ pub fn emit_with_jobs(p: &Program, obs: &Obligations, jobs: usize) -> Result<Lea
 }
 
 fn emit_bundle(p: &Program, obs: &Obligations, prelude: &Digest, jobs: usize) -> Result<LeanBundle, Vec<Diagnostic>> {
-    let defs = defs::defs_text(p).map_err(|d| vec![d])?;
+    let rules = obs.rules;
+    let defs = {
+        let _bounds = crate::render::SliceBounds::enter(p, rules);
+        defs::defs_text(p).map_err(|d| vec![d])?
+    };
     let definitions = definitions_digest(&defs);
     let render = |start: usize, chunk: &[Obligation]| -> Result<Vec<GoalName>, Vec<Diagnostic>> {
-        chunk.iter().enumerate().map(|(i, o)| render_goal(start + i + 1, o, prelude, &definitions)).collect()
+        chunk.iter().enumerate().map(|(i, o)| render_goal(rules, start + i + 1, o, prelude, &definitions)).collect()
     };
     // For small bundles thread startup costs more than printing. Limit simultaneous
     // printers as each holds the statement and its canonical digest input in memory.
@@ -193,10 +216,11 @@ fn emit_bundle(p: &Program, obs: &Obligations, prelude: &Digest, jobs: usize) ->
         goal_names,
         prelude_digest: *prelude,
         definitions_digest: definitions,
+        rules,
     })
 }
 
-fn render_goal(n: usize, o: &Obligation, prelude: &Digest, definitions: &Digest) -> Result<GoalName, Vec<Diagnostic>> {
+fn render_goal(rules: Rules, n: usize, o: &Obligation, prelude: &Digest, definitions: &Digest) -> Result<GoalName, Vec<Diagnostic>> {
     let g = &o.goal;
     let binders = g.binders.iter().map(|b| (&b.bv, &b.carrier));
     let hyps = g.hyps.iter().map(|h| &h.term);
@@ -207,7 +231,7 @@ fn render_goal(n: usize, o: &Obligation, prelude: &Digest, definitions: &Digest)
         number: n,
         lean_name: format!("MakotoPkg.Goals.G{n}"),
         id: o.id.clone(),
-        digest: goal_digest(prelude, definitions, &statement),
+        digest: goal_digest_with(rules, prelude, definitions, &statement),
         statement,
         binders: names
             .into_iter()

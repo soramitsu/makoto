@@ -62,6 +62,7 @@ pub fn refutation(ctx: &Context, key: &str, bindings: &[Value]) -> Result<Contex
         obligations: crate::Obligations {
             list: vec![obligation],
             ledger: ctx.obligations.ledger.clone(),
+            rules: ctx.obligations.rules,
         },
         entries: vec![closed_entry],
         unknown: Vec::new(),
@@ -282,7 +283,7 @@ mod tests {
                 id: obligation.id.clone(), key: ("pkg".into(), "m".into(), "f".into(), "fn".into()),
                 rule: Rule::Outcome, binders: metadata,
             }],
-            obligations: Obligations { list: vec![obligation], ledger: vec![] }, unknown: vec![],
+            obligations: Obligations { list: vec![obligation], ledger: vec![], rules: Default::default() }, unknown: vec![],
             wire_names: [(TypeId(0), "pkg/m::Tag".into()), (TypeId(1), "pkg/m::Pair".into())].into(),
         }
     }

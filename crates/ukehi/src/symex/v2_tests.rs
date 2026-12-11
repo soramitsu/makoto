@@ -1,0 +1,634 @@
+//! Rules version 2 (ch. 04 §9) on hand-built Core: the goal shapes of each new rule, and its
+//! qualification (plan §4.2, AGENTS.md) — a supported goal (valid over a small domain), a
+//! false goal (a counterexample that satisfies every hypothesis), and malformed Core (refused).
+//!
+//! These programs use 0.2 constructs that the current validator refuses ("not supported in
+//! 0.1") until lane L5 lands, so they enter through the crate-internal path after the
+//! validator: [`crate::enumerate::admit`] then [`crate::enumerate::enumerate_validated_with`].
+//! Every hypothesis is also evaluated on concrete executions, so that a goal cannot be
+//! valid only because its hypotheses are contradictory.
+
+use super::*;
+use crate::model::{Obligations, Rules};
+use makoto_validate::build::*;
+use num_bigint::BigInt;
+
+const U32: IntTy = IntTy::U32;
+
+fn u32t() -> Ty {
+    Ty::Int(U32)
+}
+
+fn st(kind: StmtKind) -> Stmt {
+    Stmt { kind, site: Site(0), span: Span::DUMMY }
+}
+
+fn v2(p: &Program) -> R<Obligations> {
+    crate::enumerate::admit(p, Rules::V2).map_err(|mut d| d.remove(0))?;
+    crate::enumerate::enumerate_validated_with(p, Rules::V2)
+}
+
+fn ok(p: &Program) -> Obligations {
+    v2(p).unwrap_or_else(|d| panic!("{d:#?}"))
+}
+
+fn statements(p: &Program, obs: &Obligations) -> crate::emit::LeanBundle {
+    crate::emit::emit(p, obs).unwrap_or_else(|d| panic!("{d:#?}"))
+}
+
+fn goal<'a>(obs: &'a Obligations, class: Class, nth: usize) -> &'a Obligation {
+    obs.list.iter().filter(|o| o.class == class).nth(nth).unwrap_or_else(|| panic!("no {class:?} goal #{nth}: {:?}", ids(obs)))
+}
+
+fn ids(obs: &Obligations) -> Vec<(String, &'static str)> {
+    obs.list.iter().map(|o| (o.id.clone(), o.class.as_str())).collect()
+}
+
+// -------------------------------------------------------------------------------------------
+// A small evaluator: Int, Bool and enum values, enough for the goals below.
+
+#[derive(Clone, Debug, PartialEq)]
+enum V {
+    I(BigInt),
+    B(bool),
+    E(u32, Vec<V>),
+}
+
+struct Cx {
+    /// `v_<Variant>` to its index, for the enums of the program.
+    ctors: BTreeMap<String, u32>,
+}
+
+impl Cx {
+    fn new(p: &Program) -> Cx {
+        let mut ctors = BTreeMap::new();
+        for t in &p.types {
+            if let TypeDef::Enum(e) = t {
+                for (k, v) in e.variants.iter().enumerate() {
+                    ctors.insert(format!("v_{v}"), k as u32);
+                }
+            }
+        }
+        Cx { ctors }
+    }
+
+    fn ev(&self, t: &Term, env: &BTreeMap<Bid, V>) -> V {
+        use V::*;
+        let int = |v: V| match v {
+            I(n) => n,
+            other => panic!("not an integer: {other:?} in {t:?}"),
+        };
+        let boolean = |v: V| match v {
+            B(b) => b,
+            other => panic!("not a truth value: {other:?} in {t:?}"),
+        };
+        match t {
+            Term::Var(id) => env.get(id).cloned().unwrap_or_else(|| panic!("unassigned binder #{id}")),
+            Term::Int(n) | Term::Nat(n) => I(n.clone()),
+            Term::True | Term::BTrue => B(true),
+            Term::False | Term::BFalse => B(false),
+            Term::Not(a) | Term::BNot(a) => B(!boolean(self.ev(a, env))),
+            Term::Neg(a) => I(-int(self.ev(a, env))),
+            Term::Ite(c, a, b) => {
+                if boolean(self.ev(c, env)) {
+                    self.ev(a, env)
+                } else {
+                    self.ev(b, env)
+                }
+            }
+            Term::Ctor { variant, .. } => E(self.ctors[variant], Vec::new()),
+            Term::Infix(op, a, b) => {
+                let (x, y) = (self.ev(a, env), self.ev(b, env));
+                match op {
+                    Op::Eq => B(x == y),
+                    Op::Ne => B(x != y),
+                    Op::And => B(boolean(x) && boolean(y)),
+                    Op::Or => B(boolean(x) || boolean(y)),
+                    Op::Imp => B(!boolean(x) || boolean(y)),
+                    Op::Iff => B(boolean(x) == boolean(y)),
+                    Op::Add => I(int(x) + int(y)),
+                    Op::Sub => I(int(x) - int(y)),
+                    Op::Mul => I(int(x) * int(y)),
+                    Op::Lt => B(int(x) < int(y)),
+                    Op::Le => B(int(x) <= int(y)),
+                    Op::Gt => B(int(x) > int(y)),
+                    Op::Ge => B(int(x) >= int(y)),
+                    Op::Div | Op::Mod => panic!("division in a test goal"),
+                }
+            }
+            Term::App(h, args) => {
+                let xs: Vec<V> = args.iter().map(|a| self.ev(a, env)).collect();
+                match &**h {
+                    Term::Const("decide") => xs[0].clone(),
+                    Term::Ctor { variant, .. } => E(self.ctors[variant], xs),
+                    Term::Const(c) if c.contains(".tag_") => match &xs[0] {
+                        E(k, _) => I((*k).into()),
+                        other => panic!("tag of {other:?}"),
+                    },
+                    Term::Const(c) if c.contains(".field_") => {
+                        let parts: Vec<&str> = c.rsplitn(3, '_').collect();
+                        let (i, k): (usize, u32) = (parts[0].parse().unwrap(), parts[1].parse().unwrap());
+                        match &xs[0] {
+                            E(kk, fs) if *kk == k => fs[i].clone(),
+                            // Off its variant a projector is the carrier default; the tests
+                            // use integer payloads only.
+                            E(..) => I(0.into()),
+                            other => panic!("projection of {other:?}"),
+                        }
+                    }
+                    other => panic!("unsupported head {other:?}"),
+                }
+            }
+            other => panic!("unsupported term {other:?}"),
+        }
+    }
+
+    /// Whether every hypothesis holds, and whether the claim holds, under an assignment by
+    /// spelling.
+    fn check(&self, g: &Goal, assignment: &[(&str, V)]) -> (bool, bool) {
+        let env = self.env(g, assignment);
+        let hyps = g.hyps.iter().all(|h| self.ev(&h.term, &env) == V::B(true));
+        (hyps, self.ev(&g.claim, &env) == V::B(true))
+    }
+
+    fn env(&self, g: &Goal, assignment: &[(&str, V)]) -> BTreeMap<Bid, V> {
+        let mut env = BTreeMap::new();
+        for b in &g.binders {
+            if let Some((_, v)) = assignment.iter().find(|(n, _)| *n == b.bv.spelling()) {
+                env.insert(b.bv.id, v.clone());
+            }
+        }
+        env
+    }
+
+    /// A counterexample over a small domain (integers −1..=3, both truth values, enum
+    /// values with payloads in 0..=1), if there is one.
+    fn counterexample(&self, p: &Program, g: &Goal) -> Option<Vec<(String, V)>> {
+        let mut domains: Vec<Vec<V>> = Vec::new();
+        for b in &g.binders {
+            domains.push(match &b.carrier {
+                Carrier::Int => (-1..=3).map(|n: i32| V::I(n.into())).collect(),
+                Carrier::Bool => vec![V::B(false), V::B(true)],
+                Carrier::Named { name, .. } => {
+                    let e = p
+                        .types
+                        .iter()
+                        .find_map(|t| match t {
+                            TypeDef::Enum(e) if &e.name.name == name => Some(e),
+                            _ => None,
+                        })
+                        .expect("an enum carrier");
+                    let mut vs = Vec::new();
+                    for k in 0..e.variants.len() as u32 {
+                        let n = e.payload(k).len() as u32;
+                        for bits in 0..(1u32 << n) {
+                            vs.push(V::E(k, (0..n).map(|i| V::I(((bits >> i) & 1).into())).collect()));
+                        }
+                    }
+                    vs
+                }
+                other => panic!("no small domain for {other:?}"),
+            });
+        }
+        let total: usize = domains.iter().map(Vec::len).product();
+        assert!(total <= 2_000_000, "domain too large: {total}");
+        let mut idx = vec![0usize; domains.len()];
+        loop {
+            let env: BTreeMap<Bid, V> = g.binders.iter().zip(&idx).zip(&domains).map(|((b, i), d)| (b.bv.id, d[*i].clone())).collect();
+            if g.hyps.iter().all(|h| self.ev(&h.term, &env) == V::B(true)) && self.ev(&g.claim, &env) != V::B(true) {
+                return Some(g.binders.iter().map(|b| (b.bv.spelling().to_string(), env[&b.bv.id].clone())).collect());
+            }
+            let mut j = 0;
+            loop {
+                if j == idx.len() {
+                    return None;
+                }
+                idx[j] += 1;
+                if idx[j] < domains[j].len() {
+                    break;
+                }
+                idx[j] = 0;
+                j += 1;
+            }
+        }
+    }
+}
+
+fn i(n: i64) -> V {
+    V::I(n.into())
+}
+
+fn b(v: bool) -> V {
+    V::B(v)
+}
+
+// -------------------------------------------------------------------------------------------
+// §9.7 `Break`, `Continue` and the loop exit join
+
+/// `fn f(b: bool, c: bool) -> u32 ensures <post>`:
+/// `x = 0; while true invariant x == 0 { if b { x = 1; break } if c { x = 2; break } break }
+/// return x`.
+fn breaks(post: impl FnOnce(Spec) -> Spec) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let mut f = FnBuilder::new("main", "f", u32t());
+    let bp = f.param("b", Ty::Bool, ParamMode::Value);
+    let cp = f.param("c", Ty::Bool, ParamMode::Value);
+    let x = f.local_mut("x", u32t());
+    let r = f.result();
+    f.ensures(post(r));
+    let inv = s_eq(f.var(x), s_mint(0, U32));
+    let body = vec![
+        let_(x, use_(cint(0, U32))),
+        while_(
+            vec![],
+            cbool(true),
+            vec![inv],
+            vec![],
+            vec![
+                if_(copy(bp), vec![assign(pl(x), cint(1, U32)), st(StmtKind::Break { depth: 0 })], vec![]),
+                if_(copy(cp), vec![assign(pl(x), cint(2, U32)), st(StmtKind::Break { depth: 0 })], vec![]),
+                st(StmtKind::Break { depth: 0 }),
+            ],
+        ),
+        ret(copy(x)),
+    ];
+    pb.add_fn(f.finish(body));
+    pb.finish()
+}
+
+#[test]
+fn break_edges_join_at_the_loop_exit() {
+    let p = breaks(|r| s_le(r, s_mint(2, U32)));
+    let obs = ok(&p);
+    let post = goal(&obs, Class::Postcondition, 0);
+    let bundle = statements(&p, &obs);
+    let text = &bundle.goal(&post.id).unwrap().statement;
+    // The selector of the exit edge is a binder; the false edge's `cond = false` is guarded.
+    assert!(text.contains("(ex1 : Int)"), "{text}");
+    assert!(text.contains("(ex1 = (0 : Int)) → (true = false)"), "{text}");
+    assert!(text.contains("(h5 : (ex1 = (0 : Int)) ∨ ((ex1 = (1 : Int)) ∨ ((ex1 = (2 : Int)) ∨ (ex1 = (3 : Int)))))"), "{text}");
+    // The second and third edges know that the first did not break, under their guards only.
+    assert!(text.contains("(ex1 = (2 : Int)) → (x0_b = false)"), "{text}");
+    assert!(text.contains("(ex1 = (3 : Int)) → (x4_x = x1_x)"), "{text}");
+    let cx = Cx::new(&p);
+    // Supported: valid over the small domain.
+    assert_eq!(cx.counterexample(&p, &post.goal), None, "{text}");
+    // Every execution satisfies the hypotheses with its own edge selected (no edge's facts
+    // are imposed on another: under the branch tests alone, the third assignment would
+    // contradict `b = false` of the second edge).
+    let runs: [(bool, bool, i64, i64); 3] = [(true, true, 1, 1), (false, true, 2, 2), (false, false, 3, 0)];
+    for (bv, cv, edge, result) in runs {
+        let a = [
+            ("x0_b", b(bv)),
+            ("x0_c", b(cv)),
+            ("x0_x", i(0)),
+            ("x1_x", i(0)),
+            ("x2_x", i(1)),
+            ("x3_x", i(2)),
+            ("ex1", i(edge)),
+            ("x4_x", i(result)),
+        ];
+        let (hyps, claim) = cx.check(&post.goal, &a);
+        assert!(hyps, "execution b={bv} c={cv} violates a hypothesis:\n{text}");
+        assert!(claim);
+    }
+    // False: `result == 1` fails on the second edge, and the counterexample is an execution.
+    let p = breaks(|r| s_eq(r, s_mint(1, U32)));
+    let obs = ok(&p);
+    let post = goal(&obs, Class::Postcondition, 0);
+    let cx = Cx::new(&p);
+    let cex = cx.counterexample(&p, &post.goal).expect("a counterexample");
+    assert!(cex.iter().any(|(n, v)| n == "ex1" && *v != i(1)), "{cex:?}");
+}
+
+/// `fn g(n: u32) [partial]`: `i = 0; while i < n invariant i <= n decreases n - i
+/// { i = i + 1; if i == 3 { continue } }`.
+fn counting(partial: bool, measure: bool) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let mut f = FnBuilder::new("main", "g", Ty::Unit);
+    let n = f.param("n", u32t(), ParamMode::Value);
+    let iv = f.local_mut("i", u32t());
+    let t = f.local("t", Ty::Bool);
+    let u = f.local("u", u32t());
+    let e = f.local("e", Ty::Bool);
+    let inv = s_le(f.var(iv), f.var(n));
+    let dec = if measure { vec![s_sub(s_lift(f.var(n)), s_lift(f.var(iv)))] } else { vec![] };
+    let body = vec![
+        let_(iv, use_(cint(0, U32))),
+        while_(
+            vec![let_(t, bin(BinOp::Lt, copy(iv), copy(n)))],
+            copy(t),
+            vec![inv],
+            dec,
+            vec![
+                let_(u, bin(BinOp::Add, copy(iv), cint(1, U32))),
+                assign(pl(iv), copy(u)),
+                let_(e, bin(BinOp::Eq, copy(iv), cint(3, U32))),
+                if_(copy(e), vec![st(StmtKind::Continue { depth: 0 })], vec![]),
+            ],
+        ),
+        ret_unit(),
+    ];
+    let mut func = f.finish(body);
+    func.partial = partial;
+    pb.add_fn(func);
+    pb.finish()
+}
+
+#[test]
+fn continue_raises_the_back_edge_goals_at_its_site() {
+    let p = counting(false, true);
+    let obs = ok(&p);
+    let cont_site = Site(7);
+    let at: Vec<Class> = obs.list.iter().filter(|o| o.site == Some(cont_site)).map(|o| o.class).collect();
+    assert_eq!(at, [Class::InvariantPreserved, Class::Termination], "{:?}", ids(&obs));
+    // The back edge keeps its own goals, at the loop's site.
+    let at_loop: Vec<Class> = obs.list.iter().filter(|o| o.site == Some(Site(1))).map(|o| o.class).collect();
+    assert_eq!(at_loop, [Class::InvariantEntry, Class::InvariantPreserved, Class::Termination], "{:?}", ids(&obs));
+    let cx = Cx::new(&p);
+    for o in &obs.list {
+        assert_eq!(cx.counterexample(&p, &o.goal), None, "{} is not valid", o.id);
+    }
+    // Partial (§9.10): no `termination` goal anywhere, every other goal unchanged.
+    let q = ok(&counting(true, false));
+    let classes: Vec<Class> = q.list.iter().map(|o| o.class).collect();
+    assert!(!classes.contains(&Class::Termination), "{:?}", ids(&q));
+    let total: Vec<(String, Class)> = obs.list.iter().filter(|o| o.class != Class::Termination).map(|o| (o.id.clone(), o.class)).collect();
+    let partial: Vec<(String, Class)> = q.list.iter().map(|o| (o.id.clone(), o.class)).collect();
+    assert_eq!(total, partial);
+}
+
+#[test]
+fn malformed_loop_exits_are_refused() {
+    // `Break` outside any loop.
+    let mut pb = ProgramBuilder::new("t");
+    let f = FnBuilder::new("main", "h", Ty::Unit);
+    pb.add_fn(f.finish(vec![st(StmtKind::Break { depth: 0 })]));
+    assert!(v2(&pb.finish()).unwrap_err().message.contains("names no enclosing loop"));
+    // `Continue` naming a loop from its own head.
+    let mut pb = ProgramBuilder::new("t");
+    let f = FnBuilder::new("main", "h", Ty::Unit);
+    pb.add_fn(f.finish(vec![
+        while_(vec![st(StmtKind::Continue { depth: 0 })], cbool(false), vec![], vec![], vec![]),
+        ret_unit(),
+    ]));
+    assert!(v2(&pb.finish()).unwrap_err().message.contains("head of the loop"));
+    // A total function calling a partial one.
+    let mut pb = ProgramBuilder::new("t");
+    let mut callee = FnBuilder::new("main", "spin", Ty::Unit).finish(vec![ret_unit()]);
+    callee.partial = true;
+    let id = pb.add_fn(callee);
+    let f = FnBuilder::new("main", "h", Ty::Unit);
+    pb.add_fn(f.finish(vec![call(None, id, vec![]), ret_unit()]));
+    assert!(v2(&pb.finish()).unwrap_err().message.contains("partial function"));
+}
+
+// -------------------------------------------------------------------------------------------
+// §9.3 tags, variant checks and binding patterns; A1 §11 payload enums
+
+/// `enum Shape { Circle(u32), Square(u32, u32) }` and one function built by `body`.
+fn shapes(build: impl FnOnce(&mut FnBuilder, LocalId, TypeId) -> Block, ret: Ty) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let id = pb.add_enum("main", "Shape", &["Circle", "Square"]);
+    let mut f = FnBuilder::new("main", "area", ret);
+    let s = f.param("s", Ty::Enum(id), ParamMode::Value);
+    let body = build(&mut f, s, id);
+    pb.add_fn(f.finish(body));
+    let mut p = pb.finish();
+    if let TypeDef::Enum(e) = &mut p.types[id.index()] {
+        e.payloads = vec![vec![u32t()], vec![u32t(), u32t()]];
+    }
+    p
+}
+
+fn circle_radius(guarded: bool) -> Program {
+    shapes(
+        |f, s, _| {
+            let t = f.local("t", u32t());
+            let z = f.local("z", Ty::Bool);
+            let r = f.local("r", u32t());
+            let read = vec![
+                st(StmtKind::VariantCheck { place: pl(s), variant: 0 }),
+                let_(r, Rvalue::Load(Place { local: s, proj: vec![Proj::Variant(0), Proj::Field(0)] })),
+                ret(copy(r)),
+            ];
+            let mut body = vec![let_(t, Rvalue::Tag(pl(s)))];
+            if guarded {
+                body.push(let_(z, bin(BinOp::Eq, copy(t), cint(0, U32))));
+                body.push(if_(copy(z), read, vec![ret(cint(0, U32))]));
+            } else {
+                body.extend(read);
+            }
+            body
+        },
+        u32t(),
+    )
+}
+
+#[test]
+fn variant_checks_and_payload_reads() {
+    // Supported: the check follows a test of the tag.
+    let p = circle_radius(true);
+    let obs = ok(&p);
+    let g = goal(&obs, Class::Variant, 0);
+    let bundle = statements(&p, &obs);
+    let text = &bundle.goal(&g.id).unwrap().statement;
+    assert!(text.ends_with("(MakotoPkg.m_main.tag_Shape x0_s) = (0 : Int)"), "{text}");
+    assert!(text.contains("x0_t = (MakotoPkg.m_main.tag_Shape x0_s)"), "{text}");
+    assert!(text.contains("((0 : Int) ≤ x0_t) ∧ (x0_t < (2 : Int))"), "{text}");
+    let cx = Cx::new(&p);
+    assert_eq!(cx.counterexample(&p, &g.goal), None, "{text}");
+    // The payload read is the projector, and its `wf` follows from the scrutinee's.
+    let post = obs.list.iter().find(|o| o.class == Class::Overflow || o.class == Class::Refinement);
+    assert!(post.is_none());
+    assert!(bundle.defs.contains("inductive m_main.T_Shape where\n  | v_Circle (p0 : Int)\n  | v_Square (p0 : Int) (p1 : Int)\nderiving DecidableEq\n"), "{}", bundle.defs);
+    assert!(bundle.defs.contains("def m_main.tag_Shape : MakotoPkg.m_main.T_Shape → Int\n  | .v_Circle _ => (0 : Int)\n  | .v_Square _ _ => (1 : Int)\n"), "{}", bundle.defs);
+    assert!(bundle.defs.contains("def m_main.field_Shape_1_1 : MakotoPkg.m_main.T_Shape → Int\n  | .v_Square _ p1 => p1\n  | _ => (0 : Int)\n"), "{}", bundle.defs);
+    // False: without the test, a square refutes the check.
+    let p = circle_radius(false);
+    let obs = ok(&p);
+    let g = goal(&obs, Class::Variant, 0);
+    let cex = Cx::new(&p).counterexample(&p, &g.goal).expect("a counterexample");
+    assert!(cex.iter().any(|(n, v)| n == "x0_s" && matches!(v, V::E(1, _))), "{cex:?}");
+    // Malformed: a variant check of an integer, and a variant projection without a field.
+    let p = shapes(
+        |f, _, _| {
+            let k = f.local("k", u32t());
+            vec![let_(k, use_(cint(0, U32))), st(StmtKind::VariantCheck { place: pl(k), variant: 0 }), ret_unit()]
+        },
+        Ty::Unit,
+    );
+    assert!(v2(&p).is_err());
+    let p = shapes(
+        |f, s, id| {
+            let k = f.local("k", Ty::Enum(id));
+            vec![let_(k, Rvalue::Load(Place { local: s, proj: vec![Proj::Variant(0)] })), ret_unit()]
+        },
+        Ty::Unit,
+    );
+    assert!(v2(&p).unwrap_err().message.contains("not followed by a payload field"));
+}
+
+/// `match s { Circle(r) => A, Square(a, _) => B }` with `ensures result == tag(s)`.
+fn tag_by_binding(swap: bool) -> Program {
+    shapes(
+        |f, s, id| {
+            let r = f.local("r", u32t());
+            let a = f.local("a", u32t());
+            let res = f.result();
+            let tag = Spec::new(SpecKind::Tag(Box::new(f.var(s))), Ty::MathInt, Span::DUMMY);
+            f.ensures(s_eq(s_lift(res), tag));
+            let _ = id;
+            let (x, y) = if swap { (1, 0) } else { (0, 1) };
+            vec![switch(
+                mov(s),
+                vec![
+                    (Pattern::Bind { variant: 0, binds: vec![Some(r)] }, vec![ret(cint(x, U32))]),
+                    (Pattern::Bind { variant: 1, binds: vec![Some(a), None] }, vec![ret(cint(y, U32))]),
+                ],
+            )]
+        },
+        u32t(),
+    )
+}
+
+#[test]
+fn binding_patterns_bind_the_projectors() {
+    let p = tag_by_binding(false);
+    let obs = ok(&p);
+    let bundle = statements(&p, &obs);
+    let cx = Cx::new(&p);
+    for o in &obs.list {
+        let text = &bundle.goal(&o.id).unwrap().statement;
+        assert_eq!(cx.counterexample(&p, &o.goal), None, "{text}");
+    }
+    let first = &bundle.goal(&goal(&obs, Class::Postcondition, 0).id).unwrap().statement;
+    assert!(first.contains("(MakotoPkg.m_main.tag_Shape x0_s) = (0 : Int)"), "{first}");
+    assert!(first.contains("x0_r = (MakotoPkg.m_main.field_Shape_0_0 x0_s)"), "{first}");
+    let second = &bundle.goal(&goal(&obs, Class::Postcondition, 1).id).unwrap().statement;
+    assert!(second.contains("x0_a = (MakotoPkg.m_main.field_Shape_1_0 x0_s)"), "{second}");
+    // False: the arms swapped.
+    let p = tag_by_binding(true);
+    let obs = ok(&p);
+    let cx = Cx::new(&p);
+    assert!(obs.list.iter().filter(|o| o.class == Class::Postcondition).all(|o| cx.counterexample(&p, &o.goal).is_some()));
+}
+
+#[test]
+fn recursive_types_are_refused() {
+    let mut pb = ProgramBuilder::new("t");
+    let id = pb.add_enum("main", "List", &["Nil", "Cons"]);
+    let mut f = FnBuilder::new("main", "len", Ty::Unit);
+    f.param("l", Ty::Enum(id), ParamMode::Value);
+    pb.add_fn(f.finish(vec![ret_unit()]));
+    let mut p = pb.finish();
+    if let TypeDef::Enum(e) = &mut p.types[id.index()] {
+        e.payloads = vec![vec![], vec![u32t(), Ty::Box(Box::new(Ty::Enum(id)))]];
+    }
+    assert!(v2(&p).unwrap_err().message.contains("a recursive type"));
+}
+
+// -------------------------------------------------------------------------------------------
+// §9.12: the `U0006` lift
+
+fn host_read(p: &mut ProgramBuilder) -> (FnId, Func) {
+    let f = intrinsic_func(Intrinsic::Host(HostOp::Read));
+    let id = p.add_fn(f.clone());
+    (id, f)
+}
+
+/// The canonical `os_read(h, out, start, n)` contract (ch. 03 §6.2, ch. 04 §9.12): H2 and
+/// the window `[start, start + n)`. `a_override` replaces `a` in the window's `A` part.
+fn read_contract(f: &mut Func, a_override: Option<Spec>) {
+    let local = |f: &Func, k: usize| {
+        let d = &f.locals[k];
+        Spec::new(SpecKind::Local(LocalId(k as u32)), d.ty.clone(), Span::DUMMY)
+    };
+    let bytes = || Ty::Seq(Box::new(Ty::Int(IntTy::U8)));
+    let view = |e: Spec| Spec::new(SpecKind::View(Box::new(e)), bytes(), Span::DUMMY);
+    let len = |e: Spec| Spec::new(SpecKind::SeqLen(Box::new(e)), Ty::MathInt, Span::DUMMY);
+    let sub = |e: Spec, lo: Spec, hi: Spec| Spec::new(SpecKind::SeqSubrange(Box::new(e), Box::new(lo), Box::new(hi)), bytes(), Span::DUMMY);
+    let out = || view(local(f, 1));
+    let old_out = || view(s_old(local(f, 1)));
+    let a = || s_lift(local(f, 2));
+    let bnd = || s_add(s_lift(local(f, 2)), s_lift(local(f, 3)));
+    let result = || s_lift(s_result(Ty::Int(IntTy::I64)));
+    let range = s_or(
+        s_and(s_le(s_int(-4095), result()), s_le(result(), s_int(-1))),
+        s_and(s_le(s_int(0), result()), s_le(result(), s_lift(local(f, 3)))),
+    );
+    let guard = s_and(s_and(s_le(s_int(0), a()), s_le(a(), bnd())), s_le(bnd(), len(old_out())));
+    let a_in = a_override.unwrap_or_else(a);
+    let then = s_and(
+        s_and(s_eq(len(out()), len(old_out())), s_eq(sub(out(), s_int(0), a_in.clone()), sub(old_out(), s_int(0), a_in))),
+        s_eq(sub(out(), bnd(), len(out())), sub(old_out(), bnd(), len(old_out()))),
+    );
+    let otherwise = s_and(s_eq(out(), old_out()), s_lt(result(), s_int(0)));
+    let window = Spec::new(SpecKind::If(Box::new(guard), Box::new(then), Box::new(otherwise)), Ty::Bool, Span::DUMMY);
+    for prop in [range, window] {
+        f.ensures.push(Clause { prop, origin: ClauseOrigin::Intrinsic, span: Span::DUMMY });
+    }
+}
+
+/// `fn rd(h: i64, buf: &mut [u8]) -> i64 ensures result <= 4 { return os_read(h, buf, 0, 4) }`
+fn reader(contract: impl FnOnce(&mut Func)) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let (id, mut rec) = host_read(&mut pb);
+    contract(&mut rec);
+    let mut p0 = pb;
+    let mut f = FnBuilder::new("main", "rd", Ty::Int(IntTy::I64));
+    let h = f.param("h", Ty::Int(IntTy::I64), ParamMode::Value);
+    let buf = f.param("buf", Ty::Slice(Box::new(Ty::Int(IntTy::U8))), ParamMode::RefMut);
+    let r = f.local("r", Ty::Int(IntTy::I64));
+    let res = f.result();
+    f.ensures(s_le(s_lift(res), s_int(4)));
+    let body = vec![
+        call(Some(r), id, vec![Arg::Value(copy(h)), Arg::Mut(pl(buf)), Arg::Value(cint(0, IntTy::Usize)), Arg::Value(cint(4, IntTy::Usize))]),
+        ret(copy(r)),
+    ];
+    p0.add_fn(f.finish(body));
+    let mut p = p0.finish();
+    p.fns[id.index()] = rec;
+    p
+}
+
+#[test]
+fn host_contracts_lift_u0006() {
+    // Rules version 1 keeps `U0006`; rules version 2 needs the contract (`U0007`).
+    let p = reader(|_| {});
+    let e = crate::enumerate::admit(&p, Rules::V1).unwrap_err();
+    assert_eq!(e[0].code, names::U_CHECKED_ONLY);
+    let e = crate::enumerate::admit(&p, Rules::V2).unwrap_err();
+    assert_eq!(e[0].code, names::U_NO_CONTRACT);
+    assert!(e[0].notes.iter().any(|n| n.contains("main::rd")), "{e:#?}");
+    // H1: a precondition is refused (`U0008`).
+    let p = reader(|f| {
+        read_contract(f, None);
+        f.requires.push(Clause { prop: s_bool(true), origin: ClauseOrigin::Intrinsic, span: Span::DUMMY });
+    });
+    assert_eq!(crate::enumerate::admit(&p, Rules::V2).unwrap_err()[0].code, names::U_HOST_CONTRACT_SHAPE);
+    // H3: a window whose ends differ between its guard and its body is refused.
+    let p = reader(|f| {
+        let other = s_int(1);
+        read_contract(f, Some(other));
+    });
+    assert_eq!(crate::enumerate::admit(&p, Rules::V2).unwrap_err()[0].code, names::U_HOST_CONTRACT_SHAPE);
+    // A free-form clause is refused (H5).
+    let p = reader(|f| {
+        read_contract(f, None);
+        f.ensures.push(Clause { prop: s_bool(true), origin: ClauseOrigin::Intrinsic, span: Span::DUMMY });
+    });
+    assert_eq!(crate::enumerate::admit(&p, Rules::V2).unwrap_err()[0].code, names::U_HOST_CONTRACT_SHAPE);
+    // Supported: the canonical contract, encoded as a splice over a fresh `w<s>`.
+    let p = reader(|f| read_contract(f, None));
+    let obs = ok(&p);
+    let post = goal(&obs, Class::Postcondition, 0);
+    let bundle = statements(&p, &obs);
+    let text = &bundle.goal(&post.id).unwrap().statement;
+    assert!(text.contains("(w0 : List Int)"), "{text}");
+    assert!(text.contains("x1_buf = (Makoto.V2.list_splice x0_buf (0 : Int) ((0 : Int) + (4 : Int)) w0)") || text.contains("Makoto.V2.list_splice"), "{text}");
+    assert!(text.contains("(Makoto.Seq.len w0) = (((0 : Int) + (4 : Int)) - (0 : Int))"), "{text}");
+    assert!(text.contains("∧ (cr0 < (0 : Int))"), "{text}");
+    // No goal is raised at the host call (H1).
+    assert!(obs.list.iter().all(|o| o.site != Some(Site(0))), "{:?}", ids(&obs));
+}
