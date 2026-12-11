@@ -25,10 +25,32 @@
 //! ones yield only [`codes::REBUILD_PENDING`] ([`Verdict::only_native_pending`]: "source-proof
 //! replay passed" if the native environment is unavailable); and at step 8 with the rebuild's
 //! outcome, which decides the rest.
+//!
+//! # 0.2 (ch. 05 §11.2)
+//!
+//! - `[capabilities] allow` names any of the eight capabilities; the strict policy keeps
+//!   `allow = ["io"]`. An unknown name is `O0923`; `ffi` and `hw` are "not supported in 0.2".
+//! - `[policy] allow_partial` ([`Policy::allow_partial`], default `false`): when false, a
+//!   certificate listing a reachable partial function is refused with `O0922`. Composition
+//!   takes the conjunction ("false wins"), so the conjunction law above still holds; but
+//!   [`Policy::neutral`] has `allow_partial = false` and is therefore an identity of
+//!   composition only for policies that do not allow partial functions. The package policy
+//!   takes `allow_partial` from the package's own `Kotowari.toml` alone: no file, no partial
+//!   functions.
+//! - The resolved record has `"allow_partial": true` only when partial functions are allowed,
+//!   so the record and digest of every policy that does not allow them, and so of every 0.1
+//!   policy, are unchanged.
+//! - A 0.1 package's own `Kotowari.toml` is read by the 0.1 rules ([`parse_policy_for`] with
+//!   [`Language::V0_1`]): only `io`, and no `allow_partial` key. A verifier policy is read by
+//!   the 0.2 rules whatever the certificate's language: a ceiling naming a 0.2 capability is
+//!   harmless for a 0.1 certificate, which cannot contain one.
 
 use crate::ofuda::{Ofuda, Status};
 use crate::toml_doc::{self, find, Cx};
-use crate::{canon, codes, into_diagnostics, names, Capability, Family, Stage, FUTURE_CAPABILITIES};
+use crate::{
+    canon, codes, into_diagnostics, names, Capability, Family, Language, Stage, FUTURE_CAPABILITIES,
+    UNSUPPORTED_02_CAPABILITIES,
+};
 use crate::manifest::{Manifest, Verification};
 use makoto_base::{digest, Diagnostic, Diagnostics, Digest, DigestKind, FileId, Span};
 use serde_json::{json, Value};
@@ -77,6 +99,9 @@ pub struct Policy {
     pub empty_ledger: bool,
     /// `allow_unproven_assumptions = true`: refused for every release in 0.1.
     pub unproven_assumptions_requested: bool,
+    /// [0.2] `[policy] allow_partial`: whether a reachable partial function is admitted.
+    /// `false` everywhere unless a file says `true`; composed by conjunction (false wins).
+    pub allow_partial: bool,
 }
 
 /// Which policy a `Kotowari.toml` is.
@@ -107,6 +132,7 @@ impl Policy {
             verified_codegen: false,
             empty_ledger: false,
             unproven_assumptions_requested: false,
+            allow_partial: false,
         }
     }
 
@@ -165,11 +191,12 @@ impl Policy {
 
     /// The package policy combines the source specification defaults, the manifest's
     /// shorthand and `Kotowari.toml` (parsed with [`PolicyRole::Package`]), if present.
+    /// [0.2] `allow_partial` is the file's: the defaults and the shorthand have no say in it.
     pub fn package(manifest: &Manifest, kotowari: Option<&Policy>) -> Policy {
         let shorthand =
             Policy::source_specification().compose(&Policy::from_verification(&manifest.verification));
         match kotowari {
-            Some(file) => shorthand.compose(file),
+            Some(file) => Policy { allow_partial: file.allow_partial, ..shorthand.compose(file) },
             None => shorthand,
         }
     }
@@ -200,6 +227,7 @@ impl Policy {
             empty_ledger: self.empty_ledger || other.empty_ledger,
             unproven_assumptions_requested: self.unproven_assumptions_requested
                 || other.unproven_assumptions_requested,
+            allow_partial: self.allow_partial && other.allow_partial,
         }
     }
 
@@ -213,13 +241,15 @@ impl Policy {
     ///   "sequential_only": false, "verified_dependencies": false, "verified_codegen": false,
     ///   "empty_ledger": false, "unproven_assumptions_requested": false }
     /// ```
-    /// Lists are sorted; `families` in the order of ch. 04 §1.1.
+    /// Lists are sorted; `families` in the order of ch. 04 §1.1. [0.2] A policy that allows
+    /// partial functions also has `"allow_partial": true`; the key is absent otherwise, so a
+    /// policy that does not allow them has the record and digest it had in 0.1.
     pub fn to_json(&self) -> Value {
         let opt = |s: &Option<Vec<String>>| match s {
             None => Value::Null,
             Some(v) => json!(v),
         };
-        json!({
+        let mut record = json!({
             "policy": 1,
             "minimum_stage": self.minimum_stage.as_str(),
             "kernels": opt(&self.kernels.as_ref().map(|k| k.iter().map(Digest::to_string).collect())),
@@ -236,7 +266,11 @@ impl Policy {
             "verified_codegen": self.verified_codegen,
             "empty_ledger": self.empty_ledger,
             "unproven_assumptions_requested": self.unproven_assumptions_requested,
-        })
+        });
+        if self.allow_partial {
+            record["allow_partial"] = json!(true);
+        }
+        record
     }
 
     /// The canonical bytes of [`Policy::to_json`].
@@ -279,10 +313,19 @@ impl Policy {
     }
 }
 
-/// Parse a `Kotowari.toml`. Absent keys take the values of the built-in strict policy
-/// ([`Policy::strict`]), so an incomplete file fails closed; a package policy never has
-/// `reviewers` (`None`), which the verifier alone supplies.
+/// Parse a `Kotowari.toml` by the rules of this toolchain: a verifier policy, or the policy
+/// of a 0.2 package (see [`parse_policy_for`]).
 pub fn parse_policy(text: &str, file: FileId, role: PolicyRole) -> Result<Policy, Diagnostics> {
+    parse_policy_for(text, file, role, Language::V0_2)
+}
+
+/// Parse a `Kotowari.toml` by the rules of `language`. Absent keys take the values of the
+/// built-in strict policy ([`Policy::strict`]), so an incomplete file fails closed; a package
+/// policy never has `reviewers` (`None`), which the verifier alone supplies. Under
+/// [`Language::V0_1`] the file is read exactly as by the 0.1 toolchain; under
+/// [`Language::V0_2`] `[capabilities] allow` names any of the eight capabilities and
+/// `[policy]` also has `allow_partial` (ch. 05 §11.2).
+pub fn parse_policy_for(text: &str, file: FileId, role: PolicyRole, language: Language) -> Result<Policy, Diagnostics> {
     let root = toml_doc::parse(text, file, "Kotowari.toml").map_err(|d| into_diagnostics(vec![d]))?;
     let mut cx = Cx::new(file);
     let mut p = Policy::strict();
@@ -315,7 +358,14 @@ pub fn parse_policy(text: &str, file: FileId, role: PolicyRole) -> Result<Policy
         };
         match e.key.as_str() {
             "policy" => {
-                cx.check_keys(t, &["minimum_stage", "kernels"], codes::UNKNOWN_KEY, "[policy]");
+                let keys: &[&str] =
+                    if language.is_02() { &["minimum_stage", "kernels", "allow_partial"] } else { &["minimum_stage", "kernels"] };
+                cx.check_keys(t, keys, codes::UNKNOWN_KEY, "[policy]");
+                if let Some(k) = find(t, "allow_partial").filter(|_| language.is_02()) {
+                    if let Some(b) = cx.boolean(k, "policy.allow_partial") {
+                        p.allow_partial = b;
+                    }
+                }
                 if let Some(k) = find(t, "minimum_stage") {
                     if let Some(s) = cx.string(k, "policy.minimum_stage") {
                         match Stage::parse(s) {
@@ -404,12 +454,20 @@ pub fn parse_policy(text: &str, file: FileId, role: PolicyRole) -> Result<Policy
                     if let Some(list) = cx.string_array(k, "capabilities.allow") {
                         let mut set = BTreeSet::new();
                         for (s, r) in list {
-                            match Capability::parse(s) {
+                            match Capability::parse(s).filter(|c| c.in_language(language)) {
                                 Some(c) => {
                                     if !set.insert(c) {
                                         cx.error(codes::INVALID_VALUE, &r, format!("duplicate capability `{s}`"));
                                     }
                                 }
+                                None if language.is_02() && UNSUPPORTED_02_CAPABILITIES.contains(&s) => {
+                                    cx.error(codes::UNSUPPORTED, &r, format!("capability `{s}` is not supported in 0.2"))
+                                }
+                                None if language.is_02() => cx.error(
+                                    codes::UNKNOWN_CAPABILITY,
+                                    &r,
+                                    format!("unknown capability \"{}\"; 0.2 has `io alloc fs net time rand env thread`", s.escape_debug()),
+                                ),
                                 None if FUTURE_CAPABILITIES.contains(&s) => {
                                     cx.error(codes::UNSUPPORTED, &r, format!("capability `{s}` is not supported in 0.1"))
                                 }
@@ -781,11 +839,32 @@ pub fn evaluate(policy: &Policy, ofuda: &Ofuda, facts: &Facts) -> Verdict {
     if policy.empty_ledger {
         ledger_reasons(ofuda, "verification.allow_unproven_assumptions", &mut out);
     }
+    // [0.2] [policy] allow_partial
+    out.extend(partial_reasons(policy, ofuda.partial()));
     // No source capability creates threads. Preserving sequential behavior when scheduling
     // an independent native loop is part of the S0 backend's responsibility.
     // The certificate loader resolves the full closure. Kamotsu checks each dependency policy.
 
     Verdict::of(out)
+}
+
+/// [0.2] `[policy] allow_partial = false` (ch. 05 §11.2): one `O0922` reason per reachable
+/// partial function, in the certificate's order.
+pub fn partial_reasons(policy: &Policy, partial: &[String]) -> Vec<Reason> {
+    if policy.allow_partial {
+        return Vec::new();
+    }
+    partial
+        .iter()
+        .map(|f| {
+            Reason::new(
+                codes::PARTIAL_NOT_ALLOWED,
+                "policy.allow_partial",
+                Some(f.clone()),
+                format!("`{f}` is a reachable partial function (it may diverge), and the policy does not set `allow_partial = true`"),
+            )
+        })
+        .collect()
 }
 
 /// Evaluate the specification rules from regenerated source and replay facts.
@@ -917,8 +996,20 @@ rebuild = true
         assert_eq!(p("[specification]\nreviewers = [\"a b\"]\n"), vec![codes::INVALID_VALUE]);
         assert_eq!(p("[specification]\nreviewers = [\"k\", \"k\"]\n"), vec![codes::INVALID_VALUE]);
         assert_eq!(p("[capabilities]\nallow = [\"io\", \"io\"]\n"), vec![codes::INVALID_VALUE]);
-        assert_eq!(p("[capabilities]\nallow = [\"net\"]\n"), vec![codes::UNSUPPORTED]);
-        assert_eq!(p("[capabilities]\nallow = [\"network\"]\n"), vec![codes::INVALID_VALUE]);
+        // Capability names: the 0.1 rules for a 0.1 package's file, the 0.2 rules otherwise.
+        let p01 = |s: &str| {
+            parse_policy_for(s, FileId(0), PolicyRole::Package, Language::V0_1)
+                .map_err(|d| d.iter().map(|d| d.code.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(p01("[capabilities]\nallow = [\"net\"]\n").unwrap_err(), vec![codes::UNSUPPORTED]);
+        assert_eq!(p01("[capabilities]\nallow = [\"network\"]\n").unwrap_err(), vec![codes::INVALID_VALUE]);
+        assert_eq!(p01("[policy]\nallow_partial = true\n").unwrap_err(), vec![codes::UNKNOWN_KEY]);
+        assert_eq!(p01("[capabilities]\nallow = [\"io\"]\n").unwrap(), Policy { reviewers: None, ..Policy::strict() });
+        assert_eq!(p("[capabilities]\nallow = [\"network\"]\n"), vec![codes::UNKNOWN_CAPABILITY]);
+        assert_eq!(p("[capabilities]\nallow = [\"ffi\"]\n"), vec![codes::UNSUPPORTED]);
+        assert_eq!(p("[capabilities]\nallow = [\"hw\", \"io\"]\n"), vec![codes::UNSUPPORTED]);
+        assert_eq!(p("[capabilities]\nallow = [\"net\", \"net\"]\n"), vec![codes::INVALID_VALUE]);
+        assert_eq!(p("[policy]\nallow_partial = 1\n"), vec![codes::WRONG_TYPE]);
         assert_eq!(p("[capabilities]\ndeny = []\n"), vec![codes::UNKNOWN_KEY]);
         assert_eq!(p("[reproducibility]\nrebuild = \"yes\"\n"), vec![codes::WRONG_TYPE]);
         assert_eq!(p("[reproducibility\n"), vec![codes::TOML_SYNTAX]);
@@ -1204,6 +1295,100 @@ rebuild = true
         let text = Policy::strict().to_canonical_json();
         assert!(makoto_base::from_canonical(&text).is_ok());
         assert!(text.contains("\"minimum_stage\":\"S0\""));
+    }
+
+    // ---- [0.2] ch. 05 §11.2 ----------------------------------------------------------------
+
+    #[test]
+    fn a_02_policy_names_the_eight_capabilities() {
+        let v = parse("[capabilities]\nallow = [\"thread\", \"io\", \"net\", \"alloc\", \"fs\", \"time\", \"rand\", \"env\"]\n", PolicyRole::Verifier).unwrap();
+        assert_eq!(v.capabilities, Some(BTreeSet::from(Capability::ALL)));
+        assert_eq!(v.to_json()["capabilities"], json!(["alloc", "env", "fs", "io", "net", "rand", "thread", "time"]));
+        // The strict policy is unchanged: `io` only, no partial functions.
+        assert_eq!(Policy::strict().capabilities, Some(BTreeSet::from([Capability::Io])));
+        assert!(!Policy::strict().allow_partial);
+        // The ceiling refuses a 0.2 capability outside it, and admits one inside it.
+        let o = testutil::sample_ofuda_02();
+        let allow = |names: &[Capability]| Policy { capabilities: Some(names.iter().copied().collect()), allow_partial: true, ..Policy::strict() };
+        let v = evaluate(&allow(&[Capability::Io, Capability::Alloc, Capability::Net]), &o, &facts());
+        assert_eq!(codes_of(&v), vec![codes::CAPABILITY_NOT_ALLOWED]);
+        assert_eq!(v.reasons[0].subject.as_deref(), Some("thread"));
+        assert!(evaluate(&allow(&Capability::ALL), &o, &facts()).pass);
+    }
+
+    #[test]
+    fn allow_partial_is_false_by_default_and_false_wins() {
+        let o = testutil::sample_ofuda_02();
+        let f = facts();
+        let everything = Policy { capabilities: None, ..Policy::strict() };
+        // The sample lists two partial functions: one refusal each, in the listed order.
+        let v = evaluate(&everything, &o, &f);
+        assert_eq!(codes_of(&v), vec![codes::PARTIAL_NOT_ALLOWED, codes::PARTIAL_NOT_ALLOWED]);
+        assert_eq!(v.reasons.iter().map(|r| r.subject.as_deref().unwrap()).collect::<Vec<_>>(), ["main::main", "main::serve"]);
+        assert_eq!(v.reasons[0].requirement, "policy.allow_partial");
+        assert!(evaluate(&Policy { allow_partial: true, ..everything.clone() }, &o, &f).pass);
+        assert_eq!(codes_of(&evaluate(&Policy::neutral(), &o, &f)), vec![codes::PARTIAL_NOT_ALLOWED; 2]);
+        // No partial function: nothing to refuse.
+        let mut total = o.clone();
+        total.services.as_mut().unwrap().partial.clear();
+        assert!(evaluate(&everything, &total, &f).pass);
+        // The file decides; composition is a conjunction.
+        let yes = parse("[policy]\nallow_partial = true\n", PolicyRole::Verifier).unwrap();
+        let no = parse("[policy]\nallow_partial = false\n", PolicyRole::Verifier).unwrap();
+        assert!(yes.allow_partial && !no.allow_partial);
+        assert!(!parse("", PolicyRole::Verifier).unwrap().allow_partial);
+        assert!(yes.compose(&yes).allow_partial);
+        assert!(!yes.compose(&no).allow_partial && !no.compose(&yes).allow_partial);
+        assert!(!yes.compose(&Policy::neutral()).allow_partial);
+        // The conjunction law over certificates with and without partial functions.
+        let policies = [yes.clone(), no.clone(), Policy::neutral(), Policy { allow_partial: true, ..Policy::neutral() }, Policy::strict()];
+        for cert in [&o, &total] {
+            for p in &policies {
+                for q in &policies {
+                    let both = evaluate(p, cert, &f).pass && evaluate(q, cert, &f).pass;
+                    assert_eq!(evaluate(&p.compose(q), cert, &f).pass, both);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_package_policy_takes_allow_partial_from_its_own_file() {
+        let m = parse_manifest(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.2.0\"\n[verification]\nfunctional_correctness = \"required\"\n",
+            FileId(0),
+        )
+        .unwrap();
+        assert!(!Policy::package(&m, None).allow_partial);
+        let file = parse("[policy]\nallow_partial = true\n", PolicyRole::Package).unwrap();
+        let pkg = Policy::package(&m, Some(&file));
+        assert!(pkg.allow_partial);
+        assert_eq!(Policy { allow_partial: false, ..pkg.clone() }, Policy::package(&m, Some(&Policy { allow_partial: false, ..file })));
+        // The record has the key only when partial functions are allowed.
+        assert_eq!(pkg.to_json()["allow_partial"], json!(true));
+        assert!(!Policy::package(&m, None).to_canonical_json().contains("allow_partial"));
+        assert!(!Policy::strict().to_canonical_json().contains("allow_partial"));
+        assert_ne!(pkg.digest(), Policy { allow_partial: false, ..pkg.clone() }.digest());
+    }
+
+    /// Every 0.1 policy keeps its record and digest: the strict policy, a package policy with
+    /// and without a file, and a verifier policy file.
+    #[test]
+    fn policy_digests_of_01_are_unchanged() {
+        assert_eq!(
+            Policy::strict().to_canonical_json(),
+            r#"{"capabilities":["io"],"empty_ledger":false,"families":[],"kernels":null,"minimum_stage":"S0","negative_examples":1,"policy":1,"positive_examples":1,"public_contracts_in_spec_files":true,"rebuild":true,"review_attestations":0,"reviewers":[],"sequential_only":false,"unproven_assumptions_requested":false,"verified_codegen":false,"verified_dependencies":false}"#
+        );
+        let m = parse_manifest(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.1.0\"\n",
+            FileId(0),
+        )
+        .unwrap();
+        let file = parse_policy_for("[specification]\npositive_examples = 2\n", FileId(0), PolicyRole::Package, Language::V0_1).unwrap();
+        assert_eq!(
+            Policy::package(&m, Some(&file)).digest().to_string(),
+            "sha256:982b52e7dc0b377bf8f8d81aa329eefe3cd2cccea16769751ca83c36f2d851fc"
+        );
     }
 
     // -- `[updates]` (milestone 8, package D) --

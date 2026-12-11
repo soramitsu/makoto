@@ -23,10 +23,28 @@
 //! covers the files, the summary counts the obligations, or the examples' goals are listed.
 //! Those are normative fields like any other and are compared against the regenerated
 //! certificate ([`crate::compare()`]); the bootstrap floor also checks the summary.
+//!
+//! # 0.2 certificates (ch. 05 §11.5)
+//!
+//! `toolchain.makoto` is the package's language ([`crate::Language`]). A certificate whose
+//! `toolchain.makoto` is `"0.2.0"` has exactly these fields beyond the 0.1 schema, modelled by
+//! [`Services`]: `toolchain.std`, `toolchain.intrinsic_contracts`, `intrinsics`, `partial`,
+//! and `runtime` (present exactly for a binary granted `thread` or a host effect). A
+//! certificate of any other version has none of them, so a 0.1 certificate keeps its exact
+//! schema and bytes, and a 0.1 reader refuses a 0.2 certificate as having unknown fields,
+//! which is the intended outcome (§11.5). A 0.2 certificate also admits the 0.2 obligation
+//! classes (`variant`, `disjoint`, `impl_contract`), the eight capability names and the
+//! instance and synthetic item names of ch. 03 §6.1; a 0.1 certificate admits none of them.
+//!
+//! | 0.2 list | Order |
+//! | --- | --- |
+//! | `intrinsics` | ascending by `name` (UTF-8 bytes), unique |
+//! | `partial` | as produced (function order of the program), unique |
+//! | `runtime.components` | ascending by `id`, unique |
 
 use crate::inventory::SourceRecord;
 use crate::names::{self, ObligationClass, ObligationId};
-use crate::{canon, codes, decode, Capability, Stage};
+use crate::{canon, codes, decode, needs_host_runtime, Capability, Language, Stage};
 use makoto_base::{digest, from_canonical, Diagnostic, Digest, DigestKind, Span};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -105,6 +123,58 @@ pub struct Ofuda {
     pub codegen: Codegen,
     pub artifact: ArtifactRecord,
     pub package_policy: PolicyRecord,
+    /// [0.2] The fields of a `0.2.0` certificate (ch. 05 §11.5): present exactly when
+    /// `toolchain.makoto` is `"0.2.0"`.
+    pub services: Option<Services>,
+}
+
+/// [0.2] The fields a certificate of a `0.2.0` package has beyond the 0.1 schema
+/// (`kotowari/05-toolchain.md` §11.5). `std` and `intrinsic_contracts` are written inside the
+/// `toolchain` object; the rest are top-level fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Services {
+    /// `toolchain.std`: the digest of the `std` library the toolchain carries (§11.4).
+    pub std: Digest,
+    /// `toolchain.intrinsic_contracts`: the digest of `std::intrinsics`, the trusted contract
+    /// module (D-181).
+    pub intrinsic_contracts: Digest,
+    /// `intrinsics`: every intrinsic record reachable from the entry point (a library: from
+    /// its public functions), ascending by name.
+    pub intrinsics: Vec<IntrinsicRecord>,
+    /// `partial`: every reachable partial function (`module::name`), in production order.
+    pub partial: Vec<String>,
+    /// `runtime`: present for a binary granted a host effect or `thread`, absent otherwise.
+    pub runtime: Option<RuntimeRecord>,
+}
+
+/// [0.2] `intrinsics[]`: one reachable intrinsic record and its contract.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IntrinsicRecord {
+    /// The record name: `os_recv`, `vec_try_reserve<u8>` (module `@builtin` is implied).
+    pub name: String,
+    /// Kind `intrinsic_contract` over the canonical Core of the record's clauses.
+    pub contract: Digest,
+}
+
+/// [0.2] `runtime`: the host runtime configuration and the measured runtime inputs of the
+/// recipe the artifact links. The configuration is the manifest's `[runtime]` table with its
+/// defaults ([`crate::RuntimeConfig`]); `max_handles` is recorded beside `workers` and
+/// `task_stack_kib` because §11.1 makes the whole table part of the build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeRecord {
+    pub workers: u32,
+    pub task_stack_kib: u32,
+    pub max_handles: u32,
+    /// Ascending by id, unique.
+    pub components: Vec<RuntimeComponent>,
+}
+
+/// [0.2] `runtime.components[]`: one measured runtime input (`host-runtime/2`, `scheduler/1`,
+/// `context-switch-arm64/1`, `openssl`, `allocator`, …).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RuntimeComponent {
+    pub id: String,
+    pub digest: Digest,
 }
 
 /// `package`.
@@ -495,6 +565,17 @@ impl Toolchain {
 }
 
 impl Ofuda {
+    /// The language the certificate is for, from `toolchain.makoto` (`None` for a version
+    /// this toolchain does not build; such a certificate is read by the 0.1 schema).
+    pub fn language(&self) -> Option<Language> {
+        Language::parse(&self.toolchain.makoto)
+    }
+
+    /// [0.2] The reachable partial functions (empty for a 0.1 certificate).
+    pub fn partial(&self) -> &[String] {
+        self.services.as_ref().map(|s| s.partial.as_slice()).unwrap_or(&[])
+    }
+
     /// The JSON value of this certificate (not validated).
     pub fn to_json(&self) -> Value {
         let caps = |s: &BTreeSet<Capability>| s.iter().map(|c| c.as_str()).collect::<Vec<_>>();
@@ -525,13 +606,18 @@ impl Ofuda {
         if let Some(lock) = self.sources.mode.lock() {
             sources["lock"] = json!(lock);
         }
-        json!({
+        let mut toolchain = self.toolchain.to_json();
+        if let Some(s) = &self.services {
+            toolchain["std"] = json!(s.std.to_string());
+            toolchain["intrinsic_contracts"] = json!(s.intrinsic_contracts.to_string());
+        }
+        let mut value = json!({
             "ofuda": self.sources.mode.version(),
             "edition": self.edition,
             "stage": self.stage.as_str(),
             "package": { "name": self.package.name, "version": self.package.version, "kind": self.package.kind.as_str() },
             "entry_points": self.entry_points,
-            "toolchain": self.toolchain.to_json(),
+            "toolchain": toolchain,
             "sources": sources,
             "interfaces": self.interfaces.iter()
                 .map(|i| json!({ "module": i.module, "digest": i.digest.to_string() }))
@@ -576,7 +662,24 @@ impl Ofuda {
                 "digest": self.package_policy.digest.to_string(),
                 "verdict": self.package_policy.verdict.as_str(),
             },
-        })
+        });
+        if let Some(s) = &self.services {
+            value["intrinsics"] = s.intrinsics.iter()
+                .map(|i| json!({ "name": i.name, "contract": i.contract.to_string() }))
+                .collect();
+            value["partial"] = json!(s.partial);
+            if let Some(r) = &s.runtime {
+                value["runtime"] = json!({
+                    "workers": r.workers,
+                    "task_stack_kib": r.task_stack_kib,
+                    "max_handles": r.max_handles,
+                    "components": r.components.iter()
+                        .map(|c| json!({ "id": c.id, "digest": c.digest.to_string() }))
+                        .collect::<Vec<_>>(),
+                });
+            }
+        }
+        value
     }
 
     /// Check every rule the strict reader enforces that the Rust types do not already
@@ -588,6 +691,16 @@ impl Ofuda {
         if self.edition != crate::EDITION {
             return Err(err(INVALID, "edition", format!("unknown edition; the only edition is \"{}\"", crate::EDITION)));
         }
+        let services = self.language() == Some(Language::V0_2);
+        if services != self.services.is_some() {
+            return Err(err(INCONSISTENT, "toolchain.makoto", if services {
+                "a 0.2.0 certificate has the fields `intrinsics`, `partial`, `toolchain.std` and `toolchain.intrinsic_contracts`"
+            } else {
+                "only a 0.2.0 certificate has the 0.2 fields"
+            }));
+        }
+        // The names, classes and capabilities a certificate of its language may contain.
+        let function_name: fn(&str) -> bool = if services { names::is_function_name_02 } else { names::is_function_name };
         if !names::is_package_name(&self.package.name) {
             return Err(err(INVALID, "package.name", "not a package name"));
         }
@@ -606,7 +719,7 @@ impl Ofuda {
         }
         let mut seen = BTreeSet::new();
         for (i, e) in self.entry_points.iter().enumerate() {
-            if !names::is_function_name(e) {
+            if !function_name(e) {
                 return Err(err(INVALID, &format!("entry_points[{i}]"), "not a qualified function name"));
             }
             if !seen.insert(e) {
@@ -641,6 +754,9 @@ impl Ofuda {
             }
             if o.class != o.id.class() {
                 return Err(err(INCONSISTENT, &format!("{p}.class"), format!("class `{}` but the id `{}` names class `{}`", o.class, o.id, o.id.class())));
+            }
+            if !services && (o.class.is_02() || !o.id.is_01()) {
+                return Err(err(INVALID, &format!("{p}.id"), format!("`{}` is a 0.2 obligation id in a certificate for language {}", o.id, self.toolchain.makoto)));
             }
             if !names::is_location(&o.span) {
                 return Err(err(INVALID, &format!("{p}.span"), format!("\"{}\" is not `path:line:col`", o.span.escape_debug())));
@@ -685,7 +801,7 @@ impl Ofuda {
 
         for (i, e) in self.examples.iter().enumerate() {
             let p = format!("examples[{i}]");
-            if !names::is_function_name(&e.function) {
+            if !function_name(&e.function) {
                 return Err(err(INVALID, &format!("{p}.function"), "not a qualified function name"));
             }
             if i > 0 && self.examples[i - 1].function >= e.function {
@@ -738,6 +854,66 @@ impl Ofuda {
         }
         if self.artifact.size > max {
             return Err(err(INVALID, "artifact.size", "out of range"));
+        }
+        let caps = &self.capabilities;
+        for (field, set) in [("granted", &caps.granted), ("used", &caps.used), ("reachable", &caps.reachable)] {
+            if let Some(c) = set.iter().find(|c| !c.in_language(self.language().unwrap_or(Language::V0_1))) {
+                return Err(err(INVALID, &format!("capabilities.{field}"), format!("capability `{c}` is not supported in 0.1")));
+            }
+        }
+        if let Some(s) = &self.services {
+            self.validate_services(s, binary)?;
+        }
+        Ok(())
+    }
+
+    /// [0.2] The record-level rules of the 0.2 fields.
+    fn validate_services(&self, s: &Services, binary: bool) -> Result<(), Diagnostic> {
+        use codes::{OFUDA_INCONSISTENT as INCONSISTENT, OFUDA_INVALID_VALUE as INVALID, OFUDA_ORDER as ORDER};
+        for (i, r) in s.intrinsics.iter().enumerate() {
+            let p = format!("intrinsics[{i}]");
+            if !names::is_intrinsic_name(&r.name) {
+                return Err(err(INVALID, &format!("{p}.name"), format!("\"{}\" is not an intrinsic record name", r.name.escape_debug())));
+            }
+            if i > 0 && s.intrinsics[i - 1].name >= r.name {
+                return Err(err(ORDER, &p, "intrinsics must be sorted by name, without duplicates"));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (i, f) in s.partial.iter().enumerate() {
+            if !names::is_function_name_02(f) {
+                return Err(err(INVALID, &format!("partial[{i}]"), "not a qualified function name"));
+            }
+            if !seen.insert(f.as_str()) {
+                return Err(err(ORDER, &format!("partial[{i}]"), format!("duplicate partial function `{f}`")));
+            }
+        }
+        let wants_runtime = binary && needs_host_runtime(&self.capabilities.granted);
+        match (&s.runtime, wants_runtime) {
+            (Some(_), false) => {
+                return Err(err(INCONSISTENT, "runtime", "only a binary granted `thread` or a host effect records a runtime"));
+            }
+            (None, true) => {
+                return Err(err(INCONSISTENT, "runtime", "a binary granted `thread` or a host effect records its runtime"));
+            }
+            _ => {}
+        }
+        if let Some(r) = &s.runtime {
+            if !crate::RuntimeConfig::TASK_STACK_KIB.contains(&r.task_stack_kib) {
+                return Err(err(INVALID, "runtime.task_stack_kib", "outside 64..=8192"));
+            }
+            if !crate::RuntimeConfig::MAX_HANDLES.contains(&r.max_handles) {
+                return Err(err(INVALID, "runtime.max_handles", "outside 128..=16777216"));
+            }
+            for (i, c) in r.components.iter().enumerate() {
+                let p = format!("runtime.components[{i}]");
+                if !names::is_token(&c.id) {
+                    return Err(err(INVALID, &format!("{p}.id"), "not an identity token"));
+                }
+                if i > 0 && r.components[i - 1].id >= c.id {
+                    return Err(err(ORDER, &p, "runtime components must be sorted by id, without duplicates"));
+                }
+            }
         }
         Ok(())
     }
@@ -1050,6 +1226,151 @@ mod tests {
             Box::new(|v: &mut Value| { v["obligations"].as_array_mut().unwrap().remove(1); }),
         ] {
             assert!(read_ofuda(edited(f).as_bytes()).is_ok());
+        }
+    }
+
+    // ---- [0.2] ch. 05 §11.5, ch. 09 §4 ------------------------------------------------------
+
+    fn bytes_02() -> Vec<u8> {
+        crate::testutil::sample_ofuda_02().to_canonical_bytes().unwrap()
+    }
+
+    fn edited_02(f: impl FnOnce(&mut Value)) -> String {
+        let mut v: Value = serde_json::from_slice(&bytes_02()).unwrap();
+        f(&mut v);
+        makoto_base::to_canonical(&v).unwrap()
+    }
+
+    #[test]
+    fn a_02_certificate_round_trips_with_its_fields() {
+        let o = crate::testutil::sample_ofuda_02();
+        let bytes = bytes_02();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["toolchain"]["makoto"], "0.2.0");
+        assert_eq!(v["toolchain"]["ukehi_rules"], 2);
+        assert_eq!(v["toolchain"]["std"], crate::testutil::d(200).to_string());
+        assert_eq!(v["toolchain"]["intrinsic_contracts"], crate::testutil::d(201).to_string());
+        assert_eq!(v["capabilities"]["granted"], json!(["alloc", "io", "net", "thread"]));
+        assert_eq!(v["intrinsics"][1], json!({"name": "vec_try_reserve<u8>", "contract": crate::testutil::d(203).to_string()}));
+        assert_eq!(v["partial"], json!(["main::main", "main::serve"]));
+        assert_eq!(v["runtime"]["task_stack_kib"], 256);
+        assert_eq!(v["runtime"]["max_handles"], 65536);
+        assert_eq!(v["runtime"]["components"][1]["id"], "host-runtime/2");
+        let back = read_ofuda(&bytes).unwrap();
+        assert_eq!(back, o);
+        assert_eq!(back.language(), Some(Language::V0_2));
+        assert_eq!(back.partial(), ["main::main", "main::serve"]);
+        assert_eq!(back.to_canonical_bytes().unwrap(), bytes);
+        // A 0.2 library: no entry point, no native codegen, no runtime.
+        let mut lib = o.clone();
+        lib.package.kind = PackageKind::Lib;
+        lib.codegen.native = None;
+        lib.entry_points.clear();
+        assert_eq!(lib.to_canonical_bytes().unwrap_err().code, codes::OFUDA_INCONSISTENT);
+        lib.services.as_mut().unwrap().runtime = None;
+        let lib_bytes = lib.to_canonical_bytes().unwrap();
+        assert!(!serde_json::from_slice::<Value>(&lib_bytes).unwrap().as_object().unwrap().contains_key("runtime"));
+        assert_eq!(read_ofuda(&lib_bytes).unwrap(), lib);
+        // A 0.2 binary granted only `io` and `alloc`: no host runtime, so no `runtime`.
+        let mut console = o.clone();
+        let caps = BTreeSet::from([Capability::Alloc, Capability::Io]);
+        console.capabilities = CapabilitySets { granted: caps.clone(), used: caps.clone(), reachable: caps };
+        assert_eq!(console.to_canonical_bytes().unwrap_err().code, codes::OFUDA_INCONSISTENT);
+        console.services.as_mut().unwrap().runtime = None;
+        assert_eq!(read_ofuda(&console.to_canonical_bytes().unwrap()).unwrap(), console);
+    }
+
+    #[test]
+    fn a_01_reader_refuses_a_02_certificate_and_a_01_certificate_admits_no_02_field() {
+        // §11.5: a 0.1 reader refuses the 0.2 fields as unknown. A 0.1 reader is this decoder
+        // given `toolchain.makoto = "0.1.0"`: each 0.2 field alone is unknown to it.
+        let as_01 = |v: &mut Value| v["toolchain"]["makoto"] = json!("0.1.0");
+        for field in ["intrinsics", "partial", "runtime"] {
+            let text = edited(|v| v[field] = json!([]));
+            assert_eq!(reject(&text), codes::OFUDA_UNKNOWN_FIELD, "{field}");
+        }
+        for field in ["std", "intrinsic_contracts"] {
+            let text = edited(|v| v["toolchain"][field] = json!(crate::testutil::d(1).to_string()));
+            assert_eq!(reject(&text), codes::OFUDA_UNKNOWN_FIELD, "{field}");
+        }
+        assert_eq!(reject(&edited_02(as_01)), codes::OFUDA_UNKNOWN_FIELD);
+        // An unknown toolchain version is read by the 0.1 schema too.
+        assert_eq!(reject(&edited_02(|v| v["toolchain"]["makoto"] = json!("0.3.0"))), codes::OFUDA_UNKNOWN_FIELD);
+        // And the 0.2 fields are required in a 0.2 certificate.
+        for field in ["intrinsics", "partial"] {
+            assert_eq!(reject(&edited_02(|v| { v.as_object_mut().unwrap().remove(field); })), codes::OFUDA_MISSING_FIELD, "{field}");
+        }
+        for field in ["std", "intrinsic_contracts"] {
+            assert_eq!(reject(&edited_02(|v| { v["toolchain"].as_object_mut().unwrap().remove(field); })), codes::OFUDA_MISSING_FIELD, "{field}");
+        }
+        // A 0.1 certificate claiming 0.2 is missing the 0.2 fields.
+        assert_eq!(reject(&edited(|v| v["toolchain"]["makoto"] = json!("0.2.0"))), codes::OFUDA_MISSING_FIELD);
+        // 0.2 names, classes and capabilities are 0.1-invalid even when the schema is 0.1.
+        let mut o = sample_ofuda();
+        o.obligations.push(crate::testutil::sample_ofuda_02().obligations.pop().unwrap());
+        o.summary = Summary::of(&o.obligations);
+        assert_eq!(o.to_canonical_bytes().unwrap_err().code, codes::OFUDA_INVALID_VALUE);
+        let mut o = sample_ofuda();
+        o.capabilities.granted.insert(Capability::Net);
+        assert_eq!(o.to_canonical_bytes().unwrap_err().code, codes::OFUDA_INVALID_VALUE);
+        let mut o = sample_ofuda();
+        o.entry_points = vec!["main::run<u8>".into()];
+        assert_eq!(o.to_canonical_bytes().unwrap_err().code, codes::OFUDA_INVALID_VALUE);
+        // The model must agree with its language.
+        let mut o = sample_ofuda();
+        o.services = crate::testutil::sample_ofuda_02().services;
+        assert_eq!(o.to_canonical_bytes().unwrap_err().code, codes::OFUDA_INCONSISTENT);
+        let mut o = crate::testutil::sample_ofuda_02();
+        o.services = None;
+        assert_eq!(o.to_canonical_bytes().unwrap_err().code, codes::OFUDA_INCONSISTENT);
+    }
+
+    #[test]
+    fn the_02_fields_are_strict() {
+        assert_eq!(reject(&edited_02(|v| v["intrinsics"][0]["note"] = json!("x"))), codes::OFUDA_UNKNOWN_FIELD);
+        assert_eq!(reject(&edited_02(|v| v["runtime"]["stack"] = json!(1))), codes::OFUDA_UNKNOWN_FIELD);
+        assert_eq!(reject(&edited_02(|v| v["runtime"]["components"][0]["note"] = json!(1))), codes::OFUDA_UNKNOWN_FIELD);
+        assert_eq!(reject(&edited_02(|v| { v["runtime"].as_object_mut().unwrap().remove("max_handles"); })), codes::OFUDA_MISSING_FIELD);
+        assert_eq!(reject(&edited_02(|v| v["partial"] = json!("main::main"))), codes::OFUDA_WRONG_TYPE);
+        assert_eq!(reject(&edited_02(|v| v["runtime"]["workers"] = json!("0"))), codes::OFUDA_WRONG_TYPE);
+        assert_eq!(reject(&edited_02(|v| v["runtime"]["workers"] = json!(4294967296u64))), codes::OFUDA_INVALID_VALUE);
+        assert_eq!(reject(&edited_02(|v| v["runtime"]["task_stack_kib"] = json!(63))), codes::OFUDA_INVALID_VALUE);
+        assert_eq!(reject(&edited_02(|v| v["runtime"]["max_handles"] = json!(127))), codes::OFUDA_INVALID_VALUE);
+        assert_eq!(reject(&edited_02(|v| v["intrinsics"][0]["contract"] = json!("sha256:00"))), codes::OFUDA_BAD_DIGEST);
+        assert_eq!(reject(&edited_02(|v| v["toolchain"]["std"] = json!("std"))), codes::OFUDA_BAD_DIGEST);
+        assert_eq!(reject(&edited_02(|v| v["intrinsics"][0]["name"] = json!("@builtin::os_recv"))), codes::OFUDA_INVALID_VALUE);
+        assert_eq!(reject(&edited_02(|v| v["partial"][0] = json!("main"))), codes::OFUDA_INVALID_VALUE);
+        assert_eq!(reject(&edited_02(|v| v["runtime"]["components"][0]["id"] = json!("an id"))), codes::OFUDA_INVALID_VALUE);
+        assert_eq!(reject(&edited_02(|v| v["capabilities"]["granted"] = json!(["ffi", "io"]))), codes::OFUDA_INVALID_VALUE);
+        assert_eq!(reject(&edited_02(|v| v["capabilities"]["granted"] = json!(["io", "network"]))), codes::OFUDA_INVALID_VALUE);
+        // Order and uniqueness.
+        assert_eq!(reject(&edited_02(|v| { v["intrinsics"].as_array_mut().unwrap().swap(0, 1); })), codes::OFUDA_ORDER);
+        assert_eq!(reject(&edited_02(|v| { let i = v["intrinsics"][0].clone(); v["intrinsics"].as_array_mut().unwrap().push(i); })), codes::OFUDA_ORDER);
+        assert_eq!(reject(&edited_02(|v| v["partial"] = json!(["main::main", "main::main"]))), codes::OFUDA_ORDER);
+        assert_eq!(reject(&edited_02(|v| { v["runtime"]["components"].as_array_mut().unwrap().swap(0, 2); })), codes::OFUDA_ORDER);
+        assert_eq!(reject(&edited_02(|v| v["capabilities"]["granted"] = json!(["io", "alloc", "net", "thread"]))), codes::OFUDA_ORDER);
+        // `runtime` exactly for a binary granted `thread` or a host effect.
+        assert_eq!(reject(&edited_02(|v| { v.as_object_mut().unwrap().remove("runtime"); })), codes::OFUDA_INCONSISTENT);
+        assert_eq!(reject(&edited_02(|v| v["capabilities"]["granted"] = json!(["alloc", "io"]))), codes::OFUDA_INCONSISTENT);
+    }
+
+    #[test]
+    fn tampering_with_the_02_fields_decodes_and_is_left_to_comparison() {
+        // ch. 09 §4: these edits are refused at verify step 4 by comparison with the
+        // regenerated certificate, so the decoder must admit them.
+        for f in [
+            Box::new(|v: &mut Value| { v["intrinsics"].as_array_mut().unwrap().remove(0); }) as Box<dyn Fn(&mut Value)>,
+            Box::new(|v: &mut Value| { v["intrinsics"].as_array_mut().unwrap().push(json!({"name": "vec_with_capacity<u8>", "contract": crate::testutil::d(9).to_string()})); }),
+            Box::new(|v: &mut Value| { v["intrinsics"][0]["contract"] = json!(crate::testutil::d(9).to_string()); }),
+            Box::new(|v: &mut Value| { v["runtime"]["components"][1]["digest"] = json!(crate::testutil::d(9).to_string()); }),
+            Box::new(|v: &mut Value| { v["runtime"]["task_stack_kib"] = json!(512); }),
+            Box::new(|v: &mut Value| { v["partial"].as_array_mut().unwrap().remove(1); }),
+            Box::new(|v: &mut Value| { v["partial"] = json!([]); }),
+            Box::new(|v: &mut Value| { v["toolchain"]["std"] = json!(crate::testutil::d(9).to_string()); }),
+        ] {
+            let text = edited_02(f);
+            assert!(read_ofuda(text.as_bytes()).is_ok(), "{text}");
+            assert_ne!(read_ofuda(text.as_bytes()).unwrap(), crate::testutil::sample_ofuda_02());
         }
     }
 

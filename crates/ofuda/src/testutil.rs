@@ -5,9 +5,9 @@ use crate::inventory::{tree_digest, Role, SourceRecord};
 use crate::names::ObligationId;
 use crate::ofuda::{
     ArtifactRecord, CapabilitySets, Codegen, NativeCodegen, EnvAssumption, ExampleRecord,
-    ExampleUse, Exemption, InterfaceRecord, Kernel, ObligationRecord, Ofuda, PackageInfo,
-    PackageKind, PolicyOutcome, PolicyRecord, RecipeRecord, SourceMode, Sources, Status, Summary,
-    ToolRecord, Tools, Toolchain,
+    ExampleUse, Exemption, InterfaceRecord, IntrinsicRecord, Kernel, ObligationRecord, Ofuda, PackageInfo,
+    PackageKind, PolicyOutcome, PolicyRecord, RecipeRecord, RuntimeComponent, RuntimeRecord, Services, SourceMode,
+    Sources, Status, Summary, ToolRecord, Tools, Toolchain,
 };
 use crate::{Capability, Stage};
 use makoto_base::{digest, Digest, DigestKind};
@@ -152,5 +152,40 @@ pub(crate) fn sample_ofuda() -> Ofuda {
         },
         artifact: ArtifactRecord { name: "ledger".into(), size: 33608, digest: d(22) },
         package_policy: PolicyRecord { digest: d(23), verdict: PolicyOutcome::Pass },
+        services: None,
     }
+}
+
+/// [0.2] The sample certificate as a 0.2 service: language 0.2.0, rules version 2, the
+/// grants `alloc io net thread`, a 0.2 obligation, two reachable intrinsics, two partial
+/// functions and the host runtime record.
+pub(crate) fn sample_ofuda_02() -> Ofuda {
+    let mut o = sample_ofuda();
+    o.toolchain.makoto = "0.2.0".into();
+    o.toolchain.ukehi_rules = 2;
+    o.toolchain.saniwa_profile = "saniwa/0.2".into();
+    let caps = BTreeSet::from([Capability::Alloc, Capability::Io, Capability::Net, Capability::Thread]);
+    o.capabilities = CapabilitySets { granted: caps.clone(), used: caps.clone(), reachable: caps };
+    o.obligations.push(ob("main::swap<u64>#s0.disjoint.1", "src/main.mkt:9:5", 7, 1, &[]));
+    o.summary = Summary::of(&o.obligations);
+    o.services = Some(Services {
+        std: d(200),
+        intrinsic_contracts: d(201),
+        intrinsics: vec![
+            IntrinsicRecord { name: "os_recv".into(), contract: d(202) },
+            IntrinsicRecord { name: "vec_try_reserve<u8>".into(), contract: d(203) },
+        ],
+        partial: vec!["main::main".into(), "main::serve".into()],
+        runtime: Some(RuntimeRecord {
+            workers: 0,
+            task_stack_kib: 256,
+            max_handles: 65536,
+            components: vec![
+                RuntimeComponent { id: "allocator".into(), digest: d(210) },
+                RuntimeComponent { id: "host-runtime/2".into(), digest: d(211) },
+                RuntimeComponent { id: "scheduler/1".into(), digest: d(212) },
+            ],
+        }),
+    });
+    o
 }
