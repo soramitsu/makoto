@@ -624,3 +624,48 @@ fn wide_integers_byte_arrays_and_constant_loans() {
     q.fns[reader.index()].locals[0].ty = Ty::Slice(bx(Ty::Bool));
     rejects(&q, E_LOANS, "constant main::K");
 }
+
+#[test]
+fn the_profile_01_gate_refuses_the_shapes_that_0_2_relaxes() {
+    let gate = |p: &Program, needle: &str| {
+        accepts(p);
+        let ds = require_profile_01(p).expect_err(needle);
+        assert!(ds.iter().any(|d| d.code == E_PROFILE_01 && d.message.contains(needle)), "{needle}: {ds:#?}");
+    };
+    // A struct with an `Option` field, and an array of structs.
+    let mut b = ProgramBuilder::new("shapes");
+    let s = b.add_struct("main", "S", &[("o", Ty::Option(bx(U8)))], true);
+    let mut f = FnBuilder::new("main", "f", Ty::Unit);
+    f.param("a", Ty::Array(bx(Ty::Struct(s)), 2), ParamMode::Ref);
+    b.add_fn(f.finish(vec![ret_unit()]));
+    let p = b.finish();
+    gate(&p, "field `o`");
+    gate(&p, "elements of the non-scalar type");
+    // A byte-string operand outside `print_str`, and a loan of an array element.
+    let mut b = ProgramBuilder::new("shapes");
+    let mut g = FnBuilder::new("main", "g", Ty::Unit);
+    g.param("x", U8, ParamMode::Ref);
+    let g = b.add_fn(g.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "f", Ty::Unit);
+    let a = f.local("a", Ty::Array(bx(U8), 3));
+    let i = f.temp(USIZE);
+    b.add_fn(f.finish(vec![
+        let_(a, use_(cbytes(b"abc"))),
+        bounds_check(i, cint(0, IntTy::Usize), pl(a)),
+        call(None, g, vec![Arg::Shared(pl_index(pl(a), i))]),
+        ret_unit(),
+    ]));
+    let p = b.finish();
+    gate(&p, "a byte-string constant outside the argument of print_str");
+    gate(&p, "argument 0: a loan of an array element");
+    // A program inside the 0.1 profile passes.
+    let mut b = ProgramBuilder::new("shapes");
+    let s = b.add_struct("main", "P", &[("x", U8), ("a", Ty::Array(bx(U8), 2))], true);
+    let mut f = FnBuilder::new("main", "f", Ty::Unit);
+    f.param("p", Ty::Struct(s), ParamMode::Ref);
+    f.param("o", Ty::Option(bx(U8)), ParamMode::Value);
+    b.add_fn(f.finish(vec![ret_unit()]));
+    let p = b.finish();
+    accepts(&p);
+    require_profile_01(&p).unwrap();
+}

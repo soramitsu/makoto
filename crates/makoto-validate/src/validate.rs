@@ -30,6 +30,9 @@
 //! | `E0918` | loops: non-empty `decreases`; clauses over definitely initialized locals; a head that never completes normally has an empty body and the condition `false` |
 //! | `E0919` | constants: `ConstDef.value` is a closed literal tree of type `ty` |
 //!
+//! [0.2] `E0928` is the single code of the 0.1 profile gate [`require_profile_01`] (module
+//! `profile_01`), which refuses every 0.2 construct for consumers that handle only 0.1 Core.
+//!
 //! [0.2] The range `E0920`–`E0939` holds the well-formedness rules of the 0.2 additions
 //! (ch. 03 §6.3), which this validator implements together with the 0.2 extensions of the
 //! rules above (type formation, typing of every new node, path-disjoint loans, effects and
@@ -56,6 +59,9 @@ use makoto_base::{Diagnostic, Span};
 use makoto_core::*;
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+mod profile_01;
+pub use profile_01::require_profile_01;
 
 #[cfg(test)]
 mod tests;
@@ -96,6 +102,9 @@ pub const E_INTRINSIC_SCHEMA: &str = "E0925";
 pub const E_PARTIAL: &str = "E0926";
 /// [0.2] Write or exclusive loan through `Shared`.
 pub const E_SHARED_WRITE: &str = "E0927";
+/// [0.2] A construct outside the 0.1 profile, refused by the gate [`require_profile_01`] that
+/// the consumers of Core written for 0.1 call until they handle the 0.2 nodes.
+pub const E_PROFILE_01: &str = "E0928";
 
 /// Validate a complete 0.1 program: every rule of ch. 03 §3, including that `entry` is the
 /// root module's `main`.
