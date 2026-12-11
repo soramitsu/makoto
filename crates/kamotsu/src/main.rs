@@ -61,10 +61,13 @@ commands:
                                      publish the immutable generation and show its path and target/release.
                                      The source lock selects the Ofuda version: a pinned root ships
                                      <name>.sources (2); an editable root binds its format 3 lock (3)
-  run                                prove and execute in the reference interpreter
-  test [--native] [--coverage | --coverage-report <file>]
+  run [<interpreter options>]        prove and execute in the reference interpreter
+  test [--native [--sanitize]] [--coverage | --coverage-report <file>] [<interpreter options>]
                                      prove and run #[test]s and spec examples
                                      --coverage writes target/coverage/lcov.info
+                                     --sanitize also builds the native tests with ASan and TSan
+  interpreter options (0.2):         --sched-seed <S> (default 0), --alloc-fail-at <N> or
+                                     --alloc-fail-seed <S>, --world <file.json>
   test --bounds [--index <file> [--expect-index <digest>]] [--pin NAME=VERSION]...
                                      check and test at the floor of each direct registry range
                                      of the root, then at all floors together; each case's lock is
@@ -451,10 +454,18 @@ fn compat(ctx: &Ctx, args: &[String]) -> i32 {
 fn test(ctx: &Ctx, args: &[String]) -> i32 {
     let mut native = false;
     let mut coverage = None;
+    let mut options = commands::test::Options::default();
+    let mut seen = Vec::new();
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
+        match options.interp.accept(arg, &mut args, &mut seen) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(message) => return usage(&message),
+        }
         match arg {
             "--native" => native = true,
+            "--sanitize" => options.sanitize = true,
             "--coverage" if coverage.is_none() => {
                 coverage = Some(ctx.target().join("coverage/lcov.info"));
             }
@@ -468,7 +479,25 @@ fn test(ctx: &Ctx, args: &[String]) -> i32 {
             other => return usage(&format!("unexpected argument `{other}` for `kamotsu test`")),
         }
     }
-    commands::test::run_with_report(ctx, native, coverage.as_deref())
+    if options.sanitize && !native {
+        return usage("--sanitize builds the native tests and needs --native");
+    }
+    commands::test::run_with_options(ctx, native, coverage.as_deref(), &options)
+}
+
+/// `kamotsu run [<interpreter options>]`.
+fn run(ctx: &Ctx, args: &[String]) -> i32 {
+    let mut options = commands::interp::InterpOptions::default();
+    let mut seen = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match options.accept(arg, &mut args, &mut seen) {
+            Ok(true) => {}
+            Ok(false) => return usage(&format!("unexpected argument `{arg}` for `kamotsu run`")),
+            Err(message) => return usage(&message),
+        }
+    }
+    commands::run::run_with(ctx, &options)
 }
 
 /// `kamotsu test --bounds [--index FILE [--expect-index DIGEST]] [--pin NAME=VERSION]...`.
@@ -557,6 +586,13 @@ fn real_main(args: Vec<String>) -> i32 {
     let reporter = if command == "run" { Reporter::new(format).with_json_on_stderr() } else { Reporter::new(format) };
     let root = std::fs::canonicalize(&package).unwrap_or(package);
     let ctx = Ctx { request, ..Ctx::new(root, &reporter) };
+    // [0.2] A 0.2 package asking for a 0.1 proof profile is refused before any build step
+    // (O0920; ch. 05 §11.1): nothing is written, not even the build history.
+    if matches!(command.as_str(), "plan" | "check" | "build" | "prove" | "test" | "run" | "proof-coverage") {
+        if let Some(status) = commands::refuse_profile_01(&ctx) {
+            return status;
+        }
+    }
     let flags = |allowed: &[&str]| -> Result<Vec<String>, i32> {
         let mut positional = Vec::new();
         for a in args {
@@ -629,11 +665,7 @@ fn real_main(args: Vec<String>) -> i32 {
             [flag, path] if flag == "--report" => kamotsu::native_proof::coverage(&ctx, Some(std::path::Path::new(path))),
             _ => usage("`kamotsu proof-coverage` takes [--report <file>]"),
         },
-        "run" => match flags(&[]) {
-            Ok(p) if p.is_empty() => commands::run::run(&ctx),
-            Ok(_) => usage("`kamotsu run` takes no arguments"),
-            Err(c) => c,
-        },
+        "run" => run(&ctx, args),
         "test" if args.iter().any(|a| a == "--bounds") => test_bounds(&ctx, args),
         "test" => test(&ctx, args),
         "fmt" => match flags(&["--check"]) {

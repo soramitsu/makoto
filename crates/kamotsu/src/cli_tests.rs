@@ -482,3 +482,4 @@ mod compatibility;
 mod diagnostics;
 mod native_build;
 mod selection;
+mod services;

@@ -7,6 +7,7 @@ pub mod build;
 pub mod check;
 pub mod explain;
 pub mod fmt;
+pub mod interp;
 pub mod lint;
 pub mod new;
 pub mod plan;
@@ -127,6 +128,30 @@ impl Ctx<'_> {
     pub fn target(&self) -> PathBuf {
         crate::target_dir(&self.root)
     }
+}
+
+/// [0.2] Refuse a root whose manifest is a `0.2.0` package asking for a 0.1 proof profile
+/// (`O0920`, ch. 05 §11.1, ch. 09 §4) before any build step, so that nothing is written under
+/// `target/`. Returns the exit status when the root is refused. Every other manifest error is
+/// left to the ordinary load, which reports it with the rest.
+pub fn refuse_profile_01(ctx: &Ctx) -> Option<i32> {
+    let path = ctx.root.join("Kamotsu.toml");
+    let text = std::fs::read_to_string(&path).ok()?;
+    if !ofuda::language_of(&text).is_02() {
+        return None;
+    }
+    let mut map = SourceMap::new();
+    let file = map.add("Kamotsu.toml", text.clone());
+    let diagnostics = ofuda::parse_manifest(&text, file).err()?;
+    let mut refused = Diagnostics::new();
+    for d in diagnostics.iter().filter(|d| d.code == ofuda::codes::PROFILE_01_REQUESTED) {
+        refused.push(d.clone());
+    }
+    if refused.is_empty() {
+        return None;
+    }
+    ctx.diags(&refused, &map);
+    Some(FAILURE)
 }
 
 /// Exit status for a set of diagnostics that stopped a command: infrastructure codes

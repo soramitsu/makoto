@@ -19,11 +19,48 @@ pub fn run(ctx: &Ctx, native: bool) -> i32 {
 }
 
 pub fn run_with_report(ctx: &Ctx, native: bool, report: Option<&Path>) -> i32 {
+    run_with_options(ctx, native, report, &Options::default())
+}
+
+/// [0.2] The options of ch. 05 §11.3 beyond `--native` and coverage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// `--sched-seed`, `--alloc-fail-at`, `--alloc-fail-seed`, `--world`.
+    pub interp: super::interp::InterpOptions,
+    /// `--sanitize` (with `--native`): also build the checked native tests with
+    /// AddressSanitizer and ThreadSanitizer, as separate builds. Development only.
+    pub sanitize: bool,
+}
+
+pub fn run_with_options(ctx: &Ctx, native: bool, report: Option<&Path>, options: &Options) -> i32 {
     let Some(pkg) = ctx.load_for(crate::approval::Operation::test(native)) else { return FAILURE };
-    match run_loaded(ctx, &pkg, native, report) {
-        Ok(()) => SUCCESS,
-        Err(stop) => stop.status,
+    if !options.interp.is_default() {
+        ctx.reporter.record("interpreter-options", options.interp.to_json());
     }
+    if let Err(stop) = run_loaded(ctx, &pkg, native, report) {
+        return stop.status;
+    }
+    if options.sanitize {
+        return sanitized(ctx, &pkg);
+    }
+    SUCCESS
+}
+
+/// `--sanitize`: the AddressSanitizer and ThreadSanitizer builds of the checked native tests.
+/// They need sanitizer variants of the native recipe, which belong to the 0.2 host runtime;
+/// a toolchain without them reports so as an infrastructure condition (exit 3) after the
+/// ordinary native comparison passed, never as a verdict on the program.
+fn sanitized(ctx: &Ctx, pkg: &Package) -> i32 {
+    ctx.reporter.diagnostic(
+        &Diagnostic::error(
+            codes::NATIVE_UNAVAILABLE,
+            Span::DUMMY,
+            "`--sanitize` needs the AddressSanitizer and ThreadSanitizer variants of the native recipe, which this toolchain does not provide",
+        )
+        .with_note("the interpreted tests and the checked native comparison passed"),
+        &pkg.map,
+    );
+    super::INFRASTRUCTURE
 }
 
 /// `kamotsu test --bounds`.
