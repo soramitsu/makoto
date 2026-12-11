@@ -6,6 +6,8 @@ pub(crate) use integer_count::is_grouped_count;
 mod slice_sum;
 #[path = "slice_compare.rs"]
 mod slice_compare;
+#[path = "emit_02.rs"]
+mod emit_02;
 
 use crate::copy_crc::{Path, Route, Routes};
 use crate::integer::{self, Operation};
@@ -148,6 +150,18 @@ impl Code {
 }
 
 pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], library: Option<&BTreeSet<String>>) -> GenResult<String> {
+    translation_unit_with(program, mode, cases, library, &crate::Runtime::default())
+}
+
+/// [0.2] As [`translation_unit`], with the manifest's `[runtime]` values for a program whose
+/// entry runs under `mk_rt_main`.
+pub(crate) fn translation_unit_with(
+    program: &Program,
+    mode: Mode,
+    cases: &[FnId],
+    library: Option<&BTreeSet<String>>,
+    runtime: &crate::Runtime,
+) -> GenResult<String> {
     if program.files.iter().any(|path| {
         path.is_empty()
             || path.contains('\\')
@@ -158,16 +172,27 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             "expected package-relative Core file paths",
         ));
     }
+    if let Some(modules) = library {
+        for (_, func) in public_functions(program, modules) {
+            refuse_export(program, func)?;
+        }
+    }
+    // [0.2] A program with a 0.2 construct takes the 0.2 paths; every other program is
+    // emitted by exactly the 0.1 paths. The release analyses below were qualified for 0.1
+    // shapes only and are disabled for 0.2 programs.
+    let profile_02 = crate::profile::uses_02(program);
     let mut layout = Layout::new(program);
+    layout.restrict = profile_02;
     let mut declarations = String::new();
     let mut table_pool = crate::constant_tables::Pool::default();
-    let table_bindings: Vec<_> = program.fns.iter().map(|f| table_pool.bind(f)).collect();
+    let table_bindings: Vec<_> = program
+        .fns
+        .iter()
+        .map(|f| if profile_02 { Default::default() } else { table_pool.bind(f) })
+        .collect();
     let mut host_ops = BTreeSet::new();
     for f in &program.fns {
         if let Some(Intrinsic::Host(op)) = f.intrinsic {
-            if op.is_02() {
-                return Err(unsupported(f.span, &format!("host operation `{}`", op.name())));
-            }
             if op.needs_external_runtime() {
                 host_ops.insert(op);
             } else {
@@ -177,9 +202,16 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             }
         }
     }
+    // [0.2] A 0.2 program with a host effect or `thread` runs under the host runtime's
+    // `mk_rt_main`, in checked and release builds alike.
+    let threads = profile_02 && crate::profile::uses_thread(program);
+    let runtime_main = profile_02 && library.is_none() && (threads || !host_ops.is_empty());
+    if library.is_some() && threads {
+        return Err(unsupported(Span::DUMMY, "native library using tasks, locks or atomics of the host runtime"));
+    }
     if !host_ops.is_empty() {
-        if mode != Mode::Checked { return Err(unsupported(Span::DUMMY, "native host calls require checked execution")); }
-        declarations.push_str("extern void mk_os_init(int, char **);\n");
+        if mode != Mode::Checked && !runtime_main { return Err(unsupported(Span::DUMMY, "native host calls require checked execution")); }
+        if !runtime_main { declarations.push_str("extern void mk_os_init(int, char **);\n"); }
         for op in &host_ops {
             use HostParam::*;
             let args = op.params().iter().map(|p| match p {
@@ -191,31 +223,41 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
         }
     }
     // Library callers, host operations and test harnesses may share stdin.
-    let standalone = library.is_none() && host_ops.is_empty() && cases.is_empty();
+    let standalone = library.is_none() && host_ops.is_empty() && cases.is_empty() && !runtime_main;
     let mut code = Code::default();
     let mut decimal = DecimalOutput::default();
     let mut needs_checked_fault = false;
     let mut kernels = crate::parallel_loops::Kernels::default();
-    let reuse = crate::predicate_reuse::Reuse::analyze(program);
+    let reuse = if profile_02 {
+        crate::predicate_reuse::Reuse::none(program)
+    } else {
+        crate::predicate_reuse::Reuse::analyze(program)
+    };
     if (0..program.fns.len()).any(|i| !reuse.slots(i).is_empty()) {
         declarations.push_str("typedef struct { uint8_t ready, value; } mk_predicate_cache;\n");
     }
-    let checksums: Vec<_> = program.fns.iter().map(crate::crc_loop::recognize).collect();
+    let checksums: Vec<_> = program
+        .fns
+        .iter()
+        .map(|f| if profile_02 { None } else { crate::crc_loop::recognize(f) })
+        .collect();
     let mut needs_utf8 = false;
     let mut needs_crc16 = false;
     let mut needs_sha256 = false;
     let word_compressors: Vec<_> = (0..program.fns.len())
-        .map(|i| mode == Mode::Release && crate::sha256::recognize_words(program, FnId(i as u32)))
+        .map(|i| !profile_02 && mode == Mode::Release && crate::sha256::recognize_words(program, FnId(i as u32)))
         .collect();
     let mut needs_unroll = false;
     let mut grouped_locals = false;
-    let counted = (mode == Mode::Release).then(|| crate::counted_calls::infer(program));
-    let projections = if mode == Mode::Release {
+    let counted = (!profile_02 && mode == Mode::Release).then(|| crate::counted_calls::infer(program));
+    let projections = if !profile_02 && mode == Mode::Release {
         crate::projected_calls::Plan::analyze(program, &reuse)
     } else {
         Default::default()
     };
+    // With no recognised checksum (always so for a 0.2 program) this finds no route.
     let routes = Routes::analyze(program, &checksums, &reuse, mode);
+    let mut extra = emit_02::Extra::default();
     let mut requested = BTreeSet::new();
     let mut emitted = BTreeSet::new();
     let mut ordinary_ids = 0..program.fns.len();
@@ -269,7 +311,7 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
         for param in &func.params {
             let local = &func.locals[param.local.index()];
             if matches!(param.mode, ParamMode::Ref | ParamMode::RefMut)
-                && matches!(local.ty, Ty::Slice(_))
+                && matches!(local.ty.base(program), Ty::Slice(_))
             {
                 let ty = layout.name(&local.ty, local.span)?;
                 let id = param.local.0;
@@ -281,11 +323,15 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             .body
             .as_ref()
             .ok_or_else(|| bad_core(func.span, "missing function body"))?;
-        let indices = crate::fixed_indices::FixedIndices::analyze(program, func, body, mode);
+        let indices = if profile_02 {
+            Default::default()
+        } else {
+            crate::fixed_indices::FixedIndices::analyze(program, func, body, mode)
+        };
         let tables = &table_bindings[index];
-        let results = crate::call_results::CallResults::analyze(func, body);
+        let results = if profile_02 { Default::default() } else { crate::call_results::CallResults::analyze(func, body) };
         grouped_locals |= declare_locals(&mut code, &mut layout, func, &indices, tables, &results)?;
-        if crate::utf8_words::recognize(program, id) {
+        if !profile_02 && crate::utf8_words::recognize(program, id) {
             needs_utf8 = true;
             let data = func.params[0].local.0;
             let at = func.params[1].local.0;
@@ -297,14 +343,14 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             ));
             code.line(format!("    return v{at} == v{end} || mk_utf8_valid(v{data}->data + v{at}, v{end} - v{at});"));
         }
-        if crate::crc16::recognize(program, id) {
+        if !profile_02 && crate::crc16::recognize(program, id) {
             needs_crc16 = true;
             let data = func.params[0].local.0;
             let end = func.params[1].local.0;
             // An oversized prefix must reach the original bounds fault and its site.
             code.line(format!("if (mk_ccitt_available && v{end} <= v{data}->len) return mk_crc16_ccitt(v{data}->data, v{end});"));
         }
-        if mode == Mode::Release && crate::sha256::recognize(program, id) {
+        if !profile_02 && mode == Mode::Release && crate::sha256::recognize(program, id) {
             needs_sha256 = true;
             let state = func.params[0].local.0;
             let block = func.params[1].local.0;
@@ -352,6 +398,9 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             requested: &mut requested,
             route,
             id,
+            profile_02,
+            extra: &mut extra,
+            loops: Vec::new(),
         };
         emitter.block(body)?;
         code.end();
@@ -391,6 +440,55 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
             code.line(format!("return mk_fn{index}({args});"));
             code.end();
         }
+    } else if runtime_main {
+        let (entry_id, main) = entry_point(program)?;
+        if !cases.is_empty() {
+            code.line("static size_t mk_selected_case;");
+        }
+        // The entry runs as the root task (or directly, without `thread`) and returns
+        // its exit status through the runtime.
+        code.begin("static void mk_entry(void *ret)");
+        for (index, f) in program.fns.iter().enumerate() {
+            if f.intrinsic.is_none() {
+                code.line(format!("(void)&mk_fn{index};"));
+            }
+        }
+        if !cases.is_empty() {
+            code.begin("switch (mk_selected_case)");
+            for (index, id) in cases.iter().enumerate() {
+                code.line(format!("case {index}: (void)mk_fn{}(); break;", id.0));
+            }
+            code.line("default: break;");
+            code.end();
+            code.line("*(uint8_t *)ret = 0;");
+        } else if main.ret == Ty::Unit {
+            code.line(format!("(void)mk_fn{}();", entry_id.0));
+            code.line("*(uint8_t *)ret = 0;");
+        } else {
+            code.line(format!("*(uint8_t *)ret = mk_fn{}();", entry_id.0));
+        }
+        code.end();
+        code.begin(MAIN_WITH_ARGS);
+        if !cases.is_empty() {
+            code.line("if (argc != 2 || !argv[1][0]) return 2;");
+            code.line("size_t selected = 0;");
+            code.begin("for (const char *p = argv[1]; *p; ++p)");
+            code.line("if (*p < '0' || *p > '9') return 2;");
+            code.line("size_t digit = (size_t)(*p - '0');");
+            code.line("if (selected > (SIZE_MAX - digit) / 10) return 2;");
+            code.line("selected = selected * 10 + digit;");
+            code.end();
+            code.line(format!("if (selected >= {}) return 2;", cases.len()));
+            code.line("mk_selected_case = selected;");
+        }
+        let (workers, stack) = if threads { (runtime.workers, runtime.task_stack_kib) } else { (0, 0) };
+        code.line("uint8_t status = 0;");
+        code.line(format!(
+            "mk_rt_main(argc, argv, mk_entry, &status, UINT32_C({workers}), UINT32_C({stack}), UINT32_C({}));",
+            runtime.max_handles
+        ));
+        code.line("return (int)status;");
+        code.end();
     } else {
         let entry = program
             .entry
@@ -492,22 +590,87 @@ pub(crate) fn translation_unit(program: &Program, mode: Mode, cases: &[FnId], li
     if grouped_locals {
         algorithms.push_str(LOCAL_DECLARATIONS);
     }
+    // [0.2] Fixed preludes with identifiers outside the restricted subset, in this order.
+    let (glue_prototypes, glue_definitions) = std::mem::take(&mut extra.glue).finish(&mut layout)?;
+    if layout.wide {
+        algorithms.push_str(crate::int128::PRELUDE);
+    }
+    if layout.atomics {
+        algorithms.push_str(crate::tasks::ATOMIC_PRELUDE);
+    }
     if needs_checked_fault {
         declarations.push_str(CHECKED_FAULT);
     }
     declarations.insert_str(0, &table_pool.declarations(&mut layout)?);
-    Ok([
+    let mut runtime_declarations = String::new();
+    if runtime_main || extra.tasks {
+        runtime_declarations.push_str(crate::tasks::RUNTIME_DECLARATIONS);
+    }
+    if extra.locks {
+        runtime_declarations.push_str(crate::tasks::LOCK_DECLARATIONS);
+    }
+    let mut support = glue_prototypes;
+    support.push_str(&glue_definitions);
+    for thunk in extra.thunks.values() {
+        support.push_str(thunk);
+    }
+    if extra.heap || !support.is_empty() {
+        let source = if library.is_some() {
+            crate::tasks::HeapSource::Library
+        } else if runtime_main {
+            crate::tasks::HeapSource::Runtime
+        } else {
+            crate::tasks::HeapSource::Process
+        };
+        let calls = format!("{support}{}", code.text);
+        runtime_declarations.push_str(&crate::tasks::heap_declarations(source, extra.grow, &calls));
+    }
+    if extra.intrinsic_fault {
+        runtime_declarations.push_str(crate::tasks::INTRINSIC_FAULT);
+    }
+    for constant in extra.consts.values() {
+        runtime_declarations.push_str(constant);
+    }
+    declarations.insert_str(0, &runtime_declarations);
+    let (kernel_prelude, mut integer_prelude, decimal_prelude) =
+        (kernels.prelude(), integer::prelude(&code.text), decimal.prelude());
+    // [0.2] Empty for every unit without a 128-bit operation.
+    integer_prelude.push_str(&crate::int128::helpers(&code.text));
+    let mut sections = vec![
         HEADER,
         &algorithms,
-        &kernels.prelude(),
+        &kernel_prelude,
         &layout.definitions,
         &declarations,
-        &integer::prelude(&code.text),
+        &integer_prelude,
         &layout.helpers,
-        &decimal.prelude(),
-        &code.text,
-    ]
-    .join("\n"))
+        &decimal_prelude,
+    ];
+    // A 0.1 unit has no section here, so its bytes are unchanged.
+    if !support.is_empty() {
+        sections.push(&support);
+    }
+    sections.push(&code.text);
+    Ok(sections.join("\n"))
+}
+
+fn entry_point(program: &Program) -> GenResult<(FnId, &Func)> {
+    let (entry_id, main) = program
+        .entry
+        .and_then(|id| program.fns.get(id.index()).map(|f| (id, f)))
+        .ok_or_else(|| bad_core(Span::DUMMY, "missing main::main"))?;
+    if main.name != QName::new("main", "main")
+        || !main.params.is_empty()
+        || !main.requires.is_empty()
+        || main.intrinsic.is_some()
+        || !matches!(main.ret, Ty::Unit | Ty::Int(IntTy::U8))
+    {
+        return Err(bad_core(
+            main.span,
+            "expected a parameterless main::main returning () or u8 with no precondition",
+        ));
+    }
+    Ok((entry_id, main))
 }
 
 
@@ -518,6 +681,36 @@ fn public_functions<'a>(
     program.fns.iter().enumerate().filter(move |(_, f)| {
         f.public && !f.test && f.intrinsic.is_none() && modules.contains(&f.name.module)
     })
+}
+
+/// [0.2] C0722: what `emit-c --library` cannot export (`kotowari/05-toolchain.md` §11.3,
+/// §11.9). Every 0.1 public function passes.
+fn refuse_export(program: &Program, func: &Func) -> GenResult<()> {
+    let runtime_typed = |ty: &Ty| {
+        crate::drop_glue::needs_drop(program, ty)
+            || matches!(ty.base(program), Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_))
+    };
+    let reason = if func.name.name.contains('<') {
+        "a generic function instance"
+    } else if func.partial {
+        "a partial function"
+    } else if func.effects.iter().any(|e| !matches!(e, Effect::Io | Effect::Alloc)) {
+        "a function with an effect other than `io` and `alloc`"
+    } else if func
+        .params
+        .iter()
+        .any(|p| p.mode != ParamMode::Ghost && runtime_typed(&func.locals[p.local.index()].ty))
+        || runtime_typed(&func.ret)
+    {
+        "a function whose parameters or result own heap or runtime storage"
+    } else {
+        return Ok(());
+    };
+    Err(makoto_base::Diagnostic::error(
+        crate::C_REFUSED_EXPORT,
+        func.span,
+        format!("`{}::{}` is {reason}, which a native library cannot export", func.name.module, func.name.name),
+    ))
 }
 
 // Package names can include '-' while C identifiers cannot. Preserve ordinary names
@@ -557,7 +750,7 @@ fn declare_locals(
     let grouped = slots.clone().take(8).count() == 8;
     let mut by_type = BTreeMap::<String, Vec<usize>>::new();
     for (i, local) in slots {
-        if matches!(local.ty, Ty::Slice(_)) {
+        if matches!(local.ty.base(layout.program()), Ty::Slice(_)) {
             return Err(unsupported(local.span, "local slice bindings"));
         }
         let id = params.len() + i;
@@ -602,6 +795,7 @@ pub(crate) fn library_header(program: &Program, modules: &BTreeSet<String>) -> G
     let mut layout = Layout::new(program);
     let mut declarations = String::new();
     for (_, func) in public_functions(program, modules) {
+        refuse_export(program, func)?;
         let signature = public_signature(&mut layout, func, &public_symbol(&program.package, &func.name))?;
         writeln!(declarations, "{signature};").expect("String write");
     }
@@ -628,7 +822,7 @@ fn parameters(layout: &mut Layout<'_>, func: &Func, public: bool) -> GenResult<V
             .locals
             .get(param.local.index())
             .ok_or_else(|| bad_core(func.span, "unknown parameter local"))?;
-        if matches!(local.ty, Ty::Slice(_)) && param.mode == ParamMode::Value {
+        if matches!(local.ty.base(layout.program()), Ty::Slice(_)) && param.mode == ParamMode::Value {
             return Err(unsupported(local.span, "slices passed by value"));
         }
         let name = layout.name(&local.ty, local.span)?;
@@ -638,6 +832,17 @@ fn parameters(layout: &mut Layout<'_>, func: &Func, public: bool) -> GenResult<V
             ""
         };
         let qualifier = if public && param.mode == ParamMode::Ref { "const " } else { "" };
+        // [0.2] An exclusive loan is the only access path to its referent for the call
+        // (the loan rules of ch. 03 §6.2). Slice descriptors are copied on entry instead.
+        let pointer = if !public
+            && layout.restrict
+            && param.mode == ParamMode::RefMut
+            && !matches!(local.ty.base(layout.program()), Ty::Slice(_))
+        {
+            "*restrict "
+        } else {
+            pointer
+        };
         params.push(format!("{qualifier}{name} {pointer}v{}", param.local.0));
     }
     Ok(params)
@@ -712,6 +917,10 @@ struct Function<'p, 'e> {
     requested: &'e mut BTreeSet<(usize, Path)>,
     route: Option<Path>,
     id: FnId,
+    /// [0.2] The program uses a 0.2 construct.
+    profile_02: bool,
+    extra: &'e mut emit_02::Extra,
+    loops: Vec<emit_02::LoopFrame>,
 }
 
 impl Function<'_, '_> {
@@ -756,6 +965,13 @@ impl Function<'_, '_> {
     fn place(&mut self, place: &Place, span: Span) -> GenResult<(Ty, String)> {
         let (root_ty, mut expr) = self.slot(place.local, span)?;
         let mut ty = root_ty.clone();
+        if self.profile_02 {
+            let mut projections = place.proj.iter();
+            while let Some(proj) = projections.next() {
+                (ty, expr) = self.project_02(proj, &mut projections, ty, expr, span)?;
+            }
+            return Ok((ty, expr));
+        }
         for proj in &place.proj {
             match (proj, &ty) {
                 (Proj::Field(i), Ty::Struct(id)) => {
@@ -795,6 +1011,14 @@ impl Function<'_, '_> {
     }
 
     fn length(&mut self, place: &Place, span: Span) -> GenResult<(String, Option<u32>)> {
+        if self.profile_02 {
+            let (ty, expr) = self.place(place, span)?;
+            return match ty.base(self.program) {
+                Ty::Array(_, n) => Ok((format!("UINT64_C({n})"), Some(*n))),
+                Ty::Slice(_) | Ty::Vec(_) => Ok((format!("({expr}).len"), None)),
+                _ => Err(bad_core(span, "expected array, slice or vector place")),
+            };
+        }
         let (ty, expr) = self.place(place, span)?;
         match ty {
             Ty::Array(_, n) => Ok((format!("UINT64_C({n})"), Some(n))),
@@ -841,6 +1065,7 @@ impl Function<'_, '_> {
             }
             if let Some((next, after)) = rest.split_first() {
                 if self.route.is_none()
+                    && !self.profile_02
                     && (self.fuse_console_output(stmt, next)?
                         || self.fuse_copy_crc(stmt, next)?
                         || self.fuse_sha_pair(stmt, next)?)
@@ -1145,6 +1370,9 @@ impl Function<'_, '_> {
                 }
             }
             StmtKind::Switch { scrutinee, arms } => self.switch(scrutinee, arms, span)?,
+            StmtKind::While { head, cond, body, .. } if self.profile_02 => {
+                self.loop_02(stmt.site, head, cond, body, span)?
+            }
             StmtKind::While {
                 head, cond, body, unroll, ..
             } => {
@@ -1193,9 +1421,7 @@ impl Function<'_, '_> {
             | StmtKind::RangeCheck { .. }
             | StmtKind::Drop { .. }
             | StmtKind::Spawn { .. }
-            | StmtKind::WithLock { .. } => {
-                return Err(unsupported(span, &format!("`{}`", stmt.kind.kind_name())))
-            }
+            | StmtKind::WithLock { .. } => self.statement_02(stmt)?,
         }
         Ok(())
     }
@@ -1422,14 +1648,20 @@ impl Function<'_, '_> {
                 // Core already evaluated the element, including for an empty repeat.
                 format!("({name}){{0}}")
             }
+            Rvalue::Some(_) if self.layout.niche(&ty) => match self.rvalue_02(&ty, &target, rv, stmt)? {
+                Some(value) => value,
+                None => return Ok(()),
+            },
             Rvalue::Some(payload) => format!(
                 "({name}){{ .tag = 1, .value = {} }}",
                 self.operand(payload, span)?.1
             ),
             Rvalue::None => format!("({name}){{0}}"),
             Rvalue::Variant { index, fields, .. } if fields.is_empty() => format!("({name}){{ .tag = UINT32_C({index}) }}"),
-            Rvalue::Variant { .. } => return Err(unsupported(span, "enum variants with payloads")),
-            Rvalue::Tag(_) | Rvalue::Unbox(_) => return Err(unsupported(span, "`Tag` and `Unbox`")),
+            Rvalue::Variant { .. } | Rvalue::Tag(_) | Rvalue::Unbox(_) => match self.rvalue_02(&ty, &target, rv, stmt)? {
+                Some(value) => value,
+                None => return Ok(()),
+            },
         };
         self.out.line(format!("{target} = {value};"));
         Ok(())
@@ -1457,6 +1689,8 @@ impl Function<'_, '_> {
             "div_zero" => 103,
             "shift" => 104,
             "unreachable" => 105,
+            // [0.2] A payload read of a variant the value does not hold.
+            "variant" => 106,
             _ => return Err(bad_core(span, "unknown executable fault class")),
         };
         let location = if span.is_dummy() {
@@ -1505,6 +1739,11 @@ impl Function<'_, '_> {
                 }
             } else {
                 let test = match &arm.pattern {
+                    Pattern::Some(_) if self.profile_02 => self.tag_test(&ty, &value, 1, span)?,
+                    Pattern::None if self.profile_02 => self.tag_test(&ty, &value, 0, span)?,
+                    Pattern::Variant(n) | Pattern::Bind { variant: n, .. } if self.profile_02 => {
+                        self.tag_test(&ty, &value, *n, span)?
+                    }
                     Pattern::Some(_) => format!("({value}).tag"),
                     Pattern::None => format!("!({value}).tag"),
                     Pattern::Variant(n) => format!("({value}).tag == UINT32_C({n})"),
@@ -1524,7 +1763,15 @@ impl Function<'_, '_> {
                 format!("{keyword} ({test})")
             };
             self.out.begin(&prefix);
-            if let Pattern::Some(Some(id)) = arm.pattern {
+            if self.profile_02 {
+                match &arm.pattern {
+                    Pattern::Some(bind) => self.bind_payload(scrutinee, &ty, &value, 1, &[*bind], span)?,
+                    Pattern::Bind { variant, binds } => {
+                        self.bind_payload(scrutinee, &ty, &value, *variant, binds, span)?
+                    }
+                    _ => {}
+                }
+            } else if let Pattern::Some(Some(id)) = arm.pattern {
                 let (_, dst) = self.slot(id, span)?;
                 self.out.line(format!("{dst} = ({value}).value;"));
             }
@@ -1572,7 +1819,17 @@ impl Function<'_, '_> {
             for (a, kind) in args.iter().zip(op.params()) {
                 match a {
                     Arg::Scratch(_) => return Err(bad_core(span, "scratch workspace passed to a host intrinsic")),
+                    Arg::Const(n) if self.profile_02 => {
+                        let (data, len) = self.constant_bytes(*n, span)?;
+                        actual.push(data);
+                        actual.push(len);
+                    }
                     Arg::Const(_) => return Err(unsupported(span, "constant loans")),
+                    Arg::Mut(p) | Arg::Shared(p) if self.profile_02 => {
+                        let (_, data, len) = self.slice_parts(p, span)?;
+                        actual.push(data);
+                        actual.push(len);
+                    }
                     Arg::Value(o) => {
                         let v = self.operand(o, span)?.1;
                         actual.push(if matches!(kind, HostParam::Handle) { format!("mk_i_signed({v}, 64)") } else { v });
@@ -1595,6 +1852,9 @@ impl Function<'_, '_> {
             return Ok(());
         }
         if let Some(intrinsic) = f.intrinsic {
+            if intrinsic.is_02() {
+                return self.intrinsic_02(intrinsic, f, dst, args, span);
+            }
             return self.console(intrinsic, args, span);
         }
         let params: Vec<_> = f
@@ -1618,6 +1878,7 @@ impl Function<'_, '_> {
                 .ok_or_else(|| bad_core(span, "unknown formal parameter"))?;
             let actual = match arg {
                 Arg::Value(o) => self.operand(o, span)?.1,
+                Arg::Const(_) | Arg::Shared(_) | Arg::Mut(_) if self.profile_02 => self.loan_02(arg, &formal.ty, span)?,
                 Arg::Const(_) => return Err(unsupported(span, "constant loans")),
                 Arg::Scratch(n) => {
                     if *n == 0 || *n > MAX_SCRATCH_BYTES || formal.ty != Ty::Slice(Box::new(Ty::Int(IntTy::U8))) {
