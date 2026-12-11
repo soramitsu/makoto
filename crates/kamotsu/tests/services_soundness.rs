@@ -571,7 +571,11 @@ fn every_row_of_the_table_has_a_test() {
         };
         match elsewhere {
             Some(file) => assert!(SOURCE.contains(file), "S2-{n} is driven by {file}"),
-            None => assert!(SOURCE.contains(&format!("fn {tag}_")), "S2-{n} has no test here"),
+            // Rows with two parts (S2-13, S2-15, S2-18, S2-32) have tests `…a_` and `…b_`.
+            None => assert!(
+                SOURCE.contains(&format!("fn {tag}_")) || (SOURCE.contains(&format!("fn {tag}a_")) && SOURCE.contains(&format!("fn {tag}b_"))),
+                "S2-{n} has no test here"
+            ),
         }
     }
 }
