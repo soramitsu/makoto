@@ -279,6 +279,15 @@ fn read_metadata(snapshot: &Snapshot, map: &mut SourceMap, diags: &mut Diagnosti
     (manifest, kotowari)
 }
 
+/// [0.2] The front-end profile of a package written in `language` (`[toolchain] makoto`).
+fn front_profile(language: ofuda::Language) -> makoto_front::LanguageProfile {
+    if language.is_02() {
+        makoto_front::LanguageProfile::V0_2
+    } else {
+        makoto_front::LanguageProfile::V0_1
+    }
+}
+
 fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<Package, LoadError> {
     let fail = |diagnostics: Diagnostics, map: SourceMap| Err(LoadError { diagnostics, map });
     let files: Vec<(&str, &[u8])> = snapshot.paths().filter_map(|p| snapshot.get(p).map(|b| (p, b))).collect();
@@ -294,10 +303,15 @@ fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<
         return fail(diags, map);
     }
 
-    // The front end, on the snapshot's bytes, with Komainu's capability check.
+    // The front end, on the snapshot's bytes, with Komainu's capability check, under the
+    // profile of the manifest's language: a 0.1.0 package is checked exactly as before
+    // (`check_linked_package` is `check_linked_package_as(V0_1, ..)`), a 0.2.0 package by the
+    // 0.2 front end. Ukehi follows the same language through [`Package::rules`] (so `U0006`
+    // still applies to 0.1 packages).
     let granted: BTreeSet<Effect> = manifest.capabilities.iter().map(|c| effect_of(*c)).collect();
     let options = makoto_front::Options { package: manifest.name.clone(), granted: Some(granted) };
-    let front = match makoto_front::check_linked_package(&files, &options, linked) {
+    let profile = front_profile(manifest.language);
+    let front = match makoto_front::check_linked_package_as(profile, &files, &options, linked) {
         Ok(f) => f,
         Err(d) => {
             diags.extend(d);
@@ -410,6 +424,23 @@ mod tests {
 
     fn codes(e: &LoadError) -> Vec<String> {
         e.diagnostics.iter().map(|d| d.code.clone()).collect()
+    }
+
+    #[test]
+    fn a_02_package_reaches_the_02_front_end_and_stops_at_the_01_profile_gate() {
+        // `u128` is beyond 0.1: the 0.1 front end refuses it with its 0.1 code; the 0.2 front
+        // end accepts it, and the 0.1 profile gate (L5) refuses the 0.2 Core with E0928 before
+        // Ukehi, the interpreter or the C back end sees it.
+        let source = "pub fn f(a: u128) -> u128 {\n    a\n}\n";
+        let v02 = MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"");
+        let p = Pkg::new("front02", &[("Kamotsu.toml", &v02), ("src/main.mkt", MAIN), ("src/m.mkt", source)]);
+        let refused = codes(&load(&p.0).unwrap_err());
+        assert!(!refused.is_empty() && refused.iter().all(|c| c == makoto_validate::validate::E_PROFILE_01), "{refused:?}");
+        let p = Pkg::new("front01", &[("Kamotsu.toml", MANIFEST), ("src/main.mkt", MAIN), ("src/m.mkt", source)]);
+        let refused = codes(&load(&p.0).unwrap_err());
+        assert!(!refused.is_empty() && !refused.iter().any(|c| c == makoto_validate::validate::E_PROFILE_01), "{refused:?}");
+        assert_eq!(front_profile(ofuda::Language::V0_1), makoto_front::LanguageProfile::V0_1);
+        assert_eq!(front_profile(ofuda::Language::V0_2), makoto_front::LanguageProfile::V0_2);
     }
 
     #[test]
