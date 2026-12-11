@@ -19,9 +19,13 @@
  * thread; `workers` must then be 0. Otherwise `task_stack_kib` is 64..=8192, `workers` is
  * 0 (online CPUs) or 1..=1024, and `entry` runs as the first task on worker 0, which is
  * the calling thread. Tasks still running when `entry` returns are abandoned: the caller
- * exits the process. `max_handles` (128..=16777216) bounds the open host handles. */
+ * exits the process. */
 void mk_rt_main(int argc, char **argv, void (*entry)(void *), void *ret,
-                uint32_t workers, uint32_t task_stack_kib, uint32_t max_handles);
+                uint32_t workers, uint32_t task_stack_kib);
+/* `[runtime] max_handles` (128..=16777216; 65,536 when never called): the bound on open
+ * host handles. An addition to plan §1.7, which has no parameter for it: called, if at
+ * all, before mk_rt_main or mk_os_init. Out of range or later is a fatal caller error. */
+void mk_rt_set_max_handles(uint32_t max_handles);
 
 /* --- Heap (D-173). `align` is a power of two no larger than 4096; anything else is a
  * fatal caller error. A size of zero allocates one byte. */

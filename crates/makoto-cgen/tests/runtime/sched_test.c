@@ -622,7 +622,7 @@ int main(int argc, char **argv) {
     setvbuf(stderr, NULL, _IONBF, 0);
     fprintf(stderr, "sched_test: %u workers, %u KiB stacks, %s\n", worker_arg, stack_kib, mode);
     int code = -1;
-    mk_rt_main(argc, argv, root, &code, worker_arg, stack_kib, 65536);
+    mk_rt_main(argc, argv, root, &code, worker_arg, stack_kib);
     if (code == 0 && !strcmp(mode, "all")) fprintf(stderr, "sched_test: all passed\n");
     return code;
 }

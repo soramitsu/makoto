@@ -46,12 +46,21 @@ static bool started;
  * library runs with its built-in default provider and its own TLS defaults. OpenSSL also
  * registers no exit handler, because tasks on other workers may still use it while the
  * process exits. */
-void mk_os_start(int argc, char **argv, uint32_t max_handles) {
+static uint32_t configured_max_handles = 65536;
+
+void mk_rt_set_max_handles(uint32_t max_handles) {
+    if (started) mk_rt_fatal("mk_rt_set_max_handles after the runtime started");
+    if (max_handles < 128 || max_handles > 16777216)
+        mk_rt_fatal("[runtime] max_handles is outside 128..=16777216");
+    configured_max_handles = max_handles;
+}
+
+void mk_os_start(int argc, char **argv) {
     if (started) mk_rt_fatal("the host runtime was started twice");
     started = true;
     program_argc = argc;
     program_argv = argv;
-    mk_handle_limit(max_handles);
+    mk_handle_limit(configured_max_handles);
 #ifdef MK_OPENSSL
     if (OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG | OPENSSL_INIT_NO_ATEXIT, NULL) != 1) {
         fputs("makoto: OpenSSL could not be initialized without its configuration file\n", stderr);
@@ -66,7 +75,7 @@ void mk_os_start(int argc, char **argv, uint32_t max_handles) {
 }
 
 /* The generated main of a program emitted without mk_rt_main calls this first. */
-void mk_os_init(int argc, char **argv) { mk_os_start(argc, argv, 65536); }
+void mk_os_init(int argc, char **argv) { mk_os_start(argc, argv); }
 
 int64_t mk_string_arg(const uint8_t *buf, uint64_t cap, uint64_t used, char *out, size_t max) {
     if (!used || used > cap || !buf) return -EINVAL;
@@ -175,13 +184,19 @@ static mk_entry *find_entry(int64_t h, unsigned kinds) {
 }
 
 mk_entry *mk_handle_acquire(int64_t h, unsigned kinds, int64_t *err) {
-    lock_handles();
-    mk_entry *e = find_entry(h, kinds);
-    if (!e) *err = -EBADF;
-    else if (e->busy) *err = -EBUSY, e = NULL;
-    else e->busy = true;
-    unlock_handles();
-    return e;
+    for (;;) {
+        lock_handles();
+        mk_entry *e = find_entry(h, kinds);
+        bool momentary = e && e->busy && !e->blocked;
+        if (!e) *err = -EBADF;
+        else if (!e->busy) e->busy = true;
+        else if (!momentary) *err = -EBUSY, e = NULL;
+        unlock_handles();
+        if (!momentary) return e;
+        /* The holder runs on another thread (a task on this worker that holds an entry is
+         * running or blocked) and releases it or blocks without waiting on anything. */
+        mk_rt_backoff();
+    }
 }
 
 void mk_handle_release(mk_entry *e) {
@@ -224,7 +239,7 @@ int64_t mk_handle_close(int64_t h, unsigned kinds) {
 bool mk_handle_set_waiter(mk_entry *e, struct mk_task *t) {
     lock_handles();
     bool ok = !e->closing;
-    if (ok) e->waiter = t;
+    if (ok) e->waiter = t, e->blocked = true;
     unlock_handles();
     return ok;
 }
@@ -232,9 +247,20 @@ bool mk_handle_set_waiter(mk_entry *e, struct mk_task *t) {
 bool mk_handle_clear_waiter(mk_entry *e) {
     lock_handles();
     e->waiter = NULL;
+    e->blocked = false;
     bool closed = e->closing;
     unlock_handles();
     return closed;
+}
+
+void mk_handle_offload(mk_entry *e, void (*fn)(void *), void *arg) {
+    lock_handles();
+    e->blocked = true;
+    unlock_handles();
+    mk_rt_offload(fn, arg);
+    lock_handles();
+    e->blocked = false;
+    unlock_handles();
 }
 
 /* --- Console (io) ---------------------------------------------------------------------- */
@@ -382,7 +408,7 @@ static int64_t file_io(mk_entry *e, int op, uint8_t *buf, uint64_t n, uint64_t p
     int64_t err = mk_rt_check_cancel();
     if (err) return err;
     struct io_job j = {op, e->fd, buf, (size_t)n, (off_t)position, 0};
-    mk_rt_offload(io_run, &j);
+    mk_handle_offload(e, io_run, &j);
     return j.result;
 }
 
@@ -463,7 +489,7 @@ int64_t mk_os_dir_next(int64_t h, uint8_t *out, uint64_t cap) {
     mk_entry *e = mk_handle_acquire(h, MK_KIND(MK_DIR), &err);
     if (!e) return err;
     struct dir_job j = {e->dir, out, cap, 0};
-    if ((j.result = mk_rt_check_cancel()) == 0) mk_rt_offload(dir_run, &j);
+    if ((j.result = mk_rt_check_cancel()) == 0) mk_handle_offload(e, dir_run, &j);
     mk_handle_release(e);
     return j.result;
 }

@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -757,8 +758,8 @@ static bool start_thread(void *(*fn)(void *), void *arg) {
 }
 
 void mk_rt_main(int argc, char **argv, void (*entry)(void *), void *ret, uint32_t nworkers,
-                uint32_t task_stack_kib, uint32_t max_handles) {
-    mk_os_start(argc, argv, max_handles);
+                uint32_t task_stack_kib) {
+    mk_os_start(argc, argv);
     if (task_stack_kib == 0) {
         if (nworkers != 0) mk_rt_fatal("mk_rt_main: workers without a task stack size");
         entry(ret);
@@ -922,6 +923,11 @@ void mk_rt_yield(void) {
     suspend(t);
 }
 
+void mk_rt_backoff(void) {
+    mk_rt_yield();
+    (void)sched_yield();
+}
+
 int64_t mk_rt_park(uint64_t deadline_ms) {
     struct mk_task *t = self_or_fatal("mk_rt_park outside a task");
     struct mk_worker *w = t->w;
@@ -1032,7 +1038,11 @@ static int wait_fd_thread(int fd, int dir, uint64_t deadline) {
 
 int mk_rt_wait_fd(mk_entry *e, int fd, int dir, uint64_t deadline) {
     struct mk_task *t = mk_rt_self();
-    if (!t) return wait_fd_thread(fd, dir, deadline);
+    if (!t) {
+        if (e && !mk_handle_set_waiter(e, NULL)) return -EBADF;
+        int rc = wait_fd_thread(fd, dir, deadline);
+        return e && mk_handle_clear_waiter(e) ? -EBADF : rc;
+    }
     struct mk_worker *w = t->w;
     if (atomic_load(&t->cancelled)) return -ECANCELED;
     if (deadline != MK_NO_DEADLINE && deadline <= mk_rt_now_ms()) return -ETIMEDOUT;

@@ -78,7 +78,8 @@ typedef struct mk_entry {
     uint32_t slot, next_free;
     mk_kind kind;
     bool busy, closing;
-    struct mk_task *waiter;
+    bool blocked;           /* the holder is suspended: in the reactor or the blocking pool */
+    struct mk_task *waiter; /* the task blocked in the reactor, which a close wakes */
     /* Owned by the operation that holds the entry. */
     int fd;
     void *dir;           /* DIR * of a directory handle */
@@ -93,8 +94,10 @@ void mk_handle_limit(uint32_t max_handles);
  * the handle (>= 1 << 24), or a negative errno after closing `fd`: -EMFILE when
  * max_handles are open or the generations are exhausted, -ENOMEM. */
 int64_t mk_handle_save(int fd, mk_kind kind, uint32_t timeout_ms);
-/* The entry named by `h` if it is open, of a kind in `kinds`, and not held. NULL with
- * *err = -EBADF (forged, stale, closed or another kind) or -EBUSY. */
+/* Hold the entry named by `h` if it is open and of a kind in `kinds`. NULL with
+ * *err = -EBADF (forged, stale, closed or another kind), or -EBUSY when another operation
+ * holds it and is blocked (04 §9.12). An operation that holds it without blocking runs
+ * on another thread and ends soon: that hold is waited out, never reported. */
 mk_entry *mk_handle_acquire(int64_t h, unsigned kinds, int64_t *err);
 /* End the operation. Finalizes the entry if it was closed meanwhile. */
 void mk_handle_release(mk_entry *e);
@@ -105,10 +108,13 @@ int64_t mk_handle_close_held(mk_entry *e);
  * operation holds the entry, the handle is invalid at once, the operation is woken if it
  * waits, the release happens when it ends, and the result is 0. */
 int64_t mk_handle_close(int64_t h, unsigned kinds);
-/* Record the current task as the entry's waiter. False when the entry is being closed. */
+/* Mark the held entry blocked, with `t` (NULL outside tasks) as the waiter a close wakes.
+ * False, and nothing marked, when the entry is being closed. */
 bool mk_handle_set_waiter(mk_entry *e, struct mk_task *t);
-/* Forget the waiter. True when the entry was closed while the task waited. */
+/* End the block. True when the entry was closed while the task waited. */
 bool mk_handle_clear_waiter(mk_entry *e);
+/* Run fn(arg) on the blocking pool (mk_rt_offload) with the held entry marked blocked. */
+void mk_handle_offload(mk_entry *e, void (*fn)(void *), void *arg);
 
 /* --- Network unit (host_net.c) --------------------------------------------------------- */
 /* Process start for the network unit (SIGPIPE on Linux TLS builds). */
@@ -136,14 +142,17 @@ int mk_rt_check_cancel(void);
 void mk_rt_offload(void (*fn)(void *), void *arg);
 /* The running task, NULL outside the task runtime. */
 struct mk_task *mk_rt_self(void);
+/* Give way briefly while another thread finishes a short step: the calling task yields to
+ * its worker's other tasks, and the thread yields the processor. */
+void mk_rt_backoff(void);
 /* Wake `t`, which waits in mk_rt_wait_fd, because its entry was closed. Called with the
  * handle table lock held; `t` stays alive until it clears itself as the waiter. */
 void mk_rt_wake_closed(struct mk_task *t);
 
 /* Process start (host_io.c): arguments, OpenSSL configuration, the network unit and the
- * handle bound. Called once, by mk_rt_main or, for programs emitted without mk_rt_main,
- * by mk_os_init with the default bound of 65,536 handles. */
-void mk_os_start(int argc, char **argv, uint32_t max_handles);
+ * handle bound (mk_rt_set_max_handles). Called once, by mk_rt_main or, for programs
+ * emitted without mk_rt_main, by mk_os_init. */
+void mk_os_start(int argc, char **argv);
 void mk_os_init(int argc, char **argv);
 
 #ifdef MK_RT_TESTING

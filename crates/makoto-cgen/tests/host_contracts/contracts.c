@@ -1178,9 +1178,10 @@ static void spawn_alloc_tests(void) {
             continue;
         }
         mk_rt_join(t, NULL);
-        if (failures < at - 1 + 1 && at > 8) break; /* a spawn with no failing event */
+        if (at > 8) break; /* index 9 lies past every allocation event of one spawn */
     }
-    CHECK(failures >= 3); /* the spawn event, the task record and the stack mapping */
+    /* At least the spawn event, the task record and the stack mapping; each fails it. */
+    CHECK(failures >= 3 && failures < 8);
     CHECK_EQ((uint64_t)atomic_load(&probe.ran), at - failures);
     note("allocation failure: mk_rt_spawn fails cleanly at every allocation index and recovers");
 }
@@ -1212,6 +1213,43 @@ static void wait_blocked_at(int64_t h, const struct blocked *b, int line) {
     }
 }
 #define wait_blocked(h) wait_blocked_at(h, &b, __LINE__)
+
+struct poker { int64_t h; _Atomic bool stop; _Atomic uint64_t polls; };
+
+static void poker_entry(void *block, void *ret) {
+    (void)ret;
+    struct poker *p = block;
+    while (!atomic_load(&p->stop)) {
+        int64_t rc = mk_os_local_port(p->h);
+        CHECK(rc == -EBUSY || (rc >= 1 && rc <= 65535)); /* -EBUSY while a task is blocked */
+        atomic_fetch_add(&p->polls, 1);
+        mk_rt_yield();
+    }
+}
+
+/* Non-blocking operations on other workers hold the handle for a moment. A blocking call
+ * waits that out: it sees -EBUSY only when another task is blocked on the handle. */
+static void momentary_hold_tests(void) {
+    int64_t l = listen_loopback(), c, s;
+    tcp_pair(l, &c, &s);
+    struct poker p = {s, false, 0};
+    uint64_t pokers[3];
+    for (int i = 0; i < 3; ++i) CHECK((pokers[i] = mk_rt_spawn(poker_entry, &p, 0)) != 0);
+    uint8_t buf[1];
+    for (int i = 0; i < 2000; ++i) {
+        CHECK_EQ(mk_os_send(c, (const uint8_t *)"x", 1, 0, 1, now_ms() + SLACK_MS), 1);
+        CHECK_EQ(mk_os_recv(s, buf, 1, 0, 1, now_ms() + SLACK_MS), 1);
+        CHECK_EQ(mk_os_send(s, buf, 1, 0, 1, now_ms() + SLACK_MS), 1);
+        CHECK_EQ(mk_os_recv(c, buf, 1, 0, 1, now_ms() + SLACK_MS), 1);
+    }
+    atomic_store(&p.stop, true);
+    for (int i = 0; i < 3; ++i) mk_rt_join(pokers[i], NULL);
+    CHECK(atomic_load(&p.polls) > 0);
+    CHECK_EQ(mk_os_net_close(c), 0);
+    CHECK_EQ(mk_os_net_close(s), 0);
+    CHECK_EQ(mk_os_net_close(l), 0);
+    note("tasks: a momentary hold by another worker's operation is waited out, never -EBUSY");
+}
 
 static void busy_and_race_tests(void) {
     int64_t l = listen_loopback(), c, s;
@@ -1427,6 +1465,7 @@ static void root(void *ret) {
     if (want("handles")) handle_tests();
     if (tasks_mode) {
         if (want("spawnalloc")) spawn_alloc_tests();
+        if (want("momentary")) momentary_hold_tests();
         if (want("busy")) busy_and_race_tests();
         if (want("concurrency")) concurrency_tests();
     } else if (want("exhaustion")) {
@@ -1470,8 +1509,12 @@ int main(int argc, char **argv) {
 #endif
     const char *stack_env = getenv("MK_CONTRACT_STACK_KIB");
     if (stack_env && *stack_env) stack = (uint32_t)strtoul(stack_env, NULL, 10);
-    if (tasks_mode) mk_rt_main(argc, argv, root, &code, 4, stack, 65536);
-    else mk_rt_main(argc, argv, root, &code, 0, 0, 128);
+    if (tasks_mode) {
+        mk_rt_main(argc, argv, root, &code, 4, stack); /* the default bound, 65,536 */
+    } else {
+        mk_rt_set_max_handles(128);
+        mk_rt_main(argc, argv, root, &code, 0, 0);
+    }
     if (nftw(dir_path, remove_entry, 16, FTW_DEPTH | FTW_PHYS) != 0)
         fprintf(stderr, "contracts: could not remove %s\n", dir_path);
     if (code == 0) fprintf(stderr, "contracts: %s passed (%s)\n", group_count ? "the named groups" : "all", argv[1]);
