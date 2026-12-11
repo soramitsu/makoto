@@ -30,10 +30,17 @@
 //! | `E0918` | loops: non-empty `decreases`; clauses over definitely initialized locals; a head that never completes normally has an empty body and the condition `false` |
 //! | `E0919` | constants: `ConstDef.value` is a closed literal tree of type `ty` |
 //!
+//! [0.2] `E0928` is the single code of the 0.1 profile gate [`require_profile_01`] (module
+//! `profile_01`), which refuses every 0.2 construct for consumers that handle only 0.1 Core.
+//!
 //! [0.2] The range `E0920`–`E0939` holds the well-formedness rules of the 0.2 additions
-//! (ch. 03 §6.3). This validator implements the 0.1 profile: it refuses every 0.2 type with
-//! `E0901` and every other 0.2 node with the code of the rule that would check it, with the
-//! message `… not supported in 0.1`. The rules themselves are plan lane L5.
+//! (ch. 03 §6.3), which this validator implements together with the 0.2 extensions of the
+//! rules above (type formation, typing of every new node, path-disjoint loans, effects and
+//! the call graph). The 0.2 rules accept every valid 0.1 program: what the 0.1 profile
+//! refuses at the surface is the front end's concern. Where §6 leaves a choice open, the
+//! validator takes the reading recorded in the doc comments below; in particular the
+//! `Return` and overwrite rules of `E0923` apply to the types that own storage or are linear
+//! (see `V::needs_drop`), so that 0.1 Core, which has no `Drop`, stays valid.
 //!
 //! | Code | Rule |
 //! | --- | --- |
@@ -52,6 +59,9 @@ use makoto_base::{Diagnostic, Span};
 use makoto_core::*;
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+mod profile_01;
+pub use profile_01::require_profile_01;
 
 #[cfg(test)]
 mod tests;
@@ -92,6 +102,9 @@ pub const E_INTRINSIC_SCHEMA: &str = "E0925";
 pub const E_PARTIAL: &str = "E0926";
 /// [0.2] Write or exclusive loan through `Shared`.
 pub const E_SHARED_WRITE: &str = "E0927";
+/// [0.2] A construct outside the 0.1 profile, refused by the gate [`require_profile_01`] that
+/// the consumers of Core written for 0.1 call until they handle the 0.2 nodes.
+pub const E_PROFILE_01: &str = "E0928";
 
 /// Validate a complete 0.1 program: every rule of ch. 03 §3, including that `entry` is the
 /// root module's `main`.
@@ -226,7 +239,7 @@ enum Pat {
     Int(String),
     Bool(bool),
     Wildcard,
-    /// [0.2] A binding pattern on a payload variant; refused by this 0.1 validator.
+    /// [0.2] A binding pattern on variant `k`.
     Bind(u32),
 }
 
@@ -314,20 +327,133 @@ impl<'p> V<'p> {
         }
     }
 
+    /// `bool`, a machine integer or a fieldless enum, after refinements.
     fn is_scalar(&self, t: &Ty) -> bool {
-        matches!(self.strip(t), Ty::Bool | Ty::Int(_) | Ty::Enum(_))
+        match self.strip(t) {
+            Ty::Bool | Ty::Int(_) => true,
+            Ty::Enum(id) => self.enum_def(*id).is_some_and(|e| !e.has_payloads()),
+            _ => false,
+        }
     }
 
+    /// Whether values of `t` are Copy (ch. 01 §8.3). A refinement is Copy when its base is,
+    /// an enum when every payload field is, `Option` and arrays when their element is. The
+    /// heap, lock, atomic and task types are never Copy. Specification types are values.
     fn is_copy(&self, t: &Ty) -> bool {
+        self.is_copy_in(t, &mut Vec::new())
+    }
+
+    fn is_copy_in(&self, t: &Ty, visiting: &mut Vec<TypeId>) -> bool {
         match t {
-            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Enum(_) | Ty::Refined(_) => true,
-            Ty::Array(e, _) | Ty::Option(e) => self.is_copy(e),
+            Ty::Unit | Ty::Bool | Ty::Int(_) => true,
+            Ty::Refined(id) => match self.def(*id) {
+                Some(TypeDef::Refine(r)) if !visiting.contains(id) => {
+                    visiting.push(*id);
+                    let c = self.is_copy_in(&r.base, visiting);
+                    visiting.pop();
+                    c
+                }
+                _ => false,
+            },
+            Ty::Array(e, _) | Ty::Option(e) => self.is_copy_in(e, visiting),
             Ty::Struct(id) => matches!(self.def(*id), Some(TypeDef::Struct(s)) if s.copy),
+            Ty::Enum(id) => match self.enum_def(*id) {
+                // A cycle through an enum is not Copy (it would be infinite, and type formation
+                // refuses it).
+                Some(e) if !visiting.contains(id) => {
+                    visiting.push(*id);
+                    let c = e.payloads.iter().flatten().all(|f| self.is_copy_in(f, visiting));
+                    visiting.pop();
+                    c
+                }
+                _ => false,
+            },
             Ty::Slice(_) => false,
-            Ty::MathInt | Ty::MathNat | Ty::Seq(_) => true,
-            // [0.2] Refused by type formation (`wf_ty`); the answer only keeps this total.
+            Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => true,
             Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => false,
-            Ty::MathMap(..) | Ty::MathSet(_) => true,
+        }
+    }
+
+    /// [0.2] Whether `t` is linear (ch. 03 §6.2): `Task(T)`, a struct marked `linear`, or any
+    /// type with a linear component (field, payload, element, or the payload of `Option`,
+    /// `Box`, `Vec`, `Shared` or `Mutex`, or a refinement's base).
+    fn is_linear(&self, t: &Ty) -> bool {
+        self.components_any(t, &mut Vec::new(), &|v, t| match t {
+            Ty::Task(_) => true,
+            Ty::Struct(id) => v.struct_def(*id).is_some_and(|s| s.linear),
+            _ => false,
+        })
+    }
+
+    /// [0.2] Whether a value of `t` may own storage that a `Drop` releases, or is linear: `t`
+    /// has a `Box`, `Vec`, `Shared`, `Mutex`, `Atomic` or `Task` component, or is linear.
+    ///
+    /// Ch. 03 §6.3 states the `Return` rule for every affine (non-Copy) local. A non-Copy
+    /// value without such a component owns nothing, and 0.1 Core (which has no `Drop`) leaves
+    /// such values initialised at `Return` (for instance the hasher states of `norito`), so
+    /// the rule is applied to these types only, which keeps every 0.1 program valid.
+    fn needs_drop(&self, t: &Ty) -> bool {
+        self.components_any(t, &mut Vec::new(), &|v, t| match t {
+            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => true,
+            Ty::Struct(id) => v.struct_def(*id).is_some_and(|s| s.linear),
+            _ => false,
+        })
+    }
+
+    /// Whether `pred` holds of `t` or of a component of `t`, through fields, payloads,
+    /// elements, the payloads of the generic types and refinement bases. Cycle-safe.
+    fn components_any(&self, t: &Ty, visiting: &mut Vec<TypeId>, pred: &dyn Fn(&Self, &Ty) -> bool) -> bool {
+        if pred(self, t) {
+            return true;
+        }
+        match t {
+            Ty::Array(e, _)
+            | Ty::Option(e)
+            | Ty::Box(e)
+            | Ty::Vec(e)
+            | Ty::Shared(e)
+            | Ty::Mutex(e)
+            | Ty::Atomic(e)
+            | Ty::Task(e)
+            | Ty::Slice(e) => self.components_any(e, visiting, pred),
+            Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => {
+                if visiting.contains(id) {
+                    return false;
+                }
+                visiting.push(*id);
+                let r = match self.def(*id) {
+                    Some(TypeDef::Struct(s)) => s.fields.iter().any(|f| self.components_any(&f.ty, visiting, pred)),
+                    Some(TypeDef::Enum(e)) => e.payloads.iter().flatten().any(|f| self.components_any(f, visiting, pred)),
+                    Some(TypeDef::Refine(r)) => self.components_any(&r.base, visiting, pred),
+                    None => false,
+                };
+                visiting.pop();
+                r
+            }
+            // Scalars, and specification types (which no executable value has).
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => false,
+        }
+    }
+
+    /// The payload field types of variant `k` of an enum or `Option` type (after refinements).
+    fn payload_of(&self, t: &Ty, k: u32) -> Option<Vec<Ty>> {
+        match self.strip(t) {
+            Ty::Option(x) => match k {
+                0 => Some(Vec::new()),
+                1 => Some(vec![(**x).clone()]),
+                _ => None,
+            },
+            Ty::Enum(id) => self.enum_def(*id).filter(|e| (k as usize) < e.variants.len()).map(|e| e.payload(k).to_vec()),
+            _ => None,
+        }
+    }
+
+    /// The number of variants of an enum or `Option` type (after refinements).
+    fn variant_count(&self, t: &Ty) -> Option<usize> {
+        match self.strip(t) {
+            Ty::Option(_) => Some(2),
+            Ty::Enum(id) => self.enum_def(*id).map(|e| e.variants.len()),
+            _ => None,
         }
     }
 
@@ -345,8 +471,14 @@ impl<'p> V<'p> {
         }
     }
 
-    /// Type formation. `spec_ok`: `int`, `nat` and `Seq` are allowed; `slice_ok`: the type may
-    /// be a slice (the referent of a reference parameter, or a specification position).
+    /// Type formation. `spec_ok`: the specification types (`int`, `nat`, `Seq`, `Map`, `Set`)
+    /// are allowed; `slice_ok`: the type may be a slice (the referent of a reference parameter,
+    /// a refinement base, or a specification position).
+    ///
+    /// [0.2] (ch. 03 §6.3) Fields, elements and payloads of `Option`, `Box`, `Vec`, `Shared`,
+    /// `Mutex` and `Task` may have any executable type except a slice; `Atomic(T)` needs an
+    /// integer `T` or a refinement of one. In a specification position the payloads of the
+    /// executable generic types stay executable; `Seq`, `Map` and `Set` take any type.
     fn wf_ty(&mut self, t: &Ty, spec_ok: bool, slice_ok: bool, span: Span, what: &dyn Fn() -> String) -> bool {
         let bad = |v: &mut Self, msg: &str| {
             let w = what();
@@ -355,42 +487,29 @@ impl<'p> V<'p> {
             false
         };
         match t {
-            Ty::Int(it) if it.is_wide() => bad(self, "128-bit integers: not supported in 0.1"),
             Ty::Unit | Ty::Bool | Ty::Int(_) => true,
-            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => {
-                bad(self, "heap, lock, atomic and task types: not supported in 0.1")
-            }
-            Ty::MathMap(..) | Ty::MathSet(_) => bad(self, "`Map` and `Set`: not supported in 0.1"),
             Ty::Array(e, n) => {
                 if *n > 65535 {
                     return bad(self, "array length exceeds 65535");
                 }
-                if !self.wf_ty(e, false, false, span, what) {
-                    return false;
-                }
-                if !self.is_scalar(e) {
-                    return bad(self, "array elements must be scalars");
-                }
-                true
+                self.wf_ty(e, false, false, span, what)
             }
             Ty::Slice(e) => {
                 if !slice_ok {
-                    return bad(self, "a slice occurs only as the referent of a reference parameter");
+                    return bad(self, "a slice occurs only behind a loan (the referent of a reference parameter) or as a refinement base");
                 }
-                if !self.wf_ty(e, false, false, span, what) {
-                    return false;
-                }
-                if !self.is_scalar(e) {
-                    return bad(self, "slice elements must be scalars");
-                }
-                true
+                self.wf_ty(e, false, false, span, what)
             }
-            Ty::Option(e) => {
+            // In a specification position an `Option` may carry a specification value (the
+            // result of `Map::get`).
+            Ty::Option(e) => self.wf_ty(e, spec_ok, false, span, what),
+            Ty::Box(e) | Ty::Vec(e) | Ty::Shared(e) | Ty::Mutex(e) | Ty::Task(e) => self.wf_ty(e, false, false, span, what),
+            Ty::Atomic(e) => {
                 if !self.wf_ty(e, false, false, span, what) {
                     return false;
                 }
-                if !self.is_copy(e) {
-                    return bad(self, "the payload of Option must be an executable Copy type");
+                if !matches!(self.strip(e), Ty::Int(_)) {
+                    return bad(self, "the content of `Atomic` must be an integer type or a refinement of one");
                 }
                 true
             }
@@ -410,6 +529,10 @@ impl<'p> V<'p> {
                 if !matches!(self.def(*id), Some(TypeDef::Refine(_))) {
                     return bad(self, "does not name a refinement definition");
                 }
+                // A refinement of a slice stays behind loans, like the slice.
+                if !slice_ok && matches!(self.strip(t), Ty::Slice(_)) {
+                    return bad(self, "a refinement of a slice occurs only behind a loan");
+                }
                 true
             }
             Ty::MathInt | Ty::MathNat => {
@@ -418,12 +541,33 @@ impl<'p> V<'p> {
                 }
                 true
             }
-            Ty::Seq(e) => {
+            Ty::Seq(e) | Ty::MathSet(e) => {
                 if !spec_ok {
                     return bad(self, "a specification-only type in an executable position");
                 }
                 self.wf_ty(e, true, false, span, what)
             }
+            Ty::MathMap(k, x) => {
+                if !spec_ok {
+                    return bad(self, "a specification-only type in an executable position");
+                }
+                self.wf_ty(k, true, false, span, what) && self.wf_ty(x, true, false, span, what)
+            }
+        }
+    }
+
+    /// The type definitions a value of `t` contains by value, with no `Box` or `Vec` in
+    /// between: the edges of the by-value containment graph (ch. 03 §6.3: a type may be
+    /// recursive only through `Box` or `Vec`).
+    fn by_value_children(&self, t: &Ty, out: &mut Vec<TypeId>) {
+        match t {
+            Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => out.push(*id),
+            Ty::Array(e, _) | Ty::Option(e) | Ty::Shared(e) | Ty::Mutex(e) | Ty::Atomic(e) | Ty::Task(e) => {
+                self.by_value_children(e, out)
+            }
+            // `Box` and `Vec` hold their content out of line; a slice is never stored.
+            Ty::Box(_) | Ty::Vec(_) | Ty::Slice(_) => {}
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => {}
         }
     }
 
@@ -442,35 +586,24 @@ impl<'p> V<'p> {
             self.span_ok(span, format_args!("type #{i} {name}"));
             match d {
                 TypeDef::Struct(s) => {
-                    if s.linear || s.origin.is_some() {
-                        self.err(E_TYPE_FORMATION, s.span, format!("struct {name}: linear and synthetic structs: not supported in 0.1"));
-                    }
                     let mut names = BTreeSet::new();
                     for f in &s.fields {
                         if !names.insert(f.name.as_str()) {
                             self.err(E_TYPE_FORMATION, s.span, format!("struct {name}: duplicate field `{}`", f.name));
                         }
                         let what = || format!("struct {name}, field `{}`", f.name);
-                        if !self.wf_ty(&f.ty, false, false, s.span, &what) {
-                            continue;
-                        }
-                        let ok = self.is_scalar(&f.ty) || matches!(f.ty, Ty::Array(..) | Ty::Struct(_));
-                        if !ok {
-                            let ts = self.ty_s(&f.ty);
-                            self.err(
-                                E_TYPE_FORMATION,
-                                s.span,
-                                format!("struct {name}, field `{}`: `{ts}` is not a field type (scalars, arrays and structs only)", f.name),
-                            );
-                        }
+                        self.wf_ty(&f.ty, false, false, s.span, &what);
+                    }
+                    if s.copy && s.linear {
+                        self.err(E_TYPE_FORMATION, s.span, format!("struct {name} is both Copy and linear"));
+                    }
+                    if s.origin == Some(TypeOrigin::FnType) {
+                        self.err(E_TYPE_FORMATION, s.span, format!("struct {name}: origin `FnType` belongs to an enum"));
                     }
                 }
                 TypeDef::Enum(e) => {
                     if e.variants.is_empty() {
                         self.err(E_TYPE_FORMATION, e.span, format!("enum {name} has no variants"));
-                    }
-                    if !e.payloads.is_empty() || e.origin.is_some() {
-                        self.err(E_TYPE_FORMATION, e.span, format!("enum {name}: payload and synthetic enums: not supported in 0.1"));
                     }
                     let mut names = BTreeSet::new();
                     for v in &e.variants {
@@ -478,10 +611,28 @@ impl<'p> V<'p> {
                             self.err(E_TYPE_FORMATION, e.span, format!("enum {name}: duplicate variant `{v}`"));
                         }
                     }
+                    if !e.payloads.is_empty() {
+                        // The canonical form: empty when no variant has fields, else one list
+                        // per variant.
+                        if e.payloads.len() != e.variants.len() {
+                            self.err(E_TYPE_FORMATION, e.span, format!("enum {name}: {} payload lists for {} variants", e.payloads.len(), e.variants.len()));
+                        } else if !e.has_payloads() {
+                            self.err(E_TYPE_FORMATION, e.span, format!("enum {name}: `payloads` must be empty when no variant has fields"));
+                        }
+                        for (k, fs) in e.payloads.iter().enumerate() {
+                            for (j, f) in fs.iter().enumerate() {
+                                let what = || format!("enum {name}, variant {k} field {j}");
+                                self.wf_ty(f, false, false, e.span, &what);
+                            }
+                        }
+                    }
+                    if matches!(e.origin, Some(TypeOrigin::Tuple) | Some(TypeOrigin::Closure)) {
+                        self.err(E_TYPE_FORMATION, e.span, format!("enum {name}: origin {:?} belongs to a struct", e.origin.unwrap()));
+                    }
                 }
                 TypeDef::Refine(r) => {
                     let what = || format!("refinement {name}, base type");
-                    self.wf_ty(&r.base, false, false, r.span, &what);
+                    self.wf_ty(&r.base, false, true, r.span, &what);
                 }
             }
         }
@@ -508,57 +659,72 @@ impl<'p> V<'p> {
         if !self.diags.is_empty() {
             return;
         }
+        // By-value recursion (no infinite size): no type definition reaches itself through
+        // fields, payloads, elements or refinement bases without a `Box` or `Vec` in between.
+        let children: Vec<Vec<TypeId>> = p
+            .types
+            .iter()
+            .map(|d| {
+                let mut out = Vec::new();
+                match d {
+                    TypeDef::Struct(s) => s.fields.iter().for_each(|f| self.by_value_children(&f.ty, &mut out)),
+                    TypeDef::Enum(e) => e.payloads.iter().flatten().for_each(|f| self.by_value_children(f, &mut out)),
+                    TypeDef::Refine(r) => self.by_value_children(&r.base, &mut out),
+                }
+                out
+            })
+            .collect();
         for (i, d) in p.types.iter().enumerate() {
-            match d {
-                TypeDef::Refine(r) => {
-                    if !self.is_scalar(&r.base) {
-                        let bs = self.ty_s(&r.base);
-                        self.err(E_TYPE_FORMATION, r.span, format!("refinement {}: base `{bs}` is not a scalar", r.name));
-                    }
+            let me = TypeId(i as u32);
+            let mut seen = BTreeSet::new();
+            let mut stack: Vec<TypeId> = children[i].clone();
+            let mut found = false;
+            while let Some(id) = stack.pop() {
+                if id == me {
+                    found = true;
+                    break;
                 }
-                TypeDef::Struct(s) => {
-                    if s.copy {
-                        for f in &s.fields {
-                            if !self.is_copy(&f.ty) {
-                                self.err(
-                                    E_TYPE_FORMATION,
-                                    s.span,
-                                    format!("struct {} derives Copy but field `{}` is not Copy", s.name, f.name),
-                                );
-                            }
-                        }
-                    }
-                    // By-value recursion.
-                    let mut stack = vec![(TypeId(i as u32), 0usize)];
-                    let mut on_path = vec![TypeId(i as u32)];
-                    let mut reported = false;
-                    while let Some((id, k)) = stack.pop() {
-                        let fields = self.struct_def(id).map(|s| s.fields.as_slice()).unwrap_or(&[]);
-                        if k < fields.len() {
-                            stack.push((id, k + 1));
-                            if let Ty::Struct(next) = &fields[k].ty {
-                                if *next == TypeId(i as u32) {
-                                    if !reported {
-                                        self.err(E_TYPE_FORMATION, s.span, format!("struct {} contains itself by value", s.name));
-                                        reported = true;
-                                    }
-                                } else if !on_path.contains(next) {
-                                    on_path.push(*next);
-                                    stack.push((*next, 0));
-                                }
-                            }
-                        } else {
-                            on_path.retain(|x| *x != id);
+                if id.index() < children.len() && seen.insert(id) {
+                    stack.extend(children[id.index()].iter().copied());
+                }
+            }
+            if found {
+                let kind = match d {
+                    TypeDef::Struct(_) => "struct",
+                    TypeDef::Enum(_) => "enum",
+                    TypeDef::Refine(_) => "refinement",
+                };
+                self.err(E_TYPE_FORMATION, Span::DUMMY, format!("{kind} {} contains itself by value (recursion only through `Box` or `Vec`)", d.name()));
+            }
+        }
+        if !self.diags.is_empty() {
+            return;
+        }
+        for d in &p.types {
+            if let TypeDef::Struct(s) = d {
+                if s.copy {
+                    for f in &s.fields {
+                        if !self.is_copy(&f.ty) {
+                            self.err(
+                                E_TYPE_FORMATION,
+                                s.span,
+                                format!("struct {} derives Copy but field `{}` is not Copy", s.name, f.name),
+                            );
                         }
                     }
                 }
-                TypeDef::Enum(_) => {}
             }
         }
     }
 
-    /// The fixed output records retain their indices. At most one additional record
-    /// may implement input, with its exact effect, return type and empty contract.
+    /// The fixed output records retain their indices. Later records: at most one record of
+    /// each input or 0.1 host intrinsic, in its exact 0.1 form; [0.2] the records of the
+    /// `Heap` and `Sync` families, of `print_bytes`/`eprint_bytes` and of host operations in
+    /// their 0.2 form (ch. 03 §6.2), each matching its schema (`E0925`).
+    ///
+    /// The 0.2 records follow every user function, in strictly increasing order of name (so
+    /// one record per instantiation), and each is called somewhere ("a record exists only if
+    /// used"). The 0.1 records keep the placement of the 0.1 front end.
     fn intrinsic_records(&mut self) {
         let p = self.p;
         for (k, i) in INTRINSICS.iter().enumerate() {
@@ -572,17 +738,235 @@ impl<'p> V<'p> {
                 None => self.err(E_INTRINSIC, Span::DUMMY, format!("fns[{k}] must be the record of intrinsic {i:?}")),
             }
         }
-        let mut optional = Vec::new();
+        let mut called: BTreeSet<usize> = BTreeSet::new();
+        for f in &p.fns {
+            if let Some(b) = &f.body {
+                walk_stmts(b, &mut |s| {
+                    if let StmtKind::Call { callee: Callee::Fn(g), .. } = &s.kind {
+                        called.insert(g.index());
+                    }
+                });
+            }
+        }
+        let mut optional: Vec<Intrinsic> = Vec::new();
+        let mut last_02: Option<String> = None;
         for (k, f) in p.fns.iter().enumerate().skip(INTRINSICS.len()) {
-            let Some(i) = f.intrinsic else { continue };
-            if i.is_02() {
-                self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({}): intrinsic {i:?}: not supported in 0.1", f.name));
+            let Some(i) = f.intrinsic else {
+                if let Some(prev) = &last_02 {
+                    self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({}): a user function follows the 0.2 intrinsic record {prev}; those records come after every user function", f.name));
+                }
+                continue;
+            };
+            if INTRINSICS.contains(&i) {
+                self.err(E_INTRINSIC, f.span, format!("fns[{k}] ({}) duplicates the fixed record of {i:?}", f.name));
                 continue;
             }
-            if !matches!(i, Intrinsic::ReadByte | Intrinsic::Host(_)) || optional.contains(&i) || *f != intrinsic_func(i) {
-                self.err(E_INTRINSIC, f.span, format!("fns[{k}] ({}) is an invalid or duplicate input intrinsic", f.name));
+            let is_01_form = matches!(i, Intrinsic::ReadByte | Intrinsic::Host(_)) && !i.is_02() && *f == intrinsic_func(i);
+            if is_01_form || i == Intrinsic::ReadByte {
+                if !is_01_form || optional.contains(&i) {
+                    self.err(E_INTRINSIC, f.span, format!("fns[{k}] ({}) is an invalid or duplicate input intrinsic", f.name));
+                }
+                optional.push(i);
+                continue;
             }
-            optional.push(i);
+            // A 0.2 record.
+            let name = f.name.to_string();
+            if let Some(prev) = &last_02 {
+                if name <= *prev {
+                    self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({name}): 0.2 intrinsic records must be in strictly increasing order of name (after {prev})"));
+                }
+            }
+            last_02 = Some(name.clone());
+            if !called.contains(&k) {
+                self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({name}): the record of an intrinsic that is never called"));
+            }
+            match i {
+                Intrinsic::PrintBytes | Intrinsic::EprintBytes => {
+                    if *f != intrinsic_func(i) {
+                        self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({name}) is not the exact record of {i:?} (one `Ref` parameter `x: [u8]`, effect io, no contract)"));
+                    }
+                }
+                Intrinsic::Host(op) => {
+                    if optional.contains(&i) {
+                        self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({name}): a second record of host operation {}", op.name()));
+                    }
+                    optional.push(i);
+                    self.host_record_02(k, f, op);
+                }
+                Intrinsic::Heap(_) | Intrinsic::Sync(_) => self.family_record(k, f, i),
+                _ => self.err(E_INTRINSIC, f.span, format!("fns[{k}] ({name}): unexpected intrinsic {i:?}")),
+            }
+        }
+    }
+
+    /// The shared shape of a 0.2 intrinsic record: `@builtin`, public, not a test, not inline,
+    /// no body, not partial, `Span::DUMMY`, no `decreases`, parameters `0..n` in order with no
+    /// other locals, each an immutable executable `Source` local with shadow 0, and every
+    /// clause of origin `Intrinsic`, typed over the parameters (and `result`, `old` in
+    /// `ensures`).
+    fn record_shape(&mut self, k: usize, f: &'p Func) -> bool {
+        let item = f.name.to_string();
+        let mut ok = true;
+        let mut bad = |v: &mut Self, msg: String| {
+            v.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({item}): {msg}"));
+            ok = false;
+        };
+        if f.name.module != crate::build::INTRINSIC_MODULE {
+            bad(self, "an intrinsic record lives in module `@builtin`".into());
+        }
+        if !f.public || f.test || f.inline_always || f.partial || f.body.is_some() || !f.span.is_dummy() || !f.decreases.is_empty() {
+            bad(self, "an intrinsic record is public, not a test, not inline, not partial, has no body, no `decreases` and `Span::DUMMY`".into());
+        }
+        if f.locals.len() != f.params.len() || f.params.iter().enumerate().any(|(j, prm)| prm.local.index() != j || prm.mode == ParamMode::Ghost) {
+            bad(self, "the locals of an intrinsic record are exactly its executable parameters, as locals 0..n in order".into());
+        }
+        let mut names = BTreeSet::new();
+        for d in &f.locals {
+            let fine = matches!(&d.origin, LocalOrigin::Source { name, shadow: 0 } if names.insert(name.clone()))
+                && !d.ghost
+                && !d.mutable
+                && d.span.is_dummy();
+            if !fine {
+                bad(self, "each parameter is an immutable, non-ghost `Source` local with shadow 0, a distinct name and `Span::DUMMY`".into());
+                break;
+            }
+        }
+        if let Some(c) = f.requires.iter().chain(&f.ensures).find(|c| c.origin != ClauseOrigin::Intrinsic) {
+            let _ = c;
+            bad(self, "every clause of an intrinsic record has origin `Intrinsic`".into());
+        }
+        if !ok || f.params.len() > f.locals.len() {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        let nparams = f.params.len();
+        let cx = SpecCx::over(&item, &f.locals, nparams, Access::Params);
+        for c in &f.requires {
+            self.spec(&cx, &c.prop, &mut Vec::new(), &mut seen);
+            self.expect_ty(&cx, &c.prop, &Ty::Bool, "requires clause");
+        }
+        let mut ecx = cx;
+        ecx.old_ok = true;
+        ecx.result = if f.ret == Ty::Unit { None } else { Some(&f.ret) };
+        for c in &f.ensures {
+            self.spec(&ecx, &c.prop, &mut Vec::new(), &mut seen);
+            self.expect_ty(&ecx, &c.prop, &Ty::Bool, "ensures clause");
+        }
+        ok
+    }
+
+    /// A host record in its 0.2 form: the formals and result of the operation's table entry,
+    /// charged to its 0.2 effect (none for `os_wipe` and the crypto operations), with its
+    /// trusted contract as `Intrinsic`-origin clauses. Parameter names are free.
+    fn host_record_02(&mut self, k: usize, f: &'p Func, op: HostOp) {
+        let item = f.name.to_string();
+        if !self.record_shape(k, f) {
+            return;
+        }
+        let want = crate::build::intrinsic_record(self.p, Intrinsic::Host(op), &[]).expect("a host record");
+        let formals_ok = f.params.len() == want.params.len()
+            && f.params.iter().zip(&want.params).all(|(a, b)| a.mode == b.mode)
+            && f.locals.iter().zip(&want.locals).all(|(a, b)| a.ty == b.ty);
+        if f.name != want.name || !formals_ok || f.ret != want.ret || f.effects != want.effects {
+            let effects: Vec<&str> = want.effects.iter().map(|e| e.name()).collect();
+            self.err(
+                E_INTRINSIC_SCHEMA,
+                f.span,
+                format!("fns[{k}] ({item}): not the 0.2 record of host operation {} (its formals and result from the host table, effects [{}])", op.name(), effects.join(", ")),
+            );
+        }
+    }
+
+    /// The record of one instantiation of a `Heap` or `Sync` family. The type argument is
+    /// recovered from the record's types and the whole record compared with the schema at it.
+    fn family_record(&mut self, k: usize, f: &'p Func, i: Intrinsic) {
+        let p = self.p;
+        let item = f.name.to_string();
+        if !self.record_shape(k, f) {
+            return;
+        }
+        let (source, nargs, effect, sig_at): (&str, usize, Option<Effect>, Box<dyn Fn(&[Ty]) -> Option<IntrinsicSig>>) = match i {
+            Intrinsic::Heap(op) => (op.name(), op.type_params(), op.effect(), Box::new(move |a: &[Ty]| op.signature(a))),
+            Intrinsic::Sync(op) => (op.name(), op.type_params(), op.effect(), Box::new(move |a: &[Ty]| op.signature(a))),
+            _ => return,
+        };
+        let matches = |sig: &IntrinsicSig| {
+            sig.ret == f.ret
+                && sig.params.len() == f.params.len()
+                && sig.params.iter().zip(&f.params).zip(&f.locals).all(|((sp, prm), d)| {
+                    sp.mode == prm.mode && sp.ty == d.ty && matches!(&d.origin, LocalOrigin::Source { name, .. } if name == sp.name)
+                })
+        };
+        let args: Option<Vec<Ty>> = if nargs == 0 {
+            sig_at(&[]).filter(|s| matches(s)).map(|_| Vec::new())
+        } else {
+            let mut cands: Vec<Ty> = Vec::new();
+            fn push_with_inners(t: &Ty, depth: u32, out: &mut Vec<Ty>) {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+                if depth == 0 {
+                    return;
+                }
+                match t {
+                    Ty::Box(e) | Ty::Vec(e) | Ty::Shared(e) | Ty::Mutex(e) | Ty::Atomic(e) | Ty::Task(e) | Ty::Option(e) | Ty::Slice(e) => {
+                        push_with_inners(e, depth - 1, out)
+                    }
+                    _ => {}
+                }
+            }
+            for d in &f.locals {
+                push_with_inners(&d.ty, 2, &mut cands);
+            }
+            push_with_inners(&f.ret, 2, &mut cands);
+            cands.into_iter().find(|c| sig_at(std::slice::from_ref(c)).is_some_and(|s| matches(&s))).map(|c| vec![c])
+        };
+        let Some(args) = args else {
+            self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({item}): the parameters (modes, types, names) and result match no instantiation of `{source}`"));
+            return;
+        };
+        let want_name = names::instance_name_of(p, source, &args);
+        if f.name.name != want_name {
+            self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({item}): the record of `{want_name}` must be named so"));
+        }
+        let want_effects: Vec<Effect> = effect.into_iter().collect();
+        if f.effects != want_effects {
+            let e: Vec<&str> = want_effects.iter().map(|e| e.name()).collect();
+            self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({item}): effects must be [{}]", e.join(", ")));
+        }
+        for (j, d) in f.locals.iter().enumerate() {
+            let slice_ok = f.params[j].mode != ParamMode::Value;
+            let what = || format!("fns[{k}] ({item}), parameter {j}");
+            self.wf_ty(&d.ty, false, slice_ok, f.span, &what);
+        }
+        let what = || format!("fns[{k}] ({item}), result");
+        self.wf_ty(&f.ret, false, false, f.span, &what);
+        if let Some(t) = args.first() {
+            let ts = self.ty_s(t);
+            let what = || format!("fns[{k}] ({item}), type argument");
+            if self.wf_ty(t, false, false, f.span, &what) {
+                let admissible = match i {
+                    Intrinsic::Heap(op) if op.requires_copy() => self.is_copy(t),
+                    Intrinsic::Sync(SyncOp::AtomicFetchAddWrap) => matches!(t, Ty::Int(_)),
+                    Intrinsic::Sync(op) if op.is_atomic() => matches!(self.strip(t), Ty::Int(_)),
+                    Intrinsic::Sync(SyncOp::TaskDetach) => !self.is_linear(t),
+                    // Every other family member admits any executable type argument.
+                    Intrinsic::Heap(_) | Intrinsic::Sync(_) => true,
+                    // Not a family (this function is called for `Heap` and `Sync` records only).
+                    Intrinsic::PrintInt
+                    | Intrinsic::PrintUint
+                    | Intrinsic::PrintBool
+                    | Intrinsic::PrintStr
+                    | Intrinsic::Println
+                    | Intrinsic::ReadByte
+                    | Intrinsic::Host(_)
+                    | Intrinsic::PrintBytes
+                    | Intrinsic::EprintBytes => true,
+                };
+                if !admissible {
+                    self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({item}): `{ts}` is not an admissible type argument of `{source}`"));
+                }
+            }
         }
     }
 
@@ -637,13 +1021,22 @@ impl<'p> V<'p> {
         let leaf = |e: &Spec| matches!(e.kind, SpecKind::Int(_) | SpecKind::Bool(_)) || unit_variant(e);
         match t {
             Ty::Refined(_) => match &e.kind {
-                SpecKind::Coerce(inner) if leaf(inner) && inner.ty == *self.strip(t) => None,
+                // [0.2] The base may be an aggregate (ch. 02 §11.4): `Coerce` of a literal tree
+                // of the base type.
+                SpecKind::Coerce(inner) if inner.ty == *self.strip(t) && (leaf(inner) || !self.is_scalar(t)) => {
+                    self.literal_tree(inner, self.strip(t))
+                }
                 _ => Some("a scalar leaf of refined type must be `Coerce` of a literal of the base type".into()),
             },
             Ty::Unit => (!matches!(e.kind, SpecKind::Unit)).then(|| "expected `()`".into()),
             Ty::Bool => (!matches!(e.kind, SpecKind::Bool(_))).then(|| "expected a Boolean literal".into()),
             Ty::Int(_) => (!matches!(e.kind, SpecKind::Int(_))).then(|| "expected an integer literal".into()),
-            Ty::Enum(_) => (!unit_variant(e)).then(|| "expected a variant without payload".into()),
+            Ty::Enum(id) => match (&e.kind, self.enum_def(*id)) {
+                (SpecKind::Variant(_, k, xs), Some(ed)) if ed.has_payloads() && xs.len() == ed.payload(*k).len() => {
+                    xs.iter().zip(ed.payload(*k)).find_map(|(x, ft)| self.literal_tree(x, ft))
+                }
+                _ => (!unit_variant(e)).then(|| "expected a variant without payload".into()),
+            },
             Ty::Array(elem, _) => match &e.kind {
                 SpecKind::Array(xs) => xs.iter().find_map(|x| self.literal_tree(x, elem)),
                 _ => Some("an array value must be an `Array` literal (never `Repeat`)".into()),
@@ -701,6 +1094,38 @@ impl<'p> V<'p> {
     }
 
     fn spec_pattern(&mut self, cx: &SpecCx, scrut: &Spec, pat: &SpecPattern, scope: &mut Vec<(BoundId, Ty)>, seen: &mut BTreeSet<u32>, at: &Spec) -> usize {
+        if let SpecPattern::Bind { variant, binders } = pat {
+            // [0.2] On an enum: one binder slot per payload field of the variant. An `Option`
+            // is matched with `Some`/`None` (the canonical spelling).
+            let fields = match self.strip(&scrut.ty) {
+                Ty::Enum(_) => self.payload_of(&scrut.ty, *variant),
+                _ => None,
+            };
+            let mut n = 0;
+            match fields {
+                Some(fs) if fs.len() == binders.len() => {
+                    for (b, ft) in binders.iter().zip(&fs) {
+                        if let Some(b) = b {
+                            self.bind(cx, b, false, scope, seen, at);
+                            n += 1;
+                            if b.ty != *ft {
+                                let (a, w) = (self.ty_s(&b.ty), self.ty_s(ft));
+                                self.spec_err(E_PATTERNS, cx, at, format!("payload binder `{}` has type `{a}`, the field is `{w}`", b.name));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let ts = self.ty_s(&scrut.ty);
+                    self.spec_err(E_PATTERNS, cx, at, format!("a binding pattern on variant {variant} with {} slots does not fit a scrutinee of type `{ts}` (an Option is matched with `Some`/`None`)", binders.len()));
+                    for b in binders.iter().flatten() {
+                        scope.push((b.id, b.ty.clone()));
+                        n += 1;
+                    }
+                }
+            }
+            return n;
+        }
         if let SpecPattern::Some(Some(b)) = pat {
             let payload = match self.strip(&scrut.ty) {
                 Ty::Option(t) => Some((**t).clone()),
@@ -832,10 +1257,8 @@ impl<'p> V<'p> {
             }
             SpecKind::Coerce(x) => {
                 self.spec(cx, x, scope, seen);
-                let scalarish = |v: &Self, t: &Ty| v.is_scalar(t) || matches!(v.strip(t), Ty::MathInt | Ty::MathNat);
-                if !scalarish(self, &x.ty) || !scalarish(self, &e.ty) {
-                    self.spec_err(E_SPEC_TYPING, cx, e, "coercion between non-scalar types".into());
-                } else if self.carrier(&x.ty) != self.carrier(&e.ty) {
+                // [0.2] Refinements of any base, aggregates included (ch. 02 §11.4).
+                if self.carrier(&x.ty) != self.carrier(&e.ty) {
                     let (a, b) = (self.ty_s(&x.ty), self.ty_s(&e.ty));
                     self.spec_err(E_SPEC_TYPING, cx, e, format!("coercion from `{a}` to `{b}` changes the base type"));
                 } else if x.ty == e.ty {
@@ -902,7 +1325,7 @@ impl<'p> V<'p> {
             }
             SpecKind::Field(x, i) => {
                 self.spec(cx, x, scope, seen);
-                match &x.ty {
+                match self.strip(&x.ty) {
                     Ty::Struct(id) => match self.struct_def(*id).and_then(|s| s.fields.get(*i as usize)) {
                         Some(f) => {
                             let ft = f.ty.clone();
@@ -915,8 +1338,8 @@ impl<'p> V<'p> {
             }
             SpecKind::View(x) => {
                 self.spec(cx, x, scope, seen);
-                match &x.ty {
-                    Ty::Array(t, _) | Ty::Slice(t) => {
+                match self.strip(&x.ty) {
+                    Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) => {
                         let want = Ty::Seq(t.clone());
                         self.expect_ty(cx, e, &want, "view");
                     }
@@ -1133,32 +1556,99 @@ impl<'p> V<'p> {
                     self.spec_err(E_SPEC_TYPING, cx, e, "None of a non-Option type".into());
                 }
             }
-            SpecKind::Variant(_, _, payload) if !payload.is_empty() => {
-                self.spec_err(E_SPEC_TYPING, cx, e, "a variant with a payload: not supported in 0.1".into())
-            }
-            SpecKind::MapEmpty
-            | SpecKind::MapInsert(..)
-            | SpecKind::MapRemove(..)
-            | SpecKind::MapGet(..)
-            | SpecKind::MapDom(_)
-            | SpecKind::SetEmpty
-            | SpecKind::SetInsert(..)
-            | SpecKind::SetRemove(..)
-            | SpecKind::SetContains(..)
-            | SpecKind::SetLen(_)
-            | SpecKind::Tag(_)
-            | SpecKind::Capacity(_) => {
-                self.spec_err(E_SPEC_TYPING, cx, e, "`Map`, `Set`, tag and capacity terms: not supported in 0.1".into())
-            }
-            SpecKind::Variant(id, i, _) => match self.enum_def(*id) {
-                None => self.spec_err(E_SPEC_TYPING, cx, e, "variant of a non-enum type".into()),
-                Some(ed) => {
-                    if *i as usize >= ed.variants.len() {
-                        self.spec_err(E_SPEC_TYPING, cx, e, format!("{} has no variant {i}", ed.name));
-                    }
-                    self.expect_ty(cx, e, &Ty::Enum(*id), "variant");
+            SpecKind::Variant(id, i, xs) => {
+                for x in xs {
+                    self.spec(cx, x, scope, seen);
                 }
-            },
+                match self.enum_def(*id) {
+                    None => self.spec_err(E_SPEC_TYPING, cx, e, "variant of a non-enum type".into()),
+                    Some(ed) => {
+                        if *i as usize >= ed.variants.len() {
+                            self.spec_err(E_SPEC_TYPING, cx, e, format!("{} has no variant {i}", ed.name));
+                        } else if ed.payload(*i).len() != xs.len() {
+                            self.spec_err(E_SPEC_TYPING, cx, e, format!("variant {i} of {} has {} payload fields, given {}", ed.name, ed.payload(*i).len(), xs.len()));
+                        } else {
+                            for (x, ft) in xs.iter().zip(ed.payload(*i)) {
+                                self.expect_ty(cx, x, ft, "payload field value");
+                            }
+                        }
+                        self.expect_ty(cx, e, &Ty::Enum(*id), "variant");
+                    }
+                }
+            }
+            SpecKind::MapEmpty => {
+                if !matches!(e.ty, Ty::MathMap(..)) {
+                    self.spec_err(E_SPEC_TYPING, cx, e, "`Map::empty` of a non-Map type".into());
+                }
+            }
+            SpecKind::SetEmpty => {
+                if !matches!(e.ty, Ty::MathSet(_)) {
+                    self.spec_err(E_SPEC_TYPING, cx, e, "`Set::empty` of a non-Set type".into());
+                }
+            }
+            SpecKind::MapInsert(..) | SpecKind::MapRemove(..) | SpecKind::MapGet(..) | SpecKind::MapDom(_) => {
+                let (m, key, val) = match &e.kind {
+                    SpecKind::MapInsert(m, k, v) => (m, Some(k), Some(v)),
+                    SpecKind::MapRemove(m, k) | SpecKind::MapGet(m, k) => (m, Some(k), None),
+                    SpecKind::MapDom(m) => (m, None, None),
+                    _ => unreachable!(),
+                };
+                self.spec(cx, m, scope, seen);
+                for x in key.iter().chain(val.iter()) {
+                    self.spec(cx, x, scope, seen);
+                }
+                let Ty::MathMap(kt, vt) = &m.ty else {
+                    self.spec_err(E_SPEC_TYPING, cx, e, "a map operation on a non-Map".into());
+                    return;
+                };
+                let (kt, vt) = ((**kt).clone(), (**vt).clone());
+                if let Some(k) = key {
+                    self.expect_ty(cx, k, &kt, "map key");
+                }
+                if let Some(v) = val {
+                    self.expect_ty(cx, v, &vt, "map value");
+                }
+                let want = match &e.kind {
+                    SpecKind::MapGet(..) => Ty::Option(Box::new(vt)),
+                    SpecKind::MapDom(_) => Ty::MathSet(Box::new(kt)),
+                    // `MapInsert` and `MapRemove` (the arm matches the map operations only).
+                    _ => m.ty.clone(),
+                };
+                self.expect_ty(cx, e, &want, "map operation");
+            }
+            SpecKind::SetInsert(m, x) | SpecKind::SetRemove(m, x) | SpecKind::SetContains(m, x) => {
+                self.spec(cx, m, scope, seen);
+                self.spec(cx, x, scope, seen);
+                let Ty::MathSet(t) = &m.ty else {
+                    self.spec_err(E_SPEC_TYPING, cx, e, "a set operation on a non-Set".into());
+                    return;
+                };
+                let t = (**t).clone();
+                self.expect_ty(cx, x, &t, "set element");
+                let want = if matches!(e.kind, SpecKind::SetContains(..)) { Ty::Bool } else { m.ty.clone() };
+                self.expect_ty(cx, e, &want, "set operation");
+            }
+            SpecKind::SetLen(m) => {
+                self.spec(cx, m, scope, seen);
+                if !matches!(m.ty, Ty::MathSet(_)) {
+                    self.spec_err(E_SPEC_TYPING, cx, e, "`len` of a non-Set".into());
+                }
+                self.expect_ty(cx, e, &Ty::MathInt, "set length");
+            }
+            SpecKind::Tag(x) => {
+                self.spec(cx, x, scope, seen);
+                if self.variant_count(&x.ty).is_none() {
+                    self.spec_err(E_SPEC_TYPING, cx, e, "`tag` of a value that is not an enum or Option".into());
+                }
+                self.expect_ty(cx, e, &Ty::MathInt, "tag");
+            }
+            SpecKind::Capacity(x) => {
+                self.spec(cx, x, scope, seen);
+                if !matches!(self.strip(&x.ty), Ty::Vec(_)) {
+                    self.spec_err(E_SPEC_TYPING, cx, e, "`capacity` of a non-Vec".into());
+                }
+                self.expect_ty(cx, e, &Ty::MathInt, "capacity");
+            }
         }
     }
 
@@ -1227,9 +1717,14 @@ impl<'p> V<'p> {
                         v.to_string()
                     }
                 },
-                (Pat::Bind(i), _) => {
-                    self.err(E_PATTERNS, span, format!("{item}: arm {k}: binding pattern on variant {i}: not supported in 0.1"));
-                    continue;
+                // [0.2] A binding pattern covers its variant.
+                (Pat::Bind(1), Dom::Option) => "some".to_string(),
+                (Pat::Bind(0), Dom::Option) => "none".to_string(),
+                (Pat::Bind(i), Dom::Enum(n)) => {
+                    if *i as usize >= *n {
+                        self.err(E_PATTERNS, span, format!("{item}: arm {k}: no variant {i}"));
+                    }
+                    format!("v{i}")
                 }
                 (pat, _) => {
                     let s = self.ty_s(scrut);
@@ -1375,10 +1870,7 @@ impl<'p> V<'p> {
         let mut calls_self = false;
         if let Some(body) = &l.body {
             let mut b = Body::new(self, &item, &l.locals, l.params.len(), Vec::new(), None, seen);
-            let mut st = vec![false; l.locals.len()];
-            for s in st.iter_mut().take(l.params.len()) {
-                *s = true;
-            }
+            let mut st = Init::new(l.locals.len(), l.params.len());
             b.steps(body, &mut st, &mut Vec::new(), false);
             calls_self = b.lemma_calls.contains(&id);
             check_ghost_sites(self, &item, body);
@@ -1396,14 +1888,10 @@ impl<'p> V<'p> {
                 self.err(E_EFFECTS, f.span, format!("{item}: effects are not sorted without duplicates"));
             }
         }
-        if let Some(e) = f.effects.iter().find(|e| e.is_02()) {
-            self.err(E_EFFECTS, f.span, format!("{item}: effect `{}`: not supported in 0.1", e.name()));
-        }
-        if f.partial {
-            self.err(E_PARTIAL, f.span, format!("{item}: `partial`: not supported in 0.1"));
-        }
-        if let Some(c) = f.requires.iter().chain(&f.ensures).find(|c| c.origin == ClauseOrigin::Intrinsic) {
-            self.err(E_INTRINSIC_SCHEMA, c.span, format!("{item}: an `Intrinsic`-origin clause: not supported in 0.1"));
+        if f.intrinsic.is_none() {
+            if let Some(c) = f.requires.iter().chain(&f.ensures).find(|c| c.origin == ClauseOrigin::Intrinsic) {
+                self.err(E_INTRINSIC_SCHEMA, c.span, format!("{item}: an `Intrinsic`-origin clause outside an intrinsic record"));
+            }
         }
         if f.intrinsic.is_some() {
             // Checked as a whole record by `intrinsic_records`.
@@ -1451,17 +1939,19 @@ impl<'p> V<'p> {
         let inits = prescan(body, f.locals.len());
         let mut b = Body::new(self, &item, &f.locals, nparams, modes, Some((id, f, &inits)), seen);
         b.check_init_sites();
-        let mut st = vec![false; f.locals.len()];
-        for s in st.iter_mut().take(nparams) {
-            *s = true;
-        }
+        let st = Init::new(f.locals.len(), nparams);
         let end = b.block(body, st);
         let calls_self = b.calls_self;
         if end.is_some() {
             self.err(E_EXITS, f.span, format!("{item}: a path through the body completes without `Return` or `Unreachable`"));
         }
         check_sites(self, &item, body);
-        if calls_self == f.decreases.is_empty() {
+        if f.partial {
+            // [0.2] A partial function may omit `decreases` on its self-calls (E0926).
+            if !calls_self && !f.decreases.is_empty() {
+                self.err(E_PARTIAL, f.span, format!("{item}: a partial function that does not call itself has `decreases`"));
+            }
+        } else if calls_self == f.decreases.is_empty() {
             self.err(E_CALL_GRAPH, f.span, format!("{item}: `decreases` must be present exactly when the function calls itself"));
         }
         if calls_self && f.inline_always {
@@ -1594,10 +2084,28 @@ impl<'p> V<'p> {
             .map(|f| {
                 let mut out = BTreeSet::new();
                 if let Some(b) = &f.body {
-                    walk_stmts(b, &mut |s| {
-                        if let StmtKind::Call { callee: Callee::Fn(g), .. } = &s.kind {
+                    // [0.2] `Spawn` and `WithLock` callees are edges too (ch. 03 §6.3).
+                    walk_stmts(b, &mut |s| match &s.kind {
+                        StmtKind::Call { callee: Callee::Fn(g), .. } => {
                             out.insert(g.index());
                         }
+                        StmtKind::Spawn { callee, .. } | StmtKind::WithLock { callee, .. } => {
+                            out.insert(callee.index());
+                        }
+                        StmtKind::Let { .. }
+                        | StmtKind::BoundsCheck { .. }
+                        | StmtKind::Assign { .. }
+                        | StmtKind::If { .. }
+                        | StmtKind::Switch { .. }
+                        | StmtKind::While { .. }
+                        | StmtKind::Return { .. }
+                        | StmtKind::Unreachable
+                        | StmtKind::Ghost(_)
+                        | StmtKind::Break { .. }
+                        | StmtKind::Continue { .. }
+                        | StmtKind::VariantCheck { .. }
+                        | StmtKind::RangeCheck { .. }
+                        | StmtKind::Drop { .. } => {}
                     });
                 }
                 out
@@ -1711,7 +2219,21 @@ fn walk_stmts(b: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
                 walk_stmts(head, f);
                 walk_stmts(body, f);
             }
-            _ => {}
+            // No nested executable block (ghost steps are walked by `walk_ghost_kind`).
+            StmtKind::Let { .. }
+            | StmtKind::BoundsCheck { .. }
+            | StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::Return { .. }
+            | StmtKind::Unreachable
+            | StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::VariantCheck { .. }
+            | StmtKind::RangeCheck { .. }
+            | StmtKind::Drop { .. }
+            | StmtKind::Spawn { .. }
+            | StmtKind::WithLock { .. }
+            | StmtKind::Ghost(_) => {}
         }
     }
 }
@@ -1760,7 +2282,19 @@ fn check_sites(v: &mut V, item: &str, body: &[Stmt]) {
                     block(body, out);
                 }
                 StmtKind::Ghost(k) => ghost_kind_sites(k, out),
-                _ => {}
+                StmtKind::Let { .. }
+                | StmtKind::BoundsCheck { .. }
+                | StmtKind::Assign { .. }
+                | StmtKind::Call { .. }
+                | StmtKind::Return { .. }
+                | StmtKind::Unreachable
+                | StmtKind::Break { .. }
+                | StmtKind::Continue { .. }
+                | StmtKind::VariantCheck { .. }
+                | StmtKind::RangeCheck { .. }
+                | StmtKind::Drop { .. }
+                | StmtKind::Spawn { .. }
+                | StmtKind::WithLock { .. } => {}
             }
         }
     }
@@ -1818,6 +2352,9 @@ fn report_sites(v: &mut V, item: &str, sites: &[(Site, Span)]) {
 enum InitBy {
     Let,
     BoundsCheck(Place),
+    /// [0.2] A checked range end of `RangeCheck { place, lo_dst, hi_dst, .. }`.
+    RangeEnd(Place, LocalId, LocalId),
+    /// The destination of a `Call`, [0.2] `Spawn` or `WithLock`.
     CallDst,
     SwitchBinder,
     GhostLet,
@@ -1834,12 +2371,20 @@ fn prescan(body: &[Stmt], nlocals: usize) -> Vec<Vec<InitBy>> {
     walk_stmts(body, &mut |s| match &s.kind {
         StmtKind::Let { dst, .. } => put(*dst, InitBy::Let),
         StmtKind::BoundsCheck { dst, place, .. } => put(*dst, InitBy::BoundsCheck(place.clone())),
-        StmtKind::Call { dst: Some(d), .. } => put(*d, InitBy::CallDst),
+        StmtKind::RangeCheck { place, lo_dst, hi_dst, .. } => {
+            put(*lo_dst, InitBy::RangeEnd(place.clone(), *lo_dst, *hi_dst));
+            put(*hi_dst, InitBy::RangeEnd(place.clone(), *lo_dst, *hi_dst));
+        }
+        StmtKind::Call { dst: Some(d), .. } | StmtKind::Spawn { dst: d, .. } | StmtKind::WithLock { dst: Some(d), .. } => {
+            put(*d, InitBy::CallDst)
+        }
         StmtKind::Assign { place, .. } if place.proj.is_empty() => put(place.local, InitBy::WholeAssign),
         StmtKind::Switch { arms, .. } => {
             for a in arms {
-                if let Pattern::Some(Some(l)) = &a.pattern {
-                    put(*l, InitBy::SwitchBinder);
+                match &a.pattern {
+                    Pattern::Some(Some(l)) => put(*l, InitBy::SwitchBinder),
+                    Pattern::Bind { binds, .. } => binds.iter().flatten().for_each(|l| put(*l, InitBy::SwitchBinder)),
+                    Pattern::Some(None) | Pattern::None | Pattern::Variant(_) | Pattern::Int(_) | Pattern::Bool(_) | Pattern::Wildcard => {}
                 }
             }
         }
@@ -1848,18 +2393,150 @@ fn prescan(body: &[Stmt], nlocals: usize) -> Vec<Vec<InitBy>> {
                 put(*dst, InitBy::GhostLet);
             }
         }),
-        _ => {}
+        StmtKind::Call { dst: None, .. }
+        | StmtKind::WithLock { dst: None, .. }
+        | StmtKind::Assign { .. }
+        | StmtKind::If { .. }
+        | StmtKind::While { .. }
+        | StmtKind::Return { .. }
+        | StmtKind::Unreachable
+        | StmtKind::Break { .. }
+        | StmtKind::Continue { .. }
+        | StmtKind::VariantCheck { .. }
+        | StmtKind::Drop { .. } => {}
     });
     out
 }
 
-type Init = Vec<bool>;
+/// The flow state at a program point: definite initialisation (ch. 03 §3) with the 0.2
+/// additions of §6.3. This is the validator's own reading of the drop, linear, variant and
+/// range rules; it shares no code with the front end or Ukehi.
+#[derive(Clone, Debug, PartialEq, Default)]
+struct Init {
+    /// Definitely initialised on every path (apart from `holes`).
+    whole: Vec<bool>,
+    /// [0.2] Some part possibly initialised on some path: the `Return` rule for owning and
+    /// linear locals (E0923).
+    maybe: Vec<bool>,
+    /// [0.2] Sub-places of definitely initialised locals left uninitialised by a `Drop`.
+    holes: Vec<Place>,
+    /// [0.2] `VariantCheck` facts in force: the place holds the variant (E0920).
+    variants: Vec<(Place, u32)>,
+    /// [0.2] `Vec` places whose length has not changed since a `BoundsCheck` or `RangeCheck`
+    /// of them (a checked index or range of a `Vec` is valid only while this holds).
+    vec_lens: Vec<Place>,
+}
+
+impl Init {
+    fn new(nlocals: usize, nparams: usize) -> Self {
+        let v: Vec<bool> = (0..nlocals).map(|i| i < nparams).collect();
+        Init { whole: v.clone(), maybe: v, ..Init::default() }
+    }
+
+    fn whole(&self, l: LocalId) -> bool {
+        self.whole.get(l.index()).copied().unwrap_or(false)
+    }
+
+    fn maybe(&self, l: LocalId) -> bool {
+        self.maybe.get(l.index()).copied().unwrap_or(false)
+    }
+
+    /// Definitely initialised with no dropped part.
+    fn full(&self, l: LocalId) -> bool {
+        self.whole(l) && !self.holes.iter().any(|h| h.local == l)
+    }
+
+    /// The fully initialised locals, for specification access.
+    fn full_vec(&self) -> Vec<bool> {
+        (0..self.whole.len()).map(|i| self.full(LocalId(i as u32))).collect()
+    }
+
+    /// Forget everything about local `l` and mark it (un)initialised.
+    fn set(&mut self, l: LocalId, init: bool) {
+        if let Some(x) = self.whole.get_mut(l.index()) {
+            *x = init;
+        }
+        if let Some(x) = self.maybe.get_mut(l.index()) {
+            *x = init;
+        }
+        self.holes.retain(|h| h.local != l);
+        self.variants.retain(|(p, _)| p.local != l && !mentions_index(p, l));
+        self.vec_lens.retain(|p| p.local != l && !mentions_index(p, l));
+    }
+
+    /// The place `q` was overwritten, dropped or lent exclusively: facts about `q` and the
+    /// places below it no longer hold. With `elements_only`, `q` itself keeps its length (a
+    /// `Vec` lent at a slice formal).
+    fn clobber(&mut self, q: &Place, elements_only: bool) {
+        let hit = |p: &Place| is_prefix(q, p) && !(elements_only && p.proj.len() == q.proj.len());
+        self.variants.retain(|(p, _)| !hit(p));
+        self.vec_lens.retain(|p| !hit(p));
+    }
+
+    /// The state where two paths meet.
+    fn merge(&self, o: &Init) -> Init {
+        let whole: Vec<bool> = self.whole.iter().zip(&o.whole).map(|(a, b)| *a && *b).collect();
+        let maybe: Vec<bool> = self.maybe.iter().zip(&o.maybe).map(|(a, b)| *a || *b).collect();
+        let mut holes: Vec<Place> = Vec::new();
+        for h in self.holes.iter().chain(&o.holes) {
+            if whole.get(h.local.index()).copied().unwrap_or(false) && !holes.contains(h) {
+                holes.push(h.clone());
+            }
+        }
+        let variants = self.variants.iter().filter(|f| o.variants.contains(f)).cloned().collect();
+        let vec_lens = self.vec_lens.iter().filter(|f| o.vec_lens.contains(f)).cloned().collect();
+        Init { whole, maybe, holes, variants, vec_lens }
+    }
+}
 
 fn join(a: Option<Init>, b: Option<Init>) -> Option<Init> {
     match (a, b) {
         (None, x) | (x, None) => x,
-        (Some(x), Some(y)) => Some(x.iter().zip(&y).map(|(p, q)| *p && *q).collect()),
+        (Some(x), Some(y)) => Some(x.merge(&y)),
     }
+}
+
+/// Whether place `a` is a prefix of, or equal to, place `b`.
+fn is_prefix(a: &Place, b: &Place) -> bool {
+    a.local == b.local && a.proj.len() <= b.proj.len() && b.proj[..a.proj.len()] == a.proj[..]
+}
+
+/// Whether a place uses `l` as an index or range end.
+fn mentions_index(p: &Place, l: LocalId) -> bool {
+    p.proj.iter().any(|x| match x {
+        Proj::Index(i) => *i == l,
+        Proj::Range(a, b) => *a == l || *b == l,
+        _ => false,
+    })
+}
+
+/// How two paths of one root relate at the first depth where they differ.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PathRel {
+    /// Different roots, fields or variants: never the same memory.
+    Disjoint,
+    /// Two index or range steps of one container: disjoint only dynamically (the
+    /// `disjoint` obligation of ch. 04 §9.3).
+    Dynamic,
+    /// One path is a prefix of the other (or they are equal).
+    Nested,
+}
+
+fn path_rel(a: &Place, b: &Place) -> PathRel {
+    if a.local != b.local {
+        return PathRel::Disjoint;
+    }
+    for (x, y) in a.proj.iter().zip(&b.proj) {
+        if x == y {
+            continue;
+        }
+        return match (x, y) {
+            (Proj::Field(_), Proj::Field(_)) | (Proj::Variant(_), Proj::Variant(_)) => PathRel::Disjoint,
+            (Proj::Index(_) | Proj::Range(..), Proj::Index(_) | Proj::Range(..)) => PathRel::Dynamic,
+            _ => PathRel::Nested,
+        };
+    }
+    PathRel::Nested
 }
 
 /// What a call argument does to its root.
@@ -1869,6 +2546,20 @@ enum Occ {
     Move,
     Shared,
     Mut,
+}
+
+/// [0.2] An enclosing `While` while its head or body is checked.
+struct LoopFrame {
+    in_head: bool,
+    breaks: Option<Init>,
+    conts: Option<Init>,
+}
+
+/// The type a place prefix denotes while it is walked: a value, or the payload record of one
+/// variant after `Proj::Variant`.
+enum Cur {
+    Ty(Ty),
+    Payload(Vec<Ty>),
 }
 
 /// The checker of one item body (an executable function body, or a lemma's proof steps).
@@ -1887,6 +2578,10 @@ struct Body<'a, 'p> {
     quiet: u32,
     calls_self: bool,
     lemma_calls: BTreeSet<LemmaId>,
+    /// [0.2] The enclosing loops, innermost last.
+    loops: Vec<LoopFrame>,
+    /// An upper bound on the rounds of a loop fixpoint.
+    fix_cap: usize,
 }
 
 impl<'a, 'p> Body<'a, 'p> {
@@ -1899,7 +2594,14 @@ impl<'a, 'p> Body<'a, 'p> {
         func: Option<(FnId, &'p Func, &'a [Vec<InitBy>])>,
         seen: BTreeSet<u32>,
     ) -> Self {
-        Body { v, item, locals, nparams, modes, func, seen, quiet: 0, calls_self: false, lemma_calls: BTreeSet::new() }
+        let mut nstmts = 0usize;
+        if let Some((_, f, _)) = &func {
+            if let Some(b) = &f.body {
+                walk_stmts(b, &mut |_| nstmts += 1);
+            }
+        }
+        let fix_cap = 2 * locals.len() + 2 * nstmts + 4;
+        Body { v, item, locals, nparams, modes, func, seen, quiet: 0, calls_self: false, lemma_calls: BTreeSet::new(), loops: Vec::new(), fix_cap }
     }
 
     fn p(&self) -> &'p Program {
@@ -1925,6 +2627,10 @@ impl<'a, 'p> Body<'a, 'p> {
         pretty::local(self.locals, l)
     }
 
+    fn pname(&self, pl: &Place) -> String {
+        pretty::place(self.p(), self.locals, pl)
+    }
+
     fn decl(&self, l: LocalId) -> Option<&'p LocalDecl> {
         self.locals.get(l.index())
     }
@@ -1934,13 +2640,17 @@ impl<'a, 'p> Body<'a, 'p> {
     }
 
     fn is_init(st: &Init, l: LocalId) -> bool {
-        st.get(l.index()).copied().unwrap_or(false)
+        st.whole(l)
     }
 
     fn set_init(st: &mut Init, l: LocalId, v: bool) {
-        if let Some(x) = st.get_mut(l.index()) {
-            *x = v;
-        }
+        st.set(l, v);
+    }
+
+    /// Whether values of `t` must be released or consumed: the `Return`, overwrite and
+    /// re-initialisation rules apply (E0923).
+    fn owning(&self, t: &Ty) -> bool {
+        self.v.needs_drop(t) || self.v.is_linear(t)
     }
 
     fn check_init_sites(&mut self) {
@@ -1954,6 +2664,9 @@ impl<'a, 'p> Body<'a, 'p> {
                 if by.iter().any(|b| matches!(b, InitBy::BoundsCheck(_))) {
                     self.err(E_BOUNDS, Span::DUMMY, format!("checked index {name} must be assigned by its `BoundsCheck` statement only"));
                 }
+                if by.iter().any(|b| matches!(b, InitBy::RangeEnd(..))) {
+                    self.err(E_RANGE_PROVENANCE, Span::DUMMY, format!("checked range end {name} must be assigned by its `RangeCheck` statement only"));
+                }
             }
             if i < self.nparams && by.iter().any(|b| *b != InitBy::WholeAssign) {
                 self.err(E_INIT, Span::DUMMY, format!("parameter {name} is the destination of an initialization"));
@@ -1965,7 +2678,8 @@ impl<'a, 'p> Body<'a, 'p> {
         if self.quiet > 0 {
             return;
         }
-        let mut cx = SpecCx::over(self.item, self.locals, self.nparams, Access::Init(st));
+        let full = st.full_vec();
+        let mut cx = SpecCx::over(self.item, self.locals, self.nparams, Access::Init(&full));
         cx.old_ok = self.func.is_some();
         let mut seen = std::mem::take(&mut self.seen);
         self.v.spec(&cx, e, scope, &mut seen);
@@ -1992,7 +2706,8 @@ impl<'a, 'p> Body<'a, 'p> {
         cur
     }
 
-    /// A destination initialized by `s`: exists, executable, not yet definitely initialized.
+    /// A destination initialized by `s`: exists, executable, not yet definitely initialized,
+    /// and [0.2] not possibly initialised when its type owns storage or is linear.
     fn fresh_dst(&mut self, s: &Stmt, l: LocalId, st: &Init, what: &str) -> Option<Ty> {
         let Some(d) = self.decl(l) else {
             self.serr(E_STRUCTURE, s, format!("{what} local #{} does not exist", l.0));
@@ -2003,6 +2718,8 @@ impl<'a, 'p> Body<'a, 'p> {
         }
         if Self::is_init(st, l) {
             self.serr(E_INIT, s, format!("{what} {} is already definitely initialized here", self.lname(l)));
+        } else if st.maybe(l) && self.owning(&d.ty) {
+            self.serr(E_DROPS, s, format!("{what} {} may still hold a value that owns storage or is linear (a `Drop` is missing on some path)", self.lname(l)));
         }
         Some(d.ty.clone())
     }
@@ -2020,6 +2737,8 @@ impl<'a, 'p> Body<'a, 'p> {
                 }
                 if !Self::is_init(st, *l) {
                     self.serr(E_INIT, s, format!("{name} is used but not definitely initialized (or was moved)"));
+                } else if !st.full(*l) {
+                    self.serr(E_INIT, s, format!("{name} is used but a part of it was dropped"));
                 }
                 let copy = self.v.is_copy(&d.ty);
                 if let Operand::Move(_) = o {
@@ -2039,9 +2758,6 @@ impl<'a, 'p> Body<'a, 'p> {
                 ConstVal::Unit => Some(Ty::Unit),
                 ConstVal::Bool(_) => Some(Ty::Bool),
                 ConstVal::Int { value, ty } => {
-                    if ty.is_wide() {
-                        self.serr(E_TYPE_FORMATION, s, format!("{ty} constant: 128-bit integers: not supported in 0.1"));
-                    }
                     match canonical_decimal(value) {
                         Some(v) if int_in_range(*ty, &v) => {}
                         Some(_) => self.serr(E_EXEC_TYPING, s, format!("constant {value} out of range of {ty}")),
@@ -2049,8 +2765,10 @@ impl<'a, 'p> Body<'a, 'p> {
                     }
                     Some(Ty::Int(*ty))
                 }
+                // [0.2] A byte string is the value of a `[u8; N]` (ch. 03 §6.2).
+                ConstVal::Bytes(b) if b.len() <= 65535 => Some(Ty::Array(Box::new(Ty::Int(IntTy::U8)), b.len() as u32)),
                 ConstVal::Bytes(_) => {
-                    self.serr(E_INTRINSIC, s, "a byte-string constant outside the argument of print_str".into());
+                    self.serr(E_EXEC_TYPING, s, "a byte-string constant longer than 65535 bytes outside the argument of print_str".into());
                     None
                 }
             },
@@ -2064,8 +2782,52 @@ impl<'a, 'p> Body<'a, 'p> {
         }
     }
 
-    /// The type of a place; checks indices. Root initialization is the caller's concern.
-    fn place_ty(&mut self, s: &Stmt, pl: &Place, st: &Init, allow_index: bool) -> Option<Ty> {
+    /// The type of a place, without diagnostics (`None` when ill-typed).
+    fn ty_of_place(&self, pl: &Place) -> Option<Ty> {
+        let mut cur = Cur::Ty(self.decl(pl.local)?.ty.clone());
+        for pr in &pl.proj {
+            cur = match (pr, cur) {
+                (Proj::Field(i), Cur::Payload(fs)) => Cur::Ty(fs.get(*i as usize)?.clone()),
+                (Proj::Field(i), Cur::Ty(t)) => match self.v.strip(&t) {
+                    Ty::Struct(id) => Cur::Ty(self.v.struct_def(*id)?.fields.get(*i as usize)?.ty.clone()),
+                    _ => return None,
+                },
+                (Proj::Index(_), Cur::Ty(t)) => match self.v.strip(&t) {
+                    Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e) => Cur::Ty((**e).clone()),
+                    _ => return None,
+                },
+                (Proj::Range(..), Cur::Ty(t)) => match self.v.strip(&t) {
+                    Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e) => Cur::Ty(Ty::Slice(e.clone())),
+                    _ => return None,
+                },
+                (Proj::Deref, Cur::Ty(t)) => match self.v.strip(&t) {
+                    Ty::Box(e) | Ty::Shared(e) => Cur::Ty((**e).clone()),
+                    _ => return None,
+                },
+                (Proj::Variant(k), Cur::Ty(t)) => Cur::Payload(self.v.payload_of(&t, *k)?),
+                _ => return None,
+            };
+        }
+        match cur {
+            Cur::Ty(t) => Some(t),
+            Cur::Payload(_) => None,
+        }
+    }
+
+    /// [0.2] Whether the place passes through a `Deref` of a `Shared` (a read-only path).
+    fn through_shared(&self, pl: &Place) -> bool {
+        (0..pl.proj.len()).any(|k| {
+            pl.proj[k] == Proj::Deref
+                && matches!(
+                    self.ty_of_place(&Place { local: pl.local, proj: pl.proj[..k].to_vec() }).as_ref().map(|t| self.v.strip(t).clone()),
+                    Some(Ty::Shared(_))
+                )
+        })
+    }
+
+    /// The type of a place; checks projections, checked indices and ranges and variant
+    /// provenance. Root initialization is the caller's concern.
+    fn place_ty(&mut self, s: &Stmt, pl: &Place, st: &Init) -> Option<Ty> {
         let Some(d) = self.decl(pl.local) else {
             self.serr(E_STRUCTURE, s, format!("place root #{} does not exist", pl.local.0));
             return None;
@@ -2073,35 +2835,49 @@ impl<'a, 'p> Body<'a, 'p> {
         if d.ghost {
             self.serr(E_GHOST, s, format!("place root {} is a ghost local", self.lname(pl.local)));
         }
-        let mut cur = d.ty.clone();
+        let mut cur = Cur::Ty(d.ty.clone());
         for (k, pr) in pl.proj.iter().enumerate() {
+            let prefix = Place { local: pl.local, proj: pl.proj[..k].to_vec() };
+            let t = match cur {
+                Cur::Payload(fs) => {
+                    let Proj::Field(i) = pr else {
+                        self.serr(E_EXEC_TYPING, s, "a `Variant` projection must be followed by a `Field` projection".into());
+                        return None;
+                    };
+                    match fs.get(*i as usize) {
+                        Some(t) => {
+                            cur = Cur::Ty(t.clone());
+                            continue;
+                        }
+                        None => {
+                            self.serr(E_EXEC_TYPING, s, format!("payload field {i} does not exist"));
+                            return None;
+                        }
+                    }
+                }
+                Cur::Ty(t) => t,
+            };
+            let base = self.v.strip(&t).clone();
             match pr {
                 Proj::Field(i) => {
-                    let ft = match &cur {
+                    let ft = match &base {
                         Ty::Struct(id) => self.v.struct_def(*id).and_then(|sd| sd.fields.get(*i as usize)).map(|f| f.ty.clone()),
                         _ => None,
                     };
                     match ft {
-                        Some(t) => cur = t,
+                        Some(t) => cur = Cur::Ty(t),
                         None => {
-                            let t = self.v.ty_s(&cur);
+                            let t = self.v.ty_s(&t);
                             self.serr(E_EXEC_TYPING, s, format!("field {i} of a value of type `{t}`"));
                             return None;
                         }
                     }
                 }
                 Proj::Index(l) => {
-                    if !allow_index {
-                        self.serr(E_LOANS, s, "an element is not a borrowable or measurable place in 0.1".into());
-                        return None;
-                    }
-                    if k + 1 != pl.proj.len() {
-                        self.serr(E_EXEC_TYPING, s, "an index projection must be the last projection".into());
-                    }
-                    let elem = match &cur {
-                        Ty::Array(t, _) | Ty::Slice(t) => (**t).clone(),
+                    let elem = match &base {
+                        Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e) => (**e).clone(),
                         _ => {
-                            let t = self.v.ty_s(&cur);
+                            let t = self.v.ty_s(&t);
                             self.serr(E_EXEC_TYPING, s, format!("index into a value of type `{t}`"));
                             return None;
                         }
@@ -2121,42 +2897,114 @@ impl<'a, 'p> Body<'a, 'p> {
                             let checked = match &self.func {
                                 Some((_, _, inits)) => {
                                     let by = &inits[l.index()];
-                                    !by.is_empty() && by.iter().all(|b| matches!(b, InitBy::BoundsCheck(p)
-                                        if p.local == pl.local && p.proj == pl.proj[..k]))
+                                    !by.is_empty() && by.iter().all(|b| matches!(b, InitBy::BoundsCheck(p) if *p == prefix))
                                 }
                                 None => false,
                             };
                             if !checked {
-                                let prefix = Place { local: pl.local, proj: pl.proj[..k].to_vec() };
-                                let pp = pretty::place(self.p(), self.locals, &prefix);
+                                let pp = self.pname(&prefix);
                                 self.serr(E_BOUNDS, s, format!("index {} is not a checked index for `{pp}` (it must be bound only by `BoundsCheck` statements of exactly that place)", self.lname(*l)));
+                            } else if matches!(base, Ty::Vec(_)) && !st.vec_lens.contains(&prefix) {
+                                let pp = self.pname(&prefix);
+                                self.serr(E_BOUNDS, s, format!("the length of `{pp}` may have changed since the bounds check of index {}", self.lname(*l)));
                             }
                         }
                     }
-                    cur = elem;
+                    cur = Cur::Ty(elem);
                 }
-                Proj::Deref => {
-                    self.serr(E_EXEC_TYPING, s, "a `Deref` projection: not supported in 0.1".into());
-                    return None;
+                Proj::Range(lo, hi) => {
+                    let elem = match &base {
+                        Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e) => e.clone(),
+                        _ => {
+                            let t = self.v.ty_s(&t);
+                            self.serr(E_RANGE_PROVENANCE, s, format!("a range of a value of type `{t}`"));
+                            return None;
+                        }
+                    };
+                    if k + 1 != pl.proj.len() {
+                        self.serr(E_RANGE_PROVENANCE, s, "a range projection must be the last projection".into());
+                    }
+                    for end in [*lo, *hi] {
+                        match self.decl(end) {
+                            None => {
+                                self.serr(E_STRUCTURE, s, format!("range end local #{} does not exist", end.0));
+                                return None;
+                            }
+                            Some(ld) => {
+                                if ld.ty != Ty::Int(IntTy::Usize) {
+                                    self.serr(E_EXEC_TYPING, s, format!("range end {} is not a usize", self.lname(end)));
+                                }
+                                if !Self::is_init(st, end) {
+                                    self.serr(E_INIT, s, format!("range end {} is not definitely initialized", self.lname(end)));
+                                }
+                            }
+                        }
+                    }
+                    let checked = match &self.func {
+                        Some((_, _, inits)) => [*lo, *hi].iter().all(|e| {
+                            let by = &inits[e.index()];
+                            !by.is_empty() && by.iter().all(|b| matches!(b, InitBy::RangeEnd(p, a, z) if *p == prefix && a == lo && z == hi))
+                        }),
+                        None => false,
+                    };
+                    if !checked {
+                        let pp = self.pname(&prefix);
+                        self.serr(E_RANGE_PROVENANCE, s, format!("{}..{} are not the checked ends of one `RangeCheck` of exactly `{pp}`", self.lname(*lo), self.lname(*hi)));
+                    } else if matches!(base, Ty::Vec(_)) && !st.vec_lens.contains(&prefix) {
+                        let pp = self.pname(&prefix);
+                        self.serr(E_RANGE_PROVENANCE, s, format!("the length of `{pp}` may have changed since its range check"));
+                    }
+                    cur = Cur::Ty(Ty::Slice(elem));
                 }
-                Proj::Variant(_) => {
-                    self.serr(E_VARIANT_PROVENANCE, s, "a `Variant` projection: not supported in 0.1".into());
-                    return None;
-                }
-                Proj::Range(..) => {
-                    self.serr(E_RANGE_PROVENANCE, s, "a `Range` projection: not supported in 0.1".into());
-                    return None;
+                Proj::Deref => match &base {
+                    Ty::Box(e) | Ty::Shared(e) => cur = Cur::Ty((**e).clone()),
+                    _ => {
+                        let t = self.v.ty_s(&t);
+                        self.serr(E_EXEC_TYPING, s, format!("`Deref` of a value of type `{t}` (only `Box` and `Shared` are dereferenced)"));
+                        return None;
+                    }
+                },
+                Proj::Variant(vk) => {
+                    let Some(fields) = self.v.payload_of(&t, *vk) else {
+                        let t = self.v.ty_s(&t);
+                        self.serr(E_VARIANT_PROVENANCE, s, format!("variant {vk} of a value of type `{t}`"));
+                        return None;
+                    };
+                    if !st.variants.contains(&(prefix.clone(), *vk)) {
+                        let pp = self.pname(&prefix);
+                        self.serr(E_VARIANT_PROVENANCE, s, format!("no `VariantCheck` of `{pp}` for variant {vk} dominates this projection (or the place was written since)"));
+                    }
+                    if k + 1 == pl.proj.len() {
+                        self.serr(E_EXEC_TYPING, s, "a `Variant` projection must be followed by a `Field` projection".into());
+                        return None;
+                    }
+                    cur = Cur::Payload(fields);
                 }
             }
         }
-        Some(cur)
+        match cur {
+            Cur::Ty(t) => Some(t),
+            Cur::Payload(_) => None,
+        }
+    }
+
+    /// A place that is read, lent or dropped: its root is definitely initialised and no part
+    /// of it was dropped.
+    fn place_init(&mut self, s: &Stmt, pl: &Place, st: &Init, code: &str) {
+        if self.decl(pl.local).is_none() {
+            return;
+        }
+        if !Self::is_init(st, pl.local) {
+            let n = self.lname(pl.local);
+            self.serr(code, s, format!("root {n} of the place is not definitely initialized"));
+        } else if let Some(h) = st.holes.iter().find(|h| path_rel(h, pl) != PathRel::Disjoint) {
+            let (a, b) = (self.pname(pl), self.pname(h));
+            self.serr(code, s, format!("`{a}` overlaps `{b}`, which was dropped"));
+        }
     }
 
     fn root_init(&mut self, s: &Stmt, pl: &Place, st: &Init) {
-        if self.decl(pl.local).is_some() && !Self::is_init(st, pl.local) {
-            let n = self.lname(pl.local);
-            self.serr(E_INIT, s, format!("root {n} of the place is not definitely initialized"));
-        }
+        self.place_init(s, pl, st, E_INIT);
     }
 
     fn writable(&self, l: LocalId) -> bool {
@@ -2164,6 +3012,43 @@ impl<'a, 'p> Body<'a, 'p> {
             Some(ParamMode::RefMut) => true,
             Some(_) => false,
             None => self.decl(l).is_some_and(|d| d.mutable && !d.ghost) && l.index() >= self.nparams,
+        }
+    }
+
+    /// [0.2] Merge holes that cover every field of a struct into one hole, and a hole at the
+    /// root into an uninitialised local.
+    fn normalise_holes(&self, st: &mut Init, l: LocalId) {
+        loop {
+            if st.holes.iter().any(|h| h.local == l && h.proj.is_empty()) {
+                st.set(l, false);
+                return;
+            }
+            let mut merged = None;
+            for h in st.holes.iter().filter(|h| h.local == l) {
+                let Some((Proj::Field(_), parent)) = h.proj.split_last() else { continue };
+                let parent = Place { local: l, proj: parent.to_vec() };
+                let n = match self.ty_of_place(&parent).as_ref().map(|t| self.v.strip(t)) {
+                    Some(Ty::Struct(id)) => self.v.struct_def(*id).map_or(0, |sd| sd.fields.len()),
+                    _ => 0,
+                };
+                let all = n > 0
+                    && (0..n as u32).all(|i| {
+                        let mut f = parent.clone();
+                        f.proj.push(Proj::Field(i));
+                        st.holes.contains(&f)
+                    });
+                if all {
+                    merged = Some(parent);
+                    break;
+                }
+            }
+            match merged {
+                Some(parent) => {
+                    st.holes.retain(|h| !is_prefix(&parent, h));
+                    st.holes.push(parent);
+                }
+                None => return,
+            }
         }
     }
 
@@ -2176,10 +3061,9 @@ impl<'a, 'p> Body<'a, 'p> {
                 }
             }
             Rvalue::Coerce(o) => {
+                // [0.2] Refinements of any base, aggregates included (ch. 02 §11.4).
                 if let Some(t) = self.operand(s, o, st) {
-                    if !self.v.is_scalar(&t) || !self.v.is_scalar(dst) {
-                        self.serr(E_EXEC_TYPING, s, "a coercion between non-scalar types".into());
-                    } else if self.v.strip(&t) != self.v.strip(dst) {
+                    if self.v.strip(&t) != self.v.strip(dst) {
                         let (a, b) = (self.v.ty_s(&t), self.v.ty_s(dst));
                         self.serr(E_EXEC_TYPING, s, format!("a coercion from `{a}` to `{b}` changes the base type"));
                     } else if t == *dst {
@@ -2246,9 +3130,6 @@ impl<'a, 'p> Body<'a, 'p> {
                 }
             }
             Rvalue::Cast { arg, to, .. } => {
-                if to.is_wide() {
-                    self.serr(E_TYPE_FORMATION, s, format!("cast to {to}: 128-bit integers: not supported in 0.1"));
-                }
                 if let Some(t) = self.operand(s, arg, st) {
                     if !exact_int(&t) {
                         self.serr(E_EXEC_TYPING, s, "cast of a value that is not a machine integer".into());
@@ -2258,7 +3139,7 @@ impl<'a, 'p> Body<'a, 'p> {
             }
             Rvalue::Load(pl) => {
                 self.root_init(s, pl, st);
-                if let Some(t) = self.place_ty(s, pl, st, true) {
+                if let Some(t) = self.place_ty(s, pl, st) {
                     if !self.v.is_copy(&t) {
                         self.serr(E_EXEC_TYPING, s, "`Load` of a non-Copy component (a non-Copy value is read only by moving its whole local)".into());
                     }
@@ -2267,9 +3148,9 @@ impl<'a, 'p> Body<'a, 'p> {
             }
             Rvalue::Len(pl) => {
                 self.root_init(s, pl, st);
-                if let Some(t) = self.place_ty(s, pl, st, false) {
-                    if !matches!(t, Ty::Array(..) | Ty::Slice(_)) {
-                        self.serr(E_EXEC_TYPING, s, "`len` of a place that is not an array or slice".into());
+                if let Some(t) = self.place_ty(s, pl, st) {
+                    if !matches!(self.v.strip(&t), Ty::Array(..) | Ty::Slice(_) | Ty::Vec(_)) {
+                        self.serr(E_EXEC_TYPING, s, "`len` of a place that is not an array, slice or Vec".into());
                     }
                     self.mismatch(s, "the result", dst, &Ty::Int(IntTy::Usize));
                 }
@@ -2309,6 +3190,10 @@ impl<'a, 'p> Body<'a, 'p> {
                     Ty::Array(e, n) if n == len => {
                         if let Some(t) = t {
                             self.mismatch(s, "the element", &t, e);
+                            // A repeated element is copied `len` times.
+                            if *len != 1 && !self.v.is_copy(&t) {
+                                self.serr(E_EXEC_TYPING, s, "a repeat of a non-Copy element".into());
+                            }
                         }
                     }
                     _ => self.serr(E_EXEC_TYPING, s, "a repeat of the wrong length or into a non-array destination".into()),
@@ -2330,20 +3215,53 @@ impl<'a, 'p> Body<'a, 'p> {
                     self.serr(E_EXEC_TYPING, s, "`None` into a non-Option destination".into());
                 }
             }
-            Rvalue::Variant { fields, .. } if !fields.is_empty() => {
-                self.serr(E_EXEC_TYPING, s, "a variant with payload fields: not supported in 0.1".into())
-            }
-            Rvalue::Tag(_) => self.serr(E_VARIANT_PROVENANCE, s, "`Tag`: not supported in 0.1".into()),
-            Rvalue::Unbox(_) => self.serr(E_EXEC_TYPING, s, "`Unbox`: not supported in 0.1".into()),
-            Rvalue::Variant { ty, index, .. } => match self.v.enum_def(*ty) {
-                None => self.serr(E_EXEC_TYPING, s, format!("type #{} is not an enum", ty.0)),
-                Some(ed) => {
-                    if *index as usize >= ed.variants.len() {
-                        self.serr(E_EXEC_TYPING, s, format!("{} has no variant {index}", ed.name));
+            Rvalue::Variant { ty, index, fields } => {
+                let ftys: Vec<Option<Ty>> = fields.iter().map(|o| self.operand(s, o, st)).collect();
+                match self.v.enum_def(*ty) {
+                    None => self.serr(E_EXEC_TYPING, s, format!("type #{} is not an enum", ty.0)),
+                    Some(ed) => {
+                        if *index as usize >= ed.variants.len() {
+                            self.serr(E_EXEC_TYPING, s, format!("{} has no variant {index}", ed.name));
+                        } else if ed.payload(*index).len() != fields.len() {
+                            self.serr(E_EXEC_TYPING, s, format!("variant {index} of {} has {} payload fields, given {}", ed.name, ed.payload(*index).len(), fields.len()));
+                        } else {
+                            for (j, (t, ft)) in ftys.iter().zip(ed.payload(*index)).enumerate() {
+                                if let Some(t) = t {
+                                    self.mismatch(s, &format!("payload field {j}"), t, ft);
+                                }
+                            }
+                        }
+                        self.mismatch(s, "the result", dst, &Ty::Enum(*ty));
                     }
-                    self.mismatch(s, "the result", dst, &Ty::Enum(*ty));
                 }
-            },
+            }
+            Rvalue::Tag(pl) => {
+                self.root_init(s, pl, st);
+                if let Some(t) = self.place_ty(s, pl, st) {
+                    if self.v.variant_count(&t).is_none() {
+                        let ts = self.v.ty_s(&t);
+                        self.serr(E_VARIANT_PROVENANCE, s, format!("`Tag` of a place of type `{ts}`, which is not an enum or Option"));
+                    }
+                }
+                self.mismatch(s, "the tag", dst, &Ty::Int(IntTy::U32));
+            }
+            Rvalue::Unbox(o) => {
+                if !matches!(o, Operand::Move(_)) {
+                    self.serr(E_EXEC_TYPING, s, "`Unbox` takes a moved `Box` operand".into());
+                }
+                if let Some(t) = self.operand(s, o, st) {
+                    match &t {
+                        Ty::Box(inner) => {
+                            let inner = (**inner).clone();
+                            self.mismatch(s, "the unboxed value", &inner, dst);
+                        }
+                        _ => {
+                            let ts = self.v.ty_s(&t);
+                            self.serr(E_EXEC_TYPING, s, format!("`Unbox` of a value of type `{ts}`"));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2363,9 +3281,15 @@ impl<'a, 'p> Body<'a, 'p> {
                     self.mismatch(s, "the index", &t, &Ty::Int(IntTy::Usize));
                 }
                 self.root_init(s, place, &st);
-                if let Some(t) = self.place_ty(s, place, &st, false) {
-                    if !matches!(t, Ty::Array(..) | Ty::Slice(_)) {
-                        self.serr(E_BOUNDS, s, "a bounds check of a place that is not an array or slice".into());
+                if let Some(t) = self.place_ty(s, place, &st) {
+                    match self.v.strip(&t) {
+                        Ty::Array(..) | Ty::Slice(_) => {}
+                        Ty::Vec(_) => {
+                            if !st.vec_lens.contains(place) {
+                                st.vec_lens.push(place.clone());
+                            }
+                        }
+                        _ => self.serr(E_BOUNDS, s, "a bounds check of a place that is not an array, slice or Vec".into()),
                     }
                 }
                 if let Some(t) = self.fresh_dst(s, *dst, &st, "checked index") {
@@ -2377,15 +3301,50 @@ impl<'a, 'p> Body<'a, 'p> {
                 Self::set_init(&mut st, *dst, true);
                 Some(st)
             }
+            StmtKind::RangeCheck { place, lo, hi, lo_dst, hi_dst } => {
+                for o in [lo, hi] {
+                    if let Some(t) = self.operand(s, o, &mut st) {
+                        self.mismatch(s, "a range end", &t, &Ty::Int(IntTy::Usize));
+                    }
+                }
+                self.root_init(s, place, &st);
+                if let Some(t) = self.place_ty(s, place, &st) {
+                    match self.v.strip(&t) {
+                        Ty::Array(..) | Ty::Slice(_) => {}
+                        Ty::Vec(_) => {
+                            if !st.vec_lens.contains(place) {
+                                st.vec_lens.push(place.clone());
+                            }
+                        }
+                        _ => self.serr(E_RANGE_PROVENANCE, s, "a range check of a place that is not an array, slice or Vec".into()),
+                    }
+                }
+                if lo_dst == hi_dst {
+                    self.serr(E_RANGE_PROVENANCE, s, "the two checked range ends are one local".into());
+                }
+                for d in [*lo_dst, *hi_dst] {
+                    if let Some(t) = self.fresh_dst(s, d, &st, "checked range end") {
+                        self.mismatch(s, "a checked range end", &t, &Ty::Int(IntTy::Usize));
+                        if self.decl(d).is_some_and(|x| x.mutable || !matches!(x.origin, LocalOrigin::Temp(_))) {
+                            self.serr(E_RANGE_PROVENANCE, s, "the destinations of a range check must be immutable temporaries".into());
+                        }
+                    }
+                    Self::set_init(&mut st, d, true);
+                }
+                Some(st)
+            }
             StmtKind::Assign { place, src } => {
                 let t = self.operand(s, src, &mut st);
                 if self.decl(place.local).is_some() && !self.writable(place.local) {
                     let n = self.lname(place.local);
                     self.serr(E_WRITES, s, format!("{n} is not writable (a `mutable` local or a `&mut` parameter)"));
                 }
+                if self.through_shared(place) {
+                    self.serr(E_SHARED_WRITE, s, "an assignment through a `Deref` of `Shared` (shared values are read-only)".into());
+                }
                 if place.proj.is_empty() {
                     if let Some(d) = self.decl(place.local) {
-                        if matches!(d.ty, Ty::Slice(_)) {
+                        if matches!(self.v.strip(&d.ty), Ty::Slice(_)) {
                             self.serr(E_WRITES, s, "a whole slice is assigned".into());
                         }
                         if d.ghost {
@@ -2395,13 +3354,33 @@ impl<'a, 'p> Body<'a, 'p> {
                             let dt = d.ty.clone();
                             self.mismatch(s, "the stored value", t, &dt);
                         }
+                        if st.maybe(place.local) && self.owning(&d.ty) {
+                            let n = self.lname(place.local);
+                            self.serr(E_DROPS, s, format!("{n} may still hold a value that owns storage or is linear; it must be dropped or moved before it is overwritten"));
+                        }
                     }
                     Self::set_init(&mut st, place.local, true);
                 } else {
-                    self.root_init(s, place, &st);
-                    if let (Some(pt), Some(t)) = (self.place_ty(s, place, &st, true), t) {
-                        self.mismatch(s, "the stored value", &t, &pt);
+                    if !Self::is_init(&st, place.local) {
+                        let n = self.lname(place.local);
+                        self.serr(E_INIT, s, format!("root {n} of the place is not definitely initialized"));
                     }
+                    let pt = self.place_ty(s, place, &st);
+                    if let (Some(pt), Some(t)) = (&pt, &t) {
+                        self.mismatch(s, "the stored value", t, pt);
+                    }
+                    if let Some(h) = st.holes.iter().find(|h| h.proj.len() < place.proj.len() && is_prefix(h, place)).cloned() {
+                        let hn = self.pname(&h);
+                        self.serr(E_INIT, s, format!("a write into `{hn}`, which was dropped"));
+                    } else if let Some(k) = st.holes.iter().position(|h| h == place) {
+                        // Re-initialisation of a dropped place.
+                        st.holes.remove(k);
+                    } else if pt.as_ref().is_some_and(|pt| self.owning(pt)) {
+                        self.serr(E_DROPS, s, "an overwrite of an initialised place that owns storage or is linear (a `Drop` of the place must precede it)".into());
+                    } else {
+                        st.holes.retain(|h| !is_prefix(place, h));
+                    }
+                    st.clobber(place, false);
                 }
                 Some(st)
             }
@@ -2415,26 +3394,73 @@ impl<'a, 'p> Body<'a, 'p> {
                 join(a, b)
             }
             StmtKind::Switch { scrutinee, arms } => {
+                let moved = matches!(scrutinee, Operand::Move(_));
                 let Some(t) = self.operand(s, scrutinee, &mut st) else { return Some(st) };
                 if self.quiet == 0 {
                     let pats: Vec<Pat> = arms.iter().map(|a| Pat::from(&a.pattern)).collect();
                     let item = format!("{}: `{}`", self.item, pretty::pretty_stmt(p, self.locals, s));
                     self.v.check_arms(&t, &pats, s.span, &item, false);
                 }
+                let linear = moved && self.v.is_linear(&t);
+                let option_payload = match self.v.strip(&t) {
+                    Ty::Option(e) => Some((**e).clone()),
+                    _ => None,
+                };
                 let mut out: Option<Init> = None;
-                for a in arms {
+                for (k, a) in arms.iter().enumerate() {
                     let mut arm = st.clone();
-                    if let Pattern::Some(Some(l)) = &a.pattern {
-                        if let Some(lt) = self.fresh_dst(s, *l, &arm, "pattern binder") {
-                            let payload = match self.v.strip(&t) {
-                                Ty::Option(e) => Some((**e).clone()),
-                                _ => None,
-                            };
-                            if let Some(e) = payload {
-                                self.mismatch(s, "the payload binder", &lt, &e);
+                    match &a.pattern {
+                        Pattern::Some(binder) => {
+                            if let Some(e) = &option_payload {
+                                if !self.v.is_copy(e) {
+                                    self.serr(E_PATTERNS, s, format!("arm {k}: `Some` patterns are the 0.1 spelling for Copy payloads; a non-Copy payload is matched with `Bind {{ variant: 1, .. }}`"));
+                                }
+                            }
+                            if let Some(l) = binder {
+                                if let Some(lt) = self.fresh_dst(s, *l, &arm, "pattern binder") {
+                                    if let Some(e) = &option_payload {
+                                        self.mismatch(s, "the payload binder", &lt, e);
+                                    }
+                                }
+                                Self::set_init(&mut arm, *l, true);
                             }
                         }
-                        Self::set_init(&mut arm, *l, true);
+                        Pattern::Bind { variant, binds } => {
+                            if option_payload.as_ref().is_some_and(|e| *variant != 1 || self.v.is_copy(e)) {
+                                self.serr(E_PATTERNS, s, format!("arm {k}: an Option is matched with `None`, `Some` (Copy payload) or `Bind {{ variant: 1, .. }}` (non-Copy payload)"));
+                            }
+                            match self.v.payload_of(&t, *variant) {
+                                Some(fields) if fields.len() == binds.len() => {
+                                    for (j, (b, ft)) in binds.iter().zip(&fields).enumerate() {
+                                        match b {
+                                            Some(l) => {
+                                                if let Some(lt) = self.fresh_dst(s, *l, &arm, "pattern binder") {
+                                                    self.mismatch(s, &format!("binder {j}"), &lt, ft);
+                                                }
+                                                Self::set_init(&mut arm, *l, true);
+                                            }
+                                            None if moved && self.v.is_linear(ft) => {
+                                                self.serr(E_DROPS, s, format!("arm {k}: payload field {j} is linear and would be dropped (it needs a binder)"));
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let ts = self.v.ty_s(&t);
+                                    self.serr(E_PATTERNS, s, format!("arm {k}: a binding pattern on variant {variant} with {} slots does not fit a scrutinee of type `{ts}`", binds.len()));
+                                }
+                            }
+                        }
+                        Pattern::Variant(v) if linear => {
+                            if self.v.payload_of(&t, *v).is_some_and(|fs| fs.iter().any(|f| self.v.is_linear(f))) {
+                                self.serr(E_DROPS, s, format!("arm {k}: the linear payload of variant {v} would be dropped"));
+                            }
+                        }
+                        Pattern::Wildcard if linear => {
+                            self.serr(E_DROPS, s, format!("arm {k}: a wildcard arm would drop a linear scrutinee"));
+                        }
+                        _ => {}
                     }
                     let end = self.block(&a.body, arm);
                     out = join(out, end);
@@ -2442,23 +3468,17 @@ impl<'a, 'p> Body<'a, 'p> {
                 out
             }
             StmtKind::While { head, cond, invariants, decreases, body, .. } => {
-                if decreases.is_empty() {
+                let partial = self.func.as_ref().is_some_and(|(_, f, _)| f.partial);
+                if decreases.is_empty() && !partial {
                     self.serr(E_LOOPS, s, "a loop without `decreases`".into());
                 }
+                self.loops.push(LoopFrame { in_head: false, breaks: None, conts: None });
                 let mut pre = st.clone();
                 self.quiet += 1;
-                for _ in 0..=self.locals.len() + 1 {
-                    let after_head = self.block(head, pre.clone());
-                    let back = match after_head {
-                        Some(h) => {
-                            let mut h = h;
-                            let _ = self.operand(s, cond, &mut h);
-                            self.block(body, h)
-                        }
-                        None => None,
-                    };
+                for _ in 0..self.fix_cap {
+                    let (_, back) = self.loop_round(s, head, cond, body, &pre);
                     let next = match back {
-                        Some(b) => pre.iter().zip(&b).map(|(x, y)| *x && *y).collect(),
+                        Some(b) => pre.merge(&b),
                         None => pre.clone(),
                     };
                     if next == pre {
@@ -2476,19 +3496,9 @@ impl<'a, 'p> Body<'a, 'p> {
                         self.serr(E_SPEC_TYPING, s, "a loop measure component is not an int".into());
                     }
                 }
-                let Some(mut h) = self.block(head, pre) else {
-                    // No normal successor of the head: no condition read, body, back edge or
-                    // continuation.
-                    if !body.is_empty() || *cond != Operand::Const(ConstVal::Bool(false)) {
-                        self.serr(E_LOOPS, s, "the head never completes normally, so the body must be empty and the condition `Const(Bool(false))`".into());
-                    }
-                    return None;
-                };
-                if let Some(t) = self.operand(s, cond, &mut h) {
-                    self.mismatch(s, "the loop condition", &t, &Ty::Bool);
-                }
-                let _ = self.block(body, h.clone());
-                Some(h)
+                let (exit, _) = self.loop_round(s, head, cond, body, &pre);
+                self.loops.pop();
+                exit
             }
             StmtKind::Return { value } => {
                 let ret = self.func.as_ref().map(|(_, f, _)| f.ret.clone()).unwrap_or(Ty::Unit);
@@ -2509,6 +3519,7 @@ impl<'a, 'p> Body<'a, 'p> {
                         }
                     }
                 }
+                self.return_rule(s, &st);
                 None
             }
             StmtKind::Unreachable => None,
@@ -2517,34 +3528,190 @@ impl<'a, 'p> Body<'a, 'p> {
                 self.ghost(k, s.span, &mut st, &mut Vec::new(), true);
                 Some(st)
             }
-            StmtKind::Break { .. } | StmtKind::Continue { .. } => {
-                self.serr(E_LOOP_DEPTH, s, "`Break` and `Continue`: not supported in 0.1".into());
+            StmtKind::Break { depth } | StmtKind::Continue { depth } => {
+                let is_break = matches!(s.kind, StmtKind::Break { .. });
+                let n = self.loops.len();
+                if *depth as usize >= n {
+                    self.serr(E_LOOP_DEPTH, s, format!("depth {depth} does not name an enclosing loop of this body ({n} enclosing)"));
+                    return None;
+                }
+                let idx = n - 1 - *depth as usize;
+                if self.loops[idx].in_head {
+                    self.serr(E_LOOP_DEPTH, s, format!("depth {depth} names a loop from inside that loop's head"));
+                    return None;
+                }
+                let frame = &mut self.loops[idx];
+                if is_break {
+                    frame.breaks = join(frame.breaks.take(), Some(st));
+                } else {
+                    frame.conts = join(frame.conts.take(), Some(st));
+                }
                 None
             }
-            StmtKind::VariantCheck { .. } => {
-                self.serr(E_VARIANT_PROVENANCE, s, "`VariantCheck`: not supported in 0.1".into());
+            StmtKind::VariantCheck { place, variant } => {
+                self.root_init(s, place, &st);
+                if let Some(t) = self.place_ty(s, place, &st) {
+                    match self.v.variant_count(&t) {
+                        None => {
+                            let ts = self.v.ty_s(&t);
+                            self.serr(E_VARIANT_PROVENANCE, s, format!("a `VariantCheck` of a place of type `{ts}`, which is not an enum or Option"));
+                        }
+                        Some(n) if *variant as usize >= n => {
+                            self.serr(E_VARIANT_PROVENANCE, s, format!("variant {variant} does not exist ({n} variants)"));
+                        }
+                        Some(_) => {
+                            let fact = (place.clone(), *variant);
+                            if !st.variants.contains(&fact) {
+                                st.variants.push(fact);
+                            }
+                        }
+                    }
+                }
                 Some(st)
             }
-            StmtKind::RangeCheck { .. } => {
-                self.serr(E_RANGE_PROVENANCE, s, "`RangeCheck`: not supported in 0.1".into());
+            StmtKind::Drop { place } => {
+                self.drop_stmt(s, place, &mut st);
                 Some(st)
             }
-            StmtKind::Drop { .. } => {
-                self.serr(E_DROPS, s, "`Drop`: not supported in 0.1".into());
-                Some(st)
+            StmtKind::Spawn { dst, callee, args } => self.spawn(s, *dst, *callee, args, st),
+            StmtKind::WithLock { dst, mutex, callee, args } => self.with_lock(s, *dst, mutex, *callee, args, st),
+        }
+    }
+
+    /// One pass over a loop from the state `pre` at its head: the state after the loop (the
+    /// head's exit when the condition is false, joined with every `break` to it) and the
+    /// state at the back edge (the end of the body joined with every `continue` to it).
+    fn loop_round(&mut self, s: &Stmt, head: &[Stmt], cond: &Operand, body: &[Stmt], pre: &Init) -> (Option<Init>, Option<Init>) {
+        let top = self.loops.len() - 1;
+        self.loops[top] = LoopFrame { in_head: true, breaks: None, conts: None };
+        let after_head = self.block(head, pre.clone());
+        self.loops[top].in_head = false;
+        let Some(mut h) = after_head else {
+            // No normal successor of the head: no condition read, body, back edge or
+            // continuation.
+            if !body.is_empty() || *cond != Operand::Const(ConstVal::Bool(false)) {
+                self.serr(E_LOOPS, s, "the head never completes normally, so the body must be empty and the condition `Const(Bool(false))`".into());
             }
-            StmtKind::Spawn { .. } | StmtKind::WithLock { .. } => {
-                self.serr(E_TASKS, s, "`Spawn` and `WithLock`: not supported in 0.1".into());
-                Some(st)
+            let f = &mut self.loops[top];
+            return (f.breaks.take(), f.conts.take());
+        };
+        if let Some(t) = self.operand(s, cond, &mut h) {
+            self.mismatch(s, "the loop condition", &t, &Ty::Bool);
+        }
+        let end = self.block(body, h.clone());
+        let f = &mut self.loops[top];
+        let back = join(end, f.conts.take());
+        let exit = join(Some(h), f.breaks.take());
+        (exit, back)
+    }
+
+    /// [0.2] At `Return` (E0923): every owning or linear local other than the returned one
+    /// is uninitialised on every path, and every `&mut` parameter is whole.
+    fn return_rule(&mut self, s: &Stmt, st: &Init) {
+        if self.func.is_none() {
+            return;
+        }
+        for (i, d) in self.locals.iter().enumerate() {
+            let l = LocalId(i as u32);
+            if d.ghost {
+                continue;
+            }
+            match self.mode(l) {
+                Some(ParamMode::RefMut) => {
+                    if !st.full(l) {
+                        let n = self.lname(l);
+                        self.serr(E_DROPS, s, format!("`&mut` parameter {n} is not fully initialised at `Return` (a dropped part was not refilled)"));
+                    }
+                }
+                Some(ParamMode::Ref) | Some(ParamMode::Ghost) => {}
+                Some(ParamMode::Value) | None => {
+                    if st.maybe(l) && self.owning(&d.ty) {
+                        let n = self.lname(l);
+                        let what = if self.v.is_linear(&d.ty) { "linear local" } else { "local" };
+                        self.serr(E_DROPS, s, format!("{what} {n} may still be initialised at `Return` (it must be moved or dropped on every path)"));
+                    }
+                }
             }
         }
     }
 
-    fn loan(&mut self, s: &Stmt, pl: &Place, pre: &Init, shared: bool, formal: &Ty, k: usize) {
-        if pl.proj.iter().any(|x| matches!(x, Proj::Index(_))) {
-            self.serr(E_LOANS, s, format!("argument {k}: an element is not a borrowable place in 0.1"));
+    /// [0.2] `Drop { place }` (E0923, E0927).
+    fn drop_stmt(&mut self, s: &Stmt, place: &Place, st: &mut Init) {
+        let Some(d) = self.decl(place.local) else {
+            self.serr(E_STRUCTURE, s, format!("place root #{} does not exist", place.local.0));
+            return;
+        };
+        if d.ghost {
+            self.serr(E_GHOST, s, "a `Drop` of a ghost local".into());
             return;
         }
+        if self.mode(place.local) == Some(ParamMode::Ref) {
+            self.serr(E_DROPS, s, "a `Drop` behind a shared loan".into());
+        }
+        if self.through_shared(place) {
+            self.serr(E_SHARED_WRITE, s, "a `Drop` through a `Deref` of `Shared` (shared values are read-only)".into());
+        }
+        self.place_init(s, place, st, E_DROPS);
+        if let Some(t) = self.place_ty(s, place, st) {
+            if self.v.is_linear(&t) {
+                self.serr(E_DROPS, s, "a linear value is never dropped (it must be moved)".into());
+            } else if self.v.is_copy(&t) {
+                self.serr(E_DROPS, s, "a `Drop` of a Copy place (only affine values are dropped)".into());
+            }
+        }
+        if place.proj.is_empty() {
+            Self::set_init(st, place.local, false);
+        } else {
+            st.holes.retain(|h| !is_prefix(place, h));
+            st.holes.push(place.clone());
+            st.clobber(place, false);
+            self.normalise_holes(st, place.local);
+        }
+    }
+
+    /// The bases along the refinement chain of `t` (not `t` itself).
+    fn ref_chain(&self, t: &Ty) -> Vec<Ty> {
+        let mut out = Vec::new();
+        let mut cur = t;
+        for _ in 0..=self.p().types.len() {
+            match cur {
+                Ty::Refined(id) => match self.v.def(*id) {
+                    Some(TypeDef::Refine(r)) => {
+                        cur = &r.base;
+                        out.push(cur.clone());
+                    }
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// Whether a place of type `t` may be lent at a reference formal of referent type
+    /// `formal`: exactly; an array or [0.2] a `Vec` at a slice of its element type
+    /// (unsizing); and for a shared loan also after weakening `t` along its refinement chain
+    /// or [0.2] at a refinement of the formal's base (Ukehi raises the `refinement`
+    /// obligation, ch. 04 §9.4: `&str` from `&[u8]`).
+    fn loan_fits(&self, t: &Ty, formal: &Ty, shared: bool) -> bool {
+        let unsize = |t: &Ty| match t {
+            Ty::Array(e, _) | Ty::Vec(e) => Some(Ty::Slice(e.clone())),
+            _ => None,
+        };
+        let mut place_side = vec![t.clone()];
+        if shared {
+            place_side.extend(self.ref_chain(t));
+        }
+        let unsized_: Vec<Ty> = place_side.iter().filter_map(unsize).collect();
+        place_side.extend(unsized_);
+        let mut formal_side = vec![formal.clone()];
+        if shared {
+            formal_side.extend(self.ref_chain(formal));
+        }
+        place_side.iter().any(|x| formal_side.contains(x))
+    }
+
+    fn loan(&mut self, s: &Stmt, pl: &Place, pre: &Init, shared: bool, formal: &Ty, k: usize) {
         let Some(d) = self.decl(pl.local) else {
             self.serr(E_STRUCTURE, s, format!("argument {k}: root #{} does not exist", pl.local.0));
             return;
@@ -2555,37 +3722,151 @@ impl<'a, 'p> Body<'a, 'p> {
         if !Self::is_init(pre, pl.local) {
             let n = self.lname(pl.local);
             self.serr(E_INIT, s, format!("argument {k}: lent root {n} is not definitely initialized"));
+        } else if let Some(h) = pre.holes.iter().find(|h| path_rel(h, pl) != PathRel::Disjoint) {
+            let hn = self.pname(h);
+            self.serr(E_INIT, s, format!("argument {k}: the lent place overlaps `{hn}`, which was dropped"));
         }
         if !shared && !self.writable(pl.local) {
             let n = self.lname(pl.local);
             self.serr(E_WRITES, s, format!("argument {k}: {n} is lent `&mut` but is not writable"));
         }
-        let Some(t) = self.place_ty(s, pl, pre, false) else { return };
-        let array_to_slice = matches!((&t, formal), (Ty::Array(a, _), Ty::Slice(b)) if a == b);
-        let ok = t == *formal || array_to_slice || (shared && {
-            // A shared loan may weaken a refined scalar to any type along its refinement chain.
-            let mut cur = &t;
-            let mut found = false;
-            for _ in 0..=self.p().types.len() {
-                match cur {
-                    Ty::Refined(id) => match self.v.def(*id) {
-                        Some(TypeDef::Refine(r)) => {
-                            cur = &r.base;
-                            if cur == formal {
-                                found = true;
-                                break;
-                            }
+        if !shared && self.through_shared(pl) {
+            self.serr(E_SHARED_WRITE, s, format!("argument {k}: an exclusive loan through a `Deref` of `Shared` (shared values are read-only)"));
+        }
+        let Some(t) = self.place_ty(s, pl, pre) else { return };
+        if !self.loan_fits(&t, formal, shared) {
+            let (a, b) = (self.v.ty_s(&t), self.v.ty_s(formal));
+            self.serr(E_LOANS, s, format!("argument {k}: a place of type `{a}` is lent where the referent type is `{b}`{}", if shared { "" } else { " (a `&mut` referent must have exactly the formal type, or be unsized to it)" }));
+        }
+    }
+
+    /// The executable arguments of a call or `WithLock` against the formals `params` of
+    /// `target`: modes, types and loans. Records each argument's occurrence and each
+    /// exclusive loan (with whether its formal is a slice, which keeps a `Vec`'s length).
+    #[allow(clippy::too_many_arguments)]
+    fn lend_args(
+        &mut self,
+        s: &Stmt,
+        target: &'p Func,
+        params: &[&'p Param],
+        args: &[Arg],
+        st: &mut Init,
+        pre: &Init,
+        occ: &mut Vec<(Place, Occ)>,
+        muts: &mut Vec<(Place, bool)>,
+    ) {
+        let p = self.p();
+        let has_io = self.func.as_ref().is_some_and(|(_, f, _)| f.effects.contains(&Effect::Io));
+        for (k, (a, prm)) in args.iter().zip(params).enumerate() {
+            let Some(formal) = target.locals.get(prm.local.index()).map(|d| d.ty.clone()) else { continue };
+            match (prm.mode, a) {
+                (ParamMode::Value, Arg::Value(o)) => {
+                    if let Some(t) = self.operand(s, o, st) {
+                        self.mismatch(s, &format!("argument {k}"), &t, &formal);
+                    }
+                    match o {
+                        Operand::Copy(l) => occ.push((Place::local(*l), Occ::Read)),
+                        Operand::Move(l) => occ.push((Place::local(*l), Occ::Move)),
+                        Operand::Const(_) => {}
+                    }
+                }
+                (ParamMode::RefMut, Arg::Scratch(n)) => {
+                    if *n == 0 || *n > MAX_SCRATCH_BYTES || formal != Ty::Slice(Box::new(Ty::Int(IntTy::U8))) {
+                        self.serr(E_STRUCTURE, s, "invalid call-scoped byte workspace".into());
+                    }
+                    if target.intrinsic.is_some() {
+                        self.serr(E_STRUCTURE, s, "scratch workspaces require an ordinary function".into());
+                    }
+                    if !has_io {
+                        self.serr(E_EFFECTS, s, "scratch_bytes requires the io effect".into());
+                    }
+                }
+                (ParamMode::Ref, Arg::Shared(pl)) => {
+                    self.loan(s, pl, pre, true, &formal, k);
+                    occ.push((pl.clone(), Occ::Shared));
+                }
+                (ParamMode::RefMut, Arg::Mut(pl)) => {
+                    self.loan(s, pl, pre, false, &formal, k);
+                    occ.push((pl.clone(), Occ::Mut));
+                    muts.push((pl.clone(), matches!(self.v.strip(&formal), Ty::Slice(_))));
+                }
+                (ParamMode::Ref, Arg::Const(n)) => match p.consts.get(*n as usize) {
+                    None => self.serr(E_STRUCTURE, s, format!("argument {k}: constant #{n} does not exist")),
+                    Some(c) => {
+                        if !self.loan_fits(&c.ty, &formal, true) {
+                            let (a, b) = (self.v.ty_s(&c.ty), self.v.ty_s(&formal));
+                            self.serr(E_LOANS, s, format!("argument {k}: constant {} of type `{a}` is lent where the referent type is `{b}`", c.name));
                         }
-                        _ => break,
-                    },
-                    _ => break,
+                    }
+                },
+                (mode, _) => {
+                    self.serr(E_LOANS, s, format!("argument {k} does not match the parameter mode {mode:?}"));
                 }
             }
-            found
-        });
-        if !ok {
-            let (a, b) = (self.v.ty_s(&t), self.v.ty_s(formal));
-            self.serr(E_LOANS, s, format!("argument {k}: a place of type `{a}` is lent where the referent type is `{b}`{}", if shared { "" } else { " (a `&mut` referent must have exactly the formal type)" }));
+        }
+    }
+
+    /// The loan rule of ch. 03 §6.2 (path-disjointness): two occurrences on one root, at
+    /// least one exclusive (`&mut` or a move), conflict unless their paths first differ at
+    /// distinct fields or variants. Two index or range steps of one container are left to
+    /// Ukehi's `disjoint` obligation.
+    fn conflicts(&mut self, s: &Stmt, occ: &[(Place, Occ)]) {
+        if self.quiet > 0 {
+            return;
+        }
+        let excl = |k: Occ| matches!(k, Occ::Mut | Occ::Move);
+        let mut reported = BTreeSet::new();
+        for i in 0..occ.len() {
+            for j in i + 1..occ.len() {
+                let ((a, ka), (b, kb)) = (&occ[i], &occ[j]);
+                if a.local != b.local || !(excl(*ka) || excl(*kb)) || reported.contains(&a.local) {
+                    continue;
+                }
+                if path_rel(a, b) == PathRel::Nested {
+                    reported.insert(a.local);
+                    let n = self.lname(a.local);
+                    let kinds: Vec<Occ> = occ.iter().filter(|(p, _)| p.local == a.local).map(|(_, k)| *k).collect();
+                    let (x, y) = (self.pname(a), self.pname(b));
+                    self.serr(E_LOANS, s, format!("{n} is lent `&mut` or moved and also occurs elsewhere in the same argument list ({kinds:?}; `{x}` and `{y}` overlap)"));
+                }
+            }
+        }
+    }
+
+    /// The destination of a call or `WithLock`.
+    fn call_dst(&mut self, s: &Stmt, dst: Option<LocalId>, target: &'p Func, occ: &[(Place, Occ)], st: &mut Init) {
+        match (dst, target.ret == Ty::Unit) {
+            (Some(d), false) => {
+                if let Some(t) = self.fresh_dst(s, d, st, "call destination") {
+                    let rt = target.ret.clone();
+                    self.mismatch(s, "the call destination", &t, &rt);
+                }
+                if let Some(decl) = self.decl(d) {
+                    if !matches!(decl.origin, LocalOrigin::Temp(_)) || decl.mutable {
+                        let n = self.lname(d);
+                        self.serr(E_LOCALS, s, format!("call destination {n} must be a fresh immutable temporary"));
+                    }
+                }
+                if occ.iter().any(|(l, _)| l.local == d) {
+                    let n = self.lname(d);
+                    self.serr(E_LOANS, s, format!("call destination {n} is the root of an argument of the same call"));
+                }
+                Self::set_init(st, d, true);
+            }
+            (None, true) => {}
+            (Some(_), true) => self.serr(E_EXEC_TYPING, s, format!("{} returns () but the call has a destination", target.name)),
+            (None, false) => self.serr(E_EXEC_TYPING, s, format!("{} returns a value but the call has no destination", target.name)),
+        }
+    }
+
+    /// The effects `need` must be contained in the current function's (E0909).
+    fn effects_contain(&mut self, s: &Stmt, need: &[Effect], why: &str) {
+        let Some((_, f, _)) = self.func else { return };
+        for e in need {
+            if !f.effects.contains(e) {
+                let (fname, e) = (f.name.to_string(), e.name());
+                self.serr(E_EFFECTS, s, format!("{why} uses `{e}`, not in the effects of {fname}"));
+            }
         }
     }
 
@@ -2601,11 +3882,9 @@ impl<'a, 'p> Body<'a, 'p> {
             if me == *fid {
                 self.calls_self = true;
             }
-            for e in &target.effects {
-                if !f.effects.contains(e) {
-                    let (fname, e) = (f.name.to_string(), e.name());
-                    self.serr(E_EFFECTS, s, format!("calls {} which uses `{e}`, not in the effects of {fname}", target.name));
-                }
+            self.effects_contain(s, &target.effects, &format!("calls {} which", target.name));
+            if !f.partial && target.partial {
+                self.serr(E_PARTIAL, s, format!("a total function calls the partial function {}", target.name));
             }
         }
         if target.intrinsic == Some(Intrinsic::PrintStr) {
@@ -2633,91 +3912,142 @@ impl<'a, 'p> Body<'a, 'p> {
             return Some(st);
         }
         let pre = st.clone();
-        let mut occ: Vec<(LocalId, Occ)> = Vec::new();
-        for (k, (a, prm)) in args.iter().zip(&value_params).enumerate() {
-            let Some(formal) = target.locals.get(prm.local.index()).map(|d| d.ty.clone()) else { continue };
-            match (prm.mode, a) {
-                (ParamMode::Value, Arg::Value(o)) => {
-                    if let Some(t) = self.operand(s, o, &mut st) {
-                        self.mismatch(s, &format!("argument {k}"), &t, &formal);
-                    }
-                    match o {
-                        Operand::Copy(l) => occ.push((*l, Occ::Read)),
-                        Operand::Move(l) => occ.push((*l, Occ::Move)),
-                        Operand::Const(_) => {}
-                    }
-                }
-                (ParamMode::RefMut, Arg::Scratch(n)) => {
-                    if *n == 0 || *n > MAX_SCRATCH_BYTES || formal != Ty::Slice(Box::new(Ty::Int(IntTy::U8))) {
-                        self.serr(E_STRUCTURE, s, "invalid call-scoped byte workspace".into());
-                    }
-                    if target.intrinsic.is_some() {
-                        self.serr(E_STRUCTURE, s, "scratch workspaces require an ordinary function".into());
-                    }
-                    if !current.is_some_and(|(_, f)| f.effects.contains(&Effect::Io)) {
-                        self.serr(E_EFFECTS, s, "scratch_bytes requires the io effect".into());
-                    }
-                }
-                (ParamMode::Ref, Arg::Shared(pl)) => {
-                    self.loan(s, pl, &pre, true, &formal, k);
-                    occ.push((pl.local, Occ::Shared));
-                }
-                (ParamMode::RefMut, Arg::Mut(pl)) => {
-                    self.loan(s, pl, &pre, false, &formal, k);
-                    occ.push((pl.local, Occ::Mut));
-                }
-                (_, Arg::Const(n)) => {
-                    self.serr(E_LOANS, s, format!("argument {k}: a loan of constant {n}: not supported in 0.1"));
-                }
-                (mode, _) => {
-                    self.serr(E_LOANS, s, format!("argument {k} does not match the parameter mode {mode:?}"));
-                }
-            }
-        }
+        let mut occ: Vec<(Place, Occ)> = Vec::new();
+        let mut muts: Vec<(Place, bool)> = Vec::new();
+        self.lend_args(s, target, &value_params, args, &mut st, &pre, &mut occ, &mut muts);
         for (g, prm) in ghost_args.iter().zip(&ghost_params) {
             if let Some(d) = target.locals.get(prm.local.index()) {
                 let t = d.ty.clone();
                 self.check_spec(g, &pre, &mut Vec::new(), Some(&t), "ghost argument");
             }
-            mentioned_outside_old(g, &mut |l| occ.push((l, Occ::Read)));
+            mentioned_outside_old(g, &mut |l| occ.push((Place::local(l), Occ::Read)));
         }
-        if self.quiet == 0 {
-            let mut roots: Vec<LocalId> = occ.iter().map(|(l, _)| *l).collect();
-            roots.dedup();
-            let mut done = BTreeSet::new();
-            for r in roots {
-                if !done.insert(r) {
-                    continue;
-                }
-                let kinds: Vec<Occ> = occ.iter().filter(|(l, _)| *l == r).map(|(_, k)| *k).collect();
-                if kinds.len() > 1 && kinds.iter().any(|k| matches!(k, Occ::Mut | Occ::Move)) {
-                    let n = self.lname(r);
-                    self.serr(E_LOANS, s, format!("{n} is lent `&mut` or moved and also occurs elsewhere in the same argument list ({kinds:?})"));
-                }
-            }
+        self.conflicts(s, &occ);
+        for (pl, elements_only) in &muts {
+            st.clobber(pl, *elements_only);
         }
-        match (dst, target.ret == Ty::Unit) {
-            (Some(d), false) => {
-                if let Some(t) = self.fresh_dst(s, d, &st, "call destination") {
-                    let rt = target.ret.clone();
-                    self.mismatch(s, "the call destination", &t, &rt);
-                }
-                if let Some(decl) = self.decl(d) {
-                    if !matches!(decl.origin, LocalOrigin::Temp(_)) || decl.mutable {
-                        let n = self.lname(d);
-                        self.serr(E_LOCALS, s, format!("call destination {n} must be a fresh immutable temporary"));
+        self.call_dst(s, dst, target, &occ, &mut st);
+        Some(st)
+    }
+
+    /// [0.2] `Spawn { dst, callee, args }` (E0924, E0909).
+    fn spawn(&mut self, s: &Stmt, dst: LocalId, callee: FnId, args: &[Operand], mut st: Init) -> Option<Init> {
+        let p = self.p();
+        let Some(target) = p.fns.get(callee.index()) else {
+            self.serr(E_STRUCTURE, s, format!("spawned fn #{} does not exist", callee.0));
+            return Some(st);
+        };
+        if target.intrinsic.is_some() {
+            self.serr(E_TASKS, s, format!("{} is an intrinsic; a task runs a function with a body", target.name));
+        }
+        if target.params.iter().any(|x| x.mode != ParamMode::Value) {
+            self.serr(E_TASKS, s, format!("every parameter of the spawned function {} must be a `Value` parameter", target.name));
+        }
+        let mut occ: Vec<(Place, Occ)> = Vec::new();
+        if args.len() != target.params.len() {
+            self.serr(E_TASKS, s, format!("{} takes {} arguments, given {}", target.name, target.params.len(), args.len()));
+        } else {
+            for (k, (o, prm)) in args.iter().zip(&target.params).enumerate() {
+                let formal = target.locals.get(prm.local.index()).map(|d| d.ty.clone());
+                if let (Some(t), Some(formal)) = (self.operand(s, o, &mut st), formal) {
+                    if t != formal {
+                        let (a, b) = (self.v.ty_s(&t), self.v.ty_s(&formal));
+                        self.serr(E_TASKS, s, format!("argument {k} has type `{a}`, the parameter `{b}`"));
                     }
                 }
-                if occ.iter().any(|(l, _)| *l == d) {
-                    let n = self.lname(d);
-                    self.serr(E_LOANS, s, format!("call destination {n} is the root of an argument of the same call"));
+                match o {
+                    Operand::Copy(l) => occ.push((Place::local(*l), Occ::Read)),
+                    Operand::Move(l) => occ.push((Place::local(*l), Occ::Move)),
+                    Operand::Const(_) => {}
                 }
-                Self::set_init(&mut st, d, true);
             }
-            (None, true) => {}
-            (Some(_), true) => self.serr(E_EXEC_TYPING, s, format!("{} returns () but the call has a destination", target.name)),
-            (None, false) => self.serr(E_EXEC_TYPING, s, format!("{} returns a value but the call has no destination", target.name)),
         }
+        self.conflicts(s, &occ);
+        let mut need = vec![Effect::Alloc, Effect::Thread];
+        need.extend(target.effects.iter().copied());
+        self.effects_contain(s, &need, &format!("spawning {}", target.name));
+        if let Some(t) = self.fresh_dst(s, dst, &st, "spawn destination") {
+            let want = Ty::Option(Box::new(Ty::Task(Box::new(target.ret.clone()))));
+            if t != want {
+                let (a, b) = (self.v.ty_s(&t), self.v.ty_s(&want));
+                self.serr(E_TASKS, s, format!("the spawn destination has type `{a}`, expected `{b}`"));
+            }
+        }
+        if let Some(decl) = self.decl(dst) {
+            if !matches!(decl.origin, LocalOrigin::Temp(_)) || decl.mutable {
+                let n = self.lname(dst);
+                self.serr(E_LOCALS, s, format!("spawn destination {n} must be a fresh immutable temporary"));
+            }
+        }
+        if occ.iter().any(|(l, _)| l.local == dst) {
+            let n = self.lname(dst);
+            self.serr(E_LOANS, s, format!("spawn destination {n} is an argument of the same statement"));
+        }
+        Self::set_init(&mut st, dst, true);
+        Some(st)
+    }
+
+    /// [0.2] `WithLock { dst, mutex, callee, args }` (E0924, E0909).
+    fn with_lock(&mut self, s: &Stmt, dst: Option<LocalId>, mutex: &Place, callee: FnId, args: &[Arg], mut st: Init) -> Option<Init> {
+        let p = self.p();
+        self.root_init(s, mutex, &st);
+        let content = match self.place_ty(s, mutex, &st) {
+            Some(t) => match self.v.strip(&t) {
+                Ty::Mutex(c) => Some((**c).clone()),
+                _ => {
+                    let ts = self.v.ty_s(&t);
+                    self.serr(E_TASKS, s, format!("the lock place has type `{ts}`, which is not a `Mutex`"));
+                    None
+                }
+            },
+            None => None,
+        };
+        let Some(target) = p.fns.get(callee.index()) else {
+            self.serr(E_STRUCTURE, s, format!("lock body fn #{} does not exist", callee.0));
+            return Some(st);
+        };
+        if target.intrinsic.is_some() {
+            self.serr(E_TASKS, s, format!("{} is an intrinsic; a lock body is a function with a body", target.name));
+        }
+        if target.partial {
+            self.serr(E_TASKS, s, format!("the lock body {} must be total", target.name));
+        }
+        if target.effects.iter().any(|e| *e != Effect::Alloc) {
+            self.serr(E_TASKS, s, format!("the effects of the lock body {} must be contained in {{alloc}}", target.name));
+        }
+        if target.params.iter().any(|x| x.mode == ParamMode::Ghost) {
+            self.serr(E_TASKS, s, format!("the lock body {} has ghost parameters", target.name));
+            return Some(st);
+        }
+        let params: Vec<&Param> = target.params.iter().collect();
+        match params.first() {
+            Some(first) if first.mode == ParamMode::RefMut => {
+                let formal = target.locals.get(first.local.index()).map(|d| d.ty.clone());
+                if let (Some(c), Some(formal)) = (&content, formal) {
+                    if *c != formal {
+                        let (a, b) = (self.v.ty_s(c), self.v.ty_s(&formal));
+                        self.serr(E_TASKS, s, format!("the lock content has type `{a}`, the first parameter of the lock body `&mut {b}`"));
+                    }
+                }
+            }
+            _ => self.serr(E_TASKS, s, format!("the first parameter of the lock body {} must be `&mut` of the lock content", target.name)),
+        }
+        if args.len() + 1 != params.len() {
+            self.serr(E_TASKS, s, format!("the lock body {} takes {} arguments after the content, given {}", target.name, params.len().saturating_sub(1), args.len()));
+            return Some(st);
+        }
+        let mut need = vec![Effect::Thread];
+        need.extend(target.effects.iter().copied());
+        self.effects_contain(s, &need, &format!("locking with {}", target.name));
+        let pre = st.clone();
+        let mut occ: Vec<(Place, Occ)> = vec![(mutex.clone(), Occ::Shared)];
+        let mut muts: Vec<(Place, bool)> = Vec::new();
+        self.lend_args(s, target, &params[1..], args, &mut st, &pre, &mut occ, &mut muts);
+        self.conflicts(s, &occ);
+        for (pl, elements_only) in &muts {
+            st.clobber(pl, *elements_only);
+        }
+        self.call_dst(s, dst, target, &occ, &mut st);
         Some(st)
     }
 
@@ -2752,7 +4082,8 @@ impl<'a, 'p> Body<'a, 'p> {
             GhostKind::AssertForall { binders, guard, prop, steps } => {
                 let depth = scope.len();
                 if self.quiet == 0 {
-                    let cx = self.spec_cx_owned(st);
+                    let full = st.full_vec();
+                    let cx = self.spec_cx_owned(&full);
                     let mut seen = std::mem::take(&mut self.seen);
                     for b in binders {
                         self.v.bind(&cx, b, true, scope, &mut seen, prop);
@@ -2827,14 +4158,24 @@ impl<'a, 'p> Body<'a, 'p> {
                 let mut out: Option<Init> = None;
                 for a in arms {
                     let depth = scope.len();
-                    if let SpecPattern::Some(Some(b)) = &a.pattern {
+                    if matches!(a.pattern, SpecPattern::Some(Some(_)) | SpecPattern::Bind { .. }) {
                         if self.quiet == 0 {
-                            let cx = self.spec_cx_owned(st);
+                            let full = st.full_vec();
+                            let cx = self.spec_cx_owned(&full);
                             let mut seen = std::mem::take(&mut self.seen);
                             self.v.spec_pattern(&cx, scrutinee, &a.pattern, scope, &mut seen, scrutinee);
                             self.seen = seen;
                         } else {
-                            scope.push((b.id, b.ty.clone()));
+                            match &a.pattern {
+                                SpecPattern::Some(Some(b)) => scope.push((b.id, b.ty.clone())),
+                                SpecPattern::Bind { binders, .. } => binders.iter().flatten().for_each(|b| scope.push((b.id, b.ty.clone()))),
+                                SpecPattern::Some(None)
+                                | SpecPattern::None
+                                | SpecPattern::Variant(_)
+                                | SpecPattern::Bool(_)
+                                | SpecPattern::Int(_)
+                                | SpecPattern::Wildcard => {}
+                            }
                         }
                     }
                     let mut arm = st.clone();
@@ -2849,7 +4190,7 @@ impl<'a, 'p> Body<'a, 'p> {
         }
     }
 
-    fn spec_cx_owned<'s>(&self, st: &'s Init) -> SpecCx<'s>
+    fn spec_cx_owned<'s>(&self, st: &'s [bool]) -> SpecCx<'s>
     where
         'p: 's,
         'a: 's,
@@ -2865,8 +4206,9 @@ fn mentioned_outside_old(e: &Spec, f: &mut dyn FnMut(LocalId)) {
     match &e.kind {
         SpecKind::Old(_) => {}
         SpecKind::Local(l) => f(*l),
+        // Every other node, including the 0.2 map, set, tag and capacity terms: its direct
+        // children through `collect_children` (an exhaustive match), skipping `Old` subtrees.
         _ => {
-            // Visit direct children only through the generic walker, skipping `Old` subtrees.
             let mut children: Vec<&Spec> = Vec::new();
             collect_children(e, &mut children);
             for c in children {

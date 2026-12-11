@@ -56,6 +56,53 @@ fn pretty_is_deterministic_and_covers_every_item() {
 }
 
 #[test]
+fn the_profile_01_gate_passes_0_1_samples_and_refuses_0_2_samples() {
+    use makoto_validate::validate::{require_profile_01, E_PROFILE_01};
+    for (name, p) in samples::all() {
+        require_profile_01(&p).unwrap_or_else(|ds| panic!("0.1 sample {name} refused by the gate: {ds:?}"));
+    }
+    for (name, p, _) in samples::all_02() {
+        validate(&p).unwrap_or_else(|ds| panic!("0.2 sample {name} is ill-formed: {ds:?}"));
+        let ds = require_profile_01(&p).expect_err(name);
+        for d in &ds {
+            assert_eq!(d.code, E_PROFILE_01, "{name}: {}", d.message);
+            assert!(d.message.ends_with(": not supported in 0.1"), "{name}: {}", d.message);
+        }
+    }
+    let ds = require_profile_01(&samples::threads()).unwrap_err();
+    let text: Vec<&str> = ds.iter().map(|d| d.message.as_str()).collect();
+    for needle in ["main::main: effect `thread`", "`Spawn`", "`WithLock`", "intrinsic Sync(TaskJoin)", "heap, lock, atomic and task types"] {
+        assert!(text.iter().any(|m| m.contains(needle)), "{needle} missing from {text:#?}");
+    }
+}
+
+#[test]
+fn samples_0_2_validate_print_and_round_trip() {
+    for (name, p, _) in samples::all_02() {
+        if let Err(ds) = validate(&p) {
+            let msgs: Vec<String> = ds.iter().map(|d| format!("{}: {}", d.code, d.message)).collect();
+            panic!("0.2 sample {name} is ill-formed:\n{}", msgs.join("\n"));
+        }
+        let a = pretty(&p);
+        assert_eq!(a, pretty(&p.clone()), "{name}");
+        for f in &p.fns {
+            assert!(a.contains(&f.name.to_string()), "{name}: {} missing", f.name);
+        }
+        let text = p.to_canonical_json().unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let back: makoto_core::Program = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, p, "{name}");
+        assert_eq!(back.digest().unwrap(), p.digest().unwrap());
+    }
+    let text = pretty(&samples::threads());
+    for needle in ["spawn main::double(21u8)", "with_lock main::bump(&mut lock %t", "@builtin::task_join<u8>"] {
+        assert!(text.contains(needle), "{needle} missing from\n{text}");
+    }
+    let text = pretty(&samples::tagged_union());
+    assert!(text.contains("variant_check(s#0 is main::Shape::Pair)"), "{text}");
+    assert!(text.contains("variant 2(a#"), "{text}");
+}
+
+#[test]
 fn samples_round_trip_through_canonical_json() {
     for (name, p) in samples::all() {
         let text = p.to_canonical_json().unwrap_or_else(|e| panic!("{name}: {e:?}"));

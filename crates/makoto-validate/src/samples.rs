@@ -14,6 +14,17 @@
 //! | [`factorial`] | direct self-recursion with `decreases` | `1\n120\n2432902008176640000\n` |
 //! | [`aggregates`] | structs, arrays (incl. length 0), `Option`, enums, `Move`, `&mut` write-back, a loop | see [`AGGREGATES_OUTPUT`] |
 //! | [`binary_op`], [`unary_op`], [`cast_op`] | one operation at one type, for boundary testing | none |
+//!
+//! The [0.2] samples, listed by [`all_02`] and not by [`all`], are complete binary packages
+//! that use the additions of `kotowari/03-core.md` §6:
+//!
+//! | Constructor | Contents | Output of `main` |
+//! | --- | --- | --- |
+//! | [`tagged_union`] | enum payloads, `Tag`, `VariantCheck`, `Variant` projections, `Bind` patterns (S2-4) | `0\n7\n5\n2\n` |
+//! | [`owned_values`] | `Vec` and `Box` records, `Vec` places, `Drop`, `Unbox` (S2-11) | `2\n4\n9\n` |
+//! | [`threads`] | `Spawn`, `task_join`, `WithLock`, mutex and atomic records (S2-14) | `42\n2\n8\n` |
+//! | [`shared_value`] | `Shared` records, a read through `Deref` (S2-21) | `5\n` |
+//! | [`loop_exits`] | partial functions, `Break`/`Continue`, `RangeCheck` with a range loan, a constant loan | `1\n2\n` |
 
 use crate::build::*;
 use makoto_core::*;
@@ -899,5 +910,427 @@ pub fn all() -> Vec<(&'static str, Program)> {
         ("faults", faults()),
         ("factorial", factorial()),
         ("aggregates", aggregates()),
+    ]
+}
+
+// ---- [0.2] samples ---------------------------------------------------------------------------
+//
+// Complete binary packages that use the 0.2 additions to Core (`kotowari/03-core.md` §6).
+// They are listed by [`all_02`], not by [`all`], so that consumers which handle only 0.1
+// Core keep iterating over [`all`] unchanged. Each comment gives the source, the Core is what
+// a front end is expected to produce, and each `*_OUTPUT` constant is the output of `main`.
+
+/// `print_uint(op as u64); println();` for an unsigned integer operand `op`.
+fn print_line(m: &mut FnBuilder, body: &mut Vec<Stmt>, pb: &ProgramBuilder, op: Operand) {
+    let w = m.temp(int(U64));
+    body.push(let_(w, cast(op, U64)));
+    body.push(call(None, pb.intrinsic(Intrinsic::PrintUint), vec![Arg::Value(copy(w))]));
+    body.push(call(None, pb.intrinsic(Intrinsic::Println), vec![]));
+}
+
+/// The output of `main` in [`tagged_union`].
+pub const TAGGED_UNION_OUTPUT: &[u8] = b"0\n7\n5\n2\n";
+
+/// [0.2] Enum payloads, `Tag`, `VariantCheck` and binding patterns (S2-4, Core part):
+///
+/// ```text
+/// enum Shape { Empty, Byte(u8), Pair(u8, u8) }
+///
+/// fn first(s: &Shape) -> u8 {
+///     match s { Shape::Byte(v) => *v, Shape::Pair(a, _) => *a, _ => 0 }
+/// }
+/// fn arity(s: Shape) -> u8 {
+///     match s { Shape::Empty => 0, Shape::Byte(_) => 1, Shape::Pair(a, _) => { let _ = a; 2 } }
+/// }
+/// fn main() uses io {
+///     print first(&Shape::Empty); print first(&Shape::Byte(7));      -> "0", "7"
+///     print first(&Shape::Pair(5, 9)); print arity(Shape::Pair(5, 9)) -> "5", "2"
+/// }
+/// ```
+///
+/// `first` matches through a loan: it switches on `tag(s)` and projects `s.<Byte>.0` after
+/// a `VariantCheck` at the head of the arm. `arity` matches a copied scrutinee with
+/// `Variant` and `Bind` patterns.
+pub fn tagged_union() -> Program {
+    let mut pb = ProgramBuilder::new("tagged_union");
+    let u8t = int(U8);
+    let shape = pb.add_payload_enum("main", "Shape", &[("Empty", vec![]), ("Byte", vec![u8t.clone()]), ("Pair", vec![u8t.clone(), u8t.clone()])]);
+    let shape_t = Ty::Enum(shape);
+
+    let mut f = FnBuilder::new("main", "first", u8t.clone());
+    let s = f.param("s", shape_t.clone(), ParamMode::Ref);
+    let t = f.temp(int(U32));
+    let v = f.temp(u8t.clone());
+    let a = f.temp(u8t.clone());
+    let first = pb.add_fn(f.finish(vec![
+        let_(t, tag(pl(s))),
+        switch(
+            copy(t),
+            vec![
+                (
+                    Pattern::Int("1".into()),
+                    vec![variant_check(pl(s), 1), let_(v, Rvalue::Load(pl_payload(pl(s), 1, 0))), ret(copy(v))],
+                ),
+                (
+                    Pattern::Int("2".into()),
+                    vec![variant_check(pl(s), 2), let_(a, Rvalue::Load(pl_payload(pl(s), 2, 0))), ret(copy(a))],
+                ),
+                (Pattern::Wildcard, vec![ret(cint(0, U8))]),
+            ],
+        ),
+    ]));
+
+    let mut f = FnBuilder::new("main", "arity", u8t.clone());
+    let s = f.param("s", shape_t.clone(), ParamMode::Value);
+    let a = f.local("a", u8t.clone());
+    let arity = pb.add_fn(f.finish(vec![switch(
+        copy(s),
+        vec![
+            (Pattern::Variant(0), vec![ret(cint(0, U8))]),
+            (Pattern::Bind { variant: 1, binds: vec![None] }, vec![ret(cint(1, U8))]),
+            (Pattern::Bind { variant: 2, binds: vec![Some(a), None] }, vec![ret(cint(2, U8))]),
+        ],
+    )]));
+
+    let mut m = FnBuilder::new("main", "main", Ty::Unit);
+    m.uses(Effect::Io);
+    let e = m.temp(shape_t.clone());
+    let b = m.temp(shape_t.clone());
+    let p = m.temp(shape_t.clone());
+    let mut body = vec![
+        let_(e, variant(shape, 0, vec![])),
+        let_(b, variant(shape, 1, vec![cint(7, U8)])),
+        let_(p, variant(shape, 2, vec![cint(5, U8), cint(9, U8)])),
+    ];
+    for x in [e, b, p] {
+        let r = m.temp(u8t.clone());
+        body.push(call(Some(r), first, vec![Arg::Shared(pl(x))]));
+        print_line(&mut m, &mut body, &pb, copy(r));
+    }
+    let r = m.temp(u8t.clone());
+    body.push(call(Some(r), arity, vec![Arg::Value(copy(p))]));
+    print_line(&mut m, &mut body, &pb, copy(r));
+    body.push(ret_unit());
+    let main = pb.add_fn(m.finish(body));
+    pb.set_entry(main);
+    pb.finish()
+}
+
+/// The output of `main` in [`owned_values`].
+pub const OWNED_VALUES_OUTPUT: &[u8] = b"2\n4\n9\n";
+
+/// [0.2] Owned heap values, `Drop`, `Vec` places and `Unbox` (S2-11, Core part):
+///
+/// ```text
+/// fn build(n: u8) -> Vec<u8> uses alloc {
+///     let mut v = vec_new();
+///     if vec_try_reserve(&mut v, 2) { vec_push(&mut v, n); vec_push(&mut v, 0); }
+///     v
+/// }
+/// fn main() uses io, alloc {
+///     let v = build(4);
+///     print v.len();                                              -> "2"
+///     if 0 < v.len() { print v[0]; }                              -> "4"
+///     // v dropped here (the front end's drop elaboration)
+///     match box_try_new(9u8) { None => print_str("none"), Some(b) => print *b }  -> "9"
+/// }
+/// ```
+///
+/// `vec_push` requires `len < cap` (ch. 03 §6.4), hence the reservation. The output is the
+/// one where every allocation succeeds. The intrinsic records `box_try_new<u8>`,
+/// `vec_new<u8>`, `vec_push<u8>` and `vec_try_reserve<u8>` follow the user functions, sorted
+/// by name.
+pub fn owned_values() -> Program {
+    let mut pb = ProgramBuilder::new("owned_values");
+    let u8t = int(U8);
+    let vec_u8 = Ty::Vec(Box::new(u8t.clone()));
+    let build_fn = pb.reserve_fn();
+    let main = pb.reserve_fn();
+    let box_new = pb.add_intrinsic_record(Intrinsic::Heap(HeapOp::BoxTryNew), &[u8t.clone()]);
+    let vec_new = pb.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecNew), &[u8t.clone()]);
+    let vec_push = pb.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecPush), &[u8t.clone()]);
+    let reserve = pb.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecTryReserve), &[u8t.clone()]);
+
+    let mut f = FnBuilder::new("main", "build", vec_u8.clone());
+    f.uses(Effect::Alloc);
+    let n = f.param("n", u8t.clone(), ParamMode::Value);
+    let v = f.local_mut("v", vec_u8.clone());
+    let t = f.temp(vec_u8.clone());
+    let ok = f.temp(Ty::Bool);
+    pb.define_fn(
+        build_fn,
+        f.finish(vec![
+            call(Some(t), vec_new, vec![]),
+            let_(v, use_(mov(t))),
+            call(Some(ok), reserve, vec![Arg::Mut(pl(v)), Arg::Value(cint(2, USIZE))]),
+            if_(
+                copy(ok),
+                vec![
+                    call(None, vec_push, vec![Arg::Mut(pl(v)), Arg::Value(copy(n))]),
+                    call(None, vec_push, vec![Arg::Mut(pl(v)), Arg::Value(cint(0, U8))]),
+                ],
+                vec![],
+            ),
+            ret(mov(v)),
+        ]),
+    );
+
+    let mut m = FnBuilder::new("main", "main", Ty::Unit);
+    m.uses(Effect::Io).uses(Effect::Alloc);
+    let v = m.temp(vec_u8.clone());
+    let len = m.temp(int(USIZE));
+    let some = m.temp(Ty::Bool);
+    let i = m.temp(int(USIZE));
+    let x = m.temp(u8t.clone());
+    let ob = m.temp(opt(Ty::Box(Box::new(u8t.clone()))));
+    let b = m.local("b", Ty::Box(Box::new(u8t.clone())));
+    let y = m.temp(u8t.clone());
+    let mut body = vec![call(Some(v), build_fn, vec![Arg::Value(cint(4, U8))]), let_(len, Rvalue::Len(pl(v)))];
+    print_line(&mut m, &mut body, &pb, copy(len));
+    body.push(let_(some, bin(BinOp::Lt, cint(0, USIZE), copy(len))));
+    let mut read = vec![bounds_check(i, cint(0, USIZE), pl(v)), let_(x, Rvalue::Load(pl_index(pl(v), i)))];
+    print_line(&mut m, &mut read, &pb, copy(x));
+    body.push(if_(copy(some), read, vec![]));
+    body.push(drop_(pl(v)));
+    body.push(call(Some(ob), box_new, vec![Arg::Value(cint(9, U8))]));
+    let mut some_arm = vec![let_(y, unbox(b))];
+    print_line(&mut m, &mut some_arm, &pb, copy(y));
+    let none_arm = vec![
+        print_str(pb.intrinsic(Intrinsic::PrintStr), b"none"),
+        call(None, pb.intrinsic(Intrinsic::Println), vec![]),
+    ];
+    body.push(switch(mov(ob), vec![(Pattern::None, none_arm), (Pattern::Bind { variant: 1, binds: vec![Some(b)] }, some_arm)]));
+    body.push(ret_unit());
+    pb.define_fn(main, m.finish(body));
+    pb.set_entry(main);
+    pb.finish()
+}
+
+/// The output of `main` in [`threads`].
+pub const THREADS_OUTPUT: &[u8] = b"42\n2\n8\n";
+
+/// [0.2] Tasks, locks and atomics (S2-14, Core part):
+///
+/// ```text
+/// fn double(x: u8) -> u8 { x.wrapping_add(x) }
+/// fn bump(c: &mut u32) { *c = c.wrapping_add(1); }
+/// fn main() uses io, alloc, thread {
+///     match spawn double(21) { None => print_str("no task"), Some(t) => print task_join(t) }  -> "42"
+///     let m = mutex_new(0u32);
+///     with_lock(&m, bump); with_lock(&m, bump);
+///     print mutex_into_inner(m);                                                -> "2"
+///     let a = atomic_new(5u32); atomic_fetch_add_wrap(&a, 3);
+///     print atomic_into_inner(a);                                               -> "8"
+/// }
+/// ```
+pub fn threads() -> Program {
+    let mut pb = ProgramBuilder::new("threads");
+    let u8t = int(U8);
+    let u32t = int(U32);
+    let double = pb.reserve_fn();
+    let bump = pb.reserve_fn();
+    let main = pb.reserve_fn();
+    let fetch_add = pb.add_intrinsic_record(Intrinsic::Sync(SyncOp::AtomicFetchAddWrap), &[u32t.clone()]);
+    let atomic_into = pb.add_intrinsic_record(Intrinsic::Sync(SyncOp::AtomicIntoInner), &[u32t.clone()]);
+    let atomic_new = pb.add_intrinsic_record(Intrinsic::Sync(SyncOp::AtomicNew), &[u32t.clone()]);
+    let mutex_into = pb.add_intrinsic_record(Intrinsic::Sync(SyncOp::MutexIntoInner), &[u32t.clone()]);
+    let mutex_new = pb.add_intrinsic_record(Intrinsic::Sync(SyncOp::MutexNew), &[u32t.clone()]);
+    let join = pb.add_intrinsic_record(Intrinsic::Sync(SyncOp::TaskJoin), &[u8t.clone()]);
+
+    let mut f = FnBuilder::new("main", "double", u8t.clone());
+    let x = f.param("x", u8t.clone(), ParamMode::Value);
+    let d = f.temp(u8t.clone());
+    pb.define_fn(double, f.finish(vec![let_(d, bin(BinOp::AddWrap, copy(x), copy(x))), ret(copy(d))]));
+
+    let mut f = FnBuilder::new("main", "bump", Ty::Unit);
+    let c = f.param("c", u32t.clone(), ParamMode::RefMut);
+    let old = f.temp(u32t.clone());
+    let new = f.temp(u32t.clone());
+    pb.define_fn(
+        bump,
+        f.finish(vec![
+            let_(old, Rvalue::Load(pl(c))),
+            let_(new, bin(BinOp::AddWrap, copy(old), cint(1, U32))),
+            assign(pl(c), copy(new)),
+            ret_unit(),
+        ]),
+    );
+
+    let mut m = FnBuilder::new("main", "main", Ty::Unit);
+    m.uses(Effect::Io).uses(Effect::Alloc).uses(Effect::Thread);
+    let h = m.temp(opt(Ty::Task(Box::new(u8t.clone()))));
+    let t = m.local("t", Ty::Task(Box::new(u8t.clone())));
+    let r = m.temp(u8t.clone());
+    let mx = m.temp(Ty::Mutex(Box::new(u32t.clone())));
+    let n = m.temp(u32t.clone());
+    let a = m.temp(Ty::Atomic(Box::new(u32t.clone())));
+    let prev = m.temp(u32t.clone());
+    let k = m.temp(u32t.clone());
+    let mut body = vec![spawn(h, double, vec![cint(21, U8)])];
+    let mut joined = vec![call(Some(r), join, vec![Arg::Value(mov(t))])];
+    print_line(&mut m, &mut joined, &pb, copy(r));
+    let none_arm = vec![
+        print_str(pb.intrinsic(Intrinsic::PrintStr), b"no task"),
+        call(None, pb.intrinsic(Intrinsic::Println), vec![]),
+    ];
+    body.push(switch(mov(h), vec![(Pattern::None, none_arm), (Pattern::Bind { variant: 1, binds: vec![Some(t)] }, joined)]));
+    body.push(call(Some(mx), mutex_new, vec![Arg::Value(cint(0, U32))]));
+    body.push(with_lock(None, pl(mx), bump, vec![]));
+    body.push(with_lock(None, pl(mx), bump, vec![]));
+    body.push(call(Some(n), mutex_into, vec![Arg::Value(mov(mx))]));
+    print_line(&mut m, &mut body, &pb, copy(n));
+    body.push(call(Some(a), atomic_new, vec![Arg::Value(cint(5, U32))]));
+    body.push(call(Some(prev), fetch_add, vec![Arg::Shared(pl(a)), Arg::Value(cint(3, U32))]));
+    body.push(call(Some(k), atomic_into, vec![Arg::Value(mov(a))]));
+    print_line(&mut m, &mut body, &pb, copy(k));
+    body.push(ret_unit());
+    pb.define_fn(main, m.finish(body));
+    pb.set_entry(main);
+    pb.finish()
+}
+
+/// The output of `main` in [`shared_value`].
+pub const SHARED_VALUE_OUTPUT: &[u8] = b"5\n";
+
+/// [0.2] A `Shared` value read through `Deref` (S2-21, Core part):
+///
+/// ```text
+/// fn read(s: &Shared<u8>) -> u8 { **s }
+/// fn main() uses io, alloc {
+///     match shared_try_new(5u8) {
+///         None => print_str("none"),
+///         Some(s) => { let c = shared_clone(&s); print read(&c); }  -> "5"   // c, s dropped
+///     }
+/// }
+/// ```
+pub fn shared_value() -> Program {
+    let mut pb = ProgramBuilder::new("shared_value");
+    let u8t = int(U8);
+    let shared_u8 = Ty::Shared(Box::new(u8t.clone()));
+    let read = pb.reserve_fn();
+    let main = pb.reserve_fn();
+    let clone = pb.add_intrinsic_record(Intrinsic::Heap(HeapOp::SharedClone), &[u8t.clone()]);
+    let new = pb.add_intrinsic_record(Intrinsic::Heap(HeapOp::SharedTryNew), &[u8t.clone()]);
+
+    let mut f = FnBuilder::new("main", "read", u8t.clone());
+    let s = f.param("s", shared_u8.clone(), ParamMode::Ref);
+    let v = f.temp(u8t.clone());
+    pb.define_fn(read, f.finish(vec![let_(v, Rvalue::Load(pl_deref(pl(s)))), ret(copy(v))]));
+
+    let mut m = FnBuilder::new("main", "main", Ty::Unit);
+    m.uses(Effect::Io).uses(Effect::Alloc);
+    let o = m.temp(opt(shared_u8.clone()));
+    let s = m.local("s", shared_u8.clone());
+    let c = m.temp(shared_u8.clone());
+    let r = m.temp(u8t.clone());
+    let mut some_arm = vec![call(Some(c), clone, vec![Arg::Shared(pl(s))]), call(Some(r), read, vec![Arg::Shared(pl(c))])];
+    print_line(&mut m, &mut some_arm, &pb, copy(r));
+    some_arm.push(drop_(pl(c)));
+    some_arm.push(drop_(pl(s)));
+    let none_arm = vec![
+        print_str(pb.intrinsic(Intrinsic::PrintStr), b"none"),
+        call(None, pb.intrinsic(Intrinsic::Println), vec![]),
+    ];
+    let body = vec![
+        call(Some(o), new, vec![Arg::Value(cint(5, U8))]),
+        switch(mov(o), vec![(Pattern::None, none_arm), (Pattern::Bind { variant: 1, binds: vec![Some(s)] }, some_arm)]),
+        ret_unit(),
+    ];
+    pb.define_fn(main, m.finish(body));
+    pb.set_entry(main);
+    pb.finish()
+}
+
+/// The output of `main` in [`loop_exits`].
+pub const LOOP_EXITS_OUTPUT: &[u8] = b"1\n2\n";
+
+/// [0.2] Partial functions, `Break`/`Continue`, `RangeCheck` with a range loan, and a
+/// constant loan:
+///
+/// ```text
+/// const K: [u8; 2] = [5, 6];
+/// partial fn nonzero_prefix(a: &[u8]) -> usize {
+///     let mut i: usize = 0;
+///     while true {
+///         if i >= a.len() { break; }
+///         if a[i] == 0 { break; }
+///         i = i + 1;
+///         continue;
+///     }
+///     i
+/// }
+/// partial fn main() uses io {
+///     let a = [3u8, 1, 0, 2];
+///     print nonzero_prefix(&a[1..4]);   -> "1"
+///     print nonzero_prefix(&K);         -> "2"
+/// }
+/// ```
+pub fn loop_exits() -> Program {
+    let mut pb = ProgramBuilder::new("loop_exits");
+    let u8t = int(U8);
+    let usize_t = int(USIZE);
+    let k = pb.add_const("main", "K", array(u8t.clone(), 2), s_int_array(U8, &[5, 6]));
+
+    let mut f = FnBuilder::new("main", "nonzero_prefix", usize_t.clone());
+    f.partial();
+    let a = f.param("a", slice(u8t.clone()), ParamMode::Ref);
+    let i = f.local_mut("i", usize_t.clone());
+    let n = f.temp(usize_t.clone());
+    let done = f.temp(Ty::Bool);
+    let j = f.temp(usize_t.clone());
+    let x = f.temp(u8t.clone());
+    let zero = f.temp(Ty::Bool);
+    let i1 = f.temp(usize_t.clone());
+    let lp = while_(
+        vec![],
+        cbool(true),
+        vec![],
+        vec![],
+        vec![
+            let_(n, Rvalue::Len(pl(a))),
+            let_(done, bin(BinOp::Ge, copy(i), copy(n))),
+            if_(copy(done), vec![break_(0)], vec![]),
+            bounds_check(j, copy(i), pl(a)),
+            let_(x, Rvalue::Load(pl_index(pl(a), j))),
+            let_(zero, bin(BinOp::Eq, copy(x), cint(0, U8))),
+            if_(copy(zero), vec![break_(0)], vec![]),
+            let_(i1, bin(BinOp::Add, copy(i), cint(1, USIZE))),
+            assign(pl(i), copy(i1)),
+            continue_(0),
+        ],
+    );
+    let prefix = pb.add_fn(f.finish(vec![let_(i, use_(cint(0, USIZE))), lp, ret(copy(i))]));
+
+    let mut m = FnBuilder::new("main", "main", Ty::Unit);
+    m.partial();
+    m.uses(Effect::Io);
+    let arr = m.local("a", array(u8t.clone(), 4));
+    let lo = m.temp(usize_t.clone());
+    let hi = m.temp(usize_t.clone());
+    let r1 = m.temp(usize_t.clone());
+    let r2 = m.temp(usize_t.clone());
+    let mut body = vec![
+        let_(arr, Rvalue::Array(vec![cint(3, U8), cint(1, U8), cint(0, U8), cint(2, U8)])),
+        range_check(pl(arr), cint(1, USIZE), cint(4, USIZE), lo, hi),
+        call(Some(r1), prefix, vec![Arg::Shared(pl_range(pl(arr), lo, hi))]),
+    ];
+    print_line(&mut m, &mut body, &pb, copy(r1));
+    body.push(call(Some(r2), prefix, vec![Arg::Const(k as u32)]));
+    print_line(&mut m, &mut body, &pb, copy(r2));
+    body.push(ret_unit());
+    let main = pb.add_fn(m.finish(body));
+    pb.set_entry(main);
+    pb.finish()
+}
+
+/// Every [0.2] sample program with its name and the output of its `main`. Consumers that
+/// handle 0.2 Core iterate over these; [`all`] stays 0.1-only.
+pub fn all_02() -> Vec<(&'static str, Program, &'static [u8])> {
+    vec![
+        ("tagged_union", tagged_union(), TAGGED_UNION_OUTPUT),
+        ("owned_values", owned_values(), OWNED_VALUES_OUTPUT),
+        ("threads", threads(), THREADS_OUTPUT),
+        ("shared_value", shared_value(), SHARED_VALUE_OUTPUT),
+        ("loop_exits", loop_exits(), LOOP_EXITS_OUTPUT),
     ]
 }

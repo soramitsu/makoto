@@ -29,7 +29,7 @@ fn expression_annotations_do_not_override_constructor_types() {
         (s_lift(s_bool(true)), "only machine integers"),
         (s_coerce(byte(), U8), "same type"),
         (s_coerce(byte(), Ty::Bool), "changes the base type"),
-        (s_coerce(s_unit(), U8), "non-scalar types"),
+        (s_coerce(s_unit(), U8), "changes the base type"),
         (s_neg(byte()), "operand of negation"),
         (s_eq(byte(), s_bool(true)), "equality between"),
         (s_machine(MachineOp::AddWrap, IntTy::U8, vec![byte()]), "takes 2 operands"),
@@ -88,9 +88,10 @@ fn binder_identity_scope_and_range_are_checked_separately() {
 fn executable_types_must_be_representable_even_in_unused_parameters() {
     for (ty, message) in [
         (Ty::Array(Box::new(U8), 65536), "exceeds 65535"),
-        (Ty::Array(Box::new(Ty::Unit), 1), "elements must be scalars"),
-        (Ty::Slice(Box::new(U8)), "only as the referent"),
-        (Ty::Option(Box::new(Ty::Struct(TypeId(0)))), "executable Copy type"),
+        // [0.2] Elements and payloads may have any executable type except a slice.
+        (Ty::Array(Box::new(Ty::Slice(Box::new(U8))), 1), "only behind a loan"),
+        (Ty::Slice(Box::new(U8)), "only behind a loan"),
+        (Ty::Option(Box::new(Ty::MathInt)), "specification-only"),
         (Ty::Struct(TypeId(9)), "struct definition"),
         (Ty::Enum(TypeId(9)), "enum definition"),
         (Ty::Refined(TypeId(9)), "refinement definition"),
@@ -132,7 +133,8 @@ fn loan_weakening_is_shared_only_and_never_ignores_the_root() {
         (read, vec![Arg::Shared(pl(ghost))], E_GHOST, "ghost local is lent"),
         (read, vec![Arg::Shared(pl(uninit))], E_INIT, "not definitely initialized"),
         (read, vec![Arg::Shared(pl(LocalId(99)))], E_STRUCTURE, "root #99"),
-        (read, vec![Arg::Shared(pl_index(pl(n), other))], E_LOANS, "not a borrowable place"),
+        // [0.2] Element places are borrowable; the index must be a checked one.
+        (read, vec![Arg::Shared(pl_index(pl(n), other))], E_EXEC_TYPING, "index into"),
         (read, vec![Arg::Mut(pl(n))], E_LOANS, "parameter mode"),
         (read, vec![], E_EXEC_TYPING, "takes 1 executable"),
         (FnId(99), vec![], E_STRUCTURE, "callee fn #99"),
@@ -159,10 +161,11 @@ fn executable_operators_check_the_operand_even_with_a_matching_destination() {
         (use_(copy(uninit)), E_INIT, "not definitely initialized"),
         (use_(copy(LocalId(99))), E_STRUCTURE, "operand local #99"),
         (use_(Operand::Const(ConstVal::Int { value: "256".into(), ty: IntTy::U8 })), E_EXEC_TYPING, "out of range"),
-        (use_(cbytes(b"x")), E_INTRINSIC, "outside the argument"),
+        // [0.2] A byte string is a `[u8; N]` value (ch. 03 §6.2).
+        (use_(cbytes(b"x")), E_EXEC_TYPING, "has type `[u8; 1]`"),
         (Rvalue::Coerce(copy(x)), E_EXEC_TYPING, "same type"),
         (Rvalue::Coerce(cbool(true)), E_EXEC_TYPING, "changes the base"),
-        (Rvalue::Coerce(cunit()), E_EXEC_TYPING, "non-scalar"),
+        (Rvalue::Coerce(cunit()), E_EXEC_TYPING, "changes the base type"),
         (un(UnOp::Neg, copy(x)), E_EXEC_TYPING, "signed machine integer"),
         (un(UnOp::BitNot, cbool(true)), E_EXEC_TYPING, "non-integer"),
         (bin(BinOp::Add, cbool(true), cbool(false)), E_EXEC_TYPING, "arithmetic on"),
@@ -207,10 +210,11 @@ fn checked_indices_are_specific_to_the_array_and_cannot_be_reassigned() {
         (1, load(a, later), E_INIT, "not definitely initialized"),
         (1, load(a, LocalId(99)), E_STRUCTURE, "index local #99"),
         (1, let_(checked, use_(copy(raw))), E_BOUNDS, "BoundsCheck"),
-        (0, bounds_check(checked, copy(raw), pl(byte)), E_BOUNDS, "not an array or slice"),
+        (0, bounds_check(checked, copy(raw), pl(byte)), E_BOUNDS, "not an array, slice or Vec"),
         (0, bounds_check(later, copy(raw), pl(a)), E_BOUNDS, "immutable temporary"),
-        (0, bounds_check(checked, copy(raw), pl_index(pl(a), raw)), E_LOANS, "not a borrowable or measurable"),
-        (1, let_(result, Rvalue::Load(pl_index(pl_index(pl(a), checked), raw))), E_EXEC_TYPING, "last projection"),
+        // [0.2] Element places are measurable and projectable; the index must be checked.
+        (0, bounds_check(checked, copy(raw), pl_index(pl(a), raw)), E_BOUNDS, "not a checked index"),
+        (1, let_(result, Rvalue::Load(pl_index(pl_index(pl(a), checked), raw))), E_EXEC_TYPING, "index into"),
         (1, assign(pl_index(pl(a), checked), copy(byte)), E_WRITES, "not writable"),
     ] {
         let changed = edit_body(&original, id, |body| body[at] = statement);
