@@ -5,7 +5,8 @@
 //!    clauses of its declaration in `std::intrinsics`, with origin `Intrinsic`. A record
 //!    without one is refused, naming the record and its first caller in table order.
 //!    Exempt are the console records (`print_*`, `println`, `read_byte`, `print_bytes`,
-//!    `eprint_bytes`), whose rule is the 0.1 rule (no contract), and `os_wipe`, whose H6
+//!    `eprint_bytes`), whose rule is the 0.1 rule (no contract), `os_unix_seconds` and
+//!    `os_unix_ms`, whose contract is empty (any `i64`), and `os_wipe`, whose H6
 //!    contract ("the buffer becomes all zeros, the result is zero") is Ukehi's built-in 0.1
 //!    rule and stays so; a clause on the `os_wipe` record is refused (`U0008`) so that the
 //!    contract cannot be applied twice.
@@ -62,7 +63,10 @@ pub(crate) fn crypto_symbol(op: HostOp) -> Option<&'static str> {
 fn needs_contract(i: Intrinsic) -> bool {
     match i {
         Intrinsic::Heap(_) | Intrinsic::Sync(_) => true,
-        Intrinsic::Host(op) => op != HostOp::Wipe,
+        // `os_unix_seconds` and `os_unix_ms` promise any `i64` (ch. 04 §9.12 table): their
+        // declarations carry no clause, so an empty record is their contract. For every
+        // other host record a missing clause means a missing declaration.
+        Intrinsic::Host(op) => !matches!(op, HostOp::Wipe | HostOp::UnixSeconds | HostOp::UnixMs),
         Intrinsic::PrintInt
         | Intrinsic::PrintUint
         | Intrinsic::PrintBool

@@ -706,6 +706,15 @@ fn host_contracts_lift_u0006() {
     assert!(text.contains("∧ (cr0 < (0 : Int))"), "{text}");
     // No goal is raised at the host call (H1).
     assert!(obs.list.iter().all(|o| o.site != Some(Site(0))), "{:?}", ids(&obs));
+    // `os_unix_seconds` promises any `i64`: its empty record is its contract.
+    let mut pb = ProgramBuilder::new("t");
+    let clock = pb.add_fn(intrinsic_func(Intrinsic::Host(HostOp::UnixSeconds)));
+    let mut f = FnBuilder::new("main", "now", Ty::Int(IntTy::I64));
+    let t = f.local("t", Ty::Int(IntTy::I64));
+    pb.add_fn(f.finish(vec![call(Some(t), clock, vec![]), ret(copy(t))]));
+    let p = pb.finish();
+    assert_eq!(crate::enumerate::admit(&p, Rules::V1).unwrap_err()[0].code, names::U_CHECKED_ONLY);
+    ok(&p);
 }
 
 // -------------------------------------------------------------------------------------------
