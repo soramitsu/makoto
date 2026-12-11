@@ -108,12 +108,12 @@ fn exercise(source: &str, changed: &str, class: Class, prepared: bool) -> Certif
 
 /// A hand-built goal in place of obligation `i` (for shapes the 0.2 front end does not yet
 /// produce): supported, malformed, and the false goal.
-fn exercise_goal(source: &str, goal: ukehi::Goal, false_goal: ukehi::Goal) {
+fn exercise_goal(source: &str, goal: ukehi::Goal, false_goal: ukehi::Goal, prepared: bool) {
     let (mut g, defs) = generate_02(source);
     let i = 0;
     g.obligations.list[i].goal = goal;
     let cert = accepted(&g, &defs, i);
-    assert!(cert.prepared);
+    assert_eq!(cert.prepared, prepared);
     malformed(&g, &defs, i, &cert);
     g.obligations.list[i].goal = false_goal;
     rejected(&g, &defs, i, &cert);
@@ -330,5 +330,32 @@ fn tags_range_over_the_variants() {
         TAGS,
         goal(disj(vec![eq(tag(), int(0)), eq(tag(), int(1)), eq(tag(), int(2))])),
         goal(disj(vec![eq(tag(), int(0)), eq(tag(), int(1))])),
+        true,
     );
+}
+
+#[test]
+fn vec_length_stays_within_the_capacity() {
+    // The 0.2 front end and Ukehi do not yet produce `Vec` goals (L4, L6): the goal is built
+    // from the A1 §11.3 `wf` text, over a structure-carried binder.
+    use ukehi::term::{app1, int, le, seq_len, Bv, Carrier, Term};
+    let v = Bv::new("x0_v");
+    let elems = || Term::Proj(Box::new(v.var()), "elems".into());
+    let cap = || app1("Makoto.V2.cap", v.var());
+    let goal = |bound: i64| ukehi::Goal {
+        binders: vec![ukehi::GoalBinder {
+            bv: v.clone(),
+            carrier: Carrier::Named { module: "main".into(), name: "V".into() },
+            source: "v".into(),
+        }],
+        hyps: vec![ukehi::Hyp {
+            term: ukehi::term::and(le(seq_len(elems()), cap()), le(cap(), int(10))),
+            origin: "wf".into(),
+        }],
+        claim: le(int(bound), cap()),
+    };
+    // The capacity bounds a length, which is never negative. The version 3 abstraction
+    // already makes `len v.elems` and `cap v` integer atoms with a non-negative length, so
+    // A3's Vec rule needs no preparation.
+    exercise_goal(TAGS, goal(0), goal(1), false);
 }
