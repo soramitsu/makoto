@@ -480,7 +480,7 @@ fn build_native(ctx: &Ctx, verified: &VerifiedPackage<'_>, staging: &Path, histo
         }
     };
     history.recipe(&recipe);
-    let c = match crate::native::emit(verified, Mode::Release) {
+    let c = match crate::native::emit(verified, Mode::Release, Some(recipe.target())) {
         Ok(c) => c,
         Err(d) => {
             ctx.diags(&d, &pkg.map);

@@ -22,7 +22,7 @@ pub fn commands::prove::lock_entries(proved, only, previous) -> Vec<LockEntry>;
 pub fn certify::source_ofuda(pkg, g, toolchain, base) -> Result<Ofuda, Diagnostics>;
 pub fn certify::{apply_replay, apply_rebuild, apply_policy, package_verdict, facts, examples, singleton_outcome};
 pub fn native::recipe() -> Result<Recipe, Diagnostics>;
-pub fn native::emit(verified: &VerifiedPackage<'_>, mode: Mode) -> Result<String, Diagnostics>;
+pub fn native::emit(verified: &VerifiedPackage<'_>, mode: Mode, target: Option<Target>) -> Result<String, Diagnostics>;
 pub fn identity::{locate, build_digest, proof_library_digest, support};
 pub fn release::release(ctx, &ReleaseOptions) -> Result<Released, i32>;  pub fn release::publish(target, staged, ofuda_digest);
 pub fn verify::verify(ctx, ofuda, artifact, policy, &VerifyOptions) -> Outcome3; // Accepted{ofuda,artifact,policy} | SourceProofReplayPassed | Refused{step} | Inconclusive

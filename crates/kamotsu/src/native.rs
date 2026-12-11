@@ -187,9 +187,16 @@ pub fn tools(r: &Recipe) -> Tools {
     Tools { cc: rec(&t.cc), linker: rec(&t.linker), sdk: rec(&t.sdk) }
 }
 
-/// Generate C from a proof-admitted compiler input.
-pub fn emit(verified: &VerifiedPackage<'_>, mode: Mode) -> Result<String, Diagnostics> {
-    makoto_cgen::emit_c(verified.program(), mode)
+/// Generate C from a proof-admitted compiler input, for a build on `target` (`None`: C that no
+/// recipe of this host will build, as `makotoc emit-c` on a host without one). [0.2] A program
+/// the target's recipe cannot build is refused first (`C0721`: `thread` or a host effect on a
+/// target without the host runtime); the manifest's `[runtime]` values go into the `main` of a
+/// program that starts the host runtime. A 0.1 program gets exactly the C of `emit_c`.
+pub fn emit(verified: &VerifiedPackage<'_>, mode: Mode, target: Option<Target>) -> Result<String, Diagnostics> {
+    if let Some(target) = target {
+        makoto_cgen::check_target(verified.program(), target)?;
+    }
+    makoto_cgen::emit_c_with_runtime(verified.program(), mode, &crate::compiler::runtime_of(verified.package()))
 }
 
 fn library_modules<'a>(verified: &VerifiedPackage<'a>) -> Result<&'a std::collections::BTreeSet<String>, Diagnostics> {
@@ -209,7 +216,7 @@ pub fn emit_library_pair(verified: &VerifiedPackage<'_>, mode: Mode) -> Result<(
 
 /// Generate C and build it under `recipe` into `out_dir`.
 pub(crate) fn build(verified: &VerifiedPackage<'_>, mode: Mode, recipe: &Recipe, out_dir: &Path) -> Result<NativeBuild, Diagnostics> {
-    let c = emit(verified, mode)?;
+    let c = emit(verified, mode, Some(recipe.target()))?;
     build_c(&c, recipe, out_dir)
 }
 
@@ -251,6 +258,7 @@ pub(crate) fn build_checked(verified: &VerifiedPackage<'_>, recipe: &Recipe, out
 
 // The compiler also uses this for its own synthetic harnesses over a proved package.
 fn build_checked_core(program: &Program, cases: &[makoto_core::FnId], recipe: &Recipe, out_dir: &Path) -> Result<makoto_cgen::Artifact, Diagnostics> {
+    makoto_cgen::check_target(program, recipe.target())?;
     if program.fns.iter().any(|f| matches!(f.intrinsic, Some(makoto_core::Intrinsic::Host(op)) if op.needs_external_runtime())) {
         let libraries = host_libraries(makoto_cgen::HostNeeds::of_program(program))?;
         return makoto_cgen::build_checked_host(program, cases, recipe, &libraries, out_dir);

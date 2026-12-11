@@ -374,6 +374,15 @@ fn attempt(
     Ok(outcomes)
 }
 
+/// [0.2] The manifest's `[runtime]` values, or their defaults (ch. 05 §11.1), as the C back
+/// end compiles them into the `main` of a program that runs under the host runtime. They are
+/// part of the build. A program that does not start the host runtime ignores them, so a 0.1
+/// program's C is unchanged.
+pub(crate) fn runtime_of(pkg: &Package) -> makoto_cgen::Runtime {
+    let config = pkg.manifest.runtime_config().unwrap_or(ofuda::RuntimeConfig::DEFAULT);
+    makoto_cgen::Runtime { workers: config.workers, task_stack_kib: config.task_stack_kib, max_handles: config.max_handles }
+}
+
 /// [0.2] The `std` library the toolchain carries (ch. 05 §11.4, D-166): the `.mkt` files
 /// directly under the workspace's `std/`, embedded by the build script from the same bytes
 /// as the `std` identity digest. Empty while the tree has no `std/`.
@@ -429,6 +438,12 @@ mod tests;
 #[cfg(test)]
 mod std_tests {
     use super::*;
+
+    #[test]
+    fn the_runtime_table_and_its_defaults_agree_with_the_back_end() {
+        let d = ofuda::RuntimeConfig::DEFAULT;
+        assert_eq!(makoto_cgen::Runtime::default(), makoto_cgen::Runtime { workers: d.workers, task_stack_kib: d.task_stack_kib, max_handles: d.max_handles });
+    }
 
     #[test]
     fn the_carried_std_is_a_02_library_of_its_implementation_modules() {

@@ -15,19 +15,11 @@
 //!
 //! Exit status: 0 on success, 1 on a failed check, 2 on a usage error, 3 on inconclusive
 //! infrastructure conditions. `run` exits like `kamotsu run`.
-//!
-//! [0.2] `emit-c --library`, `--header` and `--library-json` export only what a C caller can
-//! use (ch. 05 §11.3, §11.9): an exported function that is a generic instance or impl method,
-//! is partial, has an effect other than `io` and `alloc`, or has a heap-typed parameter is
-//! refused with `C0722` ([`export_refusals`]), one diagnostic per reason, before any C is
-//! generated. A 0.1 library has none of these, so its output is unchanged.
 
 use kamotsu::commands::{Ctx, FAILURE, SUCCESS, USAGE};
 use kamotsu::report::{Format, Reporter};
-use makoto_base::{Diagnostic, Diagnostics, Span};
+use makoto_base::{Diagnostic, Span};
 use makoto_cgen::Mode;
-use makoto_core::{Effect, Func, Program, Ty, TypeDef};
-use std::collections::BTreeSet;
 use serde_json::json;
 use std::io::Write;
 use std::path::PathBuf;
@@ -129,22 +121,13 @@ fn real_main(args: Vec<String>) -> i32 {
             let mode = if flags.iter().any(|f| f == "--release") { Mode::Release } else { Mode::Checked };
             let header = flags.iter().any(|f| f == "--header");
             if header && mode == Mode::Release { return usage("a C header has no execution mode"); }
-            if library_pair || header || flags.iter().any(|f| f == "--library") {
-                if let Some(modules) = &pkg.manifest.library {
-                    let refused = export_refusals(verified.program(), modules);
-                    if refused.has_errors() {
-                        reporter.diagnostics(&refused, &pkg.map);
-                        return FAILURE;
-                    }
-                }
-            }
             let emission = if library_pair {
                 kamotsu::native::emit_library_pair(&verified, mode)
                     .map(|(source, header)| json!({ "source": source, "header": header }).to_string() + "\n")
             } else if header || flags.iter().any(|f| f == "--library") {
                 kamotsu::native::emit_library(&verified, mode, header)
             } else {
-                kamotsu::native::emit(&verified, mode)
+                kamotsu::native::emit(&verified, mode, makoto_cgen::Target::native())
             };
             match emission {
                 Ok(c) => {
@@ -192,62 +175,6 @@ fn real_main(args: Vec<String>) -> i32 {
     }
 }
 
-/// [0.2] `C0722`: the reasons the public C interface of a library cannot include each exported
-/// function (a public, non-test, non-intrinsic function of a `[library] modules` module, as
-/// the back end selects them).
-fn export_refusals(program: &Program, modules: &BTreeSet<String>) -> Diagnostics {
-    let mut out = Diagnostics::new();
-    for f in program.fns.iter().filter(|f| f.public && !f.test && f.intrinsic.is_none() && modules.contains(&f.name.module)) {
-        let mut refuse = |why: String| {
-            out.push(Diagnostic::error(makoto_cgen::C_REFUSED_EXPORT, f.span, format!("`{}` cannot be exported to C: {why}", f.name)));
-        };
-        if f.name.name.contains('<') {
-            refuse("it is an instance of a generic function or an impl method; export a monomorphic wrapper".into());
-        }
-        if f.partial {
-            refuse("it is a partial function (termination is not proved)".into());
-        }
-        let others: Vec<&str> = f.effects.iter().filter(|e| !matches!(e, Effect::Io | Effect::Alloc)).map(|e| e.name()).collect();
-        if !others.is_empty() {
-            refuse(format!("it has the effect(s) {}; an exported function may use only `io` and `alloc`", others.join(", ")));
-        }
-        if let Some(param) = heap_param(program, f) {
-            refuse(format!("parameter `{param}` has a heap type, which the C interface cannot own"));
-        }
-    }
-    out
-}
-
-/// The name of the first parameter of `f` whose type holds a 0.2 resource (`Box`, `Vec`,
-/// `Shared`, `Mutex`, `Atomic`, `Task`), directly or through a struct, enum or refinement.
-fn heap_param(program: &Program, f: &Func) -> Option<String> {
-    fn heap(program: &Program, ty: &Ty, seen: &mut BTreeSet<u32>) -> bool {
-        match ty {
-            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => true,
-            Ty::Array(t, _) | Ty::Slice(t) | Ty::Option(t) => heap(program, t, seen),
-            Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => {
-                if !seen.insert(id.0) {
-                    return false;
-                }
-                match program.ty(*id) {
-                    TypeDef::Struct(s) => s.fields.iter().any(|field| heap(program, &field.ty, seen)),
-                    TypeDef::Enum(e) => e.payloads.iter().flatten().any(|t| heap(program, t, seen)),
-                    TypeDef::Refine(r) => heap(program, &r.base, seen),
-                }
-            }
-            _ => false,
-        }
-    }
-    f.params.iter().find_map(|p| {
-        let local = &f.locals[p.local.index()];
-        let name = match &local.origin {
-            makoto_core::LocalOrigin::Source { name, .. } => name.clone(),
-            makoto_core::LocalOrigin::Temp(n) => format!("_{n}"),
-        };
-        heap(program, &local.ty, &mut BTreeSet::new()).then_some(name)
-    })
-}
-
 fn print_out(text: &str) -> i32 {
     let mut out = std::io::stdout();
     if out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_err() {
@@ -262,56 +189,3 @@ mod cli_fixture;
 
 #[cfg(test)]
 mod cli_tests;
-
-#[cfg(test)]
-mod export_tests {
-    use super::*;
-
-    fn library() -> Program {
-        let files: Vec<(&str, &[u8])> = vec![
-            ("src/main.mkt", b"mod m;\n\nfn main() {\n}\n"),
-            ("src/m.mkt", b"pub fn add(a: u8, b: u8) -> u16 {\n    (a as u16) + (b as u16)\n}\n\nfn private_helper() {\n}\n"),
-        ];
-        makoto_front::check_package(&files, &makoto_front::Options { package: "p".into(), granted: None })
-            .unwrap_or_else(|d| panic!("{:?}", d.iter().map(|x| x.message.clone()).collect::<Vec<_>>()))
-            .program
-    }
-
-    fn codes(p: &Program) -> Vec<String> {
-        export_refusals(p, &BTreeSet::from(["m".to_string()])).iter().map(|d| d.message.clone()).collect()
-    }
-
-    #[test]
-    fn a_01_library_exports_unchanged() {
-        assert_eq!(codes(&library()), Vec::<String>::new());
-    }
-
-    #[test]
-    fn each_02_export_restriction_is_c0722() {
-        let base = library();
-        let add = base.fns.iter().position(|f| f.name.name == "add").unwrap();
-        let refused = |edit: &dyn Fn(&mut Func)| {
-            let mut p = base.clone();
-            edit(&mut p.fns[add]);
-            let d = export_refusals(&p, &BTreeSet::from(["m".to_string()]));
-            assert!(d.iter().all(|d| d.code == makoto_cgen::C_REFUSED_EXPORT));
-            d.iter().map(|d| d.message.clone()).collect::<Vec<_>>()
-        };
-        assert!(refused(&|f| f.partial = true)[0].contains("partial"));
-        assert!(refused(&|f| f.name.name = "add<u8>".into())[0].contains("generic"));
-        assert!(refused(&|f| f.effects = vec![Effect::Io, Effect::Net])[0].contains("net"));
-        assert!(refused(&|f| f.effects = vec![Effect::Io, Effect::Alloc]).is_empty());
-        let heap = refused(&|f| {
-            let local = f.params[0].local.index();
-            f.locals[local].ty = Ty::Vec(Box::new(Ty::Int(makoto_core::IntTy::U8)));
-        });
-        assert_eq!(heap.len(), 1);
-        assert!(heap[0].contains("parameter `a`"), "{heap:?}");
-        // Several reasons: one diagnostic each.
-        assert_eq!(refused(&|f| { f.partial = true; f.effects = vec![Effect::Thread]; }).len(), 2);
-        // Functions outside the exported modules are not checked.
-        let mut p = base.clone();
-        p.fns[add].partial = true;
-        assert!(export_refusals(&p, &BTreeSet::new()).is_empty());
-    }
-}
