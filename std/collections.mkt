@@ -1,0 +1,472 @@
+// std::collections bodies. Loop invariants state the view relation; the lemmas they call
+// are in collections.proof.mkt (proofs waiting on L8's map rules, std/WAITING.md).
+
+use hash::FIXED_KEY;
+use intrinsics::seq_reverse;
+
+// ---------------------------------------------------------------------------------------
+// VecDeque
+
+impl<T> VecDeque<T> {
+    pub fn new() -> VecDeque<T> {
+        VecDeque { front: vec_new(), back: vec_new() }
+    }
+
+    pub fn len(&self) -> usize {
+        proof {
+            reverse_len(self.front@);
+        }
+        // `len <= capacity <= 2^64 - 1` for each stack, and both together are one view of
+        // owned memory, so the sum fits: REVIEW (needs an allocation-size fact, L8/L4).
+        self.front.len() + self.back.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.front.len() == 0 && self.back.len() == 0
+    }
+
+    pub fn try_push_back(&mut self, x: T) -> Result<(), AllocError> {
+        self.back.try_push(x)
+    }
+
+    pub fn try_push_front(&mut self, x: T) -> Result<(), AllocError> {
+        proof {
+            reverse_push(self.front@, x);
+        }
+        self.front.try_push(x)
+    }
+
+    pub fn pop_front(&mut self) -> Option<T> {
+        if self.front.len() == 0 {
+            vec_reverse(&mut self.back);
+            mem_swap(&mut self.front, &mut self.back);
+            proof {
+                reverse_reverse(self.front@);
+            }
+        }
+        proof {
+            reverse_pop(self.front@);
+        }
+        vec_pop(&mut self.front)
+    }
+
+    pub fn pop_back(&mut self) -> Option<T> {
+        if self.back.len() == 0 {
+            vec_reverse(&mut self.front);
+            mem_swap(&mut self.front, &mut self.back);
+        }
+        vec_pop(&mut self.back)
+    }
+
+    pub fn clear(&mut self) {
+        vec_truncate(&mut self.front, 0);
+        vec_truncate(&mut self.back, 0);
+    }
+}
+
+impl<T: Copy> VecDeque<T> {
+    pub fn get(&self, i: usize) -> Option<T> {
+        let nf: usize = self.front.len();
+        if i < nf {
+            proof {
+                reverse_at(self.front@, i as int);
+            }
+            Some(self.front[nf - 1 - i])
+        } else if i - nf < self.back.len() {
+            Some(self.back[i - nf])
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// HashMap
+
+impl<K: Hash + Eq, V> HashMap<K, V> {
+    pub fn new() -> HashMap<K, V> {
+        HashMap { key: FIXED_KEY, buckets: vec_new(), len: 0 }
+    }
+
+    pub fn with_key(k: SipKey) -> HashMap<K, V> {
+        HashMap { key: k, buckets: vec_new(), len: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        proof {
+            distinct_map_size(flatten(self.buckets@, 0, self.buckets@.len()));
+        }
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The home bucket of `k`; `None` when the table has no buckets.
+    fn home(&self, k: &K) -> Option<usize>
+        ensures match result {
+            Some(b) => self.buckets@.len() > 0 && b < self.buckets@.len()
+                && b == K::hash_spec(self.key, *k) % self.buckets@.len(),
+            None => self.buckets@.len() == 0,
+        }
+    {
+        let nb: usize = self.buckets.len();
+        if nb == 0 {
+            return None;
+        }
+        Some((k.hash(&self.key) % (nb as u64)) as usize)
+    }
+
+    /// The position of `k` in bucket `b`.
+    fn find(&self, b: usize, k: &K) -> Option<usize>
+        requires b < self.buckets@.len()
+        ensures match result {
+            Some(i) => i < self.buckets@[b]@.len() && self.buckets@[b]@[i].0 == *k,
+            None => forall |i in 0..self.buckets@[b]@.len()| self.buckets@[b]@[i].0 != *k,
+        }
+    {
+        let n: usize = self.buckets[b].len();
+        for i in 0..n
+            invariant forall |j in 0..i| self.buckets@[b]@[j].0 != *k
+        {
+            if self.buckets[b][i].0.eq(k) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn contains_key(&self, k: &K) -> bool {
+        match self.home(k) {
+            None => false,
+            Some(b) => {
+                proof {
+                    lookup_home(self.key, self.buckets@, *k, b as int);
+                }
+                match self.find(b, k) {
+                    Some(_) => true,
+                    None => false,
+                }
+            }
+        }
+    }
+
+    /// Doubles the bucket count (at least 8) without moving anything until every new
+    /// bucket has its capacity, so the only failure point leaves `self` untouched.
+    fn try_grow(&mut self) -> Result<(), AllocError>
+        uses alloc
+        ensures self@ == old(*self)@
+        ensures match result {
+            Ok(_) => self.buckets@.len() > old(*self).len,
+            Err(_) => self.buckets@ == old(*self).buckets@,
+        }
+    {
+        let old_nb: usize = self.buckets.len();
+        let nb: usize = if old_nb < 8 { 8 } else if old_nb > 4611686018427387904 { return Err(AllocError {}); } else { old_nb * 2 };
+        // Pass 1: count the entries of each new bucket.
+        let mut counts: Vec<usize> = Vec::try_filled(0, nb)?;
+        for b in 0..old_nb {
+            let m: usize = self.buckets[b].len();
+            for i in 0..m {
+                let h: usize = (self.buckets[b][i].0.hash(&self.key) % (nb as u64)) as usize;
+                counts.set(h, counts[h] + 1);
+            }
+        }
+        // Pass 2: allocate every new bucket at its exact size.
+        let mut fresh: Vec<Vec<(K, V)>> = Vec::try_with_capacity(nb)?;
+        for b in 0..nb {
+            let v: Vec<(K, V)> = Vec::try_with_capacity(counts[b])?;
+            fresh.push_within_capacity(v);
+        }
+        // Pass 3: move the entries; every push is within the reserved capacity.
+        for b in 0..old_nb {
+            let mut bucket: Vec<(K, V)> = mem_replace(&mut self.buckets[b], vec_new());
+            loop
+                decreases bucket@.len()
+            {
+                match vec_pop(&mut bucket) {
+                    Some(e) => {
+                        let h: usize = (e.0.hash(&self.key) % (nb as u64)) as usize;
+                        fresh[h].push_within_capacity(e);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.buckets = fresh;
+        Ok(())
+    }
+
+    pub fn try_insert(&mut self, k: K, v: V) -> Result<Option<V>, AllocError> {
+        if self.len >= self.buckets.len() {
+            self.try_grow()?;
+        }
+        let b: usize = match self.home(&k) {
+            Some(b) => b,
+            None => return Err(AllocError {}),
+        };
+        match self.find(b, &k) {
+            Some(i) => {
+                let old: V = mem_replace(&mut self.buckets[b][i].1, v);
+                proof {
+                    replace_value(self.key, old(*self).buckets@, k, b as int, i as int);
+                }
+                Ok(Some(old))
+            }
+            None => {
+                proof {
+                    absent_everywhere(self.key, self.buckets@, k, b as int);
+                }
+                self.buckets[b].try_push((k, v))?;
+                self.len = self.len + 1;
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn remove(&mut self, k: &K) -> Option<V> {
+        let b: usize = match self.home(k) {
+            Some(b) => b,
+            None => return None,
+        };
+        match self.find(b, k) {
+            Some(i) => {
+                let e: (K, V) = self.buckets[b].swap_remove(i);
+                self.len = self.len - 1;
+                proof {
+                    remove_entry(self.key, old(*self).buckets@, *k, b as int, i as int);
+                }
+                let (_, val) = e;
+                Some(val)
+            }
+            None => {
+                proof {
+                    absent_everywhere(self.key, self.buckets@, *k, b as int);
+                }
+                None
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        vec_truncate(&mut self.buckets, 0);
+        self.len = 0;
+    }
+}
+
+impl<K: Hash + Eq, V: Copy> HashMap<K, V> {
+    pub fn get(&self, k: &K) -> Option<V> {
+        let b: usize = self.home(k)?;
+        let i: usize = self.find(b, k)?;
+        Some(self.buckets[b][i].1)
+    }
+}
+
+impl<K: Hash + Eq, V: Clone> HashMap<K, V> {
+    pub fn try_get_clone(&self, k: &K) -> Result<Option<V>, AllocError> {
+        let b: usize = match self.home(k) {
+            Some(b) => b,
+            None => return Ok(None),
+        };
+        match self.find(b, k) {
+            Some(i) => {
+                let c: V = self.buckets[b][i].1.try_clone()?;
+                Ok(Some(c))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone, V> HashMap<K, V> {
+    pub fn try_keys(&self) -> Result<Vec<K>, AllocError> {
+        let mut out: Vec<K> = Vec::try_with_capacity(self.len)?;
+        for b in 0..self.buckets.len() {
+            for i in 0..self.buckets[b].len() {
+                let c: K = self.buckets[b][i].0.try_clone()?;
+                out.try_push(c)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// HashSet
+
+impl<T: Hash + Eq> HashSet<T> {
+    pub fn new() -> HashSet<T> {
+        HashSet { map: HashMap::new() }
+    }
+
+    pub fn with_key(k: SipKey) -> HashSet<T> {
+        HashSet { map: HashMap::with_key(k) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn contains(&self, x: &T) -> bool {
+        self.map.contains_key(x)
+    }
+
+    pub fn try_insert(&mut self, x: T) -> Result<bool, AllocError> {
+        match self.map.try_insert(x, ())? {
+            Some(_) => Ok(false),
+            None => Ok(true),
+        }
+    }
+
+    pub fn remove(&mut self, x: &T) -> bool {
+        match self.map.remove(x) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// BTreeMap
+
+impl<K: Ord, V> BTreeMap<K, V> {
+    pub fn new() -> BTreeMap<K, V> {
+        BTreeMap { entries: vec_new() }
+    }
+
+    pub fn len(&self) -> usize {
+        proof {
+            sorted_distinct(self.entries@);
+            distinct_map_size(self.entries@);
+        }
+        self.entries.len()
+    }
+
+    /// `Ok(i)`: `entries[i].0 == *k`. `Err(i)`: keys before `i` are smaller, from `i` on larger.
+    fn search(&self, k: &K) -> Result<usize, usize>
+        ensures match result {
+            Ok(i) => i < self.entries@.len() && self.entries@[i].0 == *k,
+            Err(i) => i <= self.entries@.len()
+                && (forall |j in 0..i| lt(self.entries@[j].0, *k))
+                && (forall |j in i..self.entries@.len()| lt(*k, self.entries@[j].0)),
+        }
+    {
+        let mut lo: usize = 0;
+        let mut hi: usize = self.entries.len();
+        while lo < hi
+            invariant lo <= hi && hi <= self.entries@.len()
+            invariant forall |j in 0..lo| lt(self.entries@[j].0, *k)
+            invariant forall |j in hi..self.entries@.len()| lt(*k, self.entries@[j].0)
+            decreases hi - lo
+        {
+            let mid: usize = lo + (hi - lo) / 2;
+            match self.entries[mid].0.cmp(k) {
+                Ordering::Equal => return Ok(mid),
+                Ordering::Less => {
+                    proof {
+                        keys_below(self.entries@, mid as int, *k);
+                    }
+                    lo = mid + 1;
+                }
+                Ordering::Greater => {
+                    proof {
+                        K::le_total(self.entries@[mid as int].0, *k);
+                        keys_above(self.entries@, mid as int, *k);
+                    }
+                    hi = mid;
+                }
+            }
+        }
+        Err(lo)
+    }
+
+    pub fn contains_key(&self, k: &K) -> bool {
+        proof {
+            sorted_distinct(self.entries@);
+        }
+        match self.search(k) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn try_insert(&mut self, k: K, v: V) -> Result<Option<V>, AllocError> {
+        proof {
+            sorted_distinct(self.entries@);
+        }
+        match self.search(&k) {
+            Ok(i) => {
+                let old: V = mem_replace(&mut self.entries[i].1, v);
+                proof {
+                    map_of_replace(old(*self).entries@, i as int, k);
+                }
+                Ok(Some(old))
+            }
+            Err(i) => {
+                proof {
+                    map_of_insert_at(self.entries@, i as int, k);
+                }
+                self.entries.try_insert(i, (k, v))?;
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn remove(&mut self, k: &K) -> Option<V> {
+        proof {
+            sorted_distinct(self.entries@);
+        }
+        match self.search(k) {
+            Ok(i) => {
+                proof {
+                    map_of_remove_at(self.entries@, i as int);
+                }
+                let (_, val) = self.entries.remove(i);
+                Some(val)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        vec_truncate(&mut self.entries, 0);
+    }
+}
+
+impl<K: Ord, V: Copy> BTreeMap<K, V> {
+    pub fn get(&self, k: &K) -> Option<V> {
+        proof {
+            sorted_distinct(self.entries@);
+        }
+        match self.search(k) {
+            Ok(i) => Some(self.entries[i].1),
+            Err(_) => None,
+        }
+    }
+}
+
+impl<K: Ord, V: Clone> BTreeMap<K, V> {
+    pub fn try_get_clone(&self, k: &K) -> Result<Option<V>, AllocError> {
+        proof {
+            sorted_distinct(self.entries@);
+        }
+        match self.search(k) {
+            Ok(i) => {
+                let c: V = self.entries[i].1.try_clone()?;
+                Ok(Some(c))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+impl<K: Ord + Copy, V: Copy> BTreeMap<K, V> {
+    pub fn entry_at(&self, i: usize) -> Option<(K, V)> {
+        if i < self.entries.len() {
+            Some(self.entries[i])
+        } else {
+            None
+        }
+    }
+}
