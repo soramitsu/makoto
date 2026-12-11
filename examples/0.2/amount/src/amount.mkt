@@ -2,7 +2,10 @@
 const UNITS_TOP: u128 = 3402823669209384634633746074317682114;
 
 impl AmountError {
-    pub fn code(&self) -> u8 {
+    /// A stable numeric code for logs and foreign callers.
+    pub fn code(&self) -> u8
+        ensures 1 <= result && result <= 6
+    {
         match self {
             AmountError::Empty => 1,
             AmountError::BadByte(_) => 2,
@@ -19,19 +22,18 @@ fn digit(b: u8) -> Result<u128, AmountError>
     ensures is_ok(result) <==> is_digit(b)
     ensures is_ok(result) ==> unwrap_spec(result) == b - 48
 {
-    if b < 48 || b > 57 {
-        Err(AmountError::BadByte(0))
-    } else {
-        Ok((b - 48) as u128)
-    }
+    if b < 48 || b > 57 { Err(AmountError::BadByte(0)) } else { Ok((b - 48) as u128) }
 }
 
 /// The integer part `s[start..k)` and where it ends: `k == s.len()` or `s[k]` is `.`.
 fn integer_part(s: &str, start: usize) -> Result<(u128, usize), AmountError>
     requires start <= s.len()
     ensures match result {
-        Ok((v, k)) => start <= k && k <= s.len() && digits_in(s@, start, k)
-            && v == dec(s@, start, k) && v <= 3402823669209384634633746074317682114
+        Ok((v, k)) => start <= k
+            && k <= s.len()
+            && digits_in(s@, start, k)
+            && v == dec(s@, start, k)
+            && v <= 3402823669209384634633746074317682114
             && (k == s.len() || s[k] == 46),
         Err(_) => true,
     }
@@ -75,8 +77,15 @@ fn integer_part(s: &str, start: usize) -> Result<(u128, usize), AmountError>
 /// The fraction after a `.` at `s[k]`, scaled to minor units.
 fn fraction(s: &str, k: usize) -> Result<u128, AmountError>
     requires k < s.len() && s[k] == 46
-    ensures is_ok(result) <==> (k + 2 <= s.len() && s.len() <= k + 3 && digits_in(s@, k + 1, s.len()))
-    ensures is_ok(result) ==> unwrap_spec(result) == (if s.len() == k + 2 { dec(s@, k + 1, s.len()) * 10 } else { dec(s@, k + 1, s.len()) })
+    ensures is_ok(result)
+        <==> (k + 2 <= s.len() && s.len() <= k + 3 && digits_in(s@, k + 1, s.len()))
+    ensures is_ok(result)
+        ==> unwrap_spec(result)
+            == (if s.len() == k + 2 {
+                dec(s@, k + 1, s.len()) * 10
+            } else {
+                dec(s@, k + 1, s.len())
+            })
 {
     let n: usize = s.len();
     if n == k + 1 {
@@ -87,14 +96,18 @@ fn fraction(s: &str, k: usize) -> Result<u128, AmountError>
     }
     let tens: u128 = match digit(s[k + 1]) {
         Ok(d) => d,
-        Err(_) => return Err(AmountError::BadByte(k + 1)),
+        Err(_) => {
+            return Err(AmountError::BadByte(k + 1));
+        }
     };
     if n == k + 2 {
         return Ok(tens * 10);
     }
     let ones: u128 = match digit(s[k + 2]) {
         Ok(d) => d,
-        Err(_) => return Err(AmountError::BadByte(k + 2)),
+        Err(_) => {
+            return Err(AmountError::BadByte(k + 2));
+        }
     };
     Ok(tens * 10 + ones)
 }
