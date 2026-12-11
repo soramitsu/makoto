@@ -1,6 +1,7 @@
 //! `kamotsu audit`: Komainu's report — the capability grant, the effects each function
 //! declares and charges, the effects reachable from the entry point, and the assumption
-//! ledger (`kotowari/00-charter.md` §4.1, `kotowari/01-language.md` §5.2).
+//! ledger (`kotowari/00-charter.md` §4.1, `kotowari/01-language.md` §5.2). [0.2] Every set
+//! names any of the eight capabilities, in ascending name order (ch. 05 §11.4).
 //!
 //! With an index, check the root's locked source identities for registry notices first.
 
@@ -60,7 +61,11 @@ fn audit(ctx: &Ctx, indexed: Option<(RegistryAudit, SourceLock)>) -> i32 {
 
 fn capabilities(ctx: &Ctx, pkg: &crate::Package) -> Option<(Value, usize)> {
     let r = ctx.reporter;
-    let names = |es: &[makoto_core::Effect]| es.iter().map(|e| capability_of(*e).as_str()).collect::<Vec<_>>();
+    // The eight capabilities of 0.2 in their canonical (ascending name) order, the order of
+    // `granted` and of the certificate's sets (ch. 05 §11.4); a 0.1 package has only `io`.
+    let names = |es: &[makoto_core::Effect]| {
+        es.iter().map(|e| capability_of(*e)).collect::<std::collections::BTreeSet<_>>().into_iter().map(|c| c.as_str()).collect::<Vec<_>>()
+    };
     let granted: Vec<&str> = pkg.granted().iter().map(|c| c.as_str()).collect();
     let fx = &pkg.front.effects;
     let mut text = format!(

@@ -23,7 +23,19 @@ pub fn fault_status(c: FaultClass) -> i32 {
 }
 
 pub fn run(ctx: &Ctx) -> i32 {
+    run_with(ctx, &super::interp::InterpOptions::default())
+}
+
+/// `kamotsu run` with the interpreter options of ch. 05 §11.3 (`--sched-seed`,
+/// `--alloc-fail-at`, `--alloc-fail-seed`, `--world`).
+pub fn run_with(ctx: &Ctx, options: &super::interp::InterpOptions) -> i32 {
     let r = ctx.reporter;
+    if !options.is_default() {
+        r.record("interpreter-options", options.to_json());
+    }
+    if let Some(status) = super::interp::refuse_unapplied(ctx, options) {
+        return status;
+    }
     let Some(pkg) = ctx.load_for(crate::approval::Operation::source("run")) else { return FAILURE };
     if pkg.manifest.library.is_some() {
         r.diagnostic(&Diagnostic::error(codes::SOURCE, Span::DUMMY, "a source library has no entry point; run a binary consumer or use kamotsu test"), &pkg.map);

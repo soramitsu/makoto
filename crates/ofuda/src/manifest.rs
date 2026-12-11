@@ -51,9 +51,25 @@
 //! ([`crate::policy::Policy::package`]), and refuse every release (reason codes
 //! [`codes::VERIFIED_CODEGEN`] and [`codes::UNPROVEN_ASSUMPTIONS`]), even with every proof
 //! accepted. [`crate::policy::Policy::static_refusals`] reports them before any proof is run.
+//!
+//! # The 0.2 manifest (ch. 05 §11.1)
+//!
+//! `[toolchain] makoto` selects the language ([`Language`]); this toolchain accepts `"0.1.0"`
+//! and `"0.2.0"` ([`Manifest::check_toolchain`]). A `0.1.0` manifest is parsed exactly as
+//! before, diagnostics included. A `0.2.0` manifest differs in four places:
+//!
+//! | Item | `0.1.0` | `0.2.0` |
+//! | --- | --- | --- |
+//! | `proof_profile` | `makoto-linear/1`–`/3`, `saniwa/0.1` | `makoto-linear/4`, `saniwa/0.2`; a 0.1 profile is refused with [`codes::PROFILE_01_REQUESTED`] (`O0920`) |
+//! | `[capabilities]` | `io` (other effect names: "not supported in 0.1") | `io alloc fs net time rand env thread`; `ffi`, `hw`: "not supported in 0.2"; any other name [`codes::UNKNOWN_CAPABILITY`] (`O0923`) |
+//! | `[runtime]` | unknown table | `workers`, `task_stack_kib` (64..=8192), `max_handles` (128..=16777216), [`codes::RUNTIME_TABLE`] (`O0921`) for a value out of range, an unknown key, a library, a package with neither `thread` nor a host effect, or `workers`/`task_stack_kib` without `thread` |
+//! | `[verification]` | — | unchanged |
 
 use crate::toml_doc::{self, find, Cx, Entry};
-use crate::{codes, into_diagnostics, names, Capability, EDITION, FUTURE_CAPABILITIES};
+use crate::{
+    codes, into_diagnostics, names, needs_host_runtime, Capability, Language, EDITION, FUTURE_CAPABILITIES,
+    UNSUPPORTED_02_CAPABILITIES,
+};
 use makoto_base::{Diagnostic, Diagnostics, FileId, Span};
 use std::collections::{BTreeMap, BTreeSet};
 mod generator;
@@ -92,6 +108,42 @@ pub struct Manifest {
     pub verification: Verification,
     /// `[capabilities]`: the granted set (entries set to `true`).
     pub capabilities: BTreeSet<Capability>,
+    /// [0.2] The language `[toolchain] makoto` selects. A manifest naming a version this
+    /// toolchain does not build is parsed by the 0.1 rules and then refused by
+    /// [`Manifest::check_toolchain`].
+    pub language: Language,
+    /// [0.2] `[runtime]` as written, with defaults for omitted keys. Absent when the table is.
+    /// Read [`Manifest::runtime_config`] for the configuration a build uses.
+    pub runtime: Option<RuntimeConfig>,
+}
+
+/// [0.2] The host runtime configuration of a binary with `thread` or a host effect
+/// (`[runtime]`, ch. 05 §11.1). It is part of the build: it is recorded in the certificate
+/// (`runtime`, §11.5) and compiled into the artifact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    /// `workers`: worker threads; 0 means the online CPUs at start-up (`thread` only).
+    pub workers: u32,
+    /// `task_stack_kib`: the stack reservation per task, 64..=8192, plus a guard page
+    /// (`thread` only).
+    pub task_stack_kib: u32,
+    /// `max_handles`: open host handles, 128..=16777216; exhaustion returns `-EMFILE`.
+    pub max_handles: u32,
+}
+
+impl RuntimeConfig {
+    /// The defaults of ch. 05 §11.1.
+    pub const DEFAULT: RuntimeConfig = RuntimeConfig { workers: 0, task_stack_kib: 256, max_handles: 65_536 };
+    /// The admitted range of `task_stack_kib`.
+    pub const TASK_STACK_KIB: std::ops::RangeInclusive<u32> = 64..=8192;
+    /// The admitted range of `max_handles`.
+    pub const MAX_HANDLES: std::ops::RangeInclusive<u32> = 128..=16_777_216;
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        RuntimeConfig::DEFAULT
+    }
 }
 
 /// A named registry and the version requirement written by the declaring package.
@@ -123,10 +175,14 @@ pub struct Verification {
 }
 
 impl Manifest {
-    /// Check that the manifest names the running toolchain (`[toolchain] makoto` is exact: a
-    /// different toolchain is a different build).
+    /// Check that the running toolchain builds the language the manifest names (`[toolchain]
+    /// makoto` is exact: a different toolchain is a different build). The running toolchain
+    /// `running` builds its own version and, when that is one of [`Language::ALL`], every
+    /// language of [`Language::ALL`]: a 0.2 toolchain builds `0.1.0` packages by the 0.1 rules
+    /// (S2-22, S2-30) and `0.2.0` packages by the 0.2 rules.
     pub fn check_toolchain(&self, running: &str) -> Result<(), Diagnostic> {
-        if self.toolchain == running {
+        let builds = |v: &str| v == running || (Language::parse(running).is_some() && Language::parse(v).is_some());
+        if builds(&self.toolchain) {
             Ok(())
         } else {
             Err(Diagnostic::error(
@@ -139,9 +195,24 @@ impl Manifest {
             ))
         }
     }
+
+    /// [0.2] The host runtime configuration of the build: the `[runtime]` table or its
+    /// defaults for a 0.2 binary granted `thread` or a host effect, and `None` otherwise
+    /// (ch. 05 §11.1, §11.5). The parser has already refused a table anywhere else.
+    pub fn runtime_config(&self) -> Option<RuntimeConfig> {
+        let applies = self.language.is_02() && self.library.is_none() && needs_host_runtime(&self.capabilities);
+        applies.then(|| self.runtime.unwrap_or_default())
+    }
 }
 
 const ROOT_TABLES: &[&str] = &["package", "toolchain", "dependencies", "library", "verification", "capabilities", "generator"];
+/// [0.2] The root tables of a `0.2.0` manifest.
+const ROOT_TABLES_02: &[&str] =
+    &["package", "toolchain", "dependencies", "library", "verification", "capabilities", "generator", "runtime"];
+/// The proof profiles a `0.1.0` manifest may name.
+const PROFILES_01: &[&str] = &["makoto-linear/1", "makoto-linear/2", "makoto-linear/3", "saniwa/0.1"];
+/// [0.2] The proof profiles a `0.2.0` manifest may name (ch. 05 §11.1, D-193).
+const PROFILES_02: &[&str] = &["makoto-linear/4", "saniwa/0.2"];
 const REQUIRED_KEYS: &[&str] = &[
     "memory_safety",
     "arithmetic_safety",
@@ -165,8 +236,10 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
     let root = toml_doc::parse(text, file, "Kamotsu.toml").map_err(|d| into_diagnostics(vec![d]))?;
     let mut cx = Cx::new(file);
     let top = None;
+    let language = declared_language(&root);
+    let root_tables = if language.is_02() { ROOT_TABLES_02 } else { ROOT_TABLES };
     for e in &root {
-        if !ROOT_TABLES.contains(&e.key.as_str()) {
+        if !root_tables.contains(&e.key.as_str()) {
             cx.key_error(codes::UNKNOWN_TABLE, e, format!("unknown table `[{}]` in Kamotsu.toml", e.key));
         } else {
             cx.table(e, &e.key);
@@ -227,13 +300,7 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
                 });
                 if let Some(e) = find(t, "proof_profile") {
                     if let Some(name) = cx.string(e, "toolchain.proof_profile") {
-                        match name {
-                            "makoto-linear/1" | "makoto-linear/2" | "makoto-linear/3" | "saniwa/0.1" => {
-                                proof_profile = Some(name.to_owned())
-                            }
-                            _ => cx.value_error(codes::INVALID_VALUE, e,
-                                format!("unknown proof profile `{name}` (expected `makoto-linear/3`, `makoto-linear/2`, `makoto-linear/1` or `saniwa/0.1`)")),
-                        }
+                        proof_profile = check_profile(&mut cx, e, name, language);
                     }
                 }
             }
@@ -326,7 +393,15 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
         if let toml_doc::Value::Table(t) = &ce.item.value {
             for e in t {
                 let ctx = format!("capabilities.{}", e.key);
-                match Capability::parse(&e.key) {
+                if language.is_02() {
+                    if let Some(cap) = capability_02(&mut cx, e) {
+                        if cx.boolean(e, &ctx) == Some(true) {
+                            capabilities.insert(cap);
+                        }
+                    }
+                    continue;
+                }
+                match Capability::parse(&e.key).filter(|c| c.in_language(Language::V0_1)) {
                     Some(cap) => {
                         if cx.boolean(e, &ctx) == Some(true) {
                             capabilities.insert(cap);
@@ -346,6 +421,12 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
             }
         }
     }
+
+    // [runtime] (0.2 only; in a 0.1 manifest it was refused above as an unknown table)
+    let runtime = match find(&root, "runtime") {
+        Some(re) if language.is_02() => parse_runtime(&mut cx, re, library.is_some(), &capabilities),
+        _ => None,
+    };
 
     if !cx.errors.is_empty() {
         return Err(into_diagnostics(cx.errors));
@@ -367,6 +448,8 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
             dependency_spans,
             strict_dependencies: strict_dependencies.unwrap_or(false),
             public_dependencies,
+            language,
+            runtime,
         }),
         // Every `None` above has pushed an error, so this arm is not reached; it fails closed.
         _ => Err(into_diagnostics(vec![Diagnostic::error(
@@ -375,6 +458,115 @@ pub fn parse_manifest(text: &str, file: FileId) -> Result<Manifest, Diagnostics>
             "incomplete manifest",
         )])),
     }
+}
+
+/// The language the manifest text declares, read without reporting anything (for reading a
+/// package's other files by the right rules when the manifest itself has errors). Text that is
+/// not TOML, or that names no language this toolchain builds, is 0.1.
+pub fn language_of(text: &str) -> Language {
+    toml_doc::parse(text, FileId(0), "Kamotsu.toml").map(|root| declared_language(&root)).unwrap_or(Language::V0_1)
+}
+
+/// The language a manifest declares, read without reporting anything: the `[toolchain] makoto`
+/// string when it names a language this toolchain builds, else 0.1 (whose rules then apply,
+/// and [`Manifest::check_toolchain`] refuses the version).
+fn declared_language(root: &[Entry]) -> Language {
+    let Some(toml_doc::Value::Table(t)) = find(root, "toolchain").map(|e| &e.item.value) else { return Language::V0_1 };
+    match find(t, "makoto").map(|e| &e.item.value) {
+        Some(toml_doc::Value::String(v)) => Language::parse(v).unwrap_or(Language::V0_1),
+        _ => Language::V0_1,
+    }
+}
+
+/// `toolchain.proof_profile`: a profile of the manifest's language. In a 0.2 manifest a 0.1
+/// profile is refused with `O0920` (D-193: a 0.1 profile belongs to the 0.1 toolchain).
+fn check_profile(cx: &mut Cx, e: &Entry, name: &str, language: Language) -> Option<String> {
+    let (own, other) = if language.is_02() { (PROFILES_02, PROFILES_01) } else { (PROFILES_01, PROFILES_02) };
+    if own.contains(&name) {
+        return Some(name.to_owned());
+    }
+    if language.is_02() && other.contains(&name) {
+        cx.value_error(
+            codes::PROFILE_01_REQUESTED,
+            e,
+            format!("proof profile `{name}` belongs to the 0.1 toolchain; a `makoto = \"0.2.0\"` package selects `makoto-linear/4` or `saniwa/0.2` (D-193)"),
+        );
+    } else if other.contains(&name) {
+        cx.value_error(
+            codes::INVALID_VALUE,
+            e,
+            format!("proof profile `{name}` belongs to the 0.2 language; it needs `makoto = \"0.2.0\"` (this package names 0.1.0)"),
+        );
+    } else if language.is_02() {
+        cx.value_error(codes::INVALID_VALUE, e, format!("unknown proof profile `{name}` (expected `makoto-linear/4` or `saniwa/0.2`)"));
+    } else {
+        cx.value_error(codes::INVALID_VALUE, e,
+            format!("unknown proof profile `{name}` (expected `makoto-linear/3`, `makoto-linear/2`, `makoto-linear/1` or `saniwa/0.1`)"));
+    }
+    None
+}
+
+/// [0.2] A `[capabilities]` key of a 0.2 manifest: one of the eight effect names, else
+/// "not supported in 0.2" for `ffi` and `hw` and `O0923` for any other name.
+fn capability_02(cx: &mut Cx, e: &Entry) -> Option<Capability> {
+    if let Some(cap) = Capability::parse(&e.key) {
+        return Some(cap);
+    }
+    if UNSUPPORTED_02_CAPABILITIES.contains(&e.key.as_str()) {
+        cx.key_error(codes::UNSUPPORTED, e, format!("capability `{}` is not supported in 0.2", e.key));
+    } else {
+        cx.key_error(
+            codes::UNKNOWN_CAPABILITY,
+            e,
+            format!("unknown capability `{}` in [capabilities]; 0.2 has `io alloc fs net time rand env thread`", e.key),
+        );
+    }
+    None
+}
+
+/// [0.2] `[runtime]` (ch. 05 §11.1): only in a binary granted `thread` or a host effect,
+/// `workers` and `task_stack_kib` only with `thread`, every value in range, no other key.
+/// Every violation is `O0921`. The value is the table with defaults for omitted keys.
+fn parse_runtime(cx: &mut Cx, e: &Entry, library: bool, granted: &BTreeSet<Capability>) -> Option<RuntimeConfig> {
+    // A `[runtime]` that is not a table was reported with the root tables.
+    let toml_doc::Value::Table(t) = &e.item.value else { return None };
+    let before = cx.errors.len();
+    for k in t {
+        if !["workers", "task_stack_kib", "max_handles"].contains(&k.key.as_str()) {
+            cx.key_error(codes::RUNTIME_TABLE, k, format!("unknown key `{}` in [runtime]; expected `workers`, `task_stack_kib` or `max_handles`", k.key));
+        }
+    }
+    if library {
+        cx.key_error(codes::RUNTIME_TABLE, e, "a source library has no `[runtime]`: the host runtime is configured by the binary that links it");
+    } else if !needs_host_runtime(granted) {
+        cx.key_error(
+            codes::RUNTIME_TABLE,
+            e,
+            "`[runtime]` configures the host runtime of a binary with `thread` or a host effect (`env`, `fs`, `net`, `rand`, `time`), and this package is granted none",
+        );
+    }
+    let threads = granted.contains(&Capability::Thread);
+    let mut config = RuntimeConfig::DEFAULT;
+    for (key, slot, range) in [
+        ("workers", &mut config.workers, 0..=u32::MAX),
+        ("task_stack_kib", &mut config.task_stack_kib, RuntimeConfig::TASK_STACK_KIB),
+        ("max_handles", &mut config.max_handles, RuntimeConfig::MAX_HANDLES),
+    ] {
+        let Some(k) = find(t, key) else { continue };
+        if key != "max_handles" && !threads {
+            cx.key_error(codes::RUNTIME_TABLE, k, format!("`runtime.{key}` configures tasks and needs the `thread` capability"));
+        }
+        let Some(n) = cx.integer(k, &format!("runtime.{key}")) else { continue };
+        match u32::try_from(n).ok().filter(|n| range.contains(n)) {
+            Some(n) => *slot = n,
+            None => cx.value_error(
+                codes::RUNTIME_TABLE,
+                k,
+                format!("`runtime.{key}` is {}..={}, found {n}", range.start(), range.end()),
+            ),
+        }
+    }
+    (cx.errors.len() == before).then_some(config)
 }
 
 /// `dependencies.<name>.visibility`: whether the edge is public. Reports a value other than
@@ -509,8 +701,136 @@ io = true
         assert_eq!(v.verified_codegen, Some(false));
         assert_eq!(v.allow_unproven_assumptions, Some(false));
         assert_eq!(m.capabilities, BTreeSet::from([Capability::Io]));
+        assert_eq!(m.language, Language::V0_1);
+        assert_eq!((m.runtime, m.runtime_config()), (None, None));
         assert!(m.check_toolchain("0.1.0").is_ok());
-        assert_eq!(m.check_toolchain("0.2.0").unwrap_err().code, codes::TOOLCHAIN_MISMATCH);
+        // A 0.2 toolchain builds 0.1 packages (S2-22, S2-30); any other toolchain does not.
+        assert!(m.check_toolchain("0.2.0").is_ok());
+        assert_eq!(m.check_toolchain("0.3.0").unwrap_err().code, codes::TOOLCHAIN_MISMATCH);
+        let future = parse_manifest(&GOOD.replace("makoto = \"0.1.0\"", "makoto = \"0.3.0\""), FileId(0)).unwrap();
+        assert_eq!(future.language, Language::V0_1);
+        assert_eq!(future.check_toolchain("0.1.0").unwrap_err().code, codes::TOOLCHAIN_MISMATCH);
+        assert!(future.check_toolchain("0.3.0").is_ok());
+    }
+
+    // ---- [0.2] ch. 05 §11.1 ----------------------------------------------------------------
+
+    /// A 0.2 manifest: the chapter 05 manifest with `makoto = "0.2.0"`, the native 0.2
+    /// profile, and a service's grants.
+    fn good_02() -> String {
+        GOOD.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"")
+            .replace("io = true", "io = true\nalloc = true\nnet = true\nthread = true\nfs = false")
+    }
+
+    #[test]
+    fn a_02_manifest_grants_the_eight_effects_and_selects_a_02_profile() {
+        let m = parse_manifest(&good_02(), FileId(0)).unwrap();
+        assert_eq!(m.language, Language::V0_2);
+        assert_eq!(m.proof_profile.as_deref(), Some("makoto-linear/4"));
+        assert_eq!(m.capabilities, BTreeSet::from([Capability::Io, Capability::Alloc, Capability::Net, Capability::Thread]));
+        assert!(m.check_toolchain("0.1.0").is_ok() && m.check_toolchain("0.2.0").is_ok());
+        // No table: the defaults apply to a binary with `thread` or a host effect.
+        assert_eq!(m.runtime, None);
+        assert_eq!(m.runtime_config(), Some(RuntimeConfig::DEFAULT));
+        assert_eq!(RuntimeConfig::DEFAULT, RuntimeConfig { workers: 0, task_stack_kib: 256, max_handles: 65536 });
+        let all = good_02().replace("fs = false", "fs = true\ntime = true\nrand = true\nenv = true");
+        assert_eq!(parse_manifest(&all, FileId(0)).unwrap().capabilities, BTreeSet::from(Capability::ALL));
+        let lean = good_02().replace("makoto-linear/4", "saniwa/0.2");
+        assert_eq!(parse_manifest(&lean, FileId(0)).unwrap().proof_profile.as_deref(), Some("saniwa/0.2"));
+        // Only `io`: no host runtime, so no runtime configuration.
+        let console = GOOD.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"");
+        let m = parse_manifest(&console, FileId(0)).unwrap();
+        assert_eq!((m.language, m.runtime_config()), (Language::V0_2, None));
+        // A library never has one, whatever it is granted.
+        let lib = good_02().replace("[dependencies]", "[library]\nmodules = [\"net\"]\n[dependencies]");
+        assert_eq!(parse_manifest(&lib, FileId(0)).unwrap().runtime_config(), None);
+    }
+
+    #[test]
+    fn the_declared_language_of_text() {
+        assert_eq!(language_of(GOOD), Language::V0_1);
+        assert_eq!(language_of(&good_02()), Language::V0_2);
+        assert_eq!(language_of(&good_02().replace("makoto-linear/4", "makoto-linear/3")), Language::V0_2);
+        assert_eq!(language_of("[toolchain]\nmakoto = \"0.3.0\"\n"), Language::V0_1);
+        assert_eq!(language_of("[toolchain\n"), Language::V0_1);
+        assert_eq!(language_of(""), Language::V0_1);
+    }
+
+    #[test]
+    fn a_02_package_asking_for_a_01_profile_is_refused_with_o0920() {
+        for old in ["makoto-linear/3", "makoto-linear/2", "makoto-linear/1", "saniwa/0.1"] {
+            let text = good_02().replace("makoto-linear/4", old);
+            let d = parse_manifest(&text, FileId(0)).unwrap_err();
+            let d = d.iter().next().unwrap();
+            assert_eq!(d.code, codes::PROFILE_01_REQUESTED, "{old}");
+            assert_eq!(&text[d.span.lo as usize..d.span.hi as usize], format!("\"{old}\""));
+            assert!(d.message.contains("0.1 toolchain"), "{}", d.message);
+        }
+        assert_eq!(codes_of(&good_02().replace("makoto-linear/4", "makoto-linear/5")), [codes::INVALID_VALUE]);
+        // The 0.2 profiles are not 0.1 profiles: a 0.1 manifest naming one is invalid, as before.
+        for new in ["makoto-linear/4", "saniwa/0.2"] {
+            let text = GOOD.replace("[toolchain]", &format!("[toolchain]\nproof_profile = \"{new}\""));
+            assert_eq!(codes_of(&text), [codes::INVALID_VALUE], "{new}");
+        }
+    }
+
+    #[test]
+    fn capability_names_by_language() {
+        // 0.1: unchanged diagnostics.
+        assert_eq!(codes_of(&GOOD.replace("io = true", "io = true\nthread = true")), [codes::UNSUPPORTED]);
+        let d = parse_manifest(&GOOD.replace("io = true", "io = true\nthread = true"), FileId(0)).unwrap_err();
+        assert!(d.iter().next().unwrap().message.contains("not supported in 0.1"));
+        assert_eq!(codes_of(&GOOD.replace("io = true", "io = true\nnetwork = true")), [codes::UNKNOWN_KEY]);
+        // 0.2: `ffi` and `hw` stay unsupported; anything else unknown is O0923.
+        for name in ["ffi", "hw"] {
+            let text = good_02().replace("fs = false", &format!("{name} = true"));
+            let d = parse_manifest(&text, FileId(0)).unwrap_err();
+            let d = d.iter().next().unwrap();
+            assert_eq!(d.code, codes::UNSUPPORTED);
+            assert!(d.message.contains("not supported in 0.2"), "{}", d.message);
+            assert_eq!(&text[d.span.lo as usize..d.span.hi as usize], name);
+        }
+        for name in ["network", "threads", "IO", "unsafe"] {
+            assert_eq!(codes_of(&good_02().replace("fs = false", &format!("{name} = true"))), [codes::UNKNOWN_CAPABILITY], "{name}");
+        }
+        assert_eq!(codes_of(&good_02().replace("fs = false", "fs = \"yes\"")), [codes::WRONG_TYPE]);
+    }
+
+    #[test]
+    fn the_runtime_table() {
+        let with = |table: &str| format!("{}\n[runtime]\n{table}", good_02());
+        let m = parse_manifest(&with("workers = 4\ntask_stack_kib = 512\nmax_handles = 128\n"), FileId(0)).unwrap();
+        let config = RuntimeConfig { workers: 4, task_stack_kib: 512, max_handles: 128 };
+        assert_eq!((m.runtime, m.runtime_config()), (Some(config), Some(config)));
+        let m = parse_manifest(&with("max_handles = 16777216\n"), FileId(0)).unwrap();
+        assert_eq!(m.runtime_config(), Some(RuntimeConfig { max_handles: 16_777_216, ..RuntimeConfig::DEFAULT }));
+        let m = parse_manifest(&with("task_stack_kib = 64\n"), FileId(0)).unwrap();
+        assert_eq!(m.runtime_config().unwrap().task_stack_kib, 64);
+        assert!(parse_manifest(&with(""), FileId(0)).unwrap().runtime == Some(RuntimeConfig::DEFAULT));
+
+        // Values out of range and unknown keys.
+        for table in [
+            "task_stack_kib = 63\n", "task_stack_kib = 8193\n", "max_handles = 127\n",
+            "max_handles = 16777217\n", "workers = -1\n", "workers = 4294967296\n", "stack = 1\n",
+        ] {
+            assert_eq!(codes_of(&with(table)), [codes::RUNTIME_TABLE], "{table}");
+        }
+        assert_eq!(codes_of(&with("workers = \"4\"\n")), [codes::WRONG_TYPE]);
+        assert_eq!(codes_of(&format!("runtime = 3\n{}", good_02())), [codes::WRONG_TYPE]);
+
+        // Placement: not in a library; not without `thread` or a host effect; `workers` and
+        // `task_stack_kib` only with `thread`.
+        let lib = with("max_handles = 256\n").replace("[dependencies]", "[library]\nmodules = [\"net\"]\n[dependencies]");
+        assert_eq!(codes_of(&lib), [codes::RUNTIME_TABLE]);
+        let console = with("max_handles = 256\n").replace("alloc = true\nnet = true\nthread = true\n", "alloc = true\n");
+        assert_eq!(codes_of(&console), [codes::RUNTIME_TABLE]);
+        let no_threads = with("workers = 2\ntask_stack_kib = 128\nmax_handles = 256\n").replace("thread = true\n", "");
+        assert_eq!(codes_of(&no_threads), [codes::RUNTIME_TABLE, codes::RUNTIME_TABLE]);
+        let host_only = with("max_handles = 256\n").replace("thread = true\n", "");
+        assert_eq!(parse_manifest(&host_only, FileId(0)).unwrap().runtime_config().unwrap().max_handles, 256);
+
+        // In a 0.1 manifest `[runtime]` is an unknown table, exactly as before.
+        assert_eq!(codes_of(&format!("{GOOD}\n[runtime]\nworkers = 1\n")), [codes::UNKNOWN_TABLE]);
     }
 
     #[test]

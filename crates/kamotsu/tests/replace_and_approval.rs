@@ -237,7 +237,8 @@ fn replacements_are_checked_on_the_final_graph() {
     package(tmp.path(), "binary/leaf", "leaf", None, &[]);
     let newer = package(tmp.path(), "newer/leaf", "leaf", Some("word"), &[]);
     let text = fs::read_to_string(newer.join("Kamotsu.toml")).unwrap();
-    fs::write(newer.join("Kamotsu.toml"), text.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"")).unwrap();
+    // A toolchain this build does not build (it builds 0.1.0 and 0.2.0).
+    fs::write(newer.join("Kamotsu.toml"), text.replace("makoto = \"0.1.0\"", "makoto = \"0.3.0\"")).unwrap();
     for name in ["left", "right"] {
         package(tmp.path(), &format!("bare/{name}"), name, Some(name), &[]);
     }
@@ -256,7 +257,7 @@ fn replacements_are_checked_on_the_final_graph() {
     let toolchain = attempt(&["--replace", "leaf=../newer/leaf"]);
     // Reading the replacement already applies the toolchain check of every manifest.
     refused(&toolchain, "O0101");
-    mentions(&toolchain, "O0101", &["0.2.0", "while reading the replacement for `leaf`"]);
+    mentions(&toolchain, "O0101", &["0.3.0", "while reading the replacement for `leaf`"]);
     let unused = attempt(&["--replace", "stray=../stray"]);
     refused(&unused, "K0006");
     mentions(&unused, "K0006", &["--replace stray=", "is unused"]);

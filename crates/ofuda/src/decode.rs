@@ -2,18 +2,22 @@
 //! the schema, the right types, the vocabulary, digests, and sets in ascending order.
 //! Record-level rules that the Rust types cannot express are checked afterwards by
 //! [`crate::ofuda::Ofuda::validate`].
+//!
+//! [0.2] The schema is chosen by `toolchain.makoto`: `"0.2.0"` adds the fields of ch. 05
+//! §11.5 ([`crate::ofuda::Services`]); any other value is the 0.1 schema, in which those
+//! fields are unknown (`O0603`).
 
 use crate::codes;
 use crate::inventory::{Role, SourceRecord};
 use crate::names::{ObligationClass, ObligationId};
 use crate::ofuda::{
     err, ArtifactRecord, Assumption, AssumptionKind, CapabilitySets, Codegen, NativeCodegen,
-    EnvAssumption, ExampleRecord, ExampleUse, Exemption, InterfaceRecord, Kernel, Ofuda,
-    ObligationRecord, PackageInfo, PackageKind, PolicyOutcome, PolicyRecord, RecipeRecord, SourceMode,
-    Sources, Status, Summary, ToolRecord, Tools, Toolchain, EDITABLE_REGISTRY_FORMAT_VERSION,
-    FORMAT_VERSION, PINNED_FORMAT_VERSION,
+    EnvAssumption, ExampleRecord, ExampleUse, Exemption, InterfaceRecord, IntrinsicRecord, Kernel, Ofuda,
+    ObligationRecord, PackageInfo, PackageKind, PolicyOutcome, PolicyRecord, RecipeRecord, RuntimeComponent,
+    RuntimeRecord, Services, SourceMode, Sources, Status, Summary, ToolRecord, Tools, Toolchain,
+    EDITABLE_REGISTRY_FORMAT_VERSION, FORMAT_VERSION, PINNED_FORMAT_VERSION,
 };
-use crate::{Capability, Stage, FUTURE_CAPABILITIES};
+use crate::{Capability, Language, Stage, FUTURE_CAPABILITIES, UNSUPPORTED_02_CAPABILITIES};
 use makoto_base::{Diagnostic, Digest};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -103,15 +107,18 @@ fn string_set(v: &Value, path: &str) -> R<BTreeSet<String>> {
     Ok(out)
 }
 
-fn capability_set(v: &Value, path: &str) -> R<BTreeSet<Capability>> {
+fn capability_set(v: &Value, path: &str, language: Language) -> R<BTreeSet<Capability>> {
     let names = string_set(v, path)?;
     let mut out = BTreeSet::new();
     for n in &names {
-        match Capability::parse(n) {
+        match Capability::parse(n).filter(|c| c.in_language(language)) {
             Some(c) => {
                 out.insert(c);
             }
-            None if FUTURE_CAPABILITIES.contains(&n.as_str()) => {
+            None if language.is_02() && UNSUPPORTED_02_CAPABILITIES.contains(&n.as_str()) => {
+                return Err(err(codes::OFUDA_INVALID_VALUE, path, format!("capability `{n}` is not supported in 0.2")))
+            }
+            None if !language.is_02() && FUTURE_CAPABILITIES.contains(&n.as_str()) => {
                 return Err(err(codes::OFUDA_INVALID_VALUE, path, format!("capability `{n}` is not supported in 0.1")))
             }
             None => return Err(err(codes::OFUDA_INVALID_VALUE, path, format!("unknown capability `{n}`"))),
@@ -130,9 +137,41 @@ const TOP: &[&str] = &[
     "core", "definitions", "base", "capabilities", "obligations", "summary", "assumptions", "examples",
     "environment", "codegen", "artifact", "package_policy",
 ];
+/// [0.2] The top-level fields of a 0.2 certificate without and with `runtime`.
+const TOP_02: &[&str] = &[
+    "ofuda", "edition", "stage", "package", "entry_points", "toolchain", "sources", "interfaces",
+    "core", "definitions", "base", "capabilities", "obligations", "summary", "assumptions", "examples",
+    "environment", "codegen", "artifact", "package_policy", "intrinsics", "partial",
+];
+const TOP_02_RUNTIME: &[&str] = &[
+    "ofuda", "edition", "stage", "package", "entry_points", "toolchain", "sources", "interfaces",
+    "core", "definitions", "base", "capabilities", "obligations", "summary", "assumptions", "examples",
+    "environment", "codegen", "artifact", "package_policy", "intrinsics", "partial", "runtime",
+];
+const TOOLCHAIN: &[&str] = &["makoto", "build", "kernel", "prelude", "proof_library", "portfolio", "ukehi_rules", "saniwa_profile"];
+const TOOLCHAIN_02: &[&str] = &[
+    "makoto", "build", "kernel", "prelude", "proof_library", "portfolio", "ukehi_rules", "saniwa_profile", "std",
+    "intrinsic_contracts",
+];
+
+/// The schema a certificate's `toolchain.makoto` selects; anything but `"0.2.0"` is read by the
+/// 0.1 schema (and an unknown version is then refused by comparison with the regenerated
+/// toolchain identity).
+fn declared_language(v: &Value) -> Language {
+    match v.get("toolchain").and_then(|t| t.get("makoto")).and_then(Value::as_str) {
+        Some(s) if Language::parse(s) == Some(Language::V0_2) => Language::V0_2,
+        _ => Language::V0_1,
+    }
+}
 
 pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
-    let m = object(v, "$", TOP)?;
+    let language = declared_language(v);
+    let top = match (language, v.get("runtime").is_some()) {
+        (Language::V0_2, true) => TOP_02_RUNTIME,
+        (Language::V0_2, false) => TOP_02,
+        _ => TOP,
+    };
+    let m = object(v, "$", top)?;
     let version = int(&m["ofuda"], "ofuda")?;
     if ![FORMAT_VERSION, PINNED_FORMAT_VERSION, EDITABLE_REGISTRY_FORMAT_VERSION].contains(&version) {
         return Err(err(codes::OFUDA_VERSION, "ofuda", format!("unsupported format version {version}")));
@@ -153,7 +192,8 @@ pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
         .map(|(i, e)| string(e, &format!("entry_points[{i}]")).map(str::to_string))
         .collect::<R<Vec<_>>>()?;
 
-    let toolchain = toolchain(&m["toolchain"], "toolchain")?;
+    let toolchain_fields = if language.is_02() { TOOLCHAIN_02 } else { TOOLCHAIN };
+    let toolchain = toolchain_with(&m["toolchain"], "toolchain", toolchain_fields)?;
 
     // Version 1 binds no source lock; versions 2 and 3 require one.
     let fields: &[&str] = if version == FORMAT_VERSION { &["tree", "files"] } else { &["tree", "files", "lock"] };
@@ -192,9 +232,9 @@ pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
 
     let c = object(&m["capabilities"], "capabilities", &["granted", "used", "reachable"])?;
     let capabilities = CapabilitySets {
-        granted: capability_set(&c["granted"], "capabilities.granted")?,
-        used: capability_set(&c["used"], "capabilities.used")?,
-        reachable: capability_set(&c["reachable"], "capabilities.reachable")?,
+        granted: capability_set(&c["granted"], "capabilities.granted", language)?,
+        used: capability_set(&c["used"], "capabilities.used", language)?,
+        reachable: capability_set(&c["reachable"], "capabilities.reachable", language)?,
     };
 
     let mut obligations = Vec::new();
@@ -262,6 +302,8 @@ pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
         )?,
     };
 
+    let services = if language.is_02() { Some(services(m)?) } else { None };
+
     Ok(Ofuda {
         edition,
         stage,
@@ -282,11 +324,62 @@ pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
         codegen,
         artifact,
         package_policy,
+        services,
     })
 }
 
-pub(crate) fn toolchain(v: &Value, path: &str) -> R<Toolchain> {
-    let t = object(v, path, &["makoto", "build", "kernel", "prelude", "proof_library", "portfolio", "ukehi_rules", "saniwa_profile"])?;
+/// [0.2] The fields of ch. 05 §11.5 of a certificate already known to be 0.2 (the object
+/// check above admitted exactly them).
+fn services(m: &Map<String, Value>) -> R<Services> {
+    let t = &m["toolchain"];
+    let mut intrinsics = Vec::new();
+    for (i, e) in array(&m["intrinsics"], "intrinsics")?.iter().enumerate() {
+        let p = format!("intrinsics[{i}]");
+        let r = object(e, &p, &["name", "contract"])?;
+        intrinsics.push(IntrinsicRecord {
+            name: string(&r["name"], &format!("{p}.name"))?.to_string(),
+            contract: digest(&r["contract"], &format!("{p}.contract"))?,
+        });
+    }
+    let partial = array(&m["partial"], "partial")?
+        .iter()
+        .enumerate()
+        .map(|(i, f)| string(f, &format!("partial[{i}]")).map(str::to_string))
+        .collect::<R<Vec<_>>>()?;
+    let runtime = match m.get("runtime") {
+        None => None,
+        Some(r) => {
+            let o = object(r, "runtime", &["workers", "task_stack_kib", "max_handles", "components"])?;
+            let word = |key: &str| -> R<u32> {
+                let n = count(&o[key], &format!("runtime.{key}"))?;
+                u32::try_from(n).map_err(|_| err(codes::OFUDA_INVALID_VALUE, &format!("runtime.{key}"), "out of range"))
+            };
+            let mut components = Vec::new();
+            for (i, c) in array(&o["components"], "runtime.components")?.iter().enumerate() {
+                let p = format!("runtime.components[{i}]");
+                let c = object(c, &p, &["id", "digest"])?;
+                components.push(RuntimeComponent {
+                    id: string(&c["id"], &format!("{p}.id"))?.to_string(),
+                    digest: digest(&c["digest"], &format!("{p}.digest"))?,
+                });
+            }
+            Some(RuntimeRecord { workers: word("workers")?, task_stack_kib: word("task_stack_kib")?, max_handles: word("max_handles")?, components })
+        }
+    };
+    Ok(Services {
+        std: digest(&t["std"], "toolchain.std")?,
+        intrinsic_contracts: digest(&t["intrinsic_contracts"], "toolchain.intrinsic_contracts")?,
+        intrinsics,
+        partial,
+        runtime,
+    })
+}
+
+/// The toolchain identity with exactly `fields`: [`TOOLCHAIN`] for a 0.1 certificate (`std`
+/// and `intrinsic_contracts` are then unknown fields), [`TOOLCHAIN_02`] for a 0.2 one (the 0.2
+/// digests are read by [`services`]).
+fn toolchain_with(v: &Value, path: &str, fields: &[&str]) -> R<Toolchain> {
+    let t = object(v, path, fields)?;
     let kp = format!("{path}.kernel");
     let k = object(&t["kernel"], &kp, &["name", "version", "build"])?;
     let rules = count(&t["ukehi_rules"], &format!("{path}.ukehi_rules"))?;

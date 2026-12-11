@@ -47,6 +47,21 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+/// [0.2] `runtime.components` of a 0.2 binary's certificate (ch. 05 §11.5): the measured
+/// runtime inputs of the recipe the artifact links, ascending by id. A verifier regenerates
+/// them from its own recipe at step 4.
+///
+/// The list is `makoto_cgen::HostLibraries::runtime_components()` of the host libraries the
+/// release build measured and linked (`HostNeeds::of_program`, then `native::host_libraries`).
+/// No release links the host runtime yet: a release builds under the closed recipe, which
+/// refuses a program that needs the runtime, and whether a release may link it is an open
+/// owner decision. Until then no released artifact has a component to list, so the list is
+/// empty; the call site and the comparison are final.
+pub(crate) fn runtime_components(pkg: &Package) -> Vec<ofuda::ofuda::RuntimeComponent> {
+    let _ = pkg;
+    Vec::new()
+}
+
 /// What a successful release produced.
 #[derive(Clone, Debug)]
 pub struct Released {
@@ -468,7 +483,7 @@ fn build_native(ctx: &Ctx, verified: &VerifiedPackage<'_>, staging: &Path, histo
         }
     };
     history.recipe(&recipe);
-    let c = match crate::native::emit(verified, Mode::Release) {
+    let c = match crate::native::emit(verified, Mode::Release, Some(recipe.target())) {
         Ok(c) => c,
         Err(d) => {
             ctx.diags(&d, &pkg.map);

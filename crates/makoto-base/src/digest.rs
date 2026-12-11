@@ -47,6 +47,9 @@ pub enum DigestKind {
     Policy,
     /// An Ofuda's canonical bytes.
     Ofuda,
+    /// [0.2] The canonical Core of one intrinsic record's clauses (`kotowari/05-toolchain.md`
+    /// §11.5, `intrinsics[].contract`). The tag is spelled as the specification writes it.
+    IntrinsicContract,
 }
 
 impl DigestKind {
@@ -69,6 +72,7 @@ impl DigestKind {
             DigestKind::Artifact => "artifact",
             DigestKind::Policy => "policy",
             DigestKind::Ofuda => "ofuda",
+            DigestKind::IntrinsicContract => "intrinsic_contract",
         }
     }
 }

@@ -374,5 +374,100 @@ fn attempt(
     Ok(outcomes)
 }
 
+/// [0.2] The manifest's `[runtime]` values, or their defaults (ch. 05 §11.1), as the C back
+/// end compiles them into the `main` of a program that runs under the host runtime. They are
+/// part of the build. A program that does not start the host runtime ignores them, so a 0.1
+/// program's C is unchanged.
+pub(crate) fn runtime_of(pkg: &Package) -> makoto_cgen::Runtime {
+    let config = pkg.manifest.runtime_config().unwrap_or(ofuda::RuntimeConfig::DEFAULT);
+    makoto_cgen::Runtime { workers: config.workers, task_stack_kib: config.task_stack_kib, max_handles: config.max_handles }
+}
+
+/// [0.2] The `std` library the toolchain carries (ch. 05 §11.4, D-166): the `.mkt` files
+/// directly under the workspace's `std/`, embedded by the build script from the same bytes
+/// as the `std` identity digest. Empty while the tree has no `std/`.
+pub(crate) const STD_FILES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/std_files.rs"));
+
+/// [0.2] The name of the carried library. A 0.2.0 package cannot depend on another package of
+/// this name.
+pub(crate) const STD_NAME: &str = "std";
+
+/// [0.2] The carried `std` as the snapshot of a library package, linked into every 0.2.0
+/// package like a path dependency named `std` and checked with the program at each use
+/// (ch. 05 §11.4). `None` when the toolchain carries no `std`.
+///
+/// Its modules are the `.mkt` files that are not `.spec.mkt` or `.proof.mkt`. The contract
+/// file `intrinsics.spec.mkt` is not linked as a module: it is the trusted contract source of
+/// the intrinsic records, identified by `toolchain.intrinsic_contracts`. Its manifest is
+/// [`std_manifest`]; the toolchain writes it, so it is the same in every build.
+pub(crate) fn std_snapshot(files: &[(&str, &[u8])]) -> Option<Result<ofuda::Snapshot, crate::package::LoadError>> {
+    let files: Vec<&(&str, &[u8])> = files.iter().filter(|(name, _)| *name != "intrinsics.spec.mkt").collect();
+    if files.is_empty() {
+        return None;
+    }
+    let modules: Vec<&str> = files
+        .iter()
+        .filter_map(|(name, _)| name.strip_suffix(".mkt"))
+        .filter(|stem| !stem.ends_with(".spec") && !stem.ends_with(".proof"))
+        .collect();
+    let mut sources: Vec<(String, Vec<u8>)> = files.iter().map(|(name, bytes)| (format!("src/{name}"), bytes.to_vec())).collect();
+    sources.push(("Kamotsu.toml".into(), std_manifest(&modules).into_bytes()));
+    Some(ofuda::Snapshot::from_files(sources, None).map_err(|diagnostics| crate::package::LoadError { diagnostics, map: makoto_base::SourceMap::new() }))
+}
+
+/// [0.2] The manifest of the carried `std`: a 0.2.0 library under `makoto-linear/4` with every
+/// verification property required and the eight capabilities granted. A program is charged
+/// only for the effects it reaches.
+pub(crate) fn std_manifest(modules: &[&str]) -> String {
+    let modules: Vec<String> = modules.iter().map(|m| format!("{m:?}")).collect();
+    format!(
+        "[package]\nname = \"{STD_NAME}\"\nversion = \"0.2.0\"\nedition = \"2027\"\n\n\
+         [toolchain]\nmakoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"\n\n\
+         [dependencies]\n\n[library]\nmodules = [{}]\n\n\
+         [verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\n\
+         functional_correctness = \"required\"\nconcurrency_safety = \"required\"\n\n\
+         [capabilities]\n{}",
+        modules.join(", "),
+        ofuda::Capability::ALL.iter().map(|c| format!("{} = true\n", c.as_str())).collect::<String>()
+    )
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod std_tests {
+    use super::*;
+
+    #[test]
+    fn the_runtime_table_and_its_defaults_agree_with_the_back_end() {
+        let d = ofuda::RuntimeConfig::DEFAULT;
+        assert_eq!(makoto_cgen::Runtime::default(), makoto_cgen::Runtime { workers: d.workers, task_stack_kib: d.task_stack_kib, max_handles: d.max_handles });
+    }
+
+    #[test]
+    fn the_carried_std_is_a_02_library_of_its_implementation_modules() {
+        assert!(std_snapshot(&[]).is_none());
+        assert!(std_snapshot(&[("intrinsics.spec.mkt", b"")]).is_none());
+        let files: &[(&str, &[u8])] = &[
+            ("cmp.mkt", b"pub fn max(a: u64, b: u64) -> u64 {\n    if a < b { b } else { a }\n}\n"),
+            ("cmp.spec.mkt", b""),
+            ("intrinsics.spec.mkt", b"spec"),
+            ("vec.mkt", b""),
+            ("vec.proof.mkt", b""),
+        ];
+        let snapshot = std_snapshot(files).unwrap().unwrap();
+        let paths: Vec<&str> = snapshot.paths().collect();
+        assert_eq!(paths, ["Kamotsu.toml", "src/cmp.mkt", "src/cmp.spec.mkt", "src/vec.mkt", "src/vec.proof.mkt"]);
+        let text = String::from_utf8(snapshot.get("Kamotsu.toml").unwrap().to_vec()).unwrap();
+        let manifest = ofuda::parse_manifest(&text, makoto_base::FileId(0)).unwrap();
+        assert_eq!(manifest.name, STD_NAME);
+        assert_eq!(manifest.language, ofuda::Language::V0_2);
+        assert_eq!(manifest.library, Some(["cmp".to_string(), "vec".to_string()].into()));
+        assert_eq!(manifest.capabilities.len(), 8);
+        assert_eq!(manifest.runtime_config(), None);
+        // The embedded list is the one the identity digest covers.
+        let inventory = makoto_base::from_canonical(include_str!(concat!(env!("OUT_DIR"), "/std_sources.json"))).unwrap();
+        assert_eq!(inventory.as_array().unwrap().len(), STD_FILES.len());
+    }
+}

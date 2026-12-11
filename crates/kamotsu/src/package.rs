@@ -127,6 +127,24 @@ impl Package {
         self.manifest.capabilities.clone()
     }
 
+    /// The language the package is written in (`[toolchain] makoto`).
+    pub fn language(&self) -> ofuda::Language {
+        self.manifest.language
+    }
+
+    /// The Ukehi rules the package's obligations are generated under: rules version 2
+    /// (ch. 04 §9) for a package written in Makoto 0.2.0, version 1 (exactly the 0.1 rules,
+    /// with `U0006` for external host records) for a 0.1.0 package. Every caller that
+    /// enumerates a package's obligations, the native profile included, selects through
+    /// this function.
+    pub fn rules(&self) -> ukehi::Rules {
+        if self.language().is_02() {
+            ukehi::Rules::V2
+        } else {
+            ukehi::Rules::V1
+        }
+    }
+
     pub(crate) fn capabilities(&self) -> ofuda::ofuda::CapabilitySets {
         let caps = |es: &[Effect]| es.iter().map(|e| capability_of(*e)).collect();
         ofuda::ofuda::CapabilitySets {
@@ -162,22 +180,15 @@ impl Package {
     }
 }
 
-/// The manifest capability of an effect of a loaded package. The 0.1 front end charges only
-/// `io` (the seven other effects are refused at the `uses` clause, and the Core validator
-/// refuses them with E0909), so the 0.2 effects cannot reach this function yet.
+/// The manifest capability of an effect of a loaded package: one capability per effect
+/// (D-194; ch. 05 §11.1). A 0.1 package is only ever charged `io` (the front end refuses the
+/// other effects at the `uses` clause and the Core validator with E0909).
 pub fn capability_of(e: Effect) -> Capability {
-    match e {
-        Effect::Io => Capability::Io,
-        Effect::Alloc | Effect::Fs | Effect::Net | Effect::Time | Effect::Rand | Effect::Env | Effect::Thread => {
-            unreachable!("effect `{}`: not supported in 0.1 (validated 0.1 Core charges only io)", e.name())
-        }
-    }
+    Capability::of_effect(e)
 }
 
 fn effect_of(c: Capability) -> Effect {
-    match c {
-        Capability::Io => Effect::Io,
-    }
+    c.effect()
 }
 
 fn error(code: &str, msg: impl Into<String>) -> Diagnostic {
@@ -248,9 +259,15 @@ fn read_metadata(snapshot: &Snapshot, map: &mut SourceMap, diags: &mut Diagnosti
         },
         None => None,
     };
-    // The package's policy file.
+    // The package's policy file, by the rules of the package's language (a 0.1 package's file
+    // is read exactly as by the 0.1 toolchain). The language is the one the manifest text
+    // declares, even when the manifest has errors.
+    let language = match &manifest {
+        Some(m) => m.language,
+        None => snapshot.get("Kamotsu.toml").map(|b| ofuda::language_of(&String::from_utf8_lossy(b))).unwrap_or(ofuda::Language::V0_1),
+    };
     let kotowari = match decode(snapshot, "Kotowari.toml", map, diags) {
-        Some((text, file)) => match ofuda::parse_policy(&text, file, PolicyRole::Package) {
+        Some((text, file)) => match ofuda::parse_policy_for(&text, file, PolicyRole::Package, language) {
             Ok(p) => Some(p),
             Err(d) => {
                 diags.extend(d);
@@ -396,6 +413,19 @@ mod tests {
     }
 
     #[test]
+    fn a_02_package_generates_its_goals_under_rules_version_2() {
+        let v02 = MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"");
+        let source = "pub fn f(a: [u8; 4], i: usize) -> u8\n    requires i < 4\n{\n    a[i]\n}\n";
+        for (name, manifest, rules) in [("rules1", MANIFEST.to_string(), ukehi::Rules::V1), ("rules2", v02, ukehi::Rules::V2)] {
+            let p = Pkg::new(name, &[("Kamotsu.toml", &manifest), ("src/main.mkt", MAIN), ("src/m.mkt", source)]);
+            let pkg = load(&p.0).unwrap_or_else(|e| panic!("{name}: {:?}", codes(&e)));
+            assert_eq!(pkg.rules(), rules);
+            let g = crate::prove::generate_goals(&pkg).unwrap_or_else(|d| panic!("{name}: {:?}", d.iter().map(|x| x.message.clone()).collect::<Vec<_>>()));
+            assert_eq!(g.obligations.rules, rules, "{name}");
+        }
+    }
+
+    #[test]
     fn loads_on_one_snapshot_with_inventory_and_interfaces() {
         let p = Pkg::new("ok", &[("Kamotsu.toml", MANIFEST), ("src/main.mkt", MAIN), ("src/m.mkt", "pub fn f() {}\n"), ("src/m.spec.mkt", "pub fn f();\n"), ("README.md", "not a source"), ("Kamotsu.lock", "not a source")]);
         let pkg = load(&p.0).unwrap_or_else(|e| panic!("{:?}", codes(&e)));
@@ -416,7 +446,8 @@ mod tests {
     fn refuses_bad_packages_with_their_codes() {
         let p = Pkg::new("nomanifest", &[("src/main.mkt", MAIN)]);
         assert!(codes(&load(&p.0).unwrap_err()).contains(&"O0402".to_string()));
-        let p = Pkg::new("toolchain", &[("Kamotsu.toml", &MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"")), ("src/main.mkt", MAIN), ("src/m.mkt", "")]);
+        // 0.1.0 and 0.2.0 are both built by this toolchain; 0.3.0 is not.
+        let p = Pkg::new("toolchain", &[("Kamotsu.toml", &MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.3.0\"")), ("src/main.mkt", MAIN), ("src/m.mkt", "")]);
         assert!(codes(&load(&p.0).unwrap_err()).contains(&"O0101".to_string()));
         let p = Pkg::new("orphan", &[("Kamotsu.toml", MANIFEST), ("src/main.mkt", MAIN), ("src/m.mkt", ""), ("src/n.spec.mkt", "")]);
         assert!(!codes(&load(&p.0).unwrap_err()).is_empty());

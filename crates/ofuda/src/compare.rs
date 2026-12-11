@@ -9,7 +9,7 @@
 //!
 //! | [`Part`] | Step | Fields |
 //! | --- | --- | --- |
-//! | `Source` | 4 | `ofuda` (the format version, which is the source mode), `edition`, `stage`, `package`, `entry_points`, `toolchain`, `sources`, `interfaces`, `core`, `definitions`, `base`, `capabilities`, the goal list (`obligations[]` ids and order, `class`, `span`, `goal`), `assumptions`, `examples`, `environment`, `codegen.evidence_kind`, `codegen.target` |
+//! | `Source` | 4 | `ofuda` (the format version, which is the source mode), `edition`, `stage`, `package`, `entry_points`, `toolchain` ([0.2] with `std` and `intrinsic_contracts`), `sources`, `interfaces`, `core`, `definitions`, `base`, `capabilities`, [0.2] `intrinsics`, `partial`, `runtime`, the goal list (`obligations[]` ids and order, `class`, `span`, `goal`), `assumptions`, `examples`, `environment`, `codegen.evidence_kind`, `codegen.target` |
 //! | `Replay` | 5 | `obligations[].status`, `.axioms`, `.depends_on`, `summary` |
 //! | `Native` | 7 | `codegen.generated_c`, `codegen.recipe`, `codegen.tools`, `codegen.reproducible`, `artifact` |
 //! | `Policy` | 6 | `package_policy` (the recomputed package policy's digest and verdict) |
@@ -22,6 +22,12 @@
 //! `obligations` and `assumptions` by id, `examples` by function — so that a missing entry,
 //! an extra entry, a changed entry and a reordering are each reported as such. The goal list
 //! must be equal: same ids, same goal digests, none missing, none extra, same order.
+//!
+//! [0.2] `intrinsics` is matched by name and `runtime.components` by id; `partial` is a list of
+//! names, each missing or extra name reported, and a reordering too (production order is
+//! normative). A `runtime` present on one side only is one mismatch of the whole field. The
+//! runtime configuration and component digests are source fields: a changed `[runtime]` or a
+//! different runtime build is refused at step 4, before the artifact is rebuilt (ch. 09 §4).
 
 use crate::ofuda::Ofuda;
 use crate::{canon, codes};
@@ -97,6 +103,18 @@ pub fn compare_parts(regenerated: &Ofuda, presented: &Ofuda, parts: &[Part]) -> 
                 cx.keyed("interfaces", &r["interfaces"], &p["interfaces"], "module", None, false);
                 for key in ["core", "definitions", "base", "capabilities"] {
                     cx.diff(key, &r[key], &p[key]);
+                }
+                cx.keyed("intrinsics", &r["intrinsics"], &p["intrinsics"], "name", None, false);
+                cx.names("partial", &r["partial"], &p["partial"]);
+                match (&r["runtime"], &p["runtime"]) {
+                    (Value::Object(_), Value::Object(_)) => {
+                        for key in ["workers", "task_stack_kib", "max_handles"] {
+                            cx.diff(&format!("runtime.{key}"), &r["runtime"][key], &p["runtime"][key]);
+                        }
+                        let (rc, pc) = (&r["runtime"]["components"], &p["runtime"]["components"]);
+                        cx.keyed("runtime.components", rc, pc, "id", None, false);
+                    }
+                    (a, b) => cx.diff("runtime", a, b),
                 }
                 cx.keyed("obligations", &r["obligations"], &p["obligations"], "id", Some(&["class", "span", "goal"]), true);
                 cx.keyed("assumptions", &r["assumptions"], &p["assumptions"], "id", None, true);
@@ -191,6 +209,28 @@ impl Cx<'_> {
         }
     }
 
+    /// [0.2] A list of unique names in a normative order: missing, extra and reordered names.
+    fn names(&mut self, field: &str, r: &Value, p: &Value) {
+        let text = |v: &Value| v.as_str().map(str::to_owned).unwrap_or_else(|| canon(v));
+        let (ra, pa): (Vec<String>, Vec<String>) = (as_list(r).iter().map(text).collect(), as_list(p).iter().map(text).collect());
+        for (k, v) in ra.iter().zip(as_list(r)) {
+            if !pa.contains(k) {
+                self.push(codes::ENTRY_MISSING, format!("{field}[{k}]"), Some(v), None);
+            }
+        }
+        for (k, v) in pa.iter().zip(as_list(p)) {
+            if !ra.contains(k) {
+                self.push(codes::ENTRY_EXTRA, format!("{field}[{k}]"), None, Some(v));
+            }
+        }
+        let common_r: Vec<&String> = ra.iter().filter(|k| pa.contains(k)).collect();
+        let common_p: Vec<&String> = pa.iter().filter(|k| ra.contains(k)).collect();
+        if common_r != common_p {
+            let show = |v: &[&String]| Value::Array(v.iter().map(|s| Value::String((*s).clone())).collect());
+            self.push(codes::ORDER_DIFFERS, field.to_string(), Some(&show(&common_r)), Some(&show(&common_p)));
+        }
+    }
+
     /// Only the given fields of entries present on both sides (presence and order belong to
     /// another part).
     fn matched_fields(&mut self, field: &str, r: &Value, p: &Value, key: &str, fields: &[&str]) {
@@ -245,6 +285,50 @@ mod tests {
     fn identical_certificates_have_no_mismatch() {
         let o = sample_ofuda();
         assert!(compare(&o, &o.clone()).is_empty());
+        let o = crate::testutil::sample_ofuda_02();
+        assert!(compare(&o, &o.clone()).is_empty());
+    }
+
+    /// ch. 09 §4: each tampering with a 0.2 field is a source mismatch (verify step 4).
+    #[test]
+    fn the_02_fields_are_source_fields() {
+        use crate::ofuda::{IntrinsicRecord, RuntimeComponent};
+        let o = crate::testutil::sample_ofuda_02();
+        let tampered = |f: &dyn Fn(&mut crate::ofuda::Services)| {
+            let mut p = o.clone();
+            f(p.services.as_mut().unwrap());
+            let m = compare(&o, &p);
+            assert!(m.iter().all(|m| m.part == Part::Source), "{m:?}");
+            assert_eq!(compare_parts(&o, &p, &[Part::Replay, Part::Native, Part::Policy]), vec![]);
+            fields(&m)
+        };
+        assert_eq!(tampered(&|s| { s.intrinsics.remove(0); }), vec![(codes::ENTRY_MISSING, "intrinsics[os_recv]".into())]);
+        assert_eq!(
+            tampered(&|s| s.intrinsics.push(IntrinsicRecord { name: "vec_try_reserve<u64>".into(), contract: d(9) })),
+            vec![(codes::ENTRY_EXTRA, "intrinsics[vec_try_reserve<u64>]".into())]
+        );
+        assert_eq!(tampered(&|s| s.intrinsics[1].contract = d(9)), vec![(codes::FIELD_DIFFERS, "intrinsics[vec_try_reserve<u8>].contract".into())]);
+        assert_eq!(tampered(&|s| { s.partial.remove(1); }), vec![(codes::ENTRY_MISSING, "partial[main::serve]".into())]);
+        assert_eq!(tampered(&|s| s.partial.push("main::extra".into())), vec![(codes::ENTRY_EXTRA, "partial[main::extra]".into())]);
+        assert_eq!(tampered(&|s| s.partial.reverse()), vec![(codes::ORDER_DIFFERS, "partial".into())]);
+        let rt = |f: &dyn Fn(&mut crate::ofuda::RuntimeRecord)| tampered(&|s| f(s.runtime.as_mut().unwrap()));
+        assert_eq!(rt(&|r| r.task_stack_kib = 512), vec![(codes::FIELD_DIFFERS, "runtime.task_stack_kib".into())]);
+        assert_eq!(rt(&|r| r.workers = 2), vec![(codes::FIELD_DIFFERS, "runtime.workers".into())]);
+        assert_eq!(rt(&|r| r.max_handles = 128), vec![(codes::FIELD_DIFFERS, "runtime.max_handles".into())]);
+        assert_eq!(rt(&|r| r.components[1].digest = d(9)), vec![(codes::FIELD_DIFFERS, "runtime.components[host-runtime/2].digest".into())]);
+        assert_eq!(rt(&|r| { r.components.remove(2); }), vec![(codes::ENTRY_MISSING, "runtime.components[scheduler/1]".into())]);
+        assert_eq!(
+            rt(&|r| r.components.push(RuntimeComponent { id: "openssl".into(), digest: d(9) })),
+            vec![(codes::ENTRY_EXTRA, "runtime.components[openssl]".into())]
+        );
+        assert_eq!(tampered(&|s| s.runtime = None), vec![(codes::FIELD_DIFFERS, "runtime".into())]);
+        assert_eq!(tampered(&|s| s.std = d(9)), vec![(codes::FIELD_DIFFERS, "toolchain.std".into())]);
+        assert_eq!(tampered(&|s| s.intrinsic_contracts = d(9)), vec![(codes::FIELD_DIFFERS, "toolchain.intrinsic_contracts".into())]);
+        // A 0.1 certificate presented where a 0.2 one was regenerated differs in the toolchain
+        // and every 0.2 field.
+        let m = compare_parts(&o, &sample_ofuda(), &[Part::Source]);
+        assert!(m.iter().any(|m| m.field == "toolchain"), "{m:?}");
+        assert!(m.iter().any(|m| m.field == "runtime"), "{m:?}");
     }
 
     #[test]
