@@ -1,18 +1,28 @@
-//! Execution of Core statements (ch. 03 §4.2) and the dynamic contract checks.
+//! Execution of Core statements (ch. 03 §4.2, §6.4) and the dynamic contract checks.
+//!
+//! Frames live on the heap, one stack of frames per task, and each frame keeps its own
+//! stack of continuations (the blocks and loops it is inside). The machine therefore steps a
+//! task statement by statement and can leave it at a switch point deep inside its calls,
+//! resume another task, and come back later, all on one OS thread (ch. 05 §11.8). The
+//! scheduler is in `sched.rs`, the intrinsics of the 0.2 profile in `builtins.rs`.
 
-use crate::spec_eval::{coerce_obligations, same_modulo_spans, Env, Evaluator, Memo, ResultValue, Stop};
+use crate::sched::{Sched, TaskMeta};
+use crate::spec_eval::{coerce_obligations, same_modulo_spans, spec_pattern_binds, Env, Evaluator, Memo, ResultValue, Stop};
 use crate::value::{
-    arith, bitnot, cast, compare, fits, has_refinement, missing_refinements, neg, strip, to_exec, FaultClass, Slot,
-    SpecValue, Value,
+    arith, arith_wide, bitnot, bitnot_wide, cast, cast_big, compare, compare_big, fits, has_refinement, is_linear,
+    missing_refinements, neg, neg_wide, strip, to_exec, FaultClass, Slot, SpecValue, Value,
 };
+use crate::world::World;
 use crate::{
-    CheckClass, CheckId, CheckLoc, CheckRecord, CheckStats, ConstantInconsistency, ConstantsReport, DomainViolation, Error, ExampleReport,
-    Fault, Limits, Outcome, ResourceLimit, Run, Verdict,
+    AllocFailure, CheckClass, CheckId, CheckLoc, CheckRecord, CheckStats, ConformanceViolation, ConstantInconsistency,
+    ConstantsReport, DomainViolation, Error, ExampleReport, Fault, Limits, Outcome, ResourceLimit, Run, RunOptions,
+    Verdict,
 };
 use makoto_base::Span;
 use makoto_core::*;
 use num_bigint::BigInt;
 use num_traits::Signed;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 /// Why execution stopped abnormally.
@@ -20,29 +30,106 @@ pub(crate) enum Abort {
     Fault(Fault),
     Limit(ResourceLimit),
     Io(std::io::Error),
+    /// The run cannot reach a verdict: a deadlock, an exhausted world sequence, an effect the
+    /// interpreter refuses, or an intrinsic called outside its precondition (ch. 05 §11.8).
+    Inconclusive(String),
     /// The interpreter found Core it cannot execute (a validator gap or an interpreter bug).
     Internal(String),
 }
 
-type X<T> = Result<T, Abort>;
+pub(crate) type X<T> = Result<T, Abort>;
 
-fn internal<T>(m: impl Into<String>) -> X<T> {
+pub(crate) fn internal<T>(m: impl Into<String>) -> X<T> {
     Err(Abort::Internal(m.into()))
 }
 
-enum Flow {
-    Normal,
+/// What a statement asks the driver to do next.
+pub(crate) enum Step<'p> {
+    /// Continue with the next statement of the current block.
+    Next,
+    /// Execute a nested block (an `If` branch or a `Switch` arm).
+    Enter(&'p [Stmt]),
+    /// Execute a `While` statement.
+    Loop(&'p Stmt),
+    /// Execute a call: the callee's frame, which completes the call when it returns.
+    Call(Box<Frame<'p>>),
     Return(Value),
+    /// `Break`/`Continue` to the `While` at this depth (ch. 03 §6.2).
+    Break(u32),
+    Continue(u32),
+    /// A switch point (ch. 05 §11.8): the scheduler may run another task before this one
+    /// continues with its next statement.
+    Switch,
 }
 
-struct Frame<'p> {
-    fid: FnId,
-    f: &'p Func,
-    slots: Vec<Slot>,
+/// The pre-head state of a loop, its head, and its body.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopPhase {
+    Top,
+    Head,
+    Body,
+}
+
+/// Where a frame is inside its function body.
+enum Cont<'p> {
+    Block { stmts: &'p [Stmt], pc: usize },
+    Loop { s: &'p Stmt, phase: LoopPhase, first: bool, previous: Option<Result<Vec<BigInt>, Stop>> },
+}
+
+/// How a `&mut` argument is written back when the callee returns.
+pub(crate) enum Writeback<'p> {
+    /// The whole slot was transferred to the callee and comes back.
+    Root(LocalId),
+    /// The referent at a projected place is replaced (a `Range` place replaces exactly its
+    /// window, ch. 03 §6.4).
+    Place(&'p Place),
+}
+
+/// What the caller still has to do when a callee frame returns.
+pub(crate) struct Pending<'p> {
+    pub dst: Option<LocalId>,
+    pub writeback: Vec<(usize, Writeback<'p>)>,
+    /// Scratch bytes allocated for this call, released at its return.
+    pub scratch: u64,
+    /// `WithLock`: the cell whose content is the callee's first parameter.
+    pub lock: Option<crate::value::CellId>,
+}
+
+pub(crate) struct Frame<'p> {
+    pub fid: FnId,
+    pub f: &'p Func,
+    pub slots: Vec<Slot>,
     /// The entry snapshot: the parameters at entry.
-    entry: Vec<Slot>,
+    pub entry: Vec<Slot>,
     /// The function's measure at entry, for the descent check of self-recursive calls.
-    entry_measure: Option<Result<Vec<BigInt>, Stop>>,
+    pub entry_measure: Option<Result<Vec<BigInt>, Stop>>,
+    conts: Vec<Cont<'p>>,
+    /// `None` for the first frame of a task.
+    pub pending: Option<Pending<'p>>,
+    nparams: usize,
+    /// The task has passed the switch point before the `WithLock` at the current position.
+    lock_switched: bool,
+}
+
+impl<'p> Frame<'p> {
+    /// A frame for `f` on its parameter slots, positioned at the start of the body.
+    pub(crate) fn new(fid: FnId, f: &'p Func, mut slots: Vec<Slot>, entry: Vec<Slot>, pending: Option<Pending<'p>>) -> Self {
+        let nparams = slots.len();
+        slots.resize(f.locals.len(), Slot::Uninit);
+        let conts = match &f.body {
+            Some(body) => vec![Cont::Block { stmts: body, pc: 0 }],
+            None => Vec::new(),
+        };
+        Frame { fid, f, slots, entry, entry_measure: None, conts, pending, nparams, lock_switched: false }
+    }
+}
+
+/// How one task's run segment ended.
+pub(crate) enum Event {
+    /// The task's first frame returned: its value and final parameter slots.
+    Returned(Value, Vec<Slot>),
+    /// The task reached a switch point (and may now be blocked).
+    Switch,
 }
 
 /// Collects check results for one run.
@@ -51,6 +138,7 @@ struct Recorder {
     violations: Vec<CheckRecord>,
     unknown: Vec<CheckRecord>,
     domain: Vec<DomainViolation>,
+    conformance: Vec<ConformanceViolation>,
     stats: CheckStats,
     dropped: u64,
     max: usize,
@@ -101,23 +189,43 @@ impl Recorder {
         let d = DomainViolation { item: item.clone(), loc, check: None, span, reason };
         Self::push(&mut self.domain, &mut self.dropped, self.max, d);
     }
+
+    fn conformance(&mut self, v: ConformanceViolation) {
+        Self::push(&mut self.conformance, &mut self.dropped, self.max, v);
+    }
 }
 
 pub(crate) struct Machine<'p> {
-    coverage: Option<&'p crate::ExecutionCoverage>,
-    p: &'p Program,
-    limits: Limits,
-    check: bool,
+    pub(crate) coverage: Option<&'p crate::ExecutionCoverage>,
+    pub(crate) p: &'p Program,
+    pub(crate) limits: Limits,
+    pub(crate) check: bool,
     out: Vec<u8>,
+    err: Vec<u8>,
     input: Option<&'p mut (dyn Read + Send)>,
     stream: Option<&'p mut (dyn Write + Send)>,
+    err_stream: Option<&'p mut (dyn Write + Send)>,
     steps: u64,
     workspace_bytes: u64,
-    depth: u32,
     rec: Recorder,
     memo: Memo,
     /// Computed on the first checked call with a mutable parameter.
-    mut_entry_needed: std::collections::BTreeMap<FnId, bool>,
+    mut_entry_needed: BTreeMap<FnId, bool>,
+    /// The locals whose types are linear or may own heap storage, per function: the locals
+    /// the conformance check at `Return` inspects.
+    owning_locals: Vec<Option<Box<[usize]>>>,
+    /// Evaluated package constants lent by `Arg::Const`.
+    consts: BTreeMap<u32, Value>,
+    // --- [0.2] the inputs of an execution beyond the console: allocation oracle, world.
+    alloc_failure: AllocFailure,
+    alloc_rng: crate::sched::SplitMix64,
+    pub(crate) allocations: u64,
+    pub(crate) world: World,
+    pub(crate) world_pos: crate::world::Cursor,
+    // --- [0.2] tasks and cells.
+    pub(crate) sched: Sched<'p>,
+    /// The task running now (its frames are held by the driver).
+    pub(crate) cur: TaskMeta,
 }
 
 /// Bind harness arguments to the parameters of `f`, validating their shapes.
@@ -184,28 +292,29 @@ pub(crate) fn check_constants(p: &Program, limits: Limits) -> ConstantsReport {
     report
 }
 
-/// The values a check of a pattern binds.
-fn switch_matches(pat: &Pattern, v: &Value) -> Option<Option<(LocalId, Value)>> {
+/// The locals a pattern binds, with their values, if it matches. A payload field without a
+/// bind local is dropped (ch. 03 §6.2).
+fn switch_matches(pat: &Pattern, v: Value) -> Result<Vec<(LocalId, Value)>, Value> {
     match (pat, v) {
-        (Pattern::Wildcard, _) => Some(None),
-        (Pattern::Some(b), Value::Option(Some(x))) => Some(b.map(|l| (l, (**x).clone()))),
-        (Pattern::None, Value::Option(None)) => Some(None),
-        (Pattern::Variant(i), Value::Enum(_, j)) if i == j => Some(None),
-        (Pattern::Bool(b), Value::Bool(c)) if b == c => Some(None),
-        (Pattern::Int(s), Value::Int(x, _)) if s.parse::<i128>().ok() == Some(*x) => Some(None),
-        _ => None,
-    }
-}
-
-fn spec_pattern_payload(pat: &SpecPattern, v: &SpecValue) -> Option<Option<(BoundId, SpecValue)>> {
-    match (pat, v) {
-        (SpecPattern::Wildcard, _) => Some(None),
-        (SpecPattern::Some(b), SpecValue::Option(Some(x))) => Some(b.as_ref().map(|b| (b.id, (**x).clone()))),
-        (SpecPattern::None, SpecValue::Option(None)) => Some(None),
-        (SpecPattern::Variant(i), SpecValue::Enum(_, j)) if i == j => Some(None),
-        (SpecPattern::Bool(b), SpecValue::Bool(c)) if b == c => Some(None),
-        (SpecPattern::Int(s), SpecValue::Int(x)) if parse_int(s).as_ref() == Some(x) => Some(None),
-        _ => None,
+        (Pattern::Wildcard, _) => Ok(Vec::new()),
+        (Pattern::Some(b), Value::Option(Some(x))) => Ok(b.map(|l| (l, *x)).into_iter().collect()),
+        (Pattern::None, Value::Option(None)) => Ok(Vec::new()),
+        (Pattern::Variant(i), v @ (Value::Enum(..) | Value::Variant(..))) if v.tag() == Some(*i) => Ok(Vec::new()),
+        (Pattern::Bool(b), Value::Bool(c)) if *b == c => Ok(Vec::new()),
+        (Pattern::Int(s), Value::Int(x, _)) if s.parse::<i128>().ok() == Some(x) => Ok(Vec::new()),
+        (Pattern::Int(s), Value::Big(x, _)) if parse_int(s).as_ref() == Some(&*x) => Ok(Vec::new()),
+        (Pattern::Bind { variant, binds }, v) if v.tag() == Some(*variant) => {
+            let payload = match v {
+                Value::Variant(_, _, xs) => xs,
+                Value::Option(Some(x)) => vec![*x],
+                _ => Vec::new(),
+            };
+            if payload.len() != binds.len() {
+                return Err(Value::Unit);
+            }
+            Ok(binds.iter().zip(payload).filter_map(|(b, x)| b.map(|l| (l, x))).collect())
+        }
+        (_, v) => Err(v),
     }
 }
 
@@ -222,7 +331,35 @@ fn descends(old: &[BigInt], new: &[BigInt]) -> bool {
 
 /// Whether a type is an aggregate (not a scalar and not unit).
 fn is_aggregate(p: &Program, t: &Ty) -> bool {
-    matches!(strip(p, t), Ty::Array(..) | Ty::Slice(_) | Ty::Struct(_) | Ty::Option(_))
+    match strip(p, t) {
+        Ty::Array(..) | Ty::Slice(_) | Ty::Struct(_) | Ty::Option(_) | Ty::Vec(_) | Ty::Box(_) | Ty::Shared(_) => true,
+        Ty::Enum(id) => matches!(p.types.get(id.index()), Some(TypeDef::Enum(e)) if e.has_payloads()),
+        _ => false,
+    }
+}
+
+/// Whether a value of this type may own heap storage (a `Box`, `Vec` or `Shared` inside).
+fn may_own_heap(p: &Program, t: &Ty) -> bool {
+    fn go(p: &Program, t: &Ty, seen: &mut Vec<TypeId>) -> bool {
+        match t {
+            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) => true,
+            Ty::Array(e, _) | Ty::Option(e) => go(p, e, seen),
+            Ty::Refined(id) | Ty::Struct(id) | Ty::Enum(id) => {
+                if seen.contains(id) {
+                    return false;
+                }
+                seen.push(*id);
+                match p.types.get(id.index()) {
+                    Some(TypeDef::Refine(r)) => go(p, &r.base, seen),
+                    Some(TypeDef::Struct(s)) => s.fields.iter().any(|f| go(p, &f.ty, seen)),
+                    Some(TypeDef::Enum(e)) => e.payloads.iter().flatten().any(|f| go(p, f, seen)),
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+    go(p, t, &mut Vec::new())
 }
 
 fn uses_old(expr: &Spec) -> bool {
@@ -246,21 +383,103 @@ fn body_needs_entry(body: &[Stmt]) -> bool {
         StmtKind::Call { ghost_args, .. } => ghost_args.iter().any(uses_old),
         StmtKind::Let { .. } | StmtKind::BoundsCheck { .. } | StmtKind::Assign { .. }
         | StmtKind::Return { .. } | StmtKind::Unreachable => false,
-        // [0.2] No nested block or ghost argument; executing one is refused in `stmt`.
+        // [0.2] No nested block and no ghost argument.
         StmtKind::Break { .. } | StmtKind::Continue { .. } | StmtKind::VariantCheck { .. }
         | StmtKind::RangeCheck { .. } | StmtKind::Drop { .. } | StmtKind::Spawn { .. }
         | StmtKind::WithLock { .. } => false,
     })
 }
 
+/// The elements of an array, slice or `Vec` value. A `Vec` lent at a slice formal keeps its
+/// representation (unsizing lends the elements, ch. 03 §6.2).
+pub(crate) fn elements(v: &Value) -> Option<&Vec<Value>> {
+    match v {
+        Value::Array(xs) | Value::Vec(xs, _) => Some(xs),
+        _ => None,
+    }
+}
+
+pub(crate) fn elements_mut(v: &mut Value) -> Option<&mut Vec<Value>> {
+    match v {
+        Value::Array(xs) | Value::Vec(xs, _) => Some(xs),
+        _ => None,
+    }
+}
+
+/// A place resolved for reading: a whole value, or the window of a `Range` projection.
+pub(crate) enum PlaceRef<'a> {
+    Whole(&'a Value),
+    Window(&'a [Value]),
+}
+
+impl PlaceRef<'_> {
+    fn to_value(&self) -> Value {
+        match self {
+            PlaceRef::Whole(v) => (*v).clone(),
+            PlaceRef::Window(xs) => Value::Array(xs.to_vec()),
+        }
+    }
+
+    fn len(&self) -> Option<usize> {
+        match self {
+            PlaceRef::Whole(v) => elements(v).map(Vec::len),
+            PlaceRef::Window(xs) => Some(xs.len()),
+        }
+    }
+}
+
 impl<'p> Machine<'p> {
+    #[cfg(test)]
     pub(crate) fn new(p: &'p Program, limits: Limits, check: bool, coverage: Option<&'p crate::ExecutionCoverage>) -> Self {
-        Machine { p, limits, check, coverage, input: None, stream: None, out: Vec::new(), steps: 0, workspace_bytes: 0, depth: 0, rec: Recorder { max: limits.max_records, ..Recorder::default() }, memo: Memo::default(), mut_entry_needed: Default::default() }
+        Self::with_options(p, limits, check, coverage, &RunOptions::default())
+    }
+
+    pub(crate) fn with_options(
+        p: &'p Program,
+        limits: Limits,
+        check: bool,
+        coverage: Option<&'p crate::ExecutionCoverage>,
+        options: &RunOptions,
+    ) -> Self {
+        let alloc_seed = match options.alloc_failure {
+            AllocFailure::Seed(s) => s,
+            _ => 0,
+        };
+        Machine {
+            p,
+            limits,
+            check,
+            coverage,
+            input: None,
+            stream: None,
+            err_stream: None,
+            out: Vec::new(),
+            err: Vec::new(),
+            steps: 0,
+            workspace_bytes: 0,
+            rec: Recorder { max: limits.max_records, ..Recorder::default() },
+            memo: Memo::default(),
+            mut_entry_needed: BTreeMap::new(),
+            owning_locals: Vec::new(),
+            consts: BTreeMap::new(),
+            alloc_failure: options.alloc_failure,
+            alloc_rng: crate::sched::SplitMix64::new(alloc_seed ^ 0xa110_c0de),
+            allocations: 0,
+            world: options.world.clone(),
+            world_pos: crate::world::Cursor::default(),
+            sched: Sched::new(options.sched_seed),
+            cur: TaskMeta::main(),
+        }
     }
 
     pub(crate) fn with_io(mut self, input: &'p mut (dyn Read + Send), output: &'p mut (dyn Write + Send)) -> Self {
         self.input = Some(input);
         self.stream = Some(output);
+        self
+    }
+
+    pub(crate) fn with_error_stream(mut self, error: &'p mut (dyn Write + Send)) -> Self {
+        self.err_stream = Some(error);
         self
     }
 
@@ -282,17 +501,21 @@ impl<'p> Machine<'p> {
         Run {
             outcome,
             output: self.out,
+            stderr: self.err,
             violations: self.rec.violations,
             unknown: self.rec.unknown,
             domain_violations: self.rec.domain,
+            conformance: self.rec.conformance,
             stats: self.rec.stats,
             dropped_records: self.rec.dropped,
             steps: self.steps,
             referents,
+            allocations: self.allocations,
+            tasks_spawned: self.sched.spawned,
         }
     }
 
-    fn ev(&self) -> Evaluator<'p> {
+    pub(crate) fn ev(&self) -> Evaluator<'p> {
         Evaluator::new(self.p, self.limits).with_memo(&self.memo)
     }
 
@@ -304,7 +527,7 @@ impl<'p> Machine<'p> {
             let env = Env::new(&params, Some(&params));
             self.check_clauses(&env, &f.requires, &f.name, CheckLoc::Entry, CheckClass::Precondition, 0, &[]);
         }
-        match self.call_function(fid, params) {
+        match self.run_main(fid, params) {
             Ok((v, finals)) => {
                 let referents = f
                     .params
@@ -319,15 +542,38 @@ impl<'p> Machine<'p> {
             }
             Err(Abort::Fault(fault)) => Ok(self.finish(Outcome::Fault(fault), Vec::new())),
             Err(Abort::Limit(l)) => Ok(self.finish(Outcome::ResourceLimit(l), Vec::new())),
+            Err(Abort::Inconclusive(m)) => Ok(self.finish(Outcome::Inconclusive(m), Vec::new())),
             Err(Abort::Internal(m)) => Err(Error::Internal(m)),
             Err(Abort::Io(e)) => Err(Error::Io(e)),
         }
     }
 
+    /// The first frame of a task running `fid` on `slots`, with its entry snapshot.
+    pub(crate) fn enter(&mut self, fid: FnId, mut slots: Vec<Slot>, pending: Option<Pending<'p>>) -> X<Frame<'p>> {
+        let p = self.p;
+        let Some(f) = p.fns.get(fid.index()) else { return internal("no such function") };
+        let Some(body) = &f.body else { return internal(format!("{} has no body", f.name)) };
+        let mut entry = Vec::new();
+        if self.check {
+            entry.reserve(slots.len());
+            for (prm, slot) in f.params.iter().zip(&mut slots) {
+                if prm.mode == ParamMode::RefMut && matches!(slot.value(), Some(Value::Array(_) | Value::Struct(..) | Value::Vec(..))) {
+                    let needed = self.mut_entry_needed.entry(fid).or_insert_with(|| {
+                        !f.decreases.is_empty() || f.ensures.iter().any(|c| uses_old(&c.prop)) || body_needs_entry(body)
+                    });
+                    entry.push(if *needed { slot.snapshot() } else { Slot::Uninit });
+                } else {
+                    entry.push(slot.snapshot());
+                }
+            }
+        }
+        Ok(Frame::new(fid, f, slots, entry, pending))
+    }
+
     /// Check clauses in order; a clause from a refinement has class `refinement` and the
     /// others `class`, each numbered within its class (refinements from `refinement_base`).
     #[allow(clippy::too_many_arguments)]
-    fn check_clauses(
+    pub(crate) fn check_clauses(
         &mut self,
         env: &Env,
         clauses: &[Clause],
@@ -361,8 +607,8 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
-    fn emit(&mut self, bytes: &[u8]) -> X<()> {
-        if (self.out.len() + bytes.len()) as u64 > self.limits.max_output_bytes {
+    pub(crate) fn emit(&mut self, bytes: &[u8]) -> X<()> {
+        if (self.out.len() + self.err.len() + bytes.len()) as u64 > self.limits.max_output_bytes {
             return Err(Abort::Limit(ResourceLimit::Output(self.limits.max_output_bytes)));
         }
         if let Some(sink) = &mut self.stream {
@@ -372,55 +618,181 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
-    /// Execute a package-defined function on its parameter slots; returns the result and the
-    /// final parameter slots.
-    fn call_function(&mut self, fid: FnId, mut slots: Vec<Slot>) -> X<(Value, Vec<Slot>)> {
-        let p = self.p;
-        let Some(f) = p.fns.get(fid.index()) else { return internal("no such function") };
-        let Some(body) = &f.body else { return internal(format!("{} has no body", f.name)) };
-        if self.depth >= self.limits.max_call_depth {
-            return Err(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));
+    /// [0.2] Append to the error stream (`eprint_bytes`). Output and error bytes share the
+    /// output limit.
+    pub(crate) fn emit_err(&mut self, bytes: &[u8]) -> X<()> {
+        if (self.out.len() + self.err.len() + bytes.len()) as u64 > self.limits.max_output_bytes {
+            return Err(Abort::Limit(ResourceLimit::Output(self.limits.max_output_bytes)));
         }
-        self.depth += 1;
-        let nparams = slots.len();
-        let mut entry = Vec::new();
-        if self.check {
-            entry.reserve(nparams);
-            for (prm, slot) in f.params.iter().zip(&mut slots) {
-                if prm.mode == ParamMode::RefMut && matches!(slot.value(), Some(Value::Array(_) | Value::Struct(..))) {
-                    let needed = self.mut_entry_needed.entry(fid).or_insert_with(|| {
-                        !f.decreases.is_empty() || f.ensures.iter().any(|c| uses_old(&c.prop)) || body_needs_entry(body)
-                    });
-                    entry.push(if *needed { slot.snapshot() } else { Slot::Uninit });
-                } else {
-                    entry.push(slot.snapshot());
+        if let Some(sink) = &mut self.err_stream {
+            sink.write_all(bytes).map_err(Abort::Io)?;
+        }
+        self.err.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// [0.2] Consult the allocation oracle (D-173): `true` when the allocation succeeds.
+    /// Allocations are numbered from 0 in execution order across all tasks.
+    pub(crate) fn allocate(&mut self) -> bool {
+        let index = self.allocations;
+        self.allocations += 1;
+        match self.alloc_failure {
+            AllocFailure::Never => true,
+            AllocFailure::At(n) => index != n,
+            // One allocation in four fails.
+            AllocFailure::Seed(_) => self.alloc_rng.below(4) != 0,
+        }
+    }
+
+    pub(crate) fn conformance(&mut self, item: &QName, site: Option<Site>, span: Span, reason: String) {
+        self.rec.conformance(ConformanceViolation { item: item.clone(), site, span, reason });
+    }
+
+    // -------------------------------------------------------------------------------------
+    // The driver.
+
+    /// Run one task's frames until its first frame returns or it reaches a switch point.
+    pub(crate) fn run_frames(&mut self, frames: &mut Vec<Frame<'p>>) -> X<Event> {
+        loop {
+            let Some(fr) = frames.last_mut() else { return internal("a task without frames") };
+            let step = match fr.conts.last_mut() {
+                None => return internal(format!("{} completed without Return", fr.f.name)),
+                Some(Cont::Block { stmts, pc }) => {
+                    let stmts: &'p [Stmt] = *stmts;
+                    if *pc == stmts.len() {
+                        fr.conts.pop();
+                        continue;
+                    }
+                    let s = &stmts[*pc];
+                    // The start of a `WithLock` is a switch point: leave before executing it
+                    // once, and execute it when the task resumes.
+                    if matches!(s.kind, StmtKind::WithLock { .. }) && !fr.lock_switched && self.sched.has_others() {
+                        fr.lock_switched = true;
+                        return Ok(Event::Switch);
+                    }
+                    fr.lock_switched = false;
+                    *pc += 1;
+                    self.tick()?;
+                    self.stmt(fr, s)?
                 }
+                Some(Cont::Loop { .. }) => self.loop_step(fr)?,
+            };
+            match step {
+                Step::Next => {}
+                Step::Enter(b) => fr.conts.push(Cont::Block { stmts: b, pc: 0 }),
+                Step::Loop(s) => fr.conts.push(Cont::Loop { s, phase: LoopPhase::Top, first: true, previous: None }),
+                Step::Call(callee) => {
+                    if frames.len() as u32 >= self.limits.max_call_depth {
+                        return Err(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));
+                    }
+                    frames.push(*callee);
+                }
+                Step::Return(v) => {
+                    let Some(mut done) = frames.pop() else { return internal("no frame to return from") };
+                    done.slots.truncate(done.nparams);
+                    let Some(pending) = done.pending.take() else { return Ok(Event::Returned(v, done.slots)) };
+                    let Some(caller) = frames.last_mut() else { return internal("a call without a caller") };
+                    let lock = pending.lock.is_some();
+                    self.complete_call(caller, pending, v, done.slots)?;
+                    if lock {
+                        // The end of a `WithLock` is a switch point.
+                        return Ok(Event::Switch);
+                    }
+                }
+                Step::Break(d) | Step::Continue(d) => {
+                    let is_break = matches!(step, Step::Break(_));
+                    Self::exit_loops(fr, d, is_break)?;
+                }
+                Step::Switch => return Ok(Event::Switch),
             }
-        }
-        slots.resize(f.locals.len(), Slot::Uninit);
-        let mut fr = Frame { fid, f, slots, entry, entry_measure: None };
-        let flow = self.block(&mut fr, body)?;
-        self.depth -= 1;
-        match flow {
-            Flow::Return(v) => {
-                fr.slots.truncate(nparams);
-                Ok((v, fr.slots))
-            }
-            Flow::Normal => internal(format!("{} completed without Return", f.name)),
         }
     }
 
-    fn block(&mut self, fr: &mut Frame<'p>, b: &'p [Stmt]) -> X<Flow> {
-        for s in b {
-            self.tick()?;
-            if let Flow::Return(v) = self.stmt(fr, s)? {
-                return Ok(Flow::Return(v));
+    /// Unwind to the `While` at depth `d`: it completes normally on `break`, and runs its
+    /// head again (after the pre-head checks) on `continue` (ch. 03 §6.4).
+    fn exit_loops(fr: &mut Frame<'p>, mut d: u32, is_break: bool) -> X<()> {
+        loop {
+            match fr.conts.pop() {
+                Some(Cont::Block { .. }) => {}
+                Some(Cont::Loop { s, phase, previous, .. }) => {
+                    if d == 0 {
+                        if phase == LoopPhase::Head {
+                            return internal("`break`/`continue` in the head of the loop it names");
+                        }
+                        if !is_break {
+                            fr.conts.push(Cont::Loop { s, phase: LoopPhase::Top, first: false, previous });
+                        }
+                        return Ok(());
+                    }
+                    d -= 1;
+                }
+                None => return internal("`break`/`continue` outside a loop of its function"),
             }
         }
-        Ok(Flow::Normal)
     }
 
-    fn fault(fr: &Frame, s: &Stmt, class: FaultClass) -> Abort {
+    /// One phase of the `While` on top of the continuation stack.
+    fn loop_step(&mut self, fr: &mut Frame<'p>) -> X<Step<'p>> {
+        let Some(Cont::Loop { s, phase, first, previous }) = fr.conts.last_mut() else { return internal("not in a loop") };
+        let s: &'p Stmt = *s;
+        let StmtKind::While { head, cond, invariants, decreases, body, .. } = &s.kind else {
+            return internal("a loop continuation without a While");
+        };
+        match *phase {
+            LoopPhase::Top => {
+                // The pre-head state: invariants, then the measure (ch. 04 §2.6).
+                if self.check {
+                    let item = fr.f.name.clone();
+                    let site = CheckLoc::Site(s.site);
+                    let class = if *first { CheckClass::InvariantEntry } else { CheckClass::InvariantPreserved };
+                    let was_first = *first;
+                    let before = previous.take();
+                    let env = Env::new(&fr.slots, Some(&fr.entry));
+                    for (k, c) in invariants.iter().enumerate() {
+                        let r = self.ev().truth(&env, &c.prop);
+                        let id = CheckId { item: item.clone(), loc: site.clone(), class, ordinal: k as u32 + 1 };
+                        self.rec.check(id, c.span, r, true);
+                    }
+                    let now = self.measure(&env, decreases);
+                    if !was_first {
+                        let r = match (&before, &now) {
+                            (Some(Ok(old)), Ok(new)) => Ok(descends(old, new)),
+                            (Some(Err(e)), _) | (_, Err(e)) => Err(e.clone()),
+                            (None, _) => Err(Stop::Unknown("no previous measure".into())),
+                        };
+                        let id = CheckId { item, loc: site, class: CheckClass::Termination, ordinal: 1 };
+                        self.rec.check(id, s.span, r, true);
+                    }
+                    drop(env);
+                    let Some(Cont::Loop { previous, .. }) = fr.conts.last_mut() else { return internal("not in a loop") };
+                    *previous = Some(now);
+                }
+                let Some(Cont::Loop { phase, first, .. }) = fr.conts.last_mut() else { return internal("not in a loop") };
+                *first = false;
+                *phase = LoopPhase::Head;
+                self.tick()?;
+                Ok(Step::Enter(head))
+            }
+            LoopPhase::Head => match self.operand(fr, cond)? {
+                Value::Bool(false) => {
+                    fr.conts.pop();
+                    Ok(Step::Next)
+                }
+                Value::Bool(true) => {
+                    let Some(Cont::Loop { phase, .. }) = fr.conts.last_mut() else { return internal("not in a loop") };
+                    *phase = LoopPhase::Body;
+                    Ok(Step::Enter(body))
+                }
+                _ => internal("a loop condition is not a bool"),
+            },
+            LoopPhase::Body => {
+                *phase = LoopPhase::Top;
+                Ok(Step::Next)
+            }
+        }
+    }
+
+    pub(crate) fn fault(fr: &Frame, s: &Stmt, class: FaultClass) -> Abort {
         Abort::Fault(Fault { item: fr.f.name.clone(), site: s.site, class, ordinal: 1, span: s.span })
     }
 
@@ -429,6 +801,23 @@ impl<'p> Machine<'p> {
             Some(v) => Ok(v),
             _ => internal(format!("{}: local #{} has no executable value", fr.f.name, l.0)),
         }
+    }
+
+    fn constant(&mut self, n: u32, ty: &Ty) -> X<Value> {
+        if let Some(v) = self.consts.get(&n) {
+            return Ok(v.clone());
+        }
+        let Some(c) = self.p.consts.get(n as usize) else { return internal(format!("no constant {n}")) };
+        let v = match Evaluator::new(self.p, self.limits).eval(&Env::new(&[], None), &c.value) {
+            Ok(v) => v,
+            Err(Stop::Unknown(r) | Stop::Domain { reason: r, .. }) => return internal(format!("constant {} cannot be evaluated: {r}", c.name)),
+        };
+        // The formal is `&T` at the constant's type, `&[T]` or `&str`.
+        let Some(value) = to_exec(self.p, &v, &c.ty).or_else(|| to_exec(self.p, &v, ty)) else {
+            return internal(format!("constant {} does not fit its type", c.name));
+        };
+        self.consts.insert(n, value.clone());
+        Ok(value)
     }
 
     fn operand(&mut self, fr: &mut Frame, o: &Operand) -> X<Value> {
@@ -443,9 +832,9 @@ impl<'p> Machine<'p> {
             Operand::Const(c) => match c {
                 ConstVal::Unit => Ok(Value::Unit),
                 ConstVal::Bool(b) => Ok(Value::Bool(*b)),
-                ConstVal::Int { .. } => match c.as_int() {
-                    Some((v, t)) => Ok(Value::Int(v, t)),
-                    None => internal("bad integer constant"),
+                ConstVal::Int { .. } => match c.as_int_big() {
+                    Some((v, t)) if t.contains_big(&v) => Ok(Value::int_big(v, t)),
+                    _ => internal("bad integer constant"),
                 },
                 ConstVal::Bytes(_) => internal("a byte string as an ordinary operand"),
             },
@@ -476,10 +865,10 @@ impl<'p> Machine<'p> {
         }
     }
 
-    fn int_of(v: &Value) -> X<(i128, IntTy)> {
-        match v {
-            Value::Int(x, t) => Ok((*x, *t)),
-            _ => internal("an integer operand is not an integer"),
+    fn big_of(v: &Value) -> X<(BigInt, IntTy)> {
+        match v.as_big() {
+            Some(x) => Ok(x),
+            None => internal("an integer operand is not an integer"),
         }
     }
 
@@ -490,40 +879,80 @@ impl<'p> Machine<'p> {
         }
     }
 
-    fn borrow_place<'a>(fr: &'a Frame, pl: &Place) -> X<&'a Value> {
+    /// The checked ends of a `Range` projection.
+    fn range_value(fr: &Frame, lo: LocalId, hi: LocalId) -> X<(usize, usize)> {
+        let (lo, hi) = (Self::index_value(fr, lo)?, Self::index_value(fr, hi)?);
+        if lo > hi {
+            return internal("a checked range is reversed");
+        }
+        Ok((lo, hi))
+    }
+
+    pub(crate) fn borrow_place<'a>(fr: &'a Frame, pl: &Place) -> X<PlaceRef<'a>> {
         let mut v = Self::slot_value(fr, pl.local)?;
-        for pr in &pl.proj {
+        let mut proj = pl.proj.iter();
+        while let Some(pr) = proj.next() {
             v = match (pr, v) {
                 (Proj::Field(i), Value::Struct(_, fs)) => match fs.get(*i as usize) {
                     Some(x) => x,
                     None => return internal("no such field"),
                 },
-                (Proj::Index(l), Value::Array(xs)) => {
+                (Proj::Index(l), Value::Array(xs) | Value::Vec(xs, _)) => {
                     let i = Self::index_value(fr, *l)?;
                     match xs.get(i) {
                         Some(x) => x,
                         None => return internal("a checked index is out of range"),
                     }
                 }
+                (Proj::Deref, Value::Box(x)) => x,
+                (Proj::Deref, Value::Shared(x)) => x,
+                (Proj::Variant(k), value) => {
+                    let Some(Proj::Field(i)) = proj.next() else { return internal("a variant payload without a field projection") };
+                    match (value, *k, *i) {
+                        (Value::Variant(_, j, fs), k, i) if *j == k => match fs.get(i as usize) {
+                            Some(x) => x,
+                            None => return internal("no such payload field"),
+                        },
+                        (Value::Option(Some(x)), 1, 0) => x,
+                        _ => return internal("a variant projection on another variant (no dominating VariantCheck)"),
+                    }
+                }
+                (Proj::Range(lo, hi), Value::Array(xs) | Value::Vec(xs, _)) => {
+                    let (lo, hi) = Self::range_value(fr, *lo, *hi)?;
+                    if proj.next().is_some() {
+                        return internal("a projection after a Range");
+                    }
+                    return match xs.get(lo..hi) {
+                        Some(w) => Ok(PlaceRef::Window(w)),
+                        None => internal("a checked range is out of bounds"),
+                    };
+                }
                 _ => return internal("a projection does not fit the value"),
             };
         }
-        Ok(v)
+        Ok(PlaceRef::Whole(v))
     }
 
-    fn read_place(fr: &Frame, pl: &Place) -> X<Value> {
-        Self::borrow_place(fr, pl).cloned()
+    pub(crate) fn read_place(fr: &Frame, pl: &Place) -> X<Value> {
+        Self::borrow_place(fr, pl).map(|r| r.to_value())
     }
 
-    fn write_place(fr: &mut Frame, pl: &Place, new: Value) -> X<()> {
+    pub(crate) fn write_place(fr: &mut Frame, pl: &Place, new: Value) -> X<()> {
+        enum Ix {
+            None,
+            At(usize),
+            Window(usize, usize),
+        }
         let mut idx = Vec::with_capacity(pl.proj.len());
         for pr in &pl.proj {
             idx.push(match pr {
-                Proj::Index(l) => Some(Self::index_value(fr, *l)?),
-                Proj::Field(_) => None,
-                Proj::Deref | Proj::Variant(_) | Proj::Range(..) => {
-                    return internal(format!("projection {pr:?}: not supported in 0.1"))
+                Proj::Index(l) => Ix::At(Self::index_value(fr, *l)?),
+                Proj::Range(lo, hi) => {
+                    let (lo, hi) = Self::range_value(fr, *lo, *hi)?;
+                    Ix::Window(lo, hi)
                 }
+                Proj::Field(_) | Proj::Variant(_) => Ix::None,
+                Proj::Deref => Ix::None,
             });
         }
         let Some(slot) = fr.slots.get_mut(pl.local.index()) else { return internal("no such local") };
@@ -533,16 +962,39 @@ impl<'p> Machine<'p> {
         }
         let Some(root) = slot.value_mut() else { return internal("store into an uninitialized root") };
         let mut v: &mut Value = root;
-        for (pr, ix) in pl.proj.iter().zip(idx) {
+        let mut steps = pl.proj.iter().zip(idx).peekable();
+        while let Some((pr, ix)) = steps.next() {
             v = match (pr, v, ix) {
                 (Proj::Field(i), Value::Struct(_, fs), _) => match fs.get_mut(*i as usize) {
                     Some(x) => x,
                     None => return internal("no such field"),
                 },
-                (Proj::Index(_), Value::Array(xs), Some(i)) => match xs.get_mut(i) {
+                (Proj::Index(_), Value::Array(xs) | Value::Vec(xs, _), Ix::At(i)) => match xs.get_mut(i) {
                     Some(x) => x,
                     None => return internal("a checked index is out of range"),
                 },
+                (Proj::Deref, Value::Box(x), _) => x,
+                (Proj::Deref, Value::Shared(_), _) => return internal("a write through Shared"),
+                (Proj::Variant(k), value, _) => {
+                    let Some((Proj::Field(i), _)) = steps.next() else { return internal("a variant payload without a field projection") };
+                    match (value, *k, *i) {
+                        (Value::Variant(_, j, fs), k, i) if *j == k => match fs.get_mut(i as usize) {
+                            Some(x) => x,
+                            None => return internal("no such payload field"),
+                        },
+                        (Value::Option(Some(x)), 1, 0) => x,
+                        _ => return internal("a variant projection on another variant (no dominating VariantCheck)"),
+                    }
+                }
+                (Proj::Range(..), Value::Array(xs) | Value::Vec(xs, _), Ix::Window(lo, hi)) => {
+                    // Write-back through a window replaces exactly its elements.
+                    let Some(new_elems) = elements(&new) else { return internal("a window written with a non-sequence") };
+                    if new_elems.len() != hi - lo || hi > xs.len() || steps.peek().is_some() {
+                        return internal("a window write changes its length");
+                    }
+                    xs.splice(lo..hi, new_elems.iter().cloned());
+                    return Ok(());
+                }
                 _ => return internal("a projection does not fit the value"),
             };
         }
@@ -551,9 +1003,9 @@ impl<'p> Machine<'p> {
     }
 
     fn array_len(fr: &Frame, pl: &Place) -> X<usize> {
-        match Self::borrow_place(fr, pl)? {
-            Value::Array(xs) => Ok(xs.len()),
-            _ => internal("length of a non-array"),
+        match Self::borrow_place(fr, pl)?.len() {
+            Some(n) => Ok(n),
+            None => internal("length of a non-array"),
         }
     }
 
@@ -581,14 +1033,20 @@ impl<'p> Machine<'p> {
                         Value::Bool(b) => Ok(Value::Bool(!b)),
                         _ => internal("`!` of a non-bool"),
                     },
-                    UnOp::Neg => {
-                        let (a, t) = Self::int_of(&v)?;
-                        neg(t, a).map(|r| Value::Int(r, t)).map_err(|c| Self::fault(fr, s, c))
-                    }
-                    UnOp::BitNot => {
-                        let (a, t) = Self::int_of(&v)?;
-                        Ok(Value::Int(bitnot(t, a), t))
-                    }
+                    UnOp::Neg => match v {
+                        Value::Int(a, t) if !t.is_wide() => neg(t, a).map(|r| Value::Int(r, t)).map_err(|c| Self::fault(fr, s, c)),
+                        v => {
+                            let (a, t) = Self::big_of(&v)?;
+                            neg_wide(t, &a).map(|r| Value::int_big(r, t)).map_err(|c| Self::fault(fr, s, c))
+                        }
+                    },
+                    UnOp::BitNot => match v {
+                        Value::Int(a, t) if !t.is_wide() => Ok(Value::Int(bitnot(t, a), t)),
+                        v => {
+                            let (a, t) = Self::big_of(&v)?;
+                            Ok(Value::int_big(bitnot_wide(t, &a), t))
+                        }
+                    },
                 }
             }
             Rvalue::Binary { op: op @ (BinOp::Eq | BinOp::Ne), lhs, rhs } => {
@@ -606,21 +1064,33 @@ impl<'p> Machine<'p> {
             Rvalue::Binary { op, lhs, rhs } => {
                 let a = self.operand(fr, lhs)?;
                 let b = self.operand(fr, rhs)?;
-                match op {
-                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        let ((x, _), (y, _)) = (Self::int_of(&a)?, Self::int_of(&b)?);
-                        Ok(Value::Bool(compare(*op, x, y)))
+                match (op, &a, &b) {
+                    (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Value::Int(x, _), Value::Int(y, _)) => {
+                        Ok(Value::Bool(compare(*op, *x, *y)))
+                    }
+                    (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, _, _) => {
+                        let ((x, _), (y, _)) = (Self::big_of(&a)?, Self::big_of(&b)?);
+                        Ok(Value::Bool(compare_big(*op, &x, &y)))
+                    }
+                    (_, Value::Int(x, t), Value::Int(y, _)) if !t.is_wide() => {
+                        arith(*op, *t, *x, *y).map(|r| Value::Int(r, *t)).map_err(|c| Self::fault(fr, s, c))
                     }
                     _ => {
-                        let ((x, t), (y, _)) = (Self::int_of(&a)?, Self::int_of(&b)?);
-                        arith(*op, t, x, y).map(|r| Value::Int(r, t)).map_err(|c| Self::fault(fr, s, c))
+                        // [0.2] The 128-bit types: exact arithmetic, then the fit.
+                        let ((x, t), (y, _)) = (Self::big_of(&a)?, Self::big_of(&b)?);
+                        arith_wide(*op, t, &x, &y).map(|r| Value::int_big(r, t)).map_err(|c| Self::fault(fr, s, c))
                     }
                 }
             }
-            Rvalue::Cast { arg, to, wrapping } => {
-                let (a, _) = Self::int_of(&self.operand(fr, arg)?)?;
-                cast(a, *to, *wrapping).map(|r| Value::Int(r, *to)).map_err(|c| Self::fault(fr, s, c))
-            }
+            Rvalue::Cast { arg, to, wrapping } => match self.operand(fr, arg)? {
+                Value::Int(a, from) if !from.is_wide() && !to.is_wide() => {
+                    cast(a, *to, *wrapping).map(|r| Value::Int(r, *to)).map_err(|c| Self::fault(fr, s, c))
+                }
+                v => {
+                    let (a, _) = Self::big_of(&v)?;
+                    cast_big(&a, *to, *wrapping).map(|r| Value::int_big(r, *to)).map_err(|c| Self::fault(fr, s, c))
+                }
+            },
             Rvalue::Load(pl) => Self::read_place(fr, pl),
             Rvalue::Len(pl) => Ok(Value::Int(Self::array_len(fr, pl)? as i128, IntTy::Usize)),
             Rvalue::Struct { ty, fields } => {
@@ -643,28 +1113,48 @@ impl<'p> Machine<'p> {
             }
             Rvalue::Some(o) => Ok(Value::Option(Some(Box::new(self.operand(fr, o)?)))),
             Rvalue::None => Ok(Value::Option(None)),
-            Rvalue::Variant { ty, index, fields } if fields.is_empty() => Ok(Value::Enum(*ty, *index)),
-            Rvalue::Variant { .. } | Rvalue::Tag(_) | Rvalue::Unbox(_) => internal(format!("{rv:?}: not supported in 0.1")),
+            Rvalue::Variant { ty, index, fields } => {
+                let mut vs = Vec::with_capacity(fields.len());
+                for o in fields {
+                    vs.push(self.operand(fr, o)?);
+                }
+                Ok(Value::variant(*ty, *index, vs))
+            }
+            Rvalue::Tag(pl) => match Self::borrow_place(fr, pl)? {
+                PlaceRef::Whole(v) => match v.tag() {
+                    Some(k) => Ok(Value::Int(i128::from(k), IntTy::U32)),
+                    None => internal("the tag of a value that is not an enum or Option"),
+                },
+                PlaceRef::Window(_) => internal("the tag of a window"),
+            },
+            Rvalue::Unbox(o) => match self.operand(fr, o)? {
+                Value::Box(x) => Ok(*x),
+                _ => internal("Unbox of a value that is not a Box"),
+            },
         }.map(Slot::Val)
     }
 
-    fn stmt(&mut self, fr: &mut Frame<'p>, s: &'p Stmt) -> X<Flow> {
+    pub(crate) fn stmt(&mut self, fr: &mut Frame<'p>, s: &'p Stmt) -> X<Step<'p>> {
         if let Some(coverage) = self.coverage {
             coverage.record(s);
         }
         match &s.kind {
             StmtKind::Let { dst, rv } => {
                 fr.slots[dst.index()] = self.rvalue(fr, s, *dst, rv)?;
-                Ok(Flow::Normal)
+                Ok(Step::Next)
             }
             StmtKind::BoundsCheck { dst, index, place } => {
-                let (i, _) = Self::int_of(&self.operand(fr, index)?)?;
+                let i = match self.operand(fr, index)? {
+                    Value::Int(i, _) => i,
+                    Value::Big(..) => -1,
+                    _ => return internal("an integer operand is not an integer"),
+                };
                 let len = Self::array_len(fr, place)?;
                 if i < 0 || i >= len as i128 {
                     return Err(Self::fault(fr, s, FaultClass::Bounds));
                 }
                 fr.slots[dst.index()] = Slot::Val(Value::Int(i, IntTy::Usize));
-                Ok(Flow::Normal)
+                Ok(Step::Next)
             }
             StmtKind::Assign { place, src } => {
                 if place.proj.is_empty() {
@@ -675,32 +1165,30 @@ impl<'p> Machine<'p> {
                     let v = self.operand(fr, src)?;
                     Self::write_place(fr, place, v)?;
                 }
-                Ok(Flow::Normal)
+                Ok(Step::Next)
             }
-            StmtKind::Call { dst, callee, args, ghost_args } => {
-                self.call(fr, s, *dst, callee, args, ghost_args)?;
-                Ok(Flow::Normal)
-            }
+            StmtKind::Call { dst, callee, args, ghost_args } => self.call(fr, s, *dst, callee, args, ghost_args),
             StmtKind::If { cond, then_block, else_block } => match self.operand(fr, cond)? {
-                Value::Bool(true) => self.block(fr, then_block),
-                Value::Bool(false) => self.block(fr, else_block),
+                Value::Bool(true) => Ok(Step::Enter(then_block)),
+                Value::Bool(false) => Ok(Step::Enter(else_block)),
                 _ => internal("a condition is not a bool"),
             },
             StmtKind::Switch { scrutinee, arms } => {
-                let v = self.operand(fr, scrutinee)?;
+                let mut v = self.operand(fr, scrutinee)?;
                 for arm in arms {
-                    if let Some(bind) = switch_matches(&arm.pattern, &v) {
-                        if let Some((l, payload)) = bind {
-                            fr.slots[l.index()] = Slot::Val(payload);
+                    match switch_matches(&arm.pattern, v) {
+                        Ok(binds) => {
+                            for (l, payload) in binds {
+                                fr.slots[l.index()] = Slot::Val(payload);
+                            }
+                            return Ok(Step::Enter(&arm.body));
                         }
-                        return self.block(fr, &arm.body);
+                        Err(rest) => v = rest,
                     }
                 }
                 internal("no switch arm matches")
             }
-            StmtKind::While { head, cond, invariants, decreases, body, .. } => {
-                self.run_loop(fr, s, head, cond, invariants, decreases, body)
-            }
+            StmtKind::While { .. } => Ok(Step::Loop(s)),
             StmtKind::Return { value } => {
                 let v = match value {
                     Some(o) => self.operand(fr, o)?,
@@ -709,7 +1197,8 @@ impl<'p> Machine<'p> {
                 if self.check {
                     self.check_return(fr, s, &v);
                 }
-                Ok(Flow::Return(v))
+                self.check_consumed(fr, s);
+                Ok(Step::Return(v))
             }
             StmtKind::Unreachable => Err(Self::fault(fr, s, FaultClass::Unreachable)),
             StmtKind::Ghost(k) => {
@@ -717,68 +1206,127 @@ impl<'p> Machine<'p> {
                     let mut bounds = Vec::new();
                     self.ghost(fr, s.site, s.span, k, &mut bounds)?;
                 }
-                Ok(Flow::Normal)
+                Ok(Step::Next)
             }
-            StmtKind::Break { .. }
-            | StmtKind::Continue { .. }
-            | StmtKind::VariantCheck { .. }
-            | StmtKind::RangeCheck { .. }
-            | StmtKind::Drop { .. }
-            | StmtKind::Spawn { .. }
-            | StmtKind::WithLock { .. } => internal(format!("`{}`: not supported in 0.1", s.kind.kind_name())),
+            StmtKind::Break { depth } => Ok(Step::Break(*depth)),
+            StmtKind::Continue { depth } => Ok(Step::Continue(*depth)),
+            StmtKind::VariantCheck { place, variant } => {
+                let tag = match Self::borrow_place(fr, place)? {
+                    PlaceRef::Whole(v) => v.tag(),
+                    PlaceRef::Window(_) => None,
+                };
+                match tag {
+                    Some(k) if k == *variant => Ok(Step::Next),
+                    Some(_) => Err(Self::fault(fr, s, FaultClass::Variant)),
+                    None => internal("a variant check of a value that is not an enum or Option"),
+                }
+            }
+            StmtKind::RangeCheck { place, lo, hi, lo_dst, hi_dst } => {
+                let lo = self.operand(fr, lo)?;
+                let hi = self.operand(fr, hi)?;
+                let len = Self::array_len(fr, place)? as i128;
+                let (Value::Int(a, _), Value::Int(b, _)) = (&lo, &hi) else {
+                    return internal("range ends are not usize values");
+                };
+                if !(0 <= *a && a <= b && *b <= len) {
+                    return Err(Self::fault(fr, s, FaultClass::Bounds));
+                }
+                fr.slots[lo_dst.index()] = Slot::Val(Value::Int(*a, IntTy::Usize));
+                fr.slots[hi_dst.index()] = Slot::Val(Value::Int(*b, IntTy::Usize));
+                Ok(Step::Next)
+            }
+            StmtKind::Drop { place } => {
+                let ty = Self::place_ty(self.p, fr, place);
+                if ty.as_ref().is_some_and(|t| is_linear(self.p, t)) {
+                    self.conformance(&fr.f.name, Some(s.site), s.span, format!("`Drop` of a linear value at local #{}", place.local.0));
+                }
+                if place.proj.is_empty() {
+                    match fr.slots.get_mut(place.local.index()) {
+                        Some(slot) if slot.value().is_some() => *slot = Slot::Uninit,
+                        _ => {
+                            let reason = format!("`Drop` of uninitialised local #{}", place.local.0);
+                            self.conformance(&fr.f.name, Some(s.site), s.span, reason);
+                        }
+                    }
+                } else {
+                    // A component is dropped before it is overwritten or its root is
+                    // consumed; releasing its storage is not observable (ch. 03 §6.4).
+                    Self::borrow_place(fr, place)?;
+                }
+                Ok(Step::Next)
+            }
+            StmtKind::Spawn { dst, callee, args } => self.spawn(fr, s, *dst, *callee, args),
+            StmtKind::WithLock { dst, mutex, callee, args } => self.with_lock(fr, s, *dst, mutex, *callee, args),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_loop(
-        &mut self,
-        fr: &mut Frame<'p>,
-        s: &'p Stmt,
-        head: &'p [Stmt],
-        cond: &Operand,
-        invariants: &[Clause],
-        decreases: &[Spec],
-        body: &'p [Stmt],
-    ) -> X<Flow> {
-        let item = fr.f.name.clone();
-        let site = CheckLoc::Site(s.site);
-        let mut first = true;
-        let mut previous: Option<Result<Vec<BigInt>, Stop>> = None;
-        loop {
-            // The pre-head state: invariants, then the measure (ch. 04 §2.6).
-            if self.check {
-                let class = if first { CheckClass::InvariantEntry } else { CheckClass::InvariantPreserved };
-                let env = Env::new(&fr.slots, Some(&fr.entry));
-                for (k, c) in invariants.iter().enumerate() {
-                    let r = self.ev().truth(&env, &c.prop);
-                    let id = CheckId { item: item.clone(), loc: site.clone(), class, ordinal: k as u32 + 1 };
-                    self.rec.check(id, c.span, r, true);
+    /// The type of a place, looking through projections (`None` where it cannot be told).
+    pub(crate) fn place_ty(p: &Program, fr: &Frame, pl: &Place) -> Option<Ty> {
+        let mut t = fr.f.locals.get(pl.local.index())?.ty.clone();
+        let mut proj = pl.proj.iter();
+        while let Some(pr) = proj.next() {
+            t = match (pr, strip(p, &t).clone()) {
+                (Proj::Field(i), Ty::Struct(id)) => match p.types.get(id.index())? {
+                    TypeDef::Struct(s) => s.fields.get(*i as usize)?.ty.clone(),
+                    _ => return None,
+                },
+                (Proj::Index(_), Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e)) => *e,
+                (Proj::Range(..), Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e)) => Ty::Slice(e),
+                (Proj::Deref, Ty::Box(e) | Ty::Shared(e)) => *e,
+                (Proj::Variant(k), base) => {
+                    let Some(Proj::Field(i)) = proj.next() else { return None };
+                    match base {
+                        Ty::Option(e) if *k == 1 && *i == 0 => *e,
+                        Ty::Enum(id) => match p.types.get(id.index())? {
+                            TypeDef::Enum(e) => e.payload(*k).get(*i as usize)?.clone(),
+                            _ => return None,
+                        },
+                        _ => return None,
+                    }
                 }
-                let now = self.measure(&env, decreases);
-                if !first {
-                    let r = match (&previous, &now) {
-                        (Some(Ok(old)), Ok(new)) => Ok(descends(old, new)),
-                        (Some(Err(e)), _) | (_, Err(e)) => Err(e.clone()),
-                        (None, _) => Err(Stop::Unknown("no previous measure".into())),
-                    };
-                    let id = CheckId { item: item.clone(), loc: site.clone(), class: CheckClass::Termination, ordinal: 1 };
-                    self.rec.check(id, s.span, r, true);
+                _ => return None,
+            };
+        }
+        Some(t)
+    }
+
+    /// [0.2] The conformance check at `Return` (ch. 05 §11.8): no linear value and no value
+    /// holding heap storage is left initialised in a local the function owns, except the
+    /// returned operand (which has been moved). A reference parameter is the caller's.
+    fn check_consumed(&mut self, fr: &mut Frame<'p>, s: &Stmt) {
+        let p = self.p;
+        let f = fr.f;
+        if self.owning_locals.len() <= fr.fid.index() {
+            self.owning_locals.resize(fr.fid.index() + 1, None);
+        }
+        let locals = self.owning_locals[fr.fid.index()].get_or_insert_with(|| {
+            f.locals
+                .iter()
+                .enumerate()
+                .filter(|(k, l)| {
+                    !l.ghost
+                        && f.params.get(*k).is_none_or(|prm| prm.mode == ParamMode::Value)
+                        && (is_linear(p, &l.ty) || may_own_heap(p, &l.ty))
+                })
+                .map(|(k, _)| k)
+                .collect()
+        });
+        if locals.is_empty() {
+            return;
+        }
+        let mut found = Vec::new();
+        for &k in locals.iter() {
+            if let Some(v) = fr.slots.get(k).and_then(Slot::value) {
+                let ty = &f.locals[k].ty;
+                if is_linear(p, ty) {
+                    found.push(format!("linear local #{k} is not consumed at `Return`"));
+                } else if v.owns_heap() {
+                    found.push(format!("local #{k} still holds heap storage at `Return` (missing `Drop`)"));
                 }
-                previous = Some(now);
             }
-            first = false;
-            self.tick()?;
-            if let Flow::Return(v) = self.block(fr, head)? {
-                return Ok(Flow::Return(v));
-            }
-            match self.operand(fr, cond)? {
-                Value::Bool(false) => return Ok(Flow::Normal),
-                Value::Bool(true) => {}
-                _ => return internal("a loop condition is not a bool"),
-            }
-            if let Flow::Return(v) = self.block(fr, body)? {
-                return Ok(Flow::Return(v));
-            }
+        }
+        for reason in found {
+            self.conformance(&f.name, Some(s.site), s.span, reason);
         }
     }
 
@@ -856,14 +1404,8 @@ impl<'p> Machine<'p> {
         r
     }
 
-    fn call(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: Option<LocalId>, callee: &Callee, args: &[Arg], ghost_args: &[Spec]) -> X<()> {
-        let p = self.p;
-        let Callee::Fn(fid) = callee;
-        let Some(target) = p.fns.get(fid.index()) else { return internal("no such callee") };
-        if let Some(i) = target.intrinsic {
-            return self.intrinsic(fr, dst, i, args);
-        }
-        // Ghost arguments are specification expressions evaluated at the call.
+    /// Evaluate ghost arguments at a call (specification expressions in the caller's state).
+    fn ghost_values(&mut self, fr: &Frame<'p>, s: &Stmt, ghost_args: &[Spec]) -> Vec<Slot> {
         let mut ghost_vals: Vec<Slot> = Vec::with_capacity(ghost_args.len());
         for g in ghost_args {
             ghost_vals.push(if self.check {
@@ -880,24 +1422,40 @@ impl<'p> Machine<'p> {
                 Slot::GhostUnknown("contracts are not checked".into())
             });
         }
-        // Evaluate value arguments and acquire loans in source order.
-        let mut params: Vec<Slot> = Vec::with_capacity(target.params.len());
-        let mut writeback: Vec<(usize, &Place)> = Vec::new();
-        let initial_workspace = self.workspace_bytes;
+        ghost_vals
+    }
+
+    /// Bind the arguments of a call to the parameters of `target` from parameter `first` on:
+    /// value arguments, loans (with their write-back) and scratch buffers, in source order.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_args(
+        &mut self,
+        fr: &mut Frame<'p>,
+        target: &'p Func,
+        first: usize,
+        args: &'p [Arg],
+        ghost_vals: Vec<Slot>,
+        params: &mut Vec<Slot>,
+        pending: &mut Pending<'p>,
+    ) -> X<()> {
         let (mut a, mut g) = (args.iter(), ghost_vals.into_iter());
-        for (k, prm) in target.params.iter().enumerate() {
+        for (k, prm) in target.params.iter().enumerate().skip(first) {
             let slot = match prm.mode {
                 ParamMode::Ghost => g.next().unwrap_or(Slot::GhostUnknown("missing ghost argument".into())),
                 _ => match a.next() {
                     Some(Arg::Scratch(n)) => {
                         self.workspace_bytes += u64::from(*n);
+                        pending.scratch += u64::from(*n);
                         if self.workspace_bytes > self.limits.max_workspace_bytes {
                             return Err(Abort::Limit(ResourceLimit::Workspace(self.limits.max_workspace_bytes)));
                         }
                         Slot::Val(Value::Array(vec![Value::Int(0, IntTy::U8); *n as usize]))
                     }
                     Some(Arg::Value(o)) => self.operand_slot(fr, o)?,
-                    Some(Arg::Const(n)) => return internal(format!("a loan of constant {n}: not supported in 0.1")),
+                    Some(Arg::Const(n)) => {
+                        let ty = target.locals[prm.local.index()].ty.clone();
+                        Slot::Val(self.constant(*n, &ty)?)
+                    }
                     Some(Arg::Shared(pl)) if pl.proj.is_empty() => {
                         match fr.slots.get_mut(pl.local.index()).and_then(Slot::shared_loan) {
                             Some(slot) => slot,
@@ -906,12 +1464,13 @@ impl<'p> Machine<'p> {
                     }
                     Some(Arg::Shared(pl)) => Slot::Val(Self::read_place(fr, pl)?),
                     Some(Arg::Mut(pl)) => {
-                        writeback.push((k, pl));
                         if pl.proj.is_empty() {
                             // Validation makes this root exclusive for the duration of the call.
                             Self::slot_value(fr, pl.local)?;
+                            pending.writeback.push((k, Writeback::Root(pl.local)));
                             std::mem::replace(&mut fr.slots[pl.local.index()], Slot::Uninit)
                         } else {
+                            pending.writeback.push((k, Writeback::Place(pl)));
                             Slot::Val(Self::read_place(fr, pl)?)
                         }
                     }
@@ -920,6 +1479,57 @@ impl<'p> Machine<'p> {
             };
             params.push(slot);
         }
+        Ok(())
+    }
+
+    /// Finish a call in the caller: release scratch, write back `&mut` referents, release a
+    /// lock, store the result.
+    pub(crate) fn complete_call(&mut self, fr: &mut Frame<'p>, pending: Pending<'p>, v: Value, mut finals: Vec<Slot>) -> X<()> {
+        self.workspace_bytes -= pending.scratch;
+        if let Some(cell) = pending.lock {
+            let Some(content) = finals.first_mut().and_then(Slot::take_value) else {
+                return internal("a lock body left its content uninitialised");
+            };
+            self.sched.unlock(cell, content)?;
+        }
+        for (k, wb) in pending.writeback {
+            match wb {
+                Writeback::Root(l) => {
+                    if finals.get(k).and_then(Slot::value).is_none() {
+                        return internal("a &mut referent has no value at return");
+                    }
+                    fr.slots[l.index()] = std::mem::replace(&mut finals[k], Slot::Uninit);
+                }
+                Writeback::Place(pl) => {
+                    let Some(value) = finals.get_mut(k).and_then(Slot::take_value) else {
+                        return internal("a &mut referent has no value at return");
+                    };
+                    Self::write_place(fr, pl, value)?;
+                }
+            }
+        }
+        if let Some(d) = pending.dst {
+            fr.slots[d.index()] = Slot::Val(v);
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, fr: &mut Frame<'p>, s: &'p Stmt, dst: Option<LocalId>, callee: &Callee, args: &'p [Arg], ghost_args: &[Spec]) -> X<Step<'p>> {
+        let p = self.p;
+        let Callee::Fn(fid) = callee;
+        let Some(target) = p.fns.get(fid.index()) else { return internal("no such callee") };
+        if let Some(i) = target.intrinsic {
+            if crate::builtins::is_console_01(i) {
+                self.intrinsic(fr, dst, i, args)?;
+                return Ok(Step::Next);
+            }
+        }
+        // Ghost arguments are specification expressions evaluated at the call.
+        let ghost_vals = self.ghost_values(fr, s, ghost_args);
+        // Evaluate value arguments and acquire loans in source order.
+        let mut params: Vec<Slot> = Vec::with_capacity(target.params.len());
+        let mut pending = Pending { dst, writeback: Vec::new(), scratch: 0, lock: None };
+        self.bind_args(fr, target, 0, args, ghost_vals, &mut params, &mut pending)?;
         if self.check {
             let env = Env::new(&params, Some(&params));
             let base = ghost_args.iter().map(|g| coerce_obligations(p, g)).sum();
@@ -930,23 +1540,81 @@ impl<'p> Machine<'p> {
                 self.rec.check(id, s.span, r, true);
             }
         }
-        let result = self.call_function(*fid, params);
-        self.workspace_bytes = initial_workspace;
-        let (v, mut finals) = result?;
-        for (k, pl) in writeback {
-            let Some(value) = finals.get(k).and_then(Slot::value) else {
-                return internal("a &mut referent has no value at return");
+        if let Some(i) = target.intrinsic {
+            // [0.2] Heap, synchronisation, byte output and host records act on the bound
+            // parameter slots and complete at once, or block the task.
+            return match self.builtin(fr, s, target, i, &mut params)? {
+                crate::builtins::Outcome::Done(v) => {
+                    self.complete_call(fr, pending, v, params)?;
+                    Ok(Step::Next)
+                }
+                crate::builtins::Outcome::Switch(v) => {
+                    self.complete_call(fr, pending, v, params)?;
+                    Ok(Step::Switch)
+                }
+                crate::builtins::Outcome::Blocked => {
+                    if !pending.writeback.is_empty() || pending.scratch != 0 {
+                        return internal("a blocking intrinsic with a loan");
+                    }
+                    self.cur.wake_dst = dst;
+                    Ok(Step::Switch)
+                }
             };
-            if pl.proj.is_empty() {
-                fr.slots[pl.local.index()] = std::mem::replace(&mut finals[k], Slot::Uninit);
-            } else {
-                Self::write_place(fr, pl, value.clone())?;
-            }
         }
-        if let Some(d) = dst {
-            fr.slots[d.index()] = Slot::Val(v);
+        let frame = self.enter(*fid, params, Some(pending))?;
+        Ok(Step::Call(Box::new(frame)))
+    }
+
+    /// `Spawn` (ch. 03 §6.2): a new task running `callee(args…)`, or `None` when the
+    /// allocation oracle refuses it (the moved arguments are then dropped).
+    fn spawn(&mut self, fr: &mut Frame<'p>, s: &'p Stmt, dst: LocalId, callee: FnId, args: &[Operand]) -> X<Step<'p>> {
+        let p = self.p;
+        let Some(target) = p.fns.get(callee.index()) else { return internal("no such spawned function") };
+        let mut params = Vec::with_capacity(args.len());
+        for o in args {
+            params.push(self.operand_slot(fr, o)?);
         }
-        Ok(())
+        if params.len() != target.params.len() {
+            return internal("a spawn whose arguments do not match the callee's parameters");
+        }
+        if self.check {
+            let env = Env::new(&params, Some(&params));
+            self.check_clauses(&env, &target.requires, &fr.f.name, CheckLoc::Site(s.site), CheckClass::Precondition, 0, &[]);
+        }
+        let result = if self.allocate() && self.sched.live_tasks() < crate::sched::MAX_LIVE_TASKS {
+            let frame = self.enter(callee, params, None)?;
+            let id = self.sched.spawn(frame);
+            Value::Option(Some(Box::new(Value::Task(id))))
+        } else {
+            Value::Option(None)
+        };
+        fr.slots[dst.index()] = Slot::Val(result);
+        Ok(Step::Next)
+    }
+
+    /// `WithLock` (ch. 03 §6.2): lock the cell at `mutex`, call `callee` with an exclusive
+    /// loan of the content followed by `args`, unlock. No switch can happen inside the body
+    /// (its effects are within `alloc`), so it is one atomic step; the end is a switch point.
+    fn with_lock(&mut self, fr: &mut Frame<'p>, s: &'p Stmt, dst: Option<LocalId>, mutex: &Place, callee: FnId, args: &'p [Arg]) -> X<Step<'p>> {
+        let p = self.p;
+        let Some(target) = p.fns.get(callee.index()) else { return internal("no such lock callee") };
+        let cell = match Self::borrow_place(fr, mutex)? {
+            PlaceRef::Whole(Value::Mutex(c)) => *c,
+            _ => return internal("a WithLock place that is not a Mutex"),
+        };
+        let Some(content) = self.sched.lock(cell)? else {
+            // Cannot happen without a switch inside a lock body; report it as a deadlock.
+            return Err(Abort::Inconclusive(format!("deadlock: mutex cell {cell} is already locked")));
+        };
+        let mut params = vec![Slot::Val(content)];
+        let mut pending = Pending { dst, writeback: Vec::new(), scratch: 0, lock: Some(cell) };
+        self.bind_args(fr, target, 1, args, Vec::new(), &mut params, &mut pending)?;
+        if self.check {
+            let env = Env::new(&params, Some(&params));
+            self.check_clauses(&env, &target.requires, &fr.f.name, CheckLoc::Site(s.site), CheckClass::Precondition, 0, &[]);
+        }
+        let frame = self.enter(callee, params, Some(pending))?;
+        Ok(Step::Call(Box::new(frame)))
     }
 
     fn recursive_descent(&mut self, fr: &mut Frame<'p>, f: &Func, params: &[Slot]) -> Result<bool, Stop> {
@@ -963,21 +1631,20 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// The console intrinsics of 0.1 and `os_wipe`, whose arguments are not bound as
+    /// parameters (a `print_str` carries its literal).
     fn intrinsic(&mut self, fr: &mut Frame, dst: Option<LocalId>, i: Intrinsic, args: &[Arg]) -> X<()> {
         let bytes: Vec<u8> = match i {
             Intrinsic::Host(HostOp::Wipe) => {
                 let [Arg::Mut(place)] = args else { return internal("invalid byte wipe argument") };
-                let Value::Array(mut bytes) = Self::read_place(fr, place)? else { return internal("expected byte buffer") };
-                bytes.fill(Value::Int(0, IntTy::U8));
-                Self::write_place(fr, place, Value::Array(bytes))?;
+                let mut bytes = Self::read_place(fr, place)?;
+                let Some(xs) = elements_mut(&mut bytes) else { return internal("expected byte buffer") };
+                xs.fill(Value::Int(0, IntTy::U8));
+                Self::write_place(fr, place, bytes)?;
                 if let Some(d) = dst {
                     fr.slots[d.index()] = Slot::Val(Value::Int(0, IntTy::I64));
                 }
                 return Ok(());
-            }
-            Intrinsic::Host(op) => return Err(Abort::Io(std::io::Error::other(format!("{} requires checked native execution", op.name())))),
-            Intrinsic::PrintBytes | Intrinsic::EprintBytes | Intrinsic::Heap(_) | Intrinsic::Sync(_) => {
-                return internal(format!("intrinsic {i:?}: not supported in 0.1"))
             }
             Intrinsic::ReadByte => {
                 let byte = self.read_byte()?;
@@ -1004,9 +1671,13 @@ impl<'p> Machine<'p> {
                 };
                 match v {
                     Value::Int(x, _) => x.to_string().into_bytes(),
+                    Value::Big(x, _) => x.to_string().into_bytes(),
                     Value::Bool(b) => (if b { "true" } else { "false" }).as_bytes().to_vec(),
                     _ => return internal("a print intrinsic with a bad argument"),
                 }
+            }
+            Intrinsic::Host(_) | Intrinsic::PrintBytes | Intrinsic::EprintBytes | Intrinsic::Heap(_) | Intrinsic::Sync(_) => {
+                return internal(format!("intrinsic {i:?} is not a console intrinsic"))
             }
         };
         self.emit(&bytes)
@@ -1091,15 +1762,11 @@ impl<'p> Machine<'p> {
                 match self.ev().with_bounds(bounds.clone()).eval(&env, scrutinee) {
                     Ok(v) => {
                         for arm in arms {
-                            if let Some(bind) = spec_pattern_payload(&arm.pattern, &v) {
-                                let pushed = bind.is_some();
-                                if let Some(b) = bind {
-                                    bounds.push(b);
-                                }
+                            if let Some(binds) = spec_pattern_binds(&arm.pattern, &v) {
+                                let pushed = binds.len();
+                                bounds.extend(binds);
                                 self.ghost_steps(fr, &arm.steps, bounds)?;
-                                if pushed {
-                                    bounds.pop();
-                                }
+                                bounds.truncate(bounds.len() - pushed);
                                 break;
                             }
                         }
@@ -1253,7 +1920,10 @@ impl<'p> Machine<'p> {
                 if let Some(after) = after {
                     add(ev.wf(after, ty));
                     if let (SpecValue::Seq(x), SpecValue::Seq(y)) = (before, after) {
-                        add(Ok(x.len() == y.len()));
+                        // A slice keeps its length; a `&mut Vec` may change it.
+                        if !matches!(strip(p, ty), Ty::Vec(_)) {
+                            add(Ok(x.len() == y.len()));
+                        }
                     }
                 }
             }
@@ -1332,6 +2002,16 @@ impl<'p> Machine<'p> {
 }
 
 #[cfg(test)]
+impl<'p> Frame<'p> {
+    /// A frame with the given slots and no continuation, for unit tests of single
+    /// statements.
+    pub(crate) fn bare(fid: FnId, f: &'p Func, slots: Vec<Slot>, entry: Vec<Slot>) -> Self {
+        let nparams = f.params.len();
+        Frame { fid, f, slots, entry, entry_measure: None, conts: Vec::new(), pending: None, nparams, lock_switched: false }
+    }
+}
+
+#[cfg(test)]
 mod place_tests {
     use super::*;
     use makoto_validate::build::{pl_field, pl_index, ret_unit, FnBuilder};
@@ -1345,11 +2025,13 @@ mod place_tests {
         let data = |bits: &[bool]| Value::Struct(TypeId(0), vec![Value::Array(bits.iter().copied().map(Value::Bool).collect())]);
         let mut source = Slot::Val(data(&[true, false, true]));
         let snapshot = source.snapshot();
-        let mut fr = Frame {
-            fid: FnId(0), f: &f, entry: vec![], entry_measure: None,
-            slots: vec![source, snapshot, Slot::Val(data(&[true, false, true])),
-                        Slot::Val(data(&[false, false, true])), Slot::Val(data(&[true, false, false])), Slot::Uninit],
-        };
+        let mut fr = Frame::bare(
+            FnId(0),
+            &f,
+            vec![source, snapshot, Slot::Val(data(&[true, false, true])),
+                 Slot::Val(data(&[false, false, true])), Slot::Val(data(&[true, false, false])), Slot::Uninit],
+            vec![],
+        );
         fn cmp<'p>(m: &mut Machine<'p>, fr: &mut Frame<'p>, op: BinOp, lhs: Operand, rhs: Operand) -> X<Value> {
             m.rvalue(fr, &ret_unit(), LocalId(0), &Rvalue::Binary { op, lhs, rhs })
                 .map(|mut slot| slot.take_value().unwrap())
@@ -1381,15 +2063,17 @@ mod place_tests {
         let mut machine = Machine::new(&program, Limits::default(), true, None);
         let (src, dst, moved, index) = (LocalId(0), LocalId(1), LocalId(2), LocalId(3));
         let packet = || Value::Struct(TypeId(0), vec![Value::Array(vec![Value::Bool(true)])]);
-        let mut fr = Frame {
-            fid: FnId(0), f: &f, entry: vec![], entry_measure: None,
-            slots: vec![Slot::Val(packet()), Slot::Uninit, Slot::Uninit, Slot::Val(Value::int(0, IntTy::Usize))],
-        };
+        let mut fr = Frame::bare(
+            FnId(0),
+            &f,
+            vec![Slot::Val(packet()), Slot::Uninit, Slot::Uninit, Slot::Val(Value::int(0, IntTy::Usize))],
+            vec![],
+        );
         let copy_let = let_(dst, use_(copy(src)));
         let move_assign = assign(pl(moved), mov(dst));
         let self_assign = assign(pl(src), copy(src));
         for statement in [&copy_let, &move_assign, &self_assign] {
-            assert!(matches!(machine.stmt(&mut fr, statement), Ok(Flow::Normal)));
+            assert!(matches!(machine.stmt(&mut fr, statement), Ok(Step::Next)));
         }
         assert_eq!(fr.slots[dst.index()], Slot::Uninit);
         assert!(std::ptr::eq(fr.slots[src.index()].value().unwrap(), fr.slots[moved.index()].value().unwrap()));
@@ -1413,10 +2097,7 @@ mod place_tests {
         let first = root.shared_loan().unwrap();
         let second = root.shared_loan().unwrap();
         assert!(std::ptr::eq(first.value().unwrap(), second.value().unwrap()));
-        let mut fr = Frame {
-            fid: FnId(0), f: &f, entry: vec![first.clone()], entry_measure: None,
-            slots: vec![root, Slot::Val(Value::int(0, IntTy::Usize))],
-        };
+        let mut fr = Frame::bare(FnId(0), &f, vec![root, Slot::Val(Value::int(0, IntTy::Usize))], vec![first.clone()]);
         let cell = pl_index(pl_field(LocalId(0), &[0]), LocalId(1));
         assert!(Machine::write_place(&mut fr, &cell, Value::Bool(false)).is_ok());
         assert_eq!(Machine::read_place(&fr, &cell).ok(), Some(Value::Bool(false)));
@@ -1427,13 +2108,15 @@ mod place_tests {
     #[test]
     fn malformed_projections_keep_the_same_read_and_length_errors() {
         let f = FnBuilder::new("main", "test", Ty::Unit).finish(vec![ret_unit()]);
-        let mut fr = Frame {
-            fid: FnId(0), f: &f, entry: vec![], entry_measure: None,
-            slots: vec![
+        let mut fr = Frame::bare(
+            FnId(0),
+            &f,
+            vec![
                 Slot::Val(Value::Struct(TypeId(0), vec![Value::Array(vec![Value::Bool(true)])])),
                 Slot::Val(Value::Bool(false)),
             ],
-        };
+            vec![],
+        );
         let field = pl_field(LocalId(0), &[0]);
         let cell = pl_index(field.clone(), LocalId(1));
         let check = |fr: &Frame, p: &Place, expected: &str| {

@@ -160,6 +160,7 @@ fn fault_id_source_span_and_output_prefix() {
             FaultClass::DivZero => 103,
             FaultClass::Shift => 104,
             FaultClass::Unreachable => 105,
+            FaultClass::Variant => 106,
         };
         let span = fault.span;
         let location = if span.is_dummy() {
