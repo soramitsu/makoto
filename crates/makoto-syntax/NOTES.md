@@ -170,6 +170,13 @@ Each entry states the question and the reading implemented.
 42. **Not implemented.** The comma-separated `ensures a, b` in an example of ch. 02 §11.3 is not
     in the grammar. Struct-literal field shorthand (`S { a, b, ..*s }` in D-177) is not in the
     grammar either; fields are written `a: a`. `expect` for tests (Q-14) is an open question.
+    Some type-argument forms are not in the grammar either:
+    - on an `example` callee (`example f::<u8>(…)`; the grammar's `Example` takes a bare
+      `Path`);
+    - on a value without a call (`None::<u8>`; §8.2 gives `GArgs` only before `(`);
+    - in mid-path (`VecDeque::<u8>::new()`, see entry 26).
+
+    These are open owner decisions.
 43. **Misogi** prints the new syntax in the 0.1 style: generic lists and argument lists break
     like other lists; a zero-parameter closure prints as `||`; a struct literal's `..base`
     and a pattern's `..` come last without a trailing comma; loops with clauses put the body's
@@ -187,6 +194,21 @@ Each entry states the question and the reading implemented.
     two-segment paths. This matches ch. 05 §11.4 (`std` is linked like a path dependency,
     whose modules are flat, §3.1) but not the prose `std::m::x` of ch. 01, 02 and 09; which
     one governs is an open owner decision.
+46. **The forms of `std::intrinsics`** (ch. 04 §9.12, ch. 03 §6.2). The window clause
+    `writes out[a .. b]` (H3) is a clause of a `fn` only (`E0107` elsewhere). `writes` is not
+    a keyword: it starts a clause only when followed by a name and `[`. Misogi prints it
+    like a subslice, `writes out[a..b]`. The term `written(out)` is an ordinary call. A
+    `spec fn` without a body is an uninterpreted spec function (H4: "`F` is an uninterpreted
+    spec function"). Like a contract declaration, it is legal only in a `.spec.mkt` file
+    (`E0151` elsewhere); trait and impl members are unaffected. The spec allows both forms
+    only in `std::intrinsics`. The parser cannot see which package a file belongs to, so
+    the front end checks that.
+47. **Built-in type names begin paths.** An integer type, `bool` or `Option` followed by
+    `::name` is the first segment of a two-segment path (`u64::cmp`, `Option::map`,
+    `u8::default()`), in expressions and as an `example` callee. `std` implements its traits
+    for these types (§8.5), and every public function needs examples per impl (ch. 05
+    §11.2), which can only name them this way. `u64::MIN` and `u64::MAX` stay the integer
+    bounds. A built-in type name alone is still not an expression.
 
 ## Requests
 

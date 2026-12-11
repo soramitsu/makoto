@@ -578,7 +578,7 @@ impl<'s> Parser<'s> {
                 }
                 ItemKind::Fn(self.fn_item(Some(partial))?)
             }
-            T::Kw(K::Spec) => ItemKind::SpecFn(self.spec_fn_item(false)?),
+            T::Kw(K::Spec) => ItemKind::SpecFn(self.spec_fn_item()?),
             T::Kw(K::Lemma) => ItemKind::Lemma(self.lemma_item(false)?),
             T::Kw(K::Axiom) => ItemKind::Axiom(self.axiom_item()?),
             T::Kw(K::Trait) => ItemKind::Trait(self.trait_item()?),
@@ -753,6 +753,12 @@ impl<'s> Parser<'s> {
                 "a .spec.mkt file declares contracts only; the function body belongs in the \
                  module's .mkt file",
             ),
+            (ItemKind::SpecFn(f), FileRole::Impl | FileRole::Proof) if f.body.is_none() => self.report(
+                codes::FN_BODY_ROLE,
+                head,
+                "a spec fn without a body is an uninterpreted declaration, which belongs in a \
+                 .spec.mkt file",
+            ),
             (
                 ItemKind::Fn(_)
                 | ItemKind::SpecFn(_)
@@ -893,7 +899,7 @@ impl<'s> Parser<'s> {
                 let partial = self.bump();
                 ItemKind::Fn(self.fn_item(Some(partial))?)
             }
-            T::Kw(K::Spec) => ItemKind::SpecFn(self.spec_fn_item(true)?),
+            T::Kw(K::Spec) => ItemKind::SpecFn(self.spec_fn_item()?),
             T::Kw(K::Lemma) => ItemKind::Lemma(self.lemma_item(true)?),
             T::Kw(K::Type | K::Const) => {
                 let span = self.span();
@@ -1075,8 +1081,9 @@ impl<'s> Parser<'s> {
     }
 
     /// `SpecFn ::= 'spec' 'fn' Ident '(' Params? ')' '->' Type SpecFnClause* SpecBlock`, with
-    /// generics and a receiver in 0.2, and without a body (`;`) in a trait or impl.
-    fn spec_fn_item(&mut self, member: bool) -> PResult<SpecFnItem> {
+    /// generics and a receiver in 0.2. Without a body (`;`) it is a trait or impl member, or an
+    /// uninterpreted spec function in a `.spec.mkt` file.
+    fn spec_fn_item(&mut self) -> PResult<SpecFnItem> {
         self.expect_kw(K::Spec)?;
         self.expect_kw(K::Fn)?;
         let name = self.ident("a spec function name")?;
@@ -1084,20 +1091,22 @@ impl<'s> Parser<'s> {
         let (self_param, params) = self.params(TyPos::SpecParam)?;
         let saved = self.receiver;
         self.receiver = self_param.is_some();
-        let rest = self.spec_fn_rest(member);
+        let rest = self.spec_fn_rest();
         self.receiver = saved;
         let (ret, clauses, body) = rest?;
         Ok(SpecFnItem { name, generics, self_param, params, ret, clauses, body })
     }
 
-    fn spec_fn_rest(&mut self, member: bool) -> PResult<(Type, Vec<Clause>, Option<SpecExpr>)> {
+    fn spec_fn_rest(&mut self) -> PResult<(Type, Vec<Clause>, Option<SpecExpr>)> {
         if !self.is_punct(P::Arrow) {
             return Err(self.unexpected("`->` and the result type of the spec fn"));
         }
         self.bump();
         let ret = self.ty(TyPos::SpecReturn)?;
         let clauses = self.clauses(ClauseOwner::SpecFn)?;
-        if member && self.eat_punct(P::Semi).is_some() {
+        // Without a body: a trait or impl member, or (at the top level of a `.spec.mkt` file,
+        // see `check_role`) an uninterpreted spec function (ch. 04 §9.12 H4).
+        if self.eat_punct(P::Semi).is_some() {
             return Ok((ret, clauses, None));
         }
         if !self.is_punct(P::LBrace) {
@@ -1244,6 +1253,11 @@ impl<'s> Parser<'s> {
         let mut seen_uses = false;
         let mut seen_decreases = false;
         loop {
+            if self.at_writes_clause() {
+                let c = self.writes_clause(owner)?;
+                out.push(c);
+                continue;
+            }
             let kw = match self.kind() {
                 T::Kw(k @ (K::Requires | K::Ensures | K::Decreases | K::Uses | K::Invariant)) => *k,
                 _ => break,
@@ -1315,6 +1329,57 @@ impl<'s> Parser<'s> {
             out.push(Clause { kind, span: self.sp(kw_span.lo) });
         }
         Ok(out)
+    }
+
+    /// A built-in type name (an integer type, `bool` or `Option`) followed by `::` and an
+    /// identifier other than the integer bounds `MIN` and `MAX`: the first segment of a path.
+    fn at_builtin_type_path(&self) -> bool {
+        let T::Kw(k) = self.kind() else { return false };
+        let k = *k;
+        if !(k.int_type().is_some() || matches!(k, K::Bool | K::OptionTy)) {
+            return false;
+        }
+        self.is_punct_at(1, P::ColonColon)
+            && match self.kind_at(2) {
+                T::Ident(n) => !(k.int_type().is_some() && (n == "MIN" || n == "MAX")),
+                _ => false,
+            }
+    }
+
+    /// The text of the current keyword token.
+    fn kind_kw_str(&self) -> String {
+        match self.kind() {
+            T::Kw(k) => k.as_str().to_string(),
+            _ => unreachable!("called on a keyword"),
+        }
+    }
+
+    /// `writes Ident [` in clause position. `writes` is not a keyword; in that position an
+    /// identifier cannot continue anything else.
+    fn at_writes_clause(&self) -> bool {
+        matches!(self.kind(), T::Ident(n) if n == "writes")
+            && matches!(self.kind_at(1), T::Ident(_))
+            && self.is_punct_at(2, P::LBracket)
+    }
+
+    /// [0.2] `'writes' Ident '[' SpecExpr '..' SpecExpr ']'` (ch. 04 §9.12 H3): the window
+    /// clause of a host record, legal on a `fn` only.
+    fn writes_clause(&mut self, owner: ClauseOwner) -> PResult<Clause> {
+        let kw_span = self.bump();
+        if owner != ClauseOwner::Fn {
+            self.report(
+                codes::CLAUSE_NOT_ALLOWED,
+                kw_span,
+                format!("{} takes no `writes` clause", owner.describe()),
+            );
+        }
+        let buf = self.ident("the name of the written buffer")?;
+        self.expect_punct(P::LBracket)?;
+        let lo = self.clause_expr(false)?;
+        self.expect_punct(P::DotDot)?;
+        let hi = self.clause_expr(false)?;
+        self.expect_punct(P::RBracket)?;
+        Ok(Clause { kind: ClauseKind::Writes { buf, lo, hi }, span: self.sp(kw_span.lo) })
     }
 
     /// A clause operand: one complete specification expression with struct literals
@@ -1606,11 +1671,17 @@ impl<'s> Parser<'s> {
         Ok(Some(ModItem { name }))
     }
 
-    /// `Path ::= Ident ( '::' Ident )?`; in 0.2 the first segment may be `Self`.
+    /// `Path ::= Ident ( '::' Ident )?`. In 0.2 the first segment may be `Self`, or the name of
+    /// a built-in type before `::` (`u64::cmp`, `Option::map`): the associated functions and
+    /// trait methods of the types `std` implements traits for (ch. 01 §8.5, ch. 05 §11.2).
     fn path(&mut self) -> PResult<Path> {
         let first = if self.is_kw(K::SelfType) {
             let span = self.bump();
             Ident { name: "Self".to_string(), span }
+        } else if self.at_builtin_type_path() {
+            let name = self.kind_kw_str();
+            let span = self.bump();
+            Ident { name, span }
         } else {
             self.ident("a name")?
         };
@@ -3015,6 +3086,7 @@ impl<'s> Parser<'s> {
         let lo = self.span().lo;
         let kind = match self.kind() {
             T::Ident(_) | T::Kw(K::SelfType) => return self.path_expr(ctx),
+            T::Kw(_) if self.at_builtin_type_path() => return self.path_expr(ctx),
             T::Punct(P::Or | P::OrOr) | T::Kw(K::Move) if !ctx.no_bar => self.closure(ctx)?,
             T::Punct(P::LParen) => self.paren_expr(ctx)?,
             T::Punct(P::LBracket) => self.array_expr(ctx)?,

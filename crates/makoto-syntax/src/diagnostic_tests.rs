@@ -133,7 +133,7 @@ fn types_expressions_and_assignment_sites() {
             ("fn f() { let x = «while» true {}; }", UNEXPECTED_TOKEN),
             ("fn f() { let x = «Option»; }", UNEXPECTED_TOKEN),
             ("fn f() { let x = u8«;» }", UNEXPECTED_TOKEN),
-            ("fn f() { let x = u8::«OTHER»; }", UNEXPECTED_TOKEN),
+            ("fn f() { let x = u8::«3»; }", UNEXPECTED_TOKEN),
             ("fn f() { let x = Seq::«new»(); }", UNEXPECTED_TOKEN),
             ("fn f() { let x = S { ..base«,» }; }", UNEXPECTED_TOKEN),
             ("fn f() { let x = S { n «}»; }", UNEXPECTED_TOKEN),
