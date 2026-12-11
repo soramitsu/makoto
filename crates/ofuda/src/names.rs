@@ -131,11 +131,12 @@ pub fn is_function_name_02(s: &str) -> bool {
 
 /// [0.2] The name of an intrinsic record (module `@builtin`, ch. 05 §11.5): a source name,
 /// optionally followed by canonical type arguments, `vec_try_reserve<u8>`,
-/// `mem_swap<[u8;4]>`, `vec_new<(u8,main::Key)>`. No spaces, braces or `#`.
+/// `mem_swap<[u8;4]>`, `vec_new<(u8,main::Key)>`, `vec_new<{fn#0123456789abcdef}>`. No
+/// spaces: an intrinsic is never an impl method.
 pub fn is_intrinsic_name(s: &str) -> bool {
     match s.split_once('<') {
         None => is_identifier(s),
-        Some((source, _)) => is_identifier(source) && !s.contains(['{', '}', '#', ' ']) && is_item_name_02(s),
+        Some((source, _)) => is_identifier(source) && s.ends_with('>') && !s.contains(' ') && is_item_name_02(s),
     }
 }
 
@@ -522,10 +523,10 @@ mod tests {
         }
         assert!(is_function_name_02("main::main") && !is_function_name_02("main") && !is_function_name_02("main::@example1"));
         // Intrinsic record names.
-        for ok in ["os_recv", "print_int", "vec_try_reserve<u8>", "mem_swap<[u8;4]>", "vec_new<(u8,main::Key)>", "box_try_new<main::Node>"] {
+        for ok in ["os_recv", "print_int", "vec_try_reserve<u8>", "mem_swap<[u8;4]>", "vec_new<(u8,main::Key)>", "box_try_new<main::Node>", "vec_new<{fn#0123456789abcdef}>"] {
             assert!(is_intrinsic_name(ok), "{ok}");
         }
-        for bad in ["", "@builtin::os_recv", "vec_new<main::{closure#0}>", "f<a as b>", "<u8 as m::T>::f", "x y", "vec_new<u8"] {
+        for bad in ["", "@builtin::os_recv", "vec_new<{fn#0}>", "f<a as b>", "<u8 as m::T>::f", "x y", "vec_new<u8", "vec_new<u8>::call"] {
             assert!(!is_intrinsic_name(bad), "{bad}");
         }
         // Obligation ids of 0.2 items, split at the last `#`.

@@ -127,6 +127,11 @@ impl Package {
         self.manifest.capabilities.clone()
     }
 
+    /// The language the package is written in (`[toolchain] makoto`).
+    pub fn language(&self) -> ofuda::Language {
+        self.manifest.language
+    }
+
     pub(crate) fn capabilities(&self) -> ofuda::ofuda::CapabilitySets {
         let caps = |es: &[Effect]| es.iter().map(|e| capability_of(*e)).collect();
         ofuda::ofuda::CapabilitySets {
@@ -162,22 +167,15 @@ impl Package {
     }
 }
 
-/// The manifest capability of an effect of a loaded package. The 0.1 front end charges only
-/// `io` (the seven other effects are refused at the `uses` clause, and the Core validator
-/// refuses them with E0909), so the 0.2 effects cannot reach this function yet.
+/// The manifest capability of an effect of a loaded package: one capability per effect
+/// (D-194; ch. 05 §11.1). A 0.1 package is only ever charged `io` (the front end refuses the
+/// other effects at the `uses` clause and the Core validator with E0909).
 pub fn capability_of(e: Effect) -> Capability {
-    match e {
-        Effect::Io => Capability::Io,
-        Effect::Alloc | Effect::Fs | Effect::Net | Effect::Time | Effect::Rand | Effect::Env | Effect::Thread => {
-            unreachable!("effect `{}`: not supported in 0.1 (validated 0.1 Core charges only io)", e.name())
-        }
-    }
+    Capability::of_effect(e)
 }
 
 fn effect_of(c: Capability) -> Effect {
-    match c {
-        Capability::Io => Effect::Io,
-    }
+    c.effect()
 }
 
 fn error(code: &str, msg: impl Into<String>) -> Diagnostic {
@@ -248,9 +246,15 @@ fn read_metadata(snapshot: &Snapshot, map: &mut SourceMap, diags: &mut Diagnosti
         },
         None => None,
     };
-    // The package's policy file.
+    // The package's policy file, by the rules of the package's language (a 0.1 package's file
+    // is read exactly as by the 0.1 toolchain). The language is the one the manifest text
+    // declares, even when the manifest has errors.
+    let language = match &manifest {
+        Some(m) => m.language,
+        None => snapshot.get("Kamotsu.toml").map(|b| ofuda::language_of(&String::from_utf8_lossy(b))).unwrap_or(ofuda::Language::V0_1),
+    };
     let kotowari = match decode(snapshot, "Kotowari.toml", map, diags) {
-        Some((text, file)) => match ofuda::parse_policy(&text, file, PolicyRole::Package) {
+        Some((text, file)) => match ofuda::parse_policy_for(&text, file, PolicyRole::Package, language) {
             Ok(p) => Some(p),
             Err(d) => {
                 diags.extend(d);

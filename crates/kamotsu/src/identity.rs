@@ -15,6 +15,17 @@
 //!   equal to the sources of the library Saniwa's producer imports.
 //! - `portfolio`: `ukehi_auto/1`; `ukehi_rules`: Ukehi's rule version; `saniwa_profile`:
 //!   Saniwa's replay profile.
+//!
+//! [0.2] A certificate of a package written in Makoto 0.2.0 records `makoto = "0.2.0"`
+//! ([`for_language`]) and two more identity digests (ch. 05 §11.4, §11.5):
+//!
+//! - `std`: [`std_digest`], `digest(source-tree, canonical JSON [[path, sha256 hex], …])` over
+//!   the `std/*.mkt` sources this toolchain carries, sorted by path (computed by `build.rs`);
+//! - `intrinsic_contracts`: [`intrinsic_contracts_digest`], `digest(source, bytes)` of
+//!   `std/intrinsics.spec.mkt`, the trusted contract module `std::intrinsics` (D-181).
+//!
+//! Both are taken from the running toolchain, never from a certificate. Until `std` lands in
+//! the tree the inventory is empty and the contract module has no bytes.
 
 use crate::codes;
 use makoto_base::{digest, to_canonical, Diagnostic, Diagnostics, Digest, DigestKind, Span};
@@ -35,6 +46,31 @@ pub const SUPPORT_MODULE: &str = "Makoto.Proof.Termination";
 
 /// The toolchain source inventory computed by `build.rs`.
 const TOOLCHAIN_SOURCES: &str = include_str!(concat!(env!("OUT_DIR"), "/toolchain_sources.json"));
+/// [0.2] The inventory of the `std` sources this toolchain carries, computed by `build.rs`.
+const STD_SOURCES: &str = include_str!(concat!(env!("OUT_DIR"), "/std_sources.json"));
+/// [0.2] The bytes of `std/intrinsics.spec.mkt` as compiled into this toolchain.
+const STD_INTRINSICS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/std_intrinsics.spec.mkt"));
+
+/// [0.2] `toolchain.std`: the digest of the `std` library this toolchain links into every 0.2
+/// program.
+pub fn std_digest() -> Digest {
+    digest(DigestKind::SourceTree, STD_SOURCES.as_bytes())
+}
+
+/// [0.2] `toolchain.intrinsic_contracts`: the digest of `std::intrinsics`.
+pub fn intrinsic_contracts_digest() -> Digest {
+    digest(DigestKind::Source, STD_INTRINSICS)
+}
+
+/// [0.2] The toolchain record a certificate of a package written in `language` carries: the
+/// running toolchain's identity with `makoto` naming the language (ch. 05 §11.5). A 0.1
+/// package's record is the running identity unchanged.
+pub fn for_language(mut record: ofuda::ofuda::Toolchain, language: ofuda::Language) -> ofuda::ofuda::Toolchain {
+    if language.is_02() {
+        record.makoto = language.as_str().to_string();
+    }
+    record
+}
 
 macro_rules! lean {
     ($path:literal) => {
@@ -165,5 +201,28 @@ mod tests {
         assert!(!files.iter().any(|p| p.contains("/tests/")));
         assert_ne!(proof_library_digest(), build_digest());
         assert_eq!(support()[0].0, "Makoto.Proof.Termination");
+    }
+
+    #[test]
+    fn the_02_identity_digests_come_from_the_running_toolchain() {
+        let v = makoto_base::from_canonical(STD_SOURCES).expect("the std inventory is canonical JSON");
+        let paths: Vec<&str> = v.as_array().unwrap().iter().map(|r| r[0].as_str().unwrap()).collect();
+        assert!(paths.windows(2).all(|w| w[0] < w[1]));
+        assert!(paths.iter().all(|p| p.starts_with("std/") && p.ends_with(".mkt")));
+        assert_eq!(paths.contains(&"std/intrinsics.spec.mkt"), !STD_INTRINSICS.is_empty());
+        assert_eq!(std_digest(), std_digest());
+        assert_ne!(std_digest(), intrinsic_contracts_digest());
+        let record = ofuda::ofuda::Toolchain {
+            makoto: MAKOTO_VERSION.into(),
+            build: build_digest(),
+            kernel: ofuda::ofuda::Kernel { name: KERNEL_NAME.into(), version: KERNEL_VERSION.into(), build: build_digest() },
+            prelude: build_digest(),
+            proof_library: proof_library_digest(),
+            portfolio: PORTFOLIO.into(),
+            ukehi_rules: 1,
+            saniwa_profile: "saniwa/0.1".into(),
+        };
+        assert_eq!(for_language(record.clone(), ofuda::Language::V0_1), record);
+        assert_eq!(for_language(record.clone(), ofuda::Language::V0_2).makoto, "0.2.0");
     }
 }

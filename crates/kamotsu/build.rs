@@ -82,8 +82,36 @@ fn main() {
         json.push(']');
     }
     json.push(']');
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("toolchain_sources.json");
-    fs::write(out, json).expect("write the toolchain source inventory");
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    fs::write(out_dir.join("toolchain_sources.json"), json).expect("write the toolchain source inventory");
+    std_identity(&root, &out_dir);
+}
+
+/// [0.2] The identity inputs of the `std` library the toolchain carries (ch. 05 §11.4): the
+/// inventory of `std/` (`std_sources.json`, the same canonical record shape as the toolchain
+/// inventory, without the `rustc` record) and the bytes of `std/intrinsics.spec.mkt`
+/// (`std_intrinsics.spec.mkt`). Both are empty while the tree has no `std/` directory.
+fn std_identity(root: &Path, out_dir: &Path) {
+    let std_dir = root.join("std");
+    println!("cargo:rerun-if-changed={}", std_dir.display());
+    let mut records = Vec::new();
+    walk(root, &std_dir, &|p| p.extension().is_some_and(|e| e == "mkt"), &mut records);
+    records.sort();
+    let mut json = String::from("[");
+    for (i, (a, b)) in records.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push('[');
+        json.push_str(&quote(a));
+        json.push(',');
+        json.push_str(&quote(b));
+        json.push(']');
+    }
+    json.push(']');
+    fs::write(out_dir.join("std_sources.json"), json).expect("write the std inventory");
+    let intrinsics = fs::read(std_dir.join("intrinsics.spec.mkt")).unwrap_or_default();
+    fs::write(out_dir.join("std_intrinsics.spec.mkt"), intrinsics).expect("write the intrinsic contract module");
 }
 
 fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
