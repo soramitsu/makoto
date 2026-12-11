@@ -539,3 +539,21 @@ fn ignored_tests_name_their_lane() {
     let lanes = assert_lane_reasons(SOURCE);
     assert!(lanes.len() >= 6, "{lanes:?}");
 }
+
+/// Every test that `examples/0.2/DEFINITION-OF-DONE.md` names (as `path::function`) exists.
+#[test]
+fn definition_of_done_names_existing_tests() {
+    let checklist = std::fs::read_to_string(repo().join("examples/0.2/DEFINITION-OF-DONE.md")).unwrap();
+    let mut named = 0;
+    for token in checklist.split('`') {
+        let Some((path, function)) = token.split_once(".rs::") else { continue };
+        let file = repo().join(format!("{path}.rs"));
+        let source = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        assert!(source.contains(&format!("fn {function}(")), "{}: no test `{function}`", file.display());
+        named += 1;
+    }
+    assert!(named >= 40, "only {named} tests named");
+    for item in 1..=14 {
+        assert!(checklist.contains(&format!("\n| {item} |")) || checklist.contains(&format!("\n| {item}a |")), "item {item} is missing");
+    }
+}
