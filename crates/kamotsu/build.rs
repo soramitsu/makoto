@@ -87,16 +87,44 @@ fn main() {
     std_identity(&root, &out_dir);
 }
 
-/// [0.2] The identity inputs of the `std` library the toolchain carries (ch. 05 §11.4): the
-/// inventory of `std/` (`std_sources.json`, the same canonical record shape as the toolchain
-/// inventory, without the `rustc` record) and the bytes of `std/intrinsics.spec.mkt`
-/// (`std_intrinsics.spec.mkt`). Both are empty while the tree has no `std/` directory.
+/// [0.2] The `std` library the toolchain carries (ch. 05 §11.4): the `.mkt` files directly
+/// under `std/` (`std/check/`, its test package, is not part of it). Writes
+/// - `std/<file>`, a copy of each, and `std_files.rs`, the slice of `(file name, bytes)` that
+///   `kamotsu` embeds and links into every 0.2 program;
+/// - `std_sources.json`, the inventory of exactly those bytes, in the record shape of the
+///   toolchain inventory without the `rustc` record (the `std` identity digest);
+/// - `std_intrinsics.spec.mkt`, the bytes of `std/intrinsics.spec.mkt` (the intrinsic contract
+///   digest).
+///
+/// Each file is read once, so the embedded bytes and the identity are of one snapshot. All are
+/// empty while the tree has no `std/` directory.
 fn std_identity(root: &Path, out_dir: &Path) {
     let std_dir = root.join("std");
     println!("cargo:rerun-if-changed={}", std_dir.display());
+    let copies = out_dir.join("std");
+    let _ = fs::remove_dir_all(&copies);
+    fs::create_dir_all(&copies).expect("create the embedded std directory");
     let mut records = Vec::new();
-    walk(root, &std_dir, &|p| p.extension().is_some_and(|e| e == "mkt"), &mut records);
-    records.sort();
+    let mut embedded = String::from("&[\n");
+    let mut intrinsics = Vec::new();
+    for e in sorted_entries(&std_dir) {
+        let Some(name) = e.file_name().and_then(|n| n.to_str()).map(str::to_owned) else { continue };
+        let Ok(meta) = fs::symlink_metadata(&e) else { continue };
+        if name.starts_with('.') || !meta.is_file() || !name.ends_with(".mkt") {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", e.display());
+        let bytes = fs::read(&e).expect("read a std source");
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        records.push((format!("std/{name}"), h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        fs::write(copies.join(&name), &bytes).expect("copy a std source");
+        embedded.push_str(&format!("    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/std/\", {name:?}))),\n"));
+        if name == "intrinsics.spec.mkt" {
+            intrinsics = bytes;
+        }
+    }
+    embedded.push(']');
     let mut json = String::from("[");
     for (i, (a, b)) in records.iter().enumerate() {
         if i > 0 {
@@ -110,7 +138,7 @@ fn std_identity(root: &Path, out_dir: &Path) {
     }
     json.push(']');
     fs::write(out_dir.join("std_sources.json"), json).expect("write the std inventory");
-    let intrinsics = fs::read(std_dir.join("intrinsics.spec.mkt")).unwrap_or_default();
+    fs::write(out_dir.join("std_files.rs"), embedded).expect("write the embedded std list");
     fs::write(out_dir.join("std_intrinsics.spec.mkt"), intrinsics).expect("write the intrinsic contract module");
 }
 

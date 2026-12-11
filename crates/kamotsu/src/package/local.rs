@@ -48,6 +48,7 @@ fn compile(control: &Path, mut graph: graph::Graph, mut measure: Option<&mut Mea
     let root_name = graph.root.clone();
     let source_lock = graph.source_lock.take();
     let mut checked = BTreeMap::<String, Closure>::new();
+    let mut carried: Option<Rc<Library>> = None;
     for node in graph.into_dependency_order() {
         let name = node.manifest.name.clone();
         if let Some(m) = measure.as_deref_mut() {
@@ -64,6 +65,9 @@ fn compile(control: &Path, mut graph: graph::Graph, mut measure: Option<&mut Mea
                         .iter()
                         .map(|(name, lib)| (name.clone(), Rc::clone(lib))),
                 );
+            }
+            if node.manifest.language.is_02() {
+                link_std(crate::compiler::STD_FILES, &name, &node.edges, &mut closure, &mut carried)?;
             }
             let pkg = if name == root_name && node.manifest.library.is_none() && closure.is_empty() {
                 check_snapshot(&node.directory, node.snapshot.clone(), &[])?
@@ -137,6 +141,55 @@ fn compile(control: &Path, mut graph: graph::Graph, mut measure: Option<&mut Mea
     }
 }
 
+/// [0.2] Link the `std` the toolchain carries into a 0.2.0 package's closure, like a path
+/// dependency named `std` (ch. 05 §11.4). It is checked once per graph, as a library with no
+/// dependencies, and verified with each program that links it. A 0.2.0 package cannot depend
+/// on another package named `std`. Nothing changes while the toolchain carries no `std`
+/// (`files`, normally [`crate::compiler::STD_FILES`], is empty).
+fn link_std(
+    files: &[(&str, &[u8])],
+    name: &str,
+    edges: &[graph::Edge],
+    closure: &mut Closure,
+    carried: &mut Option<Rc<Library>>,
+) -> Result<(), LoadError> {
+    use crate::compiler::STD_NAME;
+    let reserved = || {
+        LoadError::source(format!(
+            "`{name}` is a 0.2.0 package and links a package named `{STD_NAME}` from its dependencies; \
+             in 0.2.0 `{STD_NAME}` is the library the toolchain carries"
+        ))
+    };
+    if edges.iter().any(|e| e.package == STD_NAME) {
+        return Err(reserved());
+    }
+    if carried.is_none() {
+        let Some(snapshot) = crate::compiler::std_snapshot(files) else { return Ok(()) };
+        let snapshot = snapshot?;
+        let text = String::from_utf8_lossy(snapshot.get("Kamotsu.toml").expect("the carried manifest")).into_owned();
+        let manifest = ofuda::parse_manifest(&text, makoto_base::FileId(0)).map_err(LoadError::without_map)?;
+        let pkg = link(Path::new("<toolchain>/std"), &snapshot, &manifest, &Closure::new())?;
+        *carried = Some(Rc::new(Library {
+            dependency: Dependency {
+                tree: pkg.inventory.tree,
+                policy: pkg.policy(),
+                modules: pkg.modules.iter().cloned().collect(),
+                capabilities: pkg.capabilities(),
+            },
+            modules: manifest.library.clone().expect("the carried std is a library"),
+            sources: snapshot,
+        }));
+    }
+    let lib = carried.as_ref().expect("checked above");
+    match closure.get(STD_NAME) {
+        Some(existing) if !Rc::ptr_eq(existing, lib) => Err(reserved()),
+        _ => {
+            closure.insert(STD_NAME.to_owned(), Rc::clone(lib));
+            Ok(())
+        }
+    }
+}
+
 fn link(
     root: &Path,
     own: &Snapshot,
@@ -197,4 +250,52 @@ fn link(
     pkg.inventory.files.sort_by(|a, b| a.path.cmp(&b.path));
     pkg.inventory.tree = ofuda::tree_digest(&pkg.inventory.files);
     Ok(pkg)
+}
+
+#[cfg(test)]
+mod std_link_tests {
+    use super::*;
+
+    const CMP: &[(&str, &[u8])] = &[("cmp.mkt", b"pub fn max(a: u64, b: u64) -> u64 {\n    if a < b {\n        b\n    } else {\n        a\n    }\n}\n")];
+
+    fn edge(package: &str) -> graph::Edge {
+        graph::Edge { package: package.into(), requested: graph::DependencyRequest::Path("../x".into()), line: 1, column: 1 }
+    }
+
+    fn messages(e: LoadError) -> String {
+        e.diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_02_package_links_the_carried_std_once() {
+        let (mut closure, mut carried) = (Closure::new(), None);
+        // No carried std: nothing is linked.
+        link_std(&[], "app", &[], &mut closure, &mut carried).unwrap();
+        assert!(closure.is_empty() && carried.is_none());
+        link_std(CMP, "app", &[], &mut closure, &mut carried).unwrap_or_else(|e| panic!("{}", messages(e)));
+        let std = &closure[crate::compiler::STD_NAME];
+        assert_eq!(std.modules, BTreeSet::from(["cmp".to_string()]));
+        assert!(std.sources.get("Kamotsu.toml").is_some() && std.sources.get("src/cmp.mkt").is_some());
+        assert_eq!(std.dependency.modules, BTreeSet::from(["cmp".to_string()]));
+        // Checked once: a second package shares the same library.
+        let mut other = Closure::new();
+        link_std(CMP, "lib", &[], &mut other, &mut carried).unwrap();
+        assert!(Rc::ptr_eq(&other[crate::compiler::STD_NAME], &closure[crate::compiler::STD_NAME]));
+        // A dependency's closure that already holds the carried std is fine.
+        link_std(CMP, "app", &[], &mut other, &mut carried).unwrap();
+    }
+
+    #[test]
+    fn a_02_package_cannot_link_another_package_named_std() {
+        let (mut closure, mut carried) = (Closure::new(), None);
+        let e = link_std(&[], "app", &[edge("std")], &mut closure, &mut carried).unwrap_err();
+        assert!(messages(e).contains("the library the toolchain carries"));
+        // A different `std` reached through a dependency's closure.
+        let mut theirs = Closure::new();
+        let mut unrelated = None;
+        link_std(CMP, "dep", &[], &mut theirs, &mut unrelated).unwrap();
+        let mut closure: Closure = theirs.clone();
+        let e = link_std(CMP, "app", &[edge("dep")], &mut closure, &mut carried).unwrap_err();
+        assert!(messages(e).contains("links a package named `std`"));
+    }
 }
