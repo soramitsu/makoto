@@ -53,6 +53,10 @@ fn decode(bytes: &[u8]) -> Certificate {
     serde_json::from_slice(bytes).unwrap()
 }
 
+fn copy(cert: &Certificate) -> Certificate {
+    decode(&cert.encode().unwrap())
+}
+
 /// The producer's evidence for goal `i`, replayed, with the version 4 profile.
 fn accepted(g: &Generated, defs: &DefinitionBodies, i: usize) -> Certificate {
     let base = base(g, &Digest([7; 32]));
@@ -66,9 +70,55 @@ fn accepted(g: &Generated, defs: &DefinitionBodies, i: usize) -> Certificate {
     cert
 }
 
+fn no_evidence(g: &Generated, defs: &DefinitionBodies, i: usize) {
+    let result = produce(defs, g, base(g, &Digest([7; 32])), i);
+    assert!(matches!(result, Outcome::Open { reason: OpenReason::NoEvidence, .. }), "{result:?}");
+}
 
+/// Malformed evidence: a dropped weight, and the same weights without the preparation.
+fn malformed(g: &Generated, defs: &DefinitionBodies, i: usize, cert: &Certificate) {
+    let mut bad = copy(cert);
+    bad.weights.pop().expect("nontrivial proof");
+    rejected(g, defs, i, &bad);
+    if cert.prepared {
+        let mut bad = copy(cert);
+        bad.prepared = false;
+        rejected(g, defs, i, &bad);
+    }
+}
 
+/// A supported 0.2 goal, its malformed evidence, and the false goal of `changed` with the same
+/// obligation id: its rebound evidence is rejected and the producer finds none.
+fn exercise(source: &str, changed: &str, class: Class, prepared: bool) -> Certificate {
+    let (g, defs) = generate_02(source);
+    let i = target(&g, class);
+    let cert = accepted(&g, &defs, i);
+    assert_eq!(cert.prepared, prepared, "{}", g.obligations.list[i].id);
+    malformed(&g, &defs, i, &cert);
+    let (other, other_defs) = generate_02(changed);
+    let j = target(&other, class);
+    assert_eq!(other.obligations.list[j].id, g.obligations.list[i].id);
+    let mut rebound = copy(&cert);
+    rebound.base = base(&other, &Digest([7; 32]));
+    rebound.goal = other.bundle.goal_names[j].digest;
+    rejected(&other, &other_defs, j, &rebound);
+    no_evidence(&other, &other_defs, j);
+    cert
+}
 
+/// A hand-built goal in place of obligation `i` (for shapes the 0.2 front end does not yet
+/// produce): supported, malformed, and the false goal.
+fn exercise_goal(source: &str, goal: ukehi::Goal, false_goal: ukehi::Goal) {
+    let (mut g, defs) = generate_02(source);
+    let i = 0;
+    g.obligations.list[i].goal = goal;
+    let cert = accepted(&g, &defs, i);
+    assert!(cert.prepared);
+    malformed(&g, &defs, i, &cert);
+    g.obligations.list[i].goal = false_goal;
+    rejected(&g, &defs, i, &cert);
+    no_evidence(&g, &defs, i);
+}
 
 #[test]
 fn rules_version_two_selects_makoto_linear_4() {
@@ -109,4 +159,176 @@ fn rules_version_two_selects_makoto_linear_4() {
     assert!(!cert.prepared, "no 0.2 shape: the version 3 translation");
     cert.profile = PROFILE.into();
     rejected(&g2, &d2, i, &cert);
+}
+
+const LIST_SET: &str = r#"
+fn swap2(a: &mut u32, b: &mut u32) { }
+fn test(v: &mut [u32], i: usize, j: usize)
+    requires i < v.len() && j < v.len() && i != j
+    ensures v.len() == old(v).len()
+{
+    swap2(&mut v[i], &mut v[j]);
+}
+fn main() {}
+"#;
+
+#[test]
+fn element_write_backs_preserve_the_length() {
+    exercise(LIST_SET, &LIST_SET.replace("old(v).len()", "old(v).len() + 1"), Class::Postcondition, true);
+}
+
+#[test]
+fn element_write_backs_leave_other_elements() {
+    let frame = LIST_SET.replace(
+        "ensures v.len() == old(v).len()",
+        "ensures forall |k in 0..v.len()| (k != i && k != j) ==> v[k] == old(v)[k]",
+    );
+    exercise(&frame, &frame.replace("(k != i && k != j)", "(k != i)"), Class::Postcondition, true);
+}
+
+const SPLICE: &str = r#"
+fn touch(s: &mut [u8]) { }
+fn test(v: &mut [u8], lo: usize, hi: usize)
+    requires lo <= hi && hi <= v.len()
+    ensures v.len() == old(v).len()
+{
+    touch(&mut v[lo..hi]);
+}
+fn main() {}
+"#;
+
+#[test]
+fn range_write_backs_preserve_the_length() {
+    exercise(SPLICE, &SPLICE.replace("old(v).len()", "old(v).len() + 1"), Class::Postcondition, true);
+}
+
+#[test]
+fn range_write_backs_leave_the_outer_intervals() {
+    let frame = SPLICE.replace(
+        "ensures v.len() == old(v).len()",
+        "ensures forall |k in 0..v.len()| (k < lo || hi <= k) ==> v[k] == old(v)[k]",
+    );
+    exercise(&frame, &frame.replace("hi <= k)", "hi <= k + 1)"), Class::Postcondition, true);
+}
+
+const BUMP: &str = r#"
+fn bump(s: &mut [u8])
+    requires s.len() > 0 && s[0] < 255
+    ensures s[0] == old(s)[0] + 1
+{
+    s[0] = s[0] + 1;
+}
+fn test(v: &mut [u8], lo: usize, hi: usize)
+    requires lo < hi && hi <= v.len() && v[lo] < 255
+    ensures v[lo] == old(v)[lo] + 1
+{
+    bump(&mut v[lo..hi]);
+}
+fn main() {}
+"#;
+
+#[test]
+fn range_write_backs_read_the_middle_interval_from_the_callee() {
+    exercise(BUMP, &BUMP.replace("old(v)[lo] + 1\n", "old(v)[lo] + 2\n"), Class::Postcondition, true);
+}
+
+#[test]
+fn range_snapshots_read_through_the_slice() {
+    exercise(BUMP, &BUMP.replace("v[lo] < 255", "v[lo] < 256"), Class::Precondition, true);
+}
+
+const DISJOINT: &str = r#"
+fn two(a: &mut [u8], b: &mut [u8]) { }
+fn test(v: &mut [u8], a: usize, b: usize, c: usize)
+    requires a <= b && b <= c && c <= v.len()
+{
+    two(&mut v[a..b], &mut v[b..c]);
+}
+fn main() {}
+"#;
+
+#[test]
+fn disjoint_ranges_refute_the_negated_disjunction() {
+    exercise(DISJOINT, &DISJOINT.replace("&mut v[a..b]", "&mut v[a..c]"), Class::Disjoint, false);
+}
+
+const WIDE: &str = r#"
+fn test(x: u128, y: u128) -> u128
+    requires x <= 1000
+{
+    x + y / 2
+}
+fn main() {}
+"#;
+
+#[test]
+fn wide_constants_bound_u128_arithmetic() {
+    let cases = |source: &str| {
+        let (g, _) = generate_02(source);
+        g.obligations.list.iter().filter(|o| o.item == "main::test" && o.class == Class::Overflow).count()
+    };
+    assert_eq!(cases(WIDE), 1);
+    exercise(WIDE, &WIDE.replace("x <= 1000", "x >= 1000"), Class::Overflow, true);
+}
+
+const PRODUCT: &str = r#"
+fn test(a: u128, b: u128) -> u128
+    requires a <= 18446744073709551615 && b <= 18446744073709551615
+{
+    a * b
+}
+fn main() {}
+"#;
+
+#[test]
+fn products_of_bounded_factors_stay_in_range() {
+    exercise(
+        PRODUCT,
+        &PRODUCT.replace("b <= 18446744073709551615", "b <= 18446744073709551618"),
+        Class::Overflow,
+        true,
+    );
+    // u64 operands widened to u128: the bounds come through the cast equations.
+    let (g, defs) = generate_02(
+        "fn test(a: u64, b: u64) -> u128 { (a as u128) * (b as u128) }\nfn main() {}",
+    );
+    let products = g
+        .obligations
+        .list
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.item == "main::test" && o.class == Class::Overflow)
+        .map(|(i, _)| accepted(&g, &defs, i))
+        .filter(|cert| cert.prepared)
+        .count();
+    assert!(products >= 1);
+}
+
+const TAGS: &str = r#"
+enum Shape { Circle(u32), Square(u32, u32), Empty }
+fn test(s: Shape) -> u32 {
+    match s { Shape::Circle(r) => r, Shape::Square(a, b) => a, Shape::Empty => 0 }
+}
+fn main() {}
+"#;
+
+#[test]
+fn tags_range_over_the_variants() {
+    use ukehi::term::{disj, eq, int, Bv, Carrier, Term};
+    let s = Bv::new("x0_s");
+    let tag = || ukehi::term::app1("MakotoPkg.m_main.tag_Shape", s.var());
+    let goal = |claim: Term| ukehi::Goal {
+        binders: vec![ukehi::GoalBinder {
+            bv: s.clone(),
+            carrier: Carrier::Named { module: "main".into(), name: "Shape".into() },
+            source: "s".into(),
+        }],
+        hyps: vec![],
+        claim,
+    };
+    exercise_goal(
+        TAGS,
+        goal(disj(vec![eq(tag(), int(0)), eq(tag(), int(1)), eq(tag(), int(2))])),
+        goal(disj(vec![eq(tag(), int(0)), eq(tag(), int(1))])),
+    );
 }
