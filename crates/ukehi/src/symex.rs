@@ -751,6 +751,37 @@ impl<'p> Exec<'p> {
 
     /// The root rebuilt with the component at `proj` replaced by `v` (A1 §6.1).
     fn update(&self, st: &State, root: Term, ty: &Ty, proj: &[Proj], v: Term, span: Span) -> R<Term> {
+        self.rebuild(st, root, ty, proj, v, span, false)
+    }
+
+    /// [0.2] The write-back of a loan (ch. 04 §9.3 step 4): as [`Self::update`], but through
+    /// an index by `Makoto.V2.list_set r i cw` and through a range by
+    /// `Makoto.V2.list_splice r lo hi cw`. A 0.1 loan has field projections only, so its
+    /// write-back is unchanged.
+    fn loan_update(&self, st: &State, root: Term, ty: &Ty, proj: &[Proj], v: Term, span: Span) -> R<Term> {
+        self.rebuild(st, root, ty, proj, v, span, true)
+    }
+
+    /// The value at a lent place (ch. 04 §9.3, entry snapshot): `place`, with a final range
+    /// read as `Makoto.V2.list_slice r lo hi`.
+    fn loan_read(&self, st: &State, pl: &Place, span: Span) -> R<(Term, Ty)> {
+        match pl.proj.split_last() {
+            Some((Proj::Range(lo, hi), prefix)) => {
+                let (t, ty) = self.place(st, &Place { local: pl.local, proj: prefix.to_vec() }, span)?;
+                let el = match ty.base(self.p) {
+                    Ty::Array(e, _) | Ty::Slice(e) => (**e).clone(),
+                    _ => return Err(shape(span, "range projection from a non-array place")),
+                };
+                let (a, b) = (self.operand(st, &Operand::Copy(*lo), span)?, self.operand(st, &Operand::Copy(*hi), span)?);
+                Ok((app(Term::Const("Makoto.V2.list_slice"), vec![t, a, b]), Ty::Slice(Box::new(el))))
+            }
+            _ => self.place(st, pl, span),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild(&self, st: &State, root: Term, ty: &Ty, proj: &[Proj], v: Term, span: Span, loan: bool) -> R<Term> {
+        let update = |root: Term, ty: &Ty, proj: &[Proj], v: Term| self.rebuild(st, root, ty, proj, v, span, loan);
         match proj.split_first() {
             None => Ok(v),
             Some((Proj::Field(i), rest)) => {
@@ -759,7 +790,7 @@ impl<'p> Exec<'p> {
                     _ => return Err(shape(span, "field projection from a non-struct place")),
                 };
                 let (f, fty) = field_name(self.p, sid, *i, span)?;
-                let inner = self.update(st, Term::Proj(Box::new(root.clone()), f.clone()), &fty, rest, v, span)?;
+                let inner = update(Term::Proj(Box::new(root.clone()), f.clone()), &fty, rest, v)?;
                 Ok(Term::StructUpdate(Box::new(root), f, Box::new(inner)))
             }
             Some((Proj::Index(l), rest)) => {
@@ -768,21 +799,22 @@ impl<'p> Exec<'p> {
                     Ty::Array(e, _) | Ty::Slice(e) => (**e).clone(),
                     _ => return Err(shape(span, "index projection from a non-array place")),
                 };
-                let inner = self.update(st, seq_get(root.clone(), idx.clone()), &el, rest, v, span)?;
-                Ok(app(Term::Const("Makoto.Seq.update"), vec![root, idx, inner]))
+                let inner = update(seq_get(root.clone(), idx.clone()), &el, rest, v)?;
+                let helper = if loan { "Makoto.V2.list_set" } else { "Makoto.Seq.update" };
+                Ok(app(Term::Const(helper), vec![root, idx, inner]))
             }
             Some((Proj::Deref, rest)) => {
                 let inner_ty = match ty.base(self.p) {
                     Ty::Box(e) | Ty::Shared(e) => (**e).clone(),
                     _ => return Err(shape(span, "`Deref` of a place that is neither a Box nor a Shared")),
                 };
-                self.update(st, root, &inner_ty, rest, v, span)
+                update(root, &inner_ty, rest, v)
             }
             // Through a payload: the variant's constructor applied to the old fields with one
             // replaced (ch. 04 §9.3).
             Some((Proj::Variant(k), [Proj::Field(i), rest @ ..])) => {
                 let (old, fty) = payload_of(self.p, ty, root.clone(), *k, *i, span)?;
-                let inner = self.update(st, old, &fty, rest, v, span)?;
+                let inner = update(old, &fty, rest, v)?;
                 match ty.base(self.p) {
                     Ty::Enum(eid) => {
                         let n = enum_def(self.p, *eid, span)?.payload(*k).len() as u32;
@@ -797,7 +829,11 @@ impl<'p> Exec<'p> {
                 }
             }
             Some((Proj::Variant(_), _)) => Err(shape(span, "a variant projection not followed by a payload field")),
-            Some((Proj::Range(..), _)) => Err(shape(span, "a range projection outside a loan")),
+            Some((Proj::Range(lo, hi), [])) if loan => {
+                let (a, b) = (self.operand(st, &Operand::Copy(*lo), span)?, self.operand(st, &Operand::Copy(*hi), span)?);
+                Ok(app(Term::Const("Makoto.V2.list_splice"), vec![root, a, b, v]))
+            }
+            Some((Proj::Range(..), _)) => Err(shape(span, "a range projection outside the last position of a loan")),
         }
     }
 
@@ -959,9 +995,40 @@ impl<'p> Exec<'p> {
                 }
                 Ok(Some(st))
             }
-            StmtKind::RangeCheck { .. }
-            | StmtKind::Spawn { .. }
-            | StmtKind::WithLock { .. } => Err(shape(span, format!("`{}`: not supported by rules version 1", s.kind.kind_name()))),
+            StmtKind::RangeCheck { place, lo, hi, lo_dst, hi_dst } => {
+                // ch. 04 §9.3: `bounds` twice, `lo ≤ hi` then `hi ≤ len(p)`; the checked ends
+                // then have versions equal to `lo` and `hi`, and the success edge knows both
+                // checks.
+                let lv = self.operand(&st, lo, span)?;
+                let hv = self.operand(&st, hi, span)?;
+                let (pt, _) = self.place(&st, place, span)?;
+                let len = seq_len(pt);
+                let shown = pretty::place(self.p, self.locals, place);
+                let (dl, dh) = (self.describe_operand(lo), self.describe_operand(hi));
+                self.raise(&st, key, Class::Bounds, span, format!("range start `{dl}` is at most its end `{dh}`"), None, le(lv.clone(), hv.clone()));
+                self.raise(&st, key, Class::Bounds, span, format!("range end `{dh}` is at most the length of `{shown}`"), None, le(hv.clone(), len.clone()));
+                Self::moved(&mut st, &[lo, hi]);
+                let origin = format!("s{}: range check", s.site.0);
+                let a = self.alloc(&mut st, *lo_dst, &format!("checked range start at s{}", s.site.0), span)?;
+                st.fact(eq(a.clone(), lv), origin.clone());
+                let aty = self.decl(*lo_dst, span)?.ty.clone();
+                self.wf_fact(&mut st, &aty, &a, &origin, span)?;
+                let b = self.alloc(&mut st, *hi_dst, &format!("checked range end at s{}", s.site.0), span)?;
+                st.fact(eq(b.clone(), hv), origin.clone());
+                let bty = self.decl(*hi_dst, span)?.ty.clone();
+                self.wf_fact(&mut st, &bty, &b, &origin, span)?;
+                st.fact(le(a, b.clone()), origin.clone());
+                st.fact(le(b, len), origin);
+                Ok(Some(st))
+            }
+            StmtKind::Spawn { dst, callee, args } => {
+                self.spawn(&mut st, s, *dst, *callee, args)?;
+                Ok(Some(st))
+            }
+            StmtKind::WithLock { dst, mutex, callee, args } => {
+                self.with_lock(&mut st, s, *dst, mutex, *callee, args)?;
+                Ok(Some(st))
+            }
         }
     }
 
@@ -1169,6 +1236,7 @@ impl<'p> Exec<'p> {
         let mut snap: Vec<Option<Term>> = vec![None; f.locals.len()];
         let mut mut_args: Vec<(LocalId, Option<&Place>)> = Vec::new();
         let mut moved: Vec<&Operand> = Vec::new();
+        let mut loans: Vec<(bool, &Place)> = Vec::new();
         if f.intrinsic != Some(Intrinsic::PrintStr) {
             let (mut ai, mut gi) = (0usize, 0usize);
             for prm in &f.params {
@@ -1189,10 +1257,14 @@ impl<'p> Exec<'p> {
                         moved.push(o);
                         self.operand(st, o, span)?
                     }
-                    (ParamMode::Ref, Arg::Shared(pl)) => self.place(st, pl, span)?.0,
+                    (ParamMode::Ref, Arg::Shared(pl)) => {
+                        loans.push((false, pl));
+                        self.loan_read(st, pl, span)?.0
+                    }
                     (ParamMode::RefMut, Arg::Mut(pl)) => {
                         mut_args.push((prm.local, Some(pl)));
-                        self.place(st, pl, span)?.0
+                        loans.push((true, pl));
+                        self.loan_read(st, pl, span)?.0
                     }
                     (ParamMode::RefMut, Arg::Scratch(n)) => {
                         // Fresh storage has a known entry value and no caller-owned place
@@ -1204,6 +1276,8 @@ impl<'p> Exec<'p> {
                 });
             }
         }
+        // 1b. [0.2] Disjointness of the loans on one root (ch. 04 §9.3).
+        self.disjoint(st, &loans, key, span)?;
         let cenv = Env { cur: snap.clone(), old: snap.clone(), ..Env::default() };
         // 2. Entry obligations, from the facts before the call only.
         for (j, req) in f.requires.iter().enumerate() {
@@ -1276,6 +1350,13 @@ impl<'p> Exec<'p> {
             }
             post.cur[formal.index()] = Some(cw.var());
         }
+        // [0.2] Step 5 for a range loan: `len(cw) = hi − lo` (ch. 04 §9.3).
+        for ((_, place), cw) in mut_args.iter().zip(&cws) {
+            if let Some(Proj::Range(lo, hi)) = place.and_then(|pl| pl.proj.last()) {
+                let (a, b) = (self.operand(st, &Operand::Copy(*lo), span)?, self.operand(st, &Operand::Copy(*hi), span)?);
+                st.fact(eq(seq_len(cw.var()), infix(Op::Sub, b, a)), origin.clone());
+            }
+        }
         if f.intrinsic == Some(Intrinsic::Host(HostOp::Wipe)) {
             let ([buffer], Some(status)) = (cws.as_slice(), &cr) else {
                 return Err(shape(span, "invalid byte wipe signature"));
@@ -1311,18 +1392,176 @@ impl<'p> Exec<'p> {
                 }
             }
         }
+        // Loans on one root are disjoint (step 1b), so their updates commute; they are
+        // applied in argument order and the root's new version is stated once, after its last
+        // loan. Projection operands are checked indices and range ends, which the call cannot
+        // change, so the pre-call state gives their values.
+        let mut remaining: BTreeMap<LocalId, usize> = BTreeMap::new();
+        for pl in mut_args.iter().filter_map(|(_, pl)| *pl) {
+            *remaining.entry(pl.local).or_default() += 1;
+        }
+        let mut rebuilt = pre_roots.clone();
         for ((_, place), cw) in mut_args.iter().zip(&cws) {
             let Some(pl) = place else { continue };
             let root_ty = self.decl(pl.local, span)?.ty.clone();
-            let pre = pre_roots[&pl.local].clone();
-            // Indices in a loaned place are not allowed (fields only), so the pre-call state
-            // and the current state agree on every projection operand.
-            let upd = self.update(st, pre, &root_ty, &pl.proj, cw.var(), span)?;
-            st.fact(eq(new_versions[&pl.local].clone(), upd), format!("{origin}: write-back"));
+            let cur = rebuilt[&pl.local].clone();
+            let upd = self.loan_update(st, cur, &root_ty, &pl.proj, cw.var(), span)?;
+            rebuilt.insert(pl.local, upd.clone());
+            let left = remaining.get_mut(&pl.local).ok_or_else(|| shape(span, "write-back of an unknown root"))?;
+            *left -= 1;
+            if *left == 0 {
+                st.fact(eq(new_versions[&pl.local].clone(), upd), format!("{origin}: write-back"));
+            }
         }
         // 6. Destination.
         if let (Some(d), Some(cr)) = (dst, &cr) {
             st.fact(eq(new_versions[&d].clone(), cr.var()), format!("{origin}: destination"));
+        }
+        Ok(())
+    }
+
+    /// [0.2] `Spawn` (ch. 04 §9.9): the callee's `precondition` goals at the moved
+    /// arguments (step 2 of §2.4), then `dst` with no fact beyond its type; the moved operands
+    /// have no later versions and the frame is otherwise unchanged.
+    fn spawn(&mut self, st: &mut State, s: &Stmt, dst: LocalId, fid: FnId, args: &[Operand]) -> R<()> {
+        let p = self.p;
+        let key = site_key(s.site);
+        let span = s.span;
+        let f = p.fns.get(fid.index()).ok_or_else(|| shape(span, "spawn of a missing function"))?;
+        if f.params.len() != args.len() || f.params.iter().any(|x| x.mode != ParamMode::Value) {
+            return Err(shape(span, "a spawned function takes its arguments by value only"));
+        }
+        let mut snap: Vec<Option<Term>> = vec![None; f.locals.len()];
+        for (prm, a) in f.params.iter().zip(args) {
+            *snap.get_mut(prm.local.index()).ok_or_else(|| shape(span, "callee parameter out of range"))? = Some(self.operand(st, a, span)?);
+        }
+        let cenv = Env { cur: snap.clone(), old: snap, ..Env::default() };
+        for (j, req) in f.requires.iter().enumerate() {
+            let claim = Rn::new(p, &cenv, false).prop(&req.prop)?;
+            let class = if req.origin == ClauseOrigin::Refinement { Class::Refinement } else { Class::Precondition };
+            self.raise(st, key, class, req.span, format!("requires clause {} of `{}`, spawned", j + 1, f.name), None, claim);
+        }
+        let ops: Vec<&Operand> = args.iter().collect();
+        Self::moved(st, &ops);
+        let d = self.alloc(st, dst, &format!("task handle of the spawn at s{}", s.site.0), span)?;
+        let dty = self.decl(dst, span)?.ty.clone();
+        self.wf_fact(st, &dty, &d, &format!("s{}: spawn", s.site.0), span)
+    }
+
+    /// [0.2] `WithLock` (ch. 04 §9.9, A1 §11.4): fresh `lk<s>_in` with `wf_T` (the lock
+    /// invariant), the callee's `precondition` goals with the content formal bound to it,
+    /// fresh `lk<s>_out` with `wf_T`, and the callee's `ensures` with the content's final
+    /// value `lk<s>_out`. Neither symbol is bound to a place: the content is a cell, so no
+    /// fact about it survives the statement. `cr<s>` is allocated first (A1 §11.4). The
+    /// other arguments are values or shared loans; an exclusive loan beside the content is
+    /// refused (not yet encoded).
+    fn with_lock(&mut self, st: &mut State, s: &Stmt, dst: Option<LocalId>, mutex: &Place, fid: FnId, args: &[Arg]) -> R<()> {
+        let p = self.p;
+        let key = site_key(s.site);
+        let span = s.span;
+        let site = s.site.0;
+        let f = p.fns.get(fid.index()).ok_or_else(|| shape(span, "`with_lock` of a missing function"))?;
+        if f.partial {
+            return Err(shape(span, "`with_lock` of a partial function"));
+        }
+        let (_, mty) = self.place(st, mutex, span)?;
+        let content_ty = match mty.base(p) {
+            Ty::Mutex(t) => (**t).clone(),
+            _ => return Err(shape(span, "`with_lock` of a place that is not a Mutex")),
+        };
+        let (first, rest) = f.params.split_first().ok_or_else(|| shape(span, "a `with_lock` callee without its content parameter"))?;
+        if first.mode != ParamMode::RefMut || rest.len() != args.len() {
+            return Err(shape(span, "a `with_lock` callee takes `&mut T` and then the arguments"));
+        }
+        let cr = if f.ret != Ty::Unit {
+            Some(self.open(st, format!("cr{site}"), carrier(p, &f.ret, span)?, format!("result of the locked call of `{}` at s{site}", f.name)))
+        } else {
+            None
+        };
+        let lk_in = self.open(st, format!("lk{site}_in"), carrier(p, &content_ty, span)?, format!("the content of `{}` when locked at s{site}", pretty::place(p, self.locals, mutex)));
+        let origin = format!("s{site}: lock of `{}`", pretty::place(p, self.locals, mutex));
+        self.wf_fact(st, &content_ty, &lk_in.var(), &origin, span)?;
+        let mut snap: Vec<Option<Term>> = vec![None; f.locals.len()];
+        snap[first.local.index()] = Some(lk_in.var());
+        let mut moved: Vec<&Operand> = Vec::new();
+        for (prm, a) in rest.iter().zip(args) {
+            let v = match (prm.mode, a) {
+                (ParamMode::Value, Arg::Value(o)) => {
+                    moved.push(o);
+                    self.operand(st, o, span)?
+                }
+                (ParamMode::Ref, Arg::Shared(pl)) => self.loan_read(st, pl, span)?.0,
+                _ => return Err(shape(span, "a `with_lock` argument that is not a value or a shared loan")),
+            };
+            snap[prm.local.index()] = Some(v);
+        }
+        let cenv = Env { cur: snap.clone(), old: snap.clone(), ..Env::default() };
+        for (j, req) in f.requires.iter().enumerate() {
+            let claim = Rn::new(p, &cenv, false).prop(&req.prop)?;
+            let class = if req.origin == ClauseOrigin::Refinement { Class::Refinement } else { Class::Precondition };
+            self.raise(st, key, class, req.span, format!("requires clause {} of `{}` under the lock", j + 1, f.name), None, claim);
+        }
+        let lk_out = self.open(st, format!("lk{site}_out"), carrier(p, &content_ty, span)?, format!("the content of `{}` when released at s{site}", pretty::place(p, self.locals, mutex)));
+        Self::moved(st, &moved);
+        let d = match dst {
+            Some(l) => Some(self.alloc(st, l, &format!("result of the locked call at s{site}"), span)?),
+            None => None,
+        };
+        let summary = format!("s{site}: summary of `{}` under the lock", f.name);
+        if let Some(cr) = &cr {
+            self.wf_fact(st, &f.ret, &cr.var(), &summary, span)?;
+        }
+        self.wf_fact(st, &content_ty, &lk_out.var(), &summary, span)?;
+        let mut post = cenv;
+        post.cur[first.local.index()] = Some(lk_out.var());
+        post.result = cr.as_ref().map(|c| c.var());
+        for (j, ens) in f.ensures.iter().enumerate() {
+            let t = Rn::new(p, &post, false).prop(&ens.prop)?;
+            st.fact(t, format!("{summary}, ensures clause {}", j + 1));
+        }
+        match (d, &cr) {
+            (Some(d), Some(cr)) => st.fact(eq(d, cr.var()), format!("{summary}: destination")),
+            (None, _) => {}
+            (Some(_), None) => return Err(shape(span, "a `with_lock` destination for a unit callee")),
+        }
+        Ok(())
+    }
+
+    /// [0.2] Step 1b of the in-out rule (ch. 04 §9.3): for every pair of loans `(a, b)` on one
+    /// root, `a` before `b` in argument order and at least one exclusive, compare the paths at
+    /// the first depth where they differ and raise `disjoint` for two indices, an index and a
+    /// range, or two ranges. Different fields, variants or `Deref` raise nothing. Two paths
+    /// of which one is a prefix of the other overlap and are refused. Every such pair raises
+    /// its goal: Ukehi does not see which pairs Shimenawa decided statically.
+    fn disjoint(&mut self, st: &State, loans: &[(bool, &Place)], key: Key, span: Span) -> R<()> {
+        for (ai, (ea, pa)) in loans.iter().enumerate() {
+            for (eb, pb) in &loans[ai + 1..] {
+                if pa.local != pb.local || !(*ea || *eb) {
+                    continue;
+                }
+                let Some(d) = pa.proj.iter().zip(&pb.proj).position(|(x, y)| x != y) else {
+                    return Err(shape(span, format!("overlapping loans of `{}` at one call", self.local_name(pa.local))));
+                };
+                let val = |l: &LocalId| self.operand(st, &Operand::Copy(*l), span);
+                let claim = match (&pa.proj[d], &pb.proj[d]) {
+                    (Proj::Index(i), Proj::Index(j)) => ne(val(i)?, val(j)?),
+                    (Proj::Index(i), Proj::Range(lo, hi)) | (Proj::Range(lo, hi), Proj::Index(i)) => {
+                        let iv = val(i)?;
+                        infix(Op::Or, lt(iv.clone(), val(lo)?), le(val(hi)?, iv))
+                    }
+                    (Proj::Range(l1, h1), Proj::Range(l2, h2)) => {
+                        let (l1, h1, l2, h2) = (val(l1)?, val(h1)?, val(l2)?, val(h2)?);
+                        disj(vec![eq(l1.clone(), h1.clone()), eq(l2.clone(), h2.clone()), le(h1, l2), le(h2, l1)])
+                    }
+                    _ => continue,
+                };
+                let what = format!(
+                    "the loans of `{}` and `{}` are disjoint",
+                    pretty::place(self.p, self.locals, pa),
+                    pretty::place(self.p, self.locals, pb)
+                );
+                self.raise(st, key, Class::Disjoint, span, what, None, claim);
+            }
         }
         Ok(())
     }

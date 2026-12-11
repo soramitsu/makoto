@@ -52,11 +52,24 @@ enum V {
     I(BigInt),
     B(bool),
     E(u32, Vec<V>),
+    L(Vec<V>),
+}
+
+/// `Int.toNat`, as a `usize`.
+fn to_nat(n: &BigInt) -> usize {
+    use num_traits::ToPrimitive;
+    if n.sign() == num_bigint::Sign::Minus {
+        0
+    } else {
+        n.to_usize().unwrap_or(usize::MAX)
+    }
 }
 
 struct Cx {
     /// `v_<Variant>` to its index, for the enums of the program.
     ctors: BTreeMap<String, u32>,
+    /// The integers of the small domain.
+    ints: std::ops::RangeInclusive<i32>,
 }
 
 impl Cx {
@@ -69,7 +82,12 @@ impl Cx {
                 }
             }
         }
-        Cx { ctors }
+        Cx { ctors, ints: -1..=3 }
+    }
+
+    /// The same, with integers `0..=2` only (for goals with many list binders).
+    fn narrow(p: &Program) -> Cx {
+        Cx { ints: 0..=2, ..Cx::new(p) }
     }
 
     fn ev(&self, t: &Term, env: &BTreeMap<Bid, V>) -> V {
@@ -118,8 +136,39 @@ impl Cx {
             }
             Term::App(h, args) => {
                 let xs: Vec<V> = args.iter().map(|a| self.ev(a, env)).collect();
+                let list = |v: &V| match v {
+                    L(xs) => xs.clone(),
+                    other => panic!("not a list: {other:?}"),
+                };
                 match &**h {
                     Term::Const("decide") => xs[0].clone(),
+                    Term::Const("Makoto.Seq.len") => I(list(&xs[0]).len().into()),
+                    Term::Const("Makoto.Seq.get") => {
+                        let l = list(&xs[0]);
+                        let k = int(xs[1].clone());
+                        l.get(to_nat(&k)).filter(|_| k.sign() != num_bigint::Sign::Minus).cloned().unwrap_or(I(0.into()))
+                    }
+                    Term::Const("Makoto.V2.list_set") => {
+                        let mut l = list(&xs[0]);
+                        let k = int(xs[1].clone());
+                        if k.sign() != num_bigint::Sign::Minus && to_nat(&k) < l.len() {
+                            l[to_nat(&k)] = xs[2].clone();
+                        }
+                        L(l)
+                    }
+                    Term::Const("Makoto.V2.list_slice") => {
+                        let l = list(&xs[0]);
+                        let (lo, hi) = (int(xs[1].clone()), int(xs[2].clone()));
+                        L(l.into_iter().skip(to_nat(&lo)).take(to_nat(&(hi - lo))).collect())
+                    }
+                    Term::Const("Makoto.V2.list_splice") => {
+                        let l = list(&xs[0]);
+                        let (lo, hi) = (to_nat(&int(xs[1].clone())), to_nat(&int(xs[2].clone())));
+                        let mut out: Vec<V> = l.iter().take(lo).cloned().collect();
+                        out.extend(list(&xs[3]));
+                        out.extend(l.iter().skip(hi).cloned());
+                        L(out)
+                    }
                     Term::Ctor { variant, .. } => E(self.ctors[variant], xs),
                     Term::Const(c) if c.contains(".tag_") => match &xs[0] {
                         E(k, _) => I((*k).into()),
@@ -139,6 +188,21 @@ impl Cx {
                     other => panic!("unsupported head {other:?}"),
                 }
             }
+            // A guarded quantifier over the integers: every goal below bounds it by a list
+            // length of at most 2, so a window of integers around that decides it.
+            Term::Forall(bv, Carrier::Int, body) | Term::Exists(bv, Carrier::Int, body) => {
+                let all = matches!(t, Term::Forall(..));
+                let mut env2 = env.clone();
+                let mut acc = all;
+                for k in -3..=6 {
+                    env2.insert(bv.id, I(k.into()));
+                    let v = boolean(self.ev(body, &env2));
+                    acc = if all { acc && v } else { acc || v };
+                }
+                B(acc)
+            }
+            Term::Unit => I(0.into()),
+            Term::ListLit(_, xs) => L(xs.iter().map(|x| self.ev(x, env)).collect()),
             other => panic!("unsupported term {other:?}"),
         }
     }
@@ -167,8 +231,19 @@ impl Cx {
         let mut domains: Vec<Vec<V>> = Vec::new();
         for b in &g.binders {
             domains.push(match &b.carrier {
-                Carrier::Int => (-1..=3).map(|n: i32| V::I(n.into())).collect(),
+                Carrier::Int => self.ints.clone().map(|n: i32| V::I(n.into())).collect(),
                 Carrier::Bool => vec![V::B(false), V::B(true)],
+                Carrier::Unit => vec![V::I(0.into())],
+                Carrier::List(e) if **e == Carrier::Int => {
+                    let mut vs = vec![V::L(vec![])];
+                    for a in 0..2 {
+                        vs.push(V::L(vec![i(a)]));
+                        for b in 0..2 {
+                            vs.push(V::L(vec![i(a), i(b)]));
+                        }
+                    }
+                    vs
+                }
                 Carrier::Named { name, .. } => {
                     let e = p
                         .types
@@ -631,4 +706,228 @@ fn host_contracts_lift_u0006() {
     assert!(text.contains("∧ (cr0 < (0 : Int))"), "{text}");
     // No goal is raised at the host call (H1).
     assert!(obs.list.iter().all(|o| o.site != Some(Site(0))), "{:?}", ids(&obs));
+}
+
+// -------------------------------------------------------------------------------------------
+// §9.3 range checks, projected loans, disjointness and splice write-back
+
+fn words() -> Ty {
+    Ty::Slice(Box::new(u32t()))
+}
+
+fn len_kept(f: &FnBuilder, a: LocalId) -> Spec {
+    let seq = Ty::Seq(Box::new(u32t()));
+    let view = |e: Spec| Spec::new(SpecKind::View(Box::new(e)), seq.clone(), Span::DUMMY);
+    let len = |e: Spec| Spec::new(SpecKind::SeqLen(Box::new(e)), Ty::MathInt, Span::DUMMY);
+    s_eq(len(view(f.var(a))), len(view(s_old(f.var(a)))))
+}
+
+/// `fn f(a: &mut [u32], lo: usize, hi: usize) ensures len(a) == len(old(a))`:
+/// `range_check a[lo..hi]; touch(&mut a[lo..hi])`, `touch(s: &mut [u32])` without a contract.
+fn range_loan(guarded: bool) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let mut touch = FnBuilder::new("main", "touch", Ty::Unit);
+    touch.param("s", words(), ParamMode::RefMut);
+    let touch = pb.add_fn(touch.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "f", Ty::Unit);
+    let a = f.param("a", words(), ParamMode::RefMut);
+    let lo = f.param("lo", Ty::Int(IntTy::Usize), ParamMode::Value);
+    let hi = f.param("hi", Ty::Int(IntTy::Usize), ParamMode::Value);
+    let l = f.local("l", Ty::Int(IntTy::Usize));
+    let h = f.local("h", Ty::Int(IntTy::Usize));
+    if guarded {
+        let seq = Ty::Seq(Box::new(u32t()));
+        let len = Spec::new(SpecKind::SeqLen(Box::new(Spec::new(SpecKind::View(Box::new(f.var(a))), seq, Span::DUMMY))), Ty::MathInt, Span::DUMMY);
+        let pre = s_and(s_le(s_lift(f.var(lo)), s_lift(f.var(hi))), s_le(s_lift(f.var(hi)), len));
+        f.requires(pre);
+    }
+    let post = len_kept(&f, a);
+    f.ensures(post);
+    let body = vec![
+        st(StmtKind::RangeCheck { place: pl(a), lo: copy(lo), hi: copy(hi), lo_dst: l, hi_dst: h }),
+        call(None, touch, vec![Arg::Mut(Place { local: a, proj: vec![Proj::Range(l, h)] })]),
+        ret_unit(),
+    ];
+    pb.add_fn(f.finish(body));
+    pb.finish()
+}
+
+#[test]
+fn range_checks_and_range_loans() {
+    let p = range_loan(true);
+    let obs = ok(&p);
+    let f: Vec<&Obligation> = obs.list.iter().filter(|o| o.item == "main::f").collect();
+    let classes: Vec<Class> = f.iter().map(|o| o.class).collect();
+    assert_eq!(classes, [Class::Bounds, Class::Bounds, Class::Postcondition], "{:?}", ids(&obs));
+    let bundle = statements(&p, &obs);
+    let cx = Cx::narrow(&p);
+    for o in &f {
+        let text = &bundle.goal(&o.id).unwrap().statement;
+        assert_eq!(cx.counterexample(&p, &o.goal), None, "{text}");
+    }
+    let post = &bundle.goal(&f[2].id).unwrap().statement;
+    assert!(post.contains("x1_a = (Makoto.V2.list_splice x0_a x0_l x0_h cw1_0)"), "{post}");
+    assert!(post.contains("(Makoto.Seq.len cw1_0) = (Makoto.Seq.len (Makoto.V2.list_slice x0_a x0_l x0_h))"), "{post}");
+    assert!(post.contains("(Makoto.Seq.len cw1_0) = (x0_h - x0_l)"), "{post}");
+    let lo_hi = &bundle.goal(&f[0].id).unwrap().statement;
+    assert!(lo_hi.ends_with("x0_lo ≤ x0_hi"), "{lo_hi}");
+    // False: without the precondition both range goals have counterexamples.
+    let p = range_loan(false);
+    let obs = ok(&p);
+    let cx = Cx::narrow(&p);
+    for o in obs.list.iter().filter(|o| o.class == Class::Bounds) {
+        assert!(cx.counterexample(&p, &o.goal).is_some(), "{} should be refutable", o.id);
+    }
+}
+
+/// `fn g(a: &mut [u32], i: usize, j: usize) [requires i != j]`:
+/// `ci = check(i); cj = check(j); pair(&mut a[ci], &mut a[cj])`.
+fn two_elements(distinct: bool) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let mut pair = FnBuilder::new("main", "pair", Ty::Unit);
+    pair.param("x", u32t(), ParamMode::RefMut);
+    pair.param("y", u32t(), ParamMode::RefMut);
+    let pair = pb.add_fn(pair.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "g", Ty::Unit);
+    let a = f.param("a", words(), ParamMode::RefMut);
+    let iv = f.param("i", Ty::Int(IntTy::Usize), ParamMode::Value);
+    let jv = f.param("j", Ty::Int(IntTy::Usize), ParamMode::Value);
+    let ci = f.local("ci", Ty::Int(IntTy::Usize));
+    let cj = f.local("cj", Ty::Int(IntTy::Usize));
+    if distinct {
+        let pre = s_ne(f.var(iv), f.var(jv));
+        f.requires(pre);
+    }
+    let post = len_kept(&f, a);
+    f.ensures(post);
+    let body = vec![
+        bounds_check(ci, copy(iv), pl(a)),
+        bounds_check(cj, copy(jv), pl(a)),
+        call(None, pair, vec![Arg::Mut(pl_index(pl(a), ci)), Arg::Mut(pl_index(pl(a), cj))]),
+        ret_unit(),
+    ];
+    pb.add_fn(f.finish(body));
+    pb.finish()
+}
+
+#[test]
+fn element_loans_are_disjoint_and_written_back_by_list_set() {
+    let p = two_elements(true);
+    let obs = ok(&p);
+    let d = goal(&obs, Class::Disjoint, 0);
+    assert_eq!(d.site, Some(Site(2)));
+    let bundle = statements(&p, &obs);
+    let text = &bundle.goal(&d.id).unwrap().statement;
+    assert!(text.ends_with("x0_ci ≠ x0_cj"), "{text}");
+    let cx = Cx::narrow(&p);
+    // (The bounds goals of the two checks need a length precondition; they are not the
+    // subject here.)
+    for o in obs.list.iter().filter(|o| o.item == "main::g" && o.class != Class::Bounds) {
+        let text = &bundle.goal(&o.id).unwrap().statement;
+        assert_eq!(cx.counterexample(&p, &o.goal), None, "{text}");
+    }
+    let post = &bundle.goal(&goal(&obs, Class::Postcondition, 0).id).unwrap().statement;
+    assert!(post.contains("x1_a = (Makoto.V2.list_set (Makoto.V2.list_set x0_a x0_ci cw2_0) x0_cj cw2_1)"), "{post}");
+    // False: the same index twice is not refuted by anything.
+    let p = two_elements(false);
+    let obs = ok(&p);
+    let d = goal(&obs, Class::Disjoint, 0);
+    let cex = Cx::narrow(&p).counterexample(&p, &d.goal).expect("a counterexample");
+    let get = |n: &str| cex.iter().find(|(m, _)| m == n).map(|(_, v)| v.clone());
+    assert_eq!(get("x0_ci"), get("x0_cj"), "{cex:?}");
+    // Malformed: the same element lent twice.
+    let mut pb = ProgramBuilder::new("t");
+    let mut pair = FnBuilder::new("main", "pair", Ty::Unit);
+    pair.param("x", u32t(), ParamMode::RefMut);
+    pair.param("y", u32t(), ParamMode::Ref);
+    let pair = pb.add_fn(pair.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "g", Ty::Unit);
+    let a = f.param("a", words(), ParamMode::RefMut);
+    let iv = f.param("i", Ty::Int(IntTy::Usize), ParamMode::Value);
+    let ci = f.local("ci", Ty::Int(IntTy::Usize));
+    pb.add_fn(f.finish(vec![
+        bounds_check(ci, copy(iv), pl(a)),
+        call(None, pair, vec![Arg::Mut(pl_index(pl(a), ci)), Arg::Shared(pl_index(pl(a), ci))]),
+        ret_unit(),
+    ]));
+    assert!(v2(&pb.finish()).unwrap_err().message.contains("overlapping loans"));
+}
+
+// -------------------------------------------------------------------------------------------
+// §9.9 tasks and locks
+
+/// `fn h(m: &Mutex<u32>) -> u32 ensures result <= 5 { return with_lock(m, get) }` where
+/// `get(c: &mut u32) -> u32 requires <pre> ensures result <= 5 && c == old(c)`.
+fn locked(pre: Option<i128>) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let mut get = FnBuilder::new("main", "get", u32t());
+    let c = get.param("c", u32t(), ParamMode::RefMut);
+    if let Some(k) = pre {
+        let req = s_lt(get.var(c), s_mint(k, U32));
+        get.requires(req);
+    }
+    let r = get.result();
+    let ens = s_and(s_le(r, s_mint(5, U32)), s_eq(get.var(c), s_old(get.var(c))));
+    get.ensures(ens);
+    let cl = get.local("t", u32t());
+    let get = pb.add_fn(get.finish(vec![let_(cl, use_(cint(0, U32))), ret(copy(cl))]));
+    let mut f = FnBuilder::new("main", "h", u32t());
+    let m = f.param("m", Ty::Mutex(Box::new(u32t())), ParamMode::Ref);
+    let out = f.local("out", u32t());
+    let res = f.result();
+    f.ensures(s_le(res, s_mint(5, U32)));
+    pb.add_fn(f.finish(vec![st(StmtKind::WithLock { dst: Some(out), mutex: pl(m), callee: get, args: vec![] }), ret(copy(out))]));
+    pb.finish()
+}
+
+#[test]
+fn locked_calls_bind_fresh_cells() {
+    let p = locked(None);
+    let obs = ok(&p);
+    let post = obs.list.iter().find(|o| o.item == "main::h" && o.class == Class::Postcondition).expect("postcondition");
+    let bundle = statements(&p, &obs);
+    let text = &bundle.goal(&post.id).unwrap().statement;
+    assert!(text.contains("(cr0 : Int) (lk0_in : Int) (lk0_out : Int)"), "{text}");
+    assert!(text.contains("lk0_out = lk0_in"), "{text}");
+    assert_eq!(Cx::new(&p).counterexample(&p, &post.goal), None, "{text}");
+    // False: a precondition on the content is not implied by the lock invariant alone.
+    let p = locked(Some(3));
+    let obs = ok(&p);
+    let pre = obs.list.iter().find(|o| o.item == "main::h" && o.class == Class::Precondition).expect("precondition");
+    let cex = Cx::new(&p).counterexample(&p, &pre.goal).expect("a counterexample");
+    assert!(cex.iter().any(|(n, v)| n == "lk0_in" && *v == i(3)), "{cex:?}");
+    // Malformed: a lock of something that is not a mutex.
+    let mut pb = ProgramBuilder::new("t");
+    let mut get = FnBuilder::new("main", "get", Ty::Unit);
+    get.param("c", u32t(), ParamMode::RefMut);
+    let get = pb.add_fn(get.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "h", Ty::Unit);
+    let m = f.param("m", u32t(), ParamMode::Ref);
+    pb.add_fn(f.finish(vec![st(StmtKind::WithLock { dst: None, mutex: pl(m), callee: get, args: vec![] }), ret_unit()]));
+    assert!(v2(&pb.finish()).unwrap_err().message.contains("not a Mutex"));
+}
+
+/// `fn s() { t = spawn work(<arg>) }` with `work(n: u32) requires n < 3`.
+fn spawning(arg: i128) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let mut work = FnBuilder::new("main", "work", Ty::Unit);
+    let n = work.param("n", u32t(), ParamMode::Value);
+    let req = s_lt(work.var(n), s_mint(3, U32));
+    work.requires(req);
+    let work = pb.add_fn(work.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "s", Ty::Unit);
+    let t = f.local("t", Ty::Option(Box::new(Ty::Task(Box::new(Ty::Unit)))));
+    pb.add_fn(f.finish(vec![st(StmtKind::Spawn { dst: t, callee: work, args: vec![cint(arg, U32)] }), ret_unit()]));
+    pb.finish()
+}
+
+#[test]
+fn spawn_raises_the_callee_preconditions() {
+    for (arg, valid) in [(1, true), (5, false)] {
+        let p = spawning(arg);
+        let obs = ok(&p);
+        let pre = obs.list.iter().find(|o| o.item == "main::s").expect("a goal of the spawner");
+        assert_eq!(pre.class, Class::Precondition);
+        assert_eq!(Cx::new(&p).counterexample(&p, &pre.goal).is_none(), valid, "{}", pre.id);
+    }
 }
