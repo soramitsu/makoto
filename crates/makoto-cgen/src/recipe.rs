@@ -1498,7 +1498,8 @@ mod tests {
         assert_eq!(inventory_units(&units, &libraries, &recipe).unwrap(), inventories);
         // The runtime's own headers are its text, not inventoried inputs; the context
         // switch reads nothing but the SDK's settings.
-        assert!(inventories.iter().all(|unit| unit.staged.is_empty() && unit.logical.keys().all(|name| !name.contains("rt_"))));
+        let own = |name: &str| name.ends_with("/rt_abi.h") || name.ends_with("/rt_internal.h");
+        assert!(inventories.iter().all(|unit| unit.staged.is_empty() && !unit.logical.keys().any(|name| own(name))));
         assert_eq!(inventories[3].logical.keys().collect::<Vec<_>>(), ["sdk/SDKSettings.json"]);
 
         let compile = |unit: &Unit, measured: &UnitHeaders| {
@@ -1508,7 +1509,7 @@ mod tests {
             Ok(())
         };
         for (unit, measured) in units.iter().zip(&inventories) {
-            compile(unit, measured).unwrap();
+            compile(*unit, measured).unwrap();
         }
         // The header on disk is not the one the inventory measured.
         let mut other = inventory.clone();
