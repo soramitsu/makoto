@@ -494,8 +494,8 @@ impl Gate {
                 self.refuse_other(scodes::UNEXPECTED_TOKEN, e.span, "the dereference operator `*` (heap values)");
                 self.expr(x);
             }
-            // Views `e@` of arrays and slices are checked (spec.rs); the parser refuses them in
-            // executable code.
+            // Views `e@` of arrays and slices are checked (spec02.rs); the parser refuses them
+            // in executable code.
             ExprKind::View(x) => self.expr(x),
             ExprKind::Subslice { base, lo, hi } => {
                 self.expr(base);

@@ -215,6 +215,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::SelfValue if self.self_ty().is_none() && self.lookup("self").is_some() => self.synth_path(&receiver(e.span)),
             ExprKind::SelfValue => self.self_ty(),
             ExprKind::Path(p) => self.synth_path(p),
+            // [0.2] Lane L2 (spec02.rs).
+            ExprKind::View(x) if self.env.v02() => self.synth_view(x),
+            ExprKind::TupleField { base, index, .. } if self.env.v02() => self.synth_tuple_field(base, *index),
+            ExprKind::Call(c) if self.env.v02() && self.synth_ctor(c).is_some() => self.synth_ctor(c),
             ExprKind::Call(c) => {
                 self.env.quiet += 1;
                 let r = self.resolve_value(&c.callee);
@@ -385,6 +389,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 Ok(sp(k, Ty::Int(t), span))
             }
             ExprKind::Path(p) => self.spec_path(p, hint, m),
+            ExprKind::Call(c) if self.env.v02() => self.spec_ctor(c, hint, span, m).unwrap_or_else(|| self.spec_call(c, span, m)),
             ExprKind::Call(c) => self.spec_call(c, span, m),
             ExprKind::Unreachable => {
                 self.err(codes::SPEC_IN_EXEC, span, "`unreachable` is executable code and cannot occur in a specification");
@@ -573,6 +578,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 }
             },
             ExprKind::If(i) => self.spec_if(i, hint, m),
+            ExprKind::Match(mm) if self.env.v02() => self.spec_match_02(mm, hint, span, m),
             ExprKind::Match(mm) => self.spec_match(mm, hint, span, m),
             ExprKind::Block(b) => self.spec_block(b, hint, m),
             ExprKind::Quant(q) => {
@@ -598,6 +604,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 };
                 Ok(sp(k, Ty::Bool, span))
             }
+            // [0.2] Lane L2 (spec02.rs).
+            ExprKind::Tuple(xs) if self.env.v02() => self.spec_tuple(xs, hint, span, m),
+            ExprKind::TupleField { base, index, index_span } if self.env.v02() => self.spec_tuple_field(base, *index, *index_span, m),
+            ExprKind::View(x) if self.env.v02() => self.spec_view(x, span, m),
             ExprKind::Tuple(_)
             | ExprKind::TupleField { .. }
             | ExprKind::MethodCall(_)

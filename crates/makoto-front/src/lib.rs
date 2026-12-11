@@ -43,6 +43,7 @@ mod proof;
 pub mod refs;
 mod shimenawa;
 mod spec;
+mod spec02;
 pub mod surface;
 mod types;
 
