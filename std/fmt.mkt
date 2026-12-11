@@ -28,38 +28,87 @@ fn digits_u128(x: u128, buf: &mut [u8; 40]) -> usize
 }
 
 impl Writer {
-    pub fn new() -> Writer {
+    pub spec fn view(&self) -> Seq<u8> {
+        self.text@
+    }
+
+    pub fn new() -> Writer
+        ensures result@ == Seq::empty()
+    {
         Writer { text: String::new() }
     }
 
-    pub fn try_with_capacity(n: usize) -> Result<Writer, AllocError> {
+    pub fn try_with_capacity(n: usize) -> Result<Writer, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(w) => w@ == Seq::empty(),
+            Err(_) => true,
+        }
+    {
         let s: String = String::try_with_capacity(n)?;
         Ok(Writer { text: s })
     }
 
-    pub fn try_str(&mut self, s: &str) -> Result<(), AllocError> {
+    pub fn try_str(&mut self, s: &str) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(s@),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
         self.text.try_push_str(s)
     }
 
-    pub fn try_bytes(&mut self, b: &[u8]) -> Result<(), AllocError> {
+    pub fn try_bytes(&mut self, b: &[u8]) -> Result<(), AllocError>
+        uses alloc
+        requires utf8(b@)
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(b@),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
         self.text.try_push_str(b)
     }
 
-    pub fn try_u64(&mut self, x: u64) -> Result<(), AllocError> {
+    pub fn try_u64(&mut self, x: u64) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(dec_digits(x as int)),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
         self.try_u128(x as u128)
     }
 
-    pub fn try_i64(&mut self, x: i64) -> Result<(), AllocError> {
+    pub fn try_i64(&mut self, x: i64) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(signed_digits(x as int)),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
         self.try_i128(x as i128)
     }
 
-    pub fn try_u128(&mut self, x: u128) -> Result<(), AllocError> {
+    pub fn try_u128(&mut self, x: u128) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(dec_digits(x as int)),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
         let mut buf: [u8; 40] = [0u8; 40];
         let j: usize = digits_u128(x, &mut buf);
         self.text.try_push_str(&buf[j..40])
     }
 
-    pub fn try_i128(&mut self, x: i128) -> Result<(), AllocError> {
+    pub fn try_i128(&mut self, x: i128) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(signed_digits(x as int)),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
         let mut buf: [u8; 40] = [0u8; 40];
         // `|x|` fits `u128` for every `i128`, including the minimum.
         let m: u128 = if x < 0 { ((x + 1) * -1) as u128 + 1 } else { x as u128 };
@@ -71,7 +120,14 @@ impl Writer {
         self.text.try_push_str(&buf[j..40])
     }
 
-    pub fn try_hex_u64(&mut self, x: u64, width: usize) -> Result<(), AllocError> {
+    pub fn try_hex_u64(&mut self, x: u64, width: usize) -> Result<(), AllocError>
+        uses alloc
+        requires width <= 16
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(hex_digits(x as int, width as int)),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
         let mut buf: [u8; 16] = [0u8; 16];
         let mut j: usize = 16;
         let mut y: u64 = x;
@@ -93,7 +149,14 @@ impl Writer {
         self.text.try_push_str(&buf[j..16])
     }
 
-    pub fn try_fixed(&mut self, x: i128, scale: u32) -> Result<(), AllocError> {
+    pub fn try_fixed(&mut self, x: i128, scale: u32) -> Result<(), AllocError>
+        uses alloc
+        requires scale <= 38
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(fixed_digits(x as int, scale as int)),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
         let mut buf: [u8; 80] = [0u8; 80];
         let neg: bool = x < 0;
         let m: u128 = if neg { ((x + 1) * -1) as u128 + 1 } else { x as u128 };
@@ -131,7 +194,9 @@ impl Writer {
         self.text.try_push_str(&buf[j..80])
     }
 
-    pub fn finish(self) -> String {
+    pub fn finish(self) -> String
+        ensures result@ == self@
+    {
         let Writer { text } = self;
         text
     }

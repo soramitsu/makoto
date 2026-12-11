@@ -8,14 +8,14 @@
 // `utf8` (std::utf8). `Option`, `Vec`, `Box`, `Shared`, `Mutex`, `Atomic`, `Task` and the
 // intrinsic functions are built in.
 //
-// Layout convention of `std` (SPEC-QUESTION, raised also by L13 in examples/0.2/sorted):
-// 02 §10.1 lists the items of a spec file but not `trait` or `impl`. `std` splits each impl
-// by item kind, keeping the rule that spec items live in spec files and proofs in proof
-// files: trait declarations, and an impl's spec functions and method contract declarations
-// (bodiless `fn`s), go in an `impl` block in `m.spec.mkt`; the method bodies in an `impl`
-// block with the same header in `m.mkt`; the lemma proofs in one in `m.proof.mkt`. The
-// three blocks are one impl (coherence counts it once). Request to L1/L3: accept this, or
-// tell L12 the layout to use instead.
+// Layout of `std` (the L1 parser's file roles, E0150, as the L13 packages use them):
+// `m.spec.mkt` holds types, traits, free contract declarations, spec functions and
+// examples; every `impl` block lives whole in `m.mkt`: its spec functions, its methods
+// with their contracts and bodies, and its lemmas with their proofs. `m.proof.mkt` holds
+// free lemmas. SPEC-QUESTION (as L13's examples/0.2/sorted): 02 §10.1 does not place impl
+// items; this follows the parser. Examples of a method on a built-in type are written
+// `u64::cmp(…)`, `Option::map(…)`: the L1 parser refuses a type keyword as the first
+// segment of an example path (E0100, request to L1 in std/WAITING.md).
 //
 // Waiting on: F1a payload enums, `match` with bindings, methods (L1, L2); F2a generics (L3);
 // F2b closures for `map` / `and_then` (L3).
@@ -82,41 +82,6 @@ pub spec fn err_spec<T, E>(r: Result<T, E>) -> E
 // `Option<T>` (built in). SPEC-QUESTION: 01 §8.5 allows inherent impls only for types of the
 // same package; `std` is taken to be the package of the built-in types.
 
-impl<T> Option<T> {
-    pub fn is_some(&self) -> bool
-        ensures result == (*self != None);
-
-    pub fn is_none(&self) -> bool
-        ensures result == (*self == None);
-
-    pub fn unwrap_or(self, d: T) -> T
-        ensures match self {
-            Some(x) => result == x,
-            None => result == d,
-        };
-
-    pub fn take(&mut self) -> Option<T>
-        ensures result == old(*self)
-        ensures *self == None;
-
-    pub fn replace(&mut self, x: T) -> Option<T>
-        ensures result == old(*self)
-        ensures *self == Some(x);
-
-    pub fn ok_or<E>(self, e: E) -> Result<T, E>
-        ensures match self {
-            Some(x) => result == Ok(x),
-            None => result == Err(e),
-        };
-
-    /// The closure's own contract applies at its call in each instance (D-166).
-    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Option<U>
-        ensures (result == None) == (self == None);
-
-    pub fn and_then<U, F: FnOnce(T) -> Option<U>>(self, f: F) -> Option<U>
-        ensures self == None ==> result == None;
-}
-
 example Option::is_some(Some(3u8)) == true;
 example Option::is_some(None::<u8>) != true;
 example Option::is_none(None::<u8>) == true;
@@ -131,52 +96,6 @@ example Option::ok_or(Some(3u8), AllocError {}) == Ok(3u8);
 example Option::ok_or(None::<u8>, AllocError {}) != Ok(3u8);
 
 // ---------------------------------------------------------------------------------------
-
-impl<T, E> Result<T, E> {
-    pub fn is_ok(&self) -> bool
-        ensures result == is_ok(*self);
-
-    pub fn is_err(&self) -> bool
-        ensures result == is_err(*self);
-
-    pub fn ok(self) -> Option<T>
-        ensures match self {
-            Ok(x) => result == Some(x),
-            Err(_) => result == None,
-        };
-
-    pub fn err(self) -> Option<E>
-        ensures match self {
-            Ok(_) => result == None,
-            Err(e) => result == Some(e),
-        };
-
-    pub fn unwrap_or(self, d: T) -> T
-        ensures match self {
-            Ok(x) => result == x,
-            Err(_) => result == d,
-        };
-
-    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Result<U, E>
-        ensures is_ok(result) == is_ok(self)
-        ensures match self {
-            Ok(_) => true,
-            Err(e) => result == Err(e),
-        };
-
-    pub fn map_err<G, F: FnOnce(E) -> G>(self, f: F) -> Result<T, G>
-        ensures is_ok(result) == is_ok(self)
-        ensures match self {
-            Ok(x) => result == Ok(x),
-            Err(_) => true,
-        };
-
-    pub fn and_then<U, F: FnOnce(T) -> Result<U, E>>(self, f: F) -> Result<U, E>
-        ensures match self {
-            Ok(_) => true,
-            Err(e) => result == Err(e),
-        };
-}
 
 example Result::is_ok(Ok::<u8, AllocError>(1u8)) == true;
 example Result::is_ok(Err::<u8, AllocError>(AllocError {})) != true;

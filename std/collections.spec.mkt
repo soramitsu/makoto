@@ -48,56 +48,6 @@ pub struct VecDeque<T> {
     back: Vec<T>,
 }
 
-impl<T> VecDeque<T> {
-    pub spec fn view(&self) -> Seq<T> {
-        seq_reverse(self.front@).concat(self.back@)
-    }
-
-    pub fn new() -> VecDeque<T>
-        ensures result@ == Seq::empty();
-
-    pub fn len(&self) -> usize
-        ensures result == self@.len();
-
-    pub fn is_empty(&self) -> bool
-        ensures result == (self@.len() == 0);
-
-    pub fn try_push_back(&mut self, x: T) -> Result<(), AllocError>
-        uses alloc
-        ensures match result {
-            Ok(_) => self@ == old(*self)@.push(x),
-            Err(_) => self@ == old(*self)@,
-        };
-
-    pub fn try_push_front(&mut self, x: T) -> Result<(), AllocError>
-        uses alloc
-        ensures match result {
-            Ok(_) => self@ == Seq::empty().push(x).concat(old(*self)@),
-            Err(_) => self@ == old(*self)@,
-        };
-
-    pub fn pop_front(&mut self) -> Option<T>
-        ensures old(*self)@.len() == 0 ==> result == None && self@ == old(*self)@
-        ensures old(*self)@.len() > 0
-            ==> result == Some(old(*self)@[0])
-                && self@ == old(*self)@.subrange(1, old(*self)@.len());
-
-    pub fn pop_back(&mut self) -> Option<T>
-        ensures old(*self)@.len() == 0 ==> result == None && self@ == old(*self)@
-        ensures old(*self)@.len() > 0
-            ==> result == Some(old(*self)@[old(*self)@.len() - 1])
-                && self@ == old(*self)@.subrange(0, old(*self)@.len() - 1);
-
-    pub fn clear(&mut self)
-        ensures self@ == Seq::empty();
-}
-
-impl<T: Copy> VecDeque<T> {
-    pub fn get(&self, i: usize) -> Option<T>
-        ensures i < self@.len() ==> result == Some(self@[i])
-        ensures i >= self@.len() ==> result == None;
-}
-
 // ---------------------------------------------------------------------------------------
 // HashMap: separate chaining over `Vec<Vec<(K, V)>>`, keyed SipHash-1-3 (std::hash). A
 // key lives in bucket `hash_spec(key, k) % buckets.len()`; keys are distinct across the
@@ -126,104 +76,11 @@ pub struct HashMap<K, V> {
     && keys_distinct(flatten(m.buckets@, 0, m.buckets@.len()))
     && m.len == flatten(m.buckets@, 0, m.buckets@.len()).len()
 
-impl<K: Hash + Eq, V> HashMap<K, V> {
-    pub spec fn view(&self) -> Map<K, V> {
-        let s = flatten(self.buckets@, 0, self.buckets@.len());
-        map_of(s, 0, s.len())
-    }
-
-    /// Empty, under the public `hash::FIXED_KEY`. No allocation, no effect.
-    pub fn new() -> HashMap<K, V>
-        ensures result@ == Map::empty();
-
-    /// Empty, under the caller's key (use `hash::random_key()` against hash flooding).
-    pub fn with_key(k: SipKey) -> HashMap<K, V>
-        ensures result@ == Map::empty();
-
-    pub fn len(&self) -> usize
-        ensures result == self@.dom().len();
-
-    pub fn is_empty(&self) -> bool
-        ensures result == (self@.dom().len() == 0);
-
-    pub fn contains_key(&self, k: &K) -> bool
-        ensures result == self@.contains_key(*k);
-
-    pub fn try_insert(&mut self, k: K, v: V) -> Result<Option<V>, AllocError>
-        uses alloc
-        ensures match result {
-            Ok(p) => self@ == old(*self)@.insert(k, v) && p == old(*self)@.get(k),
-            Err(_) => self@ == old(*self)@,
-        };
-
-    pub fn remove(&mut self, k: &K) -> Option<V>
-        ensures self@ == old(*self)@.remove(*k)
-        ensures result == old(*self)@.get(*k);
-
-    pub fn clear(&mut self)
-        ensures self@ == Map::empty();
-}
-
-impl<K: Hash + Eq, V: Copy> HashMap<K, V> {
-    pub fn get(&self, k: &K) -> Option<V>
-        ensures result == self@.get(*k);
-}
-
-impl<K: Hash + Eq, V: Clone> HashMap<K, V> {
-    pub fn try_get_clone(&self, k: &K) -> Result<Option<V>, AllocError>
-        uses alloc
-        ensures match result {
-            Ok(r) => r == self@.get(*k),
-            Err(_) => true,
-        };
-}
-
-impl<K: Hash + Eq + Clone, V> HashMap<K, V> {
-    /// The keys, each once, in bucket order.
-    pub fn try_keys(&self) -> Result<Vec<K>, AllocError>
-        uses alloc
-        ensures match result {
-            Ok(ks) => ks@.len() == self@.dom().len()
-                && (forall |i in 0..ks@.len()| self@.contains_key(ks@[i])),
-            Err(_) => true,
-        };
-}
-
 // ---------------------------------------------------------------------------------------
 // HashSet: a `HashMap<T, ()>`.
 
 pub struct HashSet<T> {
     map: HashMap<T, ()>,
-}
-
-impl<T: Hash + Eq> HashSet<T> {
-    pub spec fn view(&self) -> Set<T> {
-        self.map@.dom()
-    }
-
-    pub fn new() -> HashSet<T>
-        ensures result@ == Set::empty();
-
-    pub fn with_key(k: SipKey) -> HashSet<T>
-        ensures result@ == Set::empty();
-
-    pub fn len(&self) -> usize
-        ensures result == self@.len();
-
-    pub fn contains(&self, x: &T) -> bool
-        ensures result == self@.contains(*x);
-
-    /// `Ok(true)` when `x` was not present.
-    pub fn try_insert(&mut self, x: T) -> Result<bool, AllocError>
-        uses alloc
-        ensures match result {
-            Ok(fresh) => self@ == old(*self)@.insert(x) && fresh == !old(*self)@.contains(x),
-            Err(_) => self@ == old(*self)@,
-        };
-
-    pub fn remove(&mut self, x: &T) -> bool
-        ensures self@ == old(*self)@.remove(*x)
-        ensures result == old(*self)@.contains(*x);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -239,70 +96,13 @@ pub struct BTreeMap<K, V> {
     entries: Vec<(K, V)>,
 } invariant |m| keys_sorted(m.entries@)
 
-impl<K: Ord, V> BTreeMap<K, V> {
-    pub spec fn view(&self) -> Map<K, V> {
-        map_of(self.entries@, 0, self.entries@.len())
-    }
-
-    /// The pairs in key order.
-    pub spec fn entries(&self) -> Seq<(K, V)> {
-        self.entries@
-    }
-
-    pub fn new() -> BTreeMap<K, V>
-        ensures result@ == Map::empty()
-        ensures result.entries() == Seq::empty();
-
-    pub fn len(&self) -> usize
-        ensures result == self.entries().len()
-        ensures result == self@.dom().len();
-
-    pub fn contains_key(&self, k: &K) -> bool
-        ensures result == self@.contains_key(*k);
-
-    pub fn try_insert(&mut self, k: K, v: V) -> Result<Option<V>, AllocError>
-        uses alloc
-        ensures match result {
-            Ok(p) => self@ == old(*self)@.insert(k, v) && p == old(*self)@.get(k),
-            Err(_) => self@ == old(*self)@ && self.entries() == old(*self).entries(),
-        };
-
-    pub fn remove(&mut self, k: &K) -> Option<V>
-        ensures self@ == old(*self)@.remove(*k)
-        ensures result == old(*self)@.get(*k);
-
-    pub fn clear(&mut self)
-        ensures self@ == Map::empty();
-}
-
-impl<K: Ord, V: Copy> BTreeMap<K, V> {
-    pub fn get(&self, k: &K) -> Option<V>
-        ensures result == self@.get(*k);
-}
-
-impl<K: Ord, V: Clone> BTreeMap<K, V> {
-    pub fn try_get_clone(&self, k: &K) -> Result<Option<V>, AllocError>
-        uses alloc
-        ensures match result {
-            Ok(r) => r == self@.get(*k),
-            Err(_) => true,
-        };
-}
-
-impl<K: Ord + Copy, V: Copy> BTreeMap<K, V> {
-    /// The `i`-th pair in key order: ordered traversal without iterators.
-    pub fn entry_at(&self, i: usize) -> Option<(K, V)>
-        ensures i < self.entries().len() ==> result == Some(self.entries()[i])
-        ensures i >= self.entries().len() ==> result == None;
-}
-
 // ---------------------------------------------------------------------------------------
 // Examples at `u64` keys and `u8` values (and `String` keys in std/check). A collection
 // argument is written by its view: a `Seq` as an array literal, a map as `Map::empty()`
 // with `insert`s. SPEC-QUESTION: 02 §10.2 does not say how an example writes a value of a
 // type with a declared view and an invariant; std assumes the view stands for the value.
-example VecDeque::<u8>::new() == [];
-example VecDeque::<u8>::new() != [0u8];
+example VecDeque::new() == [];
+example VecDeque::new() != [0u8];
 example VecDeque::len([1u8, 2u8]) == 2;
 example VecDeque::len([1u8, 2u8]) != 1;
 example VecDeque::is_empty([0u8; 0]) == true;
@@ -319,13 +119,13 @@ example VecDeque::clear([1u8] => [0u8; 0]);
 example VecDeque::clear([1u8] => [1u8]) != ();
 example VecDeque::get([5u8, 6u8], 0) == Some(5u8);
 example VecDeque::get([5u8, 6u8], 0) != Some(6u8);
-example HashMap::<u64, u8>::new() == Map::empty();
-example HashMap::<u64, u8>::new() != Map::empty().insert(1u64, 1u8);
-example HashMap::<u64, u8>::with_key(SipKey { k0: 1, k1: 2 }) == Map::empty();
-example HashMap::<u64, u8>::with_key(SipKey { k0: 1, k1: 2 }) != Map::empty().insert(1u64, 1u8);
+example HashMap::new() == Map::empty();
+example HashMap::new() != Map::empty().insert(1u64, 1u8);
+example HashMap::with_key(SipKey { k0: 1, k1: 2 }) == Map::empty();
+example HashMap::with_key(SipKey { k0: 1, k1: 2 }) != Map::empty().insert(1u64, 1u8);
 example HashMap::len(Map::empty().insert(1u64, 1u8)) == 1;
 example HashMap::len(Map::empty().insert(1u64, 1u8)) != 0;
-example HashMap::is_empty(Map::<u64, u8>::empty()) == true;
+example HashMap::is_empty(Map::empty()) == true;
 example HashMap::is_empty(Map::empty().insert(1u64, 1u8)) != true;
 example HashMap::contains_key(Map::empty().insert(1u64, 1u8), 1u64) == true;
 example HashMap::contains_key(Map::empty().insert(1u64, 1u8), 2u64) != true;
@@ -341,10 +141,10 @@ example HashMap::try_get_clone(Map::empty().insert(1u64, 7u8), 1u64) == Ok(Some(
 example HashMap::try_get_clone(Map::empty().insert(1u64, 7u8), 1u64) != Ok(None);
 example HashMap::try_keys(Map::empty().insert(1u64, 7u8)) == Ok([1u64]);
 example HashMap::try_keys(Map::empty().insert(1u64, 7u8)) != Ok([2u64]);
-example HashSet::<u64>::new() == Set::empty();
-example HashSet::<u64>::new() != Set::empty().insert(1u64);
-example HashSet::<u64>::with_key(SipKey { k0: 1, k1: 2 }) == Set::empty();
-example HashSet::<u64>::with_key(SipKey { k0: 1, k1: 2 }) != Set::empty().insert(1u64);
+example HashSet::new() == Set::empty();
+example HashSet::new() != Set::empty().insert(1u64);
+example HashSet::with_key(SipKey { k0: 1, k1: 2 }) == Set::empty();
+example HashSet::with_key(SipKey { k0: 1, k1: 2 }) != Set::empty().insert(1u64);
 example HashSet::len(Set::empty().insert(1u64)) == 1;
 example HashSet::len(Set::empty().insert(1u64)) != 2;
 example HashSet::contains(Set::empty().insert(1u64), 1u64) == true;
@@ -353,8 +153,8 @@ example HashSet::try_insert(Set::empty() => Set::empty().insert(1u64), 1u64) == 
 example HashSet::try_insert(Set::empty() => Set::empty().insert(1u64), 1u64) != Ok(false);
 example HashSet::remove(Set::empty().insert(1u64) => Set::empty(), 1u64) == true;
 example HashSet::remove(Set::empty().insert(1u64) => Set::empty(), 1u64) != false;
-example BTreeMap::<u64, u8>::new() == [];
-example BTreeMap::<u64, u8>::new() != [(1u64, 1u8)];
+example BTreeMap::new() == [];
+example BTreeMap::new() != [(1u64, 1u8)];
 example BTreeMap::len([(1u64, 7u8)]) == 1;
 example BTreeMap::len([(1u64, 7u8)]) != 0;
 example BTreeMap::contains_key([(1u64, 7u8)], 1u64) == true;
