@@ -28,10 +28,11 @@ use std::path::{Path, PathBuf};
 pub const BLST_PREFIX: &str = "MAKOTO_BLST_PREFIX";
 const OPENSSL_ROOT: &str = "/opt/homebrew/opt/openssl@3";
 
-/// What the host operations of a program require of a checked host build.
+/// What the host operations of a program, and its tasks, require of a checked host build.
 ///
-/// A value is built from host operations alone (`of`, `of_program`, `with`), so a
-/// library need never comes without the runtime, nor BLS without cryptography.
+/// A value is built from host operations and the `thread` effect alone (`of`, `thread`,
+/// `of_program`, `with`), so a library need never comes without the runtime, nor BLS
+/// without cryptography.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostNeeds {
     runtime: bool,
@@ -73,16 +74,30 @@ impl HostNeeds {
         }
     }
 
-    /// What the host operations declared in `program` require.
+    /// [0.2] What the `thread` effect requires: the runtime's units (the scheduler, the
+    /// context switch, and the host units its process start and reactor use) and no
+    /// library, which is what a file operation requires.
+    pub fn thread() -> Self {
+        Self { runtime: true, ..Self::default() }
+    }
+
+    /// What `program` requires: its declared host operations and, when the emitter
+    /// starts it through `mk_rt_main` to run tasks (a 0.2 program with the `thread`
+    /// effect), the runtime.
     pub fn of_program(program: &Program) -> Self {
-        program
+        let ops = program
             .fns
             .iter()
             .filter_map(|f| match f.intrinsic {
                 Some(Intrinsic::Host(op)) => Some(Self::of(op)),
                 _ => None,
             })
-            .fold(Self::default(), Self::with)
+            .fold(Self::default(), Self::with);
+        if crate::profile::uses_02(program) && crate::profile::uses_thread(program) {
+            ops.with(Self::thread())
+        } else {
+            ops
+        }
     }
 
     pub fn with(self, other: Self) -> Self {
@@ -907,6 +922,8 @@ mod tests {
         // never without cryptography. Seven sets exist, and for each the plan's units
         // hold the units of every program within it.
         let every: Vec<_> = every_needs().collect();
+        // Tasks need what a file operation needs: one of the seven sets below.
+        assert_eq!(HostNeeds::thread(), HostNeeds::of(HostOp::Open));
         for needs in &every {
             assert!(needs.is_empty() || needs.runtime(), "{needs:?}");
             assert!(!needs.bls() || needs.crypto(), "{needs:?}");
