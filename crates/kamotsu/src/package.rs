@@ -287,6 +287,13 @@ fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<
             return fail(diags, map);
         }
     };
+    // [0.2] The 0.1 profile gate (E0928). Every package's Core passes here before Ukehi, the
+    // interpreter or the C back end sees it; they handle only 0.1 Core until their lanes
+    // replace their wildcard arms and lift this call.
+    if let Err(refused) = makoto_validate::validate::require_profile_01(&front.program) {
+        refused.into_iter().for_each(|d| diags.push(d));
+        return fail(diags, map);
+    }
 
     // The inventory, with every declared module and item.
     let modules: Vec<String> = front.interfaces.iter().map(|i| i.module.clone()).filter(|m| m != "main").collect();

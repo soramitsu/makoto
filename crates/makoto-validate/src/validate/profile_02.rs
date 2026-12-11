@@ -1,250 +1,671 @@
-//! This validator implements the 0.1 profile. It refuses every construct that the 0.2
-//! profile adds to Core (`kotowari/03-core.md` §6.1), so no consumer of validated Core
-//! (interpreter, Ukehi, back end) is ever handed one. Each case below changes one node of a
-//! valid 0.1 program and expects the refusal that names the construct.
+//! The 0.2 additions to Core (`kotowari/03-core.md` §6): each test builds a small valid
+//! program that uses the new nodes, checks that it is accepted, and then breaks one rule of
+//! §6.3 at a time and expects the code and message of that rule. The fixtures S2-4, S2-11,
+//! S2-14 and S2-21 of ch. 09 have their Core part here.
 use super::*;
 
-const NOT_01: &str = "not supported in 0.1";
+const U32: Ty = Ty::Int(IntTy::U32);
+const USIZE: Ty = Ty::Int(IntTy::Usize);
 
-struct Base {
-    program: Program,
-    f: FnId,
-    callee: FnId,
-    byte: LocalId,
-    option: LocalId,
-    kind: TypeId,
-    record: TypeId,
+fn bx(t: Ty) -> Box<Ty> {
+    Box::new(t)
 }
 
-/// `fn callee(x: u8)` and `fn f()` with a byte, an `Option<u8>` and an enum local.
-fn base() -> Base {
-    let mut builder = ProgramBuilder::new("profile");
-    let record = builder.add_struct("main", "Pair", &[("left", U8), ("right", U8)], true);
-    let kind = builder.add_enum("main", "Kind", &["A", "B"]);
-    let mut c = FnBuilder::new("main", "callee", Ty::Unit);
-    c.param("x", U8, ParamMode::Value);
-    let callee = builder.add_fn(c.finish(vec![ret_unit()]));
-    let mut f = FnBuilder::new("main", "f", Ty::Unit);
-    let byte = f.temp(U8);
-    let option = f.temp(Ty::Option(Box::new(U8)));
-    let tag = f.temp(Ty::Enum(kind));
-    let function = builder.add_fn(f.finish(vec![
-        let_(byte, use_(cint(1, IntTy::U8))),
-        let_(option, Rvalue::Some(copy(byte))),
-        let_(tag, Rvalue::Variant { ty: kind, index: 0, fields: Vec::new() }),
-        call(None, callee, vec![Arg::Value(copy(byte))]),
-        ret_unit(),
-    ]));
-    let program = builder.finish();
-    validate_partial(&program).unwrap();
-    Base { program, f: function, callee, byte, option, kind, record }
+#[track_caller]
+fn accepts(p: &Program) {
+    if let Err(ds) = validate_partial(p) {
+        let m: Vec<String> = ds.iter().map(|d| format!("{}: {}", d.code, d.message)).collect();
+        panic!("valid 0.2 Core was refused:\n{}", m.join("\n"));
+    }
 }
 
-/// The base program with the body of `f` edited and its sites renumbered.
-fn with_body(b: &Base, edit: impl FnOnce(&mut Block)) -> Program {
-    let mut p = b.program.clone();
-    let body = p.fns[b.f.index()].body.as_mut().unwrap();
-    edit(body);
-    number_sites(body);
-    p
-}
-
-fn stmt(kind: StmtKind) -> Stmt {
-    Stmt { kind, site: Site(0), span: Span::DUMMY }
+/// `p` with the body of `f` replaced and renumbered.
+fn with_body(p: &Program, f: FnId, mut body: Block) -> Program {
+    let mut q = p.clone();
+    number_sites(&mut body);
+    q.fns[f.index()].body = Some(body);
+    q
 }
 
 #[test]
-fn types_of_the_0_2_profile_are_refused() {
-    let b = base();
-    let boxed = |t: Ty| Box::new(t);
-    for ty in [
+fn types_of_the_0_2_profile_are_formed_by_the_rules_of_6_3() {
+    let fine = [
         Ty::Int(IntTy::U128),
         Ty::Int(IntTy::I128),
-        Ty::Box(boxed(U8)),
-        Ty::Vec(boxed(U8)),
-        Ty::Shared(boxed(U8)),
-        Ty::Mutex(boxed(U8)),
-        Ty::Atomic(boxed(U8)),
-        Ty::Task(boxed(Ty::Unit)),
-        Ty::MathMap(boxed(Ty::MathInt), boxed(Ty::Bool)),
-        Ty::MathSet(boxed(Ty::MathInt)),
-        // Nested occurrences are found as well.
-        Ty::Option(boxed(Ty::Vec(boxed(U8)))),
-        Ty::Array(boxed(Ty::Int(IntTy::U128)), 2),
+        Ty::Box(bx(U8)),
+        Ty::Vec(bx(U8)),
+        Ty::Shared(bx(U8)),
+        Ty::Mutex(bx(Ty::Vec(bx(U8)))),
+        Ty::Atomic(bx(U32)),
+        Ty::Task(bx(Ty::Unit)),
+        Ty::Option(bx(Ty::Vec(bx(U8)))),
+        Ty::Array(bx(Ty::Box(bx(U8))), 2),
+    ];
+    for ty in fine {
+        let mut b = ProgramBuilder::new("types");
+        b.add_struct("main", "Holder", &[("x", ty.clone())], false);
+        let mut f = FnBuilder::new("main", "unused", Ty::Unit);
+        f.param("x", ty, ParamMode::Ref);
+        b.add_fn(f.finish(vec![ret_unit()]));
+        accepts(&b.finish());
+    }
+    // Recursion through `Box` or `Vec` only.
+    let mut b = ProgramBuilder::new("types");
+    let list = TypeId(b.program().types.len() as u32);
+    b.add_payload_enum("main", "List", &[("Nil", vec![]), ("Cons", vec![U8, Ty::Box(bx(Ty::Enum(list)))])]);
+    let tree = TypeId(b.program().types.len() as u32);
+    b.add_struct("main", "Tree", &[("kids", Ty::Vec(bx(Ty::Struct(tree))))], false);
+    accepts(&b.finish());
+    for (ty, message) in [
+        (Ty::Atomic(bx(Ty::Bool)), "content of `Atomic`"),
+        (Ty::Box(bx(Ty::Slice(bx(U8)))), "only behind a loan"),
+        (Ty::MathMap(bx(Ty::MathInt), bx(Ty::Bool)), "specification-only"),
+        (Ty::MathSet(bx(U8)), "specification-only"),
     ] {
-        // As the type of a local, of a struct field and of a function result.
-        let mut local = b.program.clone();
-        local.fns[b.f.index()].locals[b.byte.index()].ty = ty.clone();
-        rejects(&local, E_TYPE_FORMATION, NOT_01);
-        let mut field = b.program.clone();
-        let TypeDef::Struct(s) = &mut field.types[b.record.index()] else { unreachable!() };
-        s.fields[0].ty = ty.clone();
-        rejects(&field, E_TYPE_FORMATION, NOT_01);
-        let mut result = b.program.clone();
-        result.fns[b.callee.index()].ret = ty.clone();
-        rejects(&result, E_TYPE_FORMATION, NOT_01);
+        let mut b = ProgramBuilder::new("types");
+        let mut f = FnBuilder::new("main", "unused", Ty::Unit);
+        f.param("x", ty, ParamMode::Ref);
+        b.add_fn(f.finish(vec![ret_unit()]));
+        rejects(&b.finish(), E_TYPE_FORMATION, message);
     }
+    let mut b = ProgramBuilder::new("types");
+    let me = TypeId(b.program().types.len() as u32);
+    b.add_struct("main", "Loop", &[("next", Ty::Option(bx(Ty::Struct(me))))], false);
+    rejects(&b.finish(), E_TYPE_FORMATION, "contains itself by value");
+    let mut b = ProgramBuilder::new("types");
+    let me = TypeId(b.program().types.len() as u32);
+    b.add_payload_enum("main", "Loop", &[("A", vec![Ty::Array(bx(Ty::Enum(me)), 1)])]);
+    rejects(&b.finish(), E_TYPE_FORMATION, "contains itself by value");
+    let mut b = ProgramBuilder::new("types");
+    b.add_struct_02("main", "Both", &[], true, true, None);
+    rejects(&b.finish(), E_TYPE_FORMATION, "both Copy and linear");
 }
 
-#[test]
-fn type_definitions_of_the_0_2_profile_are_refused() {
-    let b = base();
-    let edit_struct = |edit: &dyn Fn(&mut StructDef)| {
-        let mut p = b.program.clone();
-        let TypeDef::Struct(s) = &mut p.types[b.record.index()] else { unreachable!() };
-        edit(s);
-        p
-    };
-    rejects(&edit_struct(&|s| s.linear = true), E_TYPE_FORMATION, NOT_01);
-    for origin in [TypeOrigin::Tuple, TypeOrigin::Closure, TypeOrigin::FnType, TypeOrigin::Instance] {
-        rejects(&edit_struct(&|s| s.origin = Some(origin)), E_TYPE_FORMATION, NOT_01);
-    }
-    let edit_enum = |edit: &dyn Fn(&mut EnumDef)| {
-        let mut p = b.program.clone();
-        let TypeDef::Enum(e) = &mut p.types[b.kind.index()] else { unreachable!() };
-        edit(e);
-        p
-    };
-    rejects(&edit_enum(&|e| e.payloads = vec![vec![], vec![U8]]), E_TYPE_FORMATION, NOT_01);
-    rejects(&edit_enum(&|e| e.origin = Some(TypeOrigin::FnType)), E_TYPE_FORMATION, NOT_01);
-}
-
-#[test]
-fn function_attributes_of_the_0_2_profile_are_refused() {
-    let b = base();
-    let edit = |edit: &dyn Fn(&mut Func)| {
-        let mut p = b.program.clone();
-        edit(&mut p.fns[b.f.index()]);
-        p
-    };
-    rejects(&edit(&|f| f.partial = true), E_PARTIAL, NOT_01);
-    for e in Effect::ALL.into_iter().filter(|e| e.is_02()) {
-        rejects(&edit(&|f| f.effects = vec![e]), E_EFFECTS, NOT_01);
-    }
-    let clause = || Clause { prop: s_bool(true), origin: ClauseOrigin::Intrinsic, span: Span::DUMMY };
-    rejects(&edit(&|f| f.requires.push(clause())), E_INTRINSIC_SCHEMA, NOT_01);
-    rejects(&edit(&|f| f.ensures.push(clause())), E_INTRINSIC_SCHEMA, NOT_01);
-}
-
-#[test]
-fn intrinsic_records_of_the_0_2_profile_are_refused() {
-    let b = base();
-    let mut intrinsics = vec![Intrinsic::PrintBytes, Intrinsic::EprintBytes];
-    intrinsics.extend(HeapOp::ALL.iter().map(|op| Intrinsic::Heap(*op)));
-    intrinsics.extend(SyncOp::ALL.iter().map(|op| Intrinsic::Sync(*op)));
-    intrinsics.extend(HostOp::ALL.iter().filter(|op| op.is_02()).map(|op| Intrinsic::Host(*op)));
-    assert_eq!(intrinsics.len(), 2 + 17 + 18 + 12);
-    for i in intrinsics {
-        // The shape of the record does not matter: the intrinsic itself is refused.
-        let mut record = intrinsic_func(Intrinsic::Println);
-        record.name = QName::new(INTRINSIC_MODULE, intrinsic_name(i));
-        record.intrinsic = Some(i);
-        let mut p = b.program.clone();
-        p.fns.push(record);
-        rejects(&p, E_INTRINSIC_SCHEMA, NOT_01);
-    }
-    // The 0.2 host operations are not names of the 0.1 profile.
-    assert_eq!(HostOp::named("os_recv"), None);
-    assert_eq!(HostOp::named_02("os_recv"), Some(HostOp::Recv));
-    assert_eq!(HostOp::named("os_read"), Some(HostOp::Read));
-}
-
-#[test]
-fn statements_of_the_0_2_profile_are_refused() {
-    let b = base();
-    let usize0 = || cint(0, IntTy::Usize);
-    for (kind, code) in [
-        (StmtKind::Break { depth: 0 }, E_LOOP_DEPTH),
-        (StmtKind::Continue { depth: 0 }, E_LOOP_DEPTH),
-        (StmtKind::VariantCheck { place: pl(b.option), variant: 1 }, E_VARIANT_PROVENANCE),
-        (
-            StmtKind::RangeCheck { place: pl(b.option), lo: usize0(), hi: usize0(), lo_dst: b.byte, hi_dst: b.byte },
-            E_RANGE_PROVENANCE,
+/// `fn inner(x: Shape) -> u8`: `match x { Byte(v) => v, _ => 0 }` lowered with `Tag`, a
+/// `Switch` on the tag and a `VariantCheck` at the head of the projecting arm.
+fn shape_program() -> (Program, FnId, LocalId, TypeId) {
+    let mut b = ProgramBuilder::new("variants");
+    let shape = b.add_payload_enum("main", "Shape", &[("Empty", vec![]), ("Byte", vec![U8])]);
+    let mut f = FnBuilder::new("main", "inner", U8);
+    let x = f.param("x", Ty::Enum(shape), ParamMode::Value);
+    let t = f.temp(U32);
+    let v = f.temp(U8);
+    let id = b.add_fn(f.finish(vec![
+        let_(t, tag(pl(x))),
+        switch(
+            copy(t),
+            vec![
+                (
+                    Pattern::Int("1".into()),
+                    vec![variant_check(pl(x), 1), let_(v, Rvalue::Load(pl_payload(pl(x), 1, 0))), ret(copy(v))],
+                ),
+                (Pattern::Wildcard, vec![ret(cint(0, IntTy::U8))]),
+            ],
         ),
-        (StmtKind::Drop { place: pl(b.option) }, E_DROPS),
-        (StmtKind::Spawn { dst: b.option, callee: b.callee, args: vec![copy(b.byte)] }, E_TASKS),
-        (StmtKind::WithLock { dst: None, mutex: pl(b.option), callee: b.callee, args: Vec::new() }, E_TASKS),
-    ] {
-        assert!(kind.is_02());
-        let name = kind.kind_name();
-        let p = with_body(&b, |body| body.insert(4, stmt(kind)));
-        rejects(&p, code, NOT_01);
-        rejects(&p, code, name);
-    }
+    ]));
+    (b.finish(), id, x, shape)
 }
 
 #[test]
-fn rvalues_patterns_projections_and_arguments_of_the_0_2_profile_are_refused() {
-    let b = base();
-    let let_byte = |rv: Rvalue| with_body(&b, |body| body[0] = let_(b.byte, rv));
-    rejects(&let_byte(Rvalue::Tag(pl(b.option))), E_VARIANT_PROVENANCE, NOT_01);
-    rejects(&let_byte(Rvalue::Unbox(mov(b.option))), E_EXEC_TYPING, NOT_01);
-    rejects(
-        &let_byte(Rvalue::Variant { ty: b.kind, index: 1, fields: vec![cint(1, IntTy::U8)] }),
-        E_EXEC_TYPING,
-        NOT_01,
-    );
-    rejects(&let_byte(cast(cint(1, IntTy::U8), IntTy::U128)), E_TYPE_FORMATION, NOT_01);
-    rejects(&let_byte(use_(cint(1, IntTy::I128))), E_TYPE_FORMATION, NOT_01);
-    // A 128-bit constant beyond `i128` is refused, not a panic.
-    let huge = Operand::Const(ConstVal::Int { value: u128::MAX.to_string(), ty: IntTy::U128 });
-    rejects(&let_byte(use_(huge)), E_TYPE_FORMATION, NOT_01);
-
-    for (proj, code) in [
-        (Proj::Deref, E_EXEC_TYPING),
-        (Proj::Variant(1), E_VARIANT_PROVENANCE),
-        (Proj::Range(b.byte, b.byte), E_RANGE_PROVENANCE),
-    ] {
-        assert!(proj.is_02());
-        let place = Place { local: b.option, proj: vec![proj] };
-        rejects(&let_byte(Rvalue::Load(place)), code, NOT_01);
+fn variant_projections_need_a_dominating_variant_check() {
+    // S2-4 (Core part).
+    let (p, f, x, shape) = shape_program();
+    accepts(&p);
+    let text = pretty(&p);
+    for needle in ["enum main::Shape { Empty, Byte(u8) }", "tag(x#0)", "variant_check(x#0 is main::Shape::Byte)", "load x#0.<Byte>.0"] {
+        assert!(text.contains(needle), "{needle} missing from\n{text}");
     }
-
-    let bind = Pattern::Bind { variant: 1, binds: vec![None] };
-    let p = with_body(&b, |body| {
-        body.insert(4, switch(copy(b.option), vec![(bind, Vec::new()), (Pattern::Wildcard, Vec::new())]))
-    });
-    rejects(&p, E_PATTERNS, NOT_01);
-
-    let p = with_body(&b, |body| body[3] = call(None, b.callee, vec![Arg::Const(0)]));
-    rejects(&p, E_LOANS, NOT_01);
-}
-
-#[test]
-fn specification_terms_of_the_0_2_profile_are_refused() {
-    let b = base();
-    let node = |kind: SpecKind, ty: Ty| Spec::new(kind, ty, Span::DUMMY);
-    let int = || Box::new(s_int(1));
-    let with_spec_fn = |body: Spec| {
-        let mut p = b.program.clone();
-        let f = SpecFnBuilder::new("main", "value", body.ty.clone());
-        p.spec_fns.push(f.finish(None, body));
-        p
+    let t = LocalId(1);
+    let v = LocalId(2);
+    let arm = |check: Option<Stmt>, k: u32| {
+        let mut a: Block = check.into_iter().collect();
+        a.push(let_(v, Rvalue::Load(pl_payload(pl(x), k, 0))));
+        a.push(ret(copy(v)));
+        vec![
+            let_(t, tag(pl(x))),
+            switch(copy(t), vec![(Pattern::Int("1".into()), a), (Pattern::Wildcard, vec![ret(cint(0, IntTy::U8))])]),
+        ]
     };
-    validate_partial(&with_spec_fn(s_int(1))).unwrap();
-    for kind in [
-        SpecKind::MapEmpty,
-        SpecKind::MapInsert(int(), int(), int()),
-        SpecKind::MapRemove(int(), int()),
-        SpecKind::MapGet(int(), int()),
-        SpecKind::MapDom(int()),
-        SpecKind::SetEmpty,
-        SpecKind::SetInsert(int(), int()),
-        SpecKind::SetRemove(int(), int()),
-        SpecKind::SetContains(int(), int()),
-        SpecKind::SetLen(int()),
-        SpecKind::Tag(int()),
-        SpecKind::Capacity(int()),
-        SpecKind::Variant(b.kind, 1, vec![s_int(1)]),
-    ] {
-        assert!(kind.is_02());
-        rejects(&with_spec_fn(node(kind, Ty::MathInt)), E_SPEC_TYPING, NOT_01);
+    rejects(&with_body(&p, f, arm(None, 1)), E_VARIANT_PROVENANCE, "no `VariantCheck`");
+    rejects(&with_body(&p, f, arm(Some(variant_check(pl(x), 0)), 1)), E_VARIANT_PROVENANCE, "no `VariantCheck`");
+    rejects(&with_body(&p, f, arm(Some(variant_check(pl(t), 1)), 1)), E_VARIANT_PROVENANCE, "not an enum or Option");
+    rejects(&with_body(&p, f, arm(Some(variant_check(pl(x), 7)), 1)), E_VARIANT_PROVENANCE, "does not exist");
+    // A binding pattern on the moved or copied scrutinee needs no check.
+    let bound = vec![switch(
+        copy(x),
+        vec![
+            (Pattern::Bind { variant: 1, binds: vec![Some(v)] }, vec![ret(copy(v))]),
+            (Pattern::Bind { variant: 0, binds: vec![] }, vec![ret(cint(0, IntTy::U8))]),
+        ],
+    )];
+    accepts(&with_body(&p, f, bound));
+    let wrong_slots = vec![switch(
+        copy(x),
+        vec![
+            (Pattern::Bind { variant: 1, binds: vec![] }, vec![ret(cint(0, IntTy::U8))]),
+            (Pattern::Wildcard, vec![ret(cint(0, IntTy::U8))]),
+        ],
+    )];
+    rejects(&with_body(&p, f, wrong_slots), E_PATTERNS, "does not fit");
+    // Constructors supply exactly the payload.
+    let y = LocalId(3);
+    let mut q = p.clone();
+    q.fns[f.index()].locals.push(LocalDecl {
+        origin: LocalOrigin::Temp(9),
+        ty: Ty::Enum(shape),
+        ghost: false,
+        mutable: false,
+        span: Span::DUMMY,
+    });
+    accepts(&with_body(&q, f, vec![let_(y, variant(shape, 1, vec![cint(7, IntTy::U8)])), ret(cint(0, IntTy::U8))]));
+    rejects(&with_body(&q, f, vec![let_(y, variant(shape, 1, vec![])), ret(cint(0, IntTy::U8))]), E_EXEC_TYPING, "payload fields");
+}
+
+#[test]
+fn ranges_name_the_checked_ends_of_a_range_check() {
+    let mut b = ProgramBuilder::new("ranges");
+    let mut g = FnBuilder::new("main", "takes", Ty::Unit);
+    g.param("s", Ty::Slice(bx(U8)), ParamMode::Ref);
+    let takes = b.add_fn(g.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "f", Ty::Unit);
+    let a = f.param("a", Ty::Slice(bx(U8)), ParamMode::Ref);
+    let lo = f.temp(USIZE);
+    let hi = f.temp(USIZE);
+    let x = f.temp(USIZE);
+    let y = f.temp(USIZE);
+    let zero = || cint(0, IntTy::Usize);
+    let f = b.add_fn(f.finish(vec![
+        range_check(pl(a), zero(), zero(), lo, hi),
+        call(None, takes, vec![Arg::Shared(pl_range(pl(a), lo, hi))]),
+        ret_unit(),
+    ]));
+    let p = b.finish();
+    accepts(&p);
+    let text = pretty(&p);
+    assert!(text.contains("let (%t0#1, %t1#2) = range_check(0usize <= 0usize <= len(a#0))"), "{text}");
+    assert!(text.contains("call main::takes(&a#0[%t0#1..%t1#2])"), "{text}");
+    let unchecked = vec![
+        let_(x, use_(zero())),
+        let_(y, use_(zero())),
+        call(None, takes, vec![Arg::Shared(pl_range(pl(a), x, y))]),
+        ret_unit(),
+    ];
+    rejects(&with_body(&p, f, unchecked), E_RANGE_PROVENANCE, "not the checked ends");
+    let swapped = vec![
+        range_check(pl(a), zero(), zero(), lo, hi),
+        call(None, takes, vec![Arg::Shared(pl_range(pl(a), hi, lo))]),
+        ret_unit(),
+    ];
+    rejects(&with_body(&p, f, swapped), E_RANGE_PROVENANCE, "not the checked ends");
+    let same = vec![range_check(pl(a), zero(), zero(), lo, lo), ret_unit()];
+    rejects(&with_body(&p, f, same), E_RANGE_PROVENANCE, "one local");
+}
+
+#[test]
+fn break_and_continue_name_an_enclosing_loop_outside_its_head() {
+    let mut b = ProgramBuilder::new("loops");
+    let f = FnBuilder::new("main", "f", Ty::Unit);
+    let f = b.add_fn(f.finish(vec![while_(vec![], cbool(true), vec![], vec![s_int(0)], vec![break_(0)]), ret_unit()]));
+    let p = b.finish();
+    accepts(&p);
+    assert!(pretty(&p).contains("break 0"));
+    let looped = |body: Block| vec![while_(vec![], cbool(true), vec![], vec![s_int(0)], body), ret_unit()];
+    accepts(&with_body(&p, f, looped(vec![continue_(0)])));
+    let nested = vec![while_(vec![], cbool(true), vec![], vec![s_int(0)], vec![break_(1)])];
+    accepts(&with_body(&p, f, looped(nested)));
+    rejects(&with_body(&p, f, looped(vec![break_(1)])), E_LOOP_DEPTH, "does not name an enclosing loop");
+    rejects(&with_body(&p, f, vec![break_(0)]), E_LOOP_DEPTH, "does not name an enclosing loop");
+    let in_head = vec![while_exiting_head(vec![break_(0)], vec![], vec![s_int(0)]), ret_unit()];
+    rejects(&with_body(&p, f, in_head), E_LOOP_DEPTH, "inside that loop's head");
+    // A statement after `break` never runs.
+    rejects(&with_body(&p, f, looped(vec![break_(0), ret_unit()])), E_EXITS, "never completes normally");
+}
+
+#[test]
+fn owned_values_are_dropped_or_moved_and_linear_values_moved() {
+    // S2-11 (Core part).
+    let mut b = ProgramBuilder::new("drops");
+    let vec_u8 = Ty::Vec(bx(U8));
+    let f = b.reserve_fn();
+    let new = b.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecNew), &[U8]);
+    let mut fb = FnBuilder::new("main", "f", Ty::Unit);
+    let c = fb.param("c", Ty::Bool, ParamMode::Value);
+    let v = fb.temp(vec_u8.clone());
+    let w = fb.temp(vec_u8.clone());
+    let n = fb.temp(U8);
+    let m = fb.local_mut("m", vec_u8.clone());
+    b.define_fn(f, fb.finish(vec![call(Some(v), new, vec![]), drop_(pl(v)), ret_unit()]));
+    let p = b.finish();
+    accepts(&p);
+    assert!(pretty(&p).contains("drop %t0#1"), "{}", pretty(&p));
+    let mk = || call(Some(v), new, vec![]);
+    rejects(&with_body(&p, f, vec![mk(), ret_unit()]), E_DROPS, "may still be initialised at `Return`");
+    rejects(&with_body(&p, f, vec![mk(), drop_(pl(v)), drop_(pl(v)), ret_unit()]), E_DROPS, "not definitely initialized");
+    rejects(&with_body(&p, f, vec![mk(), if_(copy(c), vec![drop_(pl(v))], vec![]), ret_unit()]), E_DROPS, "may still be initialised");
+    accepts(&with_body(&p, f, vec![mk(), if_(copy(c), vec![drop_(pl(v))], vec![drop_(pl(v))]), ret_unit()]));
+    rejects(&with_body(&p, f, vec![let_(n, use_(cint(1, IntTy::U8))), drop_(pl(n)), ret_unit()]), E_DROPS, "Copy place");
+    let overwrite = vec![mk(), let_(m, use_(mov(v))), call(Some(w), new, vec![]), assign(pl(m), mov(w)), drop_(pl(m)), ret_unit()];
+    rejects(&with_body(&p, f, overwrite), E_DROPS, "before it is overwritten");
+    // S2-11: a `Drop` of a moved place, and a use after a move.
+    let moved = vec![mk(), let_(m, use_(mov(v))), drop_(pl(v)), drop_(pl(m)), ret_unit()];
+    rejects(&with_body(&p, f, moved), E_DROPS, "not definitely initialized");
+    let reused = vec![mk(), let_(m, use_(mov(v))), let_(w, use_(mov(v))), drop_(pl(m)), drop_(pl(w)), ret_unit()];
+    rejects(&with_body(&p, f, reused), E_INIT, "not definitely initialized (or was moved)");
+    let replaced = vec![
+        mk(),
+        let_(m, use_(mov(v))),
+        call(Some(w), new, vec![]),
+        drop_(pl(m)),
+        assign(pl(m), mov(w)),
+        drop_(pl(m)),
+        ret_unit(),
+    ];
+    accepts(&with_body(&p, f, replaced));
+
+    // Linear values.
+    let mut b = ProgramBuilder::new("linear");
+    let token = b.add_struct_02("main", "Token", &[("id", U8)], false, true, None);
+    let mut fb = FnBuilder::new("main", "mint", Ty::Struct(token));
+    let t = fb.temp(Ty::Struct(token));
+    let make = || let_(t, Rvalue::Struct { ty: token, fields: vec![cint(1, IntTy::U8)] });
+    let mint = b.add_fn(fb.finish(vec![make(), ret(mov(t))]));
+    let p = b.finish();
+    accepts(&p);
+    assert!(pretty(&p).contains("struct main::Token linear { id: u8 }"), "{}", pretty(&p));
+    let mut q = p.clone();
+    q.fns[mint.index()].ret = Ty::Unit;
+    rejects(&with_body(&q, mint, vec![make(), ret_unit()]), E_DROPS, "linear local");
+    rejects(&with_body(&q, mint, vec![make(), drop_(pl(t)), ret_unit()]), E_DROPS, "never dropped");
+}
+
+/// `worker(x: u8) -> u8`, `main()` spawning it and joining the task, `body(&mut c: u8)` and
+/// `locker(&m: Mutex<u8>)` running `body` under the lock.
+struct Tasks {
+    p: Program,
+    worker: FnId,
+    main: FnId,
+    body: FnId,
+    locker: FnId,
+    handle: LocalId,
+    m: LocalId,
+}
+
+fn tasks() -> Tasks {
+    let mut b = ProgramBuilder::new("tasks");
+    let worker = b.reserve_fn();
+    let main = b.reserve_fn();
+    let body = b.reserve_fn();
+    let locker = b.reserve_fn();
+    let join = b.add_intrinsic_record(Intrinsic::Sync(SyncOp::TaskJoin), &[U8]);
+    let mut w = FnBuilder::new("main", "worker", U8);
+    let x = w.param("x", U8, ParamMode::Value);
+    b.define_fn(worker, w.finish(vec![ret(copy(x))]));
+    let mut f = FnBuilder::new("main", "main", Ty::Unit);
+    f.uses(Effect::Alloc).uses(Effect::Thread);
+    let byte = f.temp(U8);
+    let handle = f.temp(Ty::Option(bx(Ty::Task(bx(U8)))));
+    let task = f.temp(Ty::Task(bx(U8)));
+    let r = f.temp(U8);
+    b.define_fn(
+        main,
+        f.finish(vec![
+            let_(byte, use_(cint(1, IntTy::U8))),
+            spawn(handle, worker, vec![copy(byte)]),
+            switch(
+                mov(handle),
+                vec![
+                    (Pattern::None, vec![ret_unit()]),
+                    (
+                        Pattern::Bind { variant: 1, binds: vec![Some(task)] },
+                        vec![call(Some(r), join, vec![Arg::Value(mov(task))]), ret_unit()],
+                    ),
+                ],
+            ),
+        ]),
+    );
+    let mut bd = FnBuilder::new("main", "body", Ty::Unit);
+    let c = bd.param("c", U8, ParamMode::RefMut);
+    b.define_fn(body, bd.finish(vec![assign(pl(c), cint(1, IntTy::U8)), ret_unit()]));
+    let mut lk = FnBuilder::new("main", "locker", Ty::Unit);
+    lk.uses(Effect::Thread);
+    let m = lk.param("m", Ty::Mutex(bx(U8)), ParamMode::Ref);
+    b.define_fn(locker, lk.finish(vec![with_lock(None, pl(m), body, vec![]), ret_unit()]));
+    Tasks { p: b.finish(), worker, main, body, locker, handle, m }
+}
+
+#[test]
+fn spawn_and_with_lock_follow_their_signatures() {
+    // S2-14 (Core part).
+    let t = tasks();
+    accepts(&t.p);
+    let text = pretty(&t.p);
+    for needle in ["= spawn main::worker(%t0#0)", "with_lock main::body(&mut lock m#0)"] {
+        assert!(text.contains(needle), "{needle} missing from\n{text}");
     }
-    // A 128-bit bound is a term of a 128-bit type.
-    for (kind, t) in [(SpecKind::IntMin(IntTy::U128), IntTy::U128), (SpecKind::IntMax(IntTy::I128), IntTy::I128)] {
-        rejects(&with_spec_fn(node(kind, Ty::Int(t))), E_TYPE_FORMATION, NOT_01);
-    }
-    let bind = SpecPattern::Bind { variant: 1, binders: vec![None] };
-    let matched = s_match(s_some(s_mint(1, IntTy::U8)), vec![(bind, s_int(1)), (SpecPattern::Wildcard, s_int(0))]);
-    rejects(&with_spec_fn(matched), E_PATTERNS, NOT_01);
+    let mut q = t.p.clone();
+    q.fns[t.main.index()].effects = vec![Effect::Alloc];
+    rejects(&q, E_EFFECTS, "uses `thread`");
+    let mut q = t.p.clone();
+    q.fns[t.worker.index()].params[0].mode = ParamMode::Ref;
+    rejects(&q, E_TASKS, "`Value` parameter");
+    let mut q = t.p.clone();
+    q.fns[t.main.index()].locals[t.handle.index()].ty = Ty::Option(bx(Ty::Task(bx(Ty::Bool))));
+    rejects(&q, E_TASKS, "spawn destination has type");
+    // The task handle is linear: it must be consumed.
+    let byte = LocalId(0);
+    let lost = vec![let_(byte, use_(cint(1, IntTy::U8))), spawn(t.handle, t.worker, vec![copy(byte)]), ret_unit()];
+    rejects(&with_body(&t.p, t.main, lost), E_DROPS, "linear local");
+    let wild = vec![
+        let_(byte, use_(cint(1, IntTy::U8))),
+        spawn(t.handle, t.worker, vec![copy(byte)]),
+        switch(mov(t.handle), vec![(Pattern::Wildcard, vec![ret_unit()])]),
+    ];
+    rejects(&with_body(&t.p, t.main, wild), E_DROPS, "wildcard arm would drop a linear scrutinee");
+    // WithLock.
+    let mut q = t.p.clone();
+    q.fns[t.body.index()].effects = vec![Effect::Io];
+    rejects(&q, E_TASKS, "contained in {alloc}");
+    let mut q = t.p.clone();
+    q.fns[t.body.index()].partial = true;
+    rejects(&q, E_TASKS, "must be total");
+    let mut q = t.p.clone();
+    q.fns[t.locker.index()].effects = vec![];
+    rejects(&q, E_EFFECTS, "uses `thread`");
+    let mut q = t.p.clone();
+    q.fns[t.locker.index()].locals[t.m.index()].ty = U8;
+    rejects(&q, E_TASKS, "not a `Mutex`");
+    // A mutex reached through `Shared` (ch. 03 §6.2), and a lock body of the wrong content type.
+    let mut q = t.p.clone();
+    q.fns[t.locker.index()].locals[t.m.index()].ty = Ty::Shared(bx(Ty::Mutex(bx(U8))));
+    let through = vec![with_lock(None, pl_deref(pl(t.m)), t.body, vec![]), ret_unit()];
+    accepts(&with_body(&q, t.locker, through));
+    let mut q = t.p.clone();
+    q.fns[t.locker.index()].locals[t.m.index()].ty = Ty::Mutex(bx(U32));
+    rejects(&q, E_TASKS, "the lock content has type `u32`");
+    let mut q = t.p.clone();
+    q.fns[t.body.index()].params[0].mode = ParamMode::Value;
+    rejects(&q, E_TASKS, "must be `&mut` of the lock content");
+}
+
+#[test]
+fn shared_values_are_read_only() {
+    // S2-21 (Core part).
+    let mut b = ProgramBuilder::new("shared");
+    let mut g = FnBuilder::new("main", "bump", Ty::Unit);
+    g.param("x", U8, ParamMode::RefMut);
+    let bump = b.add_fn(g.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "read", U8);
+    let s = f.param("s", Ty::Shared(bx(U8)), ParamMode::RefMut);
+    let v = f.temp(U8);
+    let read = b.add_fn(f.finish(vec![let_(v, Rvalue::Load(pl_deref(pl(s)))), ret(copy(v))]));
+    let p = b.finish();
+    accepts(&p);
+    assert!(pretty(&p).contains("load s#0.*"));
+    let write = vec![assign(pl_deref(pl(s)), cint(1, IntTy::U8)), ret(cint(0, IntTy::U8))];
+    rejects(&with_body(&p, read, write), E_SHARED_WRITE, "through a `Deref` of `Shared`");
+    let lend = vec![call(None, bump, vec![Arg::Mut(pl_deref(pl(s)))]), ret(cint(0, IntTy::U8))];
+    rejects(&with_body(&p, read, lend), E_SHARED_WRITE, "exclusive loan through a `Deref` of `Shared`");
+}
+
+#[test]
+fn total_functions_call_no_partial_function() {
+    let mut b = ProgramBuilder::new("partial");
+    let mut pf = FnBuilder::new("main", "spin", Ty::Unit);
+    pf.partial();
+    let spin = b.add_fn(pf.finish(vec![while_(vec![], cbool(true), vec![], vec![], vec![]), ret_unit()]));
+    let caller = b.reserve_fn();
+    let detach = b.add_intrinsic_record(Intrinsic::Sync(SyncOp::TaskDetach), &[Ty::Unit]);
+    let mut f = FnBuilder::new("main", "caller", Ty::Unit);
+    f.uses(Effect::Alloc).uses(Effect::Thread);
+    let h = f.temp(Ty::Option(bx(Ty::Task(bx(Ty::Unit)))));
+    let t = f.temp(Ty::Task(bx(Ty::Unit)));
+    // A total function may spawn a partial one: it does not wait for it.
+    b.define_fn(
+        caller,
+        f.finish(vec![
+            spawn(h, spin, vec![]),
+            switch(
+                mov(h),
+                vec![
+                    (Pattern::None, vec![ret_unit()]),
+                    (
+                        Pattern::Bind { variant: 1, binds: vec![Some(t)] },
+                        vec![call(None, detach, vec![Arg::Value(mov(t))]), ret_unit()],
+                    ),
+                ],
+            ),
+        ]),
+    );
+    let p = b.finish();
+    accepts(&p);
+    assert!(pretty(&p).contains("main::spin() -> () [partial]"), "{}", pretty(&p));
+    rejects(&with_body(&p, caller, vec![call(None, spin, vec![]), ret_unit()]), E_PARTIAL, "calls the partial function");
+    let mut q = p.clone();
+    q.fns[spin.index()].partial = false;
+    rejects(&q, E_LOOPS, "without `decreases`");
+}
+
+#[test]
+fn intrinsic_records_match_their_schemas() {
+    let build = |edit: &dyn Fn(&mut ProgramBuilder, FnId)| {
+        let mut b = ProgramBuilder::new("records");
+        let f = b.reserve_fn();
+        edit(&mut b, f);
+        b.finish()
+    };
+    let user = |b: &mut ProgramBuilder, f: FnId, new: FnId| {
+        let mut fb = FnBuilder::new("main", "f", Ty::Unit);
+        let v = fb.temp(Ty::Vec(bx(U8)));
+        b.define_fn(f, fb.finish(vec![call(Some(v), new, vec![]), drop_(pl(v)), ret_unit()]));
+    };
+    let good = build(&|b, f| {
+        let new = b.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecNew), &[U8]);
+        user(b, f, new);
+    });
+    accepts(&good);
+    let new = FnId(INTRINSICS.len() as u32 + 1);
+    assert_eq!(good.fns[new.index()].name.name, "vec_new<u8>");
+    let mut q = good.clone();
+    q.fns[new.index()].name.name = "vec_new<u16>".into();
+    rejects(&q, E_INTRINSIC_SCHEMA, "must be named so");
+    let mut q = good.clone();
+    q.fns[new.index()].effects = vec![Effect::Alloc];
+    rejects(&q, E_INTRINSIC_SCHEMA, "effects must be []");
+    let mut q = good.clone();
+    q.fns[new.index()].ret = Ty::Vec(bx(Ty::Bool));
+    rejects(&q, E_INTRINSIC_SCHEMA, "must be named so");
+    let mut q = good.clone();
+    q.fns[new.index()].ensures.push(Clause { prop: s_bool(true), origin: ClauseOrigin::Inline, span: Span::DUMMY });
+    rejects(&q, E_INTRINSIC_SCHEMA, "origin `Intrinsic`");
+    let mut q = good.clone();
+    q.fns[new.index()].ensures.push(Clause { prop: s_bool(true), origin: ClauseOrigin::Intrinsic, span: Span::DUMMY });
+    accepts(&q);
+    let unused = build(&|b, f| {
+        let new = b.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecNew), &[U8]);
+        b.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecPush), &[U8]);
+        user(b, f, new);
+    });
+    rejects(&unused, E_INTRINSIC_SCHEMA, "never called");
+    let unsorted = build(&|b, f| {
+        b.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecPush), &[U8]);
+        let new = b.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecNew), &[U8]);
+        user(b, f, new);
+    });
+    rejects(&unsorted, E_INTRINSIC_SCHEMA, "strictly increasing order");
+    let not_copy = build(&|b, f| {
+        let ext = b.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecExtendFromSlice), &[Ty::Box(bx(U8))]);
+        let mut fb = FnBuilder::new("main", "f", Ty::Unit);
+        let v = fb.param("v", Ty::Vec(bx(Ty::Box(bx(U8)))), ParamMode::RefMut);
+        let s = fb.param("s", Ty::Slice(bx(Ty::Box(bx(U8)))), ParamMode::Ref);
+        b.define_fn(f, fb.finish(vec![call(None, ext, vec![Arg::Mut(pl(v)), Arg::Shared(pl(s))]), ret_unit()]));
+    });
+    rejects(&not_copy, E_INTRINSIC_SCHEMA, "not an admissible type argument");
+    // A 0.2 host operation in its 0.2 form, charged to its effect.
+    let unix = Intrinsic::Host(HostOp::named_02("os_unix_ms").unwrap());
+    let clock = |record: Func| {
+        let mut b = ProgramBuilder::new("records");
+        let f = b.reserve_fn();
+        let r = b.add_fn(record);
+        let mut fb = FnBuilder::new("main", "f", Ty::Unit);
+        fb.uses(Effect::Io).uses(Effect::Time);
+        let t = fb.temp(Ty::Int(IntTy::I64));
+        b.define_fn(f, fb.finish(vec![call(Some(t), r, vec![]), ret_unit()]));
+        b.finish()
+    };
+    let empty = ProgramBuilder::new("x").finish();
+    accepts(&clock(crate::build::intrinsic_record(&empty, unix, &[]).unwrap()));
+    rejects(&clock(intrinsic_func(unix)), E_INTRINSIC_SCHEMA, "not the 0.2 record of host operation");
+    // A `Sync` operation without type parameters has one record, which `intrinsic_func` builds.
+    let yield_now = Intrinsic::Sync(SyncOp::TaskYield);
+    let record = intrinsic_func(yield_now);
+    assert_eq!(Some(record.clone()), crate::build::intrinsic_record(&empty, yield_now, &[]));
+    assert_eq!(record.name.to_string(), "@builtin::task_yield");
+    assert_eq!(record.effects, vec![Effect::Thread]);
+    let mut b = ProgramBuilder::new("records");
+    let f = b.reserve_fn();
+    let r = b.add_fn(record);
+    let mut fb = FnBuilder::new("main", "f", Ty::Unit);
+    fb.uses(Effect::Thread);
+    b.define_fn(f, fb.finish(vec![call(None, r, vec![]), ret_unit()]));
+    accepts(&b.finish());
+}
+
+#[test]
+fn loans_are_path_disjoint() {
+    let mut b = ProgramBuilder::new("loans");
+    let pair = b.add_struct("main", "Pair", &[("l", U8), ("r", U8)], true);
+    let mut g = FnBuilder::new("main", "two", Ty::Unit);
+    g.param("a", U8, ParamMode::RefMut);
+    g.param("b", U8, ParamMode::RefMut);
+    let two = b.add_fn(g.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "f", Ty::Unit);
+    let p = f.local_mut("p", Ty::Struct(pair));
+    let a = f.local_mut("a", Ty::Array(bx(U8), 2));
+    let i = f.temp(USIZE);
+    let j = f.temp(USIZE);
+    let init = vec![
+        let_(p, Rvalue::Struct { ty: pair, fields: vec![cint(1, IntTy::U8), cint(2, IntTy::U8)] }),
+        let_(a, Rvalue::Array(vec![cint(1, IntTy::U8), cint(2, IntTy::U8)])),
+        bounds_check(i, cint(0, IntTy::Usize), pl(a)),
+        bounds_check(j, cint(1, IntTy::Usize), pl(a)),
+    ];
+    let with = |c: Stmt| {
+        let mut body = init.clone();
+        body.push(c);
+        body.push(ret_unit());
+        body
+    };
+    let f = b.add_fn(f.finish(with(call(None, two, vec![Arg::Mut(pl_field(p, &[0])), Arg::Mut(pl_field(p, &[1]))]))));
+    let prog = b.finish();
+    accepts(&prog);
+    // Two elements of one array: disjoint only dynamically (Ukehi's `disjoint`).
+    let elements = call(None, two, vec![Arg::Mut(pl_index(pl(a), i)), Arg::Mut(pl_index(pl(a), j))]);
+    accepts(&with_body(&prog, f, with(elements)));
+    let same_field = call(None, two, vec![Arg::Mut(pl_field(p, &[0])), Arg::Mut(pl_field(p, &[0]))]);
+    rejects(&with_body(&prog, f, with(same_field)), E_LOANS, "overlap");
+    let same_index = call(None, two, vec![Arg::Mut(pl_index(pl(a), i)), Arg::Mut(pl_index(pl(a), i))]);
+    rejects(&with_body(&prog, f, with(same_index)), E_LOANS, "overlap");
+}
+
+#[test]
+fn a_checked_index_of_a_vec_lapses_when_its_length_may_change() {
+    let mut b = ProgramBuilder::new("vecs");
+    let f = b.reserve_fn();
+    let push = b.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecPush), &[U8]);
+    let mut fb = FnBuilder::new("main", "f", U8);
+    let v = fb.param("v", Ty::Vec(bx(U8)), ParamMode::RefMut);
+    let i = fb.temp(USIZE);
+    let x = fb.temp(U8);
+    let y = fb.temp(U8);
+    let n = fb.temp(USIZE);
+    b.define_fn(
+        f,
+        fb.finish(vec![
+            bounds_check(i, cint(0, IntTy::Usize), pl(v)),
+            let_(x, Rvalue::Load(pl_index(pl(v), i))),
+            let_(n, Rvalue::Len(pl(v))),
+            call(None, push, vec![Arg::Mut(pl(v)), Arg::Value(copy(x))]),
+            ret(copy(x)),
+        ]),
+    );
+    let p = b.finish();
+    accepts(&p);
+    let stale = vec![
+        bounds_check(i, cint(0, IntTy::Usize), pl(v)),
+        let_(x, Rvalue::Load(pl_index(pl(v), i))),
+        call(None, push, vec![Arg::Mut(pl(v)), Arg::Value(copy(x))]),
+        let_(y, Rvalue::Load(pl_index(pl(v), i))),
+        ret(copy(y)),
+    ];
+    rejects(&with_body(&p, f, stale), E_BOUNDS, "may have changed");
+}
+
+#[test]
+fn wide_integers_byte_arrays_and_constant_loans() {
+    let mut b = ProgramBuilder::new("values");
+    let k = b.add_const("main", "K", Ty::Array(bx(U8), 2), s_int_array(IntTy::U8, &[1, 2]));
+    let mut g = FnBuilder::new("main", "reader", Ty::Unit);
+    g.param("s", Ty::Slice(bx(U8)), ParamMode::Ref);
+    let reader = b.add_fn(g.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "f", Ty::Unit);
+    let x = f.temp(Ty::Int(IntTy::U128));
+    let y = f.temp(Ty::Array(bx(U8), 3));
+    let max = IntTy::U128.max_big();
+    b.add_fn(f.finish(vec![
+        let_(x, use_(cint_big(&max, IntTy::U128))),
+        let_(y, use_(cbytes(b"abc"))),
+        call(None, reader, vec![Arg::Const(k as u32)]),
+        ret_unit(),
+    ]));
+    let p = b.finish();
+    accepts(&p);
+    assert!(pretty(&p).contains("call main::reader(&const main::K)"), "{}", pretty(&p));
+    let mut q = p.clone();
+    q.fns[reader.index()].locals[0].ty = Ty::Slice(bx(Ty::Bool));
+    rejects(&q, E_LOANS, "constant main::K");
+}
+
+#[test]
+fn the_profile_01_gate_refuses_the_shapes_that_0_2_relaxes() {
+    let gate = |p: &Program, needle: &str| {
+        accepts(p);
+        let ds = require_profile_01(p).expect_err(needle);
+        assert!(ds.iter().any(|d| d.code == E_PROFILE_01 && d.message.contains(needle)), "{needle}: {ds:#?}");
+    };
+    // A struct with an `Option` field, and an array of structs.
+    let mut b = ProgramBuilder::new("shapes");
+    let s = b.add_struct("main", "S", &[("o", Ty::Option(bx(U8)))], true);
+    let mut f = FnBuilder::new("main", "f", Ty::Unit);
+    f.param("a", Ty::Array(bx(Ty::Struct(s)), 2), ParamMode::Ref);
+    b.add_fn(f.finish(vec![ret_unit()]));
+    let p = b.finish();
+    gate(&p, "field `o`");
+    gate(&p, "elements of the non-scalar type");
+    // A byte-string operand outside `print_str`, and a loan of an array element.
+    let mut b = ProgramBuilder::new("shapes");
+    let mut g = FnBuilder::new("main", "g", Ty::Unit);
+    g.param("x", U8, ParamMode::Ref);
+    let g = b.add_fn(g.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "f", Ty::Unit);
+    let a = f.local("a", Ty::Array(bx(U8), 3));
+    let i = f.temp(USIZE);
+    b.add_fn(f.finish(vec![
+        let_(a, use_(cbytes(b"abc"))),
+        bounds_check(i, cint(0, IntTy::Usize), pl(a)),
+        call(None, g, vec![Arg::Shared(pl_index(pl(a), i))]),
+        ret_unit(),
+    ]));
+    let p = b.finish();
+    gate(&p, "a byte-string constant outside the argument of print_str");
+    gate(&p, "argument 0: a loan of an array element");
+    // A program inside the 0.1 profile passes.
+    let mut b = ProgramBuilder::new("shapes");
+    let s = b.add_struct("main", "P", &[("x", U8), ("a", Ty::Array(bx(U8), 2))], true);
+    let mut f = FnBuilder::new("main", "f", Ty::Unit);
+    f.param("p", Ty::Struct(s), ParamMode::Ref);
+    f.param("o", Ty::Option(bx(U8)), ParamMode::Value);
+    b.add_fn(f.finish(vec![ret_unit()]));
+    let p = b.finish();
+    accepts(&p);
+    require_profile_01(&p).unwrap();
 }
