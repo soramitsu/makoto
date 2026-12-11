@@ -13,7 +13,7 @@ pub struct Runtime {
     pub workers: u32,
     /// Stack reservation per task in KiB, `64..=8192` (`thread` only).
     pub task_stack_kib: u32,
-    /// Open host handles, `128..=16777216`.
+    /// Open host handles, `128..=16777216`, passed to `mk_rt_set_max_handles`.
     pub max_handles: u32,
 }
 
@@ -42,8 +42,11 @@ pub(crate) const ATOMIC_PRELUDE: &str = r#"#if defined(__clang__)
 #endif
 "#;
 
-/// The task, lock and process entry points of `rt_abi.h`.
-pub(crate) const RUNTIME_DECLARATIONS: &str = "extern void mk_rt_main(int, char **, void (*)(void *), void *, uint32_t, uint32_t, uint32_t);
+/// The task, lock and process entry points of `rt_abi.h` (L10b `lang/L10b-runtime` at
+/// `c7df145`): `mk_rt_main` has the six parameters of plan §1.7, and the handle bound is set
+/// by `mk_rt_set_max_handles` before it.
+pub(crate) const RUNTIME_DECLARATIONS: &str = "extern void mk_rt_main(int, char **, void (*)(void *), void *, uint32_t, uint32_t);
+extern void mk_rt_set_max_handles(uint32_t);
 extern uint64_t mk_rt_spawn(void (*)(void *, void *), void *, uint64_t);
 extern void mk_rt_join(uint64_t, void *);
 extern void mk_rt_detach(uint64_t, void (*)(void *));
