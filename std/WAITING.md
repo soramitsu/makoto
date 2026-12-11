@@ -87,6 +87,15 @@ L8/L16 raise the native branch limit first.
    `cancel` / `current` / `id`, `time::unix_seconds` / `unix_ms`) cannot have a negative
    example (05 §11.2); `sync` has no positive one either (no specification value). std
    covers them with tests in `check/`.
+   Measured gaps (script over `std/*.mkt`, 338 public functions counted per impl, the 86
+   intrinsic declarations excluded because their std wrappers carry the examples): no
+   examples for `sync` (7: no specification value), `task::spawn` / `join` / `detach` /
+   `cancel` / `current` / `id`; positive only for `task::unpark`, `task::yield_now`,
+   `time::unix_ms`, `time::unix_seconds`, `mem::drop` (unit or unconstrained results).
+   Also missing, for notation reasons: `Option::map` / `and_then`, `Result::map` /
+   `map_err` / `and_then` (how an example writes a function value), `Vec::capacity` /
+   `try_reserve` / `push_within_capacity` (how an example writes a capacity). The closure
+   methods are exercised in `check/`.
 5. `AllocError` is `pub struct AllocError {}` (written `AllocError {}`): the grammar has no
    unit structs, though L13 fixtures write bare `AllocError`.
 6. Three-segment `use std::collections::HashMap` (E0224): std naming is an owner decision
