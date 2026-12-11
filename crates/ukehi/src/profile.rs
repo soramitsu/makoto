@@ -69,6 +69,10 @@ impl Scan {
                     }
                 }
                 TypeDef::Refine(r) => {
+                    // ch. 03 §6.1: "base may now be an aggregate".
+                    if !matches!(r.base.base(p), Ty::Bool | Ty::Int(_) | Ty::Enum(_)) {
+                        self.hit(r.span, format!("refinement `{}`: a base that is not a scalar", r.name));
+                    }
                     self.ty(&r.base, r.span);
                     self.spec(&r.pred);
                 }

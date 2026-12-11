@@ -217,6 +217,19 @@ pub(crate) fn default_term(p: &Program, t: &Ty, span: Span) -> R<Term> {
     })
 }
 
+/// [0.2] The named refinements a type carries directly, base to outermost (`A = B where φ`
+/// with `B = T where ψ` gives `[B, A]`); empty for a type that is not refined.
+pub(crate) fn refinement_chain(p: &Program, t: &Ty, span: Span) -> R<Vec<TypeId>> {
+    let mut out = Vec::new();
+    let mut cur = t.clone();
+    while let Ty::Refined(id) = cur {
+        out.push(id);
+        cur = refine_def(p, id, span)?.base.clone();
+    }
+    out.reverse();
+    Ok(out)
+}
+
 /// A refinement predicate that a type has: a named refinement or `nat`'s `0 ≤ value`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pred {

@@ -53,6 +53,7 @@ enum V {
     B(bool),
     E(u32, Vec<V>),
     L(Vec<V>),
+    S(BTreeMap<String, V>),
 }
 
 /// `Int.toNat`, as a `usize`.
@@ -202,6 +203,18 @@ impl Cx {
                 B(acc)
             }
             Term::Unit => I(0.into()),
+            Term::StructLit(_, fs) => S(fs.iter().map(|(f, x)| (f.clone(), self.ev(x, env))).collect()),
+            Term::Proj(e, f) => match self.ev(e, env) {
+                S(fs) => fs.get(f).cloned().unwrap_or_else(|| panic!("no field {f}")),
+                other => panic!("projection of {other:?}"),
+            },
+            Term::StructUpdate(e, f, x) => match self.ev(e, env) {
+                S(mut fs) => {
+                    fs.insert(f.clone(), self.ev(x, env));
+                    S(fs)
+                }
+                other => panic!("update of {other:?}"),
+            },
             Term::ListLit(_, xs) => L(xs.iter().map(|x| self.ev(x, env)).collect()),
             other => panic!("unsupported term {other:?}"),
         }
@@ -243,6 +256,29 @@ impl Cx {
                         }
                     }
                     vs
+                }
+                Carrier::Named { name, .. } if p.types.iter().any(|t| matches!(t, TypeDef::Struct(st) if &st.name.name == name)) => {
+                    let sd = p
+                        .types
+                        .iter()
+                        .find_map(|t| match t {
+                            TypeDef::Struct(st) if &st.name.name == name => Some(st),
+                            _ => None,
+                        })
+                        .expect("a struct carrier");
+                    let mut vs = vec![BTreeMap::new()];
+                    for fd in &sd.fields {
+                        let mut next = Vec::new();
+                        for m in &vs {
+                            for n in self.ints.clone() {
+                                let mut m2: BTreeMap<String, V> = m.clone();
+                                m2.insert(format!("f_{}", fd.name), V::I(n.into()));
+                                next.push(m2);
+                            }
+                        }
+                        vs = next;
+                    }
+                    vs.into_iter().map(V::S).collect()
                 }
                 Carrier::Named { name, .. } => {
                     let e = p
@@ -939,4 +975,117 @@ fn spawn_raises_the_callee_preconditions() {
         assert_eq!(pre.class, Class::Precondition);
         assert_eq!(Cx::new(&p).counterexample(&p, &pre.goal).is_none(), valid, "{}", pre.id);
     }
+}
+
+// -------------------------------------------------------------------------------------------
+// §9.4 refinements of aggregates
+
+/// `struct Point { x: i32, y: i32 }` and `type Pos = Point where self.x > 0`.
+fn point_types(pb: &mut ProgramBuilder) -> (TypeId, TypeId) {
+    let i32t = Ty::Int(IntTy::I32);
+    let point = pb.add_struct("main", "Point", &[("x", i32t.clone()), ("y", i32t.clone())], true);
+    let pred = s_gt(s_lift(s_field(s_self(Ty::Struct(point)), 0, i32t)), s_int(0));
+    (point, pb.add_refine("main", "Pos", Ty::Struct(point), pred))
+}
+
+/// `fn set(p: &mut Pos, v: i32) [requires v > 0] { p.x = v }`.
+fn store_below(guarded: bool) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let (_, pos) = point_types(&mut pb);
+    let mut f = FnBuilder::new("main", "set", Ty::Unit);
+    let pv = f.param("p", Ty::Refined(pos), ParamMode::RefMut);
+    let v = f.param("v", Ty::Int(IntTy::I32), ParamMode::Value);
+    if guarded {
+        let pre = s_gt(s_lift(f.var(v)), s_int(0));
+        f.requires(pre);
+    }
+    pb.add_fn(f.finish(vec![assign(pl_field(pv, &[0]), copy(v)), ret_unit()]));
+    pb.finish()
+}
+
+/// `fn lend(q: &mut Pos) { setx(&mut q.x) }` with `fn setx(x: &mut i32) [ensures *x > 0]`.
+fn write_back_below(guarded: bool) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let (_, pos) = point_types(&mut pb);
+    let mut g = FnBuilder::new("main", "setx", Ty::Unit);
+    let x = g.param("x", Ty::Int(IntTy::I32), ParamMode::RefMut);
+    if guarded {
+        let post = s_gt(s_lift(g.var(x)), s_int(0));
+        g.ensures(post);
+    }
+    let setx = pb.add_fn(g.finish(vec![assign(pl(x), cint(1, IntTy::I32)), ret_unit()]));
+    let mut f = FnBuilder::new("main", "lend", Ty::Unit);
+    let q = f.param("q", Ty::Refined(pos), ParamMode::RefMut);
+    pb.add_fn(f.finish(vec![call(None, setx, vec![Arg::Mut(pl_field(q, &[0]))]), ret_unit()]));
+    pb.finish()
+}
+
+/// `fn show(q: &Pos)` called as `show(&pt)` with `pt: &Point` [requires pt.x > 0], or with an
+/// exclusive loan at `&mut Pos`.
+fn loan_at_refined(guarded: bool, exclusive: bool) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let (point, pos) = point_types(&mut pb);
+    let mode = if exclusive { ParamMode::RefMut } else { ParamMode::Ref };
+    let mut g = FnBuilder::new("main", "show", Ty::Unit);
+    g.param("q", Ty::Refined(pos), mode);
+    let show = pb.add_fn(g.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "caller", Ty::Unit);
+    let pt = f.param("pt", Ty::Struct(point), mode);
+    if guarded {
+        let pre = s_gt(s_lift(s_field(f.var(pt), 0, Ty::Int(IntTy::I32))), s_int(0));
+        f.requires(pre);
+    }
+    let arg = if exclusive { Arg::Mut(pl(pt)) } else { Arg::Shared(pl(pt)) };
+    pb.add_fn(f.finish(vec![call(None, show, vec![arg]), ret_unit()]));
+    pb.finish()
+}
+
+fn refinement_goal_is(p: &Program, valid: bool) -> String {
+    let obs = ok(p);
+    let r = goal(&obs, Class::Refinement, 0);
+    let text = statements(p, &obs).goal(&r.id).unwrap().statement.clone();
+    let cex = Cx::new(p).counterexample(p, &r.goal);
+    assert_eq!(cex.is_none(), valid, "{text}
+{cex:?}");
+    text
+}
+
+#[test]
+fn stores_below_a_refined_root_raise_its_predicate() {
+    let p = store_below(true);
+    // A refinement of an aggregate is a 0.2 construct (ch. 03 §6.1).
+    assert!(crate::enumerate::admit(&p, Rules::V1).is_err());
+    let obs = ok(&p);
+    let r = goal(&obs, Class::Refinement, 0);
+    assert_eq!(r.site, Some(Site(0)));
+    assert!(r.description.contains("this store keeps `p#0` of type `main::Pos`"), "{}", r.description);
+    let text = refinement_goal_is(&p, true);
+    // The goal is on the updated root, before the root's `wf` is a fact.
+    assert!(text.trim_end().ends_with(".f_x > (0 : Int)"), "{text}");
+    assert_eq!(text.matches(".f_x > (0 : Int)").count(), 2, "{text}");
+    refinement_goal_is(&store_below(false), false);
+}
+
+#[test]
+fn write_backs_below_a_refined_root_raise_its_predicate() {
+    let p = write_back_below(true);
+    let obs = ok(&p);
+    let r = goal(&obs, Class::Refinement, 0);
+    assert_eq!(r.site, Some(Site(0)));
+    assert!(r.description.contains("write-back"), "{}", r.description);
+    refinement_goal_is(&p, true);
+    refinement_goal_is(&write_back_below(false), false);
+}
+
+#[test]
+fn loans_at_refined_formals_raise_the_missing_predicate() {
+    let p = loan_at_refined(true, false);
+    let obs = ok(&p);
+    let r = goal(&obs, Class::Refinement, 0);
+    assert!(r.description.contains("the loan of `pt#0` has type `main::Pos`"), "{}", r.description);
+    refinement_goal_is(&p, true);
+    refinement_goal_is(&loan_at_refined(false, false), false);
+    // D-39: only shared loans may strengthen.
+    let e = v2(&loan_at_refined(true, true)).unwrap_err();
+    assert!(e.message.contains("D-39"), "{e:?}");
 }

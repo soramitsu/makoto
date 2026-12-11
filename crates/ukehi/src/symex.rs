@@ -700,13 +700,18 @@ impl<'p> Exec<'p> {
     }
 
     fn place(&self, st: &State, pl: &Place, span: Span) -> R<(Term, Ty)> {
-        let mut t = st
+        let t = st
             .cur
             .get(pl.local.index())
             .and_then(|t| t.clone())
             .ok_or_else(|| shape(span, format!("place root `{}` is not initialized", self.local_name(pl.local))))?;
-        let mut ty = self.decl(pl.local, span)?.ty.clone();
-        let mut it = pl.proj.iter();
+        let ty = self.decl(pl.local, span)?.ty.clone();
+        self.project(st, t, ty, &pl.proj, span)
+    }
+
+    /// The component of the value `t` of type `ty` at `proj`, with its type.
+    fn project(&self, st: &State, mut t: Term, mut ty: Ty, proj: &[Proj], span: Span) -> R<(Term, Ty)> {
+        let mut it = proj.iter();
         while let Some(pr) = it.next() {
             match pr {
                 Proj::Field(i) => {
@@ -883,6 +888,7 @@ impl<'p> Exec<'p> {
                 let d = self.alloc(&mut st, place.local, &format!("assigned at s{}", s.site.0), span)?;
                 let origin = format!("s{}: assignment", s.site.0);
                 st.fact(eq(d.clone(), upd), origin.clone());
+                self.refined_prefixes(&mut st, &d, &root_ty, &[&place.proj[..]], key, span, place.local, "this store")?;
                 self.wf_fact(&mut st, &root_ty, &d, &origin, span)?;
                 Ok(Some(st))
             }
@@ -1278,6 +1284,34 @@ impl<'p> Exec<'p> {
         }
         // 1b. [0.2] Disjointness of the loans on one root (ch. 04 §9.3).
         self.disjoint(st, &loans, key, span)?;
+        // [0.2] ch. 04 §9.4: a loan at a formal of a refined type raises the predicates the
+        // place's type lacks, on the snapshot; only shared loans may do so (D-39).
+        if f.intrinsic != Some(Intrinsic::PrintStr) {
+            let mut ai = 0usize;
+            for prm in f.params.iter().filter(|x| x.mode != ParamMode::Ghost) {
+                let a = &args[ai];
+                ai += 1;
+                let pl = match a {
+                    Arg::Shared(pl) | Arg::Mut(pl) => pl,
+                    _ => continue,
+                };
+                let formal_ty = f.locals[prm.local.index()].ty.clone();
+                let (_, place_ty) = self.loan_read(st, pl, span)?;
+                let missing = missing_preds(p, &place_ty, &formal_ty, span)?;
+                if missing.is_empty() {
+                    continue;
+                }
+                if matches!(a, Arg::Mut(_)) {
+                    return Err(shape(span, "an exclusive loan at a formal with a refinement its place lacks (D-39)"));
+                }
+                let v = snap[prm.local.index()].clone().ok_or_else(|| shape(span, "unbound formal"))?;
+                for q in missing {
+                    let claim = pred_claim(p, q, &v, span)?;
+                    let what = format!("the loan of `{}` has type `{}`", pretty::place(p, self.locals, pl), pretty::ty(p, &formal_ty));
+                    self.raise(st, key, Class::Refinement, span, what, None, claim);
+                }
+            }
+        }
         let cenv = Env { cur: snap.clone(), old: snap.clone(), ..Env::default() };
         // 2. Entry obligations, from the facts before the call only.
         for (j, req) in f.requires.iter().enumerate() {
@@ -1413,9 +1447,57 @@ impl<'p> Exec<'p> {
                 st.fact(eq(new_versions[&pl.local].clone(), upd), format!("{origin}: write-back"));
             }
         }
+        // [0.2] ch. 04 §9.4: a write-back into a component below a refined root raises the
+        // root's predicates on the new version, for each written root in formal order.
+        let mut seen_roots = BTreeSet::new();
+        for (_, place) in &mut_args {
+            let Some(pl) = place else { continue };
+            if pl.proj.is_empty() || !seen_roots.insert(pl.local) {
+                continue;
+            }
+            let root_ty = self.decl(pl.local, span)?.ty.clone();
+            let paths: Vec<&[Proj]> = mut_args.iter().filter_map(|(_, q)| *q).filter(|q| q.local == pl.local).map(|q| &q.proj[..]).collect();
+            let v = new_versions[&pl.local].clone();
+            self.refined_prefixes(st, &v, &root_ty, &paths, key, span, pl.local, "the write-back of this call")?;
+            // As after a store, the root's `wf` is a fact only after its goals. A root of a
+            // type without a refinement keeps the 0.1 facts (its components' `wf` follows
+            // from the `cw`s), so 0.1 programs keep their goals.
+            if matches!(root_ty, Ty::Refined(_)) {
+                self.wf_fact(st, &root_ty, &v, &format!("{origin}: write-back"), span)?;
+            }
+        }
         // 6. Destination.
         if let (Some(d), Some(cr)) = (dst, &cr) {
             st.fact(eq(new_versions[&d].clone(), cr.var()), format!("{origin}: destination"));
+        }
+        Ok(())
+    }
+
+    /// [0.2] ch. 04 §9.4: after stores into the components at `paths` below the root `v` of
+    /// type `ty`, the predicate of each refined type on the paths from the root to the stored
+    /// components (the components themselves excluded: the stored value has the component's
+    /// type), evaluated on the updated value: each prefix once, deepest first and the root
+    /// last, ties in path order, each type's chain base to outermost.
+    #[allow(clippy::too_many_arguments)]
+    fn refined_prefixes(&mut self, st: &mut State, v: &Term, ty: &Ty, paths: &[&[Proj]], key: Key, span: Span, root: LocalId, at: &str) -> R<()> {
+        let p = self.p;
+        let mut prefixes: Vec<&[Proj]> = Vec::new();
+        for path in paths {
+            for k in (0..path.len()).rev() {
+                if !prefixes.contains(&&path[..k]) {
+                    prefixes.push(&path[..k]);
+                }
+            }
+        }
+        prefixes.sort_by_key(|x| std::cmp::Reverse(x.len()));
+        for pre in prefixes {
+            let (t, cty) = self.project(st, v.clone(), ty.clone(), pre, span)?;
+            for rid in refinement_chain(p, &cty, span)? {
+                let claim = pred_claim(p, Pred::Named(rid), &t, span)?;
+                let place = Place { local: root, proj: pre.to_vec() };
+                let what = format!("{at} keeps `{}` of type `{}`", pretty::place(p, self.locals, &place), pretty::ty(p, &Ty::Refined(rid)));
+                self.raise(st, key, Class::Refinement, span, what, None, claim);
+            }
         }
         Ok(())
     }
