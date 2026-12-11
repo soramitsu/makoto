@@ -704,3 +704,5 @@ fn finish(env: &mut Env, loaded: &load::Loaded, program: Program, parts: Rest, o
 
 #[cfg(test)]
 mod language_tests;
+#[cfg(test)]
+mod tests_02;
