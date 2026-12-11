@@ -1,0 +1,81 @@
+// std::hash: `Hash`, keyed by a SipHash-1-3 key (plan §1.9), with impls for the integer
+// types and `bool`. `String` and `Vec<u8>` implement it in their own modules.
+//
+// The trait names the hash of a value by a spec function, so a hash table's lookup is
+// correct for any impl: equal keys (structural `==`) have equal `hash_spec` because it is
+// a function. Quality (collision resistance under a secret key) is a property of
+// SipHash, not something proved here.
+//
+// Hash flooding: `HashMap::new()` uses the fixed key `FIXED_KEY` so that it needs neither
+// allocation nor the `rand` effect (the L13 `kvstore` package assumes this signature). A
+// service whose keys an attacker chooses builds its maps with `HashMap::with_key(k)` and a
+// key from `random_key()`.
+//
+// Waiting on: F2a traits (L3). The kernels it uses (`std::sip`) are checked today.
+
+use sip::SipKey;
+use sip::sip13;
+use sip::sip13_u64;
+use sip::sip13_u128;
+
+pub trait Hash {
+    spec fn hash_spec(k: SipKey, x: Self) -> u64;
+
+    fn hash(&self, k: &SipKey) -> u64
+        ensures result == Self::hash_spec(*k, *self);
+}
+
+/// The key of `HashMap::new()`: public, so not a defence against chosen keys.
+pub const FIXED_KEY: SipKey = SipKey { k0: 0x0706050403020100, k1: 0x0f0e0d0c0b0a0908 };
+
+/// A key from the OS entropy source, or the negative error code of `os_random`.
+pub fn random_key() -> Result<SipKey, i64>
+    uses rand
+    ensures true;
+
+impl Hash for u8 { spec fn hash_spec(k: SipKey, x: u8) -> u64 { sip13_u64(k, x as u64) } fn hash(&self, k: &SipKey) -> u64; }
+impl Hash for u16 { spec fn hash_spec(k: SipKey, x: u16) -> u64 { sip13_u64(k, x as u64) } fn hash(&self, k: &SipKey) -> u64; }
+impl Hash for u32 { spec fn hash_spec(k: SipKey, x: u32) -> u64 { sip13_u64(k, x as u64) } fn hash(&self, k: &SipKey) -> u64; }
+impl Hash for u64 { spec fn hash_spec(k: SipKey, x: u64) -> u64 { sip13_u64(k, x) } fn hash(&self, k: &SipKey) -> u64; }
+impl Hash for usize { spec fn hash_spec(k: SipKey, x: usize) -> u64 { sip13_u64(k, x as u64) } fn hash(&self, k: &SipKey) -> u64; }
+impl Hash for i8 { spec fn hash_spec(k: SipKey, x: i8) -> u64 { sip13_u64(k, x as% u64) } fn hash(&self, k: &SipKey) -> u64; }
+impl Hash for i16 { spec fn hash_spec(k: SipKey, x: i16) -> u64 { sip13_u64(k, x as% u64) } fn hash(&self, k: &SipKey) -> u64; }
+impl Hash for i32 { spec fn hash_spec(k: SipKey, x: i32) -> u64 { sip13_u64(k, x as% u64) } fn hash(&self, k: &SipKey) -> u64; }
+impl Hash for i64 { spec fn hash_spec(k: SipKey, x: i64) -> u64 { sip13_u64(k, x as% u64) } fn hash(&self, k: &SipKey) -> u64; }
+impl Hash for bool { spec fn hash_spec(k: SipKey, x: bool) -> u64 { sip13_u64(k, if x { 1 } else { 0 }) } fn hash(&self, k: &SipKey) -> u64; }
+impl Hash for u128 {
+    spec fn hash_spec(k: SipKey, x: u128) -> u64 { sip13_u128(k, x as% u64, (x >> 64) as% u64) }
+    fn hash(&self, k: &SipKey) -> u64;
+}
+impl Hash for i128 {
+    spec fn hash_spec(k: SipKey, x: i128) -> u64 { sip13_u128(k, x as% u64, (x as% u128 >> 64) as% u64) }
+    fn hash(&self, k: &SipKey) -> u64;
+}
+
+example u64::hash(7u64, SipKey { k0: 0, k1: 0 }) == 7364705619221056123;
+example u64::hash(7u64, SipKey { k0: 1, k1: 2 }) != 7364705619221056123;
+example u8::hash(7u8, SipKey { k0: 0, k1: 0 }) == 7364705619221056123;
+example u8::hash(7u8, SipKey { k0: 1, k1: 2 }) != 7364705619221056123;
+example u32::hash(7u32, SipKey { k0: 1, k1: 2 }) == 2859619566211953181;
+example u32::hash(7u32, SipKey { k0: 0, k1: 0 }) != 2859619566211953181;
+example usize::hash(7usize, SipKey { k0: 1, k1: 2 }) == 2859619566211953181;
+example usize::hash(7usize, SipKey { k0: 0, k1: 0 }) != 2859619566211953181;
+example u16::hash(7u16, SipKey { k0: 1, k1: 2 }) == 2859619566211953181;
+example u16::hash(7u16, SipKey { k0: 0, k1: 0 }) != 2859619566211953181;
+example i64::hash(7i64, SipKey { k0: 1, k1: 2 }) == 2859619566211953181;
+example i64::hash(7i64, SipKey { k0: 0, k1: 0 }) != 2859619566211953181;
+example i8::hash(7i8, SipKey { k0: 1, k1: 2 }) == 2859619566211953181;
+example i8::hash(7i8, SipKey { k0: 0, k1: 0 }) != 2859619566211953181;
+example i16::hash(7i16, SipKey { k0: 1, k1: 2 }) == 2859619566211953181;
+example i16::hash(7i16, SipKey { k0: 0, k1: 0 }) != 2859619566211953181;
+example i32::hash(7i32, SipKey { k0: 1, k1: 2 }) == 2859619566211953181;
+example i32::hash(7i32, SipKey { k0: 0, k1: 0 }) != 2859619566211953181;
+example bool::hash(false, SipKey { k0: 0, k1: 0 }) == sip13_u64(SipKey { k0: 0, k1: 0 }, 0);
+example bool::hash(false, SipKey { k0: 0, k1: 0 }) != sip13_u64(SipKey { k0: 0, k1: 0 }, 1);
+example u128::hash(7u128, SipKey { k0: 0, k1: 0 }) == sip13_u128(SipKey { k0: 0, k1: 0 }, 7, 0);
+example u128::hash(7u128, SipKey { k0: 0, k1: 0 }) != sip13_u128(SipKey { k0: 0, k1: 0 }, 0, 7);
+example i128::hash(-1i128, SipKey { k0: 0, k1: 0 }) == sip13_u128(SipKey { k0: 0, k1: 0 }, 18446744073709551615, 18446744073709551615);
+example i128::hash(-1i128, SipKey { k0: 0, k1: 0 }) != sip13_u128(SipKey { k0: 0, k1: 0 }, 0, 0);
+// `random_key` reads entropy: an example would claim an outcome of the outside world. Its
+// contract is `ensures true` with a non-singleton carrier, so it has no negative example:
+// SPEC-QUESTION (05 §11.2) whether functions whose result is an input are exempt.

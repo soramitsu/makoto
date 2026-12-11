@@ -1,0 +1,166 @@
+// std::string: `String`, an owned UTF-8 byte string (01 §8.6, D-176), and the byte-wise
+// lexicographic order used for sorted maps with string keys.
+//
+// `String` is `struct String { bytes: Vec<u8> } invariant |s| utf8(s.bytes@)`. Its fields are
+// private to this module (02 §11.4), so only this module can break the invariant, and
+// every write below owes it back. `&String` and `&str` are lent wherever `&[u8]` is
+// expected (weakening, 01 §8.6). SPEC-QUESTION: lending `&String` where `&str` is expected
+// is not stated in 01 §8.6; `std` assumes it, with the `refinement` obligation discharged
+// from the invariant (04 §9.4).
+//
+// Waiting on: F2c struct invariants (L3); F3a `Vec`, drops (L4); F1d `&str` and literals
+// (L2); F2a traits (L3). Proofs: `utf8_concat` (utf8.proof.mkt) by induction over
+// `utf8_span` (L8 recursive-definition unfolding), list concat/subrange (L8).
+
+use utf8::utf8;
+use utf8::encoded_width;
+use utf8::scalar_width;
+use utf8::scalar_value;
+use sip::SipKey;
+use sip::sip13;
+use hash::Hash;
+
+pub struct String {
+    bytes: Vec<u8>,
+} invariant |s| utf8(s.bytes@)
+
+impl String {
+    pub spec fn view(&self) -> Seq<u8> {
+        self.bytes@
+    }
+
+    pub fn new() -> String
+        ensures result@ == Seq::empty();
+
+    pub fn try_with_capacity(n: usize) -> Result<String, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(s) => s@ == Seq::empty(),
+            Err(_) => true,
+        };
+
+    pub fn try_from(s: &str) -> Result<String, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(t) => t@ == s@,
+            Err(_) => true,
+        };
+
+    /// Takes ownership of `v` when it is UTF-8, and gives it back otherwise. No copy.
+    pub fn from_utf8(v: Vec<u8>) -> Result<String, Vec<u8>>
+        ensures match result {
+            Ok(s) => utf8(v@) && s@ == v@,
+            Err(w) => !utf8(v@) && w@ == v@,
+        };
+
+    pub fn into_bytes(self) -> Vec<u8>
+        ensures result@ == self@;
+
+    pub fn len(&self) -> usize
+        ensures result == self@.len();
+
+    pub fn is_empty(&self) -> bool
+        ensures result == (self@.len() == 0);
+
+    pub fn try_push_str(&mut self, s: &str) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(s@),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    /// Appends the UTF-8 encoding of the scalar value `cp`.
+    pub fn try_push_scalar(&mut self, cp: u32) -> Result<(), AllocError>
+        uses alloc
+        requires encoded_width(cp as int) > 0
+        ensures match result {
+            Ok(_) => self@.len() == old(*self)@.len() + encoded_width(cp as int)
+                && self@.subrange(0, old(*self)@.len()) == old(*self)@
+                && scalar_width(self@, old(*self)@.len()) == encoded_width(cp as int)
+                && scalar_value(self@, old(*self)@.len()) == cp,
+            Err(_) => self@ == old(*self)@,
+        };
+
+    pub fn clear(&mut self)
+        ensures self@ == Seq::empty();
+
+    /// Keeps the first `n` bytes, which must end on a scalar boundary.
+    pub fn truncate(&mut self, n: usize)
+        requires n <= self@.len() && utf8(self@.subrange(0, n))
+        ensures self@ == old(*self)@.subrange(0, n);
+}
+
+/// Byte-wise lexicographic order on `s[i..n]` and `t[i..n]`, then by length.
+pub spec fn lex_le_at(s: Seq<u8>, t: Seq<u8>, i: int, n: int) -> bool
+    requires 0 <= i && i <= n && n <= s.len() && n <= t.len()
+    decreases n - i
+{
+    if i == n {
+        s.len() <= t.len()
+    } else if s[i] != t[i] {
+        s[i] < t[i]
+    } else {
+        lex_le_at(s, t, i + 1, n)
+    }
+}
+
+/// Byte-wise lexicographic order (the order of Rust's `[u8]` and `str`).
+pub spec fn lex_le(s: Seq<u8>, t: Seq<u8>) -> bool {
+    lex_le_at(s, t, 0, if s.len() <= t.len() { s.len() } else { t.len() })
+}
+
+impl Eq for String {
+    fn eq(&self, other: &String) -> bool;
+}
+
+impl Ord for String {
+    spec fn le(a: String, b: String) -> bool {
+        lex_le(a@, b@)
+    }
+
+    fn cmp(&self, other: &String) -> Ordering;
+}
+
+impl Clone for String {
+    fn try_clone(&self) -> Result<String, AllocError>;
+}
+
+/// SipHash-1-3 of the bytes: equal strings hash equal (the only property `HashMap` uses).
+impl Hash for String {
+    spec fn hash_spec(k: SipKey, x: String) -> u64 {
+        sip13(k, x@)
+    }
+
+    fn hash(&self, k: &SipKey) -> u64;
+}
+
+example String::new() == "";
+example String::new() != "a";
+example String::try_from("ab") == Ok("ab");
+example String::try_from("ab") != Ok("ba");
+example String::from_utf8(b"ab") == Ok("ab");
+example String::from_utf8([0xc3]) != Ok("");
+example String::into_bytes("ab") == b"ab";
+example String::into_bytes("ab") != b"a";
+example String::len("ab") == 2;
+example String::len("ab") != 1;
+example String::is_empty("") == true;
+example String::is_empty("a") != true;
+example String::try_push_str("a" => "ab", "b") == Ok(());
+example String::try_push_str("a" => "a", "b") != Ok(());
+example String::try_push_scalar("a" => "a\u{e9}", 233) == Ok(());
+example String::try_push_scalar("a" => "a", 233) != Ok(());
+example String::clear("ab" => "");
+example String::clear("ab" => "a") != ();
+example String::truncate("ab" => "a", 1);
+example String::truncate("ab" => "ab", 1) != ();
+example String::eq("ab", "ab") == true;
+example String::eq("ab", "ba") != true;
+example String::cmp("ab", "b") == Ordering::Less;
+example String::cmp("b", "ab") != Ordering::Less;
+example String::try_clone("ab") == Ok("ab");
+example String::try_clone("ab") != Ok("a");
+example String::hash("", SipKey { k0: 0, k1: 0 }) == 15130871412783076140;
+example String::hash("", SipKey { k0: 0, k1: 0 }) != 0;
+// SPEC-QUESTION: string literals stand for `String` values in examples (02 §10.2 predates
+// `String`); `"a\u{e9}"` needs an escape form the 0.1 lexer may not have.

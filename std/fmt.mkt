@@ -1,0 +1,138 @@
+// std::fmt bodies. Digits are produced into a fixed local buffer from the least
+// significant end, then appended in one fallible step, so a failed append changes nothing.
+
+use digits::dec_digits;
+
+/// Writes the digits of `x` at the end of `buf` and returns where they start.
+fn digits_u128(x: u128, buf: &mut [u8; 40]) -> usize
+    ensures 1 <= result && result <= 40
+    ensures buf@.subrange(result as int, 40) == dec_digits(x as int)
+{
+    let mut j: usize = 40;
+    let mut y: u128 = x;
+    loop
+        invariant 1 <= j && j <= 40
+        invariant y > 0 || j == 40
+        invariant dec_digits(x as int) == if j == 40 { dec_digits(y as int) } else {
+            dec_digits(y as int).concat(buf@.subrange(j as int, 40)) }
+        decreases y
+    {
+        j = j - 1;
+        buf[j] = (48 + (y % 10) as u8) as u8;
+        y = y / 10;
+        if y == 0 {
+            break;
+        }
+    }
+    j
+}
+
+impl Writer {
+    pub fn new() -> Writer {
+        Writer { text: String::new() }
+    }
+
+    pub fn try_with_capacity(n: usize) -> Result<Writer, AllocError> {
+        let s: String = String::try_with_capacity(n)?;
+        Ok(Writer { text: s })
+    }
+
+    pub fn try_str(&mut self, s: &str) -> Result<(), AllocError> {
+        self.text.try_push_str(s)
+    }
+
+    pub fn try_bytes(&mut self, b: &[u8]) -> Result<(), AllocError> {
+        self.text.try_push_str(b)
+    }
+
+    pub fn try_u64(&mut self, x: u64) -> Result<(), AllocError> {
+        self.try_u128(x as u128)
+    }
+
+    pub fn try_i64(&mut self, x: i64) -> Result<(), AllocError> {
+        self.try_i128(x as i128)
+    }
+
+    pub fn try_u128(&mut self, x: u128) -> Result<(), AllocError> {
+        let mut buf: [u8; 40] = [0u8; 40];
+        let j: usize = digits_u128(x, &mut buf);
+        self.text.try_push_str(&buf[j..40])
+    }
+
+    pub fn try_i128(&mut self, x: i128) -> Result<(), AllocError> {
+        let mut buf: [u8; 40] = [0u8; 40];
+        // `|x|` fits `u128` for every `i128`, including the minimum.
+        let m: u128 = if x < 0 { ((x + 1) * -1) as u128 + 1 } else { x as u128 };
+        let mut j: usize = digits_u128(m, &mut buf);
+        if x < 0 {
+            j = j - 1;
+            buf[j] = 45;
+        }
+        self.text.try_push_str(&buf[j..40])
+    }
+
+    pub fn try_hex_u64(&mut self, x: u64, width: usize) -> Result<(), AllocError> {
+        let mut buf: [u8; 16] = [0u8; 16];
+        let mut j: usize = 16;
+        let mut y: u64 = x;
+        loop
+            invariant j <= 16
+            decreases j
+        {
+            j = j - 1;
+            let d: u8 = (y % 16) as u8;
+            buf[j] = if d < 10 { 48 + d } else { 87 + d };
+            y = y / 16;
+            if y == 0 && 16 - j >= width {
+                break;
+            }
+            if j == 0 {
+                break;
+            }
+        }
+        self.text.try_push_str(&buf[j..16])
+    }
+
+    pub fn try_fixed(&mut self, x: i128, scale: u32) -> Result<(), AllocError> {
+        let mut buf: [u8; 80] = [0u8; 80];
+        let neg: bool = x < 0;
+        let m: u128 = if neg { ((x + 1) * -1) as u128 + 1 } else { x as u128 };
+        let mut j: usize = 80;
+        let mut y: u128 = m;
+        let mut k: u32 = 0;
+        while k < scale
+            invariant k <= scale && j == 80 - k as usize
+            decreases scale - k
+        {
+            j = j - 1;
+            buf[j] = (48 + (y % 10) as u8) as u8;
+            y = y / 10;
+            k += 1;
+        }
+        if scale > 0 {
+            j = j - 1;
+            buf[j] = 46;
+        }
+        loop
+            invariant 1 <= j && j <= 80
+            decreases y
+        {
+            j = j - 1;
+            buf[j] = (48 + (y % 10) as u8) as u8;
+            y = y / 10;
+            if y == 0 {
+                break;
+            }
+        }
+        if neg {
+            j = j - 1;
+            buf[j] = 45;
+        }
+        self.text.try_push_str(&buf[j..80])
+    }
+
+    pub fn finish(self) -> String {
+        let Writer { text } = self;
+        text
+    }
+}

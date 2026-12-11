@@ -1,0 +1,97 @@
+// std::slice: eager algorithms over slices (plan §1.9): sorting, binary search, search,
+// copy and fill. No iterators: every operation runs to completion on the slice it is lent.
+//
+// Sortedness is stated in the adjacent form (plan L12 authoring rule), and laws of `Ord`
+// are used through explicit lemma calls. Permutation is stated by occurrence counts.
+//
+// Waiting on: F2a generics, traits (L3); F1b subslice loans for callers (L2). Proofs:
+// `sort`'s count preservation needs the swap/count lemmas below and list update reasoning
+// (L8); `binary_search` follows the L13 `sorted` acceptance package.
+
+use cmp::Ord;
+use cmp::Eq;
+use cmp::lt;
+use vec::seq_repeat;
+use intrinsics::seq_reverse;
+
+/// Adjacent elements are in order.
+pub spec fn sorted<T: Ord>(s: Seq<T>) -> bool {
+    forall |i in 0..s.len() - 1| T::le(s[i], s[i + 1])
+}
+
+/// The number of positions of `s[lo..hi]` holding `x`.
+pub spec fn count<T>(s: Seq<T>, x: T, lo: int, hi: int) -> int
+    requires 0 <= lo && lo <= hi && hi <= s.len()
+    decreases hi - lo
+{
+    if lo == hi { 0 } else { count(s, x, lo + 1, hi) + if s[lo] == x { 1 } else { 0 } }
+}
+
+/// `t` is a rearrangement of `s`.
+pub spec fn permutes<T>(s: Seq<T>, t: Seq<T>) -> bool {
+    s.len() == t.len() && forall |x: T| count(s, x, 0, s.len()) == count(t, x, 0, t.len())
+}
+
+/// Stable insertion sort.
+pub fn sort<T: Ord>(a: &mut [T])
+    ensures sorted(a@)
+    ensures permutes(old(a)@, a@);
+
+/// `Ok(i)` with `a[i] == *x`, or `Err(i)` with every element before `i` smaller and every
+/// element from `i` on larger (so `i` is where `x` would be inserted).
+pub fn binary_search<T: Ord>(a: &[T], x: &T) -> Result<usize, usize>
+    requires sorted(a@)
+    ensures match result {
+        Ok(i) => i < a@.len() && a@[i] == *x,
+        Err(i) => i <= a@.len()
+            && (forall |k in 0..i| lt(a@[k], *x))
+            && (forall |k in i..a@.len()| lt(*x, a@[k])),
+    };
+
+pub fn contains<T: Eq>(a: &[T], x: &T) -> bool
+    ensures result == (exists |k in 0..a@.len()| a@[k] == *x);
+
+pub fn position<T: Eq>(a: &[T], x: &T) -> Option<usize>
+    ensures match result {
+        Some(i) => i < a@.len() && a@[i] == *x && (forall |k in 0..i| a@[k] != *x),
+        None => forall |k in 0..a@.len()| a@[k] != *x,
+    };
+
+pub fn copy_from<T: Copy>(dst: &mut [T], src: &[T])
+    requires dst@.len() == src@.len()
+    ensures dst@ == src@;
+
+pub fn fill<T: Copy>(a: &mut [T], x: T)
+    ensures a@ == seq_repeat(x, a@.len());
+
+pub fn reverse<T>(a: &mut [T])
+    ensures a@ == seq_reverse(old(a)@);
+
+pub fn starts_with(a: &[u8], p: &[u8]) -> bool
+    ensures result == (p@.len() <= a@.len() && a@.subrange(0, p@.len()) == p@);
+
+pub fn ends_with(a: &[u8], p: &[u8]) -> bool
+    ensures result == (p@.len() <= a@.len() && a@.subrange(a@.len() - p@.len(), a@.len()) == p@);
+
+example sort([3u64, 1u64, 2u64] => [1u64, 2u64, 3u64]);
+example sort([3u64, 1u64, 2u64] => [3u64, 1u64, 2u64]) != ();
+example sort([2u8, 2u8, 1u8] => [1u8, 2u8, 2u8]);
+example sort([2u8, 2u8, 1u8] => [1u8, 1u8, 2u8]) != ();
+example binary_search([1u64, 3u64, 5u64], 3u64) == Ok(1);
+example binary_search([1u64, 3u64, 5u64], 4u64) != Ok(1);
+example binary_search([1u8, 3u8, 5u8], 4u8) == Err(2);
+example binary_search([1u8, 3u8, 5u8], 4u8) != Err(1);
+example contains([1u8, 2u8], 2u8) == true;
+example contains([1u8, 2u8], 3u8) != true;
+example position([1u64, 2u64, 2u64], 2u64) == Some(1);
+example position([1u64, 2u64, 2u64], 2u64) != Some(2);
+example copy_from([0u8, 0u8] => [1u8, 2u8], [1u8, 2u8]);
+example copy_from([0u8, 0u8] => [0u8, 0u8], [1u8, 2u8]) != ();
+example fill([0u8, 0u8] => [7u8, 7u8], 7u8);
+example fill([0u8, 0u8] => [7u8, 0u8], 7u8) != ();
+example reverse([1u8, 2u8] => [2u8, 1u8]);
+example reverse([1u8, 2u8] => [1u8, 2u8]) != ();
+example starts_with(b"GET /", b"GET") == true;
+example starts_with(b"GET /", b"POST") != true;
+example ends_with(b"a\r\n", b"\r\n") == true;
+example ends_with(b"a\n", b"\r\n") != true;

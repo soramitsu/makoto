@@ -1,0 +1,168 @@
+// std::fmt: `Writer`, which builds text into a `String` with fallible appends (01 §8.6,
+// D-176: no `format!`). Integers print as minimal base-10 ASCII with a leading `-` for
+// negatives (the `print_int` convention of 01 §6.4), hex is lower case, and fixed-point
+// decimals print an exact scaled integer (Q-13: no floats).
+//
+// Every append either extends the text by exactly the stated bytes or returns
+// `Err(AllocError {})` and leaves the text unchanged.
+//
+// Waiting on: F2c invariants and F3a `Vec` through `String` (L3, L4); F1c `u128` / `i128`
+// (L2, L10a; McCormick bounds are not needed: only division and remainder by constants,
+// L8); F1d `&str` arguments (L2).
+
+use utf8::utf8;
+use digits::dec_digits;
+
+/// `-` then the digits of `|x|` for negative `x`, else the digits of `x`.
+pub spec fn signed_digits(x: int) -> Seq<u8> {
+    if x < 0 { Seq::empty().push(45u8).concat(dec_digits(-x)) } else { dec_digits(x) }
+}
+
+/// Lower-case hex digits of `x >= 0`, most significant first, left padded with `0` to at
+/// least `width` digits (`0` with width 0 is `"0"`).
+pub spec fn hex_digits(x: int, width: int) -> Seq<u8>
+    requires x >= 0
+    decreases x + width
+{
+    if x < 16 && width <= 1 {
+        Seq::empty().push(if x < 10 { (48 + x) as u8 } else { (87 + x) as u8 })
+    } else {
+        hex_digits(x / 16, width - 1)
+            .push(if x % 16 < 10 { (48 + x % 16) as u8 } else { (87 + x % 16) as u8 })
+    }
+}
+
+/// `x / 10^scale` written with exactly `scale` fractional digits: `-12.05` for
+/// `(-1205, 2)`, `0.07` for `(7, 2)`, `12` for `(12, 0)`.
+pub spec fn fixed_digits(x: int, scale: int) -> Seq<u8>
+    requires scale >= 0
+{
+    let m = if x < 0 { -x } else { x };
+    let p = pow10(scale);
+    let sign = if x < 0 { Seq::empty().push(45u8) } else { Seq::empty() };
+    if scale == 0 {
+        sign.concat(dec_digits(m))
+    } else {
+        sign.concat(dec_digits(m / p)).push(46u8).concat(padded_digits(m % p, scale))
+    }
+}
+
+pub spec fn pow10(n: int) -> int
+    requires n >= 0
+    decreases n
+{
+    if n == 0 { 1 } else { 10 * pow10(n - 1) }
+}
+
+/// The digits of `x` left padded with `0` to exactly `width` (requires `x < 10^width`).
+pub spec fn padded_digits(x: int, width: int) -> Seq<u8>
+    requires x >= 0 && width >= 0
+    decreases width
+{
+    if width == 0 { Seq::empty() } else { padded_digits(x / 10, width - 1).push((48 + x % 10) as u8) }
+}
+
+pub struct Writer {
+    text: String,
+}
+
+impl Writer {
+    pub spec fn view(&self) -> Seq<u8> {
+        self.text@
+    }
+
+    pub fn new() -> Writer
+        ensures result@ == Seq::empty();
+
+    pub fn try_with_capacity(n: usize) -> Result<Writer, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(w) => w@ == Seq::empty(),
+            Err(_) => true,
+        };
+
+    pub fn try_str(&mut self, s: &str) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(s@),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    pub fn try_bytes(&mut self, b: &[u8]) -> Result<(), AllocError>
+        uses alloc
+        requires utf8(b@)
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(b@),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    pub fn try_u64(&mut self, x: u64) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(dec_digits(x as int)),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    pub fn try_i64(&mut self, x: i64) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(signed_digits(x as int)),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    pub fn try_u128(&mut self, x: u128) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(dec_digits(x as int)),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    pub fn try_i128(&mut self, x: i128) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(signed_digits(x as int)),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    pub fn try_hex_u64(&mut self, x: u64, width: usize) -> Result<(), AllocError>
+        uses alloc
+        requires width <= 16
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(hex_digits(x as int, width as int)),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    pub fn try_fixed(&mut self, x: i128, scale: u32) -> Result<(), AllocError>
+        uses alloc
+        requires scale <= 38
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(fixed_digits(x as int, scale as int)),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    pub fn finish(self) -> String
+        ensures result@ == self@;
+}
+
+example Writer::new() == "";
+example Writer::new() != "0";
+example Writer::try_with_capacity(8) == Ok("");
+example Writer::try_with_capacity(8) != Ok("0");
+example Writer::try_str("a" => "ab", "b") == Ok(());
+example Writer::try_str("a" => "a", "b") != Ok(());
+example Writer::try_bytes("a" => "ab", b"b") == Ok(());
+example Writer::try_bytes("a" => "ba", b"b") != Ok(());
+example Writer::try_u64("" => "1844", 1844) == Ok(());
+example Writer::try_u64("" => "184", 1844) != Ok(());
+example Writer::try_i64("" => "-5", -5) == Ok(());
+example Writer::try_i64("" => "5", -5) != Ok(());
+example Writer::try_u128("" => "340282366920938463463374607431768211455", 340282366920938463463374607431768211455) == Ok(());
+example Writer::try_u128("" => "0", 1) != Ok(());
+example Writer::try_i128("" => "-170141183460469231731687303715884105728", -170141183460469231731687303715884105728) == Ok(());
+example Writer::try_i128("" => "1", -1) != Ok(());
+example Writer::try_hex_u64("" => "00ff", 255, 4) == Ok(());
+example Writer::try_hex_u64("" => "ff", 255, 4) != Ok(());
+example Writer::try_fixed("" => "-12.05", -1205, 2) == Ok(());
+example Writer::try_fixed("" => "0.7", 7, 2) != Ok(());
+example Writer::finish("ab") == "ab";
+example Writer::finish("ab") != "a";
