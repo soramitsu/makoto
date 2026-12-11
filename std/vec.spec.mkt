@@ -1,0 +1,231 @@
+// std::vec: the methods of `Vec<T>` over the heap intrinsics (01 §8.9, plan §1.9).
+//
+// In specifications a `Vec<T>` is the sequence `v@: Seq<T>` together with `capacity(v)`,
+// with `len <= capacity` (02 §11.1, 04 §9.2). Every contract below is an equation over
+// `push`, `concat`, `update` and `subrange` of the views (plan L12 authoring rule: no `∀`
+// in a frame fact). Allocating methods return `Err(AllocError {})` and leave the vector
+// unchanged on failure (D-173). An element moved into a failing call is dropped.
+//
+// `len()` is built in for `Vec` as for slices (01 §8.9); indexing `v[i]` reads an element,
+// and `&mut v[i]` lends one (01 §8.10).
+//
+// Waiting on: F2a generics and generic impls (L3); F3a `Vec`, drops (L4); F1a `match`,
+// payload enums (L2); F1b element loans for `set` / `replace` (L2). Proofs: list
+// set/splice length and read-over-write (L8, plan §4.4 row "Vec, String, Box").
+
+use intrinsics::seq_reverse;
+
+/// `x` occurs in `s`.
+pub spec fn seq_contains<T>(s: Seq<T>, x: T) -> bool {
+    exists |i in 0..s.len()| s[i] == x
+}
+
+/// `n` copies of `x`. Countdown recursion with step 1 (A3 §1).
+pub spec fn seq_repeat<T>(x: T, n: int) -> Seq<T>
+    decreases n
+{
+    if n <= 0 { Seq::empty() } else { seq_repeat(x, n - 1).push(x) }
+}
+
+impl<T> Vec<T> {
+    pub fn new() -> Vec<T>
+        ensures result@ == Seq::empty()
+        ensures capacity(result) == 0;
+
+    pub fn try_with_capacity(n: usize) -> Result<Vec<T>, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(v) => v@ == Seq::empty() && capacity(v) >= n,
+            Err(_) => true,
+        };
+
+    pub fn is_empty(&self) -> bool
+        ensures result == (self@.len() == 0);
+
+    pub fn capacity(&self) -> usize
+        ensures result == capacity(*self);
+
+    pub fn try_reserve(&mut self, n: usize) -> Result<(), AllocError>
+        uses alloc
+        ensures self@ == old(*self)@
+        ensures match result {
+            Ok(_) => capacity(*self) >= old(*self)@.len() + n,
+            Err(_) => capacity(*self) == capacity(old(*self)),
+        };
+
+    pub fn try_push(&mut self, x: T) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.push(x),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    /// `push` when the caller has reserved room (after `try_reserve` or
+    /// `try_with_capacity`). Never allocates.
+    pub fn push_within_capacity(&mut self, x: T)
+        requires self@.len() < capacity(*self)
+        ensures self@ == old(*self)@.push(x)
+        ensures capacity(*self) == capacity(old(*self));
+
+    pub fn pop(&mut self) -> Option<T>
+        ensures old(*self)@.len() == 0 ==> result == None && self@ == old(*self)@
+        ensures old(*self)@.len() > 0
+            ==> result == Some(old(*self)@[old(*self)@.len() - 1])
+                && self@ == old(*self)@.subrange(0, old(*self)@.len() - 1);
+
+    pub fn try_insert(&mut self, i: usize, x: T) -> Result<(), AllocError>
+        uses alloc
+        requires i <= self@.len()
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.subrange(0, i).push(x)
+                .concat(old(*self)@.subrange(i, old(*self)@.len())),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    pub fn remove(&mut self, i: usize) -> T
+        requires i < self@.len()
+        ensures result == old(*self)@[i]
+        ensures self@ == old(*self)@.subrange(0, i)
+            .concat(old(*self)@.subrange(i + 1, old(*self)@.len()));
+
+    pub fn swap_remove(&mut self, i: usize) -> T
+        requires i < self@.len()
+        ensures result == old(*self)@[i]
+        ensures self@ == old(*self)@.update(i, old(*self)@[old(*self)@.len() - 1])
+            .subrange(0, old(*self)@.len() - 1);
+
+    pub fn truncate(&mut self, n: usize)
+        ensures n < old(*self)@.len() ==> self@ == old(*self)@.subrange(0, n)
+        ensures n >= old(*self)@.len() ==> self@ == old(*self)@
+        ensures capacity(*self) == capacity(old(*self));
+
+    pub fn clear(&mut self)
+        ensures self@ == Seq::empty()
+        ensures capacity(*self) == capacity(old(*self));
+
+    pub fn swap(&mut self, i: usize, j: usize)
+        requires i < self@.len() && j < self@.len()
+        ensures self@ == old(*self)@.update(i, old(*self)@[j]).update(j, old(*self)@[i]);
+
+    pub fn reverse(&mut self)
+        ensures self@ == seq_reverse(old(*self)@);
+
+    /// Overwrites element `i`; the old element is dropped.
+    pub fn set(&mut self, i: usize, x: T)
+        requires i < self@.len()
+        ensures self@ == old(*self)@.update(i, x);
+
+    /// Overwrites element `i` and returns the old element.
+    pub fn replace(&mut self, i: usize, x: T) -> T
+        requires i < self@.len()
+        ensures result == old(*self)@[i]
+        ensures self@ == old(*self)@.update(i, x);
+
+    /// Moves every element of `other` to the end of `self`.
+    pub fn try_append(&mut self, other: &mut Vec<T>) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(old(*other)@) && other@ == Seq::empty(),
+            Err(_) => self@ == old(*self)@ && other@ == old(*other)@,
+        };
+}
+
+impl<T: Copy> Vec<T> {
+    pub fn get(&self, i: usize) -> Option<T>
+        ensures i < self@.len() ==> result == Some(self@[i])
+        ensures i >= self@.len() ==> result == None;
+
+    pub fn last(&self) -> Option<T>
+        ensures self@.len() == 0 ==> result == None
+        ensures self@.len() > 0 ==> result == Some(self@[self@.len() - 1]);
+
+    pub fn try_extend_from_slice(&mut self, s: &[T]) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(s@),
+            Err(_) => self@ == old(*self)@,
+        };
+
+    pub fn try_from_slice(s: &[T]) -> Result<Vec<T>, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(v) => v@ == s@,
+            Err(_) => true,
+        };
+
+    pub fn try_filled(x: T, n: usize) -> Result<Vec<T>, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(v) => v@ == seq_repeat(x, n),
+            Err(_) => true,
+        };
+}
+
+impl<T: Eq> Vec<T> {
+    pub fn contains(&self, x: &T) -> bool
+        ensures result == seq_contains(self@, *x);
+}
+
+impl<T: Eq> Eq for Vec<T> {
+    fn eq(&self, other: &Vec<T>) -> bool;
+}
+
+impl<T: Clone> Clone for Vec<T> {
+    fn try_clone(&self) -> Result<Vec<T>, AllocError>;
+}
+
+// Examples at `u8` and `u64` (two instances, plan L12 gate). A `Vec` argument or outcome is
+// written as an array literal for its `Seq` view. SPEC-QUESTION: how an example states a
+// capacity (02 §10.2 predates `capacity(v)`); the examples below avoid stating one except
+// through `try_with_capacity`, whose outcome capacity is left to the contract.
+example Vec::<u8>::new() == [];
+example Vec::<u8>::new() != [0u8];
+example Vec::<u8>::try_with_capacity(4) == Ok([]);
+example Vec::<u8>::try_with_capacity(4) != Ok([0u8]);
+example Vec::is_empty([0u8; 0]) == true;
+example Vec::is_empty([1u8]) != true;
+example Vec::try_push([1u8] => [1u8, 2u8], 2u8) == Ok(());
+example Vec::try_push([1u8] => [1u8], 2u8) != Ok(());
+example Vec::try_push([1u64] => [1u64], 2u64) == Err(AllocError {});
+example Vec::try_push([1u64] => [2u64], 2u64) != Err(AllocError {});
+example Vec::pop([1u8, 2u8] => [1u8]) == Some(2u8);
+example Vec::pop([1u8, 2u8] => [1u8]) != Some(1u8);
+example Vec::pop([0u64; 0] => [0u64; 0]) == None;
+example Vec::try_insert([1u8, 3u8] => [1u8, 2u8, 3u8], 1, 2u8) == Ok(());
+example Vec::try_insert([1u8, 3u8] => [2u8, 1u8, 3u8], 1, 2u8) != Ok(());
+example Vec::remove([1u8, 2u8, 3u8] => [1u8, 3u8], 1) == 2u8;
+example Vec::remove([1u8, 2u8, 3u8] => [1u8, 2u8], 1) != 2u8;
+example Vec::swap_remove([1u8, 2u8, 3u8] => [1u8, 3u8], 1) == 2u8;
+example Vec::swap_remove([1u8, 2u8, 3u8] => [1u8, 2u8], 1) != 2u8;
+example Vec::truncate([1u8, 2u8, 3u8] => [1u8], 1);
+example Vec::truncate([1u8, 2u8, 3u8] => [1u8, 2u8], 1) != ();
+example Vec::clear([1u8, 2u8] => [0u8; 0]);
+example Vec::clear([1u8, 2u8] => [1u8]) != ();
+example Vec::swap([1u8, 2u8, 3u8] => [3u8, 2u8, 1u8], 0, 2);
+example Vec::swap([1u8, 2u8, 3u8] => [1u8, 2u8, 3u8], 0, 2) != ();
+example Vec::reverse([1u8, 2u8, 3u8] => [3u8, 2u8, 1u8]);
+example Vec::reverse([1u8, 2u8, 3u8] => [1u8, 2u8, 3u8]) != ();
+example Vec::set([1u8, 2u8] => [1u8, 9u8], 1, 9u8);
+example Vec::set([1u8, 2u8] => [1u8, 2u8], 1, 9u8) != ();
+example Vec::replace([1u8, 2u8] => [1u8, 9u8], 1, 9u8) == 2u8;
+example Vec::replace([1u8, 2u8] => [1u8, 9u8], 1, 9u8) != 9u8;
+example Vec::try_append([1u8] => [1u8, 2u8, 3u8], [2u8, 3u8] => [0u8; 0]) == Ok(());
+example Vec::try_append([1u8] => [1u8, 2u8, 3u8], [2u8, 3u8] => [2u8, 3u8]) != Ok(());
+example Vec::get([5u8, 6u8], 1) == Some(6u8);
+example Vec::get([5u8, 6u8], 2) != Some(6u8);
+example Vec::last([5u64, 6u64]) == Some(6u64);
+example Vec::last([5u64, 6u64]) != Some(5u64);
+example Vec::try_extend_from_slice([1u8] => [1u8, 2u8], [2u8]) == Ok(());
+example Vec::try_extend_from_slice([1u8] => [1u8], [2u8]) != Ok(());
+example Vec::<u8>::try_from_slice([1u8, 2u8]) == Ok([1u8, 2u8]);
+example Vec::<u8>::try_from_slice([1u8, 2u8]) != Ok([2u8, 1u8]);
+example Vec::<u8>::try_filled(7u8, 2) == Ok([7u8, 7u8]);
+example Vec::<u8>::try_filled(7u8, 2) != Ok([7u8]);
+example Vec::contains([1u8, 2u8], 2u8) == true;
+example Vec::contains([1u8, 2u8], 3u8) != true;
+example Vec::<u8>::eq([1u8, 2u8], [1u8, 2u8]) == true;
+example Vec::<u8>::eq([1u8, 2u8], [2u8, 1u8]) != true;
+example Vec::<u64>::try_clone([1u64, 2u64]) == Ok([1u64, 2u64]);
+example Vec::<u64>::try_clone([1u64, 2u64]) != Ok([1u64]);
+// `capacity`, `try_reserve` and `push_within_capacity` state capacities; their examples
+// wait on the SPEC-QUESTION above (std/WAITING.md).

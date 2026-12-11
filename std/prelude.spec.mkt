@@ -1,0 +1,194 @@
+// std::prelude: `Result`, `Ordering`, `AllocError`, the `Result` spec functions of 02 §11.2,
+// and the inherent methods of `Option` and `Result`.
+//
+// Names imported into every module of every 0.2 package (request to L3/L11, plan §1.9):
+// `Result`, `Ok`, `Err`, `Ordering`, `AllocError`, `String` (std::string), the traits `Eq`,
+// `Ord` (std::cmp), `Clone` (std::clone), `Default` (std::default), `From`, `Into`
+// (std::convert), and the spec functions `is_ok`, `is_err`, `unwrap_spec`, `err_spec`,
+// `utf8` (std::utf8). `Option`, `Vec`, `Box`, `Shared`, `Mutex`, `Atomic`, `Task` and the
+// intrinsic functions are built in.
+//
+// Layout convention of `std` (SPEC-QUESTION, raised also by L13 in examples/0.2/sorted):
+// 02 §10.1 lists the items of a spec file but not `trait` or `impl`. `std` splits each impl
+// by item kind, keeping the rule that spec items live in spec files and proofs in proof
+// files: trait declarations, and an impl's spec functions and method contract declarations
+// (bodiless `fn`s), go in an `impl` block in `m.spec.mkt`; the method bodies in an `impl`
+// block with the same header in `m.mkt`; the lemma proofs in one in `m.proof.mkt`. The
+// three blocks are one impl (coherence counts it once). Request to L1/L3: accept this, or
+// tell L12 the layout to use instead.
+//
+// Waiting on: F1a payload enums, `match` with bindings, methods (L1, L2); F2a generics (L3);
+// F2b closures for `map` / `and_then` (L3).
+
+/// `Ok(T)` or `Err(E)` (01 §8.3). Copy when both are Copy. `?` propagates `Err` through
+/// `From` (01 §8.4, std::convert).
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+/// The result of `Ord::cmp` (02 §11.3).
+#[derive(Copy, Clone, Eq)]
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+/// Allocation failed (D-173). Every allocating `std` operation returns it instead of
+/// aborting.
+///
+/// SPEC-QUESTION (to L1 and the owner): the L13 acceptance packages write the value as the
+/// bare path `AllocError` (`Err(AllocError)`), which needs unit-struct syntax (`struct
+/// AllocError;`); 01 §8.2 has none. Until it does, the value is `AllocError {}`.
+#[derive(Copy, Clone, Eq)]
+pub struct AllocError {}
+
+// ---------------------------------------------------------------------------------------
+// Spec functions of 02 §11.2: total; outside their domain they denote a fixed value that no
+// specification may rely on (02 §5). The `Err` / `Ok` arm below is unreachable under the
+// `requires`; `Seq::empty()[0]` is that fixed value of type `T` (02 §2).
+
+pub spec fn is_ok<T, E>(r: Result<T, E>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+pub spec fn is_err<T, E>(r: Result<T, E>) -> bool {
+    !is_ok(r)
+}
+
+pub spec fn unwrap_spec<T, E>(r: Result<T, E>) -> T
+    requires is_ok(r)
+{
+    match r {
+        Ok(x) => x,
+        Err(_) => Seq::empty()[0],
+    }
+}
+
+pub spec fn err_spec<T, E>(r: Result<T, E>) -> E
+    requires is_err(r)
+{
+    match r {
+        Ok(_) => Seq::empty()[0],
+        Err(e) => e,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// `Option<T>` (built in). SPEC-QUESTION: 01 §8.5 allows inherent impls only for types of the
+// same package; `std` is taken to be the package of the built-in types.
+
+impl<T> Option<T> {
+    pub fn is_some(&self) -> bool
+        ensures result == (*self != None);
+
+    pub fn is_none(&self) -> bool
+        ensures result == (*self == None);
+
+    pub fn unwrap_or(self, d: T) -> T
+        ensures match self {
+            Some(x) => result == x,
+            None => result == d,
+        };
+
+    pub fn take(&mut self) -> Option<T>
+        ensures result == old(*self)
+        ensures *self == None;
+
+    pub fn replace(&mut self, x: T) -> Option<T>
+        ensures result == old(*self)
+        ensures *self == Some(x);
+
+    pub fn ok_or<E>(self, e: E) -> Result<T, E>
+        ensures match self {
+            Some(x) => result == Ok(x),
+            None => result == Err(e),
+        };
+
+    /// The closure's own contract applies at its call in each instance (D-166).
+    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Option<U>
+        ensures (result == None) == (self == None);
+
+    pub fn and_then<U, F: FnOnce(T) -> Option<U>>(self, f: F) -> Option<U>
+        ensures self == None ==> result == None;
+}
+
+example Option::is_some(Some(3u8)) == true;
+example Option::is_some(None::<u8>) != true;
+example Option::is_none(None::<u8>) == true;
+example Option::is_none(Some(3u8)) != true;
+example Option::unwrap_or(Some(3u8), 7u8) == 3u8;
+example Option::unwrap_or(None::<u8>, 7u8) != 3u8;
+example Option::take(Some(3u8) => None) == Some(3u8);
+example Option::take(Some(3u8) => Some(3u8)) != Some(3u8);
+example Option::replace(None::<u8> => Some(4u8), 4u8) == None;
+example Option::replace(Some(1u8) => Some(4u8), 4u8) != None;
+example Option::ok_or(Some(3u8), AllocError {}) == Ok(3u8);
+example Option::ok_or(None::<u8>, AllocError {}) != Ok(3u8);
+
+// ---------------------------------------------------------------------------------------
+
+impl<T, E> Result<T, E> {
+    pub fn is_ok(&self) -> bool
+        ensures result == is_ok(*self);
+
+    pub fn is_err(&self) -> bool
+        ensures result == is_err(*self);
+
+    pub fn ok(self) -> Option<T>
+        ensures match self {
+            Ok(x) => result == Some(x),
+            Err(_) => result == None,
+        };
+
+    pub fn err(self) -> Option<E>
+        ensures match self {
+            Ok(_) => result == None,
+            Err(e) => result == Some(e),
+        };
+
+    pub fn unwrap_or(self, d: T) -> T
+        ensures match self {
+            Ok(x) => result == x,
+            Err(_) => result == d,
+        };
+
+    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Result<U, E>
+        ensures is_ok(result) == is_ok(self)
+        ensures match self {
+            Ok(_) => true,
+            Err(e) => result == Err(e),
+        };
+
+    pub fn map_err<G, F: FnOnce(E) -> G>(self, f: F) -> Result<T, G>
+        ensures is_ok(result) == is_ok(self)
+        ensures match self {
+            Ok(x) => result == Ok(x),
+            Err(_) => true,
+        };
+
+    pub fn and_then<U, F: FnOnce(T) -> Result<U, E>>(self, f: F) -> Result<U, E>
+        ensures match self {
+            Ok(_) => true,
+            Err(e) => result == Err(e),
+        };
+}
+
+example Result::is_ok(Ok::<u8, AllocError>(1u8)) == true;
+example Result::is_ok(Err::<u8, AllocError>(AllocError {})) != true;
+example Result::is_err(Err::<u8, AllocError>(AllocError {})) == true;
+example Result::is_err(Ok::<u8, AllocError>(1u8)) != true;
+example Result::ok(Ok::<u8, AllocError>(1u8)) == Some(1u8);
+example Result::ok(Err::<u8, AllocError>(AllocError {})) != Some(1u8);
+example Result::err(Err::<u8, u8>(2u8)) == Some(2u8);
+example Result::err(Ok::<u8, u8>(1u8)) != Some(1u8);
+example Result::unwrap_or(Ok::<u8, AllocError>(1u8), 9u8) == 1u8;
+example Result::unwrap_or(Err::<u8, AllocError>(AllocError {}), 9u8) != 1u8;
+// `map`, `map_err`, `and_then` take a function value: their examples are in
+// std/check/src/main.mkt, at closures of known contract (02 §11.6), because an example's
+// arguments are constant spec expressions and a spec cannot denote a function value
+// (02 §11.1). SPEC-QUESTION: 05 §11.2 minima for functions with a function-typed parameter.
