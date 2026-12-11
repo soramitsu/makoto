@@ -593,6 +593,18 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 };
                 Ok(sp(k, Ty::Bool, span))
             }
+            ExprKind::Tuple(_)
+            | ExprKind::TupleField { .. }
+            | ExprKind::MethodCall(_)
+            | ExprKind::Try(_)
+            | ExprKind::Closure(_)
+            | ExprKind::Deref(_)
+            | ExprKind::View(_)
+            | ExprKind::Subslice { .. } => {
+                let (code, msg) = crate::node_beyond_0_1(crate::Beyond::Expr(&e.kind));
+                self.err(code, span, msg);
+                Err(())
+            }
         }
     }
 

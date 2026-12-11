@@ -24,6 +24,10 @@ pub enum TokenKind {
     Kw(Kw),
     /// A well-formed integer literal.
     Int(IntToken),
+    /// `'ident` in a label position (ch. 01 §8.1): after `break` or `continue`, or before `:`
+    /// at the start of a statement. Every other `'ident` is a lifetime, reported (`E0227`) and
+    /// lexed as [`TokenKind::Error`]. Holds the name without the quote.
+    Label(String),
     /// A well-formed string literal.
     Str(StrToken),
     /// A fixed byte array literal, including its contiguous `b` prefix.
@@ -83,6 +87,7 @@ keywords! {
     Underscore = "_",
     Break = "break", Continue = "continue", Extern = "extern", For = "for", Impl = "impl",
     Loop = "loop", Partial = "partial", Trait = "trait", Trusted = "trusted",
+    Move = "move", SelfType = "Self",
     Isize = "isize", I128 = "i128", U128 = "u128", Char = "char", Str = "str",
     F32 = "f32", F64 = "f64",
 }
@@ -115,11 +120,11 @@ puncts! {
     AndAnd = "&&", OrOr = "||", EqEq = "==", Ne = "!=", Le = "<=", Ge = ">=",
     PlusAssign = "+=", MinusAssign = "-=", StarAssign = "*=", SlashAssign = "/=",
     PercentAssign = "%=", AndAssign = "&=", OrAssign = "|=", CaretAssign = "^=",
-    Arrow = "->", FatArrow = "=>", DotDot = "..", ColonColon = "::",
+    Arrow = "->", FatArrow = "=>", DotDotEq = "..=", DotDot = "..", ColonColon = "::",
     Plus = "+", Minus = "-", Star = "*", Slash = "/", Percent = "%", And = "&", Or = "|",
     Caret = "^", Bang = "!", Lt = "<", Gt = ">", Eq = "=", Dot = ".", Comma = ",",
     Semi = ";", Colon = ":", LParen = "(", RParen = ")", LBracket = "[", RBracket = "]",
-    LBrace = "{", RBrace = "}", Hash = "#",
+    LBrace = "{", RBrace = "}", Hash = "#", Question = "?", At = "@",
     AsWrap = "as%",
 }
 
@@ -151,6 +156,7 @@ const PUNCT_TABLE: &[Punct] = &[
     Punct::CaretAssign,
     Punct::Arrow,
     Punct::FatArrow,
+    Punct::DotDotEq,
     Punct::DotDot,
     Punct::ColonColon,
     Punct::Plus,
@@ -176,6 +182,8 @@ const PUNCT_TABLE: &[Punct] = &[
     Punct::LBrace,
     Punct::RBrace,
     Punct::Hash,
+    Punct::Question,
+    Punct::At,
 ];
 
 /// A comment. Its text is `&src[lo..hi]`; a line comment's span excludes the line ending.
@@ -216,6 +224,7 @@ pub fn lex(file: FileId, src: &str) -> Lexed {
     };
     lx.prescan();
     lx.run();
+    lx.classify_quotes();
     lx.out
 }
 
@@ -247,7 +256,7 @@ impl<'s> Lexer<'s> {
     }
 
     fn unsupported(&mut self, u: Unsupported, lo: usize, hi: usize) {
-        self.error(u.code(), lo, hi, u.message());
+        self.error(u.code(), lo, hi, crate::profile::refusal(u));
     }
 
     /// NUL bytes and bare carriage returns are errors wherever they occur, comments and
@@ -364,8 +373,11 @@ impl<'s> Lexer<'s> {
         let start = self.pos;
         self.eat_word_chars();
         let run = &src[start..self.pos];
-        // `1.5`, `1.5e-3`: a decimal run followed by `.` and a digit is a float literal.
-        if run.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+        // `1.5`, `1.5e-3`: a decimal run followed by `.` and a digit is a float literal, except
+        // right after a `.`: `t.0.1` is two tuple field accesses (ch. 01 §8.2 `Postfix`).
+        let after_dot = matches!(self.out.tokens.last(), Some(Token { kind: TokenKind::Punct(Punct::Dot), .. }));
+        if !after_dot
+            && run.bytes().all(|b| b.is_ascii_digit() || b == b'_')
             && self.byte(0) == Some(b'.')
             && self.byte(1).is_some_and(|b| b.is_ascii_digit())
         {
@@ -478,7 +490,8 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// `'x'` (a character literal) or `'a` (a lifetime): both outside 0.1.
+    /// `'x'` (a character literal, outside the profile) or `'a` (a label or a lifetime, told
+    /// apart by [`Lexer::classify_quotes`]).
     fn quote(&mut self) {
         let start = self.pos;
         let rest = &self.src[start + 1..];
@@ -498,10 +511,39 @@ impl<'s> Lexer<'s> {
             _ => {
                 self.pos = start + 1;
                 self.eat_word_chars();
-                self.unsupported(Unsupported::Lifetimes, start, self.pos);
+                let name = self.src[start + 1..self.pos].to_string();
+                self.push(TokenKind::Label(name), start, self.pos);
+                return;
             }
         }
         self.push(TokenKind::Error, start, self.pos);
+    }
+
+    /// Keep `'ident` as a [`TokenKind::Label`] only where ch. 01 §8.1 allows a label: after
+    /// `break` or `continue`, or followed by `:` at the start of a statement (after `{`, `}`,
+    /// `;` or at the start of the text). The parser refuses a label definition before anything
+    /// but `loop`, `while` or `for` (`E0234`). Everything else is a lifetime (`E0227`).
+    fn classify_quotes(&mut self) {
+        for i in 0..self.out.tokens.len() {
+            if !matches!(self.out.tokens[i].kind, TokenKind::Label(_)) {
+                continue;
+            }
+            let prev = i.checked_sub(1).map(|j| &self.out.tokens[j].kind);
+            let next = self.out.tokens.get(i + 1).map(|t| &t.kind);
+            let reference = matches!(prev, Some(TokenKind::Kw(Kw::Break | Kw::Continue)));
+            let definition = matches!(next, Some(TokenKind::Punct(Punct::Colon)))
+                && matches!(
+                    prev,
+                    None | Some(TokenKind::Punct(
+                        Punct::LBrace | Punct::RBrace | Punct::Semi | Punct::RBracket
+                    ))
+                );
+            if !(reference || definition) {
+                let (lo, hi) = (self.out.tokens[i].span.lo as usize, self.out.tokens[i].span.hi as usize);
+                self.unsupported(Unsupported::Lifetimes, lo, hi);
+                self.out.tokens[i].kind = TokenKind::Error;
+            }
+        }
     }
 
     fn non_ascii(&mut self) {
@@ -605,7 +647,7 @@ fn parse_int_literal(text: &str) -> Result<IntToken, IntError> {
             Some(t) => Some(t),
             None => {
                 return Err(match s {
-                    "isize" | "i128" | "u128" => IntError::Unsupported(Unsupported::WideIntegers),
+                    "isize" => IntError::Unsupported(Unsupported::WideIntegers),
                     "f32" | "f64" => IntError::Unsupported(Unsupported::FloatingPoint),
                     _ => IntError::Malformed(format!("unknown suffix `{s}`")),
                 })
@@ -691,7 +733,10 @@ mod tests {
             assert_eq!(codes(bad), vec![codes::MALFORMED_INT], "{bad}");
             assert_eq!(kinds(bad), vec![TokenKind::Error, TokenKind::Eof], "{bad}");
         }
-        assert_eq!(codes("5i128"), vec!["E0218"]);
+        // 0.2: `u128` and `i128` are integer types; `isize` stays excluded.
+        assert!(codes("5i128 7u128").is_empty());
+        assert_eq!(codes("5isize"), vec!["E0218"]);
+        assert_eq!(lex(FileId(0), "1isize").diags.iter().next().unwrap().message, "not supported in 0.2: `isize`");
         assert_eq!(codes("1.5"), vec!["E0217"]);
         assert_eq!(codes("2f64"), vec!["E0217"]);
     }
@@ -752,6 +797,45 @@ mod tests {
         assert_eq!(codes("'a"), vec!["E0227"]);
         // Comments and strings may contain any Unicode text.
         assert!(codes("// café ✓\n\"✓\"").is_empty());
+    }
+
+    #[test]
+    fn labels_lifetimes_and_tuple_indices() {
+        let labels = |s: &str| -> Vec<String> {
+            kinds(s)
+                .into_iter()
+                .filter_map(|t| match t {
+                    TokenKind::Label(n) => Some(n),
+                    _ => None,
+                })
+                .collect()
+        };
+        // A label stands before `:` at the start of a statement, or after `break`/`continue`.
+        assert_eq!(labels("'outer: loop { break 'outer; continue 'outer; }"), ["outer", "outer", "outer"]);
+        assert_eq!(labels("{ 'a: while x {} } 'b: for i in v {} #[unroll] 'c: while y {}"), ["a", "b", "c"]);
+        assert!(codes("'outer: loop { break 'outer; }").is_empty());
+        // Everywhere else a quote and a word is a lifetime.
+        for s in ["fn f<'a>()", "&'a u8", "T: 'static", "x = 'a;", "f('a: u8)"] {
+            assert!(codes(s).iter().all(|c| c == "E0227") && !codes(s).is_empty(), "{s}");
+            assert!(labels(s).is_empty(), "{s}");
+        }
+        assert_eq!(lex(FileId(0), "&'a u8").diags.iter().next().unwrap().message, "not supported in 0.2: lifetimes");
+        // `t.0.1` is two tuple fields, not a float; `1.5` still is one.
+        assert_eq!(
+            kinds("t.0.1").iter().map(|k| matches!(k, TokenKind::Int(_))).collect::<Vec<_>>(),
+            [false, false, true, false, true, false]
+        );
+        assert!(codes("t.0.1").is_empty());
+        assert_eq!(codes("x = 1.5"), vec!["E0217"]);
+        // New punctuation.
+        let p: Vec<_> = kinds("a..=b c? v@ d..e")
+            .into_iter()
+            .filter_map(|t| match t {
+                TokenKind::Punct(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(p, ["..=", "?", "@", ".."]);
     }
 
     #[test]

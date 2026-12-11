@@ -14,8 +14,8 @@
 //! trailing commas in vertical lists) and no other line breaking.
 //!
 //! Before returning, the result is checked: it must lex to the same tokens (modulo trailing
-//! commas and the splitting of `>>`/`>=` that close type arguments), parse to the same tree,
-//! and carry the same comments. If not, Misogi refuses with [`codes::FORMATTER_INTERNAL`]
+//! commas, the splitting of `>>`/`>=` that close type arguments, and `||` against `| |` in a
+//! closure without parameters), parse to the same tree, and carry the same comments. If not, Misogi refuses with [`codes::FORMATTER_INTERNAL`]
 //! rather than produce a changed program.
 
 use crate::ast::*;
@@ -76,8 +76,8 @@ fn verify(file: FileId, source: &str, parsed: &parser::Parsed, out: &str) -> Res
     Ok(())
 }
 
-/// Non-trivia token texts with `>>`, `>=`, `>>=` split into characters and trailing commas
-/// (a `,` directly before a closing bracket) removed.
+/// Non-trivia token texts with `>>`, `>=`, `>>=` and `||` split into characters and trailing
+/// commas (a `,` directly before a closing bracket, `>` included) removed.
 fn token_texts<'a>(src: &'a str, toks: &[Token]) -> Vec<&'a str> {
     let mut v = Vec::new();
     for t in toks {
@@ -88,12 +88,13 @@ fn token_texts<'a>(src: &'a str, toks: &[Token]) -> Vec<&'a str> {
             ">>" => v.extend([">", ">"]),
             ">=" => v.extend([">", "="]),
             ">>=" => v.extend([">", ">", "="]),
+            "||" => v.extend(["|", "|"]),
             s => v.push(s),
         }
     }
     let mut out = Vec::with_capacity(v.len());
     for (i, s) in v.iter().enumerate() {
-        if *s == "," && matches!(v.get(i + 1), Some(&")" | &"]" | &"}")) {
+        if *s == "," && matches!(v.get(i + 1), Some(&")" | &"]" | &"}" | &">")) {
             continue;
         }
         out.push(*s);
@@ -620,9 +621,13 @@ impl<'a> Printer<'a> {
         }
         match &it.kind {
             ItemKind::Fn(f) => {
+                if f.partial.is_some() {
+                    self.tok("partial");
+                    self.space();
+                }
                 self.tok("fn");
                 self.space();
-                self.signature(&f.name, &f.params, f.ret.as_ref());
+                self.signature(&f.name, &f.generics, &f.self_param, &f.params, f.ret.as_ref());
                 self.clauses(&f.clauses);
                 match &f.body {
                     Some(b) => {
@@ -637,26 +642,34 @@ impl<'a> Printer<'a> {
                 self.space();
                 self.tok("fn");
                 self.space();
-                self.signature(&f.name, &f.params, Some(&f.ret));
+                self.signature(&f.name, &f.generics, &f.self_param, &f.params, Some(&f.ret));
                 self.clauses(&f.clauses);
-                self.before_body(&f.clauses);
-                match &f.body.expr.kind {
-                    ExprKind::Block(b) => self.body_block(b),
-                    _ => self.fail("spec fn body is not a block".to_string()),
+                match f.body.as_ref().map(|b| &b.expr.kind) {
+                    Some(ExprKind::Block(b)) => {
+                        self.before_body(&f.clauses);
+                        self.body_block(b);
+                    }
+                    Some(_) => self.fail("spec fn body is not a block".to_string()),
+                    None => self.tok(";"),
                 }
             }
             ItemKind::Lemma(l) => {
                 self.tok("lemma");
                 self.space();
-                self.signature(&l.name, &l.params, None);
+                self.signature(&l.name, &l.generics, &l.self_param, &l.params, None);
                 self.clauses(&l.clauses);
-                self.before_body(&l.clauses);
-                self.proof_block(&l.body);
+                match &l.body {
+                    Some(b) => {
+                        self.before_body(&l.clauses);
+                        self.proof_block(b);
+                    }
+                    None => self.tok(";"),
+                }
             }
             ItemKind::Axiom(a) => {
                 self.tok("axiom");
                 self.space();
-                self.signature(&a.name, &a.params, None);
+                self.signature(&a.name, &a.generics, &None, &a.params, None);
                 self.clauses(&a.clauses);
                 self.tok(";");
             }
@@ -664,26 +677,48 @@ impl<'a> Printer<'a> {
                 self.tok("struct");
                 self.space();
                 self.tok(&s.name.name);
+                self.generics(&s.generics);
+                if let Some(ts) = &s.tuple {
+                    self.list("(", ")", ts, true, |p, t| p.ty(t));
+                    self.tok(";");
+                    return;
+                }
                 self.space();
                 self.vertical(&s.fields, |p, f, last| {
-                    if f.vis.is_pub() {
-                        p.tok("pub");
-                        p.space();
-                    }
-                    p.tok(&f.name.name);
-                    p.tok(":");
-                    p.space();
-                    p.ty(&f.ty);
+                    p.field_decl(f);
                     p.vertical_comma(last);
                 });
+                if let Some(inv) = &s.invariant {
+                    self.space();
+                    self.open_group();
+                    self.tok("invariant");
+                    self.space();
+                    self.tok("|");
+                    self.tok(&inv.binder.name);
+                    self.tok("|");
+                    self.open_nest();
+                    self.line();
+                    self.expr(&inv.pred.expr);
+                    self.close();
+                    self.close();
+                }
             }
             ItemKind::Enum(e) => {
                 self.tok("enum");
                 self.space();
                 self.tok(&e.name.name);
+                self.generics(&e.generics);
                 self.space();
                 self.vertical(&e.variants, |p, v, last| {
-                    p.tok(&v.name);
+                    p.tok(&v.name.name);
+                    match &v.fields {
+                        VariantFields::Unit => {}
+                        VariantFields::Tuple(ts) => p.list("(", ")", ts, true, |p, t| p.ty(t)),
+                        VariantFields::Named(fs) => {
+                            p.space();
+                            p.brace_list(fs, false, |p, f| p.field_decl(f), |_| {});
+                        }
+                    }
                     p.vertical_comma(last);
                 });
             }
@@ -691,6 +726,7 @@ impl<'a> Printer<'a> {
                 self.tok("type");
                 self.space();
                 self.tok(&t.name.name);
+                self.generics(&t.generics);
                 self.space();
                 self.tok("=");
                 self.space();
@@ -701,7 +737,35 @@ impl<'a> Printer<'a> {
                     self.space();
                     self.expr(&r.expr);
                 }
+                self.clauses(&t.clauses);
                 self.tok(";");
+            }
+            ItemKind::Trait(t) => {
+                self.tok("trait");
+                self.space();
+                self.tok(&t.name.name);
+                self.generics(&t.generics);
+                if !t.bounds.is_empty() {
+                    self.tok(":");
+                    self.space();
+                    self.bounds(&t.bounds);
+                }
+                self.space();
+                self.vertical(&t.items, |p, it, _| p.item(it));
+            }
+            ItemKind::Impl(i) => {
+                self.tok("impl");
+                self.generics(&i.generics);
+                self.space();
+                if let Some(tr) = &i.trait_ref {
+                    self.trait_ref(tr);
+                    self.space();
+                    self.tok("for");
+                    self.space();
+                }
+                self.ty(&i.self_ty);
+                self.space();
+                self.vertical(&i.items, |p, it, _| p.item(it));
             }
             ItemKind::Const(c) => {
                 self.tok("const");
@@ -779,17 +843,160 @@ impl<'a> Printer<'a> {
         self.tok("}");
     }
 
-    fn signature(&mut self, name: &Ident, params: &[Param], ret: Option<&Type>) {
-        self.tok(&name.name);
-        self.list("(", ")", params, true, |p, x| {
-            if x.ghost.is_some() {
-                p.tok("ghost");
-                p.space();
+    fn field_decl(&mut self, f: &FieldDecl) {
+        if f.vis.is_pub() {
+            self.tok("pub");
+            self.space();
+        }
+        self.tok(&f.name.name);
+        self.tok(":");
+        self.space();
+        self.ty(&f.ty);
+    }
+
+    /// `{ a, b, tail }` flat when it fits, else one element per line with a trailing comma
+    /// after the last element (none after the `tail`, a struct literal's `..base` or a
+    /// pattern's `..`, which prints itself); `{}` when empty.
+    fn brace_list<T>(
+        &mut self,
+        items: &[T],
+        has_tail: bool,
+        mut f: impl FnMut(&mut Self, &T),
+        tail: impl FnOnce(&mut Self),
+    ) {
+        self.tok("{");
+        if items.is_empty() && !has_tail && !self.has_pending_comments() {
+            self.tok("}");
+            return;
+        }
+        self.open_group();
+        self.open_nest();
+        self.line();
+        for (i, x) in items.iter().enumerate() {
+            if i > 0 {
+                self.tok(",");
+                self.line();
             }
-            p.tok(&x.name.name);
-            p.tok(":");
-            p.space();
-            p.ty(&x.ty);
+            f(self, x);
+        }
+        if has_tail {
+            if !items.is_empty() {
+                self.tok(",");
+                self.line();
+            }
+            tail(self);
+        } else if !items.is_empty() {
+            self.push(Doc::IfBreak(","));
+            if self.at(",") {
+                self.skip_comma();
+            }
+        }
+        self.dangling_comments(!items.is_empty() || has_tail);
+        self.close();
+        self.line();
+        self.close();
+        self.tok("}");
+    }
+
+    fn generics(&mut self, g: &Option<Generics>) {
+        let Some(g) = g else { return };
+        self.list("<", ">", &g.params, true, |p, gp| match &gp.kind {
+            GenericParamKind::Type { name, bounds } => {
+                p.tok(&name.name);
+                if !bounds.is_empty() {
+                    p.tok(":");
+                    p.space();
+                    p.bounds(bounds);
+                }
+            }
+            GenericParamKind::Const { name } => {
+                p.tok("const");
+                p.space();
+                p.tok(&name.name);
+                p.tok(":");
+                p.space();
+                p.tok("usize");
+            }
+        });
+    }
+
+    fn bounds(&mut self, bs: &[Bound]) {
+        for (i, b) in bs.iter().enumerate() {
+            if i > 0 {
+                self.space();
+                self.tok("+");
+                self.space();
+            }
+            match &b.kind {
+                BoundKind::Trait(tr) => self.trait_ref(tr),
+                BoundKind::Fn { kind, params, ret } => {
+                    self.tok(kind.as_str());
+                    self.list("(", ")", params, false, |p, t| p.ty(t));
+                    if let Some(r) = ret {
+                        self.space();
+                        self.tok("->");
+                        self.space();
+                        self.ty(r);
+                    }
+                }
+            }
+        }
+    }
+
+    fn trait_ref(&mut self, tr: &TraitRef) {
+        self.path(&tr.path);
+        if let Some(a) = &tr.args {
+            self.generic_args(a);
+        }
+    }
+
+    fn generic_args(&mut self, a: &GenericArgs) {
+        self.list("<", ">", &a.args, true, |p, x| match x {
+            GenericArg::Type(t) => p.ty(t),
+            GenericArg::Const(e) => p.expr(e),
+        });
+    }
+
+    fn self_param(&mut self, s: &SelfParam) {
+        match s.kind {
+            SelfKind::Value => {}
+            SelfKind::Ref => self.tok("&"),
+            SelfKind::RefMut => {
+                self.tok("&");
+                self.tok("mut");
+                self.space();
+            }
+        }
+        self.tok("self");
+    }
+
+    fn signature(
+        &mut self,
+        name: &Ident,
+        generics: &Option<Generics>,
+        self_param: &Option<SelfParam>,
+        params: &[Param],
+        ret: Option<&Type>,
+    ) {
+        enum P<'x> {
+            Receiver(&'x SelfParam),
+            Param(&'x Param),
+        }
+        self.tok(&name.name);
+        self.generics(generics);
+        let all: Vec<P> = self_param.iter().map(P::Receiver).chain(params.iter().map(P::Param)).collect();
+        self.list("(", ")", &all, true, |p, x| match x {
+            P::Receiver(s) => p.self_param(s),
+            P::Param(x) => {
+                if x.ghost.is_some() {
+                    p.tok("ghost");
+                    p.space();
+                }
+                p.tok(&x.name.name);
+                p.tok(":");
+                p.space();
+                p.ty(&x.ty);
+            }
         });
         if let Some(r) = ret {
             self.space();
@@ -837,6 +1044,15 @@ impl<'a> Printer<'a> {
                         }
                         self.tok(&e.name);
                     }
+                }
+                ClauseKind::Writes { buf, lo, hi } => {
+                    // Like a subslice: `writes out[a..b]`.
+                    self.tok(&buf.name);
+                    self.tok("[");
+                    self.expr(&lo.expr);
+                    self.tok("..");
+                    self.expr(&hi.expr);
+                    self.tok("]");
                 }
             }
         }
@@ -894,7 +1110,70 @@ impl<'a> Printer<'a> {
                 self.ty(x);
                 self.tok(">");
             }
+            TypeKind::Tuple(xs) => self.list("(", ")", xs, true, |p, x| p.ty(x)),
+            TypeKind::Instance { path, args } => {
+                self.path(path);
+                self.generic_args(args);
+            }
+            TypeKind::Fn(f) => {
+                if f.partial.is_some() {
+                    self.tok("partial");
+                    self.space();
+                }
+                self.tok("fn");
+                self.list("(", ")", &f.params, true, |p, x| {
+                    if let Some(n) = &x.name {
+                        p.tok(&n.name);
+                        p.tok(":");
+                        p.space();
+                    }
+                    p.ty(&x.ty);
+                });
+                if let Some(r) = &f.ret {
+                    self.space();
+                    self.tok("->");
+                    self.space();
+                    self.ty(r);
+                }
+            }
+            TypeKind::SelfType => self.tok("Self"),
+            TypeKind::Str => self.tok("str"),
         }
+    }
+
+    fn label_def(&mut self, l: &Option<Label>) {
+        if let Some(l) = l {
+            self.tok(&format!("'{}", l.name));
+            self.tok(":");
+            self.space();
+        }
+    }
+
+    /// `let Pattern =` of `if let` and `while let`.
+    fn let_condition(&mut self, p: Option<&Pattern>) {
+        if let Some(p) = p {
+            self.tok("let");
+            self.space();
+            self.pattern(p);
+            self.space();
+            self.tok("=");
+            self.space();
+        }
+    }
+
+    fn args(&mut self, args: &[Arg]) {
+        self.list("(", ")", args, true, |p, a| {
+            match a.borrow {
+                Some(BorrowKind::Shared) => p.tok("&"),
+                Some(BorrowKind::Mut) => {
+                    p.tok("&");
+                    p.tok("mut");
+                    p.space();
+                }
+                None => {}
+            }
+            p.expr(&a.expr);
+        });
     }
 
     // ---- blocks and statements ------------------------------------------------------------
@@ -1005,12 +1284,82 @@ impl<'a> Printer<'a> {
                     self.tok("]");
                     self.hardline();
                 }
+                self.label_def(&w.label);
                 self.tok("while");
                 self.space();
+                self.let_condition(w.let_pattern.as_deref());
                 self.expr(&w.cond);
                 self.clauses(&w.clauses);
                 self.before_body(&w.clauses);
                 self.body_block(&w.body);
+            }
+            StmtKind::Loop(l) => {
+                self.label_def(&l.label);
+                self.tok("loop");
+                self.clauses(&l.clauses);
+                self.before_body(&l.clauses);
+                self.body_block(&l.body);
+            }
+            StmtKind::For(f) => {
+                self.label_def(&f.label);
+                self.tok("for");
+                self.space();
+                match &f.pat.kind {
+                    ForPatKind::Name(n) => self.tok(&n.name),
+                    ForPatKind::Tuple(ns) => self.list("(", ")", ns, false, |p, n| p.tok(&n.name)),
+                    ForPatKind::Wildcard => self.tok("_"),
+                }
+                self.space();
+                self.tok("in");
+                self.space();
+                match &f.iter {
+                    ForIter::Range { lo, hi, inclusive } => {
+                        self.expr(lo);
+                        self.tok(if *inclusive { "..=" } else { ".." });
+                        self.expr(hi);
+                    }
+                    ForIter::Borrow { kind, place, .. } => {
+                        self.tok("&");
+                        if *kind == BorrowKind::Mut {
+                            self.tok("mut");
+                            self.space();
+                        }
+                        self.expr(place);
+                    }
+                    ForIter::Expr(x) => self.expr(x),
+                }
+                self.clauses(&f.clauses);
+                self.before_body(&f.clauses);
+                self.body_block(&f.body);
+            }
+            StmtKind::Break(l) | StmtKind::Continue(l) => {
+                self.tok(if matches!(s.kind, StmtKind::Break(_)) { "break" } else { "continue" });
+                if let Some(l) = l {
+                    self.space();
+                    self.tok(&format!("'{}", l.name));
+                }
+                self.tok(";");
+            }
+            StmtKind::LetPattern(l) => {
+                self.tok("let");
+                self.space();
+                self.pattern(&l.pattern);
+                if let Some(t) = &l.ty {
+                    self.tok(":");
+                    self.space();
+                    self.ty(t);
+                }
+                self.space();
+                self.tok("=");
+                self.space();
+                self.expr(&l.init);
+                if let Some(b) = &l.else_block {
+                    self.space();
+                    self.tok("else");
+                    self.space();
+                    self.body_block(b);
+                }
+                self.tok(";");
             }
             StmtKind::Return(v) => {
                 self.tok("return");
@@ -1182,6 +1531,7 @@ impl<'a> Printer<'a> {
                 match b {
                     SomeBinding::Name(n) => self.tok(&n.name),
                     SomeBinding::Wildcard(_) => self.tok("_"),
+                    SomeBinding::Pattern(x) => self.pattern(x),
                 }
                 self.tok(")");
             }
@@ -1198,6 +1548,61 @@ impl<'a> Printer<'a> {
                 self.tok(&lit.text);
             }
             PatternKind::Bool(b) => self.tok(if *b { "true" } else { "false" }),
+            PatternKind::Binding { mutable, name } => {
+                if mutable.is_some() {
+                    self.tok("mut");
+                    self.space();
+                }
+                self.tok(&name.name);
+            }
+            PatternKind::TupleStruct { path, elems } => {
+                self.path(path);
+                self.list("(", ")", elems, true, |p, x| p.pattern(x));
+            }
+            PatternKind::Struct { path, fields, rest } => {
+                self.path(path);
+                self.space();
+                self.brace_list(
+                    fields,
+                    *rest,
+                    |p, f| {
+                        p.tok(&f.name.name);
+                        if let Some(x) = &f.pattern {
+                            p.tok(":");
+                            p.space();
+                            p.pattern(x);
+                        }
+                    },
+                    |p| {
+                        p.tok("..");
+                        if p.at(",") {
+                            p.skip_comma();
+                        }
+                    },
+                );
+            }
+            PatternKind::Tuple(xs) => self.list("(", ")", xs, true, |p, x| p.pattern(x)),
+            PatternKind::Or(xs) => {
+                for (i, x) in xs.iter().enumerate() {
+                    if i > 0 {
+                        self.space();
+                        self.tok("|");
+                        self.space();
+                    }
+                    self.pattern(x);
+                }
+            }
+            PatternKind::Range { lo, hi } => {
+                for (i, b) in [lo, hi].into_iter().enumerate() {
+                    if i > 0 {
+                        self.tok("..=");
+                    }
+                    if b.negative {
+                        self.tok("-");
+                    }
+                    self.tok(&b.lit.text);
+                }
+            }
         }
     }
 
@@ -1213,18 +1618,11 @@ impl<'a> Printer<'a> {
             ExprKind::Path(p) => self.path(p),
             ExprKind::Call(c) => {
                 self.path(&c.callee);
-                self.list("(", ")", &c.args, true, |p, a| {
-                    match a.borrow {
-                        Some(BorrowKind::Shared) => p.tok("&"),
-                        Some(BorrowKind::Mut) => {
-                            p.tok("&");
-                            p.tok("mut");
-                            p.space();
-                        }
-                        None => {}
-                    }
-                    p.expr(&a.expr);
-                });
+                if let Some(g) = &c.generics {
+                    self.tok("::");
+                    self.generic_args(g);
+                }
+                self.args(&c.args);
             }
             ExprKind::IntBound { ty, bound } => {
                 self.tok(ty.as_str());
@@ -1248,35 +1646,22 @@ impl<'a> Printer<'a> {
             ExprKind::StructLit(s) => {
                 self.path(&s.path);
                 self.space();
-                self.tok("{");
-                if s.fields.is_empty() && !self.has_pending_comments() {
-                    self.tok("}");
-                    return;
-                }
-                self.open_group();
-                self.open_nest();
-                self.line();
-                for (i, f) in s.fields.iter().enumerate() {
-                    if i > 0 {
-                        self.tok(",");
-                        self.line();
-                    }
-                    self.tok(&f.name.name);
-                    self.tok(":");
-                    self.space();
-                    self.expr(&f.value);
-                }
-                if !s.fields.is_empty() {
-                    self.push(Doc::IfBreak(","));
-                    if self.at(",") {
-                        self.skip_comma();
-                    }
-                }
-                self.dangling_comments(!s.fields.is_empty());
-                self.close();
-                self.line();
-                self.close();
-                self.tok("}");
+                self.brace_list(
+                    &s.fields,
+                    s.base.is_some(),
+                    |p, f| {
+                        p.tok(&f.name.name);
+                        p.tok(":");
+                        p.space();
+                        p.expr(&f.value);
+                    },
+                    |p| {
+                        p.tok("..");
+                        if let Some(b) = &s.base {
+                            p.expr(b);
+                        }
+                    },
+                );
             }
             ExprKind::OptionSome(x) => {
                 self.tok("Some");
@@ -1380,6 +1765,93 @@ impl<'a> Printer<'a> {
                 self.close();
                 self.close();
             }
+            ExprKind::Tuple(xs) => self.list("(", ")", xs, true, |p, x| p.expr(x)),
+            ExprKind::TupleField { base, index, .. } => {
+                self.expr(base);
+                self.tok(".");
+                self.tok(&index.to_string());
+            }
+            ExprKind::MethodCall(m) => {
+                self.expr(&m.receiver);
+                self.tok(".");
+                self.tok(&m.method.name);
+                if let Some(g) = &m.generics {
+                    self.tok("::");
+                    self.generic_args(g);
+                }
+                self.args(&m.args);
+            }
+            ExprKind::Try(x) => {
+                self.expr(x);
+                self.tok("?");
+            }
+            ExprKind::Closure(c) => self.closure(c),
+            ExprKind::Deref(x) => {
+                self.tok("*");
+                self.expr(x);
+            }
+            ExprKind::View(x) => {
+                self.expr(x);
+                self.tok("@");
+            }
+            ExprKind::Subslice { base, lo, hi } => {
+                self.expr(base);
+                self.tok("[");
+                if let Some(x) = lo {
+                    self.expr(x);
+                }
+                self.tok("..");
+                if let Some(x) = hi {
+                    self.expr(x);
+                }
+                self.tok("]");
+            }
+        }
+    }
+
+    fn closure(&mut self, c: &Closure) {
+        if c.is_move.is_some() {
+            self.tok("move");
+            self.space();
+        }
+        if c.params.is_empty() {
+            if self.at("||") {
+                self.tok("||");
+            } else {
+                self.tok("|");
+                self.tok("|");
+            }
+        } else {
+            self.tok("|");
+            for (i, x) in c.params.iter().enumerate() {
+                if i > 0 {
+                    self.tok(",");
+                    self.space();
+                }
+                self.tok(&x.name.name);
+                if let Some(t) = &x.ty {
+                    self.tok(":");
+                    self.space();
+                    self.ty(t);
+                }
+            }
+            self.tok("|");
+        }
+        match (&c.ret, &c.body.kind) {
+            (Some(r), ExprKind::Block(b)) => {
+                self.space();
+                self.tok("->");
+                self.space();
+                self.ty(r);
+                self.clauses(&c.clauses);
+                self.before_body(&c.clauses);
+                self.body_block(b);
+            }
+            (Some(_), _) => self.fail("closure body after `->` is not a block".to_string()),
+            (None, _) => {
+                self.space();
+                self.expr(&c.body);
+            }
         }
     }
 
@@ -1393,6 +1865,7 @@ impl<'a> Printer<'a> {
     fn if_chain(&mut self, i: &IfExpr) {
         self.tok("if");
         self.space();
+        self.let_condition(i.let_pattern.as_deref());
         self.expr(&i.cond);
         self.space();
         self.inline_block(&i.then_block);

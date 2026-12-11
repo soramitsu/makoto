@@ -397,6 +397,12 @@ impl<'a> Env<'a> {
                         self.examples.push(ExampleRec { src, k: example_k, ex });
                     }
                     ItemKind::Use(_) | ItemKind::Mod(_) => {}
+                    ItemKind::Trait(_) | ItemKind::Impl(_) => {
+                        use makoto_syntax::codes::Unsupported as U;
+                        let u = if matches!(item.kind, ItemKind::Trait(_)) { U::Traits } else { U::Methods };
+                        let (code, msg) = crate::beyond_0_1(u);
+                        self.err(code, item.span, msg);
+                    }
                 }
             }
         }

@@ -352,6 +352,16 @@ pub(crate) fn may_write(e: &ast::Expr) -> bool {
         K::Chain { first, rest } => may_write(first) || rest.iter().any(|l| may_write(&l.operand)),
         K::Cast { expr, .. } => may_write(expr),
         K::Quant(q) => may_write(&q.body),
+        // The 0.2 nodes never reach this front end (they are refused at load); "may write" is
+        // the safe answer for them.
+        K::Tuple(_)
+        | K::TupleField { .. }
+        | K::MethodCall(_)
+        | K::Try(_)
+        | K::Closure(_)
+        | K::Deref(_)
+        | K::View(_)
+        | K::Subslice { .. } => true,
     }
 }
 

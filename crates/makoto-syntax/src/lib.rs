@@ -8,7 +8,8 @@
 //!   diagnostics (stable codes in [`codes`]);
 //! * [`format()`] / [`format_file`] — Misogi;
 //! * [`decode_source`] — the UTF-8 check that precedes parsing;
-//! * [`debug::print_file`] — a deterministic S-expression rendering of a tree.
+//! * [`debug::print_file`] — a deterministic S-expression rendering of a tree;
+//! * [`profile`] — the 0.2 refusal messages, and the constructs of a file beyond 0.1.
 //!
 //! Nothing here depends on the environment, the clock or hash-map order: the same bytes give
 //! the same tree, diagnostics and formatted text.
@@ -19,6 +20,7 @@ pub mod debug;
 pub mod lexer;
 mod misogi;
 mod parser;
+pub mod profile;
 
 pub use ast::FileRole;
 pub use misogi::WIDTH as FORMAT_WIDTH;
