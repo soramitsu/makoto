@@ -106,4 +106,21 @@ if [ "$host" = macos ] && [ "$native" = arm64 ] && arch -x86_64 /usr/bin/true 2>
     for workers in 1 4; do run "sched-x86_64-w$workers" 1800 arch -x86_64 "$exe" "$workers" 256; done
     expect_signal guard-small-x86_64 arch -x86_64 "$exe" 1 256 guard-small
 fi
+# The Linux branches (epoll, eventfd, futex, getrandom), compiled but neither linked nor run:
+# with an Android NDK when one is installed (bionic headers, not the musl of the Linux
+# recipes). MAKOTO_NDK_BIN names its toolchain bin directory.
+ndk=${MAKOTO_NDK_BIN:-$HOME/Library/Android/sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/darwin-x86_64/bin}
+if [ "$host" = macos ] && [ -x "$ndk/aarch64-linux-android30-clang" ]; then
+    for t in aarch64:arm64 x86_64:x86_64; do
+        triple=${t%%:*} arch=${t##*:}
+        for unit in "rt_sched.c" "host_io.c" "host_io.c -DMK_OPENSSL" "host_net.c" "host_net.c -DMK_TLS" \
+                    "host_crypto.c" "rt_switch_$arch.S"; do
+            set -- $unit; file=$1; shift
+            "$ndk/$triple-linux-android30-clang" "${warn[@]}" -O2 -fno-builtin "${ssl[@]}" "$@" \
+                -c "$src/$file" -o "$out/linux-$triple-${file%.*}.o" ||
+                { echo "FAIL linux-compile $triple $unit"; exit 1; }
+        done
+        echo "pass linux-compile-$triple (NDK bionic headers; not linked, not run)"
+    done
+fi
 echo "all runtime harness runs passed; logs in $out"
