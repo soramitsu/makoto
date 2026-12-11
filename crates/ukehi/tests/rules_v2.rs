@@ -34,33 +34,51 @@ fn programs() -> Vec<(&'static str, Program)> {
 #[test]
 fn v1_programs_keep_their_goals_under_rules_version_2() {
     for (name, p) in programs() {
-        let o1 = enumerate(&p).unwrap_or_else(|d| panic!("{name}: {d:#?}"));
-        let o2 = enumerate_with(&p, Rules::V2).unwrap_or_else(|d| panic!("{name} (rules 2): {d:#?}"));
-        assert_eq!(o1.rules, Rules::V1);
-        assert_eq!(o2.rules, Rules::V2);
-        // Binder ids come from a process-wide counter; the printed statements below compare
-        // the goals themselves.
-        let shape = |o: &Obligations| {
-            o.list.iter().map(|x| (x.id.clone(), x.class, x.item.clone(), x.site, x.description.clone(), x.depends_on.clone())).collect::<Vec<_>>()
-        };
-        assert_eq!(shape(&o1), shape(&o2), "{name}: obligations differ between rule versions");
-        assert_eq!(o1.ledger, o2.ledger, "{name}: ledgers differ between rule versions");
-        let b1 = emit(&p, &o1).unwrap_or_else(|d| panic!("{name}: {d:#?}"));
-        let b2 = emit(&p, &o2).unwrap_or_else(|d| panic!("{name} (rules 2): {d:#?}"));
-        assert_eq!(b1.defs, b2.defs, "{name}: Defs differ");
-        assert_eq!(b1.goals, b2.goals, "{name}: Goals differ");
-        assert_eq!(b1.prelude_digest, b2.prelude_digest);
-        assert_eq!(b1.definitions_digest, b2.definitions_digest);
-        assert_eq!(b2.rules, Rules::V2);
-        assert_eq!(b1.goal_names.len(), b2.goal_names.len());
-        for (g1, g2) in b1.goal_names.iter().zip(&b2.goal_names) {
-            assert_eq!(g1.id, g2.id);
-            assert_eq!(g1.statement, g2.statement, "{name}: {} statement differs", g1.id);
-            assert_eq!(g1.digest, goal_digest(&b1.prelude_digest, &b1.definitions_digest, &g1.statement));
-            assert_eq!(g1.digest, goal_digest_with(Rules::V1, &b1.prelude_digest, &b1.definitions_digest, &g1.statement));
-            assert_eq!(g2.digest, goal_digest_with(Rules::V2, &b2.prelude_digest, &b2.definitions_digest, &g2.statement));
-            assert_ne!(g1.digest, g2.digest, "{name}: {} digest does not record the rule version", g1.id);
-        }
+        same_goals(name, &p);
+    }
+}
+
+/// Plan §4.2 (L6 gates): the 7 acceptance packages and Norito, from their golden 0.1 Core
+/// (`makoto-core/tests/golden`, the bytes `makotoc emit-core` produces), keep their goals
+/// under rules version 2 apart from the rule version in each goal digest.
+#[test]
+fn acceptance_packages_keep_their_goals_under_rules_version_2() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../makoto-core/tests/golden");
+    for name in ["search", "transfer", "fill", "mask", "codec", "divrem", "ledger", "norito"] {
+        let bytes = std::fs::read(dir.join(format!("{name}.core.json"))).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let text = std::str::from_utf8(&bytes).unwrap().strip_suffix('\n').expect("emit-core ends its output with a newline");
+        let p: Program = serde_json::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        same_goals(name, &p);
+    }
+}
+
+fn same_goals(name: &str, p: &Program) {
+    let o1 = enumerate(p).unwrap_or_else(|d| panic!("{name}: {d:#?}"));
+    let o2 = enumerate_with(p, Rules::V2).unwrap_or_else(|d| panic!("{name} (rules 2): {d:#?}"));
+    assert_eq!(o1.rules, Rules::V1);
+    assert_eq!(o2.rules, Rules::V2);
+    // Binder ids come from a process-wide counter; the printed statements below compare
+    // the goals themselves.
+    let shape = |o: &Obligations| {
+        o.list.iter().map(|x| (x.id.clone(), x.class, x.item.clone(), x.site, x.description.clone(), x.depends_on.clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(shape(&o1), shape(&o2), "{name}: obligations differ between rule versions");
+    assert_eq!(o1.ledger, o2.ledger, "{name}: ledgers differ between rule versions");
+    let b1 = emit(p, &o1).unwrap_or_else(|d| panic!("{name}: {d:#?}"));
+    let b2 = emit(p, &o2).unwrap_or_else(|d| panic!("{name} (rules 2): {d:#?}"));
+    assert_eq!(b1.defs, b2.defs, "{name}: Defs differ");
+    assert_eq!(b1.goals, b2.goals, "{name}: Goals differ");
+    assert_eq!(b1.prelude_digest, b2.prelude_digest);
+    assert_eq!(b1.definitions_digest, b2.definitions_digest);
+    assert_eq!(b2.rules, Rules::V2);
+    assert_eq!(b1.goal_names.len(), b2.goal_names.len());
+    for (g1, g2) in b1.goal_names.iter().zip(&b2.goal_names) {
+        assert_eq!(g1.id, g2.id);
+        assert_eq!(g1.statement, g2.statement, "{name}: {} statement differs", g1.id);
+        assert_eq!(g1.digest, goal_digest(&b1.prelude_digest, &b1.definitions_digest, &g1.statement));
+        assert_eq!(g1.digest, goal_digest_with(Rules::V1, &b1.prelude_digest, &b1.definitions_digest, &g1.statement));
+        assert_eq!(g2.digest, goal_digest_with(Rules::V2, &b2.prelude_digest, &b2.definitions_digest, &g2.statement));
+        assert_ne!(g1.digest, g2.digest, "{name}: {} digest does not record the rule version", g1.id);
     }
 }
 

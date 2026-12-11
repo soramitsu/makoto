@@ -1477,3 +1477,43 @@ fn dispatch_goals_carry_the_coercion_span() {
     assert_ne!(goal(&obs, Class::Precondition, 0).span, coercion);
     assert!(!names::is_dispatch_name("{fn#0123}::call") && !names::is_dispatch_name("{fn#0123456789ABCDEF}::call"));
 }
+
+// -------------------------------------------------------------------------------------------
+// A1 §11.3: 128-bit integers
+
+/// `fn mul(a: u128, b: u128) -> u128 [requires a, b < 2^64] { let t = a * b; return t }`.
+fn wide_product(guarded: bool) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let u128t = Ty::Int(IntTy::U128);
+    let mut f = FnBuilder::new("main", "mul", u128t.clone());
+    let a = f.param("a", u128t.clone(), ParamMode::Value);
+    let b = f.param("b", u128t.clone(), ParamMode::Value);
+    let t = f.local("t", u128t);
+    if guarded {
+        let pre = s_and(s_le(s_lift(f.var(a)), s_int(u64::MAX as i128)), s_le(s_lift(f.var(b)), s_int(u64::MAX as i128)));
+        f.requires(pre);
+    }
+    pb.add_fn(f.finish(vec![let_(t, bin(BinOp::Mul, copy(a), copy(b))), ret(copy(t))]));
+    pb.finish()
+}
+
+#[test]
+fn wide_products_use_the_128_bit_bounds() {
+    let two64 = || V::I(BigInt::from(u64::MAX) + 1);
+    let max64 = || V::I(BigInt::from(u64::MAX));
+    let p = wide_product(true);
+    assert!(crate::enumerate::admit(&p, Rules::V1).is_err());
+    let obs = ok(&p);
+    let o = goal(&obs, Class::Overflow, 0);
+    let text = statements(&p, &obs).goal(&o.id).unwrap().statement.clone();
+    assert!(text.contains("340282366920938463463374607431768211455"), "{text}");
+    let cx = Cx::new(&p);
+    // The largest admitted operands keep the product in range; larger ones are not admitted.
+    assert_eq!(cx.check(&o.goal, &[("x0_a", max64()), ("x0_b", max64())]), (true, true));
+    assert!(!cx.check(&o.goal, &[("x0_a", two64()), ("x0_b", two64())]).0);
+    // False without the precondition: 2^64 · 2^64 = 2^128 overflows.
+    let p = wide_product(false);
+    let obs = ok(&p);
+    let o = goal(&obs, Class::Overflow, 0);
+    assert_eq!(Cx::new(&p).check(&o.goal, &[("x0_a", two64()), ("x0_b", two64())]), (true, false));
+}
