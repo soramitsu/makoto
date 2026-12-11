@@ -6,9 +6,10 @@
 //! one root in an argument list conflict by the table of ch. 01 §4.3 rule 4 unless their
 //! paths are disjoint: different fields at the same depth are disjoint; two indexings, an
 //! indexing and a subslice, or two subslices at the same depth are accepted here and left to
-//! Ukehi's `disjoint` obligation; a path and its prefix overlap (`E0660`). An access whose
-//! path is not recorded (a whole-local read, move or write) covers its whole root, so every
-//! whole-root conflict of rule 4 is still refused. The 0.1 profile keeps its own check
+//! Ukehi's `disjoint` obligation; a path and its prefix overlap (`E0660` between two loans
+//! one of which reaches below the root). An access whose path is not recorded (a whole-local
+//! read, move or write) covers its whole root, so every whole-root conflict of rule 4 is
+//! still refused, with its 0.1 code `E0652`. The 0.1 profile keeps its own check
 //! (`exec.rs::check_loans`) unchanged.
 
 use crate::body::{Acc, Access, ItemCx, R};
@@ -150,6 +151,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     continue;
                 }
                 if reported.insert(a.root) {
+                    // Two loans of which one reaches below the root overlap on a path
+                    // (`E0660`); every other conflict is the 0.1 one (`E0652`).
+                    let loans = matches!(a.kind, Acc::Shared | Acc::Mut) && matches!(b.kind, Acc::Shared | Acc::Mut);
+                    let deep = !path(self, i).is_empty() || !path(self, j).is_empty();
+                    let code = if loans && deep { codes::PATH_LOAN_CONFLICT } else { codes::LOAN_CONFLICT };
                     let n = self.local_name(a.root);
                     let what = match a.kind {
                         Acc::Shared => "lent shared".to_string(),
@@ -170,7 +176,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     };
                     self.env.push_diag(
                         makoto_base::Diagnostic::error(
-                            codes::PATH_LOAN_CONFLICT,
+                            code,
                             a.span,
                             format!("`{n}` is {what} here and also {other} on an overlapping path in the same argument list (ch. 01 §8.10)"),
                         )

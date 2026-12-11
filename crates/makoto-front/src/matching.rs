@@ -805,6 +805,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         };
         // `let x = e else { … }` and `let mut x: T = e;` written as patterns: an ordinary `let`.
         if let ast::PatternKind::Binding { mutable, name } = &l.pattern.kind {
+            if let Some(els) = &l.else_block {
+                self.err(codes::UNREACHABLE_PATTERN, els.span, "the `else` block of this `let` is unreachable: the pattern matches every value");
+                poison(self);
+                return Err(());
+            }
             let let_stmt = ast::LetStmt { mutable: *mutable, name: name.clone(), ty: l.ty.clone(), init: l.init.clone() };
             return self.exec_let(&let_stmt, span);
         }

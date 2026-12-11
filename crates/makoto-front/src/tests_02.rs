@@ -495,8 +495,8 @@ fn main() {{
 }}"
     );
     ok02(&src);
-    // A by-value read as an argument of its own is not an index.
-    err02(&format!("{LOANS}\nfn h(v: &mut [u8; 4], x: u8) {{}}\nfn main() {{ let mut v: [u8; 4] = [0; 4]; h(&mut v, v[0]); }}"), codes::PATH_LOAN_CONFLICT);
+    // A by-value read as an argument of its own is not an index (a 0.1 conflict, `E0652`).
+    err02(&format!("{LOANS}\nfn h(v: &mut [u8; 4], x: u8) {{}}\nfn main() {{ let mut v: [u8; 4] = [0; 4]; h(&mut v, v[0]); }}"), codes::LOAN_CONFLICT);
 }
 
 #[test]
@@ -543,4 +543,94 @@ fn main() {
     );
     // Machine integers are not lifted at an argument (ch. 02 §2.1): `x as int`.
     err02("spec fn g(i: int) -> int { i }\nfn f(k: usize) -> usize ensures g(k) == 0 { 0 }\nfn main() {}", codes::TYPE_MISMATCH);
+}
+
+/// The loan rewrite keeps every 0.1 refusal (plan §2, L2 review): the argument-list
+/// conflicts of `tests/reject.rs` and `language_tests/diagnostics.rs`, replayed under the 0.2
+/// profile, are refused with the same code. Two fields of one struct are the one designed
+/// change (path exclusion).
+#[test]
+fn zero_one_loan_refusals_are_kept() {
+    let with_main = |s: &str| format!("{s}\nfn main() {{}}");
+    let t = "fn t(a: &mut u64, b: &mut u64) {}\nfn r(a: &u64, b: u64) {}\nfn s(a: &u64, b: &u64) {}\n";
+    let cases = [
+        format!("{t}fn f() {{ let mut a: u64 = 1; t(&mut a, &mut a); }}"),
+        format!("{t}fn f() {{ let mut x: u64 = 1; r(&x, {{ x = 2; 0 }}); }}"),
+        "fn g(a: &mut u64, b: u64) {}\nfn f() { let mut x: u64 = 1; g(&mut x, x + 1); }".to_string(),
+        "struct B { a: [u8; 2] }\nfn g(b: B, c: &B) {}\nfn f(b: B) { g(b, &b); }".to_string(),
+        "fn g(a: &mut u64, ghost v: int) {}\nfn f() { let mut x: u64 = 1; g(&mut x, x as int); }".to_string(),
+        "fn h(ghost g: u32, x: u32) {}\nfn f() { let mut y: u32 = 1; h(y, { if y > 0 { y = 2; } 0 }); }".to_string(),
+        "fn h(x: u32, ghost g: u32) {}\nfn f() { let mut y: u32 = 1; h({ y = 2; 0 }, y); }".to_string(),
+        "fn h(ghost g: u64, a: &mut u64) {}\nfn f() { let mut y: u64 = 1; h(y, &mut y); }".to_string(),
+    ];
+    for c in &cases {
+        err02(&with_main(c), codes::LOAN_CONFLICT);
+    }
+    let prelude = "fn use_both(x: &mut u8, n: u8) { x = n; }
+fn observe(x: &u8, n: u8) -> u8 { x + n }
+fn set(x: &mut u8) -> u8 { x = 8; x }
+fn snapshot(ghost original: u8, n: u8) {}
+";
+    for rhs in ["{ x = 4; 0 }", "if true { 1 } else { x = 4; 0 }", "match Some(1u8) { Some(v) => v, None => { x = 3; 0 } }", "{ while false decreases 0 { x = 1; } 0 }", "{ let changed = set(&mut x); changed }"] {
+        for call in ["use_both(&mut x, $);", "let n = observe(&x, $);", "snapshot(x, $);"] {
+            let source = format!("{prelude} fn main() {{ let mut x = 1u8; {} }}", call.replace('$', rhs));
+            err02(&source, codes::LOAN_CONFLICT);
+        }
+    }
+    // The designed change: disjoint fields.
+    ok02(&with_main(&format!("{t}struct P {{ a: u64, b: u64 }}\nfn f() {{ let mut p = P {{ a: 1, b: 2 }}; t(&mut p.a, &mut p.b); }}")));
+}
+
+#[test]
+fn for_over_a_borrowed_subslice_and_let_else_of_a_binding() {
+    let src = "
+fn sum(a: &[u64; 6], lo: usize) -> u64
+    requires lo <= 6
+{
+    let mut s: u64 = 0;
+    for x in &a[lo..] invariant s <= 1000 {
+        if s < 100 { s = s + 1; }
+    }
+    for y in &a[1..3] { }
+    s
+}
+fn main() { let v: [u64; 6] = [1, 2, 3, 4, 5, 6]; let s = sum(&v, 2); }";
+    let (p, _) = ok02(src);
+    let checks = stmts(&p).iter().filter(|s| matches!(s, StmtKind::RangeCheck { .. })).count();
+    assert_eq!(checks, 2);
+    err02("fn f(o: u8) -> u8 { let x = o else { return 0; }; x }\nfn main() {}", codes::UNREACHABLE_PATTERN);
+}
+
+/// The L2 rows of the soundness table whose outcome is an open obligation or an accepted
+/// program (ch. 09 §4; the packages are lane L13's `tests/fixtures/services/`): the front end
+/// accepts them and emits the shapes the provers need.
+#[test]
+fn soundness_fixtures_s2_2_s2_3_s2_5_s2_6_lower() {
+    // S2-2: two element loans of one slice (Ukehi owes `i != j`).
+    let (p, _) = ok02(
+        "fn swap_cells(a: &mut u64, b: &mut u64) { let t: u64 = a; a = b; b = t; }
+fn exchange(v: &mut [u64], i: usize, j: usize) requires i < v.len() && j < v.len() { swap_cells(&mut v[i], &mut v[j]); }
+fn main() { let mut a: [u64; 3] = [1, 2, 3]; exchange(&mut a, 0, 2); }",
+    );
+    let two_elements = stmts(&p).iter().any(|s| {
+        matches!(s, StmtKind::Call { args, .. } if args.len() == 2 && args.iter().all(|a| matches!(a, Arg::Mut(pl) if matches!(pl.proj.last(), Some(Proj::Index(_))))))
+    });
+    assert!(two_elements);
+    // S2-3: a subslice loan (the callee's writes are spliced back by Ukehi).
+    let (p, _) = ok02(
+        "fn scribble(s: &mut [u64]) { if s.len() > 1 { s[1] = 9; } }
+fn main() { let mut a: [u64; 4] = [5, 6, 7, 8]; scribble(&mut a[0..2]); assert a[1] == 6; }",
+    );
+    assert!(stmts(&p).iter().any(|s| matches!(s, StmtKind::Call { args, .. } if matches!(args.first(), Some(Arg::Mut(pl)) if matches!(pl.proj.last(), Some(Proj::Range(..)))))));
+    // S2-5: `break` leaves without the condition being false.
+    let (p, _) = ok02(
+        "fn main() { let mut i: u64 = 0; while i < 10 invariant i <= 10 decreases 10 - i { if i == 3 { break; } i = i + 1; } assert i == 10; }",
+    );
+    assert!(stmts(&p).iter().any(|s| matches!(s, StmtKind::Break { depth: 0 })));
+    // S2-6: `continue` owes the invariant and the measure.
+    let (p, _) = ok02(
+        "fn main() { let mut i: u64 = 0; let mut total: u64 = 0;
+    while i < 10 invariant i <= 10 invariant total == 2 * i decreases 10 - i { i = i + 1; if i == 5 { continue; } total = total + 2; } }",
+    );
+    assert!(stmts(&p).iter().any(|s| matches!(s, StmtKind::Continue { depth: 0 })));
 }

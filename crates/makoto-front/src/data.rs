@@ -270,7 +270,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     self.err(codes::BAD_TRY_RETURN, span, format!("`?` on a `Result` needs a function that returns `Result<_, _>`, and this one returns `{r}`"));
                     return Err(());
                 };
-                if crate::mono::from_impl(self.env, &e1, &e2).is_none() && e1 != e2 {
+                // The reflexive `From` is the identity; any other conversion is the instance the
+                // monomorphiser resolves (lane L3), called on the error.
+                let convert = if e1 == e2 { None } else { crate::mono::from_impl(self.env, &e1, &e2) };
+                if e1 != e2 && convert.is_none() {
                     let (a, b) = (self.env.ty_str(&e1), self.env.ty_str(&e2));
                     self.err(codes::NO_FROM_FOR_TRY, span, format!("`?` converts the error with `From`: there is no impl of `From<{a}>` for `{b}` (only the reflexive one in this front end)"));
                     return Err(());
@@ -279,7 +282,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 let xl = self.temp(ok.clone(), span);
                 let yl = self.temp(e1.clone(), span);
                 let (err_block, _, ()) = self.sub_block(|this| {
-                    let y = this.copy_or_move(yl);
+                    let mut y = this.copy_or_move(yl);
+                    if let Some(f) = convert {
+                        let z = this.temp(e2.clone(), span);
+                        this.emit(StmtKind::Call { dst: Some(z), callee: Callee::Fn(f), args: vec![Arg::Value(y)], ghost_args: Vec::new() }, span);
+                        y = this.copy_or_move(z);
+                    }
                     let r = this.temp(ret.clone(), span);
                     this.emit(StmtKind::Let { dst: r, rv: Rvalue::Variant { ty: ret_id, index: 1, fields: vec![y] } }, span);
                     crate::drops::before_return(this, span);

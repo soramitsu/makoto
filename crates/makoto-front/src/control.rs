@@ -339,8 +339,13 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     /// `for x in &v` / `&mut v` over an array or slice: an index loop; `x` is an in-place
     /// binding of `v[i]`, and `v` is lent for the whole loop.
-    fn exec_for_borrow(&mut self, f: &ast::ForStmt, kind: BorrowKind, place: &ast::Expr, bspan: Span, span: Span) -> R<()> {
+    fn exec_for_borrow(&mut self, f: &ast::ForStmt, kind: BorrowKind, whole: &ast::Expr, bspan: Span, span: Span) -> R<()> {
         let name = self.for_name(f)?;
+        // `for x in &v[a..b]`: the elements `v[a]` to `v[b - 1]` of the base place.
+        let (place, sub) = match &whole.kind {
+            ExprKind::Subslice { base, lo, hi } => (&**base, Some((lo.as_deref(), hi.as_deref()))),
+            _ => (whole, None),
+        };
         if !self.is_place_expr(place) {
             self.err(codes::NOT_BORROWABLE, place.span, "a `for` loop borrows a place: a local, a reference parameter or an in-place binding, with selections");
             return Err(());
@@ -363,19 +368,56 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
         };
         let root = px.place.local;
+        let usize_t = Ty::Int(IntTy::Usize);
+        // The window: `0..len`, or the checked bounds of the subslice.
+        let (start, n) = match sub {
+            None => {
+                let n = self.temp(usize_t.clone(), place.span);
+                self.emit(StmtKind::Let { dst: n, rv: Rvalue::Len(px.place.clone()) }, place.span);
+                (Operand::Const(ConstVal::int(0, IntTy::Usize)), n)
+            }
+            Some((lo, hi)) => {
+                let before = self.log.len();
+                let lo_op = match lo {
+                    Some(e) => match self.exec_operand_at(e, &usize_t)? {
+                        Some(o) => o,
+                        None => return Err(()),
+                    },
+                    None => Operand::Const(ConstVal::int(0, IntTy::Usize)),
+                };
+                let hi_op = match hi {
+                    Some(e) => match self.exec_operand_at(e, &usize_t)? {
+                        Some(o) => o,
+                        None => return Err(()),
+                    },
+                    None => {
+                        let t = self.temp(usize_t.clone(), whole.span);
+                        self.emit(StmtKind::Let { dst: t, rv: Rvalue::Len(px.place.clone()) }, whole.span);
+                        Operand::Copy(t)
+                    }
+                };
+                self.index_reads.extend(before..self.log.len());
+                let lo_dst = self.temp(usize_t.clone(), whole.span);
+                let hi_dst = self.temp(usize_t.clone(), whole.span);
+                self.emit(StmtKind::RangeCheck { place: px.place.clone(), lo: lo_op, hi: hi_op, lo_dst, hi_dst }, whole.span);
+                (Operand::Copy(lo_dst), hi_dst)
+            }
+        };
         self.log.push(Access { root, kind: if kind == BorrowKind::Mut { Acc::Mut } else { Acc::Shared }, span: bspan });
         let checks = alias.map(|k| self.aliases[k].checks.clone()).unwrap_or_default();
-        let usize_t = Ty::Int(IntTy::Usize);
-        let n = self.temp(usize_t.clone(), place.span);
-        self.emit(StmtKind::Let { dst: n, rv: Rvalue::Len(px.place.clone()) }, place.span);
         let c = self.add_local("for_index", usize_t.clone(), false, true, f.pat.span);
-        self.emit(StmtKind::Let { dst: c, rv: Rvalue::Use(Operand::Const(ConstVal::int(0, IntTy::Usize))) }, f.pat.span);
+        let start_spec = match &start {
+            Operand::Copy(l) => sp(SpecKind::Lift(bx(sp(SpecKind::Local(*l), usize_t.clone(), span))), Ty::MathInt, span),
+            _ => sp(SpecKind::Int("0".into()), Ty::MathInt, span),
+        };
+        self.emit(StmtKind::Let { dst: c, rv: Rvalue::Use(start) }, f.pat.span);
         let clauses = self.loop_clauses(&f.clauses, &[]);
         let failed = clauses.is_err();
         let (mut invariants, mut decreases, has_decreases) = clauses.unwrap_or_default();
         let int = |l: LocalId| sp(SpecKind::Lift(bx(sp(SpecKind::Local(l), Ty::Int(IntTy::Usize), span))), Ty::MathInt, span);
         let le = |a: Spec, b: Spec| sp(SpecKind::Binary(SpecBinOp::Le, bx(a), bx(b)), Ty::Bool, span);
-        invariants.insert(0, Clause { prop: le(int(c), int(n)), origin: ClauseOrigin::Inline, span: f.pat.span });
+        let and = |a: Spec, b: Spec| sp(SpecKind::Binary(SpecBinOp::And, bx(a), bx(b)), Ty::Bool, span);
+        invariants.insert(0, Clause { prop: and(le(start_spec, int(c)), le(int(c), int(n))), origin: ClauseOrigin::Inline, span: f.pat.span });
         if !has_decreases {
             decreases.push(sp(SpecKind::Binary(SpecBinOp::Sub, bx(int(n)), bx(int(c))), Ty::MathInt, span));
         }
