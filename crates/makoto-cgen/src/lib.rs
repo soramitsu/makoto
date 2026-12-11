@@ -15,8 +15,10 @@ mod counted_calls;
 mod constant_tables;
 mod crc16;
 mod crc_loop;
+mod drop_glue;
 mod emit;
 mod executable_identity;
+mod int128;
 mod integer;
 mod layout;
 mod literal_inputs;
@@ -24,9 +26,11 @@ mod fixed_indices;
 mod host_libraries;
 mod parallel_loops;
 mod predicate_reuse;
+mod profile;
 mod projected_calls;
 mod range_checks;
 mod sha256;
+mod tasks;
 pub mod recipe;
 mod utf8_words;
 mod walk;
@@ -34,6 +38,7 @@ mod walk;
 mod emission_tests;
 
 pub use host_libraries::{HostLibraries, HostLibrary, HostNeeds, HostPrefixes};
+pub use tasks::Runtime;
 pub use recipe::{
     build, build_checked_host, generated_c_digest, Artifact, Recipe, Target, ToolIdentities, ToolIdentity,
 };
