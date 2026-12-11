@@ -78,6 +78,45 @@ pub(crate) fn ident<'a>(s: &'a str, what: &str, span: Span) -> R<&'a str> {
     }
 }
 
+/// [0.2] Whether `s` is a canonical synthetic item name of ch. 03 §6.1 (`makoto_core::names`):
+/// identifier characters and the punctuation `< > { } ( ) [ ] , ; : #`, with balanced
+/// brackets, and spaces only in ` as ` (`<T as m::Tr>::m`). Such a name is the item component
+/// of an instance's identities (ch. 04 §9.13). The identity `item#s<site>.<class>.<n>` stays
+/// parseable: the name has no `.`, and nothing after the identity's last `#` comes from it.
+pub(crate) fn is_canonical_item(s: &str) -> bool {
+    if s.is_empty() || s.replace(" as ", "").contains(' ') || s.starts_with(' ') || s.ends_with(' ') {
+        return false;
+    }
+    let mut open = Vec::new();
+    for c in s.chars() {
+        match c {
+            '<' | '{' | '(' | '[' => open.push(c),
+            '>' | '}' | ')' | ']' => {
+                let want = match c {
+                    '>' => '<',
+                    '}' => '{',
+                    ')' => '(',
+                    _ => '[',
+                };
+                if open.pop() != Some(want) {
+                    return false;
+                }
+            }
+            c if c.is_ascii_alphanumeric() || matches!(c, '_' | ',' | ';' | ':' | '#' | ' ') => {}
+            _ => return false,
+        }
+    }
+    open.is_empty()
+}
+
+/// [0.2] Whether `s` is the name of a dispatch function, `{fn#d}::call` with `d` sixteen
+/// lower-case hex digits (`makoto_core::names::fn_type_call_name`, ch. 03 §6.1).
+pub(crate) fn is_dispatch_name(s: &str) -> bool {
+    s.strip_prefix("{fn#")
+        .and_then(|r| r.strip_suffix("}::call"))
+        .is_some_and(|d| d.len() == 16 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
 /// The spelling of version `k` of a local (A1 §2): `x<k>_<name>`, `x<k>s<d>_<name>`,
 /// `t<n>_<k>`.
 pub(crate) fn version(origin: &LocalOrigin, k: u32, span: Span) -> R<String> {

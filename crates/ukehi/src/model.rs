@@ -24,10 +24,18 @@ pub enum Class {
     Termination,
     SpecWf,
     Example,
+    /// [0.2, rules version 2] `VariantCheck`: the place holds the named variant (ch. 04 §9.1).
+    Variant,
+    /// [0.2, rules version 2] two index or range loans of one root in one argument list are
+    /// disjoint (ch. 04 §9.3, step 1b of the in-out rule).
+    Disjoint,
+    /// [0.2, rules version 2] an impl method's own contract refines the trait method's
+    /// (ch. 04 §9.6).
+    ImplContract,
 }
 
 impl Class {
-    pub const ALL: [Class; 15] = [
+    pub const ALL: [Class; 18] = [
         Class::Bounds,
         Class::Overflow,
         Class::DivZero,
@@ -43,6 +51,9 @@ impl Class {
         Class::Termination,
         Class::SpecWf,
         Class::Example,
+        Class::Variant,
+        Class::Disjoint,
+        Class::ImplContract,
     ];
 
     /// The spelling used in obligation ids and reports.
@@ -63,6 +74,9 @@ impl Class {
             Class::Termination => "termination",
             Class::SpecWf => "spec_wf",
             Class::Example => "example",
+            Class::Variant => "variant",
+            Class::Disjoint => "disjoint",
+            Class::ImplContract => "impl_contract",
         }
     }
 
@@ -70,9 +84,18 @@ impl Class {
         Class::ALL.into_iter().find(|c| c.as_str() == s)
     }
 
+    /// The first rule version that raises this class: the three classes of ch. 04 §9.1 are
+    /// raised by rules version 2 only.
+    pub fn since(self) -> Rules {
+        match self {
+            Class::Variant | Class::Disjoint | Class::ImplContract => Rules::V2,
+            _ => Rules::V1,
+        }
+    }
+
     pub fn family(self) -> Family {
         match self {
-            Class::Bounds => Family::MemorySafety,
+            Class::Bounds | Class::Variant | Class::Disjoint => Family::MemorySafety,
             Class::Overflow | Class::DivZero | Class::Shift => Family::ArithmeticSafety,
             Class::Termination => Family::Termination,
             Class::SpecWf => Family::SpecWellformedness,
@@ -194,12 +217,39 @@ pub struct LedgerEntry {
     pub statement: String,
 }
 
+/// The Ukehi rule version a goal list was generated under (ch. 04 §1, §9; D-193, D-200).
+///
+/// - [`Rules::V1`]: the rules of ch. 04 §1–§8. A program under manifest `makoto = "0.1.0"`
+///   keeps them exactly: `U0006` for every external host record, and every 0.2 construct
+///   refused (`U0002`). Its goals and digests are those of the 0.1 toolchain.
+/// - [`Rules::V2`]: §1–§8 together with §9. A program that uses no 0.2 construct gets
+///   exactly its `V1` goals; only the rule version recorded in each goal digest and in the
+///   base differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Rules {
+    #[default]
+    V1,
+    V2,
+}
+
+impl Rules {
+    /// The number recorded in goal digests and the base (`"rules"` of A1 §9).
+    pub fn number(self) -> u32 {
+        match self {
+            Rules::V1 => 1,
+            Rules::V2 => 2,
+        }
+    }
+}
+
 /// The complete, ordered obligation list of a program and its assumption ledger.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Obligations {
     /// In the canonical order of ch. 04 §1.3; goal number *n* is `list[n - 1]`.
     pub list: Vec<Obligation>,
     pub ledger: Vec<LedgerEntry>,
+    /// The rule version the list was generated under; goal digests record it.
+    pub rules: Rules,
 }
 
 impl Obligations {

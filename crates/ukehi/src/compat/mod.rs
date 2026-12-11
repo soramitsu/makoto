@@ -161,7 +161,7 @@ pub fn build(old_program: &Program, old_owners: &BTreeMap<String, String>,
         (TypeId(i as u32), format!("{owner}/{module}::{}", q.name))
     }).collect();
     let mut ctx = Context {
-        program, wire_names, obligations: Obligations { list: vec![], ledger: vec![] }, entries: vec![], unknown: vec![],
+        program, wire_names, obligations: Obligations { list: vec![], ledger: vec![], rules: Default::default() }, entries: vec![], unknown: vec![],
     };
     let mut ordered: Vec<_> = requests.iter().collect();
     ordered.sort_by_key(|r| (&r.key, &r.slot));
