@@ -339,10 +339,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::IntBound { ty, bound } => {
                 let t = int_ty(*ty);
                 let v = match bound {
-                    IntBound::Min => t.min(),
-                    IntBound::Max => t.max(),
+                    IntBound::Min => t.min_big(),
+                    IntBound::Max => t.max_big(),
                 };
-                Ok(op_val(Operand::Const(ConstVal::int(v, t)), Ty::Int(t)))
+                Ok(op_val(Operand::Const(ConstVal::int_big(&v, t)), Ty::Int(t)))
             }
             ExprKind::Path(p) => self.exec_path(p, hint),
             ExprKind::Call(c) => self.exec_call(c, span, pos),
@@ -509,7 +509,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         if negative {
             v = -v;
         }
-        if v < BigInt::from(t.min()) || v > BigInt::from(t.max()) {
+        if !t.contains_big(&v) {
             self.err(codes::LITERAL_RANGE, span, format!("literal `{}{}` is out of the range of `{t}`", if negative { "-" } else { "" }, l.text));
             return Err(());
         }

@@ -249,7 +249,7 @@ impl Surface {
                         fields: fs.iter().map(|f| (f.name.clone(), Field { ty: f.ty.clone(), public: f.public })).collect(),
                     }
                 }
-                (Resolved::Variants(vs), Some(id)) => Data::Enum { id, variants: vs.iter().cloned().collect() },
+                (Resolved::Variants(vs), Some(id)) => Data::Enum { id, variants: vs.iter().map(|v| v.name.clone()).collect() },
                 (Resolved::Base(base), Some(id)) => {
                     let TypeDef::Refine(r) = p.ty(id) else { unreachable!() };
                     Data::Refinement { id, base: base.clone(), predicate: r.pred.clone() }
@@ -273,9 +273,11 @@ impl Surface {
             let id = Env::fn_id(i);
             let f = p.func(id);
             let head = rec.head().1;
+            // [0.2] A receiver is parameter 0 of the Core function and has no written type.
+            let off = usize::from(head.self_param.is_some());
             for (j, param) in head.params.iter().enumerate() {
-                if f.params[j].mode == ParamMode::RefMut {
-                    record_slot(&f.name, format!("parameter/{j}"), &param.ty);
+                if f.params[j + off].mode == ParamMode::RefMut {
+                    record_slot(&f.name, format!("parameter/{}", j + off), &param.ty);
                 }
             }
             if let Some(result) = &head.ret {

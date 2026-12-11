@@ -3,7 +3,7 @@
 //! erased scalar base.
 
 use crate::codes;
-use crate::env::{Ctx, Def, Env, FieldInfo, Lazy, Resolved, TypeSrc};
+use crate::env::{Ctx, Def, Env, FieldInfo, Lazy, Resolved, SynthType, TypeSrc, VariantInfo, VariantShape};
 use makoto_base::{Diagnostic, Span};
 use makoto_core::{IntTy, Ty, TypeId};
 use makoto_syntax::ast::{self, IntType, TypeKind};
@@ -20,9 +20,10 @@ pub(crate) fn int_ty(t: IntType) -> IntTy {
         IntType::U32 => IntTy::U32,
         IntType::U64 => IntTy::U64,
         IntType::Usize => IntTy::Usize,
-        // Refused at load with E0218 (`makoto_syntax::profile::constructs_beyond_0_1`), so no
-        // checked tree contains them.
-        IntType::U128 | IntType::I128 => unreachable!("128-bit integers are refused before resolution"),
+        // [0.2] A 0.1 package refuses them at load with E0218
+        // (`makoto_syntax::profile::constructs_beyond_0_1`).
+        IntType::U128 => IntTy::U128,
+        IntType::I128 => IntTy::I128,
     }
 }
 
@@ -68,6 +69,37 @@ impl<'a> Env<'a> {
                     }
                 }
             }
+            TypeKind::Tuple(ts) if self.v02() => {
+                let mut elems = Vec::new();
+                for x in ts {
+                    elems.push(self.resolve_type(cx, x)?);
+                }
+                Ok(self.tuple_ty(elems))
+            }
+            TypeKind::Instance { path, args } if self.v02() && path.prefix.is_none() && path.name.name == "Result" => {
+                let tys: Vec<&ast::Type> = args
+                    .args
+                    .iter()
+                    .filter_map(|a| match a {
+                        ast::GenericArg::Type(t) => Some(t),
+                        ast::GenericArg::Const(_) => None,
+                    })
+                    .collect();
+                if tys.len() != 2 || args.args.len() != 2 {
+                    self.err(codes::WRONG_TYPE_ARGUMENT_COUNT, args.span, format!("`Result` takes 2 type arguments, {} given", args.args.len()));
+                    return Err(());
+                }
+                let ok = self.resolve_type(cx, tys[0])?;
+                let err = self.resolve_type(cx, tys[1])?;
+                Ok(Ty::Enum(self.synth_id(SynthType::Result(ok, err))))
+            }
+            TypeKind::SelfType if self.v02() => match self.impl_self_ty(cx) {
+                Some(t) => Ok(t),
+                None => {
+                    self.err(codes::UNKNOWN_NAME, t.span, "`Self` is the type of an `impl` block and is not available here");
+                    Err(())
+                }
+            },
             TypeKind::Tuple(_) | TypeKind::Instance { .. } | TypeKind::Fn(_) | TypeKind::SelfType | TypeKind::Str => {
                 use makoto_syntax::codes::Unsupported as U;
                 let u = match &t.kind {
@@ -142,6 +174,24 @@ impl<'a> Env<'a> {
         let src = self.types[idx].src;
         let cx = src.ctx();
         match self.types[idx].kind {
+            TypeSrc::Struct(s) if s.tuple.is_some() => {
+                // [0.2] `struct P(A, B);`: a named struct with fields `0`, `1`, … (ch. 01 §8.4).
+                let mut fields = Vec::new();
+                let mut ok = true;
+                for (k, t) in s.tuple.iter().flatten().enumerate() {
+                    match self.resolve_type(cx, t) {
+                        Ok(ty) if self.check_formation(&ty, Pos::Field, t.span) => {
+                            fields.push(FieldInfo { name: k.to_string(), span: t.span, ty, public: src.item.vis.is_pub() })
+                        }
+                        _ => ok = false,
+                    }
+                }
+                if ok {
+                    Ok(Resolved::Fields(fields))
+                } else {
+                    Err(())
+                }
+            }
             TypeSrc::Struct(s) => {
                 let mut fields = Vec::new();
                 let mut seen = BTreeSet::new();
@@ -172,8 +222,9 @@ impl<'a> Env<'a> {
             TypeSrc::Enum(e) => {
                 let mut seen = BTreeSet::new();
                 let mut vs = Vec::new();
+                let mut ok = true;
                 for v in &e.variants {
-                    if !matches!(v.fields, ast::VariantFields::Unit) {
+                    if !self.v02() && !matches!(v.fields, ast::VariantFields::Unit) {
                         let (code, msg) = crate::beyond_0_1(makoto_syntax::codes::Unsupported::EnumPayloads);
                         self.err(code, v.span, msg);
                         return Err(());
@@ -182,9 +233,34 @@ impl<'a> Env<'a> {
                         self.err(codes::DUPLICATE_MEMBER, v.name.span, format!("duplicate variant `{}`", v.name.name));
                         return Err(());
                     }
-                    vs.push(v.name.name.clone());
+                    // [0.2] Payload fields: positional `0`, `1`, … or named; any executable type
+                    // except a slice (ch. 01 §8.3). Their visibility is the enum's.
+                    let public = src.item.vis.is_pub();
+                    let (shape, decls): (VariantShape, Vec<(String, Span, &ast::Type)>) = match &v.fields {
+                        ast::VariantFields::Unit => (VariantShape::Unit, Vec::new()),
+                        ast::VariantFields::Tuple(ts) => (VariantShape::Tuple, ts.iter().enumerate().map(|(k, t)| (k.to_string(), t.span, t)).collect()),
+                        ast::VariantFields::Named(fs) => (VariantShape::Named, fs.iter().map(|f| (f.name.name.clone(), f.span, &f.ty)).collect()),
+                    };
+                    let mut fields = Vec::new();
+                    let mut names = BTreeSet::new();
+                    for (name, span, t) in decls {
+                        if !names.insert(name.clone()) {
+                            self.err(codes::DUPLICATE_MEMBER, span, format!("duplicate field `{name}`"));
+                            ok = false;
+                            continue;
+                        }
+                        match self.resolve_type(cx, t) {
+                            Ok(ty) if self.check_formation(&ty, Pos::Field, t.span) => fields.push(FieldInfo { name, span, ty, public }),
+                            _ => ok = false,
+                        }
+                    }
+                    vs.push(VariantInfo { name: v.name.name.clone(), span: v.span, shape, fields });
                 }
-                Ok(Resolved::Variants(vs))
+                if ok {
+                    Ok(Resolved::Variants(vs))
+                } else {
+                    Err(())
+                }
             }
             TypeSrc::Alias(a) => {
                 let t = self.resolve_type(cx, &a.ty)?;
@@ -208,44 +284,163 @@ impl<'a> Env<'a> {
         }
     }
 
+    /// The index in `types` of a source-defined type. Panics for a synthetic type id.
     pub fn type_idx(&self, id: TypeId) -> usize {
         self.core_types[id.index()]
     }
 
+    /// The index in `types` of a source-defined type; `None` for a synthetic one.
+    pub fn user_type(&self, id: TypeId) -> Option<usize> {
+        self.core_types.get(id.index()).copied()
+    }
+
     pub fn type_name(&self, id: TypeId) -> String {
-        let rec = &self.types[self.type_idx(id)];
-        format!("{}::{}", self.module_name(rec.src.module), rec.name)
+        match self.user_type(id) {
+            Some(idx) => {
+                let rec = &self.types[idx];
+                format!("{}::{}", self.module_name(rec.src.module), rec.name)
+            }
+            None => self.synth_str(id),
+        }
+    }
+
+    /// [0.2] The tuple type of the given elements (`()` for none).
+    pub fn tuple_ty(&mut self, elems: Vec<Ty>) -> Ty {
+        if elems.is_empty() {
+            return Ty::Unit;
+        }
+        Ty::Struct(self.synth_id(SynthType::Tuple(elems)))
+    }
+
+    /// [0.2] The built-in `Result<T, E>` (a synthetic enum until `std` provides it).
+    pub fn result_ty(&mut self, ok: Ty, err: Ty) -> Ty {
+        Ty::Enum(self.synth_id(SynthType::Result(ok, err)))
+    }
+
+    /// [0.2] `(T, E)` if `t` is a `Result` instance.
+    pub fn result_parts(&self, t: &Ty) -> Option<(Ty, Ty)> {
+        match t {
+            Ty::Enum(id) => match self.synth_of(*id) {
+                Some(SynthType::Result(a, b)) => Some((a.clone(), b.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// [0.2] Whether `t` is a tuple type.
+    pub fn is_tuple(&self, t: &Ty) -> bool {
+        matches!(t, Ty::Struct(id) if matches!(self.synth_of(*id), Some(SynthType::Tuple(_))))
+    }
+
+    fn synth_str(&self, id: TypeId) -> String {
+        match self.synth_of(id) {
+            Some(SynthType::Tuple(ts)) => {
+                let xs: Vec<String> = ts.iter().map(|t| self.ty_str(t)).collect();
+                format!("({})", xs.join(", "))
+            }
+            Some(SynthType::Result(a, b)) => format!("Result<{}, {}>", self.ty_str(a), self.ty_str(b)),
+            None => format!("<type {}>", id.0),
+        }
     }
 
     /// Fields of a struct (empty if its definition failed).
     pub fn struct_fields(&mut self, id: TypeId) -> Vec<FieldInfo> {
-        let idx = self.type_idx(id);
+        if let Some(SynthType::Tuple(ts)) = self.synth_of(id) {
+            return ts.iter().enumerate().map(|(k, t)| FieldInfo { name: k.to_string(), span: Span::DUMMY, ty: t.clone(), public: true }).collect();
+        }
+        let Some(idx) = self.user_type(id) else { return Vec::new() };
         match self.force_type(idx, Span::DUMMY) {
             Ok(Resolved::Fields(f)) => f,
             _ => Vec::new(),
         }
     }
 
+    /// The module of a source-defined struct or enum (`usize::MAX` for a synthetic type,
+    /// whose members are all public).
     pub fn struct_module(&self, id: TypeId) -> usize {
-        self.types[self.type_idx(id)].src.module
+        match self.user_type(id) {
+            Some(idx) => self.types[idx].src.module,
+            None => usize::MAX,
+        }
     }
 
     pub fn enum_variants(&mut self, id: TypeId) -> Vec<String> {
-        let idx = self.type_idx(id);
+        self.enum_variant_infos(id).into_iter().map(|v| v.name).collect()
+    }
+
+    /// [0.2] The variants of an enum with their payload fields (empty if its definition
+    /// failed).
+    pub fn enum_variant_infos(&mut self, id: TypeId) -> Vec<VariantInfo> {
+        if let Some(SynthType::Result(a, b)) = self.synth_of(id) {
+            let (a, b) = (a.clone(), b.clone());
+            let one = |name: &str, ty: Ty| VariantInfo {
+                name: name.into(),
+                span: Span::DUMMY,
+                shape: VariantShape::Tuple,
+                fields: vec![FieldInfo { name: "0".into(), span: Span::DUMMY, ty, public: true }],
+            };
+            return vec![one("Ok", a), one("Err", b)];
+        }
+        let Some(idx) = self.user_type(id) else { return Vec::new() };
         match self.force_type(idx, Span::DUMMY) {
             Ok(Resolved::Variants(v)) => v,
             _ => Vec::new(),
         }
     }
 
+    /// [0.2] Core `EnumDef.payloads`: one field-type list per variant, or empty when no
+    /// variant has a payload (the 0.1 shape).
+    pub fn enum_payloads(&mut self, id: TypeId) -> Vec<Vec<Ty>> {
+        let vs = self.enum_variant_infos(id);
+        if vs.iter().all(|v| v.fields.is_empty()) {
+            return Vec::new();
+        }
+        vs.into_iter().map(|v| v.fields.into_iter().map(|f| f.ty).collect()).collect()
+    }
+
+    /// Whether an enum has a variant with a payload (decided from the source, without
+    /// resolving the payload types).
+    pub fn enum_has_payloads(&self, id: TypeId) -> bool {
+        match self.user_type(id) {
+            Some(idx) => match self.types[idx].kind {
+                TypeSrc::Enum(e) => e.variants.iter().any(|v| !matches!(v.fields, ast::VariantFields::Unit)),
+                _ => false,
+            },
+            None => matches!(self.synth_of(id), Some(SynthType::Result(..))),
+        }
+    }
+
+    fn derives_copy(&self, idx: usize) -> bool {
+        self.types[idx].src.item.attrs.iter().any(|a| a.name.name == "derive" && a.args.iter().any(|x| x.name == "Copy"))
+    }
+
+    /// A struct is Copy when it derives Copy; a tuple when every element is Copy.
     pub fn struct_is_copy(&self, id: TypeId) -> bool {
-        let rec = &self.types[self.type_idx(id)];
-        rec.src.item.attrs.iter().any(|a| a.name.name == "derive" && a.args.iter().any(|x| x.name == "Copy"))
+        match self.user_type(id) {
+            Some(idx) => self.derives_copy(idx),
+            None => match self.synth_of(id) {
+                Some(SynthType::Tuple(ts)) => ts.iter().all(|t| self.is_copy(t)),
+                _ => false,
+            },
+        }
+    }
+
+    /// A fieldless enum is Copy (0.1). [0.2] An enum with payloads is Copy when it derives
+    /// Copy (its payloads are then checked to be Copy); `Result<T, E>` when `T` and `E` are.
+    pub fn enum_is_copy(&self, id: TypeId) -> bool {
+        match self.user_type(id) {
+            Some(idx) => !self.enum_has_payloads(id) || self.derives_copy(idx),
+            None => match self.synth_of(id) {
+                Some(SynthType::Result(a, b)) => self.is_copy(a) && self.is_copy(b),
+                _ => false,
+            },
+        }
     }
 
     /// The base of a refinement (one level), if resolved.
     pub fn refine_base(&mut self, id: TypeId) -> Option<Ty> {
-        let idx = self.type_idx(id);
+        let idx = self.user_type(id)?;
         match self.force_type(idx, Span::DUMMY) {
             Ok(Resolved::Base(t)) => Some(t),
             _ => None,
@@ -298,18 +493,28 @@ impl<'a> Env<'a> {
     /// Scalars: `bool`, machine integers, fieldless enums and refinements of those (a
     /// refinement's base is checked to be a scalar at its definition).
     pub fn is_scalar(&self, t: &Ty) -> bool {
-        matches!(t, Ty::Bool | Ty::Int(_) | Ty::Enum(_) | Ty::Refined(_))
+        match t {
+            Ty::Bool | Ty::Int(_) | Ty::Refined(_) => true,
+            // [0.2] An enum with payloads is not a scalar.
+            Ty::Enum(id) => !self.enum_has_payloads(*id),
+            _ => false,
+        }
     }
 
-    /// Options own their payload, which must be an executable Copy value.
+    /// Options own their payload: an executable Copy value in 0.1; [0.2] any executable type
+    /// except a slice.
     pub fn is_option_payload(&self, t: &Ty) -> bool {
+        if self.v02() {
+            return !t.is_spec_only() && !matches!(t, Ty::Slice(_));
+        }
         !t.is_spec_only() && self.is_copy(t)
     }
 
     /// ch. 01 §3.1.
     pub fn is_copy(&self, t: &Ty) -> bool {
         match t {
-            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Enum(_) | Ty::Refined(_) => true,
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Refined(_) => true,
+            Ty::Enum(id) => self.enum_is_copy(*id),
             Ty::Array(e, _) | Ty::Option(e) => self.is_copy(e),
             Ty::Struct(id) => self.struct_is_copy(*id),
             Ty::Slice(_) => false,
@@ -342,7 +547,10 @@ impl<'a> Env<'a> {
             Ty::Array(e, n) => format!("[{}; {n}]", self.ty_str(e)),
             Ty::Slice(e) => format!("[{}]", self.ty_str(e)),
             Ty::Option(e) => format!("Option<{}>", self.ty_str(e)),
-            Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => self.types[self.type_idx(*id)].name.clone(),
+            Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => match self.user_type(*id) {
+                Some(idx) => self.types[idx].name.clone(),
+                None => self.synth_str(*id),
+            },
             Ty::MathInt => "int".into(),
             Ty::MathNat => "nat".into(),
             Ty::Seq(e) => format!("Seq<{}>", self.ty_str(e)),
@@ -364,7 +572,8 @@ impl<'a> Env<'a> {
             self.err(codes::BAD_TYPE_POSITION, span, msg);
             return false;
         }
-        if pos == Pos::Field && !(self.is_scalar(t) || matches!(t, Ty::Array(..) | Ty::Struct(_))) {
+        // [0.2] Fields and payloads may have any executable type except a slice (ch. 01 §8.3).
+        if pos == Pos::Field && !self.v02() && !(self.is_scalar(t) || matches!(t, Ty::Array(..) | Ty::Struct(_))) {
             self.err(
                 codes::BAD_TYPE_POSITION,
                 span,
@@ -377,13 +586,20 @@ impl<'a> Env<'a> {
 
     fn formation(&mut self, t: &Ty, spec_ok: bool) -> Result<(), String> {
         match t {
-            Ty::Int(i) if i.is_wide() => Err(format!("`{}`: not supported in 0.1", i.name())),
+            Ty::Int(i) if i.is_wide() && !self.v02() => Err(format!("`{}`: not supported in 0.1", i.name())),
             Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Struct(_) | Ty::Enum(_) | Ty::Refined(_) => Ok(()),
             Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) | Ty::MathMap(..) | Ty::MathSet(_) => {
                 Err(format!("`{}`: not supported in 0.1", self.ty_str(t)))
             }
             Ty::Array(e, _) => {
                 self.formation(e, spec_ok)?;
+                // [0.2] Array elements may have any executable type except a slice.
+                if self.v02() {
+                    if matches!(**e, Ty::Slice(_)) {
+                        return Err("array elements cannot be slices".into());
+                    }
+                    return Ok(());
+                }
                 if !self.is_scalar(e) {
                     return Err(format!("array elements must be scalars, not `{}`", self.ty_str(e)));
                 }
@@ -392,7 +608,8 @@ impl<'a> Env<'a> {
             Ty::Option(e) => {
                 self.formation(e, false)?;
                 if !self.is_option_payload(e) {
-                    return Err(format!("the payload of `Option` must be an executable Copy type, not `{}`", self.ty_str(e)));
+                    let what = if self.v02() { "an executable type" } else { "an executable Copy type" };
+                    return Err(format!("the payload of `Option` must be {what}, not `{}`", self.ty_str(e)));
                 }
                 Ok(())
             }
@@ -413,31 +630,68 @@ impl<'a> Env<'a> {
         }
     }
 
-    /// Check every struct for by-value recursion (after all definitions are resolved).
+    /// The struct and enum types a value of type `t` contains by value: itself if nominal,
+    /// else through arrays, `Option`s, tuples and `Result`s. [0.2] Recursion through `Box`
+    /// and `Vec` would be allowed; nothing here looks through them.
+    fn contained_nominals(&mut self, t: &Ty, out: &mut Vec<TypeId>) {
+        match t {
+            Ty::Struct(id) | Ty::Enum(id) if self.user_type(*id).is_some() => out.push(*id),
+            Ty::Struct(id) | Ty::Enum(id) => match self.synth_of(*id).cloned() {
+                Some(SynthType::Tuple(ts)) => ts.iter().for_each(|x| self.contained_nominals(x, out)),
+                Some(SynthType::Result(a, b)) => {
+                    self.contained_nominals(&a, out);
+                    self.contained_nominals(&b, out);
+                }
+                None => {}
+            },
+            Ty::Array(e, _) | Ty::Option(e) => self.contained_nominals(e, out),
+            _ => {}
+        }
+    }
+
+    /// The component types of a source-defined struct (its fields) or enum (its payloads).
+    fn components(&mut self, id: TypeId) -> Vec<Ty> {
+        match self.user_type(id).map(|idx| self.types[idx].kind) {
+            Some(TypeSrc::Struct(_)) => self.struct_fields(id).into_iter().map(|f| f.ty).collect(),
+            Some(TypeSrc::Enum(_)) => self.enum_variant_infos(id).into_iter().flat_map(|v| v.fields.into_iter().map(|f| f.ty)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Check every struct (and, in 0.2, every enum with payloads) for by-value recursion
+    /// (after all definitions are resolved).
     pub fn check_struct_recursion(&mut self) {
         for idx in 0..self.types.len() {
             let Some(id) = self.types[idx].core else { continue };
-            if !matches!(self.types[idx].kind, TypeSrc::Struct(_)) {
+            let is_enum = matches!(self.types[idx].kind, TypeSrc::Enum(_));
+            if !matches!(self.types[idx].kind, TypeSrc::Struct(_)) && !(is_enum && self.enum_has_payloads(id)) {
                 continue;
             }
             let mut stack = vec![id];
             let mut seen = BTreeSet::new();
             let mut cyclic = false;
             while let Some(cur) = stack.pop() {
-                for f in self.struct_fields(cur) {
-                    if let Ty::Struct(next) = f.ty {
-                        if next == id {
-                            cyclic = true;
-                        } else if seen.insert(next) {
-                            stack.push(next);
-                        }
+                let mut next = Vec::new();
+                for t in self.components(cur) {
+                    self.contained_nominals(&t, &mut next);
+                }
+                for n in next {
+                    if n == id {
+                        cyclic = true;
+                    } else if seen.insert(n) {
+                        stack.push(n);
                     }
                 }
             }
             if cyclic {
                 let span = self.types[idx].src.item.span;
                 let name = self.types[idx].name.clone();
-                self.err(codes::TYPE_CYCLE, span, format!("struct `{name}` contains itself by value"));
+                if self.v02() {
+                    let what = if is_enum { "enum" } else { "struct" };
+                    self.err(codes::UNBOXED_RECURSIVE_TYPE, span, format!("{what} `{name}` contains itself by value (recursion must go through `Box` or `Vec`)"));
+                } else {
+                    self.err(codes::TYPE_CYCLE, span, format!("struct `{name}` contains itself by value"));
+                }
             }
         }
     }
@@ -446,6 +700,19 @@ impl<'a> Env<'a> {
     pub fn check_derive_copy(&mut self) {
         for idx in 0..self.types.len() {
             let Some(id) = self.types[idx].core else { continue };
+            if matches!(self.types[idx].kind, TypeSrc::Enum(_)) && self.enum_has_payloads(id) && self.derives_copy(idx) {
+                // [0.2] An enum deriving Copy needs Copy payloads (ch. 01 §8.3).
+                for v in self.enum_variant_infos(id) {
+                    for f in v.fields {
+                        if !self.is_copy(&f.ty) {
+                            let name = self.types[idx].name.clone();
+                            let ts = self.ty_str(&f.ty);
+                            self.err(codes::BAD_DERIVE_COPY, f.span, format!("enum `{name}` derives Copy, but variant `{}` has a payload of the non-Copy type `{ts}`", v.name));
+                        }
+                    }
+                }
+                continue;
+            }
             if !matches!(self.types[idx].kind, TypeSrc::Struct(_)) || !self.struct_is_copy(id) {
                 continue;
             }

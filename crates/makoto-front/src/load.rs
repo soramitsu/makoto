@@ -103,7 +103,7 @@ fn is_identifier(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_') && s != "_" && !crate::env::is_reserved(s)
 }
 
-pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], diags: &mut Diagnostics) -> Option<Loaded> {
+pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::LanguageProfile, diags: &mut Diagnostics) -> Option<Loaded> {
     let cands = candidates(files, diags);
     let mut source_map = SourceMap::new();
     let mut paths = Vec::new();
@@ -164,9 +164,14 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], diags: &mut Diagn
         if pd.has_errors() {
             parse_failed = true;
         } else {
-            // The parser accepts the 0.2 syntax (ch. 01 §8); this front end checks the 0.1
-            // language and refuses everything beyond it with the 0.1 codes.
-            let beyond = makoto_syntax::profile::constructs_beyond_0_1(&tree);
+            // The parser accepts the 0.2 syntax (ch. 01 §8). A 0.1 package is checked against
+            // the 0.1 language, and everything beyond it is refused with the 0.1 codes. A 0.2
+            // package may use the services profile, less what this front end does not check
+            // yet (`gate`).
+            let beyond = match profile {
+                crate::LanguageProfile::V0_1 => makoto_syntax::profile::constructs_beyond_0_1(&tree),
+                crate::LanguageProfile::V0_2 => crate::gate::unchecked_constructs(&tree),
+            };
             if !beyond.is_empty() {
                 parse_failed = true;
                 beyond.into_iter().for_each(|d| diags.push(d));
