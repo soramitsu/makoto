@@ -1022,17 +1022,24 @@ pub const OWNED_VALUES_OUTPUT: &[u8] = b"2\n4\n9\n";
 /// [0.2] Owned heap values, `Drop`, `Vec` places and `Unbox` (S2-11, Core part):
 ///
 /// ```text
-/// fn build(n: u8) -> Vec<u8> { let mut v = vec_new(); vec_push(&mut v, n); vec_push(&mut v, 0); v }
+/// fn build(n: u8) -> Vec<u8> uses alloc {
+///     let mut v = vec_new();
+///     if vec_try_reserve(&mut v, 2) { vec_push(&mut v, n); vec_push(&mut v, 0); }
+///     v
+/// }
 /// fn main() uses io, alloc {
 ///     let v = build(4);
-///     print v.len(); print v[0];                                  -> "2", "4"
+///     print v.len();                                              -> "2"
+///     if 0 < v.len() { print v[0]; }                              -> "4"
 ///     // v dropped here (the front end's drop elaboration)
 ///     match box_try_new(9u8) { None => print_str("none"), Some(b) => print *b }  -> "9"
 /// }
 /// ```
 ///
-/// The intrinsic records `box_try_new<u8>`, `vec_new<u8>` and `vec_push<u8>` follow the user
-/// functions, sorted by name.
+/// `vec_push` requires `len < cap` (ch. 03 §6.4), hence the reservation. The output is the
+/// one where every allocation succeeds. The intrinsic records `box_try_new<u8>`,
+/// `vec_new<u8>`, `vec_push<u8>` and `vec_try_reserve<u8>` follow the user functions, sorted
+/// by name.
 pub fn owned_values() -> Program {
     let mut pb = ProgramBuilder::new("owned_values");
     let u8t = int(U8);
@@ -1042,18 +1049,28 @@ pub fn owned_values() -> Program {
     let box_new = pb.add_intrinsic_record(Intrinsic::Heap(HeapOp::BoxTryNew), &[u8t.clone()]);
     let vec_new = pb.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecNew), &[u8t.clone()]);
     let vec_push = pb.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecPush), &[u8t.clone()]);
+    let reserve = pb.add_intrinsic_record(Intrinsic::Heap(HeapOp::VecTryReserve), &[u8t.clone()]);
 
     let mut f = FnBuilder::new("main", "build", vec_u8.clone());
+    f.uses(Effect::Alloc);
     let n = f.param("n", u8t.clone(), ParamMode::Value);
     let v = f.local_mut("v", vec_u8.clone());
     let t = f.temp(vec_u8.clone());
+    let ok = f.temp(Ty::Bool);
     pb.define_fn(
         build_fn,
         f.finish(vec![
             call(Some(t), vec_new, vec![]),
             let_(v, use_(mov(t))),
-            call(None, vec_push, vec![Arg::Mut(pl(v)), Arg::Value(copy(n))]),
-            call(None, vec_push, vec![Arg::Mut(pl(v)), Arg::Value(cint(0, U8))]),
+            call(Some(ok), reserve, vec![Arg::Mut(pl(v)), Arg::Value(cint(2, USIZE))]),
+            if_(
+                copy(ok),
+                vec![
+                    call(None, vec_push, vec![Arg::Mut(pl(v)), Arg::Value(copy(n))]),
+                    call(None, vec_push, vec![Arg::Mut(pl(v)), Arg::Value(cint(0, U8))]),
+                ],
+                vec![],
+            ),
             ret(mov(v)),
         ]),
     );
@@ -1062,6 +1079,7 @@ pub fn owned_values() -> Program {
     m.uses(Effect::Io).uses(Effect::Alloc);
     let v = m.temp(vec_u8.clone());
     let len = m.temp(int(USIZE));
+    let some = m.temp(Ty::Bool);
     let i = m.temp(int(USIZE));
     let x = m.temp(u8t.clone());
     let ob = m.temp(opt(Ty::Box(Box::new(u8t.clone()))));
@@ -1069,9 +1087,10 @@ pub fn owned_values() -> Program {
     let y = m.temp(u8t.clone());
     let mut body = vec![call(Some(v), build_fn, vec![Arg::Value(cint(4, U8))]), let_(len, Rvalue::Len(pl(v)))];
     print_line(&mut m, &mut body, &pb, copy(len));
-    body.push(bounds_check(i, cint(0, USIZE), pl(v)));
-    body.push(let_(x, Rvalue::Load(pl_index(pl(v), i))));
-    print_line(&mut m, &mut body, &pb, copy(x));
+    body.push(let_(some, bin(BinOp::Lt, cint(0, USIZE), copy(len))));
+    let mut read = vec![bounds_check(i, cint(0, USIZE), pl(v)), let_(x, Rvalue::Load(pl_index(pl(v), i)))];
+    print_line(&mut m, &mut read, &pb, copy(x));
+    body.push(if_(copy(some), read, vec![]));
     body.push(drop_(pl(v)));
     body.push(call(Some(ob), box_new, vec![Arg::Value(cint(9, U8))]));
     let mut some_arm = vec![let_(y, unbox(b))];

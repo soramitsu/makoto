@@ -246,6 +246,11 @@ fn owned_values_are_dropped_or_moved_and_linear_values_moved() {
     rejects(&with_body(&p, f, vec![let_(n, use_(cint(1, IntTy::U8))), drop_(pl(n)), ret_unit()]), E_DROPS, "Copy place");
     let overwrite = vec![mk(), let_(m, use_(mov(v))), call(Some(w), new, vec![]), assign(pl(m), mov(w)), drop_(pl(m)), ret_unit()];
     rejects(&with_body(&p, f, overwrite), E_DROPS, "before it is overwritten");
+    // S2-11: a `Drop` of a moved place, and a use after a move.
+    let moved = vec![mk(), let_(m, use_(mov(v))), drop_(pl(v)), drop_(pl(m)), ret_unit()];
+    rejects(&with_body(&p, f, moved), E_DROPS, "not definitely initialized");
+    let reused = vec![mk(), let_(m, use_(mov(v))), let_(w, use_(mov(v))), drop_(pl(m)), drop_(pl(w)), ret_unit()];
+    rejects(&with_body(&p, f, reused), E_INIT, "not definitely initialized (or was moved)");
     let replaced = vec![
         mk(),
         let_(m, use_(mov(v))),
@@ -369,6 +374,17 @@ fn spawn_and_with_lock_follow_their_signatures() {
     let mut q = t.p.clone();
     q.fns[t.locker.index()].locals[t.m.index()].ty = U8;
     rejects(&q, E_TASKS, "not a `Mutex`");
+    // A mutex reached through `Shared` (ch. 03 §6.2), and a lock body of the wrong content type.
+    let mut q = t.p.clone();
+    q.fns[t.locker.index()].locals[t.m.index()].ty = Ty::Shared(bx(Ty::Mutex(bx(U8))));
+    let through = vec![with_lock(None, pl_deref(pl(t.m)), t.body, vec![]), ret_unit()];
+    accepts(&with_body(&q, t.locker, through));
+    let mut q = t.p.clone();
+    q.fns[t.locker.index()].locals[t.m.index()].ty = Ty::Mutex(bx(U32));
+    rejects(&q, E_TASKS, "the lock content has type `u32`");
+    let mut q = t.p.clone();
+    q.fns[t.body.index()].params[0].mode = ParamMode::Value;
+    rejects(&q, E_TASKS, "must be `&mut` of the lock content");
 }
 
 #[test]
