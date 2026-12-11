@@ -90,7 +90,8 @@ pub(crate) fn compare_all(
         runs.push(("example", name, ex.span, run, observed));
     }
     if !ids.is_empty() {
-        let built = super::build_checked_core(&suite, &ids, &recipe, work)?;
+        let runtime = crate::compiler::runtime_of(verified.package());
+        let built = super::build_checked_with(&suite, &ids, &runtime, &recipe, work)?;
         for (index, (kind, name, span, run, observed)) in runs.iter().enumerate() {
             if let Some(why) = judge(&built.path, index, work, run, observed)? {
                 disagreements += 1;

@@ -439,7 +439,8 @@ mod tests {
     fn refuses_bad_packages_with_their_codes() {
         let p = Pkg::new("nomanifest", &[("src/main.mkt", MAIN)]);
         assert!(codes(&load(&p.0).unwrap_err()).contains(&"O0402".to_string()));
-        let p = Pkg::new("toolchain", &[("Kamotsu.toml", &MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"")), ("src/main.mkt", MAIN), ("src/m.mkt", "")]);
+        // 0.1.0 and 0.2.0 are both built by this toolchain; 0.3.0 is not.
+        let p = Pkg::new("toolchain", &[("Kamotsu.toml", &MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.3.0\"")), ("src/main.mkt", MAIN), ("src/m.mkt", "")]);
         assert!(codes(&load(&p.0).unwrap_err()).contains(&"O0101".to_string()));
         let p = Pkg::new("orphan", &[("Kamotsu.toml", MANIFEST), ("src/main.mkt", MAIN), ("src/m.mkt", ""), ("src/n.spec.mkt", "")]);
         assert!(!codes(&load(&p.0).unwrap_err()).is_empty());

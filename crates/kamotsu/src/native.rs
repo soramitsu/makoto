@@ -257,13 +257,18 @@ pub(crate) fn build_checked(verified: &VerifiedPackage<'_>, recipe: &Recipe, out
     build_checked_with(verified.program(), &[], &crate::compiler::runtime_of(verified.package()), recipe, out_dir)
 }
 
-// The compiler also uses this for its own synthetic harnesses over a proved package. A test
-// suite has no `[runtime]` variant in the back end, so suites run with the default values.
+// A synthetic suite with no package behind it: the default `[runtime]` values. Used only by
+// the Linux recipe comparison test.
+#[cfg(all(test, target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn build_checked_core(program: &Program, cases: &[makoto_core::FnId], recipe: &Recipe, out_dir: &Path) -> Result<makoto_cgen::Artifact, Diagnostics> {
     build_checked_with(program, cases, &makoto_cgen::Runtime::default(), recipe, out_dir)
 }
 
-fn build_checked_with(
+/// Build `program` (with `cases`, a checked test suite) for `recipe`, with `runtime` the
+/// `[runtime]` values of the package it comes from. A suite that runs under the host runtime
+/// still gets the default values: `makoto_cgen` has no suite variant of
+/// `build_checked_host_with_runtime` yet (request to L10b in the L11 handoff).
+pub(crate) fn build_checked_with(
     program: &Program,
     cases: &[makoto_core::FnId],
     runtime: &makoto_cgen::Runtime,
@@ -282,7 +287,11 @@ fn build_checked_with(
             makoto_cgen::build_checked_host(program, cases, recipe, &libraries, out_dir)
         };
     }
-    let c = if cases.is_empty() { makoto_cgen::emit_c_with_runtime(program, Mode::Checked, runtime)? } else { makoto_cgen::emit_test_suite(program, cases)? };
+    let c = if cases.is_empty() {
+        makoto_cgen::emit_c_with_runtime(program, Mode::Checked, runtime)?
+    } else {
+        makoto_cgen::emit_test_suite_with_runtime(program, cases, runtime)?
+    };
     makoto_cgen::build(&c, recipe, out_dir)
 }
 
