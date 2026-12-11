@@ -1361,6 +1361,7 @@ static void echo_client(void *block, void *ret) {
     struct echo_job *j = block;
     /* Not os_local_port here: the acceptor waits on the listener, so it answers -EBUSY. */
     int64_t h = connect_port(j->port);
+    if (h < 1) fprintf(stderr, "echo client: os_connect %lld\n", (long long)h);
     CHECK(h >= 1);
     uint8_t out[100], in[100];
     for (int r = 0; r < j->rounds; ++r) {
@@ -1402,7 +1403,12 @@ static void file_task(void *block, void *ret) {
 }
 
 static void concurrency_tests(void) {
-    struct echo_job j = {listen_loopback(), 0, 64, 50, 0};
+    /* A backlog for all 64 clients at once: a full queue may refuse a connection. */
+#ifndef ECHO_BACKLOG
+#define ECHO_BACKLOG 128
+#endif
+    struct echo_job j = {mk_os_listen((const uint8_t *)"127.0.0.1", 9, 9, 0, ECHO_BACKLOG), 0, 64, 50, 0};
+    CHECK(j.listener >= 1);
     j.port = port_of(j.listener);
     uint64_t acceptor = mk_rt_spawn(echo_acceptor, &j, 0);
     uint64_t clients[64];
