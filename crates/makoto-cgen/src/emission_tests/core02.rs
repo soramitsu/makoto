@@ -1395,3 +1395,31 @@ fn spawned_tasks_share_a_lock_and_an_atomic_on_the_real_runtime() {
         }
     }
 }
+
+#[test]
+fn test_suites_take_the_runtime_values_and_0_1_suites_keep_their_bytes() {
+    let tuned = crate::Runtime { workers: 3, task_stack_kib: 512, max_handles: 1024 };
+    // A 0.1 suite does not run under the host runtime: the values change nothing.
+    let p = super::program("#[test]\nfn t() uses io { println(); }\nfn main() {}");
+    let case = super::function(&p, "t");
+    assert_eq!(
+        crate::emit_test_suite_with_runtime(&p, &[case], &tuned).unwrap(),
+        crate::emit_test_suite(&p, &[case]).unwrap()
+    );
+    // A 0.2 suite with `thread` runs its selected case as the root task. The validator still
+    // refuses 0.2 Core, so this calls the emitter directly, as the public function does.
+    let mut b = ProgramBuilder::new("suite");
+    let workers = sync(&mut b, SyncOp::RuntimeWorkers, &[]);
+    let mut t = FnBuilder::new("main", "t", Ty::Unit);
+    t.test().uses(Effect::Thread);
+    let n = t.local("n", Ty::Int(IntTy::U32));
+    let t = b.add_fn(t.finish(vec![call(Some(n), workers, vec![]), ret_unit()]));
+    main_fn(&mut b, FnBuilder::new("main", "main", Ty::Unit), vec![]);
+    let program = b.finish();
+    let c = crate::emit::translation_unit_with(&program, Mode::Checked, &[t], None, &tuned).unwrap();
+    assert!(c.contains(&format!("case 0: (void)mk_fn{}(); break;", t.0)), "{c}");
+    assert!(c.contains("if (selected >= 1) return 2;"), "{c}");
+    let limit = c.find("mk_rt_set_max_handles(UINT32_C(1024));").expect("handle bound");
+    let start = c.find("mk_rt_main(argc, argv, mk_entry, &status, UINT32_C(3), UINT32_C(512));").expect("entry");
+    assert!(limit < start, "{c}");
+}

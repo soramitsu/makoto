@@ -59,23 +59,30 @@ pub enum Mode {
 /// The shared validator establishes the provenance of every checked subscript,
 /// the initialization of slots and the exclusivity of mutable references.
 pub fn emit_c(program: &Program, mode: Mode) -> Result<String, Diagnostics> {
-    emit_program(program, mode, &[])
+    emit_program(program, mode, &[], &Runtime::default())
 }
 
 /// [0.2] As [`emit_c`], with the manifest's `[runtime]` values (`kotowari/05-toolchain.md`
 /// §11.1) compiled into the `main` of a program that runs under the host runtime. Every other
 /// program gets exactly the output of [`emit_c`].
 pub fn emit_c_with_runtime(program: &Program, mode: Mode, runtime: &Runtime) -> Result<String, Diagnostics> {
-    if program.entry.is_none() {
-        return Err(diagnostics([unsupported(Span::DUMMY, "library packages")]));
-    }
-    validate_native(makoto_validate::validate(program))?;
-    emit::translation_unit_with(program, mode, &[], None, runtime).map_err(|error| diagnostics([error]))
+    emit_program(program, mode, &[], runtime)
 }
 
 /// Emit one checked test executable. Each invocation runs exactly one parameterless
 /// harness selected by its decimal index, so output, process state and faults stay isolated.
 pub fn emit_test_suite(program: &Program, cases: &[makoto_core::FnId]) -> Result<String, Diagnostics> {
+    emit_test_suite_with_runtime(program, cases, &Runtime::default())
+}
+
+/// [0.2] As [`emit_test_suite`], with the manifest's `[runtime]` values compiled into the
+/// `main` of a suite that runs under the host runtime. Every other suite gets exactly the
+/// output of [`emit_test_suite`].
+pub fn emit_test_suite_with_runtime(
+    program: &Program,
+    cases: &[makoto_core::FnId],
+    runtime: &Runtime,
+) -> Result<String, Diagnostics> {
     if cases.is_empty() || cases.iter().any(|id| {
         program.fns.get(id.index()).is_none_or(|f| {
             !f.params.is_empty() || !f.requires.is_empty() || f.intrinsic.is_some() || f.ret != makoto_core::Ty::Unit
@@ -83,15 +90,15 @@ pub fn emit_test_suite(program: &Program, cases: &[makoto_core::FnId]) -> Result
     }) {
         return Err(diagnostics([bad_core(Span::DUMMY, "expected nonempty list of parameterless unit test harnesses")]));
     }
-    emit_program(program, Mode::Checked, cases)
+    emit_program(program, Mode::Checked, cases, runtime)
 }
 
-fn emit_program(program: &Program, mode: Mode, cases: &[makoto_core::FnId]) -> Result<String, Diagnostics> {
+fn emit_program(program: &Program, mode: Mode, cases: &[makoto_core::FnId], runtime: &Runtime) -> Result<String, Diagnostics> {
     if program.entry.is_none() {
         return Err(diagnostics([unsupported(Span::DUMMY, "library packages")]));
     }
     validate_native(makoto_validate::validate(program))?;
-    emit::translation_unit(program, mode, cases, None).map_err(|error| diagnostics([error]))
+    emit::translation_unit_with(program, mode, cases, None, runtime).map_err(|error| diagnostics([error]))
 }
 
 /// Emit a C11 translation unit or header for the public interface of a proved source library.
