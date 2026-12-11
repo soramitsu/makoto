@@ -481,3 +481,66 @@ fn main() { rd(\"hello\"); }",
         ok02(src);
     }
 }
+
+#[test]
+fn reads_inside_indices_and_bounds_precede_the_loans() {
+    let src = format!(
+        "{LOANS}
+fn halves(l: &mut [u8], r: &mut [u8]) {{}}
+fn main() {{
+    let mut a: [u8; 4] = [0; 4];
+    let m: usize = 2;
+    halves(&mut a[0..m], &mut a[m..a.len()]);
+    two(&mut a[a[0] as usize], &mut a[3]);
+}}"
+    );
+    ok02(&src);
+    // A by-value read as an argument of its own is not an index.
+    err02(&format!("{LOANS}\nfn h(v: &mut [u8; 4], x: u8) {{}}\nfn main() {{ let mut v: [u8; 4] = [0; 4]; h(&mut v, v[0]); }}"), codes::PATH_LOAN_CONFLICT);
+}
+
+#[test]
+fn specifications_see_tuples_payload_enums_results_and_views() {
+    let src = "
+#[derive(Copy)]
+enum E { A(u8), B { x: u64, y: bool }, C }
+spec fn weight(e: E) -> int {
+    match e {
+        E::A(n) => n as int,
+        E::B { x, y: _ } => x as int,
+        E::C => 0,
+    }
+}
+spec fn first(r: Result<(u8, u64), E>) -> int {
+    match r {
+        Ok((a, _)) => a as int,
+        Err(e) => weight(e),
+    }
+}
+fn pair(a: u8) -> Result<(u8, u64), E>
+    ensures match result { Ok((x, y)) => x == a && y == 7, Err(_) => false }
+    ensures first(result) == a as int
+{
+    Ok((a, 7))
+}
+fn total(s: &[u8]) -> usize
+    ensures result == s@.len()
+{
+    s.len()
+}
+fn main() {
+    let r = pair(3);
+    assert r == Ok((3, 7));
+    assert weight(E::A(2)) == 2 && weight(E::C) == 0;
+}";
+    let (_, json) = ok02(src);
+    assert!(json.contains("\"View\""), "{json}");
+    assert!(json.contains("\"Bind\""), "a SpecPattern::Bind: {json}");
+    // A refutable pattern nested under a variant is not lowered in specifications yet.
+    err02(
+        "spec fn f(o: Option<Option<bool>>) -> bool { match o { Some(Some(b)) => b, Some(None) => false, None => false } }\nfn main() {}",
+        codes::BAD_PATTERN,
+    );
+    // Machine integers are not lifted at an argument (ch. 02 §2.1): `x as int`.
+    err02("spec fn g(i: int) -> int { i }\nfn f(k: usize) -> usize ensures g(k) == 0 { 0 }\nfn main() {}", codes::TYPE_MISMATCH);
+}
