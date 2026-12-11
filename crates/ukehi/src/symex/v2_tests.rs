@@ -742,15 +742,72 @@ fn host_contracts_lift_u0006() {
     assert!(text.contains("∧ (cr0 < (0 : Int))"), "{text}");
     // No goal is raised at the host call (H1).
     assert!(obs.list.iter().all(|o| o.site != Some(Site(0))), "{:?}", ids(&obs));
-    // `os_unix_seconds` promises any `i64`: its empty record is its contract.
-    let mut pb = ProgramBuilder::new("t");
-    let clock = pb.add_fn(intrinsic_func(Intrinsic::Host(HostOp::UnixSeconds)));
-    let mut f = FnBuilder::new("main", "now", Ty::Int(IntTy::I64));
-    let t = f.local("t", Ty::Int(IntTy::I64));
-    pb.add_fn(f.finish(vec![call(Some(t), clock, vec![]), ret(copy(t))]));
-    let p = pb.finish();
+    // The clock records promise any `i64`: their declaration is `ensures true` (H2). A record
+    // without a clause has no declaration (U0007).
+    let clock = |op: HostOp, clause: Option<Spec>| {
+        let mut pb = ProgramBuilder::new("t");
+        let mut rec = intrinsic_func(Intrinsic::Host(op));
+        if let Some(prop) = clause {
+            rec.ensures.push(Clause { prop, origin: ClauseOrigin::Intrinsic, span: Span::DUMMY });
+        }
+        let id = pb.add_fn(rec);
+        let mut f = FnBuilder::new("main", "now", Ty::Int(IntTy::I64));
+        let t = f.local("t", Ty::Int(IntTy::I64));
+        pb.add_fn(f.finish(vec![call(Some(t), id, vec![]), ret(copy(t))]));
+        pb.finish()
+    };
+    let p = clock(HostOp::UnixSeconds, None);
     assert_eq!(crate::enumerate::admit(&p, Rules::V1).unwrap_err()[0].code, names::U_CHECKED_ONLY);
-    ok(&p);
+    assert_eq!(crate::enumerate::admit(&p, Rules::V2).unwrap_err()[0].code, names::U_NO_CONTRACT);
+    ok(&clock(HostOp::UnixSeconds, Some(s_bool(true))));
+    ok(&clock(HostOp::UnixMs, Some(s_bool(true))));
+    // Only those two rows promise nothing: the steady clock has a result range.
+    let e = crate::enumerate::admit(&clock(HostOp::SteadyMs, Some(s_bool(true))), Rules::V2).unwrap_err();
+    assert_eq!(e[0].code, names::U_HOST_CONTRACT_SHAPE);
+}
+
+/// `fn clear(b: &mut [u8]) -> i64 ensures result == 0 { let r = os_wipe(b); return r }`, with
+/// the record's clauses: none (a 0.1 record), its 0.1 contract, or a changed one.
+fn wiping(contract: Option<bool>) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let mut rec = intrinsic_func(Intrinsic::Host(HostOp::Wipe));
+    if let Some(exact) = contract {
+        let bytes = Ty::Seq(Box::new(Ty::Int(IntTy::U8)));
+        let out = || Spec::new(SpecKind::View(Box::new(Spec::new(SpecKind::Local(LocalId(0)), rec.locals[0].ty.clone(), Span::DUMMY))), bytes.clone(), Span::DUMMY);
+        let status = s_eq(s_lift(s_result(Ty::Int(IntTy::I64))), s_int(if exact { 0 } else { 1 }));
+        let k = BoundId(0);
+        let len = Spec::new(SpecKind::SeqLen(Box::new(out())), Ty::MathInt, Span::DUMMY);
+        let binder = Binder { id: k, name: "k".into(), ty: Ty::MathInt, range: Some(Box::new((s_int(0), len))) };
+        let at = Spec::new(SpecKind::SeqIndex(Box::new(out()), Box::new(Spec::new(SpecKind::Bound(k), Ty::MathInt, Span::DUMMY))), Ty::Int(IntTy::U8), Span::DUMMY);
+        let cleared = Spec::new(SpecKind::Forall(vec![binder], Box::new(s_eq(s_lift(at), s_int(0)))), Ty::Bool, Span::DUMMY);
+        for prop in [status, cleared] {
+            rec.ensures.push(Clause { prop, origin: ClauseOrigin::Intrinsic, span: Span::DUMMY });
+        }
+    }
+    let id = pb.add_fn(rec);
+    let mut f = FnBuilder::new("main", "clear", Ty::Int(IntTy::I64));
+    let b = f.param("b", Ty::Slice(Box::new(Ty::Int(IntTy::U8))), ParamMode::RefMut);
+    let r = f.local("r", Ty::Int(IntTy::I64));
+    let res = f.result();
+    f.ensures(s_eq(s_lift(res), s_int(0)));
+    pb.add_fn(f.finish(vec![call(Some(r), id, vec![Arg::Mut(pl(b))]), ret(copy(r))]));
+    pb.finish()
+}
+
+#[test]
+fn the_wipe_record_keeps_its_built_in_contract() {
+    // H6: no clause, or exactly the 0.1 contract; the built-in encoding states it once.
+    let shape = |p: &Program| {
+        let obs = ok(p);
+        let bundle = statements(p, &obs);
+        obs.list.iter().map(|o| (o.class, o.site, bundle.goal(&o.id).unwrap().statement.matches("wipe_index").count())).collect::<Vec<_>>()
+    };
+    let bare = shape(&wiping(None));
+    assert!(bare.iter().any(|(c, _, n)| *c == Class::Postcondition && *n > 0), "{bare:?}");
+    assert_eq!(shape(&wiping(Some(true))), bare);
+    let e = crate::enumerate::admit(&wiping(Some(false)), Rules::V2).unwrap_err();
+    assert_eq!(e[0].code, names::U_HOST_CONTRACT_SHAPE);
+    assert!(e[0].message.contains("H6"), "{e:?}");
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1088,4 +1145,100 @@ fn loans_at_refined_formals_raise_the_missing_predicate() {
     // D-39: only shared loans may strengthen.
     let e = v2(&loan_at_refined(true, true)).unwrap_err();
     assert!(e.message.contains("D-39"), "{e:?}");
+}
+
+// -------------------------------------------------------------------------------------------
+// §9.13 identities of instances
+
+/// `fn <name>(a: &[u32], i: usize) { let c = a[i]; }` for each name, in order.
+fn instances(names: &[&str]) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    for n in names {
+        let mut f = FnBuilder::new("main", n, Ty::Unit);
+        let a = f.param("a", Ty::Slice(Box::new(u32t())), ParamMode::Ref);
+        let iv = f.param("i", Ty::Int(IntTy::Usize), ParamMode::Value);
+        let c = f.local("c", Ty::Int(IntTy::Usize));
+        pb.add_fn(f.finish(vec![bounds_check(c, copy(iv), pl(a)), ret_unit()]));
+    }
+    pb.finish()
+}
+
+#[test]
+fn instances_are_identified_by_their_canonical_names() {
+    let ids_of = |p: &Program| ok(p).list.iter().map(|o| o.id.clone()).collect::<Vec<_>>();
+    let one = ids_of(&instances(&["sum<u32>", "{closure#0}"]));
+    assert_eq!(one, ["main::sum<u32>#s0.bounds.1", "main::{closure#0}#s0.bounds.1"]);
+    // Other instances and items never change an instance's identities.
+    let more = ids_of(&instances(&["sum<u64>", "<main::P as main::Tr>::m", "sum<u32>", "{closure#0}"]));
+    assert_eq!(more[2..], one[..]);
+    assert_eq!(more[1], "main::<main::P as main::Tr>::m#s0.bounds.1");
+    // Rules version 1 keeps the 0.1 identifier rule.
+    let e = crate::enumerate::enumerate_validated_with(&instances(&["sum<u32>"]), Rules::V1).unwrap_err();
+    assert_eq!(e.code, names::U_IDENT);
+    // Not a canonical name: unbalanced, a dot, a stray space.
+    for bad in ["sum<u32", "a.b", "sum <u32>", "f>"] {
+        assert_eq!(v2(&instances(&[bad])).unwrap_err().code, names::U_IDENT, "{bad}");
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// §9.9 atomics: calls with contracts whose results are fresh `wf` symbols
+
+/// A synchronisation record with the declaration `ensures true` (lane L12's convention).
+fn sync_record(op: SyncOp, name: &str, params: &[(&str, Ty, ParamMode)], ret: Ty) -> Func {
+    let mut g = FnBuilder::new("main", name, ret);
+    for (n, t, m) in params {
+        g.param(n, t.clone(), *m);
+    }
+    g.ensures_from(s_bool(true), ClauseOrigin::Intrinsic);
+    let mut f = g.finish(vec![]);
+    f.body = None;
+    f.intrinsic = Some(Intrinsic::Sync(op));
+    f
+}
+
+/// `fn twice(a: &Atomic<u32>) -> bool ensures result { let x = atomic_load(a); let y =
+/// atomic_load(a); return x == y }`: false, no fact about the cell survives. With `valid`,
+/// `return y <= 4294967295`: valid from the read's `wf` alone.
+fn two_loads(valid: bool) -> Program {
+    let mut pb = ProgramBuilder::new("t");
+    let cell = Ty::Atomic(Box::new(u32t()));
+    let load = pb.add_fn(sync_record(SyncOp::AtomicLoad, "atomic_load_u32", &[("a", cell.clone(), ParamMode::Ref)], u32t()));
+    let mut f = FnBuilder::new("main", "twice", Ty::Bool);
+    let a = f.param("a", cell, ParamMode::Ref);
+    let x = f.local("x", u32t());
+    let y = f.local("y", u32t());
+    let r = f.local("r", Ty::Bool);
+    let res = f.result();
+    f.ensures(res);
+    let body = vec![
+        call(Some(x), load, vec![Arg::Shared(pl(a))]),
+        call(Some(y), load, vec![Arg::Shared(pl(a))]),
+        let_(r, if valid { bin(BinOp::Le, copy(y), cint(4294967295, U32)) } else { bin(BinOp::Eq, copy(x), copy(y)) }),
+        ret(copy(r)),
+    ];
+    pb.add_fn(f.finish(body));
+    pb.finish()
+}
+
+#[test]
+fn atomic_reads_are_fresh_symbols() {
+    let p = two_loads(true);
+    let obs = ok(&p);
+    let post = goal(&obs, Class::Postcondition, 0);
+    assert_eq!(Cx::new(&p).counterexample(&p, &post.goal), None);
+    let p = two_loads(false);
+    // An atomic record is a 0.2 construct, and a record without a declaration is refused.
+    assert!(crate::enumerate::admit(&p, Rules::V1).is_err());
+    let obs = ok(&p);
+    let post = goal(&obs, Class::Postcondition, 0);
+    let text = statements(&p, &obs).goal(&post.id).unwrap().statement.clone();
+    assert!(text.contains("(cr0 : Int)") && text.contains("(cr1 : Int)"), "{text}");
+    // Each read is `wf` at `u32` and nothing else: two reads may differ.
+    let cex = Cx::new(&p).counterexample(&p, &post.goal).expect("two reads may differ");
+    let read = |n: &str| cex.iter().find(|(s, _)| s == n).map(|(_, v)| v.clone());
+    assert_ne!(read("cr0"), read("cr1"), "{cex:?}");
+    let mut bare = two_loads(false);
+    bare.fns.iter_mut().find(|f| matches!(f.intrinsic, Some(Intrinsic::Sync(_)))).expect("the record").ensures.clear();
+    assert_eq!(v2(&bare).unwrap_err().code, names::U_NO_CONTRACT);
 }

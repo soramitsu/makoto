@@ -83,6 +83,22 @@ fn item_name(q: &QName, span: Span) -> R<String> {
     Ok(q.to_string())
 }
 
+/// The item component of a function's identities. [0.2] Under rules version 2 an instance or
+/// synthetic function is named by its canonical name (ch. 04 §9.13, ch. 03 §6.1), so that
+/// adding or removing other items never changes its identities. A function's name never
+/// reaches the logic, so no Lean escaping is involved.
+fn fn_item_name(q: &QName, span: Span, rules: Rules) -> R<String> {
+    if rules == Rules::V2 && !names::is_ident(&q.name) {
+        names::ident(&q.module, "module", span)?;
+        if !names::is_canonical_item(&q.name) {
+            return Err(Diagnostic::error(names::U_IDENT, span, format!("function `{}` has neither an identifier nor a canonical instance name", q.name.escape_debug()))
+                .with_note("canonical names are those of ch. 03 §6.1: `f<u64>`, `<T as m::Tr>::m`, `T::m`, `f::{closure#0}`, `{fn#…}::call`"));
+        }
+        return Ok(q.to_string());
+    }
+    item_name(q, span)
+}
+
 fn example_name(q: &QName, span: Span) -> R<String> {
     names::ident(&q.module, "module", span)?;
     let k = q.name.strip_prefix("@example").unwrap_or("");
@@ -117,7 +133,7 @@ pub(crate) fn enumerate_validated_with(p: &Program, rules: Rules) -> R<Obligatio
             continue;
         }
         let id = FnId(i as u32);
-        items.push(ItemOut { item: item_name(&f.name, f.span)?, kind: ItemKind::Function, deps_of: Some(Callable::Fn(id)), drafts: function(p, id, f)? });
+        items.push(ItemOut { item: fn_item_name(&f.name, f.span, rules)?, kind: ItemKind::Function, deps_of: Some(Callable::Fn(id)), drafts: function(p, id, f)? });
     }
     for ex in &p.examples {
         items.push(ItemOut { item: example_name(&ex.name, ex.span)?, kind: ItemKind::Example, deps_of: None, drafts: example(p, ex)? });

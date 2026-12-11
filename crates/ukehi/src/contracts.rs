@@ -5,17 +5,18 @@
 //!    clauses of its declaration in `std::intrinsics`, with origin `Intrinsic`. A record
 //!    without one is refused, naming the record and its first caller in table order.
 //!    Exempt are the console records (`print_*`, `println`, `read_byte`, `print_bytes`,
-//!    `eprint_bytes`), whose rule is the 0.1 rule (no contract), `os_unix_seconds` and
-//!    `os_unix_ms`, whose contract is empty (any `i64`), and `os_wipe`, whose H6
+//!    `eprint_bytes`), whose rule is the 0.1 rule (no contract), and `os_wipe`, whose H6
 //!    contract ("the buffer becomes all zeros, the result is zero") is Ukehi's built-in 0.1
-//!    rule and stays so; a clause on the `os_wipe` record is refused (`U0008`) so that the
-//!    contract cannot be applied twice.
+//!    rule and stays so (a 0.1 program keeps its goals, D-193). A record that promises
+//!    nothing beyond `wf` carries `ensures true` (the `std::intrinsics` convention of lane
+//!    L12), so a missing declaration is never mistaken for an empty contract.
 //! 2. **Host shapes (`U0008`).** The clauses of a host record must have exactly the shapes
 //!    below (H1–H6); anything else is refused. The shapes are the canonical Core of
 //!    ch. 03 §6.2, and they are what lane L4 lowers `std::intrinsics` to:
 //!
 //!    - H1: no `requires`.
-//!    - H2: at most one result-range clause `(-4095 <= result && result <= -1) || S`, where
+//!    - H2: at most one result-range clause `(-4095 <= result && result <= -1) || S`, or
+//!      `true` for `os_unix_seconds` and `os_unix_ms` (success range: any `i64`), where
 //!      `S` is built from `&&` and `||` of comparisons (`<`, `<=`, `>`, `>=`, `==`) between
 //!      linear terms, and every comparison mentions `result`. A linear term is an integer
 //!      literal, `result`, an integer parameter, the length of a slice parameter, `+`, `-`,
@@ -38,7 +39,10 @@
 //!      the call is encoded as the uninterpreted function `Makoto.V2.Host.<record>` of the
 //!      prelude (the spec has no Core node for an uninterpreted spec function; the body of `f`
 //!      would otherwise become an axiom).
-//!    - H5: nothing else. H6: `os_wipe` carries no clause (rule 1).
+//!    - H5: nothing else.
+//!    - H6: `os_wipe` carries no clause, or exactly its 0.1 contract `result == 0` and
+//!      `forall |k in 0..out.len()| out[k] == 0`, in that order. Either way the built-in
+//!      encoding states it once.
 
 use crate::names::{self, R, U_HOST_CONTRACT_SHAPE, U_NO_CONTRACT};
 use makoto_base::{Diagnostic, Span};
@@ -63,10 +67,11 @@ pub(crate) fn crypto_symbol(op: HostOp) -> Option<&'static str> {
 fn needs_contract(i: Intrinsic) -> bool {
     match i {
         Intrinsic::Heap(_) | Intrinsic::Sync(_) => true,
-        // `os_unix_seconds` and `os_unix_ms` promise any `i64` (ch. 04 §9.12 table): their
-        // declarations carry no clause, so an empty record is their contract. For every
-        // other host record a missing clause means a missing declaration.
-        Intrinsic::Host(op) => !matches!(op, HostOp::Wipe | HostOp::UnixSeconds | HostOp::UnixMs),
+        // `os_wipe` is a 0.1 record with a built-in contract (H6), so a 0.1 program keeps its
+        // goals under rules version 2 (D-193). Every other host record needs its declaration;
+        // one that promises nothing beyond `wf` carries `ensures true`, so that a missing
+        // declaration is never mistaken for an empty contract.
+        Intrinsic::Host(op) => op != HostOp::Wipe,
         Intrinsic::PrintInt
         | Intrinsic::PrintUint
         | Intrinsic::PrintBool
@@ -170,8 +175,22 @@ fn refuse(f: &Func, span: Span, msg: impl Into<String>) -> Diagnostic {
 /// Classify the clauses of a host record, refusing any shape outside H1–H6 (`U0008`).
 pub(crate) fn host_contract<'p>(_p: &Program, f: &'p Func, op: HostOp) -> R<HostContract<'p>> {
     if op == HostOp::Wipe {
-        if let Some(c) = f.requires.iter().chain(&f.ensures).next() {
-            return Err(refuse(f, c.span, "`os_wipe` keeps its built-in H6 contract and carries no clause"));
+        // H6: no clause (a 0.1 record), or exactly the two clauses of its 0.1 contract, which
+        // the built-in encoding states (symex.rs, `HostOp::Wipe`).
+        if let Some(c) = f.requires.first() {
+            return Err(refuse(f, c.span, "a `requires` clause (H1: the runtime validates every argument)"));
+        }
+        let buf = match f.params.as_slice() {
+            [prm] => prm.local,
+            _ => return Err(refuse(f, f.span, "`os_wipe` takes one buffer")),
+        };
+        match f.ensures.as_slice() {
+            [] => {}
+            [zero, cleared] if wipe_status(&zero.prop) && wipe_cleared(&cleared.prop, buf) && zero.origin == ClauseOrigin::Intrinsic && cleared.origin == ClauseOrigin::Intrinsic => {}
+            _ => {
+                let span = f.ensures.first().map_or(f.span, |c| c.span);
+                return Err(refuse(f, span, "`os_wipe` carries exactly its 0.1 contract: `ensures result == 0` and `ensures forall |k in 0..out.len()| out[k] == 0` (H6)"));
+            }
         }
         return Ok(HostContract::default());
     }
@@ -205,7 +224,9 @@ pub(crate) fn host_contract<'p>(_p: &Program, f: &'p Func, op: HostOp) -> R<Host
             }
             out.crypto = Some((buf, args));
             out.kinds.push(ClauseKind::Crypto);
-        } else if cx.range(&c.prop) {
+        } else if cx.range(&c.prop) || (matches!(op, HostOp::UnixSeconds | HostOp::UnixMs) && matches!(bare(&c.prop).kind, SpecKind::Bool(true))) {
+            // `ensures true` is the H2 clause of the two records whose success range is any
+            // `i64` (ch. 04 §9.12 table).
             if out.range.is_some() {
                 return Err(refuse(f, c.span, "a second result-range clause (H2)"));
             }
@@ -233,6 +254,28 @@ pub(crate) fn host_contract<'p>(_p: &Program, f: &'p Func, op: HostOp) -> R<Host
         }
     }
     Ok(out)
+}
+
+/// H6: `result == 0`.
+fn wipe_status(e: &Spec) -> bool {
+    matches!(&bare(e).kind, SpecKind::Binary(SpecBinOp::Eq, a, b) if matches!(bare(a).kind, SpecKind::Result) && int_lit(b) == Some(0))
+}
+
+/// H6: `forall |k in 0..out.len()| out[k] == 0`, over the buffer's final value.
+fn wipe_cleared(e: &Spec, buf: LocalId) -> bool {
+    let SpecKind::Forall(bs, body) = &bare(e).kind else { return false };
+    let [k] = bs.as_slice() else { return false };
+    let Some(range) = &k.range else { return false };
+    let is_buf = |s: &Spec| matches!(bare(s).kind, SpecKind::Local(l) if l == buf);
+    let lo = int_lit(&range.0) == Some(0);
+    let hi = matches!(&bare(&range.1).kind, SpecKind::SeqLen(v) if is_buf(v));
+    let cleared = match &bare(body).kind {
+        SpecKind::Binary(SpecBinOp::Eq, a, z) => {
+            int_lit(z) == Some(0) && matches!(&bare(a).kind, SpecKind::SeqIndex(v, i) if is_buf(v) && matches!(bare(i).kind, SpecKind::Bound(id) if id == k.id))
+        }
+        _ => false,
+    };
+    lo && hi && cleared
 }
 
 /// Structural equality of specification expressions, ignoring spans.
