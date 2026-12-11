@@ -124,6 +124,8 @@ fn encode(ctx: &Context, old: &Program, value: SpecValue) -> Option<Value> {
             }
             json!([ctx.qualified_type(id)?, fields])
         }
+        // [0.2] Not encodable by the 0.1 compatibility search.
+        SpecValue::Variant(..) | SpecValue::Map(_) | SpecValue::Set(_) | SpecValue::Opaque(..) => return None,
     })
 }
 

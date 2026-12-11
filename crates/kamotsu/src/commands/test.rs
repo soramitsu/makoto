@@ -152,6 +152,7 @@ fn annotate(mut d: Diagnostic, run: &makoto_interp::Run) -> Diagnostic {
     match &run.outcome {
         Outcome::Fault(f) => d = d.with_note(format!("faulted: `{}`", f.id())),
         Outcome::ResourceLimit(l) => d = d.with_note(l.to_string()),
+        Outcome::Inconclusive(m) => d = d.with_note(format!("inconclusive: {m}")),
         Outcome::Returned(_) => {}
     }
     for v in run.violations.iter().take(5) {

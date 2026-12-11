@@ -170,17 +170,39 @@ fn judge(binary: &Path, index: usize, work: &Path, run: &Run, observed: &[usize]
             }
         }
         Outcome::ResourceLimit(l) => Some(format!("the interpreter stopped on a resource limit ({l}); nothing to compare")),
+        Outcome::Inconclusive(m) => Some(format!("the interpreter reached no verdict ({m}); nothing to compare")),
     })
 }
 
 /// The observation format: integers in decimal, Booleans `true`/`false`, `()`, enums `v<k>`,
 /// `None` / `Some(x)`, arrays `[x,y]`, structs `{x,y}`.
+///
+/// [0.2] (provisional, owned by the native-harness lane): payload variants `v<k>(x,y)`,
+/// `Vec`s as arrays, `Box` and `Shared` as their payload, cells and tasks as `<mutex>`,
+/// `<atomic>` and `<task>`.
 pub fn render(v: &Value, out: &mut Vec<u8>) {
     match v {
         Value::Unit => out.extend_from_slice(b"()"),
         Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
         Value::Int(x, _) => out.extend_from_slice(x.to_string().as_bytes()),
+        Value::Big(x, _) => out.extend_from_slice(x.to_string().as_bytes()),
         Value::Enum(_, k) => out.extend_from_slice(format!("v{k}").as_bytes()),
+        Value::Variant(_, k, xs) => {
+            out.extend_from_slice(format!("v{k}(").as_bytes());
+            for (i, x) in xs.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                render(x, out);
+            }
+            out.push(b')');
+        }
+        Value::Vec(xs, _) => render(&Value::Array(xs.clone()), out),
+        Value::Box(x) => render(x, out),
+        Value::Shared(x) => render(x, out),
+        Value::Mutex(_) => out.extend_from_slice(b"<mutex>"),
+        Value::Atomic(_) => out.extend_from_slice(b"<atomic>"),
+        Value::Task(_) => out.extend_from_slice(b"<task>"),
         Value::Option(None) => out.extend_from_slice(b"None"),
         Value::Option(Some(x)) => {
             out.extend_from_slice(b"Some(");

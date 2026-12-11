@@ -10,14 +10,14 @@
 //! operand of `&&`, `||`, `==>` after an unknown left operand), that operand is evaluated
 //! *speculatively*: a domain violation there is unknown, not reported.
 
-use crate::value::{machine, missing_refinements, Slot, SpecValue, Value};
+use crate::value::{machine, machine_wide, missing_refinements, OpaqueKind, Slot, SpecValue, Value};
 use crate::Limits;
 use makoto_base::Span;
 use makoto_core::*;
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 use std::cell::{OnceCell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -79,8 +79,17 @@ enum Projection<'a> {
 }
 
 impl<'a> Projection<'a> {
+    /// A `Box` or `Shared` value denotes its payload in specifications (ch. 02 §11.1).
+    fn transparent(self) -> Self {
+        match self {
+            Self::Executable(Value::Box(x)) => Self::Executable(x).transparent(),
+            Self::Executable(Value::Shared(x)) => Self::Executable(x).transparent(),
+            other => other,
+        }
+    }
+
     fn field(self, index: u32) -> R<Self> {
-        let item = match self {
+        let item = match self.transparent() {
             Self::Executable(Value::Struct(_, fields)) => fields.get(index as usize).map(Self::Executable),
             Self::Specification(SpecValue::Struct(_, fields)) => fields.get(index as usize).cloned().map(Self::Specification),
             _ => return unknown("internal: field of a non-struct"),
@@ -287,8 +296,8 @@ impl<'p> Evaluator<'p> {
     }
 
     fn sequence_view<'a>(&mut self, env: &'a Env<'_>, e: &Spec) -> R<SequenceView<'a>> {
-        match self.projection(env, e)? {
-            Projection::Executable(Value::Array(elements)) => Ok(SequenceView::Executable(elements)),
+        match self.projection(env, e)?.transparent() {
+            Projection::Executable(Value::Array(elements) | Value::Vec(elements, _)) => Ok(SequenceView::Executable(elements)),
             Projection::Specification(SpecValue::Seq(elements)) => Ok(SequenceView::Spec(elements)),
             other => unknown(format!("internal: a sequence expression evaluated to {:?}", other.into_spec())),
         }
@@ -345,11 +354,57 @@ impl<'p> Evaluator<'p> {
                 };
                 self.wf(v, &base)? && self.refinement_holds(*id, v)?
             }
-            (Ty::Int(it), SpecValue::Int(x)) => *x >= BigInt::from(IntTy::min(*it)) && *x <= BigInt::from(IntTy::max(*it)),
+            (Ty::Int(it), SpecValue::Int(x)) => it.contains_big(x),
             (Ty::MathNat, SpecValue::Int(x)) => !x.is_negative(),
             (Ty::MathInt, SpecValue::Int(_)) | (Ty::Unit, SpecValue::Unit) | (Ty::Bool, SpecValue::Bool(_)) => true,
             (Ty::Enum(id), SpecValue::Enum(id2, i)) => {
-                id == id2 && matches!(self.p.types.get(id.index()), Some(TypeDef::Enum(e)) if (*i as usize) < e.variants.len())
+                id == id2
+                    && matches!(self.p.types.get(id.index()), Some(TypeDef::Enum(e))
+                        if (*i as usize) < e.variants.len() && e.payload(*i).is_empty())
+            }
+            (Ty::Enum(id), SpecValue::Variant(id2, i, xs)) => {
+                let payload = match self.p.types.get(id.index()) {
+                    Some(TypeDef::Enum(e)) if id == id2 && (*i as usize) < e.variants.len() && e.payload(*i).len() == xs.len() => {
+                        e.payload(*i).to_vec()
+                    }
+                    _ => return Ok(false),
+                };
+                for (t, x) in payload.iter().zip(xs.iter()) {
+                    if !self.wf(x, t)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            (Ty::Vec(e), SpecValue::Seq(xs)) => {
+                for x in xs.iter() {
+                    if !self.wf(x, e)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            // `Box` and `Shared` denote their payload; cells and tasks have no specification
+            // value, and their content is not part of `wf` (ch. 03 §6.4).
+            (Ty::Box(e) | Ty::Shared(e), _) => self.wf(v, e)?,
+            (Ty::Mutex(_), SpecValue::Opaque(OpaqueKind::Mutex, _))
+            | (Ty::Atomic(_), SpecValue::Opaque(OpaqueKind::Atomic, _))
+            | (Ty::Task(_), SpecValue::Opaque(OpaqueKind::Task, _)) => true,
+            (Ty::MathMap(kt, vt), SpecValue::Map(m)) => {
+                for (k, x) in m.iter() {
+                    if !self.wf(k, kt)? || !self.wf(x, vt)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            (Ty::MathSet(et), SpecValue::Set(s)) => {
+                for x in s.iter() {
+                    if !self.wf(x, et)? {
+                        return Ok(false);
+                    }
+                }
+                true
             }
             (Ty::Array(e, n), SpecValue::Seq(xs)) => {
                 if xs.len() != *n as usize {
@@ -423,8 +478,8 @@ impl<'p> Evaluator<'p> {
             },
             SpecKind::Bool(b) => Ok(SpecValue::Bool(*b)),
             SpecKind::Unit => Ok(SpecValue::Unit),
-            SpecKind::IntMin(t) => Ok(SpecValue::int(IntTy::min(*t))),
-            SpecKind::IntMax(t) => Ok(SpecValue::int(IntTy::max(*t))),
+            SpecKind::IntMin(t) => Ok(SpecValue::Int(t.min_big())),
+            SpecKind::IntMax(t) => Ok(SpecValue::Int(t.max_big())),
             SpecKind::Lift(x) => self.eval(env, x),
             SpecKind::Coerce(x) => {
                 // Obligations base to outermost: `nat` first, then the named refinements.
@@ -449,6 +504,16 @@ impl<'p> Evaluator<'p> {
             SpecKind::Not(x) => Ok(SpecValue::Bool(!self.truth(env, x)?)),
             SpecKind::Neg(x) => Ok(SpecValue::Int(-self.int(env, x)?)),
             SpecKind::Binary(op, a, b) => self.binary(env, e, *op, a, b),
+            SpecKind::Machine(op, t, args) if t.is_wide() => {
+                let mut xs = Vec::with_capacity(args.len());
+                for a in args {
+                    xs.push(self.int(env, a)?);
+                }
+                match machine_wide(*op, *t, &xs) {
+                    Some(r) => Ok(SpecValue::Int(r)),
+                    None => self.domain(e.span, format!("{op:?} at {t} outside its domain")),
+                }
+            }
             SpecKind::Machine(op, t, args) => {
                 let mut xs = Vec::new();
                 for a in args {
@@ -552,18 +617,11 @@ impl<'p> Evaluator<'p> {
             SpecKind::Match(s, arms) => {
                 let v = self.eval(env, s)?;
                 for arm in arms {
-                    if let Some(bind) = spec_pattern_matches(&arm.pattern, &v) {
-                        let pushed = match (bind, &arm.pattern) {
-                            (Some(payload), SpecPattern::Some(Some(b))) => {
-                                self.bounds.push((b.id, payload));
-                                true
-                            }
-                            _ => false,
-                        };
+                    if let Some(binds) = spec_pattern_binds(&arm.pattern, &v) {
+                        let pushed = binds.len();
+                        self.bounds.extend(binds);
                         let r = self.eval(env, &arm.body);
-                        if pushed {
-                            self.bounds.pop();
-                        }
+                        self.bounds.truncate(self.bounds.len() - pushed);
                         return r;
                     }
                 }
@@ -592,20 +650,94 @@ impl<'p> Evaluator<'p> {
             }
             SpecKind::Some(x) => Ok(SpecValue::Option(Some(Arc::new(self.eval(env, x)?)))),
             SpecKind::None => Ok(SpecValue::Option(None)),
-            SpecKind::Variant(id, i, payload) if payload.is_empty() => Ok(SpecValue::Enum(*id, *i)),
-            SpecKind::Variant(..)
-            | SpecKind::MapEmpty
-            | SpecKind::MapInsert(..)
-            | SpecKind::MapRemove(..)
-            | SpecKind::MapGet(..)
-            | SpecKind::MapDom(_)
-            | SpecKind::SetEmpty
-            | SpecKind::SetInsert(..)
-            | SpecKind::SetRemove(..)
-            | SpecKind::SetContains(..)
-            | SpecKind::SetLen(_)
-            | SpecKind::Tag(_)
-            | SpecKind::Capacity(_) => unknown("internal: a 0.2 specification term: not supported in 0.1"),
+            SpecKind::Variant(id, i, payload) => {
+                let mut out = Vec::with_capacity(payload.len());
+                for x in payload {
+                    out.push(self.eval(env, x)?);
+                }
+                Ok(SpecValue::variant(*id, *i, out))
+            }
+            SpecKind::MapEmpty => Ok(SpecValue::Map(Arc::new(BTreeMap::new()))),
+            SpecKind::MapInsert(m, k, v) => {
+                let m = self.map(env, m)?;
+                let k = self.eval(env, k)?;
+                let v = self.eval(env, v)?;
+                let mut out = (*m).clone();
+                out.insert(k, v);
+                Ok(SpecValue::Map(Arc::new(out)))
+            }
+            SpecKind::MapRemove(m, k) => {
+                let m = self.map(env, m)?;
+                let k = self.eval(env, k)?;
+                if !m.contains_key(&k) {
+                    return Ok(SpecValue::Map(m));
+                }
+                let mut out = (*m).clone();
+                out.remove(&k);
+                Ok(SpecValue::Map(Arc::new(out)))
+            }
+            SpecKind::MapGet(m, k) => {
+                let m = self.map(env, m)?;
+                let k = self.eval(env, k)?;
+                Ok(SpecValue::Option(m.get(&k).map(|v| Arc::new(v.clone()))))
+            }
+            SpecKind::MapDom(m) => {
+                let m = self.map(env, m)?;
+                Ok(SpecValue::Set(Arc::new(m.keys().cloned().collect())))
+            }
+            SpecKind::SetEmpty => Ok(SpecValue::Set(Arc::new(BTreeSet::new()))),
+            SpecKind::SetInsert(s, x) | SpecKind::SetRemove(s, x) => {
+                let s = self.set(env, s)?;
+                let x = self.eval(env, x)?;
+                let insert = matches!(e.kind, SpecKind::SetInsert(..));
+                if s.contains(&x) == insert {
+                    return Ok(SpecValue::Set(s));
+                }
+                let mut out = (*s).clone();
+                if insert {
+                    out.insert(x);
+                } else {
+                    out.remove(&x);
+                }
+                Ok(SpecValue::Set(Arc::new(out)))
+            }
+            SpecKind::SetContains(s, x) => {
+                let s = self.set(env, s)?;
+                let x = self.eval(env, x)?;
+                Ok(SpecValue::Bool(s.contains(&x)))
+            }
+            SpecKind::SetLen(s) => Ok(SpecValue::Int(BigInt::from(self.set(env, s)?.len()))),
+            SpecKind::Tag(x) => {
+                let tag = match self.projection(env, x)?.transparent() {
+                    Projection::Executable(v) => v.tag(),
+                    Projection::Specification(v) => v.tag(),
+                };
+                match tag {
+                    Some(k) => Ok(SpecValue::Int(BigInt::from(k))),
+                    None => unknown("internal: the tag of a value that is not an enum or Option"),
+                }
+            }
+            SpecKind::Capacity(x) => match self.projection(env, x)?.transparent() {
+                Projection::Executable(Value::Vec(_, cap)) => Ok(SpecValue::Int(BigInt::from(*cap))),
+                Projection::Executable(_) => unknown("internal: the capacity of a value that is not a Vec"),
+                // A `Vec` seen as a sequence has lost its capacity (an example argument, a
+                // ghost value): not checkable here.
+                Projection::Specification(_) => unknown("the capacity of a specification value is not known"),
+            },
+        }
+    }
+
+    fn map(&mut self, env: &Env, e: &Spec) -> R<Arc<BTreeMap<SpecValue, SpecValue>>> {
+        match self.eval(env, e)? {
+            SpecValue::Map(m) => Ok(m),
+            other => unknown(format!("internal: a map expression evaluated to {other:?}")),
+        }
+    }
+
+    fn set(&mut self, env: &Env, e: &Spec) -> R<Arc<BTreeSet<SpecValue>>> {
+        match self.eval(env, e)? {
+            SpecValue::Set(s) => Ok(s),
+            other => unknown(format!("internal: a set expression evaluated to {other:?}")),
         }
     }
 
@@ -818,15 +950,24 @@ pub(crate) fn euclid(x: &BigInt, y: &BigInt) -> (BigInt, BigInt) {
     }
 }
 
-/// `Some(payload)` if the pattern matches (`payload` is the `Some` payload when bound).
-fn spec_pattern_matches(pat: &SpecPattern, v: &SpecValue) -> Option<Option<SpecValue>> {
+/// The bound variables a specification pattern binds, if it matches (ch. 02 §11.2).
+pub(crate) fn spec_pattern_binds(pat: &SpecPattern, v: &SpecValue) -> Option<Vec<(BoundId, SpecValue)>> {
     match (pat, v) {
-        (SpecPattern::Wildcard, _) => Some(None),
-        (SpecPattern::Some(_), SpecValue::Option(Some(x))) => Some(Some((**x).clone())),
-        (SpecPattern::None, SpecValue::Option(None)) => Some(None),
-        (SpecPattern::Variant(i), SpecValue::Enum(_, j)) if i == j => Some(None),
-        (SpecPattern::Bool(b), SpecValue::Bool(c)) if b == c => Some(None),
-        (SpecPattern::Int(s), SpecValue::Int(x)) if parse_int(s).as_ref() == Some(x) => Some(None),
+        (SpecPattern::Wildcard, _) => Some(Vec::new()),
+        (SpecPattern::Some(b), SpecValue::Option(Some(x))) => {
+            Some(b.as_ref().map(|b| (b.id, (**x).clone())).into_iter().collect())
+        }
+        (SpecPattern::None, SpecValue::Option(None)) => Some(Vec::new()),
+        (SpecPattern::Variant(i), SpecValue::Enum(_, j) | SpecValue::Variant(_, j, _)) if i == j => Some(Vec::new()),
+        (SpecPattern::Bool(b), SpecValue::Bool(c)) if b == c => Some(Vec::new()),
+        (SpecPattern::Int(s), SpecValue::Int(x)) if parse_int(s).as_ref() == Some(x) => Some(Vec::new()),
+        (SpecPattern::Bind { variant, binders }, v) if v.tag() == Some(*variant) => {
+            let payload = v.payload();
+            if binders.len() != payload.len() {
+                return None;
+            }
+            Some(binders.iter().zip(payload).filter_map(|(b, x)| b.as_ref().map(|b| (b.id, x))).collect())
+        }
         _ => None,
     }
 }
@@ -908,8 +1049,15 @@ pub(crate) fn same_modulo_spans(a: &Spec, b: &Spec) -> bool {
             SpecKind::Match(s, arms) => {
                 erase(s);
                 for a in arms {
-                    if let SpecPattern::Some(Some(b)) = &mut a.pattern {
-                        erase_binder(b);
+                    match &mut a.pattern {
+                        SpecPattern::Some(Some(b)) => erase_binder(b),
+                        SpecPattern::Bind { binders, .. } => binders.iter_mut().flatten().for_each(erase_binder),
+                        SpecPattern::Some(None)
+                        | SpecPattern::None
+                        | SpecPattern::Variant(_)
+                        | SpecPattern::Int(_)
+                        | SpecPattern::Bool(_)
+                        | SpecPattern::Wildcard => {}
                     }
                     erase(&mut a.body);
                 }

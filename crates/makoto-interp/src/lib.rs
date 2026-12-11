@@ -22,14 +22,18 @@
 //! one is an [`Outcome::ResourceLimit`] (or an unknown check), never a hang or a stack
 //! overflow. Runs execute on a dedicated thread with a large stack.
 
+mod builtins;
 pub mod candidate;
 mod coverage;
 mod exec;
+mod sched;
 mod spec_eval;
 mod value;
+mod world;
 
 pub use coverage::ExecutionCoverage;
-pub use value::{fits, to_exec, FaultClass, SpecValue, Value};
+pub use value::{fits, to_exec, CellId, FaultClass, OpaqueKind, SpecValue, TaskId, Value};
+pub use world::World;
 
 use makoto_base::{Diagnostic, Span};
 use makoto_core::*;
@@ -219,6 +223,45 @@ pub enum Outcome {
     Returned(Value),
     Fault(Fault),
     ResourceLimit(ResourceLimit),
+    /// [0.2] The run reached no verdict (ch. 05 §11.8): a deadlock (no runnable task while
+    /// the entry task is blocked), an exhausted world sequence, or an intrinsic called outside
+    /// its precondition. Never a fault.
+    Inconclusive(String),
+}
+
+/// [0.2] Allocation failure injection (D-173, ch. 05 §11.3). Allocations are numbered from
+/// 0 in execution order across all tasks: every `vec_try_reserve` that must grow the
+/// capacity, every `box_try_new` and `shared_try_new`, and every `Spawn`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AllocFailure {
+    /// Every allocation succeeds.
+    #[default]
+    Never,
+    /// Allocation number `n` fails (`--alloc-fail-at n`).
+    At(u64),
+    /// Allocations fail pseudo-randomly, one in four, from this seed (`--alloc-fail-seed`).
+    Seed(u64),
+}
+
+/// [0.2] The inputs of an execution beyond its console (ch. 05 §11.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunOptions {
+    /// `--sched-seed`: fixes the order in which tasks run.
+    pub sched_seed: u64,
+    pub alloc_failure: AllocFailure,
+    /// `--world`: the answers of the `time`, `rand` and `env` host operations.
+    pub world: World,
+}
+
+/// [0.2] A conformance violation (ch. 05 §11.8): the Core program broke a rule that the
+/// front end guarantees, such as dropping a linear value or leaving one unconsumed at a
+/// `Return`. A toolchain bug, not a property of the source program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConformanceViolation {
+    pub item: QName,
+    pub site: Option<Site>,
+    pub span: Span,
+    pub reason: String,
 }
 
 /// The observations of one execution.
@@ -227,11 +270,15 @@ pub struct Run {
     pub outcome: Outcome,
     /// The bytes written by console intrinsics (also written to the caller's sink).
     pub output: Vec<u8>,
+    /// [0.2] The bytes written by `eprint_bytes`.
+    pub stderr: Vec<u8>,
     /// Checks that failed, in the order they were made.
     pub violations: Vec<CheckRecord>,
     /// Checks whose result was unknown.
     pub unknown: Vec<CheckRecord>,
     pub domain_violations: Vec<DomainViolation>,
+    /// [0.2] Conformance violations (linearity and drops), in the order found.
+    pub conformance: Vec<ConformanceViolation>,
     pub stats: CheckStats,
     /// Records beyond [`Limits::max_records`], counted but not kept.
     pub dropped_records: u64,
@@ -239,6 +286,10 @@ pub struct Run {
     /// After a normal return of a directly run function: the final value of each `&mut`
     /// parameter (`None` for the other parameters).
     pub referents: Vec<Option<Value>>,
+    /// [0.2] Allocations attempted (the indices `--alloc-fail-at` can name are `0..n`).
+    pub allocations: u64,
+    /// [0.2] Tasks spawned.
+    pub tasks_spawned: u64,
 }
 
 impl Run {
@@ -291,9 +342,10 @@ pub struct TestReport {
 }
 
 impl TestReport {
-    /// Returned normally with no failed check and no domain violation.
+    /// Returned normally with no failed check, no domain violation and no conformance
+    /// violation.
     pub fn passed(&self) -> bool {
-        matches!(self.run.outcome, Outcome::Returned(_)) && self.run.contracts_ok()
+        matches!(self.run.outcome, Outcome::Returned(_)) && self.run.contracts_ok() && self.run.conformance.is_empty()
     }
 }
 
@@ -331,7 +383,7 @@ impl ExampleReport {
     pub fn passed(&self) -> bool {
         self.checks.iter().all(|c| c.verdict == Verdict::Holds)
             && self.domain_violations.is_empty()
-            && self.run.as_ref().is_some_and(|r| matches!(r.outcome, Outcome::Returned(_)) && r.contracts_ok())
+            && self.run.as_ref().is_some_and(|r| matches!(r.outcome, Outcome::Returned(_)) && r.contracts_ok() && r.conformance.is_empty())
     }
 }
 
@@ -384,6 +436,7 @@ pub struct Interpreter<'p> {
     check_contracts: bool,
     constants: OnceLock<ConstantsReport>,
     coverage: Option<ExecutionCoverage>,
+    options: RunOptions,
 }
 
 /// Stack size of the interpreter thread. Deep Core recursion and recursive specification
@@ -413,7 +466,44 @@ impl<'p> Interpreter<'p> {
     /// absent when only functions, tests or examples are run).
     pub fn new(program: &'p Program) -> Result<Self, Error> {
         makoto_validate::validate_partial(program).map_err(Error::IllFormed)?;
-        Ok(Interpreter { program, limits: Limits::default(), check_contracts: true, constants: OnceLock::new(), coverage: None })
+        Ok(Self::unvalidated(program))
+    }
+
+    /// An interpreter for a program that has not been validated here. Executing Core that is
+    /// not well formed can end in [`Error::Internal`].
+    pub(crate) fn unvalidated(program: &'p Program) -> Self {
+        Interpreter {
+            program,
+            limits: Limits::default(),
+            check_contracts: true,
+            constants: OnceLock::new(),
+            coverage: None,
+            options: RunOptions::default(),
+        }
+    }
+
+    /// [0.2] The scheduler seed, allocation failure injection and world of every run.
+    pub fn with_run_options(mut self, options: RunOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// [0.2] `--sched-seed S`.
+    pub fn with_sched_seed(mut self, seed: u64) -> Self {
+        self.options.sched_seed = seed;
+        self
+    }
+
+    /// [0.2] `--alloc-fail-at N` / `--alloc-fail-seed S`.
+    pub fn with_alloc_failure(mut self, failure: AllocFailure) -> Self {
+        self.options.alloc_failure = failure;
+        self
+    }
+
+    /// [0.2] `--world FILE`, parsed with [`World::from_json`].
+    pub fn with_world(mut self, world: World) -> Self {
+        self.options.world = world;
+        self
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -448,7 +538,7 @@ impl<'p> Interpreter<'p> {
     }
 
     fn machine(&self) -> exec::Machine<'_> {
-        exec::Machine::new(self.program, self.limits, self.check_contracts, self.coverage())
+        exec::Machine::with_options(self.program, self.limits, self.check_contracts, self.coverage(), &self.options)
     }
 
     /// Execute the entry point with empty input and write its completed output to `sink`.
@@ -470,6 +560,20 @@ impl<'p> Interpreter<'p> {
     ) -> Result<EntryRun, Error> {
         let entry = self.program.entry.ok_or(Error::NoEntry)?;
         let run = on_big_stack(move || self.machine().with_io(input, output).run_function(entry, Vec::new(), false))??;
+        Ok(Self::entry_result(run))
+    }
+
+    /// [`Self::run_entry_with_io`] with a live error stream for `eprint_bytes`.
+    pub fn run_entry_with_streams(
+        &self,
+        input: &mut (dyn Read + Send),
+        output: &mut (dyn Write + Send),
+        error: &mut (dyn Write + Send),
+    ) -> Result<EntryRun, Error> {
+        let entry = self.program.entry.ok_or(Error::NoEntry)?;
+        let run = on_big_stack(move || {
+            self.machine().with_io(input, output).with_error_stream(error).run_function(entry, Vec::new(), false)
+        })??;
         Ok(Self::entry_result(run))
     }
 
@@ -554,3 +658,5 @@ impl<'p> Interpreter<'p> {
 
 #[cfg(test)]
 mod execution_tests;
+#[cfg(test)]
+mod tests_02;

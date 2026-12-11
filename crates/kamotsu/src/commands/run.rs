@@ -18,6 +18,7 @@ pub fn fault_status(c: FaultClass) -> i32 {
         "overflow" => 102,
         "div_zero" => 103,
         "shift" => 104,
+        "variant" => 106,
         _ => 105,
     }
 }
@@ -73,6 +74,10 @@ pub fn run(ctx: &Ctx) -> i32 {
         }
         Outcome::ResourceLimit(l) => {
             r.diagnostic(&Diagnostic::error(codes::INTERPRETER, Span::DUMMY, l.to_string()), &pkg.map);
+            INFRASTRUCTURE
+        }
+        Outcome::Inconclusive(m) => {
+            r.diagnostic(&Diagnostic::error(codes::INTERPRETER, Span::DUMMY, format!("inconclusive: {m}")), &pkg.map);
             INFRASTRUCTURE
         }
     };
