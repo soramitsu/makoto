@@ -38,6 +38,10 @@ const CHECKED_EFFECTS: [&str; 1] = ["io"];
 /// The derives this front end checks in 0.2 (`Clone` and `Eq` belong to lane L3).
 const CHECKED_DERIVES: [&str; 1] = ["Copy"];
 
+/// The built-in type names that may begin a path (`u64::cmp`, `Option::map`): associated
+/// functions of built-in types come with traits and `std` (lanes L3, L12).
+const BUILTIN_TYPE_PREFIXES: [&str; 13] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "bool", "Option"];
+
 impl Gate {
     fn refuse(&mut self, u: U, span: Span) {
         self.out.push(Diagnostic::error(u.code(), span, format!("not yet supported by this 0.2 front end: {}", u.feature())));
@@ -92,8 +96,10 @@ impl Gate {
                 self.params(&f.params);
                 self.ty(&f.ret);
                 self.clauses(&f.clauses);
-                if let Some(b) = &f.body {
-                    self.expr(&b.expr);
+                match &f.body {
+                    Some(b) => self.expr(&b.expr),
+                    // Uninterpreted spec functions belong to `std::intrinsics` (lanes L4, L6).
+                    None => self.refuse_other(scodes::UNEXPECTED_TOKEN, f.name.span, "spec functions without a body"),
                 }
             }
             ItemKind::Lemma(l) => {
@@ -148,6 +154,7 @@ impl Gate {
                 self.expr(&c.value);
             }
             ItemKind::Example(e) => {
+                self.path(&e.callee);
                 for a in &e.args {
                     self.expr(&a.before.expr);
                     if let Some(x) = &a.after {
@@ -177,6 +184,15 @@ impl Gate {
         }
     }
 
+    /// `u64::cmp`, `Option::map`: a built-in type before `::`.
+    fn path(&mut self, p: &Path) {
+        if let Some(prefix) = &p.prefix {
+            if BUILTIN_TYPE_PREFIXES.contains(&prefix.name.as_str()) {
+                self.refuse_other(U::Methods.code(), prefix.span, &format!("associated functions of the built-in type `{}`", prefix.name));
+            }
+        }
+    }
+
     fn params(&mut self, ps: &[Param]) {
         for p in ps {
             self.ty(&p.ty);
@@ -188,6 +204,12 @@ impl Gate {
             match &c.kind {
                 ClauseKind::Requires(e) | ClauseKind::Ensures(e) | ClauseKind::Invariant(e) => self.expr(&e.expr),
                 ClauseKind::Decreases(es) => es.iter().for_each(|e| self.expr(&e.expr)),
+                // The window clause of `std::intrinsics` (lanes L4, L6).
+                ClauseKind::Writes { lo, hi, .. } => {
+                    self.refuse_other(scodes::UNEXPECTED_TOKEN, c.span, "`writes` clauses");
+                    self.expr(&lo.expr);
+                    self.expr(&hi.expr);
+                }
                 ClauseKind::Uses(es) => {
                     for e in es {
                         if !CHECKED_EFFECTS.contains(&e.name.as_str()) {
@@ -396,14 +418,15 @@ impl Gate {
             | ExprKind::Str(_)
             | ExprKind::ByteString(_)
             | ExprKind::Unit
-            | ExprKind::Path(_)
             | ExprKind::IntBound { .. }
             | ExprKind::OptionNone
             | ExprKind::Unreachable
             | ExprKind::Result
             | ExprKind::SelfValue
             | ExprKind::SeqEmpty => {}
+            ExprKind::Path(p) => self.path(p),
             ExprKind::Call(c) => {
+                self.path(&c.callee);
                 if let Some(g) = &c.generics {
                     self.refuse(U::Generics, g.span);
                     self.generic_args(g);
