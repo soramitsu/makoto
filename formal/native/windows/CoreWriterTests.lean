@@ -1,0 +1,36 @@
+import CoreWriter
+
+namespace Windows.Writer.Tests
+
+private def entry (body : List Stmt) : Program := ⟨[some ⟨2, body⟩], 0⟩
+
+private def printOp (op : Op) (ty : Ty) (a b : Int) : Program :=
+  entry [.bind 0 (.binary op ty (.num a) (.num b)), .print .signed (.copy 0), .ret .unit]
+
+-- Signed division rounds toward zero and the remainder follows the dividend.
+example : evaluate (printOp .div (.i 32) (-7) 2) = some ([45,51], 0) := by decide +kernel
+example : evaluate (printOp .rem (.i 32) (-7) 2) = some ([45,49], 0) := by decide +kernel
+example : evaluate (printOp .rem (.i 32) 7 (-2)) = some ([49], 0) := by decide +kernel
+example : evaluate (printOp .div (.i 32) 7 0) = none := by decide +kernel
+example : evaluate (printOp .div (.i 32) (-2147483648) (-1)) = none := by decide +kernel
+example : evaluate (printOp .rem (.i 32) (-2147483648) (-1)) = none := by decide +kernel
+example : evaluate (printOp .shl (.u 16) 1 16) = none := by decide +kernel
+example : evaluate (printOp .shl (.u 16) 32768 1) = none := by decide +kernel
+example : evaluate (printOp .sub (.u 64) 0 1) = none := by decide +kernel
+example : evaluate (entry [.bind 0 (.cast (.u 8) (.num 256)), .ret .unit]) = none := by decide +kernel
+
+-- A return exits the function immediately. A loop without a return must
+-- pass through its head again, and exhaustion cannot establish a result.
+example : evaluate (entry [.loop [] (.flag true) [.ret (.num 1)], .ret .unit]) =
+    some ([], 1) := by decide +kernel
+example : evaluate (entry [.loop [] (.flag true) [], .ret .unit]) 8 = none := by decide +kernel
+
+private def writeThrough (arg : Arg) : Program :=
+  ⟨[some ⟨2, [.bind 0 (.array [.num 65]), .call none 1 [arg],
+     .check 1 0 (.num 0), .bind 0 (.load 0 (some 1)), .ret (.copy 0)]⟩,
+    some ⟨2, [.check 1 0 (.num 0), .assign 0 (some 1) (.num 66), .ret .unit]⟩], 0⟩
+
+example : evaluate (writeThrough (.mut 0)) = some ([], 66) := by decide +kernel
+example : evaluate (writeThrough (.value (.copy 0))) = some ([], 65) := by decide +kernel
+
+end Windows.Writer.Tests

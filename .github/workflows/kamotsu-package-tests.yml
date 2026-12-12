@@ -13,6 +13,7 @@ on:
       - 'Cargo.lock'
       - 'crates/**'
       - 'formal/lean/**'
+      - 'formal/native/windows/**'
       - 'formal/saniwa/**'
       - 'scripts/check-windows-release.py'
       - 'examples/**'
@@ -149,7 +150,7 @@ jobs:
           - { runner: windows-2025, arch: x86_64 }
           - { runner: windows-11-arm, arch: aarch64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     defaults:
       run:
         shell: pwsh
@@ -166,6 +167,34 @@ jobs:
           if ($actual.ToString() -ne $expected) { throw "Expected $expected Windows, found $actual" }
           Write-Host "Native Windows host $actual"
           rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
+      # The checked instruction sequences and stack offsets depend on codegen.
+      - name: Select LLVM 20.1.8 for the Windows tests and proof inputs
+        run: |
+          if ('${{ matrix.arch }}' -eq 'aarch64') {
+            $asset = 'LLVM-20.1.8-woa64.exe'
+            $sha = '7c4ac97eb2ae6b960ca5f9caf3ff6124c8d2a18cc07a7840a4d2ea15537bad8e'
+          } else {
+            $asset = 'LLVM-20.1.8-win64.exe'
+            $sha = '3197846a2b19063687dd56e93e34cd941e3548d907f23a6131571321bdf9fe7b'
+          }
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $stage = Join-Path $env:RUNNER_TEMP 'proof-llvm'
+          Invoke-WebRequest "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/$asset" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $sha) { throw "Wrong digest for $asset" }
+          7z x $archive "-o$stage" bin/clang.exe bin/lld-link.exe
+          if ($LASTEXITCODE -ne 0) { throw "Cannot extract $asset" }
+          # The recipe hashes every DLL in bin. Keep the hosted runner's
+          # preinstalled files separate from the two pinned executables.
+          $bin = 'C:/Program Files/LLVM/bin'
+          if (Test-Path -LiteralPath $bin) {
+            Rename-Item -LiteralPath $bin -NewName 'runner-bin'
+          }
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          foreach ($tool in 'clang.exe','lld-link.exe') {
+            Copy-Item "$stage/bin/$tool" "$bin/$tool"
+            & "$bin/$tool" --version
+            if ($LASTEXITCODE -ne 0) { throw "Cannot run $tool" }
+          }
       - run: cargo build --release --locked -p kamotsu -p makotoc
       - name: Run workspace unit tests on native Windows
         run: cargo unit --release
@@ -176,5 +205,175 @@ jobs:
         run: ./target/release/kamotsu.exe --package examples/parallel-map test --native --coverage
       - name: Compare the full parallel-map entry with its native executable
         run: cargo test --release --locked -p kamotsu --lib parallel_map_full_entry_matches_native -- --ignored
-      - name: Qualify the seven executable releases and reject changed evidence
-        run: python scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }}
+      - name: Qualify the ten executable releases and reject changed evidence
+        run: python scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }} --proof-inputs target/windows-inputs
+      - name: Record all verified Windows inputs for attestation
+        if: &trusted_windows_run >-
+          github.repository == 'soramitsu/makoto' && github.ref == 'refs/heads/master' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: python -B formal/native/windows/provenance.py create ${{ matrix.arch }} target/windows-inputs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-inputs-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: target/windows-inputs
+          if-no-files-found: error
+
+  # Only this job can sign. It never checks out or executes repository code.
+  windows-attest:
+    if: *trusted_windows_run
+    needs: windows-native-release
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-inputs-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: inputs
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: inputs/provenance.json
+          create-storage-record: false
+
+  # Keep Lean and the instruction decoder out of the native release gate.
+  windows-refinement:
+    needs: [windows-native-release, windows-attest]
+    if: >-
+      !cancelled() && needs.windows-native-release.result == 'success' &&
+      (needs.windows-attest.result == 'success' || needs.windows-attest.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - &windows_lean
+        name: Prepare the pinned Lean checker
+        run: |
+          version=$(sed 's|^leanprover/lean4:v||' formal/lean/lean-toolchain)
+          archive="lean-$version-linux.tar.zst"
+          curl -fLsS --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$archive"
+          echo "$(cat formal/lean/lean-toolchain.sha256)  $archive" | sha256sum --check
+          tar --zstd -xf "$archive"
+          echo "$PWD/lean-$version-linux/bin" >> "$GITHUB_PATH"
+      - name: Test the PE loader, runtime and attestation policy
+        run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
+      - name: Build a fresh Core interpreter
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal
+          cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit
+      - name: Prove the linked Windows entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if [[ "$GITHUB_REPOSITORY" == soramitsu/makoto && "$GITHUB_REF" == refs/heads/master ]]; then
+            provenance=(--run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --commit "$GITHUB_SHA")
+          else
+            echo "::warning::Unsigned Windows inputs. This run tests refinement without authenticating a release."
+            provenance=(--unsigned)
+          fi
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "windows-inputs-$ARCH-$GITHUB_RUN_ATTEMPT" --dir target/windows-inputs
+          python -B formal/native/windows/refine.py "$ARCH" --mutations "${provenance[@]}" \
+            --kamotsu target/debug/kamotsu --inputs target/windows-inputs \
+            --output "target/windows-proofs/$ARCH"
+      - name: Compare every short input in the Core interpreter and compiled Lean model
+        run: |
+          python -B formal/native/windows/pair_sweep.py "${{ matrix.arch }}" target/windows-inputs/pair.exe \
+            --core-runner target/debug/examples/windows_pair_audit \
+            --statuses "target/windows-proofs/${{ matrix.arch }}/pair.status" \
+            --report "target/windows-proofs/${{ matrix.arch }}/results.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-proofs-${{ matrix.arch }}-${{ github.run_attempt }}-${{ needs.windows-attest.result == 'success' && 'attested' || 'unsigned' }}
+          path: target/windows-proofs
+          if-no-files-found: error
+
+  # Each table is replayed by Lean and leanchecker against the PE whose
+  # digest was checked in windows-refinement. Keep the two workloads parallel.
+  windows-schedules:
+    needs: [windows-refinement, windows-attest]
+    if: "!cancelled() && needs.windows-refinement.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        audit: [writes, diagnostics]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *windows_lean
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-inputs-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: target/windows-inputs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-proofs-${{ matrix.arch }}-${{ github.run_attempt }}-${{ needs.windows-attest.result == 'success' && 'attested' || 'unsigned' }}
+          path: target/windows-proofs
+      - name: Prove all modeled write responses through ExitProcess
+        env:
+          ARCH: ${{ matrix.arch }}
+          AUDIT: ${{ matrix.audit }}
+        run: |
+          if [[ "$AUDIT" == writes ]]; then
+            driver=write_schedules.py
+          else
+            driver=diagnostic_schedules.py
+          fi
+          python3 -B "formal/native/windows/$driver" "$ARCH" --jobs 3 --inputs target/windows-inputs \
+            --report "target/windows-proofs/$ARCH/results.json" \
+            --output "target/windows-schedules/$ARCH/$AUDIT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-proofs-${{ matrix.arch }}-${{ matrix.audit }}-${{ github.run_attempt }}-${{ needs.windows-attest.result == 'success' && 'attested' || 'unsigned' }}
+          path: target/windows-schedules
+          if-no-files-found: error
+
+  windows-compare:
+    needs: windows-schedules
+    if: "!cancelled() && needs.windows-schedules.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-proofs-*-${{ github.run_attempt }}-*
+          path: target/windows-proofs
+          merge-multiple: true
+      - name: Compare verified Core identities and observations across Windows targets
+        run: |
+          python3 -B formal/native/windows/compare_targets.py target/windows-proofs
+          cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status

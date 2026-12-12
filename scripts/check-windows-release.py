@@ -7,15 +7,20 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from formal.native.windows import receipt as audit
+
+WINDOWS = ROOT / "formal/native/windows/fixtures"
+EXTRA = {"octet": 1, "workspace": 9, "pair": 12}
 FIXTURES = {"transfer": 28, "search": 53, "divrem": 42, "mask": 11,
-            "codec": 52, "fill": 54, "ledger": 77}
-TARGETS = {"x86_64": (0x8664, "cc-windows-x86_64/1"),
-           "aarch64": (0xAA64, "cc-windows-arm64/1")}
+            "codec": 52, "fill": 54, "ledger": 77, **EXTRA}
+TARGETS = {"x86_64": 0x8664, "aarch64": 0xAA64}
 
 
 def generation(package):
@@ -28,9 +33,34 @@ def contents(directory):
     return {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
 
 
-def qualify(kamotsu, arch, directory, name, count):
+def cases(name):
+    if name == "octet":
+        yield b"", 77
+        for byte in range(256):
+            yield bytes([byte]), (byte + 1) % 256
+    elif name == "pair":
+        for sample in ("", "00", "ff", "00 00", "ff 00", "00 ff", "ff ff", "11 22", "80 7f", "11 22 33"):
+            data = bytes.fromhex(sample)
+            first = data[0] if data else 23
+            second = data[1] if len(data) > 1 else 7
+            yield data, (first - second) % 256
+    else:
+        yield b"", 36 if name == "workspace" else 0
+
+
+def compare_execution(kamotsu, package, binary, core, name):
+    for data, status in cases(name):
+        reference, result = audit.reference(kamotsu, package, core, data)
+        assert result == status, (name, data, result)
+        output = subprocess.run([binary], cwd=package, input=data, capture_output=True)
+        assert output.returncode == status and output.stdout == reference and not output.stderr, (
+            name, data, status, output, reference)
+
+
+def qualify(kamotsu, arch, directory, name, count, proof_inputs=None):
     package = directory / name
-    shutil.copytree(ROOT / "examples" / name, package, ignore=shutil.ignore_patterns("target", ".git"))
+    source = (WINDOWS if name in EXTRA else ROOT / "examples") / name
+    shutil.copytree(source, package, ignore=shutil.ignore_patterns("target", ".git"))
     # The embedded checker and the absolute LLVM tool paths must suffice for this run.
     env = {**os.environ, "PATH": str(directory / "empty-path"), "KAMOTSU_EVIDENCE_CACHE": "off"}
 
@@ -48,30 +78,33 @@ def qualify(kamotsu, arch, directory, name, count):
     release = generation(package)
     cert = release / f"{name}.ofuda"
     binary = release / f"{name}.exe"
-    receipt = json.loads(cert.read_bytes())
+    first = contents(release)
+    raw = first[Path(cert.name)]
     triple = f"{arch}-pc-windows-msvc"
-    machine, recipe = TARGETS[arch]
-    assert receipt["codegen"]["target"] == triple
-    assert receipt["codegen"]["recipe"]["id"] == recipe
-    assert receipt["codegen"]["evidence_kind"] == "trusted-native-rebuild"
-    assert receipt["codegen"]["reproducible"] is True
-    assert len(receipt["obligations"]) == count
-    image = binary.read_bytes()
+    machine = TARGETS[arch]
+    image = first[Path(binary.name)]
     pe = struct.unpack_from("<I", image, 0x3C)[0]
     assert image[:2] == b"MZ" and image[pe:pe + 4] == b"PE\0\0"
     assert struct.unpack_from("<H", image, pe + 4)[0] == machine
-    reference = run("run")
-    output = subprocess.run([binary], cwd=package, input=b"", capture_output=True, check=True)
-    assert output.stdout == reference, (output.stdout, reference)
-    run("verify", cert, binary)
+    verified = run("--message-format", "json", "verify", cert, binary)
+    verdict, = (r for r in map(json.loads, verified.splitlines()) if r["kind"] == "verify")
+    core, build = audit.bind(name, count, arch, image, raw, verdict)
+    compare_execution(kamotsu, package, binary, core, name)
 
     # Rebuild from the lock with an empty output directory and regenerate the witnesses.
-    first = contents(release)
+    assert generation(package) == release and contents(release) == first
     lock = (package / "Kamotsu.lock").read_bytes()
     (package / "target").rename(package / "first-build")
     run("build", "--release", "--locked")
     assert generation(package) == release and contents(release) == first
     assert (package / "Kamotsu.lock").read_bytes() == lock
+
+    if proof_inputs is not None:
+        # Only export the bytes verified above and reproduced from the lock.
+        # The separate Lean audit regenerates the Core observation itself.
+        (proof_inputs / binary.name).write_bytes(image)
+        (proof_inputs / cert.name).write_bytes(raw)
+        (proof_inputs / f"{name}.json").write_text(json.dumps(verdict), encoding="utf-8")
 
     if name == "transfer":
         run("test", "--native")
@@ -89,17 +122,23 @@ def qualify(kamotsu, arch, directory, name, count):
         witness.write_bytes(witness.read_bytes() + b"!")
         run("verify", wrong, binary, failure="evidence")
     print(f"{name}: {count} obligations, {triple}, verified and reproduced "
-          f"(toolchain {receipt['toolchain']['build']})", flush=True)
+          f"(toolchain {build})", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kamotsu", type=Path)
     parser.add_argument("architecture", choices=TARGETS)
+    parser.add_argument("--proof-inputs", type=Path,
+                        help="export verified PE, Ofuda and verdict files to a new audit directory")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("the release checks require Python assertions")
+    if args.proof_inputs is not None:
+        args.proof_inputs.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="makoto windows ") as tmp:
         for name, count in FIXTURES.items():
-            qualify(args.kamotsu.resolve(), args.architecture, Path(tmp), name, count)
+            qualify(args.kamotsu.resolve(), args.architecture, Path(tmp), name, count, args.proof_inputs)
 
 
 if __name__ == "__main__":

@@ -1178,6 +1178,18 @@ it, the comparison reports that example as invalidated.
   for an opened handle. The publisher uses those values to detect a replaced
   stage root and reject multiply linked staged files.
 
+- **D-164. Check linked Windows entries in a separate machine audit.** The
+  release gate exports the verified PE, Ofuda and strict verifier result.
+  Trusted hosted runs attest a manifest of the inputs for each target.
+  The audit binds canonical Core to the verified Ofuda. Lean evaluates
+  the supported Core fragment and compares its result with a model that
+  loads the exact PE bytes, decodes reached instructions and executes the
+  linked runtime. The kernel checks bounded execution and uniqueness.
+  Unsupported operations and exhausted bounds leave the proof open.
+  The Core projections and fragment semantics, ISA and OS models,
+  source verifier, driver and kernel remain trusted. The installed compiler keeps the S0 rebuild rule and
+  needs no Lean installation. [Scope and reproduction](../formal/native/windows/README.md)
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known
