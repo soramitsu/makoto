@@ -252,6 +252,7 @@ pub(crate) fn translation_unit_with(
     let mut needs_unroll = false;
     let mut grouped_locals = false;
     let counted = (!profile_02 && mode == Mode::Release).then(|| crate::counted_calls::infer(program));
+    let accumulators = (!profile_02 && mode == Mode::Release).then(|| crate::accumulators::infer(program));
     let projections = if !profile_02 && mode == Mode::Release {
         crate::projected_calls::Plan::analyze(program, &reuse)
     } else {
@@ -280,7 +281,10 @@ pub(crate) fn translation_unit_with(
         }
         let id = FnId(index as u32);
         let inferred = counted.as_ref().and_then(|plans| plans[index]);
-        let inline = mode == Mode::Release && (func.inline_always || inferred.is_some_and(|hint| hint.inline));
+        let inline = mode == Mode::Release
+            && (func.inline_always
+                || inferred.is_some_and(|hint| hint.inline)
+                || accumulators.as_ref().is_some_and(|plans| plans[index]));
         let name = route.map_or_else(|| format!("mk_fn{index}"), |r: Path| r.name(id));
         let ordinary = signature(&mut layout, func, &name, 0, route, inline)?;
         writeln!(declarations, "{ordinary};").expect("String write");

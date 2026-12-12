@@ -13,6 +13,9 @@ import audit.NativeProof.RecordSequences
 import audit.NativeProof.GuardedData
 import audit.NativeProof.RecursiveField
 import audit.NativeProof.FiniteCollections
+import audit.NativeProof.StructuralWf
+import audit.NativeProof.MapCancel
+import audit.NativeProof.MapUpdates
 import audit.NativeProof.AxiomCheck
 import audit.NativeProof.AssumptionLedger
 import audit.NativeProof.GoalConnectives
@@ -593,6 +596,59 @@ run_cmd
   checkNativeProofAxioms `NativeProof.FiniteCollections.missing
 
 run_cmd
+  checkNativeProofAxioms `NativeProof.MapCancel.absent
+  checkNativeProofAxioms `NativeProof.MapCancel.readWrite
+  checkNativeProofAxioms `NativeProof.MapCancel.cancelIff
+  checkNativeProofAxioms `NativeProof.MapCancel.restorePresent
+  checkNativeProofAxioms `NativeProof.MapCancel.restoreAbsent
+  checkNativeProofAxioms `NativeProof.MapCancel.restoreVector
+  checkNativeProofAxioms `NativeProof.MapCancel.changedKey
+  checkNativeProofAxioms `NativeProof.MapCancel.changedValue
+  checkNativeProofAxioms `NativeProof.MapCancel.changedBase
+  checkNativeProofAxioms `NativeProof.MapCancel.wrongGuard
+  checkNativeProofAxioms `NativeProof.MapUpdates.commute
+  checkNativeProofAxioms `NativeProof.MapUpdates.shadow
+  checkNativeProofAxioms `NativeProof.MapUpdates.removeAbsent
+  checkNativeProofAxioms `NativeProof.MapUpdates.missingPremise
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty
+  checkNativeProofAxioms `NativeProof.StructuralWf.insert
+  checkNativeProofAxioms `NativeProof.StructuralWf.remove
+  checkNativeProofAxioms `NativeProof.StructuralWf.lookup_empty
+  checkNativeProofAxioms `NativeProof.StructuralWf.lookup_insert_eq
+  checkNativeProofAxioms `NativeProof.StructuralWf.lookup_insert_ne
+  checkNativeProofAxioms `NativeProof.StructuralWf.lookup_remove_eq
+  checkNativeProofAxioms `NativeProof.StructuralWf.lookup_remove_ne
+  checkNativeProofAxioms `NativeProof.StructuralWf.contains_domain
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_has_no_key
+  checkNativeProofAxioms `NativeProof.StructuralWf.other_key_stays_absent
+  checkNativeProofAxioms `NativeProof.StructuralWf.inserted_key_present
+  checkNativeProofAxioms `NativeProof.StructuralWf.conditional
+  checkNativeProofAxioms `NativeProof.StructuralWf.option_match
+  checkNativeProofAxioms `NativeProof.StructuralWf.field
+  checkNativeProofAxioms `NativeProof.StructuralWf.literal_length
+  checkNativeProofAxioms `NativeProof.StructuralWf.literal_get
+  checkNativeProofAxioms `NativeProof.StructuralWf.literal
+  checkNativeProofAxioms `NativeProof.StructuralWf.array
+  checkNativeProofAxioms `NativeProof.StructuralWf.vector
+  checkNativeProofAxioms `NativeProof.StructuralWf.view
+  checkNativeProofAxioms `NativeProof.StructuralWf.get_total
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_sequence
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_array
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_vector
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_option
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_map
+  checkNativeProofAxioms `NativeProof.StructuralWf.machine_default
+  checkNativeProofAxioms `NativeProof.StructuralWf.restore
+  checkNativeProofAxioms `NativeProof.StructuralWf.guarded_fold
+  checkNativeProofAxioms `NativeProof.StructuralWf.include_body
+  checkNativeProofAxioms `NativeProof.StructuralWf.include_entries
+  checkNativeProofAxioms `NativeProof.StructuralWf.replay
+  checkNativeProofAxioms `NativeProof.StructuralWf.replay_body
+  checkNativeProofAxioms `NativeProof.StructuralWf.bad_key
+  checkNativeProofAxioms `NativeProof.StructuralWf.bad_default
+  checkNativeProofAxioms `NativeProof.StructuralWf.bad_refinement
+
+run_cmd
   checkNativeProofAxioms `NativeProof.ReceiptIdentity.original_at
   checkNativeProofAxioms `NativeProof.ReceiptIdentity.accepted
   checkNativeProofAxioms `NativeProof.ServiceVector.empty_capacity
@@ -803,6 +859,7 @@ run_cmd
   checkNativeProofAxioms `NativeProof.RecordCases.observePush
   checkNativeProofAxioms `NativeProof.RecordSequences.mapLen
   checkNativeProofAxioms `NativeProof.RecordSequences.mapSubrange
+  checkNativeProofAxioms `NativeProof.RecordSequences.mapConcat
   checkNativeProofAxioms `NativeProof.RecordSequences.mapUpdate
   checkNativeProofAxioms `NativeProof.RecordSequences.mapGet
   checkNativeProofAxioms `NativeProof.RecordSequences.separate

@@ -2,7 +2,7 @@
 //! names, constructors and scalar carriers as the definition emitter.
 use crate::names::{shape, R};
 use crate::render::{carrier, field_helper, field_name, is_bool, tag_helper, variant_term};
-use crate::term::{Carrier, Term};
+use crate::term::{Bid, Bv, Carrier, Term};
 use makoto_core::{Program, Ty, TypeDef, TypeId};
 use std::collections::BTreeMap;
 
@@ -14,6 +14,7 @@ pub struct Datatypes {
     tags: BTreeMap<&'static str, usize>,
     /// The exact emitted carrier, helper, constructor heads and arities in declaration order.
     tagged: BTreeMap<Carrier, TaggedEnum>,
+    recursive_guards: BTreeMap<&'static str, (Bid, Carrier, Term)>,
     signatures: BTreeMap<String, BTreeMap<String, (Vec<Carrier>, Carrier)>>,
 }
 
@@ -36,8 +37,16 @@ impl Datatypes {
                         let (name, ty) = field_name(p, id, j as u32, s.span)?;
                         fields.push((name, carrier(p, &ty, s.span)?));
                     }
-                    out.records
-                        .insert(carrier(p, &Ty::Struct(id), s.span)?, fields);
+                    let c = carrier(p, &Ty::Struct(id), s.span)?;
+                    if let Some(tail) = crate::render::recursive::tail(p, id, s)? {
+                        let helper = tail.name;
+                        let x = Bv::new("record");
+                        let body = crate::render::recursive::struct_wf(p, s, tail, &x.var(), 0, s.span)?;
+                        if out.recursive_guards.insert(helper, (x.id, c.clone(), body)).is_some() {
+                            return Err(shape(s.span, "duplicate recursive record predicate"));
+                        }
+                    }
+                    out.records.insert(c, fields);
                 }
                 // [0.2] An enum with payloads has no fieldless constructor values: it is not
                 // offered for case splits over constructors (`variants` answers `None`).
@@ -104,6 +113,13 @@ impl Datatypes {
 
     pub fn fields(&self, c: &Carrier) -> Option<&[(String, Carrier)]> {
         self.records.get(c).map(Vec::as_slice)
+    }
+
+    /// Exact guard for one layer of a generated recursive record helper.
+    /// A present link requires both its child's base guard and its refinement.
+    pub fn recursive_guard(&self, helper: &str) -> Option<(Bid, &Carrier, &Term)> {
+        let (id, ty, body) = self.recursive_guards.get(helper)?;
+        Some((*id, ty, body))
     }
     pub fn variants(&self, c: &Carrier) -> Option<&[String]> {
         self.enums.get(c).map(Vec::as_slice)

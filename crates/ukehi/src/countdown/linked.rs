@@ -233,12 +233,16 @@ fn proj(x: &Bv, field: &str) -> Term {
 // A recursive occurrence outside the one inspected call, including in
 // the domain, off-domain default, match scrutinee or first argument,
 // must never borrow the strict decrease proved for that call.
-fn calls(t: &Term, own: &QName, budget: &mut Budget, depth: usize) -> Option<usize> {
+// Without a target count *all* specification calls. A domain or default
+// must not introduce an indirect dependency via another definition.
+fn calls(t: &Term, own: Option<&QName>, budget: &mut Budget, depth: usize) -> Option<usize> {
     budget.visit(depth).ok()?;
     let mut visit = |v| calls(v, own, budget, depth + 1);
     use Term::*;
     Some(match t {
-        SpecFn { module, name } => usize::from(module == &own.module && name == &own.name),
+        SpecFn { module, name } => {
+            usize::from(own.is_none_or(|f| module == &f.module && name == &f.name))
+        }
         App(f, xs) => {
             let mut n = visit(f.as_ref())?;
             for x in xs {
@@ -309,7 +313,14 @@ fn emitted(
         return None;
     };
     let mut budget = Budget { left: MAX_NODES };
-    if calls(&def.body, &f.name, &mut budget, 0)? != 1
+    let Term::CDite(kind, guard, domain, body, fallback) = &def.body else {
+        return None;
+    };
+    budget.visit(0).ok()?;
+    if kind != output
+        || calls(domain, None, &mut budget, 1)? != 0
+        || calls(body, Some(&f.name), &mut budget, 1)? != 1
+        || calls(fallback, None, &mut budget, 1)? != 0
         || input != option
         || !matches!(record.as_ref(), Carrier::Named { .. })
         || rank.result != Carrier::Int
@@ -341,12 +352,6 @@ fn emitted(
 
     // Inspect the actual dependent guard. In the Some branch apply the
     // option premise to the reached payload and its own branch equality.
-    let Term::CDite(kind, guard, domain, body, _) = &def.body else {
-        return None;
-    };
-    if kind != output {
-        return None;
-    }
     let (history_path, premise) = match domain.as_ref() {
         Term::Infix(Op::And, _, right) => (".2", right.as_ref()),
         t => ("", t),
@@ -415,13 +420,32 @@ fn emitted(
     })
 }
 
-/// Shared by the definition printer and native admission. Only the
-/// validated Core and its regenerated declaration participate.
+/// Check the bounded Core shape before lowering an unsupported measure.
+/// The printer can reuse its existing declaration.
+pub(super) fn admit(p: &Program, f: &SpecFn) -> R<bool> {
+    Ok(check(p, f, None)?.is_some())
+}
+
 pub(crate) fn recognize(p: &Program, f: &SpecFn, def: &Definition) -> R<Option<Linked>> {
+    check(p, f, Some(def))
+}
+
+fn check(p: &Program, f: &SpecFn, existing: Option<&Definition>) -> R<Option<Linked>> {
     let Some((helper, tail, depth)) = source(p, f) else {
         return Ok(None);
+    };
+    let generated;
+    let def = match existing {
+        Some(d) => d,
+        None => {
+            generated = definition(p, f)?;
+            &generated
+        }
     };
     let rank = definition(p, helper)?;
     let components = termination_components(p, f, def)?;
     Ok(emitted(f, def, helper, &rank, &components, tail, depth))
 }
+
+#[cfg(test)]
+mod tests;

@@ -100,7 +100,7 @@ fn measure(f: &SpecFn) -> Option<Measure> {
 fn assess(p: &Program, f: &SpecFn) -> Result<Check, Diagnostic> {
     let Some(measure) = measure(f) else {
         if matches!(f.decreases.as_slice(), [Spec { kind: SpecKind::Call(..), .. }])
-            && linked::recognize(p, f, &definition(p, f)?)?.is_some()
+            && linked::admit(p, f)?
         {
             return Ok(Ok(()));
         }

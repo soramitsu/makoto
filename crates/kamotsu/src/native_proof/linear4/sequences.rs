@@ -20,6 +20,8 @@ enum Sort {
 struct Fragment {
     vars: BTreeMap<Bid, Sort>,
     fuel: usize,
+    allow_concat: bool,
+    saw_concat: bool,
 }
 
 impl Fragment {
@@ -29,6 +31,7 @@ impl Fragment {
             return None;
         }
         self.fuel -= 1;
+        let allow_concat = self.allow_concat;
         let mut child = |s: &Term| self.sort(s, depth + 1);
         match t {
             Term::Var(id) => self.vars.get(id).copied(),
@@ -46,6 +49,14 @@ impl Fragment {
                     if child(s)? == List && child(i)? == Index =>
                 {
                     Some(Element)
+                }
+                // A single observation distributes over both halves. The
+                // original record-sequences profile has no concat rule.
+                (Term::Const("Makoto.Seq.concat"), [s, t])
+                    if allow_concat && child(s)? == List && child(t)? == List =>
+                {
+                    self.saw_concat = true;
+                    Some(List)
                 }
                 (Term::Const("Makoto.Seq.subrange"), [s, i, j])
                     if child(s)? == List && child(i)? == Index && child(j)? == Index =>
@@ -77,7 +88,7 @@ impl Fragment {
     }
 }
 
-pub(super) fn prepare(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+pub(super) fn prepare(goal: &Goal, definitions: &DefinitionBodies, allow_concat: bool) -> R<Goal> {
     if goal.hyps.len() > MAX_FACTS || goal.binders.len() > MAX_FACTS {
         return Err(LIMIT.into());
     }
@@ -92,6 +103,8 @@ pub(super) fn prepare(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     let mut fragment = Fragment {
         vars: BTreeMap::new(),
         fuel: MAX_VISITS,
+        allow_concat,
+        saw_concat: false,
     };
     let mut prepared = goal.clone();
     for b in &mut prepared.binders {
@@ -108,7 +121,7 @@ pub(super) fn prepare(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
         }
         b.carrier = carrier;
     }
-    if !fragment.supports(&goal.claim) {
+    if !fragment.supports(&goal.claim) || (allow_concat && !fragment.saw_concat) {
         return Err("unsupported record sequence claim".into());
     }
     // Weakening only. In particular do not import record-specific bounds,

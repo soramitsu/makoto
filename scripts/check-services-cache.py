@@ -21,6 +21,7 @@ EDITS = {
     "split": ("[1, 4, 2, 3]", "[1, 5, 2, 3]"),
     "echo": ('parse_port(b"123456")', 'parse_port(b"1234567")'),
     "router": ('request(GET, b"/nowhere")', 'request(GET, b"/unknown")'),
+    "kvstore": ('"nothing"', '"missing"'),
 }
 
 
@@ -93,7 +94,10 @@ def measure(tool, source, work, name, jobs=1):
     main = package / "src/main.mkt"
     before, after = EDITS[name]
     content = main.read_text()
-    require(content.count(before) == 1, f"{name} edit site changed")
+    # The absent-key test passes the key to delete as a string and repeats it
+    # as a byte string in the removed_empty proof. Keep those inputs in sync.
+    sites = 2 if name == "kvstore" else 1
+    require(content.count(before) == sites, f"{name} edit site changed")
     main.write_text(content.replace(before, after))
     edited = check("one test edited")
     # Rebinding an earlier package's witnesses must give exactly the bytes
@@ -103,6 +107,10 @@ def measure(tool, source, work, name, jobs=1):
     # fixed, released goal digests independently identify new statements.
     files, new_definitions, current = rebound
     require(definitions == new_definitions and original.keys() == current.keys(), "edit scope")
+    if name == "kvstore":
+        changed = {key.rsplit("#", 1)[0] for key in current if current[key] != original[key]}
+        require(changed == {"main::delete_of_an_absent_key_reports_false"},
+                f"kvstore edit changed statements in {sorted(changed)}")
     expected = len(set(current.values()) - set(original.values()))
     require(0 < expected < len(current), "edit must affect only some goals")
     require(edited["searches"] == expected and edited["replays"] == cold["replays"], edited)

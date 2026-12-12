@@ -25,6 +25,10 @@ def main():
         help="save execution order and elapsed nanoseconds for every measured trial to a new file",
     )
     parser.add_argument(
+        "--thread-cpu", action="store_true",
+        help="also measure thread CPU time on macOS or Linux and append it to each CSV row",
+    )
+    parser.add_argument(
         "--services", action="store_true",
         help="select Makoto 0.2.0 and makoto-linear/4 on the temporary copy",
     )
@@ -39,6 +43,8 @@ def main():
     args = parser.parse_args()
     if args.samples < 6 or args.samples % 6:
         parser.error("--samples must be a positive multiple of six")
+    if args.thread_cpu and sys.platform not in ("darwin", "linux"):
+        parser.error("--thread-cpu requires the macOS or Linux clock in the fixture")
     if args.trials_csv and (args.trials_csv.exists() or not args.trials_csv.parent.is_dir()):
         parser.error("--trials-csv requires a new file in an existing directory")
 
@@ -89,7 +95,8 @@ def main():
             "-c", "kernel.c", "-o", "kernel.o",
         )
         run(
-            "rustc", "--edition=2021", "--cfg", "inline_port", "-C", "opt-level=3",
+            "rustc", "--edition=2021", "--cfg", "inline_port",
+            *(["--cfg", "thread_cpu"] if args.thread_cpu else []), "-C", "opt-level=3",
             "-C", "codegen-units=1", "-C", "lto=fat", "-C", "link-arg=kernel.o",
             "main.rs", "-o", "measure",
         )

@@ -257,11 +257,10 @@ fn all_empty(lists: &[Vec<Ty>]) -> bool {
     lists.iter().all(Vec::is_empty)
 }
 
-/// `type A = T where φ;` — the values of scalar type `base` satisfying `pred`
-/// (`kotowari/02-specification.md` §7). `pred` is a quantifier-free specification expression
-/// of type `Bool` over [`SpecKind::SelfValue`] and constants. [0.2] `base` may be any
-/// executable type, including an aggregate or a slice (ch. 03 §6.3); that is a validator
-/// rule, not a change of this record.
+/// `type A = T where φ;` — the values of `base` satisfying the Boolean predicate `pred`
+/// over [`SpecKind::SelfValue`] and constants (`kotowari/02-specification.md` §7).
+/// In 0.1 the base is scalar and the predicate is call-free and quantifier-free.
+/// In 0.2 it can refine an aggregate, call spec functions and use bounded quantifiers (§11.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RefineDef {
     pub name: QName,
@@ -288,8 +287,7 @@ pub enum LocalOrigin {
 /// compile time with the executable semantics of its operators; a reached domain failure is
 /// a compile-time error, and so is any refinement predicate met during evaluation — in
 /// strict evaluation order, including the element of a zero-length repeat and fields that a
-/// projection later discards — that evaluates to false (refinement predicates are
-/// quantifier-free, so on closed values they are decided by evaluation). A constant
+/// projection later discards — that evaluates to false or cannot be decided. A constant
 /// declaration therefore raises no proof obligation.
 ///
 /// `value` is the evaluated constant as a closed literal tree of type `ty`: integer and

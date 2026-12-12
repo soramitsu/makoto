@@ -72,6 +72,7 @@ lake env python3 -B audit/NativeProof/mixed_partial_cases.py
 lake env python3 -B audit/NativeProof/sparse_goal.py --mutations
 lake env python3 -B audit/NativeProof/pruned_receipt.py
 lake env python3 -B audit/NativeProof/kvstore_decrease.py
+lake env python3 -B audit/NativeProof/text_contracts.py --kvstore
 CASES
 # These fixtures build and independently reproduce executables with cc-macos-arm64/1.
 if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]]; then

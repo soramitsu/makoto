@@ -13,6 +13,7 @@
 //! fires only on the exact term shapes Ukehi's rules version 2 emit (ch. 04 §9.3, A1 §11)
 //! and leaves every other term unchanged. A goal without those shapes, products or wide
 //! literals is returned unchanged.
+mod closed_store;
 mod closed_vector;
 mod constructor;
 mod contiguous;
@@ -21,9 +22,13 @@ mod guarded_data;
 mod guarded_push;
 mod host_equality;
 mod list_writes;
+mod map_cancel;
+mod map_updates;
 mod products;
+mod record_paths;
 mod records;
 mod sequences;
+mod structural_wf;
 mod tags;
 mod wide;
 
@@ -59,6 +64,37 @@ pub(super) fn prepare_host(goal: &Goal, definitions: &DefinitionBodies) -> R<Goa
     prepare_with(goal, definitions, host_equality::prepare)
 }
 
+pub(super) fn prepare_closed_store(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    closed_store::prepare(goal, definitions)
+}
+
+pub(super) fn prepare_record_paths(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    record_paths::prepare(goal, definitions)
+}
+
+pub(super) fn prepare_structural_wf(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    structural_wf::prepare(goal, definitions)
+}
+
+pub(super) fn prepare_fold_step(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    if !definitions.fold_step(goal) {
+        return Err("no guarded fold step".into());
+    }
+    Ok(Goal {
+        binders: vec![],
+        hyps: vec![],
+        claim: Term::True,
+    })
+}
+
+pub(super) fn prepare_map_cancel(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    map_cancel::prepare(goal, definitions)
+}
+
+pub(super) fn prepare_map_updates(goal: &Goal, _: &DefinitionBodies) -> R<Goal> {
+    map_updates::prepare(goal)
+}
+
 pub(super) fn prepare_collections(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     finite_collections::prepare(goal, definitions)
 }
@@ -72,7 +108,11 @@ pub(super) fn prepare_records(goal: &Goal, definitions: &DefinitionBodies) -> R<
 }
 
 pub(super) fn prepare_sequences(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
-    sequences::prepare(goal, definitions)
+    sequences::prepare(goal, definitions, false)
+}
+
+pub(super) fn prepare_record_concat(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    sequences::prepare(goal, definitions, true)
 }
 
 pub(super) fn prepare_equality(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {

@@ -88,7 +88,8 @@ def binding_controls(fixtures):
     # Wire validity alone does not imply that a witness belongs at this
     # occurrence. Test the two versions and each prepared subprofile separately.
     for name in ("direct", "v4-raw", "v4-prepare", "v4-contiguous", "v4-push", "v4-host", "v4-constructor", "v4-data", "v4-records",
-                 "v4-finite", "v4-equality", "v4-sequences"):
+                 "v4-finite", "v4-equality", "v4-sequences", "v4-closed_store", "v4-record_paths", "v4-structural_wf",
+                 "v4-fold_step", "v4-map_cancel", "v4-map_updates", "v4-record_concat"):
         cert = json.loads(fixtures[name].read_bytes())
         profile = identity.PROFILE if name == "direct" else identity.PROFILE_4
         goal = {"id": cert["id"], "goal": cert["goal"]}
@@ -157,6 +158,13 @@ def compare(work, archives, lean_path):
                  "v4-raw", "v4-prepare", "v4-contiguous", "v4-push", "v4-host", "v4-constructor", "v4-data", "v4-records",
                  "v4-finite", "v4-equality", "v4-equality-tree", "v4-equality-pruned", "v4-equality-parts",
                  "v4-sequences", "v4-sequences-tree", "v4-sequences-pruned", "v4-sequences-parts",
+                 "v4-closed_store", "v4-closed_store-tree", "v4-closed_store-pruned", "v4-closed_store-parts",
+                 "v4-record_paths", "v4-record_paths-tree", "v4-record_paths-pruned", "v4-record_paths-parts",
+                 "v4-structural_wf", "v4-structural_wf-tree", "v4-structural_wf-pruned", "v4-structural_wf-parts",
+                 "v4-fold_step", "v4-fold_step-tree", "v4-fold_step-pruned", "v4-fold_step-parts",
+                 "v4-map_cancel", "v4-map_cancel-tree", "v4-map_cancel-pruned", "v4-map_cancel-parts",
+                 "v4-map_updates", "v4-map_updates-tree", "v4-map_updates-pruned", "v4-map_updates-parts",
+                 "v4-record_concat", "v4-record_concat-tree", "v4-record_concat-pruned", "v4-record_concat-parts",
                  "v4-prepare-pruned", "v4-contiguous-tree"):
         if verdicts[name] != "true":
             raise ValueError(f"canonical fixture refused: {name}")

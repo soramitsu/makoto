@@ -9,6 +9,7 @@ use std::collections::empty_table;
 use std::collections::singleton_table;
 use std::collections::valid;
 use std::string::from_bytes;
+use std::string::utf8;
 
 /// One undone step: the key and its value before the step (`None`: it was absent). `depth`
 /// counts the steps from the oldest, and strictly decreases along the list, which is the
@@ -26,7 +27,7 @@ pub struct UndoNode {
 pub struct Store {
     map: HashMap<String, Vec<u8>>,
     undo: Option<Box<UndoNode>>,
-}
+} invariant |s| valid(s.map)
 
 /// The store's contents.
 pub spec fn view(s: Store) -> Map<Seq<u8>, Seq<u8>> {
@@ -66,11 +67,15 @@ pub spec fn origin(s: Store) -> Map<Seq<u8>, Seq<u8>> {
 
 /// An empty store with an empty history.
 pub fn new() -> Store
-    ensures view(result) == Map::empty() && origin(result) == Map::empty();
+    ensures view(result) == Map::empty() && origin(result) == Map::empty()
+    ensures result.undo == None;
 
+// Core represents a borrowed str as a slice. State the str refinement
+// explicitly so callers prove it and String::try_from can use it.
 /// The value of `key`, copied. `Err` only on allocation failure.
 pub fn get(s: &Store, key: &str) -> Result<Option<Vec<u8>>, AllocError>
     uses alloc
+    requires utf8(key@)
     ensures match result {
         Ok(Some(v)) => view(s).get(key@) == Some(v@),
         Ok(None) => !view(s).contains_key(key@),
@@ -80,19 +85,37 @@ pub fn get(s: &Store, key: &str) -> Result<Option<Vec<u8>>, AllocError>
 /// Sets `key` to `val`, recording the old value for `undo`.
 pub fn put(s: &mut Store, key: &str, val: &[u8]) -> Result<(), AllocError>
     uses alloc
+    requires utf8(key@)
     ensures is_ok(result) ==> view(s) == view(old(s)).insert(key@, val@)
     ensures is_err(result) ==> view(s) == view(old(s))
     ensures is_ok(result) ==> s.undo != None
-    ensures origin(s) == origin(old(s));
+    ensures origin(s) == origin(old(s))
+    ensures is_ok(result) ==> match s.undo {
+        Some(n) => n.key@ == key@ && n.rest == old(s).undo && match n.prev {
+            Some(v) => view(old(s)).get(key@) == Some(v@),
+            None => !view(old(s)).contains_key(key@),
+        },
+        None => false,
+    }
+    ensures is_err(result) ==> s.undo == old(s).undo;
 
 /// Removes `key`; `Ok(true)` if it was present.
 pub fn delete(s: &mut Store, key: &str) -> Result<bool, AllocError>
     uses alloc
+    requires utf8(key@)
     ensures match result {
         Ok(was) => view(s) == view(old(s)).remove(key@) && was == view(old(s)).contains_key(key@),
         Err(_) => view(s) == view(old(s)),
     }
-    ensures origin(s) == origin(old(s));
+    ensures origin(s) == origin(old(s))
+    ensures is_ok(result) ==> match s.undo {
+        Some(n) => n.key@ == key@ && n.rest == old(s).undo && match n.prev {
+            Some(v) => view(old(s)).get(key@) == Some(v@),
+            None => !view(old(s)).contains_key(key@),
+        },
+        None => false,
+    }
+    ensures is_err(result) ==> s.undo == old(s).undo;
 
 /// Undoes the latest step. `Ok(false)` when there is nothing to undo.
 pub fn undo(s: &mut Store) -> Result<bool, AllocError>
@@ -102,7 +125,12 @@ pub fn undo(s: &mut Store) -> Result<bool, AllocError>
         None => result == Ok(false) && view(s) == view(old(s)),
     }
     ensures is_err(result) ==> view(s) == view(old(s))
-    ensures origin(s) == origin(old(s));
+    ensures origin(s) == origin(old(s))
+    ensures is_ok(result) ==> match old(s).undo {
+        Some(n) => s.undo == n.rest,
+        None => s.undo == None,
+    }
+    ensures is_err(result) ==> s.undo == old(s).undo;
 
 /// Appends one byte, reserving room first. `Err` leaves `v` unchanged.
 pub fn push_byte(v: &mut Vec<u8>, b: u8) -> Result<(), AllocError>

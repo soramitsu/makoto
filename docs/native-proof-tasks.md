@@ -69,7 +69,7 @@ release stages still need a complete run together on one frozen revision.
 | [router](../examples/0.2/router) | 101/101 | Verified with Lean hidden on Apple ARM64. A locked rebuild reproduced the lock and all release files. Allowing status zero reopened only the handler postcondition. |
 | [amount](../examples/0.2/amount) | 502/502 | With Lean hidden, verification replayed every witness independently. The locked rebuild reproduced the lock and all 504 release files. |
 | [sorted](../examples/0.2/sorted) | 907/907 | Independent verification replayed the original records and the locked rebuild reproduced the executable, lock, Ofuda and all evidence. |
-| [kvstore](../examples/0.2/kvstore) | Partial coverage | The [owned-value report](#owned-values-in-kvstore) lists open goals and definition admission for recursive replay. |
+| [kvstore](../examples/0.2/kvstore) | 1,121/1,132 | All three recursive declarations passed admission. The first [open goal](#owned-values-in-kvstore) concerns the result of `put` on allocation failure. |
 
 Build `002da40acd07a6804d214c6a0b7b8e35acf7070f61f5ed757dcca9c860082bc2`
 verified six of the seven 0.2 acceptance packages together on Apple
@@ -292,7 +292,7 @@ and both failure positions. The proofs for `Shared<Mutex<u8>>` and
 | `amount` | 2 tests and 16 interpreter examples passed. Build `b9f1a053…191ca1b8` replayed all 502 goals. | Local release and independent verification passed. Human review remains separate. |
 | `router` | 2 tests and 4 interpreter examples passed. Build `ec5400b8…ab6d12d4` replayed all 101 native goals. | No open source obligation. The compiler still supplies the record and sequence reductions. |
 | `echo` | Three tests and eight examples agreed between the interpreter and native code. Two successive shifts kept the next complete line and the unfinished tail. | The [loopback rehearsal](#echo-on-apple-arm64) passed. A general proof of ordered responses for all network traces remains open. |
-| `kvstore` | The [store test](#owned-values-in-kvstore) passed three tests, all 13 examples and each of 12 allocation failures in the interpreter. The [standalone table](../std/collections/tests/owned.mkt) passed all 15 failure positions. | Build `74a5f17b…5dd43f46` replayed 266/340. The 74 open goals include table and history refinements. Only the recursive measure of `kvstore::replay` remains unadmitted. |
+| `kvstore` | The [store test](#owned-values-in-kvstore) passed three tests, all 25 linked examples and each of 12 allocation failures in the interpreter. The [standalone table](../std/collections/tests/owned.mkt) passed all 15 failure positions. | All three recursive declarations pass admission. The first open obligation asks for table validity at the lookup in `get`. See the [store inventory](#owned-values-in-kvstore). |
 | `sorted` | [Both orders](#trait-contracts-and-instance-dispatch) compile. Build `24c041e5…127a352c` replayed 907/907. | No open proof. Three tests and 16 examples passed. The interpreter cannot enumerate every unbounded count quantifier. |
 
 On `b9f1a053…191ca1b8`, the expanded `amount` package reached 501/502.
@@ -868,13 +868,370 @@ python3 -B formal/lean/audit/NativeProof/evidence_read.py --ofuda "$pkg/target/r
 
 ### Owned values in kvstore
 
+#### Store ranges, lookups and rollback
+
+The [history proof](../examples/0.2/kvstore/src/kvstore.proof.mkt)
+uses the exact recursive equation only for a well-formed map and a
+present, well-formed node. A write followed by restoration must use
+the same map and key and supply the old lookup, including absence.
+The [two prepared profiles](../kotowari/A3-native-linear.md#one-linked-fold-step)
+have separate identities. The [release test](../crates/kamotsu/tests/linked_countdown.rs)
+checks seven obligations with Lean hidden, reproduces the artifact,
+lock and evidence bytes from a clean build, and rejects both a wrong
+key and an omitted absence condition. Changing the weights of any of
+the three new witnesses and recomputing their references must fail
+verification with K0402.
+
+On the `ad72d7d4…9acdf847` compiler the linked-map release verified
+**7/7** with no assumptions. The independent readers agreed on 571
+controls and all seven certificates. All three zero-weight witnesses
+were rejected after their digests were recomputed. The two altered
+programs each left one goal open and produced no release.
+
+The [collision test](../crates/kamotsu/tests/fixtures/kvstore_collisions.mkt)
+uses three keys in bucket 1. It overwrites `a`, deletes the absent key
+`i`, then undoes just that deletion. Both `a` and `e` must still hold
+the same values. Deleting `a` must preserve the bytes that `get` returns
+for `e`. After undoing all writes, one more undo must report an empty
+history. The ordinary run took no retries. Each of the **41** single
+allocation failures caused exactly one retry.
+
+The [failure control](../crates/kamotsu/tests/services_acceptance.rs)
+pushes a history node when growing the table fails. For a fresh key this
+preserves both the empty map and its origin. The interpreter caught the
+extra step at the sixth postcondition of `put`. A separate
+[three-entry chain](../crates/kamotsu/tests/services_std.rs) exercises
+replacement and removal in the middle, changes the copied bytes and
+checks that both neighbors survive. The test requires replacement
+and a missing-key lookup to succeed once their inputs are ready.
+These are execution checks. The public table contracts allow allocation
+errors without prescribing how many allocations an operation makes.
+
+The [independent lookup proof](../formal/lean/audit/NativeProof/StoreLookup.lean.inc)
+uses the original `chain_valid` and `include_entries` declarations. It
+proves the choice of bucket, the result of a hit or miss and the copied
+bytes at the return site. It also checks the allocation error. Use
+`kvstore_decrease.py` below to check these statements together with
+the history proofs. See the [scope of this audit](native-proof-soundness.md#store-result-lookup-and-path-rules).
+
+The [independent update proofs](../formal/lean/audit/NativeProof/StoreWrites.lean.inc)
+use the guarded folds to check placement, uniqueness and the entire map
+after an append, replacement or removal. They also cover unchanged
+entry sequences with different capacities. The [return proofs](../formal/lean/audit/NativeProof/StoreReturns.lean.inc)
+check all six insertion and both removal postconditions. These Lean
+theorems are maintainer checks. Each obligation still needs a native
+witness for release.
+
+On Apple ARM64, build `ad72d7d4…9acdf847` replayed **1,121/1,132**
+on source tree
+`sha256:80985d06660180c3f10cadee869c19f3fe7690113c0a6bdff88b16219c75103b`
+with Lean hidden and the evidence cache disabled. All three recursive
+declarations were admitted. The local release stopped at K0301 with the
+same eleven postconditions in order and published no executable or Ofuda.
+The interpreter passed three tests and 25 examples, and the tests passed
+at all twelve allocation failure positions with no unknown checks.
+
+* `kvstore::put#s64.postcondition.1` was the first open goal. Six goals
+  in `put` and two in `delete` exceeded the native datatype observation
+  limit. The original table validity calls, rollback and undo replayed.
+* Two insertion goals concerned table validity and the new view.
+  One removal goal required both validity and the updated view.
+  The same three goals were open in `std/collections` alone, where
+  **734/737** replayed. All 14 obligations of `try_get_clone` passed.
+  A forced miss and an omitted byte copy each opened a postcondition.
+
+The [store invariant](../examples/0.2/kvstore/src/kvstore.spec.mkt)
+requires valid bucket placement and unique keys. A mutation moves the
+table into a local and installs a valid empty table. It puts the updated
+table back before examining the result, including allocation failure.
+This keeps the invariant at every store write and avoids lending a field
+whose mutation could invalidate the enclosing record. Version 0.2
+permits calls and bounded quantifiers in refinement predicates. The
+0.1 Core and proof gates both reject these predicate forms.
+
+The preceding `082fff08…80bb0f05` build replayed **650/666** on
+`sha256:dc59cbc4145a48a2d97a75bfd769e80eeb3a23e9e563655fa4d72df73e53db43`.
+Of 604 shared IDs, all 602 previously proved goals replayed and two
+closed. The new definitions changed every shared goal digest. The edits
+replaced 62 IDs, including 48 previously proved goals, and added 528.
+The seven arithmetic fixtures and pinned Norito retained the same
+ordered IDs, classes, goal digests and verdicts on all 3,121 goals.
+
+The [chain append helper](../std/collections/src/collections.mkt) reserves
+one slot on the selected vector before pushing an entry. It preserves
+the previous sequence on failure. All five helper obligations replayed.
+[Replacing the reservation](../crates/kamotsu/tests/services_std.rs)
+with an unconditional success flag left just
+`collections::append_entry#s7.precondition.1` open in the helper.
+
+For the 666-goal build, against the **646/663** report on `deed7c6f…a7098f63`, all 655 shared
+IDs kept their order, class, digest and verdict. Six of the eight
+replaced IDs were open. Five of the eleven new IDs are open. The call
+to `vec_push` now has a proof for its capacity requirement. The open
+insertion postconditions remain. The 663-goal source tree was
+`sha256:8e681cf535aa614ee6791177262e77c1655193f19495142874bfe2c1f2f11d5a`.
+
+The [write and delete proofs](../examples/0.2/kvstore/src/kvstore.mkt)
+now establish the saved lookup at the new history head. Before moving
+a successful read into the node, `copied_lookup` relates its payload
+to the old view. On both paths `pushed_lookup` ties the saved key,
+value and previous tail to the actual node pushed. All nine helper
+goals replayed. Replacing the saved value with `None` opened the third
+precondition of `pushed_lookup` in each operation. A changed key in
+the lemma also failed. These proofs rely on the table contracts.
+
+Build `deed7c6f…a7098f63` previously replayed **628/647** on
+`sha256:a79ec16940f3d52b6a5a387c5798059cf1cb716ecb4787be77e1d5cfb3b742ec`.
+All 609 shared IDs retained order, class, digest and verdict. Only
+`put` and `delete` lost IDs. Of 38 replaced IDs, five were open. Among
+54 new IDs, the three open ones correspond to the renumbered insertion
+precondition and two origin postconditions. The saved lookup now replays
+at `kvstore::put#s65.postcondition.5` and `kvstore::delete#s45.postcondition.3`.
+
+The [UTF-8 append proof](#owned-strings) closed the last string goal in that 647-goal run.
+Compared with **503/523** on `1eca17b9…46a25378`, all 521 shared IDs
+retained their order, class and verdict. One digest changed. Both
+success postconditions moved from statement 10 to 11. All 126 new
+IDs replayed, including the proof of the lemma used at the call site.
+
+The [table constructor](../std/collections/src/collections.mkt) proves
+that all four freshly constructed bucket vectors have length zero.
+The empty chain is valid at any bucket index, and folding it leaves the
+map unchanged. The two helper lemmas replayed 2/2 and 14/14 and the
+constructor replayed 5/5. The [undo proof](../examples/0.2/kvstore/src/kvstore.proof.mkt)
+links the saved entry to the restored lookup for both a previously
+present key and a previously absent one. The caller now proves the
+successful undo assertion from the contracts. All 21 caller obligations
+replayed. Requiring the second byte after undo or requiring presence when
+the first allocation failed each opened just
+`main::undo_restores_the_previous_view#s20.assert.1`.
+
+In the step from **458/480** on `d2706ea1…40d3f99b` to **503/523**, all
+472 shared IDs retained order, class and replay result. Five changed
+digest. The eight replaced IDs include the old table construction
+postcondition and successful undo assertion. All 51 new IDs replayed.
+That earlier run measured source tree
+`sha256:6a2743d86f8fe618439f3912a9f2b4cbb4bcac1321510930ff1da4c232ea9dd1`.
+Before the lookup and undo edits, the same binary replayed 446/470.
+All 459 shared IDs kept their order, class, digest and verdict. The
+11 replaced IDs include the old lookup assertion and undo return
+refinement. Both now replay. The 21 new IDs include two open goals
+renumbered in `undo`, at statements 8 and 25.
+
+Against the 266/340 run on `94ce9314…8aa18a9b`, 258 IDs are shared.
+Of these, 75 changed digest, 35 changed from open to replayed and
+none changed from replayed to open. The source edits removed or
+renumbered 82 old IDs and introduced 408 IDs. The comparison counts
+those separately. All 317 compatibility goals and all 2,804 goals of
+the pinned Norito package retained the same ordered IDs, classes,
+digests and replay verdicts on `082fff08…80bb0f05`. Both signed
+Norito revisions passed release, independent verification, clean
+locked rebuild and mutation controls on this compiler.
+
+That same executable built, verified and reproduced the locked outputs
+for `fees`, `router`, `echo`, `split`, `amount` and `sorted`, with
+2,197 obligations in total and empty assumption ledgers. The Rust and
+Lean readers agreed on 411 controls and read all 2,405 certificates
+from those services, the full string library and the two-bucket control.
+These are local S0 rehearsals using `--unreviewed`. Review and the
+separate machine-code qualification remain outside this result.
+
+Build `d2706ea1…40d3f99b` also matched all 3,121 original fixture
+and pinned library entries by ordered ID, class, goal digest and
+replay result. This run used the three revisions in
+[`sources.toml`](../libraries/sources.toml) with no local SHA-2 changes.
+
+The [lookup test](../examples/0.2/kvstore/src/main.mkt) keeps a ghost
+copy of the lookup result before matching on it. The
+[proof](../examples/0.2/kvstore/src/main.proof.mkt) first establishes
+which value was inserted, then uses the successful result and its
+payload to rule out absence and recover the stored bytes. Native
+replay closed 1/1 for `inserted_lookup`, 3/3 for `known_lookup` and
+7/7 for `put_then_get_returns_the_value`. Changing only the expected
+byte from 118 to 119 left exactly
+`main::put_then_get_returns_the_value#s12.assert.1` open.
+
+The three branch assertions in `undo` establish that an empty pop
+leaves the map and history intact and that a failed restore returns
+the node to the original stack. Both return refinements now replay.
+The call to `restore_into` and the origin postcondition remain open.
+
+The 13 store examples contribute 32 goals, including six explicit
+UTF-8 checks. The 12 string examples add 30 goals. The key parameter
+of `get`, `put`, `delete` and the output helper `show` carries the
+`str` predicate at the logical slice boundary. The compiler must
+check it at each call. The two prefix lemmas for `find` expose the empty
+fold and a single update. Two separate lookup lemmas establish absence
+from the empty map and preservation of absence at an unequal key.
+The loop in `equal` relates individual bytes to the same projections
+used by the accessor contracts.
+
+The `replay_zero` lemma evaluates replay on a concrete empty map and
+empty history. The constructor explicitly establishes both of these
+facts and rewrites its origin through the replay equation. This closes
+all seven `kvstore::new` goals and the lemma's own obligation.
+
+The initial empty view alone cannot establish that undo restores the
+immediately preceding value. For instance, a second write to a key could
+incorrectly record absence again. Replaying both records would still
+yield the initial empty map. Each successful write now promises the
+recorded key, the old lookup and the old tail. Errors preserve the stack.
+An empty store has no history and successful undo pops exactly one
+present node. The three interpreter tests, all 25 linked examples and
+all 12 allocation failure positions passed with these contracts.
+Replacing the saved value by `None` on an overwrite violated the fifth
+`put` postcondition in the undo test. These execution checks leave the
+symbolic obligations in place.
+
+The new [prepared interpretations](../kotowari/A3-native-linear.md#closed-collections-and-records)
+have separate evidence identities. On Apple ARM64, build
+`362b71cf…dc688747` verified three focused local releases with Lean
+hidden. A recursive map fold replayed 4/4, a checked depth increment
+4/4 and a closed collection with record keys 2/2. For each package a
+clean locked rebuild reproduced the lock, executable, Ofuda and witness
+bytes. False assertions blocked release and rehashed malformed weights
+failed verification. The independent readers agreed on 411 controls
+and accepted the ten certificates. This exercise used an earlier
+snapshot of the three rules, before the symbolic key update extension.
+
+Build `7c81231d…6f6d6f98` additionally proved four symbolic map lemmas
+for an empty map, insertion, removal and an update at another key.
+The locked rebuild matched. Removing the distinction between the keys
+left the other-key lemma open and blocked release. The two independent
+readers agreed on all 411 controls and accepted all 14 certificates
+from the four focused packages. Both also read all 2,197 certificates
+from the six service releases.
+
+A two-bucket control on `082fff08…80bb0f05` replayed both goals and
+reproduced the local release byte for byte. Swapping the buckets opened
+the postcondition and blocked release. Substituting a zero weight and
+recomputing its evidence digest failed verification with K0402. The
+[regression](../crates/kamotsu/src/native_proof/replay_tests/record_paths.rs)
+also rejects negative, out-of-bounds and oversized literal indices.
+
+The [range and lookup proofs](../formal/lean/audit/NativeProof/StructuralWf.lean)
+and 37 isolated axiom checks passed Lean and `leanchecker`. The current
+observer selects four map refinements, sixteen history and termination
+goals, four lookup goals and sixteen update goals. It also checks the
+refusal of four edited programs and compares
+the declarations with one and twelve workers. See the
+[remaining trust assumptions](native-proof-soundness.md#store-result-lookup-and-path-rules).
+
+Reproduce from a frozen checkout. Keep the binary fixed for the entire
+run and direct any release or mutation to the copy.
+
+```sh
+cargo test --locked --offline -p ukehi --lib countdown::collections_tests
+cargo test --locked --offline -p kamotsu --lib native_proof::lower::tests
+cargo test --locked --offline -p kamotsu --lib -- closed_store record_paths structural_wf fold_step map_cancel map_updates
+cargo test --locked --offline -p kamotsu --test linked_countdown
+cargo test --locked --offline -p kamotsu --test services_acceptance -- kvstore_replays_each_origin kvstore_colliding_keys kvstore_failed_growth
+cargo test --locked --offline -p kamotsu --test services_std -- chain_lookup failed_growth appending_a_duplicate replacement_must removal_must replacing_and_removing
+(cd formal/lean && lake env python3 -B audit/NativeProof/kvstore_decrease.py)
+cargo test --locked --offline -p kamotsu --test services_std appending_an_owned_entry
+cargo test --locked --offline -p kamotsu --test services_acceptance -- kvstore_checks_the_saved_value kvstore_lookup_proves kvstore_undo_replays kvstore_proves_all_four kvstore_undo_restores kvstore_proves_the_saved_lookup
+python3 -B formal/lean/audit/NativeProof/evidence_wire.py --controls
+python3 -B formal/lean/audit/NativeProof/evidence_read.py
+cargo build --release --locked --offline -p kamotsu
+out=$(mktemp -d)
+cp "${CARGO_TARGET_DIR:-target}/release/kamotsu" "$out/kamotsu"
+cp -R examples/0.2/kvstore "$out/store"
+cp -R std/collections "$out/table"
+(
+  export PATH=/usr/bin:/bin:/usr/sbin:/sbin KAMOTSU_EVIDENCE_CACHE=off
+  "$out/kamotsu" --package "$out/table" proof-coverage --report "$out/table.json"
+  "$out/kamotsu" --package "$out/store" proof-coverage --report "$out/coverage.json"
+  "$out/kamotsu" --package "$out/store" build --release --native-proofs --unreviewed
+)
+```
+
+#### Owned strings
+
+All **206/206** obligations of the complete six-method library replayed
+on `082fff08…80bb0f05`. With Lean hidden and the cache disabled, local
+release and independent verification passed with an empty assumption
+ledger. The locked rebuild reproduced all 208 output files and the lock.
+Both typed readers agreed on 411 controls and accepted all 206 certificates.
+All 206 standalone statements matched their linked store counterparts
+byte for byte. Their goal digests bind different package declarations.
+Omitting the fourth byte equality left `width_4` open. Omitting the
+append left the success content postcondition open.
+
+The [release regression](../crates/kamotsu/tests/services_std.rs) runs with
+`cargo test --release --locked --offline -p kamotsu --test services_std owned_string_`.
+The repeat with `082fff08…80bb0f05` verified all 206 certificates and
+reproduced the same library Core. Each build reproduced its own lock,
+Ofuda and witnesses from scratch. Omitting the verifier's allocation
+permission gave O0916. In separate copies, replacing the weights with
+zeros and recomputing the evidence digests for `append_text#d.lemma.1`
+and `try_push_str#s11.postcondition.1` gave K0402 at the edited goal
+on both builds.
+
+The [source lemmas](../std/text/src/string.proof.mkt) transfer each of the
+four scalar widths and induct on the number of remaining bytes. The
+interpreter test appends all four widths after an embedded zero and
+exercises allocation failure during construction, cloning and append.
+
+The [owned string](../std/text/src/string.spec.mkt) now declares all six
+public methods in its sealed interface. Moving four contracts out of the
+implementation preserved all 50 standalone goal IDs, classes, digests and
+replay results. With the two source assertions in
+[`try_clone` and `try_from`](../std/text/src/string.mkt), build
+`94ce9314…8aa18a9b` replayed 51/52 instead of 47/50. All 48 retained
+IDs kept their classes, digests and results. The two success postconditions
+moved from statement 14 to 15. Both now replay along with the assertions.
+The [copy regression](../crates/kamotsu/tests/services_std.rs) checks four
+goals per method. Omitting the copy opens the clone assertion or the
+construction postcondition. Twelve positive and negative examples added
+30 proved goals. All 52 earlier IDs retained their classes, digests and
+results. At that stage the library replayed **81/82**. The last open goal was
+`string::string::String::try_push_str#s10.postcondition.1`, UTF-8 validity
+after successful concatenation. The separate [Lean audit](native-proof-soundness.md#owned-strings)
+checks all twelve postconditions and both assertions.
+
+An earlier rehearsal excluded `try_push_str` and its examples.
+That five-method library passed all 71 obligations and independent
+verification with no assumptions. The clean locked rebuild matched 74
+files, including the lock. The verifier refused the release without the
+explicit allocation policy. A repeat on `d2706ea1…40d3f99b` matched
+all 82 standalone IDs, goal digests, classes and replay results. On the
+five-method copy, verification and the byte comparison passed again.
+The Rust and Lean readers agreed on 411 controls and accepted all
+71 certificates from that release. Omitting the allocation policy
+produced O0916. These local rehearsals carry no human approval.
+
+To reproduce the complete library check, use a frozen compiler with
+Lean hidden. The disposable verifier policy permits allocation.
+
+```sh
+copy=$(mktemp -d)
+clean=$(mktemp -d)/rebuilt
+cp -R std/text/src std/text/Kamotsu.toml "$copy/"
+printf '[capabilities]\nallow = ["alloc"]\n' > "$copy/Kotowari.toml"
+export KAMOTSU_EVIDENCE_CACHE=off
+kamotsu --package "$copy" build --release --unreviewed --native-proofs
+(cd "$copy" && kamotsu verify --unreviewed --policy Kotowari.toml \
+  target/release/makoto_text.ofuda target/release/makoto_text)
+mkdir "$clean"
+cp -R "$copy/src" "$copy/Kamotsu.toml" "$copy/Kotowari.toml" "$copy/Kamotsu.lock" "$clean/"
+kamotsu --package "$clean" build --release --unreviewed --locked
+cmp "$copy/Kamotsu.lock" "$clean/Kamotsu.lock"
+diff -r "$copy/target/release/" "$clean/target/release/"
+# In the maintainer environment with the Lean audit modules built
+python3 -B formal/lean/audit/NativeProof/evidence_read.py \
+  --ofuda "$copy/target/release/makoto_text.ofuda"
+```
+
+#### Earlier store measurements
+
 The [store examples](../examples/0.2/kvstore/src/kvstore.spec.mkt) build
 an empty table or a singleton from checked UTF-8 bytes. The constructors
 keep the bucket layout private. Each `Some(UndoNode { … })` supplies an
 exact payload for the expected box in a closed example. The store's three
 tests passed in the interpreter on Apple ARM64 with no unknown checks,
 both normally and at each of the 12 allocation failure positions. All 13
-examples passed. The entry point printed `green`, `-` and `green` in order.
+store examples and all 12 linked string examples passed. The entry point
+printed `green`, `-` and `green` in order.
 In disposable copies the keys `h`, `i`, `j` and `k` exercised all four
 buckets. Byte 255 violated the precondition of `string::from_bytes`.
 Expecting the newer value after a successful undo failed the test.
@@ -911,19 +1268,68 @@ unadmitted definitions fell from three to one. The first open goal is
 assertions, three invariant preservation checks and two invariant entry
 checks. The one-worker and twelve-worker exports matched. The independent
 reader reconstructed the replay base and all 340 ordered goal digests.
-A complete release stops at K0207 on `kvstore::replay`.
+A complete release on those builds stopped at K0207 on `kvstore::replay`.
 Build `002da40a…60082bc2` also replayed 266/340 with caching disabled.
 The full release refused the history measure `depth_of(u)` with K0207
 before publishing a binary. The first open refinement concerns the map
 view. A proof of termination alone would still leave the data and
 rollback obligations to be checked.
 
+On that same source, build `94ce9314…8aa18a9b` admitted all three
+recursive definitions. All 340 ordered IDs, classes, translations and
+verdicts matched build `002da40a…60082bc2`. The definitions enter every
+goal digest, so adding the emitted decrease proof changed all 340
+digests. Native replay remained at 266/340 with no admission error.
+The compiler could now start proof selection for the full package.
+The first open goal was still `kvstore::view#d.refinement.1`.
+
+With Lean hidden, this build verified two local S0 library releases.
+The history example proved 4/4 obligations including the termination
+edge and `replay(7, None) == 7`. The focused byte-copy library proved
+39/39 including the three `push_byte` examples. The ledgers and axiom
+lists were empty. Clean locked rebuilds matched all seven and 42 files
+respectively. A non-strict history invariant failed admission with
+K0207. Returning the wrong expected value or appending the wrong byte
+prevented release with K0301.
+
 A focused package copied the real `push_byte` body, contract and three
 examples. With Lean hidden it replayed 11/11 goals, verified independently
 and reproduced the lock and release bytes. Removing the reservation
 left only `kvstore::push_byte#s0.precondition.1` open, at `vec_push`.
-The focused release failed with K0301. In the complete package,
-definition admission still blocks both variants before proof selection.
+The focused release failed with K0301. The current
+[regression](../crates/kamotsu/tests/services_acceptance.rs) also proves
+the item inside the complete package and checks the omitted reservation.
+
+The [byte copy](../examples/0.2/kvstore/src/kvstore.mkt) now establishes
+the empty prefix, the equation for appending one source byte and the
+full prefix at loop exit. A [sequence lemma](../examples/0.2/kvstore/src/kvstore.proof.mkt)
+derives equality from equal lengths and equal bytes at every valid index.
+The copy loop, invariant and postcondition are unchanged. In the linked
+package, item selection proved 25/25 goals for `copy_bytes` and 3/3 for
+`same_bytes`. Replacing the appended byte with zero left just
+`kvstore::copy_bytes#s7.invariant_preserved.2` open in that function.
+
+Build `e2ec7d29…3c95cfdf` checked the frozen store source
+`sha256:86718281c394f7890223c54dc718ab4921845f1cc1e4851ce38f842b82d45096`
+before the additional standard-library and rollback contracts. Native
+replay reached **284/355**, with no unadmitted definitions. Release
+failed with K0301 and published no executable. The first open goal was
+`kvstore::view#d.refinement.1`. The 71 open goals comprised 24
+postconditions, 19 examples, ten refinements, nine preconditions,
+six assertions, two invariant preservation checks and one entry check.
+
+Compare against the 340-goal run by ID. Within `copy_bytes`, the five
+statement numbers 6, 9, 11, 18 and 20 became 7, 10, 17, 24 and 28.
+This accounts for 12 changed IDs. The other 328 IDs and digests were
+unchanged. The original goal classes and relative order matched and
+all 266 previous successes replayed. The prefix entry and preservation
+checks and the successful return postcondition closed. All 15 new
+goals replayed. With Lean hidden the two focused releases again
+verified and reproduced their locks and release files. Both typed
+readers accepted 43 certificates and agreed on 312 controls. Independent
+reconstruction matched the 43 statements and every released digest.
+The original seven fixtures and the pinned Norito library preserved all
+3,121 ordered IDs, classes, digests and verdicts.
 
 The source countdown walk preserves the operands of ten map and set
 operations, including a recursive call nested inside an insertion value.
@@ -941,31 +1347,41 @@ and the 502 from `amount` and agreed on 256 controls. The
 mutations, ten changed Lean traversals and thirteen source-shape changes.
 All 100 Ukehi tests and 22 selected Kamotsu tests passed.
 
-With `Makoto.V2` imported, Lean 4.30.0 and `leanchecker` accepted the
-store's generated carriers, defaults and recursive predicate. The full
-definitions still fail the production `makoto_decreasing` tactic on
-`kvstore::replay`. The [decrease audit](../formal/lean/audit/NativeProof/kvstore_decrease.py)
-regenerates the linked module and checks its exact bytes against the
-reviewed declarations. It takes the emitted domain and the equality
-for the reached `Some` branch. The option guard then supplies the node's
-nonnegative depth and invariant. Splitting on the next link proves the
-original strict decrease of `depth_of`. A temporary module uses that
-theorem at the recursive call via `Makoto.Termination.embedLast`.
-Lean and `leanchecker` accepted the module. Reversing the decrease failed
-on both branches.
+The [linked countdown](../crates/ukehi/src/countdown/linked.rs) checks
+the history measure twice, on validated Core and on the generated
+declaration. The compiler emits a branch equation for the reached
+`Some` case. Specializing the option guard gives the node's nonnegative
+depth and invariant. Splitting on the next link establishes the strict
+decrease of `depth_of`. The production definition applies
+`Makoto.Termination.embedLast` to that decrease. With `Makoto.V2`
+imported by the [audit](../formal/lean/audit/NativeProof/kvstore_decrease.py),
+Lean 4.30.0 and `leanchecker` accepted the emitted declarations.
+Reversing the comparison or weakening the invariant failed. The
+ordinary termination goal still needs its own replayable evidence.
 
 The [map proofs](../formal/lean/audit/NativeProof/StoreView.lean.inc)
 use the original statements of `kvstore::{view,restore,replay,origin}#d.refinement.1`.
-The observer looks up each ID in the 340-goal list. The driver checks its
-digest against the coverage report and inserts the complete statement as
+The observer looks up each ID in the linked goal list. The driver checks its
+digest against the reviewed inventory and inserts the complete statement as
 the Lean theorem type. The proof for `include_entries` covers the base,
 insertion and out-of-domain cases. The resulting view has finite support
 and every present key and value contains only bytes. Each restoration
 preserves these properties. For an admitted history, every recursive call
 remains in the emitted domain and undoing the entire list reaches the
 reported origin. Lean and `leanchecker` checked all four statements.
-All four remain open in the native 266/340 measurement. The native
+All four remained open in the native 266/340 measurement. The native
 checker cannot use these separate Lean proofs as witnesses.
+
+The [history helper proofs](../formal/lean/audit/NativeProof/StorePush.lean.inc)
+cover the termination obligation of `replay`, four goals of `next_depth`
+and eight of `push_node`. Two check table validity after taking and
+replacing the undo head. Native replay used the explicit nonempty result of
+`push_node` to prove `kvstore::put#s61.postcondition.3` in a focused run.
+The first run proved four of five `push_node` goals. Establishing the
+depth comparison on the saved head before assigning the link closed the
+open refinement. All eight goals now replay for that item. Assigning
+`None` in place of the saved history leaves a nonempty list and preserves
+the depth invariant, but opens `kvstore::push_node#s12.postcondition.2`.
 
 The same audit checks [origin preservation](../formal/lean/audit/NativeProof/StoreOrigin.lean.inc)
 using the emitted `restore`, `replay`, `view` and `origin` definitions.
@@ -976,23 +1392,30 @@ stack becomes the recorded tail. The replay step requires the exact
 emitted domain. A wrong saved value or a change at a second key prevents
 restoration of the prior table. These proofs do not show that every
 compiled mutation and allocation failure establishes the required premises.
-Production generation of the decrease proof also remains open.
 
 Run the following checks from a frozen tree. The last command measures
 native replay separately from statement generation and the interpreter.
 
 ```sh
 cargo test --locked --offline -p makoto-front --lib kvstore_runs_the_owned_examples
+cargo test --locked --offline -p makoto-front --lib string_clone_preserves_utf8
+cargo test --locked --offline -p kamotsu --test reviews store_review_covers
+cargo test --locked --offline -p kamotsu --test services_std owned_string_
 cargo test --locked --offline -p makoto-front --lib owned_spec_projections
 cargo test --locked --offline -p ukehi --lib inherent_view
 cargo test --locked --offline -p ukehi --lib render::recursive
 cargo test --locked --offline -p ukehi --lib countdown::collections_tests
+cargo test --locked --offline -p ukehi --lib countdown::linked
+cargo test --locked --offline -p kamotsu --test linked_countdown
 cargo test --locked --offline -p kamotsu --lib -- native_proof::lower::tests closed_constructor finite_collections guarded_data
-cargo test --locked --offline -p kamotsu --test services_acceptance -- kvstore_push_byte_requires_capacity
+cargo test --locked --offline -p kamotsu --test services_acceptance -- kvstore_push_byte_requires_capacity kvstore_copy_bytes_checks_each_prefix kvstore_push_node_keeps_the_previous_history
 (cd formal/lean && lake env python3 -B audit/NativeProof/countdown_projection.py --mutations --compiled)
-(cd formal/lean && lake build Makoto.V2 Makoto.Proof.Termination &&
+(cd formal/lean && lake build Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination &&
+  lake env python3 -B audit/NativeProof/text_contracts.py --kvstore &&
   lake env python3 -B audit/NativeProof/kvstore_decrease.py)
 python3 -B formal/lean/audit/NativeProof/statement_syntax.py --controls
+kamotsu --package std/text proof-coverage --report "$out/text.json"
+kamotsu --package examples/0.2/kvstore review
 kamotsu --package examples/0.2/kvstore proof-coverage --report "$out/kvstore.json"
 ```
 
@@ -1142,6 +1565,15 @@ recorded 1.121× paired median speedup against optimized Rust reading
 the same columns. Makoto won 111/120 trials and 19/20 balanced groups.
 All 15,134,632 checks passed and all 17 source mutations were refused.
 These measurements cover a single kernel on a shared Apple ARM64 host.
+
+Build `e2ec7d29…3c95cfdf` repeated the 22 releases. Both profiles verified
+7,091 obligations and reproduced all locked release files. The package
+Core digests matched `002da40a` for each profile. The fee kernel again
+verified 816/816 goals and emitted identical C. It ran at a median
+3.693 ns per receipt, with a paired speedup of 1.125× over Rust reading
+the same columns. Makoto won 97 of 120 trials and 17 of 20 balanced
+groups. Both implementations had large wall-time outliers. All
+15,134,632 checks passed and all 17 altered sources were refused.
 
 Reproduce with Python 3.12 from the repository root. Use a new CSV path.
 

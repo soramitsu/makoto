@@ -285,12 +285,20 @@ fn owned_utf8_map_handles_collisions_and_each_allocation_failure() {
             ("src/main.mkt", main.as_bytes()),
             ("src/collections.mkt", implementation.as_bytes()),
             (
+                "src/collections.proof.mkt",
+                include_bytes!("../../../../std/collections/src/collections.proof.mkt"),
+            ),
+            (
                 "src/collections.spec.mkt",
                 include_bytes!("../../../../std/collections/src/collections.spec.mkt"),
             ),
             (
                 "src/string.mkt",
                 include_bytes!("../../../../std/text/src/string.mkt"),
+            ),
+            (
+                "src/string.proof.mkt",
+                include_bytes!("../../../../std/text/src/string.proof.mkt"),
             ),
             (
                 "src/string.spec.mkt",
@@ -412,11 +420,14 @@ fn main() -> u8 uses alloc {
                 Ok(copy) => {
                     assert copy@ == original@ && utf8(copy@);
                     let mut changed = copy;
-                    let appended = changed.try_push_str("!");
+                    // Exercise all four scalar widths after an embedded zero.
+                    let appended = changed.try_push_str("!¢水😀");
                     assert original@ == [230, 176, 180, 0];
                     match appended {
                         Ok(_) => {
-                            assert changed@ == [230, 176, 180, 0, 33];
+                            assert changed@ == [230, 176, 180, 0, 33, 194, 162,
+                                                230, 176, 180, 240, 159, 152, 128];
+                            assert utf8(changed@);
                             0
                         }
                         Err(_) => {
@@ -437,6 +448,10 @@ fn main() -> u8 uses alloc {
         let files = [
             ("src/main.mkt", main.as_bytes()),
             ("src/string.mkt", body.as_bytes()),
+            (
+                "src/string.proof.mkt",
+                include_bytes!("../../../../std/text/src/string.proof.mkt"),
+            ),
             (
                 "src/string.spec.mkt",
                 include_bytes!("../../../../std/text/src/string.spec.mkt"),
@@ -486,6 +501,7 @@ fn main() -> u8 uses alloc {
 }
 
 const STORE_SPEC: &str = include_str!("../../../../examples/0.2/kvstore/src/kvstore.spec.mkt");
+const LINKED_STORE_EXAMPLES: usize = 13 + 12 + 9;
 
 fn store_program(spec: &str) -> Program {
     let files = [
@@ -494,13 +510,25 @@ fn store_program(spec: &str) -> Program {
             include_bytes!("../../../../examples/0.2/kvstore/src/main.mkt").as_slice(),
         ),
         (
+            "src/main.proof.mkt",
+            include_bytes!("../../../../examples/0.2/kvstore/src/main.proof.mkt"),
+        ),
+        (
             "src/kvstore.mkt",
             include_bytes!("../../../../examples/0.2/kvstore/src/kvstore.mkt"),
+        ),
+        (
+            "src/kvstore.proof.mkt",
+            include_bytes!("../../../../examples/0.2/kvstore/src/kvstore.proof.mkt"),
         ),
         ("src/kvstore.spec.mkt", spec.as_bytes()),
         (
             "src/collections.mkt",
             include_bytes!("../../../../std/collections/src/collections.mkt"),
+        ),
+        (
+            "src/collections.proof.mkt",
+            include_bytes!("../../../../std/collections/src/collections.proof.mkt"),
         ),
         (
             "src/collections.spec.mkt",
@@ -509,6 +537,10 @@ fn store_program(spec: &str) -> Program {
         (
             "src/string.mkt",
             include_bytes!("../../../../std/text/src/string.mkt"),
+        ),
+        (
+            "src/string.proof.mkt",
+            include_bytes!("../../../../std/text/src/string.proof.mkt"),
         ),
         (
             "src/string.spec.mkt",
@@ -541,7 +573,7 @@ fn store_examples_place_each_key_in_its_bucket_and_reject_invalid_utf8() {
             .unwrap()
             .run_examples(&mut std::io::sink())
             .unwrap();
-        assert_eq!(examples.examples.len(), 13);
+        assert_eq!(examples.examples.len(), LINKED_STORE_EXAMPLES);
         for example in examples.examples {
             assert!(
                 example.passed() && example.run.as_ref().is_some_and(|r| r.unknown.is_empty()),
@@ -574,7 +606,7 @@ fn kvstore_runs_the_owned_examples_and_every_test_allocation_failure() {
     assert_eq!(entry.exit_status, Some(0));
     assert_eq!(output, b"green\n-\ngreen\n");
     let examples = interpreter.run_examples(&mut std::io::sink()).unwrap();
-    assert_eq!(examples.examples.len(), 13);
+    assert_eq!(examples.examples.len(), LINKED_STORE_EXAMPLES);
     for example in examples.examples {
         assert!(
             example.passed()

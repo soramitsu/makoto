@@ -690,6 +690,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     self.err(codes::BAD_REFINEMENT, span, "a quantifier is not allowed here (refinement predicates and the `requires` of a recursive spec function are quantifier-free in 0.1)");
                     return Err(());
                 }
+                if matches!(self.kind, Kind::Pred { .. }) && q.binders.iter().any(|b| matches!(b.kind, ast::BinderKind::Typed(_))) {
+                    self.err(codes::BAD_REFINEMENT, span, "each quantifier binder in a refinement must have a range in 0.2");
+                    return Err(());
+                }
                 let mark = self.scope_mark();
                 let binders = self.spec_binders(&q.binders, m);
                 let binders = match binders {

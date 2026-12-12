@@ -265,3 +265,76 @@ fn main() {{}}"
     ))
     .unwrap();
 }
+
+#[test]
+fn predicates_call_spec_functions_and_quantify_over_dependent_ranges() {
+    let source = "
+spec fn within(x: u8) -> bool { x < 10 }
+type Digit = u8 where within(self);
+struct Digits { data: [u8; 2] } invariant |d|
+    forall |i in 0..2, j in i..2| within(d.data[j])
+fn set(d: &mut Digits, x: Digit) { d.data[1] = x; }
+fn main() {
+    let mut d = Digits { data: [0, 2] };
+    set(&mut d, 9);
+}";
+    for (program, ok) in [
+        (source.to_owned(), true),
+        (source.replace("[0, 2]", "[10, 2]"), false),
+        (source.replace("set(&mut d, 9)", "set(&mut d, 10)"), false),
+        (source.replace("d.data[1] = x", "d.data[1] = 10"), false),
+    ] {
+        let out = check(&program).unwrap_or_else(|d| panic!("{d:?}"));
+        let entry = Interpreter::new(&out.program).unwrap().run_entry(&mut Vec::new()).unwrap();
+        assert!(entry.run.unknown.is_empty(), "{entry:?}");
+        assert_eq!(entry.run.contracts_ok(), ok, "{program} {entry:?}");
+    }
+}
+
+#[test]
+fn predicates_are_closed_and_constants_still_require_decidable_checks() {
+    for (declaration, code) in [
+        ("type A = u8 where forall |i: int| i == i;", codes::BAD_REFINEMENT),
+        ("struct S { x: u8 } invariant |s| exists |i in 0..2, j: int| i == j", codes::BAD_REFINEMENT),
+        ("type A = u8 where old(self) == self;", codes::BAD_OLD),
+        ("fn exec(x: u8) -> bool { true } type A = u8 where exec(self);", codes::EXEC_IN_SPEC),
+        ("type A = u8 where positive(self); const N: A = 2;", codes::CONST_REFINEMENT),
+        ("struct S { n: u8 } invariant |s| positive(s.n) const N: S = S { n: 2 };", codes::CONST_REFINEMENT),
+        ("type A = u8 where exists |i in 0..2| i == self; const N: A = 1;", codes::CONST_REFINEMENT),
+    ] {
+        let d = check(&format!("spec fn positive(x: u8) -> bool {{ x > 0 }} {declaration} fn main() {{}}")).unwrap_err();
+        assert!(d.iter().any(|e| e.code == code), "{declaration} {d:?}");
+    }
+}
+
+#[test]
+fn implicit_recursion_through_a_predicate_has_a_source_diagnostic() {
+    for declarations in [
+        "spec fn positive(x: A) -> bool { x > 0 }",
+        "spec fn positive(x: u8) -> bool { helper(x) } spec fn helper(x: A) -> bool { true }",
+        "spec fn positive(x: A) -> bool decreases x { if x == 0 { false } else { positive(x) } }",
+    ] {
+        let d = check(&format!("type A = u8 where positive(self); {declarations} fn main() {{}}")).unwrap_err();
+        assert!(d.iter().any(|e| e.code == codes::BAD_SPEC_RECURSION), "{d:?}");
+        assert!(!d.iter().any(|e| e.code == codes::INTERNAL), "{d:?}");
+    }
+}
+
+#[test]
+fn checking_a_constructor_in_a_predicate_must_terminate() {
+    let direct = "struct R { x: u8 } invariant |r| (R { x: r.x }).x == r.x";
+    let indirect = "struct R { x: u8 } invariant |r| (S { x: r.x }).x == r.x
+                    struct S { x: u8 } invariant |s| (R { x: s.x }).x == s.x";
+    for source in [direct, indirect] {
+        for (init, code) in [("", codes::TYPE_CYCLE), ("const N: R = R { x: 3 };", codes::CONST_REFINEMENT)] {
+            let d = check(&format!("{source} {init} fn main() {{}}")).unwrap_err();
+            assert!(d.iter().any(|e| e.code == code), "{source} {init} {d:?}");
+            assert!(!d.iter().any(|e| e.code == codes::INTERNAL), "{d:?}");
+        }
+    }
+    // Two sibling coercions may use the same predicate independently.
+    check("struct S { x: u8 } invariant |s| s.x < 10
+           struct R { x: u8 } invariant |r| (S { x: r.x }).x == (S { x: r.x }).x
+           const N: R = R { x: 3 };
+           fn main() {}").unwrap();
+}

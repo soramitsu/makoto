@@ -21,7 +21,7 @@ particular their parenthesization — follows the layout rule of §8.1, as the L
 
 `MakotoPkg.Defs` imports `Makoto.Prelude` and `Makoto.Proof.Termination` and nothing else.
 `MakotoPkg.Goals` imports `MakotoPkg.Defs` and nothing else. Neither contains a theorem, an
-`axiom`, a tactic block other than the fixed `decreasing_by makoto_decreasing`, an attribute,
+`axiom`, a tactic block outside the fixed termination procedures in §7, an attribute,
 an option, a macro or a comment derived from source text. Everything Ukehi emits lies inside
 `namespace MakotoPkg`.
 
@@ -464,6 +464,19 @@ The tactic performs only the declared branch simplifications, `simp only` with n
 sequence-length lemmas, selection of the disjunct in component order and linear arithmetic
 on the leaves; no source hint, no assumption, not the equation being defined and no
 fallback may close it.
+
+For the [0.2 linked countdown](A3-native-linear.md), Ukehi retains the typed
+match let and names its branch equation `hbranch`. The generated
+[`decreasing_by` block](../crates/ukehi/src/defs.rs) applies
+`Makoto.Termination.embedLast` to the raw descent. It specializes the
+option premise of the active domain guard using the payload and `hbranch`,
+projects the invariant and the nonnegative depth bound, and rewrites the
+history to the reached constructor. It unfolds the checked rank helper,
+splits on the child's option, simplifies the invariant and goal under that
+equation, and discharges both integer cases with `omega`. The compiler
+derives the conjunction paths from the regenerated guard. The source and
+the certificate provide no tactic text. Other definitions retain the
+`makoto_decreasing` procedure.
 
 A source `requires` is never a hypothesis of the definition; it is part of the guard, and a
 well-definedness obligation at every call. The function's result `wf` is a `refinement`

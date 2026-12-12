@@ -81,6 +81,13 @@ const KVSTORE_NO_RESERVE: Mutant = Mutant {
     to: "",
 };
 
+const KVSTORE_WRONG_BYTE: Mutant = Mutant {
+    package: "kvstore",
+    file: "src/kvstore.mkt",
+    from: "push_byte(&mut v, b[i])?",
+    to: "push_byte(&mut v, 0u8)?",
+};
+
 /// fees: compute the overage product in `u64` → `overflow` open.
 const FEES_U64_PRODUCT: Mutant = Mutant {
     package: "fees",
@@ -113,13 +120,14 @@ const ECHO_STRICT_PARTIAL: Mutant = Mutant {
     to: "allow_partial = false\n",
 };
 
-const MUTANTS: [&Mutant; 10] = [
+const MUTANTS: [&Mutant; 11] = [
     &AMOUNT_PLUS,
     &SPLIT_OVERLAP,
     &SORTED_WEAK_CMP,
     &SORTED_NO_TRANS,
     &ROUTER_STATUS_ZERO,
     &KVSTORE_NO_RESERVE,
+    &KVSTORE_WRONG_BYTE,
     &FEES_U64_PRODUCT,
     &FEES_COLLECTED_ADDITIVE,
     &ECHO_SEND_UNDER_LOCK,
@@ -171,6 +179,23 @@ fn proves_and_runs_without_lean(name: &str, tests: usize, examples: usize) {
     }
 }
 
+/// A native skip emits a warning and can still give the command a zero exit
+/// status. Check the entire set of executed cases for each requested mode.
+fn passed_cases(run: &Run, mode: &str) -> Vec<(String, String)> {
+    let mut cases = Vec::new();
+    for m in &run.messages {
+        if m["mode"] != mode || !matches!(m["kind"].as_str(), Some("test" | "example")) {
+            continue;
+        }
+        assert!(m["passed"] == true && m["skipped"] != true, "{mode}: {m}");
+        cases.push((m["kind"].as_str().unwrap().to_owned(), m["name"].as_str().unwrap().to_owned()));
+    }
+    assert!(!cases.is_empty(), "no {mode} cases: {}", run.summary());
+    cases.sort();
+    assert!(cases.windows(2).all(|pair| pair[0] != pair[1]), "duplicate {mode} case: {cases:?}");
+    cases
+}
+
 /// `kamotsu test --native` agrees with the interpreter for scheduler seeds 0 to 15, and the
 /// AddressSanitizer and ThreadSanitizer builds are clean (09 §7 items 5 and 6).
 fn native_agrees_and_sanitizers_clean(name: &str) {
@@ -178,13 +203,20 @@ fn native_agrees_and_sanitizers_clean(name: &str) {
     let (_d, pkg) = acceptance_copy(name, deps(name));
     for seed in 0..16 {
         let seed = seed.to_string();
-        for args in [&["test", "--sched-seed", seed.as_str()][..], &["test", "--native", "--sched-seed", seed.as_str()]] {
-            let r = k(&pkg, args);
-            assert_eq!(r.code, 0, "{name}: {args:?}: {}", r.summary());
-        }
+        let reference = k(&pkg, &["test", "--sched-seed", &seed]);
+        assert_eq!(reference.code, 0, "{name} seed {seed}: {}", reference.summary());
+        let expected = passed_cases(&reference, "interpreter");
+        let native = k(&pkg, &["test", "--native", "--sched-seed", &seed]);
+        assert_eq!(native.code, 0, "{name} seed {seed}: {}", native.summary());
+        assert_eq!(passed_cases(&native, "interpreter"), expected, "{name} seed {seed}");
+        assert_eq!(passed_cases(&native, "native"), expected, "{name} seed {seed}");
     }
     let r = k(&pkg, &["test", "--native", "--sanitize"]);
     assert_eq!(r.code, 0, "{name}: test --native --sanitize: {}", r.summary());
+    let expected = passed_cases(&r, "interpreter");
+    for mode in ["native", "asan", "tsan"] {
+        assert_eq!(passed_cases(&r, mode), expected, "{name} {mode}");
+    }
     let all = format!("{}{}", String::from_utf8_lossy(&r.stdout), r.stderr);
     for report in ["AddressSanitizer", "LeakSanitizer", "ThreadSanitizer"] {
         assert!(!all.contains(report), "{name}: {report} reported:\n{all}");
@@ -394,40 +426,30 @@ fn router_rejects_a_status_zero_handler() {
 // ---- 5. kvstore ------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "enabled by lane L12: std HashMap and String (also L4 Box, L6, L8, L10a, L11)"]
+#[ignore = "enabled by lane L11: requires the host native release tools for kvstore"]
 fn kvstore_passes() {
+    require(&[&NATIVE_RELEASE_TOOLS]);
     passes_end_to_end("kvstore");
 }
 
 #[test]
-#[ignore = "enabled by lane L12: vec_push's `len < cap` precondition (also L4, L6, L8)"]
+fn kvstore_proves_and_runs_without_lean() {
+    proves_and_runs_without_lean("kvstore", 3, 34);
+}
+
+#[test]
 fn kvstore_rejects_push_without_reserve() {
     let (_d, pkg) = mutated(&KVSTORE_NO_RESERVE);
     let line = line_of(&pkg.join("src/kvstore.mkt"), "    vec_push(&mut v, b);");
     open_exactly(&pkg, &[open(Item::Is("push_byte"), "precondition", "src/kvstore.mkt", line)]);
 }
 
-/// Isolate the real function, contract and examples while the full store's
-/// recursive history definition prevents even item-level proof selection.
+/// Check the actual linked package, including its recursive declarations.
 #[test]
 fn kvstore_push_byte_requires_capacity() {
     for omit_reserve in [false, true] {
         let (_d, pkg) = if omit_reserve { mutated(&KVSTORE_NO_RESERVE) } else { acceptance_copy("kvstore", &[]) };
-        let src = pkg.join("src");
-        let code = src.join("kvstore.mkt");
-        let spec = src.join("kvstore.spec.mkt");
-        let body = std::fs::read_to_string(&code).unwrap();
-        let contract = std::fs::read_to_string(&spec).unwrap();
-        let start = "pub fn push_byte(";
-        let body = &body[body.find(start).unwrap()..];
-        let contract = &contract[contract.find(start).unwrap()..];
-        let examples: Vec<_> = contract.lines().filter(|l| l.starts_with("example push_byte(")).collect();
-        assert_eq!(examples.len(), 3);
-        std::fs::write(src.join("main.mkt"), "mod kvstore;\nfn main() {}\n").unwrap();
-        std::fs::write(&code, &body[..body.find("\n}\n").unwrap() + 3]).unwrap();
-        let signature = &contract[..=contract.find(';').unwrap()];
-        std::fs::write(&spec, format!("{signature}\n\n{}\n", examples.join("\n"))).unwrap();
-
+        let code = pkg.join("src/kvstore.mkt");
         let r = k(&pkg, &["prove", "--native-proofs", "--item", "kvstore::push_byte"]);
         assert_eq!(r.code, i32::from(omit_reserve), "{}", r.summary());
         let all = goals(&r);
@@ -444,10 +466,333 @@ fn kvstore_push_byte_requires_capacity() {
     }
 }
 
+#[test]
+fn kvstore_copy_bytes_checks_each_prefix() {
+    let (_d, pkg) = acceptance_copy("kvstore", &[]);
+    for (name, count) in [("kvstore::copy_bytes", 25), ("kvstore::same_bytes", 3)] {
+        let run = k(&pkg, &["prove", "--native-proofs", "--item", name]);
+        assert_eq!(run.code, 0, "{}", run.summary());
+        let all = goals(&run);
+        assert_eq!(all.len(), count, "{all:?}");
+        assert!(all.iter().all(|g| g.status == "proved"), "{all:?}");
+    }
+
+    // The new proof must still relate the actual append to the input.
+    let (_d, wrong) = mutated(&KVSTORE_WRONG_BYTE);
+    let run = k(&wrong, &["prove", "--native-proofs", "--item", "kvstore::copy_bytes"]);
+    assert_eq!(run.code, 1, "{}", run.summary());
+    let all = goals(&run);
+    let open: Vec<_> = all.iter().filter(|g| g.status != "proved").collect();
+    assert_eq!(open.len(), 1, "{all:?}");
+    assert_eq!(open[0].status, "open");
+    assert_eq!(open[0].id, "kvstore::copy_bytes#s7.invariant_preserved.2");
+}
+
+#[test]
+fn kvstore_push_node_keeps_the_previous_history() {
+    let args = ["prove", "--native-proofs", "--item", "kvstore::push_node"];
+    let (_d, pkg) = acceptance_copy("kvstore", &[]);
+    let run = k(&pkg, &args);
+    assert_eq!(run.code, 0, "{}", run.summary());
+    let all = goals(&run);
+    assert_eq!(all.len(), 8, "{all:?}");
+    assert!(all.iter().all(|g| g.status == "proved"), "{all:?}");
+
+    // Dropping the tail still gives a nonempty stack with decreasing depths.
+    // The field postcondition must also tie it to the previous stack.
+    edit(&pkg.join("src/kvstore.mkt"), "(*node).rest = rest;", "(*node).rest = None;");
+    let cut = k(&pkg, &args);
+    assert_eq!(cut.code, 1, "{}", cut.summary());
+    let all = goals(&cut);
+    let open: Vec<_> = all.iter().filter(|g| g.status != "proved").collect();
+    assert_eq!(open.len(), 1, "{all:?}");
+    assert_eq!(open[0].status, "open");
+    assert_eq!(open[0].id, "kvstore::push_node#s12.postcondition.2");
+}
+
+#[test]
+fn kvstore_proves_all_four_empty_buckets_before_use() {
+    let (_d, pkg) = acceptance_copy("kvstore", &[]);
+    for (name, count) in [
+        ("collections::valid_zero", 2),
+        ("collections::include_zero", 2),
+        ("collections::valid_empty_buckets", 14),
+        ("collections::collections::HashMap<string::String,Vec<u8>>::new", 5),
+    ] {
+        let run = k(&pkg, &["prove", "--native-proofs", "--item", name]);
+        assert_eq!(run.code, 0, "{}", run.summary());
+        let all = goals(&run);
+        assert_eq!(all.len(), count, "{all:?}");
+        assert!(all.iter().all(|g| g.status == "proved"), "{all:?}");
+    }
+}
+
+#[test]
+fn kvstore_lookup_proves_the_helpers_and_checks_the_returned_byte() {
+    let (_d, pkg) = acceptance_copy("kvstore", &[]);
+    let item = "main::put_then_get_returns_the_value";
+    // Proving the caller alone can leave the lemmas it used unproved.
+    for (name, count) in [("main::inserted_lookup", 1), ("main::known_lookup", 3), (item, 9)] {
+        let run = k(&pkg, &["prove", "--native-proofs", "--item", name]);
+        assert_eq!(run.code, 0, "{}", run.summary());
+        let all = goals(&run);
+        assert_eq!(all.len(), count, "{all:?}");
+        assert!(all.iter().all(|g| g.status == "proved"), "{all:?}");
+    }
+
+    edit(&pkg.join("src/main.mkt"), "v@ == [118]", "v@ == [119]");
+    let wrong = k(&pkg, &["prove", "--native-proofs", "--item", item]);
+    assert_eq!(wrong.code, 1, "{}", wrong.summary());
+    let all = goals(&wrong);
+    let open: Vec<_> = all.iter().filter(|g| g.status != "proved").collect();
+    assert_eq!(open.len(), 1, "{all:?}");
+    assert_eq!(open[0].status, "open");
+    assert_eq!(open[0].id, "main::put_then_get_returns_the_value#s12.assert.1");
+}
+
+#[test]
+fn kvstore_proves_the_saved_lookup_at_the_history_head() {
+    let (_d, pkg) = acceptance_copy("kvstore", &[]);
+    let item = "kvstore::pushed_lookup";
+    for (name, count) in [
+        ("kvstore::copied_value", 3),
+        ("kvstore::copied_lookup", 5),
+        (item, 1),
+    ] {
+        let run = k(&pkg, &["prove", "--native-proofs", "--item", name]);
+        assert_eq!(run.code, 0, "{}", run.summary());
+        let all = goals(&run);
+        assert_eq!(all.len(), count, "{name}: {all:?}");
+        assert!(all.iter().all(|g| g.status == "proved"), "{name}: {all:?}");
+    }
+
+    edit(
+        &pkg.join("src/kvstore.proof.mkt"),
+        "ensures match history {\n        Some(n) => n.key@ == k && n.rest == before.undo",
+        "ensures match history {\n        Some(n) => n.key@ != k && n.rest == before.undo",
+    );
+    let wrong = k(&pkg, &["prove", "--native-proofs", "--item", item]);
+    assert_eq!(wrong.code, 1, "{}", wrong.summary());
+    let all = goals(&wrong);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].id, "kvstore::pushed_lookup#d.lemma.1");
+    assert_eq!(all[0].status, "open");
+}
+
+#[test]
+fn kvstore_undo_restores_the_recorded_lookup() {
+    let (_d, pkg) = acceptance_copy("kvstore", &[]);
+    let item = "main::undo_restores_the_previous_view";
+    // Check each lemma used by the caller, including the private history projections.
+    for (name, count) in [
+        ("main::inserted_lookup", 1),
+        ("main::unchanged_lookup", 1),
+        ("main::previous_lookup", 3),
+        ("kvstore::restored_entry", 1),
+        ("kvstore::same_entry", 3),
+        ("kvstore::recorded_entry", 2),
+        ("kvstore::undo_restores_lookup", 9),
+        (item, 24),
+    ] {
+        let run = k(&pkg, &["prove", "--native-proofs", "--item", name]);
+        assert_eq!(run.code, 0, "{}", run.summary());
+        let all = goals(&run);
+        assert_eq!(all.len(), count, "{name}: {all:?}");
+        assert!(all.iter().all(|g| g.status == "proved"), "{name}: {all:?}");
+    }
+
+    // Only the successful undo branch changes. A failed second write has
+    // its own assertion about the previous lookup.
+    let source = pkg.join("src/main.mkt");
+    let correct = r#"assert match first {
+                        Ok(_) => view(s).get(b"k") == Some(b"1"@),
+                        Err(_) => !view(s).contains_key(b"k"),
+                    };"#;
+    for wrong in [correct.replace("b\"1\"", "b\"2\""), correct.replace("!view", "view")] {
+        edit(&source, correct, &wrong);
+        let run = k(&pkg, &["prove", "--native-proofs", "--item", item]);
+        assert_eq!(run.code, 1, "{}", run.summary());
+        let all = goals(&run);
+        assert_eq!(all.len(), 24, "{all:?}");
+        let open: Vec<_> = all.iter().filter(|g| g.status != "proved").collect();
+        assert_eq!(open.len(), 1, "{all:?}");
+        assert_eq!(open[0].status, "open");
+        assert_eq!(open[0].id, "main::undo_restores_the_previous_view#s20.assert.1");
+        edit(&source, &wrong, correct);
+    }
+}
+
+#[test]
+fn kvstore_replays_each_origin_lemma_and_both_pushes() {
+    let (_d, pkg) = acceptance_copy("kvstore", &[]);
+    for (item, count) in [
+        ("kvstore::replay_one", 1),
+        ("kvstore::rollback_insert", 1),
+        ("kvstore::rollback_delete", 1),
+        ("kvstore::pushed_origin", 6),
+        ("kvstore::inserted_origin", 10),
+        ("kvstore::failed_put", 1),
+        ("kvstore::successful_put", 1),
+        ("kvstore::delete_result", 2),
+        ("kvstore::kept_origin", 1),
+        ("kvstore::popped_origin", 1),
+    ] {
+        let run = k(&pkg, &["prove", "--native-proofs", "--item", item]);
+        assert_eq!(run.code, 0, "{}", run.summary());
+        let all = goals(&run);
+        assert_eq!(all.len(), count, "{item}: {all:?}");
+        assert!(all.iter().all(|g| g.status == "proved"), "{item}: {all:?}");
+    }
+    for (item, count, site) in [
+        ("kvstore::put", 75, "s73.postcondition.4"),
+        ("kvstore::delete", 46, "s54.postcondition.2"),
+    ] {
+        let run = k(&pkg, &["prove", "--native-proofs", "--item", item]);
+        assert_eq!(run.code, 0, "{}", run.summary());
+        let all = goals(&run);
+        assert_eq!(all.len(), count, "{item}: {all:?}");
+        assert!(all.iter().all(|g| g.status == "proved"), "{item}: {all:?}");
+        let id = format!("{item}#{site}");
+        assert!(all.iter().any(|g| g.id == id), "missing {id}");
+    }
+}
+
+#[test]
+fn kvstore_undo_replays_the_history_and_return_refinements() {
+    let (_d, pkg) = acceptance_copy("kvstore", &[]);
+    let args = ["prove", "--native-proofs", "--item", "kvstore::undo"];
+    let run = k(&pkg, &args);
+    assert_eq!(run.code, 0, "{}", run.summary());
+    let all = goals(&run);
+    assert_eq!(all.len(), 23, "{all:?}");
+    assert!(all.iter().all(|g| g.status == "proved"), "{all:?}");
+    assert!(all.iter().any(|g| g.id == "kvstore::undo#s34.postcondition.3" && g.status == "proved"), "{}", run.summary());
+    // Check both the history assertions and the aggregate invariants on every path.
+    for (class, count) in [("assert", 3), ("refinement", 7)] {
+        let selected: Vec<_> = all.iter().filter(|g| g.class == class).collect();
+        assert_eq!(selected.len(), count, "{}", run.summary());
+        assert!(selected.iter().all(|g| g.status == "proved"), "{selected:?}");
+    }
+    let code = pkg.join("src/kvstore.mkt");
+    edit(&code, "assert s.undo == old(s).undo;", "assert s.undo != old(s).undo;");
+    let wrong = k(&pkg, &args);
+    assert_eq!(wrong.code, 1, "{}", wrong.summary());
+    let changed = line_of(&code, "assert s.undo != old(s).undo;");
+    assert!(goals(&wrong).iter().any(|g| {
+        g.class == "assert" && g.line == changed && g.status == "open"
+    }), "{}", wrong.summary());
+}
+
+/// A failed operation must leave exactly one copy of each original entry
+/// and must not consume or add a history node. A retry exposes either error.
+#[test]
+fn kvstore_colliding_keys_survive_rollback_and_each_allocation_failure() {
+    use makoto_interp::{AllocFailure, Interpreter};
+    let (_d, path) = acceptance_copy("kvstore", &[]);
+    std::fs::write(
+        path.join("src/main.mkt"),
+        include_bytes!("fixtures/kvstore_collisions.mkt"),
+    ).unwrap();
+    // The original harness's lemmas refer to imports specific to that file.
+    std::fs::remove_file(path.join("src/main.proof.mkt")).unwrap();
+    let pkg = kamotsu::load(&path).unwrap();
+    let run = |fault, retries| {
+        let entry = Interpreter::new(pkg.program()).unwrap()
+            .with_alloc_failure(fault)
+            .run_entry(&mut std::io::sink()).unwrap();
+        let result = entry.run;
+        assert_eq!(entry.exit_status, Some(retries), "{fault:?}: {result:?}");
+        assert!(result.contracts_ok() && result.unknown.is_empty()
+            && result.conformance.is_empty() && result.dropped_records == 0,
+            "{fault:?}: {result:?}");
+        result.allocations
+    };
+    let attempts = run(AllocFailure::Never, 0);
+    assert!(attempts > 0);
+    for index in 0..attempts {
+        run(AllocFailure::At(index), 1);
+    }
+}
+
+/// Exercise the contracts independently of proof search. An incorrect
+/// second push can preserve the empty origin while losing the first value.
+#[test]
+fn kvstore_checks_the_saved_value_and_preserves_history_on_allocation_failure() {
+    use makoto_interp::{AllocFailure, CheckClass, Interpreter};
+    let (_d, path) = acceptance_copy("kvstore", &[]);
+    let pkg = kamotsu::load(&path).unwrap();
+    let interpreter = Interpreter::new(pkg.program()).unwrap();
+    let tests = interpreter.run_tests(&mut std::io::sink()).unwrap();
+    assert!(tests.constants.ok());
+    assert_eq!(tests.tests.len(), 3);
+    let mut attempts = 0;
+    for test in tests.tests {
+        assert!(test.passed() && test.run.unknown.is_empty(), "{test:?}");
+        attempts = attempts.max(test.run.allocations);
+    }
+    let examples = interpreter.run_examples(&mut std::io::sink()).unwrap();
+    // Linked examples must not mask lost coverage in the store or vice versa.
+    for (module, minimum) in [("kvstore", 13), ("string", 12), ("collections", 9)] {
+        let count = examples.examples.iter().filter(|e| e.name.module == module).count();
+        assert!(count >= minimum, "{module} has only {count} examples");
+    }
+    for example in examples.examples {
+        assert!(example.passed() && example.run.as_ref().is_some_and(|r| r.unknown.is_empty()), "{example:?}");
+    }
+    assert!(attempts > 0);
+    for index in 0..attempts {
+        let run = Interpreter::new(pkg.program()).unwrap()
+            .with_alloc_failure(AllocFailure::At(index))
+            .run_tests(&mut std::io::sink()).unwrap();
+        assert_eq!(run.tests.len(), 3);
+        for test in run.tests {
+            assert!(test.passed() && test.run.unknown.is_empty(), "allocation {index}: {test:?}");
+        }
+    }
+
+    edit(&path.join("src/kvstore.mkt"), "key: recorded, prev: prev,", "key: recorded, prev: None,");
+    let mutant = kamotsu::load(&path).unwrap();
+    let run = Interpreter::new(mutant.program()).unwrap().run_tests(&mut std::io::sink()).unwrap();
+    let undo = run.tests.iter().find(|t| t.name.name == "undo_restores_the_previous_view").unwrap();
+    assert!(undo.run.violations.iter().any(|c| {
+        c.id.item.module == "kvstore" && c.id.item.name == "put"
+            && c.id.class == CheckClass::Postcondition && c.id.ordinal == 5
+    }), "{undo:?}");
+}
+
+/// A failed insertion of a fresh key can preserve both the empty map and
+/// the origin while adding a spurious undo step. Only the history changes.
+#[test]
+fn kvstore_failed_growth_cannot_record_an_undo_step() {
+    use makoto_interp::{AllocFailure, CheckClass, Interpreter};
+    let (_d, path) = acceptance_copy("kvstore", &[]);
+    edit(&path.join("src/kvstore.mkt"), "return failure;", "push_node(&mut s, b); return failure;");
+    let pkg = kamotsu::load(&path).unwrap();
+    let first_write = |fault| {
+        Interpreter::new(pkg.program()).unwrap().with_alloc_failure(fault)
+            .run_tests(&mut std::io::sink()).unwrap().tests.into_iter()
+            .find(|t| t.name.name == "put_then_get_returns_the_value").unwrap()
+    };
+    let baseline = first_write(AllocFailure::Never);
+    assert!(baseline.passed() && baseline.run.unknown.is_empty(), "{baseline:?}");
+    let mut caught = false;
+    for index in 0..baseline.run.allocations {
+        let test = first_write(AllocFailure::At(index));
+        assert!(test.run.unknown.is_empty(), "{index}: {test:?}");
+        for violation in &test.run.violations {
+            let id = &violation.id;
+            assert!(id.item.module == "kvstore" && id.item.name == "put"
+                && id.class == CheckClass::Postcondition && id.ordinal == 6, "{index}: {test:?}");
+            caught = true;
+        }
+    }
+    assert!(caught, "adding an undo step on allocation failure escaped the put contract");
+}
+
 /// 09 §7 item 5: `kvstore` passes with allocation failure injected at every allocation
 /// index of its tests.
 #[test]
-#[ignore = "enabled by lane L9: allocation-failure injection (also L12, L4)"]
+#[ignore = "enabled by lane L9: repeat the full CLI proof check for each allocation failure"]
 fn kvstore_survives_every_allocation_failure() {
     let (_d, pkg) = acceptance_copy("kvstore", &[]);
     let baseline = k(&pkg, &["test"]);
@@ -626,7 +971,7 @@ fn router_native_and_sanitized() {
 }
 
 #[test]
-#[ignore = "enabled by lane L10a: Box and Vec drop glue (also L4, L9, L10b, L12)"]
+#[ignore = "enabled by lane L10a: requires Xcode with AddressSanitizer and ThreadSanitizer"]
 fn kvstore_native_and_sanitized() {
     native_agrees_and_sanitizers_clean("kvstore");
 }
@@ -658,7 +1003,7 @@ fn mutant_anchors_occur_once() {
         assert!(!text.contains(m.to) || m.to.is_empty(), "{}: the replacement is already present", path.display());
     }
     // Every rejection fixture of the table is driven by a test.
-    for name in ["AMOUNT_PLUS", "SPLIT_OVERLAP", "SORTED_WEAK_CMP", "SORTED_NO_TRANS", "ROUTER_STATUS_ZERO", "KVSTORE_NO_RESERVE", "FEES_U64_PRODUCT", "FEES_COLLECTED_ADDITIVE", "ECHO_SEND_UNDER_LOCK", "ECHO_STRICT_PARTIAL"] {
+    for name in ["AMOUNT_PLUS", "SPLIT_OVERLAP", "SORTED_WEAK_CMP", "SORTED_NO_TRANS", "ROUTER_STATUS_ZERO", "KVSTORE_NO_RESERVE", "KVSTORE_WRONG_BYTE", "FEES_U64_PRODUCT", "FEES_COLLECTED_ADDITIVE", "ECHO_SEND_UNDER_LOCK", "ECHO_STRICT_PARTIAL"] {
         assert!(SOURCE.matches(name).count() >= 3, "mutant {name} is defined but not driven");
     }
 }
@@ -763,9 +1108,9 @@ fn every_package_follows_the_conventions() {
 #[test]
 fn ignored_tests_name_their_lane() {
     let lanes = assert_lane_reasons(SOURCE);
-    // Source proofs for the generic fixtures run by default. Keep the
-    // remaining opt-in host and library lanes explicit.
-    let expected = ["L9", "L10a", "L10b", "L11", "L12"];
+    // All seven source packages run by default. The exhaustive CLI fault
+    // sweep and the host toolchain checks have separate lanes.
+    let expected = ["L9", "L10a", "L10b", "L11"];
     assert_eq!(lanes, expected.into_iter().map(String::from).collect());
 }
 

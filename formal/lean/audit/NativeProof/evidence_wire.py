@@ -38,7 +38,14 @@ def production_schema():
                  f'const RECORD_CASES: &str = "{identity.RECORD_CASES}";',
                  f'const FINITE_COLLECTIONS: &str = "{identity.FINITE_COLLECTIONS}";',
                  f'const CONSTRUCTOR_EQUALITY: &str = "{identity.CONSTRUCTOR_EQUALITY}";',
-                 f'const RECORD_SEQUENCES: &str = "{identity.RECORD_SEQUENCES}";'):
+                 f'const RECORD_SEQUENCES: &str = "{identity.RECORD_SEQUENCES}";',
+                 f'const CLOSED_STORE: &str = "{identity.CLOSED_STORE}";',
+                 f'const RECORD_PATHS: &str = "{identity.RECORD_PATHS}";',
+                 f'const STRUCTURAL_WF: &str = "{identity.STRUCTURAL_WF}";',
+                 f'const FOLD_STEP: &str = "{identity.FOLD_STEP}";',
+                 f'const MAP_CANCEL: &str = "{identity.MAP_CANCEL}";',
+                 f'const MAP_UPDATES: &str = "{identity.MAP_UPDATES}";',
+                 f'const RECORD_CONCAT: &str = "{identity.RECORD_CONCAT}";'):
         if module.count(line) != 1:
             raise ValueError(f"production identity or size limit changed: {line}")
     attrs = '#[derive(Clone, Copy, Serialize, Deserialize)] #[serde(rename_all = "snake_case")]'
@@ -68,7 +75,14 @@ def production_schema():
         let finite = cert.profile == FINITE_COLLECTIONS && version == Version::V4 && cert.prepared;
         let equality = cert.profile == CONSTRUCTOR_EQUALITY && version == Version::V4 && cert.prepared;
         let sequences = cert.profile == RECORD_SEQUENCES && version == Version::V4 && cert.prepared;
-        if (!halves && !push && !host && !constructor && !data && !records && !finite && !equality && !sequences && cert.profile != version.profile()) || cert.base != base
+        let closed_store = cert.profile == CLOSED_STORE && version == Version::V4 && cert.prepared;
+        let record_paths = cert.profile == RECORD_PATHS && version == Version::V4 && cert.prepared;
+        let structural_wf = cert.profile == STRUCTURAL_WF && version == Version::V4 && cert.prepared;
+        let fold_step = cert.profile == FOLD_STEP && version == Version::V4 && cert.prepared;
+        let map_cancel = cert.profile == MAP_CANCEL && version == Version::V4 && cert.prepared;
+        let map_updates = cert.profile == MAP_UPDATES && version == Version::V4 && cert.prepared;
+        let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
+        if (!halves && !push && !host && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile()) || cert.base != base
             || cert.id != obligation.id || cert.goal != g.bundle.goal_names[i].digest {
             return Err("native evidence does not match the regenerated profile, base or obligation".into(),);
         }""")

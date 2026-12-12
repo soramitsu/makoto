@@ -7,7 +7,9 @@ namespace NativeProof.EvidencePreparation
 open EvidenceSource EvidenceReplay EvidenceWire
 
 inductive Mode where
-  | original | prepared | halves | push | host | ctor | guarded | records | finite | equality | sequences
+  | original | prepared | halves | push | host | ctor | guarded | records | finite
+  | equality | sequences | closed_store | record_paths | structural_wf | fold_step
+  | map_cancel | map_updates | record_concat
   deriving DecidableEq
 
 /-- Only a rules-2 package can select a preparation. Every specialized
@@ -23,6 +25,13 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
     else if actual = finiteCollections ∧ flag then some .finite
     else if actual = constructorEquality ∧ flag then some .equality
     else if actual = recordSequences ∧ flag then some .sequences
+    else if actual = closedStore ∧ flag then some .closed_store
+    else if actual = recordPaths ∧ flag then some .record_paths
+    else if actual = structuralWf ∧ flag then some .structural_wf
+    else if actual = foldStep ∧ flag then some .fold_step
+    else if actual = mapCancel ∧ flag then some .map_cancel
+    else if actual = mapUpdates ∧ flag then some .map_updates
+    else if actual = recordConcat ∧ flag then some .record_concat
     else if actual = expected then some (if flag then .prepared else .original)
     else none
   else if expected = profile ∧ actual = expected ∧ !flag then some .original
@@ -38,84 +47,54 @@ theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .finite ↔ p = profile4 ∧ q = finiteCollections ∧ flag = true) ∧
     (select p q flag = some .equality ↔ p = profile4 ∧ q = constructorEquality ∧ flag = true) ∧
     (select p q flag = some .sequences ↔ p = profile4 ∧ q = recordSequences ∧ flag = true) ∧
+    (select p q flag = some .closed_store ↔ p = profile4 ∧ q = closedStore ∧ flag = true) ∧
+    (select p q flag = some .record_paths ↔ p = profile4 ∧ q = recordPaths ∧ flag = true) ∧
+    (select p q flag = some .structural_wf ↔ p = profile4 ∧ q = structuralWf ∧ flag = true) ∧
+    (select p q flag = some .fold_step ↔ p = profile4 ∧ q = foldStep ∧ flag = true) ∧
+    (select p q flag = some .map_cancel ↔ p = profile4 ∧ q = mapCancel ∧ flag = true) ∧
+    (select p q flag = some .map_updates ↔ p = profile4 ∧ q = mapUpdates ∧ flag = true) ∧
+    (select p q flag = some .record_concat ↔ p = profile4 ∧ q = recordConcat ∧ flag = true) ∧
     (select p q flag = some .prepared ↔ p = profile4 ∧ q = profile4 ∧ flag = true) ∧
     (select p q flag = some .original ↔ (p = profile ∨ p = profile4) ∧ q = p ∧ flag = false) := by
-  have hc : contiguous ≠ profile4 := by decide
-  have hp : guardedPush ≠ profile4 := by decide
-  have hh : hostEquality ≠ profile4 := by decide
-  have cp : contiguous ≠ guardedPush := by decide
-  have ch : contiguous ≠ hostEquality := by decide
-  have ph : guardedPush ≠ hostEquality := by decide
-  have hk : closedConstructor ≠ profile4 := by decide
-  have ck : contiguous ≠ closedConstructor := by decide
-  have pk : guardedPush ≠ closedConstructor := by decide
-  have ek : hostEquality ≠ closedConstructor := by decide
-  have dg : guardedData ≠ profile4 := by decide
-  have cg : contiguous ≠ guardedData := by decide
-  have pg : guardedPush ≠ guardedData := by decide
-  have eg : hostEquality ≠ guardedData := by decide
-  have kg : closedConstructor ≠ guardedData := by decide
-  have dr : recordCases ≠ profile4 := by decide
-  have df : finiteCollections ≠ profile4 := by decide
-  have cr : contiguous ≠ recordCases := by decide
-  have cf : contiguous ≠ finiteCollections := by decide
-  have pr : guardedPush ≠ recordCases := by decide
-  have pf : guardedPush ≠ finiteCollections := by decide
-  have er : hostEquality ≠ recordCases := by decide
-  have ef : hostEquality ≠ finiteCollections := by decide
-  have kr : closedConstructor ≠ recordCases := by decide
-  have kf : closedConstructor ≠ finiteCollections := by decide
-  have gr : guardedData ≠ recordCases := by decide
-  have gf : guardedData ≠ finiteCollections := by decide
-  have rf : recordCases ≠ finiteCollections := by decide
-  have dq : constructorEquality ≠ profile4 := by decide
-  have cq : contiguous ≠ constructorEquality := by decide
-  have pq : guardedPush ≠ constructorEquality := by decide
-  have eq : hostEquality ≠ constructorEquality := by decide
-  have kq : closedConstructor ≠ constructorEquality := by decide
-  have gq : guardedData ≠ constructorEquality := by decide
-  have rq : recordCases ≠ constructorEquality := by decide
-  have fq : finiteCollections ≠ constructorEquality := by decide
-  have ds : recordSequences ≠ profile4 := by decide
-  have cs : contiguous ≠ recordSequences := by decide
-  have ps : guardedPush ≠ recordSequences := by decide
-  have es : hostEquality ≠ recordSequences := by decide
-  have ks : closedConstructor ≠ recordSequences := by decide
-  have gs : guardedData ≠ recordSequences := by decide
-  have rs : recordCases ≠ recordSequences := by decide
-  have fs : finiteCollections ≠ recordSequences := by decide
-  have qs : constructorEquality ≠ recordSequences := by decide
   cases flag <;> by_cases rule : p = profile4
   · simp [select,rule]
   · by_cases legacy : p = profile <;> simp [select,rule,legacy]
-  · by_cases halves : q = contiguous
-    · subst q
-      simp [select,rule,hc,cp,ch,ck,cg,cr,cf,cq,cs]
+  · subst p
+    -- Each recognized profile closes the entire proposition, including
+    -- exclusivity against the other preparations.
+    by_cases halves : q = contiguous
+    · subst q; simp (config := { decide := true })
     by_cases push : q = guardedPush
-    · subst q
-      simp [select,rule,halves,hp,ph,pk,pg,pr,pf,pq,ps]
+    · subst q; simp (config := { decide := true })
     by_cases host : q = hostEquality
-    · subst q
-      simp [select,rule,halves,push,hh,ek,eg,er,ef,eq,es]
+    · subst q; simp (config := { decide := true })
     by_cases ctor : q = closedConstructor
-    · subst q
-      simp [select,rule,halves,push,host,hk,kg,kr,kf,kq,ks]
+    · subst q; simp (config := { decide := true })
     by_cases joined : q = guardedData
-    · subst q
-      simp [select,rule,halves,push,host,ctor,dg,gr,gf,gq,gs]
+    · subst q; simp (config := { decide := true })
     by_cases records : q = recordCases
-    · subst q
-      simp [select,rule,halves,push,host,ctor,joined,dr,rf,rq,rs]
+    · subst q; simp (config := { decide := true })
     by_cases finite : q = finiteCollections
-    · subst q
-      simp [select,rule,halves,push,host,ctor,joined,records,df,fq,fs]
+    · subst q; simp (config := { decide := true })
     by_cases equality : q = constructorEquality
-    · subst q
-      simp [select,rule,halves,push,host,ctor,joined,records,finite,dq,qs]
+    · subst q; simp (config := { decide := true })
     by_cases sequences : q = recordSequences
-    · subst q
-      simp [select,rule,halves,push,host,ctor,joined,records,finite,equality,ds]
-    simp [select,rule,halves,push,host,ctor,joined,records,finite,equality,sequences]
+    · subst q; simp (config := { decide := true })
+    by_cases closed_store : q = closedStore
+    · subst q; simp (config := { decide := true })
+    by_cases record_paths : q = recordPaths
+    · subst q; simp (config := { decide := true })
+    by_cases structural_wf : q = structuralWf
+    · subst q; simp (config := { decide := true })
+    by_cases fold_step : q = foldStep
+    · subst q; simp (config := { decide := true })
+    by_cases map_cancel : q = mapCancel
+    · subst q; simp (config := { decide := true })
+    by_cases map_updates : q = mapUpdates
+    · subst q; simp (config := { decide := true })
+    by_cases record_concat : q = recordConcat
+    · subst q; simp (config := { decide := true })
+    simp [select, *]
   · simp [select,rule]
 
 structure Prepare (G : Type) where
@@ -129,6 +108,13 @@ structure Prepare (G : Type) where
   finite : G → Option G
   equality : G → Option G
   sequences : G → Option G
+  closed_store : G → Option G
+  record_paths : G → Option G
+  structural_wf : G → Option G
+  fold_step : G → Option G
+  map_cancel : G → Option G
+  map_updates : G → Option G
+  record_concat : G → Option G
 
 def target (p : Prepare G) (g : G) : Mode → Option G
   | .original => some g
@@ -142,6 +128,13 @@ def target (p : Prepare G) (g : G) : Mode → Option G
   | .finite => p.finite g
   | .equality => p.equality g
   | .sequences => p.sequences g
+  | .closed_store => p.closed_store g
+  | .record_paths => p.record_paths g
+  | .structural_wf => p.structural_wf g
+  | .fold_step => p.fold_step g
+  | .map_cancel => p.map_cancel g
+  | .map_updates => p.map_updates g
+  | .record_concat => p.record_concat g
 
 /-- Model successful replay. The post-routing checker still compares all
 four fields, canonical bytes, branch counts and arithmetic witnesses. -/

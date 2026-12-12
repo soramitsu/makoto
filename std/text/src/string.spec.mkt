@@ -86,4 +86,47 @@ impl String {
             Ok(copy) => bytes(copy) == bytes(self) && utf8(bytes(copy)) == utf8(bytes(self)),
             Err(_) => true,
         };
+
+    /// An empty string with no allocation.
+    pub fn new() -> String
+        ensures bytes(result) == Seq::empty()
+        ensures utf8(bytes(result));
+
+    /// Copies a UTF-8 string into a new owner.
+    pub fn try_from(text: &str) -> Result<String, AllocError>
+        uses alloc
+        requires utf8(text@)
+        ensures match result {
+            Ok(s) => bytes(s) == text@ && utf8(bytes(s)),
+            Err(_) => true,
+        };
+
+    /// Appends the supplied text. On allocation failure the original bytes are unchanged.
+    pub fn try_push_str(&mut self, text: &str) -> Result<(), AllocError>
+        uses alloc
+        requires utf8(bytes(self)) && utf8(text@)
+        ensures utf8(bytes(self))
+        ensures match result {
+            Ok(_) => bytes(self) == bytes(old(self)).concat(text@),
+            Err(_) => bytes(self) == bytes(old(self)),
+        };
+
+    /// The length in bytes, including embedded zeroes.
+    pub fn byte_len(&self) -> usize
+        ensures result == bytes(self).len();
 }
+
+// Byte lengths include embedded zeroes.
+example String::byte_at(String { storage: [65, 0] }, 1) == 0;
+example String::byte_at(String { storage: [65, 0] }, 1) != 65;
+example String::byte_len(String { storage: [65, 0] }) == 2;
+example String::byte_len(String { storage: [65, 0] }) != 1;
+example String::new() == String { storage: [] };
+example String::new() != String { storage: [0] };
+
+example String::try_clone(String { storage: [65] }) == Ok(String { storage: [65] });
+example String::try_clone(String { storage: [65] }) != Ok(String { storage: [] });
+example String::try_from("A") == Ok(String { storage: [65] });
+example String::try_from("A") != Ok(String { storage: [] });
+example String::try_push_str(String { storage: [65] } => String { storage: [65, 66] }, "B") == Ok(());
+example String::try_push_str(String { storage: [65] } => String { storage: [66, 65] }, "B") != Ok(());

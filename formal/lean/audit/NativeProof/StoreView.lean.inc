@@ -62,7 +62,7 @@ theorem entriesBounded
 termination_by (count + 1).toNat
 decreasing_by omega
 
-theorem viewBounded (s : T_Store) : bounded (sf_view s) := by
+theorem viewBounded (s : StoreFields) : bounded (sf_view s) := by
   unfold sf_view sf_0636f6c6c656374696f6e733a3a486173684d61703c737472696e673a3a537472696e672c5665633c75383e3e3a3a76696577
   exact entriesBounded _ _ _
 
@@ -117,7 +117,7 @@ theorem unwind (m : Table) (u : Option Node) (valid : admitted m u) :
 termination_by (sf_depth_of u + 1).toNat
 decreasing_by exact Makoto.Termination.embedLast (replayEdge m u valid n link)
 
-theorem originBounded (s : T_Store) (ok : history s.f_undo) :
+theorem originBounded (s : StoreFields) (ok : history s.f_undo) :
     Unwinds (sf_view s) s.f_undo (sf_origin s) ∧ bounded (sf_origin s) :=
   unwind _ _ (inDomain _ _ (viewBounded s) ok)
 
@@ -140,7 +140,7 @@ theorem replayRefinement : @replay@ := by
 
 theorem originRefinement : @origin@ := by
   intro s ok
-  exact (unwind (sf_view s) s.f_undo ⟨viewBounded s, ok.2⟩).2
+  exact (unwind (sf_view s) s.f_undo ⟨viewBounded s, ok.1.2⟩).2
 
 run_cmd do
   checkNativeProofAxioms ``entriesBounded

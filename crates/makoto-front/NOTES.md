@@ -94,9 +94,10 @@ Where a rule seemed to leave a choice, the stricter reading (reject) was taken.
    also when the two types are identical; element types must be identical.
 8. **Equality between a refinement and its base** (exec and spec, non-integer scalars in spec)
    weakens both operands to the base with `Coerce`.
-9. **Refinement predicates** are quantifier-free, call-free (no spec-function calls), and closed
-   apart from `self` and constants (`E0405`). Calls would let a predicate's evaluation at
-   compile time (rule 3) depend on unbounded spec code.
+9. **Refinement predicates** are closed over the base value and constants. In 0.1 they
+   are quantifier-free and call-free. In 0.2 they may call spec functions and quantify
+   over ranges. Each binder needs a range (`E0405`). A constant initializer must still
+   allow the evaluator to decide each reached predicate (`E0472`).
 10. **Refinement expansion into clauses** (ch. 02 §7, ch. 03 §1 rule 7). For every parameter of
     an exec function — all modes, ghost included — and for a result whose declared type is a
     named refinement (`Ty::Refined`; `nat` is not expanded): one clause per named refinement of

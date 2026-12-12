@@ -1,3 +1,5 @@
+use std::string::bytes;
+
 /// Select a bucket using a polynomial hash modulo four. Colliding keys
 /// are always compared in full before a lookup returns a match.
 fn bucket(key: &String) -> usize
@@ -19,7 +21,7 @@ fn equal(a: &String, b: &String) -> bool
         return false;
     }
     for i in 0..a.byte_len()
-        invariant a@.subrange(0, i) == b@.subrange(0, i)
+        invariant forall |k in 0..i| bytes(a)[k] == bytes(b)[k]
     {
         if a.byte_at(i) != b.byte_at(i) {
             return false;
@@ -28,40 +30,515 @@ fn equal(a: &String, b: &String) -> bool
     true
 }
 
+/// Each unsuccessful comparison extends the prefix known to exclude the key.
+lemma include_zero(entries: Vec<Entry>, m: Map<Seq<u8>, Seq<u8>>)
+    ensures include_entries(entries, 0, m) == m
+{}
+
+lemma include_step(entries: Vec<Entry>, m: Map<Seq<u8>, Seq<u8>>, i: int)
+    requires 0 <= i && i < entries.len()
+    ensures include_entries(entries, i + 1, m) == include_entries(entries, i, m).insert(entries[i].0@, entries[i].1@)
+{}
+
+lemma other_key_stays_absent(m: Map<Seq<u8>, Seq<u8>>, key: Seq<u8>, k: Seq<u8>, v: Seq<u8>)
+    requires k != key && !m.contains_key(key)
+    ensures !m.insert(k, v).contains_key(key)
+{}
+
+lemma empty_has_no_key(key: Seq<u8>)
+    ensures !Map::empty::<Seq<u8>, Seq<u8>>().contains_key(key)
+{}
+
 fn find(entries: &Vec<Entry>, key: &String) -> Option<usize>
     ensures match result {
         Some(i) => i < entries.len() && entries[i].0@ == key@,
         None => !include_entries(entries, entries.len(), Map::empty()).contains_key(key@),
     }
 {
+    proof {
+        include_zero(entries, Map::empty());
+        empty_has_no_key(key@);
+    }
     for i in 0..entries.len()
         invariant !include_entries(entries, i as int, Map::empty()).contains_key(key@)
     {
         if equal(&entries[i].0, &key) {
             return Some(i);
         }
+        proof {
+            include_step(entries, Map::empty(), i as int);
+            other_key_stays_absent(
+                include_entries(entries, i as int, Map::empty()),
+                key@, entries[i].0@, entries[i].1@,
+            );
+        }
     }
     None
 }
 
+lemma valid_zero(entries: Vec<Entry>, b: int)
+    ensures chain_valid(entries, 0, b)
+{}
+
+// Unfold validity at the last entry of a nonempty chain prefix.
+lemma valid_last(entries: Vec<Entry>, i: int, b: int)
+    requires 0 <= i && i < entries.len()
+    requires chain_valid(entries, i + 1, b)
+    ensures chain_valid(entries, i, b)
+    ensures hash_prefix(entries[i].0@, entries[i].0@.len()) == b
+    ensures !include_entries(entries, i, Map::empty()).contains_key(entries[i].0@)
+{}
+
+lemma distinct_hash(x: Seq<u8>, y: Seq<u8>)
+    requires hash_prefix(x, x.len()) != hash_prefix(y, y.len())
+    ensures x != y
+{}
+
+lemma insert_unrelated(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, v: Seq<u8>, q: Seq<u8>)
+    requires k != q
+    ensures m.insert(k, v).get(q) == m.get(q)
+    ensures m.insert(k, v).contains_key(q) == m.contains_key(q)
+{}
+
+// Folding entries from a different bucket preserves the query in any base map.
+lemma lookup_other(entries: Vec<Entry>, n: int, b: int, q: Seq<u8>, base: Map<Seq<u8>, Seq<u8>>)
+    requires 0 <= n && n <= entries.len()
+    requires chain_valid(entries, n, b)
+    requires hash_prefix(q, q.len()) != b
+    ensures include_entries(entries, n, base).get(q) == base.get(q)
+    ensures include_entries(entries, n, base).contains_key(q) == base.contains_key(q)
+    decreases n
+{
+    if n == 0 {
+        include_zero(entries, base);
+    } else {
+        valid_last(entries, n - 1, b);
+        distinct_hash(entries[n - 1].0@, q);
+        lookup_other(entries, n - 1, b, q, base);
+        include_step(entries, base, n - 1);
+        insert_unrelated(
+            include_entries(entries, n - 1, base),
+            entries[n - 1].0@, entries[n - 1].1@, q,
+        );
+    }
+}
+
+lemma insert_here(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, v: Seq<u8>)
+    ensures m.insert(k, v).get(k) == Some(v)
+    ensures m.insert(k, v).contains_key(k)
+{}
+
+lemma absent_step(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, v: Seq<u8>, q: Seq<u8>)
+    requires !m.insert(k, v).contains_key(q)
+    ensures k != q
+    ensures !m.contains_key(q)
+{
+    if k == q {
+        insert_here(m, k, v);
+        assert false;
+    } else {
+        insert_unrelated(m, k, v, q);
+    }
+}
+
+// A miss in find starts with the empty map. The same key stays absent when
+// folding into the accumulated contents of earlier buckets.
+lemma lookup_missing(entries: Vec<Entry>, n: int, q: Seq<u8>, base: Map<Seq<u8>, Seq<u8>>)
+    requires 0 <= n && n <= entries.len()
+    requires !include_entries(entries, n, Map::empty()).contains_key(q)
+    requires !base.contains_key(q)
+    ensures !include_entries(entries, n, base).contains_key(q)
+    decreases n
+{
+    if n == 0 {
+        include_zero(entries, base);
+    } else {
+        include_step(entries, Map::empty(), n - 1);
+        absent_step(
+            include_entries(entries, n - 1, Map::empty()),
+            entries[n - 1].0@, entries[n - 1].1@, q,
+        );
+        lookup_missing(entries, n - 1, q, base);
+        include_step(entries, base, n - 1);
+        other_key_stays_absent(
+            include_entries(entries, n - 1, base),
+            q, entries[n - 1].0@, entries[n - 1].1@,
+        );
+    }
+}
+
+// Every key in the prefix is present, even when later values replace it.
+lemma prefix_has(entries: Vec<Entry>, n: int, i: int)
+    requires 0 <= i && i < n && n <= entries.len()
+    ensures include_entries(entries, n, Map::empty()).contains_key(entries[i].0@)
+    decreases n
+{
+    include_step(entries, Map::empty(), n - 1);
+    if i == n - 1 {
+        insert_here(
+            include_entries(entries, n - 1, Map::empty()),
+            entries[i].0@, entries[i].1@,
+        );
+    } else {
+        prefix_has(entries, n - 1, i);
+        if entries[n - 1].0@ == entries[i].0@ {
+            insert_here(
+                include_entries(entries, n - 1, Map::empty()),
+                entries[n - 1].0@, entries[n - 1].1@,
+            );
+        } else {
+            insert_unrelated(
+                include_entries(entries, n - 1, Map::empty()),
+                entries[n - 1].0@, entries[n - 1].1@, entries[i].0@,
+            );
+        }
+    }
+}
+
+// Validity excludes a later duplicate, so the indexed value survives the fold.
+lemma lookup_found(entries: Vec<Entry>, n: int, b: int, i: int, base: Map<Seq<u8>, Seq<u8>>)
+    requires 0 <= i && i < n && n <= entries.len()
+    requires chain_valid(entries, n, b)
+    ensures include_entries(entries, n, base).get(entries[i].0@) == Some(entries[i].1@)
+    decreases n
+{
+    include_step(entries, base, n - 1);
+    if i == n - 1 {
+        insert_here(include_entries(entries, n - 1, base), entries[i].0@, entries[i].1@);
+    } else {
+        valid_last(entries, n - 1, b);
+        prefix_has(entries, n - 1, i);
+        assert entries[n - 1].0@ != entries[i].0@;
+        lookup_found(entries, n - 1, b, i, base);
+        insert_unrelated(
+            include_entries(entries, n - 1, base),
+            entries[n - 1].0@, entries[n - 1].1@, entries[i].0@,
+        );
+    }
+}
+
+// Follow the same four folds as view. Only the bucket selected by the hash
+// can supply the key. The other folds preserve the result.
+lemma table_hit(t: HashMap<String, Vec<u8>>, q: Seq<u8>, b: int, i: int)
+    requires valid(t)
+    requires 0 <= b && b < 4 && hash_prefix(q, q.len()) == b
+    requires 0 <= i && i < t.buckets[b].len() && t.buckets[b][i].0@ == q
+    ensures t@.get(q) == Some(t.buckets[b][i].1@)
+{
+    if b == 0 {
+        lookup_found(t.buckets[0], t.buckets[0].len(), 0, i, Map::empty());
+    } else {
+        lookup_other(t.buckets[0], t.buckets[0].len(), 0, q, Map::empty());
+    }
+    let after0 = include_entries(t.buckets[0], t.buckets[0].len(), Map::empty());
+    if b == 1 {
+        lookup_found(t.buckets[1], t.buckets[1].len(), 1, i, after0);
+    } else {
+        lookup_other(t.buckets[1], t.buckets[1].len(), 1, q, after0);
+    }
+    let after1 = include_entries(t.buckets[1], t.buckets[1].len(), after0);
+    if b == 2 {
+        lookup_found(t.buckets[2], t.buckets[2].len(), 2, i, after1);
+    } else {
+        lookup_other(t.buckets[2], t.buckets[2].len(), 2, q, after1);
+    }
+    let after2 = include_entries(t.buckets[2], t.buckets[2].len(), after1);
+    if b == 3 {
+        lookup_found(t.buckets[3], t.buckets[3].len(), 3, i, after2);
+    } else {
+        lookup_other(t.buckets[3], t.buckets[3].len(), 3, q, after2);
+    }
+}
+
+lemma table_miss(t: HashMap<String, Vec<u8>>, q: Seq<u8>, b: int)
+    requires valid(t)
+    requires 0 <= b && b < 4 && hash_prefix(q, q.len()) == b
+    requires !include_entries(t.buckets[b], t.buckets[b].len(), Map::empty()).contains_key(q)
+    ensures !t@.contains_key(q)
+{
+    empty_has_no_key(q);
+    if b == 0 {
+        lookup_missing(t.buckets[0], t.buckets[0].len(), q, Map::empty());
+    } else {
+        lookup_other(t.buckets[0], t.buckets[0].len(), 0, q, Map::empty());
+    }
+    let after0 = include_entries(t.buckets[0], t.buckets[0].len(), Map::empty());
+    if b == 1 {
+        lookup_missing(t.buckets[1], t.buckets[1].len(), q, after0);
+    } else {
+        lookup_other(t.buckets[1], t.buckets[1].len(), 1, q, after0);
+    }
+    let after1 = include_entries(t.buckets[1], t.buckets[1].len(), after0);
+    if b == 2 {
+        lookup_missing(t.buckets[2], t.buckets[2].len(), q, after1);
+    } else {
+        lookup_other(t.buckets[2], t.buckets[2].len(), 2, q, after1);
+    }
+    let after2 = include_entries(t.buckets[2], t.buckets[2].len(), after1);
+    if b == 3 {
+        lookup_missing(t.buckets[3], t.buckets[3].len(), q, after2);
+    } else {
+        lookup_other(t.buckets[3], t.buckets[3].len(), 3, q, after2);
+    }
+}
+
+lemma valid_empty_buckets(t: HashMap<String, Vec<u8>>)
+    requires t.buckets[0].len() == 0
+    requires t.buckets[1].len() == 0
+    requires t.buckets[2].len() == 0
+    requires t.buckets[3].len() == 0
+    ensures valid(t)
+    ensures t@ == Map::empty()
+{
+    valid_zero(t.buckets[0], 0);
+    include_zero(t.buckets[0], Map::empty());
+    valid_zero(t.buckets[1], 1);
+    include_zero(t.buckets[1], Map::empty());
+    valid_zero(t.buckets[2], 2);
+    include_zero(t.buckets[2], Map::empty());
+    valid_zero(t.buckets[3], 3);
+    include_zero(t.buckets[3], Map::empty());
+}
+
+/// Two equal sequences of entries give the same fold even if their capacities differ.
+lemma fold_equal(a: Vec<Entry>, b: Vec<Entry>, m: Map<Seq<u8>, Seq<u8>>, n: int)
+    requires a@ == b@
+    requires 0 <= n && n <= a.len() && n <= b.len()
+    ensures include_entries(a, n, m) == include_entries(b, n, m)
+    decreases n
+{
+    if n > 0 {
+        fold_equal(a, b, m, n - 1);
+        include_step(a, m, n - 1);
+        include_step(b, m, n - 1);
+    } else {
+        include_zero(a, m);
+        include_zero(b, m);
+    }
+}
+
+/// One step of the validity check for a nonempty prefix.
+lemma valid_step(a: Vec<Entry>, n: int, k: int)
+    requires 0 < n && n <= a.len()
+    ensures chain_valid(a, n, k) == (hash_prefix(a[n - 1].0@, a[n - 1].0@.len()) == k
+        && !include_entries(a, n - 1, Map::empty()).contains_key(a[n - 1].0@)
+        && chain_valid(a, n - 1, k))
+{}
+
+/// Placement and uniqueness are properties of the entries, independent of capacity.
+lemma valid_equal(a: Vec<Entry>, b: Vec<Entry>, n: int, k: int)
+    requires a@ == b@
+    requires 0 <= n && n <= a.len() && n <= b.len()
+    requires chain_valid(a, n, k)
+    ensures chain_valid(b, n, k)
+    decreases n
+{
+    if n > 0 {
+        valid_step(a, n, k);
+        valid_step(b, n, k);
+        fold_equal(a, b, Map::empty(), n - 1);
+        valid_equal(a, b, n - 1, k);
+    } else {
+        valid_zero(b, k);
+    }
+}
+
+/// The table's validity and contents depend only on the four entry sequences.
+lemma table_equal(a: HashMap<String, Vec<u8>>, b: HashMap<String, Vec<u8>>)
+    requires valid(a)
+    requires a.buckets[0]@ == b.buckets[0]@
+    requires a.buckets[1]@ == b.buckets[1]@
+    requires a.buckets[2]@ == b.buckets[2]@
+    requires a.buckets[3]@ == b.buckets[3]@
+    ensures valid(b)
+    ensures b@ == a@
+{
+    valid_equal(a.buckets[0], b.buckets[0], a.buckets[0].len(), 0);
+    fold_equal(a.buckets[0], b.buckets[0], Map::empty(), a.buckets[0].len());
+    let m0 = include_entries(a.buckets[0], a.buckets[0].len(), Map::empty());
+    valid_equal(a.buckets[1], b.buckets[1], a.buckets[1].len(), 1);
+    fold_equal(a.buckets[1], b.buckets[1], m0, a.buckets[1].len());
+    let m1 = include_entries(a.buckets[1], a.buckets[1].len(), m0);
+    valid_equal(a.buckets[2], b.buckets[2], a.buckets[2].len(), 2);
+    fold_equal(a.buckets[2], b.buckets[2], m1, a.buckets[2].len());
+    let m2 = include_entries(a.buckets[2], a.buckets[2].len(), m1);
+    valid_equal(a.buckets[3], b.buckets[3], a.buckets[3].len(), 3);
+    fold_equal(a.buckets[3], b.buckets[3], m2, a.buckets[3].len());
+}
+
+/// The projections of a write to a single bucket.
+lemma same_cell(xs: Seq<Vec<Entry>>, i: int, v: Vec<Entry>)
+    requires 0 <= i && i < xs.len()
+    ensures xs.update(i, v)[i] == v
+{}
+
+lemma other_cell(xs: Seq<Vec<Entry>>, i: int, j: int, v: Vec<Entry>)
+    requires 0 <= i && i < xs.len()
+    requires 0 <= j && j < xs.len()
+    requires i != j
+    ensures xs.update(i, v)[j] == xs[j]
+{}
+
+lemma equal_cell(xs: Seq<Vec<Entry>>, i: int, j: int, v: Vec<Entry>)
+    requires 0 <= i && i < xs.len()
+    requires 0 <= j && j < xs.len()
+    requires v@ == xs[i]@
+    ensures xs.update(i, v)[j]@ == xs[j]@
+{
+    if i == j {
+        same_cell(xs, i, v);
+    } else {
+        other_cell(xs, i, j, v);
+    }
+}
+
+// Reserve on the selected chain. A failed growth preserves every entry.
+fn append_entry(chain: &mut Vec<Entry>, entry: Entry) -> Result<(), AllocError>
+    uses alloc
+    ensures is_ok(result) ==> chain@ == old(chain)@.push(entry)
+    ensures is_err(result) ==> chain@ == old(chain)@
+{
+    let room = vec_try_reserve(&mut chain, 1);
+    if !room {
+        return Err(AllocError {});
+    }
+    vec_push(&mut chain, entry);
+    Ok(())
+}
+
+/// Relate the replacement vector to its position in the caller's entry snapshot.
+fn append_selected(
+    chain: &mut Vec<Entry>, entry: Entry, ghost xs: Seq<Vec<Entry>>, ghost i: int,
+) -> bool
+    uses alloc
+    requires xs.len() == 4 && 0 <= i && i < 4
+    requires chain@ == xs[i]@
+    ensures result ==> chain@ == old(chain)@.push(entry)
+    ensures xs.update(i, chain)[i] == chain
+    ensures i != 0 ==> xs.update(i, chain)[0]@ == xs[0]@
+    ensures i != 1 ==> xs.update(i, chain)[1]@ == xs[1]@
+    ensures i != 2 ==> xs.update(i, chain)[2]@ == xs[2]@
+    ensures i != 3 ==> xs.update(i, chain)[3]@ == xs[3]@
+    ensures !result ==> chain@ == old(chain)@
+    ensures !result ==> xs.update(i, chain)[0]@ == xs[0]@
+    ensures !result ==> xs.update(i, chain)[1]@ == xs[1]@
+    ensures !result ==> xs.update(i, chain)[2]@ == xs[2]@
+    ensures !result ==> xs.update(i, chain)[3]@ == xs[3]@
+{
+    let appended = append_entry(&mut chain, entry);
+    proof {
+        untouched_cell(xs, i, 0, chain);
+        untouched_cell(xs, i, 1, chain);
+        untouched_cell(xs, i, 2, chain);
+        untouched_cell(xs, i, 3, chain);
+    }
+    match appended {
+        Err(_) => {
+            proof {
+                same_cell(xs, i, chain);
+                equal_cell(xs, i, 0, chain);
+                equal_cell(xs, i, 1, chain);
+                equal_cell(xs, i, 2, chain);
+                equal_cell(xs, i, 3, chain);
+            }
+            return false;
+        }
+        Ok(_) => {
+            proof { same_cell(xs, i, chain); }
+            return true;
+        }
+    }
+}
+
+/// Write the value in place, preserving the stored key. The ghost sequence
+/// records how the changed entry appears in the caller's chain.
+fn set_value(entry: &mut Entry, value: Vec<u8>, ghost xs: Seq<Entry>, ghost i: int) -> Vec<u8>
+    requires 0 <= i && i < xs.len()
+    ensures result == old(entry).1
+    ensures entry.0@ == old(entry).0@
+    ensures entry.1@ == value@
+    ensures xs.update(i, entry)[i] == entry
+    ensures xs.update(i, entry).len() == xs.len()
+{
+    let previous = mem_replace(&mut entry.1, value);
+    proof { same_entry(xs, i, entry); }
+    previous
+}
+
+/// Lift the single entry write to the selected bucket. The other buckets
+/// retain their entry sequences.
+fn replace_selected(
+    chain: &mut Vec<Entry>, i: usize, value: Vec<u8>, ghost xs: Seq<Vec<Entry>>, ghost b: int,
+) -> Vec<u8>
+    requires xs.len() == 4 && 0 <= b && b < 4
+    requires i < chain.len()
+    ensures result == old(chain)[i].1
+    ensures chain.len() == old(chain).len()
+    ensures chain[i].0@ == old(chain)[i].0@
+    ensures chain[i].1@ == value@
+    ensures chain@ == old(chain)@.update(i, chain[i])
+    ensures xs.update(b, chain)[b] == chain
+    ensures b != 0 ==> xs.update(b, chain)[0]@ == xs[0]@
+    ensures b != 1 ==> xs.update(b, chain)[1]@ == xs[1]@
+    ensures b != 2 ==> xs.update(b, chain)[2]@ == xs[2]@
+    ensures b != 3 ==> xs.update(b, chain)[3]@ == xs[3]@
+{
+    let previous = set_value(&mut chain[i], value, old(chain)@, i as int);
+    proof {
+        same_cell(xs, b, chain);
+        untouched_cell(xs, b, 0, chain);
+        untouched_cell(xs, b, 1, chain);
+        untouched_cell(xs, b, 2, chain);
+        untouched_cell(xs, b, 3, chain);
+    }
+    previous
+}
+
+/// Remove one entry while relating the written chain to the bucket array.
+fn erase_selected(chain: &mut Vec<Entry>, i: usize, ghost xs: Seq<Vec<Entry>>, ghost b: int) -> Entry
+    requires xs.len() == 4 && 0 <= b && b < 4
+    requires chain == xs[b] && i < chain.len()
+    ensures result == old(chain)[i]
+    ensures chain@ == old(chain)@.subrange(0, i).concat(old(chain)@.subrange(i + 1, old(chain).len()))
+    ensures xs.update(b, chain)[b] == chain
+{
+    let entry = vec_remove(&mut chain, i);
+    proof { same_cell(xs, b, chain); }
+    entry
+}
+
 impl HashMap<String, Vec<u8>> {
     pub fn new() -> HashMap<String, Vec<u8>> {
-        HashMap { buckets: [vec_new(), vec_new(), vec_new(), vec_new()] }
+        let table: HashMap<String, Vec<u8>> = HashMap { buckets: [vec_new(), vec_new(), vec_new(), vec_new()] };
+        proof {
+            valid_empty_buckets(table);
+        }
+        table
     }
 
     pub fn try_insert(&mut self, key: String, value: Vec<u8>) -> Result<Option<Vec<u8>>, AllocError> {
         let b = bucket(&key);
         match find(&self.buckets[b], &key) {
             Some(i) => {
-                let old_value = mem_replace(&mut self.buckets[b][i].1, value);
+                proof { table_hit(self, key@, b as int, i as int); }
+                let old_value = replace_selected(
+                    &mut self.buckets[b], i, value, old(self).buckets@, b as int,
+                );
+                proof {
+                    replaced_table(old(self), self, b as int, i as int, key@, old(value)@);
+                }
                 Ok(Some(old_value))
             }
             None => {
-                let room = vec_try_reserve(&mut self.buckets[b], 1);
-                if !room {
+                proof { table_miss(self, key@, b as int); }
+                let success = append_selected(
+                    &mut self.buckets[b], (key, value), old(self).buckets@, b as int,
+                );
+                if !success {
+                    proof { table_equal(old(self), self); }
                     return Err(AllocError {});
                 }
-                vec_push(&mut self.buckets[b], (key, value));
+                proof { pushed_table(old(self), self, b as int, (old(key), old(value))); }
                 Ok(None)
             }
         }
@@ -71,6 +548,7 @@ impl HashMap<String, Vec<u8>> {
         let b = bucket(&key);
         match find(&self.buckets[b], &key) {
             Some(i) => {
+                proof { table_hit(self, key@, b as int, i as int); }
                 let mut copy: Vec<u8> = vec_new();
                 let room = vec_try_reserve(&mut copy, self.buckets[b][i].1.len());
                 if !room {
@@ -79,7 +557,10 @@ impl HashMap<String, Vec<u8>> {
                 vec_extend_from_slice(&mut copy, &self.buckets[b][i].1);
                 Ok(Some(copy))
             }
-            None => Ok(None),
+            None => {
+                proof { table_miss(self, key@, b as int); }
+                Ok(None)
+            }
         }
     }
 
@@ -87,12 +568,20 @@ impl HashMap<String, Vec<u8>> {
         let b = bucket(&key);
         match find(&self.buckets[b], &key) {
             Some(i) => {
-                let mut entry = vec_remove(&mut self.buckets[b], i);
+                proof { table_hit(self, key@, b as int, i as int); }
+                let mut entry = erase_selected(&mut self.buckets[b], i, old(self).buckets@, b as int);
+                proof { erase_table(old(self), self, key@, b as int, i as int); }
                 let empty: Vec<u8> = vec_new();
                 let previous = mem_replace(&mut entry.1, empty);
                 Some(previous)
             }
-            None => None,
+            None => {
+                proof {
+                    table_miss(self, key@, b as int);
+                    remove_absent(self@, key@);
+                }
+                None
+            }
         }
     }
 }

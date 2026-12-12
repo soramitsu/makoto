@@ -731,7 +731,7 @@ fn contracts_mention_parameters_only() {
 }
 
 #[test]
-fn refinement_predicates_are_quantifier_free_and_closed() {
+fn refinement_predicates_require_bounded_binders_and_are_closed() {
     let mut pb = ProgramBuilder::new("t");
     let mut lb = Locals::default();
     let b = lb.binder("k", Ty::MathInt);

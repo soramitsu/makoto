@@ -23,9 +23,16 @@ RECORD_CASES = "makoto-linear/4-record-cases/1"
 FINITE_COLLECTIONS = "makoto-linear/4-finite-collections/1"
 CONSTRUCTOR_EQUALITY = "makoto-linear/4-constructor-equality/1"
 RECORD_SEQUENCES = "makoto-linear/4-record-sequences/1"
+CLOSED_STORE = "makoto-linear/4-closed-store/1"
+RECORD_PATHS = "makoto-linear/4-record-paths/1"
+STRUCTURAL_WF = "makoto-linear/4-structural-wf/1"
+FOLD_STEP = "makoto-linear/4-fold-step/1"
+MAP_CANCEL = "makoto-linear/4-map-cancel/1"
+MAP_UPDATES = "makoto-linear/4-map-updates/1"
+RECORD_CONCAT = "makoto-linear/4-record-concat/1"
 PREPARED_PROFILES = (CONTIGUOUS, GUARDED_PUSH, HOST_EQUALITY, CLOSED_CONSTRUCTOR,
                      GUARDED_DATA, RECORD_CASES, FINITE_COLLECTIONS, CONSTRUCTOR_EQUALITY,
-                     RECORD_SEQUENCES)
+                     RECORD_SEQUENCES, CLOSED_STORE, RECORD_PATHS, STRUCTURAL_WF, FOLD_STEP, MAP_CANCEL, MAP_UPDATES, RECORD_CONCAT)
 
 
 def canonical(value):

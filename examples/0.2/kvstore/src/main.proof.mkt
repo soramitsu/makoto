@@ -1,0 +1,71 @@
+lemma removed_empty(before: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, was: bool)
+    requires before == Map::empty()
+    requires was == before.contains_key(k)
+    ensures !was && !before.contains_key(k)
+{}
+
+lemma inserted_lookup(
+    before: Map<Seq<u8>, Seq<u8>>,
+    after: Map<Seq<u8>, Seq<u8>>,
+    k: Seq<u8>,
+    value: Seq<u8>,
+)
+    requires after == before.insert(k, value)
+    ensures after.get(k) == Some(value) && after.contains_key(k)
+{}
+
+lemma unchanged_lookup(
+    before: Map<Seq<u8>, Seq<u8>>,
+    after: Map<Seq<u8>, Seq<u8>>,
+    k: Seq<u8>,
+    value: Seq<u8>,
+)
+    requires after == before
+    requires before.get(k) == Some(value)
+    ensures after.get(k) == Some(value)
+{}
+
+lemma previous_lookup(
+    initial: Map<Seq<u8>, Seq<u8>>,
+    previous: Map<Seq<u8>, Seq<u8>>,
+    current: Map<Seq<u8>, Seq<u8>>,
+    k: Seq<u8>,
+    v: Seq<u8>,
+    first: Result<(), AllocError>,
+)
+    requires initial == Map::empty()
+    requires is_ok(first) ==> previous == initial.insert(k, v)
+    requires is_err(first) ==> previous == initial
+    requires current == previous
+    ensures match first {
+        Ok(_) => current.get(k) == Some(v),
+        Err(_) => !current.contains_key(k),
+    }
+{
+    if is_ok(first) {
+        inserted_lookup(initial, current, k, v);
+    }
+    if is_err(first) {
+        assert !current.contains_key(k);
+    }
+}
+
+// At an occupied key, a successful get must return the recorded bytes.
+lemma known_lookup(
+    table: Map<Seq<u8>, Seq<u8>>,
+    k: Seq<u8>,
+    value: Seq<u8>,
+    r: Option<Vec<u8>>,
+    read: Result<Option<Vec<u8>>, AllocError>,
+)
+    requires table.get(k) == Some(value) && table.contains_key(k)
+    requires is_ok(read) && unwrap_spec(read) == r
+    requires match read {
+        Ok(Some(v)) => table.get(k) == Some(v@),
+        Ok(None) => !table.contains_key(k),
+        Err(_) => true,
+    }
+    ensures match r { Some(v) => v@ == value, None => false, }
+{
+    assert read == Ok(r);
+}

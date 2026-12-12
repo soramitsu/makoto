@@ -71,6 +71,13 @@ const GUARDED_PUSH: &str = "makoto-linear/4-guarded-push/1";
 const HOST_EQUALITY: &str = "makoto-linear/4-host-equality/1";
 const RECORD_CASES: &str = "makoto-linear/4-record-cases/1";
 const RECORD_SEQUENCES: &str = "makoto-linear/4-record-sequences/1";
+const CLOSED_STORE: &str = "makoto-linear/4-closed-store/1";
+const RECORD_PATHS: &str = "makoto-linear/4-record-paths/1";
+const STRUCTURAL_WF: &str = "makoto-linear/4-structural-wf/1";
+const FOLD_STEP: &str = "makoto-linear/4-fold-step/1";
+const MAP_CANCEL: &str = "makoto-linear/4-map-cancel/1";
+const MAP_UPDATES: &str = "makoto-linear/4-map-updates/1";
+const RECORD_CONCAT: &str = "makoto-linear/4-record-concat/1";
 const CONSTRUCTOR_EQUALITY: &str = "makoto-linear/4-constructor-equality/1";
 const FINITE_COLLECTIONS: &str = "makoto-linear/4-finite-collections/1";
 const GUARDED_DATA: &str = "makoto-linear/4-guarded-data/1";
@@ -536,7 +543,14 @@ fn check(
     let finite = cert.profile == FINITE_COLLECTIONS && version == Version::V4 && cert.prepared;
     let equality = cert.profile == CONSTRUCTOR_EQUALITY && version == Version::V4 && cert.prepared;
     let sequences = cert.profile == RECORD_SEQUENCES && version == Version::V4 && cert.prepared;
-    if (!halves && !push && !host && !constructor && !data && !records && !finite && !equality && !sequences && cert.profile != version.profile())
+    let closed_store = cert.profile == CLOSED_STORE && version == Version::V4 && cert.prepared;
+    let record_paths = cert.profile == RECORD_PATHS && version == Version::V4 && cert.prepared;
+    let structural_wf = cert.profile == STRUCTURAL_WF && version == Version::V4 && cert.prepared;
+    let fold_step = cert.profile == FOLD_STEP && version == Version::V4 && cert.prepared;
+    let map_cancel = cert.profile == MAP_CANCEL && version == Version::V4 && cert.prepared;
+    let map_updates = cert.profile == MAP_UPDATES && version == Version::V4 && cert.prepared;
+    let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
+    if (!halves && !push && !host && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())
         || cert.base != base
         || cert.id != obligation.id
         || cert.goal != g.bundle.goal_names[i].digest
@@ -578,6 +592,27 @@ fn check(
         &prepared_goal
     } else if sequences {
         prepared_goal = linear4::prepare_sequences(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if closed_store {
+        prepared_goal = linear4::prepare_closed_store(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if record_paths {
+        prepared_goal = linear4::prepare_record_paths(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if structural_wf {
+        prepared_goal = linear4::prepare_structural_wf(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if fold_step {
+        prepared_goal = linear4::prepare_fold_step(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if map_cancel {
+        prepared_goal = linear4::prepare_map_cancel(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if map_updates {
+        prepared_goal = linear4::prepare_map_updates(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if record_concat {
+        prepared_goal = linear4::prepare_record_concat(&obligation.goal, definitions)?;
         &prepared_goal
     } else if cert.prepared {
         prepared_goal = linear4::prepare(&obligation.goal, definitions)?;
@@ -787,10 +822,29 @@ pub(crate) fn search(
     if matches!(equality, Outcome::Accepted { .. }) {
         return equality;
     }
-    match linear4::prepare_sequences(goal, definitions) {
-        Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(RECORD_SEQUENCES), replays),
-        Err(_) => equality,
+    // A missing interpretation leaves the previous refusal intact. Each
+    // candidate goes through the same original-goal replay as verify.
+    let mut outcome = equality;
+    type Prepare = fn(&ukehi::Goal, &ukehi::DefinitionBodies) -> linear4::R<ukehi::Goal>;
+    let candidates: [(&str, Prepare); 8] = [
+        (RECORD_SEQUENCES, linear4::prepare_sequences),
+        (CLOSED_STORE, linear4::prepare_closed_store),
+        (RECORD_PATHS, linear4::prepare_record_paths),
+        (STRUCTURAL_WF, linear4::prepare_structural_wf),
+        (FOLD_STEP, linear4::prepare_fold_step),
+        (MAP_CANCEL, linear4::prepare_map_cancel),
+        (MAP_UPDATES, linear4::prepare_map_updates),
+        (RECORD_CONCAT, linear4::prepare_record_concat),
+    ];
+    for (profile, prepare) in candidates {
+        if let Ok(prepared) = prepare(goal, definitions) {
+            outcome = search_goal(definitions, g, base, i, &prepared, Some(profile), replays);
+            if matches!(outcome, Outcome::Accepted { .. }) {
+                break;
+            }
+        }
     }
+    outcome
 }
 
 fn search_goal(

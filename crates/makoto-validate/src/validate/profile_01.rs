@@ -17,12 +17,29 @@
 //!   `Arg::Const`, 128-bit constants and casts, and the 0.2 specification terms and patterns;
 //! - the 0.1 shapes that 0.2 relaxes: array and slice elements that are not scalars, `Option`
 //!   payloads that are not Copy, struct fields other than scalars, arrays and structs,
-//!   refinements of non-scalar types, byte-string operands outside the argument of
+//!   refinements of non-scalar types, calls and quantifiers in refinement predicates,
+//!   byte-string operands outside the argument of
 //!   `print_str`, and loans of array elements.
 //!
 //! It checks the profile only; run [`super::validate`] for well-formedness. It indexes
 //! defensively, so it does not panic on ill-formed Core.
 use super::*;
+
+/// Calls and quantifiers are ordinary 0.1 terms except in refinement predicates
+/// (ch. 02 §7, §11.4). Both the Core gate and rules version 1 check this context.
+pub fn first_02_refinement_term(r: &RefineDef) -> Option<(Span, &'static str)> {
+    let mut found = None;
+    crate::build::visit_spec(&r.pred, &mut |node| {
+        if found.is_none() {
+            found = match node.kind {
+                SpecKind::Call(..) => Some((node.span, "a spec function call in a refinement predicate")),
+                SpecKind::Forall(..) | SpecKind::Exists(..) => Some((node.span, "a quantifier in a refinement predicate")),
+                _ => None,
+            };
+        }
+    });
+    found
+}
 
 /// Refuse every construct outside the 0.1 profile of Core (module documentation), with
 /// code [`E_PROFILE_01`]. `Ok` for every program the 0.1 front end produces.
@@ -75,6 +92,9 @@ impl<'p> Gate<'p> {
                     if !self.v.is_scalar(&r.base) {
                         let bs = self.v.ty_s(&r.base);
                         self.refuse(r.span, format_args!("a refinement of the non-scalar type `{bs}`"));
+                    }
+                    if let Some((span, what)) = first_02_refinement_term(r) {
+                        self.refuse(span, what);
                     }
                     self.spec(&r.pred);
                 }

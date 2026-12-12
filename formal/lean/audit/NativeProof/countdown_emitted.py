@@ -13,7 +13,7 @@ from source_mutations import check_mutations
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[3]
 OUTPUT=HERE/"CountdownEmittedSource.lean"
-SHAPE="c4879a16d0a3098df54be76d6a8f045bc18319131d358072ed7e51b4532682c4"
+SHAPE="a4f9aefe251b7fcd9c2ddac5b59ab17aadb34e7b15236b092a1cf94318d5a0bf"
 CASES=[
     ("strictRhs","Bool","true","false","let rhs = self.walk(v, depth)?;","let rhs = self.intern(Symbol::Unknown); let _ = v;"),
     ("guardWork","Bool","true","false","let guard = self.walk(c, depth)?;","let guard = self.intern(Symbol::Unknown); let _ = c;"),

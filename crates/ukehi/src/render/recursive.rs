@@ -9,7 +9,7 @@ use makoto_base::Diagnostic;
 pub(crate) struct Tail {
     field: usize,
     predicate: Option<TypeId>,
-    name: &'static str,
+    pub(crate) name: &'static str,
 }
 
 /// Helpers precede all spec functions. A typed quantifier can introduce further `wf`

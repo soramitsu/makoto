@@ -1134,6 +1134,7 @@ fn main() -> u8 uses alloc {
     let p = lower_02(&[
         ("src/main.mkt", main),
         ("src/string.mkt", include_str!("../../../std/text/src/string.mkt")),
+        ("src/string.proof.mkt", include_str!("../../../std/text/src/string.proof.mkt")),
         ("src/string.spec.mkt", include_str!("../../../std/text/src/string.spec.mkt")),
     ]).unwrap();
     for (failure, expected) in [(AllocFailure::Never, 0), (AllocFailure::At(0), 4), (AllocFailure::At(1), 2)] {

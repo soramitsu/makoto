@@ -100,9 +100,13 @@ reproduced the `fees` and `split` releases. The Linux ARM64 run also
 checked `echo` with two overlapping TCP connections.
 
 The [KV store](examples/0.2/kvstore) is the remaining service example.
-The compiler replays 266 of its 340 obligations and refuses release.
-Its [undo history](docs/native-proof-tasks.md#owned-values-in-kvstore)
-needs a termination proof for recursive replay. The six successful local
+The compiler now checks termination of its
+[undo history](docs/native-proof-tasks.md#owned-values-in-kvstore),
+table validity at every call, lookup through collisions and rollback.
+The 1,132-goal build replayed 1,121 obligations. Postconditions in
+`put`, `delete` and the table update methods still blocked release.
+The [string library](docs/native-proof-tasks.md#owned-strings) passes
+all 206 goals. The six successful local
 releases have empty assumption ledgers. They still require specification
 review, and `echo` allows its server loop to run indefinitely.
 

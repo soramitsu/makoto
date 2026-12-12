@@ -20,6 +20,11 @@ theorem mapSubrange (f : α → Int) (xs : List α) (a b : Int) :
   unfold subrange
   rw [List.map_take, List.map_drop]
 
+theorem mapConcat (f : α → Int) (xs ys : List α) :
+    concat (xs.map f) (ys.map f) = (concat xs ys).map f := by
+  unfold concat
+  rw [List.map_append]
+
 theorem mapUpdate (f : α → Int) (xs : List α) (i : Int) (x : α) :
     update (xs.map f) i (f x) = (update xs i x).map f := by
   unfold update

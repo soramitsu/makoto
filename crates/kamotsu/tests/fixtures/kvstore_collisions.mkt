@@ -1,0 +1,120 @@
+mod kvstore;
+
+use kvstore::delete;
+use kvstore::get;
+use kvstore::new;
+use kvstore::put;
+use kvstore::undo;
+use kvstore::view;
+use std::string::utf8;
+
+// Each operation retries one allocation failure. Its return value counts
+// retries so the harness can check that the selected failure really ran.
+fn write(s: &mut kvstore::Store, key: &str, value: &[u8]) -> u8
+    uses alloc
+    requires utf8(key@)
+{
+    ghost let before = view(s);
+    let first = put(&mut s, &key, &value);
+    match first {
+        Ok(_) => 0,
+        Err(_) => {
+            assert view(s) == before;
+            let retry = put(&mut s, &key, &value);
+            assert is_ok(retry);
+            1
+        }
+    }
+}
+
+fn erase(s: &mut kvstore::Store, key: &str, expected: bool) -> u8
+    uses alloc
+    requires utf8(key@)
+{
+    ghost let before = view(s);
+    let first = delete(&mut s, &key);
+    match first {
+        Ok(removed) => {
+            assert removed == expected;
+            0
+        }
+        Err(_) => {
+            assert view(s) == before;
+            let retry = delete(&mut s, &key);
+            assert retry == Ok(expected);
+            1
+        }
+    }
+}
+
+// Check the owned bytes returned to the caller as well as the map view.
+fn read_neighbor(s: &kvstore::Store) -> u8
+    uses alloc
+{
+    match get(&s, "e") {
+        Ok(value) => {
+            assert match value { Some(v) => v@ == b"other"@, None => false, };
+            0
+        }
+        Err(_) => {
+            let retry = get(&s, "e");
+            assert match retry { Ok(Some(v)) => v@ == b"other"@, _ => false, };
+            1
+        }
+    }
+}
+
+fn rewind(s: &mut kvstore::Store) -> u8
+    uses alloc
+{
+    ghost let before = view(s);
+    let first = undo(&mut s);
+    match first {
+        Ok(changed) => {
+            assert changed;
+            0
+        }
+        Err(_) => {
+            assert view(s) == before;
+            let retry = undo(&mut s);
+            assert match retry { Ok(changed) => changed, Err(_) => false, };
+            1
+        }
+    }
+}
+
+fn main() -> u8
+    uses alloc
+{
+    let mut s = new();
+    // The one-byte keys 97, 101 and 105 all hash to bucket 1.
+    let a = write(&mut s, "a", b"old");
+    let e = write(&mut s, "e", b"other");
+    let overwrite = write(&mut s, "a", b"new");
+    assert view(s).get(b"a") == Some(b"new"@);
+    assert view(s).get(b"e") == Some(b"other"@);
+    ghost let two = view(s);
+    // Deleting an absent key still records a step. Undo must consume
+    // exactly that step and leave the preceding overwrite in place.
+    let absent = erase(&mut s, "i", false);
+    assert view(s) == two;
+    let back = rewind(&mut s);
+    assert view(s) == two;
+    let present = erase(&mut s, "a", true);
+    assert !view(s).contains_key(b"a");
+    assert view(s).get(b"e") == Some(b"other"@);
+    let read = read_neighbor(&s);
+    let r1 = rewind(&mut s);
+    assert view(s) == two;
+    let r2 = rewind(&mut s);
+    assert view(s).get(b"a") == Some(b"old"@);
+    assert view(s).get(b"e") == Some(b"other"@);
+    let r3 = rewind(&mut s);
+    assert view(s).get(b"a") == Some(b"old"@);
+    assert !view(s).contains_key(b"e");
+    let r4 = rewind(&mut s);
+    assert view(s) == Map::empty();
+    let done = undo(&mut s);
+    assert match done { Ok(changed) => !changed, Err(_) => false, };
+    a + e + overwrite + absent + back + present + read + r1 + r2 + r3 + r4
+}

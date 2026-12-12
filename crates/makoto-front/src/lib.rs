@@ -552,6 +552,45 @@ fn report_cycles(env: &mut Env, edges: &[BTreeSet<usize>], names: &[(String, Spa
     }
 }
 
+/// The explicit call graph has already passed. A parameter, result or intermediate
+/// type can introduce a further call via its invariant, including after specialization.
+/// Those edges have no recursive call site at which to prove a decrease.
+fn check_refinement_dependencies(env: &mut Env, program: &Program) {
+    // A constructor in the predicate can require another predicate even when
+    // neither one contains a function call. Reads of a child need no coercion.
+    let predicates = makoto_validate::predicate_cycles::predicate_dependencies(program);
+    for (i, deps) in predicates.iter().enumerate() {
+        if deps.contains(&i) {
+            if let TypeDef::Refine(r) = &program.types[i] {
+                env.err(codes::TYPE_CYCLE, r.pred.span, format!("the refinement predicate of `{}` depends on itself", r.name));
+            }
+        }
+    }
+    if predicates.iter().any(|deps| !deps.is_empty()) {
+        for cycle in shimenawa::cycles(&predicates) {
+            let names: Vec<_> = cycle.iter().map(|&i| program.types[i].name().to_string()).collect();
+            if let TypeDef::Refine(r) = &program.types[cycle[0]] {
+                env.err(codes::TYPE_CYCLE, r.pred.span, format!("cyclic refinement predicates for {}", names.join(", ")));
+            }
+        }
+    }
+    let edges = makoto_validate::dependencies::spec_dependencies(program);
+    for (i, deps) in edges.iter().enumerate() {
+        if deps.contains(&i) {
+            let f = &program.spec_fns[i];
+            env.err(codes::BAD_SPEC_RECURSION, f.span, format!("spec function `{}` depends on itself through a refinement predicate", f.name));
+        }
+    }
+    for cycle in shimenawa::cycles(&edges) {
+        let names: Vec<_> = cycle.iter().map(|&i| program.spec_fns[i].name.to_string()).collect();
+        env.err(
+            codes::BAD_SPEC_RECURSION,
+            program.spec_fns[cycle[0]].span,
+            format!("a refinement predicate creates a dependency cycle between spec functions {}", names.join(", ")),
+        );
+    }
+}
+
 fn report_cycle(env: &mut Env, comp: &[usize], names: &[(String, Span)], kind: &str) {
     let list: Vec<&str> = comp.iter().map(|i| names[*i].0.as_str()).collect();
     env.err(
@@ -761,6 +800,12 @@ fn assemble_program(env: &mut Env, loaded: &load::Loaded, parts: Parts, options:
     }
     intrinsics::append(env, &mut program)?;
     if env.v02() {
+        if program.types.iter().any(|t| matches!(t, TypeDef::Refine(_))) {
+            check_refinement_dependencies(env, &program);
+            if env.diags.has_errors() {
+                return Err(sorted(std::mem::take(&mut env.diags)));
+            }
+        }
         if env.types.iter().any(|t| matches!(t.kind, env::TypeSrc::Invariant { .. })) {
             loans::check_component_contracts(&program)?;
         }

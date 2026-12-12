@@ -359,7 +359,8 @@ impl<'a> Env<'a> {
             let idx = self.type_idx(id);
             let pred = self.force_pred(idx)?;
             let name = self.type_name(id);
-            let mut ev = SpecEval { env: self, bound: BTreeMap::new(), self_value: Some(v.clone()) };
+            let mut active = BTreeSet::from([id]);
+            let mut ev = SpecEval { env: self, bound: BTreeMap::new(), self_value: Some(v.clone()), active: &mut active };
             match ev.eval(&pred) {
                 Ok(SVal::Bool(true)) => {}
                 Ok(_) => {
@@ -1127,6 +1128,9 @@ struct SpecEval<'e, 'a> {
     env: &'e mut Env<'a>,
     bound: BTreeMap<BoundId, SVal>,
     self_value: Option<CValue>,
+    // Constant evaluation can precede the check of the completed Core graph.
+    // A cached predicate is already elaborated, but may still be evaluating.
+    active: &'e mut BTreeSet<TypeId>,
 }
 
 impl SpecEval<'_, '_> {
@@ -1174,8 +1178,13 @@ impl SpecEval<'_, '_> {
                             let idx = self.env.type_idx(id);
                             let pred = self.env.force_pred(idx).map_err(|_| "ill-formed refinement")?;
                             let cv = sval_to_c(&v)?;
-                            let mut inner = SpecEval { env: self.env, bound: BTreeMap::new(), self_value: Some(cv) };
-                            if !inner.boolean(&pred)? {
+                            if !self.active.insert(id) {
+                                return Err(format!("a cyclic refinement of `{}`", self.env.type_name(id)));
+                            }
+                            let mut inner = SpecEval { env: self.env, bound: BTreeMap::new(), self_value: Some(cv), active: self.active };
+                            let holds = inner.boolean(&pred);
+                            self.active.remove(&id);
+                            if !holds? {
                                 return Err(format!("a value that violates `{}` is coerced to it", self.env.type_name(id)));
                             }
                         }

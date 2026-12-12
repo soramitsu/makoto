@@ -30,6 +30,35 @@ fn example() -> Dir {
 }
 
 #[test]
+fn store_review_covers_the_linked_table_and_string_contracts() {
+    let dir = Dir::new("review-kvstore");
+    let pkg = dir.path();
+    copy_package(&common::repo().join("examples/0.2/kvstore"), pkg);
+    let pin = review(pkg);
+    let run = ok(k(pkg, &["review", "--expect-review", &pin]));
+    let interfaces = run.record("review").unwrap()["subject"]["interfaces"]
+        .as_array()
+        .unwrap();
+    for module in ["kvstore", "collections", "string"] {
+        assert!(
+            interfaces.iter().any(|i| i["module"] == module),
+            "{interfaces:?}"
+        );
+    }
+    // The same API is independently reviewable in its own checkout.
+    let lib = Dir::new("review-text");
+    copy_package(&common::repo().join("std/text"), lib.path());
+    let original = review(lib.path());
+    edit(
+        &lib.path().join("src/string.spec.mkt"),
+        "ensures result == bytes(self).len()",
+        "ensures result <= bytes(self).len()",
+    );
+    refused(k(lib.path(), &["review", "--expect-review", &original]));
+    assert_ne!(original, review(lib.path()));
+}
+
+#[test]
 fn the_review_pin_survives_implementation_edits_and_rejects_changed_behavior() {
     let old = example();
     let candidate = example();

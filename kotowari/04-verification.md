@@ -748,7 +748,9 @@ This section specifies the `saniwa/0.1` Lean proof-term profile. New packages
 select `makoto-linear/3`, which checks arithmetic witnesses against the same
 regenerated Ukehi obligations. Its verifier interprets the pinned prelude
 operations under the rules in appendix A3 and checks recursive declarations
-against the guarded sum and integer countdown schemas before admitting the base. [Native replay and admission](A3-native-linear.md)
+against the applicable bounded schemas before admitting the base. The 0.2
+profile also supports a fold over an owned link with a strict depth invariant.
+[Native replay and admission](A3-native-linear.md)
 
 Saniwa answers one question: *is this evidence a proof of this goal, using only admitted
 axioms?* It treats evidence as hostile input, and **never executes producer code**: no

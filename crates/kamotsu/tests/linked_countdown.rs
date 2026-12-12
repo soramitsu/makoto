@@ -74,7 +74,9 @@ modules = ["history"]
     )
     .unwrap();
     fs::create_dir(pkg.join("src")).unwrap();
-    fs::write(pkg.join("src/history.spec.mkt"), spec).unwrap();
+    if !spec.is_empty() {
+        fs::write(pkg.join("src/history.spec.mkt"), spec).unwrap();
+    }
     fs::write(pkg.join("src/history.mkt"), check).unwrap();
     dir
 }
@@ -96,7 +98,21 @@ fn run(pkg: &Path, args: &[&str]) -> Run {
 
 #[test]
 fn strict_links_release_and_replay_with_the_original_termination_evidence() {
-    let dir = package(SPEC, CHECK);
+    let dir = release(SPEC, CHECK, 4);
+    let pkg = dir.path();
+    let ofuda: Value = serde_json::from_slice(&fs::read(pkg.join(OFUDA)).unwrap()).unwrap();
+    for id in [TERMINATION, STEP, EMPTY, REPLAY] {
+        assert!(ofuda["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == id));
+    }
+    reject_zero_weights(pkg, TERMINATION, "makoto-linear/4", "thin");
+}
+
+fn release(spec: &str, source: &str, count: usize) -> Dir {
+    let dir = package(spec, source);
     let pkg = dir.path();
     let build = run(pkg, BUILD);
     assert_eq!(build.code, 0, "{}", build.summary());
@@ -108,23 +124,17 @@ fn strict_links_release_and_replay_with_the_original_termination_evidence() {
         [OFUDA, ARTIFACT, "Kamotsu.lock"].map(|file| fs::read(root.join(file)).unwrap())
     };
     let before = snapshot(pkg);
-    let mut ofuda: Value = serde_json::from_slice(&before[0]).unwrap();
+    let ofuda: Value = serde_json::from_slice(&before[0]).unwrap();
     assert_eq!(ofuda["toolchain"]["saniwa_profile"], "makoto-linear/4");
     assert_eq!(ofuda["assumptions"], json!([]));
-    let goals = ofuda["obligations"].as_array_mut().unwrap();
-    assert_eq!(goals.len(), 4);
-    for id in [TERMINATION, STEP, EMPTY, REPLAY] {
-        let goal = goals.iter().find(|g| g["id"] == id).unwrap();
+    let goals = ofuda["obligations"].as_array().unwrap();
+    assert_eq!(goals.len(), count);
+    for goal in goals {
         assert_eq!(goal["status"], "proved");
         assert_eq!(goal["axioms"], json!([]));
     }
-    let termination = goals.iter_mut().find(|g| g["id"] == TERMINATION).unwrap();
-    let key: Digest = termination["evidence"].as_str().unwrap().parse().unwrap();
-    let bundle = pkg.join(OFUDA).with_extension("evidence");
-    let original = bundle.join(key.to_hex());
-    let bytes = fs::read(&original).unwrap();
     // Rebuild from just the same sources and the lock, with no previous generation.
-    let clean = package(SPEC, CHECK);
+    let clean = package(spec, source);
     fs::write(clean.path().join("Kamotsu.lock"), &before[2]).unwrap();
     let locked = run(
         clean.path(),
@@ -133,33 +143,130 @@ fn strict_links_release_and_replay_with_the_original_termination_evidence() {
     assert_eq!(locked.code, 0, "{}", locked.summary());
     assert_eq!(before, snapshot(clean.path()));
     let rebuilt = clean.path().join(OFUDA).with_extension("evidence");
-    assert_eq!(bytes, fs::read(rebuilt.join(key.to_hex())).unwrap());
+    let bundle = pkg.join(OFUDA).with_extension("evidence");
+    for goal in goals {
+        let key: Digest = goal["evidence"].as_str().unwrap().parse().unwrap();
+        assert_eq!(
+            fs::read(bundle.join(key.to_hex())).unwrap(),
+            fs::read(rebuilt.join(key.to_hex())).unwrap()
+        );
+    }
+    dir
+}
+
+fn reject_zero_weights(pkg: &Path, id: &str, profile: &str, translation: &str) {
+    let receipt = fs::read(pkg.join(OFUDA)).unwrap();
+    let mut ofuda: Value = serde_json::from_slice(&receipt).unwrap();
+    let goal = ofuda["obligations"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|g| g["id"] == id)
+        .unwrap();
+    let key: Digest = goal["evidence"].as_str().unwrap().parse().unwrap();
+    let bundle = pkg.join(OFUDA).with_extension("evidence");
+    let original = bundle.join(key.to_hex());
+    let bytes = fs::read(&original).unwrap();
 
     // Retain the branch dimensions and recompute both evidence references.
     // Only proof replay can detect that the weights prove no contradiction.
     let mut witness: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(witness["id"], TERMINATION);
-    assert_eq!(witness["translation"], "thin");
+    assert_eq!(witness["id"], id);
+    assert_eq!(witness["profile"], profile);
+    assert_eq!(witness["translation"], translation);
     for branch in witness["weights"].as_array_mut().unwrap() {
         branch.as_array_mut().unwrap().fill(json!(0));
     }
     let forged = to_canonical(&witness).unwrap().into_bytes();
     let changed = digest(DigestKind::Evidence, &forged);
     assert_ne!(changed, key);
-    fs::remove_file(original).unwrap();
+    fs::remove_file(&original).unwrap();
     fs::write(bundle.join(changed.to_hex()), forged).unwrap();
-    termination["evidence"] = json!(changed.to_string());
+    goal["evidence"] = json!(changed.to_string());
     fs::write(pkg.join(OFUDA), to_canonical(&ofuda).unwrap()).unwrap();
     let rejected = run(pkg, VERIFY);
     assert_eq!(rejected.code, 1, "{}", rejected.summary());
     assert!(
-        rejected
-            .messages_of("K0402")
-            .iter()
-            .any(|m| m.contains(TERMINATION)),
+        rejected.messages_of("K0402").iter().any(|m| m.contains(id)),
         "{}",
         rejected.summary()
     );
+    fs::remove_file(bundle.join(changed.to_hex())).unwrap();
+    fs::write(original, bytes).unwrap();
+    fs::write(pkg.join(OFUDA), receipt).unwrap();
+}
+
+const MAP: &str = include_str!("fixtures/linked_map.mkt");
+
+#[test]
+fn linked_map_steps_rebuild_and_replay_each_witness() {
+    let dir = release("", MAP, 7);
+    for (name, profile) in [
+        ("step", "makoto-linear/4-fold-step/1"),
+        ("rollback_insert", "makoto-linear/4-map-cancel/1"),
+        ("rollback_delete", "makoto-linear/4-map-cancel/1"),
+    ] {
+        let id = format!("history::{name}#d.lemma.1");
+        reject_zero_weights(dir.path(), &id, profile, "direct");
+    }
+}
+
+const UPDATES: &str = include_str!("fixtures/collection_updates.mkt");
+
+#[test]
+fn collection_updates_rebuild_and_reject_rehashed_zero_weights() {
+    let dir = release("", UPDATES, 6);
+    for name in ["commute", "overwrite", "absent"] {
+        let id = format!("history::{name}#d.lemma.1");
+        reject_zero_weights(dir.path(), &id, "makoto-linear/4-map-updates/1", "direct");
+    }
+    reject_zero_weights(
+        dir.path(),
+        "history::right#d.lemma.1",
+        "makoto-linear/4-record-concat/1",
+        "contextual",
+    );
+}
+
+fn reject_lemma(source: &str, name: &str) {
+    let dir = package("", source);
+    let rejected = run(dir.path(), BUILD);
+    assert_eq!(rejected.code, 1, "{}", rejected.summary());
+    assert!(rejected.has_error("K0301"), "{}", rejected.summary());
+    let open = rejected.messages_of("K0201");
+    assert_eq!(open.len(), 1, "{}", rejected.summary());
+    assert!(
+        open[0].contains(&format!("history::{name}#d.lemma.1")),
+        "{}",
+        rejected.summary()
+    );
+    assert!(!dir.path().join(OFUDA).exists());
+    assert!(!dir.path().join(ARTIFACT).exists());
+}
+
+#[test]
+fn collection_updates_require_the_exact_keys_and_index() {
+    for (from, to, name) in [
+        ("k != q", "k == q", "commute"),
+        ("!m.contains_key(k)", "m.contains_key(k)", "absent"),
+        ("== ys[j]", "== ys[0]", "right"),
+    ] {
+        reject_lemma(&UPDATES.replacen(from, to, 1), name);
+    }
+}
+
+#[test]
+fn linked_map_requires_the_actual_key_and_the_absence_premise() {
+    for (from, to, name) in [
+        ("== fold(apply(m, n.key", "== fold(apply(m, n.other", "step"),
+        (
+            "None => !m.contains_key(k)",
+            "None => true",
+            "rollback_insert",
+        ),
+    ] {
+        reject_lemma(&MAP.replacen(from, to, 1), name);
+    }
 }
 
 #[test]

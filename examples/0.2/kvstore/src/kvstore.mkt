@@ -1,5 +1,13 @@
 pub fn new() -> Store {
-    Store { map: HashMap::new(), undo: None }
+    let s = Store { map: HashMap::new(), undo: None };
+    proof {
+        assert view(s) == Map::empty();
+        assert s.undo == None;
+        replay_zero();
+        assert origin(s) == replay(view(s), s.undo);
+        assert origin(s) == Map::empty();
+    }
+    s
 }
 
 pub fn push_byte(v: &mut Vec<u8>, b: u8) -> Result<(), AllocError> {
@@ -17,10 +25,24 @@ fn copy_bytes(b: &[u8]) -> Result<Vec<u8>, AllocError>
     ensures is_ok(result) ==> unwrap_spec(result)@ == b@
 {
     let mut v: Vec<u8> = vec_new();
+    proof {
+        assert b@.subrange(0, 0) == [];
+    }
     for i in 0..b.len()
         invariant v@ == b@.subrange(0, i)
     {
+        proof {
+            let prefix = b@.subrange(0, i);
+            let next = b@.subrange(0, i + 1);
+            assert prefix.len() == i;
+            assert next.len() == i + 1;
+            same_bytes(next, prefix.push(b[i]));
+        }
         push_byte(&mut v, b[i])?;
+    }
+    proof {
+        assert b@.subrange(0, b.len()) == b@;
+        assert v@ == b@;
     }
     Ok(v)
 }
@@ -49,9 +71,13 @@ fn push_node(s: &mut Store, b: Box<UndoNode>)
         Some(n) => n.key == b.key && n.prev == b.prev && n.rest == old(s).undo && n.depth == b.depth,
         None => false,
     }
+    ensures s.undo != None
 {
     let mut node: Box<UndoNode> = b;
     let rest: Option<Box<UndoNode>> = mem_replace(&mut s.undo, None);
+    proof {
+        assert match rest { Some(r) => r.depth < node.depth, None => true, };
+    }
     (*node).rest = rest;
     s.undo = Some(node);
 }
@@ -66,7 +92,11 @@ pub fn put(s: &mut Store, key: &str, val: &[u8]) -> Result<(), AllocError> {
     let k: String = String::try_from(&key)?;
     let recorded: String = String::try_from(&key)?;
     let v: Vec<u8> = copy_bytes(&val)?;
-    let prev: Option<Vec<u8>> = s.map.try_get_clone(&k)?;
+    let read = s.map.try_get_clone(&k);
+    proof {
+        copied_lookup(view(s), key@, read);
+    }
+    let prev: Option<Vec<u8>> = read?;
     let node = UndoNode { key: recorded, prev: prev, rest: None, depth: depth };
     let b: Box<UndoNode> = match box_try_new(node) {
         Some(b) => b,
@@ -74,15 +104,26 @@ pub fn put(s: &mut Store, key: &str, val: &[u8]) -> Result<(), AllocError> {
             return Err(AllocError);
         }
     };
-    let inserted = s.map.try_insert(k, v);
+    let mut map = mem_replace(&mut s.map, HashMap::new());
+    let inserted = map.try_insert(k, v);
+    s.map = map;
     match inserted {
         Ok(_) => {}
         Err(e) => {
-            return Err(e);
+            let failure: Result<(), AllocError> = Err(e);
+            proof { failed_put(failure, e); }
+            return failure;
         }
     }
+    ghost let saved = b;
     push_node(&mut s, b);
-    Ok(())
+    let success: Result<(), AllocError> = Ok(());
+    proof {
+        assert view(s) == view(old(s)).insert(key@, val@);
+        inserted_origin(old(s), s, saved, key@, val@);
+        successful_put(success);
+    }
+    success
 }
 
 pub fn delete(s: &mut Store, key: &str) -> Result<bool, AllocError> {
@@ -96,14 +137,29 @@ pub fn delete(s: &mut Store, key: &str) -> Result<bool, AllocError> {
             return Err(AllocError);
         }
     };
-    let prev: Option<Vec<u8>> = s.map.remove(&k);
+    let mut map = mem_replace(&mut s.map, HashMap::new());
+    let prev: Option<Vec<u8>> = map.remove(&k);
+    s.map = map;
     let was: bool = match prev {
         Some(_) => true,
         None => false,
     };
+    proof {
+        assert was == view(old(s)).contains_key(key@);
+    }
     (*b).prev = prev;
+    ghost let saved = b;
     push_node(&mut s, b);
-    Ok(was)
+    proof {
+        pushed_lookup(old(s), s.undo, saved, key@);
+        rollback_delete(view(old(s)), key@, saved.prev);
+        pushed_origin(old(s), s, saved, key@);
+    }
+    let outcome: Result<bool, AllocError> = Ok(was);
+    proof {
+        delete_result(outcome, was, view(old(s)), view(s), key@);
+    }
+    outcome
 }
 
 /// Applies one undo step to the map, from copies of the recorded key and value.
@@ -134,17 +190,34 @@ fn restore_into(m: &mut HashMap<String, Vec<u8>>, key: &String, prev: &Option<Ve
 pub fn undo(s: &mut Store) -> Result<bool, AllocError> {
     let top: Option<Box<UndoNode>> = mem_replace(&mut s.undo, None);
     match top {
-        None => Ok(false),
+        None => {
+            proof {
+                assert s.undo == None;
+                assert s.map == old(s).map;
+                kept_origin(old(s), s);
+            }
+            Ok(false)
+        }
         Some(b) => {
+            ghost let saved = b;
             let mut node: Box<UndoNode> = b;
-            let restored = restore_into(&mut s.map, &(*node).key, &(*node).prev);
+            let mut map = mem_replace(&mut s.map, HashMap::new());
+            let restored = restore_into(&mut map, &(*node).key, &(*node).prev);
+            s.map = map;
             match restored {
                 Err(e) => {
                     s.undo = Some(node);
+                    proof {
+                        assert s.undo == old(s).undo;
+                        kept_origin(old(s), s);
+                    }
                     Err(e)
                 }
                 Ok(_) => {
                     s.undo = mem_replace(&mut (*node).rest, None);
+                    proof {
+                        popped_origin(old(s), s, saved);
+                    }
                     Ok(true)
                 }
             }

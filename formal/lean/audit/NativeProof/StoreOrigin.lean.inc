@@ -5,6 +5,7 @@ namespace NativeProof.StoreOrigin
 open MakotoPkg MakotoPkg.m_kvstore
 noncomputable section
 
+abbrev StoreFields := T_07b6669656c64732353746f72657d
 abbrev Table := List Int → Option (List Int)
 abbrev Node := T_07b6669656c647323556e646f4e6f64657d
 abbrev key (n : Node) := m_string.sf_0737472696e673a3a537472696e673a3a76696577 n.f_key
@@ -28,7 +29,7 @@ theorem step (m : Table) (n : Node) (valid : admitted m (some n)) :
 
 -- Only the post-update table and the pushed node need to be in the replay domain.
 -- Nothing here assumes the desired equality of origins.
-theorem push (s t : T_Store) (n : Node)
+theorem push (s t : StoreFields) (n : Node)
     (top : t.f_undo = some n) (tail : n.f_rest = s.f_undo)
     (saved : n.f_prev.map Makoto.V2.Vec.elems = sf_view s (key n))
     (other : ∀ j, j ≠ key n → sf_view t j = sf_view s j)
@@ -38,7 +39,7 @@ theorem push (s t : T_Store) (n : Node)
   rw [top] at valid ⊢
   rw [step _ _ valid, restore _ _ _ _ saved other, tail]
 
-theorem putOrDelete (s t : T_Store) (n : Node)
+theorem putOrDelete (s t : StoreFields) (n : Node)
     (top : t.f_undo = some n) (tail : n.f_rest = s.f_undo)
     (saved : n.f_prev.map Makoto.V2.Vec.elems = sf_view s (key n))
     (update : (∃ v, sf_view t = Makoto.V2.Map.insert (sf_view s) (key n) v) ∨
@@ -51,7 +52,7 @@ theorem putOrDelete (s t : T_Store) (n : Node)
   · simp [eq, Makoto.V2.Map.insert, h]
   · simp [eq, Makoto.V2.Map.remove, h]
 
-theorem undo (s t : T_Store) (n : Node)
+theorem undo (s t : StoreFields) (n : Node)
     (top : s.f_undo = some n) (tail : t.f_undo = n.f_rest)
     (restored : sf_view t = sf_restore (sf_view s) (key n) n.f_prev)
     (valid : admitted (sf_view s) s.f_undo) :

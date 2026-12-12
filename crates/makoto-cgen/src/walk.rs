@@ -2,30 +2,39 @@
 use makoto_core::*;
 
 /// The second argument contains the remaining siblings in the current block.
-
 pub(crate) fn walk(
     block: &[Stmt],
     visit: &mut impl FnMut(&Stmt, &[Stmt]) -> Option<()>,
 ) -> Option<()> {
+    walk_block(block, false, &mut |s, tail, _| visit(s, tail))
+}
+
+/// Retain the loop context through branches. The loop head can execute
+/// even when the body never runs, so only the body starts a new context.
+pub(crate) fn walk_block(
+    block: &[Stmt],
+    in_loop: bool,
+    visit: &mut impl FnMut(&Stmt, &[Stmt], bool) -> Option<()>,
+) -> Option<()> {
     for (i, s) in block.iter().enumerate() {
-        visit(s, &block[i + 1..])?;
+        visit(s, &block[i + 1..], in_loop)?;
         match &s.kind {
             StmtKind::If {
                 then_block,
                 else_block,
                 ..
             } => {
-                walk(then_block, visit)?;
-                walk(else_block, visit)?;
+                walk_block(then_block, in_loop, visit)?;
+                walk_block(else_block, in_loop, visit)?;
             }
             StmtKind::Switch { arms, .. } => {
                 for arm in arms {
-                    walk(&arm.body, visit)?;
+                    walk_block(&arm.body, in_loop, visit)?;
                 }
             }
             StmtKind::While { head, body, .. } => {
-                walk(head, visit)?;
-                walk(body, visit)?;
+                walk_block(head, in_loop, visit)?;
+                walk_block(body, true, visit)?;
             }
             _ => {}
         }

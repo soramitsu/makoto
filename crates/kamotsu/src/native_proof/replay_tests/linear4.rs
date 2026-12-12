@@ -989,3 +989,43 @@ fn record_specialization_keeps_the_well_formedness_guard() {
     rejected(&g, &defs, i, &cert);
     no_evidence(&g, &defs, i);
 }
+
+#[test]
+fn concatenated_records_keep_the_original_order_and_index() {
+    use crate::native_proof::linear4::{prepare_record_concat, prepare_sequences};
+    let src = r#"
+struct Row { value: u8 }
+lemma test(xs: Seq<Row>, ys: Seq<Row>, j: int)
+    requires 0 <= j && j < ys.len()
+    requires j + xs.len() < xs.concat(ys).len()
+    ensures xs.concat(ys)[j + xs.len()] == ys[j]
+{}
+fn main() {}
+"#;
+    let before = src
+        .replace("j < ys.len()", "j < xs.len()")
+        .replace("j + xs.len()", "j")
+        .replace("== ys[j]", "== xs[j]");
+    for (valid, invalid) in [
+        (src, src.replace("== ys[j]", "== xs[j]")),
+        (before.as_str(), before.replace("== xs[j]", "== ys[j]")),
+    ] {
+        let (g, defs) = generate_02(valid);
+        let i = g.obligations.list.iter().position(|o| o.id == "main::test#d.lemma.1").unwrap();
+        let goal = &g.obligations.list[i].goal;
+        assert!(prepare_sequences(goal, &defs).is_err());
+        assert!(prepare_record_concat(goal, &defs).is_ok());
+        let cert = accepted_under(&g, &defs, i, RECORD_CONCAT);
+        malformed(&g, &defs, i, &cert);
+        let mut changed = copy(&cert);
+        changed.profile = RECORD_SEQUENCES.into();
+        rejected(&g, &defs, i, &changed);
+        let (other, other_defs) = generate_02(&invalid);
+        assert_eq!(other.obligations.list[i].id, cert.id);
+        let mut rebound = copy(&cert);
+        rebound.base = base(&other, &Digest([7; 32]));
+        rebound.goal = other.bundle.goal_names[i].digest;
+        rejected(&other, &other_defs, i, &rebound);
+        no_evidence(&other, &other_defs, i);
+    }
+}

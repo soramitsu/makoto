@@ -77,6 +77,9 @@ impl Scan {
                         self.hit(r.span, format!("refinement `{}`: a base that is not a scalar", r.name));
                     }
                     self.ty(&r.base, r.span);
+                    if let Some((span, what)) = makoto_validate::validate::first_02_refinement_term(r) {
+                        self.hit(span, what);
+                    }
                     self.spec(&r.pred);
                 }
             }
@@ -360,6 +363,38 @@ impl Scan {
         });
         if let Some((span, what)) = hit {
             self.hit(span, what);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{enumerate_with, Rules};
+    use makoto_core::{IntTy, Ty, TypeDef};
+    use makoto_validate::build::*;
+    use makoto_validate::validate::{require_profile_01, E_PROFILE_01};
+
+    #[test]
+    fn scalar_refinement_calls_and_quantifiers_require_rules_two_only_in_predicates() {
+        let mut b = ProgramBuilder::new("profiles");
+        let helper = b.add_spec_fn(SpecFnBuilder::new("main", "valid", Ty::Bool).finish(None, s_bool(true)));
+        let call = s_call(helper, vec![], Ty::Bool);
+        let mut f = SpecFnBuilder::new("main", "check", Ty::Bool);
+        let range = f.range_binder("i", s_int(0), s_int(1));
+        let body = s_forall(vec![range.clone()], call.clone());
+        b.add_spec_fn(f.finish(None, body));
+        let byte = Ty::Int(IntTy::U8);
+        let id = b.add_refine("main", "Positive", byte.clone(), s_gt(s_lift(s_self(byte)), s_int(0)));
+        let mut p = b.finish();
+        require_profile_01(&p).unwrap();
+        enumerate_with(&p, Rules::V1).unwrap();
+
+        for predicate in [call, s_forall(vec![range.clone()], s_bool(true)), s_exists(vec![range], s_bool(true))] {
+            let TypeDef::Refine(r) = &mut p.types[id.index()] else { unreachable!() };
+            r.pred = s_and(s_bool(true), predicate);
+            enumerate_with(&p, Rules::V2).unwrap();
+            assert_eq!(require_profile_01(&p).unwrap_err()[0].code, E_PROFILE_01);
+            assert_eq!(enumerate_with(&p, Rules::V1).unwrap_err()[0].code, "U0002");
         }
     }
 }

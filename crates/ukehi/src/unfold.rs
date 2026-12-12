@@ -1,6 +1,9 @@
 //! Bounded definitional unfolding for the native arithmetic profile. Both the
 //! input goals and the definitions come from Ukehi's checked Core translation.
 //! Nothing about a definition is supplied by evidence or proof scripts.
+mod fold_step;
+mod structural;
+
 use crate::defs::definition;
 use crate::model::{Goal, Hyp};
 use crate::term::{Bid, Bv, Pat, Term};
@@ -26,6 +29,7 @@ struct Body {
 
 #[derive(Clone, Debug, Default)]
 pub struct DefinitionBodies {
+    structural: Vec<structural::Rule>,
     ground: crate::ground::Bodies,
     pub(crate) induction: crate::equations::induction::Properties,
     datatypes: crate::Datatypes,
@@ -38,6 +42,7 @@ impl DefinitionBodies {
     /// Select small nonrecursive definitions from the typed emission tree.
     /// Each application freshens quantifier and pattern binders before substitution.
     pub fn from_program(p: &Program) -> std::result::Result<Self, Diagnostic> {
+        crate::defs::spec_order(p)?;
         let mut table = Self {
             datatypes: crate::Datatypes::from_program(p)?,
             sums: crate::GuardedSums::from_program(p)?,
@@ -70,6 +75,13 @@ impl DefinitionBodies {
                     );
             }
         }
+        // A call can cross a module boundary to a later declaration.
+        // Inspect domain guards only after all equations are available.
+        if p.spec_fns.iter().any(|f| matches!(f.ret, makoto_core::Ty::MathMap(..))) {
+            for f in &p.spec_fns {
+                table.add_structural(p, f);
+            }
+        }
         Ok(table)
     }
 
@@ -90,6 +102,18 @@ impl DefinitionBodies {
 
     pub(crate) fn declaration_body(&self, module: &str, name: &str) -> Option<&crate::ground::Body> {
         self.ground.get(module, name)
+    }
+
+    /// Borrow an admitted declaration for closed evaluation. The body includes
+    /// the emitted domain guard and both off-domain and conditional defaults.
+    /// Refused recursive declarations have no equation in this table.
+    pub fn admitted_equation(
+        &self,
+        module: &str,
+        name: &str,
+    ) -> Option<(&[(Bid, crate::term::Carrier)], &crate::term::Carrier, &Term)> {
+        let body = self.declaration_body(module, name)?;
+        Some((&body.params, &body.result, &body.term))
     }
 
     pub(crate) fn recursive_body(&self, module: &str, name: &str) -> Option<&crate::ground::Body> {

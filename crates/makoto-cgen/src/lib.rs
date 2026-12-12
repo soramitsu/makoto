@@ -8,6 +8,7 @@
 //! package-relative byte span to stderr. Its process status is 101 (bounds), 102
 //! (overflow), 103 (div_zero), 104 (shift), or 105 (unreachable). A program
 //! returning a u8 can also return any of these bytes normally.
+mod accumulators;
 mod byte_scan;
 mod call_results;
 mod copy_crc;

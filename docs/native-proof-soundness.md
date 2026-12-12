@@ -96,7 +96,11 @@ the exact certificate profiles `makoto-linear/4-contiguous/1`,
 `makoto-linear/4-guarded-push/1`, `makoto-linear/4-host-equality/1`,
 `makoto-linear/4-closed-constructor/1`, `makoto-linear/4-guarded-data/1`,
 `makoto-linear/4-finite-collections/1`, `makoto-linear/4-record-cases/1`,
-`makoto-linear/4-constructor-equality/1` and `makoto-linear/4-record-sequences/1`
+`makoto-linear/4-constructor-equality/1`, `makoto-linear/4-record-sequences/1`,
+`makoto-linear/4-closed-store/1`, `makoto-linear/4-record-paths/1`,
+`makoto-linear/4-structural-wf/1`, `makoto-linear/4-fold-step/1`,
+`makoto-linear/4-map-cancel/1`, `makoto-linear/4-map-updates/1` and
+`makoto-linear/4-record-concat/1`
 only when the Ofuda uses
 `makoto-linear/4` and the certificate has `prepared: true`.
 The replay base, obligation ID and original goal digest must still match.
@@ -153,14 +157,48 @@ connection interleaving, cancellation or I/O failure.
 
 The [store audit](../formal/lean/audit/NativeProof/kvstore_decrease.py)
 reconstructs Ukehi's declarations and checks their pinned digest.
+The production definition of `replay` now carries a descent proof. Its
+branch equation selects the reached node in the option guard. The
+ordinary fields give a lower bound of zero and the invariant gives
+strict descent when the tail is present. The empty tail has rank zero.
+The audit imports `Makoto.V2` to check the generated 0.2 declarations.
+This additional import belongs to the audit. The Saniwa 0.1 header
+and the installed native verifier have no new Lean dependency.
+
+The [native check](../crates/ukehi/src/countdown/linked.rs) reconstructs
+the same conditions from typed Core and Ukehi's declaration tree. It
+does not consult Lean, assume the recursive equation to prove descent
+or read a proof path from the witness. The implementation of this
+recognizer and its correspondence to the printed definition are trusted.
+The [mutation tests](../crates/ukehi/src/countdown/linked/tests.rs) cover
+field identity, scoping, extra calls, the rank embedding and traversal
+exhaustion. They do not prove that correspondence for arbitrary Core.
+
 The [map and history proofs](../formal/lean/audit/NativeProof/StoreView.lean.inc)
 use the four emitted map refinement statements for `view`, `restore`,
 `replay` and `origin`. They establish finite support and the byte bounds on
 keys and values. For an in-domain history, `validTail` proves the guard
 for the next recursive call. By induction, `unwind` relates the result of
 the emitted replay function to successive restorations all the way to
-the empty history. These theorems use the emitted equations with a
-separately proved termination argument.
+the empty history. These theorems use the emitted equations and the
+termination argument in the production definition.
+
+The [history helper proofs](../formal/lean/audit/NativeProof/StorePush.lean.inc)
+check the exact termination statement of `replay` and all emitted
+obligations of `next_depth` and `push_node`. They also check the emitted
+`replay_one`, `rollback_insert` and `rollback_delete` propositions. For
+these sixteen goals and the four map refinements, the [statement check](../formal/lean/audit/NativeProof/linked_goals.py)
+recomputes each digest from the prelude, emitted definitions, rules number
+and original proposition. It checks the pinned digest, inserts the
+proposition as the complete Lean theorem type and requires an axiom
+check for that theorem.
+
+The depth increment is
+safe on the branch that excludes the maximum value. The successful
+result agrees with `depth_of`, including the empty case. The proof of
+the link invariant uses the old head returned by `mem_replace` and the
+depth required of the incoming node. The pushed node keeps its key and
+saved value, points to the old history and leaves the table unchanged.
 
 The [origin theorems](../formal/lean/audit/NativeProof/StoreOrigin.lean.inc)
 use extensional map equality. Restoration at the recorded key uses the
@@ -171,6 +209,130 @@ This gives conditional origin preservation through a push, insertion,
 deletion and undo. A second-key change or incorrect saved lookup makes
 exact restoration impossible. The [store qualification](native-proof-tasks.md#owned-values-in-kvstore)
 separates these implications from the open implementation obligations.
+
+The [map cancellation audit](../formal/lean/audit/NativeProof/MapCancel.lean)
+derives the two-write identities for arbitrary keys and values from the
+definitions of mathematical maps. It includes the saved-option case.
+The [fold recognizer](../crates/ukehi/src/unfold/fold_step.rs) compares
+the guarded constructor equation with the claim. The [update recognizer](../crates/kamotsu/src/native_proof/linear4/map_cancel.rs)
+requires a matching original lookup or absence at the same key.
+The [map update audit](../formal/lean/audit/NativeProof/MapUpdates.lean)
+checks commutation at distinct keys, last-write precedence at a single
+key and removal of an absent key. The [sequence audit](../formal/lean/audit/NativeProof/RecordSequences.lean)
+shows that applying one default-preserving observation to the records
+commutes with concatenation. This justifies observing both halves with the
+same function when checking a read across the splice in a bucket.
+
+The Lean proofs cover the mathematical identities and specific emitted
+store statements. The Rust recognizers, scoping checks and translation
+to those statements remain trusted. The store now declares table validity
+as a struct invariant. Checking that invariant depends on the compiler
+generating the right obligations at construction and mutation sites.
+Source replay gives no additional
+[ARM64 qualification](arm64-qualification-inventory.md).
+
+The [bucket lookup proofs](../formal/lean/audit/NativeProof/StoreLookup.lean.inc)
+use the emitted chain predicate and entry fold. A valid chain has a
+unique key at each reached index, and each key hashes to the chain's
+bucket. Induction proves that no later entry can overwrite a hit, that
+a different bucket cannot affect the lookup and that an empty initial
+lookup agrees with folding from the empty map. Checking the four bucket
+indices then yields the lookup of the full table.
+
+The audit binds these results to the emitted statements for
+`table_hit`, `table_miss` and both `try_get_clone` return sites. The
+successful return proof uses the search contract and follows the copy
+from an empty vector through reservation and extension. It ignores the
+two lookup conclusions added by the proof calls. The early allocation
+error has a separate proof.
+
+The [chain proofs](../formal/lean/audit/NativeProof/StoreChains.lean.inc)
+connect the emitted recursive functions to lists of entries. They prove
+the domain guards at each prefix. On a well-formed vector, validity means
+that the keys are distinct and each key hashes to this bucket. The
+entry fold agrees with successive map insertions when the initial map
+has finite support and the required byte bounds.
+
+The [update proofs](../formal/lean/audit/NativeProof/StoreWrites.lean.inc)
+use only the incoming premises of `table_equal`, `pushed_table`,
+`replaced_table` and `erase_table`. Both conclusions of each lemma are
+checked independently of its internal proof calls. At a removal, the
+earlier buckets cannot contain the deleted key. Within its own bucket,
+uniqueness excludes another copy on either side of the deleted entry.
+Writes in later buckets commute with the deletion. These facts let the
+proof compare the entire map, including every colliding key. On failed
+growth, equal entry sequences suffice even if capacities differ.
+
+The [return proofs](../formal/lean/audit/NativeProof/StoreReturns.lean.inc)
+check all six `try_insert` and both `remove` postconditions. They use the
+emitted path hypotheses, including callee contracts and lemma results,
+and follow the old value through the return and join equations.
+The [store audit](../formal/lean/audit/NativeProof/kvstore_decrease.py)
+checks the declaration digest, each statement digest and the axioms of
+each theorem. The search and mutation helpers still need their own
+proofs. This audit establishes no correspondence between the lowering
+of vector operations and the machine code that executes them.
+
+## Owned strings
+
+The [string audit](../formal/lean/audit/NativeProof/text_contracts.py)
+extracts the twelve postconditions and two proof assertions of the six
+public `String` methods from validated Core. It pins the standalone
+declarations and goal digests, recomputes each rules-2 identity and
+uses the emitted statement as the Lean theorem type. With `--kvstore`,
+it also checks the store declaration digest, compares the statements
+byte for byte and repeats the proofs under the linked definitions.
+
+[The proofs](../formal/lean/audit/NativeProof/TextContracts.lean.inc)
+reconstruct the copied bytes from the vector summaries even when the
+new assertions are available. For append, copying a complete scalar
+preserves its width because all continuation bytes lie inside the
+original range. Induction over the left input then joins two valid
+scans. On allocation failure the reservation preserves the old bytes.
+The controls cover truncated and overlong encodings, surrogate code
+points, the Unicode upper limit and a dropped or duplicated embedded
+zero. These results assume the emitted vector summaries and
+UTF-8 premises. The independent success proofs discard the new append
+lemma hypothesis before proving concatenation. The [native release
+check](native-proof-tasks.md#owned-strings) separately replays the
+source lemmas and the call that uses them.
+
+### Store result, lookup and path rules
+
+The [structural proof](../formal/lean/audit/NativeProof/StructuralWf.lean)
+uses the range predicates of the logical carriers. It proves preservation
+of finite support and well-formed entries, default-sensitive sequence
+reads, and the two cases of a guarded recursive result. At a recursive
+call outside its domain, the result is the empty map. Inside the domain,
+the parameter predicates and a smaller rank justify induction. Checking
+the raw return expression is a separate step. The results include lookup
+after insertion and removal at equal and unequal keys and the relation
+between membership and lookup. The two list literal results prove that
+evaluating symbolic elements preserves the list length and commutes with
+selection at an in-bounds index. They justify reading the four separately
+constructed bucket vectors. The map results explain why a failed comparison in
+`find` lets the loop extend its prefix by one entry.
+
+These proofs assume faithful translation of arguments, fields and guards.
+The [Rust range traversal](../crates/ukehi/src/unfold/structural.rs)
+and its scoped comparison of the regenerated predicates with the
+obligation remain trusted. A well-formed map may place a key in the
+wrong bucket or represent the wrong view. Those properties still
+require their own proofs.
+
+The [path checker](../crates/kamotsu/src/native_proof/linear4/record_paths.rs)
+must extract only simultaneous facts, preserve binding under substitution,
+justify the equality or inequality of the exact keys in a lookup and
+cover every alternative of a split. The
+[closed evaluator](../crates/kamotsu/src/native_proof/linear4/closed_store.rs)
+must use the emitted declaration, including the off-domain return and
+the actual recursive child predicate. Its finite quantifiers depend on
+recognizing the exact guard and enumerating all matching values. Both
+interpretations, their resource checks and their connection to original
+goals remain in the trusted Rust translation. The embedded arithmetic
+checker checks the prepared proposition. The independent evidence readers
+check certificate syntax and profile selection, without validating these
+source implications.
 
 ## Service receipt and carrier checks on 2026-12-12
 

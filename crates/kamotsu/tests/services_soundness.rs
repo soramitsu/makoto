@@ -187,6 +187,55 @@ fn s2_09_invariant_broken_then_restored() {
     open_exactly(pkg, &[open(Item::Is("reset"), "refinement", MAIN, marked(pkg, "refinement"))]);
 }
 
+/// The call domain is owed over the entire base type. A failure at a write
+/// must be detected even when the caller supplies a valid initial counter.
+#[test]
+fn called_and_bounded_struct_invariant_is_checked_at_each_site() {
+    const SOURCE: &str = r#"
+spec fn digit(n: u8) -> bool requires n <= 255 { n < 10 }
+struct Counter { n: u8 } invariant |c| digit(c.n) && forall |i in 0..c.n| i < 9
+fn reset(c: &mut Counter) { c.n = 9; }
+fn main() {
+    let mut c = Counter { n: 1 };
+    reset(&mut c);
+}
+"#;
+    let package = |source: &str| {
+        let dir = fixture_copy("s2_09_invariant_broken_then_restored");
+        // Keep the release check usable on hosts without the native linker.
+        let manifest = dir.path().join("Kamotsu.toml");
+        let settings = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(manifest, format!("{settings}\n[library]\nmodules = [\"counter\"]\n")).unwrap();
+        std::fs::rename(main_rs(dir.path()), dir.path().join("src/counter.mkt")).unwrap();
+        std::fs::write(dir.path().join("src/counter.mkt"), source).unwrap();
+        dir
+    };
+    let good = package(SOURCE);
+    let proved = accepted(good.path());
+    assert_eq!(proved.len(), 7, "{proved:?}");
+    let policy = write_policy(good.path(), &[], None);
+    released_and_verified(good.path(), "s2_09_invariant_broken_then_restored", policy);
+    for (from, to, expected) in [
+        ("n <= 255", "n < 255", "counter::Counter#d.spec_wf.1"),
+        ("c.n = 9", "c.n = 10", "counter::reset#s0.refinement.1"),
+        ("i < 9", "i < 8", "counter::reset#s0.refinement.1"),
+        ("n: 1 }", "n: 12 }", "counter::main#s1.refinement.1"),
+    ] {
+        let d = package(&SOURCE.replace(from, to));
+        let run = kamotsu_without_lean(d.path(), &["prove"]);
+        assert_eq!(run.code, 1, "{}", run.summary());
+        let all = goals(&run);
+        assert_eq!(all.len(), 7, "{all:?}");
+        let open: Vec<_> = all.iter().filter(|g| g.status != "proved").collect();
+        assert_eq!(open.len(), 1, "{from}: {all:?}");
+        assert_eq!(open[0].status, "open");
+        assert_eq!(open[0].id, expected);
+        let release = kamotsu_without_lean(d.path(), &["build", "--release", "--unreviewed"]);
+        assert!(release.code == 1 && release.has_error("K0301"), "{}", release.summary());
+        assert!(!d.path().join("target/release").exists());
+    }
+}
+
 #[test]
 fn s2_10_index_after_unchecked_push() {
     let d = fixture_copy("s2_10_index_after_unchecked_push");

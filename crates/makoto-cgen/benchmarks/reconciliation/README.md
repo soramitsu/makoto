@@ -62,6 +62,14 @@ The order codes are M for Makoto, C for Rust columns and R for Rust
 receipts. Divide each row's `rust_columns_ns` by `makoto_ns`, then take
 the median of those ratios. Keep the slow trials in the sample.
 
+On macOS and Linux, add `--thread-cpu` to measure how much CPU time
+the benchmark thread used during each of those same calls. The driver
+reads the fixture's thread clock just outside the elapsed timer and
+appends `makoto_cpu_ns`, `rust_columns_cpu_ns` and `rust_receipts_cpu_ns`
+to the CSV. The original columns and the `--require-faster` decision
+still use elapsed time. A gap between the two measurements can help
+explain a busy machine's results. Keep the two sets of ratios separate.
+
 ## Local measurement on 2026-12-12
 
 Apple M1 Ultra, macOS 27.2.1 arm64, Apple Clang 21.0.0 and rustc 1.97.1.
@@ -78,19 +86,29 @@ Parentheses give the trials in which Makoto was faster.
 | Services build `9f53de3c`, /4, heavy contention | 27.931 | 138.410 | 48.857 | 1.117× (35/60) | 1.207× (37/60) |
 | Services build `d17f9627`, /4 | 3.724 | 4.148 | 4.509 | 1.117× (90/120) | 1.188× (94/120) |
 | Services build `002da40a`, /4 | 3.703 | 4.144 | 4.375 | 1.121× (111/120) | 1.173× (112/120) |
+| Services build `e2ec7d29`, /4, heavy contention | 3.693 | 4.132 | 4.353 | 1.125× (97/120) | 1.170× (96/120) |
+| Services build `deed7c6f`, /4 | 3.663 | 4.123 | 4.374 | 1.125× (113/120) | 1.190× (114/120) |
 
-All eight runs verified 816/816 obligations, reproduced Core artifact
+All ten runs verified 816/816 obligations, reproduced Core artifact
 `c7b1f48b17bed92d01f68ca52aa4d2a1cfe19577696934aee1945c9a58c8933d`
 and passed 15,134,632 boundary and randomized self-checks. These checks
 include cases where the fixture expects the implementations to differ. For
 example, the Rust receipt port accepts some overflowing window totals that
-Makoto refuses. The seven runs with the loop guard emitted identical C with SHA-256
+Makoto refuses. The nine runs with the loop guard emitted identical C with SHA-256
 `3796e9c767b0fd813b1be6d2558822048300912886caa47d868e5c9d5c6c9232`.
-On all six /4 builds the rejection suite accepted the unchanged source and
+On all eight /4 builds the rejection suite accepted the unchanged source and
 rejected all 17 mutations at the expected proof obligations.
 
-The two 120-trial runs favored Makoto in 16 of 20 balanced groups on
-`d17f9627` and 19 of 20 on `002da40a` for each Rust comparison. On
+The 120-trial runs favored Makoto in 16 of 20 balanced groups on
+`d17f9627`, 19 of 20 on `002da40a`, 17 of 20 on `e2ec7d29` and all
+20 on `deed7c6f` for each Rust comparison. On `deed7c6f`, the six
+execution orders gave median paired speedups between 1.120× and
+1.129× against Rust columns. On `e2ec7d29` the six execution orders gave
+median paired speedups of 1.114× to 1.128× against Rust columns.
+We retained all trials, including 21 Makoto and 20 Rust column batches
+that took over 20 ms each. This run measures a single kernel on a busy
+host. The identical generated C provides no evidence of a code generation
+speedup between these builds. On
 `002da40a`, the median speedup over Rust columns was between 1.114×
 and 1.127× for each of the six possible execution orders. The 60
 trials on `9f53de3c` were particularly noisy. The

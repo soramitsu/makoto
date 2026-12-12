@@ -61,7 +61,7 @@ use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 mod profile_01;
-pub use profile_01::require_profile_01;
+pub use profile_01::{first_02_refinement_term, require_profile_01};
 
 #[cfg(test)]
 mod tests;
@@ -228,7 +228,6 @@ struct SpecCx<'a> {
     inside_old: bool,
     /// The type of `self`, in a refinement predicate.
     self_ty: Option<&'a Ty>,
-    quantifiers_ok: bool,
 }
 
 impl<'a> SpecCx<'a> {
@@ -245,7 +244,6 @@ impl<'a> SpecCx<'a> {
             old_ok: false,
             inside_old: false,
             self_ty: None,
-            quantifiers_ok: true,
         }
     }
 
@@ -1012,7 +1010,6 @@ impl<'p> V<'p> {
                 let item = r.name.to_string();
                 let mut cx = SpecCx::closed(&item);
                 cx.self_ty = Some(&r.base);
-                cx.quantifiers_ok = false;
                 let mut seen = BTreeSet::new();
                 self.spec(&cx, &r.pred, &mut Vec::new(), &mut seen);
                 self.expect_ty(&cx, &r.pred, &Ty::Bool, "refinement predicate");
@@ -1540,8 +1537,8 @@ impl<'p> V<'p> {
                 scope.pop();
             }
             SpecKind::Forall(bs, body) | SpecKind::Exists(bs, body) => {
-                if !cx.quantifiers_ok {
-                    self.spec_err(E_SPEC_CONTEXT, cx, e, "a quantifier where the expression must be quantifier-free".into());
+                if cx.self_ty.is_some() && bs.iter().any(|b| b.range.is_none()) {
+                    self.spec_err(E_SPEC_CONTEXT, cx, e, "an unbounded quantifier in a refinement predicate".into());
                 }
                 if bs.is_empty() {
                     self.spec_err(E_SPEC_TYPING, cx, e, "quantifier without binders".into());
@@ -2193,30 +2190,26 @@ impl<'p> V<'p> {
         let names: Vec<String> = p.lemmas.iter().map(|l| l.name.to_string()).collect();
         self.cycles("lemma", &lemma_edges, &names);
 
-        let spec_edges: Vec<BTreeSet<usize>> = p
-            .spec_fns
-            .iter()
-            .map(|f| {
-                let mut out = BTreeSet::new();
-                let mut collect = |e: &Spec| {
-                    crate::build::visit_spec(e, &mut |n| {
-                        if let SpecKind::Call(g, _) = &n.kind {
-                            out.insert(g.index());
-                        }
-                    })
-                };
-                for c in &f.requires {
-                    collect(&c.prop);
-                }
-                for m in &f.decreases {
-                    collect(m);
-                }
-                collect(&f.body);
-                out
-            })
-            .collect();
+        let spec_edges = crate::dependencies::spec_dependencies(p);
+        for (i, deps) in spec_edges.iter().enumerate() {
+            if deps.contains(&i) {
+                let f = &p.spec_fns[i];
+                self.err(E_CALL_GRAPH, f.span, format!("{}: cyclic specification dependency outside direct body recursion", f.name));
+            }
+        }
         let names: Vec<String> = p.spec_fns.iter().map(|f| f.name.to_string()).collect();
         self.cycles("spec function", &spec_edges, &names);
+
+        let predicates = crate::predicate_cycles::predicate_dependencies(p);
+        for (i, deps) in predicates.iter().enumerate() {
+            if deps.contains(&i) {
+                if let TypeDef::Refine(r) = &p.types[i] {
+                    self.err(E_CALL_GRAPH, r.span, format!("{}: a coercion re-enters its own refinement predicate", r.name));
+                }
+            }
+        }
+        let names: Vec<String> = p.types.iter().map(|t| t.name().to_string()).collect();
+        self.cycles("refinement predicate", &predicates, &names);
     }
 
     /// Report every cycle of length at least two (self-loops are direct self-recursion).

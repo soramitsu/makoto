@@ -1,0 +1,525 @@
+// Distinct keys commute. A later write to the same key replaces the earlier one.
+lemma insert_commute(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, v: Seq<u8>, x: Seq<u8>, y: Seq<u8>)
+    requires k != x
+    ensures m.insert(k, v).insert(x, y) == m.insert(x, y).insert(k, v)
+{}
+
+lemma insert_overwrite(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, v: Seq<u8>, old_v: Seq<u8>)
+    ensures m.insert(k, old_v).insert(k, v) == m.insert(k, v)
+{}
+
+// An append preserves the prefix and puts the new entry just after it.
+lemma prefix_after_push(xs: Seq<Entry>, e: Entry, i: int)
+    requires 0 <= i && i < xs.len()
+    ensures xs.push(e)[i] == xs[i]
+{}
+
+lemma last_after_push(xs: Seq<Entry>, e: Entry)
+    ensures xs.push(e).len() == xs.len() + 1
+    ensures xs.push(e)[xs.len()] == e
+{}
+
+/// Appending one entry does not change the fold on an earlier prefix.
+lemma fold_before_push(a: Vec<Entry>, c: Vec<Entry>, e: Entry, n: int, m: Map<Seq<u8>, Seq<u8>>)
+    requires c@ == a@.push(e)
+    requires 0 <= n && n <= a.len() && n <= c.len()
+    ensures include_entries(a, n, m) == include_entries(c, n, m)
+    decreases n
+{
+    if n == 0 {
+        include_zero(a, m);
+        include_zero(c, m);
+    } else {
+        fold_before_push(a, c, e, n - 1, m);
+        prefix_after_push(a@, e, n - 1);
+        assert c[n - 1] == a[n - 1];
+        include_step(a, m, n - 1);
+        include_step(c, m, n - 1);
+    }
+}
+
+/// Earlier keys retain both their placement and their uniqueness.
+lemma valid_before_push(a: Vec<Entry>, c: Vec<Entry>, e: Entry, n: int, b: int)
+    requires c@ == a@.push(e)
+    requires 0 <= n && n <= a.len() && n <= c.len()
+    requires chain_valid(a, n, b)
+    ensures chain_valid(c, n, b)
+    decreases n
+{
+    if n == 0 {
+        valid_zero(c, b);
+    } else {
+        valid_step(a, n, b);
+        valid_step(c, n, b);
+        prefix_after_push(a@, e, n - 1);
+        assert c[n - 1] == a[n - 1];
+        valid_before_push(a, c, e, n - 1, b);
+        fold_before_push(a, c, e, n - 1, Map::empty());
+    }
+}
+
+/// The final entry is new and belongs in this bucket.
+lemma pushed_chain(a: Vec<Entry>, c: Vec<Entry>, e: Entry, b: int, m: Map<Seq<u8>, Seq<u8>>)
+    requires c@ == a@.push(e)
+    requires chain_valid(a, a.len(), b)
+    requires hash_prefix(e.0@, e.0@.len()) == b
+    requires !include_entries(a, a.len(), Map::empty()).contains_key(e.0@)
+    ensures chain_valid(c, c.len(), b)
+    ensures include_entries(c, c.len(), m) == include_entries(a, a.len(), m).insert(e.0@, e.1@)
+{
+    last_after_push(a@, e);
+    assert c.len() == a.len() + 1;
+    assert c[a.len()] == e;
+    valid_before_push(a, c, e, a.len(), b);
+    fold_before_push(a, c, e, a.len(), Map::empty());
+    fold_before_push(a, c, e, a.len(), m);
+    valid_step(c, c.len(), b);
+    include_step(c, m, a.len());
+}
+
+/// A later bucket never overwrites this key. Its fold commutes with the insertion.
+lemma fold_other_insert(a: Vec<Entry>, n: int, b: int, m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, v: Seq<u8>)
+    requires 0 <= n && n <= a.len()
+    requires chain_valid(a, n, b)
+    requires hash_prefix(k, k.len()) != b
+    ensures include_entries(a, n, m.insert(k, v)) == include_entries(a, n, m).insert(k, v)
+    decreases n
+{
+    if n == 0 {
+        include_zero(a, m);
+        include_zero(a, m.insert(k, v));
+    } else {
+        valid_last(a, n - 1, b);
+        distinct_hash(k, a[n - 1].0@);
+        fold_other_insert(a, n - 1, b, m, k, v);
+        include_step(a, m, n - 1);
+        include_step(a, m.insert(k, v), n - 1);
+        insert_commute(include_entries(a, n - 1, m), k, v, a[n - 1].0@, a[n - 1].1@);
+    }
+}
+
+/// A non-selected chain retains every entry.
+lemma untouched_cell(xs: Seq<Vec<Entry>>, i: int, j: int, v: Vec<Entry>)
+    requires 0 <= i && i < xs.len()
+    requires 0 <= j && j < xs.len()
+    ensures i != j ==> xs.update(i, v)[j]@ == xs[j]@
+{
+    if i != j {
+        other_cell(xs, i, j, v);
+    }
+}
+
+// Earlier buckets fold into the original map. Later ones fold over the
+// selected bucket's insertion, which commutes with each of their writes.
+lemma untouched_chain(a: Vec<Entry>, c: Vec<Entry>, b: int, m: Map<Seq<u8>, Seq<u8>>)
+    requires c@ == a@
+    requires chain_valid(a, a.len(), b)
+    ensures chain_valid(c, c.len(), b)
+    ensures include_entries(c, c.len(), m) == include_entries(a, a.len(), m)
+{
+    valid_equal(a, c, a.len(), b);
+    fold_equal(a, c, m, a.len());
+}
+
+lemma later_chain(a: Vec<Entry>, c: Vec<Entry>, b: int, m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, v: Seq<u8>)
+    requires c@ == a@
+    requires chain_valid(a, a.len(), b)
+    requires hash_prefix(k, k.len()) != b
+    ensures chain_valid(c, c.len(), b)
+    ensures include_entries(c, c.len(), m.insert(k, v)) == include_entries(a, a.len(), m).insert(k, v)
+{
+    untouched_chain(a, c, b, m.insert(k, v));
+    fold_other_insert(a, a.len(), b, m, k, v);
+}
+
+/// Replay the four folds, inserting the new key in the selected bucket.
+lemma pushed_table(a: HashMap<String, Vec<u8>>, c: HashMap<String, Vec<u8>>, b: int, e: Entry)
+    requires valid(a)
+    requires 0 <= b && b < 4
+    requires hash_prefix(e.0@, e.0@.len()) == b
+    requires !include_entries(a.buckets[b], a.buckets[b].len(), Map::empty()).contains_key(e.0@)
+    requires c.buckets[b]@ == a.buckets[b]@.push(e)
+    requires b != 0 ==> c.buckets[0]@ == a.buckets[0]@
+    requires b != 1 ==> c.buckets[1]@ == a.buckets[1]@
+    requires b != 2 ==> c.buckets[2]@ == a.buckets[2]@
+    requires b != 3 ==> c.buckets[3]@ == a.buckets[3]@
+    ensures valid(c)
+    ensures c@ == a@.insert(e.0@, e.1@)
+{
+    let m0 = Map::empty::<Seq<u8>, Seq<u8>>();
+    let m1 = include_entries(a.buckets[0], a.buckets[0].len(), m0);
+    let m2 = include_entries(a.buckets[1], a.buckets[1].len(), m1);
+    let m3 = include_entries(a.buckets[2], a.buckets[2].len(), m2);
+    let m4 = include_entries(a.buckets[3], a.buckets[3].len(), m3);
+    assert a@ == m4;
+    if b == 0 {
+        pushed_chain(a.buckets[0], c.buckets[0], e, 0, m0);
+        later_chain(a.buckets[1], c.buckets[1], 1, m1, e.0@, e.1@);
+        later_chain(a.buckets[2], c.buckets[2], 2, m2, e.0@, e.1@);
+        later_chain(a.buckets[3], c.buckets[3], 3, m3, e.0@, e.1@);
+        assert valid(c);
+        assert c@ == a@.insert(e.0@, e.1@);
+    } else if b == 1 {
+        untouched_chain(a.buckets[0], c.buckets[0], 0, m0);
+        pushed_chain(a.buckets[1], c.buckets[1], e, 1, m1);
+        later_chain(a.buckets[2], c.buckets[2], 2, m2, e.0@, e.1@);
+        later_chain(a.buckets[3], c.buckets[3], 3, m3, e.0@, e.1@);
+        assert valid(c);
+        assert c@ == a@.insert(e.0@, e.1@);
+    } else if b == 2 {
+        untouched_chain(a.buckets[0], c.buckets[0], 0, m0);
+        untouched_chain(a.buckets[1], c.buckets[1], 1, m1);
+        pushed_chain(a.buckets[2], c.buckets[2], e, 2, m2);
+        later_chain(a.buckets[3], c.buckets[3], 3, m3, e.0@, e.1@);
+        assert valid(c);
+        assert c@ == a@.insert(e.0@, e.1@);
+    } else {
+        assert b == 3;
+        untouched_chain(a.buckets[0], c.buckets[0], 0, m0);
+        untouched_chain(a.buckets[1], c.buckets[1], 1, m1);
+        untouched_chain(a.buckets[2], c.buckets[2], 2, m2);
+        pushed_chain(a.buckets[3], c.buckets[3], e, 3, m3);
+        assert valid(c);
+        assert c@ == a@.insert(e.0@, e.1@);
+    }
+}
+
+// Projection rules for the inner write to a single entry of the chain.
+lemma same_entry(xs: Seq<Entry>, i: int, v: Entry)
+    requires 0 <= i && i < xs.len()
+    ensures xs.update(i, v)[i] == v
+    ensures xs.update(i, v).len() == xs.len()
+{}
+
+lemma other_entry(xs: Seq<Entry>, i: int, j: int, v: Entry)
+    requires 0 <= i && i < xs.len()
+    requires 0 <= j && j < xs.len()
+    requires i != j
+    ensures xs.update(i, v)[j] == xs[j]
+{}
+
+/// Replacing one value preserves validity and acts as insertion in every
+/// prefix containing the key. Shorter prefixes keep their original fold.
+lemma replaced_chain(a: Vec<Entry>, c: Vec<Entry>, i: int, n: int, b: int, m: Map<Seq<u8>, Seq<u8>>)
+    requires 0 <= i && i < a.len() && c.len() == a.len()
+    requires c@ == a@.update(i, c[i])
+    requires c[i].0@ == a[i].0@
+    requires 0 <= n && n <= a.len()
+    requires chain_valid(a, n, b)
+    ensures chain_valid(c, n, b)
+    ensures n <= i ==> include_entries(c, n, m) == include_entries(a, n, m)
+    ensures i < n ==> include_entries(c, n, m) == include_entries(a, n, m).insert(a[i].0@, c[i].1@)
+    decreases n
+{
+    if n == 0 {
+        valid_zero(c, b);
+        include_zero(a, m);
+        include_zero(c, m);
+    } else {
+        valid_last(a, n - 1, b);
+        valid_step(c, n, b);
+        let empty = Map::empty::<Seq<u8>, Seq<u8>>();
+        replaced_chain(a, c, i, n - 1, b, m);
+        replaced_chain(a, c, i, n - 1, b, empty);
+        include_step(a, m, n - 1);
+        include_step(c, m, n - 1);
+        if i == n - 1 {
+            assert include_entries(c, n - 1, m) == include_entries(a, n - 1, m);
+            assert include_entries(c, n - 1, empty) == include_entries(a, n - 1, empty);
+            insert_overwrite(include_entries(a, n - 1, m), a[i].0@, c[i].1@, a[i].1@);
+            assert chain_valid(c, n, b);
+            assert include_entries(c, n, m) == include_entries(a, n, m).insert(a[i].0@, c[i].1@);
+        } else {
+            other_entry(a@, i, n - 1, c[i]);
+            assert c[n - 1] == a[n - 1];
+            if i < n - 1 {
+                prefix_has(a, n - 1, i);
+                assert a[i].0@ != a[n - 1].0@;
+                let x = a[n - 1].0@;
+                let y = a[n - 1].1@;
+                assert include_entries(c, n - 1, m) == include_entries(a, n - 1, m).insert(a[i].0@, c[i].1@);
+                assert include_entries(c, n - 1, empty) == include_entries(a, n - 1, empty).insert(a[i].0@, c[i].1@);
+                insert_commute(include_entries(a, n - 1, m), a[i].0@, c[i].1@, x, y);
+                insert_unrelated(include_entries(a, n - 1, empty), a[i].0@, c[i].1@, x);
+                assert chain_valid(c, n, b);
+                assert include_entries(c, n, m) == include_entries(a, n, m).insert(a[i].0@, c[i].1@);
+            } else {
+                assert include_entries(c, n - 1, m) == include_entries(a, n - 1, m);
+                assert include_entries(c, n - 1, empty) == include_entries(a, n - 1, empty);
+                assert chain_valid(c, n, b);
+                assert include_entries(c, n, m) == include_entries(a, n, m);
+            }
+        }
+    }
+}
+
+/// Replay the four folds, replacing the value of an existing key.
+lemma replaced_table(a: HashMap<String, Vec<u8>>, c: HashMap<String, Vec<u8>>, b: int, i: int, k: Seq<u8>, v: Seq<u8>)
+    requires valid(a)
+    requires 0 <= b && b < 4
+    requires hash_prefix(k, k.len()) == b
+    requires 0 <= i && i < a.buckets[b].len() && c.buckets[b].len() == a.buckets[b].len()
+    requires a.buckets[b][i].0@ == k
+    requires c.buckets[b][i].0@ == k
+    requires c.buckets[b][i].1@ == v
+    requires c.buckets[b]@ == a.buckets[b]@.update(i, c.buckets[b][i])
+    requires b != 0 ==> c.buckets[0]@ == a.buckets[0]@
+    requires b != 1 ==> c.buckets[1]@ == a.buckets[1]@
+    requires b != 2 ==> c.buckets[2]@ == a.buckets[2]@
+    requires b != 3 ==> c.buckets[3]@ == a.buckets[3]@
+    ensures valid(c)
+    ensures c@ == a@.insert(k, v)
+{
+    let m0 = Map::empty::<Seq<u8>, Seq<u8>>();
+    let m1 = include_entries(a.buckets[0], a.buckets[0].len(), m0);
+    let m2 = include_entries(a.buckets[1], a.buckets[1].len(), m1);
+    let m3 = include_entries(a.buckets[2], a.buckets[2].len(), m2);
+    let m4 = include_entries(a.buckets[3], a.buckets[3].len(), m3);
+    assert a@ == m4;
+    if b == 0 {
+        replaced_chain(a.buckets[0], c.buckets[0], i, a.buckets[0].len(), 0, m0);
+        later_chain(a.buckets[1], c.buckets[1], 1, m1, k, v);
+        later_chain(a.buckets[2], c.buckets[2], 2, m2, k, v);
+        later_chain(a.buckets[3], c.buckets[3], 3, m3, k, v);
+        assert valid(c);
+        assert c@ == a@.insert(k, v);
+    } else if b == 1 {
+        untouched_chain(a.buckets[0], c.buckets[0], 0, m0);
+        replaced_chain(a.buckets[1], c.buckets[1], i, a.buckets[1].len(), 1, m1);
+        later_chain(a.buckets[2], c.buckets[2], 2, m2, k, v);
+        later_chain(a.buckets[3], c.buckets[3], 3, m3, k, v);
+        assert valid(c);
+        assert c@ == a@.insert(k, v);
+    } else if b == 2 {
+        untouched_chain(a.buckets[0], c.buckets[0], 0, m0);
+        untouched_chain(a.buckets[1], c.buckets[1], 1, m1);
+        replaced_chain(a.buckets[2], c.buckets[2], i, a.buckets[2].len(), 2, m2);
+        later_chain(a.buckets[3], c.buckets[3], 3, m3, k, v);
+        assert valid(c);
+        assert c@ == a@.insert(k, v);
+    } else {
+        assert b == 3;
+        untouched_chain(a.buckets[0], c.buckets[0], 0, m0);
+        untouched_chain(a.buckets[1], c.buckets[1], 1, m1);
+        untouched_chain(a.buckets[2], c.buckets[2], 2, m2);
+        replaced_chain(a.buckets[3], c.buckets[3], i, a.buckets[3].len(), 3, m3);
+        assert valid(c);
+        assert c@ == a@.insert(k, v);
+    }
+}
+
+/// Sequence lengths and positions used to splice out an entry.
+lemma sub_length(xs: Seq<Entry>, i: int, j: int)
+    requires 0 <= i && i <= j && j <= xs.len()
+    ensures xs.subrange(i, j).len() == j - i
+{}
+
+lemma sub_index(xs: Seq<Entry>, i: int, j: int, k: int)
+    requires 0 <= i && i <= k && k < j && j <= xs.len()
+    requires k - i < xs.subrange(i, j).len()
+    ensures xs.subrange(i, j)[k - i] == xs[k]
+{}
+
+lemma concat_length(xs: Seq<Entry>, ys: Seq<Entry>)
+    ensures xs.concat(ys).len() == xs.len() + ys.len()
+{}
+
+lemma concat_before(xs: Seq<Entry>, ys: Seq<Entry>, j: int)
+    requires 0 <= j && j < xs.len()
+    requires j < xs.concat(ys).len()
+    ensures xs.concat(ys)[j] == xs[j]
+{}
+
+lemma concat_after(xs: Seq<Entry>, ys: Seq<Entry>, j: int)
+    requires 0 <= j && j < ys.len()
+    requires j + xs.len() < xs.concat(ys).len()
+    ensures xs.concat(ys)[j + xs.len()] == ys[j]
+{}
+
+/// Removing the indexed element splices two disjoint ranges.
+lemma erase_length(xs: Seq<Entry>, i: int)
+    requires 0 <= i && i < xs.len()
+    ensures xs.subrange(0, i).concat(xs.subrange(i + 1, xs.len())).len() == xs.len() - 1
+{
+    sub_length(xs, 0, i);
+    sub_length(xs, i + 1, xs.len());
+    concat_length(xs.subrange(0, i), xs.subrange(i + 1, xs.len()));
+}
+
+lemma erase_before(xs: Seq<Entry>, i: int, j: int)
+    requires 0 <= j && j < i && i < xs.len()
+    requires j + 1 <= xs.subrange(0, i).concat(xs.subrange(i + 1, xs.len())).len()
+    ensures xs.subrange(0, i).concat(xs.subrange(i + 1, xs.len()))[j] == xs[j]
+{
+    sub_length(xs, 0, i);
+    sub_index(xs, 0, i, j);
+    concat_before(xs.subrange(0, i), xs.subrange(i + 1, xs.len()), j);
+}
+
+lemma erase_after(xs: Seq<Entry>, i: int, j: int)
+    requires 0 <= i && i < j && j < xs.len()
+    requires j <= xs.subrange(0, i).concat(xs.subrange(i + 1, xs.len())).len()
+    ensures xs.subrange(0, i).concat(xs.subrange(i + 1, xs.len()))[j - 1] == xs[j]
+{
+    sub_length(xs, 0, i);
+    sub_length(xs, i + 1, xs.len());
+    sub_index(xs, i + 1, xs.len(), j);
+    concat_after(xs.subrange(0, i), xs.subrange(i + 1, xs.len()), j - (i + 1));
+}
+
+lemma erase_absent(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, q: Seq<u8>)
+    requires k != q
+    requires !m.contains_key(q)
+    ensures !m.remove(k).contains_key(q)
+{}
+
+lemma remove_commute(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, v: Seq<u8>, q: Seq<u8>)
+    requires k != q
+    ensures m.insert(k, v).remove(q) == m.remove(q).insert(k, v)
+{}
+
+lemma remove_absent(m: Map<Seq<u8>, Seq<u8>>, q: Seq<u8>)
+    requires !m.contains_key(q)
+    ensures m.remove(q) == m
+{}
+
+lemma remove_override(m: Map<Seq<u8>, Seq<u8>>, q: Seq<u8>, v: Seq<u8>)
+    ensures m.insert(q, v).remove(q) == m.remove(q)
+{}
+
+lemma remove_new(m: Map<Seq<u8>, Seq<u8>>, q: Seq<u8>, v: Seq<u8>)
+    requires !m.contains_key(q)
+    ensures m.insert(q, v).remove(q) == m
+{
+    remove_override(m, q, v);
+    remove_absent(m, q);
+}
+
+/// For any base, deleting a key from a different bucket commutes with this fold.
+lemma fold_remove_other(a: Vec<Entry>, n: int, b: int, q: Seq<u8>, m: Map<Seq<u8>, Seq<u8>>)
+    requires 0 <= n && n <= a.len()
+    requires chain_valid(a, n, b)
+    requires hash_prefix(q, q.len()) != b
+    ensures include_entries(a, n, m).remove(q) == include_entries(a, n, m.remove(q))
+    decreases n
+{
+    if n == 0 {
+        include_zero(a, m);
+        include_zero(a, m.remove(q));
+    } else {
+        valid_last(a, n - 1, b);
+        distinct_hash(a[n - 1].0@, q);
+        fold_remove_other(a, n - 1, b, q, m);
+        include_step(a, m, n - 1);
+        include_step(a, m.remove(q), n - 1);
+        remove_commute(include_entries(a, n - 1, m), a[n - 1].0@, a[n - 1].1@, q);
+    }
+}
+
+/// Prefixes ending before the removed entry retain their contents and validity.
+lemma keep_prefix(a: Vec<Entry>, z: Vec<Entry>, n: int, i: int, b: int, m: Map<Seq<u8>, Seq<u8>>)
+    requires 0 <= n && n <= i && i < a.len() && n <= z.len()
+    requires z@ == a@.subrange(0, i).concat(a@.subrange(i + 1, a.len()))
+    requires chain_valid(a, n, b)
+    ensures chain_valid(z, n, b)
+    ensures include_entries(z, n, m) == include_entries(a, n, m)
+    decreases n
+{
+    if n == 0 {
+        valid_zero(z, b);
+        include_zero(a, m);
+        include_zero(z, m);
+    } else {
+        valid_last(a, n - 1, b);
+        valid_step(z, n, b);
+        erase_before(a@, i, n - 1);
+        keep_prefix(a, z, n - 1, i, b, m);
+        keep_prefix(a, z, n - 1, i, b, Map::empty());
+        include_step(a, m, n - 1);
+        include_step(z, m, n - 1);
+    }
+}
+
+/// At the removed entry a fresh insert cancels. Subsequent inserts are distinct.
+lemma erase_prefix(a: Vec<Entry>, z: Vec<Entry>, n: int, i: int, b: int, m: Map<Seq<u8>, Seq<u8>>)
+    requires 0 <= i && i < n && n <= a.len() && n - 1 <= z.len()
+    requires z@ == a@.subrange(0, i).concat(a@.subrange(i + 1, a.len()))
+    requires chain_valid(a, n, b)
+    requires !m.contains_key(a[i].0@)
+    ensures chain_valid(z, n - 1, b)
+    ensures include_entries(z, n - 1, m) == include_entries(a, n, m).remove(a[i].0@)
+    decreases n
+{
+    valid_last(a, n - 1, b);
+    include_step(a, m, n - 1);
+    if i == n - 1 {
+        keep_prefix(a, z, i, i, b, m);
+        lookup_missing(a, i, a[i].0@, m);
+        remove_new(include_entries(a, i, m), a[i].0@, a[i].1@);
+    } else {
+        prefix_has(a, n - 1, i);
+        assert a[n - 1].0@ != a[i].0@;
+        erase_after(a@, i, n - 1);
+        erase_prefix(a, z, n - 1, i, b, m);
+        empty_has_no_key(a[i].0@);
+        erase_prefix(a, z, n - 1, i, b, Map::empty());
+        erase_absent(include_entries(a, n - 1, Map::empty()), a[i].0@, a[n - 1].0@);
+        valid_step(z, n - 1, b);
+        include_step(z, m, n - 2);
+        remove_commute(include_entries(a, n - 1, m), a[n - 1].0@, a[n - 1].1@, a[i].0@);
+    }
+}
+
+/// Up to the selected chain, the old and new folds agree. Thereafter their
+/// only difference is the deleted key, which all remaining chains exclude.
+lemma erase_level(a: Vec<Entry>, z: Vec<Entry>, q: Seq<u8>, b: int, i: int, j: int,
+    m: Map<Seq<u8>, Seq<u8>>, x: Map<Seq<u8>, Seq<u8>>)
+    requires chain_valid(a, a.len(), j)
+    requires hash_prefix(q, q.len()) == b
+    requires b == j ==> (0 <= i && i < a.len() && a[i].0@ == q)
+    requires b == j ==> z@ == a@.subrange(0, i).concat(a@.subrange(i + 1, a.len()))
+    requires b != j ==> z == a
+    requires b >= j ==> (!m.contains_key(q) && x == m)
+    requires b < j ==> x == m.remove(q)
+    ensures chain_valid(z, z.len(), j)
+    ensures b > j ==> (!include_entries(a, a.len(), m).contains_key(q)
+        && include_entries(z, z.len(), x) == include_entries(a, a.len(), m))
+    ensures b <= j ==> include_entries(z, z.len(), x) == include_entries(a, a.len(), m).remove(q)
+{
+    if b == j {
+        erase_length(a@, i);
+        erase_prefix(a, z, a.len(), i, j, m);
+    } else {
+        if b < j {
+            fold_remove_other(a, a.len(), j, q, m);
+        } else {
+            lookup_other(a, a.len(), j, q, m);
+        }
+    }
+}
+
+lemma erase_table(a: HashMap<String, Vec<u8>>, z: HashMap<String, Vec<u8>>, q: Seq<u8>, b: int, i: int)
+    requires valid(a)
+    requires 0 <= b && b < 4 && hash_prefix(q, q.len()) == b
+    requires 0 <= i && i < a.buckets[b].len() && a.buckets[b][i].0@ == q
+    requires z.buckets[b]@ == a.buckets[b]@.subrange(0, i).concat(a.buckets[b]@.subrange(i + 1, a.buckets[b].len()))
+    requires z.buckets@ == a.buckets@.update(b, z.buckets[b])
+    ensures valid(z)
+    ensures z@ == a@.remove(q)
+{
+    if b != 0 { other_cell(a.buckets@, b, 0, z.buckets[b]); }
+    if b != 1 { other_cell(a.buckets@, b, 1, z.buckets[b]); }
+    if b != 2 { other_cell(a.buckets@, b, 2, z.buckets[b]); }
+    if b != 3 { other_cell(a.buckets@, b, 3, z.buckets[b]); }
+    empty_has_no_key(q);
+    erase_level(a.buckets[0], z.buckets[0], q, b, i, 0, Map::empty(), Map::empty());
+    let m0 = include_entries(a.buckets[0], a.buckets[0].len(), Map::empty());
+    let x0 = include_entries(z.buckets[0], z.buckets[0].len(), Map::empty());
+    erase_level(a.buckets[1], z.buckets[1], q, b, i, 1, m0, x0);
+    let m1 = include_entries(a.buckets[1], a.buckets[1].len(), m0);
+    let x1 = include_entries(z.buckets[1], z.buckets[1].len(), x0);
+    erase_level(a.buckets[2], z.buckets[2], q, b, i, 2, m1, x1);
+    let m2 = include_entries(a.buckets[2], a.buckets[2].len(), m1);
+    let x2 = include_entries(z.buckets[2], z.buckets[2].len(), x1);
+    erase_level(a.buckets[3], z.buckets[3], q, b, i, 3, m2, x2);
+}

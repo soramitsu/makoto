@@ -120,6 +120,34 @@ mod audit_decoder {
             record(format!("sequences({g})"));
             Ok(*g + 1000)
         }
+        pub(super) fn prepare_closed_store(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("closed_store({g})"));
+            Ok(*g + 1100)
+        }
+        pub(super) fn prepare_record_paths(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("record_paths({g})"));
+            Ok(*g + 1200)
+        }
+        pub(super) fn prepare_structural_wf(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("structural_wf({g})"));
+            Ok(*g + 1300)
+        }
+        pub(super) fn prepare_fold_step(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("fold_step({g})"));
+            Ok(*g + 1400)
+        }
+        pub(super) fn prepare_map_cancel(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("map_cancel({g})"));
+            Ok(*g + 1500)
+        }
+        pub(super) fn prepare_map_updates(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("map_updates({g})"));
+            Ok(*g + 1600)
+        }
+        pub(super) fn prepare_record_concat(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("record_concat({g})"));
+            Ok(*g + 1700)
+        }
         pub(super) fn prepare_guarded_data(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("data({g})"));
             Ok(*g + 600)

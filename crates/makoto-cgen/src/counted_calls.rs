@@ -79,7 +79,7 @@ impl Candidate {
 
 /// Count even ordinary callees as if they were fully inlined. A loop, recursive
 /// call or opaque operation anywhere in this expansion disqualifies the helper.
-fn charge(p: &Program, block: &[Stmt], budget: &mut usize) -> Option<()> {
+pub(super) fn charge(p: &Program, block: &[Stmt], budget: &mut usize) -> Option<()> {
     walk(block, &mut |s, _| {
         let cost = match &s.kind {
             StmtKind::Ghost(_) => return Some(()),

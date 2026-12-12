@@ -48,66 +48,6 @@ fn type_deps(p: &Program, t: &Ty, out: &mut BTreeSet<usize>, span: Span) -> R<()
     Ok(())
 }
 
-/// Spec functions a specification expression calls.
-fn spec_calls(e: &Spec, out: &mut BTreeSet<usize>) {
-    makoto_validate::build::visit_spec(e, &mut |n| {
-        if let SpecKind::Call(f, _) = &n.kind {
-            out.insert(f.index());
-        }
-        // Binder types can carry refinements whose predicates call spec functions; those are
-        // reached through `ty_spec_calls` by the caller for parameters only. Quantifier
-        // binders' `wf` is inline in the body, so trace it here as well.
-    });
-}
-
-/// Spec functions reachable from the refinement predicates of a type.
-fn ty_spec_calls(p: &Program, t: &Ty, out: &mut BTreeSet<usize>, seen: &mut BTreeSet<usize>) {
-    match t {
-        Ty::Refined(id) => {
-            if seen.insert(id.index()) {
-                if let Some(TypeDef::Refine(r)) = p.types.get(id.index()) {
-                    spec_calls(&r.pred, out);
-                    ty_spec_calls(p, &r.base, out, seen);
-                }
-            }
-        }
-        Ty::Struct(id) => {
-            if seen.insert(id.index()) {
-                if let Some(TypeDef::Struct(s)) = p.types.get(id.index()) {
-                    for f in &s.fields {
-                        ty_spec_calls(p, &f.ty, out, seen);
-                    }
-                }
-            }
-        }
-        Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) | Ty::MathSet(e) => ty_spec_calls(p, e, out, seen),
-        Ty::MathMap(k, v) => {
-            ty_spec_calls(p, k, out, seen);
-            ty_spec_calls(p, v, out, seen);
-        }
-        _ => {}
-    }
-}
-
-/// Quantifier, `let` and pattern binder types inside an expression.
-fn binder_types(e: &Spec, out: &mut Vec<Ty>) {
-    makoto_validate::build::visit_spec(e, &mut |n| match &n.kind {
-        SpecKind::Forall(bs, _) | SpecKind::Exists(bs, _) => out.extend(bs.iter().map(|b| b.ty.clone())),
-        SpecKind::Let(b, _, _) => out.push(b.ty.clone()),
-        SpecKind::Match(_, arms) => {
-            for a in arms {
-                if let SpecPattern::Some(Some(b)) = &a.pattern {
-                    out.push(b.ty.clone());
-                }
-                if let SpecPattern::Bind { binders, .. } = &a.pattern {
-                    out.extend(binders.iter().flatten().map(|b| b.ty.clone()));
-                }
-            }
-        }
-        _ => {}
-    });
-}
-
 /// The dependency-ready order with the smallest table index first (A1 §1).
 fn ready_order(n: usize, deps: &[BTreeSet<usize>], what: &str) -> R<Vec<usize>> {
     let mut done = vec![false; n];
@@ -125,6 +65,21 @@ fn ready_order(n: usize, deps: &[BTreeSet<usize>], what: &str) -> R<Vec<usize>> 
         }
     }
     Ok(order)
+}
+
+/// Validate the same dependency graph before emitting declarations and
+/// before exposing equations to the native checker. Direct decreasing calls
+/// have already been removed, so a self edge here must not be ignored.
+pub(crate) fn spec_order(p: &Program) -> R<Vec<usize>> {
+    let ns = p.spec_fns.len();
+    let sdeps = makoto_validate::dependencies::spec_dependencies(p);
+    for (i, deps) in sdeps.iter().enumerate() {
+        if deps.contains(&i) || deps.iter().any(|j| *j >= ns) {
+            return Err(Diagnostic::error(U_DEFS_ORDER, p.spec_fns[i].span,
+                format!("invalid spec function dependency of `{}`: a cycle or missing declaration", p.spec_fns[i].name)));
+        }
+    }
+    ready_order(ns, &sdeps, "spec functions")
 }
 
 /// The text of `MakotoPkg/Defs.lean`.
@@ -170,32 +125,7 @@ pub(crate) fn defs_text(p: &Program) -> R<String> {
     // A field predicate can mention constructors of other types. All carriers are now in scope.
     blocks.extend(helpers);
     // Phase 2: spec functions.
-    let ns = p.spec_fns.len();
-    let mut sdeps = vec![BTreeSet::new(); ns];
-    for (i, sf) in p.spec_fns.iter().enumerate() {
-        let d = &mut sdeps[i];
-        for c in &sf.requires {
-            spec_calls(&c.prop, d);
-        }
-        for m in &sf.decreases {
-            spec_calls(m, d);
-        }
-        spec_calls(&sf.body, d);
-        let mut seen = BTreeSet::new();
-        for prm in &sf.params {
-            if let Some(l) = sf.locals.get(prm.index()) {
-                ty_spec_calls(p, &l.ty, d, &mut seen);
-            }
-        }
-        ty_spec_calls(p, &sf.ret, d, &mut seen);
-        let mut tys = Vec::new();
-        binder_types(&sf.body, &mut tys);
-        for t in &tys {
-            ty_spec_calls(p, t, d, &mut seen);
-        }
-        d.retain(|x| *x < ns);
-    }
-    for i in ready_order(ns, &sdeps, "spec functions")? {
+    for i in spec_order(p)? {
         blocks.push(spec_fn_block(p, &p.spec_fns[i])?);
     }
     Ok(module(DEFS_PROLOGUE, &blocks, DEFS_FOOTER))
@@ -487,6 +417,96 @@ fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
 mod tests {
     use crate::{emit_with_jobs, enumerate_with, Rules};
     use makoto_front::{check_linked_package_as, LanguageProfile, Options};
+
+    #[test]
+    fn spec_dependencies_order_predicates_hidden_in_nested_payloads() {
+        use makoto_core::Ty;
+        use makoto_validate::build::*;
+
+        let mut b = ProgramBuilder::new("proofs");
+        let outer = b.reserve_spec_fn();
+        let helper = b.reserve_spec_fn();
+        let base = Ty::Struct(b.add_struct("main", "Cell", &[("ok", Ty::Bool)], false));
+        let pred = s_call(helper, vec![s_self(base.clone())], Ty::Bool);
+        let r = Ty::Refined(b.add_refine("main", "Checked", base.clone(), pred));
+        let payload = Ty::Box(Box::new(r));
+        let packet = Ty::Enum(b.add_payload_enum("main", "Packet", &[("Empty", vec![]), ("Data", vec![payload])]));
+        let nested = Ty::Shared(Box::new(Ty::Vec(Box::new(packet))));
+        let mut f = SpecFnBuilder::new("main", "outer", Ty::Bool);
+        let guard = s_forall(vec![f.binder("unused", nested)], s_bool(false));
+        b.define_spec_fn(outer, f.finish(None, guard));
+        let mut g = SpecFnBuilder::new("main", "helper", Ty::Bool);
+        g.param("cell", base);
+        b.define_spec_fn(helper, g.finish(None, s_bool(true)));
+        let mut p = b.finish();
+        makoto_validate::validate_partial(&p).unwrap();
+        let text = super::defs_text(&p).unwrap();
+        let (before, after) = text.split_once("def m_main.sf_outer ").unwrap();
+        assert!(before.contains("def m_main.sf_helper "));
+        assert!(after.contains("MakotoPkg.m_main.sf_helper"));
+        crate::DefinitionBodies::from_program(&p).unwrap();
+
+        // Without the predicate call the original index order wins the tie.
+        let makoto_core::TypeDef::Refine(def) = &mut p.types[1] else { unreachable!() };
+        def.pred = s_bool(true);
+        let text = super::defs_text(&p).unwrap();
+        assert!(text.split_once("def m_main.sf_helper ").unwrap().0.contains("def m_main.sf_outer "));
+    }
+
+    #[test]
+    fn spec_dependencies_follow_range_endpoints_in_a_recursive_domain() {
+        use makoto_core::{Ty, TypeDef};
+        use makoto_validate::build::*;
+
+        let mut b = ProgramBuilder::new("proofs");
+        let count = b.reserve_spec_fn();
+        let limit = b.add_spec_fn(SpecFnBuilder::new("main", "limit", Ty::MathInt).finish(None, s_int(3)));
+        let base = Ty::Struct(b.add_struct("main", "Cell", &[("ok", Ty::Bool)], false));
+        let bounded = |end| {
+            let i = Locals::default().range_binder("i", s_int(0), end);
+            s_forall(vec![i], s_field(s_self(base.clone()), 0, Ty::Bool))
+        };
+        let id = b.add_refine("main", "Checked", base.clone(), bounded(s_call(limit, vec![], Ty::MathInt)));
+        let mut f = SpecFnBuilder::new("main", "count", Ty::MathInt);
+        let cell = f.param("cell", Ty::Refined(id));
+        let n = f.param("n", Ty::MathInt);
+        let n = f.var(n);
+        f.decreases(n.clone());
+        let next = s_call(count, vec![f.var(cell), s_sub(n.clone(), s_int(1))], Ty::MathInt);
+        b.define_spec_fn(count, f.finish(Some(count), s_if(s_gt(n, s_int(0)), next, s_int(0))));
+        let mut p = b.finish();
+        makoto_validate::validate_partial(&p).unwrap();
+        let text = super::defs_text(&p).unwrap();
+        let (before, after) = text.split_once("def m_main.sf_count ").unwrap();
+        assert!(before.contains("def m_main.sf_limit "));
+        assert!(after.contains("MakotoPkg.m_main.sf_limit"));
+
+        // Only the range endpoint changes. This second self-call is in the
+        // input guard, outside the checked decrease of the recursive body.
+        let TypeDef::Refine(r) = &mut p.types[id.index()] else { unreachable!() };
+        let self_arg = s_coerce(s_self(base.clone()), Ty::Refined(id));
+        r.pred = bounded(s_call(count, vec![self_arg, s_int(0)], Ty::MathInt));
+        let errors = makoto_validate::validate_partial(&p).unwrap_err();
+        assert!(errors.iter().all(|d| d.code == makoto_validate::validate::E_CALL_GRAPH), "{errors:?}");
+        assert_eq!(super::defs_text(&p).unwrap_err().code, super::U_DEFS_ORDER);
+    }
+
+    #[test]
+    fn spec_dependencies_reject_a_hidden_self_edge_before_emission() {
+        use makoto_core::{IntTy, Ty};
+        use makoto_validate::build::*;
+
+        let mut b = ProgramBuilder::new("proofs");
+        let id = b.reserve_spec_fn();
+        let pred = s_call(id, vec![], Ty::Bool);
+        let r = Ty::Refined(b.add_refine("main", "Byte", Ty::Int(IntTy::U8), pred));
+        let mut f = SpecFnBuilder::new("main", "check", Ty::Bool);
+        let guard = s_forall(vec![f.binder("unused", r)], s_bool(false));
+        b.define_spec_fn(id, f.finish(None, guard));
+        let p = b.finish();
+        assert_eq!(super::defs_text(&p).unwrap_err().code, super::U_DEFS_ORDER);
+        assert_eq!(crate::DefinitionBodies::from_program(&p).unwrap_err().code, super::U_DEFS_ORDER);
+    }
 
     const CHAIN: &str = "
         struct Link { rank: u64, next: Option<Box<Link>> }

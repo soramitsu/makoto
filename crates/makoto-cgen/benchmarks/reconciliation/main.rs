@@ -17,6 +17,8 @@ mod corpus {
         (values[(values.len() - 1) / 2] + values[values.len() / 2]) * 0.5
     }
 
+    type Times = [Vec<f64>; 3];
+
     pub fn run(samples: usize) -> bool {
         check(600, 200_000);
 
@@ -51,7 +53,10 @@ mod corpus {
             rust_sums(&totals)
         };
         let arms: [&dyn Fn() -> Sums; 3] = [&makoto, &rust_columns, &rust_rows];
-        let mut times: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::with_capacity(samples));
+        let init = || std::array::from_fn(|_| Vec::with_capacity(samples));
+        let mut times: Times = init();
+        #[cfg(thread_cpu)]
+        let mut cpu: Times = init();
         // Each block of six trials uses every permutation, balancing both
         // position in the trial and the preceding implementation.
         let orders = [
@@ -64,13 +69,23 @@ mod corpus {
         ];
         for i in 0..samples + orders.len() {
             for arm in orders[i % orders.len()] {
+                #[cfg(thread_cpu)]
+                let before = timing::thread_ns();
                 let start = Instant::now();
                 let result = black_box(arms[arm]());
                 let ns = start.elapsed().as_nanos() as f64;
+                #[cfg(thread_cpu)]
+                let elapsed_cpu = {
+                    let after = timing::thread_ns();
+                    assert!(before > 0 && after > before, "thread CPU clock failed");
+                    after - before
+                };
                 assert_eq!(result, expected, "{}", NAMES[arm]);
                 if i >= orders.len() {
                     assert!(ns > 0.0, "clock did not advance");
                     times[arm].push(ns);
+                    #[cfg(thread_cpu)]
+                    cpu[arm].push(elapsed_cpu as f64);
                 }
             }
         }
@@ -78,16 +93,23 @@ mod corpus {
         // follows one complete cycle of warm-ups and starts at orders[0].
         if let Some(path) = std::env::args_os().nth(2) {
             let mut out = std::io::BufWriter::new(std::fs::File::create_new(path).unwrap());
-            writeln!(
+            write!(
                 out,
                 "trial,order,receipts,makoto_ns,rust_columns_ns,rust_receipts_ns"
             )
             .unwrap();
+            #[cfg(thread_cpu)]
+            write!(
+                out,
+                ",makoto_cpu_ns,rust_columns_cpu_ns,rust_receipts_cpu_ns"
+            )
+            .unwrap();
+            writeln!(out).unwrap();
             for i in 0..samples {
                 let order = orders[i % orders.len()]
                     .map(|j| ["M", "C", "R"][j])
                     .concat();
-                writeln!(
+                write!(
                     out,
                     "{},{order},{ROWS},{},{},{}",
                     i + 1,
@@ -96,26 +118,40 @@ mod corpus {
                     times[2][i]
                 )
                 .unwrap();
+                #[cfg(thread_cpu)]
+                write!(out, ",{},{},{}", cpu[0][i], cpu[1][i], cpu[2][i]).unwrap();
+                writeln!(out).unwrap();
             }
             out.flush().unwrap();
         }
         println!("{samples} samples x {ROWS} receipts, {CHUNK} rows per full chunk");
         println!("all seven totals agree: {expected:?}");
-        for (name, values) in NAMES.iter().zip(&times) {
+        let faster = summarize("wall", &times, orders.len());
+        #[cfg(thread_cpu)]
+        {
+            println!("Thread CPU time (diagnostic only)");
+            summarize("thread CPU", &cpu, orders.len());
+        }
+        faster
+    }
+
+    fn summarize(clock: &str, times: &Times, cycle_len: usize) -> bool {
+        let samples = times[0].len();
+        for (name, values) in NAMES.iter().zip(times) {
             println!(
-                "{name}: median {:.3} wall ns/receipt",
+                "{name}: median {:.3} {clock} ns/receipt",
                 median(values.clone()) / ROWS as f64
             );
         }
         let mut faster = false;
-        for arm in 1..arms.len() {
+        for arm in 1..times.len() {
             let ratios: Vec<_> = times[arm]
                 .iter()
                 .zip(&times[0])
                 .map(|(r, m)| r / m)
                 .collect();
             let wins = ratios.iter().filter(|ratio| **ratio > 1.0).count();
-            let cycles = ratios.chunks_exact(orders.len());
+            let cycles = ratios.chunks_exact(cycle_len);
             let cycle_count = cycles.len();
             let cycle_wins = cycles.filter(|cycle| median(cycle.to_vec()) > 1.0).count();
             let speedup = median(ratios);

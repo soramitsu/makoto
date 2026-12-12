@@ -113,8 +113,7 @@ pub const TYPE_CYCLE: &str = "E0402";
 pub const BAD_ARRAY_LENGTH: &str = "E0403";
 /// `#[derive(Copy)]` on a struct with a field that is not Copy.
 pub const BAD_DERIVE_COPY: &str = "E0404";
-/// A refinement predicate that is not a quantifier-free, call-free specification expression of
-/// type `bool` over `self` and constants.
+/// A forbidden call or quantifier in a refinement predicate (ch. 02 §6, §11.4).
 pub const BAD_REFINEMENT: &str = "E0405";
 
 // ---------------------------------------------------------------------------------------------

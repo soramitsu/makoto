@@ -383,7 +383,7 @@ mod std_link_tests {
         let source = b"use std::collections::HashMap;";
         let files = select_std(crate::compiler::STD_FILES, [source.as_slice()]);
         let paths: Vec<_> = files.iter().map(|(name, _)| *name).collect();
-        assert_eq!(paths, ["collections.mkt", "collections.spec.mkt", "string.mkt", "string.spec.mkt"]);
+        assert_eq!(paths, ["collections.mkt", "collections.proof.mkt", "collections.spec.mkt", "string.mkt", "string.proof.mkt", "string.spec.mkt"]);
         let mut closure = Closure::new();
         link_std(&files, "app", &[], &mut closure, &mut None).unwrap_or_else(|e| panic!("{}", messages(e)));
         let modules = &closure[crate::compiler::STD_NAME].modules;

@@ -3,6 +3,60 @@ use crate::build::*;
 
 const U8: Ty = Ty::Int(IntTy::U8);
 
+#[test]
+fn spec_dependencies_reject_a_refinement_in_its_own_call_argument() {
+    let mut b = ProgramBuilder::new("calls");
+    let positive = b.reserve_spec_fn();
+    let r = Ty::Refined(b.add_refine("main", "R", U8, s_bool(true)));
+    let mut f = SpecFnBuilder::new("main", "positive", Ty::Bool);
+    f.param("n", r.clone());
+    b.define_spec_fn(positive, f.finish(None, s_bool(true)));
+    let mut p = b.finish();
+    validate_partial(&p).unwrap();
+    let TypeDef::Refine(def) = &mut p.types[0] else { unreachable!() };
+    def.pred = s_call(positive, vec![s_coerce(s_self(U8), r)], Ty::Bool);
+    rejects(&p, E_CALL_GRAPH, "cyclic specification dependency");
+}
+
+#[test]
+fn spec_dependencies_distinguish_a_decreasing_call_from_a_hidden_self_call() {
+    let mut b = ProgramBuilder::new("calls");
+    let down = b.reserve_spec_fn();
+    let r = Ty::Refined(b.add_refine("main", "R", U8, s_bool(true)));
+    let mut f = SpecFnBuilder::new("main", "down", Ty::Bool);
+    let n = f.param("n", Ty::MathInt);
+    let n = f.var(n);
+    f.decreases(n.clone());
+    let step = s_call(down, vec![s_sub(n.clone(), s_int(1))], Ty::Bool);
+    let body = s_if(s_le(n, s_int(0)), s_bool(true), step);
+    b.define_spec_fn(down, f.finish(Some(down), body));
+    let mut p = b.finish();
+    let TypeDef::Refine(def) = &mut p.types[0] else { unreachable!() };
+    def.pred = s_call(down, vec![s_lift(s_self(U8))], Ty::Bool);
+    validate_partial(&p).unwrap();
+    // A typed guard applies R's predicate even though the binder is unused.
+    let guard = s_forall(vec![Binder { id: BoundId(0), name: "v".into(), ty: r, range: None }], s_bool(true));
+    p.spec_fns[down.index()].requires.push(Clause { prop: guard, origin: ClauseOrigin::Inline, span: Span::DUMMY });
+    rejects(&p, E_CALL_GRAPH, "cyclic specification dependency");
+}
+
+#[test]
+fn spec_dependencies_reject_indirect_cycles_through_a_coercion() {
+    let mut b = ProgramBuilder::new("calls");
+    let positive = b.reserve_spec_fn();
+    let r = Ty::Refined(b.add_refine("main", "R", U8, s_call(positive, vec![s_self(U8)], Ty::Bool)));
+    let mut f = SpecFnBuilder::new("main", "positive", Ty::Bool);
+    let n = f.param("n", U8);
+    let mut g = SpecFnBuilder::new("main", "test", Ty::Bool);
+    let x = g.param("x", U8);
+    let coerced = s_coerce(g.var(x), r);
+    let body = s_let(g.binder("unused", coerced.ty.clone()), coerced, s_bool(true));
+    let test = b.add_spec_fn(g.finish(None, body));
+    let body = s_call(test, vec![f.var(n)], Ty::Bool);
+    b.define_spec_fn(positive, f.finish(None, body));
+    rejects(&b.finish(), E_CALL_GRAPH, "spec function call cycle");
+}
+
 #[track_caller]
 fn rejects(program: &Program, code: &str, message: &str) {
     let diagnostics = validate_partial(program).expect_err("mutated Core was accepted");

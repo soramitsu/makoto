@@ -271,7 +271,7 @@ impl<'a> Env<'a> {
     }
 
     /// The predicate of refinement alias `idx` (type-table index), over `self` of the base
-    /// type: quantifier-free, call-free, closed apart from `self` and constants.
+    /// type. In 0.2 this closed expression may call spec functions and quantify over ranges.
     pub fn force_pred(&mut self, idx: usize) -> R<Spec> {
         match &self.types[idx].pred {
             Lazy::Done(p) => return Ok(p.clone()),
@@ -299,8 +299,8 @@ impl<'a> Env<'a> {
         };
         let r = base.and_then(|base| {
             let cx = self.types[idx].src.ctx();
+            let m = SMode { quant_ok: self.v02(), calls_ok: self.v02(), ..SMode::closed() };
             let mut icx = ItemCx::new(self, cx, Kind::Pred { self_ty: base, binder });
-            let m = SMode { quant_ok: false, calls_ok: false, ..SMode::closed() };
             icx.spec_bool(&pred.expr, m)
         });
         if matches!(self.types[idx].pred, Lazy::Failed) {
@@ -318,80 +318,97 @@ impl<'a> Env<'a> {
 /// Copy a refinement predicate with `self` replaced by `self_expr` and every binder renamed
 /// to a fresh one of the item.
 fn instantiate(icx: &mut ItemCx, e: &Spec, self_expr: &Spec, map: &mut BTreeMap<BoundId, BoundId>) -> Spec {
-    let go = |x: &Spec, map: &mut BTreeMap<BoundId, BoundId>, icx: &mut ItemCx| -> Box<Spec> { Box::new(instantiate(icx, x, self_expr, map)) };
-    let kind = match &e.kind {
-        SpecKind::SelfValue => {
-            let mut s = self_expr.clone();
-            s.span = e.span;
-            return s;
-        }
-        SpecKind::Bound(b) => SpecKind::Bound(*map.get(b).unwrap_or(b)),
-        SpecKind::Old(x) => SpecKind::Old(go(x, map, icx)),
-        SpecKind::Lift(x) => SpecKind::Lift(go(x, map, icx)),
-        SpecKind::Coerce(x) => SpecKind::Coerce(go(x, map, icx)),
-        SpecKind::Not(x) => SpecKind::Not(go(x, map, icx)),
-        SpecKind::Neg(x) => SpecKind::Neg(go(x, map, icx)),
-        SpecKind::Binary(op, a, b) => SpecKind::Binary(*op, go(a, map, icx), go(b, map, icx)),
-        SpecKind::Machine(op, t, xs) => SpecKind::Machine(*op, *t, xs.iter().map(|x| instantiate(icx, x, self_expr, map)).collect()),
-        SpecKind::Field(x, i) => SpecKind::Field(go(x, map, icx), *i),
-        SpecKind::View(x) => SpecKind::View(go(x, map, icx)),
-        SpecKind::SeqLen(x) => SpecKind::SeqLen(go(x, map, icx)),
-        SpecKind::SeqIndex(a, b) => SpecKind::SeqIndex(go(a, map, icx), go(b, map, icx)),
-        SpecKind::SeqUpdate(a, b, c) => SpecKind::SeqUpdate(go(a, map, icx), go(b, map, icx), go(c, map, icx)),
-        SpecKind::SeqSubrange(a, b, c) => SpecKind::SeqSubrange(go(a, map, icx), go(b, map, icx), go(c, map, icx)),
-        SpecKind::SeqPush(a, b) => SpecKind::SeqPush(go(a, map, icx), go(b, map, icx)),
-        SpecKind::SeqConcat(a, b) => SpecKind::SeqConcat(go(a, map, icx), go(b, map, icx)),
-        SpecKind::SeqLit(xs) => SpecKind::SeqLit(xs.iter().map(|x| instantiate(icx, x, self_expr, map)).collect()),
-        SpecKind::Call(f, xs) => SpecKind::Call(*f, xs.iter().map(|x| instantiate(icx, x, self_expr, map)).collect()),
-        SpecKind::If(a, b, c) => SpecKind::If(go(a, map, icx), go(b, map, icx), go(c, map, icx)),
-        SpecKind::Match(s, arms) => {
-            let s2 = go(s, map, icx);
-            let arms = arms
-                .iter()
-                .map(|a| {
-                    let pattern = match &a.pattern {
-                        SpecPattern::Some(Some(b)) => {
-                            let nb = icx.binder(&b.name, b.ty.clone());
-                            map.insert(b.id, nb.id);
-                            SpecPattern::Some(Some(nb))
-                        }
-                        p => p.clone(),
-                    };
-                    SpecArm { pattern, body: instantiate(icx, &a.body, self_expr, map) }
-                })
-                .collect();
-            SpecKind::Match(s2, arms)
-        }
-        SpecKind::Let(b, v, body) => {
-            let v2 = go(v, map, icx);
-            let nb = icx.binder(&b.name, b.ty.clone());
-            map.insert(b.id, nb.id);
-            SpecKind::Let(nb, v2, go(body, map, icx))
-        }
-        SpecKind::Forall(bs, body) | SpecKind::Exists(bs, body) => {
-            let mut nbs = Vec::new();
-            for b in bs {
-                let range = b.range.as_ref().map(|r| Box::new((instantiate(icx, &r.0, self_expr, map), instantiate(icx, &r.1, self_expr, map))));
-                let mut nb = icx.binder(&b.name, b.ty.clone());
-                nb.range = range;
-                map.insert(b.id, nb.id);
-                nbs.push(nb);
+    // Bindings are local to one let body, match arm or quantifier. A range can
+    // use preceding binders, but the binder it introduces is not yet in scope.
+    fn scoped<'a>(
+        icx: &mut ItemCx,
+        binders: impl IntoIterator<Item = &'a mut Binder>,
+        body: &mut Spec,
+        self_expr: &Spec,
+        map: &mut BTreeMap<BoundId, BoundId>,
+    ) {
+        let mut saved = Vec::new();
+        for b in binders {
+            if let Some(range) = &mut b.range {
+                visit(icx, &mut range.0, self_expr, map);
+                visit(icx, &mut range.1, self_expr, map);
             }
-            let body = go(body, map, icx);
-            if matches!(e.kind, SpecKind::Forall(..)) {
-                SpecKind::Forall(nbs, body)
+            let old = b.id;
+            b.id = icx.binder(&b.name, b.ty.clone()).id;
+            saved.push((old, map.insert(old, b.id)));
+        }
+        visit(icx, body, self_expr, map);
+        for (old, previous) in saved.into_iter().rev() {
+            if let Some(id) = previous {
+                map.insert(old, id);
             } else {
-                SpecKind::Exists(nbs, body)
+                map.remove(&old);
             }
         }
-        SpecKind::Struct(id, xs) => SpecKind::Struct(*id, xs.iter().map(|x| instantiate(icx, x, self_expr, map)).collect()),
-        SpecKind::Array(xs) => SpecKind::Array(xs.iter().map(|x| instantiate(icx, x, self_expr, map)).collect()),
-        SpecKind::Repeat(x, n) => SpecKind::Repeat(go(x, map, icx), *n),
-        SpecKind::Some(x) => SpecKind::Some(go(x, map, icx)),
-        other => other.clone(),
-    };
-    Spec::new(kind, e.ty.clone(), e.span)
+    }
+
+    fn visit(icx: &mut ItemCx, e: &mut Spec, self_expr: &Spec, map: &mut BTreeMap<BoundId, BoundId>) {
+        use SpecKind as K;
+        let mut child = |x: &mut Spec| visit(icx, x, self_expr, map);
+        match &mut e.kind {
+            K::SelfValue => {
+                // The replacement belongs to the receiving item. Never subject
+                // its variables to the predicate's renaming.
+                let span = e.span;
+                *e = self_expr.clone();
+                e.span = span;
+            }
+            K::Bound(b) => {
+                if let Some(id) = map.get(b) {
+                    *b = *id;
+                }
+            }
+            K::Old(x) | K::Lift(x) | K::Coerce(x) | K::Not(x) | K::Neg(x)
+            | K::Field(x, _) | K::View(x) | K::SeqLen(x) | K::Repeat(x, _) | K::Some(x)
+            | K::MapDom(x) | K::SetLen(x) | K::Tag(x) | K::Capacity(x) => child(x),
+            K::Binary(_, a, b) | K::SeqIndex(a, b) | K::SeqPush(a, b) | K::SeqConcat(a, b)
+            | K::MapRemove(a, b) | K::MapGet(a, b) | K::SetInsert(a, b) | K::SetRemove(a, b)
+            | K::SetContains(a, b) => {
+                child(a);
+                child(b);
+            }
+            K::SeqUpdate(a, b, c) | K::SeqSubrange(a, b, c) | K::If(a, b, c) | K::MapInsert(a, b, c) => {
+                child(a);
+                child(b);
+                child(c);
+            }
+            K::Machine(_, _, xs) | K::SeqLit(xs) | K::Call(_, xs) | K::Struct(_, xs)
+            | K::Array(xs) | K::Variant(_, _, xs) => xs.iter_mut().for_each(child),
+            K::Let(b, value, body) => {
+                child(value);
+                scoped(icx, std::iter::once(b), body, self_expr, map);
+            }
+            K::Forall(bs, body) | K::Exists(bs, body) => scoped(icx, bs, body, self_expr, map),
+            K::Match(scrutinee, arms) => {
+                child(scrutinee);
+                for arm in arms {
+                    match &mut arm.pattern {
+                        SpecPattern::Some(b) => scoped(icx, b, &mut arm.body, self_expr, map),
+                        SpecPattern::Bind { binders, .. } => {
+                            scoped(icx, binders.iter_mut().flatten(), &mut arm.body, self_expr, map);
+                        }
+                        SpecPattern::None | SpecPattern::Variant(_) | SpecPattern::Int(_)
+                        | SpecPattern::Bool(_) | SpecPattern::Wildcard => visit(icx, &mut arm.body, self_expr, map),
+                    }
+                }
+            }
+            K::Local(_) | K::Result | K::Int(_) | K::Bool(_) | K::Unit | K::IntMin(_) | K::IntMax(_)
+            | K::SeqEmpty | K::None | K::MapEmpty | K::SetEmpty => {}
+        }
+    }
+
+    let mut copy = e.clone();
+    visit(icx, &mut copy, self_expr, map);
+    copy
 }
+
+#[cfg(test)]
+mod instantiate_tests;
 
 /// The clauses expanded from a refined type `ty` for the value `value` (a parameter or
 /// `result`): one per named refinement of `ty`'s chain, from the base outward, each the

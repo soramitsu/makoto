@@ -34,8 +34,16 @@ fn linked_store_checks_the_prefix_folds_and_the_refined_history_measure() {
             include_bytes!("../../../../examples/0.2/kvstore/src/main.mkt").as_slice(),
         ),
         (
+            "src/main.proof.mkt",
+            include_bytes!("../../../../examples/0.2/kvstore/src/main.proof.mkt"),
+        ),
+        (
             "src/kvstore.mkt",
             include_bytes!("../../../../examples/0.2/kvstore/src/kvstore.mkt"),
+        ),
+        (
+            "src/kvstore.proof.mkt",
+            include_bytes!("../../../../examples/0.2/kvstore/src/kvstore.proof.mkt"),
         ),
         (
             "src/kvstore.spec.mkt",
@@ -46,10 +54,18 @@ fn linked_store_checks_the_prefix_folds_and_the_refined_history_measure() {
             include_bytes!("../../../../std/collections/src/collections.mkt"),
         ),
         (
+            "src/collections.proof.mkt",
+            include_bytes!("../../../../std/collections/src/collections.proof.mkt"),
+        ),
+        (
             "src/collections.spec.mkt",
             include_bytes!("../../../../std/collections/src/collections.spec.mkt"),
         ),
         ("src/string.mkt", include_bytes!("../../../../std/text/src/string.mkt")),
+        (
+            "src/string.proof.mkt",
+            include_bytes!("../../../../std/text/src/string.proof.mkt"),
+        ),
         (
             "src/string.spec.mkt",
             include_bytes!("../../../../std/text/src/string.spec.mkt"),
@@ -59,6 +75,26 @@ fn linked_store_checks_the_prefix_folds_and_the_refined_history_measure() {
     admission(&p, "collections", "include_entries", None);
     admission(&p, "collections", "chain_valid", None);
     admission(&p, "kvstore", "replay", None);
+
+    // The store is enumerated before the collection folds that define its
+    // view. Their guarded equations must be available across modules.
+    let defs = DefinitionBodies::from_program(&p).unwrap();
+    let goals = crate::enumerate_with(&p, crate::Rules::V2).unwrap();
+    for item in [
+        "kvstore::view",
+        "kvstore::restore",
+        "kvstore::replay",
+        "kvstore::origin",
+        "collections::include_entries",
+        "collections::singleton_table",
+    ] {
+        let id = format!("{item}#d.refinement.1");
+        let goal = &goals.list.iter().find(|o| o.id == id).unwrap().goal;
+        assert!(defs.structural_result(goal), "{id}");
+        let mut changed = goal.clone();
+        changed.claim = crate::term::not(changed.claim);
+        assert!(!defs.structural_result(&changed), "{id}");
+    }
 }
 
 fn countdown(extra: &str, guard: &str, measure: &str, reason: Option<&str>) {

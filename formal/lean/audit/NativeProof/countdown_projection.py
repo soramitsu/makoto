@@ -12,7 +12,7 @@ from source_mutations import check_mutations
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 OUTPUT = HERE / "CountdownProjectionSource.lean"
-SHAPE = "54865e1c54847f1f18e5f5e2e22688d264744722e95b299217529d62fe08a731"
+SHAPE = "37d7f5c106cdca9d91d132636652d112dafee68ec36013f1f038370b054ee65f"
 # Both source and emitted walks pin assess. The linked-fold recognizer has
 # its own tests. Here we check that it is called only after ordinary measure
 # selection fails, and only its success can admit a singleton call measure.
@@ -20,10 +20,11 @@ LINKED_DISPATCH_MUTATIONS = [
     ("let Some(measure) = measure(f) else", "let Some(measure) = measure(f).filter(|_| false) else"),
     ("[Spec { kind: SpecKind::Call(..), .. }]", "[Spec { kind: SpecKind::Call(..), .. }, ..]"),
     ("[Spec { kind: SpecKind::Call(..), .. }]", "[_]"),
-    ("&& linked::recognize", "|| linked::recognize"),
-    ("linked::recognize(p, f, &definition(p, f)?)?.is_some()", "true"),
-    ("linked::recognize(p, f, &definition(p, f)?)?.is_some()",
-     "linked::recognize(p, f, &definition(p, f)?)?.is_none()"),
+    ("&& linked::admit", "|| linked::admit"),
+    ("linked::admit(p, f)?", "true"),
+    ("linked::admit(p, f)?", "!linked::admit(p, f)?"),
+    ("linked::admit(p, f)?", "linked::admit(p, f).unwrap_or(true)"),
+    ("linked::admit(p, f)?", "linked::recognize(p, f, &definition(p, f)?)?.is_some()"),
     ("return Ok(Err(MEASURE));\n    };", "return Ok(Ok(()));\n    };"),
 ]
 CASES = [

@@ -43,6 +43,13 @@ let records=cert.profile==RECORD_CASES && version==Version::V4 && cert.prepared;
 let finite=cert.profile==FINITE_COLLECTIONS && version==Version::V4 && cert.prepared;
 let equality=cert.profile==CONSTRUCTOR_EQUALITY && version==Version::V4 && cert.prepared;
 let sequences=cert.profile==RECORD_SEQUENCES && version==Version::V4 && cert.prepared;
+let closed_store=cert.profile==CLOSED_STORE && version==Version::V4 && cert.prepared;
+let record_paths=cert.profile==RECORD_PATHS && version==Version::V4 && cert.prepared;
+let structural_wf=cert.profile==STRUCTURAL_WF && version==Version::V4 && cert.prepared;
+let fold_step=cert.profile==FOLD_STEP && version==Version::V4 && cert.prepared;
+let map_cancel=cert.profile==MAP_CANCEL && version==Version::V4 && cert.prepared;
+let map_updates=cert.profile==MAP_UPDATES && version==Version::V4 && cert.prepared;
+let record_concat=cert.profile==RECORD_CONCAT && version==Version::V4 && cert.prepared;
 if IDENTITY {return Err(FAIL.into(),);}
 if cert.encode()?!=bytes {return Err(FAIL.into());}
 if cert.prepared && version!=Version::V4 {return Err(FAIL.into());}
@@ -73,6 +80,27 @@ let goal=if halves {
  &prepared_goal
 } else if sequences {
  prepared_goal=linear4::prepare_sequences(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if closed_store {
+ prepared_goal=linear4::prepare_closed_store(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if record_paths {
+ prepared_goal=linear4::prepare_record_paths(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if structural_wf {
+ prepared_goal=linear4::prepare_structural_wf(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if fold_step {
+ prepared_goal=linear4::prepare_fold_step(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if map_cancel {
+ prepared_goal=linear4::prepare_map_cancel(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if map_updates {
+ prepared_goal=linear4::prepare_map_updates(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if record_concat {
+ prepared_goal=linear4::prepare_record_concat(&obligation.goal,definitions)?;
  &prepared_goal
 } else if cert.prepared {
  prepared_goal=linear4::prepare(&obligation.goal,definitions)?;
@@ -195,7 +223,7 @@ def extract(source, derivation):
     if not binding:
         raise ValueError("unrecognized certificate profile dispatch")
     identity = binding[0][3:-1].strip()
-    known = {"(!halves&&!push&&!host&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
+    known = {"(!halves&&!push&&!host&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
              "cert.id!=obligation.id":"id", "cert.goal!=g.bundle.goal_names[i].digest":"goal"}
     keys = [known["".join(tokens(term))] for term in identity.split("||")]
     if keys != ["profile", "base", "id", "goal"]:
@@ -221,7 +249,14 @@ def extract(source, derivation):
                       ("CLOSED_CONSTRUCTOR", identity_rules.CLOSED_CONSTRUCTOR), ("GUARDED_DATA", identity_rules.GUARDED_DATA),
                       ("RECORD_CASES", identity_rules.RECORD_CASES), ("FINITE_COLLECTIONS", identity_rules.FINITE_COLLECTIONS),
                       ("CONSTRUCTOR_EQUALITY", identity_rules.CONSTRUCTOR_EQUALITY),
-                      ("RECORD_SEQUENCES", identity_rules.RECORD_SEQUENCES)):
+                      ("RECORD_SEQUENCES", identity_rules.RECORD_SEQUENCES),
+                      ("CLOSED_STORE", identity_rules.CLOSED_STORE),
+                      ("RECORD_PATHS", identity_rules.RECORD_PATHS),
+                      ("STRUCTURAL_WF", identity_rules.STRUCTURAL_WF),
+                      ("FOLD_STEP", identity_rules.FOLD_STEP),
+                      ("MAP_CANCEL", identity_rules.MAP_CANCEL),
+                      ("MAP_UPDATES", identity_rules.MAP_UPDATES),
+                      ("RECORD_CONCAT", identity_rules.RECORD_CONCAT)):
         line = f'const {key}: &str = "{text}";'
         if source.count(line) != 1:
             raise ValueError(f"unexpected {key} profile")
@@ -275,6 +310,13 @@ def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
     lean += f'def finiteCollections : String := "{identity_rules.FINITE_COLLECTIONS}"\n'
     lean += f'def constructorEquality : String := "{identity_rules.CONSTRUCTOR_EQUALITY}"\n'
     lean += f'def recordSequences : String := "{identity_rules.RECORD_SEQUENCES}"\n'
+    lean += f'def closedStore : String := "{identity_rules.CLOSED_STORE}"\n'
+    lean += f'def recordPaths : String := "{identity_rules.RECORD_PATHS}"\n'
+    lean += f'def structuralWf : String := "{identity_rules.STRUCTURAL_WF}"\n'
+    lean += f'def foldStep : String := "{identity_rules.FOLD_STEP}"\n'
+    lean += f'def mapCancel : String := "{identity_rules.MAP_CANCEL}"\n'
+    lean += f'def mapUpdates : String := "{identity_rules.MAP_UPDATES}"\n'
+    lean += f'def recordConcat : String := "{identity_rules.RECORD_CONCAT}"\n'
     lean += f'def guardedData : String := "{identity_rules.GUARDED_DATA}"\n'
     lean += f'def closedConstructor : String := "{identity_rules.CLOSED_CONSTRUCTOR}"\n'
 
@@ -492,7 +534,14 @@ def services_cases(names, tags):
               ("records", identity_rules.RECORD_CASES, 817),
               ("finite", identity_rules.FINITE_COLLECTIONS, 717),
               ("equality", identity_rules.CONSTRUCTOR_EQUALITY, 917),
-              ("sequences", identity_rules.RECORD_SEQUENCES, 1017)]
+              ("sequences", identity_rules.RECORD_SEQUENCES, 1017),
+              ("closed_store", identity_rules.CLOSED_STORE, 1117),
+              ("record_paths", identity_rules.RECORD_PATHS, 1217),
+              ("structural_wf", identity_rules.STRUCTURAL_WF, 1317),
+              ("fold_step", identity_rules.FOLD_STEP, 1417),
+              ("map_cancel", identity_rules.MAP_CANCEL, 1517),
+              ("map_updates", identity_rules.MAP_UPDATES, 1617),
+              ("record_concat", identity_rules.RECORD_CONCAT, 1717)]
     for key, profile, goal in routes:
         route = dict(profile=profile, prepared=True)
         start = f"{key}(17);"
@@ -555,6 +604,36 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_sequences(&obligation.goal, definitions)?", "obligation.goal", "v4-sequences-unprepared-weight"),
         ("linear4::prepare_sequences(", "linear4::prepare_records(", "v4-sequences-with-records"),
         ("linear4::prepare_sequences(", "linear4::prepare_equality(", "v4-sequences-with-equality"),
+        ("CLOSED_STORE && version == Version::V4 && cert.prepared", "CLOSED_STORE && version == Version::V4", "v4-closed_store-no-flag"),
+        ("linear4::prepare_closed_store(&obligation.goal, definitions)?", "obligation.goal", "v4-closed_store-unprepared-weight"),
+        ("linear4::prepare_closed_store(", "linear4::prepare_records(", "v4-closed_store-with-records"),
+        ("linear4::prepare_closed_store(", "linear4::prepare_equality(", "v4-closed_store-with-equality"),
+        ("RECORD_PATHS && version == Version::V4 && cert.prepared", "RECORD_PATHS && version == Version::V4", "v4-record_paths-no-flag"),
+        ("linear4::prepare_record_paths(&obligation.goal, definitions)?", "obligation.goal", "v4-record_paths-unprepared-weight"),
+        ("linear4::prepare_record_paths(", "linear4::prepare_records(", "v4-record_paths-with-records"),
+        ("linear4::prepare_record_paths(", "linear4::prepare_equality(", "v4-record_paths-with-equality"),
+        ("STRUCTURAL_WF && version == Version::V4 && cert.prepared", "STRUCTURAL_WF && version == Version::V4", "v4-structural_wf-no-flag"),
+        ("linear4::prepare_structural_wf(&obligation.goal, definitions)?", "obligation.goal", "v4-structural_wf-unprepared-weight"),
+        ("linear4::prepare_structural_wf(", "linear4::prepare_records(", "v4-structural_wf-with-records"),
+        ("linear4::prepare_structural_wf(", "linear4::prepare_equality(", "v4-structural_wf-with-equality"),
+        ("FOLD_STEP && version == Version::V4 && cert.prepared", "FOLD_STEP && version == Version::V4", "v4-fold_step-no-flag"),
+        ("linear4::prepare_fold_step(&obligation.goal, definitions)?", "obligation.goal", "v4-fold_step-unprepared-weight"),
+        ("linear4::prepare_fold_step(", "linear4::prepare_structural_wf(", "v4-fold_step-with-structural_wf"),
+        ("linear4::prepare_fold_step(", "linear4::prepare_map_cancel(", "v4-fold_step-with-map_cancel"),
+        ("MAP_CANCEL && version == Version::V4 && cert.prepared", "MAP_CANCEL && version == Version::V4", "v4-map_cancel-no-flag"),
+        ("linear4::prepare_map_cancel(&obligation.goal, definitions)?", "obligation.goal", "v4-map_cancel-unprepared-weight"),
+        ("linear4::prepare_map_cancel(", "linear4::prepare_structural_wf(", "v4-map_cancel-with-structural_wf"),
+        ("linear4::prepare_map_cancel(", "linear4::prepare_fold_step(", "v4-map_cancel-with-fold_step"),
+        ("linear4::prepare_map_cancel(", "linear4::prepare_map_updates(", "v4-map_cancel-with-map_updates"),
+        ("MAP_UPDATES && version == Version::V4 && cert.prepared", "MAP_UPDATES && version == Version::V4", "v4-map_updates-no-flag"),
+        ("linear4::prepare_map_updates(&obligation.goal, definitions)?", "obligation.goal", "v4-map_updates-unprepared-weight"),
+        ("linear4::prepare_map_updates(", "linear4::prepare_map_cancel(", "v4-map_updates-with-map_cancel"),
+        ("linear4::prepare_map_updates(", "linear4::prepare_fold_step(", "v4-map_updates-with-fold_step"),
+        ("linear4::prepare_map_updates(", "linear4::prepare_record_concat(", "v4-map_updates-with-record_concat"),
+        ("RECORD_CONCAT && version == Version::V4 && cert.prepared", "RECORD_CONCAT && version == Version::V4", "v4-record_concat-no-flag"),
+        ("linear4::prepare_record_concat(&obligation.goal, definitions)?", "obligation.goal", "v4-record_concat-unprepared-weight"),
+        ("linear4::prepare_record_concat(", "linear4::prepare_map_updates(", "v4-record_concat-with-map_updates"),
+        ("linear4::prepare_record_concat(", "linear4::prepare_map_cancel(", "v4-record_concat-with-map_cancel"),
         ("linear4::prepare_records(&obligation.goal, definitions)?", "obligation.goal", "v4-records-unprepared-weight"),
         ("linear4::prepare_collections(&obligation.goal, definitions)?", "obligation.goal", "v4-finite-unprepared-weight"),
         ("linear4::prepare_records(", "linear4::prepare_constructor(", "v4-records-with-constructor"),
@@ -570,7 +649,7 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_host(&obligation.goal, definitions)?", "obligation.goal", "v4-host-unprepared-weight"),
         ("linear4::prepare_push(", "linear4::prepare_contiguous(", "v4-push-with-contiguous"),
         ("linear4::prepare_host(", "linear4::prepare_push(", "v4-host-with-push"),
-        ("(!halves && !push && !host && !constructor && !data && !records && !finite && !equality && !sequences && cert.profile != version.profile())", "false", "v4-v3"),
+        ("(!halves && !push && !host && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())", "false", "v4-v3"),
         ("if cert.prepared && version != Version::V4", "if false && cert.prepared && version != Version::V4", "v3-prepared"),
         ("linear4::prepare_contiguous(&obligation.goal, definitions)?", "obligation.goal", "v4-contiguous-unprepared-weight"),
         ("linear4::prepare(&obligation.goal, definitions)?", "obligation.goal", "v4-prepare-unprepared-weight"),
