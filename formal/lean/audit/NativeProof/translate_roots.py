@@ -54,7 +54,7 @@ def extract(text):
                       "end NativeProof.TranslateRootsSource", ""])
 
 
-DIGEST = "0018a3de336535b89adeafa0b92554f9cf933db748c1a8d3794f76bee5fab85f"
+DIGEST = "61f329dc94198cf4b61dfc7bd5495be658a844d74fb2b264d307815458f068fe"
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

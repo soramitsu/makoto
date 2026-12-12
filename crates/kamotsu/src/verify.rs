@@ -201,6 +201,15 @@ fn select_sources(ctx: &Ctx, presented: &Ofuda, ofuda_path: &Path, expected: Opt
     }
 }
 
+pub(crate) fn read_policy(path: &Path) -> Result<Policy, (SourceMap, Diagnostics)> {
+    let text = read_input(path).and_then(|bytes| String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+        .map_err(|e| (SourceMap::new(), prove::one(codes::IO, format!("cannot read the verifier policy {}: {e}", path.display()))))?;
+    let mut map = SourceMap::new();
+    let file = map.add(path.display().to_string(), text.clone());
+    ofuda::parse_policy(&text, file, PolicyRole::Verifier).map_err(|d| (map, d))
+}
+
 /// Run the eight steps. Every reason found is reported through the context's reporter.
 pub fn verify(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: Option<&Path>, options: &VerifyOptions) -> Outcome3 {
     verify_expected(ctx, ofuda_path, artifact_path, policy_path, options, None)
@@ -212,26 +221,12 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     let mut refusals = Refusals { ctx, map: SourceMap::new(), count: 0, first_step: None };
 
     // The verifier policy (before anything else: a bad policy is not a verdict).
-    let verifier_policy = match policy_path {
-        None => Policy::strict(),
-        Some(p) => {
-            let text = match read_input(p) {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-                Err(e) => {
-                    refusals.refuse(6, Diagnostic::error(codes::IO, Span::DUMMY, format!("cannot read the verifier policy {}: {e}", p.display())));
-                    return refusals.refused().unwrap_or(Outcome3::Inconclusive);
-                }
-            };
-            let mut map = SourceMap::new();
-            let file = map.add(p.display().to_string(), text.clone());
-            match ofuda::parse_policy(&text, file, PolicyRole::Verifier) {
-                Ok(pol) => pol,
-                Err(d) => {
-                    refusals.map = map;
-                    refusals.all(6, &d);
-                    return refusals.refused().unwrap_or(Outcome3::Inconclusive);
-                }
-            }
+    let verifier_policy = match policy_path.map(read_policy).transpose() {
+        Ok(p) => p.unwrap_or_else(Policy::strict),
+        Err((map, diagnostics)) => {
+            refusals.map = map;
+            refusals.all(6, &diagnostics);
+            return refusals.refused().unwrap_or(Outcome3::Inconclusive);
         }
     };
 
@@ -402,9 +397,17 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
                 .with_note(format!("presented:   {}", presented.package_policy.digest)),
         );
     }
+    let signed = match crate::review::pin(ctx, &pkg).and_then(|_| crate::review::verify(ctx, &pkg, Some(&verifier_policy))) {
+        Ok(signed) => signed,
+        Err(d) => {
+            refusals.refuse(6, d);
+            return refusals.refused().unwrap_or(Outcome3::Inconclusive);
+        }
+    };
     let pending = certify::facts(&pkg, Rebuild::NotPerformed);
     let evaluate = |facts: &ofuda::Facts, o: &ofuda::Ofuda| -> [Verdict; 3] {
-        [ofuda::evaluate_floor(o, facts), certify::package_verdict(&pkg, o, facts), ofuda::evaluate(&verifier_policy, o, facts)]
+        [ofuda::evaluate_floor(o, facts), certify::reviewed_package_verdict(&pkg, o, facts, &signed),
+            ofuda::policy::evaluate_reviewed(&verifier_policy, o, facts, &signed)]
     };
     // The native fields are not regenerated yet: evaluate the source-checkable predicates on
     // the regenerated certificate with the presented native record.
@@ -431,7 +434,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
         Ok(verified) => verified,
         Err(open) => {
             refusals.all(6, &open.diagnostics);
-            return Outcome3::Refused { step: 6 };
+            return refusals.refused().unwrap_or(Outcome3::Inconclusive);
         }
     };
 
@@ -524,7 +527,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     );
     r.record(
         "verify",
-        json!({ "outcome": "accepted", "ofuda": ofuda_digest.to_string(), "artifact": presented.artifact.digest.to_string(), "policy": verifier_policy.digest().to_string() }),
+        json!({ "outcome": "accepted", "reviewed": !signed.is_empty(), "ofuda": ofuda_digest.to_string(), "artifact": presented.artifact.digest.to_string(), "policy": verifier_policy.digest().to_string() }),
     );
     triple
 }

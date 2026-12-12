@@ -98,6 +98,7 @@ fn record(b: &mut ProgramBuilder, i: Intrinsic, args: &[Ty]) -> FnId {
         effects: i.effect().into_iter().collect(),
         body: None,
         intrinsic: Some(i),
+        trait_contract: None,
         partial: false,
         span: Span::DUMMY,
     })
@@ -872,6 +873,63 @@ fn sum_bytes(b: &mut ProgramBuilder) -> FnId {
 }
 
 #[test]
+fn services_program_hoists_slice_checks_only_for_ordinary_scalar_helpers() {
+    let source = r#"
+        fn credit(total: &mut u8, amount: u8) -> bool {
+            total += amount;
+            amount != 0
+        }
+        fn settle(rows: &[u8], end: usize) -> u8 {
+            let mut i = 0usize;
+            let mut total = 0u8;
+            while i < end decreases end - i {
+                let ok = credit(&mut total, rows[i]);
+                if !ok { return total; }
+                i += 1;
+            }
+            total
+        }
+        fn main() -> u8 {
+            let n = 3u128;
+            let rows = [1u8, 2u8, 3u8];
+            settle(&rows, n as usize)
+        }
+    "#;
+    let program = |src: &str| {
+        makoto_front::check_linked_package_as(
+            makoto_front::LanguageProfile::V0_2,
+            &[("src/main.mkt", src.as_bytes())],
+            &makoto_front::Options {
+                package: "settle".into(),
+                granted: None,
+            },
+            &[],
+        )
+        .unwrap()
+        .program
+    };
+    let p = program(source);
+    assert!(crate::profile::uses_02(&p));
+    for mode in [Mode::Checked, Mode::Release] {
+        let (c, stderr) = check(&p, mode, &[], 6, "");
+        assert!(super::implementation(&c, &p, "settle").contains("if (v1 <= v0->len)"));
+        assert!(stderr.is_empty(), "{stderr}");
+    }
+    let short = program(&source.replace("3u128", "4u128"));
+    let (_, stderr) = check(&short, Mode::Checked, &[], 101, "");
+    assert!(stderr.contains(".bounds.1"), "{stderr}");
+    // An unproved caller takes the same defined release fallback as before.
+    let (_, stderr) = check(&short, Mode::Release, &[], 7, "");
+    assert!(stderr.is_empty(), "{stderr}");
+
+    let labelled = program(&source.replace("if !ok { return total; }", "if !ok { break; }"));
+    let (c, _) = check(&labelled, Mode::Checked, &[], 6, "");
+    let body = super::implementation(&c, &labelled, "settle");
+    assert!(body.contains("goto mk_break_"));
+    assert!(!body.contains("if (v1 <= v0->len)"));
+}
+
+#[test]
 fn ranges_lend_subslices_of_arrays_and_vectors() {
     use HeapOp::*;
     let mut b = ProgramBuilder::new("ranges");
@@ -963,12 +1021,13 @@ fn constant_loans_read_one_copy_in_read_only_data() {
     let print_bytes = b.add_fn(intrinsic_func(Intrinsic::PrintBytes));
     b.add_const("main", "K", Ty::Array(bx(u8t()), 4), s_int_array(IntTy::U8, &[1, 2, 3, 4]));
     b.add_const("main", "HI", Ty::Array(bx(u8t()), 3), s_int_array(IntTy::U8, &[104, 105, 10]));
+    b.add_const("main", "EMPTY", Ty::Array(bx(u8t()), 0), s_int_array(IntTy::U8, &[]));
     let mut f = FnBuilder::new("main", "main", Ty::Unit);
     f.uses(Effect::Io);
     let x = f.local("x", u64t());
     let y = f.local("y", u64t());
     let body = [
-        vec![call(Some(x), sum, vec![Arg::Const(0)])],
+        vec![call(None, print_bytes, vec![Arg::Const(2)]), call(Some(x), sum, vec![Arg::Const(0)])],
         put(x),
         vec![call(None, print_bytes, vec![Arg::Const(1)]), call(Some(y), sum, vec![Arg::Const(0)])],
         put(y),
@@ -978,6 +1037,7 @@ fn constant_loans_read_one_copy_in_read_only_data() {
     let program = b.finish();
     both(&program, &[], "10\nhi\n10\n");
     let c = emit(&program, Mode::Release);
+    assert!(!c.contains("mk_const2"), "{c}");
     assert_eq!(c.matches("static const mk_a4_uint8_t mk_const0 =").count(), 1, "{c}");
 }
 

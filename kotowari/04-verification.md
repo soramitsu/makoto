@@ -1156,6 +1156,22 @@ Every heap, host and synchronisation intrinsic is a callee with a trusted contra
 - `box_try_new(x)` and `shared_try_new(x)` yield `cr` with `cr = Some(y) ⇒ y = x`. No
   assumption says the result is `Some`.
 
+**Environment observations.** `vec_env_copy` requires `env`. It measures the
+required size and copies complete NUL-terminated `name=value` records into an
+existing byte vector if capacity permits. The operation introduces a fresh
+post-state. Neither this call nor `os_env_get` contributes an equality between
+two live host observations.
+
+For `env_lookup(image, name, out)`, Ukehi adds
+`cr = Makoto.V2.Env.lookup(image, name)` at the input versions of the two byte
+sequences. This opaque function models only the returned length or error.
+The output loan keeps its length and has no content equation. Ukehi also
+recognises a checked wrapper whose entire Core body forwards one byte-vector
+field of a shared receiver, the whole name and the whole output loan to that
+intrinsic and returns its result unchanged. This is how `Snapshot::get`
+obtains the same equation. The primitive's return convention and the
+translation of those inputs remain trusted.
+
 `Drop` raises nothing and adds nothing. The dropped local simply has no later version.
 `Unbox` is §9.3. Allocation failure is an ordinary outcome of these contracts. No fact
 ever states that an allocation succeeded unless the program tested for it.

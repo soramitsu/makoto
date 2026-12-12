@@ -132,7 +132,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     }
 
     /// `S(a, …)` for a tuple struct.
-    pub(crate) fn exec_tuple_struct(&mut self, id: TypeId, c: &ast::Call, span: Span) -> Ex {
+    pub(crate) fn tuple_struct_signature(&mut self, id: TypeId, c: &ast::Call, span: Span) -> R<(String, Vec<Ty>)> {
         let fields = self.env.struct_fields(id);
         let positional = !fields.is_empty() && fields.iter().enumerate().all(|(k, f)| f.name == k.to_string());
         let name = self.env.ty_str(&Ty::Struct(id));
@@ -144,7 +144,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             self.err(codes::PRIVATE_FIELD, span, format!("`{name}` has private fields and cannot be constructed outside its module"));
             return Err(());
         }
-        let tys: Vec<Ty> = fields.into_iter().map(|f| f.ty).collect();
+        Ok((name, fields.into_iter().map(|f| f.ty).collect()))
+    }
+
+    pub(crate) fn exec_tuple_struct(&mut self, id: TypeId, c: &ast::Call, span: Span) -> Ex {
+        let (name, tys) = self.tuple_struct_signature(id, c, span)?;
         let Some(ops) = self.value_args(&name, &c.args, &tys, span)? else { return Ok(None) };
         Ok(Some(Val { lo: Lo::Rv(Rvalue::Struct { ty: id, fields: ops }), ty: Ty::Struct(id) }))
     }
@@ -197,9 +201,14 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             return Err(());
         };
         let base = self.env.strip(&rt);
-        let found = match &base {
-            Ty::Struct(id) | Ty::Enum(id) => self.env.methods.get(&(*id, mc.method.name.clone())).copied(),
-            _ => None,
+        if let Ty::Vec(elem) = &base {
+            if matches!(mc.method.name.as_str(), "try_push" | "try_reserve" | "capacity" | "push_within_capacity" | "pop") {
+                return self.vec_method(mc, elem, span, pos);
+            }
+        }
+        let found = match self.env.trait_receiver(&base) {
+            Some(id) => self.env.resolve_method(self.cx, id, &mc.method)?,
+            None => None,
         };
         let Some(fi) = found else {
             let t = self.env.ty_str(&rt);
@@ -238,7 +247,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         if self.env.fns[fi].module == self.cx.module {
             return Ok(());
         }
-        let public = self.env.fns[fi].head().0.item.vis.is_pub();
+        let public = self.env.def_public(crate::env::Def::Fn(fi));
         if !public {
             let n = self.env.fns[fi].name.clone();
             self.err(codes::PRIVATE_ITEM, span, format!("method `{n}` is private to its module"));
@@ -250,14 +259,17 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     /// `e?` (ch. 01 §8.4): on `Ok(x)` or `Some(x)` the value `x`; on `Err(y)` a return of
     /// `Err(y)`, on `None` a return of `None`. The error types must be equal (the reflexive
     /// `From` impl; other `From` impls come with traits, plan lane L3).
-    pub(crate) fn exec_try(&mut self, x: &ast::Expr, span: Span) -> Ex {
+    pub(crate) fn exec_try(&mut self, x: &ast::Expr, span: Span, pos: Pos2) -> Ex {
         let ret = self.fn_ret();
         let hint = match (self.env.result_parts(&ret), &ret) {
             (Some((_, e)), _) => self.result_hint_for(x, e),
             (None, Ty::Option(_)) => None,
             _ => None,
         };
-        let Some(v) = self.exec(x, hint.as_ref(), Pos2::Nested)? else { return Ok(None) };
+        // A top-level `let x = f(&mut a)?;` first completes the entire
+        // call and its write-back, then branches on the returned value.
+        // An inner `?` in a larger expression keeps its nested position.
+        let Some(v) = self.exec(x, hint.as_ref(), pos)? else { return Ok(None) };
         let vt = self.env.strip(&v.ty);
         let t = self.temp(v.ty.clone(), x.span);
         let rv = Self::rv_of(v);
@@ -290,7 +302,6 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     }
                     let r = this.temp(ret.clone(), span);
                     this.emit(StmtKind::Let { dst: r, rv: Rvalue::Variant { ty: ret_id, index: 1, fields: vec![y] } }, span);
-                    crate::drops::before_return(this, span);
                     let o = this.copy_or_move(r);
                     this.emit(StmtKind::Return { value: Some(o) }, span);
                     this.reachable = false;
@@ -313,7 +324,6 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 let (none_block, _, ()) = self.sub_block(|this| {
                     let r = this.temp(ret.clone(), span);
                     this.emit(StmtKind::Let { dst: r, rv: Rvalue::None }, span);
-                    crate::drops::before_return(this, span);
                     let o = this.copy_or_move(r);
                     this.emit(StmtKind::Return { value: Some(o) }, span);
                     this.reachable = false;

@@ -9,6 +9,22 @@ python3 libraries/checkout.py
 python3 libraries/checkout.py --check
 ```
 
+For the Norito release closure, export the pinned objects into a new directory.
+The export reads the three Git revisions even when a linked checkout has local
+edits. It verifies each upstream SHA-256, applies the catalog's pinned SHA-2
+example patch, checks the resulting tree digest, then publishes the directory.
+The original checkouts keep their upstream commits and working files.
+
+```sh
+python3 libraries/checkout.py --export-release norito /tmp/norito-release
+kamotsu --package /tmp/norito-release/norito proof-coverage
+kamotsu --package /tmp/norito-release/norito review
+```
+
+Use the [review and release procedure](../docs/specification-review.md) on this
+export. Its 2,810 obligations include the new examples. The unmodified upstream
+tree has 2,804 obligations and lacks both examples for `sha2::compress`.
+
 Declare a library in the consuming package's `Kamotsu.toml`. The path is relative to that manifest. For example, the Norito example uses this dependency.
 
 ```toml

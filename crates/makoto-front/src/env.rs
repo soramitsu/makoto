@@ -30,8 +30,20 @@ pub(crate) const INTRINSIC_NAMES: [(&str, Intrinsic); 6] = [
     ("read_byte", Intrinsic::ReadByte),
 ];
 
-pub(crate) fn intrinsic_by_name(name: &str) -> Option<Intrinsic> {
-    INTRINSIC_NAMES.iter().find(|(n, _)| *n == name).map(|(_, i)| *i).or_else(|| makoto_core::HostOp::named(name).map(Intrinsic::Host))
+pub(crate) fn intrinsic_by_name(name: &str, services: bool) -> Option<Intrinsic> {
+    if let Some((_, i)) = INTRINSIC_NAMES.iter().find(|(n, _)| *n == name) {
+        return Some(*i);
+    }
+    if !services {
+        return makoto_core::HostOp::named(name).map(Intrinsic::Host);
+    }
+    match name {
+        "print_bytes" => Some(Intrinsic::PrintBytes),
+        "eprint_bytes" => Some(Intrinsic::EprintBytes),
+        _ => makoto_core::HostOp::named_02(name).map(Intrinsic::Host)
+            .or_else(|| makoto_core::HeapOp::named(name).map(Intrinsic::Heap))
+            .or_else(|| makoto_core::SyncOp::named(name).map(Intrinsic::Sync)),
+    }
 }
 
 /// Where a name is being resolved: the module and the role of the file the reference is in.
@@ -41,12 +53,17 @@ pub(crate) struct Ctx {
     pub role: FileRole,
     /// [0.2] The inherent `impl` block the reference is in (index in `Env::impls`).
     pub imp: Option<usize>,
+    /// Concrete substitution in the monomorphisation worklist, if any.
+    pub instance: Option<usize>,
+    /// Generic record whose fields are being resolved, if any.
+    pub record: Option<usize>,
 }
 
 /// A definition in a module namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Def {
     Fn(usize),
+    Trait(usize),
     SpecFn(usize),
     Lemma(usize),
     Type(usize),
@@ -85,11 +102,13 @@ pub(crate) struct Src<'a> {
     pub item: &'a Item,
     /// [0.2] The inherent `impl` block that contains the item (index in `Env::impls`).
     pub imp: Option<usize>,
+    /// Concrete substitution in the monomorphisation worklist, if any.
+    pub instance: Option<usize>,
 }
 
 impl Src<'_> {
     pub fn ctx(&self) -> Ctx {
-        Ctx { module: self.module, role: self.role, imp: self.imp }
+        Ctx { module: self.module, role: self.role, imp: self.imp, instance: self.instance, record: None }
     }
 }
 
@@ -130,6 +149,8 @@ pub(crate) struct FnSig {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParamSig {
+    /// An immutable UTF-8 loan has a byte-slice carrier and a stricter entry type.
+    pub utf8: bool,
     pub name: String,
     pub span: Span,
     /// For a reference parameter, the referent type.
@@ -182,6 +203,8 @@ pub(crate) struct LemmaRec<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum TypeSrc<'a> {
     Struct(&'a ast::StructItem),
+    /// Public type of an invariant struct. Only the private representation has fields.
+    Invariant { base: TypeId, predicate: &'a ast::StructInvariant },
     Enum(&'a ast::EnumItem),
     Alias(&'a ast::TypeAliasItem),
 }
@@ -205,6 +228,18 @@ pub(crate) struct TypeRec<'a> {
     pub resolved: Lazy<Resolved>,
     /// The refinement predicate (refinement aliases only).
     pub pred: Lazy<Spec>,
+}
+
+impl TypeRec<'_> {
+    /// The hidden representation of an invariant has a Core declaration but no
+    /// entry in the source namespace. Only the refinement has source visibility.
+    pub fn hidden_fields(&self) -> bool {
+        matches!(self.kind, TypeSrc::Struct(s) if s.invariant.is_some())
+    }
+
+    pub fn public(&self) -> bool {
+        self.src.item.vis.is_pub() && !self.hidden_fields()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +274,8 @@ pub(crate) struct VariantInfo {
 /// deterministic (ch. 03 §6.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SynthType {
+    /// The prelude's nominal, fieldless allocation error.
+    AllocError,
     /// A tuple type `(A, B, …)`: a struct with origin `Tuple` and fields `0`, `1`, ….
     Tuple(Vec<Ty>),
     /// `Result<T, E>` (`Ok(T)`, `Err(E)`): an enum with origin `Instance`. Built in until the
@@ -269,10 +306,17 @@ pub(crate) struct Env<'a> {
     pub diags: Diagnostics,
     /// While positive, diagnostics are dropped (probing resolution for type inference).
     pub quiet: u32,
-    pub optional_intrinsics: Vec<Intrinsic>,
+    /// The first source use supplies a location for any generated spec
+    /// declaration. Only the operation and type arguments identify a record.
+    pub optional_intrinsics: Vec<(Intrinsic, Vec<Ty>, Span)>,
     pub ns: Vec<BTreeMap<String, NsEntry>>,
     /// Module names to ids.
     pub module_ids: BTreeMap<String, ModId>,
+    /// Modules of the checked toolchain library, also addressable with a
+    /// `std::` qualifier. Their canonical Core and interface names stay flat.
+    std_modules: BTreeSet<String>,
+    pub traits: crate::traits::Traits<'a>,
+    pub mono: crate::mono::Mono,
     pub fns: Vec<FnRec<'a>>,
     pub spec_fns: Vec<SpecFnRec<'a>>,
     pub lemmas: Vec<LemmaRec<'a>>,
@@ -295,6 +339,11 @@ pub(crate) struct Env<'a> {
     /// [0.2] Inherent methods per Core type id of a source-defined struct or enum: method name
     /// to index in `fns` (ch. 01 §8.5).
     pub methods: BTreeMap<(TypeId, String), usize>,
+    /// The inherent specification view of a nominal type (ch. 02 §11.1).
+    pub views: BTreeMap<TypeId, usize>,
+    /// Generated lock function -> the enclosing with_lock call. Callback
+    /// functions follow their owners in the worklist.
+    pub lock_callbacks: BTreeMap<usize, Span>,
     /// [0.2] Inherent `impl` blocks, in collection order.
     pub impls: Vec<ImplRec<'a>>,
     /// [0.2] Per function record: the inherent `impl` block it is a method of.
@@ -357,12 +406,17 @@ impl<'a> Env<'a> {
         id.index().checked_sub(self.core_types.len()).and_then(|k| self.synth.get(k))
     }
 
-    pub fn optional_id(&mut self, i: Intrinsic) -> FnId {
-        let pos = self.optional_intrinsics.iter().position(|v| *v == i).unwrap_or_else(|| {
-            self.optional_intrinsics.push(i);
+    pub fn optional_id(&mut self, i: Intrinsic, span: Span) -> FnId {
+        self.instance_id(i, Vec::new(), span)
+    }
+
+    pub fn instance_id(&mut self, i: Intrinsic, args: Vec<Ty>, span: Span) -> FnId {
+        let pos = self.optional_intrinsics.iter().position(|(op, ts, _)| *op == i && *ts == args).unwrap_or_else(|| {
+            self.optional_intrinsics.push((i, args, span));
             self.optional_intrinsics.len() - 1
         });
-        Self::fn_id(self.fns.len() + pos)
+        // Generic instances discovered later must not collide with optional records.
+        if self.mono.enabled { FnId(u32::MAX - pos as u32) } else { Self::fn_id(self.fns.len() + pos) }
     }
 
     pub fn fn_id(idx: usize) -> FnId {
@@ -372,7 +426,12 @@ impl<'a> Env<'a> {
     // -----------------------------------------------------------------------------------------
     // Collection
 
+    #[cfg(test)]
     pub fn new(loaded: &'a Loaded, profile: crate::LanguageProfile) -> Env<'a> {
+        Self::with_std(loaded, profile, &BTreeSet::new())
+    }
+
+    pub fn with_std(loaded: &'a Loaded, profile: crate::LanguageProfile, std_modules: &BTreeSet<String>) -> Env<'a> {
         let n = loaded.modules.len();
         let mut env = Env {
             loaded,
@@ -381,6 +440,9 @@ impl<'a> Env<'a> {
             optional_intrinsics: Vec::new(),
             ns: vec![BTreeMap::new(); n],
             module_ids: loaded.modules.iter().enumerate().map(|(i, m)| (m.name.clone(), i)).collect(),
+            std_modules: std_modules.clone(),
+            traits: Default::default(),
+            mono: crate::mono::Mono::default(),
             fns: Vec::new(),
             spec_fns: Vec::new(),
             lemmas: Vec::new(),
@@ -394,6 +456,8 @@ impl<'a> Env<'a> {
             profile,
             synth: Vec::new(),
             methods: BTreeMap::new(),
+            views: BTreeMap::new(),
+            lock_callbacks: BTreeMap::new(),
             impls: Vec::new(),
             method_of: BTreeMap::new(),
             lit_consts: Vec::new(),
@@ -404,7 +468,10 @@ impl<'a> Env<'a> {
         for m in 0..n {
             env.collect_uses(m);
         }
+        env.collect_record_instances();
         env.collect_methods();
+        env.check_supertraits();
+        env.collect_generics();
         env
     }
 
@@ -426,11 +493,12 @@ impl<'a> Env<'a> {
             self.err(codes::DUPLICATE_DEFINITION, name.span, "the built-in scratch_bytes operation cannot be redefined");
             return;
         }
-        if intrinsic_by_name(&name.name).is_some() {
+        if intrinsic_by_name(&name.name, self.v02()).is_some() || (self.v02() && name.name == "capacity") {
+            let kind = if self.v02() { "operation" } else { "console operation" };
             self.err(
                 codes::DUPLICATE_DEFINITION,
                 name.span,
-                format!("`{}` is the name of a built-in console operation and cannot be redefined", name.name),
+                format!("`{}` is the name of a built-in {kind} and cannot be redefined", name.name),
             );
             return;
         }
@@ -449,7 +517,7 @@ impl<'a> Env<'a> {
         let mut example_k = 0u32;
         for (role, _file, tree) in self.files_of(m) {
             for item in &tree.items {
-                let src = Src { module: m, role, item, imp: None };
+                let src = Src { module: m, role, item, imp: None, instance: None };
                 match &item.kind {
                     ItemKind::Fn(f) => {
                         let is_decl = f.body.is_none();
@@ -487,7 +555,25 @@ impl<'a> Env<'a> {
                         self.lemmas.push(LemmaRec { src, name: a.name.name.clone(), kind: LemmaSrc::Axiom(a), sig: Lazy::Todo });
                         self.define(m, &a.name, Def::Lemma(idx));
                     }
-                    ItemKind::Struct(s) => self.add_type(src, &s.name, TypeSrc::Struct(s), true),
+                    ItemKind::Struct(s) => {
+                        if let Some(predicate) = &s.invariant {
+                            // Only the refinement is in the source namespace. Its base has
+                            // an unspellable name and is built only inside a constructor.
+                            let base = TypeId(self.core_types.len() as u32);
+                            self.core_types.push(self.types.len());
+                            self.types.push(TypeRec {
+                                src,
+                                name: format!("{{fields#{}}}", s.name.name),
+                                kind: TypeSrc::Struct(s),
+                                core: Some(base),
+                                resolved: Lazy::Todo,
+                                pred: Lazy::Todo,
+                            });
+                            self.add_type(src, &s.name, TypeSrc::Invariant { base, predicate }, true);
+                        } else {
+                            self.add_type(src, &s.name, TypeSrc::Struct(s), true);
+                        }
+                    }
                     ItemKind::Enum(e) => self.add_type(src, &e.name, TypeSrc::Enum(e), true),
                     ItemKind::TypeAlias(a) => self.add_type(src, &a.name, TypeSrc::Alias(a), a.refinement.is_some()),
                     ItemKind::Const(c) => {
@@ -500,7 +586,12 @@ impl<'a> Env<'a> {
                         self.examples.push(ExampleRec { src, k: example_k, ex });
                     }
                     ItemKind::Use(_) | ItemKind::Mod(_) => {}
-                    ItemKind::Impl(i) if self.v02() && i.trait_ref.is_none() && i.generics.is_none() => self.collect_impl(m, role, item, i),
+                    ItemKind::Trait(t) if self.v02() => {
+                        let index = self.traits.decls.len();
+                        self.traits.decls.push((src, t));
+                        self.define(m, &t.name, Def::Trait(index));
+                    }
+                    ItemKind::Impl(i) if self.v02() && i.generics.is_none() => self.collect_impl(m, role, item, i),
                     ItemKind::Trait(_) | ItemKind::Impl(_) => {
                         use makoto_syntax::codes::Unsupported as U;
                         let u = if matches!(item.kind, ItemKind::Trait(_)) { U::Traits } else { U::Methods };
@@ -520,17 +611,27 @@ impl<'a> Env<'a> {
         self.impls.push(ImplRec { module: m, role, imp: i, self_ty: Lazy::Todo });
         let key = impl_key(i);
         for member in &i.items {
-            let src = Src { module: m, role, item: member, imp: Some(k) };
+            let src = Src { module: m, role, item: member, imp: Some(k), instance: None };
             let ItemKind::Fn(f) = &member.kind else {
+                if i.trait_ref.is_some() {
+                    // Spec functions and laws are paired after resolving the trait.
+                    continue;
+                }
+                // Views are indexed after resolving the nominal receiver type.
+                if let ItemKind::SpecFn(f) = &member.kind {
+                    if f.name.name == "view" {
+                        continue;
+                    }
+                }
                 let what = member.kind.keyword();
                 self.err(codes::WRONG_KIND, member.span, format!("not yet supported by this 0.2 front end: `{what}` items in an inherent `impl` block"));
                 continue;
             };
             let is_decl = f.body.is_none();
-            if !is_decl && role == FileRole::Impl {
+            if !is_decl && role == FileRole::Impl && i.trait_ref.is_none() {
                 let pair = self.method_of.iter().find_map(|(&fi, &ii)| {
                     let rec = &self.fns[fi];
-                    (rec.module == m && rec.name == f.name.name && impl_key(self.impls[ii].imp) == key && rec.decl.is_some() && rec.imp.is_none())
+                    (rec.module == m && rec.name == f.name.name && self.impls[ii].imp.trait_ref.is_none() && impl_key(self.impls[ii].imp) == key && rec.decl.is_some() && rec.imp.is_none())
                         .then_some(fi)
                 });
                 if let Some(fi) = pair {
@@ -540,9 +641,9 @@ impl<'a> Env<'a> {
             }
             let dup = self.method_of.iter().find_map(|(&fi, &ii)| {
                 let rec = &self.fns[fi];
-                (rec.module == m && rec.name == f.name.name && impl_key(self.impls[ii].imp) == key).then(|| rec.head().1.name.span)
+                (rec.module == m && rec.name == f.name.name && self.impls[ii].imp.trait_ref.is_none() && impl_key(self.impls[ii].imp) == key).then(|| rec.head().1.name.span)
             });
-            if let Some(prev) = dup {
+            if let Some(prev) = dup.filter(|_| i.trait_ref.is_none()) {
                 self.push_diag(
                     Diagnostic::error(codes::DUPLICATE_DEFINITION, f.name.span, format!("method `{}` is defined twice for `{key}`", f.name.name))
                         .with_label(prev, "first defined here"),
@@ -563,11 +664,45 @@ impl<'a> Env<'a> {
 
     /// [0.2] Resolve each inherent `impl` block's `Self` type and index its methods.
     fn collect_methods(&mut self) {
+        self.check_trait_declarations();
         for k in 0..self.impls.len() {
-            let Some(id) = self.impl_type_id(k) else { continue };
             let fns: Vec<usize> = self.method_of.iter().filter(|(_, &ii)| ii == k).map(|(&fi, _)| fi).collect();
+            if self.impls[k].imp.trait_ref.is_some() {
+                let id = if let ast::TypeKind::Int(i) = self.impls[k].imp.self_ty.kind {
+                    let ty = crate::types::int_ty(i);
+                    self.impls[k].self_ty = Lazy::Done(Ty::Int(ty));
+                    crate::traits::Receiver::Int(ty)
+                } else {
+                    let Some(id) = self.impl_type_id(k) else { continue };
+                    crate::traits::Receiver::Nominal(id)
+                };
+                self.collect_trait_impl(k, id, &fns);
+                continue;
+            }
+            let Some(id) = self.impl_type_id(k) else { continue };
+            for item in &self.impls[k].imp.items {
+                let ItemKind::SpecFn(f) = &item.kind else { continue };
+                if f.name.name != "view" { continue; }
+                if f.generics.is_some() || !f.params.is_empty() || !matches!(&f.self_param, Some(p) if p.kind == ast::SelfKind::Ref) {
+                    self.err(codes::BAD_ARGUMENTS, item.span, "a view must have the signature `spec fn view(&self) -> V`");
+                    continue;
+                }
+                if self.views.contains_key(&id) || self.methods.contains_key(&(id, f.name.name.clone())) {
+                    self.err(codes::DUPLICATE_DEFINITION, f.name.span, "duplicate method `view` for this type");
+                    continue;
+                }
+                let block = &self.impls[k];
+                let src = Src { module: block.module, role: block.role, item, imp: Some(k), instance: None };
+                let name = f.name.name.clone();
+                self.views.insert(id, self.spec_fns.len());
+                self.spec_fns.push(SpecFnRec { src, name, f, sig: Lazy::Todo });
+            }
             for fi in fns {
                 let name = self.fns[fi].name.clone();
+                if name == "view" && self.views.contains_key(&id) {
+                    self.err(codes::DUPLICATE_DEFINITION, self.fns[fi].head().1.name.span, "duplicate method `view` for this type");
+                    continue;
+                }
                 match self.methods.get(&(id, name.clone())) {
                     Some(&prev) if prev != fi => {
                         let span = self.fns[fi].head().1.name.span;
@@ -589,16 +724,19 @@ impl<'a> Env<'a> {
     fn impl_type_id(&mut self, k: usize) -> Option<TypeId> {
         match &self.impls[k].self_ty {
             Lazy::Done(Ty::Struct(id) | Ty::Enum(id)) => return Some(*id),
+            Lazy::Done(Ty::Refined(id)) => return self.invariant_base(*id),
             Lazy::Done(_) | Lazy::Failed | Lazy::Busy => return None,
             Lazy::Todo => {}
         }
         self.impls[k].self_ty = Lazy::Busy;
         let (m, role, imp) = (self.impls[k].module, self.impls[k].role, self.impls[k].imp);
-        let cx = Ctx { module: m, role, imp: None };
+        let cx = Ctx { module: m, role, imp: None, instance: None, record: None };
         let r = match &imp.self_ty.kind {
+            ast::TypeKind::Instance { path, args } => self.record_instance(cx, path, args).ok(),
             ast::TypeKind::Path(p) => match self.resolve_item(cx, p) {
                 Ok(Def::Type(idx)) => match (self.types[idx].kind, self.types[idx].core) {
-                    (TypeSrc::Struct(_), Some(id)) => Some(Ty::Struct(id)),
+                    (TypeSrc::Struct(s), Some(id)) if s.generics.is_none() => Some(Ty::Struct(id)),
+                    (TypeSrc::Invariant { .. }, Some(id)) => Some(Ty::Refined(id)),
                     (TypeSrc::Enum(_), Some(id)) => Some(Ty::Enum(id)),
                     _ => None,
                 },
@@ -607,6 +745,10 @@ impl<'a> Env<'a> {
             _ => None,
         };
         match r {
+            Some(t @ Ty::Refined(id)) => {
+                self.impls[k].self_ty = Lazy::Done(t);
+                self.invariant_base(id)
+            }
             Some(t @ (Ty::Struct(id) | Ty::Enum(id))) => {
                 self.impls[k].self_ty = Lazy::Done(t);
                 Some(id)
@@ -626,7 +768,9 @@ impl<'a> Env<'a> {
     /// [0.2] The `Self` type at `cx`, if `cx` is inside an inherent `impl` block.
     pub fn impl_self_ty(&mut self, cx: Ctx) -> Option<Ty> {
         let k = cx.imp?;
-        self.impl_type_id(k)?;
+        if self.impls[k].self_ty.done().is_none() {
+            self.impl_type_id(k)?;
+        }
         self.impls[k].self_ty.done().cloned()
     }
 
@@ -646,7 +790,9 @@ impl<'a> Env<'a> {
     /// Whether a definition is "defined in a spec file" (ch. 02 §10.1 rule 2).
     pub fn spec_defined(&self, def: Def) -> bool {
         match def {
-            Def::Fn(i) => self.fns[i].decl.is_some(),
+            Def::Trait(i) => self.traits.decls[i].0.role == FileRole::Spec,
+            Def::Fn(i) => self.fns[i].decl.is_some()
+                || self.traits.methods.get(&i).is_some_and(|member| self.spec_defined(Def::Trait(member.trait_id))),
             Def::SpecFn(i) => self.spec_fns[i].src.role == FileRole::Spec,
             Def::Lemma(_) => false,
             Def::Type(i) => self.types[i].src.role == FileRole::Spec,
@@ -656,6 +802,7 @@ impl<'a> Env<'a> {
 
     pub fn def_module(&self, def: Def) -> ModId {
         match def {
+            Def::Trait(i) => self.traits.decls[i].0.module,
             Def::Fn(i) => self.fns[i].module,
             Def::SpecFn(i) => self.spec_fns[i].src.module,
             Def::Lemma(i) => self.lemmas[i].src.module,
@@ -666,16 +813,24 @@ impl<'a> Env<'a> {
 
     pub fn def_public(&self, def: Def) -> bool {
         match def {
-            Def::Fn(i) => self.fns[i].head().0.item.vis.is_pub(),
-            Def::SpecFn(i) => self.spec_fns[i].src.item.vis.is_pub(),
-            Def::Lemma(i) => self.lemmas[i].src.item.vis.is_pub(),
-            Def::Type(i) => self.types[i].src.item.vis.is_pub(),
+            Def::Trait(i) => self.traits.decls[i].0.item.vis.is_pub(),
+            Def::Fn(i) => self.traits.methods.get(&i).map_or_else(
+                || self.fns[i].head().0.item.vis.is_pub(), |m| self.def_public(Def::Trait(m.trait_id)),
+            ),
+            Def::SpecFn(i) => self.traits.specs.get(&i).map_or_else(
+                || self.spec_fns[i].src.item.vis.is_pub(), |m| self.def_public(Def::Trait(m.trait_id)),
+            ),
+            Def::Lemma(i) => self.traits.laws.get(&i).map_or_else(
+                || self.lemmas[i].src.item.vis.is_pub(), |m| self.def_public(Def::Trait(m.trait_id)),
+            ),
+            Def::Type(i) => self.types[i].public(),
             Def::Const(i) => self.consts[i].src.item.vis.is_pub(),
         }
     }
 
     pub fn def_name(&self, def: Def) -> String {
         let (m, n) = match def {
+            Def::Trait(i) => (self.traits.decls[i].0.module, &self.traits.decls[i].1.name.name),
             Def::Fn(i) => (self.fns[i].module, &self.fns[i].name),
             Def::SpecFn(i) => (self.spec_fns[i].src.module, &self.spec_fns[i].name),
             Def::Lemma(i) => (self.lemmas[i].src.module, &self.lemmas[i].name),
@@ -686,10 +841,47 @@ impl<'a> Env<'a> {
     }
 
     fn collect_uses(&mut self, m: ModId) {
+        let mut imported_modules = BTreeMap::new();
+        let mut companion_imports = BTreeSet::new();
         for (role, _file, tree) in self.files_of(m) {
             for item in &tree.items {
                 let ItemKind::Use(u) = &item.kind else { continue };
-                let Some(&target_mod) = self.module_ids.get(&u.module.name) else {
+                // The dedicated Spawn operation is available in the 0.2 task
+                // namespace even before the optional task library is linked.
+                // An ordinary user module must never impersonate this import.
+                if self.v02() && u.module.name == "std" && u.name.name == "task" && !self.std_modules.contains("task") {
+                    if self.is_module("task") || self.module_ids.get("std").is_some_and(|&id| self.ns[id].contains_key("task")) {
+                        self.err(codes::AMBIGUOUS_PATH, item.span, "the built-in task namespace conflicts with a user module or item");
+                    } else if self.ns[m].contains_key("task") || imported_modules.insert("task".into(), u.name.span).is_some() {
+                        self.err(codes::DUPLICATE_DEFINITION, item.span, "task is already defined or imported");
+                    }
+                    continue;
+                }
+                // A carried module is already in the flat module table. An
+                // explicit `use std::task;` records that same dependency and
+                // reserves the imported name across companion files.
+                if self.v02() && u.module.name == "std" && self.std_modules.contains(&u.name.name) {
+                    let name = &u.name.name;
+                    let Some(&target) = self.module_ids.get(name) else {
+                        self.err(codes::BAD_IMPORT, u.name.span, format!("the toolchain did not link `std::{name}`"));
+                        continue;
+                    };
+                    if self.module_ids.get("std").is_some_and(|&id| self.ns[id].contains_key(name)) {
+                        self.err(codes::AMBIGUOUS_PATH, item.span, format!("`std::{name}` names both an item and a toolchain module"));
+                    } else if self.ns[m].contains_key(name) || !companion_imports.insert((name.clone(), role_slot(role))) {
+                        self.err(codes::DUPLICATE_DEFINITION, u.name.span, format!("`{name}` is already defined or imported"));
+                    } else if role == FileRole::Spec && self.loaded.modules[target].files[role_slot(role)].is_none() {
+                        self.err(codes::SPEC_FILE_REFERENCE, item.span, format!("`std::{name}` has no specification file"));
+                    } else if m != target {
+                        imported_modules.insert(name.clone(), u.name.span);
+                        self.mod_edges.entry((m, target)).or_insert(item.span);
+                        if role == FileRole::Spec {
+                            self.spec_deps[m].insert(target);
+                        }
+                    }
+                    continue;
+                }
+                let Some(target_mod) = self.module_id(&u.module.name) else {
                     self.err(codes::BAD_IMPORT, u.module.span, format!("`{}` is not a module of this package", u.module.name));
                     continue;
                 };
@@ -701,12 +893,11 @@ impl<'a> Env<'a> {
                     );
                     continue;
                 };
-                let cx = Ctx { module: m, role, imp: None };
+                let cx = Ctx { module: m, role, imp: None, instance: None, record: None };
                 if !self.check_access(cx, entry.def, item.span) {
                     continue;
                 }
-                if let Some(prev) = self.ns[m].get(&u.name.name) {
-                    let prev = prev.span;
+                if let Some(prev) = self.ns[m].get(&u.name.name).map(|entry| entry.span).or_else(|| imported_modules.get(&u.name.name).copied()) {
                     self.push_diag(
                         Diagnostic::error(
                             codes::DUPLICATE_DEFINITION,
@@ -756,7 +947,22 @@ impl<'a> Env<'a> {
 
     /// Look up a one-segment name among the module's items and imports. Reports nothing.
     pub fn lookup_local_ns(&self, m: ModId, name: &str) -> Option<Def> {
-        self.ns[m].get(name).map(|e| e.def)
+        self.ns[m].get(name).map(|e| e.def).or_else(|| {
+            let module = match name {
+                "Ordering" | "Eq" | "Ord" | "Clone" => "cmp",
+                "String" => "string",
+                _ => return None,
+            };
+            if !self.std_modules.contains(module) {
+                return None;
+            }
+            let &id = self.module_ids.get(module)?;
+            self.ns[id].get(name).filter(|e| !e.imported).map(|e| e.def)
+        })
+    }
+
+    pub fn std_cmp(&self, m: ModId) -> bool {
+        self.v02() && self.std_modules.contains("cmp") && self.module_name(m) == "cmp"
     }
 
     /// Resolve an item path `x` or `m::x` (not an enum variant). Reports errors.
@@ -776,7 +982,7 @@ impl<'a> Env<'a> {
                 }
             },
             Some(prefix) => {
-                let Some(&m) = self.module_ids.get(&prefix.name) else {
+                let Some(m) = self.module_id(&prefix.name) else {
                     self.err(codes::UNKNOWN_NAME, prefix.span, format!("`{}` is not a module of this package", prefix.name));
                     return Err(());
                 };
@@ -801,16 +1007,27 @@ impl<'a> Env<'a> {
         }
     }
 
+    fn module_id(&self, name: &str) -> Option<ModId> {
+        let module = match name.strip_prefix("std::") {
+            Some(m) if self.v02() && self.std_modules.contains(m) => m,
+            Some(_) => return None,
+            None => name,
+        };
+        self.module_ids.get(module).copied()
+    }
+
     /// Whether `name` is a module of the package.
     pub fn is_module(&self, name: &str) -> bool {
-        self.module_ids.contains_key(name)
+        self.module_id(name).is_some()
     }
 }
 
 /// [0.2] The pairing key of an inherent `impl` block: the written `Self` type.
 fn impl_key(i: &ast::ImplItem) -> String {
     match &i.self_ty.kind {
-        ast::TypeKind::Path(p) => match &p.prefix {
+        // All uses of a generic record must agree on its sole checked
+        // specialization, including the declaration and body of each impl.
+        ast::TypeKind::Path(p) | ast::TypeKind::Instance { path: p, .. } => match &p.prefix {
             Some(m) => format!("{}::{}", m.name, p.name.name),
             None => p.name.name.clone(),
         },

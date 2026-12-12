@@ -81,7 +81,7 @@ fn workspace_builds_keep_independent_inputs_and_plan_digests() {
     assert!(!tmp.path().join("target").exists());
 
     let release_plans = kamotsu_without_lean(tmp.path(), &["plan", "--workspace", "--release"]);
-    let releases = kamotsu_without_lean(tmp.path(), &["build", "--workspace", "--release"]);
+    let releases = kamotsu_without_lean(tmp.path(), &["build", "--workspace", "--release", "--unreviewed"]);
     assert_eq!(releases.code, 0, "{}", releases.summary());
     for plan in plans(&release_plans) {
         let name = plan["root"].as_str().unwrap();

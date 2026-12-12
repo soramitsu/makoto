@@ -175,7 +175,7 @@ pub fn front_end_accepts(pkg: &Path) {
 /// `kamotsu check` refuses the package with `code`, reported at `line` of `src/main.mkt`;
 /// `build --release` refuses it the same way and publishes nothing.
 pub fn refused_by_front_end(pkg: &Path, code: &str, line: usize) {
-    for args in [&["check"][..], &["build", "--release"]] {
+    for args in [&["check"][..], &["build", "--release", "--unreviewed"]] {
         let r = k(pkg, args);
         assert_eq!(r.code, 1, "{args:?}: {}", r.summary());
         assert!(r.has_error(code), "{args:?}: expected {code}: {}", r.summary());
@@ -210,7 +210,7 @@ pub fn open_exactly(pkg: &Path, expected: &[Open]) -> Vec<Goal> {
     assert!(unmatched.is_empty(), "obligations open beyond the expected ones:\n  {}", describe(&unmatched));
     assert_eq!(r.code, if expected.is_empty() { 0 } else { 1 }, "prove: {}", r.summary());
     if !expected.is_empty() {
-        let rel = k(pkg, &["build", "--release"]);
+        let rel = k(pkg, &["build", "--release", "--unreviewed"]);
         assert_eq!(rel.code, 1, "build --release: {}", rel.summary());
         assert!(rel.has_error("K0301"), "build --release: {}", rel.summary());
         assert!(!pkg.join("target/release").exists(), "a refused release must publish nothing");
@@ -237,7 +237,7 @@ pub fn open_including(pkg: &Path, required: &[Open], within: &[Item]) -> Vec<Goa
     let stray: Vec<Goal> = not_proved.iter().filter(|g| !within.iter().any(|i| i.matches(g))).cloned().collect();
     assert!(stray.is_empty(), "obligations open outside {within:?}:\n  {}", describe(&stray));
     assert_eq!(r.code, 1, "prove: {}", r.summary());
-    let rel = k(pkg, &["build", "--release"]);
+    let rel = k(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(rel.code, 1, "build --release: {}", rel.summary());
     assert!(!pkg.join("target/release").exists(), "a refused release must publish nothing");
     not_proved
@@ -246,7 +246,7 @@ pub fn open_including(pkg: &Path, required: &[Open], within: &[Item]) -> Vec<Goa
 /// `check` refuses the package with `code`, in a diagnostic whose message mentions
 /// `mention`; nothing is published by `build --release`.
 pub fn refused_with(pkg: &Path, code: &str, mention: &str) {
-    for args in [&["check"][..], &["build", "--release"]] {
+    for args in [&["check"][..], &["build", "--release", "--unreviewed"]] {
         let r = k(pkg, args);
         assert_eq!(r.code, 1, "{args:?}: {}", r.summary());
         assert!(r.has_error(code), "{args:?}: expected {code}: {}", r.summary());
@@ -271,13 +271,13 @@ pub fn accepted(pkg: &Path) -> Vec<Goal> {
 /// `build --release` then `verify` of the release under `policy` (a verifier policy file
 /// in the package), accepted.
 pub fn released_and_verified(pkg: &Path, name: &str, policy: &str) {
-    let r = k(pkg, &["build", "--release"]);
+    let r = k(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
     let rel = pkg.join("target/release");
     assert!(rel.join(name).is_file() && rel.join(format!("{name}.ofuda")).is_file(), "{}", r.summary());
     let ofuda = format!("target/release/{name}.ofuda");
     let artifact = format!("target/release/{name}");
-    let v = k(pkg, &["verify", "--policy", policy, &ofuda, &artifact]);
+    let v = k(pkg, &["verify", "--unreviewed", "--policy", policy, &ofuda, &artifact]);
     assert_eq!(v.code, 0, "verify: {}", v.summary());
     assert_eq!(v.record("verify").expect("a verify record")["outcome"], "accepted", "{}", v.summary());
 }

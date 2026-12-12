@@ -176,7 +176,7 @@ fn transitive_assurance_policy_is_enforced_during_compilation_and_release() {
         "fn main() {}",
     );
     for dir in [&leaf, &mid, &app] {
-        for command in [&["check"][..], &["build"], &["build", "--release"]] {
+        for command in [&["check"][..], &["build"], &["build", "--release", "--unreviewed"]] {
             let refused = kamotsu(dir, command);
             assert!(refused.has_error(ofuda::codes::VERIFIED_CODEGEN), "{command:?}: {}", refused.summary());
         }
@@ -245,7 +245,7 @@ fn library_replay_pins_transitive_sources_and_regenerates_core_without_native_to
         "outer",
         "",
     );
-    let built = kamotsu(&root, &["build", "--release"]);
+    let built = kamotsu(&root, &["build", "--release", "--unreviewed"]);
     assert_eq!(built.code, 0, "{}", built.summary());
     let lock = fs::read_to_string(root.join("Kamotsu.lock")).unwrap();
     assert!(lock.contains("[dependencies]\nmiddle = ") && lock.contains("\nword = "));
@@ -288,7 +288,7 @@ fn library_replay_pins_transitive_sources_and_regenerates_core_without_native_to
     // An unused transitive policy change still invalidates the source identity and lock.
     fs::write(leaf.join("Kotowari.toml"), "# changed\n").unwrap();
     assert_eq!(replay(&artifact), Outcome3::Refused { step: 4 });
-    let stale = kamotsu(&root, &["build", "--release", "--locked"]);
+    let stale = kamotsu(&root, &["build", "--release", "--unreviewed", "--locked"]);
     assert!(
         stale.has_error(ofuda::codes::LOCKED_DEPENDENCY),
         "{}",
@@ -312,11 +312,11 @@ fn a_binary_consumer_proves_the_library_closure_and_produces_a_native_artifact()
         "main",
         "fn main() -> u8 { word::value() }",
     );
-    let release = kamotsu(&app, &["build", "--release"]);
+    let release = kamotsu(&app, &["build", "--release", "--unreviewed"]);
     assert_eq!(release.code, 0, "{}", release.summary());
     let check = kamotsu(
         &app,
-        &["verify", "target/release/app.ofuda", "target/release/app"],
+        &["verify", "--unreviewed", "target/release/app.ofuda", "target/release/app"],
     );
     assert_eq!(check.code, 0, "{}", check.summary());
     assert_eq!(

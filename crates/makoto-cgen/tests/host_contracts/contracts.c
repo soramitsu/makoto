@@ -885,6 +885,28 @@ static void crypto_rows(void) {
     hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", bpk);
     hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", shared);
     hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", want_pub);
+    /* S2-32a, H3 and H4. Equal input bytes at different addresses must give
+     * the same written prefix even with different capacities and old contents. */
+    uint64_t keys = 0x32a;
+    for (int k = 0; k < 32; ++k) {
+        uint8_t first[32], copy[32], a[32], b[40];
+        for (size_t i = 0; i < sizeof first; ++i) first[i] = (uint8_t)rng_next(&keys);
+        memcpy(copy, first, sizeof copy);
+        memset(a, 0, sizeof a);
+        memset(b, 0xa5, sizeof b);
+        CHECK_EQ(mk_os_x25519_public(first, sizeof first, a, sizeof a), 32);
+        CHECK_EQ(mk_os_x25519_public(copy, sizeof copy, b, sizeof b), 32);
+        CHECK(!memcmp(first, copy, sizeof first));
+        CHECK(!memcmp(a, b, sizeof a));
+        for (size_t i = sizeof a; i < sizeof b; ++i) CHECK_EQ(b[i], 0xa5);
+    }
+    /* Invalid input or a one-byte-short window must leave the buffer intact. */
+    uint8_t untouched[32];
+    memset(untouched, 0xa5, sizeof untouched);
+    CHECK_EQ(mk_os_x25519_public(ask, 31, untouched, sizeof untouched), -EINVAL);
+    for (size_t i = 0; i < sizeof untouched; ++i) CHECK_EQ(untouched[i], 0xa5);
+    CHECK_EQ(mk_os_x25519_public(ask, 32, untouched, 31), -EINVAL);
+    for (size_t i = 0; i < sizeof untouched; ++i) CHECK_EQ(untouched[i], 0xa5);
     for (int k = 0; k < 300; ++k) {
         uint64_t len = k % 3 ? 32 + rng_next(&seed) % 8 : pick_len();
         uint64_t sklen = k % 5 ? 32 : pick_len();

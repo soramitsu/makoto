@@ -17,6 +17,28 @@ const CALC: &str = "pub fn id(x: u64) -> u64 {\n    x\n}\n";
 const CALC_SPEC: &str = "spec fn two() -> u64 {\n    2\n}\n\npub fn id(x: u64) -> u64\n    ensures result == x;\n\nexample id(5) == 5;\nexample id(two()) != 3;\n";
 
 #[test]
+fn admitted_unit_example_reports_a_different_mutable_referent() {
+    let d = Dir::new("example-poststate");
+    let pkg = d.path();
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    std::fs::write(pkg.join("Kamotsu.toml"), MANIFEST).unwrap();
+    std::fs::write(pkg.join("src/main.mkt"), r#"
+fn main() {}
+fn set(a: &mut [u8; 2]) ensures a[0] == 1 { a[0] = 1; }
+example set([0, 0] => [1, 2]);
+example set([0, 0] => [0, 0]) forbids ();
+"#).unwrap();
+    let r = kamotsu_without_lean(pkg, &["test"]);
+    assert_eq!(r.code, 0, "{}", r.summary());
+    let e = r.record("example").unwrap();
+    assert_eq!(e["passed"], true);
+    assert_eq!(e["stated_outcome_matches"], false);
+    assert_eq!(e["difference"], serde_json::json!({
+        "path": "final a[1]", "stated": "2", "observed": "0"
+    }));
+}
+
+#[test]
 fn the_qualification_never_passes_without_the_native_tools() {
     assert_native_qualifications(&["every_native_test_and_example_has_one_record"]);
 }

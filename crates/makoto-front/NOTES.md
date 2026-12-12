@@ -39,6 +39,23 @@ initialization and moves; call graphs) → module graph → assembly → `makoto
 (a failure is `E0890`, an internal compiler error carrying the validator's code and message)
 → facts → optional capability check.
 
+### Payload enum ownership in 0.2
+
+Source code needs `#[derive(Copy)]` to reuse a payload enum after passing it by
+value. Shimenawa checks the source moves first. Compatibility also records the
+source Copy status, so removing the derive is a breaking change.
+
+Core records payload types and derives Copy structurally. During drop elaboration,
+the front end uses the validator's existing Copy test for resource-free payload
+enums. Where the source requires a move and Core requires a copy, it emits
+`Operand::Copy`, including through arrays and `Option`. A copied `Option` uses
+`Pattern::Some` for the payload arm. Fieldless enums, derived Copy enums and
+values that own resources keep their previous lowering.
+
+Ukehi generates the usual obligations from this validated Core. The conversion
+adds no assumptions, proof rules or exemptions. Even when two source declarations
+lower to the same Core, their spec-file bytes still determine their review digests.
+
 ## Spec questions (and the reading implemented)
 
 Where a rule seemed to leave a choice, the stricter reading (reject) was taken.

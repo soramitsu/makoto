@@ -1,0 +1,98 @@
+/// Select a bucket using a polynomial hash modulo four. Colliding keys
+/// are always compared in full before a lookup returns a match.
+fn bucket(key: &String) -> usize
+    ensures result < 4 && result == hash_prefix(key@, key@.len())
+{
+    let mut h: usize = 0;
+    for i in 0..key.byte_len()
+        invariant h < 4 && h == hash_prefix(key@, i as int)
+    {
+        h = (h * 3 + (key.byte_at(i) as usize)) % 4;
+    }
+    h
+}
+
+fn equal(a: &String, b: &String) -> bool
+    ensures result == (a@ == b@)
+{
+    if a.byte_len() != b.byte_len() {
+        return false;
+    }
+    for i in 0..a.byte_len()
+        invariant a@.subrange(0, i) == b@.subrange(0, i)
+    {
+        if a.byte_at(i) != b.byte_at(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find(entries: &Vec<Entry>, key: &String) -> Option<usize>
+    ensures match result {
+        Some(i) => i < entries.len() && entries[i].0@ == key@,
+        None => !include_entries(entries, entries.len(), Map::empty()).contains_key(key@),
+    }
+{
+    for i in 0..entries.len()
+        invariant !include_entries(entries, i as int, Map::empty()).contains_key(key@)
+    {
+        if equal(&entries[i].0, &key) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+impl HashMap<String, Vec<u8>> {
+    pub fn new() -> HashMap<String, Vec<u8>> {
+        HashMap { buckets: [vec_new(), vec_new(), vec_new(), vec_new()] }
+    }
+
+    pub fn try_insert(&mut self, key: String, value: Vec<u8>) -> Result<Option<Vec<u8>>, AllocError> {
+        let b = bucket(&key);
+        match find(&self.buckets[b], &key) {
+            Some(i) => {
+                let old_value = mem_replace(&mut self.buckets[b][i].1, value);
+                Ok(Some(old_value))
+            }
+            None => {
+                let room = vec_try_reserve(&mut self.buckets[b], 1);
+                if !room {
+                    return Err(AllocError {});
+                }
+                vec_push(&mut self.buckets[b], (key, value));
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn try_get_clone(&self, key: &String) -> Result<Option<Vec<u8>>, AllocError> {
+        let b = bucket(&key);
+        match find(&self.buckets[b], &key) {
+            Some(i) => {
+                let mut copy: Vec<u8> = vec_new();
+                let room = vec_try_reserve(&mut copy, self.buckets[b][i].1.len());
+                if !room {
+                    return Err(AllocError {});
+                }
+                vec_extend_from_slice(&mut copy, &self.buckets[b][i].1);
+                Ok(Some(copy))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn remove(&mut self, key: &String) -> Option<Vec<u8>> {
+        let b = bucket(&key);
+        match find(&self.buckets[b], &key) {
+            Some(i) => {
+                let mut entry = vec_remove(&mut self.buckets[b], i);
+                let empty: Vec<u8> = vec_new();
+                let previous = mem_replace(&mut entry.1, empty);
+                Some(previous)
+            }
+            None => None,
+        }
+    }
+}

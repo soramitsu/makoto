@@ -1534,6 +1534,18 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   lemma calls. All seven acceptance packages must pass with the Lean installation hidden
   and no open obligation (ch. 09 §7, item 4). A feature that only parses is not
   delivered.
+- **D-204. Review the complete sealed specification with detached signatures.**
+  One canonical subject binds the set of module digests and the policies of the
+  linked closure. Signing modules individually would let a removed module drop
+  out of the quorum. The operator chooses the trusted keys. Each release and
+  verifier checks the signatures over its own snapshot. The pinned
+  `ed25519-dalek` 2.2.0 dependency with default features disabled supplies strict
+  signature verification. This adds a dependency to the policy trust base.
+  It avoids a custom verifier and host-specific cryptographic command execution.
+  It has no role in arithmetic witness replay. The compiler holds no signing keys.
+  The driver requires at least one trusted signature by default. Only an explicit
+  `--unreviewed` rehearsal can use a zero threshold, and only when every policy
+  permits it. Separate invocations never inherit a rehearsal decision.
 
 ## Open questions for the project owner
 

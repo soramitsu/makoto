@@ -37,8 +37,8 @@ fn golden(name: &str) -> Vec<u8> {
 }
 
 /// A scratch copy, so that nothing is written beside the fixture.
-fn scratch(name: &str) -> PathBuf {
-    let dest = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("services-x1-{name}-{}", std::process::id()));
+fn scratch(name: &str, purpose: &str) -> PathBuf {
+    let dest = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("services-x1-{purpose}-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dest);
     std::fs::create_dir_all(dest.join("src")).unwrap();
     let src = fixtures().join(name);
@@ -52,18 +52,63 @@ fn scratch(name: &str) -> PathBuf {
 #[test]
 fn x1_export_test_package_headers_are_unchanged() {
     for name in ["a-b", "a_b"] {
-        let got = header(&scratch(name));
+        let got = header(&scratch(name, "header"));
         assert!(got == golden(name), "{name}: the header differs from the 0.1 header:\n{}", String::from_utf8_lossy(&got));
     }
 }
 
-/// `examples/norito/native_string` against the 0.1 header. Not yet generated: in this tree
-/// the 0.1 toolchain refuses the package (`O0914`: dependency `sha2`'s `compress` has no
-/// proved negative example under the strict example minima), so no 0.1 golden exists.
+/// Link both libraries into one program using declarations written against 0.1.
+/// Deriving the caller from the candidate header could mask an ABI change.
 #[test]
-#[ignore = "enabled by lane L14: libraries/sha2 meets the example minima, so the 0.1 golden of native_string can be generated"]
+fn x1_rust_caller_links_both_library_names() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("services-x1-rust-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let caller = root.join("caller");
+    let mut rustc = Command::new("rustc");
+    rustc.args(["--edition=2021", "-Dwarnings"]).arg(fixtures().join("caller.rs")).arg("-o").arg(&caller);
+    for name in ["a-b", "a_b"] {
+        let package = scratch(name, "rust");
+        let emitted = Command::new(env!("CARGO_BIN_EXE_makotoc"))
+            .env("ELAN_HOME", root.join("absent-elan"))
+            .env("KAMOTSU_EVIDENCE_CACHE", "off")
+            .args(["emit-c", "--release", "--library"])
+            .arg(&package)
+            .output().unwrap();
+        assert!(emitted.status.success(), "{name}: {}", String::from_utf8_lossy(&emitted.stderr));
+        let source = root.join(format!("{name}.c"));
+        let object = root.join(format!("{name}.o"));
+        std::fs::write(&source, emitted.stdout).unwrap();
+        assert!(Command::new("cc").args(["-std=c11", "-O2", "-c"]).arg(source)
+            .arg("-o").arg(&object).status().unwrap().success());
+        rustc.arg("-C").arg(format!("link-arg={}", object.display()));
+        std::fs::remove_dir_all(package).unwrap();
+    }
+    assert!(rustc.status().unwrap().success());
+    assert!(Command::new(caller).status().unwrap().success());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The 0.1 baseline was generated on the catalogue's checked release export,
+/// including the two pinned SHA-2 examples. Never modify a linked repository.
+#[test]
+#[ignore = "requires the local Norito, SHA-2, SIMD UTF-8 Git objects and Python 3.11+"]
 fn x1_native_string_header_is_unchanged() {
-    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/norito/native_string");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("services-x1-string-{}", std::process::id()));
+    let relative = "examples/norito/native_string";
+    let package = scratch.join(relative);
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    for file in ["Kamotsu.toml", "src/strings.mkt", "src/strings.spec.mkt"] {
+        std::fs::copy(repo.join(relative).join(file), package.join(file)).unwrap();
+    }
+    let python = std::env::var_os("KAMOTSU_PYTHON").unwrap_or_else(|| "python3".into());
+    let export = Command::new(python)
+        .current_dir(&repo)
+        .args(["-B", "libraries/checkout.py", "--export-release", "norito"])
+        .arg(scratch.join("libraries"))
+        .output().unwrap();
+    assert!(export.status.success(), "Norito release export failed: {}", String::from_utf8_lossy(&export.stderr));
     let got = header(&package);
+    std::fs::remove_dir_all(scratch).unwrap();
     assert!(got == golden("native_string"), "the header differs from the 0.1 header:\n{}", String::from_utf8_lossy(&got));
 }

@@ -197,8 +197,7 @@ pub const CONTRACT_NOT_SEALED: &str = "O0912";
 pub const POSITIVE_EXAMPLES: &str = "O0913";
 /// Fewer negative examples than the policy's minimum for a non-exempt public exec function.
 pub const NEGATIVE_EXAMPLES: &str = "O0914";
-/// `review_attestations > 0`: attestation signatures are not verified in 0.1, so this fails
-/// closed.
+/// A required specification review is missing, stale, or invalid.
 pub const ATTESTATIONS_UNAVAILABLE: &str = "O0915";
 /// A capability outside the policy's `allow` ceiling.
 pub const CAPABILITY_NOT_ALLOWED: &str = "O0916";

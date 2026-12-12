@@ -494,11 +494,15 @@ ledger.
 An `example` states a concrete observation of a specified exec function and is checked
 against the *contract*, not the implementation.
 
-**Form.** `example f(a₁, …, aₙ) == v;` or `!= v;`, with exactly one argument per parameter of
-`f`, ghost parameters included. The argument for a `&mut` parameter — and only for one — is
+**Form.** Write `example f(a₁, …, aₙ) admits v;` or `example f(a₁, …, aₙ) forbids v;`.
+The words `admits` and `forbids` are contextual after the argument list and remain legal
+identifiers elsewhere. The original spellings `==` and `!=` mean `admits` and `forbids`,
+respectively. The formatter preserves the chosen spelling.
+Give exactly one argument per parameter of `f`, ghost parameters included.
+The argument for a `&mut` parameter — and only for one — is
 written `before => after`, giving the referent's entry value and its value in the outcome.
 A non-unit result needs an explicit outcome `v`. For a function returning `()`, an admitted
-example omits the comparison (`example f();`) and a forbidden one is written `!= ()`.
+example omits the comparison (`example f();`) and a forbidden one is written `forbids ()`.
 Arguments and outcomes are closed, well-defined constant specification expressions; they may
 call spec functions.
 
@@ -509,9 +513,9 @@ and with no hypotheses:
 1. `a` is well-formed at the parameter types, and `o` is well-formed at the result and
    referent types with the shape of each `&mut` array or slice preserved (same length);
 2. each `requires` clause holds of `a`;
-3. for `==`: the conjunction of all `ensures` clauses holds of (`a`, `o`) — the contract
-   **admits** this behaviour. For `!=`: the negation of that conjunction holds — the contract
-   **forbids** it. The negation encloses the postcondition only: a negative example can never
+3. `admits` requires the conjunction of all `ensures` clauses to hold of (`a`, `o`).
+   `forbids` requires the negation of that conjunction. The negation encloses the
+   postcondition only. A negative example can never
    succeed by an ill-typed outcome, a changed slice length or an invalid refined value.
 
 A positive example is a kernel-checked witness that the precondition is satisfiable and that
@@ -520,31 +524,60 @@ outcome the contract permits. A negative example is a kernel-checked witness tha
 specification actually excludes a legal outcome: a contract with `ensures true` has none.
 
 **Policy** is per public exec function (ch. 05 §5): a minimum number of positive and of
-negative examples for each. A function whose *outcome carrier* — the set of well-typed
-outcomes — is statically a singleton (its result type is `()`, an empty struct, a
-one-variant enum or a zero-length array, and it has no `&mut` parameter of any other type)
-cannot have a negative example; it is exempt from the negative minimum and is recorded as a
-*safety-and-totality-only* interface. Output effects are not observations: an `io` function
-returning `()` is exempt in the same way. A contract that admits every legal outcome of a
-non-singleton carrier fails a non-zero negative minimum, as intended.
+negative examples for each. A function whose *outcome carrier* (the set of well-typed
+outcomes) is statically a singleton cannot have a negative example. It is exempt from the
+negative minimum and is recorded as a *safety-and-totality-only* interface.
+
+The result type and every `&mut` referent must each be a singleton for this exemption.
+The checker recognizes `()`, zero-length arrays, structs whose fields are all singletons
+(including empty structs), and one-variant enums whose payload fields are all singletons.
+All 0.1 variants are fieldless. In 0.2, `enum Value { Number(u8) }` has 256 possible values
+and therefore needs a negative example when the policy requires one.
+Output effects are outside the observation, so an `io` function returning `()` with no
+`&mut` parameters also qualifies. A contract that admits every legal outcome of a
+non-singleton carrier fails a non-zero negative minimum.
 
 Arguments and outcomes are closed expressions; they may call spec functions and use
 constants. The argument for a slice parameter is an array of any length. For a unit function
-the admitted form omits the comparison: `example f(…) == ();` is an error.
+the admitted form omits the comparison. Both `example f(…) admits ();` and
+`example f(…) == ();` are errors.
 
-Examples are also executed as tests (ch. 05 §8).
+Examples also run under `kamotsu test` (ch. 05 §8). Consider a binary search whose
+contract allows any matching index.
+
+```
+example binary_search([2, 2, 2], 2) admits Some(0);
+example binary_search([2, 2, 2], 2) forbids None;
+```
+
+An implementation returning `Some(1)` satisfies that contract. Both examples pass and
+the test report distinguishes the first example's stated index from the observed one.
+To require the first matching index, add that property to `ensures`. To check a specific
+call, use a `#[test]` with an assertion. The compiler must also prove that assertion.
+
+```
+#[test]
+fn finds_the_unique_match() {
+    let data: [u32; 3] = [2, 4, 6];
+    let found = binary_search(&data, 4);
+    assert found == Some(1);
+}
+```
 
 ### 10.3 Hash-bound review
 
-A **review attestation** is a signature by a reviewer identity over the domain-separated
-payload (attestation tag, package name, module, edition, interface digest). Policy can require
-attestations from a set of reviewer identities supplied by the *verifier*, and can require
-that the reviewer differs from the implementation's submitter. Any change to a spec file, or
-to a spec file it depends on, changes the interface digest and voids the attestation;
-implementation and proof changes do not. In 0.1 interface digests are computed and recorded
-but signatures are not verified, so a policy with a positive attestation threshold fails
-closed. Omoikane and Naobi MUST NOT modify spec files or policy; a tool that believes the
-specification is wrong produces a *spec change proposal* for human review.
+A **review attestation** is a detached Ed25519 signature over one canonical JSON
+subject tagged `makoto.specification-review.v1`. It binds the complete ordered set
+of interface digests, package name and kind, edition, language, policy, grants
+and dependency ownership and policies. Deleting a module also changes the subject.
+Any byte change to a spec file changes its digest. Implementations and proofs can
+be repaired under the existing approval while the subject stays identical.
+The [review protocol](../docs/specification-review.md) specifies the signed bytes,
+pin, operator trust list and threshold. Release and verification each reconstruct
+the subject and verify the signatures independently. Identity separation between
+submitters and reviewers is an external policy. Omoikane and Naobi MUST NOT
+modify spec files or policy. A tool that believes the specification is wrong
+produces a *spec change proposal* for human review.
 
 ### 10.4 Lints
 
@@ -583,6 +616,15 @@ Lifting (§2.1) extends as follows. A specification sees:
 
 A type declares its view with a `spec fn view(&self) -> V` in an inherent `impl`, and `x@`
 is sugar for it. The `std` collections are verified against their views (D-172).
+
+In a specification function or closed example, a literal `[e₁, …, eₙ]` expected at
+`Vec<T>` describes a vector with those elements in order and capacity `n`. Each
+element must check at `T`. In a closed example, a position expecting `Box<T>` can
+also take the exact payload `T`, including all its refinements. The interpreter
+supplies fresh storage when it runs the example. Neither rule grants an executable
+conversion. A mathematical map alone does not specify the storage of a hash table.
+The specification functions `std::collections::empty_table` and
+`std::collections::singleton_table` construct witnesses for the string-keyed table.
 
 `Map<K, V>` and `Set<T>` join the mathematical types (they were [future] in §2):
 

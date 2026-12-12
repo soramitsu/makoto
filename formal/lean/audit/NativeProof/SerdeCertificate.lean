@@ -90,6 +90,7 @@ private theorem field (c : Cert) (k : Key) :
   case base => rfl
   case id => rfl
   case goal => rfl
+  case prepared => rfl
   case translation => simp [fieldValue,render,memberValue,selectors]
   case components =>
     rw [fieldValue,render]
@@ -115,7 +116,7 @@ private theorem key_names (a b : Key) : name a = name b ↔ a = b := by
 
 private theorem field_keys (c : Cert) : structKeys c = visible c := by
   cases p : c.parts.isEmpty <;> cases z : c.cuts.isEmpty <;> cases s : c.steps.isEmpty <;>
-    simp [structKeys,visible,present,p,z,s]
+    cases flag : c.prepared <;> simp [structKeys,visible,present,p,z,s,flag]
 
 private def pairs (c : Cert) (ks : List Key) := ks.map fun k => (name k,fieldValue c k)
 

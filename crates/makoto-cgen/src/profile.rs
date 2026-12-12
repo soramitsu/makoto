@@ -1,7 +1,7 @@
 //! [0.2] Whether a program uses any construct of the services profile (`kotowari/03-core.md`
 //! §6). A program that uses none is emitted by exactly the 0.1 paths, byte for byte. A
-//! program that uses one is emitted without the release pattern analyses, which were
-//! qualified against 0.1 shapes only, and with the 0.2 runtime conventions.
+//! program that uses one retains the 0.2 runtime conventions. Only functions
+//! with 0.1 shapes remain eligible for guarded scalar slice bounds hoisting.
 use makoto_core::*;
 
 pub(crate) fn uses_02(program: &Program) -> bool {
@@ -27,7 +27,7 @@ fn type_02(def: &TypeDef) -> bool {
     }
 }
 
-fn func_02(f: &Func) -> bool {
+pub(crate) fn func_02(f: &Func) -> bool {
     f.partial
         || f.effects.iter().any(|e| e.is_02())
         || f.intrinsic.is_some_and(Intrinsic::is_02)

@@ -215,7 +215,12 @@ fn eligible(term: &Term, params: &[Bid], depth: usize, remaining: &mut usize) ->
         Term::Neg(a) | Term::BNot(a) | Term::Not(a) | Term::Proj(a, _) => child(a),
         Term::Infix(_, a, b) => child(a) && child(b),
         Term::Ite(c, a, b) | Term::CIte(_, c, a, b) => child(c) && child(a) && child(b),
-        Term::App(f, args) => child(f) && args.iter().all(child),
+        // Only the typed empty literals carry explicit type arguments.
+        Term::App(f, args) => match (f.as_ref(), args.as_slice()) {
+            (Term::Const("@Makoto.V2.Map.empty"), [Term::Type(_), Term::Type(_)])
+            | (Term::Const("@Makoto.V2.Set.empty"), [Term::Type(_)]) => true,
+            _ => child(f) && args.iter().all(child),
+        },
         Term::ListLit(_, values) => values.iter().all(child),
         Term::StructLit(_, fields) => fields.iter().all(|(_, x)| child(x)),
         Term::StructUpdate(s, _, v) => child(s) && child(v),

@@ -31,6 +31,7 @@ fn prove(ctx: &Ctx, pkg: &Package) -> i32 {
             "package": pkg.manifest.name,
             "core": p.digest().map(|d| d.to_string()).unwrap_or_default(),
             "sources": pkg.inventory.tree.to_string(),
+            "review_digest": crate::review::candidate(pkg),
             "functions": fns,
             "spec_functions": p.spec_fns.len(),
             "lemmas": p.lemmas.len(),

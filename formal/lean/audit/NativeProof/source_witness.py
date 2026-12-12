@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+from fixture_cli import rehearsal_flags
+
 sys.dont_write_bytecode = True
 import core_witness
 
@@ -43,9 +45,9 @@ def audit(cli, runner, where, coefficient):
     good, bad = where / "good", where / "bad"
     package(good, coefficient, "x >= 0")
     package(bad, coefficient, "x > 0")
-    run([cli, "build", "--release", "--native-proofs"], good)
+    run([cli, "build", "--release", *rehearsal_flags(cli), "--native-proofs"], good)
     result = good / "target/release"
-    run([cli, "verify", result / "witness.ofuda", result / "witness"], good)
+    run([cli, "verify", *rehearsal_flags(cli), result / "witness.ofuda", result / "witness"], good)
     cert = json.loads((result / "witness.ofuda").read_text())
     obligation, = cert["obligations"]
     evidence = json.loads((result / "witness.evidence" / obligation["evidence"].removeprefix("sha256:")).read_bytes())
@@ -193,7 +195,7 @@ run_cmd checkNativeProofAxioms `fromActualDriver
     for command in ([lean, "-DwarningAsError=true", "-o", "Concrete.olean", "Concrete.lean"],
                     [checker, "Concrete"]):
         subprocess.run(command, cwd=where, env=env, check=True)
-    refusal = run([cli, "build", "--release", "--native-proofs"], bad, ok=False)
+    refusal = run([cli, "build", "--release", *rehearsal_flags(cli), "--native-proofs"], bad, ok=False)
     if GOAL not in refusal or (bad / "target/release/witness.ofuda").exists():
         raise ValueError("mutant did not fail on its false source obligation")
     print(f"Independent kernel accepted {GOAL} with weights {weights} and rejected the strict mutation.")

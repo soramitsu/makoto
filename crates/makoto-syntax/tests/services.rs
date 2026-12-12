@@ -148,8 +148,14 @@ fn traits_and_impls() {
     accept(SPEC, "spec fn f() -> bool;");
     assert_eq!(errs(IMPL, "lemma l() ensures true;"), [codes::UNEXPECTED_TOKEN]);
     assert_eq!(errs(IMPL, "impl S { fn f(self: Self) {} }"), [codes::UNEXPECTED_TOKEN]);
-    // Roles: a trait may be declared in an interface file; an impl only in an implementation.
+    // An interface can seal an inherent method, but cannot define its body or implement a trait.
     accept(SPEC, "pub trait Show { fn show(&self) -> u8; }");
+    accept(SPEC, "impl S { pub fn code(&self) -> u8 ensures result > 0; }");
+    assert_eq!(errs(SPEC, "impl S { pub fn code(&self) -> u8 { 1 } }"), [codes::FN_BODY_ROLE]);
+    assert_eq!(errs(SPEC, "impl S { fn a(); fn b() {} }"), [codes::FN_BODY_ROLE]);
+    assert_eq!(errs(IMPL, "impl S { fn a(); }"), [codes::FN_BODY_ROLE]);
+    assert_eq!(errs(SPEC, "impl Show for S { fn a(); }"), [codes::ITEM_NOT_ALLOWED_IN_ROLE]);
+    assert_eq!(errs(SPEC, "impl S { spec fn a() -> bool; }"), [codes::ITEM_NOT_ALLOWED_IN_ROLE]);
     assert_eq!(errs(SPEC, "impl S {}"), [codes::ITEM_NOT_ALLOWED_IN_ROLE]);
     assert_eq!(errs(PROOF, "trait T {}"), [codes::ITEM_NOT_ALLOWED_IN_ROLE]);
 }
@@ -368,9 +374,9 @@ fn boundaries_of_type_arguments_closures_and_dereferences() {
     assert_eq!(accept_expr("f(&*s, &mut *b, a * *c)"), "(call f (& (deref s)) (&mut (deref b)) (* a (deref c)))");
     assert_eq!(exec_errs("if c { } *p = 1;"), [codes::NOT_A_PLACE]);
     accept(IMPL, "fn t() { if c { }; *p = 1; }");
-    // Paths keep two segments (nested modules stay excluded), so the spec's `std::task::spawn`
-    // is written `task::spawn`.
-    assert_eq!(exec_errs("std::task::spawn(f);"), [code(Unsupported::NestedModules)]);
+    // Only the carried library can qualify a module name (ch. 05 §11.4).
+    assert_eq!(accept_expr("std::task::spawn(f)"), "(call std::task::spawn f)");
+    assert_eq!(exec_errs("app::task::spawn(f);"), [code(Unsupported::NestedModules)]);
     assert_eq!(accept_expr("E::V { x: a, y: b }"), "(struct-lit E::V (x a) (y b))");
 }
 

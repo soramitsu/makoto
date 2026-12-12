@@ -2,7 +2,7 @@
 //! proposed witness and native evidence bytes come from the certificate.
 use super::certificate::{Certificate, Evidence, Record, SCHEMA};
 use super::{proof, search, surface};
-use crate::native_proof;
+use crate::native_proof::{self, Version};
 use crate::package::frozen::Frozen;
 use crate::prove::{generate_goals, Generated};
 use crate::Package;
@@ -90,9 +90,9 @@ impl VerifyError {
 pub(super) struct Pair<'a> {
     pub old: &'a Frozen,
     pub new: &'a Frozen,
-    a: Package,
-    b: Package,
-    delta: Comparison,
+    pub(super) a: Package,
+    pub(super) b: Package,
+    pub(super) delta: Comparison,
     ordinary: Generated,
     pub baseline: Digest,
 }
@@ -100,9 +100,12 @@ pub(super) struct Pair<'a> {
 impl<'a> Pair<'a> {
     pub fn new(old: &'a Frozen, new: &'a Frozen, a: Package, b: Package) -> Result<Self, String> {
         if old.closure.root != new.closure.root { return Err("different package names".into()); }
+        if a.rules() != b.rules() {
+            return Err("comparison across different Ukehi rule versions is not established".into());
+        }
         let delta = surface::compare(old, &a, new, &b)?;
         let ordinary = generate_goals(&a).map_err(diagnostics)?;
-        let base = native_proof::base(&ordinary, &native_proof::identity().kernel.build);
+        let base = native_proof::base(&ordinary, &native_proof::identity_of(Version::of(&ordinary)).kernel.build);
         let baseline = surface::baseline(old, &a, base);
         Ok(Self { old, new, a, b, delta, ordinary, baseline })
     }
@@ -134,7 +137,7 @@ impl<'a> Pair<'a> {
         Record {
             schema: SCHEMA.into(), checker: "kamotsu-r15/1".into(),
             from: json!(self.old.closure), to: json!(self.new.closure),
-            baseline: self.baseline, toolchain: native_proof::identity().to_json(),
+            baseline: self.baseline, toolchain: native_proof::identity_of(Version::of(&self.ordinary)).to_json(),
             verdict: "compatible".into(), added_modules: self.delta.added_modules.clone(),
             narrowed: BTreeSet::new(), bases: BTreeMap::new(), goals: vec![], finding: Value::Null,
         }
@@ -159,12 +162,13 @@ impl<'a> Pair<'a> {
             return Ok(Certificate { record, objects: BTreeMap::new() });
         }
 
-        let old_fail = |r| Open::package(&self.a, format!("OLD under {}: {r}", native_proof::PROFILE));
-        let new_fail = |r| Open::package(&self.b, format!("NEW under {}: {r}", native_proof::PROFILE));
+        let version = Version::of(&self.ordinary);
+        let old_fail = |r| Open::package(&self.a, format!("OLD under {}: {r}", version.profile()));
+        let new_fail = |r| Open::package(&self.b, format!("NEW under {}: {r}", version.profile()));
         let old = Phase::new(self.a.program(), self.ordinary.clone()).map_err(old_fail)?;
         let new = Phase::new(self.b.program(), generate_goals(&self.b).map_err(|ds| new_fail(diagnostics(ds)))?)
             .map_err(new_fail)?;
-        let kernel = native_proof::identity().kernel.build;
+        let kernel = native_proof::identity_of(version).kernel.build;
         let mut evidence = Evidence::default();
         let all_old = ordinary_rows(input, "old", &old, |_| true)?;
         let old_proved = append_rows(&mut evidence, "old", &old, all_old);
@@ -271,7 +275,7 @@ fn ordinary_rows(input: &Input<'_>, name: &str, phase: &Phase, selected: impl Fn
             match input.row(name, phase, i) {
                 Ok(data) => bytes = Some(data),
                 Err(mut e) => {
-                    e.detail = format!("{name} failed qualification under {}: {}", native_proof::PROFILE, e.detail);
+                    e.detail = format!("{name} failed qualification under {}: {}", Version::of(&phase.generated).profile(), e.detail);
                     let mut failure = Open::row(&ob.item, "qualification", &ob.id, e);
                     failure.source = Some((name == "new", ob.span));
                     open.push(failure);

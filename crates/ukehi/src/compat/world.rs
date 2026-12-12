@@ -146,6 +146,7 @@ impl<'a> World<'a> {
                 TypeDef::Enum(e) => {
                     self.name(&mut e.name);
                     e.span = Span::DUMMY;
+                    for t in e.payloads.iter_mut().flatten() { self.ty(t); }
                 }
                 TypeDef::Refine(r) => {
                     self.name(&mut r.name);
@@ -181,7 +182,7 @@ impl<'a> World<'a> {
             name: f.name.clone(), public: f.public, test: f.test, inline_always: false, params: f.params.clone(),
             ret: f.ret.clone(), locals: f.locals[..f.params.len()].to_vec(),
             requires: f.requires.clone(), ensures: f.ensures.clone(), decreases: f.decreases.clone(),
-            effects: f.effects.clone(), body: None, intrinsic: None, partial: f.partial, span: Span::DUMMY,
+            effects: f.effects.clone(), body: None, intrinsic: None, trait_contract: None, partial: f.partial, span: Span::DUMMY,
         };
         self.name(&mut contract.name);
         self.ty(&mut contract.ret);

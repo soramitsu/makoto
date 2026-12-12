@@ -9,8 +9,11 @@ import shutil
 import subprocess
 import tempfile
 
+from fixture_cli import rehearsal_flags
+
 import branch_execution
 import loop_goals
+from runtime_arithmetic import block
 import mixed_receipt as mixed
 import receipt_identity as identity
 
@@ -186,11 +189,19 @@ def check_interpreter():
         raise ValueError("Ukehi's loop obligation rules have changed")
     root = mixed.core.ROOT / "crates/makoto-interp/src"
     execute = (root / "exec.rs").read_text()
-    body = execute[execute.index("    fn run_loop("):execute.index("    fn measure(")]
-    if hashlib.sha256(body.encode()).hexdigest() != "a10a0f7c446a76a47807bf2a44e78f5c019c5c5711d897b6984541a0b1b70071":
+    # Continuations run Top (invariants and measure), Head (test), then Body
+    # (back edge). Pin the driver too, including the initial phase and PC.
+    body = "\n".join(block(execute, signature) for signature in (
+        "pub(crate) fn run_frames(&mut self, frames: &mut Vec<Frame<'p>>) -> X<Event> {",
+        "fn loop_step(&mut self, fr: &mut Frame<'p>) -> X<Step<'p>> {",
+        "fn measure(&self, env: &Env, ms: &[Spec]) -> Result<Vec<BigInt>, Stop> {",
+        "fn descends(old: &[BigInt], new: &[BigInt]) -> bool {",
+    ))
+    if hashlib.sha256(body.encode()).hexdigest() != "01879a9a5d9888a193a7d8c33b06a70b83e23362a883e3da793e5165853dd8e6":
         raise ValueError("review the reference interpreter's loop execution and contract-event order")
     rules = {
-        "exec.rs": ["Rvalue::Load(pl) => Self::read_place(fr, pl),",
+        "exec.rs": ["StmtKind::While { .. } => Ok(Step::Loop(s)),",
+                    "Rvalue::Load(pl) => Self::read_place(fr, pl),",
                     "return n < o && !o.is_negative();"],
         "value.rs": ["let fit = |v: i128| if t.contains(v) { Ok(v) } else { Err(FaultClass::Overflow) };",
                      "BinOp::Sub => fit(a - b),"],
@@ -210,10 +221,10 @@ def qualify(work, cli, compiler, harness, lean_bin, lean_path):
     pkg = work/"loopcheck"
     (pkg/"src/main.mkt").write_text(SOURCE)
     cmd = [cli,"--package",pkg]
-    subprocess.run([*cmd,"build","--release"],cwd=work,env=native,check=True)
+    subprocess.run([*cmd,"build","--release", *rehearsal_flags(cli)],cwd=work,env=native,check=True)
     artifact = pkg/"target/release/loopcheck"
     archive = artifact.with_suffix(".ofuda")
-    subprocess.run([*cmd,"verify",archive,artifact],cwd=work,env=native,check=True)
+    subprocess.run([*cmd,"verify", *rehearsal_flags(cli),archive,artifact],cwd=work,env=native,check=True)
     ofuda = json.loads(archive.read_bytes())
     source = subprocess.check_output([compiler,"emit-core",pkg],cwd=work,env=native).removesuffix(b"\n")
     if identity.tagged("core",source) != ofuda["core"] or ofuda["assumptions"] or any(

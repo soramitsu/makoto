@@ -41,9 +41,13 @@ rule and add policy checks, artifact reproduction and certificate handling.
 - `build` = `digest(tool, inventory)`, where the inventory (computed by `build.rs` at compile
   time) is the canonical JSON array, sorted by path, of `[workspace-relative path, lower-case
   SHA-256]` for: the root `Cargo.toml` and `Cargo.lock`; every crate's `Cargo.toml`,
-  `build.rs` and every file under its `src/`; `formal/lean/{lean-toolchain,Makoto.lean,
-  lakefile.toml}` and `formal/lean/Makoto/**/*.lean`; `formal/saniwa/*.lean`, its
-  `lakefile.toml`, `lean-toolchain` and `Saniwa/**/*.lean`; then `["rustc", <rustc -vV>]`.
+  `build.rs` and every file under its `src/`; the C sources and headers under
+  `crates/makoto-cgen/vendor/mimalloc/`; the embedded `std/*.mkt` files, including
+  `std/intrinsics.spec.mkt`; `formal/lean/{lean-toolchain,lean-toolchain.sha256,Makoto.lean,
+  lakefile.toml,lake-manifest.json}` and `formal/lean/Makoto/**/*.lean`; `formal/saniwa/*.lean`, its
+  `lakefile.toml`, `lake-manifest.json`, `lean-toolchain` and `Saniwa/**/*.lean`; then `["rustc", <rustc -vV>]`.
+  The build and the separate 0.2 `std` and `intrinsic_contracts` digests use the same
+  snapshot. Compilation fails if the front end embeds different contract bytes.
   Rust builds are not byte-reproducible across profiles and hosts, so the bootstrap names
   its build by what it was built from. Tests, docs and generated output are excluded. Any
   change to any toolchain source is a different toolchain (and makes every lock stale).
@@ -79,11 +83,14 @@ kamotsu/staging/                release staging (removed after each command)
 kamotsu/checked/, kamotsu/native/, kamotsu/verify-<pid>/   scratch of build, test --native, verify
 ```
 
-The default native witness store is `$XDG_CACHE_HOME/kamotsu/witnesses/v1`, falling
-back to `$HOME/.cache/kamotsu/witnesses/v1`. `KAMOTSU_EVIDENCE_CACHE=<dir>` sets the
+The default native witness store is `$XDG_CACHE_HOME/kamotsu/witnesses/v2`, falling
+back to `$HOME/.cache/kamotsu/witnesses/v2`. `KAMOTSU_EVIDENCE_CACHE=<dir>` sets the
 cache root for either proof profile. `off` disables reuse. The native store keys each
-witness by toolchain build, proof profile, producer version, regenerated proof base,
-obligation ID and goal digest. Each reader holds a per-key lock through replay.
+witness by toolchain build, proof profile, producer version, rules, prelude, canonical
+statement and its transitive definitions. Each reader holds a per-key lock through
+replay. The producer rebinds a candidate to the current base, obligation ID and full
+goal digest before the normal checker decides whether to accept it. Independent
+verification reads only the supplied evidence and checks its bindings unchanged.
 Writers publish accepted evidence atomically. After writes, Kamotsu reclaims the
 oldest published witnesses above the byte budget, skipping active keys. The default
 budget is 256 MiB and `KAMOTSU_WITNESS_CACHE_BYTES` overrides it.
@@ -140,6 +147,7 @@ diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard 
 | `workspace-member` | `member`, `root`, `phase` and the member's `exit_code` on completion |
 | `build-history` | `root`, `operation`, `exit_code`, `plan_digest` (null if discovery failed), `replaced` (`NAME=DIR` per local replacement), and `recorded` |
 | `witness-cache` | `package`, `profile`, `searches`, `replays`, `cache_hits`, `rejected`, `bytes_read`, `bytes_written` |
+| `proof-coverage` | Native replay totals, ordered `obligations`, `translation_counts`, definition diagnostics and `generic_items` grouped by qualified template name |
 | `rebuild` | latest attempt's `root`, `operation`, `exit_code`, `plan_digest`, `replaced`, requested `step`, `step_status`, `changes`, `first_affected_step`, and native proof work |
 | `diagnostic` | `severity`, `code`, `message`, `location` (`file`, `line`, `column`, `end_line`, `end_column` or `null`), `labels`, `notes` (`Diagnostic::to_json`) |
 | `text` | `text` |
@@ -162,6 +170,21 @@ diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard 
 | `explain` | `id`, `goal`, `status`, `provenance`; for the code `K0008` or `K0009`, `id` and `explanation` |
 | `audit` | `granted`, `used`, `reachable`, `functions`, `ledger`. With `--index`, `registry` gives the name, index digest and findings, including when package checking fails. |
 | `run` | `exit_status`, `unknown_checks` |
+
+Each row of `generic_items` reports `item`, `instance_count`, `searches`, `replays`,
+`replayed`, `open` and `elapsed_us`. Coverage searches afresh for each obligation.
+`replays` counts checker invocations, and `replayed` counts goals that closed.
+The time sums the workers' search and replay durations in microseconds. It can
+exceed wall time when workers run concurrently. More than 32 instances of one
+generic function trigger warning `W0921`. Repeated calls to the same instance
+count once.
+
+An `interpreter` example record also has `contract` (`admits` or `forbids`) and
+`stated_outcome_matches`. The latter is a Boolean for an executed positive example
+and `null` for negative or unexecuted examples. On a normal return that differs from
+the admitted outcome, `difference` gives the first differing component as display
+strings `path`, `stated` and `observed`. Otherwise `difference` is `null`. The
+contract may permit several outcomes, so a difference alone does not change `passed`.
 
 `test --native` emits one `native` record for every test and every example, after the
 interpreter's: `passed` is `true` only when the native run agrees with the interpreter's;
@@ -533,7 +556,7 @@ and the checks that protect a passing client.
 | `public_contracts_in_spec_files` | Linked public non-test executable functions without a spec-file declaration | An empty OLD outside set stays empty. Each owner also qualifies. |
 | `positive_examples` | Replayed positive examples of each linked public non-test executable | NEW meets OLD's minimum and each retained function's count. |
 | `negative_examples` | Replayed negatives of those functions without a singleton exemption | Same checks with exempt functions excluded from the floor. |
-| `review_attestations` | No source fact. A positive request always fails | Per-owner static qualification. |
+| `review_attestations` | A decrease weakens the release policy | Compare each owner. Release and verification separately check the signed subject. |
 | `reviewers` | Not dependency-observable. Verifier-only allow-list with no source predicate | No source comparison. |
 | `capabilities` | Union of granted, used and reachable capabilities. Used includes private and test declarations, reachable is a subset | Per-owner `grants`, `declared-effects`, `policy/capabilities` and compiler qualification. |
 | `rebuild` | Not dependency-observable by source checking. Release reads the root artifact's rebuild outcome and reproducibility flag | Release verifies reproduction separately. |
@@ -546,7 +569,7 @@ and the checks that protect a passing client.
 | `evaluate` | Compiler and specification facts, family statuses, assumptions and release reproduction | Qualification, full replay and empty ledgers cover the source predicates. Release checks native reproduction. |
 | `compiler_reasons` | Stage, kernel and the union of the three capability sets | Same profile, grants and declared-effect subsets. |
 | `specification_reasons` | Outside set, example records, exemptions and proved IDs | Apply OLD's attained policy to NEW's records after full replay. Empty domains have unbounded floors. |
-| `static_refusals` | Each owner's verified-codegen and unproven-assumption requests, attestation count, minimum stage and empty kernel allow-list | Both sides run static qualification for every owner before green. |
+| `static_refusals` | Each owner's verified-codegen and unproven-assumption requests, minimum stage and empty kernel allow-list | Both sides run static qualification for every owner before green. |
 | `check_compiler_profile` | Root's linked capabilities and every dependency's separately compiled capability sets and policy | Run the same check during qualification and preserve per-owner grants and declared effects. |
 
 On semantic red, `old` covers all ordinary rows. The `new` rows cover

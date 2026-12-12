@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from flow import linkage, signed, words
 from macho import Image, require
-from norito import PACKAGE, ROOT, command, sha, snapshot_source, write_json
+from norito import PACKAGE, ROOT, command, parse_source_verification, sha, snapshot_source, write_json
 from release import (
     checksum_domains, checksum_domains_fixtures, composition_guards, compose_sha, compose_sha_final_domains,
     compose_sha_loops, control_bounds, fixture_domains, forward_domains, frame_domains,
@@ -240,7 +240,7 @@ def run(args, stage):
 
     def source_replay():
         with (stage / "source-replay.log").open("wb") as log:
-            command([args.kamotsu, "--message-format", "json", "--package", args.package, "verify", ofuda, artifact], cwd=ROOT,
+            command([args.kamotsu, "--message-format", "json", "--package", args.package, "verify", ofuda, artifact, *args.review_flags], cwd=ROOT,
                     stdout=log, stderr=log, env=dict(os.environ, KAMOTSU_JOBS=os.getenv("KAMOTSU_JOBS", "10")))
 
     def readers():
@@ -297,7 +297,7 @@ if __name__ == "__main__":
     parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--replay", type=Path, help="regenerate site goals and replay archived solver refutations")
-    args = parser.parse_args()
+    args = parse_source_verification(parser)
     for name, value in vars(args).copy().items():
         if isinstance(value, Path):
             setattr(args, name, value.resolve())

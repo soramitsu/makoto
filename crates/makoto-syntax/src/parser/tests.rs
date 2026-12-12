@@ -2,6 +2,26 @@ use super::*;
 use crate::debug;
 
 #[test]
+fn standard_library_qualification_is_a_services_feature() {
+    let src = "use std :: cmp :: max;
+               fn choose(a: std::num::Word) -> u8 {
+                   assert true by unfold(std::cmp::law);
+                   std::cmp::max::<u8>(a, 2)
+               }";
+    let parsed = parse(FileId(4), Some(FileRole::Impl), src);
+    assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+    let ItemKind::Use(u) = &parsed.file.items[0].kind else { panic!() };
+    assert_eq!(u.module.name, "std::cmp");
+    assert_eq!(&src[u.module.span.lo as usize..u.module.span.hi as usize], "std :: cmp");
+    let old = crate::profile::constructs_beyond_0_1(&parsed.file);
+    assert_eq!(old.iter().filter(|d| d.code == "E0224").count(), 4, "{old:?}");
+    for bad in ["use m::n::item;", "use std::m::n::item;", "fn f() { m::n::item() }", "fn f() { std::m::n::item() }"] {
+        let rejected = parse(FileId(4), Some(FileRole::Impl), bad);
+        assert!(rejected.diags.iter().any(|d| d.code == "E0224"), "{bad}: {:?}", rejected.diags);
+    }
+}
+
+#[test]
 fn specification_operators_keep_their_binding_across_formatting() {
     for (expression, expected) in [
         (

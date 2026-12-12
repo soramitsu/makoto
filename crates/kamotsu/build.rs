@@ -4,7 +4,9 @@
 //! The inventory is the canonical JSON array, sorted by path bytes, of
 //! `[workspace-relative path, lower-case SHA-256 of the file's bytes]` for every file that the
 //! toolchain is built from: the workspace and crate manifests, `Cargo.lock`, every file under
-//! each crate's `src/` (and its `build.rs`), the tool-owned Lean sources and build inputs under
+//! each crate's `src/` (and its `build.rs`), the embedded standard library and intrinsic
+//! contracts, the vendored mimalloc C sources and headers,
+//! the tool-owned Lean sources and build inputs under
 //! `formal/lean` and `formal/saniwa`, followed by one record `["rustc", "<rustc -vV output>"]`.
 //! `kamotsu` hashes it with domain `tool` at run time; that is `toolchain.build`.
 //!
@@ -37,6 +39,10 @@ fn main() {
         }
         walk(&root, &krate.join("src"), &|_| true, &mut records);
     }
+    // The static Linux runtime embeds these sources through include_str!.
+    // Bind them in the source inventory as well as the Linux /2 recipe.
+    walk(&root, &crates.join("makoto-cgen/vendor/mimalloc"),
+        &|p| p.extension().is_some_and(|e| e == "c" || e == "h"), &mut records);
     let lean = root.join("formal/lean");
     for name in ["lean-toolchain", "lean-toolchain.sha256", "Makoto.lean", "lakefile.toml", "lake-manifest.json"] {
         let path = lean.join(name);
@@ -59,6 +65,10 @@ fn main() {
         println!("cargo:rerun-if-changed={}", dir.display());
     }
 
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    // The native replay base uses the build fingerprint. Bind it to the
+    // same snapshot as the two separate 0.2 library and contract digests.
+    records.extend(std_identity(&root, &out_dir));
     records.sort();
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let version = Command::new(rustc)
@@ -82,13 +92,13 @@ fn main() {
         json.push(']');
     }
     json.push(']');
-    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     fs::write(out_dir.join("toolchain_sources.json"), json).expect("write the toolchain source inventory");
-    std_identity(&root, &out_dir);
 }
 
-/// [0.2] The `std` library the toolchain carries (ch. 05 §11.4): the `.mkt` files directly
-/// under `std/` (`std/check/`, its test package, is not part of it). Writes
+/// [0.2] The `std` library the toolchain carries (ch. 05 §11.4). The text and
+/// collections libraries are also standalone packages. Embed their actual source
+/// files once, with the same flat module names as the files directly in `std/`.
+/// Test packages, package manifests and artifacts stay outside the inventory. Writes
 /// - `std/<file>`, a copy of each, and `std_files.rs`, the slice of `(file name, bytes)` that
 ///   `kamotsu` embeds and links into every 0.2 program;
 /// - `std_sources.json`, the inventory of exactly those bytes, in the record shape of the
@@ -98,7 +108,7 @@ fn main() {
 ///
 /// Each file is read once, so the embedded bytes and the identity are of one snapshot. All are
 /// empty while the tree has no `std/` directory.
-fn std_identity(root: &Path, out_dir: &Path) {
+fn std_identity(root: &Path, out_dir: &Path) -> Vec<(String, String)> {
     let std_dir = root.join("std");
     println!("cargo:rerun-if-changed={}", std_dir.display());
     let copies = out_dir.join("std");
@@ -107,7 +117,12 @@ fn std_identity(root: &Path, out_dir: &Path) {
     let mut records = Vec::new();
     let mut embedded = String::from("&[\n");
     let mut intrinsics = Vec::new();
-    for e in sorted_entries(&std_dir) {
+    let mut sources = sorted_entries(&std_dir);
+    for package in ["text", "collections"] {
+        sources.extend(sorted_entries(&std_dir.join(package).join("src")));
+    }
+    sources.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    for e in sources {
         let Some(name) = e.file_name().and_then(|n| n.to_str()).map(str::to_owned) else { continue };
         let Ok(meta) = fs::symlink_metadata(&e) else { continue };
         if name.starts_with('.') || !meta.is_file() || !name.ends_with(".mkt") {
@@ -117,7 +132,9 @@ fn std_identity(root: &Path, out_dir: &Path) {
         let bytes = fs::read(&e).expect("read a std source");
         let mut h = Sha256::new();
         h.update(&bytes);
+        // Both inventories use the flat path of the embedded module.
         records.push((format!("std/{name}"), h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        assert!(!copies.join(&name).exists(), "duplicate embedded std source `{name}`");
         fs::write(copies.join(&name), &bytes).expect("copy a std source");
         embedded.push_str(&format!("    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/std/\", {name:?}))),\n"));
         if name == "intrinsics.spec.mkt" {
@@ -140,6 +157,7 @@ fn std_identity(root: &Path, out_dir: &Path) {
     fs::write(out_dir.join("std_sources.json"), json).expect("write the std inventory");
     fs::write(out_dir.join("std_files.rs"), embedded).expect("write the embedded std list");
     fs::write(out_dir.join("std_intrinsics.spec.mkt"), intrinsics).expect("write the intrinsic contract module");
+    records
 }
 
 fn sorted_entries(dir: &Path) -> Vec<PathBuf> {

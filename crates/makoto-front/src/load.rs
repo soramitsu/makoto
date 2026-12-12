@@ -56,6 +56,7 @@ pub(crate) struct Loaded {
     /// The parsed files, indexed by `FileId`; `None` for a file that is not valid UTF-8.
     pub asts: Vec<Option<ast::File>>,
     pub modules: Vec<ModuleSrc>,
+    pub coercions: Vec<crate::fn_values::Coercion>,
 }
 
 struct Candidate<'a> {
@@ -108,6 +109,7 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::L
     let mut source_map = SourceMap::new();
     let mut paths = Vec::new();
     let mut asts = Vec::new();
+    let mut coercions = Vec::new();
     // (module name, role) -> file
     let mut by_module: BTreeMap<(String, usize), FileId> = BTreeMap::new();
     let mut parse_failed = false;
@@ -160,7 +162,7 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::L
             asts.push(None);
             continue;
         };
-        let (tree, pd) = makoto_syntax::parse_file(file, role, text);
+        let (mut tree, pd) = makoto_syntax::parse_file(file, role, text);
         if pd.has_errors() {
             parse_failed = true;
         } else {
@@ -170,7 +172,11 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::L
             // yet (`gate`).
             let beyond = match profile {
                 crate::LanguageProfile::V0_1 => makoto_syntax::profile::constructs_beyond_0_1(&tree),
-                crate::LanguageProfile::V0_2 => crate::gate::unchecked_constructs(&tree),
+                crate::LanguageProfile::V0_2 => {
+                    crate::derives::expand(&mut tree);
+                    crate::fn_values::expand(&mut tree, text, diags, &mut coercions);
+                    crate::gate::unchecked_constructs(&tree)
+                }
             };
             if !beyond.is_empty() {
                 parse_failed = true;
@@ -253,5 +259,5 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::L
             ));
         }
     }
-    Some(Loaded { source_map, paths, asts, modules })
+    Some(Loaded { source_map, paths, asts, modules, coercions })
 }

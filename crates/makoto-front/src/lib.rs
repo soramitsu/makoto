@@ -29,10 +29,14 @@ mod conc;
 mod consts;
 mod control;
 mod data;
+mod derives;
 mod drops;
+mod heap;
+mod intrinsics;
 mod env;
 mod exec;
 mod gate;
+mod fn_values;
 mod items;
 mod load;
 mod loans;
@@ -45,9 +49,15 @@ mod shimenawa;
 mod spec;
 mod spec02;
 pub mod surface;
+mod traits;
 mod types;
 
 pub use load::source_map;
+pub use mono::rewrite_calls;
+
+/// The trusted declaration bytes this front end uses when it attaches
+/// intrinsic contracts. Package tools can check their own embedded copy.
+pub const INTRINSIC_CONTRACTS: &[u8] = intrinsics::DECLARATIONS.as_bytes();
 
 use env::{Def, Env};
 use makoto_base::{Diagnostic, Diagnostics, SourceMap, Span};
@@ -181,6 +191,13 @@ pub struct FrontOutput {
     /// Public executable functions whose contract is not declared in a spec file (policy
     /// `public_contracts_in_spec_files`), in `Program.fns` order.
     pub public_without_contract: Vec<QName>,
+    /// Public, non-test executable declarations before monomorphization. The value
+    /// records whether the source contract belongs to a spec file. A reviewer
+    /// must also see templates for which this build needs no instance.
+    pub public_contracts: BTreeMap<QName, bool>,
+    /// Resolved public trait implementations, including logical definitions
+    /// outside spec files. An unrepresented dependency prevents review.
+    pub trait_review: Result<Option<makoto_base::Digest>, QName>,
     pub effects: EffectFacts,
     /// In `Program.examples` order.
     pub examples: Vec<ExampleFact>,
@@ -214,12 +231,26 @@ pub fn check_linked_package_as(
     options: &Options,
     linked: &[String],
 ) -> Result<FrontOutput, Diagnostics> {
+    check_linked_package_with_std(profile, files, options, linked, &BTreeSet::new())
+}
+
+/// Like [`check_linked_package_as`], with the module names of the compiler's own
+/// library. The driver establishes their provenance before merging the sources.
+/// A package's own files and ordinary linked dependencies cannot introduce
+/// `std::module::item` spellings.
+pub fn check_linked_package_with_std(
+    profile: LanguageProfile,
+    files: &[(&str, &[u8])],
+    options: &Options,
+    linked: &[String],
+    std_modules: &BTreeSet<String>,
+) -> Result<FrontOutput, Diagnostics> {
     let mut diags = Diagnostics::new();
     let loaded = match load::load(files, linked, profile, &mut diags) {
         Some(l) if !diags.has_errors() => l,
         _ => return Err(sorted(diags)),
     };
-    let mut env = Env::new(&loaded, profile);
+    let mut env = Env::with_std(&loaded, profile, std_modules);
     let parts = elaborate(&mut env);
     diags.extend(std::mem::take(&mut env.diags));
     let Some(parts) = parts.filter(|_| !diags.has_errors()) else { return Err(failure(diags)) };
@@ -294,9 +325,12 @@ fn elaborate(env: &mut Env) -> Option<Parts> {
     }
     env.check_struct_recursion();
     env.check_derive_copy();
+    let mut ok = true;
     for t in 0..env.types.len() {
-        if matches!(env.types[t].kind, env::TypeSrc::Alias(a) if a.refinement.is_some()) {
-            let _ = env.force_pred(t);
+        if matches!(env.types[t].kind, env::TypeSrc::Alias(a) if a.refinement.is_some())
+            || matches!(env.types[t].kind, env::TypeSrc::Invariant { .. })
+        {
+            ok &= env.force_pred(t).is_ok();
         }
     }
     for c in 0..env.consts.len() {
@@ -305,45 +339,82 @@ fn elaborate(env: &mut Env) -> Option<Parts> {
     for f in 0..env.fns.len() {
         let _ = env.force_fn_sig(f);
     }
+    fn_values::check_signatures(env);
     for f in 0..env.spec_fns.len() {
-        let _ = env.force_spec_sig(f);
+        if !env.spec_template(f) {
+            let _ = env.force_spec_sig(f);
+        }
     }
     for l in 0..env.lemmas.len() {
-        let _ = env.force_lemma_sig(l);
+        if !env.lemma_template(l) {
+            let _ = env.force_lemma_sig(l);
+        }
     }
 
-    // Bodies.
-    let mut ok = true;
+    // Contracts and proof steps can request more concrete logical bodies.
+    // Each table grows only at the tail. Lower each specialization exactly once,
+    // preserving existing source order and the direct IDs of non-generic programs.
     let mut spec_fns = Vec::new();
-    for i in 0..env.spec_fns.len() {
-        match items::lower_spec_fn(env, i) {
-            Ok(f) => spec_fns.push(f),
-            Err(()) => ok = false,
-        }
-    }
     let mut lemmas = Vec::new();
-    for i in 0..env.lemmas.len() {
-        match items::lower_lemma(env, i) {
-            Ok(l) => lemmas.push(l),
-            Err(()) => ok = false,
+    let (mut next_spec, mut next_lemma) = (0, 0);
+    let mut lower_logic = |env: &mut Env| {
+        let mut passed = true;
+        while next_spec < env.spec_fns.len() || next_lemma < env.lemmas.len() {
+            while next_spec < env.spec_fns.len() {
+                let i = next_spec;
+                next_spec += 1;
+                if env.spec_template(i) {
+                    continue;
+                }
+                match items::lower_spec_fn(env, i) {
+                    Ok(f) => spec_fns.push(f),
+                    Err(()) => passed = false,
+                }
+            }
+            while next_lemma < env.lemmas.len() {
+                let i = next_lemma;
+                next_lemma += 1;
+                if env.lemma_template(i) {
+                    continue;
+                }
+                match items::lower_lemma(env, i) {
+                    Ok(l) => lemmas.push(l),
+                    Err(()) => passed = false,
+                }
+            }
         }
-    }
+        passed
+    };
+    ok &= lower_logic(env);
     let mut fns = Vec::new();
     let mut charged = Vec::new();
-    for i in 0..env.fns.len() {
-        match items::lower_fn(env, i) {
-            Ok((f, facts)) => {
-                let d = shimenawa::check_init(&f);
-                if !d.is_empty() {
-                    ok = false;
-                    env.diags.extend(d);
-                }
-                fns.push(f);
-                charged.push(facts.charged);
+    // The tail grows while lowering calls in concrete bodies and in examples.
+    let mut next = 0;
+    let mut lower_pending = |env: &mut Env| {
+        let mut passed = true;
+        while next < env.fns.len() {
+            let i = next;
+            next += 1;
+            if env.fns[i].template() {
+                continue;
             }
-            Err(()) => ok = false,
+            match items::lower_fn(env, i) {
+                Ok((f, facts)) => {
+                    let d = shimenawa::check_init(&f);
+                    if !d.is_empty() {
+                        passed = false;
+                        env.diags.extend(d);
+                    }
+                    env.mono.order.push(i);
+                    fns.push(f);
+                    charged.push(facts.charged);
+                }
+                Err(()) => passed = false,
+            }
         }
-    }
+        passed
+    };
+    ok &= lower_pending(env);
     let mut examples = Vec::new();
     for i in 0..env.examples.len() {
         match items::lower_example(env, i) {
@@ -351,11 +422,15 @@ fn elaborate(env: &mut Env) -> Option<Parts> {
             Err(()) => ok = false,
         }
     }
+    ok &= lower_pending(env);
+    ok &= lower_logic(env);
     let entry = check_main_and_tests(env);
     if !ok || env.diags.has_errors() {
         return None;
     }
-    check_call_graphs(env, &fns, &spec_fns, &lemmas);
+    if !env.mono.enabled {
+        check_call_graphs(env, &fns, &spec_fns, &lemmas);
+    }
     check_module_graph(env);
     if env.diags.has_errors() {
         return None;
@@ -420,7 +495,14 @@ fn check_call_graphs(env: &mut Env, fns: &[Func], spec_fns: &[SpecFn], lemmas: &
         if recursive && f.inline_always {
             env.err(codes::RECURSIVE_INLINE, f.span, format!("`#[inline(always)]` requires a nonrecursive function, but `{}` calls itself", f.name));
         }
-        if recursive && f.decreases.is_empty() {
+        if !f.partial && edges[i].iter().any(|&j| fns[j].partial) {
+            shimenawa::visit_calls(f, &mut |id, _, span| {
+                if let Some(g) = id.index().checked_sub(first).and_then(|j| fns.get(j)).filter(|g| g.partial) {
+                    env.err(codes::PARTIAL_CALL_IN_TOTAL, span, format!("total function `{}` calls partial function `{}`", f.name, g.name));
+                }
+            });
+        }
+        if recursive && !f.partial && f.decreases.is_empty() {
             env.err(codes::RECURSION_WITHOUT_DECREASES, f.span, format!("`{}` calls itself and needs a `decreases` measure", f.name));
         }
         if !recursive && !f.decreases.is_empty() {
@@ -428,7 +510,19 @@ fn check_call_graphs(env: &mut Env, fns: &[Func], spec_fns: &[SpecFn], lemmas: &
         }
     }
     let names: Vec<(String, Span)> = fns.iter().map(|f| (f.name.to_string(), f.span)).collect();
-    report_cycles(env, &edges, &names, "function");
+    for comp in shimenawa::cycles(&edges) {
+        if let Some(&dispatch) = comp.iter().find(|&&i| fn_values::dispatch(&fns[i].name.name)) {
+            for &i in &comp {
+                shimenawa::visit_calls(&fns[i], &mut |id, _, span| {
+                    if id.index() == first + dispatch {
+                        env.err(codes::FN_VALUE_CYCLE, span, "a call through a function value forms a recursive cycle");
+                    }
+                });
+            }
+        } else {
+            report_cycle(env, &comp, &names, "function");
+        }
+    }
     // Lemmas.
     let edges: Vec<BTreeSet<usize>> = lemmas.iter().map(|l| l.body.as_deref().map(shimenawa::lemma_callees).unwrap_or_default()).collect();
     let names: Vec<(String, Span)> = lemmas.iter().map(|l| (l.name.to_string(), l.span)).collect();
@@ -454,13 +548,17 @@ fn check_call_graphs(env: &mut Env, fns: &[Func], spec_fns: &[SpecFn], lemmas: &
 
 fn report_cycles(env: &mut Env, edges: &[BTreeSet<usize>], names: &[(String, Span)], kind: &str) {
     for comp in shimenawa::cycles(edges) {
-        let list: Vec<&str> = comp.iter().map(|i| names[*i].0.as_str()).collect();
-        env.err(
-            codes::UNSUPPORTED_MUTUAL_RECURSION,
-            names[comp[0]].1,
-            format!("not supported in 0.1: mutual recursion ({kind} call cycle through {})", list.join(", ")),
-        );
+        report_cycle(env, &comp, names, kind);
     }
+}
+
+fn report_cycle(env: &mut Env, comp: &[usize], names: &[(String, Span)], kind: &str) {
+    let list: Vec<&str> = comp.iter().map(|i| names[*i].0.as_str()).collect();
+    env.err(
+        codes::UNSUPPORTED_MUTUAL_RECURSION,
+        names[comp[0]].1,
+        format!("not supported in 0.1: mutual recursion ({kind} call cycle through {})", list.join(", ")),
+    );
 }
 
 fn check_module_graph(env: &mut Env) {
@@ -483,11 +581,12 @@ fn check_module_graph(env: &mut Env) {
 /// a tuple `(A,B)` and a `Result` instance `Result<T,E>` in the prelude module, a method
 /// `Type::method` in the module of its `impl` block. Synthetic types are named in order of
 /// creation, so an element's name exists before the type that contains it.
-fn name_synthetic_items(env: &Env, program: &mut Program) {
+fn name_synthetic_items(env: &mut Env, program: &mut Program) {
     use makoto_core::names::{canonical_type, inherent_method_name, instance_name};
     let base = env.core_types.len();
-    for k in 0..env.synth.len() {
+    env.name_record_instances(program, |env, program, k| {
         let name = match &env.synth[k] {
+            env::SynthType::AllocError => "AllocError".into(),
             env::SynthType::Tuple(_) => canonical_type(program, &Ty::Struct(TypeId((base + k) as u32))),
             env::SynthType::Result(ok, err) => instance_name("Result", &[canonical_type(program, ok), canonical_type(program, err)]),
         };
@@ -496,12 +595,27 @@ fn name_synthetic_items(env: &Env, program: &mut Program) {
             TypeDef::Enum(e) => e.name.name = name,
             TypeDef::Refine(_) => unreachable!("synthetic types are structs and enums"),
         }
+    });
+    for &i in env.views.values() {
+        let method = &env.spec_fns[i];
+        program.spec_fns[env.spec_id(i).index()].name.name = env.member_name(method.src.imp, &method.name);
+    }
+    for (&i, m) in &env.traits.specs {
+        program.spec_fns[env.spec_id(i).index()].name.name = env.member_name(m.cx.imp, &env.spec_fns[i].name);
+    }
+    for (&i, m) in &env.traits.laws {
+        program.lemmas[env.lemma_id(i).index()].name.name = env.member_name(m.cx.imp, &env.lemmas[i].name);
     }
     for (&fi, &ii) in &env.method_of {
         let Some(self_ty) = env.impls[ii].self_ty.done() else { continue };
         let text = canonical_type(program, self_ty);
-        let f = &mut program.fns[Env::fn_id(fi).index()];
-        f.name.name = inherent_method_name(&text, &env.fns[fi].name);
+        let pos = env.mono.order.binary_search(&fi).expect("concrete method");
+        let f = &mut program.fns[Env::fn_id(pos).index()];
+        f.name.name = if env.traits.methods.contains_key(&fi) {
+            env.member_name(Some(ii), &env.fns[fi].name)
+        } else {
+            inherent_method_name(&text, &env.fns[fi].name)
+        };
     }
 }
 
@@ -546,14 +660,19 @@ fn assemble_program(env: &mut Env, loaded: &load::Loaded, parts: Parts, options:
         let span = rec_src.item.span;
         let id = TypeId(k as u32);
         let def = match env.types[idx].kind {
-            env::TypeSrc::Struct(_) => {
+            env::TypeSrc::Struct(s) => {
+                let origin = s.generics.as_ref().map(|_| TypeOrigin::Instance);
                 let fields = env.struct_fields(id).into_iter().map(|f| FieldDef { name: f.name, ty: f.ty }).collect();
-                TypeDef::Struct(StructDef { name, fields, copy: env.struct_is_copy(id), linear: false, origin: None, span })
+                let linear = rec_src.item.attrs.iter().any(|a| a.name.name == "linear");
+                TypeDef::Struct(StructDef { name, fields, copy: env.struct_is_copy(id), linear, origin, span })
             }
-            env::TypeSrc::Enum(_) => TypeDef::Enum(EnumDef { name, variants: env.enum_variants(id), payloads: env.enum_payloads(id), origin: None, span }),
-            env::TypeSrc::Alias(_) => {
-                let base = env.refine_base(id).unwrap_or(Ty::Bool);
-                let pred = env.force_pred(idx).unwrap_or_else(|()| Spec::new(SpecKind::Bool(true), Ty::Bool, span));
+            env::TypeSrc::Enum(_) => {
+                let origin = name.name.starts_with("{fn#").then_some(TypeOrigin::FnType);
+                TypeDef::Enum(EnumDef { name, variants: env.enum_variants(id), payloads: env.enum_payloads(id), origin, span })
+            }
+            env::TypeSrc::Alias(_) | env::TypeSrc::Invariant { .. } => {
+                let base = env.refine_base(id).expect("checked refinement base");
+                let pred = env.types[idx].pred.done().expect("checked refinement predicate").clone();
                 TypeDef::Refine(RefineDef { name, base, pred, span })
             }
         };
@@ -564,6 +683,14 @@ fn assemble_program(env: &mut Env, loaded: &load::Loaded, parts: Parts, options:
     for k in 0..env.synth.len() {
         let id = TypeId((env.core_types.len() + k) as u32);
         let def = match env.synth[k].clone() {
+            env::SynthType::AllocError => TypeDef::Struct(StructDef {
+                name: QName::new(env::PRELUDE_MODULE, "AllocError"),
+                fields: Vec::new(),
+                copy: true,
+                linear: false,
+                origin: None,
+                span: Span::DUMMY,
+            }),
             env::SynthType::Tuple(ts) => TypeDef::Struct(StructDef {
                 name: QName::new(env::PRELUDE_MODULE, ""),
                 fields: ts.into_iter().enumerate().map(|(i, ty)| FieldDef { name: i.to_string(), ty }).collect(),
@@ -612,9 +739,6 @@ fn assemble_program(env: &mut Env, loaded: &load::Loaded, parts: Parts, options:
     }
     let mut fns: Vec<Func> = makoto_validate::build::INTRINSICS.iter().map(|i| makoto_validate::build::intrinsic_func(*i)).collect();
     fns.extend(parts.fns);
-    for &i in &env.optional_intrinsics {
-        fns.push(makoto_validate::build::intrinsic_func(i));
-    }
     let mut program = Program {
         package: options.package.clone(),
         files: loaded.paths.clone(),
@@ -627,7 +751,23 @@ fn assemble_program(env: &mut Env, loaded: &load::Loaded, parts: Parts, options:
         entry: Some(parts.entry),
     };
     name_synthetic_items(env, &mut program);
-    Ok((program, Rest { charged: parts.charged, entry: parts.entry }))
+    let mut charged = parts.charged;
+    if env.mono.enabled {
+        mono::finalize(env, &mut program, &mut charged);
+        check_call_graphs(env, &program.fns[env::FIRST_USER_FN as usize..], &program.spec_fns, &program.lemmas);
+        if env.diags.has_errors() {
+            return Err(sorted(std::mem::take(&mut env.diags)));
+        }
+    }
+    intrinsics::append(env, &mut program)?;
+    if env.v02() {
+        if env.types.iter().any(|t| matches!(t.kind, env::TypeSrc::Invariant { .. })) {
+            loans::check_component_contracts(&program)?;
+        }
+        drops::elaborate(&mut program, env)?;
+    }
+    let entry = program.entry.expect("root entry");
+    Ok((program, Rest { charged, entry }))
 }
 
 /// Validate the program and collect the facts for the driver.
@@ -679,11 +819,19 @@ fn finish(env: &mut Env, loaded: &load::Loaded, program: Program, parts: Rest, o
             uses: env.spec_deps[m].iter().map(|d| env.module_name(*d).to_string()).collect(),
         })
         .collect();
+    let declared_methods = surface::review::declared_methods(env, &program);
+    let declared = |i: usize| env.fns[i].decl.is_some() || declared_methods.contains(&i);
+    let public_contracts = env.fns.iter().take(env.mono.source_count).enumerate()
+        .filter(|(i, f)| env.def_public(env::Def::Fn(*i)) && !f.sig.done().is_some_and(|s| s.test))
+        .map(|(i, f)| (QName::new(env.module_name(f.module), env.member_name(f.head().0.imp, &f.name)), declared(i)))
+        .collect();
     let public_without_contract = env
-        .fns
+        .mono.order
         .iter()
-        .filter(|f| f.decl.is_none() && f.sig.done().is_some_and(|sig| sig.public && !sig.test))
-        .map(|f| QName::new(env.module_name(f.module), f.name.clone()))
+        .filter(|&&i| !declared(i))
+        .map(|&i| &env.fns[i])
+        .filter(|f| f.sig.done().is_some_and(|sig| sig.public && !sig.test))
+        .map(|f| QName::new(env.module_name(f.module), env.member_name(f.head().0.imp, &f.name)))
         .collect();
     let examples = program
         .examples
@@ -692,7 +840,8 @@ fn finish(env: &mut Env, loaded: &load::Loaded, program: Program, parts: Rest, o
         .collect();
     let references = refs::collect(env, loaded);
     let surface = surface::Surface::collect(env, &program, &references);
-    let out = FrontOutput { program, surface, source_map: loaded.source_map.clone(), interfaces, public_without_contract, effects, examples, references };
+    let trait_review = surface::review::digest_impls(env, &program, &surface);
+    let out = FrontOutput { program, surface, source_map: loaded.source_map.clone(), interfaces, public_without_contract, public_contracts, trait_review, effects, examples, references };
     if let Some(granted) = &options.granted {
         let d = check_capabilities(&out, granted);
         if !d.is_empty() {
@@ -707,3 +856,5 @@ fn finish(env: &mut Env, loaded: &load::Loaded, program: Program, parts: Rest, o
 mod language_tests;
 #[cfg(test)]
 mod tests_02;
+#[cfg(test)]
+mod invariant_tests;

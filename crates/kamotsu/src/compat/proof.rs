@@ -1,6 +1,6 @@
 //! The native base and the definition table always come from the same program.
 
-use crate::native_proof;
+use crate::native_proof::{self, Version};
 use crate::package::Package;
 use crate::prove::{Generated, Outcome, SpecFnSite};
 use makoto_base::{Diagnostics, Digest};
@@ -34,7 +34,7 @@ pub(super) fn context(
             key: e.key.clone(), slot: e.slot.clone(), old: subject(&e.old), new: subject(target),
         });
     }
-    compat::build(old.program(), old_owners, new.program(), new_owners, &requests)
+    compat::build_with_rules(old.program(), old_owners, new.program(), new_owners, &requests, old.rules())
 }
 
 pub(super) fn refutation(ctx: &Context, id: &str, bindings: &[Value]) -> Result<Context, String> {
@@ -105,7 +105,7 @@ impl Phase {
         crate::compiler::check_ledger(&generated).map_err(reason)?;
         let definitions = DefinitionBodies::from_program(p).map_err(|d| d.message)?;
         native_proof::check_definitions(&generated, &definitions).map_err(reason)?;
-        let base = native_proof::base(&generated, &native_proof::identity().kernel.build);
+        let base = native_proof::base(&generated, &native_proof::identity_of(Version::of(&generated)).kernel.build);
         Ok(Self { generated, base, definitions })
     }
 
@@ -117,10 +117,7 @@ impl Phase {
             || ctx.obligations.list.iter().map(|o| &o.id).ne(bundle.goal_names.iter().map(|g| &g.id)) {
             return Err("comparison rows differ from emitted goals".into());
         }
-        let spec_fns = p.spec_fns.iter().map(|sf| SpecFnSite {
-            lean: format!("MakotoPkg.m_{}.sf_{}", sf.name.module, sf.name.name),
-            source: sf.name.to_string(), span: sf.span, recursive: sf.recursive,
-        }).collect();
+        let spec_fns = p.spec_fns.iter().map(SpecFnSite::from).collect();
         Self::new(p, Generated { obligations: ctx.obligations.clone(), bundle, spec_fns, store: Default::default() })
     }
 
@@ -141,7 +138,7 @@ impl Phase {
                 self.replay(i, &evidence).map_err(|e| e.detail)?;
                 Ok(evidence)
             }
-            Outcome::Open { diagnostic, .. } => Err(format!("{}: {}", native_proof::PROFILE, diagnostic.message)),
+            Outcome::Open { diagnostic, .. } => Err(format!("{}: {}", Version::of(&self.generated).profile(), diagnostic.message)),
         }
     }
 }

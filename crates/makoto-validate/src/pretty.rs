@@ -205,6 +205,10 @@ fn func(out: &mut String, p: &Program, id: FnId, f: &Func) {
         let e: Vec<&str> = f.effects.iter().map(|e| e.name()).collect();
         let _ = writeln!(out, "  uses {}", e.join(", "));
     }
+    if let Some(t) = &f.trait_contract {
+        clauses(out, p, &f.locals, "trait requires", &t.requires);
+        clauses(out, p, &f.locals, "trait ensures", &t.ensures);
+    }
     clauses(out, p, &f.locals, "requires", &f.requires);
     clauses(out, p, &f.locals, "ensures", &f.ensures);
     measure(out, p, &f.locals, "decreases", &f.decreases);
@@ -893,6 +897,7 @@ pub fn rvalue(p: &Program, locals: &[LocalDecl], rv: &Rvalue) -> String {
         }
         Rvalue::Tag(pl) => format!("tag({})", place(p, locals, pl)),
         Rvalue::Unbox(o) => format!("unbox({})", op(o)),
+        Rvalue::Unpack(o) => format!("unpack({})", op(o)),
     }
 }
 
@@ -1036,7 +1041,7 @@ fn spec_in(p: &Program, locals: &[LocalDecl], names: &std::collections::BTreeMap
         SpecKind::Neg(x) => format!("-{}", s(x)),
         SpecKind::Binary(op, a, b) => format!("({} {} {})", s(a), spec_binop(*op), s(b)),
         SpecKind::Machine(op, t, xs) => format!("{t}::{}({})", machine_op(*op), list(xs)),
-        SpecKind::Field(x, i) => format!("{}.{}", s(x), field_name(p, &x.ty, *i)),
+        SpecKind::Field(x, i) => format!("{}.{}", s(x), field_name(p, x.ty.spec_field_base(), *i)),
         SpecKind::View(x) => format!("view({})", s(x)),
         SpecKind::SeqLen(x) => format!("{}.len()", s(x)),
         SpecKind::SeqIndex(x, i) => format!("{}[{}]", s(x), s(i)),

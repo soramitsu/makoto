@@ -4,12 +4,18 @@ pub fn insertion_sort<T: cmp::Ord>(a: &mut [T]) {
     if a.len() < 2 {
         return;
     }
+    proof {
+        sorted_subrange(a@, 0, 1);
+    }
     for i in 1..a.len()
         invariant sorted_by(a@.subrange(0, i))
         invariant forall |x: T| count(a@, x) == count(old(a)@, x)
         invariant a.len() == old(a).len()
     {
         let mut j: usize = i;
+        proof {
+            sorted_subrange(a@, j as int, i + 1);
+        }
         while j > 0
             invariant j <= i
             invariant sorted_by(a@.subrange(0, j)) && sorted_by(a@.subrange(j, i + 1))
@@ -21,7 +27,11 @@ pub fn insertion_sort<T: cmp::Ord>(a: &mut [T]) {
             if a[j - 1].cmp(&a[j]) != Ordering::Greater {
                 proof {
                     T::le_refl(a[j]);
-                    sorted_join(a@.subrange(0, i + 1), j);
+                    subrange_at(a@, 0, i + 1, j - 1);
+                    subrange_at(a@, 0, i + 1, j as int);
+                    prefix_interval(a@, 0, j as int, i + 1);
+                    prefix_interval(a@, j as int, i + 1, i + 1);
+                    sorted_join(a@.subrange(0, i + 1), j as int);
                 }
                 break;
             }
@@ -31,13 +41,26 @@ pub fn insertion_sort<T: cmp::Ord>(a: &mut [T]) {
             }
             slice_swap(&mut a, j - 1, j);
             proof {
-                count_swap_all(before, j - 1, j);
-                sink_step(before, j, i);
+                count_swap_all(before, j - 1, j as int);
+                assert forall |x: T| count(a@, x) == count(old(a)@, x) by {
+                    count_at(a@, before, x);
+                    count_at(before, old(a)@, x);
+                };
+                sink_step(before, j as int, i as int);
+                if 1 < j {
+                    assert a[j - 2] == before[j - 2];
+                    assert a[j] == before[j - 1];
+                }
             }
             j = j - 1;
         }
     }
     proof {
+        assert forall |k in 0..a.len() - 1| T::le(a[k], a[k + 1]) by {
+            subrange_at(a@, 0, a.len() as int, k);
+            subrange_at(a@, 0, a.len() as int, k + 1);
+            sorted_le(a@.subrange(0, a.len()), k, k + 1);
+        };
         counts_to_same(a@, old(a)@);
     }
 }
@@ -55,14 +78,14 @@ pub fn binary_search<T: cmp::Ord>(a: &[T], target: &T) -> Result<usize, usize> {
         match a[mid].cmp(&target) {
             Ordering::Less => {
                 proof {
-                    below_mid(a@, mid, target);
+                    below_mid(a@, mid as int, target);
                 }
                 lo = mid + 1;
             }
             Ordering::Greater => {
                 proof {
                     T::le_total(a[mid], target);
-                    above_mid(a@, mid, target);
+                    above_mid(a@, mid as int, target);
                 }
                 hi = mid;
             }

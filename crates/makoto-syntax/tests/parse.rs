@@ -27,6 +27,17 @@ fn corpus_and_fixtures_parse_cleanly() {
 }
 
 #[test]
+fn example_observation_words_are_contextual() {
+    ok(IMPL, "fn admits(forbids: bool) -> bool { forbids }");
+    for op in ["admits", "forbids", "==", "!="] {
+        let tree = ok(SPEC, &format!("example admits(forbids) {op} 3;"));
+        assert!(tree.contains(&format!("({op} (spec 3))")), "{tree}");
+        assert!(!errs(SPEC, &format!("example f() {op};")).is_empty());
+    }
+    assert!(!errs(SPEC, "example f(1) admit 2;").is_empty());
+}
+
+#[test]
 fn unroll_is_an_argument_free_attribute_on_one_executable_loop() {
     assert_eq!(exec_stmt("#[unroll] while true {}"), "(unroll-while true (block))");
     assert_eq!(exec_stmt("while true {}"), "(while true (block))");

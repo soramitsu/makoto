@@ -193,7 +193,9 @@ fn initial_fetch_keeps_existing_sources_and_refuses_a_bad_archive_digest() {
 fn pinned_release_and_its_source_export_verify_after_relocation() {
     let tmp = Dir::new("portable-source-release");
     let upstream = tmp.path().join("repositories");
-    let control = tmp.path().join("control");
+    // The release reports the physical path of its working directory. Cargo
+    // can put test scratch space under a symlink, e.g. /tmp on macOS.
+    let control = tmp.path().canonicalize().unwrap().join("control");
     let verifier = tmp.path().join("unrelated-empty-project");
     fs::create_dir(&control).unwrap();
     fs::create_dir(&verifier).unwrap();
@@ -228,11 +230,11 @@ fn pinned_release_and_its_source_export_verify_after_relocation() {
     ok(kamotsu(&control, &export_args), "source-bundle");
     assert_eq!(kamotsu(&control, &export_args).code, 1);
     let release = ok(
-        common::kamotsu_without_lean(&control, &["build", "--release", "--native-proofs"]),
+        common::kamotsu_without_lean(&control, &["build", "--release", "--unreviewed", "--native-proofs"]),
         "release",
     );
     assert!(release["obligations"].as_u64().unwrap() > 0);
-    let locked = || common::kamotsu_without_lean(&control, &["build", "--release", "--locked"]);
+    let locked = || common::kamotsu_without_lean(&control, &["build", "--release", "--unreviewed", "--locked"]);
     assert_eq!(ok(locked(), "release"), release);
     let published_readme = control
         .join("target/release/root.sources/objects")
@@ -263,7 +265,7 @@ fn pinned_release_and_its_source_export_verify_after_relocation() {
     fs::remove_dir_all(&generation).unwrap();
     let human = Command::new(env!("CARGO_BIN_EXE_kamotsu"))
         .current_dir(&control)
-        .args(["build", "--release", "--locked"])
+        .args(["build", "--release", "--unreviewed", "--locked"])
         .env("ELAN_HOME", control.join("absent-elan"))
         .env("KAMOTSU_EVIDENCE_CACHE", "off")
         .output()
@@ -307,7 +309,7 @@ fn pinned_release_and_its_source_export_verify_after_relocation() {
         common::kamotsu_without_lean(
             &verifier,
             &[
-                "verify",
+                "verify", "--unreviewed",
                 cert.to_str().unwrap(),
                 artifact.to_str().unwrap(),
                 "--expect-source-lock",
@@ -501,7 +503,7 @@ fn pinned_release_reproduces_a_dependency_generator_after_relocation() {
 
     for args in [
         &["check"][..],
-        &["build", "--release", "--native-proofs"][..],
+        &["build", "--release", "--unreviewed", "--native-proofs"][..],
     ] {
         let refused = common::kamotsu_without_lean(&root, args);
         assert_eq!(refused.code, 1, "{}", refused.summary());
@@ -542,13 +544,13 @@ fn pinned_release_reproduces_a_dependency_generator_after_relocation() {
     assert_eq!(why["paths"], serde_json::json!([["consumer", "out"]]));
     fs::remove_dir_all(upstream).unwrap();
     let release = ok(
-        common::kamotsu_without_lean(&control, &["build", "--release", "--native-proofs"]),
+        common::kamotsu_without_lean(&control, &["build", "--release", "--unreviewed", "--native-proofs"]),
         "release",
     );
     assert!(release["obligations"].as_u64().unwrap() > 0);
     assert_eq!(
         ok(
-            common::kamotsu_without_lean(&control, &["build", "--release", "--locked"]),
+            common::kamotsu_without_lean(&control, &["build", "--release", "--unreviewed", "--locked"]),
             "release"
         ),
         release
@@ -566,7 +568,7 @@ fn pinned_release_reproduces_a_dependency_generator_after_relocation() {
         common::kamotsu_env(
             &verifier,
             &[
-                "verify",
+                "verify", "--unreviewed",
                 detached.join("consumer.ofuda").to_str().unwrap(),
                 detached.join("consumer").to_str().unwrap(),
                 "--expect-source-lock",

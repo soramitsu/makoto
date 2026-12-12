@@ -281,7 +281,7 @@ fn a_strict_library_is_enforced_inside_a_legacy_consumer() {
     let x = write(tmp.path(), "x", false, &["l"], &[("src/main.mkt", "fn main() -> u8 { l::L }\n")]);
     refused(&l, "K0008", "the library itself");
     // Every command that compiles the graph refuses before it proves, builds or runs anything.
-    let commands: [&[&str]; 6] = [&["check"], &["run"], &["build"], &["test"], &["prove"], &["build", "--release"]];
+    let commands: [&[&str]; 6] = [&["check"], &["run"], &["build"], &["test"], &["prove"], &["build", "--release", "--unreviewed"]];
     for command in commands {
         let run = kamotsu(&x, command);
         assert_eq!(run.code, 1, "{command:?}: {}", run.summary());

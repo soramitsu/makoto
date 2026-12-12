@@ -15,7 +15,7 @@
 //!
 //! A closed slice or splice is named by a fresh list binder, shared by its occurrences; its
 //! facts are stated as guarded implications for that binder and for every outer list binder
-//! equal to it by an unconditional premise, at each closed read index in the goal.
+//! equal to it under the same window guard, at each closed read index in the goal.
 use super::{applied, conjuncts, subterms, Prep, R};
 use ukehi::term::{and, app, eq, imp, infix, int, le, lt, seq_get, seq_len, Op, Term};
 
@@ -50,11 +50,12 @@ pub(super) fn prepare(p: &mut Prep) -> R<()> {
         Ok(Some(v))
     })?;
     for (write, v) in named {
-        let names = names(p, &v);
-        let reads = reads(p, &names);
         let Term::App(_, args) = &write else { unreachable!() };
         let (l, lo, hi) = (&args[0], &args[1], &args[2]);
         let mut guard = vec![le(int(0), lo.clone()), le(lo.clone(), hi.clone()), le(hi.clone(), seq_len(l.clone()))];
+        let window = ukehi::term::conj_keep(guard.clone());
+        let names = names(p, &v, &window)?;
+        let reads = reads(p, &names);
         if let Some(m) = args.get(3) {
             guard.push(eq(seq_len(m.clone()), infix(Op::Sub, hi.clone(), lo.clone())));
             let guard = ukehi::term::conj_keep(guard);
@@ -89,18 +90,39 @@ pub(super) fn prepare(p: &mut Prep) -> R<()> {
     Ok(())
 }
 
-/// The binder and every outer variable equal to it by a top-level premise conjunct.
-fn names(p: &Prep, v: &Term) -> Vec<Term> {
-    let mut out = vec![v.clone()];
+/// Under the window guard G, both unconditional aliases and top-level G → a = b
+/// imply equality. In H3 the post-call binder is equal to the splice under G and
+/// the caller's new local is equal to that binder. Retain G on every derived fact.
+/// Never use a guarded equality whose antecedent differs, even by one endpoint.
+fn names(p: &Prep, v: &Term, window: &Term) -> R<Vec<Term>> {
+    let mut edges = std::collections::BTreeMap::<_, Vec<_>>::new();
     for c in conjuncts(&p.goal) {
-        if let Term::Infix(Op::Eq, a, b) = c {
-            let other = if a.as_ref() == v { b.as_ref() } else if b.as_ref() == v { a.as_ref() } else { continue };
-            if matches!(other, Term::Var(_)) && p.list_carrier(other).is_some() && !out.contains(other) {
-                out.push(other.clone());
-            }
+        let value = match c {
+            Term::Infix(Op::Imp, g, value) if g.as_ref() == window => value.as_ref(),
+            _ => c,
+        };
+        let Term::Infix(Op::Eq, a, b) = value else { continue };
+        let (Term::Var(x), Term::Var(y)) = (a.as_ref(), b.as_ref()) else { continue };
+        if p.list_carrier(a).is_some() && p.carriers.get(x) == p.carriers.get(y) {
+            edges.entry(*x).or_default().push(*y);
+            edges.entry(*y).or_default().push(*x);
         }
     }
-    out
+    let mut out = vec![v.clone()];
+    let mut i = 0;
+    while i < out.len() {
+        let Term::Var(x) = out[i] else { unreachable!() };
+        for &y in edges.get(&x).into_iter().flatten() {
+            if !out.contains(&Term::Var(y)) {
+                if out.len() >= super::MAX_FACTS {
+                    return Err(super::LIMIT.into());
+                }
+                out.push(Term::Var(y));
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
 }
 
 /// The distinct reads `get n j` of the goal with `n` among `names` and a closed index `j`.

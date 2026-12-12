@@ -57,6 +57,7 @@ fn record(i: Intrinsic, name: &str, sig: IntrinsicSig) -> Func {
         effects: Vec::new(),
         body: None,
         intrinsic: Some(i),
+        trait_contract: None,
         partial: false,
         span: Span::DUMMY,
     }

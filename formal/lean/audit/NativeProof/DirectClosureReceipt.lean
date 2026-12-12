@@ -156,7 +156,7 @@ def route : Regenerate (Bool × Nat) where
   components := fun _ _ => none
   pruned := fun _ _ => none
 
-def certificate (e : Expected) : Cert := ⟨e,.direct,[],[],[],[[1]]⟩
+def certificate (e : Expected) : Cert := ⟨e,.direct,[],[],[],[[1]],false⟩
 /-- Check the unique Farkas witness for the constant contradiction. The
 unprojected row has constant -1 and a zero coefficient at every variable. -/
 def fallbackWitness (width : Nat) (rows : Matrix) (weights : Weights) : Bool :=

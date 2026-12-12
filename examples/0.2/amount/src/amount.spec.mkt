@@ -25,16 +25,22 @@ pub spec fn is_digit(b: u8) -> bool {
     48 <= b && b <= 57
 }
 
-/// Every byte of `s[lo..hi)` is an ASCII digit.
+/// Every byte of `s[lo..hi)` is an ASCII digit. A nonempty range must fit in `s`.
 pub spec fn digits_in(s: Seq<u8>, lo: int, hi: int) -> bool {
-    forall |i in lo..hi| is_digit(s[i])
+    hi <= lo || (0 <= lo && hi <= s.len() && (forall |i in lo..hi| is_digit(s[i])))
 }
 
-/// The value of the decimal digits `s[lo..hi)`.
+/// The value of the decimal digits `s[lo..hi)`, or zero for an empty or out-of-bounds range.
 pub spec fn dec(s: Seq<u8>, lo: int, hi: int) -> int
     decreases hi - lo
 {
-    if hi <= lo { 0 } else { dec(s, lo, hi - 1) * 10 + (s[hi - 1] - 48) }
+    if hi <= lo {
+        0
+    } else if lo < 0 || hi > s.len() {
+        0
+    } else {
+        dec(s, lo, hi - 1) * 10 + (s[hi - 1] - 48)
+    }
 }
 
 /// The length of the run of digits at the start of `s.subrange(0, n)`.
@@ -43,7 +49,7 @@ pub spec fn run(s: Seq<u8>, n: int) -> int
 {
     if n <= 0 {
         0
-    } else if run(s, n - 1) == n - 1 && is_digit(s[n - 1]) {
+    } else if n <= s.len() && run(s, n - 1) == n - 1 && is_digit(s[n - 1]) {
         n
     } else {
         run(s, n - 1)
@@ -53,7 +59,7 @@ pub spec fn run(s: Seq<u8>, n: int) -> int
 /// An integer part without leading zeros, then optionally `.` and one or two digits.
 pub spec fn well_formed(s: Seq<u8>) -> bool {
     let p = run(s, s.len());
-    1 <= p
+    1 <= p && p <= s.len()
         && (s[0] != 48 || p == 1)
         && (p == s.len()
             || (s[p] == 46 && p + 2 <= s.len() && s.len() <= p + 3 && digits_in(s, p + 1, s.len())))
@@ -93,11 +99,25 @@ pub fn parse(s: &str) -> Result<u128, AmountError>
 /// Writes the canonical form of `m` at the start of `out` and returns its length.
 pub fn format(m: u128, out: &mut [u8]) -> usize
     requires 0 < m && (40 <= out.len() || width(m / 100) + 3 <= out.len())
-    ensures result == width(m / 100) + 3
+    ensures result == width(m / 100) + 3 && result <= out.len()
     ensures canonical(out@.subrange(0, result))
     ensures amount(out@.subrange(0, result)) == m
     ensures result <= 40
     ensures out@.subrange(result, out.len()) == old(out)@.subrange(result, out.len());
+
+impl AmountError {
+    /// A stable numeric code for logs and foreign callers.
+    pub fn code(&self) -> u8
+        ensures 1 <= result && result <= 6
+        ensures match self {
+            AmountError::Empty => result == 1,
+            AmountError::BadByte(_) => result == 2,
+            AmountError::LeadingZero => result == 3,
+            AmountError::TooManyDecimals => result == 4,
+            AmountError::Zero => result == 5,
+            AmountError::Overflow => result == 6,
+        };
+}
 
 // SPEC-QUESTION: ch. 02 §10.2 lists example arguments as literals of the parameter types
 // but does not say whether a string literal is admitted for a `&str` parameter, nor

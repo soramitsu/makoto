@@ -31,6 +31,18 @@ pub(super) fn prepare(p: &mut Prep) -> R<()> {
         let Term::Infix(Op::Mul, a, b) = t else {
             return Ok(None);
         };
+        // A call summary can contain a literal product, e.g. u64::MAX squared.
+        // Compute it over mathematical integers before wide::prepare splits it into
+        // small coefficients. Do not expand the bit budget for nested products.
+        if let (Term::Int(x), Term::Int(y)) = (a.as_ref(), b.as_ref()) {
+            if small(x) && small(y) {
+                let product = x * y;
+                if small(&product) {
+                    return Ok(Some(Term::Int(product)));
+                }
+            }
+            return Ok(None);
+        }
         let (Term::Var(x), Term::Var(y)) = (a.as_ref(), b.as_ref()) else {
             return Ok(None);
         };

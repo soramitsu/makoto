@@ -69,7 +69,7 @@ private def claim : RawGround.Raw := {actual.lean}
 private def kernel : DirectAffineGoal.Kernel := {signed.kernel_term(ids)}
 private def expected : Expected := ⟨EvidenceSource.profile,{mixed.digest(base)},{json.dumps(goal_id)},{mixed.digest(digest)}⟩
 private def bytes : Bytes := {mixed.dag.arr(map(str, data))}
-private def cert : Cert := ⟨expected,.bounds,[],[],[],[[1]]⟩
+private def cert : Cert := ⟨expected,.bounds,[],[],[],[[1]],false⟩
 private def replay (i : Nat) (p : Option RawGround.Raw) (t : RawGround.Raw) (bs : Bytes) :=
   RawBoundFacts.replay ds {count} i p t 16 kernel 2048 EvidenceRead.read expected bs
 private theorem decoded : EvidenceRead.read bytes = some cert :=

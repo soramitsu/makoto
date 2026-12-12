@@ -2,10 +2,13 @@
 
 import argparse
 import hashlib
+import io
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tarfile
 import tempfile
 import tomllib
 
@@ -110,14 +113,103 @@ def checkout(root, name, pin, check):
         staged.rename(destination)
 
 
+def release_patches(root, packages):
+    manifest = tomllib.loads(regular_file(root, "sources.toml").read_text(encoding="utf-8"))
+    patches = manifest.get("release", {})
+    if not isinstance(patches, dict):
+        raise ValueError("expected a table of release patches")
+    for name, spec in patches.items():
+        if (name not in packages or not isinstance(spec, dict)
+                or set(spec) != {"patch", "patch_sha256", "sha256"}
+                or not re.fullmatch(r"[a-zA-Z0-9_-]+\.patch", spec["patch"])
+                or not re.fullmatch("[0-9a-f]{64}", spec["sha256"])):
+            raise ValueError(f"invalid release pin for {name}")
+        patch = regular_file(root, "patches/" + spec["patch"]).read_bytes()
+        if hashlib.sha256(patch).hexdigest() != spec["patch_sha256"]:
+            raise ValueError(f"{name} patch SHA-256 mismatch")
+        spec["bytes"] = patch
+    return patches
+
+
+def export_package(root, destination, name, pin, overlay):
+    """Use the exact upstream tree, even when the developer has local edits."""
+    repo = root / name
+    if repo.is_symlink() or not (repo / ".git").exists():
+        raise ValueError(f"missing {name} repository, run checkout.py first")
+    archive = git(repo, "archive", "--format=tar", pin["revision"])
+    out = destination / name
+    out.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(archive)) as files:
+        for member in files:
+            parts = Path(member.name).parts
+            if (not parts or Path(member.name).is_absolute() or ".." in parts
+                    or ".git" in parts or not (member.isfile() or member.isdir())):
+                raise ValueError(f"unexpected archive entry in {name}")
+            if member.isfile():
+                path = out / member.name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("xb") as stream:
+                    shutil.copyfileobj(files.extractfile(member), stream)
+                path.chmod(0o755 if member.mode & 0o111 else 0o644)
+    # Make the export its own Git root during patch application. The parent
+    # directory might itself be a repository. Never consult the user's index.
+    git(out, "init", "--object-format=sha1")
+    git(out, "-c", "core.autocrlf=false", "add", "--force", ".")
+    if source_digest(out) != pin["sha256"]:
+        raise ValueError(f"{name} upstream SHA-256 mismatch")
+    if overlay:
+        result = subprocess.run(["git", "apply", "--index", "-"], cwd=out,
+                                input=overlay["bytes"], capture_output=True)
+        if result.returncode or source_digest(out) != overlay["sha256"]:
+            raise ValueError(f"{name} release patch or resulting SHA-256 mismatch")
+    shutil.rmtree(out / ".git")
+    manifest = tomllib.loads(regular_file(out, "Kamotsu.toml").read_text(encoding="utf-8"))
+    if manifest["package"]["name"] != name:
+        raise ValueError(f"{name} manifest mismatch")
+    return manifest.get("dependencies", {})
+
+
+def export_release(root, packages, patches, package, destination):
+    """Publish a complete scratch tree only after every pin has matched."""
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f"destination already exists at {destination}")
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        stage = Path(tmp).resolve() / "export"
+        stage.mkdir()
+        todo, done = [package], set()
+        while todo:
+            name = todo.pop()
+            if name in done:
+                continue
+            if name not in packages:
+                raise ValueError(f"missing catalog pin for {name}")
+            deps = export_package(root, stage, name, packages[name], patches.get(name))
+            done.add(name)
+            for dep, request in deps.items():
+                if not isinstance(request, dict) or request.get("path") != f"../{dep}":
+                    raise ValueError(f"expected a pinned sibling for {name} dependency {dep}")
+                todo.append(dep)
+        stage.rename(destination)
+        return sorted(done)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="verify local checkouts offline")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--export-release", nargs=2, metavar=("PACKAGE", "NEW_DIRECTORY"),
+                      help="export a verified release closure from pinned Git objects, including release patches")
+    mode.add_argument("--check", action="store_true", help="verify local checkouts offline")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     try:
         packages = load_sources(root)
-    except (OSError, ValueError, TypeError) as exc:
+        patches = release_patches(root, packages)
+        if args.export_release:
+            name, dest = args.export_release
+            for item in export_release(root, packages, patches, name, Path(dest)):
+                print(f"{item} {patches.get(item, packages[item])['sha256']} exported")
+            return 0
+    except (OSError, ValueError, TypeError, KeyError, tarfile.TarError) as exc:
         parser.error(str(exc))
     failed = False
     for name, pin in packages.items():

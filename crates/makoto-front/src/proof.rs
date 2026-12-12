@@ -25,7 +25,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     let mut ids = Vec::new();
                     for p in paths {
                         match self.resolve_value(p)? {
-                            ValueDef::SpecFn(i) => ids.push(SpecFnId(i as u32)),
+                            ValueDef::SpecFn(i) if self.env.spec_template(i) => {
+                                self.err(codes::CANNOT_INFER_TYPE_ARGUMENTS, p.span, "an unfold hint must identify a concrete spec function");
+                                return Err(());
+                            }
+                            ValueDef::SpecFn(i) => ids.push(self.env.spec_id(i)),
                             _ => {
                                 self.err(codes::WRONG_KIND, p.span, format!("`unfold` names spec functions, and `{}` is not one", p.name.name));
                                 return Err(());
@@ -174,6 +178,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 return Err(());
             }
         };
+        let idx = if self.env.lemma_template(idx) { self.instance_for_lemma(idx, lc)? } else { idx };
         let params = self.env.force_lemma_sig(idx)?;
         if params.len() != lc.args.len() {
             self.err(codes::BAD_ARGUMENTS, span, format!("`{}` takes {} arguments, {} given", lc.callee.name.name, params.len(), lc.args.len()));
@@ -190,6 +195,6 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         if failed {
             return Err(());
         }
-        Ok(GhostKind::LemmaCall { lemma: LemmaId(idx as u32), args })
+        Ok(GhostKind::LemmaCall { lemma: self.env.lemma_id(idx), args })
     }
 }

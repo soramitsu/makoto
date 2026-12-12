@@ -26,10 +26,10 @@ CONDITIONS.append((ORIGINAL, WRONG, "snapshotFirst"))
 # These slices include the arm filtering, fact snapshot, scope, conditional
 # polarity, order of local observations and successful successor assembly.
 SECTIONS = [
-    ("    fn join(", "\n    // ---", "68d51e4319b26c5ca714ded837adb31c8def7c10227fd4a55623a75eafe461e6"),
+    ("    fn join(", "\n    // ---", "02eed8ad239e9d955de31d8f10fec045bde2705b5f396d253a44655a5fd7f69e"),
     ("            StmtKind::If { cond, then_block, else_block } => {", "            StmtKind::Switch",
      "e6bcc312b9aeecfe1dab56bef5df7fb01e52e48855c3656498cc1c426279d149"),
-    ("    pub fn raise(", "    pub fn env(", "63d9c7b0bd893905206f5951e153ae11d8622a17ff7d77468341096f8f254358"),
+    ("    pub fn raise(", "    pub fn env(", "3fd058c9167c9acec027f7f12647081193ce9e751d8f6f3da0080f506ef75739"),
     ("            GhostKind::Assert { prop, hint } => {", "            GhostKind::AssertBy",
      "28ced7431dbaff57367019a924b8004b37ea2d28783e8d64fa3848f86864f048"),
 ]

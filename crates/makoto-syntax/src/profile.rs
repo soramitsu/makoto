@@ -173,7 +173,8 @@ impl Gate {
                     self.expr(&o.value.expr);
                 }
             }
-            ItemKind::Use(_) | ItemKind::Mod(_) => {}
+            ItemKind::Use(u) => self.module_prefix(&u.module),
+            ItemKind::Mod(_) => {}
         }
     }
 
@@ -253,8 +254,15 @@ impl Gate {
         }
     }
 
+    fn module_prefix(&mut self, prefix: &Ident) {
+        if prefix.name.starts_with("std::") {
+            self.unsupported(Unsupported::NestedModules, prefix.span);
+        }
+    }
+
     fn path(&mut self, p: &Path) {
         if let Some(prefix) = &p.prefix {
+            self.module_prefix(prefix);
             // `Self::f` and `u64::cmp`: associated functions of a type.
             if prefix.name == "Self" || BUILTIN_TYPE_PREFIXES.contains(&prefix.name.as_str()) {
                 self.unsupported(Unsupported::Methods, prefix.span);
@@ -280,6 +288,7 @@ impl Gate {
                 xs.iter().for_each(|x| self.ty(x));
             }
             TypeKind::Instance { path, args } => {
+                self.path(path);
                 let u = match (path.prefix.is_none(), path.name.name.as_str()) {
                     (true, "Result") => Unsupported::ResultType,
                     (true, "Box" | "Vec" | "String") => Unsupported::HeapAllocation,
@@ -414,8 +423,10 @@ impl Gate {
 
     fn assert(&mut self, a: &AssertStmt) {
         self.expr(&a.expr.expr);
-        if let Some(Hint { kind: HintKind::Block(p), .. }) = &a.hint {
-            self.proof_block(p);
+        match a.hint.as_ref().map(|h| &h.kind) {
+            Some(HintKind::Block(p)) => self.proof_block(p),
+            Some(HintKind::Unfold(paths)) => paths.iter().for_each(|p| self.path(p)),
+            _ => {}
         }
     }
 
@@ -647,8 +658,8 @@ impl Gate {
         match &p.kind {
             PatternKind::Wildcard
             | PatternKind::OptionNone
-            | PatternKind::Variant { .. }
             | PatternKind::Bool(_) => {}
+            PatternKind::Variant { enum_name, .. } => self.module_prefix(enum_name),
             PatternKind::OptionSome(SomeBinding::Name(_) | SomeBinding::Wildcard(_)) => {}
             PatternKind::Int { lit, .. } => {
                 if let Some(t) = lit.suffix {

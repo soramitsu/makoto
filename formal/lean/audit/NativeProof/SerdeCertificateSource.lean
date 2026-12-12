@@ -90,6 +90,7 @@ def fieldValue (c : Cert) : Key → Value
   | .components => .array (c.parts.map (fun x0 => .string (selector x0)))
   | .cuts => .array (c.cuts.map (fun x0 => uint x0.toNat))
   | .steps => .array (c.steps.map (fun x0 => stepValue x0))
+  | .prepared => .bool c.prepared
   | .weights => .array (c.weights.map (fun x0 => .array (x0.map (fun x1 => uint x1.toNat))))
 
 def structKeys (c : Cert) : List Key :=
@@ -101,6 +102,7 @@ def structKeys (c : Cert) : List Key :=
   (if c.parts.isEmpty then [] else [.components]) ++
   (if c.cuts.isEmpty then [] else [.cuts]) ++
   (if c.steps.isEmpty then [] else [.steps]) ++
+  (if c.prepared then [.prepared] else []) ++
   [.weights]
 
 def members (c : Cert) := (structKeys c).map (fun k => (name k,fieldValue c k))

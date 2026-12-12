@@ -127,6 +127,7 @@ fn func(partial: bool, intrinsic: Option<Intrinsic>) -> Func {
         effects: Effect::ALL.to_vec(),
         body: None,
         intrinsic,
+        trait_contract: None,
         partial,
         span: Span::DUMMY,
     }
@@ -325,6 +326,7 @@ fn whole_program_with_every_new_node() {
                     arms: vec![SwitchArm { pattern: Pattern::Bind { variant: 1, binds: vec![Some(LocalId(2))] }, body: vec![stmt(StmtKind::Drop { place: place(2) })] }],
                 }),
             ]),
+            trait_contract: None,
             partial: true,
             ..func(false, None)
         }],

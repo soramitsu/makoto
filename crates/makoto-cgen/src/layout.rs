@@ -63,6 +63,19 @@ impl<'a> Layout<'a> {
             return Ok(name.clone());
         }
         if !self.active.insert(ty.clone()) {
+            // If traversal started at Box<Node> (or its nullable Option)
+            // rather than Node, the first repeated type is the pointer
+            // itself. It can now use the active pointee's forward declaration.
+            // A direct by-value dependency still requires a complete type.
+            let pointer = match ty {
+                Ty::Option(payload) => payload.as_ref(),
+                other => other,
+            };
+            if let Ty::Box(payload) = pointer {
+                if self.active.contains(payload.base(self.program)) {
+                    return self.define(pointer, span);
+                }
+            }
             return Err(bad_core(span, "recursive by-value layout"));
         }
         let result = self.define(ty, span);
@@ -282,10 +295,13 @@ impl<'a> Layout<'a> {
     /// [0.2] The name of a heap pointee. Its declaration suffices, so a nominal type that
     /// is being defined is forward-declared here and later defined with its tag.
     fn pointee(&mut self, ty: &Ty, span: Span) -> GenResult<String> {
-        if !self.active.contains(ty) {
+        // Invariant records use a refinement over the nominal representation.
+        // Its C pointer names that same struct, even on a recursive edge.
+        let base = ty.base(self.program);
+        if !self.active.contains(base) {
             return self.member(ty, span);
         }
-        let name = match ty {
+        let name = match base {
             Ty::Struct(id) => format!("mk_s{}", id.0),
             Ty::Enum(id) => format!("mk_e{}", id.0),
             _ => return Err(bad_core(span, "recursive layout through a non-nominal type")),
@@ -422,3 +438,7 @@ impl<'a> Layout<'a> {
 #[cfg(test)]
 #[path = "../tests/behavior/layout_equality.rs"]
 mod layout_equality;
+
+#[cfg(test)]
+#[path = "../tests/behavior/layout_boxes.rs"]
+mod layout_boxes;

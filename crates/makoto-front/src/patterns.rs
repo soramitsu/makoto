@@ -398,6 +398,16 @@ pub(crate) fn resolve_pt(env: &mut Env, cx: Ctx, ty: &Ty, p: &ast::Pattern, name
                 Some(x) => x,
                 None => return mismatch(env, &format!("`{}(..)`", path_text(path))),
             };
+            if let (None, Ty::Struct(id)) = (index, &base) {
+                let fields = env.struct_fields(*id);
+                if !fields.first().is_some_and(|f| f.name == "0") {
+                    return mismatch(env, &format!("`{}(..)`", path_text(path)));
+                }
+                if env.struct_module(*id) != cx.module && fields.iter().any(|f| !f.public) {
+                    env.err(codes::PRIVATE_FIELD, p.span, format!("{what} has private fields and cannot be destructured outside its module"));
+                    return Err(());
+                }
+            }
             if elems.len() != tys.len() {
                 env.err(
                     codes::PATTERN_TYPE_MISMATCH,
@@ -541,7 +551,7 @@ fn constructor_of(env: &mut Env, cx: Ctx, base: &Ty, path: &ast::Path, span: Spa
         let k = u32::from(path.name.name == "Err");
         return Ok(env.result_parts(base).map(|(a, b)| (Some(k), vec![if k == 0 { a } else { b }], format!("`{}`", path.name.name))));
     }
-    if path.prefix.is_some() {
+    if path.prefix.as_ref().is_some_and(|m| !env.is_module(&m.name)) {
         let (id, k) = resolve_variant_path(env, cx, path.prefix.as_ref(), &path.name)?;
         if *base != Ty::Enum(id) {
             return Ok(None);
@@ -550,7 +560,7 @@ fn constructor_of(env: &mut Env, cx: Ctx, base: &Ty, path: &ast::Path, span: Spa
         let what = format!("variant `{}`", path_text(path));
         return Ok(Some((Some(k), v.fields.into_iter().map(|f| f.ty).collect(), what)));
     }
-    let t = if path.name.name == "Self" {
+    let t = if path.prefix.is_none() && path.name.name == "Self" {
         env.impl_self_ty(cx)
     } else {
         match env.resolve_item(cx, path)? {
@@ -637,14 +647,14 @@ fn expand(rows: &[Vec<Pt>]) -> Vec<Vec<Pt>> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Ctor {
+pub(crate) enum Ctor {
     Bool(bool),
     Range(BigInt, BigInt),
     Variant(u32),
     Single,
 }
 
-fn ctor_tys(sh: &Shape, c: &Ctor) -> Vec<Ty> {
+pub(crate) fn ctor_tys(sh: &Shape, c: &Ctor) -> Vec<Ty> {
     match (sh, c) {
         (Shape::Variants(vs), Ctor::Variant(k)) => vs[*k as usize].clone(),
         (Shape::Fields(fs), Ctor::Single) => fs.clone(),
@@ -695,7 +705,7 @@ fn covers(p: &Pt, c: &Ctor) -> bool {
 
 /// The constructors to try for the first column: those of `head` (split for integers), or
 /// all of the type's when `head` is `None` (a wildcard).
-fn ctors_for(sh: &Shape, heads: &[&Pt], head: Option<&Pt>) -> Vec<Ctor> {
+pub(crate) fn ctors_for(sh: &Shape, heads: &[&Pt], head: Option<&Pt>) -> Vec<Ctor> {
     match (sh, head) {
         (Shape::Bool, None) => vec![Ctor::Bool(false), Ctor::Bool(true)],
         (Shape::Int(lo, hi), None) => segments(lo, hi, heads),
@@ -711,7 +721,7 @@ fn ctors_for(sh: &Shape, heads: &[&Pt], head: Option<&Pt>) -> Vec<Ctor> {
     }
 }
 
-fn specialize(row: &[Pt], c: &Ctor, n: usize) -> Option<Vec<Pt>> {
+pub(crate) fn specialize(row: &[Pt], c: &Ctor, n: usize) -> Option<Vec<Pt>> {
     let mut out = match (&row[0], c) {
         (Pt::Wild | Pt::Bind { .. }, _) => vec![Pt::Wild; n],
         (Pt::Variant { index, fields }, Ctor::Variant(k)) if index == k => fields.clone(),

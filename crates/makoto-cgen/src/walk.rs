@@ -88,7 +88,7 @@ pub(crate) fn inputs(stmt: &Stmt, mut read: impl FnMut(LocalId, LocalUse)) {
                 }
             }
             Rvalue::Tag(p) => place(p, &mut read),
-            Rvalue::Unbox(a) => operand(a, &mut read),
+            Rvalue::Unbox(a) | Rvalue::Unpack(a) => operand(a, &mut read),
         },
         StmtKind::BoundsCheck {
             index, place: p, ..

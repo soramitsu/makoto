@@ -1,12 +1,62 @@
+/// Extensional equality for the two sequence views.
+lemma seq_eq(a: Seq<u32>, b: Seq<u32>)
+    requires a.len() == b.len()
+    requires forall |i in 0..a.len()| a[i] == b[i]
+    ensures a == b
+{}
+
+/// Each position comes from the left half or from the right half at its shifted index.
+lemma join_parts(a: Seq<u32>, m: int, l: Seq<u32>, r: Seq<u32>)
+    requires m == l.len() && a.len() == m + r.len()
+    requires forall |i in 0..l.len()| l[i] == a[i]
+    requires forall |i in 0..r.len()| r[i] == a[m + i]
+    ensures a == l.concat(r)
+{
+    assert forall |i in 0..a.len()| a[i] == l.concat(r)[i] by {
+        assert i < l.len() ==> l[i] == a[i];
+        assert l.len() <= i ==> r[i - l.len()] == a[i];
+    };
+    seq_eq(a, l.concat(r));
+}
+
+lemma split_exact(a: Seq<u32>, m: int)
+    requires 0 <= m && m <= a.len()
+    ensures a == a.subrange(0, m).concat(a.subrange(m, a.len()))
+{
+    join_parts(a, m, a.subrange(0, m), a.subrange(m, a.len()));
+}
+
+lemma concat_init(s: Seq<u32>, t: Seq<u32>)
+    requires t.len() > 0
+    ensures s.concat(t).subrange(0, s.len() + t.len() - 1) == s.concat(t.subrange(0, t.len() - 1))
+{
+    let n = s.len() + t.len() - 1;
+    join_parts(s.concat(t).subrange(0, n), s.len(), s, t.subrange(0, t.len() - 1));
+}
+
+lemma count_last(s: Seq<u32>, x: u32)
+    requires s.len() > 0
+    ensures count(s, x)
+        == count(s.subrange(0, s.len() - 1), x) + (if s[s.len() - 1] == x { 1 } else { 0 })
+{}
+
 /// Counting distributes over concatenation.
 pub lemma count_concat(s: Seq<u32>, t: Seq<u32>, x: u32)
     ensures count(s.concat(t), x) == count(s, x) + count(t, x)
     decreases t.len()
 {
+    let whole = s.concat(t);
+    assert whole.len() == s.len() + t.len();
     if t.len() > 0 {
         let u = t.subrange(0, t.len() - 1);
-        assert s.concat(t).subrange(0, s.len() + t.len() - 1) == s.concat(u);
+        concat_init(s, t);
+        assert whole[s.len() + t.len() - 1] == t[t.len() - 1];
+        count_last(t, x);
+        count_last(whole, x);
         count_concat(s, u, x);
+    } else {
+        assert whole == s;
+        assert count(t, x) == 0;
     }
 }
 
@@ -26,11 +76,20 @@ pub lemma count_update(s: Seq<u32>, i: int, v: u32, x: u32)
     decreases s.len()
 {
     let n = s.len();
+    let init = s.subrange(0, n - 1);
+    let t = s.update(i, v);
+    assert t.len() == n;
+    count_last(s, x);
+    count_last(t, x);
     if i < n - 1 {
-        count_update(s.subrange(0, n - 1), i, v, x);
-        assert s.update(i, v).subrange(0, n - 1) == s.subrange(0, n - 1).update(i, v);
+        count_update(init, i, v, x);
+        assert t.subrange(0, n - 1) == init.update(i, v);
+        assert t[n - 1] == s[n - 1];
+        assert init[i] == s[i];
     } else {
-        assert s.update(i, v).subrange(0, n - 1) == s.subrange(0, n - 1);
+        assert t.subrange(0, n - 1) == init;
+        assert t[n - 1] == v;
+        assert i == n - 1;
     }
 }
 
@@ -42,6 +101,7 @@ pub lemma count_swap_all(s: Seq<u32>, i: int, j: int)
     assert forall |x: u32| count(s.update(i, s[j]).update(j, s[i]), x) == count(s, x) by {
         count_update(s, i, s[j], x);
         count_update(s.update(i, s[j]), j, s[i], x);
+        assert s.update(i, s[j])[j] == s[j];
     };
 }
 
@@ -58,11 +118,24 @@ pub lemma count_exchange_all(l: Seq<u32>, r: Seq<u32>, i: int)
     };
 }
 
+/// Specialize the universal count equality to one element.
+lemma count_at(a: Seq<u32>, b: Seq<u32>, x: u32)
+    requires forall |v: u32| count(a, v) == count(b, v)
+    ensures count(a, x) == count(b, x)
+{}
+
 /// Equal counts for every value give the bounded permutation statement.
 pub lemma counts_to_same(a: Seq<u32>, b: Seq<u32>)
     requires a.len() == b.len() && forall |x: u32| count(a, x) == count(b, x)
     ensures same_counts(a, b)
-{}
+{
+    assert forall |i in 0..a.len()| count(a, a[i]) == count(b, a[i]) by {
+        count_at(a, b, a[i]);
+    };
+    assert forall |i in 0..b.len()| count(a, b[i]) == count(b, b[i]) by {
+        count_at(a, b, b[i]);
+    };
+}
 
 /// Replacing an element of a sorted range by a value that fits between its neighbours
 /// keeps the range sorted.
@@ -95,4 +168,45 @@ pub lemma sorted_concat(l: Seq<u32>, r: Seq<u32>)
     requires sorted_from(l, 0, l.len()) && sorted_from(r, 0, r.len())
     requires l.len() == 0 || r.len() == 0 || l[l.len() - 1] <= r[0]
     ensures sorted_from(l.concat(r), 0, l.len() + r.len())
+{
+    assert forall |i in 0..l.len() + r.len() - 1| l.concat(r)[i] <= l.concat(r)[i + 1] by {
+        assert i + 1 < l.len() ==> l[i] <= l[i + 1];
+        assert i >= l.len() ==> r[i - l.len()] <= r[i - l.len() + 1];
+    };
+}
+
+lemma counts_joined(a: Seq<u32>, b: Seq<u32>, m: int)
+    requires 0 <= m && m <= a.len() && a.len() == b.len()
+    requires forall |x: u32|
+        count(a.subrange(0, m), x) + count(a.subrange(m, a.len()), x)
+            == count(b.subrange(0, m), x) + count(b.subrange(m, b.len()), x)
+    ensures same_counts(a, b)
+{
+    count_concat_all(a.subrange(0, m), a.subrange(m, a.len()));
+    count_concat_all(b.subrange(0, m), b.subrange(m, b.len()));
+    split_exact(a, m);
+    split_exact(b, m);
+    counts_to_same(a, b);
+}
+
+/// Transfer the ordering of a concatenation to the sequence it reconstructs.
+lemma sorted_as(a: Seq<u32>, l: Seq<u32>, r: Seq<u32>)
+    requires l.concat(r) == a
+    requires sorted_from(l.concat(r), 0, l.len() + r.len())
+    ensures sorted_from(a, 0, a.len())
 {}
+
+/// The two returned slices have ordered interiors and meet at an ordered boundary.
+lemma sorted_join(a: Seq<u32>, m: int)
+    requires 0 <= m && m <= a.len()
+    requires sorted_from(a.subrange(0, m), 0, a.subrange(0, m).len())
+        && sorted_from(a.subrange(m, a.len()), 0, a.subrange(m, a.len()).len())
+    requires a.subrange(0, m).len() == 0
+        || a.subrange(m, a.len()).len() == 0
+        || a.subrange(0, m)[a.subrange(0, m).len() - 1] <= a.subrange(m, a.len())[0]
+    ensures sorted_from(a, 0, a.len())
+{
+    sorted_concat(a.subrange(0, m), a.subrange(m, a.len()));
+    split_exact(a, m);
+    sorted_as(a, a.subrange(0, m), a.subrange(m, a.len()));
+}

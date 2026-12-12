@@ -21,6 +21,16 @@ abbrev M := StateT State (Except String)
 
 private def value (s : String) (atom := true) (name := false) : M Output := pure ⟨s,atom,name⟩
 
+-- A1 §2. The observer supplies the original Core name, before escaping.
+-- Trait members and concrete instances contain '<'. A nominal view
+-- also needs escaping when its owner has no type arguments.
+private def specName (s : String) : String :=
+  if s.contains '<' || s.endsWith "::view" then
+    let digit := fun n : Nat => Char.ofNat (if n < 10 then 48 + n else 87 + n)
+    s.toUTF8.toList.foldl (fun out b =>
+      (out.push (digit (b.toNat / 16))).push (digit (b.toNat % 16))) "0"
+  else s
+
 private def malformed {α : Type} (what : String) : M α := throw ("invalid Ukehi " ++ what)
 
 private def arr (j : Json) : M (List Json) := do return (← liftM j.getArr?).toList
@@ -64,6 +74,9 @@ def carrier : Nat → Json → M Output
     | [.str "Unit"] => value "Unit" | [.str "Int"] => value "Int"
     | [.str "Bool"] => value "Bool" | [.str "Prop"] => value "Prop"
     | [.str "List",c] => value ("List " ++ operand (← carrier d c)) false
+    | [.str "Map",k,v] => value (operand (← carrier d k) ++ " → Option " ++ operand (← carrier d v)) false
+    | [.str "Set",e] => value (operand (← carrier d e) ++ " → Bool") false
+    | [.str "Vector",c] => value ("Makoto.V2.Vec " ++ operand (← carrier d c)) false
     | [.str "Option",c] => value ("Option " ++ operand (← carrier d c)) false
     | [.str "Named",.str m,.str n] => value ("MakotoPkg.m_" ++ m ++ ".T_" ++ n)
     | _ => malformed "carrier"
@@ -100,7 +113,7 @@ private def term : Nat → Json → M Output
     | [.str "Const",.str n] => value n true true
     | [.str "Hole"] => value "_"
     | [.str "Ctor",.str m,.str t,.str v] => value (ctor m t v) true true
-    | [.str "SpecFn",.str m,.str n] => value ("MakotoPkg.m_" ++ m ++ ".sf_" ++ n) true true
+    | [.str "SpecFn",.str m,.str n] => value ("MakotoPkg.m_" ++ m ++ ".sf_" ++ specName n) true true
     | [.str "Int",.str n] | [.str "Nat",.str n] =>
       let [.str kind,_] ← arr j | malformed "numeric sort"
       let some z := n.toInt? | malformed "number"

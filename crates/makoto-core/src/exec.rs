@@ -7,6 +7,14 @@ use makoto_base::Span;
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
+/// The declaration against which an explicit implementation contract is checked.
+/// Parameters refer to the same local indices as in the implementing function.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TraitContract {
+    pub requires: Vec<Clause>,
+    pub ensures: Vec<Clause>,
+}
+
 /// An executable function, or (when `intrinsic` is set) a built-in with no body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Func {
@@ -24,6 +32,11 @@ pub struct Func {
     pub locals: Vec<LocalDecl>,
     pub requires: Vec<Clause>,
     pub ensures: Vec<Clause>,
+    /// [0.2] A trait contract specialized at this method's concrete signature.
+    /// Present only when the implementation supplies its own contract. These
+    /// clauses are checked for refinement, never assumed by the method body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trait_contract: Option<TraitContract>,
     /// Lexicographic measure; non-empty iff the function calls itself.
     pub decreases: Vec<Spec>,
     /// Sorted, without duplicates.
@@ -452,14 +465,17 @@ pub enum Rvalue {
     /// [0.2] The payload of a `Box<T>`: the operand is a `Move` of a `Box<T>` local, the
     /// result has type `T`, and the local is left uninitialised.
     Unbox(Operand),
+    /// [0.2] Open an owned, linear one-field struct. The operand must be a Move
+    /// of the whole struct. The destination takes ownership of its sole field.
+    Unpack(Operand),
 }
 
 impl Rvalue {
-    /// Whether this rvalue uses a 0.2 construct: `Tag`, `Unbox`, or a `Variant` with payload
+    /// Whether this rvalue uses a 0.2 construct: `Tag`, `Unbox`, `Unpack`, or a `Variant` with payload
     /// fields.
     pub fn is_02(&self) -> bool {
         match self {
-            Rvalue::Tag(_) | Rvalue::Unbox(_) => true,
+            Rvalue::Tag(_) | Rvalue::Unbox(_) | Rvalue::Unpack(_) => true,
             Rvalue::Variant { fields, .. } => !fields.is_empty(),
             Rvalue::Use(_)
             | Rvalue::Coerce(_)

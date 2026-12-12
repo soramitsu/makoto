@@ -236,6 +236,10 @@ impl Function<'_, '_> {
                 let (ty, value) = self.place(place, span)?;
                 self.tag_of(&ty, &value, span)?
             }
+            Rvalue::Unpack(operand) => {
+                let (_, owner) = self.operand(operand, span)?;
+                format!("({owner}).f0")
+            }
             Rvalue::Unbox(operand) => {
                 let (ty, boxed) = self.operand(operand, span)?;
                 let Ty::Box(payload) = self.shape(&ty) else {
@@ -372,14 +376,17 @@ impl Function<'_, '_> {
     }
 
     /// Store package constant `n` once in read-only data as `mk_const{n}`; its type.
-    fn register_constant(&mut self, n: u32, span: Span) -> GenResult<Ty> {
+    fn register_constant(&mut self, n: u32, as_slice: bool, span: Span) -> GenResult<Ty> {
         let def = self
             .program
             .consts
             .get(n as usize)
             .ok_or_else(|| bad_core(span, "unknown package constant"))?;
         let ty = def.ty.clone();
-        if !self.extra.consts.contains_key(&n) {
+        // Empty slice loans use a zero-length descriptor without reading
+        // the backing array. A separate array loan still needs its object.
+        let empty_slice = as_slice && matches!(ty.base(self.program), Ty::Array(_, 0));
+        if !empty_slice && !self.extra.consts.contains_key(&n) {
             let name = self.layout.name(&ty, span)?;
             let value = self.constant(&def.value, &ty, span)?;
             self.extra.consts.insert(n, format!("static const {name} mk_const{n} = {value};\n"));
@@ -389,7 +396,7 @@ impl Function<'_, '_> {
 
     /// The data pointer and length of a lent byte-array constant, for a host operation.
     pub(super) fn constant_bytes(&mut self, n: u32, span: Span) -> GenResult<(String, String)> {
-        match self.register_constant(n, span)?.base(self.program) {
+        match self.register_constant(n, true, span)?.base(self.program) {
             Ty::Array(_, 0) => Ok(("(const uint8_t *)0".to_owned(), "UINT64_C(0)".to_owned())),
             Ty::Array(_, len) => Ok((format!("mk_const{n}.data"), format!("UINT64_C({len})"))),
             _ => Err(bad_core(span, "a host operation borrows a byte-array constant")),
@@ -398,7 +405,8 @@ impl Function<'_, '_> {
 
     /// `Arg::Const(n)`: a shared loan of package constant `n`.
     fn constant_loan(&mut self, n: u32, formal: &Ty, span: Span) -> GenResult<String> {
-        let ty = self.register_constant(n, span)?;
+        let as_slice = matches!(self.shape(formal), Ty::Slice(_));
+        let ty = self.register_constant(n, as_slice, span)?;
         let name = self.layout.name(&ty, span)?;
         match (self.shape(&ty), self.shape(formal)) {
             (Ty::Array(element, len), formal_shape @ Ty::Slice(_)) => {
@@ -681,6 +689,25 @@ impl Function<'_, '_> {
         use HeapOp::*;
         self.extra.heap = true;
         match op {
+            VecEnvCopy => {
+                let (_, v) = self.loan_arg(&args[0], span)?;
+                self.out.line(assign(format!("mk_vec_env_copy(({v}).ptr, ({v}).cap, &({v}).len)")));
+            }
+            EnvLookup => {
+                let mut parts = Vec::new();
+                for arg in args {
+                    let (data, len) = match arg {
+                        Arg::Shared(place) | Arg::Mut(place) => {
+                            let (_, data, len) = self.slice_parts(place, span)?;
+                            (data, len)
+                        }
+                        Arg::Const(n) => self.constant_bytes(*n, span)?,
+                        _ => return Err(bad_core(span, "env_lookup expects three byte loans")),
+                    };
+                    parts.extend([data, len]);
+                }
+                self.out.line(assign(format!("mk_env_lookup({})", parts.join(", "))));
+            }
             VecNew => {
                 let name = self.layout.name(&f.ret, span)?;
                 self.out.line(assign(format!("({name}){{0}}")));

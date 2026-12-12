@@ -85,8 +85,8 @@ macro_rules! intrinsic_family {
 }
 
 intrinsic_family! {
-    /// [0.2] Heap operations (`kotowari/01-language.md` §8.9). Every one takes exactly one
-    /// type argument `T`, an executable type.
+    /// [0.2] Heap operations (`kotowari/01-language.md` §8.9). The environment byte operations have
+    /// fixed types. Other operations take one executable type argument `T`.
     HeapOp {
         /// `vec_new<T>() -> Vec<T>`: empty, `cap = 0`.
         VecNew => "vec_new",
@@ -123,13 +123,20 @@ intrinsic_family! {
         MemReplace => "mem_replace",
         /// `mem_swap<T>(a: &mut T, b: &mut T)`.
         MemSwap => "mem_swap",
+        /// Size or copy the read-only environment into existing capacity.
+        VecEnvCopy => "vec_env_copy",
+        /// Pure lookup on the byte snapshot, with a bounded output loan.
+        EnvLookup => "env_lookup",
     }
 }
 
 impl HeapOp {
     /// The number of type arguments of an instantiation.
     pub fn type_params(self) -> usize {
-        1
+        match self {
+            Self::VecEnvCopy | Self::EnvLookup => 0,
+            _ => 1,
+        }
     }
 
     /// Whether the type argument must be Copy (`vec_extend_from_slice<T: Copy>`).
@@ -137,12 +144,14 @@ impl HeapOp {
         self == HeapOp::VecExtendFromSlice
     }
 
-    /// The effect charged at each call (ch. 01 §8.9): `alloc` for the allocating operations,
-    /// none for the others.
+    /// Allocation requires `alloc` and environment capture requires `env`.
+    /// Lookup on captured bytes and other nonallocating operations are pure.
     pub fn effect(self) -> Option<Effect> {
         match self {
             HeapOp::VecTryReserve | HeapOp::BoxTryNew | HeapOp::SharedTryNew => Some(Effect::Alloc),
-            HeapOp::VecNew
+            HeapOp::VecEnvCopy => Some(Effect::Env),
+            HeapOp::EnvLookup
+            | HeapOp::VecNew
             | HeapOp::VecPush
             | HeapOp::VecPop
             | HeapOp::VecInsert
@@ -163,9 +172,23 @@ impl HeapOp {
     /// the wrong length. Whether the arguments are admissible (executable, Copy where
     /// required) is checked by the validator, not here.
     pub fn signature(self, args: &[Ty]) -> Option<IntrinsicSig> {
+        if self.type_params() == 0 {
+            if !args.is_empty() {
+                return None;
+            }
+            let byte = Ty::Int(IntTy::U8);
+            let bytes = Ty::Slice(bx(&byte));
+            let params = match self {
+                Self::VecEnvCopy => vec![excl("data", Ty::Vec(bx(&byte)))],
+                Self::EnvLookup => vec![shared("data", bytes.clone()), shared("name", bytes.clone()), excl("out", bytes)],
+                _ => return None,
+            };
+            return Some(IntrinsicSig { params, ret: Ty::Int(IntTy::I64) });
+        }
         let [t] = args else { return None };
         let vec = Ty::Vec(bx(t));
         let (params, ret) = match self {
+            HeapOp::VecEnvCopy | HeapOp::EnvLookup => return None,
             HeapOp::VecNew => (vec![], vec.clone()),
             HeapOp::VecTryReserve => (vec![excl("v", vec.clone()), val("n", usize_ty())], Ty::Bool),
             HeapOp::VecPush => (vec![excl("v", vec.clone()), val("x", t.clone())], Ty::Unit),
@@ -366,7 +389,9 @@ mod tests {
                 "shared_try_new",
                 "shared_clone",
                 "mem_replace",
-                "mem_swap"
+                "mem_swap",
+                "vec_env_copy",
+                "env_lookup"
             ]
         );
         let sync: Vec<&str> = SyncOp::ALL.iter().map(|o| o.name()).collect();
@@ -395,9 +420,10 @@ mod tests {
         );
         for op in HeapOp::ALL {
             assert_eq!(HeapOp::named(op.name()), Some(*op));
-            assert!(op.signature(&[]).is_none());
+            let fixed = matches!(op, HeapOp::VecEnvCopy | HeapOp::EnvLookup);
+            assert_eq!(op.signature(&[]).is_some(), fixed);
             assert!(op.signature(&[Ty::Bool, Ty::Bool]).is_none());
-            assert!(op.signature(&[Ty::Int(IntTy::U8)]).is_some());
+            assert_eq!(op.signature(&[Ty::Int(IntTy::U8)]).is_some(), !fixed);
         }
         for op in SyncOp::ALL {
             assert_eq!(SyncOp::named(op.name()), Some(*op));
@@ -423,6 +449,15 @@ mod tests {
         assert_eq!(SyncOp::TaskPark.signature(&[]).unwrap().ret, Ty::Int(IntTy::I64));
         assert_eq!(HeapOp::VecTryReserve.effect(), Some(Effect::Alloc));
         assert_eq!(HeapOp::VecPush.effect(), None);
+        assert_eq!(HeapOp::VecEnvCopy.effect(), Some(Effect::Env));
+        assert_eq!(HeapOp::EnvLookup.effect(), None);
+        let copy = HeapOp::VecEnvCopy.signature(&[]).unwrap();
+        assert_eq!(copy.params, vec![excl("data", Ty::Vec(Box::new(u8t.clone())))]);
+        assert_eq!(copy.ret, Ty::Int(IntTy::I64));
+        let lookup = HeapOp::EnvLookup.signature(&[]).unwrap();
+        let bytes = Ty::Slice(Box::new(u8t.clone()));
+        assert_eq!(lookup.params, vec![shared("data", bytes.clone()), shared("name", bytes.clone()), excl("out", bytes)]);
+        assert_eq!(lookup.ret, Ty::Int(IntTy::I64));
         assert_eq!(SyncOp::MutexNew.effect(), None);
         assert_eq!(SyncOp::AtomicLoad.effect(), Some(Effect::Thread));
         assert!(HeapOp::VecExtendFromSlice.requires_copy());

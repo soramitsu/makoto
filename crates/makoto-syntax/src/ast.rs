@@ -131,8 +131,8 @@ pub struct Ident {
 }
 
 /// `Path ::= Ident ( '::' Ident )?`. `a::b` names item `b` of module `a`, or variant `b` of
-/// enum `a`; resolution decides. Paths of three or more segments are rejected (nested
-/// modules are not in 0.1).
+/// enum `a`; resolution decides. In 0.2 a module prefix may also have the spelling
+/// `std::a`, spanning both segments. Package modules remain flat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Path {
     /// The `a` of `a::b`; `None` for a single identifier.
@@ -433,7 +433,7 @@ pub struct ConstItem {
 }
 
 /// `Example ::= 'example' Path '(' ( ExArg ( ',' ExArg )* ','? )? ')'
-///              ( ( '==' | '!=' ) SpecExpr )? ';'` (ch. 02 §10.2).
+///              ( ( 'admits' | 'forbids' | '==' | '!=' ) SpecExpr )? ';'` (ch. 02 §10.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExampleItem {
     pub callee: Path,
@@ -452,7 +452,7 @@ pub struct ExampleArg {
     pub span: Span,
 }
 
-/// `( '==' | '!=' ) SpecExpr` of an example.
+/// A contract observation. Keep the spelling for token-preserving formatting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExampleOutcome {
     pub cmp: ExampleCmp,
@@ -463,13 +463,29 @@ pub struct ExampleOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExampleCmp {
-    /// `==`: a positive example — the contract admits this outcome.
+    Admits,
+    Forbids,
     Eq,
-    /// `!=`: a negative example — the contract forbids this outcome.
     Ne,
 }
 
-/// `Use ::= 'use' Ident '::' Ident ';'`.
+impl ExampleCmp {
+    pub fn spelling(self) -> &'static str {
+        match self {
+            Self::Admits => "admits",
+            Self::Forbids => "forbids",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+        }
+    }
+
+    pub fn is_positive(self) -> bool {
+        matches!(self, Self::Admits | Self::Eq)
+    }
+}
+
+/// `Use ::= 'use' ( 'std' '::' )? Ident '::' Ident ';'`. The module has the same
+/// representation as the prefix in a [`Path`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UseItem {
     pub module: Ident,

@@ -6,6 +6,7 @@
 //! - `build`: `digest(tool, toolchain source inventory)` — see `build.rs`. Rust builds are not
 //!   byte-reproducible across profiles and hosts, so the bootstrap identifies its build by the
 //!   sources it was compiled from (every crate's `src/`, the manifests, `Cargo.lock`, the
+//!   embedded standard library and contracts, vendored mimalloc C and header files and
 //!   tool-owned Lean sources) and the `rustc -vV` line. Two toolchains built from the same
 //!   sources with the same compiler have the same identity.
 //! - `kernel`: Lean `4.30.0`; its build digest is Saniwa's installed-file inventory digest.
@@ -24,8 +25,7 @@
 //! - `intrinsic_contracts`: [`intrinsic_contracts_digest`], `digest(source, bytes)` of
 //!   `std/intrinsics.spec.mkt`, the trusted contract module `std::intrinsics` (D-181).
 //!
-//! Both are taken from the running toolchain, never from a certificate. Until `std` lands in
-//! the tree the inventory is empty and the contract module has no bytes.
+//! Both are taken from the running toolchain, never from a certificate.
 
 use crate::codes;
 use makoto_base::{digest, to_canonical, Diagnostic, Diagnostics, Digest, DigestKind, Span};
@@ -50,6 +50,18 @@ const TOOLCHAIN_SOURCES: &str = include_str!(concat!(env!("OUT_DIR"), "/toolchai
 const STD_SOURCES: &str = include_str!(concat!(env!("OUT_DIR"), "/std_sources.json"));
 /// [0.2] The bytes of `std/intrinsics.spec.mkt` as compiled into this toolchain.
 const STD_INTRINSICS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/std_intrinsics.spec.mkt"));
+
+// The front end and this crate read the contract file in separate build
+// steps. Refuse a mixed build at compile time, before it can emit an Ofuda.
+const _: () = {
+    let source = makoto_front::INTRINSIC_CONTRACTS;
+    assert!(source.len() == STD_INTRINSICS.len(), "different intrinsic contracts in makoto-front and kamotsu");
+    let mut i = 0;
+    while i < source.len() {
+        assert!(source[i] == STD_INTRINSICS[i], "different intrinsic contracts in makoto-front and kamotsu");
+        i += 1;
+    }
+};
 
 /// [0.2] `toolchain.std`: the digest of the `std` library this toolchain links into every 0.2
 /// program.

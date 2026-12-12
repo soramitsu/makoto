@@ -356,6 +356,14 @@ pub struct TestsReport {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExampleDifference {
+    /// `None` for the return value, otherwise the index of a mutable parameter.
+    pub parameter: Option<usize>,
+    pub stated: SpecValue,
+    pub observed: Option<SpecValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExampleReport {
     /// Evaluated entry arguments in parameter order, including ghost values.
     /// Empty when evaluation of the example failed before execution.
@@ -375,6 +383,8 @@ pub struct ExampleReport {
     /// referents) equals the stated one. The contract may admit several outcomes, so a
     /// difference is not a failure.
     pub stated_outcome_matches: Option<bool>,
+    /// First difference on a normal return, for reporting without evaluating the example again.
+    pub difference: Option<ExampleDifference>,
     pub domain_violations: Vec<DomainViolation>,
 }
 

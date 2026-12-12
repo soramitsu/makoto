@@ -16,7 +16,7 @@ private theorem head (n : Nat) : ∃ c cs, n.repr.toList = c :: cs ∧ c.isDigit
 
 private theorem numeric (budget depth : Nat) (c : Char) (cs : Input) (dig : c.isDigit = true) :
     jsonValue budget depth (c :: cs) = integer false (c :: cs) := by
-  apply jsonValue.eq_7
+  apply jsonValue.eq_8
   all_goals intro rest eq; cases eq; contradiction
 
 theorem natural_token (budget depth n : Nat) (fits : n < 10^19) :

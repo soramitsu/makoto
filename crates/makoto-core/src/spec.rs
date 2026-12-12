@@ -65,6 +65,9 @@ pub enum SpecKind {
     /// operand's type lacks is a `refinement` obligation at this node, base to outermost
     /// (`nat` contributes `0 <= value`). Aggregates that differ in an element refinement are
     /// distinct types and are never coerced.
+    /// In a closed 0.2 example this also represents an exact `T` as
+    /// `Box<T>` (02 §11.1). Both have the same specification value.
+    /// The interpreter materializes the owner only when running the example.
     Coerce(Box<Spec>),
     /// Logical negation.
     Not(Box<Spec>),
@@ -75,7 +78,8 @@ pub enum SpecKind {
     /// Casts take a mathematical integer. Other operands have the result type except for u32 shift amounts.
     Machine(MachineOp, IntTy, Vec<Spec>),
 
-    /// Struct field by index.
+    /// Struct field by index. In 0.2 the receiver may be behind transparent
+    /// owners (see [`Ty::spec_field_base`]); the field keeps its declared type.
     Field(Box<Spec>, u32),
     /// An array or slice value viewed as `Seq<T>`.
     View(Box<Spec>),
@@ -94,6 +98,8 @@ pub enum SpecKind {
     /// `Seq::empty()`; the element type is in `ty`.
     SeqEmpty,
     /// A sequence literal (from an array literal in a `Seq` position).
+    /// In a 0.2 example or spec function, a Vec-typed literal initializes
+    /// its elements in order and has capacity equal to the literal's length.
     SeqLit(Vec<Spec>),
 
     /// Call of a specification function. Partial if the callee has `requires`.

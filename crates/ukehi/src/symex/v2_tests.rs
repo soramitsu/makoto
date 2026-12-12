@@ -1517,3 +1517,38 @@ fn wide_products_use_the_128_bit_bounds() {
     let o = goal(&obs, Class::Overflow, 0);
     assert_eq!(Cx::new(&p).check(&o.goal, &[("x0_a", two64()), ("x0_b", two64())]), (true, false));
 }
+
+#[test]
+fn trait_refinement_uses_only_the_declared_domain_and_an_arbitrary_outcome() {
+    let mut pb = ProgramBuilder::new("trait");
+    let mut f = FnBuilder::new("main", "narrow", u32t());
+    let x = f.param("x", u32t(), ParamMode::Value);
+    // Even a forged origin must not turn a requirement into an assumption.
+    f.requires_from(s_le(s_lift(f.var(x)), s_int(1)), ClauseOrigin::Refinement);
+    f.ensures(s_le(s_lift(f.result()), s_int(2)));
+    let pre = s_le(s_lift(f.var(x)), s_int(2));
+    let post = s_le(s_lift(f.result()), s_int(1));
+    let mut method = f.finish(vec![ret(cint(0, U32))]);
+    let clause = |prop| Clause { prop, origin: ClauseOrigin::Inline, span: Span::DUMMY };
+    method.trait_contract = Some(TraitContract { requires: vec![clause(pre)], ensures: vec![clause(post)] });
+    let id = pb.add_fn(method);
+    let mut p = pb.finish();
+    let obs = crate::enumerate_with(&p, Rules::V2).unwrap();
+    assert!(crate::enumerate(&p).is_err());
+    let cx = Cx::new(&p);
+    let input = goal(&obs, Class::ImplContract, 0);
+    let output = goal(&obs, Class::ImplContract, 1);
+    assert!(input.id.ends_with("#d.impl_contract.1"));
+    assert!(output.id.ends_with("#d.impl_contract.2"));
+    assert_eq!(cx.check(&input.goal, &[("x0_x", i(2))]), (true, false));
+    assert_eq!(cx.check(&output.goal, &[("x0_x", i(1)), ("r0", i(2))]), (true, false));
+    assert_eq!(cx.check(&output.goal, &[("x0_x", i(1)), ("r0", i(3))]).0, false);
+    // A declaration cannot mention a result in a precondition or smuggle
+    // an intrinsic clause into a source method.
+    let t = p.fns[id.index()].trait_contract.as_mut().unwrap();
+    t.requires[0].origin = ClauseOrigin::Intrinsic;
+    assert!(crate::enumerate_with(&p, Rules::V2).is_err());
+    let t = p.fns[id.index()].trait_contract.as_mut().unwrap();
+    t.requires[0] = t.ensures[0].clone();
+    assert!(crate::enumerate_with(&p, Rules::V2).is_err());
+}

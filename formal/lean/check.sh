@@ -16,7 +16,8 @@ if Path("lean-toolchain").read_text().strip() != "leanprover/lean4:v4.30.0":
     raise SystemExit("expected the pinned Lean 4.30.0 toolchain")
 PY
 
-lake build --wfail Makoto Makoto.NativeLoops Makoto.Crc64 Makoto.Crc64Fold Makoto.Utf8Pairs Makoto.Utf8Swar Makoto.SourceAudit
+lake build --wfail Makoto.V2 Makoto Makoto.NativeLoops Makoto.Crc64 Makoto.Crc64Fold Makoto.Utf8Pairs Makoto.Utf8Swar Makoto.SourceAudit
+lake env leanchecker Makoto.V2
 lake env lean -DwarningAsError=true audit/NativeAxioms.lean
 mkdir -p .lake/build/lib/lean/audit
 lake env lean -DwarningAsError=true -o .lake/build/lib/lean/audit/Crc64Source.olean audit/Crc64Source.lean

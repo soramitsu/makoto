@@ -123,6 +123,7 @@ def field (c : Cert) (rows : List String) : Key → String
   | .goal => str (EvidenceDigest.spelling c.goal)
   | .id => str c.id | .profile => str c.profile
   | .components => vec (fun s => str (selectorName s)) c.parts
+  | .prepared => if c.prepared then "true" else "false"
   | .steps => vec renderedStep c.steps
   | .cuts => vec (fun w => toString w.toNat) c.cuts
   | .translation => str (selectorName c.translation)

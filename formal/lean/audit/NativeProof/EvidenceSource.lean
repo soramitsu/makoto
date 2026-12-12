@@ -165,5 +165,15 @@ inductive Field where
 def identityFields : List Field := [.profile, .base, .id, .goal]
 def byteLimit : Nat := 2^20
 def profile : String := "makoto-linear/3"
+def profile4 : String := "makoto-linear/4"
+def contiguous : String := "makoto-linear/4-contiguous/1"
+def guardedPush : String := "makoto-linear/4-guarded-push/1"
+def hostEquality : String := "makoto-linear/4-host-equality/1"
+def recordCases : String := "makoto-linear/4-record-cases/1"
+def finiteCollections : String := "makoto-linear/4-finite-collections/1"
+def constructorEquality : String := "makoto-linear/4-constructor-equality/1"
+def recordSequences : String := "makoto-linear/4-record-sequences/1"
+def guardedData : String := "makoto-linear/4-guarded-data/1"
+def closedConstructor : String := "makoto-linear/4-closed-constructor/1"
 
 end NativeProof.EvidenceSource

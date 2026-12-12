@@ -12,6 +12,9 @@
 //! still refused, with its 0.1 code `E0652`. The 0.1 profile keeps its own check
 //! (`exec.rs::check_loans`) unchanged.
 
+mod refined;
+
+pub(crate) use refined::check_component_contracts;
 use crate::body::{Acc, Access, ItemCx, R};
 use crate::codes;
 use makoto_base::Span;
@@ -56,6 +59,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             self.err(codes::SPEC_IN_EXEC, rspan, format!("`{n}` is a ghost variable and cannot be lent"));
             return Err(());
         }
+        if kind == BorrowKind::Mut && self.through_shared(base) {
+            self.err(codes::WRITE_THROUGH_SHARED, a.span, "cannot borrow through Shared exclusively");
+            return Err(());
+        }
         if kind == BorrowKind::Mut && !self.place_writable(base) {
             let n = self.local_name(root);
             let why = match (self.base_alias(base), self.mode_of(root)) {
@@ -70,7 +77,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         let Some(mut px) = self.exec_place(base)? else { return Err(()) };
         if let Some((lo, hi)) = sub {
             let et = match &px.ty {
-                Ty::Array(t, _) | Ty::Slice(t) => (**t).clone(),
+                Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) => (**t).clone(),
                 other => {
                     let t = self.env.ty_str(other);
                     self.err(codes::NOT_SLICEABLE, a.expr.span, format!("a subslice of a place of type `{t}` (arrays and slices only)"));
@@ -105,7 +112,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             px.ty = Ty::Slice(Box::new(et));
         }
         let t = px.ty.clone();
-        let array_to_slice = matches!((&t, formal), (Ty::Array(x, _), Ty::Slice(y)) if x == y);
+        let array_to_slice = matches!((&t, formal), (Ty::Array(x, _) | Ty::Vec(x), Ty::Slice(y)) if x == y);
         let mut ok = t == *formal || array_to_slice;
         if !ok && kind == BorrowKind::Shared {
             let chain = self.env.refinement_chain(&t);
@@ -192,6 +199,57 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         } else {
             Err(())
         }
+    }
+
+    /// Use the existing declaration, preserving module visibility and local shadowing.
+    pub(crate) fn str_constant(&mut self, e: &ast::Expr) -> Option<usize> {
+        let ExprKind::Path(p) = &e.kind else { return None };
+        if p.prefix.is_none() && self.lookup(&p.name.name).is_some() {
+            return None;
+        }
+        self.env.quiet += 1;
+        let def = self.resolve_value(p);
+        self.env.quiet -= 1;
+        let crate::body::ValueDef::Const(i) = def.ok()? else { return None };
+        matches!(self.env.consts[i].c.ty.kind, ast::TypeKind::Str).then_some(i)
+    }
+
+    /// Ordinary array constants may be explicitly borrowed as read-only
+    /// bytes. Local bindings take precedence, as for every executable path.
+    pub(crate) fn byte_constant(&mut self, e: &ast::Expr, formal: &Ty) -> Option<usize> {
+        let ExprKind::Path(p) = &e.kind else { return None };
+        if p.prefix.is_none() && self.lookup(&p.name.name).is_some() {
+            return None;
+        }
+        self.env.quiet += 1;
+        let def = self.resolve_value(p);
+        self.env.quiet -= 1;
+        let crate::body::ValueDef::Const(i) = def.ok()? else { return None };
+        let (ty, _) = self.env.force_const(i, p.span).ok()?;
+        match (&ty, formal) {
+            (Ty::Array(elem, _), Ty::Slice(t)) if **elem == Ty::Int(IntTy::U8) && elem == t => Some(i),
+            (Ty::Array(elem, _), _) if **elem == Ty::Int(IntTy::U8) && &ty == formal => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Preserve the refinement of a whole shared str loan. A subslice may split a
+    /// multibyte scalar. Never infer UTF-8 from the erased byte carrier alone.
+    pub(crate) fn require_utf8(&mut self, e: &ast::Expr) -> R<()> {
+        let proven = match &e.kind {
+            ExprKind::Str(s) | ExprKind::ByteString(s) => std::str::from_utf8(&s.bytes).is_ok(),
+            ExprKind::Paren(inner) => return self.require_utf8(inner),
+            ExprKind::Path(_) if self.str_constant(e).is_some() => true,
+            ExprKind::Path(p) if p.prefix.is_none() => matches!(
+                self.lookup(&p.name.name), Some(crate::body::Var::Local(l)) if self.utf8_params.contains(l)
+            ),
+            _ => false,
+        };
+        if !proven {
+            self.err(codes::LOAN_TYPE, e.span, "expected valid UTF-8 at a str parameter");
+            return Err(());
+        }
+        Ok(())
     }
 
     /// A string or byte-string literal at a shared reference parameter: a loan of the package

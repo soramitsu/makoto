@@ -187,6 +187,45 @@ fn a_lazy_repeated_sequence_clamps_subranges_and_uses_the_typed_default() {
 }
 
 #[test]
+fn equation_and_opened_predicate_keep_independent_quantifier_scopes() {
+    use crate::term::{and, imp, infix, le, lt, Op};
+    use crate::GoalBinder;
+    let defs = definitions(r#"
+spec fn bounded(k: int) -> bool { forall |i in 0..k| i < k }
+fn main() {}
+"#);
+    let limit = Bv::new("i");
+    let g = Goal {
+        binders: vec![GoalBinder {
+            bv: limit.clone(),
+            carrier: Carrier::Int,
+            source: "bound".into(),
+        }],
+        hyps: vec![],
+        claim: infix(Op::Iff, Term::True, call("bounded", vec![limit.var()])),
+    };
+    let out = defs.recursive_equations(&g).unwrap();
+    let check = |t: &Term| {
+        let Term::Forall(i, Carrier::Int, body) = t else { panic!("{t:?}") };
+        assert_ne!(i.id, limit.id);
+        let upper = lt(i.var(), limit.var());
+        assert_eq!(**body, imp(and(le(int(0), i.var()), upper.clone()), upper));
+        i.id
+    };
+    let equation = out.hyps.iter().find(|h| h.origin == "guarded recursive definition equation").unwrap();
+    let Term::Infix(Op::Iff, _, rhs) = &equation.term else { panic!("{equation:?}") };
+    assert_eq!(&out.claim, rhs.as_ref());
+    let fresh = defs.separate_predicate_claim(&out).unwrap();
+    assert_ne!(check(&fresh), check(rhs));
+    let mut loose = out.clone();
+    loose.binders.clear();
+    assert!(defs.separate_predicate_claim(&loose).is_none());
+    let mut missing = out.clone();
+    missing.hyps.clear();
+    assert!(defs.separate_predicate_claim(&missing).is_none());
+}
+
+#[test]
 fn unfolding_twice_freshens_each_quantifier_and_payload_without_capturing_the_argument() {
     use crate::term::{and, Pat};
     use crate::{GoalBinder, Hyp};

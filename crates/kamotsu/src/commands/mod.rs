@@ -63,6 +63,10 @@ impl Ctx<'_> {
     pub(crate) fn report_load(&self, result: Result<Package, crate::LoadError>) -> Option<Package> {
         match result {
             Ok(p) => {
+                if let Err(d) = crate::review::pin(self, &p) {
+                    self.reporter.diagnostic(&d, &p.map);
+                    return None;
+                }
                 self.reporter.status(
                     "Makotoc",
                     format!(

@@ -160,7 +160,7 @@ fn locked_library_rebuild_reuses_generation_and_verifier_rejects_changed_core() 
     let tmp = Scratch::new();
     let root = &tmp.0;
     word(root);
-    let built = run(root, &["build", "--release"], 0);
+    let built = run(root, &["build", "--release", "--unreviewed"], 0);
     let release = built.get("release");
     let dir = Path::new(release["generation"].as_str().unwrap());
     let cert = dir.join("word.ofuda");
@@ -168,12 +168,12 @@ fn locked_library_rebuild_reuses_generation_and_verifier_rejects_changed_core() 
     let verify = |path: &Path, code| {
         run(
             root,
-            &["verify", cert.to_str().unwrap(), path.to_str().unwrap()],
+            &["verify", "--unreviewed", cert.to_str().unwrap(), path.to_str().unwrap()],
             code,
         )
     };
     assert_eq!(verify(&core, 0).get("verify")["outcome"], "accepted");
-    let rebuilt = run(root, &["build", "--release", "--locked"], 0);
+    let rebuilt = run(root, &["build", "--release", "--unreviewed", "--locked"], 0);
     assert_eq!(rebuilt.get("release")["generation"], release["generation"]);
     let replay = run(root, &["why", "--rebuild", "replay"], 0);
     assert_eq!(replay.get("rebuild")["required_replay"], true);
@@ -192,7 +192,7 @@ fn locked_library_rebuild_reuses_generation_and_verifier_rejects_changed_core() 
         "pub fn value() -> u8 { 12 } // edited\n",
     )
     .unwrap();
-    let edited = run(root, &["build", "--release", "--locked"], 0);
+    let edited = run(root, &["build", "--release", "--unreviewed", "--locked"], 0);
     assert_ne!(edited.get("release")["generation"], release["generation"]);
     assert_eq!(edited.get("release")["artifact"], release["artifact"]);
     let history = run(root, &["why", "--rebuild", "publish"], 0);

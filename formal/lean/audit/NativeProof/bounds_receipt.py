@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import tempfile
 
+from fixture_cli import rehearsal_flags
+
 import mixed_receipt as mixed
 import mixed_statement
 import receipt_identity as identity
@@ -42,7 +44,7 @@ private def kernel : DirectAffineGoal.Kernel := {kernel}
 private def expected : Expected := ⟨EvidenceSource.profile,{mixed.digest(expected["base"])},
   {json.dumps(expected["id"])},{mixed.digest(expected["goal"])}⟩
 private def bytes : Bytes := {arr(map(str, data))}
-private def cert : Cert := ⟨expected,.bounds,[],[],[],{arr(arr(map(str,ws)) for ws in cert["weights"])}⟩
+private def cert : Cert := ⟨expected,.bounds,[],[],[],{arr(arr(map(str,ws)) for ws in cert["weights"])},false⟩
 deriving instance DecidableEq for Cert
 private theorem decoded : EvidenceRead.read bytes = some cert := by decide +kernel
 private def replay (t : RawGround.Raw) (bs : Bytes) := BoundsReceipt.replay ds ps.length t 16 kernel 2048
@@ -92,10 +94,10 @@ def qualify(work, cli, harness, lean_path):
     pkg = work / "residue"
     (pkg / "src/main.mkt").write_text(SOURCE)
     cmd = [cli, "--package", pkg]
-    subprocess.run([*cmd, "build", "--release"], cwd=work, env=native, check=True)
+    subprocess.run([*cmd, "build", "--release", *rehearsal_flags(cli)], cwd=work, env=native, check=True)
     release = pkg / "target/release"
     archive = release / "residue.ofuda"
-    subprocess.run([*cmd, "verify", archive, release / "residue"], cwd=work, env=native, check=True)
+    subprocess.run([*cmd, "verify", *rehearsal_flags(cli), archive, release / "residue"], cwd=work, env=native, check=True)
     env = dict(native, MAKOTO_AUDIT_PACKAGE=str(pkg), MAKOTO_AUDIT_TRACE=str(work / "inventory.json"))
     subprocess.run([harness, "--exact", identity.OBSERVER, "--ignored"], env=env, check=True)
     inventory = json.loads((work / "inventory.json").read_bytes())
@@ -134,7 +136,7 @@ def qualify(work, cli, harness, lean_path):
                        cwd=work, env=formal, check=True)
         subprocess.run([lean / "leanchecker", module], cwd=work, env=formal, check=True)
     (pkg / "src/main.mkt").write_text(SOURCE.replace("< 7", "< 6"))
-    bad = subprocess.run([*cmd, "build", "--release"], cwd=work, env=native, capture_output=True, text=True)
+    bad = subprocess.run([*cmd, "build", "--release", *rehearsal_flags(cli)], cwd=work, env=native, capture_output=True, text=True)
     if bad.returncode == 0 or GOAL not in bad.stderr + bad.stdout:
         raise ValueError("the false remainder bound did not reopen the original assertion")
     print(f"Replayed {GOAL} from {len(data)} canonical bytes and checked its false edit at x = -1.")

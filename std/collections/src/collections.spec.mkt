@@ -1,0 +1,121 @@
+use std::string::String;
+
+/// A separate-chaining hash table. This library implements the specialization
+/// with owned UTF-8 keys and byte-vector values. Its four buckets are inline,
+/// so an empty table needs no allocation.
+pub struct HashMap<K, V> {
+    buckets: [Vec<(K, V)>; 4],
+}
+
+type Entry = (String, Vec<u8>);
+
+/// Fold a prefix of one chain into the mathematical contents of the table.
+spec fn include_entries(entries: Vec<Entry>, count: int, base: Map<Seq<u8>, Seq<u8>>) -> Map<Seq<u8>, Seq<u8>>
+    requires 0 <= count && count <= entries.len()
+    decreases count
+{
+    if count == 0 {
+        base
+    } else {
+        include_entries(entries, count - 1, base).insert(entries[count - 1].0@, entries[count - 1].1@)
+    }
+}
+
+spec fn hash_prefix(key: Seq<u8>, count: int) -> int
+    requires 0 <= count && count <= key.len()
+    decreases count
+{
+    if count == 0 {
+        0
+    } else {
+        (hash_prefix(key, count - 1) * 3 + key[count - 1]) % 4
+    }
+}
+
+/// Each key belongs to exactly one bucket and occurs at most once there.
+spec fn chain_valid(entries: Vec<Entry>, count: int, bucket_id: int) -> bool
+    requires 0 <= count && count <= entries.len()
+    decreases count
+{
+    if count == 0 {
+        true
+    } else {
+        let key = entries[count - 1].0@;
+        hash_prefix(key, key.len()) == bucket_id
+            && !include_entries(entries, count - 1, Map::empty()).contains_key(key)
+            && chain_valid(entries, count - 1, bucket_id)
+    }
+}
+
+pub spec fn valid(table: HashMap<String, Vec<u8>>) -> bool {
+    chain_valid(table.buckets[0], table.buckets[0].len(), 0)
+        && chain_valid(table.buckets[1], table.buckets[1].len(), 1)
+        && chain_valid(table.buckets[2], table.buckets[2].len(), 2)
+        && chain_valid(table.buckets[3], table.buckets[3].len(), 3)
+}
+
+/// A concrete witness for the empty map in a specification.
+pub spec fn empty_table() -> HashMap<String, Vec<u8>> {
+    HashMap { buckets: [[], [], [], []] }
+}
+
+/// A single entry in its actual bucket. A caller need not know the layout.
+pub spec fn singleton_table(key: String, value: Vec<u8>) -> HashMap<String, Vec<u8>> {
+    let b = hash_prefix(key@, key@.len());
+    if b == 0 {
+        HashMap { buckets: [[(key, value)], [], [], []] }
+    } else if b == 1 {
+        HashMap { buckets: [[], [(key, value)], [], []] }
+    } else if b == 2 {
+        HashMap { buckets: [[], [], [(key, value)], []] }
+    } else {
+        HashMap { buckets: [[], [], [], [(key, value)]] }
+    }
+}
+
+impl HashMap<String, Vec<u8>> {
+    pub spec fn view(&self) -> Map<Seq<u8>, Seq<u8>> {
+        let a = include_entries(self.buckets[0], self.buckets[0].len(), Map::empty());
+        let b = include_entries(self.buckets[1], self.buckets[1].len(), a);
+        let c = include_entries(self.buckets[2], self.buckets[2].len(), b);
+        include_entries(self.buckets[3], self.buckets[3].len(), c)
+    }
+
+    pub fn new() -> HashMap<String, Vec<u8>>
+        ensures valid(result) && result@ == Map::empty();
+
+    /// Replacing an existing value returns its former owner. On growth
+    /// failure the table retains every previous entry.
+    pub fn try_insert(&mut self, key: String, value: Vec<u8>) -> Result<Option<Vec<u8>>, AllocError>
+        uses alloc
+        requires valid(self)
+        ensures valid(self)
+        ensures match result {
+            Ok(_) => self@ == old(self)@.insert(key@, value@),
+            Err(_) => self@ == old(self)@,
+        }
+        ensures match result {
+            Ok(Some(v)) => old(self)@.get(key@) == Some(v@),
+            Ok(None) => !old(self)@.contains_key(key@),
+            Err(_) => true,
+        };
+
+    /// A successful lookup returns an independent copy, so the caller
+    /// may change its own bytes without mutating the table.
+    pub fn try_get_clone(&self, key: &String) -> Result<Option<Vec<u8>>, AllocError>
+        uses alloc
+        requires valid(self)
+        ensures match result {
+            Ok(Some(v)) => self@.get(key@) == Some(v@),
+            Ok(None) => !self@.contains_key(key@),
+            Err(_) => true,
+        };
+
+    pub fn remove(&mut self, key: &String) -> Option<Vec<u8>>
+        requires valid(self)
+        ensures valid(self) && self@ == old(self)@.remove(key@)
+        ensures match result {
+            Some(v) => old(self)@.get(key@) == Some(v@),
+            None => !old(self)@.contains_key(key@),
+        };
+}

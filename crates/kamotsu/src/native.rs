@@ -74,6 +74,34 @@ pub fn recipe() -> Result<Recipe, Diagnostics> {
     Ok(MEASURED.get_or_init(|| recipe).clone())
 }
 
+/// Resolve the planned recipe from locally measured inputs only. An approved
+/// invocation can reuse its measurement but cannot extend it after approval.
+pub(crate) fn planned_recipe(services: bool) -> Result<Recipe, Diagnostics> {
+    let base = recipe()?;
+    if services {
+        base.with_services_runtime(host_libraries(makoto_cgen::HostNeeds::thread())?)
+    } else {
+        Ok(base)
+    }
+}
+
+/// Both independent verification and the two release builds select from the
+/// regenerated program. No field of the presented certificate selects a linker.
+pub(crate) fn release_recipe(verified: &VerifiedPackage<'_>, base: Recipe) -> Result<Recipe, Diagnostics> {
+    let needs = makoto_cgen::HostNeeds::of_program(verified.program());
+    if !verified.package().language().is_02() || !needs.runtime() {
+        return Ok(base);
+    }
+    makoto_cgen::check_target(verified.program(), base.target())?;
+    if base.target().is_windows() || needs != makoto_cgen::HostNeeds::thread()
+        || verified.package().manifest.runtime_config().is_none()
+    {
+        return Err(crate::prove::one(codes::NATIVE_UNAVAILABLE,
+            "services releases require a supported Unix target, a host or thread grant and no external TLS or cryptographic archives"));
+    }
+    base.with_services_runtime(host_libraries(needs)?)
+}
+
 fn measure() -> Result<Recipe, Diagnostics> {
     let target = Target::native().ok_or_else(|| crate::prove::one(
         codes::NATIVE_UNAVAILABLE,
@@ -217,7 +245,11 @@ pub fn emit_library_pair(verified: &VerifiedPackage<'_>, mode: Mode) -> Result<(
 /// Generate C and build it under `recipe` into `out_dir`.
 pub(crate) fn build(verified: &VerifiedPackage<'_>, mode: Mode, recipe: &Recipe, out_dir: &Path) -> Result<NativeBuild, Diagnostics> {
     let c = emit(verified, mode, Some(recipe.target()))?;
-    build_c(&c, recipe, out_dir)
+    if mode == Mode::Release {
+        build_c(&c, &release_recipe(verified, recipe.clone())?, out_dir)
+    } else {
+        build_c(&c, recipe, out_dir)
+    }
 }
 
 /// Build already generated C under `recipe` into `out_dir`.
@@ -265,9 +297,7 @@ fn build_checked_core(program: &Program, cases: &[makoto_core::FnId], recipe: &R
 }
 
 /// Build `program` (with `cases`, a checked test suite) for `recipe`, with `runtime` the
-/// `[runtime]` values of the package it comes from. A suite that runs under the host runtime
-/// still gets the default values: `makoto_cgen` has no suite variant of
-/// `build_checked_host_with_runtime` yet (request to L10b in the L11 handoff).
+/// `[runtime]` values of the package it comes from, including suites using the host runtime.
 pub(crate) fn build_checked_with(
     program: &Program,
     cases: &[makoto_core::FnId],
@@ -284,7 +314,7 @@ pub(crate) fn build_checked_with(
         return if cases.is_empty() {
             makoto_cgen::recipe::build_checked_host_with_runtime(program, runtime, recipe, &libraries, out_dir)
         } else {
-            makoto_cgen::build_checked_host(program, cases, recipe, &libraries, out_dir)
+            makoto_cgen::recipe::build_checked_suite(program, cases, runtime, recipe, &libraries, out_dir, None)
         };
     }
     let c = if cases.is_empty() {

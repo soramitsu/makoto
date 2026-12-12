@@ -288,7 +288,7 @@ fn front_profile(language: ofuda::Language) -> makoto_front::LanguageProfile {
     }
 }
 
-fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<Package, LoadError> {
+fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String], std_modules: &BTreeSet<String>) -> Result<Package, LoadError> {
     let fail = |diagnostics: Diagnostics, map: SourceMap| Err(LoadError { diagnostics, map });
     let files: Vec<(&str, &[u8])> = snapshot.paths().filter_map(|p| snapshot.get(p).map(|b| (p, b))).collect();
     let mut map = makoto_front::source_map(&files);
@@ -311,19 +311,20 @@ fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<
     let granted: BTreeSet<Effect> = manifest.capabilities.iter().map(|c| effect_of(*c)).collect();
     let options = makoto_front::Options { package: manifest.name.clone(), granted: Some(granted) };
     let profile = front_profile(manifest.language);
-    let front = match makoto_front::check_linked_package_as(profile, &files, &options, linked) {
+    let front = match makoto_front::check_linked_package_with_std(profile, &files, &options, linked, std_modules) {
         Ok(f) => f,
         Err(d) => {
             diags.extend(d);
             return fail(diags, map);
         }
     };
-    // [0.2] The 0.1 profile gate (E0928). Every package's Core passes here before Ukehi, the
-    // interpreter or the C back end sees it; they handle only 0.1 Core until their lanes
-    // replace their wildcard arms and lift this call.
-    if let Err(refused) = makoto_validate::validate::require_profile_01(&front.program) {
-        refused.into_iter().for_each(|d| diags.push(d));
-        return fail(diags, map);
+    // The front end validates both profiles. Keep an independent containment check for
+    // legacy packages so a newer node can never reach the version 1 proof rules.
+    if !manifest.language.is_02() {
+        if let Err(refused) = makoto_validate::validate::require_profile_01(&front.program) {
+            refused.into_iter().for_each(|d| diags.push(d));
+            return fail(diags, map);
+        }
     }
 
     // The inventory, with every declared module and item.
@@ -427,15 +428,13 @@ mod tests {
     }
 
     #[test]
-    fn a_02_package_reaches_the_02_front_end_and_stops_at_the_01_profile_gate() {
-        // `u128` is beyond 0.1: the 0.1 front end refuses it with its 0.1 code; the 0.2 front
-        // end accepts it, and the 0.1 profile gate (L5) refuses the 0.2 Core with E0928 before
-        // Ukehi, the interpreter or the C back end sees it.
+    fn only_a_02_package_can_send_wide_integers_to_the_prover() {
         let source = "pub fn f(a: u128) -> u128 {\n    a\n}\n";
         let v02 = MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"");
         let p = Pkg::new("front02", &[("Kamotsu.toml", &v02), ("src/main.mkt", MAIN), ("src/m.mkt", source)]);
-        let refused = codes(&load(&p.0).unwrap_err());
-        assert!(!refused.is_empty() && refused.iter().all(|c| c == makoto_validate::validate::E_PROFILE_01), "{refused:?}");
+        let pkg = load(&p.0).unwrap_or_else(|e| panic!("{:?}", codes(&e)));
+        assert!(makoto_validate::validate::require_profile_01(pkg.program()).is_err());
+        assert_eq!(crate::prove::generate_goals(&pkg).unwrap().obligations.rules, ukehi::Rules::V2);
         let p = Pkg::new("front01", &[("Kamotsu.toml", MANIFEST), ("src/main.mkt", MAIN), ("src/m.mkt", source)]);
         let refused = codes(&load(&p.0).unwrap_err());
         assert!(!refused.is_empty() && !refused.iter().any(|c| c == makoto_validate::validate::E_PROFILE_01), "{refused:?}");

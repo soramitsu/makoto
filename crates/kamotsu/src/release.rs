@@ -51,15 +51,18 @@ use std::path::{Path, PathBuf};
 /// runtime inputs of the recipe the artifact links, ascending by id. A verifier regenerates
 /// them from its own recipe at step 4.
 ///
-/// The list is `makoto_cgen::HostLibraries::runtime_components()` of the host libraries the
-/// release build measured and linked (`HostNeeds::of_program`, then `native::host_libraries`).
-/// No release links the host runtime yet: a release builds under the closed recipe, which
-/// refuses a program that needs the runtime, and whether a release may link it is an open
-/// owner decision. Until then no released artifact has a component to list, so the list is
-/// empty; the call site and the comparison are final.
-pub(crate) fn runtime_components(pkg: &Package) -> Vec<ofuda::ofuda::RuntimeComponent> {
-    let _ = pkg;
-    Vec::new()
+/// Source replay uses the same embedded runtime digests without invoking any
+/// native tool. The headers, linker and import checks are reproduced at step 7.
+pub(crate) fn runtime_components(pkg: &Package) -> Result<Vec<ofuda::ofuda::RuntimeComponent>, Diagnostics> {
+    let needs = makoto_cgen::HostNeeds::of_program(pkg.program());
+    if !needs.runtime() {
+        return Ok(Vec::new());
+    }
+    if needs != makoto_cgen::HostNeeds::thread() {
+        return Err(crate::prove::one(codes::NATIVE_UNAVAILABLE, "the services release recipe excludes external TLS and cryptographic archives"));
+    }
+    Ok(makoto_cgen::HostLibraries::embedded_runtime_components().into_iter()
+        .map(|(id, digest)| ofuda::ofuda::RuntimeComponent { id: id.into(), digest }).collect())
 }
 
 /// What a successful release produced.
@@ -118,7 +121,19 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     let policy = pkg.policy();
 
     // 1. Requirements no bootstrap certificate can satisfy, and the ledger.
+    let external = match ctx.request.release_policy.as_deref().map(crate::verify::read_policy).transpose() {
+        Ok(p) => p,
+        Err((map, ds)) => {
+            ctx.diags(&ds, &map);
+            return Err(FAILURE);
+        }
+    };
+    let signed = crate::review::verify(ctx, &pkg, external.as_ref())
+        .map_err(|d| { refuse(ctx, &pkg, d); FAILURE })?;
     let mut statics = policy.static_refusals();
+    if let Some(p) = &external {
+        statics.extend(p.static_refusals());
+    }
     for (name, dep) in &pkg.dependencies {
         for mut reason in dep.policy.static_refusals() {
             reason.message = format!("dependency `{name}`: {}", reason.message);
@@ -330,7 +345,15 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     let artifact_digest = ofuda.artifact.digest;
     let facts = certify::facts(&pkg, if reproducible { Rebuild::Reproduced } else { Rebuild::Differed });
     let floor = ofuda::evaluate_floor(&ofuda, &facts);
-    let verdict = certify::package_verdict(&pkg, &ofuda, &facts);
+    let verdict = certify::reviewed_package_verdict(&pkg, &ofuda, &facts, &signed);
+    if let Some(p) = &external {
+        let requested = ofuda::policy::evaluate_reviewed(p, &ofuda, &facts, &signed);
+        if !requested.pass {
+            for reason in requested.reasons { refuse(ctx, &pkg, reason.to_diagnostic()); }
+            refuse(ctx, &pkg, Diagnostic::error(codes::RELEASE_POLICY, Span::DUMMY, "release refused by the external verifier policy"));
+            return Err(FAILURE);
+        }
+    }
     certify::apply_policy(&mut ofuda, policy.digest(), verdict.pass);
     if !floor.pass || !verdict.pass {
         for reason in floor.reasons.iter().chain(&verdict.reasons) {
@@ -454,7 +477,7 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     }
     r.status("Kamotsu", format!("published release {}/{filename} ({artifact_digest}) from generation {}; stage S0, back-end evidence {}", release.display(), dir.display(), ofuda.codegen.evidence_kind()));
     let mut record = json!({
-        "package": name, "ofuda": ofuda_digest.to_string(), "artifact": artifact_digest.to_string(),
+        "reviewed": !signed.is_empty(), "package": name, "ofuda": ofuda_digest.to_string(), "artifact": artifact_digest.to_string(),
         "obligations": proved.g.obligations.len(), "dir": dir.display().to_string(),
         "link": current.display().to_string(), "generation": dir.display().to_string(),
     });
@@ -475,7 +498,7 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
 fn build_native(ctx: &Ctx, verified: &VerifiedPackage<'_>, staging: &Path, history: &mut Execution) -> Result<(Vec<u8>, crate::native::NativeBuild, bool), i32> {
     let r = ctx.reporter;
     let pkg = verified.package();
-    let recipe = match crate::native::recipe() {
+    let recipe = match crate::native::recipe().and_then(|base| crate::native::release_recipe(verified, base)) {
         Ok(x) => x,
         Err(d) => {
             ctx.diags(&d, &pkg.map);

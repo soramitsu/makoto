@@ -11,7 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from macho import require
-from norito import PACKAGE, ROOT, digest, sha, snapshot_source
+from norito import PACKAGE, ROOT, digest, parse_source_verification, sha, snapshot_source
 
 
 def native_evidence(image, core, ofuda, work, previous=None, *, guards=False, widths=False, loops=False, padding=False, tails=False, spans=False, span_transfer=False, crc_step=False):
@@ -78,7 +78,7 @@ def run(args):
         )
         # Fresh source replay authenticates the claimed source closure and totality.
         subprocess.run(
-            [args.kamotsu.resolve(), "--package", args.package.resolve(), "verify", ofuda, core],
+            [args.kamotsu.resolve(), "--package", args.package.resolve(), "verify", ofuda, core, *args.review_flags],
             cwd=ROOT,
             check=True,
             env=dict(os.environ, KAMOTSU_JOBS=os.getenv("KAMOTSU_JOBS", "10")),
@@ -117,4 +117,4 @@ if __name__ == "__main__":
     families.add_argument("--guards", action="store_true", help="check the release epilogue and fatal branch propositions")
     p.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
     p.add_argument("--package", type=Path, default=PACKAGE, help="source checkout whose Ofuda is replayed")
-    run(p.parse_args())
+    run(parse_source_verification(p))

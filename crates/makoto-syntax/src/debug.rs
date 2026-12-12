@@ -405,11 +405,7 @@ impl Printer {
                     v.push(self.list("arg", a.span, c));
                 }
                 if let Some(o) = &e.outcome {
-                    let cmp = match o.cmp {
-                        ExampleCmp::Eq => "==",
-                        ExampleCmp::Ne => "!=",
-                    };
-                    v.push(self.list(cmp, o.cmp_span, vec![self.spec(&o.value)]));
+                    v.push(self.list(o.cmp.spelling(), o.cmp_span, vec![self.spec(&o.value)]));
                 }
                 self.list("example", span, v)
             }

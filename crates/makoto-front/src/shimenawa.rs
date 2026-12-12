@@ -205,7 +205,7 @@ impl<'f> Checker<'f> {
                 }
             }
             Rvalue::Tag(p) => self.place(p, st, span),
-            Rvalue::Unbox(o) => self.operand(o, st, span),
+            Rvalue::Unbox(o) | Rvalue::Unpack(o) => self.operand(o, st, span),
         }
     }
 
@@ -432,13 +432,15 @@ impl<'f> Checker<'f> {
                 Self::set(&mut st, *hi_dst);
                 Some(st)
             }
-            // A whole-local drop leaves the local uninitialised; a component drop needs the root.
+            // At this stage a whole-local drop marks the end of a scope.
+            // Elaboration later omits it on paths where the owner already moved.
             StmtKind::Drop { place } => {
-                self.place(place, &st, span);
                 if place.proj.is_empty() {
                     if let Some(x) = st.get_mut(place.local.index()) {
                         *x = false;
                     }
+                } else {
+                    self.place(place, &st, span);
                 }
                 Some(st)
             }
@@ -516,12 +518,23 @@ pub(crate) fn cycles(edges: &[BTreeSet<usize>]) -> Vec<Vec<usize>> {
 /// Callees of a function body.
 pub(crate) fn fn_callees(f: &Func) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
-    fn walk(b: &[Stmt], out: &mut BTreeSet<usize>) {
+    visit_calls(f, &mut |g, _, _| { out.insert(g.index()); });
+    out
+}
+
+pub(crate) fn visit_calls(f: &Func, visit: &mut impl FnMut(FnId, &[Arg], Span)) {
+    fn walk(b: &[Stmt], out: &mut impl FnMut(FnId, &[Arg], Span)) {
         for s in b {
             match &s.kind {
-                StmtKind::Call { callee: Callee::Fn(g), .. } => {
-                    out.insert(g.index());
+                StmtKind::WithLock { callee, mutex, args, .. } => {
+                    let all = std::iter::once(Arg::Shared(mutex.clone())).chain(args.iter().cloned()).collect::<Vec<_>>();
+                    out(*callee, &all, s.span);
                 }
+                StmtKind::Spawn { callee, args, .. } => {
+                    let all = args.iter().cloned().map(Arg::Value).collect::<Vec<_>>();
+                    out(*callee, &all, s.span);
+                }
+                StmtKind::Call { callee: Callee::Fn(g), args, .. } => out(*g, args, s.span),
                 StmtKind::If { then_block, else_block, .. } => {
                     walk(then_block, out);
                     walk(else_block, out);
@@ -540,9 +553,8 @@ pub(crate) fn fn_callees(f: &Func) -> BTreeSet<usize> {
         }
     }
     if let Some(b) = &f.body {
-        walk(b, &mut out);
+        walk(b, visit);
     }
-    out
 }
 
 /// Lemma calls anywhere in ghost steps.

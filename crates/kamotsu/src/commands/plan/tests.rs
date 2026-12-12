@@ -101,6 +101,7 @@ fn release_approval_refuses_a_changed_library_and_preserves_the_reviewed_record(
             replay_produced: true,
         },
     };
+    ctx.request.unreviewed = true;
     let published = crate::release::release(&ctx, &release).unwrap();
     let verify = || crate::verify::run(&ctx, &published.ofuda, &published.artifact, None);
     assert_eq!(verify(), SUCCESS);

@@ -100,7 +100,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         let clauses = self.loop_clauses(&l.clauses, &[]);
         let mut failed = clauses.is_err();
         let (invariants, decreases, has_decreases) = clauses.unwrap_or_default();
-        if !has_decreases && !failed {
+        if !has_decreases && !failed && !self.is_partial() {
             self.err(
                 codes::LOOP_KEYWORD_WITHOUT_DECREASES,
                 span,
@@ -134,7 +134,6 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         if is_break {
             self.loops[k].broken = true;
         }
-        crate::drops::before_loop_exit(self, span);
         self.emit(if is_break { StmtKind::Break { depth } } else { StmtKind::Continue { depth } }, span);
         self.reachable = false;
         Ok(())
@@ -146,7 +145,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         let clauses = self.loop_clauses(&w.clauses, &[]);
         let mut failed = clauses.is_err();
         let (invariants, decreases, has_decreases) = clauses.unwrap_or_default();
-        if !has_decreases && !failed {
+        if !has_decreases && !failed && !self.is_partial() {
             self.err(codes::LOOP_WITHOUT_DECREASES, span, "every `while` loop must carry a `decreases` measure (ch. 01 §5.3)");
             failed = true;
         }

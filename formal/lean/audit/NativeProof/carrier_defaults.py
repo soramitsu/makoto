@@ -15,15 +15,22 @@ from source_mutations import check_mutations
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 OUTPUT = HERE / "CarrierDefaultSource.lean"
-SHAPE = "1c9e19212d2b59f3c5eb63acfc56d93e6a96862a9e0ef4581881787253115bde"
+SHAPE = "671e59a0f3bcebfa696dc8206f923d528c043a13660ea06b5441d3336da83838"
 ITEMS = {
     "makoto-core/src/ty.rs": ["Ty"],
-    "ukehi/src/term.rs": ["Carrier", "carrier", "term"],
-    "makoto-validate/src/validate.rs": ["type_table"],
+    "ukehi/src/names.rs": ["type_component", "field_component", "type_spelling", "argument_spelling",
+                           "ordinal", "is_fn_type", "is_canonical_item", "is_ident", "ident",
+                           "check_spec_name", "encoded_component", "spec_spelling", "spec_component"],
+    "ukehi/src/term.rs": ["Carrier", "is_atomic", "carrier_atomic", "carrier", "term"],
+    "makoto-validate/src/validate.rs": ["by_value_children", "type_table"],
     "ukehi/src/render.rs": ["named", "refine_def", "struct_def", "enum_def", "carrier", "field_name",
-                            "variant_term", "default_term"],
-    "ukehi/src/defs.rs": ["type_deps", "ready_order", "defs_text", "struct_block", "enum_block"],
-    "ukehi/src/datatype.rs": ["from_program", "fields", "variants"],
+                            "variant_term", "variant_value", "default_term", "empty_collection",
+                            "guarded", "field_helper", "tag_helper"],
+    "ukehi/src/render/recursive.rs": ["Tail", "check_predicate", "check_field", "tail",
+                                      "child_wf", "struct_wf", "helper"],
+    "ukehi/src/defs.rs": ["type_deps", "ready_order", "defs_text", "struct_block", "enum_block", "payload_enum_block"],
+    "ukehi/src/datatype.rs": ["from_program", "fields", "variants", "TaggedEnum",
+                              "tag_variants", "enum_tag", "constructor_tag", "constructor_observation"],
     "ukehi/src/ground.rs": ["default", "carrier", "term"],
     "kamotsu/src/native_proof/records.rs": ["parts", "field", "tag", "fresh"],
 }
@@ -32,6 +39,8 @@ CASES = [
     ("termInt", "Int", "0", "1", "Ty::MathInt | Ty::MathNat => int(0),", "Ty::MathInt | Ty::MathNat => int(1),"),
     ("groundBool", "Bool", "false", "true", "Carrier::Bool => V::Bool(false),", "Carrier::Bool => V::Bool(true),"),
     ("groundInt", "Int", "0", "1", "Carrier::Int => V::Int(0),", "Carrier::Int => V::Int(1),"),
+    ("termCapacity", "Int", "0", "1", '("cap".into(), int(0))', '("cap".into(), int(1))'),
+    ("groundCapacity", "Int", "0", "1", '("cap".into(), V::Int(0))', '("cap".into(), V::Int(1))'),
     ("groundFirst", "Bool", "true", "false", "vs.first()?.clone()", "vs.last()?.clone()"),
     ("instanceFirst", "Bool", "true", "false", "first.get_or_insert(v);", "first = Some(v);"),
     ("payloadCarrier", "Bool", "true", "false", 'self.fresh("option_element", element.clone())?',
@@ -43,9 +52,14 @@ def sources():
     chunks = []
     for rel, items in ITEMS.items():
         text = (ROOT / "crates" / rel).read_text()
-        if rel == "ukehi/src/render.rs":
-            text = text.split("/// A refinement predicate", 1)[0]
-        chunks.extend(f"// {rel}::{name}\n" + item(text, name) for name in items)
+        for name in items:
+            # Resolve the top-level carrier function, not the method with the same name.
+            source = text.split("/// A refinement predicate", 1)[0] if (
+                rel == "ukehi/src/render.rs" and name == "carrier") else text
+            if rel == "ukehi/src/term.rs" and name == "is_atomic":
+                # The type printer and term printer each have an is_atomic method.
+                source = text.split("impl Term {", 1)[0]
+            chunks.append(f"// {rel}::{name}\n" + item(source, name))
     return "\n".join(chunks)
 
 
@@ -93,24 +107,125 @@ def declarations():
         subprocess.run([where / "fixture", where], check=True)
         instantiated = where / "Instantiated.lean"
         text = instantiated.read_text().replace("import audit.NativeProof.CarrierDefaults",
-                                                 "import audit.NativeProof.CarrierDeclarations\nimport audit.NativeProof.Axioms")
+                                                 "import audit.NativeProof.CarrierDeclarations\nimport audit.NativeProof.AxiomCheck")
         instantiated.write_text(text + (HERE / "CarrierFixture.lean.inc").read_text())
+        # Ukehi's definitions import the common prelude. Supply the A1 §11
+        # service module separately, preserving every emitted declaration.
+        services = where / "Services.lean"
+        services.write_text("import audit.NativeProof.ServiceVector\n" + services.read_text())
+        check = where / "ServiceCheck.lean"
+        check.write_text("import audit.NativeProof.CarrierDeclarations\nimport audit.NativeProof.AxiomCheck\n"
+                         + check.read_text() + (HERE / "CarrierServiceFixture.lean.inc").read_text())
         env = {**os.environ, "LEAN_PATH": os.pathsep.join([str(where), str(formal / ".lake/build/lib/lean")])}
-        for name in ["Definitions", "Instantiated"]:
+        for name in ["Definitions", "Instantiated", "Services", "ServiceCheck"]:
             subprocess.run([lean, "-DwarningAsError=true", "-o", f"{name}.olean", f"{name}.lean"], cwd=where, env=env, check=True)
             subprocess.run([checker, name], cwd=where, env=env, check=True)
-        original = (where / "Definitions.lean").read_text()
-        for old, new in [("⟨MakotoPkg.m_sample.T_Phase.v_Zulu⟩", "⟨MakotoPkg.m_sample.T_Phase.v_Alpha⟩"),
-                         ("f_flag := false", "f_flag := true")]:
-            if old not in original:
+        # Each mutation must remain well typed. In particular, a recursive
+        # default with an extra node differs only in the tail constructor.
+        mutations = [
+            ("Definitions", "Instantiated", "⟨MakotoPkg.m_sample.T_Phase.v_Zulu⟩", "⟨MakotoPkg.m_sample.T_Phase.v_Alpha⟩"),
+            ("Definitions", "Instantiated", "f_flag := false", "f_flag := true"),
+            ("Services", "ServiceCheck", "f_tail := (none : Option MakotoPkg.m_sample.T_Node)",
+             "f_tail := some ({ f_word := 0, f_tail := none, f_flag := false } : MakotoPkg.m_sample.T_Node)"),
+        ]
+        originals = {name: (where / f"{name}.lean").read_text() for name in ("Definitions", "Services")}
+        for name, witness, old, new in mutations:
+            original = originals[name]
+            if old not in original or (name == "Services" and original.count(old) != 1):
                 raise ValueError(f"missing emitted default mutation site: {old}")
-            (where / "Definitions.lean").write_text(original.replace(old, new))
-            subprocess.run([lean, "-DwarningAsError=true", "-o", "Definitions.olean", "Definitions.lean"], cwd=where, env=env, check=True)
-            bad = subprocess.run([lean, "-DwarningAsError=true", "Instantiated.lean"], cwd=where, env=env, capture_output=True, text=True)
-            if bad.returncode == 0 or not re.search(r"Instantiated.lean:\d+:\d+: error", bad.stdout):
-                raise ValueError("expected the semantic witness to reject altered emitted declarations")
-    print("Checked nine production ground defaults and the emitted Lean instances, including nested records, "
-          "fresh absent payloads, two well-typed declaration mutations and rejection of an empty enum.")
+            (where / f"{name}.lean").write_text(original.replace(old, new))
+            subprocess.run([lean, "-DwarningAsError=true", "-o", f"{name}.olean", f"{name}.lean"],
+                           cwd=where, env=env, check=True)
+            bad = subprocess.run([lean, "-DwarningAsError=true", f"{witness}.lean"],
+                                 cwd=where, env=env, capture_output=True, text=True)
+            if bad.returncode == 0 or not re.search(rf"{witness}\.lean:\d+:\d+: error", bad.stdout):
+                raise ValueError(f"expected {witness} to reject the changed {name} default: {old}")
+    print("Checked nine rules-1 and five rules-2 production ground defaults and emitted Lean instances, "
+          "including vectors, payload projectors, nested records, a recursive option link, "
+          "fresh absent payloads, three well-typed declaration mutations and rejection of an empty enum.")
+
+
+def check_shapes(src):
+    """Reject unreviewed Rust changes even without a local Lean installation."""
+    guard = """if s.contains('<') || s.ends_with("::view") {"""
+    controls = [
+        (guard, guard.replace("contains", "starts_with")),
+        (guard, "if s.contains('<') {"),
+        ("is_ident(module) && (is_ident(ty)", "true && (is_ident(ty)"),
+        ("(member || instance || view) && is_canonical_item(s)", "(member || instance || view)"),
+        ("Ty::Vec(e) | Ty::MathSet(e) => type_deps(p, e, out, span)?",
+         "Ty::Vec(e) => type_deps(p, e, out, span)?"),
+        ("type_deps(p, k, out, span)?;", "type_deps(p, v, out, span)?;"),
+        ("type_deps(p, v, out, span)?;", "type_deps(p, k, out, span)?;"),
+        ("argument_spelling(s, false)", "argument_spelling(s, true)"),
+        ("consts && close == ['>']", "consts"),
+        ("n.to_string() == s", "true"),
+        ("Carrier::Map(..) | Carrier::Set(_) | Carrier::Option(_)", "Carrier::Option(_)"),
+        ('self.out.push_str(" → Option ");', 'self.out.push_str(" → ");'),
+        ('self.out.push_str(" → Bool");', 'self.out.push_str(" → Int");'),
+        ('vec![arg(k)?, arg(v)?]', 'vec![arg(v)?, arg(k)?]'),
+        ('app1("@Makoto.V2.Set.empty", arg(t)?)', 'app1("@Makoto.V2.Map.empty", arg(t)?)'),
+        ("Carrier::Prop | Carrier::Map(..) | Carrier::Set(_) => return None",
+         "Carrier::Prop | Carrier::Map(..) | Carrier::Set(_) => V::Unit"),
+        ("head == ctor && *n == arity", "head == ctor"),
+        ("head == ctor && *n == arity", "*n == arity"),
+        ("variant_term(p, id, j, e.span)?, e.payload(j).len()", "variant_term(p, id, j, e.span)?, 0"),
+        ("decl.fields.get(k)?.iter().position(|field| *field == helper)?",
+         "decl.fields.first()?.iter().position(|field| *field == helper)?"),
+        ("args.get(i).cloned()", "args.first().cloned()"),
+        ("self.tags.get(helper).copied()", "Some(1)"),
+        ("std::borrow::Cow::Owned(encoded_component(s))", "std::borrow::Cow::Borrowed(s)"),
+        ("variant_value(p, *id, 0, args, span)", "variant_value(p, *id, 1, args, span)"),
+        ("enum_def(p, *id, span)?.payload(0)", "enum_def(p, *id, span)?.payload(1)"),
+        ('("elems".into(), V::List((**x).clone(), Arc::new([])))',
+         '("other".into(), V::List((**x).clone(), Arc::new([])))'),
+        ("Ty::Vec(e) => Carrier::Vector(Box::new(carrier(p, e, span)?))",
+         "Ty::Vec(e) => Carrier::List(Box::new(carrier(p, e, span)?))"),
+        ("Ty::Box(e) | Ty::Shared(e) => default_term(p, e, span)?",
+         "Ty::Box(_) | Ty::Shared(_) => Term::Unit"),
+        ("if *name != i.to_string()", "if false"),
+        ("TypeDef::Enum(e) if e.has_payloads() => {", "TypeDef::Enum(e) if false => {"),
+        ("for j in 0..s.fields.len() {", "for j in (0..s.fields.len()).rev() {"),
+        ("for j in 0..e.variants.len() {", "for j in (0..e.variants.len()).rev() {"),
+        ("default_term(p, &f.ty, span)?", "Term::Unit"),
+        ("Ty::Option(e) => Carrier::Option(Box::new(carrier(p, e, span)?))", "Ty::Option(_) => Carrier::Int"),
+        ("Ty::Option(e) => Term::NoneLit(carrier(p, e, span)?)", "Ty::Option(_) => Term::Unit"),
+        ("Carrier::Option(x) => V::Option((**x).clone(), None)", "Carrier::Option(_) => V::Unit"),
+        ("Ty::Struct(id) => guarded(Expanding::Default, *id, span,", "Ty::Struct(id) => guarded(Expanding::Wf, *id, span,"),
+        ("x.borrow().contains(&(kind, id))", "false"),
+        ("Ty::Box(_) | Ty::Vec(_) | Ty::Slice(_) => {}", "Ty::Vec(_) | Ty::Slice(_) => {}"),
+        ("self.by_value_children(e, out)", "()"),
+        ("*d == i || done[*d]", "done[*d]"),
+        ("tail.is_none() && tdeps[i].contains(&i)", "false"),
+        ("TypeDef::Enum(e) if tdeps[i].contains(&i)", "TypeDef::Enum(e) if false"),
+        ("struct_block(p, id, s, tail.is_some())?", "struct_block(p, id, s, false)?"),
+        ("Classical.typeDecidableEq _", "inferInstance"),
+        ("blocks.extend(helpers);", ""),
+        ("let Ty::Option(el) = &f.ty else { continue }", "let Ty::Vec(el) = &f.ty else { continue }"),
+        ("let Ty::Box(child) = el.as_ref()", "let Ty::Shared(child) = el.as_ref()"),
+        ("Ty::Struct(base) if *base == id => None", "Ty::Struct(_) => None"),
+        ("if r.base != Ty::Struct(id)", "if false"),
+        ("if i != field {", "if false {"),
+        ("Ty::Struct(id) if *id == root", "Ty::Struct(id) if false"),
+        ("check_predicate(r, s.span)?;", ""),
+        ("Some(*rid)", "None"),
+        ("check_field(p, root, field, seen, span)?;", ""),
+        ("check_field(p, root, &r.base, seen, span)?;", ""),
+        ('pattern.push("none".into());', 'pattern.push("_".into());'),
+        ("parts.push(child_wf(p, &tail, &child.var(), span)?);", "parts.push(Term::True);"),
+        ("termination_by structural x", "termination_by x"),
+    ]
+    for old, new in controls:
+        if src.count(old) != 1:
+            raise ValueError(f"ambiguous mutation site: {old}")
+        try:
+            translate(src.replace(old, new))
+        except ValueError as e:
+            if "unrecognized carrier" not in str(e):
+                raise
+        else:
+            raise ValueError(f"expected rejection of: {new}")
+    return len(controls)
 
 
 def main():
@@ -125,27 +240,11 @@ def main():
         OUTPUT.write_text(output)
     elif output != OUTPUT.read_text():
         raise ValueError("carrier default projection changed")
+    count = check_shapes(src)
     if args.mutations:
-        controls = [
-            ("Ty::Enum(id) => variant_term(p, *id, 0, span)?", "Ty::Enum(id) => variant_term(p, *id, 1, span)?"),
-            ("for j in 0..s.fields.len() {", "for j in (0..s.fields.len()).rev() {"),
-            ("for j in 0..e.variants.len() {", "for j in (0..e.variants.len()).rev() {"),
-            ("default_term(p, &f.ty, span)?", "Term::Unit"),
-            ("Ty::Option(e) => Carrier::Option(Box::new(carrier(p, e, span)?))", "Ty::Option(_) => Carrier::Int"),
-        ]
-        for old, new in controls:
-            if src.count(old) != 1:
-                raise ValueError(f"ambiguous mutation site: {old}")
-            try:
-                translate(src.replace(old, new))
-            except ValueError as e:
-                if "unrecognized carrier" not in str(e):
-                    raise
-            else:
-                raise ValueError(f"expected rejection of: {new}")
         check_mutations(src, translate, OUTPUT.name, ["CarrierDefaultSource", "CarrierDefaults"],
                         [(old, new, "CarrierDefaults") for _, _, _, _, old, new in CASES])
-        print("Rejected seven changed semantic choices and five altered datatype/term shapes.")
+        print(f"Rejected {len(CASES)} changed semantic choices and {count} altered datatype/term shapes.")
     if args.declarations:
         declarations()
 

@@ -50,7 +50,8 @@ commands:
                                      certificate or replay its supplied evidence
 ",
     // -- end compat --
-    "  check                              check the package and prove its obligations
+    "  review [--write FILE]              show sealed interface digests and optionally export the bytes to sign
+  check                              check the package and prove its obligations
   check --strict-dependencies        also measure R14 over every package of the graph as if each
                                      had opted in: undeclared references and private exposures
   prove [--native-proofs|--lean-proofs] [--item <module::item>] [--export <dir>] [--report <file>]
@@ -75,7 +76,7 @@ commands:
                                      changes. A root without ranges takes no --index
   fmt [--check]                      format the sources (Misogi)
   lint                               Harae lints
-  verify <ofuda> <artifact> [--policy <file>] [--expect-source-lock <digest>]
+  verify <ofuda> <artifact> [--policy <file>] [--reviews DIR] [--expect-source-lock <digest>]
                                      independent re-verification of a release. Run version 3 in the
                                      root whose Kamotsu.sources.lock it binds; other locks are refused
   explain <obligation-id>            an obligation in source terms and in the logic
@@ -91,6 +92,11 @@ local replacement (plan, why <package>, check, build, test, run; never a release
   --replace <name>=<dir>             select the source library in <dir> for every declaration
                                      of <name> in this root (repeatable); total or refused.
                                      Never writes Kamotsu.lock or Kamotsu.sources.lock.
+specification review:
+  --expect-review <digest>           pin the sealed specification for review, check, build or verify
+  --policy FILE --reviews DIR        build --release and verify require a trusted Ed25519 review
+                                     for --workspace use DIR/<review digest hex>/<key hex>.sig
+  --unreviewed                       local rehearsal only, if every policy permits zero reviews
 plan approval (plan, check, build, build --release, test, run):
   --expect-plan <digest>             refuse before any build step unless this command's
                                      approval digest (printed by `kamotsu plan`) is <digest>
@@ -131,7 +137,7 @@ struct PlanExtras {
 }
 
 /// Remove the replacement, approval and plan-output options from `args`.
-fn plan_flags(args: &[String]) -> Result<(Request, PlanExtras, Vec<String>), i32> {
+fn plan_flags(command: &str, args: &[String]) -> Result<(Request, PlanExtras, Vec<String>), i32> {
     let mut request = Request::default();
     let mut extras = PlanExtras::default();
     let mut expected = None;
@@ -149,6 +155,24 @@ fn plan_flags(args: &[String]) -> Result<(Request, PlanExtras, Vec<String>), i32
             "--replace" => {
                 let text = value(&mut it, "--replace")?;
                 request.replace.push(Replacement::parse(&text).map_err(|e| usage(&e))?);
+            }
+            "--expect-review" => {
+                let id = value(&mut it, arg)?.parse().map_err(|_| usage("--expect-review requires a sha256 digest"))?;
+                if request.expected_review.replace(id).is_some() {
+                    return Err(usage("supply --expect-review once"));
+                }
+            }
+            "--unreviewed" if !request.unreviewed => request.unreviewed = true,
+            "--unreviewed" => return Err(usage("supply --unreviewed once")),
+            "--reviews" => {
+                if request.reviews.replace(PathBuf::from(value(&mut it, arg)?)).is_some() {
+                    return Err(usage("supply --reviews once"));
+                }
+            }
+            "--policy" if command == "build" => {
+                if request.release_policy.replace(PathBuf::from(value(&mut it, arg)?)).is_some() {
+                    return Err(usage("supply --policy once"));
+                }
             }
             "--expect-plan" => {
                 let digest = value(&mut it, "--expect-plan")?
@@ -203,6 +227,17 @@ fn replace_refused(command: &str) -> i32 {
 fn check_plan_flags(command: &str, args: &[String], request: &Request, extras: &PlanExtras) -> Result<(), i32> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let workspace = has("--workspace");
+    if request.expected_review.is_some() && (workspace || !matches!(command, "review" | "check" | "build" | "verify")) {
+        return Err(usage("--expect-review applies to review, check, build or verify for one package"));
+    }
+    if request.unreviewed && (request.reviews.is_some() ||
+        !(command == "verify" || command == "build" && has("--release"))) {
+        return Err(usage("--unreviewed applies only to build --release or verify without --reviews"));
+    }
+    if (request.reviews.is_some() || request.release_policy.is_some()) &&
+        !(command == "verify" || command == "build" && has("--release")) {
+        return Err(usage("supply review signatures and policy to build --release or verify"));
+    }
     if !request.replace.is_empty() {
         match command {
             "plan" | "check" | "test" | "run" => {}
@@ -575,7 +610,7 @@ fn real_main(args: Vec<String>) -> i32 {
         }
     }
     let Some(command) = rest.first().cloned() else { return usage("no command given") };
-    let (request, extras, args) = match plan_flags(&rest[1..]) {
+    let (request, extras, args) = match plan_flags(&command, &rest[1..]) {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
@@ -607,6 +642,12 @@ fn real_main(args: Vec<String>) -> i32 {
         // -- compat (milestone 8, package C) --
         "compat" => compat(&ctx, args),
         // -- end compat --
+        "review" => match args {
+            [] => kamotsu::review::run(&ctx, None),
+            [flag, path] if flag == "--write" && !path.starts_with('-') && !path.is_empty() =>
+                kamotsu::review::run(&ctx, Some(Path::new(path))),
+            _ => usage("use review [--write FILE] [--expect-review DIGEST]"),
+        },
         "generate" => {
             use kamotsu::generator::{self, Mode};
             let mode = match args {
@@ -686,8 +727,8 @@ fn real_main(args: Vec<String>) -> i32 {
             while i < args.len() {
                 if args[i] == "--policy" {
                     match args.get(i + 1) {
-                        Some(v) => policy = Some(PathBuf::from(v)),
-                        None => return usage("--policy takes a file"),
+                        Some(v) if !v.starts_with("--") && !v.is_empty() && policy.is_none() => policy = Some(PathBuf::from(v)),
+                        _ => return usage("supply --policy once with a file"),
                     }
                     i += 2;
                 } else if args[i] == "--expect-source-lock" {

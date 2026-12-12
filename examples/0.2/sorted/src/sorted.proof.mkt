@@ -10,6 +10,8 @@ pub lemma sorted_le<T: cmp::Ord>(s: Seq<T>, i: int, j: int)
         T::le_refl(s[i]);
     } else {
         sorted_le(s, i, j - 1);
+        assert forall |k in 0..s.len() - 1| T::le(s[k], s[k + 1]);
+        assert T::le(s[j - 1], s[(j - 1) + 1]);
         T::le_trans(s[i], s[j - 1], s[j]);
     }
 }
@@ -44,13 +46,80 @@ pub lemma above_mid<T: cmp::Ord>(s: Seq<T>, mid: int, target: T)
     };
 }
 
+/// Length of a half-open interval, including when lo == hi.
+lemma subrange_len<T>(s: Seq<T>, lo: int, hi: int)
+    requires 0 <= lo && lo <= hi && hi <= s.len()
+    ensures s.subrange(lo, hi).len() == hi - lo
+{}
+
+/// Translate an index in [lo, hi) to the corresponding subrange index.
+lemma subrange_at<T>(s: Seq<T>, lo: int, hi: int, k: int)
+    requires 0 <= lo && lo <= k && k < hi && hi <= s.len()
+    ensures s.subrange(lo, hi).len() == hi - lo
+    ensures s.subrange(lo, hi)[k - lo] == s[k]
+{
+    subrange_len(s, lo, hi);
+}
+
 /// When `s[j-1] <= s[j]`, the two sorted parts around `j` join into one.
 pub lemma sorted_join<T: cmp::Ord>(s: Seq<T>, j: int)
     requires 0 < j && j < s.len()
     requires sorted_by(s.subrange(0, j)) && sorted_by(s.subrange(j, s.len()))
     requires T::le(s[j - 1], s[j])
     ensures sorted_by(s)
-{}
+{
+    let l = s.subrange(0, j);
+    let r = s.subrange(j, s.len());
+    assert forall |n in 0..l.len() - 1| T::le(l[n], l[n + 1]);
+    assert forall |n in 0..r.len() - 1| T::le(r[n], r[n + 1]);
+    assert forall |k in 0..s.len() - 1| T::le(s[k], s[k + 1]) by {
+        if k + 1 < j {
+            subrange_at(s, 0, j, k);
+            subrange_at(s, 0, j, k + 1);
+            assert T::le(l[k], l[k + 1]);
+        } else if j <= k {
+            subrange_at(s, j, s.len(), k);
+            subrange_at(s, j, s.len(), k + 1);
+            assert T::le(r[k - j], r[(k - j) + 1]);
+        } else {
+            assert k == j - 1;
+        }
+    };
+}
+
+/// Adjacent pairs in the source interval witness sortedness of the subrange.
+lemma sorted_subrange<T: cmp::Ord>(s: Seq<T>, lo: int, hi: int)
+    requires 0 <= lo && lo <= hi && hi <= s.len()
+    requires forall |k in lo..hi - 1| T::le(s[k], s[k + 1])
+    ensures sorted_by(s.subrange(lo, hi))
+{
+    let p = s.subrange(lo, hi);
+    subrange_len(s, lo, hi);
+    assert forall |n in 0..p.len() - 1| T::le(p[n], p[n + 1]) by {
+        subrange_at(s, lo, hi, lo + n);
+        subrange_at(s, lo, hi, lo + n + 1);
+        assert T::le(s[lo + n], s[lo + n + 1]);
+    };
+}
+
+/// A sorted interval retains its order when viewed through a longer prefix.
+lemma prefix_interval<T: cmp::Ord>(s: Seq<T>, lo: int, hi: int, n: int)
+    requires 0 <= lo && lo <= hi && hi <= n && n <= s.len()
+    requires sorted_by(s.subrange(lo, hi))
+    ensures s.subrange(0, n).len() == n
+    ensures sorted_by(s.subrange(0, n).subrange(lo, hi))
+{
+    let prefix = s.subrange(0, n);
+    subrange_len(s, 0, n);
+    assert forall |k in lo..hi - 1| T::le(prefix[k], prefix[k + 1]) by {
+        subrange_at(s, 0, n, k);
+        subrange_at(s, 0, n, k + 1);
+        subrange_at(s, lo, hi, k);
+        subrange_at(s, lo, hi, k + 1);
+        sorted_le(s.subrange(lo, hi), k - lo, k + 1 - lo);
+    };
+    sorted_subrange(prefix, lo, hi);
+}
 
 /// One exchange of insertion sort: the moving element passes `s[j-1]`.
 pub lemma sink_step<T: cmp::Ord>(s: Seq<T>, j: int, i: int)
@@ -62,10 +131,44 @@ pub lemma sink_step<T: cmp::Ord>(s: Seq<T>, j: int, i: int)
     ensures sorted_by(s.update(j - 1, s[j]).update(j, s[j - 1]).subrange(j - 1, i + 1))
     ensures 1 < j ==> T::le(s[j - 2], s[j - 1])
 {
+    let t = s.update(j - 1, s[j]).update(j, s[j - 1]);
+    assert t.len() == s.len();
+    assert forall |k in 0..j - 2| T::le(t[k], t[k + 1]) by {
+        subrange_at(s, 0, j, k);
+        subrange_at(s, 0, j, k + 1);
+        sorted_le(s.subrange(0, j), k, k + 1);
+        assert t[k] == s[k];
+        assert t[k + 1] == s[k + 1];
+    };
+    sorted_subrange(t, 0, j - 1);
+    assert forall |k in j - 1..i| T::le(t[k], t[k + 1]) by {
+        if k == j - 1 {
+            assert t[k] == s[j];
+            assert t[k + 1] == s[j - 1];
+        } else if k == j {
+            assert t[k] == s[j - 1];
+            assert t[k + 1] == s[j + 1];
+        } else {
+            subrange_at(s, j, i + 1, k);
+            subrange_at(s, j, i + 1, k + 1);
+            sorted_le(s.subrange(j, i + 1), k - j, k + 1 - j);
+            assert t[k] == s[k];
+            assert t[k + 1] == s[k + 1];
+        }
+    };
+    sorted_subrange(t, j - 1, i + 1);
     if 1 < j {
+        subrange_at(s, 0, j, j - 2);
+        subrange_at(s, 0, j, j - 1);
         sorted_le(s.subrange(0, j), j - 2, j - 1);
     }
 }
+
+lemma count_last<T>(s: Seq<T>, x: T)
+    requires s.len() > 0
+    ensures count(s, x)
+        == count(s.subrange(0, s.len() - 1), x) + (if s[s.len() - 1] == x { 1 } else { 0 })
+{}
 
 pub lemma count_update<T>(s: Seq<T>, i: int, v: T, x: T)
     requires 0 <= i && i < s.len()
@@ -74,11 +177,18 @@ pub lemma count_update<T>(s: Seq<T>, i: int, v: T, x: T)
     decreases s.len()
 {
     let n = s.len();
+    assert s.update(i, v).len() == n;
+    count_last(s, x);
+    count_last(s.update(i, v), x);
     if i < n - 1 {
+        subrange_at(s, 0, n - 1, i);
         count_update(s.subrange(0, n - 1), i, v, x);
         assert s.update(i, v).subrange(0, n - 1) == s.subrange(0, n - 1).update(i, v);
+        assert s.update(i, v)[n - 1] == s[n - 1];
     } else {
         assert s.update(i, v).subrange(0, n - 1) == s.subrange(0, n - 1);
+        assert s.update(i, v)[n - 1] == v;
+        assert i == n - 1;
     }
 }
 
@@ -89,10 +199,41 @@ pub lemma count_swap_all<T>(s: Seq<T>, i: int, j: int)
     assert forall |x: T| count(s.update(i, s[j]).update(j, s[i]), x) == count(s, x) by {
         count_update(s, i, s[j], x);
         count_update(s.update(i, s[j]), j, s[i], x);
+        if i == j {
+            assert s.update(i, s[j])[i] == s[j];
+        } else {
+            assert s.update(i, s[j])[j] == s[j];
+        }
     };
 }
 
+lemma count_at<T>(a: Seq<T>, b: Seq<T>, x: T)
+    requires forall |v: T| count(a, v) == count(b, v)
+    ensures count(a, x) == count(b, x)
+{}
+
 pub lemma counts_to_same<T>(a: Seq<T>, b: Seq<T>)
-    requires a.len() == b.len() && forall |x: T| count(a, x) == count(b, x)
+    requires a.len() == b.len()
+    requires forall |x: T| count(a, x) == count(b, x)
     ensures same_counts(a, b)
+{
+    assert forall |i in 0..a.len()| count(a, a[i]) == count(b, a[i]) by {
+        count_at(a, b, a[i]);
+    };
+    assert forall |i in 0..b.len()| count(a, b[i]) == count(b, b[i]) by {
+        count_at(a, b, b[i]);
+    };
+}
+
+/// Specialize the two halves of the insertion-point guarantee.
+pub lemma left_of<T: cmp::Ord>(a: Seq<T>, target: T, i: int, k: int)
+    requires 0 <= k && k < i && i <= a.len()
+    requires forall |j in 0..i| T::le(a[j], target) && a[j] != target
+    ensures T::le(a[k], target) && a[k] != target
+{}
+
+pub lemma right_of<T: cmp::Ord>(a: Seq<T>, target: T, i: int, k: int)
+    requires 0 <= i && i <= k && k < a.len()
+    requires forall |j in i..a.len()| T::le(target, a[j]) && a[j] != target
+    ensures T::le(target, a[k]) && a[k] != target
 {}

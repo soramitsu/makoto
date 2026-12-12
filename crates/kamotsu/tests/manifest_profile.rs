@@ -49,7 +49,7 @@ fn new_packages_build_and_verify_without_a_proof_flag_or_elan() {
     common::require_native_tools();
     let dir = Dir::new("new-native-release");
     let pkg = scaffold(&dir);
-    success(run(&pkg, &["build", "--release"]));
+    success(run(&pkg, &["build", "--release", "--unreviewed"]));
     let cert = "target/release/hello.ofuda";
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(pkg.join(cert)).unwrap()).unwrap();
@@ -58,7 +58,7 @@ fn new_packages_build_and_verify_without_a_proof_flag_or_elan() {
     assert_eq!(record["toolchain"]["portfolio"], "linear-elimination/3");
     // Verification follows the certificate even if the local production lock selects Lean.
     fs::copy(transfer().join("Kamotsu.lock"), pkg.join("Kamotsu.lock")).unwrap();
-    let verify = success(run(&pkg, &["verify", cert, "target/release/hello"]));
+    let verify = success(run(&pkg, &["verify", "--unreviewed", cert, "target/release/hello"]));
     assert_eq!(verify.record("verify").unwrap()["outcome"], "accepted");
 }
 
@@ -135,7 +135,7 @@ fn exercise_legacy_profile(profile: &str, legacy_manifest: &str) {
         &format!("saniwa_profile = \"{profile}\""),
     );
     let previous = fs::read(&lock).unwrap();
-    let stale = run(&pkg, &["build", "--release", "--locked"]);
+    let stale = run(&pkg, &["build", "--release", "--unreviewed", "--locked"]);
     assert_eq!(stale.code, 1, "{}", stale.summary());
     assert!(stale.has_error("K0305"), "{}", stale.summary());
     assert_eq!(fs::read(&lock).unwrap(), previous);
@@ -148,7 +148,7 @@ fn exercise_legacy_profile(profile: &str, legacy_manifest: &str) {
     let source = pkg.join("src/main.mkt");
     let original = fs::read(&source).unwrap();
     fs::write(&source, "fn main() { assert false; }\n").unwrap();
-    let failed = run(&pkg, &["build", "--release"]);
+    let failed = run(&pkg, &["build", "--release", "--unreviewed"]);
     assert!(failed.has_error("K0301"), "{}", failed.summary());
     assert_eq!(fs::read(&lock).unwrap(), previous);
     assert!(!pkg.join("target/release").exists());

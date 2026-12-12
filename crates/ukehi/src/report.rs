@@ -164,10 +164,11 @@ pub fn ai_request(
     let spec_fns: Vec<Value> = fns
         .iter()
         .map(|(m, f)| {
+            let printed = crate::names::spec_spelling(f);
             json!({
-                "lean": format!("MakotoPkg.m_{m}.sf_{f}"),
+                "lean": format!("MakotoPkg.m_{m}.sf_{printed}"),
                 "source": format!("{m}::{f}"),
-                "definition": defs_block(&bundle.defs, m, f),
+                "definition": defs_block(&bundle.defs, m, &printed),
             })
         })
         .collect();

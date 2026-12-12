@@ -45,6 +45,17 @@ pub struct SpecFnSite {
     pub recursive: bool,
 }
 
+impl From<&makoto_core::SpecFn> for SpecFnSite {
+    fn from(sf: &makoto_core::SpecFn) -> Self {
+        Self {
+            lean: format!("MakotoPkg.m_{}.sf_{}", sf.name.module, ukehi::names::spec_spelling(&sf.name.name)),
+            source: sf.name.to_string(),
+            span: sf.span,
+            recursive: sf.recursive,
+        }
+    }
+}
+
 impl Generated {
     pub fn goal_ids(&self) -> Vec<String> {
         self.bundle.goal_names.iter().map(|g| g.id.clone()).collect()
@@ -90,16 +101,7 @@ pub fn generate_goals(pkg: &Package) -> Result<Generated, Diagnostics> {
         d.push(Diagnostic::error(codes::INTERNAL_MISMATCH, Span::DUMMY, "Ukehi's goal list does not follow its obligation list"));
         return Err(d);
     }
-    let spec_fns = program
-        .spec_fns
-        .iter()
-        .map(|sf| SpecFnSite {
-            lean: format!("MakotoPkg.m_{}.sf_{}", sf.name.module, sf.name.name),
-            source: sf.name.to_string(),
-            span: sf.span,
-            recursive: sf.recursive,
-        })
-        .collect();
+    let spec_fns = program.spec_fns.iter().map(SpecFnSite::from).collect();
     Ok(Generated { obligations, bundle, store: ProofStore::default(), spec_fns })
 }
 

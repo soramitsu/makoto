@@ -799,7 +799,7 @@ fn require_certified_refuses_the_apply_before_install() {
     refused(project.update(&registry, &["leaf"], &["--preview"]), &["O0003", "require"]);
     let verifier = registry.tmp.path().join("verifier.toml");
     fs::write(&verifier, UPDATES).unwrap();
-    let verified = run(&project.root, &["verify", "absent.ofuda", "absent", "--policy", verifier.to_str().unwrap()]);
+    let verified = run(&project.root, &["verify", "--unreviewed", "absent.ofuda", "absent", "--policy", verifier.to_str().unwrap()]);
     assert_eq!(verified.code, 1, "{}", verified.summary());
     assert_eq!(verified.errors(), ["O0202"], "{}", verified.summary());
 

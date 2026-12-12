@@ -151,7 +151,7 @@ theorem agree (sign : SignTest) (d : Nat) : ∀ t : RT, depth t ≤ d → Agree 
     | Hole => exact agree_leaf (x := "_") (a := true) (n := false) rfl rfl rfl
     | Ctor m ty v =>
       exact agree_leaf (x := "MakotoPkg.m_" ++ m ++ ".T_" ++ ty ++ ".v_" ++ v) (a := true) (n := true) rfl rfl rfl
-    | SpecFn m n => exact agree_leaf (x := "MakotoPkg.m_" ++ m ++ ".sf_" ++ n) (a := true) (n := true) rfl rfl rfl
+    | SpecFn m n => exact agree_leaf (x := "MakotoPkg.m_" ++ m ++ ".sf_" ++ StatementOperandTextSource.specSpelling n) (a := true) (n := true) rfl rfl rfl
     | Int n => exact agree_int d n
     | Nat n => exact agree_nat d n
     | True => exact agree_leaf (x := "True") (a := true) (n := false) rfl rfl rfl

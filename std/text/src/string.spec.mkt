@@ -1,0 +1,89 @@
+/// A fallible UTF-8 owner. Only this module can construct or write the storage.
+pub struct String {
+    storage: Vec<u8>,
+}
+
+/// The byte view of an owned string.
+pub spec fn bytes(s: String) -> Seq<u8> {
+    s.storage@
+}
+
+spec fn cont(b: u8) -> bool {
+    128 <= b && b <= 191
+}
+
+/// The width of the well-formed scalar that starts at `i`, or 0 when none does: no overlong
+/// form, no surrogate (U+D800..U+DFFF), nothing above U+10FFFF.
+pub spec fn scalar_width(s: Seq<u8>, i: int) -> int {
+    if i < 0 || i >= s.len() {
+        0
+    } else if s[i] < 128 {
+        1
+    } else if 194 <= s[i] && s[i] <= 223 {
+        if i + 1 < s.len() && cont(s[i + 1]) { 2 } else { 0 }
+    } else if 224 <= s[i] && s[i] <= 239 {
+        if i + 2 < s.len() && cont(s[i + 1]) && cont(s[i + 2])
+            && !(s[i] == 224 && s[i + 1] < 160)
+            && !(s[i] == 237 && s[i + 1] >= 160)
+        { 3 } else { 0 }
+    } else if 240 <= s[i] && s[i] <= 244 {
+        if i + 3 < s.len() && cont(s[i + 1]) && cont(s[i + 2]) && cont(s[i + 3])
+            && !(s[i] == 240 && s[i + 1] < 144)
+            && !(s[i] == 244 && s[i + 1] >= 144)
+        { 4 } else { 0 }
+    } else {
+        0
+    }
+}
+
+pub spec fn utf8_span(s: Seq<u8>, at: int, end: int) -> bool
+    requires 0 <= at && at <= end && end <= s.len()
+    decreases end - at
+{
+    if at == end {
+        true
+    } else if scalar_width(s, at) == 1 {
+        utf8_span(s, at + 1, end)
+    } else if scalar_width(s, at) == 2 && at + 2 <= end {
+        utf8_span(s, at + 2, end)
+    } else if scalar_width(s, at) == 3 && at + 3 <= end {
+        utf8_span(s, at + 3, end)
+    } else if scalar_width(s, at) == 4 && at + 4 <= end {
+        utf8_span(s, at + 4, end)
+    } else {
+        false
+    }
+}
+
+/// Well-formed UTF-8.
+pub spec fn utf8(s: Seq<u8>) -> bool {
+    utf8_span(s, 0, s.len())
+}
+
+/// A string value for specifications. The bytes must encode valid UTF-8.
+pub spec fn from_bytes(v: Vec<u8>) -> String
+    requires utf8(v@)
+{
+    String { storage: v }
+}
+
+impl String {
+    /// The owned bytes, including any embedded zeroes.
+    pub spec fn view(&self) -> Seq<u8> {
+        bytes(self)
+    }
+
+    /// Access a single byte without exposing mutable storage.
+    pub fn byte_at(&self, i: usize) -> u8
+        requires i < bytes(self).len()
+        ensures result == bytes(self)[i];
+
+    /// Copy the complete byte sequence into a new owner. Allocation
+    /// failure leaves the source available to retry.
+    pub fn try_clone(&self) -> Result<String, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(copy) => bytes(copy) == bytes(self) && utf8(bytes(copy)) == utf8(bytes(self)),
+            Err(_) => true,
+        };
+}

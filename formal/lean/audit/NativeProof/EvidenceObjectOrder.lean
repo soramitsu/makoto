@@ -5,20 +5,20 @@ namespace NativeProof.EvidenceObjectOrder
 open EvidenceReplay EvidenceWire EvidenceSource
 
 inductive Key where
-  | profile | base | id | goal | translation | components | cuts | steps | weights
+  | profile | base | id | goal | translation | components | cuts | steps | prepared | weights
   deriving DecidableEq
 
 def name : Key → String
   | .profile => "profile" | .base => "base" | .id => "id" | .goal => "goal"
   | .translation => "translation" | .components => "components" | .cuts => "cuts"
-  | .steps => "steps" | .weights => "weights"
+  | .steps => "steps" | .prepared => "prepared" | .weights => "weights"
 
 /-- The writer compares UTF-8 byte slices before looking up each member. -/
 def bytesLE (a b : Key) : Bool := decide ((name a).toUTF8.data.toList ≤ (name b).toUTF8.data.toList)
 
 private def index : Key → Nat
-  | .base => 0 | .components => 1 | .cuts => 2 | .goal => 3 | .id => 4 | .profile => 5
-  | .steps => 6 | .translation => 7 | .weights => 8
+  | .base => 0 | .components => 1 | .cuts => 2 | .goal => 3 | .id => 4 | .prepared => 5 | .profile => 6
+  | .steps => 7 | .translation => 8 | .weights => 9
 
 private theorem index_order (a b : Key) : bytesLE a b = decide (index a ≤ index b) := by
   cases a <;> cases b <;> decide
@@ -38,13 +38,14 @@ private theorem sorted (ks : List Key) : (ks.mergeSort bytesLE).Pairwise (fun a 
 
 def present (c : Cert) : Key → Bool
   | .components => !c.parts.isEmpty | .cuts => !c.cuts.isEmpty | .steps => !c.steps.isEmpty
+  | .prepared => c.prepared
   | _ => true
 
-def visible (c : Cert) := ([.profile,.base,.id,.goal,.translation,.components,.cuts,.steps,.weights] : List Key).filter (present c)
-def ordered (c : Cert) := ([.base,.components,.cuts,.goal,.id,.profile,.steps,.translation,.weights] : List Key).filter (present c)
+def visible (c : Cert) := ([.profile,.base,.id,.goal,.translation,.components,.cuts,.steps,.prepared,.weights] : List Key).filter (present c)
+def ordered (c : Cert) := ([.base,.components,.cuts,.goal,.id,.prepared,.profile,.steps,.translation,.weights] : List Key).filter (present c)
 
 /-- A map implementation may enumerate its fields in any order. The same
-three empty optional fields are omitted irrespective of that enumeration. -/
+three empty optional arrays and false preparation flag are omitted irrespective of that enumeration. -/
 theorem sorted_keys (c : Cert) (ks : List Key) (fields : ks.Perm (visible c)) :
     ks.mergeSort bytesLE = ordered c := by
   have perm : (visible c).Perm (ordered c) := by
@@ -61,6 +62,7 @@ def memberValue (c : Cert) : Key → String
   | .id => quoted c.id | .translation => quoted (selectorName c.translation)
   | .components => array (c.parts.map (fun t => quoted (selectorName t)))
   | .cuts => array (c.cuts.map (fun n => toString n.toNat))
+  | .prepared => if c.prepared then "true" else "false"
   | .steps => array (c.steps.map stepJSON)
   | .weights => array (c.weights.map (fun r => array (r.map fun w => toString w.toNat)))
 
@@ -73,6 +75,6 @@ theorem object_bytes (c : Cert) (ks : List Key) (keys : ks.Perm (visible c)) :
     (obj (members c (ks.mergeSort bytesLE))).toUTF8.toList = render c := by
   rw [sorted_keys _ _ keys]
   cases a : c.parts.isEmpty <;> cases b : c.cuts.isEmpty <;> cases d : c.steps.isEmpty <;>
-    simp [members,ordered,present,a,b,d,render,EvidenceWire.optional,name,memberValue]
+    cases flag : c.prepared <;> simp [members,ordered,present,a,b,d,flag,render,EvidenceWire.optional,name,memberValue]
 
 end NativeProof.EvidenceObjectOrder

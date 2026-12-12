@@ -1,0 +1,88 @@
+//! Native counterpart to the S2-18b source and interpreter checks.
+mod common;
+mod services_common;
+
+use common::{assert_qualifications, edit, require, NATIVE_RELEASE_TOOLS};
+use services_common::{fixture_copy, k, released_and_verified, write_policy};
+use std::fs;
+use std::process::Command;
+
+const PACKAGE: &str = "s2_18b_env_snapshot";
+
+#[test]
+fn importing_env_does_not_grant_environment_access() {
+    let dir = fixture_copy(PACKAGE);
+    edit(&dir.path().join("Kamotsu.toml"), "env = true", "env = false");
+    let denied = k(dir.path(), &["check"]);
+    assert_eq!(denied.code, 1, "{}", denied.summary());
+    assert!(denied.has_error("E0701"), "{}", denied.summary());
+}
+
+#[test]
+#[ignore = "requires the host native release tools"]
+fn environment_release_verifies_and_reads_only_the_child_environment() {
+    require(&[&NATIVE_RELEASE_TOOLS]);
+    let dir = fixture_copy(PACKAGE);
+    let pkg = dir.path();
+    edit(&pkg.join("Kamotsu.toml"), "env = true", "env = true\nio = true");
+    let source = pkg.join("src/main.mkt");
+    edit(&source, "    uses env, alloc\n", "    uses env, alloc, io\n");
+    edit(&source, "let mut a: [u8; 16] = [0u8; 16];", "let mut a: [u8; 2] = [46u8; 2];");
+    edit(&source, "assert n1 == n2;", "assert n1 == n2; print_int(n1); print_bytes(&a);");
+    let policy = write_policy(pkg, &["alloc", "env", "io"], None);
+    released_and_verified(pkg, PACKAGE, policy);
+    let binary = pkg.join("target/release").join(PACKAGE);
+    for (value, expected) in [(Some("amber"), "5am"), (Some("a=b"), "3a="), (Some(""), "0.."), (None, "-2..")] {
+        let mut cmd = Command::new(&binary);
+        cmd.env_clear().env("HOME2", "other");
+        if let Some(value) = value {
+            cmd.env("HOME", value);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, expected.as_bytes());
+    }
+    let lock = fs::read(pkg.join("Kamotsu.lock")).unwrap();
+    fs::rename(pkg.join("target"), pkg.join("first")).unwrap();
+    let rebuilt = k(pkg, &["build", "--release", "--unreviewed", "--locked"]);
+    assert_eq!(rebuilt.code, 0, "{}", rebuilt.summary());
+    assert_eq!(fs::read(pkg.join("Kamotsu.lock")).unwrap(), lock);
+    for file in [PACKAGE.to_owned(), format!("{PACKAGE}.ofuda")] {
+        let first = fs::read(pkg.join("first/release").join(&file)).unwrap();
+        assert!(fs::read(pkg.join("target/release").join(&file)).unwrap() == first, "{file} changed");
+    }
+}
+
+#[test]
+#[ignore = "requires the host native release tools"]
+fn snapshot_examples_run_natively_without_skipping_owned_values() {
+    require(&[&NATIVE_RELEASE_TOOLS]);
+    let dir = fixture_copy(PACKAGE);
+    let mut args = vec!["test", "--native"];
+    let mut modes = vec!["native"];
+    if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        args.push("--sanitize");
+        modes.extend(["asan", "tsan"]);
+    }
+    let run = k(dir.path(), &args);
+    assert_eq!(run.code, 0, "{}", run.summary());
+    for mode in modes {
+        let native: Vec<_> = run.messages.iter()
+            .filter(|m| m["kind"] == "example" && m["mode"] == mode)
+            .collect();
+        assert_eq!(native.len(), 4, "{mode} {}", run.summary());
+        for example in native {
+            assert_eq!(example["skipped"], false, "{example}");
+            assert_eq!(example["passed"], true, "{example}");
+        }
+    }
+}
+
+#[test]
+fn environment_qualification_names_the_release_tools() {
+    assert_qualifications(
+        &["environment_release_verifies_and_reads_only_the_child_environment",
+          "snapshot_examples_run_natively_without_skipping_owned_values"],
+        &[&NATIVE_RELEASE_TOOLS],
+    );
+}

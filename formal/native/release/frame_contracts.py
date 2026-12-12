@@ -10,7 +10,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from macho import Image, require
-from norito import PACKAGE, ROOT, digest, sha, write_json
+from norito import PACKAGE, ROOT, digest, parse_source_verification, sha, write_json
 from release import crc64_memory, frame_open_source, frame_success_crc, link_slot_memory, frame_primitives, frame_success, frame_word_source, header_contract, header_writer, streaming_range, streaming_range_contract
 
 
@@ -60,7 +60,7 @@ def with_reader(caller, reader_receipt):
                      'receipts':caller['receipts'] | {'opened':sha(reader_receipt)}}
 
 
-def check(stage, released, replay, kamotsu, package, crc_proof=None):
+def check(stage, released, replay, kamotsu, package, crc_proof=None, review_flags=()):
     paths = release_inputs(released.resolve())
     files = {'image':'build/library.dylib','core':'build/library.core.json', 'artifact':'source/norito.core',
              'ofuda':'source/norito.ofuda','definitions':'PackageDefs.lean','build':'build/build.json'}
@@ -75,11 +75,11 @@ def check(stage, released, replay, kamotsu, package, crc_proof=None):
         shutil.copyfile(replay,log)
     else:
         old=paths/'source-replay.log'
-        if old.is_file() and old.read_bytes().lstrip().startswith(b'{'):
+        if not review_flags and old.is_file() and old.read_bytes().lstrip().startswith(b'{'):
             shutil.copyfile(old,log)
         else:
             with log.open('wb') as output:
-                subprocess.run([kamotsu,'--message-format','json','--package',package,'verify',paths/files['ofuda'],paths/files['artifact']],
+                subprocess.run([kamotsu,'--message-format','json','--package',package,'verify',paths/files['ofuda'],paths/files['artifact'],*review_flags],
                                cwd=ROOT,stdout=output,check=True)
     im,core,art,cert,defs=(inputs/key for key in ('image','core','artifact','ofuda','definitions'))
     header=header_contract.run(im,core,art,cert,defs,stage/'header',log)
@@ -117,10 +117,10 @@ if __name__=='__main__':
     cli.add_argument('--crc-proof',type=Path,help='reuse a completed crc64_memory proof for the same image')
     cli.add_argument('--kamotsu',type=Path,default=ROOT/'target/release/kamotsu')
     cli.add_argument('--package',type=Path,default=PACKAGE)
-    args=cli.parse_args();out=args.out.resolve();out.mkdir(parents=True,exist_ok=True)
+    args=parse_source_verification(cli);out=args.out.resolve();out.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out,prefix='.checking-') as tmp:
         stage=Path(tmp)/'proofs'
-        report=check(stage,args.release,args.source_replay,args.kamotsu,args.package,args.crc_proof)
+        report=check(stage,args.release,args.source_replay,args.kamotsu,args.package,args.crc_proof,args.review_flags)
         archive=Path(tempfile.mkdtemp(dir=out,prefix='proofs-'))
         stage.replace(archive)
         write_json(out/'frame-contracts.json',report|{'proof_directory':archive.name})

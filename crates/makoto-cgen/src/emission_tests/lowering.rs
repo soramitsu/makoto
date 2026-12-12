@@ -96,7 +96,7 @@ fn wide_literals_read_byte_and_signed_print_emit_only_the_needed_support() {
     let checked = emit_c(&p, Mode::Checked).unwrap();
     let main = implementation(&checked, &p, "main");
     for fragment in [
-        "fgetc(stdin)",
+        "int byte = MK_STDIN_BYTE();",
         "EOF",
         "UINT64_C(9223372036854775808)",
         "UINT64_C(18446744073709551615)",
@@ -104,12 +104,22 @@ fn wide_literals_read_byte_and_signed_print_emit_only_the_needed_support() {
         assert!(main.contains(fragment), "{fragment}: {main}");
     }
     assert!(checked.contains("return (int)mk_fn"));
+    assert!(checked.contains("#define MK_STDIN_BYTE() fgetc(stdin)"));
+    assert!(checked.contains(
+        "MK_STDIN_LOCK();\n    int status = mk_run_with_stdin();\n    MK_STDIN_UNLOCK();"
+    ));
     assert!(!checked.contains("mk_os_init"));
     assert!(checked.contains("\\134\\060"));
 
     let p = program("fn main() {}");
     let empty = emit_c(&p, Mode::Checked).unwrap();
-    for optional in ["fgetc(stdin)", "fwrite(", "mk_parallel_apply", "mk_os_init"] {
+    for optional in [
+        "MK_STDIN_BYTE",
+        "fgetc(stdin)",
+        "fwrite(",
+        "mk_parallel_apply",
+        "mk_os_init",
+    ] {
         assert!(!empty.contains(optional), "{optional}");
     }
 }

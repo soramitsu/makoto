@@ -18,6 +18,8 @@ pub enum DigestKind {
     SourceTree,
     /// A module's sealed interface (`kotowari/02-specification.md` §10.1).
     Interface,
+    /// Approval of the sealed interfaces and release policy of a linked package.
+    Review,
     /// The canonical serialization of a Core program.
     Core,
     /// The generated trusted definitions of a package.
@@ -58,6 +60,7 @@ impl DigestKind {
             DigestKind::Source => "source",
             DigestKind::SourceTree => "source-tree",
             DigestKind::Interface => "interface",
+            DigestKind::Review => "review",
             DigestKind::Core => "core",
             DigestKind::Definitions => "definitions",
             DigestKind::Goal => "goal",

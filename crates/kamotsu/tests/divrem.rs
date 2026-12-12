@@ -99,7 +99,7 @@ fn divrem_check_test_build_release_and_verify() {
     assert_eq!(native.stdout, OUTPUT);
 
     // Release, then independent verification with the built-in strict policy.
-    let r = run(pkg, &["build", "--release"]);
+    let r = run(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
     let rel = pkg.join("target/release");
     assert!(rel.join("divrem").is_file() && rel.join("divrem.ofuda").is_file() && rel.join("divrem.evidence").is_dir());
@@ -128,14 +128,14 @@ fn divrem_check_test_build_release_and_verify() {
         }
     }
 
-    let v = run(pkg, &["verify", "target/release/divrem.ofuda", "target/release/divrem"]);
+    let v = run(pkg, &["verify", "--unreviewed", "target/release/divrem.ofuda", "target/release/divrem"]);
     assert_eq!(v.code, 0, "verify: {}", v.summary());
     assert_eq!(v.record("verify").expect("a verify record")["outcome"], "accepted");
 
     // Reproducibility: a second, locked release of the unchanged package gives byte-identical
     // Core, goal list and executable, and is accepted again.
     let (exe1, ofuda1) = release_files(pkg);
-    let r = run(pkg, &["build", "--release", "--locked"]);
+    let r = run(pkg, &["build", "--release", "--unreviewed", "--locked"]);
     assert_eq!(r.code, 0, "second release (--locked): {}", r.summary());
     let (exe2, ofuda2) = release_files(pkg);
     assert_eq!(exe1, exe2, "the executable differs between two release builds");
@@ -143,7 +143,7 @@ fn divrem_check_test_build_release_and_verify() {
     assert_eq!(o1.core, o2.core);
     let goals = |o: &ofuda::Ofuda| o.obligations.iter().map(|x| (x.id.to_string(), x.goal)).collect::<Vec<_>>();
     assert_eq!(goals(&o1), goals(&o2));
-    let v = run(pkg, &["verify", "target/release/divrem.ofuda", "target/release/divrem"]);
+    let v = run(pkg, &["verify", "--unreviewed", "target/release/divrem.ofuda", "target/release/divrem"]);
     assert_eq!(v.code, 0, "verify after the locked release: {}", v.summary());
     assert_eq!(v.record("verify").expect("a verify record")["outcome"], "accepted");
 }
@@ -158,7 +158,7 @@ fn dropping_the_min_by_minus_one_guard_leaves_div_zero_open() {
 
     // The rejection fixture of ch. 06 §4 #5: `quot` no longer refuses `i32::MIN / -1`.
     edit(&pkg.join("src/divrem.mkt"), "    if x == i32::MIN && y == -1 {\n        return None;\n    }\n", "");
-    let r = run(pkg, &["build", "--release"]);
+    let r = run(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 1, "{}", r.summary());
     assert!(r.has_error("K0301"), "{}", r.summary());
     let open: Vec<String> = r.messages_of("K0201");

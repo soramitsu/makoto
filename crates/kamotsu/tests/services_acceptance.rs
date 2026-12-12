@@ -9,12 +9,15 @@
 //! The packages follow ch. 06 §4: a harness `main`, contracts against `spec fn` models in
 //! `.spec.mkt`, a proved positive and a proved negative example for every public exec
 //! function, and `#[test]`s. The inventory tests at the end check those conventions and the
-//! mutant anchors today; the end-to-end tests are ignored until the lanes that implement
-//! the features each package uses have landed (the lane named first is the last expected
-//! to merge; the reason lists the others).
+//! mutant anchors. Host qualifications name the required tools. Pending end-to-end tests
+//! name the lanes that implement the features each package uses.
 
 mod common;
+#[path = "services_acceptance/echo_trace.rs"]
+mod echo_trace;
 mod services_common;
+#[path = "services_acceptance/split_merge.rs"]
+mod split_merge;
 
 use common::*;
 use services_common::*;
@@ -74,7 +77,7 @@ const ROUTER_STATUS_ZERO: Mutant = Mutant {
 const KVSTORE_NO_RESERVE: Mutant = Mutant {
     package: "kvstore",
     file: "src/kvstore.mkt",
-    from: "    if !vec_try_reserve(&mut v, 1) {\n        return Err(AllocError);\n    }\n",
+    from: "    let reserved = vec_try_reserve(&mut v, 1);\n    if !reserved {\n        return Err(AllocError);\n    }\n",
     to: "",
 };
 
@@ -86,6 +89,14 @@ const FEES_U64_PRODUCT: Mutant = Mutant {
     to: "    (s.overage * diff) as u128\n",
 };
 
+/// Per-charge waivers do not preserve the total collected across a split.
+const FEES_COLLECTED_ADDITIVE: Mutant = Mutant {
+    package: "fees",
+    file: "src/main.mkt",
+    from: "collected1 + collected2 == 3",
+    to: "collected1 + collected2 == collected",
+};
+
 /// echo: a lock body calling `os_send` → `E0702`.
 const ECHO_SEND_UNDER_LOCK: Mutant = Mutant {
     package: "echo",
@@ -94,8 +105,7 @@ const ECHO_SEND_UNDER_LOCK: Mutant = Mutant {
     to: "        stats.with_lock(|st: &mut Stats| { let echoed: i64 = os_send(conn, &buf, 0, 1, 0); record(&mut st, got, put) });\n",
 };
 
-/// echo: verifying with `allow_partial = false` → policy refusal (an edit of the policy
-/// file, not of the program).
+/// echo: a separate verifier policy with `allow_partial = false` must refuse the release.
 const ECHO_STRICT_PARTIAL: Mutant = Mutant {
     package: "echo",
     file: "Kotowari.toml",
@@ -103,7 +113,7 @@ const ECHO_STRICT_PARTIAL: Mutant = Mutant {
     to: "allow_partial = false\n",
 };
 
-const MUTANTS: [&Mutant; 9] = [
+const MUTANTS: [&Mutant; 10] = [
     &AMOUNT_PLUS,
     &SPLIT_OVERLAP,
     &SORTED_WEAK_CMP,
@@ -111,6 +121,7 @@ const MUTANTS: [&Mutant; 9] = [
     &ROUTER_STATUS_ZERO,
     &KVSTORE_NO_RESERVE,
     &FEES_U64_PRODUCT,
+    &FEES_COLLECTED_ADDITIVE,
     &ECHO_SEND_UNDER_LOCK,
     &ECHO_STRICT_PARTIAL,
 ];
@@ -149,6 +160,17 @@ fn passes_end_to_end(name: &str) {
     released_and_verified(&pkg, name, "Kotowari.toml");
 }
 
+/// Ordinary compilation replays all source obligations before any test runs.
+fn proves_and_runs_without_lean(name: &str, tests: usize, examples: usize) {
+    let (_d, pkg) = acceptance_copy(name, deps(name));
+    let r = k(&pkg, &["test"]);
+    assert_eq!(r.code, 0, "{}", r.summary());
+    for (kind, minimum) in [("test", tests), ("example", examples)] {
+        let rows: Vec<_> = r.messages.iter().filter(|m| m["kind"] == kind).collect();
+        assert!(rows.len() >= minimum && rows.iter().all(|m| m["passed"] == true), "{kind}: {rows:?}");
+    }
+}
+
 /// `kamotsu test --native` agrees with the interpreter for scheduler seeds 0 to 15, and the
 /// AddressSanitizer and ThreadSanitizer builds are clean (09 §7 items 5 and 6).
 fn native_agrees_and_sanitizers_clean(name: &str) {
@@ -169,31 +191,95 @@ fn native_agrees_and_sanitizers_clean(name: &str) {
     }
 }
 
+/// Exercise the checked programs even while open source obligations block
+/// `kamotsu test`. Keep the end-to-end release checks separate.
+#[test]
+fn amount_router_and_echo_run_their_tests_and_examples() {
+    for (name, min_tests, min_examples) in [("amount", 2, 16), ("router", 2, 4), ("echo", 3, 8)] {
+        let pkg = kamotsu::load(&acceptance(name)).unwrap();
+        let interp = makoto_interp::Interpreter::new(pkg.program()).unwrap();
+        let tests = interp.run_tests(&mut std::io::sink()).unwrap();
+        assert!(tests.constants.ok() && tests.constants.undecided.is_empty(), "{name}: {:?}", tests.constants);
+        assert!(tests.tests.len() >= min_tests, "{name}: missing source tests");
+        for t in tests.tests {
+            assert!(t.passed() && t.run.unknown.is_empty(), "{name}: {t:?}");
+        }
+        let examples = interp.run_examples(&mut std::io::sink()).unwrap();
+        assert!(examples.examples.len() >= min_examples, "{name}: missing specification examples");
+        for e in examples.examples {
+            assert!(e.passed() && e.run.as_ref().is_some_and(|r| r.unknown.is_empty()), "{name}: {e:?}");
+        }
+    }
+}
+
 // ---- 1. amount -------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "enabled by lane L6: rules version 2 for payload enums, `?` and break (also L2, L3 methods, L8, L11)"]
+#[ignore = "enabled by lane L11: requires the host native release tools for amount"]
 fn amount_passes() {
+    require(&[&NATIVE_RELEASE_TOOLS]);
     passes_end_to_end("amount");
 }
 
 #[test]
-#[ignore = "enabled by lane L6: rules version 2 for payload enums, `?` and break (also L2, L3, L8)"]
+fn amount_proves_and_runs_without_lean() {
+    proves_and_runs_without_lean("amount", 2, 16);
+}
+
+#[test]
+fn amount_checks_the_parse_result_tag_and_payload() {
+    const ITEM: &str = "main::parses_and_formats_canonically";
+    const EXPECTED: &str = "Ok(m) => m == 1250, Err(_) => false";
+    for wrong in ["Ok(m) => m == 1251, Err(_) => false", "Ok(_) => false, Err(_) => true"] {
+        let (_d, pkg) = acceptance_copy("amount", &[]);
+        let main = pkg.join("src/main.mkt");
+        edit(&main, EXPECTED, wrong);
+        let line = line_of(&main, wrong);
+        let r = k(&pkg, &["prove", "--native-proofs", "--item", ITEM]);
+        assert_eq!(r.code, 1, "{}", r.summary());
+        let all = goals(&r);
+        assert_eq!(all.len(), 6, "{all:?}");
+        let open: Vec<_> = all.iter().filter(|g| g.status != "proved").collect();
+        assert_eq!(open.len(), 1, "{all:?}");
+        let g = open[0];
+        assert_eq!(g.status, "open", "{g:?}");
+        assert_eq!(g.class, "assert", "{g:?}");
+        assert_eq!(g.item, item_of(ITEM), "{g:?}");
+        assert_eq!(g.line, line, "{g:?}");
+    }
+}
+
+#[test]
 fn amount_rejects_a_leading_plus() {
     let (_d, pkg) = mutated(&AMOUNT_PLUS);
-    open_exactly(&pkg, &[open_anywhere(Item::Is("parse"), "postcondition")]);
+    // A sign moves the digit run away from byte zero. The new run assertion
+    // and three return-site checks reopen, including the accept-set clause.
+    let run = line_of(&pkg.join("src/amount.mkt"), "assert run(s@, n as int) == k;");
+    let spec = pkg.join("src/amount.spec.mkt");
+    let value = line_of(&spec, "ensures accepted(s@) ==> is_ok(result)");
+    let accept = line_of(&spec, "ensures is_ok(result) ==> accepted(s@);");
+    let post = |line| open(Item::Is("parse"), "postcondition", "src/amount.spec.mkt", line);
+    open_exactly(&pkg, &[
+        open(Item::Is("parse"), "assert", "src/amount.mkt", run),
+        post(accept), post(accept), post(value),
+    ]);
 }
 
 // ---- 2. split --------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "enabled by lane L6: disjoint goals and list_splice write-back (also L2, L8, L11)"]
+#[ignore = "enabled by lane L11: requires the host native release tools for split"]
 fn split_passes() {
+    require(&[&NATIVE_RELEASE_TOOLS]);
     passes_end_to_end("split");
 }
 
 #[test]
-#[ignore = "enabled by lane L6: disjoint goals and list_splice write-back (also L2, L8)"]
+fn split_proves_and_runs_without_lean() {
+    proves_and_runs_without_lean("split", 3, 4);
+}
+
+#[test]
 fn split_rejects_overlapping_halves() {
     let (_d, pkg) = mutated(&SPLIT_OVERLAP);
     let line = line_of(&pkg.join("src/split.mkt"), "merge_halves(&mut a[0..m + 1]");
@@ -205,13 +291,18 @@ fn split_rejects_overlapping_halves() {
 // ---- 3. sorted -------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "enabled by lane L3: generic instances and trait laws (also L6 impl_contract, L8, L10a, L11)"]
+#[ignore = "enabled by lane L11: requires the host native release tools for sorted"]
 fn sorted_passes() {
+    require(&[&NATIVE_RELEASE_TOOLS]);
     passes_end_to_end("sorted");
 }
 
 #[test]
-#[ignore = "enabled by lane L6: impl_contract goals (also L3, L8)"]
+fn sorted_proves_and_runs_without_lean() {
+    proves_and_runs_without_lean("sorted", 3, 16);
+}
+
+#[test]
 fn sorted_rejects_a_weak_cmp() {
     let (_d, pkg) = mutated(&SORTED_WEAK_CMP);
     // The weakened clause leaves the trait's `ensures` unrefined. Goals of the generic
@@ -221,22 +312,79 @@ fn sorted_rejects_a_weak_cmp() {
 }
 
 #[test]
-#[ignore = "enabled by lane L3: impls must prove every trait lemma (E0431)"]
 fn sorted_rejects_a_missing_law() {
     let (_d, pkg) = mutated(&SORTED_NO_TRANS);
     refused_with(&pkg, "E0431", "le_trans");
 }
 
+/// Compare raw Ukehi statements before proof search. The trait has two result
+/// clauses, both of which must be established from the actual impl contract.
+#[test]
+fn sorted_weakening_a_key_contract_preserves_the_integer_instances() {
+    let statements = |path: &std::path::Path| {
+        let pkg = kamotsu::load(path).unwrap();
+        let program = pkg.program();
+        let ob = ukehi::enumerate_with(program, ukehi::Rules::V2).unwrap();
+        ukehi::emit_with_jobs(program, &ob, 1).unwrap().goal_names
+            .into_iter().map(|g| (g.id.to_string(), g.digest))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = statements(&acceptance("sorted"));
+    let (_d, pkg) = mutated(&SORTED_WEAK_CMP);
+    let after = statements(&pkg);
+    assert!(before.keys().eq(after.keys()));
+    for method in ["insertion_sort", "binary_search", "count", "sorted_le"] {
+        for ty in ["u64", "key::Key"] {
+            let prefix = format!("sorted::{method}<{ty}>#");
+            assert!(before.keys().any(|id| id.starts_with(&prefix)), "{prefix}");
+        }
+    }
+    let mut refinements = 0;
+    for (id, digest) in &before {
+        if id.contains("<u64>") {
+            assert_eq!(digest, &after[id], "{id}");
+        }
+        if id.starts_with("key::<key::Key as cmp::Ord>::cmp#d.impl_contract.") {
+            assert_ne!(digest, &after[id], "{id}");
+            refinements += 1;
+        }
+    }
+    assert_eq!(refinements, 2);
+}
+
+#[test]
+fn sorted_weakening_a_key_contract_reopens_the_equality_guarantee() {
+    const CMP: &str = "key::<key::Key as cmp::Ord>::cmp";
+    for weak in [false, true] {
+        let (_d, pkg) = if weak { mutated(&SORTED_WEAK_CMP) } else { acceptance_copy("sorted", &[]) };
+        let r = k(&pkg, &["prove", "--native-proofs", "--item", CMP]);
+        assert_eq!(r.code, i32::from(weak), "{}", r.summary());
+        let all = goals(&r);
+        assert_eq!(all.len(), 4, "{all:?}");
+        let equality = format!("{CMP}#d.impl_contract.2");
+        assert!(all.iter().any(|g| g.id == equality), "{all:?}");
+        for g in all {
+            let expected = if weak && g.id == equality { "open" } else { "proved" };
+            assert_eq!(g.status, expected, "{g:?}");
+        }
+    }
+}
+
 // ---- 4. router -------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "enabled by lane L3: contracted function types and move closures (also L4 Vec, L6, L8, L10a, L11, L12)"]
+#[ignore = "enabled by lane L11: requires the host native release tools for router"]
 fn router_passes() {
+    require(&[&NATIVE_RELEASE_TOOLS]);
     passes_end_to_end("router");
 }
 
 #[test]
-#[ignore = "enabled by lane L3: coercion goals in the dispatch function (also L4, L6, L8, L12)"]
+fn router_proves_and_runs_without_lean() {
+    proves_and_runs_without_lean("router", 2, 4);
+}
+
+#[test]
 fn router_rejects_a_status_zero_handler() {
     let (_d, pkg) = mutated(&ROUTER_STATUS_ZERO);
     let line = line_of(&pkg.join("src/router.mkt"), "    let teapot: Handler = move |q: &Request| -> Response");
@@ -259,16 +407,55 @@ fn kvstore_rejects_push_without_reserve() {
     open_exactly(&pkg, &[open(Item::Is("push_byte"), "precondition", "src/kvstore.mkt", line)]);
 }
 
+/// Isolate the real function, contract and examples while the full store's
+/// recursive history definition prevents even item-level proof selection.
+#[test]
+fn kvstore_push_byte_requires_capacity() {
+    for omit_reserve in [false, true] {
+        let (_d, pkg) = if omit_reserve { mutated(&KVSTORE_NO_RESERVE) } else { acceptance_copy("kvstore", &[]) };
+        let src = pkg.join("src");
+        let code = src.join("kvstore.mkt");
+        let spec = src.join("kvstore.spec.mkt");
+        let body = std::fs::read_to_string(&code).unwrap();
+        let contract = std::fs::read_to_string(&spec).unwrap();
+        let start = "pub fn push_byte(";
+        let body = &body[body.find(start).unwrap()..];
+        let contract = &contract[contract.find(start).unwrap()..];
+        let examples: Vec<_> = contract.lines().filter(|l| l.starts_with("example push_byte(")).collect();
+        assert_eq!(examples.len(), 3);
+        std::fs::write(src.join("main.mkt"), "mod kvstore;\nfn main() {}\n").unwrap();
+        std::fs::write(&code, &body[..body.find("\n}\n").unwrap() + 3]).unwrap();
+        let signature = &contract[..=contract.find(';').unwrap()];
+        std::fs::write(&spec, format!("{signature}\n\n{}\n", examples.join("\n"))).unwrap();
+
+        let r = k(&pkg, &["prove", "--native-proofs", "--item", "kvstore::push_byte"]);
+        assert_eq!(r.code, i32::from(omit_reserve), "{}", r.summary());
+        let all = goals(&r);
+        let line = line_of(&code, "    vec_push(&mut v, b);");
+        assert_eq!(all.len(), if omit_reserve { 3 } else { 5 }, "{all:?}");
+        assert_eq!(all.iter().filter(|g| g.class == "precondition").count(), 1, "{all:?}");
+        for g in all {
+            if g.class == "precondition" {
+                assert_eq!(g.line, line, "{g:?}");
+            }
+            let expected = if omit_reserve && g.class == "precondition" { "open" } else { "proved" };
+            assert_eq!(g.status, expected, "{g:?}");
+        }
+    }
+}
+
 /// 09 §7 item 5: `kvstore` passes with allocation failure injected at every allocation
 /// index of its tests.
 #[test]
 #[ignore = "enabled by lane L9: allocation-failure injection (also L12, L4)"]
 fn kvstore_survives_every_allocation_failure() {
-    // SPEC-QUESTION: ch. 05 §11 gives `--alloc-fail-at N` but no way to learn how many
-    // allocations a test run makes, so "every index" is approximated by 0 to 255, well
-    // above what the tests of this package allocate.
     let (_d, pkg) = acceptance_copy("kvstore", &[]);
-    for n in 0..256 {
+    let baseline = k(&pkg, &["test"]);
+    assert_eq!(baseline.code, 0, "{}", baseline.summary());
+    // The allocation counter resets for every independent interpreter run.
+    let attempts = baseline.messages.iter().filter_map(|m| m["allocations"].as_u64()).max().unwrap();
+    assert!(attempts > 0);
+    for n in 1..=attempts {
         let n = n.to_string();
         let r = k(&pkg, &["test", "--alloc-fail-at", n.as_str()]);
         assert_eq!(r.code, 0, "test --alloc-fail-at {n}: {}", r.summary());
@@ -278,29 +465,42 @@ fn kvstore_survives_every_allocation_failure() {
 // ---- 6. fees ---------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "enabled by lane L8: 128-bit bounds under makoto-linear/4 (also L3 invariants, L6, L11)"]
+#[ignore = "enabled by lane L11: requires native release tools for fees"]
 fn fees_passes() {
     passes_end_to_end("fees");
 }
 
 #[test]
-#[ignore = "enabled by lane L8: 128-bit bounds under makoto-linear/4 (also L3, L6)"]
 fn fees_rejects_a_u64_product() {
     let (_d, pkg) = mutated(&FEES_U64_PRODUCT);
     let line = line_of(&pkg.join("src/fees.mkt"), "    (s.overage * diff) as u128");
     open_exactly(&pkg, &[open(Item::Is("payment_fee"), "overflow", "src/fees.mkt", line)]);
 }
 
+#[test]
+fn fees_rejects_additivity_of_collected_amounts() {
+    let (_d, pkg) = mutated(&FEES_COLLECTED_ADDITIVE);
+    let line = line_of(&pkg.join("src/main.mkt"), FEES_COLLECTED_ADDITIVE.to);
+    let item = Item::Is("splitting_preserves_scheduled_fee_but_waivers_apply_per_charge");
+    open_exactly(&pkg, &[open(item, "assert", "src/main.mkt", line)]);
+}
+
 // ---- 7. echo ---------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "enabled by lane L11: allow_partial and [runtime] (also L3, L4, L6, L8, L10a, L10b, L12)"]
+#[ignore = "enabled by lane L11: requires the host native release tools for echo"]
 fn echo_passes() {
+    require(&[&NATIVE_RELEASE_TOOLS]);
     passes_end_to_end("echo");
 }
 
+/// Check the complete package and its linked framer without starting a listener.
 #[test]
-#[ignore = "enabled by lane L4: WithLock effect rule (E0702; also L3, L12)"]
+fn echo_proves_and_runs_without_lean() {
+    proves_and_runs_without_lean("echo", 3, 8);
+}
+
+#[test]
 fn echo_rejects_send_under_lock() {
     let (_d, pkg) = mutated(&ECHO_SEND_UNDER_LOCK);
     let line = line_of(&pkg.join("src/main.mkt"), "let echoed: i64 = os_send(");
@@ -308,16 +508,29 @@ fn echo_rejects_send_under_lock() {
 }
 
 #[test]
-#[ignore = "enabled by lane L11: [policy] allow_partial (O0922; also L4, L10a, L10b)"]
+#[ignore = "enabled by lane L11: requires the host native release tools for the partial policy check"]
 fn echo_rejected_by_a_strict_partial_policy() {
-    let (_d, pkg) = acceptance_copy("echo", &["net"]);
-    let r = k(&pkg, &["build", "--release"]);
+    require(&[&NATIVE_RELEASE_TOOLS]);
+    let (d, pkg) = acceptance_copy("echo", &["net"]);
+    let r = k(&pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
-    edit(&pkg.join(ECHO_STRICT_PARTIAL.file), ECHO_STRICT_PARTIAL.from, ECHO_STRICT_PARTIAL.to);
-    let v = k(&pkg, &["verify", "--policy", "Kotowari.toml", "target/release/echo.ofuda", "target/release/echo"]);
+    // The release binds Kotowari.toml as an input. Keep the verifier's policy
+    // outside that source tree so the check reaches the partial-function rule.
+    let original = pkg.join(ECHO_STRICT_PARTIAL.file);
+    let strict = d.path().join("strict.toml");
+    std::fs::copy(&original, &strict).unwrap();
+    edit(&strict, ECHO_STRICT_PARTIAL.from, ECHO_STRICT_PARTIAL.to);
+    let verify = || k(&pkg, &["verify", "--unreviewed", "--policy", strict.to_str().unwrap(), "target/release/echo.ofuda", "target/release/echo"]);
+    let v = verify();
     assert_eq!(v.code, 1, "verify: {}", v.summary());
     assert!(v.has_error("O0922"), "verify: {}", v.summary());
     assert_ne!(v.record("verify").map(|r| r["outcome"].clone()), Some(serde_json::json!("accepted")), "{}", v.summary());
+
+    // Replacing the packaged policy must instead fail the source comparison.
+    std::fs::copy(&strict, &original).unwrap();
+    let changed = verify();
+    assert_eq!(changed.code, 1, "{}", changed.summary());
+    assert!(changed.has_error("O0701") && !changed.has_error("O0922"), "{}", changed.summary());
 }
 
 /// 09 §7 item 7: two release builds of `echo` are byte-identical (the Linux recipes are
@@ -329,7 +542,7 @@ fn echo_release_is_reproducible() {
     let mut builds = Vec::new();
     for _ in 0..2 {
         let (_d, pkg) = acceptance_copy("echo", &["net"]);
-        let r = k(&pkg, &["build", "--release"]);
+        let r = k(&pkg, &["build", "--release", "--unreviewed"]);
         assert_eq!(r.code, 0, "build --release: {}", r.summary());
         builds.push((std::fs::read(pkg.join("target/release/echo")).unwrap(), std::fs::read(pkg.join("target/release/echo.ofuda")).unwrap()));
     }
@@ -339,12 +552,12 @@ fn echo_release_is_reproducible() {
 /// The release of `echo` serves a loopback client: two framed lines come back in order and
 /// a partial line does not. (`ECHO_LIMIT=1` makes `main` exit after one connection.)
 #[test]
-#[ignore = "enabled by lane L10b: net and thread host operations (also L10a, L4, L12)"]
+#[ignore = "enabled by lane L10b: requires the host native release tools and loopback"]
 fn echo_serves_a_loopback_client() {
     use std::io::{Read, Write};
-    require(&[&NATIVE_TOOLS]);
+    require(&[&NATIVE_RELEASE_TOOLS]);
     let (_d, pkg) = acceptance_copy("echo", &["net"]);
-    let r = k(&pkg, &["build", "--release"]);
+    let r = k(&pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut server = std::process::Command::new(pkg.join("target/release/echo"))
@@ -364,10 +577,23 @@ fn echo_serves_a_loopback_client() {
     }
     let mut s = stream.expect("echo listens");
     s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
-    s.write_all(b"one\ntwo\nthr").unwrap();
-    let mut got = vec![0u8; 8];
-    s.read_exact(&mut got).unwrap();
-    assert_eq!(got, b"one\ntwo\n");
+    let mut trace = echo_trace::Trace::default();
+    for part in [b"on".as_slice(), b"e\ntwo\nthr"] {
+        s.write_all(part).unwrap();
+        trace.receive(part).unwrap();
+    }
+    // Half-close and read through EOF. Checking only the first eight bytes
+    // would miss duplicate replies or an echoed incomplete trailing line.
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut buf = [0u8; 3];
+    loop {
+        let n = s.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        trace.sent(&buf[..n]).unwrap();
+    }
+    trace.close(echo_trace::Stop::Eof).unwrap();
     drop(s);
     let status = server.wait().unwrap();
     assert_eq!(status.code(), Some(0));
@@ -376,19 +602,19 @@ fn echo_serves_a_loopback_client() {
 // ---- 09 §7 items 5 and 6, per package ----------------------------------------------------------
 
 #[test]
-#[ignore = "enabled by lane L10a: emission of 0.2 Core (also L9, L10b, L4 drop glue)"]
+#[ignore = "enabled by lane L10a: requires the Xcode tools with AddressSanitizer and ThreadSanitizer"]
 fn amount_native_and_sanitized() {
     native_agrees_and_sanitizers_clean("amount");
 }
 
 #[test]
-#[ignore = "enabled by lane L10a: emission of 0.2 Core (also L9, L10b)"]
+#[ignore = "enabled by lane L10a: requires the Xcode tools with AddressSanitizer and ThreadSanitizer"]
 fn split_native_and_sanitized() {
     native_agrees_and_sanitizers_clean("split");
 }
 
 #[test]
-#[ignore = "enabled by lane L10a: emission of generic instances (also L3, L9, L10b)"]
+#[ignore = "enabled by lane L10a: requires the Xcode tools with AddressSanitizer and ThreadSanitizer"]
 fn sorted_native_and_sanitized() {
     native_agrees_and_sanitizers_clean("sorted");
 }
@@ -406,7 +632,7 @@ fn kvstore_native_and_sanitized() {
 }
 
 #[test]
-#[ignore = "enabled by lane L10a: 128-bit arithmetic (also L9, L10b)"]
+#[ignore = "enabled by lane L10a: requires Xcode with AddressSanitizer and ThreadSanitizer"]
 fn fees_native_and_sanitized() {
     native_agrees_and_sanitizers_clean("fees");
 }
@@ -432,7 +658,7 @@ fn mutant_anchors_occur_once() {
         assert!(!text.contains(m.to) || m.to.is_empty(), "{}: the replacement is already present", path.display());
     }
     // Every rejection fixture of the table is driven by a test.
-    for name in ["AMOUNT_PLUS", "SPLIT_OVERLAP", "SORTED_WEAK_CMP", "SORTED_NO_TRANS", "ROUTER_STATUS_ZERO", "KVSTORE_NO_RESERVE", "FEES_U64_PRODUCT", "ECHO_SEND_UNDER_LOCK", "ECHO_STRICT_PARTIAL"] {
+    for name in ["AMOUNT_PLUS", "SPLIT_OVERLAP", "SORTED_WEAK_CMP", "SORTED_NO_TRANS", "ROUTER_STATUS_ZERO", "KVSTORE_NO_RESERVE", "FEES_U64_PRODUCT", "FEES_COLLECTED_ADDITIVE", "ECHO_SEND_UNDER_LOCK", "ECHO_STRICT_PARTIAL"] {
         assert!(SOURCE.matches(name).count() >= 3, "mutant {name} is defined but not driven");
     }
 }
@@ -465,7 +691,7 @@ fn callee(example: &str) -> &str {
 }
 
 /// ch. 06 §4 and ch. 05 §5: every public exec function declared in a `.spec.mkt` has a
-/// positive example (`==`, or a unit call) and a negative one (`!=`).
+/// positive example (`admits`, `==`, or a unit call) and a negative one (`forbids` or `!=`).
 #[test]
 fn every_public_function_has_both_examples() {
     let mut checked = 0;
@@ -484,7 +710,7 @@ fn every_public_function_has_both_examples() {
                     let Some(rest) = t.strip_prefix("pub fn ") else { continue };
                     let f: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                     let mine: Vec<&String> = ex.iter().filter(|x| callee(x) == f).collect();
-                    let negative = mine.iter().filter(|x| x.contains(" != ")).count();
+                    let negative = mine.iter().filter(|x| x.contains(" != ") || x.contains(" forbids ")).count();
                     let positive = mine.len() - negative;
                     assert!(positive >= 1, "{}: `{f}` has no positive example", path.display());
                     assert!(negative >= 1, "{}: `{f}` has no negative example", path.display());
@@ -537,7 +763,10 @@ fn every_package_follows_the_conventions() {
 #[test]
 fn ignored_tests_name_their_lane() {
     let lanes = assert_lane_reasons(SOURCE);
-    assert!(lanes.len() >= 6, "{lanes:?}");
+    // Source proofs for the generic fixtures run by default. Keep the
+    // remaining opt-in host and library lanes explicit.
+    let expected = ["L9", "L10a", "L10b", "L11", "L12"];
+    assert_eq!(lanes, expected.into_iter().map(String::from).collect());
 }
 
 /// Every test that `examples/0.2/DEFINITION-OF-DONE.md` names (as `path::function`) exists.

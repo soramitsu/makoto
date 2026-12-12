@@ -118,6 +118,23 @@ pub fn validate_partial(p: &Program) -> Result<(), Vec<Diagnostic>> {
     run(p, false)
 }
 
+/// The structural Copy rule of Core, including refinement bases and enum
+/// payloads. A source language may impose stricter ownership rules.
+pub fn is_copy(p: &Program, ty: &Ty) -> bool {
+    V { p, diags: Vec::new() }.is_copy(ty)
+}
+
+/// Does a local of this type need explicit cleanup at return? A linear
+/// component requires a real consumer and must never be disposed of by Drop.
+pub fn needs_drop(p: &Program, ty: &Ty) -> bool {
+    V { p, diags: Vec::new() }.needs_drop(ty)
+}
+
+/// Structural linearity, including nested fields and inactive variants.
+pub fn is_linear(p: &Program, ty: &Ty) -> bool {
+    V { p, diags: Vec::new() }.is_linear(ty)
+}
+
 fn run(p: &Program, require_entry: bool) -> Result<(), Vec<Diagnostic>> {
     let mut v = V { p, diags: Vec::new() };
     v.type_table();
@@ -198,6 +215,10 @@ enum Access<'a> {
 #[derive(Clone, Copy)]
 struct SpecCx<'a> {
     item: &'a str,
+    example: bool,
+    spec_function: bool,
+    /// Present only for an embedded heap postcondition (02 §11.1, 04 §9.8).
+    heap_post: Option<HeapOp>,
     locals: &'a [LocalDecl],
     nparams: usize,
     access: Access<'a>,
@@ -214,6 +235,9 @@ impl<'a> SpecCx<'a> {
     fn closed(item: &'a str) -> Self {
         SpecCx {
             item,
+            example: false,
+            spec_function: false,
+            heap_post: None,
             locals: &[],
             nparams: 0,
             access: Access::Closed,
@@ -362,7 +386,7 @@ impl<'p> V<'p> {
                 // refuses it).
                 Some(e) if !visiting.contains(id) => {
                     visiting.push(*id);
-                    let c = e.payloads.iter().flatten().all(|f| self.is_copy_in(f, visiting));
+                    let c = e.origin != Some(TypeOrigin::FnType) && e.payloads.iter().flatten().all(|f| self.is_copy_in(f, visiting));
                     visiting.pop();
                     c
                 }
@@ -432,6 +456,14 @@ impl<'p> V<'p> {
             }
             // Scalars, and specification types (which no executable value has).
             Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => false,
+        }
+    }
+
+    fn contains_handle(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Seq(t) | Ty::MathSet(t) => self.contains_handle(t),
+            Ty::MathMap(k, v) => self.contains_handle(k) || self.contains_handle(v),
+            _ => self.components_any(ty, &mut Vec::new(), &|_, t| matches!(t, Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_))),
         }
     }
 
@@ -847,6 +879,9 @@ impl<'p> V<'p> {
         }
         let mut ecx = cx;
         ecx.old_ok = true;
+        if let Some(Intrinsic::Heap(op)) = f.intrinsic {
+            ecx.heap_post = Some(op);
+        }
         ecx.result = if f.ret == Ty::Unit { None } else { Some(&f.ret) };
         for c in &f.ensures {
             self.spec(&ecx, &c.prop, &mut Vec::new(), &mut seen);
@@ -1257,6 +1292,12 @@ impl<'p> V<'p> {
             }
             SpecKind::Coerce(x) => {
                 self.spec(cx, x, scope, seen);
+                // In a closed example the Box owner is transparent (02 §11.1).
+                // Require the exact payload, including every refinement. Do
+                // not relax carrier equality in any other context or direction.
+                if cx.example && matches!(&e.ty, Ty::Box(t) if **t == x.ty && !self.contains_handle(t)) {
+                    return;
+                }
                 // [0.2] Refinements of any base, aggregates included (ch. 02 §11.4).
                 if self.carrier(&x.ty) != self.carrier(&e.ty) {
                     let (a, b) = (self.ty_s(&x.ty), self.ty_s(&e.ty));
@@ -1291,7 +1332,17 @@ impl<'p> V<'p> {
                         self.expect_ty(cx, e, &Ty::Bool, "comparison");
                     }
                     Eq | Ne => {
-                        if a.ty != b.ty {
+                        // This is deliberately narrower than carrier equality. Keep
+                        // distinct widths, nested owners and refinements distinct.
+                        let payload = matches!(cx.heap_post, Some(HeapOp::BoxTryNew | HeapOp::SharedTryNew)) && *op == Eq
+                            && matches!(cx.result, Some(Ty::Option(t)) if **t == a.ty)
+                            && matches!(a.kind, SpecKind::Bound(_))
+                            && matches!(b.kind, SpecKind::Local(LocalId(0)))
+                            && matches!(&a.ty, Ty::Box(t) | Ty::Shared(t) if **t == b.ty);
+                        if cx.heap_post.is_none() && self.contains_handle(&a.ty) {
+                            self.spec_err(E_SPEC_TYPING, cx, e, "cannot compare values containing Mutex, Atomic or Task".into());
+                        }
+                        if a.ty != b.ty && !payload {
                             let (x, y) = (self.ty_s(&a.ty), self.ty_s(&b.ty));
                             self.spec_err(E_SPEC_TYPING, cx, e, format!("equality between `{x}` and `{y}`"));
                         }
@@ -1325,7 +1376,7 @@ impl<'p> V<'p> {
             }
             SpecKind::Field(x, i) => {
                 self.spec(cx, x, scope, seen);
-                match self.strip(&x.ty) {
+                match self.strip(x.ty.spec_field_base()) {
                     Ty::Struct(id) => match self.struct_def(*id).and_then(|s| s.fields.get(*i as usize)) {
                         Some(f) => {
                             let ft = f.ty.clone();
@@ -1425,6 +1476,12 @@ impl<'p> V<'p> {
                         let t = (**t).clone();
                         for x in xs {
                             self.expect_ty(cx, x, &t, "sequence literal element");
+                        }
+                    }
+                    Ty::Vec(t) if cx.example || cx.spec_function => {
+                        let t = (**t).clone();
+                        for x in xs {
+                            self.expect_ty(cx, x, &t, "vector literal element");
                         }
                     }
                     _ => self.spec_err(E_SPEC_TYPING, cx, e, "sequence literal of a non-sequence type".into()),
@@ -1806,7 +1863,7 @@ impl<'p> V<'p> {
         let what = || format!("{item}: result type");
         self.wf_ty(&f.ret, true, false, f.span, &what);
         let mut seen = BTreeSet::new();
-        let cx = SpecCx::over(&item, &f.locals, f.params.len(), Access::Params);
+        let cx = SpecCx { spec_function: true, ..SpecCx::over(&item, &f.locals, f.params.len(), Access::Params) };
         for c in &f.requires {
             self.span_ok(c.span, &item);
             self.spec(&cx, &c.prop, &mut Vec::new(), &mut seen);
@@ -1888,15 +1945,19 @@ impl<'p> V<'p> {
                 self.err(E_EFFECTS, f.span, format!("{item}: effects are not sorted without duplicates"));
             }
         }
-        if f.intrinsic.is_none() {
-            if let Some(c) = f.requires.iter().chain(&f.ensures).find(|c| c.origin == ClauseOrigin::Intrinsic) {
-                self.err(E_INTRINSIC_SCHEMA, c.span, format!("{item}: an `Intrinsic`-origin clause outside an intrinsic record"));
-            }
-        }
+        let trait_pre = f.trait_contract.iter().flat_map(|t| &t.requires);
+        let trait_post = f.trait_contract.iter().flat_map(|t| &t.ensures);
         if f.intrinsic.is_some() {
+            if f.trait_contract.is_some() {
+                self.err(E_INTRINSIC_SCHEMA, f.span, format!("{item}: an intrinsic cannot implement a trait contract"));
+            }
             // Checked as a whole record by `intrinsic_records`.
-            let _ = id;
             return;
+        }
+        if let Some(c) = f.requires.iter().chain(&f.ensures).chain(trait_pre.clone()).chain(trait_post.clone())
+            .find(|c| c.origin == ClauseOrigin::Intrinsic)
+        {
+            self.err(E_INTRINSIC_SCHEMA, c.span, format!("{item}: an `Intrinsic`-origin clause outside an intrinsic record"));
         }
         let Some(body) = &f.body else {
             self.err(E_STRUCTURE, f.span, format!("{item}: a function that is not an intrinsic has no body"));
@@ -1917,7 +1978,7 @@ impl<'p> V<'p> {
         let mut seen = BTreeSet::new();
         let nparams = f.params.len();
         let cx = SpecCx::over(&item, &f.locals, nparams, Access::Params);
-        for c in &f.requires {
+        for c in f.requires.iter().chain(trait_pre) {
             self.span_ok(c.span, &item);
             self.spec(&cx, &c.prop, &mut Vec::new(), &mut seen);
             self.expect_ty(&cx, &c.prop, &Ty::Bool, "requires clause");
@@ -1925,7 +1986,7 @@ impl<'p> V<'p> {
         let mut ecx = cx;
         ecx.old_ok = true;
         ecx.result = if f.ret == Ty::Unit { None } else { Some(&f.ret) };
-        for c in &f.ensures {
+        for c in f.ensures.iter().chain(trait_post) {
             self.span_ok(c.span, &item);
             self.spec(&ecx, &c.prop, &mut Vec::new(), &mut seen);
             self.expect_ty(&ecx, &c.prop, &Ty::Bool, "ensures clause");
@@ -1982,7 +2043,7 @@ impl<'p> V<'p> {
                 self.err(E_EXAMPLE, e.span, format!("{item}: {} takes {} arguments (ghost included), the example gives {}", f.name, f.params.len(), e.args.len()));
                 continue;
             }
-            let cx = SpecCx::closed(&item);
+            let cx = SpecCx { example: true, ..SpecCx::closed(&item) };
             let mut seen = BTreeSet::new();
             for (k, (a, prm)) in e.args.iter().zip(&f.params).enumerate() {
                 let Some(d) = f.locals.get(prm.local.index()) else { continue };
@@ -3244,6 +3305,24 @@ impl<'a, 'p> Body<'a, 'p> {
                     }
                 }
                 self.mismatch(s, "the tag", dst, &Ty::Int(IntTy::U32));
+            }
+            Rvalue::Unpack(o) => {
+                if !matches!(o, Operand::Move(_)) {
+                    self.serr(E_EXEC_TYPING, s, "`Unpack` takes a moved struct operand".into());
+                }
+                if let Some(t) = self.operand(s, o, st) {
+                    let field = match t {
+                        Ty::Struct(id) => self.v.struct_def(id)
+                            .filter(|d| d.linear && d.fields.len() == 1)
+                            .map(|d| d.fields[0].ty.clone()),
+                        _ => None,
+                    };
+                    if let Some(field) = field {
+                        self.mismatch(s, "the unpacked field", &field, dst);
+                    } else {
+                        self.serr(E_EXEC_TYPING, s, "`Unpack` requires a linear struct with exactly one field".into());
+                    }
+                }
             }
             Rvalue::Unbox(o) => {
                 if !matches!(o, Operand::Move(_)) {

@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# Independent commands can share a worker limit with check_modules.py.
+python3 -B audit/NativeProof/check_group.py <<'SOURCES'
 python3 -B audit/NativeProof/evidence_decoder.py
+python3 -B audit/NativeProof/evidence_wire.py --controls
+python3 -B audit/NativeProof/statement_operand_text.py
+python3 -B audit/NativeProof/statement_terms.py
+python3 -B audit/NativeProof/statement_term_syntax.py
 python3 -B audit/NativeProof/host_matrix.py
 python3 -B audit/NativeProof/worklist_table.py
 python3 -B audit/NativeProof/initial_case.py
@@ -30,6 +36,7 @@ python3 -B audit/NativeProof/descent_goal.py
 python3 -B audit/NativeProof/runtime_measure.py
 python3 -B audit/NativeProof/guarded_sum.py
 python3 -B audit/NativeProof/range_rules.py
+python3 -B audit/NativeProof/splice_selection.py --mutations
 python3 -B audit/NativeProof/list_bounds.py
 python3 -B audit/NativeProof/record_calls.py
 python3 -B audit/NativeProof/branch_goals.py
@@ -44,8 +51,10 @@ python3 -B audit/NativeProof/runtime_arithmetic.py
 python3 -B audit/NativeProof/runtime_frames.py
 python3 -B audit/NativeProof/runtime_rvalues.py
 python3 -B audit/NativeProof/runtime_entry.py
-lake build --wfail Makoto.Proof.Seq Makoto.Proof.Termination Makoto.Proof.Word
+SOURCES
+lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination Makoto.Proof.Word
 lake env python3 -B audit/NativeProof/check_modules.py
+python3 -B audit/NativeProof/check_group.py <<'CASES'
 python3 -B audit/NativeProof/initial_case.py --mutations
 python3 -B audit/NativeProof/scheduler.py --mutations
 lake env python3 -B audit/NativeProof/affine_atom.py --cases
@@ -62,6 +71,8 @@ lake env python3 -B audit/NativeProof/scoped_visits.py --mutations
 lake env python3 -B audit/NativeProof/mixed_partial_cases.py
 lake env python3 -B audit/NativeProof/sparse_goal.py --mutations
 lake env python3 -B audit/NativeProof/pruned_receipt.py
+lake env python3 -B audit/NativeProof/kvstore_decrease.py
+CASES
 # These fixtures build and independently reproduce executables with cc-macos-arm64/1.
 if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]]; then
     python3 -B audit/NativeProof/mixed_receipt.py
@@ -69,6 +80,7 @@ if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]]; then
     python3 -B audit/NativeProof/branch_execution.py
     python3 -B audit/NativeProof/loop_execution.py
 fi
+python3 -B audit/NativeProof/check_group.py <<'MUTATIONS'
 lake env python3 -B audit/NativeProof/receipt_identity.py --controls
 python3 -B audit/NativeProof/structural_intern.py --mutations
 python3 -B audit/NativeProof/intern_cases.py --mutations
@@ -110,6 +122,8 @@ python3 -B audit/NativeProof/serde_certificate.py --mutations
 python3 -B audit/NativeProof/direct_closure.py --controls
 python3 -B audit/NativeProof/statement_syntax.py --controls
 python3 -B audit/NativeProof/statement_carriers.py --mutations
+python3 -B audit/NativeProof/statement_operand_text.py --mutations
 python3 -B audit/NativeProof/statement_frame.py --mutations
 python3 -B audit/NativeProof/goal_connectives.py --mutations
 python3 -B audit/NativeProof/well_formed_types.py --mutations
+MUTATIONS

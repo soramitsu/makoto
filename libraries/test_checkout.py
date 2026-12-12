@@ -83,6 +83,39 @@ class CheckoutTests(unittest.TestCase):
             checkout.checkout(self.root, "byteorder", self.pin, False)
         self.assertTrue(destination.is_symlink())
 
+    def test_release_export_binds_input_patch_and_result_without_touching_a_checkout(self):
+        root = Path(checkout.__file__).resolve().parent
+        packages = checkout.load_sources(root)
+        patches = checkout.release_patches(root, packages)
+        if any(not (root / p / ".git").exists() for p in ("norito", "sha2", "simdutf8")):
+            self.skipTest("populate Norito, SHA-2 and simdutf8 for the pinned export")
+        new = self.root / "out"
+        status = lambda: checkout.git(root / "sha2", "status", "--porcelain", "--untracked-files=all")
+        before = status()
+        for key, change in (("sha256", "0" * 64), ("bytes", b"bad patch")):
+            with patch.dict(patches["sha2"], {key: change}), self.assertRaisesRegex(ValueError, "patch"):
+                checkout.export_release(root, packages, patches, "sha2", new)
+            self.assertFalse(new.exists())
+        with patch.dict(packages["sha2"], sha256="0" * 64), self.assertRaisesRegex(ValueError, "upstream"):
+            checkout.export_release(root, packages, patches, "sha2", new)
+        self.assertFalse(new.exists())
+        names = checkout.export_release(root, packages, patches, "norito", new)
+        self.assertEqual(names, ["norito", "sha2", "simdutf8"])
+        self.assertEqual((new / "sha2/src/sha2.spec.mkt").read_text().count("example compress("), 2)
+        self.assertFalse(any(new.rglob(".git")))
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            checkout.export_release(root, packages, patches, "norito", new)
+        self.assertEqual(before, status())
+
+    def test_changed_patch_is_refused_before_export(self):
+        self.write_sources()
+        (self.root / "patches").mkdir()
+        (self.root / "patches/test.patch").write_bytes(b"changed")
+        with (self.root / "sources.toml").open("a") as f:
+            f.write(f'[release.byteorder]\npatch = "test.patch"\npatch_sha256 = "{"a"*64}"\nsha256 = "{"b"*64}"\n')
+        with self.assertRaisesRegex(ValueError, "patch SHA-256"):
+            checkout.release_patches(self.root, checkout.load_sources(self.root))
+
     def test_pinned_local_fetch_and_refusals(self):
         # Reuse an existing signed history, so this test needs no signing key.
         fixture = Path(__file__).resolve().parent / "byteorder"

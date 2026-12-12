@@ -80,7 +80,10 @@ def run_ukehi_observer(root, tmp, code):
     main = tmp / "visitor.rs"
     main.write_text(code)
     binary = tmp / "visitor"
+    # The scoped and pruned observers compile production search.rs directly.
+    # Supply exactly the BigInt crate from Ukehi's locked Cargo graph.
     subprocess.run(["rustc", "--edition=2021", "-Dwarnings", main, "--extern", "ukehi="+str(libraries["ukehi"]),
+                    "--extern", "num_bigint="+str(libraries["num_bigint"]),
                     "-L", "dependency="+str(libraries["makoto_base"].parent), "-o", binary], check=True)
     return subprocess.check_output([binary], text=True).splitlines()
 

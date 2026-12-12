@@ -1,11 +1,11 @@
 /// The largest integer part: `u128::MAX / 100`.
 const UNITS_TOP: u128 = 3402823669209384634633746074317682114;
 
+// Carry the integer-part bound into the parser across the Result and tuple.
+type Units = u128 where self <= UNITS_TOP;
+
 impl AmountError {
-    /// A stable numeric code for logs and foreign callers.
-    pub fn code(&self) -> u8
-        ensures 1 <= result && result <= 6
-    {
+    pub fn code(&self) -> u8 {
         match self {
             AmountError::Empty => 1,
             AmountError::BadByte(_) => 2,
@@ -18,21 +18,21 @@ impl AmountError {
 }
 
 /// The value of one digit byte.
-fn digit(b: u8) -> Result<u128, AmountError>
+fn digit(b: u8) -> Result<u8, AmountError>
     ensures is_ok(result) <==> is_digit(b)
     ensures is_ok(result) ==> unwrap_spec(result) == b - 48
 {
-    if b < 48 || b > 57 { Err(AmountError::BadByte(0)) } else { Ok((b - 48) as u128) }
+    if b < 48 || b > 57 { Err(AmountError::BadByte(0)) } else { Ok(b - 48) }
 }
 
 /// The integer part `s[start..k)` and where it ends: `k == s.len()` or `s[k]` is `.`.
-fn integer_part(s: &str, start: usize) -> Result<(u128, usize), AmountError>
+fn integer_part(s: &str, start: usize) -> Result<(Units, usize), AmountError>
     requires start <= s.len()
     ensures match result {
         Ok((v, k)) => start <= k
             && k <= s.len()
-            && digits_in(s@, start, k)
-            && v == dec(s@, start, k)
+            && digits_in(s@, start as int, k as int)
+            && v == dec(s@, start as int, k as int)
             && v <= 3402823669209384634633746074317682114
             && (k == s.len() || s[k] == 46),
         Err(_) => true,
@@ -42,24 +42,28 @@ fn integer_part(s: &str, start: usize) -> Result<(u128, usize), AmountError>
     let mut units: u128 = 0;
     let mut k: usize = start;
     for i in start..s.len()
-        invariant k == i && digits_in(s@, start, i)
-        invariant units == dec(s@, start, i) && units <= UNITS_TOP
+        invariant k == i && digits_in(s@, start as int, i as int)
+        invariant units == dec(s@, start as int, i as int) && units <= UNITS_TOP
     {
         let b: u8 = s[i];
         if b == 46 {
             break;
         }
-        let d: u128 = match digit(b) {
+        let d: u8 = match digit(b) {
             Ok(d) => d,
             Err(_) => {
                 proof {
                     if start == 0 {
-                        run_is_integer_part(s@, i);
+                        run_is_integer_part(s@, i as int);
                     }
                 }
                 return Err(AmountError::BadByte(i));
             }
         };
+        proof {
+            digits_append(s@, start as int, i as int);
+        }
+        let d: u128 = d as u128;
         if units > (UNITS_TOP - d) / 10 {
             proof {
                 if start == 0 {
@@ -70,6 +74,10 @@ fn integer_part(s: &str, start: usize) -> Result<(u128, usize), AmountError>
         }
         units = units * 10 + d;
         k = i + 1;
+        proof {
+            assert units == dec(s@, start as int, k as int);
+            assert units <= UNITS_TOP;
+        }
     }
     Ok((units, k))
 }
@@ -91,25 +99,45 @@ fn fraction(s: &str, k: usize) -> Result<u128, AmountError>
     if n == k + 1 {
         return Err(AmountError::BadByte(k));
     }
-    if n > k + 3 {
+    // The remaining length includes the dot. Computing k + 3 can overflow usize.
+    if n - k > 3 {
         return Err(AmountError::TooManyDecimals);
     }
-    let tens: u128 = match digit(s[k + 1]) {
+    let tens: u8 = match digit(s[k + 1]) {
         Ok(d) => d,
         Err(_) => {
+            proof {
+                non_digit_suffix(s@, k + 1, k + 1);
+            }
             return Err(AmountError::BadByte(k + 1));
         }
     };
-    if n == k + 2 {
-        return Ok(tens * 10);
+    proof {
+        digits_append(s@, k + 1, k + 1);
+        assert dec(s@, k + 1, k + 2) == tens;
     }
-    let ones: u128 = match digit(s[k + 2]) {
+    if n == k + 2 {
+        proof {
+            assert digits_in(s@, k + 1, s.len());
+            assert dec(s@, k + 1, s.len()) == tens;
+        }
+        return Ok((tens as u128) * 10);
+    }
+    let ones: u8 = match digit(s[k + 2]) {
         Ok(d) => d,
         Err(_) => {
+            proof {
+                non_digit_suffix(s@, k + 1, k + 2);
+            }
             return Err(AmountError::BadByte(k + 2));
         }
     };
-    Ok(tens * 10 + ones)
+    proof {
+        digits_append(s@, k + 1, k + 2);
+        assert digits_in(s@, k + 1, s.len());
+        assert dec(s@, k + 1, s.len()) == tens * 10 + ones;
+    }
+    Ok((tens as u128) * 10 + (ones as u128))
 }
 
 pub fn parse(s: &str) -> Result<u128, AmountError> {
@@ -128,7 +156,7 @@ pub fn parse(s: &str) -> Result<u128, AmountError> {
     let (units, k) = integer_part(&s, start)?;
     proof {
         if start == 0 {
-            run_is_integer_part(s@, k);
+            run_is_integer_part(s@, k as int);
         }
     }
     if k == start {
@@ -138,13 +166,47 @@ pub fn parse(s: &str) -> Result<u128, AmountError> {
         return Err(AmountError::LeadingZero);
     }
     let cents: u128 = if k == n { 0 } else { fraction(&s, k)? };
+    proof {
+        assert run(s@, n as int) == k;
+        assert dec(s@, 0, k as int) == units;
+        if k == n {
+            assert cents == 0;
+            assert amount(s@) == (units as int) * 100 + (cents as int);
+        } else {
+            assert k + 2 <= n;
+            if n == k + 2 {
+                assert cents == dec(s@, k + 1, n as int) * 10;
+                assert amount(s@) == (units as int) * 100 + (cents as int);
+            } else {
+                assert cents == dec(s@, k + 1, n as int);
+                assert amount(s@) == (units as int) * 100 + (cents as int);
+            }
+        }
+    }
     let base: u128 = units * 100;
+    proof {
+        assert well_formed(s@);
+        assert amount(s@) == (base as int) + (cents as int);
+    }
     if cents > u128::MAX - base {
+        proof {
+            assert amount(s@) > 340282366920938463463374607431768211455;
+            assert !accepted(s@);
+        }
         return Err(AmountError::Overflow);
     }
     let total: u128 = base + cents;
+    proof {
+        assert amount(s@) == total;
+    }
     if total == 0 {
+        proof {
+            assert !accepted(s@);
+        }
         return Err(AmountError::Zero);
+    }
+    proof {
+        assert accepted(s@);
     }
     Ok(total)
 }
@@ -152,44 +214,55 @@ pub fn parse(s: &str) -> Result<u128, AmountError> {
 /// The number of decimal digits of an integer part.
 fn digit_count(n: u128) -> usize
     requires n <= 3402823669209384634633746074317682114
-    ensures result == width(n) && 1 <= result && result <= 37
+    ensures result == width(n as int) && 1 <= result && result <= 37
 {
     proof {
-        units_width(n);
+        units_width(n as int);
     }
     let mut k: usize = 1;
     let mut v: u128 = n;
     while v >= 10
-        invariant 1 <= k && k - 1 + width(v) == width(n) && v <= n
+        invariant 1 <= k && k - 1 + width(v as int) == width(n as int) && v <= n
         decreases v
     {
         proof {
-            width_step(v);
+            width_step(v as int);
             width_pos(v / 10);
         }
         v = v / 10;
         k = k + 1;
     }
     proof {
-        width_step(v);
+        width_step(v as int);
     }
     k
 }
 
-/// Writes `n` in decimal into `d`, which has exactly `width(n)` bytes.
-fn write_digits(d: &mut [u8], n: u128)
-    requires d.len() == width(n)
-    ensures digits_in(d@, 0, d.len()) && dec(d@, 0, d.len()) == n
-    ensures d.len() == 1 || d[0] != 48
+/// Write the first `end` bytes. The recursive step leaves the suffix intact.
+fn write_digits(d: &mut [u8], end: usize, n: u128)
+    requires 1 <= end && end <= d.len() && end == width(n as int)
+    ensures digits_in(d@, 0, end as int) && dec(d@, 0, end as int) == n
+    ensures n > 0 ==> d[0] != 48
+    ensures forall |i in end..d.len()| d[i] == old(d)[i]
     decreases n
 {
     proof {
-        width_step(n);
+        width_step(n as int);
+        width_pos(n / 10);
     }
-    let last: usize = d.len() - 1;
+    let last: usize = end - 1;
     d[last] = 48 + (n % 10) as u8;
     if n >= 10 {
-        write_digits(&mut d[0..last], n / 10);
+        write_digits(&mut d, last, n / 10);
+        proof {
+            assert d[0] != 48;
+            assert d[last] == 48 + n % 10;
+        }
+    }
+    proof {
+        assert is_digit(d[last]);
+        digits_append(d@, 0, last as int);
+        assert dec(d@, 0, end as int) == n;
     }
 }
 
@@ -197,13 +270,22 @@ pub fn format(m: u128, out: &mut [u8]) -> usize {
     let units: u128 = m / 100;
     let cents: u128 = m % 100;
     let w: usize = digit_count(units);
-    write_digits(&mut out[0..w], units);
+    write_digits(&mut out, w, units);
+    proof {
+        width_step(units as int);
+        assert w == 1 || out[0] != 48;
+    }
+    ghost let integer = out@;
     out[w] = 46;
     out[w + 1] = 48 + (cents / 10) as u8;
     out[w + 2] = 48 + (cents % 10) as u8;
     proof {
-        run_is_integer_part(out@.subrange(0, w + 3), w);
-        dec_agree(out@.subrange(0, w + 3), out@.subrange(0, w), w);
+        suffix_agree(out@, old(out)@, w + 3);
+        let s = out@.subrange(0, w + 3);
+        same_integer(s, integer, w as int);
+        run_is_integer_part(s, w as int);
+        dec_agree(s, integer, w as int);
+        finish_amount(s, w as int, m as int, units as int, cents as int);
     }
     w + 3
 }

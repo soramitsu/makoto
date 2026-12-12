@@ -741,6 +741,21 @@ impl<'s> Parser<'s> {
         let head = item.kind.name().map_or(item.span, |n| n.span);
         let kw = item.kind.keyword();
         match (&item.kind, role) {
+            // Inherent methods use the same declaration/body split as free
+            // functions. A trait implementation must stay in the implementation.
+            (ItemKind::Impl(i), FileRole::Spec)
+                if i.trait_ref.is_none() && !i.items.is_empty()
+                    && i.items.iter().all(|m| matches!(m.kind, ItemKind::Fn(_) | ItemKind::SpecFn(_))) =>
+            {
+                for member in &i.items {
+                    self.check_role(member);
+                }
+            }
+            (ItemKind::Impl(i), FileRole::Impl) if i.trait_ref.is_none() => {
+                for member in &i.items {
+                    self.check_role(member);
+                }
+            }
             (ItemKind::Fn(f), FileRole::Impl) if f.body.is_none() => self.report(
                 codes::FN_BODY_ROLE,
                 head,
@@ -1602,7 +1617,7 @@ impl<'s> Parser<'s> {
     }
 
     /// `Example ::= 'example' Path '(' ( ExArg ( ',' ExArg )* ','? )? ')'
-    ///              ( ( '==' | '!=' ) SpecExpr )? ';'`.
+    ///              ( ( 'admits' | 'forbids' | '==' | '!=' ) SpecExpr )? ';'`.
     fn example_item(&mut self) -> PResult<ExampleItem> {
         self.expect_kw(K::Example)?;
         let callee = self.path()?;
@@ -1610,7 +1625,13 @@ impl<'s> Parser<'s> {
         let mut args = Vec::new();
         while !self.is_punct(P::RParen) {
             let lo = self.span().lo;
-            let before = self.stmt_spec_root(false)?;
+            // A closed example supplies the same literal loans as an executable call.
+            // Keep ordinary specification expressions and the after-value grammar unchanged.
+            let before = if matches!(self.kind(), T::Str(_)) && matches!(self.kind_at(1), T::Punct(P::Comma | P::RParen)) {
+                self.spec_root(|p| p.arg(Mode::Spec).map(|a| a.expr))?
+            } else {
+                self.stmt_spec_root(false)?
+            };
             let after = match self.eat_punct(P::FatArrow) {
                 Some(_) => Some(self.stmt_spec_root(false)?),
                 None => None,
@@ -1622,6 +1643,8 @@ impl<'s> Parser<'s> {
         }
         self.expect_punct(P::RParen)?;
         let cmp = match self.kind() {
+            T::Ident(n) if n == "admits" => Some(ExampleCmp::Admits),
+            T::Ident(n) if n == "forbids" => Some(ExampleCmp::Forbids),
             T::Punct(P::EqEq) => Some(ExampleCmp::Eq),
             T::Punct(P::Ne) => Some(ExampleCmp::Ne),
             _ => None,
@@ -1638,7 +1661,7 @@ impl<'s> Parser<'s> {
         Ok(ExampleItem { callee, args, outcome })
     }
 
-    /// `Use ::= 'use' Ident '::' Ident ';'`.
+    /// `Use ::= 'use' ( 'std' '::' )? Ident '::' Ident ';'`.
     fn use_item(&mut self) -> PResult<UseItem> {
         self.expect_kw(K::Use)?;
         let module = self.ident("a module name")?;
@@ -1650,11 +1673,32 @@ impl<'s> Parser<'s> {
             return Err(self.unexpected("an item name; `use` imports one item: `use module::item;`"));
         }
         let name = self.ident("an item name")?;
+        let (module, name) = self.qualified_item(module, name)?;
         if self.is_punct(P::ColonColon) {
             return Err(self.unsupported(Unsupported::NestedModules, self.span()));
         }
         self.expect_punct(P::Semi)?;
         Ok(UseItem { module, name })
+    }
+
+    /// The only three-part spelling in 0.2 qualifies a module of the toolchain
+    /// library (ch. 05 §11.4). Keep the qualifier until resolution so a local
+    /// module with the same name cannot stand in for a library module.
+    fn qualified_item(&mut self, first: Ident, second: Ident) -> PResult<(Ident, Ident)> {
+        let another = |p: &Self| p.is_punct(P::ColonColon) && matches!(p.kind_at(1), T::Ident(_));
+        if !another(self) {
+            return Ok((first, second));
+        }
+        if first.name != "std" {
+            return Err(self.unsupported(Unsupported::NestedModules, self.span()));
+        }
+        self.bump();
+        let item = self.ident("an item name")?;
+        if another(self) {
+            return Err(self.unsupported(Unsupported::NestedModules, self.span()));
+        }
+        let module = Ident { name: format!("std::{}", second.name), span: first.span.to(second.span) };
+        Ok((module, item))
     }
 
     /// `Mod ::= 'mod' Ident ';'`; `mod m { … }` is a nested module (skipped, `None`).
@@ -1688,9 +1732,7 @@ impl<'s> Parser<'s> {
         if self.is_punct(P::ColonColon) && matches!(self.kind_at(1), T::Ident(_)) {
             self.bump();
             let name = self.ident("a name")?;
-            if self.is_punct(P::ColonColon) && matches!(self.kind_at(1), T::Ident(_)) {
-                return Err(self.unsupported(Unsupported::NestedModules, self.span()));
-            }
+            let (first, name) = self.qualified_item(first, name)?;
             let span = first.span.to(name.span);
             return Ok(Path { prefix: Some(first), name, span });
         }

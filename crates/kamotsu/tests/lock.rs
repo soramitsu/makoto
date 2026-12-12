@@ -162,7 +162,7 @@ fn a_producer_stopped_by_the_watchdog_is_inconclusive_and_not_recorded_as_a_fail
 
     // The release is refused, for that reason only: exit status 3, nothing published, and
     // the lock it rewrites still records the earlier proof.
-    let r = kamotsu_env(pkg, &["build", "--release"], &[SHORT_WATCHDOG, ("KAMOTSU_EVIDENCE_CACHE", "off")]);
+    let r = kamotsu_env(pkg, &["build", "--release", "--unreviewed"], &[SHORT_WATCHDOG, ("KAMOTSU_EVIDENCE_CACHE", "off")]);
     assert_eq!(r.code, 3, "{}", r.summary());
     assert!(r.has_error("K0301"), "{}", r.summary());
     assert!(r.messages_of("K0301").iter().any(|m| m.contains("inconclusive")), "{}", r.summary());

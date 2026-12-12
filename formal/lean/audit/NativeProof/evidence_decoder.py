@@ -1,12 +1,14 @@
 """Extract the native certificate schema and replay body and exercise the real serde decoder."""
 import argparse
 import json
+import os
 import re
 import subprocess
 import tempfile
 from pathlib import Path
 
 from host_matrix import TOKEN
+import receipt_identity as identity_rules
 from runtime_arithmetic import block
 
 HERE = Path(__file__).resolve().parent
@@ -18,6 +20,7 @@ profile:String,base:Digest,id:String,goal:Digest,translation:Translation,
 #[serde(default,skip_serializing_if="Vec::is_empty")] components:Vec<Translation>,
 #[serde(default,skip_serializing_if="Vec::is_empty")] cuts:Vec<u32>,
 #[serde(default,skip_serializing_if="Vec::is_empty")] steps:Vec<derivation::Step>,
+#[serde(default,skip_serializing_if="std::ops::Not::not")] prepared:bool,
 weights:Vec<Vec<u64>>,}"""
 ENCODE = """impl Certificate {fn encode(&self)->Result<Vec<u8>,String> {
 let value=serde_json::to_value(self).map_err(|e|e.to_string())?;
@@ -30,18 +33,61 @@ FLOW = """
 if bytes.len()>MAX_EVIDENCE_BYTES {return Err(FAIL.into());}
 let cert:Certificate=serde_json::from_slice(bytes).map_err(|e|format!(FAIL))?;
 let obligation=&g.obligations.list[i];
+let version=Version::of(g);
+let halves=cert.profile==CONTIGUOUS && version==Version::V4 && cert.prepared;
+let push=cert.profile==GUARDED_PUSH && version==Version::V4 && cert.prepared;
+let host=cert.profile==HOST_EQUALITY && version==Version::V4 && cert.prepared;
+let constructor=cert.profile==CLOSED_CONSTRUCTOR && version==Version::V4 && cert.prepared;
+let data=cert.profile==GUARDED_DATA && version==Version::V4 && cert.prepared;
+let records=cert.profile==RECORD_CASES && version==Version::V4 && cert.prepared;
+let finite=cert.profile==FINITE_COLLECTIONS && version==Version::V4 && cert.prepared;
+let equality=cert.profile==CONSTRUCTOR_EQUALITY && version==Version::V4 && cert.prepared;
+let sequences=cert.profile==RECORD_SEQUENCES && version==Version::V4 && cert.prepared;
 if IDENTITY {return Err(FAIL.into(),);}
 if cert.encode()?!=bytes {return Err(FAIL.into());}
+if cert.prepared && version!=Version::V4 {return Err(FAIL.into());}
+let prepared_goal;
+let goal=if halves {
+ prepared_goal=linear4::prepare_contiguous(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if push {
+ prepared_goal=linear4::prepare_push(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if host {
+ prepared_goal=linear4::prepare_host(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if constructor {
+ prepared_goal=linear4::prepare_constructor(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if data {
+ prepared_goal=linear4::prepare_guarded_data(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if records {
+ prepared_goal=linear4::prepare_records(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if finite {
+ prepared_goal=linear4::prepare_collections(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if equality {
+ prepared_goal=linear4::prepare_equality(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if sequences {
+ prepared_goal=linear4::prepare_sequences(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if cert.prepared {
+ prepared_goal=linear4::prepare(&obligation.goal,definitions)?;
+ &prepared_goal
+} else {&obligation.goal};
 if !matches!(cert.translation,Translation::Pruned)&&!cert.cuts.is_empty(){return Err(FAIL.into());}
 if !matches!(cert.translation,Translation::Tree)&&!cert.steps.is_empty(){return Err(FAIL.into());}
 let branches=if matches!(cert.translation,Translation::Tree){
  if !cert.components.is_empty(){return Err(FAIL.into());}
- derivation::replay(&obligation.goal,definitions,&cert.steps,cert.weights.len(),)?
+ derivation::replay(goal,definitions,&cert.steps,cert.weights.len())?
 } else if matches!(cert.translation,Translation::Pruned){
  if !cert.components.is_empty() || cert.cuts.is_empty(){return Err(FAIL.into());}
- lower::replay_cuts(&abstraction::prepare(&obligation.goal,definitions)?,&cert.cuts,)?
+ lower::replay_cuts(&abstraction::prepare(goal,definitions)?,&cert.cuts)?
 } else if matches!(cert.translation,COMPOSITES){
- let goals=component_goals(cert.translation,&obligation.goal,definitions)?;
+ let goals=component_goals(cert.translation,goal,definitions)?;
  if goals.len()!=cert.components.len(){return Err(FAIL.into());}
  let mut branches=Vec::new();
  for(goal,&translation)in goals.iter().zip(&cert.components){
@@ -50,7 +96,7 @@ let branches=if matches!(cert.translation,Translation::Tree){
  if branches.len()>cert.weights.len(){return Err(FAIL.into());}}
  branches
 } else {if !cert.components.is_empty(){return Err(FAIL.into());}
- matrices(cert.translation,definitions,&obligation.goal)?.0};
+ matrices(cert.translation,definitions,goal)?.0};
 if branches.is_empty() || branches.len()!=cert.weights.len(){return Err(FAIL.into());}
 #[cfg(test)] audit::matrices(&branches);
 for(branch,weights) in branches.iter().zip(&cert.weights){
@@ -145,10 +191,15 @@ def extract(source, derivation):
         steps.append("  | " + ident(m[1]) + "".join(f" (p{i} : {t})" for i,t in enumerate(args)))
     check = item(source, "check")
     flow = inner(check)
-    identity = re.search(r"if cert\.profile[^{}]*\{", flow)[0][3:-1].strip()
-    known = {"cert.profile!=PROFILE":"profile", "cert.base!=base":"base",
+    binding = re.search(r"if \(!halves[^{}]*\{", flow)
+    if not binding:
+        raise ValueError("unrecognized certificate profile dispatch")
+    identity = binding[0][3:-1].strip()
+    known = {"(!halves&&!push&&!host&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
              "cert.id!=obligation.id":"id", "cert.goal!=g.bundle.goal_names[i].digest":"goal"}
     keys = [known["".join(tokens(term))] for term in identity.split("||")]
+    if keys != ["profile", "base", "id", "goal"]:
+        raise ValueError("incomplete or reordered native identity checks")
     # The first candidate can be the singleton Pruned. Select the enum union.
     choices = re.findall(r"else if matches!\(\s*cert\.translation,\s*([\w:\s|]+?)\s*\)\s*\{", flow)
     groups = [text.strip() for text in choices if "|" in text]
@@ -162,8 +213,30 @@ def extract(source, derivation):
     require(inner(replay), RETURN)
     limit = re.search(r"const MAX_EVIDENCE_BYTES: usize = 1 << (\d+);", source)
     profile = re.search(r'const PROFILE: &str = ("[^"]+");', source)
-    if not limit or not profile:
+    if not limit or not profile or profile[1] != json.dumps(identity_rules.PROFILE):
         raise ValueError("unknown evidence cap or profile")
+    extra = []
+    for key, text in (("PROFILE_4", identity_rules.PROFILE_4), ("CONTIGUOUS", identity_rules.CONTIGUOUS),
+                      ("GUARDED_PUSH", identity_rules.GUARDED_PUSH), ("HOST_EQUALITY", identity_rules.HOST_EQUALITY),
+                      ("CLOSED_CONSTRUCTOR", identity_rules.CLOSED_CONSTRUCTOR), ("GUARDED_DATA", identity_rules.GUARDED_DATA),
+                      ("RECORD_CASES", identity_rules.RECORD_CASES), ("FINITE_COLLECTIONS", identity_rules.FINITE_COLLECTIONS),
+                      ("CONSTRUCTOR_EQUALITY", identity_rules.CONSTRUCTOR_EQUALITY),
+                      ("RECORD_SEQUENCES", identity_rules.RECORD_SEQUENCES)):
+        line = f'const {key}: &str = "{text}";'
+        if source.count(line) != 1:
+            raise ValueError(f"unexpected {key} profile")
+        extra.append(line)
+    version = source[source.index("#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub(crate) enum Version"):
+                     source.index("    pub(crate) fn portfolio(self)")] + "}"
+    require(version, """#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Version { V3, V4, }
+        impl Version {
+          pub(crate) fn of_rules(rules:ukehi::Rules)->Self {
+            match rules { ukehi::Rules::V1=>Self::V3,ukehi::Rules::V2=>Self::V4, } }
+          pub(crate) fn of(g:&Generated)->Self {Self::of_rules(g.obligations.rules)}
+          pub(crate) fn profile(self)->&'static str {
+            match self {Self::V3=>PROFILE,Self::V4=>PROFILE_4,} }
+        }""")
     lean = """-- Generated from the Rust certificate schema and dispatch by evidence_decoder.py.
 namespace NativeProof.EvidenceSource
 inductive Selector where
@@ -194,8 +267,19 @@ inductive Field where
 
 def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
     lean += f"def byteLimit : Nat := 2^{limit[1]}\ndef profile : String := {profile[1]}\n"
+    lean += f'def profile4 : String := "{identity_rules.PROFILE_4}"\n'
+    lean += f'def contiguous : String := "{identity_rules.CONTIGUOUS}"\n'
+    lean += f'def guardedPush : String := "{identity_rules.GUARDED_PUSH}"\n'
+    lean += f'def hostEquality : String := "{identity_rules.HOST_EQUALITY}"\n'
+    lean += f'def recordCases : String := "{identity_rules.RECORD_CASES}"\n'
+    lean += f'def finiteCollections : String := "{identity_rules.FINITE_COLLECTIONS}"\n'
+    lean += f'def constructorEquality : String := "{identity_rules.CONSTRUCTOR_EQUALITY}"\n'
+    lean += f'def recordSequences : String := "{identity_rules.RECORD_SEQUENCES}"\n'
+    lean += f'def guardedData : String := "{identity_rules.GUARDED_DATA}"\n'
+    lean += f'def closedConstructor : String := "{identity_rules.CLOSED_CONSTRUCTOR}"\n'
+
     lean += "\nend NativeProof.EvidenceSource\n"
-    return lean, (selectors, step, cert, encode, check, replay, limit[0], profile[0]), names, tags
+    return lean, (selectors, step, cert, encode, check, replay, limit[0], "\n".join([profile[0], *extra, version])), names, tags
 
 
 def source_writer():
@@ -236,10 +320,18 @@ def source_writer():
             'impl Serialize for Digest{fn serialize<S:Serializer>(&self,s:S)->Result<S::Ok,S::Error>{s.serialize_str(&self.to_string())}}')
 
 
-def wire_cases(names,tags,profile):
+def wire_cases(names, tags, profile, lean_path=None):
+    # lake prepends its build directory to LEAN_PATH. With an explicit
+    # directory, put that tree first after selecting the pinned toolchain.
+    run = ["lake", "env"]
+    if lean_path is not None:
+        search = os.pathsep.join([str(lean_path.resolve(strict=True)), os.environ.get("LEAN_PATH", "")])
+        run += ["env", "LEAN_PATH=" + search]
+    run += ["lean", "-DwarningAsError=true"]
     # One typed value for every externally tagged step or selector. The same
     # byte strings are also submitted to serde and the actual Rust dispatcher.
     cases=payloads(names,tags,profile)
+    cases.update(services_cases(names, tags))
     examples=[]
     for name, (raw, status, trace) in cases.items():
         if status!="accepted" and not name.startswith("select-") and name not in {"max-i64","empty-branches","wire-steps"}:
@@ -263,6 +355,8 @@ def wire_cases(names,tags,profile):
                 json.dumps(c["id"],ensure_ascii=False),digest(c["goal"])])+"⟩, translation := "+selector(c["translation"])
         cert+=", parts := "+array(map(selector,c.get("components",[])))+", cuts := "+array(map(str,c.get("cuts",[])))
         cert+=", steps := "+array(map(step,c.get("steps",[])))+", weights := "+array(array(map(str,w)) for w in c["weights"])+" }"
+        if c.get("prepared"):
+            cert = cert[:-1] + ", prepared := true }"
         examples.append((cert,raw))
     # Universal acceptance and serialization theorems go through leanchecker.
     # Here evaluate their encoder directly and compare every byte with the Rust
@@ -276,8 +370,10 @@ def wire_cases(names,tags,profile):
             "    let some bytes := canonical c | throw (IO.userError \"encoding rejected\")\n"
             "    let some text := String.fromUTF8? (ByteArray.mk bytes.toArray) | throw (IO.userError \"invalid UTF8\")\n"
             "    IO.println text\n")
-        output=subprocess.check_output(["lake","env","lean","-DwarningAsError=true","--run",str(audit)],cwd=HERE.parents[1])
-        if output.splitlines() != [raw for _,raw in examples]:
+        result = subprocess.run([*run, "--run", str(audit)], cwd=HERE.parents[1], stdout=subprocess.PIPE)
+        if result.returncode:
+            raise ValueError("Lean wire observer failed: " + result.stdout.decode(errors="replace")[:2000])
+        if result.stdout.splitlines() != [raw for _,raw in examples]:
             raise ValueError("independent Lean serialization differs from Rust-checked fixture bytes")
         # Also reduce one complete, non-ASCII, accepted certificate in the
         # Lean kernel. The wider selector corpus uses the evaluator above.
@@ -288,7 +384,7 @@ def wire_cases(names,tags,profile):
             "set_option maxRecDepth 8192\nset_option cbv.maxSteps 4000000\nset_option maxHeartbeats 12000000\n"
             f"theorem exactBytes : canonical ({cert} : Cert) = some {text}.toUTF8.toList := by cbv\n"
         )
-        subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", str(audit)], cwd=HERE.parents[1], check=True)
+        subprocess.run([*run, str(audit)], cwd=HERE.parents[1], check=True)
     print(f"Independent Lean encoder matched {len(examples)} Rust-checked serialized certificate encodings")
 
 
@@ -297,6 +393,7 @@ def main():
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--schema-only", action="store_true")
     parser.add_argument("--wire", action="store_true")
+    parser.add_argument("--lean-path", type=Path, help="directory of compiled Lean modules for --wire")
     opts=parser.parse_args()
     source_writer()
     lean, items, names, tags=extract(MODULE.read_text(), DERIVATION.read_text())
@@ -304,7 +401,7 @@ def main():
     if opts.write: path.write_text(lean)
     elif path.read_text() != lean: raise ValueError("native evidence source lift changed")
     if opts.wire:
-        wire_cases(names, tags, items[-1].split('"')[1])
+        wire_cases(names, tags, items[-1].split('"')[1], opts.lean_path)
     elif not opts.schema_only:
         replay_cases(items,names,tags)
 
@@ -378,6 +475,57 @@ def payloads(names, tags, profile):
     return cases
 
 
+def services_cases(names, tags):
+    """V2 goals use ordinary and specialized preparation routes under the same Ofuda."""
+    doc = json.loads(payloads(names, tags, identity_rules.PROFILE_4)["direct"][0])
+    cases = {}
+    def add(name, trace="", accepted=False, **changes):
+        cases["v4-" + name] = (identity_rules.canonical(dict(doc, **changes)),
+                                 "accepted" if accepted else "rejected", trace)
+    add("raw", "leaf(17,direct);kernel(17,[17])", True)
+    routes = [("prepare", identity_rules.PROFILE_4, 117),
+              ("contiguous", identity_rules.CONTIGUOUS, 217),
+              ("push", identity_rules.GUARDED_PUSH, 317),
+              ("host", identity_rules.HOST_EQUALITY, 417),
+              ("constructor", identity_rules.CLOSED_CONSTRUCTOR, 517),
+              ("data", identity_rules.GUARDED_DATA, 617),
+              ("records", identity_rules.RECORD_CASES, 817),
+              ("finite", identity_rules.FINITE_COLLECTIONS, 717),
+              ("equality", identity_rules.CONSTRUCTOR_EQUALITY, 917),
+              ("sequences", identity_rules.RECORD_SEQUENCES, 1017)]
+    for key, profile, goal in routes:
+        route = dict(profile=profile, prepared=True)
+        start = f"{key}(17);"
+        add(key, start + f"leaf({goal},direct);kernel({goal},[{goal}])", True,
+            **route, weights=[[goal]])
+        add(key+"-tree", start + f"tree({goal},1,1);kernel({goal+3},[{goal+3}])", True,
+            **route, translation="tree", steps=["intro"], weights=[[goal+3]])
+        add(key+"-pruned", start + f"prepare({goal});cuts({goal+20},1);kernel({goal+20},[{goal+20}])",
+            True, **route, translation="pruned", cuts=[0], weights=[[goal+20]])
+        add(key+"-parts", start + f"components({goal},components);leaf({goal+1},direct);"
+            f"leaf({goal+2},direct);kernel({goal+1},[{goal+1}]);kernel({goal+2},[{goal+2}])",
+            True, **route, translation="components", components=["direct","direct"], weights=[[goal+1],[goal+2]])
+        add(key+"-unprepared-weight", start + f"leaf({goal},direct);kernel({goal},[17])", **route)
+        for field, value in [("base",doc["goal"]),("id","wrong"),("goal",doc["base"])]:
+            add(key+"-wrong-"+field, **route, **{field:value}, weights=[[goal]])
+        # A canonical witness for one prepared goal cannot authorize a
+        # different preparation selected by changing only its profile.
+        for other, _, weight in routes:
+            if other != key:
+                add(key+"-with-"+other, start + f"leaf({goal},direct);kernel({goal},[{weight}])",
+                    **route, weights=[[weight]])
+        if profile != identity_rules.PROFILE_4:
+            add(key+"-no-flag", profile=profile, weights=[[goal]])
+            add(key+"-unknown", profile=profile+"0", prepared=True)
+        legacy = identity_rules.PROFILE if key == "prepare" else profile
+        data = identity_rules.canonical(dict(doc, profile=legacy, prepared=True, weights=[[goal]]))
+        cases["v3-"+("prepared" if key == "prepare" else key)] = (data, "rejected", "")
+    add("v3", profile=identity_rules.PROFILE)
+    add("explicit-false", prepared=False)
+    add("integer", prepared=1)
+    return cases
+
+
 def rust_dependencies():
     # Obtain the exact locked cargo units, including serde's proc-macro crate.
     cmd=["cargo","build","--offline","--locked","-p","makoto-base","--message-format=json"]
@@ -394,8 +542,41 @@ def rust_dependencies():
 def replay_cases(items, names, tags):
     selectors, step, cert, encode, check, replay, limit, profile=items
     cases=payloads(names,tags,profile.split('"')[1])
+    cases.update(services_cases(names, tags))
     mutations=[
+        ("CONTIGUOUS && version == Version::V4 && cert.prepared", "CONTIGUOUS && version == Version::V4", "v4-contiguous-no-flag"),
+        ("GUARDED_PUSH && version == Version::V4 && cert.prepared", "GUARDED_PUSH && version == Version::V4", "v4-push-no-flag"),
+        ("RECORD_CASES && version == Version::V4 && cert.prepared", "RECORD_CASES && version == Version::V4", "v4-records-no-flag"),
+        ("FINITE_COLLECTIONS && version == Version::V4 && cert.prepared", "FINITE_COLLECTIONS && version == Version::V4", "v4-finite-no-flag"),
+        ("CONSTRUCTOR_EQUALITY && version == Version::V4 && cert.prepared", "CONSTRUCTOR_EQUALITY && version == Version::V4", "v4-equality-no-flag"),
+        ("linear4::prepare_equality(&obligation.goal, definitions)?", "obligation.goal", "v4-equality-unprepared-weight"),
+        ("linear4::prepare_equality(", "linear4::prepare_constructor(", "v4-equality-with-constructor"),
+        ("RECORD_SEQUENCES && version == Version::V4 && cert.prepared", "RECORD_SEQUENCES && version == Version::V4", "v4-sequences-no-flag"),
+        ("linear4::prepare_sequences(&obligation.goal, definitions)?", "obligation.goal", "v4-sequences-unprepared-weight"),
+        ("linear4::prepare_sequences(", "linear4::prepare_records(", "v4-sequences-with-records"),
+        ("linear4::prepare_sequences(", "linear4::prepare_equality(", "v4-sequences-with-equality"),
+        ("linear4::prepare_records(&obligation.goal, definitions)?", "obligation.goal", "v4-records-unprepared-weight"),
+        ("linear4::prepare_collections(&obligation.goal, definitions)?", "obligation.goal", "v4-finite-unprepared-weight"),
+        ("linear4::prepare_records(", "linear4::prepare_constructor(", "v4-records-with-constructor"),
+        ("linear4::prepare_collections(", "linear4::prepare_constructor(", "v4-finite-with-constructor"),
+        ("GUARDED_DATA && version == Version::V4 && cert.prepared", "GUARDED_DATA && version == Version::V4", "v4-data-no-flag"),
+        ("linear4::prepare_guarded_data(&obligation.goal, definitions)?", "obligation.goal", "v4-data-unprepared-weight"),
+        ("linear4::prepare_guarded_data(", "linear4::prepare_constructor(", "v4-data-with-constructor"),
+        ("CLOSED_CONSTRUCTOR && version == Version::V4 && cert.prepared", "CLOSED_CONSTRUCTOR && version == Version::V4", "v4-constructor-no-flag"),
+        ("linear4::prepare_constructor(&obligation.goal, definitions)?", "obligation.goal", "v4-constructor-unprepared-weight"),
+        ("linear4::prepare_constructor(", "linear4::prepare_host(", "v4-constructor-with-host"),
+        ("HOST_EQUALITY && version == Version::V4 && cert.prepared", "HOST_EQUALITY && version == Version::V4", "v4-host-no-flag"),
+        ("linear4::prepare_push(&obligation.goal, definitions)?", "obligation.goal", "v4-push-unprepared-weight"),
+        ("linear4::prepare_host(&obligation.goal, definitions)?", "obligation.goal", "v4-host-unprepared-weight"),
+        ("linear4::prepare_push(", "linear4::prepare_contiguous(", "v4-push-with-contiguous"),
+        ("linear4::prepare_host(", "linear4::prepare_push(", "v4-host-with-push"),
+        ("(!halves && !push && !host && !constructor && !data && !records && !finite && !equality && !sequences && cert.profile != version.profile())", "false", "v4-v3"),
+        ("if cert.prepared && version != Version::V4", "if false && cert.prepared && version != Version::V4", "v3-prepared"),
+        ("linear4::prepare_contiguous(&obligation.goal, definitions)?", "obligation.goal", "v4-contiguous-unprepared-weight"),
+        ("linear4::prepare(&obligation.goal, definitions)?", "obligation.goal", "v4-prepare-unprepared-weight"),
         ("cert.encode()? != bytes", "false && cert.encode()? != bytes", "space"),
+        ("cert.base != base", "false && cert.base != base", "v4-contiguous-wrong-base"),
+        ("|| cert.id != obligation.id", "", "v4-prepare-wrong-id"),
         ("cert.goal != g.bundle.goal_names[i].digest", "false && cert.goal != g.bundle.goal_names[i].digest", "wrong-goal"),
         ("goals.len() != cert.components.len()", "false && goals.len() != cert.components.len()", "wrong-group-size"),
         ("branches.iter().zip(&cert.weights)", "branches.iter().zip(&cert.weights).take(1)", "last-weight-false"),

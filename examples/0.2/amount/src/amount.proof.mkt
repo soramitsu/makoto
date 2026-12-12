@@ -6,6 +6,12 @@ pub lemma run_bounds(s: Seq<u8>, n: int)
 {
     if n > 0 {
         run_bounds(s, n - 1);
+        if run(s, n - 1) == n - 1 && is_digit(s[n - 1]) {
+            digits_append(s, 0, n - 1);
+            assert run(s, n) == n;
+        } else {
+            assert run(s, n) == run(s, n - 1);
+        }
     }
 }
 
@@ -27,6 +33,10 @@ pub lemma run_upto(s: Seq<u8>, k: int, n: int)
 {
     if n > 0 {
         run_upto(s, k, n - 1);
+        assert is_digit(s[n - 1]);
+        assert run(s, n) == n;
+    } else {
+        assert run(s, n) == 0;
     }
 }
 
@@ -42,6 +52,36 @@ pub lemma run_after(s: Seq<u8>, k: int, n: int)
     }
 }
 
+/// Dropping the final byte of a nonempty digit string preserves its digits.
+pub lemma digits_prefix(s: Seq<u8>, p: int)
+    requires 1 <= p && p <= s.len() && digits_in(s, 0, p)
+    ensures digits_in(s, 0, p - 1)
+{}
+
+pub lemma digit_member(s: Seq<u8>, lo: int, i: int)
+    requires 0 <= lo && lo <= i && i < s.len()
+    requires digits_in(s, lo, s.len())
+    ensures is_digit(s[i])
+{}
+
+/// A single known non-digit rules out a complete digit suffix.
+pub lemma non_digit_suffix(s: Seq<u8>, lo: int, i: int)
+    requires 0 <= lo && lo <= i && i < s.len() && !is_digit(s[i])
+    ensures !digits_in(s, lo, s.len())
+{
+    if digits_in(s, lo, s.len()) {
+        digit_member(s, lo, i);
+    }
+}
+
+/// Extend a verified digit prefix by one decimal byte.
+pub lemma digits_append(s: Seq<u8>, lo: int, i: int)
+    requires 0 <= lo && lo <= i && i < s.len() && digits_in(s, lo, i)
+    requires is_digit(s[i])
+    ensures digits_in(s, lo, i + 1)
+    ensures dec(s, lo, i + 1) == dec(s, lo, i) * 10 + (s[i] - 48)
+{}
+
 /// A longer digit prefix has a value at least as large.
 pub lemma dec_monotone(s: Seq<u8>, j: int, p: int)
     requires 0 <= j && j <= p && p <= s.len() && digits_in(s, 0, p)
@@ -49,8 +89,11 @@ pub lemma dec_monotone(s: Seq<u8>, j: int, p: int)
     decreases p - j
 {
     if j < p {
+        digits_prefix(s, p);
         dec_monotone(s, j, p - 1);
         dec_nonneg(s, 0, p - 1);
+        digits_append(s, 0, p - 1);
+        assert dec(s, 0, p - 1) <= dec(s, 0, p);
     }
 }
 
@@ -102,6 +145,8 @@ pub lemma overflow_not_accepted(s: Seq<u8>, j: int)
         dec_monotone(s, j, p);
         dec_nonneg(s, p + 1, s.len());
         assert dec(s, 0, p) * 100 > 340282366920938463463374607431768211455;
+        assert amount(s) >= dec(s, 0, p) * 100;
+        assert !accepted(s);
     }
 }
 
@@ -143,6 +188,24 @@ pub lemma units_width(n: int)
     assert width(3402823669209384634633746074317682114) == 37;
 }
 
+/// Integer division discards exactly the last digit of a decimal prefix.
+pub lemma digit_quotient(q: int, d: int)
+    requires 0 <= q && 0 <= d && d < 10
+    ensures (10 * q + d) / 10 == q
+{}
+
+pub lemma dec_step(s: Seq<u8>, p: int)
+    requires 1 <= p && p <= s.len() && digits_in(s, 0, p)
+    ensures dec(s, 0, p) == dec(s, 0, p - 1) * 10 + (s[p - 1] - 48)
+    ensures dec(s, 0, p) / 10 == dec(s, 0, p - 1)
+    ensures dec(s, 0, p) >= 0
+{
+    digits_prefix(s, p);
+    dec_nonneg(s, 0, p - 1);
+    digits_append(s, 0, p - 1);
+    digit_quotient(dec(s, 0, p - 1), s[p - 1] - 48);
+}
+
 /// Without a leading zero, a digit string of length `p` has exactly `p` digits of value.
 pub lemma dec_width(s: Seq<u8>, p: int)
     requires 1 <= p && p <= s.len() && digits_in(s, 0, p) && (p == 1 || s[0] != 48)
@@ -151,11 +214,17 @@ pub lemma dec_width(s: Seq<u8>, p: int)
     ensures s[0] != 48 ==> dec(s, 0, p) >= 1
     decreases p
 {
+    dec_step(s, p);
+    width_step(dec(s, 0, p));
     if p >= 2 {
+        digits_prefix(s, p);
         dec_width(s, p - 1);
-        dec_nonneg(s, 0, p - 1);
-        width_step(dec(s, 0, p));
-        assert dec(s, 0, p) / 10 == dec(s, 0, p - 1);
+        assert dec(s, 0, p - 1) >= 1;
+        assert dec(s, 0, p) >= 10;
+        assert width(dec(s, 0, p)) == p;
+    } else {
+        assert dec(s, 0, p) == s[0] - 48;
+        assert width(dec(s, 0, p)) == 1;
     }
 }
 
@@ -167,13 +236,56 @@ pub lemma dec_unique(s: Seq<u8>, t: Seq<u8>, p: int)
     decreases p
 {
     if p > 0 {
+        digits_prefix(s, p);
+        digits_prefix(t, p);
         dec_nonneg(s, 0, p - 1);
         dec_nonneg(t, 0, p - 1);
-        assert s[p - 1] == t[p - 1];
+        dec_step(s, p);
+        dec_step(t, p);
         assert dec(s, 0, p - 1) == dec(t, 0, p - 1);
+        assert s[p - 1] == t[p - 1];
         dec_unique(s, t, p - 1);
     }
 }
+
+/// Decode the two decimal places of a canonical string.
+pub lemma cents_pair(s: Seq<u8>, lo: int)
+    requires 0 <= lo && lo + 2 == s.len() && digits_in(s, lo, s.len())
+    ensures is_digit(s[lo]) && is_digit(s[lo + 1])
+    ensures dec(s, lo, s.len()) == (s[lo] - 48) * 10 + (s[lo + 1] - 48)
+    ensures 0 <= dec(s, lo, s.len()) && dec(s, lo, s.len()) < 100
+{
+    assert is_digit(s[lo]);
+    assert is_digit(s[lo + 1]);
+    digits_append(s, lo, lo);
+    digits_append(s, lo, lo + 1);
+}
+
+pub lemma split_cents(units: int, cents: int)
+    requires 0 <= units && 0 <= cents && cents < 100
+    ensures (units * 100 + cents) / 100 == units
+{}
+
+pub lemma canonical_parts(s: Seq<u8>, p: int)
+    requires canonical(s) && p == run(s, s.len())
+    ensures 1 <= p && p + 3 == s.len()
+    ensures s[p] == 46
+    ensures is_digit(s[p + 1]) && is_digit(s[p + 2])
+    ensures dec(s, 0, p) == amount(s) / 100
+    ensures amount(s) == dec(s, 0, p) * 100 + (s[p + 1] - 48) * 10 + (s[p + 2] - 48)
+{
+    run_bounds(s, s.len());
+    dec_nonneg(s, 0, p);
+    cents_pair(s, p + 1);
+    split_cents(dec(s, 0, p), dec(s, p + 1, s.len()));
+    assert amount(s) == dec(s, 0, p) * 100 + dec(s, p + 1, s.len());
+}
+
+pub lemma cents_unique(a: int, b: int, c: int, d: int)
+    requires 48 <= b && b <= 57 && 48 <= d && d <= 57
+    requires 10 * a + b == 10 * c + d
+    ensures a == c && b == d
+{}
 
 /// Format then parse is the identity on minor units: `format` writes a canonical string
 /// with amount `m`, and clause 1 of `parse` parses it to `m`. Parse then format is the
@@ -188,10 +300,67 @@ pub lemma canonical_unique(s: Seq<u8>, t: Seq<u8>)
     run_bounds(t, t.len());
     dec_width(s, ps);
     dec_width(t, pt);
+    canonical_parts(s, ps);
+    canonical_parts(t, pt);
     // Both have exactly two decimals, worth less than 100: the integer parts are equal.
     assert dec(s, 0, ps) == amount(s) / 100 && dec(t, 0, pt) == amount(t) / 100;
     assert ps == pt;
     dec_unique(s, t, ps);
+    cents_unique(s[ps + 1] as int, s[ps + 2] as int, t[pt + 1] as int, t[pt + 2] as int);
     assert s[ps + 1] == t[pt + 1] && s[ps + 2] == t[pt + 2];
-    assert forall |i in 0..s.len()| s[i] == t[i];
+    assert forall |i in 0..s.len()| s[i] == t[i] by {
+        if i < ps {
+            assert s[i] == t[i];
+        } else if i == ps {
+            assert s[i] == t[i];
+        } else if i == ps + 1 {
+            assert s[i] == t[i];
+        } else {
+            assert i == ps + 2;
+        }
+    };
+}
+
+/// Two equal-length buffers that agree from k have the same tail.
+pub lemma suffix_agree(a: Seq<u8>, b: Seq<u8>, k: int)
+    requires 0 <= k && k <= a.len() && a.len() == b.len()
+    requires forall |i in k..a.len()| a[i] == b[i]
+    ensures a.subrange(k, a.len()) == b.subrange(k, a.len())
+{
+}
+
+/// A prefix copied from the integer field retains digits and its unpadded leading byte.
+pub lemma same_integer(s: Seq<u8>, t: Seq<u8>, p: int)
+    requires 1 <= p && p <= s.len() && p <= t.len()
+    requires digits_in(t, 0, p) && (p == 1 || t[0] != 48)
+    requires forall |i in 0..p| s[i] == t[i]
+    ensures digits_in(s, 0, p)
+    ensures p == 1 || s[0] != 48
+{
+    assert forall |i in 0..p| is_digit(s[i]) by {
+        assert s[i] == t[i];
+        assert is_digit(t[i]);
+    };
+    assert s[0] == t[0];
+}
+
+/// The decimal point and the two written digits complete an unpadded integer.
+pub lemma finish_amount(s: Seq<u8>, p: int, m: int, units: int, cents: int)
+    requires 1 <= p && p + 3 == s.len() && run(s, s.len()) == p
+    requires (p == 1 || s[0] != 48) && s[p] == 46
+    requires dec(s, 0, p) == units
+    requires 0 < m && m <= 340282366920938463463374607431768211455
+    requires 0 <= cents && cents < 100 && units * 100 + cents == m
+    requires s[p + 1] == 48 + cents / 10 && s[p + 2] == 48 + cents % 10
+    ensures canonical(s)
+    ensures amount(s) == m
+{
+    digits_append(s, p + 1, p + 1);
+    digits_append(s, p + 1, p + 2);
+    assert digits_in(s, p + 1, s.len());
+    cents_pair(s, p + 1);
+    assert dec(s, p + 1, s.len()) == cents;
+    assert well_formed(s);
+    assert amount(s) == dec(s, 0, p) * 100 + dec(s, p + 1, s.len());
+    assert amount(s) == m;
 }

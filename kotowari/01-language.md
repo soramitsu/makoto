@@ -93,7 +93,7 @@ SpecFn      ::= 'spec' 'fn' Ident '(' Params? ')' '->' Type SpecFnClause* SpecBl
 Lemma       ::= 'lemma' Ident '(' Params? ')' LemmaClause* ProofBlock
 Axiom       ::= 'axiom' Ident '(' Params? ')' AxiomClause* ';'
 Example     ::= 'example' Path '(' ( ExArg ( ',' ExArg )* ','? )? ')'
-                ( ( '==' | '!=' ) SpecExpr )? ';'
+                ( ( 'admits' | 'forbids' | '==' | '!=' ) SpecExpr )? ';'
 ExArg       ::= SpecExpr ( '=>' SpecExpr )?         -- `before => after` for a &mut parameter
 Params      ::= Param ( ',' Param )* ','?
 Param       ::= 'ghost'? Ident ':' Type
@@ -807,6 +807,8 @@ ch. 03 §6, and its obligations are in ch. 04 §9.
 
 ```ebnf
 Item        +=  Attr* 'pub'? ( Trait | Impl ) | Attr* 'pub'? 'partial' Fn
+Use         +=  'use' 'std' '::' Ident '::' Ident ';'
+Path        +=  'std' '::' Ident '::' Ident
 Generics    ::= '<' GParam ( ',' GParam )* ','? '>'
 GParam      ::= Ident ( ':' Bound ( '+' Bound )* )?
               | 'const' Ident ':' 'usize'
@@ -865,6 +867,13 @@ ClosureParam::= Ident ( ':' Type )?
 Arg         +=  '&' 'mut'? Expr '[' Expr? '..' Expr? ']'                 -- subslice borrow
 ```
 
+The `std::` qualifier names a module of the toolchain library (ch. 05 §11.4).
+`use std::name;` imports that module and `use std::name::item;` imports one
+of its public items. The qualified path `std::name::item` addresses the same
+definition as `name::item`. Both forms obey the visibility and spec-file rules
+of §7. A package or path dependency cannot supply a module under this qualifier.
+Package modules remain flat.
+
 `Call` now also admits a local or parameter of function type in callee position. Struct
 expressions accept the functional update `S { a: e, ..base }`. Spec contexts also accept
 `v@` for the `Seq` view of an array, slice or `Vec`, and `m@` for the `Map` view of a map
@@ -917,7 +926,11 @@ may refine any executable type (ch. 02 §11.4).
 - `e?` requires `e: Result<T, E1>` in a function returning `Result<U, E2>`, or
   `e: Option<T>` in a function returning `Option<U>`. On `Ok(x)` it yields `x`. On
   `Err(y)` it returns `Err(<E2 as From<E1>>::from(y))`. `std` provides the reflexive
-  `From` impl. On `None` it returns `None`.
+  `From` impl. On `None` it returns `None`. An outermost `?` preserves the call
+  position of §6.3. For example, `let n = read(&mut buf)?;` finishes the call
+  and writes back `buf` before branching. The early return must consume every
+  live linear value. A call nested in a larger expression retains the usual
+  restrictions on exclusive loans.
 
 ### 8.5 Methods, `impl`, generics and traits
 
@@ -926,6 +939,13 @@ may refine any executable type (ch. 02 §11.4).
   resolves inherent methods first, then methods of traits in scope, and auto-borrows the
   receiver as the method declares. The receiver borrow is a loan of the argument list
   (§4.3, §8.10).
+- A nonempty inherent `impl T { … }` in a module's `.spec.mkt` file can
+  declare executable method contracts with bodyless `fn` declarations.
+  The matching methods in the `.mkt` file supply the bodies. Pairing uses
+  the receiver type and method name and checks both signatures. The same
+  specification block can define `spec fn view(&self) -> V` with its
+  logical body (ch. 02 §11.1). A trait implementation stays in the
+  `.mkt` file.
 - **Generics.** Functions, structs, enums, type aliases, traits and impls take type
   parameters, and `const N: usize` parameters for array lengths. Every use is
   monomorphised (D-166). Type arguments are inferred from argument and expected types
@@ -1026,7 +1046,11 @@ may refine any executable type (ch. 02 §11.4).
   consumed explicitly: moved into a call, constructor, return or `Spawn`. Reaching the end
   of their scope, being overwritten, or being left behind on one branch is an error
   (`E0665`). `std`'s OS handle types are linear, and their consuming operation is
-  `close`. `Vec<T>` and the other `std` collections require affine `T`.
+  `close`. Within the defining module of a single-field `#[linear]` struct,
+  `let Wrapper { field } = owner;` consumes the whole owned wrapper and binds
+  its field. This requires a direct binding of the sole field. Borrowed places
+  remain borrowed. Omitting a field cannot consume the wrapper.
+  `Vec<T>` and the other `std` collections require affine `T`.
 - `mem_replace(&mut p, x) -> T` and `mem_swap(&mut a, &mut b)` move values out of and into
   places that cannot be moved from directly, such as fields, elements and payloads.
 
@@ -1046,6 +1070,8 @@ trusted contracts are in `std::intrinsics` (D-181). `cap(v)` is the capacity vie
 | `vec_extend_from_slice<T: Copy>(v: &mut Vec<T>, s: &[T])` | — | requires `len + s.len() ≤ cap` |
 | `vec_reverse<T>(v: &mut [T])` | — | reversed |
 | `vec_capacity<T>(v: &Vec<T>) -> usize` | — | `= cap(v)` |
+| `vec_env_copy(data: &mut Vec<u8>) -> i64` | `env` | Returns the image size or a negative error. Replaces the contents only if the complete image fits in existing capacity. |
+| `env_lookup(data: &[u8], name: &[u8], out: &mut [u8]) -> i64` | — | Returns at least −22. Only complete NUL-terminated records participate in the lookup (§8.11). |
 | `slice_swap<T>(s: &mut [T], i: usize, j: usize)` | — | requires `i, j < len` |
 | `box_try_new<T>(x: T) -> Option<Box<T>>` | `alloc` | `Some(b)` with `*b = x`, or `None` (`x` dropped) |
 | `shared_try_new<T>(x: T) -> Option<Shared<T>>` | `alloc` | as for `Box` |
@@ -1106,6 +1132,19 @@ operation, existing and new, to its effect:
 | `net` | `os_connect`, `os_tls_connect`, `os_tls_verified`, `os_tls_peer_der`, and the operations below |
 | none | `os_wipe`; the crypto operations (contracts with uninterpreted results, D-181) |
 
+**Environment snapshots.** With `use std::env;`, `env::snapshot() -> Result<env::Snapshot, AllocError>`
+requires `env` and `alloc`. It captures an owned, read-only environment. Failure to
+size, reserve or copy the entire image returns `Err`. A successful capture can be
+empty. No reference into the process environment escapes.
+
+`Snapshot::get(&self, name: &[u8], out: &mut [u8]) -> i64` needs no host effect.
+It selects the first complete record whose name matches byte for byte. It returns
+the full value length, copies the prefix that fits in `out` without a terminator
+and preserves the remaining bytes. An empty value returns zero. A missing name
+returns −2. An empty name or a name containing NUL or `=` returns −22. Both
+errors leave `out` unchanged. Only the captured bytes and the name determine the
+return value, even for an empty output slice. Separate captures may differ.
+
 New `net` operations. Every one returns `i64`, negative on error. `deadline_ms` is an
 absolute `os_steady_ms` value, and `u64::MAX` means no deadline. A blocking operation
 suspends only the calling task.
@@ -1121,6 +1160,15 @@ suspends only the calling task.
 | `os_net_close(handle)` | 0. The handle is invalid afterwards |
 | `os_tls_client(handle, host: &[u8], n: usize, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64)` | 0 after a TLS 1.3 handshake that verifies the peer's chain against `ca_pem` (the default store of §6.4 when empty) and its DNS name or IP address, presenting the client certificate chain and key when `cert_pem` is non-empty, and offering the ALPN wire-format list `alpn`. Failure closes the socket |
 | `os_tls_alpn(handle, out: &mut [u8])` | Length of the selected ALPN protocol, 0 for none |
+
+The `std::net` module provides a linear `TcpStream` with a private descriptor.
+`connect(host: &[u8], port: u16, timeout_ms: u32)` returns `Result<TcpStream, i64>`.
+`recv(&self, out: &mut [u8], deadline_ms: u64)` returns `Result<usize, i64>`.
+The method reads the descriptor and writes into the caller's exclusive output
+window. Its shared receiver allows a by-value parameter to receive without
+rebinding it as mutable (§4.4). Both operations propagate negative host statuses
+as errors. `close(self) -> i64` consumes the stream and returns the host status.
+All three operations require `net`.
 
 `os_recv` and `os_send` work on TCP and TLS handles alike. `os_read`, `os_write` and
 `os_sync` take file handles only in 0.2. Handles of every kind are generation-tagged, are

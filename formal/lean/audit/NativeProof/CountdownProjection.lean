@@ -46,6 +46,11 @@ inductive Core where
   | conditional (test yes no : Core)
   | letv (id fresh : Nat) (ranged : Bool) (rhs body : Core)
   | quantified (binders : List (Nat × Nat × Option (Core × Core))) (body : Core)
+  | mapEmpty | setEmpty
+  | mapDom (m : Core) | setLen (s : Core)
+  | mapRemove (m k : Core) | mapGet (m k : Core)
+  | setInsert (s k : Core) | setRemove (s k : Core) | setContains (s k : Core)
+  | mapInsert (m k v : Core)
   | unsupportedMatch
 
 abbrev Env := List (Nat × Nat)
@@ -79,6 +84,15 @@ def project (names : Names) (params : Env) : Nat → Env → Core → Option Log
     | .opaqueOne x => return .builtin [← sub x]
     | .binary a b => return .binary (← sub a) (← sub b)
     | .children xs => return .builtin (← xs.mapM sub)
+    -- No arithmetic interpretation, even for the cardinality of a set.
+    -- The only output is a single opaque node retaining all child traces.
+    | .mapEmpty | .setEmpty => return .builtin []
+    | .mapDom x | .setLen x => return .builtin (keep Source.collectionUnary [← sub x])
+    | .mapRemove m k | .mapGet m k | .setInsert m k | .setRemove m k | .setContains m k =>
+      return .builtin (keep Source.collectionBase [← sub m] ++ keep Source.collectionKey [← sub k])
+    | .mapInsert m k v =>
+      return .builtin (keep Source.insertBase [← sub m] ++ keep Source.insertKey [← sub k] ++
+        keep Source.insertValue [← sub v])
     | .call id xs =>
       let name ← names id
       return .spec name (keep Source.arguments (← xs.mapM sub))
@@ -118,6 +132,11 @@ def observed (names : Names) (params : Env) : Nat → Env → Core → Option Tr
     | .unary x | .opaqueOne x => return .children [← sub x]
     | .binary a b => return .children [← sub a,← sub b]
     | .children xs => return .children (← xs.mapM sub)
+    | .mapEmpty | .setEmpty => return .children []
+    | .mapDom x | .setLen x => return .children [← sub x]
+    | .mapRemove m k | .mapGet m k | .setInsert m k | .setRemove m k | .setContains m k =>
+      return .children [← sub m, ← sub k]
+    | .mapInsert m k v => return .children [← sub m, ← sub k, ← sub v]
     | .call id xs => return .call (← names id) (← xs.mapM sub)
     | .conditional g a b => return .conditional (← sub g) (← sub a) (← sub b)
     | .letv id fresh _ rhs b =>
@@ -190,6 +209,19 @@ theorem projection_exact (names : Names) (params : Env) (fuel : Nat) (env : Env)
     | binary a b =>
       cases ha : project names params n env a <;> cases hb : project names params n env b <;>
         simp_all [project,observed,view] <;> subst out <;> rfl
+    | mapEmpty | setEmpty => simp [project] at ok; subst out; rfl
+    | mapDom x | setLen x =>
+      cases h : project names params n env x <;>
+        simp_all [project,observed,view,views,keep,Source.collectionUnary] <;> subst out <;> rfl
+    | mapRemove m k | mapGet m k | setInsert m k | setRemove m k | setContains m k =>
+      cases hm : project names params n env m <;> cases hk : project names params n env k <;>
+        simp_all [project,observed,view,views,keep,Source.collectionBase,Source.collectionKey] <;>
+        subst out <;> rfl
+    | mapInsert m k v =>
+      cases hm : project names params n env m <;> cases hk : project names params n env k <;>
+        cases hv : project names params n env v <;>
+        simp_all [project,observed,view,views,keep,Source.insertBase,Source.insertKey,Source.insertValue] <;>
+        subst out <;> rfl
     | children xs | call id xs =>
       first | cases name : names id <;> simp [project,name] at ok | skip
       all_goals cases h : xs.mapM (project names params n env) with

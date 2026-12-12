@@ -1162,6 +1162,30 @@ impl DefinitionBodies {
         None
     }
 
+    /// The sufficient predicate claim can also occur under its defining
+    /// equivalence. Opening the claim must not place its identity in scope
+    /// over the quantifier in that earlier equation. Preserve every outer
+    /// variable and accept only a structurally alpha-equivalent copy.
+    pub fn separate_predicate_claim(&self, goal: &Goal) -> Option<Term> {
+        if !goal.hyps.iter().any(|h| {
+            matches!(&h.term, Term::Infix(Op::Iff, _, rhs) if **rhs == goal.claim)
+        }) {
+            return None;
+        }
+        let outer: BTreeSet<_> = goal.binders.iter().map(|b| b.bv.id).collect();
+        if outer.len() != goal.binders.len() {
+            return None;
+        }
+        let copy = Substitute {
+            locals: BTreeSet::new(),
+            env: outer.iter().map(|&id| (id, Term::Var(id))).collect(),
+            fuel: &mut Fuel(4096),
+            outer: &outer,
+            forbidden: BTreeSet::new(),
+        }.copy(&goal.claim, 0).ok()?;
+        (copy != goal.claim && same_formula(&goal.claim, &copy)).then_some(copy)
+    }
+
     /// Capture-avoiding instantiation at a same-carrier, scoped variable.
     pub fn instantiate_scoped(
         &self,

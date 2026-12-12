@@ -5,6 +5,7 @@ use kvstore::get;
 use kvstore::new;
 use kvstore::put;
 use kvstore::undo;
+use kvstore::view;
 
 /// Prints the value of `key`, or `-` when absent or when the copy cannot be allocated.
 fn show(s: &kvstore::Store, key: &str) -> usize
@@ -48,11 +49,12 @@ fn put_then_get_returns_the_value()
     uses alloc
 {
     let mut s = new();
-    match put(&mut s, "k", b"v") {
+    let inserted = put(&mut s, "k", b"v");
+    match inserted {
         Ok(_) => {
             match get(&s, "k") {
                 Ok(r) => {
-                    assert r == Some([118]);
+                    assert match r { Some(v) => v@ == [118], None => false, };
                 }
                 Err(_) => {}
             }
@@ -67,16 +69,30 @@ fn undo_restores_the_previous_view()
 {
     let mut s = new();
     let first = put(&mut s, "k", b"1");
-    match put(&mut s, "k", b"2") {
+    let second = put(&mut s, "k", b"2");
+    match second {
         Ok(_) => {
-            match undo(&mut s) {
+            let restored = undo(&mut s);
+            match restored {
                 Ok(done) => {
                     assert done;
+                    assert match first {
+                        Ok(_) => view(s).get(b"k") == Some(b"1"@),
+                        Err(_) => !view(s).contains_key(b"k"),
+                    };
                 }
-                Err(_) => {}
+                Err(_) => {
+                    // A failed restore leaves the second value in place.
+                    assert view(s).get(b"k") == Some(b"2"@);
+                }
             }
         }
-        Err(_) => {}
+        Err(_) => {
+            assert match first {
+                Ok(_) => view(s).get(b"k") == Some(b"1"@),
+                Err(_) => !view(s).contains_key(b"k"),
+            };
+        }
     }
 }
 
@@ -85,7 +101,8 @@ fn delete_of_an_absent_key_reports_false()
     uses alloc
 {
     let mut s = new();
-    match delete(&mut s, "nothing") {
+    let removed = delete(&mut s, "nothing");
+    match removed {
         Ok(was) => {
             assert !was;
         }

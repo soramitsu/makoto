@@ -14,17 +14,30 @@ def bounds : Word → Int × Int
   | .i16 => (-32768, 32767)
   | .i32 => (-2147483648, 2147483647)
   | .i64 => (-9223372036854775808, 9223372036854775807)
+  | .u128 => (0, 340282366920938463463374607431768211455)
+  | .i128 => (-170141183460469231731687303715884105728, 170141183460469231731687303715884105727)
 
-def implicitDomain : {α : Type} → Shape α → α → Prop
+-- The result of Ukehi's wide_slices(p) is an explicit input.
+def implicitDomain (wide : Bool) : {α : Type} → Shape α → α → Prop
   | _, .unrestricted _, _ => True
   | _, .natural, x => 0 ≤ x
   | _, .machine w, x => (bounds w).1 ≤ x ∧ x ≤ (bounds w).2
-  | _, .refined base p, x => implicitDomain base x ∧ p x
-  | _, @Shape.array _ _ elem n, xs => len xs = n ∧ ∀ i : Int, 0 ≤ i → i < (n : Int) → implicitDomain elem (get xs i)
-  | _, @Shape.slice _ _ elem, xs => 0 ≤ len xs ∧ len xs ≤ (if isWord elem .u8 then 67108864 else 65535 : Nat) ∧
-      ∀ i : Int, 0 ≤ i → i < len xs → implicitDomain elem (get xs i)
-  | _, @Shape.seq _ _ elem, xs => ∀ i : Int, 0 ≤ i → i < len xs → implicitDomain elem (get xs i)
-  | _, .option elem, x => ∀ y, x = some y → implicitDomain elem y
-  | _, .field project elem rest, x => implicitDomain elem (project x) ∧ implicitDomain rest x
+  | _, .refined base p, x => implicitDomain wide base x ∧ p x
+  | _, @Shape.array _ _ elem n, xs => len xs = n ∧ ∀ i : Int, 0 ≤ i → i < (n : Int) → implicitDomain wide elem (get xs i)
+  | _, @Shape.slice _ _ elem, xs => 0 ≤ len xs ∧
+      len xs ≤ (if wide then 18446744073709551615 else if isWord elem .u8 then 67108864 else 65535 : Nat) ∧
+      ∀ i : Int, 0 ≤ i → i < len xs → implicitDomain wide elem (get xs i)
+  | _, @Shape.seq _ _ elem, xs => ∀ i : Int, 0 ≤ i → i < len xs → implicitDomain wide elem (get xs i)
+  | _, .map key value, m => Makoto.V2.Set.finite (Makoto.V2.Map.dom m) ∧
+      ∀ k v, Makoto.V2.Map.get m k = some v → implicitDomain wide key k ∧ implicitDomain wide value v
+  | _, .set elem, s => Makoto.V2.Set.finite s ∧
+      ∀ x, Makoto.V2.Set.contains s x = true → implicitDomain wide elem x
+  | _, .option elem, x => ∀ y, x = some y → implicitDomain wide elem y
+  | _, .field project elem rest, x => implicitDomain wide elem (project x) ∧ implicitDomain wide rest x
+  | _, .erased elem, x => implicitDomain wide elem x
+  | _, @Shape.vector _ _ elem, v => len v.elems ≤ Makoto.V2.cap v ∧ Makoto.V2.cap v ≤ 18446744073709551615 ∧
+      ∀ i : Int, 0 ≤ i → i < len v.elems → implicitDomain wide elem (get v.elems i)
+  | _, .payload active project elem rest, x =>
+      (active x → implicitDomain wide elem (project x)) ∧ implicitDomain wide rest x
 
 end NativeProof.WellFormedSource

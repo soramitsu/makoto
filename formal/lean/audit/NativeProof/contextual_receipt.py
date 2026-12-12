@@ -163,7 +163,7 @@ run_cmd checkNativeProofAxioms `false_negated_statement
 private def site : Site := {site}
 private def expected : Expected := {e}
 private def data : Bytes := {mixed.dag.arr(map(str,data))}
-private def cert : Cert := ⟨expected,.contextual,[],[],[],[[1]]⟩
+private def cert : Cert := ⟨expected,.contextual,[],[],[],[[1]],false⟩
 private theorem decoded : EvidenceRead.read data = some cert :=
   EvidenceRoundtrip.read_canonical cert data (by decide) (by decide) (by decide +kernel)
 theorem observed : verify site expected data = some () := by

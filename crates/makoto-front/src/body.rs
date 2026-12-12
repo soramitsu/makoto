@@ -55,11 +55,11 @@ pub(crate) struct LoopCx {
 #[derive(Clone, Debug)]
 pub(crate) enum Kind {
     /// An executable function: its index, result type and declared effects.
-    Fn { ret: Ty, effects: Vec<Effect> },
+    Fn { ret: Ty, effects: Vec<Effect>, partial: bool },
     SpecFn,
     Lemma,
     /// A refinement predicate; `self` has the given type.
-    Pred { self_ty: Ty },
+    Pred { self_ty: Ty, binder: Option<String> },
     /// An example: closed expressions.
     Example,
 }
@@ -94,6 +94,7 @@ pub(crate) struct ItemCx<'e, 'a> {
     pub locals: Vec<LocalDecl>,
     pub nparams: usize,
     pub modes: Vec<ParamMode>,
+    pub utf8_params: BTreeSet<LocalId>,
     shadows: BTreeMap<String, u32>,
     temps: u32,
     next_bound: u32,
@@ -105,6 +106,8 @@ pub(crate) struct ItemCx<'e, 'a> {
     pub log: Vec<Access>,
     /// Effects charged by the calls of a function body.
     pub charged: BTreeSet<Effect>,
+    /// Present while elaborating the body that runs inside a mutex.
+    pub lock_call: Option<Span>,
     /// [0.2] In-place bindings, referred to by `Var::Alias`.
     pub aliases: Vec<Alias>,
     /// [0.2] Enclosing loops, innermost last.
@@ -132,6 +135,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             locals: Vec::new(),
             nparams: 0,
             modes: Vec::new(),
+            utf8_params: BTreeSet::new(),
             shadows: BTreeMap::new(),
             temps: 0,
             next_bound: 0,
@@ -140,12 +144,17 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             reachable: true,
             log: Vec::new(),
             charged: BTreeSet::new(),
+            lock_call: None,
             aliases: Vec::new(),
             loops: Vec::new(),
             loop_lent: Vec::new(),
             paths: BTreeMap::new(),
             index_reads: BTreeSet::new(),
         }
+    }
+
+    pub fn is_partial(&self) -> bool {
+        matches!(self.kind, Kind::Fn { partial: true, .. })
     }
 
     pub fn err(&mut self, code: &str, span: Span, msg: impl Into<String>) {
@@ -315,11 +324,15 @@ pub(crate) fn resolve_value(env: &mut Env, cx: Ctx, p: &ast::Path) -> R<ValueDef
             };
         }
     } else if env.lookup_local_ns(cx.module, &p.name.name).is_none() {
-        if let Some(i) = crate::env::intrinsic_by_name(&p.name.name) {
+        if let Some(i) = crate::env::intrinsic_by_name(&p.name.name, env.v02()) {
             return Ok(ValueDef::Intrinsic(i));
         }
     }
     Ok(match env.resolve_item(cx, p)? {
+        Def::Trait(_) => {
+            env.err(codes::WRONG_KIND, p.span, "a trait is not a value");
+            return Err(());
+        }
         Def::Fn(i) => ValueDef::Fn(i),
         Def::SpecFn(i) => ValueDef::SpecFn(i),
         Def::Lemma(i) => ValueDef::Lemma(i),
@@ -339,37 +352,58 @@ fn resolve_assoc(env: &mut Env, cx: Ctx, prefix: &ast::Ident, name: &ast::Ident)
                 return Err(());
             }
         }
+    } else if let Some(i) = IntTy::from_name_02(&prefix.name) {
+        Ty::Int(i)
     } else {
         let tp = ast::Path { prefix: None, name: prefix.clone(), span: prefix.span };
-        let def = env.resolve_item(cx, &tp)?;
-        let Def::Type(idx) = def else {
-            let n = env.def_name(def);
-            env.err(codes::WRONG_KIND, prefix.span, format!("`{n}` is not a type"));
-            return Err(());
-        };
-        env.type_of_def(idx, prefix.span)?
+        if let Some(t) = env.type_argument(cx, &tp) {
+            t?
+        } else {
+            let def = env.resolve_item(cx, &tp)?;
+            let Def::Type(idx) = def else {
+                let n = env.def_name(def);
+                env.err(codes::WRONG_KIND, prefix.span, format!("`{n}` is not a type"));
+                return Err(());
+            };
+            env.type_of_def(idx, prefix.span)?
+        }
     };
-    let id = match &t {
+    let id = match &env.strip(&t) {
         Ty::Enum(id) => {
+            if env.user_type(*id).is_some_and(|i| env.types[i].name.starts_with("{fn#")) && !prefix.name.starts_with("{fn#") {
+                env.err(codes::UNKNOWN_MEMBER, name.span, "a function type has no source-visible variants");
+                return Err(());
+            }
             if let Some(i) = env.enum_variants(*id).iter().position(|v| *v == name.name) {
                 return Ok(ValueDef::Variant(*id, i as u32));
             }
-            *id
+            crate::traits::Receiver::Nominal(*id)
         }
-        Ty::Struct(id) => *id,
+        Ty::Struct(id) => crate::traits::Receiver::Nominal(*id),
+        Ty::Int(i) => crate::traits::Receiver::Int(*i),
         _ => {
             let n = env.ty_str(&t);
             env.err(codes::WRONG_KIND, prefix.span, format!("`{n}` has no variants or associated functions"));
             return Err(());
         }
     };
-    let Some(fi) = env.methods.get(&(id, name.name.clone())).copied() else {
+    if !matches!(id, crate::traits::Receiver::Nominal(i) if env.methods.contains_key(&(i, name.name.clone()))) {
+        if let Some(logic) = env.resolve_associated_logic(cx, id, name)? {
+            return Ok(logic);
+        }
+    }
+    let Some(fi) = env.resolve_method(cx, id, name)? else {
+        if let Some(i) = IntTy::from_name_02(&prefix.name) {
+            env.err(makoto_syntax::codes::Unsupported::Methods.code(), name.span,
+                format!("not yet supported by this 0.2 front end: `{i}::{}` has no visible implementation", name.name));
+            return Err(());
+        }
         let n = env.ty_str(&t);
         let what = if matches!(t, Ty::Enum(_)) { "variant or associated function" } else { "associated function" };
         env.err(codes::METHOD_NOT_FOUND, name.span, format!("`{n}` has no {what} `{}`", name.name));
         return Err(());
     };
-    if env.fns[fi].module != cx.module && !env.fns[fi].head().0.item.vis.is_pub() {
+    if env.fns[fi].module != cx.module && !env.def_public(Def::Fn(fi)) {
         env.err(codes::PRIVATE_ITEM, name.span, format!("`{}` is private to its module", name.name));
         return Err(());
     }

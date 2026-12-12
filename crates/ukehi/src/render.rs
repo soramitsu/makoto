@@ -3,10 +3,12 @@
 
 use crate::names::{self, shape, R};
 use crate::term::*;
-use makoto_base::{Diagnostic, Span};
+use makoto_base::Span;
 use makoto_core::*;
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) mod recursive;
 
 // -------------------------------------------------------------------------------------------
 // Types
@@ -33,13 +35,14 @@ pub(crate) fn refine_def(p: &Program, id: TypeId, span: Span) -> R<&RefineDef> {
 }
 
 fn named(p: &Program, id: TypeId, span: Span) -> R<Carrier> {
-    let n = match p.types.get(id.index()) {
-        Some(t) => t.name(),
-        None => return Err(shape(span, format!("type #{} does not exist", id.0))),
+    let (n, origin) = match p.types.get(id.index()) {
+        Some(TypeDef::Struct(s)) => (&s.name, s.origin),
+        Some(TypeDef::Enum(e)) => (&e.name, e.origin),
+        _ => return Err(shape(span, format!("type #{} is not a struct or enum", id.0))),
     };
     Ok(Carrier::Named {
         module: names::ident(&n.module, "module", span)?.to_string(),
-        name: names::ident(&n.name, "type", span)?.to_string(),
+        name: names::type_component(&n.name, origin, span)?,
     })
 }
 
@@ -57,16 +60,26 @@ pub(crate) fn carrier(p: &Program, t: &Ty, span: Span) -> R<Carrier> {
         // the cell and task handles carry no logical content.
         Ty::Box(e) | Ty::Shared(e) => carrier(p, e, span)?,
         Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => Carrier::Unit,
-        Ty::Vec(_) | Ty::MathMap(..) | Ty::MathSet(_) => return Err(not_encoded(p, t, span)),
+        Ty::Vec(e) => Carrier::Vector(Box::new(carrier(p, e, span)?)),
+        Ty::MathMap(k, v) => Carrier::Map(Box::new(carrier(p, k, span)?), Box::new(carrier(p, v, span)?)),
+        Ty::MathSet(el) => Carrier::Set(Box::new(carrier(p, el, span)?)),
     })
 }
 
-/// [0.2] The refusal for the types whose A1 §11.1 carrier this Ukehi does not yet emit:
-/// `Vec` (the structure `Makoto.V2.Vec`) and the map and set function carriers. Each needs a
-/// new `Carrier` constructor, which every exhaustive carrier match of the native verifier
-/// (lane L8) must learn first; until then their obligations are refused, never weakened.
-pub(crate) fn not_encoded(p: &Program, t: &Ty, span: Span) -> Diagnostic {
-    shape(span, format!("type `{}`: its rules-version-2 carrier is not yet encoded by this Ukehi (A1 §11.1)", makoto_validate::pretty::ty(p, t)))
+/// Operations on sequences view a vector's elements. A vector itself also carries a
+/// capacity, which cannot be discarded when copying or updating the whole value.
+pub(crate) fn elements(p: &Program, ty: &Ty, value: Term) -> Term {
+    if matches!(ty.base(p), Ty::Vec(_)) { Term::Proj(Box::new(value), "elems".into()) } else { value }
+}
+
+/// Explicit type arguments also disambiguate a standalone empty collection.
+fn empty_collection(p: &Program, ty: &Ty, span: Span) -> R<Term> {
+    let arg = |t| carrier(p, t, span).map(Term::Type);
+    Ok(match ty {
+        Ty::MathMap(k, v) => app(Term::Const("@Makoto.V2.Map.empty"), vec![arg(k)?, arg(v)?]),
+        Ty::MathSet(t) => app1("@Makoto.V2.Set.empty", arg(t)?),
+        _ => return Err(shape(span, "empty collection with a non-collection type")),
+    })
 }
 
 /// Whether a value of this type is rendered as a Lean `Bool` (base `bool`).
@@ -77,7 +90,7 @@ pub(crate) fn is_bool(p: &Program, t: &Ty) -> bool {
 pub(crate) fn field_name(p: &Program, sid: TypeId, i: u32, span: Span) -> R<(String, Ty)> {
     let s = struct_def(p, sid, span)?;
     let f = s.fields.get(i as usize).ok_or_else(|| shape(span, format!("struct field #{i} does not exist")))?;
-    Ok((format!("f_{}", names::ident(&f.name, "field", span)?), f.ty.clone()))
+    Ok((format!("f_{}", names::field_component(s, i as usize, span)?), f.ty.clone()))
 }
 
 pub(crate) fn variant_term(p: &Program, eid: TypeId, i: u32, span: Span) -> R<Term> {
@@ -85,7 +98,7 @@ pub(crate) fn variant_term(p: &Program, eid: TypeId, i: u32, span: Span) -> R<Te
     let v = e.variants.get(i as usize).ok_or_else(|| shape(span, format!("enum variant #{i} does not exist")))?;
     Ok(Term::Ctor {
         module: names::ident(&e.name.module, "module", span)?.to_string(),
-        ty: names::ident(&e.name.name, "type", span)?.to_string(),
+        ty: names::type_component(&e.name.name, e.origin, span)?,
         variant: names::ident(v, "variant", span)?.to_string(),
     })
 }
@@ -124,7 +137,7 @@ fn intern(name: String) -> &'static str {
 pub(crate) fn tag_helper(p: &Program, eid: TypeId, span: Span) -> R<&'static str> {
     let e = enum_def(p, eid, span)?;
     let m = names::ident(&e.name.module, "module", span)?;
-    let n = names::ident(&e.name.name, "type", span)?;
+    let n = names::type_component(&e.name.name, e.origin, span)?;
     Ok(intern(format!("MakotoPkg.m_{m}.tag_{n}")))
 }
 
@@ -132,7 +145,7 @@ pub(crate) fn tag_helper(p: &Program, eid: TypeId, span: Span) -> R<&'static str
 pub(crate) fn field_helper(p: &Program, eid: TypeId, k: u32, i: u32, span: Span) -> R<&'static str> {
     let e = enum_def(p, eid, span)?;
     let m = names::ident(&e.name.module, "module", span)?;
-    let n = names::ident(&e.name.name, "type", span)?;
+    let n = names::type_component(&e.name.name, e.origin, span)?;
     Ok(intern(format!("MakotoPkg.m_{m}.field_{n}_{k}_{i}")))
 }
 
@@ -204,8 +217,8 @@ pub(crate) fn default_term(p: &Program, t: &Ty, span: Span) -> R<Term> {
         Ty::Struct(id) => guarded(Expanding::Default, *id, span, || {
             let s = struct_def(p, *id, span)?;
             let mut fields = Vec::new();
-            for f in &s.fields {
-                fields.push((format!("f_{}", names::ident(&f.name, "field", span)?), default_term(p, &f.ty, span)?));
+            for (i, f) in s.fields.iter().enumerate() {
+                fields.push((format!("f_{}", names::field_component(s, i, span)?), default_term(p, &f.ty, span)?));
             }
             Ok(Term::StructLit(named(p, *id, span)?, fields))
         })?,
@@ -213,7 +226,11 @@ pub(crate) fn default_term(p: &Program, t: &Ty, span: Span) -> R<Term> {
         Ty::Option(e) => Term::NoneLit(carrier(p, e, span)?),
         Ty::Box(e) | Ty::Shared(e) => default_term(p, e, span)?,
         Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => Term::Unit,
-        Ty::Vec(_) | Ty::MathMap(..) | Ty::MathSet(_) => return Err(not_encoded(p, t, span)),
+        Ty::Vec(el) => Term::StructLit(carrier(p, t, span)?, vec![
+            ("elems".into(), Term::ListLit(carrier(p, el, span)?, Vec::new())),
+            ("cap".into(), int(0)),
+        ]),
+        Ty::MathMap(..) | Ty::MathSet(_) => empty_collection(p, t, span)?,
     })
 }
 
@@ -334,16 +351,44 @@ pub(crate) fn wf(p: &Program, t: &Ty, e: &Term, depth: u32, span: Span) -> R<Ter
         }
         Ty::Struct(id) => guarded(Expanding::Wf, *id, span, || {
             let s = struct_def(p, *id, span)?;
+            if let Some(tail) = recursive::tail(p, *id, s)? {
+                return recursive::struct_wf(p, s, tail, e, depth, span);
+            }
             let mut parts = Vec::new();
-            for f in &s.fields {
-                let fname = format!("f_{}", names::ident(&f.name, "field", span)?);
+            for (i, f) in s.fields.iter().enumerate() {
+                let fname = format!("f_{}", names::field_component(s, i, span)?);
                 parts.push(wf(p, &f.ty, &Term::Proj(Box::new(e.clone()), fname), depth, span)?);
             }
             Ok(conj(parts))
         })?,
         Ty::Box(el) | Ty::Shared(el) => wf(p, el, e, depth, span)?,
         Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => Term::True,
-        Ty::Vec(_) | Ty::MathMap(..) | Ty::MathSet(_) => return Err(not_encoded(p, t, span)),
+        Ty::Vec(el) => {
+            let elems = elements(p, t, e.clone());
+            let cap = app1("Makoto.V2.cap", e.clone());
+            let b = w();
+            let body = wf(p, el, &seq_get(elems.clone(), b.var()), depth + 1, span)?;
+            let len = seq_len(elems);
+            let q = quant_guarded(b.clone(), Carrier::Int, vec![le(int(0), b.var()), lt(b.var(), len.clone())], body);
+            conj(vec![le(len, cap.clone()), le(cap, int(u64::MAX)), q])
+        }
+        Ty::MathMap(kt, vt) => {
+            let k = w();
+            let v = Bv::new(format!("v{depth}"));
+            let lookup = app(Term::Const("Makoto.V2.Map.get"), vec![e.clone(), k.var()]);
+            let present = eq(lookup, app1("some", v.var()));
+            let entry = conj(vec![wf(p, kt, &k.var(), depth + 1, span)?, wf(p, vt, &v.var(), depth + 1, span)?]);
+            let values = quant_guarded(v, carrier(p, vt, span)?, vec![present], entry);
+            let entries = quant_guarded(k, carrier(p, kt, span)?, vec![], values);
+            conj(vec![app1("Makoto.V2.Set.finite", app1("Makoto.V2.Map.dom", e.clone())), entries])
+        }
+        Ty::MathSet(el) => {
+            let x = w();
+            let member = eq(app(Term::Const("Makoto.V2.Set.contains"), vec![e.clone(), x.var()]), Term::BTrue);
+            let body = wf(p, el, &x.var(), depth + 1, span)?;
+            let entries = quant_guarded(x, carrier(p, el, span)?, vec![member], body);
+            conj(vec![app1("Makoto.V2.Set.finite", e.clone()), entries])
+        }
     })
 }
 
@@ -358,11 +403,9 @@ thread_local! {
     static EXPANDING: std::cell::RefCell<Vec<(Expanding, TypeId)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// [0.2] Expand the `wf` or the default of a named type, refusing a type that reaches itself
-/// (through `Box`, `Option` or another named type). A1 §11.1 admits recursive inductives,
-/// but neither its `wf` (§11.3) nor its defaults are finite terms for them: they need
-/// recursive definitions that A1 does not give yet, so such a type is refused rather than
-/// encoded partially. No 0.1 type is recursive.
+/// [0.2] Refuse to expand a named type twice on the same path. For a supported recursive
+/// record the option default ends at `none` and the recursive `wf` call is emitted by name.
+/// Every other field is still subject to this guard.
 fn guarded<T>(kind: Expanding, id: TypeId, span: Span, f: impl FnOnce() -> R<T>) -> R<T> {
     let again = EXPANDING.with(|x| x.borrow().contains(&(kind, id)));
     if again {
@@ -425,7 +468,8 @@ pub(crate) fn aggregate_with_refinement(p: &Program, t: &Ty, span: Span) -> R<bo
         Ok(match t {
             Ty::Refined(_) | Ty::MathNat => true,
             Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) => contains(p, e, span, seen)?,
-            Ty::Box(e) | Ty::Shared(e) | Ty::Vec(e) => contains(p, e, span, seen)?,
+            Ty::Box(e) | Ty::Shared(e) | Ty::Vec(e) | Ty::MathSet(e) => contains(p, e, span, seen)?,
+            Ty::MathMap(k, v) => contains(p, k, span, seen)? || contains(p, v, span, seen)?,
             Ty::Enum(id) => {
                 if seen.contains(id) {
                     return Ok(false);
@@ -457,7 +501,7 @@ pub(crate) fn aggregate_with_refinement(p: &Program, t: &Ty, span: Span) -> R<bo
     }
     Ok(match t {
         Ty::Array(..) | Ty::Slice(_) | Ty::Seq(_) | Ty::Option(_) | Ty::Struct(_) => contains(p, t, span, &mut Vec::new())?,
-        Ty::Box(_) | Ty::Shared(_) | Ty::Vec(_) => contains(p, t, span, &mut Vec::new())?,
+        Ty::Box(_) | Ty::Shared(_) | Ty::Vec(_) | Ty::MathMap(..) | Ty::MathSet(_) => contains(p, t, span, &mut Vec::new())?,
         Ty::Enum(id) if enum_def(p, *id, span)?.has_payloads() => contains(p, t, span, &mut Vec::new())?,
         _ => false,
     })
@@ -723,7 +767,8 @@ impl<'a> Rn<'a> {
             SpecKind::Unit => Term::Unit,
             SpecKind::IntMin(t) => int(t.min_big()),
             SpecKind::IntMax(t) => int(t.max_big()),
-            SpecKind::Lift(a) | SpecKind::Coerce(a) | SpecKind::View(a) => self.render(a, mode)?,
+            SpecKind::Lift(a) | SpecKind::Coerce(a) => self.render(a, mode)?,
+            SpecKind::View(a) => self.seq(a)?,
             SpecKind::Not(a) => {
                 let t = not(self.prop(a)?);
                 if mode == Mode::Prop { t } else { as_data(t) }
@@ -814,6 +859,16 @@ impl<'a> Rn<'a> {
             SpecKind::SeqPush(s, v) => app(Term::Const("Makoto.Seq.push"), vec![self.data(s)?, self.data(v)?]),
             SpecKind::SeqConcat(s, t) => app(Term::Const("Makoto.Seq.concat"), vec![self.data(s)?, self.data(t)?]),
             SpecKind::SeqEmpty => Term::ListLit(self.elem_carrier(&e.ty, span)?, Vec::new()),
+            // Closed vector examples have the capacity used by the interpreter
+            // when translating a specification sequence to an executable value.
+            SpecKind::SeqLit(xs) if matches!(e.ty, Ty::Vec(_)) => {
+                let Ty::Vec(elem) = &e.ty else { unreachable!() };
+                let values = xs.iter().map(|x| self.data(x)).collect::<R<Vec<_>>>()?;
+                Term::StructLit(self.carrier(&e.ty, span)?, vec![
+                    ("elems".into(), Term::ListLit(self.carrier(elem, span)?, values)),
+                    ("cap".into(), int(xs.len())),
+                ])
+            }
             SpecKind::SeqLit(xs) | SpecKind::Array(xs) => {
                 let c = self.elem_carrier(&e.ty, span)?;
                 let mut ts = Vec::new();
@@ -868,8 +923,8 @@ impl<'a> Rn<'a> {
                     return Err(shape(span, "struct literal with the wrong number of fields"));
                 }
                 let mut fields = Vec::new();
-                for (f, x) in s.fields.iter().zip(xs) {
-                    fields.push((format!("f_{}", names::ident(&f.name, "field", span)?), self.data(x)?));
+                for (i, x) in xs.iter().enumerate() {
+                    fields.push((format!("f_{}", names::field_component(s, i, span)?), self.data(x)?));
                 }
                 Term::StructLit(named(p, *id, span)?, fields)
             }
@@ -888,23 +943,22 @@ impl<'a> Rn<'a> {
                 variant_value(p, *id, *i, args, span)?
             }
             SpecKind::Tag(a) => tag_of(p, &a.ty, self.data(a)?, span)?,
-            SpecKind::Capacity(a) => return Err(not_encoded(p, &a.ty, span)),
-            SpecKind::MapEmpty
-            | SpecKind::MapInsert(..)
-            | SpecKind::MapRemove(..)
-            | SpecKind::MapGet(..)
-            | SpecKind::MapDom(_)
-            | SpecKind::SetEmpty
-            | SpecKind::SetInsert(..)
-            | SpecKind::SetRemove(..)
-            | SpecKind::SetContains(..)
-            | SpecKind::SetLen(_) => return Err(shape(span, "a map or set term: maps and sets are not yet encoded by this Ukehi (A1 §11.2)")),
+            SpecKind::Capacity(a) => app1("Makoto.V2.cap", self.data(a)?),
+            SpecKind::MapEmpty | SpecKind::SetEmpty => empty_collection(p, &e.ty, span)?,
+            SpecKind::MapInsert(map, k, v) => app(Term::Const("Makoto.V2.Map.insert"), vec![self.data(map)?, self.data(k)?, self.data(v)?]),
+            SpecKind::MapRemove(map, k) => app(Term::Const("Makoto.V2.Map.remove"), vec![self.data(map)?, self.data(k)?]),
+            SpecKind::MapGet(map, k) => app(Term::Const("Makoto.V2.Map.get"), vec![self.data(map)?, self.data(k)?]),
+            SpecKind::MapDom(map) => app1("Makoto.V2.Map.dom", self.data(map)?),
+            SpecKind::SetInsert(s, x) => app(Term::Const("Makoto.V2.Set.insert"), vec![self.data(s)?, self.data(x)?]),
+            SpecKind::SetRemove(s, x) => app(Term::Const("Makoto.V2.Set.remove"), vec![self.data(s)?, self.data(x)?]),
+            SpecKind::SetContains(s, x) => stored(app(Term::Const("Makoto.V2.Set.contains"), vec![self.data(s)?, self.data(x)?]), mode),
+            SpecKind::SetLen(s) => app1("Makoto.V2.Set.len", self.data(s)?),
         })
     }
 
-    /// A sequence operand. (Under `Vec` carriers this becomes the `Seq` view `v.elems`.)
+    /// A sequence operand, including the implicit view of a vector.
     fn seq(&mut self, s: &Spec) -> R<Term> {
-        self.data(s)
+        Ok(elements(self.p, &s.ty, self.data(s)?))
     }
 
     fn elem_carrier(&self, t: &Ty, span: Span) -> R<Carrier> {
@@ -1164,9 +1218,10 @@ pub(crate) fn restore(m: &mut BTreeMap<u32, Term>, id: u32, saved: Option<Term>)
 
 /// `MakotoPkg.m_<m>.sf_<g>`
 pub(crate) fn spec_fn_term(sf: &SpecFn, span: Span) -> R<Term> {
+    names::check_spec_name(&sf.name.name, span)?;
     Ok(Term::SpecFn {
         module: names::ident(&sf.name.module, "module", span)?.to_string(),
-        name: names::ident(&sf.name.name, "spec function", span)?.to_string(),
+        name: sf.name.name.clone(),
     })
 }
 

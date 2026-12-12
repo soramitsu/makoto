@@ -141,12 +141,12 @@ fn release_replays_streaming_input_and_requires_its_environment_condition() {
     common::require_native_tools();
     let dir = package(ECHO);
     let pkg = dir.path();
-    let args = ["build", "--release", "--native-proofs"];
+    let args = ["build", "--release", "--unreviewed", "--native-proofs"];
     let built = kamotsu(pkg, &args);
     assert_eq!(built.code, 0, "{}", built.summary());
     let executable = "target/release/echo_bytes";
     let certificate = "target/release/echo_bytes.ofuda";
-    let verify = || kamotsu(pkg, &["verify", certificate, executable]);
+    let verify = || kamotsu(pkg, &["verify", "--unreviewed", certificate, executable]);
     let accepted = verify();
     assert_eq!(accepted.code, 0, "{}", accepted.summary());
     assert_eq!(accepted.record("verify").unwrap()["outcome"], "accepted");

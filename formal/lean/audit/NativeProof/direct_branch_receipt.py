@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from fixture_cli import rehearsal_flags
+
 import direct_closure as closure
 import direct_closure_base as base
 import receipt_identity as identity
@@ -155,7 +157,7 @@ def main():
         (args.package, args.archive, args.artifact, args.verifier, args.harness, args.runner, args.lean_path))
     with tempfile.TemporaryDirectory(prefix="makoto-direct-branch-") as tmp:
         work = Path(tmp).resolve()
-        cmd = [verifier, "--package", package, "verify", archive, artifact]
+        cmd = [verifier, "--package", package, "verify", *rehearsal_flags(verifier), archive, artifact]
         subprocess.run(cmd, check=True, cwd=work)
         base.observe(harness, statement_syntax.OBSERVER, package, archive, work / "syntax")
         base.observe(harness, closure.OBS, package, archive, work / "graphs")

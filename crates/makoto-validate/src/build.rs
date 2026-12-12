@@ -138,6 +138,7 @@ pub fn intrinsic_func(i: Intrinsic) -> Func {
         effects: vec![Effect::Io],
         body: None,
         intrinsic: Some(i),
+        trait_contract: None,
         partial: false,
         span: Span::DUMMY,
     }
@@ -246,6 +247,7 @@ fn record_func(i: Intrinsic, (name, sig_params, ret, effects): RecordParts) -> F
         effects,
         body: None,
         intrinsic: Some(i),
+        trait_contract: None,
         partial: false,
         span: Span::DUMMY,
     }
@@ -519,6 +521,7 @@ fn placeholder_func() -> Func {
         effects: Vec::new(),
         body: None,
         intrinsic: None,
+        trait_contract: None,
         partial: false,
         span: Span::DUMMY,
     }
@@ -824,6 +827,7 @@ impl FnBuilder {
             effects: self.effects,
             body: Some(body),
             intrinsic: None,
+            trait_contract: None,
             partial: self.partial,
             span: Span::DUMMY,
         }

@@ -33,6 +33,60 @@ relaxed atomics, TLS servers, parameterised capabilities, host effects on Window
 effectful C exports, mutual recursion, nested modules, build scripts and independently
 compiled libraries.
 
+### 1.1 Front-end status for generics, traits and struct invariants
+
+The compiler instantiates free functions, specification functions and lemmas on demand
+from calls and examples.
+It accepts unbounded type parameters, `Copy` and named trait bounds, and `const N: usize` array
+lengths. Function and specification calls can supply explicit arguments with
+`f::<T, N>(…)` or infer them from argument and result types. Lemma calls
+infer them from the arguments. Each concrete instance has a canonical name and goes
+through the ordinary contract, type, loan and effect checks. The compiler rejects
+polymorphic recursion and chains deeper than 64 instances.
+
+The compiler can specialize a generic record at one concrete argument list
+per package. Every use and inherent implementation must agree on that list.
+The [record tests](../crates/makoto-front/src/tests_02/collections.rs)
+cover inconsistent arguments, nested layouts and depth through aliases.
+Multiple layouts for the same generic record, generic methods and general
+generic enum and trait implementations remain open.
+
+A specification can use finite maps and sets and define a collection view
+in an inherent implementation. The [standard table](../std/collections/src/collections.spec.mkt)
+specializes `HashMap<String, Vec<u8>>` and projects both keys and values to
+byte sequences. Native proofs cover [bounded literal operations](A3-native-linear.md#5-profile-makoto-linear4-02).
+The symbolic obligations for the complete `kvstore` package remain open.
+
+Non-generic traits on named structs and enums support static dispatch, default
+method bodies, supertraits, associated spec functions without preconditions and
+laws with explicit proofs. An implementation inherits a method contract unless
+it states its own. In that case Ukehi checks both directions of refinement
+specified in ch. 04 §9.6. Restating a law also retains the original conclusion.
+Any extra premises must be proved on entry. The linker checks ownership of the
+trait or the implementing type. An integer implementation belongs in the
+module that declares the trait. Generic traits and generic impls remain open.
+
+`std::cmp` supplies `Ordering`, `Eq`, `Clone` and `Ord` with the four laws of
+ch. 02 §11.3. The library implements them for `u64`. The `sorted` fixture
+supplies its own lexicographic order for `Key`. Deriving `Eq` requires
+structural equality. Deriving `Clone` expands to a checked implementation
+that copies the value or reconstructs the record or enum from copyable
+fields. Owners with non-copyable fields still need a handwritten implementation.
+
+For a named-field struct with private fields, `invariant |s| …` lowers to a refinement
+of a private Core struct. Constructors owe the predicate, constant initializers must
+satisfy it, and field writes retain the refined root for Ukehi. Lending a component
+with `&mut` requires an explicit postcondition giving its final value, such as
+`ensures x == old(x) + 1`. The compiler recognises whole-value equations, Boolean
+assertions and complete conditional branches. It rejects incomplete or circular
+definitions with `E0667`. Ukehi still requires a proof of the enclosing invariant
+at write-back (ch. 04 §9.4).
+
+General aggregate refinement aliases, spec function calls and quantifiers in
+predicates, and functional struct update remain open.
+Run `cargo test --locked --offline -p makoto-front -j2` for the front-end
+regressions. Proof and release qualification are separate gates under §4.
+
 ## 2. Deliverables
 
 | Component | Deliverable |
@@ -78,15 +132,52 @@ package's grant and, for `echo` only, `allow_partial = true`. The conventions of
 apply: harness `main`, positive and negative examples, `#[test]`s, and a rejection
 fixture checked with obligations regenerated.
 
-| # | Package | What is proved | Rejection fixture → expected refusal |
+| # | Package | Required proof | Rejection fixture → expected refusal |
 | --- | --- | --- | --- |
 | 1 | `amount` — NZD amount codec (`parse(&str) -> Result<u128, AmountError>`, `format(u128, &mut [u8]) -> usize`) using a payload error enum, `?`, methods, `for` with `break`, string literals and `u128` | parse ∘ format is the identity on minor units; format ∘ parse is the identity on canonical strings; at most two decimals, no sign, no leading zeros, nonzero; no overflow | accept a leading `+` → `postcondition` open (canonical-string clause) |
 | 2 | `split` — in-place merge of two sorted halves of `&mut [u32]` through `&mut a[..m]`, `&mut a[m..]` and element loans | the result is sorted and a permutation of the input (multiset view by counting); both halves are disjoint | lend `&mut a[0..m + 1]` with `&mut a[m..n]` → `disjoint` open |
 | 3 | `sorted` — generic `insertion_sort<T: Ord>(&mut [T])` and `binary_search<T: Ord>(&[T], &T) -> Result<usize, usize>`, instantiated at `u64` and at a user struct `Key` whose `Ord` impl proves the four laws | sortedness and permutation; `Ok(i)` points at an equal element; `Err(i)` is the insertion point; generic code uses only the trait laws | weaken `Key::cmp`'s `ensures` → `impl_contract` open; delete the `le_trans` proof → static error `E0431` |
 | 4 | `router` — a `Vec` of routes holding a contracted `Handler` function type, handlers as functions and `move` closures, dispatch by method and path | every dispatched response satisfies `Handler`'s `ensures` (status in `100..600`, `content_length == body.len()`); an unmatched path yields 404 | coerce a handler that may return status 0 → `postcondition` open at the coercion span |
 | 5 | `kvstore` — `HashMap<String, Vec<u8>>` from `std` with get, put and delete, and a `Box`-linked undo list | each operation meets the `Map` view model; on allocation failure `put` returns `Err` and leaves the map unchanged; the undo list replays to the previous view | `vec_push` without `vec_try_reserve` → `precondition` open (`len < cap`) |
-| 6 | `fees` — the retail fee schedule over `u128` with `struct Schedule { … } invariant` (ascending tiers) | `payment_fee(u, c) = overage · (max(0, u + c − I) − max(0, u − I))`; additivity over splits; zero within the allowance; monotone tier selection; scheduled fee `= collected + waived` | compute the overage product in `u64` → `overflow` open |
+| 6 | `fees` — the retail fee schedule over `u128` with `struct Schedule { … } invariant` (ascending tiers) | `payment_fee(u, c) = overage · (max(0, u + c − I) − max(0, u − I))`; scheduled fees add over splits; zero within the allowance; monotone tier selection; scheduled fee `= collected + waived` with a waiver per charge | compute the overage product in `u64` → `overflow` open |
 | 7 | `echo` — a `partial` `main` that listens on loopback (port from `ECHO_PORT`), spawns one task per connection, frames lines with makoto-net's `lines::frame`, counts connections in an `Atomic<u64>` and bytes in a `Mutex<Stats>` with invariant `sent ≤ received` | each connection task sends back exactly the framed lines it received, in order; the stats invariant holds; data-race freedom and mutex deadlock freedom by construction; partial correctness only | a lock body calling `os_send` → `E0702`; verifying with `allow_partial = false` → policy refusal |
+
+**Merging slices.** The [merge proof](../examples/0.2/split/src/split.proof.mkt)
+joins the two sorted slices at an ordered boundary and adds their counts for
+each value. The [interpreter test](../crates/kamotsu/tests/services_acceptance/split_merge.rs)
+compares the entire modified slice with an independently sorted copy for all 175
+valid cuts of arrays of lengths 1 through 4 over `0`, `1` and `u32::MAX`. A second
+test supplies enough ordered input for either loan and checks that extending the
+left loan by one leaves only `disjoint` open at the isolated call. Run both with
+`cargo test --locked --offline -p kamotsu --test services_acceptance split_merge`.
+The current Apple ARM64 release of `split` uses `cc-macos-arm64/1` because it
+needs no host or task runtime ([ch. 05 §11.6](05-toolchain.md#116-back-end-and-runtime)).
+
+**Fee policy.** A charge waives the lesser of the scheduled fee and the cap at
+the starting usage. In the [split example](../examples/0.2/fees/src/main.mkt),
+usage starts at 8. A payment of 5 schedules 9 and collects 7. Splitting it into
+3 and 2 schedules 3 and 6, with waivers of 2 and 4. The total collected drops
+to 3. The [additivity lemma](../examples/0.2/fees/src/fees.proof.mkt) concerns
+the scheduled 9 in both cases.
+
+**Echo history.** For one connection, concatenate the bytes returned by successful
+reads in order. At every step the bytes acknowledged by successful writes must be
+a prefix of the input through its last LF. The task drains every complete line
+before the next read and on normal close, read failure or a local limit. Only a
+failed or stalled write may end the trace with a complete line still pending.
+The property concerns bytes accepted by the host. It makes no claim about delivery
+by a peer.
+
+The [trace tests](../crates/kamotsu/tests/services_acceptance/echo_trace.rs)
+run the Makoto line framer under the interpreter and reject missing, duplicated,
+reordered and premature output. Run `cargo test --locked --offline -p kamotsu
+--test services_acceptance echo_trace`. The loopback test also checks the reply
+through EOF once the full server builds. In the [Lean trace model](../formal/lean/audit/NativeProof/EchoTrace.lean),
+`sent_prefix` holds after every event, `exact_echo` gives the complete ordered
+output at clean EOF and `segmentation` shows that chunk boundaries do not
+affect it. The proof in row 7 remains open. The current host contracts bound
+returned counts, and a source proof must still relate every connection's
+calls to its history.
 
 Gate-level tests, in addition to ch. 06 §4:
 

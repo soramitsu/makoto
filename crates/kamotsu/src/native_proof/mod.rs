@@ -17,6 +17,7 @@ mod division;
 mod finite;
 mod frames;
 mod function_bounds;
+mod instance_report;
 mod instances;
 mod instantiate;
 mod integers;
@@ -62,6 +63,18 @@ pub(crate) const PROFILE: &str = "makoto-linear/3";
 pub(crate) const PORTFOLIO: &str = "linear-elimination/3";
 /// [0.2] The native profile of Ukehi rules version 2 (A3 §5, D-193).
 pub(crate) const PROFILE_4: &str = "makoto-linear/4";
+/// Separate certificate interpretation for exact adjacent slice projections.
+/// Only a rules-2 package can request it, always with the prepared flag.
+const CONTIGUOUS: &str = "makoto-linear/4-contiguous/1";
+/// Guard-preserving length and constructor-tag projections of premises, rules 2 only.
+const GUARDED_PUSH: &str = "makoto-linear/4-guarded-push/1";
+const HOST_EQUALITY: &str = "makoto-linear/4-host-equality/1";
+const RECORD_CASES: &str = "makoto-linear/4-record-cases/1";
+const RECORD_SEQUENCES: &str = "makoto-linear/4-record-sequences/1";
+const CONSTRUCTOR_EQUALITY: &str = "makoto-linear/4-constructor-equality/1";
+const FINITE_COLLECTIONS: &str = "makoto-linear/4-finite-collections/1";
+const GUARDED_DATA: &str = "makoto-linear/4-guarded-data/1";
+const CLOSED_CONSTRUCTOR: &str = "makoto-linear/4-closed-constructor/1";
 pub(crate) const PORTFOLIO_4: &str = "linear-elimination/4";
 pub(crate) const MAX_EVIDENCE_BYTES: usize = 1 << 20;
 
@@ -158,7 +171,7 @@ fn unadmitted<'a>(
         .iter()
         .filter(|def| def.recursive)
         .filter_map(|def| {
-            let reason = match def.source.rsplit_once("::") {
+            let reason = match def.source.split_once("::") {
                 Some((module, name)) => definitions.recursive_refusal(module, name)?,
                 None => "unrecognized qualified name",
             };
@@ -514,7 +527,16 @@ fn check(
         serde_json::from_slice(bytes).map_err(|e| format!("invalid native evidence: {e}"))?;
     let obligation = &g.obligations.list[i];
     let version = Version::of(g);
-    if cert.profile != version.profile()
+    let halves = cert.profile == CONTIGUOUS && version == Version::V4 && cert.prepared;
+    let push = cert.profile == GUARDED_PUSH && version == Version::V4 && cert.prepared;
+    let host = cert.profile == HOST_EQUALITY && version == Version::V4 && cert.prepared;
+    let constructor = cert.profile == CLOSED_CONSTRUCTOR && version == Version::V4 && cert.prepared;
+    let data = cert.profile == GUARDED_DATA && version == Version::V4 && cert.prepared;
+    let records = cert.profile == RECORD_CASES && version == Version::V4 && cert.prepared;
+    let finite = cert.profile == FINITE_COLLECTIONS && version == Version::V4 && cert.prepared;
+    let equality = cert.profile == CONSTRUCTOR_EQUALITY && version == Version::V4 && cert.prepared;
+    let sequences = cert.profile == RECORD_SEQUENCES && version == Version::V4 && cert.prepared;
+    if (!halves && !push && !host && !constructor && !data && !records && !finite && !equality && !sequences && cert.profile != version.profile())
         || cert.base != base
         || cert.id != obligation.id
         || cert.goal != g.bundle.goal_names[i].digest
@@ -530,7 +552,34 @@ fn check(
         return Err("native goal preparation outside makoto-linear/4".into());
     }
     let prepared_goal;
-    let goal = if cert.prepared {
+    let goal = if halves {
+        prepared_goal = linear4::prepare_contiguous(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if push {
+        prepared_goal = linear4::prepare_push(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if host {
+        prepared_goal = linear4::prepare_host(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if constructor {
+        prepared_goal = linear4::prepare_constructor(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if data {
+        prepared_goal = linear4::prepare_guarded_data(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if records {
+        prepared_goal = linear4::prepare_records(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if finite {
+        prepared_goal = linear4::prepare_collections(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if equality {
+        prepared_goal = linear4::prepare_equality(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if sequences {
+        prepared_goal = linear4::prepare_sequences(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if cert.prepared {
         prepared_goal = linear4::prepare(&obligation.goal, definitions)?;
         &prepared_goal
     } else {
@@ -617,6 +666,36 @@ pub(crate) fn replay(
     }
 }
 
+/// Producer only. The witness store may hold evidence for the same statement in
+/// another package or under another obligation ID. Preserve the original proof
+/// interpretation (including the contiguous variant) and every witness field.
+/// Only the three package-specific bindings change. Never apply this to evidence
+/// from a release: the verifier must require the original bytes and bindings.
+pub(crate) fn replay_cached(
+    definitions: &ukehi::DefinitionBodies,
+    g: &Generated,
+    base: Digest,
+    i: usize,
+    bytes: &[u8],
+) -> Outcome {
+    let current = &g.bundle.goal_names[i];
+    let rebound = (|| {
+        let mut cert: Certificate = serde_json::from_slice(bytes).ok()?;
+        if cert.base == base && cert.id == current.id && cert.goal == current.digest {
+            return None;
+        }
+        // Do not repair malformed or noncanonical candidates by reserializing them.
+        if cert.encode().ok()? != bytes {
+            return None;
+        }
+        cert.base = base;
+        cert.id.clone_from(&current.id);
+        cert.goal = current.digest;
+        cert.encode().ok()
+    })();
+    replay(definitions, g, base, i, rebound.as_deref().unwrap_or(bytes))
+}
+
 pub(crate) fn produce(
     definitions: &ukehi::DefinitionBodies,
     g: &Generated,
@@ -639,15 +718,78 @@ pub(crate) fn search(
     replays: &mut usize,
 ) -> Outcome {
     let goal = &g.obligations.list[i].goal;
-    let first = search_goal(definitions, g, base, i, goal, false, replays);
+    let first = search_goal(definitions, g, base, i, goal, None, replays);
     if Version::of(g) != Version::V4 || matches!(first, Outcome::Accepted { .. }) {
         return first;
     }
-    match linear4::prepare(goal, definitions) {
+    let standard = match linear4::prepare(goal, definitions) {
         Ok(prepared) if prepared != *goal => {
-            search_goal(definitions, g, base, i, &prepared, true, replays)
+            search_goal(definitions, g, base, i, &prepared, Some(PROFILE_4), replays)
         }
         _ => first,
+    };
+    if matches!(standard, Outcome::Accepted { .. }) {
+        return standard;
+    }
+    let halves = match linear4::prepare_contiguous(goal, definitions) {
+        Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(CONTIGUOUS), replays),
+        Err(_) => standard,
+    };
+    if matches!(halves, Outcome::Accepted { .. }) {
+        return halves;
+    }
+    let push = match linear4::prepare_push(goal, definitions) {
+        Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(GUARDED_PUSH), replays),
+        Err(_) => halves,
+    };
+    if matches!(push, Outcome::Accepted { .. }) {
+        return push;
+    }
+    let host = match linear4::prepare_host(goal, definitions) {
+        Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(HOST_EQUALITY), replays),
+        Err(_) => push,
+    };
+    if matches!(host, Outcome::Accepted { .. }) {
+        return host;
+    }
+    let constructor = match linear4::prepare_constructor(goal, definitions) {
+        Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(CLOSED_CONSTRUCTOR), replays),
+        Err(_) => host,
+    };
+    if matches!(constructor, Outcome::Accepted { .. }) {
+        return constructor;
+    }
+    let data = match linear4::prepare_guarded_data(goal, definitions) {
+        Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(GUARDED_DATA), replays),
+        Err(_) => constructor,
+    };
+    if matches!(data, Outcome::Accepted { .. }) {
+        return data;
+    }
+    let collections = match linear4::prepare_collections(goal, definitions) {
+        Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(FINITE_COLLECTIONS), replays),
+        Err(_) => data,
+    };
+    if matches!(collections, Outcome::Accepted { .. }) {
+        return collections;
+    }
+    let records = match linear4::prepare_records(goal, definitions) {
+        Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(RECORD_CASES), replays),
+        Err(_) => collections,
+    };
+    if matches!(records, Outcome::Accepted { .. }) {
+        return records;
+    }
+    let equality = match linear4::prepare_equality(goal, definitions) {
+        Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(CONSTRUCTOR_EQUALITY), replays),
+        Err(_) => records,
+    };
+    if matches!(equality, Outcome::Accepted { .. }) {
+        return equality;
+    }
+    match linear4::prepare_sequences(goal, definitions) {
+        Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(RECORD_SEQUENCES), replays),
+        Err(_) => equality,
     }
 }
 
@@ -657,14 +799,15 @@ fn search_goal(
     base: Digest,
     i: usize,
     goal: &ukehi::Goal,
-    prepared: bool,
+    preparation: Option<&str>,
     replays: &mut usize,
 ) -> Outcome {
     let mut replay_candidate = |bytes: &[u8]| {
         *replays += 1;
         replay(definitions, g, base, i, bytes)
     };
-    let profile = Version::of(g).profile();
+    let profile = preparation.unwrap_or(Version::of(g).profile());
+    let prepared = preparation.is_some();
     let mut failure = None;
     for translation in [
         Translation::Direct,
@@ -945,36 +1088,54 @@ pub fn coverage(ctx: &Ctx, report: Option<&Path>) -> i32 {
     let base = base(&g, &identity().kernel.build);
     #[derive(Deserialize)]
     struct ReplayedRule {
+        profile: String,
         translation: Translation,
     }
     let results = prove::parallel(
         g.obligations.len(),
         prove::default_jobs(),
         &|_| true,
-        &|i| match produce(&definitions, &g, base, i) {
-            Outcome::Accepted { evidence, .. } => serde_json::from_slice::<ReplayedRule>(&evidence)
-                .map(|c| c.translation)
-                .map_err(|e| format!("invalid replayed certificate in coverage report: {e}")),
-            Outcome::Open { diagnostic, .. } => Err(diagnostic.message),
+        &|i| {
+            let mut replays = 0;
+            let start = std::time::Instant::now();
+            let outcome = search(&definitions, &g, base, i, &mut replays);
+            let elapsed = start.elapsed();
+            let result = match outcome {
+                Outcome::Accepted { evidence, .. } => serde_json::from_slice::<ReplayedRule>(&evidence)
+                    .map_err(|e| format!("invalid replayed certificate in coverage report: {e}")),
+                Outcome::Open { diagnostic, .. } => Err(diagnostic.message),
+            };
+            (result, replays, elapsed)
         },
     );
     let mut accepted = 0;
     let mut reasons = BTreeMap::<String, usize>::new();
     let mut details = Vec::with_capacity(g.obligations.len());
-    for (o, result) in g.obligations.list.iter().zip(results) {
-        let (translation, reason) = match result.unwrap_or_else(|| Err("no result".into())) {
+    let mut translations = BTreeMap::<String, usize>::new();
+    let mut instances = instance_report::InstanceReport::new(&pkg);
+    for (i, (o, result)) in g.obligations.list.iter().zip(results).enumerate() {
+        let result = result.map(|(result, replays, elapsed)| {
+            instances.record(&o.item, result.is_ok(), replays, elapsed);
+            result
+        });
+        let (translation, evidence_profile, reason) = match result.unwrap_or_else(|| Err("no result".into())) {
             Ok(rule) => {
                 accepted += 1;
-                (Some(rule), None)
+                (Some(rule.translation), Some(rule.profile), None)
             }
             Err(message) => {
                 *reasons.entry(message.clone()).or_default() += 1;
-                (None, Some(message))
+                (None, None, Some(message))
             }
         };
+        let translation = json!(translation);
+        if let Some(name) = translation.as_str() {
+            *translations.entry(name.to_string()).or_default() += 1;
+        }
         details.push(json!({
-            "id": o.id, "class": o.class.as_str(),
-            "replayed": translation.is_some(), "translation": translation, "open_reason": reason,
+            "id": o.id, "class": o.class.as_str(), "goal_digest": g.bundle.goal_names[i].digest,
+            "evidence_profile": evidence_profile,
+            "replayed": translation.is_string(), "translation": translation, "open_reason": reason,
         }));
     }
     let total = g.obligations.len();
@@ -986,8 +1147,10 @@ pub fn coverage(ctx: &Ctx, report: Option<&Path>) -> i32 {
         .map(|(name, reason)| json!({"definition": name, "reason": reason}))
         .collect();
     let profile = Version::of(&g).profile();
+    let generic_items = instances.emit(ctx, &pkg);
     let data = json!({"profile":profile,"package":pkg.name(),"source_tree":pkg.inventory.tree,"base":base,
-        "replayed":accepted,"total":total,"open":total-accepted,"open_reasons":reasons,
+        "generic_items":generic_items,
+        "replayed":accepted,"total":total,"open":total-accepted,"open_reasons":reasons,"translation_counts":translations,
         "definition_admission_error":admission,"unadmitted_definitions":unadmitted,"obligations":details});
     if let Some(path) = report {
         let mut bytes = serde_json::to_vec_pretty(&data).expect("JSON report");

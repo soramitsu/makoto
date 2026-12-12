@@ -137,6 +137,13 @@ fn generate(p: &Program, old: &World<'_>, new: &World<'_>, r: &Request,
 pub fn build(old_program: &Program, old_owners: &BTreeMap<String, String>,
              new_program: &Program, new_owners: &BTreeMap<String, String>,
              requests: &[Request]) -> Result<Context, String> {
+    build_with_rules(old_program, old_owners, new_program, new_owners, requests, crate::Rules::V1)
+}
+
+/// As in [`build`], using the same rules as both ordinary qualification phases.
+pub fn build_with_rules(old_program: &Program, old_owners: &BTreeMap<String, String>,
+                        new_program: &Program, new_owners: &BTreeMap<String, String>,
+                        requests: &[Request], rules: crate::Rules) -> Result<Context, String> {
     let validate = |p: &Program| makoto_validate::validate(p).map_err(|ds| ds.into_iter()
         .map(|d| format!("{} {}", d.code, d.message)).collect::<Vec<_>>().join("\n"));
     validate(old_program)?;
@@ -161,8 +168,9 @@ pub fn build(old_program: &Program, old_owners: &BTreeMap<String, String>,
         (TypeId(i as u32), format!("{owner}/{module}::{}", q.name))
     }).collect();
     let mut ctx = Context {
-        program, wire_names, obligations: Obligations { list: vec![], ledger: vec![], rules: Default::default() }, entries: vec![], unknown: vec![],
+        program, wire_names, obligations: Obligations { list: vec![], ledger: vec![], rules }, entries: vec![], unknown: vec![],
     };
+    let _bounds = crate::render::SliceBounds::enter(&ctx.program, rules);
     let mut ordered: Vec<_> = requests.iter().collect();
     ordered.sort_by_key(|r| (&r.key, &r.slot));
     if ordered.windows(2).any(|rs| rs[0].key == rs[1].key && rs[0].slot == rs[1].slot) {

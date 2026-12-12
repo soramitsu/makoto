@@ -46,15 +46,16 @@ modules, build scripts.
 
 Not delivered in 0.1: certified library ABIs, a hosted registry, a linker of our
 own, Omoikane/Naobi provider invocation (`repair`, `prove --search`), debugger, documentation
-generator, IDE support, signature verification of review attestations (the interface digest
-is computed and recorded; a policy that *requires* attestations fails closed).
+generator, IDE support or management of reviewer keys. This checkout verifies
+detached specification reviews at release and independent verification (D-204).
 
 ## 3. Constraints on the implementation
 
 - **Bootstrap compiler in Rust** (stable; the minimum version is recorded in the workspace
   manifest and the toolchain build digest in every Ofuda). No `unsafe` code.
 - **Dependencies are part of the TCB** and are kept to a short, pinned, vendorable list:
-  serialization of manifests and JSON, SHA-256, arbitrary-precision integers. Anything further
+  serialization of manifests and JSON, SHA-256, Ed25519 for review signatures (D-204),
+  and arbitrary-precision integers. Anything further
   needs a recorded justification.
 - The **`saniwa/0.1` kernel** uses Lean 4.30.0 and core libraries. It is available to
   ordinary compilation for packages that select that profile, and is the legacy
@@ -214,7 +215,7 @@ marked *accepted* it MUST NOT verify, and the point of refusal is given:
   kernel versions, though evidence terms largely are.
 - Binary packages only; native layout and the C toolchain are trusted.
 - Stack sufficiency (`E-STACK`) and successful output (`E-IO`) are assumed.
-- Review attestations are recorded, not verified. `kamotsu repair`, `prove --search` and any
+- Reviewer identity management is external. `kamotsu repair`, `prove --search` and any
   provider invocation are not shipped; only the request writer is.
 - **Lean proof automation.** Of the 317 obligations of the seven acceptance
   packages, the Lean baseline portfolio discharges 307 and

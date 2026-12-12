@@ -1,5 +1,6 @@
 import audit.NativeProof.CarrierDefaultSource
 import audit.NativeProof.GroundValues
+import audit.NativeProof.ServiceVector
 
 /-! Defaults of the raw Lean carriers in Ukehi's dependency-ordered type
 declarations. Fields keep declaration order. Names identify the constructor
@@ -11,7 +12,7 @@ mutual
     | unit | boolean | machineInt (kind : Nat) | mathInt | mathNat
     | refined (base : Shape)
     | array (element : Shape) (length : Nat) | slice (element : Shape) | seq (element : Shape)
-    | option (element : Shape)
+    | vector (element : Shape) | option (element : Shape)
     | enumeration (owner : String) (variants : List String)
     | record (owner : String) (fields : Fields)
   inductive Fields where | nil | cons (name : String) (ty : Shape) (tail : Fields)
@@ -23,6 +24,7 @@ mutual
     | .machineInt _ | .mathInt | .mathNat => Int
     | .refined t => Value t
     | .array t _ | .slice t | .seq t => List (Value t)
+    | .vector t => Makoto.V2.Vec (Value t)
     | .option t => Option (Value t)
     | .enumeration _ vs => Fin vs.length
     | .record _ fs => FieldValues fs
@@ -34,7 +36,7 @@ mutual
   def valid : Shape → Prop
     | .enumeration _ vs => vs ≠ []
     | .record _ fs => validFields fs
-    | .refined t | .array t _ | .slice t | .seq t | .option t => valid t
+    | .refined t | .array t _ | .slice t | .seq t | .vector t | .option t => valid t
     | _ => True
   def validFields : Fields → Prop
     | .nil => True | .cons _ t fs => valid t ∧ validFields fs
@@ -53,6 +55,7 @@ mutual
     | .machineInt _ | .mathInt | .mathNat => some Source.termInt
     | .refined t => literal t
     | .array _ _ | .slice _ | .seq _ => some []
+    | .vector _ => some ⟨[],Source.termCapacity⟩
     | .option _ => some none
     | .enumeration _ vs => variant true vs
     | .record _ fs => literals fs
@@ -107,6 +110,9 @@ mutual
     | .boolean,d,r => checked d r (fun n => some (Source.groundBool,n))
     | .machineInt _,d,r | .mathInt,d,r | .mathNat,d,r => checked d r (fun n => some (Source.groundInt,n))
     | .array _ _,d,r | .slice _,d,r | .seq _,d,r => checked d r (fun n => some ([],n))
+    -- ground.rs allocates one record directly with an empty list and a
+    -- separate capacity. Neither field recursively consumes the budget.
+    | .vector _,d,r => checked d r (fun n => some (⟨[],Source.groundCapacity⟩,n))
     | .option _,d,r => checked d r (fun n => some (none,n))
     | .enumeration _ vs,d,r => checked d r (fun n => (variant Source.groundFirst vs).map (·,n))
     | .record _ fs,d,r => checked d r (groundFields fs (d+1))
@@ -160,6 +166,13 @@ theorem ground_default (t : Shape) (good : valid t) (v : Value t)
     (ok : ground t d r = some (v,left)) : (instanceOf t good).default = v := by
   apply Option.some.inj
   exact (Option.some_get _).trans ((instance_term t).trans (ground_literal t d r left v ok))
+
+/-- The independently specified rules-2 carrier agrees with both default
+projections, including capacity, even when its element is not inhabited. -/
+theorem vector_default (t : Shape) :
+    literal (.vector t) = some (default : Makoto.V2.Vec (Value t)) ∧
+    ground (.vector t) 0 1 = some ((default : Makoto.V2.Vec (Value t)),0) :=
+  ⟨rfl,rfl⟩
 
 /-- Witnesses for records.rs's fresh option tag and element under either
 constructor, including the fresh element that exists on the absent branch. -/

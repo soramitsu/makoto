@@ -107,27 +107,31 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         match &e.kind {
             ExprKind::Path(p) if p.prefix.is_none() => matches!(self.lookup(&p.name.name), Some(Var::Local(_) | Var::Alias(_))),
             ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } | ExprKind::Index { base, .. } => self.is_place_expr(base),
-            ExprKind::Paren(x) => self.is_place_expr(x),
+            ExprKind::Paren(x) | ExprKind::Deref(x) => self.is_place_expr(x),
             _ => false,
         }
     }
 
     /// Evaluate a scrutinee. `Ok(None)`: it never completes.
     pub(crate) fn eval_scrut(&mut self, e: &ast::Expr) -> R<Option<Scrut>> {
+        self.eval_scrut_with_hint(e, None)
+    }
+
+    fn eval_scrut_with_hint(&mut self, e: &ast::Expr, hint: Option<&Ty>) -> R<Option<Scrut>> {
         if let ExprKind::Paren(x) = &e.kind {
-            return self.eval_scrut(x);
+            return self.eval_scrut_with_hint(x, hint);
         }
         if self.is_place_expr(e) {
             let alias = self.base_alias(e);
             let Some(px) = self.exec_place(e)? else { return Ok(None) };
             let root = px.place.local;
             self.log.push(Access { root, kind: Acc::Read, span: e.span });
-            let writable = self.place_writable(e);
+            let writable = self.place_writable(e) && !self.through_shared(e);
             let checks = alias.map(|k| self.aliases[k].checks.clone()).unwrap_or_default();
             let owned = alias.is_none() && px.place.proj.is_empty() && self.mode_of(root).map_or(true, |m| m == ParamMode::Value) && !self.locals[root.index()].ghost;
             return Ok(Some(Scrut::Place { place: px.place, ty: px.ty, writable, checks, owned }));
         }
-        let Some(v) = self.exec(e, None, Pos2::Nested)? else { return Ok(None) };
+        let Some(v) = self.exec(e, hint, Pos2::Nested)? else { return Ok(None) };
         let ty = v.ty.clone();
         let local = match v.lo {
             Lo::Op(Operand::Copy(l) | Operand::Move(l)) if self.is_temp(l) => l,
@@ -155,7 +159,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 _ => None,
             },
             ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } | ExprKind::Index { base, .. } => self.base_alias(base),
-            ExprKind::Paren(x) => self.base_alias(x),
+            ExprKind::Paren(x) | ExprKind::Deref(x) => self.base_alias(x),
             _ => None,
         }
     }
@@ -552,6 +556,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 for (k, p) in pats.iter().enumerate() {
                     let (block, _reach, (pattern, r)) = self.sub_block(|this| -> (Pattern, R<()>) {
                         let mark = this.scope_mark();
+                        let first = this.locals.len();
                         let (pattern, rest) = this.operand_pattern(&ty, p, top_bind.then_some(local));
                         let mut emitted = Vec::new();
                         for (l, t, sub) in rest {
@@ -567,6 +572,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                             }
                         }
                         let r = body(this, k);
+                        this.end_scope(first, None, span);
                         this.scope_reset(mark);
                         (pattern, r)
                     });
@@ -596,10 +602,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     };
                     let (block, arm_reach, r) = self.sub_block(|this| -> R<()> {
                         let mark = this.scope_mark();
+                        let first = this.locals.len();
                         let mut emitted = Vec::new();
                         let checks = sc.checks();
                         this.bind_in_place(&place, &ty, p, &checks, sc.writable(), temp, &mut emitted, span);
                         let r = body(this, k);
+                        this.end_scope(first, None, span);
                         this.scope_reset(mark);
                         r
                     });
@@ -645,10 +653,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     #[allow(clippy::too_many_arguments)]
     fn chain_arm(&mut self, sc: &Scrut, place: &Place, ty: &Ty, p: &Pt, k: usize, temp: Option<LocalId>, span: Span, body: &mut dyn FnMut(&mut Self, usize) -> R<()>) -> R<()> {
         let mark = self.scope_mark();
+        let first = self.locals.len();
         let mut emitted = Vec::new();
         let checks = sc.checks();
         self.bind_in_place(place, ty, p, &checks, sc.writable(), temp, &mut emitted, span);
         let r = body(self, k);
+        self.end_scope(first, None, span);
         self.scope_reset(mark);
         r
     }
@@ -658,7 +668,15 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     /// `match` (0.2 profile).
     pub(crate) fn exec_match_02(&mut self, m: &ast::MatchExpr, hint: Option<&Ty>, span: Span, pos: Pos2) -> Ex {
-        let Some(sc) = self.eval_scrut(&m.scrutinee)? else {
+        // A direct Some(x) => x arm carries the expected type of the match
+        // back to an otherwise ambiguous constructor (including shared_try_new).
+        // This is an inference hint only. The pattern and all arms are checked.
+        let input = hint.filter(|_| m.arms.iter().any(|a| matches!(
+            (&a.pattern.kind, &a.body.kind),
+            (ast::PatternKind::OptionSome(ast::SomeBinding::Name(x)), ExprKind::Path(p))
+                if p.prefix.is_none() && p.name.name == x.name
+        ))).map(|t| Ty::Option(Box::new(t.clone())));
+        let Some(sc) = self.eval_scrut_with_hint(&m.scrutinee, input.as_ref())? else {
             if let Some(a) = m.arms.first() {
                 self.dead(a.span);
                 return Err(());
@@ -869,6 +887,26 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 return Err(());
             }
             self.emit(StmtKind::If { cond: Operand::Copy(m), then_block, else_block }, span);
+        }
+        // Within its defining module a one-field linear wrapper can be
+        // consumed by destructuring the whole owned value into a binding.
+        // Borrowed places, omitted fields and larger records stay in place.
+        if let (Ty::Struct(id), Pt::Fields(fields)) = (&st, &p) {
+            if let [Pt::Bind { name, mutable }] = fields.as_slice() {
+                let owned = matches!(sc, Scrut::Temp { .. } | Scrut::Place { owned: true, .. });
+                let linear = self.env.user_type(*id).is_some_and(|i| {
+                    self.env.types[i].src.item.attrs.iter().any(|a| a.name.name == "linear")
+                });
+                if owned && linear && self.env.struct_module(*id) == cx.module {
+                    let root = sc.place().local;
+                    let field = self.env.struct_fields(*id).remove(0);
+                    let dst = self.add_local(&name.name, field.ty, false, *mutable, name.span);
+                    self.log.push(Access { root, kind: Acc::Move, span });
+                    self.emit(StmtKind::Let { dst, rv: Rvalue::Unpack(Operand::Move(root)) }, span);
+                    self.bind(&name.name, Var::Local(dst));
+                    return Ok(());
+                }
+            }
         }
         let temp = match &sc {
             Scrut::Temp { local, .. } => Some(*local),

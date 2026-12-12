@@ -757,6 +757,17 @@ static bool start_thread(void *(*fn)(void *), void *arg) {
     return ok;
 }
 
+static void check_task_config(uint32_t nworkers, uint32_t task_stack_kib) {
+    if (task_stack_kib < 64 || task_stack_kib > 8192 || nworkers > MAX_WORKERS)
+        mk_rt_fatal("mk_rt_main: [runtime] values outside their ranges");
+}
+
+void mk_rt_main_single(int argc, char **argv, void (*entry)(void *), void *ret,
+                       uint32_t nworkers, uint32_t task_stack_kib) {
+    check_task_config(nworkers, task_stack_kib);
+    mk_rt_main(argc, argv, entry, ret, 0, 0);
+}
+
 void mk_rt_main(int argc, char **argv, void (*entry)(void *), void *ret, uint32_t nworkers,
                 uint32_t task_stack_kib) {
     mk_os_start(argc, argv);
@@ -765,11 +776,15 @@ void mk_rt_main(int argc, char **argv, void (*entry)(void *), void *ret, uint32_
         entry(ret);
         return;
     }
-    if (task_stack_kib < 64 || task_stack_kib > 8192 || nworkers > MAX_WORKERS)
-        mk_rt_fatal("mk_rt_main: [runtime] values outside their ranges");
+    check_task_config(nworkers, task_stack_kib);
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0 || (page & (page - 1))) startup_failure("the page size");
     page_size = (size_t)page;
+#if defined(__linux__) && defined(__aarch64__)
+    /* AArch64 stack-clash probes may be spaced 64 KiB apart, including
+     * on kernels with a 4 KiB page size. Cover a full probing interval. */
+    if (page_size < 65536) page_size = 65536;
+#endif
     stack_bytes = (((size_t)task_stack_kib * 1024 + page_size - 1) & ~(page_size - 1)) + page_size;
     if (nworkers == 0) {
         long cpus = sysconf(_SC_NPROCESSORS_ONLN);

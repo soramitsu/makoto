@@ -23,7 +23,7 @@
 //! that is a status, not an error (appendix A2 §7).
 
 use makoto_base::{Diagnostic, Span};
-use makoto_core::LocalOrigin;
+use makoto_core::{LocalOrigin, StructDef, TypeOrigin};
 
 pub const U_IDENT: &str = "U0001";
 pub const U_SHAPE: &str = "U0002";
@@ -112,9 +112,163 @@ pub(crate) fn is_canonical_item(s: &str) -> bool {
 /// [0.2] Whether `s` is the name of a dispatch function, `{fn#d}::call` with `d` sixteen
 /// lower-case hex digits (`makoto_core::names::fn_type_call_name`, ch. 03 §6.1).
 pub(crate) fn is_dispatch_name(s: &str) -> bool {
+    s.strip_suffix("::call").is_some_and(is_fn_type)
+}
+
+fn is_fn_type(s: &str) -> bool {
     s.strip_prefix("{fn#")
-        .and_then(|r| r.strip_suffix("}::call"))
+        .and_then(|r| r.strip_suffix('}'))
         .is_some_and(|d| d.len() == 16 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+fn ordinal(s: &str) -> bool {
+    s.parse::<u32>().is_ok_and(|n| n.to_string() == s)
+}
+
+/// Check the token boundaries of a canonical type expression (03 §6.1). The
+/// validator checks the types themselves. Use a stack, never native recursion
+/// on a string taken from Core.
+fn type_spelling(s: &str) -> bool {
+    argument_spelling(s, false)
+}
+
+// A spec function may also have const length arguments at the outermost level.
+fn argument_spelling(mut s: &str, consts: bool) -> bool {
+    let mut close = Vec::new();
+    loop {
+        if consts && close == ['>'] && s.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            let n = s.bytes().take_while(u8::is_ascii_digit).count();
+            if !ordinal(&s[..n]) {
+                return false;
+            }
+            s = &s[n..];
+        } else if let Some(rest) = s.strip_prefix("()") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('(') {
+            close.push(')');
+            s = rest;
+            continue;
+        } else if let Some(rest) = s.strip_prefix('[') {
+            close.push(']');
+            s = rest;
+            continue;
+        } else {
+            loop {
+                let n = s.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+                if !is_ident(&s[..n]) {
+                    return false;
+                }
+                s = &s[n..];
+                let Some(rest) = s.strip_prefix("::") else { break };
+                s = rest;
+            }
+            if let Some(rest) = s.strip_prefix('<') {
+                close.push('>');
+                s = rest;
+                continue;
+            }
+        }
+        loop {
+            let Some(end) = close.pop() else { return s.is_empty() };
+            if end == ']' {
+                if let Some(rest) = s.strip_prefix(';') {
+                    let Some((len, tail)) = rest.split_once(']') else { return false };
+                    if !ordinal(len) {
+                        return false;
+                    }
+                    s = tail;
+                    continue;
+                }
+            } else if let Some(rest) = s.strip_prefix(',') {
+                close.push(end);
+                s = rest;
+                break;
+            }
+            let Some(rest) = s.strip_prefix(end) else { return false };
+            s = rest;
+        }
+    }
+}
+
+/// A1 §2. A source type component can never start with a digit. The zero
+/// discriminator and two hex digits per byte give every synthetic type its
+/// own spelling, shared by declarations, uses, tags and payload projections.
+pub(crate) fn type_component(s: &str, origin: Option<TypeOrigin>, span: Span) -> R<String> {
+    let valid = match origin {
+        // A struct invariant lowers to a named refinement over a private
+        // structure. This reserved spelling cannot be written in source.
+        None if s.starts_with("{fields#") => s.strip_prefix("{fields#")
+            .and_then(|n| n.strip_suffix('}')).is_some_and(is_ident),
+        None => return Ok(ident(s, "type", span)?.to_owned()),
+        Some(TypeOrigin::Instance) => {
+            s.split_once('<').is_some_and(|(head, _)| is_ident(head)) && type_spelling(s)
+        }
+        Some(TypeOrigin::Tuple) => s.starts_with('(') && s != "()" && type_spelling(s),
+        Some(TypeOrigin::FnType) => is_fn_type(s),
+        Some(TypeOrigin::Closure) => s.strip_suffix('}').and_then(|r| r.rsplit_once("::{closure#"))
+            .is_some_and(|(item, k)| is_canonical_item(item) && ordinal(k)),
+    };
+    if !valid {
+        return Err(Diagnostic::error(U_IDENT, span, format!("invalid synthetic type name `{}`", s.escape_debug())));
+    }
+    Ok(encoded_component(s))
+}
+
+/// Qualified trait members, inherent views and spec instances share the source-name namespace in Core. In
+/// Lean use the same injective, digit-prefixed encoding as synthetic types.
+/// An ordinary source identifier never starts with a digit.
+pub(crate) fn check_spec_name(s: &str, span: Span) -> R<()> {
+    let member = s.starts_with('<') && s.contains(" as ") && s.contains(">::");
+    let instance = s.split_once('<').is_some_and(|(head, _)| is_ident(head)) && argument_spelling(s, true);
+    // The only inherent specification method is a view. Its nominal owner
+    // is exactly module::Type or module::Type<...> (03 §6.1).
+    let view = s.strip_suffix("::view").and_then(|owner| owner.split_once("::")).is_some_and(|(module, ty)| {
+        is_ident(module) && (is_ident(ty) || ty.split_once('<').is_some_and(|(head, _)| is_ident(head)) && type_spelling(ty))
+    });
+    if (member || instance || view) && is_canonical_item(s) {
+        return Ok(());
+    }
+    ident(s, "spec function", span).map(|_| ())
+}
+
+/// A1 §2 spelling of a checked Core spec function name. Definition lookup,
+/// recursion checks and substitution all use the original name. Only the
+/// emitted Lean text and its name index use this encoding.
+pub fn spec_spelling(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('<') || s.ends_with("::view") {
+        std::borrow::Cow::Owned(encoded_component(s))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+pub(crate) fn spec_component(s: &str, span: Span) -> R<std::borrow::Cow<'_, str>> {
+    check_spec_name(s, span)?;
+    Ok(spec_spelling(s))
+}
+
+fn encoded_component(s: &str) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(1 + 2 * s.len());
+    text.push('0');
+    for b in s.bytes() {
+        write!(text, "{b:02x}").expect("writing to a String");
+    }
+    text
+}
+
+/// Tuple structs have ordinary type names, but, like anonymous tuples, their
+/// fields must be exactly the decimal positions in declaration order.
+pub(crate) fn field_component(s: &StructDef, i: usize, span: Span) -> R<&str> {
+    let name = &s.fields.get(i).ok_or_else(|| shape(span, format!("missing field #{i}")))?.name;
+    if s.origin == Some(TypeOrigin::Tuple) || s.fields[0].name == "0" {
+        if *name != i.to_string() {
+            return Err(Diagnostic::error(U_IDENT, span, format!("expected tuple field `{i}`")));
+        }
+        Ok(name)
+    } else {
+        ident(name, "field", span)
+    }
 }
 
 /// The spelling of version `k` of a local (A1 §2): `x<k>_<name>`, `x<k>s<d>_<name>`,
@@ -157,6 +311,167 @@ mod tests {
         assert!(!is_ident("é"));
         assert!(!is_ident("@example1"));
         assert!(!is_ident("a.b"));
+    }
+
+    #[test]
+    fn spec_instances_are_encoded_separately_from_source_names() {
+        let mut seen = std::collections::BTreeSet::new();
+        for name in ["count<u64>", "count<key::Key>", "count<[u8;2],4>", "count<Option<key::Key>>", "<u64 as cmp::Ord>::le"] {
+            let spelling = spec_component(name, Span::DUMMY).unwrap();
+            assert!(!is_ident(&spelling));
+            assert!(is_ident(&format!("sf_{spelling}")));
+            assert!(seen.insert(spelling));
+        }
+        assert_eq!(spec_component("count", Span::DUMMY).unwrap(), "count");
+        assert_eq!(spec_component("count<key::Key>", Span::DUMMY).unwrap(), "0636f756e743c6b65793a3a4b65793e");
+        for bad in ["count<>", "count<u64", "count<u64,,u8>", "count<0a>", "count<01>", "count<u8>::fake", "count<u8>\nend"] {
+            assert_eq!(spec_component(bad, Span::DUMMY).unwrap_err().code, U_IDENT, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_qualified_nominal_views_extend_the_spec_name_alphabet() {
+        assert_eq!(spec_component("view", Span::DUMMY).unwrap(), "view");
+        for (name, encoded) in [
+            ("main::S::view", "06d61696e3a3a533a3a76696577"),
+            ("main::S<u8>::view", "06d61696e3a3a533c75383e3a3a76696577"),
+            ("string::String::view", "0737472696e673a3a537472696e673a3a76696577"),
+            ("collections::HashMap<string::String,Vec<u8>>::view",
+             "0636f6c6c656374696f6e733a3a486173684d61703c737472696e673a3a537472696e672c5665633c75383e3e3a3a76696577"),
+        ] {
+            assert_eq!(spec_component(name, Span::DUMMY).unwrap(), encoded);
+            assert!(is_ident(&format!("sf_{encoded}")));
+        }
+        for bad in [
+            "S::view", "S<u8>::view", "::S::view", "m::::view", "m::S::other", "m::S::view::view",
+            "m::S<u8>::other", "m::S<u8>::view<u8>", "m::S<>::view", "m::S<u8,,u8>::view",
+            "m::S<17>::view", "m::S<u8::view", "m::T\n::view", "m::T::view\nend", "m::S.aux::view",
+            "m::(u8,u8)::view", "m::[u8;2]::view", "9m::S::view", "m::1S::view", "m::X::Y<u8>::view",
+        ] {
+            assert_eq!(spec_component(bad, Span::DUMMY).unwrap_err().code, U_IDENT, "{bad}");
+        }
+    }
+
+    #[test]
+    fn inherent_view_declarations_calls_and_index_share_one_spelling() {
+        use crate::{emit_with_jobs, enumerate_with, Rules};
+        use makoto_front::{check_linked_package_as, LanguageProfile, Options};
+
+        for (decl, owner, encoded) in [
+            ("S { n: u8 }", "S", "06d61696e3a3a533a3a76696577"),
+            ("S<T> { n: T }", "S<u8>", "06d61696e3a3a533c75383e3a3a76696577"),
+        ] {
+            let source = format!("struct {decl}
+                impl {owner} {{ spec fn view(&self) -> u8 {{ self.n }} }}
+                fn main() {{ let s = S {{ n: 3 }}; assert s@ == 3; }}");
+            let mut p = check_linked_package_as(
+                LanguageProfile::V0_2, &[("src/main.mkt", source.as_bytes())], &Options::default(), &[],
+            ).unwrap().program;
+            let obs = enumerate_with(&p, Rules::V2).unwrap();
+            let bundle = emit_with_jobs(&p, &obs, 1).unwrap();
+            let global = format!("MakotoPkg.m_main.sf_{encoded}");
+            assert!(bundle.defs.contains(&format!("def m_main.sf_{encoded} ")));
+            assert!(bundle.goals.contains(&global));
+            assert!(bundle.names.globals.contains(&(global, format!("main::main::{owner}::view"))));
+            p.spec_fns[0].name.name = format!("main::{owner}::other");
+            let errors = enumerate_with(&p, Rules::V2).unwrap_err();
+            assert!(errors.iter().any(|d| d.code == U_IDENT));
+        }
+    }
+
+    #[test]
+    fn synthetic_components_are_disjoint_from_source_types_and_each_other() {
+        use TypeOrigin::*;
+        let component = |text: &str, origin| type_component(text, origin, Span::DUMMY);
+        let mut seen = std::collections::BTreeSet::new();
+        for (text, origin) in [
+            ("Result<u64,u8>", Instance),
+            ("Result<u8,u64>", Instance),
+            ("Pair<prelude::Result<(),main::Error>,[u8;32]>", Instance),
+            ("(u8,u64)", Tuple),
+            ("foo<u8>::{closure#2}", Closure),
+            ("{fn#0123456789abcdef}", FnType),
+        ] {
+            let encoded = component(text, Some(origin)).unwrap();
+            assert!(is_ident(&format!("T_{encoded}")));
+            assert!(!is_ident(&encoded));
+            assert!(seen.insert(encoded));
+            assert_eq!(component(text, None).unwrap_err().code, U_IDENT);
+        }
+        assert_eq!(component("Result_u64_u8", None).unwrap(), "Result_u64_u8");
+        assert!(seen.insert(component("{fields#Range}", None).unwrap()));
+        for bad in ["{fields#}", "{fields#0}", "{fields#Range}x", "{fields#R\n}"] {
+            assert_eq!(component(bad, None).unwrap_err().code, U_IDENT);
+        }
+        for (text, origin) in [
+            ("Result<>", Instance),
+            ("Result<u64,,u8>", Instance),
+            ("Result<u8,[u8;01]>", Instance),
+            ("Result<u8,m:Q>", Instance),
+            ("Result<u8,u8>\nend", Instance),
+            ("Result<u8,u8>", Tuple),
+            ("(u8,u64]", Tuple),
+            ("foo::{closure#-1}", Closure),
+            ("{fn#0123456789ABCDEF}", FnType),
+        ] {
+            assert_eq!(component(text, Some(origin)).unwrap_err().code, U_IDENT, "{text}");
+        }
+    }
+
+    #[test]
+    fn result_and_tuple_spellings_match_definitions_goals_and_native_datatypes() {
+        use crate::{emit, enumerate_with, DefinitionBodies, Rules};
+        use makoto_core::TypeDef;
+        use makoto_front::{check_linked_package_as, LanguageProfile, Options};
+        let source = br#"
+            struct Pair(u8, u64);
+            fn parse_len(n: u64) -> Result<u64, u8> {
+                if n > 4 { Err(1) } else { Ok(n) }
+            }
+            fn fill(n: u64) -> Result<u64, u8> {
+                let k: u64 = parse_len(n)?;
+                Ok(k)
+            }
+            fn pair(a: u8) -> (u8, u64) ensures result.0 == a { (a, 7) }
+            fn main() {
+                let x = fill(9);
+                let y = pair(3);
+                let z = Pair(y.0, y.1);
+                assert z.0 == 3;
+            }
+        "#;
+        let mut p = check_linked_package_as(
+            LanguageProfile::V0_2,
+            &[("src/main.mkt", source)],
+            &Options { package: "names".into(), granted: None },
+            &[],
+        ).unwrap().program;
+        assert!(enumerate_with(&p, Rules::V1).is_err());
+        let obs = enumerate_with(&p, Rules::V2).unwrap();
+        let bundle = emit(&p, &obs).unwrap();
+        let result = "0526573756c743c7536342c75383e";
+        let tuple = "02875382c75363429";
+        assert!(bundle.defs.contains(&format!("inductive m_prelude.T_{result} where")));
+        assert!(bundle.defs.contains(&format!("structure m_prelude.T_{tuple} where")));
+        assert!(bundle.defs.contains("structure m_main.T_Pair where\n  f_0 : Int\n  f_1 : Int"));
+        assert!(bundle.defs.contains(&format!("def m_prelude.field_{result}_0_0")));
+        let tag = format!("MakotoPkg.m_prelude.tag_{result}");
+        let defs = DefinitionBodies::from_program(&p).unwrap();
+        assert_eq!(defs.datatypes().tag_variants(&tag), Some(2));
+        assert!(bundle.goals.contains(&tag), "{}", bundle.goals);
+        assert!(bundle.goals.contains(".f_0"));
+        assert!(!bundle.goals.contains("Result<"));
+        assert!(bundle.names.globals.contains(&(
+            format!("MakotoPkg.m_prelude.T_{result}.v_Ok"),
+            "prelude::Result<u64,u8>::Ok".into(),
+        )));
+        assert!(bundle.names.globals.contains(&(
+            format!("MakotoPkg.m_prelude.T_{tuple}.f_0"),
+            "prelude::(u8,u64).0".into(),
+        )));
+        let TypeDef::Struct(pair) = &mut p.types[0] else { panic!("missing Pair") };
+        pair.fields[1].name = "01".into();
+        assert_eq!(crate::defs::defs_text(&p).unwrap_err().code, U_IDENT);
     }
 
     #[test]

@@ -179,9 +179,9 @@ impl ReplayBase {
             Self::Lean(b) => (prove::attempt_all(b, plans, selected, options, progress), None),
             Self::Linear(digest, definitions) => {
                 let directory = options.cache.as_deref().map(witness_cache::directory);
-                let toolchain = crate::identity::build_digest();
+                let keys = witness_cache::Keys::new(crate::identity::build_digest(), g);
                 let results = prove::parallel(plans.len(), options.jobs, &|i| selected(&plans[i]), &|i| {
-                    let (outcome, usage) = witness_cache::attempt(directory.as_deref(), toolchain, definitions, g, *digest, i);
+                    let (outcome, usage) = witness_cache::attempt(directory.as_deref(), keys.for_goal(i), definitions, g, *digest, i);
                     progress(&plans[i], &outcome);
                     (outcome, usage)
                 });

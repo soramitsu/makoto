@@ -124,7 +124,7 @@ fn native_approval_binds_the_recipe_and_reproduces_the_executable() {
         root,
         &[
             "build",
-            "--release",
+            "--release", "--unreviewed",
             "--expect-plan",
             approved,
             "--plan-file",
@@ -139,7 +139,7 @@ fn native_approval_binds_the_recipe_and_reproduces_the_executable() {
     let verify = |path: &Path, code| {
         run(
             root,
-            &["verify", cert.to_str().unwrap(), path.to_str().unwrap()],
+            &["verify", "--unreviewed", cert.to_str().unwrap(), path.to_str().unwrap()],
             code,
         )
     };
@@ -148,7 +148,7 @@ fn native_approval_binds_the_recipe_and_reproduces_the_executable() {
         release["artifact"]
     );
     assert_eq!(Command::new(&artifact).status().unwrap().code(), Some(12));
-    let rebuilt = run(root, &["build", "--release", "--locked"], 0);
+    let rebuilt = run(root, &["build", "--release", "--unreviewed", "--locked"], 0);
     assert_eq!(rebuilt.get("release")["ofuda"], release["ofuda"]);
     let history = run(root, &["why", "--rebuild", "native"], 0);
     assert_eq!(history.get("rebuild")["exit_code"], 0);

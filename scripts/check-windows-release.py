@@ -44,7 +44,7 @@ def qualify(kamotsu, arch, directory, name, count):
             assert result.returncode == 1 and failure in message, message
         return result.stdout
 
-    run("build", "--release", "--native-proofs")
+    run("build", "--release", "--unreviewed", "--native-proofs")
     release = generation(package)
     cert = release / f"{name}.ofuda"
     binary = release / f"{name}.exe"
@@ -63,13 +63,13 @@ def qualify(kamotsu, arch, directory, name, count):
     reference = run("run")
     output = subprocess.run([binary], cwd=package, input=b"", capture_output=True, check=True)
     assert output.stdout == reference, (output.stdout, reference)
-    run("verify", cert, binary)
+    run("verify", "--unreviewed", cert, binary)
 
     # Rebuild from the lock with an empty output directory and regenerate the witnesses.
     first = contents(release)
     lock = (package / "Kamotsu.lock").read_bytes()
     (package / "target").rename(package / "first-build")
-    run("build", "--release", "--locked")
+    run("build", "--release", "--unreviewed", "--locked")
     assert generation(package) == release and contents(release) == first
     assert (package / "Kamotsu.lock").read_bytes() == lock
 
@@ -77,17 +77,17 @@ def qualify(kamotsu, arch, directory, name, count):
         run("test", "--native")
         altered = package / "changed.exe"
         altered.write_bytes(image + b"\0")
-        run("verify", cert, altered, failure="K0403")
+        run("verify", "--unreviewed", cert, altered, failure="K0403")
         other = "aarch64" if arch == "x86_64" else "x86_64"
         copy = package / "changed"
         shutil.copytree(release, copy)
         wrong = copy / cert.name
         wrong.write_bytes(cert.read_bytes().replace(triple.encode(), f"{other}-pc-windows-msvc".encode()))
-        run("verify", wrong, binary, failure="codegen.target")
+        run("verify", "--unreviewed", wrong, binary, failure="codegen.target")
         wrong.write_bytes(cert.read_bytes())
         witness = next((copy / f"{name}.evidence").iterdir())
         witness.write_bytes(witness.read_bytes() + b"!")
-        run("verify", wrong, binary, failure="evidence")
+        run("verify", "--unreviewed", wrong, binary, failure="evidence")
     print(f"{name}: {count} obligations, {triple}, verified and reproduced "
           f"(toolchain {receipt['toolchain']['build']})", flush=True)
 

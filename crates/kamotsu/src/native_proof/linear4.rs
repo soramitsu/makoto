@@ -1,6 +1,7 @@
 //! [0.2] The goal preparation of `makoto-linear/4` (A3 §5). Every rule rewrites the
 //! verifier-selected goal into one that implies it:
 //!
+//! - a positive premise is weakened to a consequence under its original guards, or
 //! - a subterm is replaced by a term equal to it under the definitions of A1 §11.2 (for
 //!   every value of its free variables), or
 //! - a closed subterm (one whose variables are all outer binders) is replaced, at every
@@ -12,8 +13,17 @@
 //! fires only on the exact term shapes Ukehi's rules version 2 emit (ch. 04 §9.3, A1 §11)
 //! and leaves every other term unchanged. A goal without those shapes, products or wide
 //! literals is returned unchanged.
+mod closed_vector;
+mod constructor;
+mod contiguous;
+mod finite_collections;
+mod guarded_data;
+mod guarded_push;
+mod host_equality;
 mod list_writes;
 mod products;
+mod records;
+mod sequences;
 mod tags;
 mod wide;
 
@@ -31,10 +41,54 @@ pub(super) const LIMIT: &str = "native proof limit: makoto-linear/4 preparation"
 /// The prepared goal. Replay regenerates it from the original goal; evidence never
 /// supplies a prepared term.
 pub(super) fn prepare(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, |_| Ok(()))
+}
+
+pub(super) fn prepare_contiguous(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, contiguous::normalize)
+}
+
+pub(super) fn prepare_push(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    if !goal.binders.iter().any(|b| matches!(b.carrier, Carrier::Vector(_))) {
+        return Err("no vector binder".into());
+    }
+    prepare_with(goal, definitions, guarded_push::normalize)
+}
+
+pub(super) fn prepare_host(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, host_equality::prepare)
+}
+
+pub(super) fn prepare_collections(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    finite_collections::prepare(goal, definitions)
+}
+
+pub(super) fn prepare_guarded_data(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    guarded_data::prepare(goal, definitions)
+}
+
+pub(super) fn prepare_records(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    records::prepare(goal, definitions)
+}
+
+pub(super) fn prepare_sequences(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    sequences::prepare(goal, definitions)
+}
+
+pub(super) fn prepare_equality(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, constructor::equality)
+}
+
+pub(super) fn prepare_constructor(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, constructor::prepare)
+}
+
+fn prepare_with(goal: &Goal, definitions: &DefinitionBodies, normalize: fn(&mut Prep) -> R<()>) -> R<Goal> {
     // Right introduction of the claim's leading universals and implications (the version 3
     // rule) makes the index of a frame claim an outer binder, so its reads are closed.
     let opened = super::quantifiers::open(goal).unwrap_or_else(|_| goal.clone());
     let mut prep = Prep::new(opened, definitions);
+    normalize(&mut prep)?;
     list_writes::prepare(&mut prep)?;
     tags::prepare(&mut prep)?;
     // Products read the literal bounds before wide literals are re-expressed.
@@ -384,6 +438,45 @@ mod tests {
         for g in cases {
             assert_eq!(prepare(&g, &defs).unwrap(), g);
         }
+    }
+
+    #[test]
+    fn a_different_window_guard_cannot_justify_a_read() {
+        use ukehi::term::{imp, seq_get, seq_len};
+        let defs = DefinitionBodies::default();
+        let list = Carrier::List(Box::new(Carrier::Int));
+        let (old, bytes, new) = (Bv::new("old"), Bv::new("bytes"), Bv::new("new"));
+        let g = |end: i64| {
+            let window = ukehi::term::conj_keep(vec![
+                le(int(0), int(1)), le(int(1), int(3)), le(int(end), seq_len(old.var())),
+            ]);
+            let splice = app(Term::Const("Makoto.V2.list_splice"), vec![old.var(), int(1), int(3), bytes.var()]);
+            goal(
+                &[(&old, list.clone()), (&bytes, list.clone()), (&new, list.clone())],
+                vec![imp(window, eq(new.var(), splice))],
+                eq(seq_get(new.var(), int(0)), seq_get(old.var(), int(0))),
+            )
+        };
+        let has_read = |end| prepare(&g(end), &defs).unwrap().hyps.iter().any(|h| h.origin == "splice read");
+        assert!(has_read(3));
+        assert!(!has_read(4));
+    }
+
+    #[test]
+    fn literal_products_are_exact_and_bounded_before_wide_encoding() {
+        let defs = DefinitionBodies::default();
+        let x = BigInt::from(u64::MAX);
+        let product = |x: &BigInt, y: &BigInt| infix(Op::Mul, Term::Int(x.clone()), Term::Int(y.clone()));
+        for y in [&x, &-x.clone()] {
+            let g = goal(&[], vec![], eq(product(&x, y), Term::Int(&x * y)));
+            let prepared = prepare(&g, &defs).unwrap();
+            let Term::Infix(Op::Eq, a, b) = prepared.claim else { panic!() };
+            assert_eq!(a, b);
+            assert_eq!(prepared.binders.len(), 1);
+        }
+        let large = BigInt::from(1) << 65;
+        let g = goal(&[], vec![], eq(product(&large, &large), int(0)));
+        assert_eq!(prepare(&g, &defs).unwrap(), g);
     }
 
     #[test]

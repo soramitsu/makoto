@@ -347,7 +347,7 @@ impl Walk<'_> {
             // S3: own definitions a client can come to depend on, private ones included.
             let opens = matches!(
                 item.kind,
-                ItemKind::Struct | ItemKind::Enum | ItemKind::Alias | ItemKind::Refinement | ItemKind::Constant | ItemKind::SpecFunction
+                ItemKind::Struct | ItemKind::Enum | ItemKind::Alias | ItemKind::Refinement | ItemKind::Constant | ItemKind::SpecFunction | ItemKind::Trait
             );
             if opens && self.opened.insert(target) {
                 for r in inner {

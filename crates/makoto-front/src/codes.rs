@@ -308,6 +308,9 @@ pub const DROP_WHILE_LENT: &str = "E0664";
 pub const LINEAR_NOT_CONSUMED: &str = "E0665";
 /// [0.2] A linear element type in a collection or position that requires affine elements.
 pub const LINEAR_ELEMENT: &str = "E0666";
+/// [0.2] A mutable component of a refined value is lent without a postcondition
+/// specifying the component's final value (ch. 02 §11.4).
+pub const COMPONENT_POSTCONDITION: &str = "E0667";
 
 // ---------------------------------------------------------------------------------------------
 // Effects and capabilities (ch. 01 §5)

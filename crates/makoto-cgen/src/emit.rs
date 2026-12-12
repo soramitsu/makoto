@@ -204,12 +204,20 @@ pub(crate) fn translation_unit_with(
     }
     // [0.2] A 0.2 program with a host effect or `thread` runs under the host runtime's
     // `mk_rt_main`, in checked and release builds alike.
+    let captures_env = program.fns.iter().any(|f| f.intrinsic == Some(Intrinsic::Heap(HeapOp::VecEnvCopy)));
+    let has_host = captures_env || !host_ops.is_empty();
+    if captures_env {
+        declarations.push_str("extern int64_t mk_vec_env_copy(uint8_t *, uint64_t, uint64_t *);\n");
+    }
+    if program.fns.iter().any(|f| f.intrinsic == Some(Intrinsic::Heap(HeapOp::EnvLookup))) {
+        declarations.push_str(include_str!("env_lookup.h"));
+    }
     let threads = profile_02 && crate::profile::uses_thread(program);
-    let runtime_main = profile_02 && library.is_none() && (threads || !host_ops.is_empty());
+    let runtime_main = profile_02 && library.is_none() && (threads || has_host);
     if library.is_some() && threads {
         return Err(unsupported(Span::DUMMY, "native library using tasks, locks or atomics of the host runtime"));
     }
-    if !host_ops.is_empty() {
+    if has_host {
         if mode != Mode::Checked && !runtime_main { return Err(unsupported(Span::DUMMY, "native host calls require checked execution")); }
         if !runtime_main { declarations.push_str("extern void mk_os_init(int, char **);\n"); }
         for op in &host_ops {
@@ -217,7 +225,7 @@ pub(crate) fn translation_unit_with(
         }
     }
     // Library callers, host operations and test harnesses may share stdin.
-    let standalone = library.is_none() && host_ops.is_empty() && cases.is_empty() && !runtime_main;
+    let standalone = library.is_none() && !has_host && cases.is_empty() && !runtime_main;
     let mut code = Code::default();
     let mut decimal = DecimalOutput::default();
     let mut needs_checked_fault = false;
@@ -393,6 +401,7 @@ pub(crate) fn translation_unit_with(
             route,
             id,
             profile_02,
+            range_guards: !profile_02 || !crate::profile::func_02(func),
             extra: &mut extra,
             loops: Vec::new(),
         };
@@ -400,7 +409,7 @@ pub(crate) fn translation_unit_with(
         code.end();
     }
     if let Some(modules) = library {
-        if !host_ops.is_empty() {
+        if has_host {
             return Err(unsupported(Span::DUMMY, "native library using a process-initialized host runtime"));
         }
         // Keep unused source helpers warning-clean under the checked -Werror toolchain.
@@ -464,6 +473,14 @@ pub(crate) fn translation_unit_with(
         code.end();
         code.begin(MAIN_WITH_ARGS);
         if !cases.is_empty() {
+            // The native test launcher starts with an empty environment
+            // except for sanitizer configuration. The sanitizer has read
+            // those options before main. Restore the interpreter's empty
+            // world before starting any worker or executing user code.
+            if captures_env || host_ops.contains(&HostOp::EnvGet) {
+                code.line("extern int unsetenv(const char *);");
+                code.line("if (unsetenv(\"ASAN_OPTIONS\") || unsetenv(\"TSAN_OPTIONS\")) return 2;");
+            }
             code.line("if (argc != 2 || !argv[1][0]) return 2;");
             code.line("size_t selected = 0;");
             code.begin("for (const char *p = argv[1]; *p; ++p)");
@@ -475,11 +492,13 @@ pub(crate) fn translation_unit_with(
             code.line(format!("if (selected >= {}) return 2;", cases.len()));
             code.line("mk_selected_case = selected;");
         }
-        // Without `thread` there is no task stack and no worker: the entry runs on this thread.
-        let (workers, stack) = if threads { (runtime.workers, runtime.task_stack_kib) } else { (0, 0) };
+        // The manifest is part of the artifact even if a granted thread
+        // capability goes unused. Only the threaded entry creates workers.
+        let start = if threads { "mk_rt_main" } else { "mk_rt_main_single" };
+        let (workers, stack) = (runtime.workers, runtime.task_stack_kib);
         code.line("uint8_t status = 0;");
         code.line(format!("mk_rt_set_max_handles(UINT32_C({}));", runtime.max_handles));
-        code.line(format!("mk_rt_main(argc, argv, mk_entry, &status, UINT32_C({workers}), UINT32_C({stack}));"));
+        code.line(format!("{start}(argc, argv, mk_entry, &status, UINT32_C({workers}), UINT32_C({stack}));"));
         code.line("return (int)status;");
         code.end();
     } else {
@@ -506,12 +525,12 @@ pub(crate) fn translation_unit_with(
         }
         code.begin(if code.reads_owned_stdin {
             "static int mk_run_with_stdin(void)"
-        } else if cases.is_empty() && host_ops.is_empty() {
+        } else if cases.is_empty() && !has_host {
             "int main(void)"
         } else {
             MAIN_WITH_ARGS
         });
-        if !host_ops.is_empty() { code.line("mk_os_init(argc, argv);"); }
+        if has_host { code.line("mk_os_init(argc, argv);"); }
         for (index, f) in program.fns.iter().enumerate() {
             if f.intrinsic.is_none() {
                 // Uncalled functions, including #[test] functions, still have internal linkage.
@@ -933,6 +952,8 @@ struct Function<'p, 'e> {
     id: FnId,
     /// [0.2] The program uses a 0.2 construct.
     profile_02: bool,
+    /// The function has only 0.1 shapes, even when called by a 0.2 program.
+    range_guards: bool,
     extra: &'e mut emit_02::Extra,
     loops: Vec<emit_02::LoopFrame>,
 }
@@ -1384,35 +1405,44 @@ impl Function<'_, '_> {
                 }
             }
             StmtKind::Switch { scrutinee, arms } => self.switch(scrutinee, arms, span)?,
-            StmtKind::While { head, cond, body, .. } if self.profile_02 => {
-                self.loop_02(stmt.site, head, cond, body, span)?
-            }
             StmtKind::While {
                 head, cond, body, unroll, ..
             } => {
                 let unroll = *unroll || self.inferred_loop == Some(stmt.site);
-                if let Some(plan) =
-                    crate::parallel_loops::LoopPlan::analyze(self.func, head, cond, body, self.mode, Some(self.tables))
-                {
-                    self.out.line(plan.emit(self.kernels));
-                } else if let Some(checks) =
-                    crate::range_checks::analyze(self.func, head, cond, body)
-                {
+                let scalar = |this: &mut Self| {
+                    if this.profile_02 {
+                        this.loop_02(stmt.site, head, cond, body, span)
+                    } else {
+                        this.emit_loop(head, cond, body, span, unroll)
+                    }
+                };
+                if !self.range_guards {
+                    return scalar(self);
+                }
+                if !self.profile_02 {
+                    if let Some(plan) = crate::parallel_loops::LoopPlan::analyze(
+                        self.func, head, cond, body, self.mode, Some(self.tables),
+                    ) {
+                        self.out.line(plan.emit(self.kernels));
+                        return scalar(self);
+                    }
+                }
+                if let Some(checks) = crate::range_checks::analyze(self.func, head, cond, body) {
                     if let Some(guard) = &checks.guard {
                         self.out.begin(&format!("if ({guard})"));
                     }
                     let previous = std::mem::replace(&mut self.in_range, checks.sites);
-                    self.emit_loop(head, cond, body, span, unroll)?;
+                    scalar(self)?;
                     self.in_range = previous;
                     if checks.guard.is_some() {
                         self.out.end();
                         self.out.begin("else");
-                        self.emit_loop(head, cond, body, span, unroll)?;
+                        scalar(self)?;
                         self.out.end();
                     }
                     return Ok(());
                 }
-                self.emit_loop(head, cond, body, span, unroll)?;
+                scalar(self)?;
             }
             StmtKind::Return { value } => {
                 let ret = match value {
@@ -1672,7 +1702,7 @@ impl Function<'_, '_> {
             ),
             Rvalue::None => format!("({name}){{0}}"),
             Rvalue::Variant { index, fields, .. } if fields.is_empty() => format!("({name}){{ .tag = UINT32_C({index}) }}"),
-            Rvalue::Variant { .. } | Rvalue::Tag(_) | Rvalue::Unbox(_) => match self.rvalue_02(&ty, &target, rv, stmt)? {
+            Rvalue::Variant { .. } | Rvalue::Tag(_) | Rvalue::Unbox(_) | Rvalue::Unpack(_) => match self.rvalue_02(&ty, &target, rv, stmt)? {
                 Some(value) => value,
                 None => return Ok(()),
             },

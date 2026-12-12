@@ -97,7 +97,7 @@ pub(crate) fn source_ofuda_with_core(
         None => p.digest().map_err(|e| crate::prove::one(crate::codes::INTERNAL_MISMATCH, format!("Core is not canonical JSON: {e}")))?,
     };
     let mode = source_mode(pkg).map_err(|e| crate::prove::one(crate::codes::SOURCE, e))?;
-    let services = pkg.language().is_02().then(|| services(pkg));
+    let services = pkg.language().is_02().then(|| services(pkg)).transpose()?;
     let mut toolchain = toolchain.clone();
     if services.is_some() {
         toolchain = crate::identity::for_language(toolchain, pkg.language());
@@ -140,7 +140,7 @@ pub(crate) fn source_ofuda_with_core(
 
 /// [0.2] The fields of ch. 05 §11.5 for a 0.2 package, regenerated from its Core, its manifest
 /// and the running toolchain.
-pub(crate) fn services(pkg: &Package) -> Services {
+pub(crate) fn services(pkg: &Package) -> Result<Services, makoto_base::Diagnostics> {
     let p = pkg.program();
     let library = pkg.manifest.library.is_some();
     let reachable = reachable_fns(p, library);
@@ -153,19 +153,19 @@ pub(crate) fn services(pkg: &Package) -> Services {
     intrinsics.sort();
     intrinsics.dedup_by(|a, b| a.name == b.name);
     let partial = reachable.iter().map(|f| p.func(*f)).filter(|f| f.partial).map(|f| f.name.to_string()).collect();
-    let runtime = pkg.manifest.runtime_config().map(|config| RuntimeRecord {
+    let runtime = pkg.manifest.runtime_config().map(|config| Ok::<_, makoto_base::Diagnostics>(RuntimeRecord {
         workers: config.workers,
         task_stack_kib: config.task_stack_kib,
         max_handles: config.max_handles,
-        components: crate::release::runtime_components(pkg),
-    });
-    Services {
+        components: crate::release::runtime_components(pkg)?,
+    })).transpose()?;
+    Ok(Services {
         std: crate::identity::std_digest(),
         intrinsic_contracts: crate::identity::intrinsic_contracts_digest(),
         intrinsics,
         partial,
         runtime,
-    }
+    })
 }
 
 /// [0.2] The functions reachable from the entry point of a binary, or from the public
@@ -335,7 +335,8 @@ fn singleton(p: &Program, t: &Ty) -> bool {
             TypeDef::Struct(s) => s.fields.iter().all(|fd| singleton(p, &fd.ty)),
             _ => false,
         },
-        Ty::Enum(id) => matches!(p.ty(*id), TypeDef::Enum(e) if e.variants.len() == 1),
+        Ty::Enum(id) => matches!(p.ty(*id), TypeDef::Enum(e)
+            if e.variants.len() == 1 && e.payload(0).iter().all(|t| singleton(p, t))),
         _ => false,
     }
 }
@@ -382,7 +383,11 @@ pub fn apply_rebuild(o: &mut Ofuda, bytes: &[u8], native: Option<&NativeBuild>, 
 /// checks every obligation and the complete assumption ledger. An example authored only
 /// by a downstream consumer cannot satisfy a library's own example requirements.
 pub fn package_verdict(pkg: &Package, o: &Ofuda, facts: &ofuda::Facts) -> ofuda::Verdict {
-    let mut verdict = ofuda::evaluate(&pkg.policy(), o, facts);
+    reviewed_package_verdict(pkg, o, facts, &BTreeSet::new())
+}
+
+pub(crate) fn reviewed_package_verdict(pkg: &Package, o: &Ofuda, facts: &ofuda::Facts, signed: &BTreeSet<String>) -> ofuda::Verdict {
+    let mut verdict = ofuda::policy::evaluate_reviewed(&pkg.policy(), o, facts, signed);
     for (name, dep) in &pkg.dependencies {
         let (outside, examples) = scope_specification(&dep.modules, &facts.public_fns_outside_spec_files, &o.examples);
         let mut scope = o.clone();
@@ -396,7 +401,7 @@ pub fn package_verdict(pkg: &Package, o: &Ofuda, facts: &ofuda::Facts) -> ofuda:
             public_fns_outside_spec_files: outside,
             rebuild: facts.rebuild,
         };
-        for mut reason in ofuda::evaluate(&dep.policy, &scope, &scoped_facts).reasons {
+        for mut reason in ofuda::policy::evaluate_reviewed(&dep.policy, &scope, &scoped_facts, signed).reasons {
             reason.message = format!("dependency `{name}`: {}", reason.message);
             verdict.reasons.push(reason);
             verdict.pass = false;
@@ -461,6 +466,37 @@ pub(crate) fn public_fns_outside_spec_files(pkg: &Package) -> BTreeSet<String> {
 #[cfg(test)]
 mod services_tests {
     use super::*;
+
+    #[test]
+    fn one_variant_enums_are_singletons_only_with_singleton_payloads() {
+        let source = b"
+            pub enum Flag { On }
+            #[derive(Copy)]
+            pub enum Token { Mark(Flag) }
+            #[derive(Copy)]
+            pub enum Value { Number(Flag, u8) }
+            pub fn flag() -> Flag { Flag::On }
+            pub fn token() -> Token { Token::Mark(Flag::On) }
+            pub fn value() -> Value { Value::Number(Flag::On, 7) }
+            pub fn replace_value(x: &mut Value) { x = Value::Number(Flag::On, 7); }
+            fn main() {}";
+        let options = makoto_front::Options { package: "probe".into(), ..Default::default() };
+        let out = makoto_front::check_linked_package_as(
+            makoto_front::LanguageProfile::V0_2,
+            &[("src/main.mkt", source.as_slice())],
+            &options,
+            &[],
+        ).unwrap();
+        let p = &out.program;
+        let lints = harae::lint(p, &[]);
+        for (name, exempt) in [("flag", true), ("token", true), ("value", false), ("replace_value", false)] {
+            let i = p.fns.iter().position(|f| f.name.name == name).unwrap();
+            assert_eq!(singleton_outcome(p, FnId(i as u32)), exempt, "{name}");
+            let missing_negative = lints.iter().any(|d| d.code == harae::MISSING_EXAMPLES
+                && d.span == p.fns[i].span && d.message.contains("no negative example"));
+            assert_eq!(missing_negative, !exempt, "{name}");
+        }
+    }
 
     #[test]
     fn instances_of_a_generic_function_share_one_example_record() {

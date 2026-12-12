@@ -57,6 +57,7 @@ def rust_reader(work, items):
 
 def samples(work, names, tags, profile):
     payloads = {key: data for key, (data, _, _) in schema.payloads(names, tags, profile).items()}
+    payloads.update({key: data for key, (data, _, _) in schema.services_cases(names, tags).items()})
     original = json.loads(payloads["direct"])
     payloads["escaped-name"] = identity.canonical(dict(original, id='λ\\\t\n\r\b\f\x00\x1f"ß/'))
     payloads["isolated-surrogate"] = payloads["direct"].replace("λ".encode(), br"\ud800")
@@ -77,18 +78,54 @@ def samples(work, names, tags, profile):
     return {name: work / name for name in payloads}
 
 
-def archive_evidence(archive):
+def check_binding(profile, base, goal, cert):
+    if (not identity.matches_profile(profile, cert)
+            or (cert["base"], cert["id"], cert["goal"]) != (base, goal["id"], goal["goal"])):
+        raise ValueError(f'{goal["id"]} has an incompatible certificate identity')
+
+
+def binding_controls(fixtures):
+    # Wire validity alone does not imply that a witness belongs at this
+    # occurrence. Test the two versions and each prepared subprofile separately.
+    for name in ("direct", "v4-raw", "v4-prepare", "v4-contiguous", "v4-push", "v4-host", "v4-constructor", "v4-data", "v4-records",
+                 "v4-finite", "v4-equality", "v4-sequences"):
+        cert = json.loads(fixtures[name].read_bytes())
+        profile = identity.PROFILE if name == "direct" else identity.PROFILE_4
+        goal = {"id": cert["id"], "goal": cert["goal"]}
+        check_binding(profile, cert["base"], goal, cert)
+        other = identity.PROFILE_4 if profile == identity.PROFILE else identity.PROFILE
+        for changed in (dict(cert, id="other"), dict(cert, base=cert["goal"]),
+                        dict(cert, goal=cert["base"]), dict(cert, profile=other),
+                        dict(cert, prepared=False), dict(cert, profile=identity.CONTIGUOUS, prepared=False)):
+            try:
+                check_binding(profile, cert["base"], goal, changed)
+            except ValueError:
+                continue
+            raise ValueError(f"{name}: mismatched identity accepted")
+
+
+def archive_evidence(archive, work):
     ofuda = json.loads(archive.read_bytes())
-    if ofuda["toolchain"]["saniwa_profile"] != identity.PROFILE:
-        raise ValueError(f"{archive} uses a different profile")
+    identity.native_rules(ofuda["toolchain"])
     paths = []
+    seen = set()
     for goal in ofuda["obligations"]:
+        if goal["id"] in seen:
+            raise ValueError(f'duplicate obligation {goal["id"]}')
+        seen.add(goal["id"])
         if goal["status"] != "proved":
             raise ValueError(f'{goal["id"]} has no accepted witness')
         p = archive.with_suffix(".evidence") / identity.file_key(goal["evidence"])
-        if identity.tagged("evidence", p.read_bytes()) != goal["evidence"]:
+        with p.open("rb") as stream:
+            data = stream.read((1 << 20) + 1)
+        if len(data) > 1 << 20 or identity.tagged("evidence", data) != goal["evidence"]:
             raise ValueError(f'{goal["id"]} has incorrect evidence bytes')
-        paths.append(p)
+        check_binding(ofuda["toolchain"]["saniwa_profile"], ofuda["base"], goal, json.loads(data))
+        # Feed both readers exactly the bytes just authenticated, even if the
+        # package is rebuilt concurrently.
+        snapshot = work / ("released-" + p.name)
+        snapshot.write_bytes(data)
+        paths.append(snapshot)
     return paths
 
 
@@ -98,7 +135,8 @@ def compare(work, archives, lean_path):
     exe = rust_reader(work, items)
     fixtures = samples(work, selectors, tags, items[-1].split('"')[1])
     paths = list(fixtures.values())
-    released = [p for a in archives for p in archive_evidence(a)]
+    binding_controls(fixtures)
+    released = [p for a in archives for p in archive_evidence(a, work)]
     paths.extend(released)
     index = work / "files.json"
     index.write_text(json.dumps([str(p) for p in paths]))
@@ -115,13 +153,17 @@ def compare(work, archives, lean_path):
         if a != b:
             raise ValueError(f"reader disagreement for {p}: Rust {a}, Lean {b}")
     verdicts = dict(zip(fixtures, reference[:len(fixtures)], strict=True))
-    for name in ("direct", "wire-steps", "escaped-name", "max-i64", "exists-min"):
+    for name in ("direct", "wire-steps", "escaped-name", "max-i64", "exists-min",
+                 "v4-raw", "v4-prepare", "v4-contiguous", "v4-push", "v4-host", "v4-constructor", "v4-data", "v4-records",
+                 "v4-finite", "v4-equality", "v4-equality-tree", "v4-equality-pruned", "v4-equality-parts",
+                 "v4-sequences", "v4-sequences-tree", "v4-sequences-pruned", "v4-sequences-parts",
+                 "v4-prepare-pruned", "v4-contiguous-tree"):
         if verdicts[name] != "true":
             raise ValueError(f"canonical fixture refused: {name}")
     for name in ("duplicate", "unknown-field", "bad-utf8", "empty-steps", "above-signed", "trailing",
                  "isolated-surrogate", "huge-exponent", "zero-fraction", "negative-split", "wrong-depth",
                  "invalid-pair", "exists-underflow", "too-long", "extra-close", "second-certificate",
-                 "truncated-utf8-suffix"):
+                 "truncated-utf8-suffix", "v4-explicit-false", "v4-integer"):
         if verdicts[name] != "false":
             raise ValueError(f"invalid encoding accepted: {name}")
     for p, result in zip(released, reference[len(fixtures):], strict=True):

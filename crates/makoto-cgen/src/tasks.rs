@@ -46,6 +46,7 @@ pub(crate) const ATOMIC_PRELUDE: &str = r#"#if defined(__clang__)
 /// `c7df145`): `mk_rt_main` has the six parameters of plan §1.7, and the handle bound is set
 /// by `mk_rt_set_max_handles` before it.
 pub(crate) const RUNTIME_DECLARATIONS: &str = "extern void mk_rt_main(int, char **, void (*)(void *), void *, uint32_t, uint32_t);
+extern void mk_rt_main_single(int, char **, void (*)(void *), void *, uint32_t, uint32_t);
 extern void mk_rt_set_max_handles(uint32_t);
 extern uint64_t mk_rt_spawn(void (*)(void *, void *), void *, uint64_t);
 extern void mk_rt_join(uint64_t, void *);
@@ -149,7 +150,9 @@ pub(crate) const INTRINSIC_FAULT: &str = r#"static _Noreturn void mk_intrinsic_f
 pub(crate) fn heap_declarations(source: HeapSource, grow: bool, body: &str) -> String {
     let realloc = grow || body.contains("mk_heap_realloc(");
     let alloc = body.contains("mk_heap_alloc(") || (realloc && source == HeapSource::Process);
-    let free = body.contains("mk_heap_free(") || (realloc && source == HeapSource::Process);
+    // PROCESS_REALLOC uses C free directly. A returned vector can need
+    // growth without any drop in this translation unit.
+    let free = body.contains("mk_heap_free(");
     let mut out = String::new();
     match source {
         HeapSource::Runtime => out.push_str(RUNTIME_HEAP),
@@ -174,4 +177,22 @@ pub(crate) fn heap_declarations(source: HeapSource, grow: bool, body: &str) -> S
         out.push_str(VEC_GROW);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_growth_only_emits_the_allocator_helpers_it_calls() {
+        for source in [HeapSource::Process, HeapSource::Library] {
+            let grow = heap_declarations(source, true, "");
+            assert!(grow.contains(VEC_GROW));
+            assert_eq!(grow.contains("mk_heap_alloc("), source == HeapSource::Process);
+            assert!(grow.contains("mk_heap_realloc("));
+            assert!(!grow.contains(C_FREE));
+            let drop = heap_declarations(source, true, "mk_heap_free(p, size, align);");
+            assert_eq!(drop.matches(C_FREE).count(), 1);
+        }
+    }
 }

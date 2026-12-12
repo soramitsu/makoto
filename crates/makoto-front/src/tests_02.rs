@@ -7,6 +7,10 @@
 
 use super::*;
 
+mod boxed_examples;
+mod collections;
+mod linear;
+
 fn lower(src: &str) -> Result<Program, Diagnostics> {
     lower_02(&[("src/main.mkt", src)])
 }
@@ -131,6 +135,34 @@ fn main() {{ let s = score(K::Q {{ a: 3, b: false }}); let g = get(Some(2)); }}"
     let all = stmts(&p);
     // `Option<u8>` keeps the 0.1 spelling.
     assert!(all.iter().any(|s| matches!(s, StmtKind::Switch { arms, .. } if arms.iter().any(|a| matches!(a.pattern, Pattern::Some(Some(_)))))));
+}
+
+#[test]
+fn payload_enum_moves_are_checked_before_core_copy_lowering() {
+    let decl = "enum Value { Number(u8) }";
+    let src = format!("{decl}
+fn value() -> Value {{ Value::Number(7) }}
+fn pass(v: Value) -> Value {{ v }}
+fn pack(v: Value) -> Option<Value> {{ Some(pass(v)) }}
+fn unpack(x: Option<Value>) -> Value {{ match x {{ Some(v) => v, None => value() }} }}
+fn array(a: [Value; 1]) -> [Value; 1] {{ a }}
+fn main() {{ let v = unpack(pack(value())); let a = array([v]); }}");
+    let (mut p, _) = ok02(&src);
+    assert!(stmts(&p).iter().any(|s| matches!(s,
+        StmtKind::Switch { scrutinee: Operand::Copy(_), arms }
+            if arms.iter().any(|a| matches!(a.pattern, Pattern::Some(Some(_)))))));
+    let pass = p.fns.iter_mut().find(|f| f.name.name == "pass").unwrap();
+    let ret = &mut pass.body.as_mut().unwrap().last_mut().unwrap().kind;
+    let StmtKind::Return { value: Some(Operand::Copy(id)) } = ret else { panic!("{ret:?}") };
+    *ret = StmtKind::Return { value: Some(Operand::Move(*id)) };
+    assert!(makoto_validate::validate(&p).unwrap_err().iter().any(|d| d.code == makoto_validate::validate::E_EXEC_TYPING));
+
+    let reuse = "fn twice(x: Value) -> Value { let y = x; x } fn main() {}";
+    err02(&format!("{decl} {reuse}"), codes::USE_AFTER_MOVE);
+    err02(&format!("{decl} fn take(x: &Value) -> Value {{ x }} fn main() {{}}"), codes::MOVE_OUT_OF_PLACE);
+    ok02(&format!("#[derive(Copy)] {decl} {reuse}"));
+    let (owned, _) = ok02("struct W { x: u8 } enum E { Wrap(W) } fn pass(x: E) -> E { x } fn main() {}");
+    assert!(stmts(&owned).iter().any(|s| matches!(s, StmtKind::Return { value: Some(Operand::Move(_)) })));
 }
 
 #[test]
@@ -308,6 +340,69 @@ fn main() { let mut c = Counter::new(); c.bump(); let v = c.get(); }";
     err02("struct S { a: u8 }\nfn main() { let s = S { a: 1 }; let x = s.nope(); }", codes::METHOD_NOT_FOUND);
 }
 
+#[test]
+fn inherent_contracts_keep_distinct_review_and_reference_names() {
+    let spec = "
+pub enum A { First }
+pub enum B { Second }
+pub fn code() -> u8 ensures result == 0;
+impl A { pub fn code(&self) -> u8 ensures result == 1; }
+impl B { pub fn code(&self) -> u8 ensures result == 2; }
+example code() == 0;
+example A::code(A::First) == 1;
+example B::code(B::Second) == 2;";
+    let body = "
+impl B { pub fn code(&self) -> u8 { 2 } }
+impl A { pub fn code(&self) -> u8 { 1 } }
+pub fn code() -> u8 { 0 }";
+    let options = Options { package: "probe".into(), ..Options::default() };
+    let check = |spec: &str, body: &str| {
+        let files = [
+            ("src/main.mkt", b"mod data; fn main() {}".as_slice()),
+            ("src/data.spec.mkt", spec.as_bytes()),
+            ("src/data.mkt", body.as_bytes()),
+        ];
+        check_linked_package_as(LanguageProfile::V0_2, &files, &options, &[])
+    };
+    let out = check(spec, body).unwrap();
+    let names = ["code", "data::A::code", "data::B::code"].map(|name| QName::new("data", name));
+    assert_eq!(out.public_contracts, BTreeMap::from(names.clone().map(|name| (name, true))));
+    assert!(out.public_without_contract.is_empty());
+    assert_eq!(out.examples.iter().map(|e| &e.callee_name).collect::<Vec<_>>(), names.each_ref());
+    for name in &names {
+        assert_eq!(out.references.items.iter().filter(|item| item.name == *name).count(), 1);
+        let observations = out.references.references.iter().filter(|r| {
+            r.site == refs::Site::Example && out.references.items[r.target].name == *name
+        });
+        assert_eq!(observations.count(), 1);
+        assert!(out.surface.declarations[name].spec_defined);
+    }
+    let owners = BTreeMap::from([("main".into(), "probe".into()), ("data".into(), "probe".into())]);
+    surface::compare(&out.surface, &owners, &out.surface, &owners).unwrap();
+    let mismatch = check(spec, &body.replacen("&self", "&mut self", 1)).unwrap_err();
+    assert!(mismatch.iter().any(|d| d.code == codes::DECL_MISMATCH));
+}
+
+#[test]
+fn spec_examples_cannot_observe_an_implementation_only_method() {
+    let options = Options { package: "probe".into(), ..Options::default() };
+    let check = |spec: &str| {
+        let files = [
+            ("src/main.mkt", b"mod data; fn main() {}".as_slice()),
+            ("src/data.spec.mkt", spec.as_bytes()),
+            ("src/data.mkt", b"impl A {
+                fn code(&self) -> u8 ensures result == 1 { 1 }
+                fn read(&self) -> u8 { self.code() }
+            }".as_slice()),
+        ];
+        check_linked_package_as(LanguageProfile::V0_2, &files, &options, &[])
+    };
+    // A private helper is still usable through the implicit loan of self.
+    check("pub enum A { First }").unwrap();
+    let errors = check("pub enum A { First } example A::code(A::First) == 1;").unwrap_err();
+    assert_eq!(errors.iter().filter(|d| d.code == codes::SPEC_FILE_REFERENCE).count(), 1);
+}
+
 const LOANS: &str = "
 fn g(a: &mut [u8; 4], b: &u8) {}
 fn two(a: &mut u8, b: &mut u8) {}
@@ -389,10 +484,8 @@ fn main() {
 #[test]
 fn the_gate_names_what_is_not_checked_yet() {
     for (src, code) in [
-        ("fn f<T>(x: T) -> T { x }\nfn main() {}", makoto_syntax::codes::Unsupported::Generics.code()),
-        ("trait T { fn m(&self); }\nfn main() {}", makoto_syntax::codes::Unsupported::Traits.code()),
-        ("fn f(v: Vec<u8>) {}\nfn main() {}", makoto_syntax::codes::Unsupported::HeapAllocation.code()),
-        ("fn f() uses net {}\nfn main() {}", makoto_syntax::codes::Unsupported::Effect.code()),
+        ("struct Pair<T> { a: T, b: T }\nfn main() {}", makoto_syntax::codes::Unsupported::Generics.code()),
+        ("trait T<A> { fn m(&self); }\nfn main() {}", makoto_syntax::codes::Unsupported::Traits.code()),
         ("fn f(out: &mut [u8]) writes out[0 .. 1] {}\nfn main() {}", makoto_syntax::codes::UNEXPECTED_TOKEN),
         ("fn main() { let x = u64::default(); }", makoto_syntax::codes::Unsupported::Methods.code()),
     ] {
@@ -538,13 +631,140 @@ fn main() {
     let (_, json) = ok02(src);
     assert!(json.contains("\"View\""), "{json}");
     assert!(json.contains("\"Bind\""), "a SpecPattern::Bind: {json}");
-    // A refutable pattern nested under a variant is not lowered in specifications yet.
-    err02(
-        "spec fn f(o: Option<Option<bool>>) -> bool { match o { Some(Some(b)) => b, Some(None) => false, None => false } }\nfn main() {}",
-        codes::BAD_PATTERN,
-    );
+    ok02("spec fn f(o: Option<Option<bool>>) -> bool { match o { Some(Some(b)) => b, Some(None) => false, None => false } }\nfn main() {}");
     // Machine integers are not lifted at an argument (ch. 02 §2.1): `x as int`.
     err02("spec fn g(i: int) -> int { i }\nfn f(k: usize) -> usize ensures g(k) == 0 { 0 }\nfn main() {}", codes::TYPE_MISMATCH);
+}
+
+#[test]
+fn spec_owner_fields_preserve_the_receiver_and_the_declared_field_type() {
+    let src = r#"
+struct Node {
+    depth: u64,
+    rest: Option<Box<Node>>,
+} invariant |n| match n.rest {
+    Some(r) => r.depth < n.depth,
+    None => true,
+}
+spec fn depth_of(u: Option<Box<Node>>) -> int {
+    match u { Some(n) => n.depth + 1, None => 0 }
+}
+spec fn depth(n: Box<Node>) -> u64 { n.depth }
+spec fn nested(n: Shared<Box<Node>>) -> u64 { n.depth }
+spec fn last(p: Box<(u8, bool)>) -> bool { p.1 }
+fn main() uses alloc {
+    let opt = box_try_new(Node { depth: 7, rest: None });
+    match opt {
+        Some(n) => {
+            assert n.depth == 7;
+            let value = *n;
+            assert value.depth == 7;
+        }
+        None => {}
+    }
+}"#;
+    let p = lower(src).unwrap();
+    makoto_validate::validate(&p).unwrap();
+    let index = p.spec_fns.iter().position(|f| f.name.name == "depth").unwrap();
+    let SpecKind::Field(base, 0) = &p.spec_fns[index].body.kind else { panic!() };
+    assert!(matches!(base.ty, Ty::Box(_)));
+    assert_eq!(p.spec_fns[index].body.ty, Ty::Int(IntTy::U64));
+    let f = &p.spec_fns[index];
+    let label = makoto_validate::pretty::local(&f.locals, f.params[0]);
+    assert_eq!(makoto_validate::pretty::spec(&p, &f.locals, &f.body), format!("{label}.depth"));
+    let interp = makoto_interp::Interpreter::new(&p).unwrap();
+    let entry = interp.run_entry(&mut Vec::new()).unwrap();
+    assert!(entry.run.contracts_ok() && entry.run.unknown.is_empty());
+
+    for fault in ["index", "result", "cell"] {
+        let mut bad = p.clone();
+        let f = &mut bad.spec_fns[index];
+        let SpecKind::Field(base, k) = &mut f.body.kind else { panic!() };
+        match fault {
+            "index" => *k = 2,
+            "result" => {
+                f.body.ty = Ty::Bool;
+                f.ret = Ty::Bool;
+            }
+            _ => {
+                let cell = Ty::Mutex(Box::new(base.ty.spec_field_base().clone()));
+                f.locals[f.params[0].index()].ty = cell.clone();
+                base.ty = cell;
+            }
+        }
+        let ds = makoto_validate::validate(&bad).unwrap_err();
+        assert!(ds.iter().any(|d| d.code == "E0903"), "{fault}: {ds:?}");
+    }
+}
+
+#[test]
+fn spec_owner_fields_preserve_visibility_and_reject_non_records() {
+    let d = lower_02(&[
+        ("src/main.mkt", "mod m; spec fn read(b: Box<m::Record>) -> bool { b.flag } fn main() {}"),
+        ("src/m.mkt", "pub struct Record { flag: bool }"),
+    ]).unwrap_err();
+    assert!(d.iter().any(|x| x.code == codes::PRIVATE_FIELD), "{d:?}");
+    err02("spec fn read(b: Box<u8>) -> bool { b.flag } fn main() {}", codes::BAD_PROJECTION);
+    err02("struct R { x: bool } spec fn read(b: Box<R>) -> R { b } fn main() {}", codes::TYPE_MISMATCH);
+}
+
+#[test]
+fn qualified_patterns_observe_struct_shape_and_visibility() {
+    let source = "mod m; spec fn read(x: m::Record) -> bool { match x { m::Record { flag } => flag } } fn main() {}";
+    let file = "src/m.mkt";
+    let public = "pub struct Record { pub flag: bool }";
+    let hidden = "pub struct Record { flag: bool }";
+    let check = |main: &str, record: &str| lower_02(&[("src/main.mkt", main), (file, record)]);
+    check(source, public).unwrap();
+    for (main, item, code) in [
+        (source.into(), hidden, codes::PRIVATE_FIELD),
+        (source.replace("Record { flag }", "Record(flag)"), hidden, codes::PATTERN_TYPE_MISMATCH),
+        ("mod m; spec fn bad() -> m::Record { m::Record(false) } fn main() {}".into(), hidden, codes::WRONG_KIND),
+    ] {
+        let d = check(&main, item).unwrap_err();
+        assert!(d.iter().any(|diag| diag.code == code), "{d:?}");
+    }
+}
+
+#[test]
+fn specification_updates_cannot_discard_an_alloc_error_base() {
+    err02(
+        "spec fn bad() -> AllocError { AllocError { ..false } } fn main() {}",
+        makoto_syntax::codes::UNEXPECTED_TOKEN,
+    );
+}
+
+#[test]
+fn nested_spec_patterns_dispatch_in_source_order_and_keep_whole_bindings() {
+    let source = "
+spec fn classify(r: Result<Option<(u8, bool)>, u8>) -> int {
+    match r {
+        Ok(Some((0..=9, true))) => 100,
+        Ok(Some((9 | 20, _))) => 200,
+        Ok(Some((x, false))) => x as int,
+        Ok(Some(pair)) => pair.0 as int + 1,
+        Ok(None) => 400,
+        Err(n) => n as int + 500,
+    }
+}
+fn main() {
+    assert classify(Ok(Some((9, true)))) == 100;
+    assert classify(Ok(Some((9, false)))) == 200;
+    assert classify(Ok(Some((20, true)))) == 200;
+    assert classify(Ok(Some((10, false)))) == 10;
+    assert classify(Ok(Some((255, true)))) == 256;
+    assert classify(Ok(None)) == 400;
+    assert classify(Err(1)) == 501;
+}";
+    for (src, valid) in [(source.to_string(), true), (source.replace("== 100", "== 200"), false)] {
+        let (p, _) = ok02(&src);
+        let interp = makoto_interp::Interpreter::new(&p).unwrap();
+        let entry = interp.run_entry(&mut Vec::new()).unwrap();
+        assert_eq!(entry.run.contracts_ok(), valid, "{:?}", entry.run);
+    }
+    err02(&source.replace("Ok(None) => 400,", ""), codes::NON_EXHAUSTIVE_PATTERNS);
+    err02(&source.replace("Ok(None) => 400,", "Ok(None) => 400, Ok(Some(_)) => 500,"), codes::UNREACHABLE_PATTERN);
+    err02(&source.replace("Err(n) => n as int + 500", "Err(n) => pair.0 as int"), codes::UNKNOWN_NAME);
 }
 
 /// The loan rewrite keeps every 0.1 refusal (plan §2, L2 review): the argument-list
@@ -646,4 +866,421 @@ fn the_gate_refuses_uninterpreted_spec_functions() {
         Ok(_) => panic!("accepted"),
         Err(d) => assert!(d.iter().any(|x| x.message.contains("spec functions without a body")), "{d:?}"),
     }
+}
+
+#[test]
+fn services_effects_and_partial_functions() {
+    let src = r#"
+partial fn spin(x: u64) -> u64 {
+    if x == 0 { return 0; }
+    while false { }
+    loop { break; }
+    spin(x - 1)
+}
+partial fn main() uses thread, env, rand, time, net, fs, alloc, io {
+   let x = spin(1);
+   let t = os_unix_ms();
+   let s = os_steady_ms();
+   print_bytes(b"ok");
+}"#;
+    let out = check_linked_package_as(LanguageProfile::V0_2, &[("src/main.mkt", src.as_bytes())], &Options::default(), &[])
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    assert_eq!(out.effects.used, Effect::ALL);
+    assert_eq!(out.effects.per_fn[1].charged, [Effect::Io, Effect::Time]);
+    assert_eq!(check_capabilities(&out, &BTreeSet::new()).iter().count(), 8);
+    let p = &out.program;
+    assert!(p.func(p.entry.unwrap()).partial);
+    let names: Vec<_> = p.fns.iter().skip(env::FIRST_USER_FN as usize + 2).map(|f| f.name.name.as_str()).collect();
+    assert_eq!(names, ["os_steady_ms", "os_unix_ms", "print_bytes"]);
+    let f = &p.fns[p.fns.len() - 2];
+    assert_eq!(f.effects, [Effect::Time]);
+    assert_eq!(f.ensures[0].origin, ClauseOrigin::Intrinsic);
+    assert!(f.ensures[0].prop.span.is_dummy());
+    err02("partial fn wait() { loop { break; } } fn main() { wait(); }", codes::PARTIAL_CALL_IN_TOTAL);
+    err02("fn main() uses io { let t = os_unix_seconds(); }", codes::EFFECT_NOT_DECLARED);
+    err02("fn main() uses io { let t = os_close(1); }", codes::EFFECT_NOT_DECLARED);
+    err02("fn main() uses io { let t = os_net_close(1); }", codes::EFFECT_NOT_DECLARED);
+    err02("fn f(x: Atomic<bool>) {} fn main() {}", codes::NON_INTEGER_ATOMIC);
+}
+
+#[test]
+fn services_vector_contracts() {
+    let src = "fn empty() -> Vec<u8> { vec_new() } fn main() {}";
+    let (p, _) = ok02(src);
+    let f = p.fns.last().unwrap();
+    assert_eq!(f.name.name, "vec_new<u8>");
+    assert_eq!(f.ensures.len(), 2);
+    assert!(f.ensures.iter().all(|c| c.origin == ClauseOrigin::Intrinsic));
+    err02("fn main() { let mut v: Vec<u8> = vec_new(); let ok = vec_try_reserve(&mut v, 1); }", codes::EFFECT_NOT_DECLARED);
+}
+
+#[test]
+fn services_drops_are_path_sensitive() {
+    let src = "fn sink(v: Vec<u8>) -> usize { v.len() }
+        fn choose(x: bool) -> usize uses alloc {
+            let mut v: Vec<u8> = vec_new();
+            let ok = vec_try_reserve(&mut v, 4);
+            if ok { vec_push(&mut v, 1); }
+            if x { sink(v) } else { 0 }
+        }
+        fn main() uses alloc { let a = choose(true); let b = choose(false); }";
+    let out = check_linked_package_as(LanguageProfile::V0_2, &[("src/main.mkt", src.as_bytes())], &Options::default(), &[])
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    let kinds = stmts(&out.program);
+    assert_eq!(kinds.iter().filter(|s| matches!(s, StmtKind::Drop { .. })).count(), 2);
+    let (p, _) = ok02("fn main() { let mut v: Vec<u8> = vec_new(); v = vec_new(); }");
+    assert_eq!(stmts(&p).iter().filter(|s| matches!(s, StmtKind::Drop { .. })).count(), 2);
+    ok02("fn main() { let v: Vec<u8> = vec_new(); loop decreases 0 { let w: Vec<u8> = vec_new(); break; } }");
+    ok02("fn f(x: Result<u64,u8>) -> Result<u64,u8> { let v: Vec<u8> = vec_new(); let y = x?; Ok(y) } fn main() {}");
+    ok02("fn f(x: Token) -> Token { x } #[linear] struct Token { n: u64 } fn main() {}");
+    err02("#[linear] struct Token { n: u64 } fn f(x: Token) {} fn main() {}", codes::LINEAR_NOT_CONSUMED);
+    err02("#[linear] struct Token { n: u64 } fn f(v: Vec<Token>) {} fn main() {}", codes::LINEAR_ELEMENT);
+    err02("#[linear] struct T { n: u64 } fn f(x: T, r: Result<u64,u8>) -> Result<T,u8> { let y = r?; Ok(x) } fn main() {}", codes::LINEAR_NOT_CONSUMED);
+    err02("#[linear] struct T { n: u64 } fn main() { loop decreases 0 { let x = T { n: 0 }; break; } }", codes::LINEAR_NOT_CONSUMED);
+}
+
+#[test]
+fn services_deref_moves_owners_and_preserves_loan_modes() {
+    let (p, _) = ok02("fn take(b: Box<u8>) -> u8 { *b }
+                         fn get(s: &Shared<u8>) -> u8 { *s }
+                         fn set(b: &mut Box<u8>) { *b = 1; } fn main() {}");
+    assert!(stmts(&p).iter().any(|s| matches!(s, StmtKind::Let { rv: Rvalue::Unbox(Operand::Move(_)), .. })));
+    err02("fn f(b: Box<u8>) { let x = *b; let y = *b; } fn main() {}", codes::USE_AFTER_MOVE);
+    err02("fn f(s: &mut Shared<u8>) { *s = 1; } fn main() {}", codes::WRITE_THROUGH_SHARED);
+    err02("fn bump(n: &mut u8) { n = 1; } fn main() uses alloc { match shared_try_new(5u8) {
+        Some(s) => { bump(&mut *s); } None => {} } }", codes::WRITE_THROUGH_SHARED);
+    err02("fn f(b: &Box<Vec<u8>>) { let x = *b; } fn main() {}", codes::MOVE_OUT_OF_BORROW);
+}
+
+#[test]
+fn services_embedded_windows() {
+    let src = r#"fn main() uses env, rand, net {
+        let mut out: [u8; 16] = [0u8; 16];
+        let a = os_arg(0, &mut out);
+        let b = os_env_get(b"NAME", &mut out);
+        let c = os_random(&mut out, 8);
+        let d = os_recv(1, &mut out, 4, 8, 0);
+        let e = os_connect(b"localhost", 9, 80, 100);
+    }"#;
+    let (p, _) = ok02(src);
+    let hosts: Vec<_> = p.fns.iter().filter(|f| matches!(f.intrinsic, Some(Intrinsic::Host(_)))).collect();
+    assert_eq!(hosts.len(), 5);
+    for f in hosts {
+        let Some(Intrinsic::Host(op)) = f.intrinsic else { unreachable!() };
+        assert_eq!(f.effects, [op.effect().unwrap()]);
+        assert!(f.requires.is_empty());
+        assert!(f.ensures.iter().all(|c| c.origin == ClauseOrigin::Intrinsic && c.prop.span.is_dummy()));
+        if op == HostOp::Connect {
+            assert_eq!(f.ensures.len(), 1);
+        } else {
+            assert_eq!(f.ensures.len(), 2);
+            assert!(matches!(f.ensures[1].prop.kind, SpecKind::If(..)));
+        }
+    }
+}
+
+#[test]
+fn services_scoped_owners() {
+    let (p, _) = ok02("fn main() {
+        let a = { let v: Vec<u8> = vec_new(); v.len() };
+        let b: Vec<u8> = { let w: Vec<u8> = vec_new(); w };
+        let c = b.len();
+    }");
+    let f = p.func(p.entry.unwrap());
+    let body = f.body.as_ref().unwrap();
+    let local = |name: &str| LocalId(f.locals.iter().position(|l| matches!(&l.origin,
+        LocalOrigin::Source { name: n, .. } if n == name)).unwrap() as u32);
+    let drop_at = |id: LocalId| body.iter().position(|s| matches!(&s.kind, StmtKind::Drop { place } if place.local == id));
+    let init_at = |id: LocalId| body.iter().position(|s| matches!(&s.kind, StmtKind::Let { dst, .. } if *dst == id)).unwrap();
+    assert!(drop_at(local("v")).unwrap() < init_at(local("a")));
+    assert_eq!(drop_at(local("w")), None);
+    assert!(drop_at(local("b")).unwrap() > init_at(local("c")));
+    err02("fn main() { let v: Vec<u8> = vec_new(); v; let n = v.len(); }", codes::USE_AFTER_MOVE);
+    err02("#[linear] struct T { n: u8 } partial fn main() { { let t = T { n: 1 }; } loop {} }", codes::LINEAR_NOT_CONSUMED);
+    err02("fn f(t: Task<u8>) uses alloc { let b = box_try_new(t); } fn main() {}", codes::LINEAR_ELEMENT);
+}
+
+#[test]
+fn services_network_contracts() {
+    let (p, _) = ok02(r#"fn main() uses net {
+        let l = os_listen(b"127.0.0.1", 9, 0, 1);
+        let port = os_local_port(l);
+        let h = os_accept(l, 2);
+        let n = os_send(h, b"ok", 0, 2, 3);
+        let s = os_shutdown(h, 2);
+        let z = os_net_close(h);
+    }"#);
+    let hosts: Vec<_> = p.fns.iter().filter(|f| matches!(f.intrinsic, Some(Intrinsic::Host(_)))).collect();
+    assert_eq!(hosts.len(), 6);
+    assert!(hosts.iter().all(|f| f.effects == [Effect::Net] && f.ensures.len() == 1 && f.requires.is_empty()));
+}
+
+#[test]
+fn services_checked_string_loans() {
+    let src = r#"const WORD: str = "水";
+        fn rd(s: &str) -> usize { s.len() }
+        fn forward(s: &str) -> usize { rd(&s) }
+        fn main() -> u8 {
+            let n = forward(WORD);
+            let m = rd("水");
+            if n == 3 && m == n { 0 } else { 1 }
+        }"#;
+    let (p, _) = ok02(src);
+    let i = makoto_interp::Interpreter::new(&p).unwrap();
+    assert_eq!(i.run_entry(&mut Vec::new()).unwrap().exit_status, Some(0));
+    err02(r#"const T: str = "\xff"; fn main() {}"#, codes::NOT_CONSTANT);
+    err02(r#"fn rd(s: &str) {} fn main() { rd(b"\xc0\xaf"); }"#, codes::LOAN_TYPE);
+    err02("fn rd(s: &mut str) {} fn main() {}", codes::BAD_TYPE_POSITION);
+    err02("fn rd(s: &str) {} fn f(s: &str) { rd(&s[1..2]); } fn main() {}", codes::LOAN_TYPE);
+    ok02(r#"fn rd(b: &[u8]) {} fn main() { rd(b"\xff"); }"#);
+}
+
+#[test]
+fn services_vec_try_push_and_oom() {
+    use makoto_interp::{AllocFailure, Interpreter};
+    let src = "fn main() -> u8 uses alloc {
+        let mut v: Vec<u8> = vec_new();
+        let pushed: Result<(), AllocError> = v.try_push(7);
+        match pushed {
+            Ok(_) => { assert v.len() == 1; v[0] }
+            Err(_) => { assert v.len() == 0; 42 }
+        }
+    }";
+    let (p, _) = ok02(src);
+    for (failure, expected) in [(AllocFailure::Never, 7), (AllocFailure::At(0), 42)] {
+        let i = Interpreter::new(&p).unwrap().with_alloc_failure(failure);
+        let run = i.run_entry(&mut Vec::new()).unwrap();
+        assert_eq!(run.exit_status, Some(expected));
+        assert!(run.run.contracts_ok() && run.run.unknown.is_empty());
+        assert_eq!(run.run.allocations, 1);
+    }
+    ok02("fn main() uses alloc { let mut v: Vec<u8> = vec_new(); let r = v.try_reserve(2);
+          match r { Ok(_) => { v.push_within_capacity(1); } Err(_) => {} } }");
+    err02("fn main() { let mut v: Vec<u8> = vec_new(); let r = v.try_push(2); }", codes::EFFECT_NOT_DECLARED);
+    err02("fn main() uses alloc { let mut v: Vec<u8> = vec_new(); let r = v.try_push(true); }", codes::TYPE_MISMATCH);
+}
+
+#[test]
+fn services_amount_regression() {
+    let p = lower_02(&[
+        ("src/main.mkt", include_str!("../../../examples/0.2/amount/src/main.mkt")),
+        ("src/amount.mkt", include_str!("../../../examples/0.2/amount/src/amount.mkt")),
+        ("src/amount.spec.mkt", include_str!("../../../examples/0.2/amount/src/amount.spec.mkt")),
+        ("src/amount.proof.mkt", include_str!("../../../examples/0.2/amount/src/amount.proof.mkt")),
+    ]).unwrap();
+    let i = makoto_interp::Interpreter::new(&p).unwrap();
+    let tests = i.run_tests(&mut Vec::new()).unwrap();
+    assert_eq!(tests.tests.len(), 2);
+    assert!(tests.tests.iter().all(|t| t.passed() && t.run.unknown.is_empty()));
+    let examples = i.run_examples(&mut Vec::new()).unwrap();
+    assert_eq!(examples.examples.len(), 16);
+    assert!(examples.examples.iter().all(|e| e.passed()));
+    let run = i.run_entry(&mut Vec::new()).unwrap();
+    assert_eq!(run.exit_status, Some(0));
+    assert!(run.run.contracts_ok() && run.run.unknown.is_empty());
+    assert_eq!(run.run.output, b"12.50\n0.05\n3402823669209384634633746074317682114.55\nerror 2\nerror 4\n");
+}
+
+#[test]
+fn services_closed_vec_literals_require_the_element_type() {
+    let root = "mod packet; fn main() {}";
+    let implementation = "pub fn count(input: &Vec<u8>) -> usize { input.len() }";
+    let spec = "pub fn count(input: &Vec<u8>) -> usize ensures result == input.len();
+                example count([]) == 0;
+                example count([1, 2]) != 1;";
+    let check = |spec: &str| lower_02(&[
+        ("src/main.mkt", root),
+        ("src/packet.mkt", implementation),
+        ("src/packet.spec.mkt", spec),
+    ]);
+    let mut p = check(spec).unwrap();
+    let i = makoto_interp::Interpreter::new(&p).unwrap();
+    let report = i.run_examples(&mut Vec::new()).unwrap();
+    assert_eq!(report.examples.len(), 2);
+    assert!(report.examples.iter().all(|e| e.passed()));
+    let bad = check(&spec.replace("[1, 2]", "[1, true]")).unwrap_err();
+    assert!(bad.iter().any(|e| e.code == codes::TYPE_MISMATCH));
+    let SpecKind::SeqLit(values) = &mut p.examples[1].args[0].before.kind else { panic!() };
+    values[0].ty = Ty::Bool;
+    values[0].kind = SpecKind::Bool(true);
+    assert!(makoto_validate::validate(&p).is_err());
+}
+
+#[test]
+fn services_string_owner_preserves_multibyte_data_on_oom() {
+    use makoto_interp::{AllocFailure, Interpreter};
+    let main = r#"mod string;
+use string::String;
+use string::bytes;
+fn main() -> u8 uses alloc {
+    match String::try_from("水") {
+        Ok(s) => {
+            let mut owned = s;
+            let appended = owned.try_push_str("!");
+            match appended {
+                Ok(_) => {
+                    assert bytes(owned) == [230u8, 176u8, 180u8, 33u8];
+                    if owned.byte_len() == 4 { 0 } else { 1 }
+                }
+                Err(_) => {
+                    assert bytes(owned) == [230u8, 176u8, 180u8];
+                    if owned.byte_len() == 3 { 2 } else { 3 }
+                }
+            }
+        }
+        Err(_) => 4,
+    }
+}"#;
+    let p = lower_02(&[
+        ("src/main.mkt", main),
+        ("src/string.mkt", include_str!("../../../std/text/src/string.mkt")),
+        ("src/string.spec.mkt", include_str!("../../../std/text/src/string.spec.mkt")),
+    ]).unwrap();
+    for (failure, expected) in [(AllocFailure::Never, 0), (AllocFailure::At(0), 4), (AllocFailure::At(1), 2)] {
+        let i = Interpreter::new(&p).unwrap().with_alloc_failure(failure);
+        let run = i.run_entry(&mut Vec::new()).unwrap();
+        assert_eq!(run.exit_status, Some(expected));
+        assert!(run.run.contracts_ok() && run.run.unknown.is_empty(), "{run:?}");
+    }
+}
+
+#[test]
+fn services_router_regression() {
+    let p = lower_02(&[
+        ("src/main.mkt", include_str!("../../../examples/0.2/router/src/main.mkt")),
+        ("src/router.mkt", include_str!("../../../examples/0.2/router/src/router.mkt")),
+        ("src/router.spec.mkt", include_str!("../../../examples/0.2/router/src/router.spec.mkt")),
+    ]).unwrap();
+    let i = makoto_interp::Interpreter::new(&p).unwrap();
+    let tests = i.run_tests(&mut Vec::new()).unwrap();
+    assert_eq!(tests.tests.len(), 2);
+    assert!(tests.tests.iter().all(|t| t.passed() && t.run.unknown.is_empty()));
+    let examples = i.run_examples(&mut Vec::new()).unwrap();
+    assert_eq!(examples.examples.len(), 4);
+    assert!(examples.examples.iter().all(|e| e.passed()));
+    let run = i.run_entry(&mut Vec::new()).unwrap();
+    assert_eq!(run.exit_status, Some(0));
+    assert!(run.run.contracts_ok() && run.run.unknown.is_empty());
+    assert_eq!(run.run.output, b"200 2\n418 12\n404 0\n404 0\n");
+}
+
+#[test]
+fn services_fallible_owner_contracts() {
+    use makoto_interp::{candidate::evaluate, AllocFailure, Interpreter, SpecValue};
+    use std::sync::Arc;
+    let (p, _) = ok02("fn main() -> u8 uses alloc {
+        let b = box_try_new(17u8);
+        let x: u8 = match b { Some(item) => *item, None => 0 };
+        let y: u8 = match shared_try_new(23u8) {
+            Some(item) => { let copy = shared_clone(&item); *copy }
+            None => 0,
+        };
+        assert x == 0 || x == 17;
+        assert y == 0 || y == 23;
+        x +% y
+    }");
+    let record = |op| p.fns.iter().find(|f| f.intrinsic == Some(Intrinsic::Heap(op))).unwrap();
+    for op in [HeapOp::BoxTryNew, HeapOp::SharedTryNew] {
+        let f = record(op);
+        assert!(f.requires.is_empty());
+        assert_eq!(f.ensures.len(), 1);
+        assert_eq!(f.ensures[0].origin, ClauseOrigin::Intrinsic);
+        assert_eq!(f.effects, [Effect::Alloc]);
+        let SpecKind::Match(scrut, arms) = &f.ensures[0].prop.kind else { panic!() };
+        assert!(matches!(scrut.kind, SpecKind::Result));
+        assert_eq!(arms.len(), 2);
+        let SpecPattern::Some(Some(b)) = &arms[0].pattern else { panic!() };
+        let SpecKind::Binary(SpecBinOp::Eq, lhs, rhs) = &arms[0].body.kind else { panic!() };
+        assert_eq!(lhs.ty, b.ty);
+        assert_eq!(lhs.kind, SpecKind::Bound(b.id));
+        assert_eq!(rhs.kind, SpecKind::Local(LocalId(0)));
+        assert_eq!(rhs.ty, Ty::Int(IntTy::U8));
+        assert_eq!(arms[1].pattern, SpecPattern::None);
+        assert_eq!(arms[1].body.kind, SpecKind::Bool(true));
+
+        let entry = [(LocalId(0), SpecValue::int(17))];
+        for (value, valid) in [(Some(17), true), (Some(18), false), (None, true)] {
+            let result = SpecValue::Option(value.map(|x| Arc::new(SpecValue::int(x))));
+            let verdict = evaluate(&p, &f.ensures[0].prop, &entry, &[], Some(&result));
+            assert_eq!(verdict, Some(SpecValue::Bool(valid)));
+        }
+
+        // A comparison between different types is limited to that exact
+        // constructor's payload equality, never inequality or another type.
+        for change_op in [false, true] {
+            let mut bad = p.clone();
+            let f = bad.fns.iter_mut().find(|g| g.intrinsic == Some(Intrinsic::Heap(op))).unwrap();
+            let SpecKind::Match(_, arms) = &mut f.ensures[0].prop.kind else { panic!() };
+            let SpecKind::Binary(bin, _, rhs) = &mut arms[0].body.kind else { panic!() };
+            if change_op {
+                *bin = SpecBinOp::Ne;
+            } else {
+                **rhs = Spec::new(SpecKind::Int("17".into()), Ty::Int(IntTy::U64), rhs.span);
+            }
+            let ds = makoto_validate::validate(&bad).unwrap_err();
+            assert!(ds.iter().any(|d| d.code == "E0903"), "{ds:?}");
+        }
+    }
+    // Copying this clause onto an ordinary function of the same signature
+    // must not grant it the embedded constructor's special comparison rule.
+    let (mut bad, _) = ok02("fn wrap(x: u8) -> Option<Box<u8>> uses alloc { box_try_new(x) } fn main() {}");
+    let mut clause = record(HeapOp::BoxTryNew).ensures[0].clone();
+    clause.origin = ClauseOrigin::Inline;
+    bad.fns.iter_mut().find(|f| f.name.name == "wrap").unwrap().ensures.push(clause);
+    let ds = makoto_validate::validate(&bad).unwrap_err();
+    assert!(ds.iter().any(|d| d.code == "E0903"), "{ds:?}");
+
+    let clone = record(HeapOp::SharedClone);
+    assert!(clone.requires.is_empty() && clone.effects.is_empty());
+    assert_eq!(clone.ensures.len(), 1);
+    let SpecKind::Binary(SpecBinOp::Eq, lhs, rhs) = &clone.ensures[0].prop.kind else { panic!() };
+    assert_eq!(lhs.kind, SpecKind::Result);
+    assert_eq!(rhs.kind, SpecKind::Local(LocalId(0)));
+    for (value, valid) in [(23, true), (24, false)] {
+        let entry = [(LocalId(0), SpecValue::int(23))];
+        let verdict = evaluate(&p, &clone.ensures[0].prop, &entry, &[], Some(&SpecValue::int(value)));
+        assert_eq!(verdict, Some(SpecValue::Bool(valid)));
+    }
+    for (failure, expected) in [(AllocFailure::Never, 40), (AllocFailure::At(0), 23), (AllocFailure::At(1), 17)] {
+        let i = Interpreter::new(&p).unwrap().with_alloc_failure(failure);
+        let run = i.run_entry(&mut Vec::new()).unwrap();
+        assert_eq!(run.exit_status, Some(expected));
+        assert!(run.run.contracts_ok() && run.run.unknown.is_empty());
+        assert_eq!(run.run.allocations, 2);
+    }
+    err02("fn f(s: &Shared<u8>) { assert s == 1u8; } fn main() {}", codes::BAD_OPERANDS);
+}
+
+#[test]
+fn services_shared_handles_stay_opaque() {
+    use makoto_interp::{AllocFailure, Interpreter};
+    let (p, _) = ok02("fn main() -> u8 uses alloc, thread {
+        let m = mutex_new(17u8);
+        let owner = shared_try_new(m);
+        let a = atomic_new(23u8);
+        let second = shared_try_new(a);
+        match owner { Some(x) => { let t = shared_clone(&x); } None => {} }
+        match second { Some(y) => { let t = shared_clone(&y); } None => {} }
+        0
+    }");
+    for failure in [AllocFailure::Never, AllocFailure::At(0), AllocFailure::At(1)] {
+        let i = Interpreter::new(&p).unwrap().with_alloc_failure(failure);
+        let run = i.run_entry(&mut Vec::new()).unwrap();
+        assert_eq!(run.exit_status, Some(0));
+        assert!(run.run.contracts_ok() && run.run.unknown.is_empty());
+        assert_eq!(run.run.allocations, 2);
+    }
+    for ty in ["Mutex<u8>", "Atomic<u8>", "Task<u8>", "Shared<Mutex<u8>>", "Option<Box<Atomic<u8>>>"] {
+        err02(&format!("fn f(s: &{ty}) {{ assert s != s; }} fn main() {{}}"), codes::BAD_OPERANDS);
+    }
+    let (mut bad, _) = ok02("struct S { a: Atomic<u8>, tag: u8 } fn f(s: &S) requires s.tag == s.tag {} fn main() {}");
+    let f = bad.fns.iter_mut().find(|f| f.name.name == "f").unwrap();
+    let SpecKind::Binary(_, lhs, rhs) = &mut f.requires[0].prop.kind else { panic!() };
+    for side in [lhs, rhs] {
+        let SpecKind::Field(obj, _) = &side.kind else { panic!() };
+        *side = obj.clone();
+    }
+    let ds = makoto_validate::validate(&bad).unwrap_err();
+    assert!(ds.iter().any(|d| d.code == "E0903"), "{ds:?}");
+    err02("struct S { a: Atomic<u8> } fn f(s: &S) { assert s == s; } fn main() {}", codes::BAD_OPERANDS);
 }

@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemKind {
     Function,
+    Trait,
     SpecFunction,
     /// A lemma or an axiom.
     Lemma,
@@ -80,9 +81,20 @@ pub struct ModDeclaration {
     pub span: Span,
 }
 
+/// The module identities needed to enforce the orphan rule after linking.
+/// The driver knows which package owns each module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Implementation {
+    pub module: String,
+    pub trait_module: Option<String>,
+    pub type_module: String,
+    pub span: Span,
+}
+
 /// Every item and every reference of a checked package.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct References {
+    pub implementations: Vec<Implementation>,
     /// Functions, spec functions, lemmas and axioms, types, constants, each group in table
     /// order.
     pub items: Vec<Item>,
@@ -90,18 +102,6 @@ pub struct References {
     pub references: Vec<Reference>,
     /// In module order.
     pub declarations: Vec<ModDeclaration>,
-}
-
-/// The index of `def` in [`References::items`].
-fn index(env: &Env, def: Def) -> usize {
-    let (f, s, l, t) = (env.fns.len(), env.spec_fns.len(), env.lemmas.len(), env.types.len());
-    match def {
-        Def::Fn(i) => i,
-        Def::SpecFn(i) => f + i,
-        Def::Lemma(i) => f + s + i,
-        Def::Type(i) => f + s + l + i,
-        Def::Const(i) => f + s + l + t + i,
-    }
 }
 
 pub(crate) fn collect(env: &Env, loaded: &Loaded) -> References {
@@ -115,29 +115,50 @@ pub(crate) fn collect(env: &Env, loaded: &Loaded) -> References {
             declared.insert(*s, at);
         }
     };
-    for (i, f) in env.fns.iter().enumerate() {
+    for (i, f) in env.fns.iter().take(env.mono.source_count).enumerate() {
         let spans: Vec<Span> = f.decl.iter().map(|d| d.0.item.span).chain(f.imp.iter().map(|d| d.0.item.span)).collect();
         push(Def::Fn(i), ItemKind::Function, &spans, &mut items);
     }
-    for (i, f) in env.spec_fns.iter().enumerate() {
+    for (i, f) in env.spec_fns.iter().take(env.mono.spec_count).enumerate() {
         push(Def::SpecFn(i), ItemKind::SpecFunction, &[f.src.item.span], &mut items);
     }
-    for (i, l) in env.lemmas.iter().enumerate() {
+    for (i, l) in env.lemmas.iter().take(env.mono.lemma_count).enumerate() {
         push(Def::Lemma(i), ItemKind::Lemma, &[l.src.item.span], &mut items);
     }
+    let mut types = Vec::with_capacity(env.types.len());
     for (i, t) in env.types.iter().enumerate() {
+        // The representation of an invariant is emitted just before the refinement.
+        // Both refer to one source declaration.
+        types.push(items.len());
+        if t.hidden_fields() {
+            continue;
+        }
         let kind = match t.kind {
-            TypeSrc::Struct(_) => ItemKind::Struct,
+            TypeSrc::Struct(_) | TypeSrc::Invariant { .. } => ItemKind::Struct,
             TypeSrc::Enum(_) => ItemKind::Enum,
             TypeSrc::Alias(a) if a.refinement.is_some() => ItemKind::Refinement,
             TypeSrc::Alias(_) => ItemKind::Alias,
         };
         push(Def::Type(i), kind, &[t.src.item.span], &mut items);
     }
+    let first_const = items.len();
     for (i, c) in env.consts.iter().enumerate() {
         push(Def::Const(i), ItemKind::Constant, &[c.src.item.span], &mut items);
     }
 
+    let first_trait = items.len();
+    for (i, (src, _)) in env.traits.decls.iter().enumerate() {
+        push(Def::Trait(i), ItemKind::Trait, &[src.item.span], &mut items);
+    }
+
+    let index = |def| match def {
+        Def::Trait(i) => first_trait + i,
+        Def::Fn(i) => i,
+        Def::SpecFn(i) => env.mono.source_count + i,
+        Def::Lemma(i) => env.mono.source_count + env.mono.spec_count + i,
+        Def::Type(i) => types[i],
+        Def::Const(i) => first_const + i,
+    };
     let mut references = Vec::new();
     for (&(span, def), cx) in &env.observed {
         let enclosing = enclosing_item(loaded, span.file, span);
@@ -145,7 +166,7 @@ pub(crate) fn collect(env: &Env, loaded: &Loaded) -> References {
             None => (span, Site::Other),
             Some(item) => (item.span, site_of(item, span, declared.get(&item.span).copied())),
         };
-        references.push(Reference { module: env.module_name(cx.module).to_string(), role: cx.role, span, item_span, site, target: index(env, def) });
+        references.push(Reference { module: env.module_name(cx.module).to_string(), role: cx.role, span, item_span, site, target: index(def) });
     }
     let declarations = loaded
         .modules
@@ -153,23 +174,45 @@ pub(crate) fn collect(env: &Env, loaded: &Loaded) -> References {
         .filter(|m| !m.decl_span.is_dummy())
         .map(|m| ModDeclaration { module: m.name.clone(), span: m.decl_span })
         .collect();
-    References { items, references, declarations }
+    let implementations = env.impls.iter().enumerate().map(|(k, imp)| {
+        let owner = match imp.self_ty.done() {
+            Some(makoto_core::Ty::Struct(id) | makoto_core::Ty::Enum(id) | makoto_core::Ty::Refined(id)) => env.types[env.type_idx(*id)].src.module,
+            // Primitive implementations are restricted to the declaring trait's module.
+            Some(makoto_core::Ty::Int(_)) => env.traits.decls[env.traits.trait_of[&k]].0.module,
+            _ => unreachable!("a checked impl has a resolved receiver"),
+        };
+        Implementation {
+            module: env.module_name(imp.module).into(),
+            trait_module: env.traits.trait_of.get(&k).map(|&t| env.module_name(env.traits.decls[t].0.module).into()),
+            type_module: env.module_name(owner).into(),
+            span: imp.imp.self_ty.span,
+        }
+    }).collect();
+    References { items, references, declarations, implementations }
 }
 
 fn def_name(env: &Env, def: Def) -> String {
     match def {
-        Def::Fn(i) => env.fns[i].name.clone(),
-        Def::SpecFn(i) => env.spec_fns[i].name.clone(),
-        Def::Lemma(i) => env.lemmas[i].name.clone(),
+        Def::Trait(i) => env.traits.decls[i].1.name.name.clone(),
+        Def::Fn(i) => env.member_name(env.fns[i].head().0.imp, &env.fns[i].name),
+        Def::SpecFn(i) => env.member_name(env.spec_fns[i].src.imp, &env.spec_fns[i].name),
+        Def::Lemma(i) => env.member_name(env.lemmas[i].src.imp, &env.lemmas[i].name),
         Def::Type(i) => env.types[i].name.clone(),
         Def::Const(i) => env.consts[i].name.clone(),
     }
 }
 
-/// The top-level item of file `file` whose span contains `span`.
+/// The declaration containing this occurrence. Impl members have individual
+/// identities, so their contracts and bodies must be classified separately.
 fn enclosing_item(loaded: &Loaded, file: FileId, span: Span) -> Option<&ast::Item> {
     let tree = loaded.asts.get(file.0 as usize)?.as_ref()?;
-    tree.items.iter().find(|i| contains(i.span, span))
+    let outer = tree.items.iter().find(|i| contains(i.span, span))?;
+    if let ast::ItemKind::Impl(imp) = &outer.kind {
+        if let Some(member) = imp.items.iter().find(|i| contains(i.span, span)) {
+            return Some(member);
+        }
+    }
+    Some(outer)
 }
 
 fn contains(outer: Span, inner: Span) -> bool {

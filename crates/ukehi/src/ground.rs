@@ -564,6 +564,10 @@ impl<'a> Eval<'a> {
             Carrier::Bool => V::Bool(false),
             Carrier::Unit => V::Unit,
             Carrier::List(x) => V::List((**x).clone(), Arc::new([])),
+            Carrier::Vector(x) => V::Record(c.clone(), vec![
+                ("elems".into(), V::List((**x).clone(), Arc::new([]))),
+                ("cap".into(), V::Int(0)),
+            ].into()),
             Carrier::Option(x) => V::Option((**x).clone(), None),
             Carrier::Named { .. } => {
                 if let Some(vs) = self.types.variants(c) {
@@ -578,7 +582,7 @@ impl<'a> Eval<'a> {
                     V::Record(c.clone(), fields.into())
                 }
             }
-            Carrier::Prop => return None,
+            Carrier::Prop | Carrier::Map(..) | Carrier::Set(_) => return None,
         })
     }
     fn builtin(&self, f: &str, args: &[V]) -> Option<V> {

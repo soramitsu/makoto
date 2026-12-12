@@ -119,7 +119,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     /// Capture an operand that reads a source local into a temporary, so that a later sibling
     /// that writes the local cannot change it (strict left-to-right evaluation).
-    fn freeze(&mut self, o: Operand, ty: &Ty, span: Span) -> Operand {
+    pub(crate) fn freeze(&mut self, o: Operand, ty: &Ty, span: Span) -> Operand {
         match o {
             Operand::Copy(l) | Operand::Move(l) if !self.is_temp(l) => {
                 let t = self.temp(ty.clone(), span);
@@ -195,6 +195,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::Bool(_) => Some(Ty::Bool),
             ExprKind::Unit => Some(Ty::Unit),
             ExprKind::Paren(x) => self.exec_synth(x),
+            ExprKind::Deref(x) if self.env.v02() => match self.exec_synth(x)? {
+                Ty::Box(t) | Ty::Shared(t) => Some(*t),
+                _ => None,
+            },
             ExprKind::IntBound { ty, .. } => Some(Ty::Int(int_ty(*ty))),
             ExprKind::Cast { ty, .. } => {
                 self.env.quiet += 1;
@@ -223,6 +227,9 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                         };
                     }
                 }
+                if self.env.length_argument(self.cx, p).is_some() {
+                    return Some(Ty::Int(IntTy::Usize));
+                }
                 self.env.quiet += 1;
                 let r = self.resolve_value(p);
                 self.env.quiet -= 1;
@@ -236,10 +243,14 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 }
             }
             ExprKind::Call(c) => {
+                if let Some(i) = self.dispatch_target(c) {
+                    return self.env.force_fn_sig(i).ok().map(|s| s.ret);
+                }
                 self.env.quiet += 1;
                 let r = self.resolve_value(&c.callee);
                 self.env.quiet -= 1;
                 match r {
+                    Ok(ValueDef::Fn(i)) if self.env.fns[i].template() => self.probe_call(i, c),
                     Ok(ValueDef::Fn(i)) => self.env.force_fn_sig(i).ok().map(|s| s.ret),
                     Ok(ValueDef::Intrinsic(i)) => i.return_type(),
                     Ok(ValueDef::Variant(id, _)) => Some(Ty::Enum(id)),
@@ -258,9 +269,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             },
             ExprKind::MethodCall(mc) => {
                 let rt = self.exec_synth(&mc.receiver)?;
-                match self.env.strip(&rt) {
-                    Ty::Struct(id) | Ty::Enum(id) => {
-                        let fi = self.env.methods.get(&(id, mc.method.name.clone())).copied()?;
+                let base = self.env.strip(&rt);
+                match self.env.trait_receiver(&base) {
+                    Some(id) => {
+                        let fi = self.env.resolve_method(self.cx, id, &mc.method).ok()??;
                         self.env.force_fn_sig(fi).ok().map(|s| s.ret)
                     }
                     _ => None,
@@ -276,12 +288,13 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     },
                 }
             }
-            ExprKind::Field { base, field } => match self.exec_synth(base)? {
-                Ty::Struct(id) => self.env.struct_fields(id).into_iter().find(|f| f.name == field.name).map(|f| f.ty),
-                _ => None,
-            },
+            ExprKind::Field { base, field } => {
+                let t = self.exec_synth(base)?;
+                let Ty::Struct(id) = self.env.strip(&t) else { return None };
+                self.env.struct_fields(id).into_iter().find(|f| f.name == field.name).map(|f| f.ty)
+            }
             ExprKind::Index { base, .. } => match self.exec_synth(base)? {
-                Ty::Array(t, _) | Ty::Slice(t) => Some(*t),
+                Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) => Some(*t),
                 _ => None,
             },
             ExprKind::Len(_) => Some(Ty::Int(IntTy::Usize)),
@@ -391,7 +404,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::Field { .. } | ExprKind::Index { .. } => self.exec_read_place(e),
             ExprKind::Len(base) => {
                 let Some(px) = self.exec_place_or_temp(base)? else { return Ok(None) };
-                if !matches!(px.ty, Ty::Array(..) | Ty::Slice(_)) {
+                if !matches!(px.ty, Ty::Array(..) | Ty::Slice(_) | Ty::Vec(_)) {
                     let t = self.env.ty_str(&px.ty);
                     self.err(codes::BAD_PROJECTION, span, format!("`len()` of a value of type `{t}` (arrays and slices only)"));
                     return Err(());
@@ -460,12 +473,16 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                         x
                     }
                 };
-                if !self.env.is_scalar(&et) {
+                if !self.env.v02() && !self.env.is_scalar(&et) {
                     let ts = self.env.ty_str(&et);
                     self.err(codes::BAD_TYPE_POSITION, elem.span, format!("array elements must be scalars, not `{ts}`"));
                     return Err(());
                 }
                 let n = self.env.eval_array_len(self.cx, len)?;
+                if n != 1 && !self.env.is_copy(&et) {
+                    self.err(codes::BAD_TYPE_POSITION, elem.span, "a repeated array element must be Copy");
+                    return Err(());
+                }
                 Ok(Some(Val { lo: Lo::Rv(Rvalue::Repeat { elem: o, len: n }), ty: Ty::Array(Box::new(et), n) }))
             }
             ExprKind::StructLit(s) => self.exec_struct(s, span),
@@ -524,7 +541,8 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::Tuple(xs) if self.env.v02() => self.exec_tuple(xs, hint, span),
             ExprKind::TupleField { .. } if self.env.v02() => self.exec_read_place(e),
             ExprKind::MethodCall(mc) if self.env.v02() => self.exec_method_call(mc, span, pos),
-            ExprKind::Try(x) if self.env.v02() => self.exec_try(x, span),
+            ExprKind::Try(x) if self.env.v02() => self.exec_try(x, span, pos),
+            ExprKind::Deref(x) if self.env.v02() => self.exec_deref(x, span),
             ExprKind::Tuple(_)
             | ExprKind::TupleField { .. }
             | ExprKind::MethodCall(_)
@@ -562,6 +580,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     fn exec_path(&mut self, p: &ast::Path, hint: Option<&Ty>) -> Ex {
         let span = p.span;
+        if self.env.is_alloc_error(self.cx, p) && self.lookup("AllocError").is_none() {
+            let ty = self.env.synth_id(crate::env::SynthType::AllocError);
+            return Ok(Some(Val { lo: Lo::Rv(Rvalue::Struct { ty, fields: Vec::new() }), ty: Ty::Struct(ty) }));
+        }
         if p.prefix.is_none() {
             if let Some(v) = self.lookup(&p.name.name).cloned() {
                 return match v {
@@ -574,6 +596,9 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     Var::Alias(k) => self.read_alias(k, &p.name.name, span),
                 };
             }
+        }
+        if let Some(n) = self.env.length_argument(self.cx, p) {
+            return Ok(op_val(Operand::Const(ConstVal::int(i128::from(n), IntTy::Usize)), Ty::Int(IntTy::Usize)));
         }
         match self.resolve_value(p)? {
             ValueDef::Const(i) => {
@@ -738,12 +763,14 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 _ => None,
             },
             ExprKind::Field { base, .. } | ExprKind::Index { base, .. } | ExprKind::TupleField { base, .. } => self.place_root(base),
+            ExprKind::Deref(base) | ExprKind::Paren(base) if self.env.v02() => self.place_root(base),
             _ => None,
         }
     }
 
     pub(crate) fn field_proj(&mut self, ty: &Ty, field: &ast::Ident) -> R<(u32, Ty)> {
-        let Ty::Struct(id) = ty else {
+        let stripped = self.env.strip(ty);
+        let Ty::Struct(id) = &stripped else {
             let t = self.env.ty_str(ty);
             self.err(codes::BAD_PROJECTION, field.span, format!("no field `{}` on a value of type `{t}`", field.name));
             return Err(());
@@ -788,6 +815,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 }
                 Ok(Some(PlaceX { place: Place::local(l), ty: self.local_ty(l) }))
             }
+            ExprKind::Deref(base) if self.env.v02() => {
+                let Some(px) = self.exec_place(base)? else { return Ok(None) };
+                self.deref_place(px, e.span).map(Some)
+            }
+            ExprKind::Paren(base) if self.env.v02() => self.exec_place(base),
             ExprKind::Field { base, field } => {
                 let Some(mut px) = self.exec_place(base)? else { return Ok(None) };
                 if !self.env.v02() && px.place.proj.iter().any(|p| matches!(p, Proj::Index(_))) {
@@ -820,7 +852,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     pub(crate) fn index_place(&mut self, mut px: PlaceX, index: &ast::Expr, span: Span) -> R<Option<PlaceX>> {
         let et = match &px.ty {
-            Ty::Array(t, _) | Ty::Slice(t) => (**t).clone(),
+            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) => (**t).clone(),
             other => {
                 let t = self.env.ty_str(other);
                 self.err(codes::BAD_PROJECTION, span, format!("cannot index a value of type `{t}`"));
@@ -873,6 +905,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 let Some(px) = self.exec_place_or_temp(base)? else { return Ok(None) };
                 self.index_place(px, index, e.span)
             }
+            ExprKind::Deref(base) if self.env.v02() => {
+                let Some(px) = self.exec_place_or_temp(base)? else { return Ok(None) };
+                self.deref_place(px, e.span).map(Some)
+            }
             ExprKind::Paren(x) => self.exec_place_or_temp(x),
             _ => {
                 let Some(v) = self.exec(e, None, Pos2::Nested)? else { return Ok(None) };
@@ -891,6 +927,48 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 };
                 Ok(Some(PlaceX { place: Place::local(l), ty }))
             }
+        }
+    }
+
+    fn deref_place(&mut self, mut px: PlaceX, span: Span) -> R<PlaceX> {
+        let (Ty::Box(t) | Ty::Shared(t)) = px.ty else {
+            self.err(codes::BAD_PROJECTION, span, "dereference requires Box or Shared");
+            return Err(());
+        };
+        px.place.proj.push(Proj::Deref);
+        Ok(PlaceX { place: px.place, ty: *t })
+    }
+
+    /// An owned Box in value position is consumed. Borrowed and shared
+    /// payloads may only be read by value when Copy.
+    fn exec_deref(&mut self, x: &ast::Expr, span: Span) -> Ex {
+        let Some(px) = self.exec_place_or_temp(x)? else { return Ok(None) };
+        let l = px.place.local;
+        if let Ty::Box(t) = &px.ty {
+            if px.place.proj.is_empty() && matches!(self.mode_of(l), None | Some(ParamMode::Value)) {
+                if self.place_root(x).is_some() {
+                    // Replace the read logged by exec_place_or_temp with the whole-owner move.
+                    if let Some(access) = self.log.last_mut() { access.kind = Acc::Move; }
+                }
+                return Ok(Some(Val { lo: Lo::Rv(Rvalue::Unbox(Operand::Move(l))), ty: (**t).clone() }));
+            }
+        }
+        let px = self.deref_place(px, span)?;
+        if !self.env.is_copy(&px.ty) {
+            self.err(codes::MOVE_OUT_OF_BORROW, span, "cannot move this payload through a borrow, projection or shared pointer");
+            return Err(());
+        }
+        Ok(Some(Val { lo: Lo::Rv(Rvalue::Load(px.place)), ty: px.ty }))
+    }
+
+    /// Every path through the payload of a Shared is immutable, even if
+    /// the variable holding that Shared is mutable.
+    pub(crate) fn through_shared(&mut self, e: &ast::Expr) -> bool {
+        match &e.kind {
+            ExprKind::Deref(base) => matches!(self.exec_synth(base), Some(Ty::Shared(_))) || self.through_shared(base),
+            ExprKind::Paren(base) | ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } |
+            ExprKind::Index { base, .. } | ExprKind::Subslice { base, .. } => self.through_shared(base),
+            _ => false,
         }
     }
 
@@ -1069,7 +1147,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
             None => Ty::Int(IntTy::I32),
         };
-        if !self.env.is_scalar(&et) {
+        if !self.env.v02() && !self.env.is_scalar(&et) {
             let ts = self.env.ty_str(&et);
             self.err(codes::BAD_TYPE_POSITION, span, format!("array elements must be scalars, not `{ts}`"));
             return Err(());
@@ -1081,6 +1159,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     }
 
     fn exec_struct(&mut self, s: &ast::StructLit, span: Span) -> Ex {
+        if self.env.is_alloc_error(self.cx, &s.path) {
+            let ty = self.env.synth_id(crate::env::SynthType::AllocError);
+            return self.exec_struct_of(Ty::Struct(ty), s, span);
+        }
         // [0.2] `E::V { .. }` for a variant with named fields; `Self { .. }` in an `impl`.
         if self.env.v02() {
             if let Some(prefix) = &s.path.prefix {
@@ -1093,7 +1175,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
         let def = if self.env.v02() && s.path.prefix.is_none() && s.path.name.name == "Self" {
             match self.env.impl_self_ty(self.cx) {
-                Some(Ty::Struct(id)) => return self.exec_struct_of(id, s, span),
+                Some(t @ (Ty::Struct(_) | Ty::Refined(_))) => return self.exec_struct_of(t, s, span),
                 _ => {
                     self.err(codes::UNKNOWN_NAME, s.path.span, "`Self` is not a struct here");
                     return Err(());
@@ -1110,15 +1192,15 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 return Err(());
             }
         };
-        let Ty::Struct(id) = t else {
+        self.exec_struct_of(t, s, span)
+    }
+
+    fn exec_struct_of(&mut self, t: Ty, s: &ast::StructLit, span: Span) -> Ex {
+        let Ty::Struct(id) = self.env.strip(&t) else {
             let ts = self.env.ty_str(&t);
             self.err(codes::WRONG_KIND, s.path.span, format!("`{ts}` is not a struct"));
             return Err(());
         };
-        self.exec_struct_of(id, s, span)
-    }
-
-    fn exec_struct_of(&mut self, id: TypeId, s: &ast::StructLit, span: Span) -> Ex {
         let fields = self.env.struct_fields(id);
         let mut slots: Vec<Option<usize>> = vec![None; fields.len()];
         let mut list: Vec<(&ast::Expr, Option<Ty>)> = Vec::new();
@@ -1140,7 +1222,14 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         // Field initializers are evaluated in textual order.
         let Some(ops) = self.exec_operand_list(&list)? else { return Ok(None) };
         let fields_ops = slots.into_iter().map(|sl| ops[sl.unwrap_or(0)].0.clone()).collect();
-        Ok(Some(Val { lo: Lo::Rv(Rvalue::Struct { ty: id, fields: fields_ops }), ty: Ty::Struct(id) }))
+        let raw = Val { lo: Lo::Rv(Rvalue::Struct { ty: id, fields: fields_ops }), ty: Ty::Struct(id) };
+        // Coerce the whole value immediately, before its first use. No source binding
+        // ever has the hidden representation type of an invariant struct.
+        if t == raw.ty {
+            return Ok(Some(raw));
+        }
+        let op = self.materialize(raw, span);
+        Ok(Some(Val { lo: Lo::Rv(Rvalue::Coerce(op)), ty: t }))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1311,6 +1400,18 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     /// Evaluate a value for its effects and drop it. A pending operation is still performed (it
     /// may fault); a move still moves.
     pub fn discard(&mut self, v: Val, span: Span) {
+        if self.env.v02() {
+            let ty = v.ty.clone();
+            let o = self.materialize(v, span);
+            if let Operand::Move(_) = o {
+                // A discarded owner is still moved. In particular a discarded
+                // source binding cannot be used again after this statement.
+                if let Operand::Move(id) = self.freeze(o, &ty, span) {
+                    self.emit(StmtKind::Drop { place: Place::local(id) }, span);
+                }
+            }
+            return;
+        }
         match v.lo {
             Lo::Op(Operand::Move(_)) | Lo::Rv(_) => {
                 let _ = self.materialize(v, span);
@@ -1319,9 +1420,26 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
     }
 
+    /// Mark the end of each potential owner's lifetime, including temporaries
+    /// introduced by lowering. A marker is conditional: drops::elaborate uses
+    /// path-specific move information to emit only live affine drops.
+    pub(crate) fn end_scope(&mut self, first: usize, keep: Option<LocalId>, span: Span) {
+        if !self.reachable || !self.env.v02() {
+            return;
+        }
+        for k in (first..self.locals.len()).rev() {
+            let local = &self.locals[k];
+            let id = LocalId(k as u32);
+            if Some(id) != keep && !local.ghost && !self.env.is_copy(&local.ty) {
+                self.emit(StmtKind::Drop { place: Place::local(id) }, span);
+            }
+        }
+    }
+
     /// The statements of a block, then its tail (the scope is the caller's). The value is the
     /// tail's, or `()`.
     pub fn exec_block(&mut self, b: &ast::Block, hint: Option<&Ty>, pos: Pos2) -> Ex {
+        let first = self.locals.len();
         for s in &b.stmts {
             if !self.reachable {
                 self.dead(s.span);
@@ -1329,7 +1447,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
             self.exec_stmt(s)?;
         }
-        match &b.tail {
+        let value = match &b.tail {
             Some(t) => {
                 if !self.reachable {
                     self.dead(t.span);
@@ -1344,13 +1462,50 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     Ok(None)
                 }
             }
+        }?;
+        let Some(v) = value else { return Ok(None) };
+        if !self.env.v02() || self.locals[first..].iter().all(|l| l.ghost || self.env.is_copy(&l.ty)) {
+            return Ok(Some(v));
         }
+        // Evaluate the entire tail, including any final load, before releasing
+        // its operands. Preserve an owned result for the enclosing expression.
+        let ty = v.ty.clone();
+        let o = self.materialize(v, b.tail.as_ref().map_or(b.span, |t| t.span));
+        let keep = if let Operand::Move(id) = o { Some(id) } else { None };
+        self.end_scope(first, keep, Span::new(b.span.file, b.span.hi.saturating_sub(1), b.span.hi));
+        Ok(op_val(o, ty))
     }
 
     // -----------------------------------------------------------------------------------------
     // Calls
 
     fn exec_call(&mut self, c: &ast::Call, hint: Option<&Ty>, span: Span, pos: Pos2) -> Ex {
+        if self.env.v02() {
+            if let Some(result) = self.concurrency_call(c, hint, span, pos) {
+                return result;
+            }
+        }
+        if let Some(i) = self.dispatch_target(c) {
+            if let Some(args) = &c.generics {
+                self.err(codes::WRONG_TYPE_ARGUMENT_COUNT, args.span, "a function value takes no generic arguments");
+                return Err(());
+            }
+            return self.exec_user_call(i, &self.dispatch_call(c), span, pos);
+        }
+        if self.env.v02() && c.callee.prefix.is_none() && self.env.lookup_local_ns(self.cx.module, &c.callee.name.name).is_none() {
+            if let Some(i) = crate::env::intrinsic_by_name(&c.callee.name.name, true) {
+                if matches!(i, Intrinsic::Heap(_) | Intrinsic::Sync(_) | Intrinsic::PrintBytes | Intrinsic::EprintBytes | Intrinsic::Host(_)) {
+                    return self.exec_builtin(i, c, hint, span, pos);
+                }
+            }
+        }
+        // A turbofish may not be silently discarded by a non-generic constructor or function.
+        if let Some(g) = &c.generics {
+            if !matches!(self.resolve_value(&c.callee), Ok(ValueDef::Fn(i)) if self.env.fns[i].template()) {
+                self.err(codes::WRONG_TYPE_ARGUMENT_COUNT, g.span, "this callee does not take generic arguments");
+                return Err(());
+            }
+        }
         // [0.2] `Ok(..)` and `Err(..)` of the built-in `Result`, unless an item shadows them.
         if self.env.v02() && c.callee.prefix.is_none() && (c.callee.name.name == "Ok" || c.callee.name.name == "Err") && self.env.lookup_local_ns(self.cx.module, &c.callee.name.name).is_none() {
             return self.exec_result_ctor(u32::from(c.callee.name.name == "Err"), c, hint, span);
@@ -1371,16 +1526,19 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     self.err(codes::BAD_ARGUMENTS, arg.span, "scratch_bytes requires an ordinary function parameter");
                     return Err(());
                 }
-                let fid = self.env.optional_id(Intrinsic::Host(op));
+                let fid = self.env.optional_id(Intrinsic::Host(op), span);
                 let params = op.params().iter().enumerate().map(|(k, kind)| {
                     let (mode, ty) = kind.formal();
-                    crate::env::ParamSig { name: format!("arg{k}"), span, ty, mode }
+                    crate::env::ParamSig { utf8: false, name: format!("arg{k}"), span, ty, mode }
                 }).collect();
                 let sig = crate::env::FnSig { params, ret: Ty::Int(IntTy::I64), effects: vec![Effect::Io], public: true, test: false };
                 self.exec_typed_call(fid, sig, c, span, pos)
             }
             ValueDef::Intrinsic(i) => self.exec_intrinsic(i, c, span),
-            ValueDef::Fn(idx) => self.exec_user_call(idx, c, span, pos),
+            ValueDef::Fn(idx) => {
+                let concrete = if self.env.fns[idx].template() { self.instance_for_call(idx, c, hint)? } else { idx };
+                self.exec_user_call(concrete, c, span, pos)
+            }
             ValueDef::SpecFn(_) => {
                 self.err(codes::SPEC_IN_EXEC, c.callee.span, format!("`{}` is a spec function and cannot be called from executable code", c.callee.name.name));
                 Err(())
@@ -1399,6 +1557,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     pub(crate) fn charge(&mut self, callee_effects: &[Effect], name: &str, span: Span) -> R<()> {
         let mine = self.fn_effects();
         for e in callee_effects {
+            if let Some(lock) = self.lock_call.filter(|_| *e != Effect::Alloc) {
+                self.err(codes::LOCK_BODY_EFFECT, lock, format!("a lock callback may only allocate, but `{name}` uses `{}`", e.name()));
+                return Err(());
+            }
             if !mine.contains(e) {
                 self.err(
                     codes::EFFECT_NOT_DECLARED,
@@ -1454,7 +1616,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         self.charge(&[Effect::Io], &name, span)?;
         if i == Intrinsic::ReadByte {
             // Append the optional record after user functions to preserve existing Core identities.
-            let fid = self.env.optional_id(i);
+            let fid = self.env.optional_id(i, span);
             let ty = i.return_type().expect("read_byte has a fixed result type");
             let dst = self.temp(ty.clone(), span);
             self.emit(StmtKind::Call { dst: Some(dst), callee: Callee::Fn(fid), args, ghost_args: Vec::new() }, span);
@@ -1466,6 +1628,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     }
 
     fn exec_user_call(&mut self, idx: usize, c: &ast::Call, span: Span, pos: Pos2) -> Ex {
+        if let Some(lock) = self.lock_call.filter(|_| self.env.fns[idx].head().1.partial.is_some()) {
+            self.err(codes::LOCK_BODY_EFFECT, lock, "a lock callback must be total");
+            return Err(());
+        }
         let sig = self.env.force_fn_sig(idx)?;
         self.exec_typed_call(crate::env::Env::fn_id(idx), sig, c, span, pos)
     }
@@ -1495,6 +1661,16 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         let mut ghost_mentions: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         let mut failed = false;
         for (k, (a, p)) in c.args.iter().zip(&sig.params).enumerate() {
+            if p.utf8 {
+                self.require_utf8(&a.expr)?;
+            }
+            if self.env.v02() && p.mode == ParamMode::Ref && a.borrow != Some(BorrowKind::Mut)
+                && (a.borrow == Some(BorrowKind::Shared) || self.str_constant(&a.expr).is_some()) {
+                if let Some(index) = self.byte_constant(&a.expr, &p.ty) {
+                    args.push(Arg::Const(index as u32));
+                    continue;
+                }
+            }
             match p.mode {
                 ParamMode::Value => {
                     if a.borrow.is_some() {
@@ -1637,7 +1813,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
         }
         let t = px.ty.clone();
-        let array_to_slice = matches!((&t, formal), (Ty::Array(x, _), Ty::Slice(y)) if x == y);
+        let array_to_slice = matches!((&t, formal), (Ty::Array(x, _) | Ty::Vec(x), Ty::Slice(y)) if x == y);
         let mut ok = t == *formal || array_to_slice;
         if !ok && kind == BorrowKind::Shared {
             let chain = self.env.refinement_chain(&t);
@@ -1858,6 +2034,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             self.err(codes::SPEC_IN_EXEC, rspan, format!("`{n}` is a ghost variable: ghost variables are immutable"));
             return Err(());
         }
+        if self.env.v02() && self.through_shared(&a.place) {
+            self.err(codes::WRITE_THROUGH_SHARED, a.place.span, "cannot assign through Shared");
+            return Err(());
+        }
         let alias = self.base_alias(&a.place);
         match self.mode_of(root) {
             // [0.2] Through an in-place binding: the scrutinee place must be writable.
@@ -1966,7 +2146,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 _ => {}
             }
         }
-        if !has_decreases {
+        if !has_decreases && !self.is_partial() {
             self.err(codes::LOOP_WITHOUT_DECREASES, span, "every `while` loop must carry a `decreases` measure (ch. 01 §5.3)");
             failed = true;
         }

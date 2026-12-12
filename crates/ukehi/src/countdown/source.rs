@@ -133,10 +133,16 @@ impl Source<'_> {
             SeqLit(xs) | Array(xs) | Struct(_, xs) | Machine(_, _, xs) => opaque(self.args(xs, d)?),
             SelfValue | Result | Unit | IntMin(_) | IntMax(_) | SeqEmpty | None => opaque(vec![]),
             Variant(_, _, payload) if payload.is_empty() => opaque(vec![]),
-            Variant(..) | MapEmpty | MapInsert(..) | MapRemove(..) | MapGet(..) | MapDom(_) | SetEmpty | SetInsert(..)
-            | SetRemove(..) | SetContains(..) | SetLen(_) | Tag(_) | Capacity(_) => {
-                return Err("a 0.2 specification term: not supported by rules version 1")
+            // Collections supply no arithmetic facts, including cardinality.
+            // Keep every operand so a recursive call in any position must
+            // decrease under its actual guard in both structural walks.
+            MapEmpty | SetEmpty => opaque(vec![]),
+            MapDom(s) | SetLen(s) => opaque(vec![child(s)?]),
+            MapRemove(m, k) | MapGet(m, k) | SetInsert(m, k) | SetRemove(m, k) | SetContains(m, k) => {
+                opaque(vec![child(m)?, child(k)?])
             }
+            MapInsert(m, k, v) => opaque(vec![child(m)?, child(k)?, child(v)?]),
+            Variant(..) | Tag(_) | Capacity(_) => return Err("unsupported operation in countdown source"),
         })
     }
     fn args(&mut self, args: &[Spec], d: usize) -> Result<Vec<Term>, &'static str> {

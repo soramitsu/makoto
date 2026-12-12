@@ -204,7 +204,7 @@ fn block_uses(b: &[Stmt], used: &mut BTreeSet<LocalId>, written: &mut BTreeSet<L
                 // [0.2] Validated 0.1 Core has none of these; the uses are still exact.
                 Rvalue::Variant { fields, .. } => fields.iter().for_each(|o| operand_uses(o, used)),
                 Rvalue::Tag(p) => place_uses(p, used),
-                Rvalue::Unbox(o) => operand_uses(o, used),
+                Rvalue::Unbox(o) | Rvalue::Unpack(o) => operand_uses(o, used),
             },
             StmtKind::BoundsCheck { index, place, .. } => {
                 operand_uses(index, used);
@@ -361,7 +361,8 @@ pub fn singleton_outcome(p: &Program, f: &Func) -> bool {
         match t {
             Ty::Unit | Ty::Array(_, 0) => true,
             Ty::Struct(id) => matches!(p.ty(*id), TypeDef::Struct(s) if s.fields.iter().all(|fd| singleton(p, &fd.ty))),
-            Ty::Enum(id) => matches!(p.ty(*id), TypeDef::Enum(e) if e.variants.len() == 1),
+            Ty::Enum(id) => matches!(p.ty(*id), TypeDef::Enum(e)
+                if e.variants.len() == 1 && e.payload(0).iter().all(|t| singleton(p, t))),
             _ => false,
         }
     }

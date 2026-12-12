@@ -1,6 +1,7 @@
 mod fees;
 
 use fees::Tier;
+use fees::amounts;
 use fees::charge;
 use fees::new;
 use fees::payment_fee;
@@ -29,22 +30,20 @@ fn main() -> u8
         Some(s) => {
             let small = charge(&s, 100, 50);
             let large = charge(&s, 4000, 3000);
+            let (small_due, _, _) = amounts(&small);
+            let (large_due, collected, waived) = amounts(&large);
             let top: u128 = payment_fee(&s, 0, u64::MAX);
-            show(small.scheduled);
+            show(small_due);
             println();
-            show(large.scheduled);
+            show(large_due);
             print_str(" ");
-            show(large.collected);
+            show(collected);
             print_str(" ");
-            show(large.waived);
+            show(waived);
             println();
             show(top);
             println();
-            if small.scheduled == 0 && large.scheduled == 21000 && large.waived == 50 {
-                0
-            } else {
-                1
-            }
+            if small_due == 0 && large_due == 21000 && waived == 50 { 0 } else { 1 }
         }
         None => 2,
     }
@@ -76,9 +75,34 @@ fn charges_split_into_collected_and_waived() {
     match new(5, 2, tiers) {
         Some(s) => {
             let c = charge(&s, 15, 10);
-            assert c.scheduled == c.collected + c.waived && c.scheduled == 20;
+            let (due, collected, waived) = amounts(&c);
+            assert due == collected + waived && due == 20;
         }
         None => {}
+    }
+}
+
+#[test]
+fn splitting_preserves_scheduled_fee_but_waivers_apply_per_charge() {
+    let tiers: [Tier; 3] = [
+        Tier { from: 0, waive_cap: 0 },
+        Tier { from: 5, waive_cap: 2 },
+        Tier { from: 9, waive_cap: 4 },
+    ];
+    match new(10, 3, tiers) {
+        Some(s) => {
+            let whole = charge(&s, 8, 5);
+            let first = charge(&s, 8, 3);
+            let second = charge(&s, 11, 2);
+            let (due, collected, _) = amounts(&whole);
+            let (due1, collected1, _) = amounts(&first);
+            let (due2, collected2, _) = amounts(&second);
+            assert due == 9 && due1 + due2 == due;
+            assert collected == 7 && collected1 + collected2 == 3;
+        }
+        None => {
+            assert false;
+        }
     }
 }
 

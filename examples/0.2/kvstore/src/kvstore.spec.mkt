@@ -3,37 +3,21 @@
 // a `Box`-linked undo list. Each operation meets the `Map` view model; on allocation
 // failure an operation returns `Err` and leaves the store unchanged; replaying the undo
 // list from the current view gives back the view the store started from.
-//
-// SPEC-QUESTION: the `std` collection and string APIs are not specified (plan §1.9 names
-// the modules only). This package assumes, with these contracts on the views:
-//   `HashMap::new() -> HashMap<K, V>` (empty, no allocation);
-//   `HashMap::try_insert(&mut self, k: K, v: V) -> Result<Option<V>, AllocError>` (uses
-//     alloc; `Ok(p)`: `self@ == old(self)@.insert(k, v)` and `p == old(self)@.get(k)`;
-//     `Err`: `self@ == old(self)@`);
-//   `HashMap::remove(&mut self, k: &K) -> Option<V>` (`self@ == old(self)@.remove(k)`,
-//     `result == old(self)@.get(k)`);
-//   `HashMap::try_get_clone(&self, k: &K) -> Result<Option<V>, AllocError>` (uses alloc;
-//     `Ok(r)`: `r == self@.get(k)`);
-//   `String::try_from(s: &str) -> Result<String, AllocError>` (uses alloc; `Ok(t)`:
-//     `t@ == s@`).
-//
-// SPEC-QUESTION: ch. 01 §8.3 allows types recursive through `Box`, but ch. 02 says
-// nothing about termination measures of spec functions over such types; `replay` below
-// uses an explicit fuel argument (the list length, which the store tracks).
 
-// SPEC-QUESTION: paths have at most two segments (ch. 01 §8.2; the L1 parser refuses this
-// line with `E0224`), so `std::collections::HashMap` cannot be named; the std naming is an
-// owner decision (L1 contract §5 point 2).
 use std::collections::HashMap;
+use std::collections::empty_table;
+use std::collections::singleton_table;
+use std::collections::valid;
+use std::string::from_bytes;
 
 /// One undone step: the key and its value before the step (`None`: it was absent). `depth`
 /// counts the steps from the oldest, and strictly decreases along the list, which is the
 /// termination measure of `replay`.
 pub struct UndoNode {
-    pub key: String,
-    pub prev: Option<Vec<u8>>,
-    pub rest: Option<Box<UndoNode>>,
-    pub depth: u64,
+    key: String,
+    prev: Option<Vec<u8>>,
+    rest: Option<Box<UndoNode>>,
+    depth: u64,
 } invariant |n| match n.rest {
     Some(r) => r.depth < n.depth,
     None => true,
@@ -94,9 +78,6 @@ pub fn get(s: &Store, key: &str) -> Result<Option<Vec<u8>>, AllocError>
     };
 
 /// Sets `key` to `val`, recording the old value for `undo`.
-// SPEC-QUESTION: these contracts compare `Map` views, which needs map extensionality; ch. 09
-// §8 says such goals stay open under `makoto-linear/4`, while §7 item 4 requires this
-// package to verify under that profile with no open obligation.
 pub fn put(s: &mut Store, key: &str, val: &[u8]) -> Result<(), AllocError>
     uses alloc
     ensures is_ok(result) ==> view(s) == view(old(s)).insert(key@, val@)
@@ -129,16 +110,52 @@ pub fn push_byte(v: &mut Vec<u8>, b: u8) -> Result<(), AllocError>
     ensures is_ok(result) ==> v@ == old(v)@.push(b)
     ensures is_err(result) ==> v@ == old(v)@;
 
-example new() == Store { map: Map::empty(), undo: None };
-example new() != Store { map: Map::empty().insert([107], [1]), undo: None };
-example get(Store { map: Map::empty().insert([107], [1]), undo: None }, "k") == Ok(Some([1]));
-example get(Store { map: Map::empty().insert([107], [1]), undo: None }, "k") != Ok(None);
-example put(Store { map: Map::empty(), undo: None } => Store { map: Map::empty().insert([107], [1]), undo: Some(UndoNode { key: [107], prev: None, rest: None, depth: 0 }) }, "k", [1]) == Ok(());
-example put(Store { map: Map::empty(), undo: None } => Store { map: Map::empty(), undo: None }, "k", [1]) != Ok(());
-example delete(Store { map: Map::empty().insert([107], [1]), undo: None } => Store { map: Map::empty(), undo: Some(UndoNode { key: [107], prev: Some([1]), rest: None, depth: 0 }) }, "k") == Ok(true);
-example delete(Store { map: Map::empty().insert([107], [1]), undo: None } => Store { map: Map::empty(), undo: Some(UndoNode { key: [107], prev: Some([1]), rest: None, depth: 0 }) }, "k") != Ok(false);
-example undo(Store { map: Map::empty().insert([107], [1]), undo: Some(UndoNode { key: [107], prev: None, rest: None, depth: 0 }) } => Store { map: Map::empty(), undo: None }) == Ok(true);
-example undo(Store { map: Map::empty(), undo: None } => Store { map: Map::empty(), undo: None }) != Ok(true);
+example new() == Store { map: empty_table(), undo: None };
+example new() != Store { map: singleton_table(from_bytes([107]), [1]), undo: None };
+example get(Store { map: singleton_table(from_bytes([107]), [1]), undo: None }, "k") == Ok(Some([1]));
+example get(Store { map: singleton_table(from_bytes([107]), [1]), undo: None }, "k") != Ok(None);
+example put(
+    Store { map: empty_table(), undo: None } =>
+    Store {
+        map: singleton_table(from_bytes([107]), [1]),
+        undo: Some(UndoNode { key: from_bytes([107]), prev: None, rest: None, depth: 0 }),
+    },
+    "k",
+    [1],
+) == Ok(());
+example put(
+    Store { map: empty_table(), undo: None } =>
+    Store { map: empty_table(), undo: None },
+    "k",
+    [1],
+) != Ok(());
+example delete(
+    Store { map: singleton_table(from_bytes([107]), [1]), undo: None } =>
+    Store {
+        map: empty_table(),
+        undo: Some(UndoNode { key: from_bytes([107]), prev: Some([1]), rest: None, depth: 0 }),
+    },
+    "k",
+) == Ok(true);
+example delete(
+    Store { map: singleton_table(from_bytes([107]), [1]), undo: None } =>
+    Store {
+        map: empty_table(),
+        undo: Some(UndoNode { key: from_bytes([107]), prev: Some([1]), rest: None, depth: 0 }),
+    },
+    "k",
+) != Ok(false);
+example undo(
+    Store {
+        map: singleton_table(from_bytes([107]), [1]),
+        undo: Some(UndoNode { key: from_bytes([107]), prev: None, rest: None, depth: 0 }),
+    } =>
+    Store { map: empty_table(), undo: None },
+) == Ok(true);
+example undo(
+    Store { map: empty_table(), undo: None } =>
+    Store { map: empty_table(), undo: None },
+) != Ok(true);
 example push_byte([1] => [1, 2], 2) == Ok(());
 example push_byte([1] => [1], 2) == Err(AllocError);
 example push_byte([1] => [2, 1], 2) != Ok(());

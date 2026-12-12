@@ -1,5 +1,9 @@
 //! Static musl executable recipes for Linux hosts with Debian-style LLVM and musl packages.
 
+mod services;
+pub(super) use services::{attach_runtime, inventory_units};
+use crate::host_libraries::Unit;
+
 use super::{
     diagnostic, elf, header_paths, publish, run, Artifact, Stage, Target, ToolIdentities,
     ToolIdentity, BUILD, CLOSURE, ENV, IO,
@@ -143,21 +147,34 @@ impl Platform {
     }
 
     fn compile_program(&self) -> Command {
+        self.compile_for(false)
+    }
+
+    fn compile_for(&self, runtime: bool) -> Command {
         let mut command = self.compiler(
             Path::new("."),
             Path::new(CLANG_HEADERS),
             Path::new(MUSL_HEADERS),
         );
+        if runtime {
+            command.arg("-fstack-clash-protection");
+        }
         command.args(COMPILE_OUTPUT);
         command
     }
 
     fn linker(&self) -> Command {
+        self.link_for(&[])
+    }
+
+    fn link_for(&self, units: &[&Unit]) -> Command {
         let mut command = tool_command(self.loader, LLD);
         command
             .args(["-m", self.emulation, "-z", self.max_page_size])
             .args(LINK_FLAGS)
-            .args(LINK_ARGS);
+            .args(&LINK_ARGS[..3])
+            .args(units.iter().map(|unit| unit.object))
+            .args(&LINK_ARGS[3..]);
         command
     }
 }
@@ -170,6 +187,7 @@ struct Input {
 
 #[derive(Clone)]
 pub(super) struct LinuxRecipe {
+    pub(super) runtime: Option<Box<crate::HostLibraries>>,
     platform: Platform,
     headers: BTreeMap<PathBuf, Input>,
     link_inputs: BTreeMap<PathBuf, Input>,
@@ -485,6 +503,7 @@ pub(super) fn measure(
     identity["link"] = arguments(platform.linker()).into();
     let bytes = to_canonical(&identity).map_err(|_| identity_error())?;
     let recipe = LinuxRecipe {
+        runtime: None,
         platform,
         headers,
         link_inputs,
@@ -539,7 +558,12 @@ fn is_relocatable(bytes: &[u8], machine: u16) -> bool {
         && bytes.get(18..20) == Some(&machine.to_le_bytes())
 }
 
+#[cfg(test)]
 fn inspect_link_inputs(bytes: &[u8]) -> Result<(), Diagnostics> {
+    inspect_link_for(bytes, &[])
+}
+
+fn inspect_link_for(bytes: &[u8], units: &[&Unit]) -> Result<(), Diagnostics> {
     let error = || diagnostic(BUILD, "unrecognized Linux linker dependency inventory");
     let text = std::str::from_utf8(bytes)
         .map_err(|_| error())?
@@ -550,7 +574,7 @@ fn inspect_link_inputs(bytes: &[u8]) -> Result<(), Diagnostics> {
         .and_then(|line| line.strip_prefix("program:"))
         .ok_or_else(error)?;
     let reported: BTreeSet<_> = first.split_ascii_whitespace().collect();
-    let expected: BTreeSet<_> = LINK_ARGS.iter().copied().collect();
+    let expected: BTreeSet<_> = LINK_ARGS.iter().copied().chain(units.iter().map(|unit| unit.object)).collect();
     if reported != expected {
         return Err(error());
     }
@@ -589,7 +613,7 @@ pub(super) fn build(
     }
     fs::write(path.join("program.c"), c_source)
         .map_err(|_| diagnostic(IO, "could not stage generated C for Linux"))?;
-    let mut compiler = recipe.platform.compile_program();
+    let mut compiler = recipe.platform.compile_for(recipe.runtime.is_some());
     run(
         &mut compiler,
         path,
@@ -608,8 +632,15 @@ pub(super) fn build(
     }
     let object = fs::read(path.join("program.o"))
         .map_err(|_| diagnostic(IO, "could not read the generated Linux object"))?;
-    elf::inspect_object(&object, recipe.platform.machine)
-        .map_err(|message| diagnostic(CLOSURE, message))?;
+    let units = if let Some(libraries) = &recipe.runtime {
+        elf::inspect_services_object(&object, recipe.platform.machine)
+            .map_err(|message| diagnostic(CLOSURE, message))?;
+        services::compile(path, &recipe.platform, libraries)?
+    } else {
+        elf::inspect_object(&object, recipe.platform.machine)
+            .map_err(|message| diagnostic(CLOSURE, message))?;
+        Vec::new()
+    };
     for (name, input) in &recipe.link_inputs {
         let bytes = verified_bytes(input)?;
         let is_archive = name.extension().is_some_and(|extension| extension == "a");
@@ -624,7 +655,7 @@ pub(super) fn build(
         fs::write(path.join(name), bytes)
             .map_err(|_| diagnostic(IO, "could not stage a measured Linux linker input"))?;
     }
-    let mut linker = recipe.platform.linker();
+    let mut linker = recipe.platform.link_for(&units);
     run(
         &mut linker,
         path,
@@ -633,7 +664,7 @@ pub(super) fn build(
     )?;
     let report = fs::read(path.join("link.d"))
         .map_err(|_| diagnostic(IO, "could not read the Linux linker dependency inventory"))?;
-    inspect_link_inputs(&report)?;
+    inspect_link_for(&report, &units)?;
     let bytes = fs::read(path.join("program"))
         .map_err(|_| diagnostic(IO, "could not read the linked Linux executable"))?;
     elf::inspect(&bytes, recipe.platform.machine)

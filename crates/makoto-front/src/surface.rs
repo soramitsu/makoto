@@ -1,21 +1,31 @@
 //! Source-substitution facts of a validated program. A Core id belongs only to its own side.
 //! Nominal identities, structure projections and variant tags are resolved before comparison.
 
-use crate::env::{Def, Env, Resolved, TypeSrc};
+use crate::env::{Def, Env, Resolved, TypeSrc, VariantShape};
 use crate::refs::{References, Site};
 use makoto_base::{digest, Digest, DigestKind};
 use makoto_core::*;
 use makoto_syntax::ast::{self, FileRole};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod review;
+
 /// (package owner, source module, source name, declaration kind).
 pub type Key = (String, String, String, String);
+
+/// Tuples and Result instances are created by the language, outside the package graph.
+/// Keep an actual source module's owner when the same module name is in use.
+pub fn include_prelude(owners: &mut BTreeMap<String, String>) {
+    owners.entry(crate::env::PRELUDE_MODULE.into()).or_insert_with(|| "@prelude".into());
+}
 
 #[derive(Clone, Debug)]
 pub struct Surface {
     pub modules: BTreeSet<String>,
     /// The language has one namespace per module.
     pub declarations: BTreeMap<QName, Declaration>,
+    /// A source template cannot be compared by looking only at its current instantiations.
+    unrepresented_exports: BTreeSet<QName>,
     type_names: Vec<QName>,
     /// Nominal types that can be named through a public declaration or a public alias.
     nameable: BTreeSet<TypeId>,
@@ -42,10 +52,13 @@ pub enum Data {
         fields: BTreeMap<String, Field>,
         constructible: bool,
         copy: bool,
+        linear: bool,
     },
     Enum {
         id: TypeId,
-        variants: BTreeSet<String>,
+        /// Source Copy eligibility includes the explicit derive on payload enums.
+        copy: bool,
+        variants: BTreeMap<String, Variant>,
     },
     Refinement {
         id: TypeId,
@@ -76,12 +89,18 @@ pub struct Field {
     pub public: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct Variant {
+    shape: VariantShape,
+    fields: Vec<(String, Ty)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Unit,
     Bool(bool),
     Integer(String),
-    Variant(QName, String),
+    Variant(QName, String, Vec<Value>),
     Some(Box<Value>),
     None,
     Array(Vec<Value>),
@@ -98,6 +117,7 @@ pub struct Callable {
     pub decreases: Vec<Spec>,
     pub effects: Vec<Effect>,
     pub test: bool,
+    pub partial: bool,
     pub axiom: bool,
     pub spec_body: Option<Spec>,
 }
@@ -219,17 +239,17 @@ impl Surface {
         let named_by_alias: BTreeSet<_> = env
             .types
             .iter()
-            .filter(|t| t.src.item.vis.is_pub())
+            .filter(|t| t.public())
             .filter_map(|t| match t.resolved.done() {
                 Some(Resolved::Alias(Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id))) => Some(*id),
                 _ => None,
             })
             .collect();
         let mut nameable = named_by_alias.clone();
-        nameable.extend(env.types.iter().filter(|t| t.src.item.vis.is_pub()).filter_map(|t| t.core));
+        nameable.extend(env.types.iter().filter(|t| t.public()).filter_map(|t| t.core));
         for t in &env.types {
             let name = QName::new(env.module_name(t.src.module), &t.name);
-            let public = t.src.item.vis.is_pub();
+            let public = t.public();
             match t.kind {
                 TypeSrc::Struct(s) => {
                     for f in &s.fields {
@@ -237,7 +257,7 @@ impl Surface {
                     }
                 }
                 TypeSrc::Alias(alias) => record_slot(&name, "target".into(), &alias.ty),
-                TypeSrc::Enum(_) => {}
+                TypeSrc::Enum(_) | TypeSrc::Invariant { .. } => {}
             }
             let data = match (t.resolved.done().expect("resolved type"), t.core) {
                 (Resolved::Fields(fs), Some(id)) => {
@@ -245,11 +265,19 @@ impl Surface {
                     Data::Struct {
                         id,
                         copy: s.copy,
+                        linear: s.linear,
                         constructible: (public || named_by_alias.contains(&id)) && fs.iter().all(|f| f.public),
                         fields: fs.iter().map(|f| (f.name.clone(), Field { ty: f.ty.clone(), public: f.public })).collect(),
                     }
                 }
-                (Resolved::Variants(vs), Some(id)) => Data::Enum { id, variants: vs.iter().map(|v| v.name.clone()).collect() },
+                (Resolved::Variants(vs), Some(id)) => Data::Enum {
+                    id,
+                    copy: env.enum_is_copy(id),
+                    variants: vs.iter().map(|v| {
+                        let fields = v.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
+                        (v.name.clone(), Variant { shape: v.shape, fields })
+                    }).collect(),
+                },
                 (Resolved::Base(base), Some(id)) => {
                     let TypeDef::Refine(r) = p.ty(id) else { unreachable!() };
                     Data::Refinement { id, base: base.clone(), predicate: r.pred.clone() }
@@ -259,7 +287,31 @@ impl Surface {
             };
             insert(name, public, t.src.role == FileRole::Spec, false, data);
         }
-        for (i, c) in p.consts.iter().enumerate() {
+        // Synthetic types follow source types in Core. A signature, clause or example can
+        // refer to them just like any other nominal type. They are dependencies, not exports.
+        for (i, ty) in p.types.iter().enumerate().skip(env.core_types.len()) {
+            let id = TypeId(i as u32);
+            nameable.insert(id);
+            let data = match ty {
+                TypeDef::Struct(s) => Data::Struct {
+                    id, copy: s.copy, linear: s.linear, constructible: true,
+                    fields: s.fields.iter().map(|f| (f.name.clone(), Field { ty: f.ty.clone(), public: true })).collect(),
+                },
+                TypeDef::Enum(e) => Data::Enum {
+                    id,
+                    copy: env.enum_is_copy(id),
+                    variants: e.variants.iter().zip(&e.payloads).map(|(name, ts)| {
+                        let fields = ts.iter().enumerate().map(|(j, t)| (j.to_string(), t.clone())).collect();
+                        (name.clone(), Variant { shape: VariantShape::Tuple, fields })
+                    }).collect(),
+                },
+                TypeDef::Refine(_) => unreachable!("no synthetic refinement types"),
+            };
+            insert(ty.name().clone(), false, true, false, data);
+        }
+        // The remaining constants are byte and string literals lent at call sites.
+        // They have no declaration in the source namespace.
+        for (i, c) in p.consts.iter().take(env.consts.len()).enumerate() {
             record_slot(&c.name, "constant".into(), &env.consts[i].c.ty);
             insert(
                 c.name.clone(),
@@ -269,8 +321,9 @@ impl Surface {
                 Data::Constant { ty: c.ty.clone(), value: literal(p, &c.value) },
             );
         }
-        for (i, rec) in env.fns.iter().enumerate() {
-            let id = Env::fn_id(i);
+        for (k, &i) in env.mono.order.iter().enumerate() {
+            let rec = &env.fns[i];
+            let id = Env::fn_id(k);
             let f = p.func(id);
             let head = rec.head().1;
             // [0.2] A receiver is parameter 0 of the Core function and has no written type.
@@ -292,6 +345,7 @@ impl Surface {
                 decreases: f.decreases.clone(),
                 effects: f.effects.clone(),
                 test: f.test,
+                partial: f.partial,
                 axiom: false,
                 spec_body: None,
             };
@@ -308,6 +362,7 @@ impl Surface {
                 decreases: f.decreases.clone(),
                 effects: vec![],
                 test: false,
+                partial: false,
                 axiom: false,
                 spec_body: Some(f.body.clone()),
             };
@@ -323,6 +378,7 @@ impl Surface {
                 decreases: l.decreases.clone(),
                 effects: vec![],
                 test: false,
+                partial: false,
                 axiom: l.is_axiom(),
                 spec_body: None,
             };
@@ -362,8 +418,10 @@ impl Surface {
         }
         Self {
             modules: env.module_ids.keys().cloned().collect(),
+            unrepresented_exports: refs.items.iter().filter(|i| i.public && !declarations.contains_key(&i.name))
+                .map(|i| i.name.clone()).collect(),
             nameable,
-            constant_use_types: p.consts.iter().map(|c| (c.name.clone(), env.erase_leaves(&c.ty))).collect(),
+            constant_use_types: p.consts.iter().take(env.consts.len()).map(|c| (c.name.clone(), env.erase_leaves(&c.ty))).collect(),
             slot_sources,
             declarations,
             type_names: p.types.iter().map(|t| t.name().clone()).collect(),
@@ -385,9 +443,9 @@ fn literal(p: &Program, e: &Spec) -> Value {
         SpecKind::None => Value::None,
         SpecKind::Array(es) => Value::Array(es.iter().map(|e| literal(p, e)).collect()),
         SpecKind::Coerce(e) => literal(p, e),
-        SpecKind::Variant(id, v, payload) if payload.is_empty() => {
+        SpecKind::Variant(id, v, payload) => {
             let TypeDef::Enum(t) = p.ty(*id) else { unreachable!() };
-            Value::Variant(t.name.clone(), t.variants[*v as usize].clone())
+            Value::Variant(t.name.clone(), t.variants[*v as usize].clone(), payload.iter().map(|e| literal(p, e)).collect())
         }
         SpecKind::Struct(id, es) => {
             let TypeDef::Struct(t) = p.ty(*id) else { unreachable!() };
@@ -431,7 +489,7 @@ impl Value {
             Self::Unit => atom("unit"),
             Self::Bool(b) => node("bool", vec![atom(b)]),
             Self::Integer(i) => node("integer", vec![atom(i)]),
-            Self::Variant(q, v) => node("variant", vec![atom(q), atom(v)]),
+            Self::Variant(q, v, fields) => node("variant", [atom(q), atom(v)].into_iter().chain(fields.iter().map(Self::tree)).collect()),
             Self::None => atom("none"),
             Self::Some(v) => node("some", vec![v.tree()]),
             Self::Array(vs) => node("array", vs.iter().map(Self::tree).collect()),
@@ -469,28 +527,41 @@ impl Normalizer<'_> {
             Ty::Slice(t) => node("slice", vec![self.ty(t)]),
             Ty::Seq(t) => node("seq", vec![self.ty(t)]),
             Ty::Option(t) => node("option", vec![self.ty(t)]),
-            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) | Ty::MathMap(..) | Ty::MathSet(_) => {
-                unreachable!("validated 0.1 Core: 0.2 nodes are refused by the validator")
-            }
+            Ty::Box(t) => node("box", vec![self.ty(t)]),
+            Ty::Vec(t) => node("vec", vec![self.ty(t)]),
+            Ty::Shared(t) => node("shared", vec![self.ty(t)]),
+            Ty::Mutex(t) => node("mutex", vec![self.ty(t)]),
+            Ty::Atomic(t) => node("atomic", vec![self.ty(t)]),
+            Ty::Task(t) => node("task", vec![self.ty(t)]),
+            Ty::MathSet(t) => node("mathset", vec![self.ty(t)]),
+            Ty::MathMap(k, v) => node("map", vec![self.ty(k), self.ty(v)]),
         }
     }
 
     fn data(&mut self, d: &Data) -> Tree {
         match d {
-            Data::Struct { fields, constructible, copy, .. } => node(
-                "struct",
+            Data::Struct { fields, constructible, copy, linear, .. } => node(
+                if *linear { "linear-struct" } else { "struct" },
                 vec![
                     atom(constructible),
                     atom(copy),
                     node("fields", fields.iter().map(|(k, f)| node(k, vec![atom(f.public), self.ty(&f.ty)])).collect()),
                 ],
             ),
-            Data::Enum { variants, .. } => node("enum", variants.iter().map(atom).collect()),
+            Data::Enum { variants, copy, .. } => node(if *copy { "enum" } else { "affine-enum" }, variants.iter().map(|(name, v)| {
+                let tag = match v.shape {
+                    VariantShape::Unit => return atom(name),
+                    VariantShape::Tuple => "tuple",
+                    VariantShape::Named => "named",
+                };
+                let fields = v.fields.iter().map(|(name, t)| node(name, vec![self.ty(t)])).collect();
+                node(name, vec![node(tag, fields)])
+            }).collect()),
             Data::Refinement { base, predicate, .. } => node("refinement", vec![self.ty(base), self.expr(predicate)]),
             Data::Alias { target } => self.ty(target),
             Data::Constant { ty, value } => node("const", vec![self.ty(ty), value.tree()]),
             Data::Callable(c) => node(
-                "callable",
+                if c.partial { "partial-callable" } else { "callable" },
                 vec![
                     node("params", c.params.iter().map(|(m, t)| node(mode(*m), vec![self.ty(t)])).collect()),
                     self.ty(&c.result),
@@ -563,8 +634,10 @@ impl Normalizer<'_> {
             Binary(op, a, b) => node("binary", vec![atom(format!("{op:?}")), self.expr(a), self.expr(b)]),
             Machine(op, t, args) => node("machine", vec![atom(format!("{op:?}")), atom(t), self.exprs("args", args)]),
             Field(a, i) => {
-                let Ty::Struct(id) = a.ty else { unreachable!() };
-                let TypeDef::Struct(t) = self.p.ty(id) else { unreachable!() };
+                // Only field lookup sees through the owner. Keep the original
+                // receiver in the normalized expression and its dependencies.
+                let Ty::Struct(id) = a.ty.spec_field_base().base(self.p) else { unreachable!() };
+                let TypeDef::Struct(t) = self.p.ty(*id) else { unreachable!() };
                 node("field", vec![self.expr(a), atom(&t.fields[*i as usize].name)])
             }
             SeqLen(a) => node("len", vec![self.expr(a)]),
@@ -596,7 +669,13 @@ impl Normalizer<'_> {
                         SpecPattern::Int(i) => node("int", vec![atom(i)]),
                         SpecPattern::Bool(b) => node("bool", vec![atom(b)]),
                         SpecPattern::Wildcard => atom("_"),
-                        SpecPattern::Bind { .. } => unreachable!("validated 0.1 Core: 0.2 nodes are refused by the validator"),
+                        SpecPattern::Bind { variant, binders } => {
+                            let Ty::Enum(id) = a.ty.base(self.p) else { unreachable!() };
+                            let TypeDef::Enum(t) = self.p.ty(*id) else { unreachable!() };
+                            let mut fields = vec![atom(&t.variants[*variant as usize])];
+                            fields.extend(binders.iter().map(|b| b.as_ref().map_or_else(|| atom("_"), |b| self.binder(b))));
+                            node("bind", fields)
+                        }
                     };
                     children.push(node("arm", vec![pat, self.expr(&arm.body)]));
                     self.scope.truncate(depth);
@@ -630,8 +709,22 @@ impl Normalizer<'_> {
                 let TypeDef::Enum(t) = self.p.ty(*id) else { unreachable!() };
                 node("variant", vec![atom(&t.variants[*v as usize])])
             }
-            Variant(..) | MapEmpty | MapInsert(..) | MapRemove(..) | MapGet(..) | MapDom(_) | SetEmpty | SetInsert(..)
-            | SetRemove(..) | SetContains(..) | SetLen(_) | Tag(_) | Capacity(_) => unreachable!("validated 0.1 Core: 0.2 nodes are refused by the validator"),
+            Variant(id, v, payload) => {
+                let TypeDef::Enum(t) = self.p.ty(*id) else { unreachable!() };
+                node("variant", vec![atom(&t.variants[*v as usize]), self.exprs("payload", payload)])
+            }
+            MapEmpty => atom("map-empty"),
+            MapInsert(m, k, v) => node("map-insert", vec![self.expr(m), self.expr(k), self.expr(v)]),
+            MapRemove(m, k) => node("map-remove", vec![self.expr(m), self.expr(k)]),
+            MapGet(m, k) => node("map-get", vec![self.expr(m), self.expr(k)]),
+            MapDom(m) => node("map-dom", vec![self.expr(m)]),
+            SetEmpty => atom("set-empty"),
+            SetInsert(s, x) => node("set-insert", vec![self.expr(s), self.expr(x)]),
+            SetRemove(s, x) => node("set-remove", vec![self.expr(s), self.expr(x)]),
+            SetContains(s, x) => node("set-contains", vec![self.expr(s), self.expr(x)]),
+            SetLen(s) => node("set-len", vec![self.expr(s)]),
+            Tag(t) => node("tag", vec![self.expr(t)]),
+            Capacity(t) => node("capacity", vec![self.expr(t)]),
         };
         node("typed", vec![self.ty(&e.ty), kind])
     }
@@ -716,9 +809,14 @@ impl World<'_> {
             Ty::Slice(t) => format!("[{}]", self.source_type(t, base)),
             Ty::Option(t) => format!("Option<{}>", self.source_type(t, base)),
             Ty::Seq(t) => format!("Seq<{}>", self.source_type(t, base)),
-            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) | Ty::MathMap(..) | Ty::MathSet(_) => {
-                unreachable!("validated 0.1 Core: 0.2 nodes are refused by the validator")
-            }
+            Ty::Box(t) => format!("Box<{}>", self.source_type(t, base)),
+            Ty::Vec(t) => format!("Vec<{}>", self.source_type(t, base)),
+            Ty::Shared(t) => format!("Shared<{}>", self.source_type(t, base)),
+            Ty::Mutex(t) => format!("Mutex<{}>", self.source_type(t, base)),
+            Ty::Atomic(t) => format!("Atomic<{}>", self.source_type(t, base)),
+            Ty::Task(t) => format!("Task<{}>", self.source_type(t, base)),
+            Ty::MathSet(t) => format!("Set<{}>", self.source_type(t, base)),
+            Ty::MathMap(k, v) => format!("Map<{}, {}>", self.source_type(k, base), self.source_type(v, base)),
         }
     }
 
@@ -857,6 +955,17 @@ impl World<'_> {
                 (f.public && g.public).then_some((&f.ty, &g.ty, Exposure::Invariant))
             })
         }
+        fn payload_fields<'a>(
+            old: &'a BTreeMap<String, Variant>, new: &'a BTreeMap<String, Variant>,
+        ) -> impl Iterator<Item = (&'a Ty, &'a Ty, Exposure)> {
+            old.iter().flat_map(|(name, variant)| {
+                let next = new.get(name);
+                variant.fields.iter().filter_map(move |(field, ty)| {
+                    let (_, other) = next?.fields.iter().find(|(n, _)| n == field)?;
+                    Some((ty, other, Exposure::Invariant))
+                })
+            })
+        }
         let mut structural = BTreeSet::new();
         let mut invariant = BTreeSet::new();
         let mut pending = Vec::new();
@@ -870,6 +979,8 @@ impl World<'_> {
             match (&d.data, &n.data) {
                 (Data::Alias { target: t }, Data::Alias { target: u }) => pending.push((t, u, Exposure::Invariant)),
                 (Data::Struct { fields, .. }, Data::Struct { fields: gs, .. }) => pending.extend(public_fields(fields, gs)),
+                (Data::Enum { variants, .. }, Data::Enum { variants: gs, .. }) => pending.extend(payload_fields(variants, gs)),
+                (Data::Refinement { base, .. }, Data::Refinement { base: u, .. }) => pending.push((base, u, Exposure::Invariant)),
                 (Data::Constant { .. }, Data::Constant { .. }) => {
                     pending.push((&self.surface.constant_use_types[q], &new.surface.constant_use_types[q], Exposure::Invariant));
                 }
@@ -886,7 +997,13 @@ impl World<'_> {
             match (t, u) {
                 (Ty::Array(_, n), Ty::Array(_, m)) if n != m => {}
                 (Ty::Array(t, _), Ty::Array(u, _)) | (Ty::Seq(t), Ty::Seq(u)) | (Ty::Option(t), Ty::Option(u))
-                | (Ty::Slice(t), Ty::Slice(u)) => {
+                | (Ty::Slice(t), Ty::Slice(u)) | (Ty::Box(t), Ty::Box(u)) | (Ty::Vec(t), Ty::Vec(u))
+                | (Ty::Shared(t), Ty::Shared(u)) | (Ty::Mutex(t), Ty::Mutex(u)) | (Ty::Atomic(t), Ty::Atomic(u))
+                | (Ty::Task(t), Ty::Task(u)) | (Ty::MathSet(t), Ty::MathSet(u)) => {
+                    pending.push((t, u, exposure.element()));
+                }
+                (Ty::MathMap(k, t), Ty::MathMap(l, u)) => {
+                    pending.push((k, l, exposure.element()));
                     pending.push((t, u, exposure.element()));
                 }
                 (Ty::Struct(id), Ty::Struct(j)) | (Ty::Enum(id), Ty::Enum(j)) | (Ty::Refined(id), Ty::Refined(j)) => {
@@ -898,10 +1015,11 @@ impl World<'_> {
                         invariant.insert(q.clone());
                     }
                     if structural.insert(q.clone()) {
-                        if let (Data::Struct { fields, .. }, Data::Struct { fields: gs, .. }) =
-                            (&self.surface.declarations[q].data, &new.surface.declarations[q].data)
-                        {
-                            pending.extend(public_fields(fields, gs));
+                        match (&self.surface.declarations[q].data, &new.surface.declarations[q].data) {
+                            (Data::Struct { fields, .. }, Data::Struct { fields: gs, .. }) => pending.extend(public_fields(fields, gs)),
+                            (Data::Enum { variants, .. }, Data::Enum { variants: gs, .. }) => pending.extend(payload_fields(variants, gs)),
+                            (Data::Refinement { base, .. }, Data::Refinement { base: u, .. }) => pending.push((base, u, exposure)),
+                            _ => {}
                         }
                     }
                 }
@@ -933,12 +1051,34 @@ pub fn compare(
     new_owners: &BTreeMap<String, String>,
 ) -> Result<Comparison, String> {
     for (side, s, owners) in [("old", old, old_owners), ("new", new, new_owners)] {
+        if let Some(q) = s.unrepresented_exports.first() {
+            return Err(format!("{side} export `{q}` has no source correspondence"));
+        }
         for m in &s.modules {
             if !owners.contains_key(m) {
                 return Err(format!("{side} module `{m}` lacks an owner"));
             }
         }
+        // The closure and aggregate walks require a closed graph. An unrepresented
+        // dependency must leave comparison open, never disappear from the skip digest.
+        for (q, d) in &s.declarations {
+            if q.module != crate::env::PRELUDE_MODULE && !owners.contains_key(&q.module) {
+                return Err(format!("{side} declaration `{q}` lacks an owner"));
+            }
+            if let Some(dep) = d.dependencies.iter().find(|name| !s.declarations.contains_key(*name)) {
+                return Err(format!("{side} declaration `{q}` depends on unrepresented `{dep}`"));
+            }
+        }
+        for ((q, slot), names) in &s.slot_sources {
+            if let Some(dep) = names.iter().find(|name| !s.declarations.contains_key(*name)) {
+                return Err(format!("{side} `{q}` slot `{slot}` depends on unrepresented `{dep}`"));
+            }
+        }
     }
+    let (mut ao, mut bo) = (old_owners.clone(), new_owners.clone());
+    include_prelude(&mut ao);
+    include_prelude(&mut bo);
+    let (old_owners, new_owners) = (&ao, &bo);
     let a = World { surface: old, owners: old_owners };
     let b = World { surface: new, owners: new_owners };
     let mut out = Comparison::default();
@@ -1097,9 +1237,12 @@ fn compare_source_type(a: &World, t: &Ty, b: &World, u: &Ty, shared: bool, key: 
 fn compare_data(a: &World, d: &Declaration, b: &World, n: &Declaration, name: &QName, k: &Key, out: &mut Comparison) -> bool {
     match (&d.data, &n.data) {
         (
-            Data::Struct { fields: fs, copy, constructible, .. },
-            Data::Struct { fields: gs, copy: new_copy, constructible: new_ctor, .. },
+            Data::Struct { fields: fs, copy, constructible, linear, .. },
+            Data::Struct { fields: gs, copy: new_copy, constructible: new_ctor, linear: new_linear, .. },
         ) => {
+            if !linear && *new_linear {
+                out.delta(k, "linear", false, true, None);
+            }
             if *copy && !new_copy {
                 out.delta(k, "copy", true, false, None);
             }
@@ -1135,17 +1278,36 @@ fn compare_data(a: &World, d: &Declaration, b: &World, n: &Declaration, name: &Q
             }
             supported
         }
-        (Data::Enum { id, variants }, Data::Enum { variants: gs, .. }) => {
-            if variants != gs {
+        (Data::Enum { id, variants, copy }, Data::Enum { variants: gs, copy: new_copy, .. }) => {
+            if *copy && !new_copy {
+                out.delta(k, "copy", true, false, None);
+            }
+            let hidden = !a.surface.nameable.contains(id);
+            if !variants.keys().eq(gs.keys()) {
                 out.delta(
                     k,
                     "variants",
-                    format!("{variants:?}"),
-                    format!("{gs:?}"),
-                    (!a.surface.nameable.contains(id)).then_some("the variants belong to an externally unnameable enum"),
+                    format!("{:?}", variants.keys().collect::<BTreeSet<_>>()),
+                    format!("{:?}", gs.keys().collect::<BTreeSet<_>>()),
+                    hidden.then_some("the variants belong to an externally unnameable enum"),
                 );
+                return false;
             }
-            variants == gs
+            let mut supported = true;
+            for (name, v) in variants {
+                let w = &gs[name];
+                let layout = |v: &Variant| format!("{:?} {:?}", v.shape, v.fields.iter().map(|(n, _)| n).collect::<Vec<_>>());
+                if v.shape != w.shape || !v.fields.iter().map(|f| &f.0).eq(w.fields.iter().map(|f| &f.0)) {
+                    out.delta(k, &format!("variant-layout/{name}"), layout(v), layout(w),
+                        hidden.then_some("the variant belongs to an externally unnameable enum"));
+                    supported = false;
+                    continue;
+                }
+                for ((field, t), (_, u)) in v.fields.iter().zip(&w.fields) {
+                    supported &= compare_source_type(a, t, b, u, false, k, &format!("variant-type/{name}/{field}"), out);
+                }
+            }
+            supported
         }
         (Data::Refinement { base, .. }, Data::Refinement { base: u, .. }) | (Data::Alias { target: base }, Data::Alias { target: u }) => {
             let rule = if matches!(d.data, Data::Alias { .. }) { "alias-target" } else { "refinement-base" };
@@ -1170,6 +1332,9 @@ fn compare_data(a: &World, d: &Declaration, b: &World, n: &Declaration, name: &Q
             false
         }
         (Data::Callable(x), Data::Callable(y)) => {
+            if !x.partial && y.partial {
+                out.delta(k, "partial", false, true, None);
+            }
             if x.params.len() != y.params.len() {
                 out.delta(k, "arity", x.params.len(), y.params.len(), None);
             } else {
@@ -1214,9 +1379,9 @@ fn observable_difference(a: &World, b: &World, x: &Value, y: &Value) -> bool {
                     && gs.get(k).is_some_and(|w| observable_difference(a, b, v, w))
             })
         }
-        (Value::Variant(q, x), Value::Variant(n, y)) if q == n => {
+        (Value::Variant(q, x, xs), Value::Variant(n, y, ys)) if q == n => {
             let Data::Enum { id, .. } = a.surface.declarations[q].data else { unreachable!() };
-            a.surface.nameable.contains(&id) && x != y
+            a.surface.nameable.contains(&id) && (x != y || xs.iter().zip(ys).any(|(v,w)| observable_difference(a, b, v, w)))
         }
         (Value::Array(xs), Value::Array(ys)) => xs.len() != ys.len() || xs.iter().zip(ys).any(|(v, w)| observable_difference(a, b, v, w)),
         (Value::Some(v), Value::Some(w)) => observable_difference(a, b, v, w),
@@ -1227,6 +1392,44 @@ fn observable_difference(a: &World, b: &World, x: &Value, y: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_spec_projections_keep_both_receiver_and_field_in_the_digest() {
+        let digest = |owner: &str, field: &str| {
+            let src = format!(
+                "pub struct Row {{ left: u8, right: u8 }}
+                 pub spec fn read(row: {owner}) -> u8 {{ row.{field} }}
+                 fn main() {{}}"
+            );
+            let checked = crate::check_linked_package_as(
+                crate::LanguageProfile::V0_2, &[("src/main.mkt", src.as_bytes())], &crate::Options::default(), &[],
+            ).unwrap();
+            checked.surface.declarations.iter().find(|(name, _)| name.name == "read").unwrap().1.normalized
+        };
+        let left = digest("Box<Row>", "left");
+        assert_ne!(left, digest("Box<Row>", "right"));
+        assert_ne!(left, digest("Shared<Box<Row>>", "left"));
+        assert_ne!(left, digest("Row", "left"));
+    }
+
+    #[test]
+    fn losing_copy_on_a_payload_enum_breaks_source_compatibility() {
+        let surface = |attrs: &str| {
+            let src = format!("{attrs} pub enum Value {{ Number(u8) }} fn main() {{}}");
+            let options = crate::Options { package: "probe".into(), ..Default::default() };
+            crate::check_linked_package_as(crate::LanguageProfile::V0_2, &[("src/main.mkt", src.as_bytes())], &options, &[])
+                .unwrap().surface
+        };
+        let copy = surface("#[derive(Copy)]");
+        let affine = surface("");
+        let owners = BTreeMap::from([("main".into(), "probe".into())]);
+        let lost = compare(&copy, &owners, &affine, &owners).unwrap();
+        assert_eq!(lost.breaks.len(), 1);
+        assert_eq!(lost.breaks[0].rule, "copy");
+        assert!(lost.entries.iter().any(|e| matches!(e.old, Subject::Type(Ty::Enum(_))) && !e.skipped));
+        let gained = compare(&affine, &owners, &copy, &owners).unwrap();
+        assert!(gained.breaks.is_empty() && gained.unknown.is_empty());
+    }
 
     #[test]
     fn framing_distinguishes_tags_arity_boundaries_and_order() {

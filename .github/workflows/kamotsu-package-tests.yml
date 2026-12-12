@@ -12,11 +12,18 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
+      - 'std/**'
       - 'formal/lean/**'
       - 'formal/saniwa/**'
+      - 'scripts/check-contracts.py'
+      - 'scripts/check-services-cache.py'
+      - 'scripts/check-services-linux.py'
+      - 'scripts/echo_clients.py'
       - 'scripts/check-windows-release.py'
       - 'examples/**'
       - 'libraries/checkout.py'
+      - 'libraries/test_checkout.py'
+      - 'libraries/patches/**'
       - 'libraries/sources.toml'
   pull_request:
     branches: [master]
@@ -40,6 +47,8 @@ jobs:
         with:
           python-version: '3.13'
       - run: rustup toolchain install 1.94.1 --profile minimal
+      - name: Check pinned library exports and patch integrity offline
+        run: python3 -B libraries/test_checkout.py
       - name: Fetch and verify the catalog-pinned iroha_pasta
         working-directory: libraries
         run: |
@@ -65,6 +74,11 @@ jobs:
         run: |
           cargo test --release --locked -p kamotsu \
             --test shared_witnesses --test replace_and_approval
+      - name: Check reviewed specifications and transfer mutations
+        run: |
+          cargo test --release --locked -p kamotsu --test reviews --test compat
+          cargo test --release --locked -p kamotsu --test native_proofs contiguous_
+          python3 -B scripts/check-contracts.py
 
   unit-coverage:
     if: github.event_name != 'workflow_dispatch'
@@ -83,7 +97,7 @@ jobs:
       - name: Run Rust unit tests and export line coverage
         run: cargo codecov --features linux-recipe-tests
       - name: Test Makoto coverage through the CLI
-        run: cargo test --locked -p kamotsu --test test_coverage --test scalar_text_boundaries
+        run: cargo test --locked -p kamotsu --test test_coverage --test instance_coverage --test scalar_text_boundaries
       - name: Measure the checked parallel-map suite and full entry
         env:
           KAMOTSU_PARALLEL_MAP_COVERAGE_DIR: ${{ github.workspace }}/target
@@ -122,6 +136,7 @@ jobs:
   linux-native-release:
     if: github.event_name != 'workflow_dispatch'
     strategy:
+      fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
@@ -137,9 +152,22 @@ jobs:
       - name: Build, run, independently verify, and reproduce a Linux release
         run: |
           cargo test --release --locked -p makoto-cgen --lib recipe::
+          cargo test --release --locked -p makoto-cgen --lib host_libraries::
+          cargo test --release --locked -p makoto-cgen --test linux_services -- --ignored
+          bash crates/makoto-cgen/tests/runtime/linux-musl.sh
+          cargo test --release --locked -p kamotsu --test services_gate -- --include-ignored --skip a_02_certificate_given_to_a_01_reader --test-threads=1
           cargo test --release --locked -p makoto-cgen --lib static_libc_does_not_expand_generated_program_runtime -- --ignored
           cargo test --release --locked -p kamotsu --test native_proofs executable -- --ignored --test-threads=1
           cargo test --release --locked -p kamotsu --lib parallel_map_full_entry_matches_native -- --ignored
+
+      - name: Verify signed services fixtures and reproduce their Linux releases
+        run: |
+          sudo apt-get install -y python3-cryptography
+          cargo build --release --locked -p kamotsu
+          /usr/bin/python3 -B scripts/check-services-linux.py
+      - name: Compare edited service proofs with fresh releases
+        if: matrix.runner == 'ubuntu-24.04'
+        run: /usr/bin/python3 -B scripts/check-services-cache.py
 
   windows-native-release:
     strategy:

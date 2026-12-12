@@ -65,6 +65,8 @@ import shutil
 import subprocess
 import tempfile
 
+from fixture_cli import rehearsal_flags
+
 HERE = Path(__file__).resolve().parent
 CRATES = HERE.parents[3] / 'crates'
 CODES = CRATES / 'kamotsu/src/codes.rs'
@@ -270,6 +272,8 @@ class Package:
     def execute(self, *operation):
         # Lean, Lake and elan are outside the search path and the cache is off.
         env = dict(os.environ, KAMOTSU_EVIDENCE_CACHE='off', ELAN_HOME=str(self.root/'no-elan'), PATH='/usr/bin:/bin')
+        if operation[0] == 'verify' or (operation[0] == 'build' and '--release' in operation):
+            operation = (*operation, *rehearsal_flags(self.compiler))
         return subprocess.run([self.compiler, '--message-format', 'json', '--package', self.root, *operation],
                               capture_output=True, text=True, env=env)
 

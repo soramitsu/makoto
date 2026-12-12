@@ -47,13 +47,17 @@ fn rebuild_uses_recorded_bytes_and_distinguishes_cache_loss_from_replay() {
     assert!(!root.join("target").exists());
 
     let build = || {
-        let result = invoke(&root, &store, &["build", "--release"]);
+        let result = invoke(&root, &store, &["build", "--release", "--unreviewed"]);
         assert_eq!(result.code, 0, "{}", result.summary());
     };
     build();
     let cold = why(&root, &store, "replay");
-    let goals = cold["native_proof_work"]["searches"].as_u64().unwrap();
-    assert!(goals > 0);
+    // The two examples share a statement. Count replay per obligation and
+    // search or eviction per distinct key, including within a cold build.
+    let searches = cold["native_proof_work"]["searches"].as_u64().unwrap();
+    let goals = cold["native_proof_work"]["replays"].as_u64().unwrap();
+    assert_eq!((searches, goals), (4, 5));
+    assert_eq!(cold["native_proof_work"]["hits"], 1);
     assert_eq!(cold["required_replay"], true);
     let old_time = source.metadata().unwrap().modified().unwrap();
     let handle = fs::File::options().write(true).open(&source).unwrap();
@@ -107,12 +111,13 @@ fn rebuild_uses_recorded_bytes_and_distinguishes_cache_loss_from_replay() {
             .as_array()
             .unwrap()
             .len() as u64,
-        goals
+        searches
     );
-    assert_eq!(lost["native_proof_work"]["searches"], goals);
+    assert_eq!(lost["native_proof_work"]["searches"], searches);
+    assert_eq!(lost["native_proof_work"]["replays"], goals);
 
     fs::write(&source, "this line cannot compile\n").unwrap();
-    assert_eq!(invoke(&root, &store, &["build", "--release"]).code, 1);
+    assert_eq!(invoke(&root, &store, &["build", "--release", "--unreviewed"]).code, 1);
     let failed = why(&root, &store, "check");
     assert_eq!(failed["exit_code"], 1);
     assert_eq!(failed["step_status"], "failed");
@@ -167,7 +172,7 @@ fn a_release_generation_has_the_same_modes_under_every_umask() {
             .arg(env!("CARGO_BIN_EXE_kamotsu"))
             .args(["--message-format", "json", "--package"])
             .arg(&root)
-            .args(["build", "--release"])
+            .args(["build", "--release", "--unreviewed"])
             .current_dir(&root)
             .env("ELAN_HOME", root.join("absent-lean"))
             .env("KAMOTSU_EVIDENCE_CACHE", &store)

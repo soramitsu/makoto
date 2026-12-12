@@ -3,7 +3,7 @@
 //!
 //! Exit status: the program's own status on a normal return; on a fault the status the checked
 //! native build uses for that class (101 bounds, 102 overflow, 103 div_zero, 104 shift, 105
-//! unreachable); 1 if a contract check failed; 3 on a resource limit.
+//! unreachable, 106 variant); 1 if a contract check failed; 3 on a resource limit.
 
 use super::{Ctx, FAILURE, INFRASTRUCTURE};
 use crate::codes;
@@ -34,9 +34,6 @@ pub fn run_with(ctx: &Ctx, options: &super::interp::InterpOptions) -> i32 {
     if !options.is_default() {
         r.record("interpreter-options", options.to_json());
     }
-    if let Some(status) = super::interp::refuse_unapplied(ctx, options) {
-        return status;
-    }
     let Some(pkg) = ctx.load_for(crate::approval::Operation::source("run")) else { return FAILURE };
     if pkg.manifest.library.is_some() {
         r.diagnostic(&Diagnostic::error(codes::SOURCE, Span::DUMMY, "a source library has no entry point; run a binary consumer or use kamotsu test"), &pkg.map);
@@ -46,8 +43,15 @@ pub fn run_with(ctx: &Ctx, options: &super::interp::InterpOptions) -> i32 {
         Ok(verified) => verified,
         Err(status) => return status,
     };
+    let opts = match options.run_options() {
+        Ok(opts) => opts,
+        Err(e) => {
+            r.diagnostic(&Diagnostic::error(codes::INTERPRETER, Span::DUMMY, e), &pkg.map);
+            return INFRASTRUCTURE;
+        }
+    };
     let interp = match Interpreter::new(verified.program()) {
-        Ok(i) => i,
+        Ok(i) => i.with_run_options(opts),
         Err(e) => {
             r.diagnostic(&Diagnostic::error(codes::INTERPRETER, Span::DUMMY, e.to_string()), &pkg.map);
             return FAILURE;
@@ -55,7 +59,7 @@ pub fn run_with(ctx: &Ctx, options: &super::interp::InterpOptions) -> i32 {
     };
     r.status("Interpreter", format!("running {}::main", pkg.name()));
     let mut out = std::io::stdout();
-    let res = interp.run_entry_with_io(&mut std::io::stdin(), &mut out);
+    let res = interp.run_entry_with_streams(&mut std::io::stdin(), &mut out, &mut std::io::stderr());
     let _ = out.flush();
     let entry = match res {
         Ok(e) => e,
@@ -71,7 +75,11 @@ pub fn run_with(ctx: &Ctx, options: &super::interp::InterpOptions) -> i32 {
     for d in &run.domain_violations {
         r.diagnostic(&Diagnostic::error(codes::CONTRACT_VIOLATION, d.span, format!("specification evaluated outside its domain in `{}`: {}", d.item, d.reason)), &pkg.map);
     }
+    for v in &run.conformance {
+        r.diagnostic(&Diagnostic::error(codes::INTERPRETER, v.span, format!("Core conformance failure in `{}`: {}", v.item, v.reason)), &pkg.map);
+    }
     let status = match &run.outcome {
+        _ if !run.conformance.is_empty() => INFRASTRUCTURE,
         Outcome::Returned(_) => {
             let s = i32::from(entry.exit_status.unwrap_or(0));
             if run.contracts_ok() {
@@ -93,6 +101,6 @@ pub fn run_with(ctx: &Ctx, options: &super::interp::InterpOptions) -> i32 {
             INFRASTRUCTURE
         }
     };
-    r.record("run", json!({ "exit_status": status, "unknown_checks": run.unknown.len() }));
+    r.record("run", json!({ "exit_status": status, "unknown_checks": run.unknown.len(), "allocations": run.allocations, "tasks_spawned": run.tasks_spawned }));
     status
 }

@@ -1,7 +1,7 @@
 //! Carriers of declarations in the checked package, using the same field
 //! names, constructors and scalar carriers as the definition emitter.
 use crate::names::{shape, R};
-use crate::render::{carrier, field_name, is_bool, tag_helper, variant_term};
+use crate::render::{carrier, field_helper, field_name, is_bool, tag_helper, variant_term};
 use crate::term::{Carrier, Term};
 use makoto_core::{Program, Ty, TypeDef, TypeId};
 use std::collections::BTreeMap;
@@ -12,7 +12,16 @@ pub struct Datatypes {
     enums: BTreeMap<Carrier, Vec<String>>,
     /// [0.2] The number of variants of each enum with payloads, by its tag helper.
     tags: BTreeMap<&'static str, usize>,
+    /// The exact emitted carrier, helper, constructor heads and arities in declaration order.
+    tagged: BTreeMap<Carrier, TaggedEnum>,
     signatures: BTreeMap<String, BTreeMap<String, (Vec<Carrier>, Carrier)>>,
+}
+
+#[derive(Clone, Debug)]
+struct TaggedEnum {
+    helper: &'static str,
+    constructors: Vec<(Term, usize)>,
+    fields: Vec<Vec<&'static str>>,
 }
 
 impl Datatypes {
@@ -33,7 +42,25 @@ impl Datatypes {
                 // [0.2] An enum with payloads has no fieldless constructor values: it is not
                 // offered for case splits over constructors (`variants` answers `None`).
                 TypeDef::Enum(e) if e.has_payloads() => {
-                    out.tags.insert(tag_helper(p, id, e.span)?, e.variants.len());
+                    let helper = tag_helper(p, id, e.span)?;
+                    out.tags.insert(helper, e.variants.len());
+                    let mut constructors = Vec::new();
+                    let mut fields = Vec::new();
+                    for j in 0..e.variants.len() as u32 {
+                        constructors.push((variant_term(p, id, j, e.span)?, e.payload(j).len()));
+                        fields.push((0..e.payload(j).len() as u32)
+                            .map(|k| field_helper(p, id, j, k, e.span))
+                            .collect::<R<Vec<_>>>()?);
+                    }
+                    let ty = carrier(p, &Ty::Enum(id), e.span)?;
+                    out.tagged.insert(
+                        ty,
+                        TaggedEnum {
+                            helper,
+                            constructors,
+                            fields,
+                        },
+                    );
                 }
                 TypeDef::Enum(e) => {
                     let mut variants = Vec::new();
@@ -87,6 +114,52 @@ impl Datatypes {
     pub fn tag_variants(&self, helper: &str) -> Option<usize> {
         self.tags.get(helper).copied()
     }
+    /// The generated tag function of this payload enum, if any (A1 §11.2).
+    pub fn enum_tag(&self, c: &Carrier) -> Option<&'static str> {
+        self.tagged.get(c).map(|e| e.helper)
+    }
+
+    /// An exact application of the checked declaration's constructor, with its
+    /// declared arity. No constructor index is inferred from a source spelling.
+    pub fn constructor_tag(&self, c: &Carrier, value: &Term) -> Option<usize> {
+        let (ctor, arity) = match value {
+            Term::App(head, args) if !args.is_empty() => (head.as_ref(), args.len()),
+            Term::Ctor { .. } => (value, 0),
+            _ => return None,
+        };
+        self.tagged
+            .get(c)?
+            .constructors
+            .iter()
+            .position(|(head, n)| head == ctor && *n == arity)
+    }
+
+    /// The active projectors in declaration order for an exact constructor
+    /// application of this carrier. Reject unknown heads and partial applications.
+    pub fn constructor_fields(&self, c: &Carrier, value: &Term) -> Option<&[&'static str]> {
+        let index = self.constructor_tag(c, value)?;
+        self.tagged.get(c)?.fields.get(index).map(Vec::as_slice)
+    }
+
+    /// Reduce the exact declared tag or an active-variant projector on an
+    /// explicit constructor (A1 §11.2). Inactive projectors remain opaque.
+    pub fn constructor_observation(&self, helper: &str, value: &Term) -> Option<Term> {
+        let (head, args) = match value {
+            Term::App(head, args) => (head.as_ref(), args.as_slice()),
+            t @ Term::Ctor { .. } => (t, &[][..]),
+            _ => return None,
+        };
+        let Term::Ctor { module, ty, .. } = head else { return None };
+        let carrier = Carrier::Named { module: module.clone(), name: ty.clone() };
+        let k = self.constructor_tag(&carrier, value)?;
+        let decl = self.tagged.get(&carrier)?;
+        if helper == decl.helper {
+            return Some(crate::term::int(k));
+        }
+        let i = decl.fields.get(k)?.iter().position(|field| *field == helper)?;
+        args.get(i).cloned()
+    }
+
     pub fn signature(&self, m: &str, f: &str) -> Option<(&[Carrier], &Carrier)> {
         self.signatures
             .get(m)?

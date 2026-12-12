@@ -334,6 +334,17 @@ impl Ty {
             }
     }
 
+    /// Receiver of a specification field projection (ch. 02 §11.1). The
+    /// owner remains on the operand in Core. Executable places still need
+    /// each explicit `Proj::Deref` and its loan and move checks.
+    pub fn spec_field_base(&self) -> &Ty {
+        let mut ty = self;
+        while let Ty::Box(inner) | Ty::Shared(inner) = ty {
+            ty = inner;
+        }
+        ty
+    }
+
     /// The erased scalar base: named refinements removed recursively, and `nat` mapped to
     /// `int` (it is the refinement `int where self >= 0`). Non-scalar types are returned
     /// unchanged.
@@ -367,9 +378,9 @@ impl Ty {
         match self {
             Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Refined(_) => true,
             Ty::Enum(id) => match program.ty(*id) {
-                // A fieldless enum is Copy (0.1). An enum with payloads is Copy only when
-                // every payload is; Core records no `derive(Copy)` for enums (ch. 03 §6.1).
-                TypeDef::Enum(e) => e.payloads.iter().flatten().all(|t| t.is_copy(program)),
+                // A function value owns its environment, even when all targets
+                // happen to be captureless. Other enums follow their payloads.
+                TypeDef::Enum(e) => e.origin != Some(crate::TypeOrigin::FnType) && e.payloads.iter().flatten().all(|t| t.is_copy(program)),
                 _ => true,
             },
             Ty::Array(t, _) | Ty::Option(t) => t.is_copy(program),

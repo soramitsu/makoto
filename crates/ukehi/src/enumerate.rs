@@ -120,13 +120,13 @@ pub(crate) fn enumerate_validated_with(p: &Program, rules: Rules) -> R<Obligatio
     // Constants raise no obligations: the front end evaluates and checks them; `Program.consts`
     // is informational only, and uses arrive inlined with ordinary `Coerce` nodes.
     for (i, sf) in p.spec_fns.iter().enumerate() {
-        items.push(ItemOut { item: item_name(&sf.name, sf.span)?, kind: ItemKind::SpecFn, deps_of: None, drafts: spec_fn(p, SpecFnId(i as u32), sf)? });
+        items.push(ItemOut { item: fn_item_name(&sf.name, sf.span, rules)?, kind: ItemKind::SpecFn, deps_of: None, drafts: spec_fn(p, SpecFnId(i as u32), sf)? });
     }
     for (i, l) in p.lemmas.iter().enumerate() {
         let id = LemmaId(i as u32);
         let kind = if l.is_axiom() { ItemKind::Axiom } else { ItemKind::Lemma };
         let deps_of = if l.is_axiom() { None } else { Some(Callable::Lemma(id)) };
-        items.push(ItemOut { item: item_name(&l.name, l.span)?, kind, deps_of, drafts: lemma(p, id, l)? });
+        items.push(ItemOut { item: fn_item_name(&l.name, l.span, rules)?, kind, deps_of, drafts: lemma(p, id, l)? });
     }
     for (i, f) in p.fns.iter().enumerate() {
         if f.intrinsic.is_some() {
@@ -233,6 +233,7 @@ fn contract(
     requires: &[Clause],
     ensures: &[Clause],
     decreases: &[Spec],
+    implementation: Option<&Func>,
     span: Span,
 ) -> R<Vec<Draft>> {
     let mut ex = Exec::new(p, locals, This::Other);
@@ -243,6 +244,15 @@ fn contract(
         ex.wd_top(&mut st, &mut env, &req.prop, Key::Decl)?;
         let t = Rn::new(p, &env, false).prop(&req.prop)?;
         st.fact(t, format!("requires clause {}", j + 1));
+    }
+    // §9.6. The implementation must admit *every* trait input, even if the
+    // implementation's own precondition would make its body unreachable.
+    if let Some(f) = implementation {
+        for req in &f.requires {
+            let claim = Rn::new(p, &ex.env(&st), false).prop(&req.prop)?;
+            ex.raise(&st, Key::Decl, Class::ImplContract, req.span,
+                format!("the trait precondition implies this requirement of `{}`", f.name), None, claim);
+        }
     }
     let pre = st.clone();
     // An arbitrary well-formed outcome.
@@ -270,6 +280,22 @@ fn contract(
         if matches!(d.ty, Ty::Slice(_)) {
             let entry = ex.entry[l.index()].clone().ok_or_else(|| shape(span, "`&mut` parameter without an entry value"))?;
             out.fact(eq(seq_len(v.clone()), seq_len(entry)), format!("the final referent of `{}` keeps its entry length", names::local_source(&d.origin)));
+        }
+    }
+    if let Some(f) = implementation {
+        // Start with the arbitrary outcome *before* adding any trait postconditions.
+        // A stronger body result cannot rescue a weaker advertised guarantee.
+        let mut refinement = out.clone();
+        let mut env = ex.env(&refinement);
+        env.result = r0.clone();
+        for (j, ens) in f.ensures.iter().enumerate() {
+            let fact = Rn::new(p, &env, false).prop(&ens.prop)?;
+            refinement.fact(fact, format!("implementation ensures clause {}", j + 1));
+        }
+        for ens in ensures {
+            let claim = Rn::new(p, &env, false).prop(&ens.prop)?;
+            ex.raise(&refinement, Key::Decl, Class::ImplContract, ens.span,
+                format!("the postcondition of `{}` implies this trait guarantee", f.name), None, claim);
         }
     }
     for (j, ens) in ensures.iter().enumerate() {
@@ -323,7 +349,7 @@ fn spec_fn(p: &Program, id: SpecFnId, sf: &SpecFn) -> R<Vec<Draft>> {
 /// `ensures` clause.
 fn lemma(p: &Program, id: LemmaId, l: &Lemma) -> R<Vec<Draft>> {
     let params: Vec<(LocalId, ParamMode)> = l.params.iter().map(|x| (*x, ParamMode::Value)).collect();
-    let mut drafts = contract(p, &l.locals, &params, &Ty::Unit, &l.requires, &l.ensures, &l.decreases, l.span)?;
+    let mut drafts = contract(p, &l.locals, &params, &Ty::Unit, &l.requires, &l.ensures, &l.decreases, None, l.span)?;
     if let Some(body) = &l.body {
         let mut ex = Exec::new(p, &l.locals, This::Lemma(id));
         let mut st = entry_state(&mut ex, &l.params, l.span)?;
@@ -342,7 +368,12 @@ fn lemma(p: &Program, id: LemmaId, l: &Lemma) -> R<Vec<Draft>> {
 /// A function: its contract, then its body (ch. 04 §2.5).
 fn function(p: &Program, id: FnId, f: &Func) -> R<Vec<Draft>> {
     let params: Vec<(LocalId, ParamMode)> = f.params.iter().map(|x| (x.local, x.mode)).collect();
-    let mut drafts = contract(p, &f.locals, &params, &f.ret, &f.requires, &f.ensures, &f.decreases, f.span)?;
+    let mut drafts = contract(p, &f.locals, &params, &f.ret, &f.requires, &f.ensures, &f.decreases, None, f.span)?;
+    if let Some(t) = &f.trait_contract {
+        // Signature refinements already follow from wf. Never grant an
+        // implementation requirement as a premise based on its origin tag.
+        drafts.extend(contract(p, &f.locals, &params, &f.ret, &t.requires, &t.ensures, &[], Some(f), f.span)?);
+    }
     let body = f.body.as_ref().ok_or_else(|| shape(f.span, "a function without a body"))?;
     let mut ex = Exec::new(p, &f.locals, This::Fn(id));
     let ids: Vec<LocalId> = params.iter().map(|(l, _)| *l).collect();

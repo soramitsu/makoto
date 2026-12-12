@@ -60,7 +60,7 @@ impl<'a> Env<'a> {
                         ast::SelfKind::RefMut => ParamMode::RefMut,
                     };
                     names.insert("self".to_string());
-                    params.push(ParamSig { name: "self".into(), span: sp.span, ty: t, mode });
+                    params.push(ParamSig { utf8: false, name: "self".into(), span: sp.span, ty: t, mode });
                 }
                 None => {
                     self.err(codes::WRONG_KIND, sp.span, "a receiver `self` is allowed only on a method of an `impl` block");
@@ -85,7 +85,11 @@ impl<'a> Env<'a> {
                 match &p.ty.kind {
                     // [0.2] `&str`: the bytes, `[u8]` (the `utf8` refinement comes with `std`).
                     TypeKind::Ref { mutable, referent } if self.v02() && matches!(referent.kind, TypeKind::Str) => {
-                        Ok((Ty::Slice(Box::new(Ty::Int(IntTy::U8))), if *mutable { ParamMode::RefMut } else { ParamMode::Ref }))
+                        if *mutable {
+                            self.err(codes::BAD_TYPE_POSITION, p.ty.span, "a str loan is immutable");
+                            return Err(());
+                        }
+                        Ok((Ty::Slice(Box::new(Ty::Int(IntTy::U8))), ParamMode::Ref))
                     }
                     TypeKind::Ref { mutable, referent } => {
                         let t = self.resolve_type(cx, referent)?;
@@ -117,7 +121,10 @@ impl<'a> Env<'a> {
                 }
             })();
             match r {
-                Ok((ty, mode)) => params.push(ParamSig { name: p.name.name.clone(), span: p.span, ty, mode }),
+                Ok((ty, mode)) => params.push(ParamSig {
+                    utf8: matches!(&p.ty.kind, TypeKind::Ref { referent, .. } if matches!(referent.kind, TypeKind::Str)),
+                    name: p.name.name.clone(), span: p.span, ty, mode,
+                }),
                 Err(()) => ok = false,
             }
         }
@@ -135,8 +142,12 @@ impl<'a> Env<'a> {
         for c in &f.clauses {
             if let ClauseKind::Uses(es) = &c.kind {
                 for e in es {
-                    if e.name == "io" {
-                        effects.push(Effect::Io);
+                    match Effect::from_name(&e.name) {
+                        Some(effect) if self.v02() || effect == Effect::Io => effects.push(effect),
+                        _ => {
+                            self.err(codes::EFFECT_NOT_DECLARED, e.span, format!("unknown effect `{}`", e.name));
+                            ok = false;
+                        }
                     }
                 }
             }
@@ -151,6 +162,10 @@ impl<'a> Env<'a> {
     }
 
     pub fn force_fn_sig(&mut self, idx: usize) -> R<FnSig> {
+        // Templates have no signature until the call site supplies a substitution.
+        if self.fns[idx].template() {
+            return Err(());
+        }
         match &self.fns[idx].sig {
             Lazy::Done(s) => return Ok(s.clone()),
             Lazy::Failed | Lazy::Busy => return Err(()),
@@ -161,7 +176,7 @@ impl<'a> Env<'a> {
         let r = self.resolve_fn_head(src.ctx(), f).map(|(params, ret, effects)| {
             let test = |item: &ast::Item| item.attrs.iter().any(|a| a.name.name == "test");
             let is_test = self.fns[idx].decl.is_some_and(|(s, _)| test(s.item)) || self.fns[idx].imp.is_some_and(|(s, _)| test(s.item));
-            FnSig { params, ret, effects, public: src.item.vis.is_pub(), test: is_test }
+            FnSig { params, ret, effects, public: self.def_public(crate::env::Def::Fn(idx)), test: is_test }
         });
         self.fns[idx].sig = match &r {
             Ok(s) => Lazy::Done(s.clone()),
@@ -207,7 +222,16 @@ impl<'a> Env<'a> {
         let src = self.spec_fns[idx].src;
         let f = self.spec_fns[idx].f;
         let cx = src.ctx();
-        let params = self.resolve_spec_params(cx, &f.params, "spec function");
+        let params = self.resolve_spec_params(cx, &f.params, "spec function").and_then(|mut params| {
+            if let Some(receiver) = &f.self_param {
+                let Some(ty) = self.impl_self_ty(cx) else {
+                    self.err(codes::BAD_ARGUMENTS, receiver.span, "a specification receiver must be part of an inherent view");
+                    return Err(());
+                };
+                params.insert(0, ("self".into(), receiver.span, ty));
+            }
+            Ok(params)
+        });
         let ret = match self.resolve_type(cx, &f.ret) {
             Ok(t) if self.check_formation(&t, Pos::Spec, f.ret.span) => Ok(t),
             _ => Err(()),
@@ -263,8 +287,11 @@ impl<'a> Env<'a> {
             }
             Lazy::Todo => {}
         }
-        let TypeSrc::Alias(a) = self.types[idx].kind else { return Err(()) };
-        let Some(pred) = &a.refinement else { return Err(()) };
+        let (pred, binder) = match self.types[idx].kind {
+            TypeSrc::Alias(a) => (a.refinement.as_ref().ok_or(())?, None),
+            TypeSrc::Invariant { predicate, .. } => (&predicate.pred, Some(predicate.binder.name.clone())),
+            _ => return Err(()),
+        };
         self.types[idx].pred = Lazy::Busy;
         let base = match self.force_type(idx, Span::DUMMY) {
             Ok(Resolved::Base(t)) => Ok(t),
@@ -272,7 +299,7 @@ impl<'a> Env<'a> {
         };
         let r = base.and_then(|base| {
             let cx = self.types[idx].src.ctx();
-            let mut icx = ItemCx::new(self, cx, Kind::Pred { self_ty: base });
+            let mut icx = ItemCx::new(self, cx, Kind::Pred { self_ty: base, binder });
             let m = SMode { quant_ok: false, calls_ok: false, ..SMode::closed() };
             icx.spec_bool(&pred.expr, m)
         });
@@ -398,6 +425,13 @@ fn check_impl_matches(env: &mut Env, idx: usize) -> R<()> {
     let (Some((dsrc, d)), Some((isrc, i))) = (rec.decl, rec.imp) else { return Ok(()) };
     let mut ok = true;
     let name = rec.name.clone();
+    if d.partial.is_some() != i.partial.is_some() {
+        env.push_diag(
+            Diagnostic::error(codes::DECL_MISMATCH, i.name.span, format!("the `partial` status of `{name}` differs from its contract declaration"))
+                .with_label(d.name.span, "declared here"),
+        );
+        ok = false;
+    }
     if dsrc.item.vis.is_pub() != isrc.item.vis.is_pub() {
         env.push_diag(
             Diagnostic::error(codes::DECL_MISMATCH, isrc.item.span, format!("the visibility of `{name}` differs from its contract declaration"))
@@ -427,7 +461,7 @@ fn check_impl_matches(env: &mut Env, idx: usize) -> R<()> {
         return Err(());
     }
     for (a, b) in dp.iter().zip(&ip) {
-        if a.name != b.name || a.mode != b.mode || a.ty != b.ty {
+        if a.name != b.name || a.mode != b.mode || a.ty != b.ty || a.utf8 != b.utf8 {
             let (x, y) = (env.ty_str(&a.ty), env.ty_str(&b.ty));
             env.push_diag(
                 Diagnostic::error(
@@ -466,10 +500,14 @@ pub(crate) fn lower_fn(env: &mut Env, idx: usize) -> R<(Func, FnFacts)> {
     let Some(body_ast) = &imp.body else { return Err(()) };
     let module = env.fns[idx].module;
     let qname = QName::new(env.module_name(module), env.fns[idx].name.clone());
-    let mut icx = ItemCx::new(env, head_src.ctx(), Kind::Fn { ret: sig.ret.clone(), effects: sig.effects.clone() });
+    let mut icx = ItemCx::new(env, head_src.ctx(), Kind::Fn { ret: sig.ret.clone(), effects: sig.effects.clone(), partial: head.partial.is_some() });
+    icx.lock_call = icx.env.lock_callbacks.get(&idx).copied();
     let spans = imp.self_param.iter().map(|sp| sp.span).chain(imp.params.iter().map(|ap| ap.span));
-    for (p, span) in sig.params.iter().zip(spans) {
+    for (k, (p, span)) in sig.params.iter().zip(spans).enumerate() {
         icx.add_param(&p.name, p.ty.clone(), p.mode, span);
+        if p.utf8 {
+            icx.utf8_params.insert(LocalId(k as u32));
+        }
     }
     let mut requires = Vec::new();
     let mut ensures = Vec::new();
@@ -537,6 +575,43 @@ pub(crate) fn lower_fn(env: &mut Env, idx: usize) -> R<(Func, FnFacts)> {
             }
         }
     }
+    let trait_contract = if let Some(method) = icx.env.traits.methods.get(&idx).copied().filter(|m| !std::ptr::eq(m.declaration, imp)) {
+        let (params, ret, effects) = icx.env.resolve_fn_head(method.cx, method.declaration)?;
+        if head.self_param.is_some() != method.declaration.self_param.is_some()
+            || !params.iter().map(|p| (&p.ty, p.mode, p.utf8)).eq(sig.params.iter().map(|p| (&p.ty, p.mode, p.utf8)))
+            || ret != sig.ret || effects != sig.effects || head.partial.is_some() != method.declaration.partial.is_some()
+        {
+            icx.err(codes::IMPL_SIGNATURE_MISMATCH, head.name.span, "method signature differs from the trait declaration");
+            return Err(());
+        }
+        // Parameter names may differ. Bind by position, using the same binder
+        // supply for both contracts and the body.
+        icx.cx = method.cx;
+        let scope = std::mem::take(&mut icx.scope);
+        icx.scope = params.iter().enumerate().map(|(i, p)| (p.name.clone(), Var::Local(LocalId(i as u32)))).collect();
+        let mut tr = TraitContract { requires: vec![], ensures: vec![] };
+        let origin = clause_origin(method.cx.role);
+        for c in &method.declaration.clauses {
+            let (target, expr, mode) = match &c.kind {
+                ClauseKind::Requires(e) => (&mut tr.requires, &e.expr, SMode::params()),
+                ClauseKind::Ensures(e) => (&mut tr.ensures, &e.expr,
+                    SMode { locals: Locals::Params, old_ok: true, result: true, ..SMode::closed() }),
+                ClauseKind::Uses(_) => continue,
+                _ => return Err(()),
+            };
+            target.push(Clause { prop: icx.spec_bool(expr, mode)?, origin, span: c.span });
+        }
+        icx.scope = scope;
+        if head.clauses.iter().any(|c| matches!(c.kind, ClauseKind::Requires(_) | ClauseKind::Ensures(_))) {
+            Some(tr)
+        } else {
+            requires.extend(tr.requires);
+            ensures.extend(tr.ensures);
+            None
+        }
+    } else {
+        None
+    };
     // The body, in the implementation file's context.
     icx.cx = imp_src.ctx();
     let end = Span::new(body_ast.span.file, body_ast.span.hi.saturating_sub(1), body_ast.span.hi);
@@ -565,7 +640,8 @@ pub(crate) fn lower_fn(env: &mut Env, idx: usize) -> R<(Func, FnFacts)> {
         effects: sig.effects.clone(),
         body: Some(body),
         intrinsic: None,
-        partial: false,
+        partial: head.partial.is_some(),
+        trait_contract,
         span: imp_src.item.span,
     };
     Ok((func, FnFacts { charged }))
@@ -576,9 +652,18 @@ pub(crate) fn lower_fn(env: &mut Env, idx: usize) -> R<(Func, FnFacts)> {
 
 pub(crate) fn lower_spec_fn(env: &mut Env, idx: usize) -> R<SpecFn> {
     let sig = env.force_spec_sig(idx)?;
+    if let Some(m) = env.traits.specs.get(&idx).copied() {
+        let declared = env.resolve_spec_params(m.cx, &m.declaration.params, "trait spec function")?;
+        if !declared.iter().map(|p| &p.2).eq(sig.params.iter().map(|p| &p.2))
+            || env.resolve_type(m.cx, &m.declaration.ret)? != sig.ret
+        {
+            env.err(codes::IMPL_SIGNATURE_MISMATCH, env.spec_fns[idx].f.name.span, "signature differs from trait spec function");
+            return Err(());
+        }
+    }
     let src = env.spec_fns[idx].src;
     let f = env.spec_fns[idx].f;
-    let id = SpecFnId(idx as u32);
+    let id = env.spec_id(idx);
     let qname = QName::new(env.module_name(src.module), env.spec_fns[idx].name.clone());
     let mut icx = ItemCx::new(env, src.ctx(), Kind::SpecFn);
     for (name, span, ty) in &sig.params {
@@ -671,7 +756,7 @@ pub(crate) fn lower_spec_fn(env: &mut Env, idx: usize) -> R<SpecFn> {
         body,
         recursive,
         sealed: src.role == FileRole::Spec,
-        public: src.item.vis.is_pub(),
+        public: icx.env.def_public(crate::env::Def::SpecFn(idx)),
         span: src.item.span,
     })
 }
@@ -715,7 +800,7 @@ pub(crate) fn lower_lemma(env: &mut Env, idx: usize) -> R<Lemma> {
     let params = env.force_lemma_sig(idx)?;
     let src = env.lemmas[idx].src;
     let kind = env.lemmas[idx].kind;
-    let id = LemmaId(idx as u32);
+    let id = env.lemma_id(idx);
     let qname = QName::new(env.module_name(src.module), env.lemmas[idx].name.clone());
     let mut icx = ItemCx::new(env, src.ctx(), Kind::Lemma);
     for (name, span, ty) in &params {
@@ -749,6 +834,33 @@ pub(crate) fn lower_lemma(env: &mut Env, idx: usize) -> R<Lemma> {
             _ => {}
         }
     }
+    // An implementation can restate the law, but that cannot narrow its
+    // domain or erase a conclusion. Prove any extra preconditions as entry
+    // assertions and keep both sets of conclusions.
+    let mut entry = Vec::new();
+    if let Some(m) = icx.env.traits.laws.get(&idx).copied() {
+        let declared = icx.env.resolve_spec_params(m.cx, &m.declaration.params, "trait law")?;
+        if !declared.iter().map(|p| &p.2).eq(params.iter().map(|p| &p.2)) {
+            icx.err(codes::IMPL_SIGNATURE_MISMATCH, src.item.span, "signature differs from trait law");
+            return Err(());
+        }
+        for c in requires.drain(..) {
+            entry.push(GhostStmt { kind: GhostKind::Assert { prop: c.prop, hint: Hint::Auto }, site: Site(0), span: c.span });
+        }
+        let saved = std::mem::take(&mut icx.scope);
+        icx.scope = declared.iter().enumerate().map(|(i, p)| (p.0.clone(), Var::Local(LocalId(i as u32)))).collect();
+        icx.cx = m.cx;
+        for c in &m.declaration.clauses {
+            let (dst, expr) = match &c.kind {
+                ClauseKind::Requires(e) => (&mut requires, &e.expr),
+                ClauseKind::Ensures(e) => (&mut ensures, &e.expr),
+                _ => return Err(()),
+            };
+            dst.push(Clause { prop: icx.spec_bool(expr, SMode::params())?, origin: clause_origin(m.cx.role), span: c.span });
+        }
+        icx.cx = src.ctx();
+        icx.scope = saved;
+    }
     let body = match kind {
         LemmaSrc::Axiom(_) => None,
         // A lemma without a proof is a trait or impl member, refused at load.
@@ -760,9 +872,10 @@ pub(crate) fn lower_lemma(env: &mut Env, idx: usize) -> R<Lemma> {
         }
         LemmaSrc::Lemma(ast::LemmaItem { body: Some(proof), .. }) => match icx.proof_steps(proof, SMode::proof()) {
             Ok(mut steps) => {
+                entry.append(&mut steps);
                 let mut next = 0;
-                number_steps(&mut steps, &mut next);
-                Some(steps)
+                number_steps(&mut entry, &mut next);
+                Some(entry)
             }
             Err(()) => {
                 failed = true;
@@ -793,7 +906,7 @@ pub(crate) fn lower_lemma(env: &mut Env, idx: usize) -> R<Lemma> {
         ensures,
         decreases,
         body,
-        public: src.item.vis.is_pub(),
+        public: icx.env.def_public(crate::env::Def::Lemma(idx)),
         span: item_span,
     })
 }
@@ -812,6 +925,11 @@ pub(crate) fn lower_example(env: &mut Env, idx: usize) -> R<Example> {
         env.err(codes::BAD_EXAMPLE, ex.callee.span, format!("an example observes an executable function, and `{}` is not one", ex.callee.name.name));
         return Err(());
     };
+    let fidx = if env.fns[fidx].template() {
+        ItemCx::new(env, cx, Kind::Example).instance_for_example(fidx, ex)?
+    } else {
+        fidx
+    };
     let sig = env.force_fn_sig(fidx)?;
     let span = src.item.span;
     if ex.args.len() != sig.params.len() {
@@ -829,6 +947,13 @@ pub(crate) fn lower_example(env: &mut Env, idx: usize) -> R<Example> {
     for (a, p) in ex.args.iter().zip(&sig.params) {
         // An argument for a slice parameter is an array of any length.
         let elab = |icx: &mut ItemCx, e: &ast::Expr| -> R<Spec> {
+            if p.utf8 {
+                icx.require_utf8(e)?;
+            }
+            if matches!(e.kind, ast::ExprKind::Str(_)) && p.mode != ParamMode::Ref {
+                icx.err(codes::BAD_EXAMPLE, e.span, "a string literal supplies an immutable loan");
+                return Err(());
+            }
             match &p.ty {
                 Ty::Slice(et) => {
                     let s = icx.spec(e, Some(&p.ty), m)?;
@@ -868,12 +993,12 @@ pub(crate) fn lower_example(env: &mut Env, idx: usize) -> R<Example> {
         (None, true) => (None, true),
         (None, false) => {
             let t = icx.env.ty_str(&sig.ret);
-            icx.err(codes::BAD_EXAMPLE, span, format!("`{}` returns `{t}`: the example needs an outcome (`== v` or `!= v`)", ex.callee.name.name));
+            icx.err(codes::BAD_EXAMPLE, span, format!("`{}` returns `{t}`: the example needs an outcome (`admits v` or `forbids v`)", ex.callee.name.name));
             return Err(());
         }
         (Some(o), true) => {
-            if o.cmp == ast::ExampleCmp::Eq {
-                icx.err(codes::BAD_EXAMPLE, o.cmp_span, "an admitted example of a function returning `()` omits the comparison (`example f(…);`); a forbidden one is written `!= ()`");
+            if o.cmp.is_positive() {
+                icx.err(codes::BAD_EXAMPLE, o.cmp_span, "for a function returning `()`, write `example f(…);` for an admitted outcome or `example f(…) forbids ();` for a forbidden outcome");
                 return Err(());
             }
             icx.spec_at(&o.value.expr, &Ty::Unit, m)?;
@@ -882,7 +1007,7 @@ pub(crate) fn lower_example(env: &mut Env, idx: usize) -> R<Example> {
         (Some(o), false) => {
             let v = icx.spec_at(&o.value.expr, &sig.ret, m);
             match v {
-                Ok(v) => (Some(v), o.cmp == ast::ExampleCmp::Eq),
+                Ok(v) => (Some(v), o.cmp.is_positive()),
                 Err(()) => return Err(()),
             }
         }

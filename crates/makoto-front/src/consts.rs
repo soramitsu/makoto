@@ -205,6 +205,18 @@ impl<'a> Env<'a> {
         let src = self.consts[idx].src;
         let c = self.consts[idx].c;
         let cx = src.ctx();
+        if self.v02() && matches!(c.ty.kind, ast::TypeKind::Str) {
+            let ExprKind::Str(s) = &c.value.kind else {
+                self.err(codes::NOT_CONSTANT, c.value.span, "a str constant requires a string literal");
+                return Err(());
+            };
+            if std::str::from_utf8(&s.bytes).is_err() {
+                self.err(codes::NOT_CONSTANT, c.value.span, "a str constant must be valid UTF-8");
+                return Err(());
+            }
+            let bytes = s.bytes.iter().map(|&b| CValue::Int(BigInt::from(b))).collect();
+            return Ok((Ty::byte_array(s.bytes.len() as u32), CValue::Array(bytes)));
+        }
         let ty = self.resolve_type(cx, &c.ty)?;
         if !self.check_formation(&ty, Pos::Exec, c.ty.span) {
             return Err(());
@@ -318,7 +330,7 @@ impl<'a> Env<'a> {
     /// and options, and the whole value if scalar, at their erased base types (ch. 03 §2).
     pub fn erase_leaves(&mut self, ty: &Ty) -> Ty {
         match ty {
-            Ty::Refined(_) => self.strip(ty),
+            Ty::Refined(_) if self.is_scalar(ty) => self.strip(ty),
             Ty::Array(e, n) => Ty::Array(Box::new(self.erase_leaves(e)), *n),
             Ty::Option(e) => Ty::Option(Box::new(self.erase_leaves(e))),
             other => other.clone(),
@@ -431,6 +443,9 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                 }
             },
             ExprKind::Path(p) => {
+                if self.env.length_argument(self.cx, p).is_some() {
+                    return Some(Ty::Int(IntTy::Usize));
+                }
                 let def = self.resolve_value_quiet(p)?;
                 match def {
                     ValueRef::Const(idx) => {
@@ -446,7 +461,7 @@ impl<'e, 'a> ConstEval<'e, 'a> {
             }
             ExprKind::Field { base, field } => {
                 let bt = self.synth(base)?;
-                let Ty::Struct(id) = bt else { return None };
+                let Ty::Struct(id) = self.env.strip(&bt) else { return None };
                 self.env.struct_fields(id).into_iter().find(|f| f.name == field.name).map(|f| f.ty)
             }
             ExprKind::Index { base, .. } => match self.synth(base)? {
@@ -579,6 +594,10 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                 };
                 Ok((Ty::Int(t), CValue::Int(v)))
             }
+            ExprKind::Path(p) if self.env.length_argument(self.cx, p).is_some() => {
+                let n = self.env.length_argument(self.cx, p).expect("length parameter");
+                Ok((Ty::Int(IntTy::Usize), CValue::Int(n.into())))
+            }
             ExprKind::Path(p) => match self.resolve_value(p)? {
                 ValueRef::Variant(id, i) => Ok((Ty::Enum(id), CValue::Variant(i))),
                 ValueRef::Const(idx) => {
@@ -705,7 +724,7 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                         return Err(());
                     }
                 };
-                let Ty::Struct(id) = t else {
+                let Ty::Struct(id) = self.env.strip(&t) else {
                     let ts = self.env.ty_str(&t);
                     self.err(codes::WRONG_KIND, s.path.span, format!("`{ts}` is not a struct"));
                     return Err(());
@@ -742,7 +761,11 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                         }
                     }
                 }
-                Ok((Ty::Struct(id), CValue::Struct(out)))
+                let value = CValue::Struct(out);
+                if self.dry == 0 && matches!(t, Ty::Refined(_)) {
+                    self.env.check_const_refinement(&value, &Ty::Struct(id), &t, span)?;
+                }
+                Ok((t, value))
             }
             ExprKind::OptionSome(x) => {
                 let pt = match expected {
@@ -772,7 +795,7 @@ impl<'e, 'a> ConstEval<'e, 'a> {
             },
             ExprKind::Field { base, field } => {
                 let (t, v) = self.eval(base, None)?;
-                let Ty::Struct(id) = t else {
+                let Ty::Struct(id) = self.env.strip(&t) else {
                     let ts = self.env.ty_str(&t);
                     self.err(codes::BAD_PROJECTION, field.span, format!("no field `{}` on a value of type `{ts}`", field.name));
                     return Err(());

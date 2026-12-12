@@ -50,7 +50,7 @@ fn the_bounds_check_precedes_the_right_hand_side_in_core_the_compiler_and_the_in
     package(&d);
     let id = bounds_obligation(&d);
 
-    for args in [&["check"][..], &["run"], &["build"], &["test"], &["build", "--release", "--native-proofs"]] {
+    for args in [&["check"][..], &["run"], &["build"], &["test"], &["build", "--release", "--unreviewed", "--native-proofs"]] {
         let run = kamotsu(d.path(), args);
         assert_eq!(run.code, 1, "{args:?}: {}", run.summary());
         assert!(run.messages_of("K0201").iter().any(|m| m.contains(&id)), "{args:?}: {}", run.summary());

@@ -11,6 +11,7 @@ inductive Ghost where
 
 inductive Exec where
   | letv | bounds | assign | call | ret | unreachable
+  | breakLoop | continueLoop | variantCheck | rangeCheck | drop | spawn | withLock
   | branch (yes no : List Exec) | cases (arms : List (List Exec))
   | loop (head body : List Exec) | ghost (step : Ghost)
 
@@ -133,19 +134,20 @@ def allEntries (ls : List LemmaItem) (fs : List FunctionItem) : List Entry :=
   (takeEdge Source.allLemmas ls).flatMap lemmaEntries ++
   (takeEdge Source.allFunctions fs).flatMap functionEntries
 
-/-- The projection of exact record equality used in intrinsic validation. For
-required records the validator compares every position. For the suffix it
-compares every record carrying an intrinsic tag. Other validation failures
-only shrink the accepted programs. -/
+/-- The validator checks required records at fixed positions. It checks
+optional legacy and byte-output records by equality, and host and family
+records with a shared shape check. Each check rejects an intrinsic body. -/
 def recordOK (f : FunctionItem) := f.otherFieldsMatch && f.body.isNone
+
+def suffixChecks := Source.optionalRecords && Source.byteRecords && Source.schemaRecords
 
 def validated (required optional : List FunctionItem) : Prop :=
   (∀ f ∈ required, Source.fixedRecords = true → recordOK f = true) ∧
-  (∀ f ∈ optional, f.intrinsic = true → Source.optionalRecords = true → recordOK f = true)
+  (∀ f ∈ optional, f.intrinsic = true → suffixChecks = true → recordOK f = true)
 
 def checkRecords (required optional : List FunctionItem) : Bool :=
   (required.all fun f => !Source.fixedRecords || recordOK f) &&
-  (optional.all fun f => !(f.intrinsic && Source.optionalRecords) || recordOK f)
+  (optional.all fun f => !(f.intrinsic && suffixChecks) || recordOK f)
 
 theorem records_checked {required optional : List FunctionItem}
     (ok : checkRecords required optional = true) : validated required optional := by

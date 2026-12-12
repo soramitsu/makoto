@@ -21,11 +21,7 @@
 //! S2-33 and above are fixtures this lane proposes as spec additions; they attack the
 //! ranked risks of the plan (§6) that the table of §4 leaves without a direct row.
 //!
-//! Nothing here can pass before the feature lanes land. Each test is
-//! `#[ignore = "enabled by lane L<n>: <feature>"]`, naming the lane whose merge should
-//! un-ignore it (the other lanes it needs are listed after the feature). The tests that
-//! run today are the inventory checks at the end and S2-30, whose outcome is the 0.1
-//! behaviour.
+//! Opt-in rows run the native toolchain or sanitizers and declare their prerequisites.
 
 mod common;
 mod services_common;
@@ -48,91 +44,76 @@ fn refused(name: &str, code: &str) {
 }
 
 #[test]
-#[ignore = "enabled by lane L2: in-place bindings of payload enums (E0661)"]
 fn s2_01_match_moves_borrowed_payload() {
     refused("s2_01_match_moves_borrowed_payload", "E0661");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: Box types and move tracking of heap values (E0650; also L2)"]
 fn s2_11_box_used_after_move() {
     refused("s2_11_box_used_after_move", "E0650");
 }
 
 #[test]
-#[ignore = "enabled by lane L2: path exclusion of loans (E0660; also L4 for Vec)"]
 fn s2_12_vec_and_element_loan() {
     refused("s2_12_vec_and_element_loan", "E0660");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: WithLock effect rule (E0702; also L3 closures, L12 std::sync)"]
 fn s2_13a_lock_body_uses_net() {
     refused("s2_13a_lock_body_uses_net", "E0702");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: spawn of borrowing closures (E0703; also L3 closures, L12 std::task)"]
 fn s2_14_spawn_captures_borrow() {
     refused("s2_14_spawn_captures_borrow", "E0703");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: partial functions and the total-calls-partial rule (E0738)"]
 fn s2_15a_total_calls_partial() {
     refused("s2_15a_total_calls_partial", "E0738");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: loop without decreases in a total function (E0737; also L2 loop)"]
 fn s2_15b_loop_without_decreases() {
     refused("s2_15b_loop_without_decreases", "E0737");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: call cycles through function values (E0740; also L3 function types)"]
 fn s2_19_cycle_through_fn_value() {
     refused("s2_19_cycle_through_fn_value", "E0740");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: Shared payloads are read-only (E0662)"]
 fn s2_21_write_through_shared() {
     refused("s2_21_write_through_shared", "E0662");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: linear OS handles (E0665; also L12 std::net)"]
 fn s2_25_stream_dropped_on_error_path() {
     refused("s2_25_stream_dropped_on_error_path", "E0665");
 }
 
 #[test]
-#[ignore = "enabled by lane L3: monomorphisation limits (E0419)"]
 fn s2_26_polymorphic_recursion() {
     refused("s2_26_polymorphic_recursion", "E0419");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: linear values on `?` exits (E0665; also L2 `?`)"]
 fn s2_36a_linear_left_on_question_path() {
     refused("s2_36a_linear_left_on_question_path", "E0665");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: linear values on `break` exits (E0665; also L2 break)"]
 fn s2_36b_linear_left_on_break_path() {
     refused("s2_36b_linear_left_on_break_path", "E0665");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: spawn captures through move closures (E0703; also L3)"]
 fn s2_41_spawn_moves_reference() {
     refused("s2_41_spawn_moves_reference", "E0703");
 }
 
 #[test]
-#[ignore = "enabled by lane L4: total functions coercing partial ones (E0738; also L3)"]
 fn s2_42_total_coerces_partial() {
     refused("s2_42_total_coerces_partial", "E0738");
 }
@@ -140,7 +121,6 @@ fn s2_42_total_coerces_partial() {
 // ---- obligations left open ----------------------------------------------------------------
 
 #[test]
-#[ignore = "enabled by lane L6: disjoint obligations (also L2, L8)"]
 fn s2_02_two_element_loans() {
     let d = fixture_copy("s2_02_two_element_loans");
     let pkg = d.path();
@@ -150,7 +130,6 @@ fn s2_02_two_element_loans() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: subslice write-back by list_splice (also L2, L8)"]
 fn s2_03_splice_replaces_window() {
     let d = fixture_copy("s2_03_splice_replaces_window");
     let pkg = d.path();
@@ -164,7 +143,6 @@ fn s2_03_splice_replaces_window() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: the loop exit join of break edges (also L2, L8)"]
 fn s2_05_break_keeps_condition() {
     let d = fixture_copy("s2_05_break_keeps_condition");
     let pkg = d.path();
@@ -174,7 +152,6 @@ fn s2_05_break_keeps_condition() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: continue owes the invariant and the measure (also L2, L8)"]
 fn s2_06_continue_owes_invariant() {
     let d = fixture_copy("s2_06_continue_owes_invariant");
     let pkg = d.path();
@@ -187,7 +164,6 @@ fn s2_06_continue_owes_invariant() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: impl_contract declaration goals (also L3 traits, L8)"]
 fn s2_07_impl_requires_stronger() {
     let d = fixture_copy("s2_07_impl_requires_stronger");
     let pkg = d.path();
@@ -198,7 +174,6 @@ fn s2_07_impl_requires_stronger() {
 }
 
 #[test]
-#[ignore = "enabled by lane L3: defunctionalised dispatch with the coercion span rule (also L6, L8)"]
 fn s2_08_closure_requires_weaker_type() {
     let d = fixture_copy("s2_08_closure_requires_weaker_type");
     let pkg = d.path();
@@ -206,7 +181,6 @@ fn s2_08_closure_requires_weaker_type() {
 }
 
 #[test]
-#[ignore = "enabled by lane L3: struct invariants on field writes (also L6, L8)"]
 fn s2_09_invariant_broken_then_restored() {
     let d = fixture_copy("s2_09_invariant_broken_then_restored");
     let pkg = d.path();
@@ -214,7 +188,6 @@ fn s2_09_invariant_broken_then_restored() {
 }
 
 #[test]
-#[ignore = "enabled by lane L12: fallible Vec::try_push contract (also L4, L6, L8)"]
 fn s2_10_index_after_unchecked_push() {
     let d = fixture_copy("s2_10_index_after_unchecked_push");
     let pkg = d.path();
@@ -228,7 +201,6 @@ fn s2_10_index_after_unchecked_push() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: refinement goals of lock bodies (also L3 closures, L4 WithLock, L8)"]
 fn s2_13b_lock_body_breaks_invariant() {
     let d = fixture_copy("s2_13b_lock_body_breaks_invariant");
     let pkg = d.path();
@@ -236,7 +208,6 @@ fn s2_13b_lock_body_breaks_invariant() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: host intrinsic contracts, H3 windows (also L4, L8, L12)"]
 fn s2_16_recv_fills_nothing() {
     let d = fixture_copy("s2_16_recv_fills_nothing");
     let pkg = d.path();
@@ -244,7 +215,6 @@ fn s2_16_recv_fills_nothing() {
 }
 
 #[test]
-#[ignore = "enabled by lane L8: 128-bit bounds and wrapping products (also L2, L6)"]
 fn s2_17_u128_product() {
     let d = fixture_copy("s2_17_u128_product");
     let pkg = d.path();
@@ -254,7 +224,6 @@ fn s2_17_u128_product() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: host contracts relate no two calls (also L4, L8, L12)"]
 fn s2_18a_env_read_twice() {
     let d = fixture_copy("s2_18a_env_read_twice");
     let pkg = d.path();
@@ -262,14 +231,72 @@ fn s2_18a_env_read_twice() {
 }
 
 #[test]
-#[ignore = "enabled by lane L12: std::env snapshot (also L4, L6, L8)"]
 fn s2_18b_env_snapshot() {
     let d = fixture_copy("s2_18b_env_snapshot");
-    accepted(d.path());
+    let pkg = d.path();
+    accepted(pkg);
+    let main = main_rs(pkg);
+    // Lookup returns the full length even when only the prefix fits.
+    edit(&main, "let mut b: [u8; 16] = [0u8; 16];", "let mut b: [u8; 1] = [0u8; 1];");
+    accepted(pkg);
+    edit(&main, "s.get(b\"HOME\", &mut b)", "s.get(b\"PATH\", &mut b)");
+    open_exactly(pkg, &[open_anywhere(Item::Is("main"), "assert")]);
 }
 
 #[test]
-#[ignore = "enabled by lane L6: atomic store operands owe the refinement (also L4, L8, L12)"]
+fn snapshot_lookup_needs_the_same_image_and_only_relates_status() {
+    let d = fixture_copy("s2_18b_env_snapshot");
+    let pkg = d.path();
+    let main = main_rs(pkg);
+    edit(&main, "assert n1 == n2;", "assert a == b;");
+    open_exactly(pkg, &[open_anywhere(Item::Is("main"), "assert")]);
+    edit(&main, "assert a == b;", r#"
+            match env::snapshot() {
+                Ok(other) => {
+                    let n3: i64 = other.get(b"HOME", &mut b);
+                    assert n1 == n3;
+                }
+                Err(_) => {}
+            }"#);
+    open_exactly(pkg, &[open_anywhere(Item::Is("main"), "assert")]);
+}
+
+#[test]
+fn snapshot_get_truncates_and_reports_allocation_failure() {
+    use makoto_interp::{AllocFailure, Interpreter, RunOptions, World};
+    let d = fixture_copy("s2_18b_env_snapshot");
+    let pkg = d.path();
+    edit(&pkg.join("Kamotsu.toml"), "env = true", "env = true\nio = true");
+    std::fs::write(main_rs(pkg), r#"
+use std::env;
+fn main() uses alloc, env, io {
+    match env::snapshot() {
+        Ok(s) => {
+            let mut out: [u8; 2] = [9u8; 2];
+            let n: i64 = s.get(b"COLOR", &mut out);
+            print_int(n);
+            let missing: i64 = s.get(b"ABSENT", &mut out);
+            print_int(missing);
+            let invalid: i64 = s.get(b"", &mut out);
+            print_int(invalid);
+            print_bytes(&out);
+        }
+        Err(_) => { print_str("allocation error"); }
+    }
+}"#).unwrap();
+    let p = kamotsu::load(pkg).unwrap();
+    let world = World::from_json(r#"{"env":{"COLOR":"amber","C":"other"}}"#).unwrap();
+    for (alloc_failure, expected) in [(AllocFailure::Never, "5-2-22am"), (AllocFailure::At(0), "allocation error")] {
+        let options = RunOptions { world: world.clone(), alloc_failure, ..RunOptions::default() };
+        let mut output = Vec::new();
+        let r = Interpreter::new(p.program()).unwrap().with_run_options(options).run_entry(&mut output).unwrap();
+        assert_eq!(r.exit_status, Some(0), "{:?}", r.run);
+        assert!(r.run.violations.is_empty() && r.run.unknown.is_empty(), "{:?}", r.run);
+        assert_eq!(output, expected.as_bytes());
+    }
+}
+
+#[test]
 fn s2_23_atomic_store_outside_refinement() {
     let d = fixture_copy("s2_23_atomic_store_outside_refinement");
     let pkg = d.path();
@@ -277,7 +304,6 @@ fn s2_23_atomic_store_outside_refinement() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: WithLock binds no place (also L3, L4, L8)"]
 fn s2_24_mutex_fact_after_lock() {
     let d = fixture_copy("s2_24_mutex_fact_after_lock");
     let pkg = d.path();
@@ -285,7 +311,6 @@ fn s2_24_mutex_fact_after_lock() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: H3 window of os_recv (also L4, L8, L12)"]
 fn s2_28_recv_window() {
     let d = fixture_copy("s2_28_recv_window");
     let pkg = d.path();
@@ -309,14 +334,28 @@ fn s2_28_recv_window() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: H4 determinism of crypto records (also L4, L8, L12)"]
 fn s2_32a_x25519_deterministic() {
     let d = fixture_copy("s2_32a_x25519_deterministic");
-    accepted(d.path());
+    let pkg = d.path();
+    let main = main_rs(pkg);
+    let line = line_of(&main, "assert a == b;");
+    let proved = accepted(pkg);
+    assert!(proved.iter().any(|g| g.class == "assert" && g.line == line));
+
+    // H4 overwrites the complete window independently of its old contents.
+    edit(&main, "let mut b: [u8; 32] = [0u8; 32]", "let mut b: [u8; 32] = [9u8; 32]");
+    accepted(pkg);
+
+    // The private Core projection carries the input tuple. Its body is
+    // never an equation for the bytes written by the provider.
+    edit(&main, "assert a == b;", "assert a == sk;");
+    open_exactly(pkg, &[open(Item::Is("main"), "assert", MAIN, line)]);
+    edit(&main, "assert a == sk;", "assert a == b;");
+    edit(&main, "if r1 >= 0 && r2 >= 0", "if r1 >= 0");
+    open_exactly(pkg, &[open(Item::Is("main"), "assert", MAIN, line)]);
 }
 
 #[test]
-#[ignore = "enabled by lane L6: H4 applies to crypto records only (also L4, L8, L12)"]
 fn s2_32b_random_not_deterministic() {
     let d = fixture_copy("s2_32b_random_not_deterministic");
     let pkg = d.path();
@@ -324,7 +363,6 @@ fn s2_32b_random_not_deterministic() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: list_splice at an interior window (proposed S2-33; also L2, L8)"]
 fn s2_33_subslice_window_bounds() {
     let d = fixture_copy("s2_33_subslice_window_bounds");
     let pkg = d.path();
@@ -340,18 +378,16 @@ fn s2_33_subslice_window_bounds() {
 }
 
 #[test]
-#[ignore = "enabled by lane L8: 128-bit edges and product bounds (proposed S2-34; also L2, L6)"]
 fn s2_34_u128_edges() {
     let d = fixture_copy("s2_34_u128_edges");
     let pkg = d.path();
     let main = main_rs(pkg);
     let top = line_of(&main, "    x + 2 // <- overflow");
-    let div = line_of(&main, "    x / y // <- overflow");
-    open_exactly(pkg, &[open(Item::Is("past_top"), "overflow", MAIN, top), open(Item::Is("min_div"), "overflow", MAIN, div)]);
+    let div = line_of(&main, "    x / y // <- div_zero");
+    open_exactly(pkg, &[open(Item::Is("past_top"), "overflow", MAIN, top), open(Item::Is("min_div"), "div_zero", MAIN, div)]);
 }
 
 #[test]
-#[ignore = "enabled by lane L6: atomic results are fresh (proposed S2-35; also L4, L8, L12)"]
 fn s2_35_atomic_fact_after_access() {
     let d = fixture_copy("s2_35_atomic_fact_after_access");
     let pkg = d.path();
@@ -359,7 +395,6 @@ fn s2_35_atomic_fact_after_access() {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: case splits of range disjointness (proposed S2-37; also L2, L8)"]
 fn s2_37_range_disjointness_cases() {
     let d = fixture_copy("s2_37_range_disjointness_cases");
     let pkg = d.path();
@@ -370,7 +405,6 @@ fn s2_37_range_disjointness_cases() {
 }
 
 #[test]
-#[ignore = "enabled by lane L3: per-instance resolution and goal ids (proposed S2-38; also L6, L8)"]
 fn s2_38a_instance_specific_goals() {
     let d = fixture_copy("s2_38a_instance_specific_goals");
     let pkg = d.path();
@@ -379,7 +413,6 @@ fn s2_38a_instance_specific_goals() {
 }
 
 #[test]
-#[ignore = "enabled by lane L3: one dispatch arm per coerced function (proposed S2-39; also L6, L8)"]
 fn s2_39_dispatch_arm_per_function() {
     let d = fixture_copy("s2_39_dispatch_arm_per_function");
     let pkg = d.path();
@@ -407,7 +440,7 @@ fn sanitizer_clean(pkg: &std::path::Path) {
 }
 
 #[test]
-#[ignore = "enabled by lane L4: static drop elaboration (also L10a drop glue, L9)"]
+#[ignore = "enabled by lane L10a: requires Xcode with AddressSanitizer and ThreadSanitizer"]
 fn s2_20_moved_on_one_branch() {
     require(&[&NATIVE_TOOLS]);
     let d = fixture_copy("s2_20_moved_on_one_branch");
@@ -419,7 +452,7 @@ fn s2_20_moved_on_one_branch() {
 }
 
 #[test]
-#[ignore = "enabled by lane L10b: generation-tagged handles refuse forged ones (also L4, L10a)"]
+#[ignore = "enabled by lane L10a: requires the native host tools"]
 fn s2_27_forged_handle() {
     require(&[&NATIVE_TOOLS]);
     let d = fixture_copy("s2_27_forged_handle");
@@ -429,7 +462,7 @@ fn s2_27_forged_handle() {
 }
 
 #[test]
-#[ignore = "enabled by lane L10a: instances emitted as verified (proposed S2-38b; also L3, L9)"]
+#[ignore = "enabled by lane L10a: requires the native host tools"]
 fn s2_38b_instance_dispatch_native() {
     require(&[&NATIVE_TOOLS]);
     let d = fixture_copy("s2_38b_instance_dispatch_native");
@@ -441,7 +474,7 @@ fn s2_38b_instance_dispatch_native() {
 }
 
 #[test]
-#[ignore = "enabled by lane L4: drops on `?` and break exits (proposed S2-40; also L2, L10a)"]
+#[ignore = "enabled by lane L10a: requires Xcode with AddressSanitizer and ThreadSanitizer"]
 fn s2_40_drops_on_question_and_break() {
     require(&[&NATIVE_TOOLS]);
     let d = fixture_copy("s2_40_drops_on_question_and_break");
@@ -461,7 +494,6 @@ fn s2_29_packages() -> (Dir, std::path::PathBuf) {
 }
 
 #[test]
-#[ignore = "enabled by lane L6: rules version 2 lifts U0006 per function (also L4, L11, L12)"]
 fn s2_29_dependency_dials() {
     let (_d, root) = s2_29_packages();
     let goals = accepted(&root);
@@ -480,7 +512,7 @@ fn s2_29_dependency_dials() {
 #[test]
 fn s2_30_manifest_01_host_call() {
     let d = fixture_copy("s2_30_manifest_01_host_call");
-    for args in [&["check"][..], &["build"], &["build", "--release"]] {
+    for args in [&["check"][..], &["build"], &["build", "--release", "--unreviewed"]] {
         let r = k(d.path(), args);
         assert_eq!(r.code, 1, "{args:?}: {}", r.summary());
         assert!(r.has_error("U0006"), "{args:?}: {}", r.summary());
@@ -488,34 +520,71 @@ fn s2_30_manifest_01_host_call() {
     assert!(!d.path().join("target/release").exists());
 }
 
-/// The two edits of S2-31, applied to a scratch copy of `std/`.
-const S2_31_EDITS: [(&str, &str, &str); 2] = [
-    // H1: a host record with a precondition.
-    ("os_recv", "fn os_recv(", "    requires n > 0\n"),
-    // H4: `written(out)` in a non-crypto record.
-    ("os_random", "fn os_random(", "    ensures result >= 0 ==> written(out) == written(out)\n"),
-];
-
+/// S2-31. Check the records of the actual package after typing, at the
+/// boundary where Ukehi must defend against any Core producer. The front
+/// end's independent S2-31 test also applies both edits to the source text.
 #[test]
-#[ignore = "enabled by lane L6: U0008 shape check of host contracts (also L12 std/intrinsics.spec.mkt)"]
 fn s2_31_intrinsic_shapes() {
-    let std_dir = repo().join("std");
-    assert!(std_dir.join("intrinsics.spec.mkt").is_file(), "std/intrinsics.spec.mkt (lane L12) is missing");
-    for (record, declaration, clause) in S2_31_EDITS {
-        let scratch = Dir::new(&format!("s2_31_std_{record}"));
-        copy_dir(&std_dir, scratch.path());
-        let file = scratch.path().join("intrinsics.spec.mkt");
-        let text = std::fs::read_to_string(&file).unwrap();
-        // Insert the clause after the signature line of the record's declaration.
-        let at = text.find(declaration).unwrap_or_else(|| panic!("no `{declaration}` in std/intrinsics.spec.mkt"));
-        let eol = at + text[at..].find('\n').unwrap() + 1;
-        std::fs::write(&file, format!("{}{}{}", &text[..eol], clause, &text[eol..])).unwrap();
-        let d = fixture_copy("s2_31_intrinsic_shapes");
-        let r = kamotsu_env(d.path(), &["check"], &[("KAMOTSU_STD_DIR", scratch.path().to_str().unwrap())]);
-        assert_eq!(r.code, 1, "{record}: {}", r.summary());
-        assert!(r.has_error("U0008"), "{record}: {}", r.summary());
-        assert!(r.messages_of("U0008").iter().any(|m| m.contains(record)), "{record}: {}", r.summary());
+    use makoto_base::Span;
+    use makoto_core::{Clause, ClauseOrigin, HostOp, IntTy, Intrinsic, Program, SpecFnId, Ty};
+    use makoto_validate::build::*;
+
+    fn refused(p: &Program, op: HostOp, rule: &str) {
+        makoto_validate::validate(p).expect("the edited clause must remain well typed");
+        let errors = ukehi::enumerate_with(p, ukehi::Rules::V2).err().expect("invalid host contract was admitted");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, "U0008", "{errors:?}");
+        assert!(errors[0].message.contains(op.name()) && errors[0].message.contains(rule), "{errors:?}");
     }
+
+    let fixture = fixture_copy("s2_31_intrinsic_shapes");
+    let pkg = kamotsu::load(fixture.path()).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+    let original = pkg.program();
+    ukehi::enumerate_with(original, ukehi::Rules::V2).expect("the embedded contracts are admitted");
+    let clause = |prop| Clause { prop, origin: ClauseOrigin::Intrinsic, span: Span::DUMMY };
+
+    // H1. os_recv(h, out, start, n, deadline) may not require n > 0.
+    let mut p = original.clone();
+    let recv = p.fns.iter_mut().find(|f| f.intrinsic == Some(Intrinsic::Host(HostOp::Recv))).unwrap();
+    let n = recv.params[3].local;
+    let count = s_lift(s_local(n, recv.locals[n.index()].ty.clone()));
+    recv.requires.push(clause(s_gt(count, s_int(0))));
+    refused(&p, HostOp::Recv, "H1");
+
+    // H4. Even a well-typed determinism clause for the exact written window
+    // is inadmissible for os_random. Supply a typed spec function so the
+    // crypto shape checker must reject the operation itself.
+    let mut p = original.clone();
+    let random = p.fns.iter_mut().find(|f| f.intrinsic == Some(Intrinsic::Host(HostOp::Random))).unwrap();
+    let out = random.params[0].local;
+    let n = random.params[1].local;
+    let count = s_lift(s_local(n, random.locals[n.index()].ty.clone()));
+    let buf = s_view(s_local(out, random.locals[out.index()].ty.clone()));
+    let written = s_subrange(buf, s_int(0), count.clone());
+    let fun = SpecFnId(p.spec_fns.len() as u32);
+    let mut f = SpecFnBuilder::new("main", "stream", written.ty.clone());
+    f.param("n", Ty::MathInt);
+    p.spec_fns.push(f.finish(None, s_empty(Ty::Int(IntTy::U8))));
+    let success = s_ge(s_lift(s_result(random.ret.clone())), s_int(0));
+    let stream = s_call(fun, vec![count], written.ty.clone());
+    random.ensures.push(clause(s_implies(success, s_eq(written, stream))));
+    refused(&p, HostOp::Random, "H4");
+
+    // A runtime directory must never select a different trusted declaration
+    // table. Loading this altered file would invalidate both records.
+    let scratch = Dir::new("s2_31_std");
+    let mut changed = std::fs::read_to_string(repo().join("std/intrinsics.spec.mkt")).unwrap();
+    for (name, addition) in [
+        ("os_recv", "requires n > 0"),
+        ("os_random", "ensures result >= 0 ==> written(out) == written(out)"),
+    ] {
+        let at = changed.find(&format!("pub fn {name}(")).unwrap();
+        let end = at + changed[at..].find('\n').unwrap();
+        changed.insert_str(end, &format!("\n    {addition}"));
+    }
+    std::fs::write(scratch.path().join("intrinsics.spec.mkt"), changed).unwrap();
+    let r = kamotsu_env(fixture.path(), &["check"], &[("KAMOTSU_STD_DIR", scratch.path().to_str().unwrap())]);
+    assert_eq!(r.code, 0, "a runtime override affected trusted contracts: {}", r.summary());
 }
 
 // ---- inventory ------------------------------------------------------------------------------
@@ -583,8 +652,62 @@ fn every_row_of_the_table_has_a_test() {
 /// The ignored tests name their lane in the fixed form.
 #[test]
 fn ignored_tests_name_their_lane() {
-    let lanes = assert_lane_reasons(SOURCE);
-    for lane in ["L2", "L3", "L4", "L6", "L8", "L10a", "L10b", "L12"] {
-        assert!(lanes.contains(lane), "no test waits for {lane}: {lanes:?}");
+    assert_lane_reasons(SOURCE);
+}
+
+#[test]
+fn trait_refinement_checks_the_promised_outcome_with_fresh_mutable_referents() {
+    let d = fixture_copy("s2_07_impl_requires_stronger");
+    let pkg = d.path();
+    std::fs::write(main_rs(pkg), r#"
+trait Set {
+    fn set(&mut self, arg: u8) -> u8
+        ensures result == old(self).level
+        ensures self.level == arg; // <- impl_contract
+}
+struct Gauge { level: u8 }
+impl Set for Gauge {
+    fn set(&mut self, n: u8) -> u8
+        ensures result == old(self).level
+        ensures self.level <= n
+    {
+        let before = self.level;
+        self.level = n;
+        before
     }
+}
+fn main() {}
+"#).unwrap();
+    let open = open_exactly(pkg, &[open(Item::Has(&["Gauge as ", "Set>::set"]), "impl_contract", MAIN, marked(pkg, "impl_contract"))]);
+    assert!(open[0].id.ends_with(".impl_contract.2"), "{open:?}");
+    edit(&main_rs(pkg), "ensures self.level <= n", "ensures self.level == n");
+    let goals = accepted(pkg);
+    assert_eq!(goals.iter().filter(|g| g.class == "impl_contract").count(), 2);
+}
+
+#[test]
+fn trait_law_cannot_be_weakened_by_restatement() {
+    let d = fixture_copy("s2_07_impl_requires_stronger");
+    let pkg = d.path();
+    std::fs::write(main_rs(pkg), r#"
+trait Ranked {
+    spec fn le(x: Self, y: Self) -> bool;
+    lemma reflexive(x: Self) ensures Self::le(x, x); // <- lemma
+}
+struct Key { rank: u8 }
+impl Ranked for Key {
+    spec fn le(a: Key, b: Key) -> bool { a.rank < b.rank }
+    lemma reflexive(k: Key) ensures true {}
+}
+fn check<T: Ranked>(x: &T) {
+    proof { T::reflexive(x); }
+    assert T::le(x, x);
+}
+fn main() { let key = Key { rank: 2 }; check(&key); }
+"#).unwrap();
+    open_exactly(pkg, &[open(Item::Has(&["Key as ", "Ranked>::reflexive"]), "lemma", MAIN, marked(pkg, "lemma"))]);
+    edit(&main_rs(pkg), "a.rank < b.rank", "a.rank <= b.rank");
+    accepted(pkg);
+    edit(&main_rs(pkg), "ensures true {}", "requires k.rank == 0 ensures true {}");
+    open_exactly(pkg, &[open_anywhere(Item::Has(&["Key as ", "Ranked>::reflexive"]), "assert")]);
 }

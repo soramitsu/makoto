@@ -518,6 +518,11 @@ fn examples_that_the_contract_contradicts() {
     // The callee itself behaved: its actual outcome satisfies the contract.
     assert!(r.examples[0].run.as_ref().unwrap().contracts_ok());
     assert_eq!(r.examples[0].stated_outcome_matches, Some(false));
+    let diff = r.examples[0].difference.as_ref().unwrap();
+    assert_eq!(diff.parameter, Some(0));
+    assert_eq!(diff.stated, SpecValue::int(71));
+    assert_eq!(diff.observed, Some(SpecValue::int(70)));
+    assert!(r.examples[1].difference.is_none());
     assert!(!r.examples[0].passed());
     assert!(r.examples[2].passed() && r.examples[3].passed());
 }

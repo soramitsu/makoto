@@ -7,13 +7,17 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 from runtime_arithmetic import block
-from runtime_frames import compact
+from runtime_frames import check_frames, compact, exact as frame_method
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 
 
 def lift(machine, api, value, kernel):
+    machine = re.sub(r"//[^\n]*", "", machine)
+    scheduler = (ROOT / "crates/makoto-interp/src/sched.rs").read_text()
+    scheduler = re.sub(r"//[^\n]*", "", scheduler)
+
     def body(src, sig):
         return compact(re.sub(r"//[^\n]*", "", block(src, sig)[len(sig) : -1]))
 
@@ -50,8 +54,8 @@ def lift(machine, api, value, kernel):
     )
     exact(
         api,
-        "fn machine(&self) -> exec::Machine<'p> {",
-        "exec::Machine::new(self.program,self.limits,self.check_contracts)",
+        "fn machine(&self) -> exec::Machine<'_> {",
+        "exec::Machine::with_options(self.program,self.limits,self.check_contracts,self.coverage(),&self.options)",
     )
     exact(
         api,
@@ -65,70 +69,78 @@ def lift(machine, api, value, kernel):
         let f=self.p.fns.get(fid.index()).ok_or(Error::NoSuchFunction(fid))?;
         if self.check && check_requires {let env=Env::new(&params,Some(&params));
         self.check_clauses(&env,&f.requires,&f.name,CheckLoc::Entry,CheckClass::Precondition,0,&[]);}
-        match self.call_function(fid,params){Ok((v,finals))=>{
-        let referents=f.params.iter().enumerate().map(|(k,prm)|match(prm.mode,finals.get(k)){
-        (ParamMode::RefMut,Some(Slot::Val(v)))=>Some(v.clone()),_=>None,}).collect();
+        match self.run_main(fid,params){Ok((v,finals))=>{
+        let referents=f.params.iter().enumerate().map(|(k,prm)|match prm.mode{
+        ParamMode::RefMut=>finals.get(k).and_then(Slot::value).cloned(),_=>None,}).collect();
         Ok(self.finish(Outcome::Returned(v),referents))}
         Err(Abort::Fault(fault))=>Ok(self.finish(Outcome::Fault(fault),Vec::new())),
         Err(Abort::Limit(l))=>Ok(self.finish(Outcome::ResourceLimit(l),Vec::new())),
+        Err(Abort::Inconclusive(m))=>Ok(self.finish(Outcome::Inconclusive(m),Vec::new())),
         Err(Abort::Internal(m))=>Err(Error::Internal(m)),Err(Abort::Io(e))=>Err(Error::Io(e)),}
         """,
     )
     exact(
         machine,
         "fn finish(self, outcome: Outcome, referents: Vec<Option<Value>>) -> Run {",
-        """Run {outcome, output:self.out,violations:self.rec.violations,unknown:self.rec.unknown,
-        domain_violations:self.rec.domain,stats:self.rec.stats,dropped_records:self.rec.dropped,steps:self.steps,referents,}""",
+        """Run {outcome,output:self.out,stderr:self.err,violations:self.rec.violations,unknown:self.rec.unknown,
+        domain_violations:self.rec.domain,conformance:self.rec.conformance,stats:self.rec.stats,
+        dropped_records:self.rec.dropped,steps:self.steps,referents,allocations:self.allocations,tasks_spawned:self.sched.spawned,}""",
     )
-    # Restrict the actual call method to the four verified declarations:
-    # there are no intrinsics, ghosts or scratch arguments, and contracts
-    # are disabled. Compare the entire remaining method in source order.
-    call_sig = "fn call(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: Option<LocalId>, callee: &Callee, args: &[Arg], ghost_args: &[Spec]) -> X<()> {"
-    call = re.sub(r"//[^\n]*", "", block(machine, call_sig)[len(call_sig) : -1])
-    for dead in [
-        "if let Some(i) = target.intrinsic {",
-        "for g in ghost_args {",
-        "if self.check {",
-        "Some(Arg::Scratch(n)) => {",
-    ]:
-        call = call.replace(block(call, dead), "")
-    residual = """
-        let p=self.p;let Callee::Fn(fid)=callee;
-        let Some(target)=p.fns.get(fid.index()) else{return internal("no such callee")};
-        let mut ghost_vals:Vec<Slot>=Vec::with_capacity(ghost_args.len());
-        let mut params:Vec<Slot>=Vec::with_capacity(target.params.len());
-        let mut writeback:Vec<(usize,&Place)>=Vec::new();let initial_workspace=self.workspace_bytes;
-        let(mut a,mut g)=(args.iter(),ghost_vals.into_iter());
-        for(k,prm)in target.params.iter().enumerate(){let slot=match prm.mode{
-          ParamMode::Ghost=>g.next().unwrap_or(Slot::GhostUnknown("missing ghost argument".into())),
-          _=>match a.next(){
-            Some(Arg::Value(o))=>Slot::Val(self.operand(fr,o)?),
-            Some(Arg::Shared(pl))=>Slot::Val(Self::read_place(fr,pl)?),
-            Some(Arg::Mut(pl))=>{writeback.push((k,pl));Slot::Val(Self::read_place(fr,pl)?)}
-            None=>return internal("missing argument"),
-          },};params.push(slot);}
-        let result=self.call_function(*fid,params);self.workspace_bytes=initial_workspace;let(v,finals)=result?;
-        for(k,pl)in writeback{match finals.get(k){Some(Slot::Val(x))=>Self::write_place(fr,pl,x.clone())?,
-          _=>return internal("a &mut referent has no value at return"),}}
-        if let Some(d)=dst{fr.slots[d.index()]=Slot::Val(v);}Ok(())
-    """
-    if compact(call) != compact(residual):
-        raise ValueError("changed call construction, execution or restoration")
-    # Reject statements before or after the dispatch in the selected methods.
-    for signature, dispatch in [
+    frame_method(api, "pub fn new(program:", """
+        makoto_validate::validate_partial(program).map_err(Error::IllFormed)?;
+        Ok(Self::unvalidated(program))
+    """)
+    frame_method(api, "fn unvalidated(program:", """
+        Interpreter{program,limits:Limits::default(),check_contracts:true,constants:OnceLock::new(),
+        coverage:None,options:RunOptions::default(),}
+    """)
+    frame_method(api, "fn coverage(&self)", "self.coverage.as_ref()")
+    frame_method(machine, "fn with_options(", """
+        let alloc_seed=match options.alloc_failure{AllocFailure::Seed(s)=>s,_=>0,};
+        Machine{p,limits,check,coverage,input:None,stream:None,err_stream:None,out:Vec::new(),err:Vec::new(),
+            steps:0,workspace_bytes:0,rec:Recorder{max:limits.max_records,..Recorder::default()},
+            memo:Memo::default(),mut_entry_needed:BTreeMap::new(),owning_locals:Vec::new(),consts:BTreeMap::new(),
+            alloc_failure:options.alloc_failure,alloc_rng:crate::sched::SplitMix64::new(alloc_seed^0xa110_c0de),
+            allocations:0,world:options.world.clone(),world_pos:crate::world::Cursor::default(),
+            sched:Sched::new(options.sched_seed),cur:TaskMeta::main(),}
+    """)
+    # Entry starts at depth zero. The single-task fragment cannot switch.
+    # Nested calls, return slots and loop continuations are checked in full.
+    frame_method(scheduler, "fn main() -> Self", "Self::new(MAIN_TASK)")
+    frame_method(scheduler, "fn new(id: TaskId)", """
+        TaskMeta{id,wait:Wait::Ready,wake_dst:None,wake_value:None,permit:false,cancelled:false,
+        detached:false,done:false,result:None,}
+    """)
+    frame_method(scheduler, "fn run_main(", """
+        if self.limits.max_call_depth==0{return Err(Abort::Limit(crate::ResourceLimit::CallDepth(0)));}
+        let frame=self.enter(fid,params,None)?;
+        let mut frames=vec![frame];
+        self.cur=TaskMeta::main();
+        loop{match self.run_frames(&mut frames)?{
+            Event::Returned(v,finals)=>{
+                if self.cur.id==MAIN_TASK{return Ok((v,finals));}
+                self.finish_task(v);frames=self.reschedule(None)?;
+            }
+            Event::Switch=>frames=self.reschedule(Some(frames))?,
+        }}
+    """)
+    check_frames(machine)
+    for signature, prefix, dispatch, suffix in [
         (
-            "fn stmt(&mut self, fr: &mut Frame<'p>, s: &'p Stmt) -> X<Flow> {",
+            "fn stmt(&mut self, fr: &mut Frame<'p>, s: &'p Stmt) -> X<Step<'p>> {",
+            "if let Some(coverage)=self.coverage {coverage.record(s);}",
             "match &s.kind {",
+            "",
         ),
         (
-            "fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Value> {",
+            "fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot> {",
+            "",
             "match rv {",
+            ".map(Slot::Val)",
         ),
     ]:
-        contents = re.sub(
-            r"//[^\n]*", "", block(machine, signature)[len(signature) : -1]
-        )
-        if compact(contents) != compact(block(contents, dispatch)):
+        contents = block(machine, signature)[len(signature) : -1]
+        if compact(contents) != compact(prefix + block(contents, dispatch) + suffix):
             raise ValueError("changed execution before or after the Core opcode")
     fits = body(value, "pub fn fits(p: &Program, v: &Value, t: &Ty) -> bool {")
     for arm in [
@@ -145,7 +157,7 @@ def lift(machine, api, value, kernel):
     if not cfg.endswith("}"):
         raise ValueError("incomplete kernel source")
     calls = [
-        ".with_contract_checking(false)",
+        "let interpreter=Interpreter::new(program).map_err(|e|e.to_string())?.with_contract_checking(false);",
         ".run_function(kernel.contradiction,&args,&[],&mutstd::io::sink()).map_err(|e|e.to_string())?;",
         'matchrun.outcome{Outcome::Returned(Value::Bool(verdict))=>Ok(verdict),other=>Err(format!("embedded arithmetic checker did not return a verdict: {other:?}")),}',
     ]
@@ -156,7 +168,7 @@ def lift(machine, api, value, kernel):
         body(machine, "fn tick(&mut self) -> X<()> {"),
     )
     depth = re.findall(
-        r"ifself.depth(>=|>)self.limits.max_call_depth\{returnErr\(Abort::Limit\(ResourceLimit::CallDepth\(self.limits.max_call_depth\)\)\);\}self.depth\+=1;",
+        r"ifframes\.len\(\)asu32(>=|>)self\.limits\.max_call_depth\{returnErr\(Abort::Limit\(ResourceLimit::CallDepth\(self\.limits\.max_call_depth\)\)\);\}frames\.push\(\*callee\);",
         compact(machine),
     )
     if not tick or len(depth) != 1:
@@ -208,8 +220,8 @@ def main():
     attempts.append(
         (
             machine.replace(
-                "let result = self.call_function(*fid, params);",
-                "return Ok(()); let result = self.call_function(*fid, params);",
+                "let frame = self.enter(*fid, params, Some(pending))?;",
+                "return Ok(Step::Next); let frame = self.enter(*fid, params, Some(pending))?;",
             ),
             api,
             value,

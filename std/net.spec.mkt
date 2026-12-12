@@ -1,0 +1,37 @@
+/// An open TCP connection. Only this module can construct or unpack it.
+#[linear]
+pub struct TcpStream {
+    handle: i64,
+}
+
+/// Connect to an address. Errors retain the host's negative status.
+pub fn connect(host: &[u8], port: u16, timeout_ms: u32) -> Result<TcpStream, i64>
+    uses net
+    ensures match result {
+        Ok(s) => s.handle >= 1,
+        Err(e) => -4095 <= e && e < 0,
+    };
+
+impl TcpStream {
+    /// Receive into the entire output window. Zero bytes means end of stream
+    /// for a nonempty window. The descriptor is only read, so an immutable
+    /// owner may receive. Only the output buffer needs an exclusive loan.
+    pub fn recv(&self, out: &mut [u8], deadline_ms: u64) -> Result<usize, i64>
+        uses net
+        ensures match result {
+            Ok(n) => n <= out.len(),
+            Err(e) => -4095 <= e && e < 0,
+        };
+
+    /// Consume the descriptor even if closing reports a negative host status.
+    pub fn close(self) -> i64
+        uses net
+        ensures -4095 <= result && result <= 0;
+}
+
+example connect([49], 80, 1000) admits Ok(TcpStream { handle: 1 });
+example connect([49], 80, 1000) forbids Err(0);
+example TcpStream::recv(TcpStream { handle: 1 }, [0] => [42], 50) admits Ok(1);
+example TcpStream::recv(TcpStream { handle: 1 }, [0] => [42], 50) forbids Ok(2);
+example TcpStream::close(TcpStream { handle: 1 }) admits 0;
+example TcpStream::close(TcpStream { handle: 1 }) forbids 1;

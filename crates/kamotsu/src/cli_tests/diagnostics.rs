@@ -49,7 +49,7 @@ fn assumption_ledger_blocks_publication_even_if_the_assertion_follows() {
     .unwrap();
     let audit = run(&root, &["audit"], 1);
     assert_eq!(audit.get("audit")["ledger"].as_array().unwrap().len(), 1);
-    for args in [&["check"][..], &["build", "--release"], &["test"], &["run"]] {
+    for args in [&["check"][..], &["build", "--release", "--unreviewed"], &["test"], &["run"]] {
         let refused = run(&root, args, 1);
         assert!(
             refused.get("diagnostic")["code"] == "K0203",
@@ -111,7 +111,7 @@ fn absent_lean_is_reported_during_resolution_and_does_not_change_the_native_lock
     assert_eq!(fs::read(record).unwrap(), b"prior approval");
     for args in [
         &["prove", "--lean-proofs"][..],
-        &["build", "--release", "--lean-proofs"],
+        &["build", "--release", "--unreviewed", "--lean-proofs"],
     ] {
         let failure = run(root, args, 3);
         assert!(failure.0.iter().any(|r| r["kind"] == "diagnostic"));
@@ -206,14 +206,14 @@ fn locked_refusals_preserve_the_last_generation_and_explain_which_steps_ran() {
     let root = &tmp.0;
     word(root);
     let lock = root.join("Kamotsu.lock");
-    let locked = ["build", "--release", "--locked"];
+    let locked = ["build", "--release", "--unreviewed", "--locked"];
     let missing = run(root, &locked, 1);
     assert!(missing
         .get("diagnostic")
         .to_string()
         .contains("no Kamotsu.lock"));
     assert!(!lock.exists());
-    let built = run(root, &["build", "--release"], 0);
+    let built = run(root, &["build", "--release", "--unreviewed"], 0);
     let dir = Path::new(built.get("release")["generation"].as_str().unwrap());
     let cert = dir.join("word.ofuda");
     let published = fs::read(&cert).unwrap();
@@ -259,7 +259,7 @@ fn stricter_verifier_policy_and_damaged_evidence_refuse_the_same_library_indepen
     let tmp = Scratch::new();
     let root = &tmp.0;
     word(root);
-    let built = run(root, &["build", "--release"], 0);
+    let built = run(root, &["build", "--release", "--unreviewed"], 0);
     let dir = Path::new(built.get("release")["generation"].as_str().unwrap());
     fs::copy(dir.join("word.ofuda"), root.join("copy.ofuda")).unwrap();
     fs::copy(dir.join("word"), root.join("copy")).unwrap();
@@ -273,7 +273,7 @@ fn stricter_verifier_policy_and_damaged_evidence_refuse_the_same_library_indepen
         )
         .unwrap();
     }
-    let verify = ["verify", "copy.ofuda", "copy"];
+    let verify = ["verify", "--unreviewed", "copy.ofuda", "copy"];
     assert_eq!(run(root, &verify, 0).get("verify")["outcome"], "accepted");
     fs::write(
         root.join("strict.toml"),
@@ -282,7 +282,7 @@ fn stricter_verifier_policy_and_damaged_evidence_refuse_the_same_library_indepen
     .unwrap();
     let policy = run(
         root,
-        &["verify", "copy.ofuda", "copy", "--policy", "strict.toml"],
+        &["verify", "--unreviewed", "copy.ofuda", "copy", "--policy", "strict.toml"],
         1,
     );
     assert!(policy
@@ -326,7 +326,7 @@ fn stale_approval_explains_changes_against_history_or_the_supplied_record() {
     let expected = approval(first.get("plan"), "release")["approval_digest"]
         .as_str()
         .unwrap();
-    let build = ["build", "--release", "--expect-plan", expected];
+    let build = ["build", "--release", "--unreviewed", "--expect-plan", expected];
     let built = run(root, &build, 0);
     assert_eq!(built.get("plan-approval")["matched"], true);
     let lock = fs::read(root.join("Kamotsu.lock")).unwrap();
@@ -340,7 +340,7 @@ fn stale_approval_explains_changes_against_history_or_the_supplied_record() {
             root,
             &[
                 "build",
-                "--release",
+                "--release", "--unreviewed",
                 "--expect-plan",
                 expected,
                 "--plan-file",
@@ -388,7 +388,7 @@ fn failed_admission_and_divergent_publication_preserve_existing_generation_bytes
     let tmp = Scratch::new();
     let root = &tmp.0;
     word(root);
-    let build = |code| run(root, &["build", "--release"], code);
+    let build = |code| run(root, &["build", "--release", "--unreviewed"], code);
     let built = build(0);
     let generation = Path::new(built.get("release")["generation"].as_str().unwrap());
     let cert = generation.join("word.ofuda");

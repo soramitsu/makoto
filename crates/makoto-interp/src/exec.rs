@@ -15,7 +15,7 @@ use crate::value::{
 use crate::world::World;
 use crate::{
     AllocFailure, CheckClass, CheckId, CheckLoc, CheckRecord, CheckStats, ConformanceViolation, ConstantInconsistency,
-    ConstantsReport, DomainViolation, Error, ExampleReport, Fault, Limits, Outcome, ResourceLimit, Run, RunOptions,
+    ConstantsReport, DomainViolation, Error, ExampleDifference, ExampleReport, Fault, Limits, Outcome, ResourceLimit, Run, RunOptions,
     Verdict,
 };
 use makoto_base::Span;
@@ -1127,6 +1127,10 @@ impl<'p> Machine<'p> {
                 },
                 PlaceRef::Window(_) => internal("the tag of a window"),
             },
+            Rvalue::Unpack(o) => match self.operand(fr, o)? {
+                Value::Struct(_, mut fields) if fields.len() == 1 => Ok(fields.remove(0)),
+                _ => internal("Unpack requires a single-field struct"),
+            },
             Rvalue::Unbox(o) => match self.operand(fr, o)? {
                 Value::Box(x) => Ok(*x),
                 _ => internal("Unbox of a value that is not a Box"),
@@ -1895,7 +1899,7 @@ impl<'p> Machine<'p> {
                 let v = rec.check(id(n), ex.span, Err(e.clone()), true);
                 checks.push(CheckRecord { id: id(n), span: ex.span, verdict: v });
             }
-            return Ok(ExampleReport { inputs: Vec::new(), index, name: ex.name.clone(), checks, run: None, stated_outcome_matches: None, domain_violations: rec.domain });
+            return Ok(ExampleReport { inputs: Vec::new(), index, name: ex.name.clone(), checks, run: None, stated_outcome_matches: None, difference: None, domain_violations: rec.domain });
         }
         let stated: Vec<(SpecValue, Option<SpecValue>)> = stated.into_iter().map(|s| s.unwrap_or((SpecValue::Unit, None))).collect();
         let outcome = outcome.map(|o| o.unwrap_or(SpecValue::Unit));
@@ -1974,18 +1978,25 @@ impl<'p> Machine<'p> {
                 }
             }
         }
+        let mut difference = None;
         let (run, stated_outcome_matches) = if executable {
             let run = self.run_function(ex.callee, slots, false)?;
             let matches = if ex.positive {
                 match &run.outcome {
                     Outcome::Returned(v) => {
-                        let result_ok = outcome.as_ref().is_none_or(|o| v.to_spec() == *o);
-                        let refs_ok = stated.iter().zip(&run.referents).all(|((_, after), actual)| match (after, actual) {
-                            (Some(a), Some(x)) => x.to_spec() == *a,
-                            (None, _) => true,
-                            (Some(_), None) => false,
+                        // Compare the exact values used above. An admitted outcome is a
+                        // witness for the contract, not an assertion about this run.
+                        let result = outcome.iter().map(|o| (None, o, Some(v)));
+                        let refs = stated.iter().enumerate().filter_map(|(i, (_, after))| {
+                            Some((Some(i), after.as_ref()?, run.referents.get(i).and_then(Option::as_ref)))
                         });
-                        Some(result_ok && refs_ok)
+                        difference = result.chain(refs).find_map(|(parameter, stated, actual)| {
+                            let observed = actual.map(Value::to_spec);
+                            (observed.as_ref() != Some(stated)).then(|| ExampleDifference {
+                                parameter, stated: stated.clone(), observed,
+                            })
+                        });
+                        Some(difference.is_none())
                     }
                     _ => Some(false),
                 }
@@ -1997,7 +2008,7 @@ impl<'p> Machine<'p> {
             (None, None)
         };
         let inputs = stated.into_iter().map(|(v, _)| v).collect();
-        Ok(ExampleReport { inputs, index, name: ex.name.clone(), checks, run, stated_outcome_matches, domain_violations: rec.domain })
+        Ok(ExampleReport { inputs, index, name: ex.name.clone(), checks, run, stated_outcome_matches, difference, domain_violations: rec.domain })
     }
 }
 

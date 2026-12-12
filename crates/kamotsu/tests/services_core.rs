@@ -12,8 +12,7 @@
 //! that the control is free of the stated code, so the refusal is for the stated reason and
 //! not for a by-product of the patch.
 //!
-//! The base and S2-19 run today (`E0910` is a 0.1 check). The others use 0.2 Core
-//! constructs and are ignored until lanes L0 (Core model) and L5 (validator) land.
+//! The legacy base and every malformed 0.2 Core program run in the ordinary suite.
 
 mod common;
 mod services_common;
@@ -173,7 +172,6 @@ fn s2_19_core_call_cycle() {
 /// `Option` with no dominating `VariantCheck`. An unsound validator would let Ukehi read
 /// the payload of a `None` (S2-1 is the source form). The control inserts the check.
 #[test]
-#[ignore = "enabled by lane L5: variant provenance (E0920; also L0 Proj::Variant)"]
 fn s2_04_variant_projection_without_check() {
     let mut p = base();
     let main = fn_index(&p, "main");
@@ -208,7 +206,6 @@ fn with_consume(p: &mut Value) -> usize {
 /// S2-11, Core part (ch. 03 §6.2 `Drop`, §6.3 `E0923`): `Drop` of a place already moved
 /// into a call. An unsound validator would accept a double free.
 #[test]
-#[ignore = "enabled by lane L5: drop and linearity checks (E0923; also L0 Drop, Box)"]
 fn s2_11_core_drop_of_moved_place() {
     let mut p = base();
     let consume = with_consume(&mut p);
@@ -225,7 +222,6 @@ fn s2_11_core_drop_of_moved_place() {
 
 /// Proposed S2-43a (beyond 09 §4; plan §6 risk "double drop"): two `Drop`s of one place.
 #[test]
-#[ignore = "enabled by lane L5: drop and linearity checks (proposed S2-43a, E0923; also L0)"]
 fn s2_43a_core_double_drop() {
     let mut p = base();
     let body = vec![
@@ -242,7 +238,6 @@ fn s2_43a_core_double_drop() {
 /// `Return`"): an affine parameter still initialised at `Return`, i.e. a leak that no proof
 /// would notice (S2-20 is the native form).
 #[test]
-#[ignore = "enabled by lane L5: drop and linearity checks (proposed S2-43b, E0923; also L0)"]
 fn s2_43b_core_affine_local_live_at_return() {
     let mut p = base();
     let body = vec![ret_unit(&p)];
@@ -266,7 +261,6 @@ fn with_spawner(p: &mut Value, callee: usize) {
 /// reference parameter. A task may outlive the spawner's frame, so an unsound validator
 /// would let it read a dead local (D-187). The control spawns a by-value callee.
 #[test]
-#[ignore = "enabled by lane L5: Spawn and WithLock shapes (E0924; also L0 Spawn, Task)"]
 fn s2_14_core_spawn_with_loan_parameter() {
     let mut p = base();
     let peek = fn_index(&p, "peek");
@@ -282,7 +276,6 @@ fn s2_14_core_spawn_with_loan_parameter() {
 /// of a `Shared<u64>`. The payload is shared by every clone, so an unsound validator would
 /// admit a data race and invalidate every other clone's facts. The control lends it shared.
 #[test]
-#[ignore = "enabled by lane L5: writes through Shared (E0927; also L0 Deref, Shared)"]
 fn s2_21_core_write_through_shared() {
     let build = |callee: &str, arg: &str| {
         let mut p = base();
@@ -309,7 +302,6 @@ fn s2_21_core_write_through_shared() {
 /// refuses the source with `E0738` (S2-15); an unsound validator would let a total
 /// function's termination proof rest on a function that has none.
 #[test]
-#[ignore = "enabled by lane L5: partial call rule (proposed S2-44, E0926; also L0 Func::partial)"]
 fn s2_44_core_total_calls_partial() {
     let original = base();
     free_of(&original, "E0926");
@@ -322,7 +314,6 @@ fn s2_44_core_total_calls_partial() {
 // ---- inventory --------------------------------------------------------------------------------
 
 #[test]
-fn ignored_tests_name_their_lane() {
-    let lanes = services_common::assert_lane_reasons(include_str!("services_core.rs"));
-    assert!(lanes.contains("L5"), "{lanes:?}");
+fn all_core_controls_are_enabled() {
+    assert!(services_common::ignore_reasons(include_str!("services_core.rs")).is_empty());
 }

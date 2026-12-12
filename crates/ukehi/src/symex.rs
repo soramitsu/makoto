@@ -11,6 +11,8 @@ use makoto_core::*;
 use makoto_validate::pretty;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod snapshot;
+
 /// Where an obligation is attributed (and how it is ordered, ch. 04 §1.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Key {
@@ -264,18 +266,19 @@ impl<'p> Exec<'p> {
                 }
                 Ok(())
             }
-            SpecKind::Tag(a) => self.wd(st, env, old, a, key),
-            SpecKind::Capacity(a) => Err(not_encoded(p, &a.ty, span)),
-            SpecKind::MapEmpty
-            | SpecKind::MapInsert(..)
-            | SpecKind::MapRemove(..)
-            | SpecKind::MapGet(..)
-            | SpecKind::MapDom(_)
-            | SpecKind::SetEmpty
-            | SpecKind::SetInsert(..)
-            | SpecKind::SetRemove(..)
-            | SpecKind::SetContains(..)
-            | SpecKind::SetLen(_) => Err(shape(span, "a map or set term: maps and sets are not yet encoded by this Ukehi (A1 §11.2)")),
+            SpecKind::Tag(a) | SpecKind::Capacity(a) => self.wd(st, env, old, a, key),
+            SpecKind::MapEmpty | SpecKind::SetEmpty => Ok(()),
+            SpecKind::MapDom(a) | SpecKind::SetLen(a) => self.wd(st, env, old, a, key),
+            SpecKind::MapInsert(a, b, c) => {
+                self.wd(st, env, old, a, key)?;
+                self.wd(st, env, old, b, key)?;
+                self.wd(st, env, old, c, key)
+            }
+            SpecKind::MapRemove(a, b) | SpecKind::MapGet(a, b) | SpecKind::SetInsert(a, b)
+            | SpecKind::SetRemove(a, b) | SpecKind::SetContains(a, b) => {
+                self.wd(st, env, old, a, key)?;
+                self.wd(st, env, old, b, key)
+            }
             SpecKind::Old(a) => self.wd(st, env, true, a, key),
             SpecKind::Lift(a)
             | SpecKind::View(a)
@@ -350,7 +353,7 @@ impl<'p> Exec<'p> {
                 }
                 let st_ = self.data_in(env, old, s)?;
                 let it = self.data_in(env, old, i)?;
-                let claim = conj_keep(vec![le(int(0), it.clone()), lt(it, seq_len(st_))]);
+                let claim = conj_keep(vec![le(int(0), it.clone()), lt(it, seq_len(elements(p, &s.ty, st_)))]);
                 self.raise(st, key, Class::SpecWf, span, format!("index of `{}` is in range", self.desc(e)), None, claim);
                 Ok(())
             }
@@ -359,7 +362,7 @@ impl<'p> Exec<'p> {
                 self.wd(st, env, old, a, key)?;
                 self.wd(st, env, old, b, key)?;
                 let (sv, av, bv) = (self.data_in(env, old, s)?, self.data_in(env, old, a)?, self.data_in(env, old, b)?);
-                let claim = conj_keep(vec![le(int(0), av.clone()), le(av, bv.clone()), le(bv, seq_len(sv))]);
+                let claim = conj_keep(vec![le(int(0), av.clone()), le(av, bv.clone()), le(bv, seq_len(elements(p, &s.ty, sv)))]);
                 self.raise(st, key, Class::SpecWf, span, format!("bounds of `{}` are in range", self.desc(e)), None, claim);
                 Ok(())
             }
@@ -760,10 +763,10 @@ impl<'p> Exec<'p> {
                 Proj::Index(l) => {
                     let idx = self.operand(st, &Operand::Copy(*l), span)?;
                     let el = match ty.base(self.p) {
-                        Ty::Array(e, _) | Ty::Slice(e) => (**e).clone(),
+                        Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e) => (**e).clone(),
                         _ => return Err(shape(span, "index projection from a non-array place")),
                     };
-                    t = seq_get(t, idx);
+                    t = seq_get(elements(self.p, &ty, t), idx);
                     ty = el;
                 }
                 Proj::Range(..) => return Err(shape(span, "a range projection outside a loan")),
@@ -792,11 +795,11 @@ impl<'p> Exec<'p> {
             Some((Proj::Range(lo, hi), prefix)) => {
                 let (t, ty) = self.place(st, &Place { local: pl.local, proj: prefix.to_vec() }, span)?;
                 let el = match ty.base(self.p) {
-                    Ty::Array(e, _) | Ty::Slice(e) => (**e).clone(),
+                    Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e) => (**e).clone(),
                     _ => return Err(shape(span, "range projection from a non-array place")),
                 };
                 let (a, b) = (self.operand(st, &Operand::Copy(*lo), span)?, self.operand(st, &Operand::Copy(*hi), span)?);
-                Ok((app(Term::Const("Makoto.V2.list_slice"), vec![t, a, b]), Ty::Slice(Box::new(el))))
+                Ok((app(Term::Const("Makoto.V2.list_slice"), vec![elements(self.p, &ty, t), a, b]), Ty::Slice(Box::new(el))))
             }
             _ => self.place(st, pl, span),
         }
@@ -805,6 +808,15 @@ impl<'p> Exec<'p> {
     #[allow(clippy::too_many_arguments)]
     fn rebuild(&self, st: &State, root: Term, ty: &Ty, proj: &[Proj], v: Term, span: Span, loan: bool) -> R<Term> {
         let update = |root: Term, ty: &Ty, proj: &[Proj], v: Term| self.rebuild(st, root, ty, proj, v, span, loan);
+        // Updating a component of a vector only changes its elements. A whole
+        // vector replacement (e.g. reserve) must instead take the new capacity.
+        if let Ty::Vec(el) = ty.base(self.p) {
+            if matches!(proj.first(), Some(Proj::Index(_) | Proj::Range(..))) {
+                let xs = elements(self.p, ty, root.clone());
+                let changed = update(xs, &Ty::Slice(el.clone()), proj, v)?;
+                return Ok(Term::StructUpdate(Box::new(root), "elems".into(), Box::new(changed)));
+            }
+        }
         match proj.split_first() {
             None => Ok(v),
             Some((Proj::Field(i), rest)) => {
@@ -819,7 +831,7 @@ impl<'p> Exec<'p> {
             Some((Proj::Index(l), rest)) => {
                 let idx = self.operand(st, &Operand::Copy(*l), span)?;
                 let el = match ty.base(self.p) {
-                    Ty::Array(e, _) | Ty::Slice(e) => (**e).clone(),
+                    Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e) => (**e).clone(),
                     _ => return Err(shape(span, "index projection from a non-array place")),
                 };
                 let inner = update(seq_get(root.clone(), idx.clone()), &el, rest, v)?;
@@ -888,8 +900,8 @@ impl<'p> Exec<'p> {
             }
             StmtKind::BoundsCheck { dst, index, place } => {
                 let idx = self.operand(&st, index, span)?;
-                let (pt, _) = self.place(&st, place, span)?;
-                let len = seq_len(pt);
+                let (pt, ty) = self.place(&st, place, span)?;
+                let len = seq_len(elements(self.p, &ty, pt));
                 let what = format!("index `{}` is below the length of `{}`", self.describe_operand(index), pretty::place(self.p, self.locals, place));
                 self.raise(&st, key, Class::Bounds, span, what, None, lt(idx.clone(), len.clone()));
                 Self::moved(&mut st, &[index]);
@@ -1033,8 +1045,8 @@ impl<'p> Exec<'p> {
                 // checks.
                 let lv = self.operand(&st, lo, span)?;
                 let hv = self.operand(&st, hi, span)?;
-                let (pt, _) = self.place(&st, place, span)?;
-                let len = seq_len(pt);
+                let (pt, ty) = self.place(&st, place, span)?;
+                let len = seq_len(elements(self.p, &ty, pt));
                 let shown = pretty::place(self.p, self.locals, place);
                 let (dl, dh) = (self.describe_operand(lo), self.describe_operand(hi));
                 self.raise(&st, key, Class::Bounds, span, format!("range start `{dl}` is at most its end `{dh}`"), None, le(lv.clone(), hv.clone()));
@@ -1113,16 +1125,19 @@ impl<'p> Exec<'p> {
                 }
             }
             Rvalue::Load(pl) => self.place(st, pl, span)?.0,
-            Rvalue::Len(pl) => seq_len(self.place(st, pl, span)?.0),
+            Rvalue::Len(pl) => {
+                let (value, ty) = self.place(st, pl, span)?;
+                seq_len(elements(self.p, &ty, value))
+            }
             Rvalue::Struct { ty, fields } => {
                 let sd = struct_def(self.p, *ty, span)?;
                 if sd.fields.len() != fields.len() {
                     return Err(shape(span, "struct construction with the wrong number of fields"));
                 }
                 let mut fs = Vec::new();
-                for (f, o) in sd.fields.iter().zip(fields) {
+                for (i, o) in fields.iter().enumerate() {
                     ops.push(o);
-                    fs.push((format!("f_{}", names::ident(&f.name, "field", span)?), self.operand(st, o, span)?));
+                    fs.push((format!("f_{}", names::field_component(sd, i, span)?), self.operand(st, o, span)?));
                 }
                 Term::StructLit(carrier(self.p, &Ty::Struct(*ty), span)?, fs)
             }
@@ -1170,6 +1185,13 @@ impl<'p> Exec<'p> {
                 let t = tag_of(self.p, &pty, pt, span)?;
                 tag_range = Some(k);
                 t
+            }
+            // The value moves out of the wrapper, retaining exactly the
+            // same field projection as a read before the move.
+            Rvalue::Unpack(o) => {
+                ops.push(o);
+                let t = self.operand(st, o, span)?;
+                self.project(st, t, self.operand_ty(o, span)?, &[Proj::Field(0)], span)?.0
             }
             // `Box` is erased: `Unbox(Move b)` is the value of `b`.
             Rvalue::Unbox(o) => {
@@ -1269,6 +1291,7 @@ impl<'p> Exec<'p> {
         let mut mut_args: Vec<(LocalId, Option<&Place>)> = Vec::new();
         let mut moved: Vec<&Operand> = Vec::new();
         let mut loans: Vec<(bool, &Place)> = Vec::new();
+        let mut vector_slices = BTreeMap::new();
         if f.intrinsic != Some(Intrinsic::PrintStr) {
             let (mut ai, mut gi) = (0usize, 0usize);
             for prm in &f.params {
@@ -1289,14 +1312,27 @@ impl<'p> Exec<'p> {
                         moved.push(o);
                         self.operand(st, o, span)?
                     }
-                    (ParamMode::Ref, Arg::Shared(pl)) => {
-                        loans.push((false, pl));
-                        self.loan_read(st, pl, span)?.0
+                    (ParamMode::Ref, Arg::Shared(pl)) | (ParamMode::RefMut, Arg::Mut(pl)) => {
+                        let exclusive = prm.mode == ParamMode::RefMut;
+                        if exclusive {
+                            mut_args.push((prm.local, Some(pl)));
+                        }
+                        loans.push((exclusive, pl));
+                        let (value, ty) = self.loan_read(st, pl, span)?;
+                        if matches!(f.locals[prm.local.index()].ty.base(p), Ty::Slice(_)) && matches!(ty.base(p), Ty::Vec(_)) {
+                            if exclusive {
+                                vector_slices.insert(prm.local, value.clone());
+                            }
+                            elements(p, &ty, value)
+                        } else {
+                            value
+                        }
                     }
-                    (ParamMode::RefMut, Arg::Mut(pl)) => {
-                        mut_args.push((prm.local, Some(pl)));
-                        loans.push((true, pl));
-                        self.loan_read(st, pl, span)?.0
+                    (ParamMode::Ref, Arg::Const(n)) => {
+                        // A constant loan denotes its immutable value, including every byte
+                        // of a literal. The formal may still impose a stronger refinement.
+                        let c = p.consts.get(*n as usize).ok_or_else(|| shape(span, "missing loaned constant"))?;
+                        Rn::new(p, &Env::default(), false).data(&c.value)?
                     }
                     (ParamMode::RefMut, Arg::Scratch(n)) => {
                         // Fresh storage has a known entry value and no caller-owned place
@@ -1317,12 +1353,15 @@ impl<'p> Exec<'p> {
             for prm in f.params.iter().filter(|x| x.mode != ParamMode::Ghost) {
                 let a = &args[ai];
                 ai += 1;
-                let pl = match a {
-                    Arg::Shared(pl) | Arg::Mut(pl) => pl,
+                let (place_ty, source) = match a {
+                    Arg::Shared(pl) | Arg::Mut(pl) => (self.loan_read(st, pl, span)?.1, pretty::place(p, self.locals, pl)),
+                    Arg::Const(n) => {
+                        let c = p.consts.get(*n as usize).ok_or_else(|| shape(span, "missing loaned constant"))?;
+                        (c.ty.clone(), c.name.to_string())
+                    }
                     _ => continue,
                 };
                 let formal_ty = f.locals[prm.local.index()].ty.clone();
-                let (_, place_ty) = self.loan_read(st, pl, span)?;
                 let missing = missing_preds(p, &place_ty, &formal_ty, span)?;
                 if missing.is_empty() {
                     continue;
@@ -1333,7 +1372,7 @@ impl<'p> Exec<'p> {
                 let v = snap[prm.local.index()].clone().ok_or_else(|| shape(span, "unbound formal"))?;
                 for q in missing {
                     let claim = pred_claim(p, q, &v, span)?;
-                    let what = format!("the loan of `{}` has type `{}`", pretty::place(p, self.locals, pl), pretty::ty(p, &formal_ty));
+                    let what = format!("the loan of `{source}` has type `{}`", pretty::ty(p, &formal_ty));
                     self.raise(st, key, Class::Refinement, span, what, None, claim);
                 }
             }
@@ -1343,7 +1382,10 @@ impl<'p> Exec<'p> {
         for (j, req) in f.requires.iter().enumerate() {
             let claim = Rn::new(p, &cenv, false).prop(&req.prop)?;
             let class = if req.origin == ClauseOrigin::Refinement { Class::Refinement } else { Class::Precondition };
-            self.raise(st, key, class, req.span, format!("requires clause {} of `{}`", j + 1, f.name), None, claim);
+            // Trusted intrinsic declarations have no package source file. Attribute
+            // their obligations to the real operation, including a lowered method.
+            let origin = if f.intrinsic.is_some() && req.span.is_dummy() { span } else { req.span };
+            self.raise(st, key, class, origin, format!("requires clause {} of `{}`", j + 1, f.name), None, claim);
         }
         // A total function never relies on a partial summary (ch. 04 §9.10); the validator
         // guarantees it (ch. 03 §6.3), and Ukehi refuses rather than trust it.
@@ -1428,6 +1470,9 @@ impl<'p> Exec<'p> {
             st.fact(eq(status.var(), int(0)), origin.clone());
         }
         post.result = cr.as_ref().map(|c| c.var());
+        if let (Some(result), Some(status)) = (&cr, snapshot::lookup_result(p, f, &snap)) {
+            st.fact(eq(result.var(), status), origin.clone());
+        }
         for (j, ens) in f.ensures.iter().enumerate() {
             let kind = host.as_ref().and_then(|(_, hc)| hc.kinds.get(j).copied());
             let why = format!("{origin}, ensures clause {}", j + 1);
@@ -1461,11 +1506,15 @@ impl<'p> Exec<'p> {
             *remaining.entry(pl.local).or_default() += 1;
         }
         let mut rebuilt = pre_roots.clone();
-        for ((_, place), cw) in mut_args.iter().zip(&cws) {
+        for ((formal, place), cw) in mut_args.iter().zip(&cws) {
             let Some(pl) = place else { continue };
             let root_ty = self.decl(pl.local, span)?.ty.clone();
             let cur = rebuilt[&pl.local].clone();
-            let upd = self.loan_update(st, cur, &root_ty, &pl.proj, cw.var(), span)?;
+            let replacement = match vector_slices.get(formal) {
+                Some(old) => Term::StructUpdate(Box::new(old.clone()), "elems".into(), Box::new(cw.var())),
+                None => cw.var(),
+            };
+            let upd = self.loan_update(st, cur, &root_ty, &pl.proj, replacement, span)?;
             rebuilt.insert(pl.local, upd.clone());
             let left = remaining.get_mut(&pl.local).ok_or_else(|| shape(span, "write-back of an unknown root"))?;
             *left -= 1;
@@ -1891,7 +1940,10 @@ impl<'p> Exec<'p> {
             } else {
                 format!("invariant {} of the loop at s{} is preserved at {at}: `{}`", j + 1, self.loops[i].site, self.desc(&inv.prop))
             };
-            self.raise(&back, key, Class::InvariantPreserved, inv.span, what, None, claim.clone());
+            // The ordinary back edge belongs to the invariant. An explicit continue
+            // has its own site and span, including when it targets an outer loop.
+            let origin = if key == Key::Site(self.loops[i].site) { inv.span } else { span };
+            self.raise(&back, key, Class::InvariantPreserved, origin, what, None, claim.clone());
             back.fact(claim, format!("invariant {} re-established", j + 1));
         }
         if self.partial() {
@@ -2215,7 +2267,7 @@ pub(crate) fn modified_set(b: &[Stmt], out: &mut BTreeSet<LocalId>) {
                     Rvalue::Struct { fields: xs, .. } | Rvalue::Array(xs) => xs.iter().for_each(|o| op(o, out)),
                     Rvalue::Repeat { elem, .. } => op(elem, out),
                     Rvalue::Variant { fields: xs, .. } => xs.iter().for_each(|o| op(o, out)),
-                    Rvalue::Unbox(o) => op(o, out),
+                    Rvalue::Unbox(o) | Rvalue::Unpack(o) => op(o, out),
                     Rvalue::Load(_) | Rvalue::Len(_) | Rvalue::None | Rvalue::Tag(_) => {}
                 }
             }
@@ -2349,7 +2401,7 @@ pub(crate) fn init_after(b: &[Stmt], mut init: BTreeSet<LocalId>) -> Option<BTre
                     Rvalue::Struct { fields: xs, .. } | Rvalue::Array(xs) => xs.iter().for_each(|o| mv(o, &mut init)),
                     Rvalue::Repeat { elem, .. } => mv(elem, &mut init),
                     Rvalue::Variant { fields: xs, .. } => xs.iter().for_each(|o| mv(o, &mut init)),
-                    Rvalue::Unbox(o) => mv(o, &mut init),
+                    Rvalue::Unbox(o) | Rvalue::Unpack(o) => mv(o, &mut init),
                     Rvalue::Load(_) | Rvalue::Len(_) | Rvalue::None | Rvalue::Tag(_) => {}
                 }
                 init.insert(*dst);

@@ -32,15 +32,11 @@ struct Gate {
     out: Vec<Diagnostic>,
 }
 
-/// The effects this front end checks in 0.2 (the others belong to lane L4).
-const CHECKED_EFFECTS: [&str; 1] = ["io"];
+/// Copy is a structural check. Clone and Eq expand to ordinary trait impls.
+const CHECKED_DERIVES: [&str; 3] = ["Copy", "Clone", "Eq"];
 
-/// The derives this front end checks in 0.2 (`Clone` and `Eq` belong to lane L3).
-const CHECKED_DERIVES: [&str; 1] = ["Copy"];
-
-/// The built-in type names that may begin a path (`u64::cmp`, `Option::map`): associated
-/// functions of built-in types come with traits and `std` (lanes L3, L12).
-const BUILTIN_TYPE_PREFIXES: [&str; 13] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "bool", "Option"];
+/// Integer trait members are dispatched through their concrete impls.
+const BUILTIN_TYPE_PREFIXES: [&str; 2] = ["bool", "Option"];
 
 impl Gate {
     fn refuse(&mut self, u: U, span: Span) {
@@ -54,7 +50,6 @@ impl Gate {
     fn item(&mut self, item: &Item) {
         for a in &item.attrs {
             match a.name.name.as_str() {
-                "linear" => self.refuse_other(scodes::BAD_ATTRIBUTE, a.span, "`#[linear]` structs"),
                 "derive" => {
                     for x in &a.args {
                         if !CHECKED_DERIVES.contains(&x.name.as_str()) {
@@ -66,9 +61,24 @@ impl Gate {
             }
         }
         match &item.kind {
-            ItemKind::Trait(_) => self.refuse(U::Traits, item.span),
+            ItemKind::Trait(t) => {
+                if t.generics.is_some() || t.bounds.iter().any(|b| !crate::mono::supported_bound(b)) {
+                    self.refuse(U::Traits, item.span);
+                }
+                for member in &t.items {
+                    match &member.kind {
+                        ItemKind::Fn(f) if f.generics.is_none() => self.item(member),
+                        ItemKind::SpecFn(f) if f.generics.is_none() && f.self_param.is_none() && f.body.is_none() && f.clauses.is_empty() => {
+                            self.params(&f.params);
+                            self.ty(&f.ret);
+                        }
+                        ItemKind::Lemma(l) if l.generics.is_none() && l.self_param.is_none() && l.body.is_none() => self.item(member),
+                        _ => self.refuse(U::Traits, member.span),
+                    }
+                }
+            }
             ItemKind::Impl(i) => {
-                if let Some(t) = &i.trait_ref {
+                if let Some(t) = i.trait_ref.as_ref().filter(|t| t.args.is_some()) {
                     self.refuse(U::Traits, t.span);
                 }
                 self.generics(&i.generics);
@@ -78,10 +88,7 @@ impl Gate {
                 }
             }
             ItemKind::Fn(f) => {
-                if let Some(s) = f.partial {
-                    self.refuse(U::PartialFn, s);
-                }
-                self.generics(&f.generics);
+                self.callable_generics(&f.generics);
                 self.params(&f.params);
                 if let Some(t) = &f.ret {
                     self.ty(t);
@@ -92,7 +99,7 @@ impl Gate {
                 }
             }
             ItemKind::SpecFn(f) => {
-                self.generics(&f.generics);
+                self.callable_generics(&f.generics);
                 self.params(&f.params);
                 self.ty(&f.ret);
                 self.clauses(&f.clauses);
@@ -103,7 +110,7 @@ impl Gate {
                 }
             }
             ItemKind::Lemma(l) => {
-                self.generics(&l.generics);
+                self.callable_generics(&l.generics);
                 self.params(&l.params);
                 self.clauses(&l.clauses);
                 if let Some(b) = &l.body {
@@ -116,7 +123,16 @@ impl Gate {
                 self.clauses(&a.clauses);
             }
             ItemKind::Struct(s) => {
-                self.generics(&s.generics);
+                // A single concrete `impl` may specialize a record. Its
+                // fields then use the same substitution as every mention
+                // of that type (mono::records). Other templates fail closed.
+                if let Some(g) = &s.generics {
+                    if s.invariant.is_some() || !item.attrs.is_empty()
+                        || g.params.iter().any(|p| !matches!(&p.kind, GenericParamKind::Type { bounds, .. } if bounds.is_empty()))
+                    {
+                        self.refuse(U::Generics, g.span);
+                    }
+                }
                 for f in &s.fields {
                     self.ty(&f.ty);
                 }
@@ -124,7 +140,6 @@ impl Gate {
                     self.ty(t);
                 }
                 if let Some(inv) = &s.invariant {
-                    self.refuse_other(scodes::UNEXPECTED_TOKEN, inv.span, "struct invariants");
                     self.expr(&inv.pred.expr);
                 }
             }
@@ -166,6 +181,18 @@ impl Gate {
                 }
             }
             ItemKind::Use(_) | ItemKind::Mod(_) => {}
+        }
+    }
+
+    fn callable_generics(&mut self, g: &Option<Generics>) {
+        for param in g.iter().flat_map(|g| &g.params) {
+            if let GenericParamKind::Type { bounds, .. } = &param.kind {
+                for b in bounds {
+                    if !crate::mono::supported_bound(b) {
+                        self.refuse(U::Traits, b.span);
+                    }
+                }
+            }
         }
     }
 
@@ -212,7 +239,7 @@ impl Gate {
                 }
                 ClauseKind::Uses(es) => {
                     for e in es {
-                        if !CHECKED_EFFECTS.contains(&e.name.as_str()) {
+                        if makoto_core::Effect::from_name(&e.name).is_none() {
                             self.refuse_other(U::Effect.code(), e.span, &format!("the effect `{}`", e.name));
                         }
                     }
@@ -232,17 +259,8 @@ impl Gate {
             TypeKind::SliceRef { elem, .. } => self.ty(elem),
             TypeKind::Option(e) | TypeKind::Seq(e) => self.ty(e),
             TypeKind::Tuple(ts) => ts.iter().for_each(|x| self.ty(x)),
-            TypeKind::Instance { path, args } => {
-                // `Result<T, E>` is checked here (with a built-in definition until `std`
-                // exists); every other instance is a generic or heap type.
-                let builtin_result = path.prefix.is_none() && path.name.name == "Result";
-                if !builtin_result {
-                    let u = match path.name.name.as_str() {
-                        "Box" | "Vec" | "String" | "Shared" | "Mutex" | "Atomic" | "Task" => U::HeapAllocation,
-                        _ => U::Generics,
-                    };
-                    self.refuse(u, t.span);
-                }
+            TypeKind::Instance { args, .. } => {
+                // Resolve builtins and concrete record instances in types.rs.
                 self.generic_args(args);
             }
             TypeKind::Fn(f) => {
@@ -428,7 +446,9 @@ impl Gate {
             ExprKind::Call(c) => {
                 self.path(&c.callee);
                 if let Some(g) = &c.generics {
-                    self.refuse(U::Generics, g.span);
+                    if c.is_scratch_bytes() {
+                        self.refuse(U::Generics, g.span);
+                    }
                     self.generic_args(g);
                 }
                 self.args(&c.args);
@@ -513,10 +533,7 @@ impl Gate {
                 self.refuse(U::Closures, e.span);
                 self.expr(&c.body);
             }
-            ExprKind::Deref(x) => {
-                self.refuse_other(scodes::UNEXPECTED_TOKEN, e.span, "the dereference operator `*` (heap values)");
-                self.expr(x);
-            }
+            ExprKind::Deref(x) => self.expr(x),
             // Views `e@` of arrays and slices are checked (spec02.rs); the parser refuses them
             // in executable code.
             ExprKind::View(x) => self.expr(x),

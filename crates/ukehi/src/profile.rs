@@ -56,8 +56,11 @@ impl Scan {
         for t in &p.types {
             match t {
                 TypeDef::Struct(s) => {
-                    if s.linear || s.origin.is_some() {
+                    if s.linear || s.origin.is_some() || s.name.name.starts_with("{fields#") {
                         self.hit(s.span, format!("struct `{}`: a linear or synthetic struct", s.name));
+                    }
+                    if s.fields.first().is_some_and(|f| f.name == "0") {
+                        self.hit(s.span, format!("struct `{}`: positional fields", s.name));
                     }
                     for f in &s.fields {
                         self.ty(&f.ty, s.span);
@@ -106,6 +109,9 @@ impl Scan {
             }
         }
         for f in &p.fns {
+            if f.trait_contract.is_some() {
+                self.hit(f.span, format!("trait method contract on `{}`", f.name));
+            }
             if f.partial {
                 self.hit(f.span, format!("partial function `{}`", f.name));
             }
@@ -205,7 +211,7 @@ impl Scan {
                     self.hit(span, "a 0.2 rvalue");
                 }
                 match rv {
-                    Rvalue::Use(o) | Rvalue::Coerce(o) | Rvalue::Some(o) | Rvalue::Unbox(o) => self.operand(o, span),
+                    Rvalue::Use(o) | Rvalue::Coerce(o) | Rvalue::Some(o) | Rvalue::Unbox(o) | Rvalue::Unpack(o) => self.operand(o, span),
                     Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => self.operand(arg, span),
                     Rvalue::Binary { lhs, rhs, .. } => {
                         self.operand(lhs, span);

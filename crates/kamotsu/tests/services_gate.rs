@@ -30,19 +30,19 @@ fn gate_src() -> PathBuf {
 
 /// A fresh release of the gate package: (scratch dir, package, Ofuda, artifact).
 fn released(name: &str) -> (Dir, PathBuf, PathBuf, PathBuf) {
-    require(&[&NATIVE_TOOLS]);
+    require(&[&NATIVE_RELEASE_TOOLS]);
     let d = Dir::new(name);
     copy_package(&gate_src(), d.path());
     std::fs::copy(gate_src().join("Kotowari.toml"), d.path().join("Kotowari.toml")).unwrap();
     let pkg = d.path().to_path_buf();
-    let r = k(&pkg, &["build", "--release"]);
+    let r = k(&pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
     let rel = pkg.join("target/release");
     (d, pkg.clone(), rel.join("gate.ofuda"), rel.join("gate"))
 }
 
 fn verify(pkg: &Path, ofuda: &Path, artifact: &Path) -> Run {
-    k(pkg, &["verify", "--policy", "Kotowari.toml", ofuda.to_str().unwrap(), artifact.to_str().unwrap()])
+    k(pkg, &["verify", "--unreviewed", "--policy", "Kotowari.toml", ofuda.to_str().unwrap(), artifact.to_str().unwrap()])
 }
 
 fn ofuda_json(p: &Path) -> Value {
@@ -134,7 +134,7 @@ fn the_runtime_table_changed_after_release() {
     refused_at(&r, 4);
     // Rebuilt under the new table, the certificate is consistent with the manifest, and the
     // old artifact no longer matches it: step 7.
-    let b = k(&pkg, &["build", "--release"]);
+    let b = k(&pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(b.code, 0, "build --release: {}", b.summary());
     let r = verify(&pkg, &o, &old_artifact);
     refused_at(&r, 7);
@@ -171,12 +171,11 @@ fn a_02_certificate_given_to_a_01_reader() {
 /// ch. 05 §11.1 and D-193: a 0.2 package that asks for the 0.1 proof profile is refused
 /// with `O0920` before any build step (no target directory appears).
 #[test]
-#[ignore = "enabled by lane L11: 0.2 manifests (O0920)"]
 fn a_02_package_with_the_01_profile() {
     let d = Dir::new("svc-gate-o0920");
     copy_package(&gate_src(), d.path());
     edit(&d.path().join("Kamotsu.toml"), "proof_profile = \"makoto-linear/4\"", "proof_profile = \"makoto-linear/3\"");
-    for args in [&["check"][..], &["build"], &["build", "--release"]] {
+    for args in [&["check"][..], &["build"], &["build", "--release", "--unreviewed"]] {
         let r = k(d.path(), args);
         assert_eq!(r.code, 1, "{args:?}: {}", r.summary());
         assert!(r.has_error("O0920"), "{args:?}: {}", r.summary());

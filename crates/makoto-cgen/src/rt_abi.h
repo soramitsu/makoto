@@ -22,6 +22,10 @@
  * exits the process. */
 void mk_rt_main(int argc, char **argv, void (*entry)(void *), void *ret,
                 uint32_t workers, uint32_t task_stack_kib);
+/* A host program without a thread effect validates the same manifest settings
+ * but runs its entry on the calling thread. No worker or task stack is created. */
+void mk_rt_main_single(int argc, char **argv, void (*entry)(void *), void *ret,
+                       uint32_t workers, uint32_t task_stack_kib);
 /* `[runtime] max_handles` (128..=16777216; 65,536 when never called): the bound on open
  * host handles. An addition to plan §1.7, which has no parameter for it: called, if at
  * all, before mk_rt_main or mk_os_init. Out of range or later is a fatal caller error. */
@@ -61,6 +65,7 @@ int64_t mk_eprint_bytes(const uint8_t *b, uint64_t len);
 
 /* --- env */
 int64_t mk_os_arg(uint64_t i, uint8_t *out, uint64_t cap);
+int64_t mk_vec_env_copy(uint8_t *data, uint64_t cap, uint64_t *len);
 int64_t mk_os_env_get(const uint8_t *name, uint64_t name_len, uint8_t *out, uint64_t cap);
 
 /* --- fs */

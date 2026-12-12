@@ -39,11 +39,13 @@ pub(crate) struct SMode {
     pub result: bool,
     pub quant_ok: bool,
     pub calls_ok: bool,
+    /// Present only while elaborating an embedded heap postcondition (04 §9.8).
+    pub heap_post: Option<HeapOp>,
 }
 
 impl SMode {
     pub fn closed() -> SMode {
-        SMode { locals: Locals::Closed, old_ok: false, in_old: false, result: false, quant_ok: true, calls_ok: true }
+        SMode { locals: Locals::Closed, old_ok: false, in_old: false, result: false, quant_ok: true, calls_ok: true, heap_post: None }
     }
 
     pub fn params() -> SMode {
@@ -117,14 +119,32 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     fn self_ty(&self) -> Option<Ty> {
         match &self.kind {
-            Kind::Pred { self_ty } => Some(self_ty.clone()),
+            Kind::Pred { self_ty, .. } => Some(self_ty.clone()),
+            _ => None,
+        }
+    }
+
+    fn invariant_binder(&self, p: &ast::Path) -> Option<Ty> {
+        match &self.kind {
+            Kind::Pred { self_ty, binder: Some(b) } if p.prefix.is_none() && *b == p.name.name => Some(self_ty.clone()),
             _ => None,
         }
     }
 
     /// Elaborate at exactly type `ty` (with the coercions of ch. 02 §7).
     pub fn spec_at(&mut self, e: &ast::Expr, ty: &Ty, m: SMode) -> R<Spec> {
-        let s = self.spec(e, Some(ty), m)?;
+        // A closed example supplies a value for fresh storage. Type its
+        // literals against the payload before wrapping the exact value.
+        // Branches propagate the original expectation to their arms.
+        let payload = match ty {
+            Ty::Box(t) if self.env.v02() && matches!(self.kind, Kind::Example) => Some(t.as_ref()),
+            _ => None,
+        };
+        let hint = if matches!(e.kind, ExprKind::If(_) | ExprKind::Match(_)) { ty } else { payload.unwrap_or(ty) };
+        let s = self.spec(e, Some(hint), m)?;
+        if payload == Some(&s.ty) && !self.env.contains_handle(&s.ty) {
+            return Ok(sp(SpecKind::Coerce(bx(s)), ty.clone(), e.span));
+        }
         self.spec_coerce(s, ty, e.span)
     }
 
@@ -155,7 +175,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     pub fn as_seq(&mut self, s: Spec, span: Span) -> R<Spec> {
         match &s.ty {
             Ty::Seq(_) => Ok(s),
-            Ty::Array(t, _) | Ty::Slice(t) => {
+            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) => {
                 let ty = Ty::Seq(t.clone());
                 Ok(sp(SpecKind::View(bx(s)), ty, span))
             }
@@ -198,13 +218,52 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     }
 
     // -----------------------------------------------------------------------------------------
+    // The four Result observers of the 0.2 prelude are elaborated as ordinary Core
+    // specifications. The opposite case of each partial projection must remain undefined
+    // so an unguarded use has a well-definedness obligation (as in the prelude source).
+    fn result_observer(&self, c: &ast::Call) -> bool {
+        self.env.v02() && c.callee.prefix.is_none()
+            && matches!(c.callee.name.name.as_str(), "is_ok" | "is_err" | "unwrap_spec" | "err_spec")
+            && self.env.lookup_local_ns(self.cx.module, &c.callee.name.name).is_none()
+    }
+
+    fn spec_result_observer(&mut self, c: &ast::Call, m: SMode, span: Span) -> R<Spec> {
+        if c.generics.is_some() || c.args.len() != 1 || c.args[0].borrow.is_some() {
+            self.err(codes::BAD_ARGUMENTS, span, "a Result observer takes one value");
+            return Err(());
+        }
+        let r = self.spec(&c.args[0].expr, None, m)?;
+        let Some((ok, err)) = self.env.result_parts(&r.ty) else {
+            self.err(codes::TYPE_MISMATCH, r.span, "expected a Result value");
+            return Err(());
+        };
+        let name = c.callee.name.name.as_str();
+        let variant = u32::from(matches!(name, "is_err" | "err_spec"));
+        if matches!(name, "is_ok" | "is_err") {
+            let tag = sp(SpecKind::Tag(bx(r)), Ty::MathInt, span);
+            let index = sp(SpecKind::Int(variant.to_string()), Ty::MathInt, span);
+            return Ok(sp(SpecKind::Binary(SpecBinOp::Eq, bx(tag), bx(index)), Ty::Bool, span));
+        }
+        let ty = if variant == 0 { ok } else { err };
+        let b = self.binder("payload", ty.clone());
+        let val = sp(SpecKind::Bound(b.id), ty.clone(), span);
+        let empty = sp(SpecKind::SeqEmpty, Ty::Seq(Box::new(ty.clone())), span);
+        let zero = sp(SpecKind::Int("0".into()), Ty::MathInt, span);
+        let bad = sp(SpecKind::SeqIndex(bx(empty), bx(zero)), ty.clone(), span);
+        let arms = vec![
+            SpecArm { pattern: SpecPattern::Bind { variant, binders: vec![Some(b)] }, body: val },
+            SpecArm { pattern: SpecPattern::Bind { variant: 1 - variant, binders: vec![None] }, body: bad },
+        ];
+        Ok(sp(SpecKind::Match(bx(r), arms), ty, span))
+    }
+
     // Type synthesis (for literal inference)
 
     /// The type of a specification expression when it is fixed independently of the context;
     /// `None` for an untyped literal and other context-dependent expressions.
     pub fn spec_synth(&mut self, e: &ast::Expr) -> Option<Ty> {
         match &e.kind {
-            ExprKind::ByteString(s) => Some(Ty::byte_array(s.bytes.len() as u32)),
+            ExprKind::ByteString(s) | ExprKind::Str(s) => Some(Ty::byte_array(s.bytes.len() as u32)),
             ExprKind::Int(l) => l.suffix.map(|s| Ty::Int(int_ty(s))),
             ExprKind::Bool(_) | ExprKind::Quant(_) | ExprKind::Chain { .. } => Some(Ty::Bool),
             ExprKind::Unit => Some(Ty::Unit),
@@ -218,12 +277,27 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             // [0.2] Lane L2 (spec02.rs).
             ExprKind::View(x) if self.env.v02() => self.synth_view(x),
             ExprKind::TupleField { base, index, .. } if self.env.v02() => self.synth_tuple_field(base, *index),
+            ExprKind::MethodCall(c) if self.env.v02() && c.method.name == "view" => self.synth_view(&c.receiver),
+            ExprKind::MethodCall(c) if self.env.v02() => self.synth_collection_method(c),
+            ExprKind::Call(c) if self.is_collection_empty(c) => self.synth_empty(c),
+            ExprKind::Call(c) if self.result_observer(c) => {
+                match c.callee.name.name.as_str() {
+                    "is_ok" | "is_err" => Some(Ty::Bool),
+                    name => {
+                        let arg = self.spec_synth(&c.args.first()?.expr)?;
+                        let (ok, err) = self.env.result_parts(&arg)?;
+                        Some(if name == "unwrap_spec" { ok } else { err })
+                    }
+                }
+            }
+            ExprKind::Call(c) if self.env.v02() && c.callee.prefix.is_none() && c.callee.name.name == "capacity" => Some(Ty::MathInt),
             ExprKind::Call(c) if self.env.v02() && self.synth_ctor(c).is_some() => self.synth_ctor(c),
             ExprKind::Call(c) => {
                 self.env.quiet += 1;
                 let r = self.resolve_value(&c.callee);
                 self.env.quiet -= 1;
                 match r {
+                    Ok(ValueDef::SpecFn(i)) if self.env.spec_template(i) => self.probe_spec(i, c),
                     Ok(ValueDef::SpecFn(i)) => self.env.force_spec_sig(i).ok().map(|s| s.ret),
                     Ok(ValueDef::Fn(i)) => self.env.force_fn_sig(i).ok().map(|s| s.ret),
                     _ => None,
@@ -248,10 +322,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 }
                 _ => Some(Ty::Bool),
             },
-            ExprKind::Field { base, field } => match self.spec_synth(base)? {
-                Ty::Struct(id) => self.env.struct_fields(id).into_iter().find(|f| f.name == field.name).map(|f| f.ty),
-                _ => None,
-            },
+            ExprKind::Field { base, field } => {
+                let t = self.spec_synth(base)?;
+                let Ty::Struct(id) = self.env.strip(t.spec_field_base()) else { return None };
+                self.env.struct_fields(id).into_iter().find(|f| f.name == field.name).map(|f| f.ty)
+            }
             ExprKind::Index { base, .. } => match self.spec_synth(base)? {
                 Ty::Array(t, _) | Ty::Slice(t) | Ty::Seq(t) => Some(*t),
                 _ => None,
@@ -347,6 +422,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 };
             }
         }
+        if let Some(ty) = self.invariant_binder(p) {
+            return Some(ty);
+        }
+        if self.env.length_argument(self.cx, p).is_some() {
+            return Some(Ty::Int(IntTy::Usize));
+        }
         self.env.quiet += 1;
         let r = self.resolve_value(p);
         self.env.quiet -= 1;
@@ -371,13 +452,9 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::Int(l) => self.spec_int_lit(l, false, hint, span),
             ExprKind::Bool(b) => Ok(sp(SpecKind::Bool(*b), Ty::Bool, span)),
             ExprKind::Unit => Ok(sp(SpecKind::Unit, Ty::Unit, span)),
-            ExprKind::ByteString(s) => {
+            ExprKind::ByteString(s) | ExprKind::Str(s) => {
                 let bytes = s.bytes.iter().map(|b| sp(SpecKind::Int(b.to_string()), Ty::Int(IntTy::U8), span)).collect();
                 Ok(sp(SpecKind::Array(bytes), Ty::byte_array(s.bytes.len() as u32), span))
-            }
-            ExprKind::Str(_) => {
-                self.err(codes::SPEC_IN_EXEC, span, "not supported in 0.1: strings as values");
-                Err(())
             }
             ExprKind::Paren(x) => self.spec(x, hint, m),
             ExprKind::IntBound { ty, bound } => {
@@ -389,8 +466,26 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 Ok(sp(k, Ty::Int(t), span))
             }
             ExprKind::Path(p) => self.spec_path(p, hint, m),
-            ExprKind::Call(c) if self.env.v02() => self.spec_ctor(c, hint, span, m).unwrap_or_else(|| self.spec_call(c, span, m)),
-            ExprKind::Call(c) => self.spec_call(c, span, m),
+            ExprKind::MethodCall(c) if self.env.v02() && c.method.name == "view" && c.args.is_empty() && c.generics.is_none() => {
+                self.spec_view(&c.receiver, span, m)
+            }
+            ExprKind::MethodCall(c) if self.env.v02() => self.collection_method(c, hint, span, m),
+            ExprKind::Call(c) if self.is_collection_empty(c) => self.collection_empty(c, hint, span),
+            ExprKind::Call(c) if self.result_observer(c) => self.spec_result_observer(c, m, span),
+            ExprKind::Call(c) if self.env.v02() && c.callee.prefix.is_none() && c.callee.name.name == "capacity" => {
+                if c.args.len() != 1 || c.args[0].borrow.is_some() || c.generics.is_some() {
+                    self.err(codes::BAD_ARGUMENTS, span, "capacity takes one vector value");
+                    return Err(());
+                }
+                let v = self.spec(&c.args[0].expr, None, m)?;
+                if !matches!(v.ty, Ty::Vec(_)) {
+                    self.err(codes::BAD_OPERANDS, span, "capacity requires a vector");
+                    return Err(());
+                }
+                Ok(sp(SpecKind::Capacity(bx(v)), Ty::MathInt, span))
+            }
+            ExprKind::Call(c) if self.env.v02() && c.generics.is_none() => self.spec_ctor(c, hint, span, m).unwrap_or_else(|| self.spec_call(c, hint, span, m)),
+            ExprKind::Call(c) => self.spec_call(c, hint, span, m),
             ExprKind::Unreachable => {
                 self.err(codes::SPEC_IN_EXEC, span, "`unreachable` is executable code and cannot occur in a specification");
                 Err(())
@@ -411,6 +506,9 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     return Err(());
                 }
                 match self.result_ty() {
+                    // A generic heap operation may be instantiated at unit.
+                    // There is no result local then, only the unique unit value.
+                    Some(Ty::Unit) if matches!(m.heap_post, Some(HeapOp::MemReplace | HeapOp::VecRemove)) => Ok(sp(SpecKind::Unit, Ty::Unit, span)),
                     Some(Ty::Unit) | None => {
                         self.err(codes::BAD_RESULT, span, "`result` is an error where the function returns `()`");
                         Err(())
@@ -436,7 +534,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             },
             ExprKind::Field { base, field } => {
                 let b = self.spec(base, None, m)?;
-                let Ty::Struct(id) = b.ty else {
+                let Ty::Struct(id) = self.env.strip(b.ty.spec_field_base()) else {
                     let t = self.env.ty_str(&b.ty);
                     self.err(codes::BAD_PROJECTION, field.span, format!("no field `{}` on a value of type `{t}`", field.name));
                     return Err(());
@@ -453,6 +551,9 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
             ExprKind::Len(base) => {
                 let b = self.spec(base, None, m)?;
+                if matches!(b.ty, Ty::MathSet(_)) {
+                    return Ok(sp(SpecKind::SetLen(bx(b)), Ty::MathInt, span));
+                }
                 let s = self.as_seq(b, base.span)?;
                 Ok(sp(SpecKind::SeqLen(bx(s)), Ty::MathInt, span))
             }
@@ -545,9 +646,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 };
                 let n = self.env.eval_array_len(self.cx, len)?;
                 let t = x.ty.clone();
-                if !self.env.is_scalar(&t) {
+                if !self.env.v02() && !self.env.is_scalar(&t) {
                     let ts = self.env.ty_str(&t);
                     self.err(codes::BAD_TYPE_POSITION, elem.span, format!("array elements must be scalars, not `{ts}`"));
+                    return Err(());
+                }
+                if self.env.v02() && !self.env.check_formation(&t, Pos::Exec, elem.span) {
                     return Err(());
                 }
                 Ok(sp(SpecKind::Repeat(bx(x), n), Ty::Array(Box::new(t), n), span))
@@ -562,7 +666,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     Some(t) => self.spec_at(x, t, m)?,
                     None => self.spec(x, None, m)?,
                 };
-                if !self.env.is_option_payload(&v.ty) {
+                if !self.env.is_option_payload(&v.ty) && !(self.env.v02() && v.ty.is_spec_only()) {
                     let ts = self.env.ty_str(&v.ty);
                     self.err(codes::BAD_TYPE_POSITION, x.span, format!("the payload of `Option` must be an executable Copy type, not `{ts}`"));
                     return Err(());
@@ -693,6 +797,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     }
 
     fn spec_path(&mut self, p: &ast::Path, hint: Option<&Ty>, m: SMode) -> R<Spec> {
+        if self.env.is_alloc_error(self.cx, p) && self.lookup("AllocError").is_none() {
+            let id = self.env.synth_id(crate::env::SynthType::AllocError);
+            return Ok(sp(SpecKind::Struct(id, Vec::new()), Ty::Struct(id), p.span));
+        }
         let span = p.span;
         if p.prefix.is_none() {
             if let Some(v) = self.lookup(&p.name.name).cloned() {
@@ -736,6 +844,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 };
             }
         }
+        if let Some(ty) = self.invariant_binder(p) {
+            return Ok(sp(SpecKind::SelfValue, ty, span));
+        }
+        if let Some(n) = self.env.length_argument(self.cx, p) {
+            return Ok(sp(SpecKind::Int(n.to_string()), Ty::Int(IntTy::Usize), span));
+        }
         match self.resolve_value(p)? {
             ValueDef::Const(i) => {
                 let (ty, v) = self.env.force_const(i, span)?;
@@ -765,7 +879,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         self.env.literal_tree(v, &target, span)
     }
 
-    fn spec_call(&mut self, c: &ast::Call, span: Span, m: SMode) -> R<Spec> {
+    fn spec_call(&mut self, c: &ast::Call, hint: Option<&Ty>, span: Span, m: SMode) -> R<Spec> {
         let def = self.resolve_value(&c.callee)?;
         let idx = match def {
             ValueDef::SpecFn(i) => i,
@@ -786,6 +900,14 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             self.err(codes::BAD_REFINEMENT, span, "a refinement predicate cannot call a spec function in 0.1");
             return Err(());
         }
+        let idx = if self.env.spec_template(idx) {
+            self.instance_for_spec(idx, c, hint)?
+        } else if let Some(args) = &c.generics {
+            self.err(codes::WRONG_TYPE_ARGUMENT_COUNT, args.span, "this spec function takes no generic arguments");
+            return Err(());
+        } else {
+            idx
+        };
         let sig = self.env.force_spec_sig(idx)?;
         if sig.params.len() != c.args.len() {
             self.err(
@@ -811,12 +933,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         if !ok {
             return Err(());
         }
-        Ok(sp(SpecKind::Call(SpecFnId(idx as u32), args), sig.ret, span))
+        Ok(sp(SpecKind::Call(self.env.spec_id(idx), args), sig.ret, span))
     }
 
     /// Compare two elaborated operands (`op` a comparison), with the lifting rules of
     /// ch. 02 §2.1.
-    fn spec_compare(&mut self, op: BinaryOp, a: Spec, b: Spec, span: Span) -> R<Spec> {
+    fn spec_compare(&mut self, op: BinaryOp, a: Spec, b: Spec, span: Span, m: SMode) -> R<Spec> {
         let sop = spec_binop(op).ok_or(())?;
         let ordered = !matches!(op, BinaryOp::Eq | BinaryOp::Ne);
         let (ia, ib) = (self.env.is_int_like(&a.ty), self.env.is_int_like(&b.ty));
@@ -829,6 +951,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             let a = self.lift(a, span)?;
             let b = self.lift(b, span)?;
             return Ok(sp(SpecKind::Binary(sop, bx(a), bx(b)), Ty::Bool, span));
+        }
+        // Only embedded heap operations preserve an opaque token. No
+        // comparison here reads a cell's mutable contents.
+        if self.env.v02() && m.heap_post.is_none() && self.env.contains_handle(&a.ty) {
+            self.err(codes::BAD_OPERANDS, span, "cannot compare values containing Mutex, Atomic or Task in a specification");
+            return Err(());
         }
         let seqish = |t: &Ty| matches!(t, Ty::Array(..) | Ty::Slice(_) | Ty::Seq(_));
         if seqish(&a.ty) && seqish(&b.ty) {
@@ -885,7 +1013,17 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 let a = self.spec(lhs, ha.as_ref(), m);
                 let b = self.spec(rhs, hb.as_ref(), m);
                 let (a, b) = (a?, b?);
-                self.spec_compare(op, a, b, span)
+                // A1 §11.1 erases exactly the outer owner. Keep the operand types
+                // in Core, so this cannot serve as any executable conversion or
+                // erase an element refinement. An opaque cell stays opaque.
+                if matches!(m.heap_post, Some(HeapOp::BoxTryNew | HeapOp::SharedTryNew)) && op == BinaryOp::Eq
+                    && matches!(a.kind, SpecKind::Bound(_))
+                    && matches!(b.kind, SpecKind::Local(LocalId(0)))
+                    && matches!(&a.ty, Ty::Box(t) | Ty::Shared(t) if **t == b.ty)
+                {
+                    return Ok(sp(SpecKind::Binary(SpecBinOp::Eq, bx(a), bx(b)), Ty::Bool, span));
+                }
+                self.spec_compare(op, a, b, span, m)
             }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
                 let a = self.spec_int(lhs, m);
@@ -952,7 +1090,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             let a = sp(SpecKind::Bound(binders[k].id), binders[k].ty.clone(), operands[k].span);
             let b = sp(SpecKind::Bound(binders[k + 1].id), binders[k + 1].ty.clone(), operands[k + 1].span);
             let cspan = operands[k].span.to(operands[k + 1].span);
-            comparisons.push(self.spec_compare(link.op, a, b, cspan)?);
+            comparisons.push(self.spec_compare(link.op, a, b, cspan, m)?);
         }
         let mut body = comparisons.pop().ok_or(())?;
         while let Some(c) = comparisons.pop() {
@@ -968,8 +1106,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     fn spec_array(&mut self, xs: &[ast::Expr], hint: Option<&Ty>, span: Span, m: SMode) -> R<Spec> {
         let n = xs.len() as u32;
+        // Pure constructors and closed examples can describe a vector with
+        // capacity exactly its length. No executable allocation is implied.
+        let vector = self.env.v02() && matches!(self.kind, Kind::Example | Kind::SpecFn);
         let (et, seq) = match hint {
             Some(Ty::Seq(t)) => (Some((**t).clone()), true),
+            Some(Ty::Vec(t)) if vector => (Some((**t).clone()), true),
             Some(Ty::Array(t, _)) | Some(Ty::Slice(t)) => (Some((**t).clone()), false),
             _ => {
                 let t = xs.iter().find_map(|x| self.spec_synth(x));
@@ -999,11 +1141,18 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             return Err(());
         }
         if seq {
-            Ok(sp(SpecKind::SeqLit(out), Ty::Seq(Box::new(et)), span))
+            let ty = match hint {
+                Some(v @ Ty::Vec(_)) if vector => v.clone(),
+                _ => Ty::Seq(Box::new(et)),
+            };
+            Ok(sp(SpecKind::SeqLit(out), ty, span))
         } else {
-            if !self.env.is_scalar(&et) {
+            if !self.env.v02() && !self.env.is_scalar(&et) {
                 let ts = self.env.ty_str(&et);
                 self.err(codes::BAD_TYPE_POSITION, span, format!("array elements must be scalars, not `{ts}`"));
+                return Err(());
+            }
+            if self.env.v02() && !self.env.check_formation(&et, Pos::Exec, span) {
                 return Err(());
             }
             if xs.len() > 65535 {
@@ -1015,6 +1164,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     }
 
     fn spec_struct(&mut self, s: &ast::StructLit, span: Span, m: SMode) -> R<Spec> {
+        if self.env.is_alloc_error(self.cx, &s.path) && s.fields.is_empty() {
+            let id = self.env.synth_id(crate::env::SynthType::AllocError);
+            return Ok(sp(SpecKind::Struct(id, Vec::new()), Ty::Struct(id), span));
+        }
         let def = self.env.resolve_item(self.cx, &s.path)?;
         let t = match def {
             Def::Type(idx) => self.env.type_of_def(idx, s.path.span)?,
@@ -1024,7 +1177,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 return Err(());
             }
         };
-        let Ty::Struct(id) = t else {
+        let Ty::Struct(id) = self.env.strip(&t) else {
             let ts = self.env.ty_str(&t);
             self.err(codes::WRONG_KIND, s.path.span, format!("`{ts}` is not a struct"));
             return Err(());
@@ -1064,7 +1217,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 }
             }
         }
-        Ok(sp(SpecKind::Struct(id, out), Ty::Struct(id), span))
+        let value = sp(SpecKind::Struct(id, out), Ty::Struct(id), span);
+        if t == value.ty {
+            Ok(value)
+        } else {
+            Ok(sp(SpecKind::Coerce(bx(value)), t, span))
+        }
     }
 
     fn branch_type(&mut self, hint: Option<&Ty>, candidates: &[&ast::Expr]) -> Ty {

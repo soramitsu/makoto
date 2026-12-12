@@ -17,8 +17,7 @@
 //!
 //! The options describe the interpreter's environment; the interpreter (`makoto-interp`)
 //! applies them. A 0.1 program has no task, no allocation and no host effect, so for it they
-//! change nothing. An interpreter that cannot apply them refuses a run that asks for anything
-//! but the defaults ([`refuse_unapplied`]); it never runs as if the options were absent.
+//! change nothing. CLI allocation numbers start at 1 and machine indices start at 0.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -40,7 +39,7 @@ pub enum AllocFail {
 pub struct World {
     /// The process environment, by name.
     pub env: BTreeMap<String, String>,
-    /// The process arguments after the program name.
+    /// The complete argument vector, beginning with the program name.
     pub args: Vec<String>,
     /// Successive readings of the monotonic clock, in milliseconds.
     pub steady_ms: Vec<u64>,
@@ -125,31 +124,31 @@ impl InterpOptions {
     }
 }
 
-/// Read a world file strictly (see the module documentation).
-/// Whether the reference interpreter linked into this build applies the options. The 0.1
-/// interpreter has no scheduler, allocation oracle or world; the 0.2 one takes them as
-/// `makoto_interp::RunOptions` (`Interpreter::with_run_options`).
-pub const APPLIED: bool = false;
-
-/// Refuse, before anything is loaded or written, a run that asks for options the interpreter
-/// of this build cannot apply: `K0507` and exit 3, an infrastructure condition rather than a
-/// verdict on the program. The defaults are always accepted.
-pub fn refuse_unapplied(ctx: &super::Ctx, options: &InterpOptions) -> Option<i32> {
-    if APPLIED || options.is_default() {
-        return None;
+impl InterpOptions {
+    /// Convert the CLI inputs once per invocation. Every test starts from the same inputs.
+    pub(super) fn run_options(&self) -> Result<makoto_interp::RunOptions, String> {
+        use makoto_interp::{AllocFailure, RunOptions, World};
+        let alloc_failure = match self.alloc_fail {
+            AllocFail::Never => AllocFailure::Never,
+            AllocFail::At(n) => AllocFailure::At(n.checked_sub(1).ok_or("--alloc-fail-at counts allocations from 1")?),
+            AllocFail::Seeded(s) => AllocFailure::Seed(s),
+        };
+        let mut world = World::default();
+        if let Some((_, w)) = &self.world {
+            let clock = |xs: &[u64]| xs.iter().map(|&n| i64::try_from(n).map_err(|_| "world clock reading exceeds i64::MAX")).collect::<Result<Vec<_>, _>>();
+            world = World {
+                env: w.env.iter().map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())).collect(),
+                args: w.args.iter().map(|s| s.as_bytes().to_vec()).collect(),
+                steady_ms: clock(&w.steady_ms)?,
+                unix_ms: clock(&w.unix_ms)?,
+                random: w.random.clone(),
+            };
+        }
+        Ok(RunOptions { sched_seed: self.sched_seed, alloc_failure, world })
     }
-    ctx.reporter.diagnostic(
-        &makoto_base::Diagnostic::error(
-            crate::codes::INTERPRETER,
-            makoto_base::Span::DUMMY,
-            "this toolchain's interpreter cannot apply `--sched-seed`, `--alloc-fail-at`, `--alloc-fail-seed` or `--world`",
-        )
-        .with_note("nothing was run; omit the options to run with the defaults"),
-        &makoto_base::SourceMap::new(),
-    );
-    Some(super::INFRASTRUCTURE)
 }
 
+/// Read a world file strictly (see the module documentation).
 pub fn read_world(path: &Path) -> Result<World, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read the world file {}: {e}", path.display()))?;
     parse_world(&bytes).map_err(|e| format!("world file {}: {e}", path.display()))
@@ -173,7 +172,7 @@ pub fn parse_world(bytes: &[u8]) -> Result<World, String> {
     };
     let millis = |key: &str| -> Result<Vec<u64>, String> {
         let Value::Array(a) = &top[key] else { return Err(format!("`{key}` is a list of non-negative integers")) };
-        a.iter().map(|n| n.as_u64().ok_or_else(|| format!("`{key}` is a list of non-negative integers"))).collect()
+        a.iter().map(|n| n.as_u64().filter(|&v| v <= i64::MAX as u64).ok_or_else(|| format!("`{key}` is a list of non-negative i64 values"))).collect()
     };
     let Value::Object(env) = &top["env"] else { return Err("`env` maps names to strings".into()) };
     let env = env
@@ -230,6 +229,26 @@ mod tests {
     }
 
     #[test]
+    fn options_are_applied_without_wrapping_indices_or_clock_readings() {
+        use makoto_interp::AllocFailure;
+        let mut o = accept(&["--sched-seed", "8", "--alloc-fail-at", "1"]).unwrap();
+        let w = parse_world(br#"{"env":{"x":"hello"},"args":["prog"],"steady_ms":[9],"unix_ms":[3],"random_hex":"00ff"}"#).unwrap();
+        o.world = Some(("w".into(), w));
+        let opts = o.run_options().unwrap();
+        assert_eq!(opts.sched_seed, 8);
+        assert_eq!(opts.alloc_failure, AllocFailure::At(0));
+        assert_eq!(opts.world.env[b"x".as_slice()], b"hello");
+        assert_eq!(opts.world.args, [b"prog"]);
+        assert_eq!(opts.world.steady_ms, [9]);
+        assert_eq!(opts.world.unix_ms, [3]);
+        assert_eq!(opts.world.random, [0, 255]);
+        o.alloc_fail = AllocFail::Seeded(42);
+        assert_eq!(o.run_options().unwrap().alloc_failure, AllocFailure::Seed(42));
+        o.world.as_mut().unwrap().1.unix_ms = vec![u64::MAX];
+        assert!(o.run_options().is_err());
+    }
+
+    #[test]
     fn world_files_are_read_strictly() {
         let good = br#"{"env":{"HOME":"/h"},"args":["a","b"],"steady_ms":[1,2],"unix_ms":[1700000000000],"random_hex":"00ff10"}"#;
         let w = parse_world(good).unwrap();
@@ -248,6 +267,7 @@ mod tests {
             br#"{"env":{},"args":[],"steady_ms":[1.5],"unix_ms":[],"random_hex":""}"#,
             br#"{"env":{},"args":[],"steady_ms":[],"unix_ms":[],"random_hex":"abc"}"#,
             br#"{"env":{},"args":[],"steady_ms":[],"unix_ms":[],"random_hex":"AB"}"#,
+            br#"{"env":{},"args":[],"steady_ms":[9223372036854775808],"unix_ms":[],"random_hex":""}"#,
             b"not json",
         ] {
             assert!(parse_world(bad).is_err(), "{}", String::from_utf8_lossy(bad));

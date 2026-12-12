@@ -12,7 +12,7 @@ from source_mutations import check_mutations
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 OUTPUT = HERE / "CountdownProjectionSource.lean"
-SHAPE = "cecaa001055a3d04c3d865c471ba68e44daaa1ccecc8444b44d531d77c8e361f"
+SHAPE = "7ac067833c8a02e38db170aea02cf51909e7f37beb1164c5441ce0dc40bc7d9c"
 CASES = [
     ("rhs", "Term::Let(var, Carrier::Int, Box::new(rhs), Box::new(body))",
      "Term::Let(var, Carrier::Int, Box::new({let _ = rhs; Term::True}), Box::new(body))"),
@@ -20,6 +20,17 @@ CASES = [
     ("arguments", "app(head, self.args(args, d)?)", "app(head, {let _ = self.args(args, d)?; vec![]})"),
     ("quantBody", "children.push(self.term(body, d)?);", "let _ = self.term(body, d)?;"),
 ]
+# Each mutant still projects all the children (including their error and
+# scope checks), then discards one before the descent walk can see its calls.
+for args, keys in [
+    ("s", ["collectionUnary"]),
+    ("mk", ["collectionBase", "collectionKey"]),
+    ("mkv", ["insertBase", "insertKey", "insertValue"]),
+]:
+    operands = "vec![" + ", ".join(f"child({x})?" for x in args) + "]"
+    for i, key in enumerate(keys):
+        CASES.append((key, f"opaque({operands})",
+                      f"opaque({{let mut xs = {operands}; xs.remove({i}); xs}})"))
 SOURCES = {"ukehi/src/countdown/source.rs": ["Source", "opaque", "term", "args"],
            "ukehi/src/countdown/descent.rs": ["walk","check_requires"],
            "ukehi/src/countdown.rs": ["assess", "from_program", "visit"],
@@ -39,13 +50,16 @@ def sources():
 def translate(src):
     output = ["-- Generated from Ukehi's source projection in countdown/source.rs.",
               "namespace NativeProof.CountdownProjection.Source",""]
+    # Independent operand mutations can share a production arm. Normalize
+    # the changed arm before requiring a unique site for every decision.
+    changed = {key for key,_,b in CASES if b in src}
     for key,a,b in CASES:
-        changed = b in src
-        if changed:
+        if key in changed:
             src = src.replace(b,a,1)
+    for key,a,_ in CASES:
         if src.count(a) != 1:
             raise ValueError(f"missing production rule {key}")
-        output.append(f"def {key} : Bool := {str(not changed).lower()}")
+        output.append(f"def {key} : Bool := {str(key not in changed).lower()}")
     if hashlib.sha256(src.encode()).hexdigest() != SHAPE:
         raise ValueError("unrecognized countdown source projection or term shape")
     return "\n".join([*output,"","end NativeProof.CountdownProjection.Source",""])
@@ -81,7 +95,7 @@ def compiled():
             cmd+=["--extern",f"{k}={libs[k]}"]
         subprocess.run(cmd,check=True)
         subprocess.run([path/"check"],check=True)
-    print("Compiled the production countdown Core walk and rejected four changed Rust implementations.")
+    print(f"Compiled the production countdown Core walk and rejected {len(CASES)} changed Rust implementations.")
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -97,20 +111,28 @@ def main():
     if args.mutations:
         check_mutations(s,translate,OUTPUT.name,["CountdownProjectionSource","CountdownProjection"],
                         [(a,b,"CountdownProjection") for _,a,b in CASES])
-        for old,new in [
+        shapes = [
+            ("if payload.is_empty()", "if true"),
             ("Match(..) => return Err", "Match(..) if false => return Err"),
             ("Lift(a) | Coerce(a) | View(a) => child(a)?", "Lift(_) | Coerce(_) | View(_) => opaque(vec![])"),
             ("module: callee.name.module.clone()", 'module: "other".into()'),
             ("self.bound.remove(&b.id);\n                // The termination", "// The termination"),
             ("if self.calls != 0 {", "if false {"),
             ("raw.walk(&src.term(&f.body, 0)?, 0)?;", "let _ = src.term(&f.body, 0)?;"),
-        ]:
+            ("MapEmpty | SetEmpty => opaque(vec![])", "MapEmpty | SetEmpty => Term::True"),
+            ("MapDom(s) | SetLen(s) =>", "SetLen(s) => seq_len(child(s)?), MapDom(s) =>"),
+            ("SetContains(m, k) =>", "SetContains(k, m) =>"),
+            ("MapGet(m, k) |", "MapGet(k, m) |"),
+            ("MapInsert(m, k, v) =>", "MapInsert(m, v, k) =>"),
+            ("Variant(..) | Tag(_) | Capacity(_) => return Err", "Variant(..) | Tag(_) | Capacity(_) if false => return Err"),
+        ]
+        for old,new in shapes:
             if s.count(old)!=1: raise ValueError(f"nonunique shape mutation {old}")
             try: translate(s.replace(old,new))
             except ValueError as e:
                 if "unrecognized countdown" not in str(e): raise
             else: raise ValueError(f"unexpected accepted mutation {new}")
-        print("Rejected four altered traversal witnesses and six changes to term, name, requirement or dispatch shape.")
+        print(f"Rejected {len(CASES)} altered traversal witnesses and {len(shapes)} changes to the projected Core or dispatch shape.")
     if args.compiled:
         compiled()
 

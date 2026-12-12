@@ -37,7 +37,11 @@ fn type_deps(p: &Program, t: &Ty, out: &mut BTreeSet<usize>, span: Span) -> R<()
         }
         Ty::Refined(id) => type_deps(p, &refine_def(p, *id, span)?.base, out, span)?,
         Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) => type_deps(p, e, out, span)?,
-        Ty::Box(e) | Ty::Shared(e) | Ty::Vec(e) => type_deps(p, e, out, span)?,
+        Ty::Box(e) | Ty::Shared(e) | Ty::Vec(e) | Ty::MathSet(e) => type_deps(p, e, out, span)?,
+        Ty::MathMap(k, v) => {
+            type_deps(p, k, out, span)?;
+            type_deps(p, v, out, span)?;
+        }
         _ => {}
     }
     Ok(())
@@ -75,7 +79,11 @@ fn ty_spec_calls(p: &Program, t: &Ty, out: &mut BTreeSet<usize>, seen: &mut BTre
                 }
             }
         }
-        Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) => ty_spec_calls(p, e, out, seen),
+        Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) | Ty::MathSet(e) => ty_spec_calls(p, e, out, seen),
+        Ty::MathMap(k, v) => {
+            ty_spec_calls(p, k, out, seen);
+            ty_spec_calls(p, v, out, seen);
+        }
         _ => {}
     }
 }
@@ -138,14 +146,28 @@ pub(crate) fn defs_text(p: &Program) -> R<String> {
             }
         }
     }
+    let mut helpers = Vec::new();
     for i in ready_order(nt, &tdeps, "struct and enum types")? {
+        let id = TypeId(i as u32);
         match &p.types[i] {
-            TypeDef::Struct(s) => blocks.push(struct_block(p, TypeId(i as u32), s)?),
-            TypeDef::Enum(e) if e.has_payloads() => blocks.push(payload_enum_block(p, TypeId(i as u32), e)?),
+            TypeDef::Struct(s) => {
+                let tail = recursive::tail(p, id, s)?;
+                if tail.is_none() && tdeps[i].contains(&i) {
+                    return Err(shape(s.span, "a recursive type without a single Option<Box<Self>> field"));
+                }
+                blocks.push(struct_block(p, id, s, tail.is_some())?);
+                if let Some(tail) = tail {
+                    helpers.push(recursive::helper(p, id, s, tail)?);
+                }
+            }
+            TypeDef::Enum(e) if tdeps[i].contains(&i) => return Err(shape(e.span, "a recursive type through an enum")),
+            TypeDef::Enum(e) if e.has_payloads() => blocks.push(payload_enum_block(p, id, e)?),
             TypeDef::Enum(e) => blocks.push(enum_block(e)?),
             TypeDef::Refine(_) => {}
         }
     }
+    // A field predicate can mention constructors of other types. All carriers are now in scope.
+    blocks.extend(helpers);
     // Phase 2: spec functions.
     let ns = p.spec_fns.len();
     let mut sdeps = vec![BTreeSet::new(); ns];
@@ -178,17 +200,21 @@ pub(crate) fn defs_text(p: &Program) -> R<String> {
     Ok(module(DEFS_PROLOGUE, &blocks, DEFS_FOOTER))
 }
 
-fn struct_block(p: &Program, id: TypeId, s: &StructDef) -> R<String> {
+fn struct_block(p: &Program, id: TypeId, s: &StructDef, recursive: bool) -> R<String> {
     let m = names::ident(&s.name.module, "module", s.span)?;
-    let n = names::ident(&s.name.name, "type", s.span)?;
+    let n = names::type_component(&s.name.name, s.origin, s.span)?;
     let mut pr = Printer::new();
     pr.push_str(&format!("structure m_{m}.T_{n} where\n"));
-    for f in &s.fields {
-        pr.push_str(&format!("  f_{} : ", names::ident(&f.name, "field", s.span)?));
+    for (i, f) in s.fields.iter().enumerate() {
+        pr.push_str(&format!("  f_{} : ", names::field_component(s, i, s.span)?));
         pr.carrier(&carrier(p, &f.ty, s.span)?);
         pr.push_str("\n");
     }
-    pr.push_str("deriving DecidableEq\n");
+    if recursive {
+        pr.push_str(&format!("instance : DecidableEq MakotoPkg.m_{m}.T_{n} := Classical.typeDecidableEq _\n"));
+    } else {
+        pr.push_str("deriving DecidableEq\n");
+    }
     pr.push_str(&format!("instance : Inhabited MakotoPkg.m_{m}.T_{n} :=\n  ⟨"));
     pr.term(&default_term(p, &Ty::Struct(id), s.span)?).map_err(|e| print_err(s.span, e))?;
     pr.push_str("⟩\n");
@@ -197,7 +223,7 @@ fn struct_block(p: &Program, id: TypeId, s: &StructDef) -> R<String> {
 
 fn enum_block(e: &EnumDef) -> R<String> {
     let m = names::ident(&e.name.module, "module", e.span)?;
-    let n = names::ident(&e.name.name, "type", e.span)?;
+    let n = names::type_component(&e.name.name, e.origin, e.span)?;
     let mut out = format!("inductive m_{m}.T_{n} where\n ");
     let mut first = None;
     for v in &e.variants {
@@ -217,7 +243,7 @@ fn enum_block(e: &EnumDef) -> R<String> {
 /// field, which returns the carrier default on the other variants.
 fn payload_enum_block(p: &Program, id: TypeId, e: &EnumDef) -> R<String> {
     let m = names::ident(&e.name.module, "module", e.span)?;
-    let n = names::ident(&e.name.name, "type", e.span)?;
+    let n = names::type_component(&e.name.name, e.origin, e.span)?;
     let full = format!("MakotoPkg.m_{m}.T_{n}");
     let mut variants = Vec::new();
     for v in &e.variants {
@@ -340,7 +366,7 @@ pub(crate) fn termination_components(p: &Program, sf: &SpecFn, def: &Definition)
 fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
     let span = sf.span;
     let m = names::ident(&sf.name.module, "module", span)?;
-    let n = names::ident(&sf.name.name, "spec function", span)?;
+    let n = names::spec_component(&sf.name.name, span)?;
     let def = definition(p, sf)?;
     let Definition { params, result: ret_c, body, .. } = &def;
     let mut pr = Printer::new();

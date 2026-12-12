@@ -795,10 +795,7 @@ impl<'a> Printer<'a> {
                 });
                 if let Some(o) = &e.outcome {
                     self.space();
-                    self.tok(match o.cmp {
-                        ExampleCmp::Eq => "==",
-                        ExampleCmp::Ne => "!=",
-                    });
+                    self.tok(o.cmp.spelling());
                     self.space();
                     self.expr(&o.value.expr);
                 }
@@ -807,8 +804,7 @@ impl<'a> Printer<'a> {
             ItemKind::Use(u) => {
                 self.tok("use");
                 self.space();
-                self.tok(&u.module.name);
-                self.tok("::");
+                self.path_prefix(&u.module);
                 self.tok(&u.name.name);
                 self.tok(";");
             }
@@ -1059,10 +1055,16 @@ impl<'a> Printer<'a> {
         self.close();
     }
 
+    fn path_prefix(&mut self, prefix: &Ident) {
+        for segment in prefix.name.split("::") {
+            self.tok(segment);
+            self.tok("::");
+        }
+    }
+
     fn path(&mut self, p: &Path) {
         if let Some(m) = &p.prefix {
-            self.tok(&m.name);
-            self.tok("::");
+            self.path_prefix(m);
         }
         self.tok(&p.name.name);
     }
@@ -1537,8 +1539,7 @@ impl<'a> Printer<'a> {
             }
             PatternKind::OptionNone => self.tok("None"),
             PatternKind::Variant { enum_name, variant } => {
-                self.tok(&enum_name.name);
-                self.tok("::");
+                self.path_prefix(enum_name);
                 self.tok(&variant.name);
             }
             PatternKind::Int { negative, lit } => {

@@ -78,12 +78,14 @@ and produces an Ofuda.
 | `kamotsu prove --report <file>` | also write a proof report in the provisional format of ch. 07 §4.1 | yes |
 | `kamotsu proof-coverage [--report <file>]` | measure which obligations replay under the native profile and report open obligations without changing the lock | yes |
 | `kamotsu build` | verify the linked program and build with defensive runtime safety checks | yes |
-| `kamotsu build --release [--locked]` | verify the linked program, enforce release policy, build a reproducible artifact and write its Ofuda and evidence bundle. `--locked` preserves the lock and refuses an out-of-date lock | yes |
+| `kamotsu review [--write FILE]` | report the sealed specification and optionally export the exact signing payload to a new file | yes |
+| `… --expect-review DIGEST` | require this reviewed subject on single-package `review`, `check`, `build` or `verify` | yes |
+| `kamotsu build --release [--locked] [--policy FILE] [--reviews DIR]` | verify the linked program, enforce release policy, build a reproducible artifact and write its Ofuda and evidence bundle. `--locked` preserves the lock and refuses an out-of-date lock | yes |
 | `kamotsu run` | verify the linked program and execute it in the reference interpreter | yes |
 | `kamotsu test` | verify the linked program, then run `#[test]` functions and spec `example`s in the interpreter. `--coverage` exports executable line coverage. `--native` also compares back-end execution | yes |
 | `kamotsu fmt [--check]` | Misogi | yes |
 | `kamotsu lint` | Harae | yes |
-| `kamotsu verify <ofuda> <artifact> [--policy <file>] [--expect-source-lock DIGEST]` | independent re-verification (§6.3) | yes |
+| `kamotsu verify <ofuda> <artifact> [--policy <file>] [--reviews DIR] [--expect-source-lock DIGEST]` | independent re-verification (§6.3) | yes |
 | `kamotsu explain <obligation-id>` | claim in source terms and in the logic, facts, status, provenance | yes |
 | `kamotsu audit` | Komainu: capability use and assumption ledger | yes |
 | `kamotsu audit --index FILE [--expect-index DIGEST]` | also check every locked source for registry yanks and advisories | yes |
@@ -629,9 +631,11 @@ targets participate in ordinary compilation.
 OLD and NEW are local directories relative to the invocation directory. Both must
 freeze under §2.4 and independently pass the front end. Their root names must agree.
 Same-version edits are valid. `--subject NAME` compares the two pinned subgraphs rooted
-at NAME. CONTROL selects the default certificate directory. The comparison uses the
-installed `makoto-linear/3` replay profile independently of either package's proof
-profile preference. The command leaves both proof locks and source selections intact.
+at NAME. CONTROL selects the default certificate directory. Both sides must use the
+same Ukehi rule version or the result is `unknown`. Qualification, comparison and
+refutation use the installed native replay profile for that version, `makoto-linear/3`
+for Makoto 0.1 and `makoto-linear/4` for Makoto 0.2. The command leaves both proof
+locks and source selections intact.
 
 | Verdict | Required checks |
 | --- | --- |
@@ -660,7 +664,9 @@ For functions and lemmas, every old entry must still be admissible and every all
 new outcome on those entries must satisfy OLD's guarantees. Outcomes include the
 result and all final mutable referents. A changed public specification function must
 unfold to the same value even through private helpers. Changed observable type
-membership and old sealed observations have their own obligations. A hidden layout
+membership and old sealed observations have their own obligations. In 0.2 this
+includes dependencies through tuples and `Result` instances. Structural comparison
+checks variant payloads, including field names and types. A hidden layout
 with no established correspondence, a change between refinements of a shared base,
 a changed recursive definition, unsupported carrier transport, an exhausted proof
 or witness search, or a package requiring Lean may yield `unknown`. Failure of an
@@ -1388,7 +1394,7 @@ kernels = []                           # accepted kernel build digests; empty = 
 public_contracts_in_spec_files = true  # every pub exec fn is declared in a *.spec.mkt
 positive_examples = 1                  # minimum per public exec function
 negative_examples = 1                  # minimum per public exec function, unless exempt (ch. 02 §10.2)
-review_attestations = 0                # required signatures per interface digest; > 0 fails closed in 0.1
+review_attestations = 0                # distinct signatures over the complete specification
 reviewers = []                         # accepted reviewer public keys (verifier policy only)
 
 [capabilities]
@@ -1403,6 +1409,22 @@ value shown above. `kernels = []` means exactly the running toolchain's kernel, 
 verification enforces by comparing toolchain identities; a non-empty list additionally
 requires membership, and two lists compose by intersection (disjoint lists accept nothing).
 `reviewers` is meaningful only in a verifier policy and is an error in a package's own file.
+The release driver and independent verifier each require at least one review
+by default, including on locked rebuilds. Both need `--policy FILE` with trusted `ed25519:<64 lowercase hex digits>`
+keys and `--reviews DIR` containing the corresponding raw 64-byte signatures named
+`<hex>.sig`. The largest threshold across the closure, verifier and default applies. Each
+signature covers the [complete signed subject](../docs/specification-review.md#signed-subject)
+(ch. 02 §10.3). A missing quorum or invalid review gives O0915. A pin alone cannot
+satisfy the threshold. Compatibility rejects a decrease of an owner's threshold.
+A compatibility result addresses the source relation and carries no signed approval.
+
+The explicit `--unreviewed` local rehearsal is available only when all configured
+thresholds are zero and `--reviews` is absent. The driver reports the rehearsal,
+retains every other check, and records `reviewed: false` on success. No setting
+in the package, lock, environment or Ofuda can request this mode. Each command
+must opt in separately. Approved workspace builds resolve signatures relative
+to `--reviews DIR` in a subdirectory named by each member's 64-digit review
+digest. The verifier policy is common to the selected roots.
 
 <!-- milestone 8, package D: `[updates]` -->
 A package's own file may also hold `[updates] require_certified`. It is the update policy of
@@ -1482,7 +1504,7 @@ The structured preimages, each as canonical JSON:
 | source tree | the `sources.files` array of §6.2: `[{"digest", "path", "role"}, …]` sorted by path |
 | interface of a module | `{"edition", "spec": <source digest of its spec file>, "uses": [{"interface": <digest>, "module": <name>}, …]}`, `uses` ascending by module and without the module itself. Only a module with a spec file has an interface; a use of a module without one, and a cycle, are errors |
 | policy | the resolved policy record (§5) |
-| toolchain build | the toolchain's source inventory: `[[path, lower-case SHA-256], …]` sorted by path, over the workspace manifests and lock file, every crate's manifest, build script and sources, the tool-owned Lean sources, both Lake manifests and the embedded Lean distribution checksum; followed by `["rustc", <compiler version line>]`. Tests, documentation and generated output are excluded. The bootstrap compiler's own build is not byte-reproducible across hosts and profiles, so the bootstrap names its build by what it was built from; any change to a toolchain source is a different toolchain |
+| toolchain build | `[[path, lower-case SHA-256], …]` sorted by path, followed by `["rustc", <compiler version line>]`. The inventory covers the workspace manifests and lock file, every crate's manifest, build script and sources, the vendored mimalloc C sources and headers, the embedded `std/*.mkt` modules including `intrinsics.spec.mkt`, the tool-owned Lean sources, both Lake manifests and the embedded Lean distribution checksum. Tests, documentation and generated output are excluded. The bootstrap names its build by these inputs because compiler binaries can vary across hosts and profiles. Any change to a toolchain source identifies a different toolchain |
 | proof library | `[[path, <source digest>], …]` sorted by path over the proof library's sources; checked at run time to be the sources of the library the producer actually imports |
 | kernel build, base | appendix A1 §9 (the base's `support` member lists the termination-support module with its source digest) |
 | goal, definitions, prelude | appendix A1 §9 |
@@ -2008,8 +2030,12 @@ back-end conformance tests.
 - `#[test] fn name() { … }` marks a parameterless exec function as a test.
 - Each spec `example` is run: each reference argument is initialized in separate harness
   storage from the supplied value, the function is executed, and its actual outcome —
-  result and all final `&mut` referents — is checked against the contract. (The actual
-  outcome may differ from an admitted example's outcome when the contract permits several.)
+  result and all final `&mut` referents — is checked against the contract.
+  The report labels each contract observation `admits` or `forbids`, including examples
+  written with `==` or `!=`. The interpreter reports when the actual outcome differs
+  from an admitted one, showing the first difference on a normal return. A different
+  outcome that satisfies the contract still passes. For exact observations, use an
+  assertion in a `#[test]` (ch. 02 §10.2).
 - `kamotsu test --coverage` records executable statement start lines reached by the
   interpreter in the root package and writes LCOV to `target/coverage/lcov.info`.
   `--coverage-report FILE` chooses the output path. Both forms include uncalled
@@ -2130,10 +2156,22 @@ This section amends §1 to §10 for 0.2 (ch. 09). Where it is silent, the 0.1 te
 | Command | Meaning |
 | --- | --- |
 | `kamotsu run/test … --sched-seed S` | the interpreter's task scheduler seed (D-197); default 0 |
-| `kamotsu run/test … --alloc-fail-at N` / `--alloc-fail-seed S` | make the `N`-th allocation fail, or fail allocations pseudo-randomly from seed `S` |
+| `kamotsu run/test … --alloc-fail-at N` / `--alloc-fail-seed S` | make allocation `N` fail (counting from 1), or fail allocations pseudo-randomly from seed `S`. The two options exclude each other |
 | `kamotsu run/test … --world FILE` | JSON world for `time`, `rand` and `env` in the interpreter: `{"env": {...}, "args": [...], "steady_ms": [...], "unix_ms": [...], "random_hex": "..."}`. Exhausted sequences make the run `inconclusive` |
 | `kamotsu test --native --sanitize` | also build the checked native tests with AddressSanitizer and ThreadSanitizer as separate builds (development only; never a release) |
 | `makotoc emit-rust PACKAGE` | emit a Rust binding crate for the `emit-c --library` interface (§11.9) |
+
+Each interpreter test starts from the specified world. Clocks contain nonnegative
+millisecond values through `i64::MAX` and `random_hex` uses lowercase byte pairs.
+An exhausted world or Core conformance error returns status 3 and stops comparison.
+The JSON records for `run`, tests and executed examples include `allocations` and
+`tasks_spawned`.
+
+Sanitizer qualification currently requires Xcode on Apple ARM64. The compiler runs
+the checked native suite and two separately instrumented builds. A skipped case,
+an empty suite or an unexpected runtime diagnostic fails qualification. A
+`test-native` approval omits the sanitizer libraries, so `--sanitize` cannot be
+combined with `--expect-plan`. Sanitizer results cover the executions tested.
 
 `makotoc emit-c --library` refuses to export a generic or partial function, a function with
 an effect other than `io` and `alloc`, or a function with a heap-typed parameter (`C0722`,
@@ -2143,9 +2181,13 @@ an effect other than `io` and `alloc`, or a function with a heap-typed parameter
 
 The pipeline of §1 is unchanged in shape. After resolution, the front end monomorphises,
 converts closures and function values, elaborates drops and lowers to Core (D-165). The
-`std` library is source that the toolchain carries and links into every program like a path
-dependency named `std`. It is verified at each use with the program (D-166). Its digest
-and the digest of `std::intrinsics` are part of the toolchain identity (§11.5). Komainu
+`std` library is source carried by the toolchain. Kamotsu selects one set of
+modules across the 0.2 source graph. Qualified `std::` paths select modules,
+including their specification companions and transitive standard-library uses.
+Comments and literals do not select modules. The selected source is linked once
+as a dependency named `std` and verified with the program (D-166). Unused modules
+add no proof obligations or host capabilities. The digest of the complete carried
+library and the digest of `std::intrinsics` are part of the toolchain identity (§11.5). Komainu
 reports the eight effects for the granted, used and reachable sets.
 
 ### 11.5 Ofuda additions
@@ -2187,6 +2229,14 @@ reader refuses them as unknown fields, which is the intended outcome.
   termination not proved".
 
 ### 11.6 Back end and runtime
+
+**Current release support.** On Apple ARM64 the verifier selects
+`cc-macos-arm64/2` for a 0.2 program requiring the embedded host or task runtime.
+The recipe binds the underlying tool measurements, runtime units, headers, compile
+and link arguments and the additional permitted imports from libSystem. A program
+without those runtime requirements continues to use the original recipe. Runtime
+releases that need external TLS or cryptographic archives are refused. The two Linux
+services recipes below remain design targets.
 
 Restricted C11 (§7.1) gains: unions (in enum layouts only), `_Atomic` integer types with
 `memory_order_seq_cst` (in `Atomic` and `Shared` reference counts only), `unsigned

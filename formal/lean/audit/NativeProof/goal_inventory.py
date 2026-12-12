@@ -12,8 +12,8 @@ OUTPUT = HERE / "GoalInventorySource.lean"
 
 # The remainder of each Rust loop is reviewed as a whole. In particular an
 # extra filter, early return or a change to the copied goal cannot go unnoticed.
-ENUM_DIGEST = "0b3b829c6b45a65cf8bc36347e0147efb65a0e69f1a00be5742f36c6a631142a"
-EMIT_DIGEST = "ba58b28acc71ac41f2bd19ef883e328ec3b185138edc8d13220b809d36ef3e9f"
+ENUM_DIGEST = "a56067106d790cb09c9a4643a0b66c405dbb1c78abd8915fc0050a7c445e5dba"
+EMIT_DIGEST = "eaa3ecfc4f8589db60395313d82d83708ced6bf9b6aaba70a09b4cd05c33c2ac"
 ENUM_START = "    let (ledger, deps) = ledger(p)?;"
 EMIT_START = "    let render = |start: usize, chunk: &[Obligation]|"
 ITEM = "for it in items {"

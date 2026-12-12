@@ -431,7 +431,7 @@ fn release_verification_distinguishes_portable_pins_from_in_place_editable_locks
     let local = fetch(&mixed, &["--pin", "leaf=1.0.0"]);
     let portable = fetch(&pinned, &["--root", "leaf", "--version", "^1"]);
     let build = |root: &Path, name: &str| {
-        let report = run(root, &["build", "--release"], 0);
+        let report = run(root, &["build", "--release", "--unreviewed"], 0);
         PathBuf::from(report.get("release")["generation"].as_str().unwrap()).join(name)
     };
     let v1 = build(&plain, "leaf");
@@ -439,7 +439,7 @@ fn release_verification_distinguishes_portable_pins_from_in_place_editable_locks
     let v3 = build(&mixed, "app");
     let verify = |root: &Path, artifact: &Path, expected: Option<&str>, code| {
         let cert = artifact.with_extension("ofuda");
-        let mut args = vec!["verify", cert.to_str().unwrap(), artifact.to_str().unwrap()];
+        let mut args = vec!["verify", "--unreviewed", cert.to_str().unwrap(), artifact.to_str().unwrap()];
         if let Some(pin) = expected {
             args.extend(["--expect-source-lock", pin]);
         }

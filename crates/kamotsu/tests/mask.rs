@@ -114,7 +114,7 @@ fn mask_check_test_build_release_and_verify() {
     assert_eq!(native.stdout, run.stdout);
 
     // Release, then independent verification with the built-in strict policy.
-    let r = k(pkg, &["build", "--release"]);
+    let r = k(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
     let rel = pkg.join("target/release");
     assert!(rel.join(NAME).is_file() && rel.join(format!("{NAME}.ofuda")).is_file() && rel.join(format!("{NAME}.evidence")).is_dir());
@@ -140,14 +140,14 @@ fn mask_check_test_build_release_and_verify() {
     // The committed lock is the one the release regenerates from these sources.
     assert_eq!(lock(&pkg.join("Kamotsu.lock")).entries(), lock(&package().join("Kamotsu.lock")).entries(), "examples/{NAME}/Kamotsu.lock is not current");
 
-    let v = k(pkg, &["verify", &format!("target/release/{NAME}.ofuda"), &format!("target/release/{NAME}")]);
+    let v = k(pkg, &["verify", "--unreviewed", &format!("target/release/{NAME}.ofuda"), &format!("target/release/{NAME}")]);
     assert_eq!(v.code, 0, "verify: {}", v.summary());
     assert_eq!(v.record("verify").expect("a verify record")["outcome"], "accepted");
 
     // Reproducibility: an unchanged package rebuilt under --locked gives byte-identical Core,
     // goal list and executable, and verifies again.
     let (exe1, ofuda1) = release_files(pkg);
-    let r = k(pkg, &["build", "--release", "--locked"]);
+    let r = k(pkg, &["build", "--release", "--unreviewed", "--locked"]);
     assert_eq!(r.code, 0, "second release (--locked): {}", r.summary());
     let (exe2, ofuda2) = release_files(pkg);
     assert_eq!(exe1, exe2, "the executable differs between two release builds");
@@ -155,7 +155,7 @@ fn mask_check_test_build_release_and_verify() {
     assert_eq!(o1.core, o2.core);
     let goals = |o: &ofuda::Ofuda| o.obligations.iter().map(|x| (x.id.to_string(), x.goal)).collect::<Vec<_>>();
     assert_eq!(goals(&o1), goals(&o2));
-    let v = k(pkg, &["verify", &format!("target/release/{NAME}.ofuda"), &format!("target/release/{NAME}")]);
+    let v = k(pkg, &["verify", "--unreviewed", &format!("target/release/{NAME}.ofuda"), &format!("target/release/{NAME}")]);
     assert_eq!(v.code, 0, "verify after --locked: {}", v.summary());
     assert_eq!(v.record("verify").expect("a verify record")["outcome"], "accepted");
 }
@@ -176,7 +176,7 @@ fn a_toggle_that_uses_or_is_refused_for_its_postcondition() {
     let r = kamotsu_without_lean(pkg, &["check"]);
     assert_eq!(r.code, 1, "compiler must refuse the mutant: {}", r.summary());
     assert!(r.has_error("K0201"), "{}", r.summary());
-    let r = k(pkg, &["build", "--release"]);
+    let r = k(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 1, "{}", r.summary());
     assert!(r.has_error("K0301"), "{}", r.summary());
     assert_eq!(open_ids(&r), vec![OPEN.to_string()], "{}", r.summary());

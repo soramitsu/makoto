@@ -77,7 +77,7 @@ pub struct Policy {
     pub positive_examples: u32,
     /// `[specification] negative_examples`: minimum per non-exempt public exec function.
     pub negative_examples: u32,
-    /// `[specification] review_attestations`; maximum. Any value above 0 fails closed in 0.1.
+    /// `[specification] review_attestations`; maximum. Enforced against independently verified signatures.
     pub review_attestations: u32,
     /// `[specification] reviewers` (verifier policy only); `None` when not given. Intersected.
     pub reviewers: Option<BTreeSet<String>>,
@@ -294,9 +294,6 @@ impl Policy {
         }
         if self.unproven_assumptions_requested {
             out.push(reason_unproven_requested());
-        }
-        if self.review_attestations > 0 {
-            out.push(reason_attestations(self.review_attestations));
         }
         if self.minimum_stage > crate::TOOLCHAIN_STAGE {
             out.push(reason_stage(self.minimum_stage, crate::TOOLCHAIN_STAGE));
@@ -650,7 +647,7 @@ fn reason_attestations(n: u32) -> Reason {
         codes::ATTESTATIONS_UNAVAILABLE,
         "specification.review_attestations",
         None,
-        format!("the policy requires {n} review attestation(s), but 0.1 does not verify attestation signatures, so this fails closed"),
+        format!("the policy requires {n} review attestation(s), but too few trusted reviewers signed these interfaces"),
     )
 }
 
@@ -804,11 +801,19 @@ pub fn compiler_reasons(policy: &Policy, stage: Stage, build: Digest, caps: &cra
 /// `ofuda.package_policy` is never read, so a package policy can be evaluated before it is
 /// recorded.
 pub fn evaluate(policy: &Policy, ofuda: &Ofuda, facts: &Facts) -> Verdict {
+    evaluate_reviewed(policy, ofuda, facts, &BTreeSet::new())
+}
+
+/// Like the other regenerated facts, the distinct signer identities must come
+/// from the verifier. Never use identities asserted by the artifact or publisher.
+pub fn evaluate_reviewed(policy: &Policy, ofuda: &Ofuda, facts: &Facts, signed: &BTreeSet<String>) -> Verdict {
     let mut out = compiler_reasons(policy, ofuda.stage, ofuda.toolchain.kernel.build, &ofuda.capabilities);
     if policy.unproven_assumptions_requested {
         out.push(reason_unproven_requested());
     }
-    if policy.review_attestations > 0 {
+    let trusted = signed.iter().filter(|s| policy.reviewers.as_ref().is_none_or(|keys| keys.contains(*s))).count();
+    if policy.review_attestations > 0 && (ofuda.interfaces.is_empty() || !facts.public_fns_outside_spec_files.is_empty()
+        || trusted < policy.review_attestations as usize) {
         out.push(reason_attestations(policy.review_attestations));
     }
 

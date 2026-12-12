@@ -144,6 +144,45 @@ impl<'p> Machine<'p> {
 
     fn heap(&mut self, op: HeapOp, params: &mut [Slot]) -> X<Value> {
         Ok(match op {
+            HeapOp::VecEnvCopy => {
+                let (data, cap) = vec_mut(val_mut(params, 0)?)?;
+                let mut n = 0usize;
+                for (key, value) in &self.world.env {
+                    if key.is_empty() || key.contains(&0) || key.contains(&b'=') || value.contains(&0) {
+                        return Ok(Value::Int(-i128::from(errno::EINVAL), IntTy::I64));
+                    }
+                    let Some(size) = n.checked_add(key.len()).and_then(|s| s.checked_add(value.len()))
+                        .and_then(|s| s.checked_add(2)).filter(|s| *s <= i64::MAX as usize) else {
+                        return Ok(Value::Int(-i128::from(errno::EINVAL), IntTy::I64));
+                    };
+                    n = size;
+                }
+                if n as u64 <= *cap {
+                    data.clear();
+                    for (key, value) in &self.world.env {
+                        let bytes = key.iter().copied().chain([b'=']).chain(value.iter().copied()).chain([0]);
+                        data.extend(bytes.map(|b| Value::Int(i128::from(b), IntTy::U8)));
+                    }
+                }
+                Value::Int(n as i128, IntTy::I64)
+            }
+            HeapOp::EnvLookup => {
+                let data = bytes_of(val(params, 0)?)?;
+                let name = bytes_of(val(params, 1)?)?;
+                let out = val_mut(params, 2)?;
+                let status = if name.is_empty() || name.contains(&b'=') || name.contains(&0) {
+                    -errno::EINVAL
+                } else if let Some(value) = data.split_inclusive(|b| *b == 0).find_map(|entry| {
+                    entry.strip_suffix(&[0])?.strip_prefix(name.as_slice())?.strip_prefix(b"=")
+                }) {
+                    let cap = elements(out).map_or(0, Vec::len);
+                    fill(out, &value[..value.len().min(cap)])?;
+                    value.len() as i64
+                } else {
+                    -errno::ENOENT
+                };
+                Value::Int(i128::from(status), IntTy::I64)
+            }
             HeapOp::VecNew => Value::Vec(Vec::new(), 0),
             HeapOp::VecTryReserve => {
                 let n = u64_of(val(params, 1)?)?;

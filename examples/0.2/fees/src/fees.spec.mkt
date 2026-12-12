@@ -1,6 +1,6 @@
 // Acceptance package 6 of the services profile (kotowari/09-services.md §4 row 6): the
 // retail fee schedule over `u128`. A payment of `c` units by a payer who has used `u`
-// units this period costs `overage · (max(0, u + c − I) − max(0, u − I))`, where `I` is
+// units this period schedules `overage · (max(0, u + c − I) − max(0, u − I))`, where `I` is
 // the allowance. The schedule's tiers ascend (a struct invariant); the tier chosen by
 // usage is monotone; each charge splits its scheduled fee into collected and waived.
 
@@ -24,9 +24,9 @@ pub struct Schedule {
 /// One charge: what the schedule asks, what is collected, what is waived.
 #[derive(Copy)]
 pub struct Charge {
-    pub scheduled: u128,
-    pub collected: u128,
-    pub waived: u128,
+    scheduled: u128,
+    collected: u128,
+    waived: u128,
 } invariant |c| c.scheduled == c.collected + c.waived
 
 /// Usage beyond the allowance.
@@ -34,7 +34,7 @@ pub spec fn over(s: Schedule, x: int) -> int {
     if x <= s.allowance { 0 } else { x - s.allowance }
 }
 
-/// The fee model.
+/// Scheduled fee before applying the per-charge waiver.
 pub spec fn fee_model(s: Schedule, u: int, c: int) -> int {
     s.overage * (over(s, u + c) - over(s, u))
 }
@@ -53,21 +53,31 @@ pub fn new(allowance: u64, overage: u64, tiers: [Tier; 3]) -> Option<Schedule>
             && tiers[1].from < tiers[2].from),
     };
 
-/// The fee of a payment of `c` units at usage `u`.
+/// The scheduled fee of a payment of `c` units at usage `u`, before waivers.
 pub fn payment_fee(s: &Schedule, u: u64, c: u64) -> u128
     requires u <= u64::MAX - c
-    ensures result == fee_model(s, u, c);
+    ensures result == fee_model(s, u as int, c as int);
 
 /// The tier for usage `u`.
 pub fn tier_index(s: &Schedule, u: u64) -> usize
-    ensures result == tier_model(s, u) && result < 3;
+    ensures result == tier_model(s, u as int) && result < 3;
 
-/// Charges a payment: the scheduled fee, of which up to the tier's cap is waived.
+/// Each charge waives up to the tier cap at its starting usage. Splitting a
+/// payment can therefore change the total collected even at a fixed unit price.
 pub fn charge(s: &Schedule, u: u64, c: u64) -> Charge
     requires u <= u64::MAX - c
-    ensures result.scheduled == fee_model(s, u, c)
+    ensures result.scheduled == fee_model(s, u as int, c as int)
     ensures result.scheduled == result.collected + result.waived
-    ensures result.waived <= s.tiers[tier_model(s, u)].waive_cap;
+    ensures result.waived <= s.tiers[tier_model(s, u as int)].waive_cap
+    ensures result.waived == result.scheduled
+        || result.waived == s.tiers[tier_model(s, u as int)].waive_cap;
+
+/// Read the scheduled, collected and waived amounts without exposing writable fields.
+pub fn amounts(c: &Charge) -> (u128, u128, u128)
+    ensures result.0 == c.scheduled && result.1 == c.collected && result.2 == c.waived;
+
+example amounts(Charge { scheduled: 9, collected: 7, waived: 2 }) == (9, 7, 2);
+example amounts(Charge { scheduled: 9, collected: 7, waived: 2 }) != (9, 8, 1);
 
 example new(
     10,
@@ -170,4 +180,4 @@ example charge(
     },
     8,
     5,
-) != Charge { scheduled: 9, collected: 9, waived: 2 };
+) != Charge { scheduled: 9, collected: 5, waived: 4 };

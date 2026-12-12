@@ -88,6 +88,28 @@ alphabet and never copies any other source text.
 | a binder renamed on a collision (below), *n* from 0 per declaration | `z<n>` |
 | synthetic `let` of a match scrutinee or of a bounded-quantifier endpoint in a recursive spec function, *N* from 0 in emission preorder (§7) | `m<N>` |
 
+**Synthetic types (rules version 2).** Instances, anonymous tuples, function types,
+closures and the private structure `{fields#S}` underlying a struct invariant use
+the following encoding. Replace the type component `<S>` with `0` followed by two
+lowercase hexadecimal digits for each byte of its canonical Core name (ch. 03 §6.1),
+in order.
+The module component is unchanged. Use the same component in declarations, references
+and the `tag_` and `field_` helpers. For example, the type component of `Result<u64,u8>`
+is `0526573756c743c7536342c75383e`. This encoding is reversible and no source
+identifier starts with a digit. An ordinary nominal type retains its source spelling.
+Tuple and tuple-struct fields are the consecutive decimal positions from zero, without
+leading zeroes, and generate `f_0`, `f_1`, and so on. All other fields must satisfy
+the source identifier rule.
+
+**Qualified and generic spec functions (rules version 2).** Encode a trait
+member such as `<main::Key as main::Ranked>::le`, a concrete instance such
+as `count<key::Key>`, or an inherent view such as `main::Key::view` or
+`main::Pair<u8,bool>::view` with the same leading `0` and lowercase
+hexadecimal byte pairs in the spec function component. Keep the module component
+and ordinary source identifiers unchanged, including a free function named
+`view`. An inherent view requires a module-qualified nominal owner and the
+exact suffix `::view`. Declarations, calls and generated proofs use the same spelling.
+
 **Injectivity.** In every class that embeds a source identifier, all numeric fields come
 before the first underscore and the identifier is everything after it: `x<k>_…` and
 `x<k>s<d>_…` are told apart by whether an `s` precedes the underscore, `b<b>_…` likewise

@@ -32,7 +32,8 @@ def render (c : Cert) : Bytes := (obj (
   [member "base" (hashString c.base)] ++
   optional "components" (fun s => quoted (selectorName s)) c.parts ++
   optional "cuts" (fun n => toString n.toNat) c.cuts ++
-  [member "goal" (hashString c.goal),member "id" (quoted c.id),member "profile" (quoted c.profile)] ++
+  [member "goal" (hashString c.goal),member "id" (quoted c.id)] ++
+  (if c.prepared then [member "prepared" "true"] else []) ++ [member "profile" (quoted c.profile)] ++
   optional "steps" stepJSON c.steps ++
   [member "translation" (quoted (selectorName c.translation)),
    member "weights" (array (c.weights.map (fun row => array (row.map (fun n => toString n.toNat)))))])).toUTF8.toList

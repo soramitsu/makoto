@@ -164,7 +164,7 @@ impl Release {
 
 /// Release in `root` and return the files of the immutable generation.
 fn release(root: &Path, args: &[&str]) -> Release {
-    let result = run(root, &[&["build", "--release"], args].concat());
+    let result = run(root, &[&["build", "--release", "--unreviewed"], args].concat());
     let statuses = statuses(&result);
     let record = ok(result, "release");
     let generation = PathBuf::from(record["generation"].as_str().unwrap());
@@ -173,7 +173,7 @@ fn release(root: &Path, args: &[&str]) -> Release {
 }
 
 fn verify(dir: &Path, release: &Release, extra: &[&str]) -> Run {
-    let args = [&["verify", release.ofuda.to_str().unwrap(), release.artifact.to_str().unwrap()], extra].concat();
+    let args = [&["verify", "--unreviewed", release.ofuda.to_str().unwrap(), release.artifact.to_str().unwrap()], extra].concat();
     run(dir, &args)
 }
 

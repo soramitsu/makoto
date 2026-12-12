@@ -5,9 +5,11 @@
 //! `spec.rs` (lane L3's file) calls these from one-line arms. A specification `match` arm
 //! lowers to one flat `SpecPattern` (`Bind` for enums, `Some`/`None` for `Option`); the
 //! irrefutable sub-patterns under it (tuple and struct destructuring, bindings, `_`) become
-//! `Let`s of field projections around the arm body. A refutable pattern nested under a
-//! variant, a range or an or-pattern is refused for now ("not yet supported by this 0.2
-//! front end").
+//! `Let`s of field projections around the arm body. More complex matches use the same
+//! constructor partitions as exhaustiveness checking to emit nested flat matches.
+
+mod collections;
+mod decision;
 
 use crate::body::{ItemCx, ValueDef, Var, R};
 use crate::codes;
@@ -22,17 +24,38 @@ fn sp(kind: SpecKind, ty: Ty, span: Span) -> Spec {
 }
 
 impl<'e, 'a> ItemCx<'e, 'a> {
-    /// `e@`: the sequence view of an array or slice.
+    fn view_method(&mut self, t: &Ty) -> Option<usize> {
+        let (Ty::Struct(id) | Ty::Enum(id)) = self.env.strip(t) else { return None };
+        self.env.views.get(&id).copied()
+    }
+
+    /// A declared view calls the checked spec function on the value. Built-in
+    /// sequence views retain their representation in Core.
     pub(crate) fn spec_view(&mut self, x: &ast::Expr, span: Span, m: SMode) -> R<Spec> {
         let b = self.spec(x, None, m)?;
+        if let Some(idx) = self.view_method(&b.ty) {
+            if !self.env.check_access(self.cx, crate::env::Def::SpecFn(idx), span) {
+                return Err(());
+            }
+            if !m.calls_ok {
+                self.err(codes::BAD_REFINEMENT, span, "a view call is not allowed in this predicate");
+                return Err(());
+            }
+            let sig = self.env.force_spec_sig(idx)?;
+            let receiver = self.spec_coerce(b, &sig.params[0].2, span)?;
+            return Ok(sp(SpecKind::Call(self.env.spec_id(idx), vec![receiver]), sig.ret, span));
+        }
         self.as_seq(b, span)
     }
 
     /// The type of `e@`, if it can be synthesised.
     pub(crate) fn synth_view(&mut self, x: &ast::Expr) -> Option<Ty> {
         match self.spec_synth(x)? {
-            Ty::Array(t, _) | Ty::Slice(t) | Ty::Seq(t) => Some(Ty::Seq(t)),
-            _ => None,
+            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Seq(t) => Some(Ty::Seq(t)),
+            t => {
+                let idx = self.view_method(&t)?;
+                self.env.force_spec_sig(idx).ok().map(|s| s.ret)
+            }
         }
     }
 
@@ -71,14 +94,14 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     /// `t.k` in a specification.
     pub(crate) fn spec_tuple_field(&mut self, base: &ast::Expr, index: u32, index_span: Span, m: SMode) -> R<Spec> {
         let b = self.spec(base, None, m)?;
-        let (k, t) = self.tuple_field_proj(&b.ty.clone(), index, index_span)?;
+        let (k, t) = self.tuple_field_proj(b.ty.spec_field_base(), index, index_span)?;
         Ok(sp(SpecKind::Field(Box::new(b), k), t, index_span))
     }
 
     /// The type of `t.k`, if it can be synthesised.
     pub(crate) fn synth_tuple_field(&mut self, base: &ast::Expr, index: u32) -> Option<Ty> {
-        match self.spec_synth(base)? {
-            Ty::Struct(id) => self.env.struct_fields(id).into_iter().find(|f| f.name == index.to_string()).map(|f| f.ty),
+        match self.spec_synth(base)?.spec_field_base() {
+            Ty::Struct(id) => self.env.struct_fields(*id).into_iter().find(|f| f.name == index.to_string()).map(|f| f.ty),
             _ => None,
         }
     }
@@ -98,11 +121,9 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         match def {
             Ok(ValueDef::Variant(id, k)) => Some(self.spec_variant(id, k, c, span, m)),
             Ok(ValueDef::Type(idx)) => Some(match self.env.type_of_def(idx, c.callee.span) {
-                Ok(Ty::Struct(id)) => {
-                    let tys: Vec<Ty> = self.env.struct_fields(id).into_iter().map(|f| f.ty).collect();
-                    let name = self.env.type_name(id);
+                Ok(Ty::Struct(id)) => self.tuple_struct_signature(id, c, span).and_then(|(name, tys)| {
                     self.spec_args(&name, &c.args, &tys, span, m).map(|args| sp(SpecKind::Struct(id, args), Ty::Struct(id), span))
-                }
+                }),
                 Ok(t) => {
                     let ts = self.env.ty_str(&t);
                     self.err(codes::WRONG_KIND, c.callee.span, format!("`{ts}` is not a function or a tuple struct"));
@@ -182,8 +203,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
     }
 
-    /// A specification `match` (0.2 profile): exhaustive, every arm flat at the top with
-    /// irrefutable sub-patterns.
+    /// A specification `match` (0.2 profile).
     pub(crate) fn spec_match_02(&mut self, mm: &ast::MatchExpr, hint: Option<&Ty>, span: Span, m: SMode) -> R<Spec> {
         let s = self.spec(&mm.scrutinee, None, m)?;
         let pats: Vec<&ast::Pattern> = mm.arms.iter().map(|a| &a.pattern).collect();
@@ -191,9 +211,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         let pts = check_match(self.env, cx, &s.ty, &pats, span, false)?;
         // A scrutinee that an arm destructures is named once, so that the projections do not
         // repeat it.
-        let named = pts.iter().any(|p| matches!(p, Pt::Bind { .. } | Pt::Fields(_)));
+        let nested = pts.iter().any(decision::needs_tree)
+            || !matches!(self.env.strip(&s.ty), Ty::Enum(_) | Ty::Option(_) | Ty::Int(_) | Ty::MathInt | Ty::MathNat | Ty::Bool);
+        let named = nested || pts.iter().any(|p| matches!(p, Pt::Bind { .. } | Pt::Fields(_)));
         let (scrut_b, scrut) = if named {
-            let b = self.binder("match#", s.ty.clone());
+            let b = self.binder("scrutinee", s.ty.clone());
             let v = sp(SpecKind::Bound(b.id), s.ty.clone(), mm.scrutinee.span);
             (Some((b, s.clone())), v)
         } else {
@@ -216,6 +238,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 found.unwrap_or(Ty::MathInt)
             }
         };
+        if nested {
+            let body = decision::lower(self, mm, pts, scrut, &t, span, m)?;
+            return Ok(wrap_lets(scrut_b.into_iter().collect(), body));
+        }
         let mut arms = Vec::new();
         let mut ok = true;
         for ((a, p), ap) in mm.arms.iter().zip(&pts).zip(&pats) {
@@ -320,7 +346,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 Ok(b)
             }
             Pt::Fields(_) | Pt::Wild => {
-                let b = self.binder("field#", t.clone());
+                let b = self.binder("payload", t.clone());
                 let whole = sp(SpecKind::Bound(b.id), t.clone(), span);
                 self.destructure(whole, f, lets, span)?;
                 Ok(b)
@@ -333,6 +359,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     fn destructure(&mut self, v: Spec, p: &Pt, lets: &mut Vec<(Binder, Spec)>, span: Span) -> R<()> {
         match p {
             Pt::Wild => Ok(()),
+            Pt::Or(_) if p.irrefutable() && !p.binds() => Ok(()),
             Pt::Bind { name, .. } => {
                 let b = self.binder(&name.name, v.ty.clone());
                 self.bind(&name.name, Var::Bound(b.id, v.ty.clone()));

@@ -525,6 +525,7 @@ TypeDef   :  Struct { name, fields, copy, linear?, origin?, span }
            | Refine { name, base: Ty, pred: Spec, span }    -- base may now be an aggregate (§6.3)
 
 Func      += partial?                          -- default false
+           , trait_contract?: { requires: [Clause], ensures: [Clause] }
 Effect    := Io | Alloc | Fs | Net | Time | Rand | Env | Thread     -- declaration order is the sort order
 Intrinsic += Host(HostOp) | Heap(HeapOp) | Sync(SyncOp)
 
@@ -538,6 +539,7 @@ StmtKind  += Break    { depth: u32 }
 
 Rvalue    += Tag(Place)                        -- result type u32
            | Unbox(Operand)                    -- operand: Move of a Box<T> local; result T
+           | Unpack(Operand)                   -- Move of a single-field linear struct
            | Variant { ty, index, fields?: [Operand] }   -- fields absent when empty
 
 Pattern   += Bind { variant: u32, binds: [LocalId?] }    -- on an owned or Copy enum or Option scrutinee
@@ -658,6 +660,13 @@ canonical name among instances of one declaration.
   argument followed by `args`, then releases the mutex. `callee` is total, its first
   parameter is `RefMut` of type `T`, and its effects ⊆ {`alloc`}. The statement's
   effects are the callee's plus `thread`.
+- **Trait methods.** When an implementation states its own contract, its ordinary
+  clauses describe the body and `trait_contract` records the specialised declaration
+  in the same parameter order. Both contracts use the same local ids. Ukehi checks
+  definedness separately and generates the refinement goals of ch. 04 §9.6.
+  The body may assume only its own preconditions. An implementation that inherits
+  the declaration stores it as the ordinary contract. The optional field is absent
+  in that case, on intrinsics and in rules version 1.
 - **Partial.** `Func.partial` marks a `partial fn`. A function that is not partial calls
   no partial function. A partial function needs no `decreases` on its loops or
   self-calls, and §3's rule that every `While` has a non-empty `decreases` is relaxed for
@@ -728,6 +737,10 @@ identifier. There are still no addresses visible to the program.
   elements.
 - `Drop` sets the place to ⊥. Releasing storage is not observable.
 - `Unbox(Move b)` yields the payload of `b` and sets `b` to ⊥.
+- `Unpack(Move s)` yields field 0 and sets `s` to ⊥. The validator requires a
+  whole owned local of a struct declared linear, exactly one field and a destination
+  with that field's type. The symbolic value is the same projection as reading
+  field 0 before the move. Any ownership of the field transfers to the destination.
 - `Break` and `Continue` produce the outcomes *break(d)* and *continue(d)*, which propagate
   outwards through blocks until the `While` at depth `d`. That `While` completes normally
   on *break*. On *continue* it runs its head again.

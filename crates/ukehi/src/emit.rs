@@ -212,7 +212,7 @@ fn emit_bundle(p: &Program, obs: &Obligations, prelude: &Digest, jobs: usize) ->
     Ok(LeanBundle {
         defs,
         goals,
-        names: NameMap { globals: globals(p), goals: goal_names.clone() },
+        names: NameMap { globals: globals(p).map_err(|d| vec![d])?, goals: goal_names.clone() },
         goal_names,
         prelude_digest: *prelude,
         definitions_digest: definitions,
@@ -242,20 +242,25 @@ fn render_goal(rules: Rules, n: usize, o: &Obligation, prelude: &Digest, definit
     })
 }
 
-fn globals(p: &Program) -> Vec<(String, String)> {
+fn globals(p: &Program) -> names::R<Vec<(String, String)>> {
     let mut out = Vec::new();
     let ok = |s: &str| names::is_ident(s);
     for t in &p.types {
         match t {
-            TypeDef::Struct(s) if ok(&s.name.module) && ok(&s.name.name) => {
-                let base = format!("MakotoPkg.m_{}.T_{}", s.name.module, s.name.name);
+            TypeDef::Struct(s) => {
+                let module = names::ident(&s.name.module, "module", s.span)?;
+                let name = names::type_component(&s.name.name, s.origin, s.span)?;
+                let base = format!("MakotoPkg.m_{module}.T_{name}");
                 out.push((base.clone(), s.name.to_string()));
-                for f in s.fields.iter().filter(|f| ok(&f.name)) {
-                    out.push((format!("{base}.f_{}", f.name), format!("{}.{}", s.name, f.name)));
+                for (i, f) in s.fields.iter().enumerate() {
+                    let field = names::field_component(s, i, s.span)?;
+                    out.push((format!("{base}.f_{field}"), format!("{}.{}", s.name, f.name)));
                 }
             }
-            TypeDef::Enum(e) if ok(&e.name.module) && ok(&e.name.name) => {
-                let base = format!("MakotoPkg.m_{}.T_{}", e.name.module, e.name.name);
+            TypeDef::Enum(e) => {
+                let module = names::ident(&e.name.module, "module", e.span)?;
+                let name = names::type_component(&e.name.name, e.origin, e.span)?;
+                let base = format!("MakotoPkg.m_{module}.T_{name}");
                 out.push((base.clone(), e.name.to_string()));
                 for v in e.variants.iter().filter(|v| ok(v)) {
                     out.push((format!("{base}.v_{v}"), format!("{}::{v}", e.name)));
@@ -265,11 +270,12 @@ fn globals(p: &Program) -> Vec<(String, String)> {
         }
     }
     for sf in &p.spec_fns {
-        if ok(&sf.name.module) && ok(&sf.name.name) {
-            out.push((format!("MakotoPkg.m_{}.sf_{}", sf.name.module, sf.name.name), sf.name.to_string()));
+        if ok(&sf.name.module) {
+            let name = names::spec_component(&sf.name.name, sf.span)?;
+            out.push((format!("MakotoPkg.m_{}.sf_{name}", sf.name.module), sf.name.to_string()));
         }
     }
-    out
+    Ok(out)
 }
 
 /// The text of one goal as it appears in `Goals.lean` (for reports).

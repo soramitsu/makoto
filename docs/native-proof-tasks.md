@@ -11,6 +11,1356 @@ after native replay. For this profile, Lean checks the entire regenerated packag
 when the embedded checker cannot admit its definitions. The ARM64 instruction and
 refinement proofs in `formal/native` have their own Lean dependencies.
 
+## Services profile 0.2
+
+The services compiler on Apple ARM64 accepts explicit Makoto 0.2.0 manifests with
+`makoto-linear/4`. Rules 2 regenerate the goal, including each guarded host write,
+before the verifier checks serialized evidence. The existing 0.1 manifests keep
+rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
+and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
+
+### Local results on 2026-12-12
+
+The baseline qualification used frozen build `c47c8ceb…c8ea469` on Apple ARM64.
+The driver version is 0.1.0. The manifest and proof rules identify the language
+profile. Each qualification used one immutable executable from its first
+release through independent verification and a clean locked rebuild. Earlier
+measurements used `1c00b529…69c0eaa` and baseline `d5507daa…0d52ee9`.
+On frozen build `318c3868…a656ce`, every ordered obligation ID, class, goal
+digest and replay result matched this baseline for the original seven examples (317), the
+unpatched Norito catalog (2,804), `fees` (151), `split` (394) and
+`settlement` (6). Repeats on `7eaf3295…2a50ae36` and `90f413ad…e41b7706`
+matched all 3,672 entries by ordered ID, class, goal digest and replay result,
+including 2,804/2,804 in Norito. Build `90f413ad…e41b7706` also replayed
+all 142 `echo` goals. Their IDs, classes and goal digests matched the
+signed server release `4d031751…f42a7d4` in order.
+The catalog release export below has a different source tree.
+
+On build `b9f1a053dec720f45cf1e170f0a53da34fe30df847558af598437a49191ca1b8`
+the original fixtures and pinned Norito again matched all 3,121 IDs,
+classes, digests and replay results in order. Both S2-22 checks and
+all ten Core controls passed. All 53 source fixtures passed, including
+the host checks. The warning-denied workspace build and
+all 418 enabled Kamotsu library tests passed. Seven maintainer tests
+were ignored in that run. The embedded checker regenerated the audited
+53,016-byte Core. The interpreter ran the 47 arithmetic and matrix
+cases and refused both resource-limit controls. This focused check
+does not establish the full independent audit of the combined toolchain.
+After the collection traversal change, a separate warning-denied build
+`74a5f17bb89775f16db03704061e01a458d64cc347755a29f7e51fa45dd43f46`
+again matched all 317 original and 2,804 pinned Norito obligations by
+ordered ID, class, goal digest and replay result.
+The 48 commands in the first source check group of
+[`check.sh`](../formal/lean/audit/NativeProof/check.sh) passed on a
+subsequent frozen checkout. This includes the source projection, emitted
+countdown and measure checks, the 300-input certificate audit and the
+ground evaluation controls. Run `bash formal/lean/audit/NativeProof/check.sh`
+for that group and the remaining independent checks. The later Lean and
+release stages still need a complete run together on one frozen revision.
+
+| Package | Source obligations replayed | Release evidence or first blocker |
+| --- | ---: | --- |
+| Original seven 0.1 examples | 317/317 | All ordered IDs and statuses matched the previous compiler. Independent verification and locked executable rebuilds passed. |
+| Signed Norito at the revisions in `libraries/sources.toml` | 2,804/2,804 | All ordered IDs and statuses matched. Both historical release suites also passed with their own SHA-2 revisions, covering 2,747 and 2,804 goals respectively. |
+| [fees](../examples/0.2/fees) | 151/151 | The expanded per-charge waiver fixture passed interpreted and sanitized native tests. A clean locked rebuild reproduced 154 files including the lock. The earlier 139-goal fixture reproduced 142 files. Computing the product in `u64` reopened the overflow goal. |
+| [settlement](../examples/0.2/settlement) | 6/6 | A clean locked rebuild reproduced nine files. An off-by-one assertion blocked release. The verifier rejected zeroed weights even after the certificate and evidence digests were recomputed. |
+| [split](../examples/0.2/split) | 394/394 | Previously 235/252. All 170 previously proved obligations among 176 retained IDs still replay. A fresh locked rebuild matched 396 release files and the lock. All 16 seeds, native tests, ASan and TSan passed. Extending the first loan by one reopened the disjointness goal. |
+| [echo](../examples/0.2/echo) | 142/142 | Both the local rehearsal and the signed protocol passed on Apple ARM64, including independent verification, loopback and a byte-identical locked rebuild. |
+| [router](../examples/0.2/router) | 101/101 | Verified with Lean hidden on Apple ARM64. A locked rebuild reproduced the lock and all release files. Allowing status zero reopened only the handler postcondition. |
+| [amount](../examples/0.2/amount) | 502/502 | With Lean hidden, verification replayed every witness independently. The locked rebuild reproduced the lock and all 504 release files. |
+| [sorted](../examples/0.2/sorted) | 907/907 | Independent verification replayed the original records and the locked rebuild reproduced the executable, lock, Ofuda and all evidence. |
+| [kvstore](../examples/0.2/kvstore) | Partial coverage | The [owned-value report](#owned-values-in-kvstore) lists open goals and definition admission for recursive replay. |
+
+Build `002da40acd07a6804d214c6a0b7b8e35acf7070f61f5ed757dcca9c860082bc2`
+verified six of the seven 0.2 acceptance packages together on Apple
+ARM64. All 2,197 obligations replayed. The extra `settlement` control
+raised the total to 2,203. Every release had an empty assumption ledger
+and a byte-identical clean locked rebuild including the lock. `echo`
+used the threaded `cc-macos-arm64/2` recipe with partial termination for
+`main::main`. The others used `cc-macos-arm64/1`. The releases were
+local `--unreviewed` rehearsals at S0. They confer no review approval.
+
+In a separate [signed rehearsal](specification-review.md#enforce-signed-review-on-release-and-verification),
+the same compiler built all six acceptance packages with Lean hidden.
+Temporary Ed25519 keys exercised the protocol without human approval.
+Each release passed two independent verifications with the cache disabled,
+one before and one after a clean locked rebuild. All 2,215 files matched,
+including the locks, executables, Ofudas and 2,197 witnesses. The ledgers
+and per-goal axiom lists were empty. Each unsigned build and unsigned
+verification failed with O0915. Appending a byte to any executable
+failed verification with K0403. The interpreter and sanitized native
+runs agreed on 17 tests and 58 examples. The released `echo` binary
+also served two overlapping clients in reverse order of completion.
+Adding the eight-goal `gate` fixture to this signed set gave 2,205
+certificates. The Rust and Lean readers accepted all of them and agreed
+on 312 controls. The wire audit matched each certificate to its Ofuda
+entry and passed 460 controls.
+
+The cache-disabled coverage reports matched all 2,203 released
+obligations by ordered ID, class, statement digest and replay verdict.
+Adding the original seven examples and pinned Norito gave 5,324
+entries. Every entry matched its previous successful build, including
+the 907-goal version of `sorted`. The two typed readers accepted all
+2,203 certificates and agreed on 312 controls. The wire audit passed
+460 controls. On each of the seven verified packages the verifier
+rejected a rehashed all-zero weight vector with K0402 and an edited
+executable with K0403. The [record case rule](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
+counts each new branch guard against its 96-fact limit before checking
+for contradictions. The 22 focused translator and replay tests passed. Both signed Norito
+revisions passed release, independent verification, locked rebuild and
+mutation tests on the same compiler.
+
+All 29 enabled services acceptance tests passed. The 75 additional
+integration checks covered ten Core controls, two compatibility checks,
+eight release tests, two native argument checks and 53 soundness tests.
+The 0.1 reader was `d5507daa…0d52ee9`. The initial workspace library
+run still expected 14 sorting examples. The frontend test now checks
+all 16 and requires both a permitted and a forbidden result for
+`Key::clone`. Running `cargo test --locked --offline --workspace --lib`
+again passed 1,085 tests with nine ignored. The full workspace integration
+suite remains a separate gate.
+
+Run the qualification on disposable copies with sibling dependencies
+in place. Use an empty evidence cache for the first release, move
+`target` aside before the locked build and compare every released file
+and the lock. Use the independent readers on the resulting archives.
+
+```sh
+cargo test --locked --offline -p kamotsu --lib -- native_proof::lower::tests record_cases constructor_equality record_sequences record_specialization
+python3.12 -B scripts/check-services-cache.py --tool target/release/kamotsu --jobs 3
+python3.12 -B formal/lean/audit/NativeProof/evidence_wire.py --controls --ofuda "$OFUDA"
+python3.12 -B formal/lean/audit/NativeProof/evidence_read.py --ofuda "$OFUDA"
+```
+
+The waiver test distinguishes scheduled fees from collected amounts. Charging once collected
+seven units, while splitting the same usage collected three. Claiming those
+amounts were equal left the assertion open and blocked release.
+
+The split proofs now derive count preservation through updates, swaps,
+concatenation and reassembly. For `split::merge`, three preconditions
+(`s7.precondition.2`, `s7.precondition.3` and `s8.precondition.2`) used the
+[contiguous write-back rule](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02).
+The two `sorted_join` premises and the `counts_joined` premise are proved with
+the original slice lengths and cut. A gap, uncovered endpoint or overlap cannot
+establish this partition. The focused tests also require rejection of a false
+projection, zero weights, a missing preparation flag and a changed profile.
+The interpreter checked 175 valid short-array cuts against a sorted multiset oracle.
+
+The [specification review workload](specification-review.md) makes two disposable
+transfer edits. The implementation edit alone fails. Editing the contract too
+leaves 28/28 proved but changes 24 goal digests. The original pin refuses this
+candidate and compatibility reports the differing outcome. Both the original
+and the coordinated edit failed ordinary unsigned release and verification
+with O0915. Both passed the explicit `--unreviewed` rehearsal. The detached
+signatures cover the reviewed subject independently of the Ofuda. The tests use
+temporary keys to check signature handling. They confer no human approval.
+
+The [echo trace theorem](../formal/lean/audit/NativeProof/EchoTrace.lean)
+proves ordered transmission through the last LF on clean EOF, independence
+from read and write segmentation, and a prefix property on partial traces.
+The [host decoder](../formal/lean/audit/NativeProof/EchoHost.lean) checks
+handles, buffer windows, byte counts and EOF. The [loopback audit](../formal/lean/audit/NativeProof/echo_host.py)
+used the real C network runtime and an independent TCP peer. Lean checked two
+observed executions and rejected 18 altered records. The [interpreter
+tests](../crates/kamotsu/tests/services_acceptance/echo_trace.rs) separately
+exercise the package's frame function. The [handler audit](#echo-on-apple-arm64)
+also derives the buffer offsets and lengths by interpreting the handler's
+Core instructions and compares the peer bytes with a verified executable.
+The compiled call audit checks two overlapping connections against the
+generated C and runtime component identities in the signed release.
+A proof that every compiled server execution supplies such a trace is open.
+
+The [splice selector](../formal/lean/audit/NativeProof/SpliceSelection.lean)
+derives the four subrange equations from original facts in the typed model.
+Lean and `leanchecker` checked the seven guards lifted from the Rust recognizer.
+Run these commands in `formal/lean` after building the audit modules.
+
+```sh
+python3 -B audit/NativeProof/splice_selection.py --mutations
+lake env python3 -B audit/NativeProof/echo_host.py
+```
+
+The [service statement audit](../formal/lean/audit/NativeProof/service_sources.py)
+checks the original Ukehi propositions under the definitions of a verified
+release. In `split`, Lean proved all 28 bounds-selected statements and all
+three adjacent write-back statements. Two statements use both mechanisms,
+so these checks cover 29 distinct obligations. They include both `sorted_join`
+premises and the `counts_joined` premise. None of the three proofs uses the
+Rust rewrite. Lean also proved all 62 bounds-selected statements in `fees`
+and the one in `settlement`. On build `318c3868…a656ce` this covered 92
+distinct statements across the three fixtures. For the signed `echo` release
+on build `0fd83c90…4cad111`, the verifier confirmed review with the test
+key. Lean and `leanchecker` proved its six bounds-selected propositions,
+including the postcondition of `echo::record`. In total this covers 98
+distinct statements. The audit refused 20 altered receipts with recomputed
+evidence digests. The remaining proof families
+and the translation of Core to the original propositions are separate
+obligations.
+
+From `formal/lean`, use the package that produced the release and its matching
+verifier and library test executable. For `split`, `fees` and `settlement`
+the first invocation uses local verification without a review claim.
+The second invocation requires a signed verification receipt. Use it for
+`echo` with an operator policy permitting the required capabilities and
+partial functions and identifying the reviewer.
+
+```sh
+python3.11 -B audit/NativeProof/service_sources.py --mutations \
+  --package "$PACKAGE" --ofuda "$OFUDA" --verifier "$KAMOTSU" --harness "$HARNESS"
+python3.11 -B audit/NativeProof/service_sources.py --mutations \
+  --package "$PACKAGE" --ofuda "$OFUDA" --verifier "$KAMOTSU" --harness "$HARNESS" \
+  --policy "$POLICY" --reviews "$REVIEWS"
+```
+
+For the source comparison, archive each of `norito`, `sha2` and `simdutf8` at its pinned revision
+into sibling directories. Run the two compilers on the same packages and compare
+the ordered `(id, replayed)` pairs in the `proof-coverage` records. The historical
+tests additionally need Git objects for Norito `5d44e692`, SHA-2 `c73c4b95` and
+SHA-2 `cd075577`. Single-revision checkouts may lack them. The current catalog
+pin `234a3df9` exports `sha2::compress` without positive and negative examples.
+Its 2,804 proof replays passed, but release correctly refused O0913 and O0914.
+Both historical SHA-2 combinations passed independent verification, locked
+rebuilds and mutation checks. The [independent Lean audit](native-proof-soundness.md#independent-proofs-of-the-signed-bounds-statements)
+also proved all 365 and 368 original bounds-selected propositions respectively.
+This closes the archive-specific statement checks. The general range inference
+and its connection to Core remain trusted.
+
+The [SHA-2 example patch](../libraries/patches/sha2-234a3df9-examples.patch)
+adds a known-answer compression of the padded empty input and excludes a
+one-bit change. In disposable copies of the three catalog exports, applying
+only this patch to SHA-2 gave 661/661 for SHA-2 and 2,810/2,810 for Norito.
+Changing either example's expectation separately reopened its proof. Release,
+independent verification and a locked rebuild passed on this changed source.
+Its Ofuda is distinct from the 2,804-goal pin. The catalog now pins the
+patch and resulting SHA-256 separately from the upstream revision. No
+external repository was changed. Set `EXPORTS` to a new directory and run
+this rehearsal, or provide the [operator policy and signatures](specification-review.md)
+for a reviewed release.
+
+```sh
+python3.11 -B libraries/checkout.py --export-release norito "$EXPORTS"
+pkg="$EXPORTS/norito"
+target/release/kamotsu --package "$pkg" proof-coverage
+target/release/kamotsu --package "$pkg" build --release --unreviewed --native-proofs
+target/release/kamotsu --package "$pkg" verify --unreviewed "$pkg/target/release/norito.ofuda" "$pkg/target/release/norito"
+target/release/kamotsu --package "$pkg" build --release --unreviewed --locked
+```
+
+On Apple ARM64, frozen build `318c3868…a656ce` also verified the export
+under an operator policy with a temporary test key. Both independent
+verification runs accepted Ofuda `866978a9…8c35ee`. The clean locked
+rebuild reproduced all 2,813 files, including the lock. The test signature
+exercises the review protocol and supplies no human approval.
+Lean independently proved all 370 bounds-selected statements under this
+export's definitions. Seven changed inventories or receipts were refused.
+The strengthened quotient claim was false at 128. Use the same
+[bounds audit command](native-proof-soundness.md#independent-proofs-of-the-signed-bounds-statements)
+as for the historical releases, with this export's own Ofuda and compiler.
+
+All ten Core fixture tests passed. Of the 49 source soundness tests, 30 passed
+in the default run and three more passed separately with Apple host tools. These
+counts include inventory checks. The 16 pending tests on that build included trait, closure,
+fallible collection, locking, host and cryptographic contracts. The Apple release
+gate passed all eight tests. Its runtime recipe excludes external TLS, crypto
+and BLS archives. For later Linux results see [Linux services](#linux-services).
+
+The frozen workspace run passed 1,821 tests, failed two and skipped 149.
+The binary stream test hit its 20-second timeout under load. All seven active
+tests in that suite passed when rerun sequentially. A release relocation test
+compared `/tmp` with its resolved path `/private/tmp`. Resolving the test's
+control directory before comparison fixed it. All 41 tests in that suite
+then passed. The X-1 Rust caller linked and ran with both export names.
+The old compiler refused to produce the Norito string header under the
+example policy for `sha2::compress` (`O0913` and `O0914`).
+
+### Frontend and runtime qualification
+
+On Apple ARM64, 132 frontend tests passed, including the closure and scoped
+task cases. Eight additional source tests passed with their original expected
+results (S2-08, 13a, 13b, 14, 19, 39, 41 and 42). The `echo` send-under-lock
+mutation raised E0702 at the edited line during both checking and release.
+A small mutex, spawn and join program replayed 2/2 goals and returned 17
+in both the interpreter and the native build.
+
+A later run with the allocation and sharing contracts passed 136 frontend
+tests and 39 validator tests. The interpreter exercised successful creation
+and both failure positions. The proofs for `Shared<Mutex<u8>>` and
+`Shared<Atomic<u8>>` carry unit values and disclose no mutable cell contents.
+
+| Fixture | Measurement | First remaining work |
+| --- | --- | --- |
+| `amount` | 2 tests and 16 interpreter examples passed. Build `b9f1a053…191ca1b8` replayed all 502 goals. | Local release and independent verification passed. Human review remains separate. |
+| `router` | 2 tests and 4 interpreter examples passed. Build `ec5400b8…ab6d12d4` replayed all 101 native goals. | No open source obligation. The compiler still supplies the record and sequence reductions. |
+| `echo` | Three tests and eight examples agreed between the interpreter and native code. Two successive shifts kept the next complete line and the unfinished tail. | The [loopback rehearsal](#echo-on-apple-arm64) passed. A general proof of ordered responses for all network traces remains open. |
+| `kvstore` | The [store test](#owned-values-in-kvstore) passed three tests, all 13 examples and each of 12 allocation failures in the interpreter. The [standalone table](../std/collections/tests/owned.mkt) passed all 15 failure positions. | Build `74a5f17b…5dd43f46` replayed 266/340. The 74 open goals include table and history refinements. Only the recursive measure of `kvstore::replay` remains unadmitted. |
+| `sorted` | [Both orders](#trait-contracts-and-instance-dispatch) compile. Build `24c041e5…127a352c` replayed 907/907. | No open proof. Three tests and 16 examples passed. The interpreter cannot enumerate every unbounded count quantifier. |
+
+On `b9f1a053…191ca1b8`, the expanded `amount` package reached 501/502.
+The last assertion now matches the parse result explicitly, checking
+both the `Ok` tag and the value 1250 and rejecting `Err`. This preserved
+all 502 IDs and classes. The assertion and two downstream statements
+changed digest. Only `main::parses_and_formats_canonically#s4.assert.1`
+changed status, bringing the count to 502/502. Requiring 1251 or
+requiring the error tag reopened that assertion in separate controls.
+The independent printer reconstructed all 502 released statements and
+matched every goal, evidence and base digest. The executable returned
+zero and reproduced the interpreter's five output lines, including the
+maximum amount and errors 2 and 4. The interpreter reported no undecided
+checks. Both tests and all 16 examples agreed with native runs at every
+scheduler seed from 0 through 15, under ASan and under TSan. Permitting
+a leading plus left four of 503 obligations open at the `parse` assertion
+`s51.assert.1` and postconditions `s73.postcondition.2`,
+`s81.postcondition.2` and `s84.postcondition.1`. The build refused release
+with K0301 and produced no release directory.
+
+The signed `amount` run used build `a80f363c…bc5116e7` and a temporary
+test key. Both independent verifications replayed all 502 witnesses.
+The executable agreed with the interpreter, and all 505 files matched
+after a clean locked rebuild. The two tests and 16 examples also passed
+with native sanitizers. The verifier refused unsigned verification and
+changed executable bytes with O0915 and K0403. The wire reader matched
+all 502 certificates, including 84 prepared ones, and passed 451 controls.
+
+A separate frozen source retained the direct payload equality
+`assert r == Ok(1250);` at that same site. On build
+`7afc788f238fbd922a30ba40617ae1281dfa4e299ef47a8928996ecb40400dac`,
+it replayed 502/502 with an empty assumption ledger, including
+`makoto-linear/4-constructor-equality/1` for that assertion. This run
+used the full digit prefix writer, suffix-preservation proof and the same
+public parser and formatter contracts. Ofuda
+`b790951f5721ac1b1c32226d7fb95ac952f7d9e7c2a3d721d669d1893410fd5a`
+verified with no proof search. A clean locked rebuild reproduced the
+lock, evidence and executable. Both typed readers matched 312 controls
+and all 502 proof objects. Rehashing evidence after changing its profile,
+dropping the preparation flag or zeroing its weights failed with K0402.
+Appending a byte to the executable failed with K0403. Native execution,
+ASan and TSan each agreed with the interpreter on 18/18 cases.
+
+To reproduce the direct equality result, use a disposable copy of
+`examples/0.2/amount` and change only the final explicit result match
+in `parses_and_formats_canonically` to the assertion above. Keep the two
+preceding proof assertions. A source change requires a fresh unlock
+and new receipts. For either spelling run the service commands below.
+The negative leading-plus edit now opens the run assertion and three
+return checks in `parse`, including the accept-set postcondition.
+The [acceptance test](../crates/kamotsu/tests/services_acceptance.rs)
+requires exactly those locations and release refusal. The
+[focused tests](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
+also check the wrong variant, changed payload, incomplete applications
+and omitted fields.
+
+For comparison, on the same optimized `7eaf3295…2a50ae36` compiler as the 240/298
+baseline, the intermediate amount fixture replayed 276/317. The prefix lemmas,
+digit and whole-unit bounds and the formatter capacity bound introduce
+new statements. The definitions digest changed, so a comparison by
+ordinal alone cannot show which source claims survived. Matching the
+corresponding sites gives 239 previously proved claims still proved,
+17 previously open claims now proved, 41 still open and all 20 new
+ones proved. One unnecessary cast and its former check disappeared.
+The open groups at that point were 26 postconditions, seven assertions, six lemma
+conclusions, `format#s20.precondition.1` and
+`integer_part#s6.invariant_preserved.3`. The
+[arithmetic regression](../crates/kamotsu/tests/amount_arithmetic.rs)
+includes the maximum value, both overflow boundaries and untouched
+output bytes.
+
+The same compiler replayed 474/504 on `sorted`. A proof split for
+coincident swap indices closed `count_swap_all#s0.assert.1` at both
+`u64` and `key::Key`. All 484 prior IDs survived in order, with 482
+unchanged statement digests. The other two changed claims and the 20
+new ones replayed. The first open goal was
+`sorted::count<key::Key>#d.termination.1`. The other families include
+sequence operations, nested quantifiers and branch limits.
+The [trait review rules](../crates/makoto-front/src/surface/review.rs)
+also let `review --write` export the checked interface of `sorted`.
+A differing implementation clause still blocks export. The exported
+digest binds the public dispatch choices and their logical dependencies.
+The review export and the source proof are separate checks.
+
+On build `b9f1a053…191ca1b8`, the same 504 IDs had the same classes
+and replay outcomes. The generic instance order and definition digest
+changed. All 504 goal digests therefore changed. The compiled observer
+exported byte-identical definitions and statements with one worker and
+with twelve. The independent identity check reproduced the ordered
+goal digests and replay base. The interpreter recorded 48 undecided
+checks across the three tests and 14 examples. The unbounded count
+quantifier lies outside its enumeration rules.
+
+For `sorted`, build
+`24c041e541d525148d2a788da2a7185aa931c395b43ea7de07d260e7127a352c`
+replayed 903/903 before release policy checks. The policy still required
+positive and negative examples for the derived `Key::clone` method
+(O0913 and O0914). The two added examples assert an exact copy of both
+fields and exclude a different minor key. All 903 IDs, classes and
+digests survived. All four additional checks replayed. With the cache
+disabled the full result was 907/907. Of the 739 earlier IDs, 627
+survived with the same class and 619 with the same digest. All 620
+previously proved retained IDs stayed proved and seven changed from
+open to proved. Another 112 IDs disappeared or moved when proof
+statements changed. The count alone cannot demonstrate correspondence.
+
+Five certificates use `makoto-linear/4-record-sequences/1`. They establish
+termination of counting, subrange length and indexing, and the two
+equations relating a prefix to an updated sequence. The record-count
+proof now proposes an ordinary guarded universal specialization.
+Two `makoto-linear/4-constructor-equality/1` proofs establish the exact
+hit and insertion point. The original comparison, order and multiset
+contracts are unchanged. [Appendix A3](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
+describes the rules. The [soundness audit](native-proof-soundness.md)
+states what remains trusted in Rust.
+
+The verifier regenerated 907 statements and accepted Ofuda
+`7d0f41c2b4478e30981202ac5183d0a01b570f83229b99d3f17a2b853bfd6d6a`
+without Lean, proof search or cached evidence. The native program printed
+3 and 1. A clean locked build matched all 909 release files and the lock.
+The typed readers agreed on 312 controls and accepted all 907 certificates.
+Making the comparator contract weaker reopens the equality guarantee
+and blocks the release. Removing the transitivity law raises E0431.
+
+On the optimized build `d17f9627…d342382a`, independent verification
+accepted all 907 goals. A locked rebuild matched every byte. All
+19 native cases agreed with the interpreter for seeds 0 to 15.
+Separate ASan and TSan runs passed. To repeat the seed sweep, run
+`cargo test --release --locked --offline -p kamotsu --test services_acceptance sorted_native_and_sanitized -- --ignored`.
+This build and `7afc788f…0400dac` each preserved all 3,121 ordered
+obligations of the original seven and pinned Norito by ID, class,
+goal digest and replay verdict.
+
+An earlier `sorted` run on `74a5f17b…5dd43f46` reached 722/739.
+Compared with the intermediate 489/517 report, 493 IDs survived, 24
+disappeared and 246 appeared. Of the retained IDs, 14 statements changed
+digest and ten switched from open to proved. None reopened. The first
+five open obligations concerned sequence operations on keys. Later goals
+included two `counts_to_same` lemmas with nested quantifiers, the hit and
+miss assertion and insertion sort's loop and call obligations. The
+interpreter still reported 48 undecided checks in the tests and examples.
+The entry point returned zero and printed 3 and 1, with 36 undecided
+checks. The observer's one-worker and twelve-worker output matched and
+the independent identity check reproduced all 739 goal digests and the
+replay base.
+
+The earlier router run used `makoto-linear/4` build
+`0fd83c90a68fc86d17263e952f7d7b8eebbadbc32524eecc201dab5db4cad111`.
+Two small controls reproduced independent failures on that build.
+Returning `Ok(v)` or `Err(v)` from `fn f(v: u8) -> Result<u8, u8>`
+left `ensures match result { Ok(x) => x == v, Err(_) => true, }` open in
+both cases. Matching an input `Result` and returning a byte passed all
+three goals. A length function proved `ensures result == v.len()` for
+both `&Vec<u8>` and `&[u8]`. Positive and negative examples with `[47, 120]`
+passed for the slice. Both vector examples failed only their
+well-formedness check, even when repeated with `[]` and adjusted lengths.
+All four router examples use vector literals. On build
+`7eaf3295…2a50ae36`, the same router Core produced 101 obligations.
+Comparing the two open ID lists, six example goals and
+`router::request#s4.postcondition.1` closed. No new open ID appeared.
+Build `770f05ca…2823aa15` then replayed 93/101 with unchanged ordered
+goal IDs and digests. The reached-match preparation closed
+`request#s9.postcondition.1`, `bytes#s10.postcondition.1`,
+`bytes#s13.postcondition.1`, `add#s13.postcondition.1` and
+`add#s17.postcondition.2`. No goal reopened. The first unresolved
+dispatch step is `router::dispatch#s2.invariant_preserved.2`.
+
+Build `ec5400b8880d609ccb8fd9dca37e2478523ad2d2520089b9ff6e0f7cab6d12d4`
+then replayed 101/101 against the unchanged router source. Every ordered
+ID, goal digest and class agreed with the 93/101 reports from
+`770f05ca…2823aa15` and `bbaacb4c…c465ea32`. Guarded data discharged
+`respond#s12.postcondition.4` and `add#s4.postcondition.1`.
+[Record cases](../kotowari/A3-native-linear.md) discharged both
+`add#s17` goals, dispatch preservation and handler return, the final
+`serve` implication and the unmatched-request assertion. No proof family
+remains open in this corpus. The direct regression exercises all eight
+through the new profile, including wrong-source and altered-evidence
+controls. The [soundness boundary](native-proof-soundness.md) includes
+the Rust preparation of every record case.
+
+Build `521aa5c34ac26e7d4533be913a031ec317b63a00fa2cfe67b75589d04dfb9551`
+also replayed 101/101. With Lean hidden the independent verifier accepted
+all 101 objects without a cache or search. A locked build from an empty
+target reproduced the release files and lock. The independent statement
+printer matched all 101 statements, goal digests, evidence digests and the
+replay base. The status-zero mutation left just the handler postcondition
+at `src/router.mkt:150` open and refused release with K0301. The interpreter
+and native builds agreed on both tests and all four examples for every
+scheduling seed from 0 through 15 and in the AddressSanitizer and
+ThreadSanitizer runs. The seven 0.1 fixtures and the pinned Norito
+package replayed all 3,121 obligations with unchanged ordered IDs,
+classes, digests and outcomes.
+
+On build `ec5400b8…ab6d12d4` with Lean hidden, independent verification
+replayed all 101 evidence objects without search or cache and rebuilt the
+native artifact. The assumption list was empty. A clean locked rebuild
+reproduced the lock, executable, Ofuda and evidence byte for byte.
+The two tests and four examples passed in the interpreter, native harness,
+ASan and TSan with no skips. The main program printed status/length pairs
+`200 2`, `418 12`, `404 0` and `404 0`. This was a local
+`--unreviewed` S0 rehearsal without a review signature or a machine-code
+proof. The Rust and Lean readers agreed on 256 controls and accepted the
+101 released objects. Rehashing evidence after changing the record profile,
+omitting the preparation flag or zeroing its weight still led to K0402.
+Changing the executable gave K0403. A handler contract permitting status
+zero left just the function-value coercion postcondition open. K0301
+prevented that release.
+
+The signed `router` run on frozen build `8777aa40…e5dadce0` used a
+temporary Ed25519 test key. Ordinary unsigned release and verification
+failed with O0915. Two independent verifications accepted Ofuda
+`ac19178b…`, and a changed executable failed with K0403. The program
+matched interpreter output and all 104 files matched after the clean
+locked rebuild. The two tests and four examples passed in both the
+interpreter and sanitized native run. The 101 ordered IDs, classes and digests matched
+`90f413ad…e41b7706`, where 20 goals remained open. The wire audit
+matched all 101 certificates including 22 prepared ones and passed 442
+controls. The key exercises the protocol without conveying human approval.
+
+Use an isolated package and one fixed compiler, with Lean off the path.
+
+```sh
+cargo test --locked --offline -p kamotsu --lib -- native_proof::lower::tests record_cases
+cargo test --locked --offline -p kamotsu --test services_acceptance -- router_proves_and_runs_without_lean router_rejects_a_status_zero_handler
+cargo test --locked --offline -p kamotsu --test services_acceptance -- amount_proves_and_runs_without_lean amount_rejects_a_leading_plus amount_checks_the_parse_result_tag_and_payload
+cargo test --locked --offline -p kamotsu --lib -- native_proof::lower::tests record_cases constructor_equality record_specialization record_sequences
+cargo test --locked --offline -p kamotsu --test services_acceptance -- sorted_proves_and_runs_without_lean sorted_rejects_a_weak_cmp sorted_rejects_a_missing_law
+cargo test --locked --offline -p kamotsu --test services_native_arguments --test amount_arithmetic
+kamotsu --package examples/0.2/amount proof-coverage
+kamotsu --package examples/0.2/sorted proof-coverage
+KAMOTSU=$(command -v kamotsu)
+work=$(mktemp -d)
+for pkg in amount router sorted; do
+  cp -R "examples/0.2/$pkg" "$work/$pkg"
+  (
+    cd "$work/$pkg"
+    export ELAN_HOME="$work/no-elan" PATH=/usr/bin:/bin
+    "$KAMOTSU" --message-format json proof-coverage > "$work/$pkg.jsonl"
+    "$KAMOTSU" check
+    "$KAMOTSU" test
+    "$KAMOTSU" build --release --unreviewed --native-proofs
+    "$KAMOTSU" verify --unreviewed --policy Kotowari.toml "target/release/$pkg.ofuda" "target/release/$pkg"
+    cp Kamotsu.lock "$work/$pkg-first.lock"
+    mv target "$work/$pkg-first"
+    "$KAMOTSU" build --release --unreviewed --locked
+    cmp Kamotsu.lock "$work/$pkg-first.lock"
+    diff -r "$work/$pkg-first/release" target/release
+    "$KAMOTSU" test --native --sanitize
+    for seed in $(seq 0 15); do
+      "$KAMOTSU" test --sched-seed "$seed"
+      "$KAMOTSU" test --native --sched-seed "$seed"
+    done
+  )
+done
+```
+
+Changing the length check in `amount::fraction` from `n > k + 3` to
+`n - k > 3` kept all 298 IDs in order and changed 21 goal digests.
+Only `amount::fraction#s7.overflow.1` changed status. It now replays and
+all 205 previously accepted goals stayed closed on the same compiler.
+Moving the public `AmountError::code` contract into a declaration-only
+`impl AmountError` in the spec file allowed `kamotsu review` to export a
+subject. Every ID and goal digest stayed identical in order across that
+move. Run the `inherent_method_review` test in `kamotsu --test reviews` and
+the `inherent_contracts` and `spec_examples` tests in `makoto-front --lib`.
+The [interpreter regression](../crates/kamotsu/tests/services_acceptance.rs)
+checks all seven tests and 28 examples across `amount`, `router` and `echo`
+including the absence of undecided runtime checks. It exercises the test
+functions without starting a listener.
+
+A guarded vector program replayed 2/2 goals. An allocation-only policy
+allowed an unreviewed release and verification, and its locked rebuild
+matched the executable and Ofuda. The [S2-10 control](#source-soundness-fixtures)
+also proves the bound inside the `Ok` arm. The opt-in [string package](../std/text) checks
+UTF-8 loans and reports allocation failure during creation and growth.
+
+For the X-1 Norito header baseline, `makotoc` 0.1 replayed 2,821/2,821
+obligations with the catalogue's SHA-2 example patch and emitted 1,865 bytes.
+The earlier SHA-2 revision `cd075577` yielded the identical header after
+2,815/2,815 replays. Its SHA-256 is
+`362f4d2ebc9c401583338e7ea3deea23ff8f8f15b152951ba5d59da8f2d1d16b`.
+The source directories matched `libraries/checkout.py --export-release norito`
+for all three libraries. The header test requires the three Git object stores
+and Python 3.11 or newer. Set `KAMOTSU_PYTHON` if `python3` is older.
+Build `6c845bf1…d56cc88` passed all three export tests, including the
+byte comparison against this header and the Rust caller for both library names.
+It also matched the ordered IDs and statuses of all 317 original example
+obligations and all 2,804 at the three upstream Norito pins. Coverage replayed
+151/151 for `fees`, 394/394 for `split` and 6/6 for `settlement`.
+The frozen compiler passed 107 C backend tests with one ignored. Its frontend
+failed one module dependency test. The unchanged test
+`generic_trait_dispatch_does_not_create_a_back_edge_to_the_callers_module`
+passed in the later 136-test frontend run, along with all 15 native translator
+regressions in their own run. Its [fee reconciliation result](../crates/makoto-cgen/benchmarks/reconciliation/README.md)
+was 1.121× the same-column Rust kernel on Apple ARM64, with 49/60 paired wins.
+
+```sh
+cargo test --locked --offline -p makoto-front --lib
+cargo test --locked --offline -p kamotsu --test services_soundness
+cargo test --locked --offline -p kamotsu --test services_acceptance -- amount_router_and_echo_run_their_tests_and_examples echo_rejects_send_under_lock
+cargo test --release --locked --offline -p makotoc --test services_export -- --include-ignored
+kamotsu --package examples/0.2/amount proof-coverage
+kamotsu --package examples/0.2/router proof-coverage
+```
+
+These results come from focused builds during integration. They do not
+qualify one combined compiler or prove that a service can replace its Rust
+implementation. For a speed comparison the [reconciliation driver](../crates/makoto-cgen/benchmarks/reconciliation/README.md)
+accepts `--require-faster`. The Linux x86-64 service workloads in chapter 09
+remain the performance criteria.
+
+### Echo on Apple ARM64
+
+Build `114865d6…38744c3` replayed 142/142 obligations under `makoto-linear/4`
+without Lean and verified the release in a new process. After moving aside
+the target directory, a locked rebuild reproduced the lock, executable,
+Ofuda and all evidence. The rehearsal used `--unreviewed` and the example's
+policy with `allow_partial = true`. Setting it to false refused `main::main`
+at step 6 with O0922. The verifier policy must be a separate file. Editing
+the packaged `Kotowari.toml` instead gave O0701 at the source check in step 4.
+The [acceptance suite](../crates/kamotsu/tests/services_acceptance.rs) checks
+both refusals. The same compiler reproduced all 145 files with a temporary
+test signature and an external review policy. Both [typed evidence readers](../formal/lean/audit/NativeProof/evidence_read.py)
+agreed on 134 wire controls and accepted the 142 Echo certificates and
+eight certificates from the `6c845bf1…d56cc88` gate release.
+
+With the evidence cache disabled, all three tests and eight examples passed
+in the interpreter and native code for scheduler seeds 0 through 15. ASan
+and TSan each ran all 11 cases without a diagnostic on Apple ARM64.
+These tests do not enter the server's accept loop. The separate loopback
+runs below exercise the released server.
+
+An earlier build replayed 133/133 but the finite server exited before the
+last detached worker finished sending. The current program counts closed
+connections and wakes the accepting task. A failed spawn closes its own
+connection and increments the count too. The test driver checks fragmented
+lines, empty lines, unfinished input, a batch of complete lines and two
+overlapping clients that finish in reverse order. It reads through EOF and
+requires exit code zero. These cases test the actual release executable.
+Source replay still does not establish a general network history theorem.
+
+With frozen compiler `0fd83c90…4cad111` on Apple ARM64, an independent
+process verified a test signature and Ofuda `4d031751…f42a7d4` before and
+after a clean locked rebuild. All 145 files matched, including the lock.
+Both binaries returned exactly the complete lines on fragmented input
+and on a stream containing an empty line, NUL, 0xff and a trailing byte.
+The temporary key tests the protocol and conveys no human approval.
+
+The [handler audit](../formal/lean/audit/NativeProof/echo_core.py)
+compares the canonical [observed Core](../formal/lean/audit/NativeProof/echo_core.rs)
+and executable digests to the verified release. Its bounded evaluator follows
+the handler, line framer, send loop, buffer shift and statistics callback.
+It calls the production TCP runtime, requires close before the completion
+counter and wakeup, and checks the peer byte streams against the executable.
+The two traces passed Lean replay. Eighteen changes to counts, windows,
+handles, EOF or output were rejected. The evaluator assumes an already
+accepted connection with isolated counters and an uncontended lock. The
+test compares output, without inferring the binary's internal call
+boundaries or modeling the scheduler.
+
+From `formal/lean` after building the audit modules, supply the paths from a
+successful independent verification. The script builds its own observer
+unless given `--observer PATH` from the same compiler checkout.
+
+```sh
+lake env python3.11 -B audit/NativeProof/echo_core.py --package "$WORK/echo" \
+  --ofuda "$WORK/echo/target/release/echo.ofuda" --executable "$WORK/echo/target/release/echo"
+```
+
+The [compiled call audit](../formal/lean/audit/NativeProof/echo_calls.py)
+also checks the signed receipt itself. On Apple ARM64 it compared the
+generated C, host runtime, scheduler and context switch to Ofuda
+`4d031751…f42a7d4`. It built a second executable with observations at
+accept, receive, send and close. One connection completed while another
+had a partial line. Both peers saw the same bytes from both executables.
+Lean checked the transfers per connection through EOF and rejected all 18
+mutations. Only the instrumented build exposes the internal calls.
+
+```sh
+"$MAKOTOC" emit-c --release "$WORK/echo" > "$WORK/echo.c"
+lake env python3.11 -B audit/NativeProof/echo_calls.py --package "$WORK/echo" \
+  --verifier "$KAMOTSU" --ofuda "$WORK/echo/target/release/echo.ofuda" \
+  --generated-c "$WORK/echo.c" --policy "$POLICY" --reviews "$REVIEWS"
+```
+
+Use disposable copies of `examples/0.2/echo` and `examples/0.2/net` as siblings
+in a new `$WORK` directory, and set `$KAMOTSU` to the absolute compiler path.
+
+```sh
+cp -R examples/0.2/echo examples/0.2/net "$WORK/"
+root="$PWD"
+(
+  cd "$WORK/echo"
+  export KAMOTSU_EVIDENCE_CACHE=off
+  for seed in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    "$KAMOTSU" test --sched-seed "$seed"
+    "$KAMOTSU" test --native --sched-seed "$seed"
+  done
+  "$KAMOTSU" test --native --sanitize
+  "$KAMOTSU" build --release --unreviewed --native-proofs
+  "$KAMOTSU" verify --unreviewed --policy Kotowari.toml target/release/echo.ofuda target/release/echo
+  python3 -B "$root/scripts/echo_clients.py" target/release/echo
+  cp Kamotsu.lock ../original.lock
+  mv target ../original
+  "$KAMOTSU" build --release --unreviewed --locked
+  diff -r ../original/release target/release
+  cmp ../original.lock Kamotsu.lock
+)
+```
+
+### Source soundness fixtures
+
+On Apple ARM64, frozen build `7eaf3295…2a50ae36` passed **53/53** in one
+run including ignored tests. Build `44ab9bfd…d7064986` passed 53/53 tests in two
+disjoint runs of the same test binary (51 plus two snapshot tests). This
+includes the opt-in host tests, sanitizers and inventory checks. The previous
+run passed 47/51. The new suite adds snapshot input and allocation controls.
+
+In S2-24 the compiler now infers the return type of a `with_lock` callback
+from its use. A mismatched body still fails type checking. Only the assertion
+that a later lock observes the previous write remained open, as required.
+The four previously failing fixtures now reach the intended checks.
+
+| Fixture | Measured result and boundary |
+| --- | --- |
+| S2-10 | Both obligations replay in the `Ok` arm of `try_push`. The unchecked read leaves one of two open. Replaying the wrong index or the error arm also fails. |
+| S2-18b | 16/16 replay for two reads through one immutable snapshot, including differently sized destinations. A different key reopens exactly the assertion (15/16). Separate captures and output equality also remain open. |
+| S2-25 | An error return that skips `close` receives E0665. A client that closes the stream first passed 19/19, independent verification and a locked rebuild. Native loopback returned the expected byte, EOF and reset results. The interpreter refuses network effects with K0507. |
+| S2-32a | 2/2 replay for two successful public-key computations with the same input and full output windows. Removing a success guard, changing the input or comparing different tails leaves the assertion open. The native archive restriction still blocks this crypto release with K0102. |
+
+The [version 4 rules](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
+separate guarded push, closed constructor and deterministic-result evidence.
+The C environment and crypto contracts and their translation remain trusted.
+Source replay does not verify the crypto provider or qualify a new platform.
+
+Build `7cdb3e90…e87ff012` replayed all 317 goals in the seven 0.1 fixtures.
+The source trees, ordered obligation IDs, classes, goal digests and replay
+results matched `6c845bf1…8d56cc88`. On this build the original snapshot and
+public-key fixtures replayed 16/16 and 2/2 respectively. The separate snapshot
+program with output enabled returned length 5, copied `am` from `amber`
+and reported −2 and −22 for absent and invalid names. The interpreter
+reported allocation failure at the first reservation. The independent
+wire reader checked 424 encoding and binding controls and matched all 16
+certificates in the local snapshot release, 11 of them prepared. Independent
+verification accepted Ofuda `01b483b7…765ad99` and executable
+`47eb7b97…e79dc4e`. The [typed reader checks](native-proof-soundness.md#deterministic-service-results)
+covered both the snapshot and TCP releases. A clean locked rebuild
+reproduced the snapshot executable, Ofuda, all 16 evidence objects and lock.
+All four `services_env` tests and four `services_tcp` tests passed across the
+release and harness builds. The original release compiler failed the separate
+native example comparison because the harness copied a non-Copy result and
+could not initialise an empty vector argument. The corrected harness inspects
+active payloads through checked projections and releases owned storage after
+the last observation. Build `c8ebeae6…b3637c63` passed all four snapshot
+examples in each of the native, ASan and TSan runs with zero skips and
+zero disagreements. The environment-aware test driver clears the launcher's
+sanitizer options after startup, before starting workers or calling the
+program. Ordinary programs still see the environment supplied by the caller.
+All ten Core validation controls
+and both 0.1 compatibility tests passed. The focused run passed 28
+translation, replay and standard-library tests, the closed-vector test
+and all three Core intrinsic tests.
+
+Builds `7cdb3e90…e87ff012` and `6223fd29…effa8988` used the same goal
+translation. For each build, the seven acceptance reports and the report
+for Norito `00df9543` with
+SHA-2 `234a3df9` and SIMD UTF-8 `09845600` matched the baseline on all
+3,121 ordered IDs, classes, goal digests and replay outcomes. Use
+`kamotsu --package PATH --message-format json proof-coverage` for each
+package with Lean off the search path. Archive each catalogue revision into
+its own sibling directory for the Norito comparison. The separate signed
+release tests use their own historical dependencies. Both passed on
+`6223fd29…effa8988`, including independent verification, locked
+reproduction and rejection of changed inputs. Against `6c845bf1`, the
+same build closed 35 more `amount` obligations (240/298) and seven more
+`router` obligations (88/101). All 399 IDs were retained and none reopened.
+
+On three NiuePay libraries, `6223fd29…effa8988` reproduced the ordered IDs,
+classes, verdicts and Core across both language versions. Each release passed
+independent verification and a fresh locked rebuild. These checks cover
+`ct_compare` (112), `money/reconciliation` (816) and `money/retail_fee` (336),
+for 1,264 obligations per profile. The [full comparison](#niuepay-compatibility)
+records all eleven libraries on the earlier build.
+
+The [C snapshot test](../crates/makoto-cgen/tests/runtime/env_snapshot.c)
+passed ASan with UBSan and a separate TSan run on Apple ARM64. Cross-linked
+binaries passed on Linux 6.12.117 guests for ARM64 and x86-64 in QEMU, each
+with both the system musl allocator and mimalloc. These four runs exercise
+the runtime functions. They do not check a Linux release recipe. On either
+Linux architecture the corresponding runtime command is
+`bash crates/makoto-cgen/tests/runtime/linux-musl.sh`.
+
+```sh
+cargo test --release --locked --offline -p makoto-front -p ukehi --lib
+cargo test --release --locked --offline -p kamotsu --test services_soundness -- --include-ignored
+cargo test --release --locked --offline -p kamotsu --test services_tcp -- --include-ignored
+cargo test --release --locked --offline -p kamotsu --test services_env -- --include-ignored
+cargo test --release --locked --offline -p kamotsu --test services_core --test services_digests
+cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+cargo test --locked --offline -p makoto-core --lib intrinsics::tests
+cargo test --locked --offline -p kamotsu --lib -- native_proof::lower::tests package::local::std_link_tests guarded_push guarded_data finite_collections closed_constructor closed_vector host_equality
+cargo test --release --locked --offline -p kamotsu --test services_acceptance -- echo_trace:: echo_rejects_send_under_lock every_package_follows_the_conventions
+```
+
+### Guarded results and finite collections
+
+On Apple ARM64, build `aba058c8…8c58600` replayed all five
+`amount::digit` obligations and both obligations of `amount::@example1`.
+The focused digit package replayed 5/5, including two
+`makoto-linear/4-guarded-data/1` postconditions. The verifier rechecked
+the evidence without search. The locked rebuild reproduced the release
+and lock with Lean hidden. The separate full-package run on
+`7eaf3295…2a50ae36` kept all 298 ordered goal IDs and digests from
+`963d2a7f…e75674b`. All 206 previous proofs stayed closed. The closed
+constructor rule supplied 32 more and guarded data supplied two.
+
+For a successful match, build `770f05ca…2823aa15` proved
+`router::request` (2/2) and `router::bytes` (4/4) on the complete source.
+Use `guarded_data_requires_a_matching_success_guard` for the six-goal
+standalone package with the allocation grant and verifier policy from
+`router`. The release verified independently and its locked rebuild
+matched byte for byte. Requiring an extra byte in the copied vector left
+`main::bytes#s13.postcondition.1` open. Verification using the default
+policy without the allocation grant correctly refused the artifact.
+
+For returned records, use the source in
+`guarded_data_follows_unconditional_views_in_a_returned_record`.
+The release on build `b9f1a053…191ca1b8` replayed 9/9, including the
+returned body's length bound. The verifier accepted every witness and
+a clean locked build matched the release and lock with Lean hidden.
+A program that only grows the vector no longer emits an unused static
+free helper. Replacing `<=` with `<` in the length bound reopened two
+postconditions and stopped release. Calling this function in `main`
+and dropping the response also passed 10/10 on `521aa5c3…4dfb9551`.
+The independent printer matched all 19 statements and their identities.
+For these and the 101 router witnesses, both typed readers agreed on
+256 controls and accepted all 120 certificates. The independent Lean
+encoder matched 85 Rust-checked serialized encodings.
+
+Build `ef599fcc…2a2738` replayed 11/11 under
+`makoto-linear/4-finite-collections/1` on the source in
+`finite_collections_rebuild_support_and_reject_a_changed_lookup`.
+It checked repeated keys, removal, missing values, map domains, set
+membership and equality in different insertion orders. A clean locked
+rebuild reproduced the release, including all eleven evidence objects.
+The companion verifier accepted 11/11 without search. Lean elaborated
+the generated definitions and all eleven propositions with `Makoto.V2`
+imported. The typed Rust and Lean readers agreed on 231 controls and
+accepted the 16 certificates from the two focused releases. The independent
+printer reconstructed every statement and matched all 16 goal, evidence
+and base digests. Changing the overwritten value, assuming an arbitrary
+key equals a specific key and inserting a value with a zero divisor each
+left the expected obligation open. Neither fixture establishes
+a general symbolic map invariant or the `kvstore` release.
+
+Run the item probes on a disposable copy of the package. For each focused
+release put the corresponding test source in `src/main.mkt` in a temporary
+0.2 package with `makoto-linear/4`. Hide Lean and elan during both builds
+and verification. Save the first release directory and lock before the
+locked rebuild and compare every file.
+
+```sh
+kamotsu --package "$amount" prove --native-proofs --item amount::digit
+kamotsu --package "$amount" prove --native-proofs --item 'amount::@example1'
+cargo test --locked --offline -p kamotsu --lib -- guarded_data finite_collections
+kamotsu --package "$pkg" build --release --native-proofs --unreviewed
+kamotsu --package "$pkg" verify --unreviewed --policy "$pkg/Kotowari.toml" "$pkg/target/release/$name.ofuda" "$pkg/target/release/$name"
+kamotsu --package "$pkg" build --release --locked --unreviewed
+python3 -B formal/lean/audit/NativeProof/statement_carriers.py --mutations
+python3 -B formal/lean/audit/NativeProof/well_formed_types.py --mutations
+python3 -B formal/lean/audit/NativeProof/evidence_read.py --ofuda "$pkg/target/release/$name.ofuda"
+```
+
+### Owned values in kvstore
+
+The [store examples](../examples/0.2/kvstore/src/kvstore.spec.mkt) build
+an empty table or a singleton from checked UTF-8 bytes. The constructors
+keep the bucket layout private. Each `Some(UndoNode { … })` supplies an
+exact payload for the expected box in a closed example. The store's three
+tests passed in the interpreter on Apple ARM64 with no unknown checks,
+both normally and at each of the 12 allocation failure positions. All 13
+examples passed. The entry point printed `green`, `-` and `green` in order.
+In disposable copies the keys `h`, `i`, `j` and `k` exercised all four
+buckets. Byte 255 violated the precondition of `string::from_bytes`.
+Expecting the newer value after a successful undo failed the test.
+
+Build `bbaacb4c…c465ea32` checked a free `view` function together with
+views of a plain record and a generic record instantiated at `u8`. Five
+of five obligations replayed on release and independent verification.
+The locked build matched the executable, Ofuda, evidence and lock with
+Lean hidden. Replacing the expected 4 with 5 left the second assertion
+open and refused release with K0301. The original seven fixtures kept
+all 317 ordered IDs, digests and replay results. On the four focused
+releases for guarded results, reached matches, finite collections and
+record views, both typed readers accepted 27 certificates and agreed on
+231 controls. The independent printer reconstructed the corresponding
+27 statements and matched each goal, evidence and base digest.
+
+Ukehi generated all 340 statements for the linked store. The
+[recursive record emitter](../crates/ukehi/src/render/recursive.rs)
+accepts a single `Option<Box<Self>>` link, including a named refinement
+of the base record. The default ends at `None`. In the `Some` case the
+structurally recursive predicate checks every ordinary field, the
+child's full base predicate and the child's own invariant. The outer
+option guard and depth comparison remain visible in the generated
+goals. Two links, vector recursion, mutual recursion and links paired
+with a cell are rejection controls. The helper also refuses predicates
+that depend on a spec function or quantified binder.
+
+For the same store source, builds `b9f1a053…191ca1b8` and
+`74a5f17b…5dd43f46` both replayed 266/340. The 340 ordered IDs,
+classes, goal digests and verdicts were identical. The number of
+unadmitted definitions fell from three to one. The first open goal is
+`kvstore::view#d.refinement.1`. The open set comprises 25 postconditions,
+19 example obligations, ten refinements, nine preconditions, six
+assertions, three invariant preservation checks and two invariant entry
+checks. The one-worker and twelve-worker exports matched. The independent
+reader reconstructed the replay base and all 340 ordered goal digests.
+A complete release stops at K0207 on `kvstore::replay`.
+Build `002da40a…60082bc2` also replayed 266/340 with caching disabled.
+The full release refused the history measure `depth_of(u)` with K0207
+before publishing a binary. The first open refinement concerns the map
+view. A proof of termination alone would still leave the data and
+rollback obligations to be checked.
+
+A focused package copied the real `push_byte` body, contract and three
+examples. With Lean hidden it replayed 11/11 goals, verified independently
+and reproduced the lock and release bytes. Removing the reservation
+left only `kvstore::push_byte#s0.precondition.1` open, at `vec_push`.
+The focused release failed with K0301. In the complete package,
+definition admission still blocks both variants before proof selection.
+
+The source countdown walk preserves the operands of ten map and set
+operations, including a recursive call nested inside an insertion value.
+The existing scalar rule now admits `include_entries` and `chain_valid`.
+No collection operation contributes a decrease fact. A focused release
+used a map insertion containing `countdown(n - 1)` under `n > 0` and the
+assertion `countdown(0) == 0`. Build `74a5f17b…5dd43f46` replayed both
+goals with Lean hidden, verified independently and reproduced the lock
+and release bytes. Changing the result to 1 blocked release with K0301.
+Passing `n` unchanged blocked definition admission with K0207.
+The independent printer matched both original statements and the released
+digests. Both independent typed readers accepted these two certificates
+and the 502 from `amount` and agreed on 256 controls. The
+[projection audit](native-proof-soundness.md) rejected ten compiled Rust
+mutations, ten changed Lean traversals and thirteen source-shape changes.
+All 100 Ukehi tests and 22 selected Kamotsu tests passed.
+
+With `Makoto.V2` imported, Lean 4.30.0 and `leanchecker` accepted the
+store's generated carriers, defaults and recursive predicate. The full
+definitions still fail the production `makoto_decreasing` tactic on
+`kvstore::replay`. The [decrease audit](../formal/lean/audit/NativeProof/kvstore_decrease.py)
+regenerates the linked module and checks its exact bytes against the
+reviewed declarations. It takes the emitted domain and the equality
+for the reached `Some` branch. The option guard then supplies the node's
+nonnegative depth and invariant. Splitting on the next link proves the
+original strict decrease of `depth_of`. A temporary module uses that
+theorem at the recursive call via `Makoto.Termination.embedLast`.
+Lean and `leanchecker` accepted the module. Reversing the decrease failed
+on both branches.
+
+The [map proofs](../formal/lean/audit/NativeProof/StoreView.lean.inc)
+use the original statements of `kvstore::{view,restore,replay,origin}#d.refinement.1`.
+The observer looks up each ID in the 340-goal list. The driver checks its
+digest against the coverage report and inserts the complete statement as
+the Lean theorem type. The proof for `include_entries` covers the base,
+insertion and out-of-domain cases. The resulting view has finite support
+and every present key and value contains only bytes. Each restoration
+preserves these properties. For an admitted history, every recursive call
+remains in the emitted domain and undoing the entire list reaches the
+reported origin. Lean and `leanchecker` checked all four statements.
+All four remain open in the native 266/340 measurement. The native
+checker cannot use these separate Lean proofs as witnesses.
+
+The same audit checks [origin preservation](../formal/lean/audit/NativeProof/StoreOrigin.lean.inc)
+using the emitted `restore`, `replay`, `view` and `origin` definitions.
+When a new history node records the old value and the previous history,
+either inserting or removing just that key preserves the origin. Undo
+preserves it when the resulting view equals the restored table and the
+stack becomes the recorded tail. The replay step requires the exact
+emitted domain. A wrong saved value or a change at a second key prevents
+restoration of the prior table. These proofs do not show that every
+compiled mutation and allocation failure establishes the required premises.
+Production generation of the decrease proof also remains open.
+
+Run the following checks from a frozen tree. The last command measures
+native replay separately from statement generation and the interpreter.
+
+```sh
+cargo test --locked --offline -p makoto-front --lib kvstore_runs_the_owned_examples
+cargo test --locked --offline -p makoto-front --lib owned_spec_projections
+cargo test --locked --offline -p ukehi --lib inherent_view
+cargo test --locked --offline -p ukehi --lib render::recursive
+cargo test --locked --offline -p ukehi --lib countdown::collections_tests
+cargo test --locked --offline -p kamotsu --lib -- native_proof::lower::tests closed_constructor finite_collections guarded_data
+cargo test --locked --offline -p kamotsu --test services_acceptance -- kvstore_push_byte_requires_capacity
+(cd formal/lean && lake env python3 -B audit/NativeProof/countdown_projection.py --mutations --compiled)
+(cd formal/lean && lake build Makoto.V2 Makoto.Proof.Termination &&
+  lake env python3 -B audit/NativeProof/kvstore_decrease.py)
+python3 -B formal/lean/audit/NativeProof/statement_syntax.py --controls
+kamotsu --package examples/0.2/kvstore proof-coverage --report "$out/kvstore.json"
+```
+
+### Trait contracts and instance dispatch
+
+The [source fixtures](../crates/kamotsu/tests/services_soundness.rs) exercise
+non-generic traits on nominal types. With Lean hidden on Apple ARM64, S2-07
+replayed 3/4 obligations. Only `reading#d.impl_contract.1` remained open.
+Relaxing the implementation's input bound from 10 to 1,000 gave 4/4.
+A separate setter promised only an upper bound on its final value. This left
+exactly `set#d.impl_contract.2` open even though its body assigned the exact
+value. Promising equality closed all four goals. Both corrections passed
+independent verification and a clean locked rebuild of the executable, Ofuda,
+evidence and lock with frozen compiler `1951baf3…ed90986`. Replacing the first
+refinement witness with zero weights and recomputing its digest failed replay.
+These were local S0 rehearsals using `--unreviewed`. This executable also
+passed both signed Norito regression tests, covering 2,747 and 2,804 goals,
+including independent verification, locked rebuilds, rehashed zero weights
+and false source edits to the frame offset and text writer.
+
+On frozen build `3fc92e1c…beba20a`, a generic caller used a proved reflexivity
+law for an order defined on a record field. The non-strict comparison closed
+3/3 goals. The strict comparison closed 2/3 and left the original law open,
+even with `ensures true` in the implementation. Adding a precondition restricting
+the argument to rank zero instead left an entry assertion open.
+The corrected version passed release, independent verification and a clean
+locked rebuild. The S2-07 witness mutation and S2-38 dispatch tests also
+passed on this build. All eight S2-22 Core digests and the embedded arithmetic
+checker's 53,016 canonical Core bytes retained their existing digests.
+
+For the three corrected examples, the independent Lean printer reproduced
+all 11 statements and their released goal, evidence and base digests. The
+Rust and Lean certificate readers agreed on 134 controls and accepted all
+11 released objects. The [audit boundary](native-proof-soundness.md#trait-refinement-under-profile-4)
+describes which source-level steps remain trusted.
+
+S2-38a closed 5/6. Only the addition in `near_top<main::Big>` overflowed.
+S2-38b returned zero under the interpreter and in the native executable.
+The latter has no source obligations. On build `3fc92e1c…beba20a`, ordered
+IDs, classes, goal digests and replay results matched the baseline for all
+3,672 obligations. This covered the original seven programs (317), the
+unpatched three-library export from `libraries/sources.toml` (2,804),
+`fees` (151), `settlement` (6) and `split` (394).
+
+The [`sorted` package](../examples/0.2/sorted) now instantiates the algorithms,
+specification functions and lemmas at both `u64` and `key::Key`. The
+interpreter printed `3` and `1` on separate lines. Unbounded quantifiers in
+private proofs still produced unknown checks. Both indices of `slice_swap`
+must be in bounds. Its postcondition reads both values from the entry slice,
+including when the two indices coincide. Ukehi emitted 484 statements.
+Weakening `Key::cmp` changed both `impl_contract` statements and left all
+205 generic `u64` statements unchanged. With Lean hidden, the isolated
+`Key::cmp` run on build `fd35e166…f17c910` replayed 4/4. The weakened
+version replayed 3/4, leaving only `cmp#d.impl_contract.2` open. Deleting
+the `le_trans` proof stopped both check and release with E0431.
+Full coverage on that build replayed 452/484 with no unadmitted definitions.
+Both `binary_search` instances together replayed 72/72, and `insertion_sort`
+replayed 111/120. The first open goal,
+`sorted::count<key::Key>#d.termination.1`, reported an unsupported sequence
+operation. Across the 32 open goals, ten reported binder collisions, eight
+unsupported sequence operations, six nested quantifiers, five record or enum
+expressions or values and three branch limits.
+
+The [recursive translation](../crates/kamotsu/src/native_proof/recursive.rs)
+can now separate a predicate's local quantifier from the copy in its
+defining equation after a scope collision. A forced recursive replay of
+`forall |i in 0..k| i + 1 <= k` failed on the earlier build and passed
+with distinct binders. Removing a witness row failed replay, and changing
+`i + 1` to `i + 2` stayed open even with rebound evidence. A follow-up run
+of that selector on the ten affected `sorted` goals reached three nested
+quantifiers, two branch limits and five record or enum expressions.
+All ten remained open. Full coverage on frozen build `6bcde699…6fbfdd1`
+confirmed 452/484 with ten unsupported record or enum terms, nine nested
+quantifiers, eight sequence operations and five branch limits. The first
+open goal was still the termination check on `count<key::Key>`. The
+canonical instance ordering changed definition digests relative to the
+first build. With that ordering fixed, comparing the inputs before and
+after the scope repair gave byte-identical definitions and 484 statements.
+
+On the same frozen build, the positive bound passed a local `--unreviewed`
+release, independent verification and a byte-identical locked rebuild of
+the executable, Ofuda, evidence and lock. The ordinary portfolio selected
+`expanded`. The forced replay test above exercises `recursive`. The
+changed bound refused release with K0301. The independent statement
+printer matched the released goal, evidence and base digests. The two
+certificate readers agreed on 231 controls and accepted the released
+certificate.
+
+The independent statement printer matched 22 controls including qualified
+instances with type and length arguments, plain and generic inherent views,
+seven Rust constructor fixtures and six unbound refusals.
+
+Run these checks from a frozen source tree with its own Cargo target directory.
+
+```sh
+cargo test --locked --offline -p makoto-front --lib trait_
+cargo test --locked --offline -p makoto-front --lib -- mono::tests derives::tests slice_swap
+cargo test --locked --offline -p ukehi --lib equation_and_opened_predicate
+cargo test --locked --offline -p kamotsu --lib predicate_equation_retains_its_own_bound_index
+cargo test --locked --offline -p kamotsu --test services_acceptance -- sorted_
+work=$(mktemp -d)
+cp -R examples/0.2/sorted "$work/sorted"
+k=$(command -v kamotsu)
+(
+    export PATH=/usr/bin:/bin ELAN_HOME="$work/no-elan" KAMOTSU_JOBS=2 KAMOTSU_EVIDENCE_CACHE=off
+    "$k" --package "$work/sorted" proof-coverage --report "$work/sorted.json"
+    "$k" --package "$work/sorted" prove --native-proofs --item 'key::<key::Key as cmp::Ord>::cmp'
+)
+cargo test --locked --offline -p ukehi --lib trait_refinement
+cargo test --locked --offline -p kamotsu --lib std_link_tests
+cargo test --release --locked --offline -p kamotsu --test services_soundness -- --include-ignored s2_07 s2_38 trait_
+cargo test --release --locked --offline -p kamotsu --test native_proofs trait_executable -- --ignored
+cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+python3 -B formal/lean/audit/NativeProof/statement_syntax.py --controls
+python3 -B formal/lean/audit/NativeProof/statement_syntax.py --package "$PKG" --ofuda "$OFUDA"
+python3 -B formal/lean/audit/NativeProof/evidence_read.py --ofuda "$OFUDA"
+```
+
+For the last two commands set `PKG` to each disposable package and `OFUDA`
+to its verified archive. The audit commands require the pinned Lean modules.
+
+### NiuePay compatibility
+
+For 11 standalone NiuePay libraries, the same frozen build replayed 7,091
+obligations per profile. The ordered IDs, classes and outcomes matched.
+Each of the 22 releases passed separate verification and a clean locked
+rebuild with byte-identical output, including the lock. Ten libraries
+also produced identical Core across versions. In `limits` the order of
+temporaries in match lowering changed. Each version verified its own Core.
+
+| Library | Per profile | Library | Per profile |
+| --- | ---: | --- | ---: |
+| `calendar` | 1,020 | `money/amount` | 1,130 |
+| `client_ip` | 550 | `money/reconciliation` | 816 |
+| `ct_compare` | 112 | `money/retail_fee` | 336 |
+| `failure_limit` | 133 | `otp` | 239 |
+| `limits` | 588 | `selectors` | 2,022 |
+| `locale` | 145 | **Total** | **7,091** |
+
+Builds `9f53de3c…e9e03f1` and `002da40a…60082bc2` each repeated the
+22 local releases, independent
+verifications and byte-identical locked rebuilds. Both profiles replayed
+all 7,091 obligations in the same order. Only `limits` produced distinct
+Core across versions. For each library and profile the Core digests
+matched between those two builds. On `002da40a` the [fee benchmark](../crates/makoto-cgen/benchmarks/reconciliation/README.md)
+recorded 1.121× paired median speedup against optimized Rust reading
+the same columns. Makoto won 111/120 trials and 19/20 balanced groups.
+All 15,134,632 checks passed and all 17 source mutations were refused.
+These measurements cover a single kernel on a shared Apple ARM64 host.
+
+Reproduce with Python 3.12 from the repository root. Use a new CSV path.
+
+```sh
+python3.12 -B scripts/check-niuepay.py ../niue-payments/niue-makoto --tool target/release/kamotsu --jobs 3
+python3.12 -B crates/makoto-cgen/benchmarks/reconciliation/run.py ../niue-payments/niue-makoto/money/reconciliation --services --mutations --samples 120 --trials-csv trials.csv --require-faster
+```
+
+### Reusing evidence after edits
+
+The `makoto.witness-key.v2` producer indexes the canonical statement and
+its transitive definitions under the current toolchain, rules, prelude,
+profile and portfolio. Unrecognized references retain the full definitions
+digest. For a hit, the producer binds the candidate to the current package
+base, obligation ID and full goal digest. The ordinary checker then replays
+the serialized bytes. Independent verification never rebinds evidence.
+
+The forced-collision test changed a transitive spec function while retaining
+the printed goal. The stale witness was rejected and the false assertion
+stayed open. Renaming an item and editing an unrelated declaration yielded
+the same bytes as fresh production. Noncanonical input and missing weights
+each triggered a new search.
+
+`proof-coverage` now reports instance counts, searches, checker invocations,
+outcomes and summed worker time by generic function. The CLI regression
+checked that duplicate calls count once, functions with no goals are listed
+and only the 33-instance case warns `W0921` at the 32/33 boundary. For two
+instances with one false assertion, the report recorded two searches,
+one checker invocation and one open goal.
+
+```sh
+cargo test --locked --offline -p kamotsu --lib -- witness_cache:: native_proof::replay_tests::cache_poison:: native_proof::instance_report::
+cargo test --locked --offline -p kamotsu --test instance_coverage
+```
+
+Run `python3 scripts/check-services-cache.py --tool target/release/kamotsu`
+on Apple ARM64. Each disposable package uses an isolated cache and an empty
+tool path. The default is one proof worker. Use `--jobs N` to select a
+different worker count. The driver verifies each local rehearsal with
+`--unreviewed`, which supplies no reviewer approval. It compares all files,
+including the lock, first between cold and warm builds, then between the
+edited build and a fresh locked rebuild with caching disabled. Since only
+an executable test changes, the driver checks that definitions and IDs
+stay fixed and counts distinct new statements from the two Ofudas.
+
+Frozen build `1951baf3…ed90986` measured the following `kamotsu check`
+times in seconds under heavy contention. These include startup and front-end
+work. The older v1 key included the package base, so one test edit repeated
+all 151 searches for `fees` and all six for `settlement`.
+
+| Package | Empty cache | Unchanged | One test edited | Cold searches | Searches after edit | Replayed per check |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fees` | 15.621 | 2.013 | 2.680 | 125 | 2 | 151 |
+| `split` | 217.409 | 11.175 | 10.101 | 359 | 9 | 394 |
+| `settlement` | 0.553 | 0.027 | 0.198 | 6 | 1 | 6 |
+
+Both comparisons matched all 154 files for `fees`, 397 for `split` and
+nine for `settlement`. Every unchanged check replayed all goals with zero
+searches. After each edit the number of new statements exactly matched
+the number of searches.
+
+For `echo` and its `net` dependency, repeat with `--package echo`. The
+debug driver `114865d6…38744c3` used 134 searches for 142 goals on an
+empty cache and zero for the unchanged package. Changing an invalid port
+from six digits to seven in `main::parses_ports` changed one statement.
+The producer performed one new search and replayed all 142 witnesses.
+The three checks took 98.061, 5.125 and 2.566 seconds on a busy Apple ARM64
+host. The cold and warm releases matched all 145 files including the lock.
+The edited release matched a fresh locked release with caching disabled.
+
+Use `--package router` to measure the unmatched-request test. Build
+`521aa5c3…4dfb9551` took 284.538 seconds for a cold check and 2.091
+seconds for a warm one under contention. The cold run searched 101
+statements. The warm run replayed all 101 with no searches. Changing
+the path from `/nowhere` to `/unknown` took 13.136 seconds, with one
+new search and 100 hits. The 104 files matched for the cold and warm
+releases. The 104 files from the edit matched a fresh locked release
+with caching disabled. The verifier independently accepted each build.
+
+For `amount`, run the same command with `--package amount --jobs 16`.
+Build `b9f1a053…191ca1b8` searched 498 distinct statements and reused
+four results in a cold check of 502 obligations (562.145 seconds).
+The unchanged check took 14.128 seconds and reused all 502. Changing
+the deliberately invalid input from `+5` to `+7` in one test took 40.333
+seconds with two searches and 500 hits. The cold and warm releases
+matched across 505 files including the lock. All 505 files after the
+edit also matched a fresh locked release with caching disabled. The
+verifier accepted each build. The times reflect heavy host contention.
+
+Repeat with `--package sorted --jobs 3`. Build `d17f9627…d342382a`
+first searched 852 distinct statements in 11.413 seconds. An unchanged
+check replayed all 907 in 1.225 seconds without search. Replacing 3
+with 2 in the input to `sorts_numbers` preserved all IDs and definitions.
+Exactly seven new statements needed searches. The other 900 witnesses
+replayed in the same check (1.235 seconds in total). The verifier
+accepted each release. Both the cold and warm pair and the edited and
+fresh pair matched across all 910 files including the lock. With three
+workers on `7afc788f…0400dac`, the `amount` test edit also produced
+two searches and 500 hits, with both 505-file comparisons identical.
+
+The comparisons cover six of the seven acceptance packages and the
+extra boundary test `settlement`. Only `kvstore` remains. Separate
+[§11.10](../kotowari/05-toolchain.md#1110-proof-economy-for-instances-and-std)
+checks remain for preinstalled `std` witnesses, replay across sibling
+instances with different statements and generic Saniwa scripts.
+
+### Reproduction
+
+Use a clean source snapshot and its own Cargo target directory. Keep Lean, Lake
+and Elan outside the executable path for native checks. Set `KAMOTSU_01` to a
+frozen legacy reader for the cross-version refusal test. Run the following
+from the repository root on a Mac with the Xcode runtime libraries.
+
+```sh
+cargo build --release --locked --offline -p kamotsu -p makotoc
+cargo test --locked --offline -p kamotsu --lib native_proof::lower::tests
+cargo test --locked --offline -p makotoc --test services_export
+cargo test --locked --offline -p kamotsu --test services_core --test services_digests --test services_soundness
+cargo test --release --locked --offline -p kamotsu --test services_soundness -- --ignored s2_20 s2_27 s2_40
+cargo test --release --locked --offline -p kamotsu --test services_acceptance fees_ -- --include-ignored
+cargo test --release --locked --offline -p kamotsu --test services_acceptance split_ -- --include-ignored
+cargo test --release --locked --offline -p kamotsu --test native_proofs contiguous_
+cargo test --release --locked --offline -p kamotsu --test reviews --test compat
+python3 -B scripts/check-contracts.py
+cargo test --release --locked --offline -p kamotsu --test services_gate -- --include-ignored
+cargo test --release --locked --offline -p kamotsu --test native_proofs executable -- --ignored --test-threads=1
+cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+for pkg in examples/{search,transfer,fill,mask,codec,divrem,ledger} libraries/norito examples/0.2/{fees,settlement,split}
+do
+    target/release/kamotsu --package "$pkg" --message-format json proof-coverage
+done
+```
+
+To check independent source libraries in a local NiuePay checkout, run
+`python3 scripts/check-niuepay.py ../niue-payments/niue-makoto` with Python 3.11 or
+later. Each profile builds and verifies twice from disposable copies. The driver
+compares ordered obligation IDs, classes and replay results, reports any cross-version
+Core differences, and checks byte identity on each locked rebuild.
+The [reconciliation benchmark](../crates/makoto-cgen/benchmarks/reconciliation/README.md)
+measures the fee aggregation loop. The [payment width control](../crates/makoto-cgen/benchmarks/settlement/README.md)
+compares the outcome of the same multiplication error under Makoto and both
+Rust overflow policies.
+
+### Independent audit boundary
+
+[WideProducts.lean](../formal/lean/audit/NativeProof/WideProducts.lean) proves
+the integer inequalities used for the four planes and corner bounds, widening
+of unsigned 64-bit products and the wide-literal substitution given the
+quotient/remainder identity. [GuardedSplice.lean](../formal/lean/audit/NativeProof/GuardedSplice.lean)
+proves the length and read equations for aliases under the exact H3 guard, including
+out-of-range defaults. The proofs assume the premises that the translator supplies.
+The [raw formula theorem](../formal/lean/audit/NativeProof/RawAffineGoal.lean)
+and [binder invariant](../formal/lean/audit/NativeProof/BinderTrace.lean) do not
+establish correspondence of every new Rust rewrite with its source semantics.
+
+With the pinned Lean 4.30.0 on the path, build and replay the new modules from
+`formal/lean`. The separate statement controls require the audit modules built.
+
+```sh
+lake build --wfail Makoto.Proof.Seq
+mkdir -p .lake/build/lib/lean/audit/NativeProof
+for name in WideProducts GuardedSplice ContiguousSplice SpliceSelection SpliceSource EchoTrace EchoHost
+do
+    lake env lean -DwarningAsError=true -o ".lake/build/lib/lean/audit/NativeProof/$name.olean" "audit/NativeProof/$name.lean"
+    lake env leanchecker "audit.NativeProof.$name"
+done
+python3 -B audit/NativeProof/statement_carriers.py --mutations
+python3 -B audit/NativeProof/statement_syntax.py --controls
+```
+
+The independent statement printer matched 317 original example statements and
+2,804 Norito statements. Repeating `statement_syntax.py --package PATH --ofuda FILE`
+on the frozen `fees` and `split` releases matched all 545 original statements
+and their evidence identities. The earlier `settlement` run matched all six.
+The [rules-2 receipt theorem](../formal/lean/audit/NativeProof/ServiceReceipt.lean)
+binds the selected original goal to its position and identity. Its assumptions
+include the goal preparation functions.
+
+Run `bash formal/lean/audit/NativeProof/check.sh` from the repository root.
+On a frozen source tree, the decoder checked the optional `prepared` flag,
+the carrier-default extractor matched the compiler, and all 44 source
+commands passed. Lean and `leanchecker` accepted all 330 modules including
+the axiom checks. The first run of the 16 case commands lacked the locked
+`num-bigint` dependency when compiling the standalone search observer.
+All 16 passed together after repairing the link. The four Darwin fixture
+drivers independently verified the mixed, bounds, branch and loop
+releases. The branch audit covered every pair of signed 32-bit inputs.
+The loop audit checked all five obligations and the exit assertion
+for every unsigned 32-bit input. Swapping the branch operands failed
+correspondence, and both loop source edits left the assertion open.
+After linking the standalone Rust adapters against the locked arithmetic
+dependency and correcting the expected vector-default syntax, all 44
+commands in the final mutation group passed together. These results
+cover the stages of the audit on the frozen compiler with the repaired
+observers. They were collected in separate runs.
+The expanded source group subsequently passed 48/48 checks. The
+additional [store case](#owned-values-in-kvstore) was run separately.
+The new operand-printer mutation check rejected all 11 edits after
+rebuilding the seven modules it depends on, including the printer
+itself. Run the module stage before mutations. Stale `.olean` files
+can make the unchanged specification-name case fail.
+The [later profile checks](native-proof-soundness.md#service-receipt-and-carrier-checks-on-2026-12-12)
+use separate snapshots. The production Core digest gate remains in force.
+
+The separate [Python wire audit](../formal/lean/audit/NativeProof/evidence_wire.py)
+checked 388 encoding and binding controls across 50 selectors and 18 step tags.
+It matched all 5,551 historical Norito certificates under /3 and all 545
+`fees` and `split` certificates under /4. Of these, 25 selected preparation,
+including three using `makoto-linear/4-contiguous/1`. Run it from the repository root
+with `python3 -B formal/lean/audit/NativeProof/evidence_wire.py --controls`,
+adding `--ofuda FILE` for each release. It checks the Rust schema, canonical
+bytes and receipt bindings. It does not execute Rust deserialization, extend
+the Lean decoder theorem or establish the arithmetic verdict.
+
+The [independent source audit](native-proof-soundness.md) and [ARM64 machine
+qualification](arm64-qualification-inventory.md) have different assumptions.
+These S0 release results depend on trusted lowering, code generation and the
+linked runtime. They do not prove every emitted machine instruction correct.
+
 ## Current native qualification
 
 | Package or entry point | Result with Lean, Lake and Elan absent |
@@ -59,6 +1409,98 @@ On either supported build host, run `cargo test --release --locked -p kamotsu --
 The Linux recipes establish S0 source-proof replay and native reproduction.
 Functional refinement from Core to the final Linux machine code remains open for both targets.
 [Build requirements](../README.md#trying-it) · [CI matrix](../.github/workflows/kamotsu-package-tests.yml)
+
+### Linux services
+
+On Debian ARM64 with Clang 19.1.7, frozen compiler `c398a4fd…d28fbab`
+checked, tested and proved `fees` (151/151) and `split` (394/394) using
+the runtime-free `cc-linux-arm64-musl/1` recipe. Both packages refused
+unsigned release with O0915. Independent verification accepted the signed
+test releases and rejected an appended byte with K0403. Native stdout
+matched the interpreter and the clean locked rebuilds reproduced all
+release files and both locks. This guest run did not enable the evidence
+cache. The Linux workflow also compares each native test and example.
+
+Debian x86-64 under QEMU used the same compiler fingerprint and Clang
+version for `cc-linux-x86_64-musl/1`. The first run verified the signed
+`fees` artifact before its 3,000-second limit. A fresh run with producer
+caching completed the full sequence for `fees` (151/151). The verifier
+independently replayed all 151 witnesses with no search or cache on both
+builds. O0915 and K0403 rejected unsigned release and changed executable
+bytes. Native output matched the interpreter and a clean locked rebuild
+reproduced the lock and every published byte.
+
+The cold `split` search in software emulation exceeded its time limit.
+A separate x86-64 run started with 394 candidate witnesses from the
+Apple release. Each retained its original goal and ID with the replay
+base set to the guest's regenerated base. The matching producer replayed
+all 394 candidates before publication. Both independent verifications of
+Ofuda `21cb0645…c0ee878a` replayed all 394 without search or cache.
+Unsigned release and a changed executable failed with O0915 and K0403.
+The interpreter and native program printed identical bytes on both runs,
+and the clean locked rebuild matched every release file and the lock.
+
+The `cc-linux-arm64-musl/2` and `cc-linux-x86_64-musl/2` recipes use the
+embedded host and scheduler sources, architecture-specific context switch,
+[pinned mimalloc sources](../crates/makoto-cgen/vendor/mimalloc/README.md),
+and measured LLVM and musl inputs. The recipe records the compiler arguments
+and the exact header set of each unit. Assembly preprocessing and assembly
+are separate measured invocations. The generated object may import the
+embedded runtime ABI. A runtime-free `/1` build keeps its original imports.
+External OpenSSL and BLS archives and static sanitizer builds remain outside
+this Linux services recipe.
+
+In Debian Linux guests with Clang and LLD 19.1.7, both architectures passed
+the scheduler stress harness with two workers and 256 KiB stacks, including
+10,000 live tasks, 400 cancellation races and 320,000 contended increments.
+Both architectures passed first with musl allocation and then with the
+vendored mimalloc allocator. The latter harnesses were cross-compiled with
+Clang and linked with LLD using the Debian musl inputs. The ARM64 guest separately passed
+42 host-library and recipe unit tests and the measured `/2` integration test
+with mimalloc. The latter built two identical static binaries, executed one
+and required the runtime-free build of the same input to fail. The Apple ARM64 host and Debian ARM64 guest
+each replayed 8/8 for `gate`, ran the program, verified a test signature in a new
+process and reproduced the release and lock on the same host. Build `6c845bf1…d56cc88`
+refused a changed executable with K0403. Temporary test keys exercise
+the review protocol and provide no human approval.
+
+The Debian ARM64 guest also qualified `echo` on build `90f413ad…e41b7706`
+with `cc-linux-arm64-musl/2` and mimalloc. It reused the exact detached
+test signature from the Apple ARM64 run after comparing review payloads.
+The guest refused unsigned release (O0915) and appended executable bytes
+(K0403). Both independent verifications replayed 142/142 with no cache
+or search. A clean locked rebuild reproduced the lock, 312,544-byte
+executable, Ofuda `916a75c5…a39c2e8d` and every witness. On both runs one
+client held an unfinished line while another received an empty line and
+a line containing NUL and 0xff. Both byte streams matched through EOF.
+The run tested these two overlapping clients, without the full native
+test and example comparison in the CI driver below.
+
+The x86-64 measured `/2` integration test reached the build in software
+emulation but exceeded its 2,200-second time limit under contention.
+The x86-64 scheduler results alone do not qualify a release.
+The signed Linux CI driver exercises `gate` and `echo` with the runtime
+and `amount`, `fees`, `sorted`, `split` and `router` without it.
+It requires the same nonempty set of tests and examples in both execution
+modes, rejects skipped cases and checks for empty assumption and axiom
+lists. The independent wire reader checks every locked archive against
+the Rust schema.
+
+Run the following commands on each native Linux host with Clang, LLD,
+compiler-rt, musl development files and Python cryptography installed.
+
+```sh
+cargo test --release --locked -p makoto-cgen --lib -- host_libraries:: recipe::
+cargo test --release --locked -p makoto-cgen --test linux_services -- --ignored
+bash crates/makoto-cgen/tests/runtime/linux-musl.sh
+cargo test --release --locked -p kamotsu --test services_gate -- --include-ignored --skip a_02_certificate_given_to_a_01_reader --test-threads=1
+cargo build --release --locked -p kamotsu
+python3 -B scripts/check-services-linux.py
+```
+
+Supply a matching 0.1 reader through `KAMOTSU_01` to run the separate
+cross-version control. Guest testing measures correctness only. No service
+throughput or latency comparison follows from emulated execution.
 
 ### Windows executable releases
 

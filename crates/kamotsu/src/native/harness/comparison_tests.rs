@@ -36,8 +36,8 @@ fn harness_keeps_only_mutable_referents_and_renders_their_nominal_fields() {
         .run_examples(&mut Vec::new())
         .unwrap();
     let report = &reports.examples[0];
-    let (harness, observed) =
-        example_harness(&p, &p.examples[report.index], &report.inputs).unwrap();
+    let example = p.examples[report.index].clone();
+    let (harness, observed) = example_harness(&mut p, &example, &report.inputs).unwrap();
     assert_eq!(observed, [1]);
     let mut body = harness.body.as_ref().unwrap().iter();
     assert!(body.any(|s| matches!(
@@ -91,17 +91,17 @@ fn invalid_example_inputs_refuse_harnessing_without_renumbering_the_suite() {
         .unwrap()
         .run_examples(&mut Vec::new())
         .unwrap();
-    let example = &p.examples[0];
-    let error = example_harness(&p, example, &[]).unwrap_err();
+    let example = &p.examples[0].clone();
+    let error = example_harness(&mut p, example, &[]).unwrap_err();
     assert!(error.contains("missing evaluated example argument"));
     let mut unfit = reports.examples[0].inputs.clone();
     unfit[0] = SpecValue::Bool(false);
-    let error = example_harness(&p, example, &unfit).unwrap_err();
+    let error = example_harness(&mut p, example, &unfit).unwrap_err();
     assert!(error.contains("an argument does not fit"));
     let mut entry = example.clone();
     entry.callee = p.entry.unwrap();
     assert_eq!(
-        example_harness(&p, &entry, &[]).unwrap_err(),
+        example_harness(&mut p, &entry, &[]).unwrap_err(),
         "the callee is the entry point"
     );
     assert_eq!(
@@ -109,7 +109,7 @@ fn invalid_example_inputs_refuse_harnessing_without_renumbering_the_suite() {
         "the test is the entry point"
     );
 
-    let (good, _) = example_harness(&p, example, &reports.examples[0].inputs).unwrap();
+    let (good, _) = example_harness(&mut p, example, &reports.examples[0].inputs).unwrap();
     let next = p.fns.len();
     let someone = example.callee;
     p.fns[someone.index()].name = QName::new("main", format!("harness_{next}"));
@@ -151,8 +151,9 @@ fn configured_native_harness_judges_values_fault_identity_and_raw_output_separat
     assert!(matches!(fault.outcome, Outcome::Fault(_)));
     assert_eq!(fault.output, b"before");
     let normal = examples.examples[0].run.as_ref().unwrap();
+    let example = p.examples[0].clone();
     let (first, observed) =
-        example_harness(&p, &p.examples[0], &examples.examples[0].inputs).unwrap();
+        example_harness(&mut p, &example, &examples.examples[0].inputs).unwrap();
     let second = test_harness(&p, fn_id).unwrap();
     let ids = [append_case(&mut p, first), append_case(&mut p, second)];
     let recipe = crate::native::recipe().unwrap();

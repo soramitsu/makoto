@@ -595,3 +595,29 @@ int64_t mk_os_random(uint8_t *out, uint64_t cap, uint64_t n) {
 #endif
     return 0;
 }
+
+/* Read-only environment (D-184). The size query passes a zero-capacity
+ * vector. A short allocation is left untouched, including its logical length.
+ * Only complete NAME=value NUL records become visible to the caller. */
+int64_t mk_vec_env_copy(uint8_t *data, uint64_t cap, uint64_t *len) {
+    uint64_t size = 0;
+    for (char **p = environ; p && *p; ++p) {
+        size_t n = strlen(*p);
+        const char *eq = memchr(*p, '=', n);
+        if (!eq || eq == *p) return -EINVAL;
+        if (n >= (uint64_t)INT64_MAX - size) return -EOVERFLOW;
+        size += n + 1;
+    }
+    if (size <= cap) {
+        uint64_t at = 0;
+        for (char **p = environ; p && *p; ++p) {
+            size_t n = strlen(*p) + 1;
+            if (n > size - at) return -EOVERFLOW;
+            memcpy(data + at, *p, n);
+            at += n;
+        }
+        if (at != size) return -EOVERFLOW;
+        *len = size;
+    }
+    return (int64_t)size;
+}

@@ -79,6 +79,11 @@ pub enum Carrier {
     Int,
     Prop,
     List(Box<Carrier>),
+    /// The 0.2 vector structure. Its list view and capacity are distinct fields.
+    Vector(Box<Carrier>),
+    /// Mathematical collections are finite functions, never executable storage.
+    Map(Box<Carrier>, Box<Carrier>),
+    Set(Box<Carrier>),
     Option(Box<Carrier>),
     /// A generated structure or inductive `MakotoPkg.m_<module>.T_<name>`.
     Named { module: String, name: String },
@@ -86,7 +91,7 @@ pub enum Carrier {
 
 impl Carrier {
     fn is_atomic(&self) -> bool {
-        !matches!(self, Carrier::List(_) | Carrier::Option(_))
+        !matches!(self, Carrier::List(_) | Carrier::Vector(_) | Carrier::Map(..) | Carrier::Set(_) | Carrier::Option(_))
     }
 }
 
@@ -442,6 +447,19 @@ impl Printer {
                 self.out.push_str("List ");
                 self.carrier_atomic(e);
             }
+            Carrier::Vector(e) => {
+                self.out.push_str("Makoto.V2.Vec ");
+                self.carrier_atomic(e);
+            }
+            Carrier::Map(k, v) => {
+                self.carrier_atomic(k);
+                self.out.push_str(" → Option ");
+                self.carrier_atomic(v);
+            }
+            Carrier::Set(e) => {
+                self.carrier_atomic(e);
+                self.out.push_str(" → Bool");
+            }
             Carrier::Option(e) => {
                 self.out.push_str("Option ");
                 self.carrier_atomic(e);
@@ -490,6 +508,7 @@ impl Printer {
                 self.out.push_str(&format!("MakotoPkg.m_{module}.T_{ty}.v_{variant}"));
             }
             Term::SpecFn { module, name } => {
+                let name = crate::names::spec_spelling(name);
                 self.out.push_str(&format!("MakotoPkg.m_{module}.sf_{name}"));
             }
             Term::Int(n) => self.out.push_str(&format!("({n} : Int)")),

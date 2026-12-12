@@ -140,6 +140,7 @@ fn specifications_distinguish_untyped_numbers_machine_operations_and_ghost_param
             ("lemma f(n:int) { f(n); }", RECURSION_WITHOUT_DECREASES),
             ("lemma f(n:int) decreases n {}", DECREASES_WITHOUT_RECURSION),
             ("fn f(n:u8) {} example f(0) == ();", BAD_EXAMPLE),
+            ("fn f(n:u8) {} example f(0) admits ();", BAD_EXAMPLE),
             ("fn f(n:u8) {} example f(0 => 1);", BAD_EXAMPLE),
             ("fn f(n:&[u8]) {} example f(true);", TYPE_MISMATCH),
             ("fn f(n:u8) {} example f();", BAD_EXAMPLE),

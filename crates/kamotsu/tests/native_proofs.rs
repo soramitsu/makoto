@@ -77,7 +77,7 @@ impl Artifact {
     fn release(self, pkg: &Path, name: &str) -> (Value, String, String) {
         success(without_lean(
             pkg,
-            &["build", "--release", "--native-proofs"],
+            &["build", "--release", "--unreviewed", "--native-proofs"],
         ));
         let directory = release_directory(pkg);
         let cert = directory.join(format!("{name}.ofuda"));
@@ -116,7 +116,123 @@ fn native_qualifications_never_pass_without_the_native_tools() {
         "codec_executable_releases_and_rebuilds_without_lean",
         "fill_executable_releases_and_rebuilds_without_lean",
         "ledger_executable_releases_and_rebuilds_without_lean",
+        "settlement_executable_replays_wide_products_without_lean",
+        "trait_executable_rechecks_the_refinement_witness_without_lean",
     ], &[&common::NATIVE_RELEASE_TOOLS]);
+}
+
+const MAX_TOTAL: &str = "main::max_total#s2.assert.1";
+
+#[test]
+#[ignore = "requires the host native release tools; run with `-- --ignored`"]
+fn trait_executable_rechecks_the_refinement_witness_without_lean() {
+    common::require(&[&common::NATIVE_RELEASE_TOOLS]);
+    let dir = Dir::new("trait-executable");
+    let pkg = dir.path();
+    let name = "s2_07_impl_requires_stronger";
+    copy_package(&common::repo().join("crates/kamotsu/tests/fixtures/services").join(name), pkg);
+    edit(&pkg.join("src/main.mkt"), "requires scale <= 10 // <- impl_contract", "requires scale <= 1000");
+    let (ofuda, cert, artifact) = Artifact::Executable.release(pkg, name);
+    assert_eq!(ofuda["toolchain"]["saniwa_profile"], "makoto-linear/4");
+    let verify = success(without_lean(pkg, &["verify", "--unreviewed", &cert, &artifact]));
+    assert_eq!(verify.record("verify").unwrap()["outcome"], "accepted");
+    assert_locked_rebuild(pkg, &cert, &artifact);
+    let id = "main::<main::Gauge as main::Meter>::reading#d.impl_contract.1";
+    let obligations = ofuda["obligations"].as_array().unwrap();
+    let index = obligations.iter().position(|o| o["id"] == id).unwrap();
+    let changed = verify_changed_evidence_at(pkg, &cert, &artifact, index, |evidence| {
+        assert_eq!(evidence["id"], id);
+        let weights = evidence["weights"][0].as_array_mut().unwrap();
+        assert!(weights.iter().any(|weight| weight.as_u64().unwrap() > 0));
+        weights.fill(json!(0));
+    });
+    assert_evidence_refused(&changed, "rejected the arithmetic witness");
+}
+
+/// S2-32a as a library. Use a copied key, so establishing equal inputs
+/// requires the H4 preparation instead of syntactic identity.
+#[test]
+fn x25519_library_anchors_the_generated_obligation_and_rechecks_the_guard() {
+    let dir = Dir::new("x25519-library");
+    let pkg = dir.path();
+    let name = "s2_32a_x25519_deterministic";
+    copy_package(&common::repo().join("crates/kamotsu/tests/fixtures/services").join(name), pkg);
+    let body = r#"pub fn derive_twice(sk: [u8; 32]) -> i64 {
+    let mut a: [u8; 32] = [0u8; 32];
+    let mut b: [u8; 32] = [20u8; 32];
+    let alias = sk;
+    let r1: i64 = os_x25519_public(&sk, &mut a);
+    let r2: i64 = os_x25519_public(&alias, &mut b);
+    if r1 >= 0 && r2 >= 0 {
+        assert a == b;
+    }
+    r1
+}
+"#;
+    let first = body.lines().position(|line| line.contains("let r1:")).unwrap() + 1;
+    fs::write(pkg.join("src/repeated.mkt"), body).unwrap();
+    fs::write(pkg.join("src/repeated.spec.mkt"), r#"pub fn derive_twice(sk: [u8; 32]) -> i64
+    ensures (-4095 <= result && result <= -1) || result == 32;
+
+example derive_twice([1u8; 32]) == 32;
+example derive_twice([1u8; 32]) != 31;
+"#).unwrap();
+    let library = Artifact::Library(&["repeated"]);
+    library.select(pkg);
+    let (ofuda, cert, artifact) = library.release(pkg, name);
+    let obligations = ofuda["obligations"].as_array().unwrap();
+    let helper = obligations.iter().find(|o| o["id"] == "__makoto_intrinsics::x25519_public_input#d.refinement.1").unwrap();
+    assert!(helper["span"].as_str().unwrap().starts_with(&format!("src/repeated.mkt:{first}:")), "{helper}");
+    let index = obligations.iter().position(|o| o["id"].as_str().unwrap().contains(".assert.")).unwrap();
+    success(without_lean(pkg, &["verify", "--unreviewed", &cert, &artifact]));
+    assert_locked_rebuild(pkg, &cert, &artifact);
+    let changed = verify_changed_evidence_at(pkg, &cert, &artifact, index, |ev| {
+        assert_eq!(ev["profile"], "makoto-linear/4-host-equality/1");
+        assert_eq!(ev.as_object_mut().unwrap().remove("prepared"), Some(json!(true)));
+    });
+    assert_evidence_refused(&changed, "native evidence does not match the regenerated profile");
+}
+
+#[test]
+fn settlement_rejects_an_off_by_one_product() {
+    let dir = Dir::new("settlement-false");
+    let pkg = dir.path();
+    copy_package(&common::repo().join("examples/0.2/settlement"), pkg);
+    let measured = success(without_lean(pkg, &["proof-coverage"]));
+    let obligations = measured.record("proof-coverage").unwrap()["obligations"].as_array().unwrap();
+    assert_eq!(obligations.len(), 6);
+    assert!(obligations.iter().all(|o| o["replayed"] == true));
+    edit(&pkg.join("src/main.mkt"),
+        "assert v == 340282366920938463426481119284349108225u128;",
+        "assert v == 340282366920938463426481119284349108224u128;");
+    compiler_refuses(without_lean(pkg, &["check"]), MAX_TOTAL);
+    let release = without_lean(pkg, &["build", "--release", "--unreviewed"]);
+    assert_eq!(release.code, 1, "{}", release.summary());
+    assert!(release.has_error("K0301") && release.summary().contains(MAX_TOTAL), "{}", release.summary());
+    assert!(!pkg.join("target/release").exists());
+}
+
+#[test]
+#[ignore = "requires the host native release tools; run with `-- --ignored`"]
+fn settlement_executable_replays_wide_products_without_lean() {
+    common::require(&[&common::NATIVE_RELEASE_TOOLS]);
+    let dir = Dir::new("settlement-executable");
+    let pkg = dir.path();
+    copy_package(&common::repo().join("examples/0.2/settlement"), pkg);
+    let (ofuda, cert, artifact) = Artifact::Executable.release(pkg, "settlement");
+    assert_eq!(ofuda["toolchain"]["saniwa_profile"], "makoto-linear/4");
+    let verify = success(without_lean(pkg, &["verify", "--unreviewed", &cert, &artifact]));
+    assert_eq!(verify.record("verify").unwrap()["outcome"], "accepted");
+    assert_locked_rebuild(pkg, &cert, &artifact);
+    assert!(std::process::Command::new(&artifact).current_dir(pkg).status().unwrap().success());
+    let index = ofuda["obligations"].as_array().unwrap().iter().position(|o| o["id"] == MAX_TOTAL).unwrap();
+    let changed = verify_changed_evidence_at(pkg, &cert, &artifact, index, |evidence| {
+        assert_eq!(evidence["prepared"], true);
+        let weights = evidence["weights"][0].as_array_mut().unwrap();
+        assert!(weights.iter().any(|weight| weight.as_u64().unwrap() > 0));
+        weights.fill(json!(0));
+    });
+    assert_evidence_refused(&changed, "rejected the arithmetic witness");
 }
 
 #[test]
@@ -175,7 +291,7 @@ fn ordinary_commands_verify_before_publishing_or_running_code() {
 
     // An unlocked release records the open goal in its lock and publishes no artifact.
     edit(&main, "{ 7 }", "{ 8 }");
-    let refused = without_lean(pkg, &["build", "--release"]);
+    let refused = without_lean(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(refused.code, 1, "{}", refused.summary());
     assert!(refused.has_error("K0301") && refused.has_error("K0201"));
     let text = fs::read_to_string(pkg.join("Kamotsu.lock")).unwrap();
@@ -268,7 +384,7 @@ fn prove_and_measure_the_transfer_without_lean() {
     assert_eq!(fs::read(pkg.join("Kamotsu.lock")).unwrap(), native_lock);
     let ambiguous = without_lean(
         pkg,
-        &["build", "--release", "--lean-proofs", "--native-proofs"],
+        &["build", "--release", "--unreviewed", "--lean-proofs", "--native-proofs"],
     );
     assert_eq!(ambiguous.code, 2, "{}", ambiguous.summary());
     assert_eq!(obligations.len(), 28);
@@ -303,10 +419,10 @@ fn a_release_binds_the_bytes_of_the_orphaned_script(pkg: &Path, script: &Path, r
     success(without_lean(pkg, &["prove", "--native-proofs"]));
     let (_, cert, artifact) = released.release(pkg, "transfer");
     let (cert, artifact) = (cert.as_str(), artifact.as_str());
-    success(without_lean(pkg, &["verify", cert, artifact]));
+    success(without_lean(pkg, &["verify", "--unreviewed", cert, artifact]));
 
     edit(script, "ukehi_auto", "ukehi_arith");
-    let changed = without_lean(pkg, &["verify", cert, artifact]);
+    let changed = without_lean(pkg, &["verify", "--unreviewed", cert, artifact]);
     assert_eq!(changed.code, 1, "{}", changed.summary());
     assert!(
         changed
@@ -341,7 +457,7 @@ fn native_proof_workflows_ignore_orphaned_lean_scripts_and_a_library_release_bin
 
     for args in [
         &["prove", "--lean-proofs"][..],
-        &["build", "--release", "--lean-proofs"],
+        &["build", "--release", "--unreviewed", "--lean-proofs"],
     ] {
         let refused = without_lean(pkg, args);
         assert_eq!(refused.code, 1, "{}", refused.summary());
@@ -388,7 +504,7 @@ fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifa
         .unwrap()
         .iter()
         .all(|a| a != "E-INPUT"));
-    let check = success(without_lean(pkg, &["verify", cert, executable]));
+    let check = success(without_lean(pkg, &["verify", "--unreviewed", cert, executable]));
     assert_eq!(check.record("verify").unwrap()["outcome"], "accepted");
     let accepted = format!("{PROFILE} accepted every goal");
     assert!(check.messages.iter().any(|m| m["component"] == "Kotowari"
@@ -402,7 +518,7 @@ fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifa
     .unwrap();
     let strict = without_lean(
         pkg,
-        &["verify", cert, executable, "--policy", "stricter.toml"],
+        &["verify", "--unreviewed", cert, executable, "--policy", "stricter.toml"],
     );
     assert_eq!(strict.code, 1, "{}", strict.summary());
     assert!(strict.has_error("O0913"), "{}", strict.summary());
@@ -413,7 +529,7 @@ fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifa
     }
     artifact.push(0);
     fs::write(pkg.join("changed-artifact"), &artifact).unwrap();
-    let changed = without_lean(pkg, &["verify", cert, "changed-artifact"]);
+    let changed = without_lean(pkg, &["verify", "--unreviewed", cert, "changed-artifact"]);
     assert_eq!(changed.code, 1, "{}", changed.summary());
     assert!(changed.has_error("K0403"), "{}", changed.summary());
 
@@ -424,7 +540,7 @@ fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifa
         forged["artifact"]["digest"] = json!(digest(DigestKind::Artifact, &artifact));
         forged["artifact"]["size"] = json!(artifact.len());
         fs::write(pkg.join("forged.ofuda"), to_canonical(&forged).unwrap()).unwrap();
-        let refused = without_lean(pkg, &["verify", "forged.ofuda", "changed-artifact"]);
+        let refused = without_lean(pkg, &["verify", "--unreviewed", "forged.ofuda", "changed-artifact"]);
         assert_eq!(refused.code, 1, "{}", refused.summary());
         assert!(refused.has_error("O0701"), "{}", refused.summary());
         assert!(refused.summary().contains("field `core` differs"), "{}", refused.summary());
@@ -440,7 +556,7 @@ fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifa
             json!("x86_64-unknown-linux-musl")
         };
         fs::write(pkg.join("foreign.ofuda"), to_canonical(&changed_target).unwrap()).unwrap();
-        let refused = without_lean(pkg, &["verify", "foreign.ofuda", executable]);
+        let refused = without_lean(pkg, &["verify", "--unreviewed", "foreign.ofuda", executable]);
         assert_eq!(refused.code, 1, "{}", refused.summary());
         assert!(refused.summary().contains("field `codegen.target` differs"), "{}", refused.summary());
 
@@ -448,7 +564,7 @@ fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifa
         let mut changed_recipe = ofuda.clone();
         changed_recipe["codegen"]["recipe"]["id"] = json!("changed-recipe/1");
         fs::write(pkg.join(cert), to_canonical(&changed_recipe).unwrap()).unwrap();
-        let refused = without_lean(pkg, &["verify", cert, executable]);
+        let refused = without_lean(pkg, &["verify", "--unreviewed", cert, executable]);
         fs::write(pkg.join(cert), original).unwrap();
         assert_eq!(refused.code, 1, "{}", refused.summary());
         assert!(refused.summary().contains("field `codegen.recipe.id` differs"), "{}", refused.summary());
@@ -458,7 +574,7 @@ fn replays_witnesses_and_enforces_the_artifact_and_policy_gates(released: Artifa
         let mut legacy = ofuda.clone();
         legacy["toolchain"]["saniwa_profile"] = json!(profile);
         fs::write(pkg.join("legacy.ofuda"), to_canonical(&legacy).unwrap()).unwrap();
-        let changed = without_lean(pkg, &["verify", "legacy.ofuda", executable]);
+        let changed = without_lean(pkg, &["verify", "--unreviewed", "legacy.ofuda", executable]);
         assert_eq!(changed.code, 1, "{}", changed.summary());
         assert!(changed
             .summary()
@@ -488,11 +604,21 @@ fn verify_changed_evidence(
     artifact: &str,
     mutation: impl FnOnce(&mut Value),
 ) -> Run {
+    verify_changed_evidence_at(pkg, cert_path, artifact, 0, mutation)
+}
+
+fn verify_changed_evidence_at(
+    pkg: &Path,
+    cert_path: &str,
+    artifact: &str,
+    index: usize,
+    mutation: impl FnOnce(&mut Value),
+) -> Run {
     let cert = pkg.join(cert_path);
     let original_cert = fs::read(&cert).unwrap();
     let mut ofuda: Value = serde_json::from_slice(&original_cert).unwrap();
     // Keep the Ofuda and bundle digests consistent so the verifier reaches replay.
-    let obligation = &mut ofuda["obligations"][0];
+    let obligation = &mut ofuda["obligations"][index];
     let old: Digest = obligation["evidence"].as_str().unwrap().parse().unwrap();
     let bundle = cert.with_extension("evidence");
     let previous = bundle.join(old.to_hex());
@@ -506,7 +632,7 @@ fn verify_changed_evidence(
     fs::remove_file(&previous).unwrap();
     obligation["evidence"] = json!(digest.to_string());
     fs::write(&cert, to_canonical(&ofuda).unwrap()).unwrap();
-    let changed = without_lean(pkg, &["verify", cert_path, artifact]);
+    let changed = without_lean(pkg, &["verify", "--unreviewed", cert_path, artifact]);
     fs::write(&cert, original_cert).unwrap();
     fs::write(previous, original_evidence).unwrap();
     fs::remove_file(replacement).unwrap();
@@ -555,7 +681,7 @@ fn releases_and_rebuilds(pkg: &Path, example: &str, released: Artifact) {
     released.select(pkg);
     let (ofuda, cert, artifact) = released.release(pkg, example);
     assert_eq!(ofuda["toolchain"]["saniwa_profile"], PROFILE);
-    let accepted = success(without_lean(pkg, &["verify", &cert, &artifact]));
+    let accepted = success(without_lean(pkg, &["verify", "--unreviewed", &cert, &artifact]));
     assert_eq!(accepted.record("verify").unwrap()["outcome"], "accepted");
 
     assert_locked_rebuild(pkg, &cert, &artifact);
@@ -566,7 +692,7 @@ fn assert_locked_rebuild(pkg: &Path, cert: &str, artifact: &str) {
         || [cert, artifact, "Kamotsu.lock"].map(|name| fs::read(pkg.join(name)).unwrap());
     let before = release_files();
     let generation = release_directory(pkg);
-    success(without_lean(pkg, &["build", "--release", "--locked"]));
+    success(without_lean(pkg, &["build", "--release", "--unreviewed", "--locked"]));
     assert_eq!(release_directory(pkg), generation);
     let after = release_files();
     assert_eq!(
@@ -586,7 +712,7 @@ fn rejects_mutation(example: &str, module: &str, from: &str, to: &str, expected_
 
     let lock = pkg.join("Kamotsu.lock");
     let original = fs::read(&lock).unwrap();
-    let rejected = without_lean(pkg, &["build", "--release", "--native-proofs"]);
+    let rejected = without_lean(pkg, &["build", "--release", "--unreviewed", "--native-proofs"]);
     assert_eq!(rejected.code, 1, "{}", rejected.summary());
     assert!(rejected.has_error("K0301"), "{}", rejected.summary());
     let diagnostics = rejected.messages_of("K0201");
@@ -651,7 +777,7 @@ fn mask_library_releases_rebuilds_and_rejects_the_or_mutation_without_lean() {
     edit(&pkg.join("src/mask.mkt"), "x ^ m", "x | m");
     compiler_refuses(without_lean(pkg, &["check"]), "mask::toggle");
     let original = fs::read(pkg.join("Kamotsu.lock")).unwrap();
-    let rejected = without_lean(pkg, &["build", "--release", "--native-proofs"]);
+    let rejected = without_lean(pkg, &["build", "--release", "--unreviewed", "--native-proofs"]);
     assert_eq!(rejected.code, 1, "{}", rejected.summary());
     assert!(
         rejected
@@ -689,7 +815,7 @@ fn codec_library_releases_rebuilds_and_rejects_swapped_bytes_without_lean() {
         without_lean(pkg, &["check"]),
         "codec::decode#s8.postcondition.1",
     );
-    let rejected = without_lean(pkg, &["build", "--release", "--native-proofs"]);
+    let rejected = without_lean(pkg, &["build", "--release", "--unreviewed", "--native-proofs"]);
     assert_eq!(rejected.code, 1, "{}", rejected.summary());
     assert!(
         rejected
@@ -722,7 +848,7 @@ fn fill_library_releases_rebuilds_and_rejects_one_extra_write_without_lean() {
     );
     compiler_refuses(without_lean(pkg, &["check"]), "buffer::fill#s3.bounds.1");
     let original = fs::read(pkg.join("Kamotsu.lock")).unwrap();
-    let rejected = without_lean(pkg, &["build", "--release", "--native-proofs"]);
+    let rejected = without_lean(pkg, &["build", "--release", "--unreviewed", "--native-proofs"]);
     assert_eq!(rejected.code, 1, "{}", rejected.summary());
     assert!(
         rejected
@@ -762,7 +888,7 @@ fn removing_the_credit_guard_leaves_an_overflow_open() {
         .any(|o| o["class"] == "overflow" && o["replayed"] == false));
     compiler_refuses(without_lean(pkg, &["check"]), ".overflow.");
     let original_lock = fs::read(pkg.join("Kamotsu.lock")).unwrap();
-    let build = without_lean(pkg, &["build", "--release", "--native-proofs"]);
+    let build = without_lean(pkg, &["build", "--release", "--unreviewed", "--native-proofs"]);
     assert_eq!(fs::read(pkg.join("Kamotsu.lock")).unwrap(), original_lock);
     assert_eq!(build.code, 1, "{}", build.summary());
     assert!(
@@ -795,7 +921,7 @@ fn fully_covered_goals_cannot_admit_an_unsupported_recursive_measure() {
         .as_str()
         .unwrap()
         .contains("main::down"));
-    let build = without_lean(pkg, &["build", "--release", "--native-proofs"]);
+    let build = without_lean(pkg, &["build", "--release", "--unreviewed", "--native-proofs"]);
     assert_eq!(build.code, 1, "{}", build.summary());
     assert!(
         build
@@ -899,14 +1025,14 @@ fn qualify_signed_norito(norito: &str, sha2: &str, source_tree: &str, expected_g
     success(without_lean(pkg, &["check"]));
     success(without_lean(
         pkg,
-        &["build", "--release", "--native-proofs"],
+        &["build", "--release", "--unreviewed", "--native-proofs"],
     ));
     let published = release_directory(pkg);
     let cert = published.join("norito.ofuda");
     let artifact = published.join("norito");
     let (cert, artifact) = (cert.to_str().unwrap(), artifact.to_str().unwrap());
     let verify = || {
-        let result = success(without_lean(pkg, &["verify", cert, artifact]));
+        let result = success(without_lean(pkg, &["verify", "--unreviewed", cert, artifact]));
         assert_eq!(result.record("verify").unwrap()["outcome"], "accepted");
     };
     verify();
@@ -956,5 +1082,102 @@ fn qualify_signed_norito(norito: &str, sha2: &str, source_tree: &str, expected_g
             result.summary()
         );
         edit(&path, new, old);
+    }
+}
+
+const ADJACENT_PROFILE: &str = "makoto-linear/4-contiguous/1";
+
+fn adjacent_package() -> Dir {
+    let dir = Dir::new("contiguous-slices");
+    let p = dir.path();
+    fs::create_dir(p.join("src")).unwrap();
+    fs::write(p.join("Kamotsu.toml"),
+        "[package]\nname='halves'\nversion='0.1.0'\nedition='2027'\n[toolchain]\nmakoto='0.2.0'\nproof_profile='makoto-linear/4'\n[library]\nmodules=['window']\n"
+    ).unwrap();
+    fs::write(
+        p.join("src/window.mkt"),
+        r#"
+fn keep(l: &mut [u8], r: &mut [u8])
+    ensures l@ == old(l)@ && r@ == old(r)@
+{}
+fn check_halves(v: &mut [u8], m: usize)
+    requires m <= v.len()
+    ensures v@.subrange(0, m) == old(v)@.subrange(0, m)
+    ensures v@.subrange(m, v.len()) == old(v)@.subrange(m, old(v).len())
+{
+    keep(&mut v[0..m], &mut v[m..v.len()]);
+}
+"#,
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn contiguous_receipts_are_separately_tagged_and_replayed_without_lean() {
+    let d = adjacent_package();
+    let p = d.path();
+    let run = success(without_lean(p, &["proof-coverage"]));
+    let rows = run.record("proof-coverage").unwrap()["obligations"]
+        .as_array()
+        .unwrap();
+    let indices: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r["evidence_profile"] == ADJACENT_PROFILE)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(indices.len(), 2);
+    let (ofuda, cert, artifact) = Artifact::Library(&["window"]).release(p, "halves");
+    assert_eq!(ofuda["toolchain"]["saniwa_profile"], "makoto-linear/4");
+    success(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]));
+    assert_locked_rebuild(p, &cert, &artifact);
+    for &index in &indices {
+        let changed = verify_changed_evidence_at(p, &cert, &artifact, index, |ev| {
+            assert_eq!(ev["profile"], ADJACENT_PROFILE);
+            assert_eq!(ev["prepared"], true);
+            ev.as_object_mut().unwrap().remove("prepared");
+        });
+        assert_evidence_refused(&changed, "does not match the regenerated profile");
+        let changed = verify_changed_evidence_at(p, &cert, &artifact, index, |ev| {
+            ev["profile"] = json!("makoto-linear/4-contiguous/2");
+        });
+        assert_evidence_refused(&changed, "does not match the regenerated profile");
+        let changed = verify_changed_evidence_at(p, &cert, &artifact, index, |ev| {
+            ev["weights"][0].as_array_mut().unwrap().fill(json!(0));
+        });
+        assert_evidence_refused(&changed, "rejected the arithmetic witness");
+    }
+    // A valid projection of the left half is not the right half.
+    edit(
+        &p.join("src/window.mkt"),
+        "== old(v)@.subrange(0, m)",
+        "== old(v)@.subrange(m, old(v).len())",
+    );
+    compiler_refuses(without_lean(p, &["check"]), "window::check_halves");
+    assert_eq!(without_lean(p, &["build", "--release", "--unreviewed"]).code, 1);
+}
+
+#[test]
+fn contiguous_projection_is_unavailable_across_a_gap_or_a_missing_endpoint() {
+    for replacement in [
+        "v[0..m], &mut v[m+1..v.len()]",
+        "v[1..m], &mut v[m..v.len()]",
+        "v[0..m], &mut v[m..v.len()-1]",
+    ] {
+        let d = adjacent_package();
+        let p = d.path();
+        let source = p.join("src/window.mkt");
+        edit(&source, "m <= v.len()", "1 <= m && m < v.len()");
+        edit(&source, "v[0..m], &mut v[m..v.len()]", replacement);
+        let report = success(without_lean(p, &["proof-coverage"]));
+        let rows = report.record("proof-coverage").unwrap()["obligations"]
+            .as_array()
+            .unwrap();
+        assert!(
+            rows.iter()
+                .all(|r| r["evidence_profile"] != ADJACENT_PROFILE),
+            "{replacement}"
+        );
     }
 }

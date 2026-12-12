@@ -122,6 +122,9 @@ impl<'p> Gate<'p> {
     }
 
     fn func(&mut self, f: &Func) {
+        if f.trait_contract.is_some() {
+            self.refuse(f.span, "trait method contract");
+        }
         if f.partial {
             self.refuse(f.span, "`partial`");
         }
@@ -274,13 +277,14 @@ impl<'p> Gate<'p> {
             let what = match rv {
                 Rvalue::Tag(_) => "`Tag`",
                 Rvalue::Unbox(_) => "`Unbox`",
+                Rvalue::Unpack(_) => "`Unpack`",
                 _ => "a variant with payload fields",
             };
             self.refuse(span, what);
             return;
         }
         match rv {
-            Rvalue::Use(o) | Rvalue::Coerce(o) | Rvalue::Unary { arg: o, .. } | Rvalue::Some(o) | Rvalue::Unbox(o) => {
+            Rvalue::Use(o) | Rvalue::Coerce(o) | Rvalue::Unary { arg: o, .. } | Rvalue::Some(o) | Rvalue::Unbox(o) | Rvalue::Unpack(o) => {
                 self.operand(o, span, false)
             }
             Rvalue::Binary { lhs, rhs, .. } => {

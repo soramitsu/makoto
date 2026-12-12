@@ -57,9 +57,9 @@ fn independently_replayed_induction_requires_every_nonrecursive_leaf_and_its_wei
     let dir = Dir::new("induction");
     let d = dir.path();
     package(d, 1);
-    let build = kamotsu_without_lean(d, &["build", "--release", "--native-proofs"]);
+    let build = kamotsu_without_lean(d, &["build", "--release", "--unreviewed", "--native-proofs"]);
     assert_eq!(build.code, 0, "{}", build.summary());
-    let verify = || kamotsu_without_lean(d, &["verify", OFUDA, ARTIFACT]);
+    let verify = || kamotsu_without_lean(d, &["verify", "--unreviewed", OFUDA, ARTIFACT]);
     let run = verify();
     assert_eq!(run.code, 0, "{}", run.summary());
 
@@ -115,7 +115,7 @@ fn termination_alone_does_not_establish_the_smaller_calls_domain_or_result_wellf
     let dir = Dir::new("induction-domain");
     package(dir.path(), 2);
     // At n=1 the model executes a(-1), whose canonical default is [].
-    let refused = kamotsu_without_lean(dir.path(), &["build", "--release", "--native-proofs"]);
+    let refused = kamotsu_without_lean(dir.path(), &["build", "--release", "--unreviewed", "--native-proofs"]);
     assert_eq!(refused.code, 1, "{}", refused.summary());
     let open = refused.messages_of("K0201");
     assert!(open.iter().any(|m| m.contains(ID)), "{}", refused.summary());

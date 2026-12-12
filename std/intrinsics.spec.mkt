@@ -1,0 +1,183 @@
+// Trusted declarations for the 0.2 services profile. Only this embedded file
+// supplies intrinsic clauses. See 01 §8.9, §8.12 and 04 §9.12.
+// Unlisted families that need a contract are refused by Ukehi (U0007).
+
+// ---------------------------------------------------------------------------------------
+// Heap (01 §8.9, 04 §9.8). `capacity(v)` is the capacity view of 02 §11.1.
+
+pub fn vec_new<T>() -> Vec<T>
+    ensures result@ == Seq::empty()
+    ensures capacity(result) == 0;
+
+pub fn vec_try_reserve<T>(v: &mut Vec<T>, n: usize) -> bool
+    uses alloc
+    ensures v@ == old(v)@
+    ensures result ==> capacity(v) >= old(v)@.len() + n
+    ensures !result ==> capacity(v) == capacity(old(v));
+
+pub fn vec_push<T>(v: &mut Vec<T>, x: T)
+    requires v@.len() < capacity(v)
+    ensures v@ == old(v)@.push(x)
+    ensures capacity(v) == capacity(old(v));
+
+pub fn vec_extend_from_slice<T: Copy>(v: &mut Vec<T>, s: &[T])
+    requires v@.len() + s@.len() <= capacity(v)
+    ensures v@ == old(v)@.concat(s@)
+    ensures capacity(v) == capacity(old(v));
+
+// Removing an element closes the gap without reallocating. The returned
+// element and both surviving slices are taken from the same entry vector.
+pub fn vec_remove<T>(v: &mut Vec<T>, i: usize) -> T
+    requires i < v.len()
+    ensures result == old(v)[i]
+    ensures v@ == old(v)@.subrange(0, i).concat(old(v)@.subrange(i + 1, old(v).len()))
+    ensures capacity(v) == capacity(old(v));
+
+pub fn mem_replace<T>(p: &mut T, x: T) -> T
+    ensures result == old(p)
+    ensures p == x;
+
+pub fn vec_capacity<T>(v: &Vec<T>) -> usize
+    ensures result == capacity(v);
+
+// Both reads use the entry slice. Equal indices therefore leave it unchanged.
+pub fn slice_swap<T>(s: &mut [T], i: usize, j: usize)
+    requires i < s.len()
+    requires j < s.len()
+    ensures s.len() == old(s).len()
+    ensures s@ == old(s)@.update(i, old(s)[j]).update(j, old(s)[i]);
+
+// A successful allocation preserves the payload's specification value.
+// Failure returns None. No postcondition implies success (04 §9.8).
+pub fn box_try_new<T>(x: T) -> Option<Box<T>>
+    uses alloc
+    ensures match result { Some(b) => b == x, None => true };
+
+pub fn shared_try_new<T>(x: T) -> Option<Shared<T>>
+    uses alloc
+    ensures match result { Some(s) => s == x, None => true };
+
+pub fn shared_clone<T>(s: &Shared<T>) -> Shared<T>
+    ensures result == s;
+
+// ---------------------------------------------------------------------------------------
+// Synchronisation (01 §8.12, 04 §9.9; `thread` except `mutex_new` and `mutex_into_inner`).
+// `Mutex`, `Atomic` and `Task` have no specification value (02 §11.1), so no clause can
+// mention a cell's content; every result is a fresh symbol `wf` at its type, which carries
+// the refinement of `T` (the lock or atomic invariant, 02 §11.5).
+
+pub fn task_join<R>(t: Task<R>) -> R uses thread ensures true;
+// Requires `R` affine (checked by the front end, not a clause).
+pub fn task_detach<R>(t: Task<R>) uses thread ensures true;
+pub fn task_cancel<R>(t: &Task<R>) uses thread ensures true;
+pub fn task_yield() uses thread ensures true;
+// 0 when unparked, `-ETIMEDOUT`, or `-ECANCELED`; the error numbers differ by OS, so only
+// the sign and the clamp of plan §1.7 are promised.
+pub fn task_park(deadline_ms: u64) -> i64
+    uses thread
+    ensures (-4095 <= result && result <= -1) || result == 0;
+pub fn task_unpark(id: u64) uses thread ensures true;
+pub fn task_current() -> u64 uses thread ensures true;
+pub fn task_id<R>(t: &Task<R>) -> u64 uses thread ensures true;
+pub fn mutex_new<T>(x: T) -> Mutex<T> ensures true;
+pub fn mutex_into_inner<T>(m: Mutex<T>) -> T ensures true;
+
+// `T` is an integer type or a refinement of one (`E0433`). Store and compare-exchange
+// operands raise `refinement` by the ordinary argument coercion when `T` is refined.
+pub fn atomic_new<T>(x: T) -> Atomic<T> uses thread ensures true;
+pub fn atomic_load<T>(a: &Atomic<T>) -> T uses thread ensures true;
+pub fn atomic_store<T>(a: &Atomic<T>, x: T) uses thread ensures true;
+pub fn atomic_swap<T>(a: &Atomic<T>, x: T) -> T uses thread ensures true;
+// Returns the previous value; the exchange happened iff it equals `expected`. That is a
+// fact about the cell, so it is not a clause.
+pub fn atomic_compare_exchange<T>(a: &Atomic<T>, expected: T, new: T) -> T
+    uses thread ensures true;
+// Unrefined `T` only (front end).
+pub fn atomic_fetch_add_wrap<T>(a: &Atomic<T>, x: T) -> T uses thread ensures true;
+pub fn atomic_into_inner<T>(a: Atomic<T>) -> T uses thread ensures true;
+
+// time. Steady-clock monotonicity is not promised (H5): a program takes the maximum itself.
+pub fn os_steady_ms() -> i64
+    uses time
+    ensures (-4095 <= result && result <= -1) || (result >= 0);
+
+pub fn os_unix_seconds() -> i64 uses time ensures true;
+
+pub fn os_unix_ms() -> i64 uses time ensures true;
+
+pub fn os_sleep_ms(ms: u32) -> i64
+    uses time
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_sleep_until(deadline_ms: u64) -> i64
+    uses time
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+// env
+pub fn os_arg(i: usize, out: &mut [u8]) -> i64
+    uses env
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= out.len())
+    writes out[0 .. out.len()];
+
+pub fn os_env_get(name: &[u8], out: &mut [u8]) -> i64
+    uses env
+    ensures (-4095 <= result && result <= -1) || (0 <= result)
+    writes out[0 .. out.len()];
+
+// rand. The bytes are arbitrary (H5): no clause about their content.
+pub fn os_random(out: &mut [u8], n: usize) -> i64
+    uses rand
+    ensures (-4095 <= result && result <= -1) || (result == 0)
+    writes out[0 .. n];
+
+// net
+pub fn os_connect(host: &[u8], n: usize, port: u16, timeout_ms: u32) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result >= 1);
+
+pub fn os_listen(host: &[u8], n: usize, port: u16, backlog: u32) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result >= 1);
+
+pub fn os_accept(listener: i64, deadline_ms: u64) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result >= 1);
+
+pub fn os_local_port(h: i64) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (1 <= result && result <= 65535);
+
+pub fn os_recv(h: i64, out: &mut [u8], start: usize, n: usize, deadline_ms: u64) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= n)
+    writes out[start .. start + n];
+
+pub fn os_send(h: i64, bytes: &[u8], start: usize, n: usize, deadline_ms: u64) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= n);
+
+pub fn os_shutdown(h: i64, how: u8) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_net_close(h: i64) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+// H4. Only the bytes written on success are a function of the key.
+// The declaration has no body and is private to the contract reader.
+pub spec fn x25519_public_of(sk: Seq<u8>) -> Seq<u8>;
+
+pub fn os_x25519_public(sk: &[u8], out: &mut [u8]) -> i64
+    ensures (-4095 <= result && result <= -1) || result == 32
+    writes out[0 .. 32]
+    ensures result >= 0 ==> written(out) == x25519_public_of(sk@);
+
+// Environment capture writes only within the vector's existing allocation.
+// The size query and the capture are independent host observations.
+pub fn vec_env_copy(data: &mut Vec<u8>) -> i64 uses env ensures true;
+
+// Pure byte lookup. The returned status depends on (data, name) alone.
+// The writable output has an arbitrary post-state of its original length.
+pub fn env_lookup(data: &[u8], name: &[u8], out: &mut [u8]) -> i64
+    ensures result >= -22;

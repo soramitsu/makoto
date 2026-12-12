@@ -23,6 +23,9 @@ fn carrier(k: &Carrier) -> Value {
         Carrier::Int => json!(["Int"]),
         Carrier::Prop => json!(["Prop"]),
         Carrier::List(elem) => json!(["List", carrier(elem)]),
+        Carrier::Vector(elem) => json!(["Vector", carrier(elem)]),
+        Carrier::Map(k, v) => json!(["Map", carrier(k), carrier(v)]),
+        Carrier::Set(e) => json!(["Set", carrier(e)]),
         Carrier::Option(elem) => json!(["Option", carrier(elem)]),
         Carrier::Named { module, name } => json!(["Named", module, name]),
     }

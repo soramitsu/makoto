@@ -9,6 +9,8 @@ use std::path::Path;
 
 mod ukehi {
     pub struct DefinitionBodies;
+    #[derive(Clone, Copy)]
+    pub enum Rules { V1, V2 }
 }
 type Branches = Vec<Vec<Vec<i128>>>;
 struct Obligation {
@@ -16,6 +18,7 @@ struct Obligation {
     goal: usize,
 }
 struct Obligations {
+    rules: ukehi::Rules,
     list: Vec<Obligation>,
 }
 struct Name {
@@ -81,6 +84,49 @@ mod audit_decoder {
                 return Err("empty tree".into());
             }
             Ok(vec![vec![vec![*g as i128 + 3]]])
+        }
+    }
+    mod linear4 {
+        use super::*;
+        pub(super) fn prepare(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("prepare({g})"));
+            Ok(*g + 100)
+        }
+        pub(super) fn prepare_contiguous(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("contiguous({g})"));
+            Ok(*g + 200)
+        }
+        pub(super) fn prepare_push(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("push({g})"));
+            Ok(*g + 300)
+        }
+        pub(super) fn prepare_host(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("host({g})"));
+            Ok(*g + 400)
+        }
+        pub(super) fn prepare_records(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("records({g})"));
+            Ok(*g + 800)
+        }
+        pub(super) fn prepare_collections(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("finite({g})"));
+            Ok(*g + 700)
+        }
+        pub(super) fn prepare_equality(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("equality({g})"));
+            Ok(*g + 900)
+        }
+        pub(super) fn prepare_sequences(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("sequences({g})"));
+            Ok(*g + 1000)
+        }
+        pub(super) fn prepare_guarded_data(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("data({g})"));
+            Ok(*g + 600)
+        }
+        pub(super) fn prepare_constructor(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("constructor({g})"));
+            Ok(*g + 500)
         }
     }
     mod abstraction {
@@ -156,8 +202,9 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let directory = args.next().unwrap();
     let variant = args.next().unwrap().parse().unwrap();
-    let g = Generated {
+    let mut g = Generated {
         obligations: Obligations {
+            rules: ukehi::Rules::V1,
             list: vec![Obligation {
                 id: "audit::λ".into(),
                 goal: 17,
@@ -170,6 +217,7 @@ fn main() {
         },
     };
     for name in args {
+        g.obligations.rules = if name.starts_with("v4-") { ukehi::Rules::V2 } else { ukehi::Rules::V1 };
         let bytes = std::fs::read(Path::new(&directory).join(&name)).unwrap();
         let response = match audit_decoder::execute(variant, &g, &bytes) {
             Outcome::Accepted {

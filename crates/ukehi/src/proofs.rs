@@ -303,8 +303,8 @@ pub fn default_script(p: &Program, o: &Obligation) -> String {
             let names: Vec<String> = fs
                 .iter()
                 .filter_map(|f| p.spec_fns.get(f.index()))
-                .filter(|sf| is_ident(&sf.name.module) && is_ident(&sf.name.name))
-                .map(|sf| format!("MakotoPkg.m_{}.sf_{}", sf.name.module, sf.name.name))
+                .filter(|sf| is_ident(&sf.name.module))
+                .filter_map(|sf| spec_component(&sf.name.name, sf.span).ok().map(|n| format!("MakotoPkg.m_{}.sf_{n}", sf.name.module)))
                 .collect();
             format!("ukehi_unfold [{}]", names.join(", "))
         }

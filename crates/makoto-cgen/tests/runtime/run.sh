@@ -79,6 +79,8 @@ sched_sources=("${runtime[@]}" "$here/sched_test.c")
 contract_sources=("$src/rt_sched.c" "$src/host_io.c" "$src/host_net.c" "$src/host_crypto.c" "$contracts/contracts.c")
 
 for variant in plain asan tsan; do
+    exe=$(build snapshot "$native" "$variant" "${runtime[@]}" "$here/env_snapshot.c")
+    run "snapshot-$variant" 120 "$exe"
     exe=$(build sched "$native" "$variant" "${sched_sources[@]}")
     stack=256
     [ "$variant" != plain ] && stack=1024
