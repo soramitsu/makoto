@@ -1181,7 +1181,7 @@ it, the comparison reports that example as invalidated.
 
 ## Services profile 0.2 (chapter 09)
 
-Entries D-164 to D-199 define the 0.2 services profile. Chapter 09 states its scope and
+Entries D-164 to D-203 define the 0.2 services profile. Chapter 09 states its scope and
 acceptance, and the [0.2] sections of chapters 01 to 05 state its rules. The motivating
 workload is the Rust services of the Niue payment gateway: about 129K non-test lines of
 actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
@@ -1534,6 +1534,9 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   lemma calls. All seven acceptance packages must pass with the Lean installation hidden
   and no open obligation (ch. 09 §7, item 4). A feature that only parses is not
   delivered.
+
+## Release verification
+
 - **D-204. Review the complete sealed specification with detached signatures.**
   One canonical subject binds the set of module digests and the policies of the
   linked closure. Signing modules individually would let a removed module drop
@@ -1546,6 +1549,20 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   The driver requires at least one trusted signature by default. Only an explicit
   `--unreviewed` rehearsal can use a zero threshold, and only when every policy
   permits it. Separate invocations never inherit a rehearsal decision.
+- **D-205. Check linked Windows entries in a separate machine audit.** The
+  release gate exports the verified PE, Ofuda and strict verifier result
+  for each `--unreviewed` fixture rehearsal. Trusted hosted runs attest the
+  provenance of those inputs for each target. Specification approval remains
+  a separate decision under D-204.
+  The audit binds canonical Core to the verified Ofuda. Lean evaluates
+  the supported Core fragment and compares its result with a model that
+  loads the exact PE bytes, decodes reached instructions and executes the
+  linked runtime. The kernel checks bounded execution and uniqueness.
+  Unsupported operations and exhausted bounds leave the proof open.
+  The Core projections and fragment semantics, ISA and OS models,
+  source verifier, driver and kernel remain trusted. The installed compiler
+  keeps the S0 rebuild rule and needs no Lean installation.
+  [Scope and reproduction](../formal/native/windows/README.md)
 
 ## Open questions for the project owner
 

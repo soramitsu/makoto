@@ -8,8 +8,8 @@ needed for independent verification.
 
 Packages using the Lean profile, `saniwa/0.1`, send any remaining goals to Lean
 after native replay. For this profile, Lean checks the entire regenerated package
-when the embedded checker cannot admit its definitions. The ARM64 instruction and
-refinement proofs in `formal/native` have their own Lean dependencies.
+when the embedded checker cannot admit its definitions. The machine-code audits
+in `formal/native` have their own Lean dependencies.
 
 ## Services profile 0.2
 
@@ -1522,13 +1522,164 @@ the other architecture and damaged evidence.
 The native GitHub-hosted Windows jobs qualified commit `90a2dd1` on
 [`windows-2025` x86-64](https://github.com/soramitsu/makoto/actions/runs/48050592845/job/147423002281)
 and [`windows-11-arm` ARM64](https://github.com/soramitsu/makoto/actions/runs/48050592845/job/147423002991).
-Each host passed the seven-fixture gate above with 317/317 obligations, including
+Each host passed the original seven-fixture gate with 317/317 obligations, including
 locked reproduction and all three rejection checks. The receipts record compiler
 builds `c76f03a9…8eb31cb1` (x86-64) and `5a9091b6…66e938c2` (ARM64).
 To repeat both jobs, run `gh workflow run kamotsu-package-tests.yml --ref <branch>`
 on a branch containing the Windows workflow.
 
-Formal refinement of Windows machine code back to Core remains open for both targets.
+#### Windows entry refinement
+
+The [Windows audit](../formal/native/windows/README.md) checks the seven
+acceptance examples and three additional packages per architecture. For
+each, Lean loads the linked PE, decodes the instructions at reached addresses
+and proves the unique stdout, stderr, exit status and sizes of any live
+heap blocks at exit. The table counts the normal path with empty stdin,
+including modeled Kernel32 calls.
+
+| Package | Source obligations per target | x86-64 transitions | ARM64 transitions |
+| --- | ---: | ---: | ---: |
+| transfer | 28 | 1,010 | 920 |
+| search | 53 | 1,214 | 1,032 |
+| divrem | 42 | 1,130 | 907 |
+| mask | 11 | 184 | 161 |
+| codec | 52 | 261 | 223 |
+| fill | 54 | 1,443 | 1,190 |
+| ledger | 77 | 438 | 361 |
+| octet | 1 | 50 | 47 |
+| workspace | 9 | 299 | 288 |
+| pair | 12 | 186 | 174 |
+| **Total** | **339** | **6,215** | **5,303** |
+
+Each target has 275 interpreter comparisons and 32 concrete entry and
+fault cases checked in the kernel, plus all 256 first bytes of `octet`.
+The [input extension theorem](../formal/native/windows/Entries.lean) proves
+that appending events after a completed run preserves the result. This
+gives the `octet` theorem for every finite input stream. The
+[`pair` theorem](../formal/native/windows/PairExecution.lean) uses symbolic
+execution of each linked PE for every single byte and all 65,536 byte
+pairs. Together with the empty case and input extension it proves the
+result for every finite byte stream. The exit status is the first byte
+minus the second modulo 256, with missing bytes defaulting to 23 and 7.
+`workspace` recurses over zeroed storage. `pair` keeps two allocations
+live at once. All ten normal paths finish with no live allocations.
+On failure of the second allocation, `pair` exits with status 1 and one
+four-byte block still allocated when it calls `ExitProcess`.
+
+The [read-event proofs](../formal/native/windows/ReadSchedules.lean) cover
+every byte, EOF and all 32-bit errors at each reached read in `octet` and
+`pair`. Errors 38 and 109 select the EOF fallback. Any other error exits
+with status 1 after attempting the read diagnostic. These entry theorems
+assume working stderr and successful allocations. Four additional kernel
+controls check the first allocation failure and three cases with a failed,
+stalled or truncated diagnostic. The separate diagnostic proofs below
+also cover failures in combination.
+
+The runtime cases include transient and permanent write failures, varying
+write lengths, zero progress, clean EOF, two EOF error codes, read failures
+and failed allocations. A transient failure can truncate the first line
+of `mask` while its second line succeeds and it exits with status 0.
+Successful ordered writes remain the source assumption `E-IO`.
+Another 391 executable checks per target exercise every output prefix
+and uniform short-write limit for all seven writers. A separate
+[compiled-model test](../formal/native/windows/pair_sweep.py) compares all
+65,793 inputs of length zero through two for `pair` against the
+[proof-admitted Core interpreter](../crates/kamotsu/examples/windows_pair_audit.rs).
+Both targets matched on every exit status. The 65,793-byte sequence has
+SHA-256 `3939c501509adb7c121268d6fa0f5fe954397388d99b139f3fa12c2aa76df35e`.
+The ten native `pair` samples include a three-byte stream. The kernel
+also checks three `pair` fault cases in the entry report.
+
+The [write schedule audit](../formal/native/windows/README.md#write-schedules)
+checks all seven writers in the Lean kernel on each target. The
+[indexed tables](../formal/native/windows/WriteIndexed.lean) cover 8,590
+distinct frames and 45,011 responses per target. The
+[closure proof](../formal/native/windows/WriteProof.lean)
+gives the output, empty stderr, status 0 and no live blocks for any modeled
+write schedule. A failed or stalled write discards the remainder of the
+current linked `fwrite` chunk. Positive short writes retry the suffix.
+With a positive global limit, positive per-call limits and no failure
+budget, [the output equals the full Core stdout](../formal/native/windows/WriteSuccess.lean).
+The compiler can combine adjacent source prints into one chunk.
+For each of the seven writers a concrete kernel proof checks the
+complete run with a one-byte limit, transient failure, zero progress,
+a two-byte limit and recovery.
+
+The [diagnostic audit](../formal/native/windows/README.md#diagnostic-writes)
+checks six tables with 3,261 frames and 34,155 responses per target.
+The generated `workspace_all`, `octet_all` and `pair_all` theorems combine
+all modeled allocation and write settings with every valid event at each
+reached read. A fatal first read requires no second input. For `pair`,
+the [five cases](../formal/native/windows/PairCoverage.lean) cover normal
+execution, failure at either read and failure at either allocation.
+They use the same PE. The [stack proof](../formal/native/windows/PatchGraph.lean)
+accounts for saved input values during retries and at all 279 terminal
+frames. Even when a diagnostic write stalls or fails, the program exits
+with status 1 and the specified live blocks. The proof gives the exact
+prefix sent to stderr.
+
+The [Core correspondence proofs](../formal/native/windows/README.md#correspondence-with-the-released-core)
+cover all ten programs on each target. The driver checks canonical
+`makotoc emit-core` bytes against each verified Ofuda. Lean evaluates the
+[byte and buffer fragment](../formal/native/windows/CoreSource.lean) on
+arbitrary finite inputs for `octet`, `pair` and `workspace`. For the other
+seven programs the [writer evaluator](../formal/native/windows/CoreWriter.lean)
+derives the status and complete output. Each result is combined with the
+proof for the corresponding PE. The failure observations describe the
+linked runtime outside the normal Core assumptions.
+
+The local measurement used two frozen copies of `69633f3` and Windows
+Clang and LLD 20.1.8 at a temporary tool path. The ARM64 copy selected
+the ARM64 recipe on the x86-64 host. Both builds (`1d558694…ecca5029`
+and `bc513be1…b5c4b448`) passed fresh verification, locked reproduction
+and all three release mutations. All ten x86-64 images ran natively.
+The ARM64 images were cross-built. A second run with the same frozen
+compilers reproduced all 60 exported files byte for byte. The ten-fixture
+native ARM64 run and hosted attestation check await CI. The older
+seven-fixture hosted results above are separate.
+
+The local comparison checks 630 Lean source files per target, including
+68 entry modules, 298 stdout modules and 264 diagnostic modules. It
+regenerates the Lean terms from all ten archived Core files and checks
+the PE literals in 30 generated declarations against the release digests.
+The local run reused previously checked table parts only when the regenerated
+sources, imported definitions and Lean pin matched. Regenerating the stdout
+tables after the enumerator change reproduced all checked frames and edges.
+On both targets Lean rejected replacing the second allocation failure proof
+with the first in `PairAll.lean`. A separate negative check changed one
+integer literal in each Core entry. All 20 changes failed the original
+digest check. After recomputing the test digests, Lean rejected all 20
+changed programs against the original PE observations. CI builds the
+proofs from fresh directories.
+
+To reproduce, append `--proof-inputs target/windows-inputs` to the release
+gate command on each native Windows host. On the audit host build
+`cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit`,
+put the pinned Lean tools on PATH, then
+run `python3 -B formal/native/windows/refine.py x86_64 --unsigned --mutations --kamotsu target/debug/kamotsu --inputs target/windows-inputs --output target/windows-proofs/x86_64`
+on a trusted local export. For the input sweep run
+`python3 -B formal/native/windows/pair_sweep.py x86_64 target/windows-inputs/pair.exe --core-runner target/debug/examples/windows_pair_audit --statuses target/windows-proofs/x86_64/pair.status --report target/windows-proofs/x86_64/results.json`.
+For the stdout and diagnostic tables run
+`python3 -B formal/native/windows/write_schedules.py x86_64 --inputs target/windows-inputs --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/writes`
+and
+`python3 -B formal/native/windows/diagnostic_schedules.py x86_64 --inputs target/windows-inputs --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/diagnostics`.
+Repeat all four commands with the ARM64 inputs and `aarch64`.
+Run `python3 -B formal/native/windows/compare_targets.py target/windows-proofs`
+to compare all ten Core identities and observations and check the archived
+sources, theorem inventories and release digests for both sets of tables.
+Compare the two complete status sequences with
+`cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status`.
+[Hosted verification](../formal/native/windows/README.md#authenticate-a-hosted-run)
+checks an attested manifest on the trusted branch. The workflow archives
+all Lean sources and per-image digests.
+
+The kernel checks the bounded runs and `leanchecker` replays the resulting
+proofs. The source verifier, Core projections, fragment semantics, audit
+driver, ISA and OS models and Lean kernel remain trusted. The Ofuda stays
+at S0. The first open proof families are validating the projections against
+full Core semantics, proving general compiler refinement and extending the
+ISA and import coverage beyond the ten linked programs. The CPU, loader
+and OS contracts still need independent qualification.
 [Build requirements](../README.md#build-from-source) · [CI matrix](../.github/workflows/kamotsu-package-tests.yml)
 
 ## Handoff checklist
