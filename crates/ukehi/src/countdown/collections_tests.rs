@@ -27,7 +27,7 @@ fn admission(p: &Program, module: &str, name: &str, reason: Option<&str>) {
 }
 
 #[test]
-fn linked_store_prefix_folds_decrease_but_the_history_measure_is_opaque() {
+fn linked_store_checks_the_prefix_folds_and_the_refined_history_measure() {
     let files = [
         (
             "src/main.mkt",
@@ -58,7 +58,7 @@ fn linked_store_prefix_folds_decrease_but_the_history_measure_is_opaque() {
     let p = checked(&files, &["collections".into(), "string".into()]);
     admission(&p, "collections", "include_entries", None);
     admission(&p, "collections", "chain_valid", None);
-    admission(&p, "kvstore", "replay", Some(MEASURE));
+    admission(&p, "kvstore", "replay", None);
 }
 
 fn countdown(extra: &str, guard: &str, measure: &str, reason: Option<&str>) {

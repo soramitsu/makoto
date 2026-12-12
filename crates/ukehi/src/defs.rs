@@ -1,5 +1,6 @@
 //! `MakotoPkg/Defs.lean` (appendix A1 §1, §3, §7).
 
+use crate::countdown::linked;
 use crate::names::{self, shape, R, U_DEFS_ORDER, U_PRINT};
 use crate::render::*;
 use crate::term::*;
@@ -362,6 +363,74 @@ pub(crate) fn termination_components(p: &Program, sf: &SpecFn, def: &Definition)
     }).collect()
 }
 
+/// In a linked countdown Lean needs the equation of the `some` branch.
+/// Keep the guard, let, branches and default from the same typed declaration
+/// checked by the recognizer. Only the match gains a proof binder.
+fn linked_body(pr: &mut Printer, body: &Term) -> Result<(String, String), PrintError> {
+    let malformed = || PrintError("unexpected linked countdown body".into());
+    let Term::CDite(c, g, domain, yes, no) = body else { return Err(malformed()) };
+    let Term::Let(local, ty, value, rest) = yes.as_ref() else { return Err(malformed()) };
+    let Term::Match(scrutinee, arms) = rest.as_ref() else { return Err(malformed()) };
+    let [(Pat::None, empty), (Pat::Some(Some(b)), step)] = arms.as_slice() else {
+        return Err(malformed());
+    };
+    pr.push_str("@dite ");
+    pr.atomic(&Term::Type(c.clone()))?;
+    pr.push_str(" ");
+    pr.atomic(domain)?;
+    let guard = pr.open(g);
+    pr.push_str(&format!(" (Classical.propDecidable _) (fun {guard} => "));
+    let local_name = pr.open(local);
+    pr.push_str(&format!("let {local_name} : "));
+    pr.carrier(ty);
+    pr.push_str(" := ");
+    pr.term(value)?;
+    pr.push_str("; match hbranch : ");
+    pr.atomic(scrutinee)?;
+    pr.push_str(" with | none => ");
+    pr.atomic(empty)?;
+    let payload = pr.open(b);
+    pr.push_str(&format!(" | some {payload} => "));
+    pr.atomic(step)?;
+    pr.close(2);
+    pr.push_str(&format!(") (fun {guard} => "));
+    pr.term(no)?;
+    pr.push_str(")");
+    pr.close(1);
+    Ok((guard, payload))
+}
+
+/// Recover the raw strict decrease from the active domain guard. The
+/// branch equation initially mentions the synthetic match let. Its typed
+/// copy exposes the original argument to `rw` by definitional equality.
+fn linked_decrease(
+    pr: &mut Printer, def: &Definition, link: &linked::Linked, guard: &str, payload: &str, span: Span,
+) -> R<()> {
+    let [_, (history, _, _)] = def.params.as_slice() else {
+        return Err(shape(span, "unexpected linked countdown parameters"));
+    };
+    let module = names::ident(&link.measure.module, "module", span)?;
+    let name = names::spec_component(&link.measure.name, span)?;
+    let tail = names::ident(&link.tail, "field", span)?;
+    let depth = names::ident(&link.depth, "field", span)?;
+    let history_path = &link.history_path;
+    let bound_path = &link.bound_path;
+    pr.push_str(&format!("
+decreasing_by
+  refine Makoto.Termination.embedLast ?_
+  have node := {guard}{history_path} {payload} hbranch
+  have inv := node.2
+  have bound : 0 ≤ {payload}.{depth} := node{bound_path}
+  have root : "));
+    pr.term(&history.var()).map_err(|e| print_err(span, e))?;
+    pr.push_str(&format!(" = some {payload} := hbranch
+  rw [root]
+  unfold MakotoPkg.m_{module}.sf_{name}
+  cases link : {payload}.{tail} <;> simp [link] at inv ⊢ <;> omega
+"));
+    Ok(())
+}
+
 /// A spec function definition (A1 §7).
 fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
     let span = sf.span;
@@ -380,7 +449,14 @@ fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
     pr.push_str(" : ");
     pr.carrier(ret_c);
     pr.push_str(" :=\n  ");
-    pr.term(body).map_err(|e| print_err(span, e))?;
+    let linked = if sf.recursive { linked::recognize(p, sf, &def)? } else { None };
+    let edge = if let Some(link) = linked {
+        let (guard, payload) = linked_body(&mut pr, body).map_err(|e| print_err(span, e))?;
+        Some((link, guard, payload))
+    } else {
+        pr.term(body).map_err(|e| print_err(span, e))?;
+        None
+    };
     pr.push_str("\n");
     if sf.recursive {
         let comps = termination_components(p, sf, &def)?;
@@ -397,8 +473,58 @@ fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
         if comps.len() > 1 {
             pr.push_str(")");
         }
-        pr.push_str("\ndecreasing_by makoto_decreasing\n");
+        if let Some((link, guard, payload)) = edge {
+            linked_decrease(&mut pr, &def, &link, &guard, &payload, span)?;
+        } else {
+            pr.push_str("\ndecreasing_by makoto_decreasing\n");
+        }
     }
     pr.close(params.len());
     Ok(pr.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{emit_with_jobs, enumerate_with, Rules};
+    use makoto_front::{check_linked_package_as, LanguageProfile, Options};
+
+    const CHAIN: &str = "
+        struct Link { rank: u64, next: Option<Box<Link>> }
+            invariant |p| match p.next { Some(q) => q.rank < p.rank, None => true, }
+        spec fn height(input: Option<Box<Link>>) -> int {
+            match input { Some(t) => t.rank + 1, None => 0, }
+        }
+        spec fn walk(total: int, chain: Option<Box<Link>>) -> int decreases height(chain) {
+            match chain { None => total, Some(piece) => walk(total, piece.next), }
+        }
+        fn main() {}";
+
+    fn render(source: &str) -> String {
+        let p = check_linked_package_as(
+            LanguageProfile::V0_2, &[("src/main.mkt", source.as_bytes())], &Options::default(), &[],
+        ).unwrap().program;
+        makoto_validate::validate(&p).unwrap();
+        let obs = enumerate_with(&p, Rules::V2).unwrap();
+        emit_with_jobs(&p, &obs, 1).unwrap().defs
+    }
+
+    #[test]
+    fn linked_decrease_uses_actual_projection_paths_and_branch() {
+        let text = render(CHAIN);
+        let body = text.split_once("def m_main.sf_walk ").unwrap().1;
+        assert_eq!(body.matches("match hbranch : ").count(), 1);
+        assert!(body.contains(":= x0_chain; match hbranch : m0 with | none => x0_total | some b0_piece =>"));
+        assert!(body.contains("termination_by ((MakotoPkg.m_main.sf_height x0_chain) + (1 : Int)).toNat"));
+        assert!(body.contains("have node := g0 b0_piece hbranch"));
+        assert!(body.contains("have bound : 0 ≤ b0_piece.f_rank := node.1.1.1"));
+        assert!(body.contains("have root : x0_chain = some b0_piece := hbranch"));
+        assert!(body.contains("unfold MakotoPkg.m_main.sf_height\n  cases link : b0_piece.f_next"));
+    }
+
+    #[test]
+    fn weak_link_invariant_gets_no_strict_decrease() {
+        let text = render(&CHAIN.replace("q.rank < p.rank", "q.rank <= p.rank"));
+        assert!(!text.contains("hbranch"));
+        assert!(text.contains("decreasing_by makoto_decreasing"));
+    }
 }

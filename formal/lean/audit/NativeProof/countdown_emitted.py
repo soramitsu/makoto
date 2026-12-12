@@ -7,12 +7,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 from assumption_ledger import item
+from countdown_projection import LINKED_DISPATCH_MUTATIONS
 from source_mutations import check_mutations
 
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[3]
 OUTPUT=HERE/"CountdownEmittedSource.lean"
-SHAPE="078dce6b6fe942d3ccb0e22bac97fe413c509daed753083ad54b544a8693a689"
+SHAPE="c4879a16d0a3098df54be76d6a8f045bc18319131d358072ed7e51b4532682c4"
 CASES=[
     ("strictRhs","Bool","true","false","let rhs = self.walk(v, depth)?;","let rhs = self.intern(Symbol::Unknown); let _ = v;"),
     ("guardWork","Bool","true","false","let guard = self.walk(c, depth)?;","let guard = self.intern(Symbol::Unknown); let _ = c;"),
@@ -83,7 +84,8 @@ def main():
     if args.mutations:
         check_mutations(s,extract,OUTPUT.name,["CountdownEmittedSource","CountdownEmitted"],
                         [(a,b,"CountdownEmitted") for _,_,_,_,a,b in CASES])
-        for a,b in [
+        shapes = [
+            *LINKED_DISPATCH_MUTATIONS,
             ("&self.own.module == module && &self.own.name == name","&self.own.name == name"),
             ("self.descent(&keys)?;","let _ = &keys;"),
             ("self.scoped(guard, false, b, depth)?;","self.scoped(guard, true, b, depth)?;"),
@@ -92,13 +94,14 @@ def main():
             ('Term::Hole => return Err("unresolved term hole in countdown declaration")','Term::Hole => Symbol::Unknown'),
             ("logic.walk(&def.body, 0)","logic.walk(&expected, 0)"),
             ("raw.calls != logic.calls","false"),
-        ]:
+        ]
+        for a,b in shapes:
             if s.count(a)!=1:raise ValueError(f"ambiguous mutation {a}")
             try: extract(s.replace(a,b))
             except ValueError as e:
                 if "unrecognized emitted" not in str(e):raise
             else:raise ValueError(f"unexpected accepted mutation {b}")
-        print("Rejected seven altered traversal rules and eight changes to recursion, scope, dispatch or closure checks.")
+        print(f"Rejected {len(CASES)} altered traversal rules and {len(shapes)} changes to recursion, scope, dispatch or closure checks.")
     if args.compiled:compiled()
 
 

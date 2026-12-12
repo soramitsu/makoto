@@ -9,14 +9,15 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-# Reviewed *unmodified* Defs, including UndoNode, its predicate, depth_of and replay.
-DEFS = "7fcc9b144a3cd501e2d5601dfb9b620b8df50e167af3c4c67907b8defba6bf7c"
-# Original goal digests from the 340-entry rules-2 coverage report.
+# Exact production Defs, including the guarded descent proof inside replay.
+DEFS = "fd62c1422a1bfb10176a16495a5cdb44611c32d2f5b688692cd7051296d0cc0b"
+# The rules-2 digests include Defs. The four statements are byte-identical
+# to those issued before Ukehi began printing the descent proof.
 REFINEMENTS = {
-    "view": "e32e991c221724addc44e01a36943975f3be18260cc23e1cb552d71938749ae9",
-    "restore": "35c0a38cb2db248e6c88122ac11e45fb673403f34e1aaa36d998f47d3a19eae8",
-    "replay": "d0103a0401aba549be39c860a7e28ae5739cad37782e085ab4ce05ee95ae97b4",
-    "origin": "672a32139a4e9caab9ddd97d070db00f14ab9acd3f8d7781ada6812d5d7daa25",
+    "view": "f2973668f554cb5c5f482576713257fbad63bc9b3bfe66af2a2ee8c5fcdf9856",
+    "restore": "eaad6890a5e8b7b7cdd8298543fc8738eee9414d6f52f96abfc2b42307daaec3",
+    "replay": "efc1b0ea7e2a67c917e717b48acf71c9c85830e244e32aefe3af6d9b549e6d17",
+    "origin": "9d5c5b1ece36159c49a4c77bd825fc636d5b2e3fb4f442a058774d4a6d4b11ff",
 }
 
 
@@ -53,11 +54,11 @@ def refinements(work):
 def witnesses(source):
     name = "def m_kvstore.sf_replay "
     before, rest = source.split(name)
-    declaration, after = rest.split("\n\n", 1)
+    declaration, _ = rest.split("\n\n", 1)
     params, body = declaration.split(" : (List Int) → Option (List Int) :=\n  @dite ((List Int) → Option (List Int)) ")
     domain, _ = body.split(" (Classical.propDecidable _) (fun g0 => ")
     node = "MakotoPkg.m_kvstore.T_07b6669656c647323556e646f4e6f64657d"
-    prefix = "import Makoto.V2\nimport audit.NativeProof.AxiomCheck\n" + before
+    imports = "import Makoto.V2\nimport audit.NativeProof.AxiomCheck\n"
     # The theorem is independent of replay. Its only extra hypothesis is the
     # equality that the Some pattern provides when the branch is reached.
     proof = f"""theorem replayEdge {params}
@@ -71,17 +72,21 @@ def witnesses(source):
   unfold m_kvstore.sf_depth_of
   cases link : b0_n.f_rest <;> simp [link] at inv ⊢ <;> omega
 """
-    # Instantiate the theorem at the actual call. Keep all terms, including
-    # the domain, off-domain value and termination measure, unchanged.
-    replay = declaration.replace("match m0 with", "match branch : m0 with").replace(
-        "decreasing_by makoto_decreasing",
-        "decreasing_by\n  exact Makoto.Termination.embedLast (replayEdge x0_m x0_u g0 b0_n branch)")
-    check = prefix + proof + "\n" + name + replay + "\n\n" + after + """
+    # Check all production declarations verbatim, before introducing the
+    # independent edge theorem used in the refinement proof of unwind.
+    check = imports + source + "\nnamespace MakotoPkg\n" + proof + """
+end MakotoPkg
 run_cmd do
   checkNativeProofAxioms ``MakotoPkg.replayEdge
   checkNativeProofAxioms ``MakotoPkg.m_kvstore.sf_replay
 """
-    inverted = prefix + proof.replace("f_rest < m_kvstore", "f_rest > m_kvstore") + "\nend\nend MakotoPkg\n"
+    inverted = imports + before + proof.replace("f_rest < m_kvstore", "f_rest > m_kvstore") + "\nend\nend MakotoPkg\n"
+    # Let a child have the same depth as its parent, changing only the
+    # incoming guard. The production decrease must then fail at its leaf.
+    strict = "b0_r.f_depth < w0.f_depth"
+    if declaration.count(strict) != 1:
+        raise ValueError("expected the strict depth comparison in the emitted replay guard")
+    weak = imports + source.replace(declaration, declaration.replace(strict, strict.replace("<", "≤")))
     # Reuse the precise emitted guard. The history step is false for arbitrary
     # inputs outside this domain, where replay returns its default value.
     check += f"""
@@ -91,13 +96,13 @@ def admitted {params} : Prop := {domain}
 end NativeProof.StoreOrigin
 """
     check += (HERE / "StoreOrigin.lean.inc").read_text(encoding="utf-8")
-    return check, inverted
+    return check, inverted, weak
 
 
 def main():
     with tempfile.TemporaryDirectory(prefix="kvstore-decrease-") as tmp:
         work = Path(tmp)
-        checked, inverted = witnesses(observe(work))
+        checked, inverted, weak = witnesses(observe(work))
         checked += "\n" + refinements(work)
         env = dict(os.environ, LEAN_PATH=os.pathsep.join([tmp, os.environ["LEAN_PATH"]]))
         opts = ["lean", "-DautoImplicit=false", "-Dlinter.unusedVariables=false",
@@ -109,12 +114,14 @@ def main():
         (work / "Descent.lean").write_text(checked)
         subprocess.run([*opts, "-o", "Descent.olean", "Descent.lean"], cwd=work, env=env, check=True)
         subprocess.run(["leanchecker", "Descent"], cwd=work, env=env, check=True)
-        (work / "Inverted.lean").write_text(inverted)
-        result = subprocess.run([*opts, "Inverted.lean"], cwd=work, env=env, capture_output=True, text=True)
-        line = inverted[:inverted.index("cases link : b0_n.f_rest")].count("\n") + 1
-        if result.returncode != 1 or not re.search(rf"Inverted\.lean:{line}:\d+: error: omega", result.stdout):
-            raise RuntimeError(f"expected rejection of the inverted decrease at omega: {result.stdout}{result.stderr}")
-    print("Checked replay descent and its inverse control, restoration at every key, "
+        for name, source in [("Inverted", inverted), ("Weak", weak)]:
+            filename = f"{name}.lean"
+            (work / filename).write_text(source)
+            result = subprocess.run([*opts, filename], cwd=work, env=env, capture_output=True, text=True)
+            line = source[:source.index("cases link : b0_n.f_rest")].count("\n") + 1
+            if result.returncode != 1 or not re.search(rf"{name}\.lean:{line}:\d+: error: omega", result.stdout):
+                raise RuntimeError(f"expected rejection of {name} at omega: {result.stdout}{result.stderr}")
+    print("Checked production replay descent, weak and inverse controls, restoration at every key, "
           "conditional origin preservation, incorrect saved values and the original "
           "view, restore, replay and origin refinement statements.")
 

@@ -12,7 +12,20 @@ from source_mutations import check_mutations
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 OUTPUT = HERE / "CountdownProjectionSource.lean"
-SHAPE = "7ac067833c8a02e38db170aea02cf51909e7f37beb1164c5441ce0dc40bc7d9c"
+SHAPE = "54865e1c54847f1f18e5f5e2e22688d264744722e95b299217529d62fe08a731"
+# Both source and emitted walks pin assess. The linked-fold recognizer has
+# its own tests. Here we check that it is called only after ordinary measure
+# selection fails, and only its success can admit a singleton call measure.
+LINKED_DISPATCH_MUTATIONS = [
+    ("let Some(measure) = measure(f) else", "let Some(measure) = measure(f).filter(|_| false) else"),
+    ("[Spec { kind: SpecKind::Call(..), .. }]", "[Spec { kind: SpecKind::Call(..), .. }, ..]"),
+    ("[Spec { kind: SpecKind::Call(..), .. }]", "[_]"),
+    ("&& linked::recognize", "|| linked::recognize"),
+    ("linked::recognize(p, f, &definition(p, f)?)?.is_some()", "true"),
+    ("linked::recognize(p, f, &definition(p, f)?)?.is_some()",
+     "linked::recognize(p, f, &definition(p, f)?)?.is_none()"),
+    ("return Ok(Err(MEASURE));\n    };", "return Ok(Ok(()));\n    };"),
+]
 CASES = [
     ("rhs", "Term::Let(var, Carrier::Int, Box::new(rhs), Box::new(body))",
      "Term::Let(var, Carrier::Int, Box::new({let _ = rhs; Term::True}), Box::new(body))"),
@@ -112,6 +125,7 @@ def main():
         check_mutations(s,translate,OUTPUT.name,["CountdownProjectionSource","CountdownProjection"],
                         [(a,b,"CountdownProjection") for _,a,b in CASES])
         shapes = [
+            *LINKED_DISPATCH_MUTATIONS,
             ("if payload.is_empty()", "if true"),
             ("Match(..) => return Err", "Match(..) if false => return Err"),
             ("Lift(a) | Coerce(a) | View(a) => child(a)?", "Lift(_) | Coerce(_) | View(_) => opaque(vec![])"),
