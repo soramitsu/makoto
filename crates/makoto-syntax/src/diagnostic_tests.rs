@@ -27,6 +27,10 @@ fn declaration_roles_attributes_and_parameter_forms() {
             ("fn «f»() {}", FN_BODY_ROLE),
             ("lemma «f»() {}", ITEM_NOT_ALLOWED_IN_ROLE),
             ("«#[inline(always)]» fn f();", BAD_ATTRIBUTE),
+            ("«#[err_only_on_alloc_failure(x)]» fn f();", BAD_ATTRIBUTE),
+            ("«#[err_only_on_alloc_failure]» fn f<T>(x: T);", BAD_ATTRIBUTE),
+            ("#[err_only_on_alloc_failure] «#[err_only_on_alloc_failure]» fn f();", BAD_ATTRIBUTE),
+            ("impl T { «#[err_only_on_alloc_failure]» fn f(); }", BAD_ATTRIBUTE),
         ],
     );
     check(FileRole::Proof, &[("fn «f»() {}", ITEM_NOT_ALLOWED_IN_ROLE)]);
@@ -36,6 +40,7 @@ fn declaration_roles_attributes_and_parameter_forms() {
             ("fn «f»();", FN_BODY_ROLE),
             ("«#[test]» struct S {}", BAD_ATTRIBUTE),
             ("«#[inline]» fn f() {}", BAD_ATTRIBUTE),
+            ("«#[err_only_on_alloc_failure]» fn f() {}", BAD_ATTRIBUTE),
             ("#[derive(Copy, «Debug»)] struct S {}", "E0223"),
             ("«#[derive(Copy)]» fn f() {}", BAD_ATTRIBUTE),
             ("#[derive(Copy)] «#[derive(Copy)]» struct S {}", BAD_ATTRIBUTE),

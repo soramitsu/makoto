@@ -87,6 +87,28 @@ impl Reporter {
         }
     }
 
+    /// Chapter 05 §11.5. Call only after publication or full acceptance, with
+    /// the fields derived locally from the checked program and the recipe.
+    pub(crate) fn services_assurance(&self, certificate: &ofuda::ofuda::Ofuda) {
+        let Some(services) = &certificate.services else { return };
+        self.status("Kotowari", format!(
+            "{} checked against its specification at stage {} under the trusted base and assumptions recorded in the Ofuda.",
+            certificate.package.name, certificate.stage.as_str(),
+        ));
+        self.status("Kotowari", "The trusted base includes the front end, monomorphiser, closure conversion, drop elaboration, Ukehi rules 2, proof checker and intrinsic contracts.");
+        if let Some(runtime) = &services.runtime {
+            let ids: Vec<_> = runtime.components.iter().map(|c| c.id.as_str()).collect();
+            if !ids.is_empty() {
+                self.status("Kotowari", format!("Trusted runtime components include {}.", ids.join(", ")));
+            }
+        }
+        for entry in &certificate.entry_points {
+            if services.partial.contains(entry) {
+                self.status("Kotowari", format!("Entry point {entry} is partially correct: termination not proved."));
+            }
+        }
+    }
+
     pub fn diagnostic(&self, d: &Diagnostic, map: &SourceMap) {
         if d.severity == Severity::Error {
             if let Ok(mut n) = self.errors.lock() {

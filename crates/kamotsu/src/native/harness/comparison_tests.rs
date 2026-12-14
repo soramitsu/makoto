@@ -266,7 +266,7 @@ fn configured_native_suite_counts_disagreements_but_skips_unrunnable_cases() {
     let mut tests = interpreter.run_tests(&mut Vec::new()).unwrap();
     let mut examples = interpreter.run_examples(&mut Vec::new()).unwrap();
     assert_eq!(
-        compare_all(&verified, &tests, &examples, path, &reporter).unwrap(),
+        compare(&verified, &tests, &examples, path, &reporter, None, None).unwrap(),
         0
     );
     assert_eq!(reporter.error_count(), 0);
@@ -276,14 +276,14 @@ fn configured_native_suite_counts_disagreements_but_skips_unrunnable_cases() {
     examples.examples[1].run = None;
     tests.tests[0].func = verified.program().entry.unwrap();
     assert_eq!(
-        compare_all(&verified, &tests, &examples, path, &reporter).unwrap(),
+        compare(&verified, &tests, &examples, path, &reporter, None, None).unwrap(),
         1
     );
     assert_eq!(reporter.error_count(), 1);
 
     examples.examples[0].inputs.clear();
     assert_eq!(
-        compare_all(&verified, &tests, &examples, path, &reporter).unwrap(),
+        compare(&verified, &tests, &examples, path, &reporter, None, None).unwrap(),
         0
     );
     assert_eq!(

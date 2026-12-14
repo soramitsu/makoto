@@ -227,6 +227,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             && self.env.lookup_local_ns(self.cx.module, &c.callee.name.name).is_none()
     }
 
+    fn vector_capacity(&self, c: &ast::Call) -> bool {
+        c.callee.prefix.is_none() && c.callee.name.name == "capacity" && self.env.services_operations(self.cx.module)
+    }
+
     fn spec_result_observer(&mut self, c: &ast::Call, m: SMode, span: Span) -> R<Spec> {
         if c.generics.is_some() || c.args.len() != 1 || c.args[0].borrow.is_some() {
             self.err(codes::BAD_ARGUMENTS, span, "a Result observer takes one value");
@@ -290,7 +294,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     }
                 }
             }
-            ExprKind::Call(c) if self.env.v02() && c.callee.prefix.is_none() && c.callee.name.name == "capacity" => Some(Ty::MathInt),
+            ExprKind::Call(c) if self.vector_capacity(c) => Some(Ty::MathInt),
             ExprKind::Call(c) if self.env.v02() && self.synth_ctor(c).is_some() => self.synth_ctor(c),
             ExprKind::Call(c) => {
                 self.env.quiet += 1;
@@ -472,7 +476,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::MethodCall(c) if self.env.v02() => self.collection_method(c, hint, span, m),
             ExprKind::Call(c) if self.is_collection_empty(c) => self.collection_empty(c, hint, span),
             ExprKind::Call(c) if self.result_observer(c) => self.spec_result_observer(c, m, span),
-            ExprKind::Call(c) if self.env.v02() && c.callee.prefix.is_none() && c.callee.name.name == "capacity" => {
+            ExprKind::Call(c) if self.vector_capacity(c) => {
                 if c.args.len() != 1 || c.args[0].borrow.is_some() || c.generics.is_some() {
                     self.err(codes::BAD_ARGUMENTS, span, "capacity takes one vector value");
                     return Err(());

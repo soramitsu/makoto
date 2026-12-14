@@ -501,22 +501,22 @@ fn main() -> u8 uses alloc {
 }
 
 const STORE_SPEC: &str = include_str!("../../../../examples/0.2/kvstore/src/kvstore.spec.mkt");
+const STORE_MAIN: &str = include_str!("../../../../examples/0.2/kvstore/src/main.mkt");
+const STORE_BODY: &str = include_str!("../../../../examples/0.2/kvstore/src/kvstore.mkt");
 const LINKED_STORE_EXAMPLES: usize = 13 + 12 + 9;
 
 fn store_program(spec: &str) -> Program {
+    check_store(spec, STORE_BODY, STORE_MAIN).unwrap()
+}
+
+fn check_store(spec: &str, body: &str, main: &str) -> Result<Program, Diagnostics> {
     let files = [
-        (
-            "src/main.mkt",
-            include_bytes!("../../../../examples/0.2/kvstore/src/main.mkt").as_slice(),
-        ),
+        ("src/main.mkt", main.as_bytes()),
         (
             "src/main.proof.mkt",
             include_bytes!("../../../../examples/0.2/kvstore/src/main.proof.mkt"),
         ),
-        (
-            "src/kvstore.mkt",
-            include_bytes!("../../../../examples/0.2/kvstore/src/kvstore.mkt"),
-        ),
+        ("src/kvstore.mkt", body.as_bytes()),
         (
             "src/kvstore.proof.mkt",
             include_bytes!("../../../../examples/0.2/kvstore/src/kvstore.proof.mkt"),
@@ -554,11 +554,34 @@ fn store_program(spec: &str) -> Program {
         &Options::default(),
         &modules,
         &modules.iter().cloned().collect(),
-    )
-    .unwrap_or_else(|ds| panic!("{}", ds.render(&source_map(&files))))
-    .program;
+    )?.program;
     makoto_validate::validate(&program).unwrap();
-    program
+    Ok(program)
+}
+
+#[test]
+fn kvstore_get_cannot_invent_an_allocation_error() {
+    let original = "let k: String = String::try_from(&key)?;\n    s.map.try_get_clone(&k)";
+    assert_eq!(STORE_BODY.matches(original).count(), 1);
+    for replacement in [
+        "Err(AllocError)",
+        "let k: String = String::try_from(&key)?;\n    Err(AllocError)",
+    ] {
+        let changed = STORE_BODY.replace(original, replacement);
+        let errors = check_store(STORE_SPEC, &changed, STORE_MAIN).unwrap_err();
+        assert!(errors.iter().any(|d| d.code == codes::UNJUSTIFIED_ALLOC_ERROR), "{errors:?}");
+    }
+}
+
+#[test]
+fn kvstore_demo_rejects_a_different_value_of_the_same_length() {
+    let changed = STORE_MAIN.replace(r#""colour", b"green""#, r#""colour", b"black""#);
+    let program = check_store(STORE_SPEC, STORE_BODY, &changed).unwrap();
+    let mut bytes = vec![];
+    let entry = makoto_interp::Interpreter::new(&program).unwrap().run_entry(&mut bytes).unwrap();
+    assert!(entry.run.contracts_ok() && entry.run.unknown.is_empty());
+    assert_eq!(entry.exit_status, Some(1));
+    assert_eq!(bytes, b"black\n");
 }
 
 #[test]
@@ -605,6 +628,20 @@ fn kvstore_runs_the_owned_examples_and_every_test_allocation_failure() {
     );
     assert_eq!(entry.exit_status, Some(0));
     assert_eq!(output, b"green\n-\ngreen\n");
+    // A read that fails after delete must not be mistaken for a missing
+    // key. The first put must also succeed, even though the second replaces it.
+    assert!(entry.run.allocations > 0);
+    for index in 0..entry.run.allocations {
+        let mut bytes = vec![];
+        let fault = Interpreter::new(&program).unwrap()
+            .with_alloc_failure(AllocFailure::At(index))
+            .run_entry(&mut bytes).unwrap();
+        assert_eq!(fault.exit_status, Some(1), "allocation {}: {bytes:?}", index + 1);
+        assert_eq!(fault.run.allocations, index + 1, "continued after allocation failure");
+        assert!(fault.run.contracts_ok() && fault.run.unknown.is_empty()
+            && fault.run.conformance.is_empty(), "{fault:?}");
+        assert_ne!(bytes, output, "success transcript after failure {}", index + 1);
+    }
     let examples = interpreter.run_examples(&mut std::io::sink()).unwrap();
     assert_eq!(examples.examples.len(), LINKED_STORE_EXAMPLES);
     for example in examples.examples {

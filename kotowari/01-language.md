@@ -1081,6 +1081,28 @@ trusted contracts are in `std::intrinsics` (D-181). `cap(v)` is the capacity vie
 
 `len()` applies to `Vec` as to slices.
 
+#### Errors conditional on allocation failure (0.2)
+
+In a specification, a total, non-generic free function returning
+`Result<T, AllocError>` can carry `#[err_only_on_alloc_failure]`.
+On a normal return, if every reached `vec_try_reserve` during the call
+(including in callees) succeeded, the outer result must be `Ok`. This
+includes the case of no reservations. A failed reservation can reflect
+a size limit as well as an allocator refusal. A function can recover
+from failure and still return `Ok`. The usual postconditions describe
+the payload and any changes to state.
+
+The front end checks this condition on validated Core. It follows
+reservation results, Boolean negation and result tags through branches
+and calls. Mutable loans invalidate facts about their root. A callee
+summary must hold for arbitrary inputs, without assuming its own
+conclusion. An unproved return, unsupported control flow or exhaustion
+of the analysis bounds produces E0705. The current limits are 64 nested
+levels and a budget of 1,000,000 units per annotated function, charging
+each visited block for its statements, locals and one additional unit.
+Removing the guarantee weakens the public interface. The condition
+adds no premise or proof rule to Ukehi.
+
 ### 8.10 Loans of elements, subslices and payloads
 
 §4.3 rule 3 is replaced. A **borrowable place** is a local, a reference parameter, an

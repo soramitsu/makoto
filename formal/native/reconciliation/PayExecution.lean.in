@@ -1,0 +1,50 @@
+import Machine
+import PayLinked
+import PayCore
+
+namespace NiuePay.A64
+open NiuePay.Batch
+set_option maxRecDepth 8192
+set_option maxHeartbeats 4000000
+
+def payBytes : List Nat := [@BYTES@]
+def payImage : List Nat := [@WORDS@]
+
+theorem payEndian : readWords payBytes = some payImage := by rfl
+
+private theorem liftedPayEntry (n : Lengths) (t : Totals) :
+    payEntryRun payImage n t = @ENTRY@ := by rfl
+
+theorem payEntry (n : Lengths) (t : Totals) :
+    payEntryRun payImage n t = some (start n t) := by
+  rw [liftedPayEntry, ← payStartEq]
+  unfold payStart
+  simp only [apply_ite some]
+
+private theorem liftedPayIteration (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    payIterationRun payImage n i t r = @ITERATION@ := by rfl
+
+theorem payStep (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    payIterationRun payImage n i t r = some (advance n i t r) := by
+  rw [liftedPayIteration, ← payAdvanceEq]
+  unfold payAdvance
+  simp only [apply_ite some]
+
+theorem payDecoded (n : Lengths) (t : Totals) (rows : List Row) :
+    payDecodedMachine payBytes n t rows = batchMachine (start n t) (advance n) rows :=
+  machineFor_eq payEntryRun payIterationRun payEndian n t rows _ _ (payEntry n t) (payStep n)
+
+/-- The optimized source machine and the 112-byte-frame binary agree for
+every legal input. The result includes all partial prefixes and refusals. -/
+theorem payExecution (n : Lengths) (t : Totals) (rows : List Row)
+    (size : n.valid → rows.length = n.kind.toNat) :
+    let core := payMachine n t rows
+    let machine := payDecodedMachine payBytes n t rows
+    ∃ out, core.returns .entry out ∧ machine.returns .entry out ∧
+      (∀ other, core.returns .entry other → out = other) ∧
+      (∀ other, machine.returns .entry other → out = other) ∧ BatchPost n t rows out := by
+  rw [payCore, payDecoded]
+  exact coreLinkedBatch n t rows size
+
+#print axioms payExecution
+end NiuePay.A64

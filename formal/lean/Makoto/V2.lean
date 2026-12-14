@@ -85,3 +85,21 @@ opaque Makoto.V2.Env.lookup : List Int → List Int → Int
 /-- H4 gives a function of the complete input bytes on success. No
 definition, injectivity, or guarantee of success is available to proofs. -/
 opaque Makoto.V2.Host.os_x25519_public : List Int → List Int
+
+opaque Makoto.V2.Host.os_x25519_shared : List Int → List Int → List Int
+
+opaque Makoto.V2.Host.os_mlkem768_public : List Int → List Int
+
+opaque Makoto.V2.Host.os_mlkem768_decap : List Int → List Int → List Int
+
+/-- Key, nonce, used associated data and its length, used plaintext and its length. -/
+opaque Makoto.V2.Host.os_chacha_seal : List Int → List Int → List Int → Int → List Int → Int → List Int
+
+/-- The last byte input includes the authentication tag. -/
+opaque Makoto.V2.Host.os_chacha_open : List Int → List Int → List Int → Int → List Int → Int → List Int
+
+/-- Used password, its length, salt, memory, time and lanes. -/
+opaque Makoto.V2.Host.os_argon2id : List Int → Int → List Int → Int → Int → Int → List Int
+
+/-- Key, used message, its length, domain separation tag and augmentation. -/
+opaque Makoto.V2.Host.os_bls_sign : List Int → List Int → Int → List Int → List Int → List Int

@@ -103,7 +103,8 @@ fn an_unmodified_release_is_accepted_and_the_outcomes_are_distinct() {
     // A verifier without the native tool environment can only reach "source-proof replay
     // passed", which is not an acceptance.
     let reporter = Reporter::silent();
-    let ctx = Ctx::new(pkg.clone(), &reporter);
+    let mut ctx = Ctx::new(pkg.clone(), &reporter);
+    ctx.request.unreviewed = true;
     let out = verify(&ctx, &o, &a, None, &VerifyOptions { no_native: true, jobs: Some(3) });
     assert_eq!(out, Outcome3::SourceProofReplayPassed);
     assert_ne!(out.exit_code(), 0);

@@ -17,6 +17,7 @@ PROFILE_4 = "makoto-linear/4"
 CONTIGUOUS = "makoto-linear/4-contiguous/1"
 GUARDED_PUSH = "makoto-linear/4-guarded-push/1"
 HOST_EQUALITY = "makoto-linear/4-host-equality/1"
+CRYPTO_EQUALITY = "makoto-linear/4-crypto-equality/1"
 CLOSED_CONSTRUCTOR = "makoto-linear/4-closed-constructor/1"
 GUARDED_DATA = "makoto-linear/4-guarded-data/1"
 RECORD_CASES = "makoto-linear/4-record-cases/1"
@@ -30,7 +31,7 @@ FOLD_STEP = "makoto-linear/4-fold-step/1"
 MAP_CANCEL = "makoto-linear/4-map-cancel/1"
 MAP_UPDATES = "makoto-linear/4-map-updates/1"
 RECORD_CONCAT = "makoto-linear/4-record-concat/1"
-PREPARED_PROFILES = (CONTIGUOUS, GUARDED_PUSH, HOST_EQUALITY, CLOSED_CONSTRUCTOR,
+PREPARED_PROFILES = (CONTIGUOUS, GUARDED_PUSH, HOST_EQUALITY, CRYPTO_EQUALITY, CLOSED_CONSTRUCTOR,
                      GUARDED_DATA, RECORD_CASES, FINITE_COLLECTIONS, CONSTRUCTOR_EQUALITY,
                      RECORD_SEQUENCES, CLOSED_STORE, RECORD_PATHS, STRUCTURAL_WF, FOLD_STEP, MAP_CANCEL, MAP_UPDATES, RECORD_CONCAT)
 

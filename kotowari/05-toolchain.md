@@ -1876,6 +1876,17 @@ result. Inlining is limited to four projected call sites and 32,768 estimated
 Core statements per producer, including its scalar callees. Full-array callers
 and public exports retain the ordinary calling convention.
 
+For programs using only 0.1 Core constructs, release C can also inline a
+record update called at one production site inside a loop body. The first
+argument must borrow a whole local record mutably. The other runtime
+arguments are one or more scalar values, and the result must be scalar.
+The helper and its callees must have bodies, be free of effects and contain
+no recursion or loops. The emitter limits expansion to 512 estimated Core
+operations per call and twelve Core call sites, including calls from tests.
+It counts sites before splitting guarded loops. The hint applies only to
+the private C function. Checked builds and public entry points keep their
+existing signatures.
+
 For the SHA-256 compression transition in `makoto-sha2` revision `234a3df9`, the
 release C emitter recognizes the executable bodies of both the block function and
 its rotate helper, including the round constants, message schedule and feedforward.
@@ -2157,13 +2168,24 @@ This section amends §1 to §10 for 0.2 (ch. 09). Where it is silent, the 0.1 te
 | --- | --- |
 | `kamotsu run/test … --sched-seed S` | the interpreter's task scheduler seed (D-197); default 0 |
 | `kamotsu run/test … --alloc-fail-at N` / `--alloc-fail-seed S` | make allocation `N` fail (counting from 1), or fail allocations pseudo-randomly from seed `S`. The two options exclude each other |
-| `kamotsu run/test … --world FILE` | JSON world for `time`, `rand` and `env` in the interpreter: `{"env": {...}, "args": [...], "steady_ms": [...], "unix_ms": [...], "random_hex": "..."}`. Exhausted sequences make the run `inconclusive` |
+| `kamotsu run/test … --world FILE` | JSON world for `time`, `rand` and `env` in the interpreter and in native test comparisons: `{"env": {...}, "args": [...], "steady_ms": [...], "unix_ms": [...], "random_hex": "..."}`. Exhausted sequences make the run `inconclusive` |
 | `kamotsu test --native --sanitize` | also build the checked native tests with AddressSanitizer and ThreadSanitizer as separate builds (development only; never a release) |
 | `makotoc emit-rust PACKAGE` | emit a Rust binding crate for the `emit-c --library` interface (§11.9) |
 
 Each interpreter test starts from the specified world. Clocks contain nonnegative
 millisecond values through `i64::MAX` and `random_hex` uses lowercase byte pairs.
 An exhausted world or Core conformance error returns status 3 and stops comparison.
+With `kamotsu test --native --world FILE`, each checked native case starts
+with the same data and fresh cursors as its interpreter run. Wall clock
+milliseconds and seconds share one sequence. An invalid random-byte request
+leaves the cursor unchanged. A native over-read fails the comparison.
+The native scheduler still controls task order. For a supplied world,
+the scheduler clock starts at zero and advances to the latest steady
+reading or expired deadline. Successful relative sleeps advance time
+from their start. A repeated deadline expires immediately. A permit or
+cancellation does not advance the clock. An unbounded park stays unbounded. The test inputs have no effect on proofs, normal
+native runs or release artifacts.
+
 The JSON records for `run`, tests and executed examples include `allocations` and
 `tasks_spawned`.
 

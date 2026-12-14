@@ -87,7 +87,7 @@ def check_binding(profile, base, goal, cert):
 def binding_controls(fixtures):
     # Wire validity alone does not imply that a witness belongs at this
     # occurrence. Test the two versions and each prepared subprofile separately.
-    for name in ("direct", "v4-raw", "v4-prepare", "v4-contiguous", "v4-push", "v4-host", "v4-constructor", "v4-data", "v4-records",
+    for name in ("direct", "v4-raw", "v4-prepare", "v4-contiguous", "v4-push", "v4-host", "v4-crypto", "v4-constructor", "v4-data", "v4-records",
                  "v4-finite", "v4-equality", "v4-sequences", "v4-closed_store", "v4-record_paths", "v4-structural_wf",
                  "v4-fold_step", "v4-map_cancel", "v4-map_updates", "v4-record_concat"):
         cert = json.loads(fixtures[name].read_bytes())
@@ -156,6 +156,7 @@ def compare(work, archives, lean_path):
     verdicts = dict(zip(fixtures, reference[:len(fixtures)], strict=True))
     for name in ("direct", "wire-steps", "escaped-name", "max-i64", "exists-min",
                  "v4-raw", "v4-prepare", "v4-contiguous", "v4-push", "v4-host", "v4-constructor", "v4-data", "v4-records",
+                 "v4-crypto", "v4-crypto-tree", "v4-crypto-pruned", "v4-crypto-parts",
                  "v4-finite", "v4-equality", "v4-equality-tree", "v4-equality-pruned", "v4-equality-parts",
                  "v4-sequences", "v4-sequences-tree", "v4-sequences-pruned", "v4-sequences-parts",
                  "v4-closed_store", "v4-closed_store-tree", "v4-closed_store-pruned", "v4-closed_store-parts",

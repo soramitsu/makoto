@@ -1,0 +1,145 @@
+import RoomEntry
+
+/-!
+One row of each linked ARM64 loop, from its first indexed read through
+either RET or the next visit to that same PC. The live state at a backedge
+is checked by the same projection that accepts entry into the loop.
+-/
+namespace NiuePay.A64.Room
+open NiuePay.Batch
+set_option maxRecDepth 8192
+set_option maxHeartbeats 6000000
+
+def loopPC (fast : Bool) : Nat := if fast then 68 else 130
+
+/-- Reconstitute only the live locations. Dead registers, flags and
+uninitialized spill slots cannot be read by the interpreter. -/
+def atHead (fast : Bool) (t : Totals) : CPU where
+  frame := true
+  x := fun k => match k with
+    | 0 => .totals
+    | 1 => .literal 3
+    | 2 => .word t.wh
+    | 3 => .word t.wl
+    | 4 => .word t.ph
+    | 5 => .data 4
+    | 6 => .data 5
+    | 7 => .data 6
+    | 8 => .index
+    | 9 => .word t.m
+    | 10 => .word t.p
+    | 11 => .word t.qh
+    | 12 => .word (if fast then t.ql else t.sl)
+    | 13 => .word t.sh
+    | 14 => if fast then .word t.sl else .unknown
+    | 15 => .word t.ch
+    | 16 => .word t.cl
+    | 19 => .length 0
+    | 20 => .data 0
+    | 21 => .data 1
+    | 22 => .data 2
+    | 23 => .data 3
+    | 24 => .data 7
+    | _ => .unknown
+  stack := fun off => match off with
+    | 0 => if fast then .unknown else .word t.ql
+    | 8 => .word t.pl
+    | _ => match savedSlots.lookup off with
+      | some j => .saved j
+      | none => .unknown
+
+theorem headRoundTrip (fast : Bool) (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    head ⟨n, t, some (i,r)⟩ (atHead fast t) fast = some (.loop fast i t) := by
+  cases fast <;> rfl
+
+private def backedge (c : Context) (s : CPU) (fast : Bool) : Result := do
+  let .loop flag i t ← head c s fast | none
+  guard (flag == fast)
+  return .more i t
+
+/-- CINC HS is CSINC with identical sources and condition LO. It consumes
+the carry of the last flag-setting sum and leaves those flags intact. -/
+def incHs (c : Context) (s : CPU) (d a : Nat) : Option CPU := do
+  let .add x y := s.flags | none
+  let hi ← scalar c (s.x a)
+  return s.put d (.word (if y.toNat + x.toNat < 2^64 then hi else hi + 1))
+
+def runIteration (code : Nat → Option Op) (c : Context) (fast : Bool) :
+    Nat → Nat → CPU → Result
+  | 0, _, _ => none
+  | fuel+1, pc, s =>
+    let go := fun dest st =>
+      if dest == loopPC fast then backedge c st fast
+      else if dest == loopPC (!fast) then none
+      else runIteration code c fast fuel dest st
+    match code pc with
+    | some (.base .ret) => finish c s
+    | some (.base (.jump dest)) => go dest s
+    | some (.base (.bCond cond dest)) => branch s.flags cond (go dest s) (go (pc+1) s)
+    | some (.base (.cbz narrow nonzero a dest)) => do
+      let yes := if nonzero then pc+1 else dest
+      let no := if nonzero then dest else pc+1
+      if narrow then
+        let .byte x := s.x a | none
+        if x = 0 then go yes s else go no s
+      else
+        let x ← scalar c (s.x a)
+        if x = 0 then go yes s else go no s
+    | some (.base (.tbz a bit dest)) => testBit (s.x a) bit (go dest s) (go (pc+1) s)
+    | some (.base (.tbnz a bit dest)) => testBit (s.x a) bit (go (pc+1) s) (go dest s)
+    | some (.incHs d a) => do go (pc+1) (← incHs c s d a)
+    | some (.base op) => do go (pc+1) (← transfer c s op)
+    | _ => none
+
+def iterateWords (words : List Nat) (fast : Bool) (n : Lengths) (i : Word)
+    (t : Totals) (r : Row) : Result :=
+  runIteration (fun pc => words[pc]?.bind (decodeRoom pc)) ⟨n, t, some (i,r)⟩
+    fast 64 (loopPC fast) (atHead fast t)
+
+def iteration (fast : Bool) (n : Lengths) (i : Word) (t : Totals) (r : Row) : Result :=
+  (readWords bytes).bind fun words => iterateWords words fast n i t r
+
+def fastTree (n : Lengths) (i : Word) (t : Totals) (r : Row) : Exit Totals :=
+  @FAST@
+
+def slowTree (n : Lengths) (i : Word) (t : Totals) (r : Row) : Exit Totals :=
+  @SLOW@
+
+private theorem reduceFast (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    iterateWords image true n i t r = @FAST_RESULT@ := by rfl
+
+private theorem reduceSlow (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    iterateWords image false n i t r = @SLOW_RESULT@ := by rfl
+
+theorem liftedFast (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    iteration true n i t r = some (fastTree n i t r) := by
+  unfold iteration
+  rw [endian, Option.bind_some, reduceFast]
+  simp only [fastTree, apply_ite some]
+
+theorem liftedSlow (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    iteration false n i t r = some (slowTree n i t r) := by
+  unfold iteration
+  rw [endian, Option.bind_some, reduceSlow]
+  simp only [slowTree, apply_ite some]
+
+#print axioms headRoundTrip
+#print axioms liftedFast
+#print axioms liftedSlow
+
+namespace IterationChecks
+
+private def one : Lengths := ⟨1,1,1,1,1,1,1,1⟩
+private def two : Lengths := ⟨2,2,2,2,2,2,2,2⟩
+private def zero : Totals := ⟨0,0,0,0,0,0,0,0,0,0,0,0⟩
+private def slow : Totals := { zero with m := top }
+private def full : Totals := { zero with ph := top, pl := top }
+private def maint : Row := ⟨0,1,0,1,0,0,0,4⟩
+private def pay : Row := ⟨1,1,1,0,1,1,1,11⟩
+
+-- A fault is distinct from an instruction change that returns a different
+-- code, committed record, or next head. Check the precise altered results.
+@CONTROLS@
+
+end IterationChecks
+end NiuePay.A64.Room

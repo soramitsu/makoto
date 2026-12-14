@@ -8,6 +8,7 @@ fn main() {
     let package = args.next().unwrap().into_string().unwrap();
     let modules = match package.as_str() {
         "makoto_text" => vec!["string".to_owned()],
+        "makoto_collections" => vec!["string".to_owned(), "collections".to_owned()],
         "kvstore" => vec!["collections".to_owned(), "string".to_owned()],
         _ => panic!("unexpected package"),
     };
@@ -19,9 +20,13 @@ fn main() {
         })
         .collect();
     // Model the library entry point exactly as kamotsu/src/package/local.rs.
-    let std = if package == "makoto_text" {
+    let std = if package != "kvstore" {
         sources.push(("src/main.mkt".to_owned(), b"fn main() {}\n".to_vec()));
-        Default::default()
+        if package == "makoto_collections" {
+            ["string".to_owned()].into_iter().collect()
+        } else {
+            Default::default()
+        }
     } else {
         modules.iter().cloned().collect()
     };
@@ -45,16 +50,18 @@ fn main() {
     makoto_validate::validate(&program).unwrap();
     let obs = ukehi::enumerate_with(&program, ukehi::Rules::V2).unwrap();
     let bundle = ukehi::emit_with_jobs(&program, &obs, 1).unwrap();
-    for g in &bundle.goal_names {
-        let Some(item) = g.id.strip_prefix("string::string::String::") else {
-            continue;
-        };
-        if !item.contains(".postcondition.") && !item.contains(".assert.") {
-            continue;
-        }
-        let index = g.number;
-        fs::write(out.join(format!("{index}.goal")), &g.statement).unwrap();
-        println!("{index} {} {}", g.id, g.digest);
-    }
     fs::write(out.join("Defs.lean"), bundle.defs).unwrap();
+    use std::fmt::Write;
+    let mut rows = String::new();
+    let mut statements = String::new();
+    assert_eq!(obs.list.len(), bundle.goal_names.len());
+    for (o, g) in obs.list.iter().zip(&bundle.goal_names) {
+        assert_eq!(o.id, g.id);
+        writeln!(rows, "{}\t{}\t{}", o.id, o.class.as_str(), g.digest).unwrap();
+        assert!(!g.statement.contains('\0'));
+        statements.push_str(&g.statement);
+        statements.push('\0');
+    }
+    fs::write(out.join("inventory.tsv"), rows).unwrap();
+    fs::write(out.join("statements"), statements).unwrap();
 }

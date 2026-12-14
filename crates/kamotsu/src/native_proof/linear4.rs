@@ -61,7 +61,11 @@ pub(super) fn prepare_push(goal: &Goal, definitions: &DefinitionBodies) -> R<Goa
 }
 
 pub(super) fn prepare_host(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
-    prepare_with(goal, definitions, host_equality::prepare)
+    prepare_with(goal, definitions, |p| host_equality::prepare(p, host_equality::Profile::Host))
+}
+
+pub(super) fn prepare_crypto(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, |p| host_equality::prepare(p, host_equality::Profile::Crypto))
 }
 
 pub(super) fn prepare_closed_store(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {

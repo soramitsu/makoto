@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import json
 import platform
 from pathlib import Path
 import shutil
@@ -15,11 +16,62 @@ HERE = Path(__file__).resolve().parent
 NAME = "niue_fee_reconciliation"
 
 
+def compile_commands(thread_cpu):
+    return [
+        [
+            "clang", "-std=c11", "-O3", "-fwrapv", "-fno-strict-aliasing", "-fno-builtin",
+            "-c", "kernel.c", "-o", "kernel.o",
+        ],
+        [
+            "rustc", "--edition=2021", "--cfg", "inline_port",
+            *(["--cfg", "thread_cpu"] if thread_cpu else []), "-C", "opt-level=3",
+            "-C", "codegen-units=1", "-C", "lto=fat", "-C", "link-arg=kernel.o",
+            "main.rs", "-o", "measure",
+        ],
+    ]
+
+
+def archive(root, args, versions, measure):
+    destination = args.archive
+    destination.mkdir()
+    for name in ("main.rs", "selfcheck.rs", "oracles.rs", "timing.rs", "kernel.c",
+                 "kernel.o", "measure", "trials.csv"):
+        shutil.copy2(root / name, destination / name)
+    for name in ("src", "target/release"):
+        shutil.copytree(root / "package" / name, destination / "package" / name)
+    for name in ("Kamotsu.toml", "Kamotsu.lock"):
+        shutil.copyfile(root / "package" / name, destination / "package" / name)
+    (destination / "measurement.log").write_bytes(measure.stdout)
+
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    manifest = {
+        "format": 1,
+        "platform": platform.platform(),
+        "versions": versions,
+        "tools": {name: digest(root / name) for name in ("kamotsu", "makotoc")},
+        "commands": compile_commands(args.thread_cpu),
+        "samples": args.samples,
+        "thread_cpu": args.thread_cpu,
+        "exit": measure.returncode,
+        "files": {str(p.relative_to(destination)): digest(p)
+                  for p in sorted(destination.rglob("*")) if p.is_file()},
+    }
+    index = json.dumps(manifest, sort_keys=True, indent=2) + "\n"
+    (destination / "manifest.json").write_text(index, encoding="utf-8")
+    print(f"{digest(destination / 'manifest.json')}  {destination / 'manifest.json'}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path, help="reconciliation package with selfcheck/")
     parser.add_argument("--tools", type=Path, default=Path("target/release"))
     parser.add_argument("--samples", type=int, default=60)
+    parser.add_argument(
+        "--archive", type=Path,
+        help="retain the exact linked binary, sources, release, raw trials and digests in a new directory",
+    )
     parser.add_argument(
         "--trials-csv", type=Path,
         help="save execution order and elapsed nanoseconds for every measured trial to a new file",
@@ -43,14 +95,18 @@ def main():
     args = parser.parse_args()
     if args.samples < 6 or args.samples % 6:
         parser.error("--samples must be a positive multiple of six")
+    if args.archive and (args.archive.exists() or not args.archive.parent.is_dir()):
+        parser.error("--archive requires a new directory in an existing directory")
     if args.thread_cpu and sys.platform not in ("darwin", "linux"):
         parser.error("--thread-cpu requires the macOS or Linux clock in the fixture")
     if args.trials_csv and (args.trials_csv.exists() or not args.trials_csv.parent.is_dir()):
         parser.error("--trials-csv requires a new file in an existing directory")
 
     print(platform.platform(), flush=True)
-    subprocess.run(["clang", "--version"], check=True)
-    subprocess.run(["rustc", "--version"], check=True)
+    versions = {}
+    for tool in ("clang", "rustc"):
+        versions[tool] = subprocess.check_output([tool, "--version"], text=True).strip()
+        print(versions[tool], flush=True)
     with tempfile.TemporaryDirectory(prefix="makoto-reconciliation-") as tmp:
         root = Path(tmp)
         pkg = root / "package"
@@ -90,22 +146,24 @@ def main():
         for path in [root / "kernel.c", *sorted(root.glob("*.rs"))]:
             print(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}", flush=True)
 
-        run(
-            "clang", "-std=c11", "-O3", "-fwrapv", "-fno-strict-aliasing", "-fno-builtin",
-            "-c", "kernel.c", "-o", "kernel.o",
-        )
-        run(
-            "rustc", "--edition=2021", "--cfg", "inline_port",
-            *(["--cfg", "thread_cpu"] if args.thread_cpu else []), "-C", "opt-level=3",
-            "-C", "codegen-units=1", "-C", "lto=fat", "-C", "link-arg=kernel.o",
-            "main.rs", "-o", "measure",
-        )
+        for build in compile_commands(args.thread_cpu):
+            run(*build)
         command = ["./measure", str(args.samples)]
-        if args.trials_csv:
+        if args.archive:
+            command.append("trials.csv")
+        elif args.trials_csv:
             command.append(str(args.trials_csv.absolute()))
-        measure = subprocess.run(command, cwd=root)
+        measure = subprocess.run(command, cwd=root, stdout=subprocess.PIPE if args.archive else None)
+        if args.archive:
+            sys.stdout.buffer.write(measure.stdout)
+            sys.stdout.buffer.flush()
         if measure.returncode not in (0, 2):
             measure.check_returncode()
+        if args.archive:
+            archive(root, args, versions, measure)
+            if args.trials_csv:
+                with args.trials_csv.open("xb") as out:
+                    out.write((root / "trials.csv").read_bytes())
         if args.mutations:
             (pkg / "rejection").mkdir()
             driver = pkg / "rejection" / "mutants.py"

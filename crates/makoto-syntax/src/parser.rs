@@ -646,7 +646,7 @@ impl<'s> Parser<'s> {
         };
         let span = self.sp(lo);
         let item = Item { doc: doc_comment(&docs), attrs, vis, kind, span };
-        self.check_attrs(&item);
+        self.check_attrs(&item, false);
         self.check_role(&item);
         Ok(Some(item))
     }
@@ -672,15 +672,26 @@ impl<'s> Parser<'s> {
 
     /// Check each supported attribute's arguments, item kind and uniqueness (ch. 01 §7, §8.3,
     /// §8.5, §8.9): `#[test]`, `#[inline(always)]`, `#[derive(…)]` of `Copy`, `Clone` and `Eq`
-    /// on a struct or enum, and `#[linear]` on a struct. Other derives are macros, which 0.2
-    /// excludes.
-    fn check_attrs(&mut self, item: &Item) {
+    /// on a struct or enum, `#[linear]` on a struct, and `#[err_only_on_alloc_failure]`
+    /// on a free function declaration. Other derives are macros, which 0.2 excludes.
+    fn check_attrs(&mut self, item: &Item, member: bool) {
         if matches!(item.kind, ItemKind::Example(_) | ItemKind::Use(_) | ItemKind::Mod(_)) {
             return; // already reported
         }
         for (i, a) in item.attrs.iter().enumerate() {
             let data = matches!(item.kind, ItemKind::Struct(_) | ItemKind::Enum(_));
             let msg = match a.name.name.as_str() {
+                "err_only_on_alloc_failure" => {
+                    if !a.args.is_empty() {
+                        Some("`#[err_only_on_alloc_failure]` takes no arguments".into())
+                    } else if member || !matches!(&item.kind, ItemKind::Fn(f)
+                        if f.body.is_none() && f.generics.is_none() && f.partial.is_none())
+                    {
+                        Some("`#[err_only_on_alloc_failure]` requires a non-generic, total free function declaration in a specification".into())
+                    } else {
+                        None
+                    }
+                }
                 "test" if !a.args.is_empty() => Some("`#[test]` takes no arguments".to_string()),
                 "test" if !matches!(item.kind, ItemKind::Fn(_)) => {
                     Some("`#[test]` applies only to exec functions".to_string())
@@ -721,7 +732,7 @@ impl<'s> Parser<'s> {
                 }
                 "test" | "inline" | "linear" => None,
                 other => Some(format!(
-                    "unknown attribute `{other}`; expected `#[derive(…)]`, `#[linear]`, `#[test]` or \
+                    "unknown attribute `{other}`; expected `#[derive(…)]`, `#[linear]`, `#[err_only_on_alloc_failure]`, `#[test]` or \
                      `#[inline(always)]`"
                 )),
             };
@@ -741,19 +752,20 @@ impl<'s> Parser<'s> {
         let head = item.kind.name().map_or(item.span, |n| n.span);
         let kw = item.kind.keyword();
         match (&item.kind, role) {
-            // Inherent methods use the same declaration/body split as free
-            // functions. A trait implementation must stay in the implementation.
-            (ItemKind::Impl(i), FileRole::Spec)
-                if i.trait_ref.is_none() && !i.items.is_empty()
-                    && i.items.iter().all(|m| matches!(m.kind, ItemKind::Fn(_) | ItemKind::SpecFn(_))) =>
+            // Executable methods follow the free-function declaration/body split.
+            // An inherent view has a logical body even in the interface (§8.5).
+            (ItemKind::Impl(i), FileRole::Spec | FileRole::Impl)
+                if i.trait_ref.is_none() && (role == FileRole::Impl || !i.items.is_empty()) =>
             {
                 for member in &i.items {
-                    self.check_role(member);
-                }
-            }
-            (ItemKind::Impl(i), FileRole::Impl) if i.trait_ref.is_none() => {
-                for member in &i.items {
-                    self.check_role(member);
+                    match &member.kind {
+                        ItemKind::SpecFn(f) if f.name.name != "view" || f.body.is_none() => self.report(
+                            codes::ITEM_NOT_ALLOWED_IN_ROLE,
+                            f.name.span,
+                            "an inherent specification function must define `spec fn view(&self) -> V` with a body",
+                        ),
+                        _ => self.check_role(member),
+                    }
                 }
             }
             (ItemKind::Fn(f), FileRole::Impl) if f.body.is_none() => self.report(
@@ -948,7 +960,7 @@ impl<'s> Parser<'s> {
                 );
             }
         } else {
-            self.check_attrs(&item);
+            self.check_attrs(&item, true);
         }
         Ok(Some(item))
     }

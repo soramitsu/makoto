@@ -15,6 +15,7 @@ use std::rc::Rc;
 struct Library {
     sources: Snapshot,
     dependency: Dependency,
+    language: ofuda::Language,
     modules: BTreeSet<String>,
 }
 
@@ -135,7 +136,7 @@ fn compile(control: &Path, mut graph: graph::Graph, mut measure: Option<&mut Mea
                 link_std(&std_files, &name, &node.edges, &mut closure, &mut carried)?;
             }
             let pkg = if name == root_name && node.manifest.library.is_none() && closure.is_empty() {
-                check_snapshot(&node.directory, node.snapshot.clone(), &[], &BTreeSet::new())?
+                check_snapshot(&node.directory, node.snapshot.clone(), &[], &BTreeSet::new(), &BTreeSet::new())?
             } else {
                 link(&node.directory, &node.snapshot, &node.manifest, &closure, false)?
             };
@@ -189,6 +190,7 @@ fn compile(control: &Path, mut graph: graph::Graph, mut measure: Option<&mut Mea
         }
         let lib = Library {
             sources: node.snapshot,
+            language: node.manifest.language,
             dependency: Dependency {
                 tree: pkg.inventory.tree,
                 policy: node.policy,
@@ -237,6 +239,7 @@ fn link_std(
         let manifest = ofuda::parse_manifest(&text, makoto_base::FileId(0)).map_err(LoadError::without_map)?;
         let pkg = link(Path::new("<toolchain>/std"), &snapshot, &manifest, &Closure::new(), true)?;
         *carried = Some(Rc::new(Library {
+            language: manifest.language,
             dependency: Dependency {
                 tree: pkg.inventory.tree,
                 policy: pkg.policy(),
@@ -286,11 +289,17 @@ fn link(
         }
     }
     let mut linked = BTreeSet::new();
+    let mut legacy_modules = BTreeSet::new();
     let mut sources = Vec::new();
     let mut borrowed_scripts = BTreeSet::new();
     let mut records = Vec::new();
     for (name, lib) in libraries {
         linked.extend(lib.modules.iter().cloned());
+        // Use only the modules owned by this manifest, not the transitive
+        // list in its dependency record. Each owner was checked above.
+        if manifest.language.is_02() && !lib.language.is_02() {
+            legacy_modules.extend(lib.modules.iter().cloned());
+        }
         for path in lib.sources.paths() {
             let bytes = lib.sources.get(path).expect("snapshot path");
             if source_module(path).is_some() {
@@ -325,7 +334,7 @@ fn link(
     }
     let merged = Snapshot::from_files(sources, own.lock().map(<[u8]>::to_vec))
         .map_err(LoadError::without_map)?;
-    let mut pkg = check_snapshot(root, merged, &linked, std_modules)?;
+    let mut pkg = check_snapshot(root, merged, &linked, std_modules, &legacy_modules)?;
     // The linked namespace has unique module names. Enforce ownership from
     // the source closure, including impls with no methods or only proof items.
     let owner = |module: &str| libraries.iter().find_map(|(name, lib)| {

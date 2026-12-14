@@ -1,0 +1,525 @@
+diff --git a/src/bls_min_pk.mkt b/src/bls_min_pk.mkt
+index b9d1d93..70e4407 100644
+--- a/src/bls_min_pk.mkt
++++ b/src/bls_min_pk.mkt
+@@ -1,6 +1,7 @@
+ // Public BLS12-381 arithmetic. Fp values use Montgomery radix 2^384,
+-// with twelve little-endian 32-bit digits held in u64 for products and carries.
+-type Fp = [u64; 12];
++// with twelve little-endian digits. Widen before multiplying so a product,
++// one existing digit and the incoming carry fit in a single u64.
++type Fp = [u32; 12];
+ #[derive(Copy)]
+ struct Fp2 {
+     a: Fp,
+@@ -30,9 +31,8 @@ struct G2 {
+     z: Fp2,
+ }
+ 
+-const MASK: u64 = 0xffffffff;
+ const BASE: u64 = 0x100000000;
+-const ZERO: Fp = [0u64; 12];
++const ZERO: Fp = [0u32; 12];
+ const MODULUS: Fp = [
+     0xffffaaab,
+     0xb9feffff,
+@@ -796,6 +796,7 @@ fn sswu_xi0() -> Fp2 {
+ fn ge(a: Fp, b: Fp) -> bool {
+     let mut i: usize = 12;
+     while i > 0
++        invariant i <= 12
+         decreases i
+     {
+         i -= 1;
+@@ -811,11 +812,12 @@ fn diff(a: Fp, b: Fp) -> Fp {
+     let mut borrow = 0u64;
+     let mut i: usize = 0;
+     while i < 12
++        invariant borrow <= 1
+         decreases 12 - i
+     {
+-        let v = BASE + a[i] - b[i] - borrow;
+-        out[i] = v & MASK;
+-        borrow = 1 - (v >> 32);
++        let v = BASE + (a[i] as u64) - (b[i] as u64) - borrow;
++        out[i] = v as% u32;
++        borrow = if v < BASE { 1u64 } else { 0u64 };
+         i += 1;
+     }
+     out
+@@ -823,14 +825,14 @@ fn diff(a: Fp, b: Fp) -> Fp {
+ 
+ fn plus(a: Fp, b: Fp) -> Fp {
+     let mut out = ZERO;
+-    let mut carry = 0u64;
++    let mut carry = 0u32;
+     let mut i: usize = 0;
+     while i < 12
+         decreases 12 - i
+     {
+-        let v = a[i] + b[i] + carry;
+-        out[i] = v & MASK;
+-        carry = v >> 32;
++        let v = (a[i] as u64) + (b[i] as u64) + (carry as u64);
++        out[i] = v as% u32;
++        carry = (v >> 32) as u32;
+         i += 1;
+     }
+     if ge(out, MODULUS) { diff(out, MODULUS) } else { out }
+@@ -843,22 +845,28 @@ fn sub(a: Fp, b: Fp) -> Fp {
+     if ge(a, b) { diff(a, b) } else { diff(MODULUS, diff(b, a)) }
+ }
+ 
++fn multiply_digit(a: u32, b: u32, digit: u32, carry: u32) -> u64
++    ensures result == (a as int) * (b as int) + digit + carry
++{
++    (a as u64) * (b as u64) + (digit as u64) + (carry as u64)
++}
++
+ // Schoolbook multiplication and Montgomery reduction in base 2^32.
+ // Each multiply-add fits in a u64: (B-1)^2 + 2(B-1) = B^2-1.
+ fn mul(a: Fp, b: Fp) -> Fp {
+-    let mut t = [0u64; 25];
++    let mut t = [0u32; 25];
+     let mut i: usize = 0;
+     while i < 12
+         decreases 12 - i
+     {
+-        let mut carry = 0u64;
++        let mut carry = 0u32;
+         let mut j: usize = 0;
+         while j < 12
+             decreases 12 - j
+         {
+-            let v = a[i] * b[j] + t[i + j] + carry;
+-            t[i + j] = v & MASK;
+-            carry = v >> 32;
++            let v = multiply_digit(a[i], b[j], t[i + j], carry);
++            t[i + j] = v as% u32;
++            carry = (v >> 32) as u32;
+             j += 1;
+         }
+         t[i + 12] = carry;
+@@ -869,24 +877,24 @@ fn mul(a: Fp, b: Fp) -> Fp {
+     while i < 12
+         decreases 12 - i
+     {
+-        let q = (t[i] * MONT_INV) & MASK;
+-        let mut carry = 0u64;
++        let q = ((t[i] as u64) * MONT_INV) as% u32;
++        let mut carry = 0u32;
+         let mut j: usize = 0;
+         while j < 12
+             decreases 12 - j
+         {
+-            let v = q * modulus[j] + t[i + j] + carry;
+-            t[i + j] = v & MASK;
+-            carry = v >> 32;
++            let v = multiply_digit(q, modulus[j], t[i + j], carry);
++            t[i + j] = v as% u32;
++            carry = (v >> 32) as u32;
+             j += 1;
+         }
+         let mut k = i + 12;
+         while carry != 0 && k < 25
+             decreases 25 - k
+         {
+-            let v = t[k] + carry;
+-            t[k] = v & MASK;
+-            carry = v >> 32;
++            let v = (t[k] as u64) + (carry as u64);
++            t[k] = v as% u32;
++            carry = (v >> 32) as u32;
+             k += 1;
+         }
+         i += 1;
+@@ -902,11 +910,15 @@ fn mul(a: Fp, b: Fp) -> Fp {
+     if ge(out, MODULUS) { diff(out, MODULUS) } else { out }
+ }
+ 
+-fn exp_bit(exponent: &[u8], i: usize) -> bool {
++fn exp_bit(exponent: &[u8], i: usize) -> bool
++    requires i < 8 * exponent.len()
++{
+     (exponent[i / 8] & (128u8 >> ((i % 8) as u32))) != 0
+ }
+ 
+-fn fp_pow(x: Fp, exponent: &[u8]) -> Fp {
++fn fp_pow(x: Fp, exponent: &[u8]) -> Fp
++    requires exponent.len() <= 48
++{
+     let mut out = ONE;
+     let mut i: usize = 0;
+     let n = 8 * exponent.len();
+@@ -1030,7 +1042,7 @@ fn read_fp(bytes: &[u8], at: usize, flags: bool) -> Option<Fp> {
+     {
+         let byte = if i == 0 && flags { bytes[at + i] & 31 } else { bytes[at + i] };
+         let k = 47 - i;
+-        v[k / 4] |= (byte as u64) << ((8 * (k % 4)) as u32);
++        v[k / 4] |= (byte as u32) << ((8 * (k % 4)) as u32);
+         i += 1;
+     }
+     if ge(v, MODULUS) { None } else { Some(mul(v, R2)) }
+@@ -1086,7 +1098,9 @@ fn g1_add(p: G1, q: G1) -> G1 {
+     let z = mul(sub(sub(fp_sq(plus(p.z, q.z)), zz1), zz2), h);
+     G1 { x: x, y: y, z: z }
+ }
+-fn g1_scalar(p: G1, scalar: &[u8]) -> G1 {
++fn g1_scalar(p: G1, scalar: &[u8]) -> G1
++    requires scalar.len() <= 32
++{
+     let mut r = g1_infinity();
+     let mut i: usize = 0;
+     let n = scalar.len() * 8;
+@@ -1153,7 +1167,9 @@ fn g2_add(p: G2, q: G2) -> G2 {
+     let z = f2_mul(f2_sub(f2_sub(f2_sq(f2_add(p.z, q.z)), zz1), zz2), h);
+     G2 { x: x, y: y, z: z }
+ }
+-fn g2_scalar(p: G2, scalar: &[u8]) -> G2 {
++fn g2_scalar(p: G2, scalar: &[u8]) -> G2
++    requires scalar.len() <= 80
++{
+     let mut r = g2_infinity();
+     let mut i: usize = 0;
+     let n = scalar.len() * 8;
+@@ -1174,7 +1190,9 @@ fn g2_affine(p: G2) -> G2 {
+     G2 { x: f2_mul(p.x, zz), y: f2_mul(p.y, f2_mul(zi, zz)), z: f2_one() }
+ }
+ 
+-fn decompress_key(bytes: &[u8], at: usize) -> Option<G1> {
++fn decompress_key(bytes: &[u8], at: usize) -> Option<G1>
++    ensures result != None ==> at < bytes.len() && (bytes[at] & 192) == 128
++{
+     if at >= bytes.len() || (bytes[at] & 192) != 128 {
+         return None;
+     }
+@@ -1197,7 +1215,9 @@ fn decompress_key(bytes: &[u8], at: usize) -> Option<G1> {
+     if check.z != ZERO { None } else { Some(p) }
+ }
+ 
+-fn decompress_signature(bytes: &[u8; 96]) -> Option<G2> {
++fn decompress_signature(bytes: &[u8; 96]) -> Option<G2>
++    ensures result != None ==> (bytes[0] & 192) == 128
++{
+     if (bytes[0] & 192) != 128 {
+         return None;
+     }
+@@ -1229,7 +1249,9 @@ fn decompress_signature(bytes: &[u8; 96]) -> Option<G2> {
+ }
+ 
+ // RFC 9380 section 5.3.1 for two Fp2 elements, L=64 and a fixed 32-byte digest.
+-fn expand(message: &[u8], used: usize, dst: &[u8], augmentation: &[u8]) -> [u8; 256] {
++fn expand(message: &[u8], used: usize, dst: &[u8], augmentation: &[u8]) -> [u8; 256]
++    requires used <= message.len() && dst.len() <= 255
++{
+     let length = [dst.len() as u8];
+     let mut ctx = sha2::new();
+     let zero = [0u8; 64];
+@@ -1285,7 +1307,9 @@ fn expand(message: &[u8], used: usize, dst: &[u8], augmentation: &[u8]) -> [u8;
+     out
+ }
+ 
+-fn field_from_wide(bytes: &[u8; 256], at: usize) -> Fp {
++fn field_from_wide(bytes: &[u8; 256], at: usize) -> Fp
++    requires at <= 192
++{
+     let mut r = ZERO;
+     let mut radix = ZERO;
+     radix[0] = 256;
+@@ -1295,7 +1319,7 @@ fn field_from_wide(bytes: &[u8; 256], at: usize) -> Fp {
+         decreases 64 - i
+     {
+         let mut digit = ZERO;
+-        digit[0] = bytes[at + i] as u64;
++        digit[0] = bytes[at + i] as u32;
+         r = plus(mul(r, radix), mul(digit, R2));
+         i += 1;
+     }
+@@ -1341,7 +1365,9 @@ fn map_g2(u: Fp2) -> Option<G2> {
+     Some(G2 { x: f2_mul(f2_mul(xn, yd), common), y: f2_mul(f2_mul(yn, xd), z2), z: common })
+ }
+ 
+-fn hash_point(message: &[u8], used: usize, dst: &[u8], augmentation: &[u8]) -> Option<G2> {
++fn hash_point(message: &[u8], used: usize, dst: &[u8], augmentation: &[u8]) -> Option<G2>
++    requires used <= message.len()
++{
+     let uniform = if dst.len() > 255 {
+         let label = b"H2C-OVERSIZE-DST-";
+         let mut ctx = sha2::new();
+@@ -1516,7 +1542,10 @@ fn quotient_pow_x(z: Fp12) -> Fp12 {
+     let magnitude = 0xd201000000010000u64;
+     let mut out = z;
+     let mut bit: usize = 63;
+-    while bit > 0 decreases bit {
++    while bit > 0
++        invariant bit <= 63
++        decreases bit
++    {
+         bit -= 1;
+         out = f12_sq(out);
+         if ((magnitude >> (bit as u32)) & 1) != 0 { out = f12_mul(out, z); }
+@@ -1547,6 +1576,7 @@ fn pairing_matches(p: G1, h: G2, sig: G2) -> bool {
+     let x = 0xd201000000010000u64;
+     let mut bit: usize = 63;
+     while bit > 0
++        invariant bit <= 63
+         decreases bit
+     {
+         bit -= 1;
+@@ -1565,7 +1595,9 @@ fn pairing_matches(p: G1, h: G2, sig: G2) -> bool {
+     final_is_one(f)
+ }
+ 
+-fn same_key(keys: &[u8], at: usize, before: usize) -> bool {
++fn same_key(keys: &[u8], at: usize, before: usize) -> bool
++    requires at + 48 <= keys.len() && before + 48 <= keys.len()
++{
+     let mut i: usize = 0;
+     while i < 48
+         decreases 48 - i
+@@ -1578,12 +1610,17 @@ fn same_key(keys: &[u8], at: usize, before: usize) -> bool {
+     true
+ }
+ 
+-fn sum_keys(keys: &[u8], start: usize, end: usize) -> Option<G1> {
++fn sum_keys(keys: &[u8], start: usize, end: usize) -> Option<G1>
++    requires end <= keys.len()
++{
+     let mut total = g1_infinity();
+     let mut i = start;
+     while i < end
+         decreases end - i
+     {
++        if end - i < 48 {
++            return None;
++        }
+         let mut j = start;
+         while j < i
+             decreases i - j
+@@ -1627,36 +1664,51 @@ pub fn empty_roster() -> DecodedRoster {
+     DecodedRoster { x: [0u64; 372], y: [0u64; 372], count: 0 }
+ }
+ 
+-fn decoded_point(roster: &DecodedRoster, seat: usize) -> G1 {
++// Preserve the 64-bit roster layout. Reject a malformed slot if moving
++// its value into a field digit would discard high bits.
++fn decoded_point(roster: &DecodedRoster, seat: usize) -> Option<G1>
++    requires seat < 31
++{
+     let mut x = ZERO;
+     let mut y = ZERO;
+     let mut i: usize = 0;
+     while i < 12 decreases 12 - i {
+-        x[i] = roster.x[12 * seat + i];
+-        y[i] = roster.y[12 * seat + i];
++        let at = 12 * seat + i;
++        let a = roster.x[at];
++        let b = roster.y[at];
++        if a >= BASE || b >= BASE {
++            return None;
++        }
++        x[i] = a as u32;
++        y[i] = b as u32;
+         i += 1;
+     }
+-    G1 { x: x, y: y, z: ONE }
++    Some(G1 { x: x, y: y, z: ONE })
+ }
+ 
+ pub fn push_key(roster: &mut DecodedRoster, key: &[u8; 48]) -> bool {
+-    if roster.count >= 31 { return false; }
++    let n = roster.count;
++    if n >= 31 { return false; }
+     let point = match decompress_key(&key, 0) {
+         Some(v) => v, None => {return false;}
+     };
+     let mut i: usize = 0;
+-    while i < roster.count decreases roster.count - i {
+-        let previous = decoded_point(&roster, i);
++    while i < n decreases n - i {
++        let previous = match decoded_point(&roster, i) {
++            Some(v) => v,
++            None => { return false; }
++        };
+         if previous.x == point.x && previous.y == point.y { return false; }
+         i += 1;
+     }
+     i = 0;
+     while i < 12 decreases 12 - i {
+-        roster.x[12 * roster.count + i] = point.x[i];
+-        roster.y[12 * roster.count + i] = point.y[i];
++        let at = 12 * n + i;
++        roster.x[at] = point.x[i] as u64;
++        roster.y[at] = point.y[i] as u64;
+         i += 1;
+     }
+-    roster.count += 1;
++    roster.count = n + 1;
+     true
+ }
+ 
+@@ -1671,7 +1723,11 @@ pub fn verify_selected(roster: &DecodedRoster, bitmap: &[u8], used: usize,
+     let mut i: usize = 0;
+     while i < n decreases n - i {
+         if (bitmap[i / 8] & (1u8 << ((i % 8) as u32))) != 0 {
+-            total = g1_add(total, decoded_point(&roster, i));
++            let point = match decoded_point(&roster, i) {
++                Some(v) => v,
++                None => { return false; }
++            };
++            total = g1_add(total, point);
+         }
+         i += 1;
+     }
+@@ -1809,7 +1865,10 @@ fn miller(p: G1, q: G2) -> Fp12 {
+     let mut value = f12_one();
+     let x = 0xd201000000010000u64;
+     let mut bit: usize = 63;
+-    while bit > 0 decreases bit {
++    while bit > 0
++        invariant bit <= 63
++        decreases bit
++    {
+         bit -= 1;
+         let double_line = tangent(&mut running);
+         value = f12_mul(f12_sq(value), evaluate(double_line, p));
+@@ -1821,7 +1880,9 @@ fn miller(p: G1, q: G2) -> Fp12 {
+     value
+ }
+ 
+-fn same_digest(data: &[u8], a: usize, b: usize) -> bool {
++fn same_digest(data: &[u8], a: usize, b: usize) -> bool
++    requires a + 32 <= data.len() && b + 32 <= data.len()
++{
+     let mut i: usize = 0;
+     while i < 32 decreases 32 - i {
+         if data[a + i] != data[b + i] { return false; }
+@@ -1840,7 +1901,10 @@ pub fn verify_groups(
+     }
+     let mut offset: usize = 0;
+     let mut group: usize = 0;
+-    while group < groups decreases groups - group {
++    while group < groups
++        invariant offset <= key_bytes
++        decreases groups - group
++    {
+         let count = lengths[group];
+         if count == 0 || count > (key_bytes - offset) / 48 { return false; }
+         let mut earlier: usize = 0;
+@@ -1859,8 +1923,16 @@ pub fn verify_groups(
+     let empty = b"";
+     offset = 0;
+     group = 0;
+-    while group < groups decreases groups - group {
+-        let end = offset + lengths[group] * 48;
++    while group < groups
++        invariant offset <= key_bytes
++        decreases groups - group
++    {
++        // Re-establish the checked byte extent in the pairing pass.
++        let count = lengths[group];
++        if count == 0 || count > (key_bytes - offset) / 48 {
++            return false;
++        }
++        let end = offset + count * 48;
+         let key = match sum_keys(&keys, offset, end) { Some(point) => point, None => {return false;} };
+         let mut digest = [0u8;32];
+         let mut i: usize = 0;
+diff --git a/src/bls_min_pk.spec.mkt b/src/bls_min_pk.spec.mkt
+index b5a736f..e84e7c0 100644
+--- a/src/bls_min_pk.spec.mkt
++++ b/src/bls_min_pk.spec.mkt
+@@ -7,7 +7,8 @@ pub fn verify_aggregate(
+     key_bytes: usize,
+     digest: &[u8; 32],
+     signature: &[u8; 96],
+-) -> bool;
++) -> bool
++    ensures result ==> key_bytes > 0 && key_bytes <= keys.len() && key_bytes % 48 == 0;
+ 
+ /// Verify one canonical min-pk signature after RFC 9380 hash-to-G2 over the
+ /// augmentation followed by the message, using the supplied domain tag.
+@@ -17,7 +18,8 @@ pub fn verify(
+     signature: &[u8; 96],
+     dst: &[u8],
+     augmentation: &[u8],
+-) -> bool;
++) -> bool
++    ensures result ==> (key[0] & 192) == 128 && (signature[0] & 192) == 128;
+ 
+ /// Verify a signature over the initialized prefix of a bounded message buffer.
+ pub fn verify_prefix(
+@@ -27,7 +29,8 @@ pub fn verify_prefix(
+     signature: &[u8; 96],
+     dst: &[u8],
+     augmentation: &[u8],
+-) -> bool;
++) -> bool
++    ensures result ==> used <= message.len() && (key[0] & 192) == 128 && (signature[0] & 192) == 128;
+ 
+ /// Verify one aggregate over groups of PoP-admitted keys. Each group signs one distinct
+ /// 32-byte digest. Group lengths count compressed G1 keys in the used key prefix.
+@@ -36,10 +39,15 @@ pub fn verify_prefix(
+ pub fn verify_groups(
+     keys: &[u8], key_bytes: usize, lengths: &[usize], groups: usize,
+     digests: &[u8], digest_bytes: usize, signature: &[u8; 96],
+-) -> bool;
++) -> bool
++    ensures result ==> groups > 0 && groups <= lengths.len()
++        && key_bytes <= keys.len() && key_bytes % 48 == 0
++        && digest_bytes <= digests.len() && digest_bytes == 32 * groups
++        && (signature[0] & 192) == 128;
+ 
+ /// Validate a canonical, nonidentity compressed G1 public key and its prime-order subgroup.
+-pub fn valid_key(key: &[u8; 48]) -> bool;
++pub fn valid_key(key: &[u8; 48]) -> bool
++    ensures result ==> (key[0] & 192) == 128;
+ 
+ /// Canonical, distinct, nonidentity, prime-subgroup G1 keys in insertion order.
+ /// The caller separately authenticates PoPs and the roster's assignment.
+@@ -50,11 +58,42 @@ pub struct DecodedRoster {
+     count: usize,
+ }
+ 
+-pub fn empty_roster() -> DecodedRoster;
++pub fn empty_roster() -> DecodedRoster
++    ensures result == (DecodedRoster { x: [0u64; 372], y: [0u64; 372], count: 0 });
+ /// Append one validated key, retaining the previous state on refusal.
+-pub fn push_key(roster: &mut DecodedRoster, key: &[u8; 48]) -> bool;
++pub fn push_key(roster: &mut DecodedRoster, key: &[u8; 48]) -> bool
++    ensures !result ==> roster == old(roster)
++    ensures result ==> (key[0] & 192) == 128 && roster.count == old(roster).count + 1
++        && roster.count <= 31;
+ /// Verify an aggregate under exactly the selected previously decoded public keys.
+ /// The bitmap is little-bit-order with exact width and zero spare bits; quorum
+ /// and proof-of-possession admission are enforced by the consensus caller.
+ pub fn verify_selected(roster: &DecodedRoster, bitmap: &[u8], used: usize,
+-    digest: &[u8; 32], signature: &[u8; 96]) -> bool;
++    digest: &[u8; 32], signature: &[u8; 96]) -> bool
++    ensures result ==> 0 < roster.count <= 31 && used == (roster.count + 7) / 8 && used <= bitmap.len();
++
++// A zero first byte lacks the compression flag. 0xc0 sets the infinity
++// flag as well, which is not a legal nonidentity participant.
++const BLANK_KEY: [u8; 48] = [0u8; 48];
++const BLANK_DIGEST: [u8; 32] = [0u8; 32];
++const BLANK_SIGNATURE: [u8; 96] = [0u8; 96];
++
++example valid_key(BLANK_KEY) == false;
++example valid_key([192u8; 48]) != true;
++example verify(BLANK_KEY, [], BLANK_SIGNATURE, [], []) == false;
++example verify([192u8; 48], [1, 2], BLANK_SIGNATURE, [3], [4]) != true;
++example verify_prefix(BLANK_KEY, [1], 2, BLANK_SIGNATURE, [], []) == false;
++example verify_prefix(BLANK_KEY, [1, 2], 1, BLANK_SIGNATURE, [], []) != true;
++example verify_aggregate([], 0, BLANK_DIGEST, BLANK_SIGNATURE) == false;
++example verify_aggregate(BLANK_KEY, 47, BLANK_DIGEST, BLANK_SIGNATURE) != true;
++example verify_groups([], 0, [], 0, [], 0, BLANK_SIGNATURE) == false;
++example verify_groups(BLANK_KEY, 48, [1usize], 1, BLANK_DIGEST, 31, BLANK_SIGNATURE) != true;
++
++const INITIAL_ROSTER: DecodedRoster = DecodedRoster { x: [0u64; 372], y: [0u64; 372], count: 0 };
++const FULL_ROSTER: DecodedRoster = DecodedRoster { x: [0u64; 372], y: [0u64; 372], count: 31 };
++example empty_roster() == INITIAL_ROSTER;
++example empty_roster() != FULL_ROSTER;
++example push_key(INITIAL_ROSTER => INITIAL_ROSTER, BLANK_KEY) == false;
++example push_key(FULL_ROSTER => FULL_ROSTER, BLANK_KEY) != true;
++example verify_selected(INITIAL_ROSTER, [], 0, BLANK_DIGEST, BLANK_SIGNATURE) == false;
++example verify_selected(FULL_ROSTER, [1], 1, BLANK_DIGEST, BLANK_SIGNATURE) != true;

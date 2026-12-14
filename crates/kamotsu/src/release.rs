@@ -476,6 +476,7 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
         )),
     }
     r.status("Kamotsu", format!("published release {}/{filename} ({artifact_digest}) from generation {}; stage S0, back-end evidence {}", release.display(), dir.display(), ofuda.codegen.evidence_kind()));
+    r.services_assurance(&ofuda);
     let mut record = json!({
         "reviewed": !signed.is_empty(), "package": name, "ofuda": ofuda_digest.to_string(), "artifact": artifact_digest.to_string(),
         "obligations": proved.g.obligations.len(), "dir": dir.display().to_string(),

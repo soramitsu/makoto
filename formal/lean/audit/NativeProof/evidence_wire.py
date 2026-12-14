@@ -33,6 +33,7 @@ def production_schema():
                  f'const CONTIGUOUS: &str = "{identity.CONTIGUOUS}";',
                  f'const GUARDED_PUSH: &str = "{identity.GUARDED_PUSH}";',
                  f'const HOST_EQUALITY: &str = "{identity.HOST_EQUALITY}";',
+                 f'const CRYPTO_EQUALITY: &str = "{identity.CRYPTO_EQUALITY}";',
                  f'const CLOSED_CONSTRUCTOR: &str = "{identity.CLOSED_CONSTRUCTOR}";',
                  f'const GUARDED_DATA: &str = "{identity.GUARDED_DATA}";',
                  f'const RECORD_CASES: &str = "{identity.RECORD_CASES}";',
@@ -69,6 +70,7 @@ def production_schema():
         let halves = cert.profile == CONTIGUOUS && version == Version::V4 && cert.prepared;
         let push = cert.profile == GUARDED_PUSH && version == Version::V4 && cert.prepared;
         let host = cert.profile == HOST_EQUALITY && version == Version::V4 && cert.prepared;
+        let crypto = cert.profile == CRYPTO_EQUALITY && version == Version::V4 && cert.prepared;
         let constructor = cert.profile == CLOSED_CONSTRUCTOR && version == Version::V4 && cert.prepared;
         let data = cert.profile == GUARDED_DATA && version == Version::V4 && cert.prepared;
         let records = cert.profile == RECORD_CASES && version == Version::V4 && cert.prepared;
@@ -82,7 +84,7 @@ def production_schema():
         let map_cancel = cert.profile == MAP_CANCEL && version == Version::V4 && cert.prepared;
         let map_updates = cert.profile == MAP_UPDATES && version == Version::V4 && cert.prepared;
         let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
-        if (!halves && !push && !host && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile()) || cert.base != base
+        if (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile()) || cert.base != base
             || cert.id != obligation.id || cert.goal != g.bundle.goal_names[i].digest {
             return Err("native evidence does not match the regenerated profile, base or obligation".into(),);
         }""")

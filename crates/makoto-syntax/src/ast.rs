@@ -154,9 +154,9 @@ pub struct DocComment {
     pub span: Span,
 }
 
-/// `Attr ::= '#' '[' Ident ( '(' Ident ( ',' Ident )* ')' )? ']'`. The parser accepts only
-/// `#[test]` on a `fn`, `#[inline(always)]` on an exec function definition, and
-/// `#[derive(Copy)]` on a `struct` (ch. 01 §7).
+/// `Attr ::= '#' '[' Ident ( '(' Ident ( ',' Ident )* ')' )? ']'`. Item-specific
+/// checks live in the parser. Profile 0.2 adds derives, linear records and
+/// `#[err_only_on_alloc_failure]` on free function declarations (ch. 01 §8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attr {
     pub name: Ident,

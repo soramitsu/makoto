@@ -162,6 +162,20 @@ pub(crate) fn translation_unit_with(
     library: Option<&BTreeSet<String>>,
     runtime: &crate::Runtime,
 ) -> GenResult<String> {
+    translation_unit_inner(program, mode, cases, library, runtime, None)
+}
+
+pub(super) fn translation_unit_inner(
+    program: &Program,
+    mode: Mode,
+    cases: &[FnId],
+    library: Option<&BTreeSet<String>>,
+    runtime: &crate::Runtime,
+    world: Option<crate::TestWorld<'_>>,
+) -> GenResult<String> {
+    if world.is_some() && (mode != Mode::Checked || cases.is_empty() || library.is_some()) {
+        return Err(bad_core(Span::DUMMY, "a test world requires a checked suite"));
+    }
     if program.files.iter().any(|path| {
         path.is_empty()
             || path.contains('\\')
@@ -206,6 +220,11 @@ pub(crate) fn translation_unit_with(
     // `mk_rt_main`, in checked and release builds alike.
     let captures_env = program.fns.iter().any(|f| f.intrinsic == Some(Intrinsic::Heap(HeapOp::VecEnvCopy)));
     let has_host = captures_env || !host_ops.is_empty();
+    let parks = program.fns.iter().any(|f| f.intrinsic == Some(Intrinsic::Sync(SyncOp::TaskPark)));
+    let inputs = world.filter(|_| parks || captures_env || host_ops.iter().copied().any(crate::test_world::supplied));
+    if let Some(w) = inputs {
+        w.emit(&mut declarations);
+    }
     if captures_env {
         declarations.push_str("extern int64_t mk_vec_env_copy(uint8_t *, uint64_t, uint64_t *);\n");
     }
@@ -381,6 +400,7 @@ pub(crate) fn translation_unit_with(
             }
         }
         let mut emitter = Function {
+            test_world: inputs.is_some(),
             program,
             layout: &mut layout,
             func,
@@ -611,7 +631,7 @@ pub(crate) fn translation_unit_with(
     if layout.wide {
         algorithms.push_str(crate::int128::PRELUDE);
     }
-    if layout.atomics {
+    if layout.atomics || inputs.is_some() {
         algorithms.push_str(crate::tasks::ATOMIC_PRELUDE);
     }
     if needs_checked_fault {
@@ -931,6 +951,7 @@ fn c_bytes(bytes: &[u8]) -> String {
 }
 
 struct Function<'p, 'e> {
+    test_world: bool,
     program: &'p Program,
     layout: &'e mut Layout<'p>,
     func: &'p Func,
@@ -1896,7 +1917,8 @@ impl Function<'_, '_> {
                 }
             }
             let lhs = match dst { Some(d) => format!("{} = (uint64_t)", self.slot(d, span)?.1), None => "(void)".into() };
-            self.out.line(format!("{lhs}mk_{}({});", op.name(), actual.join(", ")));
+            let prefix = if self.test_world && crate::test_world::supplied(op) { "mk_test_" } else { "mk_" };
+            self.out.line(format!("{lhs}{prefix}{}({});", op.name(), actual.join(", ")));
             return Ok(());
         }
         if let Some(intrinsic) = f.intrinsic {

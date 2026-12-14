@@ -115,18 +115,18 @@ theorem utf8Concat (s t : List Int) (bs : Bytes s) (bt : Bytes t)
   · simpa using suffix
 
 -- Each theorem type below comes verbatim from the Ukehi bundle.
-theorem copiedBytes : @try_clone#s12.assert.1@ := by
+theorem copiedBytes : @string::string::String::try_clone#s12.assert.1@ := by
   intro s cr a v _ _ cw v' _ _ _ out copy
   intro _ _ empty _ init assign _ _ _ _ reserve _ _ after _ _ _ _ _ extend _ finish
   rw [finish, extend, after, reserve, assign, init, empty]
   rfl
 
-theorem emptyPrefix : @try_from#s12.assert.1@ := by
+theorem emptyPrefix : @string::string::String::try_from#s12.assert.1@ := by
   intros
   rfl
 
 -- Reconstruct the bytes again without using the two proof assertions.
-theorem fromText : @try_from#s15.postcondition.1@ := by
+theorem fromText : @string::string::String::try_from#s15.postcondition.1@ := by
   intro text cr a v _ _ cw v' _ _ _ out copy data tag
   intro _ valid _ empty _ init assign _ _ _ _ reserve _ _ after _ _ _ _ _ extend _ finish _ pack _ success _
   have same : copy.elems = text := by
@@ -141,7 +141,7 @@ theorem fromText : @try_from#s15.postcondition.1@ := by
   · intro bad
     exact (bad rfl).elim
 
-theorem clone : @try_clone#s15.postcondition.1@ := by
+theorem clone : @string::string::String::try_clone#s15.postcondition.1@ := by
   intro s cr a v _ _ cw v' _ _ _ out copy data tag
   intro _ _ empty _ init assign _ _ _ _ reserve _ _ after _ _ _ _ _ extend _ finish _ pack _ success _
   have same : copy.elems = sf_bytes s := by
@@ -156,7 +156,7 @@ theorem clone : @try_clone#s15.postcondition.1@ := by
   · intro bad
     exact (bad rfl).elim
 
-theorem push : @try_push_str#s11.postcondition.1@ := by
+theorem push : @string::string::String::try_push_str#s11.postcondition.1@ := by
   intro s text _ _ reserved after _ _ _ extended result _
   intro bs bt valid _ _ _ reserve _ _ assign _ _ _ _ appendLemma _ extend _ finish _
   -- Discard the source lemma and prove UTF-8 validity directly from the inputs.
@@ -228,40 +228,40 @@ theorem scalarBoundaries :
 run_cmd do
   checkNativeProofAxioms ``scalarBoundaries
 
-theorem byteAt : @byte_at#s2.postcondition.1@ := by
+theorem byteAt : @string::string::String::byte_at#s2.postcondition.1@ := by
   intro _ _ _ _ _ _ _ index _ _ value _
   rw [value, index]
   rfl
 
-theorem byteLength : @byte_len#s1.postcondition.1@ := by
+theorem byteLength : @string::string::String::byte_len#s1.postcondition.1@ := by
   intro _ _ _ length _
   exact length
 
-theorem newEmpty : @new#s2.postcondition.1@ := by
+theorem newEmpty : @string::string::String::new#s2.postcondition.1@ := by
   intro _ _ _ _ empty _ assign construct _
   rw [construct, assign]
   exact empty
 
-theorem newValid : @new#s2.postcondition.2@ := by
+theorem newValid : @string::string::String::new#s2.postcondition.2@ := by
   intro buf _ _ _ empty _ assign construct _
   rw [construct, assign]
   change sf_utf8 buf.elems
   rw [empty]
   exact emptyIsValid
 
-theorem cloneFailure : @try_clone#s10.postcondition.1@ := by
+theorem cloneFailure : @string::string::String::try_clone#s10.postcondition.1@ := by
   intro _ _ _ _ _ _ _ _ _ _ _ _ _
   intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ err _
   rw [err]
   exact ⟨fun bad => False.elim (absurd (show (1 : Int) = 0 from bad) (by decide)), fun _ => ⟨fun _ => trivial, fun bad => bad rfl⟩⟩
 
-theorem fromFailure : @try_from#s10.postcondition.1@ := by
+theorem fromFailure : @string::string::String::try_from#s10.postcondition.1@ := by
   intro _ _ _ _ _ _ _ _ _ _ _ _ _
   intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ err _
   rw [err]
   exact ⟨fun bad => False.elim (absurd (show (1 : Int) = 0 from bad) (by decide)), fun _ => ⟨fun _ => trivial, fun bad => bad rfl⟩⟩
 
-theorem failedPushValid : @try_push_str#s7.postcondition.1@ := by
+theorem failedPushValid : @string::string::String::try_push_str#s7.postcondition.1@ := by
   intro s _ _ _ reserved _ _ _ _ _ _
   intro _ _ valid _ _ _ reserve _ _ assign _ _ _ _ _ _
   rw [assign]
@@ -269,7 +269,7 @@ theorem failedPushValid : @try_push_str#s7.postcondition.1@ := by
   rw [reserve]
   exact valid.1
 
-theorem failedPushUnchanged : @try_push_str#s7.postcondition.2@ := by
+theorem failedPushUnchanged : @string::string::String::try_push_str#s7.postcondition.2@ := by
   intro s _ _ _ reserved _ _ _ _ _ _
   intro _ _ _ _ _ _ reserve _ _ assign _ _ _ _ _ err
   rw [err, assign]
@@ -278,7 +278,7 @@ theorem failedPushUnchanged : @try_push_str#s7.postcondition.2@ := by
   change (1 : Int) = 0 at bad
   contradiction
 
-theorem pushContents : @try_push_str#s11.postcondition.2@ := by
+theorem pushContents : @string::string::String::try_push_str#s11.postcondition.2@ := by
   intro s text _ _ reserved after _ _ _ extended _ _
   intro _ _ _ _ _ _ reserve _ _ assign _ _ _ _ appendLemma _ extend _ finish success
   change sf_utf8 (concat (sf_bytes after) text) at appendLemma

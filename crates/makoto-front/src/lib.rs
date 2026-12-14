@@ -22,6 +22,7 @@
 //!
 //! Diagnostic codes `E0300`–`E0899` are documented in [`codes`].
 
+mod alloc_result;
 mod body;
 pub mod codes;
 #[allow(dead_code)]
@@ -245,12 +246,27 @@ pub fn check_linked_package_with_std(
     linked: &[String],
     std_modules: &BTreeSet<String>,
 ) -> Result<FrontOutput, Diagnostics> {
+    check_linked_package_with_origins(profile, files, options, linked, std_modules, &BTreeSet::new())
+}
+
+/// Like [`check_linked_package_with_std`], retaining the operation namespace of
+/// independently checked 0.1 dependencies in a 0.2 program. The driver supplies
+/// `legacy_modules` from the owning library manifests. The complete program is
+/// still elaborated, validated and proved under the root profile.
+pub fn check_linked_package_with_origins(
+    profile: LanguageProfile,
+    files: &[(&str, &[u8])],
+    options: &Options,
+    linked: &[String],
+    std_modules: &BTreeSet<String>,
+    legacy_modules: &BTreeSet<String>,
+) -> Result<FrontOutput, Diagnostics> {
     let mut diags = Diagnostics::new();
     let loaded = match load::load(files, linked, profile, &mut diags) {
         Some(l) if !diags.has_errors() => l,
         _ => return Err(sorted(diags)),
     };
-    let mut env = Env::with_std(&loaded, profile, std_modules);
+    let mut env = Env::with_origins(&loaded, profile, std_modules, legacy_modules);
     let parts = elaborate(&mut env);
     diags.extend(std::mem::take(&mut env.diags));
     let Some(parts) = parts.filter(|_| !diags.has_errors()) else { return Err(failure(diags)) };
@@ -827,6 +843,27 @@ fn finish(env: &mut Env, loaded: &load::Loaded, program: Program, parts: Rest, o
             ));
         }
         return Err(out);
+    }
+
+    // This trace property needs the bodies of the linked callees. Check it
+    // on validated Core, independently of the pure value postconditions.
+    let mut errors = Diagnostics::new();
+    for (position, &record) in env.mono.order.iter().enumerate() {
+        let Some(attr) = env.fns[record].alloc_error_contract() else { continue };
+        let id = Env::fn_id(position);
+        let f = program.func(id);
+        let valid_result = matches!(env.result_parts(&f.ret), Some((_, Ty::Struct(t)))
+            if matches!(env.synth_of(t), Some(env::SynthType::AllocError)));
+        if !valid_result {
+            errors.push(Diagnostic::error(codes::UNJUSTIFIED_ALLOC_ERROR, attr,
+                "`#[err_only_on_alloc_failure]` requires a `Result<T, AllocError>` return type"));
+        } else if !alloc_result::always_ok_when_allocations_succeed(&program, id) {
+            errors.push(Diagnostic::error(codes::UNJUSTIFIED_ALLOC_ERROR, attr,
+                format!("cannot establish that `{}` returns `Ok` when all reservations succeed", f.name)));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(sorted(errors));
     }
 
     // Facts for the driver.

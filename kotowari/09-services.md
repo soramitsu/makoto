@@ -55,7 +55,11 @@ A specification can use finite maps and sets and define a collection view
 in an inherent implementation. The [standard table](../std/collections/src/collections.spec.mkt)
 specializes `HashMap<String, Vec<u8>>` and projects both keys and values to
 byte sequences. Native proofs cover [bounded literal operations](A3-native-linear.md#5-profile-makoto-linear4-02).
-The symbolic obligations for the complete `kvstore` package remain open.
+Native replay and the [independent Lean audit](../docs/native-proof-tasks.md#lookup-and-undo-in-the-linked-store)
+cover the complete linked `kvstore` example, including symbolic lookup, insertion,
+deletion and undo. The [allocation guarantee](01-language.md#errors-conditional-on-allocation-failure-02)
+on `get` requires a failed reservation for any error. These proofs establish the emitted source obligations under
+the [stage S0 assumptions](../docs/native-proof-soundness.md#store-result-lookup-and-path-rules).
 
 Non-generic traits on named structs and enums support static dispatch, default
 method bodies, supertraits, associated spec functions without preconditions and

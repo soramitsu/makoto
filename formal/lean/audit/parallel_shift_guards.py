@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 from parallel_dispatch import FORMAL, HERE, changed
-from parallel_guards import compiler
+from parallel_guards import compiler, grouped_locals
 
 
 def emit(tool, root, width):
@@ -58,9 +58,9 @@ def extract(code, width):
     prefix = [f"    {s} view0 = *v0;", "    v0 = &view0;",
               f"    {s} view1 = *v1;", "    v1 = &view1;"]
     prefix.extend(f"    (void)&v{n};" for n in range(4))
-    for n, local_type in enumerate(["uint64_t", "uint64_t", "uint8_t", "uint64_t", "uint64_t",
-                                    ty, ty, ty, ty, "uint64_t", "uint64_t"], start=4):
-        prefix.extend([f"    {local_type} v{n};", f"    (void)&v{n};"])
+    types = ["uint64_t", "uint64_t", "uint8_t", "uint64_t", "uint64_t",
+             ty, ty, ty, ty, "uint64_t", "uint64_t"]
+    prefix.extend(grouped_locals(code, 4, types))
     prefix.append("    v4 = UINT64_C(0);")
     if body[:len(prefix)] != prefix or body[len(prefix)+1:len(prefix)+5] != [
             "    for (;;) {", "        v5 = (*v0).len;", "        v6 = ((uint64_t)(v4) < (uint64_t)(v5));",
@@ -176,6 +176,18 @@ def main():
                             (2**width-1, 2, 3), (1, width, 0), (1, 0, width), (1, 0, 2**32-1)]:
                 sample(binary, width, x, a, b, matches=True)
             if width == 16:
+                for original, replacement in [
+                    ("uint16_t v9, v10", "uint8_t v9, v10"),
+                    ("v9, v10, v11, v12;", "v9, v10, v10, v12;"),
+                    ("v4 = UINT64_C(0);", "v4 = UINT64_C(1);"),
+                    ("#define MK_UNUSED_LOCAL __attribute__((unused))", "#define MK_UNUSED_LOCAL static"),
+                ]:
+                    altered = changed(code, original, replacement)
+                    try:
+                        extract(altered, width)
+                    except ValueError:
+                        continue
+                    raise ValueError(f"accepted changed caller setup: {replacement}")
                 mutants = [
                     ("missingBound", " && v3 < 16U", "", 1, 0, 16),
                     ("swappedArgs", "(const uint64_t[]){v2, v3}", "(const uint64_t[]){v3, v2}", 49, 1, 3),
@@ -189,7 +201,8 @@ def main():
                                  f"source ({x} : BitVec 16) {a} {b} := by decide +kernel\n")
                     sample(build_c(mutant, fn, width, folder), width, x, a, b, matches=False)
         kernel_check(root, cases)
-    print("Shift guards agree at 8, 16, 32 and 64 bits. Lean and compiled C distinguished all three mutations.")
+    print("Shift guards agree at 8, 16, 32 and 64 bits. Rejected four caller changes. "
+          "Lean and compiled C distinguished all three shift mutations.")
 
 
 if __name__ == "__main__":

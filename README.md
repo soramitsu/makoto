@@ -91,24 +91,46 @@ The [split example](examples/0.2/split/src/split.spec.mkt) merges two sorted
 halves in place. It proves that the result is sorted and keeps the count of
 each value. All 394 obligations replay.
 
-Six of the seven services examples have passed release verification on
-Apple ARM64. Alongside `fees` and `split`, [router](examples/0.2/router)
-replays 101 obligations, [echo](examples/0.2/echo) replays 142,
-[amount](examples/0.2/amount) replays 502, and
-[sorted](examples/0.2/sorted) replays 907. Linux ARM64 and x86-64 both
-reproduced the `fees` and `split` releases. The Linux ARM64 run also
-checked `echo` with two overlapping TCP connections.
+All seven [services examples](examples/0.2/DEFINITION-OF-DONE.md) have
+passed local release verification on Apple ARM64. They cover 4,220
+source obligations with no open goals or assumptions. Specification
+review is still required for publication. The [echo server](examples/0.2/echo)
+explicitly permits its server loop to run indefinitely.
 
-The [KV store](examples/0.2/kvstore) is the remaining service example.
-The compiler now checks termination of its
-[undo history](docs/native-proof-tasks.md#owned-values-in-kvstore),
-table validity at every call, lookup through collisions and rollback.
-The 1,132-goal build replayed 1,121 obligations. Postconditions in
-`put`, `delete` and the table update methods still blocked release.
-The [string library](docs/native-proof-tasks.md#owned-strings) passes
-all 206 goals. The six successful local
-releases have empty assumption ledgers. They still require specification
-review, and `echo` allows its server loop to run indefinitely.
+For a 0.2 release, Kamotsu reports what it checked against the program's
+specification at stage S0. The trusted base includes the monomorphiser,
+closure conversion, drop elaboration, Ukehi rules 2, intrinsic contracts
+and the runtime components named in the Ofuda. The result depends on
+those components and the recorded environment assumptions. For a partial
+entry point such as `echo`'s `main::main`, the message “partially correct:
+termination not proved” means the postcondition applies if the call returns.
+
+The [key-value store](examples/0.2/kvstore) illustrates what those
+checks mean. Two keys can land in the same bucket. When one value
+changes, the table returns its previous value and preserves the other
+key. The store saves the old value for undo. If allocation fails, the
+contents and undo history must both stay unchanged.
+A read returns an error only if a reservation failed. The demo checks
+the bytes it reads and stops on the first failure. Its [regression tests](examples/0.2/kvstore/README.md#check-the-failure-paths)
+exercise all 28 allocation attempts.
+
+Native replay covered [all 2,031 store obligations](docs/native-proof-tasks.md#lookup-and-undo-in-the-linked-store),
+including termination of the recursive undo history. The standalone
+[collection](std/collections) and [string](std/text) libraries have
+1,617 and 206 obligations respectively. Their totals overlap with
+the store's.
+
+The other services include [router](examples/0.2/router),
+[amount](examples/0.2/amount) and [sorted](examples/0.2/sorted).
+Linux ARM64 and x86-64 both reproduced the `fees` and `split` releases.
+The Linux ARM64 run also checked `echo` with two overlapping TCP connections.
+
+The [0.2 library exports](libraries/README.md#exporting-a-services-library)
+cover `zeroize`, `getrandom`, `tempfile`, `iroha_observer_store`, `tungstenite`,
+`toml` and `iroha_config_base`. The [configuration reader](libraries/studies/configuration/)
+needs only file access. The TOML parser is pure. The random word functions now return `Result` so a caller can handle the OS
+error code. Use `test --native --world FILE` to compare the interpreter
+and checked native code on the same random bytes and clock readings.
 
 The [settlement example](examples/0.2/settlement/src/main.mkt) checks the maximum
 unsigned 64-bit price and quantity. To try the compiler from this checkout, run
@@ -121,14 +143,19 @@ target/release/kamotsu --package examples/0.2/router test
 target/release/kamotsu --package examples/0.2/echo check
 target/release/kamotsu --package examples/0.2/amount test
 target/release/kamotsu --package examples/0.2/sorted check
+target/release/kamotsu --package examples/0.2/kvstore test
 target/release/kamotsu --package examples/0.2/settlement test
 ```
 
 [Qualification results](docs/native-proof-tasks.md#services-profile-02) list the
-open examples and audit limits. The [NiuePay benchmark](crates/makoto-cgen/benchmarks/reconciliation/README.md)
+verified releases and audit limits. The [NiuePay benchmark](crates/makoto-cgen/benchmarks/reconciliation/README.md)
 compares the fee aggregation kernel with optimized Rust on identical receipt columns.
-On an Apple M1 Ultra, build `002da40a` won 111 of 120 trials with a median
-paired speedup of 1.121×. The measurements cover that workload on one machine. A separate
+The [payment variant](crates/makoto-cgen/benchmarks/reconciliation/payment.md)
+proved 1,162 source obligations. On an Apple M1 Ultra, it beat the original
+Rust reference in 81 of 120 million-row trials, with median paired speedup
+1.126×. It led on all seven receipt distributions against that reference.
+Giving Rust the same payment shortcut narrowed the lead to four of seven
+in both runs. These results cover one kernel on one machine. A separate
 [overflow comparison](crates/makoto-cgen/benchmarks/settlement/README.md)
 checks the consequences of performing a payment multiplication before widening.
 

@@ -55,7 +55,9 @@ def shapes(source):
       *room=room.checked_sub(vs.len())?;Some(())}
       Self::List(_,vs)=>vs.iter().try_for_each(|v|v.size(room)),
       Self::Record(_,fs)=>fs.iter().try_for_each(|(_,v)|v.size(room)),
-      Self::Option(_,Some(v))|Self::Repeat(_,_,v)=>v.size(room),_=>Some(()),}}""")
+      Self::Option(_,Some(v))|Self::Repeat(_,_,v)=>v.size(room),
+      Self::Sparse(s)=>{*room=room.checked_sub(1+3*s.changes())?;Some(())}
+      _=>Some(()),}}""")
     if not re.search(r'const MAX_SIZE: usize = 4096;', source):
         raise ValueError("raw list size changed")
     allocation=item(source, "default")
@@ -77,6 +79,7 @@ def shapes(source):
       Self::Int(_)=>Carrier::Int,Self::Bool(_)=>Carrier::Bool,Self::Prop(_)=>Carrier::Prop,
       Self::Unit=>Carrier::Unit,Self::Nat(_)=>return None,
       Self::List(c,_)|Self::Repeat(c,_,_)=>Carrier::List(Box::new(c.clone())),
+      Self::Sparse(_)=>Carrier::List(Box::new(Carrier::Int)),
       Self::Option(c,_)=>Carrier::Option(Box::new(c.clone())),
       Self::Record(c,_)|Self::Enum(c,_)=>c.clone(),})}""")
     require(item(source, "truth"), """

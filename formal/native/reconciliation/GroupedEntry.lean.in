@@ -1,0 +1,209 @@
+import Machine
+import Instructions
+import Headroom
+
+/-!
+Interpret the linked entry up to either first indexed read, or the actual
+return for invalid and empty inputs. Reuse the 128-byte frame, tagged
+slice descriptors, register saves, memory transfers and RET semantics.
+The LLVM inventory also covers instructions past these cut points. In
+particular the row interpreter uses SUBS and B.LO to test conservation.
+-/
+namespace NiuePay.A64.Grouped
+open NiuePay.Batch
+set_option maxRecDepth 8192
+set_option maxHeartbeats 6000000
+
+inductive Op where
+  | base (i : Instr)
+  | higher (dest : Nat)
+  | incHs (dst src : Nat)
+  | subs (dst left right : Nat)
+
+def decodeGrouped (pc w : Nat) : Option Op :=
+  if 2^32 ≤ w then none
+  else if w / 0x1000000 == 0x54 && w % 32 == 8 then
+    (target pc (w / 32 % 0x80000) 0x40000).map .higher
+  else
+    let d := w % 32
+    let a := w / 32 % 32
+    if w == 0x9a803400 + 65536*a + 32*a + d &&
+        d < 31 && a < 31 && d != 18 && a != 18 then some (.incHs d a)
+    else
+      -- Unshifted 64-bit SUBS with no SP, platform or zero register.
+      -- The CMP alias has d = 31 and stays in the base decoder.
+      let b := w / 65536 % 32
+      if w == 0xeb000000 + 65536*b + 32*a + d &&
+          d < 31 && a < 31 && b < 31 && d != 18 && a != 18 && b != 18 then
+        some (.subs d a b)
+      else (decode pc w).map .base
+
+/-- SUBS uses the same compare flags as CMP on the incoming operands.
+The low 64 bits of the difference are also available in the destination. -/
+def subs (c : Context) (s : CPU) (d a b : Nat) : Option CPU := do
+  let x ← scalar c (s.x a)
+  let y ← scalar c (s.x b)
+  return {s.put d (.word (x - y)) with flags := .compare x y}
+
+/-- The carry is clear on unsigned borrow. Preserve the existing branch
+semantics for addition, which produces a different tag. -/
+def branchGrouped (flags : Flags) (cond : Cond) (taken fall : Result) : Result :=
+  match flags, cond with
+  | .compare x y, .lo => if x < y then taken else fall
+  | _, _ => branch flags cond taken fall
+
+def bytes : List Nat := [@BYTES@]
+def image : List Nat := [@WORDS@]
+
+theorem endian : readWords bytes = some image := by rfl
+
+private def inventory : Nat → List Nat → Option (List Op)
+  | _, [] => some []
+  | pc, w :: ws => do return (← decodeGrouped pc w) :: (← inventory (pc + 1) ws)
+
+theorem llvmInventory : inventory 0 image = some [@LLVM@] := by rfl
+
+-- LLVM also decoded a second image with one changed bit at each site.
+@CONTROLS@
+
+inductive Cut where
+  | done (out : Outcome Totals)
+  | loop (fast : Bool) (index : Word) (totals : Totals)
+
+-- Both heads carry all twelve words in registers. Two input pointers
+-- also live in private spill slots across row execution.
+def head (c : Context) (s : CPU) (fast : Bool) : Option Cut := do
+  guard (s.frame && !s.stored && s.layout == .carry)
+  let .totals := s.x 0 | none
+  let .length 0 := s.x 19 | none
+  let .data 7 := s.stack 16 | none
+  let .data 6 := s.stack 24 | none
+  guard (Layout.carry.saved.all fun (off,r) => saved (s.stack off) r)
+  guard ([(1,0),(21,1),(22,2),(23,3),(24,4),(5,5),(3,7)].all fun (r,j) =>
+    match s.x r with | .data k => k == j | _ => false)
+  let reg := fun r => scalar c (s.x r)
+  return .loop fast (← reg 8) ⟨← reg 9, ← reg 13, ← reg 2, ← reg 15, ← reg 7,
+    ← reg 12, ← reg 6, ← reg 10, ← reg 11, ← reg 16, ← reg 20, ← reg 4⟩
+
+private def runEntry (code : Nat → Option Op) (c : Context) : Nat → Nat → CPU → Option Cut
+  | 0, _, _ => none
+  | fuel+1, pc, s =>
+    let go := fun dest st => runEntry code c fuel dest st
+    match code pc with
+    | some (.base (.indexed true 30 1 8)) =>
+      if pc == 68 then head c s true
+      else if pc == 120 then head c s false else none
+    | some (.base .ret) => do
+      let .ret out ← finish c s | none
+      return .done out
+    | some (.base (.jump dest)) => go dest s
+    | some (.base (.cbz false nonzero a dest)) => do
+      let x ← scalar c (s.x a)
+      if x = 0 then go (if nonzero then pc+1 else dest) s
+      else go (if nonzero then dest else pc+1) s
+    | some (.base (.bCond .ne dest)) =>
+      match s.flags with
+      | .compare x y => if x = y then go (pc+1) s else go dest s
+      | _ => none
+    | some (.higher dest) =>
+      match s.flags with
+      | .compare x y => if x ≤ y then go (pc+1) s else go dest s
+      | _ => none
+    | some (.base op) => do go (pc+1) (← transfer c s op)
+    | _ => none
+
+def enter (words : List Nat) (n : Lengths) (t : Totals) :=
+  runEntry (fun pc => words[pc]?.bind (decodeGrouped pc)) ⟨n,t,none⟩ 100 0 {abi with layout := .carry}
+
+private def selected (n : Lengths) (t : Totals) (fast : Bool) : Option Cut :=
+  if n.kind = 0 then some (.done ⟨t, 0, 0⟩) else some (.loop fast 0 t)
+
+-- The right side enumerates both physical exits and both live records.
+-- Reduction must recover this tree by executing the actual entry words.
+private theorem lifted (n : Lengths) (t : Totals) :
+    enter image n t =
+      let bad := some (Cut.done ⟨t, 0, 7⟩)
+      let slow := selected n t false
+      let lim := ~~~n.kind
+      if n.kind >>> 16 = 0 then
+      if n.scheduled = n.kind then
+      if n.collected = n.kind then
+      if n.waived = n.kind then
+      if n.count = n.kind then
+      if n.assessedCount = n.kind then
+      if n.assessedFee = n.kind then
+      if n.flags = n.kind then
+      if t.m ≤ lim then
+      if t.sh ≤ lim then
+      if t.ch ≤ lim then
+      if t.wh ≤ lim then
+      if t.p ≤ lim then
+      if t.qh ≤ lim then
+      if t.ph ≤ lim then selected n t true else slow
+      else slow else slow else slow else slow else slow else slow
+      else bad else bad else bad else bad else bad else bad else bad else bad := by rfl
+
+private theorem chain {p q : Prop} [Decidable p] [Decidable q] (a b : Option Cut) :
+    (if p then if q then a else b else b) = (if p ∧ q then a else b) := by
+  by_cases h : p <;> simp [h]
+
+private theorem limit (n : Word) : ~~~n = top - n := by
+  have h : n ≤ top := BitVec.le_def.mpr (Nat.le_of_lt_succ n.isLt)
+  rw [BitVec.toNat_eq, BitVec.toNat_not, BitVec.toNat_sub_of_le h]
+  rfl
+
+def entry (n : Lengths) (t : Totals) : Option Cut :=
+  (readWords bytes).bind fun words => enter words n t
+
+theorem selector (n : Lengths) (t : Totals) :
+    entry n t =
+      if n.valid then
+        if n.kind = 0 then some (.done ⟨t, 0, 0⟩)
+        else if hasRoom t n.kind then some (.loop true 0 t) else some (.loop false 0 t)
+      else some (.done ⟨t, 0, 7⟩) := by
+  unfold entry
+  rw [endian]
+  change enter image n t = _
+  rw [lifted]
+  by_cases h : n.kind = 0 <;>
+    simp only [shapeTest, limit, chain, Lengths.valid, hasRoom, selected, h,
+      if_true, if_false, ite_self]
+  split <;> simp_all
+
+theorem fastIff (n : Lengths) (t : Totals) :
+    entry n t = some (.loop true 0 t) ↔
+      n.valid ∧ n.kind ≠ 0 ∧ Headroom t n.kind.toNat := by
+  rw [selector, ← hasRoom_iff]
+  repeat' (split <;> simp_all)
+
+theorem checkedIff (n : Lengths) (t : Totals) :
+    entry n t = some (.loop false 0 t) ↔
+      n.valid ∧ n.kind ≠ 0 ∧ ¬Headroom t n.kind.toNat := by
+  rw [selector, ← hasRoom_iff]
+  repeat' (split <;> simp_all)
+
+namespace EntryChecks
+private def one : Lengths := ⟨1,1,1,1,1,1,1,1⟩
+private def room : Totals := ⟨2,3,4,5,6,7,8,9,10,11,12,13⟩
+private def full := { room with m := top }
+example : enter image one room = some (.loop true 0 room) := by rfl
+example : enter image one full = some (.loop false 0 full) := by rfl
+example : enter (image.set 49 0xaa1303e8) one room = some (.loop false 0 room) := by rfl
+example : enter (image.set 53 0x54000829) one room = none := by rfl
+example : enter (image.set 42 0xf9000fe9) one full = none := by rfl
+example : enter (image.set 52 0xf9000be2) one room = none := by rfl
+example : enter (image.set 68 0x3869683e) one room = none := by rfl
+example : enter (image.set 120 0x3868681e) one full = none := by rfl
+example : enter (image.set 44 0xa9403408) one room = none := by rfl
+-- Reject a shifted operand or a reserved source, and check the CMP alias.
+example : decodeGrouped 77 0xeb1a0723 = none := by rfl
+example : decodeGrouped 77 0xeb120323 = none := by rfl
+example : decodeGrouped 77 0xeb1a033f = some (.base (.cmp 25 26)) := by rfl
+end EntryChecks
+
+#print axioms endian
+#print axioms llvmInventory
+#print axioms selector
+#print axioms fastIff
+#print axioms checkedIff
+end NiuePay.A64.Grouped

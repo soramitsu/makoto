@@ -329,6 +329,8 @@ pub const SPAWN_CAPTURES_BORROW: &str = "E0703";
 /// [0.2] A `uses` clause that names a 0.2 effect which the function's callee chain lacks
 /// (plan §1.4).
 pub const UNUSED_EFFECT: &str = "E0704";
+/// [0.2] An allocation error could be returned even when every reservation succeeds.
+pub const UNJUSTIFIED_ALLOC_ERROR: &str = "E0705";
 
 // ---------------------------------------------------------------------------------------------
 // Totality and control flow (ch. 01 §5.3, §6.3)

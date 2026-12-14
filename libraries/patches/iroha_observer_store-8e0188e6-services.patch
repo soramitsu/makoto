@@ -1,0 +1,1274 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index 695ef62..4792b2a 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -4,10 +4,11 @@ version = "0.1.0"
+ edition = "2027"
+ 
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ 
+ [library]
+ modules = ["observer_store"]
+ 
+ [capabilities]
+-io = true
++fs = true
+diff --git a/Kotowari.toml b/Kotowari.toml
+new file mode 100644
+index 0000000..dda86e5
+--- /dev/null
++++ b/Kotowari.toml
+@@ -0,0 +1,2 @@
++[capabilities]
++allow = ["fs"]
+diff --git a/README.md b/README.md
+index 99aea6a..a76410e 100644
+--- a/README.md
++++ b/README.md
+@@ -6,10 +6,21 @@ Each published height has a twenty-digit decimal filename ending in `.sync`. A r
+ 
+ For an acquisition from multiple authenticated sources, the caller stages each original in a private, height- and index-named file under the writer lock. Each file holds the independently supplied scope, source identity, local integrity tag and exact bounded original. Publication links a completely written and synced file without replacing an earlier original. A process restart discards the unfinished height transcript and can reauthenticate each staged row separately. A multi-source .sync record starts with an explicit local source-map declaration and includes its map before the proposal, so the originals, provenance and body publish in one link. The caller checks the map against the actual row indices and authenticated cut before accepting replay. Cached originals can be reopened in index order. The map records the first verified serving peer for each included row. The row files can be removed after publication or successful reopen.
+ 
+-The checked native Makoto toolchain provides the `io` capability. Run these checks from the package root with that toolchain on the path.
++## Checking the services export
++
++The library declares `uses fs`. The conformance executable also uses
++`env` for its argument vector and `io` for scratch space and console
++output. The public types and function signatures are unchanged.
++
++A local rehearsal exercises the source contracts and checks the package
++under a policy that grants only file access. A release still requires
++specification review. Use the Makoto 0.2 tools from the package root.
+ 
+ ```sh
++kamotsu check
+ kamotsu test --native
++kamotsu build --release --unreviewed
++kamotsu verify --unreviewed --policy Kotowari.toml target/release/iroha_observer_store.ofuda target/release/iroha_observer_store
+ kamotsu --package conformance build
+ python3 conformance/check.py
+ ```
+diff --git a/conformance/Kamotsu.toml b/conformance/Kamotsu.toml
+index 0bf7f6a..2e1869a 100644
+--- a/conformance/Kamotsu.toml
++++ b/conformance/Kamotsu.toml
+@@ -4,10 +4,13 @@ version = "0.1.0"
+ edition = "2027"
+ 
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ 
+ [dependencies]
+ iroha_observer_store = { path = ".." }
+ 
+ [capabilities]
+ io = true
++env = true
++fs = true
+diff --git a/conformance/Kotowari.toml b/conformance/Kotowari.toml
+new file mode 100644
+index 0000000..9eba031
+--- /dev/null
++++ b/conformance/Kotowari.toml
+@@ -0,0 +1,2 @@
++[capabilities]
++allow = ["env", "fs", "io"]
+diff --git a/conformance/src/main.mkt b/conformance/src/main.mkt
+index b23d84f..66d0231 100644
+--- a/conformance/src/main.mkt
++++ b/conformance/src/main.mkt
+@@ -1,7 +1,7 @@
+ use observer_store::Store;
+ 
+ fn write(store: &mut Store, mode: u8) -> bool
+-    uses io
++    uses fs
+ {
+     let opened = observer_store::begin_record(&mut store);
+     let mut record = match opened {
+@@ -36,7 +36,7 @@ fn write(store: &mut Store, mode: u8) -> bool
+ }
+ 
+ fn replay(store: &Store) -> bool
+-    uses io
++    uses fs
+ {
+     let body = b"verified test payload";
+     let mut frame = [0u8; 40];
+@@ -67,7 +67,8 @@ fn replay(store: &Store) -> bool
+ 
+ // Model the largest systematic body and its 32 MiB original codeword.
+ fn large_record(store: &mut Store, writing: bool, frame: &mut [u8]) -> bool
+-    uses io
++    uses fs
++    requires frame.len() >= 262144
+ {
+     let opened = if writing {
+         let candidate = observer_store::begin_record(&mut store);
+@@ -131,7 +132,7 @@ fn large_record(store: &mut Store, writing: bool, frame: &mut [u8]) -> bool
+ 
+ // Exercise crash-safe row files independently of any consensus or transport implementation.
+ fn partial_rows(store: &mut Store, stage: bool) -> bool
+-    uses io
++    uses fs
+ {
+     let observed = observer_store::begin_record(&mut store);
+     let mut record = match observed {
+@@ -213,7 +214,7 @@ fn partial_rows(store: &mut Store, stage: bool) -> bool
+ }
+ 
+ fn main() -> u8
+-    uses io
++    uses io, env, fs
+ {
+     let mut mode = [0u8; 1];
+     let mut path = [0u8; 1024];
+diff --git a/src/observer_store.mkt b/src/observer_store.mkt
+index e848fde..a9c17c8 100644
+--- a/src/observer_store.mkt
++++ b/src/observer_store.mkt
+@@ -4,7 +4,15 @@ const MAX_FRAME: usize = 16777216;
+ const MAX_BODY: usize = 16777216;
+ const MAX_RECORD: usize = 100663296;
+ 
+-fn ends_sync(name: &[u8], length: usize) -> bool {
++spec fn suffix(name: Seq<u8>, n: int) -> bool {
++    5 <= n && n <= name.len()
++        && name[n-5] == 46 && name[n-4] == 115 && name[n-3] == 121
++        && name[n-2] == 110 && name[n-1] == 99
++}
++
++fn ends_sync(name: &[u8], length: usize) -> bool
++    ensures result == suffix(name, length as int)
++{
+     if length > name.len() || length < 5 {
+         return false;
+     }
+@@ -16,51 +24,117 @@ fn ends_sync(name: &[u8], length: usize) -> bool {
+         && name[i + 4] == 99
+ }
+ 
+-fn parse_height(name: &[u8], length: usize) -> Option<u64> {
+-    if length != 25 || !ends_sync(&name, length) {
++spec fn decimal(name: Seq<u8>, n: int) -> int
++    requires 0 <= n <= name.len()
++    decreases n
++{
++    if n == 0 { 0 } else {
++        let before = decimal(name, n - 1);
++        let b = name[n - 1] as int;
++        if before < 0 || b < 48 || b > 57
++            || before > (18446744073709551615 - (b - 48)) / 10 {
++            -1
++        } else {
++            before * 10 + (b - 48)
++        }
++    }
++}
++
++fn parse_height(name: &[u8], length: usize) -> Option<u64>
++    ensures match result {
++        Some(h) => length == 25 && suffix(name, 25) && name.len() >= 25 && decimal(name, 20) == h,
++        None => length != 25 || !suffix(name, 25) || name.len() < 25 || decimal(name, 20) < 0,
++    }
++{
++    if length != 25 || !ends_sync(&name, length) || name.len() < 25 {
+         return None;
+     }
+     let mut height: u64 = 0;
++    let mut valid = true;
+     let mut i: usize = 0;
+     while i < 20
+         invariant i <= 20
++        invariant valid ==> decimal(name, i as int) == height
++        invariant !valid ==> decimal(name, i as int) < 0
+         decreases 20 - i
+     {
+         let b = name[i];
+         if b < 48 || b > 57 {
+-            return None;
+-        }
+-        let digit = (b - 48) as u64;
+-        if height > (u64::MAX - digit) / 10 {
+-            return None;
++            valid = false;
++        } else if valid {
++            let digit = (b - 48) as u64;
++            if height > (u64::MAX - digit) / 10 {
++                valid = false;
++            } else {
++                height = height * 10 + digit;
++            }
+         }
+-        height = height * 10 + digit;
+         i += 1;
+     }
+-    Some(height)
++    if valid { Some(height) } else { None }
++}
++
++spec fn remaining(height: int, n: int) -> int
++    requires n >= 0
++    decreases n
++{
++    if n == 0 { height } else { remaining(height, n - 1) / 10 }
++}
++
++spec fn rendered(height: int, n: int) -> Seq<int>
++    requires 0 <= n <= 20
++    decreases n
++{
++    if n == 0 { [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 46, 115, 121, 110, 99] } else {
++        let prior = rendered(height, n - 1);
++        if prior.len() == 25 {
++            prior.update(20 - n, (remaining(height, n - 1) % 10) + 48)
++        } else { prior }
++    }
+ }
+ 
+-fn height_name(height: u64) -> [u8; 25] {
+-    let mut out = [0u8; 25];
++fn height_name(height: u64) -> [u8; 25]
++    ensures rendered(height as int, 20).len() == 25
++    ensures forall |k in 0..25| result[k] == rendered(height as int, 20)[k]
++{
++    let mut out = b"00000000000000000000.sync";
+     let mut n = height;
+     let mut i: usize = 20;
+     while i > 0
+         invariant i <= 20
++        invariant n == remaining(height as int, 20 - i)
++        invariant rendered(height as int, 20 - i).len() == 25
++        invariant forall |k in 0..25| out[k] == rendered(height as int, 20 - i)[k]
+         decreases i
+     {
++        ghost let before = out;
+         i -= 1;
+-        out[i] = (n % 10) as u8 + 48;
++        out[i] = ((n % 10) + 48) as u8;
++        proof {
++            render_step(height as int, 19 - i, rendered(height as int, 19 - i), n as int, before, out);
++        }
+         n /= 10;
+     }
+-    out[20] = 46;
+-    out[21] = 115;
+-    out[22] = 121;
+-    out[23] = 110;
+-    out[24] = 99;
+     out
+ }
+ 
+-fn child_path(out: &mut [u8], base: &[u8], length: usize, name: &[u8]) -> Option<usize> {
++spec fn child_offset(base: Seq<u8>, n: int) -> int {
++    if 0 < n && n <= base.len() && base[n - 1] != 47 { n + 1 } else { n }
++}
++
++fn child_path(out: &mut [u8], base: &[u8], length: usize, name: &[u8]) -> Option<usize>
++    ensures result == None ==> (length == 0 || length > base.len() || length >= out.len()
++            || child_offset(base, length as int) + name.len() > out.len())
++    ensures result != None ==> 0 < length && length <= base.len() && length < out.len()
++    ensures match result {
++        Some(end) => end == child_offset(base, length as int) + name.len() && end <= out.len(),
++        None => true,
++    }
++    ensures result != None ==> (forall |k in 0..length| out[k] == base[k])
++    ensures result != None && child_offset(base, length as int) > length ==> out[length] == 47
++    ensures result != None ==> (forall |k in 0..name.len()|
++        out[child_offset(base, length as int) + k] == name[k])
++{
+     if length == 0 || length > base.len() || length >= out.len() {
+         return None;
+     }
+@@ -68,12 +142,14 @@ fn child_path(out: &mut [u8], base: &[u8], length: usize, name: &[u8]) -> Option
+     if base[length - 1] != 47 {
+         at += 1;
+     }
++    assert at == child_offset(base, length as int);
+     if name.len() > out.len() - at {
+         return None;
+     }
+     let mut i: usize = 0;
+     while i < length
+         invariant i <= length
++        invariant forall |k in 0..i| out[k] == base[k]
+         decreases length - i
+     {
+         out[i] = base[i];
+@@ -85,6 +161,9 @@ fn child_path(out: &mut [u8], base: &[u8], length: usize, name: &[u8]) -> Option
+     i = 0;
+     while i < name.len()
+         invariant i <= name.len()
++        invariant forall |k in 0..length| out[k] == base[k]
++        invariant at > length ==> out[length] == 47
++        invariant forall |k in 0..i| out[at + k] == name[k]
+         decreases name.len() - i
+     {
+         out[at + i] = name[i];
+@@ -96,7 +175,8 @@ fn child_path(out: &mut [u8], base: &[u8], length: usize, name: &[u8]) -> Option
+ // Synchronize the parent entry for each newly created directory. Syncing
+ // the leaf after publishing a record only persists entries within that leaf.
+ fn make_dir(path: &[u8], length: usize) -> bool
+-    uses io
++    uses fs
++    requires length > 0 && length <= path.len()
+ {
+     let status = os_mkdir(&path, length);
+     if status == -17 {
+@@ -107,11 +187,13 @@ fn make_dir(path: &[u8], length: usize) -> bool
+     }
+     let mut end = length;
+     while end > 0 && path[end - 1] == 47
++        invariant end <= length
+         decreases end
+     {
+         end -= 1;
+     }
+     while end > 0 && path[end - 1] != 47
++        invariant end <= length
+         decreases end
+     {
+         end -= 1;
+@@ -127,11 +209,12 @@ fn make_dir(path: &[u8], length: usize) -> bool
+ }
+ 
+ fn make_dirs(path: &[u8], length: usize) -> bool
+-    uses io
++    uses fs
++    requires length > 0 && length <= path.len()
+ {
+     let mut i: usize = 1;
+     while i < length
+-        invariant i <= length
++        invariant 1 <= i && i <= length
+         decreases length - i
+     {
+         if path[i] == 47 && path[i - 1] != 47 {
+@@ -145,7 +228,11 @@ fn make_dirs(path: &[u8], length: usize) -> bool
+ }
+ 
+ fn extent(directory: i64, anchor: u64) -> Option<u64>
+-    uses io
++    uses fs
++    ensures match result {
++        Some(highest) => highest >= anchor,
++        None => true,
++    }
+ {
+     let mut visited: u64 = 0;
+     let mut highest = anchor;
+@@ -153,6 +240,7 @@ fn extent(directory: i64, anchor: u64) -> Option<u64>
+     let mut name = [0u8; 1024];
+     while visited < u64::MAX
+         invariant count <= visited
++        invariant highest >= anchor
+         decreases u64::MAX - visited
+     {
+         let got = os_dir_next(directory, &mut name);
+@@ -187,7 +275,8 @@ fn extent(directory: i64, anchor: u64) -> Option<u64>
+ }
+ 
+ fn open_child(store: &Store, name: &[u8], mode: u8) -> i64
+-    uses io
++    uses fs
++    ensures result >= 0 ==> store.lock >= 0
+ {
+     if store.lock < 0 {
+         return -1;
+@@ -204,7 +293,7 @@ fn open_child(store: &Store, name: &[u8], mode: u8) -> i64
+ }
+ 
+ fn remove_pending(store: &Store) -> bool
+-    uses io
++    uses fs
+ {
+     let mut path = [0u8; 1024];
+     let leaf = b".pending-makoto";
+@@ -327,7 +416,7 @@ pub fn begin_record(store: &mut Store) -> Option<Record> {
+ }
+ 
+ fn exact_read(handle: i64, data: &mut [u8], used: usize) -> bool
+-    uses io
++    uses fs
+ {
+     if used > data.len() {
+         return false;
+@@ -347,7 +436,7 @@ fn exact_read(handle: i64, data: &mut [u8], used: usize) -> bool
+ }
+ 
+ fn exact_write(handle: i64, data: &[u8], used: usize) -> bool
+-    uses io
++    uses fs
+ {
+     if used > data.len() {
+         return false;
+@@ -371,7 +460,7 @@ pub fn read_frame(record: &mut Record, out: &mut [u8]) -> Option<usize> {
+         return None;
+     }
+     record.failed = true;
+-    if record.body_used != 0 || record.used > MAX_RECORD - 4 {
++    if record.frames == usize::MAX || record.body_used != 0 || record.used > MAX_RECORD - 4 {
+         return None;
+     }
+     let mut prefix = [0u8; 4];
+@@ -402,7 +491,7 @@ pub fn append_frame(record: &mut Record, data: &[u8], used: usize) -> bool {
+         return false;
+     }
+     record.failed = true;
+-    if record.body_used != 0
++    if record.frames == usize::MAX || record.body_used != 0
+         || used < 40
+         || used > MAX_FRAME
+         || used > data.len()
+@@ -453,6 +542,7 @@ pub fn read_at(
+     }
+     let mut at: usize = 0;
+     while at < used
++        invariant forall |i in 0..out.len()| (i < start || start + used <= i) ==> out[i] == old(out)[i]
+         decreases used - at
+     {
+         let n = os_read_at(record.handle, &mut out, start + at, used - at, position + at);
+@@ -465,7 +555,8 @@ pub fn read_at(
+ }
+ 
+ fn equal_piece(handle: i64, data: &[u8], used: usize) -> bool
+-    uses io
++    uses fs
++    requires used <= data.len()
+ {
+     let mut chunk = [0u8; 4096];
+     let mut at: usize = 0;
+@@ -482,6 +573,7 @@ fn equal_piece(handle: i64, data: &[u8], used: usize) -> bool
+         }
+         let mut i: usize = 0;
+         while i < n
++            invariant at + n <= used && n <= chunk.len()
+             decreases n - i
+         {
+             if data[at + i] != chunk[i] {
+@@ -528,6 +620,7 @@ pub fn body_piece(record: &mut Record, data: &[u8], used: usize) -> bool {
+     if record.frames == 0
+         || used == 0
+         || used > data.len()
++        || record.body_used > MAX_BODY
+         || used > MAX_BODY - record.body_used
+         || record.used > MAX_RECORD - record.body_used - used {
+         return false;
+@@ -587,7 +680,7 @@ pub fn discard(store: &mut Store, record: &mut Record) -> bool {
+ }
+ 
+ fn link_height(store: &Store, height: u64) -> bool
+-    uses io
++    uses fs
+ {
+     let mut source = [0u8; 1024];
+     let mut dest = [0u8; 1024];
+@@ -736,7 +829,7 @@ fn row_name(height: u64, index: usize) -> [u8; 25] {
+ }
+ 
+ fn open_part(cache: &RowCache, leaf: &[u8], mode: u8) -> i64
+-    uses io
++    uses fs
+ {
+     if !cached(&cache) {
+         return -1;
+@@ -749,7 +842,7 @@ fn open_part(cache: &RowCache, leaf: &[u8], mode: u8) -> i64
+     }
+ }
+ fn unlink_part(cache: &RowCache, leaf: &[u8]) -> i64
+-    uses io
++    uses fs
+ {
+     let mut path = [0u8; 1024];
+     let size = child_path(&mut path, &cache.path, cache.length, &leaf);
+@@ -759,13 +852,13 @@ fn unlink_part(cache: &RowCache, leaf: &[u8]) -> i64
+     }
+ }
+ fn remove_part(cache: &RowCache, leaf: &[u8]) -> bool
+-    uses io
++    uses fs
+ {
+     let status = unlink_part(&cache, &leaf);
+     status == 0 || status == -2
+ }
+ fn publish_part(cache: &RowCache, leaf: &[u8], prefix: &[u8], data: &[u8], used: usize) -> bool
+-    uses io
++    uses fs
+ {
+     let staged = b".row-write";
+     let clean = remove_part(&cache, &staged);
+@@ -827,11 +920,15 @@ fn row_prefix(scope: &[u8; 32], source: &[u8; 48], tag: &[u8; 32], used: usize)
+     p
+ }
+ fn live_writer(cache: &RowCache) -> bool
+-    uses io
++    uses fs
++    ensures result ==> cache.directory >= 0 && cache.height > 0 && cache.writer >= 0
+ {
++    if !cached(&cache) || cache.writer < 0 {
++        return false;
++    }
+     let mut unused = [0u8; 1];
+     let live = os_read_at(cache.writer, &mut unused, 0, 0, 0);
+-    cached(&cache) && live == 0
++    live == 0
+ }
+ pub fn store_row(
+     cache: &RowCache,
+@@ -842,7 +939,7 @@ pub fn store_row(
+     data: &[u8],
+     used: usize,
+ ) -> bool {
+-    if !live_writer(&cache) || index >= 1024 || used < 40 || used > 524288 || used > data.len() {
++    if index >= 1024 || used < 40 || used > 524288 || used > data.len() || !live_writer(&cache) {
+         return false;
+     }
+     let name = row_name(cache.height, index);
+@@ -857,7 +954,7 @@ pub fn load_row(
+     tag: &mut [u8; 32],
+     out: &mut [u8],
+ ) -> Option<usize> {
+-    if !live_writer(&cache) || index >= 1024 {
++    if index >= 1024 || !live_writer(&cache) {
+         return None;
+     }
+     let name = row_name(cache.height, index);
+@@ -877,6 +974,7 @@ pub fn load_row(
+     let mut ok = read && used >= 40 && used <= 524288 && used <= out.len();
+     let mut i: usize = 0;
+     while i < 32
++        invariant ok ==> 40 <= used && used <= 524288 && used <= out.len()
+         decreases 32 - i
+     {
+         if p[i] != scope[i] {
+@@ -887,6 +985,7 @@ pub fn load_row(
+     }
+     i = 0;
+     while i < 48
++        invariant ok ==> 40 <= used && used <= 524288 && used <= out.len()
+         decreases 48 - i
+     {
+         source[i] = p[32 + i];
+@@ -939,7 +1038,7 @@ pub fn release_rows(store: &Store, height: u64, chunks: usize) -> bool {
+ }
+ 
+ pub fn begin_sources(record: &mut Record) -> bool {
+-    let marker = b"IROHA3_OBSERVER_LOCAL_ORIGINAL_ROW_SOURCES_V1";
++    let marker = SOURCE_MARKER;
+     if record.frames != 0 || record.used != 0 {
+         return false;
+     }
+@@ -953,7 +1052,7 @@ pub fn declared_sources(record: &mut Record) -> Option<bool> {
+         || record.used != 0 {
+         return None;
+     }
+-    let marker = b"IROHA3_OBSERVER_LOCAL_ORIGINAL_ROW_SOURCES_V1";
++    let marker = SOURCE_MARKER;
+     let mut first = [0u8; 4];
+     let prefix = os_read_at(record.handle, &mut first, 0, 4, 4);
+     if prefix != 4 {
+diff --git a/src/observer_store.proof.mkt b/src/observer_store.proof.mkt
+new file mode 100644
+index 0000000..65c734d
+--- /dev/null
++++ b/src/observer_store.proof.mkt
+@@ -0,0 +1,12 @@
++lemma render_step(height: int, n: int, prior: Seq<int>, tail: int, before: Seq<u8>, after: Seq<u8>)
++    requires 0 <= n < 20
++    requires prior == rendered(height, n) && prior.len() == 25
++    requires tail == remaining(height, n)
++    requires before.len() == 25 && after.len() == 25
++    requires forall |k in 0..25| before[k] == prior[k]
++    requires after == before.update(19 - n, ((tail % 10) + 48) as u8)
++    ensures rendered(height, n + 1).len() == 25
++    ensures forall |k in 0..25| after[k] == rendered(height, n + 1)[k]
++{
++    assert rendered(height, n + 1) == prior.update(19 - n, (tail % 10) + 48);
++}
+diff --git a/src/observer_store.spec.mkt b/src/observer_store.spec.mkt
+index 6ac33ae..8c257f2 100644
+--- a/src/observer_store.spec.mkt
++++ b/src/observer_store.spec.mkt
+@@ -27,67 +27,465 @@ pub struct Record {
+ 
+ /// Create missing directories, acquire the writer lock and validate the height filenames.
+ pub fn open(path: &[u8], length: usize, anchor_height: u64) -> Option<Store>
+-    uses io;
++    uses fs
++    ensures result != None ==> 0 < length && length <= path.len() && length <= 997
++    ensures match result {
++        Some(s) => s.length == length && s.anchor == anchor_height && s.last_height >= s.anchor
++            && s.directory > 0 && s.lock > 0 && s.writer == -1,
++        None => true,
++    };
++
++example open("", 1, 1) admits None;
++example open("", 1, 1) forbids Some(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 1, writer: -1,
++});
+ 
+ /// Open a previously published height for full replay from its first frame.
+ pub fn read_record(store: &Store, height: u64) -> Option<Record>
+-    uses io;
++    uses fs
++    ensures result != None ==> store.anchor < height && height <= store.last_height
++    ensures match result {
++        Some(r) => r.handle >= 0 && r.owner == store.lock && r.owner >= 0 && r.height == height
++            && !r.writing && !r.failed && r.used == 0 && r.frames == 0
++            && r.last_frame == 0 && r.body_used == 0,
++        None => true,
++    };
++
++example read_record(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: -1,
++}, 1) admits None;
++example read_record(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: -1,
++}, 1) forbids Some(Record {
++    owner: 5, handle: 6, height: 1, used: 0, frames: 0, last_frame: 0,
++    body_used: 0, writing: false, failed: false,
++});
+ 
+ /// Stage the next height exclusively. A failed or interrupted exchange can be discarded.
+ pub fn begin_record(store: &mut Store) -> Option<Record>
+-    uses io;
++    uses fs
++    ensures result != None ==> old(store).writer < 0 && old(store).last_height < u64::MAX
++    ensures result == None ==> store.writer == old(store).writer
++    ensures store.last_height == old(store).last_height && store.anchor == old(store).anchor
++    ensures store.directory == old(store).directory && store.lock == old(store).lock
++    ensures store.length == old(store).length && store.path == old(store).path
++    ensures match result {
++        Some(r) => r.handle >= 0 && r.handle == store.writer && r.owner == store.lock && r.owner >= 0
++            && r.height == store.last_height + 1 && r.writing && !r.failed
++            && r.used == 0 && r.frames == 0 && r.last_frame == 0 && r.body_used == 0,
++        None => true,
++    };
++
++example begin_record(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++} => Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++}) admits None;
++example begin_record(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++} => Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++}) forbids Some(Record {
++    owner: 5, handle: 6, height: 3, used: 0, frames: 0, last_frame: 0,
++    body_used: 0, writing: true, failed: false,
++});
+ 
+ /// Read one original length-prefixed network frame into the provided buffer.
+ pub fn read_frame(record: &mut Record, out: &mut [u8]) -> Option<usize>
+-    uses io;
++    uses fs
++    ensures record.owner == old(record).owner && record.height == old(record).height
++    ensures record.writing == old(record).writing && record.handle == old(record).handle
++    ensures record.body_used == old(record).body_used
++    ensures match result {
++        Some(n) => old(record).handle >= 0 && !old(record).writing && !old(record).failed
++            && old(record).body_used == 0 && 40 <= n && n <= 16777216 && n <= out.len()
++            && record.frames == old(record).frames + 1 && record.used == old(record).used + 4 + n
++            && record.used <= 100663296 && record.last_frame == n && !record.failed,
++        None => record.frames == old(record).frames && record.used == old(record).used
++            && record.last_frame == old(record).last_frame
++            && (old(record).handle >= 0 && !old(record).writing ==> record.failed),
++    };
++
++// Once body replay has begun, attempting another frame marks the record failed.
++example read_frame(Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: false, failed: false,
++} => Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: false, failed: true,
++}, [7] => [7]) admits None;
++example read_frame(Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: false, failed: false,
++} => Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: false, failed: false,
++}, [7] => [7]) forbids None;
+ 
+ /// Append one original network frame to the unpublished transcript.
+ pub fn append_frame(record: &mut Record, data: &[u8], used: usize) -> bool
+-    uses io;
++    uses fs
++    ensures result ==> old(record).handle >= 0 && old(record).writing && !old(record).failed
++    ensures result ==> 40 <= used && used <= 16777216 && used <= data.len()
++    ensures result ==> record.frames == old(record).frames + 1
++    ensures result ==> record.used == old(record).used + 4 + used
++    ensures result ==> record.last_frame == used && !record.failed
++    ensures !result ==> record.frames == old(record).frames && record.used == old(record).used;
++
++// A short frame is rejected before any prefix or payload is written.
++example append_frame(Record {
++    owner: 3, handle: 4, height: 1, used: 0, frames: 0, last_frame: 0,
++    body_used: 0, writing: true, failed: false,
++} => Record {
++    owner: 3, handle: 4, height: 1, used: 0, frames: 0, last_frame: 0,
++    body_used: 0, writing: true, failed: true,
++}, [0u8; 39], 39) admits false;
++example append_frame(Record {
++    owner: 3, handle: 4, height: 1, used: 0, frames: 0, last_frame: 0,
++    body_used: 0, writing: true, failed: false,
++} => Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: true, failed: true,
++}, [0u8; 39], 39) forbids false;
+ 
+ /// Byte offset of the most recently read or appended frame inside this record.
+-pub fn frame_start(record: &Record, used: usize) -> Option<usize>;
++pub fn frame_start(record: &Record, used: usize) -> Option<usize>
++    ensures match result {
++        Some(offset) => record.handle >= 0 && !record.failed && record.frames > 0
++            && used == record.last_frame && offset + used == record.used,
++        None => record.handle < 0 || record.failed || record.frames == 0
++            || used != record.last_frame || used > record.used,
++    };
++
++example frame_start(Record {
++    owner: 3, handle: 4, height: 1, used: 88, frames: 2, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++}, 40) admits Some(48);
++example frame_start(Record {
++    owner: 3, handle: 4, height: 1, used: 88, frames: 2, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++}, 40) forbids Some(44);
+ 
+ /// Read part of the immutable frame transcript without advancing the body cursor.
+ pub fn read_at(record: &Record, position: usize, out: &mut [u8], start: usize, used: usize) -> bool
+-    uses io;
++    uses fs
++    ensures result ==> record.handle >= 0 && !record.failed
++    ensures result ==> position + used <= record.used && start + used <= out.len()
++    ensures used == 0 && record.handle >= 0 && !record.failed
++        && position <= record.used && start <= out.len() ==> result
++    ensures record.handle < 0 || record.failed || position + used > record.used || start + used > out.len() ==> out == old(out)
++    ensures forall |i in 0..out.len()| (i < start || start + used <= i) ==> out[i] == old(out)[i];
++
++example read_at(Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++}, 44, [7] => [7], 1, 0) admits true;
++example read_at(Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++}, 44, [7] => [7], 0, 1) forbids true;
+ 
+ /// For a replaying record before its body, compare the remaining file size with
+ /// the certified proposal length. True means exactly that many bytes remain;
+ /// false means more received frames remain. None refuses a truncated or unreadable file.
+ pub fn at_body(record: &Record, expected: usize) -> Option<bool>
+-    uses io;
++    uses fs
++    ensures result != None ==> record.handle >= 0 && !record.writing && !record.failed
++    ensures result != None ==> record.frames > 0 && record.body_used == 0
++    ensures result != None ==> 0 < expected && expected <= 16777216
++    ensures result != None ==> record.used + expected <= 100663296;
++
++example at_body(Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++}, 0) admits None;
++example at_body(Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++}, 0) forbids Some(true);
+ 
+ /// Append a verified body fragment while staging, or compare it during replay.
+ pub fn body_piece(record: &mut Record, data: &[u8], used: usize) -> bool
+-    uses io;
++    uses fs
++    ensures record.owner == old(record).owner && record.height == old(record).height
++    ensures record.writing == old(record).writing && record.handle == old(record).handle
++    ensures record.frames == old(record).frames && record.used == old(record).used
++    ensures record.last_frame == old(record).last_frame
++    ensures result ==> old(record).handle >= 0 && !old(record).failed && record.frames > 0
++    ensures result ==> 0 < used && used <= data.len() && !record.failed
++    ensures result ==> record.body_used == old(record).body_used + used && record.body_used <= 16777216
++    ensures result ==> record.used + record.body_used <= 100663296
++    ensures !result ==> record.body_used == old(record).body_used
++    ensures old(record).handle >= 0 && !result ==> record.failed;
++
++// A body fragment that crosses the body limit must not advance the cursor.
++example body_piece(Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 16777215, writing: false, failed: false,
++} => Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 16777215, writing: false, failed: true,
++}, [7, 8], 2) admits false;
++example body_piece(Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 16777215, writing: false, failed: false,
++} => Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 16777217, writing: false, failed: true,
++}, [7, 8], 2) forbids false;
+ 
+ /// Publish a staged transcript with exactly the expected number of body bytes.
++/// Linking advances last_height even if directory sync or cleanup later fails.
++/// A matching live writer is consumed on every attempt.
+ pub fn commit(store: &mut Store, record: &mut Record, expected: usize) -> bool
+-    uses io;
++    uses fs
++    ensures old(record).handle >= 0 && old(record).writing && old(record).owner == old(store).lock
++        && old(store).writer == old(record).handle ==> record.handle == -1 && store.writer == -1
++    ensures old(record).handle < 0 || !old(record).writing || old(record).owner != old(store).lock
++        || old(store).writer != old(record).handle ==> store.last_height == old(store).last_height
++            && store.writer == old(store).writer && record.handle == old(record).handle
++    ensures result ==> old(record).handle >= 0 && old(record).writing && !old(record).failed
++    ensures result ==> old(record).owner == old(store).lock && old(store).lock >= 0
++    ensures result ==> old(store).writer == old(record).handle && old(record).frames > 0
++    ensures result ==> expected > 0 && old(record).body_used == expected
++    ensures result ==> old(store).last_height < u64::MAX && old(record).height == old(store).last_height + 1
++    ensures result ==> store.last_height == old(record).height
++    ensures record.body_used == old(record).body_used && record.height == old(record).height
++    ensures result ==> store.writer == -1 && record.handle == -1
++    ensures store.last_height == old(store).last_height || store.last_height == old(store).last_height + 1
++    ensures store.anchor == old(store).anchor && store.lock == old(store).lock
++    ensures store.directory == old(store).directory && store.length == old(store).length
++    ensures store.path == old(store).path;
++
++example commit(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++} => Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++}, Record {
++    owner: 7, handle: 6, height: 3, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++} => Record {
++    owner: 7, handle: 6, height: 3, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++}, 1) admits false;
++example commit(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++} => Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++}, Record {
++    owner: 7, handle: 6, height: 3, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++} => Record {
++    owner: 7, handle: 6, height: 3, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++}, 1) forbids true;
+ 
+ /// Check the streamed body size and EOF, then close the replay record.
+ pub fn finish_replay(record: &mut Record, expected: usize) -> bool
+-    uses io;
++    uses fs
++    ensures old(record).handle >= 0 && !old(record).writing ==> record.handle == -1
++    ensures old(record).handle < 0 || old(record).writing ==> !result && record.handle == old(record).handle
++    ensures record.frames == old(record).frames && record.used == old(record).used
++    ensures record.last_frame == old(record).last_frame
++    ensures record.owner == old(record).owner && record.height == old(record).height
++    ensures record.failed == old(record).failed && record.writing == old(record).writing
++    ensures record.body_used == old(record).body_used
++    ensures result ==> !record.failed && record.frames > 0 && expected > 0 && record.body_used == expected;
++
++// Finishing replay must not close a staging handle.
++example finish_replay(Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++} => Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++}, 1) admits false;
++example finish_replay(Record {
++    owner: 3, handle: 4, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++} => Record {
++    owner: 3, handle: -1, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++}, 1) forbids false;
+ 
+ /// Compare reconstructed payload bytes against the entire archived tail, then close.
+ pub fn finish_read(record: &mut Record, body: &[u8], used: usize) -> bool
+-    uses io;
++    uses fs
++    ensures old(record).handle >= 0 && !old(record).writing ==> record.handle == -1
++    ensures old(record).handle < 0 || old(record).writing ==> !result && record.handle == old(record).handle
++    ensures record.frames == old(record).frames && record.used == old(record).used
++    ensures record.last_frame == old(record).last_frame
++    ensures record.owner == old(record).owner && record.height == old(record).height
++    ensures record.writing == old(record).writing
++    ensures result ==> !old(record).failed && !record.failed && record.frames > 0
++    ensures result ==> old(record).body_used == 0 && record.body_used == used
++    ensures result ==> 0 < used && used <= body.len() && used <= 16777216
++    ensures result ==> record.used + used <= 100663296;
++
++example finish_read(Record {
++    owner: 3, handle: -1, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++} => Record {
++    owner: 3, handle: -1, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++}, [7], 1) admits false;
++example finish_read(Record {
++    owner: 3, handle: -1, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++} => Record {
++    owner: 3, handle: -1, height: 1, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++}, [7], 1) forbids true;
+ 
+ /// Append the verified body and atomically publish without replacing any prior height.
+ pub fn publish(store: &mut Store, record: &mut Record, body: &[u8], used: usize) -> bool
+-    uses io;
++    uses fs
++    ensures !old(record).writing || old(record).owner != old(store).lock || old(store).writer != old(record).handle
++        ==> store.last_height == old(store).last_height && store.writer == old(store).writer
++            && record.handle == old(record).handle && record.body_used == old(record).body_used
++    ensures result ==> old(record).writing && old(record).owner == old(store).lock
++    ensures result ==> old(store).writer == old(record).handle && old(store).lock >= 0
++    ensures result ==> used <= body.len() && old(record).body_used == 0 && record.body_used == used
++    ensures result ==> old(record).frames > 0 && !old(record).failed && old(record).height == store.last_height
++    ensures result ==> old(record).handle >= 0 && used <= 16777216
++    ensures result ==> used > 0 && store.last_height == old(store).last_height + 1
++    ensures result ==> store.writer == -1 && record.handle == -1
++    ensures store.last_height == old(store).last_height || store.last_height == old(store).last_height + 1
++    ensures store.anchor == old(store).anchor && store.lock == old(store).lock
++    ensures store.directory == old(store).directory && store.length == old(store).length
++    ensures store.path == old(store).path;
++
++example publish(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: -1,
++} => Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: -1,
++}, Record {
++    owner: 5, handle: 6, height: 2, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++} => Record {
++    owner: 5, handle: 6, height: 2, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++}, [1], 1) admits false;
++example publish(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: -1,
++} => Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: -1,
++}, Record {
++    owner: 5, handle: 6, height: 2, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++} => Record {
++    owner: 5, handle: 6, height: 2, used: 44, frames: 1, last_frame: 40,
++    body_used: 0, writing: false, failed: false,
++}, [1], 1) forbids true;
+ 
+ /// Close a read record or abandon an incomplete staging file.
+ pub fn discard(store: &mut Store, record: &mut Record) -> bool
+-    uses io;
++    uses fs
++    ensures old(record).handle >= 0 && old(record).owner == old(store).lock
++        && (!old(record).writing || old(store).writer == old(record).handle) ==> record.handle == -1
++    ensures old(record).handle >= 0 && old(record).owner == old(store).lock
++        && old(record).writing && old(store).writer == old(record).handle ==> store.writer == -1
++    ensures old(record).handle < 0 || old(record).owner != old(store).lock
++        || (old(record).writing && old(store).writer != old(record).handle)
++        ==> record.handle == old(record).handle && store.writer == old(store).writer
++    ensures result ==> old(record).handle >= 0 && old(record).owner == old(store).lock
++    ensures result && old(record).writing ==> old(store).writer == old(record).handle
++    ensures result ==> record.handle == -1
++    ensures result && old(record).writing ==> store.writer == -1
++    ensures !old(record).writing ==> store.writer == old(store).writer
++    ensures store.last_height == old(store).last_height && store.anchor == old(store).anchor
++    ensures store.directory == old(store).directory && store.lock == old(store).lock
++    ensures store.length == old(store).length && store.path == old(store).path
++    ensures record.owner == old(record).owner && record.height == old(record).height
++    ensures record.writing == old(record).writing && record.failed == old(record).failed
++    ensures record.used == old(record).used && record.frames == old(record).frames
++    ensures record.last_frame == old(record).last_frame && record.body_used == old(record).body_used;
++
++example discard(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 7,
++} => Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 7,
++}, Record {
++    owner: 5, handle: 6, height: 3, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++} => Record {
++    owner: 5, handle: 6, height: 3, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++}) admits false;
++example discard(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 7,
++} => Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 7,
++}, Record {
++    owner: 5, handle: 6, height: 3, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++} => Record {
++    owner: 5, handle: 6, height: 3, used: 44, frames: 1, last_frame: 40,
++    body_used: 1, writing: true, failed: false,
++}) forbids true;
+ 
+ /// Release the directory and single-writer lock after finishing or discarding open records.
++/// A busy writer prevents closing. Once attempted, both handles are retired
++/// even if the host reports a close error.
+ pub fn close(store: &mut Store) -> bool
+-    uses io;
++    uses fs
++    ensures result ==> old(store).lock >= 0 && old(store).writer < 0
++    ensures old(store).lock >= 0 && old(store).writer < 0 ==> store.lock == -1 && store.directory == -1
++    ensures old(store).lock < 0 || old(store).writer >= 0 ==>
++        store.lock == old(store).lock && store.directory == old(store).directory
++    ensures store.writer == old(store).writer && store.anchor == old(store).anchor
++    ensures store.last_height == old(store).last_height && store.length == old(store).length
++    ensures store.path == old(store).path;
++
++example close(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++} => Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++}) admits false;
++example close(Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++} => Store {
++    path: [97u8; 1024], length: 1, directory: 4, lock: 5,
++    anchor: 1, last_height: 2, writer: 6,
++}) forbids true;
+ 
+ /// A closed record placeholder for an observer with no staged exchange.
+-pub fn inactive_record() -> Record;
++pub fn inactive_record() -> Record
++    ensures result.failed && !result.writing
++    ensures result.handle == -1 && result.owner == -1
++    ensures result.height == 0 && result.used == 0 && result.frames == 0
++    ensures result.last_frame == 0 && result.body_used == 0;
++
++example inactive_record() admits Record {
++    owner: -1, handle: -1, height: 0, used: 0, frames: 0, last_frame: 0,
++    body_used: 0, writing: false, failed: true,
++};
++example inactive_record() forbids Record {
++    owner: -1, handle: 0, height: 0, used: 0, frames: 0, last_frame: 0,
++    body_used: 0, writing: false, failed: true,
++};
+ 
+ /// Owner-locked private history directory for the next height's bounded row files.
+ #[derive(Copy)]
+@@ -98,18 +496,126 @@ pub struct RowCache {
+     writer: i64,
+     height: u64,
+ }
+-pub fn inactive_rows() -> RowCache;
+-pub fn row_cache(store: &Store) -> RowCache;
+-pub fn cached(cache: &RowCache) -> bool;
++pub fn inactive_rows() -> RowCache
++    ensures result.length == 0 && result.height == 0
++    ensures result.directory == -1 && result.writer == -1
++    ensures result.path == [0u8; 1024];
++
++example inactive_rows() admits RowCache {
++    path: [0u8; 1024], length: 0, directory: -1, writer: -1, height: 0,
++};
++example inactive_rows() forbids RowCache {
++    path: [0u8; 1024], length: 0, directory: -1, writer: 3, height: 0,
++};
++
++pub fn row_cache(store: &Store) -> RowCache
++    ensures store.lock < 0 || store.writer < 0 || store.last_height == u64::MAX ==>
++        result.length == 0 && result.directory == -1 && result.writer == -1 && result.height == 0
++    ensures store.lock < 0 || store.writer < 0 || store.last_height == u64::MAX ==>
++        result.path == [0u8; 1024]
++    ensures store.lock >= 0 && store.writer >= 0 && store.last_height < u64::MAX ==>
++        result.length == store.length && result.directory == store.directory
++        && result.writer == store.writer && result.height == store.last_height + 1
++    ensures store.lock >= 0 && store.writer >= 0 && store.last_height < u64::MAX ==>
++        result.path == store.path;
++
++example row_cache(Store {
++    path: [46u8; 1024], length: 1, directory: 3, lock: 4, anchor: 10,
++    last_height: 10, writer: 5,
++}) admits RowCache {
++    path: [46u8; 1024], length: 1, directory: 3, writer: 5, height: 11,
++};
++example row_cache(Store {
++    path: [46u8; 1024], length: 1, directory: 3, lock: 4, anchor: 10,
++    last_height: 10, writer: 5,
++}) forbids RowCache {
++    path: [46u8; 1024], length: 1, directory: 3, writer: 5, height: 10,
++};
++
++pub fn cached(cache: &RowCache) -> bool
++    ensures result == (cache.directory >= 0 && cache.height > 0);
++
++example cached(RowCache {
++    path: [46u8; 1024], length: 1, directory: 3, writer: 5, height: 11,
++}) admits true;
++example cached(RowCache {
++    path: [0u8; 1024], length: 0, directory: -1, writer: -1, height: 0,
++}) forbids true;
++
++const SOURCE_MARKER: [u8; 45] = b"IROHA3_OBSERVER_LOCAL_ORIGINAL_ROW_SOURCES_V1";
++
+ /// Append the explicit local source-map declaration before the first original.
+ pub fn begin_sources(record: &mut Record) -> bool
+-    uses io;
++    uses fs
++    ensures result ==> old(record).frames == 0 && old(record).used == 0
++    ensures result ==> old(record).handle >= 0 && old(record).writing && !old(record).failed
++    ensures result ==> record.frames == 1 && record.used == 4 + SOURCE_MARKER.len()
++        && record.last_frame == SOURCE_MARKER.len() && !record.failed
++    ensures !result ==> record.frames == old(record).frames && record.used == old(record).used;
++
++// A marker cannot be appended a second time.
++example begin_sources(Record {
++    owner: 3, handle: 4, height: 1, used: 49, frames: 1, last_frame: 45,
++    body_used: 0, writing: true, failed: false,
++} => Record {
++    owner: 3, handle: 4, height: 1, used: 49, frames: 1, last_frame: 45,
++    body_used: 0, writing: true, failed: false,
++}) admits false;
++example begin_sources(Record {
++    owner: 3, handle: 4, height: 1, used: 49, frames: 1, last_frame: 45,
++    body_used: 0, writing: true, failed: false,
++} => Record {
++    owner: 3, handle: 4, height: 1, used: 49, frames: 1, last_frame: 45,
++    body_used: 0, writing: true, failed: false,
++}) forbids true;
++
+ /// Recognize and consume the exact source-map declaration at the first record position.
+ pub fn declared_sources(record: &mut Record) -> Option<bool>
+-    uses io;
++    uses fs
++    ensures result != None ==> old(record).handle >= 0 && !old(record).writing && !old(record).failed
++    ensures result != None ==> old(record).frames == 0 && old(record).used == 0
++    ensures result == Some(false) ==> record.frames == 0 && record.used == 0
++    ensures result == Some(true) ==> record.frames == 1 && record.used == 4 + SOURCE_MARKER.len()
++        && record.last_frame == SOURCE_MARKER.len() && !record.failed
++    ensures record.handle == old(record).handle && record.writing == old(record).writing
++    ensures record.height == old(record).height && record.owner == old(record).owner
++    ensures old(record).frames != 0 || old(record).used != 0 ==>
++        record.frames == old(record).frames && record.used == old(record).used;
++
++// A misplaced marker check must report an error even if the marker is absent.
++example declared_sources(Record {
++    owner: 3, handle: 4, height: 1, used: 49, frames: 1, last_frame: 45,
++    body_used: 0, writing: false, failed: false,
++} => Record {
++    owner: 3, handle: 4, height: 1, used: 49, frames: 1, last_frame: 45,
++    body_used: 0, writing: false, failed: false,
++}) admits None;
++example declared_sources(Record {
++    owner: 3, handle: 4, height: 1, used: 49, frames: 1, last_frame: 45,
++    body_used: 0, writing: false, failed: false,
++} => Record {
++    owner: 3, handle: 4, height: 1, used: 49, frames: 1, last_frame: 45,
++    body_used: 0, writing: false, failed: false,
++}) forbids Some(false);
++
+ /// As at_body with a separately bounded framed provenance trailer preceding the proposal.
+ pub fn at_trailer(record: &Record, expected: usize, extra: usize) -> Option<bool>
+-    uses io;
++    uses fs
++    ensures result != None ==> record.handle >= 0 && !record.writing && !record.failed
++    ensures result != None ==> record.frames > 0 && record.body_used == 0
++    ensures result != None ==> 0 < expected && expected <= 16777216 && extra <= 49250
++    ensures result != None ==> record.used + expected + extra <= 100663296;
++
++// Reject a trailer one byte beyond the provenance bound.
++example at_trailer(Record {
++    owner: 3, handle: 4, height: 1, used: 49, frames: 1, last_frame: 45,
++    body_used: 0, writing: false, failed: false,
++}, 1, 49251) admits None;
++example at_trailer(Record {
++    owner: 3, handle: 4, height: 1, used: 49, frames: 1, last_frame: 45,
++    body_used: 0, writing: false, failed: false,
++}, 1, 49251) forbids Some(false);
++
+ /// Return zero for an absent entry, or its exact original frame size. A different
+ /// scope, corrupt size, nonregular file or trailing bytes refuses the entry.
+ pub fn load_row(
+@@ -120,7 +626,27 @@ pub fn load_row(
+     tag: &mut [u8; 32],
+     out: &mut [u8],
+ ) -> Option<usize>
+-    uses io;
++    uses fs
++    ensures result != None ==> index < 1024 && cache.directory >= 0
++        && cache.height > 0 && cache.writer >= 0
++    ensures match result {
++        Some(n) => n == 0 || (40 <= n && n <= 524288 && n <= out.len()),
++        None => true,
++    }
++    ensures result == Some(0) ==> source == old(source) && tag == old(tag) && out == old(out)
++    ensures index >= 1024 || cache.directory < 0 || cache.height == 0 || cache.writer < 0 ==>
++        source == old(source) && tag == old(tag) && out == old(out);
++
++// An invalid index differs from a missing row and must leave the outputs intact.
++example load_row(RowCache {
++    path: [46u8; 1024], length: 1, directory: 3, writer: 5, height: 11,
++}, 1024, [1u8; 32],
++    [2u8; 48] => [2u8; 48], [3u8; 32] => [3u8; 32], [4u8; 40] => [4u8; 40]) admits None;
++example load_row(RowCache {
++    path: [46u8; 1024], length: 1, directory: 3, writer: 5, height: 11,
++}, 1024, [1u8; 32],
++    [2u8; 48] => [2u8; 48], [3u8; 32] => [3u8; 32], [4u8; 40] => [4u8; 40]) forbids Some(0);
++
+ 
+ /// Atomically link one authenticated original. The caller binds the local
+ /// provenance tag to the scope, original row commitment, index and source.
+@@ -133,8 +659,31 @@ pub fn store_row(
+     data: &[u8],
+     used: usize,
+ ) -> bool
+-    uses io;
++    uses fs
++    ensures result ==> index < 1024 && cache.directory >= 0 && cache.height > 0 && cache.writer >= 0
++    ensures result ==> 40 <= used && used <= 524288 && used <= data.len();
++
++// An original one byte below the minimum is rejected before publication.
++example store_row(RowCache {
++    path: [46u8; 1024], length: 1, directory: 3, writer: 5, height: 11,
++}, 0, [1u8; 32], [2u8; 48], [3u8; 32], [4u8; 39], 39) admits false;
++example store_row(RowCache {
++    path: [46u8; 1024], length: 1, directory: 3, writer: 5, height: 11,
++}, 0, [1u8; 32], [2u8; 48], [3u8; 32], [4u8; 39], 39) forbids true;
++
+ /// Remove provisional row originals once an already published history record
+ /// retains those same frames and their separately durable local source map.
+ pub fn release_rows(store: &Store, height: u64, chunks: usize) -> bool
+-    uses io;
++    uses fs
++    ensures result ==> store.lock >= 0 && store.anchor < height && height <= store.last_height
++    ensures result ==> 0 < chunks && chunks <= 1024;
++
++// The next unpublished height cannot release entries.
++example release_rows(Store {
++    path: [46u8; 1024], length: 1, directory: 3, lock: 4, anchor: 10,
++    last_height: 11, writer: 5,
++}, 12, 1) admits false;
++example release_rows(Store {
++    path: [46u8; 1024], length: 1, directory: 3, lock: 4, anchor: 10,
++    last_height: 11, writer: 5,
++}, 12, 1) forbids true;

@@ -878,6 +878,50 @@ static void hex(const char *s, uint8_t *out) {
     for (size_t i = 0; s[2 * i]; ++i) sscanf(s + 2 * i, "%2hhx", &out[i]);
 }
 
+#ifdef MK_BLS
+static void bls_rows(void) {
+    /* Scalars one and two give the hash point and its double. Reference vectors:
+     * blst 0.3.17 hash_to_g2("augabc", dst, no augmentation), p2_double for the
+     * second vector, then p2_compress. Neither uses the signing function. */
+    static const uint8_t one[33] = {1}, two[32] = {2}, zero[32] = {0};
+    static const uint8_t dst[] = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_AUG_";
+    static const uint8_t msg[] = "abc-unused", aug[] = "aug";
+    uint8_t hash[96], doubled[96], invalid[32];
+    memset(invalid, 0xff, sizeof invalid);
+    hex("9693ed0b67848864f3b16159c3a29ce4e98601f7137c88aa241ee22483a53a8c"
+        "b7b3f94450e0c822bfb2a7a75109c0790e501bd91bf0f9e7582b869bcb1bfb24"
+        "025f2391e3dcb15690bcfaa56b657d249202809e4c836fdc445734adf739adac", hash);
+    hex("971e7aa87b2416ea8ddd2cc0739974c703418b265f8fd1a9654cfdf4cfe2a4be"
+        "fce5bae5c64c34e9c23d78b2b1cbc8b709404a72496cad69fa709fbcf9073d3e"
+        "152c339ea187f70d6285976c92de4be453bda19ed23a839e311318af0ffebc06", doubled);
+    const struct {
+        const uint8_t *key;
+        uint64_t keylen, used, outcap;
+        const uint8_t *expected;
+    } cases[] = {
+        {one, 32, 3, 96, hash}, {one, 32, 3, 137, hash}, {two, 32, 3, 96, doubled},
+        {one, 31, 3, 96, NULL}, {one, 33, 3, 96, NULL},
+        {one, 32, sizeof msg + 1, 96, NULL}, {one, 32, UINT64_MAX, 96, NULL},
+        {one, 32, 3, 95, NULL}, {one, 32, 3, 0, NULL},
+        {zero, 32, 3, 96, NULL}, {invalid, 32, 3, 96, NULL},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        /* H4: both calls must produce the same answer despite different initial bytes. */
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            lent out = lent_new(cases[i].outcap);
+            int64_t rc = mk_os_bls_sign(cases[i].key, cases[i].keylen, msg, sizeof msg,
+                                        cases[i].used, dst, sizeof dst - 1, aug, sizeof aug - 1,
+                                        out.buf, out.len);
+            CHECK_EQ(rc, cases[i].expected ? 96 : -EINVAL);
+            if (cases[i].expected) CHECK(!memcmp(out.buf, cases[i].expected, 96));
+            lent_check(&out, 0, rc == 96 ? 96 : 0, "os_bls_sign");
+            lent_free(&out);
+        }
+    }
+    note("BLS: two vectors, repeated calls, invalid keys, lengths and output windows");
+}
+#endif
+
 static void crypto_rows(void) {
     /* RFC 7748 §6.1 */
     uint8_t ask[32], bpk[32], shared[32], want_pub[32];
@@ -1059,7 +1103,12 @@ static void crypto_rows(void) {
             range(rc, 0, 1, "os_mldsa65_verify");
         }
     }
-    note("crypto rows: X25519, ChaCha20-Poly1305 (RFC vectors), Argon2id, ML-KEM-768, ML-DSA-65; H4 by double calls (BLS untested: no blst)");
+    note("crypto rows: X25519, ChaCha20-Poly1305 (RFC vectors), Argon2id, ML-KEM-768, ML-DSA-65; H4 by double calls");
+#ifdef MK_BLS
+    bls_rows();
+#else
+    fprintf(stderr, "  skip  BLS: set MAKOTO_BLST_PREFIX to enable blst checks\n");
+#endif
 }
 
 /* --- handle table: reuse, generations, exhaustion ------------------------------------- */

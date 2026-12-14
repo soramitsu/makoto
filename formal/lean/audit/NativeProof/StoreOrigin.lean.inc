@@ -6,7 +6,6 @@ open MakotoPkg MakotoPkg.m_kvstore
 noncomputable section
 
 abbrev StoreFields := T_07b6669656c64732353746f72657d
-abbrev Table := List Int → Option (List Int)
 abbrev Node := T_07b6669656c647323556e646f4e6f64657d
 abbrev key (n : Node) := m_string.sf_0737472696e673a3a537472696e673a3a76696577 n.f_key
 

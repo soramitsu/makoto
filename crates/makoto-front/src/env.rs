@@ -46,6 +46,10 @@ pub(crate) fn intrinsic_by_name(name: &str, services: bool) -> Option<Intrinsic>
     }
 }
 
+fn reserved_operation(name: &str, services: bool) -> bool {
+    intrinsic_by_name(name, services).is_some() || (services && name == "capacity")
+}
+
 /// Where a name is being resolved: the module and the role of the file the reference is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ctx {
@@ -130,6 +134,10 @@ pub(crate) struct FnRec<'a> {
 }
 
 impl<'a> FnRec<'a> {
+    pub fn alloc_error_contract(&self) -> Option<Span> {
+        self.decl?.0.item.attrs.iter().find(|a| a.name.name == "err_only_on_alloc_failure").map(|a| a.span)
+    }
+
     /// The source that defines the signature and the clauses: the contract declaration if
     /// there is one, else the implementation.
     pub fn head(&self) -> (Src<'a>, &'a ast::FnItem) {
@@ -315,6 +323,9 @@ pub(crate) struct Env<'a> {
     /// Modules of the checked toolchain library, also addressable with a
     /// `std::` qualifier. Their canonical Core and interface names stay flat.
     std_modules: BTreeSet<String>,
+    /// Already checked 0.1 dependencies in a 0.2 root. In particular, a
+    /// recursive `capacity` in one of these modules is an ordinary spec call.
+    legacy_modules: BTreeSet<String>,
     pub traits: crate::traits::Traits<'a>,
     pub mono: crate::mono::Mono,
     pub fns: Vec<FnRec<'a>>,
@@ -376,6 +387,10 @@ impl<'a> Env<'a> {
         self.profile == crate::LanguageProfile::V0_2
     }
 
+    pub fn services_operations(&self, m: ModId) -> bool {
+        self.v02() && !self.legacy_modules.contains(self.module_name(m))
+    }
+
     /// The Core type id of a synthetic type, created on first demand.
     pub fn synth_id(&mut self, t: SynthType) -> TypeId {
         let k = match self.synth.iter().position(|x| *x == t) {
@@ -428,10 +443,15 @@ impl<'a> Env<'a> {
 
     #[cfg(test)]
     pub fn new(loaded: &'a Loaded, profile: crate::LanguageProfile) -> Env<'a> {
-        Self::with_std(loaded, profile, &BTreeSet::new())
+        Self::with_origins(loaded, profile, &BTreeSet::new(), &BTreeSet::new())
     }
 
-    pub fn with_std(loaded: &'a Loaded, profile: crate::LanguageProfile, std_modules: &BTreeSet<String>) -> Env<'a> {
+    pub fn with_origins(
+        loaded: &'a Loaded,
+        profile: crate::LanguageProfile,
+        std_modules: &BTreeSet<String>,
+        legacy_modules: &BTreeSet<String>,
+    ) -> Env<'a> {
         let n = loaded.modules.len();
         let mut env = Env {
             loaded,
@@ -441,6 +461,7 @@ impl<'a> Env<'a> {
             ns: vec![BTreeMap::new(); n],
             module_ids: loaded.modules.iter().enumerate().map(|(i, m)| (m.name.clone(), i)).collect(),
             std_modules: std_modules.clone(),
+            legacy_modules: legacy_modules.clone(),
             traits: Default::default(),
             mono: crate::mono::Mono::default(),
             fns: Vec::new(),
@@ -493,8 +514,9 @@ impl<'a> Env<'a> {
             self.err(codes::DUPLICATE_DEFINITION, name.span, "the built-in scratch_bytes operation cannot be redefined");
             return;
         }
-        if intrinsic_by_name(&name.name, self.v02()).is_some() || (self.v02() && name.name == "capacity") {
-            let kind = if self.v02() { "operation" } else { "console operation" };
+        let services = self.services_operations(m);
+        if reserved_operation(&name.name, services) {
+            let kind = if services { "operation" } else { "console operation" };
             self.err(
                 codes::DUPLICATE_DEFINITION,
                 name.span,
@@ -895,6 +917,17 @@ impl<'a> Env<'a> {
                 };
                 let cx = Ctx { module: m, role, imp: None, instance: None, record: None };
                 if !self.check_access(cx, entry.def, item.span) {
+                    continue;
+                }
+                if self.services_operations(m) && reserved_operation(&u.name.name, true) {
+                    self.err(
+                        codes::DUPLICATE_DEFINITION,
+                        u.name.span,
+                        format!(
+                            "refer to `{}::{}` by its qualified name because `{}` is a built-in operation in 0.2",
+                            u.module.name, u.name.name, u.name.name,
+                        ),
+                    );
                     continue;
                 }
                 if let Some(prev) = self.ns[m].get(&u.name.name).map(|entry| entry.span).or_else(|| imported_modules.get(&u.name.name).copied()) {

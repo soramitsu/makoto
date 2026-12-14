@@ -19,10 +19,16 @@ on:
       - 'scripts/check-contracts.py'
       - 'scripts/check-services-cache.py'
       - 'scripts/check-services-linux.py'
+      - 'scripts/check-services-libraries.py'
       - 'scripts/echo_clients.py'
       - 'scripts/check-windows-release.py'
       - 'examples/**'
       - 'libraries/checkout.py'
+      - 'libraries/conformance/base64/**'
+      - 'libraries/conformance/num_bigint/**'
+      - 'libraries/studies/qualification.py'
+      - 'libraries/studies/configuration/**'
+      - 'libraries/studies/host-callers/**'
       - 'libraries/test_checkout.py'
       - 'libraries/patches/**'
       - 'libraries/sources.toml'
@@ -37,7 +43,7 @@ jobs:
   package-tests:
     if: github.event_name != 'workflow_dispatch'
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: 1.94.1
     steps:
@@ -48,9 +54,8 @@ jobs:
         with:
           python-version: '3.13'
       - run: rustup toolchain install 1.94.1 --profile minimal
-      - name: Check pinned library exports and patch integrity offline
-        run: python3 -B libraries/test_checkout.py
-      - name: Fetch and verify the catalog-pinned iroha_pasta
+      - &pinned_libraries
+        name: Fetch and verify the pinned generator and services libraries
         working-directory: libraries
         run: |
           python3 -B - <<'PY'
@@ -58,8 +63,18 @@ jobs:
           from checkout import checkout, load_sources
 
           root = Path.cwd().resolve()
-          checkout(root, "iroha_pasta", load_sources(root)["iroha_pasta"], check=False)
+          pins = load_sources(root)
+          for name in ("iroha_pasta", "zeroize", "getrandom", "tempfile", "iroha_observer_store",
+                       "tungstenite", "sha1", "base64", "simdutf8", "norito", "sha2",
+                       "toml", "iroha_config_base", "num_bigint", "iroha_primitives",
+                       "blst", "blake2", "curve25519_dalek", "iroha_config"):
+              checkout(root, name, pins[name], check=False)
           PY
+      - name: Check pinned library exports and patch integrity offline
+        run: |
+          python3 -B libraries/test_checkout.py
+          python3 -B -m unittest libraries.studies.configuration.test_check
+          python3 -B libraries/studies/host-callers/test_report.py
       - name: Test registry resolution, source locks and generator replay
         run: |
           cargo test --release --locked -p kamotsu \
@@ -74,12 +89,18 @@ jobs:
       - name: Test plan approval, replacement and the visibility of native qualifications
         run: |
           cargo test --release --locked -p kamotsu \
-            --test shared_witnesses --test replace_and_approval
+            --test shared_witnesses --test replace_and_approval --test source_libraries \
+            --test linked_operations --test services_gate
+          cargo test --release --locked -p makoto-syntax --test services
       - name: Check reviewed specifications and transfer mutations
         run: |
           cargo test --release --locked -p kamotsu --test reviews --test compat
-          cargo test --release --locked -p kamotsu --test native_proofs contiguous_
+          cargo test --release --locked -p kamotsu --test native_proofs -- contiguous_ large_array_writes h4_library
           python3 -B scripts/check-contracts.py
+      - name: Verify and reproduce pinned services library releases without Lean
+        run: python3 -B scripts/check-services-libraries.py
+      - name: Check the configuration interpreter budget
+        run: bash libraries/studies/configuration/diagnostics.sh
 
   unit-coverage:
     if: github.event_name != 'workflow_dispatch'
@@ -134,6 +155,97 @@ jobs:
               raise SystemExit("Workspace unit line coverage must exceed 90%")
           PY
 
+  # Lean audits the service model separately from native proof replay.
+  service-preludes:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check proof sources and audit templates
+        run: python3 -B formal/lean/tests/check_tokens.py
+      - &pinned_lean
+        name: Prepare the pinned Lean checker
+        run: |
+          version=$(sed 's|^leanprover/lean4:v||' formal/lean/lean-toolchain)
+          archive="lean-$version-linux.tar.zst"
+          curl -fLsS --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$archive"
+          echo "$(cat formal/lean/lean-toolchain.sha256)  $archive" | sha256sum --check
+          tar --zstd -xf "$archive"
+          echo "$PWD/lean-$version-linux/bin" >> "$GITHUB_PATH"
+      - name: Check both preludes and the nine host observations
+        working-directory: formal/lean
+        run: |
+          lake build --wfail Makoto.V2 Makoto
+          lake env leanchecker Makoto.V2
+          lake env leanchecker Makoto
+          lake env lean -DwarningAsError=true audit/HostObservations.lean
+      - name: Check the RS16 arithmetic model
+        working-directory: libraries/studies/host-callers/rs16
+        run: |
+          export LEAN_PATH="$PWD"
+          lean -DwarningAsError=true -o Rs16Geometry.olean Rs16Geometry.lean
+          leanchecker Rs16Geometry
+      - name: Check field digit arithmetic
+        working-directory: libraries/studies/host-callers/fields
+        run: |
+          export LEAN_PATH="$PWD"
+          lean -DwarningAsError=true -o FieldDigits.olean FieldDigits.lean
+          leanchecker FieldDigits
+
+  linked-service-proofs:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1
+      CARGO_BUILD_JOBS: '2'
+      KAMOTSU_JOBS: '2'
+      KAMOTSU_EVIDENCE_CACHE: 'off'
+      LEAN_NUM_THREADS: '2'
+      RUST_MIN_STACK: '16777216'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Prepare the compiler and offline proof observers
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal
+          cargo fetch --locked
+          cargo build --release --locked --offline -p kamotsu
+      - name: Check the allocation guarantee and every failure in the store demo
+        run: |
+          cargo test --release --locked --offline -p makoto-front --lib -- kvstore_ tests_02::alloc_result
+          cargo test --release --locked --offline -p kamotsu --test services_acceptance -- kvstore_demo_
+      - name: Replay both libraries and the linked store before installing Lean
+        run: |
+          out="$RUNNER_TEMP/linked-service-proofs"
+          mkdir "$out"
+          cp target/release/kamotsu "$out/kamotsu"
+          export PATH=/usr/bin:/bin
+          "$out/kamotsu" --package std/text proof-coverage --report "$out/text.json"
+          "$out/kamotsu" --package std/collections proof-coverage --report "$out/collections.json"
+          "$out/kamotsu" --package examples/0.2/kvstore proof-coverage --report "$out/kvstore.json"
+      - *pinned_lean
+      - name: Check all emitted obligations and reject changed reports
+        working-directory: formal/lean
+        run: |
+          out="$RUNNER_TEMP/linked-service-proofs"
+          lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination
+          lake env python3 -B audit/NativeProof/linked_library_coverage.py --release --prove-all \
+            --text "$out/text.json" --collections "$out/collections.json" --kvstore "$out/kvstore.json" \
+            --kamotsu "$out/kamotsu" --report-controls --remaining "$out/remaining.tsv"
+          test -f "$out/remaining.tsv"
+          test ! -s "$out/remaining.tsv"
+      - name: Check proof mutations and invalid tables
+        working-directory: formal/lean
+        run: lake env python3 -B audit/NativeProof/kvstore_controls.py --release --lean
+
   linux-native-release:
     if: github.event_name != 'workflow_dispatch'
     strategy:
@@ -141,7 +253,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 150
     env:
       RUSTUP_TOOLCHAIN: 1.94.1
     steps:
@@ -157,15 +269,46 @@ jobs:
           cargo test --release --locked -p makoto-cgen --test linux_services -- --ignored
           bash crates/makoto-cgen/tests/runtime/linux-musl.sh
           cargo test --release --locked -p kamotsu --test services_gate -- --include-ignored --skip a_02_certificate_given_to_a_01_reader --test-threads=1
+          cargo test --release --locked -p kamotsu --test services_wording -- --include-ignored
           cargo test --release --locked -p makoto-cgen --lib static_libc_does_not_expand_generated_program_runtime -- --ignored
           cargo test --release --locked -p kamotsu --test native_proofs executable -- --ignored --test-threads=1
           cargo test --release --locked -p kamotsu --lib parallel_map_full_entry_matches_native -- --ignored
 
+      - name: Check service proofs, refusal cases and allocation failures
+        run: |
+          cargo test --release --locked -p kamotsu \
+            --test linked_countdown --test services_std --test services_acceptance \
+            --test services_core --test services_soundness -- --test-threads=2
+          cargo test --release --locked -p kamotsu --test services_acceptance -- --ignored --exact kvstore_survives_every_allocation_failure
       - name: Verify signed services fixtures and reproduce their Linux releases
         run: |
           sudo apt-get install -y python3-cryptography
           cargo build --release --locked -p kamotsu
           /usr/bin/python3 -B scripts/check-services-linux.py
+      - *pinned_libraries
+      - name: Verify pinned libraries and compare checked native execution
+        run: |
+          /usr/bin/python3 -B scripts/check-services-libraries.py --native
+          /usr/bin/python3 -B libraries/conformance/base64/compare.py
+      - name: Compare the shared numeric writers and RS16 implementation
+        run: |
+          cargo build --release --locked -p makotoc
+          /usr/bin/python3 -B libraries/studies/host-callers/writers/check.py
+          /usr/bin/python3 -B libraries/studies/host-callers/rs16/check.py --controls
+          /usr/bin/python3 -B libraries/studies/host-callers/check_primitives.py
+      - name: Check field and digest trials under wide slice bounds
+        run: /usr/bin/python3 -B libraries/studies/host-callers/fields/check.py --controls
+      - name: Check configuration trial assertions, example coverage and reader limits
+        if: matrix.runner == 'ubuntu-24.04'
+        env:
+          KAMOTSU_EVIDENCE_CACHE: 'off'
+        run: |
+          study=libraries/studies/host-callers
+          trial="$RUNNER_TEMP/configuration-trial"
+          /usr/bin/python3 -B "$study/export.py" iroha_config "$trial"
+          target/release/kamotsu --package "$trial/iroha_config" proof-coverage --report "$trial/coverage.json"
+          /usr/bin/python3 -B "$study/diagnostics/check.py" --config-regressions "$trial"
+          /usr/bin/python3 -B "$study/operator/check.py" --kamotsu target/release/kamotsu "$trial"
       - name: Compare edited service proofs with fresh releases
         if: matrix.runner == 'ubuntu-24.04'
         run: /usr/bin/python3 -B scripts/check-services-cache.py
@@ -294,15 +437,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
-      - &windows_lean
-        name: Prepare the pinned Lean checker
-        run: |
-          version=$(sed 's|^leanprover/lean4:v||' formal/lean/lean-toolchain)
-          archive="lean-$version-linux.tar.zst"
-          curl -fLsS --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$archive"
-          echo "$(cat formal/lean/lean-toolchain.sha256)  $archive" | sha256sum --check
-          tar --zstd -xf "$archive"
-          echo "$PWD/lean-$version-linux/bin" >> "$GITHUB_PATH"
+      - *pinned_lean
       - name: Test the PE loader, runtime and attestation policy
         run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
       - name: Build a fresh Core interpreter
@@ -356,7 +491,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - *windows_lean
+      - *pinned_lean
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-inputs-${{ matrix.arch }}-${{ github.run_attempt }}

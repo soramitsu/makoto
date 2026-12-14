@@ -104,6 +104,10 @@ mod audit_decoder {
             record(format!("host({g})"));
             Ok(*g + 400)
         }
+        pub(super) fn prepare_crypto(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("crypto({g})"));
+            Ok(*g + 1800)
+        }
         pub(super) fn prepare_records(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("records({g})"));
             Ok(*g + 800)

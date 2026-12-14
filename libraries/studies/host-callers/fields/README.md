@@ -1,0 +1,113 @@
+# Field arithmetic and streaming digests
+
+These are [trial dependencies](../sources.toml) of the client, configuration
+reader and peer. To reproduce the component checks, use Python 3.11 or
+newer, a C11 compiler and local Git objects for the pinned `blst`, `sha2`,
+`curve25519_dalek` and `blake2` libraries. From the workspace root run
+
+```sh
+set -eu
+cargo build --release --locked --offline -p kamotsu -p makotoc
+bin=${CARGO_TARGET_DIR:-target}/release
+python3 -B libraries/studies/host-callers/fields/check.py \
+    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc" --controls --sanitize
+```
+
+Omit `--sanitize` outside Apple ARM64. Use `--package` with one of the
+three library names to select it. For the optional Dalek comparison pass
+`--reference` with the [separately built Rust executable](edwards/README.md).
+The [runner](check.py) freezes both tools, works on temporary exports,
+hides Lean and elan and disables the evidence cache.
+
+## Complete sources under a 0.2 consumer
+
+The harness contains an observation of the host clock. This selects the
+full machine-word slice bound. An empty 0.2 main would exercise a smaller
+domain. Each dependency stays at 0.1 with every public operation and every
+original test. The checkout test compares public signatures, struct fields
+and test bodies against the pinned originals. The only changes within the
+tests are three additional BLAKE2 loop invariants.
+
+| Dependency | Before | Trial | Open assertions | Previously open IDs replayed | Open IDs retired |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BLS with SHA-2 | 838/898 | 1,034/1,041 | 7 | 37 | 16 |
+| Edwards | 222/259 | 316/325 | 9 | 10 | 18 |
+| BLAKE2 | 462/489 | 541/561 | 20 | 7 | 0 |
+
+The runner checks every remaining assertion ID. It also checks for
+previously proved IDs that reopened. The [complete host trials](../README.md#reproduce-the-trials)
+have separate source inventories and release gates.
+
+* [BLS](../patches/blst-3a267e71-proofs.patch) represents base-field
+  digits with 32 bits and widens before multiply-add. Scalar, expansion
+  and grouping helpers check input extents. The public roster keeps its
+  64-bit slots. A loaded slot with high bits set now fails before narrowing.
+  The remaining assertions concern Frobenius maps, basic field identities
+  and the initialized message prefix.
+* [Edwards](../patches/curve25519_dalek-d25ceed1-proofs.patch) carries
+  alternating 26- and 25-bit digits through wide accumulators. Splitting
+  a full word before adding its carry avoids overflow. The remaining
+  assertions concern field, point, encoding and scalar test vectors.
+* [BLAKE2](../patches/blake2-ec88ab5c-proofs.patch) keeps the executable
+  statements intact. Loop invariants relate the byte counter to the
+  consumed part of the input. The remaining assertions cover expected
+  digests, range splits and state preservation.
+
+## Execution and isolated releases
+
+The separate runtime probes execute all 24 test bodies with their original
+assertion expressions as Boolean checks. Passing these checks supplies
+finite examples only. It leaves all 36 open proof obligations in the three
+linked inventories above.
+
+* The [BLS probe](bls_runtime.py) evaluates 12 conditions across seven
+  tests. The isolated library omits only `basic_field_arithmetic`,
+  `frobenius_squared_cycles_and_conjugates_the_quadratic_extension` and
+  `hash_to_curve_consumes_only_the_initialized_prefix`. It keeps all
+  eight public operations, helpers, 16 examples, four fully replayed tests
+  and the SHA-2 dependency. The [C comparison](blst/README.md) checks
+  40,762 results across public verification and private arithmetic.
+* The [Edwards binary](edwards/README.md) evaluates nine conditions in
+  seven tests. It compares 2,550 arithmetic outputs to Python integers
+  and checks 100 known predicate pairs. The optional Rust executable
+  supplies all 255 predicate pairs. No Edwards library release is claimed.
+* The [BLAKE2 probe](blake2/runtime.py) checks 27 assertion sites across
+  ten tests and verifies their 946 individual visits. A separate
+  [comparison library](blake2/README.md) exposes three fixed-array
+  functions through checked output-buffer adapters. The C comparison
+  includes 17,088 digest results.
+
+For each isolated release the runner requires the same cases in the
+interpreter and native runs, exact correspondence of the ordered coverage
+and Ofuda inventories, an empty assumption and capability ledger, independent
+verification and a byte-identical locked rebuild. These are local,
+unreviewed S0 releases. The controls check six BLS and three BLAKE2 source
+edits with exact diagnostic and obligation inventories. The [evidence
+controls](evidence.py) zero a witness branch in each release and recompute
+the evidence address and Ofuda reference. The changed witness must fail
+arithmetic replay.
+
+## Independent integer model
+
+From the workspace root, run this separate maintainer check.
+
+```sh
+set -eu
+work=$(mktemp -d)
+cp libraries/studies/host-callers/fields/FieldDigits.lean "$work/"
+cd formal/lean
+toolchain=$(lean --print-prefix)
+cd "$work"
+export LEAN_PATH="$PWD"
+"$toolchain/bin/lean" -DwarningAsError=true -o FieldDigits.olean FieldDigits.lean
+"$toolchain/bin/leanchecker" FieldDigits
+```
+
+[FieldDigits.lean](FieldDigits.lean) models the BLS multiply-add, borrow
+and Montgomery low-digit cancellation. For Edwards it relates the carry
+pass to a mixed-radix integer, accounts for both folds by 19 and the
+final conditional subtraction, and checks convolution offsets and a
+bound on ten weighted products for normalized inputs. It also bounds a
+byte-wise scalar multiply-add. The model assumes the stated widths and
+equations. It does not derive them from Core, prove the complete
+cryptographic algorithms or qualify machine-code timing.

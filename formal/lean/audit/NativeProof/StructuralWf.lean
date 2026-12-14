@@ -4,7 +4,7 @@ import audit.NativeProof.WellFormedSource
 /-!
 Range rules for Ukehi's structural data fragment and symbolic map lookups
 in record paths. The predicates are the generated implicit domains, with
-opaque fields represented by refinements.
+abstract fields represented by refinements.
 These proofs assume that the checked source shapes, projections, branch
 expressions and recursive equations are those of the original goal. They
 do not certify the Rust traversal or its matching of scoped terms.

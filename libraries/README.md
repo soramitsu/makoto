@@ -25,6 +25,93 @@ Use the [review and release procedure](../docs/specification-review.md) on this
 export. Its 2,810 obligations include the new examples. The unmodified upstream
 tree has 2,804 obligations and lacks both examples for `sha2::compress`.
 
+### Compatibility libraries
+
+Use `--export-release NAME NEW_DIRECTORY` with `sha1`, `base64` or
+`num_bigint` to obtain a standalone 0.1 library with functional contracts and examples.
+These exports keep the public executable signatures and the upstream test
+vectors. The checked-out copies remain on their original Git objects.
+
+The [SHA-1 patch](patches/sha1-798407bb-proofs.patch) specifies streaming
+updates, compression and padding for protocols that already require the
+digest. The [Base64 patch](patches/base64-54fdc967-proofs.patch) specifies
+the alphabet, byte values, permitted padding, output lengths, and unchanged
+bytes on refusal. The [comparison runner](conformance/base64/README.md)
+checks both encoding profiles against Python. The UTF-8 release uses its
+upstream pin directly.
+
+The [big integer patch](patches/num_bigint-2f05292f-proofs.patch)
+specifies the little-endian bytes of checked arithmetic and signed writes.
+It keeps the four original tests and adds 18 examples and a sign-extension
+test at the machine-word limit. Zero encodes in one byte. A zero return
+from `signed_le::encoded_len` means the required sign byte would make the
+length exceed `usize::MAX`. In that case `write` returns `None` and preserves
+the destination. The [wide slice check](conformance/num_bigint/check.py)
+exercises this distinction under the 0.2 length bound.
+
+With a warm Iroha build of the vendored Rust `num-bigint` 0.5.1, compare all 792 cases
+including unchanged destination bytes on failure. Use the Rust toolchain
+that built the dependency and an absolute path to its `deps` directory.
+
+```sh
+work=$(mktemp -d)
+python3 -B libraries/checkout.py --export-release num_bigint "$work/export"
+python3 -B "$work/export/num_bigint/conformance/compare.py" \
+    --kamotsu "$PWD/target/release/kamotsu" --deps "$IROHA_DEPS"
+```
+
+### Exporting a services library
+
+For Makoto 0.2, `--export-services` selects the services patches in
+[`sources.toml`](sources.toml). Each applies to the pinned upstream
+revision and has separate digests for the patch and the resulting tree.
+The command refuses a root that still declares the 0.1 toolchain.
+`--export-release` keeps its existing behavior for 0.1 consumers.
+
+| Pinned export | Effect | What changes in 0.2 |
+| --- | --- | --- |
+| [zeroize](patches/zeroize-a8cae4a4-services.patch) | None | `bytes` returns zero and clears every byte of the exclusive slice. This guarantee covers only the supplied slice. |
+| [getrandom](patches/getrandom-9ad28eac-services.patch) | `rand` | `fill` accepts an empty slice. `random_u32` and `random_u64` now return `Result<…, i64>`. Change `Some(word)` to `Ok(word)` and handle `Err(code)` in place of `None`. Success decodes the bytes in little-endian order. |
+| [tempfile](patches/tempfile-8af8e38b-services.patch) | `fs` | `named_temp::publish_new` keeps its API. A failed cleanup after publication returns `CleanupPending`. The caller must control the directory and sync it separately for durability. |
+| [iroha_observer_store](patches/iroha_observer_store-8e0188e6-services.patch) | `fs` | All 25 public functions have contracts and paired examples. The driver checks archive bytes, interrupted writes, writer contention, malformed records and replay. |
+| [tungstenite](patches/tungstenite-b17a0ae9-services.patch) | `net`, `rand`, `time` | Sends and receives use stream handles and absolute deadlines. The export links the 0.2 random library with the three 0.1 compatibility libraries. The loopback driver exercises the WebSocket handshake and binary message framing. |
+| [toml](patches/toml-5729b2e5-services.patch) | None | Tracks decoded paths, original value spans, dotted keys and independent rows of arrays of tables. See the [configuration study](studies/configuration/) for the inline-table proofs and reader limits. |
+| [iroha_config_base](patches/iroha_config_base-685d4811-services.patch) | `fs` | Reads the configuration file graph using the 0.2 file API. Checks IPv6 rendering and tagged literals, and links the pure 0.2 TOML reader. |
+
+With the pins checked out, run from the Makoto root using Python 3.11 or newer.
+
+```sh
+work=$(mktemp -d)
+python3 -B libraries/checkout.py --export-services getrandom "$work/services"
+kamotsu --package "$work/services/getrandom" check
+kamotsu --package "$work/services/getrandom" test --native \
+    --world "$work/services/getrandom/conformance/world.json"
+```
+
+To check all seven services exports and four compatibility libraries, build the
+release compiler and run `python3 -B scripts/check-services-libraries.py --native`.
+Use `--package tungstenite` to select the WebSocket export and its linked
+dependencies. The native run includes 14 loopback checks. On Apple ARM64
+`--sanitize` adds separate ASan and TSan runs. Omit both flags to run the
+interpreter cases and the library release checks without native test tools.
+The script matches each package, source tree, profile and ordered proof
+inventory to its verified Ofuda. Both granted and used capabilities must
+match the table above. It compares the lock and every release file after
+a cold locked rebuild. These are unreviewed local runs.
+
+The exported READMEs explain the separate Rust comparisons. The random
+test world supplies reproducible bytes. Its real-host comparison checks
+buffer boundaries and success or error handling. The temporary file
+driver exercises publication races in a scratch directory. The wipe driver
+checks guarded buffers and last-use stores on Apple ARM64. See the
+[migration inventory](../docs/native-proof-tasks.md#library-host-effects)
+for the remaining direct host callers and the [trial exports](studies/host-callers/)
+for the work on the client and peer. The [field and digest trials](studies/host-callers/fields/)
+exercise BLS, Edwards and BLAKE2 under a 0.2 consumer. The
+[configuration diagnostic](studies/host-callers/diagnostics/) tracks
+missing examples separately from open proofs. These overlays remain
+outside the release catalog while their test assertions are open.
+
 Declare a library in the consuming package's `Kamotsu.toml`. The path is relative to that manifest. For example, the Norito example uses this dependency.
 
 ```toml

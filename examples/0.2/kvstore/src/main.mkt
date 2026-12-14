@@ -8,8 +8,21 @@ use kvstore::undo;
 use kvstore::view;
 use std::string::utf8;
 
-/// Prints the value of `key`, or `-` when absent or when the copy cannot be allocated.
-fn show(s: &kvstore::Store, key: &str) -> usize
+/// Compare actual bytes, including their length, without making a copy.
+fn same_bytes(actual: &[u8], expected: &[u8]) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check the demo's expected value or absence. A read error never counts as a miss.
+fn show(s: &kvstore::Store, key: &str, expect_green: bool) -> bool
     uses io, alloc
     requires utf8(key@)
 {
@@ -17,17 +30,17 @@ fn show(s: &kvstore::Store, key: &str) -> usize
         Ok(Some(v)) => {
             print_bytes(&v);
             println();
-            v.len()
+            expect_green && same_bytes(&v, b"green")
         }
         Ok(None) => {
             print_str("-");
             println();
-            0
+            !expect_green
         }
         Err(_) => {
             print_str("out of memory");
             println();
-            0
+            false
         }
     }
 }
@@ -36,14 +49,33 @@ fn main() -> u8
     uses io, alloc
 {
     let mut s = new();
-    let a = put(&mut s, "colour", b"red");
-    let b = put(&mut s, "colour", b"green");
-    let shown: usize = show(&s, "colour");
-    let c = delete(&mut s, "colour");
-    let gone: usize = show(&s, "colour");
-    let d = undo(&mut s);
-    let back: usize = show(&s, "colour");
-    if shown == 5 && gone == 0 && back == 5 { 0 } else { 1 }
+    let first = put(&mut s, "colour", b"red");
+    match first {
+        Ok(_) => {}
+        Err(_) => { return 1; }
+    }
+    let second = put(&mut s, "colour", b"green");
+    match second {
+        Ok(_) => {}
+        Err(_) => { return 1; }
+    }
+    if !show(&s, "colour", true) {
+        return 1;
+    }
+    let deleted = delete(&mut s, "colour");
+    match deleted {
+        Ok(true) => {}
+        _ => { return 1; }
+    }
+    if !show(&s, "colour", false) {
+        return 1;
+    }
+    let restored = undo(&mut s);
+    match restored {
+        Ok(true) => {}
+        _ => { return 1; }
+    }
+    if show(&s, "colour", true) { 0 } else { 1 }
 }
 
 #[test]

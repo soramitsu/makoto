@@ -3,7 +3,7 @@
 import re
 import subprocess
 
-from parallel_guards import extract
+from parallel_guards import changed, extract, grouped_locals
 
 
 HELPERS = {
@@ -13,14 +13,14 @@ HELPERS = {
     "mk_i_narrow": """static inline uint64_t mk_i_narrow(uint64_t x, unsigned width) {
     return x & mk_i_mask(width);
 }""",
-    "mk_i_negative": """static inline int mk_i_negative(uint64_t x, unsigned width, int is_signed) {
-    return is_signed && x > (mk_i_mask(width) >> 1);
-}""",
     "mk_i_shr": """static inline uint64_t mk_i_shr(uint64_t x, uint64_t k, unsigned width, int is_signed) {
-    uint64_t mask = mk_i_mask(width);
     k &= (width - 1U) & 63U;
-    if (mk_i_negative(x, width, is_signed)) return mask ^ ((mask ^ x) >> k);
-    return x >> k;
+    if (!is_signed) return x >> k;
+    uint64_t mask = mk_i_mask(width);
+    uint64_t sign = (mask >> 1) + 1;
+    // x ^ sign biases the signed value by 2^(width-1), a multiple of 2^k.
+    // Subtracting the shifted bias recovers the floor quotient, modulo the word width.
+    return (((x ^ sign) >> k) - (sign >> k)) & mask;
 }""",
     "mk_i_add_fails": """static inline int mk_i_add_fails(uint64_t a, uint64_t b, unsigned width, int is_signed) {
     uint64_t result = mk_i_narrow(a + b, width);
@@ -31,6 +31,25 @@ HELPERS = {
 }
 
 
+CHECKED_FAULT = """static _Noreturn void mk_checked_fault(const char *message, size_t length, int status) {
+    (void)fwrite(message, 1, length, stderr);
+    exit(status);
+}"""
+FAULT_CLASSES = {101: "bounds", 102: "overflow", 104: "shift"}
+
+
+def fault_message(line, status, site):
+    call = re.fullmatch(r'mk_checked_fault\("((?:\\[0-3][0-7]{2})+)", ([1-9][0-9]*), ([1-9][0-9]*)\);', line)
+    if not call or call[3] != str(status) or call[2] != str(len(call[1]) // 4):
+        raise ValueError("unexpected scalar fault call, length or status")
+    message = bytes(int(call[1][i + 1:i + 4], 8) for i in range(0, len(call[1]), 4))
+    prefix = f"main::mix#s{site}.{FAULT_CLASSES[status]}.1 src/main.mkt:".encode()
+    span = re.fullmatch(re.escape(prefix) + rb"([1-9][0-9]*)\.\.([1-9][0-9]*)\n", message)
+    if not span or int(span[1]) >= int(span[2]):
+        raise ValueError("unexpected scalar fault site or class")
+    return message
+
+
 def read_loop(code, arity, runtime, checked):
     name, wrapper = extract(code, arity, runtime, checked_mode=checked)
     if code.count("typedef struct { uint64_t *data; uint64_t len; } mk_slice_uint64_t;") != 1:
@@ -38,6 +57,8 @@ def read_loop(code, arity, runtime, checked):
     for key, helper in HELPERS.items():
         if (checked or key != "mk_i_add_fails") and code.count(helper) != 1:
             raise ValueError(f"unrecognized integer helper {key} in scalar loop")
+    if code.count(CHECKED_FAULT) != int(checked):
+        raise ValueError("unexpected scalar fault helper")
 
     cursor = "v4" if runtime else "v3"
     params = ["mk_slice_uint64_t *v0", "mk_slice_uint64_t *v1",
@@ -57,14 +78,7 @@ def read_loop(code, arity, runtime, checked):
     if (len(calls) != 1 or lines[:len(prefix)] != prefix
             or lines[-2:] != [f"    {cursor} = UINT64_C(0);", calls[0]]):
         raise ValueError("expected zero cursor and validated bulk call before scalar loop")
-    temp = len(params)
     locals_ = lines[len(prefix):-2]
-    for decl, touch in zip(locals_[::2], locals_[1::2], strict=True):
-        bits = 8 if temp == len(params) + 2 else 64
-        if (decl, touch) != (f"    uint{bits}_t v{temp};", f"    (void)&v{temp};"):
-            raise ValueError("unexpected scalar local type or setup")
-        temp += 1
-    declared = {f"v{k}" for k in range(len(params), temp)}
     seq = [line.strip() for line in loop.splitlines()]
     n, test = f"v{len(params) + 1}", f"v{len(params) + 2}"
     if (seq[:3] != [f"{n} = (*v0).len;", f"{test} = ((uint64_t)({cursor}) < (uint64_t)({n}));",
@@ -73,6 +87,7 @@ def read_loop(code, arity, runtime, checked):
 
     lines = seq[3:-2]
     pos = 0
+    faults = 0
 
     def take(expected):
         nonlocal pos
@@ -81,14 +96,18 @@ def read_loop(code, arity, runtime, checked):
         pos += 1
 
     def fault(condition, status):
+        nonlocal faults
         if checked:
             take(f"if ({condition}) {{")
-            if pos == len(lines) or not re.fullmatch(
-                    r'\(void\)fwrite\("(?:\\[0-7]{3})+", 1, [0-9]+, stderr\);', lines[pos]):
-                raise ValueError("unexpected scalar fault handler")
+            if pos == len(lines):
+                raise ValueError("missing scalar fault call")
+            # Each fresh local contributes one site. The store before the
+            # checked increment has its own site without a new local.
+            site = fresh - len(params) + 1 + int(status == 102)
+            fault_message(lines[pos], status, site)
             take(lines[pos])
-            take(f"exit({status});")
             take("}")
+            faults += 1
 
     def index(slot):
         fault(f"{cursor} >= (*v{slot}).len", 101)
@@ -101,8 +120,6 @@ def read_loop(code, arity, runtime, checked):
     def assign(rhs):
         nonlocal fresh
         var = f"v{fresh}"
-        if var not in declared:
-            raise ValueError("undeclared scalar temporary")
         take(f"{var} = {rhs};")
         fresh += 1
         return var
@@ -133,18 +150,21 @@ def read_loop(code, arity, runtime, checked):
         if (line == f"if ({cursor} >= (*v0).len) {{" or f" < (*v0).len ?" in line) and dst_index is None:
             dst_index = index(0)
             continue
+        shift_check = None
         if checked and line.startswith("if (((uint64_t)("):
             tested = re.fullmatch(r"if \(\(\(uint64_t\)\((.*)\) >= 64U\)\) \{", line)
             if not tested:
                 raise ValueError("unexpected scalar shift check")
-            token = tested[1]
-            fault(f"((uint64_t)({token}) >= 64U)", 104)
-            if pos == len(lines) or f", {token}, 64, 0);" not in lines[pos]:
-                raise ValueError("shift check attached to wrong operation")
+            shift_check = tested[1]
+            fault(f"((uint64_t)({shift_check}) >= 64U)", 104)
+            if pos == len(lines):
+                raise ValueError("missing guarded scalar shift")
             line = lines[pos]
         rhs = line.partition(" = ")[2].removesuffix(";")
         narrow = re.fullmatch(r"mk_i_narrow\(\(uint64_t\)\((v[0-9]+)\) ([*^]) \(uint64_t\)\((.*)\), 64\)", rhs)
         shift = re.fullmatch(r"mk_i_shr\((v[0-9]+), (.*), 64, 0\)", rhs)
+        if checked and shift_check != (shift[2] if shift else None):
+            raise ValueError("scalar shift missing its exact check")
         if narrow:
             a, op, b = narrow.groups()
             expr = f"{operand(a)} {'^^^' if op == '^' else '*'} {operand(b)}"
@@ -164,6 +184,8 @@ def read_loop(code, arity, runtime, checked):
         words[var] = var
         bindings.append(f"  let {var} : Word := {expr}")
 
+    if pos == len(lines):
+        raise ValueError("missing scalar store")
     store = re.fullmatch(r"\(\*v0\).data\[(v[0-9]+)\] = (v[0-9]+);", lines[pos])
     if not store or store[1] != dst_index or store[2] not in words:
         raise ValueError("wrong scalar store address or value")
@@ -175,6 +197,12 @@ def read_loop(code, arity, runtime, checked):
     take(f"{cursor} = {nxt};")
     if pos != len(lines):
         raise ValueError("additional scalar loop operations")
+    if code.count("mk_checked_fault") != faults + int(checked):
+        raise ValueError("unexpected scalar fault helper reference")
+    types = ["uint64_t"] * (fresh - len(params))
+    types[2] = "uint8_t"
+    if locals_ != grouped_locals(code, len(params), types):
+        raise ValueError("unexpected scalar local type or setup")
     grain = int(re.search(r"mk_parallel_apply\(out, in, count, ([1-9][0-9]*), args,", wrapper)[1])
     return bindings, grain
 
@@ -185,11 +213,46 @@ def wrong_store(code):
     return code.replace(prefix + old + ";", prefix + read + ";")
 
 
+def check_fallback_controls(ordinary, optimized, arity, runtime):
+    def reject(code, checked, old, new, reason):
+        candidate = changed(code, old, new)
+        try:
+            read_loop(candidate, arity, runtime, checked)
+        except ValueError as error:
+            if reason not in str(error):
+                raise
+        else:
+            raise ValueError(f"accepted a changed scalar caller: {old}")
+
+    for code, checked in [(ordinary, True), (optimized, False)]:
+        decl = f"MK_UNUSED_LOCAL uint8_t v{6 if runtime else 5};"
+        reason = "runtime-shift map" if runtime else "scalar local type"
+        reject(code, checked, decl, decl.replace("uint8_t", "uint64_t"), reason)
+        reject(code, checked, decl, decl.replace(";", ", v99;"), reason)
+        reject(code, checked, "if (!is_signed) return x >> k;", "if (!is_signed) return x << k;",
+               "unrecognized integer helper mk_i_shr")
+    reject(optimized, False, HELPERS["mk_i_mask"], CHECKED_FAULT + "\n" + HELPERS["mk_i_mask"],
+           "unexpected scalar fault helper")
+    for old, new in [("exit(status);", "exit(0);"), ("length, stderr", "length, stdout")]:
+        reject(ordinary, True, CHECKED_FAULT, CHECKED_FAULT.replace(old, new), "unexpected scalar fault helper")
+    lines = ordinary.splitlines()
+    for status in FAULT_CLASSES:
+        i = next(i for i, line in enumerate(lines)
+                 if 'mk_checked_fault("' in line and line.endswith(f", {status});"))
+        call = lines[i]
+        reject(ordinary, True, call, call.replace(f", {status});", ", 0);"), "fault call, length or status")
+        if status == 104:
+            reject(ordinary, True, "\n".join(lines[i-1:i+2]) + "\n", "", "shift missing its exact check")
+        if status == 101:
+            reject(ordinary, True, call, re.sub(r'", [0-9]+,', '", 1,', call), "fault call, length or status")
+            reject(ordinary, True, call, call.replace(r"\163\064\056", r"\163\065\056"), "fault site or class")
+
+
 def compiled_store_control(folder, code, mode, arity, runtime, mutated):
     from parallel_callback_controls import mix
 
     caller, = re.findall(r"^static mk_unit (mk_fn[0-9]+)\(mk_slice_uint64_t \*v0, [^;\n]+ \{$", code, re.M)
-    capture = ("UINT64_C(5)" if arity == 1 else "&keys") + (", 32U" if runtime else "")
+    capture = ("UINT64_C(5)" if arity == 1 else "&keys") + (", argc == 3 ? 64U : 32U" if runtime else "")
     first = mix(3, 5, 32 if runtime else 30)
     second = mix(first, 5, 32 if runtime else 30)
     expected = (3, 3) if mutated else (first, second)
@@ -197,10 +260,12 @@ def compiled_store_control(folder, code, mode, arity, runtime, mutated):
     # reads the value stored by iteration one in this very memory.
     probe = folder / f"fallback-{mode}-{'changed' if mutated else 'original'}"
     c = f"""
-int main(void) {{
+int main(int argc, char **argv) {{
     uint64_t mem[] = {{3, 7, 0, 5, 5}};
     mk_slice_uint64_t out = {{mem+1, 2}}, src = {{mem, 2}}, keys = {{mem+3, 2}};
+    (void)argv;
     (void)keys;
+    if (argc == 2) src.len = 0;
     (void){caller}(&out, &src, {capture});
     return !(mem[0] == 3 && mem[1] == UINT64_C({expected[0]}) &&
              mem[2] == UINT64_C({expected[1]}) && mem[3] == 5 && mem[4] == 5);
@@ -210,12 +275,25 @@ int main(void) {{
     source.write_text("#define main compiler_entry\n" + code + "\n#undef main\n" + c)
     subprocess.run(["cc", "-std=c11", "-O1", source, "-o", probe], check=True)
     subprocess.run([probe], check=True)
+    if mode == "ordinary" and not mutated:
+        # A short source and an out-of-range runtime shift both prevent
+        # dispatch. Observe the first failing scalar site in each case.
+        faults = [(["short"], 101, 4)]
+        if runtime:
+            faults.append((["bad", "shift"], 104, 7 if arity == 1 else 9))
+        for args, status, site in faults:
+            call = next(line.strip() for line in code.splitlines()
+                        if 'mk_checked_fault("' in line and line.endswith(f", {status});"))
+            result = subprocess.run([probe, *args], capture_output=True)
+            if result.returncode != status or result.stdout or result.stderr != fault_message(call, status, site):
+                raise ValueError(f"wrong scalar fault output or exit status at site {site}")
 
 
 def lift_fallback(ordinary, optimized, arity, runtime, folder=None):
     bindings, grain = read_loop(ordinary, arity, runtime, True)
     if read_loop(optimized, arity, runtime, False) != (bindings, grain):
         raise ValueError("different valid-input scalar programs in ordinary and release modes")
+    check_fallback_controls(ordinary, optimized, arity, runtime)
     capture = (" (seed : Word)" if arity == 1 else "") + (" (shift : Fin 64)" if runtime else "")
     args = (" seed" if arity == 1 else "") + (" shift" if runtime else "")
     guard = "scalar" if arity == 1 else "paired"

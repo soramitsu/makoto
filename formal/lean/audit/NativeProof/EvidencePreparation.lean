@@ -7,7 +7,7 @@ namespace NativeProof.EvidencePreparation
 open EvidenceSource EvidenceReplay EvidenceWire
 
 inductive Mode where
-  | original | prepared | halves | push | host | ctor | guarded | records | finite
+  | original | prepared | halves | push | host | crypto | ctor | guarded | records | finite
   | equality | sequences | closed_store | record_paths | structural_wf | fold_step
   | map_cancel | map_updates | record_concat
   deriving DecidableEq
@@ -19,6 +19,7 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
     if actual = contiguous ∧ flag then some .halves
     else if actual = guardedPush ∧ flag then some .push
     else if actual = hostEquality ∧ flag then some .host
+    else if actual = cryptoEquality ∧ flag then some .crypto
     else if actual = closedConstructor ∧ flag then some .ctor
     else if actual = guardedData ∧ flag then some .guarded
     else if actual = recordCases ∧ flag then some .records
@@ -41,6 +42,7 @@ theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .halves ↔ p = profile4 ∧ q = contiguous ∧ flag = true) ∧
     (select p q flag = some .push ↔ p = profile4 ∧ q = guardedPush ∧ flag = true) ∧
     (select p q flag = some .host ↔ p = profile4 ∧ q = hostEquality ∧ flag = true) ∧
+    (select p q flag = some .crypto ↔ p = profile4 ∧ q = cryptoEquality ∧ flag = true) ∧
     (select p q flag = some .ctor ↔ p = profile4 ∧ q = closedConstructor ∧ flag = true) ∧
     (select p q flag = some .guarded ↔ p = profile4 ∧ q = guardedData ∧ flag = true) ∧
     (select p q flag = some .records ↔ p = profile4 ∧ q = recordCases ∧ flag = true) ∧
@@ -67,6 +69,8 @@ theorem selected (p q : String) (flag : Bool) :
     by_cases push : q = guardedPush
     · subst q; simp (config := { decide := true })
     by_cases host : q = hostEquality
+    · subst q; simp (config := { decide := true })
+    by_cases crypto : q = cryptoEquality
     · subst q; simp (config := { decide := true })
     by_cases ctor : q = closedConstructor
     · subst q; simp (config := { decide := true })
@@ -102,6 +106,7 @@ structure Prepare (G : Type) where
   adjacent : G → Option G
   push : G → Option G
   host : G → Option G
+  crypto : G → Option G
   ctor : G → Option G
   guarded : G → Option G
   records : G → Option G
@@ -122,6 +127,7 @@ def target (p : Prepare G) (g : G) : Mode → Option G
   | .halves => p.adjacent g
   | .push => p.push g
   | .host => p.host g
+  | .crypto => p.crypto g
   | .ctor => p.ctor g
   | .guarded => p.guarded g
   | .records => p.records g

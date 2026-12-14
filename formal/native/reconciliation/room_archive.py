@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Cross-check the archived 1,635-goal capacity release offline.
+
+Run this script from trusted source. All archive files, including Python,
+Lean, executables and toolchain binaries, are data. Use room_run.py for
+certificate replay and room_verify.py for fresh Lean and LLVM checks.
+"""
+import argparse
+import json
+from pathlib import Path
+import re
+import struct
+from tempfile import TemporaryDirectory
+
+if __package__:
+    from . import (carry_run, column_tests, compare_batches, pay_verify, room_arm, room_core,
+                   room_iteration, room_run, source, verify)
+else:
+    import carry_run
+    import column_tests
+    import compare_batches
+    import pay_verify
+    import room_arm
+    import room_core
+    import room_iteration
+    import room_run
+    import source
+    import verify
+
+# verify adds the benchmark directory from this checkout to sys.path.
+import compare
+import mixes
+import room
+import room_chain
+import room_controls
+import room_linux
+
+HERE = Path(__file__).resolve().parent
+require = verify.require
+expect = source.expect
+digest = mixes.digest
+MANIFESTS = {
+    "run": "68298d71ee374b2caab39110fe529c951b9d70de00628c3858196216f8d623de",
+    "carry": "d0dce01fec8ae7ec15c1666c53ee8900dbfd0edf93c17f23fa99485351ee9fab",
+    "pay-run": "23d4eed9331fca9b410dd53a3ce3a224d403495ed090a603b134f73d995c5783",
+    "room-run": "440e5b231b186d6b3bb06f1ea5e8c7bc34a20f2952ed1f764747f5fd3edebb6e",
+    "edge": "d30c26fc038867598081daeacdec5b09c1cb2b8abd8e4006f26c424b718bfd8e",
+    "chain": "498a2b5f0d6964726cd288c20593fb5dac8c95954b1afa9c142dfb31090e6ecd",
+}
+COMPARISON = "5feed29d7b7570bdf0921d01237238df60bc0d55fa090dcd7bbc62eacfc186bf"
+MISSED = ["matched/overflow", "matched-repeat/overflow", "headroom/overflow",
+          "headroom-repeat/maintenance95", "headroom-repeat/overflow"]
+
+
+def load(path):
+    return json.loads(path.read_bytes())
+
+
+def check_inventory(root):
+    # Enumerate local files first. Never resolve paths taken from SHA256SUMS.
+    files = verify.inventory(root)
+    require(files.pop("SHA256SUMS", None), "missing SHA256SUMS")
+    lines = (root / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    entries = {name: value for value, name in (line.split("  ", 1) for line in lines)}
+    require(len(lines) == len(entries) and entries == files, "archive inventory or digest mismatch")
+    return len(files)
+
+
+def check_inputs(root):
+    for name, total, fixture in [
+        ("run", 844, mixes.rebuilt_fixture), ("carry", carry_run.TOTAL, mixes.carry_fixture),
+        ("pay-run", pay_verify.TOTAL, mixes.pay_fixture),
+        ("room-run", room_run.TOTAL, mixes.room_fixture),
+    ]:
+        run = root / name
+        expect(name + " manifest", digest(run / "manifest.json"), MANIFESTS[name])
+        verify.inputs(run, root / "tools", expected_obligations=total)
+        mixes.check_inputs(run, fixture(run))
+    base = root / "run"
+    with TemporaryDirectory(prefix="room-source-") as tmp:
+        work = Path(tmp)
+        room.prepare(base, work / "package", root / "mutants.py")
+        files = verify.inventory(work / "package")
+        require(len(files) == 8 and files == verify.inventory(root / "package"),
+                "different prepared capacity package")
+        carry_run.check_source(root / "carry/package", base, work / "expected-carry")
+        return room_run.check_source(root / "room-run/package", base, work / "expected", root / "pay-run")
+
+
+def check_measurements(root):
+    results = compare.compare(
+        root / "room-run", root / "orig-first", root / "orig-repeat",
+        root / "matched-first", root / "matched-repeat", room=True,
+        headroom=root / "headroom-first", headroom_repeat=root / "headroom-repeat")
+    path = root / "comparison.json"
+    expect("recomputed measurements", load(path), results)
+    expect("archived trial identities", digest(path), COMPARISON)
+    expect("elapsed gates", [results["faster"], results["missed"]], [False, MISSED])
+    expect("primary", [results["primary_manifest"], results["primary"]["samples"],
+                       results["primary"]["checks"]], [MANIFESTS["room-run"], 120, 17867493])
+    pairs = sum(t["samples"] * len(t["ratios"]) for t in results["measurements"].values())
+    expect("distribution pairs", pairs, 6 * 7 * 120)
+    expect("chained manifest", digest(root / "chain/manifest.json"), MANIFESTS["chain"])
+    chain = room_chain.check(root / "room-run", root / "chain")
+    expect("chained reference", chain["reference"], mixes.HEADROOM)
+    expect("chained measurements", load(root / "checks/chain.json"), chain)
+    expect("chained gates", [chain["faster"], chain["cpu"]], [True, "Apple M1 Ultra"])
+    expect("chained controls", load(root / "checks/chain-controls.json"),
+           {"count": 5, "rejected": ["selfcheck.rs", "main.rs", "kernel.o",
+                                     "reversed gate", "duplicated run"]})
+    return results["primary"]
+
+
+def check_edge(root):
+    primary, edge = root / "room-run", root / "edge"
+    fixture = mixes.room_fixture(primary)
+    manifest = edge / "manifest.json"
+    expect("edge manifest", digest(manifest), MANIFESTS["edge"])
+    files = verify.inventory(edge)
+    del files["manifest.json"]
+    expect("edge inputs", load(manifest), {
+        "baseline": fixture.image, "linked_sha256": fixture.body,
+        "reference": fixture.reference, "headroom": mixes.HEADROOM,
+        "compiler": load(primary / "manifest.json")["versions"]["rustc"],
+        "command": mixes.compile_commands(True)[1], "files": files,
+    })
+    expect("edge files", files, {
+        "kernel.o": fixture.obj, "measure": digest(edge / "measure"),
+        "main.rs": verify.digest(room_controls.driver(primary).encode()),
+        "selfcheck.rs": verify.digest(mixes.matching_reference(primary, mixes.HEADROOM)),
+        "oracles.rs": mixes.SOURCES["oracles.rs"], "timing.rs": mixes.SOURCES["timing.rs"],
+        "results.log": verify.digest(room_controls.EXPECTED.encode()),
+    })
+    expect("edge linked batch", verify.digest(mixes.arm.linked(edge / "measure")), fixture.body)
+
+
+def check_replay(root, projection, primary_times):
+    run = root / "room-run"
+    fixture = mixes.room_fixture(run)
+    replay = load(root / "replay.json")
+    expect("replay manifests", [replay[k + "manifest_sha256"] for k in ("baseline_", "payment_", "")],
+           [MANIFESTS[k] for k in ("run", "pay-run", "room-run")])
+    expect("primary measurements", replay["timing"], primary_times)
+    expect("replay projection", replay["source"],
+           {**projection, "c_sha256": fixture.source, "locked_files": room_run.TOTAL + 3})
+    image = mixes.arm.Image(run / "measure")
+    address, raw = image.symbol(mixes.arm.SYMBOL)
+    rebuild = replay["rebuild"]
+    expected = {"object_sha256": fixture.obj, "function_sha256": verify.digest(raw),
+                "image_sha256": fixture.image, "entry": hex(address),
+                "wrapper_call": verify.wrapper.lift(run / "measure")["call"],
+                "sections": len(image.sections), "text_bytes": image.text.size}
+    expect("rebuild links", {k: rebuild[k] for k in expected}, expected)
+    require(rebuild["whole_file_identical"] is False and rebuild["rebuild_sha256"] != fixture.image,
+            "expected a relinked image")
+    repeated = load(root / "checks/replay3.json")
+    require(repeated["rebuild"]["rebuild_sha256"] != fixture.image, "expected a second relink")
+    for result in (replay, repeated):
+        del result["rebuild"]["rebuild_sha256"]
+    expect("independent replay and locked rebuild", repeated, replay)
+
+
+def check_modules(folder, report):
+    modules = report["modules"]
+    lean = {path.name: digest(path) for path in folder.glob("*.lean")}
+    require(len(modules) == 39 and {name + ".lean" for name in modules} == lean.keys(),
+            "incomplete Lean module inventory")
+    expect("module files", report["source"], {
+        **lean, **{k: digest(folder / k) for k in ("room-llvm.txt", "room-changed.txt")}})
+    require(len({info["lean"] for info in modules.values()}) == 1, "different Lean versions")
+    for name, info in modules.items():
+        lines = (folder / (name + ".log")).read_text(encoding="utf-8").splitlines()
+        require(not any("sorry" in line or "error:" in line for line in lines)
+                and all(t in lines for t in info["theorems"]), "inconsistent proof log " + name)
+    expect("selector dependencies", modules["RoomEntry"]["theorems"], room_arm.checked_axioms(folder))
+    for name, theorem in [("RoomCore", "Batch.roomCoreBatch"), ("RoomBridge", "A64.roomAgreement"),
+                          ("RoomExecution", "A64.Room.execution"), ("RoomMemory", "A64.Room.million"),
+                          ("RoomWriteback", "A64.Room.Writeback.liveReturn"),
+                          ("RoomTrace", "A64.Room.Trace.rowTrace"),
+                          ("RoomTrace", "A64.Room.Trace.entryTrace"),
+                          ("RoomReturns", "A64.Room.everyCall"),
+                          ("RoomStores", "A64.Room.physicalCall"),
+                          ("RoomStores", "A64.Room.physicalMillion"),
+                          ("RoomComplete", "Batch.validBatch"),
+                          ("RoomLedger", "A64.Room.validMillion")]:
+        require(any(t.startswith(f"'NiuePay.{theorem}' ") for t in modules[name]["theorems"]),
+                "missing theorem " + theorem)
+
+
+def check_entry(folder, entry, raw):
+    """Reconstruct the Lean instruction table from both retained LLVM listings."""
+    base = int(entry["address"], 16)
+    words = [w for w, in struct.iter_unpack("<I", raw)]
+
+    def listing(name, changes):
+        lines = (folder / name).read_text(encoding="utf-8").splitlines()
+        rows = [line.strip() for line in lines if re.match(r"^\s*[0-9a-f]+:", line)]
+        require(len(rows) == len(words) == room_arm.COUNT, "LLVM row count " + name)
+        ops = []
+        for pc, row in enumerate(rows):
+            item = room_arm.compare_decode.ROW.fullmatch(row)
+            require(item and int(item[1], 16) == base + 4 * pc, f"LLVM address {name} {pc}")
+            word = (int(item[2], 16) if len(item[2]) == 8 else
+                    int.from_bytes(bytes.fromhex(item[2]), "little"))
+            require(word == words[pc] ^ changes.get(pc, 0), f"LLVM bytes {name} {pc}")
+            text = re.split(r"\s+(?:<|;|//)", item[3], 1)[0].strip()
+            ops.append(room_arm.operation(text, word, base))
+        return ops
+
+    ops = listing("room-llvm.txt", {})
+    altered = listing("room-changed.txt", room_arm.EDITS)
+    require(room_arm.selector_operands(ops) and
+            {i for i in range(len(ops)) if ops[i] != altered[i]} == room_arm.EDITS.keys(),
+            "different selector operands")
+    branches = {str(pc): int(op.split()[-1]) for pc, op in enumerate(ops)
+                if op.split()[0] in (".jump", ".bCond", ".higher", ".cbz", ".tbz", ".tbnz")}
+    expect("branch destinations", [entry["branches"], entry["destinations"]], [69, branches])
+    controls = []
+    for pc, bit in room_arm.EDITS.items():
+        word, term = words[pc] ^ bit, room_arm.term(altered[pc])
+        controls.append(f"example : decodeRoom {pc} {word:#x} = some ({term}) := by rfl")
+    text = ((HERE / "RoomEntry.lean.in").read_text(encoding="utf-8")
+            .replace("@BYTES@", ", ".join(map(str, raw)))
+            .replace("@WORDS@", ", ".join(map(hex, words)))
+            .replace("@LLVM@", ",\n  ".join(map(room_arm.term, ops)))
+            .replace("@CONTROLS@", "\n".join(controls)))
+    expect("generated selector", digest(folder / "RoomEntry.lean"), verify.digest(text.encode()))
+
+
+def check_sources(root, report):
+    folder, run = root / "room-proof", root / "room-run"
+    modules = report["modules"]
+    with TemporaryDirectory(prefix="room-modules-") as tmp:
+        names, previous = pay_verify.generate(root / "run", root / "carry", root / "pay-run", Path(tmp))
+        for key in ("original", "carry", "payment"):
+            expect(key + " machine", report[key], previous[key])
+        for path, value in previous["source"].items():
+            expect("generated " + path, report["source"][path], value)
+    common = {"Headroom", "RoomBridge", "RoomEntryControls", "RoomExecution",
+              "RoomMemory", "RoomWriteback", "RoomReturns", "RoomTrace", "RoomStores",
+              "RoomComplete", "RoomLedger"}
+    generated = set(names) | {"RoomEntry", "RoomCore", "RoomIteration"}
+    require((generated | common) == modules.keys(), "unexpected batch module inventory")
+    for name in modules.keys() - generated:
+        path = name + ".lean"
+        expect("trusted " + name, report["source"][path], digest(HERE / path))
+    proof = report["capacity"]
+    expect("capacity manifest", proof["manifest_sha256"], MANIFESTS["room-run"])
+    raw = mixes.arm.linked(run / "measure")
+    core, record = room_core.generate(run / "package", root / "pay-run/package", True)
+    loop, paths = room_iteration.generate(raw)
+    for name, text in [("RoomCore.lean", core), ("RoomIteration.lean", loop)]:
+        expect("generated " + name, report["source"][name], verify.digest(text.encode()))
+    expect("projected Core", proof["core"], record)
+    expect("row paths", proof["iteration"], paths)
+    entry = proof["entry"]
+    expect("selector image", [entry["instructions"], entry["image_sha256"], entry["body_sha256"],
+                              entry["module_sha256"], entry["llvm_changes"]],
+           [290, digest(run / "measure"), verify.digest(raw),
+            report["source"]["RoomEntry.lean"], sorted(room_arm.EDITS)])
+    check_entry(folder, entry, raw)
+    driver = {}
+    compare_batches.check_driver(run, driver, folder)
+    for key, value in driver.items():
+        expect("capacity " + key, proof[key], value)
+    calls = proof["driver"]["calls"]
+    require(len(calls) == 16 and all(report[key]["driver"]["calls"] == calls
+                                    for key in ("original", "carry", "payment")),
+            "different measured ranges")
+    expect("batch address", entry["address"], proof["wrapper"]["target"])
+
+
+def check_controls(root):
+    # Read only the names from the regenerated driver. Never import or run it.
+    driver = (root / "package/rejection/mutants.py").read_text(encoding="utf-8")
+    names = re.findall(r"""^\s*(?:\{'name': '|name=")([\w-]+)""", driver, re.MULTILINE)
+    log = (root / "checks/source-mutations.log").read_text(encoding="utf-8").splitlines()
+    require(len(names) == len(set(names)) == 38, "wrong mutation inventory")
+    expect("source mutations", [line.split("\t")[:3] for line in log],
+           [["baseline", "ACCEPTED", "exit=0"]] + [[name, "REJECTED", "exit=1"] for name in names])
+    controls = load(root / "checks/controls.json")
+    expect("projection controls", [controls["count"], len(set(controls["rejected"])), controls["core"],
+                                   controls["ofuda_sha256"], controls["linked_sha256"],
+                                   controls["headroom_sha256"]],
+           [21, 21, room_run.CORE, room_run.RECEIPT, room_arm.BODY, mixes.HEADROOM])
+    inputs = load(root / "checks/input-controls.json")
+    expect("input controls", [inputs["archives"], inputs["count"], len(set(inputs["rejected"])),
+                              inputs["uuid_changes_accepted"]], [4, 7, 7, 2])
+    folder = root / "memory-controls"
+    expected = []
+    for module, edits in column_tests.EDITS.items():
+        original = (root / "room-proof" / (module + ".lean")).read_text(encoding="utf-8")
+        for name, old, new in [("Original" + module, "", ""), *edits]:
+            changed = original.replace(old, new) if old else original
+            path = folder / (name + ".lean")
+            expect("memory control " + name, digest(path), verify.digest(changed.encode()))
+            log = path.with_suffix(".log").read_text(encoding="utf-8").splitlines()
+            errors = [line for line in log if ": error:" in line]
+            require(bool(errors) == bool(old) and all(line.startswith(path.name + ":") and
+                    int(line.split(":")[1]) > 2 for line in errors), "unexpected control log " + name)
+            expected.append({"name": name, "module": module, "source_sha256": digest(path),
+                             "rejected": bool(old), "first_error": errors[0] if errors else None})
+    expect("memory controls", load(folder / "report.json"), expected)
+    return sum(row["rejected"] for row in expected)
+
+
+def check(root):
+    print(check_inventory(root), "archive file digests agree")
+    projection = check_inputs(root)
+    print("Four release manifests and the eight-file capacity package agree")
+    times = check_measurements(root)
+    check_edge(root)
+    check_replay(root, projection, times)
+    print("Matched the 1,635-goal replay report and the results for 4,674 boundary batches")
+    report = load(root / "room-proof/report.json")
+    expect("proof projection", report["projection"], projection)
+    check_modules(root / "room-proof", report)
+    check_sources(root, report)
+    print(len(report["modules"]), "Lean modules, 38 rejected source edits and", check_controls(root),
+          "rejected memory edits")
+    expect("Linux builds and results", load(root / "checks/linux.json"), room_linux.check(root))
+    print("Verified both Linux builds and compared all 35 result lines")
+    print("Recomputed the primary run, 240 chained comparisons and 5,040 distribution pairs")
+    print("Missed elapsed gates", ", ".join(MISSED))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", required=True, type=Path)
+    check(parser.parse_args().archive)

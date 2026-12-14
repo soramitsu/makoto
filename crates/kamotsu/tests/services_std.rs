@@ -290,6 +290,36 @@ fn owned_table_release_verifies_and_rebuilds_every_witness() {
     check_owned_library_release("collections", "makoto_collections", 1617);
 }
 
+#[test]
+fn owned_table_examples_distinguish_collisions_and_previous_values() {
+    // A and E hash to the same bucket. Only A is in the table. The second
+    // claim returns the new value of A instead of its previous value.
+    for (index, count, wrong_outcome) in [
+        (4, 5, "from_bytes([69])) != Ok(Some([1]));"),
+        (7, 6, ") != Ok(Some([2]));"),
+    ] {
+        let d = package_copy(&repo().join("std/collections"), "table-example");
+        let item = format!("collections::@example{index}");
+        let args = ["prove", "--native-proofs", "--item", item.as_str()];
+        let good = kamotsu_without_lean(d.path(), &args);
+        assert_eq!(good.code, 0, "{}", good.summary());
+        let all = goals(&good);
+        assert_eq!(all.len(), count, "{all:?}");
+        assert!(all.iter().all(|g| g.status == "proved"), "{all:?}");
+
+        let file = d.path().join("src/collections.spec.mkt");
+        edit(&file, wrong_outcome, &wrong_outcome.replace("!=", "=="));
+        let bad = kamotsu_without_lean(d.path(), &args);
+        assert_eq!(bad.code, 1, "{}", bad.summary());
+        let changed = goals(&bad);
+        assert_eq!(changed.len(), count, "{changed:?}");
+        let open: Vec<_> = changed.iter().filter(|g| g.status != "proved").collect();
+        assert_eq!(open.len(), 1, "{changed:?}");
+        assert_eq!(open[0].status, "open");
+        assert_eq!(open[0].id, format!("{item}#d.example.3"));
+    }
+}
+
 fn check_owned_library_release(module: &str, name: &str, expected: usize) {
     let source = Dir::new("owned-release");
     let pkg = source.path();

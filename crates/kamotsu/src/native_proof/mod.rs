@@ -69,6 +69,7 @@ const CONTIGUOUS: &str = "makoto-linear/4-contiguous/1";
 /// Guard-preserving length and constructor-tag projections of premises, rules 2 only.
 const GUARDED_PUSH: &str = "makoto-linear/4-guarded-push/1";
 const HOST_EQUALITY: &str = "makoto-linear/4-host-equality/1";
+const CRYPTO_EQUALITY: &str = "makoto-linear/4-crypto-equality/1";
 const RECORD_CASES: &str = "makoto-linear/4-record-cases/1";
 const RECORD_SEQUENCES: &str = "makoto-linear/4-record-sequences/1";
 const CLOSED_STORE: &str = "makoto-linear/4-closed-store/1";
@@ -537,6 +538,7 @@ fn check(
     let halves = cert.profile == CONTIGUOUS && version == Version::V4 && cert.prepared;
     let push = cert.profile == GUARDED_PUSH && version == Version::V4 && cert.prepared;
     let host = cert.profile == HOST_EQUALITY && version == Version::V4 && cert.prepared;
+    let crypto = cert.profile == CRYPTO_EQUALITY && version == Version::V4 && cert.prepared;
     let constructor = cert.profile == CLOSED_CONSTRUCTOR && version == Version::V4 && cert.prepared;
     let data = cert.profile == GUARDED_DATA && version == Version::V4 && cert.prepared;
     let records = cert.profile == RECORD_CASES && version == Version::V4 && cert.prepared;
@@ -550,7 +552,7 @@ fn check(
     let map_cancel = cert.profile == MAP_CANCEL && version == Version::V4 && cert.prepared;
     let map_updates = cert.profile == MAP_UPDATES && version == Version::V4 && cert.prepared;
     let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
-    if (!halves && !push && !host && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())
+    if (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())
         || cert.base != base
         || cert.id != obligation.id
         || cert.goal != g.bundle.goal_names[i].digest
@@ -574,6 +576,9 @@ fn check(
         &prepared_goal
     } else if host {
         prepared_goal = linear4::prepare_host(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if crypto {
+        prepared_goal = linear4::prepare_crypto(&obligation.goal, definitions)?;
         &prepared_goal
     } else if constructor {
         prepared_goal = linear4::prepare_constructor(&obligation.goal, definitions)?;
@@ -787,9 +792,16 @@ pub(crate) fn search(
     if matches!(host, Outcome::Accepted { .. }) {
         return host;
     }
+    let crypto = match linear4::prepare_crypto(goal, definitions) {
+        Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(CRYPTO_EQUALITY), replays),
+        Err(_) => host,
+    };
+    if matches!(crypto, Outcome::Accepted { .. }) {
+        return crypto;
+    }
     let constructor = match linear4::prepare_constructor(goal, definitions) {
         Ok(prepared) => search_goal(definitions, g, base, i, &prepared, Some(CLOSED_CONSTRUCTOR), replays),
-        Err(_) => host,
+        Err(_) => crypto,
     };
     if matches!(constructor, Outcome::Accepted { .. }) {
         return constructor;

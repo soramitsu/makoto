@@ -1,7 +1,8 @@
 import Makoto.V2
 import audit.NativeProof.AxiomCheck
 
-/-! Semantic steps behind makoto-linear/4-host-equality/1. The verifier
+/-! Semantic steps behind makoto-linear/4-host-equality/1 and
+makoto-linear/4-crypto-equality/1. The verifier
 must obtain the aliases and guarded equations from the original premises.
 The result holds for every interpretation of the host functions. -/
 namespace NativeProof.HostCongruence
@@ -37,6 +38,29 @@ theorem public_equal
   rw [observed _ _ _ _ _ _ _ _ _ first va outA widthA gA okA,
       observed _ _ _ _ _ _ _ _ _ second vb outB widthB gB okB, key]
 
+-- The input is the complete tuple of one operation. Its type can include
+-- both byte sequences and integer counts. Both guards still have to hold.
+theorem tuple_equal {α : Type} (f : α → List Int) (x y : α)
+    (a b wa wb oa ob : List Int) (ha hb ra rb : Int) (ga gb : Prop)
+    (same : x = y)
+    (first : ga → oa = list_splice a 0 ha wa)
+    (second : gb → ob = list_splice b 0 hb wb)
+    (va : 0 ≤ ra → wa = f x) (vb : 0 ≤ rb → wb = f y)
+    (guards : ha = Makoto.Seq.len a ∧ ga ∧ 0 ≤ ra ∧
+      hb = Makoto.Seq.len b ∧ gb ∧ 0 ≤ rb) :
+    oa = ob := by
+  obtain ⟨widthA, gA, okA, widthB, gB, okB⟩ := guards
+  rw [first gA, second gB, whole a wa ha widthA, whole b wb hb widthB,
+      va okA, vb okB, same]
+
+-- Keeping the count in the tuple is essential even for equal truncated
+-- byte inputs. Unused capacity is absent from the signing observation.
+theorem signing_inputs (key msg msg' dst aug : List Int) (n : Int)
+    (same : Makoto.Seq.subrange msg 0 n = Makoto.Seq.subrange msg' 0 n) :
+    Host.os_bls_sign key (Makoto.Seq.subrange msg 0 n) n dst aug =
+    Host.os_bls_sign key (Makoto.Seq.subrange msg' 0 n) n dst aug := by
+  rw [same]
+
 theorem lookup_equal (sa sb ka kb : List Int) (a b : Int) (ga gb : Prop)
     (snap : sa = sb) (key : ka = kb)
     (first : ga → a = Env.lookup sa ka) (second : gb → b = Env.lookup sb kb)
@@ -57,6 +81,7 @@ end NativeProof.HostCongruence
 
 run_cmd
   for name in [`NativeProof.HostCongruence.whole, `NativeProof.HostCongruence.observed,
+      `NativeProof.HostCongruence.tuple_equal, `NativeProof.HostCongruence.signing_inputs,
       `NativeProof.HostCongruence.public_equal, `NativeProof.HostCongruence.lookup_equal,
       `NativeProof.HostCongruence.distinct_tails, `NativeProof.HostCongruence.failed_call] do
     checkNativeProofAxioms name

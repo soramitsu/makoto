@@ -517,6 +517,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
         return refused;
     }
     let triple = Outcome3::Accepted { ofuda: ofuda_digest, artifact: presented.artifact.digest, policy: verifier_policy.digest() };
+    r.services_assurance(&regen);
     r.status(
         "Kotowari",
         format!(

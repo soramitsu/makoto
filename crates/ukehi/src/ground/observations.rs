@@ -417,3 +417,138 @@ fn record_updates_preserve_sibling_fields_and_require_declared_carriers() {
         );
     }
 }
+
+fn changed(xs: Term, i: i128, v: i128) -> Term {
+    app(Term::Const("Makoto.Seq.update"), vec![xs, int(i), int(v)])
+}
+
+#[test]
+fn long_edits_have_unique_representations_and_clip_into_ordinary_lists() {
+    let d = definitions(TYPES);
+    let base = app(Term::Const("List.replicate"), vec![nat(u32::MAX), int(7)]);
+    let end = i128::from(u32::MAX);
+    let a = changed(changed(base.clone(), end - 1, 2), 1, 11);
+    let b = changed(changed(changed(base.clone(), 1, 5), 1, 11), end - 1, 2);
+    assert_eq!(normalized(&d, a.clone()), normalized(&d, b.clone()));
+    assert_eq!(normalized(&d, eq(a.clone(), b)), Term::True);
+    assert_eq!(normalized(&d, eq(a.clone(), base.clone())), Term::False);
+    assert_eq!(normalized(&d, seq_len(a.clone())), int(end));
+    for i in [i128::MIN, -1, end, i128::MAX] {
+        assert_eq!(
+            normalized(&d, changed(a.clone(), i, 8)),
+            normalized(&d, a.clone())
+        );
+        assert_eq!(normalized(&d, seq_get(a.clone(), int(i))), int(0));
+    }
+    let slice = |lo, hi| {
+        app(
+            Term::Const("Makoto.Seq.subrange"),
+            vec![a.clone(), int(lo), int(hi)],
+        )
+    };
+    let list = |xs: &[i128]| Term::ListLit(Carrier::Int, xs.iter().copied().map(int).collect());
+    assert_eq!(normalized(&d, slice(-3, 2)), list(&[7, 11]));
+    assert_eq!(normalized(&d, slice(end - 2, end + 1)), list(&[7, 2]));
+    assert_eq!(normalized(&d, slice(end, 2)), list(&[]));
+    let n = MAX_SIZE as i128;
+    let repeat = app(Term::Const("List.replicate"), vec![nat(MAX_SIZE), int(7)]);
+    assert_eq!(normalized(&d, slice(2, n + 2)), repeat);
+    assert_eq!(
+        normalized(&d, slice(end - n, end)),
+        changed(repeat, n - 1, 2)
+    );
+    assert_eq!(normalized(&d, changed(changed(a, 1, 7), end - 1, 7)), base);
+}
+
+#[test]
+fn sparse_limits_never_drop_a_cell_or_assume_an_uncomputed_result() {
+    let d = definitions(TYPES);
+    let mut xs = app(Term::Const("List.replicate"), vec![nat(65535), int(0)]);
+    for i in 0..64 {
+        xs = changed(xs, i, i + 1);
+    }
+    let read = |t| normalized(&d, seq_get(t, int(63)));
+    assert_eq!(read(xs.clone()), int(64));
+    assert_eq!(read(changed(xs.clone(), 63, 9)), int(9));
+    assert_eq!(read(changed(changed(xs.clone(), 20, 0), 64, 1)), int(64));
+    let over = changed(xs.clone(), 64, 1);
+    let claim = normalized(&d, eq(seq_get(over, int(64)), int(0)));
+    assert!(!matches!(claim, Term::True | Term::False));
+    let wrong = app(
+        Term::Const("Makoto.Seq.update"),
+        vec![xs, int(3), Term::BTrue],
+    );
+    assert!(!matches!(read(wrong), Term::Int(_)));
+}
+
+#[test]
+fn projected_element_guards_check_the_fill_and_every_override() {
+    use crate::term::{and, imp, le, lt};
+    use crate::GoalBinder;
+    let d = definitions("#[derive(Copy)]\nstruct Bytes { buf: [u8;65535] }\nfn main() {}");
+    let c = Carrier::Named {
+        module: "main".into(),
+        name: "Bytes".into(),
+    };
+    let x = Bv::new("x");
+    let i = Bv::new("i");
+    let buf = Term::Proj(Box::new(x.var()), "f_buf".into());
+    let cell = seq_get(buf.clone(), i.var());
+    for (fill, change, expected) in [
+        (0, 255, Term::True),
+        (0, 256, Term::False),
+        (-1, 3, Term::False),
+    ] {
+        let arr = changed(
+            app(Term::Const("List.replicate"), vec![nat(65535), int(fill)]),
+            65534,
+            change,
+        );
+        let val = Term::StructLit(c.clone(), vec![("f_buf".into(), arr)]);
+        for bound in [seq_len(buf.clone()), int(65535), int(65534), int(65536)] {
+            let claim = Term::Forall(
+                i.clone(),
+                Carrier::Int,
+                Box::new(imp(
+                    le(int(0), i.var()),
+                    imp(
+                        lt(i.var(), bound.clone()),
+                        and(le(int(0), cell.clone()), le(cell.clone(), int(255))),
+                    ),
+                )),
+            );
+            let mut goal = Goal {
+                binders: vec![GoalBinder {
+                    bv: x.clone(),
+                    source: String::new(),
+                    carrier: c.clone(),
+                }],
+                hyps: vec![crate::Hyp {
+                    origin: String::new(),
+                    term: eq(x.var(), val.clone()),
+                }],
+                claim,
+            };
+            d.compute(&mut goal);
+            if bound == int(65534) || bound == int(65536) {
+                assert!(!matches!(goal.claim, Term::True | Term::False));
+            } else {
+                assert_eq!(goal.claim, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn cache_discounts_only_shared_integer_list_storage() {
+    use super::V;
+    let fresh = || V::List(Carrier::Int, vec![V::Int(1); 512].into());
+    let xs = fresh();
+    let mut previous = None;
+    let mut room = 515;
+    xs.cache_argument(&mut room, &mut previous).unwrap();
+    xs.clone().cache_argument(&mut room, &mut previous).unwrap();
+    assert_eq!(room, 1);
+    assert!(fresh().cache_argument(&mut room, &mut previous).is_none());
+    assert!(xs.size(&mut 512).is_none());
+}

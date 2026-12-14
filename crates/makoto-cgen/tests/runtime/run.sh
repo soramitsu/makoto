@@ -9,6 +9,7 @@
 #
 # Environment: MAKOTO_OPENSSL_PREFIX (default /opt/homebrew/opt/openssl@3 on macOS, /usr
 # elsewhere) holds include/ and lib/libssl.a, lib/libcrypto.a. CC (default clang).
+# Optional MAKOTO_BLST_PREFIX holds include/blst{,_aux}.h and lib/libblst.a for BLS.
 # Tests bind loopback ports only (port 0) and start no processes that outlive them.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -30,7 +31,19 @@ esac
 warn=(-std=c11 -Wall -Wextra -Werror -Wshadow -fwrapv -fno-strict-aliasing -g)
 runtime=("$src/rt_sched.c" "$src/host_io.c" "$src/host_net.c")
 ssl=(-I"$openssl/include")
-ssl_libs=("$openssl/lib/libssl.a" "$openssl/lib/libcrypto.a")
+contract_flags=(-DMK_OPENSSL -DMK_TLS -DMK_RT_TESTING "${ssl[@]}")
+contract_libs=("$openssl/lib/libssl.a" "$openssl/lib/libcrypto.a")
+if [ -n "${MAKOTO_BLST_PREFIX:-}" ]; then
+    blst=$MAKOTO_BLST_PREFIX
+    for file in include/blst.h include/blst_aux.h lib/libblst.a; do
+        [ -f "$blst/$file" ] || { echo "missing MAKOTO_BLST_PREFIX file: $blst/$file" >&2; exit 2; }
+    done
+    contract_flags+=(-DMK_BLS -I"$blst/include")
+    contract_libs+=("$blst/lib/libblst.a")
+    echo "BLS enabled with $blst"
+else
+    echo "BLS skipped: set MAKOTO_BLST_PREFIX to enable blst checks"
+fi
 threads=()
 [ "$host" = linux ] && threads=(-pthread -ldl)
 
@@ -81,6 +94,8 @@ contract_sources=("$src/rt_sched.c" "$src/host_io.c" "$src/host_net.c" "$src/hos
 for variant in plain asan tsan; do
     exe=$(build snapshot "$native" "$variant" "${runtime[@]}" "$here/env_snapshot.c")
     run "snapshot-$variant" 120 "$exe"
+    exe=$(build world "$native" "$variant" "${runtime[@]}" "$here/world_inputs.c")
+    run "world-$variant" 120 "$exe"
     exe=$(build sched "$native" "$variant" "${sched_sources[@]}")
     stack=256
     [ "$variant" != plain ] && stack=1024
@@ -92,8 +107,8 @@ for variant in plain asan tsan; do
     [ $rc -eq 42 ] || { echo "FAIL sched-$variant-exit-code: $rc"; exit 1; }
     echo "pass sched-$variant-exit-code"
 
-    exe=$(build contracts "$native" "$variant" -DMK_OPENSSL -DMK_TLS -DMK_RT_TESTING "${ssl[@]}" \
-          "${contract_sources[@]}" "${ssl_libs[@]}")
+    exe=$(build contracts "$native" "$variant" "${contract_flags[@]}" \
+          "${contract_sources[@]}" "${contract_libs[@]}")
     # Generous limits: the suite is I/O-bound and sanitizers slow it several times over.
     run "contracts-$variant-thread" 5400 "$exe" thread
     run "contracts-$variant-tasks" 5400 "$exe" tasks

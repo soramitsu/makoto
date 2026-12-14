@@ -11,6 +11,71 @@ The qualification target is a **particular linked Darwin ARM64 Mach-O image** an
 | Progress and normal returns | The progress driver checks finite execution for linked scalar, SHA, CRC and UTF-8 routines and records which Core entries still need full termination proofs. A separate checker proves preservation of saved stack canaries and takes each epilogue through its normal branch under the Darwin ABI. [Entry progress](../formal/native/release/library_progress.py) · [Stack guards](../formal/native/release/guard_package.py) |
 | Timed executable | The benchmark executable is a separately linked input. The verifier checks the specialized String frame encoder, preflight, prefix writes and hardware CRC on that executable and binds the result to its image and timing log. Library entry evidence alone cannot identify those instructions. [Benchmark verifier](../formal/native/release/benchmark.py) · [Reproduction commands](../formal/native/README.md) |
 
+## NiuePay reconciliation benchmark
+
+The [batch audit](../formal/native/reconciliation/README.md) targets the
+retained benchmark executable. On the `7f2d9dfc` Darwin ARM64 build, the
+182 instructions of `record_batch` lift to ten entry paths and 47 paths
+from a loop head. The [entry and iteration proofs](../formal/native/reconciliation/Linked.lean.in)
+establish the two local equations used by [loop induction](../formal/native/reconciliation/Batch.lean).
+The [amount proof](../formal/native/reconciliation/Totals.lean) covers all
+seven totals, including both spill slots on a late overflow. The
+[chunk theorem](../formal/native/reconciliation/Chunks.lean) composes
+successive calls with the same accumulators, including the million-row
+partition. The [Rust adapter](../formal/native/reconciliation/wrapper.py)
+checks 77 instructions with ten rejecting paths and one call path. The
+[timed closure](../formal/native/reconciliation/driver.py) checks 281
+more instructions, recovering the 16 constant ranges and both assertions
+at each site. The [normal-return theorem](../formal/native/reconciliation/Timed.lean.in)
+uses these ranges and the checked results of the wrapper calls.
+
+The [instruction decoder](../formal/native/reconciliation/Decode.lean) and
+[interpreter](../formal/native/reconciliation/Machine.lean) independently
+reduce the linked words in Lean. The [wrapping variant](../formal/native/reconciliation/CarryExecution.lean.in)
+has 179 linked instructions, 40 branch destinations, ten entry paths and
+22 loop paths. Its 128-byte frame uses three spilled limbs and a spilled
+column pointer. The [joint proof](../formal/native/reconciliation/Bridge.lean)
+compares the two machines with their respective Core interpretations.
+The [audit commands](../formal/native/reconciliation/README.md#comparing-the-two-releases)
+also compare the decoded operands with LLVM.
+
+The [payment variant](../formal/native/reconciliation/README.md#payment-validation-and-column-bytes)
+has 187 linked words, 39 branches, ten entry paths and 20 iteration paths.
+Its 112-byte frame spills the last two payment limbs. The [byte-backed
+machine](../formal/native/reconciliation/ByteBatch.lean) reads the eight
+input columns inside an accepted wrapper range. Under initialization,
+alignment, nonwrapping and separation assumptions it agrees with the row
+machine. The [composition](../formal/native/reconciliation/PayBridge.lean)
+covers one call with local writes, plus 16 successful calls on stable
+columns. Byte addresses for all descriptors, spills and output values
+throughout execution still need a full machine-level memory proof.
+
+The [batch capacity variant](../formal/native/reconciliation/README.md#batch-capacity)
+adds a second loop to that implementation. Its 290 linked words contain
+69 branch destinations counted by site. The selector reaches instruction
+68 or 130, or handles a bad shape or empty batch. In the 112-byte frame
+the two heads use different registers and spill locations. The
+[iteration interpreter](../formal/native/reconciliation/RoomIteration.lean.in)
+checks 13 fast paths and 20 checked paths. The [execution proof](../formal/native/reconciliation/RoomExecution.lean)
+ties the capacity assumption at each reached fast head to the initial
+test and previous rows. At the shared epilogue, [six paired stores](../formal/native/reconciliation/RoomWriteback.lean)
+write a little-endian 96-byte record, including the spilled low word.
+The [return trace](../formal/native/reconciliation/RoomTrace.lean) connects
+each returning execution to that store bank or to the direct restore
+for a malformed shape. [Ledger completion](../formal/native/reconciliation/RoomLedger.lean)
+constructs a successful 16-call execution for a million valid rows and
+an initially zero record.
+The input model assumes stable columns separated from the output and
+stack. Descriptors, local slots and registers still use a tagged model.
+
+The audit trusts the binary reader, byte export, Core translator, instruction
+semantics, tagged memory model, Rust adapter and closure lifts, and ABI
+preconditions. Construction of the captured column vectors,
+the surrounding clock and scheduling loop, the assertion handler and
+other targets remain outside the theorem. This is a
+separate unreviewed S0 library rehearsal. It contributes no entries to
+the Norito release inventory.
+
 ## Optimized signed release
 
 Signed Norito `00df9543` generated Core `f578fa16…ba6c79b`. Independent source verification accepted all 2,804 obligations. The loadable optimized library (`25b4ccf4…e268cb`) has 153 Core entries, three compiler-generated routines and 11,288 instructions. [Source release](native-proof-tasks.md#signed-norito-qualification) · [Native release reproduction](../formal/native/README.md#optimized-release-qualification)

@@ -7,6 +7,7 @@
 
 use super::*;
 
+mod alloc_result;
 mod boxed_examples;
 mod collections;
 mod linear;

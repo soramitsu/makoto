@@ -1,0 +1,919 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index b9d8484..fc2393f 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -4,7 +4,8 @@ version = "0.1.0"
+ edition = "2027"
+ 
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ 
+ [library]
+ modules = ["receive_credit", "credit_record", "credit_session", "delegation", "soranet_session", "profile_identity", "profile_bootstrap"]
+@@ -37,3 +38,7 @@ blake3 = { path = "../blake3" }
+ 
+ [capabilities]
+ io = true
++fs = true
++net = true
++rand = true
++time = true
+diff --git a/Kotowari.toml b/Kotowari.toml
+new file mode 100644
+index 0000000..f17ebe4
+--- /dev/null
++++ b/Kotowari.toml
+@@ -0,0 +1,2 @@
++[capabilities]
++allow = ["io", "fs", "net", "rand", "time"]
+diff --git a/README.md b/README.md
+index 132579a..c5240b3 100644
+--- a/README.md
++++ b/README.md
+@@ -14,6 +14,21 @@ The [ML-DSA library](https://github.com/soramitsu/makoto-ml-dsa) verifies the de
+ 
+ The [record cipher](https://github.com/soramitsu/makoto-chacha20poly1305) encrypts the identity exchange and receive-credit records, checks their associated data and authenticates the complete tag before releasing plaintext.
+ 
++## Makoto 0.2 service profile
++
++This candidate uses `makoto-linear/4` and the 0.2 service versions of
++`iroha_config`, `iroha_config_base`, `toml`, `getrandom` and `zeroize`.
++The first argument to `soranet_session::connect`, `credit_session::open`,
++`credit_session::send` and `credit_session::receive` is now an absolute
++`deadline: u64` in milliseconds on the `os_steady_ms` clock. Each stream
++read or write in that call receives the same deadline. The caller closes a
++stream with `os_net_close` before ownership transfers to a channel.
++Temporary files still use the file operations.
++
++The comparisons described below are upstream results. This migration
++uses the 0.2 contract for `os_bls_sign`. Complete proof replay, conformance
++checks and release verification remain open.
++
+ ## Peer lifecycle
+ 
+ 1. Connect to a configured validator and negotiate the `iroha-p2p/1` TLS protocol. Supply the resulting handle and a `soranet_session::SessionConfig` to `soranet_session::connect`. The config selects the network, pins the remote BLS identity and contains the observer's own BLS identity and secret. The client verifies the channel-bound delegation, completes the admission puzzle, authenticates the hybrid X25519/ML-KEM-768 exchange with the delegated ML-DSA-65 key, and verifies the signed peer identity. A successful call fills the caller's `Session`.
+@@ -55,7 +70,7 @@ Fetch the package and its transitive dependencies at the signed revisions record
+ python3 libraries/checkout.py
+ ```
+ 
+-A sibling consumer declares the source dependency and the native I/O capability.
++A sibling consumer declares the source dependency and grants the effects of the linked package.
+ 
+ ```toml
+ [dependencies]
+@@ -63,6 +78,10 @@ iroha_p2p = { path = "../iroha_p2p" }
+ 
+ [capabilities]
+ io = true
++fs = true
++net = true
++rand = true
++time = true
+ ```
+ 
+ ## Conformance
+diff --git a/conformance/check_delegation.py b/conformance/check_delegation.py
+index 06c4be3..44da210 100644
+--- a/conformance/check_delegation.py
++++ b/conformance/check_delegation.py
+@@ -29,12 +29,17 @@ name = "verify_v5"
+ version = "0.1.0"
+ edition = "2027"
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ [dependencies]
+ iroha_p2p = {{path={json.dumps(os.path.relpath(PACKAGE, root))}}}
+ norito = {{path={json.dumps(os.path.relpath(PACKAGE.parent / "norito", root))}}}
+ [capabilities]
++fs = true
+ io = true
++net = true
++rand = true
++time = true
+ '''
+         (root / "Kamotsu.toml").write_text(manifest)
+         src = ["use payload::Layout;", "fn main() -> u8 {"]
+diff --git a/conformance/compare.py b/conformance/compare.py
+index e8de7a4..8d42f05 100644
+--- a/conformance/compare.py
++++ b/conformance/compare.py
+@@ -125,11 +125,16 @@ name = "offer_vectors"
+ version = "0.1.0"
+ edition = "2027"
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ [dependencies]
+ iroha_p2p = {{ path = {relative} }}
+ [capabilities]
++fs = true
+ io = true
++net = true
++rand = true
++time = true
+ ''')
+         source = ["use receive_credit::Offer;", *(code for code, _ in cases), "fn main() -> u8 {"]
+         for i in range(1, len(cases) + 1):
+diff --git a/conformance/credit_peer/Kamotsu.toml b/conformance/credit_peer/Kamotsu.toml
+index 1228727..f6019c9 100644
+--- a/conformance/credit_peer/Kamotsu.toml
++++ b/conformance/credit_peer/Kamotsu.toml
+@@ -4,10 +4,16 @@ version = "0.1.0"
+ edition = "2027"
+ 
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ 
+ [dependencies]
+ iroha_p2p = { path = "../.." }
+ 
+ [capabilities]
++env = true
++fs = true
+ io = true
++net = true
++rand = true
++time = true
+diff --git a/conformance/credit_peer/src/main.mkt b/conformance/credit_peer/src/main.mkt
+index f9e0cbf..e14d2ba 100644
+--- a/conformance/credit_peer/src/main.mkt
++++ b/conformance/credit_peer/src/main.mkt
+@@ -1,6 +1,6 @@
+ // Loopback conformance for the post-identity stream. Rust supplies the peer.
+ fn main() -> u8
+-    uses io
++    uses env, fs, io, net, rand, time
+ {
+     let mut port_text = [0u8; 5];
+     let n = os_arg(1, &mut port_text);
+@@ -130,20 +130,26 @@ fn main() -> u8
+         123,
+         135,
+     ];
+-    let op = credit_session::open(fd, &key, &s, &t, &net, &a, &b);
++    let now = os_steady_ms();
++    if now < 0 {
++        let ignored = os_net_close(fd);
++        return 3;
++    }
++    let deadline = (now as u64) + 5000;
++    let op = credit_session::open(deadline, fd, &key, &s, &t, &net, &a, &b);
+     let mut channel = match op {
+         Some(c) => c,
+         None => {
+-            let ignored = os_close(fd);
++            let ignored = os_net_close(fd);
+             return 3;
+         }
+     };
+     let req = b"request";
+-    let sent = credit_session::send(&mut channel, 4, &req, req.len());
++    let sent = credit_session::send(deadline, &mut channel, 4, &req, req.len());
+     if !sent {
+         return 4;
+     }
+-    let code = receive_and_echo(&mut channel, &mut scratch_bytes(524288));
++    let code = receive_and_echo(deadline, &mut channel, &mut scratch_bytes(524288));
+     let closed = credit_session::close(&mut channel);
+     if code == 0 && !closed {
+         return 8;
+@@ -151,10 +157,10 @@ fn main() -> u8
+     code
+ }
+ 
+-fn receive_and_echo(channel: &mut credit_session::Channel, bytes: &mut [u8]) -> u8
+-    uses io
++fn receive_and_echo(deadline: u64, channel: &mut credit_session::Channel, bytes: &mut [u8]) -> u8
++    uses fs, io, net, rand, time
+ {
+-    let read = credit_session::receive(&mut channel, &mut bytes);
++    let read = credit_session::receive(deadline, &mut channel, &mut bytes);
+     let item = match read {
+         Some(v) => v,
+         None => {
+@@ -173,11 +179,11 @@ fn receive_and_echo(channel: &mut credit_session::Channel, bytes: &mut [u8]) ->
+         }
+         at += 1;
+     }
+-    let echoed = credit_session::send(&mut channel, 4, &bytes, item.used);
++    let echoed = credit_session::send(deadline, &mut channel, 4, &bytes, item.used);
+     if !echoed {
+         return 8;
+     }
+-    let ack = credit_session::receive(&mut channel, &mut bytes);
++    let ack = credit_session::receive(deadline, &mut channel, &mut bytes);
+     match ack {
+         Some(d) => { if d.class == 4 && d.used == 1 && bytes[0] == 33 { 0 } else { 9 } }
+         None => 9,
+diff --git a/conformance/profile/compare.py b/conformance/profile/compare.py
+index 5bd30ec..d21a57a 100644
+--- a/conformance/profile/compare.py
++++ b/conformance/profile/compare.py
+@@ -22,7 +22,7 @@ def build(root, p2p, deps, kamotsu):
+     shutil.copy(HERE/"driver.mkt", root/"src/main.mkt")
+     libs = ["iroha_p2p", "iroha_config_base", "norito"]
+     dependencies = "".join(f"{lib}={{path={json.dumps(os.path.relpath(PACKAGE.parent/lib, root))}}}\n" for lib in libs)
+-    (root/"Kamotsu.toml").write_text('[package]\nname="public_profile"\nversion="0.1.0"\nedition="2027"\n[toolchain]\nmakoto="0.1.0"\n[capabilities]\nio=true\n[dependencies]\n' + dependencies)
++    (root/"Kamotsu.toml").write_text('[package]\nname="public_profile"\nversion="0.1.0"\nedition="2027"\n[toolchain]\nmakoto = "0.2.0"\nproof_profile = "makoto-linear/4"\n[capabilities]\nenv = true\nfs = true\nio = true\nnet = true\nrand = true\ntime = true\n[dependencies]\n' + dependencies)
+     subprocess.run([kamotsu,"--package",root,"build"], check=True)
+     return rust,root/"target/debug/public_profile"
+ 
+diff --git a/conformance/profile/driver.mkt b/conformance/profile/driver.mkt
+index 4e875f8..cdded1c 100644
+--- a/conformance/profile/driver.mkt
++++ b/conformance/profile/driver.mkt
+@@ -1,5 +1,5 @@
+ fn load(arg: usize, out: &mut [u8]) -> Option<usize>
+-    uses io
++    uses env, fs
+ {
+     let mut path = [0u8; 1024];
+     let n = os_arg(arg, &mut path);
+@@ -43,7 +43,7 @@ fn hash(data: &[u8], at: usize) -> [u8; 32] {
+     h
+ }
+ fn main() -> u8
+-    uses io
++    uses env, fs, io
+ {
+     let mut addr = [0u8; 300];
+     let n = os_arg(1, &mut addr);
+diff --git a/conformance/profile/stock.py b/conformance/profile/stock.py
+index f43e018..2b92f30 100644
+--- a/conformance/profile/stock.py
++++ b/conformance/profile/stock.py
+@@ -36,7 +36,7 @@ def native(work,kamotsu):
+     dependencies="".join(f"{lib}={{path={json.dumps(os.path.relpath(PACKAGE.parent/lib,work))}}}\n" for lib in libs)
+     (work/"src").mkdir()
+     shutil.copy(HERE/"stock_driver.mkt",work/"src/main.mkt")
+-    (work/"Kamotsu.toml").write_text('[package]\nname="stock_profile"\nversion="0.1.0"\nedition="2027"\n[toolchain]\nmakoto="0.1.0"\n[capabilities]\nio=true\n[dependencies]\n'+dependencies)
++    (work/"Kamotsu.toml").write_text('[package]\nname="stock_profile"\nversion="0.1.0"\nedition="2027"\n[toolchain]\nmakoto = "0.2.0"\nproof_profile = "makoto-linear/4"\n[capabilities]\nenv = true\nfs = true\nio = true\nnet = true\nrand = true\ntime = true\n[dependencies]\n'+dependencies)
+     subprocess.run([kamotsu,"--package",work,"build"],check=True)
+     return work/"target/debug/stock_profile"
+ 
+diff --git a/conformance/profile/stock_driver.mkt b/conformance/profile/stock_driver.mkt
+index 7024ea2..51dfb40 100644
+--- a/conformance/profile/stock_driver.mkt
++++ b/conformance/profile/stock_driver.mkt
+@@ -1,5 +1,5 @@
+ fn load(arg: usize, out: &mut [u8]) -> Option<usize>
+-    uses io
++    uses env, fs
+ {
+     let mut path = [0u8; 1024];
+     let n = os_arg(arg, &mut path);
+@@ -44,7 +44,7 @@ fn hash(data: &[u8], at: usize) -> [u8; 32] {
+ }
+ 
+ fn check(wire: &mut [u8]) -> u8
+-    uses io
++    uses env, fs, io
+ {
+     let loaded = load(1, &mut wire);
+     let n = match loaded {
+@@ -179,7 +179,7 @@ fn check(wire: &mut [u8]) -> u8
+     0
+ }
+ fn main() -> u8
+-    uses io
++    uses env, fs, io
+ {
+     let status = check(&mut scratch_bytes(8388608));
+     status
+diff --git a/src/credit_session.mkt b/src/credit_session.mkt
+index 074c5f9..882f5b4 100644
+--- a/src/credit_session.mkt
++++ b/src/credit_session.mkt
+@@ -39,8 +39,8 @@ const POOL_ID: [u8; 32] = [
+     223,
+ ];
+ 
+-fn write_all(fd: i64, bytes: &[u8], used: usize) -> bool
+-    uses io
++fn spool_write(fd: i64, bytes: &[u8], used: usize) -> bool
++    uses fs
+ {
+     if used > bytes.len() {
+         return false;
+@@ -58,8 +58,8 @@ fn write_all(fd: i64, bytes: &[u8], used: usize) -> bool
+     }
+     true
+ }
+-fn read_all(fd: i64, bytes: &mut [u8], used: usize) -> bool
+-    uses io
++fn write_all(deadline: u64, fd: i64, bytes: &[u8], used: usize) -> bool
++    uses net
+ {
+     if used > bytes.len() {
+         return false;
+@@ -69,7 +69,26 @@ fn read_all(fd: i64, bytes: &mut [u8], used: usize) -> bool
+         invariant at <= used
+         decreases used - at
+     {
+-        let n = os_read(fd, &mut bytes, at, used - at);
++        let n = os_send(fd, &bytes, at, used - at, deadline);
++        if n <= 0 || n as usize > used - at {
++            return false;
++        }
++        at += n as usize;
++    }
++    true
++}
++fn read_all(deadline: u64, fd: i64, bytes: &mut [u8], used: usize) -> bool
++    uses net
++{
++    if used > bytes.len() {
++        return false;
++    }
++    let mut at: usize = 0;
++    while at < used
++        invariant at <= used
++        decreases used - at
++    {
++        let n = os_recv(fd, &mut bytes, at, used - at, deadline);
+         if n <= 0 || n as usize > used - at {
+             return false;
+         }
+@@ -98,19 +117,20 @@ fn aad(bytes: &[u8; 97]) -> [u8; 132] {
+     }
+     out
+ }
+-fn write_record(fd: i64, key: &[u8; 32], header: &Header, plain: &[u8], used: usize) -> bool
+-    uses io
++fn write_record(deadline: u64, fd: i64, key: &[u8; 32], header: &Header, plain: &[u8], used: usize) -> bool
++    uses io, net, rand
+ {
+     if used == 0 {
+         let mut sealed = [0u8; 16];
+-        let ok = seal_and_write(fd, &key, &header, &plain, used, &mut sealed);
++        let ok = seal_and_write(deadline, fd, &key, &header, &plain, used, &mut sealed);
+         return ok;
+     }
+-    let ok = seal_and_write(fd, &key, &header, &plain, used, &mut scratch_bytes(SEALED));
++    let ok = seal_and_write(deadline, fd, &key, &header, &plain, used, &mut scratch_bytes(SEALED));
+     ok
+ }
+ 
+ fn seal_and_write(
++    deadline: u64,
+     fd: i64,
+     key: &[u8; 32],
+     header: &Header,
+@@ -118,7 +138,7 @@ fn seal_and_write(
+     used: usize,
+     sealed: &mut [u8],
+ ) -> bool
+-    uses io
++    uses net, rand
+ {
+     if used > LIMIT
+         || used > plain.len()
+@@ -150,10 +170,10 @@ fn seal_and_write(
+     if size != Some(sealed_len) {
+         return false;
+     }
+-    write_all(fd, &prefix, 4)
+-        && write_all(fd, &bytes, 97)
+-        && write_all(fd, &nonce, 12)
+-        && write_all(fd, &sealed, sealed_len)
++    write_all(deadline, fd, &prefix, 4)
++        && write_all(deadline, fd, &bytes, 97)
++        && write_all(deadline, fd, &nonce, 12)
++        && write_all(deadline, fd, &sealed, sealed_len)
+ }
+ 
+ fn local_offer() -> receive_credit::Offer {
+@@ -191,8 +211,8 @@ fn offer_length_prefix_covers_nonce_and_tag() {
+     assert overflow == None;
+ }
+ 
+-fn write_offer(fd: i64, key: &[u8; 32], ad: &[u8], offer: &[u8; 304]) -> bool
+-    uses io
++fn write_offer(deadline: u64, fd: i64, key: &[u8; 32], ad: &[u8], offer: &[u8; 304]) -> bool
++    uses net, rand
+ {
+     let mut nonce = [0u8; 12];
+     let r = getrandom::fill(&mut nonce);
+@@ -208,26 +228,26 @@ fn write_offer(fd: i64, key: &[u8; 32], ad: &[u8], offer: &[u8; 304]) -> bool
+         }
+     };
+     n == Some(320usize)
+-        && write_all(fd, &prefix, 4)
+-        && write_all(fd, &nonce, 12)
+-        && write_all(fd, &sealed, 320)
++        && write_all(deadline, fd, &prefix, 4)
++        && write_all(deadline, fd, &nonce, 12)
++        && write_all(deadline, fd, &sealed, 320)
+ }
+-fn read_offer(fd: i64, key: &[u8; 32], ad: &[u8], offer: &mut [u8; 304]) -> bool
+-    uses io
++fn read_offer(deadline: u64, fd: i64, key: &[u8; 32], ad: &[u8], offer: &mut [u8; 304]) -> bool
++    uses net
+ {
+     let mut prefix = [0u8; 4];
+-    let read = read_all(fd, &mut prefix, 4);
++    let read = read_all(deadline, fd, &mut prefix, 4);
+     let expected = offer_prefix(offer.len());
+     if !read || expected != Some(prefix) {
+         return false;
+     }
+     let mut nonce = [0u8; 12];
+     let mut sealed = [0u8; 320];
+-    let read = read_all(fd, &mut nonce, 12);
++    let read = read_all(deadline, fd, &mut nonce, 12);
+     if !read {
+         return false;
+     }
+-    let read = read_all(fd, &mut sealed, 320);
++    let read = read_all(deadline, fd, &mut sealed, 320);
+     if !read {
+         return false;
+     }
+@@ -236,6 +256,7 @@ fn read_offer(fd: i64, key: &[u8; 32], ad: &[u8], offer: &mut [u8; 304]) -> bool
+ }
+ 
+ pub fn open(
++    deadline: u64,
+     stream: i64,
+     key: &[u8; 32],
+     session_binding: &[u8; 32],
+@@ -268,7 +289,7 @@ pub fn open(
+         &own,
+         false,
+     );
+-    if n != Some(465usize) || !write_offer(stream, &key, &ad, &bytes) {
++    if n != Some(465usize) || !write_offer(deadline, stream, &key, &ad, &bytes) {
+         return None;
+     }
+     let n = credit_record::authority(
+@@ -285,7 +306,7 @@ pub fn open(
+         return None;
+     }
+     let mut peer_bytes = [0u8; 304];
+-    let ok = read_offer(stream, &key, &ad, &mut peer_bytes);
++    let ok = read_offer(deadline, stream, &key, &ad, &mut peer_bytes);
+     if !ok {
+         return None;
+     }
+@@ -383,11 +404,11 @@ pub fn close(channel: &mut Channel) -> bool {
+     if fd < 0 {
+         return true;
+     }
+-    let result_code = os_close(fd);
++    let result_code = os_net_close(fd);
+     result_code == 0
+ }
+ 
+-pub fn send(channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool {
++pub fn send(deadline: u64, channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool {
+     if channel.stream < 0
+         || class >= 6
+         || used == 0
+@@ -405,14 +426,14 @@ pub fn send(channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool
+         plaintext: used as u64,
+     };
+     let empty = [0u8; 1];
+-    if !write_record(channel.stream, &channel.key, &header, &empty, 0) {
++    if !write_record(deadline, channel.stream, &channel.key, &header, &empty, 0) {
+         let ignored = close(&mut channel);
+         return false;
+     }
+     if used > channel.pending.len() {
+         let file = os_tempfile();
+         channel.pending_file = file;
+-        if file < 0 || !write_all(file, &plain, used) {
++        if file < 0 || !spool_write(file, &plain, used) {
+             let closed = close(&mut channel);
+             return false;
+         }
+@@ -455,8 +476,8 @@ fn accepts(channel: &Channel, h: &Header) -> bool {
+     if h.kind == 0 { channel.granted[i] == 0 } else { channel.granted[i] == h.plaintext }
+ }
+ 
+-fn send_spool(channel: &Channel, header: &Header, plain: &mut [u8]) -> bool
+-    uses io
++fn send_spool(deadline: u64, channel: &Channel, header: &Header, plain: &mut [u8]) -> bool
++    uses io, fs, net, rand
+ {
+     let used = channel.pending_len;
+     if used > plain.len() {
+@@ -473,11 +494,11 @@ fn send_spool(channel: &Channel, header: &Header, plain: &mut [u8]) -> bool
+         }
+         at += n as usize;
+     }
+-    write_record(channel.stream, &channel.key, &header, &plain, used)
++    write_record(deadline, channel.stream, &channel.key, &header, &plain, used)
+ }
+ 
+-fn on_control(channel: &mut Channel, h: &Header) -> bool
+-    uses io
++fn on_control(deadline: u64, channel: &mut Channel, h: &Header) -> bool
++    uses io, fs, net, rand, time
+ {
+     let i = h.class as usize;
+     let empty = [0u8; 1];
+@@ -494,7 +515,7 @@ fn on_control(channel: &mut Channel, h: &Header) -> bool
+         }
+         reply.kind = 2;
+         if channel.pending_file >= 0 {
+-            let sent = send_spool(&channel, &reply, &mut scratch_bytes(LIMIT));
++            let sent = send_spool(deadline, &channel, &reply, &mut scratch_bytes(LIMIT));
+             if !sent {
+                 return false;
+             }
+@@ -505,6 +526,7 @@ fn on_control(channel: &mut Channel, h: &Header) -> bool
+             }
+         } else {
+             if !write_record(
++                deadline,
+                 channel.stream,
+                 &channel.key,
+                 &reply,
+@@ -546,10 +568,11 @@ fn on_control(channel: &mut Channel, h: &Header) -> bool
+     } else {
+         channel.granted[i] = h.plaintext;
+     }
+-    write_record(channel.stream, &channel.key, &reply, &empty, 0)
++    write_record(deadline, channel.stream, &channel.key, &reply, &empty, 0)
+ }
+ 
+ fn open_record(
++    deadline: u64,
+     fd: i64,
+     key: &[u8; 32],
+     ad: &[u8; 132],
+@@ -557,7 +580,7 @@ fn open_record(
+     sealed: &mut [u8],
+     out: &mut [u8],
+ ) -> bool
+-    uses io
++    uses net
+ {
+     if used > LIMIT || used > out.len() {
+         return false;
+@@ -570,11 +593,11 @@ fn open_record(
+         }
+     };
+     let mut nonce = [0u8; 12];
+-    let read = read_all(fd, &mut nonce, 12);
++    let read = read_all(deadline, fd, &mut nonce, 12);
+     if !read {
+         return false;
+     }
+-    let read = read_all(fd, &mut sealed, sealed_len);
++    let read = read_all(deadline, fd, &mut sealed, sealed_len);
+     if !read {
+         return false;
+     }
+@@ -582,16 +605,16 @@ fn open_record(
+     n == Some(used)
+ }
+ 
+-fn next_record(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
+-    uses io
++fn next_record(deadline: u64, channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
++    uses io, fs, net, rand, time
+ {
+     let mut prefix = [0u8; 4];
+-    let read = read_all(channel.stream, &mut prefix, 4);
++    let read = read_all(deadline, channel.stream, &mut prefix, 4);
+     if !read || prefix != [0u8, 0, 0, 97] {
+         return None;
+     }
+     let mut bytes = [0u8; 97];
+-    let read = read_all(channel.stream, &mut bytes, 97);
++    let read = read_all(deadline, channel.stream, &mut bytes, 97);
+     if !read {
+         return None;
+     }
+@@ -611,12 +634,13 @@ fn next_record(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
+     let ad = aad(&bytes);
+     if used == 0 {
+         let mut tag = [0u8; 16];
+-        let valid = open_record(channel.stream, &channel.key, &ad, used, &mut tag, &mut out);
++        let valid = open_record(deadline, channel.stream, &channel.key, &ad, used, &mut tag, &mut out);
+         if !valid {
+             return None;
+         }
+     } else {
+         let valid = open_record(
++            deadline,
+             channel.stream,
+             &channel.key,
+             &ad,
+@@ -634,11 +658,11 @@ fn next_record(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
+         channel.next_in[i] += 1;
+         return Some(Delivery { class: h.class, used: used });
+     }
+-    let ok = on_control(&mut channel, &h);
++    let ok = on_control(deadline, &mut channel, &h);
+     if ok { Some(Delivery { class: h.class, used: 0 }) } else { None }
+ }
+ 
+-pub fn receive(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery> {
++pub fn receive(deadline: u64, channel: &mut Channel, out: &mut [u8]) -> Option<Delivery> {
+     // At most six outstanding inbound requests and one outgoing request.
+     // A control-only flood must not hold the application indefinitely.
+     let mut controls: usize = 0;
+@@ -646,7 +670,7 @@ pub fn receive(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery> {
+         invariant controls <= 128
+         decreases 128 - controls
+     {
+-        let record = next_record(&mut channel, &mut out);
++        let record = next_record(deadline, &mut channel, &mut out);
+         match record {
+             Some(d) => {
+                 if d.used > 0 {
+diff --git a/src/credit_session.spec.mkt b/src/credit_session.spec.mkt
+index b365eea..02e58cd 100644
+--- a/src/credit_session.spec.mkt
++++ b/src/credit_session.spec.mkt
+@@ -27,6 +27,7 @@ pub struct Delivery {
+ 
+ /// Exchange canonical geometry on an already authenticated transport. On success the channel owns the stream.
+ pub fn open(
++    deadline: u64,
+     stream: i64,
+     key: &[u8; 32],
+     session_binding: &[u8; 32],
+@@ -35,19 +36,19 @@ pub fn open(
+     local_bls: &[u8; 48],
+     remote_bls: &[u8; 48],
+ ) -> Option<Channel>
+-    uses io;
++    uses net, rand, time;
+ 
+ /// Queue the exact plaintext and send its Request. Processing the authenticated Grant writes the Data.
+-pub fn send(channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool
+-    uses io;
++pub fn send(deadline: u64, channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool
++    uses io, fs, net, rand;
+ 
+ /// Serve both directions' credit/control traffic until the next authenticated application payload.
+-pub fn receive(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
+-    uses io;
++pub fn receive(deadline: u64, channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
++    uses io, fs, net, rand, time;
+ 
+ /// End the authenticated reader tenure and drop its local reservations.
+ pub fn close(channel: &mut Channel) -> bool
+-    uses io;
++    uses fs, net;
+ 
+ /// Closed placeholder for offline replay before opening a peer session.
+ pub fn inactive() -> Channel;
+diff --git a/src/soranet_session.mkt b/src/soranet_session.mkt
+index 193f5d4..74af097 100644
+--- a/src/soranet_session.mkt
++++ b/src/soranet_session.mkt
+@@ -113,8 +113,8 @@ fn expand_one(prk: &[u8; 32], label: &[u8]) -> [u8; 32] {
+     sha3::update(&mut h, &counter);
+     hmac_end(&prk, &h)
+ }
+-fn tx(fd: i64, b: &[u8], used: usize) -> bool
+-    uses io
++fn tx(deadline: u64, fd: i64, b: &[u8], used: usize) -> bool
++    uses net
+ {
+     if used > b.len() {
+         return false;
+@@ -123,7 +123,7 @@ fn tx(fd: i64, b: &[u8], used: usize) -> bool
+     while p < used
+         decreases used - p
+     {
+-        let n = os_write(fd, &b, p, used - p);
++        let n = os_send(fd, &b, p, used - p, deadline);
+         if n <= 0 || n as usize > used - p {
+             return false;
+         }
+@@ -131,8 +131,8 @@ fn tx(fd: i64, b: &[u8], used: usize) -> bool
+     }
+     true
+ }
+-fn rx(fd: i64, b: &mut [u8], used: usize) -> bool
+-    uses io
++fn rx(deadline: u64, fd: i64, b: &mut [u8], used: usize) -> bool
++    uses net
+ {
+     if used > b.len() {
+         return false;
+@@ -141,7 +141,7 @@ fn rx(fd: i64, b: &mut [u8], used: usize) -> bool
+     while p < used
+         decreases used - p
+     {
+-        let n = os_read(fd, &mut b, p, used - p);
++        let n = os_recv(fd, &mut b, p, used - p, deadline);
+         if n <= 0 || n as usize > used - p {
+             return false;
+         }
+@@ -149,28 +149,28 @@ fn rx(fd: i64, b: &mut [u8], used: usize) -> bool
+     }
+     true
+ }
+-fn send_frame(fd: i64, b: &[u8], used: usize) -> bool
+-    uses io
++fn send_frame(deadline: u64, fd: i64, b: &[u8], used: usize) -> bool
++    uses net
+ {
+     if used > 65535 || used > b.len() {
+         return false;
+     }
+     let prefix = [(used >> 8) as u8, (used & 255) as u8];
+-    if !tx(fd, &prefix, 2) {
++    if !tx(deadline, fd, &prefix, 2) {
+         return false;
+     }
+-    tx(fd, &b, used)
++    tx(deadline, fd, &b, used)
+ }
+-fn read_frame(fd: i64, b: &mut [u8]) -> usize
+-    uses io
++fn read_frame(deadline: u64, fd: i64, b: &mut [u8]) -> usize
++    uses net
+ {
+     let mut prefix = [0u8; 2];
+-    let ok = rx(fd, &mut prefix, 2);
++    let ok = rx(deadline, fd, &mut prefix, 2);
+     if !ok {
+         return 0;
+     }
+     let n = length16(&prefix, 0);
+-    let got = rx(fd, &mut b, n);
++    let got = rx(deadline, fd, &mut b, n);
+     if !got {
+         return 0;
+     }
+@@ -348,7 +348,7 @@ fn nonconstant(b: &[u8]) -> bool {
+     false
+ }
+ fn client_init(c: &mut Client) -> bool
+-    uses io
++    uses rand
+ {
+     let r0 = getrandom::fill(&mut c.nonce);
+     let r1 = getrandom::fill(&mut c.ephemeral);
+@@ -411,24 +411,24 @@ fn admission(c: &Client, v: &Verified) -> [u8; 32] {
+     let domain = b"iroha:p2p:soranet-admission:v5|";
+     marked(&domain, &joined, 64)
+ }
+-fn ticket(fd: i64, c: &Client, v: &Verified, config: &SessionConfig) -> bool
+-    uses io
++fn ticket(deadline: u64, fd: i64, c: &Client, v: &Verified, config: &SessionConfig) -> bool
++    uses io, net, rand, time
+ {
+     let mut empty = [0u8;0];
+     if config.puzzle_memory == 4096 {
+-        let sent = ticket_work(fd, &c, &v, &config, &mut scratch_bytes(4194304), &mut empty);
++        let sent = ticket_work(deadline, fd, &c, &v, &config, &mut scratch_bytes(4194304), &mut empty);
+         return sent;
+     }
+     if config.puzzle_memory <= 65536 {
+-        let sent = ticket_work(fd, &c, &v, &config, &mut scratch_bytes(67108864), &mut empty);
++        let sent = ticket_work(deadline, fd, &c, &v, &config, &mut scratch_bytes(67108864), &mut empty);
+         return sent;
+     }
+-    ticket_work(fd, &c, &v, &config, &mut scratch_bytes(67108864), &mut scratch_bytes(67108864))
++    ticket_work(deadline, fd, &c, &v, &config, &mut scratch_bytes(67108864), &mut scratch_bytes(67108864))
+ }
+ 
+ // Retain the puzzle workspace for all ticket attempts on this connection.
+-fn ticket_work(fd: i64, c: &Client, v: &Verified, config: &SessionConfig, first: &mut [u8], second: &mut [u8]) -> bool
+-    uses io
++fn ticket_work(deadline: u64, fd: i64, c: &Client, v: &Verified, config: &SessionConfig, first: &mut [u8], second: &mut [u8]) -> bool
++    uses net, rand, time
+ {
+     let tr = admission(&c, &v);
+     let desc = DEFAULT_DESCRIPTOR_COMMIT;
+@@ -521,7 +521,7 @@ fn ticket_work(fd: i64, c: &Client, v: &Verified, config: &SessionConfig, first:
+         if valid && exp > solved as u64 + config.min_ticket_ttl as u64 {
+             let n = put(&mut ticket_bytes, 2, &expiry, 0, 8);
+             let n = put(&mut ticket_bytes, 42, &sol, 0, 32);
+-            return send_frame(fd, &ticket_bytes, 74);
++            return send_frame(deadline, fd, &ticket_bytes, 74);
+         }
+         tries += 1;
+     }
+@@ -533,11 +533,11 @@ fn relay_ciphertext(msg: &[u8], kem: &mut [u8; 1088]) -> bool {
+     used == 1088 && soranet_kem::ciphertext(1, &kem, used)
+ }
+ 
+-fn relay_key(fd: i64, c: &Client, v: &Verified) -> Option<[u8; 32]>
+-    uses io
++fn relay_key(deadline: u64, fd: i64, c: &Client, v: &Verified) -> Option<[u8; 32]>
++    uses net
+ {
+     let mut msg = [0u8; 5120];
+-    let size = read_frame(fd, &mut msg);
++    let size = read_frame(deadline, fd, &mut msg);
+     if size != 5120 || msg[0] != 18 {
+         return None;
+     }
+@@ -713,8 +713,8 @@ fn signed_identity(
+     let p = key_vec(&mut out, p, &key);
+     put(&mut out, p, &tail, 0, used)
+ }
+-fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> bool
+-    uses io
++fn identities(deadline: u64, fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> bool
++    uses net, rand
+ {
+     if config.local_tail_len == 0
+         || config.local_tail_len > 2048
+@@ -761,10 +761,10 @@ fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> boo
+     let mut wire = [0u8; 2400];
+     let n = put(&mut wire, 0, &nonce, 0, 12);
+     let n = put(&mut wire, n, &body, 0, p + 16);
+-    if !send_frame(fd, &wire, n) {
++    if !send_frame(deadline, fd, &wire, n) {
+         return false;
+     }
+-    let n = read_frame(fd, &mut wire);
++    let n = read_frame(deadline, fd, &mut wire);
+     if n < 28 || n > 2380 {
+         return false;
+     }
+@@ -803,14 +803,14 @@ fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> boo
+     bls_min_pk::verify_prefix(&config.peer, &signed, sl, &sig, &dst, &aug)
+ }
+ 
+-fn negotiate(fd: i64, c: &mut Client, v: &Verified, config: &SessionConfig) -> Option<[u8; 32]>
+-    uses io
++fn negotiate(deadline: u64, fd: i64, c: &mut Client, v: &Verified, config: &SessionConfig) -> Option<[u8; 32]>
++    uses io, net, rand, time
+ {
+     let ok = client_init(&mut c);
+-    if !ok || !ticket(fd, &c, &v, &config) || !send_frame(fd, &c.hello, 2048) {
++    if !ok || !ticket(deadline, fd, &c, &v, &config) || !send_frame(deadline, fd, &c.hello, 2048) {
+         return None;
+     }
+-    relay_key(fd, &c, &v)
++    relay_key(deadline, fd, &c, &v)
+ }
+ 
+ pub fn valid_admission(config: &SessionConfig) -> bool {
+@@ -822,7 +822,7 @@ pub fn valid_admission(config: &SessionConfig) -> bool {
+         && config.search_seconds > 0
+ }
+ 
+-pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
++pub fn connect(deadline: u64, fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
+     if !valid_admission(&config) {
+         return false;
+     }
+@@ -844,16 +844,16 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
+             return false;
+         }
+     };
+-    if !tx(fd, &header, 70) {
++    if !tx(deadline, fd, &header, 70) {
+         return false;
+     }
+     let mut ack = [0u8; 5];
+-    let got = rx(fd, &mut ack, 5);
++    let got = rx(deadline, fd, &mut ack, 5);
+     if !got || !same(&header, 0, &ack, 5) {
+         return false;
+     }
+     let mut framebytes = [0u8; 4525];
+-    let used = read_frame(fd, &mut framebytes);
++    let used = read_frame(deadline, fd, &mut framebytes);
+     let v = match delegation::verify(
+         &framebytes,
+         used,
+@@ -874,7 +874,7 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
+         kem: [0u8; 64],
+         hello: [0u8; 2048],
+     };
+-    let derived = negotiate(fd, &mut c, &v, &config);
++    let derived = negotiate(deadline, fd, &mut c, &v, &config);
+     let wiped = zeroize::bytes(&mut c.ephemeral);
+     let wiped = zeroize::bytes(&mut c.fixed);
+     let wiped = zeroize::bytes(&mut c.kem);
+@@ -892,7 +892,7 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
+         transport_binding: observed,
+     };
+     let wiped = zeroize::bytes(&mut key);
+-    let ok = identities(fd, &config, &v, &s);
++    let ok = identities(deadline, fd, &config, &v, &s);
+     if ok {
+         out.key = s.key;
+         out.session_binding = s.session_binding;
+diff --git a/src/soranet_session.spec.mkt b/src/soranet_session.spec.mkt
+index 1586439..db6dd77 100644
+--- a/src/soranet_session.spec.mkt
++++ b/src/soranet_session.spec.mkt
+@@ -25,5 +25,5 @@ pub struct Session {
+ /// Check the effective puzzle and minting policy carried by the observer's pinned profile.
+ pub fn valid_admission(config: &SessionConfig) -> bool;
+ /// Authenticate the peer over an already negotiated iroha-p2p/1 TLS stream.
+-pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool
+-    uses io;
++pub fn connect(deadline: u64, fd: i64, config: &SessionConfig, out: &mut Session) -> bool
++    uses io, net, rand, time;

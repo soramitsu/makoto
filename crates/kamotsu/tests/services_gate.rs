@@ -188,3 +188,131 @@ fn ignored_tests_name_their_lane() {
     let lanes = services_common::assert_lane_reasons(include_str!("services_gate.rs"));
     assert!(lanes.contains("L11"), "{lanes:?}");
 }
+
+/// Use the strict services manifest, granting just the effects of this fixture.
+fn host_package(name: &str, source: &str, effects: &[&str]) -> Dir {
+    let d = Dir::new(name);
+    let pkg = d.path();
+    std::fs::create_dir(pkg.join("src")).unwrap();
+    std::fs::write(pkg.join("src/main.mkt"), source).unwrap();
+    let gate = std::fs::read_to_string(gate_src().join("Kamotsu.toml")).unwrap();
+    let (header, _) = gate.split_once("[capabilities]").unwrap();
+    let mut manifest = format!("{header}[capabilities]\n");
+    for effect in effects {
+        manifest.push_str(&format!("{effect} = true\n"));
+    }
+    std::fs::write(pkg.join("Kamotsu.toml"), manifest).unwrap();
+    std::fs::write(pkg.join("Kotowari.toml"), format!("[capabilities]\nallow = {effects:?}\n")).unwrap();
+    d
+}
+
+const FILES: &str = include_str!("fixtures/services_gate/files.mkt");
+
+#[test]
+fn host_ranges_and_write_windows_do_not_guarantee_success() {
+    use services_common::{open_anywhere, open_exactly, Item};
+    for (name, source, grants) in [
+        ("svc-ranges", include_str!("fixtures/services_gate/host_contracts.mkt"), &["fs", "net"][..]),
+        ("svc-files", FILES, &["fs"][..]),
+    ] {
+        let d = host_package(name, source, grants);
+        let r = k(d.path(), &["check"]);
+        assert_eq!(r.code, 0, "{}", r.summary());
+    }
+
+    // The valid window promises neither a full write nor the value returned by a read.
+    let changed = FILES.replace("assert h != 0;", "assert h > 0;")
+        .replace("assert w <= 1;", "assert w == 1;")
+        .replace("assert b[0] == 7 && b[2] == 7;", "assert b[1] == 37;");
+    let d = host_package("svc-false", &changed, &["fs"]);
+    let failure = open_anywhere(Item::Is("main"), "assert");
+    open_exactly(d.path(), &[failure.clone(), failure.clone(), failure]);
+}
+
+#[test]
+#[ignore = "enabled by lane L10b: file window contracts and the host release tools"]
+fn file_window_release_and_independent_replay() {
+    require(&[&NATIVE_RELEASE_TOOLS]);
+    let d = host_package("svc-file-release", FILES, &["fs"]);
+    let pkg = d.path();
+    let o = pkg.join("target/release/gate.ofuda");
+    let a = pkg.join("target/release/gate");
+    let r = k(pkg, &["build", "--release", "--unreviewed"]);
+    assert_eq!(r.code, 0, "{}", r.summary());
+    let r = verify(pkg, &o, &a);
+    assert_eq!(r.code, 0, "{}", r.summary());
+    assert!(std::process::Command::new(&a).status().unwrap().success());
+    let original = std::fs::read(&o).unwrap();
+    let binary = std::fs::read(&a).unwrap();
+    let lock = std::fs::read(pkg.join("Kamotsu.lock")).unwrap();
+    let first = pkg.join("first-build");
+    std::fs::rename(pkg.join("target"), &first).unwrap();
+    let r = k(pkg, &["build", "--release", "--locked", "--unreviewed"]);
+    assert_eq!(r.code, 0, "{}", r.summary());
+    assert_eq!(original, std::fs::read(&o).unwrap());
+    assert_eq!(binary, std::fs::read(&a).unwrap());
+    assert_eq!(lock, std::fs::read(pkg.join("Kamotsu.lock")).unwrap());
+    let evidence = |path: &Path| {
+        std::fs::read_dir(path).unwrap().map(|entry| {
+            let file = entry.unwrap();
+            (file.file_name(), std::fs::read(file.path()).unwrap())
+        }).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let witnesses = evidence(&first.join("release/gate.evidence"));
+    assert_eq!(witnesses.len(), 8);
+    assert_eq!(witnesses, evidence(&o.with_extension("evidence")));
+    tampered_at_4("changed read window", &o, pkg, &a, |v| {
+        let entries = v["intrinsics"].as_array_mut().unwrap();
+        let write = entries.iter().find(|e| e["name"] == "os_write").unwrap()["contract"].clone();
+        let read = entries.iter_mut().find(|e| e["name"] == "os_read_at").unwrap();
+        assert_ne!(read["contract"], write);
+        read["contract"] = write;
+    });
+
+    // Rehash the altered witness so verification must check the arithmetic itself.
+    let mut receipt = ofuda_json(&o);
+    let entry = &mut receipt["obligations"][0];
+    assert_eq!(entry["class"], "assert");
+    let old: makoto_base::Digest = entry["evidence"].as_str().unwrap().parse().unwrap();
+    let bundle = o.with_extension("evidence");
+    let mut witness = ofuda_json(&bundle.join(old.to_hex()));
+    assert!(!witness["weights"].as_array().unwrap().is_empty());
+    witness["weights"] = json!([]);
+    let bytes = to_canonical(&witness).unwrap();
+    let changed = digest(DigestKind::Evidence, bytes.as_bytes());
+    std::fs::write(bundle.join(changed.to_hex()), bytes).unwrap();
+    std::fs::remove_file(bundle.join(old.to_hex())).unwrap();
+    entry["evidence"] = json!(changed.to_string());
+    write_canonical(&o, &receipt);
+    refused_at(&verify(pkg, &o, &a), 5);
+}
+
+#[test]
+#[ignore = "enabled by lane L10b: deterministic checked suites with native host tools"]
+fn world_inputs_restart_for_each_checked_case() {
+    require(&[&NATIVE_RELEASE_TOOLS]);
+    let source = include_str!("fixtures/services_gate/world.mkt");
+    let d = host_package("svc-world", source, &["rand", "time", "env", "io", "alloc", "thread"]);
+    let path = d.path().join("world.json");
+    let args = ["test", "--native", "--world", path.to_str().unwrap()];
+    let mut world = json!({
+        "env": {"MODE": "aébc", "A": "#"}, "args": ["x\0#", "oversize"],
+        "steady_ms": [1234, 1], "unix_ms": [6543, 8765], "random_hex": "0001ff0203"
+    });
+    for invalid_environment in [false, true] {
+        if invalid_environment {
+            world["env"]["MODE"] = json!("a\0ébc");
+        }
+        write_canonical(&path, &world);
+        let r = k(d.path(), &args);
+        assert_eq!(r.code, 0, "{}", r.summary());
+        let native: Vec<_> = r.messages.iter().filter(|m| m["kind"] == "test" && m["mode"] == "native").collect();
+        assert_eq!(native.len(), 2, "{}", r.summary());
+        assert!(native.iter().all(|m| m["passed"] == true && m["skipped"] == false));
+    }
+    world["random_hex"] = json!("0001ff02");
+    write_canonical(&path, &world);
+    let r = k(d.path(), &args);
+    assert_eq!(r.code, 3, "{}", r.summary());
+    assert!(!r.messages.iter().any(|m| m["mode"] == "native"));
+}

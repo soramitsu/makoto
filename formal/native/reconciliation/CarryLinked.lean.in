@@ -1,0 +1,45 @@
+import Linked
+
+namespace NiuePay.Batch
+set_option linter.unusedSimpArgs false
+set_option maxRecDepth 8192
+
+def carryStart (n : Lengths) (t : Totals) : Exit Totals :=
+  @ENTRY@
+
+def carryAdvance (n : Lengths) (i : Word) (t : Totals) (r : Row) : Exit Totals :=
+  @ITERATION@
+
+-- The second addition consumes precisely the carry left by the first.
+-- Overflow of that addition is the only reason to reject a wide sum.
+theorem highFits (hi lo x : Word) :
+    hi.toNat + (if lo.toNat + x.toNat < 2^64 then 0 else 1) < 2^64 ↔ fits hi lo x := by
+  unfold fits
+  rw [ne_eq, BitVec.toNat_eq]
+  change _ ↔ _ ∨ ¬hi.toNat = 18446744073709551615
+  split <;> omega
+
+private theorem branch {p : Prop} [Decidable p] {a b z : Exit Totals}
+    (yes : p → a = z) (no : ¬p → b = z) : (if p then a else b) = z := by
+  split <;> solve | apply yes; assumption | apply no; assumption
+
+theorem carryStartEq (n : Lengths) (t : Totals) : carryStart n t = start n t := by rfl
+
+set_option maxHeartbeats 8000000 in
+theorem carryAdvanceEq (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    carryAdvance n i t r = advance n i t r := by
+  rw [iterationCorrect]
+  cases t
+  unfold carryAdvance
+  simp only [noCarry, fullTest, highFits, show n.kind = i + 1 ↔ i + 1 = n.kind from eq_comm]
+  apply branch <;> intro conserved
+  all_goals simp only [referenceIteration, step, conserved, if_true, if_false]
+  all_goals repeat' (apply branch <;> intro)
+  all_goals
+    simp -failIfUnchanged only [maintenanceMask, paymentMask, maintenance,
+      payment, upper, *, ne_eq, not_true_eq_false, not_false_eq_true, true_or, false_or,
+      or_false, or_true, and_true, true_and, and_false, false_and, if_true, if_false,
+      eq_self, BitVec.reduceEq] <;> simp_all
+
+#print axioms carryAdvanceEq
+end NiuePay.Batch

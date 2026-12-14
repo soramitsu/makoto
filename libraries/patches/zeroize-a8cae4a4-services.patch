@@ -1,0 +1,107 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index e1b5883..0ef27d2 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -4,10 +4,8 @@ version = "0.1.0"
+ edition = "2027"
+
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+
+ [library]
+ modules = ["zeroize"]
+-
+-[capabilities]
+-io = true
+diff --git a/README.md b/README.md
+index 28a8330..26895c0 100644
+--- a/README.md
++++ b/README.md
+@@ -6,7 +6,10 @@ The `zeroize` Kamotsu library clears an exclusive byte slice in place. Its `byte
+ let status = zeroize::bytes(&mut secret);
+ ```
+
+-Declare `io = true` under `[capabilities]` and a path dependency on `zeroize` in the application manifest. Handle the returned signed status. On the arm64 macOS S0 toolchain pinned by the Iroha peer, an empty slice succeeds immediately. The host passes the borrowed pointer and its exact byte length to C11 `memset_s` and returns the negated error code. The native call preserves the wipe when application code has finished reading the buffer.
++For this Makoto 0.2 export, declare a path dependency on `zeroize`.
++The wipe requires no host effect. Its contract guarantees a zero result
++and a zero byte at each position of the supplied slice. The compiler
++emits volatile byte stores. This guarantee covers only that slice.
+
+ ## Check the native library
+
+@@ -16,6 +19,6 @@ cargo fetch --locked --manifest-path conformance/rust/Cargo.toml
+ python3 conformance/check.py --kamotsu "$KAMOTSU"
+ ```
+
+-The comparison runs a checked-native Makoto binary and Rust `zeroize` 1.9.1. It compares every byte in sixteen guarded buffers from zero through 4,096 bytes. A second binary exercises the wipe after its buffer’s last use and checks the linked machine code on arm64 macOS.
++The comparison runs a checked-native Makoto binary and Rust `zeroize` 1.9.1. It compares every byte in sixteen guarded buffers from zero through 4,096 bytes. A second binary exercises the wipe after its buffer’s last use and checks all 32 stores in the linked Apple ARM64 probe. A compiler that changes the instruction sequence needs a fresh review of that probe.
+
+ [Apache License 2.0](LICENSE)
+diff --git a/conformance/check.py b/conformance/check.py
+index b349fa0..cbfcf9c 100644
+--- a/conformance/check.py
++++ b/conformance/check.py
+@@ -46,7 +46,7 @@ def build(compiler, workspace, source):
+     dep = json.dumps(os.path.relpath(PACKAGE, workspace))
+     (workspace / "Kamotsu.toml").write_text(
+         '[package]\nname="wipe_probe"\nversion="0.1.0"\nedition="2027"\n'
+-        '[toolchain]\nmakoto="0.1.0"\n[capabilities]\nio=true\n'
++        '[toolchain]\nmakoto="0.2.0"\n[capabilities]\nio=true\n'
+         f'[dependencies]\nzeroize={{path={dep}}}\n'
+     )
+     subprocess.run([compiler, "--package", workspace, "build"], check=True)
+@@ -72,24 +72,25 @@ def main():
+         print(f"{len(SIZES)} complete buffers and both guards matched Rust zeroize 1.9.1")
+         # The stored data is deliberately never observed by this second executable.
+         dead = build(compiler, work / "last_use", """
+-fn main() -> u8 uses io {
++fn main() -> u8 {
+     let mut source = [71u8;32];
+     let status = zeroize::bytes(&mut source);
+     if status == 0 { 0 } else { 1 }
+ }
+ """)
+         subprocess.run([dead], check=True)
+-        # The Iroha S0 compiler's arm64 macOS host implements the intrinsic with C11 memset_s.
++        # The Apple ARM64 recipe inlines the volatile byte stores. Inspect the
++        # full straight-line last-use probe, including the final stack restore.
+         asm = subprocess.check_output(["otool", "-tvV", dead], text=True)
+-        def function(symbol):
+-            entry = asm.split(symbol + ":\n", 1)[1]
+-            return re.split(r"(?m)^_\w+:$", entry, maxsplit=1)[0]
+-
+-        if not re.search(r"\bbl\s+_mk_os_wipe\b", function("_main")):
+-            raise AssertionError("last-use call was removed from the native entry point")
+-        if not re.search(r"\bbl\s+[^\n]*_memset_s\b", function("_mk_os_wipe")):
+-            raise AssertionError("native wipe routine lacks its non-elidable memset_s call")
+-        print("Last-use native entry point retained its call to the memset_s wipe routine")
++        entry = asm.split("_main:\n", 1)[1]
++        body = re.split(r"(?m)^_\w+:$", entry, maxsplit=1)[0]
++        instructions = [" ".join(line.split()[1:]) for line in body.splitlines() if line.strip()]
++        expected = ["sub sp, sp, #0x20"]
++        expected.extend(f"strb wzr, [sp, #{index:#x}]" for index in range(31, 0, -1))
++        expected.extend(["strb wzr, [sp], #0x20", "mov w0, #0x0", "ret"])
++        if instructions != expected:
++            raise AssertionError(f"unexpected last-use probe on Apple ARM64:\n{body}")
++        print("Last-use probe retains a zero store at every one of the 32 byte offsets")
+
+
+ if __name__ == "__main__":
+diff --git a/src/zeroize.spec.mkt b/src/zeroize.spec.mkt
+index ef67a3d..68c02bf 100644
+--- a/src/zeroize.spec.mkt
++++ b/src/zeroize.spec.mkt
+@@ -1,4 +1,8 @@
+-/// Clear every byte in the supplied exclusive slice. Return the native wipe
+-/// status unchanged, including zero for an empty slice.
++/// Clear every byte in the supplied exclusive slice. An empty slice succeeds.
+ pub fn bytes(data: &mut [u8]) -> i64
+-    uses io;
++    ensures result == 0
++    ensures forall |k in 0..data.len()| data[k] == 0;
++
++example bytes([1, 255] => [0, 0]) == 0;
++example bytes([1, 255] => [0, 255]) != 0;
++example bytes([] => []) == 0;

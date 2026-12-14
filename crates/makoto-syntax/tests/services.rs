@@ -156,6 +156,12 @@ fn traits_and_impls() {
     assert_eq!(errs(IMPL, "impl S { fn a(); }"), [codes::FN_BODY_ROLE]);
     assert_eq!(errs(SPEC, "impl Show for S { fn a(); }"), [codes::ITEM_NOT_ALLOWED_IN_ROLE]);
     assert_eq!(errs(SPEC, "impl S { spec fn a() -> bool; }"), [codes::ITEM_NOT_ALLOWED_IN_ROLE]);
+    accept(SPEC, "impl S { pub spec fn view(&self) -> u8 { self.x } pub fn read(&self) -> u8; }");
+    for role in [IMPL, SPEC] {
+        assert_eq!(errs(role, "impl S { spec fn view(&self) -> bool; }"), [codes::ITEM_NOT_ALLOWED_IN_ROLE]);
+        assert_eq!(errs(role, "impl S { spec fn ignored(&self) -> bool { true } }"), [codes::ITEM_NOT_ALLOWED_IN_ROLE]);
+    }
+    assert_eq!(errs(SPEC, "impl S { lemma law() {} }"), [codes::ITEM_NOT_ALLOWED_IN_ROLE]);
     assert_eq!(errs(SPEC, "impl S {}"), [codes::ITEM_NOT_ALLOWED_IN_ROLE]);
     assert_eq!(errs(PROOF, "trait T {}"), [codes::ITEM_NOT_ALLOWED_IN_ROLE]);
 }

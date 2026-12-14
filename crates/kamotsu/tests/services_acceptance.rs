@@ -736,9 +736,32 @@ fn kvstore_checks_the_saved_value_and_preserves_history_on_allocation_failure() 
         let count = examples.examples.iter().filter(|e| e.name.module == module).count();
         assert!(count >= minimum, "{module} has only {count} examples");
     }
-    for example in examples.examples {
-        assert!(example.passed() && example.run.as_ref().is_some_and(|r| r.unknown.is_empty()), "{example:?}");
+    // A positive example checks that the contract permits an outcome.
+    // Also observe that exact result and the stated mutable arguments.
+    // The failed push is reachable only when reservation fails.
+    let failed = Interpreter::new(pkg.program()).unwrap()
+        .with_alloc_failure(AllocFailure::At(0))
+        .run_examples(&mut std::io::sink()).unwrap();
+    assert_eq!(examples.examples.len(), failed.examples.len());
+    let mut saw_failed_push = false;
+    for (example, fault) in examples.examples.iter().zip(&failed.examples) {
+        assert_eq!(example.name, fault.name);
+        for run in [example, fault] {
+            assert!(run.passed() && run.run.as_ref().is_some_and(|r| r.unknown.is_empty()), "{run:?}");
+        }
+        let spec = &pkg.program().examples[example.index];
+        if spec.positive {
+            if example.stated_outcome_matches == Some(false) {
+                let callee = &pkg.program().fns[spec.callee.index()].name;
+                assert!(callee.module == "kvstore" && callee.name == "push_byte", "{example:?}");
+                assert_eq!(fault.stated_outcome_matches, Some(true), "{fault:?}");
+                saw_failed_push = true;
+            } else {
+                assert_eq!(example.stated_outcome_matches, Some(true), "{example:?}");
+            }
+        }
     }
+    assert!(saw_failed_push, "missing the failed reservation example");
     assert!(attempts > 0);
     for index in 0..attempts {
         let run = Interpreter::new(pkg.program()).unwrap()
@@ -789,21 +812,190 @@ fn kvstore_failed_growth_cannot_record_an_undo_step() {
     assert!(caught, "adding an undo step on allocation failure escaped the put contract");
 }
 
+/// Dropping the entire history can leave the right bytes in the table on
+/// both paths. A single-entry history also hides the wrong tail on success.
+#[test]
+fn kvstore_undo_distinguishes_the_saved_tail_from_the_original_head() {
+    use makoto_interp::{AllocFailure, CheckClass, Interpreter};
+    for (assignment, history_clause) in [
+        ("s.undo = mem_replace(&mut (*node).rest, None);", 4),
+        ("s.undo = Some(node);", 5),
+    ] {
+        let (_d, path) = acceptance_copy("kvstore", &[]);
+        // Scope the mutation to undo. push_node also installs Some(node).
+        let file = path.join("src/kvstore.mkt");
+        let code = std::fs::read_to_string(&file).unwrap();
+        let (_, undo) = code.split_once("pub fn undo(").unwrap();
+        assert_eq!(undo.matches(assignment).count(), 1);
+        edit(&file, undo, &undo.replace(assignment, "s.undo = None;"));
+        let pkg = kamotsu::load(&path).unwrap();
+        let check = |fault| {
+            let tests = Interpreter::new(pkg.program()).unwrap().with_alloc_failure(fault)
+                .run_tests(&mut std::io::sink()).unwrap();
+            let test = tests.tests.into_iter().find(|t| t.name.name == "undo_restores_the_previous_view").unwrap();
+            let run = &test.run;
+            assert!(run.unknown.is_empty() && run.domain_violations.is_empty()
+                && run.conformance.is_empty() && run.dropped_records == 0, "{run:?}");
+            if !test.passed() {
+                // The origin and the relevant history clause fail. The result
+                // and the map contents must still satisfy the first two clauses.
+                let failed: Vec<_> = run.violations.iter().map(|v| &v.id)
+                    .filter(|id| id.item.module == "kvstore" && id.item.name == "undo"
+                        && id.class == CheckClass::Postcondition)
+                    .map(|id| id.ordinal).collect();
+                assert_eq!(failed, [3, history_clause], "{fault:?}: {test:?}");
+            }
+            (run.allocations, !test.passed())
+        };
+        let (attempts, failed) = check(AllocFailure::Never);
+        assert_eq!(failed, history_clause == 4);
+        if history_clause == 5 {
+            let mut caught = false;
+            for index in 0..attempts {
+                caught |= check(AllocFailure::At(index)).1;
+            }
+            assert!(caught, "failed restoration silently discarded the head");
+        }
+    }
+}
+
+/// Run the actual demo entry point. In particular, a failed read after
+/// deletion must print the error and stop before undo, even on a missing key.
+#[test]
+fn kvstore_demo_reports_each_allocation_failure_and_stops() {
+    use makoto_interp::{AllocFailure, Interpreter};
+    let (_d, path) = acceptance_copy("kvstore", &[]);
+    let pkg = kamotsu::load(&path).unwrap();
+    let check = |fault, attempts, status, expected: &[u8]| {
+        let mut output = Vec::new();
+        let entry = Interpreter::new(pkg.program()).unwrap().with_alloc_failure(fault)
+            .run_entry(&mut output).unwrap();
+        let run = &entry.run;
+        assert!(run.contracts_ok() && run.unknown.is_empty() && run.conformance.is_empty()
+            && run.dropped_records == 0, "{fault:?}: {entry:?}");
+        assert_eq!(entry.exit_status, Some(status), "{fault:?}");
+        assert_eq!(run.allocations, attempts, "{fault:?}");
+        assert_eq!(output, expected, "{fault:?}");
+        assert_eq!(run.output, output, "{fault:?}");
+        assert!(run.stderr.is_empty(), "{fault:?}: {:?}", run.stderr);
+    };
+    for n in 0..=28 {
+        let (attempts, status, expected) = demo_outcome(n);
+        let fault = if n == 0 { AllocFailure::Never } else { AllocFailure::At(n - 1) };
+        check(fault, attempts, status, expected);
+    }
+}
+
+// As in --alloc-fail-at, the first allocation is 1. Use 0 for a clean run.
+fn demo_outcome(n: u64) -> (u64, u8, &'static [u8]) {
+    let output: &[u8] = match n {
+        0 => return (28, 0, b"green\n-\ngreen\n"),
+        1..=15 => b"",                           // put twice
+        16..=17 => b"out of memory\n",           // first read
+        18..=20 => b"green\n",                   // delete
+        21 => b"green\nout of memory\n",         // read after delete
+        22..=26 => b"green\n-\n",                // undo
+        27..=28 => b"green\n-\nout of memory\n", // read after undo
+        _ => unreachable!(),
+    };
+    (n, 1, output)
+}
+
+/// Instrument only the generated translation unit. The standalone process
+/// allocator uses calloc for both fresh allocations and growth. Check the
+/// count too, so a change to that implementation cannot skip fault injection.
+#[cfg(unix)]
+#[test]
+fn kvstore_demo_matches_compiled_allocation_failures() {
+    use makoto_cgen::{emit_c, Mode};
+    use std::{fs, process::Command};
+    let (dir, path) = acceptance_copy("kvstore", &[]);
+    let pkg = kamotsu::load(&path).unwrap();
+    let harness = r#"
+#include <stdlib.h>
+static unsigned attempts, fail_at;
+static void *try_calloc(size_t n, size_t size) {
+    if (++attempts == fail_at) return NULL;
+    return calloc(n, size);
+}
+#define calloc try_calloc
+#define main run_demo
+#include "store.c"
+#undef main
+#undef calloc
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    fail_at = (unsigned)atoi(argv[1]);
+    int status = run_demo();
+    return attempts == (unsigned)atoi(argv[2]) ? status : 3;
+}
+"#;
+    fs::write(dir.path().join("fault.c"), harness).unwrap();
+    for mode in [Mode::Checked, Mode::Release] {
+        fs::write(dir.path().join("store.c"), emit_c(pkg.program(), mode).unwrap()).unwrap();
+        let cc = Command::new("cc")
+            .current_dir(dir.path())
+            .args(["-std=c11", "-O2", "fault.c", "-o", "demo"])
+            .output()
+            .unwrap();
+        assert!(cc.status.success(), "{mode:?}: {}", String::from_utf8_lossy(&cc.stderr));
+        for n in 0..=28 {
+            let (attempts, status, expected) = demo_outcome(n);
+            let out = Command::new(dir.path().join("demo"))
+                .args([n.to_string(), attempts.to_string()])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(i32::from(status)), "{mode:?} {n}: {out:?}");
+            assert_eq!(out.stdout, expected, "{mode:?} {n}");
+            assert!(out.stderr.is_empty(), "{mode:?} {n}: {out:?}");
+        }
+    }
+}
+
 /// 09 §7 item 5: `kvstore` passes with allocation failure injected at every allocation
 /// index of its tests.
 #[test]
 #[ignore = "enabled by lane L9: repeat the full CLI proof check for each allocation failure"]
 fn kvstore_survives_every_allocation_failure() {
+    use makoto_interp::{AllocFailure, Interpreter};
     let (_d, pkg) = acceptance_copy("kvstore", &[]);
+    let source = kamotsu::load(&pkg).unwrap();
+    // A successful exit alone would also pass if the CLI ignored the flag.
+    // Compare each case with the zero-based interpreter API, including which
+    // outcomes were observed and how far each allocation sequence ran.
+    let check = |cli: &Run, fault: AllocFailure| {
+        let interp = Interpreter::new(source.program()).unwrap().with_alloc_failure(fault);
+        let tests = interp.run_tests(&mut std::io::sink()).unwrap();
+        let examples = interp.run_examples(&mut std::io::sink()).unwrap();
+        let cases = passed_cases(cli, "interpreter");
+        assert_eq!(cases.len(), tests.tests.len() + examples.examples.len(), "{fault:?}");
+        let mut attempts = 0;
+        let mut compare = |kind: &str, name: String, allocations: u64, matched: Option<bool>| {
+            let row = cli.messages.iter().find(|m| {
+                m["mode"] == "interpreter" && m["kind"] == kind && m["name"] == name
+            }).unwrap_or_else(|| panic!("{fault:?}: missing {kind} {name}"));
+            assert_eq!(row["allocations"], allocations, "{fault:?}: {row}");
+            assert_eq!(row["stated_outcome_matches"].as_bool(), matched, "{fault:?}: {row}");
+            attempts = attempts.max(allocations);
+        };
+        for t in tests.tests {
+            compare("test", t.name.to_string(), t.run.allocations, None);
+        }
+        for e in examples.examples {
+            compare("example", e.name.to_string(), e.run.unwrap().allocations, e.stated_outcome_matches);
+        }
+        attempts
+    };
     let baseline = k(&pkg, &["test"]);
     assert_eq!(baseline.code, 0, "{}", baseline.summary());
     // The allocation counter resets for every independent interpreter run.
-    let attempts = baseline.messages.iter().filter_map(|m| m["allocations"].as_u64()).max().unwrap();
+    let attempts = check(&baseline, AllocFailure::Never);
     assert!(attempts > 0);
     for n in 1..=attempts {
-        let n = n.to_string();
-        let r = k(&pkg, &["test", "--alloc-fail-at", n.as_str()]);
+        let r = k(&pkg, &["test", "--alloc-fail-at", &n.to_string()]);
         assert_eq!(r.code, 0, "test --alloc-fail-at {n}: {}", r.summary());
+        check(&r, AllocFailure::At(n - 1));
     }
 }
 

@@ -189,11 +189,21 @@ fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>, opt
             let reason = d.iter().next().map_or_else(String::new, |d| d.message.clone());
             stop(Stage::Test, exit_for(&d), reason)
         };
-        failed += harness::compare_all(&verified, &tests, &examples, &work, r).map_err(explain)?;
+        let world = options.interp.world.as_ref().map(|(_, w)| makoto_cgen::TestWorld {
+            env: &w.env,
+            args: &w.args,
+            steady_ms: &w.steady_ms,
+            unix_ms: &w.unix_ms,
+            random: &w.random,
+        });
+        if world.is_some() {
+            r.status("Native", "using --world for arguments, environment, clock readings and random bytes");
+        }
+        failed += harness::compare(&verified, &tests, &examples, &work, r, None, world).map_err(explain)?;
         if failed == 0 && options.sanitize {
             use makoto_cgen::recipe::Sanitizer;
             for san in [Sanitizer::Address, Sanitizer::Thread] {
-                failed += harness::compare(&verified, &tests, &examples, &work, r, Some(san)).map_err(explain)?;
+                failed += harness::compare(&verified, &tests, &examples, &work, r, Some(san), world).map_err(explain)?;
             }
         }
     }

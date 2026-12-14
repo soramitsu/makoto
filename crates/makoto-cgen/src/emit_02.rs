@@ -691,7 +691,8 @@ impl Function<'_, '_> {
         match op {
             VecEnvCopy => {
                 let (_, v) = self.loan_arg(&args[0], span)?;
-                self.out.line(assign(format!("mk_vec_env_copy(({v}).ptr, ({v}).cap, &({v}).len)")));
+                let copy = if self.test_world { "mk_test_vec_env_copy" } else { "mk_vec_env_copy" };
+                self.out.line(assign(format!("{copy}(({v}).ptr, ({v}).cap, &({v}).len)")));
             }
             EnvLookup => {
                 let mut parts = Vec::new();
@@ -945,7 +946,8 @@ impl Function<'_, '_> {
             TaskYield => self.out.line("mk_rt_yield();"),
             TaskPark => {
                 let d = self.value_arg(&args[0], span)?;
-                self.out.line(assign(format!("(uint64_t)mk_rt_park({d})")));
+                let park = if self.test_world { "mk_test_rt_park" } else { "mk_rt_park" };
+                self.out.line(assign(format!("(uint64_t){park}({d})")));
             }
             TaskUnpark => {
                 let id = self.value_arg(&args[0], span)?;

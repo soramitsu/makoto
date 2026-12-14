@@ -116,6 +116,8 @@ pub struct Callable {
     pub ensures: Vec<Clause>,
     pub decreases: Vec<Spec>,
     pub effects: Vec<Effect>,
+    /// On normal return, Err requires a failed reservation in the call.
+    pub err_only_on_alloc_failure: bool,
     pub test: bool,
     pub partial: bool,
     pub axiom: bool,
@@ -344,6 +346,7 @@ impl Surface {
                 ensures: f.ensures.clone(),
                 decreases: f.decreases.clone(),
                 effects: f.effects.clone(),
+                err_only_on_alloc_failure: rec.alloc_error_contract().is_some(),
                 test: f.test,
                 partial: f.partial,
                 axiom: false,
@@ -361,6 +364,7 @@ impl Surface {
                 ensures: vec![],
                 decreases: f.decreases.clone(),
                 effects: vec![],
+                err_only_on_alloc_failure: false,
                 test: false,
                 partial: false,
                 axiom: false,
@@ -377,6 +381,7 @@ impl Surface {
                 ensures: l.ensures.clone(),
                 decreases: l.decreases.clone(),
                 effects: vec![],
+                err_only_on_alloc_failure: false,
                 test: false,
                 partial: false,
                 axiom: l.is_axiom(),
@@ -561,7 +566,7 @@ impl Normalizer<'_> {
             Data::Alias { target } => self.ty(target),
             Data::Constant { ty, value } => node("const", vec![self.ty(ty), value.tree()]),
             Data::Callable(c) => node(
-                if c.partial { "partial-callable" } else { "callable" },
+                if c.partial { "partial-callable" } else if c.err_only_on_alloc_failure { "alloc-checked-callable" } else { "callable" },
                 vec![
                     node("params", c.params.iter().map(|(m, t)| node(mode(*m), vec![self.ty(t)])).collect()),
                     self.ty(&c.result),
@@ -1359,6 +1364,9 @@ fn compare_data(a: &World, d: &Declaration, b: &World, n: &Declaration, name: &Q
             compare_source_type(a, &x.result, b, &y.result, false, k, "result-type", out);
             if y.effects.iter().any(|e| !x.effects.contains(e)) {
                 out.delta(k, "effects", format!("{:?}", x.effects), format!("{:?}", y.effects), None);
+            }
+            if x.err_only_on_alloc_failure && !y.err_only_on_alloc_failure {
+                out.delta(k, "err-only-on-alloc-failure", "required", "removed", None);
             }
             same_signature(a, d, b, n)
         }

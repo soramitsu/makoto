@@ -274,11 +274,14 @@ fn library_replay_pins_transitive_sources_and_regenerates_core_without_native_to
         o.core
     );
     let reporter = Reporter::silent();
-    let ctx = Ctx::new(root.clone(), &reporter);
+    let mut ctx = Ctx::new(root.clone(), &reporter);
     let options = VerifyOptions {
         no_native: true,
         jobs: Some(3),
     };
+    // A local rehearsal needs explicit consent at verification as well as at build.
+    assert_eq!(verify(&ctx, &cert, &artifact, None, &options), Outcome3::Refused { step: 6 });
+    ctx.request.unreviewed = true;
     let replay = |a: &Path| verify(&ctx, &cert, a, None, &options);
     assert!(matches!(replay(&artifact), Outcome3::Accepted { .. }));
     let corrupt = root.join("wrong-core");

@@ -36,6 +36,7 @@ import audit.NativeProof.GroundEncoding
 import audit.NativeProof.GroundTerms
 import audit.NativeProof.RawGroundTypes
 import audit.NativeProof.GroundCases
+import audit.NativeProof.SparseValues
 import audit.NativeProof.ScalarConstruction
 import audit.NativeProof.CoreExec
 import audit.NativeProof.RuntimeComparison
@@ -456,6 +457,9 @@ run_cmd
       `NativeProof.Polynomial.product_consequence, `NativeProof.Polynomial.interval_stride,
       `NativeProof.Polynomial.lift_contradiction, `NativeProof.Gates.propagation_preserves,
       `NativeProof.Worklist.alias_exact, `NativeProof.Worklist.step_sound, `NativeProof.Worklist.run_sound,
+      `NativeProof.SparseValues.replicated, `NativeProof.SparseValues.read, `NativeProof.SparseValues.write,
+      `NativeProof.SparseValues.clip, `NativeProof.SparseValues.write_valid, `NativeProof.SparseValues.clip_valid,
+      `NativeProof.SparseValues.canonical, `NativeProof.SparseValues.element_guard, `NativeProof.SparseValues.reified,
       `NativeProof.GroundWord.word, `NativeProof.GroundWord.range, `NativeProof.GroundValues.arithmetic,
       `NativeProof.GroundValues.exponent, `NativeProof.GroundValues.read_correct, `NativeProof.GroundValues.update_correct,
       `NativeProof.GroundValues.slice_correct, `NativeProof.GroundValues.repeated_read, `NativeProof.GroundValues.repeated_slice,

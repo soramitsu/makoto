@@ -113,11 +113,18 @@ def checkout(root, name, pin, check):
         staged.rename(destination)
 
 
-def release_patches(root, packages):
+def release_patches(root, packages, *, services=False):
     manifest = tomllib.loads(regular_file(root, "sources.toml").read_text(encoding="utf-8"))
     patches = manifest.get("release", {})
     if not isinstance(patches, dict):
         raise ValueError("expected a table of release patches")
+    if services:
+        # Each patch applies to the original Git tree. A services version
+        # replaces the ordinary patch for that library, never stacks on it.
+        migrations = manifest.get("services", {})
+        if not isinstance(migrations, dict):
+            raise ValueError("expected a table of services patches")
+        patches = patches | migrations
     for name, spec in patches.items():
         if (name not in packages or not isinstance(spec, dict)
                 or set(spec) != {"patch", "patch_sha256", "sha256"}
@@ -169,7 +176,7 @@ def export_package(root, destination, name, pin, overlay):
     return manifest.get("dependencies", {})
 
 
-def export_release(root, packages, patches, package, destination):
+def export_release(root, packages, patches, package, destination, *, services=False):
     """Publish a complete scratch tree only after every pin has matched."""
     if destination.exists() or destination.is_symlink():
         raise ValueError(f"destination already exists at {destination}")
@@ -189,6 +196,10 @@ def export_release(root, packages, patches, package, destination):
                 if not isinstance(request, dict) or request.get("path") != f"../{dep}":
                     raise ValueError(f"expected a pinned sibling for {name} dependency {dep}")
                 todo.append(dep)
+        if services:
+            manifest = tomllib.loads(regular_file(stage / package, "Kamotsu.toml").read_text(encoding="utf-8"))
+            if manifest["toolchain"]["makoto"] != "0.2.0":
+                raise ValueError(f"{package} has no Makoto 0.2 export")
         stage.rename(destination)
         return sorted(done)
 
@@ -198,15 +209,18 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--export-release", nargs=2, metavar=("PACKAGE", "NEW_DIRECTORY"),
                       help="export a verified release closure from pinned Git objects, including release patches")
+    mode.add_argument("--export-services", nargs=2, metavar=("PACKAGE", "NEW_DIRECTORY"),
+                      help="export a Makoto 0.2 package with its pinned services patches and dependencies")
     mode.add_argument("--check", action="store_true", help="verify local checkouts offline")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     try:
         packages = load_sources(root)
-        patches = release_patches(root, packages)
-        if args.export_release:
-            name, dest = args.export_release
-            for item in export_release(root, packages, patches, name, Path(dest)):
+        services = args.export_services is not None
+        patches = release_patches(root, packages, services=services)
+        if args.export_release or args.export_services:
+            name, dest = args.export_release or args.export_services
+            for item in export_release(root, packages, patches, name, Path(dest), services=services):
                 print(f"{item} {patches.get(item, packages[item])['sha256']} exported")
             return 0
     except (OSError, ValueError, TypeError, KeyError, tarfile.TarError) as exc:

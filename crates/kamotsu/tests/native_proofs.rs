@@ -193,6 +193,99 @@ example derive_twice([1u8; 32]) != 31;
     assert_evidence_refused(&changed, "native evidence does not match the regenerated profile");
 }
 
+/// Exercise H2 and H3 for the other seven H4 operations. A source library
+/// needs neither a cryptographic provider nor a native executable recipe.
+#[test]
+fn h4_library_replays_status_windows_and_invalid_buffer_refusals() {
+    const CALLS: [(&str, usize); 7] = [
+        ("argon2id", 32),
+        ("bls_sign", 96),
+        ("chacha_open", 5),
+        ("chacha_seal", 21),
+        ("mlkem768_decap", 32),
+        ("mlkem768_public", 1184),
+        ("x25519_shared", 32),
+    ];
+    let fixture = common::repo().join("crates/kamotsu/tests/fixtures/h4_contracts");
+    let dir = Dir::new("h4-library");
+    let pkg = dir.path();
+    copy_package(&fixture, pkg);
+    let (ofuda, cert, artifact) = Artifact::Library(&["windows"]).release(pkg, "h4_contracts");
+    assert_eq!(ofuda["toolchain"]["saniwa_profile"], "makoto-linear/4");
+    assert_eq!(ofuda["assumptions"], json!([]));
+    assert_eq!(ofuda["capabilities"]["used"], json!([]));
+    let intrinsics = ofuda["intrinsics"].as_array().unwrap();
+    let obligations = ofuda["obligations"].as_array().unwrap();
+    assert_eq!(intrinsics.len(), CALLS.len());
+    assert_eq!(obligations.len(), 94);
+    for (record, (op, _)) in intrinsics.iter().zip(CALLS) {
+        assert_eq!(record["name"], format!("os_{op}"));
+        let helper = format!("__makoto_intrinsics::{op}_input#d.refinement.1");
+        assert!(obligations.iter().any(|o| o["id"] == helper), "{helper}");
+    }
+    let verify = success(without_lean(pkg, &["verify", "--unreviewed", &cert, &artifact]));
+    assert_eq!(verify.record("verify").unwrap()["outcome"], "accepted");
+    let evidence = || {
+        fs::read_dir(Path::new(&cert).with_extension("evidence")).unwrap()
+            .map(|entry| {
+                let file = entry.unwrap();
+                (file.file_name(), fs::read(file.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = evidence();
+    assert_eq!(before.len(), obligations.len());
+    assert_locked_rebuild(pkg, &cert, &artifact);
+    assert_eq!(before, evidence(), "locked rebuild changed the H4 evidence");
+
+    let equality = obligations.iter().position(|o|
+        o["id"].as_str().unwrap().starts_with("windows::repeated_sign#")
+    ).unwrap();
+    let changed = verify_changed_evidence_at(pkg, &cert, &artifact, equality, |ev| {
+        assert_eq!(ev["profile"], "makoto-linear/4-crypto-equality/1");
+        assert_eq!(ev.as_object_mut().unwrap().remove("prepared"), Some(json!(true)));
+    });
+    assert_evidence_refused(&changed, "native evidence does not match the regenerated profile");
+
+    let id = "windows::bls_sign#s3.assert.1";
+    let index = obligations.iter().position(|o| o["id"] == id).unwrap();
+    let changed = verify_changed_evidence_at(pkg, &cert, &artifact, index, |ev| {
+        assert_eq!(ev["id"], id);
+        let row = ev["weights"][0].as_array_mut().unwrap();
+        assert!(row.iter().any(|w| w.as_u64().unwrap() > 0));
+        row.fill(json!(0));
+    });
+    assert_evidence_refused(&changed, "rejected the arithmetic witness");
+
+    // On a fresh package, claim a wrong success count, preservation of the
+    // last writable byte, and success with an undersized output. Every
+    // operation must fail at exactly those assertions.
+    let mutant = Dir::new("h4-false");
+    let pkg = mutant.path();
+    copy_package(&fixture, pkg);
+    let file = pkg.join("src/windows.mkt");
+    let mut source = fs::read_to_string(&file).unwrap()
+        .replace("assert refused < 0;", "assert refused >= 0;");
+    let mut expected = Vec::new();
+    for (op, n) in CALLS {
+        source = source.replace(&format!("status == {n};"), "status == 0;")
+            .replace(&format!("assert out[{n}]"), &format!("assert out[{}]", n - 1));
+        for statement in [3, 4, 8] {
+            expected.push(format!("windows::{op}#s{statement}.assert.1"));
+        }
+    }
+    fs::write(file, source).unwrap();
+    let rejected = without_lean(pkg, &["build", "--release", "--unreviewed", "--native-proofs"]);
+    assert_eq!(rejected.code, 1, "{}", rejected.summary());
+    assert!(rejected.has_error("K0301"), "{}", rejected.summary());
+    let mut open: Vec<_> = rejected.messages_of("K0201").iter()
+        .map(|m| m.split('`').nth(1).unwrap().to_owned())
+        .collect();
+    open.sort();
+    assert_eq!(open, expected, "{}", rejected.summary());
+    assert!(!pkg.join("target/release").exists());
+}
+
 #[test]
 fn settlement_rejects_an_off_by_one_product() {
     let dir = Dir::new("settlement-false");
@@ -1180,4 +1273,52 @@ fn contiguous_projection_is_unavailable_across_a_gap_or_a_missing_endpoint() {
             "{replacement}"
         );
     }
+}
+
+#[test]
+fn large_array_writes_replay_with_projected_guards_without_lean() {
+    let dir = Dir::new("large-array-writes");
+    let p = dir.path();
+    fs::create_dir(p.join("src")).unwrap();
+    fs::write(p.join("Kamotsu.toml"),
+        "[package]\nname='buffers'\nversion='0.1.0'\nedition='2027'\n[toolchain]\nmakoto='0.2.0'\n[library]\nmodules=['window']\n"
+    ).unwrap();
+    let src = p.join("src/window.mkt");
+    fs::write(
+        &src,
+        r#"#[derive(Copy)]
+struct Buffer { bytes: [u8; 65535] }
+
+spec fn last_byte(s: Buffer, left: int) -> int
+    requires 0 <= left && left <= 3
+    decreases left
+{
+    if left == 0 { s.bytes[65534] as int }
+    else {
+        last_byte(Buffer { bytes: s.bytes.update(65535 - left, 17u8) }, left - 1)
+    }
+}
+fn check_bytes() {
+    assert last_byte(Buffer { bytes: [5u8; 65535] }, 3) == 17;
+}
+"#,
+    )
+    .unwrap();
+    let (ofuda, cert, artifact) = Artifact::Library(&["window"]).release(p, "buffers");
+    assert_eq!(ofuda["toolchain"]["saniwa_profile"], "makoto-linear/4");
+    success(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]));
+    assert_locked_rebuild(p, &cert, &artifact);
+    let index = ofuda["obligations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|o| o["id"] == "window::check_bytes#s0.assert.1")
+        .unwrap();
+    let changed = verify_changed_evidence_at(p, &cert, &artifact, index, |ev| {
+        assert_eq!(ev["translation"], "computed");
+        ev["weights"].as_array_mut().unwrap().push(json!([1]));
+    });
+    assert_evidence_refused(&changed, "wrong number of branches");
+    edit(&src, "}, 3) == 17", "}, 3) == 5");
+    compiler_refuses(without_lean(p, &["check"]), "window::check_bytes");
 }

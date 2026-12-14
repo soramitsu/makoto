@@ -28,16 +28,6 @@ pub const MARKER: &[u8] = b"\n#makoto-observations";
 
 /// Run every test and example natively and compare; returns the number of disagreements.
 /// Fails (with diagnostics) only when the native tool environment is unavailable.
-pub(crate) fn compare_all(
-    verified: &VerifiedPackage<'_>,
-    tests: &TestsReport,
-    examples: &ExamplesReport,
-    work: &Path,
-    r: &Reporter,
-) -> Result<usize, Diagnostics> {
-    compare(verified, tests, examples, work, r, None)
-}
-
 pub(crate) fn compare(
     verified: &VerifiedPackage<'_>,
     tests: &TestsReport,
@@ -45,6 +35,7 @@ pub(crate) fn compare(
     work: &Path,
     r: &Reporter,
     sanitizer: Option<Sanitizer>,
+    world: Option<makoto_cgen::TestWorld<'_>>,
 ) -> Result<usize, Diagnostics> {
     let mode = match sanitizer {
         Some(Sanitizer::Address) => "asan",
@@ -109,11 +100,14 @@ pub(crate) fn compare(
     if !cases.is_empty() {
         let ids = insert_cases(&mut suite, cases);
         let runtime = crate::compiler::runtime_of(verified.package());
-        let built = if let Some(san) = sanitizer {
+        if sanitizer.is_some() {
             r.status("Native", format!("running {mode} instrumentation"));
-            let needs = makoto_cgen::HostNeeds::of_program(&suite);
+        }
+        let needs = makoto_cgen::HostNeeds::of_program(&suite);
+        let built = if sanitizer.is_some() || (world.is_some() && needs.runtime()) {
             let libraries = super::host_libraries(needs)?;
-            makoto_cgen::recipe::build_checked_suite(&suite, &ids, &runtime, &recipe, &libraries, work, Some(san))?
+            makoto_cgen::check_target(&suite, recipe.target())?;
+            makoto_cgen::recipe::build_checked_suite_with_world(&suite, &ids, &runtime, &recipe, &libraries, work, sanitizer, world)?
         } else {
             super::build_checked_with(&suite, &ids, &runtime, &recipe, work)?
         };

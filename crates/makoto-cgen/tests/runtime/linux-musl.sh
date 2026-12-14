@@ -25,6 +25,7 @@ clang "${flags[@]}" -c "$src/host_io.c" -o "$out/io.o"
 clang "${flags[@]}" -c "$src/host_net.c" -o "$out/net.o"
 clang "${flags[@]}" -c "$here/sched_test.c" -o "$out/test.o"
 clang "${flags[@]}" -c "$here/env_snapshot.c" -o "$out/snapshot.o"
+clang "${flags[@]}" -c "$here/world_inputs.c" -o "$out/world.o"
 clang -target "$arch-unknown-linux-musl" -c "$src/rt_switch_$context.S" -o "$out/switch.o"
 for allocator in musl mimalloc; do
     defines=()
@@ -38,9 +39,11 @@ for allocator in musl mimalloc; do
         "$sys/crt1.o" "$sys/crti.o" "$out"/{io,net,test,switch,scheduler}.o "${extras[@]}" \
         "$sys/libc.a" "$clang_dir/lib/linux/libclang_rt.builtins-$arch.a" "$sys/crtn.o" -o "$out/sched"
     echo "Running $arch with $allocator"
-    ld.lld --static --no-undefined --fatal-warnings -z noexecstack \
-        "$sys/crt1.o" "$sys/crti.o" "$out"/{io,net,snapshot,switch,scheduler}.o "${extras[@]}" \
-        "$sys/libc.a" "$clang_dir/lib/linux/libclang_rt.builtins-$arch.a" "$sys/crtn.o" -o "$out/snapshot"
-    "$out/snapshot"
+    for probe in snapshot world; do
+        ld.lld --static --no-undefined --fatal-warnings -z noexecstack \
+            "$sys/crt1.o" "$sys/crti.o" "$out"/{io,net,switch,scheduler}.o "$out/$probe.o" "${extras[@]}" \
+            "$sys/libc.a" "$clang_dir/lib/linux/libclang_rt.builtins-$arch.a" "$sys/crtn.o" -o "$out/$probe"
+        "$out/$probe"
+    done
     "$out/sched" 2 256 all
 done

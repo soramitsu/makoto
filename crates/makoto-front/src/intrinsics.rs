@@ -11,7 +11,7 @@ use makoto_validate::build;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-mod x25519;
+mod crypto;
 
 pub(crate) const DECLARATIONS: &str = include_str!("../../../std/intrinsics.spec.mkt");
 
@@ -21,13 +21,15 @@ fn declarations(text: &str) -> Result<BTreeMap<String, ast::FnItem>, String> {
         return Err(format!("invalid embedded intrinsic declarations: {d:?}"));
     }
     let mut names = BTreeMap::new();
-    let mut x25519_symbol = false;
+    let mut symbols = std::collections::BTreeSet::new();
     for item in tree.items {
         if let ast::ItemKind::SpecFn(f) = &item.kind {
-            if !item.vis.is_pub() || !item.attrs.is_empty() || x25519_symbol || !x25519::symbol(f) {
+            if !item.vis.is_pub()
+                || !item.attrs.is_empty()
+                || !crypto::symbol(f).is_some_and(|op| symbols.insert(op))
+            {
                 return Err("unexpected intrinsic spec function declaration".into());
             }
-            x25519_symbol = true;
             continue;
         }
         let ast::ItemKind::Fn(f) = item.kind else {
@@ -45,8 +47,15 @@ fn declarations(text: &str) -> Result<BTreeMap<String, ast::FnItem>, String> {
             return Err("duplicate embedded intrinsic declaration".into());
         }
     }
-    if x25519_symbol != names.contains_key(HostOp::X25519Public.name()) {
-        return Err("x25519 public operation and symbol must be declared together".into());
+    for &op in HostOp::ALL {
+        if crypto::symbol_name(op).is_some()
+            && symbols.contains(&op) != names.contains_key(op.name())
+        {
+            return Err(format!(
+                "{} and its symbol must be declared together",
+                op.name()
+            ));
+        }
     }
     Ok(names)
 }
@@ -149,7 +158,9 @@ fn normalize(e: &mut Spec) -> bool {
                 })
         }
         Old(x) | View(x) | Lift(x) | Not(x) | Neg(x) | Capacity(x) | SeqLen(x) => normalize(x),
-        Binary(_, x, y) | SeqPush(x, y) | SeqConcat(x, y) | SeqIndex(x, y) => normalize(x) && normalize(y),
+        Binary(_, x, y) | SeqPush(x, y) | SeqConcat(x, y) | SeqIndex(x, y) => {
+            normalize(x) && normalize(y)
+        }
         SeqUpdate(s, i, v) | SeqSubrange(s, i, v) => normalize(s) && normalize(i) && normalize(v),
         _ => false,
     }
@@ -359,8 +370,8 @@ pub(crate) fn append(env: &mut Env, program: &mut Program) -> Result<(), Diagnos
         let mut f = build::intrinsic_record(program, i, &args)
             .ok_or_else(|| invalid(format!("invalid instance of {i:?}")))?;
         if let Some(d) = table.get(build::intrinsic_name(i)) {
-            if i == Intrinsic::Host(HostOp::X25519Public) {
-                x25519::attach(env, program, &mut f, d, span)?;
+            if matches!(i, Intrinsic::Host(op) if crypto::symbol_name(op).is_some()) {
+                crypto::attach(env, program, &mut f, d, span)?;
             } else {
                 attach(env, &mut f, &args, d)?;
             }
@@ -404,20 +415,46 @@ mod tests {
                 }}"
             );
             let p = crate::check_linked_package_as(
-                LanguageProfile::V0_2, &[("src/main.mkt", source.as_bytes())], &crate::Options::default(), &[],
-            ).unwrap().program;
-            let f = p.fns.iter().find(|f| f.intrinsic == Some(Intrinsic::Heap(HeapOp::SliceSwap))).unwrap();
+                LanguageProfile::V0_2,
+                &[("src/main.mkt", source.as_bytes())],
+                &crate::Options::default(),
+                &[],
+            )
+            .unwrap()
+            .program;
+            let f = p
+                .fns
+                .iter()
+                .find(|f| f.intrinsic == Some(Intrinsic::Heap(HeapOp::SliceSwap)))
+                .unwrap();
             assert_eq!((f.requires.len(), f.ensures.len()), (2, 2));
-            assert!(f.requires.iter().chain(&f.ensures).all(|c| c.origin == ClauseOrigin::Intrinsic));
-            let SpecKind::Binary(SpecBinOp::Eq, _, rhs) = &f.ensures[1].prop.kind else { panic!() };
-            let SpecKind::SeqUpdate(first, _, second) = &rhs.kind else { panic!() };
-            let SpecKind::SeqUpdate(_, _, first) = &first.kind else { panic!() };
+            assert!(f
+                .requires
+                .iter()
+                .chain(&f.ensures)
+                .all(|c| c.origin == ClauseOrigin::Intrinsic));
+            let SpecKind::Binary(SpecBinOp::Eq, _, rhs) = &f.ensures[1].prop.kind else {
+                panic!()
+            };
+            let SpecKind::SeqUpdate(first, _, second) = &rhs.kind else {
+                panic!()
+            };
+            let SpecKind::SeqUpdate(_, _, first) = &first.kind else {
+                panic!()
+            };
             for v in [first, second] {
-                let SpecKind::SeqIndex(seq, _) = &v.kind else { panic!() };
-                let SpecKind::View(entry) = &seq.kind else { panic!() };
+                let SpecKind::SeqIndex(seq, _) = &v.kind else {
+                    panic!()
+                };
+                let SpecKind::View(entry) = &seq.kind else {
+                    panic!()
+                };
                 assert!(matches!(entry.kind, SpecKind::Old(_)));
             }
-            makoto_interp::Interpreter::new(&p).unwrap().run_entry(&mut Vec::new()).unwrap()
+            makoto_interp::Interpreter::new(&p)
+                .unwrap()
+                .run_entry(&mut Vec::new())
+                .unwrap()
         };
         for (i, j, expected) in [(0, 1, 213), (1, 2, 132), (2, 2, 123)] {
             let entry = swap(i, j);
@@ -426,7 +463,10 @@ mod tests {
         }
         for (i, j) in [(3, 0), (0, 3)] {
             let entry = swap(i, j);
-            assert!(matches!(entry.run.outcome, makoto_interp::Outcome::Inconclusive(_)));
+            assert!(matches!(
+                entry.run.outcome,
+                makoto_interp::Outcome::Inconclusive(_)
+            ));
         }
     }
 
@@ -443,6 +483,8 @@ mod tests {
         let program = build::ProgramBuilder::new("test").finish();
         let original = declarations(DECLARATIONS).unwrap();
         for (op, clause) in [
+            (HostOp::ReadAt, "requires pos > 0"),
+            (HostOp::TlsAlpn, "requires h > 0"),
             (HostOp::Recv, "requires n > 0"),
             (
                 HostOp::Random,

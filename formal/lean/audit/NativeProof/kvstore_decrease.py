@@ -1,19 +1,26 @@
 """Check kvstore descent, history updates, map refinements and bucket operations."""
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 
+from get_allocation import check as check_get
+from linked_reports import compare_coverage
 from linked_goals import fill_theorems, observer, verified_statements
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 # Exact production Defs, including the guarded descent proof inside replay.
 DEFS = "27da3d89136b288436ff24e40d3fa302ee4b05ea489aa6ea236198d514a80f7e"
+# Ordered ID, class and digest rows for each local source module.
+STORE_INVENTORY = "c36d308e8dd93b91d72417823553fa122502d6253d9c0cb7913e2b35d0056621"
+MAIN_INVENTORY = "34f64d727efe9605be88ed53913b008f08b9f9156a96b2abcb3f20f2763460bf"
+# Includes the ten return goals already pinned in LOOKUP and RETURNS.
+MAP = "collections::collections::HashMap<string::String,Vec<u8>>"
+MAP_INVENTORY = "07c6bbe868dfbf0a0b9e3788b6eeac7102a8fd9d932e03662d783e95a593505c"
 # The rules-2 digests include Defs. Both view and origin now take the
 # underlying Store record together with its table validity predicate.
 REFINEMENTS = {
@@ -280,6 +287,54 @@ EARLY_RETURNS = {
 }
 
 
+# All 42 rules-2 goals of the nine linked collection examples, including
+# literal preconditions, value well-formedness and forbidden observations.
+COLLECTION_EXAMPLES = {
+    "collections::@example1#d.example.1": "7f78796075d8eb07934ff2301c8d5052977b368a834cd11f90cf88a81f999252",
+    "collections::@example1#d.example.2": "3707b0b5213cb71668433d615aacd8532c15d964408d89130f040615d83951a5",
+    "collections::@example2#d.example.1": "797019e6e4487402b94a430e3e8001c66ac9b03e1162c5638881722dcd6cbefd",
+    "collections::@example2#d.example.2": "d3dd3379a9f9e48d2fb912a2490e875599e088156aa0e5287ce5d4b0aa3da7b1",
+    "collections::@example2#d.spec_wf.1": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example3#d.example.1": "48bf509a55739d69fc0e56288b090f8e4d35d7a417e0f7c9133182e0c07f641b",
+    "collections::@example3#d.example.2": "74fc151f420c83a85306365ffb9f00b96cfd6773e673af3a502e3f4911bcc5a5",
+    "collections::@example3#d.example.3": "9f4480629d8cfe03ccceeb52b4ff7ba39836e241639da504f913aaff67faf1d8",
+    "collections::@example3#d.spec_wf.1": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example3#d.spec_wf.2": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example4#d.example.1": "f91955d0c0aed4b982b2c41c852cd1fe5e9ff44560adb0e6859511b1931af078",
+    "collections::@example4#d.example.2": "74fc151f420c83a85306365ffb9f00b96cfd6773e673af3a502e3f4911bcc5a5",
+    "collections::@example4#d.example.3": "85c604c6866cfc7537d0a93e893509a80ff94981e695f0db05565d72b60f04a0",
+    "collections::@example4#d.spec_wf.1": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example4#d.spec_wf.2": "eb180b035d1559698fd03b83d720ddb1915d34d6782dedcedc3867d0e5180d06",
+    "collections::@example5#d.example.1": "1c9346d66209ebf5ffb19803a761cd07a9f14a41e172a34db822e77657041f86",
+    "collections::@example5#d.example.2": "5e4eb7ec1578a95be5c937bda8888db80051f14d5a7d37cebb07190fad06adfa",
+    "collections::@example5#d.example.3": "2f6d4fc65f3436f40bee14416b8b8a59c7328bcda16f9f7ae328b5d996b8f7c2",
+    "collections::@example5#d.spec_wf.1": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example5#d.spec_wf.2": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example6#d.example.1": "cb9bd88ccfe8b3a3e98ff93a620c28216fd6bd7759455da2697cfbff255964b2",
+    "collections::@example6#d.example.2": "74fc151f420c83a85306365ffb9f00b96cfd6773e673af3a502e3f4911bcc5a5",
+    "collections::@example6#d.example.3": "a791aabb5873239f070c57eb791277133ed55cd2a04ec2fb1787e4dffa355168",
+    "collections::@example6#d.spec_wf.1": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example6#d.spec_wf.2": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example6#d.spec_wf.3": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example7#d.example.1": "5637561174ec8a51347ae3405d0b37d900824cd7687cd9864f00b5ca0a754fd7",
+    "collections::@example7#d.example.2": "74fc151f420c83a85306365ffb9f00b96cfd6773e673af3a502e3f4911bcc5a5",
+    "collections::@example7#d.example.3": "f904b896ba55d54524c6fd76c7ec3106b64534f9983455b3c4b6682f00555545",
+    "collections::@example7#d.spec_wf.1": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example7#d.spec_wf.2": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example7#d.spec_wf.3": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example8#d.example.1": "917ed77fa9e593feca2a2b8d008792847a576e9329e1ca566ba2468abe873bed",
+    "collections::@example8#d.example.2": "74fc151f420c83a85306365ffb9f00b96cfd6773e673af3a502e3f4911bcc5a5",
+    "collections::@example8#d.example.3": "2fb86e83d474fc44d21b37b57ffd69007501e80042dfb923bf1831186c6e05be",
+    "collections::@example8#d.spec_wf.1": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example8#d.spec_wf.2": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example9#d.example.1": "7b4f48de0d65b232cc9c72e7f1f36d127bebd0dca50fb7f10b130c7692c199f0",
+    "collections::@example9#d.example.2": "74fc151f420c83a85306365ffb9f00b96cfd6773e673af3a502e3f4911bcc5a5",
+    "collections::@example9#d.example.3": "4796da13f250d0303d0a0654d257aa48e7da1a9dbbd0f076dd0a351fe38a3f8a",
+    "collections::@example9#d.spec_wf.1": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+    "collections::@example9#d.spec_wf.2": "45e8b69f1152e79bf0d3590bba2ea316e101bbf882ec3ffb4c7e379398b2dc5a",
+}
+
+
 def observe(work, release):
     exe = observer(work, HERE / "kvstore_decrease.rs", release)
     dirs = ["examples/0.2/kvstore/src", "std/collections/src", "std/text/src"]
@@ -290,42 +345,26 @@ def observe(work, release):
     return raw.decode("utf-8")
 
 
-def compare_coverage(work, path):
-    """Match the complete goal inventory. A report alone cannot establish replay."""
-    def unique(pairs):
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError("duplicate JSON field in coverage report")
-        return fields
-
-    report = json.loads(path.read_bytes(), object_pairs_hook=unique)
-    expected = (work / "inventory.tsv").read_text(encoding="utf-8").splitlines()
-    rows = report["obligations"]
-    if report["package"] != "kvstore" or report["total"] != len(expected) or len(rows) != len(expected):
-        raise ValueError(f"expected a full kvstore coverage report with {len(expected)} goals")
-    for i, (line, row) in enumerate(zip(expected, rows), 1):
-        item, kind, digest = line.split("\t")
-        if (row["id"], row["class"], row["goal_digest"]) != (item, kind, digest):
-            raise ValueError(f"coverage differs at obligation {i}, expected {item} ({kind}, {digest})")
-    print(f"Matched the ordered IDs, classes and digests of all {len(rows)} kvstore coverage goals.")
-
-
-def statements(work, definitions, template, goals):
+def statements(work, definitions, template, goals, directory=HERE):
     rows = []
     for item, expected in goals.items():
         digest, statement = (work / f"{item}.goal").read_bytes().decode("utf-8").split("\n", 1)
         if digest != "sha256:" + expected:
             raise ValueError(f"review the changed {item} statement in {template}")
         rows.append((item, digest, statement))
-    return fill_theorems(HERE / template, verified_statements(definitions, rows))
+    return fill_theorems(directory / template, verified_statements(definitions, rows))
+
+
+def exit_suffixes(method):
+    count = {"put": 6, "delete": 4}[method]
+    return ["refinement.1", *(f"postcondition.{i}" for i in range(1, count + 1))]
 
 
 def early_returns(work, definitions):
     proofs = []
     for prefix, expected in EARLY_RETURNS.items():
         method, site = prefix.removeprefix("kvstore::").split("#")
-        count = {"put": 6, "delete": 4}[method]
-        suffixes = ["refinement.1", *(f"postcondition.{i}" for i in range(1, count + 1))]
+        suffixes = exit_suffixes(method)
         rows = []
         for suffix in suffixes:
             name = f"{prefix}.{suffix}"
@@ -341,6 +380,56 @@ def early_returns(work, definitions):
         proof = fill_theorems(HERE / f"Store{method.title()}Early.lean.inc", slots)
         ns = f"NativeProof.StoreEarly.{method}_{site}"
         proofs.append(f"namespace {ns}\n{proof}\nend {ns}\n")
+    return "\n".join(proofs)
+
+
+def store_inventory(work):
+    """Read the pinned scope shared by the proof driver and the coverage comparison."""
+    inventory = (work / "inventory.tsv").read_bytes().splitlines(keepends=True)
+    pending = {}
+    for module, expected in (("kvstore", STORE_INVENTORY), ("main", MAIN_INVENTORY), (MAP, MAP_INVENTORY)):
+        rows = [line for line in inventory if line.startswith(f"{module}::".encode())]
+        if hashlib.sha256(b"".join(rows)).hexdigest() != expected:
+            raise ValueError(f"review the changed {module} module inventory")
+        for line in rows:
+            name, _, digest = line.decode().rstrip("\n").split("\t")
+            if name in pending:
+                raise ValueError(f"duplicate store obligation {name}")
+            pending[name] = digest.removeprefix("sha256:")
+    return pending
+
+
+def remaining_store(work, definitions, templates=HERE):
+    """Partition the store, its callers and the complete public HashMap operations."""
+    pending = store_inventory(work)
+    # Account for the separately pinned proofs, including templates reused
+    # at multiple early exits. A second use of any ID must fail.
+    checked = [f"kvstore::{item}#d.refinement.1" for item in REFINEMENTS]
+    checked.extend(f"kvstore::{item}" for item in HISTORY)
+    checked.extend(RESULTS)
+    checked.extend(item for item in LOOKUP if item.startswith(MAP + "::"))
+    checked.extend(RETURNS)
+    for prefix in EARLY_RETURNS:
+        method = prefix.removeprefix("kvstore::").split("#")[0]
+        checked.extend(f"{prefix}.{suffix}" for suffix in exit_suffixes(method))
+    for item in checked:
+        if pending.pop(item, None) is None:
+            raise ValueError(f"unknown or repeated store obligation {item}")
+
+    proofs = []
+    for part in ("Read", "Bytes", "Copy", "Restore", "Popped", "OriginWrites",
+                 "WriterSteps", "Undo", "PublicExamples", "UndoExamples", "WriteExamples",
+                 "Caller", "CallerUndo", "Demo", "MapView", "MapGet", "MapInsert", "MapDelete"):
+        template = f"Store{part}.lean.inc"
+        source = (templates / template).read_text(encoding="utf-8")
+        goals = {}
+        for item in re.findall(r"^theorem \w+ : @(\S+)@ := by$", source, re.MULTILINE):
+            if item not in pending:
+                raise ValueError(f"unknown or repeated store obligation {item} in {template}")
+            goals[item] = pending.pop(item)
+        proofs.append(statements(work, definitions, template, goals, templates))
+    if pending:
+        raise ValueError(f"missing store proof for {next(iter(pending))}")
     return "\n".join(proofs)
 
 
@@ -388,6 +477,7 @@ open MakotoPkg
 def admitted {params} : Prop := {domain}
 end NativeProof.StoreOrigin
 """
+    check += (HERE / "StoreTable.lean.inc").read_text(encoding="utf-8")
     check += (HERE / "StoreOrigin.lean.inc").read_text(encoding="utf-8")
     return check, inverted, weak
 
@@ -400,23 +490,28 @@ def main():
                          help="compare the complete goal list with a kvstore proof-coverage JSON report")
     reports.add_argument("--coverage-only", type=Path, metavar="REPORT",
                          help="compare the JSON report and check statement identities without running Lean")
+    parser.add_argument("--kamotsu", type=Path, metavar="PATH", help="compiler that produced the coverage report")
     args = parser.parse_args()
+    report = args.coverage or args.coverage_only
+    if bool(report) != bool(args.kamotsu):
+        parser.error("supply --kamotsu with a coverage report")
     with tempfile.TemporaryDirectory(prefix="kvstore-decrease-") as tmp:
         work = Path(tmp)
         definitions = observe(work, args.release)
-        report = args.coverage or args.coverage_only
         if report is not None:
-            compare_coverage(work, report)
+            compare_coverage(work, report, kamotsu=args.kamotsu, definitions=definitions)
         checked, inverted, weak = witnesses(definitions)
         checked += "\n" + statements(work, definitions, "StoreView.lean.inc", REFINEMENTS)
         checked += "\n" + statements(work, definitions, "StorePush.lean.inc", HISTORY)
         checked += "\n" + statements(work, definitions, "StoreLookup.lean.inc", LOOKUP)
         checked += "\n" + (HERE / "StoreChains.lean.inc").read_text(encoding="utf-8")
+        checked += "\n" + statements(work, definitions, "StoreExamples.lean.inc", COLLECTION_EXAMPLES)
         checked += "\n" + statements(work, definitions, "StoreWrites.lean.inc", WRITES)
         checked += "\n" + statements(work, definitions, "StoreReturns.lean.inc", RETURNS)
         checked += "\n" + statements(work, definitions, "StoreLaws.lean.inc", UPDATE_LAWS)
         checked += "\n" + statements(work, definitions, "StoreResults.lean.inc", RESULTS)
         checked += "\n" + early_returns(work, definitions)
+        checked += "\n" + remaining_store(work, definitions)
         if args.coverage_only is not None:
             print("Checked linked declarations and theorem statement identities. Lean proofs were skipped.")
             return
@@ -427,6 +522,7 @@ def main():
         (work / axioms).parent.mkdir(parents=True)
         (work / axioms).write_bytes((HERE / axioms.name).read_bytes())
         subprocess.run([*opts, "-o", axioms.with_suffix(".olean"), axioms], cwd=work, env=env, check=True)
+        check_get(work, env)
         (work / "Descent.lean").write_text(checked)
         subprocess.run([*opts, "-o", "Descent.olean", "Descent.lean"], cwd=work, env=env, check=True)
         subprocess.run(["leanchecker", "Descent"], cwd=work, env=env, check=True)
@@ -442,11 +538,12 @@ def main():
           "weak and inverse controls, the original termination goal and twelve history helper obligations, "
           "the emitted replay_one and rollback_insert/delete statements, restoration at every key, "
           "conditional origin preservation, incorrect saved values, both table search lemmas, "
-          "both try_get_clone return sites, eight table update lemma conclusions, "
-          "all eight try_insert and remove postconditions, 49 map and sequence obligations "
-          "from 21 helpers, 92 put and delete obligations including all 68 postconditions "
-          "and all 13 exit refinements, and the original "
-          "view, restore, replay and origin refinement statements.")
+          "both try_get_clone return sites, all 42 goals of nine collection examples, "
+          "eight table update lemma conclusions, "
+          "all 95 HashMap operation goals including the ten return goals, 49 map and sequence obligations "
+          "from 21 helpers, and all 340 obligations of module kvstore, including "
+          "all 23 undo obligations and all 71 goals of its 13 examples. "
+          "Checked all 74 caller obligations in main, including 24 for undo.")
 
 
 if __name__ == "__main__":

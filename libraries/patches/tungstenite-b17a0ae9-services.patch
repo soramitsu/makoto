@@ -1,0 +1,1281 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index 62cd611..d07a574 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -4,13 +4,16 @@ version = "0.1.0"
+ edition = "2027"
+
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+
+ [library]
+ modules = ["websocket"]
+
+ [capabilities]
+-io = true
++net = true
++rand = true
++time = true
+
+ [dependencies]
+ sha1 = { path = "../sha1" }
+diff --git a/Kotowari.toml b/Kotowari.toml
+new file mode 100644
+index 0000000..7e026fa
+--- /dev/null
++++ b/Kotowari.toml
+@@ -0,0 +1,2 @@
++[capabilities]
++allow = ["net", "rand", "time"]
+diff --git a/README.md b/README.md
+index 0a51b56..5d3f7d6 100644
+--- a/README.md
++++ b/README.md
+@@ -6,4 +6,27 @@ A native RFC 6455 client for binary WebSocket protocols. The caller owns an esta
+
+ The client supports the HTTP/1.1 upgrade and uncompressed binary messages. It requests no extensions. The header limit is 16 KiB with at most 128 fields. Each received message is limited by the caller's buffer.
+
+-Run `kamotsu test --native` from the package with the dependency directories named in `Kamotsu.toml` beside it.
++## Checking the services export
++
++The 0.2 export uses `net`, `rand` and `time`. Stream sends and receives
++use the supplied deadline. The caller retains responsibility for closing
++the connection. Select `--export-services tungstenite` with the pinned
++dependencies to get the matching random, SHA-1, Base64 and UTF-8 libraries.
++
++Run from this package directory.
++
++```sh
++kamotsu check
++kamotsu test --native --world conformance/world.json
++kamotsu build --release --unreviewed
++kamotsu verify --unreviewed --policy Kotowari.toml target/release/tungstenite.ofuda target/release/tungstenite
++kamotsu --package conformance build
++python3 -B conformance/check.py
++```
++
++The test world supplies bytes for the linked random library examples.
++The separate loopback driver uses OS entropy and the real TCP runtime.
++It checks the handshake, field count and size limits, refused upgrades,
++client masking, fragmented input, PING and close frames. It does not
++exercise TLS or establish a proof of the ongoing connection. The local
++release uses no specification approval.
+diff --git a/conformance/Kamotsu.toml b/conformance/Kamotsu.toml
+new file mode 100644
+index 0000000..a864e4b
+--- /dev/null
++++ b/conformance/Kamotsu.toml
+@@ -0,0 +1,17 @@
++[package]
++name = "websocket_client"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[dependencies]
++tungstenite = { path = ".." }
++
++[capabilities]
++net = true
++time = true
++rand = true
++env = true
+diff --git a/conformance/check.py b/conformance/check.py
+new file mode 100644
+index 0000000..7d7816d
+--- /dev/null
++++ b/conformance/check.py
+@@ -0,0 +1,124 @@
++"""Exercise a freshly compiled Makoto client against a local WebSocket peer."""
++import base64
++import hashlib
++from pathlib import Path
++import socket
++import subprocess
++
++
++def expect(condition, detail):
++    if not condition:
++        raise AssertionError(detail)
++
++
++def read_exact(conn, count):
++    buf = bytearray()
++    while len(buf) < count:
++        chunk = conn.recv(count - len(buf))
++        expect(chunk, "client disconnected mid-frame")
++        buf.extend(chunk)
++    return bytes(buf)
++
++
++def masked(conn, opcode, expected):
++    first, second = read_exact(conn, 2)
++    expect(first == 128 + opcode and second == 128 + len(expected), "frame type, mask or length")
++    mask = read_exact(conn, 4)
++    payload = read_exact(conn, len(expected))
++    expect(bytes(b ^ mask[i % 4] for i, b in enumerate(payload)) == expected, "unmasked payload")
++
++
++def handshake(conn, mode):
++    request = bytearray()
++    while not request.endswith(b"\r\n\r\n"):
++        expect(len(request) < 2048, "oversize request")
++        request.extend(read_exact(conn, 1))
++    lines = bytes(request).split(b"\r\n")
++    expect(lines[0] == b"GET /events HTTP/1.1", "request line")
++    pairs = [line.split(b": ", 1) for line in lines[1:] if line]
++    fields = dict(pairs)
++    expect(len(pairs) == len(fields) == 6 and fields[b"Host"] == b"localhost", "header multiplicity")
++    expect(fields[b"Upgrade"] == b"websocket" and fields[b"Connection"] == b"Upgrade", "upgrade")
++    expect(fields[b"Sec-WebSocket-Version"] == b"13", "version")
++    expect(fields[b"Sec-WebSocket-Protocol"] == b"makoto-v1", "subprotocol")
++    key = fields[b"Sec-WebSocket-Key"]
++    nonce = base64.b64decode(key, validate=True)
++    expect(len(key) == 24 and len(nonce) == 16 and base64.b64encode(nonce) == key, "client nonce")
++    if mode == "refused":
++        conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
++        return
++    challenge = hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
++    accept = base64.b64encode(challenge)
++    if mode == "bad challenge":
++        accept = base64.b64encode(bytes([challenge[0] ^ 1]) + challenge[1:])
++    protocol = b"other" if mode == "bad protocol" else b"makoto-v1"
++    status = b"600" if mode == "bad status" else b"101"
++    connection = b"keep-alive,\tUpGrAdE"
++    if mode == "trailing comma":
++        connection += b","
++    head = (b"HTTP/1.1 " + status + b" Switching Protocols\r\nUpgrade: websocket\r\n"
++            b"Connection: " + connection + b"\r\nSec-WebSocket-Accept: " + accept
++            + b"\r\nSec-WebSocket-Protocol: " + protocol + b"\r\n")
++    if mode == "duplicate":
++        head += b"Sec-WebSocket-Protocol: " + protocol + b"\r\n"
++    elif mode in ("128 fields", "129 fields"):
++        head += b"X: a\r\n" * (124 if mode == "128 fields" else 125)
++    elif mode in ("16384 bytes", "16385 bytes"):
++        limit = 16384 if mode == "16384 bytes" else 16385
++        head += b"X: " + b"a" * (limit - len(head) - 7) + b"\r\n"
++    conn.sendall(head + b"\r\n")
++
++
++CASES = {
++    "fragmented": 0, "refused": 21, "bad challenge": 22, "bad protocol": 22,
++    "bad status": 22, "duplicate": 22, "trailing comma": 22,
++    "128 fields": 0, "129 fields": 22, "16384 bytes": 0, "16385 bytes": 22,
++    "too long": 23, "close": 24, "orphan continuation": 25,
++}
++
++
++def exchange(conn, mode):
++    conn.settimeout(15)
++    handshake(conn, mode)
++    if CASES[mode] in (21, 22):
++        return
++    masked(conn, 2, b"subscribe")
++    if CASES[mode] == 0:
++        conn.sendall(b"\x02\x02he\x89\x02ok")
++        masked(conn, 10, b"ok")
++        conn.sendall(b"\x80\x03llo")
++        masked(conn, 8, b"\x03\xe8")
++    elif mode == "too long":
++        conn.sendall(b"\x82\x7e\x00\x81")
++        masked(conn, 8, b"\x03\xf1")
++    elif mode == "close":
++        conn.sendall(b"\x88\x02\x03\xe8")
++        masked(conn, 8, b"\x03\xe8")
++    elif mode == "orphan continuation":
++        conn.sendall(b"\x80\x00")
++        masked(conn, 8, b"\x03\xea")
++
++
++def main():
++    binary = Path(__file__).resolve().parent / "target/debug/websocket_client"
++    for mode, expected in CASES.items():
++        with socket.socket() as listener:
++            listener.bind(("127.0.0.1", 0))
++            listener.settimeout(20)
++            listener.listen(1)
++            port = f"{listener.getsockname()[1]:05d}"
++            with subprocess.Popen([binary, port]) as child:
++                try:
++                    conn, _ = listener.accept()
++                    with conn:
++                        exchange(conn, mode)
++                    code = child.wait(timeout=15)
++                    expect(code == expected, f"{mode} returned {code}, expected {expected}")
++                finally:
++                    if child.poll() is None:
++                        child.kill()
++        print(f"passed {mode}", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/conformance/src/main.mkt b/conformance/src/main.mkt
+new file mode 100644
+index 0000000..e62081c
+--- /dev/null
++++ b/conformance/src/main.mkt
+@@ -0,0 +1,107 @@
++use websocket::State;
++
++fn port() -> u16
++    uses env
++{
++    let mut bytes = [0u8; 5];
++    let got = os_arg(1, &mut bytes);
++    if got != 5 {
++        return 0;
++    }
++    let mut value = 0u32;
++    let mut i: usize = 0;
++    while i < 5
++        invariant value <= 65535
++        decreases 5 - i
++    {
++        if bytes[i] < 48 || bytes[i] > 57 {
++            return 0;
++        }
++        let next = value * 10 + ((bytes[i] - 48) as u32);
++        if next > 65535 {
++            return 0;
++        }
++        value = next;
++        i += 1;
++    }
++    value as u16
++}
++
++fn exchange(h: i64, deadline: i64) -> u8
++    uses net, time, rand
++    requires deadline > 0
++{
++    let request = b"GET /events HTTP/1.1\r\nHost: localhost\r\n";
++    let n = os_send(h, &request, 0, request.len(), deadline as u64);
++    if n != request.len() as i64 {
++        return 11;
++    }
++    let protocol = b"makoto-v1";
++    let handshake = websocket::upgrade(h, &protocol, deadline);
++    if handshake.state == State::Http && handshake.code == 403 {
++        return 21;
++    }
++    if handshake.state == State::Protocol {
++        return 22;
++    }
++    if handshake.state != State::Upgraded || handshake.code != 101 {
++        return 12;
++    }
++    let msg = b"subscribe";
++    if !websocket::send_binary(h, &msg, msg.len(), deadline) {
++        return 13;
++    }
++    let mut buf = [0u8; 128];
++    let reply = websocket::receive(h, &mut buf, deadline);
++    if reply.state == State::Binary {
++        if reply.used != 5
++            || buf[0] != 104
++            || buf[1] != 101
++            || buf[2] != 108
++            || buf[3] != 108
++            || buf[4] != 111 {
++            return 14;
++        }
++        if !websocket::close(h, deadline) {
++            return 15;
++        }
++        return 0;
++    }
++    if reply.used != 0 {
++        return 16;
++    }
++    if reply.state == State::Capacity && reply.code == 1009 {
++        return 23;
++    }
++    if reply.state == State::Closed && reply.code == 1000 {
++        return 24;
++    }
++    if reply.state == State::Protocol && reply.code == 1002 {
++        return 25;
++    }
++    17
++}
++
++fn main() -> u8
++    uses net, time, rand, env
++{
++    let num = port();
++    if num == 0 {
++        return 1;
++    }
++    let host = b"127.0.0.1";
++    let fd = os_connect(&host, host.len(), num, 5000);
++    if fd < 0 {
++        return 2;
++    }
++    let now = os_steady_ms();
++    let mut code = 3u8;
++    if now >= 0 && now <= i64::MAX - 10000 {
++        code = exchange(fd, now + 10000);
++    }
++    let closed = os_net_close(fd);
++    if closed != 0 {
++        return 4;
++    }
++    code
++}
+diff --git a/conformance/world.json b/conformance/world.json
+new file mode 100644
+index 0000000..8d769f5
+--- /dev/null
++++ b/conformance/world.json
+@@ -0,0 +1 @@
++{"env":{},"args":[],"steady_ms":[],"unix_ms":[],"random_hex":"ffffffffffffffff"}
+diff --git a/src/websocket.mkt b/src/websocket.mkt
+index e863991..5e9e907 100644
+--- a/src/websocket.mkt
++++ b/src/websocket.mkt
+@@ -1,9 +1,12 @@
+-fn reply(state: State, code: u16, used: usize) -> Reply {
++fn reply(state: State, code: u16, used: usize) -> Reply
++    ensures result.state == state && result.code == code
++    ensures result.used == used
++{
+     Reply { state: state, code: code, used: used }
+ }
+
+ fn write_all(fd: i64, data: &[u8], end: usize, deadline: i64) -> bool
+-    uses io
++    uses net, time
+ {
+     if end > data.len() {
+         return false;
+@@ -16,7 +19,7 @@ fn write_all(fd: i64, data: &[u8], end: usize, deadline: i64) -> bool
+         if now < 0 || now >= deadline {
+             return false;
+         }
+-        let n = os_write(fd, &data, at, end - at);
++        let n = os_send(fd, &data, at, end - at, deadline as u64);
+         if n <= 0 || n as usize > end - at {
+             return false;
+         }
+@@ -26,7 +29,7 @@ fn write_all(fd: i64, data: &[u8], end: usize, deadline: i64) -> bool
+ }
+
+ fn read_exact(fd: i64, data: &mut [u8], start: usize, end: usize, deadline: i64) -> bool
+-    uses io
++    uses net, time
+ {
+     if start > end || end > data.len() {
+         return false;
+@@ -39,7 +42,7 @@ fn read_exact(fd: i64, data: &mut [u8], start: usize, end: usize, deadline: i64)
+         if now < 0 || now >= deadline {
+             return false;
+         }
+-        let n = os_read(fd, &mut data, at, end - at);
++        let n = os_recv(fd, &mut data, at, end - at, deadline as u64);
+         if n <= 0 || n as usize > end - at {
+             return false;
+         }
+@@ -48,129 +51,522 @@ fn read_exact(fd: i64, data: &mut [u8], start: usize, end: usize, deadline: i64)
+     true
+ }
+
+-fn lower(c: u8) -> u8 {
++spec fn folded(c: u8) -> u8 {
++    if c >= 65 && c <= 90 { c +% 32 } else { c }
++}
++fn lower(c: u8) -> u8
++    ensures result == folded(c)
++{
+     if c >= 65 && c <= 90 { c + 32 } else { c }
+ }
+-fn token(c: u8) -> bool {
+-    (c >= 48 && c <= 57)
+-        || (lower(c) >= 97 && lower(c) <= 122)
+-        || c == 33
+-        || c == 35
+-        || c == 36
+-        || c == 37
+-        || c == 38
+-        || c == 39
++
++spec fn word(c: u8) -> bool {
++    (c >= 48 && c <= 57) || (folded(c) >= 97 && folded(c) <= 122)
++}
++fn word_char(c: u8) -> bool
++    ensures result == word(c)
++{
++    (c >= 48 && c <= 57) || (lower(c) >= 97 && lower(c) <= 122)
++}
++
++spec fn punctuation(c: u8) -> bool {
++    c == 33
++        || (35 <= c && c <= 39)
++        || c == 42
++        || c == 43
++        || c == 45
++        || c == 46
++        || (94 <= c && c <= 96)
++        || c == 124
++        || c == 126
++}
++fn symbol(c: u8) -> bool
++    ensures result == punctuation(c)
++{
++    c == 33
++        || (35 <= c && c <= 39)
+         || c == 42
+         || c == 43
+         || c == 45
+         || c == 46
+-        || c == 94
+-        || c == 95
+-        || c == 96
++        || (94 <= c && c <= 96)
+         || c == 124
+         || c == 126
+ }
+-fn same(bytes: &[u8], a: usize, b: usize, wanted: &[u8], insensitive: bool) -> bool {
+-    if a > b || b > bytes.len() || b - a != wanted.len() {
++
++spec fn is_token(c: u8) -> bool {
++    word(c) || punctuation(c)
++}
++
++fn token(c: u8) -> bool
++    ensures result == is_token(c)
++{
++    word_char(c) || symbol(c)
++}
++
++spec fn is_ows(c: u8) -> bool {
++    c == 32 || c == 9
++}
++fn ows(c: u8) -> bool
++    ensures result == is_ows(c)
++{
++    c == 32 || c == 9
++}
++
++spec fn agrees(data: Seq<u8>, a: int, wanted: Seq<u8>, insensitive: bool, n: int) -> bool
++    requires 0 <= a && 0 <= n <= wanted.len() && a + n <= data.len()
++    decreases n
++{
++    if n == 0 {
++        true
++    } else {
++        let c = data[a + n - 1];
++        agrees(data, a, wanted, insensitive, n - 1)
++            && (if insensitive { folded(c) } else { c }) == wanted[n - 1]
++    }
++}
++spec fn matches(data: Seq<u8>, a: int, b: int, wanted: Seq<u8>, insensitive: bool) -> bool {
++    0 <= a
++        && a <= b
++        && b <= data.len()
++        && b - a == wanted.len()
++        && agrees(data, a, wanted, insensitive, wanted.len())
++}
++
++fn same(data: &[u8], a: usize, b: usize, wanted: &[u8], insensitive: bool) -> bool
++    ensures result == matches(data, a as int, b as int, wanted, insensitive)
++{
++    if a > b || b > data.len() || b - a != wanted.len() {
+         return false;
+     }
+     let mut i: usize = 0;
++    let mut ok = true;
+     while i < wanted.len()
++        invariant i <= wanted.len()
++        invariant ok == agrees(data, a as int, wanted, insensitive, i as int)
+         decreases wanted.len() - i
+     {
+-        let c = bytes[a + i];
+-        if (if insensitive { lower(c) } else { c }) != wanted[i] {
+-            return false;
+-        }
++        let c = data[a + i];
++        ok = ok && (if insensitive { lower(c) } else { c }) == wanted[i];
+         i += 1;
+     }
+-    true
++    ok
+ }
+-fn ows(c: u8) -> bool {
+-    c == 32 || c == 9
++
++// Scan modes cover optional whitespace (0), tokens (1), the reason
++// phrase (2) and field values (3). Only field values allow embedded tabs.
++spec fn allowed(c: u8, kind: u8) -> bool {
++    if kind == 0 {
++        is_ows(c)
++    } else if kind == 1 {
++        is_token(c)
++    } else {
++        (c >= 32 || (kind == 3 && c == 9)) && c != 127
++    }
++}
++fn permits(c: u8, kind: u8) -> bool
++    ensures result == allowed(c, kind)
++{
++    if kind == 0 {
++        ows(c)
++    } else if kind == 1 {
++        token(c)
++    } else {
++        (c >= 32 || (kind == 3 && c == 9)) && c != 127
++    }
++}
++
++spec fn skipped(data: Seq<u8>, at: int, n: int, kind: u8) -> int
++    requires 0 <= at && 0 <= n && at + n <= data.len()
++    decreases n
++{
++    if n == 0 {
++        at
++    } else if allowed(data[at], kind) {
++        skipped(data, at + 1, n - 1, kind)
++    } else {
++        at
++    }
+ }
+-fn names_upgrade(bytes: &[u8], a: usize, b: usize) -> bool {
++
++fn skip(data: &[u8], start: usize, end: usize, kind: u8) -> usize
++    requires start <= end && end <= data.len()
++    ensures start <= result && result <= end
++    ensures result == after(data, start as int, end as int, kind)
++{
++    let mut at = start;
++    while at < end && permits(data[at], kind)
++        invariant start <= at && at <= end
++        invariant skipped(data, at as int, end - at, kind)
++            == skipped(data, start as int, end - start, kind)
++        decreases end - at
++    {
++        at += 1;
++    }
++    at
++}
++
++spec fn trimmed(data: Seq<u8>, end: int, n: int) -> int
++    requires 0 <= n <= end <= data.len()
++    decreases n
++{
++    if n == 0 { end } else if is_ows(data[end - 1]) { trimmed(data, end - 1, n - 1) } else { end }
++}
++
++fn trim(data: &[u8], start: usize, end: usize) -> usize
++    requires start <= end && end <= data.len()
++    ensures start <= result && result <= end
++    ensures result == trimmed(data, end as int, end - start)
++{
++    let mut at = end;
++    while at > start && ows(data[at - 1])
++        invariant start <= at && at <= end
++        invariant trimmed(data, at as int, at - start) == trimmed(data, end as int, end - start)
++        decreases at - start
++    {
++        at -= 1;
++    }
++    at
++}
++spec fn after(data: Seq<u8>, at: int, end: int, kind: u8) -> int {
++    if 0 <= at <= end <= data.len() { skipped(data, at, end - at, kind) } else { end }
++}
++
++// Connection is a nonempty comma-separated list. Even after finding
++// Upgrade, check the remaining tokens and reject a trailing comma.
++spec fn options(data: Seq<u8>, at: int, end: int, n: int, found: bool) -> bool
++    requires 0 <= n
++    decreases n
++{
++    if n == 0 || at >= end {
++        found
++    } else {
++        let start = after(data, at, end, 0);
++        let stop = after(data, start, end, 1);
++        let present = found || matches(data, start, stop, b"upgrade", true);
++        let last = after(data, stop, end, 0);
++        if start == stop {
++            false
++        } else if last == end {
++            present
++        } else if last < 0 || last >= data.len() || data[last] != 44 || last + 1 == end {
++            false
++        } else {
++            options(data, last + 1, end, n - 1, present)
++        }
++    }
++}
++
++fn names_upgrade(data: &[u8], a: usize, b: usize) -> bool
++    requires a <= b && b <= data.len()
++    ensures result == options(data, a as int, b as int, b as int, false)
++{
+     let target = b"upgrade";
+     let mut at = a;
+     let mut found = false;
+-    while at < b
+-        decreases b - at
++    let mut left = b;
++    while at < b && left > 0
++        invariant at <= b && b - at <= left
++        invariant options(data, a as int, b as int, b as int, false)
++            == options(data, at as int, b as int, left as int, found)
++        decreases left
+     {
+-        while at < b && ows(bytes[at])
+-            decreases b - at
+-        {
+-            at += 1;
+-        }
+-        let first = at;
+-        while at < b && token(bytes[at])
+-            decreases b - at
+-        {
+-            at += 1;
+-        }
+-        if first == at {
++        let start = skip(&data, at, b, 0);
++        let stop = skip(&data, start, b, 1);
++        if start == stop {
+             return false;
+         }
+-        if same(&bytes, first, at, &target, true) {
+-            found = true;
+-        }
+-        while at < b && ows(bytes[at])
+-            decreases b - at
+-        {
+-            at += 1;
++        let present = found || same(&data, start, stop, &target, true);
++        let last = skip(&data, stop, b, 0);
++        if last == b {
++            return present;
+         }
+-        if at == b {
+-            return found;
+-        }
+-        if bytes[at] != 44 || at + 1 == b {
++        if data[last] != 44 || last + 1 == b {
+             return false;
+         }
+-        at += 1;
++        found = present;
++        at = last + 1;
++        left -= 1;
+     }
+     found
+ }
+
+-fn parse_upgrade(data: &[u8], used: usize, accept: &[u8; 28], protocol: &[u8]) -> Reply {
+-    let invalid = reply(State::Protocol, 0, 0);
++// HTTP/1.1 status and reason phrase. A zero code signals a malformed line.
++spec fn number(a: u8, b: u8, c: u8) -> u16 {
++    if 49 <= a <= 53 && 48 <= b <= 57 && 48 <= c <= 57 {
++        (100 * (a - 48) + 10 * (b - 48) + (c - 48)) as u16
++    } else {
++        0u16
++    }
++}
++
++fn status_number(a: u8, b: u8, c: u8) -> u16
++    ensures result == 0 || 100 <= result <= 599
++    ensures result == number(a, b, c)
++{
++    if a < 49 || a > 53 || b < 48 || b > 57 || c < 48 || c > 57 {
++        return 0;
++    }
++    100 * ((a - 48) as u16) + 10 * ((b - 48) as u16) + ((c - 48) as u16)
++}
++
++spec fn crlf(data: Seq<u8>, at: int, end: int) -> bool {
++    0 <= at && at + 2 <= end && end <= data.len() && data[at] == 13 && data[at + 1] == 10
++}
++
++fn line_break(data: &[u8], at: usize, end: usize) -> bool
++    ensures result == crlf(data, at as int, end as int)
++    ensures result ==> at + 2 <= end && end <= data.len()
++{
++    at <= end && end - at >= 2 && end <= data.len() && data[at] == 13 && data[at + 1] == 10
++}
++
++#[derive(Copy)]
++struct Status {
++    code: u16,
++    at: usize,
++}
++
++const BAD_STATUS: Status = Status { code: 0, at: 0 };
++
++spec fn head(data: Seq<u8>, used: int) -> Status {
++    if used < 16
++        || used > data.len()
++        || !matches(data, 0, 9, b"HTTP/1.1 ", false)
++        || data[12] != 32 {
++        BAD_STATUS
++    } else {
++        let code = number(data[9], data[10], data[11]);
++        let at = after(data, 12, used, 2);
++        if code == 0 || !crlf(data, at, used) {
++            BAD_STATUS
++        } else {
++            Status { code: code, at: (at + 2) as% usize }
++        }
++    }
++}
++
++fn status_line(data: &[u8], used: usize) -> Status
++    ensures result == head(data, used as int)
++    ensures result.code == 0 || 100 <= result.code <= 599
++    ensures result.code != 0 ==> result.at <= used && used <= data.len()
++{
+     let prefix = b"HTTP/1.1 ";
+     if used < 16 || used > data.len() || !same(&data, 0, 9, &prefix, false) || data[12] != 32 {
+-        return invalid;
++        return BAD_STATUS;
+     }
+-    let mut code: u16 = 0;
+-    let mut at: usize = 9;
+-    while at < 12
+-        decreases 12 - at
+-    {
+-        let c = data[at];
+-        if c < 48 || c > 57 {
+-            return invalid;
++    let code = status_number(data[9], data[10], data[11]);
++    if code == 0 {
++        return BAD_STATUS;
++    }
++    let at = skip(&data, 12, used, 2);
++    if !line_break(&data, at, used) {
++        return BAD_STATUS;
++    }
++    Status { code: code, at: at + 2 }
++}
++
++#[derive(Copy)]
++struct Field {
++    name: usize,
++    colon: usize,
++    start: usize,
++    end: usize,
++    next: usize,
++}
++
++const MALFORMED: Field = Field { name: 0, colon: 0, start: 0, end: 0, next: 0 };
++
++spec fn field(data: Seq<u8>, at: usize, used: usize) -> Field {
++    let colon = after(data, at as int, used as int, 1);
++    if colon == at || colon == used || colon < 0 || colon >= data.len() || data[colon] != 58 {
++        MALFORMED
++    } else {
++        let start = after(data, colon + 1, used as int, 0);
++        let last = after(data, start, used as int, 3);
++        if !crlf(data, last, used as int) || start < 0 || last < start || last > data.len() {
++            MALFORMED
++        } else {
++            Field {
++                name: at,
++                colon: colon as% usize,
++                start: start as% usize,
++                end: trimmed(data, last, last - start) as% usize,
++                next: (last + 2) as% usize,
++            }
+         }
+-        code = code * 10 + (c - 48) as u16;
+-        at += 1;
+     }
+-    if code < 100 || code > 599 {
+-        return invalid;
++}
++
++fn read_field(data: &[u8], at: usize, used: usize) -> Field
++    requires at <= used && used <= data.len()
++    ensures result == field(data, at, used)
++    ensures result.next == 0 || (at < result.next && result.next <= used)
++    ensures result.start <= result.end && result.end <= data.len()
++{
++    let colon = skip(&data, at, used, 1);
++    assert colon == after(data, at as int, used as int, 1);
++    if colon == at || colon == used || data[colon] != 58 {
++        return MALFORMED;
+     }
+-    while at < used && data[at] != 13
+-        decreases used - at
+-    {
+-        if data[at] < 32 || data[at] == 127 {
+-            return invalid;
++    let start = skip(&data, colon + 1, used, 0);
++    let last = skip(&data, start, used, 3);
++    assert start == after(data, colon + 1, used as int, 0);
++    assert last == after(data, start as int, used as int, 3);
++    if !line_break(&data, last, used) {
++        return MALFORMED;
++    }
++    let end = trim(&data, start, last);
++    assert crlf(data, last as int, used as int);
++    assert end == trimmed(data, last as int, last - start);
++    assert colon == (after(data, at as int, used as int, 1) as% usize);
++    assert start == (after(data, colon + 1, used as int, 0) as% usize);
++    assert end == (trimmed(data, last as int, last - start) as% usize);
++    assert last + 2 == ((last + 2) as% usize);
++    Field { name: at, colon: colon, start: start, end: end, next: last + 2 }
++}
++
++// Bits 0..3 denote the four required response fields. Zero is an ignored
++// field. A malformed value, transfer coding or negotiated extension is fatal.
++const INVALID_BIT: u8 = 255;
++
++spec fn label(data: Seq<u8>, f: Field, wanted: Seq<u8>) -> bool {
++    matches(data, f.name as int, f.colon as int, wanted, true)
++}
++fn named(data: &[u8], f: Field, wanted: &[u8]) -> bool
++    ensures result == label(data, f, wanted)
++{
++    same(&data, f.name, f.colon, &wanted, true)
++}
++
++spec fn flag(data: Seq<u8>, f: Field, accept: [u8; 28], protocol: Seq<u8>) -> u8 {
++    let a = f.start as int;
++    let b = f.end as int;
++    if label(data, f, b"upgrade") {
++        if matches(data, a, b, b"websocket", true) { 1u8 } else { INVALID_BIT }
++    } else if label(data, f, b"connection") {
++        if options(data, a, b, b, false) { 2u8 } else { INVALID_BIT }
++    } else if label(data, f, b"sec-websocket-accept") {
++        if matches(data, a, b, accept, false) { 4u8 } else { INVALID_BIT }
++    } else if label(data, f, b"sec-websocket-protocol") {
++        if matches(data, a, b, protocol, false) { 8u8 } else { INVALID_BIT }
++    } else if label(data, f, b"sec-websocket-extensions")
++        || label(data, f, b"transfer-encoding")
++        || (label(data, f, b"content-length") && !matches(data, a, b, b"0", false)) {
++        INVALID_BIT
++    } else {
++        0u8
++    }
++}
++
++fn field_bit(data: &[u8], f: Field, accept: &[u8; 28], protocol: &[u8]) -> u8
++    requires f.start <= f.end && f.end <= data.len()
++    ensures result == flag(data, f, accept, protocol)
++{
++    let a = f.start;
++    let b = f.end;
++    let upgrade = b"upgrade";
++    let connection = b"connection";
++    let challenge = b"sec-websocket-accept";
++    let selected = b"sec-websocket-protocol";
++    let extensions = b"sec-websocket-extensions";
++    let transfer = b"transfer-encoding";
++    let length = b"content-length";
++    let ws = b"websocket";
++    let zero = b"0";
++    if named(&data, f, &upgrade) {
++        return if same(&data, a, b, &ws, true) { 1 } else { INVALID_BIT };
++    }
++    if named(&data, f, &connection) {
++        return if names_upgrade(&data, a, b) { 2 } else { INVALID_BIT };
++    }
++    if named(&data, f, &challenge) {
++        return if same(&data, a, b, &accept, false) { 4 } else { INVALID_BIT };
++    }
++    if named(&data, f, &selected) {
++        return if same(&data, a, b, &protocol, false) { 8 } else { INVALID_BIT };
++    }
++    if named(&data, f, &extensions)
++        || named(&data, f, &transfer)
++        || (named(&data, f, &length) && !same(&data, a, b, &zero, false)) {
++        return INVALID_BIT;
++    }
++    0
++}
++
++// Inspect at most 128 fields and the mandatory final empty line.
++spec fn headers(
++    data: Seq<u8>,
++    used: usize,
++    accept: [u8; 28],
++    protocol: Seq<u8>,
++    code: u16,
++    at: usize,
++    flags: u8,
++    n: int,
++) -> State
++    requires n >= 0
++    decreases n
++{
++    if n == 0 {
++        State::Protocol
++    } else if crlf(data, at as int, used as int) {
++        if at + 2 != used {
++            State::Protocol
++        } else if code != 101 {
++            State::Http
++        } else if flags == 15 {
++            State::Upgraded
++        } else {
++            State::Protocol
++        }
++    } else {
++        let f = field(data, at, used);
++        let bit = if code == 101 { flag(data, f, accept, protocol) } else { 0u8 };
++        if f.next == 0 || bit == INVALID_BIT || (flags & bit) != 0 {
++            State::Protocol
++        } else {
++            headers(data, used, accept, protocol, code, f.next, flags | bit, n - 1)
+         }
+-        at += 1;
+     }
+-    if used - at < 2 || data[at + 1] != 10 {
++}
++
++spec fn handshake(data: Seq<u8>, used: usize, accept: [u8; 28], protocol: Seq<u8>) -> State {
++    let status = head(data, used as int);
++    if status.code == 0 {
++        State::Protocol
++    } else {
++        headers(data, used, accept, protocol, status.code, status.at, 0, 129)
++    }
++}
++
++fn parse_upgrade(data: &[u8], used: usize, accept: &[u8; 28], protocol: &[u8]) -> Reply
++    ensures result.state == handshake(data, used, accept, protocol)
++    ensures result.used == 0
++    ensures result.state == State::Upgraded ==> result.code == 101
++    ensures result.state == State::Http
++        ==> 100 <= result.code && result.code <= 599 && result.code != 101
++    ensures result.state == State::Protocol ==> result.code == 0
++    ensures result.state == State::Protocol
++        || result.state == State::Http
++        || result.state == State::Upgraded
++{
++    let invalid = reply(State::Protocol, 0, 0);
++    let status = status_line(&data, used);
++    if status.code == 0 {
+         return invalid;
+     }
+-    at += 2;
++    let code = status.code;
++    let mut at = status.at;
+     let mut flags: u8 = 0;
+-    let mut count: usize = 0;
+-    while at < used && count <= 128
+-        decreases used - at
++    let mut left: usize = 129;
++    while left > 0
++        invariant at <= used
++        invariant handshake(data, used, accept, protocol)
++            == headers(data, used, accept, protocol, code, at, flags, left as int)
++        decreases left
+     {
+-        if used - at < 2 {
+-            return invalid;
+-        }
+-        if data[at] == 13 && data[at + 1] == 10 {
++        if line_break(&data, at, used) {
+             if at + 2 != used {
+                 return invalid;
+             }
+@@ -179,98 +575,51 @@ fn parse_upgrade(data: &[u8], used: usize, accept: &[u8; 28], protocol: &[u8]) -
+             }
+             return if flags == 15 { reply(State::Upgraded, 101, 0) } else { invalid };
+         }
+-        let name = at;
+-        while at < used && token(data[at])
+-            decreases used - at
+-        {
+-            at += 1;
+-        }
+-        if at == name || at == used || data[at] != 58 {
++        let f = read_field(&data, at, used);
++        if f.next == 0 {
+             return invalid;
+         }
+-        let colon = at;
+-        at += 1;
+-        while at < used && ows(data[at])
+-            decreases used - at
+-        {
+-            at += 1;
+-        }
+-        let start = at;
+-        while at < used && data[at] != 13
+-            decreases used - at
+-        {
+-            if (data[at] < 32 && data[at] != 9) || data[at] == 127 {
+-                return invalid;
+-            }
+-            at += 1;
+-        }
+-        if used - at < 2 || data[at + 1] != 10 {
++        let bit = if code == 101 { field_bit(&data, f, &accept, &protocol) } else { 0u8 };
++        if bit == INVALID_BIT || (flags & bit) != 0 {
+             return invalid;
+         }
+-        let mut end = at;
+-        while end > start && ows(data[end - 1])
+-            decreases end - start
+-        {
+-            end -= 1;
+-        }
+-        at += 2;
+-        count += 1;
+-        if code == 101 {
+-            let upgrade = b"upgrade";
+-            let connection = b"connection";
+-            let challenge = b"sec-websocket-accept";
+-            let selected = b"sec-websocket-protocol";
+-            let extensions = b"sec-websocket-extensions";
+-            let transfer = b"transfer-encoding";
+-            let length = b"content-length";
+-            let ws = b"websocket";
+-            let zero = b"0";
+-            let mut bit: u8 = 0;
+-            if same(&data, name, colon, &upgrade, true) {
+-                if !same(&data, start, end, &ws, true) {
+-                    return invalid;
+-                }
+-                bit = 1;
+-            } else if same(&data, name, colon, &connection, true) {
+-                if !names_upgrade(&data, start, end) {
+-                    return invalid;
+-                }
+-                bit = 2;
+-            } else if same(&data, name, colon, &challenge, true) {
+-                if !same(&data, start, end, &accept, false) {
+-                    return invalid;
+-                }
+-                bit = 4;
+-            } else if same(&data, name, colon, &selected, true) {
+-                if !same(&data, start, end, &protocol, false) {
+-                    return invalid;
+-                }
+-                bit = 8;
+-            } else if same(&data, name, colon, &extensions, true)
+-                || same(&data, name, colon, &transfer, true)
+-                || (same(&data, name, colon, &length, true)
+-                    && !same(&data, start, end, &zero, false)) {
+-                return invalid;
+-            }
+-            if (flags & bit) != 0 {
+-                return invalid;
+-            }
+-            flags |= bit;
+-        }
++        flags |= bit;
++        at = f.next;
++        left -= 1;
+     }
+     invalid
+ }
+
+-fn expected(key: &[u8; 24]) -> [u8; 28] {
+-    let guid = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
++const GUID: [u8; 36] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
++
++spec fn handshake_hash(key: [u8; 24]) -> [u8; 20] {
++    sha1::finished(sha1::appended(sha1::appended(sha1::initial(), key), GUID))
++}
++
++fn encode_response(digest: &[u8; 20], out: &mut [u8; 28]) -> Option<usize>
++    ensures result == Some(28usize)
++    ensures forall |i in 0..out.len()|
++        (match result {
++            Some(n) => i < n,
++            None => false,
++        })
++            ==> out[i] == base64::encoded_byte(digest, Profile::Standard, i)
++{
++    base64::encode(&digest, &mut out, Profile::Standard)
++}
++
++fn expected(key: &[u8; 24], out: &mut [u8; 28]) -> bool
++    ensures result
++    ensures forall |i in 0..out.len()|
++        out[i] == base64::encoded_byte(handshake_hash(key), Profile::Standard, i)
++{
+     let mut hash = sha1::new();
+     sha1::update(&mut hash, &key);
+-    sha1::update(&mut hash, &guid);
++    sha1::update(&mut hash, &GUID);
+     let digest = sha1::finalize(&hash);
+-    let mut out = [0u8; 28];
+-    let n = base64::encode(&digest, &mut out, Profile::Standard);
+-    assert n == Some(28usize);
+-    out
++    assert digest == handshake_hash(key);
++    let n = encode_response(&digest, &mut out);
++    n == Some(28usize)
+ }
+
+ pub fn upgrade(fd: i64, protocol: &[u8], deadline: i64) -> Reply {
+@@ -287,6 +636,9 @@ pub fn upgrade(fd: i64, protocol: &[u8], deadline: i64) -> Reply {
+         }
+         i += 1;
+     }
++    if fd <= 0 || deadline <= 0 {
++        return network;
++    }
+     let mut raw = [0u8; 16];
+     let random = getrandom::fill(&mut raw);
+     if random != 0 {
+@@ -307,7 +659,11 @@ pub fn upgrade(fd: i64, protocol: &[u8], deadline: i64) -> Reply {
+         || !write_all(fd, &end, end.len(), deadline) {
+         return network;
+     }
+-    let accept = expected(&key);
++    let mut accept = [0u8; 28];
++    let encoded = expected(&key, &mut accept);
++    if !encoded {
++        return network;
++    }
+     let mut head = [0u8; 16384];
+     let mut at: usize = 0;
+     while at < head.len()
+@@ -330,9 +686,15 @@ pub fn upgrade(fd: i64, protocol: &[u8], deadline: i64) -> Reply {
+ }
+
+ fn send(fd: i64, opcode: u8, data: &[u8], used: usize, deadline: i64) -> bool
+-    uses io
++    uses net, rand, time
++    ensures result ==> fd > 0 && deadline > 0
++    ensures result ==> used <= data.len() && used <= 9223372036854775807
++    ensures result && opcode >= 8 ==> used <= 125
+ {
+-    if used > data.len() || used as u64 > 0x7fffffffffffffffu64 || (opcode >= 8 && used > 125) {
++    if fd <= 0 || deadline <= 0 {
++        return false;
++    }
++    if used > data.len() || used > 9223372036854775807usize || (opcode >= 8 && used > 125) {
+         return false;
+     }
+     let mut mask = [0u8; 4];
+@@ -404,7 +766,8 @@ fn allowed_close(code: u16) -> bool {
+         || (code >= 3000 && code < 5000)
+ }
+ fn ending(fd: i64, code: u16, deadline: i64) -> bool
+-    uses io
++    uses net, rand, time
++    ensures result ==> fd > 0 && deadline > 0
+ {
+     let data = [(code >> 8) as u8, code as% u8];
+     send(fd, 8, &data, 2, deadline)
+@@ -413,19 +776,24 @@ pub fn close(fd: i64, deadline: i64) -> bool {
+     ending(fd, 1000, deadline)
+ }
+ fn refuse(fd: i64, state: State, code: u16, deadline: i64) -> Reply
+-    uses io
++    uses net, rand, time
++    ensures result.state == state && result.code == code && result.used == 0
+ {
+-    let sent = ending(fd, code, deadline);
++    let _sent = ending(fd, code, deadline);
+     reply(state, code, 0)
+ }
+ pub fn receive(fd: i64, out: &mut [u8], deadline: i64) -> Reply {
+     let network = reply(State::Transport, 0, 0);
++    if fd <= 0 || deadline <= 0 {
++        return network;
++    }
+     let mut total: usize = 0;
+     let mut active = false;
+     let mut frames: u64 = 0;
+     let mut header = [0u8; 8];
+     let mut control = [0u8; 125];
+     while frames < u64::MAX
++        invariant total <= out.len()
+         decreases u64::MAX - frames
+     {
+         frames += 1;
+@@ -486,7 +854,7 @@ pub fn receive(fd: i64, out: &mut [u8], deadline: i64) -> Reply {
+                         return refuse(fd, State::Protocol, 1007, deadline);
+                     }
+                 }
+-                let echo = send(fd, 8, &control, n, deadline);
++                let _echo = send(fd, 8, &control, n, deadline);
+                 return reply(State::Closed, code, 0);
+             }
+             if op == 9 && !send(fd, 10, &control, n, deadline) {
+@@ -514,7 +882,9 @@ pub fn receive(fd: i64, out: &mut [u8], deadline: i64) -> Reply {
+ #[test]
+ fn challenge_and_protocol_are_bound_to_the_upgrade() {
+     let key = b"dGhlIHNhbXBsZSBub25jZQ==";
+-    let challenge = expected(&key);
++    let mut challenge = [0u8; 28];
++    let valid = expected(&key, &mut challenge);
++    assert valid;
+     let want = b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+     assert challenge == want;
+     let ok = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Protocol: iroha-norito-v1\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+diff --git a/src/websocket.spec.mkt b/src/websocket.spec.mkt
+index 6f864b3..c03f0ab 100644
+--- a/src/websocket.spec.mkt
++++ b/src/websocket.spec.mkt
+@@ -20,17 +20,56 @@ pub struct Reply {
+ /// The caller has already written the GET request line, Host and authorized application headers.
+ /// Writes the WebSocket headers and confirms the original challenge, version and subprotocol.
+ pub fn upgrade(fd: i64, protocol: &[u8], deadline: i64) -> Reply
+-    uses io;
++    uses net, rand, time
++    ensures result.used == 0
++    ensures result.state == State::Upgraded ==> result.code == 101
++    ensures result.state == State::Http
++        ==> 100 <= result.code && result.code <= 599 && result.code != 101
++    ensures result.state == State::Protocol ==> result.code == 0
++    ensures result.state == State::Transport ==> result.code == 0
++    ensures result.state == State::Protocol
++        || result.state == State::Http
++        || result.state == State::Upgraded
++        || result.state == State::Transport
++    ensures protocol.len() == 0 || protocol.len() > 255 ==> result.state == State::Protocol
++    ensures fd <= 0 || deadline <= 0
++        ==> result.state == State::Protocol || result.state == State::Transport;
++
++example upgrade(1, "", 1) admits Reply { state: State::Protocol, code: 0, used: 0 };
++example upgrade(1, "", 1) forbids Reply { state: State::Upgraded, code: 101, used: 0 };
+
+ /// Send a complete binary message with a fresh mask from the OS.
+ pub fn send_binary(fd: i64, data: &[u8], used: usize, deadline: i64) -> bool
+-    uses io;
++    uses net, rand, time
++    ensures result ==> fd > 0 && deadline > 0
++    ensures result ==> used <= data.len() && used <= 9223372036854775807;
++
++example send_binary(1, [1], 2, 1) admits false;
++example send_binary(1, [1], 2, 1) forbids true;
+
+ /// Read one bounded binary message, handling fragmented data and intervening control frames.
+ /// Rejected or incomplete messages expose zero usable bytes. A lifetime deadline also bounds pings.
+ pub fn receive(fd: i64, out: &mut [u8], deadline: i64) -> Reply
+-    uses io;
++    uses net, rand, time
++    ensures result.used <= out.len()
++    ensures result.state != State::Binary ==> result.used == 0
++    ensures result.state == State::Binary
++        || result.state == State::Transport
++        || result.state == State::Closed
++        || result.state == State::Protocol
++        || result.state == State::Capacity
++    ensures result.state == State::Binary || result.state == State::Transport ==> result.code == 0
++    ensures result.state == State::Capacity ==> result.code == 1009
++    ensures result.state == State::Protocol ==> result.code == 1002 || result.code == 1007
++    ensures fd <= 0 || deadline <= 0 ==> result.state == State::Transport && out == old(out);
++
++example receive(1, [1, 2] => [1, 2], 0) admits Reply { state: State::Transport, code: 0, used: 0 };
++example receive(1, [1, 2] => [1, 2], 0) forbids Reply { state: State::Binary, code: 0, used: 2 };
+
+ /// Send a masked normal-close frame. The caller closes its connection.
+ pub fn close(fd: i64, deadline: i64) -> bool
+-    uses io;
++    uses net, rand, time
++    ensures result ==> fd > 0 && deadline > 0;
++
++example close(1, 0) admits false;
++example close(1, 0) forbids true;

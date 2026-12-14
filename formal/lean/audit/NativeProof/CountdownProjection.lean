@@ -85,7 +85,7 @@ def project (names : Names) (params : Env) : Nat → Env → Core → Option Log
     | .binary a b => return .binary (← sub a) (← sub b)
     | .children xs => return .builtin (← xs.mapM sub)
     -- No arithmetic interpretation, even for the cardinality of a set.
-    -- The only output is a single opaque node retaining all child traces.
+    -- A single uninterpreted node retains all child traces.
     | .mapEmpty | .setEmpty => return .builtin []
     | .mapDom x | .setLen x => return .builtin (keep Source.collectionUnary [← sub x])
     | .mapRemove m k | .mapGet m k | .setInsert m k | .setRemove m k | .setContains m k =>

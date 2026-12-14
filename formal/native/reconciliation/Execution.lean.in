@@ -1,0 +1,52 @@
+import Machine
+import Linked
+
+/-!
+The two trees below are proposed by an external instruction lift. The
+kernel checks them by *definitional equality* against the interpreter on
+the linked bytes. No assumption about that lift occurs in the conclusion.
+-/
+namespace NiuePay.A64
+open NiuePay.Batch
+set_option maxRecDepth 8192
+set_option maxHeartbeats 4000000
+
+def linkedBytes : List Nat := [@BYTES@]
+def image : List Nat := [@WORDS@]
+
+theorem littleEndian : readWords linkedBytes = some image := by rfl
+
+theorem liftedEntry (n : Lengths) (t : Totals) :
+    entryRun image n t = @ENTRY@ := by rfl
+
+theorem entry (n : Lengths) (t : Totals) :
+    entryRun image n t = some (start n t) := by
+  rw [liftedEntry]
+  unfold start
+  simp only [apply_ite some]
+
+theorem liftedIteration (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    iterationRun image n i t r = @ITERATION@ := by rfl
+
+theorem stepResult (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    iterationRun image n i t r = some (advance n i t r) := by
+  rw [liftedIteration]
+  unfold advance
+  simp only [apply_ite some]
+
+theorem decoded (n : Lengths) (t : Totals) (rows : List Row) :
+    decodedMachine linkedBytes n t rows = batchMachine (start n t) (advance n) rows :=
+  decodedMachine_eq littleEndian n t rows _ _ (entry n t) (stepResult n)
+
+theorem executedBatch (n : Lengths) (t : Totals) (rows : List Row)
+    (size : n.valid → rows.length = n.kind.toNat) :
+    let m := decodedMachine linkedBytes n t rows
+    ∃ out, m.returns .entry out ∧ (∀ other, m.returns .entry other → out = other) ∧
+      BatchPost n t rows out := by
+  rw [decoded]
+  exact linkedBatch n t rows size
+
+#print axioms entry
+#print axioms stepResult
+#print axioms executedBatch
+end NiuePay.A64

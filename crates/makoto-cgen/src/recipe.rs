@@ -1465,7 +1465,22 @@ pub fn build_checked_suite(
     out_dir: &Path,
     sanitizer: Option<Sanitizer>,
 ) -> Result<Artifact, Diagnostics> {
-    let c = crate::emit_test_suite_with_runtime(program, cases, runtime)?;
+    build_checked_suite_with_world(program, cases, runtime, recipe, libraries, out_dir, sanitizer, None)
+}
+
+/// Compare against explicit interpreter inputs. No world can enter a release recipe.
+#[allow(clippy::too_many_arguments)]
+pub fn build_checked_suite_with_world(
+    program: &makoto_core::Program,
+    cases: &[makoto_core::FnId],
+    runtime: &crate::Runtime,
+    recipe: &Recipe,
+    libraries: &crate::HostLibraries,
+    out_dir: &Path,
+    sanitizer: Option<Sanitizer>,
+    world: Option<crate::TestWorld<'_>>,
+) -> Result<Artifact, Diagnostics> {
+    let c = crate::emit_checked_suite(program, cases, runtime, world)?;
     build_host_unit(&c, program, recipe, libraries, out_dir, sanitizer)
 }
 

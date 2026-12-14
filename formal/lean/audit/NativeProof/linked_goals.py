@@ -1,5 +1,8 @@
 """Bind Lean theorem types to the original rules-2 statements of linked sources."""
+from collections import Counter
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -39,14 +42,99 @@ def verified_statements(definitions, rows):
     return statements
 
 
+def read_inventory(directory, package, expected):
+    """Check the declaration pin and each rules-2 digest before selecting any subset."""
+    definitions = (directory / "Defs.lean").read_bytes()
+    if hashlib.sha256(definitions).hexdigest() != expected:
+        raise ValueError(f"review the changed {package} declarations")
+    rows = (directory / "inventory.tsv").read_text(encoding="utf-8").splitlines()
+    # An emitted statement can contain many lines. The exporter rejects
+    # embedded NULs before writing this separator after every statement.
+    raw = (directory / "statements").read_bytes().split(b"\0")
+    if len(raw) != len(rows) + 1 or raw[-1] != b"":
+        raise ValueError(f"incorrect statement count for {package}")
+    goals, classes = [], {}
+    for row, statement in zip(rows, raw[:-1]):
+        name, kind, digest = row.split("\t")
+        goals.append((name, digest, statement.decode("utf-8")))
+        classes[name] = kind
+    declarations = definitions.decode("utf-8")
+    checked = verified_statements(declarations, goals)
+    return declarations, {name: (classes[name], statement) for name, statement in checked.items()}
+
+
+SLOT = re.compile(r"^theorem (\w+) : @(\S+)@ := by$", re.MULTILINE)
+AXIOM_CHECK = re.compile(r"  checkNativeProofAxioms ``(\w+)")
+
+
 def fill_theorems(template, statements):
     source = template.read_text(encoding="utf-8")
-    for name, statement in statements.items():
-        slot = f"@{name}@"
-        theorem = re.findall(rf"^theorem (\w+) : {re.escape(slot)} := by$", source, re.MULTILINE)
-        if len(theorem) != 1 or source.count(slot) != 1:
+    # Slot matching is line based. A block comment or a multiline string
+    # could hide a whole theorem and its check from the Lean elaborator.
+    code = "\n".join(line.partition("--")[0] for line in source.splitlines())
+    if "/-" in code or '"' in code:
+        raise ValueError(f"block comments and string literals are unsupported in {template.name}")
+    # A section variable can silently extend the type of a declaration.
+    if re.search(r"\b(?:variable|include|omit)\b", code):
+        raise ValueError(f"unexpected section parameters in {template.name}")
+    # Recognize the checks only as a sequence of commands executed by Lean.
+    # An unused definition containing the same calls would check nothing.
+    checks = Counter()
+    running = False
+    for line in source.splitlines():
+        if running and (check := AXIOM_CHECK.fullmatch(line)):
+            checks[check[1]] += 1
+        else:
+            running = line == "run_cmd do"
+    # Inspect only the template. Inserting a long proposition must neither
+    # introduce new slots nor cause the next match to scan the expanded file.
+    pending = dict(statements)
+
+    def instantiate(match):
+        theorem, name = match.groups()
+        if name not in pending or source.count(f"@{name}@") != 1:
             raise ValueError(f"missing unique theorem type for {name}")
-        if f"\n  checkNativeProofAxioms ``{theorem[0]}\n" not in source:
-            raise ValueError(f"missing axiom check for {name}")
-        source = source.replace(slot, statement)
-    return source
+        if checks[theorem] != 1:
+            raise ValueError(f"missing checkNativeProofAxioms for {name}")
+        return f"theorem {theorem} : {pending.pop(name)} := by"
+
+    filled = SLOT.sub(instantiate, source)
+    if pending:
+        raise ValueError(f"missing unique theorem type for {next(iter(pending))}")
+    return filled
+
+
+def family_proofs(goals, templates, family, parts):
+    pending = {name: statement for name, (_, statement) in goals.items()}
+    checks = []
+    for part in parts:
+        path = templates / f"{family}{part}.lean.inc"
+        slots = {}
+        source = path.read_text(encoding="utf-8")
+        for _, name in SLOT.findall(source):
+            if name not in pending:
+                raise ValueError(f"unknown or repeated {family.lower()} obligation {name} in {path.name}")
+            slots[name] = pending.pop(name)
+        checks.append(fill_theorems(path, slots))
+    if pending:
+        raise ValueError(f"missing {family.lower()} proof for {next(iter(pending))}")
+    return "\n".join(checks)
+
+
+def prove_module(directory, module, declarations, checks, env):
+    source = "import Makoto.V2\nimport Makoto.Proof.Seq\nimport audit.NativeProof.AxiomCheck\n"
+    (directory / f"{module}.lean").write_text(source + declarations + "\n" + checks, encoding="utf-8")
+    commands = [["lean", "-DautoImplicit=false", "-DwarningAsError=true", "-Dlinter.unusedVariables=false",
+                 "-DmaxRecDepth=4096", "-o", f"{module}.olean", f"{module}.lean"], ["leanchecker", module]]
+    for cmd in commands:
+        subprocess.run(cmd, cwd=directory, env=env, check=True)
+
+
+def lean_environment(work):
+    env = dict(os.environ, LEAN_PATH=os.pathsep.join([str(work), os.environ["LEAN_PATH"]]))
+    axioms = Path("audit/NativeProof/AxiomCheck.lean")
+    (work / axioms).parent.mkdir(parents=True)
+    (work / axioms).write_bytes(Path(__file__).with_name(axioms.name).read_bytes())
+    subprocess.run(["lean", "-DwarningAsError=true", "-o", axioms.with_suffix(".olean"), axioms],
+                   cwd=work, env=env, check=True)
+    return env

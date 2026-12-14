@@ -15,6 +15,29 @@ ROOT = HERE.parents[2]
 BENCH = ROOT / "examples/norito/benchmark"
 SIZE = "    if (count > SIZE_MAX / sizeof(uint64_t)) return 0;"
 DISTANCE = r"    if \(d != s(\d) && \(d > s\1 \? d - s\1 : s\1 - d\) < count( \* sizeof\(uint64_t\))?\) return 0;"
+LOCAL_ATTRIBUTE = """#if defined(__clang__) || defined(__GNUC__)
+#define MK_UNUSED_LOCAL __attribute__((unused))
+#else
+#define MK_UNUSED_LOCAL
+#endif
+"""
+
+
+def grouped_locals(code, start, types):
+    """Reconstruct the exact declarations of a caller with grouped locals."""
+    # Both spellings must be inert, and a subsequent redefinition must fail.
+    if code.count(LOCAL_ATTRIBUTE) != 1:
+        raise ValueError("unknown local declaration attribute")
+    groups = {}
+    for index, ty in enumerate(types, start):
+        groups.setdefault(ty, []).append(f"v{index}")
+    lines = []
+    for ty, names in sorted(groups.items()):
+        for i in range(0, len(names), 16):
+            lines.append(f"    MK_UNUSED_LOCAL {ty} {', '.join(names[i:i + 16])};")
+    if code.count("MK_UNUSED_LOCAL") != len(lines) + 2:
+        raise ValueError("unexpected local declaration attribute use")
+    return lines
 
 
 def compiler(executable):
@@ -102,10 +125,12 @@ def extract(code, arity, runtime_shift=False, *, checked_mode=True):
         setup = code.split(signature[0] + "\n", 1)[1].split(call, 1)[0]
         prologue = [line for n in range(arity + 1)
                     for line in (f"    {slice_type} view{n} = *v{n};", f"    v{n} = &view{n};")]
-        lines = setup.splitlines()
-        if (lines[:len(prologue)] != prologue or lines[-1:] != ["    v4 = UINT64_C(0);"]
-                or any(not re.fullmatch(r"    (?:uint(?:8|32|64)_t v[0-9]+;|\(void\)&v[0-9]+;)", line)
-                       for line in lines[len(prologue):-1])):
+        prologue.extend(f"    (void)&v{n};" for n in range(4))
+        # The paired input adds the checked subscript and the loaded key.
+        types = ["uint64_t"] * (41 if arity == 1 else 43)
+        types[2] = "uint8_t"
+        prologue.extend(grouped_locals(code, 4, types))
+        if setup.splitlines() != prologue + ["    v4 = UINT64_C(0);"]:
             raise ValueError("unknown setup before the runtime-shift map")
     return name, wrapper[0]
 

@@ -22,9 +22,18 @@ from echo_clients import exercise
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = {
     "fees": 151, "split": 394, "router": 101, "amount": 502, "sorted": 907,
-    "gate": 8, "echo": 142,
+    "kvstore": 2031, "gate": 8, "echo": 142,
 }
 TARGETS = {"aarch64": "cc-linux-arm64-musl/1", "x86_64": "cc-linux-x86_64-musl/1"}
+KVSTORE_CASES = {
+    ("test", "main::put_then_get_returns_the_value"),
+    ("test", "main::undo_restores_the_previous_view"),
+    ("test", "main::delete_of_an_absent_key_reports_false"),
+} | {
+    ("example", f"{module}::@example{index}")
+    for module, count in (("kvstore", 13), ("collections", 9), ("string", 12))
+    for index in range(1, count + 1)
+}
 
 
 def require(ok, message):
@@ -48,10 +57,15 @@ def qualify(tool, arch, name, expected, tmp):
         shutil.copytree(source.parent / "net", tmp / "net", ignore=shutil.ignore_patterns("target", ".git"))
     env = {**os.environ, "ELAN_HOME": str(tmp / "absent"), "PATH": str(tmp / "empty"),
            "KAMOTSU_EVIDENCE_CACHE": "off", "KAMOTSU_JOBS": "2"}
+    producer_env = {**env, "KAMOTSU_EVIDENCE_CACHE": str(tmp / (name + "-cache"))}
 
     def run(*args, refusal=None, raw=False):
         cmd = [tool, *([] if raw else ["--message-format", "json"]), *args]
-        r = subprocess.run(cmd, cwd=package, env=env, capture_output=True, input=b"")
+        # Reuse checked candidates only within this disposable package. Verification
+        # and the clean locked rebuild always run with the evidence cache disabled.
+        reuse = args[0] in {"check", "test", "prove", "run", "build"} and "--locked" not in args
+        r = subprocess.run(cmd, cwd=package, env=producer_env if reuse else env,
+                           capture_output=True, input=b"")
         detail = f"{name} {args}: {(r.stdout + r.stderr)[-2000:]!r}"
         require(r.returncode == (1 if refusal else 0), detail)
         if raw:
@@ -67,12 +81,24 @@ def qualify(tool, arch, name, expected, tmp):
                     cases[row["mode"]].append((row["kind"], row["name"]))
             require(cases["native"] and sorted(cases["native"]) == sorted(cases["interpreter"]),
                     f"{name}: test or example inventory differs between execution modes")
+            if name == "kvstore":
+                # Agreement alone would miss cases dropped or duplicated in both modes.
+                require(sorted(cases["native"]) == sorted(KVSTORE_CASES),
+                        f"kvstore: expected three tests and 34 linked examples, got {cases['native']}")
         return {row["kind"]: row for row in records}
 
     run("check")
     run("test", "--native")
     run("prove", "--native-proofs")
+    if not runtime:
+        expected_output = run("run", raw=True)
+        if name == "kvstore":
+            require(expected_output == b"green\n-\ngreen\n", f"kvstore demo: {expected_output!r}")
+    elif name == "gate":
+        expected_output = b"nonzero\n"
     run("build", "--release", refusal="O0915")
+    release = package / "target/release"
+    require(not release.exists(), f"{name}: refused build published a release")
     key = Ed25519PrivateKey.generate()
     public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     policy = tmp / (name + ".toml")
@@ -82,12 +108,15 @@ def qualify(tool, arch, name, expected, tmp):
     identity = run("review", "--write", payload)["review"]["digest"]
     (tmp / (public + ".sig")).write_bytes(key.sign(payload.read_bytes()))
     trust = ["--policy", policy, "--reviews", tmp, "--expect-review", identity]
-    release = package / "target/release"
     binary, cert = release / name, release / (name + ".ofuda")
     baseline = None
     for mode in ("--native-proofs", "--locked"):
         built = run("build", "--release", mode, *trust)
         require(built["release"]["reviewed"] and built["release"]["obligations"] == expected, name)
+        if mode == "--locked":
+            stats = built["witness-cache"]
+            require(stats["searches"] == stats["replays"] == expected and
+                    stats["cache_hits"] == stats["rejected"] == 0, str(stats))
         receipt = json.loads(cert.read_bytes())
         require(len(receipt["obligations"]) == expected and not receipt["assumptions"]
                 and all(not goal["axioms"] for goal in receipt["obligations"]),
@@ -102,6 +131,8 @@ def qualify(tool, arch, name, expected, tmp):
             components = [item["id"] for item in receipt["runtime"]["components"]]
             require(components == [f"context-switch-{context}/1", "host-runtime/2",
                                    "mimalloc/3.0.1", "scheduler/1"], str(components))
+        else:
+            require("runtime" not in receipt, f"{name}: unexpected host runtime in {recipe}")
         verified = run("verify", cert, binary, *trust)["verify"]
         require(verified["outcome"] == "accepted" and verified["reviewed"], str(verified))
         if name == "echo":
@@ -109,7 +140,6 @@ def qualify(tool, arch, name, expected, tmp):
         else:
             native = subprocess.run([binary], cwd=package, env=env, input=b"", check=True,
                                     capture_output=True, timeout=30)
-            expected_output = b"nonzero\n" if runtime else run("run", raw=True)
             require(native.stdout == expected_output, f"{name} output differs from the expected bytes")
         if baseline is None:
             run("verify", cert, binary, refusal="O0915")

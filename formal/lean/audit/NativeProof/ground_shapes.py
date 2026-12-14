@@ -9,6 +9,14 @@ def sequences(source):
     end = fn.index('("Int.tdiv"')
     require(fn[start:end], '''
       ("Makoto.Seq.len",[V::Repeat(_,n,_)])=>V::Int(i128::from(*n)),
+      ("Makoto.Seq.len",[V::Sparse(s)])=>V::Int(i128::from(s.len())),
+      ("Makoto.Seq.get",[V::Sparse(s),V::Int(i)])=>V::Int(s.get(*i)),
+      ("Makoto.Seq.update",[V::Repeat(Carrier::Int,n,v),V::Int(i),V::Int(x)])=>{
+        Sparse::new(*n,v.number()?).update(*i,*x)?}
+      ("Makoto.Seq.update",[V::Sparse(s),V::Int(i),V::Int(x)])=>{
+        self.fuel=self.fuel.checked_sub(s.changes())?;s.clone().update(*i,*x)?}
+      ("Makoto.Seq.subrange",[V::Sparse(s),V::Int(a),V::Int(b)])=>{
+        self.fuel=self.fuel.checked_sub(s.changes())?;s.subrange(*a,*b)}
       ("Makoto.Seq.get",[V::Repeat(c,n,v),V::Int(i)])=>{
         if(0..i128::from(*n)).contains(i){(**v).clone()}else{self.default(c,0,&mut{MAX_SIZE})?}}
       ("Makoto.Seq.subrange",[V::Repeat(_,n,v),V::Int(a),V::Int(b)])=>{
@@ -24,9 +32,9 @@ def sequences(source):
         let lo=(*a).clamp(0,xs.len()as i128)as usize;
         let hi=(*b).clamp(lo as i128,xs.len()as i128)as usize;
         V::List(c.clone(),Arc::from(&xs[lo..hi]))}
-      ("Makoto.Seq.push",[V::List(c,xs),v]) if xs.len()<MAX_SIZE&&v.carrier().as_ref()==Some(c)=>{
+      ("Makoto.Seq.push",[V::List(c,xs),v]) if xs.len()+1<MAX_SIZE&&v.carrier().as_ref()==Some(c)=>{
         let mut xs=xs.to_vec();xs.push(v.clone());V::List(c.clone(),xs.into())}
-      ("Makoto.Seq.concat",[V::List(c,xs),V::List(t,ys)]) if c==t&&xs.len()+ys.len()<=MAX_SIZE=>{
+      ("Makoto.Seq.concat",[V::List(c,xs),V::List(t,ys)]) if c==t&&xs.len()+ys.len()<MAX_SIZE=>{
         let mut xs=xs.to_vec();xs.extend(ys.iter().cloned());V::List(c.clone(),xs.into())}
       ("List.replicate",[V::Nat(n),v])=>repeat(*n,v)?,
     ''')
@@ -56,27 +64,39 @@ def bounded(source, footprint):
     ''')
     require(item(footprint,"element_range"),'''
       pub fn element_range(t:&Term)->Option<(&Term,i128,i128)>{
+        let(list,None,lo,hi)=element_guard(t)?else{return None;};Some((list,lo,hi))}
+    ''')
+    require(item(footprint,"element_guard"),'''
+      pub(crate) fn element_guard(t:&Term)->Option<(&Term,Option<i128>,i128,i128)>{
         let Term::Forall(i,Carrier::Int,body)=t else{return None;};
         let(nonnegative,rest)=bin(body,Op::Imp)?;let(bound,body)=bin(rest,Op::Imp)?;
         let(zero,j)=bin(nonnegative,Op::Le)?;
         if integer(zero)!=Some(0)||*j!=Term::Var(i.id){return None;}
-        let(k,n)=bin(bound,Op::Lt)?;let[list]=args(n,"Makoto.Seq.len")?else{return None;};
+        let(k,n)=bin(bound,Op::Lt)?;
         let(lower,upper)=bin(body,Op::And)?;let(lo,first)=bin(lower,Op::Le)?;
         let(second,hi)=bin(upper,Op::Le)?;
         let[subject,index]=args(first,"Makoto.Seq.get")?else{return None;};
-        if k!=j||first!=second||subject!=list||index!=j{return None;}
-        Some((list,integer(lo)?,integer(hi)?))}
+        if k!=j||first!=second||index!=j{return None;}
+        let bound=match args(n,"Makoto.Seq.len"){
+          Some([list])if list==subject=>None,_=>Some(integer(n)?),};
+        Some((subject,bound,integer(lo)?,integer(hi)?))}
     ''')
     run = item(source,"eval")
     range_arm=block(run,"Term::Forall(b, c, body) => {")
     require(range_arm,'''
       Term::Forall(b,c,body)=>{
-      if let Some((Term::Var(id),lo,hi))=crate::element_range(term){
-        if *id!=b.id&&!env.contains_key(&b.id){match env.get(id){
-        Some(V::List(Carrier::Int,vs))=>{self.fuel=self.fuel.checked_sub(vs.len())?;
+      if let Some((list,bound,lo,hi))=crate::footprint::element_guard(term){
+        let mut root=list;while let Term::Proj(base,_)=root{root=base;}
+        if matches!(root,Term::Var(id)if *id!=b.id)&&!env.contains_key(&b.id){
+        let covers=|len:usize|bound.is_none()||bound==Some(len as i128);
+        match self.eval(list,env,n){
+        Some(V::List(Carrier::Int,vs))if covers(vs.len())=>{self.fuel=self.fuel.checked_sub(vs.len())?;
           let mut within=true;for v in vs.iter(){within&=(lo..=hi).contains(&v.number()?);
             if !within{break;}}return Some(V::Prop(within));}
-        Some(V::Repeat(Carrier::Int,len,item))=>{return Some(V::Prop(*len==0||(lo..=hi).contains(&item.number()?),));}
+        Some(V::Repeat(Carrier::Int,len,item))if covers(len as usize)=>{
+          return Some(V::Prop(len==0||(lo..=hi).contains(&item.number()?),));}
+        Some(V::Sparse(s))if covers(s.len()as usize)=>{
+          self.fuel=self.fuel.checked_sub(1+s.changes())?;return Some(V::Prop(s.within(lo,hi)));}
         _=>{}}}}return self.quantified(true,b.id,c,body,env,n);}
     ''')
 

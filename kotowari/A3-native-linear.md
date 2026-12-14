@@ -191,6 +191,38 @@ the evidence and regenerates its branches.
 | `components` | Split conjunctions after right introduction. Check both branches of propositional conditionals under complementary premises. Every resulting leaf must replay. |
 | `induction` | Generate the return-path obligations for a result property of an admitted definition with fresh parameters. Each smaller self-call's property is guarded by its own domain. Require every step and the original caller strengthened by the conditional property to replay. |
 
+**Concrete integer buffers.** The closed evaluator can represent a
+`List.replicate` of at least 4,096 integers with up to 64 distinct cells
+that differ from its fill. Each change costs three nodes in the value
+budget. A write of the fill removes the entry. Rewriting an existing
+entry uses no additional slot. An out-of-range write leaves the sequence
+unchanged and an out-of-range read returns zero. A clipped subrange
+rebases the retained indices. A short slice returns to ordinary list
+storage, which allows at most 4,095 scalar elements. A long slice without
+changes returns to a replicate.
+
+The 4,096-node limit also applies when the contextual evaluator rebuilds
+a value from known parts. The deferred call cache charges once for cells
+shared by successive integer-list arguments with the same immutable
+allocation. Each argument still costs a node. Equal lists stored in
+different allocations pay separately. Sharing never increases the
+per-value limit.
+
+The fill occurs at a strict majority of indices. Equal long sequences
+therefore have identical lengths, fills and changed cells. Reduction
+prints the ordinary `Makoto.Seq.update` operations in ascending index
+order over the replicate. The certificate format and the meaning of
+these terms are unchanged. A 65th distinct non-fill cell stops this
+evaluation. Other derivations must still establish the original goal.
+
+For a universal element range, the evaluator checks the fill and every
+changed value. The subject must be a known variable or field path
+independent of the quantified index. The upper bound must be the same
+subject's length or an integer literal equal to its actual length.
+Other bounds go through the ordinary bounded quantifier evaluator.
+[Implementation](../crates/ukehi/src/ground/sparse.rs) ·
+[Sequence laws](../formal/lean/audit/NativeProof/SparseValues.lean)
+
 The contextual and focused steps continue below. Record projections, finite
 enum cases, options and integer-list equality can introduce fresh
 observations. A possible original counterexample must extend to the generated
@@ -863,13 +895,25 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   prepared version 4 goal equating two outer binders of the same carrier.
   The verifier recovers applications of the same opaque function from the
   premises. Match the arguments structurally or by unconditional equalities
-  of outer binders of the same carrier. For `Env.lookup` the arguments are
+  of outer binders of the same carrier. Only bare binder arguments use
+  these equalities. Compound arguments such as prefix expressions must
+  match structurally. For `Env.lookup` the arguments are
   the captured bytes and key, and only the scalar result is related. For
   `Host.os_x25519_public` the output equation is conditional on success.
   To compare whole buffers, the written range must cover each entire buffer.
   Require all guards from both observations as the new conclusion. No guard
   is assumed. The [congruence lemmas](../formal/lean/audit/NativeProof/HostCongruence.lean)
   rely on the primitive contracts and establish no cryptographic property.
+- **Other H4 writes.** `makoto-linear/4-crypto-equality/1` uses the same
+  guarded congruence and full-window checks, restricted to X25519 shared
+  secrets, ML-KEM-768 public keys and decapsulation, ChaCha sealing and
+  opening, Argon2id and BLS signing. Require the same opaque symbol with
+  its declared arity and compare every argument in order. Counted slices
+  contribute both the used prefix and the count. A proof of equal written
+  bytes does not identify the status or any unwritten suffix. The embedded
+  [contract reader](../crates/makoto-front/src/intrinsics/crypto.rs)
+  checks the status range, the write endpoints, the success guard and
+  the input projections against the operation's signature.
 - **Products.** Each product `x · y` of two non-constant atoms becomes one opaque variable
   `p`, shared by its occurrences, with the four McCormick inequalities
   `p ≥ x_L·y + x·y_L − x_L·y_L`, `p ≥ x_U·y + x·y_U − x_U·y_U`,

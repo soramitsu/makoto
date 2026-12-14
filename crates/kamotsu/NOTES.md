@@ -134,6 +134,15 @@ package carries its Git origin, revision and tracked-file SHA-256. The
 
 ### Messages and exit status
 
+For a 0.2 package, a successful `build --release` or fully accepted
+`verify` reports the scope of the specification check at stage S0 in
+`Kotowari` status messages. Both paths use locally regenerated fields.
+They list any linked runtime component IDs and mark each entry point
+present in the `partial` list as “partially correct: termination not
+proved”. A permissive policy alone does not trigger the warning. A
+refusal or source-only replay never emits this acceptance summary.
+See [the CLI regressions](tests/services_wording.rs).
+
 Human output: one line per step, `{component:>12}  {message}`, on standard error;
 diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard output.
 

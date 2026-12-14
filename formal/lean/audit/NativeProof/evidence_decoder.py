@@ -37,6 +37,7 @@ let version=Version::of(g);
 let halves=cert.profile==CONTIGUOUS && version==Version::V4 && cert.prepared;
 let push=cert.profile==GUARDED_PUSH && version==Version::V4 && cert.prepared;
 let host=cert.profile==HOST_EQUALITY && version==Version::V4 && cert.prepared;
+let crypto=cert.profile==CRYPTO_EQUALITY && version==Version::V4 && cert.prepared;
 let constructor=cert.profile==CLOSED_CONSTRUCTOR && version==Version::V4 && cert.prepared;
 let data=cert.profile==GUARDED_DATA && version==Version::V4 && cert.prepared;
 let records=cert.profile==RECORD_CASES && version==Version::V4 && cert.prepared;
@@ -62,6 +63,9 @@ let goal=if halves {
  &prepared_goal
 } else if host {
  prepared_goal=linear4::prepare_host(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if crypto {
+ prepared_goal=linear4::prepare_crypto(&obligation.goal,definitions)?;
  &prepared_goal
 } else if constructor {
  prepared_goal=linear4::prepare_constructor(&obligation.goal,definitions)?;
@@ -223,7 +227,7 @@ def extract(source, derivation):
     if not binding:
         raise ValueError("unrecognized certificate profile dispatch")
     identity = binding[0][3:-1].strip()
-    known = {"(!halves&&!push&&!host&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
+    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
              "cert.id!=obligation.id":"id", "cert.goal!=g.bundle.goal_names[i].digest":"goal"}
     keys = [known["".join(tokens(term))] for term in identity.split("||")]
     if keys != ["profile", "base", "id", "goal"]:
@@ -246,6 +250,7 @@ def extract(source, derivation):
     extra = []
     for key, text in (("PROFILE_4", identity_rules.PROFILE_4), ("CONTIGUOUS", identity_rules.CONTIGUOUS),
                       ("GUARDED_PUSH", identity_rules.GUARDED_PUSH), ("HOST_EQUALITY", identity_rules.HOST_EQUALITY),
+                      ("CRYPTO_EQUALITY", identity_rules.CRYPTO_EQUALITY),
                       ("CLOSED_CONSTRUCTOR", identity_rules.CLOSED_CONSTRUCTOR), ("GUARDED_DATA", identity_rules.GUARDED_DATA),
                       ("RECORD_CASES", identity_rules.RECORD_CASES), ("FINITE_COLLECTIONS", identity_rules.FINITE_COLLECTIONS),
                       ("CONSTRUCTOR_EQUALITY", identity_rules.CONSTRUCTOR_EQUALITY),
@@ -306,6 +311,7 @@ def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
     lean += f'def contiguous : String := "{identity_rules.CONTIGUOUS}"\n'
     lean += f'def guardedPush : String := "{identity_rules.GUARDED_PUSH}"\n'
     lean += f'def hostEquality : String := "{identity_rules.HOST_EQUALITY}"\n'
+    lean += f'def cryptoEquality : String := "{identity_rules.CRYPTO_EQUALITY}"\n'
     lean += f'def recordCases : String := "{identity_rules.RECORD_CASES}"\n'
     lean += f'def finiteCollections : String := "{identity_rules.FINITE_COLLECTIONS}"\n'
     lean += f'def constructorEquality : String := "{identity_rules.CONSTRUCTOR_EQUALITY}"\n'
@@ -529,6 +535,7 @@ def services_cases(names, tags):
               ("contiguous", identity_rules.CONTIGUOUS, 217),
               ("push", identity_rules.GUARDED_PUSH, 317),
               ("host", identity_rules.HOST_EQUALITY, 417),
+              ("crypto", identity_rules.CRYPTO_EQUALITY, 1817),
               ("constructor", identity_rules.CLOSED_CONSTRUCTOR, 517),
               ("data", identity_rules.GUARDED_DATA, 617),
               ("records", identity_rules.RECORD_CASES, 817),
@@ -645,11 +652,15 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_constructor(&obligation.goal, definitions)?", "obligation.goal", "v4-constructor-unprepared-weight"),
         ("linear4::prepare_constructor(", "linear4::prepare_host(", "v4-constructor-with-host"),
         ("HOST_EQUALITY && version == Version::V4 && cert.prepared", "HOST_EQUALITY && version == Version::V4", "v4-host-no-flag"),
+        ("CRYPTO_EQUALITY && version == Version::V4 && cert.prepared", "CRYPTO_EQUALITY && version == Version::V4", "v4-crypto-no-flag"),
+        ("linear4::prepare_crypto(&obligation.goal, definitions)?", "obligation.goal", "v4-crypto-unprepared-weight"),
+        ("linear4::prepare_crypto(", "linear4::prepare_host(", "v4-crypto-with-host"),
+        ("linear4::prepare_host(", "linear4::prepare_crypto(", "v4-host-with-crypto"),
         ("linear4::prepare_push(&obligation.goal, definitions)?", "obligation.goal", "v4-push-unprepared-weight"),
         ("linear4::prepare_host(&obligation.goal, definitions)?", "obligation.goal", "v4-host-unprepared-weight"),
         ("linear4::prepare_push(", "linear4::prepare_contiguous(", "v4-push-with-contiguous"),
         ("linear4::prepare_host(", "linear4::prepare_push(", "v4-host-with-push"),
-        ("(!halves && !push && !host && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())", "false", "v4-v3"),
+        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())", "false", "v4-v3"),
         ("if cert.prepared && version != Version::V4", "if false && cert.prepared && version != Version::V4", "v3-prepared"),
         ("linear4::prepare_contiguous(&obligation.goal, definitions)?", "obligation.goal", "v4-contiguous-unprepared-weight"),
         ("linear4::prepare(&obligation.goal, definitions)?", "obligation.goal", "v4-prepare-unprepared-weight"),

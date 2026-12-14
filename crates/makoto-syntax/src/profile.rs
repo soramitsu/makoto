@@ -196,10 +196,10 @@ impl Gate {
                         "`#[derive(Copy)]` applies only to structs",
                     ));
                 }
-                "linear" => self.out.push(Diagnostic::error(
+                "linear" | "err_only_on_alloc_failure" => self.out.push(Diagnostic::error(
                     codes::BAD_ATTRIBUTE,
                     a.span,
-                    "unknown attribute `linear`; expected `#[derive(Copy)]`, `#[test]` or `#[inline(always)]`",
+                    format!("unknown attribute `{}`; expected `#[derive(Copy)]`, `#[test]` or `#[inline(always)]`", a.name.name),
                 )),
                 _ => {}
             }

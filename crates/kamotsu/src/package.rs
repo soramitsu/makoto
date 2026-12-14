@@ -288,7 +288,13 @@ fn front_profile(language: ofuda::Language) -> makoto_front::LanguageProfile {
     }
 }
 
-fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String], std_modules: &BTreeSet<String>) -> Result<Package, LoadError> {
+fn check_snapshot(
+    root: &Path,
+    snapshot: Snapshot,
+    linked: &[String],
+    std_modules: &BTreeSet<String>,
+    legacy_modules: &BTreeSet<String>,
+) -> Result<Package, LoadError> {
     let fail = |diagnostics: Diagnostics, map: SourceMap| Err(LoadError { diagnostics, map });
     let files: Vec<(&str, &[u8])> = snapshot.paths().filter_map(|p| snapshot.get(p).map(|b| (p, b))).collect();
     let mut map = makoto_front::source_map(&files);
@@ -311,7 +317,9 @@ fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String], std_module
     let granted: BTreeSet<Effect> = manifest.capabilities.iter().map(|c| effect_of(*c)).collect();
     let options = makoto_front::Options { package: manifest.name.clone(), granted: Some(granted) };
     let profile = front_profile(manifest.language);
-    let front = match makoto_front::check_linked_package_with_std(profile, &files, &options, linked, std_modules) {
+    let front = match makoto_front::check_linked_package_with_origins(
+        profile, &files, &options, linked, std_modules, legacy_modules,
+    ) {
         Ok(f) => f,
         Err(d) => {
             diags.extend(d);

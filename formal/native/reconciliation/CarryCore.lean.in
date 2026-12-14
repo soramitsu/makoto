@@ -1,0 +1,93 @@
+import CoreRow
+
+/-!
+Carry arithmetic and both callers generated from the optimized release.
+The outer option preserves faults, including any changed checked addition.
+The inner option distinguishes overflow refusal from success.
+-/
+namespace NiuePay.Batch
+set_option maxRecDepth 8192
+
+def carryAdd (hi lo v : Word) : Option (Option (Word × Word)) :=
+  @ADD@
+
+private theorem wraps (x y : Word) :
+    (x + y).toNat < x.toNat ↔ ¬ x.toNat + y.toNat < 2^64 := by
+  rw [BitVec.toNat_add]
+  omega
+
+private theorem highWrap (hi : Word) : (hi + 1).toNat < hi.toNat ↔ hi = top := by
+  rw [wraps, BitVec.toNat_eq (x := hi)]
+  change (¬ hi.toNat + 1 < 2^64) ↔ hi.toNat = 18446744073709551615
+  omega
+
+theorem carryAddCorrect : carryAdd = coreAdd := by
+  funext hi lo v
+  simp only [coreAddCorrect, carryAdd, highWrap, wraps lo v]
+  by_cases fit : lo.toNat + v.toNat < 2^64
+  · simp [fits, upper, fit, BitVec.add_comm lo v]
+  · by_cases full : hi = top <;> simp [fits, upper, fit, full, BitVec.add_comm lo v]
+
+private def matchWide (checked : Option (Option (Word × Word)))
+    (refuse : Option (Totals × Nat)) (write : Word × Word → Option (Totals × Nat)) :
+    Option (Totals × Nat) :=
+  match checked with
+  | none => none
+  | some none => refuse
+  | some (some pair) => write pair
+
+private def callRow (checked : Option (Totals × Nat))
+    (resume : Totals → Nat → Option (Exit Totals)) : Option (Exit Totals) :=
+  match checked with
+  | none => none
+  | some (next, code) => resume next code
+
+def carryRecord (t : Totals) (r : Row) : Option (Totals × Nat) :=
+  @ROW@
+
+def carryEntry (n : Lengths) (t : Totals) : Option (Exit Totals) :=
+  @ENTRY@
+
+set_option linter.unusedVariables false in
+def carryIteration (n : Lengths) (i : Word) (caller t : Totals) (r : Row) :
+    Option (Exit Totals) :=
+  @ITERATION@
+
+theorem carryRecordEq : carryRecord = coreRecord := by
+  funext t r
+  unfold carryRecord
+  simp only [carryAddCorrect]
+  rfl
+
+theorem carryEntryEq : carryEntry = coreEntry := by rfl
+
+theorem carryIterationEq : carryIteration = coreIteration := by
+  funext n i caller t r
+  unfold carryIteration
+  rw [carryRecordEq]
+  rfl
+
+def carryMachine (n : Lengths) (caller : Totals) (rows : List Row) :
+    Machine Totals (Phase Totals) where
+  next
+    | .entry => (carryEntry n caller).map Exit.phase
+    | .head i t => rows[i.toNat]?.bind fun r => (carryIteration n i caller t r).map Exit.phase
+    | .returned _ => none
+  head h i t := h = .head i t
+  observe
+    | .returned out => some out
+    | _ => none
+
+/-- The entire transition functions coincide, including faulting states
+outside the reachable domain of the ordinary loop theorem. -/
+theorem carryCore : carryMachine = coreMachine := by
+  funext n caller rows
+  unfold carryMachine coreMachine
+  rw [carryEntryEq, carryIterationEq]
+  congr 1 <;> funext phase <;> cases phase <;> rfl
+
+#print axioms carryAddCorrect
+#print axioms carryCore
+
+@CONTROLS@
+end NiuePay.Batch

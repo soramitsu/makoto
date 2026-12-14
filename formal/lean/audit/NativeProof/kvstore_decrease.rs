@@ -2,7 +2,7 @@
 use makoto_front::{check_linked_package_with_std, source_map, LanguageProfile, Options};
 use std::{env, fmt::Write, fs};
 
-fn observe(files: &[(String, Vec<u8>)], admitted: bool) -> (ukehi::LeanBundle, String) {
+fn observe(files: &[(String, Vec<u8>)], admitted: bool) -> (ukehi::LeanBundle, String, String) {
     let input = files
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
@@ -21,6 +21,11 @@ fn observe(files: &[(String, Vec<u8>)], admitted: bool) -> (ukehi::LeanBundle, S
     .unwrap_or_else(|ds| panic!("{}", ds.render(&source_map(&input))));
     let p = &checked.program;
     makoto_validate::validate(p).unwrap();
+    let read = checked.surface.declarations.iter()
+        .find(|(name, _)| name.module == "kvstore" && name.name == "get")
+        .expect("missing store read declaration").1;
+    assert!(matches!(&read.data, makoto_front::surface::Data::Callable(c)
+        if c.err_only_on_alloc_failure), "missing get allocation guarantee");
     // Check the countdown decision and the resulting availability of
     // unfolding equations. A well-typed mutant must reach both checks.
     let table = ukehi::Countdowns::from_program(p).unwrap();
@@ -70,7 +75,7 @@ fn observe(files: &[(String, Vec<u8>)], admitted: bool) -> (ukehi::LeanBundle, S
             writeln!(inventory, "{}\t{}\t{}", o.id, o.class.as_str(), g.digest).unwrap();
         }
     }
-    (bundle, inventory)
+    (bundle, inventory, p.to_canonical_json().unwrap())
 }
 
 fn main() {
@@ -86,9 +91,10 @@ fn main() {
             (format!("src/{name}"), fs::read(&path).unwrap())
         })
         .collect::<Vec<_>>();
-    let (bundle, inventory) = observe(&files, true);
+    let (bundle, inventory, core) = observe(&files, true);
+    fs::write(out.join("core.json"), core).unwrap();
     fs::write(out.join("inventory.tsv"), inventory).unwrap();
-    assert_eq!(bundle.goal_names.len(), 2023);
+    assert_eq!(bundle.goal_names.len(), 2031);
     for item in ["view", "restore", "replay", "origin"] {
         let id = format!("kvstore::{item}#d.refinement.1");
         let goal = bundle.goal(&id).expect("missing store refinement");
@@ -157,6 +163,7 @@ fn main() {
     let mut laws = 0;
     let mut lookups = 0;
     let mut updates = 0;
+    let mut examples = 0;
     for goal in &bundle.goal_names {
         let id = &goal.id;
         let method = id.strip_prefix("collections::collections::HashMap<string::String,Vec<u8>>::");
@@ -194,7 +201,12 @@ fn main() {
             || id
                 .split_once('.')
                 .is_some_and(|(site, _)| exits.contains(site));
-        if lookup || update || law || result {
+        let example = id.starts_with("collections::@example");
+        // Include both local modules and all five HashMap operations, even
+        // when a call or branch precedes a separately checked return site.
+        let local = id.starts_with("kvstore::") || id.starts_with("main::");
+        if local || method.is_some() || lookup || update || law || example {
+            examples += usize::from(example);
             fs::write(
                 out.join(format!("{id}.goal")),
                 format!("{}\n{}", goal.digest, goal.statement),
@@ -210,6 +222,7 @@ fn main() {
     assert_eq!(updates, 16);
     assert_eq!(laws, 49);
     assert_eq!(results, 92);
+    assert_eq!(examples, 42);
     // Each changed program still typechecks. A weaker guard, a rank
     // colliding with the empty case, an unchanged argument and a second
     // self-call on the empty branch each invalidate the original descent.

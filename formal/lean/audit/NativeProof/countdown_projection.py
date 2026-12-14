@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 OUTPUT = HERE / "CountdownProjectionSource.lean"
 SHAPE = "37d7f5c106cdca9d91d132636652d112dafee68ec36013f1f038370b054ee65f"
+RUST_NODE = "opaque"
 # Both source and emitted walks pin assess. The linked-fold recognizer has
 # its own tests. Here we check that it is called only after ordinary measure
 # selection fails, and only its success can admit a singleton call measure.
@@ -43,9 +44,9 @@ for args, keys in [
 ]:
     operands = "vec![" + ", ".join(f"child({x})?" for x in args) + "]"
     for i, key in enumerate(keys):
-        CASES.append((key, f"opaque({operands})",
-                      f"opaque({{let mut xs = {operands}; xs.remove({i}); xs}})"))
-SOURCES = {"ukehi/src/countdown/source.rs": ["Source", "opaque", "term", "args"],
+        CASES.append((key, f"{RUST_NODE}({operands})",
+                      f"{RUST_NODE}({{let mut xs = {operands}; xs.remove({i}); xs}})"))
+SOURCES = {"ukehi/src/countdown/source.rs": ["Source", RUST_NODE, "term", "args"],
            "ukehi/src/countdown/descent.rs": ["walk","check_requires"],
            "ukehi/src/countdown.rs": ["assess", "from_program", "visit"],
            "makoto-core/src/spec.rs": ["SpecKind", "Binder", "Spec", "SpecBinOp"],
@@ -129,12 +130,12 @@ def main():
             *LINKED_DISPATCH_MUTATIONS,
             ("if payload.is_empty()", "if true"),
             ("Match(..) => return Err", "Match(..) if false => return Err"),
-            ("Lift(a) | Coerce(a) | View(a) => child(a)?", "Lift(_) | Coerce(_) | View(_) => opaque(vec![])"),
+            ("Lift(a) | Coerce(a) | View(a) => child(a)?", f"Lift(_) | Coerce(_) | View(_) => {RUST_NODE}(vec![])"),
             ("module: callee.name.module.clone()", 'module: "other".into()'),
             ("self.bound.remove(&b.id);\n                // The termination", "// The termination"),
             ("if self.calls != 0 {", "if false {"),
             ("raw.walk(&src.term(&f.body, 0)?, 0)?;", "let _ = src.term(&f.body, 0)?;"),
-            ("MapEmpty | SetEmpty => opaque(vec![])", "MapEmpty | SetEmpty => Term::True"),
+            (f"MapEmpty | SetEmpty => {RUST_NODE}(vec![])", "MapEmpty | SetEmpty => Term::True"),
             ("MapDom(s) | SetLen(s) =>", "SetLen(s) => seq_len(child(s)?), MapDom(s) =>"),
             ("SetContains(m, k) =>", "SetContains(k, m) =>"),
             ("MapGet(m, k) |", "MapGet(k, m) |"),

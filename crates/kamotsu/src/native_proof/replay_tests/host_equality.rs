@@ -137,3 +137,96 @@ fn snapshot_congruence_needs_both_inputs_and_the_same_symbol() {
     g.hyps[2] = hyp(ukehi::term::imp(eq(a, int(7)), g.hyps[2].term.clone()));
     assert!(prepare_host(&g, &defs).is_err());
 }
+
+#[test]
+fn crypto_equalities_check_the_complete_tuple_and_both_success_windows() {
+    for (op, width, args, different) in [
+        ("x25519_shared", 32, "&key, &data", "&key, &other"),
+        ("mlkem768_public", 1184, "&data", "&other"),
+        ("mlkem768_decap", 32, "&key, &data", "&key, &other"),
+        (
+            "bls_sign",
+            96,
+            "&key, &data, 3, &label, &nonce",
+            "&key, &data, 3, &label, &other",
+        ),
+        (
+            "argon2id",
+            32,
+            "&data, 3, &label, 64, 2, 1",
+            "&data, 3, &label, 64, 2, 2",
+        ),
+        (
+            "chacha_seal",
+            19,
+            "&key, &nonce, &label, 1, &data, 3",
+            "&key, &nonce, &label, 2, &data, 3",
+        ),
+        (
+            "chacha_open",
+            3,
+            "&key, &nonce, &label, 1, &data, 19",
+            "&key, &nonce, &label, 1, &other, 19",
+        ),
+    ] {
+        let source = |second: &str, guard: &str, n: usize| {
+            format!(
+                r#"
+fn test(key: &[u8], data: &[u8], label: &[u8], nonce: &[u8], other: &[u8]) {{
+    let mut a = [1u8; {n}];
+    let mut b = [2u8; {n}];
+    let r = os_{op}({args}, &mut a);
+    let s = os_{op}({second}, &mut b);
+    if {guard} {{ assert a == b; }}
+}}
+fn main() {{}}
+"#
+            )
+        };
+        let both = "r >= 0 && s >= 0";
+        let (g, defs) = generate_02(&source(args, both, width));
+        let i = assertion(&g);
+        let statement = &g.bundle.goal_names[i].statement;
+        assert_eq!(
+            statement
+                .matches(&format!("Makoto.V2.Host.os_{op}"))
+                .count(),
+            2
+        );
+        let address = base(&g, &Digest([7; 32]));
+        let outcome = produce(&defs, &g, address, i);
+        let Outcome::Accepted { evidence, .. } = outcome else {
+            panic!("{op}: {outcome:?}\n{statement}")
+        };
+        let mut cert: Certificate = serde_json::from_slice(&evidence).unwrap();
+        assert_eq!(cert.profile, CRYPTO_EQUALITY);
+        assert!(cert.prepared);
+        assert!(matches!(
+            replay(&defs, &g, address, i, &evidence),
+            Outcome::Accepted { .. }
+        ));
+        cert.prepared = false;
+        rejected(&g, &defs, i, &cert);
+        cert.prepared = true;
+        cert.profile = HOST_EQUALITY.into();
+        rejected(&g, &defs, i, &cert);
+        cert.profile = CRYPTO_EQUALITY.into();
+        for changed in [
+            source(different, both, width),
+            source(args, "r >= 0", width),
+            source(args, "s >= 0", width),
+            source(args, both, width + 1),
+        ] {
+            let (bad, ds) = generate_02(&changed);
+            let j = assertion(&bad);
+            cert.id = bad.obligations.list[j].id.clone();
+            cert.base = base(&bad, &Digest([7; 32]));
+            cert.goal = bad.bundle.goal_names[j].digest;
+            rejected(&bad, &ds, j, &cert);
+            assert!(
+                matches!(produce(&ds, &bad, cert.base, j), Outcome::Open { .. }),
+                "{changed}"
+            );
+        }
+    }
+}

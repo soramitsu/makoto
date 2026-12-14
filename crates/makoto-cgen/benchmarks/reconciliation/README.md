@@ -7,6 +7,23 @@ the kernel. This
 measures the aggregation kernel of [P4](../../../../kotowari/09-services.md#6-performance-gate).
 It excludes constructing the columns, network traffic, storage and proof time.
 
+[Seven receipt distributions](mixes.md#results-on-2026-12-13) test how
+sensitive the comparison is to receipt kinds, high-word carries and late
+refusals. The original kernel led Rust columns on six workloads and lost
+on full-width amounts. A separately verified [carry experiment](carry.mkt)
+reduced the CPU penalty on full-width amounts but slowed the retail case.
+
+The [payment experiment](payment.md) adds precise rejection conditions and
+a direct amount comparison for payments without waivers. It beat the original
+Rust reference on all seven distributions in two runs. Giving Rust the same
+validation order narrows the lead and reverses it on some workloads.
+[Compare both references](compare.py) before drawing a performance conclusion.
+
+The [batch capacity experiment](capacity.md) checks room for the entire
+slice once. It led on seven workloads against the original Rust loop,
+six against the Rust payment shortcut and five with both shortcuts in
+Rust. The combined speed gate remains open on maintenance and overflow.
+
 ## Reproduce locally
 
 Use a trusted local checkout of the NiuePay reconciliation package, including
@@ -69,6 +86,80 @@ appends `makoto_cpu_ns`, `rust_columns_cpu_ns` and `rust_receipts_cpu_ns`
 to the CSV. The original columns and the `--require-faster` decision
 still use elapsed time. A gap between the two measurements can help
 explain a busy machine's results. Keep the two sets of ratios separate.
+
+## Keep and check the measured executable
+
+Add `--archive DIR` to retain a run in a new directory. This includes
+the actual linked `measure`, all four Rust inputs, emitted C and its
+object, the package and release, `trials.csv`, `measurement.log` and
+a SHA-256 inventory. The driver prints the digest of the inventory.
+Keep the matching compiler pair separately. The archive survives a
+missed speed gate. The optional source rejection suite runs afterwards.
+
+For the 844-goal services fixture on Darwin ARM64, the
+[linked batch audit](../../../../formal/native/reconciliation/README.md)
+replays the release, rebuilds the executable, checks the loop and
+recomputes both clocks' reported statistics. The
+[Linux driver](linux.md) runs correctness checks in diskless guests.
+To check the timing arithmetic alone, use
+
+```sh
+python3 -B formal/native/reconciliation/timing.py --archive DIR
+```
+
+The retained Apple M1 Ultra run of `7f2d9dfc` used 120 trials on
+2026-12-13. All 17,867,493 correctness checks passed. The primary
+comparison against Rust columns measured a **1.137× paired elapsed
+median**, with 96 wins and 18 of 20 balanced cycles above 1.0.
+The paired thread CPU result was **1.129×**, with 108 wins and
+20 of 20 cycles above 1.0. The host was heavily loaded. Makoto's
+elapsed times for one million rows ranged from 3.6 to 845.6 ms,
+with a 3.77 ms median. All samples count. These data describe one
+workload and cannot establish a language-wide performance ordering.
+
+One repeat used an identical copy of the measured executable. It passed
+17,867,493 checks again. Across another 120 trials, Makoto won 101 on
+elapsed time and 110 on thread CPU time against Rust columns. Both
+paired medians rounded to 1.128×. The host remained busy. Pooling all
+240 pairs without filtering gave 1.131× elapsed and 1.128× CPU.
+
+In the seeded overflow test, 12,366 rows were refused. Makoto and the
+column reference kept the prior totals on every refusal. The fixture's
+receipt-based Rust port left a partial update in 6,534 cases. This
+difference concerns how each implementation commits its changes.
+
+## Revised reconciliation library on 2026-12-13
+
+The revised fixture exposes `record_one` as a public function and has
+844 obligations. Both local releases verified the same Core
+`sha256:bdc78ba91d5510bbc145efbe2d310919f59f361be107365c20a22fe8093545cb`.
+The two runs used the same unmodified source, Rust oracles, driver and
+compiler flags on Apple M1 Ultra with Apple Clang 21.0.0 and rustc 1.97.1.
+Each run passed 17,867,493 checks, rejected all 19 source mutations and
+compared the same seven totals after every trial. Each time column gives
+the median nanoseconds per receipt.
+The ratios use pairs within the same trial.
+
+| Build | Clock | Makoto | Rust columns | Rust receipts | Paired speedup vs columns | Wins vs columns |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `7e367121` | Elapsed | 4.233 | 4.149 | 4.438 | 0.978× | 31/120 |
+| `7f2d9dfc` | Elapsed | 3.641 | 4.098 | 4.214 | 1.126× | 100/120 |
+| `7e367121` | Thread CPU | 4.226 | 4.146 | 4.373 | 0.980× | 33/120 |
+| `7f2d9dfc` | Thread CPU | 3.642 | 4.100 | 4.205 | 1.125× | 111/120 |
+
+The first build missed the elapsed speed gate. In the second, the
+[inlining rule](../../src/accumulators.rs) changed just the declaration
+and definition of the private record update in the generated C.
+The ARM64 assembly retained the public entry point and removed the call
+inside `record_batch`. The paired elapsed median exceeded 1.0 in 16 of
+20 balanced cycles. The CPU measurement exceeded 1.0 in all 20.
+Both runs shared the machine with other builds. The result applies to the
+aggregation loop on this host and excludes column construction.
+
+```sh
+python3 "$bench" "$pkg" --services --mutations --samples 120 --thread-cpu \
+    --trials-csv measured.csv --require-faster
+```
 
 ## Local measurement on 2026-12-12
 

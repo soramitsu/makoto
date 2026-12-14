@@ -225,6 +225,45 @@ fn native(source: &str, extra: &[&str], sanitize: bool) -> Output {
         .unwrap()
 }
 
+#[test]
+fn world_waits_advance_only_on_expiry() {
+    // Observe the exact native deadlines, without depending on wall time.
+    let mut unit = String::from(crate::emit::HEADER);
+    unit.push_str(crate::tasks::ATOMIC_PRELUDE);
+    crate::TestWorld {
+        env: &Default::default(),
+        args: &[],
+        steady_ms: &[1000, 5],
+        unix_ms: &[],
+        random: &[],
+    }
+    .emit(&mut unit);
+    unit.push_str(r#"
+static uint64_t observed;
+static int64_t status;
+uint64_t mk_rt_now_ms(void) { return 5000; }
+int64_t mk_rt_park(uint64_t deadline) { observed = deadline; return status; }
+int64_t mk_os_sleep_until(uint64_t deadline) { observed = deadline; return status; }
+int64_t mk_os_sleep_ms(uint32_t ms) { observed = ms; return status; }
+int main(void) {
+    if (mk_test_os_steady_ms() != 1000) return 1;
+    if (mk_test_os_sleep_until(1100) || observed != 5100) return 2;
+    if (mk_test_os_sleep_until(1100) || observed != 0) return 3;
+    if (mk_test_os_steady_ms() != 5 || mk_test_os_sleep_ms(20)) return 4;
+    if (mk_test_rt_park(UINT64_MAX) || observed != UINT64_MAX) return 5;
+    if (mk_test_rt_park(1200) || observed != 5080) return 6;
+    status = -1;
+    if (!mk_test_os_sleep_until(1500) || !mk_test_os_sleep_ms(100)) return 7;
+    status = -mk_world_etimedout;
+    if (!mk_test_rt_park(1200) || observed != 5080) return 8;
+    if (!mk_test_rt_park(1200) || observed != 0) return 9;
+    return 0;
+}
+"#);
+    let run = native(&unit, &[], false);
+    assert!(run.status.success(), "{run:?}");
+}
+
 fn emit(program: &Program, mode: Mode) -> String {
     translation_unit(program, mode, &[], None).unwrap_or_else(|e| panic!("{e:?}"))
 }

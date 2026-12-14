@@ -18,13 +18,17 @@ fn eligible(p: &Program, f: &Func) -> bool {
     if f.inline_always || !f.effects.is_empty() || !f.decreases.is_empty() || !f.ret.is_scalar(p) {
         return false;
     }
-    let mut params = f.params.iter().filter(|a| a.mode != ParamMode::Ghost);
+    let mut params = f
+        .params
+        .iter()
+        .filter(|a| a.mode != ParamMode::Ghost)
+        .peekable();
     let Some(first) = params.next() else {
         return false;
     };
     if first.mode != ParamMode::RefMut
         || !matches!(f.locals[first.local.index()].ty, Ty::Struct(_))
-        || params.clone().next().is_none()
+        || params.peek().is_none()
         || !params.all(|a| a.mode == ParamMode::Value && f.locals[a.local.index()].ty.is_scalar(p))
     {
         return false;

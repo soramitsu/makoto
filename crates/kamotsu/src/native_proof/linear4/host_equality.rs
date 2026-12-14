@@ -9,6 +9,34 @@ const X25519: &str = "Makoto.V2.Host.os_x25519_public";
 const LOOKUP: &str = "Makoto.V2.Env.lookup";
 const NO_MATCH: &str = "no established deterministic host equality";
 
+// Keep the original selector's language fixed. The second profile admits
+// the seven remaining H4 operations, with the exact arities of the opaque
+// functions in the V2 prelude. Each counted input contributes both its
+// used prefix and its length. No symbol has an equation on failure.
+#[derive(Clone, Copy)]
+pub(super) enum Profile {
+    Host,
+    Crypto,
+}
+
+impl Profile {
+    fn admits(self, symbol: &str, arity: usize) -> bool {
+        match self {
+            Self::Host => matches!((symbol, arity), (X25519, 1) | (LOOKUP, 2)),
+            Self::Crypto => matches!(
+                (symbol, arity),
+                ("Makoto.V2.Host.os_x25519_shared", 2)
+                    | ("Makoto.V2.Host.os_mlkem768_public", 1)
+                    | ("Makoto.V2.Host.os_mlkem768_decap", 2)
+                    | ("Makoto.V2.Host.os_chacha_seal", 6)
+                    | ("Makoto.V2.Host.os_chacha_open", 6)
+                    | ("Makoto.V2.Host.os_argon2id", 6)
+                    | ("Makoto.V2.Host.os_bls_sign", 5)
+            ),
+        }
+    }
+}
+
 // Only unguarded equalities of outer variables of the same carrier can
 // introduce an alias. Use binder identity, never the printed spelling.
 // Compound terms (such as projections) must be structurally identical.
@@ -55,20 +83,23 @@ struct Observation<'a> {
 // window guard and generate a new obligation for the upper endpoint.
 // In particular equal prefixes say nothing about two different tails.
 fn observations<'a>(
+    profile: Profile,
     facts: &[Equation<'a>],
     names: &Aliases,
     target: &Term,
 ) -> R<Vec<Observation<'a>>> {
     let mut out = Vec::new();
     for call in facts {
-        let (symbol, args) = match call.value {
-            Term::App(head, args) => match (head.as_ref(), args.as_slice()) {
-                (Term::Const(X25519), [_]) => (X25519, args.as_slice()),
-                (Term::Const(LOOKUP), [_, _]) => (LOOKUP, args.as_slice()),
-                _ => continue,
-            },
-            _ => continue,
+        let Term::App(head, args) = call.value else {
+            continue;
         };
+        let Term::Const(symbol) = head.as_ref() else {
+            continue;
+        };
+        let symbol = *symbol;
+        if !profile.admits(symbol, args.len()) {
+            continue;
+        }
         let mut add = |mut guards: Vec<Term>| -> R<()> {
             if out.len() >= MAX_FACTS {
                 return Err(LIMIT.into());
@@ -84,7 +115,7 @@ fn observations<'a>(
         if names.same(target, call.result) {
             add(Vec::new())?;
         }
-        if symbol != X25519 {
+        if symbol == LOOKUP {
             continue;
         }
         for write in facts {
@@ -102,7 +133,7 @@ fn observations<'a>(
     Ok(out)
 }
 
-pub(super) fn prepare(p: &mut Prep) -> R<()> {
+pub(super) fn prepare(p: &mut Prep, profile: Profile) -> R<()> {
     let Term::Infix(Op::Eq, left, right) = &p.goal.claim else {
         return Err(NO_MATCH.into());
     };
@@ -142,8 +173,8 @@ pub(super) fn prepare(p: &mut Prep) -> R<()> {
             });
         }
     }
-    let xs = observations(&facts, &names, left)?;
-    let ys = observations(&facts, &names, right)?;
+    let xs = observations(profile, &facts, &names, left)?;
+    let ys = observations(profile, &facts, &names, right)?;
     for x in &xs {
         for y in &ys {
             if x.symbol == y.symbol
