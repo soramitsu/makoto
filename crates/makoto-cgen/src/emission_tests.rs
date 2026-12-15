@@ -1,4 +1,5 @@
 mod accumulators;
+mod boolean;
 mod core02;
 mod crc;
 mod identity;

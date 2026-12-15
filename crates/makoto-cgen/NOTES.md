@@ -49,6 +49,50 @@ Use `Artifact.path` to read the atomically published executable.
   the measured ELF loader. Both steps are recorded in the recipe identity.
   [Windows recipe](src/recipe/windows.rs)
 
+## Integer masks
+
+Release emission evaluates straight-line `&`, `|`, `^` and `!` expressions over
+direct integer locals of the same width. A 64-bit truth table covers every
+combination of up to six independent input bits. The same identity applies at
+every bit position, including both halves of a 128-bit integer.
+
+The [optimizer](src/boolean.rs) reuses equivalent results, folds constant masks
+and looks for a smaller expression in which each of up to six live inputs
+appears once. It tries at most 35 pairs, checking the four combinations of
+each pair against the other live inputs. Each accepted merge removes a
+variable. The final candidate must match every bit of the original table.
+The cost estimate discounts shared intermediates. Earlier bindings remain available to
+their other users. Each block starts fresh. Assignments, calls, indirect reads
+and other unsupported statements end the current sequence. After 32 tracked
+values or a seventh independent input, analysis starts fresh. The
+[benchmarks](benchmarks/boolean/README.md) compare native execution across
+two release builds.
+
+## SHA-256 compression
+
+The [release recognizer](src/sha256.rs) compares the complete executable
+graph, including helper bodies and constants, after [normalizing a private
+copy](src/sha256/normalize.rs). It checks choose and majority using all
+eight one-bit input triples. It can regroup local wrapping sums, sort XORs
+of two or three rotations on the same word and recognize rotate helpers
+that combine disjoint shifts with OR, XOR or wrapping addition. The helper
+requires literal rotation counts in 1–31. Expression trees must use
+consecutive immutable temporaries with no escaping intermediate values.
+The original Core remains available for every fallback.
+
+Word input can go directly to
+the ARM SHA2 instructions. A [prefix function](../kamotsu/tests/fixtures/sha256_prefix.mkt)
+can also return the eight working words before feed-forward, along with
+the portion of the message schedule it expanded. This lets callers resume
+from an intermediate state. The native prefix requires disjoint state and
+schedule arrays, 16–64 rounds and a multiple of four. A failed check
+continues through the original Makoto body before any writes. Checked
+emission and unsupported hosts retain that body too.
+
+The [regression tests](../kamotsu/tests/sha256_block.rs) compare every
+permitted count with the portable result, check untouched schedule tails,
+exercise alias guards and reject mutations to the recognized algorithm.
+
 ## Native loop optimizations
 
 - A scalar loop headed by `i < end` can check a whole slice range once. On the
@@ -68,7 +112,9 @@ Use `Artifact.path` to read the atomically published executable.
   A copy can traverse in either direction.
   A safe overlap uses `memmove` when the source order reads each original
   element before overwriting it. A copy with loop-carried dependencies takes
-  the original loop. Checked builds vectorize total arithmetic. For signed and unsigned right
+  the original loop. Checked builds vectorize total arithmetic. Both modes
+  handle integer complement as XOR with a mask of the lane's width, preserving
+  truncation before subsequent operations. For signed and unsigned right
   shifts and wrapping left shifts, checked builds can capture a loop-invariant count.
   The caller tests each distinct count against the element width before dispatch.
   On a failed guard the original loop reports the first fault in source order.

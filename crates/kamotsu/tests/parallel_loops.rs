@@ -50,6 +50,8 @@ fn accepts_only_independent_total_loop_bodies() {
             ("scalar ^ input[i]", "map"),
             ("input[i] & scalar", "map"),
             ("input[i] | scalar", "map"),
+            ("!input[i]", "map"),
+            ("!(input[i] ^ scalar)", "map"),
         ] {
             for bits in [8, 16, 32, 64] {
                 let source = MAP
@@ -291,14 +293,42 @@ int main(int argc, char **argv) {
 
 #[test]
 fn native_results_fault_sites_and_partial_writes_match_sequential_execution() {
+    compare_with_scalar(MAP);
+}
+
+#[test]
+fn integer_complement_maps_preserve_lane_width_and_order() {
+    // Narrow the complement before the shift. The signed and unsigned
+    // versions must respectively extend the sign bit and fill with zero.
+    for ty in ["u16", "i16"] {
+        let source = MAP.replace("u16", ty).replace(
+            "input[i] *% scalar",
+            "(!input[i] >> 3) ^ !(input[i] & scalar)",
+        );
+        compare_with_scalar(&source);
+    }
+    // Arithmetic negation can overflow, and logical negation has no integer lanes.
+    let neg = MAP
+        .replace("u16", "i16")
+        .replace("input[i] *% scalar", "-input[i]");
+    let logical = MAP
+        .replace("u16", "bool")
+        .replace("input[i] *% scalar", "!input[i]");
+    for source in [neg, logical] {
+        assert!(!emit(&source, Mode::Checked).0.contains("&& mk_bulk_map"));
+    }
+}
+
+fn compare_with_scalar(map: &str) {
     // The additional total computation after the increment changes no result,
     // span or site of an earlier bounds check or overflow.
-    let scalar = MAP.replace("i += 1;", "i += 1; let extra = i / 1;");
+    let scalar = map.replace("i += 1;", "i += 1; let extra = i / 1;");
     for mode in [Mode::Checked, Mode::Release] {
-        let binaries: Vec<_> = [MAP, &scalar]
-            .iter()
+        let binaries: Vec<_> = [map, &scalar]
+            .into_iter()
             .map(|s| {
                 let (c, id) = emit(s, mode);
+                assert_eq!(c.contains("&& mk_bulk_map"), s == map);
                 compile(&format!(
                     "#define main package_main\n{c}\n#undef main\n{}",
                     HOST.replace("TRANSFORM", &format!("mk_fn{id}"))

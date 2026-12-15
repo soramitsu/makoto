@@ -1,4 +1,6 @@
 //! Statement-oriented translation of the executable portion of Core.
+#[path = "boolean.rs"]
+mod boolean;
 #[path = "integer_count.rs"]
 mod integer_count;
 pub(crate) use integer_count::is_grouped_count;
@@ -384,6 +386,21 @@ pub(super) fn translation_unit_inner(
             code.line("return (mk_unit){0};");
             code.end();
         }
+        if word_compressors[index] {
+            needs_sha256 = true;
+            code.begin("if (mk_sha256_available)");
+            code.line("mk_sha256_compress_words(v0->data, v1->data);");
+            code.line("return (mk_unit){0};");
+            code.end();
+        }
+        if !profile_02 && mode == Mode::Release && crate::sha256::recognize_prefix(program, id) {
+            needs_sha256 = true;
+            let output = layout.name(&func.ret, func.span)?;
+            code.line(format!("{output} mk_prefix = {{0}};"));
+            code.begin("if (mk_sha256_available && mk_sha256_try_prefix(v0->data, v1->data, v2, mk_prefix.data))");
+            code.line("return mk_prefix;");
+            code.end();
+        }
         if let Some(range) = &checksums[index] {
             let (data, start, end) = (range.data.0, range.start.0, range.end.0);
             // The empty range never dereferences a slice. For a malformed
@@ -413,6 +430,7 @@ pub(super) fn translation_unit_inner(
             inferred_loop: inferred.map(|hint| hint.site),
             fixed_indices: &indices,
             call_results: &results,
+            mask_uses: None,
             tables,
             in_range: Default::default(),
             kernels: &mut kernels,
@@ -964,6 +982,7 @@ struct Function<'p, 'e> {
     inferred_loop: Option<Site>,
     fixed_indices: &'e crate::fixed_indices::FixedIndices,
     call_results: &'e crate::call_results::CallResults,
+    mask_uses: Option<Vec<u8>>,
     tables: &'e crate::constant_tables::Bindings,
     in_range: std::collections::BTreeSet<Site>,
     kernels: &'e mut crate::parallel_loops::Kernels,
@@ -1088,8 +1107,16 @@ impl Function<'_, '_> {
     }
 
     fn block(&mut self, block: &[Stmt]) -> GenResult<()> {
+        // Each block has a fresh table. Observe barriers before a multi-statement
+        // fusion can consume them. The original Core and all earlier bindings
+        // stay intact, including any intermediates live after this block.
+        let mut masks = boolean::Window::default();
         let mut remaining = block;
         while let Some((stmt, rest)) = remaining.split_first() {
+            if self.mode == Mode::Release && self.route.is_none() && masks.emit(self, stmt)? {
+                remaining = rest;
+                continue;
+            }
             if self.route.is_none() && self.reuse.slots(self.id.index()).is_empty() {
                 if let Some(group) =
                     self.routes

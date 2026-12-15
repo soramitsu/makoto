@@ -169,3 +169,165 @@ int main(void) {
         assert!(Command::new(&exe).status().unwrap().success());
     }
 }
+
+const PREFIX: &str = include_str!("fixtures/sha256_prefix.mkt");
+const PREFIX_GUARD: &str = "if (mk_sha256_available && mk_sha256_try_prefix(";
+
+// Both standalone calls have the same availability guard. Check each
+// call site so a missing specialization cannot hide behind another.
+const RELEASE_PATHS: [&str; 4] = [
+    "mk_sha256_block(v0->data, v1->data);",
+    "mk_sha256_compress_words(v0->data, v1->data);",
+    PAIR_GUARD,
+    PREFIX_GUARD,
+];
+
+fn alternative_round(source: &str) -> String {
+    source
+        .replace("(word >> bits) | (word <<% (32 - bits))",
+                 "(word <<% (32 -% bits)) ^ (word >> bits)")
+        .replace("rotate_right(x, 7) ^ rotate_right(x, 18)",
+                 "rotate_right(x, 18) ^ rotate_right(x, 7)")
+        .replace("rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25)",
+                 "rotate_right(e, 25) ^ (rotate_right(e, 6) ^ rotate_right(e, 11))")
+        .replace("rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22)",
+                 "rotate_right(a, 13) ^ rotate_right(a, 22) ^ rotate_right(a, 2)")
+        .replace("(e & f) ^ ((!e) & g)", "g ^ (e & (f ^ g))")
+        .replace("(a & b) ^ (a & c) ^ (b & c)", "a ^ ((a ^ b) & (a ^ c))")
+        .replace("h +% sum1 +% choose", "choose +% (sum1 +% h)")
+        .replace("sum0 +% majority", "majority +% sum0")
+        .replace("d +% t1", "t1 +% d")
+        .replace("t1 +% t2", "t2 +% t1")
+}
+
+#[test]
+fn equivalent_rounds_share_all_release_paths_only() {
+    let source = format!("{SOURCE}\n{WORD_PAIR}\n{PREFIX}");
+    let second = source
+        .replace("(e & f) ^ ((!e) & g)", "(g & !e) | (f & e)")
+        .replace("(a & b) ^ (a & c) ^ (b & c)", "(b & c) | ((b | c) & a)")
+        .replace("(word >> bits) |", "(word >> bits) +%")
+        .replace("h +% sum1 +% choose", "sum1 +% choose +% h");
+    for variant in [alternative_round(&source), second] {
+        let release = emit(&variant, Mode::Release);
+        let checked = emit(&variant, Mode::Checked);
+        for guard in RELEASE_PATHS {
+            assert!(release.contains(guard), "{guard}");
+            assert!(!checked.contains(guard));
+        }
+    }
+}
+
+#[test]
+fn equivalent_shapes_still_bind_operands_constants_and_uses() {
+    let source = alternative_round(&format!("{SOURCE}\n{WORD_PAIR}\n{PREFIX}"));
+    for (old, new) in [
+        ("g ^ (e & (f ^ g))", "f ^ (e & (f ^ g))"),
+        ("a ^ ((a ^ b) & (a ^ c))", "a ^ ((a ^ b) | (a ^ c))"),
+        ("32 -% bits", "31 -% bits"),
+        ("word <<%", "word <<"),
+        ("0x428a2f98", "0x428a2f99"),
+        ("sum1 +% h", "sum1 +% g"),
+        ("sum1 +% h", "sum1 + h"),
+        ("schedule[i - 7]", "schedule[i - 6]"),
+        ("rotate_right(a, 22)", "rotate_right(a, 21)"),
+        ("rotate_right(e, 11)", "rotate_right(f, 11)"),
+        ("rotate_right(e, 6) ^", "rotate_right(e, 6) |"),
+        ("let choose = g ^ (e & (f ^ g));",
+         "let fg = f ^ g; let choose = g ^ (e & fg); g = fg;"),
+    ] {
+        assert!(source.contains(old), "{old}");
+        let release = emit(&source.replace(old, new), Mode::Release);
+        for guard in RELEASE_PATHS {
+            assert!(!release.contains(guard), "{old} -> {new} unexpectedly enabled {guard}");
+        }
+    }
+}
+
+#[test]
+fn prefix_optimization_binds_the_round_function_and_schedule() {
+    let source = format!("{SOURCE}\n{PREFIX}");
+    let renamed = source.replace("compress_prefix", "advance").replace("rotate_right", "rot");
+    assert!(emit(&renamed, Mode::Release).contains(PREFIX_GUARD));
+    assert!(!emit(&source, Mode::Checked).contains("mk_sha256_try_prefix"));
+    for (before, after) in [
+        ("0x428a2f98", "0x428a2f99"),
+        ("32 - bits", "31 - bits"),
+        ("schedule[i - 7]", "schedule[i - 6]"),
+        ("[a, b, c, d, e, f, g, h]", "[a, b, c, d, e, f, h, g]"),
+        ("while i < count", "while i < 16"),
+    ] {
+        assert!(source.contains(before));
+        assert!(!emit(&source.replace(before, after), Mode::Release).contains(PREFIX_GUARD));
+    }
+}
+
+#[test]
+fn every_prefix_matches_the_portable_state_schedule_and_untouched_tail() {
+    let dir = common::Dir::new("sha256-prefix");
+    let unit = dir.path().join("prefix.c");
+    let exe = dir.path().join("prefix");
+    let source = format!("{SOURCE}\n{WORD_PAIR}\n{PREFIX}");
+    let c = emit(&source, Mode::Release);
+    assert!(c.contains(PREFIX_GUARD));
+    assert!(c.contains("mk_sha256_compress_words(v0->data, v1->data);"));
+    let harness = r#"
+static uint32_t random_word(uint32_t *seed) {
+    *seed = *seed * UINT32_C(1664525) + UINT32_C(1013904223);
+    return *seed;
+}
+int main(void) {
+    uint32_t seed = 8962;
+    for (unsigned n = 16; n <= 64; ++n) {
+        for (unsigned trial = 0; trial < 16; ++trial) {
+            mk_a8_uint32_t initial;
+            mk_a64_uint32_t input;
+            for (unsigned i = 0; i < 8; ++i) initial.data[i] = random_word(&seed);
+            for (unsigned i = 0; i < 64; ++i) input.data[i] = random_word(&seed);
+            mk_a64_uint32_t schedule = input;
+            mk_a8_uint32_t v = makoto_4hash_4main_compress_prefix(&initial, &schedule, n);
+            for (unsigned i = 0; i < 64; ++i) {
+                if ((i < 16 || i >= n) && schedule.data[i] != input.data[i]) return 1;
+            }
+            if (n == 64) {
+                mk_a16_uint32_t words;
+                memcpy(words.data, input.data, sizeof words);
+                mk_a8_uint32_t digest = initial;
+                makoto_4hash_4main_compress_words(&digest, &words);
+                for (unsigned i = 0; i < 8; ++i)
+                    if (initial.data[i] + v.data[i] != digest.data[i]) return 2;
+            }
+            if (mk_sha256_available) {
+                uint32_t scratch[8];
+                (void)scratch; // The portable macro ignores its arguments.
+                mk_a64_uint32_t before = input;
+                if (mk_sha256_try_prefix(input.data + 16, input.data, n, scratch)) return 3;
+                if (memcmp(&input, &before, sizeof input)) return 4;
+                if (mk_sha256_try_prefix(initial.data, input.data, n, scratch) != (n % 4 == 0)) return 5;
+                if (n % 4 && memcmp(&input, &before, sizeof input)) return 6;
+            }
+            if (!fwrite(&v, sizeof v, 1, stdout) || !fwrite(&schedule, sizeof schedule, 1, stdout)) return 7;
+        }
+    }
+    return 0;
+}
+"#;
+    fs::write(&unit, c + harness).unwrap();
+    let run = |flags: &[&str]| {
+        let cc = Command::new("cc").args(["-std=c11", "-O3", "-Wall", "-Werror"]).args(flags)
+            .arg(&unit).arg("-o").arg(&exe).output().unwrap();
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let output = Command::new(&exe).output().unwrap();
+        assert!(output.status.success(), "prefix comparison failed: {}", output.status);
+        assert_eq!(output.stdout.len(), 49 * 16 * 72 * 4);
+        output.stdout
+    };
+    let portable = ["-DMK_SHA256_TEST_PORTABLE=1"];
+    let reference = run(&portable);
+    assert!(run(&[]) == reference);
+    let alternative = emit(&alternative_round(&source), Mode::Release);
+    assert!(alternative.contains(PREFIX_GUARD));
+    fs::write(&unit, alternative + harness).unwrap();
+    assert!(run(&portable) == reference);
+    assert!(run(&[]) == reference);
+}
