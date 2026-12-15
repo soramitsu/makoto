@@ -13,13 +13,13 @@ The client and peer also use the trial [version](patches/iroha_version-17daf437-
 [data model](patches/iroha_data_model-9df9eeff-proofs.patch),
 [Sumeragi](patches/iroha_sumeragi-b2508462-proofs.patch) and
 [BLAKE3](patches/blake3-0e396121-proofs.patch) libraries. Both also use
-the trial [Bech32](patches/bech32-41aa96fd-proofs.patch),
+[Bech32](patches/bech32-41aa96fd-proofs.patch),
 [secp256k1](patches/k256-28824dd1-proofs.patch), [SM2](patches/sm2-95e92414-proofs.patch)
-and [SM3](patches/sm3-20a3d1b6-proofs.patch) modules. The client adds
+and [SM3](../../patches/sm3-20a3d1b6-proofs.patch) modules. The client adds
 [HTTP](../../patches/http-9049e8e0-proofs.patch) and [httparse](patches/httparse-c0510570-proofs.patch).
 Both callers include [hex](../../patches/hex-843b01fb-proofs.patch),
 [SM4](../../patches/sm4-e7db59fb-proofs.patch), [Iroha hashing and SM4 modes](patches/iroha_crypto-cf22f541-proofs.patch),
-[Keccak](patches/keccak-04772bf5-proofs.patch) and [SHA-3](patches/sha3-69bbd96b-proofs.patch).
+[Keccak](../../patches/keccak-04772bf5-proofs.patch) and [SHA-3](patches/sha3-69bbd96b-proofs.patch).
 The peer adds [Argon2id](patches/argon2-7f5e2df5-proofs.patch),
 [ChaCha20](../../patches/chacha20-5431c741-proofs.patch), [Poly1305](patches/poly1305-c1d11aca-proofs.patch),
 [ChaCha20-Poly1305](patches/chacha20poly1305-9f493ce9-proofs.patch),
@@ -185,8 +185,9 @@ encoder checks each byte and recomputes the CRC on malformed offers.
 The two curve implementations use eight unsigned 32-bit limbs and a
 64-bit multiply-add. The SM3 streaming interface rejects a cumulative
 byte count above 2^61 − 1 and preserves the old state on failure. The
-one-shot `sm3::digest` now requires at most 2^61 − 1 bytes. Its
-assertion replays under this precondition. For a recoverable refusal
+one-shot `sm3::digest` keeps this bound as a precondition. Its contract
+specifies the 32 bytes obtained by appending the message to an empty
+state and finalizing it. For a recoverable refusal
 use `update` or `update_range` and check the returned Boolean.
 
 ## Consensus, transfers and hashing
@@ -198,6 +199,13 @@ JSON and compact transfers. The probes compare the decoded values and
 cursor positions, including on failure. The vote tests check the digest
 before signature verification. The [BLAKE3 checks](diagnostics/README.md#blake3-stream-checks)
 also run from a single pinned Git library with the bundled Rust outputs.
+
+The transfer reader recognizes a single positive mantissa byte at scale
+zero and the canonical 16-byte empty authority fee. It still decodes
+larger quantities through the general path. Public routes must occupy
+113 bytes, with a global space and a zero coordinator tag. These checks
+and the typed instruction header guards let eight more transfer
+assertions replay. Nine remain open in the original tests.
 
 With both coverage reports, check the seven modules and run the source
 mutations in a disposable copy of the client.
@@ -326,7 +334,7 @@ preserves the unused suffix and records a four-byte little-endian length.
 Run `python3 -B libraries/studies/host-callers/fields/check.py --controls`
 for the [three dependency checks](fields/). The same 0.2 consumer uses
 the full slice domain for each pinned library and its trial revision.
-There are seven open BLS assertions, eight Edwards assertions and 20
+There are seven open BLS assertions, eight Edwards assertions and six
 BLAKE2 assertions. All safety obligations in these three modules replay.
 All 24 original tests remain in the complete host trials.
 

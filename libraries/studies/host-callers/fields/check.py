@@ -26,7 +26,7 @@ from report import compare, read
 EXPECTED = {
     "blst": ((838, 898), (1035, 1042), 37, 16),
     "curve25519_dalek": ((222, 259), (444, 452), 12, 17),
-    "blake2": ((462, 489), (542, 562), 7, 0),
+    "blake2": ((462, 489), (799, 805), 21, 0),
 }
 OPEN = {
     "bls_min_pk": bls_runtime.OPEN,
@@ -38,16 +38,7 @@ OPEN = {
         "secret_scalar_operations_on_group_boundaries": (21, 24),
         "montgomery_field_encoding_and_zero_inverse": (11,),
     },
-    "blake2": {
-        "output_width_and_block_boundaries": (5, 11, 17, 23, 29, 35),
-        "bounded_digest": (10,),
-        "streaming_block_edges_and_forks": (31, 52),
-        "personalized_512_digest_and_range_rollback": (13,),
-        "streamed_512_crosses_a_full_block": (20,),
-        "range_updates_match_byte_pushes_at_every_block_join_and_refuse_atomically": (55,),
-        "personalized_256_resumes_after_a_full_block": (25, 27),
-        "blake2s_block_and_finalization_boundaries": (3, 7, 11, 15, 19, 23),
-    },
+    "blake2": adapter.OPEN,
 }
 MODULE = {"blst": "bls_min_pk", "curve25519_dalek": "edwards", "blake2": "blake2"}
 

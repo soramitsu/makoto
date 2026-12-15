@@ -3,13 +3,14 @@ pub mod probe;
 use makoto_core::FnId;
 use makoto_interp::{Interpreter, Outcome, Value};
 use probe::{byte, bytes, checked, hex, size, ty, word};
+use std::collections::BTreeMap;
 
 fn some(v: Value) -> Value {
     Value::Option(Some(Box::new(v)))
 }
 struct Probe<'a> {
     vm: &'a Interpreter<'a>,
-    totals: std::collections::BTreeMap<String, (usize, u64)>,
+    totals: BTreeMap<String, (usize, u64)>,
 }
 
 impl Probe<'_> {
@@ -122,18 +123,25 @@ impl Probe<'_> {
         }
     }
 
-    fn keccak(&mut self, fields: &[&str]) {
-        let [rounds, result] = fields else {
+    fn keccak(&mut self, fields: &[&str], next_round: &mut BTreeMap<Vec<u8>, usize>) {
+        fn lanes(data: &[u8]) -> Value {
+            assert_eq!(data.len(), 200, "expected 25 Keccak lanes");
+            Value::Array(
+                data.chunks_exact(8)
+                    .map(|b| word(u64::from_le_bytes(b.try_into().unwrap())))
+                    .collect(),
+            )
+        }
+        let [rounds, input, result] = fields else {
             panic!("bad permutation")
         };
-        let rounds = rounds.parse().unwrap();
-        let state = Value::Array((0..25).map(|i| word(i * 0x1020304050607)).collect());
-        let expected = Value::Array(
-            hex(result)
-                .chunks_exact(8)
-                .map(|b| word(u64::from_le_bytes(b.try_into().unwrap())))
-                .collect(),
-        );
+        let rounds = rounds.parse::<usize>().unwrap();
+        let input = hex(input);
+        let state = lanes(&input);
+        let expected = lanes(&hex(result));
+        let next = next_round.entry(input).or_default();
+        assert_eq!(rounds, *next, "missing or duplicate Keccak round count");
+        *next += 1;
         let got = self.mutate(
             "keccak::p1600",
             &[state.clone(), size(rounds)],
@@ -359,6 +367,7 @@ fn vectors(vm: &Interpreter, peer: bool) {
     p.hex();
     let mut tree = p.call("iroha_merkle::empty", &[], None).0;
     let mut counts = [0; 4];
+    let mut keccak_rounds = BTreeMap::new();
     for row in std::io::stdin().lines().map(Result::unwrap) {
         let fields: Vec<_> = row.split_whitespace().collect();
         let (&kind, args) = fields.split_first().unwrap();
@@ -368,7 +377,7 @@ fn vectors(vm: &Interpreter, peer: bool) {
                 0
             }
             "keccak" => {
-                p.keccak(args);
+                p.keccak(args, &mut keccak_rounds);
                 1
             }
             "leaf" => {
@@ -383,7 +392,9 @@ fn vectors(vm: &Interpreter, peer: bool) {
         };
         counts[index] += 1;
     }
-    assert_eq!(counts, [56, 25, 68, if peer { 3 } else { 0 }]);
+    assert_eq!(counts, [56, 125, 68, if peer { 3 } else { 0 }]);
+    assert_eq!(keccak_rounds.len(), 5);
+    assert!(keccak_rounds.values().all(|&n| n == 25));
     for (name, (calls, checks)) in p.totals {
         println!("{name} matched {calls} calls ({checks} checks held)");
     }
@@ -408,7 +419,7 @@ fn main() {
     let vm = probe::run_examples(
         &mut program,
         &selected,
-        if peer { (20, 68) } else { (19, 58) },
+        if peer { (20, 70) } else { (19, 60) },
     );
     vectors(&vm, peer);
 }

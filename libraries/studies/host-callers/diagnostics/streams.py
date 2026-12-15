@@ -70,10 +70,24 @@ def digest_cases():
             else:
                 digest = hashlib.new(name, data).digest()
             yield f"digest {tag} {rate} {data.hex() or '-'} {digest.hex()}"
-    for rounds in range(25):
-        state = [i * 0x1020304050607 for i in range(25)]
-        result = permutation(state, rounds)
-        yield f"keccak {rounds} {struct.pack('<25Q', *result).hex()}"
+
+
+def keccak_cases():
+    """Exercise every round count on distinct low-bit, high-bit and mixed lane patterns."""
+    lanes = struct.Struct("<25Q")
+    states = [
+        [i * 0x1020304050607 for i in range(25)],
+        [0] * 25,
+        [2**64 - 1] * 25,
+        [1 << (i * 29 % 64) for i in range(25)],
+        list(lanes.unpack(hashlib.shake_256(b"Makoto Keccak-p verification").digest(lanes.size))),
+    ]
+    require(len(set(map(tuple, states))) == 5, "Expected five distinct Keccak inputs")
+    for state in states:
+        source = lanes.pack(*state).hex()
+        for rounds in range(25):
+            result = lanes.pack(*permutation(state, rounds)).hex()
+            yield f"keccak {rounds} {source} {result}"
 
 
 def marked(raw):
@@ -121,12 +135,12 @@ def main():
     name, _, tree = inventory(source)
     require(name in ("iroha", "iroha_p2p"), "Expected a client or peer trial")
     print(f"Source tree {tree}", flush=True)
-    lines = [*digest_cases(), *merkle_cases()]
+    lines = [*digest_cases(), *keccak_cases(), *merkle_cases()]
     expected = {
         "hex::decode": 519, "hex::encode": 6,
         "iroha_hash::hash_bytes": 68, "iroha_hash::hash_range": 204,
         "iroha_merkle::append": 136, "iroha_merkle::empty": 1, "iroha_merkle::root": 68,
-        "keccak::f1600": 1, "keccak::p1600": 27,
+        "keccak::f1600": 5, "keccak::p1600": 135,
         "sha3::digest": 56, "sha3::finalize": 136, "sha3::new": 56,
         "sha3::read": 80, "sha3::reader": 56, "sha3::update_range": 224,
     }

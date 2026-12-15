@@ -657,7 +657,7 @@ fn main() {
     }
     assert_eq!(
         (tests, examples.examples.len()),
-        if peer { (20, 64) } else { (15, 44) }
+        if peer { (20, 68) } else { (15, 48) }
     );
     println!(
         "{tests} tests, {} examples and {held} checks held",

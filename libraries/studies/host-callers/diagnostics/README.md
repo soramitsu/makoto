@@ -122,9 +122,9 @@ item outside the executed test list. Every test and example must run
 successfully within the default limits. Failed, unknown or ill-defined
 checks, unexplored ghost branches and dropped records all fail the run.
 
-The Apple ARM64 trial ran 98 tests and 336 examples in 26,856,082 steps.
-The interpreter recorded 2,708,138 held checks. The 33 test bodies
-containing the 79 open assertions accounted for 960,965 of these checks.
+The Apple ARM64 trial ran 98 tests and 342 examples in 26,912,582 steps.
+The interpreter recorded 2,806,611 held checks. The 30 test bodies
+containing the 65 open assertions accounted for 1,024,263 of these checks.
 These counts include dynamic checks of contracts, invariants and other
 obligations throughout the callees. A passing test can take just one
 branch of an assertion's proof context. The native proof obligations
@@ -279,9 +279,9 @@ baselines check ordered IDs and classes across 21 modules each. Both
 include the two keyed readers in the [record baseline](records.json).
 The [controls](controls.py) change one expression at a time, including
 the timestamp digit limit, split point, initial verifier state, nonce
-sentinel, ChainId prefix transition, allowed quantity scale, peer key offset,
-attachment end and signature range. The
-three peer edits change two key strides and a fee cursor guard. Each
+sentinel, ChainId prefix transition, allowed quantity scale, upper bound
+on the positive single-byte mantissa, empty fee tag, peer key offset,
+attachment end and signature range. The three peer edits change two key strides and a fee cursor guard. Each
 must preserve the ordered item inventory and reopen its recorded IDs.
 
 The drivers compare results and check the dynamic contracts. The
@@ -376,8 +376,12 @@ The scripts require the expected comparison counts even when a driver
 exits successfully. These checks use synthetic inputs or published
 test material and need no network services.
 
-* [Streaming and wire checks](streams.py) cover Keccak-p with zero
-  through 24 rounds, the two refusal cases, SHA-3, Keccak-256 and SHAKE.
+* [Streaming and wire checks](streams.py) compare all 25 lanes of five
+  initial states for each of the 25 supported Keccak-p round counts.
+  For each input, Keccak-f must match the full 24 rounds. Requests for
+  25 or `usize::MAX` rounds must fail without changing any lane. These
+  140 calls are included in the 1,750 client and 1,849 peer comparisons.
+  The suite also covers SHA-3, Keccak-256 and SHAKE.
   The [driver](streams.rs) checks split writes and reads, invalid ranges
   and output preservation. It tries every byte in both positions of a
   hex pair. A separate BLAKE2b model rebuilds all 68 successive Merkle
@@ -557,6 +561,13 @@ fields and 2,772 tagged variants. It checks returned spans, rejection of
 truncations and extra bytes, and the cursor after a failed read. It also
 checks all 65,536 possible pairs of UUID version and variant bytes.
 Exactly 1,024 pairs passed.
+
+Another 794 cases check public routes, transaction contexts and fee
+limits in spans with sentinel bytes on both sides. These include cuts,
+trailers, altered tags and compact quantities with recalculated enclosing
+lengths. The driver compares 71,535 decisions and results on each linked
+export. The runner rejects an incomplete comparison transcript, even
+when the supplied driver exits successfully.
 
 ### Genesis JSON and the signed block scanner
 

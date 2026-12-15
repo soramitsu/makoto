@@ -411,6 +411,99 @@ fn main() {
     assert_eq!((fields, variants), (396, 2772));
     println!("{fields} compact fields and {variants} enum tags matched, including cursor state, truncations and trailers");
 
+    let mut n = 0;
+    // Check nested spans with two prefix bytes and one out-of-range trailer.
+    let mut compare = |name: &str, data: &[u8], count: usize, ok: bool| {
+        let mut input = vec![0x5a, 0x5a];
+        input.extend(data);
+        input.push(0x3a);
+        let mut values = vec![bytes(&input), span(2, 2 + data.len())];
+        if name == "ordinary_context" {
+            values.push(size(count));
+        }
+        let run = interpreter
+            .run_function(function(name), &values, &[], &mut std::io::sink())
+            .unwrap();
+        assert!(
+            checked(&run),
+            "{} {:?} {:?}",
+            name,
+            run.violations.first(),
+            run.unknown.first()
+        );
+        let got = match run.outcome {
+            Outcome::Returned(Value::Bool(v)) => v,
+            Outcome::Returned(Value::Option(v)) => v.is_some(),
+            _ => panic!("bad result"),
+        };
+        assert_eq!(got, ok, "{name} {n} input {data:?}");
+        n += 1;
+        held += run.stats.held;
+    };
+
+    let entry: Vec<u8> = vec![
+        32, 216, 178, 193, 31, 24, 179, 208, 68, 48, 236, 65, 184, 142, 72, 255, 18, 210, 100, 189,
+        89, 11, 20, 235, 136, 162, 70, 244, 239, 107, 185, 18, 211, 5, 4, 0, 0, 0, 0, 9, 8, 0, 0,
+        0, 0, 0, 0, 0, 0, 32, 55, 33, 218, 69, 140, 7, 96, 133, 54, 208, 205, 152, 29, 164, 44,
+        157, 103, 0, 184, 27, 122, 145, 167, 117, 167, 156, 154, 231, 143, 188, 234, 37, 30, 1, 0,
+        0, 0, 0, 0, 0, 0, 21, 5, 4, 0, 0, 0, 0, 9, 8, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0,
+    ];
+    let mut context = vec![1, 127, 1, 1, 122, 1, 0, 0, 0, 0, 0, 0, 0, 113];
+    context.extend_from_slice(&entry);
+    context.extend([1, 0]);
+    let fee: Vec<u8> = vec![
+        0, 0, 0, 0, 62, 59, 1, 0, 0, 0, 0, 0, 0, 0, 50, 4, 0, 0, 0, 0, 32, 1, 161, 1, 88, 1, 107,
+        1, 155, 1, 225, 1, 100, 1, 75, 1, 4, 1, 136, 1, 154, 1, 136, 1, 192, 1, 142, 1, 64, 1, 21,
+        1, 68, 11, 5, 1, 0, 0, 0, 10, 4, 0, 0, 0, 0, 1, 0,
+    ];
+
+    let empty = vec![0, 0, 0, 0, 11, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    for (name, data) in [
+        ("fee", &empty),
+        ("fee", &fee),
+        ("public_route", &entry),
+        ("ordinary_context", &context),
+    ] {
+        compare(name, data, 1, true);
+        for k in 0..data.len() {
+            let mut item = data.clone();
+            item[k] ^= 1;
+            // Low-bit edits preserve the UUID version and variant. A fee
+            // of eleven is valid. A scaled ten would carry a trailing zero.
+            // Both route hashes must keep their low-bit markers.
+            let ok = match name {
+                "fee" => data.len() == 67 && (((22..=52).contains(&k) && k % 2 == 0) || k == 59),
+                "public_route" => (1..32).contains(&k) || (50..81).contains(&k),
+                _ => (15..46).contains(&k) || (64..95).contains(&k),
+            };
+            compare(name, &item, 1, ok);
+            compare(name, &data[..k], 1, false);
+        }
+        let mut trailing = data.clone();
+        trailing.push(0);
+        compare(name, &trailing, 1, false);
+    }
+    for i in 0..4 {
+        compare("ordinary_context", &context, i, i == 1);
+    }
+    // A canonical single limit uses one-byte compact lengths through
+    // the largest valid magnitude. Vary all enclosing lengths together.
+    for width in 0u8..=65 {
+        let mut data = fee[..54].to_vec();
+        data[4] = 61 + width;
+        data[5] = 58 + width;
+        data[14] = 49 + width;
+        data[53] = 10 + width;
+        data.extend([4 + width, width, 0, 0, 0]);
+        data.extend(vec![1; width as usize]);
+        data.extend([4, 0, 0, 0, 0, 1, 0]);
+        compare("fee", &data, 1, width < 65);
+        data[16] = 1;
+        compare("fee", &data, 1, false);
+    }
+    assert_eq!(n, 794);
+    println!("{n} route, context and fee acceptance decisions matched");
+
     let valid = function("valid_definition");
     let mut accepted = 0;
     for version in 0u8..=255 {

@@ -197,13 +197,17 @@ class InterfaceCases(unittest.TestCase):
                 field_hash.vector_data()
 
     def test_only_the_one_shot_bound_can_change(self):
-        old = "requires data.len() <= 2305843009213693951;"
-        new = "requires data.len() <= 2305843009213693952;"
+        old = "requires data.len() <= 2305843009213693951"
+        new = "requires data.len() <= 2305843009213693952"
+        edits = [case[2:4] for case in controls.INTERFACES if case[:2] == ("sm3", "digest")]
+        self.assertEqual(edits, [(old, new)])
         head = "pub fn digest(data: &[u8]) -> [u8; 32]\n    "
         prefix = "pub fn update(data: &[u8]) -> bool\n    " + old + "\n"
-        changed = controls.mutate(prefix + head + old, "sm3", "digest", old, new)
-        self.assertEqual(changed, prefix + head + new)
-        for invalid in (prefix, prefix + (head + old) * 2):
+        tail = "\n    ensures result == finished(appended(EMPTY, data, 0, data.len()));\n"
+        digest = head + old + tail
+        changed = controls.mutate(prefix + digest, "sm3", "digest", old, new)
+        self.assertEqual(changed, prefix + head + new + tail)
+        for invalid in (prefix, prefix + digest * 2, head + old + "0" + tail, head + old + ";\n"):
             with self.assertRaisesRegex(RuntimeError, "one-shot"):
                 controls.mutate(invalid, "sm3", "digest", old, new)
 

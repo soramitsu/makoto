@@ -37,11 +37,13 @@ CASES = {
     "http": (189, 14),
     "chacha20": (322, 8),
     "sm4": (284, 6),
+    "sm3": (345, 11),
+    "keccak": (210, 5),
 }
 # These dependencies keep the 0.1 API, manifest and proof interpretation.
 LEGACY = {
     "sha1", "base64", "num_bigint", "simdutf8", "arrayvec", "ctr", "ed25519", "subtle", "itoa",
-    "hex", "http", "chacha20", "sm4",
+    "hex", "http", "chacha20", "sm4", "sm3", "keccak",
 }
 BOUNDS_CONTROLS = {
     "arrayvec": "arrayvec::try_extend_from_slice#s36.bounds.1",
@@ -53,6 +55,8 @@ BOUNDS_CONTROLS = {
     "http": "http_field::normalize_name#s23.bounds.1",
     "chacha20": "chacha20::xor_prefix#s39.bounds.1",
     "sm4": "sm4_block::schedule#s37.bounds.1",
+    "sm3": "sm3::update_range#s33.bounds.1",
+    "keccak": "keccak::p1600#s12.bounds.1",
 }
 # These edits preserve the item's obligation IDs and classes. They must
 # fail because of the altered bytes, positions or acceptance decisions.
@@ -73,6 +77,16 @@ SOURCE_CONTROLS = {
     "sm4": [
         ("sm4_block", "schedule", "keys[i] = w[i + 4];", "keys[i] = w[i + 3];", "s50.invariant_preserved.2"),
         ("sm4_block", "decrypt", "true", "false", "s1.postcondition.1"),
+    ],
+    "sm3": [
+        ("sm3", "round_t", "0x79cc4519u32", "0x79cc4518u32", "s12.postcondition.1"),
+        ("sm3", "update_range", "ctx.bytes = total;", "ctx.bytes = n;", "s49.postcondition.2", "s49.postcondition.4"),
+        ("sm3", "finalize", "used >= 56", "used > 56", "s37.postcondition.1"),
+    ],
+    "keccak": [
+        ("keccak", "round", "2 * column + 3 * row", "2 * column + 2 * row", "s30.invariant_preserved.2"),
+        ("keccak", "round", "state[0] ^ rc", "state[0] ^ 0", "s164.postcondition.1"),
+        ("keccak", "f1600", "p1600(&mut state, 24)", "p1600(&mut state, 23)", "s3.postcondition.1"),
     ],
 }
 # Pure libraries must stay pure even if a policy file is added to a patch.

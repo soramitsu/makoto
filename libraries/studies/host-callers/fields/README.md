@@ -32,7 +32,7 @@ tests are three additional BLAKE2 loop invariants.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | BLS with SHA-2 | 838/898 | 1,035/1,042 | 7 | 37 | 16 |
 | Edwards | 222/259 | 444/452 | 8 | 12 | 17 |
-| BLAKE2 | 462/489 | 542/562 | 20 | 7 | 0 |
+| BLAKE2 | 462/489 | 799/805 | 6 | 21 | 0 |
 
 The runner checks every remaining assertion ID. It also checks for
 previously proved IDs that reopened. The specification functions
@@ -54,16 +54,16 @@ have separate source inventories and release gates.
   `canonical_encoding_and_scalar_bounds` assertion. Three public
   operations now have postconditions and paired examples. Eight assertions
   about field, point, encoding and scalar test vectors remain open.
-* [BLAKE2](../patches/blake2-ec88ab5c-proofs.patch) keeps the executable
-  statements intact. Loop invariants relate the byte counter to the
-  consumed part of the input. The remaining assertions cover expected
-  digests, range splits and state preservation.
+* [BLAKE2](../patches/blake2-ec88ab5c-proofs.patch) specifies both
+  compression functions, the exact digest of each accepted input or
+  prefix, and finalization of a given streaming state. Six assertions
+  about streams at forks, range splits and block joins remain open.
 
 ## Execution and isolated releases
 
 The separate runtime probes execute all 24 test bodies with their original
 assertion expressions as Boolean checks. Passing these checks supplies
-finite examples only. It leaves all 35 open proof obligations in the three
+finite examples only. It leaves all 21 open proof obligations in the three
 linked inventories above.
 
 * The [BLS probe](bls_runtime.py) evaluates 12 conditions across seven
@@ -83,13 +83,13 @@ linked inventories above.
   ten tests and verifies their 946 individual visits. A separate
   [comparison library](blake2/README.md) exposes three fixed-array
   functions through checked output-buffer adapters. The C comparison
-  includes 17,088 digest results.
+  includes 17,344 digest results.
 
 For each isolated release the runner requires the same cases in the
 interpreter and native runs, exact correspondence of the ordered coverage
 and Ofuda inventories, an empty assumption and capability ledger, independent
 verification and a byte-identical locked rebuild. These are local,
-unreviewed S0 releases. The controls check six BLS, six Edwards and three
+unreviewed S0 releases. The controls check six BLS, six Edwards and eight
 BLAKE2 source edits with exact diagnostic and obligation inventories.
 Edwards controls run through the full 0.2 consumer. The [evidence
 controls](evidence.py) zero a witness branch in each release and recompute

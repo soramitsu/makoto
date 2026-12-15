@@ -19,6 +19,79 @@ before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
 
+### SM3, Keccak, BLAKE2 and transfers on 2026-12-15
+
+Two more [compatibility libraries](../libraries/README.md#compatibility-libraries)
+now pass the standalone release checks. Both keep their 0.1 interfaces
+and use `makoto-linear/3`. Their 0.2 callers regenerate the same ordered
+IDs and classes under `makoto-linear/4`, with different goal digests.
+
+| Library | Replayed | Tests and examples per mode | Files reproduced including lock |
+| --- | ---: | ---: | ---: |
+| [SM3](../libraries/patches/sm3-20a3d1b6-proofs.patch) | 345/345 | 11 | 348 |
+| [Keccak](../libraries/patches/keccak-04772bf5-proofs.patch) | 210/210 | 5 | 213 |
+
+The interpreter, checked native code, ASan and TSan each passed all
+16 cases on Apple ARM64. Both unreviewed releases verified with empty
+assumption and capability ledgers and reproduced all 561 files on
+cold locked rebuilds. Six false edits reopened the intended goals.
+Changing a witness and recomputing its address in each release reached
+arithmetic rejection. The Rust and Lean [certificate readers](../formal/lean/audit/NativeProof/evidence_read.py)
+agreed on 616 controls and accepted all 555 new certificate encodings.
+Together with the 18,082 earlier encodings, the [catalog runner](../libraries/studies/qualification.py)
+matched **18,637** certificates to the coverage reports and receipts
+of 22 exports. Dependencies count once per export.
+
+SM3 specifies the schedule, compression, padding and final bytes after
+a range update. The one-shot length bound stays at 2⁶¹ − 1 bytes. Both
+execution modes in the [prefix comparison](../libraries/README.md#compatibility-libraries)
+matched RustCrypto SM3 0.5.0 and Python `hashlib` at all 258 split-message
+lengths. Keccak specifies all 25 lanes after the chosen final rounds.
+The [linked probe](../libraries/studies/host-callers/diagnostics/README.md#stream-and-encoding-regressions)
+checked all 25 supported counts on five input states in each caller.
+Both invalid counts preserved every lane.
+
+The [BLAKE2 trial](../libraries/studies/host-callers/fields/blake2/)
+replayed **799/805** under each profile. All 13 entry points now have
+paired examples. Both compression functions, output widths, prefix
+selection and finalization of a given state have exact specifications.
+Fourteen more original assertions replay than in the previous trial.
+Six comparisons of streams at forks, splits and block boundaries remain
+open. All ten test bodies ran through 946 assertion visits. Generated C
+matched `hashlib` on 17,344 digests. The separate comparison library
+keeps five fully proved tests and all 26 examples, and adds three
+output-buffer adapters with six examples. It verified 833/833 goals,
+passed all 37 cases in each mode and reproduced 836 files. All eight
+source controls and a readdressed false witness were rejected.
+
+The [transfer reader](../libraries/studies/host-callers/diagnostics/README.md#transfer-instructions)
+now replays **518/527** in each caller. Eight more assertions replay
+across quantity and fee encoding, public context and typed instruction
+rejection. Nine remain open. Each export matched 71,535 probe results,
+including 794 new route, context and fee decisions.
+
+Use a frozen compiler and an empty evidence cache. The catalog and
+field runners copy the executables and hide Lean and elan. The
+[linked commands](../libraries/studies/host-callers/README.md#reproduce-the-trials)
+regenerate the [three complete inventories](#remaining-library-migrations).
+The release gate includes every original test and every required
+example in the linked dependencies.
+
+```sh
+kamotsu="$PWD/target/release/kamotsu"
+for name in sm3 keccak
+do
+    python3 -B scripts/check-services-libraries.py --kamotsu "$kamotsu" --package "$name" --sanitize
+done
+python3 -B libraries/studies/host-callers/fields/check.py --package blake2 --controls --sanitize \
+    --kamotsu "$kamotsu" --makotoc "$PWD/target/release/makotoc"
+```
+
+This milestone changes library code and contracts, with no new proof
+rules. The [source proof audit](native-proof-soundness.md) describes
+the bootstrap assumptions. The [ARM64 inventory](arm64-qualification-inventory.md)
+tracks machine-code qualification separately.
+
 ### Hex, HTTP, ChaCha20 and SM4 on 2026-12-15
 
 Four more 0.1 packages now pass the [compatibility catalog](../libraries/README.md#compatibility-libraries)
@@ -1241,51 +1314,49 @@ only modules declared by the root.
 
 | Trial | Replayed with dependencies | Replayed in root | First open families in root |
 | --- | ---: | ---: | --- |
-| `iroha` | 16,488/16,758 | 818/828 | Signed payload hash, row selection and batch bytes, maximum height path and subscription frame |
-| `iroha_config` | 10,242/10,321 | 376/389 | Policy source classification, inline and nested tables, inherited sources and operator controls |
-| `iroha_p2p` | 20,706/20,994 | 1,063/1,083 | Credit header and authority vectors, offer framing and geometry, profile ordering and session identity |
+| `iroha` | 17,271/17,516 | 818/828 | Signed payload hash, row selection and batch bytes, maximum height path and subscription frame |
+| `iroha_config` | 10,499/10,564 | 376/389 | Policy source classification, inline and nested tables, inherited sources and operator controls |
+| `iroha_p2p` | 21,489/21,752 | 1,063/1,083 | Credit header and authority vectors, offer framing and geometry, profile ordering and session identity |
 
 Use the [export and coverage commands](../libraries/studies/host-callers/README.md#reproduce-the-trials).
 The report recomputes each linked source digest. Use `--previous FILE`
 and `--open-changes NEW.tsv` to list the IDs entering and leaving the
-open set. This comparison covers the [four compatibility libraries and linked changes](#hex-http-chacha20-and-sm4-on-2026-12-15)
-since the [decimal and example measurements](#exact-decimal-formatting-and-linked-examples-on-2026-12-15).
+open set. The [digest and transfer changes](#sm3-keccak-blake2-and-transfers-on-2026-12-15)
+are measured against the [preceding trial](#hex-http-chacha20-and-sm4-on-2026-12-15).
 
 | Trial | Open before | Open now | Previously open IDs now replayed | IDs retired while open | New open IDs |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `iroha` | 306 | 270 | 35 | 1 | 0 |
-| `iroha_config` | 79 | 79 | 0 | 0 | 0 |
-| `iroha_p2p` | 318 | 288 | 29 | 1 | 0 |
+| `iroha` | 270 | 245 | 25 | 0 | 0 |
+| `iroha_config` | 79 | 65 | 14 | 0 | 0 |
+| `iroha_p2p` | 288 | 263 | 25 | 0 | 0 |
 
-No previously replayed ID reopened. The client added 775 IDs and retired
-66. The peer added 798 and retired 79. The configuration coverage report
-was byte-identical. Both callers retired the same open ID in
-`hex::all_byte_values_and_invalid_digits`. The original round-trip assertion
-moved from `s12.assert.1` to `s14.assert.1` and now replays in both callers.
+No previously replayed ID reopened. Each direct caller added 1,233
+IDs and retired 475. Configuration added 600 and retired 357. The gains
+in each caller include 14 assertions in BLAKE2, eight in the transfer
+reader, two in Keccak and one in SM3. Configuration gained the same
+14 BLAKE2 proofs. Every previously open ID remains present.
 
 The [source report](../libraries/studies/host-callers/README.md#specification-and-interpreter-diagnostics)
 identifies every remaining goal as a test obligation using the compiler's
 test flag. They all count toward release. Counting each ID once, the
-open set fell from 366 to **328**. The two callers share 230 open
+open set fell from 328 to **303**. The two callers share 205 open
 IDs with matching classes. None has the same goal digest across both
-callers. All three programs share 66 open IDs.
+callers. All three programs share 52 open IDs.
 
-The largest shared groups include `blake2` (20), `transfer_input` (17)
-and `blake3` (15). In the client, the checker reports an omitted premise
-with an unsupported nested quantifier for 100 obligations. The same
-reason appears on 108 peer and 27 configuration obligations. Of the
-other client goals, 42 hit the branch limit and 47 hit the variable limit. The reason table
-records the checker's diagnostic for each group. A missing premise can
-be only one of several facts needed to prove an assertion.
+The largest groups shared by the client and peer include `blake3` (15),
+`rs16` (14), `quantity` (13) and `sumeragi` (13). The checker reports
+an omitted premise with an unsupported nested quantifier for 83 client,
+91 peer and 16 configuration obligations. A missing premise can be only
+one of several facts needed to prove an assertion.
 
 **Public examples.** The [specification diagnostic](../libraries/studies/host-callers/diagnostics/)
-found both forms missing on 14 of 417 client functions, down from 19,
-and 14 of 439 peer functions, down from 21. Six of 171 in configuration
-still need pairs. All three root packages have the required examples.
-The dependencies contain **14 distinct unpaired functions**, down from
-21. Both callers lack the same pairs. Eight are in BLAKE2, BLAKE3,
-Keccak and SM3. Four are in Ed25519 and Edwards arithmetic. Manifest
-verification and epoch succession account for the other two.
+found both forms missing on eight of 417 client functions and eight of
+439 peer functions, down from 14 in each. Three of 171 configuration
+functions still need pairs, down from six. All three root packages
+have the required examples. The dependencies contain **eight distinct
+unpaired functions**. Both callers lack the same pairs. Two are in
+BLAKE3, four are in Ed25519 and Edwards arithmetic, and the last two
+are manifest verification and epoch succession.
 
 The [client](../libraries/studies/host-callers/diagnostics/linked-iroha.json)
 and [peer](../libraries/studies/host-callers/diagnostics/linked-iroha_p2p.json)
@@ -1318,16 +1389,14 @@ The [network identity probe](../libraries/studies/host-callers/README.md#network
 replayed 213/213 including nine assertions. Each additional input passes
 CRC validation before the network ID parser checks its ASCII digits and
 marker bit. The 13 remaining root assertions are in `operator_profile`.
-The [configuration execution study](#record-readers-and-decimal-arithmetic-on-2026-12-14)
-ran the test bodies containing all 79 remaining assertions. The linked
-modules account for 20 in `blake2`, 14 in `rs16`, 13 in `quantity`, eight
-in `edwards`, seven in `bls_min_pk` and four in `numeric_frame`. No
-arithmetic, bounds or shift checks remain open in this export. All nine
-public configuration functions meet the example requirements. The six
-remaining pairs are for `edwards::{basepoint_bytes, reduce_scalar, scalar_mul_add}`
-and `blake2::{blake2s256, finish, finish512}`. These return fixed arrays.
-The checked output-buffer adapter is a separate API and cannot fill
-these gaps.
+The [configuration diagnostic](../libraries/studies/host-callers/diagnostics/README.md#configuration-execution)
+ran 98 tests and 342 examples, including the 30 tests containing the 65
+open assertions. The dependencies account for 14 in `rs16`, 13 in
+`quantity`, eight in `edwards`, seven in `bls_min_pk`, six in `blake2`
+and four in `numeric_frame`. No arithmetic, bounds or shift checks
+remain open in this export. All nine public configuration functions
+meet the example requirements. The remaining pairs are for
+`edwards::{basepoint_bytes, reduce_scalar, scalar_mul_add}`.
 
 From the earlier services qualification directory, run
 `python3 -B studies/probe.py` for the separate scalar decoder

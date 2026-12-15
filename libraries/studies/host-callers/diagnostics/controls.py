@@ -65,7 +65,8 @@ CONSENSUS = [
 READERS = [
     ("secp256k1", "multiply_digit", "+ (carry as u64)", "+ (digit as u64)", "s7.postcondition.1"),
     ("sm2_verify", "multiply_digit", "+ (carry as u64)", "+ (digit as u64)", "s7.postcondition.1"),
-    ("sm3", "update_range", "ctx.bytes = total;", "ctx.bytes = n;", "s44.postcondition.2"),
+    ("sm3", "update_range", "ctx.bytes = total;", "ctx.bytes = n;",
+     "s49.postcondition.2", "s49.postcondition.4"),
     ("bech32_checksum", "write_checksum", "tail[i] & 31", "tail[i] & 63", "s10.bounds.1"),
     ("i105_account", "sentinel", "return 3;", "return 2;", "s30.postcondition.2"),
     ("httparse", "chunk_size", "used > 16", "used > 17",
@@ -104,7 +105,9 @@ PRIMITIVES = [
 ]
 
 WIRE = [
-    ("transfer_input", "amount", "scale > 28", "scale > 29", "s101.postcondition.1"),
+    ("transfer_input", "full_amount", "scale > 28", "scale > 29", "s101.postcondition.1"),
+    ("transfer_input", "small_integral", "data[i + 5] < 128", "data[i + 5] < 127", "s63.postcondition.1"),
+    ("transfer_input", "empty_fee", "data[i + 14] == 1", "data[i + 14] == 2", "s75.postcondition.1"),
     ("chain_id", "header_width", "n < 127 {", "n < 126 {", "s8.postcondition.2"),
     ("canonical_get", "append_decimal", "digits < 20", "digits < 21", "s4.invariant_preserved.1"),
     ("resource_names", "octet", "at < join { first[at]", "at <= join { first[at]", "s2.bounds.1"),
@@ -132,7 +135,7 @@ INTERFACES = [
      "s21.precondition.1", "s27.postcondition.1"),
     ("ed25519", "from_slice", "bytes.len() != 64", "bytes.len() == 64",
      "s4.postcondition.1", "s5.precondition.1", "s7.postcondition.1"),
-    ("sm3", "digest", "requires data.len() <= 2305843009213693951;", "requires data.len() <= 2305843009213693952;",
+    ("sm3", "digest", "requires data.len() <= 2305843009213693951", "requires data.len() <= 2305843009213693952",
      "s4.assert.1"),
 ]
 
@@ -206,8 +209,8 @@ def mutate(body, module, item, before, after):
     # This control admits one additional byte in the public precondition.
     # Restrict the edit to the declaration, leaving the streaming API alone.
     head = "pub fn digest(data: &[u8]) -> [u8; 32]\n    "
-    require(body.count(head + before) == 1, "Expected the one-shot SM3 length bound")
-    return body.replace(head + before, head + after)
+    require(body.count(head + before + "\n") == 1, "Expected the one-shot SM3 length bound")
+    return body.replace(head + before + "\n", head + after + "\n")
 
 
 def run(tool, source, work, *, consensus=False, shared=False, streams=False, boundaries=False, interfaces=False):

@@ -259,7 +259,7 @@ class CheckoutTests(unittest.TestCase):
     def test_field_trials_keep_the_public_api_and_all_upstream_vectors(self):
         self.check_library_exports({
             "blst": {"bls_min_pk": (8, 7)},
-            "blake2": {"blake2": (13, 10, {"blake2s256", "finish", "finish512"})},
+            "blake2": {"blake2": (13, 10)},
             "blake3": {"blake3": (6, 2, {"finish", "finish_xof"})},
             "curve25519_dalek": {"edwards": (6, 7, {"basepoint_bytes", "reduce_scalar", "scalar_mul_add"})},
         })
@@ -270,7 +270,6 @@ class CheckoutTests(unittest.TestCase):
             "httparse": {"httparse": (3, 3)},
             "k256": {"secp256k1": (2, 2)},
             "sm2": {"sm2_verify": (3, 2)},
-            "sm3": {"sm3": (5, 1, {"finalize", "digest"})},
         })
 
     def test_record_trials_preserve_the_api_examples_and_upstream_tests(self):
@@ -297,6 +296,8 @@ class CheckoutTests(unittest.TestCase):
             "http": {"http_status": (3, 1), "http_field": (3, 1)},
             "chacha20": {"chacha20": (3, 2)},
             "sm4": {"sm4_block": (3, 0)},
+            "sm3": {"sm3": (5, 1)},
+            "keccak": {"keccak": (2, 1)},
         }, catalogued=True)
 
     def test_field_hashes_and_account_readers_keep_original_api_and_tests(self):
@@ -341,7 +342,6 @@ class CheckoutTests(unittest.TestCase):
 
     def test_digest_and_peer_primitives_keep_original_vectors_and_api(self):
         self.check_library_exports({
-            "keccak": {"keccak": (2, 1, {"f1600"})},
             "sha3": {"sha3": (7, 4)},
             "iroha_crypto": {
                 "iroha_hash": (3, 3),
@@ -451,7 +451,8 @@ class CheckoutTests(unittest.TestCase):
                                 elif module == "sm3" and declaration[1] == "digest":
                                     # Only full bytes representable by the 64-bit bit count.
                                     limit = (2**64 - 1) // 8
-                                    self.assertEqual(contract.strip(), f"requires data.len() <= {limit}")
+                                    self.assertEqual(contract.strip(), f"requires data.len() <= {limit}\n"
+                                                     "    ensures result == finished(appended(EMPTY, data, 0, data.len()))")
                                 else:
                                     self.assertNotRegex(contract, r"(?m)^\s*requires\b")
                             names = {item[0] for item in original}
