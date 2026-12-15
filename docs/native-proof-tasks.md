@@ -2876,8 +2876,8 @@ shows that any finite sequence of valid insertions and removals followed
 by destruction restores the original bucket heap. The theorem allows
 refusals and retries. It assumes a bounded initial heap, fresh allocation
 names and a compatible 24-byte representation of each supplied descriptor.
-It records callbacks for live keys and values in order. Ownership of the
-payload buffers behind those descriptors is still open.
+It records callbacks for live keys and values in order. The next
+milestone follows the payload buffers behind those descriptors.
 
 The [public C path](../formal/lean/audit/NativeProof/TableC.lean.inc)
 uses the hash, search, dispatch, growth, append, replacement and removal
@@ -2932,11 +2932,55 @@ accepted all 2,031 store certificates again. With Lean hidden, a fresh
 release and a locked rebuild reproduced the archived lock, executable,
 Ofuda and every witness byte for byte. Both runs recorded zero cache
 hits. All 29 linked runs and 34 controls passed. The release remains
-at S0. The first remaining proofs concern extraction
-from validated Core and generated C, including ghost erasure and nominal
-type identities, the outer C write and undo callers, pointer provenance,
-payload lifetimes and physical history boxes. Compiler equivalence and
-independent review remain open. See the [scope of the C models](native-proof-soundness.md#store-result-lookup-and-path-rules).
+at S0.
+
+**Following table payload ownership on December 15.** For any finite
+sequence of valid direct table calls from an empty table, the
+[two-heap cleanup proof](../formal/lean/audit/NativeProof/PayloadCleanup.lean.inc)
+accounts for each owned argument exactly once. The starting bucket
+heap must be bounded. The caller supplies valid descriptors with
+distinct lifetime identities for all positive capacities, including
+borrowed removal queries. The [history proof](../formal/lean/audit/NativeProof/PayloadHistory.lean.inc)
+reads live bytes after every transfer, refusal and retry. The callee,
+caller and final destructor together consume precisely those owners,
+restore the starting bucket heap and preserve unrelated payloads.
+
+The [35-call instance](../formal/lean/audit/NativeProof/PayloadObserved.lean.inc)
+has 43 payload allocations covering 72 bytes. The callee releases 21
+and the harness releases 22. Six of the 16 returned values are present
+but empty. No payload remains at the end. Lean checks the ordered
+payload releases for every stopping point. Running the compiled table
+from scratch at all 36 prefixes, including the empty one, gives 229
+payload and 122 bucket releases during cleanup. These counts include
+repeated executions. The [observer](../formal/lean/audit/NativeProof/payload_observe.py)
+checks the complete order of both kinds of release against C.
+
+Run `kvstore_controls.py --release --lean --sanitize --export-history DIR`
+as below with a fresh output directory. To compare the recorded
+lifetimes and repeat the C controls on that export, run both commands
+with and without `--sanitize`.
+
+```sh
+python3 -B formal/lean/audit/NativeProof/payload_audit.py --history DIR --sanitize
+python3 -B formal/lean/audit/NativeProof/table_c.py --c DIR/process.c --sanitize
+```
+
+Ordinary and sanitized C each detected 12 changed lifetime records,
+three reorderings that preserve the byte observations and four changes
+to key or vector destruction. The [capacity fixture](../formal/lean/audit/NativeProof/payload_capacity.c)
+checks empty and partially filled owners and a zero-capacity sentinel
+with the address of a live buffer. Of 320 single-line omissions across
+27 functions, 317 failed to decode and the other three changed execution.
+All 141 calls across the three schedules matched in both modes.
+Independent native verification again accepted 2,031 store certificates.
+All 29 linked runs and 34 controls passed. The release remains at S0.
+
+The first open families are extraction from validated Core and C,
+including ghost erasure and nominal type identities, the outer C write
+and undo callers, and physical allocation proofs. These include pointer
+provenance, reuse of addresses in a common allocator and the links
+between history boxes. Compiler equivalence and independent review
+remain open. See the [scope of the C models](native-proof-soundness.md#store-result-lookup-and-path-rules).
 
 The earlier history rerun used the same frozen executable with Lean hidden
 for native coverage and verification. The seven acceptance fixtures,
@@ -3972,6 +4016,61 @@ agreement with an external ARM64 instruction model, untagged descriptor
 and stack accesses, pointer provenance, and the Rust adapter and
 closure lifts. Linux tests and timings remain empirical. See the
 [source audit](native-proof-soundness.md) and [ARM64 inventory](arm64-qualification-inventory.md).
+
+#### NiuePay linked receipt generator on 2026-12-15
+
+The [generator proof](../formal/native/reconciliation/README.md#linked-receipt-generator)
+extends the opt-in deferred benchmark on the frozen Apple ARM64 image
+at `7f2d9dfc`. The native source result remains 1,796 of 1,796 proved
+with zero assumed and zero open. This additional Lean 4.30.0 and
+`leanchecker` audit adds 16 modules and 47 dependency reports for a
+total of 114 modules and 423 reports. The 300 earlier proof files
+rebuild identically. There are 349 files in the new proof directory.
+
+The [image check](../formal/native/reconciliation/SeedImage.lean.in)
+reassembles the 133 instructions and checks six constant lanes. The
+[loop proof](../formal/native/reconciliation/SeedLoop.lean) relates
+arbitrary incoming generator words to the receipt stream. The
+[linked execution](../formal/native/reconciliation/SeedDriver.lean)
+uses the actual fixed seed and one million iterations. It starts after
+successful allocation and preserves the generated 160 MB through normal
+return. The [two-run proof](../formal/native/reconciliation/SeedIsolation.lean)
+shows that all seven totals are independent of initial scratch and old
+memory. The first absent timestamp still contains the initial scratch
+word at offset 176. Raw receipt bytes must stay private.
+
+A separate interpreter executed 60,340,253 modeled instructions.
+The independent reference agreed on every receipt byte, all one million
+post-receipt generator states, the instruction counts and final scratch.
+It counted 800,218 payments, 199,782 maintenance receipts, 20,062
+waivers and 3,020,062 draws. The reader rejected 4,256 single-bit code
+changes and 384 single-bit constant changes. Controls also cover 25
+proof reader changes, 16 image changes, 19 report changes, 17 altered
+executions and four targeted failures in Lean.
+
+Set `v` to the extracted `7f2d9dfc-delta-seeded`. Use a trusted checkout,
+Lean 4.30.0 with `leanchecker`, LLVM, rustc and fresh output paths.
+
+```sh
+audit=formal/native/reconciliation
+run="$v/capture/stack/caller/arm/validation/delta-run"
+python3.12 -OB "$audit/seed_archive.py" --archive "$v"
+python3.12 -OB "$audit/seed_tests.py" --archive "$v"
+python3.12 -OB "$audit/seed_probe.py" --run "$run" --report "$v/probe.json" --independent --controls
+python3.12 -OB "$audit/seed_probe.py" --run "$run" --output new-seed.json
+python3.12 -OB "$audit/seed_verify.py" --archive "$v/capture" \
+  --lean-bin "$LEAN_BIN" --output fresh-seed --jobs 4
+python3.12 -OB "$audit/seed_archive.py" --archive "$v" --rebuilt fresh-seed --observed new-seed.json
+python3.12 -OB "$audit/seed_tests.py" --archive "$v" --rebuilt fresh-seed --lean-bin "$LEAN_BIN"
+```
+
+First open proof families include agreement with an external ARM64
+model, the scratch projection and pointer provenance, allocator and
+relocation behavior, and preservation across intervening calls. Timing
+independence, native Linux comparisons and whole-service behavior remain
+open. No timing samples or source proof changes are part of this audit.
+See the [soundness audit](native-proof-soundness.md) and
+[ARM64 inventory](arm64-qualification-inventory.md).
 
 #### NiuePay receipt construction on 2026-12-15
 

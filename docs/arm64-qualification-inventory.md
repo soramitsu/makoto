@@ -298,11 +298,20 @@ The audit trusts the binary reader, byte export, Core translator,
 instruction semantics, tagged memory model, Rust lifts and ABI
 preconditions. It assumes readable receipt fields, successful allocation
 and relocation, and preservation of live state across intervening calls.
-The correspondence of the modeled generator to the compiled arithmetic,
-the surrounding clock and scheduling loop, the assertion handler
-and other targets remain outside the theorem. This
-separate unreviewed S0 rehearsal contributes no entries to the Norito
-release inventory.
+
+The [linked generator](../formal/native/reconciliation/README.md#linked-receipt-generator)
+reassembles 133 instructions and checks six literals. From successful
+receipt allocation it accounts for the generator arithmetic, branches,
+stores and countdown. For the linked seed all seven totals are independent
+of initial scratch, registers and old memory. The first absent timestamp
+still holds the prior scratch word at offset 176. Physical receipt bytes
+are unsuitable for disclosure. A separate interpreter and reference
+agree on 160 million receipt bytes and one million generator states.
+
+The private scratch bank, pointer provenance, hardware semantics,
+surrounding clock and scheduling loop, assertion handler and other
+targets remain outside the proof or are modeled assumptions. This
+unreviewed S0 rehearsal contributes no entries to the Norito inventory.
 
 ## Optimized signed release
 

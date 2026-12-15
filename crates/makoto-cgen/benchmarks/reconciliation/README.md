@@ -60,7 +60,9 @@ derives the columns and selected closure call from a million seeded
 receipts. For any seed it proves the returned sums and, with a single
 benchmark defect, the exact location and code of the first refusal.
 A separate probe checks every live column byte and exercises retry
-across chunk boundaries.
+across chunk boundaries. The [linked generator](../../../../formal/native/reconciliation/README.md#linked-receipt-generator)
+checks the fixed seed through the seven sums. Old scratch can survive
+in inactive fields even when it has no effect on the result.
 
 ## Reproduce locally
 

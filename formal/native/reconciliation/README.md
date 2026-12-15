@@ -1056,10 +1056,11 @@ These are statements about the modeled memory effects.
 
 The receipt-array theorem assumes readable fields and option tags.
 The seeded theorem derives them from a model of the generator and
-writer. Translating the Rust draws, constructors, edits and field
-values into this model is a manual step. The machine reader checks
-store addresses and widths. It does not verify the instructions that
-compute the draws and field values. The proof assumes the pinned layout, natural
+writer. In the capture qualification, translating Rust draws,
+constructors, edits and field values is a manual step. Its machine
+reader checks store addresses and widths. The [generator extension](#linked-receipt-generator)
+checks the linked arithmetic for the original workload. The capture
+proof assumes the pinned layout, natural
 alignment, nonwrapping ranges, exclusive writable storage, successful
 allocation and a relocation that preserves live bytes. Allocation
 addresses may change. The model tracks relative bytes until their final
@@ -1120,6 +1121,108 @@ Use `--independent` on the archive reader to also regenerate the
 21 million earlier seed rows. Native source replay is separate. Use
 `delta_run.py --archive "$v/stack/caller/arm/validation"` with the
 matching trusted Makoto tools as above.
+
+## Linked receipt generator
+
+For the frozen Apple ARM64 deferred benchmark, the [linked proof](SeedDriver.lean)
+starts just after the original receipt allocation succeeds. It follows
+the fixed seed through the generation of one million receipts, the eight
+columns and the selected closure to the seven sums at normal return.
+The [earlier driver proof](#receipt-array-to-closure) supplies the part
+from the initialized allocation onward, including its assumptions on
+allocation, relocation and intervening calls. This extension is specific
+to the unmodified run. Fault injection remains a separate model.
+
+### Matching the generator
+
+The [reader](seed_image.py) takes 133 instructions in
+`[0x1000037a0, 0x1000039b4)` and six 64-bit constants starting at
+`0x10004a6d0` from the measured image. Addresses are unslid. Lean
+[reassembles the blocks](SeedImage.lean.in) and checks the literals,
+positions, transfers and exact equality of the instruction list.
+The model refuses any different list or table. The reader also rejects
+each of 4,256 single instruction bit changes and 384 constant bit changes.
+
+The [arithmetic](SeedArithmetic.lean) and [remainder](SeedRemainder.lean)
+proofs recover the decisions from unsigned products, high halves, shifts,
+a rotation and comparison thresholds. The [branch proof](SeedPaths.lean)
+bounds the tariff index and excludes the zero-divisor path. The
+[single traversal](SeedPass.lean) relates the resulting state, including
+the occasional fourth draw, to a typed receipt. The [loop proof](SeedLoop.lean)
+works for any incoming generator word and positive counter with room
+for every slot. It threads the actual scratch and registers between
+iterations. It constructs the inactive payloads from the stores.
+Each slot receives 154 bytes and keeps six old padding bytes. On exit
+x2 is zero, x8 is one million and x22 retains the allocation address.
+The final x10 is the end address plus 122 modulo 2⁶⁴. The loop makes
+no further access through this cursor.
+
+### What the result reveals
+
+[The two-run proof](SeedIsolation.lean) compares arbitrary initial
+registers, scratch, old memory and layouts satisfying the arena conditions.
+For the linked seed, the two runs return identical values in all twelve
+64-bit words of the seven totals. This is a property of the returned
+tuple. It does not establish confidentiality of the input buffer.
+
+In particular, the first receipt is a payment with no effective time.
+Its bytes 8 through 15 still contain the original word from scratch
+offset 176 at return. Other inactive fields can reuse scratch offsets
+368 and 880. This rules out assuming that the physical representation
+is cleared. Keep these allocations private. For logging or interchange,
+encode the active fields explicitly and omit padding and absent payloads.
+
+The [machine model](SeedMachine.lean) uses a private bank of scratch
+words indexed by byte offset and separate receipt memory. It assumes
+ordinary little-endian memory, including the unaligned pair store starting
+at byte 122. The [program](SeedProgram.lean) groups straight-line operations
+and uses explicit transfers and a projected store model. Reassembly
+checks the fixed words. The instruction interpretation, grouping, address
+projection and correspondence with the processor remain trusted. The
+proof does not establish pointer provenance, allocator behavior, the
+effects of the clock or other intervening calls, or timing independence.
+
+### Reproduction
+
+Set `v` to the extracted `7f2d9dfc-delta-seeded` directory. Use a trusted
+checkout and new output paths. Offline checks treat the archive as data.
+The fresh build needs Lean 4.30.0, `leanchecker` and LLVM. The interpreter
+uses a local Rust compiler with overflow checks enabled.
+
+```sh
+audit=formal/native/reconciliation
+run="$v/capture/stack/caller/arm/validation/delta-run"
+python3.12 -OB "$audit/seed_archive.py" --archive "$v"
+python3.12 -OB "$audit/seed_tests.py" --archive "$v"
+python3.12 -OB "$audit/seed_image.py" --run "$run" --controls
+python3.12 -OB "$audit/seed_probe.py" --run "$run" --report "$v/probe.json" --independent --controls
+python3.12 -OB "$audit/seed_probe.py" --run "$run" --output new-seed.json
+python3.12 -OB "$audit/seed_verify.py" --archive "$v/capture" \
+  --lean-bin "$LEAN_BIN" --output fresh-seed --jobs 4
+python3.12 -OB "$audit/seed_archive.py" --archive "$v" --rebuilt fresh-seed --observed new-seed.json
+python3.12 -OB "$audit/seed_tests.py" --archive "$v" --rebuilt fresh-seed --lean-bin "$LEAN_BIN"
+```
+
+The proof build checks 114 modules with 423 dependency reports. All
+300 inherited files must match the prior qualification. The new proof
+directory has 349 files. The offline controls reject 25 reader changes,
+16 image changes and 19 report changes. The last command imports only
+the trusted local rebuild. It checks that Lean rejects a changed word,
+lost state propagation, acceptance of unchecked constants and an
+incorrect claim that the first absent timestamp is zero.
+
+The [interpreter](seed_probe.rs) executes the extracted words in a
+separate model with synthetic starting bytes. The [reference](seed_probe.py)
+independently computes expected bytes and states. A fresh `--output`
+checks all 160 million receipt bytes, including six million padding
+bytes, one million post-receipt states, instruction visits and the
+final 1,048 scratch bytes. It also changes 17 instructions or constants
+one at a time on a 64-row sample. Thirteen first mismatches and four
+faults match the predictions. With `--report`, `--independent` regenerates
+the expected record without running the interpreter. The measured path
+took 60,340,253 modeled instructions and 3,020,062 draws for 800,218
+payments and 199,782 maintenance receipts, including 20,062 waivers.
+Native S0 replay and timing comparisons remain separate.
 
 ## Assumptions and open work
 
