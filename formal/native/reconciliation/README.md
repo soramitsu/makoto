@@ -1317,6 +1317,135 @@ row and the unchanged seven totals on the million-row run. Run the
 separately for new timings. Native source replay still uses `delta_run.py`
 with the matching trusted tools and the validation directory above.
 
+## Relinked bounded caller
+
+The `7f2d9dfc-delta-boundary` qualification retains a fresh Apple
+ARM64 link of the [bounded caller](../../../crates/makoto-cgen/benchmarks/reconciliation/projection.md).
+It uses the earlier pinned sources and Makoto object. The original
+four-arm study did not retain its Rust executable. Its clock readings
+cannot establish the identity of this link. No new timings enter
+this qualification.
+
+### What the proofs cover
+
+[BoundaryImage](BoundaryImage.lean.in) checks four fragments of
+`bounded::<true>` at half-open word ranges [16,25), [50,53), [82,101)
+and [185,228). Reassembly checks 74 words. The decoded reservation
+limit, slice limit and decrement drive the scalar model. Both limits
+must be 65,535 and the decrement must be one. The match fixes stack
+offsets, registers, local edges and call targets in the fragments.
+The rest of the caller is checked separately by the image reader.
+
+[BoundaryControl](BoundaryControl.lean) proves the remaining-length
+subtraction, unsigned minimum, nonwrapping end index and countdown
+over 64-bit values. A success must consume the slice and a refusal
+must leave at least one row. Only the low byte of the status is
+defined. [BoundaryLoop](BoundaryLoop.lean) establishes agreement
+with the producer trace for every representable length, any opening
+ledger and any upper 56 status bits. Each push supplies one row in
+order. The callee in this model is the decoded `Linked.call`.
+
+[BoundaryAdapter](BoundaryAdapter.lean) interprets the relocated
+guard, descriptor setup and return. The only adapter word changed
+from the previous link is the BL at index 71. The proof checks both
+BL destinations and links under a common slide. Given the live
+headers, the kind-length load into X3 and a zero lower bound, the
+lengths read back from all eight output descriptors match the
+computed span. The opening totals survive the handoff. The return
+requires the callee write bound, restored SP and correct LR. Its
+two result registers reach the caller intact. The linked Makoto
+symbol matches all 354 words in the earlier instruction proofs.
+
+[BoundaryReserve](BoundaryReserve.lean) models requests and ordinary
+cleanup for every prefix of successful reservations. A failed attempt
+precedes every producer read and ledger update. Each acquired column
+is released exactly once. For valid widths the requested payload is
+at most `50 * min(width, length)` bytes. An empty input has eight
+source-level zero-capacity reservations and no allocator request.
+The failing column is a model observation. The public error is
+`TryReserveError`.
+
+[BoundaryResult](BoundaryResult.lean) connects the checked fragments
+to the reusable byte model, serial prefix, seven balances and the
+million-receipt result. After a refusal, retry may use a different
+valid width, buffers, addresses and previous memory, provided the
+new reservation and layout assumptions hold. The timed harness
+asserts full success before returning the tuple. A refused payment
+takes the assertion path. A reservation failure reaches the separate
+unwrap failure. Only `check_case` retries a refused suffix.
+
+### Independent checks
+
+| Reader | Extent | Single-bit changes rejected |
+| --- | --- | ---: |
+| [Timed caller](boundary_image.py) | 290 words including 113 pinned generator words | 9,280 |
+| [Storage](boundary_storage.py) | 497 helper words, 31 stub and resolver instructions, 5 offsets | 17,056 |
+| [Retry](boundary_retry.py) | 654 of 920 words with the entire function pinned | 20,928 |
+
+The timed reader checks the 768-byte frame, the 192-byte header copy,
+eight length resets, argument setup, panic edges and twelve-word
+permutation of the returned totals. The retry reader starts from
+the oracle's prefix and status, checks the 160-byte stride, both
+adapter calls, zero accepted on retry, matching status and twelve
+unchanged ledger words. Each negative control edits one bit before
+the reader checks the candidate. A digest rejection in a pinned
+region establishes byte identity only. Another 37 controls change
+import or fixup metadata and ten change observation data or inventory.
+Four targeted Lean mutations break the release order, refusal branch,
+full-refusal check and producer sequence.
+
+The separate [instrumented process](boundary_alloc.rs) returns a null
+pointer on a chosen Rust request. Its [independent calculator](boundary_alloc.py)
+predicts the exact request sizes, alignment, release counts, totals
+and read-ahead. The observer checks pointer identity and order before
+each release. All 32 failures across four capacities release the 112
+prior allocations in aggregate. The other 20 cases cover eleven
+refusals, four successful nonempty inputs, two empty inputs and three
+invalid widths. These results concern the instrumented process. They
+do not measure allocator metadata or resident memory.
+
+### Reproduction
+
+Set `v` to the extracted `7f2d9dfc-delta-boundary` directory. Use a
+trusted checkout, the pinned Apple ARM64 tools, Lean 4.30.0 with
+`leanchecker`, LLVM and fresh output paths. The offline readers
+never run retained binaries. The proof build uses local sources and
+the new relink as data.
+
+```sh
+audit=formal/native/reconciliation
+prior="$v/projection"
+base="$prior/seeded/capture/stack/caller/arm/validation"
+python3.12 -OB "$audit/boundary_archive.py" --archive "$v"
+python3.12 -OB "$audit/boundary_tests.py" --archive "$v"
+python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+python3.12 -OB "$audit/boundary_verify.py" --archive "$prior" --image fresh-observed/project \
+  --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
+python3.12 -OB "$audit/boundary_controls.py" --archive "$v" \
+  --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
+python3.12 -OB "$audit/boundary_archive.py" --archive "$v" \
+  --rebuilt fresh-proof --observed fresh-observed
+python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+```
+
+The six new modules add 29 dependency reports to the 122-module
+projection qualification. The comparison covers 393 proof files,
+including all 374 inherited files. The caller comparison includes
+the 14 populated file-backed sections and the parsed call and
+storage metadata. It reports whole-file SHA-256 values separately.
+
+The proof assumes the scalar interpretation of the matched fragments,
+one correct push per generated row, live vector headers, memory
+ownership, allocation, pointer provenance and separation, and
+preservation of the caller's registers and stack across calls.
+The new generator has different instructions from the earlier
+receipt capture. Its two pinned ranges still need an arithmetic
+and store proof. The adapter and scalar proofs are separate at the
+ABI boundary. The outer caller, allocator, panic and unwind code,
+dynamic loader, compiler and ISA semantics remain unverified. Clearing
+lengths provides no erasure guarantee. This local S0 study leaves
+the signed Norito inventory unchanged.
+
 ## Assumptions and open work
 
 The checked model starts at the batch function with the Darwin ARM64

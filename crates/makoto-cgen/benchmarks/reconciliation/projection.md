@@ -44,6 +44,25 @@ original receipt array for a generator. Clearing a vector leaves old
 values outside its length. Keep the storage private and serialize
 only the active fields. This adapter provides no memory erasure guarantee.
 
+## Allocation and refusal checks
+
+The [relink audit](../../../../formal/native/reconciliation/README.md#relinked-bounded-caller)
+keeps a new Apple ARM64 executable built from the study inputs.
+Its timed entry point expects the retail generator to finish and
+asserts `(len, 0)`. Use `projection::record` for the fallible result.
+The exercise retries only after checking that first result against
+the reference. A successful retry allocation can use fresh buffers.
+
+A separate instrumented build injects an actual null return at each
+allocation position for capacities 1, 3, 7 and 65,535. All 32 failures
+return before reading a receipt, preserve all seven opening totals
+and release every earlier allocation in order. Eleven refusals,
+four nonempty successes, two empty inputs and three invalid widths
+exercise the same observer. No refill requests extra storage on
+these inputs. The observed maximum of 3,276,750 bytes covers Rust
+payload requests inside the call. It excludes allocator overhead,
+the input, the call stack and the caller's own storage.
+
 ## Measurement on Apple ARM64
 
 The experiment uses the same one million retail receipts, seed

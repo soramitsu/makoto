@@ -4266,6 +4266,63 @@ and stack accesses, pointer provenance, and the Rust adapter and
 closure lifts. Linux tests and timings remain empirical. See the
 [source audit](native-proof-soundness.md) and [ARM64 inventory](arm64-qualification-inventory.md).
 
+#### NiuePay bounded caller controls on 2026-12-15
+
+The [ARM64 caller audit](../formal/native/reconciliation/README.md#relinked-bounded-caller)
+covers a fresh Apple ARM64 link of the `7f2d9dfc` bounded caller.
+The Makoto batch has the same 354 words as the measured kernel.
+The 77-word Rust adapter differs only at BL word 71. The release
+gate remains 1,796 of 1,796 proved, zero assumed and zero open.
+Six new modules add 29 dependency reports. The combined Lean 4.30.0
+and `leanchecker` build covers 128 modules and 491 reports. Compare
+393 proof files, including 374 inherited files.
+
+The scalar model uses 74 reassembled control words. It covers the
+reservation limit, bounded countdown, global committed prefix,
+read-ahead and status checks. The relocated adapter proof checks
+the descriptor lengths and return under its register and memory
+assumptions. The timed caller asserts success. The separate retry
+exercise starts at the first refused row. A retry with fresh storage
+and any valid width returns the same refusal at offset zero, given
+successful allocation and the same input and ledger.
+
+The instrumented process checks 52 cases. All 32 null returns preserve
+the ledger, read no receipts and release every preceding allocation.
+The peak requested payload is 3,276,750 bytes. The fresh observation
+covers 50 million live bytes, 262 cases and 229 retries. Four changed
+proofs fail at the intended theorem. Three instruction readers reject
+47,264 single-bit changes, including edits in byte-pinned regions.
+The binding and observation readers reject 47 further edits.
+No new speed measurements enter this qualification.
+
+Set `v` to the extracted `7f2d9dfc-delta-boundary` directory. Run
+from a trusted checkout using fresh output paths, the matching
+Apple ARM64 tools, Lean 4.30.0 and LLVM. Keep the pinned native
+compiler and verifier in `TOOLS`.
+
+```sh
+audit=formal/native/reconciliation
+prior="$v/projection"
+base="$prior/seeded/capture/stack/caller/arm/validation"
+python3.12 -OB "$audit/boundary_archive.py" --archive "$v"
+python3.12 -OB "$audit/boundary_tests.py" --archive "$v"
+python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+python3.12 -OB "$audit/boundary_verify.py" --archive "$prior" --image fresh-observed/project \
+  --output fresh-proof --lean-bin "$LEAN_BIN" --jobs 4
+python3.12 -OB "$audit/boundary_controls.py" --archive "$v" \
+  --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
+python3.12 -OB "$audit/boundary_archive.py" --archive "$v" \
+  --rebuilt fresh-proof --observed fresh-observed
+python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+```
+
+First open families include the two new generator ranges, header
+mutation and call preservation across the whole Rust control flow,
+allocator semantics, pointer provenance and agreement with an
+independent ISA model. Keep the earlier timing comparisons separate
+from this relink. See the [source audit](native-proof-soundness.md)
+and [ARM64 inventory](arm64-qualification-inventory.md).
+
 #### NiuePay bounded projection on 2026-12-15
 
 The [optional caller](../crates/makoto-cgen/benchmarks/reconciliation/projection.md)

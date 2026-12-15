@@ -322,6 +322,19 @@ totals at the linked seed. The new Rust caller and its linked machine
 code remain outside the proof. This does not extend the instruction
 inventory or change the scope of the signed release.
 
+The [relinked caller audit](../formal/native/reconciliation/README.md#relinked-bounded-caller)
+adds 74 reassembled control words in four fragments of a 290-word
+caller. The scalar model agrees with the committed prefix and
+producer trace. The adapter checks reacquire the slice lengths
+from all eight descriptors and follow the relocated link and return.
+Only its call displacement changed. The 354-word Makoto batch matches
+the earlier image. The remaining instruction patterns, including
+the allocator calls and retry exercise, are checked by separate
+readers. The 113 generator words have byte pins. The live headers,
+register and stack preservation, allocation, the rest of the Rust
+caller and ISA correspondence remain assumptions or open work.
+This S0 relink adds no signed Norito entries or timing observations.
+
 ## Optimized signed release
 
 Signed Norito `00df9543` generated Core `f578fa16…ba6c79b`. Independent source verification accepted all 2,804 obligations. The loadable optimized library (`25b4ccf4…e268cb`) has 153 Core entries, three compiler-generated routines and 11,288 instructions. [Source release](native-proof-tasks.md#signed-norito-qualification) · [Native release reproduction](../formal/native/README.md#optimized-release-qualification)
