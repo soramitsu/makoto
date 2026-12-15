@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from .configuration import check as configuration
+from .configuration.controls import edit, outcomes
 
 
 def require(condition, message):
@@ -20,6 +21,29 @@ def snapshot(package):
     release = package / "target/release"
     files = [package / "Kamotsu.lock", *(p for p in release.rglob("*") if p.is_file())]
     return {str(p.relative_to(package)): hashlib.sha256(p.read_bytes()).digest() for p in files}
+
+
+def check_source_edits(tool, package, env, report, controls):
+    """Each edit must reopen exactly its expected goals in an otherwise unchanged item."""
+    for module, item, before, after, *suffixes in controls:
+        key = f"{module}::{item}"
+        original = [r for r in report["obligations"] if r["id"].startswith(key + "#")]
+        require(original and all(r["replayed"] for r in original), f"Unproved original item {key}")
+        expected = [f"{key}#{suffix}" for suffix in suffixes]
+        require(expected and before != after, f"Empty source control for {key}")
+        with tempfile.TemporaryDirectory(dir=package.parent) as tmp:
+            copy = shutil.copytree(package, Path(tmp) / package.name,
+                                   ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
+            path = copy / "src" / (module + ".mkt")
+            path.write_text(edit(path.read_text(), item, before, after))
+            proc = subprocess.run([tool, "--message-format", "json", "prove", "--native-proofs", "--item", key],
+                                  cwd=copy, env=env, text=True, capture_output=True)
+        rows = [json.loads(line) for line in proc.stdout.splitlines() if line]
+        ids = outcomes(rows, proc.returncode, expected)
+        require(ids == [r["id"] for r in original], f"Changed obligation inventory for {key}")
+        classes = [r["class"] for r in rows if r["kind"] == "obligation"]
+        require(classes == [r["class"] for r in original], f"Changed obligation class for {key}")
+        print(f"Changing {before!r} reopened {', '.join(expected)}", flush=True)
 
 
 def reject_zero_weights(tool, package, env, goal_id):

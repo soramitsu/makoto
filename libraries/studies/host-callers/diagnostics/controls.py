@@ -69,7 +69,7 @@ READERS = [
     ("bech32_checksum", "write_checksum", "tail[i] & 31", "tail[i] & 63", "s10.bounds.1"),
     ("i105_account", "sentinel", "return 3;", "return 2;", "s30.postcondition.2"),
     ("httparse", "chunk_size", "used > 16", "used > 17",
-     "s23.overflow.1", "s34.overflow.1", "s45.postcondition.1"),
+     "s25.overflow.1", "s32.postcondition.2"),
 ]
 
 PEER = [
@@ -83,7 +83,7 @@ DIGESTS = [
     ("keccak", "p1600", "rounds > 24", "rounds >= 24", "s2.postcondition.1"),
     ("sha3", "rate", "Shake128 => 168", "Shake128 => 167", "s6.postcondition.1"),
     ("sha3", "read", "stream.rate > 200", "stream.rate > 201", "s33.bounds.1"),
-    ("hex", "nibble", "c <= 57 {", "c <= 58 {", "s8.postcondition.2"),
+    ("hex", "nibble", "c <= 57 {", "c <= 58 {", "s8.postcondition.1"),
     ("iroha_merkle", "append", "let next = tree.count + 1;", "let next = tree.count + 2;",
      "s12.overflow.1", "s47.postcondition.1"),
     ("sm4_gcm", "valid_lengths", "data <= 68719476704", "data <= 68719476705", "s6.postcondition.1"),

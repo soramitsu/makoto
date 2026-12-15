@@ -1,12 +1,5 @@
 """Check that corrupting a decimal writer or its short-buffer test reopens the expected goals."""
-import json
-from pathlib import Path
-import shutil
-import subprocess
-import tempfile
-
-from libraries.studies.configuration.controls import edit, outcomes
-from libraries.studies.qualification import require
+from libraries.studies.qualification import check_source_edits
 
 # Keep the type and control flow well formed. A parse error or a different
 # obligation inventory cannot substitute for refusing the changed arithmetic.
@@ -23,20 +16,5 @@ CONTROLS = [
 
 
 def check_decimal(tool, package, env, report):
-    with tempfile.TemporaryDirectory(dir=package.parent) as tmp:
-        copy = shutil.copytree(package, Path(tmp) / "itoa", ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
-        path = copy / "src/itoa.mkt"
-        original = path.read_text()
-        for item, before, after, suffixes in CONTROLS:
-            path.write_text(edit(original, item, before, after))
-            key = f"itoa::{item}"
-            proc = subprocess.run([tool, "--message-format", "json", "prove", "--native-proofs", "--item", key],
-                                  cwd=copy, env=env, text=True, capture_output=True)
-            rows = [json.loads(line) for line in proc.stdout.splitlines() if line]
-            expected = [f"{key}#{suffix}" for suffix in suffixes]
-            classes = {row["id"]: row["class"] for row in report["obligations"] if row["id"].startswith(key + "#")}
-            require(outcomes(rows, proc.returncode, expected) == list(classes),
-                    f"Changed obligation inventory for {key}")
-            require(all(row["class"] == classes[row["id"]] for row in rows if row["kind"] == "obligation"),
-                    f"Changed obligation class for {key}")
-            print(f"Changing {before!r} reopened {', '.join(expected)}", flush=True)
+    controls = [("itoa", item, before, after, *suffixes) for item, before, after, suffixes in CONTROLS]
+    check_source_edits(tool, package, env, report, controls)

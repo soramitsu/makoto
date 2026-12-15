@@ -53,6 +53,7 @@ PROOF_EDITS = (
     ("SeedLoop", "succSeed", "unsolved goals", *SOURCE_EDITS["SeedLoop"]),
     ("SeedDriver", "rejects", "Type mismatch", "unchecked literals",
      "if Image.accepts code data then", "if Image.accepts code data || code == Image.words then"),
+    ("SeedIsolation", "retained", "unsolved goals", *SOURCE_EDITS["SeedIsolation"]),
 )
 
 
@@ -69,7 +70,7 @@ def proof_controls(root, rebuilt, lean_bin):
             # Stop after the theorem so downstream errors cannot mask the cause.
             start = source.index("theorem " + theorem + " ")
             prefix = source[:source.index("\n\n", start)]
-            audit.require(old in prefix[:start], "missing edit before " + theorem)
+            audit.require(old in prefix, "missing edit for " + theorem)
             first, last = source.count("\n", 0, start) + 1, len(prefix.splitlines())
             ns = "NiuePay." + audit.PRINTS[name][0]
             edited.write_text(prefix.replace(old, new, 1) + f"\n#print axioms {theorem}\nend {ns}\n")

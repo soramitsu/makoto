@@ -49,6 +49,38 @@ def xz_checksum(data):
 
 
 class InterfaceCases(unittest.TestCase):
+    def test_source_edits_require_the_original_goal_order_and_classes(self):
+        with TemporaryDirectory() as tmp:
+            package = Path(tmp) / "lib"
+            path = package / "src/codec.mkt"
+            path.parent.mkdir(parents=True)
+            original = "fn encode() -> u8 {\n    7\n}\n"
+            path.write_text(original)
+            first = "codec::encode#s1.bounds.1"
+            second = "codec::encode#s3.postcondition.1"
+            report = {"obligations": [row(first, True) | {"class": "bounds"}, row(second, True) | {"class": "postcondition"}]}
+            edits = [("codec", "encode", "7", "8", "s3.postcondition.1")]
+            goals = [{"kind": "obligation", "id": first, "status": "proved", "class": "bounds"},
+                     {"kind": "obligation", "id": second, "status": "open", "class": "postcondition"}]
+
+            def prove(command, *, cwd, **kwargs):
+                self.assertEqual(command[-2:], ["--item", "codec::encode"])
+                self.assertNotEqual(cwd, package)
+                self.assertEqual((cwd / "src/codec.mkt").read_text(), original.replace("7", "8"))
+                messages = emitted + [{"kind": "diagnostic", "code": "K0201"}]
+                return SimpleNamespace(returncode=1, stdout="\n".join(map(json.dumps, messages)))
+
+            with patch.object(qualification.subprocess, "run", side_effect=prove), redirect_stdout(StringIO()):
+                emitted = goals
+                qualification.check_source_edits("tool", package, {}, report, edits)
+                for emitted in (goals[::-1], goals[1:], [goals[0], goals[1] | {"class": "bounds"}]):
+                    with self.assertRaisesRegex(RuntimeError, "Changed obligation"):
+                        qualification.check_source_edits("tool", package, {}, report, edits)
+                emitted = [goals[0], goals[1] | {"status": "proved"}]
+                with self.assertRaises(ValueError):
+                    qualification.check_source_edits("tool", package, {}, report, edits)
+                self.assertEqual(path.read_text(), original)
+
     def test_false_witness_reaches_the_checker_and_leaves_the_release_intact(self):
         goal = "test::copy#s5.bounds.1"
 

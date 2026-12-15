@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT))
 from libraries.conformance.itoa.check import check_decimal
 from libraries.conformance.num_bigint.check import check_wide_slices
 from libraries.studies.configuration import check as configuration
-from libraries.studies.qualification import isolated_env, qualify_export, reject_zero_weights
+from libraries.studies.qualification import check_source_edits, isolated_env, qualify_export, reject_zero_weights
 
 # Expected obligations and executed cases. Pin both so a dropped example or
 # an empty native run cannot look like a successful migration.
@@ -54,6 +54,27 @@ BOUNDS_CONTROLS = {
     "chacha20": "chacha20::xor_prefix#s39.bounds.1",
     "sm4": "sm4_block::schedule#s37.bounds.1",
 }
+# These edits preserve the item's obligation IDs and classes. They must
+# fail because of the altered bytes, positions or acceptance decisions.
+SOURCE_CONTROLS = {
+    "hex": [
+        ("hex", "decode", "16 * hi + lo", "16 * lo + hi", "s20.invariant_preserved.2"),
+        ("hex", "decode", "offset: at + 1", "offset: at + 0", "s45.postcondition.1"),
+    ],
+    "http": [
+        ("http_field", "fold", "b + 32", "b + 31", "s8.postcondition.1"),
+        ("http_field", "value", "b == 127", "b == 126", "s15.invariant_preserved.2", "s30.postcondition.1"),
+        ("http_status", "read", "a < 49", "a < 48", "s57.postcondition.1", "s57.postcondition.2"),
+    ],
+    "chacha20": [
+        ("chacha20", "permute", "rol(d ^ a, 16)", "rol(d ^ a, 15)", "s2.invariant_preserved.2"),
+        ("chacha20", "hchacha", "s[i + 8 * (i / 4)]", "s[i + 7 * (i / 4)]", "s17.invariant_preserved.2"),
+    ],
+    "sm4": [
+        ("sm4_block", "schedule", "keys[i] = w[i + 4];", "keys[i] = w[i + 3];", "s50.invariant_preserved.2"),
+        ("sm4_block", "decrypt", "true", "false", "s1.postcondition.1"),
+    ],
+}
 # Pure libraries must stay pure even if a policy file is added to a patch.
 CAPABILITIES = {
     "getrandom": ["rand"],
@@ -78,6 +99,8 @@ def qualify(tool, work, name, native, sanitize):
     report = qualify_export(tool, package, env, goals=goals, cases=cases,
                             profile="makoto-linear/3" if name in LEGACY else "makoto-linear/4",
                             capabilities=CAPABILITIES.get(name, []), native=native, sanitize=sanitize)
+    if name in SOURCE_CONTROLS:
+        check_source_edits(tool, package, env, report, SOURCE_CONTROLS[name])
     if name == "itoa":
         check_decimal(tool, package, env, report)
     if name == "num_bigint":
