@@ -109,6 +109,39 @@ class CheckoutTests(unittest.TestCase):
             checkout.export_release(root, packages, patches, "norito", new)
         self.assertEqual(before, status())
 
+    def test_every_patch_belongs_to_a_manifest_and_matches_its_pin(self):
+        root = Path(checkout.__file__).resolve().parent
+        packages = checkout.load_sources(root)
+        for directory in (root, root / "studies/host-callers", root / "studies/native-check"):
+            with self.subTest(directory=directory):
+                # A services patch can replace a release patch for the same library.
+                # Read both selections so the original patch is also checked.
+                expected = set()
+                for services in (False, True):
+                    patches = checkout.release_patches(directory, packages, services=services)
+                    expected.update(spec["patch"] for spec in patches.values())
+                actual = {p.name for p in (directory / "patches").glob("*.patch")}
+                self.assertEqual(actual, expected)
+
+    def test_native_check_trials_reconstruct_their_pinned_trees(self):
+        root = Path(checkout.__file__).resolve().parent
+        packages = checkout.load_sources(root)
+        trials = checkout.release_patches(root / "studies/native-check", packages)
+        self.assertEqual(set(trials), {
+            "base64", "ctr", "ed25519", "ghash", "hex", "hkdf", "hmac", "memchr",
+            "polyval", "sha1", "sha2", "sm4", "subtle", "zeroize",
+        })
+        if any(not (root / name / ".git").exists() for name in trials):
+            self.skipTest("populate the native-check study libraries for the pinned exports")
+        for name in trials:
+            with self.subTest(package=name):
+                destination = self.root / name
+                exported = checkout.export_release(root, packages, trials, name, destination)
+                self.assertIn(name, exported)
+                self.assertTrue(set(exported) <= trials.keys())
+                if name == "hkdf":
+                    self.assertEqual(exported, ["hkdf", "hmac", "sha2"])
+
     def test_compatibility_release_preserves_the_api_and_known_answers(self):
         root = Path(checkout.__file__).resolve().parent
         packages = checkout.load_sources(root)
