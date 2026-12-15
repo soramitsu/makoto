@@ -69,19 +69,28 @@ mod corpus {
         for i in 0..pairs + 4 {
             for (pos, arm) in orders[i % 4].into_iter().enumerate() {
                 let run: fn(u64, usize) -> Sums = arms[arm];
+                let before = timing::thread_ns();
                 let start = Instant::now();
                 let sums = black_box(run(black_box(SEED), black_box(ROWS)));
                 let ns = start.elapsed().as_nanos();
+                let after = timing::thread_ns();
+                assert!(before > 0 && after > before);
                 assert_eq!(sums, EXPECTED);
                 if i >= 4 {
-                    results.push((i - 4, pos, arm, ns, sums));
+                    results.push((i - 4, pos, arm, ns, after - before, sums));
                 }
             }
         }
-        println!("pair,case,order,arm,ns,rows,m,scheduled,collected,waived,p,qualifying,fees");
-        for (i, pos, arm, ns, (m, s, c, w, p, q, f)) in results {
+        let header = "pair,case,order,arm,ns,rows,m,scheduled,collected,waived,p,qualifying,fees";
+        println!("{header}");
+        eprintln!("{header}");
+        for (i, pos, arm, ns, cpu, (m, s, c, w, p, q, f)) in results {
             println!(
                 "{i},retail,{pos},{},{ns},{ROWS},{m},{s},{c},{w},{p},{q},{f}",
+                names[arm]
+            );
+            eprintln!(
+                "{i},retail,{pos},{},{cpu},{ROWS},{m},{s},{c},{w},{p},{q},{f}",
                 names[arm]
             );
         }

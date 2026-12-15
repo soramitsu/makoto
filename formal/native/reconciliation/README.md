@@ -1224,6 +1224,99 @@ took 60,340,253 modeled instructions and 3,020,062 draws for 800,218
 payments and 199,782 maintenance receipts, including 20,062 waivers.
 Native S0 replay and timing comparisons remain separate.
 
+## Bounded receipt projection
+
+The [optional caller](../../../crates/makoto-cgen/benchmarks/reconciliation/projection.md)
+fills one set of eight columns directly from a typed producer. It uses
+the earlier Makoto batch object. The measured deferred generator is
+the reference for the fixed-seed comparison. The caller does not need
+a million-element raw receipt array.
+
+### Connecting the bytes to the batch
+
+[ProjectionLive](ProjectionLive.lean) equates a direct fold with
+the measured receipt reader on an arbitrary fitting source. It also
+covers a window starting in the middle of a slice. The proof applies
+for arbitrary inactive fields and padding satisfying the original
+reader contract. [ProjectionBuffer](ProjectionBuffer.lean) models
+resetting all eight lengths without releasing their capacities. It
+establishes that a fitting refill needs no growth and that every live
+byte agrees with fresh projection. Earlier bytes past the new lengths
+can survive. The capacity guard models the bound on the batch.
+
+[ProjectionBacking](ProjectionBacking.lean) installs the new prefixes
+at the allocation addresses. The old growth policy limits capacity to
+twice the length or a small minimum, which need not hold on a short
+final refill. The proof trims the capacity in a logical view only. The
+installed bytes coincide, and the allocation hypothesis still covers
+the full original capacities. The read of every selected element is
+in range and reconstructs its projected field. Equal projected receipts
+give identical live bytes across distinct old heaps and base addresses.
+
+[ProjectionExecute](ProjectionExecute.lean) joins this refill to
+the decoded Makoto batch. It reconstructs the rows from the installed
+byte memory before each call, carries the same buffers into the next
+iteration and stops on refusal. This reconstruction specifies what the
+batch can read. The adapter itself passes slices. [ProjectionChunks](ProjectionChunks.lean)
+and [ProjectionPrefix](ProjectionPrefix.lean) show agreement with
+a serial reference for every valid width from 1 to 65,535, including
+empty input, short tails, nonzero opening ledgers and overflow. A
+retry of the refused suffix may use any other valid width.
+
+[ProjectionRead](ProjectionRead.lean) checks the ordered producer
+indices, caller arithmetic and assertions. If the first failure occurs
+at zero-based index `k`, the read count is the smaller of the length
+and `(k / width + 1) * width` with natural division. The implementation
+adds a bounded remainder to the current start, so the mathematical
+round-up need not fit in a word. [ProjectionResult](ProjectionResult.lean)
+gives the global prefix, seven sums, retry and read trace. For the
+linked million-row seed, the new result agrees with the tuple returned
+by the earlier capture for every admissible layout.
+
+### Scope and reproduction
+
+The proof assumes successful reservations, valid typed inputs, a stable
+producer, the pinned ABI, the modeled instruction semantics and disjoint
+allocations. The connection to the new Rust source and its compiler
+is manual. The previously checked batch semantics apply to the unchanged
+object. The new linked application has no machine-code proof. Old
+storage outside a live slice is private and may retain earlier contents.
+There is no guarantee of erasure, producer rollback or timing independence.
+
+Set `v` to the extracted `7f2d9dfc-delta-projection`. The offline archive
+reader treats retained files as data. Use trusted local sources, new
+output paths, Lean 4.30.0 with `leanchecker`, LLVM and the pinned Apple
+ARM64 toolchain for fresh builds. Only the fresh build supplies imports
+for the proof mutation checks.
+
+```sh
+audit=formal/native/reconciliation
+bench=crates/makoto-cgen/benchmarks/reconciliation
+run="$v/seeded/capture/stack/caller/arm/validation/delta-run"
+python3.12 -OB "$audit/projection_archive.py" --archive "$v"
+python3.12 -OB "$bench/projection_stats_test.py"
+python3.12 -OB "$bench/projection_cases.py" --run "$run" --study "$v/study"
+python3.12 -OB "$bench/projection.py" --run "$run" --observe fresh-observation.json
+python3.12 -OB "$audit/projection_verify.py" --archive "$v/seeded" \
+  --lean-bin "$LEAN_BIN" --output fresh-projection --jobs 4
+python3.12 -OB "$audit/projection_controls.py" --archive "$v" \
+  --rebuilt fresh-projection --lean-bin "$LEAN_BIN"
+python3.12 -OB "$audit/projection_archive.py" --archive "$v" \
+  --rebuilt fresh-projection --observed fresh-observation.json
+```
+
+The combined build checks 122 modules and 462 dependency reports.
+The qualification compares all 374 proof files, including 349 from
+the earlier generator. Five proof changes fail at the intended theorem.
+Six altered Rust callers give the predicted wrong answers or read counts.
+The fresh execution compares 50 million column bytes and 262 ledger
+cases, with 229 refusals retried. It checks allocation failure at each
+of eight reservations, a maximum-length caller rejected on its first
+row and the unchanged seven totals on the million-row run. Run the
+[paired benchmark](../../../crates/makoto-cgen/benchmarks/reconciliation/projection.md#reproduction)
+separately for new timings. Native source replay still uses `delta_run.py`
+with the matching trusted tools and the validation directory above.
+
 ## Assumptions and open work
 
 The checked model starts at the batch function with the Darwin ARM64

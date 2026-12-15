@@ -271,6 +271,14 @@ python3.12 -OB "$bench/seed_timing.py" "$run" --delta --rust-delta --replay "$v/
 python3.12 -OB "$bench/seed_timing.py" "$run" --delta --replay "$v/full/hold-difference" --require-faster
 ```
 
+## Bounded projection
+
+The [bounded caller](projection.md) uses the same Makoto kernel and
+projects each group of at most 65,535 receipts into reusable storage.
+Its separate four-arm comparison includes generation, allocation,
+projection and teardown. Keep these observations out of the kernel-only
+clock files.
+
 ## Correctness and scope
 
 * Native verification accepted 1,796 obligations with zero open or

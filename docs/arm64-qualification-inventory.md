@@ -313,6 +313,15 @@ surrounding clock and scheduling loop, assertion handler and other
 targets remain outside the proof or are modeled assumptions. This
 unreviewed S0 rehearsal contributes no entries to the Norito inventory.
 
+The [bounded caller](../formal/native/reconciliation/README.md#bounded-receipt-projection)
+reuses eight preallocated vectors. A separate model connects their live
+bytes to the existing decoded batch for every width from 1 to 65,535.
+The exact prefix result accounts for a whole batch of producer reads
+on refusal. A compiled probe checks every live byte and all seven
+totals at the linked seed. The new Rust caller and its linked machine
+code remain outside the proof. This does not extend the instruction
+inventory or change the scope of the signed release.
+
 ## Optimized signed release
 
 Signed Norito `00df9543` generated Core `f578fa16…ba6c79b`. Independent source verification accepted all 2,804 obligations. The loadable optimized library (`25b4ccf4…e268cb`) has 153 Core entries, three compiler-generated routines and 11,288 instructions. [Source release](native-proof-tasks.md#signed-norito-qualification) · [Native release reproduction](../formal/native/README.md#optimized-release-qualification)

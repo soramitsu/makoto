@@ -4160,6 +4160,65 @@ and stack accesses, pointer provenance, and the Rust adapter and
 closure lifts. Linux tests and timings remain empirical. See the
 [source audit](native-proof-soundness.md) and [ARM64 inventory](arm64-qualification-inventory.md).
 
+#### NiuePay bounded projection on 2026-12-15
+
+The [optional caller](../crates/makoto-cgen/benchmarks/reconciliation/projection.md)
+applies the frozen `7f2d9dfc` Makoto batch directly to reusable columns
+on Apple ARM64. The source gate remains 1,796 of 1,796 proved, zero
+assumed and zero open. The [proof extension](../formal/native/reconciliation/README.md#bounded-receipt-projection)
+adds eight modules and 39 dependency reports. The combined Lean 4.30.0
+and `leanchecker` qualification has 122 modules, 462 reports and 374
+files, including the 349 inherited files.
+
+For arbitrary opening totals, valid widths, representable input lengths
+and successful reservations, the model decodes the reusable columns
+and returns the exact serial prefix, first status and seven sums.
+The producer can read to the end of the first failing batch. Retrying
+the refused suffix immediately returns the same error with no change
+to totals. The proof connects the linked seed to the original result.
+It makes no erasure claim about the old values outside a live slice.
+
+The independent execution check covers 50 million live bytes, 262
+ledger cases, 229 retries, eight failed reservations and a first-row
+refusal with a maximum caller length. Controls include five targeted
+Lean failures, six changed callers and 16 altered study inputs.
+For one million generated retail receipts, reserved vector payload
+fell from 212,428,800 to 3,276,750 bytes. The 40-block crossover gave
+a 2.3604× median paired thread CPU speedup over the original Makoto
+caller and 2.3215× for the same change in Rust. The bounded Rust/Makoto
+ratio was 1.0051× with a pointwise interval of 0.9707–1.0217×. Elapsed
+time exceeded twice the thread CPU time in 95 of 160 trials. Keep these
+caller timings separate from the 26,280 earlier kernel comparisons.
+
+Set `v` to the extracted `7f2d9dfc-delta-projection`. Use trusted local
+sources, fresh output paths, Lean 4.30.0 with `leanchecker`, LLVM and
+the pinned Apple ARM64 toolchain. Supply the matching frozen Makoto
+tools in `TOOLS` for native replay.
+
+```sh
+audit=formal/native/reconciliation
+bench=crates/makoto-cgen/benchmarks/reconciliation
+base="$v/seeded/capture/stack/caller/arm/validation"
+python3.12 -OB "$audit/projection_archive.py" --archive "$v"
+python3.12 -OB "$bench/projection_stats_test.py"
+python3.12 -OB "$bench/projection_cases.py" --run "$base/delta-run" --study "$v/study"
+python3.12 -OB "$bench/projection.py" --run "$base/delta-run" --observe fresh-observation.json
+python3.12 -OB "$audit/projection_verify.py" --archive "$v/seeded" \
+  --lean-bin "$LEAN_BIN" --output fresh-projection --jobs 4
+python3.12 -OB "$audit/projection_controls.py" --archive "$v" \
+  --rebuilt fresh-projection --lean-bin "$LEAN_BIN"
+python3.12 -OB "$audit/projection_archive.py" --archive "$v" \
+  --rebuilt fresh-projection --observed fresh-observation.json
+python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+```
+
+First open proof families include Rust source and new linked caller
+correspondence, allocation and pointer provenance, preservation across
+unmodeled calls, and instruction semantics against an independent ISA
+model. Repeat the measurements on an isolated host and on native Linux.
+See the [source audit](native-proof-soundness.md) and
+[ARM64 inventory](arm64-qualification-inventory.md).
+
 #### NiuePay linked receipt generator on 2026-12-15
 
 The [generator proof](../formal/native/reconciliation/README.md#linked-receipt-generator)

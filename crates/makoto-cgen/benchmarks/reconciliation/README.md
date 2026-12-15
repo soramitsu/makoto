@@ -64,6 +64,12 @@ across chunk boundaries. The [linked generator](../../../../formal/native/reconc
 checks the fixed seed through the seven sums. Old scratch can survive
 in inactive fields even when it has no effect on the result.
 
+The [bounded projection caller](projection.md) accepts owned or
+borrowed receipts. It processes one batch at a time and exposes the
+global retry index. On the million-row generator, reserved vector
+payload fell by 98.46%. Both matched implementations benefited. The
+new timings include generation and allocation.
+
 ## Reproduce locally
 
 Use a trusted local checkout of the NiuePay reconciliation package, including
