@@ -398,6 +398,7 @@ fn main() {
         "iroha_hash",
         "iroha_merkle",
         "bls_pop",
+        "sm4_block",
         "sm4_ccm",
         "sm4_gcm",
     ];
@@ -407,7 +408,7 @@ fn main() {
     let vm = probe::run_examples(
         &mut program,
         &selected,
-        if peer { (20, 58) } else { (19, 48) },
+        if peer { (20, 68) } else { (19, 58) },
     );
     vectors(&vm, peer);
 }

@@ -234,7 +234,6 @@ class CheckoutTests(unittest.TestCase):
     def test_reader_and_arithmetic_trials_preserve_the_api_and_upstream_tests(self):
         self.check_library_exports({
             "bech32": {"bech32_checksum": (3, 3)},
-            "http": {"http_status": (3, 1), "http_field": (3, 1)},
             "httparse": {"httparse": (3, 3)},
             "k256": {"secp256k1": (2, 2)},
             "sm2": {"sm2_verify": (3, 2)},
@@ -261,6 +260,10 @@ class CheckoutTests(unittest.TestCase):
             "subtle": {"subtle": (6, 2)},
             "ctr": {"ctr32_be": (1, 0)},
             "itoa": {"itoa": (4, 2)},
+            "hex": {"hex": (2, 3)},
+            "http": {"http_status": (3, 1), "http_field": (3, 1)},
+            "chacha20": {"chacha20": (3, 2)},
+            "sm4": {"sm4_block": (3, 0)},
         }, catalogued=True)
 
     def test_field_hashes_and_account_readers_keep_original_api_and_tests(self):
@@ -307,14 +310,12 @@ class CheckoutTests(unittest.TestCase):
         self.check_library_exports({
             "keccak": {"keccak": (2, 1, {"f1600"})},
             "sha3": {"sha3": (7, 4)},
-            "hex": {"hex": (2, 3)},
             "iroha_crypto": {
-                "iroha_hash": (3, 3, {"hash_bytes", "hash_prefix"}),
+                "iroha_hash": (3, 3),
                 "iroha_merkle": (3, 1), "bls_pop": (1, 1), "iroha_secp256k1": (1, 1),
                 "sm4_ccm": (4, 3), "sm4_gcm": (5, 3),
             },
             "argon2": {"argon2id": (1, 2)},
-            "chacha20": {"chacha20": (3, 2, {"block", "hchacha"})},
             "poly1305": {"poly1305": (3, 1)},
             "chacha20poly1305": {"chacha20poly1305": (6, 1)},
             "x25519_dalek": {"x25519_dalek": (2, 1)},
@@ -394,6 +395,12 @@ class CheckoutTests(unittest.TestCase):
                                     after = after.replace(line, "")
                             self.assertEqual(len(test.findall(before)), tests)
                             revised = test.findall(after)
+                            if name == "hex":
+                                # Only the two calls proving the single-byte inverse may be added.
+                                for line in ("        proof { pair_value(byte, pair, LetterCase::Lower); }\n",
+                                             "        proof { round_trip(byte, pair, back, err); }\n"):
+                                    self.assertEqual(sum(body.count(line) for body in revised), 1)
+                                    revised = [body.replace(line, "") for body in revised]
                             if name == "itoa":
                                 # The calls, literals, and every original assertion must survive.
                                 # Only snapshots and calls to these proof lemmas may be added.
@@ -407,7 +414,7 @@ class CheckoutTests(unittest.TestCase):
                             for declaration in signature.finditer(after):
                                 contract = after[declaration.end():].split(";", 1)[0]
                                 if module == "iroha_hash" and declaration[1] == "hash_prefix":
-                                    self.assertEqual(contract.strip(), "requires used <= bytes.len()")
+                                    self.assertEqual(contract.strip(), "requires used <= bytes.len()\n    ensures result[31] % 2 == 1")
                                 elif module == "sm3" and declaration[1] == "digest":
                                     # Only full bytes representable by the 64-bit bit count.
                                     limit = (2**64 - 1) // 8

@@ -316,6 +316,74 @@ fn profiles(cases: &mut Cases, p: &Program) {
 }
 
 fn http(cases: &mut Cases, p: &Program) {
+    let kind = ty(p, "http_field::ValueKind");
+    for b in 0u8..=255 {
+        let token = b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        let lower = b.to_ascii_lowercase();
+        cases.add(
+            "http_field::name_byte",
+            vec![byte(b)],
+            if token {
+                some(byte(lower))
+            } else {
+                Value::Option(None)
+            },
+        );
+        // A rejected last byte must leave even the first two output bytes intact.
+        let before = bytes(&[0xa5; 5]);
+        cases.write(
+            "http_field::normalize_name",
+            vec![
+                bytes(&[0, b'X', b'-', b, 0]),
+                size(1),
+                size(4),
+                before.clone(),
+            ],
+            if token {
+                some(size(3))
+            } else {
+                Value::Option(None)
+            },
+            3,
+            if token {
+                bytes(&[b'x', b'-', lower, 0xa5, 0xa5])
+            } else {
+                before
+            },
+        );
+        // A control byte wins over a preceding opaque byte. Bytes outside
+        // the candidate value never contribute to its classification.
+        for prefix in [b' ', 0xff] {
+            let index = if b.is_ascii_control() && b != b'\t' {
+                0
+            } else if b.is_ascii() && prefix.is_ascii() {
+                1
+            } else {
+                2
+            };
+            cases.add(
+                "http_field::value",
+                vec![bytes(&[0, prefix, b, b' ', 0]), size(1), size(4)],
+                Value::Enum(kind, index),
+            );
+        }
+    }
+    // Overlapping delimiters, a partial suffix, invalid windows and the
+    // caller resuming its search past the first match.
+    let raw = b"x\r\n\r\n\r\ny\r\n\r";
+    for start in 0..=raw.len() + 1 {
+        for used in 0..=raw.len() + 1 {
+            let found = raw
+                .get(start..used)
+                .and_then(|s| s.windows(4).position(|w| w == b"\r\n\r\n"))
+                .map(|i| Box::new(size(start + i + 4)));
+            cases.add(
+                "httparse::header_end",
+                vec![bytes(raw), size(start), size(used)],
+                Value::Option(found),
+            );
+        }
+    }
     for n in 0..=1000u16 {
         let raw = format!("!{n:03}!");
         let valid = (100..=999).contains(&n);

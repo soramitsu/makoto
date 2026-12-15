@@ -1,0 +1,224 @@
+diff --git a/src/hex.mkt b/src/hex.mkt
+index 43a36ad..d5df53a 100644
+--- a/src/hex.mkt
++++ b/src/hex.mkt
+@@ -1,4 +1,9 @@
+-fn nibble(c: u8) -> Option<u8> {
++fn nibble(c: u8) -> Option<u8>
++    ensures match result {
++        Some(n) => n == value(c) && n <= 15,
++        None => value(c) < 0,
++    }
++{
+     if 48 <= c && c <= 57 {
+         return Some(c - 48);
+     }
+@@ -11,18 +16,26 @@ fn nibble(c: u8) -> Option<u8> {
+     None
+ }
+
++fn encoded_digit(data: &[u8], offset: usize, case: LetterCase) -> u8
++    requires offset < 2 * data.len()
++    ensures result == encoded(data, offset as int, case)
++{
++    let byte = data[offset / 2];
++    let n = if offset % 2 == 0 { byte / 16 } else { byte % 16 };
++    if n < 10 { 48 + n } else if case == LetterCase::Upper { 55 + n } else { 87 + n }
++}
++
+ pub fn encode(input: &[u8], output: &mut [u8], case: LetterCase) -> bool {
+     if output.len() % 2 != 0 || output.len() / 2 != input.len() {
+         return false;
+     }
+-    let digits = if case == LetterCase::Upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+     let mut i: usize = 0;
+-    while i < input.len()
+-        invariant i <= input.len() && output.len() == 2 * input.len()
+-        decreases input.len() - i
++    while i < output.len()
++        invariant i <= output.len() && output.len() == 2 * input.len()
++        invariant forall |j in 0..i| output[j] == encoded(input, j, case)
++        decreases output.len() - i
+     {
+-        output[2 * i] = digits[(input[i] >> 4) as usize];
+-        output[2 * i + 1] = digits[(input[i] & 15) as usize];
++        output[i] = encoded_digit(&input, i, case);
+         i += 1;
+     }
+     true
+@@ -38,6 +51,9 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Option<DecodeError> {
+     let mut i: usize = 0;
+     while i < output.len()
+         invariant i <= output.len() && input.len() == 2 * output.len()
++        invariant forall |j in 0..i| output[j] == 16 * value(input[2 * j]) + value(input[2 * j + 1])
++        invariant first_error(input, 0, input.len()) == first_error(input, 2 * i, input.len() - 2 * i)
++        invariant forall |j in i..output.len()| output[j] == old(output)[j]
+         decreases output.len() - i
+     {
+         let at = 2 * i;
+@@ -47,13 +63,18 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Option<DecodeError> {
+                 return Some(DecodeError { kind: ErrorKind::InvalidDigit, offset: at });
+             }
+         };
++        assert first_error(input, 2 * i, input.len() - 2 * i)
++            == first_error(input, 2 * i + 1, input.len() - 2 * i - 1);
+         let lo = match nibble(input[at + 1]) {
+             Some(n) => n,
+             None => {
+                 return Some(DecodeError { kind: ErrorKind::InvalidDigit, offset: at + 1 });
+             }
+         };
+-        output[i] = (hi << 4) | lo;
++        assert first_error(input, 2 * i + 1, input.len() - 2 * i - 1)
++            == first_error(input, 2 * i + 2, input.len() - 2 * i - 2);
++        // Each digit is at most 15, so this fits exactly in one byte.
++        output[i] = 16 * hi + lo;
+         i += 1;
+     }
+     None
+@@ -110,8 +131,10 @@ fn all_byte_values_and_invalid_digits() {
+         let byte = [i as u8; 1];
+         let mut pair = [0u8; 2];
+         let ok = encode(&byte, &mut pair, LetterCase::Lower);
++        proof { pair_value(byte, pair, LetterCase::Lower); }
+         let mut back = [0u8; 1];
+         let err = decode(&pair, &mut back);
++        proof { round_trip(byte, pair, back, err); }
+         assert ok && err == None && back == byte;
+         let digit = nibble(i as u8);
+         assert (digit != None)
+diff --git a/src/hex.proof.mkt b/src/hex.proof.mkt
+new file mode 100644
+index 0000000..3ec0d67
+--- /dev/null
++++ b/src/hex.proof.mkt
+@@ -0,0 +1,47 @@
++// The alphabet is inverted arithmetically for either case.
++lemma inverse(n: int, c: u8, case: LetterCase)
++    requires 0 <= n <= 15 && c == digit(n, case)
++    ensures value(c) == n
++{
++    if n < 10 {
++        assert 48 <= c <= 57;
++    } else if case == LetterCase::Upper {
++        assert 65 <= c <= 70;
++    } else {
++        assert 97 <= c <= 102;
++    }
++}
++
++lemma pair_value(input: Seq<u8>, pair: Seq<u8>, case: LetterCase)
++    requires input.len() == 1 && pair.len() == 2
++    requires forall |i in 0..2| pair[i] == encoded(input, i, case)
++    ensures first_error(pair, 0, 2) == 2
++    ensures 16 * value(pair[0]) + value(pair[1]) == input[0]
++{
++    let byte = input[0];
++    assert pair[0] == encoded(input, 0, case);
++    assert pair[1] == encoded(input, 1, case);
++    inverse(byte / 16, pair[0], case);
++    inverse(byte % 16, pair[1], case);
++    assert first_error(pair, 1, 1) == 2;
++    assert first_error(pair, 0, 2) == first_error(pair, 1, 1);
++}
++
++lemma round_trip(input: Seq<u8>, pair: Seq<u8>, back: Seq<u8>, error: Option<DecodeError>)
++    requires input.len() == 1 && pair.len() == 2 && back.len() == 1
++    requires first_error(pair, 0, 2) == 2
++    requires 16 * value(pair[0]) + value(pair[1]) == input[0]
++    requires match error {
++        None => true,
++        Some(e) => e.kind == ErrorKind::InvalidDigit && e.offset == first_error(pair, 0, 2),
++    }
++    requires match error {
++        None => true,
++        Some(e) => e.kind == ErrorKind::InvalidDigit ==> e.offset < 2,
++    }
++    requires error == None ==> complete(pair, back, 1)
++    ensures error == None
++    ensures back[0] == input[0]
++{
++    assert error == None;
++}
+diff --git a/src/hex.spec.mkt b/src/hex.spec.mkt
+index 8358ba0..7412667 100644
+--- a/src/hex.spec.mkt
++++ b/src/hex.spec.mkt
+@@ -21,25 +21,72 @@ spec fn digit(n: int, case: LetterCase) -> int {
+     if n < 10 { 48 + n } else if case == LetterCase::Upper { 55 + n } else { 87 + n }
+ }
+
++// At 2*k and 2*k + 1 the source index is k. Even positions take the
++// high nibble, odd positions the low nibble. Together these cover 2*len.
++spec fn encoded(input: Seq<u8>, i: int, case: LetterCase) -> int
++    requires 0 <= i < 2 * input.len()
++{
++    let n = input[i / 2] as int;
++    if i % 2 == 0 { digit(n / 16, case) } else { digit(n % 16, case) }
++}
++
+ /// Write two ASCII hex digits per byte to an exactly sized output slice.
+ pub fn encode(input: &[u8], output: &mut [u8], case: LetterCase) -> bool
+     ensures result == (output.len() == 2 * input.len())
+     ensures !result ==> output == old(output)
+     ensures result
+-        ==> forall |i in 0..input.len()|
+-            output[2 * i] == digit(input[i] as int / 16, case)
+-                && output[2 * i + 1] == digit(input[i] as int % 16, case);
++        ==> forall |j in 0..2 * input.len()| output[j] == encoded(input, j, case);
++
++// Map either ASCII case to a nibble. A negative value marks an invalid digit.
++spec fn value(c: u8) -> int {
++    if 48 <= c && c <= 57 { c - 48 }
++    else if 65 <= c && c <= 70 { c - 55 }
++    else if 97 <= c && c <= 102 { c - 87 }
++    else { -1 }
++}
++
++// Return the first invalid position, or the exclusive end of this span.
++// The decoder consumes two characters per iteration, stopping before it
++// writes the byte if either character is invalid.
++spec fn first_error(input: Seq<u8>, at: int, left: int) -> int
++    requires 0 <= at && 0 <= left && at + left <= input.len()
++    decreases left
++{
++    if left == 0 { at }
++    else if value(input[at]) < 0 { at }
++    else { first_error(input, at + 1, left - 1) }
++}
++
++spec fn complete(input: Seq<u8>, output: Seq<u8>, n: int) -> bool {
++    0 <= n <= output.len() && 2 * n <= input.len()
++        && forall |j in 0..n| output[j] == 16 * value(input[2 * j]) + value(input[2 * j + 1])
++}
+
+ /// Decode ASCII hex, accepting mixed case. None means success. On a bad digit
+ /// only complete preceding pairs have been written, as with Rust hex::decode_to_slice.
+ pub fn decode(input: &[u8], output: &mut [u8]) -> Option<DecodeError>
++    ensures input.len() == 2 * output.len() ==> match result {
++        None => first_error(input, 0, input.len()) == input.len(),
++        Some(e) => e.kind == ErrorKind::InvalidDigit && e.offset == first_error(input, 0, input.len()),
++    }
++    ensures result == None ==> complete(input, output, output.len())
+     ensures result == None ==> input.len() == 2 * output.len()
+     ensures match result {
+         Some(e) => if e.kind == ErrorKind::InvalidDigit {
+-            e.offset < input.len()
++            e.offset < input.len() && complete(input, output, e.offset / 2)
+                 && forall |i in e.offset / 2..output.len()| output[i] == old(output)[i]
+         } else {
+             e.offset == input.len() && output == old(output)
+         },
+         None => true,
+-    };
++    }
++    ensures input.len() % 2 != 0 ==> result == Some(DecodeError { kind: ErrorKind::OddLength, offset: input.len() as usize })
++    ensures input.len() % 2 == 0 && input.len() / 2 != output.len()
++        ==> result == Some(DecodeError { kind: ErrorKind::OutputLength, offset: input.len() as usize })
++    ensures input.len() != 2 * output.len() ==> output == old(output)
++    ensures input.len() == 0 && output.len() == 0 ==> result == None;
++
++example encode([255], [0, 0] => [70, 70], LetterCase::Upper) == true;
++example encode([255], [9] => [9], LetterCase::Lower) != true;
++example decode(b"A", [9] => [9]) == Some(DecodeError { kind: ErrorKind::OddLength, offset: 1 });
++example decode(b"ff", [] => []) != None;

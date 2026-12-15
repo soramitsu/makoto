@@ -1,10 +1,11 @@
 diff --git a/src/chain_id.mkt b/src/chain_id.mkt
-index 7dacf31..6f878e4 100644
+index 7dacf31..a1f01ca 100644
 --- a/src/chain_id.mkt
 +++ b/src/chain_id.mkt
-@@ -1,49 +1,102 @@
+@@ -1,49 +1,103 @@
 -use payload::Layout;
 +fn accepted(data: &[u8], start: usize, end: usize) -> bool
++    ensures result == valid_label(data, start as int, end as int)
 +    ensures result ==> start < end && end <= data.len() && end - start <= 128
 +{
 +    chain_label::valid(&data, start, end)
@@ -134,10 +135,10 @@ index 7dacf31..6f878e4 100644
 
  #[test]
 diff --git a/src/chain_id.spec.mkt b/src/chain_id.spec.mkt
-index b24d230..ae58626 100644
+index b24d230..0fb7590 100644
 --- a/src/chain_id.spec.mkt
 +++ b/src/chain_id.spec.mkt
-@@ -5,12 +5,21 @@ pub struct Label {
+@@ -5,24 +5,65 @@ pub struct Label {
      pub end: usize,
  }
 
@@ -161,9 +162,54 @@ index b24d230..ae58626 100644
 +            text == at + 4 && data[at] == 130 && data[at + 1] == 1
 +                && data[at + 2] == 128 && data[at + 3] == 1
 +        })
++}
++
++// The compact prefixes count the label bytes, excluding themselves.
++spec fn width(n: int) -> int {
++    if n < 127 { 2 } else if n == 127 { 3 } else { 4 }
++}
++
++spec fn label_byte(c: u8, inside: bool) -> bool {
++    48 <= c <= 57 || 65 <= c <= 90 || 97 <= c <= 122
++        || (inside && (c == 46 || c == 95 || c == 58 || c == 45))
++}
++
++spec fn valid_label(data: Seq<u8>, start: int, end: int) -> bool {
++    0 <= start < end <= data.len() && end - start <= 128
++        && forall |i in start..end| label_byte(data[i], start < i && i + 1 < end)
  }
 
  /// Decode exactly one compact ChainId in data[start..end].
+ pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Label>
++    ensures end > data.len() || end - start < 3 ==> result == None
++    ensures 3 <= end - start <= 128 && end <= data.len()
++        && (data[start] != end - start - 1 || data[start + 1] != end - start - 2) ==> result == None
++    ensures 3 <= end - start <= 128 && result != None ==> result == Some(Label { start: (start + 2) as% usize, end: end })
++    ensures 3 <= end - start <= 128 && end <= data.len()
++        && data[start] == end - start - 1 && data[start + 1] == end - start - 2 ==>
++        (result != None) == valid_label(data, start + 2, end as int)
++    ensures end - start == 130 && result != None ==> result == Some(Label { start: (start + 3) as% usize, end: end })
++    ensures end - start == 130 && end <= data.len()
++        && data[start] == 128 && data[start + 1] == 1 && data[start + 2] == 127 ==>
++        (result != None) == valid_label(data, start + 3, end as int)
++    ensures end - start == 132 && result != None ==> result == Some(Label { start: (start + 4) as% usize, end: end })
++    ensures end - start == 132 && end <= data.len()
++        && data[start] == 130 && data[start + 1] == 1 && data[start + 2] == 128 && data[start + 3] == 1 ==>
++        (result != None) == valid_label(data, start + 4, end as int)
+     ensures match result {
+-        Some(s) => s.end == end && record(data, start as int, s.start as int, end as int),
++        Some(s) => s.end == end && valid_label(data, s.start as int, end as int) && record(data, start as int, s.start as int, end as int),
+         None => true,
+     };
+
+ /// Encode an exact ASCII chain label and return the exclusive end.
+ /// Invalid labels or insufficient space leave the destination unchanged.
+ pub fn encode(out: &mut [u8], at: usize, label: &[u8]) -> Option<usize>
++    ensures (result != None) == (valid_label(label, 0, label.len()) && at + width(label.len()) + label.len() <= out.len())
++    ensures result != None ==> result == Some((at + width(label.len()) + label.len()) as% usize)
+     ensures match result {
+         Some(n) => payload::wrote(old(out), out, at as int, n as int)
+             && n >= label.len()
 diff --git a/src/peer_id.mkt b/src/peer_id.mkt
 index 4ea0a85..56d65f3 100644
 --- a/src/peer_id.mkt

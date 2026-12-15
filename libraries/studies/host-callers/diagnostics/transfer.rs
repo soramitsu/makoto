@@ -250,6 +250,167 @@ fn main() {
         }
     }
     println!("{amounts} compact amounts matched, including unrepresentable scales and redundant sign bytes");
+    // Probe every encoded magnitude width, including the empty zero and
+    // the first value too wide for the signed 512-bit domain. Offset the
+    // record and leave a sentinel after the span to catch misplaced reads.
+    let mut widths = 0;
+    for width in 0usize..=65 {
+        let mut data = vec![0xde, 0xad, (4 + width) as u8];
+        data.extend_from_slice(&(width as u32).to_le_bytes());
+        data.extend(vec![127; width]);
+        data.extend_from_slice(&[4, 0, 0, 0, 0]);
+        let end = data.len();
+        data.push(0xab);
+        // Corrupt each framing and length byte separately, including
+        // every high byte of the four-byte magnitude count and scale.
+        for index in [
+            None,
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(end - 5),
+            Some(end - 3),
+            Some(end - 2),
+            Some(end - 1),
+        ] {
+            let mut input = data.clone();
+            if let Some(i) = index {
+                input[i] ^= 1;
+            }
+            let run = interpreter
+                .run_function(
+                    amount,
+                    &[bytes(&input), span(2, end)],
+                    &[],
+                    &mut std::io::sink(),
+                )
+                .unwrap();
+            assert!(
+                checked(&run),
+                "width {width}, edit {index:?}: {:?}",
+                run.violations.first()
+            );
+            let expected = if width <= 64 && index.is_none() {
+                let mut m = [0u8; 64];
+                m[..width].fill(127);
+                some(Value::Struct(
+                    quantity_ty,
+                    vec![bytes(&m), Value::Int(0, IntTy::U32)],
+                ))
+            } else {
+                Value::Option(None)
+            };
+            assert_eq!(
+                run.outcome,
+                Outcome::Returned(expected),
+                "width {width}, edit {index:?}"
+            );
+            held += run.stats.held;
+            widths += 1;
+        }
+    }
+    assert_eq!(widths, 660);
+    println!("{widths} quantity width and framing cases matched");
+
+    let field = function("field");
+    let variant = function("variant");
+    let reader_ty = ty("compact_record::Reader");
+    let reader = |at, end, ok| Value::Struct(reader_ty, vec![size(at), size(end), Value::Bool(ok)]);
+    let mut fields = 0;
+    let mut variants = 0;
+    // The short and general paths meet at the 127/128 boundary. Test
+    // every one-byte length and several multi-byte encodings on both
+    // sides of the boundary with and without a trailing byte.
+    for n in (0usize..=129).chain([255, 256]) {
+        let mut data = vec![0xde, 0xad];
+        if n < 128 {
+            data.push(n as u8);
+        } else {
+            data.push(128 | (n as u8 & 127));
+            data.push((n >> 7) as u8);
+        }
+        let body = data.len();
+        data.resize(body + n, 0x55);
+        let end = data.len();
+        data.push(0xab);
+        for limit in [end - 1, end, end + 1] {
+            let run = interpreter
+                .run_function(
+                    field,
+                    &[bytes(&data), reader(2, limit, true)],
+                    &[],
+                    &mut std::io::sink(),
+                )
+                .unwrap();
+            assert!(
+                checked(&run),
+                "field {n}, limit {limit}: {:?}",
+                run.violations.first()
+            );
+            let (expected, after) = if limit >= end {
+                (span(body, end), reader(end, limit, true))
+            } else {
+                (span(0, 0), reader(2, limit, false))
+            };
+            assert_eq!(
+                run.outcome,
+                Outcome::Returned(expected),
+                "field {n}, limit {limit}"
+            );
+            assert_eq!(run.referents[1], Some(after), "field {n}, limit {limit}");
+            held += run.stats.held;
+            fields += 1;
+        }
+        for tag in [0u32, 0xab12_34cd, u32::MAX] {
+            let mut input = vec![0xde, 0xad];
+            input.extend_from_slice(&tag.to_le_bytes());
+            input.extend_from_slice(&data[2..]);
+            for (limit, wanted) in [
+                (end + 3, tag),
+                (end + 4, tag),
+                (end + 5, tag),
+                (end + 4, tag ^ 1),
+                (end + 4, tag ^ 256),
+                (end + 4, tag ^ 65536),
+                (end + 4, tag ^ 16777216),
+            ] {
+                let run = interpreter
+                    .run_function(
+                        variant,
+                        &[
+                            bytes(&input),
+                            span(2, limit),
+                            Value::Int(wanted.into(), IntTy::U32),
+                        ],
+                        &[],
+                        &mut std::io::sink(),
+                    )
+                    .unwrap();
+                assert!(
+                    checked(&run),
+                    "variant {n}, {tag}, {wanted}, {limit}: {:?}",
+                    run.violations.first()
+                );
+                let answer = if wanted == tag && limit == end + 4 {
+                    some(span(body + 4, end + 4))
+                } else {
+                    Value::Option(None)
+                };
+                assert_eq!(
+                    run.outcome,
+                    Outcome::Returned(answer),
+                    "variant {n}, {tag}, {wanted}, {limit}"
+                );
+                held += run.stats.held;
+                variants += 1;
+            }
+        }
+    }
+    assert_eq!((fields, variants), (396, 2772));
+    println!("{fields} compact fields and {variants} enum tags matched, including cursor state, truncations and trailers");
+
     let valid = function("valid_definition");
     let mut accepted = 0;
     for version in 0u8..=255 {

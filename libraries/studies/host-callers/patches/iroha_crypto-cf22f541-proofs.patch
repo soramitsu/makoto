@@ -23,10 +23,30 @@ index 3509d06..a7faa44 100644
 +example verify([0u8; 48], [0u8; 96]) == false;
 +example verify([192u8; 48], [0u8; 96]) != true;
 diff --git a/src/iroha_hash.mkt b/src/iroha_hash.mkt
-index a8a37c2..876561d 100644
+index a8a37c2..1d57176 100644
 --- a/src/iroha_hash.mkt
 +++ b/src/iroha_hash.mkt
-@@ -105,14 +105,8 @@ pub fn hash_range(bytes: &[u8], offset: usize, length: usize) -> Option<[u8; 32]
+@@ -1,3 +1,10 @@
++// Preserve the upper seven bits, then append the Iroha marker bit.
++fn mark(byte: u8) -> u8
++    ensures result % 2 == 1 && result / 2 == byte / 2
++{
++    (byte / 2) * 2 + 1
++}
++
+ pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
+     hash_prefix(&bytes, bytes.len())
+ }
+@@ -6,7 +13,7 @@ pub fn hash_prefix(bytes: &[u8], used: usize) -> [u8; 32] {
+     let mut value = [0u8; 32];
+     let ok = blake2::blake2b_prefix(&bytes, used, &mut value);
+     assert ok;
+-    value[31] |= 1;
++    value[31] = mark(value[31]);
+     value
+ }
+
+@@ -105,16 +112,10 @@ pub fn hash_range(bytes: &[u8], offset: usize, length: usize) -> Option<[u8; 32]
          return Some(hash_prefix(&bytes, length));
      }
      let mut stream = blake2::start();
@@ -41,14 +61,26 @@ index a8a37c2..876561d 100644
 +    let ok = blake2::update(&mut stream, &bytes, offset, offset + length);
 +    assert ok;
      let mut digest = blake2::finish(&stream);
-     digest[31] |= 1;
+-    digest[31] |= 1;
++    digest[31] = mark(digest[31]);
      Some(digest)
+ }
+ #[test]
 diff --git a/src/iroha_hash.spec.mkt b/src/iroha_hash.spec.mkt
-index e41c70e..37afd8c 100644
+index e41c70e..ab18ab9 100644
 --- a/src/iroha_hash.spec.mkt
 +++ b/src/iroha_hash.spec.mkt
-@@ -6,4 +6,11 @@ pub fn hash_prefix(bytes: &[u8], used: usize) -> [u8; 32]
-     requires used <= bytes.len();
+@@ -1,9 +1,32 @@
+ /// Iroha Hash::new over the supplied bytes. The final digest byte carries the nonzero marker.
+-pub fn hash_bytes(bytes: &[u8]) -> [u8; 32];
++pub fn hash_bytes(bytes: &[u8]) -> [u8; 32]
++    ensures result[31] % 2 == 1;
+
+ /// Marked digest of the first used bytes.
+ pub fn hash_prefix(bytes: &[u8], used: usize) -> [u8; 32]
+-    requires used <= bytes.len();
++    requires used <= bytes.len()
++    ensures result[31] % 2 == 1;
 
  /// Hash exactly length initialized bytes starting at offset, preserving the Iroha nonzero marker.
 -pub fn hash_range(bytes: &[u8], offset: usize, length: usize) -> Option<[u8; 32]>;
@@ -56,10 +88,24 @@ index e41c70e..37afd8c 100644
 +    ensures match result {
 +        Some(digest) => offset + length <= bytes.len(),
 +        None => offset + length > bytes.len(),
-+    };
++    }
++    ensures match result { Some(digest) => digest[31] % 2 == 1, None => true };
 +
 +example hash_range(b"abc", 2, 2) == None;
 +example hash_range(b"abc", 4, 0) != Some([0u8; 32]);
++
++// BLAKE2b-256 of "abc" ends in 0x19. Toggling bit zero makes
++// this a well-formed digest without the required Iroha marker.
++const ABC: [u8; 32] = [
++    0xbd, 0xdd, 0x81, 0x3c, 0x63, 0x42, 0x39, 0x72,
++    0x31, 0x71, 0xef, 0x3f, 0xee, 0x98, 0x57, 0x9b,
++    0x94, 0x96, 0x4e, 0x3b, 0xb1, 0xcb, 0x3e, 0x42,
++    0x72, 0x62, 0xc8, 0xc0, 0x68, 0xd5, 0x23, 0x19,
++];
++example hash_bytes(b"abc") == ABC;
++example hash_bytes(b"abc") != ABC.update(31, 0x18);
++example hash_prefix(b"abc!", 3) == ABC;
++example hash_prefix(b"abc!", 3) != ABC.update(31, 0x18);
 diff --git a/src/iroha_merkle.mkt b/src/iroha_merkle.mkt
 index 0f437b2..be2d073 100644
 --- a/src/iroha_merkle.mkt

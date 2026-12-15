@@ -224,7 +224,7 @@ fn main() {
     let (mut program, peer) = probe::load();
     assert!(peer);
     let selected = ["chacha20", "poly1305", "argon2id"];
-    let vm = probe::run_examples(&mut program, &selected, (5, 10));
+    let vm = probe::run_examples(&mut program, &selected, (5, 14));
     let mut probe = Probe {
         vm: &vm,
         calls: 0,

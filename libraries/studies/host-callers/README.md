@@ -16,12 +16,12 @@ The client and peer also use the trial [version](patches/iroha_version-17daf437-
 the trial [Bech32](patches/bech32-41aa96fd-proofs.patch),
 [secp256k1](patches/k256-28824dd1-proofs.patch), [SM2](patches/sm2-95e92414-proofs.patch)
 and [SM3](patches/sm3-20a3d1b6-proofs.patch) modules. The client adds
-[HTTP](patches/http-9049e8e0-proofs.patch) and [httparse](patches/httparse-c0510570-proofs.patch).
-Both callers include [hex](patches/hex-843b01fb-proofs.patch),
-[Iroha hashing and SM4](patches/iroha_crypto-cf22f541-proofs.patch),
+[HTTP](../../patches/http-9049e8e0-proofs.patch) and [httparse](patches/httparse-c0510570-proofs.patch).
+Both callers include [hex](../../patches/hex-843b01fb-proofs.patch),
+[SM4](../../patches/sm4-e7db59fb-proofs.patch), [Iroha hashing and SM4 modes](patches/iroha_crypto-cf22f541-proofs.patch),
 [Keccak](patches/keccak-04772bf5-proofs.patch) and [SHA-3](patches/sha3-69bbd96b-proofs.patch).
 The peer adds [Argon2id](patches/argon2-7f5e2df5-proofs.patch),
-[ChaCha20](patches/chacha20-5431c741-proofs.patch), [Poly1305](patches/poly1305-c1d11aca-proofs.patch),
+[ChaCha20](../../patches/chacha20-5431c741-proofs.patch), [Poly1305](patches/poly1305-c1d11aca-proofs.patch),
 [ChaCha20-Poly1305](patches/chacha20poly1305-9f493ce9-proofs.patch),
 [X25519](patches/x25519_dalek-3c747e6c-proofs.patch),
 [polynomial encoding](patches/module_lattice-a61216cd-proofs.patch),

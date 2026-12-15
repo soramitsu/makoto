@@ -33,15 +33,26 @@ CASES = {
     "ed25519": (97, 10),
     "subtle": (66, 14),
     "itoa": (420, 10),
+    "hex": (226, 7),
+    "http": (189, 14),
+    "chacha20": (322, 8),
+    "sm4": (284, 6),
 }
 # These dependencies keep the 0.1 API, manifest and proof interpretation.
-LEGACY = {"sha1", "base64", "num_bigint", "simdutf8", "arrayvec", "ctr", "ed25519", "subtle", "itoa"}
+LEGACY = {
+    "sha1", "base64", "num_bigint", "simdutf8", "arrayvec", "ctr", "ed25519", "subtle", "itoa",
+    "hex", "http", "chacha20", "sm4",
+}
 BOUNDS_CONTROLS = {
     "arrayvec": "arrayvec::try_extend_from_slice#s36.bounds.1",
     "ctr": "ctr32_be::block_at#s24.bounds.1",
     "ed25519": "ed25519::split#s6.bounds.1",
     "subtle": "subtle::equal_range#s28.bounds.1",
     "itoa": "itoa::unsigned#s16.bounds.1",
+    "hex": "hex::decode#s24.bounds.1",
+    "http": "http_field::normalize_name#s23.bounds.1",
+    "chacha20": "chacha20::xor_prefix#s39.bounds.1",
+    "sm4": "sm4_block::schedule#s37.bounds.1",
 }
 # Pure libraries must stay pure even if a policy file is added to a patch.
 CAPABILITIES = {

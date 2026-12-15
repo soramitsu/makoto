@@ -1,9 +1,12 @@
 diff --git a/src/httparse.mkt b/src/httparse.mkt
-index 6316698..c4b4ba4 100644
+index 6316698..73e9363 100644
 --- a/src/httparse.mkt
 +++ b/src/httparse.mkt
-@@ -1,7 +1,10 @@
- fn lower(b: u8) -> u8 {
+@@ -1,7 +1,12 @@
+-fn lower(b: u8) -> u8 {
++fn lower(b: u8) -> u8
++    ensures result == (if 65 <= b <= 90 { b + 32 } else { b as int })
++{
      if b >= 65 && b <= 90 { b + 32 } else { b }
  }
 -fn equals(data: &[u8], at: usize, end: usize, s: &[u8]) -> bool {
@@ -14,7 +17,7 @@ index 6316698..c4b4ba4 100644
      if end - at != s.len() {
          return false;
      }
-@@ -16,13 +19,18 @@ fn equals(data: &[u8], at: usize, end: usize, s: &[u8]) -> bool {
+@@ -16,13 +21,18 @@ fn equals(data: &[u8], at: usize, end: usize, s: &[u8]) -> bool {
      }
      true
  }
@@ -35,15 +38,19 @@ index 6316698..c4b4ba4 100644
      if at >= end {
          return None;
      }
-@@ -50,6 +58,7 @@ pub fn header_end(data: &[u8], start: usize, used: usize) -> Option<usize> {
+@@ -50,18 +60,28 @@ pub fn header_end(data: &[u8], start: usize, used: usize) -> Option<usize> {
      }
      let mut i = start;
      while i <= used - 4
-+        invariant start <= i
++        invariant start <= i <= used
++        invariant delimiter(data, start as int, used - start) == delimiter(data, i as int, used - i)
          decreases used - i
      {
          if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
-@@ -59,9 +68,16 @@ pub fn header_end(data: &[u8], start: usize, used: usize) -> Option<usize> {
+             return Some(i + 4);
+         }
++        proof { delimiter_step(data, i as int, used - i); }
+         i += 1;
      }
      None
  }
@@ -61,11 +68,15 @@ index 6316698..c4b4ba4 100644
          decreases end - i
      {
          let b = data[i];
-@@ -124,6 +140,12 @@ pub fn response(data: &[u8], used: usize) -> Option<Response> {
+@@ -124,6 +144,16 @@ pub fn response(data: &[u8], used: usize) -> Option<Response> {
      let mut ce: usize = 0;
      let mut fields: usize = 0;
      while pos < end - 2
 +        invariant 15 <= pos <= end
++        // Shortest framing fields include the colon, value and CRLF.
++        // Content-Length:0 needs 18 bytes, Transfer-Encoding:chunked needs 27.
++        invariant has_length ==> pos >= 15 + 18
++        invariant chunked ==> pos >= 15 + 27 && data[7] == 49
 +        invariant fields <= 128
 +        invariant cs == 0 ==> ce == 0
 +        invariant cs != 0 ==> cs < ce
@@ -74,7 +85,7 @@ index 6316698..c4b4ba4 100644
          decreases end - pos
      {
          if fields == 128 {
-@@ -138,6 +160,7 @@ pub fn response(data: &[u8], used: usize) -> Option<Response> {
+@@ -138,6 +168,7 @@ pub fn response(data: &[u8], used: usize) -> Option<Response> {
          };
          let mut colon = pos;
          while colon < next && http_field::name_byte(data[colon]) != None
@@ -82,7 +93,7 @@ index 6316698..c4b4ba4 100644
              decreases next - colon
          {
              colon += 1;
-@@ -148,11 +171,13 @@ pub fn response(data: &[u8], used: usize) -> Option<Response> {
+@@ -148,11 +179,13 @@ pub fn response(data: &[u8], used: usize) -> Option<Response> {
          let mut start = colon + 1;
          let mut stop = next;
          while start < stop && ows(data[start])
@@ -96,10 +107,31 @@ index 6316698..c4b4ba4 100644
              decreases stop - start
          {
              stop -= 1;
-@@ -237,6 +262,23 @@ pub fn chunk_size(data: &[u8], used: usize) -> Option<u64> {
+@@ -230,6 +263,18 @@ fn fixed_responses() {
+     assert too_large == None;
+ }
+
++fn hex_digit(b: u8) -> Option<u64>
++    ensures match result {
++        Some(n) => n == hex_value(b) && n <= 15,
++        None => hex_value(b) == -1,
++    }
++{
++    let c = lower(b);
++    if digit(c) { Some((c - 48) as u64) }
++    else if c >= 97 && c <= 102 { Some((c - 87) as u64) }
++    else { None }
++}
++
+ pub fn chunk_size(data: &[u8], used: usize) -> Option<u64> {
+     if used == 0 || used > 16 || used > data.len() {
+         return None;
+@@ -237,16 +282,32 @@ pub fn chunk_size(data: &[u8], used: usize) -> Option<u64> {
      let mut n: u64 = 0;
      let mut i: usize = 0;
      while i < used
++        invariant i <= used
++        invariant hex_tail(data, 0, used as int, 0) == hex_tail(data, i as int, used - i, n as int)
 +        // After i digits the accumulator fits in 4 * i bits.
 +        invariant i <= 0 ==> n <= 0
 +        invariant i <= 1 ==> n <= 15
@@ -119,17 +151,57 @@ index 6316698..c4b4ba4 100644
 +        invariant i <= 15 ==> n <= 1152921504606846975
          decreases used - i
      {
-         let c = lower(data[i]);
+-        let c = lower(data[i]);
+-        if digit(c) {
+-            n = n * 16 + (c - 48) as u64;
+-        } else if c >= 97 && c <= 102 {
+-            n = n * 16 + (c - 87) as u64;
+-        } else {
+-            return None;
+-        }
++        let d = match hex_digit(data[i]) {
++            Some(v) => v,
++            None => { return None; }
++        };
++        n = n * 16 + d;
+         i += 1;
+     }
+     Some(n)
+diff --git a/src/httparse.proof.mkt b/src/httparse.proof.mkt
+new file mode 100644
+index 0000000..916140d
+--- /dev/null
++++ b/src/httparse.proof.mkt
+@@ -0,0 +1,5 @@
++lemma delimiter_step(data: Seq<u8>, at: int, left: int)
++    requires 0 <= at && 4 <= left && at + left <= data.len()
++    requires !(data[at] == 13 && data[at + 1] == 10 && data[at + 2] == 13 && data[at + 3] == 10)
++    ensures delimiter(data, at, left) == delimiter(data, at + 1, left - 1)
++{}
 diff --git a/src/httparse.spec.mkt b/src/httparse.spec.mkt
-index 20479e0..42a8ed3 100644
+index 20479e0..bd4320d 100644
 --- a/src/httparse.spec.mkt
 +++ b/src/httparse.spec.mkt
-@@ -9,9 +9,37 @@ pub struct Response {
+@@ -8,10 +8,78 @@ pub struct Response {
+     pub content_type_start: usize,
      pub content_type_end: usize,
  }
++spec fn delimiter(data: Seq<u8>, at: int, left: int) -> int
++    requires 0 <= at && 0 <= left && at + left <= data.len()
++    decreases left
++{
++    if left < 4 { 0 }
++    else if data[at] == 13 && data[at + 1] == 10 && data[at + 2] == 13 && data[at + 3] == 10 { at + 4 }
++    else { delimiter(data, at + 1, left - 1) }
++}
++
  /// End of the first complete header section, including its terminating empty line.
 -pub fn header_end(data: &[u8], start: usize, used: usize) -> Option<usize>;
 +pub fn header_end(data: &[u8], start: usize, used: usize) -> Option<usize>
++    ensures start <= used && used <= data.len() ==> match result {
++        Some(end) => end == delimiter(data, start as int, used - start),
++        None => delimiter(data, start as int, used - start) == 0,
++    }
 +    ensures match result {
 +        Some(i) => start + 4 <= i <= used && used <= data.len()
 +            && data[i - 4] == 13 && data[i - 3] == 10
@@ -139,6 +211,12 @@ index 20479e0..42a8ed3 100644
  /// Parse a bounded HTTP/1.0 or HTTP/1.1 response, with unambiguous framing.
 -pub fn response(data: &[u8], used: usize) -> Option<Response>;
 +pub fn response(data: &[u8], used: usize) -> Option<Response>
++    ensures used < 35 ==> result == None
++    ensures match result {
++        Some(h) => h.header_bytes >= 35 && used <= data.len() && used >= 35
++            && (h.chunked ==> h.header_bytes >= 44 && data[7] == 49),
++        None => true,
++    }
 +    ensures match result {
 +        Some(h) => 100 <= h.status <= 599 && 17 <= h.header_bytes <= used
 +            && used <= data.len() && (!h.chunked || h.content_length == 0)
@@ -147,10 +225,31 @@ index 20479e0..42a8ed3 100644
 +                    && h.content_type_end <= h.header_bytes - 2)),
 +        None => true,
 +    };
++
++spec fn hex_value(b: u8) -> int {
++    let c = if 65 <= b <= 90 { b + 32 } else { b as int };
++    if 48 <= c <= 57 { c - 48 }
++    else if 97 <= c <= 102 { c - 87 }
++    else { -1 }
++}
++
++spec fn hex_tail(data: Seq<u8>, at: int, left: int, n: int) -> int
++    requires 0 <= at && 0 <= left && at + left <= data.len()
++    decreases left
++{
++    if left == 0 { n } else {
++        let d = hex_value(data[at]);
++        if d < 0 { -1 } else { hex_tail(data, at + 1, left - 1, 16 * n + d) }
++    }
++}
 
  /// Read one unsigned hexadecimal chunk length. The observer accepts unextended chunks.
 -pub fn chunk_size(data: &[u8], used: usize) -> Option<u64>;
 +pub fn chunk_size(data: &[u8], used: usize) -> Option<u64>
++    ensures 1 <= used <= 16 && used <= data.len() ==> match result {
++        Some(n) => n == hex_tail(data, 0, used as int, 0),
++        None => hex_tail(data, 0, used as int, 0) == -1,
++    }
 +    ensures result != None ==> 1 <= used <= 16 && used <= data.len();
 +
 +example header_end(b"x\r\n\r\ny", 1, 6) == Some(5usize);
