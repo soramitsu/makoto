@@ -1,0 +1,384 @@
+diff --git a/README.md b/README.md
+index b192a9eedf62d7bfc8fa3ff638548edaca561619..510d9076f80a061101992471fac94bd935f7840c 100644
+--- a/README.md
++++ b/README.md
+@@ -6,6 +6,15 @@ A Kamotsu library implementing the 128-bit SM4 block cipher from GB/T 32907. It
+
+ ## Verification
+
++The contracts state every result through a specification that mirrors the
++table scan, tau, the linear transformations and the round structure, and the
++GB/T 32907-2016 appendix A example 1 round keys, ciphertext and decryption are
++proved examples. `kamotsu check` proves every obligation. In `kamotsu test`
++the round-key example of `schedule` is not decided: evaluating its contract
++(`round_key(key, i)` for each of the 32 keys, 528 schedule rounds in all)
++exceeds the interpreter's 2,000,000-step budget for an example, so that run
++reports one failure while the checked native build agrees on all six.
++
+ Run the published GM/T 0002-2012 single-block vector and the reference comparison with the Kamotsu toolchain on your path.
+
+ ```sh
+diff --git a/src/sm4_block.mkt b/src/sm4_block.mkt
+index aa43f7e862672a4a74506904df290e9dce15ea32..121bcbd6454cfe5840bddceb1d591ea77abd40f3 100644
+--- a/src/sm4_block.mkt
++++ b/src/sm4_block.mkt
+@@ -1,5 +1,6 @@
+ fn read_word(bytes: &[u8; 16], offset: usize) -> u32
+     requires offset <= 12
++    ensures result == word_at(bytes, offset as int)
+ {
+     ((bytes[offset] as u32) << 24)
+         | ((bytes[offset + 1] as u32) << 16)
+@@ -9,12 +10,15 @@ fn read_word(bytes: &[u8; 16], offset: usize) -> u32
+
+ // Scan in public row order. The mask selects a row without using a secret as
+ // a table index. The selected byte is extracted from that word in a register.
+-fn substitute(byte: u8) -> u8 {
++fn substitute(byte: u8) -> u8
++    ensures result == sbox(byte)
++{
+     let wanted = (byte as u32) >> 3;
+     let shift = ((byte as u32) & 7) * 8;
+     let mut packed = 0u64;
+     let mut row: usize = 0;
+     while row < 32
++        invariant row <= 32 && packed == scanned(byte, row as int)
+         decreases 32 - row
+     {
+         let equal = (((row as u32) ^ wanted) -% 1) >> 31;
+@@ -25,7 +29,9 @@ fn substitute(byte: u8) -> u8 {
+     (packed >> shift) as% u8
+ }
+
+-fn tau(word: u32) -> u32 {
++fn tau(word: u32) -> u32
++    ensures result == substituted(word)
++{
+     ((substitute((word >> 24) as u8) as u32) << 24)
+         | ((substitute((word >> 16) as% u8) as u32) << 16)
+         | ((substitute((word >> 8) as% u8) as u32) << 8)
+@@ -34,6 +40,7 @@ fn tau(word: u32) -> u32 {
+
+ fn rotate(word: u32, bits: u32) -> u32
+     requires bits > 0 && bits < 32
++    ensures result == rotl(word, bits)
+ {
+     (word <<% bits) | (word >> (32 - bits))
+ }
+@@ -41,6 +48,7 @@ fn rotate(word: u32, bits: u32) -> u32
+ // CK[i][j] = 7 * (4*i+j) mod 256, in big-endian byte order.
+ fn round_constant(round: usize) -> u32
+     requires round < 32
++    ensures result == ck(round as int)
+ {
+     let first = (round as u32) * 28;
+     ((first & 255) << 24)
+@@ -57,6 +65,9 @@ pub fn schedule(key: &[u8; 16]) -> [u32; 32] {
+     let mut keys = [0u32; 32];
+     let mut i: usize = 0;
+     while i < 32
++        invariant i <= 32
++        invariant [a, b, c, d] == key_state(key, i as int)
++        invariant forall |j in 0..i| keys[j] == round_key(key, j)
+         decreases 32 - i
+     {
+         let x = tau(b ^ c ^ d ^ round_constant(i));
+@@ -71,18 +82,34 @@ pub fn schedule(key: &[u8; 16]) -> [u32; 32] {
+     keys
+ }
+
+-fn transform(keys: &[u32; 32], block: &[u8; 16], reverse: bool) -> [u8; 16] {
++fn ordered_key(keys: &[u32; 32], i: usize, reverse: bool) -> u32
++    requires i < 32
++    ensures result == pick(keys, reverse, i as int + 1)
++{
++    let round = if reverse { 31 - i } else { i };
++    keys[round]
++}
++
++fn data_mix(a: u32, x: u32) -> u32
++    ensures result == data_round(a, x)
++{
++    a ^ x ^ rotate(x, 2) ^ rotate(x, 10) ^ rotate(x, 18) ^ rotate(x, 24)
++}
++
++fn transform(keys: &[u32; 32], block: &[u8; 16], reverse: bool) -> [u8; 16]
++    ensures result == output(rounds(keys, block, reverse, 32))
++{
+     let mut a = read_word(&block, 0);
+     let mut b = read_word(&block, 4);
+     let mut c = read_word(&block, 8);
+     let mut d = read_word(&block, 12);
+     let mut i: usize = 0;
+     while i < 32
++        invariant i <= 32 && [a, b, c, d] == rounds(keys, block, reverse, i as int)
+         decreases 32 - i
+     {
+-        let round = if reverse { 31 - i } else { i };
+-        let x = tau(b ^ c ^ d ^ keys[round]);
+-        let next = a ^ x ^ rotate(x, 2) ^ rotate(x, 10) ^ rotate(x, 18) ^ rotate(x, 24);
++        let x = tau(b ^ c ^ d ^ ordered_key(&keys, i, reverse));
++        let next = data_mix(a, x);
+         a = b;
+         b = c;
+         c = d;
+@@ -93,6 +120,8 @@ fn transform(keys: &[u32; 32], block: &[u8; 16], reverse: bool) -> [u8; 16] {
+     let mut bytes = [0u8; 16];
+     i = 0;
+     while i < 16
++        invariant i <= 16 && bytes == encoded(words, i as int)
++        invariant words == [d, c, b, a] && [a, b, c, d] == rounds(keys, block, reverse, 32)
+         decreases 16 - i
+     {
+         bytes[i] = (words[i / 4] >> (((3 - i % 4) as u32) * 8)) as% u8;
+diff --git a/src/sm4_block.spec.mkt b/src/sm4_block.spec.mkt
+index 91036d1f3cd36c253b6d76fbeae5ed034b7f8cc0..5f4297e961a3ff27a1fa1f2c9c54d735f87cb234 100644
+--- a/src/sm4_block.spec.mkt
++++ b/src/sm4_block.spec.mkt
+@@ -1,12 +1,3 @@
+-/// Expand a 128-bit SM4 key into the 32 round keys in encryption order.
+-pub fn schedule(key: &[u8; 16]) -> [u32; 32];
+-
+-/// Encipher one 128-bit block using the supplied round keys.
+-pub fn encrypt(keys: &[u32; 32], block: &[u8; 16]) -> [u8; 16];
+-
+-/// Decipher one 128-bit block using the same encryption-order round keys.
+-pub fn decrypt(keys: &[u32; 32], block: &[u8; 16]) -> [u8; 16];
+-
+ // The standard substitution table, packed eight consecutive entries per word.
+ // The least significant byte corresponds to the lowest input.
+ const SBOX_ROWS: [u64; 32] = [
+@@ -43,3 +34,233 @@ const SBOX_ROWS: [u64; 32] = [
+     0x204ddc3aec7df018,
+     0x4839cbd73e5fee79,
+ ];
++
++/// The big-endian word at offset.
++spec fn word_at(bytes: [u8; 16], offset: int) -> u32
++    requires 0 <= offset <= 12
++{
++    ((bytes[offset] as u32) << 24)
++        | ((bytes[offset + 1] as u32) << 16)
++        | ((bytes[offset + 2] as u32) << 8)
++        | (bytes[offset + 3] as u32)
++}
++
++/// The packed table row for byte after scanning the first n rows.
++spec fn scanned(byte: u8, n: int) -> u64
++    requires 0 <= n <= 32
++    decreases n
++{
++    if n == 0 {
++        0u64
++    } else {
++        scanned(byte, n - 1)
++            | (SBOX_ROWS[n - 1]
++                & (0u64 -% ((((((n - 1) as u32) ^ ((byte as u32) >> 3)) -% 1) >> 31) as u64)))
++    }
++}
++
++/// The SM4 S-box.
++pub spec fn sbox(byte: u8) -> u8 {
++    (scanned(byte, 32) >> (((((byte as u32) & 7u32) as int) * 8) as u32)) as% u8
++}
++
++/// The nonlinear transformation tau: the S-box on each byte.
++spec fn substituted(word: u32) -> u32 {
++    ((sbox((word >> 24) as u8) as u32) << 24)
++        | ((sbox((word >> 16) as% u8) as u32) << 16)
++        | ((sbox((word >> 8) as% u8) as u32) << 8)
++        | (sbox(word as% u8) as u32)
++}
++
++spec fn rotl(word: u32, bits: u32) -> u32
++    requires 0 < bits < 32
++{
++    (word <<% bits) | (word >> (32u32 -% bits))
++}
++
++/// CK[round] = 7 (4 round + j) mod 256 for j in 0..4, big-endian.
++spec fn ck(round: int) -> u32
++    requires 0 <= round < 32
++{
++    ((((round * 28) as u32) & 255u32) << 24)
++        | ((((round * 28 + 7) as u32) & 255u32) << 16)
++        | ((((round * 28 + 14) as u32) & 255u32) << 8)
++        | (((round * 28 + 21) as u32) & 255u32)
++}
++
++/// The key-schedule linear transformation L' applied after tau, XORed into a.
++spec fn key_round(a: u32, x: u32) -> u32 {
++    a ^ x ^ rotl(x, 13) ^ rotl(x, 23)
++}
++
++/// The cipher linear transformation L applied after tau, XORed into a.
++spec fn data_round(a: u32, x: u32) -> u32 {
++    a ^ x ^ rotl(x, 2) ^ rotl(x, 10) ^ rotl(x, 18) ^ rotl(x, 24)
++}
++
++/// The key-schedule window (K[n], K[n + 1], K[n + 2], K[n + 3]) after n
++/// rounds; K[0..4] is the key XOR FK and round key i is K[i + 4].
++spec fn key_state(key: [u8; 16], n: int) -> [u32; 4]
++    requires 0 <= n <= 32
++    decreases n
++{
++    if n == 0 {
++        [
++            word_at(key, 0) ^ 0xa3b1bac6,
++            word_at(key, 4) ^ 0x56aa3350,
++            word_at(key, 8) ^ 0x677d9197,
++            word_at(key, 12) ^ 0xb27022dc,
++        ]
++    } else {
++        let s = key_state(key, n - 1);
++        [s[1], s[2], s[3], key_round(s[0], substituted(s[1] ^ s[2] ^ s[3] ^ ck(n - 1)))]
++    }
++}
++
++/// Round key i: the last word of the window after i + 1 rounds.
++spec fn round_key(key: [u8; 16], i: int) -> u32
++    requires 0 <= i < 32
++{
++    key_state(key, i + 1)[3]
++}
++
++/// The round key used in round n (from 1): in order, or reversed for decryption.
++spec fn pick(keys: [u32; 32], reverse: bool, n: int) -> u32
++    requires 1 <= n <= 32
++{
++    if reverse { keys[32 - n] } else { keys[n - 1] }
++}
++
++/// The state (X0, X1, X2, X3) after n rounds.
++spec fn rounds(keys: [u32; 32], block: [u8; 16], reverse: bool, n: int) -> [u32; 4]
++    requires 0 <= n <= 32
++    decreases n
++{
++    if n == 0 {
++        [word_at(block, 0), word_at(block, 4), word_at(block, 8), word_at(block, 12)]
++    } else {
++        let s = rounds(keys, block, reverse, n - 1);
++        let rk = pick(keys, reverse, n);
++        [s[1], s[2], s[3], data_round(s[0], substituted(s[1] ^ s[2] ^ s[3] ^ rk))]
++    }
++}
++
++/// The first n output bytes of the words, big-endian.
++spec fn encoded(words: [u32; 4], n: int) -> [u8; 16]
++    requires 0 <= n <= 16
++    decreases n
++{
++    if n == 0 {
++        [0u8; 16]
++    } else {
++        encoded(words, n - 1).update(
++            n - 1,
++            (words[(n - 1) / 4] >> (((3 - (n - 1) % 4) * 8) as u32)) as% u8
++        )
++    }
++}
++
++/// The output block: the final state in reverse word order.
++spec fn output(s: [u32; 4]) -> [u8; 16] {
++    encoded([s[3], s[2], s[1], s[0]], 16)
++}
++
++/// Expand a 128-bit SM4 key into the 32 round keys in encryption order.
++pub fn schedule(key: &[u8; 16]) -> [u32; 32]
++    ensures forall |i in 0..32| result[i] == round_key(key, i);
++
++/// Encipher one 128-bit block using the supplied round keys.
++pub fn encrypt(keys: &[u32; 32], block: &[u8; 16]) -> [u8; 16]
++    ensures result == output(rounds(keys, block, false, 32));
++
++/// Decipher one 128-bit block using the same encryption-order round keys.
++pub fn decrypt(keys: &[u32; 32], block: &[u8; 16]) -> [u8; 16]
++    ensures result == output(rounds(keys, block, true, 32));
++
++// GB/T 32907-2016 appendix A example 1: the key and the plaintext are both
++// 0123456789abcdeffedcba9876543210.
++spec fn standard_key() -> [u8; 16] {
++    [
++        0x01u8,
++        0x23,
++        0x45,
++        0x67,
++        0x89,
++        0xab,
++        0xcd,
++        0xef,
++        0xfe,
++        0xdc,
++        0xba,
++        0x98,
++        0x76,
++        0x54,
++        0x32,
++        0x10,
++    ]
++}
++
++spec fn standard_keys() -> [u32; 32] {
++    [
++        0xf12186f9u32,
++        0x41662b61,
++        0x5a6ab19a,
++        0x7ba92077,
++        0x367360f4,
++        0x776a0c61,
++        0xb6bb89b3,
++        0x24763151,
++        0xa520307c,
++        0xb7584dbd,
++        0xc30753ed,
++        0x7ee55b57,
++        0x6988608c,
++        0x30d895b7,
++        0x44ba14af,
++        0x104495a1,
++        0xd120b428,
++        0x73b55fa3,
++        0xcc874966,
++        0x92244439,
++        0xe89e641f,
++        0x98ca015a,
++        0xc7159060,
++        0x99e1fd2e,
++        0xb79bd80c,
++        0x1d2115b0,
++        0x0e228aeb,
++        0xf1780c81,
++        0x428d3654,
++        0x62293496,
++        0x01cf72e5,
++        0x9124a012,
++    ]
++}
++
++spec fn standard_ciphertext() -> [u8; 16] {
++    [
++        0x68u8,
++        0x1e,
++        0xdf,
++        0x34,
++        0xd2,
++        0x06,
++        0x96,
++        0x5e,
++        0x86,
++        0xb3,
++        0xe9,
++        0x4f,
++        0x53,
++        0x6e,
++        0x42,
++        0x46,
++    ]
++}
++
++example schedule(standard_key()) == standard_keys();
++example schedule(standard_key()) != [0u32; 32];
++example encrypt(standard_keys(), standard_key()) == standard_ciphertext();
++example encrypt(standard_keys(), standard_key()) != standard_key();
++example decrypt(standard_keys(), standard_ciphertext()) == standard_key();
++example decrypt(standard_keys(), standard_ciphertext()) != standard_ciphertext();
