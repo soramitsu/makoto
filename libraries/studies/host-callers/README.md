@@ -126,8 +126,10 @@ pairs. The strict release check continues to refuse them.
 
 ## Byte libraries and client queries
 
-The callers use the catalog exports of `arrayvec`, `ctr`, `ed25519` and
-`subtle`. They link the trial [GHASH](patches/ghash-4dc5572a-proofs.patch)
+Both callers use the catalog exports of `arrayvec`, `ctr`, `ed25519`,
+`subtle`, `hex` and `sm4`. The client also uses `http` and `itoa`, and the
+peer uses `chacha20`. The [standalone release checks](../../README.md#compatibility-libraries)
+test the same bytes with 0.1 manifests. Both callers link the trial [GHASH](patches/ghash-4dc5572a-proofs.patch)
 and [POLYVAL](patches/polyval-f01e4c27-proofs.patch) sources. Run
 `python3 -B libraries/studies/host-callers/check_field_hashes.py --sanitize`
 on Apple ARM64 to build and independently verify both 0.1 closures and
@@ -150,7 +152,11 @@ cover 18 modules shared by the callers and three specific to each.
 The data model now tracks the lengths of transaction fields, proof
 attachments, block headers and signed payloads. The identifier readers
 check both length fields of a compact chain label and the byte pairs
-of an Ed25519 peer ID.
+of an Ed25519 peer ID. ChainId decoding verifies the three compact
+header layouts and the ASCII label grammar. Encoding requires space for
+both prefixes and the label. The exact result and preservation proofs
+cover all 228 ChainId obligations, including the nine original test
+assertions that were previously open.
 
 In the client, copying a split response requires a valid join, a
 bounded source span and sufficient destination space. A refused copy

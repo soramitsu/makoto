@@ -279,7 +279,8 @@ baselines check ordered IDs and classes across 21 modules each. Both
 include the two keyed readers in the [record baseline](records.json).
 The [controls](controls.py) change one expression at a time, including
 the timestamp digit limit, split point, initial verifier state, nonce
-sentinel, peer key offset, attachment end and signature range. The
+sentinel, ChainId prefix transition, peer key offset, attachment end
+and signature range. The
 three peer edits change two key strides and a fee cursor guard. Each
 must preserve the ordered item inventory and reopen its recorded IDs.
 
@@ -362,7 +363,8 @@ and the first invalid digit. It preserves the suffix from the first
 incomplete pair. Two lemmas in the all-byte test connect the alphabet
 to the inverse nibble calculation and recover the original byte.
 The stream runs include all six SM4 examples and four examples of
-marked digests for complete and prefix inputs. The [source controls](controls.py)
+marked digests for complete and prefix inputs. Clearing the low-bit
+marker reopens the postcondition of `iroha_hash::mark`. The [source controls](controls.py)
 edit one function at a time in a disposable copy. Every original ID in
 that function must replay before the edit. The edited item must keep
 the same ordered inventory and reopen exactly the expected IDs with
