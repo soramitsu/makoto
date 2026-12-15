@@ -3116,14 +3116,51 @@ Independent native verification again accepted all 2,031 store
 certificates. All 29 linked runs and 34 controls passed. The profile
 is unchanged and the release remains at S0.
 
-The next address proof must derive accepted traces for arbitrary table
-calls and establish the provenance of each pointer inside a call. The
-observer cannot distinguish a stale pointer from a new pointer with
-identical bits. Other open families include extraction from validated
-Core and C, ghost erasure and nominal type identities, the outer C
-write and undo callers, the allocator and physical history links.
-Compiler equivalence and independent review remain open. See the
-[scope of the address checks](native-proof-soundness.md#allocation-identities-and-address-reuse).
+**Deriving shared allocation traces on December 15.** Starting with an
+empty table, [the history theorem](../formal/lean/audit/NativeProof/ProvenanceHistory.lean.inc)
+constructs a successful arena replay for any finite sequence of valid
+direct calls within the allocator's bounds. It assumes well-formed
+arguments with distinct logical owners, a bounded initial bucket heap
+and a placement function that supplies aligned, disjoint extents.
+The [slab proof](../formal/lean/audit/NativeProof/ProvenanceSlab.lean.inc)
+discharges the placement contract for 80 slots of 384 bytes.
+The model counts both buffers while growing a bucket. Refused requests
+create no new buffer. Each [release](../formal/lean/audit/NativeProof/ProvenanceBinding.lean.inc)
+matches the original owner, serial, base and extent. All occupied bytes
+return to the empty arena, and retired serials stay unusable.
+
+Strict Lean and `leanchecker` checked 12 new modules in stages, with
+axiom checks on 38 public theorems. [All 36 stopping points](../formal/lean/audit/NativeProof/ProvenanceObserved.lean.inc)
+match the normalized C events. The 35 calls need at most 18 simultaneous
+slots and 384 bytes per request. A budget of 17 slots or a limit of
+383 bytes rejects the full run. [Lean reconstructed](../formal/lean/audit/NativeProof/ProvenanceReads.lean.inc)
+136 key-byte reads in order and checked their owners, offsets and
+expected bytes. The [instrumented C copy](../formal/lean/audit/NativeProof/provenance_observe.c)
+carried serials through assignment, growth and overlapping moves.
+Ordinary and sanitized runs each rejected seven changes at the intended
+operation. These include the retired owner 9 in place of 11 at the
+same address, and the live query 29 in place of stored key 11 on
+call 16. Both keys on call 16 contain the same byte.
+
+Use the two `kvstore_controls.py` exports above for the complete audit.
+The `arena_audit.py` commands now include the instrumented copy. For
+the pointer checks alone, run these commands on either export.
+
+```sh
+python3 -B formal/lean/audit/NativeProof/provenance_capture.py --history DIR
+python3 -B formal/lean/audit/NativeProof/provenance_capture.py --history DIR --sanitize
+```
+
+The frozen native verifier accepted all 2,031 store certificates.
+All 29 linked runs and 34 controls passed. The release remains at S0.
+The next proof must relate each pointer use in the original, untagged
+C to its logical owner throughout a call. The fixture splits the
+64-bit length word into two 32-bit fields. General pointer provenance
+and equivalence of this instrumentation to the original C remain open.
+Other open families include extraction from validated Core and C,
+ghost erasure and nominal type identities, the outer C write and undo
+callers, the allocator and physical history links, compiler equivalence
+and independent review. See the [scope of the ownership proof](native-proof-soundness.md#deriving-allocations-from-direct-table-calls).
 
 The earlier history rerun used the same frozen executable with Lean hidden
 for native coverage and verification. The seven acceptance fixtures,

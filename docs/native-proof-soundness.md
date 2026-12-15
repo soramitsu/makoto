@@ -671,12 +671,66 @@ events are exported.
 
 The [lifetime theorem](../formal/lean/audit/NativeProof/ArenaLifetime.lean.inc)
 rejects an explicitly retired serial even after the address is reused.
-The generated C pointer carries no serial. The observer looks up the
-current allocation by address, so it cannot distinguish a stale pointer
-with the same bits as a new one. The instrumentation and the assignment
-of serials to physical allocations remain trusted. The checks cover
-allocation boundaries, returned snapshots and destruction. They do
-not establish the provenance of every C access inside a call.
+The generated C pointer carries no serial. An observer that looks up the
+current allocation by address cannot distinguish a stale pointer with
+the same bits as a new one.
+
+### Deriving allocations from direct table calls
+
+[The plan](../formal/lean/audit/NativeProof/ProvenancePlan.lean.inc)
+uses the supplied argument descriptors and the results of the verified
+table decisions. It takes no list of successful allocations, physical
+addresses or observed frees. [The growth proof](../formal/lean/audit/NativeProof/ProvenanceGrowth.lean.inc)
+recovers the selected buffer, the granted extent and the displaced
+owner from the projected byte operation. A refusal or an in-place
+edit preserves that buffer. [The call balance](../formal/lean/audit/NativeProof/ProvenanceBalance.lean.inc)
+accounts for old entries, arguments and newly granted storage before
+any releases. Future arguments have names in the input bank but do
+not occupy arena slots yet. The [cleanup sequence](../formal/lean/audit/NativeProof/ProvenanceOwners.lean.inc)
+follows each bucket's live entries before releasing its buffer.
+
+[Ordering](../formal/lean/audit/NativeProof/ProvenanceOrder.lean.inc)
+requires a live owner at each free. [Freshness](../formal/lean/audit/NativeProof/ProvenanceFresh.lean.inc)
+prevents reissuing a logical name after a free. The
+[allocator interface](../formal/lean/audit/NativeProof/ProvenanceBook.lean.inc)
+supplies a base address for each grant. The model generates a new
+serial and saves the entire block under its owner. A free retrieves
+that binding. The [pairing proof](../formal/lean/audit/NativeProof/ProvenanceBinding.lean.inc)
+checks the association in both directions. Reversing two physical
+frees can pass the range checker and still give both owners the wrong
+block.
+
+For valid keys, supplied descriptors with distinct nonempty allocation
+names, a bounded starting bucket heap and sufficient allocator capacity,
+[the history theorem](../formal/lean/audit/NativeProof/ProvenanceHistory.lean.inc)
+derives acceptance from an empty arena. Each grant occupies vacant
+bytes, each release owns the whole extent and cleanup leaves no live
+bytes. No later prefix admits a release or access with a retired
+serial. The placement contract requires a valid aligned range apart
+from the live blocks for every positive request within its bounds.
+[The slab](../formal/lean/audit/NativeProof/ProvenanceSlab.lean.inc)
+meets that contract. It can reuse a slot after a release. The
+[fixture proof](../formal/lean/audit/NativeProof/ProvenanceObserved.lean.inc)
+compares the resulting events with the captured trace only after
+generating them. Its 36 runs include the empty prefix.
+
+The [instrumented replay](../formal/lean/audit/NativeProof/provenance_capture.py)
+uses a temporary C copy with a 32-bit length and a 32-bit allocation
+serial in the original length word. Pointers, capacities and entry
+strides keep their offsets. Struct assignments, `memcpy` and `memmove`
+carry the serial. The [probe](../formal/lean/audit/NativeProof/provenance_observe.c)
+looks up that serial and checks the pointer and extent. For key reads
+it also checks the expected operand and byte offset. Lean independently
+[reconstructs all 136 reads](../formal/lean/audit/NativeProof/ProvenanceReads.lean.inc)
+from the arguments, table decisions and preceding owner inventories.
+Each offset is in bounds and its bank byte agrees with the expected
+byte. Call 16 distinguishes two live owners with equal contents.
+
+These dynamic checks apply to the bounded fixture. They trust the
+instrumentation, grant tagging and capture. A pointer-only error that
+preserves both the expected tag and the address bits is invisible.
+The proof does not establish equivalence of the tagged and untagged
+programs or the provenance of all machine accesses within a call.
 
 These checks trust the extraction of the pinned Core and C bodies,
 the modeled primitive operations, descriptor representation and the
