@@ -15,7 +15,7 @@ MODULES = (
     "PayloadC", "PayloadInput", "PayloadPool", "PayloadEdits", "PayloadRead",
     "PayloadFlow", "PayloadPredict", "PayloadLocal", "PayloadBalance", "PayloadStep",
     "PayloadReply", "PayloadReturn", "PayloadCall", "PayloadHistory", "PayloadCleanup",
-    "PayloadFixture", "PayloadReplay", "PayloadObserved",
+    "PayloadFixture", "PayloadReplay", "PayloadObserved", "PayloadInterleave",
 )
 
 

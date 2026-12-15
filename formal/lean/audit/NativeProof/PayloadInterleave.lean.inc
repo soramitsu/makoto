@@ -114,6 +114,38 @@ theorem ordered {s : State} {h pool : Heap} {ds : List PayloadC.Raw}
   obtain ⟨⟨last, trace⟩, seen, final, consumed, rfl, rfl, rfl⟩ := closed
   exact ⟨trace, seen, rfl, combine (walk_ok seen) consumed⟩
 
-run_cmd checkNativeProofAxioms ``ordered
+-- At each of the 36 stopping points, replay one mixed trace. Its
+-- payload subsequence is the one captured at this stopping point.
+theorem every (k : Nat) (h : k ≤ TableReplay.inputs.length) :
+    ∃ mid pre rs trace,
+      PayloadHistory.run PayloadFixture.supply 0
+        (PayloadCleanup.start PayloadObserved.empty PayloadFixture.bank)
+        (TableReplay.inputs.take k) = some (mid, pre, PayloadHistory.replies rs) ∧
+      TableReplay.replay HistoryTable.initial (TableReplay.inputs.take k) = some rs ∧
+      DropC.run program mid.blocks mid.buckets = some (PayloadObserved.empty, trace) ∧
+      run mid.buckets mid.pool trace =
+        some (PayloadObserved.empty, PayloadCleanup.cleared PayloadFixture.bank
+          (PayloadInput.pending PayloadFixture.supply 0 (TableReplay.inputs.take k))) ∧
+      PayloadReplay.recorded.payload_cleanup[k]? =
+        some (PayloadPool.names (trace.flatMap PayloadRead.release)) := by
+  obtain ⟨mid, pre, rs, part, replay, closed, log, _⟩ := PayloadObserved.every k h
+  obtain ⟨trace, done, same, checked⟩ := ordered closed
+  exact ⟨mid, pre, rs, trace, part, replay, done, checked, by rw [same, log]⟩
+
+-- The same number can identify different allocations in the two
+-- namespaces. Neither a payload nor a bucket can be released twice.
+private def block : Heap := fun p => if p = 1 then some [97] else none
+private def pair := Event.fields (TableABI.pack 1 1 1) (TableABI.pack 0 0 0)
+
+theorem faults :
+    (run block block [pair, .free 1 1]).isSome = true ∧
+    (run block block [pair, .free 1 2]).isSome = false ∧
+    (run block block [pair, .free 1 1, pair]).isSome = false ∧
+    (run block block [pair, .free 1 1, .free 1 1]).isSome = false := by decide +kernel
+
+run_cmd do
+  checkNativeProofAxioms ``ordered
+  checkNativeProofAxioms ``every
+  checkNativeProofAxioms ``faults
 
 end NativeProof.PayloadInterleave

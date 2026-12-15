@@ -588,14 +588,55 @@ also admits a reversible, padded encoding of the observed inputs. This
 witness establishes that the representation premise can be satisfied.
 It gives no evidence for a particular C address or pointer layout.
 
+The [payload proof](../formal/lean/audit/NativeProof/PayloadCleanup.lean.inc)
+adds a second mutable heap to the direct table model. Each argument
+with positive capacity names a distinct allocation in an initial bank
+of supplied bytes. This also applies to empty vectors with spare
+capacity and to queries owned by the harness. A zero-capacity vector
+owns nothing, even if its pointer matches a live allocation. An
+[alias example](../formal/lean/audit/NativeProof/PayloadFixture.lean.inc)
+illustrates why bytes alone are insufficient. Reusing the refused
+key from call 7 on call 8 passes readback but violates uniqueness.
+
+The [call proof](../formal/lean/audit/NativeProof/PayloadCall.lean.inc)
+checks the incoming query and the selected chain against the current
+payload heap. It follows the actual descriptor pairs through the byte
+edits. A replacement keeps the stored key and consumes the incoming
+key. A removal releases the stored key. Both return the old value
+without releasing its allocation. The [caller](../formal/lean/audit/NativeProof/PayloadReturn.lean.inc)
+reads and releases its borrowed query after removal, then reads and
+releases any previous value. A refused append consumes the proposed
+entry and preserves the old table. The immutable bank and logical
+reports index the proof. Execution reads the mutable heaps.
+
+For any such history, the released descriptors and the final live
+entries together account for all input owners. The
+[destructor replay](../formal/lean/audit/NativeProof/PayloadInterleave.lean.inc)
+steps through the projected trace in order. It checks the key and
+value callbacks and each bucket's allocation size and liveness at
+release. Destruction restores the starting bucket heap. The final
+payload heap agrees with the bank outside the input owners and is
+empty at every one of their names.
+
+For [all 36 prefixes](../formal/lean/audit/NativeProof/PayloadObserved.lean.inc)
+of the direct schedule, Lean checks the ordered payload release
+identities. The [C observer](../formal/lean/audit/NativeProof/payload_observe.c)
+uses a new serial for each allocation, including reuse of a numerical
+address. The [comparison](../formal/lean/audit/NativeProof/payload_observe.py)
+checks the interleaving with the actual bucket serials separately.
+The Lean heaps have separate name spaces and the input bank reserves
+all arguments in advance. The correspondence of serials to physical
+allocations and the C instrumentation remain trusted.
+
 These checks trust the extraction of the pinned Core and C bodies,
 the modeled primitive operations, descriptor representation and the
 target ABI. The [compiled controls](../formal/lean/audit/NativeProof/table_c.py)
 compare individual executions. The dispatch probe prescribes append
 outcomes and the destruction probe logs frees. The separate direct
 table harness performs actual allocation and cleanup. General pointer
-provenance, payload lifetimes, the outer C store callers and compiler
-correctness still need proofs.
+provenance, allocation and reuse in a shared address space, the outer
+C store callers, physical history links and compiler correctness
+still need proofs.
 
 The [composition](../formal/lean/audit/NativeProof/ReadReserve.lean.inc)
 consumes allocator answers only on actual requests, including when
