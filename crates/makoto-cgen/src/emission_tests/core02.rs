@@ -1,7 +1,5 @@
-//! [0.2] Native behaviour of the Core extensions. No front end emits them yet, so each
-//! program is built as Core directly and emitted without the validator, which still refuses
-//! every 0.2 node. Each program is compiled with the test toolchain's warning flags and run
-//! optimised and under AddressSanitizer and UBSan.
+//! Native behaviour of the 0.2 Core extensions. Run the generated C
+//! optimised on every supported host and under ASan and UBSan on Unix.
 use crate::emit::translation_unit;
 use crate::Mode;
 use makoto_base::Span;
@@ -193,10 +191,28 @@ void mk_rt_main(int argc, char **argv, void (*entry)(void *), void *ret, uint32_
 }
 "#;
 
+fn test_clang() -> Command {
+    #[cfg(windows)]
+    {
+        let mut cc = Command::new(r"C:\Program Files\LLVM\bin\clang.exe");
+        cc.arg(format!("--target={}-pc-windows-msvc", std::env::consts::ARCH));
+        cc.arg("-D_CRT_SECURE_NO_WARNINGS");
+        cc
+    }
+    #[cfg(not(windows))]
+    Command::new("/usr/bin/clang")
+}
+
 fn native(source: &str, extra: &[&str], sanitize: bool) -> Output {
     let dir = Directory::new();
     fs::write(dir.0.join("program.c"), source).unwrap();
-    let mut cc = Command::new("/usr/bin/clang");
+    let mut cc = test_clang();
+    let executable = if cfg!(windows) {
+        cc.arg("-fuse-ld=lld");
+        "program.exe"
+    } else {
+        "program"
+    };
     cc.current_dir(&dir.0).args([
         "-std=c11",
         if sanitize { "-O0" } else { "-O2" },
@@ -215,14 +231,41 @@ fn native(source: &str, extra: &[&str], sanitize: bool) -> Output {
         fs::write(dir.0.join(&name), text).unwrap();
         cc.arg(name);
     }
-    let compiled = cc.args(["-o", "program"]).output().unwrap();
+    let compiled = cc.args(["-o", executable]).output().unwrap();
     assert!(compiled.status.success(), "clang: {}\n{source}", String::from_utf8_lossy(&compiled.stderr));
-    Command::new(dir.0.join("program"))
+    Command::new(dir.0.join(executable))
         .current_dir(&dir.0)
         .env("UBSAN_OPTIONS", "halt_on_error=1")
         .env("ASAN_OPTIONS", "halt_on_error=1")
         .output()
         .unwrap()
+}
+
+#[test]
+fn supplied_environment_does_not_import_process_cleanup() {
+    let source = br#"fn main() {}
+        #[test]
+        fn read() uses env, io, alloc {
+            let mut out: [u8; 4] = [0u8; 4];
+            let size = os_env_get(b"MODE", &mut out);
+            print_int(size);
+            let mut data: Vec<u8> = vec_new();
+            let written = vec_env_copy(&mut data);
+            print_int(written);
+        }"#;
+    let options = makoto_front::Options { package: "env-tests".into(), granted: None };
+    let program = makoto_front::check_linked_package_as(
+        makoto_front::LanguageProfile::V0_2, &[("src/main.mkt", source)], &options, &[],
+    ).unwrap().program;
+    let cases = [super::function(&program, "read")];
+    let world = crate::TestWorld {
+        env: &Default::default(), args: &[], steady_ms: &[], unix_ms: &[], random: &[],
+    };
+    let code = crate::emit_checked_suite(&program, &cases, &Default::default(), Some(world)).unwrap();
+    assert!(code.contains("mk_test_os_env_get(") && code.contains("mk_test_vec_env_copy("));
+    assert!(!code.contains("unsetenv("));
+    let host = crate::emit_test_suite(&program, &cases).unwrap();
+    assert!(host.contains("unsetenv("));
 }
 
 #[test]
@@ -268,12 +311,18 @@ fn emit(program: &Program, mode: Mode) -> String {
     translation_unit(program, mode, &[], None).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
-/// Emit `program` in `mode`, build it optimised and sanitized, and require both runs to
-/// exit with `status` and print `stdout`. Returns the C and the last standard error.
+/// Check the exit status and console output for each supported build.
 fn check(program: &Program, mode: Mode, extra: &[&str], status: i32, stdout: &str) -> (String, String) {
     let c = emit(program, mode);
     let mut stderr = String::new();
-    for sanitize in [false, true] {
+    // Windows CI uses the native CRT in text mode. The pinned LLVM
+    // installation provides clang and lld without the sanitizer runtimes.
+    #[cfg(windows)]
+    let expected = stdout.replace('\n', "\r\n");
+    #[cfg(windows)]
+    let stdout = expected.as_str();
+    let builds: &[bool] = if cfg!(windows) { &[false] } else { &[false, true] };
+    for &sanitize in builds {
         let out = native(&c, extra, sanitize);
         stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         assert_eq!(
@@ -1344,7 +1393,7 @@ fn runtime_declarations_agree_with_rt_abi_h() {
     }
     let dir = Directory::new();
     fs::write(dir.0.join("check.c"), &unit).unwrap();
-    let out = Command::new("/usr/bin/clang")
+    let out = test_clang()
         .current_dir(&dir.0)
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-I"])
         .arg(&runtime)
@@ -1355,6 +1404,7 @@ fn runtime_declarations_agree_with_rt_abi_h() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "requires the POSIX task scheduler and its sanitizer runtimes")]
 fn spawned_tasks_share_a_lock_and_an_atomic_on_the_real_runtime() {
     use BinOp::*;
     let Some(runtime) = runtime_sources() else {

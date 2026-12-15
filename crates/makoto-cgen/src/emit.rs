@@ -501,7 +501,9 @@ pub(super) fn translation_unit_inner(
             // except for sanitizer configuration. The sanitizer has read
             // those options before main. Restore the interpreter's empty
             // world before starting any worker or executing user code.
-            if captures_env || host_ops.contains(&HostOp::EnvGet) {
+            // A supplied world reads only its own table, never the process
+            // environment, and needs no unsetenv import.
+            if inputs.is_none() && (captures_env || host_ops.contains(&HostOp::EnvGet)) {
                 code.line("extern int unsetenv(const char *);");
                 code.line("if (unsetenv(\"ASAN_OPTIONS\") || unsetenv(\"TSAN_OPTIONS\")) return 2;");
             }
