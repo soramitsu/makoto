@@ -265,7 +265,7 @@ fn supplied_environment_does_not_import_process_cleanup() {
     assert!(code.contains("mk_test_os_env_get(") && code.contains("mk_test_vec_env_copy("));
     assert!(!code.contains("unsetenv("));
     let host = crate::emit_test_suite(&program, &cases).unwrap();
-    assert!(host.contains("unsetenv("));
+    assert_eq!(host.contains("unsetenv("), !cfg!(target_os = "linux"));
 }
 
 #[test]
