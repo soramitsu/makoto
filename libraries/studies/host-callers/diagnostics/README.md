@@ -279,8 +279,8 @@ baselines check ordered IDs and classes across 21 modules each. Both
 include the two keyed readers in the [record baseline](records.json).
 The [controls](controls.py) change one expression at a time, including
 the timestamp digit limit, split point, initial verifier state, nonce
-sentinel, ChainId prefix transition, peer key offset, attachment end
-and signature range. The
+sentinel, ChainId prefix transition, allowed quantity scale, peer key offset,
+attachment end and signature range. The
 three peer edits change two key strides and a fee cursor guard. Each
 must preserve the ordered item inventory and reopen its recorded IDs.
 

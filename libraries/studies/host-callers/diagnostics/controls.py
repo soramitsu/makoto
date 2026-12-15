@@ -104,6 +104,7 @@ PRIMITIVES = [
 ]
 
 WIRE = [
+    ("transfer_input", "amount", "scale > 28", "scale > 29", "s101.postcondition.1"),
     ("chain_id", "header_width", "n < 127 {", "n < 126 {", "s8.postcondition.2"),
     ("canonical_get", "append_decimal", "digits < 20", "digits < 21", "s4.invariant_preserved.1"),
     ("resource_names", "octet", "at < join { first[at]", "at <= join { first[at]", "s2.bounds.1"),

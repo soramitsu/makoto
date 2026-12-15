@@ -22,12 +22,23 @@ static Block blocks[LIMIT];
 static size_t live, serial, request, refused_at, bucket_id;
 static int inside;
 
+#ifdef CAPTURE_ARENA
+#include "arena_observe.c"
+#endif
+
 static Block *fresh(size_t size) {
     CHECK(size && live < LIMIT);
+#ifdef REUSE_ARENA
+    void *p = slot_alloc(size, serial + 1);
+#else
     void *p = calloc(1, size);
+#endif
     CHECK(p);
     Block *b = &blocks[live++];
     *b = (Block){.ptr = p, .size = size, .id = ++serial};
+#ifdef CAPTURE_ARENA
+    capture_event('A', b);
+#endif
     return b;
 }
 
@@ -57,8 +68,16 @@ static void release(void *ptr) {
 #ifdef CAPTURE_PAYLOADS
     record_release(b);
 #endif
+#ifdef CAPTURE_ARENA
+    capture_event('F', b);
+#endif
+#ifdef REUSE_ARENA
+    slot_release(b);
+#endif
     *b = blocks[--live];
+#ifndef REUSE_ARENA
     free(ptr);
+#endif
 }
 
 #undef calloc
@@ -73,6 +92,9 @@ static void release(void *ptr) {
 
 _Static_assert(sizeof(mk_s6) == 48, "review the table entry stride");
 _Static_assert(sizeof(uintptr_t) == 8 && offsetof(mk_s6, f1) == 24, "review the descriptor pair");
+#ifdef REUSE_ARENA
+_Static_assert(SLOT_BYTES % _Alignof(mk_s6) == 0, "review bucket alignment");
+#endif
 
 // Compare the live object representation to the three little-endian
 // words used by TableABI. Never turn a decoded integer into a pointer.
@@ -192,6 +214,9 @@ static void snapshot(const mk_s4 *table) {
 }
 
 int main(void) {
+#ifdef REUSE_ARENA
+    start_arena();
+#endif
     mk_s4 table = mk_fn21();
     const size_t count = number();
 #ifdef CAPTURE_PAYLOADS
@@ -273,6 +298,9 @@ int main(void) {
 #ifdef CAPTURE_PAYLOADS
         record_snapshot(&table);
 #endif
+#ifdef CAPTURE_ARENA
+        print_events();
+#endif
     }
     char extra;
     CHECK(scanf(" %c", &extra) == EOF && !ferror(stdin));
@@ -281,6 +309,12 @@ int main(void) {
     CHECK(!live);
 #ifdef CAPTURE_PAYLOADS
     record_cleanup();
+#endif
+#ifdef CAPTURE_ARENA
+    print_events();
+#endif
+#ifdef REUSE_ARENA
+    finish_arena();
 #endif
     return 0;
 }
