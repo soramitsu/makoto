@@ -241,7 +241,7 @@ fn world_waits_advance_only_on_expiry() {
     unit.push_str(r#"
 static uint64_t observed;
 static int64_t status;
-uint64_t mk_rt_now_ms(void) { return 5000; }
+int64_t mk_os_steady_ms(void) { return 5000; }
 int64_t mk_rt_park(uint64_t deadline) { observed = deadline; return status; }
 int64_t mk_os_sleep_until(uint64_t deadline) { observed = deadline; return status; }
 int64_t mk_os_sleep_ms(uint32_t ms) { observed = ms; return status; }

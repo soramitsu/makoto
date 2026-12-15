@@ -36,6 +36,9 @@ static void inputs(void) {
     CHECK_EQ(mk_test_os_env_get(key, 1, out, 2), 3);
     CHECK(!memcmp(out, "a=", 2));
     CHECK_EQ(out[2], 9);
+    CHECK_EQ(mk_test_os_env_get(NULL, 0, out, 3), -EINVAL);
+    CHECK_EQ(mk_test_os_env_get((const uint8_t *)"=", 1, out, 3), -EINVAL);
+    CHECK_EQ(mk_test_os_env_get((const uint8_t *)"Y", 1, out, 3), -ENOENT);
     CHECK_EQ(mk_test_os_env_get(key, 2, out, 3), -EINVAL);
     uint8_t image[6] = {1};
     uint64_t size = 0;
