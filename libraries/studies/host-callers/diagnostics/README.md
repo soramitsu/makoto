@@ -355,11 +355,14 @@ done
 ```
 
 The [client](streams-iroha.json) and [peer](streams-iroha_p2p.json)
-baselines fix the ordered IDs and classes in eight and seventeen modules
+baselines fix the ordered IDs and classes in nine and eighteen modules
 respectively. They allow improvements to the listed proof and example
-gaps. The digit formula in `hex::encode` now quantifies over output
-positions. Both invalid-digit exits in `hex::decode` preserve the
-unwritten suffix. All three postconditions replay. The [source controls](controls.py)
+gaps. The hex decoder proves the exact value of every completed pair
+and the first invalid digit. It preserves the suffix from the first
+incomplete pair. Two lemmas in the all-byte test connect the alphabet
+to the inverse nibble calculation and recover the original byte.
+The stream runs include all six SM4 examples and four examples of
+marked digests for complete and prefix inputs. The [source controls](controls.py)
 edit one function at a time in a disposable copy. Every original ID in
 that function must replay before the edit. The edited item must keep
 the same ordered inventory and reopen exactly the expected IDs with
@@ -459,8 +462,12 @@ contract, a dropped report or an unexplored ghost branch.
   mixed case, damaged checksums and short buffers. Every mutable call
   compares the entire destination, including unused bytes. I105 checks
   the three named networks and decimal prefix width changes.
-* The client also checks status codes 0 through 1000, hexadecimal chunk
-  lengths through 17 digits and every truncation of six HTTP responses.
+* The client checks all 256 possible name bytes and the lowercased name
+  or unchanged destination on failure. It classifies each value byte
+  after both an ASCII and an opaque prefix. It searches 169 windows of
+  overlapping and partial header delimiters, including invalid ranges.
+  It also checks status codes 0 through 1000, hexadecimal chunk lengths
+  through 17 digits and every truncation of six HTTP responses.
   Cases include conflicting framing and a decimal length one above the
   unsigned 64-bit limit.
 * The peer compares all five record kinds and two valid credit offers
@@ -543,9 +550,11 @@ The [transfer probe](transfer.py) pins the 285-byte RPC fixture taken
 from the linked module. It executes eight tests and 24 examples, then
 checks 1,160 instruction and cursor cases, including every truncation and
 one low-bit edit per byte. The [driver](transfer.rs) compares 217 compact
-amount encodings and all 65,536 possible pairs of UUID version and
-variant bytes. Exactly 1,024 pairs passed. These additional probes
-recorded 1,325,565 successful dynamic checks per export.
+amount encodings, 660 magnitude widths and framing edits, 396 compact
+fields and 2,772 tagged variants. It checks returned spans, rejection of
+truncations and extra bytes, and the cursor after a failed read. It also
+checks all 65,536 possible pairs of UUID version and variant bytes.
+Exactly 1,024 pairs passed.
 
 ### Genesis JSON and the signed block scanner
 

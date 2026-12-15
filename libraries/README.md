@@ -60,15 +60,19 @@ python3 -B "$work/export/num_bigint/conformance/compare.py" \
     --kamotsu "$PWD/target/release/kamotsu" --deps "$IROHA_DEPS"
 ```
 
-Five more 0.1 libraries use the same pinned export and verification procedure.
+Nine more 0.1 libraries use the same pinned export and verification procedure.
 Each keeps its original manifest, public executable signatures and tests.
 
 | `--export-release` package | Goals | Tests and examples | What the contracts cover |
 | --- | ---: | ---: | --- |
 | `arrayvec` | 96 | 14 | Exact appended bytes and length, untouched storage outside a write, and preservation on refusal |
+| [`chacha20`](patches/chacha20-5431c741-proofs.patch) | 322 | 8 | ChaCha20 block and HChaCha20 subkey bytes, stream capacity checks and counter exhaustion |
 | `ctr` | 71 | 2 | Unchanged 12-byte prefix and big-endian counter addition modulo 2³² |
 | `ed25519` | 97 | 10 | Lossless component conversion and an exact 64-byte length check |
+| [`hex`](patches/hex-843b01fb-proofs.patch) | 226 | 7 | Both alphabets, exact decoded bytes, first invalid digit, completed prefix and preserved suffix |
+| [`http`](patches/http-9049e8e0-proofs.patch) | 189 | 14 | Three-digit statuses, allowed name bytes, lowercase normalization and text or opaque values |
 | [`itoa`](patches/itoa-ff071007-proofs.patch) | 420 | 10 | Exact signed and unsigned decimal bytes through 128 bits, untouched bytes outside the write and an unchanged buffer on refusal |
+| [`sm4`](patches/sm4-e7db59fb-proofs.patch) | 284 | 6 | All 32 round keys and the block transformation in both key orders |
 | `subtle` | 66 | 14 | Byte equality, initialized ranges, invalid extents and selection by a choice bit |
 
 For example, run `python3 -B scripts/check-services-libraries.py --package arrayvec --native`
@@ -94,6 +98,26 @@ kamotsu="$PWD/target/release/kamotsu"
 python3 -B libraries/checkout.py --export-release itoa "$work/export"
 (cd "$work/export/itoa/conformance" && cargo fetch --locked)
 CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/itoa/conformance/compare.py" --kamotsu "$kamotsu"
+```
+
+The HTTP comparison checks every `u16` status and every possible
+header byte against Rust `http` 1.5.0. With `--short-interpreter`, the
+checked native probe still covers all eight name lengths through 65,536.
+The interpreter stops at 65 to avoid rechecking full prefixes on every
+loop iteration. Omit the flag to include the three longest names in both
+modes. The SM4 probe checks 320 encryptions and 320 decryptions against
+RustCrypto `sm4` 0.6.0.
+
+```sh
+work=$(mktemp -d)
+kamotsu="$PWD/target/release/kamotsu"
+for name in http sm4
+do
+    python3 -B libraries/checkout.py --export-release "$name" "$work/$name"
+    (cd "$work/$name/$name/conformance" && cargo fetch --locked)
+done
+python3 -B "$work/http/http/conformance/compare.py" "$kamotsu" --short-interpreter
+python3 -B "$work/sm4/sm4/conformance/compare.py" --kamotsu "$kamotsu" --backend native
 ```
 
 ### Exporting a services library

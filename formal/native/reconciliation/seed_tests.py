@@ -2,13 +2,16 @@
 """Check rejection of altered generator evidence on disposable copies.
 
 The archive is data only. The controls exercise the internal readers
-directly, without relying on the outer archive fingerprint.
+directly, without relying on the outer archive fingerprint. With
+--rebuilt and --lean-bin, also check targeted mutations in local Lean.
 """
 import argparse
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
@@ -37,9 +40,52 @@ SOURCE_EDITS = {
     "SeedPaths": ("maintenance fork", "(a s).1 % 5", "(a s).1 % 3"),
     "SeedFields": ("unused payload", "s.x 24, s.x 25", "s.x 25, s.x 24"),
     "SeedPass": ("waiver test", "(c s).1 % 10", "(c s).1 % 5"),
-    "SeedLoop": ("state propagation", "finalSeed n (Retail.receipt x).2", "finalSeed n x"),
+    "SeedLoop": ("state propagation", "iterateState next n (next x)", "iterateState next n x"),
     "SeedDriver": ("short run", "walk 1000000", "walk 999999"),
+    "SeedIsolation": ("zeroed payload", "some (i.state.stk 176)", "some 0"),
 }
+
+
+# Require the intended semantic failure at the named theorem. A parser
+# error, missing import, timeout or recursion limit must fail the control.
+PROOF_EDITS = (
+    ("SeedImage", "assembledEq", "is false", *SOURCE_EDITS["SeedImage"]),
+    ("SeedLoop", "succSeed", "unsolved goals", *SOURCE_EDITS["SeedLoop"]),
+    ("SeedDriver", "rejects", "Type mismatch", "unchecked literals",
+     "if Image.accepts code data then", "if Image.accepts code data || code == Image.words then"),
+)
+
+
+def proof_controls(root, rebuilt, lean_bin):
+    """Import only the trusted local rebuild, including the generated SeedImage."""
+    capture_archive.caller.compare_proofs(root / "proof", rebuilt)
+    env = dict(os.environ, LEAN_PATH=str(rebuilt.resolve()))
+    lean = lean_bin.resolve() / "lean"
+    rejected = []
+    with TemporaryDirectory(prefix="seed-lean-") as tmp:
+        for name, theorem, reason, label, old, new in PROOF_EDITS:
+            edited = Path(tmp) / (name + ".lean")
+            source = (rebuilt / edited.name).read_text()
+            # Stop after the theorem so downstream errors cannot mask the cause.
+            start = source.index("theorem " + theorem + " ")
+            prefix = source[:source.index("\n\n", start)]
+            audit.require(old in prefix[:start], "missing edit before " + theorem)
+            first, last = source.count("\n", 0, start) + 1, len(prefix.splitlines())
+            ns = "NiuePay." + audit.PRINTS[name][0]
+            edited.write_text(prefix.replace(old, new, 1) + f"\n#print axioms {theorem}\nend {ns}\n")
+            result = subprocess.run(
+                [lean, "-j1", "-s65536", "-DautoImplicit=false", "-DwarningAsError=true", "--json", edited.name],
+                cwd=tmp, env=env, text=True, capture_output=True)
+            messages = [json.loads(line) for line in result.stdout.splitlines()]
+            errors = [m for m in messages if m["severity"] == "error"]
+            failed = any(f"{ns}.{theorem}' depends on axioms:" in m["data"] and "sorryAx" in m["data"]
+                         for m in messages if m["severity"] == "information")
+            audit.require(result.returncode == 1 and failed and len(errors) == 1
+                          and errors[0]["fileName"] == edited.name
+                          and first <= errors[0]["pos"]["line"] <= last and reason in errors[0]["data"],
+                          f"expected {label} to fail {ns}.{theorem}: {(result.stderr + result.stdout)[:600]}")
+            rejected.append(label)
+    return rejected
 
 
 def check(root):
@@ -118,4 +164,12 @@ def check(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True, help="extracted delta-seeded qualification")
-    print(json.dumps(check(parser.parse_args().archive), indent=2, sort_keys=True))
+    parser.add_argument("--rebuilt", type=Path, help="trusted local build from seed_verify.py")
+    parser.add_argument("--lean-bin", type=Path, help="also check the source edits through local Lean")
+    args = parser.parse_args()
+    if bool(args.rebuilt) != bool(args.lean_bin):
+        parser.error("pass --rebuilt and --lean-bin together")
+    result = check(args.archive)
+    if args.rebuilt:
+        result["lean_changes"] = proof_controls(args.archive, args.rebuilt, args.lean_bin)
+    print(json.dumps(result, indent=2, sort_keys=True))

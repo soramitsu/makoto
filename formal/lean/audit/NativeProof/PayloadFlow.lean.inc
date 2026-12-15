@@ -50,6 +50,22 @@ theorem cleared (pool : Heap) : PayloadC.drop pool zero = some pool := by
   rw [PayloadC.dropped ok]
   rfl
 
+def pairDrops (e : Pair) : List Raw :=
+  if DropC.program.reverseFields then [e.2, e.1] else [e.1, e.2]
+
+theorem pair_order (pool : Heap) (k v : Raw) :
+    drain pool (pairDrops (k, v)) =
+      (PayloadC.drop_key pool k).bind (fun next => PayloadC.drop next v) := by
+  rw [PayloadC.key, show pairDrops (k, v) = [k, v] from rfl]
+  simp [drain]
+
+-- The trace omits the second callback only after its argument has
+-- been checked against the cleared descriptor. It cannot free a buffer.
+theorem moved (pool : Heap) (k : Raw) :
+    drain pool (pairDrops (k, zero)) = drain pool [k] := by
+  rw [pair_order, PayloadC.key]
+  simp [cleared, drain]
+
 private def run (h : Nat) (pos : Option Nat) (old : Pair) (ok : Bool) (query : List Raw)
     (drops : List Raw) : DispatchC.Event Raw Raw → Option Log
   | .hash _ next => run h pos old ok query drops (next h)
@@ -59,7 +75,7 @@ private def run (h : Nat) (pos : Option Nat) (old : Pair) (ok : Bool) (query : L
   | .erase i j next =>
     if i = h % 4 ∧ pos = some j then run h pos old ok query drops (next old) else none
   | .append i e next =>
-    let lost := if !ok && AppendC.program.release then [e.1, e.2] else []
+    let lost := if !ok && AppendC.program.release then pairDrops e else []
     if i = h % 4 then run h pos old ok query (drops ++ lost) (next ok) else none
   | .dropKey k next => run h pos old ok query (drops ++ [k]) next
   | .dropEntry e next =>
@@ -75,7 +91,8 @@ def caller (x : Input) (d : Data) (xs : List Pair) (h : Nat) (pos : Option Nat) 
 theorem projected (x : Input) (d : Data) (xs : List Pair) (h : Nat) (pos : Option Nat) (ok : Bool) :
     caller x d xs h pos ok = some (edit x d xs pos ok).2 := by
   rw [caller, DispatchC.transfer]
-  cases pos <;> cases hv : x.value <;> cases ok <;> simp [edit, hv, run, AppendC.program]
+  cases pos <;> cases hv : x.value <;> cases ok <;>
+    simp [edit, hv, run, AppendC.program, pairDrops, DropC.program]
 
 -- Exchange two elements without changing the order of intermediate
 -- owners. This is the hit case of replacement.
@@ -133,6 +150,8 @@ theorem conserved (x : Input) (d : Data) (xs : List Pair) (pos : Option Nat) (ok
 
 run_cmd do
   checkNativeProofAxioms ``cleared
+  checkNativeProofAxioms ``pair_order
+  checkNativeProofAxioms ``moved
   checkNativeProofAxioms ``projected
   checkNativeProofAxioms ``hit
   checkNativeProofAxioms ``conserved

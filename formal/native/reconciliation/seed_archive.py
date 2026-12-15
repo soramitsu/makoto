@@ -65,7 +65,7 @@ def check(root, independent=False, fresh=None, observed=None):
     current = proof(previous, root / "proof")
     expect("capture image", current["image_sha256"], base["driver"]["image_sha256"])
     combined = {k: base["combined"][k] + current[k] for k in ("modules", "reports")}
-    expect("combined proof", combined, {"modules": 113, "reports": 419})
+    expect("combined proof", combined, {"modules": 114, "reports": 423})
     result = {"files": count, "combined": combined, "source": base["source"], "generator": current,
               "observation": observation(previous, root / "probe.json", current, base["observation"],
                                          independent, observed),

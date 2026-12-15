@@ -31,8 +31,9 @@ PRINTS = {
     "SeedPaths": (NS, "branch nextState noShortRow"),
     "SeedFields": (NS, "feeFields fullFields waiverFields reused"),
     "SeedPass": (NS, "specification iteration"),
-    "SeedLoop": (NS, "one generated"),
+    "SeedLoop": (NS, "one law generated"),
     "SeedDriver": (NS, "rejects finished linked"),
+    "SeedIsolation": (NS, "uniqueTotals independent retained"),
 }
 
 

@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from retry_c import exact, require
+import payload_c
 import table_cases_c
 from wide_reserve import PROCESS
 
@@ -127,12 +128,40 @@ def record_controls(rows, original):
     return len(controls)
 
 
-def build(work, raw, sanitize):
+def build(work, raw, sanitize, fixture="table_cases.c"):
     (work / "process.c").write_bytes(raw)
     flags = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-DCAPTURE_PAYLOADS"]
     if sanitize:
         flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
-    subprocess.run([*flags, "table_cases.c", "-o", "observe"], cwd=work, check=True)
+    subprocess.run([*flags, fixture, "-o", "observe"], cwd=work, check=True)
+
+
+def capacity_controls(work, raw, sanitize):
+    # Give a non-owning sentinel the address of a live buffer. Check the
+    # actual free arguments on both zero-length and partially filled owners.
+    source = raw.decode("ascii")
+    parts = payload_c.bodies(source)
+    failures = {
+        "skipKey": b"missing payload release\n",
+        "skipEmpty": b"missing payload release\n",
+        "sentinel": b"unexpected payload release\n",
+        "wrongSize": b"wrong payload request\n",
+    }
+
+    def check(label, program, error):
+        build(work, program, sanitize, "payload_capacity.c")
+        result = subprocess.run([work / "observe"], cwd=work, capture_output=True)
+        require(result.returncode == int(bool(error)) and not result.stdout and result.stderr == error,
+                f"unexpected capacity result for {label}: {result.returncode}, {result.stderr!r}")
+
+    check("original", raw, b"")
+    for label, name, before, after in payload_c.EDITS:
+        if label in failures:
+            body = parts[name]
+            require(source.count(body) == body.count(before) == 1, f"ambiguous payload edit {label}")
+            changed = source.replace(body, body.replace(before, after))
+            check(label, changed.encode("ascii"), failures.pop(label))
+    require(not failures, f"missing payload capacity controls: {failures}")
 
 
 def capture(work, rows, commands, count):
@@ -189,7 +218,7 @@ def check(process: Path, rows: list, sanitize: bool):
     want = expected(rows)
     with tempfile.TemporaryDirectory(prefix="payload-lifetimes-") as tmp:
         work = Path(tmp)
-        for name in ("table_cases.c", "payload_observe.c"):
+        for name in ("table_cases.c", "payload_observe.c", "payload_capacity.c"):
             shutil.copyfile(HERE / name, work / name)
         build(work, raw, sanitize)
         all_ids, payloads = [], []
@@ -202,7 +231,9 @@ def check(process: Path, rows: list, sanitize: bool):
         validate(rows, report)
         malformed = record_controls(rows, report)
         edits = order_controls(work, raw, sanitize, rows, commands, report)
+        capacity_controls(work, raw, sanitize)
     mode = "ASan and UBSan" if sanitize else "ordinary C"
     print(f"Matched {len(calls)} calls and {len(all_ids)} prefix cleanups with {mode}. "
-          f"Rejected {malformed} changed lifetime records and detected {edits} reordered C drops.", flush=True)
+          f"Rejected {malformed} changed lifetime records, detected {edits} reordered C drops "
+          "and caught four changed capacity or key drops.", flush=True)
     return report

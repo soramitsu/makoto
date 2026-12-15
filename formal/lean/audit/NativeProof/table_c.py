@@ -13,6 +13,7 @@ import drop_observe
 import erase_move
 import fresh_c
 import grow_c
+import payload_c
 import replace_c
 import search_c
 import search_observe
@@ -36,6 +37,7 @@ def omissions(raw):
         (("mk_heap_alloc", "mk_heap_realloc", "mk_vec_grow"), grow_c.project),
         (("mk_fn30", "mk_fn31"), replace_c.project),
         (drop_c.BODIES, drop_c.project),
+        ((payload_c.KEY, payload_c.VECTOR), payload_c.project),
         (("mk_fn32",), lambda s: erase_move.project(erase_move.body(s.encode("ascii")))),
     ]
     lines = source.split("\n")
@@ -55,7 +57,7 @@ def omissions(raw):
                     continue
                 require(changed != program, f"missed omission in {name} on line {i + 1}")
                 altered.append([name, i + 1, lines[i].strip()])
-    require(len(totals) == 25 and sum(totals.values()) == 318, "changed C line coverage")
+    require(len(totals) == 27 and sum(totals.values()) == 320, "changed C line coverage")
     # The three programs that still decode are also replayed in Lean and C.
     require(altered == [
         ["mk_fn22", 1059, "mk_drop_mk_s5(&(v1));"],
@@ -79,7 +81,7 @@ MODULES = (
 def controls(process, sanitize):
     report = omissions(process.read_bytes())
     print(f"Checked {report['cases']} line omissions across {len(report['functions'])} C bodies. "
-          "Rejected 315 and detected all three changed projections.", flush=True)
+          "Rejected 317 and detected all three changed projections.", flush=True)
     search_observe.check(process, sanitize)
     dispatch_observe.check(process, sanitize)
     drop_observe.check(process, sanitize)
