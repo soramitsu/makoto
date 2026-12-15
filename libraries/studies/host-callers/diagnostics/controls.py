@@ -80,6 +80,7 @@ PEER = [
 ]
 
 DIGESTS = [
+    ("iroha_hash", "mark", "* 2 + 1", "* 2 + 0", "s3.postcondition.1"),
     ("keccak", "p1600", "rounds > 24", "rounds >= 24", "s2.postcondition.1"),
     ("sha3", "rate", "Shake128 => 168", "Shake128 => 167", "s6.postcondition.1"),
     ("sha3", "read", "stream.rate > 200", "stream.rate > 201", "s33.bounds.1"),
@@ -103,6 +104,7 @@ PRIMITIVES = [
 ]
 
 WIRE = [
+    ("chain_id", "header_width", "n < 127 {", "n < 126 {", "s8.postcondition.2"),
     ("canonical_get", "append_decimal", "digits < 20", "digits < 21", "s4.invariant_preserved.1"),
     ("resource_names", "octet", "at < join { first[at]", "at <= join { first[at]", "s2.bounds.1"),
     ("signed_payload", "start", "failed: false,", "failed: true,", "s4.postcondition.2"),
@@ -155,6 +157,7 @@ PACKAGES = {
     "genesis_epoch": "iroha_genesis",
     "genesis_fees": "iroha_genesis",
     "genesis_roster": "iroha_genesis",
+    "chain_id": "iroha_model_base",
     "peer_id": "iroha_model_base",
     "proof_attachment": "iroha_data_model",
     "resource_names": "iroha_torii_shared",
@@ -163,6 +166,7 @@ PACKAGES = {
     "argon2id": "argon2",
     "chacha20": "chacha20",
     "hex": "hex",
+    "iroha_hash": "iroha_crypto",
     "iroha_merkle": "iroha_crypto",
     "keccak": "keccak",
     "mldsa65": "ml_dsa",
