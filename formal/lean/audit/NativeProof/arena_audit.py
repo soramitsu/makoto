@@ -8,6 +8,7 @@ import tempfile
 import arena_capture
 from get_allocation import require
 from linked_goals import prove_module
+import plain_audit
 import provenance_capture
 
 HERE = Path(__file__).resolve().parent
@@ -15,7 +16,9 @@ MODULES = ("Arena", "ArenaBytes", "ArenaLifetime", "ArenaSnapshot", "ArenaPlan",
            "ArenaTrace", "ArenaRelocate", "ArenaRecord", "ArenaGenerate", "ArenaObserved", "ArenaFields",
            "ProvenanceOwners", "ProvenanceGrowth", "ProvenanceOrder", "ProvenanceBalance",
            "ProvenanceBook", "ProvenanceSlab", "ProvenancePlan", "ProvenanceFresh",
-           "ProvenanceHistory", "ProvenanceBinding", "ProvenanceObserved", "ProvenanceReads")
+           "ProvenanceHistory", "ProvenanceBinding", "ProvenanceObserved", "ProvenanceReads",
+           "PlainEdit", "PlainLayout", "PlainMove", "PlainPreserve", "PlainPool", "PlainHistory",
+           "PlainPlan", "PlainTrace", "PlainAccess", "PlainUses", "PlainFresh", "PlainSchedule", "PlainReplay")
 
 
 def events(group):
@@ -129,6 +132,7 @@ def repeat(work, sanitize, env=None):
     provenance_capture.check(work, sanitize)
     if env is not None:
         check_raw(work, env, system, slab, sanitize)
+    plain_audit.check(work, sanitize, env, raw_proof)
 
 
 def check(work, env, sanitize):
@@ -139,6 +143,7 @@ def check(work, env, sanitize):
         prove_module(work, name, "", source, env)
         print(f"{name} passed Lean and leanchecker.", flush=True)
     check_raw(work, env, system, slab, sanitize)
+    plain_audit.check(work, sanitize, env, raw_proof)
 
 
 if __name__ == "__main__":
