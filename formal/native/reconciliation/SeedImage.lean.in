@@ -1,0 +1,79 @@
+import SeedAssembler
+import SeedProgram
+
+/-!
+Match the complete linked loop to the reassembled program and the
+three read-only vector loads. Word zero follows successful allocation.
+Word 133 is the first instruction of the caller's column setup.
+-/
+namespace NiuePay.A64.Deferred.Capture.Generator.Image
+set_option maxRecDepth 16384
+set_option maxHeartbeats 3000000
+
+def words : List Nat := @WORDS@
+def constants : List Nat := @TABLE@
+
+-- STP q4, q5, [x10], #160. Its signed seven-bit displacement counts
+-- 16-byte registers. SUBS x2, x2, #1 sets Z for the exit branch.
+private def postPair (a b base bytes : Nat) :=
+  0xac800000 + ((bytes / 16) <<< 15) + (b <<< 10) + (base <<< 5) + a
+
+private def decrement (d n amount : Nat) :=
+  0xf1000000 + (amount <<< 10) + (n <<< 5) + d
+
+private def fragments : List (List Nat) := [
+  startOps.map Op.encode, [beginLoop.encode 36],
+  payOps.map Op.encode, joinOps.map Op.encode, exports.map StoreOp.encode,
+  reload.map Op.encode, [postPair 4 5 10 160], [decrement 2 2 1], [finish.encode 89],
+  pickOps.map Op.encode, [kind.encode 96],
+  tariffOps.map Op.encode, waiverOps.map Op.encode, [full.encode 116], [checkRate.encode 117],
+  partialOps.map Op.encode, monthOps.map Op.encode, [back.encode 132]]
+
+def assembled : List Nat := fragments.flatten
+
+def accepts (code data : List Nat) : Bool :=
+  code == assembled && data == table
+
+/-- Cumulative positions include the starts of all six transfers,
+the receipt store group and the fallthrough after the last instruction. -/
+theorem positions :
+    (fragments.map List.length).scanl Nat.add 0 =
+      [0, 36, 37, 65, 71, 86, 87, 88, 89, 90, 96, 97, 108, 116, 117, 118, 124, 132, 133] ∧
+    words.length = 133 ∧ 0x1000037a0 + 4 * words.length = 0x1000039b4 ∧
+    constants.length = 6 ∧
+    (List.range 6).map (fun i => (literal (0x10004a6d0 + 8*i)).toNat) = constants := by
+  decide +kernel
+
+theorem transfers :
+    words[36]? = some (beginLoop.encode 36) ∧
+    words[87]? = some (postPair 4 5 10 160) ∧ words[88]? = some (decrement 2 2 1) ∧
+    words[89]? = some (finish.encode 89) ∧ words[96]? = some (kind.encode 96) ∧
+    words[116]? = some (full.encode 116) ∧ words[117]? = some (checkRate.encode 117) ∧
+    words[132]? = some (back.encode 132) := by decide +kernel
+
+theorem assembledEq : words = assembled ∧ constants = table := by decide +kernel
+
+theorem matched : accepts words constants = true := by
+  simp [accepts, assembledEq.1, assembledEq.2]
+
+theorem exactness (code data : List Nat) :
+    accepts code data = true ↔ code = words ∧ data = constants := by
+  simp [accepts, assembledEq.1, assembledEq.2]
+
+/-- Changing the stride, countdown, zero-divisor destination or tariff
+must fail even when the rest of the code and data remain unchanged. -/
+theorem edits :
+    accepts (words.set 87 (postPair 4 5 10 144)) constants = false ∧
+    accepts (words.set 88 (decrement 2 2 2)) constants = false ∧
+    accepts (words.set 117 (Branch.encode 117 (.zero 6 124))) constants = false ∧
+    accepts words (constants.set 2 0) = false ∧
+    accepts words.dropLast constants = false ∧
+    accepts words (constants ++ [0]) = false := by decide +kernel
+
+#print axioms positions
+#print axioms transfers
+#print axioms assembledEq
+#print axioms matched
+#print axioms exactness
+#print axioms edits
+end NiuePay.A64.Deferred.Capture.Generator.Image

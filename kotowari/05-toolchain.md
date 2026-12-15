@@ -2339,6 +2339,17 @@ heap and synchronisation intrinsic. It refuses `fs` and `net` (D-197), and it re
 deadlock (no runnable task while the entry task is blocked) as `inconclusive`, never as a
 fault.
 
+For `vec_try_reserve(v, n)` the interpreter uses the 64-bit process
+layout of the element type, including padding. Let `limit` be 2^62
+bytes divided by the element size, rounded down. An existing capacity
+that covers `len + n` needs no allocation. Overflow of the sum or a
+growth request above `limit` returns `false` without consulting the
+allocation oracle. Otherwise growth consumes one answer. On success
+the new capacity is twice the old capacity if that covers the request
+and stays within `limit`, or exactly `len + n` otherwise. Failure
+leaves the vector and its capacity unchanged. A native allocator may
+refuse a request within the limit.
+
 ### 11.9 C and Rust export
 
 `makotoc emit-c --library`, `--header` and `--library-json` (§3.1) are the sanctioned

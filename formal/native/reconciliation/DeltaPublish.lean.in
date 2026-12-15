@@ -1,0 +1,99 @@
+import DeltaLedger
+
+/-!
+The typed Core reader checks the seven reachable executable patterns.
+Here the projected fast path starts with the opening totals, and each
+publication starts with the live accumulator at a loop exit. The helper
+add_room is interpreted as credit after checking its exact typed body.
+The loop invariant on these Core states is a premise.
+-/
+namespace NiuePay.Batch.DeltaPublish
+open DeltaLedger
+set_option maxHeartbeats 900000
+
+def guardCore (s : Totals) (n : Word) : Prop :=
+  @GUARD@
+
+def initialCore (s : Totals) : Totals :=
+  @INITIAL@
+
+def coreMerge (x d : Wide) : Wide :=
+  @MERGE@
+
+def highOK (x d : Wide) : Prop :=
+  @HIGH@
+
+/-- Both counter subtractions, the checked count addition and all four
+merge calls, in execution order across either publication. -/
+def domain (s d : Totals) (i : Word) : Prop :=
+  @DOMAIN@
+
+instance (s d i) : Decidable (domain s d i) := by unfold domain; infer_instance
+
+def refused (s d : Totals) (i : Word) (rc : Nat) : Option (Outcome Totals) :=
+  if domain s d i then some @REFUSAL@ else none
+
+def finished (s d : Totals) (i n : Word) : Option (Outcome Totals) :=
+  if domain s d i then some @SUCCESS@ else none
+
+theorem guardEq (s : Totals) (n : Word) : guardCore s n ↔ guardOK s n := by
+  have bounded : n ≤ top := BitVec.le_def.mpr (Nat.le_of_lt_succ n.isLt)
+  simp [guardCore, bounded, guardOK, limit]
+
+theorem initialEq (s : Totals) : initialCore s = initial s := rfl
+
+/-- The low addition with carry is admitted before the high delta is
+added. The high sum is checked and needs no modular reduction. -/
+theorem mergeEq (x d : Wide) (ok : x.1.toNat + d.1.toNat < top.toNat) :
+    highOK x d ∧ coreMerge x d = merge x d := by
+  have small : x.1.toNat < top.toNat := by omega
+  have upper := (creditExact x d.2 small).2
+  change x.1.toNat + d.1.toNat < 18446744073709551615 at ok
+  exact ⟨⟨BitVec.lt_def.mpr small, by
+    change (credit x d.2).1.toNat + d.1.toNat < 2^64
+    omega⟩, rfl⟩
+
+variable {s d u : Totals} {i n : Word}
+
+theorem safe (h : Live s d u i.toNat) (ok : guardCore s n) (small : i.toNat ≤ 65535) :
+    domain s d i := by
+  obtain ⟨_, sh, ch, wh, _⟩ := (guardEq s n).mp ok
+  simp only [BitVec.le_def, show limit.toNat = 18446744073709420543 from rfl] at sh ch wh
+  obtain ⟨hc, hw⟩ := h.bounds
+  have hs := congrArg Prod.fst h.frozen.2
+  change d.sh = s.sh at hs
+  have dt : d.ch.toNat + d.wh.toNat < top.toNat := by
+    change d.ch.toNat + d.wh.toNat < 18446744073709551615
+    omega
+  have delta : (coreMerge (d.ch,d.cl) (d.wh,d.wl)).1.toNat ≤ d.ch.toNat + d.wh.toNat + 1 :=
+    (mergeExact (collected d) (waived d) dt).2
+  obtain ⟨paid, used, count, _⟩ := h.receipts
+  refine ⟨paid, used, ?_, dt, ?_, ?_, ?_⟩
+  · rw [h.frozen.1, count]
+    exact u.m.isLt
+  all_goals
+    simp only [hs, show top.toNat = 18446744073709551615 from rfl]
+    omega
+
+/-- The refused row is excluded. Its code is passed through unchanged. -/
+theorem refusal (h : Live s d u i.toNat) (ok : guardCore s n)
+    (small : n.toNat ≤ 65535) (inside : i < n) (rc : Nat) :
+    refused s d i rc = some ⟨u, i, rc⟩ := by
+  have bound := Nat.le_trans (Nat.le_of_lt (BitVec.lt_def.mp inside)) small
+  rw [refused, if_pos (safe h ok bound)]
+  change some (⟨publish s d i, i, rc⟩ : Outcome Totals) = _
+  rw [h.restore ((guardEq s n).mp ok) bound]
+
+theorem success (h : Live s d u n.toNat) (ok : guardCore s n) (small : n.toNat ≤ 65535) :
+    finished s d n n = some ⟨u, n, 0⟩ := by
+  rw [finished, if_pos (safe h ok small)]
+  change some (⟨publish s d n, n, 0⟩ : Outcome Totals) = _
+  rw [h.restore ((guardEq s n).mp ok) small]
+
+#print axioms guardEq
+#print axioms initialEq
+#print axioms mergeEq
+#print axioms safe
+#print axioms refusal
+#print axioms success
+end NiuePay.Batch.DeltaPublish

@@ -145,6 +145,10 @@ def controls(raw):
          ".more 1 { slow with p := 1, ql := 2, pl := 1 }"),
     ]
 
+    return control_examples(words, faults, changes)
+
+
+def control_examples(words, faults, changes):
     def altered(pc, word):
         arm.require(word != words[pc], "unchanged iteration control")
         return f"(image.set {pc} {word:#x})"

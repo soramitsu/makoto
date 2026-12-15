@@ -82,6 +82,20 @@ def room_fixture(base):
                    digest(base / "measure"))
 
 
+def grouped_fixture(base):
+    return Fixture("11bdc49274221238f950ae815608f85978ab16eceac207e597c3452687e1703f",
+                   "562edb4166a9c0f31278ec9bb984153237d05d0ef2af24dff301d6a79708759b",
+                   "1768043b401f5ac186c5b7737ff9af4bf448d22147db334c06c5b524b5cd195e",
+                   digest(base / "measure"))
+
+
+def count_fixture(base):
+    return Fixture("b68ce9c4c69f96713b1be60aeb4ae8afe7c92d1d731ec8d21aba08b102c8dd31",
+                   "6138e85537bf49ac4650acd24d43f42201063daa7b2ec0f5310376b61c5e8600",
+                   "1e3ec42918302897c0de240cc068e0180907b79e66deb7f875d41d879dc0fee9",
+                   digest(base / "measure"))
+
+
 def carry_fixture(base):
     # Linker metadata can change between builds. Pin the generated C, full
     # object and function bytes. Record the actual primary executable used.
@@ -99,10 +113,17 @@ def matching_reference(base, reference=MATCHED):
     end = before.index(b"\n}\n", start) + 3
     after = before[:start] + (HERE / "matched.rs").read_bytes() + before[end:]
     require(sha256(after).hexdigest() == MATCHED, "changed matched reference")
-    if reference == HEADROOM:
+    import local_ref
+    if reference in (HEADROOM, local_ref.LOCAL, local_ref.DIFFERENCE, local_ref.DELTA):
         # Keep the original checked loop intact as the fallback.
         at = after.index(b"    for i in 0..len {", after.index(b"fn ref_record("))
         after = after[:at] + (HERE / "room.rs").read_bytes() + after[at:]
+    if reference == local_ref.LOCAL:
+        after = local_ref.local_reference(after)
+    elif reference == local_ref.DIFFERENCE:
+        after = local_ref.difference_reference(after)
+    elif reference == local_ref.DELTA:
+        after = local_ref.delta_reference(after)
     require(sha256(after).hexdigest() == reference, "changed Rust comparison")
     return after
 
@@ -227,9 +248,14 @@ def slower_profiles(report, samples):
 
 
 def select_fixture(parser):
+    import local_ref
+
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--pay", action="store_true", help="use the 1162-goal payment fixture")
     group.add_argument("--room", action="store_true", help="use the 1635-goal batch capacity fixture")
+    group.add_argument("--grouped", action="store_true", help="use the 1633-goal grouped fixture")
+    group.add_argument("--count", action="store_true", help="use the 1633-goal count-first fixture")
+    group.add_argument("--delta", action="store_true", help="use the deferred maintenance fixture")
     group.add_argument("--carry", action="store_true", help="use the 839-goal carry fixture")
     group.add_argument("--rebuilt", action="store_true",
                        help="use a locally relinked original with the same object and batch bytes")
@@ -238,14 +264,28 @@ def select_fixture(parser):
                          help="give Rust the same payment validation order as --pay")
     control.add_argument("--headroom", action="store_true",
                          help="also give Rust the same once-per-batch capacity test")
+    control.add_argument("--local", action="store_true",
+                         help="also accumulate locally in Rust and write back once per call")
+    control.add_argument("--difference", action="store_true",
+                         help="also use the maintenance subtraction check in Rust")
+    control.add_argument("--rust-delta", action="store_true",
+                         help="also defer maintenance fields in Rust")
     args = parser.parse_args()
-    if args.pay or args.room:
-        fixture = (room_fixture if args.room else pay_fixture)(args.baseline)
-        if args.matched or args.headroom:
-            fixture = replace(fixture, reference=HEADROOM if args.headroom else MATCHED)
-        return args, fixture
-    if args.matched or args.headroom:
-        parser.error("select --pay or --room for a specialized Rust control")
+    reference = next((value for flag, value in (
+        (args.matched, MATCHED), (args.headroom, HEADROOM),
+        (args.local, local_ref.LOCAL), (args.difference, local_ref.DIFFERENCE),
+        (args.rust_delta, local_ref.DELTA)) if flag), None)
+    create = next((fn for flag, fn in (
+        (args.pay, pay_fixture), (args.room, room_fixture),
+        (args.grouped, grouped_fixture), (args.count, count_fixture)) if flag), None)
+    if args.delta:
+        import delta
+        create = delta.fixture
+    if create:
+        fixture = create(args.baseline)
+        return args, replace(fixture, reference=reference) if reference else fixture
+    if reference:
+        parser.error("select --pay, --room, --grouped, --count or --delta for a specialized Rust control")
     if args.carry:
         return args, carry_fixture(args.baseline)
     return args, rebuilt_fixture(args.baseline) if args.rebuilt else ORIGINAL

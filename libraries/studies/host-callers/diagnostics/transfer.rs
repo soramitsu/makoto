@@ -1,0 +1,276 @@
+//! Exercise the linked transfer reader with the original Rust RPC vector.
+//! Every instruction case checks the entire post-call batch, including its private cursor.
+use kamotsu::{commands::Ctx, Reporter};
+use makoto_core::{FnId, IntTy, TypeId};
+use makoto_interp::{Interpreter, Outcome, Run, Value};
+use std::{io::Read, path::PathBuf};
+
+fn bytes(data: &[u8]) -> Value {
+    Value::Array(
+        data.iter()
+            .map(|&x| Value::Int(x.into(), IntTy::U8))
+            .collect(),
+    )
+}
+fn size(n: usize) -> Value {
+    Value::Int(n as i128, IntTy::Usize)
+}
+fn some(val: Value) -> Value {
+    Value::Option(Some(Box::new(val)))
+}
+fn checked(run: &Run) -> bool {
+    matches!(run.outcome, Outcome::Returned(_))
+        && run.contracts_ok()
+        && run.conformance.is_empty()
+        && run.unknown.is_empty()
+        && run.stats.unknown == 0
+        && run.stats.unexplored_ghost_branches == 0
+        && run.dropped_records == 0
+}
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let root = PathBuf::from(args.next().expect("expected trial package"));
+    let reporter = Reporter::silent();
+    let pkg = Ctx::new(root, &reporter).load().expect("load linked trial");
+    assert_eq!(
+        pkg.inventory.tree.to_string(),
+        args.next().expect("expected source tree")
+    );
+    assert!(args.next().is_none());
+    let mut fixture = Vec::new();
+    std::io::stdin().read_to_end(&mut fixture).unwrap();
+    assert_eq!(fixture.len(), 285);
+
+    let program = pkg.program();
+    let ty = |name: &str| {
+        TypeId(
+            program
+                .types
+                .iter()
+                .position(|t| t.name().to_string() == name)
+                .unwrap() as u32,
+        )
+    };
+    let function = |name: &str| {
+        FnId(
+            program
+                .fns
+                .iter()
+                .position(|f| f.name.to_string() == format!("transfer_input::{name}"))
+                .unwrap() as u32,
+        )
+    };
+    let span_ty = ty("payload::Span");
+    let quantity_ty = ty("quantity::Quantity");
+    let batch_ty = ty("transfer_input::Batch");
+    let transfer_ty = ty("transfer_input::AssetTransfer");
+    let span = |a, b| Value::Struct(span_ty, vec![size(a), size(b)]);
+    let quantity = |n, scale: u32| {
+        let mut m = [0u8; 64];
+        m[0] = n;
+        Value::Struct(
+            quantity_ty,
+            vec![bytes(&m), Value::Int(scale.into(), IntTy::U32)],
+        )
+    };
+    let batch = |start, end, remaining| {
+        Value::Struct(
+            batch_ty,
+            vec![
+                bytes(&[37; 32]),
+                size(2),
+                Value::Int(620, IntTy::U64),
+                size(remaining),
+                bytes(&[96; 16]),
+                quantity(7, 1),
+                span(start, end),
+            ],
+        )
+    };
+    // Compact arrays have a one-byte field header before each byte.
+    let array = |offset: usize, n: usize| {
+        bytes(&(0..n).map(|j| fixture[offset + 2 * j]).collect::<Vec<_>>())
+    };
+    let expected = Value::Struct(
+        transfer_ty,
+        vec![
+            array(92, 32),
+            array(222, 32),
+            array(157, 16),
+            quantity(10, 0),
+        ],
+    );
+    let interpreter = Interpreter::new(program).unwrap();
+    let mut tests = 0;
+    let mut linked_checks = 0;
+    for (index, f) in program.fns.iter().enumerate() {
+        if f.test && f.name.to_string().starts_with("transfer_input::") {
+            let run = interpreter
+                .run_function(FnId(index as u32), &[], &[], &mut std::io::sink())
+                .unwrap();
+            assert!(
+                checked(&run),
+                "{}: {:?}, {:?}",
+                f.name,
+                run.outcome,
+                run.violations.first()
+            );
+            linked_checks += run.stats.held;
+            tests += 1;
+        }
+    }
+    assert_eq!(tests, 8);
+    // Keep every linked definition and select only this module's example records.
+    let mut selected = program.clone();
+    selected
+        .examples
+        .retain(|e| e.name.to_string().starts_with("transfer_input::"));
+    let examples = Interpreter::new(&selected)
+        .unwrap()
+        .run_examples(&mut std::io::sink())
+        .unwrap();
+    assert_eq!(examples.examples.len(), 24);
+    for example in &examples.examples {
+        assert!(
+            example.passed() && example.stated_outcome_matches != Some(false),
+            "example {} failed, first difference {:?}",
+            example.name,
+            example.difference
+        );
+        let run = example.run.as_ref().expect("example did not execute");
+        assert!(
+            checked(run),
+            "{}: {:?}, {:?}",
+            example.name,
+            run.outcome,
+            run.violations.first()
+        );
+        linked_checks += run.stats.held;
+    }
+    println!(
+        "{tests} linked tests and {} examples passed ({linked_checks} checks held)",
+        examples.examples.len()
+    );
+
+    let mut held = 0;
+    let mut reads = 0;
+    let next = function("next");
+    let next_box = function("next_box");
+    let mut check_read =
+        |data: &[u8], start: usize, end: usize, remaining: usize, framed: bool, valid: bool| {
+            let before = batch(start, end, remaining);
+            let inputs = [bytes(data), before.clone()];
+            for (id, accept, value) in [
+                (next_box, framed, span(start + 2, start + 285)),
+                (next, valid, expected.clone()),
+            ] {
+                let run = interpreter
+                    .run_function(id, &inputs, &[], &mut std::io::sink())
+                    .unwrap();
+                assert!(
+                    checked(&run),
+                    "read {reads}: {:?}, {:?}",
+                    run.outcome,
+                    run.violations.first()
+                );
+                let answer = if accept {
+                    some(value)
+                } else {
+                    Value::Option(None)
+                };
+                let after = if accept {
+                    batch(start + 285, end, remaining - 1)
+                } else {
+                    before.clone()
+                };
+                assert_eq!(run.outcome, Outcome::Returned(answer), "read {reads}");
+                assert_eq!(run.referents[1], Some(after), "read {reads}");
+                held += run.stats.held;
+                reads += 1;
+            }
+        };
+    // Vary the tail bound independently of the backing slice.
+    for end in 0..fixture.len() {
+        check_read(&fixture, 0, end, 1, false, false);
+    }
+    check_read(&fixture, 0, 285, 1, true, true);
+    check_read(&fixture, 0, 285, 0, false, false);
+    check_read(&fixture, 0, 286, 1, false, false);
+    check_read(&fixture, 285, 0, 1, false, false);
+    for i in 0..285 {
+        let mut changed = fixture.clone();
+        changed[i] ^= 1;
+        check_read(&changed, 0, 285, 1, i >= 2, false);
+    }
+    let mut pair = vec![0xde, 0xad];
+    pair.extend_from_slice(&fixture);
+    pair.extend_from_slice(&fixture);
+    check_read(&pair, 2, 572, 2, true, true);
+    check_read(&pair, 287, 572, 1, true, true);
+    check_read(&pair, 2, 572, 1, false, false);
+    check_read(&pair, 2, 287, 1, true, true);
+    pair[571] ^= 1;
+    check_read(&pair, 2, 572, 2, true, true);
+    check_read(&pair, 287, 572, 1, true, false);
+    println!("{reads} instruction and cursor cases matched, including all truncations and one low-bit edit per byte");
+    let amount = function("amount");
+    let mut amounts = 0;
+    for scale in (0u32..=29).chain([u32::MAX]) {
+        for n in [0u8, 1, 10, 100, 127, 128, 255] {
+            let mut input = vec![0xde, 0xad, 5, 1, 0, 0, 0, n, 4];
+            input.extend_from_slice(&scale.to_le_bytes());
+            let end = input.len();
+            input.push(0xab);
+            let run = interpreter
+                .run_function(
+                    amount,
+                    &[bytes(&input), span(2, end)],
+                    &[],
+                    &mut std::io::sink(),
+                )
+                .unwrap();
+            assert!(
+                checked(&run),
+                "{n} at scale {scale}: {:?}, {:?}",
+                run.outcome,
+                run.violations.first()
+            );
+            let answer = if (1..128).contains(&n) && scale <= 28 && (scale == 0 || n % 10 != 0) {
+                some(quantity(n, scale))
+            } else {
+                Value::Option(None)
+            };
+            assert_eq!(
+                run.outcome,
+                Outcome::Returned(answer),
+                "{n} at scale {scale}"
+            );
+            held += run.stats.held;
+            amounts += 1;
+        }
+    }
+    println!("{amounts} compact amounts matched, including unrepresentable scales and redundant sign bytes");
+    let valid = function("valid_definition");
+    let mut accepted = 0;
+    for version in 0u8..=255 {
+        let inputs: Vec<_> = (0u8..=255)
+            .map(|variant| {
+                let mut key = [7u8; 16];
+                key[6] = version;
+                key[8] = variant;
+                (vec![bytes(&key)], vec![])
+            })
+            .collect();
+        let runs = interpreter.run_function_batch(valid, &inputs).unwrap();
+        assert_eq!(runs.len(), 256);
+        for (variant, run) in runs.iter().enumerate() {
+            let good = (64..80).contains(&version) && (128..192).contains(&variant);
+            assert!(checked(run));
+            assert_eq!(run.outcome, Outcome::Returned(Value::Bool(good)));
+            held += run.stats.held;
+            accepted += usize::from(good);
+        }
+    }
+    assert_eq!(accepted, 1024);
+    println!("All 65,536 UUID version and variant pairs matched ({accepted} accepted), {held} dynamic checks held across the probes");
+}

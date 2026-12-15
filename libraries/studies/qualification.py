@@ -2,9 +2,11 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from .configuration import check as configuration
 
@@ -18,6 +20,45 @@ def snapshot(package):
     release = package / "target/release"
     files = [package / "Kamotsu.lock", *(p for p in release.rglob("*") if p.is_file())]
     return {str(p.relative_to(package)): hashlib.sha256(p.read_bytes()).digest() for p in files}
+
+
+def reject_zero_weights(tool, package, env, goal_id):
+    """Readdress a false bounds proof so verification reaches the arithmetic checker."""
+    def address(raw):
+        return "sha256:" + hashlib.sha256(b"makoto.evidence.v1\0" + raw).hexdigest()
+
+    with tempfile.TemporaryDirectory(dir=package.parent) as tmp:
+        release = shutil.copytree(package / "target/release", Path(tmp) / "release")
+        artifact = release / package.name
+        ofuda = artifact.with_suffix(".ofuda")
+        evidence = artifact.with_suffix(".evidence")
+        certificate = ofuda.read_bytes()
+        goals = json.loads(certificate)["obligations"]
+        matches = [g for g in goals if g["id"] == goal_id and g["class"] == "bounds"]
+        require(len(matches) == 1, f"Missing or duplicate control goal {goal_id}")
+        old = matches[0]["evidence"]
+        path = evidence / old.removeprefix("sha256:")
+        raw = path.read_bytes()
+        witness = json.loads(raw)
+        require(address(raw) == old and certificate.count(old.encode()) == 1
+                and witness["id"] == goal_id and witness["translation"] == "direct"
+                and any(witness["weights"][0]), f"Unexpected witness for {goal_id}")
+        witness["weights"][0] = [0] * len(witness["weights"][0])
+        changed = json.dumps(witness, sort_keys=True, separators=(",", ":")).encode()
+        new = address(changed)
+        path.unlink()
+        with (evidence / new.removeprefix("sha256:")).open("xb") as target:
+            target.write(changed)
+        ofuda.write_bytes(certificate.replace(old.encode(), new.encode()))
+
+        proc = subprocess.run([tool, "--message-format", "json", "verify", "--unreviewed", ofuda, artifact],
+                              cwd=package, env=env, text=True, capture_output=True)
+        records = [json.loads(line) for line in proc.stdout.splitlines() if line]
+        errors = [r for r in records if r.get("code") == "K0402"]
+        require(proc.returncode > 0 and len(errors) == 1 and goal_id in errors[0]["message"]
+                and any("K0207" in note for note in errors[0]["notes"]),
+                f"Expected arithmetic rejection of {goal_id}, got {proc.stdout[-1200:]} {proc.stderr[-300:]}")
+        print(f"{goal_id} rejected zero weights with K0207", flush=True)
 
 
 def check_release(name, coverage, receipt, goals, profile, capabilities):

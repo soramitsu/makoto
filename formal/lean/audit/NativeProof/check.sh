@@ -51,6 +51,7 @@ python3 -B audit/NativeProof/runtime_arithmetic.py
 python3 -B audit/NativeProof/runtime_frames.py
 python3 -B audit/NativeProof/runtime_rvalues.py
 python3 -B audit/NativeProof/runtime_entry.py
+python3 -B audit/NativeProof/runtime_refinement.py
 SOURCES
 lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination Makoto.Proof.Word
 lake env python3 -B audit/NativeProof/check_modules.py
@@ -102,6 +103,7 @@ python3 -B audit/NativeProof/assumption_ledger.py --mutations --compiled
 python3 -B audit/NativeProof/carrier_defaults.py --mutations --declarations
 python3 -B audit/NativeProof/descent_goal.py --mutations
 python3 -B audit/NativeProof/runtime_measure.py --mutations
+python3 -B audit/NativeProof/runtime_refinement.py --mutations
 python3 -B audit/NativeProof/guarded_sum.py --declaration --mutations
 python3 -B audit/NativeProof/range_rules.py --mutations
 python3 -B audit/NativeProof/list_bounds.py --mutations

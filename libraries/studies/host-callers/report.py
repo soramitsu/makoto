@@ -1,6 +1,7 @@
 """Summarize the pinned host migration coverage, separating local and linked proofs."""
 import argparse
 from collections import Counter
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -45,6 +46,28 @@ def inventory(directory):
     return root, set(packages[root]["library"]["modules"]), digest("source-tree", data.encode())
 
 
+def check_replay_details(report, path):
+    """Reconcile current proof-coverage rows with both compiler histograms."""
+    translations, reasons = Counter(), Counter()
+    for row in report["obligations"]:
+        translation, profile = row["translation"], row["evidence_profile"]
+        if row["replayed"]:
+            # A rule may have its own evidence profile under the package profile.
+            if not all(isinstance(value, str) and value.strip() for value in (translation, profile)):
+                raise ValueError(f"Missing replay details for {row['id']} in {path}")
+            translations[translation] += 1
+        else:
+            reason = row["open_reason"]
+            if (translation is not None or profile is not None
+                    or not isinstance(reason, str) or not reason.strip()):
+                raise ValueError(f"Inconsistent open obligation {row['id']} in {path}")
+            reasons[reason] += 1
+    for field, expected in (("translation_counts", translations), ("open_reasons", reasons)):
+        counts = report.get(field)
+        if counts != dict(expected) or any(type(n) is not int for n in counts.values()):
+            raise ValueError(f"Inconsistent {field} in {path}")
+
+
 def read(path, package, tree=None):
     report = json.loads(path.read_bytes())
     if report["package"] != package:
@@ -65,10 +88,29 @@ def read(path, package, tree=None):
             or sum(r["replayed"] for r in rows) != report["replayed"]
             or len(rows) - report["replayed"] != report["open"]):
         raise ValueError(f"Inconsistent coverage counts, IDs or replay outcomes in {path}")
+    # Previous ID inventories can predate the detailed replay fields.
+    if tree is not None or "translation_counts" in report or "open_reasons" in report:
+        check_replay_details(report, path)
     return by_id
 
 
-def compare(previous, current):
+def write_open_changes(path, previous, current, keys):
+    """Describe entries and exits from the open set without counting retirement as replay."""
+    def describe(rows, key):
+        if key not in rows:
+            return "absent", "", ""
+        row = rows[key]
+        return ("replayed" if row["replayed"] else "open"), row["class"], row["goal_digest"]
+
+    with path.open("x", encoding="utf-8", newline="") as output:
+        writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+        writer.writerow(["id", "previous", "previous_class", "previous_digest",
+                         "current", "current_class", "current_digest"])
+        for key in sorted(keys):
+            writer.writerow([key, *describe(previous, key), *describe(current, key)])
+
+
+def compare(previous, current, *, open_changes=None):
     shared = previous.keys() & current.keys()
     changed = {key for key in shared if any(previous[key][field] != current[key][field]
                                             for field in ("class", "goal_digest"))}
@@ -83,6 +125,8 @@ def compare(previous, current):
           f"{len(gained & changed)} previously open IDs replayed with a changed class or digest, "
           f"{len(before & retired)} retired while open, "
           f"{len(after - shared)} new open IDs, {len(reopened)} reopened")
+    if open_changes is not None:
+        write_open_changes(open_changes, previous, current, before ^ after)
     if reopened:
         raise ValueError(f"Previously replayed IDs reopened: {reopened}")
 
@@ -133,7 +177,7 @@ def summarize(args):
     for module in args.module:
         module_summary(module, current)
     if args.previous:
-        compare(read(args.previous, name), current)
+        compare(read(args.previous, name), current, open_changes=getattr(args, "open_changes", None))
     if args.shared_with:
         reports = {name: current}
         for directory in args.shared_with:
@@ -151,12 +195,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
     parser.add_argument("--previous", type=Path)
+    parser.add_argument("--open-changes", type=Path, metavar="FILE",
+                        help="write a new TSV of IDs entering or leaving the open set since --previous")
     parser.add_argument("--module", action="append", default=[],
                         help="Show a module's coverage and open classes without narrowing the gate (repeatable)")
     parser.add_argument("--shared-with", type=Path, action="append",
                         help="Show open IDs shared with another trial export (repeatable)")
     parser.add_argument("--require-complete", action="store_true")
     args = parser.parse_args()
+    if args.open_changes and not args.previous:
+        parser.error("--open-changes requires --previous")
     try:
         summarize(args)
     except KeyError as error:

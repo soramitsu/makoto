@@ -1,45 +1,84 @@
 namespace NativeProof.GetAllocation
+
+abbrev Bytes := List Int
+
+-- Model the two pure callees and stored bytes without assuming a successful
+-- lookup or a particular hash. The table proofs establish index validity and
+-- the relation between the selected entry and the logical map.
+structure Table where
+  bucket : Bytes → Nat
+  find : Nat → Bytes → Option Nat
+  bytes : Nat → Nat → Bytes
+
 inductive Event where
-  | key (ok : Bool)
-  | find (found : Bool)
-  | value (ok : Bool)
-deriving DecidableEq
+  | key (length : Nat) (ok : Bool)
+  | find (bucket : Nat) (input : Bytes) (index : Option Nat)
+  | value (length : Nat) (ok : Bool)
 
-abbrev Run := Bool × List Event
+abbrev Run (α : Type) := Except Unit α × List Event
 
--- First component is the outer Result tag (true for Ok).
-def copyKey (key : Bool) : Run := @copyKey@
-def copyValue (hit value : Bool) : Run := @copyValue@
-def read (key hit value : Bool) : Run := @read@
+def copyKey (input : Bytes) (key : Bool) : Run Bytes := @copyKey@
+def copyValue (table : Table) (input : Bytes) (value : Bool) : Run (Option Bytes) := @copyValue@
+def read (table : Table) (input : Bytes) (key value : Bool) : Run (Option Bytes) := @read@
 
 def failed : Event → Bool
-  | .key ok | .value ok => !ok
-  | .find _ => false
+  | .key _ ok | .value _ ok => !ok
+  | .find .. => false
 
--- A failed key copy stops the read. A miss returns without reserving
--- value storage. A hit reaches precisely one further reservation.
-theorem trace (key hit value : Bool) :
-    read key hit value =
-      if key then
-        if hit then (value, [.key true, .find true, .value value])
-        else (true, [.key true, .find false])
-      else (false, [.key false]) := by
-  cases key <;> cases hit <;> cases value <;> decide
+def expected (table : Table) (input : Bytes) (key value : Bool) : Run (Option Bytes) :=
+  if key then
+    let b := table.bucket input
+    match table.find b input with
+    | none => (.ok none, [.key input.length true, .find b input none])
+    | some i =>
+      let bytes := table.bytes b i
+      (if value then .ok (some bytes) else .error (),
+        [.key input.length true, .find b input (some i), .value bytes.length value])
+  else (.error (), [.key input.length false])
 
-theorem errorExactlyOnFailure (key hit value : Bool) :
-    (read key hit value).1 = false ↔ (read key hit value).2.any failed = true := by
+theorem trace (table : Table) (input : Bytes) (key value : Bool) :
+    read table input key value = expected table input key value := by
+  cases key <;> cases value <;> cases h : table.find (table.bucket input) input <;>
+    simp [read, copyKey, copyValue, expected, h]
+
+theorem errorExactlyOnFailure (table : Table) (input : Bytes) (key value : Bool) :
+    (read table input key value).1 = .error () ↔
+      (read table input key value).2.any failed = true := by
   rw [trace]
-  cases key <;> cases hit <;> cases value <;> decide
+  cases key <;> cases value <;> cases h : table.find (table.bucket input) input <;>
+    simp [expected, failed, h]
 
-private def badKey (key : Bool) : Run := @badKey@
-private def badValue (hit value : Bool) : Run := @badValue@
+-- A successful call reports a miss exactly when search did. A hit returns
+-- all the bytes selected at that bucket and index, including an empty value.
+theorem returnedBytes (table : Table) (input : Bytes) (key value : Bool)
+    (result : Option Bytes) (ok : (read table input key value).1 = .ok result) :
+    result = (table.find (table.bucket input) input).map (table.bytes (table.bucket input)) := by
+  rw [trace] at ok
+  cases key <;> cases value <;> cases h : table.find (table.bucket input) input <;>
+    simp [expected, h] at ok ⊢ <;> exact ok.symm
 
-theorem invertedGuards :
-    badKey true = (false, [.key true]) ∧
-    badValue true true = (false, [.find true, .value true]) := by decide
+private def badKey (input : Bytes) (key : Bool) : Run Bytes := @badKey@
+private def badValue (table : Table) (input : Bytes) (value : Bool) : Run (Option Bytes) := @badValue@
+private def falseMiss (table : Table) (input : Bytes) (value : Bool) : Run (Option Bytes) := @falseMiss@
+
+theorem invertedGuards (table : Table) (input : Bytes) (i : Nat)
+    (hit : table.find (table.bucket input) input = some i) :
+    (badKey input true).1 = .error () ∧
+    (badValue table input true).1 = .error () := by
+  simp [badKey, badValue, hit]
+
+theorem hitLost (table : Table) (input : Bytes) (i : Nat)
+    (hit : table.find (table.bucket input) input = some i) :
+    (falseMiss table input true).2 = (copyValue table input true).2 ∧
+    (falseMiss table input true).1 = .ok none ∧
+    (falseMiss table input true).1 ≠ (copyValue table input true).1 := by
+  simp [falseMiss, copyValue, hit]
 
 run_cmd do
   checkNativeProofAxioms ``trace
   checkNativeProofAxioms ``errorExactlyOnFailure
+  checkNativeProofAxioms ``returnedBytes
   checkNativeProofAxioms ``invertedGuards
+  checkNativeProofAxioms ``hitLost
+
 end NativeProof.GetAllocation

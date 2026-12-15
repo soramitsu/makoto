@@ -4,16 +4,16 @@ index b9d8484..fc2393f 100644
 +++ b/Kamotsu.toml
 @@ -4,7 +4,8 @@ version = "0.1.0"
  edition = "2027"
- 
+
  [toolchain]
 -makoto = "0.1.0"
 +makoto = "0.2.0"
 +proof_profile = "makoto-linear/4"
- 
+
  [library]
  modules = ["receive_credit", "credit_record", "credit_session", "delegation", "soranet_session", "profile_identity", "profile_bootstrap"]
 @@ -37,3 +38,7 @@ blake3 = { path = "../blake3" }
- 
+
  [capabilities]
  io = true
 +fs = true
@@ -33,9 +33,9 @@ index 132579a..c5240b3 100644
 --- a/README.md
 +++ b/README.md
 @@ -14,6 +14,21 @@ The [ML-DSA library](https://github.com/soramitsu/makoto-ml-dsa) verifies the de
- 
+
  The [record cipher](https://github.com/soramitsu/makoto-chacha20poly1305) encrypts the identity exchange and receive-credit records, checks their associated data and authenticates the complete tag before releasing plaintext.
- 
+
 +## Makoto 0.2 service profile
 +
 +This candidate uses `makoto-linear/4` and the 0.2 service versions of
@@ -52,19 +52,19 @@ index 132579a..c5240b3 100644
 +checks and release verification remain open.
 +
  ## Peer lifecycle
- 
+
  1. Connect to a configured validator and negotiate the `iroha-p2p/1` TLS protocol. Supply the resulting handle and a `soranet_session::SessionConfig` to `soranet_session::connect`. The config selects the network, pins the remote BLS identity and contains the observer's own BLS identity and secret. The client verifies the channel-bound delegation, completes the admission puzzle, authenticates the hybrid X25519/ML-KEM-768 exchange with the delegated ML-DSA-65 key, and verifies the signed peer identity. A successful call fills the caller's `Session`.
 @@ -55,7 +70,7 @@ Fetch the package and its transitive dependencies at the signed revisions record
  python3 libraries/checkout.py
  ```
- 
+
 -A sibling consumer declares the source dependency and the native I/O capability.
 +A sibling consumer declares the source dependency and grants the effects of the linked package.
- 
+
  ```toml
  [dependencies]
 @@ -63,6 +78,10 @@ iroha_p2p = { path = "../iroha_p2p" }
- 
+
  [capabilities]
  io = true
 +fs = true
@@ -72,7 +72,7 @@ index 132579a..c5240b3 100644
 +rand = true
 +time = true
  ```
- 
+
  ## Conformance
 diff --git a/conformance/check_delegation.py b/conformance/check_delegation.py
 index 06c4be3..44da210 100644
@@ -125,15 +125,15 @@ index 1228727..f6019c9 100644
 +++ b/conformance/credit_peer/Kamotsu.toml
 @@ -4,10 +4,16 @@ version = "0.1.0"
  edition = "2027"
- 
+
  [toolchain]
 -makoto = "0.1.0"
 +makoto = "0.2.0"
 +proof_profile = "makoto-linear/4"
- 
+
  [dependencies]
  iroha_p2p = { path = "../.." }
- 
+
  [capabilities]
 +env = true
 +fs = true
@@ -187,7 +187,7 @@ index f9e0cbf..e14d2ba 100644
 @@ -151,10 +157,10 @@ fn main() -> u8
      code
  }
- 
+
 -fn receive_and_echo(channel: &mut credit_session::Channel, bytes: &mut [u8]) -> u8
 -    uses io
 +fn receive_and_echo(deadline: u64, channel: &mut credit_session::Channel, bytes: &mut [u8]) -> u8
@@ -224,7 +224,7 @@ index 5bd30ec..d21a57a 100644
 +    (root/"Kamotsu.toml").write_text('[package]\nname="public_profile"\nversion="0.1.0"\nedition="2027"\n[toolchain]\nmakoto = "0.2.0"\nproof_profile = "makoto-linear/4"\n[capabilities]\nenv = true\nfs = true\nio = true\nnet = true\nrand = true\ntime = true\n[dependencies]\n' + dependencies)
      subprocess.run([kamotsu,"--package",root,"build"], check=True)
      return rust,root/"target/debug/public_profile"
- 
+
 diff --git a/conformance/profile/driver.mkt b/conformance/profile/driver.mkt
 index 4e875f8..cdded1c 100644
 --- a/conformance/profile/driver.mkt
@@ -257,7 +257,7 @@ index f43e018..2b92f30 100644
 +    (work/"Kamotsu.toml").write_text('[package]\nname="stock_profile"\nversion="0.1.0"\nedition="2027"\n[toolchain]\nmakoto = "0.2.0"\nproof_profile = "makoto-linear/4"\n[capabilities]\nenv = true\nfs = true\nio = true\nnet = true\nrand = true\ntime = true\n[dependencies]\n'+dependencies)
      subprocess.run([kamotsu,"--package",work,"build"],check=True)
      return work/"target/debug/stock_profile"
- 
+
 diff --git a/conformance/profile/stock_driver.mkt b/conformance/profile/stock_driver.mkt
 index 7024ea2..51dfb40 100644
 --- a/conformance/profile/stock_driver.mkt
@@ -271,7 +271,7 @@ index 7024ea2..51dfb40 100644
      let n = os_arg(arg, &mut path);
 @@ -44,7 +44,7 @@ fn hash(data: &[u8], at: usize) -> [u8; 32] {
  }
- 
+
  fn check(wire: &mut [u8]) -> u8
 -    uses io
 +    uses env, fs, io
@@ -287,14 +287,109 @@ index 7024ea2..51dfb40 100644
  {
      let status = check(&mut scratch_bytes(8388608));
      status
+diff --git a/src/credit_record.mkt b/src/credit_record.mkt
+index 39e48f4..cd4af2a 100644
+--- a/src/credit_record.mkt
++++ b/src/credit_record.mkt
+@@ -55,7 +55,10 @@ const RECORD_AUTHORITY_SCHEMA: [u8; 16] = [
+     195,
+ ];
+
+-fn admissible(h: &Header) -> bool {
++fn admissible(h: &Header) -> bool
++    ensures result == (h.kind < 5 && h.class < 6 && h.sequence > 0 && h.plaintext > 0
++        && (h.kind < 3 || (h.class == 5 && h.plaintext == 1)))
++{
+     h.kind < 5
+         && h.class < 6
+         && h.sequence > 0
+@@ -146,7 +149,9 @@ pub fn decode(bytes: &[u8; 97]) -> Option<Header> {
+
+ // Vec<u8> inside the Norito tuple carries a fixed u64 element count.
+ // PeerId wraps the canonical tagged 49-byte BLS-normal public key.
+-fn write_peer(out: &mut [u8], at: usize, key: &[u8; 48]) {
++fn write_peer(out: &mut [u8], at: usize, key: &[u8; 48])
++    requires at + 108 <= out.len()
++{
+     out[at] = 107;
+     out[at + 1] = 106;
+     out[at + 2] = 49;
+@@ -171,7 +176,9 @@ fn write_peer(out: &mut [u8], at: usize, key: &[u8; 48]) {
+     }
+ }
+
+-fn write_array(out: &mut [u8], at: usize, value: &[u8; 32]) {
++fn write_array(out: &mut [u8], at: usize, value: &[u8; 32])
++    requires at + 65 <= out.len()
++{
+     out[at] = 64;
+     let mut i: usize = 0;
+     while i < 32
+diff --git a/src/credit_record.spec.mkt b/src/credit_record.spec.mkt
+index 4933d64..4f93954 100644
+--- a/src/credit_record.spec.mkt
++++ b/src/credit_record.spec.mkt
+@@ -9,10 +9,20 @@ pub struct Header {
+ }
+
+ /// Complete compact Norito record header including its checksum.
+-pub fn encode(header: &Header) -> Option<[u8; 97]>;
++pub fn encode(header: &Header) -> Option<[u8; 97]>
++    ensures match result {
++        Some(bytes) => header.kind < 5 && header.class < 6 && header.sequence > 0 && header.plaintext > 0
++        && (header.kind < 3 || (header.class == 5 && header.plaintext == 1)),
++        None => true,
++    };
+
+ /// Verify the canonical record header and reject unknown kinds or classes.
+-pub fn decode(bytes: &[u8; 97]) -> Option<Header>;
++pub fn decode(bytes: &[u8; 97]) -> Option<Header>
++    ensures match result {
++        Some(h) => h.kind < 5 && h.class < 6 && h.sequence > 0 && h.plaintext > 0
++        && (h.kind < 3 || (h.class == 5 && h.plaintext == 1)),
++        None => true,
++    };
+
+ /// Encode the ordered authority tuple shared by the two authenticated BLS peers.
+ pub fn authority(
+@@ -24,7 +34,27 @@ pub fn authority(
+     transport: &[u8; 32],
+     geometry: &[u8; 32],
+     bind_geometry: bool,
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures match result {
++        Some(n) => n <= out.len() && n == (if bind_geometry { 531 } else { 465 }),
++        None => true,
++    };
+
+ /// Iroha's marked BLAKE2b-256 commitment to a canonical frame.
+-pub fn commitment(data: &[u8], used: usize) -> Option<[u8; 32]>;
++pub fn commitment(data: &[u8], used: usize) -> Option<[u8; 32]>
++    ensures used > data.len() ==> result == None;
++
++// Examples
++const UNKNOWN_CLASS: Header = Header {
++    kind: 0, class: 6, binding: [0u8; 32], sequence: 1, plaintext: 1,
++};
++example encode(UNKNOWN_CLASS) == None;
++example encode(UNKNOWN_CLASS) != Some([0u8; 97]);
++example decode([0u8; 97]) == None;
++example decode([0u8; 97]) != Some(UNKNOWN_CLASS);
++example authority([1] => [1], [0u8; 32], [1u8; 48], [2u8; 48], [3u8; 32],
++    [4u8; 32], [5u8; 32], false) == None;
++example authority([1] => [1], [0u8; 32], [1u8; 48], [2u8; 48], [3u8; 32],
++    [4u8; 32], [5u8; 32], true) != Some(531usize);
++example commitment([1], 2) == None;
++example commitment([], 1) != Some([0u8; 32]);
 diff --git a/src/credit_session.mkt b/src/credit_session.mkt
-index 074c5f9..882f5b4 100644
+index 074c5f9..5f1b164 100644
 --- a/src/credit_session.mkt
 +++ b/src/credit_session.mkt
 @@ -39,8 +39,8 @@ const POOL_ID: [u8; 32] = [
      223,
  ];
- 
+
 -fn write_all(fd: i64, bytes: &[u8], used: usize) -> bool
 -    uses io
 +fn spool_write(fd: i64, bytes: &[u8], used: usize) -> bool
@@ -360,7 +455,7 @@ index 074c5f9..882f5b4 100644
 +    let ok = seal_and_write(deadline, fd, &key, &header, &plain, used, &mut scratch_bytes(SEALED));
      ok
  }
- 
+
  fn seal_and_write(
 +    deadline: u64,
      fd: i64,
@@ -388,12 +483,30 @@ index 074c5f9..882f5b4 100644
 +        && write_all(deadline, fd, &nonce, 12)
 +        && write_all(deadline, fd, &sealed, sealed_len)
  }
- 
+
  fn local_offer() -> receive_credit::Offer {
-@@ -191,8 +211,8 @@ fn offer_length_prefix_covers_nonce_and_tag() {
+@@ -167,7 +187,16 @@ fn local_offer() -> receive_credit::Offer {
+ }
+
+ // The offer has a big-endian u32 length covering nonce, ciphertext and postfix tag.
+-fn offer_prefix(plaintext: usize) -> Option<[u8; 4]> {
++fn offer_prefix(plaintext: usize) -> Option<[u8; 4]>
++    ensures match result {
++        Some(bytes) => plaintext <= 4294967267
++            && bytes[0] == ((plaintext +% 28) >> 24) as u8
++            && bytes[1] == (((plaintext +% 28) >> 16) & 255) as u8
++            && bytes[2] == (((plaintext +% 28) >> 8) & 255) as u8
++            && bytes[3] == ((plaintext +% 28) & 255) as u8,
++        None => plaintext > 4294967267,
++    }
++{
+     let geometry = chacha20poly1305::geometry();
+     let length = match aead::record_len(&geometry, plaintext, 4294967295) {
+         Some(n) => n,
+@@ -191,8 +220,8 @@ fn offer_length_prefix_covers_nonce_and_tag() {
      assert overflow == None;
  }
- 
+
 -fn write_offer(fd: i64, key: &[u8; 32], ad: &[u8], offer: &[u8; 304]) -> bool
 -    uses io
 +fn write_offer(deadline: u64, fd: i64, key: &[u8; 32], ad: &[u8], offer: &[u8; 304]) -> bool
@@ -401,7 +514,7 @@ index 074c5f9..882f5b4 100644
  {
      let mut nonce = [0u8; 12];
      let r = getrandom::fill(&mut nonce);
-@@ -208,26 +228,26 @@ fn write_offer(fd: i64, key: &[u8; 32], ad: &[u8], offer: &[u8; 304]) -> bool
+@@ -208,26 +237,26 @@ fn write_offer(fd: i64, key: &[u8; 32], ad: &[u8], offer: &[u8; 304]) -> bool
          }
      };
      n == Some(320usize)
@@ -436,15 +549,25 @@ index 074c5f9..882f5b4 100644
      if !read {
          return false;
      }
-@@ -236,6 +256,7 @@ fn read_offer(fd: i64, key: &[u8; 32], ad: &[u8], offer: &mut [u8; 304]) -> bool
+@@ -236,6 +265,7 @@ fn read_offer(fd: i64, key: &[u8; 32], ad: &[u8], offer: &mut [u8; 304]) -> bool
  }
- 
+
  pub fn open(
 +    deadline: u64,
      stream: i64,
      key: &[u8; 32],
      session_binding: &[u8; 32],
-@@ -268,7 +289,7 @@ pub fn open(
+@@ -244,6 +274,9 @@ pub fn open(
+     local_bls: &[u8; 48],
+     remote_bls: &[u8; 48],
+ ) -> Option<Channel> {
++    if stream < 0 {
++        return None;
++    }
+     let offer = local_offer();
+     let bytes = match receive_credit::encode(&offer) {
+         Some(v) => v,
+@@ -268,7 +301,7 @@ pub fn open(
          &own,
          false,
      );
@@ -453,7 +576,7 @@ index 074c5f9..882f5b4 100644
          return None;
      }
      let n = credit_record::authority(
-@@ -285,7 +306,7 @@ pub fn open(
+@@ -285,7 +318,7 @@ pub fn open(
          return None;
      }
      let mut peer_bytes = [0u8; 304];
@@ -462,7 +585,7 @@ index 074c5f9..882f5b4 100644
      if !ok {
          return None;
      }
-@@ -383,11 +404,11 @@ pub fn close(channel: &mut Channel) -> bool {
+@@ -383,11 +416,11 @@ pub fn close(channel: &mut Channel) -> bool {
      if fd < 0 {
          return true;
      }
@@ -470,13 +593,13 @@ index 074c5f9..882f5b4 100644
 +    let result_code = os_net_close(fd);
      result_code == 0
  }
- 
+
 -pub fn send(channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool {
 +pub fn send(deadline: u64, channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool {
      if channel.stream < 0
          || class >= 6
          || used == 0
-@@ -405,14 +426,14 @@ pub fn send(channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool
+@@ -405,14 +438,14 @@ pub fn send(channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool
          plaintext: used as u64,
      };
      let empty = [0u8; 1];
@@ -493,10 +616,23 @@ index 074c5f9..882f5b4 100644
              let closed = close(&mut channel);
              return false;
          }
-@@ -455,8 +476,8 @@ fn accepts(channel: &Channel, h: &Header) -> bool {
+@@ -431,7 +464,11 @@ pub fn send(channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool
+     true
+ }
+
+-fn accepts(channel: &Channel, h: &Header) -> bool {
++fn accepts(channel: &Channel, h: &Header) -> bool
++    requires h.class < 6
++    ensures result && h.kind == 2 ==> h.sequence == channel.next_in[h.class as usize] && h.sequence < u64::MAX
++    ensures result && h.kind == 3 ==> channel.next_ping < u64::MAX
++{
+     let i = h.class as usize;
+     if h.kind == 1 {
+         return h.binding == channel.outgoing
+@@ -455,8 +492,8 @@ fn accepts(channel: &Channel, h: &Header) -> bool {
      if h.kind == 0 { channel.granted[i] == 0 } else { channel.granted[i] == h.plaintext }
  }
- 
+
 -fn send_spool(channel: &Channel, header: &Header, plain: &mut [u8]) -> bool
 -    uses io
 +fn send_spool(deadline: u64, channel: &Channel, header: &Header, plain: &mut [u8]) -> bool
@@ -504,22 +640,24 @@ index 074c5f9..882f5b4 100644
  {
      let used = channel.pending_len;
      if used > plain.len() {
-@@ -473,11 +494,11 @@ fn send_spool(channel: &Channel, header: &Header, plain: &mut [u8]) -> bool
+@@ -473,11 +510,13 @@ fn send_spool(channel: &Channel, header: &Header, plain: &mut [u8]) -> bool
          }
          at += n as usize;
      }
 -    write_record(channel.stream, &channel.key, &header, &plain, used)
 +    write_record(deadline, channel.stream, &channel.key, &header, &plain, used)
  }
- 
+
 -fn on_control(channel: &mut Channel, h: &Header) -> bool
 -    uses io
 +fn on_control(deadline: u64, channel: &mut Channel, h: &Header) -> bool
 +    uses io, fs, net, rand, time
++    requires h.class < 6
++    requires h.kind == 3 ==> channel.next_ping < u64::MAX
  {
      let i = h.class as usize;
      let empty = [0u8; 1];
-@@ -494,7 +515,7 @@ fn on_control(channel: &mut Channel, h: &Header) -> bool
+@@ -494,7 +533,7 @@ fn on_control(channel: &mut Channel, h: &Header) -> bool
          }
          reply.kind = 2;
          if channel.pending_file >= 0 {
@@ -528,7 +666,7 @@ index 074c5f9..882f5b4 100644
              if !sent {
                  return false;
              }
-@@ -505,6 +526,7 @@ fn on_control(channel: &mut Channel, h: &Header) -> bool
+@@ -505,6 +544,7 @@ fn on_control(channel: &mut Channel, h: &Header) -> bool
              }
          } else {
              if !write_record(
@@ -536,20 +674,44 @@ index 074c5f9..882f5b4 100644
                  channel.stream,
                  &channel.key,
                  &reply,
-@@ -546,10 +568,11 @@ fn on_control(channel: &mut Channel, h: &Header) -> bool
+@@ -522,7 +562,7 @@ fn on_control(channel: &mut Channel, h: &Header) -> bool
+         // Rust's local default idle timeout is five minutes; remote pings
+         // consume two burst tokens and replenish one per half-idle period.
+         let now = os_steady_ms();
+-        if now < channel.ping_refill {
++        if channel.ping_refill < 0 || now < channel.ping_refill || channel.ping_tokens > 2 {
+             return false;
+         }
+         let periods = (now - channel.ping_refill) / 150000;
+@@ -530,8 +570,13 @@ fn on_control(channel: &mut Channel, h: &Header) -> bool
+             let missing = 2 - channel.ping_tokens;
+             let refill = if periods > missing as i64 { missing } else { periods as u8 };
+             if refill > 0 {
++                // Refill by whole periods only. Any unused fraction carries over.
++                let elapsed = refill as i64 * 150000;
++                if elapsed > now - channel.ping_refill {
++                    return false;
++                }
+                 channel.ping_tokens += refill;
+-                channel.ping_refill += refill as i64 * 150000;
++                channel.ping_refill += elapsed;
+             }
+         }
+         if channel.ping_tokens == 0 {
+@@ -546,10 +591,11 @@ fn on_control(channel: &mut Channel, h: &Header) -> bool
      } else {
          channel.granted[i] = h.plaintext;
      }
 -    write_record(channel.stream, &channel.key, &reply, &empty, 0)
 +    write_record(deadline, channel.stream, &channel.key, &reply, &empty, 0)
  }
- 
+
  fn open_record(
 +    deadline: u64,
      fd: i64,
      key: &[u8; 32],
      ad: &[u8; 132],
-@@ -557,7 +580,7 @@ fn open_record(
+@@ -557,7 +603,7 @@ fn open_record(
      sealed: &mut [u8],
      out: &mut [u8],
  ) -> bool
@@ -558,7 +720,7 @@ index 074c5f9..882f5b4 100644
  {
      if used > LIMIT || used > out.len() {
          return false;
-@@ -570,11 +593,11 @@ fn open_record(
+@@ -570,11 +616,11 @@ fn open_record(
          }
      };
      let mut nonce = [0u8; 12];
@@ -572,14 +734,18 @@ index 074c5f9..882f5b4 100644
      if !read {
          return false;
      }
-@@ -582,16 +605,16 @@ fn open_record(
+@@ -582,16 +628,20 @@ fn open_record(
      n == Some(used)
  }
- 
+
 -fn next_record(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
 -    uses io
 +fn next_record(deadline: u64, channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
 +    uses io, fs, net, rand, time
++    ensures match result {
++        Some(d) => d.class < 6 && d.used <= out.len(),
++        None => true,
++    }
  {
      let mut prefix = [0u8; 4];
 -    let read = read_all(channel.stream, &mut prefix, 4);
@@ -593,7 +759,7 @@ index 074c5f9..882f5b4 100644
      if !read {
          return None;
      }
-@@ -611,12 +634,13 @@ fn next_record(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
+@@ -611,12 +661,13 @@ fn next_record(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
      let ad = aad(&bytes);
      if used == 0 {
          let mut tag = [0u8; 16];
@@ -608,7 +774,7 @@ index 074c5f9..882f5b4 100644
              channel.stream,
              &channel.key,
              &ad,
-@@ -634,11 +658,11 @@ fn next_record(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
+@@ -634,11 +685,15 @@ fn next_record(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
          channel.next_in[i] += 1;
          return Some(Delivery { class: h.class, used: used });
      }
@@ -616,13 +782,17 @@ index 074c5f9..882f5b4 100644
 +    let ok = on_control(deadline, &mut channel, &h);
      if ok { Some(Delivery { class: h.class, used: 0 }) } else { None }
  }
- 
+
 -pub fn receive(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery> {
 +pub fn receive(deadline: u64, channel: &mut Channel, out: &mut [u8]) -> Option<Delivery> {
++    if channel.stream < 0 {
++        let ignored = close(&mut channel);
++        return None;
++    }
      // At most six outstanding inbound requests and one outgoing request.
      // A control-only flood must not hold the application indefinitely.
      let mut controls: usize = 0;
-@@ -646,7 +670,7 @@ pub fn receive(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery> {
+@@ -646,7 +701,7 @@ pub fn receive(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery> {
          invariant controls <= 128
          decreases 128 - controls
      {
@@ -632,48 +802,670 @@ index 074c5f9..882f5b4 100644
              Some(d) => {
                  if d.used > 0 {
 diff --git a/src/credit_session.spec.mkt b/src/credit_session.spec.mkt
-index b365eea..02e58cd 100644
+index b365eea..dac5954 100644
 --- a/src/credit_session.spec.mkt
 +++ b/src/credit_session.spec.mkt
 @@ -27,6 +27,7 @@ pub struct Delivery {
- 
+
  /// Exchange canonical geometry on an already authenticated transport. On success the channel owns the stream.
  pub fn open(
 +    deadline: u64,
      stream: i64,
      key: &[u8; 32],
      session_binding: &[u8; 32],
-@@ -35,19 +36,19 @@ pub fn open(
+@@ -35,19 +36,86 @@ pub fn open(
      local_bls: &[u8; 48],
      remote_bls: &[u8; 48],
  ) -> Option<Channel>
 -    uses io;
-+    uses net, rand, time;
- 
++    uses net, rand, time
++    ensures match result {
++        Some(c) => stream >= 0 && c.stream == stream && c.pending_file == -1 && c.pending_len == 0
++            && c.next_ping == 1 && c.ping_tokens == 2 && c.ping_refill >= 0,
++        None => true,
++    };
+
  /// Queue the exact plaintext and send its Request. Processing the authenticated Grant writes the Data.
 -pub fn send(channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool
 -    uses io;
 +pub fn send(deadline: u64, channel: &mut Channel, class: u8, plain: &[u8], used: usize) -> bool
-+    uses io, fs, net, rand;
- 
++    uses io, fs, net, rand
++    ensures old(channel).stream < 0 || class >= 6 || used == 0 || used > 524288
++            || used > plain.len() || old(channel).pending_len != 0
++        ==> !result && channel == old(channel)
++    ensures result ==> class < 6 && 1 <= used <= 524288 && used <= plain.len()
++        && channel.pending_len == used && channel.pending_class == class;
+
  /// Serve both directions' credit/control traffic until the next authenticated application payload.
 -pub fn receive(channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
 -    uses io;
 +pub fn receive(deadline: u64, channel: &mut Channel, out: &mut [u8]) -> Option<Delivery>
-+    uses io, fs, net, rand, time;
- 
++    uses io, fs, net, rand, time
++    ensures old(channel).stream < 0 ==> result == None && out == old(out)
++    ensures match result {
++        Some(d) => d.class < 6 && 1 <= d.used <= out.len(),
++        None => channel.stream == -1 && channel.pending_len == 0,
++    };
+
  /// End the authenticated reader tenure and drop its local reservations.
  pub fn close(channel: &mut Channel) -> bool
 -    uses io;
-+    uses fs, net;
- 
++    uses fs, net
++    ensures old(channel).stream < 0 ==> result
++    ensures channel.stream == -1 && channel.pending_file < 0 && channel.pending_len == 0
++        && channel.key == [0u8; 32];
+
  /// Closed placeholder for offline replay before opening a peer session.
- pub fn inactive() -> Channel;
+-pub fn inactive() -> Channel;
++pub fn inactive() -> Channel
++    ensures result.stream == -1 && result.pending_file == -1 && result.pending_len == 0
++        && result.key == [0u8; 32] && result.ping_tokens == 0 && result.next_ping == 1;
++
++// Examples
++const INACTIVE: Channel = Channel {
++    stream: -1,
++    key: [0u8; 32],
++    incoming: [0u8; 32],
++    outgoing: [0u8; 32],
++    maximum: [0u64; 6],
++    next_in: [1u64; 6],
++    next_out: [1u64; 6],
++    granted: [0u64; 6],
++    pending_class: 0,
++    pending_len: 0,
++    pending: [0u8; 2048],
++    pending_file: -1,
++    next_ping: 1,
++    ping_refill: 0,
++    ping_tokens: 0,
++};
++
++example inactive() == INACTIVE;
++example inactive() != Channel {
++    stream: 0,
++    key: [0u8; 32],
++    incoming: [0u8; 32],
++    outgoing: [0u8; 32],
++    maximum: [0u64; 6],
++    next_in: [1u64; 6],
++    next_out: [1u64; 6],
++    granted: [0u64; 6],
++    pending_class: 0,
++    pending_len: 0,
++    pending: [0u8; 2048],
++    pending_file: -1,
++    next_ping: 1,
++    ping_refill: 0,
++    ping_tokens: 0,
++};
++
++example open(1, -1, [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32], [5u8; 48], [6u8; 48]) == None;
++example open(1, -1, [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32], [5u8; 48], [6u8; 48]) != Some(INACTIVE);
++example send(1, INACTIVE => INACTIVE, 0, b"x", 1) == false;
++example send(1, INACTIVE => INACTIVE, 6, b"x", 1) != true;
++example receive(1, INACTIVE => INACTIVE, [9] => [9]) == None;
++example receive(1, INACTIVE => INACTIVE, [9] => [9]) != Some(Delivery { class: 0, used: 1 });
++example close(INACTIVE => INACTIVE) == true;
++example close(INACTIVE => INACTIVE) != false;
+diff --git a/src/delegation.mkt b/src/delegation.mkt
+index b30e841..d9f7845 100644
+--- a/src/delegation.mkt
++++ b/src/delegation.mkt
+@@ -81,7 +81,9 @@ fn eq_framed(src: &[u8], at: usize, expected: &[u8]) -> bool {
+     }
+     true
+ }
+-fn public_key(src: &[u8], s: Span, algo: u8, dst: &mut [u8]) -> bool {
++fn public_key(src: &[u8], s: Span, algo: u8, dst: &mut [u8]) -> bool
++    requires dst.len() <= 1952
++{
+     // PublicKey serializes the algorithm and raw key in a sequence of one-byte fields.
+     let count = match payload::read_count(&src, s.start, s.end, Layout::Compact) {
+         Some(v) => v,
+@@ -121,7 +123,9 @@ fn signature(src: &[u8], s: Span, dst: &mut [u8]) -> bool {
+     let size = dst.len();
+     copy_bytes(&src, count.next, &mut dst, 0, size)
+ }
+-fn hash_with(domain: &[u8], bytes: &[u8], used: usize) -> [u8; 32] {
++fn hash_with(domain: &[u8], bytes: &[u8], used: usize) -> [u8; 32]
++    requires used <= bytes.len()
++{
+     let mut h = blake2::start();
+     let mut i: usize = 0;
+     while i < domain.len()
+@@ -145,8 +149,6 @@ pub fn preface(challenge: &[u8; 32], binding: &[u8; 32]) -> Option<[u8; 70]> {
+     let mut out = [0u8; 70];
+     let magic = b"I2P2";
+     let m = copy_bytes(&magic, 0, &mut out, 0, 4);
+-    out[4] = 5;
+-    out[37] = 1;
+     let mut different = false;
+     let mut i: usize = 0;
+     while i < 32
+@@ -162,6 +164,8 @@ pub fn preface(challenge: &[u8; 32], binding: &[u8; 32]) -> Option<[u8; 70]> {
+     if !different {
+         return None;
+     }
++    out[4] = 5;
++    out[37] = 1;
+     Some(out)
+ }
+ pub fn verify(
+diff --git a/src/delegation.spec.mkt b/src/delegation.spec.mkt
+index 32c0df5..f560fbc 100644
+--- a/src/delegation.spec.mkt
++++ b/src/delegation.spec.mkt
+@@ -8,7 +8,11 @@ pub struct Verified {
+ }
+
+ /// Encode the client preface with a fresh challenge and the observed TLS peer certificate binding.
+-pub fn preface(challenge: &[u8; 32], binding: &[u8; 32]) -> Option<[u8; 70]>;
++pub fn preface(challenge: &[u8; 32], binding: &[u8; 32]) -> Option<[u8; 70]>
++    ensures match result {
++        Some(v) => v[4] == 5 && v[37] == 1,
++        None => true,
++    };
+
+ /// Verify the pinned node's canonical certificate and its transport key's proof for this connection.
+ pub fn verify(
+@@ -18,4 +22,18 @@ pub fn verify(
+     node: &[u8; 48],
+     challenge: &[u8; 32],
+     binding: &[u8; 32],
+-) -> Option<Verified>;
++) -> Option<Verified>
++    ensures match result {
++        Some(v) => used == 4525 && used <= data.len(),
++        None => true,
++    };
++
++// Examples
++const EMPTY_PROOF: Verified = Verified {
++    transport: [0u8; 32], mldsa65: [0u8; 1952],
++    certificate_digest: [0u8; 32], delegation_binding: [0u8; 32],
++};
++example preface([0u8; 32], [1u8; 32]) == None;
++example preface([7u8; 32], [1u8; 32]) != Some([0u8; 70]);
++example verify([], 0, [0u8; 32], [1u8; 48], [2u8; 32], [3u8; 32]) == None;
++example verify([], 4525, [0u8; 32], [1u8; 48], [2u8; 32], [3u8; 32]) != Some(EMPTY_PROOF);
+diff --git a/src/profile_bootstrap.mkt b/src/profile_bootstrap.mkt
+index 57361f9..8081f6e 100644
+--- a/src/profile_bootstrap.mkt
++++ b/src/profile_bootstrap.mkt
+@@ -18,7 +18,9 @@ fn instance(network: &[u8; 32], label: &[u8], n: usize) -> Option<[u8; 32]> {
+     hash[31] |= 1;
+     Some(hash)
+ }
+-fn is_observer(roster: &genesis_roster::Roster, key: &[u8; 48]) -> bool {
++fn is_observer(roster: &genesis_roster::Roster, key: &[u8; 48]) -> bool
++    requires roster.count <= 31
++{
+     let mut i: usize = 0;
+     while i < roster.count
+         decreases roster.count - i
+@@ -37,7 +39,10 @@ fn is_observer(roster: &genesis_roster::Roster, key: &[u8; 48]) -> bool {
+     true
+ }
+ // All output sizes are calculated and checked together before the caller buffer is touched.
+-fn copy(out: &mut [u8], at: usize, src: &[u8], n: usize) -> usize {
++fn copy(out: &mut [u8], at: usize, src: &[u8], n: usize) -> usize
++    requires at + n <= out.len() && n <= src.len()
++    ensures result == at + n
++{
+     let mut i: usize = 0;
+     while i < n
+         decreases n - i
+@@ -47,7 +52,10 @@ fn copy(out: &mut [u8], at: usize, src: &[u8], n: usize) -> usize {
+     }
+     at + n
+ }
+-fn be(out: &mut [u8], at: usize, n: u32, width: usize) -> usize {
++fn be(out: &mut [u8], at: usize, n: u32, width: usize) -> usize
++    requires width <= 4 && at + width <= out.len()
++    ensures result == at + width
++{
+     let mut i: usize = 0;
+     while i < width
+         decreases width - i
+@@ -57,7 +65,10 @@ fn be(out: &mut [u8], at: usize, n: u32, width: usize) -> usize {
+     }
+     at + width
+ }
+-fn field(out: &mut [u8], at: usize, src: &[u8], n: usize) -> usize {
++fn field(out: &mut [u8], at: usize, src: &[u8], n: usize) -> usize
++    requires at + 2 + n <= out.len() && n <= src.len() && n <= 65535
++    ensures result == at + 2 + n
++{
+     let start = be(&mut out, at, n as u32, 2);
+     let after = copy(&mut out, start, &src, n);
+     after
+@@ -96,7 +107,7 @@ pub fn encode(
+             return None;
+         }
+     };
+-    if roster.header_hash != operator.genesis || !is_observer(&roster, &operator.local_key) {
++    if roster.header_hash != operator.genesis || roster.count > 31 || !is_observer(&roster, &operator.local_key) {
+         return None;
+     }
+     let initial = match genesis_consensus::initial(&wire, used) {
+diff --git a/src/profile_bootstrap.spec.mkt b/src/profile_bootstrap.spec.mkt
+index d813c09..d5f6ca5 100644
+--- a/src/profile_bootstrap.spec.mkt
++++ b/src/profile_bootstrap.spec.mkt
+@@ -31,4 +31,36 @@ pub fn encode(
+     policies: &Policies,
+     local_release: &LocalRelease,
+     out: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures match result {
++        Some(n) => n <= out.len() && 165 + operator.remote.length <= n
++            && n <= 165 + operator.remote.length + 4096 && operator.remote.port != 0,
++        None => out == old(out),
++    };
++
++// A zero port cannot identify the remote observer. Refusal must preserve storage.
++const NO_ENDPOINT: profile_address::Address = profile_address::Address {
++    kind: 0, ip: [0u8; 16], host: [0u8; 253], length: 0, port: 0,
++};
++const NO_PROFILES: profile_identity::Profiles = profile_identity::Profiles { ids: [0u8; 256], count: 0 };
++const OFFLINE: operator_profile::Bootstrap = operator_profile::Bootstrap {
++    local: NO_ENDPOINT, remote: NO_ENDPOINT, local_key: [1u8; 48], remote_key: [2u8; 48],
++    genesis: [0u8; 32], genesis_signer: [0u8; 32], chain: [0u8; 256], chain_len: 0,
++    relay: 0, trust: false, confidential: false, assume_valid: false, verifier: [0u8; 256],
++    verifier_len: 0, sm_preview: false, idle_secs: 300,
++    admission: handshake_config::Admission {
++        memory_kib: 4096, time_cost: 1, lanes: 1, difficulty: 1, max_future_skew_secs: 2,
++        min_ticket_ttl_secs: 1, ticket_ttl_secs: 2, outbound_mint_capacity: 1,
++        inbound_verify_capacity: 1, revocation_store_capacity: 1, revocation_store_ttl_secs: 2,
++    },
++};
++const POLICY: Policies = Policies {
++    nexus_policy: [0u8; 32], confidential_policy: [0u8; 32], profiles: NO_PROFILES,
++    rules_version: 1, sm_enabled: false,
++};
++const LOCAL: LocalRelease = LocalRelease {
++    profiles: NO_PROFILES, confidential_enabled: false, assume_valid: false,
++    sm_enabled: false, sm_preview: false,
++};
++example encode([], 0, [0u8; 32], OFFLINE, POLICY, LOCAL, [9] => [9]) == None;
++example encode([], 0, [0u8; 32], OFFLINE, POLICY, LOCAL, [9] => [9]) != Some(0usize);
+diff --git a/src/profile_identity.mkt b/src/profile_identity.mkt
+index 7ec80ab..4f9d91b 100644
+--- a/src/profile_identity.mkt
++++ b/src/profile_identity.mkt
+@@ -4,7 +4,10 @@ use payload::Layout;
+ pub fn empty_profiles() -> Profiles {
+     Profiles { ids: [0u8; 256], count: 0 }
+ }
+-fn cmp(ids: &[u8; 256], row: usize, id: &[u8; 32]) -> i32 {
++fn cmp(ids: &[u8; 256], row: usize, id: &[u8; 32]) -> i32
++    requires row < 8
++    ensures -1 <= result <= 1
++{
+     let mut j: usize = 0;
+     while j < 32
+         decreases 32 - j
+@@ -20,16 +23,20 @@ fn cmp(ids: &[u8; 256], row: usize, id: &[u8; 32]) -> i32 {
+     }
+     0
+ }
+-fn canonical(set: &Profiles) -> bool {
++fn canonical(set: &Profiles) -> bool
++    ensures result ==> set.count <= 8
++{
+     if set.count > 8 {
+         return false;
+     }
+     let mut i: usize = 1;
+     while i < set.count
++        invariant 1 <= i
+         decreases set.count - i
+     {
+         let mut j: usize = 0;
+         while j < 32 && set.ids[(i - 1) * 32 + j] == set.ids[i * 32 + j]
++            invariant j <= 32
+             decreases 32 - j
+         {
+             j += 1;
+@@ -56,6 +63,7 @@ pub fn insert(set: &mut Profiles, id: &[u8; 32]) -> bool {
+     }
+     let mut pos: usize = 0;
+     while pos < set.count && cmp(&set.ids, pos, &id) < 0
++        invariant pos <= set.count
+         decreases set.count - pos
+     {
+         pos += 1;
+@@ -68,6 +76,8 @@ pub fn insert(set: &mut Profiles, id: &[u8; 32]) -> bool {
+     }
+     let mut j = set.count * 32;
+     while j > pos * 32
++        invariant pos * 32 <= j <= 224
++        invariant set.count == old(set).count
+         decreases j - pos * 32
+     {
+         j -= 1;
+@@ -75,6 +85,7 @@ pub fn insert(set: &mut Profiles, id: &[u8; 32]) -> bool {
+     }
+     j = 0;
+     while j < 32
++        invariant set.count == old(set).count
+         decreases 32 - j
+     {
+         set.ids[pos * 32 + j] = id[j];
+@@ -100,7 +111,9 @@ fn optional_hash(w: &mut Writer, b: &mut [u8], id: &[u8; 32]) {
+     encoder::write_array(&mut w, &mut b, &id);
+     encoder::finish_field(&mut w, &mut b, mark);
+ }
+-fn prefix(w: &mut Writer, b: &mut [u8], data: &[u8], n: usize) {
++fn prefix(w: &mut Writer, b: &mut [u8], data: &[u8], n: usize)
++    requires n <= data.len()
++{
+     encoder::write_length(&mut w, &mut b, n as u64);
+     let mut i: usize = 0;
+     while i < n
+@@ -110,7 +123,9 @@ fn prefix(w: &mut Writer, b: &mut [u8], data: &[u8], n: usize) {
+         i += 1;
+     }
+ }
+-fn socket(w: &mut Writer, b: &mut [u8], a: &Address) {
++fn socket(w: &mut Writer, b: &mut [u8], a: &Address)
++    requires a.length <= 253
++{
+     let outer = encoder::begin_field(&mut w, &mut b);
+     encoder::write_tag(&mut w, &mut b, a.kind as u32);
+     let variant = encoder::begin_field(&mut w, &mut b);
+@@ -171,7 +186,9 @@ fn consensus(w: &mut Writer, b: &mut [u8], c: &Caps) {
+     encoder::finish_field(&mut w, &mut b, opt);
+     encoder::finish_field(&mut w, &mut b, outer);
+ }
+-fn confidential(w: &mut Writer, b: &mut [u8], c: &Caps, backend: &[u8], n: usize) {
++fn confidential(w: &mut Writer, b: &mut [u8], c: &Caps, backend: &[u8], n: usize)
++    requires n <= backend.len()
++{
+     let outer = encoder::begin_field(&mut w, &mut b);
+     optional_word(&mut w, &mut b, 1, if c.confidential_enabled { 1u64 } else { 0u64 });
+     optional_word(&mut w, &mut b, 1, if c.assume_valid { 1u64 } else { 0u64 });
+diff --git a/src/profile_identity.spec.mkt b/src/profile_identity.spec.mkt
+index d903890..858f93b 100644
+--- a/src/profile_identity.spec.mkt
++++ b/src/profile_identity.spec.mkt
+@@ -5,9 +5,13 @@ pub struct Profiles {
+     pub ids: [u8; 256],
+     pub count: usize,
+ }
+-pub fn empty_profiles() -> Profiles;
++pub fn empty_profiles() -> Profiles
++    ensures result.count == 0 && result.ids == [0u8; 256];
+ /// Insert a release identity in byte order. Repeated identities leave the set unchanged.
+-pub fn insert(set: &mut Profiles, id: &[u8; 32]) -> bool;
++pub fn insert(set: &mut Profiles, id: &[u8; 32]) -> bool
++    ensures !result ==> set == old(set)
++    ensures result ==> old(set).count <= set.count <= 8 && set.count <= old(set).count + 1
++    ensures result && set.count == old(set).count ==> set == old(set);
+ /// Public capability inputs to Rust's identity_profile_tail. The native node derives
+ /// the instance and native configuration from its pinned genesis. The remaining two
+ /// digests bind the operator's SORA Nexus policy and the release confidential policy.
+@@ -35,4 +39,28 @@ pub fn tail(
+     backend: &[u8],
+     backend_len: usize,
+     out: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures match result {
++        Some(n) => n <= 2048 && n <= out.len() && 1 <= address.length <= 253
++            && relay <= 2 && address.kind <= 2 && backend_len <= backend.len(),
++        None => out == old(out),
++    };
++
++// Examples
++const EMPTY_SET: Profiles = Profiles { ids: [0u8; 256], count: 0 };
++const ZERO_ID: Profiles = Profiles { ids: [0u8; 256], count: 1 };
++const OVERFULL: Profiles = Profiles { ids: [0u8; 256], count: 9 };
++example empty_profiles() == EMPTY_SET;
++example empty_profiles() != ZERO_ID;
++example insert(EMPTY_SET => ZERO_ID, [0u8; 32]) == true;
++example insert(OVERFULL => OVERFULL, [1u8; 32]) != true;
++
++const HOST: Address = Address { kind: 0, ip: [0u8; 16], host: [0u8; 253], length: 1, port: 1 };
++const CAPS: Caps = Caps {
++    npos: false, instance: [0u8; 32], nexus_policy: [0u8; 32],
++    native_configuration: [0u8; 32], release_policy: [0u8; 32], profiles: EMPTY_SET,
++    confidential_enabled: false, assume_valid: false, rules_version: 1,
++    sm_enabled: false, sm_preview: false,
++};
++example tail(HOST, 3, false, CAPS, [], 0, [9] => [9]) == None;
++example tail(HOST, 0, false, CAPS, [], 1, [9] => [9]) != Some(1usize);
+diff --git a/src/receive_credit.mkt b/src/receive_credit.mkt
+index 935403c..8a6152d 100644
+--- a/src/receive_credit.mkt
++++ b/src/receive_credit.mkt
+@@ -8,27 +8,40 @@ const CLASS_CODES: [u8; 6] = [0, 1, 2, 3, 4, 5];
+ // and up to 64 bytes of transport overhead for every message.
+ const ENVELOPE: u64 = 512 + 4 + 64;
+
+-fn admissible(offer: &Offer) -> bool {
++fn class_fits(offer: &Offer, i: usize) -> bool
++    requires i < 6
++    ensures result == valid_class(offer, i as int)
++{
++    let maximum = offer.maximum[i];
++    maximum > 0 && maximum <= 2147483643
++        && offer.counts[i] > 0 && offer.counts[i] <= 2305843009213693951
++        && offer.primary_bytes[i] >= maximum + ENVELOPE
++}
++
++fn admissible(offer: &Offer) -> bool
++    ensures result == valid(offer)
++{
++    class_fits(&offer, 0) && class_fits(&offer, 1) && class_fits(&offer, 2)
++        && class_fits(&offer, 3) && class_fits(&offer, 4) && class_fits(&offer, 5)
++        && offer.private_bytes[0] >= 3 * (offer.maximum[0] + ENVELOPE)
++        && offer.private_bytes[4] == 0 && offer.private_bytes[5] == 0
++}
++
++// The reader below expects six compact fields of exactly eight bytes.
++fn write_limits(out: &mut [u8; 304], at: usize, values: [u64; 6]) -> bool
++    requires at <= 216
++    ensures result
++{
++    out[at] = 54;
+     let mut i: usize = 0;
+     while i < 6
+         invariant i <= 6
+         decreases 6 - i
+     {
+-        let maximum = offer.maximum[i];
+-        if maximum == 0
+-            || maximum > 2147483643
+-            || offer.counts[i] == 0
+-            || offer.counts[i] > (u64::MAX >> 3) {
+-            return false;
+-        }
+-        let charged = maximum + ENVELOPE;
+-        if offer.primary_bytes[i] < charged {
+-            return false;
+-        }
+-        if i == 0 && offer.private_bytes[i] < 3 * charged {
+-            return false;
+-        }
+-        if i >= 4 && offer.private_bytes[i] != 0 {
++        let start = at + 1 + 9 * i;
++        out[start] = 8;
++        let next = payload::write_word(&mut out, start + 1, 8, values[i]);
++        if next != Some(start + 9) {
+             return false;
+         }
+         i += 1;
+@@ -36,43 +49,43 @@ fn admissible(offer: &Offer) -> bool {
+     true
+ }
+
+-fn write_limits(writer: &mut encoder::Writer, out: &mut [u8], values: [u64; 6]) {
+-    let field = encoder::begin_field(&mut writer, &mut out);
++pub fn encode(offer: &Offer) -> Option<[u8; 304]> {
++    if !admissible(&offer) {
++        return None;
++    }
++    let mut out = [0u8; 304];
++    out[40] = 1;
++    out[41] = 1;
++    out[42] = 1;
++    out[43] = 2;
++    out[44] = 6;
++    let classes = CLASS_CODES;
+     let mut i: usize = 0;
+     while i < 6
+         invariant i <= 6
+         decreases 6 - i
+     {
+-        let element = encoder::begin_field(&mut writer, &mut out);
+-        encoder::write_word(&mut writer, &mut out, 8, values[i]);
+-        encoder::finish_field(&mut writer, &mut out, element);
++        out[45 + i] = classes[i];
+         i += 1;
+     }
+-    encoder::finish_field(&mut writer, &mut out, field);
+-}
+-
+-pub fn encode(offer: &Offer) -> Option<[u8; 304]> {
+-    if !admissible(&offer) {
++    let counts = write_limits(&mut out, 51, offer.counts);
++    let primary = write_limits(&mut out, 106, offer.primary_bytes);
++    let private = write_limits(&mut out, 161, offer.private_bytes);
++    let maximum = write_limits(&mut out, 216, offer.maximum);
++    if !counts || !primary || !private || !maximum {
+         return None;
+     }
+-    // Header 40, two scalar fields 4, class codes 7, four arrays of 55,
+-    // pool identity 33. Every field length occupies one compact byte.
+-    let mut out = [0u8; 304];
+-    let mut writer = encoder::start(Layout::Compact, 8);
+-    let version = [1u8];
+-    let flags = [2u8];
+-    let classes = CLASS_CODES;
+-    let identity = offer.pool_identity;
+-    encoder::write_field(&mut writer, &mut out, &version);
+-    encoder::write_field(&mut writer, &mut out, &flags);
+-    encoder::write_field(&mut writer, &mut out, &classes);
+-    write_limits(&mut writer, &mut out, offer.counts);
+-    write_limits(&mut writer, &mut out, offer.primary_bytes);
+-    write_limits(&mut writer, &mut out, offer.private_bytes);
+-    write_limits(&mut writer, &mut out, offer.maximum);
+-    encoder::write_field(&mut writer, &mut out, &identity);
++    out[271] = 32;
++    i = 0;
++    while i < 32
++        invariant i <= 32
++        decreases 32 - i
++    {
++        out[272 + i] = offer.pool_identity[i];
++        i += 1;
++    }
+     let hash = SCHEMA;
+-    let size = encoder::seal(&writer, &mut out, &hash);
++    let size = frame::seal_frame(&mut out, &hash, Layout::Compact, 8, 304);
+     if size == Some(304usize) { Some(out) } else { None }
+ }
+
+diff --git a/src/receive_credit.spec.mkt b/src/receive_credit.spec.mkt
+index 06ee354..1deb08b 100644
+--- a/src/receive_credit.spec.mkt
++++ b/src/receive_credit.spec.mkt
+@@ -9,12 +9,19 @@ pub struct Offer {
+     pub pool_identity: [u8; 32],
+ }
+
++spec fn valid_class(offer: Offer, i: int) -> bool
++    requires 0 <= i < 6
++{
++    1 <= offer.counts[i] <= 2305843009213693951
++        && 1 <= offer.maximum[i] <= 2147483643
++        && offer.primary_bytes[i] >= offer.maximum[i] + 580
++}
++
+ /// Geometry bounds for Iroha's 64-bit target, including the record envelope.
++/// The six fixed class slots are in wire order.
+ pub spec fn valid(offer: Offer) -> bool {
+-    (forall |i in 0..6|
+-        1 <= offer.counts[i] <= 2305843009213693951
+-            && 1 <= offer.maximum[i] <= 2147483643
+-            && offer.primary_bytes[i] >= offer.maximum[i] + 580)
++    valid_class(offer, 0) && valid_class(offer, 1) && valid_class(offer, 2)
++        && valid_class(offer, 3) && valid_class(offer, 4) && valid_class(offer, 5)
+         && offer.private_bytes[0] >= 3 * (offer.maximum[0] + 580)
+         && offer.private_bytes[4] == 0
+         && offer.private_bytes[5] == 0
+@@ -33,3 +40,13 @@ pub fn decode(input: &[u8], used: usize) -> Option<Offer>
+         Some(offer) => used == 304 && used <= input.len() && valid(offer),
+         None => true,
+     };
++
++// Examples
++const EMPTY_OFFER: Offer = Offer {
++    counts: [0u64; 6], primary_bytes: [0u64; 6], private_bytes: [0u64; 6],
++    maximum: [0u64; 6], pool_identity: [0u8; 32],
++};
++example encode(EMPTY_OFFER) == None;
++example encode(EMPTY_OFFER) != Some([0u8; 304]);
++example decode([0u8; 303], 304) == None;
++example decode([0u8; 305], 305) != Some(EMPTY_OFFER);
 diff --git a/src/soranet_session.mkt b/src/soranet_session.mkt
-index 193f5d4..74af097 100644
+index 193f5d4..8ff8e6d 100644
 --- a/src/soranet_session.mkt
 +++ b/src/soranet_session.mkt
-@@ -113,8 +113,8 @@ fn expand_one(prk: &[u8; 32], label: &[u8]) -> [u8; 32] {
+@@ -1,7 +1,10 @@
+ use sha3::Algorithm;
+ use delegation::Verified;
+
+-fn put(dst: &mut [u8], at: usize, src: &[u8], start: usize, n: usize) -> usize {
++fn put(dst: &mut [u8], at: usize, src: &[u8], start: usize, n: usize) -> usize
++    ensures at + n <= dst.len() && start + n <= src.len() ==> result == at + n
++    ensures result != usize::MAX ==> result <= dst.len() && result == at + n
++{
+     if at > dst.len() || n > dst.len() - at || start > src.len() || n > src.len() - start {
+         return usize::MAX;
+     }
+@@ -39,10 +42,14 @@ fn be64(value: u64) -> [u8; 8] {
+     }
+     out
+ }
+-fn length16(buffer: &[u8], at: usize) -> usize {
++fn length16(buffer: &[u8], at: usize) -> usize
++    requires at + 2 <= buffer.len()
++{
+     ((buffer[at] as usize) << 8) | (buffer[at + 1] as usize)
+ }
+-fn marked(domain: &[u8], data: &[u8], used: usize) -> [u8; 32] {
++fn marked(domain: &[u8], data: &[u8], used: usize) -> [u8; 32]
++    requires used <= data.len()
++{
+     let mut h = blake2::start();
+     let mut i: usize = 0;
+     while i < domain.len()
+@@ -67,7 +74,9 @@ fn digest3(data: &[u8]) -> [u8; 32] {
+     let ok = sha3::digest(Algorithm::Sha3_256, &data, &mut out);
+     out
+ }
+-fn h3_prefix(h: &mut sha3::Hasher, data: &[u8], n: usize) {
++fn h3_prefix(h: &mut sha3::Hasher, data: &[u8], n: usize)
++    requires n <= data.len()
++{
+     let mut i: usize = 0;
+     while i < n
+         decreases n - i
+@@ -77,7 +86,9 @@ fn h3_prefix(h: &mut sha3::Hasher, data: &[u8], n: usize) {
+         i += 1;
+     }
+ }
+-fn h3_field(h: &mut sha3::Hasher, data: &[u8], n: usize) {
++fn h3_field(h: &mut sha3::Hasher, data: &[u8], n: usize)
++    requires n <= data.len()
++{
+     let length = be64(n as u64);
+     sha3::update(&mut h, &length);
+     h3_prefix(&mut h, &data, n);
+@@ -113,8 +124,8 @@ fn expand_one(prk: &[u8; 32], label: &[u8]) -> [u8; 32] {
      sha3::update(&mut h, &counter);
      hmac_end(&prk, &h)
  }
@@ -684,7 +1476,7 @@ index 193f5d4..74af097 100644
  {
      if used > b.len() {
          return false;
-@@ -123,7 +123,7 @@ fn tx(fd: i64, b: &[u8], used: usize) -> bool
+@@ -123,7 +134,7 @@ fn tx(fd: i64, b: &[u8], used: usize) -> bool
      while p < used
          decreases used - p
      {
@@ -693,7 +1485,7 @@ index 193f5d4..74af097 100644
          if n <= 0 || n as usize > used - p {
              return false;
          }
-@@ -131,8 +131,8 @@ fn tx(fd: i64, b: &[u8], used: usize) -> bool
+@@ -131,8 +142,8 @@ fn tx(fd: i64, b: &[u8], used: usize) -> bool
      }
      true
  }
@@ -704,7 +1496,7 @@ index 193f5d4..74af097 100644
  {
      if used > b.len() {
          return false;
-@@ -141,7 +141,7 @@ fn rx(fd: i64, b: &mut [u8], used: usize) -> bool
+@@ -141,7 +152,7 @@ fn rx(fd: i64, b: &mut [u8], used: usize) -> bool
      while p < used
          decreases used - p
      {
@@ -713,7 +1505,7 @@ index 193f5d4..74af097 100644
          if n <= 0 || n as usize > used - p {
              return false;
          }
-@@ -149,28 +149,28 @@ fn rx(fd: i64, b: &mut [u8], used: usize) -> bool
+@@ -149,28 +160,28 @@ fn rx(fd: i64, b: &mut [u8], used: usize) -> bool
      }
      true
  }
@@ -750,7 +1542,7 @@ index 193f5d4..74af097 100644
      if !got {
          return 0;
      }
-@@ -348,7 +348,7 @@ fn nonconstant(b: &[u8]) -> bool {
+@@ -348,7 +359,7 @@ fn nonconstant(b: &[u8]) -> bool {
      false
  }
  fn client_init(c: &mut Client) -> bool
@@ -759,7 +1551,7 @@ index 193f5d4..74af097 100644
  {
      let r0 = getrandom::fill(&mut c.nonce);
      let r1 = getrandom::fill(&mut c.ephemeral);
-@@ -411,24 +411,24 @@ fn admission(c: &Client, v: &Verified) -> [u8; 32] {
+@@ -411,24 +422,24 @@ fn admission(c: &Client, v: &Verified) -> [u8; 32] {
      let domain = b"iroha:p2p:soranet-admission:v5|";
      marked(&domain, &joined, 64)
  }
@@ -782,7 +1574,7 @@ index 193f5d4..74af097 100644
 -    ticket_work(fd, &c, &v, &config, &mut scratch_bytes(67108864), &mut scratch_bytes(67108864))
 +    ticket_work(deadline, fd, &c, &v, &config, &mut scratch_bytes(67108864), &mut scratch_bytes(67108864))
  }
- 
+
  // Retain the puzzle workspace for all ticket attempts on this connection.
 -fn ticket_work(fd: i64, c: &Client, v: &Verified, config: &SessionConfig, first: &mut [u8], second: &mut [u8]) -> bool
 -    uses io
@@ -791,7 +1583,7 @@ index 193f5d4..74af097 100644
  {
      let tr = admission(&c, &v);
      let desc = DEFAULT_DESCRIPTOR_COMMIT;
-@@ -521,7 +521,7 @@ fn ticket_work(fd: i64, c: &Client, v: &Verified, config: &SessionConfig, first:
+@@ -521,7 +532,7 @@ fn ticket_work(fd: i64, c: &Client, v: &Verified, config: &SessionConfig, first:
          if valid && exp > solved as u64 + config.min_ticket_ttl as u64 {
              let n = put(&mut ticket_bytes, 2, &expiry, 0, 8);
              let n = put(&mut ticket_bytes, 42, &sol, 0, 32);
@@ -800,10 +1592,10 @@ index 193f5d4..74af097 100644
          }
          tries += 1;
      }
-@@ -533,11 +533,11 @@ fn relay_ciphertext(msg: &[u8], kem: &mut [u8; 1088]) -> bool {
+@@ -533,11 +544,11 @@ fn relay_ciphertext(msg: &[u8], kem: &mut [u8; 1088]) -> bool {
      used == 1088 && soranet_kem::ciphertext(1, &kem, used)
  }
- 
+
 -fn relay_key(fd: i64, c: &Client, v: &Verified) -> Option<[u8; 32]>
 -    uses io
 +fn relay_key(deadline: u64, fd: i64, c: &Client, v: &Verified) -> Option<[u8; 32]>
@@ -815,9 +1607,63 @@ index 193f5d4..74af097 100644
      if size != 5120 || msg[0] != 18 {
          return None;
      }
-@@ -713,8 +713,8 @@ fn signed_identity(
+@@ -666,7 +677,16 @@ fn relay_key(fd: i64, c: &Client, v: &Verified) -> Option<[u8; 32]>
+ }
+ // Compact Norito arrays of u8 contain one single-byte field per element.
+ // A Vec<u8> uses its little-endian u64 element count and a contiguous byte body.
+-fn binding_array(out: &mut [u8], p: usize, raw: &[u8; 32]) -> usize {
++fn append_fixed(out: &mut [u8], p: usize, data: &[u8], n: usize) -> usize
++    requires p + n <= out.len() && n <= data.len()
++    ensures result == p + n
++{
++    put(&mut out, p, &data, 0, n)
++}
++fn binding_array(out: &mut [u8], p: usize, raw: &[u8; 32]) -> usize
++    requires p + 65 <= out.len()
++    ensures result == p + 65
++{
+     out[p] = 64;
+     let mut i: usize = 0;
+     while i < 32
+@@ -678,7 +698,10 @@ fn binding_array(out: &mut [u8], p: usize, raw: &[u8; 32]) -> usize {
+     }
+     p + 65
+ }
+-fn key_vec(out: &mut [u8], p: usize, key: &[u8]) -> usize {
++fn key_vec(out: &mut [u8], p: usize, key: &[u8]) -> usize
++    requires key.len() <= 119 && p + 9 + key.len() <= out.len()
++    ensures result == p + 9 + key.len()
++{
+     out[p] = (8 + key.len()) as u8;
+     out[p + 1] = key.len() as u8;
+     let mut i: usize = 2;
+@@ -698,23 +721,26 @@ fn signed_identity(
+     key: &[u8; 48],
+     tail: &[u8],
+     used: usize,
+-) -> usize {
++) -> usize
++    requires used <= tail.len() && 253 + used <= out.len()
++    ensures result == 253 + used
++{
+     let tag = b"iroha:p2p:identity-binding:v1|";
+-    let p = put(&mut out, 0, &tag, 0, tag.len());
++    let p = append_fixed(&mut out, 0, &tag, tag.len());
+     out[p] = 32;
+-    let p = put(&mut out, p + 1, &s.session_binding, 0, 32);
++    let p = append_fixed(&mut out, p + 1, &s.session_binding, 32);
+     out[p] = 32;
+-    let p = put(&mut out, p + 1, &net, 0, 32);
++    let p = append_fixed(&mut out, p + 1, &net, 32);
+     out[p] = 32;
+-    let p = put(&mut out, p + 1, &v.delegation_binding, 0, 32);
++    let p = append_fixed(&mut out, p + 1, &v.delegation_binding, 32);
+     out[p] = 66;
+     out[p + 1] = 1;
+     let p = binding_array(&mut out, p + 2, &s.transport_binding);
      let p = key_vec(&mut out, p, &key);
-     put(&mut out, p, &tail, 0, used)
+-    put(&mut out, p, &tail, 0, used)
++    append_fixed(&mut out, p, &tail, used)
  }
 -fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> bool
 -    uses io
@@ -826,7 +1672,7 @@ index 193f5d4..74af097 100644
  {
      if config.local_tail_len == 0
          || config.local_tail_len > 2048
-@@ -761,10 +761,10 @@ fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> boo
+@@ -761,10 +787,10 @@ fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> boo
      let mut wire = [0u8; 2400];
      let n = put(&mut wire, 0, &nonce, 0, 12);
      let n = put(&mut wire, n, &body, 0, p + 16);
@@ -839,10 +1685,10 @@ index 193f5d4..74af097 100644
      if n < 28 || n > 2380 {
          return false;
      }
-@@ -803,14 +803,14 @@ fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> boo
+@@ -803,14 +829,14 @@ fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> boo
      bls_min_pk::verify_prefix(&config.peer, &signed, sl, &sig, &dst, &aug)
  }
- 
+
 -fn negotiate(fd: i64, c: &mut Client, v: &Verified, config: &SessionConfig) -> Option<[u8; 32]>
 -    uses io
 +fn negotiate(deadline: u64, fd: i64, c: &mut Client, v: &Verified, config: &SessionConfig) -> Option<[u8; 32]>
@@ -856,18 +1702,18 @@ index 193f5d4..74af097 100644
 -    relay_key(fd, &c, &v)
 +    relay_key(deadline, fd, &c, &v)
  }
- 
+
  pub fn valid_admission(config: &SessionConfig) -> bool {
-@@ -822,7 +822,7 @@ pub fn valid_admission(config: &SessionConfig) -> bool {
+@@ -822,7 +848,7 @@ pub fn valid_admission(config: &SessionConfig) -> bool {
          && config.search_seconds > 0
  }
- 
+
 -pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
 +pub fn connect(deadline: u64, fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
      if !valid_admission(&config) {
          return false;
      }
-@@ -844,16 +844,16 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
+@@ -844,16 +870,16 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
              return false;
          }
      };
@@ -887,7 +1733,7 @@ index 193f5d4..74af097 100644
      let v = match delegation::verify(
          &framebytes,
          used,
-@@ -874,7 +874,7 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
+@@ -874,7 +900,7 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
          kem: [0u8; 64],
          hello: [0u8; 2048],
      };
@@ -896,7 +1742,7 @@ index 193f5d4..74af097 100644
      let wiped = zeroize::bytes(&mut c.ephemeral);
      let wiped = zeroize::bytes(&mut c.fixed);
      let wiped = zeroize::bytes(&mut c.kem);
-@@ -892,7 +892,7 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
+@@ -892,7 +918,7 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
          transport_binding: observed,
      };
      let wiped = zeroize::bytes(&mut key);
@@ -906,14 +1752,51 @@ index 193f5d4..74af097 100644
          out.key = s.key;
          out.session_binding = s.session_binding;
 diff --git a/src/soranet_session.spec.mkt b/src/soranet_session.spec.mkt
-index 1586439..db6dd77 100644
+index 1586439..cca468f 100644
 --- a/src/soranet_session.spec.mkt
 +++ b/src/soranet_session.spec.mkt
-@@ -25,5 +25,5 @@ pub struct Session {
+@@ -23,7 +23,41 @@ pub struct Session {
+     pub transport_binding: [u8; 32],
+ }
  /// Check the effective puzzle and minting policy carried by the observer's pinned profile.
- pub fn valid_admission(config: &SessionConfig) -> bool;
+-pub fn valid_admission(config: &SessionConfig) -> bool;
++pub fn valid_admission(config: &SessionConfig) -> bool
++    ensures result == (4096 <= config.puzzle_memory <= 131072
++        && 1 <= config.puzzle_time <= 8 && 1 <= config.puzzle_lanes <= 16
++        && 1 <= config.puzzle_difficulty <= 32 && config.search_seconds > 0
++        && 1 <= config.min_ticket_ttl < config.ticket_ttl);
  /// Authenticate the peer over an already negotiated iroha-p2p/1 TLS stream.
 -pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool
 -    uses io;
 +pub fn connect(deadline: u64, fd: i64, config: &SessionConfig, out: &mut Session) -> bool
-+    uses io, net, rand, time;
++    uses io, net, rand, time
++    ensures config.search_seconds == 0 || config.min_ticket_ttl == 0 || config.min_ticket_ttl >= config.ticket_ttl
++        ==> !result && out == old(out)
++    ensures result ==> config.search_seconds > 0 && 1 <= config.min_ticket_ttl < config.ticket_ttl;
++
++// Examples
++example valid_admission(SessionConfig {
++    network: [0u8; 32], peer: [1u8; 48], local: [2u8; 48], secret: [0u8; 32],
++    local_tail: [0u8; 2048], local_tail_len: 0, expected_caps: [0u8; 2048], expected_caps_len: 0,
++    puzzle_memory: 4096, puzzle_time: 1, puzzle_lanes: 1, puzzle_difficulty: 1,
++    ticket_ttl: 2, min_ticket_ttl: 1, search_seconds: 1,
++}) == true;
++example valid_admission(SessionConfig {
++    network: [0u8; 32], peer: [1u8; 48], local: [2u8; 48], secret: [0u8; 32],
++    local_tail: [0u8; 2048], local_tail_len: 0, expected_caps: [0u8; 2048], expected_caps_len: 0,
++    puzzle_memory: 4096, puzzle_time: 1, puzzle_lanes: 1, puzzle_difficulty: 1,
++    ticket_ttl: 1, min_ticket_ttl: 1, search_seconds: 1,
++}) != true;
++
++const EXPIRED: SessionConfig = SessionConfig {
++    network: [0u8; 32], peer: [1u8; 48], local: [2u8; 48], secret: [0u8; 32],
++    local_tail: [0u8; 2048], local_tail_len: 0, expected_caps: [0u8; 2048], expected_caps_len: 0,
++    puzzle_memory: 4096, puzzle_time: 1, puzzle_lanes: 1, puzzle_difficulty: 1,
++    ticket_ttl: 1, min_ticket_ttl: 1, search_seconds: 1,
++};
++const SENTINEL: Session = Session {
++    key: [1u8; 32], session_binding: [2u8; 32], transport_binding: [3u8; 32],
++};
++
++example connect(1, -1, EXPIRED, SENTINEL => SENTINEL) == false;
++example connect(1, -1, EXPIRED, SENTINEL => SENTINEL) != true;

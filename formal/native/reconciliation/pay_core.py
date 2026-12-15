@@ -17,7 +17,7 @@ else:
 require = core_row.require
 
 
-def pay_pattern():
+def pay_pattern(*, grouped=False):
     p = source.Pattern(source.record_one().params)
     t, kind, scheduled, collected, waived, count, ac, af, flags = p.args
     u8, u64, integer = source.U8, source.U64, source.integer
@@ -35,12 +35,16 @@ def pay_pattern():
         return p.let("Bool", {"Unary": {"op": "Not", "arg": bits[i]}})
 
     with p.when(p.binary("Eq", kind, integer(0, u8))):
-        conserve()
+        if grouped:
+            p.reject(p.binary("Gt", collected, scheduled), 1)
+            p.reject(p.binary("Ne", p.binary("Sub", scheduled, collected, u64), waived), 1)
+        else:
+            conserve()
         p.reject(bits[0], 2)
         p.reject(bits[1], 2)
         p.reject(missing(2), 2)
         p.reject(p.binary("Ne", count, integer(0)), 2)
-        source.commit(p, t, 0, [scheduled, collected, waived])
+        source.commit(p, t, 0, [scheduled, collected, waived], grouped=grouped)
     with p.when(p.binary("Eq", kind, integer(1, u8))):
         with p.when(p.binary("Ne", waived, integer(0))):
             conserve()

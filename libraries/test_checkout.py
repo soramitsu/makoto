@@ -224,49 +224,204 @@ class CheckoutTests(unittest.TestCase):
                                       [item for item, _ in signature.findall(before)] * 2)
 
     def test_field_trials_keep_the_public_api_and_all_upstream_vectors(self):
+        self.check_library_exports({
+            "blst": {"bls_min_pk": (8, 7)},
+            "blake2": {"blake2": (13, 10, {"blake2s256", "finish", "finish512"})},
+            "blake3": {"blake3": (6, 2, {"finish", "finish_xof"})},
+            "curve25519_dalek": {"edwards": (6, 7, {"basepoint_bytes", "reduce_scalar", "scalar_mul_add"})},
+        })
+
+    def test_reader_and_arithmetic_trials_preserve_the_api_and_upstream_tests(self):
+        self.check_library_exports({
+            "bech32": {"bech32_checksum": (3, 3)},
+            "http": {"http_status": (3, 1), "http_field": (3, 1)},
+            "httparse": {"httparse": (3, 3)},
+            "k256": {"secp256k1": (2, 2)},
+            "sm2": {"sm2_verify": (3, 2)},
+            "sm3": {"sm3": (5, 1, {"finalize", "digest"})},
+        })
+
+    def test_record_trials_preserve_the_api_examples_and_upstream_tests(self):
+        self.check_library_exports({
+            "iroha_version": {"version_wire": (5, 2), "version_diagnostic": (4, 1)},
+            "iroha_data_model": {
+                "i105_account": (1, 1), "compact_record": (8, 1), "keyed_schema": (1, 1), "keyed_lookup": (4, 3),
+                "epoch_boundary": (2, 0, {"successor"}), "genesis_consensus": (8, 5), "transfer_input": (12, 8),
+            },
+            "iroha_sumeragi": {
+                "sumeragi": (12, 7), "da_manifest": (4, 1, {"verify"}),
+                "qc_wire": (11, 2),
+            },
+        })
+
+    def test_byte_libraries_keep_original_api_and_tests(self):
+        self.check_library_exports({
+            "arrayvec": {"arrayvec": (6, 2)},
+            "ed25519": {"ed25519": (4, 2)},
+            "subtle": {"subtle": (6, 2)},
+            "ctr": {"ctr32_be": (1, 0)},
+            "itoa": {"itoa": (4, 2)},
+        }, catalogued=True)
+
+    def test_field_hashes_and_account_readers_keep_original_api_and_tests(self):
+        self.check_library_exports({
+            "polyval": {"polyval": (6, 0)},
+            "ghash": {"ghash": (5, 0)},
+            "iroha_data_model": {"account_id": (4, 2)},
+        })
+
+    def test_client_keeps_original_queries_and_stream_tests(self):
+        self.check_library_exports({
+            "iroha": {
+                "asset_query": (2, 1), "authority_query": (2, 1),
+                "definition_query": (2, 2), "parameters_query": (2, 0),
+                "query_envelope": (3, 0), "state_rows_query": (4, 2),
+                "torii_http": (15, 6),
+            },
+        }, services=True)
+
+    def test_reader_boundaries_preserve_public_signatures_and_original_tests(self):
+        self.check_library_exports({
+            "iroha_data_model": {
+                "asset_amount_isi": (4, 1),
+                "asset_literal": (1, 2),
+                "block_entries": (3, 2),
+                "block_header": (1, 1),
+                "block_wire": (4, 3),
+                "certified_outputs": (3, 5),
+                "fee_receipt": (4, 1),
+                "proof_attachment": (2, 2),
+                "proof_input": (2, 1),
+                "signed_payload": (3, 2),
+                "stream_block": (1, 1),
+                "transaction": (9, 7),
+                "transfer_rejection": (1, 3),
+            },
+            "iroha_model_base": {"chain_id": (2, 3), "peer_id": (4, 4)},
+            "iroha_genesis": {"genesis_epoch": (4, 1), "genesis_fees": (3, 2), "genesis_roster": (2, 1)},
+            "ed25519_dalek": {"ed25519_dalek": (6, 5, {"public_key"})},
+            "iroha_torii_shared": {"canonical_get": (6, 4), "resource_names": (5, 2)},
+        })
+
+    def test_digest_and_peer_primitives_keep_original_vectors_and_api(self):
+        self.check_library_exports({
+            "keccak": {"keccak": (2, 1, {"f1600"})},
+            "sha3": {"sha3": (7, 4)},
+            "hex": {"hex": (2, 3)},
+            "iroha_crypto": {
+                "iroha_hash": (3, 3, {"hash_bytes", "hash_prefix"}),
+                "iroha_merkle": (3, 1), "bls_pop": (1, 1), "iroha_secp256k1": (1, 1),
+                "sm4_ccm": (4, 3), "sm4_gcm": (5, 3),
+            },
+            "argon2": {"argon2id": (1, 2)},
+            "chacha20": {"chacha20": (3, 2, {"block", "hchacha"})},
+            "poly1305": {"poly1305": (3, 1)},
+            "chacha20poly1305": {"chacha20poly1305": (6, 1)},
+            "x25519_dalek": {"x25519_dalek": (2, 1)},
+            "module_lattice": {"polynomial_encoding": (3, 2)},
+            "ml_kem": {"mlkem768": (3, 2)},
+            "ml_dsa": {"mldsa65": (2, 3)},
+            "soranet_pq": {"soranet_kem": (5, 1)},
+        })
+
+    def test_peer_trial_keeps_upstream_tests_and_the_deadline_api(self):
+        self.check_library_exports({
+            "iroha_p2p": {
+                "credit_record": (4, 1), "receive_credit": (2, 4), "delegation": (2, 0),
+                "credit_session": (5, 1),
+                "soranet_session": (2, 3),
+                "profile_identity": (3, 1), "profile_bootstrap": (1, 0),
+            },
+        }, services=True)
+
+    def check_library_exports(self, inventory, *, services=False, catalogued=False):
+        """Compare complete declarations, including array return types and multiline parameters."""
         root = Path(checkout.__file__).resolve().parent
         pins = checkout.load_sources(root)
-        trial = checkout.release_patches(root / "studies/host-callers", pins)
+        trial = checkout.release_patches(root / "studies/host-callers", pins, services=services)
         catalog = checkout.release_patches(root, pins, services=True)
-        # Keep the entire fixed-width return type, including its internal semicolon.
-        signature = re.compile(r"^pub fn \w+\([^)]*\) -> (?:\[[^\]]+\]|\w+)(?=;| \{|$)", re.M)
-        layout = re.compile(r"^pub struct \w+ \{.*?^}", re.M | re.S)
-        body = re.compile(r"^#\[test\]\nfn .*?^}", re.M | re.S)
-        for name, module, functions, tests in (
-            ("blst", "bls_min_pk", 8, 7), ("blake2", "blake2", 13, 10),
-            ("curve25519_dalek", "edwards", 6, 7),
-        ):
+        signature = re.compile(r"^pub fn (\w+)\(([^)]*)\)(?: -> ((?:\w+::)*[\w<>]*(?:\[[^\]]+\]>?)?))?(?=;| \{|$)", re.M)
+        layout = re.compile(r"^pub (?:struct|enum) \w+ \{[^}]*}", re.M | re.S)
+        test = re.compile(r"^#\[test\]\nfn .*?^}", re.M | re.S)
+        for name, modules in inventory.items():
             with self.subTest(name=name):
-                self.assertNotIn(name, catalog)
-                self.assertIn(name, trial)
+                if catalogued:
+                    self.assertNotIn(name, trial)
+                    overlay = checkout.release_patches(root, pins)[name]
+                    self.assertEqual(catalog[name], overlay)
+                else:
+                    self.assertNotIn(name, catalog)
+                    overlay = trial[name]
                 if not (root / name / ".git").exists():
-                    self.skipTest(f"populate {name} for the field trial")
+                    self.skipTest(f"populate {name} for the host trials")
                 old, new = self.root / "old", self.root / "new"
-                for dest, overlay in ((old, None), (new, trial[name])):
+                for dest, patch_data in ((old, None), (new, overlay)):
                     dest.mkdir(exist_ok=True)
-                    checkout.export_package(root, dest, name, pins[name], overlay)
+                    checkout.export_package(root, dest, name, pins[name], patch_data)
                 manifest = Path(name) / "Kamotsu.toml"
-                self.assertEqual((old / manifest).read_bytes(), (new / manifest).read_bytes())
-                for suffix in (".spec.mkt", ".mkt"):
-                    path = Path(name) / "src" / (module + suffix)
-                    before, after = ((d / path).read_text() for d in (old, new))
-                    self.assertEqual(len(signature.findall(before)), functions)
-                    self.assertEqual(after.count("pub fn "), functions)
-                    self.assertEqual(signature.findall(after), signature.findall(before))
-                    self.assertEqual(layout.findall(after), layout.findall(before))
-                    if suffix == ".spec.mkt":
-                        self.assertNotRegex(after, r"(?m)^\s*requires\b")
-                        continue
-                    if name == "blake2":
-                        # Only these three new lines may differ inside the tests.
-                        for fact in ("state.bytes as int <= n as int",
-                                     "initial.inner.bytes as int <= i as int",
-                                     "expected.bytes as int <= i as int"):
-                            line = f"        invariant {fact}\n"
-                            self.assertEqual(after.count(line), 1)
-                            after = after.replace(line, "")
-                    self.assertEqual(len(body.findall(before)), tests)
-                    self.assertEqual(body.findall(after), body.findall(before))
+                if services:
+                    self.assertIn('makoto = "0.2.0"', (new / manifest).read_text())
+                else:
+                    self.assertEqual((old / manifest).read_bytes(), (new / manifest).read_bytes())
+                for module, expected in modules.items():
+                    functions, tests = expected[:2]
+                    unpaired = expected[2] if len(expected) == 3 else set()
+                    for suffix in (".spec.mkt", ".mkt"):
+                        path = Path(name) / "src" / (module + suffix)
+                        before, after = ((d / path).read_text() for d in (old, new))
+                        original = signature.findall(before)
+                        self.assertEqual(len(original), functions)
+                        self.assertEqual(after.count("pub fn "), functions)
+                        if services:
+                            # The 0.2 peer port added one absolute deadline at four entry points.
+                            deadlines = {"credit_session": {"open", "send", "receive"},
+                                         "soranet_session": {"connect"}}.get(module, set())
+                            self.assertLessEqual(deadlines, {fn for fn, _, _ in original})
+                            for index, (fn, args, result) in enumerate(original):
+                                if fn in deadlines:
+                                    prefix = "\n    deadline: u64," if args.startswith("\n") else "deadline: u64, "
+                                    original[index] = fn, prefix + args, result
+                        self.assertEqual(signature.findall(after), original)
+                        self.assertEqual(layout.findall(after), layout.findall(before))
+                        if suffix == ".mkt":
+                            if name == "blake2":
+                                # Only these three new lines may differ inside the tests.
+                                for fact in ("state.bytes as int <= n as int",
+                                             "initial.inner.bytes as int <= i as int",
+                                             "expected.bytes as int <= i as int"):
+                                    line = f"        invariant {fact}\n"
+                                    self.assertEqual(after.count(line), 1)
+                                    after = after.replace(line, "")
+                            self.assertEqual(len(test.findall(before)), tests)
+                            revised = test.findall(after)
+                            if name == "itoa":
+                                # The calls, literals, and every original assertion must survive.
+                                # Only snapshots and calls to these proof lemmas may be added.
+                                proof_line = re.compile(
+                                    r"^    (?:ghost let (?:old_unsigned|old_signed|old_min|old_max|previous)"
+                                    r" = (?:max|minimum|maximum);|proof \{ (?:exact|extended|negative_too_long)"
+                                    r"\([^;{}\n]*\); \})\n", re.M)
+                                revised = [proof_line.sub("", body) for body in revised]
+                            self.assertEqual(revised, test.findall(before))
+                        else:
+                            for declaration in signature.finditer(after):
+                                contract = after[declaration.end():].split(";", 1)[0]
+                                if module == "iroha_hash" and declaration[1] == "hash_prefix":
+                                    self.assertEqual(contract.strip(), "requires used <= bytes.len()")
+                                elif module == "sm3" and declaration[1] == "digest":
+                                    # Only full bytes representable by the 64-bit bit count.
+                                    limit = (2**64 - 1) // 8
+                                    self.assertEqual(contract.strip(), f"requires data.len() <= {limit}")
+                                else:
+                                    self.assertNotRegex(contract, r"(?m)^\s*requires\b")
+                            names = {item[0] for item in original}
+                            self.assertLessEqual(unpaired, names)
+                            # Unit-returning functions can state a positive example as a bare call.
+                            examples = re.findall(r"^example (\w+)\((?:(?!^example ).)*?\)\s*(==|!=|;)",
+                                                  after, re.M | re.S)
+                            self.assertEqual(len(examples), len(re.findall(r"^example ", after, re.M)))
+                            pairs = [(fn, "==" if op == ";" else op) for fn, op in examples]
+                            self.assertCountEqual(pairs, [(fn, op) for fn in names - unpaired for op in ("==", "!=")])
 
     def test_services_export_keeps_legacy_consumers_on_the_original_library(self):
         root = Path(checkout.__file__).resolve().parent

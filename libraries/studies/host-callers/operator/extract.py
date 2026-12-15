@@ -38,7 +38,7 @@ def check_inventory(source):
     for path in sorted(paths):
         digest.update(path.relative_to(source).as_posix().encode() + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
-    if digest.hexdigest() != "be43a4ff826fcb1fe6ef568f98bbcb983a888b4f02135986366701a763ef769e":
+    if digest.hexdigest() != "b080487b3dc02b53593a7d878c8d48c2d816f637dafd343b7b4e864828df6cb0":
         raise ValueError("Review the operator probe source inventory")
 
 
@@ -61,7 +61,9 @@ def private_definitions(source):
         record_decl = between(spec, "#[derive(Copy)]", "\n}").replace("pub ", "") + "}\n"
         default = between(text, f"pub fn defaults() -> {record}", "\n}") + "}\n"
         declarations.extend([record_decl, default.replace("pub fn defaults(", f"fn {name}(")])
-    body = (source / "curve25519_dalek/src/edwards.mkt").read_text()
+    path = source / "curve25519_dalek/src"
+    support, _ = (path / "edwards.spec.mkt").read_text().split("/// Iroha admission", 1)
+    body = support + (path / "edwards.mkt").read_text()
     body, removed = TEST.subn("", body)
     if removed != 7 or "#[test]" in body:
         raise ValueError("unexpected Edwards test inventory")

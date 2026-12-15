@@ -160,13 +160,13 @@ def check_replay(root, projection, primary_times):
     expect("independent replay and locked rebuild", repeated, replay)
 
 
-def check_modules(folder, report):
+def check_modules(folder, report, *, extra=(), listings=()):
     modules = report["modules"]
     lean = {path.name: digest(path) for path in folder.glob("*.lean")}
-    require(len(modules) == 39 and {name + ".lean" for name in modules} == lean.keys(),
+    require(len(modules) == 39 + len(extra) and set(extra) <= modules.keys() and {name + ".lean" for name in modules} == lean.keys(),
             "incomplete Lean module inventory")
     expect("module files", report["source"], {
-        **lean, **{k: digest(folder / k) for k in ("room-llvm.txt", "room-changed.txt")}})
+        **lean, **{k: digest(folder / k) for k in ("room-llvm.txt", "room-changed.txt", *listings)}})
     require(len({info["lean"] for info in modules.values()}) == 1, "different Lean versions")
     for name, info in modules.items():
         lines = (folder / (name + ".log")).read_text(encoding="utf-8").splitlines()
@@ -187,7 +187,7 @@ def check_modules(folder, report):
                 "missing theorem " + theorem)
 
 
-def check_entry(folder, entry, raw):
+def check_entry(folder, entry, raw, *, decoder=room_arm, variant="Room", branch_count=69):
     """Reconstruct the Lean instruction table from both retained LLVM listings."""
     base = int(entry["address"], 16)
     words = [w for w, in struct.iter_unpack("<I", raw)]
@@ -195,40 +195,40 @@ def check_entry(folder, entry, raw):
     def listing(name, changes):
         lines = (folder / name).read_text(encoding="utf-8").splitlines()
         rows = [line.strip() for line in lines if re.match(r"^\s*[0-9a-f]+:", line)]
-        require(len(rows) == len(words) == room_arm.COUNT, "LLVM row count " + name)
+        require(len(rows) == len(words) == decoder.COUNT, "LLVM row count " + name)
         ops = []
         for pc, row in enumerate(rows):
-            item = room_arm.compare_decode.ROW.fullmatch(row)
+            item = decoder.compare_decode.ROW.fullmatch(row)
             require(item and int(item[1], 16) == base + 4 * pc, f"LLVM address {name} {pc}")
             word = (int(item[2], 16) if len(item[2]) == 8 else
                     int.from_bytes(bytes.fromhex(item[2]), "little"))
             require(word == words[pc] ^ changes.get(pc, 0), f"LLVM bytes {name} {pc}")
             text = re.split(r"\s+(?:<|;|//)", item[3], 1)[0].strip()
-            ops.append(room_arm.operation(text, word, base))
+            ops.append(decoder.operation(text, word, base))
         return ops
 
-    ops = listing("room-llvm.txt", {})
-    altered = listing("room-changed.txt", room_arm.EDITS)
-    require(room_arm.selector_operands(ops) and
-            {i for i in range(len(ops)) if ops[i] != altered[i]} == room_arm.EDITS.keys(),
+    ops = listing(variant.lower() + "-llvm.txt", {})
+    altered = listing(variant.lower() + "-changed.txt", decoder.EDITS)
+    require(decoder.selector_operands(ops) and
+            {i for i in range(len(ops)) if ops[i] != altered[i]} == decoder.EDITS.keys(),
             "different selector operands")
     branches = {str(pc): int(op.split()[-1]) for pc, op in enumerate(ops)
                 if op.split()[0] in (".jump", ".bCond", ".higher", ".cbz", ".tbz", ".tbnz")}
-    expect("branch destinations", [entry["branches"], entry["destinations"]], [69, branches])
+    expect("branch destinations", [entry["branches"], entry["destinations"]], [branch_count, branches])
     controls = []
-    for pc, bit in room_arm.EDITS.items():
-        word, term = words[pc] ^ bit, room_arm.term(altered[pc])
-        controls.append(f"example : decodeRoom {pc} {word:#x} = some ({term}) := by rfl")
-    text = ((HERE / "RoomEntry.lean.in").read_text(encoding="utf-8")
+    for pc, bit in decoder.EDITS.items():
+        word, term = words[pc] ^ bit, decoder.term(altered[pc])
+        controls.append(f"example : decode{variant} {pc} {word:#x} = some ({term}) := by rfl")
+    text = ((HERE / (variant + "Entry.lean.in")).read_text(encoding="utf-8")
             .replace("@BYTES@", ", ".join(map(str, raw)))
             .replace("@WORDS@", ", ".join(map(hex, words)))
-            .replace("@LLVM@", ",\n  ".join(map(room_arm.term, ops)))
+            .replace("@LLVM@", ",\n  ".join(map(decoder.term, ops)))
             .replace("@CONTROLS@", "\n".join(controls)))
-    expect("generated selector", digest(folder / "RoomEntry.lean"), verify.digest(text.encode()))
+    expect("generated selector", digest(folder / (variant + "Entry.lean")), verify.digest(text.encode()))
 
 
-def check_sources(root, report):
-    folder, run = root / "room-proof", root / "room-run"
+def check_sources(root, report, *, proof_dir="room-proof"):
+    folder, run = root / proof_dir, root / "room-run"
     modules = report["modules"]
     with TemporaryDirectory(prefix="room-modules-") as tmp:
         names, previous = pay_verify.generate(root / "run", root / "carry", root / "pay-run", Path(tmp))

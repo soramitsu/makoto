@@ -11,7 +11,10 @@ from libraries.studies.qualification import require
 TARGETS = {
     "blst": "bls_min_pk::multiply_digit#s5.overflow.1",
     "blake2": "blake2::update#s64.overflow.1",
+    "record_reader": "compact_record::count#s11.overflow.1",
 }
+
+DEPENDENCIES = {"blst": ["sha2"], "record_reader": ["norito", "sha2", "simdutf8"]}
 
 
 def canonical(value):
@@ -29,7 +32,7 @@ def reject_zero_weights(tool, source, env):
     with tempfile.TemporaryDirectory(prefix="field-witness-") as tmp:
         root = Path(tmp).resolve()
         package = root / name
-        for sibling in ([name, "sha2"] if name == "blst" else [name]):
+        for sibling in [name, *DEPENDENCIES.get(name, [])]:
             shutil.copytree(source.parent / sibling, root / sibling, ignore=shutil.ignore_patterns("target"))
         release = package / "target/release"
         shutil.copytree(source / "target/release", release)

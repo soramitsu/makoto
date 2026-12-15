@@ -56,7 +56,7 @@ def check_driver(new, report, out):
     report.update(wrapper=adapter, driver=closure)
 
 
-def build(names, out, lean_bin):
+def build(names, out, lean_bin, *, prove=verify.prove):
     # Only schedule modules after their direct imports have passed BOTH checks.
     arm.require(names and len(names) == len(set(names)), "empty or duplicate module list")
     pending = {}
@@ -80,7 +80,7 @@ def build(names, out, lean_bin):
             # A long instruction reduction should not stall unrelated proofs.
             ready = [name for name, deps in pending.items() if deps <= results.keys()]
             for name in ready[:workers - len(jobs)]:
-                jobs[pool.submit(verify.prove, [name], {}, out, lean_bin)] = name
+                jobs[pool.submit(prove, [name], {}, out, lean_bin)] = name
                 del pending[name]
             arm.require(jobs, "cyclic Lean imports")
             finished, _ = wait(jobs, return_when=FIRST_COMPLETED)

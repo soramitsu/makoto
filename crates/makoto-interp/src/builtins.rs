@@ -38,7 +38,7 @@ pub(crate) fn is_console_01(i: Intrinsic) -> bool {
     )
 }
 
-/// The cap of a `vec_try_reserve` that the native runtime refuses without allocating.
+/// Byte budget of the native `mk_vec_grow` helper, before division by element size.
 const RESERVE_LIMIT: u64 = 1 << 62;
 
 fn breach<T>(what: impl Into<String>) -> X<T> {
@@ -129,7 +129,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Outcome::Done(Value::Unit))
             }
-            Intrinsic::Heap(op) => self.heap(op, params).map(Outcome::Done),
+            Intrinsic::Heap(op) => self.heap(op, target, params).map(Outcome::Done),
             Intrinsic::Sync(op) => self.sync(op, params),
             Intrinsic::Host(op) => {
                 let ret = match &target.ret {
@@ -142,7 +142,7 @@ impl<'p> Machine<'p> {
         }
     }
 
-    fn heap(&mut self, op: HeapOp, params: &mut [Slot]) -> X<Value> {
+    fn heap(&mut self, op: HeapOp, target: &Func, params: &mut [Slot]) -> X<Value> {
         Ok(match op {
             HeapOp::VecEnvCopy => {
                 let (data, cap) = vec_mut(val_mut(params, 0)?)?;
@@ -185,18 +185,25 @@ impl<'p> Machine<'p> {
             }
             HeapOp::VecNew => Value::Vec(Vec::new(), 0),
             HeapOp::VecTryReserve => {
+                let vector = &target.locals[target.params[0].local.index()].ty;
+                let Ty::Vec(element) = vector.base(self.p) else {
+                    return internal("vec_try_reserve expects a vector");
+                };
+                let stride = self.layouts.stride(self.p, element);
                 let n = u64_of(val(params, 1)?)?;
                 let (len, cap) = {
                     let (xs, cap) = vec_mut(val_mut(params, 0)?)?;
                     (xs.len() as u64, *cap)
                 };
+                // A size refusal must not consume an allocation-oracle answer.
+                let limit = stride.map_or(0, |bytes| RESERVE_LIMIT / bytes);
                 let ok = match len.checked_add(n) {
                     Some(want) if want <= cap => true,
-                    Some(want) if want <= RESERVE_LIMIT => {
+                    Some(want) if want <= limit => {
                         // The native growth policy (`mk_vec_grow`): double, or exactly the
                         // request when doubling is not enough.
                         if self.allocate() {
-                            let next = if cap <= RESERVE_LIMIT / 2 && cap * 2 > want { cap * 2 } else { want };
+                            let next = if cap <= limit / 2 && cap * 2 > want { cap * 2 } else { want };
                             *vec_mut(val_mut(params, 0)?)?.1 = next;
                             true
                         } else {

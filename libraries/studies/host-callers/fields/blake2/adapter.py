@@ -125,7 +125,7 @@ def run(tool, compiler, work, env, args, before, after):
         controls(tool, work, env, after)
     package = work / "adapter/blake2"
     extract(work / "trial/blake2", package)
-    qualify_export(tool, package, env, goals=532, cases=26, profile="makoto-linear/4",
+    qualify_export(tool, package, env, goals=533, cases=26, profile="makoto-linear/4",
                    capabilities=[], native=True, sanitize=args.sanitize)
     module = work / "module.json"
     with module.open("wb") as stream:

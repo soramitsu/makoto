@@ -28,10 +28,10 @@ def driver(base):
     return template.replace("@ORIGINAL@", functions)
 
 
-def run(base, fixture, out):
+def run(base, fixture, out, *, reference=mixes.HEADROOM):
     body = mixes.check_inputs(base, fixture)
     (out / "main.rs").write_text(driver(base))
-    (out / "selfcheck.rs").write_bytes(mixes.matching_reference(base, mixes.HEADROOM))
+    (out / "selfcheck.rs").write_bytes(mixes.matching_reference(base, reference))
     for name in ("kernel.o", "oracles.rs", "timing.rs"):
         shutil.copyfile(base / name, out / name)
         mixes.require(mixes.digest(out / name) == fixture.inputs[name], "changed input " + name)
@@ -47,7 +47,7 @@ def run(base, fixture, out):
     (out / "results.log").write_text(result)
     mixes.write(out / "manifest.json", {
         "baseline": fixture.image, "linked_sha256": fixture.body,
-        "reference": mixes.SOURCES["selfcheck.rs"], "headroom": mixes.HEADROOM,
+        "reference": mixes.SOURCES["selfcheck.rs"], "headroom": reference,
         "compiler": subprocess.check_output(["rustc", "--version"], text=True).strip(),
         "command": command,
         "files": {p.name: mixes.digest(p) for p in sorted(out.iterdir()) if p.is_file()},

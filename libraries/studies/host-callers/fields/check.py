@@ -24,9 +24,9 @@ from report import compare, read
 # Original and revised inventories for the entire wide consumer, including sha2 for blst.
 # Columns give (proved, total) before and after, then gained IDs and retired open IDs.
 EXPECTED = {
-    "blst": ((838, 898), (1034, 1041), 37, 16),
-    "curve25519_dalek": ((222, 259), (316, 325), 10, 18),
-    "blake2": ((462, 489), (541, 561), 7, 0),
+    "blst": ((838, 898), (1035, 1042), 37, 16),
+    "curve25519_dalek": ((222, 259), (444, 452), 12, 17),
+    "blake2": ((462, 489), (542, 562), 7, 0),
 }
 OPEN = {
     "bls_min_pk": bls_runtime.OPEN,
@@ -34,7 +34,6 @@ OPEN = {
         "field_boundaries": (33, 34),
         "point_group_and_small_order": (46,),
         "compressed_basepoint": (5,),
-        "canonical_encoding_and_scalar_bounds": (21,),
         "full_width_reduction": (4,),
         "secret_scalar_operations_on_group_boundaries": (21, 24),
         "montgomery_field_encoding_and_zero_inverse": (11,),
@@ -91,6 +90,20 @@ def check_linked(name, before, after):
           f"All {len(current)} remaining goals are test assertions.", flush=True)
 
 
+def edwards_controls(tool, release, env, report):
+    changes = [
+        ("canonical_y", "key[0] < 237", "key[0] < 238", ["s11.postcondition.1"]),
+        ("below_order", "scalar[i] < order[i]", "scalar[i] > order[i]", ["s18.postcondition.1"]),
+        ("y_limbs", "(value as u32) << shift", "(value as u32) << 0", ["s11.invariant_preserved.2"]),
+        ("width", "{ 26 } else { 25 }", "{ 25 } else { 26 }",
+         ["s5.postcondition.2", "s5.postcondition.3"]),
+        ("encode_field", "out[bit / 8] = combined;", "out[bit / 8] = 128;",
+         ["s10.invariant_preserved.1"]),
+        ("canonical_encoding_and_scalar_bounds", "scalar[0] -= 1;", "scalar[0] -= 0;", ["s21.assert.1"]),
+    ]
+    source_controls(tool, release, env, report, "curve25519_dalek", ["harness", "curve25519_dalek"], changes)
+
+
 def bls_controls(tool, release, env, report):
     changes = [
         ("multiply_digit", "(carry as u64)", "(digit as u64)", "s7.postcondition.1"),
@@ -100,24 +113,32 @@ def bls_controls(tool, release, env, report):
         ("verify_groups", "groups != digest_bytes / 32", "groups > digest_bytes / 32", "s131.postcondition.1"),
         ("decoded_point", "a >= BASE || b >= BASE", "a > BASE || b >= BASE", "s20.overflow.1"),
     ]
-    for item, before, after, suffix in changes:
+    ids = [row["id"] for row in report["obligations"]]
+    source_controls(tool, release, env, ids, "blst", ["blst", "sha2"],
+                    [(fn, old, new, [suffix]) for fn, old, new, suffix in changes])
+
+
+def source_controls(tool, release, env, ids, library, packages, changes):
+    """Make each edit separately and prove the original item in the same consumer."""
+    for item, before, after, suffixes in changes:
         with tempfile.TemporaryDirectory(dir=release.parent) as tmp:
             trial = Path(tmp)
-            for name in ("blst", "sha2"):
+            for name in packages:
                 shutil.copytree(release / name, trial / name,
                                 ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
-            prefix = "bls_min_pk::" + item
-            ids = [o["id"] for o in report["obligations"] if o["id"].startswith(prefix + "#")]
-            path = trial / "blst/src/bls_min_pk.mkt"
+            module = MODULE[library]
+            prefix = module + "::" + item
+            path = trial / library / "src" / f"{module}.mkt"
             path.write_text(edit(path.read_text(), item, before, after))
             proc = subprocess.run([tool, "--message-format", "json", "prove",
                                    "--native-proofs", "--item", prefix],
-                                  cwd=trial / "blst", env=env, capture_output=True, text=True)
+                                  cwd=trial / packages[0], env=env, capture_output=True, text=True)
             rows = [json.loads(line) for line in proc.stdout.splitlines() if line]
-            expected = prefix + "#" + suffix
-            require(outcomes(rows, proc.returncode, [expected]) == ids,
+            expected = [prefix + "#" + suffix for suffix in suffixes]
+            original = [key for key in ids if key.startswith(prefix + "#")]
+            require(outcomes(rows, proc.returncode, expected) == original,
                     f"Changed obligation inventory after editing {item}")
-            print(f"Changing {before!r} reopened {expected}", flush=True)
+            print(f"Changing {before!r} reopened {', '.join(expected)}", flush=True)
 
 
 def qualify_bls(tool, compiler, work, env, args):
@@ -130,7 +151,7 @@ def qualify_bls(tool, compiler, work, env, args):
     path = package / "src/bls_min_pk.mkt"
     path.write_text(bls_runtime.isolated(path.read_text()))
     # Four tests and 16 examples in this library, plus 28 SHA-2 dependency cases.
-    report = qualify_export(tool, package, env, goals=1029, cases=48, profile="makoto-linear/3",
+    report = qualify_export(tool, package, env, goals=1030, cases=48, profile="makoto-linear/3",
                             capabilities=[], native=True, sanitize=args.sanitize)
     if args.controls:
         bls_controls(tool, release, env, report)
@@ -175,6 +196,8 @@ def main():
             elif name == "blake2":
                 adapter.run(tool, compiler, work, env, args, before, after)
             else:
+                if args.controls:
+                    edwards_controls(tool, work / "trial", env, after)
                 reference = ["--reference", args.reference.resolve()] if args.reference else []
                 subprocess.run([sys.executable, "-B", HERE / "edwards/compare.py", "--kamotsu", tool,
                                 "--package", work / "trial" / name, *reference], check=True, env=env)

@@ -11,6 +11,146 @@ The qualification target is a **particular linked Darwin ARM64 Mach-O image** an
 | Progress and normal returns | The progress driver checks finite execution for linked scalar, SHA, CRC and UTF-8 routines and records which Core entries still need full termination proofs. A separate checker proves preservation of saved stack canaries and takes each epilogue through its normal branch under the Darwin ABI. [Entry progress](../formal/native/release/library_progress.py) · [Stack guards](../formal/native/release/guard_package.py) |
 | Timed executable | The benchmark executable is a separately linked input. The verifier checks the specialized String frame encoder, preflight, prefix writes and hardware CRC on that executable and binds the result to its image and timing log. Library entry evidence alone cannot identify those instructions. [Benchmark verifier](../formal/native/release/benchmark.py) · [Reproduction commands](../formal/native/README.md) |
 
+## Store demo
+
+On December 14, 2026 the [store driver](../formal/native/kvstore/verify.py)
+replayed the local, unreviewed `makoto-linear/4` release and checked its
+Ofuda (`14955e1d…91efbc28`) and executable (`d911a64b…c06fc89d`).
+After correcting vector growth in the interpreter, the same driver
+verified Ofuda `1ad26d36…66d8b002`. The executable and all 29 Core
+traces were byte-identical. The two simulation reports differed only
+in the verified Ofuda digest. The wider collision and rollback tests
+exercise Core and generated C separately from these linked demo runs.
+The interpreter trace file carries both the Core and generated C digests.
+The driver requires the verified identities and all 2,031 source proofs.
+See the [reproduction commands](native-proof-tasks.md#lookup-and-undo-in-the-linked-store).
+
+The [simulator](../formal/native/kvstore/machine.py) started at `LC_MAIN`
+and stepped 36,262 instructions across the clean run and all 28 possible
+first allocation failures. Together they reached 1,087 of 1,299 text words
+and 18 of 24 stub words. Every failure stopped at the refused allocation
+count. The [read checks](../formal/native/kvstore/reads.py) matched the
+expected flag, output, allocation interval, Boolean reply and next
+instruction at all 26 reached calls.
+
+| Read of `colour` | Calls reached | Allocations on success | Expected reply |
+| --- | ---: | --- | --- |
+| After overwrite | 14 | 16 and 17 | `green` |
+| After deletion | 9 | 21 | Missing |
+| After undo | 3 | 27 and 28 | `green` |
+
+The [stateful Lean replay](../formal/lean/audit/NativeProof/DemoTable.lean.inc)
+independently derives the same 28 request sizes in order and the prefix
+through each refusal. Undo copies the key and rebuilds the five-byte value
+at requests 22–26. It reuses the bucket slot left by deletion. Request 27
+therefore belongs to the final read. This agreement concerns the observed
+demo path and the modeled store operations.
+
+The [history proof](../formal/lean/audit/NativeProof/HistoryCapacity.lean.inc)
+generalizes reuse of a deleted slot to every reachable store in the
+model. The separate [retry audit](../formal/lean/audit/NativeProof/retry_execution.py)
+checks 83 consecutive calls, including 60 allocation refusals, against
+the interpreter and instrumented process C. It records 17 history node
+lifetimes. These calls bypass the linked demo entry point. They add no
+instruction coverage to the 29 runs above.
+
+With `--lean`, the [local decoder](../formal/native/kvstore/ReadSites.lean.inc)
+checks 17 raw words independently of LLVM's operand text. It checks both
+Boolean results for each call. The first rejection jumps to cleanup.
+The second rejection reaches the shared epilogue with status 1.
+The last read inverts its result into the status register. These claims
+assume normal returns with a Boolean in W0 from `show` and preservation
+of X19 and SP by the drop routine. Reversing the second branch permits
+execution to continue on a failed read. The
+[controls](../formal/native/kvstore/controls.py) reject ten altered traces
+and expose four changed-image counterexamples without executing those
+images on the host.
+
+### Releasing undo histories
+
+On December 15 the [drop audit](../formal/native/kvstore/drop_sites.py)
+checked both history destructors in the same executable. The
+[Lean decoder](../formal/native/kvstore/DropCode.lean.inc) takes the 36
+little-endian instruction words directly from the executable. It also
+decodes the three instructions of the shared import stub and checks
+that its address calculation selects the slot bound to `_free`.
+
+The [execution proof](../formal/native/kvstore/DropExecution.lean.inc)
+follows the decoded loads, branches, register moves, calls and stack
+pairs for arbitrary finite chains. It allows the modeled volatile
+registers to change at each normal return from `free`. It restores the
+incoming SP, X19, X20, frame pointer and saved caller pairs. A direct
+node call needs 32 bytes of private stack per node. A non-null box
+adds a 32-byte wrapper frame. A null box returns without a push.
+These exact peaks exclude stack use inside libSystem.
+
+The [memory proof](../formal/native/kvstore/DropMemory.lean.inc)
+replays each node read against the live blocks at that step. Every
+byte loaded from a node is initialized and in range. Addresses do not wrap.
+An absent previous value needs no payload bytes. Each owned buffer is
+released once. A direct node call leaves the root live. The box
+wrapper also frees the root. The
+[composition](../formal/native/kvstore/DropSafety.lean.inc) assumes
+correctly linked fields, private stack space and disjoint blocks.
+
+The Python scan finds eleven direct calls. The [caller check](../formal/native/kvstore/DropCallers.lean.inc)
+decodes two calls inside the pair, two that pass stack locals, one to
+the box wrapper and six that select the same root for a subsequent
+free. The six continuations use a direct call, a shared branch or a
+tail transfer. The proof checks the register and branch patterns and
+appends the corresponding release to the helper's trace. It assumes
+entry through the argument move and normal execution of the caller's
+continuation, including its register restores. The
+sites at `0x10000071c` and `0x100001024` are checked statically and
+were never reached by the 29 demo runs.
+
+The [observations](../formal/native/kvstore/drops.py) cover 50 invocations
+across those runs. They include 49 node calls, one box call and three
+unboxed roots on the stack. Counting nested releases only once gives
+94 frees inside the helpers and 25 by their callers. The
+[linked proof](../formal/native/kvstore/DropImage.lean.inc) reconstructs
+the active fields from 72-byte dumps. Fourteen distinct combinations
+of helper, chain and entry SP cover
+all 50 calls, with local peaks of 32, 64 and 96 bytes in 29, 15 and six
+calls respectively. The observer rejected 20 altered records. A separate
+Lean counterexample replaces the wrapper's final branch with a return.
+SP and the return address still match, but the root leaks.
+
+The [undo proof](../formal/native/kvstore/DropDetach.lean.inc) starts
+at `0x1000008cc`. The three words before the argument move read the
+link at X20 + 56, clear it and save the pointer at SP + 192. For an
+owned, nonempty chain and a writable, disjoint stack slot, the
+[link update](../formal/native/kvstore/DetachedChain.lean.inc) and
+[little-endian store](../formal/native/kvstore/StackStore.lean.inc)
+leave only the head to destroy. With 32 bytes of private stack for
+the helper, the modeled releases spare the entire tail and both
+stores preserve every byte of its allocations. Omitting the clear
+would free the saved node for every nonempty tail.
+
+The clean run and refusals 27 and 28 reach that code with the same
+three-node input. Lean checks the captured links, bounds and separation
+against the head and tail at the two subsequent destructor calls.
+The simulator also compares the registers, stack and heap across the
+cut and checks all five surviving allocations at final cleanup.
+
+The model assumes the ARM64 instruction semantics used by the decoder,
+the loader's section and import identities, isolated saved stack pairs,
+freeable heap storage for each released block and a normally returning
+`free` that preserves other live storage.
+The proof starts with a valid chain. Establishing that precondition
+from arbitrary linked writes and proving that the caller always has
+enough stack remain open.
+
+### Simulator scope
+
+The full traces trust the [loader](../formal/native/kvstore/linked.py),
+Apple LLVM, `dyld_info` and the Python machine. They use fixed stack
+and heap addresses, zeroed successful allocations, modeled memory
+operations and successful standard output. The runs check access ranges,
+stack initialization, call returns, saved registers and all frees. Other
+layouts, unvisited instructions, host failures and arbitrary input
+programs remain outside this qualification.
+
 ## NiuePay reconciliation benchmark
 
 The [batch audit](../formal/native/reconciliation/README.md) targets the
@@ -68,13 +208,101 @@ an initially zero record.
 The input model assumes stable columns separated from the output and
 stack. Descriptors, local slots and registers still use a tagged model.
 
-The audit trusts the binary reader, byte export, Core translator, instruction
-semantics, tagged memory model, Rust adapter and closure lifts, and ABI
-preconditions. Construction of the captured column vectors,
-the surrounding clock and scheduling loop, the assertion handler and
-other targets remain outside the theorem. This is a
-separate unreviewed S0 library rehearsal. It contributes no entries to
-the Norito release inventory.
+The [grouped maintenance audit](../formal/native/reconciliation/README.md#grouped-maintenance)
+checks a separate 280-word body. It recovers 64 branch sites and
+33 paths across the two loop heads at words 68 and 120. The six paired
+[stores](../formal/native/reconciliation/GroupedWriteback.lean) at
+202–207 determine the full record even without assuming an initial
+store bank. The [reached edge](../formal/native/reconciliation/GroupedTrace.lean)
+supplies the actual CPU at word 202 or the malformed-input bypass at
+208. [Ledger completion](../formal/native/reconciliation/GroupedStores.lean)
+joins the stores to the public bytes between all 16 calls. A separate
+[stack audit](../formal/native/reconciliation/GroupedFrame.lean) checks
+the 128-byte frame, including the saved scheduled pair and its rollback
+reload. The [112-byte version](../formal/native/reconciliation/FrameMemory.lean)
+has its own slot inventory.
+
+The [guard](../formal/native/reconciliation/AdapterGuard.lean),
+[descriptor construction](../formal/native/reconciliation/DescriptorMemory.lean)
+and [return](../formal/native/reconciliation/AdapterExit.lean) account
+for 34, 37 and 5 words of the Rust adapter. The
+[call proof](../formal/native/reconciliation/AdapterCall.lean.in)
+checks the remaining BL at word 71, its signed displacement, the
+target and the link register under relocation. The Python lift binds
+the shared adapter to all six images. The byte lemmas rely on layout,
+separation, normal call and return, initialization and register tags.
+A single untagged execution deriving these premises remains open.
+
+The [count-first audit](../formal/native/reconciliation/README.md#count-first-reconciliation)
+covers 299 words and 69 branch sites. The loop heads at 66 and 120
+give 13 and 20 paths. The [register check](../formal/native/reconciliation/CountMachine.lean.in)
+excludes stack accesses at words 66–112. The
+[trace](../formal/native/reconciliation/CountTrace.lean) requires x0
+to still hold the totals pointer on reaching the stores at 284 or
+bypassing them at 290. The [store proof](../formal/native/reconciliation/CountStores.lean)
+decodes the six paired writes and suffix through RET at 298.
+[Ledger completion](../formal/native/reconciliation/CountLedger.lean)
+uses the reached CPU and transports the 96 bytes between the 16
+calls. The entry and row model uses the 128-byte frame bound.
+
+The [caller audit](../formal/native/reconciliation/README.md#rust-caller-and-returned-tuple)
+adds all 281 Rust caller words. It checks 16 calls to the adapter,
+32 branches to a common assertion block, the 176/160/128-byte frame
+split and the 96-byte tuple. [ClosureVerdict](../formal/native/reconciliation/ClosureVerdict.lean)
+proves that a modeled normal return exists exactly for valid rows
+under the capture, layout, separation and initialization premises.
+Every such return encodes the original fold and restores SP and
+the return address. Only count-first has this composed result here.
+The other five callers share the checked plan. Temporary assertion
+slots and callee scratch memory are projected out. The saved register
+tags and the ABI interpretation of live registers remain assumptions.
+
+The [deferred ARM64 audit](../formal/native/reconciliation/README.md#deferred-arm64-execution)
+separately checks 354 instructions and 67 branches. The loop heads at
+76 and 130 cover deferred publication and checked fallback. The
+[record proof](../formal/native/reconciliation/DeferredOutput.lean)
+connects selected column bytes, returned count and status, 15 store
+sites and the 96-byte record under the input and separation premises.
+
+The [deferred caller proof](../formal/native/reconciliation/README.md#deferred-caller-and-first-refusal)
+checks the measured 281-word closure and 77-word adapter with that
+354-word body. Its 480-byte stack comprises 176 bytes in the caller,
+160 in the adapter and 144 in the tagged callee. It derives descriptor
+and ledger bytes for each of 16 ranges and follows both continuations.
+From zero, a million valid rows produce the Rust tuple with all seven
+sums. At the first invalid row the proof binds the prefix ledger and
+both assertion arguments to the original input.
+
+The [stack extension](../formal/native/reconciliation/README.md#deferred-stack-bytes)
+checks the tagged callee against the same byte memory used by the
+caller and adapter. The batch has 35 SP-related instructions. At RET
+each restored x19 through x30 agrees with its final eight-byte slot.
+The adapter reloads FP and LR from the resulting memory. This is a
+proof under the modeled semantics. It introduces no runtime checks.
+The layout, assembly lifts and caller proof are specific to this
+executable. Keep these results separate from the count-first image
+and from the signed Norito totals.
+
+The [driver extension](../formal/native/reconciliation/README.md#receipt-array-to-closure)
+models the generation and encoding of a million 160-byte receipts.
+It derives the eight vector contents, their headers and the selected
+closure call. For any seed, one edit from any of the thirteen
+benchmark classes stops execution at the edited position. The instruction
+reader checks 259 words and rejects all 8,288 single-bit edits. The
+model preserves a separate receipt array on both exits. A Rust and C
+probe checks 50 million live bytes, 576 additional receipts, 61 growth
+checkpoints and 12 refusals with retries. It exercises all 26
+combinations of defect and receipt kind and two valid controls.
+
+The audit trusts the binary reader, byte export, Core translator,
+instruction semantics, tagged memory model, Rust lifts and ABI
+preconditions. It assumes readable receipt fields, successful allocation
+and relocation, and preservation of live state across intervening calls.
+The correspondence of the modeled generator to the compiled arithmetic,
+the surrounding clock and scheduling loop, the assertion handler
+and other targets remain outside the theorem. This
+separate unreviewed S0 rehearsal contributes no entries to the Norito
+release inventory.
 
 ## Optimized signed release
 

@@ -1,0 +1,109 @@
+import ClosureResult
+
+/-!
+The actual closure byte strings from the six measured images have
+a common first 280 words. Only the last BL to the panic routine varies.
+The ledger theorem below uses the count-first callee exclusively.
+-/
+namespace NiuePay.A64.ClosureImage
+open NiuePay.Batch ColumnMemory ClosureFrame ClosureMemory
+set_option maxRecDepth 8192
+set_option maxHeartbeats 4000000
+
+def first : Word := @FIRST@
+def panic : Word := @PANIC@
+def bytes : List Nat := [@BYTES@]
+def image : List Nat := [@WORDS@]
+
+theorem endian : readWords bytes = some image := by rfl
+
+theorem bound : ClosureResult.Code image first panic := ⟨rfl, rfl, rfl⟩
+
+def family : List (List Nat × Word) := [@FAMILY@]
+
+def accepts (raw : List Nat) (target : Word) : Bool :=
+  match readWords raw with
+  | none => false
+  | some words =>
+    words.take 14 == prefixWords && (words.drop 261).take 17 == suffixWords &&
+      ClosureCalls.agrees words first target
+
+theorem common : family.length = 6 ∧
+    ∀ e ∈ family, accepts e.1 e.2 = true := by
+  have ok : family.all (fun e => accepts e.1 e.2) = true := by rfl
+  exact ⟨rfl, List.all_eq_true.mp ok⟩
+
+-- The 77-word adapters have a common address. Their own BL to the
+-- batch is relocated separately for each build.
+def targets : List (Nat × Word) := [@TARGETS@]
+
+theorem destinations (slide : Word) :
+    ∀ pair ∈ targets, AdapterCall.bl pair.1 (slide + (AdapterCall.start + 71*4)) =
+      some (slide + pair.2, slide + (AdapterCall.start + 72*4)) := by
+  have localJump : ∀ pair ∈ targets, AdapterCall.bl pair.1 (AdapterCall.start + 71*4) =
+      some (pair.2, AdapterCall.start + 72*4) := by
+    simp only [targets, List.mem_cons, List.not_mem_nil, or_false]
+    intro pair h
+    rcases h with rfl|rfl|rfl|rfl|rfl|rfl <;> rfl
+  exact fun pair mem => AdapterCall.relocate (localJump pair mem) slide
+
+theorem success {x : Regs} {m : Memory} {cols : Word} {b : Bases} {rows : List Row}
+    (slide : Word) (p : Private x cols b (sliceLengths 1000000))
+    (capture : read64 m (x 0) = some cols)
+    (hdr : Header m cols b (sliceLengths 1000000))
+    (source : Backing m b (sliceLengths 1000000) rows)
+    (valid : ∀ r ∈ rows, r.valid) :
+    ClosureResult.Success image first panic slide x cols b m rows :=
+  ClosureResult.million bound slide p capture hdr source valid
+
+def expected : List ClosureCalls.ResultPair := measuredRanges.map fun (lo,hi) => (hi-lo,0)
+
+theorem assertion (results : List ClosureCalls.ResultPair) (size : results.length = 16)
+    (changed : results ≠ expected) (slide : Word) :
+    ClosureCalls.run image first panic results = some 278 ∧
+    ClosureCalls.jump image first slide 280 =
+      some (slide + panic, slide + ClosureCalls.address first 281) :=
+  ⟨ClosureCalls.rejected bound.calls results size changed, (ClosureCalls.linked bound.calls slide).1⟩
+
+namespace Controls
+
+def agrees (words : List Nat) := ClosureCalls.agrees words first panic
+
+@EDITS@
+
+-- A range gap still has individually consistent argument and count literals.
+def gap := (image.set 14 0x529fffd5).set 18 0x529fffc3
+theorem missedRow :
+    (ClosureCalls.decode gap first panic).isSome = true ∧ agrees gap = false := ⟨rfl,rfl⟩
+
+-- An unshifted MOVZ in either width yields the same unsigned immediate.
+def alternate : List Nat := [@ALTERNATE@]
+theorem widths : alternate ≠ image ∧ agrees alternate = true := by
+  refine ⟨?_, rfl⟩
+  intro h
+  have diff := congrArg (fun ws => ws[14]?) h
+  change some 0xd29ffff5 = some 0x529ffff5 at diff
+  contradiction
+
+def check := ClosureCalls.run image first panic
+
+example : check expected = some 261 := by rfl
+example : check (expected.set 0 (65534,0)) = some 278 := by rfl
+example : check [(65534,0)] = some 278 := by rfl
+example : check [(65535,0), (65535,1)] = some 278 := by rfl
+example : check [(65535,0), (65535,0)] = none := by rfl
+example : check (expected.set 15 (16975,1)) = some 278 := by rfl
+example : check (expected.set 0 (ClosureCalls.observe 65535 0xff00)) = some 261 := by rfl
+example : check (expected.take 15) = none := by rfl
+example : check (expected ++ [(0,0)]) = none := by rfl
+end Controls
+
+#print axioms endian
+#print axioms bound
+#print axioms common
+#print axioms destinations
+#print axioms success
+#print axioms assertion
+#print axioms Controls.missedRow
+#print axioms Controls.widths
+end NiuePay.A64.ClosureImage

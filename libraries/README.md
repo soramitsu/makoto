@@ -60,6 +60,42 @@ python3 -B "$work/export/num_bigint/conformance/compare.py" \
     --kamotsu "$PWD/target/release/kamotsu" --deps "$IROHA_DEPS"
 ```
 
+Five more 0.1 libraries use the same pinned export and verification procedure.
+Each keeps its original manifest, public executable signatures and tests.
+
+| `--export-release` package | Goals | Tests and examples | What the contracts cover |
+| --- | ---: | ---: | --- |
+| `arrayvec` | 96 | 14 | Exact appended bytes and length, untouched storage outside a write, and preservation on refusal |
+| `ctr` | 71 | 2 | Unchanged 12-byte prefix and big-endian counter addition modulo 2³² |
+| `ed25519` | 97 | 10 | Lossless component conversion and an exact 64-byte length check |
+| [`itoa`](patches/itoa-ff071007-proofs.patch) | 420 | 10 | Exact signed and unsigned decimal bytes through 128 bits, untouched bytes outside the write and an unchanged buffer on refusal |
+| `subtle` | 66 | 14 | Byte equality, initialized ranges, invalid extents and selection by a choice bit |
+
+For example, run `python3 -B scripts/check-services-libraries.py --package arrayvec --native`
+to test the pinned export, verify its local unreviewed release and compare
+the cold locked rebuild. The runner also changes the arithmetic evidence
+for one bounds check in each new export and recomputes its digest. The
+verifier must reject the modified weights at that goal. The [linked byte checks](studies/host-callers/diagnostics/README.md#byte-and-client-interfaces)
+also exercise the same sources under the 0.2 consumer. The signature
+package handles wire bytes. Verification lives in `ed25519_dalek`.
+The byte checks make no claim about machine-code timing.
+
+The decimal writer reserves one output byte per digit as it divides by
+ten. It writes the quotient first and the sign last. The largest magnitude
+requires 39 recursive levels. The runner changes the digit, write position,
+sign, carry, recursive limit and a short-buffer assertion in separate copies.
+Each [edit](conformance/itoa/check.py) must reopen the expected obligations.
+To compare both execution modes with the 364 Rust records, cache the locked
+Rust dependencies and run the comparison from a disposable export.
+
+```sh
+work=$(mktemp -d)
+kamotsu="$PWD/target/release/kamotsu"
+python3 -B libraries/checkout.py --export-release itoa "$work/export"
+(cd "$work/export/itoa/conformance" && cargo fetch --locked)
+CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/itoa/conformance/compare.py" --kamotsu "$kamotsu"
+```
+
 ### Exporting a services library
 
 For Makoto 0.2, `--export-services` selects the services patches in
@@ -88,7 +124,7 @@ kamotsu --package "$work/services/getrandom" test --native \
     --world "$work/services/getrandom/conformance/world.json"
 ```
 
-To check all seven services exports and four compatibility libraries, build the
+To check all seven services exports and nine compatibility libraries, build the
 release compiler and run `python3 -B scripts/check-services-libraries.py --native`.
 Use `--package tungstenite` to select the WebSocket export and its linked
 dependencies. The native run includes 14 loopback checks. On Apple ARM64
@@ -110,7 +146,7 @@ for the work on the client and peer. The [field and digest trials](studies/host-
 exercise BLS, Edwards and BLAKE2 under a 0.2 consumer. The
 [configuration diagnostic](studies/host-callers/diagnostics/) tracks
 missing examples separately from open proofs. These overlays remain
-outside the release catalog while their test assertions are open.
+outside the release catalog. The caller trials still have open test assertions.
 
 Declare a library in the consuming package's `Kamotsu.toml`. The path is relative to that manifest. For example, the Norito example uses this dependency.
 

@@ -36,9 +36,10 @@ initialized words of empty streams and the little-endian pending block
 for `abc`. Each example checks what its contract admits or excludes.
 The interpreter tests the concrete outcome separately.
 
-Coverage goes from 462/489 to 541/561. Every old ID and class survives,
-all 72 added goals replay, and seven previously open IDs now replay.
-They cover both counter increments and five test assertions. The 20
+Coverage goes from 462/489 to 542/562. Every old ID and class survives.
+All 73 added goals replay, including the refinement of the empty stream
+used in client examples. Seven previously open IDs now replay. They
+cover both counter increments and five test assertions. The 20
 remaining assertions compare digest bytes. The three controls reject
 an off-by-one capacity check, a double increment and adding the end
 position in place of the block length. Each control checks the exact
@@ -60,10 +61,10 @@ wrong-sized destination. Six [adapter examples](paired.mkt.in)
 join the original 20 to cover all 13 entry points. The ten upstream test
 functions remain in the linked proof inventory above.
 
-The comparison library replays 532 obligations. All 26 examples pass in
+The comparison library replays 533 obligations. All 26 examples pass in
 the interpreter, checked native code, ASan and TSan. The unreviewed
 release verifies with no assumptions or capabilities. A cold locked
-rebuild reproduces 535 files including the lock.
+rebuild reproduces 536 files including the lock.
 
 The [independent comparison](compare.py) checks generated C against
 Python `hashlib` in 17,088 cases. These include all 15 literal expected

@@ -46,7 +46,7 @@ def build(base, root, body, fixture, inputs, meta):
     require(platform.platform() == meta["platform"], "different platform")
     root.mkdir()
     for name in inputs:
-        data = (mixes.matching_reference(base, mixes.HEADROOM) if name == "selfcheck.rs"
+        data = (mixes.matching_reference(base, fixture.reference) if name == "selfcheck.rs"
                 else (base / name).read_bytes())
         (root / name).write_bytes(data)
     require(files(root, inputs) == inputs, "changed prepared source")
@@ -85,8 +85,9 @@ def build(base, root, body, fixture, inputs, meta):
     })
 
 
-def check(base, root, measure=False):
-    fixture = replace(mixes.room_fixture(base), reference=mixes.HEADROOM)
+def check(base, root, measure=False, *, fixture=None):
+    if fixture is None:
+        fixture = replace(mixes.room_fixture(base), reference=mixes.HEADROOM)
     body = mixes.check_inputs(base, fixture)
     meta = json.loads((base / "manifest.json").read_bytes())
     timing.check(base, meta)

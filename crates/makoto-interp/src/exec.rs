@@ -220,6 +220,7 @@ pub(crate) struct Machine<'p> {
     alloc_failure: AllocFailure,
     alloc_rng: crate::sched::SplitMix64,
     pub(crate) allocations: u64,
+    pub(crate) layouts: crate::layout::Layouts,
     pub(crate) world: World,
     pub(crate) world_pos: crate::world::Cursor,
     // --- [0.2] tasks and cells.
@@ -465,6 +466,7 @@ impl<'p> Machine<'p> {
             alloc_failure: options.alloc_failure,
             alloc_rng: crate::sched::SplitMix64::new(alloc_seed ^ 0xa110_c0de),
             allocations: 0,
+            layouts: crate::layout::Layouts::default(),
             world: options.world.clone(),
             world_pos: crate::world::Cursor::default(),
             sched: Sched::new(options.sched_seed),

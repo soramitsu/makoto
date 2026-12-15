@@ -1,0 +1,143 @@
+"""Exercise both original BLAKE3 tests, all stream examples and Rust XOF prefixes.
+
+The default uses the pinned Git library and the retained Rust outputs.
+Supply a client or peer export to check its module in the same wide consumer.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+if __package__:
+    from .check import compile_driver, ordered_ids_and_classes
+else:
+    from check import compile_driver, ordered_ids_and_classes
+from libraries import checkout
+from libraries.studies.configuration.controls import edit, outcomes
+from libraries.studies.qualification import isolated_env, require
+from report import inventory, read
+
+HERE = Path(__file__).resolve().parent
+TREE = "sha256:6d57eaea6c76e591d24007b455430e972a4eb8a281357d5069028a990d7ba8f5"
+VECTORS = "258f7f5157a33f2dc2ffa6d5923c25172793cf3c71db6d60779d68b65d10fae3"
+INVENTORY = "f8895b019b4f1e98b4159a09d3a49d33dc5f3f4dab697e0a18225be8e2b2bc4d"
+MANIFEST = """[package]
+name = "harness"
+version = "0.1.0"
+edition = "2027"
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+[dependencies]
+blake3 = {path="../blake3"}
+[capabilities]
+time = true
+"""
+OPEN = {
+    "rust_prefixes": range(14, 45, 3),
+    "rust_derive_key_and_extended_output_for_empty_and_tree_inputs": (8, 16, 24, 27),
+}
+CONTROLS = [
+    ("start", "start_mode(IV, 0)", "start_mode(IV, 32)", ["s2.postcondition.2"]),
+    ("stack_cv", "at + 7", "at + 8", ["s22.bounds.1"]),
+    ("push", "state.used > 64", "state.used >= 64", ["s18.postcondition.5", "s18.postcondition.6"]),
+    ("advance", "n = n / 2;", "n = n / 3;",
+     ["s14.invariant_preserved.1", "s14.invariant_preserved.2", "s14.invariant_preserved.3"]),
+    ("advance", "state.chunk = next;", "state.chunk = 0;", ["s53.postcondition.2", "s53.postcondition.3"]),
+]
+
+
+def generate(deps, work):
+    candidates = sorted(deps.glob("libblake3-*.rlib"))
+    require(candidates, "No compiled Rust BLAKE3 library in --deps")
+    reference = work / "reference"
+    for library in candidates:
+        proc = subprocess.run(["rustc", "--edition=2021", "-Dwarnings", "-L", f"dependency={deps}",
+                               "--extern", f"blake3={library}", HERE / "blake3_reference.rs", "-o", reference],
+                              capture_output=True, text=True)
+        if proc.returncode == 0:
+            return subprocess.check_output([reference])
+    raise RuntimeError(f"Could not link the Rust BLAKE3 reference. {proc.stderr}")
+
+
+def reference_bytes(bundled, external=None):
+    data = bundled.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == VECTORS, "Review the bundled Rust BLAKE3 vectors")
+    require(external is None or external == data, "Rust BLAKE3 outputs differ from the bundled vectors")
+    return data
+
+
+def controls(tool, work, env):
+    report = work / "coverage.json"
+    package = work / "harness"
+    subprocess.run([tool, "proof-coverage", "--report", report], cwd=package, env=env, check=True)
+    rows = read(report, "harness", TREE)
+    require(ordered_ids_and_classes(rows) == INVENTORY, "Review the BLAKE3 obligation IDs and classes")
+    expected = {f"blake3::{name}#s{n}.assert.1" for name, steps in OPEN.items() for n in steps}
+    pending = {key for key, row in rows.items() if not row["replayed"]}
+    require(len(rows) == 381 and pending == expected and all(rows[k]["class"] == "assert" for k in pending),
+            f"Review BLAKE3 wide consumer goal inventory and remaining assertions {pending ^ expected}")
+    print(f"BLAKE3 wide consumer replayed {len(rows) - len(pending)}/{len(rows)} obligations", flush=True)
+    path = work / "blake3/src/blake3.mkt"
+    original = path.read_text()
+    for item, before, after, suffixes in CONTROLS:
+        path.write_text(edit(original, item, before, after))
+        prefix = f"blake3::{item}"
+        proc = subprocess.run([tool, "--message-format", "json", "prove", "--native-proofs", "--item", prefix],
+                              cwd=package, env=env, text=True, capture_output=True)
+        result = [json.loads(line) for line in proc.stdout.splitlines() if line]
+        reopened = [f"{prefix}#{suffix}" for suffix in suffixes]
+        require(outcomes(result, proc.returncode, reopened) == [key for key in rows if key.startswith(prefix + "#")],
+                f"Changed BLAKE3 proof inventory for {item}")
+        print(f"Changing {before!r} reopened {', '.join(reopened)}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("export", type=Path, nargs="?", help="complete iroha or iroha_p2p trial export")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--deps", type=Path, help="Iroha target/debug/deps built with the active rustc")
+    inputs.add_argument("--vectors", type=Path, help="directory with previously generated reference.txt")
+    parser.add_argument("--driver", type=Path, help="previously built blake3.rs")
+    parser.add_argument("--controls", action="store_true", help="also check proof coverage and reject altered streams")
+    parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/release/kamotsu")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="makoto-blake3-") as tmp:
+        work = Path(tmp).resolve()
+        if args.export:
+            source = args.export.resolve()
+            name, _, tree = inventory(source)
+            require(name in ("iroha", "iroha_p2p"), "Expected a client or peer export")
+            print(f"Source tree {tree}", flush=True)
+            shutil.copytree(source / "blake3", work / "blake3", ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
+        else:
+            libraries = HERE.parents[2]
+            pins = checkout.load_sources(libraries)
+            trial = checkout.release_patches(HERE.parent, pins)
+            checkout.export_package(libraries, work, "blake3", pins["blake3"], trial["blake3"])
+        external = None
+        if args.deps:
+            external = generate(args.deps.resolve(), work)
+        elif args.vectors:
+            external = (args.vectors / "reference.txt").read_bytes()
+        data = reference_bytes(HERE / "blake3_vectors.txt", external)
+        driver = args.driver.resolve() if args.driver else compile_driver(work, "blake3")
+        env = isolated_env(work)
+        env.setdefault("KAMOTSU_JOBS", "3")
+        package = work / "harness"
+        (package / "src").mkdir(parents=True)
+        (package / "Kamotsu.toml").write_text(MANIFEST)
+        (package / "src/main.mkt").write_text("fn main() uses time { let now = os_steady_ms(); }\n")
+        subprocess.run([driver, package, TREE], cwd=work, input=data, env=env, check=True)
+        if args.controls:
+            tool = work / "kamotsu"
+            shutil.copy2(args.kamotsu, tool)
+            tool.chmod(0o555)
+            controls(tool, work, env)
+
+
+if __name__ == "__main__":
+    main()

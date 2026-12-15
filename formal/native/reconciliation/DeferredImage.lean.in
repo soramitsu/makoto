@@ -1,0 +1,91 @@
+import DeferredFailure
+
+/-!
+The linked deferred executable. Both return cases start from the same
+1,124 bytes. The adapter and the batch are fixed in the imported modules.
+-/
+namespace NiuePay.A64.Deferred.Image
+open NiuePay.Batch ColumnMemory ClosureFrame
+set_option maxRecDepth 16384
+set_option maxHeartbeats 4000000
+
+def first : Word := @FIRST@
+def panic : Word := @PANIC@
+def bytes : List Nat := [@BYTES@]
+def image : List Nat := [@WORDS@]
+
+theorem endian : readWords bytes = some image := by rfl
+
+theorem bound : Verdict.Code image first panic := ⟨rfl, rfl, rfl⟩
+
+theorem counters :
+    (ClosureCalls.decode image first panic).map (fun cs => cs.map (fun c => decide (c.site ≤ 33))) =
+      some (true :: true :: List.replicate 14 false) := by rfl
+
+def run (slide : Word) (x : Regs) (m : Memory) (noise : Send.Noise) :=
+  (readWords bytes).bind fun insns => Verdict.execute insns first panic slide x m noise
+
+variable {x : Regs} {cols : Word} {b : Bases} {m : Memory} {rows : List Row}
+
+theorem outcome (input : Verdict.Input x cols b m rows) (slide : Word) (noise : Send.Noise) :
+    Verdict.Result x m rows first panic slide (run slide x m noise) (Plan.timed rows) := by
+  rw [run, endian]
+  exact Verdict.verdict bound input slide noise
+
+theorem iffValid (input : Verdict.Input x cols b m rows) (slide : Word) (noise : Send.Noise) :
+    (∃ ret, run slide x m noise = some (.ok ret)) ↔ ∀ r ∈ rows, r.valid := by
+  rw [run, endian]
+  exact Verdict.iffValid bound input slide noise
+
+theorem refused (input : Verdict.Input x cols b m rows) (slide : Word) (noise : Send.Noise)
+    (bad : ∃ r ∈ rows, ¬r.valid) :
+    ∃ last, run slide x m noise =
+        some (.assertion (slide + panic) (slide + ClosureCalls.address first 281)
+          (offset (sp x) 96) (offset (sp x) 112) last) ∧
+      Sequence.Failed x last ∧ Verdict.Safe x m last := by
+  have inv : ¬(∀ r ∈ rows, r.valid) := by
+    obtain ⟨r,h,f⟩ := bad
+    exact fun ok => f (ok r h)
+  have result := outcome input slide noise
+  cases h : Plan.timed rows with
+  | none => rw [h] at result; exact result
+  | some t =>
+    exact False.elim (inv ((Plan.iffValid input.source.size).mp ⟨t,h⟩))
+
+theorem firstInvalid (input : Verdict.Input x cols b m rows) (slide : Word) (noise : Send.Noise)
+    (bad : ∃ r ∈ rows, ¬r.valid) :
+    Failure.Result x m rows first panic slide (run slide x m noise) := by
+  rw [run, endian]
+  exact Failure.firstInvalid bound input slide noise bad
+
+namespace Controls
+
+def agrees (words : List Nat) := ClosureCalls.agrees words first panic
+
+@EDITS@
+
+-- All counts still match their respective arguments, with one row skipped.
+def gap := (image.set 14 0x529fffd5).set 18 0x529fffc3
+theorem missedRow :
+    (ClosureCalls.decode gap first panic).isSome = true ∧ agrees gap = false := ⟨rfl,rfl⟩
+
+def alternate : List Nat := [@ALTERNATE@]
+theorem widths : alternate ≠ image ∧ agrees alternate = true := by
+  refine ⟨?_, rfl⟩
+  intro h
+  have diff := congrArg (fun ws => ws[14]?) h
+  change some 0xd29ffff5 = some 0x529ffff5 at diff
+  contradiction
+
+end Controls
+
+#print axioms endian
+#print axioms bound
+#print axioms counters
+#print axioms outcome
+#print axioms iffValid
+#print axioms refused
+#print axioms firstInvalid
+#print axioms Controls.missedRow
+#print axioms Controls.widths
+end NiuePay.A64.Deferred.Image

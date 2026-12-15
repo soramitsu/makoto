@@ -13,6 +13,19 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 
 
+# Shared with the token-based check of the complete machine initializer.
+MACHINE_INIT = """
+        let alloc_seed=match options.alloc_failure{AllocFailure::Seed(s)=>s,_=>0,};
+        Machine{p,limits,check,coverage,input:None,stream:None,err_stream:None,out:Vec::new(),err:Vec::new(),
+            steps:0,workspace_bytes:0,rec:Recorder{max:limits.max_records,..Recorder::default()},
+            memo:Memo::default(),mut_entry_needed:BTreeMap::new(),owning_locals:Vec::new(),consts:BTreeMap::new(),
+            alloc_failure:options.alloc_failure,alloc_rng:crate::sched::SplitMix64::new(alloc_seed^0xa110_c0de),
+            allocations:0,layouts:crate::layout::Layouts::default(),
+            world:options.world.clone(),world_pos:crate::world::Cursor::default(),
+            sched:Sched::new(options.sched_seed),cur:TaskMeta::main(),}
+    """
+
+
 def lift(machine, api, value, kernel):
     machine = re.sub(r"//[^\n]*", "", machine)
     scheduler = (ROOT / "crates/makoto-interp/src/sched.rs").read_text()
@@ -95,15 +108,7 @@ def lift(machine, api, value, kernel):
         coverage:None,options:RunOptions::default(),}
     """)
     frame_method(api, "fn coverage(&self)", "self.coverage.as_ref()")
-    frame_method(machine, "fn with_options(", """
-        let alloc_seed=match options.alloc_failure{AllocFailure::Seed(s)=>s,_=>0,};
-        Machine{p,limits,check,coverage,input:None,stream:None,err_stream:None,out:Vec::new(),err:Vec::new(),
-            steps:0,workspace_bytes:0,rec:Recorder{max:limits.max_records,..Recorder::default()},
-            memo:Memo::default(),mut_entry_needed:BTreeMap::new(),owning_locals:Vec::new(),consts:BTreeMap::new(),
-            alloc_failure:options.alloc_failure,alloc_rng:crate::sched::SplitMix64::new(alloc_seed^0xa110_c0de),
-            allocations:0,world:options.world.clone(),world_pos:crate::world::Cursor::default(),
-            sched:Sched::new(options.sched_seed),cur:TaskMeta::main(),}
-    """)
+    frame_method(machine, "fn with_options(", MACHINE_INIT)
     # Entry starts at depth zero. The single-task fragment cannot switch.
     # Nested calls, return slots and loop continuations are checked in full.
     frame_method(scheduler, "fn main() -> Self", "Self::new(MAIN_TASK)")
@@ -200,6 +205,7 @@ def main():
     if wrong_tick == tick:
         raise ValueError("step mutant was not observed")
     attempts = [
+        (machine.replace("layouts: crate::layout::Layouts::default(),", ""), api, value, kernel),
         (
             machine.replace(
                 "Outcome::Fault(fault), Vec::new()",
@@ -255,7 +261,8 @@ end NativeProof.RuntimeEntry
     elif out.read_text() != text:
         raise ValueError("changed invocation or resource gates; regenerate and recheck")
     print(
-        "Matched argument binding, production invocation and outcome gates; rejected four controls and lifted the wrong step limit."
+        f"Matched argument binding, production invocation and outcome gates. Rejected {len(attempts)} controls "
+        "and lifted the wrong step limit."
     )
 
 

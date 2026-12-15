@@ -9,9 +9,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from libraries.conformance.itoa.check import check_decimal
 from libraries.conformance.num_bigint.check import check_wide_slices
 from libraries.studies.configuration import check as configuration
-from libraries.studies.qualification import isolated_env, qualify_export
+from libraries.studies.qualification import isolated_env, qualify_export, reject_zero_weights
 
 # Expected obligations and executed cases. Pin both so a dropped example or
 # an empty native run cannot look like a successful migration.
@@ -27,9 +28,21 @@ CASES = {
     "base64": (334, 9),
     "num_bigint": (531, 23),
     "simdutf8": (305, 6),
+    "arrayvec": (96, 14),
+    "ctr": (71, 2),
+    "ed25519": (97, 10),
+    "subtle": (66, 14),
+    "itoa": (420, 10),
 }
 # These dependencies keep the 0.1 API, manifest and proof interpretation.
-LEGACY = {"sha1", "base64", "num_bigint", "simdutf8"}
+LEGACY = {"sha1", "base64", "num_bigint", "simdutf8", "arrayvec", "ctr", "ed25519", "subtle", "itoa"}
+BOUNDS_CONTROLS = {
+    "arrayvec": "arrayvec::try_extend_from_slice#s36.bounds.1",
+    "ctr": "ctr32_be::block_at#s24.bounds.1",
+    "ed25519": "ed25519::split#s6.bounds.1",
+    "subtle": "subtle::equal_range#s28.bounds.1",
+    "itoa": "itoa::unsigned#s16.bounds.1",
+}
 # Pure libraries must stay pure even if a policy file is added to a patch.
 CAPABILITIES = {
     "getrandom": ["rand"],
@@ -54,8 +67,12 @@ def qualify(tool, work, name, native, sanitize):
     report = qualify_export(tool, package, env, goals=goals, cases=cases,
                             profile="makoto-linear/3" if name in LEGACY else "makoto-linear/4",
                             capabilities=CAPABILITIES.get(name, []), native=native, sanitize=sanitize)
+    if name == "itoa":
+        check_decimal(tool, package, env, report)
     if name == "num_bigint":
         check_wide_slices(tool, package, env, report)
+    if name in BOUNDS_CONTROLS:
+        reject_zero_weights(tool, package, env, BOUNDS_CONTROLS[name])
 
 
 def main():

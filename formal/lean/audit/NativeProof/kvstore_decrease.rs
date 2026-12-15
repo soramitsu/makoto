@@ -1,8 +1,11 @@
 // Observe the real linked package through the public compiler interfaces.
 use makoto_front::{check_linked_package_with_std, source_map, LanguageProfile, Options};
-use std::{env, fmt::Write, fs};
+use makoto_interp::{AllocFailure, Interpreter};
+use serde_json::json;
+use std::{env, fmt::Write, fs, path::Path};
 
-fn observe(files: &[(String, Vec<u8>)], admitted: bool) -> (ukehi::LeanBundle, String, String) {
+fn observe(files: &[(String, Vec<u8>)], out: Option<&Path>) -> (ukehi::LeanBundle, String) {
+    let admitted = out.is_some();
     let input = files
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
@@ -59,7 +62,30 @@ fn observe(files: &[(String, Vec<u8>)], admitted: bool) -> (ukehi::LeanBundle, S
         !admitted
     );
     let mut inventory = String::new();
-    if admitted {
+    if let Some(out) = out {
+        // Run the same validated program that supplied every theorem type.
+        // Failures are zero-based internally and one-based in the CLI.
+        let mut runs = Vec::new();
+        for fail_at in std::iter::once(None).chain((1..=28).map(Some)) {
+            let fault = fail_at.map_or(AllocFailure::Never, |n| AllocFailure::At(n - 1));
+            let mut stdout = Vec::new();
+            let entry = Interpreter::new(p).unwrap().with_alloc_failure(fault)
+                .run_entry(&mut stdout).unwrap();
+            let run = entry.run;
+            assert!(run.contracts_ok() && run.unknown.is_empty()
+                && run.conformance.is_empty() && run.dropped_records == 0);
+            assert_eq!(stdout, run.output);
+            runs.push(json!({
+                "fail_at": fail_at, "allocations": run.allocations,
+                "stdout": stdout, "stderr": run.stderr,
+                "status": entry.exit_status.expect("demo did not return"),
+            }));
+        }
+        let traces = json!({"core": p.digest().unwrap().to_string(), "runs": runs});
+        fs::write(out.join("traces.json"), serde_json::to_vec(&traces).unwrap()).unwrap();
+        fs::write(out.join("core.json"), p.to_canonical_json().unwrap()).unwrap();
+        let generated = makoto_cgen::emit_c(p, makoto_cgen::Mode::Release).unwrap();
+        fs::write(out.join("process.c"), generated).unwrap();
         // Definition admission cannot discharge or replace the ordinary
         // termination obligation for the recursive edge.
         let edge = bundle.goal("kvstore::replay#d.termination.1").unwrap();
@@ -75,7 +101,7 @@ fn observe(files: &[(String, Vec<u8>)], admitted: bool) -> (ukehi::LeanBundle, S
             writeln!(inventory, "{}\t{}\t{}", o.id, o.class.as_str(), g.digest).unwrap();
         }
     }
-    (bundle, inventory, p.to_canonical_json().unwrap())
+    (bundle, inventory)
 }
 
 fn main() {
@@ -91,8 +117,7 @@ fn main() {
             (format!("src/{name}"), fs::read(&path).unwrap())
         })
         .collect::<Vec<_>>();
-    let (bundle, inventory, core) = observe(&files, true);
-    fs::write(out.join("core.json"), core).unwrap();
+    let (bundle, inventory) = observe(&files, Some(&out));
     fs::write(out.join("inventory.tsv"), inventory).unwrap();
     assert_eq!(bundle.goal_names.len(), 2031);
     for item in ["view", "restore", "replay", "origin"] {
@@ -240,7 +265,7 @@ fn main() {
         let source = std::str::from_utf8(bytes).unwrap();
         assert_eq!(source.matches(before).count(), 1, "{before}");
         *bytes = source.replace(before, after).into_bytes();
-        observe(&changed, false);
+        observe(&changed, None);
     }
     print!("{}", bundle.defs);
 }

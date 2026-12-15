@@ -25,6 +25,7 @@ on:
       - 'examples/**'
       - 'libraries/checkout.py'
       - 'libraries/conformance/base64/**'
+      - 'libraries/conformance/itoa/**'
       - 'libraries/conformance/num_bigint/**'
       - 'libraries/studies/qualification.py'
       - 'libraries/studies/configuration/**'
@@ -67,7 +68,13 @@ jobs:
           for name in ("iroha_pasta", "zeroize", "getrandom", "tempfile", "iroha_observer_store",
                        "tungstenite", "sha1", "base64", "simdutf8", "norito", "sha2",
                        "toml", "iroha_config_base", "num_bigint", "iroha_primitives",
-                       "blst", "blake2", "curve25519_dalek", "iroha_config"):
+                       "blst", "blake2", "curve25519_dalek", "iroha_config",
+                       "iroha_version", "iroha_data_model", "iroha_sumeragi", "blake3",
+                       "bech32", "http", "httparse", "k256", "sm2", "sm3", "iroha_p2p",
+                       "keccak", "sha3", "hex", "iroha_crypto", "argon2", "chacha20", "poly1305",
+                       "chacha20poly1305", "x25519_dalek", "module_lattice", "ml_kem", "ml_dsa", "soranet_pq",
+                       "iroha_model_base", "iroha_genesis", "ed25519_dalek", "iroha_torii_shared", "itoa",
+                       "iroha", "arrayvec", "ed25519", "subtle", "ctr", "polyval", "ghash"):
               checkout(root, name, pins[name], check=False)
           PY
       - name: Check pinned library exports and patch integrity offline
@@ -75,6 +82,7 @@ jobs:
           python3 -B libraries/test_checkout.py
           python3 -B -m unittest libraries.studies.configuration.test_check
           python3 -B libraries/studies/host-callers/test_report.py
+          python3 -B libraries/studies/host-callers/diagnostics/test_remaining.py
       - name: Test registry resolution, source locks and generator replay
         run: |
           cargo test --release --locked -p kamotsu \
@@ -99,6 +107,8 @@ jobs:
           python3 -B scripts/check-contracts.py
       - name: Verify and reproduce pinned services library releases without Lean
         run: python3 -B scripts/check-services-libraries.py
+      - name: Check the standalone POLYVAL and GHASH trials
+        run: python3 -B libraries/studies/host-callers/check_field_hashes.py
       - name: Check the configuration interpreter budget
         run: bash libraries/studies/configuration/diagnostics.sh
 
@@ -221,6 +231,7 @@ jobs:
       - name: Check the allocation guarantee and every failure in the store demo
         run: |
           cargo test --release --locked --offline -p makoto-front --lib -- kvstore_ tests_02::alloc_result
+          cargo test --release --locked --offline -p kamotsu --test services_reserve
           cargo test --release --locked --offline -p kamotsu --test services_acceptance -- kvstore_demo_
       - name: Replay both libraries and the linked store before installing Lean
         run: |
@@ -239,7 +250,9 @@ jobs:
           lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination
           lake env python3 -B audit/NativeProof/linked_library_coverage.py --release --prove-all \
             --text "$out/text.json" --collections "$out/collections.json" --kvstore "$out/kvstore.json" \
-            --kamotsu "$out/kamotsu" --report-controls --remaining "$out/remaining.tsv"
+            --kamotsu "$out/kamotsu" --report-controls --remaining "$out/remaining.tsv" \
+            --traces "$out/traces.json"
+          test -s "$out/traces.json"
           test -f "$out/remaining.tsv"
           test ! -s "$out/remaining.tsv"
       - name: Check proof mutations and invalid tables
@@ -298,6 +311,11 @@ jobs:
           /usr/bin/python3 -B libraries/studies/host-callers/check_primitives.py
       - name: Check field and digest trials under wide slice bounds
         run: /usr/bin/python3 -B libraries/studies/host-callers/fields/check.py --controls
+      - name: Check the BLAKE3 stream, carry proofs and reference outputs
+        if: matrix.runner == 'ubuntu-24.04'
+        run: /usr/bin/python3 -B libraries/studies/host-callers/diagnostics/blake3.py --controls
+      - name: Verify the pinned record readers and reject altered proof weights
+        run: /usr/bin/python3 -B libraries/studies/host-callers/check_records.py --controls
       - name: Check configuration trial assertions, example coverage and reader limits
         if: matrix.runner == 'ubuntu-24.04'
         env:
@@ -307,7 +325,9 @@ jobs:
           trial="$RUNNER_TEMP/configuration-trial"
           /usr/bin/python3 -B "$study/export.py" iroha_config "$trial"
           target/release/kamotsu --package "$trial/iroha_config" proof-coverage --report "$trial/coverage.json"
-          /usr/bin/python3 -B "$study/diagnostics/check.py" --config-regressions "$trial"
+          /usr/bin/python3 -B "$study/diagnostics/check.py" --config-regressions --open-goals "$trial/open.tsv" "$trial"
+          /usr/bin/python3 -B "$study/diagnostics/decimal.py" "$trial"
+          /usr/bin/python3 -B "$study/diagnostics/signed_residue.py" "$trial"
           /usr/bin/python3 -B "$study/operator/check.py" --kamotsu target/release/kamotsu "$trial"
       - name: Compare edited service proofs with fresh releases
         if: matrix.runner == 'ubuntu-24.04'

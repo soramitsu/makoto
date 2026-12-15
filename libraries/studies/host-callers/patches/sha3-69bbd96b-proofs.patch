@@ -1,0 +1,179 @@
+diff --git a/src/sha3.mkt b/src/sha3.mkt
+index b39236a..56ada68 100644
+--- a/src/sha3.mkt
++++ b/src/sha3.mkt
+@@ -1,4 +1,7 @@
+-fn width(algorithm: Algorithm) -> usize {
++fn width(algorithm: Algorithm) -> usize
++    ensures result == output_size(algorithm)
++    ensures result <= 64
++{
+     match algorithm {
+         Algorithm::Sha3_224 => 28,
+         Algorithm::Sha3_256 => 32,
+@@ -10,7 +13,10 @@ fn width(algorithm: Algorithm) -> usize {
+     }
+ }
+
+-fn rate(algorithm: Algorithm) -> usize {
++fn rate(algorithm: Algorithm) -> usize
++    ensures result == block_size(algorithm)
++    ensures 72 <= result <= 168
++{
+     match algorithm {
+         Algorithm::Shake128 => 168,
+         Algorithm::Shake256 => 136,
+@@ -29,6 +35,9 @@ pub fn new(algorithm: Algorithm) -> Hasher {
+ }
+
+ pub fn update(ctx: &mut Hasher, data: &[u8]) {
++    if ctx.offset >= rate(ctx.algorithm) {
++        return;
++    }
+     let added = update_range(&mut ctx, &data, 0, data.len());
+     assert added;
+ }
+@@ -38,6 +47,12 @@ pub fn update_range(ctx: &mut Hasher, data: &[u8], start: usize, end: usize) ->
+         return false;
+     }
+     let block = rate(ctx.algorithm);
++    if ctx.offset >= block {
++        return false;
++    }
++    if start == end {
++        return true;
++    }
+     let mut lanes = ctx.lanes;
+     let mut pos = ctx.offset;
+     let mut i = start;
+@@ -58,7 +73,11 @@ pub fn update_range(ctx: &mut Hasher, data: &[u8], start: usize, end: usize) ->
+     true
+ }
+
+-fn finish(ctx: &Hasher) -> Reader {
++fn finish(ctx: &Hasher) -> Reader
++    requires ctx.offset < block_size(ctx.algorithm)
++    ensures result.rate == block_size(ctx.algorithm) && result.offset == 0
++    ensures 72 <= result.rate <= 168
++{
+     let block = rate(ctx.algorithm);
+     let suffix: u8 = match ctx.algorithm {
+         Algorithm::Keccak256 => 0x01,
+@@ -74,10 +93,17 @@ fn finish(ctx: &Hasher) -> Reader {
+ }
+
+ pub fn reader(ctx: &Hasher) -> Option<Reader> {
+-    if width(ctx.algorithm) == 0 { Some(finish(&ctx)) } else { None }
++    if width(ctx.algorithm) == 0 && ctx.offset < rate(ctx.algorithm) {
++        Some(finish(&ctx))
++    } else {
++        None
++    }
+ }
+
+ pub fn read(stream: &mut Reader, out: &mut [u8]) {
++    if stream.rate == 0 || stream.rate > 200 || stream.offset > stream.rate || out.len() == 0 {
++        return;
++    }
+     let mut lanes = stream.lanes;
+     let mut pos = stream.offset;
+     let mut i: usize = 0;
+@@ -99,7 +125,7 @@ pub fn read(stream: &mut Reader, out: &mut [u8]) {
+
+ pub fn finalize(ctx: &Hasher, out: &mut [u8]) -> bool {
+     let size = width(ctx.algorithm);
+-    if size != 0 && size != out.len() {
++    if (size != 0 && size != out.len()) || ctx.offset >= rate(ctx.algorithm) {
+         return false;
+     }
+     let mut stream = finish(&ctx);
+diff --git a/src/sha3.spec.mkt b/src/sha3.spec.mkt
+index 5e79e5c..3fff8c1 100644
+--- a/src/sha3.spec.mkt
++++ b/src/sha3.spec.mkt
+@@ -24,22 +24,80 @@ pub struct Reader {
+     offset: usize,
+ }
+
+-pub fn new(algorithm: Algorithm) -> Hasher;
++spec fn output_size(a: Algorithm) -> int {
++    match a {
++        Algorithm::Sha3_224 => 28,
++        Algorithm::Sha3_256 => 32,
++        Algorithm::Sha3_384 => 48,
++        Algorithm::Sha3_512 => 64,
++        Algorithm::Keccak256 => 32,
++        Algorithm::Shake128 => 0,
++        Algorithm::Shake256 => 0,
++    }
++}
++
++spec fn block_size(a: Algorithm) -> int {
++    match a {
++        Algorithm::Shake128 => 168,
++        Algorithm::Shake256 => 136,
++        _ => 200 - 2 * output_size(a),
++    }
++}
+
+-pub fn update(ctx: &mut Hasher, data: &[u8]);
++pub fn new(algorithm: Algorithm) -> Hasher
++    ensures result.algorithm == algorithm && result.offset == 0 && result.lanes == [0u64; 25];
++
++pub fn update(ctx: &mut Hasher, data: &[u8])
++    ensures ctx.algorithm == old(ctx).algorithm
++    ensures old(ctx).offset < block_size(old(ctx).algorithm) ==> ctx.offset < block_size(ctx.algorithm)
++    ensures data.len() == 0 ==> ctx == old(ctx);
+
+ /// Absorb exactly [start, end). An invalid range leaves the sponge unchanged.
+ pub fn update_range(ctx: &mut Hasher, data: &[u8], start: usize, end: usize) -> bool
+-    ensures !result ==> ctx == old(ctx);
++    ensures result == (start <= end && end <= data.len() && old(ctx).offset < block_size(old(ctx).algorithm))
++    ensures result ==> ctx.algorithm == old(ctx).algorithm && ctx.offset < block_size(ctx.algorithm)
++    ensures (!result || start == end) ==> ctx == old(ctx);
+
+ /// Begin a SHAKE stream. Fixed-size algorithms return None.
+-pub fn reader(ctx: &Hasher) -> Option<Reader>;
++pub fn reader(ctx: &Hasher) -> Option<Reader>
++    ensures match result {
++        Some(r) => output_size(ctx.algorithm) == 0 && r.offset == 0
++            && r.rate == block_size(ctx.algorithm) && 72 <= r.rate <= 168,
++        None => output_size(ctx.algorithm) != 0 || ctx.offset >= block_size(ctx.algorithm),
++    };
+
+-pub fn read(stream: &mut Reader, out: &mut [u8]);
++pub fn read(stream: &mut Reader, out: &mut [u8])
++    ensures stream.rate == old(stream).rate
++    ensures 1 <= old(stream).rate <= 200 && old(stream).offset <= old(stream).rate
++        ==> stream.offset <= stream.rate
++    ensures out.len() == 0 ==> stream == old(stream);
+
+ /// Read the digest or SHAKE prefix. Fixed-size algorithms require an exact output length.
+ pub fn finalize(ctx: &Hasher, out: &mut [u8]) -> bool
++    ensures result == (ctx.offset < block_size(ctx.algorithm)
++        && (output_size(ctx.algorithm) == 0 || output_size(ctx.algorithm) == out.len()))
+     ensures !result ==> out == old(out);
+
+ pub fn digest(algorithm: Algorithm, data: &[u8], out: &mut [u8]) -> bool
++    ensures result == (output_size(algorithm) == 0 || output_size(algorithm) == out.len())
+     ensures !result ==> out == old(out);
++
++const EMPTY: Hasher = Hasher { algorithm: Algorithm::Sha3_256, lanes: [0u64; 25], offset: 0 };
++const FIRST: Hasher = Hasher { algorithm: Algorithm::Sha3_256, lanes: [97u64, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], offset: 1 };
++const START: Reader = Reader { lanes: [1u64; 25], rate: 136, offset: 0 };
++const NEXT: Reader = Reader { lanes: [1u64; 25], rate: 136, offset: 1 };
++example new(Algorithm::Sha3_256) == EMPTY;
++example new(Algorithm::Shake256) != EMPTY;
++example update(EMPTY => FIRST, b"a");
++example update(EMPTY => FIRST, b"") != ();
++example update_range(EMPTY => FIRST, b"cat", 1, 2) == true;
++example update_range(EMPTY => EMPTY, b"cat", 2, 4) != true;
++example reader(EMPTY) == None;
++example reader(FIRST) != Some(START);
++example read(START => NEXT, [9] => [1]);
++example read(START => NEXT, [] => []) != ();
++example finalize(EMPTY, [9u8; 31] => [9u8; 31]) == false;
++example finalize(FIRST, [9u8; 33] => [9u8; 33]) != true;
++example digest(Algorithm::Shake128, b"abc", [] => []) == true;
++example digest(Algorithm::Sha3_224, b"abc", [0] => [0]) != true;

@@ -374,8 +374,19 @@ assertions](../formal/lean/audit/NativeProof/StoreCallerUndo.lean.inc)
 after a second write. The caller distinguishes a successful pop from a
 failed undo and a failed write. The [demo](../formal/lean/audit/NativeProof/StoreDemo.lean.inc)
 checks its literal keys, the branches that inspect the lookup result and
-the bounds of its byte comparison. The output stream and exit status are
-checked separately by [execution tests](../crates/kamotsu/tests/services_acceptance.rs).
+the bounds of its byte comparison. An independent
+[caller projection](../formal/lean/audit/NativeProof/demo_execution.py)
+checks the exact comparison loop and explores the validated entry and
+display functions on every store reply, keeping hit bytes symbolic.
+The [execution proof](../formal/lean/audit/NativeProof/DemoExecution.lean.inc)
+supplies the six original comparison propositions with their concrete
+binders, including the saved index before increment. Induction gives
+termination and byte equality for arbitrary valid slices. The caller's
+status, output and sequence of calls follow for any such replies, assuming
+successful output and normal returns. This trusts the Core projection,
+the correspondence of the loop model and the primitive semantics.
+The [execution tests](../crates/kamotsu/tests/services_acceptance.rs)
+also exercise actual interpreter and generated C executions.
 
 The pure postcondition of `get` describes hits and misses. Its
 [allocation guarantee](../kotowari/01-language.md#errors-conditional-on-allocation-failure-02)
@@ -383,14 +394,373 @@ is checked separately by the [front end](../crates/makoto-front/src/alloc_result
 The audit requires that guarantee on the public declaration. An
 [independent projection](../formal/lean/audit/NativeProof/get_allocation.py)
 reads validated Core for `get`, key construction and value lookup. It
-retains the outer result tags, the search branch and the ordered
-reservation outcomes. The [trace proof](../formal/lean/audit/NativeProof/GetAllocation.lean.inc)
+retains the outer result tags, key, bucket, selected index, lengths,
+copy sources and ordered reservation outcomes. The
+[trace proof](../formal/lean/audit/NativeProof/GetAllocation.lean.inc)
 allows either search result. On a normal return the first failed
 reservation ends the read with an error. A successful miss makes no
-value reservation. Two inverted guards demonstrate the spurious error
-that each would allow. This argument trusts the projection and primitive
-semantics. It neither assumes allocation succeeds nor adds a premise to
-the emitted propositions.
+value reservation. A hit returns the selected bytes, including an empty
+vector. Search and byte copying are modeled by their results.
+
+The [growth proof](../formal/lean/audit/NativeProof/ByteReserve.lean)
+uses 64-bit words, valid owned byte blocks and an allocator that may
+refuse a request. A successful allocation supplies fresh zeroed storage.
+Copying and freeing disjoint storage have their usual effects. The
+[comparison](../formal/lean/audit/NativeProof/byte_reserve.py) pins the
+reviewed code and model and runs the extracted C helpers and Rust
+decision against a common mathematical reference. The correspondence
+between the code and Lean definitions still depends on review.
+
+The [element-size proof](../formal/lean/audit/NativeProof/WideReserve.lean)
+assumes a valid length and capacity and a positive stride in bytes.
+It relates the 64-bit C calculation to the interpreter's checked sum.
+The request and any doubling must fit the byte budget. The old block
+survives a refusal. On success the requested byte count fits a word,
+the old storage is copied and there is room for the requested elements.
+The proof preserves bytes. Interpreting copied headers as uniquely
+owned pointers still depends on the representation and the lifetime
+of the objects they reference.
+
+The [interpreter](../crates/makoto-interp/src/layout.rs) derives the
+stride from the validated vector parameter. The
+[layout proof](../formal/lean/audit/NativeProof/ElementLayout.lean)
+uses a finite graph with backward references for by-value dependencies.
+It relates the [checked arithmetic](../formal/lean/audit/NativeProof/LayoutArithmetic.lean)
+to mathematical sizes and alignments of the modeled C fields. For every
+representable layout, the proof supplies the positive stride needed by
+the growth theorem. This assumes the leaf ABI, the representation of
+nullable pointers and the record and union rules. The
+[cache model](../formal/lean/audit/NativeProof/LayoutCache.lean)
+proves that a demand-driven traversal on a fixed graph gives the same
+layout as the uncached computation after any sequence of queries.
+It starts with an empty cache or one whose entries already agree with
+that graph. A cached overflow is a hit. A separate counterexample shows
+why a type ID alone cannot justify reuse across programs. The
+[Rust probe](../formal/lean/audit/NativeProof/layout_cache.rs) checks
+the actual private map, including the entry for a refined atomic payload.
+The mapping from Core types to graph nodes, the Rust implementation of
+the traversal and cache, the C emitter and target compiler remain trusted.
+The [layout checks](../formal/lean/audit/NativeProof/layout_cases.py)
+compare 153 generated element types and the linked store with the actual
+interpreter and C measurements. The [boundary tests](../crates/kamotsu/tests/services_reserve.rs)
+compare the interpreter with checked and release C on 20 concrete types.
+The [store harness](../formal/lean/audit/NativeProof/wide_reserve.c)
+also checks the 48-byte entry layout, every allocation size and the
+reachable storage after failures and retries. These finite tests add
+no assumptions or obligations to the native proof profile.
+
+The [copy proof](../formal/lean/audit/NativeProof/ByteCopy.lean)
+uses this capacity bound to prove the C subtraction guard passes,
+the interpreter's sum fits a machine word and each offset is in range.
+It assumes the source bytes are readable and disjoint from the owned
+destination. A nonempty copy overwrites only the appended interval.
+For fresh vectors the final visible bytes equal the entire input.
+The [generated C checks](../formal/lean/audit/NativeProof/byte_copy.py)
+exercise the actual call sites.
+
+The [search model](../formal/lean/audit/NativeProof/SearchRead.lean.inc)
+supplies a four-bucket table for the read proof. Its hash step is at most
+264 before reduction for any input byte. The selected index is in range,
+no earlier key in that chain matches and the returned value is independent
+of the fallback at invalid indices. A miss establishes absence in the
+selected chain. Extending this to the whole table requires the placement
+invariant. The [observer](../formal/lean/audit/NativeProof/search_read.py)
+checks the executable hash, equality, search and accessor bodies before
+[projecting the operands](../formal/lean/audit/NativeProof/search_execution.py).
+The [loop proofs](../formal/lean/audit/NativeProof/SearchExecution.lean.inc)
+relate this execution to the recursive model, including early exits,
+saved indices, bounds and checked arithmetic. The Python projection and
+its interpretation of Core instructions remain trusted.
+
+The [table model](../formal/lean/audit/NativeProof/TableUpdates.lean.inc)
+assumes correct placement and unique keys within each chain. Under these
+conditions the first match agrees with the last-write fold over all
+four buckets. The proof covers changes to a single key, a refused append
+and a successful write of the previous value. Restoration is equality
+of lookup results. Chain order, capacity and ownership may differ.
+The [update observer](../formal/lean/audit/NativeProof/table_updates.py)
+checks executable operands and call signatures. The
+[mutation interpreter](../formal/lean/audit/NativeProof/MutationCore.lean.inc)
+follows the branches, moves, borrows and returns of the two public
+methods. The [execution proof](../formal/lean/audit/NativeProof/MutationExecution.lean.inc)
+runs the projected hash and search. A hit supplies an in-range index
+for the [selected helper](../formal/lean/audit/NativeProof/SelectedCore.lean.inc).
+Only an insertion on a miss reaches the [append path](../formal/lean/audit/NativeProof/AppendCore.lean.inc).
+Its reservation uses the native growth model for 48-byte entries.
+The proof tracks the displaced value or discarded input and establishes
+the ordered chains, capacities, reply and requests. The proof assumes
+the interpretation of ownership, bounds checks and vector intrinsics.
+
+For the pinned C translation the [replacement model](../formal/lean/audit/NativeProof/ReplaceC.lean.inc)
+reads the displaced descriptor before overwriting it. Agreement requires
+a valid position. For a positive length and a larger machine-word index,
+the generated guard can select an existing entry by taking the remainder.
+The [removal model](../formal/lean/audit/NativeProof/EraseMove.lean.inc)
+checks the guard, saves the selected entry and models `memmove` with a
+snapshot of the source interval. Both byte intervals fit the occupied
+extent, including a one-past source on a zero-length move. The stale
+last slot is outside the shortened live range.
+
+The [substitution theorem](../formal/lean/audit/NativeProof/SelectedCalls.lean.inc)
+uses these two projections at the calls reached by search. It assumes
+64-bit words, 24-byte fields, a 48-byte entry stride, a live aligned
+array under an exclusive borrow, and valid, separately owned buffers.
+It relies on the C projections, descriptor semantics and the snapshot
+contract for overlapping moves. The [direct C run](../formal/lean/audit/NativeProof/table_cases.c)
+checks actual allocation identities and contents for 35 calls. Input
+buffers are allocated before the per-call refusal index starts. The
+[direct replay](../formal/lean/audit/NativeProof/TableReplay.lean.inc)
+uses each returned table as the next input and checks the whole sequence.
+
+The [C constructors](../formal/lean/audit/NativeProof/FreshC.lean.inc)
+establish four empty headers and a null history link. The
+[dispatch proof](../formal/lean/audit/NativeProof/DispatchC.lean.inc)
+tracks which local descriptors reach the helper calls, returns and
+drops. The [search proof](../formal/lean/audit/NativeProof/SearchC.lean.inc)
+supplies the in-range indices. On an insertion miss the
+[append proof](../formal/lean/audit/NativeProof/AppendC.lean.inc)
+follows the reservation result, the write and length increment or the
+discard of the incoming entry. [TableC](../formal/lean/audit/NativeProof/TableC.lean.inc)
+composes these projections with replacement and removal. The
+[store substitution](../formal/lean/audit/NativeProof/StoreC.lean.inc)
+keeps the outer Core put, delete and undo bodies. It proves equivalence
+of replies, logical states, ledgers and allocation requests at that level.
+
+The [growth projection](../formal/lean/audit/NativeProof/GrowC.lean.inc)
+interprets the allocation, copy and release branches with 64-bit words.
+The [heap replay](../formal/lean/audit/NativeProof/GrowHeap.lean.inc)
+maps each live name to a whole byte array. It checks a copy against both
+extents and rejects aliases and repeated frees. A successful growth
+copies the old capacity, including spare bytes, and retires the old
+allocation. Refusal preserves the heap. A zero-capacity sentinel conveys
+no ownership. This assumes positive stride, valid initial extents and
+an allocator that refuses or grants a fresh, zeroed block.
+
+Each live [bucket entry](../formal/lean/audit/NativeProof/BucketLayout.lean.inc)
+has two 24-byte descriptors. [Append](../formal/lean/audit/NativeProof/BucketHeap.lean.inc)
+installs a new pair at the old length. [Replacement](../formal/lean/audit/NativeProof/ReplaceBytes.lean.inc)
+changes only the selected value field. [Removal](../formal/lean/audit/NativeProof/EraseBytes.lean.inc)
+copies a snapshot of the suffix and shortens the live prefix. The
+[four-bucket invariant](../formal/lean/audit/NativeProof/TableArena.lean.inc)
+requires distinct live allocations. The [mutation theorem](../formal/lean/audit/NativeProof/TableHeap.lean.inc)
+preserves this invariant and leaves the heap and headers unchanged on
+refusal. This first proof uses the logical chain to search and accepts
+a relation between payloads and descriptors.
+
+The [byte reader](../formal/lean/audit/NativeProof/TableBytes.lean.inc)
+removes that chain input. It obtains the selected allocation by name and
+decodes exactly the live prefix. The resulting run has the same bucket
+bytes and headers after any finite sequence of valid calls with decodable
+incoming descriptors. This reader eagerly reconstructs the entire chain.
+The C loop can stop earlier. The theorem establishes agreement on
+contents and updates, without specifying the exact read order.
+
+The [ABI specialization](../formal/lean/audit/NativeProof/TableABI.lean.inc)
+reads the pointer, length and capacity as little-endian 64-bit words.
+A nonzero capacity requires a nonzero pointer and a buffer of the stated
+size in a separate read-only map. Only the live bytes form the payload.
+A zero capacity requires zero length and permits a sentinel. The recorded
+sequence uses a concrete map in which equal strings can share storage.
+This is sufficient for readback. It does not establish ownership,
+physical address validity or the safety of freeing that storage.
+
+The [descriptor observer](../formal/lean/audit/NativeProof/table_descriptors.py)
+also takes the actual 24-byte fields from each live entry in a C process.
+It builds a new map per snapshot from the observed pointers and payload
+bytes. It rejects shared nonempty buffers in one snapshot and permits
+address reuse across calls. Lean compares the decoded chains against
+the ordered Core reports. The observer and the association of pointers
+with payload bytes remain trusted. These finite comparisons do not prove
+that a given pointer stays live between observations.
+
+For [finite direct histories](../formal/lean/audit/NativeProof/TableHistory.lean.inc)
+the model starts above all existing names and offers one new name per
+call. Unused offers do not count as allocation requests. From an empty
+table, every previously live allocation remains unchanged and separate.
+Every other live allocation belongs to a bucket. The
+[destructor projection](../formal/lean/audit/NativeProof/DropC.lean.inc)
+reads the live descriptor pairs in order and releases buffers according
+to capacity. The [cleanup theorem](../formal/lean/audit/NativeProof/TableDrop.lean.inc)
+recovers the initial bucket heap for every such history. Its trace
+records the key and value callbacks. Effects on their separate payload
+storage remain outside this heap. The [35-call instance](../formal/lean/audit/NativeProof/TableExit.lean.inc)
+also admits a reversible, padded encoding of the observed inputs. This
+witness establishes that the representation premise can be satisfied.
+It gives no evidence for a particular C address or pointer layout.
+
+These checks trust the extraction of the pinned Core and C bodies,
+the modeled primitive operations, descriptor representation and the
+target ABI. The [compiled controls](../formal/lean/audit/NativeProof/table_c.py)
+compare individual executions. The dispatch probe prescribes append
+outcomes and the destruction probe logs frees. The separate direct
+table harness performs actual allocation and cleanup. General pointer
+provenance, payload lifetimes, the outer C store callers and compiler
+correctness still need proofs.
+
+The [composition](../formal/lean/audit/NativeProof/ReadReserve.lean.inc)
+consumes allocator answers only on actual requests, including when
+length zero needs no storage or an excessive length fails immediately.
+The [middle read](../formal/lean/audit/NativeProof/ReadDisplay.lean.inc)
+connects a refused key allocation to the caller's exact stopping point.
+The [stateful run](../formal/lean/audit/NativeProof/DemoTable.lean.inc)
+uses this demo's fixed byte strings, bounded history and one-based
+failure schedule. It plans the requests of a successful write and stops
+at the first refusal. The caller exits on failure, so the check observes
+no later use of the failed state. It assumes the modeled copy, box and
+history operations and the store's 48-byte entries and 72-byte nodes.
+The allocation sequence is compared separately on the linked executable.
+
+The [history model](../formal/lean/audit/NativeProof/HistoryRun.lean.inc)
+uses the [table invariant](../formal/lean/audit/NativeProof/HistoryTable.lean.inc)
+and strictly decreasing unsigned depth labels. A pre-existing stack may
+have gaps. Keys consist of bytes with length below 2⁶⁴. The model takes
+slice contents as given. Valid storage and UTF-8 for string arguments
+remain caller obligations. A write attempt may deny any one-based
+allocation request. A zero index grants all requests. Length checks can
+still fail, as can a push past the maximum depth. The
+[exact failure theorem](../formal/lean/audit/NativeProof/HistoryFailure.lean.inc)
+uses a 2⁶² byte limit per vector and a 48-byte entry stride. Pure table
+lookups may occur earlier or more often in the model. They are total
+under the invariant. The result concerns returned states, replies and
+allocator requests. It does not establish the order of all instructions.
+
+The [sequence theorem](../formal/lean/audit/NativeProof/HistorySequences.lean.inc)
+allows arbitrary continuations after errors. The stronger
+[undo result](../formal/lean/audit/NativeProof/HistoryCapacity.lean.inc)
+uses an additional invariant established from the empty store. Every
+saved view fits the current capacities and its copied data fits the
+vector limit. This rules out bucket growth on undo. The
+[read composition](../formal/lean/audit/NativeProof/HistoryReads.lean.inc)
+uses the same invariant to derive the length bounds on every stored
+value. Reads use independent allocator answers for each invocation
+and take the store by shared reference.
+
+The [undo interpreter](../formal/lean/audit/NativeProof/UndoCore.lean.inc)
+consumes a [projection](../formal/lean/audit/NativeProof/undo_core.py)
+of the checked Core body. A nonempty history yields one restore call.
+The continuation reinstalls the returned map for any reply. An error
+relinks the original head. Success takes the tail before releasing
+the head. The proof distinguishes the caller's map from the temporary
+empty map even when the two have equal contents.
+
+The [restore interpreter](../formal/lean/audit/NativeProof/RestoreCore.lean.inc)
+exposes each actual call to clone, copy, insert or remove. The
+[execution proof](../formal/lean/audit/NativeProof/RestoreExecution.lean.inc)
+supplies the answers from the byte and table models. For every failure
+index it derives the result previously specified by `prepare`, including
+the ordered requests and the table on error. The previous table value
+in this result is auxiliary. Only the success or error status returns
+to the caller along with the updated map.
+
+For byte strings of representable length, the
+[clone theorem](../formal/lean/audit/NativeProof/RestoreClone.lean.inc)
+uses the modeled reserve and native byte extension. The
+[saved-value loop](../formal/lean/audit/NativeProof/RestoreCopy.lean.inc)
+issues each request from the current capacity, appends each successful
+byte and returns no vector on failure. Disposal here means absence from
+the returned state. The proof relies on the projections of validated
+Core, borrowing and move semantics, and the modeled reserve and copy
+operations. The [constructor proof](../formal/lean/audit/NativeProof/FreshCore.lean.inc)
+checks how the four new vectors become buckets and how the table and
+empty history become a store. A symbolic input for each vector makes a
+permutation observable. The empty-vector primitive itself is modeled.
+
+The [write interpreter](../formal/lean/audit/NativeProof/EditCore.lean.inc)
+checks a [typed projection](../formal/lean/audit/NativeProof/edit_core.py)
+of put and delete. Its local slots track moves, copies, drops, map
+replacement and pending boxes. The control theorem quantifies over all
+callee replies. The [composition](../formal/lean/audit/NativeProof/EditExecution.lean.inc)
+uses the projected depth test, key conversion, byte copies, saved-value
+lookup, a 72-byte box request and the table model. The
+[library proof](../formal/lean/audit/NativeProof/EditLibrary.lean.inc)
+shows that substituting the projected key and lookup calls preserves
+each continuation under the stated table and key conditions. The
+arbitrary fallback for a missing bucket entry cannot affect the answer.
+Lengths that cannot fit in a machine word are rejected in the clone model.
+
+A successful write records a link event. The interpreter discharges
+that event by [executing the projected link helper](../formal/lean/audit/NativeProof/EditHelpers.lean.inc)
+with an empty pending tail. This checks the final chain and ledger.
+It does not establish the timing of local drops relative to the helper.
+Failure after a box grant but before insertion commits restores the
+input state and releases the temporary box. Its identity remains in
+the release log. Earlier failures consume no box identity.
+
+The [callee composition](../formal/lean/audit/NativeProof/StoreCalls.lean.inc)
+instantiates the same continuations with the projected table methods
+and three byte procedures.
+The [String projection](../formal/lean/audit/NativeProof/CloneCore.lean.inc)
+borrows the input slice or the storage field of an existing key.
+It models the reserve, extension, denial branch and cleanup. The
+[indexed loop](../formal/lean/audit/NativeProof/ByteLoop.lean.inc)
+checks the old index used to load each byte, the word-sized increment
+and the push that may stop the loop. It copies the put input and the
+previous value during restore. The lookup of the previous value during
+put still uses the projected lookup expression with a bulk reservation.
+
+In [the combined theorem](../formal/lean/audit/NativeProof/StoreReplay.lean.inc),
+the key condition bounds each element between 0 and 255 and the
+length below 2⁶⁴. Payloads are lists of integers with representable
+input lengths. The copy proof preserves those elements. It does not
+establish UTF-8 validity, physical slice provenance or memory safety.
+A stored value's stronger length bound follows from the capacity
+invariant. The empty store establishes this invariant and every
+operation preserves it. Starting the combined proof at an arbitrary
+store requires the invariant as an additional premise. The Python
+translation of validated Core into these instructions remains trusted,
+including nominal type identities and the erasure of ghost statements.
+
+The [node ledger](../formal/lean/audit/NativeProof/HistoryOwnership.lean.inc)
+assigns a fresh identity to each granted history box. It models linking,
+discarding and popping explicitly. It accounts for those identities
+without proving physical freshness, pointer validity or the absence of
+leaks in every generated program.
+
+For [arbitrary legal histories](../formal/lean/audit/NativeProof/ProjectedHistory.lean.inc)
+from a good state with a balanced ledger, removing errors preserves
+the final state, successful replies and successful request sequences.
+A successful call could have a positive failure index beyond its final
+request. [Resetting such indices to zero](../formal/lean/audit/NativeProof/HistoryGranted.lean.inc)
+leaves even the retained ledger unchanged. The
+[renaming proof](../formal/lean/audit/NativeProof/HistoryRenaming.lean.inc)
+compares that ledger with the original. A single strictly increasing
+map fixes the initial identities, preserves the tagged live stack
+and recovers the order of releases after filtering discarded boxes.
+The discard list is computed from the operations and their results.
+
+The [83-call replay](../formal/lean/audit/NativeProof/HistoryReplay.lean.inc)
+uses all three projected public bodies. A [second process](../formal/lean/audit/NativeProof/CleanReplay.lean.inc)
+performs the same 23 operations with no injected failures. Lean checks
+the interpreter snapshots and allocation events from instrumented C,
+including the ordered request sizes for every call. The
+[comparison](../formal/lean/audit/NativeProof/HistoryAgreement.lean.inc)
+checks the six discarded identities and derives the mapping for the
+other eleven from both executions. For this input all key and value
+lengths are at most 32, entry requests are multiples of 48 and only a
+box can request 72 bytes. The C harness requires every live allocation
+to be reachable exactly once after each call. The observer, instrumentation
+and projection of Core operations remain trusted.
+
+For the particular linked store image, the
+[destructor theorem](../formal/native/kvstore/DropImage.lean.inc)
+connects decoded instructions to a [live allocation model](../formal/native/kvstore/DropMemory.lean.inc).
+For any finite disjoint chain with the specified field layout and
+sufficient private stack space, it proves the exact loads and releases
+of the node and box helpers. The node helper can borrow a root
+on the caller's stack. The box helper releases a heap root. The
+[successful undo path](../formal/native/kvstore/DropDetach.lean.inc)
+separates the old head from its live tail and saves the tail address
+in the caller's frame. These proofs assume the supplied allocations are
+live, the released blocks are suitable arguments to `free` and the
+destination slot is writable. They rely on normally returning external
+calls and the calling convention described in the
+[machine inventory](arm64-qualification-inventory.md#releasing-undo-histories).
+They do not derive a physical heap from the abstract ledger or establish
+that an arbitrary caller has enough stack for the recursive descent.
+
+These results add no assumptions to the emitted propositions. The
+[linked execution check](arm64-qualification-inventory.md#store-demo)
+has a separate, finite scope.
 
 The 196 collection obligations in this run include all 95 for the map
 view, constructor, lookup, insertion and removal. In particular, the
@@ -701,6 +1071,18 @@ The Core audit retains the original word tags, frame declarations, parameter mod
 The interpreter arithmetic audit compiles the actual `Add`, `Sub` and `Mul` arms and their word-range checks with symbolic operands. Rust executes every comparison path. The harness records each unchecked signed host operation and the bounds of the primitive checked multiply. For all unsigned 64-bit inputs to either `u64` or `usize`, `RuntimeWord.agrees` proves that every unchecked intermediate fits signed 128 bits and that the result or rejection matches the independent evaluator. This includes products outside the host range. The checked dispatch compares both whole operands for equality and sends ordered operands to the integer comparison helper. Its results agree for typed Boolean flags, words, and arrays of words of any length, including the matrix checker’s comparison of its seven-limb outputs. Replacing addition with subtraction or reversing value equality loses a concrete result. The correspondence assumes the symbolic interpretation of Rust primitives, the extractor and Rust compilation. Symbolic checks of division, signed right shift, conversion through unsigned 128-bit masks and the final modular reduction cover the other numeric operators in the kernel. The proofs specify divide-by-zero and out-of-range shifts for all unsigned word inputs. Reversing the source shift changes the result on 8 and 1. [Arithmetic correspondence](../formal/lean/audit/NativeProof/RuntimeWord.lean) · [Typed comparisons](../formal/lean/audit/NativeProof/RuntimeComparison.lean) · [Division, shifts and masks](../formal/lean/audit/NativeProof/RuntimeBits.lean) · [Symbolic source paths](../formal/lean/audit/NativeProof/runtime_arithmetic.py)
 
 The frame audit matches the complete Rust slot lookup, copy/constant dispatch, length and projection methods, and the `Let`, `Assign` and `BoundsCheck` statement arms. It proves that the typed and erased frames agree at every slot. Whole-local and single-index loads and stores commute with erasure for arbitrarily sized frames and word arrays. Assignments and successful bounds checks preserve the declared types, including every other initialized or uninitialized slot. The statement theorems resume the original continuation at the same fuel. The typed evaluator computes every right-hand side, including array literals, repeats, length and Boolean negation. A proof attached to each computed value shows that the independent Core expression produces its erasure. Changing the Rust guard to accept the index equal to the length admits an invalid index for every possible length. For calls, the copy-in theorem covers value, shared and mutable parameters. Extending the callee frame and later truncating it to its parameter prefix preserve the recorded arguments. Given the callee’s accepted execution, restoring each mutable referent in original argument order and then storing the return value resumes the same caller continuation, including aliased destinations. The matching assumes the stated semantics of Rust vector access, cloning and checked host integer conversion. The model concerns the well-typed kernel fragment; it identifies unsuccessful operations without preserving their individual diagnostics. [Frame relation and statements](../formal/lean/audit/NativeProof/RuntimeFrame.lean) · [Call frame and mutable return](../formal/lean/audit/NativeProof/RuntimeCall.lean) · [Production source matching](../formal/lean/audit/NativeProof/runtime_frames.py)
+
+The [host audit](../formal/lean/audit/NativeProof/runtime_refinement.py)
+checks the production interpreter constructor, the machine's initial
+state and cache access, including invalidation when limits change.
+It extracts the final outcome match from the arithmetic checker.
+The [verdict theorem](../formal/lean/audit/NativeProof/RuntimeRefinement.lean)
+requires a returned Boolean for acceptance or rejection. A fault,
+resource limit, inconclusive run or non-Boolean result is an error.
+The sufficiency theorem assumes each real accepting call has a
+corresponding typed execution. Source checks and mutation tests help
+detect drift in that assumption. General correspondence of all real
+Rust executions to the model remains open.
 
 The executable typed interpreter matches the contract-disabled Rust calls, branches, returns, argument binding and both resource counters. It counts each statement and loop head, checks the call depth, restores mutable arguments in order, and constructs a proof for every value it returns. Mutual induction on blocks, statements and loop iterations establishes the corresponding execution of the independent Core evaluator. A bound on the height of a finite execution accounts for early returns, nested calls and empty loop heads. The lifted Rust outcome conversion accepts a returned Boolean. Source checks reject converting a fault to true, negating the verdict, weakening entry type checks or returning before a nested call. The step-counter mutation stops one statement early for every positive limit. [Typed right-hand sides](../formal/lean/audit/NativeProof/RuntimeRvalue.lean) · [Executable statements and calls](../formal/lean/audit/NativeProof/RuntimeMachine.lean) · [Height bound](../formal/lean/audit/NativeProof/RuntimeHeight.lean) · [Invocation source matching](../formal/lean/audit/NativeProof/runtime_entry.py)
 

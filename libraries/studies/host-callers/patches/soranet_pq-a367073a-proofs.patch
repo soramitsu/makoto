@@ -1,0 +1,101 @@
+diff --git a/src/soranet_kem.mkt b/src/soranet_kem.mkt
+index 02dce11..2f7df20 100644
+--- a/src/soranet_kem.mkt
++++ b/src/soranet_kem.mkt
+@@ -24,7 +24,9 @@ pub fn parameters(id: u8) -> Option<Parameters> {
+     }
+ }
+
+-fn nonzero(data: &[u8], start: usize, end: usize) -> bool {
++fn nonzero(data: &[u8], start: usize, end: usize) -> bool
++    requires start <= end && end <= data.len()
++{
+     let mut acc: u8 = 0;
+     let mut i = start;
+     while i < end
+@@ -36,7 +38,9 @@ fn nonzero(data: &[u8], start: usize, end: usize) -> bool {
+     acc != 0
+ }
+
+-fn canonical(data: &[u8], start: usize, end: usize) -> bool {
++fn canonical(data: &[u8], start: usize, end: usize) -> bool
++    requires start <= end && end <= data.len()
++{
+     // The 12-bit field elements are packed in pairs, little endian. SoraNet
+     // rejects an out-of-field representative before FIPS 203 decoding.
+     let mut i = start;
+@@ -44,6 +48,9 @@ fn canonical(data: &[u8], start: usize, end: usize) -> bool {
+     while i < end
+         decreases end - i
+     {
++        if end - i < 3 {
++            return false;
++        }
+         let middle = data[i + 1] as u16;
+         let a = (data[i] as u16) | ((middle & 15) << 8);
+         let b = (middle >> 4) | ((data[i + 2] as u16) << 4);
+@@ -55,7 +62,9 @@ fn canonical(data: &[u8], start: usize, end: usize) -> bool {
+     valid
+ }
+
+-fn public_range(data: &[u8], start: usize, end: usize) -> bool {
++fn public_range(data: &[u8], start: usize, end: usize) -> bool
++    requires start + 32 <= end && end <= data.len()
++{
+     nonzero(&data, start, end) && canonical(&data, start, end - 32)
+ }
+
+diff --git a/src/soranet_kem.spec.mkt b/src/soranet_kem.spec.mkt
+index 459435e..9923284 100644
+--- a/src/soranet_kem.spec.mkt
++++ b/src/soranet_kem.spec.mkt
+@@ -7,13 +7,23 @@ pub struct Parameters {
+     pub shared_secret: usize,
+ }
+ /// Map the network capability ID to the exact FIPS 203 parameter set.
+-pub fn parameters(id: u8) -> Option<Parameters>;
++pub fn parameters(id: u8) -> Option<Parameters>
++    ensures match result {
++        Some(p) => id <= 2 && p.public_key == 800 + 384 * id
++            && p.secret_key == 2 * p.public_key + 32 && p.shared_secret == 32
++            && p.ciphertext == (if id == 0 { 768 } else if id == 1 { 1088 } else { 1568 }),
++        None => id > 2,
++    };
+ /// Check a bounded public key, including SoraNet's inert-material and coefficient rules.
+-pub fn public_key(id: u8, data: &[u8], used: usize) -> bool;
++pub fn public_key(id: u8, data: &[u8], used: usize) -> bool
++    ensures result ==> id <= 2 && used == 800 + 384 * id && used <= data.len();
+ /// Validate an expanded FIPS 203 decapsulation key including the embedded H(ek) and rejection seed.
+-pub fn secret_key(id: u8, data: &[u8], used: usize) -> bool;
++pub fn secret_key(id: u8, data: &[u8], used: usize) -> bool
++    ensures result ==> id <= 2 && used == 1632 + 768 * id && used <= data.len();
+ /// The SoraNet provider requires the exact ciphertext width and some nonzero material.
+-pub fn ciphertext(id: u8, data: &[u8], used: usize) -> bool;
++pub fn ciphertext(id: u8, data: &[u8], used: usize) -> bool
++    ensures result ==> id <= 2 && used <= data.len()
++        && used == (if id == 0 { 768 } else if id == 1 { 1088 } else { 1568 });
+ /// Validate both original encodings and compare the embedded public key with the supplied key.
+ pub fn key_pair(
+     id: u8,
+@@ -21,4 +31,20 @@ pub fn key_pair(
+     public_used: usize,
+     secret_bytes: &[u8],
+     secret_used: usize,
+-) -> bool;
++) -> bool
++    ensures result ==> id <= 2 && public_used == 800 + 384 * id
++        && secret_used == 2 * public_used + 32
++        && public_used <= public_bytes.len() && secret_used <= secret_bytes.len();
++
++example parameters(1) == Some(Parameters {
++    public_key: 1184, secret_key: 2400, ciphertext: 1088, shared_secret: 32,
++});
++example parameters(2) != None;
++example public_key(3, [], 0) == false;
++example public_key(1, [1u8; 800], 800) != true;
++example ciphertext(0, [1u8; 768], 768) == true;
++example ciphertext(1, [1u8; 768], 768) != true;
++example secret_key(3, [], 0) == false;
++example secret_key(2, [0u8; 32], 3168) != true;
++example key_pair(0, [], 800, [], 1632) == false;
++example key_pair(1, [1u8; 800], 800, [], 0) != true;

@@ -782,3 +782,37 @@ fn specification_maps_sets_tags_and_capacity() {
     assert_eq!(ev.wf(&SpecValue::seq(vec![SpecValue::int(256)]), &vt).ok(), Some(false));
     assert_eq!(ev.wf(&SpecValue::Int(IntTy::U128.max_big()), &int(IntTy::U128)).ok(), Some(true));
 }
+
+#[test]
+fn entry_growth_uses_the_byte_budget_before_consulting_the_oracle() {
+    let mut b = ProgramBuilder::new("entries");
+    let bytes = Ty::Vec(Box::new(int(U8)));
+    let entry = Ty::Struct(b.add_struct("main", "Entry", &[("key", bytes.clone()), ("value", bytes)], false));
+    let new = heap(&mut b, HeapOp::VecNew, entry.clone());
+    let reserve = heap(&mut b, HeapOp::VecTryReserve, entry.clone());
+    let capacity = heap(&mut b, HeapOp::VecCapacity, entry.clone());
+    let mut f = FnBuilder::new("main", "main", Ty::Unit);
+    let v = f.local_mut("v", Ty::Vec(Box::new(entry)));
+    let mut body = vec![call(Some(v), new, vec![])];
+    // The interpreter keeps only the logical capacity. No large block is allocated.
+    let limit = (1_i128 << 62) / 48;
+    let half = limit / 2;
+    for n in [limit + 1, half + 1, half + 2, limit, limit, limit + 1] {
+        let ok = f.temp(Ty::Bool);
+        let cap = f.temp(int(USIZE));
+        body.push(call(Some(ok), reserve, vec![Arg::Mut(pl(v)), Arg::Value(cint(n, USIZE))]));
+        body.push(call(None, intrinsic_id(Intrinsic::PrintBool), vec![Arg::Value(copy(ok))]));
+        body.push(call(Some(cap), capacity, vec![Arg::Shared(pl(v))]));
+        body.extend(print_u64(&mut f, copy(cap)));
+    }
+    body.extend([drop_(v), ret_unit()]);
+    let main = b.add_fn(f.finish(body));
+    b.set_entry(main);
+    let p = b.finish();
+    let run = entry_run(&p, RunOptions::default());
+    assert_eq!(output(&run), format!("false0true{}true{}true{limit}true{limit}false{limit}", half + 1, half + 2));
+    assert_eq!(run.allocations, 3);
+    let run = entry_run(&p, RunOptions { alloc_failure: AllocFailure::At(0), ..RunOptions::default() });
+    assert_eq!(output(&run), format!("false0false0true{}true{limit}true{limit}false{limit}", half + 2));
+    assert_eq!(run.allocations, 3);
+}

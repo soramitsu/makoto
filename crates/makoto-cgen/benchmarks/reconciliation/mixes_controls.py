@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 import mixes
+import local_ref
 from mixes_test import independent_bytes
 
 
@@ -96,8 +97,9 @@ def main():
     check_gate()
     body = mixes.check_inputs(args.baseline, fixture)
     _, samples = mixes.replay(args.out, body, fixture)
-    if args.pay or args.room:
-        for reference in (mixes.SOURCES["selfcheck.rs"], mixes.MATCHED, mixes.HEADROOM):
+    if args.pay or args.room or args.grouped or args.count or args.delta:
+        for reference in (mixes.SOURCES["selfcheck.rs"], mixes.MATCHED, mixes.HEADROOM,
+                          local_ref.LOCAL, local_ref.DIFFERENCE, local_ref.DELTA):
             if reference != fixture.reference:
                 other = replace(fixture, reference=reference)
                 must_reject("wrong benchmark input selfcheck.rs", mixes.replay, args.out, body, other)
@@ -109,7 +111,7 @@ def main():
     print("independent Python sums match all 112 states")
     with tempfile.TemporaryDirectory() as d:
         check_oracle(args.out, Path(d), body)
-    if args.matched or args.headroom:
+    if fixture.reference != mixes.SOURCES["selfcheck.rs"]:
         with tempfile.TemporaryDirectory() as d:
             check_reference(args.baseline, Path(d), body, fixture)
 
