@@ -4,7 +4,6 @@ from pathlib import Path
 import re
 
 from get_allocation import require
-from linked_goals import prove_module
 from wide_reserve import PROCESS
 
 KEY = "mk_drop_mk_s5"
@@ -68,8 +67,3 @@ def render(raw):
     source = Path(__file__).with_name("PayloadC.lean.inc").read_text(encoding="utf-8")
     require(source.count("@program@") == source.count("@edits@") == 1, "review PayloadC markers")
     return source.replace("@program@", program).replace("@edits@", "\n".join(edits))
-
-
-def check(work, env):
-    prove_module(work, "PayloadC", "", render((work / "process.c").read_bytes()), env)
-    print(f"Checked the key and byte vector drops with {len(EDITS)} changed C paths.", flush=True)

@@ -79,7 +79,12 @@ For example, run `python3 -B scripts/check-services-libraries.py --package array
 to test the pinned export, verify its local unreviewed release and compare
 the cold locked rebuild. The runner also changes the arithmetic evidence
 for one bounds check in each new export and recomputes its digest. The
-verifier must reject the modified weights at that goal. The [linked byte checks](studies/host-callers/diagnostics/README.md#byte-and-client-interfaces)
+verifier must reject the modified weights at that goal. The
+[source checks](../scripts/check-services-libraries.py) also change
+hex digit order and error positions, HTTP case folding and acceptance,
+ChaCha20 rotation and subkey selection, and SM4 round-key selection and
+direction. Each edit must reopen exactly the expected obligations while
+preserving the ordered IDs and classes. The [linked byte checks](studies/host-callers/diagnostics/README.md#byte-and-client-interfaces)
 also exercise the same sources under the 0.2 consumer. The signature
 package handles wire bytes. Verification lives in `ed25519_dalek`.
 The byte checks make no claim about machine-code timing.

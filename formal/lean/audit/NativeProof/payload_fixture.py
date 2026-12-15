@@ -2,7 +2,6 @@
 from pathlib import Path
 
 from get_allocation import require
-from linked_goals import prove_module
 import payload_observe
 
 
@@ -24,9 +23,3 @@ def render(rows, report):
     source = Path(__file__).with_name("PayloadFixture.lean.inc").read_text(encoding="utf-8")
     require(source.count("@entries@") == source.count("@arguments@") == 1, "review PayloadFixture markers")
     return source.replace("@entries@", ",\n  ".join(entries)).replace("@arguments@", ",\n  ".join(arguments))
-
-
-def check(work, env, rows, report):
-    prove_module(work, "PayloadFixture", "", render(rows, report), env)
-    print("Checked 43 distinct payload owners covering 72 bytes, including queries and refused inserts.",
-          flush=True)

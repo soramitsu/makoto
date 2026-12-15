@@ -623,7 +623,12 @@ of the direct schedule, Lean checks the ordered payload release
 identities. The [C observer](../formal/lean/audit/NativeProof/payload_observe.c)
 uses a new serial for each allocation, including reuse of a numerical
 address. The [comparison](../formal/lean/audit/NativeProof/payload_observe.py)
-checks the interleaving with the actual bucket serials separately.
+checks the interleaving with the actual bucket serials. A separate
+[finite proof](../formal/lean/audit/NativeProof/PayloadLedger.lean.inc)
+uses the observed bucket serials and the checked live payload pairs
+to reconstruct the combined cleanup sequence. At each prefix the
+captured frees, including its cleanup, form a permutation of all
+serials issued up to that point, without duplicates.
 The Lean heaps have separate name spaces and the input bank reserves
 all arguments in advance. The correspondence of serials to physical
 allocations and the C instrumentation remain trusted.

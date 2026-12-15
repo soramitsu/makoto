@@ -15,7 +15,7 @@ MODULES = (
     "PayloadC", "PayloadInput", "PayloadPool", "PayloadEdits", "PayloadRead",
     "PayloadFlow", "PayloadPredict", "PayloadLocal", "PayloadBalance", "PayloadStep",
     "PayloadReply", "PayloadReturn", "PayloadCall", "PayloadHistory", "PayloadCleanup",
-    "PayloadFixture", "PayloadReplay", "PayloadObserved", "PayloadInterleave",
+    "PayloadFixture", "PayloadReplay", "PayloadObserved", "PayloadInterleave", "PayloadLedger",
 )
 
 
@@ -34,6 +34,7 @@ def sources(work):
         "PayloadC": payload_c.render(raw),
         "PayloadFixture": payload_fixture.render(rows, report),
         "PayloadReplay": payload_replay.render(rows, report),
+        "PayloadLedger": payload_replay.ledger(rows, report),
     }
     for name in MODULES:
         text = generated[name] if name in generated else (HERE / f"{name}.lean.inc").read_text(encoding="utf-8")

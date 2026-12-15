@@ -19,6 +19,60 @@ before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
 
+### Hex, HTTP, ChaCha20 and SM4 on 2026-12-15
+
+Four more 0.1 packages now pass the [compatibility catalog](../libraries/README.md#compatibility-libraries)
+checks. All four use `makoto-linear/3`. The same sources link into 0.2
+consumers under `makoto-linear/4`. The checker, interpreter and proof
+profiles are unchanged in this milestone.
+
+| Package | Standalone proofs | Tests and examples per mode | Files reproduced |
+| --- | ---: | ---: | ---: |
+| [Hex](../libraries/patches/hex-843b01fb-proofs.patch) | 226/226 | 7 | 229 |
+| [HTTP](../libraries/patches/http-9049e8e0-proofs.patch) | 189/189 | 14 | 192 |
+| [ChaCha20](../libraries/patches/chacha20-5431c741-proofs.patch) | 322/322 | 8 | 325 |
+| [SM4](../libraries/patches/sm4-e7db59fb-proofs.patch) | 284/284 | 6 | 287 |
+
+On Apple ARM64, the interpreter, checked native, ASan and TSan modes
+each passed all 35 cases. The verifier accepted the four local unreviewed
+releases with empty assumption ledgers and rejected a readdressed false
+bounds witness in each. Cold locked builds reproduced all 1,033 files
+including locks. These are source proofs with the [bootstrap trust
+boundary](native-proof-soundness.md). The [ARM64 inventory](arm64-qualification-inventory.md)
+tracks machine-code qualification separately.
+
+```sh
+kamotsu="$PWD/target/release/kamotsu"
+for name in hex http chacha20 sm4
+do
+    python3 -B scripts/check-services-libraries.py --kamotsu "$kamotsu" --package "$name" --sanitize
+done
+```
+
+Hex decoding now specifies the first bad digit and every completed
+byte. An error preserves the destination starting at the first incomplete
+pair. The proof for the original loop over all 256 bytes uses the inverse
+of each digit and a one-byte round trip. HTTP proves the header-name
+alphabet, lowercase conversion, value classification and exact three-digit
+status parsing. The [comparison commands](../libraries/README.md#compatibility-libraries)
+matched Rust on 66,568 HTTP observations in checked native mode and
+66,565 with interpreter checks enabled. The three longest name cases
+were omitted from that interpreter run.
+
+ChaCha20 models 80 quarter rounds, including the column and diagonal
+index sets, then specifies either the block sum or the HChaCha20 subkey.
+SM4 models the 36-word expansion and reads the round keys in forward or
+reverse order. Checked native execution matched RustCrypto on 320
+encryptions and 320 decryptions. These checks do not establish timing
+properties or a general proof of the enclosing authenticated protocols.
+
+The [client and peer](#remaining-library-migrations) also gained exact
+ChainId header and label checks, compact transfer fields and tag checks,
+and examples of marked hashes. The [transfer comparison](../libraries/studies/host-callers/diagnostics/README.md#transfer-instructions)
+covers 70,741 cases per caller. Short fields and variants use local
+transfer contracts, leaving other compact readers unchanged. Longer
+length prefixes still go through the shared reader.
+
 ### Exact decimal formatting and linked examples on 2026-12-15
 
 The [decimal writer](../libraries/patches/itoa-ff071007-proofs.patch)
@@ -2949,11 +3003,19 @@ The [35-call instance](../formal/lean/audit/NativeProof/PayloadObserved.lean.inc
 has 43 payload allocations covering 72 bytes. The callee releases 21
 and the harness releases 22. Six of the 16 returned values are present
 but empty. No payload remains at the end. Lean checks the ordered
-payload releases for every stopping point. Running the compiled table
+payload releases for every stopping point. The
+[interleaved replay](../formal/lean/audit/NativeProof/PayloadInterleave.lean.inc)
+executes the field drops and bucket frees in one trace. It checks
+each bucket's size and liveness at release. Running the compiled table
 from scratch at all 36 prefixes, including the empty one, gives 229
 payload and 122 bucket releases during cleanup. These counts include
 repeated executions. The [observer](../formal/lean/audit/NativeProof/payload_observe.py)
-checks the complete order of both kinds of release against C.
+checks the complete order of both kinds of release against C. A
+[second check in Lean](../formal/lean/audit/NativeProof/PayloadLedger.lean.inc)
+reconstructs that order from the live pairs and observed bucket IDs.
+It puts the seven bucket grants and 43 payload grants in a single
+sequence. At each prefix the frees so far and that prefix's cleanup
+together cover every issued serial exactly once.
 
 Run `kvstore_controls.py --release --lean --sanitize --export-history DIR`
 as below with a fresh output directory. To compare the recorded
@@ -2971,7 +3033,9 @@ to key or vector destruction. The [capacity fixture](../formal/lean/audit/Native
 checks empty and partially filled owners and a zero-capacity sentinel
 with the address of a live buffer. Of 320 single-line omissions across
 27 functions, 317 failed to decode and the other three changed execution.
-All 141 calls across the three schedules matched in both modes.
+Strict Lean and `leanchecker` checked the 20 new modules in stages.
+All 69 public theorems passed the axiom check. All 141 calls across
+the three schedules matched in both modes.
 Independent native verification again accepted 2,031 store certificates.
 All 29 linked runs and 34 controls passed. The release remains at S0.
 

@@ -17,7 +17,7 @@ else:
 
 require, expect, verify = audit.require, audit.expect, audit.verify
 fingerprint, compare = prior.fingerprint, prior.compare
-RESULTS = "PENDING"
+RESULTS = "e858867bd8ddf39a1fc93ea52c70aea15ec58503fd9673152fd7e8dbcbdea9fa"
 
 
 def proof(previous, out):

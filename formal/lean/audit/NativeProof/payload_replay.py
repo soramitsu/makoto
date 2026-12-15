@@ -2,7 +2,6 @@
 from pathlib import Path
 
 from get_allocation import require
-from linked_goals import prove_module
 import payload_observe
 from retry_execution import four, number, sequence
 
@@ -31,6 +30,13 @@ def render(rows, report):
     return source.replace("@calls@", calls).replace("@cleanup@", cleanup)
 
 
-def check(work, env, rows, report):
-    prove_module(work, "PayloadReplay", "", render(rows, report), env)
-    print("Checked every payload transfer in 35 calls and all 36 prefix cleanup sequences.", flush=True)
+def ledger(rows, report):
+    payload_observe.validate(rows, report)
+    buffers = []
+    for call in report["calls"]:
+        fields = number(call["grant"]), release_ids(call["retired"]), four(call["storage"], number)
+        buffers.append("⟨" + ", ".join(fields) + "⟩")
+    mixed = [release_ids(ids) for ids in report["cleanup"]]
+    source = Path(__file__).with_name("PayloadLedger.lean.inc").read_text(encoding="utf-8")
+    require(source.count("@buffers@") == source.count("@mixed@") == 1, "review PayloadLedger markers")
+    return source.replace("@buffers@", ",\n  ".join(buffers)).replace("@mixed@", ",\n  ".join(mixed))
