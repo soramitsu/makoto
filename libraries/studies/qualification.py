@@ -1,4 +1,5 @@
 """Shared checks for an exported local package and its cold locked rebuild."""
+from collections import Counter
 import hashlib
 import json
 import os
@@ -46,11 +47,12 @@ def check_source_edits(tool, package, env, report, controls):
         print(f"Changing {before!r} reopened {', '.join(expected)}", flush=True)
 
 
+def evidence_address(raw):
+    return "sha256:" + hashlib.sha256(b"makoto.evidence.v1\0" + raw).hexdigest()
+
+
 def reject_zero_weights(tool, package, env, goal_id):
     """Readdress a false bounds proof so verification reaches the arithmetic checker."""
-    def address(raw):
-        return "sha256:" + hashlib.sha256(b"makoto.evidence.v1\0" + raw).hexdigest()
-
     with tempfile.TemporaryDirectory(dir=package.parent) as tmp:
         release = shutil.copytree(package / "target/release", Path(tmp) / "release")
         artifact = release / package.name
@@ -64,12 +66,12 @@ def reject_zero_weights(tool, package, env, goal_id):
         path = evidence / old.removeprefix("sha256:")
         raw = path.read_bytes()
         witness = json.loads(raw)
-        require(address(raw) == old and certificate.count(old.encode()) == 1
+        require(evidence_address(raw) == old and certificate.count(old.encode()) == 1
                 and witness["id"] == goal_id and witness["translation"] == "direct"
                 and any(witness["weights"][0]), f"Unexpected witness for {goal_id}")
         witness["weights"][0] = [0] * len(witness["weights"][0])
         changed = json.dumps(witness, sort_keys=True, separators=(",", ":")).encode()
-        new = address(changed)
+        new = evidence_address(changed)
         path.unlink()
         with (evidence / new.removeprefix("sha256:")).open("xb") as target:
             target.write(changed)
@@ -104,9 +106,35 @@ def check_release(name, coverage, receipt, goals, profile, capabilities):
             f"{name} coverage and release differ")
 
 
+def check_evidence(directory, coverage, receipt):
+    """Match each reported proof rule to the certificate accepted by the verifier."""
+    require(directory.is_dir() and not directory.is_symlink(), f"Expected a local evidence directory at {directory}")
+    files = {"sha256:" + path.name: path for path in directory.iterdir()}
+    require(files.keys() == {o["evidence"] for o in receipt["obligations"]},
+            f"Unexpected evidence inventory in {directory}")
+    translations = Counter()
+    for row, goal in zip(coverage["obligations"], receipt["obligations"], strict=True):
+        path = files[goal["evidence"]]
+        require(path.is_file() and not path.is_symlink(), f"Expected a regular certificate at {path}")
+        raw = path.read_bytes()
+        require(evidence_address(raw) == goal["evidence"], f"Wrong evidence digest for {goal['id']}")
+        cert = json.loads(raw)
+        # Special rules can have their own profile under the package profile.
+        require(cert["base"] == receipt["base"] == coverage["base"]
+                and cert["id"] == row["id"] == goal["id"]
+                and cert["goal"] == row["goal_digest"] == goal["goal"]
+                and cert["profile"] == row["evidence_profile"] and cert["translation"] == row["translation"],
+                f"Coverage and certificate differ for {goal['id']}")
+        translations[cert["translation"]] += 1
+    counts = coverage["translation_counts"]
+    require(counts == dict(translations) and all(type(n) is int for n in counts.values())
+            and coverage["open_reasons"] == {}, f"Inconsistent proof counts in {directory}")
+
+
 def check_coverage(name, coverage, goals):
     rows = coverage["obligations"]
-    require(coverage["package"] == name
+    require(coverage["package"] == name and all(type(coverage[k]) is int for k in ("total", "replayed", "open"))
+            and len({o["id"] for o in rows}) == len(rows)
             and len(rows) == coverage["total"] == coverage["replayed"] == goals
             and coverage["open"] == 0
             and not coverage["definition_admission_error"] and not coverage["unadmitted_definitions"]
@@ -173,7 +201,9 @@ def qualify_export(tool, package, env, *, goals, cases, profile, capabilities, n
     verified = run("verify", "--unreviewed", *flags, ofuda, artifact)
     require(any(r["kind"] == "verify" and r["outcome"] == "accepted" for r in verified),
             f"{name} independent verifier did not accept")
-    check_release(name, coverage, json.loads(ofuda.read_bytes()), goals, profile, capabilities)
+    receipt = json.loads(ofuda.read_bytes())
+    check_release(name, coverage, receipt, goals, profile, capabilities)
+    check_evidence(artifact.with_suffix(".evidence"), coverage, receipt)
     before = snapshot(package)
     (package / "target").rename(export / "first")
     run("build", "--release", "--locked", "--unreviewed")

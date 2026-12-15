@@ -26,6 +26,40 @@ static void print_events(void) {
     event_count = 0;
 }
 
+#ifdef CAPTURE_ARENA_FIELDS
+// The snapshot walks only live entries, key before value. Copy each
+// descriptor from its position in the bucket while the JSON line is open.
+typedef struct {
+    uintptr_t address;
+    unsigned char bytes[24];
+} ArenaField;
+
+static ArenaField fields[4 * MAX_CHAIN * 2];
+static size_t field_count;
+
+static void capture_field(const unsigned char *raw) {
+    CHECK(field_count < sizeof(fields) / sizeof(fields[0]));
+    ArenaField *f = &fields[field_count++];
+    f->address = (uintptr_t)raw;
+    memcpy(f->bytes, raw, sizeof(f->bytes));
+}
+
+static void print_fields(void) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < field_count; ++i) {
+        const ArenaField *f = &fields[i];
+        char text[2 * sizeof(f->bytes) + 1];
+        for (size_t j = 0; j < sizeof(f->bytes); ++j) {
+            text[2 * j] = hex[f->bytes[j] >> 4];
+            text[2 * j + 1] = hex[f->bytes[j] & 15];
+        }
+        text[sizeof(text) - 1] = '\0';
+        fprintf(stderr, "D %" PRIuPTR " %s\n", f->address, text);
+    }
+    field_count = 0;
+}
+#endif
+
 #ifdef REUSE_ARENA
 // Every slot can hold either a payload or the largest tested bucket.
 // Use allocated storage so the arena has no declared element type.

@@ -77,7 +77,14 @@ Each keeps its original manifest, public executable signatures and tests.
 
 For example, run `python3 -B scripts/check-services-libraries.py --package arrayvec --native`
 to test the pinned export, verify its local unreviewed release and compare
-the cold locked rebuild. The runner also changes the arithmetic evidence
+the cold locked rebuild. For every catalog entry the [runner](studies/qualification.py)
+matches the ordered goals to the receipt and checks the evidence directory
+against the receipt's addresses. Each certificate must agree with the coverage
+report on the proof base, ID, goal digest, rule and evidence profile. The
+translation counts must match the certificates, including rules with a
+distinct profile under the package profile.
+
+The runner also changes the arithmetic evidence
 for one bounds check in each new export and recomputes its digest. The
 verifier must reject the modified weights at that goal. The
 [source checks](../scripts/check-services-libraries.py) also change

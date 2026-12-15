@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
+import arena_audit
 import byte_copy
 import demo_table
 import get_allocation
@@ -222,6 +223,7 @@ def table_controls(work, release, sanitize):
     table_c.check(work, env, sanitize)
     table_descriptors.check(work, env, sanitize)
     payload_audit.check(work, env, sanitize)
+    arena_audit.check(work, env, sanitize)
 
 
 def check_store_execution(work, release):
@@ -332,7 +334,7 @@ def main():
             args.export_history.mkdir()
             for name in ("core.json", "process.c", "retries.json", "allocations.json",
                          "clean.json", "clean_allocations.json", "table_cases.json", "table_requests.json",
-                         "table_omissions.json", "payload_owners.json"):
+                         "table_omissions.json", "payload_owners.json", "arena.json"):
                 shutil.copyfile(work / name, args.export_history / name)
             for path in work.glob("*.lean"):
                 shutil.copyfile(path, args.export_history / path.name)

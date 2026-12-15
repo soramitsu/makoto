@@ -588,6 +588,8 @@ also admits a reversible, padded encoding of the observed inputs. This
 witness establishes that the representation premise can be satisfied.
 It gives no evidence for a particular C address or pointer layout.
 
+### Allocation identities and address reuse
+
 The [payload proof](../formal/lean/audit/NativeProof/PayloadCleanup.lean.inc)
 adds a second mutable heap to the direct table model. Each argument
 with positive capacity names a distinct allocation in an initial bank
@@ -629,9 +631,52 @@ uses the observed bucket serials and the checked live payload pairs
 to reconstruct the combined cleanup sequence. At each prefix the
 captured frees, including its cleanup, form a permutation of all
 serials issued up to that point, without duplicates.
-The Lean heaps have separate name spaces and the input bank reserves
-all arguments in advance. The correspondence of serials to physical
-allocations and the C instrumentation remain trusted.
+The generic table proof uses separate name spaces for buckets and
+payloads and reserves the input bank in advance.
+
+The [address model](../formal/lean/audit/NativeProof/Arena.lean.inc)
+checks recorded allocations and releases in one address space. A
+grant supplies a new serial, a nonzero eight-byte-aligned base and a
+positive size. The entire half-open interval must fit in 64 bits and
+be disjoint from every live interval. A free must match the live serial,
+base and size. The [byte model](../formal/lean/audit/NativeProof/ArenaBytes.lean.inc)
+assigns an owner to each occupied byte. It proves that an accepted
+trace never takes an occupied byte or clears another allocation's
+byte. It tracks ownership only. The C snapshots and the comparison
+with Core check the payload contents.
+
+For the direct schedule the [grant plan](../formal/lean/audit/NativeProof/ArenaPlan.lean.inc)
+uses argument sizes and Core requests. The C observer records both
+system allocations and a separate run using a shared slab. Before each
+release it compares the generated helper's size and alignment arguments
+with the live allocation, including the previous extent on growth.
+The [address reconstruction](../formal/lean/audit/NativeProof/ArenaGenerate.lean.inc)
+searches the 80 slots in order and assigns the first vacant one. Its
+input includes the serial and size of each grant and the order of the
+releases. The result matches the entire normalized address trace.
+The [slab proof](../formal/lean/audit/NativeProof/ArenaObserved.lean.inc)
+checks all 36 stopping points. The ordered releases identify the live
+set just before destruction. The payload subsequence agrees with the
+projected field callbacks. [Relocation](../formal/lean/audit/NativeProof/ArenaRelocate.lean.inc)
+preserves the event and byte ownership checks for any aligned upward
+shift from the normalized base of 384 that fits the 30,720-byte slab.
+
+For each full C run the [field check](../formal/lean/audit/NativeProof/ArenaFields.lean.inc)
+uses the addresses from that same process. It checks the 24-byte extent
+of each observed descriptor against its bucket, then checks all three
+little-endian words against the expected live owner. These fixtures use
+all-zero empty descriptors and allocate each payload at its exact length.
+The raw addresses are process-specific. Only the normalized allocation
+events are exported.
+
+The [lifetime theorem](../formal/lean/audit/NativeProof/ArenaLifetime.lean.inc)
+rejects an explicitly retired serial even after the address is reused.
+The generated C pointer carries no serial. The observer looks up the
+current allocation by address, so it cannot distinguish a stale pointer
+with the same bits as a new one. The instrumentation and the assignment
+of serials to physical allocations remain trusted. The checks cover
+allocation boundaries, returned snapshots and destruction. They do
+not establish the provenance of every C access inside a call.
 
 These checks trust the extraction of the pinned Core and C bodies,
 the modeled primitive operations, descriptor representation and the
@@ -639,9 +684,10 @@ target ABI. The [compiled controls](../formal/lean/audit/NativeProof/table_c.py)
 compare individual executions. The dispatch probe prescribes append
 outcomes and the destruction probe logs frees. The separate direct
 table harness performs actual allocation and cleanup. General pointer
-provenance, allocation and reuse in a shared address space, the outer
-C store callers, physical history links and compiler correctness
-still need proofs.
+provenance, the allocator implementation, the outer C store callers,
+physical history links and compiler correctness still need proofs.
+
+### Store reads and allocation failures
 
 The [composition](../formal/lean/audit/NativeProof/ReadReserve.lean.inc)
 consumes allocator answers only on actual requests, including when

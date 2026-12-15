@@ -49,6 +49,68 @@ def xz_checksum(data):
 
 
 class InterfaceCases(unittest.TestCase):
+    def test_coverage_must_match_the_released_rule_even_when_every_goal_replays(self):
+        measured = row("bytes::read#s1.bounds.1", True)
+        measured["evidence_profile"] = "makoto-linear/4-contiguous/1"
+        coverage = {"base": "base", "profile": "makoto-linear/4", "obligations": [measured],
+                    "translation_counts": {"direct": 1}, "open_reasons": {}}
+        cert = {"id": measured["id"], "goal": measured["goal_digest"], "base": "base",
+                "profile": measured["evidence_profile"], "translation": "direct"}
+        raw = json.dumps(cert).encode()
+        address = report.digest("evidence", raw)
+        goal = {"id": cert["id"], "goal": cert["goal"], "evidence": address}
+        receipt = {"base": cert["base"], "obligations": [goal]}
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "library.evidence"
+            directory.mkdir()
+            path = directory / address.removeprefix("sha256:")
+            path.write_bytes(raw)
+            qualification.check_evidence(directory, coverage, receipt)
+            for key, value in (("translation", "expanded"), ("evidence_profile", coverage["profile"]),
+                               ("id", "other"), ("goal_digest", "changed")):
+                with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "certificate differ"):
+                    changed = coverage | {"obligations": [measured | {key: value}]}
+                    qualification.check_evidence(directory, changed, receipt)
+            with self.assertRaisesRegex(RuntimeError, "certificate differ"):
+                qualification.check_evidence(directory, coverage, receipt | {"base": "old"})
+            with self.assertRaisesRegex(RuntimeError, "certificate differ"):
+                qualification.check_evidence(directory, coverage | {"base": "old"}, receipt)
+            for counts in ({"expanded": 1}, {"direct": True}, {"direct": 1, "other": 0}):
+                with self.assertRaisesRegex(RuntimeError, "proof counts"):
+                    qualification.check_evidence(directory, coverage | {"translation_counts": counts}, receipt)
+            link = Path(tmp) / "alias.evidence"
+            link.symlink_to(directory, target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, "local evidence directory"):
+                qualification.check_evidence(link, coverage, receipt)
+            original = Path(tmp) / "saved"
+            path.rename(original)
+            path.symlink_to(original)
+            with self.assertRaisesRegex(RuntimeError, "regular certificate"):
+                qualification.check_evidence(directory, coverage, receipt)
+            path.unlink()
+            path.write_bytes(raw + b" ")
+            with self.assertRaisesRegex(RuntimeError, "digest"):
+                qualification.check_evidence(directory, coverage, receipt)
+            path.unlink()
+            with self.assertRaisesRegex(RuntimeError, "inventory"):
+                qualification.check_evidence(directory, coverage, receipt)
+            path.write_bytes(raw)
+            (path.parent / "extra").write_bytes(raw)
+            with self.assertRaisesRegex(RuntimeError, "inventory"):
+                qualification.check_evidence(directory, coverage, receipt)
+
+    def test_standalone_coverage_rejects_duplicate_ids_and_boolean_counts(self):
+        measured = row("bytes::read#s1.bounds.1", True)
+        coverage = {"package": "bytes", "open": 0, "replayed": 1, "total": 1,
+                    "definition_admission_error": None, "unadmitted_definitions": [], "obligations": [measured]}
+        qualification.check_coverage("bytes", coverage, 1)
+        for key in ("open", "total", "replayed"):
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "incomplete"):
+                qualification.check_coverage("bytes", coverage | {key: bool(coverage[key])}, 1)
+        duplicate = coverage | {"obligations": [measured, measured], "total": 2, "replayed": 2}
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            qualification.check_coverage("bytes", duplicate, 2)
+
     def test_source_edits_require_the_original_goal_order_and_classes(self):
         with TemporaryDirectory() as tmp:
             package = Path(tmp) / "lib"

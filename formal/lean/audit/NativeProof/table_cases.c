@@ -83,7 +83,21 @@ static void release(void *ptr) {
 #undef calloc
 #undef free
 #define calloc allocate
+#ifdef CAPTURE_ARENA
+// The generated helpers discard size and alignment before calling
+// libc. Capture the in-scope parameters at the two free sites.
+// mk_heap_free shadows size, mk_heap_realloc shadows old_size.
+enum { size = 0, old_size = 0 };
+static void checked_release(void *p, uint64_t extent, uint64_t alignment) {
+    const Block *b = find(p);
+    CHECK(extent == b->size);
+    CHECK(alignment == (b->size <= MAX_BYTES ? _Alignof(uint8_t) : _Alignof(uint64_t)));
+    release(p);
+}
+#define free(p) checked_release((p), size + old_size, align)
+#else
 #define free release
+#endif
 #define main store_entry
 #include "process.c"
 #undef main
@@ -92,6 +106,9 @@ static void release(void *ptr) {
 
 _Static_assert(sizeof(mk_s6) == 48, "review the table entry stride");
 _Static_assert(sizeof(uintptr_t) == 8 && offsetof(mk_s6, f1) == 24, "review the descriptor pair");
+#ifdef CAPTURE_ARENA
+_Static_assert(_Alignof(mk_s6) == _Alignof(uint64_t), "review the release alignment");
+#endif
 #ifdef REUSE_ARENA
 _Static_assert(SLOT_BYTES % _Alignof(mk_s6) == 0, "review bucket alignment");
 #endif
@@ -108,6 +125,9 @@ static void descriptor(const unsigned char *raw, mk_vec_uint8_t v) {
     CHECK(little(raw) == (uintptr_t)v.ptr);
     CHECK(little(raw + 8) == v.len);
     CHECK(little(raw + 16) == v.cap);
+#ifdef CAPTURE_ARENA_FIELDS
+    capture_field(raw);
+#endif
 #ifdef CAPTURE_TABLE_DESCRIPTORS
     fprintf(stderr, "%zu %llu ", row, (unsigned long long)(uintptr_t)v.ptr);
     for (size_t i = 0; i < 24; ++i) fprintf(stderr, "%02x", (unsigned)raw[i]);
@@ -300,6 +320,9 @@ int main(void) {
 #endif
 #ifdef CAPTURE_ARENA
         print_events();
+#endif
+#ifdef CAPTURE_ARENA_FIELDS
+        print_fields();
 #endif
     }
     char extra;

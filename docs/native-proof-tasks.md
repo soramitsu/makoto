@@ -49,6 +49,22 @@ do
 done
 ```
 
+The [catalog runner](../libraries/studies/qualification.py) now compares
+each reported proof rule with the certificate at the address in the
+verified receipt. The proof base, ID, goal digest, translation and
+rule-specific profile must match. A separate comparison of the saved
+reports, receipts and evidence for all 20 entries matched **18,082**
+certificates, including 3,231 under the 0.1 package profile and 14,851
+under 0.2. These counts include dependencies per export. Omit
+`--package` to rebuild and verify the entire catalog.
+
+The Rust and Lean [certificate readers](../formal/lean/audit/NativeProof/evidence_read.py)
+agreed on 616 encoding controls and accepted all 18,082 certificate
+encodings. This checks the wire format. Source verification still
+requires the matching compiler, package and artifact. With the Lean
+audit modules built, pass one `--ofuda` per receipt, for example
+`python3 -B formal/lean/audit/NativeProof/evidence_read.py --ofuda "$release/hex.ofuda"`.
+
 Hex decoding now specifies the first bad digit and every completed
 byte. An error preserves the destination starting at the first incomplete
 pair. The proof for the original loop over all 256 bytes uses the inverse
@@ -56,14 +72,16 @@ of each digit and a one-byte round trip. HTTP proves the header-name
 alphabet, lowercase conversion, value classification and exact three-digit
 status parsing. The [comparison commands](../libraries/README.md#compatibility-libraries)
 matched Rust on 66,568 HTTP observations in checked native mode and
-66,565 with interpreter checks enabled. The three longest name cases
-were omitted from that interpreter run.
+66,565 with interpreter checks enabled. A separate interpreter run
+matched all 66,568 outputs with dynamic contracts disabled. The checked
+interpreter comparison still omits name lengths 65,534 through 65,536.
 
 ChaCha20 models 80 quarter rounds, including the column and diagonal
 index sets, then specifies either the block sum or the HChaCha20 subkey.
 SM4 models the 36-word expansion and reads the round keys in forward or
-reverse order. Checked native execution matched RustCrypto on 320
-encryptions and 320 decryptions. These checks do not establish timing
+reverse order. The interpreter and checked native execution each matched
+RustCrypto on 320 encryptions and 320 decryptions. The interpreter reported
+12,599,424 checks held and none unknown. These checks do not establish timing
 properties or a general proof of the enclosing authenticated protocols.
 
 The [client and peer](#remaining-library-migrations) also gained exact
@@ -72,6 +90,14 @@ and examples of marked hashes. The [transfer comparison](../libraries/studies/ho
 covers 70,741 cases per caller. Short fields and variants use local
 transfer contracts, leaving other compact readers unchanged. Longer
 length prefixes still go through the shared reader.
+
+Across the [three trials](#remaining-library-migrations), 37 distinct
+previously open IDs now replay. Another ID moved when the Hex test gained
+two proof calls. The same assertion now replays at its new location.
+The first open shared families are BLAKE2 test vectors, transfer input
+and BLAKE3 test vectors. To reproduce these results, [export the pinned
+trials](../libraries/studies/host-callers/README.md#reproduce-the-trials)
+and [regenerate their diagnostic inventories](../libraries/studies/host-callers/README.md#specification-and-interpreter-diagnostics).
 
 ### Exact decimal formatting and linked examples on 2026-12-15
 
@@ -1215,50 +1241,51 @@ only modules declared by the root.
 
 | Trial | Replayed with dependencies | Replayed in root | First open families in root |
 | --- | ---: | ---: | --- |
-| `iroha` | 15,743/16,049 | 818/828 | Signed payload hash, row selection and batch bytes, maximum height path and subscription frame |
+| `iroha` | 16,488/16,758 | 818/828 | Signed payload hash, row selection and batch bytes, maximum height path and subscription frame |
 | `iroha_config` | 10,242/10,321 | 376/389 | Policy source classification, inline and nested tables, inherited sources and operator controls |
-| `iroha_p2p` | 19,957/20,275 | 1,063/1,083 | Credit header and authority vectors, offer framing and geometry, profile ordering and session identity |
+| `iroha_p2p` | 20,706/20,994 | 1,063/1,083 | Credit header and authority vectors, offer framing and geometry, profile ordering and session identity |
 
 Use the [export and coverage commands](../libraries/studies/host-callers/README.md#reproduce-the-trials).
 The report recomputes each linked source digest. Use `--previous FILE`
 and `--open-changes NEW.tsv` to list the IDs entering and leaving the
-open set. This comparison covers the [decimal and example changes](#exact-decimal-formatting-and-linked-examples-on-2026-12-15)
-since the [byte and query measurements](#byte-libraries-and-client-queries-on-2026-12-15).
+open set. This comparison covers the [four compatibility libraries and linked changes](#hex-http-chacha20-and-sm4-on-2026-12-15)
+since the [decimal and example measurements](#exact-decimal-formatting-and-linked-examples-on-2026-12-15).
 
 | Trial | Open before | Open now | Previously open IDs now replayed | IDs retired while open | New open IDs |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `iroha` | 322 | 306 | 9 | 7 | 0 |
+| `iroha` | 306 | 270 | 35 | 1 | 0 |
 | `iroha_config` | 79 | 79 | 0 | 0 | 0 |
-| `iroha_p2p` | 332 | 318 | 14 | 0 | 0 |
+| `iroha_p2p` | 318 | 288 | 29 | 1 | 0 |
 
-No previously replayed ID reopened. The client added 865 IDs and retired
-95. The peer added 704 and retired 95. Configuration added two and
-retired none. The seven IDs retired while open were the decimal
-helper's two postconditions and five test assertions. The new writer
-and the original assertions all replay under their current IDs.
+No previously replayed ID reopened. The client added 775 IDs and retired
+66. The peer added 798 and retired 79. The configuration coverage report
+was byte-identical. Both callers retired the same open ID in
+`hex::all_byte_values_and_invalid_digits`. The original round-trip assertion
+moved from `s12.assert.1` to `s14.assert.1` and now replays in both callers.
 
 The [source report](../libraries/studies/host-callers/README.md#specification-and-interpreter-diagnostics)
 identifies every remaining goal as a test obligation using the compiler's
 test flag. They all count toward release. Counting each ID once, the
-open set fell from 387 to **366**. The two callers share 258 open
+open set fell from 366 to **328**. The two callers share 230 open
 IDs with matching classes. None has the same goal digest across both
 callers. All three programs share 66 open IDs.
 
-The largest shared groups include `transfer_input` (26), `blake2` (20)
+The largest shared groups include `blake2` (20), `transfer_input` (17)
 and `blake3` (15). In the client, the checker reports an omitted premise
-with an unsupported nested quantifier for 118 obligations. The same
-reason appears on 127 peer and 27 configuration obligations. Of the
-other client goals, 52 hit the branch limit and 50 hit the variable limit. The reason table
+with an unsupported nested quantifier for 100 obligations. The same
+reason appears on 108 peer and 27 configuration obligations. Of the
+other client goals, 42 hit the branch limit and 47 hit the variable limit. The reason table
 records the checker's diagnostic for each group. A missing premise can
 be only one of several facts needed to prove an assertion.
 
 **Public examples.** The [specification diagnostic](../libraries/studies/host-callers/diagnostics/)
-found both forms missing on 19 of 417 client functions, down from 40,
-and 21 of 439 peer functions, down from 56. Six of 171 in configuration
+found both forms missing on 14 of 417 client functions, down from 19,
+and 14 of 439 peer functions, down from 21. Six of 171 in configuration
 still need pairs. All three root packages have the required examples.
-The dependencies contain **21 distinct unpaired functions**, down from
-56. These include the digest and field outputs, the two ChaCha20
-operations, manifest verification and epoch succession.
+The dependencies contain **14 distinct unpaired functions**, down from
+21. Both callers lack the same pairs. Eight are in BLAKE2, BLAKE3,
+Keccak and SM3. Four are in Ed25519 and Edwards arithmetic. Manifest
+verification and epoch succession account for the other two.
 
 The [client](../libraries/studies/host-callers/diagnostics/linked-iroha.json)
 and [peer](../libraries/studies/host-callers/diagnostics/linked-iroha_p2p.json)
@@ -3039,12 +3066,64 @@ the three schedules matched in both modes.
 Independent native verification again accepted 2,031 store certificates.
 All 29 linked runs and 34 controls passed. The release remains at S0.
 
-The first open families are extraction from validated Core and C,
-including ghost erasure and nominal type identities, the outer C write
-and undo callers, and physical allocation proofs. These include pointer
-provenance, reuse of addresses in a common allocator and the links
-between history boxes. Compiler equivalence and independent review
-remain open. See the [scope of the C models](native-proof-soundness.md#store-result-lookup-and-path-rules).
+**Reusing addresses in the direct table on December 15.** A common
+[range checker](../formal/lean/audit/NativeProof/Arena.lean.inc)
+now accepts allocations and frees for both payloads and buckets. For
+any accepted trace, [the byte ownership proof](../formal/lean/audit/NativeProof/ArenaBytes.lean.inc)
+shows that each grant occupies vacant bytes and each release covers
+bytes belonging to that allocation. A
+[retired serial](../formal/lean/audit/NativeProof/ArenaLifetime.lean.inc)
+cannot be used again, even when the address is reused. The
+[snapshot theorem](../formal/lean/audit/NativeProof/ArenaSnapshot.lean.inc)
+recovers the exact list of live blocks up to permutation from a
+successful cleanup consisting only of frees.
+
+In the 35-call run the [Core request schedule](../formal/lean/audit/NativeProof/ArenaPlan.lean.inc)
+and incoming arguments account for 50 grants totaling 936 bytes.
+The [shared test allocator](../formal/lean/audit/NativeProof/arena_observe.c)
+chooses the lowest free slot. Lean [reconstructs the slab trace](../formal/lean/audit/NativeProof/ArenaGenerate.lean.inc)
+from the request sizes, serials and drop order without taking
+addresses as inputs. The run uses 18 addresses and reuses them 32 times,
+including one transfer from payload to bucket storage and three in
+the opposite direction. The [recorded proof](../formal/lean/audit/NativeProof/ArenaObserved.lean.inc)
+covers every prefix. It checks 96 events in the calls and 351 frees
+across the 36 separate cleanups. It also covers aligned upward
+relocation of the slab within the 64-bit address space.
+
+Strict Lean and `leanchecker` checked 11 new modules in stages. All 54
+public theorems passed the axiom check. Lean checks the actual
+addresses for the system allocator and the shared slab in ordinary
+C and under ASan and UBSan. Each full run
+has 100 events and [306 live descriptor observations](../formal/lean/audit/NativeProof/ArenaFields.lean.inc).
+The observer detects 14 altered address traces, six altered field
+captures and four C edits to release sizes or alignment. Replacing a
+key's pointer with its same-length value's pointer fails in Lean.
+The system allocator's address reuse count varies by run.
+
+Run `kvstore_controls.py --release --lean --sanitize --export-history DIR`
+as below. Repeat without `--sanitize` using a second fresh directory.
+Only the normalized slab events go into `arena.json`. The raw addresses
+and their generated Lean statements stay in temporary directories.
+To repeat the C comparisons and controls on either export, run both
+commands from the repository root.
+
+```sh
+python3 -B formal/lean/audit/NativeProof/arena_audit.py --history DIR
+python3 -B formal/lean/audit/NativeProof/arena_audit.py --history DIR --sanitize
+```
+
+Independent native verification again accepted all 2,031 store
+certificates. All 29 linked runs and 34 controls passed. The profile
+is unchanged and the release remains at S0.
+
+The next address proof must derive accepted traces for arbitrary table
+calls and establish the provenance of each pointer inside a call. The
+observer cannot distinguish a stale pointer from a new pointer with
+identical bits. Other open families include extraction from validated
+Core and C, ghost erasure and nominal type identities, the outer C
+write and undo callers, the allocator and physical history links.
+Compiler equivalence and independent review remain open. See the
+[scope of the address checks](native-proof-soundness.md#allocation-identities-and-address-reuse).
 
 The earlier history rerun used the same frozen executable with Lean hidden
 for native coverage and verification. The seven acceptance fixtures,
