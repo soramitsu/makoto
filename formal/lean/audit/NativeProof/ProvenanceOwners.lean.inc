@@ -70,10 +70,46 @@ theorem buckets_nodup {fits : BucketHeap.Layout} {h : GrowHeap.Heap} {bs : Block
     obtain ⟨rfl, _⟩ := Owner.bucket.inj eq
     exact ne (ok.separate i j p (Option.mem_toList.mp pi) (Option.mem_toList.mp qj))
 
+theorem payloads_append (a b : List Raw) :
+    payloads (a ++ b) = payloads a ++ payloads b := by
+  rw [payloads, PayloadPool.names, List.filterMap_append, List.map_append]
+  rfl
+
+private theorem one (b : Block) :
+    (TableDrop.events b).flatMap release = payloads (PayloadRead.slots b) ++ buffer b := by
+  have callbacks : (TableDrop.fields b).flatMap release = payloads (PayloadRead.slots b) := by
+    rw [PayloadEdits.events, PayloadRead.slots]
+    induction PayloadEdits.entries b with
+    | nil => rfl
+    | cons e es ih =>
+      rw [List.map_cons, List.flatMap_cons, List.flatMap_cons, payloads_append, ih]
+      rfl
+  rw [TableDrop.events, List.flatMap_append, callbacks, buffer]
+  cases GrowHeap.live b <;> rfl
+
+private theorem commute (x y z : List Owner) : (x ++ (y ++ z)).Perm (y ++ (x ++ z)) := by
+  rw [← List.append_assoc, ← List.append_assoc]
+  exact List.perm_append_comm.append_right _
+
+theorem cleanup_eq (bs : Blocks) : cleanup bs =
+    (indices program).flatMap (fun i => payloads (PayloadRead.slots (bs i)) ++ buffer (bs i)) := by
+  simp only [cleanup, TableDrop.trace, List.flatMap_assoc, one]
+
+theorem cleanup_perm (bs : Blocks) : (cleanup bs).Perm (live bs) := by
+  unfold cleanup TableDrop.trace live PayloadRead.inventory buckets
+  induction indices program with
+  | nil => exact List.Perm.nil
+  | cons i is ih =>
+    simp only [List.flatMap_cons, List.flatMap_append, one, payloads_append, List.append_assoc]
+    exact ((ih.append_left _).trans (commute _ _ _)).append_left _
+
 run_cmd do
   checkNativeProofAxioms ``live_empty
   checkNativeProofAxioms ``bucket_mem
   checkNativeProofAxioms ``payload_disjoint
   checkNativeProofAxioms ``buckets_nodup
+  checkNativeProofAxioms ``payloads_append
+  checkNativeProofAxioms ``cleanup_eq
+  checkNativeProofAxioms ``cleanup_perm
 
 end NativeProof.ProvenanceOwners

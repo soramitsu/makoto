@@ -8,10 +8,14 @@ import tempfile
 import arena_capture
 from get_allocation import require
 from linked_goals import prove_module
+import provenance_capture
 
 HERE = Path(__file__).resolve().parent
 MODULES = ("Arena", "ArenaBytes", "ArenaLifetime", "ArenaSnapshot", "ArenaPlan",
-           "ArenaTrace", "ArenaRelocate", "ArenaRecord", "ArenaGenerate", "ArenaObserved", "ArenaFields")
+           "ArenaTrace", "ArenaRelocate", "ArenaRecord", "ArenaGenerate", "ArenaObserved", "ArenaFields",
+           "ProvenanceOwners", "ProvenanceGrowth", "ProvenanceOrder", "ProvenanceBalance",
+           "ProvenanceBook", "ProvenanceSlab", "ProvenancePlan", "ProvenanceFresh",
+           "ProvenanceHistory", "ProvenanceBinding", "ProvenanceObserved", "ProvenanceReads")
 
 
 def events(group):
@@ -38,6 +42,11 @@ def sources(work):
     for name in MODULES:
         if name == "ArenaRecord":
             yield name, render(portable)
+        elif name == "ProvenanceReads":
+            template = (HERE / f"{name}.lean.inc").read_text(encoding="utf-8")
+            require(template.count("@reads@") == 1, "review provenance read marker")
+            reads = list(provenance_capture.key_reads(*arena_capture.inputs(work)))
+            yield name, template.replace("@reads@", repr(reads))
         else:
             yield name, (HERE / f"{name}.lean.inc").read_text(encoding="utf-8")
 
@@ -117,6 +126,7 @@ def check_raw(work, env, system, slab, sanitize):
 def repeat(work, sanitize, env=None):
     portable, system, slab = arena_capture.capture(work, sanitize, fields=True)
     require(encode(portable) == (work / "arena.json").read_bytes(), "changed portable arena trace")
+    provenance_capture.check(work, sanitize)
     if env is not None:
         check_raw(work, env, system, slab, sanitize)
 
@@ -124,6 +134,7 @@ def repeat(work, sanitize, env=None):
 def check(work, env, sanitize):
     portable, system, slab = arena_capture.capture(work, sanitize, fields=True)
     (work / "arena.json").write_bytes(encode(portable))
+    provenance_capture.check(work, sanitize)
     for name, source in sources(work):
         prove_module(work, name, "", source, env)
         print(f"{name} passed Lean and leanchecker.", flush=True)
