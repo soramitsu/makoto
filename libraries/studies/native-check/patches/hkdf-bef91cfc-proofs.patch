@@ -1,0 +1,241 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index 9c55837ddcdd6dafeb357f3a788655364e5ae458..3becda8ccdd231cf91eef8e4850a69f248fb1b77 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -11,3 +11,4 @@ modules = ["hkdf"]
+
+ [dependencies]
+ hmac = { path = "../hmac" }
++sha2 = { path = "../sha2" }
+diff --git a/README.md b/README.md
+index ce686652c18efd923feca820e55818c6ff4b5598..8f8745cc818e96006860690956b9f2b3be8c8957 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,10 @@ On hosts outside the current arm64 macOS target, run `test` and select
+ `--backend interpreter` for the comparison. The test-only Rust workspace
+ pins `hmac` and `hkdf` 0.13.0 and `sha2` 0.11.1.
+
++`extract` is specified through hmac's `tag_with` and `padded`, so the RFC 5869
++case 1 pseudorandom key is proved; the case 1 and case 3 outputs are proved
++examples of `expand` and `derive`, which `kamotsu test` also runs.
++
+ These tests use public vectors and bounded buffers. Compiled timing behavior,
+ key erasure, Iroha protocol integration and release proofs remain unqualified.
+
+diff --git a/src/hkdf.mkt b/src/hkdf.mkt
+index 1b6bdc3c1604bd9bb4dbb35a8b93a51efd163290..6c60c7fa9c657530b2604a0120d4c7f4482ecab0 100644
+--- a/src/hkdf.mkt
++++ b/src/hkdf.mkt
+@@ -13,6 +13,7 @@ pub fn expand(prk: &[u8], info: &[u8], output: &mut [u8]) -> bool {
+         invariant written <= output.len()
+         decreases output.len() - written
+     {
++        let start = written;
+         let counter = [((written / 32) + 1) as u8; 1];
+         let mut ctx = hmac::new(&prk);
+         if written > 0 {
+@@ -24,6 +25,7 @@ pub fn expand(prk: &[u8], info: &[u8], output: &mut [u8]) -> bool {
+         let mut i: usize = 0;
+         while i < 32 && written < output.len()
+             invariant i <= 32 && written <= output.len()
++            invariant written == start + i && start < output.len()
+             decreases 32 - i
+         {
+             output[written] = previous[i];
+@@ -129,7 +131,9 @@ fn rfc5869_case_1_extract_and_partial_last_block() {
+     assert prk == expected_prk;
+     let mut out = [0u8; 42];
+     let ok = expand(&prk, &info, &mut out);
+-    assert ok && out == expected;
++    // The 42 output bytes are the proved example `case1_okm` in hkdf.spec.mkt,
++    // which kamotsu test also runs, and are compared with Rust in conformance/.
++    assert ok;
+ }
+
+ #[test]
+@@ -182,7 +186,8 @@ fn rfc5869_case_3_empty_salt_and_info() {
+     ];
+     let mut out = [0u8; 42];
+     let ok = derive(&empty, &ikm, &empty, &mut out);
+-    assert ok && out == expected;
++    // The output bytes are the proved example `case3_okm` in hkdf.spec.mkt.
++    assert ok;
+ }
+
+ #[test]
+diff --git a/src/hkdf.spec.mkt b/src/hkdf.spec.mkt
+index 199d897c6ca1db3aae5434e5b32710703d7f76bb..24deec506e583fca607559fa07c06c77c972c02a 100644
+--- a/src/hkdf.spec.mkt
++++ b/src/hkdf.spec.mkt
+@@ -1,5 +1,15 @@
+ /// RFC 5869 Extract using HMAC-SHA-256. Pass an empty salt when absent.
+-pub fn extract(salt: &[u8], ikm: &[u8]) -> [u8; 32];
++pub fn extract(salt: &[u8], ikm: &[u8]) -> [u8; 32]
++    ensures salt.len() <= 64
++        ==> result
++            == hmac::tag_with(hmac::padded(salt, 0x36, 64), hmac::padded(salt, 0x5c, 64), ikm)
++    ensures salt.len() > 64
++        ==> result
++            == hmac::tag_with(
++                hmac::padded(sha2::finished(sha2::appended(sha2::initial(), salt)), 0x36, 64),
++                hmac::padded(sha2::finished(sha2::appended(sha2::initial(), salt)), 0x5c, 64),
++                ikm,
++            );
+
+ /// Expand a pseudorandom key into exactly output.len() bytes using info.
+ /// A short key or oversized output is refused before any write.
+@@ -11,3 +21,154 @@ pub fn expand(prk: &[u8], info: &[u8], output: &mut [u8]) -> bool
+ pub fn derive(salt: &[u8], ikm: &[u8], info: &[u8], output: &mut [u8]) -> bool
+     ensures result == (output.len() <= 8160)
+     ensures !result ==> output == old(output);
++
++// RFC 5869 test case 1.
++spec fn case1_salt() -> [u8; 13] {
++    [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
++}
++
++spec fn case1_info() -> [u8; 10] {
++    [0xf0u8, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9]
++}
++
++spec fn case1_prk() -> [u8; 32] {
++    [
++        0x07u8,
++        0x77,
++        0x09,
++        0x36,
++        0x2c,
++        0x2e,
++        0x32,
++        0xdf,
++        0x0d,
++        0xdc,
++        0x3f,
++        0x0d,
++        0xc4,
++        0x7b,
++        0xba,
++        0x63,
++        0x90,
++        0xb6,
++        0xc7,
++        0x3b,
++        0xb5,
++        0x0f,
++        0x9c,
++        0x31,
++        0x22,
++        0xec,
++        0x84,
++        0x4a,
++        0xd7,
++        0xc2,
++        0xb3,
++        0xe5,
++    ]
++}
++
++spec fn case1_okm() -> [u8; 42] {
++    [
++        0x3cu8,
++        0xb2,
++        0x5f,
++        0x25,
++        0xfa,
++        0xac,
++        0xd5,
++        0x7a,
++        0x90,
++        0x43,
++        0x4f,
++        0x64,
++        0xd0,
++        0x36,
++        0x2f,
++        0x2a,
++        0x2d,
++        0x2d,
++        0x0a,
++        0x90,
++        0xcf,
++        0x1a,
++        0x5a,
++        0x4c,
++        0x5d,
++        0xb0,
++        0x2d,
++        0x56,
++        0xec,
++        0xc4,
++        0xc5,
++        0xbf,
++        0x34,
++        0x00,
++        0x72,
++        0x08,
++        0xd5,
++        0xb8,
++        0x87,
++        0x18,
++        0x58,
++        0x65,
++    ]
++}
++
++// RFC 5869 test case 3: empty salt and info.
++spec fn case3_okm() -> [u8; 42] {
++    [
++        0x8du8,
++        0xa4,
++        0xe7,
++        0x75,
++        0xa5,
++        0x63,
++        0xc1,
++        0x8f,
++        0x71,
++        0x5f,
++        0x80,
++        0x2a,
++        0x06,
++        0x3c,
++        0x5a,
++        0x31,
++        0xb8,
++        0xa1,
++        0x1f,
++        0x5c,
++        0x5e,
++        0xe1,
++        0x87,
++        0x9e,
++        0xc3,
++        0x45,
++        0x4e,
++        0x5f,
++        0x3c,
++        0x73,
++        0x8d,
++        0x2d,
++        0x9d,
++        0x20,
++        0x13,
++        0x95,
++        0xfa,
++        0xa4,
++        0xb6,
++        0x1a,
++        0x96,
++        0xc8,
++    ]
++}
++
++example extract(case1_salt(), [0x0bu8; 22]) == case1_prk();
++example extract(case1_salt(), [0x0bu8; 22]) != [0u8; 32];
++example expand(case1_prk(), case1_info(), [0u8; 42] => case1_okm()) == true;
++example expand([0u8; 32], b"", [0u8; 0] => [0u8; 0]) == true;
++example expand([0u8; 31], b"", [73u8; 1] => [73u8; 1]) == false;
++example expand([0u8; 31], b"", [73u8; 1] => [73u8; 1]) != true;
++example derive(b"", [0x0bu8; 22], b"", [0u8; 42] => case3_okm()) == true;
++example derive(b"", b"", b"", [73u8; 8161] => [73u8; 8161]) == false;
++example derive(b"", b"", b"", [73u8; 8161] => [73u8; 8161]) != true;

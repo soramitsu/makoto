@@ -1,14 +1,27 @@
 """Check refusal of changed store and library inventories, proofs and raw statements."""
 import argparse
+import json
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
+import arena_audit
+import byte_copy
+import demo_table
+import get_allocation
+import payload_audit
+import retry_execution
+import search_read
+import table_c
+import table_cases
+import table_descriptors
+import table_updates
 import text_contracts as text
+import wide_reserve
 from collection_lemmas import lemma_goals, lemma_proofs
 from kvstore_decrease import HERE, MAP, ROOT, observe, remaining_store
-from linked_goals import family_proofs, lean_environment, observer, prove_module
+from linked_goals import family_proofs, lean_environment, observer, prove_models, prove_module
 from linked_library_coverage import (
     COLLECTION_DEFS, HELPER_PARTS, OPERATION_PARTS, collection_operations, helper_goals,
     inventory as load_inventory, remaining,
@@ -193,14 +206,74 @@ def scope_controls(work):
         raise ValueError("counted the same collection site twice")
 
 
+def table_controls(work, release, sanitize):
+    env = lean_environment(work)
+    prove_models(work, env, "ByteReserve", "ByteCopy", "WideReserve")
+    print("Checked byte extension after a successful reservation in Lean and leanchecker.", flush=True)
+    get_allocation.check(work, env)
+    prove_module(work, "ReadReserve", "", (HERE / "ReadReserve.lean.inc").read_text(encoding="utf-8"), env)
+    search_read.check(work, env)
+    rejected = table_updates.check_inputs(json.loads((work / "core.json").read_bytes()))
+    prove_module(work, "TableUpdates", "", (HERE / "TableUpdates.lean.inc").read_text(encoding="utf-8"), env)
+    print(f"Checked the table view, writes, refusals and restored reads. Rejected {rejected} changes "
+          "to eight table functions.", flush=True)
+    demo_table.check(work, env)
+    retry_execution.check(work, release, env, sanitize)
+    table_cases.check(work, release, env, sanitize)
+    table_c.check(work, env, sanitize)
+    table_descriptors.check(work, env, sanitize)
+    payload_audit.check(work, env, sanitize)
+    arena_audit.check(work, env, sanitize)
+
+
+def check_store_execution(work, release):
+    execution = work / "execution"
+    execution.mkdir()
+    runner = observer(execution, HERE / "wide_execution.rs", release, execution=True)
+    core = work / "core.json"
+    subprocess.run([runner, core], check=True)
+
+    # Reserving two slots meets the minimum-capacity contract but changes
+    # the first bucket's capacity. Require the state check itself to detect it.
+    program = json.loads(core.read_bytes())
+    append, = [f for f in program["fns"] if f["name"] == {"module": "collections", "name": "append_entry"}]
+    call = append["body"][0]["kind"]["Call"]
+    count = call["args"][1]["Value"]["Const"]["Int"]
+    callee = program["fns"][call["callee"]["Fn"]]["name"]
+    if callee != {"module": "@builtin", "name": "vec_try_reserve<(string::String,Vec<u8>)>"} or (
+        count != {"ty": "Usize", "value": "1"}
+    ):
+        raise ValueError("review the reservation in append_entry")
+    count["value"] = "2"
+    changed = execution / "overreserve.json"
+    changed.write_text(json.dumps(program, sort_keys=True, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    result = subprocess.run([runner, changed], capture_output=True, text=True)
+    if not result.returncode or "unexpected store state at step 0" not in result.stderr:
+        raise ValueError(f"expected an excessive bucket capacity on the first insert: {result}")
+    print("Detected a second slot requested by the first insert.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true", help="use release-mode Rust libraries")
-    parser.add_argument("--lean", action="store_true", help="also check the three invalid table examples in Lean")
+    parser.add_argument("--lean", action="store_true", help="check copying, search, update histories and invalid tables in Lean")
+    parser.add_argument("--sanitize", action="store_true", help="run generated C growth and rollback tests under ASan and UBSan")
+    parser.add_argument("--export-history", type=Path, metavar="DIR",
+                        help="retain the Core snapshots, C allocation events and Lean proofs in a new directory")
     args = parser.parse_args()
+    if args.export_history is not None and not args.lean:
+        parser.error("--export-history requires --lean")
+    if args.export_history is not None and args.export_history.exists():
+        parser.error("--export-history requires a new directory")
     with tempfile.TemporaryDirectory(prefix="store-controls-") as tmp:
         work = Path(tmp)
         definitions = observe(work, args.release)
+        check_store_execution(work, args.release)
+        if args.sanitize:
+            wide_reserve.compare(work / "process.c", sanitize=True)
+        byte_copy.compare(work / "process.c")
+        if args.lean:
+            table_controls(work, args.release, args.sanitize)
         for path in HERE.glob("Store*.lean.inc"):
             shutil.copyfile(path, work / path.name)
 
@@ -257,6 +330,14 @@ def main():
         exe = observer(libraries, HERE / "text_contracts.rs", args.release)
         text_controls(libraries, exe)
         helper_controls(libraries, exe, definitions, args.lean)
+        if args.export_history is not None:
+            args.export_history.mkdir()
+            for name in ("core.json", "process.c", "retries.json", "allocations.json",
+                         "clean.json", "clean_allocations.json", "table_cases.json", "table_requests.json",
+                         "table_omissions.json", "payload_owners.json", "arena.json"):
+                shutil.copyfile(work / name, args.export_history / name)
+            for path in work.glob("*.lean"):
+                shutil.copyfile(path, args.export_history / path.name)
     print("Rejected 16 store, 8 text and 18 collection changes and reproduced the original theorem types.")
     print("Detected an omitted ID with a shared digest and rejected overlapping proof selections.")
 

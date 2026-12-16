@@ -437,6 +437,7 @@ they enter neither digest.
 | `KAMOTSU_EVIDENCE_CACHE`, `KAMOTSU_WITNESS_CACHE_BYTES`, `KAMOTSU_JOBS` | cache locations, store budget, producer parallelism | as above; jobs change scheduling only | — |
 | `ELAN_HOME`, else `HOME/.elan` | Saniwa, whenever the Lean profile runs or a kernel identity is measured | availability only: the installation is authenticated against the pinned distribution digest (`W0011`), its identity is in the approval digest, and a command that passed `--expect-plan` inventories it again after its proof run (§2.2) | — |
 | `SANIWA_PRODUCER_SECONDS`, `SANIWA_TEST_WATCHDOG_MS` | Saniwa's producer watchdog, at every Lean producer step | an inconclusive outcome (`W0012`) instead of evidence in that run; never the verdict of accepted evidence | show it among the settings outside the plan |
+| `MAKOTO_WINDOWS_CRYPTO` | native Windows TLS or crypto planning, checked builds, releases and verification | absolute location of the provisioned static provider. The plan binds the provider inventory and linked bytes. The runtime does not use this variable to load code | a trusted [provider directory](../docs/windows-services.md#static-tls-and-cryptography) |
 | `MAKOTO_BLST_PREFIX`, else a source-tree `target/host-libs/blst` (development builds), `/opt/homebrew/opt/blst`, `/usr/local` | the plan and the checked native builds (`build`, `test --native`) of a program whose sources name the BLS signing host operation | where blst is read, and availability. The header and archive contents are in the approval digest of the checked classes and the build links verified copies (§2.2), so other bytes are another digest | — |
 | `/opt/homebrew/opt/openssl@3` (fixed) | the plan and the checked native builds of programs whose sources name a TLS or cryptographic host operation | availability; its header and static archive contents are bound as above | — |
 | SDK and compiler headers the checked host runtime reads beyond the generated prelude's (`sys/socket.h`, `netdb.h`, …) | the plan and the checked native builds of programs whose sources name an operation of the external host runtime | nothing outside a digest: their names and contents are `host_runtime` in the approval digest of the checked classes, and the build refuses a header outside the inventory or with other bytes (§2.2, D-161) | — |
@@ -2272,8 +2273,8 @@ reader refuses them as unknown fields, which is the intended outcome.
 The recipe binds the underlying tool measurements, runtime units, headers, compile
 and link arguments and the additional permitted imports from libSystem. A program
 without those runtime requirements continues to use the original recipe. Runtime
-releases that need external TLS or cryptographic archives are refused. The two Linux
-services recipes below remain design targets.
+releases that need external TLS or cryptographic archives are refused on Apple
+and Linux hosts. Windows has a separate static provider recipe described below.
 
 Restricted C11 (§7.1) gains: unions (in enum layouts only), `_Atomic` integer types with
 `memory_order_seq_cst` (in `Atomic` and `Shared` reference counts only), `unsigned
@@ -2314,10 +2315,27 @@ loan rules). Layout, all trusted (ch. 00 §4):
   migrate between workers in 0.2. A listener accepts on each worker with
   `SO_REUSEPORT` where available.
 - **Recipes.** `cc-macos-arm64/2` (kqueue), `cc-linux-x86_64-musl/2` and
-  `cc-linux-arm64-musl/2` (epoll, static, mimalloc pinned by digest, D-185). Windows
-  recipes refuse programs with host effects or `thread` (`C0721`). The runtime import
+  `cc-linux-arm64-musl/2` (epoll, static, mimalloc pinned by digest, D-185). The Unix runtime import
   allowlists gain the socket, polling, `mmap`/`mprotect`, futex or `os_unfair_lock`, and
   `pthread` symbols the runtime uses. Nothing else is allowed.
+- **Windows services.** `cc-windows-arm64/2` and `cc-windows-x86_64/2` bind the
+  corresponding console recipe, the services compile and link flags, the embedded
+  headers, and the sources and import declarations of `windows-host-runtime/1`.
+  The PE inspector checks each named import against its DLL. The generated
+  object's additional references are limited to the host ABI. The runtime uses
+  non-migrating Windows threads and Winsock. The [Windows limits](../docs/windows-services.md)
+  apply. Verification requires a matching native rebuild at S0.
+- **Windows static provider.** The matching `cc-windows-arm64/3` and
+  `cc-windows-x86_64/3` recipes require an explicit `MAKOTO_WINDOWS_CRYPTO`
+  directory. The host operations in the regenerated program select the recipe.
+  The plan binds the provider inventory and individual link inputs, including
+  the static CRT, bridge objects, OpenSSL and blst. The Ofuda carries both
+  `windows-host-runtime/1` and `windows-static-crypto/1`. Regenerate the
+  inventory from local inputs during verification. Refuse an absent provider
+  (`C0721`), a mismatched inventory or a change after measurement. The
+  [provider recipe](../docs/windows-services.md#static-tls-and-cryptography)
+  permits additional named imports and the static CRT load configuration
+  only for this profile. The assurance stage remains S0.
 - **Performance rules.** No garbage collector and no reference counting except
   `Shared`. Monomorphised containers. Proved checks erased in release. `restrict` from
   loans. Bulk byte operations and recognised kernels (§7.3) apply to `Vec` and slice
@@ -2353,6 +2371,17 @@ implements the allocation oracle (success unless injected), the world file, and 
 heap and synchronisation intrinsic. It refuses `fs` and `net` (D-197), and it reports a
 deadlock (no runnable task while the entry task is blocked) as `inconclusive`, never as a
 fault.
+
+For `vec_try_reserve(v, n)` the interpreter uses the 64-bit process
+layout of the element type, including padding. Let `limit` be 2^62
+bytes divided by the element size, rounded down. An existing capacity
+that covers `len + n` needs no allocation. Overflow of the sum or a
+growth request above `limit` returns `false` without consulting the
+allocation oracle. Otherwise growth consumes one answer. On success
+the new capacity is twice the old capacity if that covers the request
+and stays within `limit`, or exactly `len + n` otherwise. Failure
+leaves the vector and its capacity unchanged. A native allocator may
+refuse a request within the limit.
 
 ### 11.9 C and Rust export
 

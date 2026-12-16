@@ -58,7 +58,7 @@ DEPENDENCIES = ("iroha_primitives", "norito", "sha2", "simdutf8", "num_bigint")
 
 
 # Hash the complete five-package closure before changing any tests.
-TREE = "sha256:80fd2762139f151300135db372650d394e1ad43e7614f1d89034f8f1e8b8f108"
+TREE = "sha256:97d0a261b01028294d728d7ef3eb9c1075cab317b4e0e0ea880702d54bb80c61"
 # These changed expectations must each cause a separate invocation to return false.
 CONTROLS = {
     "terminal_geometry_and_field_polynomial": ("doubled == 0x100b", "doubled == 0x100a"),

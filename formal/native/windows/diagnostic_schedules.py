@@ -13,6 +13,8 @@ import refine
 import write_schedules as writers
 
 
+INPUTS = ("octet", "workspace", "pair")
+
 # Each trigger fixes the reached reads and the allocation controls. The
 # schedule and any unread input suffix are quantified by the final theorem.
 CASES = {
@@ -27,10 +29,10 @@ CASES = {
 }
 
 
-def compile_generator(directory, inputs, arch):
+def generator_source(inputs, arch):
     main = "import DiagnosticGenerator\n" + refine.PRELUDE
-    for name, binary in inputs.items():
-        main += refine.program(arch, binary, f"pe_{name}")
+    for name in INPUTS:
+        main += refine.program(arch, inputs[name], f"pe_{name}")
     main += """
 def main (args : List String) : IO Unit := do
   let [name] := args | throw (IO.userError "expected a diagnostic case")
@@ -38,9 +40,21 @@ def main (args : List String) : IO Unit := do
 """
     for case, (name, fields, message, live) in CASES.items():
         main += f'  | "{case}" => generateDiagnostic pe_{name} {{ {fields} }} {list(message)} {live}\n'
-    main += '  | _ => throw (IO.userError "unknown diagnostic case")\n'
+    return main + '  | _ => throw (IO.userError "unknown diagnostic case")\n'
+
+
+def compile_generator(directory, inputs, arch):
+    main = generator_source(inputs, arch)
     modules = (*writers.MODEL, "WriteIndexed", "DiagnosticGraph", "DiagnosticPrefix", "DiagnosticGenerator")
     return writers.compile_tool(directory, modules, "DiagnosticMain", main)
+
+
+def diagnostic_data(module, arch, binary, fields, message, live, frames):
+    code = "import PE\nimport DiagnosticGraph\n" + pair_controls.prelude(module)
+    code += refine.program(arch, binary)
+    code += f"def trigger : Scenario := {{ {fields} }}\n"
+    code += f"def message : List Nat := {list(message)}\ndef live : List Nat := {live}\n"
+    return code + writers.lookup_source(frames)
 
 
 def diagnostic_part(module, size, start, links):
@@ -78,11 +92,8 @@ theorem {title} (schedule : Scenario) (suffix : List Input) :
 """
 
 
-def prove_errors(directory, arch, binary, case, size):
-    module = "".join(word.capitalize() for word in case.split("_"))
+def error_sources(module, arch, binary, case, size):
     parsed = pair_controls.parsed_source(module, arch, binary)
-    if refine.compile_module(directory, module + "Parsed", parsed):
-        raise ValueError(f"unexpected parsed image output for {case}")
     title = case + "_fatal"
     code = f"import {module}Parsed\nimport {module}Result\nimport RegisterUpdates\nimport ReadControl\n" + refine.PRELUDE + f"""
 set_option cbv.maxSteps 50000000
@@ -101,21 +112,42 @@ theorem {title} (cfg : Scenario) (e : Fin (2^32)) (h38 : e.val ≠ 38) (h109 : e
 
 #print axioms {title}
 """
+    return title, parsed, code
+
+
+def prove_errors(directory, arch, binary, case, size):
+    module = "".join(word.capitalize() for word in case.split("_"))
+    title, parsed, code = error_sources(module, arch, binary, case, size)
+    if refine.compile_module(directory, module + "Parsed", parsed):
+        raise ValueError(f"unexpected parsed image output for {case}")
     if refine.compile_module(directory, module + "Fatal", code) != [refine.axioms(title)]:
         raise ValueError(f"unexpected read error proof dependencies for {case}")
     return title
 
 
-def prove_controls(directory, arch, inputs, entries):
-    if refine.compile_module(directory, "ControlRun", writers.source("ControlRun")):
-        raise ValueError("unexpected proof output from ControlRun")
-    size = entries["workspace_alloc"]["frames"]
-    code = "import WorkspaceAllocResult\nimport ControlRun\n" + refine.PRELUDE + f"""
+def workspace_source(size):
+    return "import WorkspaceAllocResult\nimport ControlRun\n" + refine.PRELUDE + f"""
 theorem workspace_all (cfg : Scenario) : Checks program cfg (workspaceResult message cfg) :=
   workspace_of_graph root (by decide +kernel) (by decide +kernel) (by decide : 0 < {size}) closed cfg
 
 #print axioms workspace_all
 """
+
+
+def octet_source():
+    return "import OctetReadFatal\nimport OctetNonfatal\n" + refine.PRELUDE + """
+theorem octet_all (cfg : Scenario) (first : ReadEvent) (tail : List Input) :
+    Checks program {cfg with input := first.input :: tail} (octetObservation cfg first) :=
+  octet_controls octet_nonfatal octet_read_fatal cfg first tail
+
+#print axioms octet_all
+"""
+
+
+def prove_controls(directory, arch, inputs, entries):
+    if refine.compile_module(directory, "ControlRun", writers.source("ControlRun")):
+        raise ValueError("unexpected proof output from ControlRun")
+    code = workspace_source(entries["workspace_alloc"]["frames"])
     if refine.compile_module(directory, "WorkspaceAll", code) != [refine.axioms("workspace_all")]:
         raise ValueError("unexpected workspace allocation proof dependencies")
     controls = {"workspace": "workspace_all"}
@@ -128,17 +160,30 @@ theorem workspace_all (cfg : Scenario) : Checks program cfg (workspaceResult mes
     if refine.compile_module(directory, "OctetNonfatal", writers.source("OctetNonfatal")) != [
             refine.axioms("octet_nonfatal")]:
         raise ValueError("unexpected octet nonfatal proof dependencies")
-    code = "import OctetReadFatal\nimport OctetNonfatal\n" + refine.PRELUDE + """
-theorem octet_all (cfg : Scenario) (first : ReadEvent) (tail : List Input) :
-    Checks program {cfg with input := first.input :: tail} (octetObservation cfg first) :=
-  octet_controls octet_nonfatal octet_read_fatal cfg first tail
-
-#print axioms octet_all
-"""
-    if refine.compile_module(directory, "OctetAll", code) != [refine.axioms("octet_all")]:
+    if refine.compile_module(directory, "OctetAll", octet_source()) != [refine.axioms("octet_all")]:
         raise ValueError("unexpected octet control proof dependencies")
     controls["octet"] = "octet_all"
     return controls
+
+
+def control_sources(arch, inputs, graphs):
+    """Render the generator and controls from the six recovered diagnostic tables."""
+    if graphs.keys() != CASES.keys() or any(not frames or len(frames) != len(links)
+                                           for frames, links in graphs.values()):
+        raise ValueError("incomplete diagnostic tables")
+    sources = {"DiagnosticMain": generator_source(inputs, arch),
+               "WorkspaceAll": workspace_source(len(graphs["workspace_alloc"][0])),
+               "OctetAll": octet_source()}
+    titles = {}
+    for case in ("octet_read", "pair_first_read"):
+        module = "".join(word.capitalize() for word in case.split("_"))
+        binary = inputs[CASES[case][0]]
+        title, parsed, code = error_sources(module, arch, binary, case, len(graphs[case][0]))
+        titles[case] = title
+        sources[module + "Parsed"] = parsed
+        sources[module + "Fatal"] = code
+    sources.update(pair_controls.control_sources(arch, inputs["pair"], graphs, titles["pair_first_read"]))
+    return sources
 
 
 def prove_core(directory, programs):
@@ -159,7 +204,7 @@ def run(args, directory):
         raise ValueError("wrong architecture for diagnostic replay")
     refine.check_model(report)
     inputs = {}
-    for name in ("octet", "workspace", "pair"):
+    for name in INPUTS:
         binary = (args.inputs / f"{name}.exe").read_bytes()
         if receipt.digest("artifact", binary) != report["entries"][name]["artifact"]:
             raise ValueError(f"changed executable for {name}")
@@ -183,11 +228,7 @@ def run(args, directory):
             edges = sum(map(len, links))
             print(f"{args.arch} {case}: {len(frames)} frames, {edges} responses", flush=True)
             module = "".join(word.capitalize() for word in case.split("_"))
-            code = "import PE\nimport DiagnosticGraph\n" + pair_controls.prelude(module)
-            code += refine.program(args.arch, inputs[name])
-            code += f"def trigger : Scenario := {{ {fields} }}\n"
-            code += f"def message : List Nat := {list(message)}\ndef live : List Nat := {live}\n"
-            code += writers.lookup_source(frames)
+            code = diagnostic_data(module, args.arch, inputs[name], fields, message, live, frames)
             if refine.compile_module(directory, module + "Data", code):
                 raise ValueError(f"unexpected table output for {case}")
             modules, names = writers.replay_parts(directory, pool, module, links, diagnostic_part)
@@ -205,8 +246,9 @@ def run(args, directory):
         controls.update(pair_controls.prove(directory, pool, args.arch, inputs["pair"], graphs))
     pair_controls.verify_cases(directory, controls)
     core_theorems = prove_core(directory, programs)
+    releases = writers.prove_releases(directory, args.report.parent, report["entries"], writers=False)
     return dict(architecture=args.arch, entries=entries, controls=controls,
-                core_theorems=core_theorems,
+                core_theorems=core_theorems, release_theorems=releases,
                 report_sha256=hashlib.sha256(raw).hexdigest(),
                 source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                for p in sorted(directory.glob("*.lean"))})

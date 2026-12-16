@@ -1,0 +1,407 @@
+diff --git a/src/argon2id.mkt b/src/argon2id.mkt
+index 44c836b..90a5962 100644
+--- a/src/argon2id.mkt
++++ b/src/argon2id.mkt
+@@ -1,5 +1,3 @@
+-use blake2::Stream512;
+-
+ #[derive(Copy)]
+ struct Settings {
+     lanes: usize,
+@@ -7,43 +5,45 @@ struct Settings {
+     passes: u32,
+ }
+
+-fn push_u32(h: &mut Stream512, n: u32) {
+-    let mut i: u32 = 0;
++fn write_u32(block: &mut [u8], at: usize, n: u32)
++    requires at + 4 <= block.len()
++{
++    let mut i: usize = 0;
+     while i < 4
+         decreases 4 - i
+     {
+-        let ok = blake2::push512(&mut h, (n >> (i * 8)) as% u8);
+-        assert ok;
+-        i += 1;
+-    }
+-}
+-fn push_bytes(h: &mut Stream512, bytes: &[u8]) {
+-    let mut i: usize = 0;
+-    while i < bytes.len()
+-        decreases bytes.len() - i
+-    {
+-        let ok = blake2::push512(&mut h, bytes[i]);
+-        assert ok;
++        block[at + i] = (n >> (i * 8) as u32) as% u8;
+         i += 1;
+     }
+ }
+-fn initial(password: &[u8], salt: &[u8], memory: u32, passes: u32, lanes: u32) -> [u8; 64] {
++fn initial(password: &[u8], salt: &[u8], memory: u32, passes: u32, lanes: u32) -> [u8; 64]
++    requires password.len() <= 4294967295 && salt.len() <= 4294967295
++{
++    // Little-endian parameter words followed by the two length-prefixed
++    // strings and the empty secret and associated-data lengths.
++    let mut prefix = [0u8; 28];
++    write_u32(&mut prefix, 0, lanes);
++    write_u32(&mut prefix, 4, 32);
++    write_u32(&mut prefix, 8, memory);
++    write_u32(&mut prefix, 12, passes);
++    write_u32(&mut prefix, 16, 19);
++    write_u32(&mut prefix, 20, 2);
++    write_u32(&mut prefix, 24, password.len() as u32);
++    let mut size = [0u8; 4];
++    write_u32(&mut size, 0, salt.len() as u32);
++    let empty = [0u8; 8];
+     let mut h = blake2::start512();
+-    push_u32(&mut h, lanes);
+-    push_u32(&mut h, 32);
+-    push_u32(&mut h, memory);
+-    push_u32(&mut h, passes);
+-    push_u32(&mut h, 19);
+-    push_u32(&mut h, 2);
+-    push_u32(&mut h, password.len() as u32);
+-    push_bytes(&mut h, &password);
+-    push_u32(&mut h, salt.len() as u32);
+-    push_bytes(&mut h, &salt);
+-    push_u32(&mut h, 0);
+-    push_u32(&mut h, 0);
++    let header = blake2::update512(&mut h, &prefix, 0, 28);
++    let message = blake2::update512(&mut h, &password, 0, password.len());
++    let length = blake2::update512(&mut h, &size, 0, 4);
++    let nonce = blake2::update512(&mut h, &salt, 0, salt.len());
++    let suffix = blake2::update512(&mut h, &empty, 0, 8);
++    assert header && message && length && nonce && suffix;
+     blake2::finish512(&h)
+ }
+-fn word(data: &[u8], offset: usize) -> u64 {
++fn word(data: &[u8], offset: usize) -> u64
++    requires offset + 8 <= data.len()
++{
+     let mut x: u64 = 0;
+     let mut i: usize = 0;
+     while i < 8
+@@ -54,7 +54,9 @@ fn word(data: &[u8], offset: usize) -> u64 {
+     }
+     x
+ }
+-fn write_word(data: &mut [u8], offset: usize, x: u64) {
++fn write_word(data: &mut [u8], offset: usize, x: u64)
++    requires offset + 8 <= data.len()
++{
+     let mut i: usize = 0;
+     while i < 8
+         decreases 8 - i
+@@ -63,7 +65,9 @@ fn write_word(data: &mut [u8], offset: usize, x: u64) {
+         i += 1;
+     }
+ }
+-fn read_block(memory: &[u8], index: usize) -> [u64; 128] {
++fn read_block(memory: &[u8], index: usize) -> [u64; 128]
++    requires index * 1024 + 1024 <= memory.len()
++{
+     let mut out = [0u64; 128];
+     let mut i: usize = 0;
+     while i < 128
+@@ -74,11 +78,22 @@ fn read_block(memory: &[u8], index: usize) -> [u64; 128] {
+     }
+     out
+ }
+-fn load(first: &[u8], second: &[u8], index: usize) -> [u64; 128] {
++// Check the block index against the actual workspace receiving the
++// operation, including when the first workspace is empty.
++fn load(first: &[u8], second: &[u8], index: usize) -> Option<[u64; 128]> {
+     let split = first.len() / 1024;
+-    if index < split { read_block(&first, index) } else { read_block(&second, index - split) }
++    if index < split {
++        return Some(read_block(&first, index));
++    }
++    let right = index - split;
++    if right >= second.len() / 1024 {
++        return None;
++    }
++    Some(read_block(&second, right))
+ }
+-fn write_block(memory: &mut [u8], index: usize, data: &[u64; 128], xor: bool) {
++fn write_block(memory: &mut [u8], index: usize, data: &[u64; 128], xor: bool)
++    requires index * 1024 + 1024 <= memory.len()
++{
+     let base = index * 1024;
+     let mut i: usize = 0;
+     while i < 128
+@@ -90,21 +105,31 @@ fn write_block(memory: &mut [u8], index: usize, data: &[u64; 128], xor: bool) {
+         i += 1;
+     }
+ }
+-fn store(first: &mut [u8], second: &mut [u8], index: usize, data: &[u64; 128], xor: bool) {
++fn store(first: &mut [u8], second: &mut [u8], index: usize, data: &[u64; 128], xor: bool) -> bool {
+     let split = first.len() / 1024;
+     if index < split {
+         write_block(&mut first, index, &data, xor);
+-    } else {
+-        write_block(&mut second, index - split, &data, xor);
++        return true;
+     }
++    let right = index - split;
++    if right >= second.len() / 1024 {
++        return false;
++    }
++    write_block(&mut second, right, &data, xor);
++    true
+ }
+ fn start_block(h: &[u8; 64], position: u32, lane: u32) -> [u64; 128] {
+     // H' with a 1024-byte output, per RFC 9106 section 3.3.
++    let mut prefix = [0u8; 4];
++    write_u32(&mut prefix, 0, 1024);
++    let mut location = [0u8; 8];
++    write_u32(&mut location, 0, position);
++    write_u32(&mut location, 4, lane);
+     let mut state = blake2::start512();
+-    push_u32(&mut state, 1024);
+-    push_bytes(&mut state, &h);
+-    push_u32(&mut state, position);
+-    push_u32(&mut state, lane);
++    let size = blake2::update512(&mut state, &prefix, 0, 4);
++    let hash = blake2::update512(&mut state, &h, 0, 64);
++    let suffix = blake2::update512(&mut state, &location, 0, 8);
++    assert size && hash && suffix;
+     let mut digest = blake2::finish512(&state);
+     let mut words = [0u64; 128];
+     let mut piece: usize = 0;
+@@ -136,10 +161,14 @@ fn start_block(h: &[u8; 64], position: u32, lane: u32) -> [u64; 128] {
+ fn blamka(x: u64, y: u64) -> u64 {
+     x +% y +% (2u64 *% ((x & 0xffffffff) * (y & 0xffffffff)))
+ }
+-fn rotate(x: u64, n: u32) -> u64 {
++fn rotate(x: u64, n: u32) -> u64
++    requires 0 < n < 64
++{
+     (x >> n) | (x <<% (64 - n))
+ }
+-fn quarter(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize) {
++fn quarter(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize)
++    requires a < 16 && b < 16 && c < 16 && d < 16
++{
+     let mut va = v[a];
+     let mut vb = v[b];
+     let mut vc = v[c];
+@@ -230,12 +259,28 @@ fn compress(prev: &[u64; 128], reference: &[u64; 128]) -> [u64; 128] {
+     }
+     block
+ }
+-fn addresses(input: &mut [u64; 128]) -> [u64; 128] {
++fn addresses(input: &mut [u64; 128]) -> [u64; 128]
++    requires input[6] < u64::MAX
++    ensures input[6] == old(input)[6] + 1
++{
+     input[6] += 1;
+     let zero = [0u64; 128];
+     let tmp = compress(&zero, &input);
+     compress(&zero, &tmp)
+ }
++// The low word selects a rank in the available window. For B = 2^32,
++// n - 1 - floor(n*q/B) = floor((n*(B-1-q) + (n-1))/B).
++// This equivalent high-word form subtracts only values known to fit.
++fn relative_position(available: usize, random: u64) -> usize
++    requires 1 <= available <= 4294967295
++    ensures result <= 4294967295
++{
++    let lo = random & 0xffffffff;
++    let squared = (lo * lo) >> 32;
++    let complement = 0xffffffffu64 - squared;
++    let scaled = (available as u64 * complement) + (available - 1) as u64;
++    (scaled >> 32) as usize
++}
+ fn ref_index(
+     p: Settings,
+     pass: u32,
+@@ -243,10 +288,22 @@ fn ref_index(
+     lane: usize,
+     index: usize,
+     random: u64,
+-) -> usize {
++) -> usize
++    requires 1 <= p.lanes <= 16777215 && 2 <= p.segment <= 1073741823
++    requires lane < p.lanes && slice < 4
++    requires index < p.segment && (pass != 0 || slice != 0 || index >= 2)
++{
+     let length = 4 * p.segment;
+     let other = if pass == 0 && slice == 0 { lane } else { (random >> 32) as usize % p.lanes };
+-    let base = if pass == 0 { slice * p.segment } else { length - p.segment };
++    let base = if pass == 0 && slice == 0 {
++        0usize
++    } else if pass == 0 && slice == 1 {
++        p.segment
++    } else if pass == 0 && slice == 2 {
++        2 * p.segment
++    } else {
++        3 * p.segment
++    };
+     let available = if other == lane {
+         base + index - 1
+     } else if index == 0 {
+@@ -254,9 +311,7 @@ fn ref_index(
+     } else {
+         base
+     };
+-    let lo = random & 0xffffffff;
+-    let squared = (lo * lo) >> 32;
+-    let pos = available - 1 - ((available as u64 * squared) >> 32) as usize;
++    let pos = relative_position(available, random);
+     let start = if pass != 0 && slice != 3 { (slice + 1) * p.segment } else { 0usize };
+     other * length + (start + pos) % length
+ }
+@@ -267,7 +322,10 @@ fn fill_segment(
+     lane: usize,
+     first: &mut [u8],
+     second: &mut [u8],
+-) {
++) -> bool
++    requires 1 <= p.lanes <= 16777215 && 2 <= p.segment <= 1073741823
++    requires lane < p.lanes && slice < 4
++{
+     let independent = pass == 0 && slice < 2;
+     let length = 4 * p.segment;
+     let mut address = [0u64; 128];
+@@ -283,11 +341,19 @@ fn fill_segment(
+         address = addresses(&mut input);
+     }
+     while index < p.segment
++        invariant index <= p.segment
++        invariant pass == 0 && slice == 0 ==> index >= 2
++        invariant input[6] <= index
+         decreases p.segment - index
+     {
+         let current = slice * p.segment + index;
+         let before = if current == 0 { length - 1 } else { current - 1 };
+-        let prev = load(&first, &second, lane * length + before);
++        let prev = match load(&first, &second, lane * length + before) {
++            Some(block) => block,
++            None => {
++                return false;
++            },
++        };
+         let mut random = prev[0];
+         if independent {
+             if index % 128 == 0 {
+@@ -295,11 +361,20 @@ fn fill_segment(
+             }
+             random = address[index % 128];
+         }
+-        let reference = load(&first, &second, ref_index(p, pass, slice, lane, index, random));
++        let reference = match load(&first, &second, ref_index(p, pass, slice, lane, index, random)) {
++            Some(block) => block,
++            None => {
++                return false;
++            },
++        };
+         let next = compress(&prev, &reference);
+-        store(&mut first, &mut second, lane * length + current, &next, pass != 0);
++        let stored = store(&mut first, &mut second, lane * length + current, &next, pass != 0);
++        if !stored {
++            return false;
++        }
+         index += 1;
+     }
++    true
+ }
+ pub fn hash32(
+     password: &[u8],
+@@ -322,14 +397,22 @@ pub fn hash32(
+         || second.len() % 1024 != 0 {
+         return false;
+     }
++    // Even after rounding there are at least two blocks per segment.
++    let capacity = first.len() / 1024 + second.len() / 1024;
++    if capacity < 8 * (lanes as usize) {
++        return false;
++    }
+     let p = Settings {
+         lanes: lanes as usize,
+         passes: passes,
+         segment: (memory_kib / (4 * lanes)) as usize,
+     };
++    if p.segment < 2 || p.segment > 1073741823 {
++        return false;
++    }
+     let length = 4 * p.segment;
+     let blocks = length * p.lanes;
+-    if blocks > first.len() / 1024 + second.len() / 1024 {
++    if blocks > capacity {
+         return false;
+     }
+     let h = initial(&password, &salt, memory_kib, passes, lanes);
+@@ -339,8 +422,11 @@ pub fn hash32(
+     {
+         let a = start_block(&h, 0, lane as u32);
+         let b = start_block(&h, 1, lane as u32);
+-        store(&mut first, &mut second, length * lane, &a, false);
+-        store(&mut first, &mut second, length * lane + 1, &b, false);
++        let first_ok = store(&mut first, &mut second, length * lane, &a, false);
++        let second_ok = store(&mut first, &mut second, length * lane + 1, &b, false);
++        if !first_ok || !second_ok {
++            return false;
++        }
+         lane += 1;
+     }
+     let mut pass: u32 = 0;
+@@ -355,19 +441,32 @@ pub fn hash32(
+             while lane < p.lanes
+                 decreases p.lanes - lane
+             {
+-                fill_segment(p, pass, slice, lane, &mut first, &mut second);
++                let filled = fill_segment(p, pass, slice, lane, &mut first, &mut second);
++                if !filled {
++                    return false;
++                }
+                 lane += 1;
+             }
+             slice += 1;
+         }
+         pass += 1;
+     }
+-    let mut last = load(&first, &second, length - 1);
++    let mut last = match load(&first, &second, length - 1) {
++        Some(block) => block,
++        None => {
++            return false;
++        },
++    };
+     lane = 1;
+     while lane < p.lanes
+         decreases p.lanes - lane
+     {
+-        let other = load(&first, &second, length * (lane + 1) - 1);
++        let other = match load(&first, &second, lane * length + (length - 1)) {
++            Some(block) => block,
++            None => {
++                return false;
++            },
++        };
+         let mut j: usize = 0;
+         while j < 128
+             decreases 128 - j
+diff --git a/src/argon2id.spec.mkt b/src/argon2id.spec.mkt
+index b940b6c..dda020f 100644
+--- a/src/argon2id.spec.mkt
++++ b/src/argon2id.spec.mkt
+@@ -11,4 +11,17 @@ pub fn hash32(
+     first: &mut [u8],
+     second: &mut [u8],
+     out: &mut [u8; 32],
+-) -> bool;
++) -> bool
++    ensures result ==> 1 <= lanes <= 16777215 && memory_kib >= 8 * lanes && passes > 0
++        && 8 <= salt.len() <= 4294967295 && password.len() <= 4294967295
++        && first.len() % 1024 == 0 && second.len() % 1024 == 0
++        && first.len() / 1024 + second.len() / 1024 >= 8 * lanes
++    ensures !result ==> out == old(out)
++    ensures (passes == 0 || lanes == 0 || lanes > 16777215 || memory_kib < 8 * lanes
++        || salt.len() < 8 || salt.len() > 4294967295 || password.len() > 4294967295
++        || first.len() % 1024 != 0 || second.len() % 1024 != 0
++        || first.len() / 1024 + second.len() / 1024 < 8 * lanes)
++        ==> first == old(first) && second == old(second);
++
++example hash32(b"", b"12345678", 8, 1, 1, [1] => [1], [2] => [2], [3u8; 32] => [3u8; 32]) == false;
++example hash32(b"", b"short", 8, 1, 1, [] => [], [] => [], [3u8; 32] => [3u8; 32]) != true;

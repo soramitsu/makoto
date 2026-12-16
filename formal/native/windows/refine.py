@@ -19,7 +19,7 @@ import symbolic
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-FIXTURES = {"pair": 12, "octet": 1, "workspace": 9, "transfer": 28, "search": 53, "divrem": 42,
+FIXTURES = {"pair": 20, "octet": 11, "workspace": 80, "transfer": 28, "search": 53, "divrem": 42,
             "mask": 11, "codec": 52, "fill": 54, "ledger": 77}
 MODEL = ("Windows", "Arm64", "X86", "Raw", "PE", "Prefix", "Entries")
 READ_MODEL = ("Packed", "FieldRules", "Symbolic", "Blocks", "PairStreams", "ReadSchedules", "ReadExecution")
@@ -107,6 +107,24 @@ theorem pair_suffix (tail : List Input) :
     return code
 
 
+def entry_proof(arch, binary, name, output, status, mutations):
+    """Render the same entry theorems for proof production and archive comparison."""
+    image = pe.parse(binary, arch)
+    scenarios = list(cases(name, output, status))
+    code = proof(arch, binary, scenarios, name)
+    if name in ("pair", "octet"):
+        code = "import Lean\n" + code + symbolic.parsed(arch, image)
+    if mutations and name == "transfer":
+        code += controls(arch, binary, output, status)
+    return scenarios, code
+
+
+def module_path(module):
+    if module == "CoreJson":
+        return ROOT / "formal/lean/audit/NativeProof/CoreJson.lean"
+    return HERE / f"{module}.lean"
+
+
 def check_model(report):
     for module in MODEL:
         name = f"{module}.lean"
@@ -124,8 +142,25 @@ def prepare_toolchain(directory):
         raise ValueError(f"expected Lean {version}, found {actual.strip()}")
 
 
+def write_module(directory, module, code):
+    # The archive binds the exact UTF-8 source bytes on every audit host.
+    (directory / f"{module}.lean").write_bytes(code.encode())
+
+
+def compile_c_tool(directory, env, sources, name):
+    if os.name == "nt":
+        # The bundled Windows Clang can fail to rename its temporary objects
+        # during a combined compile and link. Keep them in the fresh audit dir.
+        subprocess.run(["leanc", "-O2", "-c", *sources], cwd=directory, env=env, check=True)
+        sources = [Path(source).with_suffix(".o") for source in sources]
+        name += ".exe"
+    tool = directory / name
+    subprocess.run(["leanc", "-O2", *sources, "-o", tool], cwd=directory, env=env, check=True)
+    return tool
+
+
 def compile_module(directory, module, code):
-    (directory / f"{module}.lean").write_text(code, encoding="utf-8")
+    write_module(directory, module, code)
     env = dict(os.environ, LEAN_PATH=str(directory))
     cmd = ["lean", "-s", "131072", "-j", "2", "-o", f"{module}.olean", f"{module}.lean"]
     result = subprocess.run(cmd, cwd=directory, env=env, encoding="utf-8",
@@ -152,26 +187,21 @@ def check_entries(log, scenarios):
     return counts
 
 
-def all_inputs(directory, jobs):
-    # Each block is checked and replayed separately. The final theorem
-    # requires a gap-free cover of all 256 values in the kernel.
-    def block(start):
-        code = "import Octet\n" + PRELUDE + f"""
+def byte_block(start):
+    return "import Octet\n" + PRELUDE + f"""
 theorem bytes_{start} : Covers program {start} {BLOCK_SIZE} := by
   apply covers_block
   decide +kernel
 #print axioms bytes_{start}
 """
-        if compile_module(directory, f"Bytes{start}", code) != [axioms(f"bytes_{start}")]:
-            raise ValueError(f"unexpected dependencies for byte block {start}")
-        return f"bytes_{start}"
 
+
+def stream_proof():
     starts = range(0, 256, BLOCK_SIZE)
-    with ThreadPoolExecutor(max_workers=jobs) as workers:
-        terms = list(workers.map(block, starts))
+    terms = [f"bytes_{start}" for start in starts]
     while len(terms) > 1:
         terms = [f"(Windows.join {a} {b})" for a, b in zip(terms[::2], terms[1::2], strict=True)]
-    code = "".join(f"import Bytes{i}\n" for i in starts) + PRELUDE + f"""
+    return "".join(f"import Bytes{i}\n" for i in starts) + PRELUDE + f"""
 theorem octet_byte (x : Nat) :
     Checks program {{ input := [.byte (x % 256)] }} (nextByte (x % 256)) := by
   have cover : Covers program 0 256 := {terms[0]}
@@ -184,7 +214,18 @@ theorem stream_entry (input : List (Fin 256)) :
   simpa only [Nat.mod_eq_of_lt h] using octet_byte b
 #print axioms stream_entry
 """
-    if compile_module(directory, "Stream", code) != [axioms("stream_entry")]:
+
+
+def all_inputs(directory, jobs):
+    # Each block is checked and replayed separately. The final theorem
+    # requires a gap-free cover of all 256 values in the kernel.
+    def block(start):
+        if compile_module(directory, f"Bytes{start}", byte_block(start)) != [axioms(f"bytes_{start}")]:
+            raise ValueError(f"unexpected dependencies for byte block {start}")
+
+    with ThreadPoolExecutor(max_workers=jobs) as workers:
+        list(workers.map(block, range(0, 256, BLOCK_SIZE)))
+    if compile_module(directory, "Stream", stream_proof()) != [axioms("stream_entry")]:
         raise ValueError("unexpected dependencies for stream theorem")
 
 
@@ -273,11 +314,10 @@ def outputCases (file : Option Image) (out : List Nat) : Bool :=
     observe file {writeLimit := i + 1} == some ⟨out, 0, [], []⟩ &&
     observe file {failAfter := some i} == some ⟨out.take i, 0, [], []⟩
 """
-    for name, record in entries.items():
-        output = bytes.fromhex(record["stdout_hex"])
+    for name in FIXTURES:
+        output = bytes.fromhex(entries[name]["stdout_hex"])
         if output:
-            binary = (inputs / f"{name}.exe").read_bytes()
-            code += program(arch, binary, f"image_{name}")
+            code += program(arch, inputs[name], f"image_{name}")
             code += f"#guard outputCases image_{name} {list(output)}\n"
     return code
 
@@ -312,10 +352,14 @@ def check_inventory(inputs, unsigned):
         raise ValueError("unexpected Windows input inventory for the selected provenance mode")
 
 
-def audit(args, directory, inputs):
+def check_producer(args, inputs, arch):
     check_inventory(inputs, args.unsigned)
-    origin = {"unsigned": True} if args.unsigned else provenance.verify(
-        inputs, args.arch, args.run_id, args.attempt, args.commit)
+    return {"unsigned": True} if args.unsigned else provenance.verify(
+        inputs, arch, args.run_id, args.attempt, args.commit)
+
+
+def audit(args, directory, inputs):
+    origin = check_producer(args, inputs, args.arch)
     prepare_toolchain(directory)
     for module in MODEL:
         compile_module(directory, module, (HERE / f"{module}.lean").read_text(encoding="utf-8"))
@@ -326,15 +370,10 @@ def audit(args, directory, inputs):
         binary = (inputs / f"{name}.exe").read_bytes()
         verdict = json.loads((inputs / f"{name}.json").read_bytes())
         core, build = receipt.bind(name, count, args.arch, binary, raw, verdict)
-        image = pe.parse(binary, args.arch)
         output, status = reference(args.kamotsu, name, core)
-        scenarios = list(cases(name, output, status))
-        code = proof(args.arch, binary, scenarios, name)
-        if name in ("pair", "octet"):
-            code = "import Lean\n" + code + symbolic.parsed(args.arch, image)
+        scenarios, code = entry_proof(args.arch, binary, name, output, status, args.mutations)
         if args.mutations and name == "transfer":
             binding_controls(args.arch, binary, raw, verdict)
-            code += controls(args.arch, binary, output, status)
         steps = check_entries(compile_module(directory, name.capitalize(), code), scenarios)
         print(f"{args.arch} {name}: {steps}, {len(output)} bytes, exit {status}", flush=True)
         return name, dict(core=core, obligations=count, toolchain=build,
@@ -350,7 +389,8 @@ def audit(args, directory, inputs):
     core_link.programs(directory, entries)
     core_link.programs(directory, entries, writers=True)
     if args.mutations:
-        compile_module(directory, "OutputTests", output_controls(args.arch, inputs, entries))
+        binaries = {name: (inputs / f"{name}.exe").read_bytes() for name in FIXTURES}
+        compile_module(directory, "OutputTests", output_controls(args.arch, binaries, entries))
     print(f"{args.arch} checking all 256 input bytes", flush=True)
     all_inputs(directory, args.jobs)
     print(f"{args.arch} proving input streams and all 32-bit read errors", flush=True)
@@ -371,16 +411,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="new directory for checked Lean sources and report")
     parser.add_argument("--mutations", action="store_true")
     parser.add_argument("--jobs", type=int, default=2, help="concurrent Lean proofs")
-    parser.add_argument("--unsigned", action="store_true", help="explicitly trust a local export without attestation")
-    parser.add_argument("--run-id")
-    parser.add_argument("--attempt")
-    parser.add_argument("--commit")
+    provenance.add_arguments(parser)
     args = parser.parse_args()
+    provenance.check_arguments(parser, args)
     if args.makotoc is None:
         args.makotoc = args.kamotsu.with_name("makotoc" + args.kamotsu.suffix)
-    supplied = [args.run_id, args.attempt, args.commit]
-    if (args.unsigned and any(v is not None for v in supplied)) or (not args.unsigned and not all(supplied)):
-        parser.error("supply --run-id, --attempt and --commit together, or use --unsigned alone")
     if args.jobs < 1 or args.output.exists():
         parser.error("use a positive --jobs and a new output directory")
     with tempfile.TemporaryDirectory(prefix="windows-proof-") as tmp:
@@ -393,7 +428,7 @@ def main():
         shutil.copytree(directory / "core", args.output / "core")
         for path in directory.glob("*.lean"):
             shutil.copyfile(path, args.output / path.name)
-        (args.output / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        (args.output / "results.json").write_bytes((json.dumps(report, indent=2) + "\n").encode())
 
 
 if __name__ == "__main__":

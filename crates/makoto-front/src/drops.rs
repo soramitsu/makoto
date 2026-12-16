@@ -15,18 +15,26 @@ enum Ownership {
 
 use Ownership::*;
 
-/// Ownership propagates through fields and payloads. Compute the least fixed
-/// point once: following a nominal type through Box or Vec can form a cycle.
-fn ownership(ty: &Ty, classes: &[Ownership]) -> Ownership {
-    match ty {
-        Ty::Task(_) => Linear,
-        Ty::Box(x) | Ty::Vec(x) | Ty::Mutex(x) | Ty::Shared(x) | Ty::Atomic(x) => Affine.max(ownership(x, classes)),
-        Ty::Option(x) | Ty::Array(x, _) => ownership(x, classes),
-        Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => classes[id.index()],
-        _ => Plain,
+/// Wrappers can raise the minimum ownership to Affine. Keep walking to
+/// detect an inner linear value, even inside an owning container.
+fn ownership(mut ty: &Ty, classes: &[Ownership]) -> Ownership {
+    let mut minimum = Plain;
+    loop {
+        match ty {
+            Ty::Task(_) => return Linear,
+            Ty::Box(x) | Ty::Vec(x) | Ty::Mutex(x) | Ty::Shared(x) | Ty::Atomic(x) => {
+                minimum = Affine;
+                ty = x;
+            }
+            Ty::Option(x) | Ty::Array(x, _) => ty = x,
+            Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => return minimum.max(classes[id.index()]),
+            _ => return minimum,
+        }
     }
 }
 
+/// Ownership propagates through fields and payloads. Compute the least fixed
+/// point once: following a nominal type through Box or Vec can form a cycle.
 fn classify(types: &[TypeDef]) -> Vec<Ownership> {
     let mut classes = vec![Plain; types.len()];
     loop {

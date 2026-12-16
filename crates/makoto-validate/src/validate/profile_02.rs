@@ -28,6 +28,21 @@ fn with_body(p: &Program, f: FnId, mut body: Block) -> Program {
 }
 
 #[test]
+fn sample_bodies_require_each_of_their_declared_effects() {
+    for (name, program, _) in crate::samples::all_02() {
+        validate(&program).unwrap_or_else(|ds| panic!("{name}: {ds:?}"));
+        for (index, f) in program.fns.iter().enumerate().filter(|(_, f)| f.body.is_some()) {
+            for effect in &f.effects {
+                let mut changed = program.clone();
+                changed.fns[index].effects.retain(|e| e != effect);
+                let message = format!("uses `{}`, not in the effects of {}", effect.name(), f.name);
+                rejects(&changed, E_EFFECTS, &message);
+            }
+        }
+    }
+}
+
+#[test]
 fn types_of_the_0_2_profile_are_formed_by_the_rules_of_6_3() {
     let fine = [
         Ty::Int(IntTy::U128),
@@ -278,6 +293,31 @@ fn owned_values_are_dropped_or_moved_and_linear_values_moved() {
     rejects(&with_body(&q, mint, vec![make(), drop_(pl(t)), ret_unit()]), E_DROPS, "never dropped");
 }
 
+#[test]
+fn dropping_every_nested_field_consumes_the_owner_on_either_path() {
+    let mut b = ProgramBuilder::new("nested_drops");
+    let bytes = Ty::Vec(bx(U8));
+    let pair = b.add_struct("main", "Pair", &[("left", bytes.clone()), ("right", bytes.clone())], false);
+    let outer = b.add_struct("main", "Outer", &[("pair", Ty::Struct(pair)), ("tail", bytes)], false);
+    let mut f = FnBuilder::new("main", "dispose", Ty::Unit);
+    let x = f.param("x", Ty::Struct(outer), ParamMode::Value);
+    let split = f.param("split", Ty::Bool, ParamMode::Value);
+    let left = drop_(pl_field(x, &[0, 0]));
+    let right = drop_(pl_field(x, &[0, 1]));
+    let tail = drop_(pl_field(x, &[1]));
+    let by_field = vec![left.clone(), tail.clone(), right.clone()];
+    let id = b.add_fn(f.finish(vec![if_(copy(split), by_field, vec![drop_(pl(x))]), ret_unit()]));
+    let p = b.finish();
+    accepts(&p);
+
+    let missing = vec![left.clone(), tail.clone(), ret_unit()];
+    rejects(&with_body(&p, id, missing), E_DROPS, "may still be initialised");
+    let overlap = vec![left.clone(), right, drop_(pl_field(x, &[0])), tail, ret_unit()];
+    rejects(&with_body(&p, id, overlap), E_DROPS, "which was dropped");
+    let conditional = vec![if_(copy(split), vec![left], vec![]), drop_(pl(x)), ret_unit()];
+    rejects(&with_body(&p, id, conditional), E_DROPS, "which was dropped");
+}
+
 /// `worker(x: u8) -> u8`, `main()` spawning it and joining the task, `body(&mut c: u8)` and
 /// `locker(&m: Mutex<u8>)` running `body` under the lock.
 struct Tasks {
@@ -385,6 +425,52 @@ fn spawn_and_with_lock_follow_their_signatures() {
     let mut q = t.p.clone();
     q.fns[t.body.index()].params[0].mode = ParamMode::Value;
     rejects(&q, E_TASKS, "must be `&mut` of the lock content");
+}
+
+#[test]
+fn task_and_lock_calls_validate_the_target_and_explicit_arguments() {
+    let t = tasks();
+    accepts(&t.p);
+    let spawn_call = |callee, args| edit_body(&t.p, t.main, |body| {
+        body[1].kind = spawn(t.handle, callee, args).kind;
+    });
+    let lock_call = |callee, args| edit_body(&t.p, t.locker, |body| {
+        body[0].kind = with_lock(None, pl(t.m), callee, args).kind;
+    });
+    let missing = FnId(t.p.fns.len() as u32);
+    rejects(&spawn_call(missing, vec![]), E_STRUCTURE, "spawned fn");
+    rejects(&lock_call(missing, vec![]), E_STRUCTURE, "lock body fn");
+    let builtin = intrinsic_id(Intrinsic::Println);
+    rejects(&spawn_call(builtin, vec![]), E_TASKS, "a task runs a function with a body");
+    rejects(&lock_call(builtin, vec![]), E_TASKS, "a lock body is a function with a body");
+    rejects(&spawn_call(t.worker, vec![]), E_TASKS, "main::worker takes 1");
+    rejects(&spawn_call(t.worker, vec![cbool(true)]), E_TASKS, "argument 0 has type `bool`, the parameter `u8`");
+    let extra = lock_call(t.body, vec![Arg::Value(cint(1, IntTy::U8))]);
+    rejects(&extra, E_TASKS, "takes 0 arguments after the content, given 1");
+}
+
+#[test]
+fn checked_vec_ranges_survive_only_length_preserving_lock_loans() {
+    let mut b = ProgramBuilder::new("locked_ranges");
+    let mut update = FnBuilder::new("main", "update", Ty::Unit);
+    update.param("counter", U32, ParamMode::RefMut);
+    let data = update.param("data", Ty::Slice(bx(U8)), ParamMode::RefMut);
+    let update = b.add_fn(update.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "length", USIZE);
+    f.uses(Effect::Thread);
+    let mutex = f.param("mutex", Ty::Mutex(bx(U32)), ParamMode::Ref);
+    let v = f.param("v", Ty::Vec(bx(U8)), ParamMode::RefMut);
+    let (lo, hi, len) = (f.temp(USIZE), f.temp(USIZE), f.temp(USIZE));
+    b.add_fn(f.finish(vec![
+        range_check(pl(v), cint(0, IntTy::Usize), cint(1, IntTy::Usize), lo, hi),
+        with_lock(None, pl(mutex), update, vec![Arg::Mut(pl(v))]),
+        let_(len, Rvalue::Len(pl_range(pl(v), lo, hi))),
+        ret(copy(len)),
+    ]));
+    let mut p = b.finish();
+    accepts(&p);
+    p.fns[update.index()].locals[data.index()].ty = Ty::Vec(bx(U8));
+    rejects(&p, E_RANGE_PROVENANCE, "may have changed since its range check");
 }
 
 #[test]

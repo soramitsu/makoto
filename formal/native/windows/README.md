@@ -21,7 +21,7 @@ Set `$arch` to `aarch64` on ARM64. Choose new export directories on each host.
 ```powershell
 $arch = "x86_64"
 cargo build --release --locked -p kamotsu
-python scripts/check-windows-release.py target/release/kamotsu.exe $arch --proof-inputs target/inputs-$arch
+python scripts/check-windows-release.py target/release/kamotsu.exe $arch --proof-inputs target/windows-inputs/$arch
 ```
 
 The gate uses temporary package copies and runs both builds and independent
@@ -35,7 +35,7 @@ the lock. It also checks
 rejection of a changed executable, target and witness. Each export includes
 the PE, Ofuda and JSON verifier verdict for each package.
 
-Place both exports under `target/inputs-x86_64` and `target/inputs-aarch64`
+Place both exports under `target/windows-inputs/x86_64` and `target/windows-inputs/aarch64`
 in the same source revision on the audit host. Use Python 3.11 or later
 and put `lean`, `leanchecker` and `leanc` from the [pinned toolchain](../../lean/lean-toolchain)
 on PATH. The Linux CI job verifies the toolchain archive against
@@ -46,18 +46,18 @@ cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example
 python3 -B -m unittest discover -s formal/native/windows -p '*_tests.py'
 for arch in x86_64 aarch64; do
   python3 -B formal/native/windows/refine.py "$arch" --unsigned --mutations \
-    --kamotsu target/debug/kamotsu --inputs "target/inputs-$arch" \
+    --kamotsu target/debug/kamotsu --inputs "target/windows-inputs/$arch" \
     --output "target/windows-proofs/$arch"
-  python3 -B formal/native/windows/pair_sweep.py "$arch" "target/inputs-$arch/pair.exe" \
+  python3 -B formal/native/windows/pair_sweep.py "$arch" "target/windows-inputs/$arch/pair.exe" \
     --core-runner target/debug/examples/windows_pair_audit \
     --statuses "target/windows-proofs/$arch/pair.status" \
     --report "target/windows-proofs/$arch/results.json"
-  python3 -B formal/native/windows/write_schedules.py "$arch" --inputs "target/inputs-$arch" \
+  python3 -B formal/native/windows/write_schedules.py "$arch" --inputs "target/windows-inputs/$arch" \
     --report "target/windows-proofs/$arch/results.json" --output "target/windows-proofs/$arch/writes"
-  python3 -B formal/native/windows/diagnostic_schedules.py "$arch" --inputs "target/inputs-$arch" \
+  python3 -B formal/native/windows/diagnostic_schedules.py "$arch" --inputs "target/windows-inputs/$arch" \
     --report "target/windows-proofs/$arch/results.json" --output "target/windows-proofs/$arch/diagnostics"
 done
-python3 -B formal/native/windows/compare_targets.py target/windows-proofs
+python3 -B formal/native/windows/compare_targets.py target/windows-proofs --inputs target/windows-inputs --unsigned
 cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status
 ```
 
@@ -75,13 +75,132 @@ The [cross-target check](compare_targets.py) requires the same Core identities,
 obligations, reference case counts, observations and scenario names. It checks
 the exact inventory of generated modules, the pinned Lean version, the
 static proof sources against the checkout and all archived sources against
-their manifests. It checks 30 PE declarations per target against their
-release digests, including all entry, write, mixed-schedule and diagnostic
-modules. It regenerates both sets of Core terms, checks the corresponding
-theorem names, output chunks and failure triggers, and compares all 65,793
-status bytes with the ordered input domain.
+their manifests. It reconstructs the generated modules from the PE literals,
+the archived Core bytes and the frame and successor witnesses. It checks
+each entry theorem and each table's ranges, response counts, joins, output
+chunks, failure triggers and control cases. It also compares all 65,793
+status bytes with the ordered input domain. Reconstructing source text does
+not replay the Lean proofs. The entry and schedule drivers perform that step.
 Each target has its own compiler fingerprint, artifact digests and step counts.
 Both reports must come from the same hosted invocation or both be unsigned.
+
+With `--inputs`, the comparison independently checks the original exports.
+It binds each Core identity, PE, Ofuda and toolchain fingerprint to the
+strict verification record and compares them with the proof report.
+A comparison without the exports checks only the internal consistency
+of the archives. It cannot authenticate the producer.
+
+## Native process and I/O checks
+
+On each Windows host, add `--pair-statuses target/windows-$arch.status` to
+the release gate command above to launch the linked `pair.exe` once for
+every input of length zero through two. The gate requires empty stdout
+and stderr and the expected exit code for each process. It saves the
+65,793 observed exit bytes in [model order](PairSweep.lean), with
+two-byte inputs first, single bytes next and empty input last. Compare
+this file byte for byte with the corresponding `pair.status` from the
+Core and Lean model sweep. The gate also runs `kamotsu test --native` for
+all ten packages. The seven writers declare 45 tests and examples.
+The three byte and buffer fixtures declare ten more. All 55 cases must
+run and agree with the interpreter.
+
+All ten packages have sealed public declarations. The [octet contract](fixtures/octet/src/main.spec.mkt)
+covers the wrap and EOF cases. The [pair contract](fixtures/pair/src/main.spec.mkt)
+covers both writes and the wrapping difference. The [workspace contract](fixtures/workspace/src/main.spec.mkt)
+specifies each visited prefix and preservation beyond it. Every visit
+returns the sum of the original and replacement bytes in the prefix,
+modulo 256. The recursive specification updates the current slot before
+descending to smaller indices, which cannot read that slot. The examples
+include a wrapping sum with a preserved tail. The full entry result of
+36 follows from [workspace_core](WorkspaceSource.lean).
+
+The [detached review tests](../../../crates/kamotsu/tests/reviews/windows.rs)
+use separate copies with a two-reviewer policy. The PE audit continues to
+use the strict verifier's unreviewed rehearsal records. Export fresh Ofuda
+and Core files after any contract edit, even when the PE bytes are unchanged.
+
+Run the [I/O checks](native_io.py) only on the trusted local export
+produced by this host. This command executes the binaries. It checks the
+host architecture, PE layout, Ofuda, verifier records and common toolchain
+build before the first launch.
+
+```powershell
+python -B formal/native/windows/native_io.py $arch --inputs target/windows-inputs/$arch
+```
+
+The 17 cases compare the exact process exit code, stdout and stderr.
+The driver probes the inherited handles directly with `ReadFile` and
+`WriteFile`. A regular empty file gives a successful zero-byte read,
+a pipe with no writer gives error 109, and access in the wrong direction
+gives error 5.
+
+| Programs | Standard handles | Expected observation | Runs |
+| --- | --- | --- | ---: |
+| `octet` and `pair` | Empty file or closed pipe on stdin | Exit 77 or 16 respectively, no output | 4 |
+| `pair` | One zero byte then a closed pipe | Exit 249, no output | 1 |
+| `octet` and `pair` | Write-only stdin | Exit 1 and the complete read diagnostic on stderr | 2 |
+| `octet` and `pair` | Write-only stdin and read-only stderr | Exit 1, no output | 2 |
+| Seven writers | Read-only stdout | Exit 0, no output | 7 |
+| `workspace` | Write-only stdin and read-only stdout | Exit 36, no output | 1 |
+
+These process checks sample the CPU, loader and synchronous handle
+behavior together. They do not observe internal registers, heap liveness
+or the number of calls. Allocation failure, error 38, short writes,
+stalls and recovery remain covered by the machine model. The OS and
+instruction semantics still rely on the [stated assumptions](#proof-and-assumptions).
+
+## Windows SDK comparison for services
+
+Run the [ABI audit](sdk_abi.py) on a Windows host with the Windows SDK
+and Visual Studio C++ headers installed. Both targets can be checked from
+the same host. Clang defaults to `C:/Program Files/LLVM/bin/clang.exe`.
+Use `--clang PATH` to select another installation.
+
+```powershell
+python -B formal/native/windows/sdk_abi.py --architecture x86_64
+python -B formal/native/windows/sdk_abi.py --architecture aarch64
+```
+
+Clang emits LLVM IR separately for the freestanding
+[service declarations](../../../crates/makoto-cgen/src/recipe/windows/services.c)
+and for the SDK headers. Each target compares the lowered return and
+argument types of all 66 service imports and 222 numeric observations.
+These cover scalar widths and alignment, nine record layouts with field
+sizes and offsets, and selected constants from the declarations and
+call sites. The SDK probe sets `FD_SETSIZE` to one to match the single
+socket passed in each set. Changes to a sampled call site can require an
+update to the corresponding source pattern in the audit.
+
+This maintainer check compiles probes without linking or running them.
+The freestanding services build uses neither the audit nor the SDK headers.
+LLVM opaque pointer types do not establish pointee compatibility. The
+audit checks the listed layouts separately and makes no claim about
+service semantics or native execution on a cross target.
+
+## Byte order and Windows clock contracts
+
+[ByteOrderTests.lean](ByteOrderTests.lean) checks x86-64 `BSWAP r32` and
+ARM64 `REV Wd,Wn` in the instruction decoders and executor. Its arithmetic
+theorem reverses any four low bytes and ignores arbitrary high bits.
+The [native control](byte_order.rs) executes the two corresponding
+register-zero encodings on their own architectures. Run it on each host.
+
+```powershell
+rustc --edition 2021 -O formal/native/windows/byte_order.rs -o target/byte_order.exe
+./target/byte_order.exe
+```
+
+The 196,608 cases cover every two-byte port value in three positions or
+patterns. They also check that the upper 32 bits of the destination clear.
+The Lean-enabled unit suite checks the arithmetic and decoder controls.
+
+[ClockContracts.lean](ClockContracts.lean) takes a 64-bit Windows file
+time and proves the signed range and floor conversions used for Unix
+milliseconds and seconds. Agreement assumes a common sample. The steady
+clock proof assumes ordered tick counts within a single interval between
+wraps of the 63-bit mask. These theorems check the arithmetic given the
+stated Windows call results. They leave the operating system and the
+compiled services code to separate qualification.
 
 ## Authenticate a hosted run
 
@@ -97,14 +216,16 @@ downloaded files. A saved verifier log alone cannot authenticate an export.
 
 For an independent check of those artifacts, download
 `windows-inputs-<arch>-<attempt>` from the expected run. In the commands
-above replace `--unsigned` with
+above replace `--unsigned` in the entry and comparison commands with
 `--run-id "$RUN_ID" --attempt "$ATTEMPT" --commit "$COMMIT"`. Supply the
-full expected commit and authenticate `gh` with read access to the
+full expected Git object ID (64 lowercase hex digits for SHA-256 or 40
+for SHA-1) and authenticate `gh` with read access to the
 repository and its attestations. A retry must include both producers and
 the signer because each attempt has a different identity. Pull requests
 and branch tests run explicitly unsigned and have no signing permission.
 The two follow-up jobs per target check ordinary and diagnostic writes in
 parallel. All jobs download inputs for the same run attempt. The comparison
+downloads the inputs again, verifies the expected producer identity and
 requires the entry report and both sets of schedule proofs for each target.
 
 ## Correspondence with the released Core
@@ -115,7 +236,23 @@ cache disabled. It looks for `makotoc` beside `kamotsu` unless given
 newline and requires the domain-separated digest of the canonical bytes to
 equal the verified Ofuda's Core identity. The entry archive retains these
 bytes in `core/<package>.json`. The two schedule jobs read the same archive.
-Each report's `core_theorems` field identifies the checked results.
+Each schedule report's `core_theorems` field identifies the evaluation
+results. Its `release_theorems` field names the final byte-level results.
+
+Each generated `<Package>Release.lean` proves that a JSON tree exists whose
+complete [Lean serialization](CoreBytes.lean) reproduces the length and
+little-endian value of the archived Core. The tree includes the original
+spans, contracts, declarations and bodies. This encoder accepts the printable,
+unescaped ASCII and unsigned JSON numbers used by these releases. Integer
+operands, including negative values, have string spellings in Core. The
+[shared decoder](DecodeCommon.lean) uses the independent
+[Core JSON representation and decimal reader](../../lean/audit/NativeProof/CoreJson.lean).
+It rejects unsupported integer spellings. Lean then decodes the executable
+part of the same tree with the [byte and buffer decoder](DecodeSource.lean)
+or [writer decoder](DecodeWriter.lean) and checks definitional equality
+with the candidate program. The kernel checks the equality by reflexivity.
+Neither a Python-generated tree nor the Python translation serves as
+a theorem premise.
 
 * For `octet`, `pair` and `workspace`, the [byte and buffer projection](core_translate.py)
   emits `CorePrograms.lean`. The [evaluator](CoreSource.lean) tracks locals,
@@ -124,9 +261,13 @@ Each report's `core_theorems` field identifies the checked results.
   [octet](OctetSource.lean), [pair](PairSource.lean) and
   [workspace](WorkspaceSource.lean) proofs derive a return status, the exact
   remaining Core input after one, two or zero reads respectively, and an
-  empty scratch heap. They apply the PE theorems to that same stream with
-  explicit EOF events. The PE observation records status, stdout, stderr and
-  live allocations.
+  empty scratch heap. The `ExactPrefix` result also shows the PE finishes
+  with the same observation on that exact number of events and cannot
+  finish with any observation on a shorter prefix. For example, an empty
+  byte stream gives `pair` two explicit EOF events. Replacing the last
+  event with a fatal error changes stderr. Uniqueness and input extension
+  rule out any earlier exit. The PE observation records status, stdout,
+  stderr and live allocations.
 * For the seven programs without input, the [writer projection](writer_translate.py)
   emits `WriterPrograms.lean`. The [writer evaluator](CoreWriter.lean)
   checks integer ranges, division toward zero, shifts, array accesses, loop
@@ -138,10 +279,71 @@ Each report's `core_theorems` field identifies the checked results.
 The projections preserve function and local indices. They rely on admitted
 Core for types, contracts, ghost erasure and disjoint loans. Unsupported
 executable forms stop generation. A checked fault or exhausted execution
-bound prevents a successful evaluation theorem. The depth limits are 128
-for the byte and buffer fragment and 512 for the writers. These theorems
-cover normal Core results. The PE failure observations below describe
-behavior outside the source assumptions.
+bound prevents a successful evaluation theorem.
+
+### Execution at arbitrary depth
+
+The [common proof](CoreRefinement.lean) and the two fragment proofs
+establish that increasing the depth bound preserves every successful
+execution. The induction covers every statement, including both the
+callee and the continuation of a call. `Returns` means the evaluator
+succeeds at some finite depth. Its result is unique. A release still
+needs a successful computation at depth 128 for the byte and buffer
+fragment or 512 for the writers.
+
+Each generated `*_release` theorem concludes `RefinesEntry` for the
+decoded program and the linked PE. This retains the original `Agrees`
+proof and relates the unique result to machine execution in both directions.
+
+* The [byte and buffer proof](SourceRefinement.lean) shows that a
+  successful execution leaves exactly the input after dropping the
+  recorded number of reads. An EOF attempt counts as a read. On each
+  prefix of the normal event stream, the PE completes with an observation
+  if and only if the prefix supplies enough events and the observation
+  matches the Core result.
+* The [writer proof](WriterRefinement.lean) shows that the initial output
+  remains a prefix of the final output, even across calls and loops.
+  With successful writes, a byte sequence and status are a Core result
+  if and only if the PE produces them with no stderr or live blocks.
+  On an arbitrary write schedule the theorem applies `writeOutput` to
+  the linked chunks. This describes failures outside the normal Core
+  assumptions.
+
+The depth and stream properties hold for arbitrary programs in these
+two fragments. Applying the PE equivalences requires the corresponding
+entry proof. The release drivers check it for each linked program.
+Given two such proofs for the same decoded program, `same_prefixes`
+gives identical observations on each input prefix with the same read
+count. For writers, `same_schedules` establishes equality for any shared
+schedule with the same linked chunks. Under successful writes,
+`same_success` allows the images to use different chunks and different
+schedules. These are implications in Lean. The cross-target script
+separately compares the archived inputs and proofs.
+
+For the frame counts below, the archive inventory is 652 Lean files
+per target, with 68 entry files, 311 writer files and 273 diagnostic
+files. Use the matching source revision to compare older archives.
+
+### Full interpreter checks
+
+With `--core-runner`, the [pair sweep](pair_sweep.py) passes the entry
+report to the [Rust interpreter audit](../../../crates/kamotsu/examples/windows_pair_audit.rs)
+as `--suite results.json`. The audit replays the proofs and matches the
+Core digest for each of the ten programs. It checks the live streams and
+recorded output, status, contract results, read count and unread bytes.
+Reading at EOF counts as a request even when it consumes no byte.
+
+| Programs | Inputs through the last read | Repeated with unread bytes `00 ff` |
+| --- | ---: | ---: |
+| Seven writers and `workspace` | 8 | 8 |
+| `octet` | 257 | 256 |
+| `pair` | 65,793 | 65,536 |
+
+Only full prefixes get the suffix, since appending a byte at EOF would
+change a read. The program emits the original 65,793 ordered `pair` status
+bytes only after all ten checks succeed. The compiled Lean PE model must
+agree on every status. The extra executions test the full interpreter.
+General equivalence between its semantics and the Lean projections remains open.
 
 ## Checked behavior
 
@@ -354,10 +556,10 @@ The model assumes a conforming loader, the modeled CPU and ABI behavior,
 disjoint aligned memory regions, sufficient stack and the stated synchronous
 Kernel32 behavior. The ISA definitions and OS contracts have no independent
 proof against hardware or the Windows implementation. The comparison also
-trusts the source verifier, receipt reader, Core projections, proof driver,
+trusts the source verifier, receipt reader, Lean encoder and decoders, proof driver,
 semantics of the two Lean Core fragments and Lean kernel. Concrete
 comparisons additionally use the Rust interpreter. Hosted attestation
-authenticates the producer and bytes. Independent validation of both
-projections against full Core semantics, general compiler refinement,
+authenticates the producer and bytes. Proving the Lean fragments agree
+with the full Core semantics, general compiler refinement,
 additional instructions and additional imports remain open. The installed
 compiler and verifier retain the S0 release rules.

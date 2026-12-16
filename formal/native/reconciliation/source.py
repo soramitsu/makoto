@@ -166,14 +166,18 @@ def add_wide():
     return p
 
 
-def commit(p, totals, counter, additions):
+def commit(p, totals, counter, additions, *, grouped=False):
     """Check the count, stage every sum, then commit. No early exit writes totals."""
     count = place(totals, counter)
     p.reject(p.binary("Eq", p.let(U64, {"Load": count}), MAX), 4)
     staged = [p.struct(WIDE, integer(0), integer(0), mutable=True) for _ in additions]
-    for i, (amount, dest) in enumerate(zip(additions, staged), counter + 1):
+    def calculate(i, amount):
         old = p.let(WIDE, {"Load": place(totals, i)})
-        option = p.call(OPTION, ADD, [{"Value": old}, {"Value": amount}])
+        return p.call(OPTION, ADD, [{"Value": old}, {"Value": amount}])
+
+    ready = [calculate(counter + 1 + i, value) for i, value in enumerate(additions)] if grouped else []
+    for i, (amount, dest) in enumerate(zip(additions, staged)):
+        option = ready[i] if grouped else calculate(counter + 1 + i, amount)
         value = p.local(WIDE)
         arms = [
             {"pattern": "None", "body": [{"Return": {"value": integer(5, U8)}}]},

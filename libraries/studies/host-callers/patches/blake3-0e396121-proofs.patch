@@ -1,0 +1,353 @@
+diff --git a/src/blake3.mkt b/src/blake3.mkt
+index 1c52210..6ff543d 100644
+--- a/src/blake3.mkt
++++ b/src/blake3.mkt
+@@ -1,21 +1,12 @@
+-fn iv() -> [u32; 8] {
+-    [
+-        0x6a09e667u32,
+-        0xbb67ae85u32,
+-        0x3c6ef372u32,
+-        0xa54ff53au32,
+-        0x510e527fu32,
+-        0x9b05688cu32,
+-        0x1f83d9abu32,
+-        0x5be0cd19u32,
+-    ]
+-}
+-
+-fn r(x: u32, n: u32) -> u32 {
++fn r(x: u32, n: u32) -> u32
++    requires 0 < n < 32
++{
+     (x >> n) | (x <<% (32 - n))
+ }
+
+-fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
++fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32)
++    requires a < 16 && b < 16 && c < 16 && d < 16
++{
+     v[a] = v[a] +% v[b] +% x;
+     v[d] = r(v[d] ^ v[a], 16);
+     v[c] = v[c] +% v[d];
+@@ -27,7 +18,7 @@ fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32
+ }
+
+ fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: u32) -> [u32; 16] {
+-    let base = iv();
++    let base = IV;
+     let mut v = [
+         cv[0],
+         cv[1],
+@@ -43,7 +34,7 @@ fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags:
+         base[3],
+         (counter & 0xffffffff) as u32,
+         (counter >> 32) as u32,
+-        length as u32,
++        (length & 0xffffffff) as u32,
+         flags,
+     ];
+     let mut m = block;
+@@ -99,7 +90,10 @@ fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags:
+     ]
+ }
+
+-fn start_mode(key: [u32; 8], flags: u32) -> Stream {
++fn start_mode(key: [u32; 8], flags: u32) -> Stream
++    ensures result.used == 0 && result.blocks == 0 && result.chunk == 0 && result.depth == 0
++    ensures result.key == key && result.cv == key && result.flags == flags
++{
+     Stream {
+         key: key,
+         flags: flags,
+@@ -114,7 +108,7 @@ fn start_mode(key: [u32; 8], flags: u32) -> Stream {
+ }
+
+ pub fn start() -> Stream {
+-    start_mode(iv(), 0)
++    start_mode(IV, 0)
+ }
+
+ #[derive(Copy)]
+@@ -164,7 +158,9 @@ fn parent(s: &Stream, left: [u32; 8], right: [u32; 8]) -> Output {
+     Output { cv: s.key, block: block, length: 64, counter: 0, flags: s.flags | 4 }
+ }
+
+-fn stack_cv(s: &Stream, index: usize) -> [u32; 8] {
++fn stack_cv(s: &Stream, index: usize) -> [u32; 8]
++    requires index < 54
++{
+     let at = index * 8;
+     [
+         s.stack[at],
+@@ -178,35 +174,72 @@ fn stack_cv(s: &Stream, index: usize) -> [u32; 8] {
+     ]
+ }
+
++// Compute all parent nodes before committing the new chunk, so invalid
++// stack bounds and counter exhaustion leave every byte unchanged.
++fn advance(state: &mut Stream) -> bool
++    requires state.used == 64 && state.blocks == 15 && state.chunk <= 18014398509481983 && state.depth <= 54
++    ensures !result ==> state == old(state)
++    ensures result ==> state.chunk == old(state).chunk + 1
++    ensures old(state).chunk < 18014398509481983 && old(state).depth == ones(old(state).chunk as int) ==> result && state.depth == ones(state.chunk as int)
++    ensures result ==> state.chunk <= 18014398509481983 && state.depth <= 54 && state.blocks == 0
++{
++    if state.chunk == 18014398509481983 {
++        return false;
++    }
++    let leaf = chunk_output(&state, 2);
++    let mut cv = chaining(&leaf);
++    let next = state.chunk + 1;
++    proof {
++        assert capacity(54) == 18014398509481984;
++        sizes(next as int, 54);
++    }
++    let mut n = next;
++    let mut depth = state.depth;
++    while n % 2 == 0
++        invariant n > 0
++        invariant ones(n as int) == ones(next as int)
++        invariant old(state).depth == ones(old(state).chunk as int) ==> depth == ones(n as int - 1)
++        invariant depth <= 54
++        decreases depth
++    {
++        proof { even(n as int); }
++        if depth == 0 {
++            return false;
++        }
++        depth -= 1;
++        let branch = parent(&state, stack_cv(&state, depth), cv);
++        cv = chaining(&branch);
++        n = n / 2;
++    }
++    proof { odd(n as int); }
++    if depth >= 54 {
++        return false;
++    }
++    let at = depth * 8;
++    let mut i: usize = 0;
++    while i < 8
++        decreases 8 - i
++    {
++        state.stack[at + i] = cv[i];
++        i += 1;
++    }
++    state.depth = depth + 1;
++    state.chunk = next;
++    state.cv = state.key;
++    state.blocks = 0;
++    true
++}
++
+ pub fn push(state: &mut Stream, byte: u8) -> bool {
++    if state.used > 64 || state.blocks > 15 || state.chunk > 18014398509481983 || state.depth > 54 {
++        return false;
++    }
+     if state.used == 64 {
+         if state.blocks == 15 {
+-            if state.chunk == (1u64 << 54) - 1 {
++            let ok = advance(&mut state);
++            if !ok {
+                 return false;
+             }
+-            let leaf = chunk_output(&state, 2);
+-            let mut cv = chaining(&leaf);
+-            state.chunk += 1;
+-            let mut n = state.chunk;
+-            while n & 1 == 0
+-                decreases n
+-            {
+-                state.depth -= 1;
+-                let branch = parent(&state, stack_cv(&state, state.depth), cv);
+-                cv = chaining(&branch);
+-                n = n >> 1;
+-            }
+-            let at = state.depth * 8;
+-            let mut i: usize = 0;
+-            while i < 8
+-                decreases 8 - i
+-            {
+-                state.stack[at + i] = cv[i];
+-                i += 1;
+-            }
+-            state.depth += 1;
+-            state.cv = state.key;
+-            state.blocks = 0;
+         } else {
+             let block = chunk_output(&state, 0);
+             state.cv = chaining(&block);
+@@ -223,9 +256,10 @@ pub fn push(state: &mut Stream, byte: u8) -> bool {
+ }
+
+ fn root(state: &Stream) -> Output {
+-    let mut i = state.depth;
++    let mut i = if state.depth <= 54 { state.depth } else { 54usize };
+     let mut node = chunk_output(&state, 2);
+     while i > 0
++        invariant i <= 54
+         decreases i
+     {
+         i -= 1;
+@@ -242,7 +276,9 @@ pub fn finish_xof(state: &Stream, out: &mut [u8]) {
+     {
+         let w = compress(node.cv, node.block, (at / 64) as u64, node.length, node.flags | 8);
+         let mut i: usize = 0;
++        let start = at;
+         while i < 64 && at < out.len()
++            invariant at as int == start as int + i as int
+             decreases 64 - i
+         {
+             out[at] = ((w[i / 4] >> (((i % 4) * 8) as u32)) & 255) as u8;
+@@ -259,9 +295,12 @@ pub fn finish(state: &Stream) -> [u8; 32] {
+ }
+
+ pub fn start_derive(context: &[u8]) -> Stream {
+-    let mut s = start_mode(iv(), 32);
++    let mut s = start_mode(IV, 32);
+     let mut i: usize = 0;
+     while i < context.len()
++        invariant s.chunk as int * 1024 + s.blocks as int * 64 + s.used as int == i as int
++        invariant s.used <= 64 && s.blocks <= 15 && s.depth <= 54
++        invariant s.depth == ones(s.chunk as int)
+         decreases context.len() - i
+     {
+         let ok = push(&mut s, context[i]);
+diff --git a/src/blake3.proof.mkt b/src/blake3.proof.mkt
+new file mode 100644
+index 0000000..733462c
+--- /dev/null
++++ b/src/blake3.proof.mkt
+@@ -0,0 +1,49 @@
++lemma sizes(n: int, width: int)
++    requires n >= 0 && width >= 0 && n < capacity(width)
++    ensures 0 <= ones(n) <= width
++    decreases width
++{
++    if width == 0 {
++        assert n == 0;
++    } else if n > 0 {
++        assert capacity(width) == 2 * capacity(width - 1);
++        sizes(n / 2, width - 1);
++        assert ones(n) == ones(n / 2) + n % 2;
++    }
++}
++
++lemma lower(n: int)
++    requires n >= 0
++    ensures ones(n) >= 0
++    decreases n
++{
++    if n > 0 {
++        lower(n / 2);
++        assert ones(n) == ones(n / 2) + n % 2;
++    }
++}
++
++lemma even(n: int)
++    requires n > 0 && n % 2 == 0
++    ensures ones(n - 1) == ones(n / 2 - 1) + 1 && ones(n - 1) > 0
++    ensures ones(n) == ones(n / 2)
++{
++    assert n >= 2;
++    lower(n / 2 - 1);
++    assert (n - 1) / 2 == n / 2 - 1;
++    assert (n - 1) % 2 == 1;
++    assert ones(n - 1) == ones((n - 1) / 2) + (n - 1) % 2;
++}
++
++lemma odd(n: int)
++    requires n > 0 && n % 2 != 0
++    ensures ones(n) == ones(n - 1) + 1
++{
++    assert n % 2 == 1;
++    assert ones(n) == ones(n / 2) + n % 2;
++    if n > 1 {
++        assert (n - 1) / 2 == n / 2;
++        assert (n - 1) % 2 == 0;
++        assert ones(n - 1) == ones((n - 1) / 2) + (n - 1) % 2;
++    }
++}
+diff --git a/src/blake3.spec.mkt b/src/blake3.spec.mkt
+index 1460772..78dcb0d 100644
+--- a/src/blake3.spec.mkt
++++ b/src/blake3.spec.mkt
+@@ -13,12 +13,74 @@ pub struct Stream {
+     depth: usize,
+ }
+
+-pub fn start() -> Stream;
+-pub fn push(state: &mut Stream, byte: u8) -> bool;
++const IV: [u32; 8] = [
++    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
++    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
++];
++
++// A completed subtree exists for each set bit of the chunk count.
++spec fn ones(n: int) -> int
++    decreases n
++{
++    if n > 0 { ones(n / 2) + n % 2 } else { 0 }
++}
++spec fn capacity(width: int) -> int
++    decreases width
++{
++    if width > 0 { 2 * capacity(width - 1) } else { 1 }
++}
++pub fn start() -> Stream
++    ensures result.used == 0 && result.blocks == 0 && result.chunk == 0 && result.depth == 0
++    ensures result.flags == 0 && result.key == IV && result.cv == IV;
++/// The pending block and chunk counters advance by one byte on success.
++/// Refuse exhausted counters and invalid stack accesses atomically.
++pub fn push(state: &mut Stream, byte: u8) -> bool
++    ensures !result ==> state == old(state)
++    ensures result ==> 0 < state.used <= 64 && state.blocks <= 15 && state.chunk <= 18014398509481983 && state.depth <= 54
++    ensures result ==> state.chunk as int * 1024 + state.blocks as int * 64 + state.used as int
++        == old(state).chunk as int * 1024 + old(state).blocks as int * 64 + old(state).used as int + 1
++    ensures old(state).depth == ones(old(state).chunk as int) ==> state.depth == ones(state.chunk as int)
++    ensures old(state).chunk < 18014398509481983 && old(state).depth == ones(old(state).chunk as int)
++        && old(state).depth <= 54 && old(state).used <= 64 && old(state).blocks <= 15 ==> result
++    ensures old(state).used <= 64 && old(state).blocks <= 15
++        && (old(state).used < 64 || old(state).blocks < 15) && old(state).chunk <= 18014398509481983 && old(state).depth <= 54 ==> result;
+ pub fn finish(state: &Stream) -> [u8; 32];
+-pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]>;
++/// A prefix extending past the input always fails.
++pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]>
++    ensures used > data.len() ==> result == None;
+
+ /// Start derive-key material hashing using the exact UTF-8 context bytes.
+-pub fn start_derive(context: &[u8]) -> Stream;
++pub fn start_derive(context: &[u8]) -> Stream
++    ensures result.used == 0 && result.blocks == 0 && result.chunk == 0 && result.depth == 0
++    ensures result.flags == 64 && result.key == result.cv;
+ /// Write the extended output prefix into out. Does not consume the stream.
+ pub fn finish_xof(state: &Stream, out: &mut [u8]);
++
++// Unkeyed and context-separated initial states. The key words are
++// little-endian limbs of the BLAKE3 derive-key context digest for "".
++const EMPTY: Stream = Stream {
++    key: IV, flags: 0, cv: IV, block: [0u32; 16], used: 0, blocks: 0,
++    chunk: 0, stack: [0u32; 432], depth: 0,
++};
++const CONTEXT: [u32; 8] = [
++    1137631172, 2581253225, 3933254117, 4032591359,
++    480513967, 1044465262, 2368050068, 1614472971,
++];
++const DERIVED: Stream = Stream {
++    key: CONTEXT, flags: 64, cv: CONTEXT, block: [0u32; 16], used: 0, blocks: 0,
++    chunk: 0, stack: [0u32; 432], depth: 0,
++};
++example start() == EMPTY;
++example start() != DERIVED;
++example start_derive(b"") == DERIVED;
++example start_derive(b"") != EMPTY;
++example push(EMPTY => Stream {
++    key: IV, flags: 0, cv: IV, block: [0u32; 16].update(0, 97), used: 1, blocks: 0,
++    chunk: 0, stack: [0u32; 432], depth: 0,
++}, 97) == true;
++example push(EMPTY => EMPTY, 97) != true;
++example hash(b"", 0) == Some([
++    0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
++    0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
++]);
++example hash(b"abc", 4) != Some([0u8; 32]);

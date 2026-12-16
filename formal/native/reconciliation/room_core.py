@@ -63,7 +63,7 @@ def add_pattern():
     return p
 
 
-def row_pattern():
+def row_pattern(*, grouped=False, count_first=False):
     p = source.Pattern(source.record_one().params + [("remaining", SIZE, "Value")])
     t, k, s, c, w, n, ac, af, f, _ = p.args
 
@@ -88,14 +88,22 @@ def row_pattern():
     def missing(i):
         return p.let("Bool", {"Unary": {"op": "Not", "arg": bits[i]}})
 
-    with p.when(p.binary("Eq", k, integer(0, U8))):
-        conserve()
+    def maintenance():
+        if grouped:
+            p.reject(p.binary("Gt", c, s), 1)
+            p.reject(p.binary("Ne", p.binary("Sub", s, c, U64), w), 1)
+        else:
+            conserve()
+        if count_first:
+            p.reject(p.binary("Ne", n, integer(0)), 2)
         p.reject(bits[0], 2)
         p.reject(bits[1], 2)
         p.reject(missing(2), 2)
-        p.reject(p.binary("Ne", n, integer(0)), 2)
+        if not count_first:
+            p.reject(p.binary("Ne", n, integer(0)), 2)
         commit(0, [s, c, w])
-    with p.when(p.binary("Eq", k, integer(1, U8))):
+
+    def payment():
         with p.when(p.binary("Ne", w, integer(0))):
             conserve()
             p.result(integer(3, U8))
@@ -108,12 +116,17 @@ def row_pattern():
         p.reject(p.binary("Ne", ac, n), 3)
         p.reject(p.binary("Ne", af, c), 3)
         commit(4, [n, c])
+
+    branches = [(0, maintenance), (1, payment)]
+    for kind, emit in reversed(branches) if count_first else branches:
+        with p.when(p.binary("Eq", k, integer(kind, U8))):
+            emit()
     conserve()
     p.result(integer(6, U8))
     return p
 
 
-def batch_pattern():
+def batch_pattern(*, count_first=False):
     p = source.Pattern(source.record_batch().params)
     caller, *columns = p.args
     length = p.let(SIZE, {"Len": place(columns[0])})
@@ -139,11 +152,16 @@ def batch_pattern():
             stmt["cond"] = p.binary("Lt", index, length)
         with p.block(stmt["body"]):
             args = [{"Mut": place(acc)}]
-            for col, (_, ty) in zip(columns, source.COLUMNS):
+            # The Count fast loop loads n first but the row ABI is unchanged.
+            order = (4, 0, 1, 2, 3, 5, 6, 7) if count_first and callee == ROW else range(8)
+            values = {}
+            for j in order:
+                col, (_, ty) = columns[j], source.COLUMNS[j]
                 token = p.local(SIZE)["Copy"]
                 p.body.append({"BoundsCheck": {"dst": token, "index": index, "place": place(col)}})
                 element = {"local": col["Copy"], "proj": [{"Index": token}]}
-                args.append({"Value": p.let(ty, {"Load": element})})
+                values[j] = p.let(ty, {"Load": element})
+            args.extend({"Value": values[j]} for j in range(len(columns)))
             if callee == ROW:
                 args.append({"Value": p.binary("Sub", length, index, SIZE)})
             code = p.call(U8, callee, args)
@@ -159,21 +177,22 @@ def batch_pattern():
     return p
 
 
-def patterns():
+def patterns(*, grouped=False, count_first=False):
+    require(not count_first or grouped, "count-first release needs grouped additions")
     return {
         source.ADD: ("add_wide", source.OPTION, carry_core.carry_pattern(), 0),
-        source.ONE: ("record_one", U8, pay_core.pay_pattern(), 0),
-        source.BATCH: ("record_batch", source.OUTCOME, batch_pattern(), 0),
+        source.ONE: ("record_one", U8, pay_core.pay_pattern(grouped=grouped), 0),
+        source.BATCH: ("record_batch", source.OUTCOME, batch_pattern(count_first=count_first), 0),
         HAS: ("has_room", "Bool", has_pattern(), 1),
         ADD: ("add_room", WIDE, add_pattern(), 1),
-        ROW: ("record_room", U8, row_pattern(), 2),
+        ROW: ("record_room", U8, row_pattern(grouped=grouped, count_first=count_first), 2),
     }
 
 
-def compare(program, previous):
+def compare(program, previous, *, grouped=False, count_first=False):
     for key in ("package", "types"):
         source.expect("headroom " + key, program[key], previous[key])
-    for i, (name, result, p, req) in patterns().items():
+    for i, (name, result, p, req) in patterns(grouped=grouped, count_first=count_first).items():
         fn = program["fns"][i]
         source.expect(name + " index", [j for j, item in enumerate(program["fns"])
                       if item["name"] == source.qualified(name)], [i])

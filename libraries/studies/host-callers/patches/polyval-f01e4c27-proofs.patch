@@ -1,0 +1,187 @@
+diff --git a/src/polyval.mkt b/src/polyval.mkt
+index ba95347..a0e5c03 100644
+--- a/src/polyval.mkt
++++ b/src/polyval.mkt
+@@ -1,25 +1,36 @@
+ fn read_half(block: &[u8; 16], offset: usize) -> u64
+     requires offset <= 8
++    ensures result == half(block, offset as int)
+ {
+-    let mut half = 0u64;
+-    let mut i: usize = 0;
+-    while i < 8
+-        decreases 8 - i
+-    {
+-        half = half | ((block[offset + i] as u64) <<% ((i as u32) * 8));
+-        i += 1;
+-    }
+-    half
++    ((block[offset + 0] as u64) <<% 0)
++        | ((block[offset + 1] as u64) <<% 8)
++        | ((block[offset + 2] as u64) <<% 16)
++        | ((block[offset + 3] as u64) <<% 24)
++        | ((block[offset + 4] as u64) <<% 32)
++        | ((block[offset + 5] as u64) <<% 40)
++        | ((block[offset + 6] as u64) <<% 48)
++        | ((block[offset + 7] as u64) <<% 56)
+ }
+
+-fn little_bytes(low: u64, high: u64) -> [u8; 16] {
+-    let words = [low, high];
++fn extract(low: u64, high: u64, at: usize) -> u8
++    requires at < 16
++    ensures result == byte(low, high, at as int)
++{
++    let word = if at < 8 { low } else { high };
++    (word >> (((at % 8) * 8) as u32)) as% u8
++}
++
++fn little_bytes(low: u64, high: u64) -> [u8; 16]
++    ensures forall |j in 0..16| result[j] == byte(low, high, j)
++{
+     let mut out = [0u8; 16];
+     let mut i: usize = 0;
+     while i < 16
++        invariant i <= 16
++        invariant forall |j in 0..i| out[j] == byte(low, high, j)
+         decreases 16 - i
+     {
+-        out[i] = (words[i / 8] >> (((i % 8) as u32) * 8)) as% u8;
++        out[i] = extract(low, high, i);
+         i += 1;
+     }
+     out
+@@ -81,8 +92,12 @@ pub fn update_padded_range(state: &mut Polyval, data: &[u8], start: usize, end:
+     if start > end || end > data.len() {
+         return false;
+     }
++    if start == end {
++        return true;
++    }
+     let mut pos = start;
+     while pos < end
++        invariant state.key_high == old(state).key_high && state.key_low == old(state).key_low
+         decreases end - pos
+     {
+         let mut block = [0u8; 16];
+diff --git a/src/polyval.spec.mkt b/src/polyval.spec.mkt
+index 561bae1..30256a8 100644
+--- a/src/polyval.spec.mkt
++++ b/src/polyval.spec.mkt
+@@ -7,22 +7,110 @@ pub struct Polyval {
+ }
+
+ /// Initialize the accumulator to zero and prepare the 128-bit POLYVAL subkey.
+-pub fn new(key: &[u8; 16]) -> Polyval;
++pub fn new(key: &[u8; 16]) -> Polyval
++    ensures result.low == 0 && result.high == 0
++    ensures result == initial(half(key, 0), half(key, 8));
+
+ /// Absorb a single complete 16-byte block.
+-pub fn update(state: &mut Polyval, block: &[u8; 16]);
++pub fn update(state: &mut Polyval, block: &[u8; 16])
++    ensures state.key_high == old(state).key_high && state.key_low == old(state).key_low;
+
+ /// Absorb a half-open range, zero-padding its final partial block. Invalid ranges
+ /// return false with the accumulator unchanged.
+ pub fn update_padded_range(state: &mut Polyval, data: &[u8], start: usize, end: usize) -> bool
+     ensures result == (start <= end && end <= data.len())
+-    ensures !result ==> state == old(state);
++    ensures !result ==> state == old(state)
++    ensures start == end ==> state == old(state)
++    ensures state.key_high == old(state).key_high && state.key_low == old(state).key_low;
+
+ /// Absorb one independent byte string. A partial last block gets zero padding.
+-pub fn update_padded(state: &mut Polyval, data: &[u8]);
++pub fn update_padded(state: &mut Polyval, data: &[u8])
++    ensures data.len() == 0 ==> state == old(state)
++    ensures state.key_high == old(state).key_high && state.key_low == old(state).key_low;
+
+ /// Return the current 128-bit POLYVAL value in little-endian field order.
+-pub fn finalize(state: &Polyval) -> [u8; 16];
++pub fn finalize(state: &Polyval) -> [u8; 16]
++    ensures forall |i in 0..16| result[i] == octet(state, i);
+
+ /// Multiply a little-endian field element by x modulo the POLYVAL polynomial.
+-pub fn mul_x(block: &[u8; 16]) -> [u8; 16];
++pub fn mul_x(block: &[u8; 16]) -> [u8; 16]
++    ensures forall |i in 0..16| result[i] == doubled(block, i);
++
++spec fn half(block: [u8; 16], offset: int) -> u64
++    requires 0 <= offset <= 8
++{
++    ((block[offset + 0] as u64) <<% 0)
++        | ((block[offset + 1] as u64) <<% 8)
++        | ((block[offset + 2] as u64) <<% 16)
++        | ((block[offset + 3] as u64) <<% 24)
++        | ((block[offset + 4] as u64) <<% 32)
++        | ((block[offset + 5] as u64) <<% 40)
++        | ((block[offset + 6] as u64) <<% 48)
++        | ((block[offset + 7] as u64) <<% 56)
++}
++
++spec fn doubled(block: [u8; 16], i: int) -> u8
++    requires 0 <= i < 16
++{
++    let low = half(block, 0);
++    let high = half(block, 8);
++    let carry = high >> 63;
++    let reduction = 0u64 -% carry;
++    byte(
++        (low <<% 1) ^ carry,
++        (high <<% 1) ^ (low >> 63) ^ (0xc200000000000000u64 & reduction),
++        i,
++    )
++}
++
++/// Compare subkeys without exposing their representation.
++pub spec fn same_key(a: Polyval, b: Polyval) -> bool {
++    a.key_low == b.key_low && a.key_high == b.key_high
++}
++
++pub spec fn cleared(s: Polyval) -> bool {
++    s.low == 0 && s.high == 0
++}
++
++/// An accumulator equal to one under the all-zero key.
++pub spec fn nonzero() -> Polyval {
++    Polyval { key_high: 0, key_low: 0, low: 1, high: 0 }
++}
++
++pub spec fn octet(s: Polyval, at: int) -> u8
++    requires 0 <= at < 16
++{
++    byte(s.low, s.high, at)
++}
++
++spec fn byte(low: u64, high: u64, at: int) -> u8
++    requires 0 <= at < 16
++{
++    let word = if at < 8 { low } else { high };
++    (word >> ((at % 8 * 8) as u32)) as% u8
++}
++
++/// Empty accumulator for a key supplied as two little-endian words.
++pub spec fn initial(low: u64, high: u64) -> Polyval {
++    let reduction = 0u64 -% (low & 1);
++    Polyval {
++        key_high: (high >> 1) ^ (0xe100000000000000u64 & reduction),
++        key_low: (low >> 1) | (high <<% 63),
++        high: 0,
++        low: 0,
++    }
++}
++
++example new([0u8; 16]) == initial(0, 0);
++example new([0u8; 16]) != nonzero();
++example update(initial(2, 0) => initial(2, 0), [0u8; 16]);
++example update(initial(2, 0) => initial(0, 0), [0u8; 16]) != ();
++example update_padded_range(initial(2, 0) => initial(2, 0), b"abc", 3, 3) == true;
++example update_padded_range(initial(2, 0) => initial(2, 0), b"abc", 2, 4) != true;
++example update_padded(initial(0, 0) => initial(0, 0), b"x");
++example update_padded(initial(2, 0) => initial(0, 0), b"") != ();
++example finalize(initial(2, 0)) == [0u8; 16];
++example finalize(initial(0, 0)) != [1u8; 16];
++
++example mul_x([0u8; 16]) == [0u8; 16];
++example mul_x([1u8; 16]) != [1u8; 16];

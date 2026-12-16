@@ -31,8 +31,8 @@ io = true
 time = true
 """
 PINS = {
-    "src/edwards.mkt": "24b2cf5643db23313968f7af4e60fad69230b382d1a1345620511cccdd48ed84",
-    "src/edwards.spec.mkt": "ea472bbef759e220f5854ee3a6d8a2d95704061d158d74a14c4bd4b8eaf8ced6",
+    "src/edwards.mkt": "2cf1d669a7e9f00c20016da47840862081a5cd3eba76173b8f06da737fa2dc4f",
+    "src/edwards.spec.mkt": "10409aa8704ae51811a7e15b55a5558b4b848609c657277b805f003e1f49bfef",
     "conformance/compare.py": "f81ace32cdc9743cdc41ae4c2fe1f804800c0fb14c8bd2a22a7047772ca4bb9b",
     "conformance/src/main.mkt": "8b915bb9ae3f0e8a33129425fc6833d4578f83f9a5e42399418119b5dde62b65",
     "conformance/Cargo.lock": "02405fb940ba4025560e365177d9bbddfb859c1584a5e493f23f4379aab5756f",
@@ -46,6 +46,8 @@ def source(package):
         if sha256((package / name).read_bytes()).hexdigest() != digest:
             raise ValueError(f"wrong source pin for {name}")
     text = (package / "src/edwards.mkt").read_text()
+    # Private helpers use ORDER and the recursive predicates declared before the API.
+    support, _ = (package / "src/edwards.spec.mkt").read_text().split("/// Iroha admission", 1)
     definitions, tests = text.split("#[test]", 1)
     # Make all six operations private to this probe. Preserve each body verbatim.
     definitions, exported = re.subn(r"^pub fn ", "fn ", definitions, flags=re.M)
@@ -59,7 +61,7 @@ def source(package):
     passed = " && ".join(f"ok{i}" for i in range(len(names)))
     tests += "\nfn run_checks() -> bool {\n" + "\n".join(calls) + "\n    " + passed + "\n}\n"
     fill = (package / "conformance/src/main.mkt").read_text().split("fn main()", 1)[0]
-    return definitions + tests + fill + (HERE / "driver.mkt").read_text()
+    return support + definitions + tests + fill + (HERE / "driver.mkt").read_text()
 
 
 def build(kamotsu, root, main, env):

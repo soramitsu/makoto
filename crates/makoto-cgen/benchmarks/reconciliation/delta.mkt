@@ -1,0 +1,304 @@
+// At most 65535 rows. Each collected or waived delta can carry at
+// most once per row. Their sum and the final merge cost one carry each.
+// The three maintenance high words reserve 2 * 65535 + 2 = 131072.
+// Outside this conservative bound the original checked loop still runs.
+fn has_room(t: Totals, len: usize) -> bool
+    requires len <= 65535
+    ensures result ==> enough(t, len as int)
+    ensures result ==> t.maintenance_scheduled.hi <= 18446744073709420543
+    ensures result ==> t.maintenance_collected.hi <= 18446744073709420543
+    ensures result ==> t.maintenance_waived.hi <= 18446744073709420543
+{
+    let limit = 18446744073709551615 - (len as u64);
+    if t.maintenance_receipts > limit {
+        return false;
+    }
+    if t.maintenance_scheduled.hi > 18446744073709420543 {
+        return false;
+    }
+    if t.maintenance_collected.hi > 18446744073709420543 {
+        return false;
+    }
+    if t.maintenance_waived.hi > 18446744073709420543 {
+        return false;
+    }
+    if t.payment_receipts > limit {
+        return false;
+    }
+    if t.qualifying_payments.hi > limit {
+        return false;
+    }
+    if t.payment_collected.hi > limit {
+        return false;
+    }
+    true
+}
+
+fn add_room(x: Wide, v: u64) -> Wide
+    requires x.hi < u64::MAX
+    ensures wv(result) == wv(x) + v as int
+    ensures result.hi as int <= x.hi as int + 1
+{
+    let h = x.hi;
+    let l = x.lo;
+    assert wv(x) == h as int * 18446744073709551616 + l as int;
+    // Two low words sum to at most 2 * (2^64 - 1). Their quotient
+    // by 2^64 is a single bit, exactly the carry detected by nl < l.
+    assert l as int + v as int <= 36893488147419103230;
+    assert (l as int + v as int) / 18446744073709551616 <= 1;
+    assert (l as int + v as int) / 18446744073709551616 >= 0;
+    let nl = l +% v;
+    let c: u64 = if nl < l { 1 } else { 0 };
+    assert (l as int + v as int) / 18446744073709551616 == c as int;
+    assert nl as int + c as int * 18446744073709551616 == l as int + v as int;
+    assert c as int <= 1;
+    let nh = h + c;
+    let r = Wide { hi: nh, lo: nl };
+    assert wv(r) == wv(x) + v as int;
+    r
+}
+
+// Add the low word with its carry before merging the high word.
+fn merge_room(x: Wide, d: Wide) -> Wide
+    requires x.hi as int + d.hi as int < u64::MAX
+    ensures wv(result) == wv(x) + wv(d)
+    ensures result.hi as int <= x.hi as int + d.hi as int + 1
+{
+    let low = add_room(x, d.lo);
+    Wide { hi: low.hi + d.hi, lo: low.lo }
+}
+
+fn record_room(t: &mut Totals, k: u8, s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8, remaining: usize) -> u8
+    requires remaining > 0
+    requires enough(t, remaining as int)
+    ensures enough(t, remaining as int - 1)
+    ensures t.maintenance_scheduled == old(t.maintenance_scheduled)
+    ensures t.maintenance_collected.hi as int <= old(t.maintenance_collected.hi) as int + 1
+    ensures t.maintenance_waived.hi as int <= old(t.maintenance_waived.hi) as int + 1
+    ensures result == 0 && k == 0 ==> wv(t.maintenance_collected) + wv(t.maintenance_waived)
+        == old(wv(t.maintenance_collected) + wv(t.maintenance_waived)) + s as int
+    ensures result == 0 && k == 1 ==> wv(t.maintenance_collected) + wv(t.maintenance_waived)
+        == old(wv(t.maintenance_collected) + wv(t.maintenance_waived))
+    ensures result <= 6 && result != 4 && result != 5
+    ensures !conserves(s, c, w) ==> result == 1
+    ensures result == 0 ==> receipt_ok(k, s, c, w, n, ac, af, f)
+    ensures result == 1 ==> !conserves(s, c, w)
+    ensures result == 2 ==> k == 0 && !maintenance_ok(n, f)
+    ensures result == 3 ==> k == 1 && !payment_ok(c, w, n, ac, af, f)
+    ensures result == 6 ==> k > 1
+    ensures result != 0 ==> t == old(t)
+    ensures result == 0 && k == 0 ==> (t.maintenance_receipts == old(t.maintenance_receipts)
+        && wv(t.maintenance_collected) == old(wv(t.maintenance_collected)) + c as int
+        && wv(t.maintenance_waived) == old(wv(t.maintenance_waived)) + w as int
+        && t.payment_receipts == old(t.payment_receipts)
+        && t.qualifying_payments == old(t.qualifying_payments)
+        && t.payment_collected == old(t.payment_collected))
+    ensures result == 0 && k == 1 ==> (t.payment_receipts as int == old(t.payment_receipts) as int + 1
+        && wv(t.qualifying_payments) == old(wv(t.qualifying_payments)) + n as int
+        && wv(t.payment_collected) == old(wv(t.payment_collected)) + c as int
+        && t.maintenance_receipts == old(t.maintenance_receipts)
+        && t.maintenance_scheduled == old(t.maintenance_scheduled)
+        && t.maintenance_collected == old(t.maintenance_collected)
+        && t.maintenance_waived == old(t.maintenance_waived)) {
+    let b0 = f % 2 == 1;
+    let b1 = f / 2 % 2 == 1;
+    let b2 = f / 4 % 2 == 1;
+    let b3 = f / 8 % 2 == 1;
+    assert bit(f, 0) == b0;
+    assert bit(f, 1) == b1;
+    assert bit(f, 2) == b2;
+    assert bit(f, 3) == b3;
+    if k == 1 {
+        if w != 0 {
+            if c > 18446744073709551615 - w {
+                return 1;
+            }
+            if c + w != s {
+                return 1;
+            }
+            return 3;
+        }
+        if s != c {
+            return 1;
+        }
+        if !b1 {
+            return 3;
+        }
+        if !b0 {
+            return 3;
+        }
+        if b2 {
+            return 3;
+        }
+        if !b3 {
+            return 3;
+        }
+        if n == 0 {
+            return 3;
+        }
+        if ac != n {
+            return 3;
+        }
+        if af != c {
+            return 3;
+        }
+        t.payment_receipts = t.payment_receipts + 1;
+        t.qualifying_payments = add_room(t.qualifying_payments, n);
+        t.payment_collected = add_room(t.payment_collected, c);
+        return 0;
+    }
+    if k == 0 {
+        if c > s {
+            return 1;
+        }
+        if s - c != w {
+            return 1;
+        }
+        if n != 0 {
+            return 2;
+        }
+        if b0 {
+            return 2;
+        }
+        if b1 {
+            return 2;
+        }
+        if !b2 {
+            return 2;
+        }
+        t.maintenance_collected = add_room(t.maintenance_collected, c);
+        t.maintenance_waived = add_room(t.maintenance_waived, w);
+        return 0;
+    }
+    if c > 18446744073709551615 - w {
+        return 1;
+    }
+    if c + w != s {
+        return 1;
+    }
+    6
+}
+
+pub fn record_batch(t: &mut Totals, kind: &[u8], scheduled: &[u64], collected: &[u64], waived: &[u64], count: &[u64], assessed_count: &[u64], assessed_fee: &[u64], flags: &[u8]) -> Outcome {
+    let len = kind.len();
+    if scheduled.len() != len {
+        return Outcome { accepted: 0, code: 7 };
+    }
+    if collected.len() != len {
+        return Outcome { accepted: 0, code: 7 };
+    }
+    if waived.len() != len {
+        return Outcome { accepted: 0, code: 7 };
+    }
+    if count.len() != len {
+        return Outcome { accepted: 0, code: 7 };
+    }
+    if assessed_count.len() != len {
+        return Outcome { accepted: 0, code: 7 };
+    }
+    if assessed_fee.len() != len {
+        return Outcome { accepted: 0, code: 7 };
+    }
+    if flags.len() != len {
+        return Outcome { accepted: 0, code: 7 };
+    }
+    if len > 65535 {
+        return Outcome { accepted: 0, code: 7 };
+    }
+    ghost let t0 = t;
+    // Accumulate in a local copy (registers), write back once.
+    let mut acc: Totals = t;
+    let mut i: usize = 0;
+    if has_room(acc, len) {
+        // Only these two fields start at zero. The input may already
+        // have an imbalance, so derive scheduled from the increments.
+        // The accepted count minus new payments counts maintenance.
+        let start = t.payment_receipts;
+        let initial_c = acc.maintenance_collected;
+        let initial_w = acc.maintenance_waived;
+        acc.maintenance_collected = Wide { hi: 0, lo: 0 };
+        acc.maintenance_waived = Wide { hi: 0, lo: 0 };
+        while i < len
+            invariant i <= len
+            invariant shape_ok(kind, scheduled, collected, waived, count, assessed_count, assessed_fee, flags)
+            invariant len as int == kind.len()
+            invariant all_ok(kind, scheduled, collected, waived, count, assessed_count, assessed_fee, flags, i as int)
+            invariant start == t0.payment_receipts
+            invariant acc.maintenance_receipts == t0.maintenance_receipts
+            invariant count_kind(kind, 0, i as int) + count_kind(kind, 1, i as int) == i as int
+            invariant t0.maintenance_receipts as int + len as int <= u64::MAX
+            invariant acc.payment_receipts >= start
+            invariant acc.payment_receipts as int <= start as int + i as int
+            invariant acc.maintenance_scheduled == t0.maintenance_scheduled
+            invariant wv(acc.maintenance_collected) == sum_kind(kind, collected, 0, i as int)
+            invariant wv(acc.maintenance_waived) == sum_kind(kind, waived, 0, i as int)
+            invariant wv(acc.maintenance_collected) + wv(acc.maintenance_waived) == sum_kind(kind, scheduled, 0, i as int)
+            invariant acc.maintenance_collected.hi as int <= i as int
+            invariant acc.maintenance_waived.hi as int <= i as int
+            invariant initial_c == t0.maintenance_collected
+            invariant initial_w == t0.maintenance_waived
+            invariant initial_c.hi <= 18446744073709420543
+            invariant initial_w.hi <= 18446744073709420543
+            invariant acc.maintenance_scheduled.hi <= 18446744073709420543
+            invariant len <= 65535
+            invariant acc.payment_receipts as int == t0.payment_receipts as int + count_kind(kind, 1, i as int)
+            invariant wv(acc.qualifying_payments) == wv(t0.qualifying_payments) + sum_kind(kind, count, 1, i as int)
+            invariant wv(acc.payment_collected) == wv(t0.payment_collected) + sum_kind(kind, collected, 1, i as int)
+            invariant enough(acc, len as int - i as int)
+            decreases len - i
+        {
+            let n = count[i];
+            let k = kind[i];
+            let s = scheduled[i];
+            let c = collected[i];
+            let w = waived[i];
+            let code = record_room(&mut acc, k, s, c, w, n, assessed_count[i], assessed_fee[i], flags[i], len - i);
+            if code != 0 {
+                // i excludes the refused row. Publish exactly that prefix.
+                t.maintenance_receipts = acc.maintenance_receipts + ((i as u64) - (acc.payment_receipts - start));
+                let delta = merge_room(acc.maintenance_collected, acc.maintenance_waived);
+                t.maintenance_scheduled = merge_room(acc.maintenance_scheduled, delta);
+                t.maintenance_collected = merge_room(initial_c, acc.maintenance_collected);
+                t.maintenance_waived = merge_room(initial_w, acc.maintenance_waived);
+                t.payment_receipts = acc.payment_receipts;
+                t.qualifying_payments = acc.qualifying_payments;
+                t.payment_collected = acc.payment_collected;
+                return Outcome { accepted: i as u64, code: code };
+            }
+            proof {
+                assert all_ok(kind, scheduled, collected, waived, count, assessed_count, assessed_fee, flags, i as int + 1);
+                if k == 0 {
+                    assert kind[i as int] == 0;
+                    assert count_kind(kind, 0, i as int + 1) == count_kind(kind, 0, i as int) + 1;
+                    assert sum_kind(kind, scheduled, 0, i as int + 1) == sum_kind(kind, scheduled, 0, i as int) + s as int;
+                    assert wv(acc.maintenance_collected) + wv(acc.maintenance_waived) == sum_kind(kind, scheduled, 0, i as int + 1);
+                    assert sum_kind(kind, collected, 0, i as int + 1) == sum_kind(kind, collected, 0, i as int) + c as int;
+                    assert sum_kind(kind, waived, 0, i as int + 1) == sum_kind(kind, waived, 0, i as int) + w as int;
+                    assert count_kind(kind, 1, i as int + 1) == count_kind(kind, 1, i as int);
+                    assert sum_kind(kind, count, 1, i as int + 1) == sum_kind(kind, count, 1, i as int);
+                    assert sum_kind(kind, collected, 1, i as int + 1) == sum_kind(kind, collected, 1, i as int);
+                } else {
+                    assert k == 1;
+                    assert kind[i as int] == 1;
+                    assert count_kind(kind, 0, i as int + 1) == count_kind(kind, 0, i as int);
+                    assert sum_kind(kind, scheduled, 0, i as int + 1) == sum_kind(kind, scheduled, 0, i as int);
+                    assert wv(acc.maintenance_collected) + wv(acc.maintenance_waived) == sum_kind(kind, scheduled, 0, i as int + 1);
+                    assert sum_kind(kind, collected, 0, i as int + 1) == sum_kind(kind, collected, 0, i as int);
+                    assert sum_kind(kind, waived, 0, i as int + 1) == sum_kind(kind, waived, 0, i as int);
+                    assert count_kind(kind, 1, i as int + 1) == count_kind(kind, 1, i as int) + 1;
+                    assert sum_kind(kind, count, 1, i as int + 1) == sum_kind(kind, count, 1, i as int) + n as int;
+                    assert sum_kind(kind, collected, 1, i as int + 1) == sum_kind(kind, collected, 1, i as int) + c as int;
+                }
+            }
+            i += 1;
+        }
+        t.maintenance_receipts = acc.maintenance_receipts + ((i as u64) - (acc.payment_receipts - start));
+        let delta = merge_room(acc.maintenance_collected, acc.maintenance_waived);
+        t.maintenance_scheduled = merge_room(acc.maintenance_scheduled, delta);
+        t.maintenance_collected = merge_room(initial_c, acc.maintenance_collected);
+        t.maintenance_waived = merge_room(initial_w, acc.maintenance_waived);
+        t.payment_receipts = acc.payment_receipts;
+        t.qualifying_payments = acc.qualifying_payments;
+        t.payment_collected = acc.payment_collected;
+        return Outcome { accepted: len as u64, code: 0 };
+    }

@@ -1,0 +1,112 @@
+import CaptureTrait
+import DeferredImage
+
+/-!
+Extract the store schedule, the copy offsets and the first trait
+method from the measured words. The independent procedural reader
+checks the surrounding instructions, symbols, relocation and image
+identity. The arithmetic below is specific to those addressing forms.
+-/
+namespace NiuePay.A64.Deferred.Capture.Code
+open NiuePay.Batch
+set_option maxRecDepth 16384
+set_option maxHeartbeats 4000000
+
+def body : List Nat := @BODY@
+def byteGrowth : List Nat := @GROW_BYTE@
+def wordGrowth : List Nat := @GROW_WORD@
+def setup : List Nat := @SETUP@
+def call : List Nat := @DISPATCH@
+def vtable : List Nat := @VTABLE@
+def table : Nat := @ADDRESS@
+def nextPC : Nat := @NEXT@
+
+-- LDR [sp, #data], STR(B) [data, index], ADD index, STR [sp, #len].
+def pushOp (a store inc save : Nat) : Option Store := do
+  let field := a / 1024 % 4096
+  let column := field / 3
+  let index := store / 65536 % 32
+  let value := store % 32
+  guard (a = 0xf94003e8 + 1024*field ∧ field % 3 = 1 ∧ column < 8)
+  guard (index = (if column < 5 then 24 else 25))
+  guard (value = (if column < 5 then 25 else if column < 7 then 26 else 24))
+  guard (inc = 0x91000408 + 32*index ∧ save = 0xf90003e8 + 1024*(field+1))
+  let w := store = 0xf8207900 + 65536*index + value
+  guard (w ∨ store = 0x38206900 + 65536*index + value)
+  return (column, decide w)
+
+def readStore (words : List Nat) (k : Nat) : Option Store := do
+  pushOp (← words[k-1]?) (← words[k]?) (← words[k+1]?) (← words[k+2]?)
+
+def readMove (words : List Nat) (k : Nat) : Option Move := do
+  let a ← words[k]?
+  let b ← words[k+1]?
+  let src := a / 32768 % 128
+  let dst := b / 32768 % 128
+  guard (src < 11 ∧ dst < 11 ∧ a = 0xad4007e0 + src * 32768 ∧ b = 0xad000660 + dst * 32768)
+  return (16*src, 16*dst)
+
+def readStores (words : List Nat) :=
+  [44,55,66,77,88,102,115,30].mapM (readStore words)
+
+def readMoves (words : List Nat) := [155,157,159,161,163,165].mapM (readMove words)
+
+theorem storeSites : readStores body = some stores := by rfl
+theorem moveSites : readMoves body = some moves := by rfl
+
+def growth (words : List Nat) : Option Nat := do
+  let mov ← words[7]?
+  let m := mov / 32 % 65536
+  guard (mov = 0x52800009 + 32*m ∧ words[6]? = some 0xd37ff828 ∧
+    words[8]? = some (0xf100011f + 1024*m) ∧ words[9]? = some 0x9a898114)
+  return m
+
+theorem limits : growth byteGrowth = some (minimum false) ∧
+    growth wordGrowth = some (minimum true) := ⟨rfl,rfl⟩
+
+def count (words : List Nat) : Option Word := do
+  let mov ← words[5]?
+  let upper ← words[6]?
+  let lo := mov / 32 % 65536
+  let hi := upper / 32 % 65536
+  guard (mov = 0x52800002 + 32*lo ∧ upper = 0x72a00002 + 32*hi)
+  return BitVec.ofNat 64 (lo + hi*65536)
+
+/-- The ADRP at 0x1000039f0 has a forward page displacement. The LDR
+selects a byte offset in the first rebased vtable. -/
+def resolve (pre branch entries : List Nat) : Option Link := do
+  let adrp ← pre[15]?
+  let add ← pre[16]?
+  let pages := (adrp / 32 % 524288)*4 + adrp / 536870912 % 4
+  let target := 0x100003000 + 4096*pages + add / 1024 % 4096
+  guard (target = table ∧ pages < 1048576 ∧ pre[11]? = some 0xa91dcff3 ∧
+    pre[14]? = some 0x910763e8 ∧ pre[17]? = some 0xa91f27e8)
+  let load ← branch[5]?
+  let ix := load / 1024 % 4096
+  guard (load = 0xf9400109 + 1024*ix ∧ branch[4]? = some 0xa9402100 ∧
+    branch[6]? = some 0x910fc3e8 ∧ branch[7]? = some 0xd63f0120)
+  let address ← entries[ix]?
+  return ⟨BitVec.ofNat 64 target, BitVec.ofNat 64 address, BitVec.ofNat 64 nextPC⟩
+
+def linked : Link := ⟨0x10005c3a0, NiuePay.A64.Deferred.Image.first, 0x100003bd0⟩
+
+theorem driver : count setup = some 1000000 ∧ resolve setup call vtable = some linked :=
+  ⟨rfl,rfl⟩
+
+-- A legal store width change is observable even when the addresses
+-- and source register are otherwise unchanged. A bad pointer slot
+-- fails the pattern, and an absent method cannot be dispatched.
+theorem edits :
+    pushOp 0xf94007e8 0x38386919 0x91000708 0xf9000be8 = some (0,false) ∧
+    pushOp 0xf94007e8 0xf8387919 0x91000708 0xf9000be8 = some (0,true) ∧
+    pushOp 0xf9400be8 0x38386919 0x91000708 0xf9000be8 = none ∧
+    readMove [0xad4407e0,0xad050660] 0 = some (128,160) ∧
+    resolve setup call (vtable.take 5) = none :=
+  ⟨rfl,rfl,rfl,rfl,rfl⟩
+
+#print axioms storeSites
+#print axioms moveSites
+#print axioms limits
+#print axioms driver
+#print axioms edits
+end NiuePay.A64.Deferred.Capture.Code

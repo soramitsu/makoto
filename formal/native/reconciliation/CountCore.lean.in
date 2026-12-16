@@ -1,0 +1,123 @@
+import GroupedCore
+
+/-!
+The fast loop checks the count column first. Its row dispatches payments
+before maintenance and checks the maintenance count before the flags.
+All three changes preserve the earlier machine, including its faults.
+The projection checks the four unchanged routines against GroupedCore
+before reusing the definitions below.
+-/
+namespace NiuePay.Batch
+set_option maxRecDepth 8192
+
+set_option linter.unusedVariables false in
+def countRoomRecord (t : Totals) (r : Row) (remaining : Word) : Option (Totals × Nat) :=
+  @ROOM_RECORD@
+
+/-- An invalid amount still takes precedence over bad maintenance metadata.
+Only refusals with the same status and unchanged totals exchange places. -/
+theorem countRoomRecordEq : countRoomRecord = groupedRoomRecord := by
+  funext t r remaining
+  unfold countRoomRecord groupedRoomRecord
+  by_cases maintenance : r.k.toNat = 0
+  · by_cases zero : r.n = 0 <;>
+      simp only [maintenance, Nat.zero_ne_one, zero, if_true, if_false, not_true,
+        not_false_eq_true, ite_self]
+  · simp only [maintenance, if_false]
+
+private def callRow (checked : Option (Totals × Nat))
+    (resume : Totals → Nat → Option (Exit Totals)) : Option (Exit Totals) :=
+  match checked with
+  | none => none
+  | some (next, code) => resume next code
+
+def countCoreEntry (n : Lengths) (t : Totals) : Option RoomDispatch :=
+  @ENTRY@
+
+set_option linter.unusedVariables false in
+def countCoreFast (n : Lengths) (i : Word) (caller t : Totals) (r : Row) :
+    Option (Exit Totals) :=
+  @FAST@
+
+set_option linter.unusedVariables false in
+def countCoreSlow (n : Lengths) (i : Word) (caller t : Totals) (r : Row) :
+    Option (Exit Totals) :=
+  @SLOW@
+
+theorem countCoreEntryEq : countCoreEntry = groupedCoreEntry := rfl
+
+/-- A missing count element stops either loop before any call, even when
+another column is short. No assumption on the shape or index is needed. -/
+theorem countCoreFastEq : countCoreFast = groupedCoreFast := by
+  funext n i caller t r
+  unfold countCoreFast groupedCoreFast
+  rw [countRoomRecordEq]
+  by_cases available : i.toNat < n.count.toNat
+  · simp only [available, if_true]
+    rfl
+  · simp only [available, if_false, ite_self]
+
+theorem countCoreSlowEq : countCoreSlow = groupedCoreSlow := rfl
+
+private def phaseOf : RoomDispatch → RoomPhase
+  | .ret out => .returned out
+  | .more fast i t => .head fast i t
+
+private def embed (fast : Bool) : Phase Totals → RoomPhase
+  | .entry => .entry
+  | .head i t => .head fast i t
+  | .returned out => .returned out
+
+def countCoreMachine (n : Lengths) (caller : Totals) (rows : List Row) :
+    Machine Totals RoomPhase where
+  next
+    | .entry => (countCoreEntry n caller).map phaseOf
+    | .head fast i t => rows[i.toNat]?.bind fun r =>
+      ((if fast then countCoreFast else countCoreSlow) n i caller t r).map
+        fun e => embed fast e.phase
+    | .returned _ => none
+  head h i t := ∃ fast, h = .head fast i t
+  observe
+    | .returned out => some out
+    | _ => none
+
+theorem countCoreMachineEq : countCoreMachine = groupedCoreMachine := by
+  funext n caller rows
+  unfold countCoreMachine
+  simp only [countCoreEntryEq, countCoreFastEq, countCoreSlowEq]
+  rfl
+
+theorem countCoreBatch (n : Lengths) (caller : Totals) (rows : List Row)
+    (size : n.valid → rows.length = n.kind.toNat) :
+    ∃ out, ((¬n.valid ∧ out = ⟨caller, 0, 7⟩) ∨ (n.valid ∧ Exact step caller rows out)) ∧
+      (countCoreMachine n caller rows).returns .entry out ∧
+      (roomMachine n caller rows).returns .entry out ∧
+      (roomLoop step n caller rows).returns .entry out ∧
+      ∀ other, (countCoreMachine n caller rows).returns .entry other ∨
+        (roomMachine n caller rows).returns .entry other ∨
+        (roomLoop step n caller rows).returns .entry other → out = other := by
+  rw [countCoreMachineEq]
+  exact groupedCoreBatch n caller rows size
+
+namespace CountChecks
+private def empty : Totals := ⟨0,0,0,0,0,0,0,0,0,0,0,0⟩
+private def maintenance : Row := ⟨0,3,1,2,0,0,0,4⟩
+private def payment : Row := ⟨1,3,3,0,2,2,3,11⟩
+private def single : Lengths := ⟨1,1,1,1,1,1,1,1⟩
+
+private def observed (x : Option (Totals × Nat)) :=
+  x.map fun p => (p.1.sl, p.1.cl, p.1.wl, p.1.ql, p.1.pl, p.2)
+
+private def status (x : Option (Exit Totals)) : Option Nat :=
+  x.map fun e => match e with
+    | .ret out => out.code
+    | .more _ _ => 8
+
+@CONTROLS@
+end CountChecks
+
+#print axioms countRoomRecordEq
+#print axioms countCoreFastEq
+#print axioms countCoreMachineEq
+#print axioms countCoreBatch
+end NiuePay.Batch

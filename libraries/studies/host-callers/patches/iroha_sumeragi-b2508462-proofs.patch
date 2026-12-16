@@ -1,0 +1,776 @@
+diff --git a/src/da_manifest.mkt b/src/da_manifest.mkt
+index 4eccc68..f89d950 100644
+--- a/src/da_manifest.mkt
++++ b/src/da_manifest.mkt
+@@ -28,7 +28,15 @@ pub fn geometry(payload: usize, layout: DaLayout) -> Option<Shape> {
+     if maximum.chunks > layout.max_chunks || maximum.encoded > 33554432 {
+         return None;
+     }
+-    rs16::shape(payload, layout.data_shards, layout.parity_shards, layout.chunk_size)
++    match rs16::shape(payload, layout.data_shards, layout.parity_shards, layout.chunk_size) {
++        Some(g) => {
++            if g.chunks > layout.max_chunks || g.encoded > 33554432 {
++                return None;
++            }
++            Some(g)
++        }
++        None => None,
++    }
+ }
+
+ pub fn row_length(m: &Manifest, index: usize) -> Option<usize> {
+@@ -218,19 +226,14 @@ pub fn verify(
+         return None;
+     }
+     let row_prefix = statement(context, origin_view, &core_hash, &availability_digest, 1);
+-    let mut m = Manifest {
+-        chunks: count,
+-        encoded_bytes: shape.encoded,
+-        geometry: shape,
+-        commitments: [0u8; 32768],
+-    };
++    let mut commitments = [0u8; 32768];
+     let mut row: usize = 0;
+     while row < count
+         invariant row <= count
+         decreases count - row
+     {
+-        let size = match row_length(&m, row) {
+-            Some(v) => v,
++        let size = match rs16::chunk_range(&shape, row) {
++            Some(span) => span.end - span.start,
+             None => {
+                 return None;
+             }
+@@ -254,7 +257,7 @@ pub fn verify(
+             let index = 32 * row + i;
+             let byte = data[start + 4 + index];
+             suffix[8 + i] = byte;
+-            m.commitments[index] = byte;
++            commitments[index] = byte;
+             i += 1;
+         }
+         let mut hash = sha2::new();
+@@ -267,7 +270,12 @@ pub fn verify(
+         }
+         row += 1;
+     }
+-    Some(m)
++    Some(Manifest {
++        chunks: count,
++        encoded_bytes: shape.encoded,
++        geometry: shape,
++        commitments: commitments,
++    })
+ }
+
+ #[test]
+diff --git a/src/da_manifest.spec.mkt b/src/da_manifest.spec.mkt
+index 2dc4f3a..33de519 100644
+--- a/src/da_manifest.spec.mkt
++++ b/src/da_manifest.spec.mkt
+@@ -12,7 +12,14 @@ pub struct DaLayout {
+ }
+
+ /// Validate the signed V1 layout and return its compact RS16 geometry for one payload.
+-pub fn geometry(payload: usize, layout: DaLayout) -> Option<Shape>;
++pub fn geometry(payload: usize, layout: DaLayout) -> Option<Shape>
++    ensures match result {
++        Some(g) => 1 <= payload <= layout.max_payload && layout.max_payload <= 16777216
++            && g.chunks <= layout.max_chunks <= 1024 && g.encoded <= 33554432
++            && 2 <= layout.chunk_size <= 262144 && layout.chunk_size % 2 == 0
++            && 1 <= layout.data_shards <= 16 && 1 <= layout.parity_shards <= 16,
++        None => true,
++    };
+
+ /// All original author signatures checked. No row bodies or native custody supplied.
+ #[derive(Copy)]
+@@ -39,7 +46,36 @@ pub fn verify(
+     data: &[u8],
+     start: usize,
+     end: usize,
+-) -> Option<Manifest>;
++) -> Option<Manifest>
++    ensures match result {
++        Some(m) => start <= end <= data.len() && end == start + 100 + 128 * m.chunks
++            && m.chunks == m.geometry.chunks && m.chunks <= layout.max_chunks <= 1024
++            && m.encoded_bytes == m.geometry.encoded && m.encoded_bytes <= 33554432
++            && proposer < 31 && 6 + 50 * proposer + 48 <= key_bytes <= keys.len(),
++        None => true,
++    };
+
+-pub fn row_length(m: &Manifest, index: usize) -> Option<usize>;
+-pub fn row_hash(m: &Manifest, index: usize) -> Option<[u8; 32]>;
++pub fn row_length(m: &Manifest, index: usize) -> Option<usize>
++    ensures match result {
++        Some(size) => index < m.geometry.chunks && size <= m.geometry.encoded,
++        None => true,
++    };
++pub fn row_hash(m: &Manifest, index: usize) -> Option<[u8; 32]>
++    ensures (result == None) == (index >= m.geometry.chunks || index >= 1024);
++
++const SAMPLE_LAYOUT: DaLayout = DaLayout {
++    chunk_size: 4, data_shards: 2, parity_shards: 1, max_payload: 13, max_chunks: 6,
++};
++const SAMPLE_SHAPE: Shape = Shape {
++    payload: 13, k: 2, m: 1, maximum_row: 4, stripes: 2, terminal_row: 4, chunks: 6, encoded: 24,
++};
++const SAMPLE_MANIFEST: Manifest = Manifest {
++    chunks: 6, encoded_bytes: 24, geometry: SAMPLE_SHAPE, commitments: [0u8; 32768],
++};
++
++example geometry(0, SAMPLE_LAYOUT) == None;
++example geometry(14, SAMPLE_LAYOUT) != Some(SAMPLE_SHAPE);
++example row_length(SAMPLE_MANIFEST, 6) == None;
++example row_length(SAMPLE_MANIFEST, 6) != Some(4);
++example row_hash(SAMPLE_MANIFEST, 6) == None;
++example row_hash(SAMPLE_MANIFEST, 6) != Some([0u8; 32]);
+diff --git a/src/qc_wire.mkt b/src/qc_wire.mkt
+index 02cf2e3..b0241e9 100644
+--- a/src/qc_wire.mkt
++++ b/src/qc_wire.mkt
+@@ -1,6 +1,5 @@
+ use payload::Layout;
+ use payload::Span;
+-use sumeragi::VoteKind;
+
+ #[derive(Copy)]
+ struct Cursor {
+@@ -10,7 +9,12 @@ struct Cursor {
+ }
+
+ // Consumption is monotonic and failure permanent, including failed nested reads.
+-fn field(data: &[u8], cursor: &mut Cursor) -> Span {
++fn field(data: &[u8], cursor: &mut Cursor) -> Span
++    ensures result.start <= result.end <= data.len()
++    ensures cursor.end == old(cursor).end
++    ensures !cursor.failed ==> !old(cursor).failed && old(cursor).at < result.start
++        && cursor.at == result.end && cursor.at <= cursor.end
++{
+     if !cursor.failed {
+         let member = payload::read_field(&data, cursor.at, cursor.end, Layout::Compact);
+         match member {
+@@ -42,7 +46,12 @@ fn word(data: &[u8], cursor: &mut Cursor, width: usize) -> u64 {
+ }
+
+ // Hash32 and AggregateSignature are single-field records of fixed-width raw arrays.
+-fn wrapped(data: &[u8], cursor: &mut Cursor) -> Span {
++fn wrapped(data: &[u8], cursor: &mut Cursor) -> Span
++    ensures result.start <= result.end <= data.len()
++    ensures cursor.end == old(cursor).end
++    ensures !cursor.failed ==> !old(cursor).failed && old(cursor).at < result.start
++        && cursor.at == result.end && cursor.at <= cursor.end
++{
+     let outer = field(&data, &mut cursor);
+     let mut inner = Cursor { at: outer.start, end: outer.end, failed: cursor.failed };
+     let span = field(&data, &mut inner);
+@@ -52,7 +61,11 @@ fn wrapped(data: &[u8], cursor: &mut Cursor) -> Span {
+     span
+ }
+
+-fn read_fixed(data: &[u8], cursor: &mut Cursor, out: &mut [u8]) {
++fn read_fixed(data: &[u8], cursor: &mut Cursor, out: &mut [u8])
++    ensures cursor.end == old(cursor).end
++    ensures !cursor.failed ==> !old(cursor).failed && old(cursor).at + out.len() < cursor.at <= cursor.end
++    ensures cursor.failed ==> out == old(out)
++{
+     let span = wrapped(&data, &mut cursor);
+     if cursor.failed || span.end - span.start != out.len() {
+         cursor.failed = true;
+@@ -74,7 +87,10 @@ fn hash32(data: &[u8], cursor: &mut Cursor) -> [u8; 32] {
+     bytes
+ }
+
+-fn read_bitmap(data: &[u8], cursor: &mut Cursor, out: &mut [u8; 4]) -> usize {
++fn read_bitmap(data: &[u8], cursor: &mut Cursor, out: &mut [u8; 4]) -> usize
++    ensures !cursor.failed ==> 1 <= result <= 4
++    ensures cursor.failed ==> result == 0
++{
+     let span = wrapped(&data, &mut cursor);
+     let count = match payload::read_count(&data, span.start, span.end, Layout::Compact) {
+         Some(w) => w,
+@@ -103,7 +119,8 @@ fn read_bitmap(data: &[u8], cursor: &mut Cursor, out: &mut [u8; 4]) -> usize {
+ }
+
+ pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate> {
+-    if start > end || end > data.len() {
++    // Even the aggregate signature alone takes 96 bytes.
++    if start > end || end > data.len() || end - start < 96 {
+         return None;
+     }
+     let mut record = Cursor { at: start, end: end, failed: false };
+@@ -162,45 +179,49 @@ pub fn decode_frame(data: &[u8], used: usize) -> Option<Certificate> {
+     decode(&data, view.start, used)
+ }
+
+-fn put_word(out: &mut [u8; 165], start: usize, value: u64)
+-    requires start <= 157
++fn encode_vote(cert: &Certificate) -> [u8; 165]
++    ensures result == vote_bytes(cert)
+ {
+-    let mut i: usize = 0;
+-    while i < 8
+-        invariant i <= 8
+-        decreases 8 - i
+-    {
+-        out[start + i] = ((value >> (8 * (7 - i) as u32)) & 255) as u8;
+-        i += 1;
+-    }
++    let tag = b"sumeragi/sig";
++    let kind = if cert.subject.kind == VoteKind::Prepare { 2u8 } else { 3u8 };
++    let id = cert.subject.context.instance;
++    let epoch = cert.subject.context.epoch;
++    let ctx = cert.subject.context.epoch_context;
++    let height = cert.subject.context.height;
++    let view = cert.subject.view;
++    let block = cert.block_hash;
++    let result_hash = cert.execution_result;
++    [
++        tag[0], tag[1], tag[2], tag[3], tag[4], tag[5], tag[6], tag[7],
++        tag[8], tag[9], tag[10], tag[11],
++        kind,
++        id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7],
++        id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15],
++        id[16], id[17], id[18], id[19], id[20], id[21], id[22], id[23],
++        id[24], id[25], id[26], id[27], id[28], id[29], id[30], id[31],
++        (epoch >> 56) as% u8, (epoch >> 48) as% u8, (epoch >> 40) as% u8, (epoch >> 32) as% u8,
++        (epoch >> 24) as% u8, (epoch >> 16) as% u8, (epoch >> 8) as% u8, (epoch >> 0) as% u8,
++        ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6], ctx[7],
++        ctx[8], ctx[9], ctx[10], ctx[11], ctx[12], ctx[13], ctx[14], ctx[15],
++        ctx[16], ctx[17], ctx[18], ctx[19], ctx[20], ctx[21], ctx[22], ctx[23],
++        ctx[24], ctx[25], ctx[26], ctx[27], ctx[28], ctx[29], ctx[30], ctx[31],
++        (height >> 56) as% u8, (height >> 48) as% u8, (height >> 40) as% u8, (height >> 32) as% u8,
++        (height >> 24) as% u8, (height >> 16) as% u8, (height >> 8) as% u8, (height >> 0) as% u8,
++        (view >> 56) as% u8, (view >> 48) as% u8, (view >> 40) as% u8, (view >> 32) as% u8,
++        (view >> 24) as% u8, (view >> 16) as% u8, (view >> 8) as% u8, (view >> 0) as% u8,
++        block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
++        block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
++        block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
++        block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
++        result_hash[0], result_hash[1], result_hash[2], result_hash[3], result_hash[4], result_hash[5], result_hash[6], result_hash[7],
++        result_hash[8], result_hash[9], result_hash[10], result_hash[11], result_hash[12], result_hash[13], result_hash[14], result_hash[15],
++        result_hash[16], result_hash[17], result_hash[18], result_hash[19], result_hash[20], result_hash[21], result_hash[22], result_hash[23],
++        result_hash[24], result_hash[25], result_hash[26], result_hash[27], result_hash[28], result_hash[29], result_hash[30], result_hash[31],
++    ]
+ }
+
+ pub fn vote_digest(cert: &Certificate) -> [u8; 32] {
+-    let mut bytes = [0u8; 165];
+-    let tag = b"sumeragi/sig";
+-    let mut i: usize = 0;
+-    while i < 12
+-        invariant i <= 12
+-        decreases 12 - i
+-    {
+-        bytes[i] = tag[i];
+-        i += 1;
+-    }
+-    bytes[12] = if cert.subject.kind == VoteKind::Prepare { 2 } else { 3 };
+-    i = 0;
+-    while i < 32
+-        invariant i <= 32
+-        decreases 32 - i
+-    {
+-        bytes[13 + i] = cert.subject.context.instance[i];
+-        bytes[53 + i] = cert.subject.context.epoch_context[i];
+-        bytes[101 + i] = cert.block_hash[i];
+-        bytes[133 + i] = cert.execution_result[i];
+-        i += 1;
+-    }
+-    put_word(&mut bytes, 45, cert.subject.context.epoch);
+-    put_word(&mut bytes, 85, cert.subject.context.height);
+-    put_word(&mut bytes, 93, cert.subject.view);
++    let bytes = encode_vote(&cert);
+     sha2::digest(&bytes)
+ }
+
+@@ -252,7 +273,10 @@ fn verify_signed(
+     key_bytes: usize,
+     core_hash: &[u8; 32],
+     execution_result: &[u8; 32],
+-) -> bool {
++) -> bool
++    ensures result ==> cert.subject.kind == kind && cert.subject.context == expected
++        && 204 <= key_bytes <= 1554 && key_bytes <= keys.len()
++{
+     if !subject_matches(kind, &cert, expected, &core_hash, &execution_result) {
+         return false;
+     }
+@@ -331,7 +355,9 @@ pub fn admit_roster(
+ }
+
+ fn subject_matches(kind: VoteKind, cert: &Certificate, expected: Context,
+-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
++    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool
++    ensures result ==> cert.subject.kind == kind && cert.subject.context == expected
++{
+     if cert.subject.kind != kind || cert.subject.context != expected { return false; }
+     let mut i: usize = 0;
+     while i < 32 decreases 32 - i {
+@@ -346,6 +372,9 @@ pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
+     if !admit_roster(expected, &keys, key_bytes, &proofs, proof_bytes) { return None; }
+     // The accepted global roster has exactly 4 + 50*n bytes and n <= 31.
+     let seats = (key_bytes - 4) / 50;
++    if seats < 4 || seats > 31 || key_bytes != 4 + 50 * seats || proof_bytes != 96 * seats {
++        return None;
++    }
+     let mut points = bls_min_pk::empty_roster();
+     let mut original = [0u8; 1554];
+     let mut i: usize = 0;
+@@ -368,12 +397,17 @@ pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
+     Some(AdmittedRoster { context: expected, seats: seats, keys: original, points: points })
+ }
+
+-fn same_epoch(a: Context, b: Context) -> bool {
++fn same_epoch(a: Context, b: Context) -> bool
++    ensures result == (a.instance == b.instance && a.epoch == b.epoch && a.epoch_context == b.epoch_context)
++{
+     a.instance == b.instance && a.epoch == b.epoch && a.epoch_context == b.epoch_context
+ }
+
+ pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool {
+-    if !same_epoch(roster.context, expected) || key_bytes != 4 + 50 * roster.seats || key_bytes > keys.len() {return false;}
++    if !same_epoch(roster.context, expected) || roster.seats < 4 || roster.seats > 31
++        || key_bytes != 4 + 50 * roster.seats || key_bytes > keys.len() {
++        return false;
++    }
+     let mut i: usize = 0;
+     while i < key_bytes decreases key_bytes - i {
+         if keys[i] != roster.keys[i] { return false; }
+@@ -383,7 +417,10 @@ pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], k
+ }
+
+ fn verify_admitted(kind: VoteKind, cert: &Certificate, expected: Context, roster: &AdmittedRoster,
+-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
++    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool
++    ensures result ==> cert.subject.kind == kind && cert.subject.context == expected
++        && 1 <= roster.seats <= 1024 && cert.bitmap_bytes == (roster.seats + 7) / 8 && cert.bitmap_bytes <= 4
++{
+     if !same_epoch(roster.context, expected)
+         || !subject_matches(kind, &cert, expected, &core_hash, &execution_result)
+         || !sumeragi::exact_signers_prefix(roster.seats, &cert.bitmap, cert.bitmap_bytes) {
+@@ -478,7 +515,12 @@ struct Timeouts {
+     max_view: u64,
+ }
+
+-fn timeout_entries(data: &[u8], outer: Span, seats: usize, view: u64) -> Option<Timeouts> {
++fn timeout_entries(data: &[u8], outer: Span, seats: usize, view: u64) -> Option<Timeouts>
++    ensures match result {
++        Some(t) => t.count <= 31,
++        None => true,
++    }
++{
+     let count = match payload::read_count(&data, outer.start, outer.end, Layout::Compact) {
+         Some(w) => w,
+         None => {
+@@ -499,6 +541,7 @@ fn timeout_entries(data: &[u8], outer: Span, seats: usize, view: u64) -> Option<
+     let mut list = Cursor { at: count.next, end: outer.end, failed: false };
+     let mut i: usize = 0;
+     while i < entries.count
++        invariant entries.count == count.value as usize
+         decreases entries.count - i
+     {
+         let item = field(&data, &mut list);
+@@ -584,7 +627,9 @@ fn timeout_signature(
+     view: u64,
+     keys: &[u8],
+     sig: &[u8; 96],
+-) -> bool {
++) -> bool
++    requires entries.count <= 31
++{
+     let mut selected = [0u8; 1488];
+     let mut digests = [0u8; 992];
+     let mut sizes = [0usize; 31];
+@@ -593,6 +638,7 @@ fn timeout_signature(
+     let mut signers = arrayvec::new(selected.len());
+     let mut i: usize = 0;
+     while i < entries.count
++        invariant groups <= i <= entries.count
+         decreases entries.count - i
+     {
+         if !grouped[i] {
+@@ -605,19 +651,22 @@ fn timeout_signature(
+                 k += 1;
+             }
+             let mut j = i;
++            let mut size: usize = 0;
+             while j < entries.count
++                invariant size <= j
+                 decreases entries.count - j
+             {
+                 if entries.present[j] == entries.present[i]
+                     && entries.high_views[j] == entries.high_views[i] {
+                     grouped[j] = true;
+-                    sizes[groups] += 1;
++                    size += 1;
+                     let start = 6 + 50 * (entries.signers[j] as usize);
+                     let added = arrayvec::try_extend_from_slice(&mut signers, &mut selected, &keys, start, 48);
+                     if !added { return false; }
+                 }
+                 j += 1;
+             }
++            sizes[groups] = size;
+             groups += 1;
+         }
+         i += 1;
+diff --git a/src/qc_wire.spec.mkt b/src/qc_wire.spec.mkt
+index 9c1953f..03663b7 100644
+--- a/src/qc_wire.spec.mkt
++++ b/src/qc_wire.spec.mkt
+@@ -1,4 +1,5 @@
+ use sumeragi::Qc;
++use sumeragi::VoteKind;
+ use sumeragi::Context;
+
+ /// Compact Qc for a global committee with at most 31 seats.
+@@ -13,13 +14,63 @@ pub struct Certificate {
+ }
+
+ /// Decode exactly one unframed compact Qc from an enclosing declared compact message.
+-pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate>;
++pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate>
++    ensures match result {
++        Some(v) => start + 96 <= end <= data.len() && 1 <= v.bitmap_bytes <= 4,
++        None => true,
++    };
+
+ /// Decode a canonical compact Norito root frame of iroha_sumeragi::Qc.
+-pub fn decode_frame(data: &[u8], used: usize) -> Option<Certificate>;
++pub fn decode_frame(data: &[u8], used: usize) -> Option<Certificate>
++    ensures match result {
++        Some(v) => 136 <= used <= data.len() && 1 <= v.bitmap_bytes <= 4,
++        None => true,
++    };
++
++// Signing covers the phase, instance, epoch and context, then the height,
++// view, block and execution result. Bitmap and signature are not signed.
++spec fn vote_bytes(cert: Certificate) -> [u8; 165] {
++    let tag = b"sumeragi/sig";
++    let kind = if cert.subject.kind == VoteKind::Prepare { 2u8 } else { 3u8 };
++    let id = cert.subject.context.instance;
++    let epoch = cert.subject.context.epoch;
++    let ctx = cert.subject.context.epoch_context;
++    let height = cert.subject.context.height;
++    let view = cert.subject.view;
++    let block = cert.block_hash;
++    let result_hash = cert.execution_result;
++    [
++        tag[0], tag[1], tag[2], tag[3], tag[4], tag[5], tag[6], tag[7],
++        tag[8], tag[9], tag[10], tag[11],
++        kind,
++        id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7],
++        id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15],
++        id[16], id[17], id[18], id[19], id[20], id[21], id[22], id[23],
++        id[24], id[25], id[26], id[27], id[28], id[29], id[30], id[31],
++        (epoch >> 56) as% u8, (epoch >> 48) as% u8, (epoch >> 40) as% u8, (epoch >> 32) as% u8,
++        (epoch >> 24) as% u8, (epoch >> 16) as% u8, (epoch >> 8) as% u8, (epoch >> 0) as% u8,
++        ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6], ctx[7],
++        ctx[8], ctx[9], ctx[10], ctx[11], ctx[12], ctx[13], ctx[14], ctx[15],
++        ctx[16], ctx[17], ctx[18], ctx[19], ctx[20], ctx[21], ctx[22], ctx[23],
++        ctx[24], ctx[25], ctx[26], ctx[27], ctx[28], ctx[29], ctx[30], ctx[31],
++        (height >> 56) as% u8, (height >> 48) as% u8, (height >> 40) as% u8, (height >> 32) as% u8,
++        (height >> 24) as% u8, (height >> 16) as% u8, (height >> 8) as% u8, (height >> 0) as% u8,
++        (view >> 56) as% u8, (view >> 48) as% u8, (view >> 40) as% u8, (view >> 32) as% u8,
++        (view >> 24) as% u8, (view >> 16) as% u8, (view >> 8) as% u8, (view >> 0) as% u8,
++        block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
++        block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
++        block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
++        block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
++        result_hash[0], result_hash[1], result_hash[2], result_hash[3], result_hash[4], result_hash[5], result_hash[6], result_hash[7],
++        result_hash[8], result_hash[9], result_hash[10], result_hash[11], result_hash[12], result_hash[13], result_hash[14], result_hash[15],
++        result_hash[16], result_hash[17], result_hash[18], result_hash[19], result_hash[20], result_hash[21], result_hash[22], result_hash[23],
++        result_hash[24], result_hash[25], result_hash[26], result_hash[27], result_hash[28], result_hash[29], result_hash[30], result_hash[31],
++    ]
++}
+
+ /// SHA-256 of the fixed 165-byte Sumeragi vote preimage.
+-pub fn vote_digest(cert: &Certificate) -> [u8; 32];
++pub fn vote_digest(cert: &Certificate) -> [u8; 32]
++    ensures result == sha2::finished(sha2::appended(sha2::initial(), vote_bytes(cert)));
+
+ /// Verify a Commit QC under the height's independently authenticated, PoP-admitted
+ /// roster. key_bytes selects exactly the counted roster preimage from keys.
+@@ -31,7 +82,9 @@ pub fn verify_commit(
+     key_bytes: usize,
+     core_hash: &[u8; 32],
+     execution_result: &[u8; 32],
+-) -> bool;
++) -> bool
++    ensures result ==> cert.subject.kind == VoteKind::Commit && cert.subject.context == expected
++        && 204 <= key_bytes <= 1554 && key_bytes <= keys.len();
+
+ /// Verify PrepareQC for the selected view and independently known block and execution result.
+ /// The ordered roster must already have its proof of possession and context authenticated.
+@@ -43,7 +96,10 @@ pub fn verify_prepare(
+     key_bytes: usize,
+     core_hash: &[u8; 32],
+     execution_result: &[u8; 32],
+-) -> bool;
++) -> bool
++    ensures result ==> cert.subject.kind == VoteKind::Prepare && cert.subject.context == expected
++        && 204 <= key_bytes <= 1554 && key_bytes <= keys.len()
++        && cert.subject.view == expected_view;
+
+ /// Validate the canonical roster and the Iroha PoP for every key in seat order.
+ /// Proofs are packed 96-byte values. Authenticate the roster's assignment to the
+@@ -54,7 +110,10 @@ pub fn admit_roster(
+     key_bytes: usize,
+     proofs: &[u8],
+     proof_bytes: usize,
+-) -> bool;
++) -> bool
++    ensures result ==> 204 <= key_bytes <= 1554 && key_bytes <= keys.len()
++        && 384 <= proof_bytes <= 2976 && proof_bytes <= proofs.len()
++        && 96 * (key_bytes - 4) == 50 * proof_bytes;
+
+ /// The authenticated timeout's greatest carried PrepareQC, if any. A timeout does not finalize a block.
+ #[derive(Copy)]
+@@ -75,7 +134,12 @@ pub fn verify_timeout_frame(
+     expected_view: u64,
+     keys: &[u8],
+     key_bytes: usize,
+-) -> Option<Timeout>;
++) -> Option<Timeout>
++    ensures match result {
++        Some(v) => 40 <= used <= data.len() && 204 <= key_bytes <= 1554 && key_bytes <= keys.len()
++            && (v.has_high || (v.high_start == 0 && v.high_end == 0)),
++        None => true,
++    };
+
+ /// Authenticated canonical roster, bound to an instance, epoch and epoch context.
+ /// Each candidate QC must still match the caller's expected height.
+@@ -89,12 +153,81 @@ pub struct AdmittedRoster {
+
+ /// Check all canonical keys and PoPs once and keep a process-local epoch roster.
+ pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
+-    proofs: &[u8], proof_bytes: usize) -> Option<AdmittedRoster>;
++    proofs: &[u8], proof_bytes: usize) -> Option<AdmittedRoster>
++    ensures match result {
++        Some(r) => r.context == expected && 4 <= r.seats <= 31
++            && key_bytes == 4 + 50 * r.seats && key_bytes <= keys.len()
++            && proof_bytes == 96 * r.seats && proof_bytes <= proofs.len(),
++        None => true,
++    };
+ /// Compare the exact original key prefix and epoch identity without rechecking PoPs.
+-pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool;
++pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool
++    ensures result ==> 4 <= roster.seats <= 31 && key_bytes == 4 + 50 * roster.seats
++        && key_bytes <= keys.len() && roster.context.epoch == expected.epoch
++        && roster.context.instance == expected.instance && roster.context.epoch_context == expected.epoch_context;
+ /// Verify a CommitQC using the previously admitted epoch roster.
+ pub fn verify_commit_admitted(cert: &Certificate, expected: Context, roster: &AdmittedRoster,
+-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool;
++    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool
++    ensures result ==> cert.subject.kind == VoteKind::Commit && cert.subject.context == expected
++        && 1 <= roster.seats <= 1024 && cert.bitmap_bytes == (roster.seats + 7) / 8 && cert.bitmap_bytes <= 4;
+ /// Verify a view-bound PrepareQC using the previously admitted epoch roster.
+ pub fn verify_prepare_admitted(cert: &Certificate, expected: Context, expected_view: u64,
+-    roster: &AdmittedRoster, core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool;
++    roster: &AdmittedRoster, core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool
++    ensures result ==> cert.subject.kind == VoteKind::Prepare && cert.subject.context == expected
++        && cert.subject.view == expected_view
++        && 1 <= roster.seats <= 1024 && cert.bitmap_bytes == (roster.seats + 7) / 8 && cert.bitmap_bytes <= 4;
++
++const SAMPLE_CONTEXT: Context = Context {
++    instance: [1u8; 32], epoch: 2, epoch_context: [3u8; 32], height: 4,
++};
++const SAMPLE_QC: Certificate = Certificate {
++    subject: Qc { kind: VoteKind::Commit, context: SAMPLE_CONTEXT, view: 1 },
++    block_hash: [0u8; 32], execution_result: [0u8; 32],
++    bitmap: [7, 0, 0, 0], bitmap_bytes: 1, signature: [0u8; 96],
++};
++
++example decode([4, 1], 0, 2) == None;
++example decode([4, 1], 2, 1) != Some(SAMPLE_QC);
++example decode_frame([1], 2) == None;
++example decode_frame([1], 1) != Some(SAMPLE_QC);
++example admit_roster(SAMPLE_CONTEXT, [0, 0, 0, 4], 4, [], 0) == false;
++example admit_roster(SAMPLE_CONTEXT, [], 204, [0u8; 384], 384) != true;
++example verify_commit(SAMPLE_QC, SAMPLE_CONTEXT, [], 0, [0u8; 32], [0u8; 32]) == false;
++example verify_commit(SAMPLE_QC, SAMPLE_CONTEXT, [], 204, [0u8; 32], [0u8; 32]) != true;
++example verify_prepare(SAMPLE_QC, SAMPLE_CONTEXT, 1, [], 0, [0u8; 32], [0u8; 32]) == false;
++example verify_prepare(SAMPLE_QC, SAMPLE_CONTEXT, 2, [], 0, [0u8; 32], [0u8; 32]) != true;
++example verify_timeout_frame([], 0, SAMPLE_CONTEXT, 1, [], 0) == None;
++example verify_timeout_frame([], 1, SAMPLE_CONTEXT, 1, [], 0) != Some(Timeout {
++    has_high: false, high_view: 0, high_start: 0, high_end: 0,
++});
++
++// An empty decoded roster is never an admitted committee. This sentinel is
++// only available in specifications, so executable callers must use prepare_roster.
++spec fn vacant(context: Context) -> AdmittedRoster {
++    AdmittedRoster {
++        context: context, seats: 0, keys: [0u8; 1554], points: bls_min_pk::initial_roster(),
++    }
++}
++
++example prepare_roster(SAMPLE_CONTEXT, [0u8; 4], 4, [], 0) == None;
++example prepare_roster(SAMPLE_CONTEXT, [0u8; 204], 204, [0u8; 383], 383) != Some(vacant(SAMPLE_CONTEXT));
++example roster_matches(vacant(SAMPLE_CONTEXT), SAMPLE_CONTEXT, [0u8; 4], 4) == false;
++example roster_matches(vacant(SAMPLE_CONTEXT), SAMPLE_CONTEXT, [0u8; 204], 204) != true;
++example verify_commit_admitted(SAMPLE_QC, SAMPLE_CONTEXT, vacant(SAMPLE_CONTEXT),
++    [0u8; 32], [0u8; 32]) == false;
++example verify_commit_admitted(SAMPLE_QC, SAMPLE_CONTEXT, vacant(SAMPLE_CONTEXT),
++    [0u8; 32], [0u8; 32]) != true;
++example verify_prepare_admitted(SAMPLE_QC, SAMPLE_CONTEXT, 1, vacant(SAMPLE_CONTEXT),
++    [0u8; 32], [0u8; 32]) == false;
++example verify_prepare_admitted(SAMPLE_QC, SAMPLE_CONTEXT, 2, vacant(SAMPLE_CONTEXT),
++    [0u8; 32], [0u8; 32]) != true;
++
++// The same payload signed as Prepare must hash differently from Commit.
++example vote_digest(SAMPLE_QC) == [
++    195, 42, 217, 141, 91, 228, 244, 114, 48, 204, 56, 156, 4, 242, 171, 129,
++    220, 236, 237, 9, 240, 80, 248, 180, 46, 177, 103, 64, 63, 204, 0, 168,
++];
++example vote_digest(SAMPLE_QC) != [
++    143, 110, 37, 197, 112, 198, 43, 162, 61, 168, 146, 17, 36, 188, 92, 144,
++    19, 35, 108, 245, 62, 99, 193, 252, 180, 200, 104, 143, 237, 148, 154, 140,
++];
+diff --git a/src/sumeragi.mkt b/src/sumeragi.mkt
+index 3d9275c..9e1ff60 100644
+--- a/src/sumeragi.mkt
++++ b/src/sumeragi.mkt
+@@ -34,7 +34,13 @@ fn precedes(keys: &[u8], left: usize, right: usize, width: usize) -> bool
+
+ // Rust preimage::put_keys writes be32(n) followed by be16(width) and raw
+ // bytes per canonical key. A decoded roster must already have canonical indices.
+-fn read_roster(expected: Context, keys: &[u8], used: usize, global: bool) -> Option<Authority> {
++fn read_roster(expected: Context, keys: &[u8], used: usize, global: bool) -> Option<Authority>
++    ensures match result {
++        Some(a) => a.expected == expected && 1 <= a.n <= 1024 && 4 <= used <= keys.len()
++            && (!global || (4 <= a.n <= 31 && a.n % 3 == 1 && used == 4 + 50 * a.n)),
++        None => true,
++    }
++{
+     if used > keys.len() || used < 4 {
+         return None;
+     }
+@@ -52,6 +58,7 @@ fn read_roster(expected: Context, keys: &[u8], used: usize, global: bool) -> Opt
+     while seat < n
+         invariant seat <= n && at <= used
+         invariant previous + previous_width <= at
++        invariant global ==> at == 4 + 50 * seat
+         decreases n - seat
+     {
+         if used - at < 2 {
+@@ -117,14 +124,21 @@ pub fn exact_signers_prefix(n: usize, bitmap: &[u8], used: usize) -> bool {
+     let mut i: usize = 0;
+     while i < used
+         invariant i <= used
++        invariant count <= 8 * i
+         decreases used - i
+     {
+         let mut bits = bitmap[i];
+-        while bits != 0
+-            decreases bits
++        let mut scanned: usize = 0;
++        while scanned < 8 && bits != 0
++            invariant scanned <= 8
++            invariant count <= 8 * i + scanned
++            decreases 8 - scanned
+         {
+-            bits &= bits - 1;
+-            count += 1;
++            if (bits & 1) != 0 {
++                count += 1;
++            }
++            bits >>= 1;
++            scanned += 1;
+         }
+         i += 1;
+     }
+@@ -215,7 +229,9 @@ fn committee_arithmetic_and_global_policy() {
+     assert five == 4 && six == 5 && maximum == 21;
+ }
+
+-fn test_context() -> Context {
++fn test_context() -> Context
++    ensures result.height == 4 && result.epoch == 2
++{
+     Context { instance: [1u8; 32], epoch: 2, epoch_context: [3u8; 32], height: 4 }
+ }
+
+diff --git a/src/sumeragi.spec.mkt b/src/sumeragi.spec.mkt
+index bae63ca..06521a0 100644
+--- a/src/sumeragi.spec.mkt
++++ b/src/sumeragi.spec.mkt
+@@ -44,7 +44,7 @@ pub fn global_size(n: usize) -> bool
+ /// excluding the domain tag. Generic core committees permit 1 through 1024 keys.
+ pub fn core_authority(expected: Context, keys: &[u8]) -> Option<Authority>
+     ensures match result {
+-        Some(a) => a.expected == expected && 1 <= a.n <= 1024,
++        Some(a) => a.expected == expected && 1 <= a.n <= 1024 && 4 <= keys.len(),
+         None => true,
+     };
+
+@@ -52,7 +52,8 @@ pub fn core_authority(expected: Context, keys: &[u8]) -> Option<Authority>
+ /// and the production public-key width. Keys are opaque bytes at this boundary.
+ pub fn global_authority(expected: Context, keys: &[u8]) -> Option<Authority>
+     ensures match result {
+-        Some(a) => a.expected == expected && 4 <= a.n <= 31 && a.n % 3 == 1,
++        Some(a) => a.expected == expected && 4 <= a.n <= 31 && a.n % 3 == 1
++            && keys.len() == 4 + 50 * a.n,
+         None => true,
+     };
+
+@@ -66,7 +67,8 @@ pub fn exact_signers(n: usize, bitmap: &[u8]) -> bool
+
+ /// Membership by canonical seat, returning false outside the provided bytes.
+ /// Check exact_signers before relying on the bitmap shape.
+-pub fn signer_bit(bitmap: &[u8], seat: u32) -> bool;
++pub fn signer_bit(bitmap: &[u8], seat: u32) -> bool
++    ensures result ==> (seat / 8) as usize < bitmap.len();
+
+ /// Check context, signer bitmap and aggregate width for either QC kind.
+ /// A true result is only a prerequisite for subsequent signature verification.
+@@ -95,7 +97,48 @@ pub fn timeout_shape(
+             && signers.len() == high_views.len();
+
+ /// Check a canonical global roster in the first used bytes of a fixed buffer.
+-pub fn global_authority_prefix(expected: Context, keys: &[u8], used: usize) -> Option<Authority>;
++pub fn global_authority_prefix(expected: Context, keys: &[u8], used: usize) -> Option<Authority>
++    ensures match result {
++        Some(a) => a.expected == expected && 4 <= a.n <= 31 && a.n % 3 == 1
++            && used == 4 + 50 * a.n && used <= keys.len(),
++        None => true,
++    };
+
+ /// Enforce the same canonical signer rule on the first used bitmap bytes.
+-pub fn exact_signers_prefix(n: usize, bitmap: &[u8], used: usize) -> bool;
++pub fn exact_signers_prefix(n: usize, bitmap: &[u8], used: usize) -> bool
++    ensures result ==> 1 <= n <= 1024 && used == (n + 7) / 8 && used <= bitmap.len();
++
++const SAMPLE_CONTEXT: Context = Context {
++    instance: [1u8; 32], epoch: 2, epoch_context: [3u8; 32], height: 4,
++};
++const SAMPLE_FOUR: Authority = Authority { expected: SAMPLE_CONTEXT, n: 4 };
++const SAMPLE_COMMIT: Qc = Qc { kind: VoteKind::Commit, context: SAMPLE_CONTEXT, view: 1 };
++
++example fault_threshold(31) == 10;
++example fault_threshold(0) != 1;
++example quorum(4) == 3;
++example quorum(31) != 20;
++example global_size(31) == true;
++example global_size(5) != true;
++example seats(SAMPLE_FOUR) == 4;
++example seats(SAMPLE_FOUR) != 3;
++example core_authority(SAMPLE_CONTEXT, [0, 0, 0]) == None;
++example core_authority(SAMPLE_CONTEXT, [0, 0, 0]) != Some(SAMPLE_FOUR);
++example global_authority(SAMPLE_CONTEXT, [0, 0, 0, 4]) == None;
++example global_authority(SAMPLE_CONTEXT, [0, 0, 0, 4]) != Some(SAMPLE_FOUR);
++example global_authority_prefix(SAMPLE_CONTEXT, [0, 0, 0, 4], 204) == None;
++example global_authority_prefix(SAMPLE_CONTEXT, [0, 0, 0, 4], 204) != Some(SAMPLE_FOUR);
++example exact_signers(4, [7]) == true;
++example exact_signers(4, [7, 0]) != true;
++example exact_signers_prefix(4, [7, 255], 1) == true;
++example exact_signers_prefix(4, [7], 2) != true;
++example signer_bit([1], 0) == true;
++example signer_bit([1], 8) != true;
++example qc_shape(SAMPLE_FOUR, SAMPLE_COMMIT, [7], [0u8; 96]) == true;
++example qc_shape(SAMPLE_FOUR, SAMPLE_COMMIT, [7], [0u8; 95]) != true;
++example timeout_shape(
++    SAMPLE_FOUR, SAMPLE_CONTEXT, 1, [0, 1, 3], [false; 3], [0u64; 3], [0u8; 96], None, [], [],
++) == true;
++example timeout_shape(
++    SAMPLE_FOUR, SAMPLE_CONTEXT, 1, [0, 1, 3], [false; 2], [0u64; 3], [0u8; 96], None, [], [],
++) != true;

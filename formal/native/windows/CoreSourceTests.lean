@@ -1,4 +1,4 @@
-import CoreSource
+import SourceRefinement
 
 namespace Windows.Source.Tests
 
@@ -26,5 +26,23 @@ example : evaluate (reborrow 2) [] = none := by cbv
 example : evaluate (reborrow 1) [] 2 = none := by cbv
 example : evaluate (single [.ret (.copy 0)]) [] = none := by rfl
 example : evaluate (single [.call 0 1 [], .ret (.copy 0)]) [] = none := by rfl
+
+-- A nested scratch call cannot return a different byte at any other depth.
+example : ¬Returns (reborrow 1) [] 0 ⟨[], [], 0⟩ := by
+  have ok : Returns (reborrow 1) [] 99 ⟨[], [], 0⟩ := ⟨128, by cbv⟩
+  intro bad
+  exact (by decide : 99 ≠ 0) (ok.unique bad).1
+
+-- The second read is EOF for singleton inputs. Larger inputs must keep
+-- the entire suffix. The execution argument uses no bound on that suffix.
+private def twice := single [.read 0, .read 0, .ret (.lit 7)]
+
+example (input : List (Fin 256)) (fuel : Nat) (le : 3 ≤ fuel) :
+    evaluate twice input fuel = some (7, ⟨input.drop 2, [], 2⟩) := by
+  have done : evaluate twice input 3 = some (7, ⟨input.tail.tail, [], 2⟩) := by rfl
+  have run : Returns twice input 7 ⟨input.tail.tail, [], 2⟩ := ⟨3, done⟩
+  have remaining : input.tail.tail = input.drop 2 := run.remaining
+  rw [← remaining]
+  exact evaluate_extends twice input le done
 
 end Windows.Source.Tests

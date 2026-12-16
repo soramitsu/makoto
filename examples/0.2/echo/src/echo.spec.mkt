@@ -5,12 +5,9 @@
 // in a `Shared<Atomic<u64>>`, bytes in a `Shared<Mutex<Stats>>` whose lock invariant is
 // `sent <= received`.
 //
-// Qualification remains open. The counter invariant below constrains only the stored
-// totals. The contract of send_all bounds a count. Neither relates each successful
-// write to a history of reads. The executable oracle in
-// crates/kamotsu/tests/services_acceptance/echo_trace.rs compares bytes at every
-// step, including partial writes. A source proof still needs a model of the
-// connection history and correspondence with the actual host calls (09 §4).
+// The totals below and the per-frame progress in main.spec.mkt describe
+// different observations. The connection history in 09 §4 also requires
+// checking the handle, bytes and order of the host calls.
 
 /// Byte counters shared by all connections.
 pub struct Stats {
@@ -31,13 +28,37 @@ pub fn record(st: &mut Stats, got: u64, put: u64)
             18446744073709551615
         })
     ensures st.sent <= st.received
-    ensures old(st).sent + put <= st.received ==> st.sent == old(st).sent + put;
+    ensures st.sent == (if old(st).sent + put <= st.received {
+        old(st).sent + put
+    } else {
+        st.received as int
+    });
 
-/// A port number from its decimal digits; `None` unless it is in `1..=65535`.
+/// Decimal value of the first n ASCII digits, or zero for an empty or out-of-bounds prefix.
+pub spec fn decimal(s: Seq<u8>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > s.len() {
+        0
+    } else {
+        decimal(s, n - 1) * 10 + (s[n - 1] - 48)
+    }
+}
+
+/// A port has one to five ASCII digits, may have leading zeros and lies in 1..=65535.
+pub spec fn valid_port(s: Seq<u8>) -> bool {
+    1 <= s.len() && s.len() <= 5
+        && (forall |i in 0..s.len()| 48 <= s[i] && s[i] <= 57)
+        && 1 <= decimal(s, s.len()) && decimal(s, s.len()) <= 65535
+}
+
+/// Parse exactly the valid ports and return their decimal value.
 pub fn parse_port(digits: &[u8]) -> Option<u16>
     ensures match result {
-        Some(p) => 1 <= p && digits.len() >= 1 && digits.len() <= 5,
-        None => true,
+        Some(p) => valid_port(digits@) && p == decimal(digits@, digits.len()),
+        None => !valid_port(digits@),
     };
 
 example empty_stats() == Stats { received: 0, sent: 0 };

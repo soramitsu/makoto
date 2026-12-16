@@ -51,6 +51,12 @@ fn linux_tool_commands_use_only_staged_includes_and_explicit_static_inputs() {
     let compile = args(&compiler);
     assert_eq!(&compile[..2], ["--inhibit-cache", CLANG]);
     assert!(compile.contains(&"-nostdinc".to_owned()));
+    assert!(!compile.iter().any(|flag| flag == "-mno-outline-atomics"));
+    let services = args(&platform.compile_for(true));
+    assert_eq!(
+        services.iter().any(|flag| flag == "-mno-outline-atomics"),
+        target == Target::Arm64LinuxMusl
+    );
     assert!(
         compile
             .windows(2)

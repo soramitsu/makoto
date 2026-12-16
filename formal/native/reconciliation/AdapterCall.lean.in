@@ -1,0 +1,233 @@
+import AdapterGuard
+import FrameBytes
+import GroupedEntry
+
+/-!
+The linked Darwin ARM64 Rust adapter calls the grouped batch at word 71.
+Use the sign-extended displacement relative to the call instruction itself.
+The next instruction address becomes the callee's incoming x30. On RET,
+the callee's saved-register check determines where the adapter resumes.
+
+The byte export, virtual addresses, register tags and ABI interpretation
+remain assumptions. Relocation here means a common 64-bit addition, not
+a claim about which addresses the operating system can actually map.
+-/
+namespace NiuePay.A64.AdapterCall
+open NiuePay.Batch ColumnMemory DescriptorMemory AdapterExit AdapterGuard
+set_option maxRecDepth 8192
+set_option maxHeartbeats 1000000
+set_option autoImplicit false
+
+def signedImmediate (w : Nat) : Word := (BitVec.ofNat 26 w).signExtend 64
+
+theorem signedExact (w : Nat) :
+    (signedImmediate w).toInt =
+      if w % 0x4000000 < 0x2000000 then ((w % 0x4000000 : Nat) : Int)
+      else ((w % 0x4000000 : Nat) : Int) - 0x4000000 := by
+  rw [signedImmediate, BitVec.toInt_signExtend_of_le (by decide), BitVec.toInt_eq_toNat_cond,
+      BitVec.toNat_ofNat]
+  split <;> split <;> omega
+
+/-- Return the new PC and LR. Checking the entire quotient also excludes
+inputs wider than a single 32-bit instruction. -/
+def bl (w : Nat) (pc : Word) : Option (Word × Word) :=
+  if w / 0x4000000 = 0x25 then some (pc + (signedImmediate w <<< 2), pc + 4)
+  else none
+
+theorem relocate {w : Nat} {pc dest lr : Word}
+    (h : bl w pc = some (dest, lr)) (slide : Word) :
+    bl w (slide + pc) = some (slide + dest, slide + lr) := by
+  unfold bl at h ⊢
+  split at h
+  · rw [if_pos (by assumption)]
+    cases Option.some.inj h
+    simp only [BitVec.add_assoc]
+  · contradiction
+
+def start : Word := @START@
+def batch : Word := @BATCH@
+def callWord : Nat := @WORD@
+def bytes : List Nat := [@BYTES@]
+def image := guardWords ++ adapterWords ++ [callWord] ++ returnWords
+
+theorem endian : readWords bytes = some image := by rfl
+
+/-- Each of the 77 words is shared with its interpreter. The call and
+continuation positions are measured from the adapter's linked entry. -/
+theorem binding (slide : Word) :
+    image.take 34 = guardWords ∧ (image.drop 34).take 37 = adapterWords ∧
+    (image[71]?.bind fun w => bl w (slide + (start + 71*4))) =
+      some (slide + batch, slide + (start + 72*4)) ∧ image.drop 72 = returnWords := by
+  exact ⟨rfl, rfl, relocate (w := callWord) (pc := start + 71*4) rfl slide, rfl⟩
+
+structure Handoff where
+  args : Arguments
+  pc : Word
+  lr : Word
+
+/-- A guard refusal never reaches the call. This observer records only
+the successful handoff, not the refusal status. -/
+def handoff (slide : Word) (x : Regs) (m : Memory) : Option Handoff := do
+  let words ← readWords bytes
+  let .forward y ← check (words.take 34) x m | none
+  let a ← execute ((words.drop 34).take 37) y m
+  let (pc, lr) ← words[71]?.bind fun w => bl w (slide + (start + 71*4))
+  return ⟨a, pc, lr⟩
+
+variable {x : Regs} {m mem : Memory} {b : Bases} {n : Lengths}
+  {ctx : Context} {s : CPU} {out : Outcome Totals}
+
+theorem linkedCall (f : Frame x) (v : Columns (input x) m b n) (slide : Word) :
+    handoff slide x m = if validRange n (x 2) (x 3) then
+      some ⟨delivered (ready x n) m b, slide + batch, slide + (start + 72*4)⟩
+    else none := by
+  obtain ⟨guardEq, setupEq, callEq, _⟩ := binding slide
+  have prefixEq := guardResult (x := x) (n := n) v.lengths
+  unfold handoff
+  rw [endian]
+  simp only [bind, Option.bind_some, guardEq, setupEq, prefixEq]
+  split <;> rename_i good
+  · have forward := prefixEq.trans (if_pos good)
+    obtain ⟨_, _, _, _, ok⟩ := launch f v forward
+    simp only [Option.bind_some, ok, callEq]
+    rfl
+  · rfl
+
+/-- Recover the lengths from the newly written descriptors, including
+the flags descriptor reached through the stacked argument. -/
+def lengths (a : Arguments) : Option Lengths := do
+  let len := fun c => (descriptor a a.mem c).map Prod.snd
+  return ⟨← len 0, ← len 1, ← len 2, ← len 3, ← len 4, ← len 5, ← len 6, ← len 7⟩
+
+theorem inputs {t : Totals} (f : Frame x) (rep : RecordMemory.Represents m (x 0) t)
+    (sep : (area x).separate (totalsArea (x 0))) (b : Bases) :
+    let a := delivered x m b
+    lengths a = some (sliceLengths (x 9)) ∧
+    RecordMemory.Represents a.mem a.totals t := by
+  have d := readback (m := m) (b := b) f
+  refine ⟨?_, rep.toValid, ?_⟩
+  · unfold lengths
+    simp only [d.decode (by decide : 0 < 8), d.decode (by decide : 1 < 8),
+      d.decode (by decide : 2 < 8), d.decode (by decide : 3 < 8),
+      d.decode (by decide : 4 < 8), d.decode (by decide : 5 < 8),
+      d.decode (by decide : 6 < 8), d.decode (by decide : 7 < 8)]
+    rfl
+  · intro i hi
+    have pos := rep.toValid.address hi
+    have away : ¬(area x).contains (offset (x 0) i) := by
+      unfold Region.contains
+      change (area x).stop ≤ (x 0).toNat ∨ (x 0).toNat + 96 ≤ (area x).base.toNat at sep
+      omega
+    exact (outsideFrame f _ away).trans (rep.bytes i hi)
+
+/-- Only a jump to the grouped entry admits the checked interpreter.
+Read its actual arguments, with no independently supplied totals or lens. -/
+def dispatch (slide : Word) (a : Handoff) : Option Grouped.Cut := do
+  if a.pc ≠ slide + batch then none else
+    let lens ← lengths a.args
+    let t ← RecordMemory.readTotals a.args.mem a.args.totals
+    Grouped.entry lens t
+
+theorem callee {slide : Word} {a : Handoff} {t : Totals}
+    (f : Frame x) (v : Columns (input x) m b n)
+    (sent : handoff slide x m = some a)
+    (rep : RecordMemory.Represents m (x 0) t)
+    (sep : (area x).separate (totalsArea (x 0))) :
+    dispatch slide a =
+      if x 3 - x 2 = 0 then some (.done ⟨t, 0, 0⟩)
+      else if hasRoom t (x 3 - x 2) then some (.loop true 0 t) else some (.loop false 0 t) := by
+  rw [linkedCall f v] at sent
+  split at sent
+  case isFalse => contradiction
+  rename_i good
+  cases Option.some.inj sent
+  have forward := (guardResult (x := x) (n := n) v.lengths).trans (if_pos good)
+  obtain ⟨_, _, frame, _, _⟩ := launch f v forward
+  obtain ⟨len, record⟩ := inputs frame rep sep b
+  change lengths _ = some (sliceLengths (x 3 - x 2)) at len
+  simp only [dispatch, ne_eq, not_true_eq_false, if_false, len, record.read, bind,
+    Option.bind_some, Grouped.selector, if_pos (sliceShape good)]
+  rfl
+
+/-- Every allowed callee frame layout includes x30 in the checked set.
+No premise about the value of the post-call link register is needed. -/
+theorem returnLink (ret : finish ctx s = some (.ret out)) : s.x 30 = .saved 30 := by
+  have h : (!s.frame && s.layout.saved.all fun (_,r) => saved (s.x r) r) = true := by
+    apply Classical.byContradiction
+    intro h
+    simp only [finish, guard, if_neg h] at ret
+    cases ret
+  have all := (Bool.and_eq_true _ _ |>.mp h).2
+  have has : ∃ k, (k, 30) ∈ s.layout.saved := by
+    cases s.layout
+    · exact ⟨104, by decide⟩
+    · exact ⟨120, by decide⟩
+    · exact ⟨104, by decide⟩
+  obtain ⟨k, hk⟩ := has
+  have tag : saved (s.x 30) 30 = true := List.all_eq_true.mp all (k, 30) hk
+  cases v : s.x 30 <;> simp [saved, v] at tag
+  rw [tag]
+
+def linkBits (a : Handoff) (v : FrameBytes.Values) (s : CPU) :=
+  let incoming := fun r => if r = 30 then a.lr else v.incoming r
+  FrameBytes.bits {v with incoming} (s.x 30)
+
+def resumeAt (slide pc : Word) (z : Regs) (mem : Memory) : Option Return := do
+  let code ← readWords bytes
+  if pc = slide + (start + 72*4) then epilogue (code.drop 72) z mem else none
+
+/-- RET returns to the first word after BL. The decoded epilogue then
+restores the adapter caller's distinct saved LR. Both successes and
+refusals use this continuation. SP and result mapping are ABI premises. -/
+theorem linkedReturn {slide : Word} {a : Handoff}
+    (f : Frame x) (v : Columns (input x) m b n)
+    (sent : handoff slide x m = some a)
+    (sep : (area x).separate (totalsArea (x 0)))
+    (writes : LocalWrites a.args.mem mem b n .carry (x 0) (stack x))
+    (ret : finish ctx s = some (.ret out))
+    (values : FrameBytes.Values) (z : Regs) (sp : z 31 = stack x)
+    (count : scalar ctx (s.x 0) = some (z 0)) (code : statusBits (s.x 1) = some (z 1)) :
+    linkBits a values s = slide + (start + 72*4) ∧ out.code < 256 ∧
+    resumeAt slide (linkBits a values s) z mem =
+      some ⟨x 31, x 29, x 30, x 30, out.accepted, BitVec.ofNat 64 out.code⟩ := by
+  rw [linkedCall f v] at sent
+  split at sent
+  case isFalse => contradiction
+  rename_i good
+  cases Option.some.inj sent
+  have forward := (guardResult (x := x) (n := n) v.lengths).trans (if_pos good)
+  rw [linkBits, returnLink ret]
+  refine ⟨rfl, ?_⟩
+  unfold resumeAt
+  rw [endian]
+  simp only [bind, Option.bind_some, FrameBytes.bits, if_true, (binding slide).2.2.2]
+  exact guardedReturn f v forward sep writes ret z sp count code
+
+/-- Each one-bit change either destroys the opcode or changes the
+destination. Check all 32 mutations inside the kernel. -/
+theorem singleBit (i : Nat) (hi : i < 32) :
+    bl (callWord ^^^ (1 <<< i)) (start + 71*4) ≠ some (batch, start + 72*4) := by
+  have all : (List.range 32).all (fun j =>
+      bl (callWord ^^^ (1 <<< j)) (start + 71*4) != some (batch, start + 72*4)) = true := by
+    decide
+  exact bne_iff_ne.mp (List.all_eq_true.mp all i (List.mem_range.mpr hi))
+
+-- Backward branch, both displacement limits, non-link B and a wide input.
+example : bl 0x97ffffff 0x1000 = some (0xffc, 0x1004) := by rfl
+example : bl 0x96000000 0x8000000 = some (0, 0x8000004) := by rfl
+example : bl 0x95ffffff 0x1000 = some (0x8000ffc, 0x1004) := by rfl
+example : bl 0x1400cfca 0x10000fcbc = none := by rfl
+example : bl 0x19400cfca 0x10000fcbc = none := by rfl
+example (z : Regs) (m : Memory) : resumeAt 0 (start + 71*4) z m = none := by rfl
+
+#print axioms signedExact
+#print axioms relocate
+#print axioms endian
+#print axioms binding
+#print axioms linkedCall
+#print axioms inputs
+#print axioms callee
+#print axioms returnLink
+#print axioms linkedReturn
+#print axioms singleBit
+end NiuePay.A64.AdapterCall

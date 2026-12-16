@@ -9,9 +9,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from libraries.conformance.itoa.check import check_decimal
 from libraries.conformance.num_bigint.check import check_wide_slices
 from libraries.studies.configuration import check as configuration
-from libraries.studies.qualification import isolated_env, qualify_export
+from libraries.studies.qualification import check_source_edits, isolated_env, qualify_export, reject_zero_weights
 
 # Expected obligations and executed cases. Pin both so a dropped example or
 # an empty native run cannot look like a successful migration.
@@ -27,9 +28,67 @@ CASES = {
     "base64": (334, 9),
     "num_bigint": (531, 23),
     "simdutf8": (305, 6),
+    "arrayvec": (96, 14),
+    "ctr": (71, 2),
+    "ed25519": (97, 10),
+    "subtle": (66, 14),
+    "itoa": (420, 10),
+    "hex": (226, 7),
+    "http": (189, 14),
+    "chacha20": (322, 8),
+    "sm4": (284, 6),
+    "sm3": (345, 11),
+    "keccak": (210, 5),
 }
 # These dependencies keep the 0.1 API, manifest and proof interpretation.
-LEGACY = {"sha1", "base64", "num_bigint", "simdutf8"}
+LEGACY = {
+    "sha1", "base64", "num_bigint", "simdutf8", "arrayvec", "ctr", "ed25519", "subtle", "itoa",
+    "hex", "http", "chacha20", "sm4", "sm3", "keccak",
+}
+BOUNDS_CONTROLS = {
+    "arrayvec": "arrayvec::try_extend_from_slice#s36.bounds.1",
+    "ctr": "ctr32_be::block_at#s24.bounds.1",
+    "ed25519": "ed25519::split#s6.bounds.1",
+    "subtle": "subtle::equal_range#s28.bounds.1",
+    "itoa": "itoa::unsigned#s16.bounds.1",
+    "hex": "hex::decode#s24.bounds.1",
+    "http": "http_field::normalize_name#s23.bounds.1",
+    "chacha20": "chacha20::xor_prefix#s39.bounds.1",
+    "sm4": "sm4_block::schedule#s37.bounds.1",
+    "sm3": "sm3::update_range#s33.bounds.1",
+    "keccak": "keccak::p1600#s12.bounds.1",
+}
+# These edits preserve the item's obligation IDs and classes. They must
+# fail because of the altered bytes, positions or acceptance decisions.
+SOURCE_CONTROLS = {
+    "hex": [
+        ("hex", "decode", "16 * hi + lo", "16 * lo + hi", "s20.invariant_preserved.2"),
+        ("hex", "decode", "offset: at + 1", "offset: at + 0", "s45.postcondition.1"),
+    ],
+    "http": [
+        ("http_field", "fold", "b + 32", "b + 31", "s8.postcondition.1"),
+        ("http_field", "value", "b == 127", "b == 126", "s15.invariant_preserved.2", "s30.postcondition.1"),
+        ("http_status", "read", "a < 49", "a < 48", "s57.postcondition.1", "s57.postcondition.2"),
+    ],
+    "chacha20": [
+        ("chacha20", "permute", "rol(d ^ a, 16)", "rol(d ^ a, 15)", "s2.invariant_preserved.2"),
+        ("chacha20", "hchacha", "s[i + 8 * (i / 4)]", "s[i + 7 * (i / 4)]", "s17.invariant_preserved.2"),
+    ],
+    "sm4": [
+        ("sm4_block", "schedule", "keys[i] = w[i + 4];", "keys[i] = w[i + 3];", "s50.invariant_preserved.2"),
+        ("sm4_block", "decrypt", "true", "false", "s1.postcondition.1"),
+    ],
+    "sm3": [
+        ("sm3", "round_t", "0x79cc4519u32", "0x79cc4518u32", "s12.postcondition.1"),
+        ("sm3", "update_range", "ctx.bytes = total;", "ctx.bytes = n;", "s49.postcondition.2", "s49.postcondition.4"),
+        ("sm3", "finalize", "used >= 56", "used > 56", "s37.postcondition.1"),
+    ],
+    "keccak": [
+        ("keccak", "round", "2 * column + 3 * row", "2 * column + 2 * row", "s30.invariant_preserved.2"),
+        ("keccak", "round", "state[0] ^ rc", "state[0] ^ 0", "s164.postcondition.1"),
+        ("keccak", "f1600", "p1600(&mut state, 24)", "p1600(&mut state, 23)", "s3.postcondition.1"),
+    ],
+}
 # Pure libraries must stay pure even if a policy file is added to a patch.
 CAPABILITIES = {
     "getrandom": ["rand"],
@@ -54,8 +113,14 @@ def qualify(tool, work, name, native, sanitize):
     report = qualify_export(tool, package, env, goals=goals, cases=cases,
                             profile="makoto-linear/3" if name in LEGACY else "makoto-linear/4",
                             capabilities=CAPABILITIES.get(name, []), native=native, sanitize=sanitize)
+    if name in SOURCE_CONTROLS:
+        check_source_edits(tool, package, env, report, SOURCE_CONTROLS[name])
+    if name == "itoa":
+        check_decimal(tool, package, env, report)
     if name == "num_bigint":
         check_wide_slices(tool, package, env, report)
+    if name in BOUNDS_CONTROLS:
+        reject_zero_weights(tool, package, env, BOUNDS_CONTROLS[name])
 
 
 def main():

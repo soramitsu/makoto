@@ -13,11 +13,17 @@ not establish that obligation, determinism of calls, or the absence of other sha
 import argparse
 import re
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from rust_lexical import closing, tokens
+from rust_lexical import closing, tokens as lex_tokens
+from runtime_entry import MACHINE_INIT
 from source_mutations import check_mutations
+
+# The refusal controls change a single source at a time. Reuse the token
+# streams of unchanged files, keyed by complete contents, never by path.
+tokens = lru_cache(maxsize=128)(lex_tokens)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -49,32 +55,57 @@ def exact(src, sig, expected, what):
         raise ValueError(f"changed {what}: {sig}")
 
 
-def named(toks, words, atomics):
-    """The first token naming one of `words`, `static mut` or (with `atomics`) an atomic type,
+# Makoto type and operation tags are data in Core, not Rust synchronization objects.
+ATOMIC_OPS = {"AtomicNew", "AtomicLoad", "AtomicStore", "AtomicSwap", "AtomicCompareExchange",
+              "AtomicFetchAddWrap", "AtomicIntoInner"}
+
+
+def core_tag(name, toks, k):
+    if toks[k] == "Mutex":
+        return (toks[k-2:k] == ["Ty", "::"] and toks[k+1:k+2] == ["("]) or (
+            name == "ty.rs" and toks[k:k+8] == tokens("Mutex(Box<Ty>),"))
+    if name == "intrinsics.rs" and toks[k] in ATOMIC_OPS:
+        return toks[k-2:k] == ["SyncOp", "::"] or toks[k+1:k+2] == ["=>"]
+    return False
+
+
+def named(toks, words, core_file=None):
+    """The first token naming one of `words`, `static mut` or a Core use of a Rust atomic type,
     outside comments and literals."""
     for k, t in enumerate(toks):
-        if t in words or (atomics and re.fullmatch(r"Atomic[A-Z]\w*", t)) \
+        if core_file and core_tag(core_file, toks, k):
+            continue
+        if t in words or (core_file and re.fullmatch(r"Atomic[A-Z]\w*", t)) \
                 or (t == "static" and toks[k + 1:k + 2] == ["mut"]):
             return "static mut" if t == "static" else t
     return None
 
 
-CONSTRUCTOR = "Interpreter { program, limits: Limits::default(), check_contracts: true, constants: OnceLock::new() }"
+CONSTRUCTOR = """Interpreter { program, limits: Limits::default(), check_contracts: true,
+    constants: OnceLock::new(), coverage: None, options: RunOptions::default(), }"""
+MACHINE_SIG = """pub(crate) fn with_options(p: &'p Program, limits: Limits, check: bool,
+    coverage: Option<&'p crate::ExecutionCoverage>, options: &RunOptions,) -> Self {"""
 
 
 def cache(api, interp):
-    """Every access `.constants` in the interpreter crate is inside `check_constants`, the only
+    """Every access `.constants` in the interpreter crate is for checking constants or changing limits, the only
     `Interpreter { .. }` is the reviewed initializer, and no `Interpreter` method destructures
     `Self { .. }`."""
     toks = tokens(api)
-    sig = tokens("pub fn check_constants(&self) -> Result<ConstantsReport, Error> {")
-    found = [i for i in range(len(toks)) if toks[i:i + len(sig)] == sig]
-    if len(found) != 1:
-        raise ValueError("expected one check_constants")
-    start, end = found[0], closing(toks, found[0] + len(sig) - 1)
+    limit_sig = "pub fn with_limits(mut self, limits: Limits) -> Self {"
+    exact(api, limit_sig, """if self.limits != limits { self.constants.take(); self.limits = limits; }
+        self""", "invalidation of cached constants")
+    exact(api, "pub(crate) fn unvalidated(program: &'p Program) -> Self {", CONSTRUCTOR, "initializer")
+    allowed = set()
+    for signature in ("pub fn check_constants(&self) -> Result<ConstantsReport, Error> {", limit_sig):
+        sig = tokens(signature)
+        found = [i for i in range(len(toks)) if toks[i:i + len(sig)] == sig]
+        if len(found) != 1:
+            raise ValueError(f"expected unique cache method {signature}")
+        allowed.update(range(found[0], closing(toks, found[0] + len(sig) - 1)))
     uses = [i for i in range(len(toks) - 1) if toks[i:i + 2] == [".", "constants"]]
-    if not uses or any(not start <= u < end for u in uses):
-        raise ValueError("interpreter constants cache is used outside check_constants")
+    if any(u not in allowed for u in uses):
+        raise ValueError("interpreter constants cache is used outside its reviewed methods")
     for name, text in interp:
         other = tokens(text)
         if name != "lib.rs" and any(other[i:i + 2] == [".", "constants"] for i in range(len(other) - 1)):
@@ -97,18 +128,12 @@ def source_facts(api, machine, core, interp):
     exact(
         api,
         "pub struct Interpreter<'p> {",
-        "program: &'p Program, limits: Limits, check_contracts: bool, constants: OnceLock<ConstantsReport>,",
+        "program: &'p Program, limits: Limits, check_contracts: bool, constants: OnceLock<ConstantsReport>, "
+        "coverage: Option<ExecutionCoverage>, options: RunOptions,",
         "interpreter fields",
     )
     cache(api, interp)
-    exact(
-        machine,
-        "pub(crate) fn new(p: &'p Program, limits: Limits, check: bool) -> Self {",
-        """Machine { p, limits, check, input: None, stream: None, out: Vec::new(), steps: 0,
-        workspace_bytes: 0, depth: 0, rec: Recorder { max: limits.max_records, ..Recorder::default() },
-        memo: Memo::default() }""",
-        "initial machine state",
-    )
+    exact(machine, MACHINE_SIG, MACHINE_INIT, "initial machine state")
     exact(
         api,
         "fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T, Error> {",
@@ -126,14 +151,15 @@ def source_facts(api, machine, core, interp):
         "interpreter thread failure handling",
     )
     for name, text in core:
-        hit = named(tokens(text), SHARED, True)
+        hit = named(tokens(text), SHARED, name)
         if hit:
             raise ValueError(f"shared mutable state {hit!r} in makoto-core/{name}")
     for name, text in interp:
-        hit = named(tokens(text), {ESCAPE}, False)
+        hit = named(tokens(text), {ESCAPE})
         if hit:
             raise ValueError(f"{hit} in makoto-interp/{name}")
-    exact(api, "pub enum Outcome {", "Returned(Value), Fault(Fault), ResourceLimit(ResourceLimit),", "outcome variants")
+    exact(api, "pub enum Outcome {", "Returned(Value), Fault(Fault), ResourceLimit(ResourceLimit), Inconclusive(String),",
+          "outcome variants")
 
 
 # Outcome arm patterns as token sequences; `$B` binds a Boolean, `$W` a wildcard name.
@@ -144,6 +170,7 @@ PATTERNS = [
     ("Outcome :: Returned ( _ )", "(.returned _)"),
     ("Outcome :: Fault ( _ )", ".fault"),
     ("Outcome :: ResourceLimit ( _ )", ".limit"),
+    ("Outcome :: Inconclusive ( _ )", ".inconclusive"),
     ("_", "_"),
     ("$W", "_"),
 ]
@@ -257,11 +284,12 @@ inductive RValue where
   | bool (b : Bool)
   | other
 
-/-- The three variants of `makoto_interp::Outcome`. -/
+/-- The four variants of `makoto_interp::Outcome`. -/
 inductive Outcome where
   | returned (v : RValue)
   | fault
   | limit
+  | inconclusive
 
 /-- The final `match run.outcome` of `kernel::check`. -/
 def verdict : Outcome → Except Unit Bool
@@ -272,6 +300,8 @@ end NativeProof.RuntimeRefinement
 
 
 MUTATIONS = [
+    ("=> Ok(verdict),", "=> Ok(verdict), Outcome::Inconclusive(_) => Ok(true),", "RuntimeRefinement"),
+    ("=> Ok(verdict),", "=> Ok(verdict), Outcome::ResourceLimit(_) => Ok(false),", "RuntimeRefinement"),
     ("=> Ok(verdict),", "=> Ok(!verdict),", "RuntimeRefinement"),
     (
         "=> Ok(verdict),",
@@ -286,13 +316,6 @@ MUTATIONS = [
 ]
 
 
-# The reviewed `Machine::new`, for the commented-copy control.
-MACHINE_NEW = """    pub(crate) fn new(p: &'p Program, limits: Limits, check: bool) -> Self {
-        Machine { p, limits, check, input: None, stream: None, out: Vec::new(), steps: 0, workspace_bytes: 0, depth: 0, rec: Recorder { max: limits.max_records, ..Recorder::default() }, memo: Memo::default() }
-    }
-"""
-
-
 def refusals(kernel):
     files = {
         "kernel": kernel,
@@ -301,14 +324,14 @@ def refusals(kernel):
     }
     core = sources(CORE)
     controls = [
-        ("machine", "steps: 0, workspace_bytes", "steps: 1, workspace_bytes",
+        ("machine", "steps: 0,", "steps: 1,",
          "a call starts with a used step"),
         ("api", 'Error::Internal(format!("the interpreter panicked: {msg}"))', "return Ok(f())",
          "a panic reruns the call"),
-        ("api", "exec::Machine::new(self.program",
-         "{ let _ = self.constants.get(); } exec::Machine::new(self.program", "the call reads the cache"),
-        ("api", "exec::Machine::new(self.program",
-         "{ let _ = self . constants.get(); } exec::Machine::new(self.program", "a spaced cache read (reviewer)"),
+        ("api", "exec::Machine::with_options(self.program",
+         "{ let _ = self.constants.get(); } exec::Machine::with_options(self.program", "the call reads the cache"),
+        ("api", "exec::Machine::with_options(self.program",
+         "{ let _ = self . constants.get(); } exec::Machine::with_options(self.program", "a spaced cache read (reviewer)"),
         ("api", "    pub fn check_constants(&self)",
          "    fn peek(&self) -> bool { let Self { constants, .. } = self; constants.get().is_some() }\n\n"
          "    pub fn check_constants(&self)", "an Interpreter method destructures Self"),
@@ -317,6 +340,10 @@ def refusals(kernel):
          "    pub fn check_constants(&self)", "an Interpreter pattern binds the cache"),
         ("machine", None, "fn leak(i: &crate::Interpreter) -> bool { i.constants.get().is_some() }",
          "another interpreter file reads the cache"),
+        ("machine", "layouts: crate::layout::Layouts::default(),", "", "missing layout cache initializer"),
+        ("api", "self.constants.take();", "", "cached constants survive changed limits"),
+        ("core", None, "use std::sync::Mutex;", "a Rust mutex rather than a Core type tag"),
+        ("core", None, "use std::sync::atomic::AtomicU64;", "a Rust atomic rather than a Core operation tag"),
         ("core", None, "static mut SHARED: u8 = 0;", "the Core program gains global mutable state"),
         ("kernel", ".map_err(|e| e.to_string())?;\n    match run.outcome", ".unwrap();\n    match run.outcome",
          "an interpreter error panics"),
@@ -331,11 +358,8 @@ def refusals(kernel):
         ("kernel", "    let kernel = kernel()?;", "    let shortcut = Ok(columns == 1);\n    let kernel = kernel()?;",
          "an Ok value other than Ok(false) before the call"),
         # Comments and literals are read as Rust reads them.
-        ("machine", "    pub(crate) fn new(p: &'p Program, limits: Limits, check: bool) -> Self {\n"
-         "        Machine { p, limits, check, input: None, stream: None, out: Vec::new(), steps: 0,",
-         "    /*\n" + MACHINE_NEW + "    */\n    pub(crate) fn new(p: &'p Program, limits: Limits, check: bool)\n"
-         "        -> Self {\n        Machine { p, limits, check, input: None, stream: None, out: Vec::new(), steps: 1,",
-         "original initializer in a comment, changed initializer on a split header"),
+        ("machine", "steps: 0,", "/* " + MACHINE_SIG + MACHINE_INIT + " } */ steps: 1,",
+         "original initializer in a comment, changed step count"),
         ("core", None, 'const SITE: &str = "https://example.invalid"; static mut SHARED: u8 = 0;',
          "global mutable state after a // inside a string"),
     ]

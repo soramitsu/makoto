@@ -89,3 +89,35 @@ def generate(raw):
         template = template.replace("@" + tag + "_RESULT@", execution.candidate(expr))
     checks, report["controls"] = controls(raw)
     return template.replace("@CONTROLS@", checks), report
+
+
+def controls(raw):
+    words = struct.unpack("<280I", raw)
+    faults = [
+        ("fastRead", 68, 0, "true one 0 zero maint"),
+        ("slowRead", 120, 0, "false one 0 zero maint"),
+        ("fastSpill", 91, 0, "true one 0 zero maint"),
+        ("slowSpill", 140, 0, "false one 0 zero maint"),
+        ("restore", 209, 0, "false one 0 zero pay"),
+    ]
+    accepted = ".ret ⟨{ zero with m := 1, sl := 1, wl := 1 }, 1, 0⟩"
+    rejected = ".ret ⟨zero, 0, 1⟩"
+    changes = [
+        ("subtrahend", 77, words[77] ^ (1 << 16), "true one 0 zero maint", accepted, rejected),
+        ("ignoredBorrow", 78, 0x14000001, "true one 0 zero ⟨0,0,top,1,0,0,0,4⟩",
+         rejected, ".ret ⟨{ zero with m := 1, cl := top, wl := 1 }, 1, 0⟩"),
+        ("wrongWaiver", 156, words[156] ^ (1 << 16), "false one 0 zero maint",
+         accepted, ".ret ⟨{ zero with m := 1, sl := 1 }, 1, 0⟩"),
+        ("paymentOverflow", 188, words[188] ^ (1 << 24), "false one 0 full pay",
+         ".ret ⟨full, 0, 5⟩", ".ret ⟨{ zero with p := 1, ql := 1 }, 1, 0⟩"),
+    ]
+    for field, pc, row, after in [
+        ("w", 151, "maint", "sl := 1"),
+        ("s", 152, "maint", "wl := 1"),
+        ("c", 154, "{ maint with c := 1, w := 0 }", "sl := 1"),
+    ]:
+        initial = f"{{ zero with {field}h := top, {field}l := top }}"
+        changes.append((field + "Overflow", pc, words[pc] ^ (1 << 24),
+                        f"false one 0 {initial} {row}", f".ret ⟨{initial}, 0, 5⟩",
+                        f".ret ⟨{{ zero with m := 1, {after} }}, 1, 0⟩"))
+    return room_iteration.control_examples(words, faults, changes)

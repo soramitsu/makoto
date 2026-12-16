@@ -48,7 +48,7 @@ EDITS = {
 }
 
 
-def operation(text, word, base):
+def operation(text, word, base, count=COUNT):
     """Use LLVM's printed registers, including the SUBS destination."""
     if m := re.fullmatch(r"(sub|add)\s+sp,\s*sp,\s*#(?:0x80|128)", text):
         return ".enter128" if m[1] == "sub" else ".leave128"
@@ -56,25 +56,32 @@ def operation(text, word, base):
         return f".subs {int(m[1])} {int(m[2])} {int(m[3])}"
     if m := re.fullmatch(r"b\.hi\s+(0x[0-9a-f]+)", text):
         off = int(m[1], 16) - base
-        arm.require(0 <= off < 4 * COUNT and off % 4 == 0, "bad HI target")
+        arm.require(0 <= off < 4 * count and off % 4 == 0, "bad HI target")
         return f".higher {off // 4}"
     if m := re.fullmatch(r"cinc\s+x(\d+),\s*x(\d+),\s*hs", text):
         return f".incHs {int(m[1])} {int(m[2])}"
-    return compare_decode.instruction(text, word, base, COUNT)
+    return compare_decode.instruction(text, word, base, count)
 
 
-def disassemble(objdump, data, base, raw, log):
+def disassemble(objdump, data, base, raw, log, *, count=COUNT, parse=operation):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "image"
         path.write_bytes(data)
         listing = subprocess.check_output(
             [objdump, "--disassemble-symbols=" + arm.SYMBOL, "--print-imm-hex", path],
             text=True)
-    log.write_text(listing, encoding="utf-8")
+    # Keep repeated LLVM exports independent of the private scratch path.
+    log.write_text(listing.replace(str(path) + ":\tfile format", "image:\tfile format", 1),
+                   encoding="utf-8")
+    return parse_listing(listing, base, raw, count=count, parse=parse)
+
+
+def parse_listing(listing, base, raw, *, count=COUNT, parse=operation):
+    """Check offsets and every instruction before using even a retained listing."""
     labels = re.findall(rf"^\s*([0-9a-f]+) <{arm.SYMBOL}>:$", listing, re.MULTILINE)
     arm.require(len(labels) == 1 and int(labels[0], 16) == base, "LLVM symbol mismatch")
     rows = [line.strip() for line in listing.splitlines() if re.match(r"^\s*[0-9a-f]+:", line)]
-    arm.require(len(rows) == COUNT, "wrong LLVM row count")
+    arm.require(len(rows) == count, "wrong LLVM row count")
     terms = []
     for pc, line in enumerate(rows):
         m = compare_decode.ROW.fullmatch(line)
@@ -83,7 +90,7 @@ def disassemble(objdump, data, base, raw, log):
         data = struct.pack("<I", int(m[2], 16)) if len(m[2]) == 8 else bytes.fromhex(m[2])
         arm.require(raw[4 * pc:4 * pc + 4] == data, f"LLVM byte mismatch at {pc}")
         text = re.split(r"\s+(?:<|;|//)", m[3], 1)[0].strip()
-        terms.append(operation(text, int.from_bytes(data, "little"), base))
+        terms.append(parse(text, int.from_bytes(data, "little"), base, count))
     return terms
 
 

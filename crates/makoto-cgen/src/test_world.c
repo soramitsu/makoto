@@ -4,7 +4,7 @@
  * Scheduling itself is native and may differ from the interpreter. */
 static uint64_t mk_world_take(_Atomic uint64_t *cursor, uint64_t n, uint64_t len) {
     uint64_t start = (*cursor += n) - n;
-    if (start > len || n > len - start) abort();
+    if (start > len || n > len - start) exit(EXIT_FAILURE);
     return start;
 }
 
@@ -27,7 +27,7 @@ int64_t mk_test_os_steady_ms(void) {
 
 /* Keep actual scheduling, cancellation and permits on the native runtime.
  * Only the remaining delay belongs in its clock domain. */
-extern uint64_t mk_rt_now_ms(void);
+extern int64_t mk_os_steady_ms(void);
 extern int64_t mk_rt_park(uint64_t);
 extern int64_t mk_os_sleep_until(uint64_t);
 extern int64_t mk_os_sleep_ms(uint32_t);
@@ -37,7 +37,9 @@ static uint64_t mk_world_deadline(uint64_t deadline) {
     if (deadline == UINT64_MAX) return deadline;
     if (deadline <= elapsed) return 0;
     uint64_t remaining = deadline - elapsed;
-    uint64_t now = mk_rt_now_ms();
+    int64_t tick = mk_os_steady_ms();
+    if (tick < 0) exit(EXIT_FAILURE);
+    uint64_t now = (uint64_t)tick;
     return remaining >= UINT64_MAX - now ? UINT64_MAX - 1 : now + remaining;
 }
 
@@ -86,14 +88,23 @@ int64_t mk_test_os_arg(uint64_t index, uint8_t *out, uint64_t cap) {
     return (int64_t)arg.len;
 }
 
+/* Keep generated suites within the same external symbol set as other
+ * checked programs. Environment data is counted and can contain NUL. */
 static int mk_world_invalid(const uint8_t *name, uint64_t len) {
-    return !len || memchr(name, '=', len) || memchr(name, 0, len);
+    if (!len) return 1;
+    for (uint64_t i = 0; i < len; ++i) {
+        if (!name[i] || name[i] == '=') return 1;
+    }
+    return 0;
 }
 
 int64_t mk_test_os_env_get(const uint8_t *name, uint64_t len, uint8_t *out, uint64_t cap) {
     if (mk_world_invalid(name, len)) return -22;
     for (const mk_world_bytes *p = mk_world_env; p->ptr; p += 2) {
-        if (len != p->len || memcmp(name, p->ptr, len)) continue;
+        if (len != p->len) continue;
+        uint64_t i = 0;
+        while (i < len && name[i] == p->ptr[i]) ++i;
+        if (i != len) continue;
         uint64_t n = p[1].len < cap ? p[1].len : cap;
         if (n) memcpy(out, p[1].ptr, n);
         return (int64_t)p[1].len;
@@ -104,7 +115,10 @@ int64_t mk_test_os_env_get(const uint8_t *name, uint64_t len, uint8_t *out, uint
 int64_t mk_test_vec_env_copy(uint8_t *data, uint64_t cap, uint64_t *len) {
     uint64_t n = 0;
     for (const mk_world_bytes *p = mk_world_env; p->ptr; p += 2) {
-        if (mk_world_invalid(p->ptr, p->len) || memchr(p[1].ptr, 0, p[1].len)) return -22;
+        if (mk_world_invalid(p->ptr, p->len)) return -22;
+        for (uint64_t i = 0; i < p[1].len; ++i) {
+            if (!p[1].ptr[i]) return -22;
+        }
         n += p->len + p[1].len + 2;
     }
     if (n <= cap) {

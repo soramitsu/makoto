@@ -14,10 +14,11 @@ and creates a temporary Makoto 0.2 private binary. It includes
 `operator_profile` through `overlay`, the TOML reader and its proof module,
 and the callees needed by the overlay. `Bootstrap`, `PolicyIssue`, the
 admission and policy records and defaults, and the Edwards functions
-become private to the binary. The two private defaults and Edwards field
-type have distinct names to avoid conflicts. Calls to those definitions
-use local names. The `overlay` loop and the assignment and classification
-logic are unchanged.
+become private to the binary. The probe copies the Edwards group order
+and private specification predicates from the interface. The two defaults
+and Edwards field type have distinct names to avoid conflicts. Calls to
+those definitions use local names. The `overlay` loop and the assignment
+and classification logic are unchanged.
 
 The dependency library keeps the span type and UTF-8 validator with its
 two examples from `payload`. The seven BLS tests and seven Edwards tests
@@ -41,7 +42,7 @@ multiple unsupported policies, which must retain the first reported issue.
 
 ## Measured scope
 
-On Apple ARM64 the checked native binary replayed 5,115 of 5,115 obligations
+On Apple ARM64 the checked native binary replayed 5,216 of 5,216 obligations
 under `makoto-linear/4`, with Lean and elan hidden and no evidence cache.
 The 14 original test conditions passed at runtime. These conditions are
 outside that proof total. The comparison matched 545 source overlays in

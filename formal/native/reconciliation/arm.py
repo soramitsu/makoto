@@ -6,6 +6,7 @@ load. Memory is modelled by separate, aligned objects, not numerical addresses.
 Lean checks these candidate expressions by interpreting the actual words.
 """
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 import struct
 import sys
@@ -37,7 +38,12 @@ def linked(path):
 
 def frame_bytes(path):
     raw = linked(path)
-    n = {182: 112, 179: 128, 187: 112, 290: 112}.get(len(raw) // 4)
+    n = {182: 112, 179: 128, 187: 112, 290: 112, 280: 128, 299: 128}.get(len(raw) // 4)
+    # This pin supplies the caller's stack requirement only. The delta
+    # loop has its own register layout outside the instruction proofs.
+    if len(raw) == 354 * 4 and sha256(raw).hexdigest() == (
+            "61b09af387cde41e7e63abfae5aa5bdc12e86409abc4313c2f09a13fead815c2"):
+        n = 144
     require(n and struct.unpack_from("<I", raw)[0] == 0xd10003ff + 1024*n,
             "unrecognized batch stack frame")
     return n

@@ -22,13 +22,18 @@ on:
       - 'scripts/check-services-libraries.py'
       - 'scripts/echo_clients.py'
       - 'scripts/check-windows-release.py'
+      - 'scripts/check-windows-reviews.py'
+      - 'scripts/check-windows-services.py'
+      - 'scripts/windows-crypto/**'
       - 'examples/**'
       - 'libraries/checkout.py'
       - 'libraries/conformance/base64/**'
+      - 'libraries/conformance/itoa/**'
       - 'libraries/conformance/num_bigint/**'
       - 'libraries/studies/qualification.py'
       - 'libraries/studies/configuration/**'
       - 'libraries/studies/host-callers/**'
+      - 'libraries/studies/native-check/**'
       - 'libraries/test_checkout.py'
       - 'libraries/patches/**'
       - 'libraries/sources.toml'
@@ -67,7 +72,14 @@ jobs:
           for name in ("iroha_pasta", "zeroize", "getrandom", "tempfile", "iroha_observer_store",
                        "tungstenite", "sha1", "base64", "simdutf8", "norito", "sha2",
                        "toml", "iroha_config_base", "num_bigint", "iroha_primitives",
-                       "blst", "blake2", "curve25519_dalek", "iroha_config"):
+                       "blst", "blake2", "curve25519_dalek", "iroha_config",
+                       "iroha_version", "iroha_data_model", "iroha_sumeragi", "blake3",
+                       "bech32", "http", "httparse", "k256", "sm2", "sm3", "sm4", "iroha_p2p",
+                       "keccak", "sha3", "hex", "iroha_crypto", "argon2", "chacha20", "poly1305",
+                       "chacha20poly1305", "x25519_dalek", "module_lattice", "ml_kem", "ml_dsa", "soranet_pq",
+                       "iroha_model_base", "iroha_genesis", "ed25519_dalek", "iroha_torii_shared", "itoa",
+                       "iroha", "arrayvec", "ed25519", "subtle", "ctr", "polyval", "ghash",
+                       "hkdf", "hmac", "memchr"):
               checkout(root, name, pins[name], check=False)
           PY
       - name: Check pinned library exports and patch integrity offline
@@ -75,6 +87,8 @@ jobs:
           python3 -B libraries/test_checkout.py
           python3 -B -m unittest libraries.studies.configuration.test_check
           python3 -B libraries/studies/host-callers/test_report.py
+          python3 -B libraries/studies/host-callers/diagnostics/test_remaining.py
+          python3 -B libraries/studies/host-callers/diagnostics/test_transfer.py
       - name: Test registry resolution, source locks and generator replay
         run: |
           cargo test --release --locked -p kamotsu \
@@ -99,6 +113,8 @@ jobs:
           python3 -B scripts/check-contracts.py
       - name: Verify and reproduce pinned services library releases without Lean
         run: python3 -B scripts/check-services-libraries.py
+      - name: Check the standalone POLYVAL and GHASH trials
+        run: python3 -B libraries/studies/host-callers/check_field_hashes.py
       - name: Check the configuration interpreter budget
         run: bash libraries/studies/configuration/diagnostics.sh
 
@@ -182,6 +198,15 @@ jobs:
           lake env leanchecker Makoto.V2
           lake env leanchecker Makoto
           lake env lean -DwarningAsError=true audit/HostObservations.lean
+      - name: Check echo write schedules and complete connection histories
+        working-directory: formal/lean
+        run: |
+          export LEAN_PATH="$PWD"
+          for module in EchoTrace EchoHost EchoDelivery EchoRound; do
+            file="audit/NativeProof/$module"
+            lean -DwarningAsError=true -o "$file.olean" "$file.lean"
+            leanchecker "audit.NativeProof.$module"
+          done
       - name: Check the RS16 arithmetic model
         working-directory: libraries/studies/host-callers/rs16
         run: |
@@ -221,6 +246,7 @@ jobs:
       - name: Check the allocation guarantee and every failure in the store demo
         run: |
           cargo test --release --locked --offline -p makoto-front --lib -- kvstore_ tests_02::alloc_result
+          cargo test --release --locked --offline -p kamotsu --test services_reserve
           cargo test --release --locked --offline -p kamotsu --test services_acceptance -- kvstore_demo_
       - name: Replay both libraries and the linked store before installing Lean
         run: |
@@ -239,7 +265,9 @@ jobs:
           lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination
           lake env python3 -B audit/NativeProof/linked_library_coverage.py --release --prove-all \
             --text "$out/text.json" --collections "$out/collections.json" --kvstore "$out/kvstore.json" \
-            --kamotsu "$out/kamotsu" --report-controls --remaining "$out/remaining.tsv"
+            --kamotsu "$out/kamotsu" --report-controls --remaining "$out/remaining.tsv" \
+            --traces "$out/traces.json"
+          test -s "$out/traces.json"
           test -f "$out/remaining.tsv"
           test ! -s "$out/remaining.tsv"
       - name: Check proof mutations and invalid tables
@@ -284,7 +312,8 @@ jobs:
         run: |
           sudo apt-get install -y python3-cryptography
           cargo build --release --locked -p kamotsu
-          /usr/bin/python3 -B scripts/check-services-linux.py
+          cargo build --release --locked -p kamotsu --example echo_core
+          /usr/bin/python3 -B scripts/check-services-linux.py --observer target/release/examples/echo_core
       - *pinned_libraries
       - name: Verify pinned libraries and compare checked native execution
         run: |
@@ -298,6 +327,11 @@ jobs:
           /usr/bin/python3 -B libraries/studies/host-callers/check_primitives.py
       - name: Check field and digest trials under wide slice bounds
         run: /usr/bin/python3 -B libraries/studies/host-callers/fields/check.py --controls
+      - name: Check the BLAKE3 stream, carry proofs and reference outputs
+        if: matrix.runner == 'ubuntu-24.04'
+        run: /usr/bin/python3 -B libraries/studies/host-callers/diagnostics/blake3.py --controls
+      - name: Verify the pinned record readers and reject altered proof weights
+        run: /usr/bin/python3 -B libraries/studies/host-callers/check_records.py --controls
       - name: Check configuration trial assertions, example coverage and reader limits
         if: matrix.runner == 'ubuntu-24.04'
         env:
@@ -307,21 +341,23 @@ jobs:
           trial="$RUNNER_TEMP/configuration-trial"
           /usr/bin/python3 -B "$study/export.py" iroha_config "$trial"
           target/release/kamotsu --package "$trial/iroha_config" proof-coverage --report "$trial/coverage.json"
-          /usr/bin/python3 -B "$study/diagnostics/check.py" --config-regressions "$trial"
+          /usr/bin/python3 -B "$study/diagnostics/check.py" --config-regressions --open-goals "$trial/open.tsv" "$trial"
+          /usr/bin/python3 -B "$study/diagnostics/decimal.py" "$trial"
+          /usr/bin/python3 -B "$study/diagnostics/signed_residue.py" "$trial"
           /usr/bin/python3 -B "$study/operator/check.py" --kamotsu target/release/kamotsu "$trial"
       - name: Compare edited service proofs with fresh releases
         if: matrix.runner == 'ubuntu-24.04'
         run: /usr/bin/python3 -B scripts/check-services-cache.py
 
   windows-native-release:
-    strategy:
+    strategy: &windows_targets
       fail-fast: false
       matrix:
         include:
           - { runner: windows-2025, arch: x86_64 }
           - { runner: windows-11-arm, arch: aarch64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+    timeout-minutes: 150
     defaults:
       run:
         shell: pwsh
@@ -331,15 +367,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Confirm the native Windows host and install Rust
+      - &windows_rust
+        name: Confirm the native Windows host and install Rust
         run: |
           $expected = if ('${{ matrix.arch }}' -eq 'aarch64') { 'Arm64' } else { 'X64' }
           $actual = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
           if ($actual.ToString() -ne $expected) { throw "Expected $expected Windows, found $actual" }
           Write-Host "Native Windows host $actual"
           rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Test Windows manifests and proof archive bytes on the producer
+        run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
       # The checked instruction sequences and stack offsets depend on codegen.
-      - name: Select LLVM 20.1.8 for the Windows tests and proof inputs
+      - &windows_llvm
+        name: Select LLVM 20.1.8 for the Windows tests and proof inputs
         run: |
           if ('${{ matrix.arch }}' -eq 'aarch64') {
             $asset = 'LLVM-20.1.8-woa64.exe'
@@ -366,18 +406,41 @@ jobs:
             & "$bin/$tool" --version
             if ($LASTEXITCODE -ne 0) { throw "Cannot run $tool" }
           }
+      - name: Compare Windows declarations with the SDK and test native byte order
+        run: |
+          python -B formal/native/windows/sdk_abi.py --architecture ${{ matrix.arch }}
+          if ($LASTEXITCODE -ne 0) { throw "Windows SDK comparison failed" }
+          rustc --edition 2021 -O formal/native/windows/byte_order.rs -o "$env:RUNNER_TEMP/byte_order.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Cannot build byte order control" }
+          & "$env:RUNNER_TEMP/byte_order.exe"
       - run: cargo build --release --locked -p kamotsu -p makotoc
       - name: Run workspace unit tests on native Windows
         run: cargo unit --release
       - run: cargo test --release --locked -p makoto-cgen --lib both_windows_images_are_reproducible_and_restrict_imports -- --ignored
       - run: cargo test --release --locked -p makoto-cgen --lib windows_emitted_harness_dispatches_only_valid_selectors -- --ignored
+      - name: Check the freestanding Windows services ABI and link closure
+        run: cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
+      - name: Test Windows review policies with disposable keys
+        run: cargo test --release --locked -p kamotsu --test reviews windows_review -- --include-ignored
+      - name: Reject all four echo contract regressions
+        run: cargo test --release --locked -p kamotsu --test services_acceptance -- --exact echo_rejects_review_mutations
+      - run: cargo build --release --locked -p kamotsu --example echo_core
+      - name: Build, verify and reproduce Windows services releases
+        run: python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture ${{ matrix.arch }} --observer target/release/examples/echo_core.exe
       - run: cargo test --release --locked -p kamotsu --test generator --test test_coverage --test scalar_text_boundaries
       - name: Run the parallel-map package tests with native execution and coverage
         run: ./target/release/kamotsu.exe --package examples/parallel-map test --native --coverage
       - name: Compare the full parallel-map entry with its native executable
         run: cargo test --release --locked -p kamotsu --lib parallel_map_full_entry_matches_native -- --ignored
-      - name: Qualify the ten executable releases and reject changed evidence
-        run: python scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }} --proof-inputs target/windows-inputs
+      - name: Qualify all ten releases and execute every short pair input on Windows
+        run: python -B scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }} --proof-inputs target/windows-inputs --pair-statuses target/windows-pair.status
+      - name: Exercise Windows I/O failures on the verified executables
+        run: python -B formal/native/windows/native_io.py ${{ matrix.arch }} --inputs target/windows-inputs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: native-pair-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: target/windows-pair.status
+          if-no-files-found: error
       - name: Record all verified Windows inputs for attestation
         if: &trusted_windows_run >-
           github.repository == 'soramitsu/makoto' && github.ref == 'refs/heads/master' &&
@@ -388,6 +451,40 @@ jobs:
           name: windows-inputs-${{ matrix.arch }}-${{ github.run_attempt }}
           path: target/windows-inputs
           if-no-files-found: error
+
+  # Provider build tools run on separate hosts from the freestanding PE exports.
+  windows-crypto:
+    strategy: *windows_targets
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1-${{ matrix.arch }}-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *windows_rust
+      - *windows_llvm
+      - run: cargo build --release --locked -p kamotsu
+      - run: python -B scripts/windows-crypto/test_build.py
+      - name: Build the pinned static providers and stage the CRT
+        run: python -B scripts/windows-crypto/build.py --architecture ${{ matrix.arch }}
+      - name: Reproduce the provider objects and check the link inventory
+        run: |
+          python -B scripts/windows-crypto/stage.py --architecture ${{ matrix.arch }}
+          if ($LASTEXITCODE) { throw "Provider staging failed" }
+          python -B scripts/windows-crypto/stage.py --architecture ${{ matrix.arch }} --check
+          if ($LASTEXITCODE) { throw "Bridge reconstruction failed" }
+          "MAKOTO_WINDOWS_CRYPTO=$((Resolve-Path target/windows-crypto/${{ matrix.arch }}).Path)" >> $env:GITHUB_ENV
+      - name: Reject substituted providers and obsolete plan approvals
+        run: python -B scripts/windows-crypto/check-provider.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe
+      - name: Verify the static crypto release and known answers
+        run: python -B scripts/windows-crypto/check-crypto.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe
+      - name: Verify the TLS release and exercise local clients
+        run: python -B scripts/windows-crypto/check-tls.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe
 
   # Only this job can sign. It never checks out or executes repository code.
   windows-attest:
@@ -460,7 +557,7 @@ jobs:
           python -B formal/native/windows/refine.py "$ARCH" --mutations "${provenance[@]}" \
             --kamotsu target/debug/kamotsu --inputs target/windows-inputs \
             --output "target/windows-proofs/$ARCH"
-      - name: Compare every short input in the Core interpreter and compiled Lean model
+      - name: Check all ten Core entries and compare every short pair input with the compiled Lean model
         run: |
           python -B formal/native/windows/pair_sweep.py "${{ matrix.arch }}" target/windows-inputs/pair.exe \
             --core-runner target/debug/examples/windows_pair_audit \
@@ -523,10 +620,11 @@ jobs:
     needs: windows-schedules
     if: "!cancelled() && needs.windows-schedules.result == 'success'"
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -536,7 +634,22 @@ jobs:
           pattern: windows-proofs-*-${{ github.run_attempt }}-*
           path: target/windows-proofs
           merge-multiple: true
-      - name: Compare verified Core identities and observations across Windows targets
+      - name: Recheck the Windows exports and compare the linked proofs
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 -B formal/native/windows/compare_targets.py target/windows-proofs
+          if [[ "$GITHUB_REPOSITORY" == soramitsu/makoto && "$GITHUB_REF" == refs/heads/master ]]; then
+            provenance=(--run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --commit "$GITHUB_SHA")
+          else
+            provenance=(--unsigned)
+          fi
+          for arch in x86_64 aarch64; do
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --name "windows-inputs-$arch-$GITHUB_RUN_ATTEMPT" --dir "target/windows-inputs/$arch"
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --name "native-pair-$arch-$GITHUB_RUN_ATTEMPT" --dir "target/native-pair/$arch"
+            cmp "target/native-pair/$arch/windows-pair.status" "target/windows-proofs/$arch/pair.status"
+          done
+          python3 -B formal/native/windows/compare_targets.py target/windows-proofs \
+            --inputs target/windows-inputs "${provenance[@]}"
           cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status

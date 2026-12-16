@@ -1,0 +1,99 @@
+// std::fmt: `Writer`, which builds text into a `String` with fallible appends (01 §8.6,
+// D-176: no `format!`). Integers print as minimal base-10 ASCII with a leading `-` for
+// negatives (the `print_int` convention of 01 §6.4), hex is lower case, and fixed-point
+// decimals print an exact scaled integer (Q-13: no floats).
+//
+// Every append either extends the text by exactly the stated bytes or returns
+// `Err(AllocError {})` and leaves the text unchanged.
+//
+// Waiting on: F2c invariants and F3a `Vec` through `String` (L3, L4); F1c `u128` / `i128`
+// (L2, L10a; McCormick bounds are not needed: only division and remainder by constants,
+// L8); F1d `&str` arguments (L2).
+
+use utf8::utf8;
+use digits::dec_digits;
+use vec::seq_repeat;
+
+/// `-` then the digits of `|x|` for negative `x`, else the digits of `x`.
+pub spec fn signed_digits(x: int) -> Seq<u8> {
+    if x < 0 { Seq::empty().push(45u8).concat(dec_digits(-x)) } else { dec_digits(x) }
+}
+
+/// One lower-case hex digit.
+pub spec fn hex_digit(d: int) -> u8 {
+    if d < 10 { (48 + d) as u8 } else { (87 + d) as u8 }
+}
+
+/// The minimal lower-case hex digits of `x >= 0`, most significant first (`0` is `"0"`).
+pub spec fn hex_min(x: int) -> Seq<u8>
+    requires x >= 0
+    decreases x
+{
+    if x < 16 { Seq::empty().push(hex_digit(x)) } else { hex_min(x / 16).push(hex_digit(x % 16)) }
+}
+
+/// `hex_min(x)` left padded with `0` to at least `width` digits.
+pub spec fn hex_digits(x: int, width: int) -> Seq<u8>
+    requires x >= 0
+{
+    let h = hex_min(x);
+    if h.len() >= width { h } else { seq_repeat(48u8, width - h.len()).concat(h) }
+}
+
+/// `x / 10^scale` written with exactly `scale` fractional digits: `-12.05` for
+/// `(-1205, 2)`, `0.07` for `(7, 2)`, `12` for `(12, 0)`.
+pub spec fn fixed_digits(x: int, scale: int) -> Seq<u8>
+    requires scale >= 0
+{
+    let m = if x < 0 { -x } else { x };
+    let p = pow10(scale);
+    let sign = if x < 0 { Seq::empty().push(45u8) } else { Seq::empty() };
+    if scale == 0 {
+        sign.concat(dec_digits(m))
+    } else {
+        sign.concat(dec_digits(m / p)).push(46u8).concat(padded_digits(m % p, scale))
+    }
+}
+
+pub spec fn pow10(n: int) -> int
+    requires n >= 0
+    decreases n
+{
+    if n == 0 { 1 } else { 10 * pow10(n - 1) }
+}
+
+/// The digits of `x` left padded with `0` to exactly `width` (requires `x < 10^width`).
+pub spec fn padded_digits(x: int, width: int) -> Seq<u8>
+    requires x >= 0 && width >= 0
+    decreases width
+{
+    if width == 0 { Seq::empty() } else { padded_digits(x / 10, width - 1).push((48 + x % 10) as u8) }
+}
+
+pub struct Writer {
+    text: String,
+}
+
+// `String` and `&str` example values are written by their views (see string.spec.mkt).
+example Writer::new() == b"";
+example Writer::new() != b"0";
+example Writer::try_with_capacity(8) == Ok(b"");
+example Writer::try_with_capacity(8) != Ok(b"0");
+example Writer::try_str(b"a" => b"ab", b"b") == Ok(());
+example Writer::try_str(b"a" => b"a", b"b") != Ok(());
+example Writer::try_bytes(b"a" => b"ab", b"b") == Ok(());
+example Writer::try_bytes(b"a" => b"ba", b"b") != Ok(());
+example Writer::try_u64(b"" => b"1844", 1844) == Ok(());
+example Writer::try_u64(b"" => b"184", 1844) != Ok(());
+example Writer::try_i64(b"" => b"-5", -5) == Ok(());
+example Writer::try_i64(b"" => b"5", -5) != Ok(());
+example Writer::try_u128(b"" => b"340282366920938463463374607431768211455", 340282366920938463463374607431768211455) == Ok(());
+example Writer::try_u128(b"" => b"0", 1) != Ok(());
+example Writer::try_i128(b"" => b"-170141183460469231731687303715884105728", -170141183460469231731687303715884105728) == Ok(());
+example Writer::try_i128(b"" => b"1", -1) != Ok(());
+example Writer::try_hex_u64(b"" => b"00ff", 255, 4) == Ok(());
+example Writer::try_hex_u64(b"" => b"ff", 255, 4) != Ok(());
+example Writer::try_fixed(b"" => b"-12.05", -1205, 2) == Ok(());
+example Writer::try_fixed(b"" => b"0.7", 7, 2) != Ok(());
+example Writer::finish(b"ab") == b"ab";
+example Writer::finish(b"ab") != b"a";

@@ -1,0 +1,79 @@
+// std::net: TCP and TLS client streams over the `net` host operations (01 §6.4, §8.11).
+//
+// `TcpListener`, `TcpStream` and `TlsStream` are linear: each is consumed by `close` on
+// every path (`E0665`, 09 S2-25). A TLS upgrade consumes the TCP stream because a failed
+// handshake closes the socket (01 §6.4). There is no TLS server (D-183). Deadlines are
+// absolute steady milliseconds (`time::Deadline`), `u64::MAX` for none. A blocking call
+// suspends only the calling task (D-186). Received bytes are arbitrary (H3): contracts
+// state the window and the count, never the content (09 S2-16).
+//
+// Waiting on: F4b TCP, F4c TLS (L4, L6, L10b), F4d Linux runtime (L10b); `#[linear]` and
+// E0665 (L4); F1a `Result` (L2).
+
+use io::os_code;
+use time::Deadline;
+
+#[linear]
+pub struct TcpListener {
+    h: i64,
+} invariant |l| l.h >= 1
+
+#[linear]
+pub struct TcpStream {
+    h: i64,
+} invariant |s| s.h >= 1
+
+#[linear]
+pub struct TlsStream {
+    h: i64,
+} invariant |s| s.h >= 1
+
+/// How `shutdown` closes a direction (01 §8.11: 0 read, 1 write, 2 both).
+pub enum Shutdown {
+    Read,
+    Write,
+    Both,
+}
+
+// Host outcomes are inputs: positive examples state an admitted outcome, negative ones an
+// outcome outside the contract. A stream value is written by its handle.
+example TcpListener::bind(b"127.0.0.1", 0, 16) == Ok(TcpListener { h: 5 });
+example TcpListener::bind(b"127.0.0.1", 0, 16) != Err(0);
+example TcpListener::accept(TcpListener { h: 5 }, Deadline::never()) == Err(-110);
+example TcpListener::accept(TcpListener { h: 5 }, Deadline::never()) != Err(-4096);
+example TcpListener::local_port(TcpListener { h: 5 }) == Ok(8080);
+example TcpListener::local_port(TcpListener { h: 5 }) != Ok(0);
+example TcpListener::close(TcpListener { h: 5 }) == Ok(());
+example TcpListener::close(TcpListener { h: 5 }) != Err(0);
+example TcpStream::connect(b"localhost", 80, 1000) == Err(-61);
+example TcpStream::connect(b"localhost", 80, 1000) != Err(0);
+example TcpStream::upgrade_tls_pinned(TcpStream { h: 6 }, b"h", b"x") == Ok(TlsStream { h: 6 });
+example TcpStream::upgrade_tls_pinned(TcpStream { h: 6 }, b"h", b"x") != Err(0);
+example TcpStream::upgrade_tls_verified(TcpStream { h: 6 }, b"h", b"x") == Err(-1);
+example TcpStream::upgrade_tls_verified(TcpStream { h: 6 }, b"h", b"x") != Err(1);
+example TcpStream::upgrade_tls_client(TcpStream { h: 6 }, b"h", b"", b"", b"", b"", Deadline::never()) == Ok(TlsStream { h: 6 });
+example TcpStream::upgrade_tls_client(TcpStream { h: 6 }, b"h", b"", b"", b"", b"", Deadline::never()) != Err(0);
+example TcpStream::recv(TcpStream { h: 6 }, [0u8; 2] => [9u8, 0u8], 0, 1, Deadline::never()) == Ok(1);
+example TcpStream::recv(TcpStream { h: 6 }, [0u8; 2] => [9u8, 9u8], 0, 1, Deadline::never()) != Ok(1);
+example TcpStream::send(TcpStream { h: 6 }, b"ab", 0, 2, Deadline::never()) == Ok(1);
+example TcpStream::send(TcpStream { h: 6 }, b"ab", 0, 2, Deadline::never()) != Ok(3);
+example TcpStream::send_all(TcpStream { h: 6 }, b"ab", Deadline::never()) == Ok(());
+example TcpStream::send_all(TcpStream { h: 6 }, b"ab", Deadline::never()) != Err(0);
+example TcpStream::shutdown(TcpStream { h: 6 }, Shutdown::Write) == Ok(());
+example TcpStream::shutdown(TcpStream { h: 6 }, Shutdown::Write) != Err(0);
+example TcpStream::close(TcpStream { h: 6 }) == Ok(());
+example TcpStream::close(TcpStream { h: 6 }) != Err(0);
+example TlsStream::peer_der(TlsStream { h: 6 }, [0u8; 2] => [48u8, 0u8]) == Ok(1);
+example TlsStream::peer_der(TlsStream { h: 6 }, [0u8; 2] => [48u8, 0u8]) != Ok(0);
+example TlsStream::alpn(TlsStream { h: 6 }, [0u8; 2] => [104u8, 50u8]) == Ok(2);
+example TlsStream::alpn(TlsStream { h: 6 }, [0u8; 2] => [104u8, 50u8]) != Ok(3);
+example TlsStream::recv(TlsStream { h: 6 }, [0u8; 1] => [0u8], 0, 1, Deadline::never()) == Ok(0);
+example TlsStream::recv(TlsStream { h: 6 }, [0u8; 1] => [0u8], 0, 1, Deadline::never()) != Ok(2);
+example TlsStream::send(TlsStream { h: 6 }, b"a", 0, 1, Deadline::never()) == Ok(1);
+example TlsStream::send(TlsStream { h: 6 }, b"a", 0, 1, Deadline::never()) != Ok(2);
+example TlsStream::send_all(TlsStream { h: 6 }, b"a", Deadline::never()) == Ok(());
+example TlsStream::send_all(TlsStream { h: 6 }, b"a", Deadline::never()) != Err(0);
+example TlsStream::shutdown(TlsStream { h: 6 }, Shutdown::Both) == Ok(());
+example TlsStream::shutdown(TlsStream { h: 6 }, Shutdown::Both) != Err(0);
+example TlsStream::close(TlsStream { h: 6 }) == Ok(());
+example TlsStream::close(TlsStream { h: 6 }) != Err(0);

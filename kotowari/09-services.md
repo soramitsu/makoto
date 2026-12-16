@@ -22,14 +22,14 @@ story is not sound is refused by the compiler, never accepted with weaker checki
 | Effects | `alloc fs net time rand env thread`; the reclassified host table and the new `net` operations of ch. 01 §8.11; `print_bytes`, `eprint_bytes` |
 | Concurrency | stackful tasks (`spawn`, `join`, `detach`, `cancel`, `park`, `unpark`); closure-scoped `Mutex`; sequentially consistent integer atomics |
 | Library | `std` (prelude types, traits, `String`, collections, `fmt` builder, `utf8`, `task`, `sync`, `time`, `env`, `fs`, `net` wrappers), carried by the toolchain and verified with each program |
-| Targets | host effects on `arm64-apple-macos`, `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` |
+| Targets | host effects on `arm64-apple-macos`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` and the [Windows services subset](../docs/windows-services.md) on `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` |
 
 Excluded, each refused with a `not supported in 0.2: <feature>` diagnostic that names the
 feature (D-199): `dyn Trait`, `async`/`await`, returned or stored references, lifetimes,
 raw pointers, `trusted fn`, `extern fn`, floating point, `char`, `isize`, macros (including
 `format!` and derive macros beyond `Copy`, `Clone` and `Eq`), user `Drop` impls, associated
 types and constants, blanket impls, specialisation, mutable statics, borrowing scoped tasks,
-relaxed atomics, TLS servers, parameterised capabilities, host effects on Windows, generic or
+relaxed atomics, TLS servers, parameterised capabilities, generic or
 effectful C exports, mutual recursion, nested modules, build scripts and independently
 compiled libraries.
 
@@ -179,9 +179,14 @@ reordered and premature output. Run `cargo test --locked --offline -p kamotsu
 through EOF once the full server builds. In the [Lean trace model](../formal/lean/audit/NativeProof/EchoTrace.lean),
 `sent_prefix` holds after every event, `exact_echo` gives the complete ordered
 output at clean EOF and `segmentation` shows that chunk boundaries do not
-affect it. The proof in row 7 remains open. The current host contracts bound
-returned counts, and a source proof must still relate every connection's
-calls to its history.
+affect it. The [send loop](../formal/lean/audit/NativeProof/EchoDelivery.lean)
+checks each write window against the acknowledged offset. The
+[connection model](../formal/lean/audit/NativeProof/EchoRound.lean) proves
+the prefix and draining properties across finite receive rounds, including
+interrupted writes. The [Core audit](../formal/lean/audit/NativeProof/echo_delivery.py)
+matches the released send loop and exercises concrete receive schedules.
+Row 7 still needs a general proof relating every execution of the compiled
+handler and its host calls to the model.
 
 Gate-level tests, in addition to ch. 06 §4:
 
@@ -322,6 +327,8 @@ replays the conformance corpus of D-198.
 - Crypto host operations are uninterpreted. The Makoto crypto libraries remain development
   implementations until their timing behaviour, memory wiping and test vectors are
   qualified.
-- No TLS server and no host effects on Windows. Tasks do not migrate between workers.
+- No TLS server. Windows client TLS and crypto require the
+  [static provider](../docs/windows-services.md#static-tls-and-cryptography).
+  Tasks do not migrate between workers.
 - Performance parity for crypto kernels (P3) depends on back-end instruction kernels (ch. 05
   §7.3) and is the gate most likely to fail.

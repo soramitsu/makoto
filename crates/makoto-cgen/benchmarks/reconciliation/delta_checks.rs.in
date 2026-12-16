@@ -1,0 +1,119 @@
+// Compile against the original checked u128 loop and the released Makoto object.
+#[allow(dead_code)]
+mod corpus {
+    include!("selfcheck.rs");
+
+    const MAX: u64 = u64::MAX;
+    const CASES: &[(Sums, u8, usize, u8)] = include!("cases.rs");
+
+    fn ledger(pattern: u8, n: usize, code: u8) -> ffi::Columns {
+        let mut rng = Rng(1);
+        let mut cols = ffi::Columns::default();
+        // Offset every slice by one. Invalid sentinels bracket the supplied range.
+        let guard = rng.maintenance(1, 0);
+        push_row(&mut cols, &guard);
+        cols.kind[0] = 255;
+        let len = n + if code == 0 { 0 } else { 3 };
+        for i in 0..len {
+            let row = match pattern {
+                0 => match i % 4 {
+                    0 => rng.maintenance(MAX, MAX),
+                    1 => rng.payment(MAX, MAX),
+                    2 => rng.maintenance(MAX, 0),
+                    _ => rng.maintenance(MAX, MAX / 2),
+                },
+                1 => rng.maintenance(MAX, 0),
+                2 => rng.payment(MAX, MAX),
+                _ => unreachable!(),
+            };
+            push_row(&mut cols, &row);
+        }
+        push_row(&mut cols, &guard);
+        cols.kind[len + 1] = 255;
+        if code != 0 {
+            let j = n + 1;
+            // Distinguish amount priority from flags and malformed kinds.
+            cols.kind[j] = if code == 6 || code == 1 { 255 } else if code == 3 { 1 } else { 0 };
+            cols.flags[j] = if code == 3 { 11 } else { 4 };
+            cols.scheduled[j] = MAX;
+            cols.collected[j] = MAX;
+            cols.waived[j] = u64::from(code == 1);
+            cols.count[j] = u64::from(code == 2 || code == 3);
+            cols.assessed_count[j] = 1;
+            cols.assessed_fee[j] = 0;
+        }
+        cols
+    }
+
+    fn emit(id: usize, step: &str, got: &ffi::Outcome, t: Sums) {
+        println!("{id},{step},{},{},{},{},{},{},{},{},{}",
+            got.accepted, got.code, t.0, t.1, t.2, t.3, t.4, t.5, t.6);
+    }
+
+    fn exercise(id: usize, seed: Sums, pattern: u8, n: usize, code: u8) {
+        let c = ledger(pattern, n, code);
+        let end = c.kind.len() - 1;
+        let last = 1 + n;
+        let cut = 1 + n.min(2);
+        let mut records = [mk_totals(&seed); 4];
+        let mut oracle = [seed; 4];
+        // Two disjoint accumulators between untouched records. Keep the actual
+        // output bytes across calls, including when retrying the refused row.
+        let mut call = |step: &str, lane: usize, lo: usize, hi: usize| {
+            let (accepted, status) = ref_record(&mut oracle[lane], &c, lo, hi);
+            let got = ffi::record_batch(&mut records[lane], &c, lo, hi);
+            assert_eq!((got.accepted, got.code), (accepted as u64, status), "{id}/{step}");
+            assert_eq!(records.map(|t| mk_sums(&t)), oracle, "{id}/{step}");
+            emit(id, step, &got, mk_sums(&records[lane]));
+        };
+        call("head", 1, 1, cut);
+        call("whole", 2, 1, end);
+        call("empty", 1, cut, cut);
+        call("tail", 1, cut, end);
+        if code != 0 {
+            call("retry", 1, last, last + 1);
+            if code != 4 && code != 5 {
+                call("resume", 2, last + 1, end);
+                call("resume_split", 1, last + 1, end);
+            }
+        }
+        assert_eq!(records[1], records[2]);
+        let original = ledger(pattern, n, code);
+        assert!(original.kind == c.kind && original.scheduled == c.scheduled
+            && original.collected == c.collected && original.waived == c.waived
+            && original.count == c.count && original.assessed_count == c.assessed_count
+            && original.assessed_fee == c.assessed_fee && original.flags == c.flags);
+    }
+
+    fn shapes() {
+        let mut rng = Rng(1);
+        let row = rng.maintenance(MAX, MAX);
+        let mut c = ffi::Columns::default();
+        for _ in 0..65_536 {
+            push_row(&mut c, &row);
+        }
+        let seed = CASES[0].0;
+        let mut t = mk_totals(&seed);
+        // Bypass the Rust guard so all nine refusals reach the C entry point.
+        for i in 0..=8 {
+            let len = |j| if i == 8 { 65_536 } else if i == j { 3 } else { 4 };
+            let got = ffi::record_raw(&mut t, &c.kind[..len(0)], &c.scheduled[..len(1)],
+                &c.collected[..len(2)], &c.waived[..len(3)], &c.count[..len(4)],
+                &c.assessed_count[..len(5)], &c.assessed_fee[..len(6)], &c.flags[..len(7)]);
+            assert_eq!((got.accepted, got.code, mk_sums(&t)), (0, 7, seed));
+            emit(CASES.len() + i, "shape", &got, mk_sums(&t));
+        }
+    }
+
+    pub fn verify() {
+        println!("case,step,accepted,code,maintenance,scheduled,collected,waived,payments,qualifying,fees");
+        for (id, &(seed, pattern, n, code)) in CASES.iter().enumerate() {
+            exercise(id, seed, pattern, n, code);
+        }
+        shapes();
+    }
+}
+
+fn main() {
+    corpus::verify();
+}

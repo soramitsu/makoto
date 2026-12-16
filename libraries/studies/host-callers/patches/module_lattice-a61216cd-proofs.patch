@@ -1,0 +1,140 @@
+diff --git a/src/polynomial_encoding.mkt b/src/polynomial_encoding.mkt
+index f38fd5f..d9cb932 100644
+--- a/src/polynomial_encoding.mkt
++++ b/src/polynomial_encoding.mkt
+@@ -1,4 +1,6 @@
+-fn fits(offset: usize, width: u8, capacity: usize) -> bool {
++fn fits(offset: usize, width: u8, capacity: usize) -> bool
++    ensures result == (1 <= width <= 16 && offset + 32 * width <= capacity)
++{
+     width > 0 && width <= 16 && offset <= capacity && 32 * width as usize <= capacity - offset
+ }
+
+@@ -14,14 +16,18 @@ pub fn encode(values: &[u16; 256], width: u8, out: &mut [u8], offset: usize) ->
+         all |= values[i];
+         i += 1;
+     }
+-    if all as u32 >= (1u32 << (width as u32)) {
++    if all > (u16::MAX >> (16 - width as u32)) {
+         return false;
+     }
+     let mut bits: u32 = 0;
+     let mut buffer: u32 = 0;
+-    let mut pos = offset;
++    // Stage a complete block before committing any bytes to the caller.
++    let mut packed = [0u8; 512];
++    let length = 32 * width as usize;
++    let mut pos: usize = 0;
+     i = 0;
+     while i < 256
++        invariant bits < 8
+         decreases 256 - i
+     {
+         buffer |= (values[i] as u32) << bits;
+@@ -30,13 +36,26 @@ pub fn encode(values: &[u16; 256], width: u8, out: &mut [u8], offset: usize) ->
+         while bits >= 8
+             decreases bits
+         {
+-            out[pos] = (buffer & 255) as u8;
++            if pos >= length {
++                return false;
++            }
++            packed[pos] = (buffer & 255) as u8;
+             pos += 1;
+             buffer >>= 8;
+             bits -= 8;
+         }
+         i += 1;
+     }
++    if pos != length || bits != 0 {
++        return false;
++    }
++    i = 0;
++    while i < length
++        decreases length - i
++    {
++        out[offset + i] = packed[i];
++        i += 1;
++    }
+     true
+ }
+
+@@ -45,29 +64,37 @@ pub fn decode(data: &[u8], offset: usize, width: u8, out: &mut [u16; 256]) -> bo
+         return false;
+     }
+     let count = width as u32;
+-    let mask = (1u32 << count) - 1;
++    let mask = u16::MAX >> (16 - count);
++    let mut unpacked = [0u16; 256];
++    let end = offset + 32 * width as usize;
+     let mut bits: u32 = 0;
+     let mut buffer: u32 = 0;
+     let mut pos = offset;
+     let mut i: usize = 0;
+     while i < 256
++        invariant bits < 8
+         decreases 256 - i
+     {
+-        if bits < count {
+-            buffer |= (data[pos] as u32) << bits;
+-            pos += 1;
+-            bits += 8;
+-        }
+-        if bits < count {
++        while bits < count
++            invariant bits < count + 8
++            decreases count - bits
++        {
++            if pos >= end {
++                return false;
++            }
+             buffer |= (data[pos] as u32) << bits;
+             pos += 1;
+             bits += 8;
+         }
+-        out[i] = (buffer & mask) as u16;
++        unpacked[i] = (buffer as% u16) & mask;
+         buffer >>= count;
+         bits -= count;
+         i += 1;
+     }
++    if pos != end || bits != 0 {
++        return false;
++    }
++    out = unpacked;
+     true
+ }
+
+diff --git a/src/polynomial_encoding.spec.mkt b/src/polynomial_encoding.spec.mkt
+index 1c56a0d..ed6717b 100644
+--- a/src/polynomial_encoding.spec.mkt
++++ b/src/polynomial_encoding.spec.mkt
+@@ -1,12 +1,25 @@
+ /// Pack 256 coefficients into 32*width little-endian bytes at the given
+ /// offset. Widths 1..16 are supported. Reject oversized coefficients and
+ /// short buffers before writing anything.
+-pub fn encode(values: &[u16; 256], width: u8, out: &mut [u8], offset: usize) -> bool;
++pub fn encode(values: &[u16; 256], width: u8, out: &mut [u8], offset: usize) -> bool
++    ensures result ==> 1 <= width <= 16 && offset + 32 * width <= out.len()
++    ensures !result ==> out == old(out);
+
+ /// Unpack 256 unreduced values. A public-key reader can validate each
+ /// 12-bit coefficient against its field modulus before admitting the key.
+-pub fn decode(data: &[u8], offset: usize, width: u8, out: &mut [u16; 256]) -> bool;
++pub fn decode(data: &[u8], offset: usize, width: u8, out: &mut [u16; 256]) -> bool
++    ensures result ==> 1 <= width <= 16 && offset + 32 * width <= data.len()
++    ensures !result ==> out == old(out);
+
+ /// FIPS 203 ByteDecode at d=12 into the field of order 3329. This field
+ /// operation reduces all 12-bit representatives, including 3329 through 4095.
+-pub fn decode12_mod_q(data: &[u8], offset: usize, out: &mut [u16; 256]) -> bool;
++pub fn decode12_mod_q(data: &[u8], offset: usize, out: &mut [u16; 256]) -> bool
++    ensures result ==> offset + 384 <= data.len()
++    ensures !result ==> out == old(out);
++
++example encode([0u16; 256], 1, [7u8; 32] => [0u8; 32], 0) == true;
++example encode([1u16; 256], 1, [7u8; 31] => [7u8; 31], 0) != true;
++example decode([255u8; 32], 0, 1, [0u16; 256] => [1u16; 256]) == true;
++example decode([255u8; 32], 1, 1, [7u16; 256] => [7u16; 256]) != true;
++example decode12_mod_q([255u8; 384], 0, [0u16; 256] => [766u16; 256]) == true;
++example decode12_mod_q([255u8; 383], 0, [7u16; 256] => [7u16; 256]) != true;

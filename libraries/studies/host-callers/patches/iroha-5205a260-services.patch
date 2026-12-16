@@ -1,43 +1,43 @@
 diff --git a/Kamotsu.toml b/Kamotsu.toml
-index 97d1066b740fbef6604c2e06bf7bea60ba68c07d..5ee19331e795b114b50d96ed5930d88c490dd207 100644
+index 97d1066..5ee1933 100644
 --- a/Kamotsu.toml
 +++ b/Kamotsu.toml
 @@ -4,13 +4,17 @@ version = "0.1.0"
  edition = "2027"
- 
+
  [toolchain]
 -makoto = "0.1.0"
 +makoto = "0.2.0"
 +proof_profile = "makoto-linear/4"
- 
+
  [library]
  modules = ["torii_http", "definition_query", "parameters_query", "query_envelope", "asset_query", "state_rows_query", "authority_query"]
- 
+
  [capabilities]
  io = true
 +net = true
 +rand = true
 +time = true
- 
+
  [dependencies]
  httparse = { path = "../httparse" }
 diff --git a/README.md b/README.md
-index f42e6d0c317255fc9dffc550fc5eab6364aaa565..46bc52897eedcf93d7bc8639147d7245deda9660 100644
+index f42e6d0..46bc528 100644
 --- a/README.md
 +++ b/README.md
 @@ -4,7 +4,9 @@ The `iroha` Kamotsu library implements bounded Torii ledger reads used by the na
- 
+
  ## Use
- 
+
 -Populate the sibling packages pinned in the Makoto library catalog and add `iroha = { path = "../iroha" }` to the consuming application's `[dependencies]`. Declare `io = true` under `[capabilities]`.
 +Populate the sibling packages pinned in the Makoto library catalog and add `iroha = { path = "../iroha" }` to the consuming application's `[dependencies]`. Use Makoto 0.2 with `io`, `net`, `rand` and `time` enabled under `[capabilities]`. The capability ceiling includes the entire dependency closure. The HTTP functions use `net` and `time`, and the WebSocket operations also use `rand`. Only `state_rows_query::fetch_batch` needs `io` for its 64 KiB scratch buffer.
 +
 +HTTP request writes and response reads share one absolute deadline 120 seconds after connection and any TLS handshake. Short reads and writes use the same deadline.
- 
+
  `torii_http::get` takes an origin, an origin-relative request target, optional caller-signed account request headers, and the caller's destination buffer. Pass the used byte length alongside each input. Header lines must use the `X-Iroha-` namespace and end with CRLF. An empty set of headers performs an unsigned request. Signed requests require HTTPS or a literal local endpoint at `127.0.0.1` or `[::1]`.
- 
+
 diff --git a/conformance/authority_driver.mkt b/conformance/authority_driver.mkt
-index 34384200c6a32a70d610d2f6ef93951fd82249e9..ae89872853c89f824d9dd653606bfa47b0fd78c0 100644
+index 3438420..ae89872 100644
 --- a/conformance/authority_driver.mkt
 +++ b/conformance/authority_driver.mkt
 @@ -1,5 +1,6 @@
@@ -61,7 +61,7 @@ index 34384200c6a32a70d610d2f6ef93951fd82249e9..ae89872853c89f824d9dd653606bfa47
 @@ -27,12 +29,13 @@ fn read(name: &[u8], out: &mut [u8]) -> Option<usize>
      if closed != 0 || eof != 0 || !ok { None } else { Some(at) }
  }
- 
+
 -fn run(roles:bool,idx:u8,key:[u8;32],signed:&[u8],response:&[u8],expected:&[u8],known:bool,complete:bool)->bool uses io {
 +fn run(roles:bool,idx:u8,key:[u8;32],signed:&[u8],response:&[u8],expected:&[u8],known:bool,complete:bool)->bool uses fs {
   let mut target=[0u8;452]; let mut actual=[0u8;452];
@@ -90,17 +90,17 @@ index 34384200c6a32a70d610d2f6ef93951fd82249e9..ae89872853c89f824d9dd653606bfa47
   let file_key=b"key";
   let file_direct_signed=b"direct.signed";
 diff --git a/conformance/block_stream/Kamotsu.toml b/conformance/block_stream/Kamotsu.toml
-index 572d8e9f7373152c74184782d40d23293ecd0dfd..39077f97b998c93b5b19cb28a6d2218140188880 100644
+index 572d8e9..39077f9 100644
 --- a/conformance/block_stream/Kamotsu.toml
 +++ b/conformance/block_stream/Kamotsu.toml
 @@ -4,10 +4,16 @@ version = "0.1.0"
  edition = "2027"
- 
+
  [toolchain]
 -makoto = "0.1.0"
 +makoto = "0.2.0"
 +proof_profile = "makoto-linear/4"
- 
+
  [capabilities]
  io = true
 +net = true
@@ -108,16 +108,16 @@ index 572d8e9f7373152c74184782d40d23293ecd0dfd..39077f97b998c93b5b19cb28a6d22181
 +time = true
 +env = true
 +fs = true
- 
+
  [dependencies]
  iroha = { path = "../.." }
 diff --git a/conformance/block_stream/src/main.mkt b/conformance/block_stream/src/main.mkt
-index b944339210124784f04510577d5a5c6650ba3ba4..74cb16f09c67d3bb69e66629d74ad25e06accc8a 100644
+index b944339..74cb16f 100644
 --- a/conformance/block_stream/src/main.mkt
 +++ b/conformance/block_stream/src/main.mkt
 @@ -17,7 +17,7 @@ fn matches(wire: &[u8], got: torii_http::StreamReply, expected: &[u8]) -> bool {
  }
- 
+
  fn session_case(mode: u8, address: &[u8], used: usize, first: u64, wire: &mut [u8]) -> u8
 -    uses io
 +    uses net, rand, time
@@ -126,7 +126,7 @@ index b944339210124784f04510577d5a5c6650ba3ba4..74cb16f09c67d3bb69e66629d74ad25e
      let fresh = b"X-Iroha-Nonce: retry\r\n";
 @@ -119,13 +119,13 @@ fn session_case(mode: u8, address: &[u8], used: usize, first: u64, wire: &mut [u
  }
- 
+
  fn run(wire: &mut [u8]) -> u8
 -    uses io
 +    uses io, env, fs, net, rand, time
@@ -182,7 +182,7 @@ index b944339210124784f04510577d5a5c6650ba3ba4..74cb16f09c67d3bb69e66629d74ad25e
      run(&mut scratch_bytes(33554688))
  }
 diff --git a/conformance/check.py b/conformance/check.py
-index 1e18ae28942df55b1295baee304ed8b25e354407..f21255d430f6b7e4b33bf5b4b1c1f30f20cf541c 100644
+index 1e18ae2..f21255d 100644
 --- a/conformance/check.py
 +++ b/conformance/check.py
 @@ -94,7 +94,8 @@ def main():
@@ -196,7 +196,7 @@ index 1e18ae28942df55b1295baee304ed8b25e354407..f21255d430f6b7e4b33bf5b4b1c1f30f
          )
          subprocess.run([args.kamotsu.resolve(strict=True), "--package", root, "build"], check=True)
 diff --git a/conformance/check_authority.py b/conformance/check_authority.py
-index 719189b766576077e692fbab0ad1610be9df08ac..9b73338290e47904723f0fd639b7ac2f0aa455e5 100644
+index 719189b..9b73338 100644
 --- a/conformance/check_authority.py
 +++ b/conformance/check_authority.py
 @@ -28,7 +28,8 @@ def main():
@@ -210,7 +210,7 @@ index 719189b766576077e692fbab0ad1610be9df08ac..9b73338290e47904723f0fd639b7ac2f
          )
          subprocess.run([args.kamotsu.resolve(strict=True), "--package", root, "build"], check=True)
 diff --git a/conformance/check_query.py b/conformance/check_query.py
-index 93686e5ccacfe15488327f2255570cfa0ee68a89..7273eec5fc7123ba997046ea1054dfce03c7cc90 100644
+index 93686e5..7273eec 100644
 --- a/conformance/check_query.py
 +++ b/conformance/check_query.py
 @@ -40,7 +40,8 @@ def main():
@@ -224,7 +224,7 @@ index 93686e5ccacfe15488327f2255570cfa0ee68a89..7273eec5fc7123ba997046ea1054dfce
          )
          subprocess.run([args.kamotsu.resolve(strict=True), "--package", root, "build"], check=True)
 diff --git a/conformance/check_state_rows.py b/conformance/check_state_rows.py
-index e39ed75f2d30984959e36ceb6c965cdf395fa10d..46b622638e6a66204eaf98077e5f094bcd6cf885 100644
+index e39ed75..46b6226 100644
 --- a/conformance/check_state_rows.py
 +++ b/conformance/check_state_rows.py
 @@ -67,7 +67,8 @@ def main():
@@ -238,7 +238,7 @@ index e39ed75f2d30984959e36ceb6c965cdf395fa10d..46b622638e6a66204eaf98077e5f094b
          subprocess.run([args.kamotsu.resolve(strict=True), "--package", root, "build"], check=True)
          with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
 diff --git a/conformance/driver.mkt b/conformance/driver.mkt
-index 1e70cfbfcb42a43ab54cd71a54c4519c394fac75..ea16f2f14f44e83bd631ac4784c0fa869ba6aea7 100644
+index 1e70cfb..ea16f2f 100644
 --- a/conformance/driver.mkt
 +++ b/conformance/driver.mkt
 @@ -1,11 +1,11 @@
@@ -256,7 +256,7 @@ index 1e70cfbfcb42a43ab54cd71a54c4519c394fac75..ea16f2f14f44e83bd631ac4784c0fa86
      }
      let mut out = [0u8; 1024];
 diff --git a/conformance/query_driver.mkt b/conformance/query_driver.mkt
-index 7c0d806404a942d44b78f689d79542d959506ff5..50b1ea6649afce30d5e081e31e9a14aa63d0524f 100644
+index 7c0d806..50b1ea6 100644
 --- a/conformance/query_driver.mkt
 +++ b/conformance/query_driver.mkt
 @@ -1,5 +1,6 @@
@@ -279,7 +279,7 @@ index 7c0d806404a942d44b78f689d79542d959506ff5..50b1ea6649afce30d5e081e31e9a14aa
          let r = os_read(fd, &mut out, at, remaining);
 @@ -30,7 +32,7 @@ fn read(name: &[u8], out: &mut [u8]) -> Option<usize>
  use asset_query::Holding;
- 
+
  fn main() -> u8
 -    uses io
 +    uses fs
@@ -303,7 +303,7 @@ index 7c0d806404a942d44b78f689d79542d959506ff5..50b1ea6649afce30d5e081e31e9a14aa
      let damaged_error = asset_query::decode(404, &wire, err, &target, &id);
      let got_diagnostic_size = read(&hx, &mut wire);
 diff --git a/conformance/state_rows_driver.mkt b/conformance/state_rows_driver.mkt
-index fba2f3ef4f8e379b5d656fab2f0773ed0e7daa70..9929e9617cc752391935cda821f16d001117c063 100644
+index fba2f3e..9929e96 100644
 --- a/conformance/state_rows_driver.mkt
 +++ b/conformance/state_rows_driver.mkt
 @@ -1,5 +1,6 @@
@@ -336,7 +336,7 @@ index fba2f3ef4f8e379b5d656fab2f0773ed0e7daa70..9929e9617cc752391935cda821f16d00
      let mut boundaries = [0u8; 129];
 @@ -91,7 +94,7 @@ fn batch_call(
  }
- 
+
  fn main() -> u8
 -    uses io
 +    uses io, env, fs, net, time
@@ -353,12 +353,12 @@ index fba2f3ef4f8e379b5d656fab2f0773ed0e7daa70..9929e9617cc752391935cda821f16d00
      }
      let n = match table_len {
 diff --git a/src/asset_query.mkt b/src/asset_query.mkt
-index 7817e0d3442734fceb932c2ef09a42c5cdb119b1..933211e12e63ff0346ce54fbedf3ceed9bf6ce0d 100644
+index 7817e0d..933211e 100644
 --- a/src/asset_query.mkt
 +++ b/src/asset_query.mkt
 @@ -72,7 +72,7 @@ pub fn encode(
  }
- 
+
  fn option_field(data: &[u8], s: Span) -> Option<Span> {
 -    if s.start >= s.end || data[s.start] != 1 {
 +    if s.start >= s.end || s.end > data.len() || data[s.start] != 1 {
@@ -368,7 +368,7 @@ index 7817e0d3442734fceb932c2ef09a42c5cdb119b1..933211e12e63ff0346ce54fbedf3ceed
 @@ -81,7 +81,9 @@ fn option_field(data: &[u8], s: Span) -> Option<Span> {
      }
  }
- 
+
 -fn absent(data: &[u8], used: usize, asset: &[u8; 118]) -> bool {
 +fn absent(data: &[u8], used: usize, asset: &[u8; 118]) -> bool
 +    ensures result ==> 40 <= used && used <= data.len()
@@ -387,10 +387,21 @@ index 7817e0d3442734fceb932c2ef09a42c5cdb119b1..933211e12e63ff0346ce54fbedf3ceed
          }
          i += 1;
 diff --git a/src/asset_query.spec.mkt b/src/asset_query.spec.mkt
-index 15bc878a6ac71b5da5a8be23cc80ba8516cfb6c4..b2abf4e0e7907d15551779f6fff1ae1dff185b2e 100644
+index 15bc878..3daf5c0 100644
 --- a/src/asset_query.spec.mkt
 +++ b/src/asset_query.spec.mkt
-@@ -27,4 +27,9 @@ pub fn decode(
+@@ -17,7 +17,9 @@ pub fn encode(
+     ttl_ms: u64,
+     nonce: &[u8; 32],
+     out: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures seed == [0u8; 32] || nonce == [0u8; 32] || ttl_ms == 0
++        ==> result == None && out == old(out);
+
+ /// Open a canonical singular Asset or the exact HTTP 404 query_asset_not_found ErrorEnvelope.
+ /// A transport failure, different selector, or another HTTP failure yields None.
+@@ -27,4 +29,14 @@ pub fn decode(
      used: usize,
      key: &[u8; 32],
      id: &[u8; 16],
@@ -401,14 +412,19 @@ index 15bc878a6ac71b5da5a8be23cc80ba8516cfb6c4..b2abf4e0e7907d15551779f6fff1ae1d
 +            && (if v.present { status == 200 } else { status == 404 }),
 +        None => true,
 +    };
++
++example encode([1u8; 32], [2u8; 32], [4u8; 32], [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 0], 1, 0, [3u8; 32], [9] => [9]) == None;
++example encode([1u8; 32], [2u8; 32], [4u8; 32], [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 0], 1, 50, [0u8; 32], [9] => [9]) != Some(1);
++example decode(200, [], 0, [4u8; 32], [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 0]) == None;
++example decode(200, [], 0, [4u8; 32], [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 0]) != Some(Holding { present: true, amount: Quantity { magnitude: [0u8; 64], scale: 0 } });
 diff --git a/src/authority_query.mkt b/src/authority_query.mkt
-index e6a1a08e452d07db61e440ac40293f857754941a..b9cf6032bce0625edbbfe0761329d6a20bdb092e 100644
+index e6a1a08..b9cf603 100644
 --- a/src/authority_query.mkt
 +++ b/src/authority_query.mkt
 @@ -94,13 +94,32 @@ pub fn encode(
      }
  }
- 
+
 -fn zero(data: &[u8], span: Span) -> bool {
 +spec fn empty_value(data: Seq<u8>, span: Span) -> bool {
 +    span.start < span.end && span.end <= data.len() && span.end - span.start == 1 && data[span.start] == 0
@@ -458,7 +474,7 @@ index e6a1a08e452d07db61e440ac40293f857754941a..b9cf6032bce0625edbbfe0761329d6a2
      }
 +    true
  }
- 
+
  pub fn original(response: &[u8], used: usize, roles: bool) -> Option<Span> {
 @@ -167,9 +192,12 @@ pub fn original(response: &[u8], used: usize, roles: bool) -> Option<Span> {
              return None;
@@ -475,11 +491,17 @@ index e6a1a08e452d07db61e440ac40293f857754941a..b9cf6032bce0625edbbfe0761329d6a2
      }
      let mut i: usize = 0;
 diff --git a/src/authority_query.spec.mkt b/src/authority_query.spec.mkt
-index 8dfece93f09bca614dc827b0e75a0f874b668f6f..d32e100173e0f9b3239574cc4b98df742f8aece2 100644
+index 8dfece9..406630f 100644
 --- a/src/authority_query.spec.mkt
 +++ b/src/authority_query.spec.mkt
-@@ -12,4 +12,8 @@ pub fn encode(
- ) -> Option<usize>;
+@@ -9,7 +9,18 @@ pub fn encode(
+     ttl_ms: u64,
+     nonce: &[u8; 32],
+     out: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures seed == [0u8; 32] || nonce == [0u8; 32] || ttl_ms == 0
++        ==> result == None && out == old(out);
  /// Extract one complete Vec<Role> or Vec<Permission> from the original query response.
  /// Refuse incomplete pages, unexpected columns, mismatched tags and unconsumed data.
 -pub fn original(response: &[u8], used: usize, roles: bool) -> Option<Span>;
@@ -488,12 +510,25 @@ index 8dfece93f09bca614dc827b0e75a0f874b668f6f..d32e100173e0f9b3239574cc4b98df74
 +        Some(span) => 0 < used && used <= response.len() && span.start <= span.end && span.end <= used,
 +        None => true,
 +    };
++
++example encode([1u8; 32], [2u8; 32], None, 1, 0, [3u8; 32], [9] => [9]) == None;
++example encode([1u8; 32], [2u8; 32], None, 1, 50, [0u8; 32], [9] => [9]) != Some(1);
++example original([], 0, true) == None;
++example original([], 0, true) != Some(Span { start: 0, end: 0 });
 diff --git a/src/definition_query.spec.mkt b/src/definition_query.spec.mkt
-index db67abf17f68132038ce4bd842e32ed5da990e9f..c40424c7dedae2cdd5bf24c711b690a0a015d3b2 100644
+index db67abf..7919d8f 100644
 --- a/src/definition_query.spec.mkt
 +++ b/src/definition_query.spec.mkt
-@@ -13,4 +13,8 @@ pub fn encode(
- 
+@@ -9,8 +9,20 @@ pub fn encode(
+     ttl_ms: u64,
+     nonce: &[u8; 32],
+     out: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures seed == [0u8; 32] || nonce == [0u8; 32] || ttl_ms == 0
++        || asset[6] >> 4 != 4 || (asset[8] & 192) != 128
++        ==> result == None && out == old(out);
+
  /// Extract the original compact AssetDefinition from the framed QueryResponse
  /// and require its embedded UUID to match the requested definition.
 -pub fn original(response: &[u8], used: usize, asset: &[u8; 16]) -> Option<Span>;
@@ -502,13 +537,23 @@ index db67abf17f68132038ce4bd842e32ed5da990e9f..c40424c7dedae2cdd5bf24c711b690a0
 +        Some(span) => 0 < used && used <= response.len() && span.start <= span.end && span.end <= used,
 +        None => true,
 +    };
++
++example encode([1u8; 32], [2u8; 32], [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 0], 1, 0, [3u8; 32], [9] => [9]) == None;
++example encode([1u8; 32], [2u8; 32], [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 0], 1, 50, [0u8; 32], [9] => [9]) != Some(1);
++example original([], 0, [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 0]) == None;
++example original([], 0, [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 0]) != Some(Span { start: 0, end: 0 });
 diff --git a/src/parameters_query.spec.mkt b/src/parameters_query.spec.mkt
-index a0389db04323852bcca4e6486d33ec52df357083..b5173d41a7ea65bb3ac4bd27882292c0d7875bae 100644
+index a0389db..46508e1 100644
 --- a/src/parameters_query.spec.mkt
 +++ b/src/parameters_query.spec.mkt
-@@ -10,4 +10,8 @@ pub fn encode(
+@@ -8,6 +8,17 @@ pub fn encode(
+     ttl_ms: u64,
+     nonce: &[u8; 32],
      out: &mut [u8],
- ) -> Option<usize>;
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures seed == [0u8; 32] || nonce == [0u8; 32] || ttl_ms == 0
++        ==> result == None && out == old(out);
  /// Return the complete bare Parameters cell from a matching singular result.
 -pub fn original(response: &[u8], used: usize) -> Option<Span>;
 +pub fn original(response: &[u8], used: usize) -> Option<Span>
@@ -516,8 +561,13 @@ index a0389db04323852bcca4e6486d33ec52df357083..b5173d41a7ea65bb3ac4bd27882292c0
 +        Some(span) => 0 < used && used <= response.len() && span.start <= span.end && span.end <= used,
 +        None => true,
 +    };
++
++example encode([1u8; 32], [2u8; 32], 1, 0, [3u8; 32], [9] => [9]) == None;
++example encode([1u8; 32], [2u8; 32], 1, 50, [0u8; 32], [9] => [9]) != Some(1);
++example original([], 0) == None;
++example original([], 0) != Some(Span { start: 0, end: 0 });
 diff --git a/src/query_envelope.mkt b/src/query_envelope.mkt
-index 595af59215bd95fd960ebd64b43d2139a9efcdff..cd5338fbcd8d61df642d4bf230cb44ee9243f82a 100644
+index 595af59..cd5338f 100644
 --- a/src/query_envelope.mkt
 +++ b/src/query_envelope.mkt
 @@ -90,11 +90,12 @@ pub fn encode(
@@ -544,7 +594,7 @@ index 595af59215bd95fd960ebd64b43d2139a9efcdff..cd5338fbcd8d61df642d4bf230cb44ee
      Some(original)
  }
 diff --git a/src/query_envelope.spec.mkt b/src/query_envelope.spec.mkt
-index 87d19dea38ef3f49d5767a42360b53ba43b80479..cc7a11835cd2d46fe2a8cbc15361223e4e82d78b 100644
+index 87d19de..e152d54 100644
 --- a/src/query_envelope.spec.mkt
 +++ b/src/query_envelope.spec.mkt
 @@ -9,7 +9,8 @@ pub fn payload_bytes(
@@ -557,13 +607,14 @@ index 87d19dea38ef3f49d5767a42360b53ba43b80479..cc7a11835cd2d46fe2a8cbc15361223e
  /// Sign one compact typed read of up to 145 bytes with the original registered Ed25519 authority.
  pub fn encode(
      network: &[u8; 32],
-@@ -19,6 +20,12 @@ pub fn encode(
+@@ -19,6 +20,20 @@ pub fn encode(
      ttl_ms: u64,
      nonce: &[u8; 32],
      out: &mut [u8],
 -) -> Option<usize>;
 +) -> Option<usize>
 +    ensures seed == [0u8; 32] || nonce == [0u8; 32] || ttl_ms == 0
++        || query.len() > 145 || out.len() < 306 + query.len() + (if query.len() >= 128 { 1 } else { 0 })
 +        ==> result == None && out == old(out);
  /// Open a complete framed QueryResponse::Singular and match its output variant.
 -pub fn original(response: &[u8], used: usize, tag: u32) -> Option<Span>;
@@ -572,8 +623,15 @@ index 87d19dea38ef3f49d5767a42360b53ba43b80479..cc7a11835cd2d46fe2a8cbc15361223e
 +        Some(span) => 40 <= used && used <= response.len() && span.start <= span.end && span.end <= used,
 +        None => true,
 +    };
++
++example encode([1u8; 32], [2u8; 32], b"A", 1, 0, [3u8; 32], [9] => [9]) == None;
++example encode([1u8; 32], [2u8; 32], b"A", 1, 50, [0u8; 32], [9] => [9]) != Some(1);
++example original([], 0, 1) == None;
++example original([], 0, 1) != Some(Span { start: 0, end: 0 });
++example payload_bytes([1u8; 32], [2u8; 32], b"A", 1, 50, [3u8; 32], [] => []) == None;
++example payload_bytes([1u8; 32], [2u8; 32], b"A", 1, 50, [3u8; 32], [] => []) != Some(1);
 diff --git a/src/state_rows_query.mkt b/src/state_rows_query.mkt
-index 33948b77e667738a3f889527d5c3f56b228c2524..d1a7eeb00be296bb2f02a29b20ec3303e611f10b 100644
+index 33948b7..d1a7eeb 100644
 --- a/src/state_rows_query.mkt
 +++ b/src/state_rows_query.mkt
 @@ -1,6 +1,10 @@
@@ -591,7 +649,7 @@ index 33948b77e667738a3f889527d5c3f56b228c2524..d1a7eeb00be296bb2f02a29b20ec3303
 @@ -9,6 +13,94 @@ fn copy_part(out: &mut [u8], at: usize, data: &[u8], count: usize) -> usize {
      at + i
  }
- 
+
 +spec fn rows_fit(request: keyed_lookup::Requests, used: int, cap: int, i: int,
 +    left: int, start: int, at: int,
 +) -> bool
@@ -684,7 +742,7 @@ index 33948b77e667738a3f889527d5c3f56b228c2524..d1a7eeb00be296bb2f02a29b20ec3303
      table: &[u8],
      table_len: usize,
 @@ -39,15 +131,19 @@ pub fn selection(
- 
+
  // The checked runtime's SHA-256 update consumes whole slices; hash complete blocks
  // followed by the exact final bytes to exclude unused request buffer capacity.
 -fn body_digest(data: &[u8], used: usize) -> [u8; 32] {
@@ -814,7 +872,7 @@ index 33948b77e667738a3f889527d5c3f56b228c2524..d1a7eeb00be296bb2f02a29b20ec3303
      if height < 2 || timestamp_ms == 0 || out.len() > 33554432 {
          return None;
 diff --git a/src/state_rows_query.spec.mkt b/src/state_rows_query.spec.mkt
-index b9d46d8b30a29fd7766a7f48a813b23f9de56d33..1c55d01eb43809a64720db056c16226c019b62ed 100644
+index b9d46d8..056c5ed 100644
 --- a/src/state_rows_query.spec.mkt
 +++ b/src/state_rows_query.spec.mkt
 @@ -1,3 +1,22 @@
@@ -860,7 +918,7 @@ index b9d46d8b30a29fd7766a7f48a813b23f9de56d33..1c55d01eb43809a64720db056c16226c
 -    uses io;
 +    uses net, time
 +    ensures match result { Some(value) => value <= out.len(), None => true, };
- 
+
  /// Encode a canonical 1–32-row Torii selection, at most 64 KiB, without writing on failure.
  pub fn selection_batch(
 @@ -31,7 +55,13 @@ pub fn selection_batch(
@@ -878,15 +936,30 @@ index b9d46d8b30a29fd7766a7f48a813b23f9de56d33..1c55d01eb43809a64720db056c16226c
  /// Send one bounded signed State proof request containing the complete independently chosen selection.
  pub fn fetch_batch(
      address: &[u8],
-@@ -46,4 +76,5 @@ pub fn fetch_batch(
+@@ -46,4 +76,20 @@ pub fn fetch_batch(
      nonce: &[u8; 12],
      out: &mut [u8],
  ) -> Option<usize>
 -    uses io;
 +    uses io, net, time
 +    ensures match result { Some(value) => value <= out.len(), None => true, };
++
++
++const ONE_ROW: keyed_lookup::Requests = keyed_lookup::Requests {
++    count: 1,
++    table_ends: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    key_ends: [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++};
++example selection(b"a", 1, [255], 1, [0u8; 39] => b"{\"rows\":[{\"table\":\"a\",\"key_hex\":\"ff\"}]}") == Some(39);
++example selection(b"a", 1, [255], 1, [] => []) != Some(1);
++example fetch([], 0, [1u8; 32], [2u8; 32], 0, b"a", 1, [255], 1, 1, [3u8; 12], [] => []) == None;
++example fetch([], 0, [1u8; 32], [2u8; 32], 0, b"a", 1, [255], 1, 1, [3u8; 12], [] => []) != Some(1);
++example selection_batch([97, 255], 2, ONE_ROW, [0u8; 39] => b"{\"rows\":[{\"table\":\"a\",\"key_hex\":\"ff\"}]}") == Some(39);
++example selection_batch([97, 255], 2, ONE_ROW, [] => []) != Some(1);
++example fetch_batch([], 0, [1u8; 32], [2u8; 32], 0, [97, 255], 2, ONE_ROW, 1, [3u8; 12], [] => []) == None;
++example fetch_batch([], 0, [1u8; 32], [2u8; 32], 0, [97, 255], 2, ONE_ROW, 1, [3u8; 12], [] => []) != Some(1);
 diff --git a/src/torii_http.mkt b/src/torii_http.mkt
-index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba04fe719d 100644
+index 3fbeee1..45a36fb 100644
 --- a/src/torii_http.mkt
 +++ b/src/torii_http.mkt
 @@ -1,112 +1,164 @@
@@ -899,7 +972,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
 -    authority_start: usize,
 -    authority_end: usize,
 -}
- 
+
 -fn prefix(data: &[u8], start: usize, end: usize, value: &[u8]) -> bool {
 +fn prefix(data: &[u8], start: usize, end: usize, value: &[u8]) -> bool
 +    ensures result == prefixed(data, start, end, value)
@@ -926,7 +999,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
      }
      true
  }
- 
+
 -fn origin(data: &[u8], used: usize) -> Option<Origin> {
 -    let https = b"https://";
 -    let http = b"http://";
@@ -1083,7 +1156,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
          authority_end: used,
      })
  }
- 
+
 -fn write_all(fd: i64, data: &[u8], start: usize, end: usize) -> bool
 -    uses io
 +pub fn valid_origin(address: &[u8], used: usize) -> bool {
@@ -1130,7 +1203,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
 @@ -115,19 +167,6 @@ fn write_all(fd: i64, data: &[u8], start: usize, end: usize) -> bool
      true
  }
- 
+
 -pub fn valid_origin(address: &[u8], used: usize) -> bool {
 -    let parsed = origin(&address, used);
 -    parsed != None
@@ -1150,7 +1223,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
 @@ -146,78 +185,65 @@ pub fn height_path(base: &[u8], height: u64, out: &mut [u8]) -> Option<usize> {
      end
  }
- 
+
 -fn valid_path(path: &[u8], used: usize) -> bool {
 +fn valid_path(path: &[u8], used: usize) -> bool
 +    ensures result == origin_target(path, used)
@@ -1173,7 +1246,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
      }
      true
  }
- 
+
 -// Extra lines are generated by the account signer. Keep the request line,
 -// framing and destination under the transport's ownership.
 -fn valid_headers(extra: &[u8], used: usize) -> bool {
@@ -1259,7 +1332,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
 -    true
 +    state == 0
  }
- 
+
  enum RequestKind {
 @@ -237,24 +263,25 @@ fn request(
      post_body: &[u8],
@@ -1319,7 +1392,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
 -    write_all(fd, &end, 0, end.len()) && write_all(fd, &post_body, 0, post_len)
 +    write_all(fd, &end, 0, end.len(), deadline) && write_all(fd, &post_body, 0, post_len, deadline)
  }
- 
+
 -fn read_exact(fd: i64, out: &mut [u8], start: usize, end: usize, since: i64) -> bool
 -    uses io
 +fn read_exact(fd: i64, out: &mut [u8], start: usize, end: usize, deadline: i64) -> bool
@@ -1352,7 +1425,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
 @@ -301,15 +338,15 @@ fn read_exact(fd: i64, out: &mut [u8], start: usize, end: usize, since: i64) ->
      true
  }
- 
+
 -fn chunk_length(fd: i64, since: i64) -> Option<u64>
 -    uses io
 +fn chunk_length(fd: i64, deadline: i64) -> Option<u64>
@@ -1393,11 +1466,11 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
 +    let ok = read_exact(fd, &mut rest, next, end - out.len(), deadline);
      ok
  }
- 
+
 @@ -352,8 +389,9 @@ enum ReplyKind {
      SignedGet,
  }
- 
+
 -fn body(fd: i64, out: &mut [u8], rest: &mut [u8], since: i64, kind: ReplyKind) -> Option<Reply>
 -    uses io
 +fn body(fd: i64, out: &mut [u8], rest: &mut [u8], deadline: i64, kind: ReplyKind) -> Option<Reply>
@@ -1494,17 +1567,29 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
 +    let closed = os_net_close(fd);
      if closed == 0 { received } else { None }
  }
- 
-@@ -826,7 +875,7 @@ pub fn subscribed(stream: &BlockStream, height: u64) -> bool {
+
+@@ -801,7 +850,9 @@ pub fn block_subscription(height: u64, out: &mut [u8]) -> Option<usize> {
+     n
  }
- 
+
+-fn stream_status(s: StreamState, code: u16, used: usize) -> StreamReply {
++fn stream_status(s: StreamState, code: u16, used: usize) -> StreamReply
++    ensures result.state == s && result.code == code && result.used == used
++{
+     StreamReply { state: s, code: code, used: used }
+ }
+
+@@ -826,7 +877,8 @@ pub fn subscribed(stream: &BlockStream, height: u64) -> bool {
+ }
+
  fn discard(stream: &mut BlockStream) -> bool
 -    uses io
 +    uses net
++    ensures stream.fd == -1 && stream.next == 0 && (old(stream).fd < 0 ==> result)
  {
      let fd = stream.fd;
      stream.fd = -1;
-@@ -834,7 +883,7 @@ fn discard(stream: &mut BlockStream) -> bool
+@@ -834,7 +886,7 @@ fn discard(stream: &mut BlockStream) -> bool
      if fd < 0 {
          return true;
      }
@@ -1512,8 +1597,8 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
 +    let closed = os_net_close(fd);
      closed == 0
  }
- 
-@@ -857,7 +906,7 @@ fn start_subscription(
+
+@@ -857,7 +909,7 @@ fn start_subscription(
      extra_len: usize,
      request_body: &[u8; 49],
  ) -> Option<StreamReply>
@@ -1522,7 +1607,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
  {
      let network = stream_status(StreamState::Transport, 0, 0);
      let route = b"GET /v1/blocks/stream HTTP/1.1\r\nHost: ";
-@@ -868,10 +917,10 @@ fn start_subscription(
+@@ -868,10 +920,10 @@ fn start_subscription(
          return Some(network);
      }
      let deadline = now + 120000;
@@ -1537,7 +1622,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
          return Some(network);
      }
      let opened = websocket::upgrade(fd, &protocol, deadline);
-@@ -925,7 +974,7 @@ pub fn open_blocks(
+@@ -925,7 +977,7 @@ pub fn open_blocks(
      }
      let refusal = start_subscription(fd, &address, &server, &extra, extra_len, &init);
      if refusal != None {
@@ -1548,7 +1633,7 @@ index 3fbeee183a73c37d37a96cfaa4ac5e0464feb109..48de21772072534af4133ae203340aba
      stream.fd = fd;
 diff --git a/src/torii_http.proof.mkt b/src/torii_http.proof.mkt
 new file mode 100644
-index 0000000000000000000000000000000000000000..55dc773759b4a058ee819e904339e1e4775aed28
+index 0000000..55dc773
 --- /dev/null
 +++ b/src/torii_http.proof.mkt
 @@ -0,0 +1,17 @@
@@ -1570,7 +1655,7 @@ index 0000000000000000000000000000000000000000..55dc773759b4a058ee819e904339e1e4
 +    ensures prior.update(width, data[first + width]) == host_bytes(data, first, width + 1)
 +{}
 diff --git a/src/torii_http.spec.mkt b/src/torii_http.spec.mkt
-index 3e010f9d3979ecec9adc22e52ec91f6ad30ab78d..080e23c10f54fe67c782281f1d48cc8f64be974e 100644
+index 3e010f9..72ea856 100644
 --- a/src/torii_http.spec.mkt
 +++ b/src/torii_http.spec.mkt
 @@ -1,7 +1,157 @@
@@ -1740,7 +1825,7 @@ index 3e010f9d3979ecec9adc22e52ec91f6ad30ab78d..080e23c10f54fe67c782281f1d48cc8f
 -    uses io;
 +    uses net, time
 +    ensures match result { Some(value) => value <= out.len(), None => true, };
- 
+
  /// Receive the exact HTTP body in the first buffer and then its continuation.
  /// Both Content-Length bodies and individual chunks may straddle the join.
 @@ -28,7 +179,8 @@ pub fn get_split(
@@ -1760,7 +1845,7 @@ index 3e010f9d3979ecec9adc22e52ec91f6ad30ab78d..080e23c10f54fe67c782281f1d48cc8f
 -    uses io;
 +    uses net, time
 +    ensures match result { Some(value) => value <= out.len(), None => true, };
- 
+
  /// HTTP status and count of response bytes returned to the caller.
  #[derive(Copy)]
 @@ -63,7 +216,8 @@ pub fn get_response(
@@ -1770,7 +1855,7 @@ index 3e010f9d3979ecec9adc22e52ec91f6ad30ab78d..080e23c10f54fe67c782281f1d48cc8f
 -    uses io;
 +    uses net, time
 +    ensures match result { Some(value) => value.used <= out.len() + rest.len(), None => true, };
- 
+
  /// Preserve the HTTP status for signed queries with typed Norito failure responses.
  pub fn post_response(
 @@ -75,7 +229,8 @@ pub fn post_response(
@@ -1790,12 +1875,12 @@ index 3e010f9d3979ecec9adc22e52ec91f6ad30ab78d..080e23c10f54fe67c782281f1d48cc8f
 -    uses io;
 +    uses net, time
 +    ensures match result { Some(value) => value <= out.len(), None => true, };
- 
+
  use payload::Layout;
  use websocket::State;
 @@ -109,7 +265,11 @@ pub struct StreamReply {
  }
- 
+
  /// Encode the canonical Norito BlockSubscriptionRequest for an exact nonzero height.
 -pub fn block_subscription(height: u64, out: &mut [u8]) -> Option<usize>;
 +pub fn block_subscription(height: u64, out: &mut [u8]) -> Option<usize>
@@ -1803,48 +1888,90 @@ index 3e010f9d3979ecec9adc22e52ec91f6ad30ab78d..080e23c10f54fe67c782281f1d48cc8f
 +        Some(n) => height > 0 && n == 49 && n <= out.len(),
 +        None => out == old(out) && (height == 0 || out.len() < 49),
 +    };
- 
+
  /// Read one original Norito BlockMessage from the account-signed stock block subscription.
  /// The caller signs GET /v1/blocks/stream and supplies its X-Iroha request headers.
-@@ -122,7 +282,7 @@ pub fn stream_block(
+@@ -122,7 +282,8 @@ pub fn stream_block(
      height: u64,
      out: &mut [u8],
  ) -> StreamReply
 -    uses io;
-+    uses net, rand, time;
- 
++    uses net, rand, time
++    ensures height == 0 ==> result == REFUSED && out == old(out);
+
  /// One connection to an account-authorized stock Torii block subscription.
  pub struct BlockStream {
-@@ -131,10 +291,12 @@ pub struct BlockStream {
+@@ -131,10 +292,12 @@ pub struct BlockStream {
  }
- 
+
  /// Create an unopened subscription. The caller closes it when its run ends.
 -pub fn idle_stream() -> BlockStream;
 +pub fn idle_stream() -> BlockStream
 +    ensures result.fd == -1 && result.next == 0;
- 
+
  /// Whether the live subscription expects this exact next height.
 -pub fn subscribed(stream: &BlockStream, height: u64) -> bool;
 +pub fn subscribed(stream: &BlockStream, height: u64) -> bool
 +    ensures result == (height != 0 && stream.fd >= 0 && stream.next == height);
- 
+
  /// Open and subscribe at a nonzero height using headers signed for GET /v1/blocks/stream.
  /// Returns None when ready. On refusal the reply contains the original transport or server outcome.
-@@ -146,14 +308,14 @@ pub fn open_blocks(
+@@ -146,14 +309,55 @@ pub fn open_blocks(
      extra_len: usize,
      height: u64,
  ) -> Option<StreamReply>
 -    uses io;
-+    uses net, rand, time;
- 
++    uses net, rand, time
++    ensures old(stream).fd >= 0 || height == 0 || extra_len == 0
++        ==> result == Some(REFUSED) && stream == old(stream);
+
  /// Read one complete binary BlockMessage for the next requested height. The application
  /// authenticates its contents and certificate before advancing its durable checkpoint.
  /// A failed read closes the connection; resume from the application's first missing height.
  pub fn next_block(stream: &mut BlockStream, height: u64, out: &mut [u8]) -> StreamReply
 -    uses io;
-+    uses net, rand, time;
- 
++    uses net, rand, time
++    ensures height == 0 || old(stream).fd < 0 || old(stream).next != height
++        ==> result == REFUSED
++            && stream.fd == -1 && stream.next == 0 && out == old(out);
+
  /// Release the connection, sending a masked normal-close when possible. Idempotent.
  pub fn close_blocks(stream: &mut BlockStream) -> bool
 -    uses io;
-+    uses net, rand, time;
++    uses net, rand, time
++    ensures stream.fd == -1 && stream.next == 0 && (old(stream).fd < 0 ==> result);
++
++example valid_origin(b"https://a", 9) == true;
++example valid_origin(b"https://a:0", 11) != true;
++example height_path(b"/", 42, [0u8; 3] => b"/42") == Some(3);
++example height_path(b"/", 0, [9] => [9]) != Some(1);
++example block_subscription(0, [9] => [9]) == None;
++example block_subscription(1, [0u8; 48] => [0u8; 48]) != Some(49);
++example get([], 0, b"/", 1, [], 0, [] => []) == None;
++example get([], 0, b"/", 1, [], 0, [] => []) != Some(1);
++example get_split([], 0, b"/", 1, [], 0, [] => [], [] => []) == None;
++example get_split([], 0, b"/", 1, [], 0, [] => [], [] => []) != Some(1);
++example post([], 0, b"/", 1, [], 0, [] => []) == None;
++example post([], 0, b"/", 1, [], 0, [] => []) != Some(1);
++example post_json([], 0, b"/", 1, [], 0, [], 0, [] => []) == None;
++example post_json([], 0, b"/", 1, [], 0, [], 0, [] => []) != Some(1);
++example get_response([], 0, b"/", 1, [], 0, [] => [], [] => []) == None;
++example get_response([], 0, b"/", 1, [], 0, [] => [], [] => []) != Some(Reply { status: 200, used: 1 });
++example post_response([], 0, b"/", 1, [], 0, [] => []) == None;
++example post_response([], 0, b"/", 1, [], 0, [] => []) != Some(Reply { status: 200, used: 1 });
++
++const IDLE: BlockStream = BlockStream { fd: -1, next: 0 };
++const REFUSED: StreamReply = StreamReply { state: StreamState::Protocol, code: 0, used: 0 };
++const BLOCK: StreamReply = StreamReply { state: StreamState::Block, code: 0, used: 0 };
++example idle_stream() == IDLE;
++example idle_stream() != BlockStream { fd: 0, next: 1 };
++example subscribed(IDLE, 1) == false;
++example subscribed(IDLE, 0) != true;
++example stream_block([], 0, [], 0, 0, [9] => [9]) == REFUSED;
++example stream_block([], 0, [], 0, 0, [9] => [9]) != BLOCK;
++example open_blocks(IDLE => IDLE, [], 0, [], 0, 0) == Some(REFUSED);
++example open_blocks(IDLE => IDLE, [], 0, [], 0, 0) != None;
++example next_block(IDLE => IDLE, 1, [9] => [9]) == REFUSED;
++example next_block(IDLE => IDLE, 1, [9] => [9]) != BLOCK;
++example close_blocks(IDLE => IDLE) == true;
++example close_blocks(IDLE => IDLE) != false;

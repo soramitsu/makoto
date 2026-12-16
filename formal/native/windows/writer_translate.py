@@ -5,7 +5,8 @@ function and local numbering, including holes for tests and ghost locals.
 Only the checked constructors and numeric literals below enter Lean source.
 """
 
-from core_translate import array, at, fields, function_table, one, require, signature as intrinsic_signature
+from core_translate import (array, at, fields, function_table, one, require,
+                            signature as intrinsic_signature, statement_kind)
 
 
 WIDTH = {"U8": 8, "U16": 16, "U32": 32, "U64": 64, "Usize": 64, "I32": 32, "I64": 64}
@@ -51,21 +52,14 @@ def option(i):
 
 
 def signature(fn):
-    require(type(fn["test"]) is bool, "test flag")
     if fn["test"]:
         require(fn["intrinsic"] is None, "test intrinsic")
         return None
-    require(fn.keys() <= {"name", "params", "locals", "effects", "ret", "intrinsic", "body",
-                          "test", "span", "requires", "ensures", "decreases", "public"}, "function fields")
-    for local in fn["locals"]:
-        require(isinstance(local, dict) and local.keys() <= {"ty", "ghost", "mutable", "origin", "span"},
-                "local fields")
     if fn["intrinsic"] is not None:
         intrinsic_signature(fn)
         require(fn["intrinsic"] in (*PRINT, "PrintStr", "Println"), "writer intrinsic")
         return None
-    require(isinstance(fn["body"], list) and isinstance(fn["params"], list)
-            and isinstance(fn["locals"], list) and fn["effects"] in ([], ["Io"]), "signature")
+    require(isinstance(fn["body"], list) and fn["effects"] in ([], ["Io"]), "signature")
     types = []
     for local in fn["locals"]:
         if local["ghost"] is True:
@@ -222,8 +216,7 @@ class Function:
         return f".call {option(dst)} {target} {array(args)}"
 
     def statement(self, node):
-        require(isinstance(node, dict) and node.keys() <= {"kind", "site", "span"}, "statement fields")
-        tag, v = one(node["kind"])
+        tag, v = statement_kind(node)
         if tag == "Ghost":
             kind, payload = one(v)
             if kind == "Let":

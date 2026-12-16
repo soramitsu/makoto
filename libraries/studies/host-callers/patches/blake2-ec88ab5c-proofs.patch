@@ -1,8 +1,411 @@
 diff --git a/src/blake2.mkt b/src/blake2.mkt
-index 38364c8..d65f628 100644
+index 38364c8..342c41c 100644
 --- a/src/blake2.mkt
 +++ b/src/blake2.mkt
-@@ -315,6 +315,9 @@ pub fn update(s: &mut Stream, data: &[u8], start: usize, end: usize) -> bool {
+@@ -1,238 +1,73 @@
+-// BLAKE2b IV and ten message permutations from RFC 7693.
+-const IV: [u64; 8] = [
+-    0x6a09e667f3bcc908,
+-    0xbb67ae8584caa73b,
+-    0x3c6ef372fe94f82b,
+-    0xa54ff53a5f1d36f1,
+-    0x510e527fade682d1,
+-    0x9b05688c2b3e6c1f,
+-    0x1f83d9abfb41bd6b,
+-    0x5be0cd19137e2179,
+-];
+-const SIGMA: [u8; 160] = [
+-    0,
+-    1,
+-    2,
+-    3,
+-    4,
+-    5,
+-    6,
+-    7,
+-    8,
+-    9,
+-    10,
+-    11,
+-    12,
+-    13,
+-    14,
+-    15,
+-    14,
+-    10,
+-    4,
+-    8,
+-    9,
+-    15,
+-    13,
+-    6,
+-    1,
+-    12,
+-    0,
+-    2,
+-    11,
+-    7,
+-    5,
+-    3,
+-    11,
+-    8,
+-    12,
+-    0,
+-    5,
+-    2,
+-    15,
+-    13,
+-    10,
+-    14,
+-    3,
+-    6,
+-    7,
+-    1,
+-    9,
+-    4,
+-    7,
+-    9,
+-    3,
+-    1,
+-    13,
+-    12,
+-    11,
+-    14,
+-    2,
+-    6,
+-    5,
+-    10,
+-    4,
+-    0,
+-    15,
+-    8,
+-    9,
+-    0,
+-    5,
+-    7,
+-    2,
+-    4,
+-    10,
+-    15,
+-    14,
+-    1,
+-    11,
+-    12,
+-    6,
+-    8,
+-    3,
+-    13,
+-    2,
+-    12,
+-    6,
+-    10,
+-    0,
+-    11,
+-    8,
+-    3,
+-    4,
+-    13,
+-    7,
+-    5,
+-    15,
+-    14,
+-    1,
+-    9,
+-    12,
+-    5,
+-    1,
+-    15,
+-    14,
+-    13,
+-    4,
+-    10,
+-    0,
+-    7,
+-    6,
+-    3,
+-    9,
+-    2,
+-    8,
+-    11,
+-    13,
+-    11,
+-    7,
+-    14,
+-    12,
+-    1,
+-    3,
+-    9,
+-    5,
+-    0,
+-    15,
+-    4,
+-    8,
+-    6,
+-    2,
+-    10,
+-    6,
+-    15,
+-    14,
+-    9,
+-    11,
+-    3,
+-    0,
+-    8,
+-    12,
+-    2,
+-    13,
+-    7,
+-    1,
+-    4,
+-    10,
+-    5,
+-    10,
+-    2,
+-    8,
+-    4,
+-    7,
+-    6,
+-    1,
+-    5,
+-    15,
+-    11,
+-    9,
+-    14,
+-    3,
+-    12,
+-    13,
+-    0,
+-];
+-
+ fn ror(word: u64, bits: u32) -> u64
+     requires 0 < bits < 64
++    ensures result == rotate(word, bits)
+ {
+     (word >> bits) | (word <<% (64 - bits))
+ }
+
+-fn mix(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64)
+-    requires a < 16 && b < 16 && c < 16 && d < 16
++fn initialize(h: &[u64; 8], count: u64, last: bool) -> [u64; 16]
++    ensures result == seeded(h, count, last)
+ {
+-    v[a] = v[a] +% v[b] +% x;
+-    v[d] = ror(v[d] ^ v[a], 32);
+-    v[c] = v[c] +% v[d];
+-    v[b] = ror(v[b] ^ v[c], 24);
+-    v[a] = v[a] +% v[b] +% y;
+-    v[d] = ror(v[d] ^ v[a], 16);
+-    v[c] = v[c] +% v[d];
+-    v[b] = ror(v[b] ^ v[c], 63);
++    [
++        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
++        IV[0], IV[1], IV[2], IV[3], IV[4] ^ count, IV[5],
++        if last { !IV[6] } else { IV[6] }, IV[7],
++    ]
+ }
+
+-fn compress(h: &mut [u64; 8], m: &[u64; 16], count: u64, last: bool) {
+-    let mut v: [u64; 16] = [0; 16];
+-    let iv = IV;
++fn permute(initial: [u64; 16], m: &[u64; 16]) -> [u64; 16]
++    ensures result == mixes(initial, m, 96)
++{
++    let mut v = initial;
++    let schedule = SIGMA;
+     let mut i: usize = 0;
+-    while i < 8
+-        invariant i <= 8
+-        decreases 8 - i
++    while i < 96
++        invariant i <= 96
++        invariant v == mixes(initial, m, i as int)
++        decreases 96 - i
+     {
+-        v[i] = h[i];
+-        v[i + 8] = iv[i];
++        let step = (i / 4) % 2;
++        let ai = i % 4;
++        let bi = 4 + (ai + step) % 4;
++        let ci = 8 + (ai + 2 * step) % 4;
++        let di = 12 + (ai + 3 * step) % 4;
++        let p = (i % 80) * 2;
++        let x = m[schedule[p] as usize];
++        let y = m[schedule[p + 1] as usize];
++        let mut a = v[ai];
++        let mut b = v[bi];
++        let mut c = v[ci];
++        let mut d = v[di];
++        a = a +% b +% x;
++        d = ror(d ^ a, 32);
++        c = c +% d;
++        b = ror(b ^ c, 24);
++        a = a +% b +% y;
++        d = ror(d ^ a, 16);
++        c = c +% d;
++        b = ror(b ^ c, 63);
++        v[ai] = a;
++        v[bi] = b;
++        v[ci] = c;
++        v[di] = d;
+         i += 1;
+     }
+-    v[12] ^= count;
+-    if last {
+-        v[14] = !v[14];
+-    }
+-    let schedule = SIGMA;
+-    let mut round: usize = 0;
+-    while round < 12
+-        invariant round <= 12
+-        decreases 12 - round
+-    {
+-        let p = (round % 10) * 16;
+-        mix(&mut v, 0, 4, 8, 12, m[schedule[p + 0] as usize], m[schedule[p + 1] as usize]);
+-        mix(&mut v, 1, 5, 9, 13, m[schedule[p + 2] as usize], m[schedule[p + 3] as usize]);
+-        mix(&mut v, 2, 6, 10, 14, m[schedule[p + 4] as usize], m[schedule[p + 5] as usize]);
+-        mix(&mut v, 3, 7, 11, 15, m[schedule[p + 6] as usize], m[schedule[p + 7] as usize]);
+-        mix(&mut v, 0, 5, 10, 15, m[schedule[p + 8] as usize], m[schedule[p + 9] as usize]);
+-        mix(&mut v, 1, 6, 11, 12, m[schedule[p + 10] as usize], m[schedule[p + 11] as usize]);
+-        mix(&mut v, 2, 7, 8, 13, m[schedule[p + 12] as usize], m[schedule[p + 13] as usize]);
+-        mix(&mut v, 3, 4, 9, 14, m[schedule[p + 14] as usize], m[schedule[p + 15] as usize]);
++    v
++}
+
+-        round += 1;
+-    }
+-    i = 0;
+-    while i < 8
+-        invariant i <= 8
+-        decreases 8 - i
+-    {
+-        h[i] = h[i] ^ v[i] ^ v[i + 8];
+-        i += 1;
+-    }
++fn compress(h: &mut [u64; 8], m: &[u64; 16], count: u64, last: bool)
++    ensures h == compressed(old(h), m, count, last)
++{
++    let initial = initialize(&h, count, last);
++    let v = permute(initial, &m);
++    h[0] = h[0] ^ v[0] ^ v[8];
++    h[1] = h[1] ^ v[1] ^ v[9];
++    h[2] = h[2] ^ v[2] ^ v[10];
++    h[3] = h[3] ^ v[3] ^ v[11];
++    h[4] = h[4] ^ v[4] ^ v[12];
++    h[5] = h[5] ^ v[5] ^ v[13];
++    h[6] = h[6] ^ v[6] ^ v[14];
++    h[7] = h[7] ^ v[7] ^ v[15];
+ }
+
+ pub fn blake2b(data: &[u8], out: &mut [u8]) -> bool {
+@@ -240,39 +75,65 @@ pub fn blake2b(data: &[u8], out: &mut [u8]) -> bool {
+ }
+
+ pub fn blake2b_prefix(data: &[u8], used: usize, out: &mut [u8]) -> bool {
+-    if used > data.len() {
+-        return false;
+-    }
+-    if out.len() == 0 || out.len() > 64 {
++    if used > data.len() || out.len() == 0 || out.len() > 64 {
+         return false;
+     }
++    let h = final_words(&data, used, out.len());
++    write_digest(&h, &mut out);
++    true
++}
++
++fn final_words(data: &[u8], used: usize, width: usize) -> [u64; 8]
++    requires used <= data.len() && 0 < width <= 64
++    ensures result == last_block(data, used as int, width as int)
++{
+     let mut h = IV;
+-    // Fanout and depth are one, key length is zero, digest length is in bytes.
+-    h[0] ^= 0x01010000 | (out.len() as u64);
+-    let mut at: usize = 0;
+-    while used - at > 128
+-        invariant at <= used
+-        decreases used - at
++    h[0] ^= 0x01010000 | (width as u64);
++    let n = if used == 0 { 0usize } else { (used - 1) / 128 };
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        invariant h == blocks(data, width as int, i as int)
++        decreases n - i
+     {
+-        let words = load_block(&data, at, 128);
+-        at += 128;
+-        compress(&mut h, &words, at as u64, false);
++        let m = load_block(&data, 128 * i, 128);
++        i += 1;
++        compress(&mut h, &m, (128 * i) as% u64, false);
+     }
+-    let tail = load_block(&data, at, used - at);
+-    compress(&mut h, &tail, used as u64, true);
+-    write_digest(&h, &mut out);
+-    true
++    let at = 128 * n;
++    let m = load_block(&data, at, used - at);
++    compress(&mut h, &m, used as% u64, true);
++    h
++}
++
++fn serialize(h: &[u64; 8]) -> [u8; 64]
++    ensures result == serialized64(h, 64)
++{
++    let mut out = [0u8; 64];
++    let mut i: usize = 0;
++    while i < 64
++        invariant i <= 64
++        invariant out == serialized64(h, i as int)
++        decreases 64 - i
++    {
++        out[i] = (h[i / 8] >> (((i % 8) * 8) as u32)) as% u8;
++        i += 1;
++    }
++    out
+ }
+
+ fn write_digest(h: &[u64; 8], out: &mut [u8])
+     requires out.len() <= 64
++    ensures out == serialized64(h, 64).subrange(0, out.len())
+ {
++    let bytes = serialize(&h);
+     let mut i: usize = 0;
+     while i < out.len()
+         invariant i <= out.len()
++        invariant out.subrange(0, i) == bytes.subrange(0, i)
+         decreases out.len() - i
+     {
+-        out[i] = (h[i / 8] >> ((i % 8) as u32 * 8)) as% u8;
++        out[i] = bytes[i];
+         i += 1;
+     }
+ }
+@@ -283,12 +144,18 @@ pub fn start() -> Stream {
+     Stream { h: h, words: [0u64; 16], bytes: 0 }
+ }
+
++fn with_person(iv: [u64; 8], person: &[u8; 16]) -> Stream
++    ensures result == personalized(iv, person)
++{
++    let p = load_block(&person, 0, 16);
++    let mut h = iv;
++    h[6] ^= p[0];
++    h[7] ^= p[1];
++    Stream { h: h, words: [0u64; 16], bytes: 0 }
++}
++
+ pub fn start_personal(person: &[u8; 16]) -> Stream {
+-    let mut state = start();
+-    let words = load_block(&person, 0, 16);
+-    state.h[6] ^= words[0];
+-    state.h[7] ^= words[1];
+-    state
++    with_person(START256, &person)
+ }
+
+ pub fn push(s: &mut Stream, byte: u8) -> bool {
+@@ -315,6 +182,9 @@ pub fn update(s: &mut Stream, data: &[u8], start: usize, end: usize) -> bool {
      let mut at = start;
      // Complete the pending partial block without compressing a possible final block.
      while at < end && s.bytes % 128 != 0
@@ -12,7 +415,7 @@ index 38364c8..d65f628 100644
          decreases end - at
      {
          let offset = (s.bytes % 128) as usize;
-@@ -323,6 +326,9 @@ pub fn update(s: &mut Stream, data: &[u8], start: usize, end: usize) -> bool {
+@@ -323,6 +193,9 @@ pub fn update(s: &mut Stream, data: &[u8], start: usize, end: usize) -> bool {
          at += 1;
      }
      while at < end
@@ -22,7 +425,56 @@ index 38364c8..d65f628 100644
          decreases end - at
      {
          if s.bytes != 0 {
-@@ -637,6 +643,7 @@ fn streaming_block_edges_and_forks() {
+@@ -342,35 +215,30 @@ pub fn finish(s: &Stream) -> [u8; 32] {
+     let mut h = s.h;
+     compress(&mut h, &s.words, s.bytes, true);
+     let mut out = [0u8; 32];
+-    write_digest(&h, &mut out);
++    let mut i: usize = 0;
++    while i < 32
++        invariant i <= 32
++        invariant out == serialized32(h, i as int)
++        decreases 32 - i
++    {
++        out[i] = (h[i / 8] >> (((i % 8) * 8) as u32)) as% u8;
++        i += 1;
++    }
+     out
+ }
+
+ fn load_block(data: &[u8], at: usize, size: usize) -> [u64; 16]
+     requires at <= data.len() && size <= 128 && size <= data.len() - at
++    ensures result == packed(data, at as int, size as int)
+ {
+-    let mut words: [u64; 16] = [0; 16];
++    let mut words = [0u64; 16];
+     let mut i: usize = 0;
+-    while size - i >= 8
+-        invariant i <= size
+-        decreases size - i
+-    {
+-        let p = at + i;
+-        words[i / 8] = data[p] as u64
+-            | ((data[p + 1] as u64) <<% 8)
+-            | ((data[p + 2] as u64) <<% 16)
+-            | ((data[p + 3] as u64) <<% 24)
+-            | ((data[p + 4] as u64) <<% 32)
+-            | ((data[p + 5] as u64) <<% 40)
+-            | ((data[p + 6] as u64) <<% 48)
+-            | ((data[p + 7] as u64) <<% 56);
+-        i += 8;
+-    }
+     while i < size
+         invariant i <= size
++        invariant words == packed(data, at as int, i as int)
+         decreases size - i
+     {
+-        words[i / 8] |= (data[at + i] as u64) <<% ((i % 8) as u32 * 8);
++        words[i / 8] |= (data[at + i] as u64) <<% (((i % 8) * 8) as u32);
+         i += 1;
+     }
+     words
+@@ -637,6 +505,7 @@ fn streaming_block_edges_and_forks() {
      let mut n: usize = 0;
      while n <= 385
          invariant n <= 386
@@ -30,7 +482,31 @@ index 38364c8..d65f628 100644
          decreases 386 - n
      {
          if n % 128 <= 1 || n % 128 == 127 || n == 7 || n == 8 || n == 9 {
-@@ -781,6 +788,7 @@ fn streamed_512_crosses_a_full_block() {
+@@ -675,11 +544,7 @@ pub fn start512() -> Stream512 {
+     Stream512 { inner: Stream { h: h, words: [0u64; 16], bytes: 0 } }
+ }
+ pub fn start512_personal(person: &[u8; 16]) -> Stream512 {
+-    let mut s = start512();
+-    let words = load_block(&person, 0, 16);
+-    s.inner.h[6] ^= words[0];
+-    s.inner.h[7] ^= words[1];
+-    s
++    Stream512 { inner: with_person(START512, &person) }
+ }
+
+ pub fn update512(s: &mut Stream512, data: &[u8], start: usize, end: usize) -> bool {
+@@ -771,9 +636,7 @@ pub fn push512(s: &mut Stream512, byte: u8) -> bool {
+ pub fn finish512(s: &Stream512) -> [u8; 64] {
+     let mut h = s.inner.h;
+     compress(&mut h, &s.inner.words, s.inner.bytes, true);
+-    let mut out = [0u8; 64];
+-    write_digest(&h, &mut out);
+-    out
++    serialize(&h)
+ }
+ #[test]
+ fn streamed_512_crosses_a_full_block() {
+@@ -781,6 +644,7 @@ fn streamed_512_crosses_a_full_block() {
      let data = [170u8; 129];
      let mut i: usize = 0;
      while i < data.len()
@@ -38,7 +514,7 @@ index 38364c8..d65f628 100644
          decreases data.len() - i
      {
          let ok = push512(&mut initial, data[i]);
-@@ -806,6 +814,7 @@ fn range_updates_match_byte_pushes_at_every_block_join_and_refuse_atomically() {
+@@ -806,6 +670,7 @@ fn range_updates_match_byte_pushes_at_every_block_join_and_refuse_atomically() {
      let mut expected = start();
      i = 4;
      while i < 389
@@ -46,56 +522,719 @@ index 38364c8..d65f628 100644
          decreases 389 - i
      {
          let added = push(&mut expected, data[i]);
+@@ -924,107 +789,124 @@ fn personalized_256_resumes_after_a_full_block() {
+     assert actual == expected;
+ }
+
+-// RFC 7693 BLAKE2s uses 32-bit words and ten rounds.
+-const IV32: [u32; 8] = [
+-    0x6a09e667,
+-    0xbb67ae85,
+-    0x3c6ef372,
+-    0xa54ff53a,
+-    0x510e527f,
+-    0x9b05688c,
+-    0x1f83d9ab,
+-    0x5be0cd19,
+-];
+ fn ror32(word: u32, bits: u32) -> u32
+     requires 0 < bits < 32
++    ensures result == rotate32(word, bits)
+ {
+     (word >> bits) | (word <<% (32 - bits))
+ }
+
+-fn mix32(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32)
+-    requires a < 16 && b < 16 && c < 16 && d < 16
++fn initialize32(h: &[u32; 8], count: u64, last: bool) -> [u32; 16]
++    ensures result == seeded32(h, count, last)
+ {
+-    v[a] = v[a] +% v[b] +% x;
+-    v[d] = ror32(v[d] ^ v[a], 16);
+-    v[c] = v[c] +% v[d];
+-    v[b] = ror32(v[b] ^ v[c], 12);
+-    v[a] = v[a] +% v[b] +% y;
+-    v[d] = ror32(v[d] ^ v[a], 8);
+-    v[c] = v[c] +% v[d];
+-    v[b] = ror32(v[b] ^ v[c], 7);
++    [
++        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
++        IV32[0], IV32[1], IV32[2], IV32[3], IV32[4] ^ (count as% u32), IV32[5] ^ ((count >> 32) as u32),
++        if last { !IV32[6] } else { IV32[6] }, IV32[7],
++    ]
+ }
+
+-fn compress32(h: &mut [u32; 8], m: &[u32; 16], count: u64, last: bool) {
+-    let mut v: [u32; 16] = [0; 16];
+-    let iv = IV32;
++fn permute32(initial: [u32; 16], m: &[u32; 16]) -> [u32; 16]
++    ensures result == mixes32(initial, m, 80)
++{
++    let mut v = initial;
++    let schedule = SIGMA;
+     let mut i: usize = 0;
+-    while i < 8
+-        invariant i <= 8
+-        decreases 8 - i
++    while i < 80
++        invariant i <= 80
++        invariant v == mixes32(initial, m, i as int)
++        decreases 80 - i
+     {
+-        v[i] = h[i];
+-        v[i + 8] = iv[i];
++        let step = (i / 4) % 2;
++        let ai = i % 4;
++        let bi = 4 + (ai + step) % 4;
++        let ci = 8 + (ai + 2 * step) % 4;
++        let di = 12 + (ai + 3 * step) % 4;
++        let p = (i % 80) * 2;
++        let x = m[schedule[p] as usize];
++        let y = m[schedule[p + 1] as usize];
++        let mut a = v[ai];
++        let mut b = v[bi];
++        let mut c = v[ci];
++        let mut d = v[di];
++        a = a +% b +% x;
++        d = ror32(d ^ a, 16);
++        c = c +% d;
++        b = ror32(b ^ c, 12);
++        a = a +% b +% y;
++        d = ror32(d ^ a, 8);
++        c = c +% d;
++        b = ror32(b ^ c, 7);
++        v[ai] = a;
++        v[bi] = b;
++        v[ci] = c;
++        v[di] = d;
+         i += 1;
+     }
+-    v[12] ^= count as% u32;
+-    v[13] ^= (count >> 32) as u32;
+-    if last {
+-        v[14] = !v[14];
+-    }
+-    let schedule = SIGMA;
+-    let mut round: usize = 0;
+-    while round < 10
+-        invariant round <= 10
+-        decreases 10 - round
+-    {
+-        let p = round * 16;
+-        mix32(&mut v, 0, 4, 8, 12, m[schedule[p + 0] as usize], m[schedule[p + 1] as usize]);
+-        mix32(&mut v, 1, 5, 9, 13, m[schedule[p + 2] as usize], m[schedule[p + 3] as usize]);
+-        mix32(&mut v, 2, 6, 10, 14, m[schedule[p + 4] as usize], m[schedule[p + 5] as usize]);
+-        mix32(&mut v, 3, 7, 11, 15, m[schedule[p + 6] as usize], m[schedule[p + 7] as usize]);
+-        mix32(&mut v, 0, 5, 10, 15, m[schedule[p + 8] as usize], m[schedule[p + 9] as usize]);
+-        mix32(&mut v, 1, 6, 11, 12, m[schedule[p + 10] as usize], m[schedule[p + 11] as usize]);
+-        mix32(&mut v, 2, 7, 8, 13, m[schedule[p + 12] as usize], m[schedule[p + 13] as usize]);
+-        mix32(&mut v, 3, 4, 9, 14, m[schedule[p + 14] as usize], m[schedule[p + 15] as usize]);
++    v
++}
+
+-        round += 1;
+-    }
+-    i = 0;
+-    while i < 8
+-        invariant i <= 8
+-        decreases 8 - i
++fn compress32(h: &mut [u32; 8], m: &[u32; 16], count: u64, last: bool)
++    ensures h == compressed32(old(h), m, count, last)
++{
++    let initial = initialize32(&h, count, last);
++    let v = permute32(initial, &m);
++    h[0] = h[0] ^ v[0] ^ v[8];
++    h[1] = h[1] ^ v[1] ^ v[9];
++    h[2] = h[2] ^ v[2] ^ v[10];
++    h[3] = h[3] ^ v[3] ^ v[11];
++    h[4] = h[4] ^ v[4] ^ v[12];
++    h[5] = h[5] ^ v[5] ^ v[13];
++    h[6] = h[6] ^ v[6] ^ v[14];
++    h[7] = h[7] ^ v[7] ^ v[15];
++}
++
++fn load_block32(data: &[u8], at: usize, size: usize) -> [u32; 16]
++    requires at <= data.len() && size <= 64 && size <= data.len() - at
++    ensures result == packed32(data, at as int, size as int)
++{
++    let mut words = [0u32; 16];
++    let mut i: usize = 0;
++    while i < size
++        invariant i <= size
++        invariant words == packed32(data, at as int, i as int)
++        decreases size - i
+     {
+-        h[i] = h[i] ^ v[i] ^ v[i + 8];
++        words[i / 4] |= (data[at + i] as u32) <<% (((i % 4) * 8) as u32);
+         i += 1;
+     }
++    words
+ }
+
+-pub fn blake2s256(data: &[u8]) -> [u8; 32] {
++fn final_words32(data: &[u8]) -> [u32; 8]
++    ensures result == last32(data)
++{
+     let mut h = IV32;
+     h[0] ^= 0x01010020;
+-    let mut at: usize = 0;
+-    let mut last = false;
+-    while !last
+-        invariant at <= data.len()
+-        decreases (data.len() - at) + (if last { 0 } else { 1 })
++    let n = if data.len() == 0 { 0usize } else { (data.len() - 1) / 64 };
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        invariant h == blocks32(data, i as int)
++        decreases n - i
+     {
+-        let left = data.len() - at;
+-        let count = if left < 64 { left } else { 64usize };
+-        let mut words = [0u32; 16];
+-        let mut i: usize = 0;
+-        while i < count
+-            decreases count - i
+-        {
+-            words[i / 4] |= (data[at + i] as u32) <<% (((i % 4) * 8) as u32);
+-            i += 1;
+-        }
+-        at += count;
+-        last = at == data.len();
+-        compress32(&mut h, &words, at as u64, last);
++        let m = load_block32(&data, 64 * i, 64);
++        i += 1;
++        compress32(&mut h, &m, (64 * i) as% u64, false);
+     }
++    let at = 64 * n;
++    let m = load_block32(&data, at, data.len() - at);
++    compress32(&mut h, &m, data.len() as% u64, true);
++    h
++}
++
++pub fn blake2s256(data: &[u8]) -> [u8; 32] {
++    let h = final_words32(&data);
+     let mut out = [0u8; 32];
+     let mut i: usize = 0;
+     while i < 32
++        invariant i <= 32
++        invariant out == small_bytes32(h, i as int)
+         decreases 32 - i
+     {
+         out[i] = (h[i / 4] >> (((i % 4) * 8) as u32)) as% u8;
 diff --git a/src/blake2.spec.mkt b/src/blake2.spec.mkt
-index d8609c8..e1a11c6 100644
+index d8609c8..15081de 100644
 --- a/src/blake2.spec.mkt
 +++ b/src/blake2.spec.mkt
-@@ -21,7 +21,8 @@ pub fn start() -> Stream
-     ensures result.bytes == 0;
- 
+@@ -1,12 +1,430 @@
++// BLAKE2b IV and ten message permutations from RFC 7693.
++const IV: [u64; 8] = [
++    0x6a09e667f3bcc908,
++    0xbb67ae8584caa73b,
++    0x3c6ef372fe94f82b,
++    0xa54ff53a5f1d36f1,
++    0x510e527fade682d1,
++    0x9b05688c2b3e6c1f,
++    0x1f83d9abfb41bd6b,
++    0x5be0cd19137e2179,
++];
++const SIGMA: [u8; 160] = [
++    0,
++    1,
++    2,
++    3,
++    4,
++    5,
++    6,
++    7,
++    8,
++    9,
++    10,
++    11,
++    12,
++    13,
++    14,
++    15,
++    14,
++    10,
++    4,
++    8,
++    9,
++    15,
++    13,
++    6,
++    1,
++    12,
++    0,
++    2,
++    11,
++    7,
++    5,
++    3,
++    11,
++    8,
++    12,
++    0,
++    5,
++    2,
++    15,
++    13,
++    10,
++    14,
++    3,
++    6,
++    7,
++    1,
++    9,
++    4,
++    7,
++    9,
++    3,
++    1,
++    13,
++    12,
++    11,
++    14,
++    2,
++    6,
++    5,
++    10,
++    4,
++    0,
++    15,
++    8,
++    9,
++    0,
++    5,
++    7,
++    2,
++    4,
++    10,
++    15,
++    14,
++    1,
++    11,
++    12,
++    6,
++    8,
++    3,
++    13,
++    2,
++    12,
++    6,
++    10,
++    0,
++    11,
++    8,
++    3,
++    4,
++    13,
++    7,
++    5,
++    15,
++    14,
++    1,
++    9,
++    12,
++    5,
++    1,
++    15,
++    14,
++    13,
++    4,
++    10,
++    0,
++    7,
++    6,
++    3,
++    9,
++    2,
++    8,
++    11,
++    13,
++    11,
++    7,
++    14,
++    12,
++    1,
++    3,
++    9,
++    5,
++    0,
++    15,
++    4,
++    8,
++    6,
++    2,
++    10,
++    6,
++    15,
++    14,
++    9,
++    11,
++    3,
++    0,
++    8,
++    12,
++    2,
++    13,
++    7,
++    1,
++    4,
++    10,
++    5,
++    10,
++    2,
++    8,
++    4,
++    7,
++    6,
++    1,
++    5,
++    15,
++    11,
++    9,
++    14,
++    3,
++    12,
++    13,
++    0,
++];
++
++// RFC 7693 BLAKE2s uses 32-bit words and ten rounds.
++const IV32: [u32; 8] = [
++    0x6a09e667,
++    0xbb67ae85,
++    0x3c6ef372,
++    0xa54ff53a,
++    0x510e527f,
++    0x9b05688c,
++    0x1f83d9ab,
++    0x5be0cd19,
++];
++
++spec fn rotate(x: u64, k: u32) -> u64
++    requires 0 < k < 64
++{
++    (x >> k) | (x <<% (64u32 -% k))
++}
++
++spec fn seeded(h: [u64; 8], count: u64, last: bool) -> [u64; 16] {
++    [
++        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
++        IV[0], IV[1], IV[2], IV[3], IV[4] ^ count, IV[5],
++        if last { !IV[6] } else { IV[6] }, IV[7],
++    ]
++}
++
++// Each round mixes four columns then four diagonals. SIGMA selects two
++// message words per mix, restarting the permutation schedule after round ten.
++spec fn mixes(initial: [u64; 16], m: [u64; 16], n: int) -> [u64; 16]
++    requires 0 <= n <= 96
++    decreases n
++{
++    if n == 0 {
++        initial
++    } else {
++        let v = mixes(initial, m, n - 1);
++        let step = ((n - 1) / 4) % 2;
++        let ai = (n - 1) % 4;
++        let bi = 4 + (ai + step) % 4;
++        let ci = 8 + (ai + 2 * step) % 4;
++        let di = 12 + (ai + 3 * step) % 4;
++        let p = ((n - 1) % 80) * 2;
++        let x = m[SIGMA[p] as int];
++        let y = m[SIGMA[p + 1] as int];
++        let a0 = v[ai] +% v[bi] +% x;
++        let d0 = rotate(v[di] ^ a0, 32);
++        let c0 = v[ci] +% d0;
++        let b0 = rotate(v[bi] ^ c0, 24);
++        let a = a0 +% b0 +% y;
++        let d = rotate(d0 ^ a, 16);
++        let c = c0 +% d;
++        let b = rotate(b0 ^ c, 63);
++        v.update(ai, a).update(bi, b).update(ci, c).update(di, d)
++    }
++}
++
++spec fn compressed(h: [u64; 8], m: [u64; 16], count: u64, last: bool) -> [u64; 8] {
++    let v = mixes(seeded(h, count, last), m, 96);
++    [
++        h[0] ^ v[0] ^ v[8],
++        h[1] ^ v[1] ^ v[9],
++        h[2] ^ v[2] ^ v[10],
++        h[3] ^ v[3] ^ v[11],
++        h[4] ^ v[4] ^ v[12],
++        h[5] ^ v[5] ^ v[13],
++        h[6] ^ v[6] ^ v[14],
++        h[7] ^ v[7] ^ v[15],
++    ]
++}
++
++spec fn rotate32(x: u32, k: u32) -> u32
++    requires 0 < k < 32
++{
++    (x >> k) | (x <<% (32u32 -% k))
++}
++
++spec fn seeded32(h: [u32; 8], count: u64, last: bool) -> [u32; 16] {
++    [
++        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
++        IV32[0], IV32[1], IV32[2], IV32[3], IV32[4] ^ (count as% u32), IV32[5] ^ ((count >> 32) as u32),
++        if last { !IV32[6] } else { IV32[6] }, IV32[7],
++    ]
++}
++
++// Each round mixes four columns then four diagonals. SIGMA selects two
++// message words per mix, restarting the permutation schedule after round ten.
++spec fn mixes32(initial: [u32; 16], m: [u32; 16], n: int) -> [u32; 16]
++    requires 0 <= n <= 80
++    decreases n
++{
++    if n == 0 {
++        initial
++    } else {
++        let v = mixes32(initial, m, n - 1);
++        let step = ((n - 1) / 4) % 2;
++        let ai = (n - 1) % 4;
++        let bi = 4 + (ai + step) % 4;
++        let ci = 8 + (ai + 2 * step) % 4;
++        let di = 12 + (ai + 3 * step) % 4;
++        let p = ((n - 1) % 80) * 2;
++        let x = m[SIGMA[p] as int];
++        let y = m[SIGMA[p + 1] as int];
++        let a0 = v[ai] +% v[bi] +% x;
++        let d0 = rotate32(v[di] ^ a0, 16);
++        let c0 = v[ci] +% d0;
++        let b0 = rotate32(v[bi] ^ c0, 12);
++        let a = a0 +% b0 +% y;
++        let d = rotate32(d0 ^ a, 8);
++        let c = c0 +% d;
++        let b = rotate32(b0 ^ c, 7);
++        v.update(ai, a).update(bi, b).update(ci, c).update(di, d)
++    }
++}
++
++spec fn compressed32(h: [u32; 8], m: [u32; 16], count: u64, last: bool) -> [u32; 8] {
++    let v = mixes32(seeded32(h, count, last), m, 80);
++    [
++        h[0] ^ v[0] ^ v[8],
++        h[1] ^ v[1] ^ v[9],
++        h[2] ^ v[2] ^ v[10],
++        h[3] ^ v[3] ^ v[11],
++        h[4] ^ v[4] ^ v[12],
++        h[5] ^ v[5] ^ v[13],
++        h[6] ^ v[6] ^ v[14],
++        h[7] ^ v[7] ^ v[15],
++    ]
++}
++
++spec fn serialized32(h: [u64; 8], n: int) -> [u8; 32]
++    requires 0 <= n <= 32
++    decreases n
++{
++    if n == 0 {
++        [0u8; 32]
++    } else {
++        let i = n - 1;
++        let byte = (h[i / 8] >> (((i % 8) * 8) as u32)) as% u8;
++        serialized32(h, n - 1).update(i, byte)
++    }
++}
++
++spec fn serialized64(h: [u64; 8], n: int) -> [u8; 64]
++    requires 0 <= n <= 64
++    decreases n
++{
++    if n == 0 {
++        [0u8; 64]
++    } else {
++        let i = n - 1;
++        let byte = (h[i / 8] >> (((i % 8) * 8) as u32)) as% u8;
++        serialized64(h, n - 1).update(i, byte)
++    }
++}
++
++spec fn small_bytes32(h: [u32; 8], n: int) -> [u8; 32]
++    requires 0 <= n <= 32
++    decreases n
++{
++    if n == 0 {
++        [0u8; 32]
++    } else {
++        let i = n - 1;
++        let byte = (h[i / 4] >> (((i % 4) * 8) as u32)) as% u8;
++        small_bytes32(h, n - 1).update(i, byte)
++    }
++}
++
++// Load exactly the designated bytes and zero the rest of the final block.
++spec fn packed32(data: Seq<u8>, at: int, n: int) -> [u32; 16]
++    requires 0 <= at && 0 <= n <= 64 && at + n <= data.len()
++    decreases n
++{
++    if n == 0 {
++        [0u32; 16]
++    } else {
++        let words = packed32(data, at, n - 1);
++        let i = n - 1;
++        words.update(i / 4, words[i / 4] | ((data[at + i] as u32) <<% (((i % 4) * 8) as u32)))
++    }
++}
++
++// Compress n non-final blocks. The last complete block is kept for
++// finalization when the length is a nonzero multiple of 64.
++spec fn blocks32(data: Seq<u8>, n: int) -> [u32; 8]
++    requires 0 <= n && 64 * n <= data.len()
++    decreases n
++{
++    if n == 0 {
++        IV32.update(0, IV32[0] ^ 0x01010020)
++    } else {
++        let h = blocks32(data, n - 1);
++        let m = packed32(data, 64 * (n - 1), 64);
++        compressed32(h, m, (64 * n) as% u64, false)
++    }
++}
++
++spec fn last32(data: Seq<u8>) -> [u32; 8] {
++    let n = if data.len() == 0 { 0 } else { (data.len() - 1) / 64 };
++    let h = blocks32(data, n);
++    let m = packed32(data, 64 * n, data.len() - 64 * n);
++    compressed32(h, m, data.len() as% u64, true)
++}
++
++// Load exactly the designated bytes and zero the rest of the final block.
++spec fn packed(data: Seq<u8>, at: int, n: int) -> [u64; 16]
++    requires 0 <= at && 0 <= n <= 128 && at + n <= data.len()
++    decreases n
++{
++    if n == 0 {
++        [0u64; 16]
++    } else {
++        let words = packed(data, at, n - 1);
++        let i = n - 1;
++        words.update(i / 8, words[i / 8] | ((data[at + i] as u64) <<% (((i % 8) * 8) as u32)))
++    }
++}
++
++
++// Initialize the parameter word with fanout and depth one. A BLAKE2b
++// digest of a different length starts from a different chaining value.
++spec fn blocks(data: Seq<u8>, width: int, n: int) -> [u64; 8]
++    requires 0 < width <= 64 && 0 <= n && 128 * n <= data.len()
++    decreases n
++{
++    if n == 0 {
++        IV.update(0, IV[0] ^ (0x01010000u64 | (width as% u64)))
++    } else {
++        let h = blocks(data, width, n - 1);
++        let m = packed(data, 128 * (n - 1), 128);
++        compressed(h, m, (128 * n) as% u64, false)
++    }
++}
++
++spec fn last_block(data: Seq<u8>, used: int, width: int) -> [u64; 8]
++    requires 0 < width <= 64 && 0 <= used <= data.len()
++{
++    let n = if used == 0 { 0 } else { (used - 1) / 128 };
++    let h = blocks(data, width, n);
++    let m = packed(data, 128 * n, used - 128 * n);
++    compressed(h, m, used as% u64, true)
++}
++
+ /// Compute unkeyed sequential BLAKE2b with a digest as long as the output slice.
+ pub fn blake2b(data: &[u8], out: &mut [u8]) -> bool
+     ensures result == (0 < out.len() && out.len() <= 64)
+-    ensures !result ==> out == old(out);
++    ensures !result ==> out == old(out)
++    ensures result ==> out == serialized64(last_block(data, data.len(), out.len()), 64).subrange(0, out.len());
+
+ /// Hash exactly the initialized prefix of a caller-owned buffer.
+ pub fn blake2b_prefix(data: &[u8], used: usize, out: &mut [u8]) -> bool
+     ensures result == (used <= data.len() && 0 < out.len() && out.len() <= 64)
+-    ensures !result ==> out == old(out);
++    ensures !result ==> out == old(out)
++    ensures result ==> out == serialized64(last_block(data, used as int, out.len()), 64).subrange(0, out.len());
+
+ /// Unkeyed BLAKE2b-256 state. Copying the state forks a message prefix.
+ #[derive(Copy)]
+@@ -16,12 +434,25 @@ pub struct Stream {
+     bytes: u64,
+ }
+
++// Personalization is XORed into the last two words of the parameter block.
++spec fn personalized(iv: [u64; 8], person: [u8; 16]) -> Stream {
++    let p = packed(person, 0, 16);
++    Stream {
++        h: iv.update(6, iv[6] ^ p[0]).update(7, iv[7] ^ p[1]),
++        words: [0u64; 16],
++        bytes: 0,
++    }
++}
++
+ /// Initialize an empty message.
+ pub fn start() -> Stream
+-    ensures result.bytes == 0;
++    ensures result.bytes == 0
++    ensures result == EMPTY256;
+
  /// Start a BLAKE2b-256 stream with the complete 16-byte personalization block.
 -pub fn start_personal(person: &[u8; 16]) -> Stream;
 +pub fn start_personal(person: &[u8; 16]) -> Stream
-+    ensures result.bytes == 0;
- 
++    ensures result.bytes == 0
++    ensures result == personalized(START256, person);
+
  /// Append one byte. A full 64-bit byte counter rejects further input atomically.
  pub fn push(s: &mut Stream, byte: u8) -> bool
-@@ -31,6 +32,9 @@ pub fn push(s: &mut Stream, byte: u8) -> bool
- 
+@@ -31,10 +462,14 @@ pub fn push(s: &mut Stream, byte: u8) -> bool
+
  /// Append the byte range [start, end). Invalid ranges and counter overflow leave the state untouched.
  pub fn update(s: &mut Stream, data: &[u8], start: usize, end: usize) -> bool
 +    ensures result == (start <= end && end <= data.len()
 +        && end as int - start as int <= u64::MAX - old(s).bytes as int)
 +    ensures result ==> s.bytes as int == old(s).bytes as int + (end as int - start as int)
      ensures !result ==> s == old(s);
- 
+
  /// Return the raw 32-byte digest of this prefix. Further pushes can extend it.
-@@ -42,14 +46,76 @@ pub struct Stream512 {
+-pub fn finish(s: &Stream) -> [u8; 32];
++pub fn finish(s: &Stream) -> [u8; 32]
++    ensures result == serialized32(compressed(s.h, s.words, s.bytes, true), 32);
+
+ /// BLAKE2b-512 streaming state. The type preserves the selected digest length.
+ #[derive(Copy)]
+@@ -42,14 +477,113 @@ pub struct Stream512 {
      inner: Stream,
  }
- 
+
 -pub fn start512() -> Stream512;
 +pub fn start512() -> Stream512
-+    ensures result.inner.bytes == 0;
++    ensures result.inner.bytes == 0
++    ensures result == EMPTY512;
  /// Initialize unkeyed BLAKE2b-512 with the 16-byte personalization field.
 -pub fn start512_personal(person: &[u8; 16]) -> Stream512;
 +pub fn start512_personal(person: &[u8; 16]) -> Stream512
-+    ensures result.inner.bytes == 0;
++    ensures result.inner.bytes == 0
++    ensures result.inner == personalized(START512, person);
  /// Append a checked range. An invalid range or a full counter preserves the state.
  pub fn update512(s: &mut Stream512, data: &[u8], start: usize, end: usize) -> bool
 +    ensures result == (start <= end && end <= data.len()
 +        && end as int - start as int <= u64::MAX - old(s).inner.bytes as int)
 +    ensures result ==> s.inner.bytes as int == old(s).inner.bytes as int + (end as int - start as int)
-+    ensures !result ==> s == old(s);
+     ensures !result ==> s == old(s);
+-pub fn push512(s: &mut Stream512, byte: u8) -> bool;
+-pub fn finish512(s: &Stream512) -> [u8; 64];
 +pub fn push512(s: &mut Stream512, byte: u8) -> bool
 +    ensures result == (old(s).inner.bytes < u64::MAX)
 +    ensures result ==> s.inner.bytes == old(s).inner.bytes + 1
-     ensures !result ==> s == old(s);
--pub fn push512(s: &mut Stream512, byte: u8) -> bool;
- pub fn finish512(s: &Stream512) -> [u8; 64];
- 
++    ensures !result ==> s == old(s);
++pub fn finish512(s: &Stream512) -> [u8; 64]
++    ensures result == serialized64(compressed(s.inner.h, s.inner.words, s.inner.bytes, true), 64);
+
  /// Hash a complete message with the unkeyed RFC 7693 BLAKE2s-256 function.
- pub fn blake2s256(data: &[u8]) -> [u8; 32];
+-pub fn blake2s256(data: &[u8]) -> [u8; 32];
++pub fn blake2s256(data: &[u8]) -> [u8; 32]
++    ensures result == small_bytes32(last32(data), 32);
 +
 +
 +// Empty unkeyed BLAKE2b streams. The digest width modifies the first IV word.
@@ -150,3 +1289,36 @@ index d8609c8..e1a11c6 100644
 +    97,
 +) == true;
 +example push512(EMPTY512 => EMPTY512, 97) != true;
++
++/// Empty unkeyed BLAKE2b-256 stream for specifications of enclosing readers.
++pub spec fn initial_stream() -> Stream {
++    EMPTY256
++}
++
++example finish(ABC256) == [
++    0xbd, 0xdd, 0x81, 0x3c, 0x63, 0x42, 0x39, 0x72,
++    0x31, 0x71, 0xef, 0x3f, 0xee, 0x98, 0x57, 0x9b,
++    0x94, 0x96, 0x4e, 0x3b, 0xb1, 0xcb, 0x3e, 0x42,
++    0x72, 0x62, 0xc8, 0xc0, 0x68, 0xd5, 0x23, 0x19,
++];
++example finish(ABC256) != [0u8; 32];
++
++example finish512(ABC512) == [
++    0xba, 0x80, 0xa5, 0x3f, 0x98, 0x1c, 0x4d, 0x0d,
++    0x6a, 0x27, 0x97, 0xb6, 0x9f, 0x12, 0xf6, 0xe9,
++    0x4c, 0x21, 0x2f, 0x14, 0x68, 0x5a, 0xc4, 0xb7,
++    0x4b, 0x12, 0xbb, 0x6f, 0xdb, 0xff, 0xa2, 0xd1,
++    0x7d, 0x87, 0xc5, 0x39, 0x2a, 0xab, 0x79, 0x2d,
++    0xc2, 0x52, 0xd5, 0xde, 0x45, 0x33, 0xcc, 0x95,
++    0x18, 0xd3, 0x8a, 0xa8, 0xdb, 0xf1, 0x92, 0x5a,
++    0xb9, 0x23, 0x86, 0xed, 0xd4, 0x00, 0x99, 0x23,
++];
++example finish512(ABC512) != [0u8; 64];
++
++example blake2s256(b"abc") == [
++    0x50, 0x8c, 0x5e, 0x8c, 0x32, 0x7c, 0x14, 0xe2,
++    0xe1, 0xa7, 0x2b, 0xa3, 0x4e, 0xeb, 0x45, 0x2f,
++    0x37, 0x45, 0x8b, 0x20, 0x9e, 0xd6, 0x3a, 0x29,
++    0x4d, 0x99, 0x9b, 0x4c, 0x86, 0x67, 0x59, 0x82,
++];
++example blake2s256(b"abc") != [0u8; 32];

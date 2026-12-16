@@ -1075,7 +1075,7 @@ fn signed_norito_with_declaration_examples_rebuilds_and_rejects_mutations() {
 }
 
 fn qualify_signed_norito(norito: &str, sha2: &str, source_tree: &str, expected_goals: usize) {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     let work = Dir::new("signed-norito-release");
     for (name, rev) in [
         ("norito", norito),
@@ -1084,22 +1084,27 @@ fn qualify_signed_norito(norito: &str, sha2: &str, source_tree: &str, expected_g
     ] {
         let dest = work.path().join(name);
         fs::create_dir(&dest).unwrap();
-        let mut git = Command::new("git")
+        // Finish the export before tar reads it. A streaming reader can close
+        // the pipe at the end marker while git is still writing padding.
+        let archive = work.path().join(format!("{name}.tar"));
+        let exported = Command::new("git")
             .current_dir(common::repo().join("libraries").join(name))
             .args(["archive", rev])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let extracted = Command::new("tar")
-            .args(["-xf", "-"])
-            .current_dir(&dest)
-            .stdin(git.stdout.take().unwrap())
+            .stdout(fs::File::create(&archive).unwrap())
             .status()
             .unwrap();
         assert!(
-            git.wait().unwrap().success() && extracted.success(),
-            "export {name} at {rev}"
+            exported.success(),
+            "git archive {name} at {rev}: {exported}"
         );
+        let extracted = Command::new("tar")
+            .arg("-xf")
+            .arg(&archive)
+            .current_dir(&dest)
+            .status()
+            .unwrap();
+        assert!(extracted.success(), "extract {name} at {rev}: {extracted}");
+        fs::remove_file(archive).unwrap();
     }
     let pkg = work.path().join("norito");
     let pkg = pkg.as_path();

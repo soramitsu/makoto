@@ -24,6 +24,52 @@ slice once. It led on seven workloads against the original Rust loop,
 six against the Rust payment shortcut and five with both shortcuts in
 Rust. The combined speed gate remains open on maintenance and overflow.
 
+The [grouped experiment](grouped.md) validates maintenance amounts by
+guarded subtraction and computes three independent checked additions.
+It led on late overflow and both chained million-row trials against
+the strongest Rust control. The maintenance-heavy and carry-heavy
+elapsed comparisons remain open, as does [native Linux P4](linux.md#native-x86-64-measurement).
+
+The [count-first experiment](count.md) makes the successful ARM64
+maintenance path three instructions shorter. It led matched Rust on
+full-width carries in all four runs and trailed on 95% maintenance.
+A direct comparison against grouped shows where the change helps
+and where it costs time. Both versions remain opt-in.
+
+The [caller audit](../../../../formal/native/reconciliation/README.md#rust-caller-and-returned-tuple)
+checks all 16 calls and the returned tuple for the count-first ARM64
+binary. Two [additional timing runs](count.md#two-additional-runs)
+again favored Makoto on the full chain. The separate slices passed
+six and three of seven elapsed gates respectively. The
+[Linux kit](linux.md#count-first-linux-x86-64-measurement) is ready
+for native measurement.
+
+The [deferred maintenance variant](delta.md) reconstructs scheduled
+amounts from the new collected and waived amounts on exit. It keeps the
+checked fallback. Against Rust with the same optimization, it passed
+30 of 31 elapsed comparisons in each of [two campaigns](delta.md#repeat-campaign).
+The [third study](delta.md#third-measurement) covered 16 comparisons
+per control. In the [fourth study](delta.md#fourth-measurement) Makoto
+passed all 16 against matched Rust and 28 of 31 including additional
+seeds. It passed 13 of the same 16 every time, including all eight
+chain runs. This variant remains opt-in. The [stack proof](../../../../formal/native/reconciliation/README.md#deferred-stack-bytes)
+covers the returned tuple and first invalid row with a shared byte
+memory for all three frames of the measured Apple ARM64 image.
+The [driver proof](../../../../formal/native/reconciliation/README.md#receipt-array-to-closure)
+derives the columns and selected closure call from a million seeded
+receipts. For any seed it proves the returned sums and, with a single
+benchmark defect, the exact location and code of the first refusal.
+A separate probe checks every live column byte and exercises retry
+across chunk boundaries. The [linked generator](../../../../formal/native/reconciliation/README.md#linked-receipt-generator)
+checks the fixed seed through the seven sums. Old scratch can survive
+in inactive fields even when it has no effect on the result.
+
+The [bounded projection caller](projection.md) accepts owned or
+borrowed receipts. It processes one batch at a time and exposes the
+global retry index. On the million-row generator, reserved vector
+payload fell by 98.46%. Both matched implementations benefited. The
+new timings include generation and allocation.
+
 ## Reproduce locally
 
 Use a trusted local checkout of the NiuePay reconciliation package, including

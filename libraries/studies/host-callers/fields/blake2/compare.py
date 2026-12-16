@@ -171,6 +171,19 @@ def stream(lib, width):
     def inner(state):
         return state if cls is Stream else state.inner
 
+    # Changing a single personalization bit should change only the
+    # corresponding bit in the last two little-endian chaining words.
+    for bit in range(128):
+        person = (1 << bit).to_bytes(16, 'little')
+        field = Field.from_buffer_copy(person)
+        expected = start()
+        inner(expected).h[6 + bit // 64] ^= 1 << (bit % 64)
+        state = personalized(field)
+        assert bytes(field) == person and bytes(state) == bytes(expected), (label, bit)
+        empty = blake2b(digest_size=width, person=person).digest()
+        check_digest(label + ' personalization', empty, finish, state)
+        assert bytes(state) == bytes(expected), (label, bit)
+
     for person in (None, bytes(16), b'Iroha-PlonkVK-v2', b'PIPA-v2-CircDesc', bytes(range(16)), bytes(range(255, 239, -1))):
         field = Field.from_buffer_copy(person or bytes(16))
 
@@ -182,6 +195,11 @@ def stream(lib, width):
 
         def check_finish(state, data):
             assert inner(state).count == len(data)
+            # A nonempty exact multiple keeps the last *full* block pending.
+            offset = ((len(data) - 1) // 128) * 128 if data else 0
+            pending = b''.join(word.to_bytes(8, 'little') for word in inner(state).words)
+            assert pending == data[offset:].ljust(128, b'\0'), (label, len(data))
+            counts['pending blocks'] += 1
             old = bytes(state)
             check_digest(label + ' stream', digest(data), finish, state)
             assert old == bytes(state)
@@ -250,7 +268,8 @@ def main():
         stream(lib, 32)
         stream(lib, 64)
     counts['hashlib comparisons'] = sum(v for k, v in counts.items() if k.startswith('blake2'))
-    assert counts['hashlib comparisons'] == (17088 if len(sys.argv) >= 3 else 17073)
+    assert counts['hashlib comparisons'] == (17344 if len(sys.argv) >= 3 else 17329)
+    assert counts['pending blocks'] == 12816
     print(json.dumps(counts, indent=2, sort_keys=True))
 
 

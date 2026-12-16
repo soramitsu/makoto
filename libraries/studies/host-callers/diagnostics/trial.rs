@@ -3,6 +3,7 @@ use kamotsu::{certify, commands::Ctx, prove, Reporter};
 use makoto_core::{FnId, IntTy, Program};
 use makoto_interp::{Interpreter, Limits, Outcome, ResourceLimit, Run, Value};
 use std::{collections::BTreeSet, io::BufRead, path::PathBuf};
+use ukehi::ItemKind;
 
 fn count(name: impl std::fmt::Display, passed: bool, run: &Run) -> (u64, u64) {
     assert!(
@@ -70,11 +71,14 @@ fn main() {
     let reporter = Reporter::silent();
     let ctx = Ctx::new(root, &reporter);
     let package = ctx.load().expect("cannot load trial package");
-    if let Some(mode) = args.next() {
-        assert_eq!(mode, "--check-paths");
-        assert!(args.next().is_none());
+    let mode = args.next();
+    assert!(args.next().is_none());
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--check-paths")) {
         assert_eq!(package.name(), "iroha_config");
         return check_paths(package.program());
+    }
+    if let Some(flag) = &mode {
+        assert_eq!(flag, "--open-goals");
     }
     let generated = prove::generate_goals(&package).expect("cannot regenerate obligations");
     let records = certify::examples(&package, &generated);
@@ -133,6 +137,33 @@ fn main() {
         ids.len(),
         records.len()
     );
+    if mode.is_some() {
+        let tests: BTreeSet<_> = package
+            .program()
+            .fns
+            .iter()
+            .filter(|f| f.test)
+            .map(|f| f.name.to_string())
+            .collect();
+        for o in &generated.obligations.list {
+            if replayed.contains(o.id.as_str()) {
+                continue;
+            }
+            let kind = match o.item_kind {
+                ItemKind::Function if tests.contains(&o.item) => "test",
+                ItemKind::Function => "function",
+                ItemKind::RefinementType => "refinement",
+                ItemKind::SpecFn => "spec",
+                ItemKind::Lemma => "lemma",
+                ItemKind::Axiom => "axiom",
+                ItemKind::Example => "example",
+            };
+            let location = package
+                .location(o.span)
+                .unwrap_or_else(|| "generated".to_owned());
+            println!("open goal\t{}\t{kind}\t{location}", o.id);
+        }
+    }
     for reason in reasons(&replayed) {
         let key = (reason.code, reason.subject.unwrap());
         let why = if missing.contains(&key) {

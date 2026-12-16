@@ -158,6 +158,11 @@ impl Platform {
         );
         if runtime {
             command.arg("-fstack-clash-protection");
+            // Keep the generated object's atomic operations within the
+            // ARMv8-A baseline without importing compiler dispatch helpers.
+            if self.machine == elf::AARCH64 {
+                command.arg("-mno-outline-atomics");
+            }
         }
         command.args(COMPILE_OUTPUT);
         command

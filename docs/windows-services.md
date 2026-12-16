@@ -1,0 +1,150 @@
+# Native Windows services
+
+The Windows x86-64 and ARM64 hosts build and verify 0.2 executables with a
+runtime grant in the package manifest and the corresponding capabilities
+in policy. Use the [native Windows build tools](../README.md#build-from-source).
+The release compiler and verifier use the same pinned LLVM installation.
+The console and freestanding services recipes require no Windows SDK or C
+runtime library at release time. The optional static provider has its own inputs.
+
+The console recipes retain their original Kernel32 import list. For a
+program needing the services runtime, Kamotsu selects `cc-windows-x86_64/2`
+or `cc-windows-arm64/2`. These recipes measure the base recipe, compile
+flags, ABI headers, runtime sources, import definitions and linker arguments.
+The Ofuda records `windows-host-runtime/1`. Direct system calls from the
+generated object are refused. The [PE reader](../crates/makoto-cgen/src/recipe/pe.rs)
+checks the named imports separately for Kernel32, Advapi32, BCrypt, Shell32
+and Winsock. Windows supplies the loader, system DLLs and services.
+
+## Behavior and limits
+
+- Each task owns a Windows thread. A semaphore limits active workers.
+  Joining, parking, sleeps, blocking file transfers and socket waits release
+  the worker. Cancellation is cooperative. It does not interrupt an in-flight
+  synchronous disk request or DNS lookup. The initial task and all spawned
+  tasks use the configured stack reservation with space for a guard page.
+- File operations accept UTF-8 paths. Use an NTFS volume. The runtime rejects
+  embedded NULs, UNC and device prefixes, named streams and final reparse
+  points on open. Callers must trust parent directories. File handles are
+  opaque and never reused. Private reads require the caller to own the file
+  and reject grants to other identities. Creation uses a protected user DACL.
+  Directory enumeration uses a handle cursor. `os_sync` reports an error
+  when Windows cannot flush a handle, including read-only directory handles.
+  Do not rely on directory durability.
+- TCP supports IPv4 and IPv6. Listeners use `SO_EXCLUSIVEADDRUSE`. Connect
+  attempts share one timeout after name resolution. Socket waits check
+  deadlines, cancellation and concurrent close. Random bytes use
+  `BCryptGenRandom`. TLS and crypto operations select the separate provider.
+- Arguments and the immutable environment snapshot use UTF-8. Environment
+  names match byte for byte. Windows drive pseudo-variables are omitted.
+  Time operations use the Windows system clock and monotonic tick count.
+
+## Reproduce on each native host
+
+Run these commands in a disposable checkout. Select `aarch64` for Windows
+on ARM64. Keep the same compiler executable for each complete sequence.
+
+```powershell
+$arch = "x86_64"
+cargo build --release --locked -p kamotsu -p makotoc
+cargo build --release --locked -p kamotsu --example echo_core
+cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
+python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture $arch --observer target/release/examples/echo_core.exe
+```
+
+The C ABI regression builds the client twice, compares PE bytes, checks
+import restrictions and runs it against real files, clocks, tasks and TCP
+sockets. The package gate checks `gate`, a file and process-input fixture
+and `echo`. It verifies the Ofuda, executes each PE, rejects changed
+evidence, moves the initial build aside and compares every locked release
+file. These are unreviewed S0 releases with source proof replay and a
+trusted native rebuild. The separate [entry proofs](../formal/native/windows/README.md)
+cover the ten console fixtures. They do not establish service implementation
+correctness.
+
+## Static TLS and cryptography
+
+Use this path for a 0.2 package with a runtime grant and TLS or crypto host
+operations. It selects `cc-windows-x86_64/3` or `cc-windows-arm64/3`.
+Normal console and services programs still use their existing recipes, even
+when the provider is configured.
+
+Provision from a trusted checkout using Python 3.11 or later, Visual Studio
+2022 or 2026 C++ tools for the target, a Windows SDK and the LLVM installation
+described above. Use `aarch64` on Windows ARM64. The
+[supplier lock](../crates/makoto-cgen/src/recipe/windows/providers.json)
+pins OpenSSL 3.5.10, blst 0.3.17 and the portable Perl and jom tools by
+SHA-256. The [builder](../scripts/windows-crypto/build.py) verifies each
+download before extraction, including cached files. All outputs stay in the
+checkout. The SDK and MSVC installation are trusted provisioning inputs.
+Where available the builder prefers MSVC 14.44 and SDK 10.0.26100.0.
+It prints the selected compiler and library paths before building.
+
+```powershell
+$arch = "x86_64"
+python -B scripts/windows-crypto/build.py --architecture $arch
+python -B scripts/windows-crypto/stage.py --architecture $arch
+$env:MAKOTO_WINDOWS_CRYPTO = (Resolve-Path "target/windows-crypto/$arch").Path
+python -B scripts/windows-crypto/check-provider.py --architecture $arch --kamotsu target/release/kamotsu.exe
+python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu target/release/kamotsu.exe
+python -B scripts/windows-crypto/check-tls.py --architecture $arch
+```
+
+Use `--offline --check` on the builder and `--check` on the staging command
+to reproduce and compare an existing installation. Use the same absolute
+checkout path, SDK and MSVC version. MSVC records object paths in archive
+members. The TLS test uses a separate OpenSSL 3 CLI for temporary loopback
+certificates. Pass its path with `--openssl` if automatic discovery fails.
+
+### What the release binds
+
+The [inventory](../scripts/windows-crypto/stage.py) names the target,
+source pins, bridge and ABI sources, three objects, three provider archives,
+three static CRT archives and six SDK import libraries. The compiler
+regenerates `provider.lock` from a fixed file list. `plan --release
+--resolve-tools` shows the inventory digest in the provider's `headers`
+field and the individual file hashes in `libraries`. Review the plan and
+use `--expect-plan` to pin the chosen inputs. A lock shipped with binaries
+does not establish their provenance. Rebuild them from trusted inputs or
+compare the plan against an independently approved digest.
+
+Kamotsu checks each file again when copying it into a private link stage.
+The [recipe](../crates/makoto-cgen/src/recipe/windows/provider.rs) uses the
+static CRT entry, separate names for freestanding I/O and allocation, and
+an explicit link list with default libraries disabled. Winsock imports are
+generated by name. The PE reader checks the extra [DLL and symbol pairs](../crates/makoto-cgen/src/recipe/windows/provider-imports.txt)
+and load configuration only in this recipe. Static import checks do not
+characterize every operation performed inside the CRT or Windows.
+
+### Runtime limits
+
+The client supports TLS 1.3. `os_tls_connect` negotiates a protocol without
+authenticating the peer. Use `os_tls_verified` or `os_tls_client` for peer
+verification. Provide an approved PEM trust store via `SSL_CERT_FILE` or
+`SSL_CERT_DIR`, or pass roots to `os_tls_client`. Trust roots, peer
+certificates, names and time are runtime inputs. The build does not install
+roots or enable a TLS server. The socket binding rejects a handle too large
+for OpenSSL's signed 32-bit descriptor. Host proofs constrain lengths,
+status and write windows. The known-answer and handshake tests do not give
+a cryptographic security proof, timing guarantee or assurance beyond S0.
+
+## Verify detached specification approvals
+
+The [review gate](../scripts/check-windows-reviews.py) checks ten console
+packages and three services packages in fresh directories. It requires
+operator-controlled verifier policies named `console.toml`, `gate.toml`,
+`files.toml` and `echo.toml`. Each must name trusted reviewers and allow
+the package's capabilities. Only `gate` and `echo` need partial functions.
+Follow the [review protocol](specification-review.md) to collect signatures.
+Store them under `<review digest hex>/<public key hex>.sig` in the reviews
+directory. Establish trust in the public keys independently of that directory.
+
+```powershell
+python -B scripts/check-windows-reviews.py --policies $env:MAKOTO_VERIFIER_POLICIES --reviews $env:MAKOTO_REVIEWS
+```
+
+Each build and verification must meet the review threshold for the regenerated
+subject, including the linked `lines` interface for `echo`. The gate compares
+the lock and every release file after a cold locked build. It also audits the
+`echo` send loop against its verified Core digest. It does not install keys,
+sign on behalf of the operator or alter the inputs to the machine audit.

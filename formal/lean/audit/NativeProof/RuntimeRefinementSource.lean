@@ -6,11 +6,12 @@ inductive RValue where
   | bool (b : Bool)
   | other
 
-/-- The three variants of `makoto_interp::Outcome`. -/
+/-- The four variants of `makoto_interp::Outcome`. -/
 inductive Outcome where
   | returned (v : RValue)
   | fault
   | limit
+  | inconclusive
 
 /-- The final `match run.outcome` of `kernel::check`. -/
 def verdict : Outcome → Except Unit Bool

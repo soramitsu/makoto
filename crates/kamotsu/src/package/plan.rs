@@ -365,7 +365,8 @@ impl PlanRecord {
     }
 
     pub fn services_recipe(&self) -> bool {
-        self.recipe.as_ref().is_some_and(|(id, _)| id == makoto_cgen::recipe::SERVICES_RECIPE_ID)
+        self.recipe.as_ref().is_some_and(|(id, _)| id == makoto_cgen::recipe::SERVICES_RECIPE_ID
+            || cfg!(windows) && id == makoto_cgen::recipe::WINDOWS_CRYPTO_RECIPE_ID)
     }
 
     /// Bind runtime headers for checked builds and the embedded 0.2 release
@@ -601,7 +602,8 @@ impl PlanInputs {
     /// also binds the exact lock bytes it is asked to enforce.
     pub fn record(&self, release: bool, requested: Option<Profile>, locked: bool) -> PlanRecord {
         let services = release && self.runtime_grant && self.host == HostNeeds::thread()
-            && makoto_cgen::Target::native().is_some_and(|t| !t.is_windows());
+            && makoto_cgen::Target::native().is_some();
+        let provider = release && cfg!(windows) && self.runtime_grant && (self.host.tls() || self.host.crypto());
         PlanRecord {
             schema: RECORD_SCHEMA.into(),
             root: self.root.clone(),
@@ -610,7 +612,9 @@ impl PlanInputs {
             toolchain: crate::identity::build_digest(),
             recipe: (!self.library).then(|| {
                 (
-                    if services { makoto_cgen::recipe::SERVICES_RECIPE_ID } else { makoto_cgen::recipe::RECIPE_ID }.to_owned(),
+                    if provider { makoto_cgen::recipe::WINDOWS_CRYPTO_RECIPE_ID }
+                    else if services { makoto_cgen::recipe::SERVICES_RECIPE_ID }
+                    else { makoto_cgen::recipe::RECIPE_ID }.to_owned(),
                     makoto_cgen::recipe::TARGET_NAME.to_owned(),
                 )
             }),
@@ -649,7 +653,7 @@ pub(crate) mod tests {
         inputs.runtime_grant = true;
         inputs.host = HostNeeds::thread();
         let runtime = inputs.record(true, None, false);
-        assert_eq!(runtime.services_recipe(), makoto_cgen::Target::native().is_some_and(|t| !t.is_windows()));
+        assert_eq!(runtime.services_recipe(), makoto_cgen::Target::native().is_some());
         assert!(!inputs.record(false, None, false).services_recipe());
     }
 

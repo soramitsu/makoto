@@ -1,0 +1,85 @@
+diff --git a/src/ghash.mkt b/src/ghash.mkt
+index 901c8f0..002c8e9 100644
+--- a/src/ghash.mkt
++++ b/src/ghash.mkt
+@@ -1,7 +1,11 @@
+-fn reverse_bytes(block: &[u8; 16]) -> [u8; 16] {
++fn reverse_bytes(block: &[u8; 16]) -> [u8; 16]
++    ensures forall |i in 0..16| result[i] == block[15 - i]
++{
+     let mut out = [0u8; 16];
+     let mut i: usize = 0;
+     while i < 16
++        invariant i <= 16
++        invariant forall |j in 0..i| out[j] == block[15 - j]
+         decreases 16 - i
+     {
+         out[i] = block[15 - i];
+@@ -27,8 +31,12 @@ pub fn update_padded_range(state: &mut GHash, data: &[u8], start: usize, end: us
+     if start > end || end > data.len() {
+         return false;
+     }
++    if start == end {
++        return true;
++    }
+     let mut pos = start;
+     while pos < end
++        invariant polyval::same_key(state.inner, old(state).inner)
+         decreases end - pos
+     {
+         let mut block = [0u8; 16];
+diff --git a/src/ghash.spec.mkt b/src/ghash.spec.mkt
+index 1ad785f..ecb91bf 100644
+--- a/src/ghash.spec.mkt
++++ b/src/ghash.spec.mkt
+@@ -4,19 +4,45 @@ pub struct GHash {
+ }
+
+ /// Initialize the accumulator to zero and retain the caller's 128-bit hash subkey.
+-pub fn new(key: &[u8; 16]) -> GHash;
++pub fn new(key: &[u8; 16]) -> GHash
++    ensures polyval::cleared(result.inner);
+
+ /// Absorb a single complete 16-byte block.
+-pub fn update(state: &mut GHash, block: &[u8; 16]);
++pub fn update(state: &mut GHash, block: &[u8; 16])
++    ensures polyval::same_key(state.inner, old(state).inner);
+
+ /// Absorb a half-open range, zero-padding its final partial block. Invalid ranges
+ /// return false with the accumulator unchanged.
+ pub fn update_padded_range(state: &mut GHash, data: &[u8], start: usize, end: usize) -> bool
+     ensures result == (start <= end && end <= data.len())
+-    ensures !result ==> state == old(state);
++    ensures !result ==> state == old(state)
++    ensures start == end ==> state == old(state)
++    ensures polyval::same_key(state.inner, old(state).inner);
+
+ /// Absorb one independent byte string. A partial last block gets zero padding.
+-pub fn update_padded(state: &mut GHash, data: &[u8]);
++pub fn update_padded(state: &mut GHash, data: &[u8])
++    ensures data.len() == 0 ==> state == old(state)
++    ensures polyval::same_key(state.inner, old(state).inner);
+
+ /// Return the current 128-bit GHASH value in network order.
+-pub fn finalize(state: &GHash) -> [u8; 16];
++pub fn finalize(state: &GHash) -> [u8; 16]
++    ensures forall |i in 0..16| result[i] == polyval::octet(state.inner, 15 - i);
++
++spec fn empty() -> GHash {
++    GHash { inner: polyval::initial(0, 0) }
++}
++
++spec fn keyed() -> GHash {
++    GHash { inner: polyval::initial(2, 0) }
++}
++
++example new([0u8; 16]) == empty();
++example new([0u8; 16]) != GHash { inner: polyval::nonzero() };
++example update(keyed() => keyed(), [0u8; 16]);
++example update(keyed() => empty(), [0u8; 16]) != ();
++example update_padded_range(keyed() => keyed(), b"abc", 3, 3) == true;
++example update_padded_range(keyed() => keyed(), b"abc", 2, 4) != true;
++example update_padded(empty() => empty(), b"x");
++example update_padded(keyed() => empty(), b"") != ();
++example finalize(keyed()) == [0u8; 16];
++example finalize(empty()) != [1u8; 16];

@@ -70,25 +70,34 @@ def main():
     out.mkdir()
     with tempfile.TemporaryDirectory(prefix="room-qualification-") as tmp:
         work = Path(tmp)
-        inputs = []
-        for label, src, total in [
-            ("original", args.base, 844), ("carry", args.carry, carry_run.TOTAL),
-            ("payment", args.payment, pay_verify.TOTAL), ("capacity", args.archive, room_run.TOTAL)
-        ]:
-            local = shutil.copytree(src, work / label, symlinks=True)
-            verify.inputs(local, args.tools, expected_obligations=total)
-            inputs.append(local)
-        base, carry, payment, root = inputs
-        carry_run.check_source(carry / "package", base, work / "expected-carry")
-        projection = room_run.check_source(root / "package", base, work / "expected", payment)
-        names, report = generate(base, carry, payment, root, out, args.objdump)
-        report["projection"] = projection
+        inputs = freeze(args.base, args.carry, args.payment, args.archive, args.tools, work)
+        names, report = prepare(*inputs, out, work, args.objdump)
     report["modules"] = compare_batches.build(names, out, args.lean_bin.absolute())
     for name, digest in report["source"].items():
         source.expect("generated file " + name, mixes.digest(out / name), digest)
     (out / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     print("Checked", len(names), "modules from source and", report["capacity"]["entry"]["instructions"],
           "ARM64 words.", out / "report.json")
+
+
+def freeze(base, carry, payment, capacity, tools, work):
+    inputs = []
+    for label, src, total in [
+        ("original", base, 844), ("carry", carry, carry_run.TOTAL),
+        ("payment", payment, pay_verify.TOTAL), ("capacity", capacity, room_run.TOTAL),
+    ]:
+        local = shutil.copytree(src, work / label, symlinks=True)
+        verify.inputs(local, tools, expected_obligations=total)
+        inputs.append(local)
+    return inputs
+
+
+def prepare(base, carry, payment, root, out, work, objdump=None):
+    carry_run.check_source(carry / "package", base, work / "expected-carry")
+    projection = room_run.check_source(root / "package", base, work / "expected", payment)
+    names, report = generate(base, carry, payment, root, out, objdump)
+    report["projection"] = projection
+    return names, report
 
 
 if __name__ == "__main__":

@@ -82,6 +82,18 @@ fn allowed_import(name: &[u8]) -> bool {
 }
 
 pub(super) fn inspect_object(data: &[u8], machine: u16) -> Result<()> {
+    inspect_coff(data, machine, false, false)
+}
+
+pub(super) fn inspect_services_object(data: &[u8], machine: u16) -> Result<()> {
+    inspect_coff(data, machine, true, false)
+}
+
+pub(super) fn inspect_provider_object(data: &[u8], machine: u16) -> Result<()> {
+    inspect_coff(data, machine, true, true)
+}
+
+fn inspect_coff(data: &[u8], machine: u16, services: bool, provider: bool) -> Result<()> {
     let header = bytes(data, 0, 20)?;
     machine_matches(header, machine)?;
     if u16_at(header, 16)? != 0 || u16_at(header, 18)? & 2 != 0 {
@@ -130,7 +142,12 @@ pub(super) fn inspect_object(data: &[u8], machine: u16) -> Result<()> {
         } else {
             symbol[..8].split(|&c| c == 0).next().unwrap()
         };
-        if symbol[16] != 2 || symbol[17] != 0 || !allowed_external(name, machine) {
+        if symbol[16] != 2
+            || symbol[17] != 0
+            || !(allowed_external(name, machine)
+                || services && super::windows::services::allowed_external(name)
+                || provider && super::windows::provider::allowed_external(name))
+        {
             return Err("generated COFF object references an unsupported external symbol");
         }
     }
@@ -162,7 +179,7 @@ impl Image<'_> {
         Err("PE RVA outside loaded sections")
     }
 
-    fn imports(&self, opt: &[u8]) -> Result<()> {
+    fn imports(&self, opt: &[u8], services: bool, provider: bool) -> Result<()> {
         let (base, size) = directory(opt, 1)?;
         let (iat, iat_size) = directory(opt, 12)?;
         if base == 0 && size == 0 && iat == 0 && iat_size == 0 {
@@ -181,10 +198,13 @@ impl Image<'_> {
                 return Err("bound, forwarded, or noncontiguous PE import descriptor");
             }
             let dll = string_at(self.at(u32_at(row, 12)?)?, 0)?;
-            if !dll.eq_ignore_ascii_case(b"kernel32.dll") {
+            if !services && !dll.eq_ignore_ascii_case(b"kernel32.dll") {
                 return Err("unsupported Windows DLL");
             }
             let lookup = self.at(u32_at(row, 0)?)?;
+            if lookup.starts_with(&[0; 8]) {
+                return Err("empty PE import descriptor");
+            }
             let mut entries = lookup.chunks_exact(8);
             loop {
                 let thunk = entries.next().ok_or("unterminated PE import table")?;
@@ -199,7 +219,10 @@ impl Image<'_> {
                 }
                 let rva = u32::try_from(rva).map_err(|_| "ordinal or invalid PE import")?;
                 let name = string_at(self.at(rva)?, 2)?;
-                if !allowed_import(name) {
+                if !(dll.eq_ignore_ascii_case(b"kernel32.dll") && allowed_import(name)
+                    || services && super::windows::services::allowed_import(dll, name)
+                    || provider && super::windows::provider::allowed_import(dll, name))
+                {
                     return Err("unsupported Windows DLL or imported symbol");
                 }
             }
@@ -216,6 +239,18 @@ fn directory(opt: &[u8], index: usize) -> Result<(u32, u32)> {
 }
 
 pub(super) fn inspect(data: &[u8], machine: u16) -> Result<()> {
+    inspect_image(data, machine, false, false)
+}
+
+pub(super) fn inspect_services(data: &[u8], machine: u16) -> Result<()> {
+    inspect_image(data, machine, true, false)
+}
+
+pub(super) fn inspect_provider(data: &[u8], machine: u16) -> Result<()> {
+    inspect_image(data, machine, true, true)
+}
+
+fn inspect_image(data: &[u8], machine: u16, services: bool, provider: bool) -> Result<()> {
     if !data.starts_with(b"MZ") {
         return Err("expected a DOS signature before PE header");
     }
@@ -302,7 +337,10 @@ pub(super) fn inspect(data: &[u8], machine: u16) -> Result<()> {
     for index in 0..16 {
         let (address, len) = directory(opt, index)?;
         if address != 0 || len != 0 {
-            if !matches!(index, 1 | 3 | 5 | 12) || len == 0 {
+            // Static CRT load configuration. Its size field must match the directory.
+            let load_config = provider && index == 10 && len == 0x140
+                && u32_at(image.at(address)?, 0)? == len;
+            if !(matches!(index, 1 | 3 | 5 | 12) || load_config) || len == 0 {
                 return Err("unsupported PE data directory");
             }
             if image
@@ -315,7 +353,7 @@ pub(super) fn inspect(data: &[u8], machine: u16) -> Result<()> {
             bytes(image.at(address)?, 0, len as usize)?;
         }
     }
-    image.imports(opt)
+    image.imports(opt, services, provider)
 }
 
 #[cfg(test)]
@@ -371,6 +409,25 @@ mod tests {
         imports[0x50..0x5c].copy_from_slice(b"KERNEL32.dll");
         imports[0x62..0x6d].copy_from_slice(b"ExitProcess");
         data
+    }
+
+    #[test]
+    fn windows_provider_load_configuration_is_separate_from_freestanding_images() {
+        for machine in [ARM64, X86_64] {
+            let mut data = image(machine);
+            put32(&mut data, 368 + 8, 512);
+            put32(&mut data, 88 + 112 + 10 * 8, 0x2080);
+            put32(&mut data, 88 + 116 + 10 * 8, 0x140);
+            put32(&mut data, 1024 + 0x80, 0x140);
+            inspect_provider(&data, machine).unwrap();
+            assert!(inspect_services(&data, machine).is_err());
+            assert!(inspect(&data, machine).is_err());
+            put32(&mut data, 1024 + 0x80, 0x130);
+            assert!(inspect_provider(&data, machine).is_err());
+            put32(&mut data, 1024 + 0x80, 0x140);
+            put32(&mut data, 88 + 112 + 10 * 8, 0x1000);
+            assert!(inspect_provider(&data, machine).is_err());
+        }
     }
 
     #[test]

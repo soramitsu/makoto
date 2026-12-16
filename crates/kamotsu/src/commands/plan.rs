@@ -320,7 +320,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         .collect();
     let recipe_id = base.recipe.as_ref().map_or(makoto_cgen::recipe::RECIPE_ID, |(id, _)| id.as_str());
     let measured = match tools.native_measured() {
-        Some(Ok(_)) => Some(crate::native::planned_recipe(base.services_recipe())),
+        Some(Ok(_)) => Some(crate::native::planned_recipe(base.services_recipe(), inputs.host_needs())),
         Some(Err(d)) => Some(Err(d.clone())),
         None => None,
     };

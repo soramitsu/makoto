@@ -519,7 +519,10 @@ pub(super) fn translation_unit_inner(
             // except for sanitizer configuration. The sanitizer has read
             // those options before main. Restore the interpreter's empty
             // world before starting any worker or executing user code.
-            if captures_env || host_ops.contains(&HostOp::EnvGet) {
+            // Supplied worlds read only their own table. Linux and Windows
+            // recipes reject sanitizers and need no unsetenv import.
+            let reads_process_env = inputs.is_none() && (captures_env || host_ops.contains(&HostOp::EnvGet));
+            if reads_process_env && !cfg!(any(target_os = "linux", windows)) {
                 code.line("extern int unsetenv(const char *);");
                 code.line("if (unsetenv(\"ASAN_OPTIONS\") || unsetenv(\"TSAN_OPTIONS\")) return 2;");
             }

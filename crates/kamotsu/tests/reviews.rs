@@ -1,5 +1,8 @@
 //! End-to-end human approval, including a change that preserves every goal ID.
 mod common;
+#[cfg(windows)]
+#[path = "reviews/windows.rs"]
+mod windows_review;
 
 use common::{copy_package, edit, kamotsu_without_lean as k, transfer, Dir, Run};
 use ed25519_dalek::{Signer, SigningKey};

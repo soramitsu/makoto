@@ -1,15 +1,18 @@
 """Check kvstore descent, history updates, map refinements and bucket operations."""
 import argparse
 import hashlib
-import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 
+import byte_reserve
+import demo_execution
+import layout_cases
+import wide_reserve
 from get_allocation import check as check_get
 from linked_reports import compare_coverage
-from linked_goals import fill_theorems, observer, verified_statements
+from linked_goals import fill_theorems, lean_environment, observer, prove_module, verified_statements
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -336,7 +339,7 @@ COLLECTION_EXAMPLES = {
 
 
 def observe(work, release):
-    exe = observer(work, HERE / "kvstore_decrease.rs", release)
+    exe = observer(work, HERE / "kvstore_decrease.rs", release, execution=True)
     dirs = ["examples/0.2/kvstore/src", "std/collections/src", "std/text/src"]
     files = [file for directory in dirs for file in sorted((ROOT / directory).glob("*.mkt"))]
     raw = subprocess.check_output([exe, work, *files])
@@ -491,7 +494,11 @@ def main():
     reports.add_argument("--coverage-only", type=Path, metavar="REPORT",
                          help="compare the JSON report and check statement identities without running Lean")
     parser.add_argument("--kamotsu", type=Path, metavar="PATH", help="compiler that produced the coverage report")
+    parser.add_argument("--traces", type=Path, metavar="FILE",
+                        help="write new Core allocation traces after the proofs pass")
     args = parser.parse_args()
+    if args.coverage_only and args.traces:
+        parser.error("--traces requires running the Lean proofs")
     report = args.coverage or args.coverage_only
     if bool(report) != bool(args.kamotsu):
         parser.error("supply --kamotsu with a coverage report")
@@ -515,17 +522,20 @@ def main():
         if args.coverage_only is not None:
             print("Checked linked declarations and theorem statement identities. Lean proofs were skipped.")
             return
-        env = dict(os.environ, LEAN_PATH=os.pathsep.join([tmp, os.environ["LEAN_PATH"]]))
+        env = lean_environment(work)
         opts = ["lean", "-DautoImplicit=false", "-Dlinter.unusedVariables=false",
                 "-DmaxRecDepth=4096", "-DwarningAsError=true"]
-        axioms = Path("audit/NativeProof/AxiomCheck.lean")
-        (work / axioms).parent.mkdir(parents=True)
-        (work / axioms).write_bytes((HERE / axioms.name).read_bytes())
-        subprocess.run([*opts, "-o", axioms.with_suffix(".olean"), axioms], cwd=work, env=env, check=True)
+        byte_reserve.check(work)
+        wide_reserve.compare(work / "process.c")
+        layout_cases.models(work, env)
+        layout_cases.check(work, args.release, env)
         check_get(work, env)
+        prove_module(work, "ReadReserve", "", (HERE / "ReadReserve.lean.inc").read_text(encoding="utf-8"), env)
         (work / "Descent.lean").write_text(checked)
         subprocess.run([*opts, "-o", "Descent.olean", "Descent.lean"], cwd=work, env=env, check=True)
         subprocess.run(["leanchecker", "Descent"], cwd=work, env=env, check=True)
+        traces = demo_execution.check(work, env)
+        prove_module(work, "ReadDisplay", "", (HERE / "ReadDisplay.lean.inc").read_text(encoding="utf-8"), env)
         for name, source in [("Inverted", inverted), ("Weak", weak)]:
             filename = f"{name}.lean"
             (work / filename).write_text(source)
@@ -533,6 +543,9 @@ def main():
             line = source[:source.index("cases link : b0_n.f_rest")].count("\n") + 1
             if result.returncode != 1 or not re.search(rf"{name}\.lean:{line}:\d+: error: omega", result.stdout):
                 raise RuntimeError(f"expected rejection of {name} at omega: {result.stdout}{result.stderr}")
+        if args.traces:
+            with args.traces.open("xb") as output:
+                output.write(traces)
     print("Checked native admission of the three store folds, refusal of four source mutations, "
           "identical one-worker and twelve-worker emission, production replay descent, "
           "weak and inverse controls, the original termination goal and twelve history helper obligations, "

@@ -140,25 +140,20 @@ pub fn emit_library_pair(program: &Program, mode: Mode, modules: &BTreeSet<Strin
     Ok((source, header))
 }
 
-/// [0.2] Refuse a program that the recipe of `target` cannot build (`kotowari/05-toolchain.md`
-/// §11.6, §11.7). C0721: `thread` or a 0.2 host effect on a target without the Makoto host
-/// runtime (the Windows recipes). C0720 is reserved for a recipe whose C compiler has no
-/// 128-bit integer type; every current recipe has one, and the emitted 128-bit helpers call
-/// no compiler support routine. The build driver calls this before it emits C.
+/// The Windows provider must be explicitly selected for the native host.
+/// The recipe measures all linked inputs before it can be used.
 pub fn check_target(program: &Program, target: Target) -> Result<(), Diagnostics> {
-    use makoto_core::Effect;
-    if matches!(target, Target::Arm64Windows | Target::X86_64Windows) {
-        let runtime = |e: &Effect| matches!(e, Effect::Thread | Effect::Fs | Effect::Net | Effect::Time | Effect::Rand | Effect::Env);
-        if let Some(f) = program.fns.iter().find(|f| f.body.is_some() && f.effects.iter().any(runtime)) {
-            return Err(diagnostics([Diagnostic::error(
-                C_NO_HOST_RUNTIME,
-                f.span,
-                format!(
-                    "`{}::{}` needs the Makoto host runtime, which target {target:?} does not provide",
-                    f.name.module, f.name.name
-                ),
-            )]));
-        }
+    check_target_with_provider(program, target, std::env::var_os("MAKOTO_WINDOWS_CRYPTO").is_some())
+}
+
+fn check_target_with_provider(program: &Program, target: Target, configured: bool) -> Result<(), Diagnostics> {
+    let needs = HostNeeds::of_program(program);
+    if target.is_windows() && (needs.crypto() || needs.tls())
+        && (Target::native() != Some(target) || !configured) {
+        return Err(diagnostics([Diagnostic::error(
+            C_NO_HOST_RUNTIME, Span::DUMMY,
+            "Windows TLS and crypto require a matching native MAKOTO_WINDOWS_CRYPTO provider",
+        )]));
     }
     Ok(())
 }
@@ -199,8 +194,7 @@ fn unsupported(span: Span, feature: &str) -> Diagnostic {
 /// [0.2] C0720 — a `u128` or `i128` value on a recipe whose C compiler has no 128-bit
 /// integer type (`kotowari/05-toolchain.md` §11.7).
 pub const C_WIDE_INT_RECIPE: &str = "C0720";
-/// [0.2] C0721 — a program with a host effect or `thread` on a target without the Makoto host
-/// runtime (the Windows recipes; ch. 05 §11.6).
+/// [0.2] C0721 - the selected target lacks a required host runtime component.
 pub const C_NO_HOST_RUNTIME: &str = "C0721";
 /// [0.2] C0722 — `emit-c --library` refuses to export a generic or partial function, a
 /// function with an effect other than `io` and `alloc`, or a function with a heap-typed

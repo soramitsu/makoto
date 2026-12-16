@@ -30,12 +30,15 @@ tests are three additional BLAKE2 loop invariants.
 
 | Dependency | Before | Trial | Open assertions | Previously open IDs replayed | Open IDs retired |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| BLS with SHA-2 | 838/898 | 1,034/1,041 | 7 | 37 | 16 |
-| Edwards | 222/259 | 316/325 | 9 | 10 | 18 |
-| BLAKE2 | 462/489 | 541/561 | 20 | 7 | 0 |
+| BLS with SHA-2 | 838/898 | 1,035/1,042 | 7 | 37 | 16 |
+| Edwards | 222/259 | 444/452 | 8 | 12 | 17 |
+| BLAKE2 | 462/489 | 799/805 | 6 | 21 | 0 |
 
 The runner checks every remaining assertion ID. It also checks for
-previously proved IDs that reopened. The [complete host trials](../README.md#reproduce-the-trials)
+previously proved IDs that reopened. The specification functions
+`bls_min_pk::initial_roster` and `blake2::initial_stream` each add one
+refinement goal for the empty state used in client examples.
+The [complete host trials](../README.md#reproduce-the-trials)
 have separate source inventories and release gates.
 
 * [BLS](../patches/blst-3a267e71-proofs.patch) represents base-field
@@ -46,18 +49,21 @@ have separate source inventories and release gates.
   and the initialized message prefix.
 * [Edwards](../patches/curve25519_dalek-d25ceed1-proofs.patch) carries
   alternating 26- and 25-bit digits through wide accumulators. Splitting
-  a full word before adding its carry avoids overflow. The remaining
-  assertions concern field, point, encoding and scalar test vectors.
-* [BLAKE2](../patches/blake2-ec88ab5c-proofs.patch) keeps the executable
-  statements intact. Loop invariants relate the byte counter to the
-  consumed part of the input. The remaining assertions cover expected
-  digests, range splits and state preservation.
+  a full word before adding its carry avoids overflow. A recursive digit
+  specification and two strict comparisons prove the original
+  `canonical_encoding_and_scalar_bounds` assertion. Three public
+  operations now have postconditions and paired examples. Eight assertions
+  about field, point, encoding and scalar test vectors remain open.
+* [BLAKE2](../patches/blake2-ec88ab5c-proofs.patch) specifies both
+  compression functions, the exact digest of each accepted input or
+  prefix, and finalization of a given streaming state. Six assertions
+  about streams at forks, range splits and block joins remain open.
 
 ## Execution and isolated releases
 
 The separate runtime probes execute all 24 test bodies with their original
 assertion expressions as Boolean checks. Passing these checks supplies
-finite examples only. It leaves all 36 open proof obligations in the three
+finite examples only. It leaves all 21 open proof obligations in the three
 linked inventories above.
 
 * The [BLS probe](bls_runtime.py) evaluates 12 conditions across seven
@@ -65,8 +71,10 @@ linked inventories above.
   `frobenius_squared_cycles_and_conjugates_the_quadratic_extension` and
   `hash_to_curve_consumes_only_the_initialized_prefix`. It keeps all
   eight public operations, helpers, 16 examples, four fully replayed tests
-  and the SHA-2 dependency. The [C comparison](blst/README.md) checks
-  40,762 results across public verification and private arithmetic.
+  and the SHA-2 dependency. The isolated release passes 48 cases and
+  replays 1,030 obligations. Its locked rebuild reproduces 1,033 files.
+  The [C comparison](blst/README.md) checks 40,762 results across public
+  verification and private arithmetic.
 * The [Edwards binary](edwards/README.md) evaluates nine conditions in
   seven tests. It compares 2,550 arithmetic outputs to Python integers
   and checks 100 known predicate pairs. The optional Rust executable
@@ -75,14 +83,15 @@ linked inventories above.
   ten tests and verifies their 946 individual visits. A separate
   [comparison library](blake2/README.md) exposes three fixed-array
   functions through checked output-buffer adapters. The C comparison
-  includes 17,088 digest results.
+  includes 17,344 digest results.
 
 For each isolated release the runner requires the same cases in the
 interpreter and native runs, exact correspondence of the ordered coverage
 and Ofuda inventories, an empty assumption and capability ledger, independent
 verification and a byte-identical locked rebuild. These are local,
-unreviewed S0 releases. The controls check six BLS and three BLAKE2 source
-edits with exact diagnostic and obligation inventories. The [evidence
+unreviewed S0 releases. The controls check six BLS, six Edwards and eight
+BLAKE2 source edits with exact diagnostic and obligation inventories.
+Edwards controls run through the full 0.2 consumer. The [evidence
 controls](evidence.py) zero a witness branch in each release and recompute
 the evidence address and Ofuda reference. The changed witness must fail
 arithmetic replay.

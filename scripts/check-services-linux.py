@@ -22,7 +22,7 @@ from echo_clients import exercise
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = {
     "fees": 151, "split": 394, "router": 101, "amount": 502, "sorted": 907,
-    "kvstore": 2031, "gate": 8, "echo": 142,
+    "kvstore": 2031, "gate": 8, "echo": 233,
 }
 TARGETS = {"aarch64": "cc-linux-arm64-musl/1", "x86_64": "cc-linux-x86_64-musl/1"}
 KVSTORE_CASES = {
@@ -47,7 +47,7 @@ def snapshot(pkg):
             for file in [pkg / "Kamotsu.lock", *release.rglob("*")] if file.is_file()}
 
 
-def qualify(tool, arch, name, expected, tmp):
+def qualify(tool, arch, name, expected, tmp, observer=None):
     package = tmp / name
     runtime = name in {"gate", "echo"}
     source = ROOT / ("crates/kamotsu/tests/fixtures/services_gate" if name == "gate" else "examples/0.2") / name
@@ -136,6 +136,9 @@ def qualify(tool, arch, name, expected, tmp):
         verified = run("verify", cert, binary, *trust)["verify"]
         require(verified["outcome"] == "accepted" and verified["reviewed"], str(verified))
         if name == "echo":
+            if observer and baseline is None:
+                subprocess.run([sys.executable, "-B", ROOT / "formal/lean/audit/NativeProof/echo_delivery.py",
+                                "--observer", observer, "--package", package, "--ofuda", cert], check=True)
             exercise(binary, env)
         else:
             native = subprocess.run([binary], cwd=package, env=env, input=b"", check=True,
@@ -157,6 +160,7 @@ def qualify(tool, arch, name, expected, tmp):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
+    parser.add_argument("--observer", type=Path, help="cargo-built echo_core example for the delivery audit")
     args = parser.parse_args()
     machine = platform.machine()
     require(platform.system() == "Linux" and machine in TARGETS, "requires Linux ARM64 or x86-64")
@@ -164,6 +168,6 @@ if __name__ == "__main__":
         reader = ROOT / "formal/lean/audit/NativeProof/evidence_wire.py"
         audit = [sys.executable, "-B", reader, "--controls"]
         for package, count in PACKAGES.items():
-            cert = qualify(args.kamotsu.resolve(), machine, package, count, Path(tmp))
+            cert = qualify(args.kamotsu.resolve(), machine, package, count, Path(tmp), args.observer)
             audit.extend(["--ofuda", cert])
         subprocess.run(audit, check=True)

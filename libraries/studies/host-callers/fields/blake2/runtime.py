@@ -23,15 +23,25 @@ TEST = re.compile(r"^#\[test\]\nfn (\w+)\(\) \{(.*?)^}\n", re.M | re.S)
 def driver(source):
     text = (source / "src/blake2.mkt").read_text()
     spec = (source / "src/blake2.spec.mkt").read_text()
-    structs = re.findall(r"^#\[derive\(Copy\)\]\npub struct \w+ \{.*?^}", spec, re.M | re.S)
     signatures = re.findall(r"^pub fn .*?(?= \{$)", text, re.M)
-    if len(structs) != 2 or len(signatures) != spec.count("pub fn ") or len(signatures) != 13:
+    if (spec.count("#[derive(Copy)]\npub struct ") != 2
+            or len(signatures) != spec.count("pub fn ") or len(signatures) != 13):
         raise ValueError("Review BLAKE2 public declarations")
+    # Move the complete contract onto each private implementation. Keep the
+    # constant tables, state types and spec functions used by those contracts.
     for signature in signatures:
-        if spec.count(signature) != 1:
+        declaration = re.search(rf"^{re.escape(signature)}((?:\n    .+)+);$", spec, re.M)
+        if not declaration or spec.count(signature) != 1:
             raise ValueError(f"Missing BLAKE2 signature {signature}")
-        contract = spec.split(signature, 1)[1].split(";", 1)[0]
-        text = text.replace(signature + " {", signature.removeprefix("pub ") + contract + "\n{")
+        spec = spec.replace(declaration[0], "")
+        text = text.replace(signature + " {", signature.removeprefix("pub ") + declaration[1] + "\n{")
+    # The linked package runs the examples. A semicolon inside an array is
+    # part of the expression, so only end a declaration at a line boundary.
+    spec, examples = re.subn(r"^example .*?;$", "", spec, flags=re.M | re.S)
+    if examples != 26 or "example " in spec:
+        raise ValueError("Review BLAKE2 examples")
+    spec = re.sub(r"^///.*\n", "", spec, flags=re.M)
+    spec = spec.replace("pub struct ", "struct ").replace("pub spec fn ", "spec fn ")
     if [t[0] for t in TEST.findall(text)] != list(VISITS) or text.count("#[test]") != len(VISITS):
         raise ValueError("Review BLAKE2 test inventory")
     visits = {}
@@ -55,7 +65,7 @@ def driver(source):
     operations = TEST.sub(test, text)
     calls = [f"    let ok{i} = {name}();\n    if !ok{i} {{ return {i}; }}" for i, name in enumerate(VISITS, 1)]
     main = "fn main() -> u8 uses io, time {\n    let now = os_steady_ms();\n" + "\n".join(calls) + "\n    0\n}\n"
-    return "\n".join(structs).replace("pub struct ", "struct ") + "\n" + operations + "\n" + main, visits
+    return spec + "\n" + operations + "\n" + main, visits
 
 
 def run(tool, root, env):

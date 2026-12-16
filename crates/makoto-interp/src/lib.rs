@@ -26,6 +26,7 @@ mod builtins;
 pub mod candidate;
 mod coverage;
 mod exec;
+mod layout;
 mod sched;
 mod spec_eval;
 mod value;

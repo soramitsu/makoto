@@ -3,7 +3,6 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 
 if __package__:
     from . import compare_batches as batches
@@ -13,11 +12,11 @@ else:
 
 class BuildTests(unittest.TestCase):
     def run_graph(self, sources, prove, names=None):
-        with TemporaryDirectory() as tmp, patch.object(batches.verify, "prove", prove):
+        with TemporaryDirectory() as tmp:
             output = Path(tmp)
             for name, text in sources.items():
                 (output / (name + ".lean")).write_text(text)
-            return batches.build(list(sources) if names is None else names, output, Path(tmp))
+            return batches.build(list(sources) if names is None else names, output, output, prove=prove)
 
     def test_diamond(self):
         graph = {"End": "import A\nimport B", "B": "import Start",

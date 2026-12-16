@@ -1,0 +1,165 @@
+import SpillInstruction
+import SpillHead
+import SpillSuffix
+
+/-!
+Replay a whole segment. The dispatcher and its case split are the
+same declarations used for the record-only replay. At a loop cut we
+retain the actual memory and check live slots against the next CPU.
+-/
+namespace NiuePay.A64.Deferred.Spill
+open NiuePay.Batch Bytes
+set_option maxRecDepth 16384
+set_option maxHeartbeats 2400000
+
+@DISPATCH@
+
+def replay (ops : Bank) (x : Call) (n : Lengths) (row : Option Row)
+    (noise : Nat → Nat → Word) : Nat → Nat → CPU → Memory → Option Memory
+  | 0, _, _, _ => none
+  | fuel+1, pc, s, m =>
+    let go := fun k t now => if k == 76 then some now else if k == 130 then some now
+      else replay ops x n row noise fuel k t now
+    dispatch n s pc (some m) (fun k => go k s m)
+      (fun op => (transfer n row s op).bind fun next =>
+        (update ops x n m s (noise pc) op).bind (go (pc+1) next)) (code pc)
+
+def Saved (x : Call) (m : Memory) (y : Nat → Word) : Prop :=
+  ∀ pair ∈ saves, read64 m (offset (x.sp - 144) pair.1) = some (y pair.2)
+
+theorem savedLayout (p : Nat × Nat) (h : p ∈ saves) :
+    p.1 % 8 = 0 ∧ p.1 < 144 ∧ 19 ≤ p.2 ∧ p.2 ≤ 30 := by
+  have good : saves.all (fun q =>
+      decide (q.1 % 8 = 0 ∧ q.1 < 144 ∧ 19 ≤ q.2 ∧ q.2 ≤ 30)) = true := by rfl
+  exact of_decide_eq_true (List.all_eq_true.mp good p h)
+
+def End (e : Env) (n : Lengths) (m : Memory) : Stop → Prop
+  | .done out => readOpening m e.call = some out.totals ∧ Saved e.call m e.saved
+  | t => Holds e n m (resumeCPU t)
+
+variable {e : Env} {n : Lengths} {row : Option Row} {mem : Memory}
+  {cpu : CPU} {pc fuel : Nat} {out : Stop}
+
+private def Related (e : Env) (n : Lengths) (m : Memory) (t : Stop)
+    (st : Option Stop) (now : Option Memory) :=
+  st = some t → ∃ post, now = some post ∧ End e n post t ∧ Writes m post e.call
+
+variable {a b : Option Stop} {c d : Option Memory}
+
+@BRANCH@
+
+private theorem dispatchEq {go : Nat → Option Stop} {go' : Nat → Option Memory}
+    {lin : Op → Option Stop} {lin' : Op → Option Memory}
+    (n : Lengths) (s : CPU) (pc : Nat) (op : Option Op) (site : code pc = op)
+    (exit : op = some .ret → Related e n mem out a c) (jump : ∀ k, k ≤ 346 → Related e n mem out (go k) (go' k))
+    (straight : ∀ v, op = some v → Related e n mem out (lin v) (lin' v)) :
+    Related e n mem out (dispatch n s pc a go lin op) (dispatch n s pc c go' lin' op) := by
+  cases op with
+  | none => intro h; contradiction
+  | some v =>
+    cases v <;> try exact straight _ rfl
+    case ret => exact exit rfl
+    case jump dest => exact jump _ (Suffix.below (dest := dest) site rfl).2
+    case bCond cond dest =>
+      have limits := Suffix.below (dest := dest) site rfl
+      exact conditionEq _ _ (jump _ limits.2) (jump _ limits.1)
+    case cbz narrow nonzero r dest =>
+      obtain ⟨forward, taken⟩ := Suffix.below (dest := dest) site rfl
+      have yes : (if nonzero then pc+1 else dest) ≤ 346 := by split <;> assumption
+      have no : (if nonzero then dest else pc+1) ≤ 346 := by split <;> assumption
+      cases narrow
+      · simp only [dispatch, Bool.false_eq_true, if_false]
+        cases scalar n (s.x r) with
+        | none => intro h; contradiction
+        | some w =>
+          simp only [Option.bind_eq_bind, Option.bind_some]
+          split
+          · exact jump _ yes
+          · exact jump _ no
+      · simp only [dispatch, if_true]
+        cases small (s.x r) with
+        | none => intro h; contradiction
+        | some w =>
+          simp only [Option.bind_eq_bind, Option.bind_some]
+          split
+          · exact jump _ yes
+          · exact jump _ no
+    case tbnz r i dest =>
+      cases i with
+      | succ => exact straight _ rfl
+      | zero =>
+        have limits := Suffix.below (dest := dest) site rfl
+        simp only [dispatch]
+        cases s.x r <;> first | exact picked _ (jump _ limits.2) (jump _ limits.1) | (intro h; contradiction)
+
+private theorem atHeadBytes {fast : Bool} (held : Holds e n mem cpu) :
+    Related e n mem out (head n cpu fast) (some mem) := by
+  intro eq
+  refine ⟨mem, rfl, ?_, idle _ _⟩
+  have invariant := atCut eq held
+  cases out with
+  | done t =>
+    unfold head at eq
+    obtain ⟨_, _, eq⟩ := Option.bind_eq_some_iff.mp eq
+    split at eq <;> try contradiction
+    split at eq <;> try contradiction
+    cases fast <;> simp [Option.bind_eq_some_iff] at eq
+  | fast | slow => exact invariant
+
+private theorem finishBytes (site : code pc = some .ret) (sync : Suffix.Sync pc cpu)
+    (held : Holds e n mem cpu) (view : View mem e.call e.slice)
+    (record : Stores.Represents mem e.call n cpu) :
+    Related e n mem out (finish n cpu) (some mem) := by
+  intro ok
+  refine ⟨mem, rfl, ?_, idle _ _⟩
+  cases out with
+  | done t =>
+    refine ⟨Stores.result view.record record ok, ?_⟩
+    intro pair h
+    obtain ⟨aligned, hi, loReg, hiReg⟩ := savedLayout pair h
+    apply held pair.1 aligned hi
+    rw [← Suffix.endSync site sync pair h, (Preserve.restored ok).2 pair.2 loReg hiReg]
+    rfl
+  | fast | slow =>
+    simp only [finish, Option.bind_eq_bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at ok
+    simp at ok
+
+theorem segment (sync : Suffix.Sync pc cpu) (view : View mem e.call e.slice) (held : Holds e n mem cpu)
+    (record : Stores.Represents mem e.call n cpu)
+    (noise : Nat → Nat → Word) (actual : run code n row fuel pc cpu = some out) :
+    ∃ post, replay (access e n) e.call n row noise fuel pc cpu mem = some post ∧
+      End e n post out ∧ Writes mem post e.call := by
+  revert actual
+  change Related e n mem out _ _
+  induction fuel generalizing pc cpu mem with
+  | zero => intro no; contradiction
+  | succ fuel ih =>
+    have visit : ∀ (m : Memory) (st : CPU) (k : Nat), Suffix.Sync k st → View m e.call e.slice →
+        Holds e n m st → Stores.Represents m e.call n st →
+        Related e n m out (resume n row fuel k st)
+          (if k == 76 then some m else if k == 130 then some m
+            else replay (access e n) e.call n row noise fuel k st m) := by
+      intro m st k valid v h r
+      unfold resume
+      split
+      · exact atHeadBytes h
+      split
+      · exact atHeadBytes h
+      exact ih valid v h r
+    rw [runEquation, replay]
+    refine dispatchEq _ _ _ _ rfl (fun ret => finishBytes ret sync held view record)
+      (fun k h => visit _ _ k (Suffix.start h _) view held record) ?_
+    intro op site
+    cases step : transfer n row cpu op with
+    | none => intro done; contradiction
+    | some next =>
+      obtain ⟨now, physical, stack, recd, writes⟩ := updateEq view held record site step (noise pc)
+      intro done
+      obtain ⟨post, act, result, stable⟩ := visit now next (pc+1) (Suffix.next site step sync) (afterWrites view writes)
+        stack recd done
+      refine ⟨post, ?_, result, chain (e := e) writes stable⟩
+      simp only [Option.bind_some, physical, act]
+
+#print axioms savedLayout
+#print axioms segment
+end NiuePay.A64.Deferred.Spill

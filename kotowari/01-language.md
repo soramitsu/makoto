@@ -683,7 +683,8 @@ signatures. The compiler's typed host table in
 operations return the number of output bytes, and ML-DSA verification returns
 one for a valid signature and zero for a mismatch.
 
-For internal back-end development, the host runtime uses the Xcode arm64 toolchain. For TLS and
+For the Windows MSVC targets, follow the [static provider setup](../docs/windows-services.md#static-tls-and-cryptography).
+The rest of this setup applies to internal development with Xcode on Apple ARM64. For TLS and
 OpenSSL-backed crypto install OpenSSL 3.5 or newer in the Homebrew
 `openssl@3` prefix on arm64 macOS (`brew install openssl@3`). For
 `os_bls_sign` also build the upstream blst C implementation and set a staging
@@ -1173,7 +1174,7 @@ suspends only the calling task.
 
 | Operation | Result on success |
 | --- | --- |
-| `os_listen(host: &[u8], n: usize, port: u16, backlog: u32)` | Listener handle bound with `SO_REUSEADDR`. Port 0 picks a free port |
+| `os_listen(host: &[u8], n: usize, port: u16, backlog: u32)` | Listener handle bound with `SO_REUSEADDR` on POSIX or `SO_EXCLUSIVEADDRUSE` on Windows. Port 0 picks a free port |
 | `os_local_port(handle)` | The bound port |
 | `os_accept(listener, deadline_ms: u64)` | Connected stream handle |
 | `os_recv(handle, out: &mut [u8], start: usize, n: usize, deadline_ms: u64)` | Bytes received into `out[start..start+n]`; 0 at end of stream |

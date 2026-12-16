@@ -1,0 +1,214 @@
+diff --git a/src/version_diagnostic.mkt b/src/version_diagnostic.mkt
+index 7a24378..af1d363 100644
+--- a/src/version_diagnostic.mkt
++++ b/src/version_diagnostic.mkt
+@@ -55,7 +55,17 @@ pub fn read_unsupported(data: &[u8], input: Span) -> Option<Unsupported> {
+
+ // A compact byte vector has a fixed eight-byte count. The enum has its u32 tag
+ // followed by one length-delimited inner vector. Check size before any write.
+-fn raw_size(data: &[u8], raw: Span) -> Option<usize> {
++fn raw_size(data: &[u8], raw: Span) -> Option<usize>
++    ensures match result {
++        Some(v) => raw.start <= raw.end <= data.len()
++            && raw.end - raw.start <= usize::MAX - 22
++            && v == 12 + payload::groups(raw.end - raw.start + 8) + (raw.end - raw.start)
++            && 13 + (raw.end - raw.start) <= v <= 22 + (raw.end - raw.start),
++        None => raw.start > raw.end
++            || raw.end > data.len()
++            || raw.end - raw.start > usize::MAX - 22,
++    }
++{
+     if raw.start > raw.end || raw.end > data.len() {
+         return None;
+     }
+diff --git a/src/version_diagnostic.spec.mkt b/src/version_diagnostic.spec.mkt
+index c2ca0a5..54efe53 100644
+--- a/src/version_diagnostic.spec.mkt
++++ b/src/version_diagnostic.spec.mkt
+@@ -3,15 +3,66 @@ use version_wire::Unsupported;
+
+ /// Decode the retained u32 variant 1 of RawVersioned and its counted original bytes.
+ /// All input spans are compact Norito payloads and must be consumed exactly.
+-pub fn read_raw(data: &[u8], input: Span) -> Option<Span>;
++pub fn read_raw(data: &[u8], input: Span) -> Option<Span>
++    ensures match result {
++        Some(v) => input.start < v.start <= v.end && v.end == input.end && v.end <= data.len(),
++        None => true,
++    };
+ /// Decode a complete UnsupportedVersion diagnostic. Its bytes can describe any u8 tag.
+-pub fn read_unsupported(data: &[u8], input: Span) -> Option<Unsupported>;
++pub fn read_unsupported(data: &[u8], input: Span) -> Option<Unsupported>
++    ensures match result {
++        Some(v) => input.start < v.raw.start <= v.raw.end
++            && v.raw.end == input.end
++            && v.raw.end <= data.len(),
++        None => true,
++    };
+ /// Write the canonical compact RawVersioned::NoritoBytes payload.
+-pub fn write_raw(out: &mut [u8], at: usize, data: &[u8], raw: Span) -> Option<usize>;
++pub fn write_raw(out: &mut [u8], at: usize, data: &[u8], raw: Span) -> Option<usize>
++    ensures match result {
++        Some(v) => raw.start <= raw.end <= data.len()
++            && at < v <= out.len()
++            && v == at + 12 + payload::groups(raw.end - raw.start + 8) + (raw.end - raw.start),
++        None => out == old(out)
++            && (raw.start > raw.end
++                || raw.end > data.len()
++                || raw.end - raw.start > usize::MAX - 22
++                || at + 12 + payload::groups(raw.end - raw.start + 8) + (raw.end - raw.start)
++                    > out.len()),
++    };
+ /// Write the canonical compact UnsupportedVersion payload. A capacity refusal preserves output.
+ pub fn write_unsupported(
+     out: &mut [u8],
+     at: usize,
+     data: &[u8],
+     error: Unsupported,
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures match result {
++        Some(v) => error.raw.start <= error.raw.end <= data.len()
++            && at + 16 + (error.raw.end - error.raw.start) <= v <= out.len(),
++        None => out == old(out),
++    };
++
++example read_raw([0, 0], Span { start: 0, end: 2 }) == None;
++example read_raw([0, 0], Span { start: 0, end: 2 }) != Some(Span { start: 0, end: 0 });
++
++example read_unsupported([1, 2], Span { start: 0, end: 2 }) == None;
++example read_unsupported([1, 2], Span { start: 0, end: 2 }) != Some(Unsupported {
++    version: 2,
++    raw: Span { start: 0, end: 0 },
++});
++
++example write_raw([7] => [7], 0, [], Span { start: 0, end: 0 }) == None;
++example write_raw([7] => [7], 0, [], Span { start: 0, end: 0 }) != Some(1);
++
++example write_unsupported(
++    [7] => [7],
++    0,
++    [],
++    Unsupported { version: 2, raw: Span { start: 0, end: 0 } },
++) == None;
++example write_unsupported(
++    [7] => [7],
++    0,
++    [],
++    Unsupported { version: 2, raw: Span { start: 0, end: 0 } },
++) != Some(1);
+diff --git a/src/version_wire.mkt b/src/version_wire.mkt
+index 1c021a7..eebf833 100644
+--- a/src/version_wire.mkt
++++ b/src/version_wire.mkt
+@@ -42,6 +42,10 @@ pub fn encode(out: &mut [u8], at: usize, data: &[u8], body: Span) -> Option<usiz
+     out[at] = 1;
+     let mut i: usize = 0;
+     while i < n
++        invariant i <= n
++        invariant out[at] == 1
++        invariant payload::wrote(old(out), out, at as int, at + 1 + i)
++        invariant forall |j in 0..i| out[at + 1 + j] == data[body.start + j]
+         decreases n - i
+     {
+         out[at + 1 + i] = data[body.start + i];
+diff --git a/src/version_wire.spec.mkt b/src/version_wire.spec.mkt
+index 2308b53..b39c8ee 100644
+--- a/src/version_wire.spec.mkt
++++ b/src/version_wire.spec.mkt
+@@ -24,13 +24,91 @@ pub struct Dispatch {
+ }
+
+ /// Rust's half-open Version::supported_versions predicate.
+-pub fn supported(version: u8, first: u8, end: u8) -> bool;
++pub fn supported(version: u8, first: u8, end: u8) -> bool
++    ensures result == (first <= version && version < end);
+ /// Dispatch a first-release V1 input, retaining the entire input on an unsupported version.
+-pub fn open(data: &[u8], input: Span) -> Dispatch;
++pub fn open(data: &[u8], input: Span) -> Dispatch
++    ensures result
++        == (if input.start > input.end || input.end > data.len() {
++            Dispatch { kind: Kind::InvalidBounds, version: 0, bytes: Span { start: 0, end: 0 } }
++        } else if input.start == input.end {
++            Dispatch { kind: Kind::NotVersioned, version: 0, bytes: Span { start: 0, end: 0 } }
++        } else if data[input.start] == 1 {
++            Dispatch {
++                kind: Kind::V1,
++                version: 1,
++                bytes: Span { start: (input.start + 1) as usize, end: input.end },
++            }
++        } else {
++            Dispatch { kind: Kind::Unsupported, version: data[input.start], bytes: input }
++        });
+ /// Dispatch a bare input while retaining a caller-selected outer source for diagnostics.
+-pub fn open_with_raw(data: &[u8], input: Span, source: &[u8], raw: Span) -> Dispatch;
++pub fn open_with_raw(data: &[u8], input: Span, source: &[u8], raw: Span) -> Dispatch
++    ensures result
++        == (if input.start > input.end
++            || input.end > data.len()
++            || raw.start > raw.end
++            || raw.end > source.len() {
++            Dispatch { kind: Kind::InvalidBounds, version: 0, bytes: Span { start: 0, end: 0 } }
++        } else if input.start == input.end {
++            Dispatch { kind: Kind::NotVersioned, version: 0, bytes: Span { start: 0, end: 0 } }
++        } else if data[input.start] == 1 {
++            Dispatch {
++                kind: Kind::V1,
++                version: 1,
++                bytes: Span { start: (input.start + 1) as usize, end: input.end },
++            }
++        } else {
++            Dispatch { kind: Kind::Unsupported, version: data[input.start], bytes: raw }
++        });
+ /// Require the typed V1 decoder to reach the end of the complete supplied payload.
+-pub fn consumed(body: Span, next: Option<usize>) -> bool;
++pub fn consumed(body: Span, next: Option<usize>) -> bool
++    ensures result == (body.start <= body.end && next == Some(body.end));
+ /// Write the first-release version tag followed by exactly the caller's encoded body.
+ /// Failure preserves the output buffer.
+-pub fn encode(out: &mut [u8], at: usize, data: &[u8], body: Span) -> Option<usize>;
++pub fn encode(out: &mut [u8], at: usize, data: &[u8], body: Span) -> Option<usize>
++    ensures match result {
++        Some(next) => body.start <= body.end <= data.len()
++            && next == at + 1 + (body.end - body.start)
++            && next <= out.len()
++            && out[at] == 1
++            && payload::wrote(old(out), out, at as int, next as int)
++            && forall |j in 0..body.end - body.start| out[at + 1 + j] == data[body.start + j],
++        None => out == old(out)
++            && (body.start > body.end
++                || body.end > data.len()
++                || at + 1 + body.end - body.start > out.len()),
++    };
++
++example supported(2, 1, 2) == false;
++example supported(2, 1, 2) != true;
++
++example consumed(Span { start: 0, end: 2 }, Some(2)) == true;
++example consumed(Span { start: 0, end: 2 }, Some(2)) != false;
++
++example open([1, 7], Span { start: 0, end: 2 }) == Dispatch {
++    kind: Kind::V1,
++    version: 1,
++    bytes: Span { start: 1, end: 2 },
++};
++example open([1, 7], Span { start: 0, end: 2 }) != Dispatch {
++    kind: Kind::V1,
++    version: 1,
++    bytes: Span { start: 0, end: 2 },
++};
++
++example open_with_raw(
++    [9],
++    Span { start: 0, end: 1 },
++    [8, 9],
++    Span { start: 0, end: 2 },
++) == Dispatch { kind: Kind::Unsupported, version: 9, bytes: Span { start: 0, end: 2 } };
++example open_with_raw(
++    [9],
++    Span { start: 0, end: 1 },
++    [8, 9],
++    Span { start: 0, end: 2 },
++) != Dispatch { kind: Kind::Unsupported, version: 9, bytes: Span { start: 0, end: 1 } };
++
++example encode([7] => [7], 0, [4], Span { start: 0, end: 1 }) == None;
++example encode([7] => [7], 0, [4], Span { start: 0, end: 1 }) != Some(1);

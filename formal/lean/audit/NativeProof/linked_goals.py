@@ -10,10 +10,15 @@ import subprocess
 from receipt_identity import PRELUDE, canonical, tagged
 
 
-def observer(work, source, release):
-    root = source.parents[4]
+def observer(work, source, release, *, execution=False, root=None):
+    if root is None:
+        root = source.parents[4]
     cargo = ["cargo", "build", "--locked", "--offline", "--message-format=json",
              "-p", "makoto-front", "-p", "ukehi"]
+    externs = ["makoto_front", "makoto_validate", "ukehi"]
+    if execution:
+        cargo.extend(["-p", "makoto-interp", "-p", "makoto-cgen"])
+        externs.extend(["makoto_core", "makoto_interp", "makoto_cgen", "serde_json"])
     if release:
         cargo.append("--release")
     output = subprocess.check_output(cargo, cwd=root, text=True)
@@ -22,7 +27,7 @@ def observer(work, source, release):
     exe = work / "observe"
     cmd = ["rustc", "--edition=2021", "-Dwarnings", source,
            "-o", exe, "-L", f'dependency={libs["makoto_validate"].parent}']
-    for name in ("makoto_front", "makoto_validate", "ukehi"):
+    for name in externs:
         cmd += ["--extern", f"{name}={libs[name]}"]
     subprocess.run(cmd, cwd=root, check=True)
     return exe
@@ -128,6 +133,16 @@ def prove_module(directory, module, declarations, checks, env):
                  "-DmaxRecDepth=4096", "-o", f"{module}.olean", f"{module}.lean"], ["leanchecker", module]]
     for cmd in commands:
         subprocess.run(cmd, cwd=directory, env=env, check=True)
+
+
+def prove_models(work, env, *modules):
+    """Build the named audit dependencies in order in the isolated Lean directory."""
+    for module in modules:
+        path = Path("audit/NativeProof") / (module + ".lean")
+        (work / path).write_bytes(Path(__file__).with_name(path.name).read_bytes())
+        subprocess.run(["lean", "-DautoImplicit=false", "-DwarningAsError=true",
+                        "-o", path.with_suffix(".olean"), path], cwd=work, env=env, check=True)
+        subprocess.run(["leanchecker", "audit.NativeProof." + module], cwd=work, env=env, check=True)
 
 
 def lean_environment(work):

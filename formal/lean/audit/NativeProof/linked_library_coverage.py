@@ -96,6 +96,8 @@ def prove(work, packages, args):
             cmd.append("--release")
         if args.kvstore:
             cmd.extend(["--coverage", args.kvstore, "--kamotsu", args.kamotsu])
+        if args.traces:
+            cmd.extend(["--traces", work / "traces.json"])
         subprocess.run(cmd, check=True)
         for package, module in (("makoto_text", "Text"), ("kvstore", "StoreText")):
             definitions, goals = packages[package]
@@ -182,7 +184,11 @@ def main():
                         help="require complete Lean coverage of text, collections and the linked store")
     parser.add_argument("--remaining", type=Path, metavar="FILE",
                         help="write a new TSV of IDs outside the full audit scope, independent of which proofs run")
+    parser.add_argument("--traces", type=Path, metavar="FILE",
+                        help="write new Core allocation traces after --prove-all succeeds")
     args = parser.parse_args()
+    if args.traces and not args.prove_all:
+        parser.error("--traces requires --prove-all")
     reports = (args.text, args.collections, args.kvstore, args.kamotsu)
     proving = args.prove_all or args.prove_helpers or args.prove_lemmas
     if not all(reports) and (any(reports) or args.report_controls or not proving):
@@ -224,6 +230,9 @@ def main():
         if args.remaining:
             with args.remaining.open("xb") as output:
                 output.write(rows)
+        if args.traces:
+            with args.traces.open("xb") as output:
+                output.write((work / "traces.json").read_bytes())
     print(f"Matched all {len(text)} string statements in collections and all "
           f"{len(collections)} library statements in kvstore.")
 
