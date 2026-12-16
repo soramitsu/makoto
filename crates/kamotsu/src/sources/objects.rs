@@ -326,11 +326,28 @@ impl Object {
     }
 }
 
+#[cfg(windows)]
+fn open_source_directory(path: &Path) -> io::Result<crate::windows_fs::Directory> {
+    // The winning rename can make a pinned tree visible before Windows closes
+    // its DELETE handle. Keep denying delete sharing throughout the scan.
+    // Only retry that transient conflict, repeating every ancestor check.
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    for delay in [1, 2, 4, 8, 16, 32, 64, 128, 256] {
+        match crate::windows_fs::Directory::open(path) {
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    crate::windows_fs::Directory::open(path)
+}
+
 pub(crate) fn read_directory(directory: &Path, name: &str, pin: &Pin) -> Result<Object> {
     pin.validate(name)?;
     fn collect(root: &Path, dir: &Path, object: &mut Object) -> Result<()> {
         #[cfg(windows)]
-        let _directory = crate::windows_fs::Directory::open(dir).map_err(|e| error(dir, e))?;
+        let _directory = open_source_directory(dir).map_err(|e| error(dir, e))?;
         if !fs::symlink_metadata(dir)
             .map_err(|e| error(dir, e))?
             .is_dir()
@@ -650,6 +667,32 @@ mod tests {
             revision,
             sha256: SHA.into(),
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn published_tree_waits_for_rename_handle_without_sharing_delete() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let path = temp.path().join("published");
+        fs::create_dir(&path).unwrap();
+        let rename_handle = || {
+            fs::OpenOptions::new()
+                .access_mode(0x0001_0000) // DELETE
+                .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                .open(&path)
+        };
+        let publishing = rename_handle().unwrap();
+        assert_eq!(crate::windows_fs::Directory::open(&path).err().unwrap().raw_os_error(), Some(32));
+        let finish = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            drop(publishing);
+        });
+        let pinned = open_source_directory(&path).unwrap();
+        finish.join().unwrap();
+        assert_eq!(rename_handle().unwrap_err().raw_os_error(), Some(32));
+        drop(pinned);
+        let _released = rename_handle().unwrap();
     }
 
     #[test]
