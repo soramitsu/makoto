@@ -175,10 +175,19 @@ index 49df15f..1d50239 100644
 +example verify([5u8; 33], b"vote", [1u8; 64]) == false;
 +example verify([4u8; 33], b"vote", [1u8; 64]) != true;
 diff --git a/src/sm4_ccm.mkt b/src/sm4_ccm.mkt
-index 846a812..a199407 100644
+index 846a812..5f2b4cf 100644
 --- a/src/sm4_ccm.mkt
 +++ b/src/sm4_ccm.mkt
-@@ -54,7 +54,9 @@ fn counter(cipher: &Cipher, block: usize) -> [u8; 16] {
+@@ -27,6 +27,8 @@ pub fn start(
+     let mut length = size;
+     i = 0;
+     while i < width
++        invariant i <= width && width == 15 - nonce_len
++        invariant length == unencoded(size, i as int)
+         decreases width - i
+     {
+         b0[15 - i] = length as% u8;
+@@ -54,7 +56,9 @@ fn counter(cipher: &Cipher, block: usize) -> [u8; 16] {
      sm4_block::encrypt(&cipher.keys, &input)
  }
 
@@ -189,18 +198,64 @@ index 846a812..a199407 100644
      state[pos] ^= value;
      if pos == 15 {
          let next = sm4_block::encrypt(&keys, &state);
-@@ -69,7 +71,9 @@ fn absorb(keys: &[u32; 32], state: &mut [u8; 16], pos: usize, value: u8) {
+@@ -69,29 +73,35 @@ fn absorb(keys: &[u32; 32], state: &mut [u8; 16], pos: usize, value: u8) {
  }
 
  /// Prefix the authentication data with the length encoding from SP 800-38C A.2.2.
 -fn aad_prefix(length: u64, prefix: &mut [u8; 10]) -> usize {
+-    let width = if length < 0xff00 {
+-        2usize
+-    } else if length <= 0xffffffff {
+-        4usize
+-    } else {
+-        8usize
+-    };
+-    let marker = if width == 2 { 0usize } else { 2usize };
+-    if marker != 0 {
+-        prefix[0] = 255;
+-        prefix[1] = if width == 4 { 254u8 } else { 255u8 };
 +fn aad_prefix(length: u64, prefix: &mut [u8; 10]) -> usize
 +    ensures 2 <= result <= 10
++    ensures result == aad_width(length)
++    ensures prefix == aad_bytes(length, old(prefix))
 +{
-     let width = if length < 0xff00 {
-         2usize
-     } else if length <= 0xffffffff {
-@@ -102,7 +106,8 @@ pub fn tag(
++    if length < 0xff00 {
++        prefix[0] = (length >> 8) as% u8;
++        prefix[1] = length as% u8;
++        return 2;
+     }
+-    let mut value = length;
+-    let mut i: usize = 0;
+-    while i < width
+-        decreases width - i
+-    {
+-        prefix[marker + width - 1 - i] = value as% u8;
+-        value = value >> 8;
+-        i += 1;
++    prefix[0] = 255;
++    if length <= 0xffffffff {
++        prefix[1] = 254;
++        prefix[2] = (length >> 24) as% u8;
++        prefix[3] = (length >> 16) as% u8;
++        prefix[4] = (length >> 8) as% u8;
++        prefix[5] = length as% u8;
++        return 6;
+     }
+-    marker + width
++    prefix[1] = 255;
++    prefix[2] = (length >> 56) as% u8;
++    prefix[3] = (length >> 48) as% u8;
++    prefix[4] = (length >> 40) as% u8;
++    prefix[5] = (length >> 32) as% u8;
++    prefix[6] = (length >> 24) as% u8;
++    prefix[7] = (length >> 16) as% u8;
++    prefix[8] = (length >> 8) as% u8;
++    prefix[9] = length as% u8;
++    10
+ }
+
+ pub fn tag(
+@@ -102,7 +112,8 @@ pub fn tag(
      data_start: usize,
      encrypted: bool,
  ) -> Option<[u8; 16]> {
@@ -210,7 +265,7 @@ index 846a812..a199407 100644
          || cipher.aad_len > aad.len() - aad_start
          || data_start > data.len()
          || cipher.size > data.len() - data_start {
-@@ -114,6 +119,7 @@ pub fn tag(
+@@ -114,6 +125,7 @@ pub fn tag(
          let encoded = aad_prefix(cipher.aad_len as u64, &mut prefix);
          let mut pos: usize = 0;
          while pos < encoded
@@ -218,7 +273,7 @@ index 846a812..a199407 100644
              decreases encoded - pos
          {
              state[pos] ^= prefix[pos];
-@@ -121,6 +127,7 @@ pub fn tag(
+@@ -121,6 +133,7 @@ pub fn tag(
          }
          let mut i: usize = 0;
          while i < cipher.aad_len
@@ -226,7 +281,7 @@ index 846a812..a199407 100644
              decreases cipher.aad_len - i
          {
              absorb(&cipher.keys, &mut state, pos, aad[aad_start + i]);
-@@ -164,6 +171,10 @@ pub fn tag(
+@@ -164,6 +177,10 @@ pub fn tag(
  }
 
  pub fn verify_tag(cipher: &Cipher, computed: &[u8; 16], wire: &[u8], start: usize) -> bool {
@@ -238,24 +293,68 @@ index 846a812..a199407 100644
  }
 
 diff --git a/src/sm4_ccm.spec.mkt b/src/sm4_ccm.spec.mkt
-index 277a04c..a803c5f 100644
+index 277a04c..32f9ca7 100644
 --- a/src/sm4_ccm.spec.mkt
 +++ b/src/sm4_ccm.spec.mkt
-@@ -18,7 +18,12 @@ pub fn start(
+@@ -9,6 +9,20 @@ pub struct Cipher {
+     tag_len: usize,
+ }
+
++// A message occupies the last 15 - nonce_len octets of B0. Removing
++// eight bits at a time also handles the full eight-byte length field.
++spec fn unencoded(size: usize, used: int) -> usize
++    requires 0 <= used <= 8
++    decreases used
++{
++    if used == 0 { size } else { unencoded(size, used - 1) >> 8 }
++}
++
++spec fn parameters(nonce_len: usize, size: usize, tag_len: usize) -> bool {
++    7 <= nonce_len <= 13 && 4 <= tag_len <= 16 && tag_len % 2 == 0
++        && unencoded(size, 15 - nonce_len) == 0
++}
++
+ /// Select a 7–13 byte nonce and an even tag width from 4 through 16.
+ /// The message length must fit the counter width selected by the nonce.
+ pub fn start(
+@@ -18,7 +32,35 @@ pub fn start(
      aad_len: usize,
      size: usize,
      tag_len: usize,
 -) -> Option<Cipher>;
 +) -> Option<Cipher>
++    ensures (result != None) == parameters(nonce_len, size, tag_len)
 +    ensures match result {
 +        Some(c) => 7 <= nonce_len <= 13 && 4 <= tag_len <= 16 && tag_len % 2 == 0
 +            && c.tag_len == tag_len && c.aad_len == aad_len && c.size == size,
 +        None => true,
 +    };
++
++// The short, medium and long AAD encodings occupy 2, 6 and 10 bytes.
++// Keep the unused suffix of the caller's buffer in each case.
++spec fn aad_width(length: u64) -> int {
++    if length < 0xff00 { 2 } else if length <= 0xffffffff { 6 } else { 10 }
++}
++
++spec fn aad_bytes(length: u64, before: [u8; 10]) -> [u8; 10] {
++    if length < 0xff00 {
++        before.update(0, (length >> 8) as% u8).update(1, length as% u8)
++    } else if length <= 0xffffffff {
++        before.update(0, 255u8).update(1, 254u8)
++            .update(2, (length >> 24) as% u8).update(3, (length >> 16) as% u8)
++            .update(4, (length >> 8) as% u8).update(5, length as% u8)
++    } else {
++        before.update(0, 255u8).update(1, 255u8)
++            .update(2, (length >> 56) as% u8).update(3, (length >> 48) as% u8)
++            .update(4, (length >> 40) as% u8).update(5, (length >> 32) as% u8)
++            .update(6, (length >> 24) as% u8).update(7, (length >> 16) as% u8)
++            .update(8, (length >> 8) as% u8).update(9, length as% u8)
++    }
++}
 
  /// Compute the transmitted tag over plaintext or ciphertext at the indicated offsets.
  /// Ciphertext is authenticated without writing plaintext to caller memory.
-@@ -29,11 +34,32 @@ pub fn tag(
+@@ -29,11 +71,35 @@ pub fn tag(
      data: &[u8],
      data_start: usize,
      encrypted: bool,
@@ -270,7 +369,10 @@ index 277a04c..a803c5f 100644
 -pub fn verify_tag(cipher: &Cipher, computed: &[u8; 16], wire: &[u8], start: usize) -> bool;
 +pub fn verify_tag(cipher: &Cipher, computed: &[u8; 16], wire: &[u8], start: usize) -> bool
 +    ensures result ==> 4 <= cipher.tag_len <= 16 && cipher.tag_len % 2 == 0
-+        && start + cipher.tag_len <= wire.len();
++        && start + cipher.tag_len <= wire.len()
++    ensures result == (4 <= cipher.tag_len <= 16 && cipher.tag_len % 2 == 0
++        && start as int + cipher.tag_len <= wire.len()
++        && subtle::equal_bit(subtle::differences(computed, 0, wire, start as int, cipher.tag_len as int)) == 1);
 
  /// Apply the CCM counter stream to an initialized message in place.
  /// For decryption, authenticate the ciphertext and supplied tag first.
@@ -336,7 +438,7 @@ index 2ed7edb..2f3e8b3 100644
  }
 
 diff --git a/src/sm4_gcm.spec.mkt b/src/sm4_gcm.spec.mkt
-index 9ad083c..ab25e5e 100644
+index 9ad083c..d4f1e01 100644
 --- a/src/sm4_gcm.spec.mkt
 +++ b/src/sm4_gcm.spec.mkt
 @@ -10,10 +10,16 @@ pub struct Cipher {
@@ -358,7 +460,7 @@ index 9ad083c..ab25e5e 100644
 
  /// Authenticate ciphertext, or derive and authenticate ciphertext from plaintext, without releasing it.
  pub fn tag(
-@@ -23,10 +29,33 @@ pub fn tag(
+@@ -23,10 +29,35 @@ pub fn tag(
      data: &[u8],
      data_start: usize,
      encrypted: bool,
@@ -378,7 +480,9 @@ index 9ad083c..ab25e5e 100644
  /// Compare a complete transmitted tag at the supplied offset before decryption.
 -pub fn verify_tag(expected: &[u8; 16], wire: &[u8], start: usize) -> bool;
 +pub fn verify_tag(expected: &[u8; 16], wire: &[u8], start: usize) -> bool
-+    ensures result ==> start + 16 <= wire.len();
++    ensures result ==> start + 16 <= wire.len()
++    ensures result == (start as int + 16 <= wire.len()
++        && subtle::equal_bit(subtle::differences(expected, 0, wire, start as int, 16)) == 1);
 +
 +const SAMPLE: Cipher = Cipher {
 +    keys: [0u32; 32], counter: [0u8; 16], hash_key: [0u8; 16], tag_mask: [0u8; 16],

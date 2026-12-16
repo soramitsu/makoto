@@ -17,10 +17,74 @@ index 17f86a7..4db16c9 100644
          }
          i += 1;
 diff --git a/src/numeric_frame.mkt b/src/numeric_frame.mkt
-index b7369d8..720b447 100644
+index b7369d8..977d491 100644
 --- a/src/numeric_frame.mkt
 +++ b/src/numeric_frame.mkt
-@@ -59,27 +59,32 @@ fn schema(kind: NumericKind) -> [u8; 16] {
+@@ -1,85 +1,91 @@
+-use payload::Layout;
+-
+-fn schema(kind: NumericKind) -> [u8; 16] {
++fn schema(kind: NumericKind) -> [u8; 16]
++    ensures result == schema_id(kind)
++{
+     match kind {
+-        NumericKind::Integer => [
+-            0x07,
+-            0xc0,
+-            0x39,
+-            0x45,
+-            0x73,
+-            0x63,
+-            0xb9,
+-            0xe1,
+-            0xd3,
+-            0x6b,
+-            0xbd,
+-            0x31,
+-            0xd9,
+-            0x3d,
+-            0xec,
+-            0x4a,
+-        ],
+-        NumericKind::Decimal => [
+-            0xba,
+-            0x2f,
+-            0xfe,
+-            0xd5,
+-            0x2e,
+-            0x4d,
+-            0x8e,
+-            0xe1,
+-            0x6f,
+-            0x17,
+-            0xef,
+-            0xef,
+-            0xe1,
+-            0x82,
+-            0x85,
+-            0x24,
+-        ],
+-        NumericKind::Quantity => [
+-            0xe4,
+-            0x76,
+-            0x99,
+-            0x84,
+-            0xc8,
+-            0x1c,
+-            0xe0,
+-            0xe8,
+-            0xb6,
+-            0x78,
+-            0xf2,
+-            0xeb,
+-            0x06,
+-            0x27,
+-            0x4e,
+-            0xe3,
+-        ],
++        NumericKind::Integer => INTEGER_ID,
++        NumericKind::Decimal => DECIMAL_ID,
++        NumericKind::Quantity => QUANTITY_ID,
      }
  }
 
@@ -28,6 +92,8 @@ index b7369d8..720b447 100644
 -    if size > 1 && bytes[44 + size - 1] == 255 && bytes[44 + size - 2] >= 128 {
 +fn negative_decimal(data: &[u8], top: usize, size: usize, scale: u8) -> bool
 +    requires 1 <= size <= 64 && size <= top && top <= data.len()
++    ensures (size == 1 || data[top - 1] != 255 || data[top - 2] < 128)
++        && (scale == 0 || negative_remainder(data, top as int, size as int) != 0) ==> result
 +    ensures result && scale > 0 ==> negative_remainder(data, top as int, size as int) != 0
 +{
 +    if size > 1 && data[top - 1] == 255 && data[top - 2] >= 128 {
@@ -60,36 +126,134 @@ index b7369d8..720b447 100644
      }
 -    biguint::rem_small(&magnitude, 10) != Some(0u8)
 +    rem != 0
- }
-
- pub fn valid(kind: NumericKind, data: &[u8], start: usize, end: usize) -> bool {
-@@ -95,6 +100,7 @@ pub fn valid(kind: NumericKind, data: &[u8], start: usize, end: usize) -> bool {
-     let mut bytes = [0u8; 109];
-     let mut i: usize = 0;
-     while i < used
-+        invariant i <= used
-         decreases used - i
-     {
-         bytes[i] = data[start + i];
-@@ -114,12 +120,15 @@ pub fn valid(kind: NumericKind, data: &[u8], start: usize, end: usize) -> bool {
-     if bytes[40] as usize != size || bytes[41] != 0 || bytes[42] != 0 || bytes[43] != 0 {
-         return false;
-     }
--    let scale = if scaled { bytes[used - 1] } else { 0u8 };
-+    let scale = if scaled { data[end - 1] } else { 0u8 };
-     if scale > 28 {
-         return false;
-     }
--    if size > 0 && bytes[44 + size - 1] >= 128 {
--        return kind != NumericKind::Quantity && negative_decimal(&bytes, size, scale);
-+    if size > 0 && data[start + 44 + size - 1] >= 128 {
++}
++
++fn header(data: &[u8], used: usize, size: usize, id: &[u8; 16]) -> bool
++    requires 44 <= used <= 109 && used <= data.len() && size <= 64
++    ensures result == typed_header(data, used as int, size as int, id)
++{
++    let frame = match frame::open_frame(&data, used, &id, 1) {
++        Some(f) => f,
++        None => {
++            return false;
++        }
++    };
++    frame.layout == Layout::Fixed && frame.start == 40
++        && data[40] as usize == size && data[41] == 0 && data[42] == 0 && data[43] == 0
++}
++
++fn mantissa(kind: NumericKind, data: &[u8], start: usize, end: usize, size: usize) -> bool
++    requires start <= end <= data.len() && size <= 64
++    requires end - start == size + (if kind == NumericKind::Integer { 44 } else { 45 })
++    ensures kind == NumericKind::Integer && start == 0
++        && minimal(data, end as int) ==> result
++    ensures result && kind == NumericKind::Decimal && size > 0
++        && data[end - 2] >= 128 && data[end - 1] > 0
++        ==> negative_remainder(data, end - 1, size as int) != 0
++    ensures kind == NumericKind::Decimal && size > 0 && data[end - 2] >= 128 && data[end - 1] <= 28
++        && (size == 1 || data[end - 2] != 255 || data[end - 3] < 128)
++        && (data[end - 1] == 0 || negative_remainder(data, end - 1, size as int) != 0)
++        ==> result
++{
++    if kind == NumericKind::Integer {
++        if size == 0 {
++            return true;
++        }
++        if size == 1 {
++            return data[start + 44] != 0;
++        }
++        return (data[end - 1] != 0 || data[end - 2] >= 128)
++            && (data[end - 1] != 255 || data[end - 2] < 128);
++    }
++    let scale = data[end - 1];
++    if scale > 28 {
++        return false;
++    }
++    if size > 0 && data[end - 2] >= 128 {
 +        if kind == NumericKind::Quantity {
 +            return false;
 +        }
-+        return negative_decimal(&data, start + 44 + size, size, scale);
-     }
-     quantity::from_le_bytes(&bytes, 44, 44 + size, scale as u32) != None
++        return negative_decimal(&data, end - 1, size, scale);
++    }
++    quantity::from_le_bytes(&data, start + 44, end - 1, scale as u32) != None
  }
+
+ pub fn valid(kind: NumericKind, data: &[u8], start: usize, end: usize) -> bool {
+@@ -92,36 +98,29 @@ pub fn valid(kind: NumericKind, data: &[u8], start: usize, end: usize) -> bool {
+     if used < overhead || used > overhead + 64 {
+         return false;
+     }
+-    let mut bytes = [0u8; 109];
+-    let mut i: usize = 0;
+-    while i < used
+-        decreases used - i
+-    {
+-        bytes[i] = data[start + i];
+-        i += 1;
+-    }
++    let size = used - overhead;
+     let id = schema(kind);
+-    let frame = match frame::open_frame(&bytes, used, &id, 1) {
+-        Some(f) => f,
+-        None => {
++    if start == 0 {
++        if !header(&data, used, size, &id) {
++            return false;
++        }
++    } else {
++        // Norito reads the header at offset zero. Shift only the selected
++        // frame when it follows a prefix in the input buffer.
++        let mut bytes = [0u8; 109];
++        let mut i: usize = 0;
++        while i < used
++            invariant i <= used
++            decreases used - i
++        {
++            bytes[i] = data[start + i];
++            i += 1;
++        }
++        if !header(&bytes, used, size, &id) {
+             return false;
+         }
+-    };
+-    if frame.layout != Layout::Fixed || frame.start != 40 {
+-        return false;
+-    }
+-    let size = used - overhead;
+-    if bytes[40] as usize != size || bytes[41] != 0 || bytes[42] != 0 || bytes[43] != 0 {
+-        return false;
+-    }
+-    let scale = if scaled { bytes[used - 1] } else { 0u8 };
+-    if scale > 28 {
+-        return false;
+-    }
+-    if size > 0 && bytes[44 + size - 1] >= 128 {
+-        return kind != NumericKind::Quantity && negative_decimal(&bytes, size, scale);
+     }
+-    quantity::from_le_bytes(&bytes, 44, 44 + size, scale as u32) != None
++    mantissa(kind, &data, start, end, size)
+ }
+
+ #[test]
+@@ -135,7 +134,17 @@ fn nominal_types_and_negative_decimal_canonicality() {
+     assert first == Some(46);
+     let ok = valid(NumericKind::Decimal, &bytes, 0, 46);
+     let nominal = valid(NumericKind::Integer, &bytes, 0, 46);
+-    assert ok && !nominal;
++    assert ok && !nominal by {
++        assert id == DECIMAL_ID;
++        assert bytes[40] == 1 && bytes[41] == 0 && bytes[42] == 0 && bytes[43] == 0;
++        assert bytes[44] == 255 && bytes[45] == 1;
++        assert negative_remainder(bytes, 45, 1) != 0;
++        assert frame::valid(bytes, 46, DECIMAL_ID, 1);
++        assert frame::declared(bytes) == Layout::Fixed;
++        assert typed_header(bytes, 46, 1, DECIMAL_ID);
++        assert ok;
++        assert !nominal;
++    };
+     bytes[44] = 0xf6;
+     let second = frame::seal_frame(&mut bytes, &id, Layout::Fixed, 1, 46);
+     assert second == Some(46);
 @@ -146,10 +155,14 @@ fn nominal_types_and_negative_decimal_canonicality() {
  pub fn int_word(word: u64, signed: bool) -> IntWord {
      let negative = signed && word >= 0x8000000000000000;
@@ -105,35 +269,157 @@ index b7369d8..720b447 100644
          decreases 8 - i
      {
          bytes[i] = value as% u8;
-@@ -163,6 +176,14 @@ pub fn int_word_frame_len(value: &IntWord) -> usize {
+@@ -163,23 +176,44 @@ pub fn int_word_frame_len(value: &IntWord) -> usize {
      if value.zero { 44 } else { 44 + signed_le::encoded_len(&value.magnitude, value.negative) }
  }
 
-+fn seal_integer(out: &mut [u8], id: &[u8; 16], used: usize) -> Option<usize>
++fn seal_integer(out: &mut [u8], used: usize) -> Option<usize>
 +    requires 44 <= used <= 53 && used <= out.len()
 +    ensures result == Some(used)
++    ensures frame::valid(out, used as int, INTEGER_ID, 1)
++    ensures frame::declared(out) == Layout::Fixed
 +    ensures forall |j in 40..out.len()| out[j] == old(out)[j]
 +{
++    let id = INTEGER_ID;
 +    frame::seal_frame(&mut out, &id, Layout::Fixed, 1, used)
++}
++
++fn write_payload(value: &IntWord, out: &mut [u8], used: usize)
++    requires !value.zero && used == frame_length(value) && 45 <= used <= 53 && used <= out.len()
++    ensures out[used - 1] == signed_le::encoded_byte(value.magnitude, value.negative, used - 45)
++    ensures used >= 46 ==> out[used - 2] == signed_le::encoded_byte(value.magnitude, value.negative, used - 46)
++    ensures forall |i in used..out.len()| out[i] == old(out)[i]
++{
++    let written = signed_le::write(&value.magnitude, value.negative, &mut out, 44);
++    assert written == Some((used - 44) as usize);
++    proof {
++        signed_edges(value, out, used as int);
++    }
 +}
 +
  pub fn write_int_word(value: &IntWord, out: &mut [u8]) -> Option<usize> {
      let used = int_word_frame_len(&value);
      if used > out.len() {
-@@ -179,7 +200,7 @@ pub fn write_int_word(value: &IntWord, out: &mut [u8]) -> Option<usize> {
+         return None;
+     }
+     if !value.zero {
+-        let written = signed_le::write(&value.magnitude, value.negative, &mut out, 44);
+-        if written != Some(used - 44) {
+-            return None;
+-        }
++        write_payload(&value, &mut out, used);
+     }
++    assert forall |j in used..out.len()| out[j] == old(out)[j];
+     out[40] = (used - 44) as u8;
+     out[41] = 0;
      out[42] = 0;
      out[43] = 0;
-     let id = schema(NumericKind::Integer);
+-    let id = schema(NumericKind::Integer);
 -    frame::seal_frame(&mut out, &id, Layout::Fixed, 1, used)
-+    seal_integer(&mut out, &id, used)
++    seal_integer(&mut out, used)
  }
 
  #[test]
+@@ -194,14 +228,26 @@ fn signed_and_unsigned_words_round_trip_at_the_scalar_limits() {
+         && n == Some(52usize)
+         && valid_min
+         && buf[51] == 128
+-        && buf[52] == 51;
++        && buf[52] == 51 by {
++        assert min.probe_limbs == 2;
++        assert n == Some(52usize);
++        assert buf[51] == 128;
++        assert buf[52] == 51;
++        assert valid_min;
++    };
+     let u = write_int_word(&max, &mut buf);
+     let valid_max = valid(NumericKind::Integer, &buf, 0, 53);
+     assert max.probe_limbs == 2
+         && u == Some(53usize)
+         && valid_max
+         && buf[51] == 255
+-        && buf[52] == 0;
++        && buf[52] == 0 by {
++        assert max.probe_limbs == 2;
++        assert u == Some(53usize);
++        assert buf[51] == 255;
++        assert buf[52] == 0;
++        assert valid_max;
++    };
+     let z = write_int_word(&zero, &mut buf);
+     let valid_zero = valid(NumericKind::Integer, &buf, 0, 44);
+     assert zero.probe_limbs == 1 && z == Some(44usize) && valid_zero;
+diff --git a/src/numeric_frame.proof.mkt b/src/numeric_frame.proof.mkt
+new file mode 100644
+index 0000000..ad1770c
+--- /dev/null
++++ b/src/numeric_frame.proof.mkt
+@@ -0,0 +1,14 @@
++lemma signed_edges(value: IntWord, out: Seq<u8>, used: int)
++    requires 45 <= used <= 53 && used <= out.len()
++    requires forall |i in 0..used - 44|
++        out[44 + i] == signed_le::encoded_byte(value.magnitude, value.negative, i)
++    ensures out[used - 1] == signed_le::encoded_byte(value.magnitude, value.negative, used - 45)
++    ensures used >= 46 ==> out[used - 2] == signed_le::encoded_byte(value.magnitude, value.negative, used - 46)
++{
++    let top = used - 45;
++    assert out[44 + top] == signed_le::encoded_byte(value.magnitude, value.negative, top);
++    if used >= 46 {
++        let prior = used - 46;
++        assert out[44 + prior] == signed_le::encoded_byte(value.magnitude, value.negative, prior);
++    }
++}
 diff --git a/src/numeric_frame.spec.mkt b/src/numeric_frame.spec.mkt
-index 843560a..de0a543 100644
+index 843560a..a8cf4f9 100644
 --- a/src/numeric_frame.spec.mkt
 +++ b/src/numeric_frame.spec.mkt
-@@ -1,3 +1,14 @@
+@@ -1,3 +1,60 @@
++use payload::Layout;
++
++const INTEGER_ID: [u8; 16] = [
++    0x07, 0xc0, 0x39, 0x45, 0x73, 0x63, 0xb9, 0xe1,
++    0xd3, 0x6b, 0xbd, 0x31, 0xd9, 0x3d, 0xec, 0x4a,
++];
++
++const DECIMAL_ID: [u8; 16] = [
++    0xba, 0x2f, 0xfe, 0xd5, 0x2e, 0x4d, 0x8e, 0xe1,
++    0x6f, 0x17, 0xef, 0xef, 0xe1, 0x82, 0x85, 0x24,
++];
++
++const QUANTITY_ID: [u8; 16] = [
++    0xe4, 0x76, 0x99, 0x84, 0xc8, 0x1c, 0xe0, 0xe8,
++    0xb6, 0x78, 0xf2, 0xeb, 0x06, 0x27, 0x4e, 0xe3,
++];
++
++spec fn schema_id(kind: NumericKind) -> [u8; 16] {
++    match kind {
++        NumericKind::Integer => INTEGER_ID,
++        NumericKind::Decimal => DECIMAL_ID,
++        NumericKind::Quantity => QUANTITY_ID,
++    }
++}
++
++spec fn typed_header(data: Seq<u8>, used: int, size: int, id: [u8; 16]) -> bool {
++    44 <= used <= data.len()
++        && frame::valid(data, used, id, 1)
++        && frame::declared(data) == Layout::Fixed
++        && data[40] == size
++        && data[41] == 0 && data[42] == 0 && data[43] == 0
++}
++
++spec fn minimal(data: Seq<u8>, used: int) -> bool {
++    if used < 44 || used > data.len() {
++        false
++    } else if used == 44 {
++        true
++    } else if used == 45 {
++        data[44] != 0
++    } else {
++        (data[used - 1] != 0 || data[used - 2] >= 128)
++            && (data[used - 1] != 255 || data[used - 2] < 128)
++    }
++}
++
 +// Signed residue modulo ten of the high n bytes preceding top.
 +// A negative number has sign extension -1, congruent to 9.
 +spec fn negative_remainder(data: Seq<u8>, top: int, n: int) -> int
@@ -148,12 +434,21 @@ index 843560a..de0a543 100644
  /// The nominal type determines both the schema hash and the admissible number domain.
  pub enum NumericKind {
      Integer,
-@@ -5,7 +16,13 @@ pub enum NumericKind {
+@@ -5,7 +62,22 @@ pub enum NumericKind {
      Quantity,
  }
  /// Validate the complete numeric V1 frame in [start, end) using the selected nominal type.
 -pub fn valid(kind: NumericKind, data: &[u8], start: usize, end: usize) -> bool;
 +pub fn valid(kind: NumericKind, data: &[u8], start: usize, end: usize) -> bool
++    ensures kind == NumericKind::Integer && start == 0 && 44 <= end <= 108
++        && end <= data.len() && typed_header(data, end as int, end - 44, INTEGER_ID)
++        && minimal(data, end as int) ==> result
++    ensures kind == NumericKind::Integer && start == 0 && result ==> data.len() >= 44 && data[40] == end - 44
++    ensures kind == NumericKind::Decimal && start == 0 && 45 < end <= 109 && end <= data.len()
++        && data[end - 2] >= 128 && data[end - 1] <= 28
++        && (end == 46 || data[end - 2] != 255 || data[end - 3] < 128)
++        && (data[end - 1] == 0 || negative_remainder(data, end - 1, end - 45) != 0)
++        && typed_header(data, end as int, end - 45, DECIMAL_ID) ==> result
 +    ensures result ==> start <= end && end <= data.len() && 44 <= end - start <= 109
 +    ensures result && kind == NumericKind::Integer ==> end - start <= 108
 +    ensures result && kind != NumericKind::Integer ==> end - start >= 45
@@ -163,7 +458,7 @@ index 843560a..de0a543 100644
 
  /// Exact signed magnitude of a public scalar interpreted as a signed or unsigned 64-bit word.
  #[derive(Copy)]
-@@ -16,8 +33,76 @@ pub struct IntWord {
+@@ -16,8 +88,88 @@ pub struct IntWord {
      /// Logical 64-bit limbs for a conservative output size probe including the sign bit.
      pub probe_limbs: u64,
  }
@@ -205,6 +500,18 @@ index 843560a..de0a543 100644
 +        None => out == old(out) && old(out).len() < frame_length(value),
 +        Some(n) => n == frame_length(value) && 44 <= n <= 53 && n <= out.len(),
 +    }
++    ensures match result {
++        Some(n) => typed_header(out, n as int, n - 44, INTEGER_ID),
++        None => true,
++    }
++    ensures match result {
++        Some(n) => n >= 45 ==> out[n - 1] == signed_le::encoded_byte(value.magnitude, value.negative, n - 45),
++        None => true,
++    }
++    ensures match result {
++        Some(n) => n >= 46 ==> out[n - 2] == signed_le::encoded_byte(value.magnitude, value.negative, n - 46),
++        None => true,
++    }
 +    ensures old(out).len() < 44 ==> result == None && out == old(out)
 +    ensures match result {
 +        Some(n) => forall |i in n..out.len()| out[i] == old(out)[i],
@@ -244,7 +551,7 @@ index 843560a..de0a543 100644
 +    [7u8; 43] => [0u8; 43],
 +) != None;
 diff --git a/src/quantity.mkt b/src/quantity.mkt
-index 931c44a..c3301c0 100644
+index 931c44a..86b5399 100644
 --- a/src/quantity.mkt
 +++ b/src/quantity.mkt
 @@ -9,6 +9,9 @@ pub fn from_u64(n: u64) -> Quantity {
@@ -272,7 +579,7 @@ index 931c44a..c3301c0 100644
      if valid(q) { Some(q) } else { None }
  }
 
-@@ -55,33 +61,60 @@ pub fn parse_decimal(data: &[u8], start: usize, end: usize) -> Option<Quantity>
+@@ -55,129 +61,243 @@ pub fn parse_decimal(data: &[u8], start: usize, end: usize) -> Option<Quantity>
      if data[start] == 48 && end - start > 1 && data[start + 1] != 46 {
          return None;
      }
@@ -299,6 +606,8 @@ index 931c44a..c3301c0 100644
 -            if fraction {
 -                q.scale += 1;
 -            }
+-        }
+-        i += 1;
 +    let state = Decimal { value: zero(), fraction: false, accepted: true };
 +    parse_digits(&data, start, start, end, state)
 +}
@@ -312,11 +621,15 @@ index 931c44a..c3301c0 100644
 +{
 +    if i == end {
 +        return if state.accepted && valid(state.value) { Some(state.value) } else { None };
-+    }
+     }
+-    if valid(q) { Some(q) } else { None }
 +    let next = scan_next(state, data[i], i == start || i + 1 == end);
 +    parse_digits(&data, start, i + 1, end, next)
-+}
-+
+ }
+
+-pub fn write_decimal(value: Quantity, out: &mut [u8]) -> Option<usize> {
+-    if !valid(value) {
+-        return None;
 +fn failed_decimal() -> Decimal
 +    ensures result == rejected_decimal()
 +{
@@ -334,11 +647,10 @@ index 931c44a..c3301c0 100644
 +    if byte == 46 {
 +        if edge || state.fraction {
 +            return failed_decimal();
-         }
--        i += 1;
++        }
 +        return Decimal { value: state.value, fraction: true, accepted: true };
      }
--    if valid(q) { Some(q) } else { None }
+-    let mut digits = [0u8; 154];
 +    if byte < 48 || byte > 57 {
 +        return failed_decimal();
 +    }
@@ -355,33 +667,113 @@ index 931c44a..c3301c0 100644
 +        q.scale += 1;
 +    }
 +    Decimal { value: q, fraction: state.fraction, accepted: true }
++}
++
++fn extract_digits(value: Quantity) -> Digits
++    ensures result == decimal_digits(value.magnitude, Digits { bytes: [48u8; 154], count: 0 }, 154)
++    ensures result.count <= 154
++{
++    let mut digits = Digits { bytes: [48u8; 154], count: 0 };
+     let mut magnitude = value.magnitude;
+-    let mut n: usize = 0;
+-    while n < digits.len() && (n == 0 || magnitude != [0u8; 64])
+-        decreases digits.len() - n
++    while digits.count < 154 && (digits.count == 0 || magnitude != [0u8; 64])
++        invariant digits.count <= 154
++        invariant decimal_digits(magnitude, digits, 154 - digits.count) == decimal_digits(value.magnitude, Digits { bytes: [48u8; 154], count: 0 }, 154)
++        decreases 154 - digits.count
+     {
++        ghost let before = magnitude;
+         let remainder = biguint::div_rem_small(&mut magnitude, 10);
+         let r = match remainder {
+             Some(r) => r,
+             None => {
+-                return None;
++                assert false;
++                return digits;
+             }
+         };
+-        digits[n] = 48 + r;
+-        n += 1;
++        proof {
++            quotient_digit(before, magnitude, r);
++        }
++        ghost let old_digits = digits;
++        digits.bytes[digits.count] = 48 + r;
++        digits.count += 1;
++        proof {
++            extract_step(before, old_digits, magnitude, digits, r);
++        }
+     }
+-    let scale = value.scale as usize;
++    digits
++}
++
++pub fn write_decimal(value: Quantity, out: &mut [u8]) -> Option<usize> {
++    if !valid(value) {
++        return None;
++    }
++    let digits = extract_digits(value);
++    write_digits(digits, value.scale, &mut out)
++}
++
++fn write_digits(digits: Digits, places: u32, out: &mut [u8]) -> Option<usize>
++    requires digits.count <= 154 && places <= 28
++    ensures result == None ==> out == old(out)
++    ensures rendered(digits, places, old(out), out, result)
++{
++    let scale = places as usize;
+     // Below one, include an integral zero and all leading fractional zeroes.
+-    let width = if n > scale { n } else { scale + 1 };
++    let width = if digits.count > scale { digits.count } else { scale + 1 };
+     let length = if scale > 0 { width + 1 } else { width };
++    assert length == characters(digits, places);
+     if length > out.len() {
+         return None;
+     }
+     let mut at: usize = 0;
+-    let mut i = width;
+-    while i > 0
+-        decreases i
++    while at < length
++        invariant at <= length
++        invariant forall |j in 0..at| out[j] == character(digits, places, j)
++        invariant forall |j in at..out.len()| out[j] == old(out)[j]
++        decreases length - at
+     {
+-        if i == scale {
+-            out[at] = 46;
+-            at += 1;
+-        }
+-        i -= 1;
+-        out[at] = if i < n { digits[i] } else { 48u8 };
++        out[at] = output_character(digits, width, scale, at);
+         at += 1;
+     }
+     Some(length)
  }
 
- pub fn write_decimal(value: Quantity, out: &mut [u8]) -> Option<usize> {
-@@ -92,6 +125,7 @@ pub fn write_decimal(value: Quantity, out: &mut [u8]) -> Option<usize> {
-     let mut magnitude = value.magnitude;
-     let mut n: usize = 0;
-     while n < digits.len() && (n == 0 || magnitude != [0u8; 64])
-+        invariant n <= digits.len()
-         decreases digits.len() - n
-     {
-         let remainder = biguint::div_rem_small(&mut magnitude, 10);
-@@ -114,6 +148,8 @@ pub fn write_decimal(value: Quantity, out: &mut [u8]) -> Option<usize> {
-     let mut at: usize = 0;
-     let mut i = width;
-     while i > 0
-+        invariant i <= width
-+        invariant at + i + (if scale > 0 && i >= scale { 1 } else { 0 }) == length
-         decreases i
-     {
-         if i == scale {
-@@ -129,27 +165,46 @@ pub fn write_decimal(value: Quantity, out: &mut [u8]) -> Option<usize> {
-
++fn output_character(digits: Digits, width: usize, scale: usize, at: usize) -> u8
++    requires scale < width <= 154 && scale <= 28
++    requires at < width + (if scale > 0 { 1 } else { 0 })
++    requires width == (if digits.count > scale { digits.count as int } else { scale + 1 })
++    ensures result == character(digits, scale as u32, at as int)
++{
++    if scale > 0 && at == width - scale {
++        return 46;
++    }
++    if scale > 0 && at > width - scale {
++        return digits.bytes[width - at];
++    }
++    digits.bytes[width - 1 - at]
++}
++
  // 511 magnitude bits plus ceil(28 * log2(10)) alignment bits and one sum
  // carry fit in 76 bytes. Narrow only after decimal normalization.
 -fn aligned(value: Quantity, scale: u32) -> [u8; 76] {
 +fn aligned(value: Quantity, scale: u32) -> [u8; 76]
 +    requires value.scale <= scale && scale <= 28 && value.magnitude[63] < 128
++    ensures result == scaled(widened(value, 64), scale - value.scale)
 +{
      let mut bytes = [0u8; 76];
      let mut i: usize = 0;
@@ -389,6 +781,7 @@ index 931c44a..c3301c0 100644
 +        invariant i <= 64
 +        invariant forall |j in 0..i| bytes[j] == value.magnitude[j]
 +        invariant forall |j in i..76| bytes[j] == 0
++        invariant bytes == widened(value, i as int)
          decreases 64 - i
      {
          bytes[i] = value.magnitude[i];
@@ -401,6 +794,7 @@ index 931c44a..c3301c0 100644
      while s < scale
 +        invariant value.scale <= s <= scale
 +        invariant aligned_bound(bytes, s - value.scale)
++        invariant scaled(bytes, scale - s) == scaled(widened(value, 64), scale - value.scale)
          decreases scale - s
      {
 +        ghost let before = bytes;
@@ -411,6 +805,8 @@ index 931c44a..c3301c0 100644
          assert ok;
 +        proof {
 +            upper_prefix(before, bytes, s - value.scale, 76);
++            multiplied_by_ten(before, bytes);
++            scale_step(before, bytes, scale - s, scaled(widened(value, 64), scale - value.scale));
 +        }
          s += 1;
      }
@@ -420,15 +816,91 @@ index 931c44a..c3301c0 100644
 -fn arithmetic(a: Quantity, b: Quantity, subtract: bool) -> Option<Quantity> {
 +fn arithmetic(a: Quantity, b: Quantity, subtract: bool) -> Option<Quantity>
 +    ensures !canonical(a) || !canonical(b) ==> result == None
++    ensures difference_or_sum(a, b, subtract, result)
 +{
      if !valid(a) || !valid(b) {
          return None;
      }
-@@ -232,16 +287,21 @@ pub fn checked_mul_count(value: Quantity, count: u64) -> Option<Quantity> {
+     let scale = if a.scale > b.scale { a.scale } else { b.scale };
+-    let mut bytes = aligned(a, scale);
++    let lhs = aligned(a, scale);
+     let rhs = aligned(b, scale);
+-    let mut fits: bool = false;
++    combine_aligned(lhs, rhs, subtract, scale)
++}
++
++fn combine_aligned(lhs: [u8; 76], rhs: [u8; 76], subtract: bool, scale: u32) -> Option<Quantity>
++    requires scale <= 28
++    ensures combined_result(lhs, rhs, subtract, scale as int, result)
++{
++    let mut bytes = lhs;
+     if subtract {
+-        fits = biguint::checked_sub_assign(&mut bytes, &rhs);
++        let fits = biguint::checked_sub_assign(&mut bytes, &rhs);
++        if !fits {
++            return None;
++        }
+     } else {
+-        fits = biguint::checked_add_assign(&mut bytes, &rhs);
++        let fits = biguint::checked_add_assign(&mut bytes, &rhs);
++        if !fits {
++            return None;
++        }
+     }
+-    if !fits {
+-        return None;
++    proof {
++        combined_bytes(lhs, rhs, subtract, bytes);
+     }
+     normalized(bytes, scale)
+ }
+
+-fn normalized(wide: [u8; 76], decimal_places: u32) -> Option<Quantity> {
++fn normalized(wide: [u8; 76], decimal_places: u32) -> Option<Quantity>
++    requires decimal_places <= 28
++    ensures narrowed(reduced(wide, decimal_places as int), result)
++{
+     let mut bytes = wide;
+     let mut scale = decimal_places;
+     while scale > 0 && biguint::rem_small(&bytes, 10) == Some(0u8)
++        invariant scale <= 28
++        invariant reduced(bytes, scale as int) == reduced(wide, decimal_places as int)
+         decreases scale
+     {
++        ghost let before = bytes;
+         let rem = biguint::div_rem_small(&mut bytes, 10);
+         assert rem == Some(0u8);
++        proof {
++            divided(before, bytes);
++        }
+         scale -= 1;
+     }
++    assert reduced(wide, decimal_places as int) == (WideDecimal { bytes: bytes, scale: scale });
+     if biguint::significant_len(&bytes) > 64 {
+         return None;
+     }
+@@ -188,11 +308,14 @@ fn normalized(wide: [u8; 76], decimal_places: u32) -> Option<Quantity> {
+     q.scale = scale;
+     let mut i: usize = 0;
+     while i < 64
++        invariant i <= 64 && q.scale == scale
++        invariant q.magnitude == prefix(bytes, 0, i as int)
+         decreases 64 - i
+     {
+         q.magnitude[i] = bytes[i];
+         i += 1;
+     }
++    assert q == (Quantity { magnitude: prefix(bytes, 0, 64), scale: scale });
+     Some(q)
+ }
+
+@@ -232,21 +355,30 @@ pub fn checked_mul_count(value: Quantity, count: u64) -> Option<Quantity> {
      let mut carry: u32 = 0;
      let mut i: usize = 0;
      while i < 72
-+        invariant carry <= 2048
++        invariant i <= 72 && carry <= 2048
++        invariant wide == product(value, count, i as int).bytes
++        invariant carry == product(value, count, i as int).carry
          decreases 72 - i
      {
          let mut column = carry;
@@ -436,6 +908,7 @@ index 931c44a..c3301c0 100644
          while j < 8
 +            invariant j <= 8
 +            invariant column <= 2048 + 65025 * j
++            invariant column == carry + partial_column(value, count, i as int, j as int)
              decreases 8 - j
          {
              if j <= i && i - j < 64 {
@@ -447,7 +920,41 @@ index 931c44a..c3301c0 100644
              }
              j += 1;
          }
-@@ -385,36 +445,69 @@ fn exact_arithmetic_normalizes_before_narrowing() {
+-        wide[i] = (column & 255) as u8;
+-        carry = column >> 8;
++        wide[i] = column as% u8;
++        carry = column / 256;
++        assert carry == (column / 256) as% u32;
+         i += 1;
+     }
+     normalized(wide, value.scale)
+@@ -310,9 +442,25 @@ fn decimal_text_is_canonical_and_output_is_atomic() {
+             return;
+         }
+     };
++    proof {
++        let expected = Quantity { magnitude: [0u8; 64].update(0, 1u8), scale: 28 };
++        assert decimal_scan(text, 1, 1, 30, initial_decimal(), Some(q));
++        assert decimal_matches(text, 1, 1, 30, initial_decimal(), expected) == 1;
++        decimal_determined(text, 1, 1, 30, initial_decimal(), q, expected);
++        assert q == expected;
++    }
+     assert q.magnitude[0] == 1 && q.scale == 28;
+     let mut out = [255u8; 30];
+     let len = write_decimal(q, &mut out);
++    proof {
++        let expected = Digits { bytes: [48u8; 154].update(0, 49u8), count: 1 };
++        assert canonical(q);
++        assert decimal_digits(q.magnitude, Digits { bytes: [48u8; 154], count: 0 }, 154) == expected;
++        assert rendered(expected, 28, [255u8; 30], out, len);
++        assert forall |j in 0..30| out[j] == character(expected, 28, j);
++        assert forall |j in 0..30| text[1 + j] == (if j == 1 { 46u8 } else if j == 29 { 49u8 } else { 48u8 });
++        assert forall |j in 0..30| out[j] == text[1 + j];
++    }
+     assert len == Some(30);
+     let mut i: usize = 0;
+     while i < out.len()
+@@ -385,36 +533,69 @@ fn exact_arithmetic_normalizes_before_narrowing() {
      assert !invalid && rejected == None;
  }
 
@@ -530,10 +1037,10 @@ index 931c44a..c3301c0 100644
  #[test]
 diff --git a/src/quantity.proof.mkt b/src/quantity.proof.mkt
 new file mode 100644
-index 0000000..0b57537
+index 0000000..07bd349
 --- /dev/null
 +++ b/src/quantity.proof.mkt
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,304 @@
 +lemma bare_complete(q: Quantity, bytes: [u8; 75], n: usize, signed: usize, size: usize)
 +    requires canonical(q)
 +    requires n == biguint::width(q.magnitude, 64) && n <= 64
@@ -663,11 +1170,186 @@ index 0000000..0b57537
 +{
 +    append_prefix(before, after, digit, 64);
 +}
++
++lemma wide_extend(after: [u8; 76], prev: [u8; 76], next: [u8; 76], n: int)
++    requires 0 < n <= 76
++    requires forall |j in 0..n - 1| after[j] == prev[j]
++    requires next == prev.update(n - 1, after[n - 1])
++    ensures forall |j in 0..n| after[j] == next[j]
++{}
++
++lemma wide_suffix(after: [u8; 76], prev: [u8; 76], next: [u8; 76], i: int)
++    requires 0 <= i < 76
++    requires forall |j in i + 1..76| after[j] == prev[j]
++    requires next == prev.update(i, after[i])
++    ensures forall |j in i..76| after[j] == next[j]
++{}
++
++lemma wide_division_column(before: [u8; 76], i: int, carry: u8)
++    requires 0 <= i < 76
++    requires carry == biguint::remainder(before, 10, 75 - i)
++    ensures biguint::quotient_byte_at(before, 10, i) == ((carry * 256 + before[i]) / 10) as% u8
++{}
++
++lemma wide_quotient_suffix(before: [u8; 76], after: [u8; 76], n: int)
++    requires 0 <= n <= 76
++    requires forall |j in 0..76| after[j] == biguint::quotient_byte_at(before, 10, j)
++    ensures forall |j in 76 - n..76| after[j] == quotient(before, n).bytes[j]
++    ensures quotient(before, n).carry == biguint::remainder(before, 10, n)
++    decreases n
++{
++    if n > 0 {
++        wide_quotient_suffix(before, after, n - 1);
++        let prev = quotient(before, n - 1);
++        let next = quotient(before, n);
++        let i = 76 - n;
++        wide_division_column(before, i, prev.carry);
++        assert after[i] == biguint::quotient_byte_at(before, 10, i);
++        assert next.bytes == prev.bytes.update(i, after[i]);
++        wide_suffix(after, prev.bytes, next.bytes, i);
++    }
++}
++
++lemma divided(before: [u8; 76], after: [u8; 76])
++    requires forall |j in 0..76| after[j] == biguint::quotient_byte_at(before, 10, j)
++    ensures after == quotient(before, 76).bytes
++{
++    wide_quotient_suffix(before, after, 76);
++}
++
++lemma times_ten_prefix(before: [u8; 76], after: [u8; 76], n: int)
++    requires 0 <= n <= 76
++    requires forall |j in 0..76| after[j] == biguint::mul_byte(before, 10, 0, j)
++    ensures forall |j in 0..n| after[j] == times_ten(before, n).bytes[j]
++    ensures times_ten(before, n).carry == biguint::mul_carry(before, 10, 0, n)
++    decreases n
++{
++    if n > 0 {
++        times_ten_prefix(before, after, n - 1);
++        let prev = times_ten(before, n - 1);
++        let next = times_ten(before, n);
++        assert after[n - 1] == biguint::mul_byte(before, 10, 0, n - 1);
++        assert next.bytes == prev.bytes.update(n - 1, after[n - 1]);
++        wide_extend(after, prev.bytes, next.bytes, n);
++    }
++}
++
++lemma multiplied_by_ten(before: [u8; 76], after: [u8; 76])
++    requires forall |j in 0..76| after[j] == biguint::mul_byte(before, 10, 0, j)
++    ensures after == times_ten(before, 76).bytes
++{
++    times_ten_prefix(before, after, 76);
++}
++
++lemma combined_prefix(lhs: [u8; 76], rhs: [u8; 76], subtract: bool, after: [u8; 76], n: int)
++    requires 0 <= n <= 76
++    requires subtract ==> forall |j in 0..76| after[j] == biguint::sub_byte(lhs, rhs, j)
++    requires !subtract ==> forall |j in 0..76| after[j] == biguint::add_byte(lhs, rhs, j)
++    ensures forall |j in 0..n| after[j] == combined(lhs, rhs, subtract, n)[j]
++    decreases n
++{
++    if n > 0 {
++        combined_prefix(lhs, rhs, subtract, after, n - 1);
++        let prev = combined(lhs, rhs, subtract, n - 1);
++        let next = combined(lhs, rhs, subtract, n);
++        if subtract {
++            assert after[n - 1] == biguint::sub_byte(lhs, rhs, n - 1);
++        } else {
++            assert after[n - 1] == biguint::add_byte(lhs, rhs, n - 1);
++        }
++        assert next == prev.update(n - 1, after[n - 1]);
++        wide_extend(after, prev, next, n);
++    }
++}
++
++lemma combined_bytes(lhs: [u8; 76], rhs: [u8; 76], subtract: bool, after: [u8; 76])
++    requires subtract ==> forall |j in 0..76| after[j] == biguint::sub_byte(lhs, rhs, j)
++    requires !subtract ==> forall |j in 0..76| after[j] == biguint::add_byte(lhs, rhs, j)
++    ensures after == combined(lhs, rhs, subtract, 76)
++{
++    combined_prefix(lhs, rhs, subtract, after, 76);
++}
++
++lemma scale_step(before: [u8; 76], after: [u8; 76], places: int, target: [u8; 76])
++    requires 0 < places <= 28
++    requires after == times_ten(before, 76).bytes
++    requires scaled(before, places) == target
++    ensures scaled(after, places - 1) == target
++{}
++
++lemma quotient_extend(after: [u8; 64], prev: [u8; 64], next: [u8; 64], i: int)
++    requires 0 <= i < 64
++    requires forall |j in i + 1..64| after[j] == prev[j]
++    requires next == prev.update(i, after[i])
++    ensures forall |j in i..64| after[j] == next[j]
++{}
++
++lemma division_column(before: [u8; 64], i: int, carry: u8)
++    requires 0 <= i < 64
++    requires carry == biguint::remainder(before, 10, 63 - i)
++    ensures biguint::quotient_byte_at(before, 10, i) == ((carry * 256 + before[i]) / 10) as% u8
++{}
++
++lemma quotient_suffix(before: [u8; 64], after: [u8; 64], n: int)
++    requires 0 <= n <= 64
++    requires forall |j in 0..64| after[j] == biguint::quotient_byte_at(before, 10, j)
++    ensures forall |j in 64 - n..64| after[j] == by_ten(before, n).magnitude[j]
++    ensures by_ten(before, n).carry == biguint::remainder(before, 10, n)
++    decreases n
++{
++    if n > 0 {
++        quotient_suffix(before, after, n - 1);
++        let prev = by_ten(before, n - 1);
++        let next = by_ten(before, n);
++        let i = 64 - n;
++        division_column(before, i, prev.carry);
++        assert after[i] == biguint::quotient_byte_at(before, 10, i);
++        assert next.magnitude == prev.magnitude.update(i, after[i]);
++        quotient_extend(after, prev.magnitude, next.magnitude, i);
++    }
++}
++
++lemma quotient_digit(before: [u8; 64], after: [u8; 64], r: u8)
++    requires forall |j in 0..64| after[j] == biguint::quotient_byte_at(before, 10, j)
++    requires r == biguint::remainder(before, 10, 64)
++    ensures after == by_ten(before, 64).magnitude
++    ensures r == by_ten(before, 64).carry
++{
++    quotient_suffix(before, after, 64);
++}
++
++lemma extract_step(before: [u8; 64], first: Digits, after: [u8; 64], next: Digits, r: u8)
++    requires first.count < 154 && (first.count == 0 || before != [0u8; 64])
++    requires after == by_ten(before, 64).magnitude && r == by_ten(before, 64).carry
++    requires next.bytes == first.bytes.update(first.count, (48 + r) as% u8)
++    requires next.count == first.count + 1
++    ensures decimal_digits(after, next, 154 - next.count) == decimal_digits(before, first, 154 - first.count)
++{
++    assert next == (Digits { bytes: first.bytes.update(first.count, (48 + r) as% u8), count: (first.count + 1) as usize });
++}
++
++lemma decimal_determined(data: Seq<u8>, start: int, i: int, left: int,
++                         state: Decimal, q: Quantity, expected: Quantity)
++    requires 0 <= start <= i && 0 <= left && i + left <= data.len()
++    ensures q != expected && decimal_matches(data, start, i, left, state, expected) == 1
++        ==> !decimal_scan(data, start, i, left, state, Some(q))
++    decreases left
++{
++    if left > 0 {
++        let next = scan_step(state, data[i], i == start || left == 1);
++        decimal_determined(data, start, i + 1, left - 1, next, q, expected);
++        assert decimal_matches(data, start, i, left, state, expected)
++            == decimal_matches(data, start, i + 1, left - 1, next, expected);
++    } else {
++        assert decimal_matches(data, start, i, left, state, expected) == same_amount(state.value, expected);
++        assert same_amount(state.value, expected) == 1 ==> state.value == expected;
++    }
++}
 diff --git a/src/quantity.spec.mkt b/src/quantity.spec.mkt
-index 1a206d5..b768389 100644
+index 1a206d5..50ebe96 100644
 --- a/src/quantity.spec.mkt
 +++ b/src/quantity.spec.mkt
-@@ -6,28 +6,329 @@ pub struct Quantity {
+@@ -6,28 +6,589 @@ pub struct Quantity {
      pub scale: u32,
  }
 
@@ -800,6 +1482,22 @@ index 1a206d5..b768389 100644
 +
 +// Fold over the remaining bytes. The component relation determines the answer
 +// for the empty suffix and advances one input byte on every recursive call.
++spec fn same_amount(a: Quantity, b: Quantity) -> int {
++    if a == b { 1 } else { 0 }
++}
++
++spec fn decimal_matches(data: Seq<u8>, start: int, i: int, left: int,
++                      state: Decimal, q: Quantity) -> int
++    requires 0 <= start <= i && 0 <= left && i + left <= data.len()
++    decreases left
++{
++    if left == 0 { same_amount(state.value, q) }
++    else {
++        let next = scan_step(state, data[i], i == start || left == 1);
++        decimal_matches(data, start, i + 1, left - 1, next, q)
++    }
++}
++
 +spec fn decimal_scan(data: Seq<u8>, start: int, i: int, left: int,
 +                     state: Decimal, answer: Option<Quantity>) -> bool
 +    requires 0 <= start <= i && 0 <= left && i + left <= data.len()
@@ -822,29 +1520,273 @@ index 1a206d5..b768389 100644
 +    ensures start < end && end <= data.len() && end - start <= 155
 +        && (data[start] != 48 || end - start == 1 || data[start + 1] == 46)
 +        ==> decimal_scan(data, start as int, start as int, end - start, initial_decimal(), result);
++// Schoolbook multiplication. After n columns carry contains the high
++// part of the most recent sum. The low bytes are stored little-endian.
++spec fn partial_column(value: Quantity, count: u64, i: int, j: int) -> int
++    requires 0 <= i < 72 && 0 <= j <= 8
++    decreases j
++{
++    if j == 0 { 0 } else {
++        let k = j - 1;
++        let prev = partial_column(value, count, i, k);
++        if k <= i && i - k < 64 {
++            prev + value.magnitude[i - k] * ((count >> ((8 * k) as u32)) & 255)
++        } else { prev }
++    }
++}
++
++#[derive(Copy)]
++struct WideProduct {
++    bytes: [u8; 76],
++    carry: u32,
++}
++
++spec fn product(value: Quantity, count: u64, n: int) -> WideProduct
++    requires 0 <= n <= 72
++    decreases n
++{
++    if n == 0 {
++        WideProduct { bytes: [0u8; 76], carry: 0 }
++    } else {
++        let prev = product(value, count, n - 1);
++        let column = prev.carry + partial_column(value, count, n - 1, 8);
++        WideProduct {
++            bytes: prev.bytes.update(n - 1, column as% u8),
++            carry: (column / 256) as% u32,
++        }
++    }
++}
++
++// Keep the remainder alongside the already processed high bytes.
++// Normalizing at scale 28 can need 28 consecutive division passes.
++#[derive(Copy)]
++struct WideQuotient {
++    bytes: [u8; 76],
++    carry: u8,
++}
++
++spec fn quotient(bytes: [u8; 76], n: int) -> WideQuotient
++    requires 0 <= n <= 76
++    decreases n
++{
++    if n == 0 {
++        WideQuotient { bytes: [0u8; 76], carry: 0 }
++    } else {
++        let prev = quotient(bytes, n - 1);
++        let column = prev.carry * 256 + bytes[76 - n];
++        WideQuotient {
++            bytes: prev.bytes.update(76 - n, (column / 10) as% u8),
++            carry: (column % 10) as u8,
++        }
++    }
++}
++
++// Cancel decimal zeros on the full width before testing the sign bit.
++#[derive(Copy)]
++struct WideDecimal {
++    bytes: [u8; 76],
++    scale: u32,
++}
++
++spec fn reduced(bytes: [u8; 76], scale: int) -> WideDecimal
++    requires 0 <= scale <= 28
++    decreases scale
++{
++    if scale > 0 && biguint::remainder(bytes, 10, 76) == 0 {
++        reduced(quotient(bytes, 76).bytes, scale - 1)
++    } else {
++        WideDecimal { bytes: bytes, scale: scale as u32 }
++    }
++}
++
++spec fn narrowed(value: WideDecimal, answer: Option<Quantity>) -> bool {
++    if biguint::width(value.bytes, 76) > 64 || value.bytes[63] >= 128 {
++        answer == None
++    } else {
++        answer == Some(Quantity { magnitude: prefix(value.bytes, 0, 64), scale: value.scale })
++    }
++}
++
++// Zero extend before decimal alignment, including all carries in the
++// twelve bytes reserved for scale differences.
++spec fn widened(value: Quantity, n: int) -> [u8; 76]
++    requires 0 <= n <= 64
++    decreases n
++{
++    if n == 0 { [0u8; 76] } else {
++        widened(value, n - 1).update(n - 1, value.magnitude[n - 1])
++    }
++}
++
++spec fn times_ten(bytes: [u8; 76], n: int) -> WideProduct
++    requires 0 <= n <= 76
++    decreases n
++{
++    if n == 0 {
++        WideProduct { bytes: [0u8; 76], carry: 0 }
++    } else {
++        let prev = times_ten(bytes, n - 1);
++        let column = 10 * bytes[n - 1] + prev.carry;
++        WideProduct {
++            bytes: prev.bytes.update(n - 1, column as% u8),
++            carry: (column / 256) as u32,
++        }
++    }
++}
++
++spec fn scaled(bytes: [u8; 76], places: int) -> [u8; 76]
++    requires 0 <= places <= 28
++    decreases places
++{
++    if places == 0 { bytes } else { scaled(times_ten(bytes, 76).bytes, places - 1) }
++}
++
++spec fn common_scale(a: Quantity, b: Quantity) -> int {
++    if a.scale > b.scale { a.scale as int } else { b.scale as int }
++}
++
++spec fn ordered(a: Quantity, b: Quantity) -> bool {
++    if canonical(a) && canonical(b) {
++        let scale = common_scale(a, b);
++        biguint::ordering(scaled(widened(a, 64), scale - a.scale),
++                           scaled(widened(b, 64), scale - b.scale)) != Ordering::Greater
++    } else { false }
++}
++
++// Collect the result bytes from num_bigint, then normalize only if the
++// widened operation succeeds.
++spec fn combined(lhs: [u8; 76], rhs: [u8; 76], subtract: bool, n: int) -> [u8; 76]
++    requires 0 <= n <= 76
++    decreases n
++{
++    if n == 0 { [0u8; 76] } else {
++        let byte = if subtract { biguint::sub_byte(lhs, rhs, n - 1) } else { biguint::add_byte(lhs, rhs, n - 1) };
++        combined(lhs, rhs, subtract, n - 1).update(n - 1, byte)
++    }
++}
++
++spec fn difference_or_sum(a: Quantity, b: Quantity, subtract: bool, answer: Option<Quantity>) -> bool {
++    if !canonical(a) || !canonical(b) {
++        answer == None
++    } else {
++        let scale = common_scale(a, b);
++        let lhs = scaled(widened(a, 64), scale - a.scale);
++        let rhs = scaled(widened(b, 64), scale - b.scale);
++        combined_result(lhs, rhs, subtract, scale, answer)
++    }
++}
++
++spec fn combined_result(lhs: [u8; 76], rhs: [u8; 76], subtract: bool, scale: int, answer: Option<Quantity>) -> bool
++    requires 0 <= scale <= 28
++{
++    let fits = if subtract { biguint::ordering(lhs, rhs) != Ordering::Less } else { biguint::addition_fits(lhs, rhs) };
++    if fits {
++        narrowed(reduced(combined(lhs, rhs, subtract, 76), scale), answer)
++    } else { answer == None }
++}
++
++// Divide from high to low once per output digit. The carry after the
++// last byte is the low decimal digit.
++#[derive(Copy)]
++struct DecimalQuotient {
++    magnitude: [u8; 64],
++    carry: u8,
++}
++
++spec fn by_ten(bytes: [u8; 64], n: int) -> DecimalQuotient
++    requires 0 <= n <= 64
++    decreases n
++{
++    if n == 0 {
++        DecimalQuotient { magnitude: [0u8; 64], carry: 0 }
++    } else {
++        let prev = by_ten(bytes, n - 1);
++        let column = prev.carry * 256 + bytes[64 - n];
++        DecimalQuotient {
++            magnitude: prev.magnitude.update(64 - n, (column / 10) as% u8),
++            carry: (column % 10) as u8,
++        }
++    }
++}
++
++// 2^511 - 1 has 154 digits. Keep digits in reverse order and initialize
++// unused slots to ASCII zero for padding to the requested decimal scale.
++#[derive(Copy)]
++struct Digits {
++    bytes: [u8; 154],
++    count: usize,
++}
++
++spec fn decimal_digits(magnitude: [u8; 64], digits: Digits, left: int) -> Digits
++    requires 0 <= left && digits.count + left == 154
++    decreases left
++{
++    if left == 0 || (digits.count > 0 && magnitude == [0u8; 64]) {
++        digits
++    } else {
++        let step = by_ten(magnitude, 64);
++        let more = Digits {
++            bytes: digits.bytes.update(digits.count, (48 + step.carry) as% u8),
++            count: (digits.count + 1) as usize,
++        };
++        decimal_digits(step.magnitude, more, left - 1)
++    }
++}
++
++spec fn characters(digits: Digits, scale: u32) -> int {
++    let width = if digits.count > scale { digits.count as int } else { scale + 1 };
++    if scale > 0 { width + 1 } else { width }
++}
++
++spec fn character(digits: Digits, scale: u32, at: int) -> u8 {
++    let width = if digits.count > scale { digits.count as int } else { scale + 1 };
++    if scale > 0 && at == width - scale {
++        46
++    } else {
++        let i = if scale > 0 && at > width - scale { width - at } else { width - 1 - at };
++        if 0 <= i < 154 { digits.bytes[i] } else { 48 }
++    }
++}
++
++spec fn rendered(digits: Digits, scale: u32, before: Seq<u8>, out: Seq<u8>, answer: Option<usize>) -> bool {
++    let length = characters(digits, scale);
++    if length > out.len() {
++        answer == None && out == before
++    } else {
++        answer == Some(length as% usize)
++            && (forall |j in 0..length| out[j] == character(digits, scale, j))
++            && (forall |j in length..out.len()| j < before.len() && out[j] == before[j])
++    }
++}
++
  /// Write canonical plain decimal text. Failure leaves the output untouched.
 -pub fn write_decimal(value: Quantity, out: &mut [u8]) -> Option<usize>;
 +pub fn write_decimal(value: Quantity, out: &mut [u8]) -> Option<usize>
 +    ensures !canonical(value) ==> result == None
-+    ensures result == None ==> out == old(out);
++    ensures result == None ==> out == old(out)
++    ensures canonical(value) ==> rendered(decimal_digits(value.magnitude, Digits { bytes: [48u8; 154], count: 0 }, 154), value.scale, old(out), out, result);
  /// Add exact decimal amounts, then enforce the normalized result bounds.
 -pub fn checked_add(a: Quantity, b: Quantity) -> Option<Quantity>;
 +pub fn checked_add(a: Quantity, b: Quantity) -> Option<Quantity>
-+    ensures !canonical(a) || !canonical(b) ==> result == None;
++    ensures !canonical(a) || !canonical(b) ==> result == None
++    ensures difference_or_sum(a, b, false, result);
  /// Subtract exact decimal amounts, refusing underflow and unrepresentable results.
 -pub fn checked_sub(a: Quantity, b: Quantity) -> Option<Quantity>;
 +pub fn checked_sub(a: Quantity, b: Quantity) -> Option<Quantity>
-+    ensures !canonical(a) || !canonical(b) ==> result == None;
++    ensures !canonical(a) || !canonical(b) ==> result == None
++    ensures difference_or_sum(a, b, true, result);
 
  /// Multiply a fee rate by an unsigned meter count with exact normalization.
 -pub fn checked_mul_count(value: Quantity, count: u64) -> Option<Quantity>;
 +pub fn checked_mul_count(value: Quantity, count: u64) -> Option<Quantity>
-+    ensures !canonical(value) ==> result == None;
++    ensures !canonical(value) ==> result == None
++    ensures canonical(value) ==> narrowed(reduced(product(value, count, 72).bytes, value.scale as int), result);
 
  /// Compare valid canonical quantities after exact widening and scale alignment.
 -pub fn at_most(value: Quantity, limit: Quantity) -> bool;
 +pub fn at_most(value: Quantity, limit: Quantity) -> bool
-+    ensures result ==> canonical(value) && canonical(limit);
++    ensures result ==> canonical(value) && canonical(limit)
++    ensures result == ordered(value, limit);
 
 +spec fn signed_size(q: Quantity, n: int) -> int {
 +    if 0 < n <= 64 && q.magnitude[n - 1] >= 128 { n + 1 } else { n }
@@ -1009,10 +1951,10 @@ index 1a206d5..b768389 100644
 +example at_most(NEGATIVE_AMOUNT, EMPTY_AMOUNT) == false;
 +example at_most(EMPTY_AMOUNT, EXCESS_SCALE) != true;
 diff --git a/src/rs16.mkt b/src/rs16.mkt
-index f46b32c..29ba33a 100644
+index f46b32c..446bae8 100644
 --- a/src/rs16.mkt
 +++ b/src/rs16.mkt
-@@ -1,3 +1,74 @@
+@@ -1,3 +1,78 @@
 +// Multiply a word by a single 32-bit limb. Each partial product fits in
 +// a word. Check the high limb and the carry before combining the parts.
 +fn scale_wide(wide: usize, limb: usize) -> Option<usize>
@@ -1064,6 +2006,10 @@ index f46b32c..29ba33a 100644
 +// Start of a complete row in the suffix beginning at base.
 +fn row_start(base: usize, row: usize, size: usize, limit: usize) -> Option<usize>
 +    ensures match result {
++        Some(at) => at == row_offset(base as int, row as int, size as int, limit as int),
++        None => row_offset(base as int, row as int, size as int, limit as int) == -1,
++    }
++    ensures match result {
 +        Some(at) => base <= at && at as int + size as int <= limit as int,
 +        None => true,
 +    }
@@ -1087,7 +2033,7 @@ index f46b32c..29ba33a 100644
  pub fn shape(payload: usize, k: usize, m: usize, maximum_row: usize) -> Option<Shape> {
      if payload == 0
          || k == 0
-@@ -8,23 +79,50 @@ pub fn shape(payload: usize, k: usize, m: usize, maximum_row: usize) -> Option<S
+@@ -8,23 +83,50 @@ pub fn shape(payload: usize, k: usize, m: usize, maximum_row: usize) -> Option<S
          || maximum_row % 2 != 0 {
          return None;
      }
@@ -1100,6 +2046,12 @@ index f46b32c..29ba33a 100644
 +        }
 +    };
 +    if capacity == 0 {
++        return None;
++    }
++    // Count complete stripes before the last byte, then round the
++    // remaining number of symbols up to an even terminal row.
++    let earlier = (payload - 1) / capacity;
++    if earlier >= payload {
          return None;
      }
 -    let n = k + m;
@@ -1110,19 +2062,13 @@ index f46b32c..29ba33a 100644
 -    let terminal_row = 2 * (1 + (remaining - 1) / (2 * k));
 -    let before = earlier * maximum_row;
 -    if stripes > usize::MAX / n || terminal_row > usize::MAX - before {
-+    // Count complete stripes before the last byte, then round the
-+    // remaining number of symbols up to an even terminal row.
-+    let earlier = (payload - 1) / capacity;
-+    if earlier >= payload {
-         return None;
-     }
--    let widths = before + terminal_row;
--    if widths > usize::MAX / n || k > usize::MAX / (m + 3) {
 +    let stripes = earlier + 1;
 +    let last = ((payload - 1) % capacity) / (2 * k);
 +    if last >= 9223372036854775807 {
          return None;
      }
+-    let widths = before + terminal_row;
+-    if widths > usize::MAX / n || k > usize::MAX / (m + 3) {
 +    let terminal_row = 2 * (last + 1);
 +    let before = match scale(earlier, maximum_row) {
 +        Some(v) => v,
@@ -1131,8 +2077,8 @@ index f46b32c..29ba33a 100644
 +        }
 +    };
 +    if terminal_row > usize::MAX - before {
-+        return None;
-+    }
+         return None;
+     }
 +    let widths = before + terminal_row;
 +    let chunks = match scale(stripes, n) {
 +        Some(v) => v,
@@ -1149,7 +2095,7 @@ index f46b32c..29ba33a 100644
      Some(Shape {
          payload: payload,
          k: k,
-@@ -32,12 +130,17 @@ pub fn shape(payload: usize, k: usize, m: usize, maximum_row: usize) -> Option<S
+@@ -32,85 +134,135 @@ pub fn shape(payload: usize, k: usize, m: usize, maximum_row: usize) -> Option<S
          maximum_row: maximum_row,
          stripes: stripes,
          terminal_row: terminal_row,
@@ -1161,25 +2107,44 @@ index f46b32c..29ba33a 100644
  }
 
 -fn valid_shape(s: &Shape) -> bool {
+-    match shape(s.payload, s.k, s.m, s.maximum_row) {
+-        Some(t) => s.stripes == t.stripes
+-            && s.terminal_row == t.terminal_row
+-            && s.chunks == t.chunks
+-            && s.encoded == t.encoded,
+-        None => false,
+-    }
 +fn valid_shape(s: &Shape) -> bool
++    ensures result == canonical(s)
 +    ensures result ==> (0 < s.k && s.k < 65535 && 0 < s.m && s.k + s.m <= 65535)
 +{
-+    if s.k == 0 || s.k >= 65535 || s.m == 0 || s.m > 65535 - s.k {
-+        return false;
-+    }
-     match shape(s.payload, s.k, s.m, s.maximum_row) {
-         Some(t) => s.stripes == t.stripes
-             && s.terminal_row == t.terminal_row
-@@ -48,7 +151,7 @@ fn valid_shape(s: &Shape) -> bool {
++    let rebuilt = shape(s.payload, s.k, s.m, s.maximum_row);
++    rebuilt == Some(s)
  }
 
- fn width(s: &Shape, stripe: usize) -> usize {
+-fn width(s: &Shape, stripe: usize) -> usize {
 -    if stripe + 1 == s.stripes { s.terminal_row } else { s.maximum_row }
++fn width(s: &Shape, stripe: usize) -> usize
++    ensures result == row_width(s, stripe as int)
++{
 +    if s.stripes > 0 && stripe == s.stripes - 1 { s.terminal_row } else { s.maximum_row }
  }
 
  pub fn chunk_range(s: &Shape, index: usize) -> Option<Row> {
-@@ -58,14 +161,31 @@ pub fn chunk_range(s: &Shape, index: usize) -> Option<Row> {
+     if !valid_shape(&s) || index >= s.chunks {
+         return None;
+     }
++    locate_chunk(&s, index)
++}
++
++fn locate_chunk(s: &Shape, index: usize) -> Option<Row>
++    requires 0 < s.k && s.k < 65535 && 0 < s.m && s.k + s.m <= 65535
++    ensures result == interval(s, index)
++    ensures match result {
++        Some(row) => row.start <= row.end && row.end <= s.encoded,
++        None => true,
++    }
++{
      let n = s.k + s.m;
      let stripe = index / n;
      let bytes = width(&s, stripe);
@@ -1206,15 +2171,70 @@ index f46b32c..29ba33a 100644
  }
 
  // GF(2^16), primitive polynomial x^16 + x^12 + x^3 + x + 1.
- fn double(x: u16) -> u16 {
+-fn double(x: u16) -> u16 {
 -    let t = (x as u32) << 1;
 -    if t >= 65536 { (t ^ 0x1100b) as u16 } else { t as u16 }
++fn double(x: u16) -> u16
++    ensures result == times_x(x)
++{
 +    let t = 2 * (x as u32);
 +    if t >= 65536 { ((t - 65536) as u16) ^ 0x100b } else { t as u16 }
  }
 
- fn product(a: u16, b: u16) -> u16 {
-@@ -103,14 +223,17 @@ fn inverse(x: u16) -> u16 {
+-fn product(a: u16, b: u16) -> u16 {
++fn product(a: u16, b: u16) -> u16
++    ensures result == mul(a, b)
++{
+     let mut sum = 0u16;
+     let mut term = a;
+     let mut bits = b;
+-    while bits != 0
+-        decreases bits
++    let mut i: usize = 0;
++    while i < 16
++        invariant i <= 16
++        invariant [sum, term, bits] == multiply(a, b, i as int)
++        decreases 16 - i
+     {
+         if (bits & 1) != 0 {
+             sum ^= term;
+         }
++        sum &= 65535;
+         bits = bits >> 1;
+-        term = double(term);
++        term = double(term) & 65535;
++        i += 1;
+     }
+     sum
+ }
+
+-fn inverse(x: u16) -> u16 {
++fn inverse(x: u16) -> u16
++    ensures result == power(x, 16)[0]
++{
+     // Every denominator is nonzero because all selected evaluation nodes differ.
+     let mut e = 65534u16;
+     let mut base = x;
+     let mut out = 1u16;
+-    while e != 0
+-        decreases e
++    let mut i: usize = 0;
++    while i < 16
++        invariant i <= 16
++        invariant [out, base, e] == power(x, i as int)
++        decreases 16 - i
+     {
+         if (e & 1) != 0 {
+             out = product(out, base);
+         }
+-        base = product(base, base);
++        out &= 65535;
++        base = product(base, base) & 65535;
+         e = e >> 1;
++        i += 1;
+     }
+     out
+ }
 
  // First k present indices, their evaluation points 2^index, inverse
  // Lagrange denominators, and a scratch vector for interpolation coefficients.
@@ -1222,11 +2242,14 @@ index f46b32c..29ba33a 100644
 +fn prepare(k: usize, n: usize, first: usize, present: &[u8], work: &mut [u16]) -> bool
 +    requires k <= 65535 && n <= 65535 && 4 * k <= work.len()
 +    requires first + n <= present.len()
++    ensures result ==> flags(present, first as int, n as int)
 +{
      let mut selected: usize = 0;
      let mut node = 1u16;
      let mut i: usize = 0;
      while i < n
++        invariant i <= n
++        invariant flags(present, first as int, i as int)
          decreases n - i
      {
 -        let status = present[stripe * n + i];
@@ -1234,7 +2257,28 @@ index f46b32c..29ba33a 100644
          if status > 1 {
              return false;
          }
-@@ -147,10 +270,13 @@ fn prepare(k: usize, n: usize, stripe: usize, present: &[u8], work: &mut [u16])
+@@ -125,7 +277,14 @@ fn prepare(k: usize, n: usize, stripe: usize, present: &[u8], work: &mut [u16])
+     if selected != k {
+         return false;
+     }
+-    i = 0;
++    denominators(k, &mut work);
++    true
++}
++
++fn denominators(k: usize, work: &mut [u16])
++    requires k <= 65535 && 4 * k <= work.len()
++{
++    let mut i: usize = 0;
+     while i < k
+         decreases k - i
+     {
+@@ -142,15 +301,17 @@ fn prepare(k: usize, n: usize, stripe: usize, present: &[u8], work: &mut [u16])
+         work[2 * k + i] = inverse(w);
+         i += 1;
+     }
+-    true
+ }
 
  // At target t the numerator for basis i is product(t+x_j, j != i).
  // A forward prefix and backward suffix supply every numerator in O(k).
@@ -1249,7 +2293,7 @@ index f46b32c..29ba33a 100644
          decreases k - i
      {
          work[3 * k + i] = product(prefix, work[2 * k + i]);
-@@ -159,6 +285,7 @@ fn coefficients(k: usize, t: u16, work: &mut [u16]) {
+@@ -159,6 +320,7 @@ fn coefficients(k: usize, t: u16, work: &mut [u16]) {
      }
      let mut suffix = 1u16;
      while i > 0
@@ -1257,7 +2301,7 @@ index f46b32c..29ba33a 100644
          decreases i
      {
          i -= 1;
-@@ -175,9 +302,20 @@ fn interpolate(
+@@ -175,9 +337,20 @@ fn interpolate(
      received: bool,
      word: &mut [u8],
      work: &[u16],
@@ -1280,7 +2324,7 @@ index f46b32c..29ba33a 100644
          decreases size - at
      {
          let mut symbol_out = 0u16;
-@@ -185,12 +323,18 @@ fn interpolate(
+@@ -185,12 +358,18 @@ fn interpolate(
          while i < k
              decreases k - i
          {
@@ -1301,13 +2345,15 @@ index f46b32c..29ba33a 100644
          let lo = (symbol_out & 255) as u8;
          let hi = (symbol_out >> 8) as u8;
          if received {
-@@ -223,15 +367,28 @@ pub fn reconstruct(
+@@ -223,15 +402,31 @@ pub fn reconstruct(
      let n = s.k + s.m;
      let mut stripe: usize = 0;
      let mut copied: usize = 0;
 +    let mut first: usize = 0;
 +    let mut base: usize = 0;
      while stripe < s.stripes
++        invariant stripe == 0 ==> first == 0
++        invariant stripe > 0 ==> flags(present, 0, n as int)
          decreases s.stripes - stripe
      {
 -        let ready = prepare(s.k, n, stripe, &present, &mut workspace);
@@ -1318,6 +2364,7 @@ index f46b32c..29ba33a 100644
          if !ready {
              return false;
          }
++        proof { assert flags(present, 0, n as int); }
          let size = width(&s, stripe);
 -        let base = stripe * n * s.maximum_row;
 +        let stride = match scale(n, size) {
@@ -1332,7 +2379,7 @@ index f46b32c..29ba33a 100644
          let mut selected: usize = 0;
          let mut t = 1u16;
          let mut row: usize = 0;
-@@ -242,7 +399,7 @@ pub fn reconstruct(
+@@ -242,7 +437,7 @@ pub fn reconstruct(
                  selected += 1;
              } else {
                  coefficients(s.k, t, &mut workspace);
@@ -1341,7 +2388,7 @@ index f46b32c..29ba33a 100644
                  let ok = interpolate(s.k, base, row, size, received, &mut codeword, &workspace);
                  if !ok {
                      return false;
-@@ -252,7 +409,15 @@ pub fn reconstruct(
+@@ -252,7 +447,15 @@ pub fn reconstruct(
              row += 1;
          }
          let mut i: usize = 0;
@@ -1358,7 +2405,7 @@ index f46b32c..29ba33a 100644
          while i < systematic
              decreases systematic - i
          {
-@@ -264,6 +429,8 @@ pub fn reconstruct(
+@@ -264,6 +467,8 @@ pub fn reconstruct(
              }
              i += 1;
          }
@@ -1367,7 +2414,7 @@ index f46b32c..29ba33a 100644
          stripe += 1;
      }
      copied == s.payload
-@@ -325,7 +492,9 @@ fn terminal_geometry_and_field_polynomial() {
+@@ -325,7 +530,9 @@ fn terminal_geometry_and_field_polynomial() {
  }
 
  // Precompute four nibble planes for multiplication by a fixed field element.
@@ -1378,7 +2425,7 @@ index f46b32c..29ba33a 100644
      let mut factor = coefficient;
      let mut nibble: usize = 0;
      while nibble < 4
-@@ -343,6 +512,25 @@ fn multiplication_table(table: &mut [u16], base: usize, coefficient: u16) {
+@@ -343,25 +550,41 @@ fn multiplication_table(table: &mut [u16], base: usize, coefficient: u16) {
      }
  }
 
@@ -1404,16 +2451,47 @@ index f46b32c..29ba33a 100644
  pub fn systematic(data: usize, parity: usize) -> Option<SystematicParity> {
      if data == 0 || data > 16 || parity == 0 || parity > 16 {
          return None;
-@@ -371,7 +559,7 @@ pub fn systematic(data: usize, parity: usize) -> Option<SystematicParity> {
+     }
+-    let mut plan = SystematicParity { data: data, parity: parity, table: [0u16; 16384] };
++    let mut table = [0u16; 16384];
+     let mut work = [0u16; 64];
+-    let all = [1u8; 32];
+-    let ready = prepare(data, data + parity, 0, &all, &mut work);
+-    if !ready {
+-        return None;
+-    }
+     let mut node = 1u16;
+     let mut i: usize = 0;
+     while i < data
+         decreases data - i
+     {
++        work[data + i] = node;
+         node = double(node);
+         i += 1;
+     }
++    denominators(data, &mut work);
+     let mut row: usize = 0;
+     while row < parity
+         decreases parity - row
+@@ -371,14 +594,14 @@ pub fn systematic(data: usize, parity: usize) -> Option<SystematicParity> {
          while i < data
              decreases data - i
          {
 -            let base = (row * data + i) * 64;
+-            multiplication_table(&mut plan.table, base, work[3 * data + i]);
 +            let base = table_start(row, data, i);
-             multiplication_table(&mut plan.table, base, work[3 * data + i]);
++            multiplication_table(&mut table, base, work[3 * data + i]);
              i += 1;
          }
-@@ -397,8 +585,14 @@ pub fn check_columns(plan: &SystematicParity, columns: &[u8], width: usize) -> b
+         node = double(node);
+         row += 1;
+     }
+-    Some(plan)
++    Some(SystematicParity { data: data, parity: parity, table: table })
+ }
+
+ pub fn check_columns(plan: &SystematicParity, columns: &[u8], width: usize) -> bool {
+@@ -397,8 +620,14 @@ pub fn check_columns(plan: &SystematicParity, columns: &[u8], width: usize) -> b
      while row < m
          decreases m - row
      {
@@ -1429,7 +2507,7 @@ index f46b32c..29ba33a 100644
              decreases width - at
          {
              let mut expected = 0u16;
-@@ -406,17 +600,18 @@ pub fn check_columns(plan: &SystematicParity, columns: &[u8], width: usize) -> b
+@@ -406,17 +635,18 @@ pub fn check_columns(plan: &SystematicParity, columns: &[u8], width: usize) -> b
              while col < k
                  decreases k - col
              {
@@ -1457,41 +2535,106 @@ index f46b32c..29ba33a 100644
              let actual = (columns[dest] as u16) | ((columns[dest + 1] as u16) << 8);
              if expected != actual {
                  return false;
-@@ -478,7 +673,11 @@ pub fn recovery(k: usize, m: usize, available: u32) -> Option<RecoveryPlan> {
-     while i < k
-         decreases k - i
-     {
--        plan.sources[i] = work[i] as u8;
-+        let source = work[i];
-+        if source >= 32 {
-+            return None;
-+        }
-+        plan.sources[i] = source as u8;
-         i += 1;
+@@ -453,64 +683,85 @@ pub fn recovery(k: usize, m: usize, available: u32) -> Option<RecoveryPlan> {
+         return None;
      }
+     let n = k + m;
+-    let mut present = [0u8; 32];
+-    let mut i: usize = 0;
+-    while i < n
+-        decreases n - i
+-    {
+-        present[i] = ((available >> (i as u32)) & 1) as u8;
+-        i += 1;
+-    }
+     let mut work = [0u16; 64];
+-    let ready = prepare(k, n, 0, &present, &mut work);
+-    if !ready {
+-        return None;
+-    }
+-    let mut plan = RecoveryPlan {
+-        k: k,
+-        m: m,
+-        available: available,
+-        sources: [0u8; 16],
+-        targets: [0u8; 16],
+-        table: [0u16; 16384],
+-    };
+-    i = 0;
+-    while i < k
+-        decreases k - i
+-    {
+-        plan.sources[i] = work[i] as u8;
+-        i += 1;
+-    }
++    let mut nodes = [0u16; 16];
++    let mut sources = [0u8; 16];
++    let mut targets = [0u8; 16];
++    // Partition in one pass. An undersupplied mask can have more than
++    // m nonsources. Keep only the first m and reject after counting.
      let mut src: usize = 0;
-@@ -491,13 +690,16 @@ pub fn recovery(k: usize, m: usize, available: u32) -> Option<RecoveryPlan> {
-         if src < k && row == plan.sources[src] as usize {
+     let mut dest: usize = 0;
+     let mut node = 1u16;
+     let mut row: usize = 0;
+     while row < n
++        invariant row <= n
++        invariant src + dest == row
++        invariant src == selected_rows(k, available, row as int)
+         decreases n - row
+     {
+-        if src < k && row == plan.sources[src] as usize {
++        if src < k && ((available >> (row as u32)) & 1) != 0 {
++            sources[src] = row as u8;
++            work[k + src] = node;
              src += 1;
          } else {
-+            if dest >= m {
-+                return None;
-+            }
-             plan.targets[dest] = row as u8;
-             coefficients(k, node, &mut work);
-             i = 0;
-             while i < k
-                 decreases k - i
-             {
+-            plan.targets[dest] = row as u8;
+-            coefficients(k, node, &mut work);
+-            i = 0;
+-            while i < k
+-                decreases k - i
+-            {
 -                multiplication_table(&mut plan.table, (dest * k + i) * 64, work[3 * k + i]);
-+                multiplication_table(&mut plan.table, table_start(dest, k, i), work[3 * k + i]);
-                 i += 1;
+-                i += 1;
++            if dest < m {
++                targets[dest] = row as u8;
++                nodes[dest] = node;
              }
              dest += 1;
-@@ -507,10 +709,26 @@ pub fn recovery(k: usize, m: usize, available: u32) -> Option<RecoveryPlan> {
+         }
+         node = double(node);
+         row += 1;
      }
-     Some(plan)
- }
+-    Some(plan)
++    if src != k {
++        return None;
++    }
++    denominators(k, &mut work);
++    let mut table = [0u16; 16384];
++    let mut t: usize = 0;
++    while t < m
++        decreases m - t
++    {
++        coefficients(k, nodes[t], &mut work);
++        let mut i: usize = 0;
++        while i < k
++            decreases k - i
++        {
++            multiplication_table(&mut table, table_start(t, k, i), work[3 * k + i]);
++            i += 1;
++        }
++        t += 1;
++    }
++    Some(RecoveryPlan {
++        k: k,
++        m: m,
++        available: available,
++        sources: sources,
++        targets: targets,
++        table: table,
++    })
++}
++
 +// Compare a supplied symbol or fill one missing symbol at its exact position.
 +fn accept_symbol(columns: &mut [u8], at: usize, supplied: bool, lo: u8, hi: u8) -> bool {
 +    if at >= columns.len() || columns.len() - at < 2 {
@@ -1503,7 +2646,7 @@ index f46b32c..29ba33a 100644
 +    columns[at] = lo;
 +    columns[at + 1] = hi;
 +    true
-+}
+ }
 +
  // Reconstruct the two target symbols together. Each entry contains the
  // contribution to target 0 in the low half and to target 1 in the high half.
@@ -1515,7 +2658,7 @@ index f46b32c..29ba33a 100644
      let mut products = [0u32; 2048];
      let mut s: usize = 0;
      while s < 4
-@@ -526,8 +744,8 @@ fn recover_four_two(plan: &RecoveryPlan, columns: &mut [u8], width: usize) -> bo
+@@ -526,8 +777,8 @@ fn recover_four_two(plan: &RecoveryPlan, columns: &mut [u8], width: usize) -> bo
              while byte < 256
                  decreases 256 - byte
              {
@@ -1526,7 +2669,7 @@ index f46b32c..29ba33a 100644
                  let first = plan.table[a + lo] ^ plan.table[a + hi];
                  let second = plan.table[b + lo] ^ plan.table[b + hi];
                  products[s * 512 + plane * 256 + byte] = (first as u32) | ((second as u32) << 16);
-@@ -537,18 +755,55 @@ fn recover_four_two(plan: &RecoveryPlan, columns: &mut [u8], width: usize) -> bo
+@@ -537,18 +788,55 @@ fn recover_four_two(plan: &RecoveryPlan, columns: &mut [u8], width: usize) -> bo
          }
          s += 1;
      }
@@ -1591,7 +2734,7 @@ index f46b32c..29ba33a 100644
          let value = products[columns[a + at] as usize]
              ^ products[256 + (columns[a + at + 1] as usize)]
              ^ products[512 + (columns[b + at] as usize)]
-@@ -561,21 +816,13 @@ fn recover_four_two(plan: &RecoveryPlan, columns: &mut [u8], width: usize) -> bo
+@@ -561,21 +849,13 @@ fn recover_four_two(plan: &RecoveryPlan, columns: &mut [u8], width: usize) -> bo
          let x_hi = ((value >> 8) & 255) as u8;
          let y_lo = ((value >> 16) & 255) as u8;
          let y_hi = (value >> 24) as u8;
@@ -1619,7 +2762,7 @@ index f46b32c..29ba33a 100644
          }
          at += 2;
      }
-@@ -603,9 +850,18 @@ pub fn recover_columns(plan: &RecoveryPlan, columns: &mut [u8], width: usize) ->
+@@ -603,9 +883,18 @@ pub fn recover_columns(plan: &RecoveryPlan, columns: &mut [u8], width: usize) ->
          decreases m - t
      {
          let row = plan.targets[t] as usize;
@@ -1640,7 +2783,7 @@ index f46b32c..29ba33a 100644
              decreases width - at
          {
              let mut value = 0u16;
-@@ -613,26 +869,23 @@ pub fn recover_columns(plan: &RecoveryPlan, columns: &mut [u8], width: usize) ->
+@@ -613,26 +902,23 @@ pub fn recover_columns(plan: &RecoveryPlan, columns: &mut [u8], width: usize) ->
              while s < k
                  decreases k - s
              {
@@ -1681,10 +2824,10 @@ index f46b32c..29ba33a 100644
              at += 2;
          }
 diff --git a/src/rs16.spec.mkt b/src/rs16.spec.mkt
-index 5718e8d..f398862 100644
+index 5718e8d..f4a235a 100644
 --- a/src/rs16.spec.mkt
 +++ b/src/rs16.spec.mkt
-@@ -17,11 +17,113 @@ pub struct Row {
+@@ -17,11 +17,195 @@ pub struct Row {
      pub end: usize,
  }
 
@@ -1726,7 +2869,7 @@ index 5718e8d..f398862 100644
 +) -> bool {
 +    let n = k + m;
 +    let capacity = scaled(k as int, maximum_row as int);
-+    if payload == 0
++    answer == (if payload == 0
 +        || k == 0
 +        || k >= 65535
 +        || m == 0
@@ -1734,7 +2877,7 @@ index 5718e8d..f398862 100644
 +        || maximum_row < 2
 +        || maximum_row % 2 != 0
 +        || capacity <= 0 {
-+        answer == None
++        None
 +    } else {
 +        let earlier = (payload - 1) / capacity;
 +        let last = ((payload - 1) % capacity) / (2 * k);
@@ -1752,27 +2895,27 @@ index 5718e8d..f398862 100644
 +            || chunks > 18446744073709551615
 +            || encoded < 0
 +            || encoded > 18446744073709551615 {
-+            answer == None
++            None
 +        } else {
-+            answer
-+                == Some(Shape {
-+                    payload: payload,
-+                    k: k,
-+                    m: m,
-+                    maximum_row: maximum_row,
-+                    stripes: (earlier + 1) as usize,
-+                    terminal_row: terminal as usize,
-+                    chunks: chunks as usize,
-+                    encoded: encoded as usize,
-+                })
++            Some(Shape {
++                payload: payload,
++                k: k,
++                m: m,
++                maximum_row: maximum_row,
++                stripes: (earlier + 1) as usize,
++                terminal_row: terminal as usize,
++                chunks: chunks as usize,
++                encoded: encoded as usize,
++            })
 +        }
-+    }
++    })
 +}
 +
  /// Match iroha_primitives::erasure::rs16::compact::CompactShape::new.
 -pub fn shape(payload: usize, k: usize, m: usize, maximum_row: usize) -> Option<Shape>;
 +pub fn shape(payload: usize, k: usize, m: usize, maximum_row: usize) -> Option<Shape>
-+    ensures dimensions(payload, k, m, maximum_row, result);
++    ensures dimensions(payload, k, m, maximum_row, result)
++    ensures result != None ==> 0 < k && k < 65535 && 0 < m && k + m <= 65535;
 +
 +const EXAMPLE_SHAPE: Shape = Shape {
 +    payload: 13,
@@ -1787,20 +2930,102 @@ index 5718e8d..f398862 100644
 +
 +example shape(13, 2, 2, 4) == Some(EXAMPLE_SHAPE);
 +example shape(13, 2, 2, 3) != Some(EXAMPLE_SHAPE);
++
++spec fn canonical(s: Shape) -> bool {
++    dimensions(s.payload, s.k, s.m, s.maximum_row, Some(s))
++}
++
++spec fn row_width(s: Shape, stripe: int) -> int {
++    if s.stripes > 0 && stripe == s.stripes - 1 {
++        s.terminal_row as int
++    } else {
++        s.maximum_row as int
++    }
++}
++
++spec fn row_offset(base: int, row: int, width: int, limit: int) -> int {
++    let offset = scaled(row, width);
++    if offset < 0 || base + offset + width > limit { -1 } else { base + offset }
++}
++
++// Each complete earlier stripe uses maximum_row bytes per row. The
++// final stripe can be shorter. Keep the overflow sentinel distinct from
++// byte zero until all three offsets have been checked.
++spec fn interval(s: Shape, index: usize) -> Option<Row> {
++    let n = s.k + s.m;
++    if n <= 0 {
++        None
++    } else {
++        let stripe = index / n;
++        let width = row_width(s, stripe);
++        let first = scaled(stripe, n);
++        let base = scaled(first, s.maximum_row as int);
++        let start = row_offset(base, index % n, width, s.encoded as int);
++        if first < 0 || base < 0 || start < 0 || width < 0 || start + width > s.encoded {
++            None
++        } else {
++            Some(Row { start: start as usize, end: (start + width) as usize })
++        }
++    }
++}
 
  /// Half-open byte range of an ordered chunk in the complete compact codeword.
 -pub fn chunk_range(s: &Shape, index: usize) -> Option<Row>;
 +pub fn chunk_range(s: &Shape, index: usize) -> Option<Row>
++    ensures result == (if !canonical(s) || index >= s.chunks { None } else { interval(s, index) })
 +    ensures match result {
 +        Some(row) => index < s.chunks && row.start <= row.end && row.end <= s.encoded,
 +        None => true,
 +    };
 +example chunk_range(EXAMPLE_SHAPE, 8) == None;
 +example chunk_range(EXAMPLE_SHAPE, 8) != Some(Row { start: 28, end: 32 });
++
++// Shift and reduce modulo x^16 + x^12 + x^3 + x + 1.
++spec fn times_x(x: u16) -> u16 {
++    let t = 2 * (x as u32);
++    if t >= 65536 { ((t - 65536) as u16) ^ 0x100b } else { t as u16 }
++}
++
++// Accumulator, next multiple and unconsumed multiplier after n bits.
++spec fn multiply(a: u16, b: u16, n: int) -> [u16; 3]
++    requires 0 <= n <= 16
++    decreases n
++{
++    if n == 0 {
++        [0u16, a, b]
++    } else {
++        let p = multiply(a, b, n - 1);
++        let sum = if (p[2] & 1) != 0 { p[0] ^ p[1] } else { p[0] };
++        [sum & 65535, times_x(p[1]) & 65535, p[2] >> 1]
++    }
++}
++
++spec fn mul(a: u16, b: u16) -> u16 {
++    multiply(a, b, 16)[0]
++}
++
++spec fn power(x: u16, n: int) -> [u16; 3]
++    requires 0 <= n <= 16
++    decreases n
++{
++    if n == 0 {
++        [1u16, x, 65534u16]
++    } else {
++        let p = power(x, n - 1);
++        let out = if (p[2] & 1) != 0 { mul(p[0], p[1]) } else { p[0] };
++        [out & 65535, mul(p[1], p[1]) & 65535, p[2] >> 1]
++    }
++}
++
++// A checked stripe permits only "missing" and "supplied" markers.
++spec fn flags(present: Seq<u8>, first: int, n: int) -> bool {
++    0 <= first && 0 <= n && first + n <= present.len()
++        && forall |j in 0..n| present[first + j] <= 1
++}
 
  /// Recover every stripe from any k received rows, check every additional
  /// received row, reject nonzero terminal padding, and return the payload.
-@@ -35,7 +137,14 @@ pub fn reconstruct(
+@@ -35,7 +219,15 @@ pub fn reconstruct(
      present: &[u8],
      payload_out: &mut [u8],
      workspace: &mut [u16],
@@ -1810,20 +3035,23 @@ index 5718e8d..f398862 100644
 +        ==> (s.chunks <= present.len()
 +            && s.encoded <= codeword.len()
 +            && s.payload <= payload_out.len()
-+            && 4 * s.k <= workspace.len());
++            && 4 * s.k <= workspace.len())
++    ensures result && s.stripes > 0 ==> flags(present, 0, s.k + s.m);
 +example reconstruct(EXAMPLE_SHAPE, [] => [], [], [] => [], [] => []) == false;
 +example reconstruct(EXAMPLE_SHAPE, [] => [], [], [] => [], [] => []) != true;
 
  /// Lagrange coefficients for the 1..16 data and parity dimensions of a Sumeragi stripe.
  /// Each coefficient has four nibble tables for a complete 16-bit field multiplication.
-@@ -47,11 +156,24 @@ pub struct SystematicParity {
+@@ -47,11 +239,26 @@ pub struct SystematicParity {
  }
 
  /// Prepare parity checks once for all stripes of a signed Sumeragi layout.
 -pub fn systematic(data: usize, parity: usize) -> Option<SystematicParity>;
 +pub fn systematic(data: usize, parity: usize) -> Option<SystematicParity>
++    ensures (result != None) == (1 <= data <= 16 && 1 <= parity <= 16)
 +    ensures match result {
-+        Some(plan) => 1 <= data <= 16 && 1 <= parity <= 16,
++        Some(plan) => 1 <= data <= 16 && 1 <= parity <= 16
++            && plan.data == data && plan.parity == parity,
 +        None => true,
 +    };
 +spec fn empty_parity() -> SystematicParity {
@@ -1843,14 +3071,40 @@ index 5718e8d..f398862 100644
 
  /// Interpolation plan from this stripe's first k distinct received indices. Bit i
  /// names row i, systematic before parity. Other received columns are checked.
-@@ -65,7 +187,26 @@ pub struct RecoveryPlan {
+@@ -64,8 +271,52 @@ pub struct RecoveryPlan {
+     targets: [u8; 16],
      table: [u16; 16384],
  }
++// Count the first k source rows among the low n bits of the availability mask.
++spec fn selected_rows(k: usize, available: u32, n: int) -> int
++    requires 0 <= n <= 32
++    decreases n
++{
++    if n == 0 {
++        0
++    } else {
++        let selected = selected_rows(k, available, n - 1);
++        if selected < k && ((available >> ((n - 1) as u32)) & 1) != 0 {
++            selected + 1
++        } else {
++            selected
++        }
++    }
++}
++
++spec fn supported(k: usize, m: usize, available: u32) -> bool {
++    1 <= k <= 16 && 1 <= m <= 16
++        && (k + m == 32 || available >> ((k + m) as u32) == 0)
++        && selected_rows(k, available, k + m) == k
++}
++
  /// Prepare one stock k+m stripe, with 1–16 rows of each kind and any k sources.
 -pub fn recovery(k: usize, m: usize, available: u32) -> Option<RecoveryPlan>;
 +pub fn recovery(k: usize, m: usize, available: u32) -> Option<RecoveryPlan>
++    ensures (result != None) == supported(k, m, available)
 +    ensures match result {
-+        Some(plan) => 1 <= k <= 16 && 1 <= m <= 16,
++        Some(plan) => 1 <= k <= 16 && 1 <= m <= 16
++            && plan.k == k && plan.m == m && plan.available == available,
 +        None => true,
 +    };
 +spec fn empty_recovery() -> RecoveryPlan {

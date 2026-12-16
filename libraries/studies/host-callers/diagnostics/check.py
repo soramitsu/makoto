@@ -32,8 +32,13 @@ def compile_driver(work, name="trial"):
     return binary
 
 
-def check_comparisons(output, expected):
+def check_comparisons(output, expected, *, cases=None):
     """An empty or outdated prebuilt driver can exit successfully without running the cases."""
+    if cases is not None:
+        tests, examples = cases
+        summary, _, output = output.partition("\n")
+        if not re.fullmatch(rf"{tests} tests, {examples} examples and [1-9][0-9]* checks held", summary):
+            raise ValueError(f"Unexpected test and example counts: {summary!r}")
     matched = {}
     for line in output.splitlines():
         result = re.fullmatch(r"(.+) matched ([1-9][0-9]*) (?:cases?|calls?) \([1-9][0-9]* checks held\)", line)
@@ -41,7 +46,7 @@ def check_comparisons(output, expected):
             operation, count = result.groups()
         elif result := re.fullmatch(r"([1-9][0-9]*) calls matched with [1-9][0-9]* checks held", line):
             operation, count = "total", result[1]
-        elif "matched" in line:
+        elif cases is not None or "matched" in line:
             raise ValueError(f"Invalid comparison result {line}")
         else:
             continue
@@ -59,13 +64,13 @@ def check_record_comparisons(output, expected):
         raise ValueError(f"Expected full record comparison coverage, got {summary!r}")
 
 
-def run_comparisons(kind, binary, package, tree, data, expected):
+def run_comparisons(kind, binary, package, tree, data, expected, *, cases=None):
     with tempfile.TemporaryDirectory(prefix=f"{kind}-") as tmp:
         work = Path(tmp).resolve()
         driver = binary.resolve() if binary else compile_driver(work, kind)
         output = subprocess.check_output([driver, package, tree], cwd=work, input=data,
                                          env=isolated_env(work)).decode()
-        check_comparisons(output, expected)
+        check_comparisons(output, expected, cases=cases)
         print(output, end="")
 
 
@@ -101,10 +106,11 @@ def check_baseline(rows, lines, baseline, *, linked=False):
             cases.append(fields[1:3])
         elif fields[0] != "open items" and fields not in allowed:
             raise ValueError(f"New trial specification gap: {line}")
-    if linked:
-        if lines[0].split("\t")[-1] != f"{baseline['public_functions']} public functions":
-            raise ValueError("Review the linked public function count")
-    elif not modules and cases != [(f"{baseline['tests']} tests", f"{baseline['examples']} examples")]:
+    if modules:
+        return
+    if lines[0].split("\t")[-1] != f"{baseline['public_functions']} public functions":
+        raise ValueError("Review the linked public function count")
+    if not linked and cases != [(f"{baseline['tests']} tests", f"{baseline['examples']} examples")]:
         raise ValueError(f"Review configuration case counts: {cases}")
 
 

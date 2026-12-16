@@ -16,14 +16,18 @@ if __package__:
     from . import report
     from .diagnostics.blake3 import reference_bytes
     from .diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
-    from .diagnostics import arithmetic, controls, domain, field_hash, interface_cases, peer_bytes
+    from .diagnostics import arithmetic, authority, controls, domain, field_hash, interface_cases, numeric_frame
+    from .diagnostics import block_compare, peer_bytes, peer_compare, signature, signer_compare
+    from .diagnostics import row_compare, selection, subscription, version_compare, wire_compare
     from .diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
                                     open_inventory, regression_files)
 else:
     import report
     from diagnostics.blake3 import reference_bytes
     from diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
-    from diagnostics import arithmetic, controls, domain, field_hash, interface_cases, peer_bytes
+    from diagnostics import arithmetic, authority, controls, domain, field_hash, interface_cases, numeric_frame
+    from diagnostics import block_compare, peer_bytes, peer_compare, signature, signer_compare
+    from diagnostics import row_compare, selection, subscription, version_compare, wire_compare
     from diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
                                     open_inventory, regression_files)
 
@@ -211,6 +215,57 @@ class InterfaceCases(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "one-shot"):
                 controls.mutate(invalid, "sm3", "digest", old, new)
 
+    def test_mixed_item_control_distinguishes_prior_and_reopened_goals(self):
+        call = "resource_names::" + controls.ENVELOPE_TEST
+        old = [f"{call}#{s}" for s in controls.PARTIAL[call]]
+        suffix = "s105.overflow.1"
+        target = f"{call}#{suffix}"
+        ids = old[:5] + [target] + old[5:]
+        baseline = {key: row(key, key == target) for key in ids}
+        self.assertEqual(controls.expected_open(baseline, call, [suffix]), (ids, [target], ids))
+        for changes in ([], [suffix, suffix], ["s60.assert.1"], ["s106.overflow.1"]):
+            with self.assertRaisesRegex(RuntimeError, "previously proved"):
+                controls.expected_open(baseline, call, changes)
+        for key in (old[0], target):
+            with self.assertRaisesRegex(RuntimeError, "original open"):
+                controls.expected_open(baseline | {key: row(key, key != target)}, call, [suffix])
+
+    def test_invalid_flags_control_keeps_all_earlier_recovery_gaps(self):
+        call = "rs16::reject_inconsistent_codeword_or_padding"
+        ids = [f"{call}#s{n}.assert.1" for n in (13, 18, 23, 27)]
+        baseline = {key: row(key, key == ids[-1]) for key in ids}
+        self.assertEqual(controls.expected_open(baseline, call, ["s27.assert.1"]),
+                         (ids, [ids[-1]], ids))
+        with self.assertRaisesRegex(RuntimeError, "previously proved"):
+            controls.expected_open(baseline, call, ["s23.assert.1"])
+
+    def test_reversed_length_pins_the_unreachable_byte_loop(self):
+        call = "canonical_get::" + controls.POST_TEST
+        ids = [f"{call}#s{n}.assert.1" for n in (11, 15, 27, 32)]
+        baseline = {key: row(key, key in (ids[0], ids[2])) for key in ids}
+        self.assertEqual(controls.expected_open(baseline, call, ["s11.assert.1"]),
+                         (ids, [ids[0]], [ids[0]]))
+        self.assertEqual(controls.expected_open(baseline, call, ["s27.assert.1"]),
+                         (ids, [ids[2]], [ids[1], ids[2]]))
+        # A byte loop missing from the unmodified program remains an error.
+        with self.assertRaisesRegex(RuntimeError, "original open"):
+            controls.expected_open(dict(list(baseline.items())[:-1]), call, ["s11.assert.1"])
+
+    def test_stream_controls_keep_the_unproved_read_when_reachable(self):
+        call = "stream_block::" + controls.STREAM_TEST
+        ids = [f"{call}#s{n}.assert.1" for n in (15, 18, 21, 29, 34, 35, 38)]
+        read = ids[4]
+        baseline = {key: row(key, key != read) for key in ids}
+        edits = [suffix for module, item, _, _, suffix, *rest in controls.COMMITTEE
+                 if f"{module}::{item}" == call]
+        self.assertEqual([call + "#" + s for s in edits], ids[:4] + ids[5:])
+        for suffix in edits:
+            changed = call + "#" + suffix
+            expected = [changed] if changed in ids[:4] else [read, changed]
+            self.assertEqual(controls.expected_open(baseline, call, [suffix]), (ids, [changed], expected))
+        with self.assertRaisesRegex(RuntimeError, "original open"):
+            controls.expected_open(baseline | {read: row(read, True)}, call, edits[0])
+
     def test_decimal_review_covers_implementation_and_specification(self):
         data = {"itoa.mkt": b"original", "itoa.proof.mkt": b"lemmas", "itoa.spec.mkt": b"contract"}
         pins = {name: hashlib.sha256(body).hexdigest() for name, body in data.items()}
@@ -222,12 +277,13 @@ class InterfaceCases(unittest.TestCase):
 
     def test_interface_probes_reject_partial_or_undecided_runs(self):
         queries = "12 tests, 60 examples and 60869 checks held\n"
-        signed = "".join(f"ed25519_dalek::{method} Returned(Bool(true)), 5 steps, 2 held, 0 unknown\n"
-                         for method in ("verify_strict", "verify_prime_order_range"))
+        signed = "".join(f"ed25519_dalek::{method} matched, 5 steps, 2 held, 0 unknown\n"
+                         for method in ("public_key", "sign", "verify_strict", "verify_prime_order_range"))
         interface_cases.validate("queries", queries)
         interface_cases.validate("ed_rfc", signed)
         for bad in ("", signed.splitlines()[0], signed.replace("0 unknown", "1 unknown"),
-                    signed.replace("true", "false"), signed.replace("verify_prime_order_range", "verify_strict")):
+                    signed.replace("matched", "failed"), signed.replace("verify_prime_order_range", "verify_strict"),
+                    signed.replace("2 held", "0 held"), "\n".join(signed.splitlines()[2:])):
             with self.assertRaises(RuntimeError):
                 interface_cases.validate("ed_rfc", bad)
         for bad in ("", queries.replace("60", "59"), queries.replace("60869", "0")):
@@ -236,6 +292,41 @@ class InterfaceCases(unittest.TestCase):
 
 
 class BoundaryCases(unittest.TestCase):
+    def test_world_windows_have_independent_headers_and_cover_every_small_split(self):
+        schema = hashlib.sha256(b"norito:v1:type-name\0iroha.sumeragi.world-state-snapshot.v1").digest()[:16]
+        endpoints, invalid = set(), set()
+        contiguous, split = 0, 0
+        for row in boundaries.world_windows():
+            label, raw, lo, hi, cuts, encoded = row.split()
+            self.assertEqual(label, "window")
+            data = bytes.fromhex(raw) if raw != "-" else b""
+            start, end = int(lo), int(hi)
+            joins = list(map(int, cuts.split(",")))
+            self.assertEqual(joins, sorted(set(joins)))
+            self.assertTrue(all(0 <= j <= len(data) for j in joins))
+            if len(data) == 4 and max(start, end) <= 4:
+                self.assertEqual(joins, list(range(5)))
+                endpoints.add((start, end))
+            if start <= end <= len(data):
+                body = data[start:end]
+                frame = bytes.fromhex(encoded)
+                self.assertEqual(frame[:23], b"NRT0\0\0" + schema + b"\0")
+                self.assertEqual(frame[23:31], len(body).to_bytes(8, "little"))
+                self.assertEqual(frame[31:39], xz_checksum(body) if body else bytes(8))
+                self.assertEqual(frame[39:], b"\x02" + body)
+                runs = 3
+            else:
+                self.assertEqual(encoded, "-")
+                invalid.add((start, end))
+                runs = 1
+            contiguous += runs
+            split += runs * len(joins)
+        self.assertEqual(endpoints, {(a, b) for a in range(5) for b in range(5)})
+        limit = 2**64 - 1
+        self.assertTrue({(5, 5), (4, 5), (0, limit), (limit, 0), (limit, limit)} <= invalid)
+        # Six malformed joins and eight existing full-payload split calls.
+        self.assertEqual((contiguous, split + 6 + 8), (67, 349))
+
     def test_decimal_width_transitions_and_twos_complement_extremes(self):
         actual = {}
         for line in boundaries.decimal_cases():
@@ -308,7 +399,7 @@ class BoundaryCases(unittest.TestCase):
                 redirect_stdout(StringIO()),
             ):
                 blocks.main()
-            run.assert_called_once_with("blocks", None, Path.cwd() / name, TREE, b"", expected)
+            run.assert_called_once_with("blocks", None, Path.cwd() / name, TREE, b"", expected, cases=(17, 40))
 
     def test_domain_driver_checks_each_prefix_and_retries_every_refusal(self):
         # A terminating byte works only for genesis width 4 or odd-tag network width 37.
@@ -407,22 +498,205 @@ class ReferenceCases(unittest.TestCase):
             from diagnostics import consensus
 
         lines = [
-            "10 tests, 54 examples and 34822 checks held",
-            "sumeragi::exact_signers_prefix matched 2275 cases (99 accepted, 45392 checks held)",
-            "sumeragi::global_authority_prefix matched 261 cases (10 accepted, 82468 checks held)",
+            "10 tests, 58 examples and 52101 checks held",
+            "sumeragi::exact_signers_prefix matched 2275 cases (99 accepted, 120232 checks held)",
+            "sumeragi::global_authority_prefix matched 261 cases (10 accepted, 83854 checks held)",
+            "sumeragi::qc_shape matched 615 cases (21 accepted, 6589 checks held)",
+            "sumeragi::timeout_shape matched 1131 cases (100 accepted, 36383 checks held)",
             "qc_wire::decode matched 354 cases (8 accepted, 151623 checks held)",
-            "epoch_boundary::authenticated_body matched 55 cases (6 accepted, 204870 checks held)",
+            "epoch_boundary::authenticated_body matched 55 cases (6 accepted, 214921 checks held)",
             "Matched 24 vote digests and rejected 10 malformed frames (250082 checks held)",
         ]
         output = "\n".join(lines) + "\n"
         consensus.check_transcript(output)
         for broken in ("", output + lines[-1], "\n".join(lines[:-1]), output.replace(lines[1], lines[2]),
-                       output.replace("54 examples", "44 examples"), output.replace("2275 cases", "2274 cases"),
+                       output.replace("58 examples", "44 examples"), output.replace("2275 cases", "2274 cases"),
                        output.replace("10 accepted", "9 accepted"), output.replace("151623 checks", "0 checks"),
+                       output.replace("6589 checks", "0 checks"), output.replace("36383 checks", "0 checks"),
+                       output.replace("615 cases", "614 cases"), output.replace("21 accepted", "20 accepted"),
+                       output.replace("1131 cases", "1130 cases"), output.replace("100 accepted", "99 accepted"),
                        output.replace("55 cases", "54 cases"), output.replace("24 vote", "23 vote"),
                        output.replace("10 malformed", "0 malformed"), output.replace("250082 checks", "0 checks")):
             with self.subTest(transcript=broken), self.assertRaisesRegex(ValueError, "consensus"):
                 consensus.check_transcript(broken)
+
+    def test_peer_authority_frames_match_the_two_rust_commitments(self):
+        sender = bytes.fromhex("b425c1f66c96a8b9425833a023ad8fbd96747f2c37c169fc"
+                               "9db3e730f5bc1945170999ba2ee2455f993fc642b117f13b")
+        receiver = bytes.fromhex("ad6c0a98d68484700e8f69143d02ad5c63054acb959353ff"
+                                 "a64c5b6178390090d5aac78a50bf8499baa32f9797037b87")
+        for bind, size, expected in [
+            (False, 465, "f42bb3670e437cbe35708dea5a93ad8196ebca8d97487492a82569bf8cb1a51f"),
+            (True, 531, "1eab62665796edbb97c708c2dfd870521215e046c8f04a8e29e37b7fd6056739"),
+        ]:
+            wire = authority.frame(bytes([161]) * 32, sender, receiver,
+                                   bytes([51]) * 32, bytes([85]) * 32, bytes([119]) * 32, bind)
+            self.assertEqual(len(wire), size)
+            marked = bytearray(hashlib.blake2b(wire, digest_size=32).digest())
+            marked[-1] |= 1
+            self.assertEqual(marked.hex(), expected)
+
+    def test_version_diagnostic_headers_cross_each_length_separately(self):
+        for n, outer, inner in ((0, "0d", "08"), (114, "7f", "7a"), (115, "8001", "7b"),
+                                (119, "8401", "7f"), (120, "8601", "8001"),
+                                (16369, "ff7f", "f97f"), (16370, "808001", "fa7f")):
+            head = bytes.fromhex("01fe" + outer + "01000000" + inner) + n.to_bytes(8, "little")
+            self.assertEqual(version_compare.header(n, 254), head)
+            data = b"_" + head + bytes(n) + b"_"
+            self.assertEqual(version_compare.expected_read(data, 1, len(data) - 1),
+                             (254, 1 + len(head), len(data) - 1))
+            self.assertIsNone(version_compare.expected_read(data, 1, len(data)))
+            self.assertIsNone(version_compare.expected_read(data, 1, len(data) - 2))
+        # An overlong inner prefix adds a byte while the outer length remains canonical.
+        for wire in ("01fe0e010000008800", "01fe8d000100000008", "8100fe0d0100000008"):
+            data = bytes.fromhex(wire) + bytes(8)
+            self.assertIsNone(version_compare.expected_read(data, 0, len(data)))
+
+    def test_peer_id_oracle_requires_exact_tags_lengths_and_prefixes(self):
+        for tag, (_, width) in enumerate(peer_compare.READERS):
+            changes = 0
+            head = bytes([10 + 2 * width, width + 1]) + bytes(7) + bytes([1, tag])
+            for kind, data, start, end, expected in peer_compare.cases(tag, width):
+                record = data[start:end]
+                valid = (len(record) == end - start == 11 + 2 * width and record[:11] == head
+                         and record[11::2] == bytes([1]) * width and (tag != 1 or record[12] in (2, 3)))
+                self.assertEqual(expected, record[12::2] if valid else None)
+                changes += kind == "substitution"
+            self.assertEqual(changes, (11 + 2 * width) * 255)
+
+    def test_single_row_oracle_checks_both_extents_and_exact_lowercase_bytes(self):
+        for b in range(256):
+            raw = bytes([b])
+            expected = row_compare.expected(raw + b"/", 1, b"\xab\x01", 1)
+            if raw.isalnum() or b in b"_.":
+                self.assertEqual(expected, b'{"rows":[{"table":"' + raw + b'","key_hex":"ab"}]}')
+            else:
+                self.assertIsNone(expected)
+        for tn, kn in ((0, 1), (2, 1), (1, 2), (2**64 - 1, 1), (1, 2**64 - 1)):
+            self.assertIsNone(row_compare.expected(b"a", tn, b"x", kn))
+        table = b"z" * 257
+        key = b"\xf0" * 4097
+        self.assertEqual(len(row_compare.expected(table, 256, key, 4096)), 8484)
+        self.assertIsNone(row_compare.expected(table, 257, key, 0))
+        self.assertIsNone(row_compare.expected(table, 1, key, 4097))
+
+    def test_client_probes_require_direct_rows_and_both_subscription_calls(self):
+        for cases, expected, operation in [
+            ((5, 16), selection.comparisons(False), "state_rows_query::selection"),
+            ((6, 30), subscription.EXPECTED, "torii_http::block_subscription"),
+            ((6, 30), subscription.EXPECTED, "torii_http::height_path"),
+        ]:
+            summary = f"{cases[0]} tests, {cases[1]} examples and 100 checks held"
+            rows = {op: f"{op} matched {n} calls (100 checks held)" for op, n in expected.items()}
+            check_comparisons("\n".join([summary, *rows.values()]), expected, cases=cases)
+            del rows[operation]
+            with self.assertRaises(ValueError):
+                check_comparisons("\n".join([summary, *rows.values()]), expected, cases=cases)
+        self.assertEqual(selection.comparisons(True),
+                         {"keyed_lookup::right": 4739, "keyed_lookup::valid_requests": 604})
+
+    def test_shared_comparisons_reject_the_previous_short_header_suite(self):
+        for peer, cases in ((True, (20, 68)), (False, (15, 48))):
+            expected = shared.comparisons(peer)
+            summary = f"{cases[0]} tests, {cases[1]} examples and 100 checks held"
+            rows = [f"{op} matched {n} cases (100 checks held)" for op, n in expected.items()]
+            output = "\n".join([summary, *rows])
+            check_comparisons(output, expected, cases=cases)
+            if not peer:
+                self.assertEqual(expected["httparse::header_end"], 685)
+                self.assertEqual(expected["httparse::response"], 338)
+                with self.assertRaises(ValueError):
+                    check_comparisons(output.replace("685 cases", "169 cases"), expected, cases=cases)
+                with self.assertRaises(ValueError):
+                    check_comparisons(output.replace("338 cases", "337 cases"), expected, cases=cases)
+            with self.assertRaises(ValueError):
+                check_comparisons(output, shared.comparisons(not peer), cases=cases)
+
+    def test_minimal_block_digest_requires_five_exact_absent_fields(self):
+        valid = set()
+        for data, start, end, accepted in block_compare.digest_cases():
+            if end - start <= 10:
+                self.assertEqual(accepted, end - start == 10 and data[start:end] == b"\x01\x00" * 5)
+            if accepted:
+                valid.add(data[start:end])
+        self.assertEqual(len(valid), 32)
+
+    def test_compiled_option_oracle_checks_exact_extent_and_positive_words(self):
+        total = 0
+        for layout in range(3):
+            for width in (*range(10), 2**64 - 1):
+                for data, start, end, expected in wire_compare.option_cases(layout, width):
+                    total += 1
+                    result = None
+                    if start < end <= len(data):
+                        field = data[start:end]
+                        if field == b"\0":
+                            result = 0
+                        elif width in (2, 4, 8):
+                            prefix = b"\x01" + width.to_bytes(8 if layout == 0 else 1, "little")
+                            if field.startswith(prefix) and len(field) == len(prefix) + width:
+                                result = int.from_bytes(field[-width:], "little") or None
+                    self.assertEqual(result, expected, (layout, width, data, start, end))
+        self.assertEqual(total, 40455)
+
+    def test_signer_extraction_requires_unique_ordered_boundaries(self):
+        extract = signer_compare.section
+        self.assertEqual(extract("head\nfirst\nbody\nlast\ntail", "first", "last"), "first\nbody\n")
+        for body in ("first", "last", "last first", "first first last", "first last last"):
+            with self.subTest(body=body), self.assertRaisesRegex(RuntimeError, "signer section"):
+                extract(body, "first", "last")
+
+    def test_compiled_signature_oracle_covers_every_byte_substitution_once(self):
+        original = bytes((157 * i + 3) % 256 for i in range(64))
+        header = bytes.fromhex("88014000000000000000")
+        base = header + b"".join(bytes((1, byte)) for byte in original)
+        changes = set()
+        for kind, wire, expected in wire_compare.signature_cases():
+            if kind != "substitution":
+                continue
+            self.assertEqual(len(wire), 138)
+            changed, = [i for i, (x, y) in enumerate(zip(wire, base)) if x != y]
+            self.assertNotIn((changed, wire[changed]), changes)
+            changes.add((changed, wire[changed]))
+            valid = wire[:10] == header and wire[10::2] == bytes([1]) * 64
+            self.assertEqual(expected, wire[11::2] if valid else None)
+        self.assertEqual(len(changes), 138 * 255)
+
+    def test_signature_reference_exercises_every_length_and_payload_byte(self):
+        cases = list(signature.vectors())
+        self.assertEqual(len(cases), 491)
+        self.assertEqual(len({wire for wire, _ in cases}), 491)
+        self.assertEqual(sum(sig is not None for _, sig in cases), 68)
+        for wire, result in cases:
+            valid = (len(wire) == 138 and wire[:10] == bytes.fromhex("88014000000000000000")
+                     and wire[10::2] == bytes([1]) * 64)
+            self.assertEqual(result, wire[11::2] if valid else None)
+
+    def test_numeric_frame_signed_limits_and_noncanonical_decimals(self):
+        minimum = bytes.fromhex(
+            "4e525430000007c039457363b9e1d36bbd31d93dec4a000c00000000000000"
+            "5bc414dbaaf80bde00080000000000000000000080")
+        self.assertEqual(numeric_frame.frame(0, (-2**63).to_bytes(8, "little", signed=True), 0), minimum)
+        vectors = set(numeric_frame.vectors())
+        for kind, raw, scale, valid in ((1, b"\xf6", 1, False), (1, b"\xff", 28, True),
+                                       (2, b"\xff", 0, False), (2, b"\x01", 29, False)):
+            self.assertIn((kind, numeric_frame.frame(kind, raw, scale), valid), vectors)
+        self.assertIn((1, numeric_frame.frame(0, b"\x01", 0), False), vectors)
+
+    def test_numeric_frame_reference_windows(self):
+        cases = list(numeric_frame.cases())
+        self.assertEqual(len(cases), 3288)
+        windows = set()
+        for case in cases:
+            kind, start, end, data, valid = case.split()
+            lo, hi, buf = int(start), int(end), bytes.fromhex(data)
+            if valid == "1":
+                self.assertTrue(0 <= lo < hi <= len(buf))
+                self.assertEqual(buf[lo:lo + 4], b"NRT0")
+                self.assertEqual(buf[lo + 6:lo + 22], numeric_frame.SCHEMAS[int(kind)])
+                self.assertEqual(hi - lo - 40, int.from_bytes(buf[lo + 23:lo + 31], "little"))
+                windows.add((kind, lo > 0))
+        self.assertEqual(windows, {(kind, offset) for kind in "012" for offset in (True, False)})
 
     def test_keccak_domain_and_padding_at_the_rate_boundary(self):
         self.assertEqual(streams.keccak256(b"").hex(),
@@ -517,6 +791,17 @@ class ReferenceCases(unittest.TestCase):
                        output.replace("6 checks", "0 checks"), output.replace("read", "digest")):
             with self.assertRaises(ValueError):
                 check_comparisons(broken, expected)
+
+    def test_stream_examples_and_comparisons_must_both_run(self):
+        header = "19 tests, 60 examples and 811713 checks held\n"
+        body = "sm4_ccm::verify_tag matched 175 calls (6657 checks held)\n"
+        expected = {"sm4_ccm::verify_tag": 175}
+        check_comparisons(header + body, expected, cases=(19, 60))
+        for broken in (body, header, header * 2 + body, header + body + header,
+                       header.replace("19", "20") + body, header.replace("60", "59") + body,
+                       header.replace("811713", "0") + body, header + body.replace("175", "98")):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                check_comparisons(broken, expected, cases=(19, 60))
 
     def test_checksum_variants_and_maximum_code_lengths(self):
         codes = {}
@@ -677,17 +962,21 @@ class TrialReport(unittest.TestCase):
         baseline = {
             "ordered_ids_and_classes": hashlib.sha256(
                 f"{first}\tassert\n{second}\tassert\n".encode()).hexdigest(),
-            "open_assertions": [second], "unpaired": ["config::read"], "tests": 1, "examples": 2,
+            "open_assertions": [second], "unpaired": ["config::read"], "public_functions": 1,
+            "tests": 1, "examples": 2,
         }
         cases = "all cases\t1 tests\t2 examples\t42 steps\t3 checks held"
-        lines = ["inventory", "O0913\tmissing\tconfig::read", cases]
+        header = "iroha_config\t2 goals\t1 public functions"
+        lines = [header, "O0913\tmissing\tconfig::read", cases]
         check_baseline(rows, lines, baseline)
-        check_baseline(rows | {second: row(second, True)}, ["inventory", cases], baseline)
+        check_baseline(rows | {second: row(second, True)}, [header, cases], baseline)
+        with self.assertRaisesRegex(ValueError, "public function count"):
+            check_baseline(rows, [header.replace("1 public", "0 public"), cases], baseline)
         traded = {first: row(first, False), second: row(second, True)}
         with self.assertRaisesRegex(ValueError, "New open"):
             check_baseline(traded, lines, baseline)
         with self.assertRaisesRegex(ValueError, "specification"):
-            check_baseline(rows, ["inventory", "O0914\tmissing\tpeer::run", cases], baseline)
+            check_baseline(rows, [header, "O0914\tmissing\tpeer::run", cases], baseline)
         with self.assertRaisesRegex(ValueError, "case counts"):
             check_baseline(rows, lines[:-1], baseline)
         for altered in (dict(reversed(list(rows.items()))), {first: rows[first]},
@@ -725,6 +1014,16 @@ class TrialReport(unittest.TestCase):
                             ("unknown", "all"), ("iroha", "missing")):
             with self.assertRaises(ValueError):
                 regression_files(name, scope)
+
+    def test_no_host_trial_exempts_a_public_function_from_paired_examples(self):
+        diagnostics = Path(__file__).parent / "diagnostics"
+        files = {"linked-iroha.json", "linked-iroha_p2p.json"}
+        for name in ("iroha_config", "iroha", "iroha_p2p"):
+            files.update(regression_files(name, "all"))
+        for filename in sorted(files):
+            with self.subTest(filename=filename):
+                baseline = json.loads((diagnostics / filename).read_bytes())
+                self.assertEqual(baseline["unpaired"], [])
 
     def test_all_regressions_cover_unselected_modules_and_the_public_surface(self):
         keys = ("shared::one#s1.assert.1", "other::two#s5.assert.1", "other::three#s8.assert.1")

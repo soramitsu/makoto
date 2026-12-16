@@ -42,7 +42,11 @@ PRINTS = {
 
 def checked(name, out, *, prints=PRINTS):
     ns, targets = prints[name]
-    lines = (out / (name + ".log")).read_text().splitlines()
+    # Lean 4.30 splits the full list for long qualified theorem names.
+    # Accept exactly that spelling, retaining the original log for hashing.
+    wrapped = "depends on axioms: [propext,\n Classical.choice,\n Quot.sound]"
+    report = (out / (name + ".log")).read_text()
+    lines = report.replace(wrapped, wrapped.replace("\n", "")).splitlines()
     allowed = ("does not depend on any axioms", "depends on axioms: [propext]",
                "depends on axioms: [propext, Quot.sound]",
                "depends on axioms: [propext, Classical.choice, Quot.sound]")

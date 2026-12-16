@@ -335,6 +335,60 @@ register and stack preservation, allocation, the rest of the Rust
 caller and ISA correspondence remain assumptions or open work.
 This S0 relink adds no signed Norito entries or timing observations.
 
+The [bounded generator follow-up](../formal/native/reconciliation/README.md#bounded-receipt-generator)
+reassembles the 113 generator words in that relink and binds twelve
+64-bit lanes. Together the generator and scalar control fragments
+account for 187 distinct word positions in the 290-word caller.
+The arithmetic, store and projection model covers arbitrary prior
+slot bytes and preserves the random stream through the actual
+read-ahead boundary. An interpreter checks the complete retail
+sequence and four boundary lengths with two scratch patterns.
+The combined local build checks 137 modules and 526 dependency
+reports. This generator model assumes correct pushes and live
+descriptors, frame separation and preservation across calls.
+
+The [bounded store follow-up](../formal/native/reconciliation/README.md#bounded-column-stores)
+checks all 143 words of `push_row` and brings reassembled caller
+coverage to 213 of 290 distinct positions. The model follows the
+header copy, length resets, indexed writes and readback into the
+batch. A separate interpreter covers 115 helper words on successful
+paths and 131 including stops at all eight growth calls. It checks
+50,000,000 live bytes for each of two scratch patterns. The combined
+local build checks 149 modules and 567 dependency reports. The models
+assume valid allocation, disjoint private memory and preservation
+across reservation and the adapter.
+
+The [shared-memory follow-up](../formal/native/reconciliation/README.md#shared-memory-across-bounded-calls)
+connects the sequential stores, adapter, batch, caller ledger and
+next iteration. It checks the successful return of all 96 tuple
+bytes and restoration of X19 through X30 and SP. Reassembly covers
+290 distinct caller words, including transfers to external failure
+handlers. A separately compiled harness checks 352 adapter calls,
+including 117 retries from the first uncommitted row and 35
+successful ranges repeated in two parts. The combined local
+build checks 166 Lean modules and 642 dependency reports.
+
+The [bounded destruction proof](../formal/native/reconciliation/README.md#bounded-column-destruction)
+derives the earlier destructor assumption with a contract for
+`_free`. It also checks partial allocation failure from an assumed
+prefix of zero through seven live columns. Raw instruction replay
+covers 1,024 synthetic entries into the 41-word body. A separate
+instrumented program records 5,248 releases across 1,296 drops.
+The combined local build checks 188 Lean modules and 738 dependency
+reports. Allow 1,088 stack bytes plus external calls on the failure
+path. Allocation, ownership, partial prefix construction, physical
+caller state, library execution, panic and unwinding, general
+compiler correspondence and independent ISA semantics remain
+open. This relink adds no timing samples or signed release coverage.
+
+The [reservation interpreter](../formal/native/reconciliation/README.md#reservation-from-entry-to-the-caller-branch)
+checks the earlier helper calls for 19 interval paths with synthetic
+pointers, including all eight first-failure positions. It reaches
+327 of 379 instructions in scope. The deepest call to the imported
+allocator starts 1,200 bytes below entry SP. The 1,088-byte cleanup
+bound applies after those helpers return. External stack use and
+allocator execution remain outside this separate replay.
+
 ## Optimized signed release
 
 Signed Norito `00df9543` generated Core `f578fa16…ba6c79b`. Independent source verification accepted all 2,804 obligations. The loadable optimized library (`25b4ccf4…e268cb`) has 153 Core entries, three compiler-generated routines and 11,288 instructions. [Source release](native-proof-tasks.md#signed-norito-qualification) · [Native release reproduction](../formal/native/README.md#optimized-release-qualification)

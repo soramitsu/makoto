@@ -9,14 +9,15 @@ import struct
 import subprocess
 import tempfile
 
+import local_stream
 import payload_observe
 from retry_c import exact, require
 import table_cases_c
 from wide_reserve import PROCESS
 
 HERE = Path(__file__).resolve().parent
-STRIDE = 384
-EXTENT = 80 * STRIDE
+STRIDE = local_stream.STRIDE
+EXTENT = local_stream.EXTENT
 
 
 def inputs(work):
@@ -201,45 +202,24 @@ def release_controls(directory, source, commands, sanitize):
         (directory / "process.c").write_bytes(source.replace(before, after))
         build(directory, sanitize, True)
         data = "\n".join([str(n), *commands[:n]]) + "\n"
-        result = subprocess.run([directory / "observe"], cwd=directory, input=data,
-                                capture_output=True, text=True)
-        require(result.returncode == 1 and f": {field} ==" in result.stderr,
+        result = subprocess.run([directory / "observe"], cwd=directory, input=data.encode("ascii"),
+                                capture_output=True)
+        require(result.returncode == 1 and f": {field} ==".encode("ascii") in result.stderr,
                 f"missing {field} failure on release control at prefix {n}")
     return len(edits)
 
 
 def observe(directory, rows, owners, commands, n, reuse, fields=False):
     data = "\n".join([str(n), *commands[:n]]) + "\n"
-    run = subprocess.run([directory / "observe"], cwd=directory, input=data, text=True, capture_output=True)
+    run = subprocess.run([directory / "observe"], cwd=directory, input=data.encode("ascii"), capture_output=True)
     require(run.returncode == 0, f"arena C run failed at prefix {n}, exit code {run.returncode}")
-    table_cases_c.compare(rows[:n], run.stdout.splitlines())
-    lines = iter(run.stderr.splitlines())
-    base = None
-    if reuse:
-        header = re.fullmatch(r"B ([0-9]+) ([0-9]+)", next(lines, ""))
-        require(header and int(header[2]) == EXTENT, "bad arena preamble")
-        base = int(header[1])
-        require(base >= STRIDE and base % 8 == 0 and base + EXTENT <= 2**64, "bad arena extent")
-    records, groups, cells = [], [], []
-    for line in lines:
-        if line.startswith("{"):
-            records.append(json.loads(line))
-            groups.append([])
-            cells.append([])
-        elif fields and line.startswith("D "):
-            field = re.fullmatch(r"D ([0-9]+) ([0-9a-f]{48})", line)
-            require(field and 0 < len(cells) <= n, "malformed or misplaced arena field")
-            cells[-1].append([int(field[1]), field[2]])
-        else:
-            event = re.fullmatch(r"([AF]) ([0-9]+) ([0-9]+) ([0-9]+)", line)
-            require(event and groups and not cells[-1], "malformed arena observer output")
-            groups[-1].append([event[1], int(event[2]), int(event[3]), int(event[4])])
-    final = {key: owners[key][n] for key in ("cleanup", "payload_cleanup")}
-    require(exact(records, owners["calls"][:n] + [final]), f"changed C owners through prefix {n}")
+    local_stream.replies(run.stdout, rows[:n])
+    expected = local_stream.owner_lines(owners, n)
+    base, groups, cells = local_stream.arena(run.stderr, expected, reuse, fields)
     cleanup = groups.pop()
-    raw = dict(calls=groups, cleanup=[cleanup])
+    raw = dict(calls=groups, cleanup=[cleanup], arena_bytes=run.stderr, reply_bytes=run.stdout)
     if fields:
-        raw["fields"] = cells[:-1]
+        raw["fields"] = cells
     replay(rows, owners, groups, {n: cleanup}, base, raw.get("fields"))
     return raw, base
 

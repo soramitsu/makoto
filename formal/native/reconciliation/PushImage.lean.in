@@ -1,0 +1,107 @@
+import PushSteps
+import PushFields
+import PushFrame
+
+/-!
+Reassemble every word of push_row, including the cold stubs that
+leave the no-growth model. Field loads come from PushFields, saved
+registers from PushFrame and the growth targets from PushSteps.
+Instruction indices are relative to the helper except in caller.
+-/
+namespace NiuePay.A64.Deferred.Capture.Projection.Pusher.Code
+open NiuePay.Batch ColumnMemory
+set_option maxRecDepth 16384
+set_option maxHeartbeats 3500000
+set_option format.width 200
+
+def words : List Nat := @WORDS@
+
+private def mov (d n : Nat) := 0xaa0003e0 + 65536*n + d
+private def add (d n k : Nat) := 0x91000000 + 1024*k + 32*n + d
+private def pair (load : Bool) (op : (Nat × Nat) × Nat) :=
+  let i := op.2
+  let base := if i = 0 then (if load then 0xa8c40000 else 0xa9bc0000)
+              else (if load then 0xa9400000 else 0xa9000000) + i*65536
+  base + op.1.2*1024 + 31*32 + op.1.1
+private def mem (load : Bool) (d n off : Nat) :=
+  (if load then 0xf9400000 else 0xf9000000) + off/8*1024 + n*32 + d
+private def disp (bits pc to : Nat) := (2^bits + to - pc) % 2^bits
+private def jump (pc to : Nat) := 0x14000000 + disp 26 pc to
+private def cond (pc to flag : Nat) := 0x54000000 + disp 19 pc to * 32 + flag
+private def cmp (n m : Nat) := 0xeb00001f + 32*n + 65536*m
+private def field (i : Nat) := ((fieldWords[i]?).getD (0,0)).2
+private def firstPC (c : Nat) := if c < 5 then 8 + 9*c else if c = 5 then 56
+  else if c = 6 then 67 else 127
+private def index (c : Nat) := if c = 5 ∨ c = 6 then 22 else 21
+private def value (c : Nat) := if c < 5 then 22 else if c < 7 then 23 else 20
+
+private def store (c : Nat) :=
+  let op := if ColumnMemory.wide c then 0xf8207800 else 0x38206800
+  [mem true 8 19 (24*c + 8),op + 65536*index c + 32*8 + value c,
+   add 8 (index c) 1,mem false 8 19 (24*c+16)]
+
+private def group (c : Nat) :=
+  let base := if c = 0 then 0 else 19
+  [mem true (index c) base (24*c+16),mem true 8 base (24*c),cmp (index c) 8,
+   cond (firstPC c + 3) (cold c) 0] ++ store c
+
+private def grow (c : Nat) :=
+  let pc := cold c
+  let addr := if ColumnMemory.wide c then 0x100039d40 else 0x10003a0f4
+  [if c = 0 then mov 0 19 else add 0 19 (24*c),
+   0x94000000 + (addr - (entry + 4*(pc+1)))/4] ++
+  if c = 6 then store 6 ++ [0x35000015 + disp 19 121 76 * 32]
+  else [jump (pc+2) (firstPC c + 4)]
+
+private def blocks : List (List Nat) := [
+  saves.zipIdx.map (pair false) ++ [add 29 31 48,mov 20 1,mov 19 0],
+  (List.range 5).flatMap (fun c => field c :: group c),
+  [field 5,field 6,0x710002bf,0x9a9f1117] ++ group 5,
+  [field 7,0x710002bf,0x9a9f1117] ++ group 6,
+  [0x34000015 + disp 19 75 122 * 32,
+   field 8,field 9,cmp 8 9,cond 79 95 1,field 10,field 11,cmp 8 9,cond 83 95 1,
+   field 12,field 13,field 14,field 15,0x2a0b094a,cmp 8 9,0x52800108,
+   0x1a9f0108,0x2a080148,0x321f0114,jump 94 127,0x52800048,jump 96 123],
+  (List.range 7).flatMap grow,
+  [0x52800008,field 16,0x2a090108,field 17,0x2a090914],
+  group 7,saves.zipIdx.reverse.map (pair true) ++ [0xd65f03c0],grow 7]
+
+def assemble := blocks.flatten
+
+def accepts (code : List Nat) : Bool := code == assemble
+
+theorem matched : words = assemble ∧ accepts words = true := by decide +kernel
+
+theorem caller :
+    (Boundary.Image.caller.drop 185).take 5 =
+      [add 0 31 224,add 1 31 416,0x94000000 + (entry - (Boundary.Image.base + 4*187))/4,
+       0xf1000739,cond 189 101 1] ∧
+    ([86,87,89,90,91,92,97,98] : List Nat).map (fun i => Boundary.Image.caller[i]?) =
+      (List.range 8).map (fun c => some (mem false 31 31 (224+24*c+16))) ∧
+    Boundary.Image.caller[190]? = some (mem true 3 31 240) ∧
+    Boundary.Image.base + 4*188 = 0x100000fa8 := by decide +kernel
+
+theorem positions :
+    (blocks.map List.length).scanl Nat.add 0 = [0,7,52,64,75,97,122,127,135,140,143] ∧
+    fieldWords.all (fun e => words[e.1]? == some e.2) = true ∧
+    (List.range 8).map firstPC = [8,17,26,35,44,56,67,127] ∧
+    (List.range 8).map cold = [97,100,103,106,109,112,115,140] ∧
+    (List.range 8).all (fun c => (words.drop (firstPC c)).take 8 == group c) = true :=
+  by decide +kernel
+
+theorem exactness (code : List Nat) : accepts code = true ↔ code = words := by
+  simp only [accepts,beq_iff_eq,matched.1]
+
+theorem edits :
+    accepts (words.set 11 (cond 11 (cold 0) 1)) = false ∧
+    accepts (words.set 132 (words[13]!)) = false ∧
+    accepts (words.set 51 (mem false 8 19 (24*4+8))) = false ∧
+    accepts (words.set 75 (0x34000015 + disp 19 75 123 * 32)) = false ∧
+    accepts words.dropLast = false := by decide +kernel
+
+#print axioms matched
+#print axioms caller
+#print axioms positions
+#print axioms exactness
+#print axioms edits
+end NiuePay.A64.Deferred.Capture.Projection.Pusher.Code

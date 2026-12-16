@@ -8,8 +8,14 @@ import tempfile
 import arena_capture
 from get_allocation import require
 from linked_goals import prove_module
+import local_assign
+import local_assign_controls
+import local_branch_controls
+import local_lookup_capture
+import local_scope
 import plain_audit
 import provenance_capture
+import transfer_audit
 
 HERE = Path(__file__).resolve().parent
 MODULES = ("Arena", "ArenaBytes", "ArenaLifetime", "ArenaSnapshot", "ArenaPlan",
@@ -18,7 +24,27 @@ MODULES = ("Arena", "ArenaBytes", "ArenaLifetime", "ArenaSnapshot", "ArenaPlan",
            "ProvenanceBook", "ProvenanceSlab", "ProvenancePlan", "ProvenanceFresh",
            "ProvenanceHistory", "ProvenanceBinding", "ProvenanceObserved", "ProvenanceReads",
            "PlainEdit", "PlainLayout", "PlainMove", "PlainPreserve", "PlainPool", "PlainHistory",
-           "PlainPlan", "PlainTrace", "PlainAccess", "PlainUses", "PlainFresh", "PlainSchedule", "PlainReplay")
+           "PlainPlan", "PlainTrace", "PlainAccess", "PlainUses", "PlainFresh", "PlainSchedule",
+           "PlainReplay", "PlainDecision", "PlainSnapshot", "PlainOrigin",
+           "TransferPlan", "TransferBytes", "TransferBytesLayout", "TransferBytesChain",
+           "ReleaseSite", "TransferRange", "TransferTrace", "TransferImage", "TransferExecution",
+           "TransferFits", "TransferExpand", "TransferSequence", "TransferPhysical",
+           "TransferOrigin", "HeaderPlan", "HeaderGrow", "HeaderWords", "HeaderTrace",
+           "HeaderBinding", "HeaderDisjoint", "HeaderMerge", "HeaderPrefix", "HeaderExecution",
+           "HeaderSearch", "HeaderErase", "HeaderHandoff", "HeaderOrder",
+           "LocalPlan", "LocalLive", "LocalRoute", "LocalPorts", "LocalEdges", "LocalDrop",
+           "LocalKeyRoute", "LocalKeys", "LocalTrace", "LocalSaved", "LocalValues", "LocalReply",
+           "LocalIdentity", "LocalLatest", "LocalScope",
+           "LocalCode", "LocalAssign", "LocalBypass", "LocalFlags", "LocalControl", "LocalBranch", "LocalSelection",
+           "LocalBranchControls", "LocalInterleave", "LocalLookup", "LocalCaller",
+           "LocalCapacity", "LocalLimits", "LocalLookupPlan", "LocalCallTrace",
+           "LocalOperands", "LocalLimitOrder", "LocalPredicate", "LocalEvaluation",
+           "LocalPredicateOrder", "LocalTimeline", "LocalWindows", "LocalSwap", "LocalClock",
+           "LocalPhase", "LocalSequence", "LocalDecimal", "LocalFrame", "LocalWireBytes",
+           "LocalWireHex", "LocalWire", "LocalWireTransfer", "LocalWireLookup", "LocalWireReader",
+           "LocalWireShape", "LocalWireSharedShape", "LocalWireLookupShape", "LocalWireJoined",
+           "LocalArenaWire", "LocalArenaGroups", "LocalOwnerWire", "LocalSearchWire",
+           "LocalSearchRead", "LocalStreams", "LocalReplyWire", "LocalProcess", "LocalTransport")
 
 
 def events(group):
@@ -45,6 +71,42 @@ def sources(work):
     for name in MODULES:
         if name == "ArenaRecord":
             yield name, render(portable)
+        elif name in ("LocalAssign", "LocalBypass"):
+            template = (HERE / f"{name}.lean.inc").read_text(encoding="utf-8")
+            if name == "LocalAssign":
+                marker, paths = "@paths@", local_assign.project(work)
+            else:
+                marker, paths = "@edits@", local_assign_controls.controls(work)
+            require(template.count(marker) == 1, "review local assignment marker")
+            rows = "[\n    " + ",\n    ".join(map(repr, paths)) + "]"
+            yield name, template.replace(marker, rows)
+        elif name == "LocalBranch":
+            template = (HERE / "LocalBranch.lean.inc").read_text(encoding="utf-8")
+            require(template.count("@tree@") == 1, "review control tree marker")
+            _, tree = local_assign.explore(*local_scope.instrument(work))
+            yield name, template.replace("@tree@", tree)
+        elif name == "LocalBranchControls":
+            template = (HERE / "LocalBranchControls.lean.inc").read_text(encoding="utf-8")
+            require(template.count("@inverted@") == template.count("@wrong@") == 1, "review branch controls")
+            inverted, wrong = local_branch_controls.variants(work)
+            local_branch_controls.malformed(work)
+            yield name, template.replace("@inverted@", inverted).replace("@wrong@", wrong)
+        elif name == "LocalPredicate":
+            template = (HERE / "LocalPredicate.lean.inc").read_text(encoding="utf-8")
+            require(template.count("@caller@") == 1, "review caller predicate marker")
+            harness = (HERE / "table_cases.c").read_text(encoding="ascii")
+            local_lookup_capture.check_source(harness)
+            block = harness.split(local_lookup_capture.LEFT)[1].split(local_lookup_capture.RIGHT)[0]
+            tests = [s.strip().removeprefix("if ").removesuffix(" break;") for s in block.splitlines()
+                     if s.strip().startswith("if (") and s.endswith(") break;")]
+            require(len(tests) == 1, "expected one caller break")
+            yield name, template.replace("@caller@", json.dumps(tests[0]))
+        elif name == "LocalScope":
+            template = (HERE / "LocalScope.lean.inc").read_text(encoding="utf-8")
+            require(template.count("@scopes@") == 1, "review local scope marker")
+            pairs = local_scope.project(work)
+            rows = "\n".join(f"  | {site} => {parents}" for site, parents in pairs.items())
+            yield name, template.replace("@scopes@", rows)
         elif name == "ProvenanceReads":
             template = (HERE / f"{name}.lean.inc").read_text(encoding="utf-8")
             require(template.count("@reads@") == 1, "review provenance read marker")
@@ -133,6 +195,7 @@ def repeat(work, sanitize, env=None):
     if env is not None:
         check_raw(work, env, system, slab, sanitize)
     plain_audit.check(work, sanitize, env, raw_proof)
+    transfer_audit.check(work, sanitize, env, raw_proof, events)
 
 
 def check(work, env, sanitize):
@@ -144,6 +207,7 @@ def check(work, env, sanitize):
         print(f"{name} passed Lean and leanchecker.", flush=True)
     check_raw(work, env, system, slab, sanitize)
     plain_audit.check(work, sanitize, env, raw_proof)
+    transfer_audit.check(work, sanitize, env, raw_proof, events)
 
 
 if __name__ == "__main__":

@@ -5,16 +5,14 @@ from itertools import product
 from pathlib import Path
 import random
 import struct
-import subprocess
-import tempfile
 
 if __package__:
-    from .check import compile_driver
+    from .check import run_comparisons
     from .consensus import compact_frame
 else:
-    from check import compile_driver
+    from check import run_comparisons
     from consensus import compact_frame
-from libraries.studies.qualification import isolated_env, require
+from libraries.studies.qualification import require
 from report import inventory
 from writers.compare import crc64
 
@@ -136,6 +134,28 @@ def cases(peer):
         yield from credit()
 
 
+def comparisons(peer):
+    shared = {
+        "bech32_checksum::decode": 492, "bech32_checksum::digits": 84, "bech32_checksum::encode": 174,
+        "i105_account::sentinel": 13, "secp256k1::verify_prehash": 2, "sm2_verify::identity_hash": 1,
+        "sm2_verify::verify": 2, "sm3::digest": 14,
+    }
+    for module in ("secp256k1", "sm2_verify"):
+        shared[module + "::multiply_digit"] = 1
+        for op in ("ge", "integer", "mul", "plus", "sub"):
+            shared[module + "::" + op] = 128
+    if peer:
+        return shared | {
+            "credit_record::decode": 40, "credit_record::encode": 5, "profile_identity::insert": 14,
+            "receive_credit::decode": 82, "receive_credit::encode": 68,
+        }
+    return shared | {
+        "http_field::name_byte": 256, "http_field::normalize_name": 256, "http_field::value": 512,
+        "http_status::digits": 1001, "http_status::read": 1001, "httparse::chunk_size": 72,
+        "httparse::header_end": 685, "httparse::response": 338,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
@@ -145,12 +165,10 @@ def main():
     name, _, tree = inventory(source)
     require(name in ("iroha", "iroha_p2p"), "Expected a client or peer trial")
     print(f"Source tree {tree}", flush=True)
-    data = "\n".join(cases(name == "iroha_p2p")) + "\n"
-    with tempfile.TemporaryDirectory(prefix="shared-") as tmp:
-        work = Path(tmp).resolve()
-        driver = args.driver.resolve() if args.driver else compile_driver(work, "shared")
-        subprocess.run([driver, source / name, tree], cwd=work, input=data.encode(),
-                       env=isolated_env(work), check=True)
+    peer = name == "iroha_p2p"
+    data = "\n".join(cases(peer)) + "\n"
+    run_comparisons("shared", args.driver, source / name, tree, data.encode(), comparisons(peer),
+                    cases=(20, 68) if peer else (15, 48))
 
 
 if __name__ == "__main__":

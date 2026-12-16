@@ -49,6 +49,110 @@ impl Probe<'_> {
             .unwrap()
     }
 
+    // Cross-check CCM length fields against the standard big-endian byte
+    // conversion. A sentinel catches writes beyond a two- or six-byte field.
+    fn ccm_lengths(&mut self) {
+        for n in [
+            0,
+            1,
+            255,
+            256,
+            0xfefe,
+            0xfeff,
+            0xff00,
+            0xff01,
+            0xffff_ffff,
+            0x1_0000_0000,
+            0x0123_4567_89ab_cdef,
+            u64::MAX,
+        ] {
+            let mut prefix = [0x3c; 10];
+            let blank = bytes(&prefix);
+            let count = if n < 0xff00 {
+                prefix[..2].copy_from_slice(&(n as u16).to_be_bytes());
+                2
+            } else if n <= u32::MAX.into() {
+                prefix[..2].copy_from_slice(&[0xff, 0xfe]);
+                prefix[2..6].copy_from_slice(&(n as u32).to_be_bytes());
+                6
+            } else {
+                prefix[..2].fill(0xff);
+                prefix[2..].copy_from_slice(&n.to_be_bytes());
+                10
+            };
+            let out = self.mutate("sm4_ccm::aad_prefix", &[word(n), blank], size(count), 1);
+            assert_eq!(out, bytes(&prefix), "AAD length {n}");
+        }
+        // For every supported nonce, exercise the last representable
+        // payload and, when it fits a word, the first oversized payload.
+        for nonce in 7..=13 {
+            let last = usize::MAX >> (8 * (nonce - 7));
+            assert!(self.ccm(nonce, last, 16).is_some());
+            if let Some(next) = last.checked_add(1) {
+                assert!(self.ccm(nonce, next, 16).is_none());
+            }
+        }
+        for (nonce, tag) in [
+            (6, 16),
+            (14, 16),
+            (13, 0),
+            (13, 2),
+            (13, 5),
+            (13, 15),
+            (13, 17),
+            (13, 18),
+        ] {
+            assert!(self.ccm(nonce, 0, tag).is_none());
+        }
+        for tag in (4..=16).step_by(2) {
+            let cipher = self.ccm(13, 0, tag).expect("valid CCM parameters");
+            self.tags("sm4_ccm::verify_tag", Some(cipher), tag);
+        }
+        self.tags("sm4_gcm::verify_tag", None, 16);
+    }
+
+    fn ccm(&mut self, nonce: usize, length: usize, tag: usize) -> Option<Box<Value>> {
+        let args = [
+            bytes(&[0; 16]),
+            bytes(&[1; 13]),
+            size(nonce),
+            size(0),
+            size(length),
+            size(tag),
+        ];
+        let Value::Option(result) = self.call("sm4_ccm::start", &args, None).0 else {
+            panic!("CCM start returned a non-option");
+        };
+        result
+    }
+
+    fn tags(&mut self, name: &str, cipher: Option<Box<Value>>, width: usize) {
+        let full = *b"0123456789abcdef";
+        let mut wire = vec![0x55];
+        wire.extend_from_slice(&full[..width]);
+        wire.push(0xaa);
+        let mut verify = |wire: &[u8], offset: usize, expected| {
+            let mut args: Vec<_> = cipher.iter().map(|v| (**v).clone()).collect();
+            args.extend([bytes(&full), bytes(wire), size(offset)]);
+            self.call(name, &args, Some(Value::Bool(expected)));
+        };
+        verify(&wire, 1, true);
+        verify(&wire[..width + 1], 1, true);
+        verify(&wire[..width], 1, false);
+        verify(&wire, usize::MAX, false);
+        for pos in 1..=width {
+            for mask in [1, 0x80] {
+                wire[pos] ^= mask;
+                verify(&wire, 1, false);
+                wire[pos] ^= mask;
+            }
+        }
+        // Identical differences at both ends cancel in an XOR fold.
+        wire[1] ^= 0x80;
+        wire[width] ^= 0x80;
+        verify(&wire, 1, false);
+    }
+
     fn digest(&mut self, fields: &[&str]) {
         let [tag, rate, data, expected] = fields else {
             panic!("bad digest case")
@@ -365,6 +469,7 @@ fn vectors(vm: &Interpreter, peer: bool) {
         totals: Default::default(),
     };
     p.hex();
+    p.ccm_lengths();
     let mut tree = p.call("iroha_merkle::empty", &[], None).0;
     let mut counts = [0; 4];
     let mut keccak_rounds = BTreeMap::new();

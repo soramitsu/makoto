@@ -31,8 +31,8 @@ tests are three additional BLAKE2 loop invariants.
 | Dependency | Before | Trial | Open assertions | Previously open IDs replayed | Open IDs retired |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | BLS with SHA-2 | 838/898 | 1,035/1,042 | 7 | 37 | 16 |
-| Edwards | 222/259 | 444/452 | 8 | 12 | 17 |
-| BLAKE2 | 462/489 | 799/805 | 6 | 21 | 0 |
+| Edwards | 222/259 | 784/790 | 6 | 8 | 23 |
+| BLAKE2 | 462/489 | 872/877 | 5 | 20 | 2 |
 
 The runner checks every remaining assertion ID. It also checks for
 previously proved IDs that reopened. The specification functions
@@ -51,19 +51,22 @@ have separate source inventories and release gates.
   alternating 26- and 25-bit digits through wide accumulators. Splitting
   a full word before adding its carry avoids overflow. A recursive digit
   specification and two strict comparisons prove the original
-  `canonical_encoding_and_scalar_bounds` assertion. Three public
-  operations now have postconditions and paired examples. Eight assertions
-  about field, point, encoding and scalar test vectors remain open.
+  `canonical_encoding_and_scalar_bounds` assertion. All six public
+  operations have contracts and paired examples. The bit and column
+  recurrences also prove the full-width reduction and the multiply-add
+  boundary assertion. Six field, point and encoding assertions remain open.
 * [BLAKE2](../patches/blake2-ec88ab5c-proofs.patch) specifies both
   compression functions, the exact digest of each accepted input or
-  prefix, and finalization of a given streaming state. Six assertions
+  prefix, and finalization of a given streaming state. An update that fits
+  in an empty or partially filled block now specifies every state word.
+  This proves the split personalized 512-bit digest. Five assertions
   about streams at forks, range splits and block joins remain open.
 
 ## Execution and isolated releases
 
 The separate runtime probes execute all 24 test bodies with their original
 assertion expressions as Boolean checks. Passing these checks supplies
-finite examples only. It leaves all 21 open proof obligations in the three
+finite examples only. It leaves all 18 open proof obligations in the three
 linked inventories above.
 
 * The [BLS probe](bls_runtime.py) evaluates 12 conditions across seven
@@ -77,7 +80,7 @@ linked inventories above.
   verification and private arithmetic.
 * The [Edwards binary](edwards/README.md) evaluates nine conditions in
   seven tests. It compares 2,550 arithmetic outputs to Python integers
-  and checks 100 known predicate pairs. The optional Rust executable
+  and checks 102 encoding boundaries and 100 known predicate pairs. The optional Rust executable
   supplies all 255 predicate pairs. No Edwards library release is claimed.
 * The [BLAKE2 probe](blake2/runtime.py) checks 27 assertion sites across
   ten tests and verifies their 946 individual visits. A separate
@@ -89,7 +92,7 @@ For each isolated release the runner requires the same cases in the
 interpreter and native runs, exact correspondence of the ordered coverage
 and Ofuda inventories, an empty assumption and capability ledger, independent
 verification and a byte-identical locked rebuild. These are local,
-unreviewed S0 releases. The controls check six BLS, six Edwards and eight
+unreviewed S0 releases. The controls check six BLS, thirteen Edwards and ten
 BLAKE2 source edits with exact diagnostic and obligation inventories.
 Edwards controls run through the full 0.2 consumer. The [evidence
 controls](evidence.py) zero a witness branch in each release and recompute
@@ -104,19 +107,28 @@ From the workspace root, run this separate maintainer check.
 set -eu
 work=$(mktemp -d)
 cp libraries/studies/host-callers/fields/FieldDigits.lean "$work/"
+cp libraries/studies/host-callers/fields/Scalar.lean "$work/"
 cd formal/lean
 toolchain=$(lean --print-prefix)
 cd "$work"
-export LEAN_PATH="$PWD"
+export LEAN_PATH="$PWD" PATH="$toolchain/bin:$PATH"
 "$toolchain/bin/lean" -DwarningAsError=true -o FieldDigits.olean FieldDigits.lean
 "$toolchain/bin/leanchecker" FieldDigits
+"$toolchain/bin/lean" -DwarningAsError=true -o Scalar.olean Scalar.lean
+"$toolchain/bin/leanchecker" Scalar
 ```
 
 [FieldDigits.lean](FieldDigits.lean) models the BLS multiply-add, borrow
 and Montgomery low-digit cancellation. For Edwards it relates the carry
 pass to a mixed-radix integer, accounts for both folds by 19 and the
 final conditional subtraction, and checks convolution offsets and a
-bound on ten weighted products for normalized inputs. It also bounds a
-byte-wise scalar multiply-add. The model assumes the stated widths and
-equations. It does not derive them from Core, prove the complete
-cryptographic algorithms or qualify machine-code timing.
+bound on ten weighted products for normalized inputs. [Scalar.lean](Scalar.lean)
+proves reduction modulo the group order by induction over packed
+word differences and the input bits. For three 32-byte lists it proves
+the exact multiply-add result modulo the order and a zero final carry.
+`fold_bytes` derives the middle-byte sum bound and proves that the sum
+is 7,650 exactly when all 30 middle bytes are full. The final reduction
+of y therefore preserves the sign bit for every 32-byte encoding.
+Both models assume the stated widths and digit equations. The connection
+to Core, the complete cryptographic algorithms and machine-code timing
+remain outside these checks.

@@ -1,4 +1,4 @@
-"""Check committee bitmaps, global roster encodings and compact certificates in a host trial."""
+"""Check committee bitmaps, rosters, QC and timeout shapes, and compact certificates in a host trial."""
 import argparse
 import hashlib
 import re
@@ -126,9 +126,11 @@ def boundary_cases():
 def check_transcript(output):
     """Require the full committee suite even when using a prebuilt driver."""
     expected = [
-        r"10 tests, 54 examples and [1-9][0-9]* checks held",
+        r"10 tests, 58 examples and [1-9][0-9]* checks held",
         r"sumeragi::exact_signers_prefix matched 2275 cases \(99 accepted, [1-9][0-9]* checks held\)",
         r"sumeragi::global_authority_prefix matched 261 cases \(10 accepted, [1-9][0-9]* checks held\)",
+        r"sumeragi::qc_shape matched 615 cases \(21 accepted, [1-9][0-9]* checks held\)",
+        r"sumeragi::timeout_shape matched 1131 cases \(100 accepted, [1-9][0-9]* checks held\)",
         r"qc_wire::decode matched 354 cases \(8 accepted, [1-9][0-9]* checks held\)",
         r"epoch_boundary::authenticated_body matched 55 cases \(6 accepted, [1-9][0-9]* checks held\)",
         r"Matched 24 vote digests and rejected 10 malformed frames \([1-9][0-9]* checks held\)",

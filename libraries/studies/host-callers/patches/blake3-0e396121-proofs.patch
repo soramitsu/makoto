@@ -1,8 +1,8 @@
 diff --git a/src/blake3.mkt b/src/blake3.mkt
-index 1c52210..6ff543d 100644
+index 1c52210..e512f7a 100644
 --- a/src/blake3.mkt
 +++ b/src/blake3.mkt
-@@ -1,21 +1,12 @@
+@@ -1,34 +1,55 @@
 -fn iv() -> [u32; 8] {
 -    [
 -        0x6a09e667u32,
@@ -19,36 +19,124 @@ index 1c52210..6ff543d 100644
 -fn r(x: u32, n: u32) -> u32 {
 +fn r(x: u32, n: u32) -> u32
 +    requires 0 < n < 32
++    ensures result == rotate(x, n)
 +{
      (x >> n) | (x <<% (32 - n))
  }
 
 -fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
-+fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32)
-+    requires a < 16 && b < 16 && c < 16 && d < 16
+-    v[a] = v[a] +% v[b] +% x;
+-    v[d] = r(v[d] ^ v[a], 16);
+-    v[c] = v[c] +% v[d];
+-    v[b] = r(v[b] ^ v[c], 12);
+-    v[a] = v[a] +% v[b] +% y;
+-    v[d] = r(v[d] ^ v[a], 8);
+-    v[c] = v[c] +% v[d];
+-    v[b] = r(v[b] ^ v[c], 7);
++fn permute(initial: [u32; 16], m: &[u32; 16]) -> [u32; 16]
++    ensures result == mixes(initial, m, 56)
 +{
-     v[a] = v[a] +% v[b] +% x;
-     v[d] = r(v[d] ^ v[a], 16);
-     v[c] = v[c] +% v[d];
-@@ -27,7 +18,7 @@ fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32
++    let mut v = initial;
++    let schedule = SCHEDULE;
++    let mut i: usize = 0;
++    while i < 56
++        invariant i <= 56
++        invariant v == mixes(initial, m, i as int)
++        decreases 56 - i
++    {
++        let step = (i / 4) % 2;
++        let ai = i % 4;
++        let bi = 4 + (ai + step) % 4;
++        let ci = 8 + (ai + 2 * step) % 4;
++        let di = 12 + (ai + 3 * step) % 4;
++        let p = i * 2;
++        let x = m[schedule[p] as usize];
++        let y = m[schedule[p + 1] as usize];
++        let mut a = v[ai];
++        let mut b = v[bi];
++        let mut c = v[ci];
++        let mut d = v[di];
++        a = a +% b +% x;
++        d = r(d ^ a, 16);
++        c = c +% d;
++        b = r(b ^ c, 12);
++        a = a +% b +% y;
++        d = r(d ^ a, 8);
++        c = c +% d;
++        b = r(b ^ c, 7);
++        v[ai] = a;
++        v[bi] = b;
++        v[ci] = c;
++        v[di] = d;
++        i += 1;
++    }
++    v
  }
 
- fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: u32) -> [u32; 16] {
+-fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: u32) -> [u32; 16] {
 -    let base = iv();
+-    let mut v = [
++fn initialize(cv: [u32; 8], counter: u64, length: usize, flags: u32) -> [u32; 16]
++    ensures result == seeded(cv, counter, length, flags)
++{
 +    let base = IV;
-     let mut v = [
++    [
          cv[0],
          cv[1],
-@@ -43,7 +34,7 @@ fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags:
+         cv[2],
+@@ -43,42 +64,16 @@ fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags:
          base[3],
          (counter & 0xffffffff) as u32,
          (counter >> 32) as u32,
 -        length as u32,
 +        (length & 0xffffffff) as u32,
          flags,
-     ];
-     let mut m = block;
-@@ -99,7 +90,10 @@ fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags:
+-    ];
+-    let mut m = block;
+-    let mut round: usize = 0;
+-    while round < 7
+-        decreases 7 - round
+-    {
+-        mix(&mut v, 0, 4, 8, 12, m[0], m[1]);
+-        mix(&mut v, 1, 5, 9, 13, m[2], m[3]);
+-        mix(&mut v, 2, 6, 10, 14, m[4], m[5]);
+-        mix(&mut v, 3, 7, 11, 15, m[6], m[7]);
+-        mix(&mut v, 0, 5, 10, 15, m[8], m[9]);
+-        mix(&mut v, 1, 6, 11, 12, m[10], m[11]);
+-        mix(&mut v, 2, 7, 8, 13, m[12], m[13]);
+-        mix(&mut v, 3, 4, 9, 14, m[14], m[15]);
+-        m = [
+-            m[2],
+-            m[6],
+-            m[3],
+-            m[10],
+-            m[7],
+-            m[0],
+-            m[4],
+-            m[13],
+-            m[1],
+-            m[11],
+-            m[12],
+-            m[5],
+-            m[9],
+-            m[14],
+-            m[15],
+-            m[8],
+-        ];
+-        round += 1;
+-    }
++    ]
++}
++
++fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: u32) -> [u32; 16]
++    ensures result == compressed(cv, block, counter, length, flags)
++{
++    let seed = initialize(cv, counter, length, flags);
++    let v = permute(seed, &block);
+     [
+         v[0] ^ v[8],
+         v[1] ^ v[9],
+@@ -99,7 +94,11 @@ fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags:
      ]
  }
 
@@ -56,31 +144,67 @@ index 1c52210..6ff543d 100644
 +fn start_mode(key: [u32; 8], flags: u32) -> Stream
 +    ensures result.used == 0 && result.blocks == 0 && result.chunk == 0 && result.depth == 0
 +    ensures result.key == key && result.cv == key && result.flags == flags
++    ensures result.block == [0u32; 16] && result.stack == [0u32; 432]
 +{
      Stream {
          key: key,
          flags: flags,
-@@ -114,7 +108,7 @@ fn start_mode(key: [u32; 8], flags: u32) -> Stream {
+@@ -114,24 +113,19 @@ fn start_mode(key: [u32; 8], flags: u32) -> Stream {
  }
 
  pub fn start() -> Stream {
 -    start_mode(iv(), 0)
+-}
+-
+-#[derive(Copy)]
+-struct Output {
+-    cv: [u32; 8],
+-    block: [u32; 16],
+-    length: usize,
+-    flags: u32,
+-    counter: u64,
 +    start_mode(IV, 0)
  }
 
- #[derive(Copy)]
-@@ -164,7 +158,9 @@ fn parent(s: &Stream, left: [u32; 8], right: [u32; 8]) -> Output {
+-fn chaining(o: &Output) -> [u32; 8] {
++fn chaining(o: &Output) -> [u32; 8]
++    ensures result == chaining_value(o)
++{
+     let w = compress(o.cv, o.block, o.counter, o.length, o.flags);
+     [w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]
+ }
+
+-fn chunk_output(s: &Stream, flags: u32) -> Output {
++fn chunk_output(s: &Stream, flags: u32) -> Output
++    ensures result == leaf_output(s, flags)
++{
+     let first: u32 = if s.blocks == 0 { 1 } else { 0 };
+     Output {
+         cv: s.cv,
+@@ -142,7 +136,9 @@ fn chunk_output(s: &Stream, flags: u32) -> Output {
+     }
+ }
+
+-fn parent(s: &Stream, left: [u32; 8], right: [u32; 8]) -> Output {
++fn parent(s: &Stream, left: [u32; 8], right: [u32; 8]) -> Output
++    ensures result == branch_output(s, left, right)
++{
+     let block = [
+         left[0],
+         left[1],
+@@ -164,7 +160,10 @@ fn parent(s: &Stream, left: [u32; 8], right: [u32; 8]) -> Output {
      Output { cv: s.key, block: block, length: 64, counter: 0, flags: s.flags | 4 }
  }
 
 -fn stack_cv(s: &Stream, index: usize) -> [u32; 8] {
 +fn stack_cv(s: &Stream, index: usize) -> [u32; 8]
 +    requires index < 54
++    ensures result == stacked(s, index as int)
 +{
      let at = index * 8;
      [
          s.stack[at],
-@@ -178,35 +174,72 @@ fn stack_cv(s: &Stream, index: usize) -> [u32; 8] {
+@@ -178,35 +177,72 @@ fn stack_cv(s: &Stream, index: usize) -> [u32; 8] {
      ]
  }
 
@@ -177,29 +301,146 @@ index 1c52210..6ff543d 100644
          } else {
              let block = chunk_output(&state, 0);
              state.cv = chaining(&block);
-@@ -223,9 +256,10 @@ pub fn push(state: &mut Stream, byte: u8) -> bool {
+@@ -222,46 +258,133 @@ pub fn push(state: &mut Stream, byte: u8) -> bool {
+     true
  }
 
- fn root(state: &Stream) -> Output {
+-fn root(state: &Stream) -> Output {
 -    let mut i = state.depth;
-+    let mut i = if state.depth <= 54 { state.depth } else { 54usize };
-     let mut node = chunk_output(&state, 2);
-     while i > 0
-+        invariant i <= 54
-         decreases i
+-    let mut node = chunk_output(&state, 2);
+-    while i > 0
+-        decreases i
++fn fold_stack(state: &Stream, depth: usize) -> [u32; 8]
++    requires 1 <= depth <= 54
++    ensures result == ancestors(state, depth as int, depth as int - 1)
++{
++    let leaf = chunk_output(&state, 2);
++    let mut cv = chaining(&leaf);
++    let mut n: usize = 0;
++    while n < depth - 1
++        invariant n < depth
++        invariant cv == ancestors(state, depth as int, n as int)
++        decreases depth - n
++    {
++        n += 1;
++        let branch = parent(&state, stack_cv(&state, depth - n), cv);
++        cv = chaining(&branch);
++    }
++    cv
++}
++
++fn root_from(state: &Stream, child: [u32; 8]) -> Output
++    ensures result == root_node(state, child)
++{
++    if state.depth == 0 {
++        return chunk_output(&state, 2);
++    }
++    parent(&state, stack_cv(&state, 0), child)
++}
++
++fn root(state: &Stream) -> Output
++    ensures result == root_node(state, right_child(state))
++{
++    let depth = if state.depth <= 54 { state.depth } else { 54usize };
++    let child = if depth == 0 { state.cv } else { fold_stack(&state, depth) };
++    root_from(&state, child)
++}
++
++fn output_block(node: &Output, counter: u64) -> [u32; 16]
++    ensures result == output_words(node, counter)
++{
++    compress(node.cv, node.block, counter, node.length, node.flags | 8)
++}
++
++fn output_byte(node: &Output, words: &[u32; 16], start: usize, at: usize) -> u8
++    requires start % 64 == 0 && start <= at < start + 64
++    requires words == output_words(node, (start / 64) as% u64)
++    ensures result == xof_byte(node, at as int)
++    ensures result == block_byte(words, at as int)
++{
++    proof { assert at / 64 == start / 64; }
++    let j = at % 64;
++    (words[j / 4] >> (((j % 4) * 8) as u32)) as% u8
++}
++
++fn write_block(node: &Output, out: &mut [u8], start: usize, counter: usize) -> usize
++    requires start == 64 * counter && start < out.len()
++    ensures start < result <= out.len()
++    ensures result == out.len() || result == start + 64
++    ensures forall |j in 0..start| out[j] == old(out)[j]
++    ensures forall |j in start..result| out[j] == xof_byte(node, j)
++    ensures forall |k in 0..counter| output_matches(node, old(out), k) ==> output_matches(node, out, k)
++    ensures output_matches(node, out, counter as int)
++    ensures result <= 64 * (counter + 1)
++{
++    proof {
++        assert start % 64 == 0;
++        assert start / 64 == counter;
++    }
++    let words = output_block(&node, counter as% u64);
++    let mut at = start;
++    while at - start < 64 && at < out.len()
++        invariant start <= at <= out.len()
++        invariant at - start <= 64
++        invariant forall |j in 0..start| out[j] == old(out)[j]
++        invariant forall |j in start..at| out[j] == xof_byte(node, j)
++        invariant forall |j in start..at| out[j] == block_byte(words, j)
++        decreases out.len() - at
      {
-         i -= 1;
-@@ -242,7 +276,9 @@ pub fn finish_xof(state: &Stream, out: &mut [u8]) {
+-        i -= 1;
+-        node = parent(&state, stack_cv(&state, i), chaining(&node));
++        out[at] = output_byte(&node, &words, start, at);
++        at += 1;
++    }
++    proof {
++        assert forall |j in start..start + 64| j < out.len() ==> out[j] == block_byte(words, j);
+     }
+-    node
++    at
+ }
+
+ pub fn finish_xof(state: &Stream, out: &mut [u8]) {
+     let node = root(&state);
+     let mut at: usize = 0;
++    let mut counter: usize = 0;
+     while at < out.len()
++        invariant at <= out.len()
++        invariant at == out.len() || at == counter * 64
++        invariant at <= 64 * counter
++        invariant forall |j in 0..at| j < 64 ==> out[j] == xof_byte(node, j)
++        invariant forall |j in 0..at| 64 <= j < 128 ==> out[j] == xof_byte(node, j)
++        invariant forall |k in 0..counter| output_matches(node, out, k)
+         decreases out.len() - at
      {
-         let w = compress(node.cv, node.block, (at / 64) as u64, node.length, node.flags | 8);
-         let mut i: usize = 0;
-+        let start = at;
-         while i < 64 && at < out.len()
-+            invariant at as int == start as int + i as int
-             decreases 64 - i
-         {
-             out[at] = ((w[i / 4] >> (((i % 4) * 8) as u32)) & 255) as u8;
-@@ -259,9 +295,12 @@ pub fn finish(state: &Stream) -> [u8; 32] {
+-        let w = compress(node.cv, node.block, (at / 64) as u64, node.length, node.flags | 8);
+-        let mut i: usize = 0;
+-        while i < 64 && at < out.len()
+-            decreases 64 - i
+-        {
+-            out[at] = ((w[i / 4] >> (((i % 4) * 8) as u32)) & 255) as u8;
+-            at += 1;
+-            i += 1;
+-        }
++        at = write_block(&node, &mut out, at, counter);
++        counter += 1;
+     }
+ }
+
+ pub fn finish(state: &Stream) -> [u8; 32] {
++    let node = root(&state);
++    let w = output_block(&node, 0);
+     let mut out = [0u8; 32];
+-    finish_xof(&state, &mut out);
++    let mut i: usize = 0;
++    while i < 32
++        invariant i <= 32
++        invariant out == digest_bytes(w, i as int)
++        decreases 32 - i
++    {
++        out[i] = (w[i / 4] >> (((i % 4) * 8) as u32)) as% u8;
++        i += 1;
++    }
+     out
  }
 
  pub fn start_derive(context: &[u8]) -> Stream {
@@ -213,6 +454,28 @@ index 1c52210..6ff543d 100644
          decreases context.len() - i
      {
          let ok = push(&mut s, context[i]);
+@@ -280,6 +403,11 @@ pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]> {
+     let mut s = start();
+     let mut i: usize = 0;
+     while i < used
++        invariant i <= used
++        invariant i == 0 ==> s == EMPTY
++        invariant s.chunk as int * 1024 + s.blocks as int * 64 + s.used as int == i as int
++        invariant s.used <= 64 && s.blocks <= 15 && s.depth <= 54
++        invariant s.depth == ones(s.chunk as int)
+         decreases used - i
+     {
+         let ok = push(&mut s, data[i]);
+@@ -745,6 +873,9 @@ fn rust_derive_key_and_extended_output_for_empty_and_tree_inputs() {
+         ]);
+     let mut i: usize = 0;
+     while i < 3073
++        invariant state.chunk as int * 1024 + state.blocks as int * 64 + state.used as int == i as int
++        invariant state.used <= 64 && state.blocks <= 15 && state.depth <= 54
++        invariant state.depth == ones(state.chunk as int)
+         decreases 3073 - i
+     {
+         let ok = push(&mut state, (i % 251) as u8);
 diff --git a/src/blake3.proof.mkt b/src/blake3.proof.mkt
 new file mode 100644
 index 0000000..733462c
@@ -269,15 +532,17 @@ index 0000000..733462c
 +    }
 +}
 diff --git a/src/blake3.spec.mkt b/src/blake3.spec.mkt
-index 1460772..78dcb0d 100644
+index 1460772..34b5978 100644
 --- a/src/blake3.spec.mkt
 +++ b/src/blake3.spec.mkt
-@@ -13,12 +13,74 @@ pub struct Stream {
+@@ -13,12 +13,292 @@ pub struct Stream {
      depth: usize,
  }
 
 -pub fn start() -> Stream;
 -pub fn push(state: &mut Stream, byte: u8) -> bool;
+-pub fn finish(state: &Stream) -> [u8; 32];
+-pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]>;
 +const IV: [u32; 8] = [
 +    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
 +    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -294,9 +559,201 @@ index 1460772..78dcb0d 100644
 +{
 +    if width > 0 { 2 * capacity(width - 1) } else { 1 }
 +}
++
++#[derive(Copy)]
++struct Output {
++    cv: [u32; 8],
++    block: [u32; 16],
++    length: usize,
++    flags: u32,
++    counter: u64,
++}
++
++// The seven message schedules start at the identity. Each subsequent row
++// permutes the preceding row by the second row's sixteen indices.
++const SCHEDULE: [u8; 112] = [
++    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
++    2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8,
++    3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1,
++    10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6,
++    12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4,
++    9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7,
++    11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13,
++];
++
++spec fn seeded(cv: [u32; 8], counter: u64, length: usize, flags: u32) -> [u32; 16] {
++    [
++        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
++        IV[0], IV[1], IV[2], IV[3],
++        (counter & 0xffffffff) as u32, (counter >> 32) as u32,
++        (length & 0xffffffff) as u32, flags,
++    ]
++}
++
++spec fn rotate(x: u32, k: u32) -> u32
++    requires 0 < k < 32
++{
++    (x >> k) | (x <<% (32u32 -% k))
++}
++
++// Each round mixes four columns then four diagonals. SCHEDULE selects two
++// message words for each mix.
++spec fn mixes(initial: [u32; 16], m: [u32; 16], n: int) -> [u32; 16]
++    requires 0 <= n <= 56
++    decreases n
++{
++    if n == 0 {
++        initial
++    } else {
++        let v = mixes(initial, m, n - 1);
++        let step = ((n - 1) / 4) % 2;
++        let ai = (n - 1) % 4;
++        let bi = 4 + (ai + step) % 4;
++        let ci = 8 + (ai + 2 * step) % 4;
++        let di = 12 + (ai + 3 * step) % 4;
++        let p = (n - 1) * 2;
++        let x = m[SCHEDULE[p] as int];
++        let y = m[SCHEDULE[p + 1] as int];
++        let a0 = v[ai] +% v[bi] +% x;
++        let d0 = rotate(v[di] ^ a0, 16);
++        let c0 = v[ci] +% d0;
++        let b0 = rotate(v[bi] ^ c0, 12);
++        let a = a0 +% b0 +% y;
++        let d = rotate(d0 ^ a, 8);
++        let c = c0 +% d;
++        let b = rotate(b0 ^ c, 7);
++        v.update(ai, a).update(bi, b).update(ci, c).update(di, d)
++    }
++}
++
++spec fn compressed(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: u32) -> [u32; 16] {
++    let v = mixes(seeded(cv, counter, length, flags), block, 56);
++    [
++        v[0] ^ v[8], v[1] ^ v[9], v[2] ^ v[10], v[3] ^ v[11],
++        v[4] ^ v[12], v[5] ^ v[13], v[6] ^ v[14], v[7] ^ v[15],
++        v[8] ^ cv[0], v[9] ^ cv[1], v[10] ^ cv[2], v[11] ^ cv[3],
++        v[12] ^ cv[4], v[13] ^ cv[5], v[14] ^ cv[6], v[15] ^ cv[7],
++    ]
++}
++
++spec fn chaining_value(o: Output) -> [u32; 8] {
++    let w = compressed(o.cv, o.block, o.counter, o.length, o.flags);
++    [w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]
++}
++
++spec fn leaf_output(s: Stream, flags: u32) -> Output {
++    let first: u32 = if s.blocks == 0 { 1 } else { 0 };
++    Output {
++        cv: s.cv, block: s.block, length: s.used, counter: s.chunk, flags: s.flags | first | flags,
++    }
++}
++
++spec fn branch_output(s: Stream, left: [u32; 8], right: [u32; 8]) -> Output {
++    let block = [
++        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
++        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
++    ];
++    Output { cv: s.key, block: block, length: 64, counter: 0, flags: s.flags | 4 }
++}
++
++spec fn stacked(s: Stream, index: int) -> [u32; 8]
++    requires 0 <= index < 54
++{
++    let at = index * 8;
++    [
++        s.stack[at], s.stack[at + 1], s.stack[at + 2], s.stack[at + 3],
++        s.stack[at + 4], s.stack[at + 5], s.stack[at + 6], s.stack[at + 7],
++    ]
++}
++
++spec fn levels(s: Stream) -> int {
++    if s.depth <= 54 { s.depth as int } else { 54 }
++}
++
++// The pending chunk is the rightmost child. Fold each left sibling into
++// it, starting at the top of the stack. The final node retains its block.
++spec fn ancestors(s: Stream, depth: int, n: int) -> [u32; 8]
++    requires 0 <= n <= depth <= 54
++    decreases n
++{
++    if n == 0 {
++        chaining_value(leaf_output(s, 2))
++    } else {
++        let child = ancestors(s, depth, n - 1);
++        chaining_value(branch_output(s, stacked(s, depth - n), child))
++    }
++}
++
++spec fn right_child(s: Stream) -> [u32; 8] {
++    if s.depth == 0 { s.cv } else { ancestors(s, levels(s), levels(s) - 1) }
++}
++
++spec fn root_node(s: Stream, child: [u32; 8]) -> Output {
++    let flat = s.depth == 0;
++    let first: u32 = if s.blocks == 0 { 1 } else { 0 };
++    let block = [
++        s.stack[0], s.stack[1], s.stack[2], s.stack[3],
++        s.stack[4], s.stack[5], s.stack[6], s.stack[7],
++        child[0], child[1], child[2], child[3], child[4], child[5], child[6], child[7],
++    ];
++    Output {
++        cv: if flat { s.cv } else { s.key },
++        block: if flat { s.block } else { block },
++        length: if flat { s.used } else { 64 },
++        flags: if flat { s.flags | first | 2 } else { s.flags | 4 },
++        counter: if flat { s.chunk } else { 0 },
++    }
++}
++
++spec fn output_words(o: Output, counter: u64) -> [u32; 16] {
++    compressed(o.cv, o.block, counter, o.length, o.flags | 8)
++}
++
++spec fn octet(words: [u32; 16], i: int) -> u8
++    requires 0 <= i < 64
++{
++    (words[i / 4] >> (((i % 4) * 8) as u32)) as% u8
++}
++
++spec fn block_byte(words: [u32; 16], at: int) -> u8 {
++    octet(words, at % 64)
++}
++
++spec fn xof_byte(o: Output, i: int) -> u8
++    requires i >= 0
++{
++    octet(output_words(o, (i / 64) as% u64), i % 64)
++}
++
++// Evaluate the compression once per group of 64 bytes, including the
++// final partial group. Only bytes inside the destination are constrained.
++spec fn output_matches(o: Output, bytes: Seq<u8>, block: int) -> bool
++    requires block >= 0
++{
++    let start = 64 * block;
++    let words = output_words(o, block as% u64);
++    forall |i in start..start + 64| i < bytes.len() ==> bytes[i] == block_byte(words, i)
++}
++
++spec fn digest_bytes(words: [u32; 16], n: int) -> [u8; 32]
++    requires 0 <= n <= 32
++    decreases n
++{
++    if n == 0 {
++        [0u8; 32]
++    } else {
++        digest_bytes(words, n - 1).update(n - 1, octet(words, n - 1))
++    }
++}
++
++spec fn digest(s: Stream) -> [u8; 32] {
++    digest_bytes(output_words(root_node(s, right_child(s)), 0), 32)
++}
++
 +pub fn start() -> Stream
 +    ensures result.used == 0 && result.blocks == 0 && result.chunk == 0 && result.depth == 0
-+    ensures result.flags == 0 && result.key == IV && result.cv == IV;
++    ensures result.flags == 0 && result.key == IV && result.cv == IV
++    ensures result == EMPTY;
 +/// The pending block and chunk counters advance by one byte on success.
 +/// Refuse exhausted counters and invalid stack accesses atomically.
 +pub fn push(state: &mut Stream, byte: u8) -> bool
@@ -309,19 +766,37 @@ index 1460772..78dcb0d 100644
 +        && old(state).depth <= 54 && old(state).used <= 64 && old(state).blocks <= 15 ==> result
 +    ensures old(state).used <= 64 && old(state).blocks <= 15
 +        && (old(state).used < 64 || old(state).blocks < 15) && old(state).chunk <= 18014398509481983 && old(state).depth <= 54 ==> result;
- pub fn finish(state: &Stream) -> [u8; 32];
--pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]>;
++pub fn finish(state: &Stream) -> [u8; 32]
++    ensures result == digest(state);
 +/// A prefix extending past the input always fails.
 +pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]>
-+    ensures used > data.len() ==> result == None;
++    ensures used > data.len() ==> result == None
++    ensures used == 0 ==> result == Some(digest(EMPTY))
++    ensures used <= data.len() ==> result != None;
 
  /// Start derive-key material hashing using the exact UTF-8 context bytes.
 -pub fn start_derive(context: &[u8]) -> Stream;
+-/// Write the extended output prefix into out. Does not consume the stream.
+-pub fn finish_xof(state: &Stream, out: &mut [u8]);
 +pub fn start_derive(context: &[u8]) -> Stream
 +    ensures result.used == 0 && result.blocks == 0 && result.chunk == 0 && result.depth == 0
 +    ensures result.flags == 64 && result.key == result.cv;
- /// Write the extended output prefix into out. Does not consume the stream.
- pub fn finish_xof(state: &Stream, out: &mut [u8]);
++/// Write the extended output prefix without consuming the stream.
++/// The first clause covers every block, including a partial last block.
++/// The remaining clauses expose the first two blocks byte by byte.
++pub fn finish_xof(state: &Stream, out: &mut [u8])
++    ensures ({
++        let node = root_node(state, right_child(state));
++        forall |k in 0..out.len()| k * 64 < out.len() ==> output_matches(node, out, k)
++    })
++    ensures ({
++        let node = root_node(state, right_child(state));
++        forall |j in 0..out.len()| j < 64 ==> out[j] == xof_byte(node, j)
++    })
++    ensures ({
++        let node = root_node(state, right_child(state));
++        forall |j in 0..out.len()| 64 <= j < 128 ==> out[j] == xof_byte(node, j)
++    });
 +
 +// Unkeyed and context-separated initial states. The key words are
 +// little-endian limbs of the BLAKE3 derive-key context digest for "".
@@ -351,3 +826,12 @@ index 1460772..78dcb0d 100644
 +    0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
 +]);
 +example hash(b"abc", 4) != Some([0u8; 32]);
++
++// Empty BLAKE3 digest and the XOF bytes on either side of a word boundary.
++example finish(EMPTY) == [
++    0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
++    0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
++];
++example finish(EMPTY) != [0u8; 32];
++example finish_xof(EMPTY, [0u8; 5] => [0xaf, 0x13, 0x49, 0xb9, 0xf5]);
++example finish_xof(EMPTY, [0u8; 5] => [0xaf, 0x13, 0x49, 0xb9, 0]) != ();

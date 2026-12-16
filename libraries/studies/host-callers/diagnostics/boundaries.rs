@@ -241,6 +241,92 @@ impl Probe<'_> {
         }
     }
 
+    fn world_window(&mut self, fields: &[&str]) {
+        let [data, start, end, joins, frame] = fields else {
+            panic!("bad World window")
+        };
+        let data = hex(data);
+        let (start, end) = (start.parse().unwrap(), end.parse().unwrap());
+        let frame = hex(frame);
+        let span = self.span(start, end);
+        let valid = start <= end && end <= data.len();
+        assert_eq!(valid, !frame.is_empty());
+        let capacities = if valid {
+            assert_eq!(&frame[40..], &data[start..end]);
+            vec![frame.len() - 1, frame.len(), frame.len() + 3]
+        } else {
+            // The output would hold any valid window of this carrier.
+            vec![40 + data.len() + 3]
+        };
+        for capacity in capacities {
+            let mut expected = vec![0xa5; capacity];
+            // A missed write must be visible even when the correct octet is 0xa5.
+            for (dst, src) in expected.iter_mut().zip(&frame) {
+                *dst = !src;
+            }
+            let out = bytes(&expected);
+            let result = if valid && capacity >= frame.len() {
+                expected[..frame.len()].copy_from_slice(&frame);
+                some(size(frame.len()))
+            } else {
+                Value::Option(None)
+            };
+            let want = bytes(&expected);
+            let actual = self.mutate(
+                "resource_names::frame_world",
+                &[bytes(&data), span.clone(), out.clone()],
+                result.clone(),
+                2,
+            );
+            assert_eq!(actual, want, "World {start}..{end}, capacity {capacity}");
+            for join in joins.split(',').map(|x| x.parse::<usize>().unwrap()) {
+                let mut first = data[..join].to_vec();
+                // The first buffer has spare bytes excluded by the logical join.
+                first.extend([0xfe, 0xfd]);
+                let actual = self.mutate(
+                    "resource_names::frame_world_split",
+                    &[
+                        bytes(&first),
+                        bytes(&data[join..]),
+                        size(join),
+                        span.clone(),
+                        out.clone(),
+                    ],
+                    result.clone(),
+                    4,
+                );
+                assert_eq!(
+                    actual, want,
+                    "World {start}..{end}, join {join}, capacity {capacity}"
+                );
+            }
+        }
+    }
+
+    fn malformed_joins(&mut self) {
+        let first = b"abc";
+        let tail = b"def";
+        let out = bytes(&[0xa5; 48]);
+        for join in [first.len() + 1, usize::MAX] {
+            // Even an empty span or one entirely before the join must be refused.
+            for (start, end) in [(0, 0), (1, 3), (0, 5)] {
+                let actual = self.mutate(
+                    "resource_names::frame_world_split",
+                    &[
+                        bytes(first),
+                        bytes(tail),
+                        size(join),
+                        self.span(start, end),
+                        out.clone(),
+                    ],
+                    Value::Option(None),
+                    4,
+                );
+                assert_eq!(actual, out, "invalid join {join}, World {start}..{end}");
+            }
+        }
+    }
+
     fn copies(&mut self) {
         let data = b"abcdefg";
         for join in 0..=data.len() {
@@ -380,7 +466,7 @@ fn main() {
     let vm = probe::run_examples(
         &mut program,
         &modules,
-        if peer { (5, 10) } else { (13, 40) },
+        if peer { (5, 12) } else { (13, 42) },
     );
     let mut probe = Probe {
         vm: &vm,
@@ -389,6 +475,7 @@ fn main() {
     probe.exhaustion();
     if !peer {
         probe.copies();
+        probe.malformed_joins();
     }
     for line in std::io::stdin().lines().map(Result::unwrap) {
         let fields: Vec<_> = line.split_whitespace().collect();
@@ -399,6 +486,7 @@ fn main() {
             "GET" | "POST" if !peer => probe.request(kind, args),
             "packet" if !peer => probe.carrier(args),
             "world" if !peer => probe.world(args),
+            "window" if !peer => probe.world_window(args),
             _ => panic!("unexpected case {kind}"),
         }
     }

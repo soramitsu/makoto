@@ -90,6 +90,7 @@ The runner also changes the arithmetic evidence
 for one bounds check in each new export and recomputes its digest. The
 verifier must reject the modified weights at that goal. The
 [source checks](../scripts/check-services-libraries.py) also change
+Subtle byte equality and the accumulation of differences across a range,
 hex digit order and error positions, HTTP case folding and acceptance,
 ChaCha20 rotation and subkey selection, SM4 round-key selection and
 direction, SM3 padding and byte counts, and Keccak lane mapping, round

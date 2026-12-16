@@ -195,18 +195,29 @@ jobs:
           lake env leanchecker Makoto.V2
           lake env leanchecker Makoto
           lake env lean -DwarningAsError=true audit/HostObservations.lean
-      - name: Check the RS16 arithmetic model
+      - name: Check the RS16 geometry and field models
         working-directory: libraries/studies/host-callers/rs16
         run: |
           export LEAN_PATH="$PWD"
           lean -DwarningAsError=true -o Rs16Geometry.olean Rs16Geometry.lean
           leanchecker Rs16Geometry
-      - name: Check field digit arithmetic
+          lean -DwarningAsError=true -o Field.olean Field.lean
+          leanchecker Field
+      - name: Check field digits and Edwards scalar arithmetic
         working-directory: libraries/studies/host-callers/fields
         run: |
           export LEAN_PATH="$PWD"
           lean -DwarningAsError=true -o FieldDigits.olean FieldDigits.lean
           leanchecker FieldDigits
+          lean -DwarningAsError=true -o Scalar.olean Scalar.lean
+          leanchecker Scalar
+      - name: Check tag comparison, message lengths, wire formats and signer selection
+        working-directory: libraries/studies/host-callers/diagnostics
+        run: |
+          export LEAN_PATH="$PWD"
+          lean -DwarningAsError=true -o TagComparison.olean TagComparison.lean
+          leanchecker TagComparison
+          python3 -B wire_models.py --controls
 
   linked-service-proofs:
     if: github.event_name != 'workflow_dispatch'
@@ -319,6 +330,14 @@ jobs:
         run: /usr/bin/python3 -B libraries/studies/host-callers/diagnostics/blake3.py --controls
       - name: Verify the pinned record readers and reject altered proof weights
         run: /usr/bin/python3 -B libraries/studies/host-callers/check_records.py --controls
+      - name: Verify committee bitmap proofs and compare compiled signer decisions
+        run: |
+          /usr/bin/python3 -B libraries/studies/host-callers/diagnostics/signer_compare.py \
+            --kamotsu target/release/kamotsu
+      - name: Verify committee certificates and compare compiled timeout decisions
+        run: |
+          /usr/bin/python3 -B libraries/studies/host-callers/diagnostics/signer_compare.py \
+            --certificates --kamotsu target/release/kamotsu
       - name: Check configuration trial assertions, example coverage and reader limits
         if: matrix.runner == 'ubuntu-24.04'
         env:
@@ -329,6 +348,9 @@ jobs:
           /usr/bin/python3 -B "$study/export.py" iroha_config "$trial"
           target/release/kamotsu --package "$trial/iroha_config" proof-coverage --report "$trial/coverage.json"
           /usr/bin/python3 -B "$study/diagnostics/check.py" --config-regressions --open-goals "$trial/open.tsv" "$trial"
+          /usr/bin/python3 -B "$study/diagnostics/controls.py" --kamotsu target/release/kamotsu "$trial"
+          /usr/bin/python3 -B "$study/diagnostics/quantity.py" "$trial"
+          /usr/bin/python3 -B "$study/diagnostics/numeric_frame.py" "$trial"
           /usr/bin/python3 -B "$study/diagnostics/decimal.py" "$trial"
           /usr/bin/python3 -B "$study/diagnostics/signed_residue.py" "$trial"
           /usr/bin/python3 -B "$study/operator/check.py" --kamotsu target/release/kamotsu "$trial"

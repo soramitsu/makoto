@@ -22,7 +22,7 @@ def main():
     run_comparisons("blocks", args.driver, source / name, tree, b"", {
         "chain_id::encode": 261, "chain_id::decode": 771,
         "peer_id::write_ed25519": 8, "peer_id::ed25519_key": 480,
-    })
+    }, cases=(17, 40))
 
 
 if __name__ == "__main__":

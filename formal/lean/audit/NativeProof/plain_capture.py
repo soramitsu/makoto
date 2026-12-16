@@ -6,6 +6,7 @@ import shutil
 import tempfile
 
 import arena_capture
+import local_stream
 from retry_c import require
 import table_cases_c
 from wide_reserve import PROCESS
@@ -68,14 +69,7 @@ def fresh_slots(code):
 
 
 def parse(path):
-    records = []
-    widths = {"T": 2, "Q": 4, "S": 5, "P": 5, "C": 8, "R": 7, "E": 2}
-    for line in path.read_text(encoding="ascii").splitlines():
-        kind, *parts = line.split(" ")
-        require(kind in widths and len(parts) == widths[kind] + 2 and
-                all(p.isdigit() and str(int(p)) == p for p in parts), "malformed plain observation")
-        records.append([kind, *map(int, parts)])
-    return records
+    return local_stream.search(path.read_bytes())
 
 
 def decode(rows, owners, raw, records):
@@ -86,7 +80,7 @@ def decode(rows, owners, raw, records):
     contents = identities = [[], [], [], []]
     storage = capacity = [0] * 4
     stream = iter(records)
-    output = {k: [] for k in ("queries", "tables", "searches", "probes", "reads", "order", "ticks")}
+    output = {k: [] for k in ("queries", "tables", "searches", "probes", "reads", "order", "ticks", "results")}
     for n, (row, call, events) in enumerate(zip(rows, owners["calls"], raw["calls"], strict=True), 1):
         key = row["key"]
         count = int(bool(call["key"])) + int(bool(call["value"]))
@@ -148,7 +142,9 @@ def decode(rows, owners, raw, records):
             else:
                 result = [1, index]
                 break
-        require(take("E") == result, f"wrong selection at call {n}")
+        observed = take("E")
+        require(observed == result, f"wrong selection at call {n}")
+        output["results"].append(observed[1] if observed[0] else None)
         output["tables"].append(table)
         output["queries"].append(query)
         output["searches"].append(search[:4])
@@ -179,7 +175,8 @@ def observe(directory, rows, owners, commands, mode):
         for group in raw["calls"]:
             for op, owner, address, size in group:
                 require(address == base + (owner - 1) * STRIDE and size <= STRIDE, "wrong fresh slot")
-    return raw, parse(path)
+    raw["search_bytes"] = path.read_bytes()
+    return raw, local_stream.search(raw["search_bytes"])
 
 
 def recording_controls(rows, owners, raw, sites):

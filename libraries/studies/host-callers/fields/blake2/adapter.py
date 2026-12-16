@@ -13,48 +13,49 @@ from libraries.studies.qualification import qualify_export, require
 HERE = Path(__file__).resolve().parent
 TESTS = list(runtime.VISITS)
 OPEN = {
-    "streaming_block_edges_and_forks": (31, 52),
-    "personalized_512_digest_and_range_rollback": (13,),
-    "streamed_512_crosses_a_full_block": (20,),
     "range_updates_match_byte_pushes_at_every_block_join_and_refuse_atomically": (55,),
-    "personalized_256_resumes_after_a_full_block": (27,),
 }
 
 
 def compare_linked(before, after, work):
     original, current = ({k: r["class"] for k, r in rows.items()} for rows in (before, after))
     prior, proved = ({k for k, r in rows.items() if r["replayed"]} for rows in (before, after))
-    gained = {
-        "blake2::update#s41.overflow.1",
-        "blake2::update#s64.overflow.1",
-        "blake2::streaming_block_edges_and_forks#s41.assert.1",
-        "blake2::streamed_512_crosses_a_full_block#s11.assert.1",
-        "blake2::range_updates_match_byte_pushes_at_every_block_join_and_refuse_atomically#s22.assert.1",
-        "blake2::range_updates_match_byte_pushes_at_every_block_join_and_refuse_atomically#s66.assert.1",
-        "blake2::personalized_256_resumes_after_a_full_block#s26.assert.1",
+    # Match statements, including the safety checks next to the assertions.
+    # The new proof blocks reuse some old statement numbers for different claims.
+    moved = {
+        "streaming_block_edges_and_forks": {31: 37, 34: 40, 35: 41, 37: 46, 41: 50, 43: 56, 52: 67},
+        "streamed_512_crosses_a_full_block": {20: 28},
+        "personalized_256_resumes_after_a_full_block": {18: 21, 25: 28, 26: 29, 27: 30},
     }
-    gained.update(f"blake2::{fn}#s{n}.assert.1" for fn, steps in {
-        "output_width_and_block_boundaries": (5, 11, 17, 23, 29, 35),
-        "bounded_digest": (10,),
-        "personalized_256_resumes_after_a_full_block": (25,),
-        "blake2s_block_and_finalization_boundaries": (3, 7, 11, 15, 19, 23),
-    }.items() for n in steps)
-    test_ids = {k: kind for k, kind in original.items() if k.split("#")[0].split("::")[-1] in TESTS}
-    require(test_ids.items() <= current.items() and prior.intersection(current) <= proved
-            and proved.intersection(original) - prior == gained,
-            "Review changed BLAKE2 coverage or reopened IDs")
-    # The compression and serialization loops changed. Inside the original
-    # tests only these three additional loop invariants are allowed.
     old, new = [(work / variant / "blake2/src/blake2.mkt").read_text(encoding="utf-8")
                 for variant in ("prior", "trial")]
-    for fact in ("state.bytes as int <= n as int", "initial.inner.bytes as int <= i as int",
-                 "expected.bytes as int <= i as int"):
-        line = f"        invariant {fact}\n"
-        require(new.count(line) == 1, f"Review BLAKE2 test invariant {fact}")
-        new = new.replace(line, "")
-    require(runtime.TEST.findall(old) == runtime.TEST.findall(new), "Changed BLAKE2 tests")
+    require(runtime.TEST.findall(old) == runtime.TEST.findall(runtime.original_tests(new)),
+            "Changed BLAKE2 tests")
+    sites = {}
+    for key, kind in original.items():
+        item, suffix = key.split("#")
+        name = item.split("::")[-1]
+        if name not in TESTS:
+            continue
+        step, label = suffix.split(".", 1)
+        number = int(step.removeprefix("s"))
+        target = moved.get(name, {}).get(number, number)
+        new_key = f"{item}#s{target}.{label}"
+        require(current.get(new_key) == kind, f"Missing BLAKE2 test goal {key} at {new_key}")
+        sites[key] = new_key
+    remaining = {f"blake2::{name}#s{step}.assert.1" for name, steps in OPEN.items() for step in steps}
+    require(len(set(sites.values())) == len(sites) and current.keys() - proved == remaining
+            and remaining <= sites.keys() - prior and prior.intersection(current) <= proved,
+            "Review changed BLAKE2 coverage or reopened IDs")
+    # The two implementation counters moved into the pending-block helper.
+    require(original.keys() - prior - sites.keys() == {
+        "blake2::update#s41.overflow.1", "blake2::update#s64.overflow.1",
+    }, "Review original BLAKE2 implementation gaps")
+    assertions = [v for k, v in sites.items() if original[k] == "assert"]
+    require(len(assertions) == 27 and sum(key in proved for key in assertions) == 26,
+            "Review original BLAKE2 assertion coverage")
     print(f"Linked BLAKE2 replayed {len(prior)}/{len(before)} before and {len(proved)}/{len(after)} after. "
-          f"All {len(gained)} gains confirmed. Six test assertions remain open.", flush=True)
+          "26 of 27 original assertions replayed.", flush=True)
 
 
 def extract(source, dest):
@@ -103,6 +104,7 @@ def extract(source, dest):
             "Review the BLAKE2 example inventory")
     spec += "\n" + extra
     (dest / "src").mkdir(parents=True)
+    shutil.copyfile(source / "src/blake2.proof.mkt", dest / "src/blake2.proof.mkt")
     shutil.copyfile(HERE / "Kamotsu.toml.in", dest / "Kamotsu.toml")
     (dest / "src/blake2.mkt").write_text(body, encoding="utf-8")
     (dest / "src/blake2.spec.mkt").write_text(spec, encoding="utf-8")
@@ -111,10 +113,22 @@ def extract(source, dest):
 def controls(tool, work, env, inventory):
     """Reject each false edit in an independent copy of the full linked source."""
     for fn, before, after, suffixes in [
+        ("push", "(byte as u64)", "(0u8 as u64)", ["s30.assert.1"]),
+        ("streaming_block_edges_and_forks", "assert ok && actual == expected;",
+         "assert ok && actual != expected;", ["s37.assert.1"]),
+        ("streaming_block_edges_and_forks", "assert ok && prefix != extended;",
+         "assert ok && prefix == extended;", ["s67.assert.1"]),
+        ("streamed_512_crosses_a_full_block", "assert ok && expected == digest;",
+         "assert ok && expected != digest;", ["s28.assert.1"]),
+        ("personalized_256_resumes_after_a_full_block", "assert actual == expected;",
+         "assert actual != expected;", ["s30.assert.1"]),
         ("update", "> u64::MAX - s.bytes", ">= u64::MAX - s.bytes", ["s15.postcondition.1"]),
-        ("update", "s.bytes += 1;", "s.bytes += 2;", ["s17.invariant_preserved.2", "s41.overflow.1"]),
+        ("extend", "i % 8", "i % 7", ["s1.invariant_preserved.2"]),
+        ("absorb", "let offset = (s.bytes % 128) as usize;", "let offset = (s.bytes % 64) as usize;",
+         ["s14.postcondition.1", "s15.precondition.2", "s20.postcondition.1"]),
+        ("personalized_512_digest_and_range_rollback", "[97, 98, 99]", "[97, 98, 98]", ["s13.assert.1"]),
         ("update", "s.bytes += count as u64;", "s.bytes += end as u64;",
-         ["s46.invariant_preserved.2", "s64.overflow.1"]),
+         ["s48.invariant_preserved.2", "s66.overflow.1"]),
         ("compress", "h[0] ^ v[0] ^ v[8]", "h[0] ^ v[0] ^ v[9]", ["s84.postcondition.1"]),
         ("final_words32", "data.len() as% u64, true", "data.len() as% u64, false", ["s33.postcondition.1"]),
         ("initialize32", "count >> 32", "count >> 33", ["s51.postcondition.1"]),
@@ -141,6 +155,17 @@ def controls(tool, work, env, inventory):
                     f"Changed {fn} inventory")
             print(f"Changing {before!r} reopened {', '.join(expected)}", flush=True)
 
+    # The contract for updates spanning blocks checks the byte count.
+    # Require the runtime comparison to catch a short pending block.
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        trial = Path(tmp)
+        shutil.copytree(work / "trial/blake2", trial / "blake2")
+        path = trial / "blake2/src/blake2.mkt"
+        body = edit(path.read_text(encoding="utf-8"), "update",
+                    "let take = 128 - offset;", "let take = 127 - offset;")
+        path.write_text(body, encoding="utf-8")
+        runtime.run(tool, trial, env, expected_failure="range_updates_match_byte_pushes_at_every_block_join_and_refuse_atomically")
+
 
 def run(tool, compiler, work, env, args, before, after):
     compare_linked(before, after, work)
@@ -149,7 +174,7 @@ def run(tool, compiler, work, env, args, before, after):
         controls(tool, work, env, after)
     package = work / "adapter/blake2"
     extract(work / "trial/blake2", package)
-    qualify_export(tool, package, env, goals=833, cases=37, profile="makoto-linear/4",
+    qualify_export(tool, package, env, goals=1168, cases=41, profile="makoto-linear/4",
                    capabilities=[], native=True, sanitize=args.sanitize)
     module = work / "module.json"
     with module.open("wb") as stream:

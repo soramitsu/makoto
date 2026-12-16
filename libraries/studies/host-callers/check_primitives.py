@@ -54,11 +54,17 @@ TESTS = {
 }
 TEST = re.compile(r"^#\[test\]\nfn (\w+)\(\) \{(.*?)^}\n", re.M | re.S)
 ASSERTION = re.compile(r"^( +)assert (.*?);$", re.M | re.S)
+# In numeric_frame, a by-block decomposes an assertion into proof-only
+# steps. Retain its complete outer expression for the executable probe.
+FRAME_HINT = re.compile(r" by \{\n(?:        assert [^;\n]+;\n)+    \}(?=;)")
+# The decimal test establishes the parsed amount and the rendered bytes in
+# two proof blocks. Its original assertions immediately follow those proofs.
+DECIMAL_HINT = re.compile(r"^    proof \{\n(?:        [^\n]+;\n)+    \}\n(?=    assert )", re.M)
 DEPENDENCIES = ("iroha_primitives", "norito", "sha2", "simdutf8", "num_bigint")
 
 
 # Hash the complete five-package closure before changing any tests.
-TREE = "sha256:97d0a261b01028294d728d7ef3eb9c1075cab317b4e0e0ea880702d54bb80c61"
+TREE = "sha256:3632c2b0aee7c21d67db69aac1d30629f585c6813d9aee0f8416f4e5b54ba281"
 # These changed expectations must each cause a separate invocation to return false.
 CONTROLS = {
     "terminal_geometry_and_field_polynomial": ("doubled == 0x100b", "doubled == 0x100a"),
@@ -85,6 +91,13 @@ def prepare(source, work):
 
         def test(match):
             name, body = match.groups()
+            if module == "numeric_frame":
+                body, hints = FRAME_HINT.subn("", body)
+                expected = 1 if name == "nominal_types_and_negative_decimal_canonicality" else 2
+                require(hints == expected, f"Review proof hints in {name}")
+            if module == "quantity" and name == "decimal_text_is_canonical_and_output_is_atomic":
+                body, hints = DECIMAL_HINT.subn("", body)
+                require(hints == 2, f"Review proof hints in {name}")
             if len(ASSERTION.findall(body)) != cases[name]:
                 raise ValueError(f"Review the assertion inventory in {module}::{name}")
             # A missing shape, plan or quantity in these seven match arms

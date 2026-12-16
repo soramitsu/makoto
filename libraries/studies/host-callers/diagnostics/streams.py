@@ -137,6 +137,8 @@ def main():
     print(f"Source tree {tree}", flush=True)
     lines = [*digest_cases(), *keccak_cases(), *merkle_cases()]
     expected = {
+        "sm4_ccm::aad_prefix": 12, "sm4_ccm::start": 28,
+        "sm4_ccm::verify_tag": 175, "sm4_gcm::verify_tag": 37,
         "hex::decode": 519, "hex::encode": 6,
         "iroha_hash::hash_bytes": 68, "iroha_hash::hash_range": 204,
         "iroha_merkle::append": 136, "iroha_merkle::empty": 1, "iroha_merkle::root": 68,
@@ -151,7 +153,8 @@ def main():
             "soranet_kem::public_key": 27, "soranet_kem::secret_key": 45,
         })
     data = ("\n".join(lines) + "\n").encode()
-    run_comparisons("streams", args.driver, source / name, tree, data, expected)
+    run_comparisons("streams", args.driver, source / name, tree, data, expected,
+                    cases=(20, 70) if name == "iroha_p2p" else (19, 60))
 
 
 if __name__ == "__main__":

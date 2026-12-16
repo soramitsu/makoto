@@ -16,7 +16,7 @@ from libraries.studies.qualification import isolated_env, qualify_export, requir
 
 DEPENDENCIES = ("norito", "sha2", "simdutf8")
 MODULES = {"iroha_version": "version_wire", "iroha_data_model": "compact_record"}
-TREE = "sha256:621f1ad775c9f75956126a4bc05a9cb7f90c9018cf2b4b5071099017dc159fa0"
+TREE = "sha256:7b6d824fe58339c36d572a3edba92b7af19200a641e87689d04d3c27cc887c89"
 MANIFEST = '''[package]
 name = "record_reader"
 version = "0.1.0"
@@ -41,7 +41,7 @@ def pinned_sources(destination):
     catalog = checkout.release_patches(libraries, pins, services=True)
     trials = checkout.release_patches(HERE, pins, services=True)
     require(not catalog.keys() & trials.keys(), "Trial replaces an existing catalog patch")
-    names = checkout.export_release(libraries, pins, catalog, "norito", destination)
+    names = checkout.export_release(libraries, pins, catalog | trials, "norito", destination)
     require(names == sorted(DEPENDENCIES), "Review the reader dependencies")
     for name in MODULES:
         checkout.export_package(libraries, destination, name, pins[name], trials[name])
@@ -81,7 +81,7 @@ def main():
         tool.chmod(0o555)
         package = prepare(args.export, work)
         env = isolated_env(work)
-        qualify_export(tool, package, env, goals=2964, cases=234,
+        qualify_export(tool, package, env, goals=2980, cases=234,
                        profile="makoto-linear/4", capabilities=[], native=True, sanitize=args.sanitize)
         if args.controls:
             reject_zero_weights(tool, package, env)

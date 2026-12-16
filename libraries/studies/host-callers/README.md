@@ -7,7 +7,8 @@ has to move to 0.2 so it can link the 0.2 reader and wipe operation.
 All three still have open proof obligations. The catalog's ordinary
 `--export-services` command leaves these trials out. All three use the same
 0.1 [arithmetic dependency patch](patches/iroha_primitives-47c9baa9-proofs.patch),
-[field and digest patches](fields/) and the
+[field and digest patches](fields/), a trial-only [Norito visibility
+change](patches/norito-00df9543-proofs.patch) and the
 [catalog big integer library](../../README.md#compatibility-libraries).
 The client and peer also use the trial [version](patches/iroha_version-17daf437-proofs.patch),
 [data model](patches/iroha_data_model-9df9eeff-proofs.patch),
@@ -121,8 +122,14 @@ python3 -B libraries/studies/host-callers/diagnostics/check.py \
     --config-regressions "$work/iroha_config"
 ```
 
-The regression check permits the recorded open IDs and missing example
-pairs. The strict release check continues to refuse them.
+The regression check permits the recorded open IDs. Every public
+function must have both forms of example. The strict release check
+also requires every proof to replay.
+
+The [framing checks](diagnostics/README.md#version-diagnostics-block-framing-and-peer-ids)
+compare generated readers with the pinned originals and independent byte
+calculations. They also exercise a separate local release of the complete
+version library with its three dependencies.
 
 ## Byte libraries and client queries
 
@@ -130,7 +137,10 @@ Both callers use the catalog exports of `arrayvec`, `ctr`, `ed25519`,
 `subtle`, `hex` and `sm4`. The client also uses `http` and `itoa`, and the
 peer uses `chacha20`. The [standalone release checks](../../README.md#compatibility-libraries)
 test the same bytes with 0.1 manifests. Both callers link the trial [GHASH](patches/ghash-4dc5572a-proofs.patch)
-and [POLYVAL](patches/polyval-f01e4c27-proofs.patch) sources. Run
+and [POLYVAL](patches/polyval-f01e4c27-proofs.patch) sources. The catalog
+exports Subtle’s `differences` and `equal_bit` specifications for the
+[CCM and GCM tag checks](diagnostics/README.md#stream-and-encoding-regressions).
+The public executable signatures and the comparison loop are unchanged. Run
 `python3 -B libraries/studies/host-callers/check_field_hashes.py --sanitize`
 on Apple ARM64 to build and independently verify both 0.1 closures and
 check their cold locked rebuilds. Omit the flag for interpreter cases
@@ -145,6 +155,12 @@ before a caller can rely on an output buffer. Tests and examples exercise
 idle stream cleanup, zero height, insufficient output capacity and
 malformed replies without external traffic.
 
+The [client request checks](diagnostics/README.md#client-requests-and-header-boundaries)
+compare single-row and packed JSON, signed message and header sizes,
+block subscriptions and the first complete HTTP header. The isolated
+row comparison also exercises a local release and a locked rebuild.
+The full linked trial still includes the open byte assertions.
+
 ## Reader boundaries and genesis
 
 The [boundary checks](diagnostics/README.md#reader-boundaries-and-genesis)
@@ -158,9 +174,23 @@ both prefixes and the label. The exact result and preservation proofs
 cover all 228 ChainId obligations, including the nine original test
 assertions that were previously open.
 
+The [compact signature and nonce checks](diagnostics/README.md#compact-signatures-and-transaction-nonces)
+cover two private readers. The signature reader accepts exactly 64
+one-byte elements inside a 138-byte compact field. A present nonce
+needs a nonzero four-byte little-endian value. An absent nonce still
+uses zero internally. The eight-byte TTL reader keeps the generic
+Norito path. The transaction contracts also give lower bounds for a
+network match, an external entry point and a signed envelope.
+
 In the client, copying a split response requires a valid join, a
-bounded source span and sufficient destination space. A refused copy
-preserves the destination. The decimal writer reserves a byte for each
+bounded source span and sufficient destination space. The contract
+specifies the copied byte on both sides of the join and preserves
+the surrounding bytes. Both World writers check the 32 MiB limit,
+account for the 40-byte frame header and preserve the destination
+on refusal. A successful request has a path in the permitted ASCII
+alphabet. Accepted account literals start with `0x` and use an even
+number of lowercase hexadecimal digits. The size bounds include the
+decimal timestamp, nonce and any challenge. The decimal writer reserves a byte for each
 low digit before formatting the quotient. It writes the sign last. The
 four public contracts prove the exact digits, a maximum of 40 bytes,
 preservation of the surrounding bytes and an unchanged buffer on
@@ -181,6 +211,10 @@ fixed 304-byte compact offer with six limits per array. Its admission
 predicate checks all six classes and the private reservation policy.
 The same offsets govern encoding and decoding. The separate Python
 encoder checks each byte and recomputes the CRC on malformed offers.
+The authority writer rejects equal peers and short outputs without
+writing. The geometry frame takes 465 bytes, and the binding frame
+takes 531. The [independent encoder](diagnostics/authority.py)
+compares both ordered tuples including every header and checksum byte.
 
 The two curve implementations use eight unsigned 32-bit limbs and a
 64-bit multiply-add. The SM3 streaming interface rejects a cumulative
@@ -189,6 +223,18 @@ one-shot `sm3::digest` keeps this bound as a precondition. Its contract
 specifies the 32 bytes obtained by appending the message to an empty
 state and finalizing it. For a recoverable refusal
 use `update` or `update_range` and check the returned Boolean.
+
+## Signer bitmaps and account selection
+
+The [signer and selector checks](diagnostics/README.md#signers-account-membership-and-row-selection)
+cover committee arithmetic, packed lookups, certified account membership
+and the peer relay. The signer contract requires the minimal byte width,
+clear spare bits and exactly `n - (n - 1) / 3` set bits for 1–1,024 seats.
+The global committee policy separately accepts the ten sizes from 4 to
+31 congruent to 1 modulo 3. For certificates the membership search checks
+at most 128 whole 32-byte keys. A declared count beyond the available
+buffer fails even if the first key matches. Both verdict writers leave the
+destination untouched for declared lengths below 45 or beyond the input.
 
 ## Consensus, transfers and hashing
 
@@ -225,7 +271,8 @@ tracks the open counts across all modules.
 `version_wire` specifies which source span survives an unsupported version,
 where a V1 body starts, and the exact changed and preserved bytes on encode.
 `compact_record` tracks the cursor, failed reads, field and count bounds,
-and the exact frame extent. To exercise these two complete modules together
+the exact frame extent, the magic byte and the single-byte length prefix
+for fields shorter than 128 bytes. To exercise these two complete modules together
 with their original tests, run
 
 ```sh
@@ -237,18 +284,23 @@ Omit `--sanitize` outside Apple ARM64. Omit `"$work/iroha"` to run directly
 from the pinned `iroha_version`, `iroha_data_model`, `norito`, `sha2` and
 `simdutf8` Git checkouts. Both paths assemble an isolated library targeting
 Makoto 0.2 and require the same linked source digest before running the
-compiler. Its 2,964 obligations include 76 for version dispatch,
-78 for compact records and 2,810 for dependencies in this context. The
+compiler. Its 2,980 obligations include 76 for version dispatch,
+94 for compact records and 2,810 for dependencies in this context. The
 local unreviewed release required no assumptions or capabilities. All 234
 tests and examples agreed in the interpreter, native, ASan and TSan modes.
 Independent verification accepted the release, the cold locked build
-reproduced 2,967 files including the lock, and changing a count witness
+reproduced 2,983 files including the lock, and changing a count witness
 while recomputing its public hashes failed arithmetic replay.
 
 The complete exports also contain `version_diagnostic`, `keyed_schema`
 and `keyed_lookup`. The directory producer checks the 34-byte installation
 records, the 28-byte scratch slots and the variable-width output. The lookup
 reader validates the same packed extents during selection and unpacking.
+A successful `valid_requests` call establishes complete coverage of the
+declared prefix, the table alphabet and the 256-byte table and 4,096-byte
+key limits for every row. The ordering check still has only runtime
+coverage. The client uses a separate `next_row` lemma to preserve the
+precomputed capacity bound after each row is emitted.
 Both readers propagate a refused BLAKE3 update to the enclosing operation.
 They no longer assert that every update succeeds. The specification
 examples include refusal of invalid lengths and distinguish
@@ -279,7 +331,8 @@ contracts and examples. Their executable statements are unchanged.
 The [independent encoder](writers/compare.py) constructs minimal signed
 integers and computes CRC-64/XZ bit by bit. It checks the status, length
 and complete destination of 24,156 calls, including the unused suffix and
-the guards on each end. This comparison covers the writers in isolation.
+the guards on each end. All 860 obligations in this isolated writer
+library replay. The full trial also checks the original reader tests.
 
 The [RS16 study](rs16/) separates native proof coverage, the integer
 model of the geometry, and comparisons with pinned codewords. The full
@@ -300,41 +353,74 @@ the five-package closure and works on temporary copies. The 0.2 caller
 selects the wide slice domain through a clock observation. The copied
 0.1 modules retain all production bodies and public functions. All six
 decimal and arithmetic operations have paired examples. Their contracts
-cover refusal of noncanonical operands, invalid spans and leading zeroes.
-A failed decimal write preserves the entire destination. Each module
+cover alignment, comparison, addition, subtraction and count multiplication.
+The decimal writer specifies the exact spelling and untouched suffix on
+success. A refusal preserves the whole destination. The parser checks
+span bounds and rejects leading zeroes. Each module
 adds a range-checked case selector and two boundary examples.
 
 The six RS16, two numeric frame and six quantity tests contain 47
-assertion sites. Each adapted test returns false on a failed condition,
+original assertion sites. The probe removes three proof blocks from the
+numeric tests, keeping the complete outer conditions. The checkout test
+compares the restored bodies to the pinned originals. Each adapted test returns false on a failed condition,
 including a missing value at any of seven guarded match arms. Three
 additional invocations change the expected polynomial reduction, frame
 length or monetary byte. All three must fail. The original linked trials
-retain all tests and 31 open assertion obligations in these modules.
+retain all tests and 11 open assertions in these modules, eight in RS16
+and three in Quantity.
 
-Two additional probes check the production arithmetic against Python integers.
+Two additional probes compare the production arithmetic with Python integers.
+Two further probes check Quantity and numeric frames at the interpreter's default limits.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/decimal.py" "$work/iroha_config" --kamotsu target/release/kamotsu
 python3 -B "$study/signed_residue.py" "$work/iroha_config" --kamotsu target/release/kamotsu
+python3 -B "$study/quantity.py" "$work/iroha_config"
+python3 -B "$study/numeric_frame.py" "$work/iroha_config"
 ```
 
 The quantity parser consumes at most 155 bytes. Its specification folds
 decimal digits through a 64-byte magnitude and checks the fractional scale,
-format and overflow. The comparison checks every output byte and scale for
-2,236 values and refusal for 4,473 more inputs. The signed numeric frame
-reader computes the remainder starting from the sign extension and checks
-the high bytes first. The second probe checked 130,752 negative inputs,
-including all one- and two-byte encodings, against both the earlier
-magnitude algorithm and signed integer arithmetic. The numeric writer
-preserves the unused suffix and records a four-byte little-endian length.
+format and overflow. The comparison checks every magnitude byte and the scale
+for 2,236 values and refusal for 4,473 more inputs. Each accepted quantity
+is written to both a 156-byte and a four-byte buffer. The probe checks
+the returned length, canonical spelling and untouched suffix on success.
+All 1,122 short-buffer refusals must preserve the entire buffer.
+
+The signed numeric frame reader computes the remainder starting from the
+sign extension and checks the high bytes first. The second probe checked
+130,752 negative inputs, including all one- and two-byte encodings, against
+both the earlier magnitude algorithm and signed integer arithmetic. The
+numeric writer preserves the unused suffix and records a four-byte
+little-endian length.
+
+The [numeric frame probe](diagnostics/numeric_frame.py) supplies 3,288
+cases to each full program. It selects the original input directly at
+offset zero and tests nonzero offsets with unrelated surrounding bytes.
+The trial makes `frame::declared` and `frame::valid` visible to other
+specifications. The pinned Norito catalog export remains unchanged.
+The new acceptance clauses cover canonical zero-offset integers and
+negative decimals. The comparisons also cover quantities and positive
+decimals. Complete replay of the current contracts does not establish
+an equivalence for every parser input.
+
+The [Quantity interpreter probe](diagnostics/quantity.rs) checks 12 calls
+on the linked package, including a carry into the sign bit, a borrow across
+63 bytes, multiplication by the maximum 64-bit count and a 155-byte decimal
+spelling. Subtracting equal amounts at scale 28 forces all 28 reductions.
+The wide quotient model keeps each column's remainder for the next column.
+Computing every quotient byte from scratch previously exhausted the
+two-million-step budget for a single contract check. The probe rejects
+any unknown verdict, even when the returned amount is correct. All
+919,663 checks held in the configuration export.
 
 ## Field and digest checks
 
 Run `python3 -B libraries/studies/host-callers/fields/check.py --controls`
 for the [three dependency checks](fields/). The same 0.2 consumer uses
 the full slice domain for each pinned library and its trial revision.
-There are seven open BLS assertions, eight Edwards assertions and six
+There are seven open BLS assertions, six Edwards assertions and five
 BLAKE2 assertions. All safety obligations in these three modules replay.
 All 24 original tests remain in the complete host trials.
 

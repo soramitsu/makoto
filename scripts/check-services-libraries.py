@@ -61,6 +61,10 @@ BOUNDS_CONTROLS = {
 # These edits preserve the item's obligation IDs and classes. They must
 # fail because of the altered bytes, positions or acceptance decisions.
 SOURCE_CONTROLS = {
+    "subtle": [
+        ("subtle", "byte_equal", "nonzero ^ 1", "nonzero ^ 0", "s6.postcondition.1"),
+        ("subtle", "equal_range", "difference |=", "difference ^=", "s24.invariant_preserved.2"),
+    ],
     "hex": [
         ("hex", "decode", "16 * hi + lo", "16 * lo + hi", "s20.invariant_preserved.2"),
         ("hex", "decode", "offset: at + 1", "offset: at + 0", "s45.postcondition.1"),

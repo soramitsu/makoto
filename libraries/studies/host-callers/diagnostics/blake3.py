@@ -21,9 +21,9 @@ from libraries.studies.qualification import isolated_env, require
 from report import inventory, read
 
 HERE = Path(__file__).resolve().parent
-TREE = "sha256:6d57eaea6c76e591d24007b455430e972a4eb8a281357d5069028a990d7ba8f5"
+TREE = "sha256:6b262aacffe75ccd25a56258c8fbf9403bd811e07a4611f6592e1a0d43407fd9"
 VECTORS = "258f7f5157a33f2dc2ffa6d5923c25172793cf3c71db6d60779d68b65d10fae3"
-INVENTORY = "f8895b019b4f1e98b4159a09d3a49d33dc5f3f4dab697e0a18225be8e2b2bc4d"
+INVENTORY = "1996f00d430ef37e3ac144ee0f6c3f132588ec5f84086e76fe580e38d86738bf"
 MANIFEST = """[package]
 name = "harness"
 version = "0.1.0"
@@ -33,20 +33,26 @@ makoto = "0.2.0"
 proof_profile = "makoto-linear/4"
 [dependencies]
 blake3 = {path="../blake3"}
+
 [capabilities]
 time = true
 """
 OPEN = {
-    "rust_prefixes": range(14, 45, 3),
-    "rust_derive_key_and_extended_output_for_empty_and_tree_inputs": (8, 16, 24, 27),
+    "rust_prefixes": range(17, 45, 3),
+    "rust_derive_key_and_extended_output_for_empty_and_tree_inputs": (8, 24),
 }
 CONTROLS = [
-    ("start", "start_mode(IV, 0)", "start_mode(IV, 32)", ["s2.postcondition.2"]),
-    ("stack_cv", "at + 7", "at + 8", ["s22.bounds.1"]),
+    ("start", "start_mode(IV, 0)", "start_mode(IV, 32)", ["s2.postcondition.2", "s2.postcondition.3"]),
+    ("stack_cv", "at + 7", "at + 8", ["s22.bounds.1", "s25.postcondition.1"]),
     ("push", "state.used > 64", "state.used >= 64", ["s18.postcondition.5", "s18.postcondition.6"]),
     ("advance", "n = n / 2;", "n = n / 3;",
      ["s14.invariant_preserved.1", "s14.invariant_preserved.2", "s14.invariant_preserved.3"]),
     ("advance", "state.chunk = next;", "state.chunk = 0;", ["s53.postcondition.2", "s53.postcondition.3"]),
+    ("permute", "b = r(b ^ c, 7);", "b = r(b ^ c, 8);", ["s3.invariant_preserved.2"]),
+    ("fold_stack", "depth - n), cv", "depth - depth), cv", ["s5.invariant_preserved.2"]),
+    ("output_block", "node.flags | 8", "node.flags | 4", ["s6.postcondition.1"]),
+    ("finish", "w[i / 4]", "w[i / 8]", ["s6.invariant_preserved.2"]),
+    ("output_byte", "words[j / 4]", "words[j / 8]", ["s10.postcondition.1", "s10.postcondition.2"]),
 ]
 
 
@@ -78,7 +84,7 @@ def controls(tool, work, env):
     require(ordered_ids_and_classes(rows) == INVENTORY, "Review the BLAKE3 obligation IDs and classes")
     expected = {f"blake3::{name}#s{n}.assert.1" for name, steps in OPEN.items() for n in steps}
     pending = {key for key, row in rows.items() if not row["replayed"]}
-    require(len(rows) == 381 and pending == expected and all(rows[k]["class"] == "assert" for k in pending),
+    require(len(rows) == 678 and pending == expected and all(rows[k]["class"] == "assert" for k in pending),
             f"Review BLAKE3 wide consumer goal inventory and remaining assertions {pending ^ expected}")
     print(f"BLAKE3 wide consumer replayed {len(rows) - len(pending)}/{len(rows)} obligations", flush=True)
     path = work / "blake3/src/blake3.mkt"

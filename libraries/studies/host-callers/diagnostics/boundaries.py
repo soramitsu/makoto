@@ -77,6 +77,27 @@ def carriers():
     yield f"world {world.hex()} {compact_frame(WORLD, world).hex()}"
 
 
+def world_windows():
+    """Frame the selected bytes independently of the carrier split and output capacity."""
+    def row(data, start, end, joins):
+        valid = start <= end <= len(data)
+        frame = compact_frame(WORLD, data[start:end]).hex() if valid else "-"
+        return f"window {data.hex() or '-'} {start} {end} {','.join(map(str, joins))} {frame}"
+
+    # Every pair of endpoints and every join, including reversed and empty spans.
+    small = b"\x00\xff\xa5B"
+    cuts = range(len(small) + 1)
+    for start in cuts:
+        for end in cuts:
+            yield row(small, start, end, cuts)
+    limit = 2**64 - 1
+    for start, end in [(4, 5), (5, 5), (0, limit), (limit, limit), (limit, 0), (0, 2**25 - 39)]:
+        yield row(small, start, end, cuts)
+    yield row(b"", 0, 0, [0])
+    # Independent bytes on both sides of a longer interior payload.
+    yield row(hashlib.shake_256(WORLD).digest(42), 17, 33, [0, 16, 17, 18, 25, 32, 33, 34, 42])
+
+
 def requests():
     network = bytes(range(32))
     challenge = bytes(reversed(network))
@@ -145,16 +166,19 @@ def main():
         lines.extend(decimal_cases())
         lines.extend(requests())
         lines.extend(carriers())
+        lines.extend(world_windows())
         expected.update({
             "itoa::format_i64": 304, "itoa::format_u64": 164,
             "itoa::format_i128": 624, "itoa::format_u128": 316,
             "canonical_get::message": 120, "canonical_get::headers": 120,
             "canonical_get::post_message": 120, "canonical_get::post_headers": 120,
             "resource_names::open_split": 88, "resource_names::open": 11,
-            "resource_names::frame_world_split": 8, "resource_names::copy_range": 64,
+            "resource_names::frame_world": 67, "resource_names::frame_world_split": 349,
+            "resource_names::copy_range": 64,
         })
     run_comparisons("boundaries", args.driver, source / name, tree,
-                    ("\n".join(lines) + "\n").encode(), expected)
+                    ("\n".join(lines) + "\n").encode(), expected,
+                    cases=(13, 42) if name == "iroha" else (5, 12))
 
 
 if __name__ == "__main__":

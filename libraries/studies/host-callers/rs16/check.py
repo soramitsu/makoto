@@ -1,6 +1,5 @@
 """Check the RS16 implementation and public examples separately from the linked trial."""
 import argparse
-import json
 from pathlib import Path
 import re
 import shutil
@@ -12,8 +11,9 @@ HERE = Path(__file__).resolve().parent
 LIBRARIES = HERE.parents[2]
 sys.path.insert(0, str(LIBRARIES.parent))
 from libraries import checkout
-from libraries.studies.configuration.controls import edit, outcomes
-from libraries.studies.qualification import isolated_env, qualify_export, require
+from libraries.studies.qualification import (
+    check_source_edits, isolated_env, qualify_export, reject_zero_weights, require,
+)
 
 # The linked package retains these tests. Their assertions have a separate
 # inventory and remain visible in each complete host coverage report.
@@ -40,30 +40,32 @@ def extract(source, dest):
     (dest / "src/rs16.mkt").write_text(body, encoding="utf-8")
 
 
-def controls(program, package, env):
-    path = package / "src/rs16.mkt"
-    original = path.read_text(encoding="utf-8")
-    report = json.loads((package.parent / "coverage.json").read_bytes())
-    for item, before, after, steps in [
-        ("table_start", "result <= 16320", "result <= 16319", (3,)),
-        ("scale_wide", "lower > usize::MAX - upper", "lower >= usize::MAX - upper", (21,)),
-        ("shape", "let stripes = earlier + 1;", "let stripes = earlier + 0;", (74, 84)),
-        ("row_start", "if size > limit - start", "if size > limit - base", (22,)),
-    ]:
-        prefix = "rs16::" + item
-        ids = [o["id"] for o in report["obligations"] if o["id"].startswith(prefix + "#")]
-        expected = [f"{prefix}#s{step}.postcondition.1" for step in steps]
-        with tempfile.TemporaryDirectory(dir=package.parent) as tmp:
-            trial = Path(tmp) / package.name
-            shutil.copytree(package, trial, ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
-            (trial / "src/rs16.mkt").write_text(edit(original, item, before, after), encoding="utf-8")
-            proc = subprocess.run([program, "--message-format", "json", "prove",
-                                   "--native-proofs", "--item", prefix],
-                                  cwd=trial, capture_output=True, text=True, env=env)
-            rows = [json.loads(line) for line in proc.stdout.splitlines() if line]
-            require(outcomes(rows, proc.returncode, expected) == ids,
-                    f"Changed inventory after editing {prefix}")
-            print(f"Changing {before!r} reopened {', '.join(expected)}", flush=True)
+CONTROLS = [
+    ("rs16", "table_start", "result <= 16320", "result <= 16319", "s3.postcondition.1"),
+    ("rs16", "scale_wide", "lower > usize::MAX - upper", "lower >= usize::MAX - upper",
+     "s21.postcondition.1"),
+    ("rs16", "shape", "let stripes = earlier + 1;", "let stripes = earlier + 0;",
+     "s74.postcondition.1", "s84.postcondition.1"),
+    ("rs16", "valid_shape", "shape(s.payload, s.k, s.m, s.maximum_row)",
+     "shape(s.payload, s.m, s.k, s.maximum_row)", "s8.postcondition.1"),
+    ("rs16", "width", "{ s.terminal_row }", "{ s.maximum_row }", "s11.postcondition.1"),
+    ("rs16", "chunk_range", "index >= s.chunks", "index > s.chunks",
+     "s11.postcondition.1", "s11.postcondition.2"),
+    ("rs16", "locate_chunk", "scale(first, s.maximum_row)", "scale(first, s.terminal_row)",
+     "s17.postcondition.1", "s25.postcondition.1", "s30.postcondition.1"),
+    ("rs16", "locate_chunk", "index % n", "index / n", "s25.postcondition.1", "s30.postcondition.1"),
+    ("rs16", "row_start", "if size > limit - start", "if size >= limit - start", "s20.postcondition.1"),
+    ("rs16", "row_start", "if size > limit - start", "if size > limit - base",
+     "s22.postcondition.1", "s22.postcondition.2"),
+    ("rs16", "double", "^ 0x100b", "^ 0x1009", "s8.postcondition.1"),
+    ("rs16", "product", "sum ^= term;", "sum ^= a;", "s4.invariant_preserved.2"),
+    ("rs16", "inverse", "let mut e = 65534u16", "let mut e = 65532u16", "s4.invariant_entry.2"),
+    ("rs16", "prepare", "if status > 1 {", "if status > 2 {", "s3.invariant_preserved.2"),
+    # Keep the negation so disabling the guard preserves every statement ID.
+    ("rs16", "reconstruct", "if !ready {", "if !true {", "s55.assert.1"),
+    ("rs16", "systematic", "data > 16", "data >= 16", "s15.postcondition.1"),
+    ("rs16", "recovery", "if src != k", "if src <= k", "s75.postcondition.1", "s101.postcondition.1"),
+]
 
 
 def main():
@@ -72,7 +74,7 @@ def main():
     parser.add_argument("--kamotsu", type=Path, default=binaries / "kamotsu")
     parser.add_argument("--makotoc", type=Path, default=binaries / "makotoc")
     parser.add_argument("--sanitize", action="store_true", help="also run ASan and TSan on Apple ARM64")
-    parser.add_argument("--controls", action="store_true", help="check false contracts and implementations")
+    parser.add_argument("--controls", action="store_true", help="check false source edits and a changed witness")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="makoto-rs16-") as tmp:
         work = Path(tmp).resolve()
@@ -87,8 +89,8 @@ def main():
         checkout.export_package(LIBRARIES, work, name, pins[name], patches[name])
         package = work / "rs16_trial"
         extract(work / name, package)
-        qualify_export(tool, package, env, goals=486, cases=14, profile="makoto-linear/4",
-                       capabilities=[], native=True, sanitize=args.sanitize)
+        coverage = qualify_export(tool, package, env, goals=600, cases=14, profile="makoto-linear/4",
+                                  capabilities=[], native=True, sanitize=args.sanitize)
         module = work / "module.json"
         with module.open("wb") as stream:
             subprocess.run([compiler, "emit-c", "--library-json", package], stdout=stream,
@@ -96,7 +98,8 @@ def main():
         subprocess.run([sys.executable, "-B", HERE / "compare.py", "--module", module,
                         "--vectors", work / name / "conformance/rs16_vectors.txt"], check=True)
         if args.controls:
-            controls(tool, package, env)
+            check_source_edits(tool, package, env, coverage, CONTROLS)
+            reject_zero_weights(tool, package, env, "rs16::denominators#s23.bounds.1")
 
 
 if __name__ == "__main__":
