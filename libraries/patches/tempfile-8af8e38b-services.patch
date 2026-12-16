@@ -1,0 +1,337 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index 46acb71..ba94db7 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -4,10 +4,20 @@ version = "0.1.0"
+ edition = "2027"
+
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+
+ [library]
+ modules = ["named_temp"]
+
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
+ [capabilities]
+-io = true
++fs = true
+diff --git a/Kotowari.toml b/Kotowari.toml
+new file mode 100644
+index 0000000..86849a8
+--- /dev/null
++++ b/Kotowari.toml
+@@ -0,0 +1,3 @@
++# The strict services verifier policy with only the library's declared grant.
++[capabilities]
++allow = ["fs"]
+diff --git a/README.md b/README.md
+index 032fd17..0222e9d 100644
+--- a/README.md
++++ b/README.md
+@@ -8,8 +8,35 @@ This Kamotsu library implements the named, publish-once staging operation used b
+ - `Published::Refused` means the call did not install the destination. The caller can recover its own staging name under its directory lock if cleanup was interrupted.
+ - `Published::CleanupPending` means the destination was installed and its staging name still requires cleanup.
+
+-Add `tempfile = { path = "../tempfile" }` to the consuming package’s dependencies and enable the `io` capability. The library has no package dependencies. Its Rust correspondence is `Builder::new().prefix(name).rand_bytes(0).tempfile_in(dir)`, a synced write, and `TempPath::persist_noclobber`. An identical supplied staging and destination path is refused before creating a file, so a publication cannot expose the staging name as its intended final path.
++Add `tempfile = { path = "../tempfile" }` to the consuming package’s dependencies and enable the `fs` capability. On Makoto 0.2, functions that call `publish_new` declare `uses fs`. The library has no package dependencies. Its Rust correspondence is `Builder::new().prefix(name).rand_bytes(0).tempfile_in(dir)`, a synced write, and `TempPath::persist_noclobber`. An identical supplied staging and destination path is refused before creating a file, so a publication cannot expose the staging name as its intended final path.
++
++## Proof boundary
++
++The `makoto-linear/4` contracts require refusal when the data length exceeds
++the supplied buffer, either path prefix is empty or out of bounds, a prefix
++contains a NUL, or equal-length names use identical buffers. Only initialized
++bytes participate in path comparison. The helper returns the length of the
++common prefix and identifies the first mismatch if one exists. A native test
++checks equal prefixes with different unused suffixes.
++
++The write loop bounds its offset and advances only by a positive count that
++fits the remaining data. The source proofs rely on the host return-value
++contracts. File contents, permissions, cleanup, synchronization and the
++outcome of simultaneous publications depend on the filesystem.
++
++## Local verification
++
++The example verifier policy grants only `fs`. Review this capability before
++choosing the policy. To rehearse a release under it, run these commands in
++the exported package.
++
++```sh
++kamotsu build --release --unreviewed
++kamotsu verify --unreviewed --policy Kotowari.toml target/release/tempfile.ofuda target/release/tempfile
++```
++
++The rehearsal leaves specification approval outstanding.
+
+ ## Conformance
+
+-Run `kamotsu test --native` in this package. Run `python3 conformance/compare.py --kamotsu /path/to/kamotsu --rust-deps /path/to/iroha/target/debug/deps` with an existing Rust build containing tempfile 3.27.0. The conformance program checks file contents, file mode, ownership of pre-existing staging names and competing publications. Its largest case uses a 32 MiB buffer.
++Run `kamotsu test --native` in this package. The separate probe uses `env` for arguments, `io` for its scratch buffer and `fs` for publication. Run `python3 conformance/compare.py --kamotsu /path/to/kamotsu --rust-deps /path/to/iroha/target/debug/deps` with an existing Rust build containing tempfile 3.27.0. The conformance program checks file contents, file mode, ownership of pre-existing staging names and competing publications. Its largest case uses a 32 MiB buffer.
+diff --git a/conformance/Kamotsu.toml b/conformance/Kamotsu.toml
+index c780a8a..af2e016 100644
+--- a/conformance/Kamotsu.toml
++++ b/conformance/Kamotsu.toml
+@@ -4,10 +4,22 @@ version = "0.1.0"
+ edition = "2027"
+
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+
+ [dependencies]
+ tempfile = { path = ".." }
+
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
+ [capabilities]
+ io = true
++env = true
++fs = true
+diff --git a/conformance/compare.py b/conformance/compare.py
+index 8ba09bb..7485446 100644
+--- a/conformance/compare.py
++++ b/conformance/compare.py
+@@ -100,8 +100,12 @@ def main():
+             assert stock == tested, (case, n, tested, stock)
+             print(case, n, "matched", flush=True)
+         run_case(native, root / "same-name", "same-name", 123)
++        for size in ("", "-1", "1x", "9" * 20, "9" * 21):
++            code = subprocess.run([native, root / "pending", root / "new", size]).returncode
++            assert code == 2, (size, code)
++            assert not (root / "pending").exists() and not (root / "new").exists()
+         assert race(native, root / "native-race") == race(rust, root / "stock-race")
+-        print(f"{len(cases)} publication and refusal comparisons plus an eight-writer race matched. Same-path publication was refused before staging.")
++        print(f"{len(cases)} publication and refusal comparisons plus an eight-writer race matched. Same-path publication and five invalid size arguments were refused.")
+
+
+ if __name__ == "__main__":
+diff --git a/conformance/src/main.mkt b/conformance/src/main.mkt
+index 645ba87..620019d 100644
+--- a/conformance/src/main.mkt
++++ b/conformance/src/main.mkt
+@@ -1,7 +1,10 @@
+ use named_temp::Published;
+
++const LIMIT: usize = 33554432;
++
+ fn run(data: &mut [u8]) -> u8
+-    uses io
++    uses env, fs
++    requires data.len() == LIMIT
+ {
+     let mut staging = [0u8; 4096];
+     let s = os_arg(1, &mut staging);
+@@ -15,6 +18,7 @@ fn run(data: &mut [u8]) -> u8
+     let mut size: usize = 0;
+     let mut i: usize = 0;
+     while i < count as usize
++        invariant i <= count as usize
+         decreases count as usize - i
+     {
+         let ch = number[i];
+@@ -26,6 +30,7 @@ fn run(data: &mut [u8]) -> u8
+     }
+     i = 0;
+     while i < size && i < data.len()
++        invariant i <= data.len()
+         decreases data.len() - i
+     {
+         data[i] = (i ^ (i >> 8)) as% u8;
+@@ -47,7 +52,7 @@ fn run(data: &mut [u8]) -> u8
+ }
+
+ fn main() -> u8
+-    uses io
++    uses env, fs, io
+ {
+-    run(&mut scratch_bytes(33554432))
++    run(&mut scratch_bytes(LIMIT))
+ }
+diff --git a/src/named_temp.mkt b/src/named_temp.mkt
+index 1f6685d..2709fca 100644
+--- a/src/named_temp.mkt
++++ b/src/named_temp.mkt
+@@ -1,37 +1,54 @@
+-fn valid_path(path: &[u8], used: usize) -> bool {
+-    if used == 0 || used > path.len() {
+-        return false;
+-    }
++// The first NUL, or the end of the initialized path.
++fn path_prefix(path: &[u8], used: usize) -> usize
++    requires used <= path.len()
++    ensures result <= used
++    ensures result < used ==> path[result] == 0
++    ensures forall |k in 0..result| path[k] != 0
++{
+     let mut at: usize = 0;
+     while at < used
++        invariant at <= used
++        invariant forall |k in 0..at| path[k] != 0
+         decreases used - at
+     {
+         if path[at] == 0 {
+-            return false;
++            return at;
+         }
+         at += 1;
+     }
+-    true
++    at
+ }
+
+-fn same_path(a: &[u8], b: &[u8], size: usize) -> bool {
++// A shorter prefix ends exactly at the first differing byte.
++fn common_prefix(a: &[u8], b: &[u8], size: usize) -> usize
++    requires size <= a.len() && size <= b.len()
++    ensures a@ == b@ ==> result == size
++    ensures result <= size
++    ensures result < size ==> a[result] != b[result]
++    ensures forall |k in 0..result| a[k] == b[k]
++{
+     let mut i: usize = 0;
+     while i < size
++        invariant i <= size
++        invariant forall |k in 0..i| a[k] == b[k]
+         decreases size - i
+     {
+         if a[i] != b[i] {
+-            return false;
++            return i;
+         }
+         i += 1;
+     }
+-    true
++    i
+ }
+
+ fn write_all(fd: i64, data: &[u8], used: usize) -> bool
+-    uses io
++    uses fs
++    requires used <= data.len()
++    ensures used == 0 ==> result
+ {
+     let mut at: usize = 0;
+     while at < used
++        invariant at <= used
+         decreases used - at
+     {
+         let count = os_write(fd, &data, at, used - at);
+@@ -51,10 +68,17 @@ pub fn publish_new(
+     data: &[u8],
+     used: usize,
+ ) -> Published {
+-    if used > data.len() || !valid_path(&stage, stage_len) || !valid_path(&destination, name_len) {
++    if used > data.len() {
+         return Published::Refused;
+     }
+-    if stage_len == name_len && same_path(&stage, &destination, stage_len) {
++    if stage_len == 0 || stage_len > stage.len() || name_len == 0 || name_len > destination.len() {
++        return Published::Refused;
++    }
++    if path_prefix(&stage, stage_len) < stage_len
++        || path_prefix(&destination, name_len) < name_len {
++        return Published::Refused;
++    }
++    if stage_len == name_len && common_prefix(&stage, &destination, stage_len) == stage_len {
+         return Published::Refused;
+     }
+     let file = os_open(&stage, stage_len, 1);
+@@ -76,21 +100,45 @@ pub fn publish_new(
+ }
+
+ #[test]
+-fn paths_require_a_nonempty_initialized_prefix_without_nuls() {
++fn paths_require_a_nonempty_initialized_prefix_without_nuls()
++    uses fs
++{
+     let path = [65u8, 66, 0];
+-    let empty = valid_path(&path, 0);
+-    let prefix = valid_path(&path, 2);
+-    let nul = valid_path(&path, 3);
+-    let over = valid_path(&path, 4);
+-    assert !empty && prefix && !nul && !over;
++    let other = b"b";
++    let empty = publish_new(&path, 0, &other, 1, &other, 0);
++    let prefix = path_prefix(&path, 2);
++    let nul = path_prefix(&path, 3);
++    let over = publish_new(&path, 4, &other, 1, &other, 0);
++    assert empty == Published::Refused && prefix == 2 && nul == 2 && over == Published::Refused;
+ }
+
+ #[test]
+ fn staging_and_published_names_must_differ() {
+     let a = b".pending";
+     let b = b".publish";
+-    let same = same_path(&a, &a, a.len());
+-    let shared = same_path(&a, &b, 2);
+-    let distinct = same_path(&a, &b, a.len());
+-    assert same && shared && !distinct;
++    let distinct = common_prefix(&a, &b, a.len());
++    assert a[2] != b[2];
++    assert distinct <= 2;
++    let same = common_prefix(&a, &a, a.len());
++    assert same == a.len();
++}
++
++#[test]
++fn suffixes_outside_the_initialized_prefix_do_not_distinguish_names() {
++    let a = b".pa";
++    let b = b".pb";
++    let shared = common_prefix(&a, &b, 2);
++    assert shared == 2;
++}
++
++#[test]
++fn either_path_with_a_nul_is_refused()
++    uses fs
++{
++    let nul = [65u8, 0];
++    let other = b"b";
++    let stage = publish_new(&nul, 2, &other, 1, &other, 0);
++    assert stage == Published::Refused;
++    let destination = publish_new(&other, 1, &nul, 2, &other, 0);
++    assert destination == Published::Refused;
+ }
+diff --git a/src/named_temp.spec.mkt b/src/named_temp.spec.mkt
+index 644a896..5af3a45 100644
+--- a/src/named_temp.spec.mkt
++++ b/src/named_temp.spec.mkt
+@@ -20,4 +20,20 @@ pub fn publish_new(
+     data: &[u8],
+     used: usize,
+ ) -> Published
+-    uses io;
++    uses fs
++    ensures used > data.len() ==> result == Published::Refused
++    ensures (stage_len == 0 || stage_len > stage.len()) ==> result == Published::Refused
++    ensures (name_len == 0 || name_len > destination.len()) ==> result == Published::Refused
++    ensures forall |k in 0..stage.len()|
++        k < stage_len && stage[k] == 0 ==> result == Published::Refused
++    ensures forall |k in 0..destination.len()|
++        k < name_len && destination[k] == 0 ==> result == Published::Refused
++    ensures stage_len == name_len && stage@ == destination@ ==> result == Published::Refused;
++
++example publish_new("a", 1, "b", 1, [1], 2) == Published::Refused;
++example publish_new("a", 2, "b", 1, [], 0) != Published::Complete;
++example publish_new("a", 1, "a", 1, [], 0) == Published::Refused;
++example publish_new("", 0, "b", 1, [], 0) != Published::CleanupPending;
++example publish_new([65, 0], 2, "b", 1, [], 0) == Published::Refused;
++example publish_new("a", 1, [0], 1, [], 0) == Published::Refused;
++example publish_new("a", 1, "b", 2, [], 0) == Published::Refused;

@@ -1,0 +1,50 @@
+import Machine
+import CarryLinked
+import CarryCore
+
+namespace NiuePay.A64
+open NiuePay.Batch
+set_option maxRecDepth 8192
+set_option maxHeartbeats 4000000
+
+def carryBytes : List Nat := [@BYTES@]
+def carryImage : List Nat := [@WORDS@]
+
+theorem carryEndian : readWords carryBytes = some carryImage := by rfl
+
+private theorem liftedCarryEntry (n : Lengths) (t : Totals) :
+    carryEntryRun carryImage n t = @ENTRY@ := by rfl
+
+theorem carryEntry (n : Lengths) (t : Totals) :
+    carryEntryRun carryImage n t = some (start n t) := by
+  rw [liftedCarryEntry, ← carryStartEq]
+  unfold carryStart
+  simp only [apply_ite some]
+
+private theorem liftedCarryIteration (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    carryIterationRun carryImage n i t r = @ITERATION@ := by rfl
+
+theorem carryStep (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    carryIterationRun carryImage n i t r = some (advance n i t r) := by
+  rw [liftedCarryIteration, ← carryAdvanceEq]
+  unfold carryAdvance
+  simp only [apply_ite some]
+
+theorem carryDecoded (n : Lengths) (t : Totals) (rows : List Row) :
+    carryDecodedMachine carryBytes n t rows = batchMachine (start n t) (advance n) rows :=
+  carryDecodedMachine_eq carryEndian n t rows _ _ (carryEntry n t) (carryStep n)
+
+/-- The optimized source machine and the 128-byte-frame binary agree for
+every legal input. The result includes all partial prefixes and refusals. -/
+theorem carryExecution (n : Lengths) (t : Totals) (rows : List Row)
+    (size : n.valid → rows.length = n.kind.toNat) :
+    let core := carryMachine n t rows
+    let machine := carryDecodedMachine carryBytes n t rows
+    ∃ out, core.returns .entry out ∧ machine.returns .entry out ∧
+      (∀ other, core.returns .entry other → out = other) ∧
+      (∀ other, machine.returns .entry other → out = other) ∧ BatchPost n t rows out := by
+  rw [carryCore, carryDecoded]
+  exact coreLinkedBatch n t rows size
+
+#print axioms carryExecution
+end NiuePay.A64

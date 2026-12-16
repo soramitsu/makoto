@@ -123,6 +123,8 @@ mod tests {
                     ty: Ty::Array(Box::new(Ty::Int(makoto_core::IntTy::U8)), 65_535),
                 }],
                 copy: false,
+                linear: false,
+                origin: None,
                 span: makoto_base::Span::DUMMY,
             })],
         };

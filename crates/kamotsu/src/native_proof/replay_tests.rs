@@ -16,16 +16,7 @@ pub(super) fn generate(source: &str) -> (Generated, DefinitionBodies) {
     let definitions = DefinitionBodies::from_program(&p).unwrap();
     let obligations = ukehi::enumerate(&p).unwrap();
     let bundle = ukehi::emit(&p, &obligations).unwrap();
-    let spec_fns = p
-        .spec_fns
-        .iter()
-        .map(|sf| prove::SpecFnSite {
-            lean: format!("MakotoPkg.m_{}.sf_{}", sf.name.module, sf.name.name),
-            source: sf.name.to_string(),
-            span: sf.span,
-            recursive: sf.recursive,
-        })
-        .collect();
+    let spec_fns = p.spec_fns.iter().map(prove::SpecFnSite::from).collect();
     let generated = Generated {
         obligations,
         bundle,
@@ -95,6 +86,7 @@ pub(super) fn certificate(
         components: vec![],
         cuts: vec![],
         steps: vec![],
+        prepared: false,
         weights: vec![],
     };
     if matches!(
@@ -192,6 +184,25 @@ fn exercise(source: &str, changed: &str, class: Class, rule: Translation) {
             }
         ),
         "{result:?}"
+    );
+}
+
+#[test]
+fn predicate_equation_retains_its_own_bound_index() {
+    let source = r#"
+spec fn bounded(k: int) -> bool {
+    forall |i in 0..k| i + 1 <= k
+}
+fn test(k: usize) { assert bounded(k as int); }
+fn main() {}
+"#;
+    // For k = 1, the edited statement fails at i = 0. Keep the exact same
+    // call in the goal and rebind the evidence to the changed definition.
+    exercise(
+        source,
+        &source.replace("i + 1", "i + 2"),
+        Class::Assert,
+        Translation::Recursive,
     );
 }
 
@@ -376,7 +387,16 @@ fn concrete_recursion_needs_the_last_cell() {
     );
 }
 
+mod cache_poison;
+mod closed_store;
+mod fold_step;
 mod frames;
+mod host_equality;
+mod linear4;
+mod map_cancel;
+mod map_updates;
 mod paths;
+mod record_paths;
 mod structural;
+mod structural_wf;
 mod tree;

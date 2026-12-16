@@ -1,5 +1,6 @@
 //! `MakotoPkg/Defs.lean` (appendix A1 §1, §3, §7).
 
+use crate::countdown::linked;
 use crate::names::{self, shape, R, U_DEFS_ORDER, U_PRINT};
 use crate::render::*;
 use crate::term::*;
@@ -37,62 +38,14 @@ fn type_deps(p: &Program, t: &Ty, out: &mut BTreeSet<usize>, span: Span) -> R<()
         }
         Ty::Refined(id) => type_deps(p, &refine_def(p, *id, span)?.base, out, span)?,
         Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) => type_deps(p, e, out, span)?,
+        Ty::Box(e) | Ty::Shared(e) | Ty::Vec(e) | Ty::MathSet(e) => type_deps(p, e, out, span)?,
+        Ty::MathMap(k, v) => {
+            type_deps(p, k, out, span)?;
+            type_deps(p, v, out, span)?;
+        }
         _ => {}
     }
     Ok(())
-}
-
-/// Spec functions a specification expression calls.
-fn spec_calls(e: &Spec, out: &mut BTreeSet<usize>) {
-    makoto_validate::build::visit_spec(e, &mut |n| {
-        if let SpecKind::Call(f, _) = &n.kind {
-            out.insert(f.index());
-        }
-        // Binder types can carry refinements whose predicates call spec functions; those are
-        // reached through `ty_spec_calls` by the caller for parameters only. Quantifier
-        // binders' `wf` is inline in the body, so trace it here as well.
-    });
-}
-
-/// Spec functions reachable from the refinement predicates of a type.
-fn ty_spec_calls(p: &Program, t: &Ty, out: &mut BTreeSet<usize>, seen: &mut BTreeSet<usize>) {
-    match t {
-        Ty::Refined(id) => {
-            if seen.insert(id.index()) {
-                if let Some(TypeDef::Refine(r)) = p.types.get(id.index()) {
-                    spec_calls(&r.pred, out);
-                    ty_spec_calls(p, &r.base, out, seen);
-                }
-            }
-        }
-        Ty::Struct(id) => {
-            if seen.insert(id.index()) {
-                if let Some(TypeDef::Struct(s)) = p.types.get(id.index()) {
-                    for f in &s.fields {
-                        ty_spec_calls(p, &f.ty, out, seen);
-                    }
-                }
-            }
-        }
-        Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) => ty_spec_calls(p, e, out, seen),
-        _ => {}
-    }
-}
-
-/// Quantifier, `let` and pattern binder types inside an expression.
-fn binder_types(e: &Spec, out: &mut Vec<Ty>) {
-    makoto_validate::build::visit_spec(e, &mut |n| match &n.kind {
-        SpecKind::Forall(bs, _) | SpecKind::Exists(bs, _) => out.extend(bs.iter().map(|b| b.ty.clone())),
-        SpecKind::Let(b, _, _) => out.push(b.ty.clone()),
-        SpecKind::Match(_, arms) => {
-            for a in arms {
-                if let SpecPattern::Some(Some(b)) = &a.pattern {
-                    out.push(b.ty.clone());
-                }
-            }
-        }
-        _ => {}
-    });
 }
 
 /// The dependency-ready order with the smallest table index first (A1 §1).
@@ -114,6 +67,21 @@ fn ready_order(n: usize, deps: &[BTreeSet<usize>], what: &str) -> R<Vec<usize>> 
     Ok(order)
 }
 
+/// Validate the same dependency graph before emitting declarations and
+/// before exposing equations to the native checker. Direct decreasing calls
+/// have already been removed, so a self edge here must not be ignored.
+pub(crate) fn spec_order(p: &Program) -> R<Vec<usize>> {
+    let ns = p.spec_fns.len();
+    let sdeps = makoto_validate::dependencies::spec_dependencies(p);
+    for (i, deps) in sdeps.iter().enumerate() {
+        if deps.contains(&i) || deps.iter().any(|j| *j >= ns) {
+            return Err(Diagnostic::error(U_DEFS_ORDER, p.spec_fns[i].span,
+                format!("invalid spec function dependency of `{}`: a cycle or missing declaration", p.spec_fns[i].name)));
+        }
+    }
+    ready_order(ns, &sdeps, "spec functions")
+}
+
 /// The text of `MakotoPkg/Defs.lean`.
 pub(crate) fn defs_text(p: &Program) -> R<String> {
     let mut blocks = Vec::new();
@@ -126,57 +94,58 @@ pub(crate) fn defs_text(p: &Program) -> R<String> {
                 type_deps(p, &f.ty, &mut tdeps[i], s.span)?;
             }
         }
+        if let TypeDef::Enum(e) = t {
+            for k in 0..e.variants.len() as u32 {
+                for f in e.payload(k) {
+                    type_deps(p, f, &mut tdeps[i], e.span)?;
+                }
+            }
+        }
     }
+    let mut helpers = Vec::new();
     for i in ready_order(nt, &tdeps, "struct and enum types")? {
+        let id = TypeId(i as u32);
         match &p.types[i] {
-            TypeDef::Struct(s) => blocks.push(struct_block(p, TypeId(i as u32), s)?),
+            TypeDef::Struct(s) => {
+                let tail = recursive::tail(p, id, s)?;
+                if tail.is_none() && tdeps[i].contains(&i) {
+                    return Err(shape(s.span, "a recursive type without a single Option<Box<Self>> field"));
+                }
+                blocks.push(struct_block(p, id, s, tail.is_some())?);
+                if let Some(tail) = tail {
+                    helpers.push(recursive::helper(p, id, s, tail)?);
+                }
+            }
+            TypeDef::Enum(e) if tdeps[i].contains(&i) => return Err(shape(e.span, "a recursive type through an enum")),
+            TypeDef::Enum(e) if e.has_payloads() => blocks.push(payload_enum_block(p, id, e)?),
             TypeDef::Enum(e) => blocks.push(enum_block(e)?),
             TypeDef::Refine(_) => {}
         }
     }
+    // A field predicate can mention constructors of other types. All carriers are now in scope.
+    blocks.extend(helpers);
     // Phase 2: spec functions.
-    let ns = p.spec_fns.len();
-    let mut sdeps = vec![BTreeSet::new(); ns];
-    for (i, sf) in p.spec_fns.iter().enumerate() {
-        let d = &mut sdeps[i];
-        for c in &sf.requires {
-            spec_calls(&c.prop, d);
-        }
-        for m in &sf.decreases {
-            spec_calls(m, d);
-        }
-        spec_calls(&sf.body, d);
-        let mut seen = BTreeSet::new();
-        for prm in &sf.params {
-            if let Some(l) = sf.locals.get(prm.index()) {
-                ty_spec_calls(p, &l.ty, d, &mut seen);
-            }
-        }
-        ty_spec_calls(p, &sf.ret, d, &mut seen);
-        let mut tys = Vec::new();
-        binder_types(&sf.body, &mut tys);
-        for t in &tys {
-            ty_spec_calls(p, t, d, &mut seen);
-        }
-        d.retain(|x| *x < ns);
-    }
-    for i in ready_order(ns, &sdeps, "spec functions")? {
+    for i in spec_order(p)? {
         blocks.push(spec_fn_block(p, &p.spec_fns[i])?);
     }
     Ok(module(DEFS_PROLOGUE, &blocks, DEFS_FOOTER))
 }
 
-fn struct_block(p: &Program, id: TypeId, s: &StructDef) -> R<String> {
+fn struct_block(p: &Program, id: TypeId, s: &StructDef, recursive: bool) -> R<String> {
     let m = names::ident(&s.name.module, "module", s.span)?;
-    let n = names::ident(&s.name.name, "type", s.span)?;
+    let n = names::type_component(&s.name.name, s.origin, s.span)?;
     let mut pr = Printer::new();
     pr.push_str(&format!("structure m_{m}.T_{n} where\n"));
-    for f in &s.fields {
-        pr.push_str(&format!("  f_{} : ", names::ident(&f.name, "field", s.span)?));
+    for (i, f) in s.fields.iter().enumerate() {
+        pr.push_str(&format!("  f_{} : ", names::field_component(s, i, s.span)?));
         pr.carrier(&carrier(p, &f.ty, s.span)?);
         pr.push_str("\n");
     }
-    pr.push_str("deriving DecidableEq\n");
+    if recursive {
+        pr.push_str(&format!("instance : DecidableEq MakotoPkg.m_{m}.T_{n} := Classical.typeDecidableEq _\n"));
+    } else {
+        pr.push_str("deriving DecidableEq\n");
+    }
     pr.push_str(&format!("instance : Inhabited MakotoPkg.m_{m}.T_{n} :=\n  ⟨"));
     pr.term(&default_term(p, &Ty::Struct(id), s.span)?).map_err(|e| print_err(s.span, e))?;
     pr.push_str("⟩\n");
@@ -185,7 +154,7 @@ fn struct_block(p: &Program, id: TypeId, s: &StructDef) -> R<String> {
 
 fn enum_block(e: &EnumDef) -> R<String> {
     let m = names::ident(&e.name.module, "module", e.span)?;
-    let n = names::ident(&e.name.name, "type", e.span)?;
+    let n = names::type_component(&e.name.name, e.origin, e.span)?;
     let mut out = format!("inductive m_{m}.T_{n} where\n ");
     let mut first = None;
     for v in &e.variants {
@@ -197,6 +166,71 @@ fn enum_block(e: &EnumDef) -> R<String> {
     out.push_str("\nderiving DecidableEq\n");
     out.push_str(&format!("instance : Inhabited MakotoPkg.m_{m}.T_{n} := ⟨MakotoPkg.m_{m}.T_{n}.v_{first}⟩\n"));
     Ok(out)
+}
+
+/// [0.2] An enum with payloads (A1 §11.1, §11.2): the inductive with one constructor per
+/// variant taking the payload carriers in order, its `Inhabited` instance (the default of
+/// variant 0), the tag helper `tag_<E>` and one projector `field_<E>_<k>_<i>` per payload
+/// field, which returns the carrier default on the other variants.
+fn payload_enum_block(p: &Program, id: TypeId, e: &EnumDef) -> R<String> {
+    let m = names::ident(&e.name.module, "module", e.span)?;
+    let n = names::type_component(&e.name.name, e.origin, e.span)?;
+    let full = format!("MakotoPkg.m_{m}.T_{n}");
+    let mut variants = Vec::new();
+    for v in &e.variants {
+        variants.push(names::ident(v, "variant", e.span)?);
+    }
+    if variants.is_empty() {
+        return Err(shape(e.span, "an enum without variants"));
+    }
+    let mut pr = Printer::new();
+    pr.push_str(&format!("inductive m_{m}.T_{n} where\n"));
+    for (k, v) in variants.iter().enumerate() {
+        pr.push_str(&format!("  | v_{v}"));
+        for (i, f) in e.payload(k as u32).iter().enumerate() {
+            pr.push_str(&format!(" (p{i} : "));
+            pr.carrier(&carrier(p, f, e.span)?);
+            pr.push_str(")");
+        }
+        pr.push_str("\n");
+    }
+    pr.push_str("deriving DecidableEq\n");
+    pr.push_str(&format!("instance : Inhabited {full} :=\n  ⟨"));
+    pr.term(&default_term(p, &Ty::Enum(id), e.span)?).map_err(|x| print_err(e.span, x))?;
+    pr.push_str("⟩\n");
+    // The constructor pattern of variant `k`, naming payload `i` as `p<i>` when `keep`.
+    let pat = |k: usize, keep: Option<usize>| {
+        let mut s = format!("  | .v_{}", variants[k]);
+        for i in 0..e.payload(k as u32).len() {
+            if keep == Some(i) {
+                s.push_str(&format!(" p{i}"));
+            } else {
+                s.push_str(" _");
+            }
+        }
+        s
+    };
+    pr.push_str(&format!("def m_{m}.tag_{n} : {full} → Int\n"));
+    for k in 0..variants.len() {
+        pr.push_str(&format!("{} => ({k} : Int)\n", pat(k, None)));
+    }
+    for k in 0..variants.len() {
+        for (i, f) in e.payload(k as u32).iter().enumerate() {
+            pr.push_str(&format!("def m_{m}.field_{n}_{k}_{i} : {full} → "));
+            pr.carrier(&carrier(p, f, e.span)?);
+            pr.push_str("\n");
+            pr.push_str(&format!("{} => p{i}\n", pat(k, Some(i))));
+            // A wildcard alternative only where another variant exists (Lean rejects a
+            // redundant alternative).
+            if variants.len() > 1 {
+                pr.push_str("  | _ => ");
+                pr.term(&default_term(p, f, e.span)?).map_err(|x| print_err(e.span, x))?;
+                pr.push_str("\n");
+            }
+        }
+    }
+    let _ = id;
+    Ok(pr.finish())
 }
 
 /// Typed components shared by the canonical printer and native unfolding.
@@ -259,11 +293,79 @@ pub(crate) fn termination_components(p: &Program, sf: &SpecFn, def: &Definition)
     }).collect()
 }
 
+/// In a linked countdown Lean needs the equation of the `some` branch.
+/// Keep the guard, let, branches and default from the same typed declaration
+/// checked by the recognizer. Only the match gains a proof binder.
+fn linked_body(pr: &mut Printer, body: &Term) -> Result<(String, String), PrintError> {
+    let malformed = || PrintError("unexpected linked countdown body".into());
+    let Term::CDite(c, g, domain, yes, no) = body else { return Err(malformed()) };
+    let Term::Let(local, ty, value, rest) = yes.as_ref() else { return Err(malformed()) };
+    let Term::Match(scrutinee, arms) = rest.as_ref() else { return Err(malformed()) };
+    let [(Pat::None, empty), (Pat::Some(Some(b)), step)] = arms.as_slice() else {
+        return Err(malformed());
+    };
+    pr.push_str("@dite ");
+    pr.atomic(&Term::Type(c.clone()))?;
+    pr.push_str(" ");
+    pr.atomic(domain)?;
+    let guard = pr.open(g);
+    pr.push_str(&format!(" (Classical.propDecidable _) (fun {guard} => "));
+    let local_name = pr.open(local);
+    pr.push_str(&format!("let {local_name} : "));
+    pr.carrier(ty);
+    pr.push_str(" := ");
+    pr.term(value)?;
+    pr.push_str("; match hbranch : ");
+    pr.atomic(scrutinee)?;
+    pr.push_str(" with | none => ");
+    pr.atomic(empty)?;
+    let payload = pr.open(b);
+    pr.push_str(&format!(" | some {payload} => "));
+    pr.atomic(step)?;
+    pr.close(2);
+    pr.push_str(&format!(") (fun {guard} => "));
+    pr.term(no)?;
+    pr.push_str(")");
+    pr.close(1);
+    Ok((guard, payload))
+}
+
+/// Recover the raw strict decrease from the active domain guard. The
+/// branch equation initially mentions the synthetic match let. Its typed
+/// copy exposes the original argument to `rw` by definitional equality.
+fn linked_decrease(
+    pr: &mut Printer, def: &Definition, link: &linked::Linked, guard: &str, payload: &str, span: Span,
+) -> R<()> {
+    let [_, (history, _, _)] = def.params.as_slice() else {
+        return Err(shape(span, "unexpected linked countdown parameters"));
+    };
+    let module = names::ident(&link.measure.module, "module", span)?;
+    let name = names::spec_component(&link.measure.name, span)?;
+    let tail = names::ident(&link.tail, "field", span)?;
+    let depth = names::ident(&link.depth, "field", span)?;
+    let history_path = &link.history_path;
+    let bound_path = &link.bound_path;
+    pr.push_str(&format!("
+decreasing_by
+  refine Makoto.Termination.embedLast ?_
+  have node := {guard}{history_path} {payload} hbranch
+  have inv := node.2
+  have bound : 0 ≤ {payload}.{depth} := node{bound_path}
+  have root : "));
+    pr.term(&history.var()).map_err(|e| print_err(span, e))?;
+    pr.push_str(&format!(" = some {payload} := hbranch
+  rw [root]
+  unfold MakotoPkg.m_{module}.sf_{name}
+  cases link : {payload}.{tail} <;> simp [link] at inv ⊢ <;> omega
+"));
+    Ok(())
+}
+
 /// A spec function definition (A1 §7).
 fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
     let span = sf.span;
     let m = names::ident(&sf.name.module, "module", span)?;
-    let n = names::ident(&sf.name.name, "spec function", span)?;
+    let n = names::spec_component(&sf.name.name, span)?;
     let def = definition(p, sf)?;
     let Definition { params, result: ret_c, body, .. } = &def;
     let mut pr = Printer::new();
@@ -277,7 +379,14 @@ fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
     pr.push_str(" : ");
     pr.carrier(ret_c);
     pr.push_str(" :=\n  ");
-    pr.term(body).map_err(|e| print_err(span, e))?;
+    let linked = if sf.recursive { linked::recognize(p, sf, &def)? } else { None };
+    let edge = if let Some(link) = linked {
+        let (guard, payload) = linked_body(&mut pr, body).map_err(|e| print_err(span, e))?;
+        Some((link, guard, payload))
+    } else {
+        pr.term(body).map_err(|e| print_err(span, e))?;
+        None
+    };
     pr.push_str("\n");
     if sf.recursive {
         let comps = termination_components(p, sf, &def)?;
@@ -294,8 +403,148 @@ fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
         if comps.len() > 1 {
             pr.push_str(")");
         }
-        pr.push_str("\ndecreasing_by makoto_decreasing\n");
+        if let Some((link, guard, payload)) = edge {
+            linked_decrease(&mut pr, &def, &link, &guard, &payload, span)?;
+        } else {
+            pr.push_str("\ndecreasing_by makoto_decreasing\n");
+        }
     }
     pr.close(params.len());
     Ok(pr.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{emit_with_jobs, enumerate_with, Rules};
+    use makoto_front::{check_linked_package_as, LanguageProfile, Options};
+
+    #[test]
+    fn spec_dependencies_order_predicates_hidden_in_nested_payloads() {
+        use makoto_core::Ty;
+        use makoto_validate::build::*;
+
+        let mut b = ProgramBuilder::new("proofs");
+        let outer = b.reserve_spec_fn();
+        let helper = b.reserve_spec_fn();
+        let base = Ty::Struct(b.add_struct("main", "Cell", &[("ok", Ty::Bool)], false));
+        let pred = s_call(helper, vec![s_self(base.clone())], Ty::Bool);
+        let r = Ty::Refined(b.add_refine("main", "Checked", base.clone(), pred));
+        let payload = Ty::Box(Box::new(r));
+        let packet = Ty::Enum(b.add_payload_enum("main", "Packet", &[("Empty", vec![]), ("Data", vec![payload])]));
+        let nested = Ty::Shared(Box::new(Ty::Vec(Box::new(packet))));
+        let mut f = SpecFnBuilder::new("main", "outer", Ty::Bool);
+        let guard = s_forall(vec![f.binder("unused", nested)], s_bool(false));
+        b.define_spec_fn(outer, f.finish(None, guard));
+        let mut g = SpecFnBuilder::new("main", "helper", Ty::Bool);
+        g.param("cell", base);
+        b.define_spec_fn(helper, g.finish(None, s_bool(true)));
+        let mut p = b.finish();
+        makoto_validate::validate_partial(&p).unwrap();
+        let text = super::defs_text(&p).unwrap();
+        let (before, after) = text.split_once("def m_main.sf_outer ").unwrap();
+        assert!(before.contains("def m_main.sf_helper "));
+        assert!(after.contains("MakotoPkg.m_main.sf_helper"));
+        crate::DefinitionBodies::from_program(&p).unwrap();
+
+        // Without the predicate call the original index order wins the tie.
+        let makoto_core::TypeDef::Refine(def) = &mut p.types[1] else { unreachable!() };
+        def.pred = s_bool(true);
+        let text = super::defs_text(&p).unwrap();
+        assert!(text.split_once("def m_main.sf_helper ").unwrap().0.contains("def m_main.sf_outer "));
+    }
+
+    #[test]
+    fn spec_dependencies_follow_range_endpoints_in_a_recursive_domain() {
+        use makoto_core::{Ty, TypeDef};
+        use makoto_validate::build::*;
+
+        let mut b = ProgramBuilder::new("proofs");
+        let count = b.reserve_spec_fn();
+        let limit = b.add_spec_fn(SpecFnBuilder::new("main", "limit", Ty::MathInt).finish(None, s_int(3)));
+        let base = Ty::Struct(b.add_struct("main", "Cell", &[("ok", Ty::Bool)], false));
+        let bounded = |end| {
+            let i = Locals::default().range_binder("i", s_int(0), end);
+            s_forall(vec![i], s_field(s_self(base.clone()), 0, Ty::Bool))
+        };
+        let id = b.add_refine("main", "Checked", base.clone(), bounded(s_call(limit, vec![], Ty::MathInt)));
+        let mut f = SpecFnBuilder::new("main", "count", Ty::MathInt);
+        let cell = f.param("cell", Ty::Refined(id));
+        let n = f.param("n", Ty::MathInt);
+        let n = f.var(n);
+        f.decreases(n.clone());
+        let next = s_call(count, vec![f.var(cell), s_sub(n.clone(), s_int(1))], Ty::MathInt);
+        b.define_spec_fn(count, f.finish(Some(count), s_if(s_gt(n, s_int(0)), next, s_int(0))));
+        let mut p = b.finish();
+        makoto_validate::validate_partial(&p).unwrap();
+        let text = super::defs_text(&p).unwrap();
+        let (before, after) = text.split_once("def m_main.sf_count ").unwrap();
+        assert!(before.contains("def m_main.sf_limit "));
+        assert!(after.contains("MakotoPkg.m_main.sf_limit"));
+
+        // Only the range endpoint changes. This second self-call is in the
+        // input guard, outside the checked decrease of the recursive body.
+        let TypeDef::Refine(r) = &mut p.types[id.index()] else { unreachable!() };
+        let self_arg = s_coerce(s_self(base.clone()), Ty::Refined(id));
+        r.pred = bounded(s_call(count, vec![self_arg, s_int(0)], Ty::MathInt));
+        let errors = makoto_validate::validate_partial(&p).unwrap_err();
+        assert!(errors.iter().all(|d| d.code == makoto_validate::validate::E_CALL_GRAPH), "{errors:?}");
+        assert_eq!(super::defs_text(&p).unwrap_err().code, super::U_DEFS_ORDER);
+    }
+
+    #[test]
+    fn spec_dependencies_reject_a_hidden_self_edge_before_emission() {
+        use makoto_core::{IntTy, Ty};
+        use makoto_validate::build::*;
+
+        let mut b = ProgramBuilder::new("proofs");
+        let id = b.reserve_spec_fn();
+        let pred = s_call(id, vec![], Ty::Bool);
+        let r = Ty::Refined(b.add_refine("main", "Byte", Ty::Int(IntTy::U8), pred));
+        let mut f = SpecFnBuilder::new("main", "check", Ty::Bool);
+        let guard = s_forall(vec![f.binder("unused", r)], s_bool(false));
+        b.define_spec_fn(id, f.finish(None, guard));
+        let p = b.finish();
+        assert_eq!(super::defs_text(&p).unwrap_err().code, super::U_DEFS_ORDER);
+        assert_eq!(crate::DefinitionBodies::from_program(&p).unwrap_err().code, super::U_DEFS_ORDER);
+    }
+
+    const CHAIN: &str = "
+        struct Link { rank: u64, next: Option<Box<Link>> }
+            invariant |p| match p.next { Some(q) => q.rank < p.rank, None => true, }
+        spec fn height(input: Option<Box<Link>>) -> int {
+            match input { Some(t) => t.rank + 1, None => 0, }
+        }
+        spec fn walk(total: int, chain: Option<Box<Link>>) -> int decreases height(chain) {
+            match chain { None => total, Some(piece) => walk(total, piece.next), }
+        }
+        fn main() {}";
+
+    fn render(source: &str) -> String {
+        let p = check_linked_package_as(
+            LanguageProfile::V0_2, &[("src/main.mkt", source.as_bytes())], &Options::default(), &[],
+        ).unwrap().program;
+        makoto_validate::validate(&p).unwrap();
+        let obs = enumerate_with(&p, Rules::V2).unwrap();
+        emit_with_jobs(&p, &obs, 1).unwrap().defs
+    }
+
+    #[test]
+    fn linked_decrease_uses_actual_projection_paths_and_branch() {
+        let text = render(CHAIN);
+        let body = text.split_once("def m_main.sf_walk ").unwrap().1;
+        assert_eq!(body.matches("match hbranch : ").count(), 1);
+        assert!(body.contains(":= x0_chain; match hbranch : m0 with | none => x0_total | some b0_piece =>"));
+        assert!(body.contains("termination_by ((MakotoPkg.m_main.sf_height x0_chain) + (1 : Int)).toNat"));
+        assert!(body.contains("have node := g0 b0_piece hbranch"));
+        assert!(body.contains("have bound : 0 ≤ b0_piece.f_rank := node.1.1.1"));
+        assert!(body.contains("have root : x0_chain = some b0_piece := hbranch"));
+        assert!(body.contains("unfold MakotoPkg.m_main.sf_height\n  cases link : b0_piece.f_next"));
+    }
+
+    #[test]
+    fn weak_link_invariant_gets_no_strict_decrease() {
+        let text = render(&CHAIN.replace("q.rank < p.rank", "q.rank <= p.rank"));
+        assert!(!text.contains("hbranch"));
+        assert!(text.contains("decreasing_by makoto_decreasing"));
+    }
 }

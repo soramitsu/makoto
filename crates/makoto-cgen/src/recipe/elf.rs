@@ -45,6 +45,25 @@ fn contents<'a>(image: &'a [u8], section: &[u8]) -> Result<&'a [u8], &'static st
 // A static link resolves libc references inside the finished image. Check the
 // compiler's object before linking, while those references are still visible.
 pub(super) fn inspect_object(image: &[u8], machine: u16) -> Result<(), &'static str> {
+    inspect_object_for(image, machine, false)
+}
+
+pub(super) fn inspect_services_object(image: &[u8], machine: u16) -> Result<(), &'static str> {
+    inspect_object_for(image, machine, true)
+}
+
+// Only public declarations from the embedded ABI can extend the generated
+// object's import list. Unlinked external libraries cannot satisfy these calls.
+fn runtime_import(name: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(name) else { return false };
+    if !name.starts_with("mk_") { return false; }
+    include_str!("../rt_abi.h").lines().any(|line| {
+        let Some((decl, _)) = line.split_once('(') else { return false };
+        matches!(decl.split_once(' '), Some(("void" | "uint64_t" | "int64_t" | "uint32_t", n)) if n.trim_start_matches('*') == name)
+    })
+}
+
+fn inspect_object_for(image: &[u8], machine: u16, runtime: bool) -> Result<(), &'static str> {
     let header = image.get(..ELF_HEADER).ok_or("truncated ELF object")?;
     if &header[..7] != b"\x7fELF\x02\x01\x01"
         || !matches!(machine, X86_64 | AARCH64)
@@ -90,7 +109,7 @@ pub(super) fn inspect_object(image: &[u8], machine: u16) -> Result<(), &'static 
             b"__cpu_model" | b"__cpu_indicator_init" | b"__cpu_features2" => machine == X86_64,
             _ => false,
         };
-        if !allowed {
+        if !allowed && !(runtime && runtime_import(&name[..end])) {
             return Err("generated Linux object references an unsupported external symbol");
         }
     }
@@ -366,6 +385,19 @@ mod tests {
         bytes[284] = 0x10; // STB_GLOBAL | STT_NOTYPE
         bytes[305..312].copy_from_slice(b"memcpy\0");
         bytes
+    }
+
+    #[test]
+    fn only_services_objects_can_import_the_embedded_runtime_abi() {
+        for machine in [X86_64, AARCH64] {
+            for name in ["mk_os_steady_ms", "mk_os_random", "mk_os_random_extra", "mk_", "getpid", "mi_malloc"] {
+                let mut bytes = object(machine);
+                bytes[305..336].fill(0);
+                bytes[305..305 + name.len()].copy_from_slice(name.as_bytes());
+                assert!(inspect_object(&bytes, machine).is_err(), "{name}");
+                assert_eq!(inspect_services_object(&bytes, machine).is_ok(), matches!(name, "mk_os_steady_ms" | "mk_os_random"), "{name}");
+            }
+        }
     }
 
     #[test]

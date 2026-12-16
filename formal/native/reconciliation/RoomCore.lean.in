@@ -1,0 +1,347 @@
+import PayCore
+import Headroom
+
+/-!
+The projection in room_core.py checks all six reachable functions in the
+released artifact and interprets every executable site. An outer none denotes
+a Core fault, distinct from returning a nonzero validation code. Entry chooses
+a loop once. Each backedge stays in that loop, even after the totals change.
+-/
+namespace NiuePay.Batch
+set_option maxRecDepth 8192
+
+private def callRow (checked : Option (Totals × Nat))
+    (resume : Totals → Nat → Option (Exit Totals)) : Option (Exit Totals) :=
+  match checked with
+  | none => none
+  | some (next, code) => resume next code
+
+inductive RoomDispatch where
+  | ret (out : Outcome Totals)
+  | more (fast : Bool) (index : Word) (totals : Totals)
+
+def roomCoreHas (t : Totals) (count : Word) : Option Bool :=
+  @HAS@
+
+def roomCoreAdd (hi lo v : Word) : Option (Word × Word) :=
+  @ROOM_ADD@
+
+-- The final argument occurs in the checked precondition. Its subtraction
+-- is executed at the call site even though the row body never reads it.
+set_option linter.unusedVariables false in
+def roomCoreRecord (t : Totals) (r : Row) (remaining : Word) : Option (Totals × Nat) :=
+  @ROOM_RECORD@
+
+def roomCoreEntry (n : Lengths) (t : Totals) : Option RoomDispatch :=
+  @ENTRY@
+
+set_option linter.unusedVariables false in
+def roomCoreFast (n : Lengths) (i : Word) (caller t : Totals) (r : Row) :
+    Option (Exit Totals) :=
+  @FAST@
+
+set_option linter.unusedVariables false in
+def roomCoreSlow (n : Lengths) (i : Word) (caller t : Totals) (r : Row) :
+    Option (Exit Totals) :=
+  @SLOW@
+
+/-- The slow loop still calls the verified payment row with its checked
+wide arithmetic. Its calls, reads, failure path and final stores coincide. -/
+theorem roomCoreSlowEq : roomCoreSlow = payIteration := by rfl
+
+private theorem within (x : Word) : x ≤ top :=
+  BitVec.le_def.mpr (Nat.le_of_lt_succ x.isLt)
+
+private theorem addBound (x y : Word) :
+    x ≤ top - y ↔ x.toNat + y.toNat < 2^64 := by
+  rw [BitVec.le_def, BitVec.toNat_sub_of_le (within y)]
+  change x.toNat ≤ 18446744073709551615 - y.toNat ↔ _
+  omega
+
+private theorem choose {α : Type} {p : Prop} [Decidable p] {a b z : Option α}
+    (yes : p → a = z) (no : ¬p → b = z) : (if p then a else b) = z := by
+  split <;> solve | apply yes; assumption | apply no; assumption
+
+theorem roomCoreHasEq (t : Totals) (count : Word) :
+    roomCoreHas t count = some (decide (hasRoom t count)) := by
+  simp only [roomCoreHas, within, if_true, ite_not]
+  repeat' (apply choose <;> intro)
+  all_goals simp only [hasRoom, *, and_true, and_false, false_and,
+    decide_true, decide_false]
+
+theorem roomCoreAddEq (hi lo v : Word) (high : hi.toNat < top.toNat) :
+    roomCoreAdd hi lo v = some (upper hi lo v, v + lo) := by
+  have one : hi.toNat + (1 : Word).toNat < 2^64 := by
+    change hi.toNat + 1 < 2^64
+    change hi.toNat < 18446744073709551615 at high
+    omega
+  have zero : hi.toNat + (0 : Word).toNat < 2^64 := hi.isLt
+  rw [← roomUpper_eq, BitVec.add_comm v lo]
+  simp only [roomCoreAdd, one, zero, if_true, roomUpper, BitVec.lt_def]
+  split <;> rfl
+
+private theorem enoughForOne {x count : Word} (pos : 0 < count.toNat)
+    (space : x.toNat + count.toNat ≤ top.toNat) :
+    x.toNat < top.toNat ∧ x ≠ top ∧ x.toNat + (1 : Word).toNat < 2^64 := by
+  change x.toNat + count.toNat ≤ 18446744073709551615 at space
+  change x.toNat < 18446744073709551615 ∧ x ≠ top ∧ x.toNat + 1 < 2^64
+  refine ⟨by omega, ?_, by omega⟩
+  intro eq
+  rw [eq] at space
+  change 18446744073709551615 + count.toNat ≤ 18446744073709551615 at space
+  omega
+
+set_option linter.unusedSimpArgs false in
+set_option maxHeartbeats 4000000 in
+theorem roomCoreRecordEq (t : Totals) (r : Row) (remaining : Word)
+    (pos : 0 < remaining.toNat) (space : Headroom t remaining.toNat) :
+    roomCoreRecord t r remaining = some (step t r) := by
+  obtain ⟨m, sh, ch, wh, p, qh, ph⟩ := space
+  obtain ⟨_, mlt, mfit⟩ := enoughForOne pos m
+  obtain ⟨_, plt, pfit⟩ := enoughForOne pos p
+  have shlt := (enoughForOne pos sh).1
+  have chlt := (enoughForOne pos ch).1
+  have whlt := (enoughForOne pos wh).1
+  have qhlt := (enoughForOne pos qh).1
+  have phlt := (enoughForOne pos ph).1
+  have sf : fits t.sh t.sl r.s := .inr (enoughForOne pos sh).2.1
+  have cf : fits t.ch t.cl r.c := .inr (enoughForOne pos ch).2.1
+  have wf : fits t.wh t.wl r.w := .inr (enoughForOne pos wh).2.1
+  have qf : fits t.qh t.ql r.n := .inr (enoughForOne pos qh).2.1
+  have pf : fits t.ph t.pl r.c := .inr (enoughForOne pos ph).2.1
+  simp only [roomCoreRecord, within, addBound, mfit, pfit, if_true, ite_not,
+    roomCoreAddEq _ _ _ shlt, roomCoreAddEq _ _ _ chlt, roomCoreAddEq _ _ _ whlt,
+    roomCoreAddEq _ _ _ qhlt, roomCoreAddEq _ _ _ phlt, Option.bind_some,
+    BitVec.add_comm r.c r.w,
+    show r.k.toNat = 0 ↔ r.k = 0 from (BitVec.toNat_eq (x := r.k) (y := 0)).symm,
+    show r.k.toNat = 1 ↔ r.k = 1 from (BitVec.toNat_eq (x := r.k) (y := 1)).symm]
+  simp only [step, mlt, plt, sf, cf, wf, qf, pf, and_self, if_true, if_false]
+  repeat' (apply choose <;> intro)
+  all_goals
+    simp -failIfUnchanged only [maintenanceFlags, paymentFlags, maintenance, payment,
+      *, ne_eq, not_true_eq_false, not_false_eq_true, and_true, true_and, and_false,
+      false_and, if_true, if_false, eq_self, BitVec.reduceEq] <;> simp_all [show r.c.toNat < 18446744073709551616 from r.c.isLt]
+  intro same
+  exact absurd same.symm (by assumption)
+
+private def dispatch (fast : Bool) : Exit Totals → RoomDispatch
+  | .ret out => .ret out
+  | .more i t => .more fast i t
+
+set_option linter.unusedSimpArgs false in
+theorem roomCoreEntryEq (n : Lengths) (t : Totals) :
+    roomCoreEntry n t = some (dispatch (decide (hasRoom t n.kind)) (referenceEntry n t)) := by
+  cases t
+  simp only [roomCoreEntry, roomCoreHasEq, Option.bind_some, ite_not,
+    show n.kind ≤ (65535 : Word) ↔ n.kind.toNat ≤ 65535 from BitVec.le_def,
+    show (0 : Word).toNat < n.kind.toNat ↔ ¬n.kind = 0 by
+      rw [BitVec.toNat_eq]; change 0 < n.kind.toNat ↔ ¬n.kind.toNat = 0; omega]
+  repeat' (apply choose <;> intro)
+  all_goals simp only [referenceEntry, Lengths.valid, *, and_true, true_and, and_false,
+    false_and, if_true, if_false, eq_self, dispatch] <;> simp_all [dispatch]
+
+/-- Both the actual subtraction and the positive remaining-row precondition
+are justified at a reached fast head. No underflow can silently turn a
+smaller count into a larger one. -/
+theorem roomCoreFastEq (n : Lengths) (i : Word) (caller t : Totals) (r : Row)
+    (shape : n.valid) (lt : i.toNat < n.kind.toNat)
+    (space : Headroom t (n.kind.toNat - i.toNat)) :
+    roomCoreFast n i caller t r = some (referenceIteration step n i t r) := by
+  have le : i ≤ n.kind := BitVec.le_def.mpr (Nat.le_of_lt lt)
+  have count := BitVec.toNat_sub_of_le le
+  have pos : 0 < (n.kind - i).toNat := by omega
+  have checked := roomCoreRecordEq t r (n.kind - i) pos (by rwa [count])
+  have inc := increment shape lt
+  have safe : i.toNat + (1 : Word).toNat < 2^64 := by
+    change i.toNat + 1 < 2^64
+    omega
+  have last : (i + 1).toNat < n.kind.toNat ↔ ¬i + 1 = n.kind := by
+    rw [BitVec.toNat_eq]
+    omega
+  obtain ⟨_, a, b, c, d, e, f, g⟩ := shape
+  simp only [roomCoreFast, a, b, c, d, e, f, g, lt, le, if_true, safe, last, ite_not,
+    BitVec.ofNat_toNat, BitVec.setWidth_eq, checked]
+  cases h : step t r with
+  | mk next code => simp [referenceIteration, h, callRow] <;> split <;> first | rfl | split <;> rfl
+
+inductive RoomPhase where
+  | entry
+  | head (fast : Bool) (index : Word) (totals : Totals)
+  | returned (out : Outcome Totals)
+
+private def phaseOf : RoomDispatch → RoomPhase
+  | .ret out => .returned out
+  | .more fast i t => .head fast i t
+
+private def embed (fast : Bool) : Phase Totals → RoomPhase
+  | .entry => .entry
+  | .head i t => .head fast i t
+  | .returned out => .returned out
+
+private theorem phaseDispatch (fast : Bool) (e : Exit Totals) :
+    phaseOf (dispatch fast e) = embed fast e.phase := by cases e <;> rfl
+
+def roomCoreMachine (n : Lengths) (caller : Totals) (rows : List Row) :
+    Machine Totals RoomPhase where
+  next
+    | .entry => (roomCoreEntry n caller).map phaseOf
+    | .head fast i t => rows[i.toNat]?.bind fun r =>
+      ((if fast then roomCoreFast else roomCoreSlow) n i caller t r).map
+        fun e => embed fast e.phase
+    | .returned _ => none
+  head h i t := ∃ fast, h = .head fast i t
+  observe
+    | .returned out => some out
+    | _ => none
+
+private def live (n : Lengths) (caller : Totals) : Phase Totals → Prop
+  | .head i t => n.valid ∧ i.toNat < n.kind.toNat ∧
+      (hasRoom caller n.kind → Headroom t (n.kind.toNat - i.toNat))
+  | _ => True
+
+variable {n : Lengths} {caller : Totals} {rows : List Row} {a b : Phase Totals}
+
+private theorem transfer (ok : live n caller a)
+    (edge : (roomLoop step n caller rows).next a = some b) :
+    let fast := decide (hasRoom caller n.kind)
+    (roomCoreMachine n caller rows).next (embed fast a) = some (embed fast b) ∧
+      live n caller b := by
+  dsimp only
+  cases a with
+  | returned => cases edge
+  | entry =>
+    change some (referenceEntry n caller).phase = some b at edge
+    rw [← Option.some.inj edge]
+    constructor
+    · simp only [embed, roomCoreMachine, roomCoreEntryEq, Option.map_some, phaseDispatch]
+    · unfold referenceEntry
+      split
+      · rename_i shape
+        split
+        · trivial
+        · rename_i nz
+          have pos : 0 < n.kind.toNat := Nat.pos_of_ne_zero
+            (fun zero => nz (BitVec.eq_of_toNat_eq zero))
+          exact ⟨shape, pos, fun h => by simpa using (hasRoom_iff _ _).mp h⟩
+      · trivial
+  | head i t =>
+    obtain ⟨shape, lt, space⟩ := ok
+    cases read : rows[i.toNat]? with
+    | none => simp [roomLoop, batchMachine, read] at edge
+    | some r =>
+      simp only [roomLoop, batchMachine, read, Option.map_some, Option.some.injEq] at edge
+      rw [← edge]
+      constructor
+      · simp only [embed, roomCoreMachine, read, Option.bind_some]
+        by_cases fast : hasRoom caller n.kind
+        · simp only [fast, decide_true, if_true, roomCoreFastEq n i caller t r shape lt (space fast),
+            Option.map_some]
+        · simp only [fast, decide_false, Bool.false_eq_true, if_false, roomCoreSlowEq,
+            payIterationEq, coreIterationCorrect n i caller t r shape lt, Option.map_some]
+      · unfold referenceIteration
+        dsimp only
+        split
+        · rename_i success
+          split
+          · trivial
+          · rename_i more
+            have ne : (i + 1).toNat ≠ n.kind.toNat :=
+              fun same => more (BitVec.eq_of_toNat_eq same)
+            have next := increment shape lt
+            refine ⟨shape, by omega, fun fast => ?_⟩
+            have rest := space fast
+            rw [show n.kind.toNat - i.toNat = n.kind.toNat - (i + 1).toNat + 1 by omega] at rest
+            exact roomRemaining rest (Prod.ext rfl success)
+        · trivial
+
+private theorem transferPath (path : (roomLoop step n caller rows).path .entry b) :
+    (roomCoreMachine n caller rows).path .entry (embed (decide (hasRoom caller n.kind)) b) ∧
+      live n caller b := by
+  induction path with
+  | single edge =>
+    obtain ⟨edge', ok⟩ := transfer (by trivial) edge
+    exact ⟨.single edge', ok⟩
+  | tail _ edge ih =>
+    obtain ⟨edge', ok⟩ := transfer ih.2 edge
+    exact ⟨.tail ih.1 edge', ok⟩
+
+/-- The invariant also holds at every intermediate reference head, including
+the first row that will be refused. Reuse this fact when interpreting code. -/
+theorem roomReached {i : Word} {t : Totals}
+    (path : (roomLoop step n caller rows).path .entry (.head i t)) :
+    n.valid ∧ i.toNat < n.kind.toNat ∧
+      (hasRoom caller n.kind → Headroom t (n.kind.toNat - i.toNat)) :=
+  (transferPath path).2
+
+/-- A single outcome for the actual projected Core, the semantic selection,
+and the checked reference. This includes malformed and empty batches,
+the first refusal with no partial write, and success through the last row. -/
+theorem roomCoreBatch (n : Lengths) (caller : Totals) (rows : List Row)
+    (size : n.valid → rows.length = n.kind.toNat) :
+    ∃ out, ((¬n.valid ∧ out = ⟨caller, 0, 7⟩) ∨ (n.valid ∧ Exact step caller rows out)) ∧
+      (roomCoreMachine n caller rows).returns .entry out ∧
+      (roomMachine n caller rows).returns .entry out ∧
+      (roomLoop step n caller rows).returns .entry out ∧
+      ∀ other, (roomCoreMachine n caller rows).returns .entry other ∨
+        (roomMachine n caller rows).returns .entry other ∨
+        (roomLoop step n caller rows).returns .entry other → out = other := by
+  obtain ⟨out, post, checked, selection, uniq⟩ := headroomBatch n caller rows size
+  have core : (roomCoreMachine n caller rows).returns .entry out := by
+    obtain ⟨last, path, _, seen⟩ := checked
+    cases last with
+    | returned x => exact ⟨.returned x, (transferPath path).1, rfl, seen⟩
+    | _ => cases seen
+  refine ⟨out, post, core, selection, checked, ?_⟩
+  rintro other (c | s | r)
+  · exact core.unique c
+  · exact uniq other (.inr s)
+  · exact uniq other (.inl r)
+
+#print axioms roomCoreHasEq
+#print axioms roomCoreAddEq
+#print axioms roomCoreRecordEq
+#print axioms roomCoreEntryEq
+#print axioms roomCoreFastEq
+#print axioms roomCoreSlowEq
+#print axioms roomReached
+#print axioms roomCoreBatch
+
+namespace RoomChecks
+private def zero : Totals := ⟨0,0,0,0,0,0,0,0,0,0,0,0⟩
+private def edge : Totals := { zero with m := top - 1, sh := top - 1, sl := top }
+private def maintenanceRow : Row := ⟨0,1,1,0,0,0,0,4⟩
+private def paymentRow : Row := ⟨1,1,1,0,1,1,1,11⟩
+private def unitShape : Lengths := ⟨1,1,1,1,1,1,1,1⟩
+private def dispatchCode : RoomDispatch → Nat
+  | .ret out => out.code
+  | .more fast _ _ => if fast then 8 else 9
+
+-- Boundary examples evaluate the generated definitions in the kernel.
+example : roomCoreHas edge 1 = some true := by decide +kernel
+example : roomCoreHas edge 2 = some false := by decide +kernel
+example : roomCoreHas { zero with ph := top } 0 = some true := by decide +kernel
+example : roomCoreHas { zero with ph := top } 1 = some false := by decide +kernel
+example : (roomCoreRecord edge maintenanceRow 1).map (·.1.sh) = some top := by decide +kernel
+example : (roomCoreRecord edge maintenanceRow 1).map (·.1.sl) = some 0 := by decide +kernel
+example : (roomCoreRecord edge maintenanceRow 1).map (·.1.m) = some top := by decide +kernel
+example : (payRecord { zero with m := top, sh := top, sl := top } maintenanceRow).map Prod.snd =
+    some 4 := by decide +kernel
+example : (payRecord { zero with sh := top, sl := top } maintenanceRow).map Prod.snd =
+    some 5 := by decide +kernel
+example : (roomCoreRecord zero { paymentRow with w := 1, s := 2 } 1).map Prod.snd =
+    some 3 := by decide +kernel
+example : (roomCoreRecord zero { paymentRow with w := 1 } 1).map Prod.snd =
+    some 1 := by decide +kernel
+example : (roomCoreRecord zero { paymentRow with k := 255 } 1).map Prod.snd =
+    some 6 := by decide +kernel
+example : (roomCoreRecord zero { paymentRow with k := 255, w := 1 } 1).map Prod.snd =
+    some 1 := by decide +kernel
+example : (roomCoreRecord zero { paymentRow with c := top, w := 1, s := 0 } 1).map Prod.snd =
+    some 1 := by decide +kernel
+example : (roomCoreEntry unitShape edge).map dispatchCode = some 8 := by decide +kernel
+example : (roomCoreEntry unitShape { edge with qh := top }).map dispatchCode =
+    some 9 := by decide +kernel
+
+@CONTROLS@
+end RoomChecks
+end NiuePay.Batch

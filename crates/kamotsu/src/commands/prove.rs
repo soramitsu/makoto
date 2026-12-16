@@ -57,7 +57,7 @@ fn prove_with_profile(ctx: &Ctx, pkg: &Package, item: Option<&str>, options: &Pr
             return Err(prove::one(codes::UNKNOWN_ITEM, format!("`{item}` is not an item with obligations (expected `<module>::<item>`, e.g. `main::main`)")));
         }
     }
-    let identity = profile.identity()?;
+    let identity = profile.identity(&g)?;
     r.status("Saniwa", format!("using kernel {} {} (build {})", identity.kernel.name, identity.kernel.version, identity.kernel.build));
     let base = profile.prepare(&ctx.target().join("kamotsu/base"), &g, &identity.kernel.build, true, pkg.program())?;
     r.status("Saniwa", format!("prepared replay base {}", base.digest()));

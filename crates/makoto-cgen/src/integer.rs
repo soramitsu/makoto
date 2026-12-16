@@ -13,6 +13,9 @@ pub(crate) struct Operation {
 }
 
 pub(crate) fn literal(ty: IntTy, text: &str) -> Option<String> {
+    if ty.is_wide() {
+        return crate::int128::literal(ty, text);
+    }
     let value: i128 = text.parse().ok()?;
     if !ty.contains(value) {
         return None;
@@ -22,6 +25,9 @@ pub(crate) fn literal(ty: IntTy, text: &str) -> Option<String> {
 }
 
 pub(crate) fn neg(ty: IntTy, arg: &str) -> Operation {
+    if ty.is_wide() {
+        return crate::int128::neg(arg);
+    }
     let width = ty.bits();
     let sign_bit = 1u64 << (width - 1);
     Operation {
@@ -34,6 +40,9 @@ pub(crate) fn neg(ty: IntTy, arg: &str) -> Operation {
 }
 
 pub(crate) fn bit_not(ty: IntTy, arg: &str) -> Operation {
+    if ty.is_wide() {
+        return crate::int128::bit_not(arg);
+    }
     let width = ty.bits();
     Operation {
         value: format!("mk_i_narrow(~(uint64_t)({arg}), {width})"),
@@ -42,6 +51,9 @@ pub(crate) fn bit_not(ty: IntTy, arg: &str) -> Operation {
 }
 
 pub(crate) fn cast(from: IntTy, to: IntTy, wrapping: bool, arg: &str) -> Operation {
+    if from.is_wide() || to.is_wide() {
+        return crate::int128::cast(from, to, wrapping, arg);
+    }
     let src = from.bits();
     let dst = to.bits();
     // Widen the mathematical value modulo 2^64 before masking to the new width.
@@ -72,6 +84,9 @@ pub(crate) fn cast(from: IntTy, to: IntTy, wrapping: bool, arg: &str) -> Operati
 
 pub(crate) fn binary(op: BinOp, ty: IntTy, lhs: &str, rhs: &str) -> Operation {
     use BinOp::*;
+    if ty.is_wide() {
+        return crate::int128::binary(op, ty, lhs, rhs);
+    }
     let width = ty.bits();
     let signed = u8::from(ty.signed());
     let a = format!("(uint64_t)({lhs})");

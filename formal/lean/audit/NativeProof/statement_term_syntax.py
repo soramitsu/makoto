@@ -90,7 +90,7 @@ OUTPUT = HERE / "StatementTermSyntax.lean"
 STRING = r'"(?:[^"\\]|\\.)*"'
 IDENT = r"[a-z_][a-z0-9_]*"
 CARRIERS = {"Unit": "unit", "Bool": "bool", "Int": "int", "Prop": "prop", "List": "list",
-            "Option": "option", "Named": "named"}
+            "Vector": "vector", "Map": "map", "Set": "set", "Option": "option", "Named": "named"}
 
 
 def function(source, header):
@@ -287,7 +287,11 @@ def extract(source, term_source=None, audit=None, crate=None):
             raise ValueError(f"unknown carrier {name}")
         seen.append(name)
         env = {}
-        if name in ("List", "Option"):
+        if name == "Map":
+            if len(binds) != 2 or binds[0] == binds[1]:
+                raise ValueError("map key and value bindings")
+            env = {key: "Carrier" for key in binds}
+        elif name in ("List", "Vector", "Set", "Option"):
             if len(binds) != 1:
                 raise ValueError("carrier element binding")
             env[binds[0]] = "Carrier"
@@ -365,6 +369,10 @@ def extract(source, term_source=None, audit=None, crate=None):
 
 # Each changed observer encoding must break the named correspondence proof.
 MUTATIONS = [
+    ('json!(["Map", carrier(k), carrier(v)])', 'json!(["Map", carrier(v), carrier(k)])', "StatementTerms"),
+    ('json!(["Set", carrier(e)])', 'json!(["List", carrier(e)])', "StatementTerms"),
+    ('Carrier::Vector(elem) => json!(["Vector", carrier(elem)])',
+     'Carrier::Vector(elem) => json!(["List", carrier(elem)])', "StatementTerms"),
     ("term(value), term(body)])", "term(body), term(value)])", "StatementTerms"),
     ('Term::Exists(b, k, body) => json!(["Exists",', 'Term::Exists(b, k, body) => json!(["Forall",', "StatementTerms"),
     ('Pat::Wild => json!(["Wild"])', 'Pat::Wild => json!(["None"])', "StatementTerms"),
@@ -383,6 +391,9 @@ CARRIER = """fn carrier(k: &Carrier) -> Value {
         Carrier::Int => json!(["Int"]),
         Carrier::Prop => json!(["Prop"]),
         Carrier::List(elem) => json!(["List", carrier(elem)]),
+        Carrier::Vector(elem) => json!(["Vector", carrier(elem)]),
+        Carrier::Map(k, v) => json!(["Map", carrier(k), carrier(v)]),
+        Carrier::Set(e) => json!(["Set", carrier(e)]),
         Carrier::Option(elem) => json!(["Option", carrier(elem)]),
         Carrier::Named { module, name } => json!(["Named", module, name]),
     }

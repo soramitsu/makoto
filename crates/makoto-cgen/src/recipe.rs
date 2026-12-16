@@ -5,8 +5,8 @@
 //! The SDK identity covers the generated prelude's transitive headers, SDK settings and
 //! libSystem link stubs. The runtime loader and the running OS remain environment assumptions.
 //!
-//! The only allowed dynamic library is libSystem. Its only allowed imports are Darwin's
-//! stream, termination, memory and synchronous parallel-loop operations in IMPORTS.
+//! For macOS releases the only allowed dynamic library is libSystem. The original
+//! recipe admits only IMPORTS. The measured 0.2 runtime adds RUNTIME_IMPORTS.
 
 mod elf;
 mod linux;
@@ -31,6 +31,12 @@ const DEFAULT_TARGET: Target = match Target::native() {
     None => Target::Arm64AppleMacos,
 };
 pub const RECIPE_ID: &str = DEFAULT_TARGET.recipe_id();
+/// Embedded runtime recipes have independent identities from the runtime-free builds.
+pub const SERVICES_RECIPE_ID: &str = match DEFAULT_TARGET {
+    Target::Arm64LinuxMusl => "cc-linux-arm64-musl/2",
+    Target::X86_64LinuxMusl => "cc-linux-x86_64-musl/2",
+    _ => "cc-macos-arm64/2",
+};
 pub const TARGET_NAME: &str = DEFAULT_TARGET.name();
 const DEVELOPER: &str = "/Applications/Xcode.app/Contents/Developer";
 const TOOLCHAIN: &str = "Toolchains/XcodeDefault.xctoolchain/usr";
@@ -76,6 +82,27 @@ const IMPORTS: &[&str] = &[
     "_memmove",
     "_memset",
 ];
+// Additional libSystem calls used by the embedded host, networking and scheduler
+// units on arm64. The linker dead-strips unused routines. No third-party archive
+// is part of this recipe and no symbol from one is permitted as a dynamic import.
+const RUNTIME_IMPORTS: &[&str] = &[
+    "___chkstk_darwin", "___error", "__tlv_bootstrap", "_abort", "_accept",
+    "_arc4random_buf", "_bind", "_clock_gettime", "_close", "_closedir",
+    "_connect", "_environ", "_fclose", "_fcntl", "_fdopendir", "_fileno",
+    "_flock", "_freeaddrinfo", "_fstat", "_fsync", "_getaddrinfo", "_geteuid",
+    "_getsockname", "_getsockopt", "_kevent", "_kqueue", "_link", "_listen",
+    "_malloc", "_memchr", "_mkdir", "_mmap", "_mprotect", "_munmap",
+    "_nanosleep", "_open", "_os_unfair_lock_lock", "_os_unfair_lock_trylock",
+    "_os_unfair_lock_unlock", "_poll", "_posix_memalign", "_pread",
+    "_pthread_attr_destroy", "_pthread_attr_init", "_pthread_attr_setdetachstate",
+    "_pthread_attr_setstacksize", "_pthread_cond_signal", "_pthread_cond_wait",
+    "_pthread_create", "_pthread_mutex_init", "_pthread_mutex_lock",
+    "_pthread_mutex_unlock", "_read", "_readdir", "_realloc", "_recv",
+    "_sched_yield", "_send", "_setsockopt", "_shutdown", "_snprintf", "_socket",
+    "_strcmp", "_strlen", "_strncmp", "_sysconf", "_tmpfile", "_unlink", "_write",
+];
+const RUNTIME_CC: &[&str] = &["-fno-gnu-inline-asm", "-fstack-check"];
+const UNIT_CC: &[&str] = &["-MD", "-MF", "unit.d", "-MT", "program.o", "-c"];
 const ENVIRONMENT: &[(&str, &str)] = &[
     ("LC_ALL", "C"),
     ("SOURCE_DATE_EPOCH", "0"),
@@ -192,6 +219,9 @@ pub(crate) const IO: &str = "C0711";
 pub(crate) const BUILD: &str = "C0712";
 /// C0713 — the linked import inventory is missing, malformed, or outside the runtime set.
 const CLOSURE: &str = "C0713";
+/// C0721 — host effects on a target without a host runtime: the Windows recipes (D-185).
+/// The code `check_target` reports for a program; here for a host build.
+const NO_HOST_RUNTIME: &str = crate::C_NO_HOST_RUNTIME;
 
 pub(crate) fn diagnostic(code: &str, message: &str) -> Diagnostics {
     let mut errors = Diagnostics::new();
@@ -288,6 +318,7 @@ struct DarwinRecipe {
     resource: PathBuf,
     tool_libraries: BTreeMap<&'static str, Digest>,
     inputs: BTreeMap<PathBuf, Digest>,
+    runtime: Option<Box<crate::HostLibraries>>,
 }
 
 impl std::fmt::Debug for Recipe {
@@ -608,7 +639,7 @@ impl Recipe {
         Ok(Recipe {
             target,
             digest: digest(DigestKind::Recipe, bytes.as_bytes()),
-            platform: PlatformRecipe::Darwin(DarwinRecipe { tools, resource, tool_libraries, inputs }),
+            platform: PlatformRecipe::Darwin(DarwinRecipe { tools, resource, tool_libraries, inputs, runtime: None }),
         })
     }
 
@@ -620,7 +651,51 @@ impl Recipe {
         self.digest
     }
     pub fn id(&self) -> &'static str {
-        self.target.recipe_id()
+        match &self.platform {
+            PlatformRecipe::Darwin(r) if r.runtime.is_some() => SERVICES_RECIPE_ID,
+            PlatformRecipe::Linux(r, _) if r.runtime.is_some() => SERVICES_RECIPE_ID,
+            _ => self.target.recipe_id(),
+        }
+    }
+
+    /// Extend the native Unix recipe with the measured toolchain
+    /// runtime. Its identity commits to all additional inputs and commands.
+    /// Installed TLS and crypto libraries have no release recipe here.
+    pub fn with_services_runtime(mut self, libraries: crate::HostLibraries) -> Result<Self, Diagnostics> {
+        if let PlatformRecipe::Linux(recipe, _) = &mut self.platform {
+            self.digest = linux::attach_runtime(recipe, self.digest, libraries)?;
+            return Ok(self);
+        }
+        let PlatformRecipe::Darwin(ref mut darwin) = self.platform else {
+            return Err(diagnostic(NO_HOST_RUNTIME, "the embedded services release recipe requires a supported Unix target"));
+        };
+        if darwin.runtime.is_some() || libraries.needs() != crate::HostNeeds::thread() || !libraries.libraries().is_empty() {
+            return Err(diagnostic(BUILD, "the services release requires exactly the embedded runtime, without installed libraries"));
+        }
+        let headers = libraries.runtime_headers().ok_or_else(|| diagnostic(BUILD, "missing services runtime header inventory"))?;
+        let units = compiled_units(libraries.needs());
+        let mut record = from_canonical("{}").map_err(|_| diagnostic(ENV, "invalid services recipe identity"))?;
+        record["id"] = SERVICES_RECIPE_ID.into();
+        record["base"] = self.digest.to_string().into();
+        record["headers"] = headers.to_string().into();
+        record["components"] = libraries.runtime_components().into_iter()
+            .map(|(name, value)| vec![name.to_string(), value.to_string()]).collect::<Vec<_>>().into();
+        record["program"] = CC_ARGS.iter().chain(&["-fstack-check"]).chain(COMPILE).copied().collect::<Vec<_>>().into();
+        record["units"] = units.iter().map(|unit| {
+            let mut args: Vec<String> = CC_ARGS.iter().chain(RUNTIME_CC).chain(UNIT_CC).map(|s| s.to_string()).collect();
+            args.extend([unit.source.into(), "-o".into(), format!("../{}", unit.object)]);
+            args
+        }).collect::<Vec<_>>().into();
+        let mut link = HOST_LINK.to_vec();
+        link.extend(["-fatal_warnings", "program.o"]);
+        link.extend(units.iter().map(|unit| unit.object));
+        link.push("{sdk}/usr/lib/libSystem.tbd");
+        record["link"] = link.into();
+        record["imports"] = RUNTIME_IMPORTS.to_vec().into();
+        let bytes = to_canonical(&record).map_err(|_| diagnostic(ENV, "invalid services recipe identity"))?;
+        self.digest = digest(DigestKind::Recipe, bytes.as_bytes());
+        darwin.runtime = Some(Box::new(libraries));
+        Ok(self)
     }
     pub fn tools(&self) -> &ToolIdentities {
         match &self.platform {
@@ -632,7 +707,8 @@ impl Recipe {
     fn darwin(&self) -> Result<&DarwinRecipe, Diagnostics> {
         match &self.platform {
             PlatformRecipe::Darwin(recipe) => Ok(recipe),
-            PlatformRecipe::Linux(..) | PlatformRecipe::Windows(..) => Err(diagnostic(ENV, "checked builds using external host libraries require the macOS recipe")),
+            PlatformRecipe::Linux(..) => Err(diagnostic(ENV, "checked builds using external host libraries require the macOS recipe")),
+            PlatformRecipe::Windows(..) => Err(diagnostic(NO_HOST_RUNTIME, "programs with host effects are refused on Windows recipes, which have no host runtime")),
         }
     }
 }
@@ -759,6 +835,10 @@ fn link_inputs(bytes: &[u8], staged: &BTreeSet<PathBuf>) -> Result<BTreeSet<Path
 }
 
 fn check_imports(bytes: &[u8]) -> Result<(), Diagnostics> {
+    check_linked_imports(bytes, &[])
+}
+
+fn check_linked_imports(bytes: &[u8], additional: &[&str]) -> Result<(), Diagnostics> {
     let err = || diagnostic(CLOSURE, "unrecognized linked import inventory");
     let text = std::str::from_utf8(bytes).map_err(|_| err())?;
     let mut lines = text.lines().map(str::trim);
@@ -784,7 +864,7 @@ fn check_imports(bytes: &[u8]) -> Result<(), Diagnostics> {
         {
             return Err(err());
         }
-        if !IMPORTS.contains(name) {
+        if !IMPORTS.contains(name) && !additional.contains(name) {
             return Err(diagnostic(
                 CLOSURE,
                 &format!("native artifact imports disallowed symbol {name}"),
@@ -826,6 +906,10 @@ fn check_translation_unit(source: &str) -> Result<(), Diagnostics> {
         rest = rest.strip_prefix(crate::integer::SUM_PRELUDE).unwrap_or(rest);
         rest = rest.strip_prefix(crate::emit::OWNED_STDIN).unwrap_or(rest);
         rest = rest.strip_prefix(crate::emit::LOCAL_DECLARATIONS).unwrap_or(rest);
+        // [0.2] The 128-bit typedefs and the atomic operations, in the order
+        // `translation_unit_with` emits them, each in the same slot.
+        rest = rest.strip_prefix(crate::int128::PRELUDE).unwrap_or(rest);
+        rest = rest.strip_prefix(crate::tasks::ATOMIC_PRELUDE).unwrap_or(rest);
         rest = rest.strip_prefix('\n').unwrap_or(rest);
         let rest = rest
             .strip_prefix(crate::parallel_loops::INTERLEAVE_TARGET)
@@ -893,9 +977,12 @@ pub fn build(c_source: &str, recipe: &Recipe, out_dir: &Path) -> Result<Artifact
         PlatformRecipe::Windows(recipe, tools) => return windows::build(c_source, recipe, tools, out_dir),
         PlatformRecipe::Darwin(recipe) => recipe,
     };
+    if let Some(libraries) = &recipe.runtime {
+        return compile_host(c_source, libraries.needs(), true, recipe, libraries, out_dir, None);
+    }
     check_tools(recipe)?;
     let stage = Stage::new(out_dir)?;
-    compile_program(&stage, c_source, recipe)?;
+    compile_program(&stage, c_source, recipe, false)?;
 
     let mut linker = command("ld");
     substitute(
@@ -955,9 +1042,40 @@ fn check_tools(recipe: &DarwinRecipe) -> Result<(), Diagnostics> {
     Ok(())
 }
 
+/// Optional instrumentation of a checked test suite. Release builds never take this
+/// argument. Only compiler runtimes from the selected Xcode toolchain are permitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sanitizer {
+    Address,
+    Thread,
+}
+
+impl Sanitizer {
+    fn library(self) -> &'static str {
+        match self {
+            Self::Address => "libclang_rt.asan_osx_dynamic.dylib",
+            Self::Thread => "libclang_rt.tsan_osx_dynamic.dylib",
+        }
+    }
+
+    fn instrument(self, cc: &mut Command) {
+        cc.args(["-O1", "-fno-omit-frame-pointer", "-fno-sanitize-ignorelist"]);
+        cc.arg(match self {
+            Self::Address => "-fsanitize=address",
+            Self::Thread => "-fsanitize=thread",
+        });
+    }
+}
+
 /// Compile the generated unit in `stage` under the recipe, and require that it read the
-/// recipe's prelude headers and nothing else.
-fn compile_program(stage: &Stage, c_source: &str, recipe: &DarwinRecipe) -> Result<(), Diagnostics> {
+/// recipe's prelude headers and nothing else. With `probes` the unit is compiled with
+/// stack probes, as the host runtime's units are (see [`unit_compiler`]): it runs on
+/// task stacks.
+fn compile_program(stage: &Stage, c_source: &str, recipe: &DarwinRecipe, probes: bool) -> Result<(), Diagnostics> {
+    compile_generated(stage, c_source, recipe, probes, None)
+}
+
+fn compile_generated(stage: &Stage, c_source: &str, recipe: &DarwinRecipe, probes: bool, sanitizer: Option<Sanitizer>) -> Result<(), Diagnostics> {
     fs::write(stage.0.join("program.c"), c_source)
         .map_err(|_| diagnostic(IO, "could not write generated C in the build stage"))?;
     let mut cc = command("clang");
@@ -967,6 +1085,12 @@ fn compile_program(stage: &Stage, c_source: &str, recipe: &DarwinRecipe) -> Resu
         &recipe.resource,
         &recipe.tools.sdk.version,
     );
+    if probes {
+        cc.arg("-fstack-check");
+    }
+    if let Some(san) = sanitizer {
+        san.instrument(&mut cc);
+    }
     cc.args(COMPILE);
     run(
         &mut cc,
@@ -1003,23 +1127,30 @@ fn publish(stage: &Stage, out_dir: &Path, c_source: &str) -> Result<Artifact, Di
     })
 }
 
-/// Stage one unit of the host runtime in the empty directory `dir`: its source, and
-/// verified copies of the headers of the libraries it is compiled against. Returns the
-/// compiler invocation of the unit up to its output arguments: the recipe's compile
-/// arguments, the unit's definitions, and the staged `include` directories.
+/// Stage one unit of the host runtime in the empty directory `dir`: its source, the
+/// runtime's own headers, and verified copies of the headers of the libraries it is
+/// compiled against. Returns the compiler invocation of the unit up to its output
+/// arguments: the recipe's compile arguments, stack probes, the unit's definitions, and
+/// the staged `include` directories.
 ///
 /// The inventory of a unit and its compilation both start here, each in a directory of
 /// its own, so both search the same directories and find the same files in them,
 /// whatever else a program links. Inline assembly is refused: an assembler directive
-/// can read a file (`.incbin`) that no dependency report names.
+/// can read a file (`.incbin`) that no dependency report names; the one assembly source
+/// of the runtime, its context switch, is this crate's own text.
+///
+/// Runtime code runs on task stacks, whose guard page is one page: `-fstack-check`
+/// turns the recipe's `-fno-stack-check` back into probes (`___chkstk_darwin`, in
+/// `libSystem`) so that a frame larger than a page cannot step over the guard.
 fn unit_compiler(dir: &Path, unit: &Unit, recipe: &DarwinRecipe, libraries: &crate::HostLibraries) -> Result<Command, Diagnostics> {
     fs::create_dir(dir)
         .and_then(|()| fs::write(dir.join(unit.source), unit.text))
+        .and_then(|()| unit.headers.iter().try_for_each(|(name, text)| fs::write(dir.join(name), text)))
         .map_err(|_| diagnostic(IO, "could not stage a host runtime source"))?;
     let staged = libraries.stage_headers(unit, dir)?;
     let mut cc = command("clang");
     substitute(&mut cc, CC_ARGS, &recipe.resource, &recipe.tools.sdk.version);
-    cc.arg("-fno-gnu-inline-asm");
+    cc.args(RUNTIME_CC);
     for define in unit.defines {
         cc.arg(format!("-D{define}"));
     }
@@ -1048,6 +1179,11 @@ fn staged_header(path: &Path) -> Option<String> {
     (names.len() > 1 && names[0] == "host-libs").then(|| names.join("/"))
 }
 
+/// One of the runtime's own headers, staged beside the unit's source by its plain name.
+fn own_header(path: &Path, unit: &Unit) -> bool {
+    unit.headers.iter().any(|(name, _)| path == Path::new(name))
+}
+
 fn outside_host_inputs(path: &Path) -> Diagnostics {
     diagnostic(
         BUILD,
@@ -1067,6 +1203,9 @@ fn outside_host_inputs(path: &Path) -> Diagnostics {
 /// it checks the tools first and then every header its own compile reads: a header the
 /// inventory lacks stops that build, and one it holds needlessly is only bound.
 pub(crate) fn inventory_units(units: &[&Unit], libraries: &crate::HostLibraries, recipe: &Recipe) -> Result<Vec<UnitHeaders>, Diagnostics> {
+    if let PlatformRecipe::Linux(linux, tools) = &recipe.platform {
+        return linux::inventory_units(units, libraries, linux, tools);
+    }
     let recipe = recipe.darwin()?;
     let stage = Stage::new(&std::env::temp_dir())?;
     let mut inventories = Vec::new();
@@ -1081,7 +1220,7 @@ pub(crate) fn inventory_units(units: &[&Unit], libraries: &crate::HostLibraries,
             if path.is_relative() {
                 if path == Path::new(unit.source) {
                     saw_source = true;
-                } else {
+                } else if !own_header(&path, unit) {
                     headers.staged.insert(staged_header(&path).ok_or_else(|| outside_host_inputs(&path))?);
                 }
                 continue;
@@ -1113,6 +1252,9 @@ fn check_unit_headers(paths: Vec<PathBuf>, unit: &Unit, measured: &UnitHeaders) 
         if path.is_relative() {
             if path == Path::new(unit.source) {
                 saw_source = true;
+                continue;
+            }
+            if own_header(&path, unit) {
                 continue;
             }
             match staged_header(&path).filter(|name| measured.staged.contains(name)) {
@@ -1149,10 +1291,13 @@ fn check_unit_headers(paths: Vec<PathBuf>, unit: &Unit, measured: &UnitHeaders) 
 /// Compile one unit of the host runtime in a directory of its own below `stage`, write
 /// its object into `stage`, and require of what the compiler read what
 /// `check_unit_headers` states.
-fn compile_unit(stage: &Stage, unit: &Unit, recipe: &DarwinRecipe, libraries: &crate::HostLibraries, measured: &UnitHeaders) -> Result<(), Diagnostics> {
+fn compile_unit(stage: &Stage, unit: &Unit, recipe: &DarwinRecipe, libraries: &crate::HostLibraries, measured: &UnitHeaders, sanitizer: Option<Sanitizer>) -> Result<(), Diagnostics> {
     let dir = stage.0.join(format!("{}.unit", unit.object));
     let mut cc = unit_compiler(&dir, unit, recipe, libraries)?;
-    cc.args(["-MD", "-MF", "unit.d", "-MT", "program.o", "-c", unit.source, "-o"]).arg(Path::new("..").join(unit.object));
+    if let Some(san) = sanitizer.filter(|_| unit.source.ends_with(".c")) {
+        san.instrument(&mut cc);
+    }
+    cc.args(UNIT_CC).args([unit.source, "-o"]).arg(Path::new("..").join(unit.object));
     run(&mut cc, &dir, BUILD, "could not compile checked native host program")?;
     let report = fs::read(dir.join("unit.d")).map_err(|_| diagnostic(IO, "could not read compiler dependency inventory"))?;
     check_unit_headers(header_paths(&report)?, unit, measured)
@@ -1165,10 +1310,28 @@ fn compile_unit(stage: &Stage, unit: &Unit, recipe: &DarwinRecipe, libraries: &c
 /// archive: a symbol that only that archive defines stays undefined and the link fails.
 /// The linker's dependency report must name every object and archive of the stage, and
 /// every other file it opened must be an input of the recipe with unchanged bytes.
-fn link_host(stage: &Stage, objects: &[&str], archives: &[PathBuf], recipe: &DarwinRecipe) -> Result<(), Diagnostics> {
+fn link_host(stage: &Stage, objects: &[&str], archives: &[PathBuf], recipe: &DarwinRecipe, sanitizer: Option<Sanitizer>) -> Result<(), Diagnostics> {
     let mut link = command("ld");
     substitute(&mut link, HOST_LINK, &recipe.resource, &recipe.tools.sdk.version);
-    link.arg("program.o").args(objects).args(archives).arg(sdk().join("usr/lib/libSystem.tbd"));
+    if recipe.runtime.is_some() {
+        if !archives.is_empty() || sanitizer.is_some() {
+            return Err(diagnostic(BUILD, "unexpected link input in a services release"));
+        }
+        link.arg("-fatal_warnings");
+    }
+    // Use an absolute runtime directory as the only rpath. Measure the one additional
+    // input before linking and require it in both ld's report and the load commands.
+    let mut allowed = recipe.inputs.clone();
+    let mut extra = None;
+    link.arg("program.o").args(objects).args(archives);
+    if let Some(san) = sanitizer {
+        let path = recipe.resource.join("lib/darwin").join(san.library()).canonicalize()
+            .map_err(|_| diagnostic(ENV, "the selected compiler has no requested sanitizer"))?;
+        allowed.insert(path.clone(), file_digest(&path)?);
+        link.arg("-rpath").arg(path.parent().expect("absolute runtime path")).arg(&path);
+        extra = Some(path);
+    }
+    link.arg(sdk().join("usr/lib/libSystem.tbd"));
     let linked = run_output(&mut link, &stage.0, BUILD, "could not link checked native host program")?;
     // The linker reports its inputs by canonical path.
     let root = stage.0.canonicalize().map_err(|_| diagnostic(IO, "could not locate the build stage"))?;
@@ -1179,9 +1342,33 @@ fn link_host(stage: &Stage, objects: &[&str], archives: &[PathBuf], recipe: &Dar
     inputs.extend(objects.iter().map(|object| root.join(object)));
     let report = fs::read(stage.0.join("link.d"))
         .map_err(|_| diagnostic(IO, "could not read linker dependency inventory"))?;
-    check_inputs(&recipe.inputs, link_inputs(&report, &inputs)?)?;
+    let opened = link_inputs(&report, &inputs)?;
+    if extra.as_ref().is_some_and(|path| !opened.contains(path)) {
+        return Err(diagnostic(BUILD, "the linker did not report the requested sanitizer runtime"));
+    }
+    check_inputs(&allowed, opened)?;
+    if recipe.runtime.is_some() {
+        let report = run(command("dyld_info").args(INSPECT), &stage.0, CLOSURE, "could not inspect linked import inventory")?;
+        return check_linked_imports(&report, RUNTIME_IMPORTS);
+    }
     let dylibs = run(command("dyld_info").args(HOST_INSPECT), &stage.0, CLOSURE, "could not inspect the linked libraries")?;
-    check_linked_dylibs(&dylibs)
+    match sanitizer {
+        None => check_linked_dylibs(&dylibs),
+        Some(san) => check_instrumented_dylibs(&dylibs, san, extra.as_deref().and_then(Path::parent).expect("sanitizer directory")),
+    }
+}
+
+/// A development test binary must load precisely libSystem and the requested runtime.
+fn check_instrumented_dylibs(bytes: &[u8], san: Sanitizer, dir: &Path) -> Result<(), Diagnostics> {
+    let mut lines: Vec<_> = std::str::from_utf8(bytes).unwrap_or("").lines().map(str::trim).collect();
+    let library = format!("@rpath/{}", san.library());
+    if lines.len() == 7 && lines[5] == "-rpaths:" && Path::new(lines[6]) == dir && lines[..3] == ["program [arm64]:", "-linked_dylibs:", "attributes       load path"] {
+        lines[3..5].sort_unstable();
+        if lines[3..5] == ["/usr/lib/libSystem.B.dylib", library.as_str()] {
+            return Ok(());
+        }
+    }
+    Err(diagnostic(CLOSURE, &format!("the instrumented test does not link exactly libSystem and its sanitizer: {lines:?}")))
 }
 
 /// A successful checked host link may report one thing: that a member of a staged
@@ -1236,6 +1423,11 @@ fn check_linked_dylibs(bytes: &[u8]) -> Result<(), Diagnostics> {
 /// inventory in `libraries`, unchanged. The link is the recipe's linker under
 /// `HOST_LINK`: its dependency report must name the stage's objects and archives and
 /// inputs of the recipe, and nothing else.
+///
+/// A program with the `thread` effect runs under the host runtime even without a host
+/// operation ([`crate::HostNeeds::of_program`]). Test suites and executables built here
+/// get the default `[runtime]` values; [`build_checked_host_with_runtime`] takes the
+/// manifest's.
 pub fn build_checked_host(
     program: &makoto_core::Program,
     cases: &[makoto_core::FnId],
@@ -1243,11 +1435,101 @@ pub fn build_checked_host(
     libraries: &crate::HostLibraries,
     out_dir: &Path,
 ) -> Result<Artifact, Diagnostics> {
-    let recipe = recipe.darwin()?;
-    let needs = crate::HostNeeds::of_program(program);
     let c = if cases.is_empty() { crate::emit_c(program, crate::Mode::Checked)? }
             else { crate::emit_test_suite(program, cases)? };
-    check_translation_unit(&c)?;
+    build_host_unit(&c, program, recipe, libraries, out_dir, None)
+}
+
+/// [0.2] As [`build_checked_host`] for an executable, with the manifest's `[runtime]`
+/// values (05 §11.1) compiled into the `main` of a program that runs under the host
+/// runtime. They are part of the build: other values give another artifact.
+pub fn build_checked_host_with_runtime(
+    program: &makoto_core::Program,
+    runtime: &crate::Runtime,
+    recipe: &Recipe,
+    libraries: &crate::HostLibraries,
+    out_dir: &Path,
+) -> Result<Artifact, Diagnostics> {
+    let c = crate::emit_c_with_runtime(program, crate::Mode::Checked, runtime)?;
+    build_host_unit(&c, program, recipe, libraries, out_dir, None)
+}
+
+/// Development-only host suite, including optional instrumentation of the generated
+/// program and every C runtime unit. The caller cannot supply arbitrary C or linker flags.
+pub fn build_checked_suite(
+    program: &makoto_core::Program,
+    cases: &[makoto_core::FnId],
+    runtime: &crate::Runtime,
+    recipe: &Recipe,
+    libraries: &crate::HostLibraries,
+    out_dir: &Path,
+    sanitizer: Option<Sanitizer>,
+) -> Result<Artifact, Diagnostics> {
+    build_checked_suite_with_world(program, cases, runtime, recipe, libraries, out_dir, sanitizer, None)
+}
+
+/// Compare against explicit interpreter inputs. No world can enter a release recipe.
+#[allow(clippy::too_many_arguments)]
+pub fn build_checked_suite_with_world(
+    program: &makoto_core::Program,
+    cases: &[makoto_core::FnId],
+    runtime: &crate::Runtime,
+    recipe: &Recipe,
+    libraries: &crate::HostLibraries,
+    out_dir: &Path,
+    sanitizer: Option<Sanitizer>,
+    world: Option<crate::TestWorld<'_>>,
+) -> Result<Artifact, Diagnostics> {
+    let c = crate::emit_checked_suite(program, cases, runtime, world)?;
+    build_host_unit(&c, program, recipe, libraries, out_dir, sanitizer)
+}
+
+/// Build `c`, emitted from `program`, with the units and libraries `program` needs. A
+/// 0.2 program that needs the runtime starts through `mk_rt_main` (the emitter's rule),
+/// so its own code may run on task stacks and is compiled with stack probes; a 0.1
+/// program keeps its exact compile.
+fn build_host_unit(
+    c: &str,
+    program: &makoto_core::Program,
+    recipe: &Recipe,
+    libraries: &crate::HostLibraries,
+    out_dir: &Path,
+    sanitizer: Option<Sanitizer>,
+) -> Result<Artifact, Diagnostics> {
+    if let PlatformRecipe::Linux(linux, tools) = &recipe.platform {
+        if sanitizer.is_some() || linux.runtime.is_some() {
+            return Err(diagnostic(BUILD, "the static Linux recipe cannot run a sanitizer build or reuse a release runtime"));
+        }
+        let needs = crate::HostNeeds::of_program(program);
+        let mut measured = linux.clone();
+        if needs.runtime() {
+            if needs != libraries.needs() {
+                return Err(diagnostic(BUILD, "the Linux runtime requirements differ from the measured inputs"));
+            }
+            linux::attach_runtime(&mut measured, recipe.digest, libraries.clone())?;
+        }
+        check_translation_unit(c)?;
+        return linux::build(c, &measured, tools, out_dir);
+    }
+    let recipe = recipe.darwin()?;
+    if recipe.runtime.is_some() {
+        return Err(diagnostic(BUILD, "a services release recipe cannot build a development suite"));
+    }
+    let needs = crate::HostNeeds::of_program(program);
+    let probes = needs.runtime() && crate::profile::uses_02(program);
+    compile_host(c, needs, probes, recipe, libraries, out_dir, sanitizer)
+}
+
+fn compile_host(
+    c: &str,
+    needs: crate::HostNeeds,
+    probes: bool,
+    recipe: &DarwinRecipe,
+    libraries: &crate::HostLibraries,
+    out_dir: &Path,
+    sanitizer: Option<Sanitizer>,
+) -> Result<Artifact, Diagnostics> {
+    check_translation_unit(c)?;
     check_tools(recipe)?;
     let units = compiled_units(needs);
     let inventories = units
@@ -1259,9 +1541,9 @@ pub fn build_checked_host(
     let staged = libraries.stage_archives(needs, &stage.0)?;
     let library = |name: &str| staged.get(name).cloned()
         .ok_or_else(|| diagnostic(BUILD, "a host library of the checked host build was not staged"));
-    compile_program(&stage, &c, recipe)?;
+    compile_generated(&stage, c, recipe, probes, sanitizer)?;
     for (unit, measured) in units.iter().zip(inventories) {
-        compile_unit(&stage, unit, recipe, libraries, measured)?;
+        compile_unit(&stage, unit, recipe, libraries, measured, sanitizer)?;
     }
 
     let mut archives = Vec::new();
@@ -1269,7 +1551,7 @@ pub fn build_checked_host(
     if needs.crypto() || needs.tls() { archives.push(library("openssl")?.join("lib/libcrypto.a")); }
     if needs.bls() { archives.push(library("blst")?.join("lib/libblst.a")); }
     let objects: Vec<_> = units.iter().map(|unit| unit.object).collect();
-    link_host(&stage, &objects, &archives, recipe)?;
+    link_host(&stage, &objects, &archives, recipe, sanitizer)?;
     publish(&stage, out_dir, &c)
 }
 
@@ -1281,7 +1563,7 @@ mod tests {
     use super::*;
 
     fn unit(source: &'static str) -> Unit {
-        Unit { name: source, source, object: "unit.o", text: "", defines: &[], includes: &[] }
+        Unit { name: source, source, object: "unit.o", text: "", defines: &[], includes: &[], headers: &[] }
     }
 
     #[test]
@@ -1396,6 +1678,15 @@ mod tests {
 
         let dylibs = "program [arm64]:\n    -linked_dylibs:\n        attributes       load path\n                         /usr/lib/libSystem.B.dylib\n";
         check_linked_dylibs(dylibs.as_bytes()).unwrap();
+        for san in [Sanitizer::Address, Sanitizer::Thread] {
+            let instrumented = format!("{dylibs}                 @rpath/{}\n-rpaths:\n     /clang/lib/darwin\n", san.library());
+            let dir = Path::new("/clang/lib/darwin");
+            assert!(check_instrumented_dylibs(instrumented.as_bytes(), san, Path::new("/wrong")).is_err());
+            check_instrumented_dylibs(instrumented.as_bytes(), san, dir).unwrap();
+            assert!(check_linked_dylibs(instrumented.as_bytes()).is_err());
+            assert!(check_instrumented_dylibs(dylibs.as_bytes(), san, dir).is_err());
+            assert!(check_instrumented_dylibs(format!("{instrumented}extra\n").as_bytes(), san, dir).is_err());
+        }
         for other in [
             format!("{dylibs}                         /usr/lib/libz.1.dylib\n"),
             dylibs.replace("/usr/lib/libSystem.B.dylib", "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib"),
@@ -1446,10 +1737,11 @@ mod tests {
         result.unwrap_err().iter().map(|d| format!("{} {} {}\n", d.code, d.message, d.notes.join("\n"))).collect()
     }
 
-    /// The real host runtime under the recipe's tools. `host.c` reads SDK headers that
-    /// the generated prelude does not, so the recipe's inputs do not cover them. Its
-    /// compile is accepted against exactly its inventory, and refused when the inventory
-    /// holds other bytes for one header, does not hold it, or holds one more.
+    /// The real host runtime under the recipe's tools. Its units read SDK headers that
+    /// the generated prelude does not, so the recipe's inputs do not cover them. Each
+    /// unit's compile is accepted against exactly its inventory, and that of the network
+    /// unit is refused when the inventory holds other bytes for one header, does not hold
+    /// it, or holds one more.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn the_host_runtime_compiles_against_its_inventoried_headers_and_no_others() {
@@ -1457,11 +1749,26 @@ mod tests {
         let darwin = recipe.darwin().unwrap();
         let files = crate::HostNeeds::of(makoto_core::HostOp::Open);
         let libraries = crate::HostLibraries::measure(files, &crate::HostPrefixes { openssl: Vec::new(), blst: Vec::new() }).unwrap();
+        assert!(recipe.clone().with_services_runtime(libraries.clone()).is_err());
+        let with_headers = |data| libraries.with_stand_in_inventory(files, data).unwrap();
+        let services = recipe.clone().with_services_runtime(with_headers(b"a")).unwrap();
+        assert_eq!(services.id(), SERVICES_RECIPE_ID);
+        assert_eq!(recipe.id(), "cc-macos-arm64/1");
+        assert_ne!(services.digest(), recipe.digest());
+        assert_eq!(services.digest(), recipe.clone().with_services_runtime(with_headers(b"a")).unwrap().digest());
+        assert_ne!(services.digest(), recipe.clone().with_services_runtime(with_headers(b"b")).unwrap().digest());
+        assert!(services.with_services_runtime(with_headers(b"a")).is_err());
         let units = compiled_units(files);
-        let [host] = units[..] else { panic!("a program of file operations compiles the host runtime alone") };
-        let inventory = inventory_units(&units, &libraries, &recipe).unwrap().remove(0);
+        assert_eq!(units.iter().map(|unit| unit.name).collect::<Vec<_>>(), ["host.c", "host_net.c", "rt_sched.c", "rt_switch_arm64.S"]);
+        let inventories = inventory_units(&units, &libraries, &recipe).unwrap();
+        // Each unit reads the headers of its own operations: files and directories in the
+        // host unit, sockets in the network unit, which the checks below compile.
+        for name in ["sdk/usr/include/dirent.h", "sdk/usr/include/stdio.h", "sdk/usr/include/sys/stat.h"] {
+            assert!(inventories[0].logical.contains_key(name), "{name}");
+        }
+        let (net, inventory) = (units[1], inventories[1].clone());
         assert_eq!(inventory.files.len(), inventory.logical.len());
-        for name in ["sdk/usr/include/sys/socket.h", "sdk/usr/include/netdb.h", "sdk/usr/include/dirent.h", "sdk/usr/include/stdio.h"] {
+        for name in ["sdk/usr/include/sys/socket.h", "sdk/usr/include/netdb.h", "sdk/usr/include/stdio.h"] {
             assert!(inventory.logical.contains_key(name), "{name}");
         }
         let socket = sdk().join("usr/include/sys/socket.h");
@@ -1470,31 +1777,38 @@ mod tests {
         assert!(!darwin.inputs.contains_key(&socket));
         assert!(inventory.logical.keys().all(|name| name.starts_with("sdk/") || name.starts_with("resource/")));
         // The same compiler and the same files: the inventory is reproducible.
-        assert_eq!(inventory_units(&units, &libraries, &recipe).unwrap(), [inventory.clone()]);
+        assert_eq!(inventory_units(&units, &libraries, &recipe).unwrap(), inventories);
+        // The runtime's own headers are its text, not inventoried inputs; the context
+        // switch reads nothing but the SDK's settings.
+        let own = |name: &str| name.ends_with("/rt_abi.h") || name.ends_with("/rt_internal.h");
+        assert!(inventories.iter().all(|unit| unit.staged.is_empty() && !unit.logical.keys().any(|name| own(name))));
+        assert_eq!(inventories[3].logical.keys().collect::<Vec<_>>(), ["sdk/SDKSettings.json"]);
 
         let compile = |unit: &Unit, measured: &UnitHeaders| {
             let stage = Stage::new(&std::env::temp_dir()).unwrap();
-            compile_unit(&stage, unit, darwin, &libraries, measured)?;
+            compile_unit(&stage, unit, darwin, &libraries, measured, None)?;
             assert!(stage.0.join(unit.object).is_file());
             Ok(())
         };
-        compile(host, &inventory).unwrap();
+        for (unit, measured) in units.iter().zip(&inventories) {
+            compile(*unit, measured).unwrap();
+        }
         // The header on disk is not the one the inventory measured.
         let mut other = inventory.clone();
         other.files.insert(socket.clone(), digest(DigestKind::Tool, b"another socket.h"));
-        let changed = refusal(compile(host, &other));
+        let changed = refusal(compile(net, &other));
         assert!(changed.starts_with(BUILD) && changed.contains("sys/socket.h") && changed.contains("changed after it was measured"), "{changed}");
         // The same holds for a header that the recipe measured for the prelude: a unit's
         // headers are compared with the unit's inventory, and none is accepted by name.
         let shared = inventory.files.keys().find(|path| darwin.inputs.contains_key(*path) && path.extension().is_some_and(|e| e == "h")).unwrap().clone();
         let mut stale = inventory.clone();
         stale.files.insert(shared.clone(), digest(DigestKind::Tool, b"another prelude header"));
-        let changed = refusal(compile(host, &stale));
+        let changed = refusal(compile(net, &stale));
         assert!(changed.starts_with(BUILD) && changed.contains(shared.to_str().unwrap()) && changed.contains("changed after it was measured"), "{changed}");
         // The compile reads a header the inventory does not hold.
         let mut without = inventory.clone();
         without.files.remove(&socket);
-        let outside = refusal(compile(host, &without));
+        let outside = refusal(compile(net, &without));
         assert!(outside.starts_with(BUILD) && outside.contains("sys/socket.h") && outside.contains("outside the measured host libraries and the header inventory"), "{outside}");
         // The inventory holds a header the compile does not read, as when a header that
         // was probed with `__has_include` at measurement time is gone at build time.
@@ -1502,15 +1816,15 @@ mod tests {
         assert!(!inventory.files.contains_key(&fnmatch));
         let mut wider = inventory.clone();
         wider.files.insert(fnmatch.clone(), file_digest(&fnmatch).unwrap());
-        let unread = refusal(compile(host, &wider));
+        let unread = refusal(compile(net, &wider));
         assert!(unread.starts_with(BUILD) && unread.contains("fnmatch.h") && unread.contains("did not read"), "{unread}");
         // The prelude's inventory, which is all the recipe binds, does not admit the unit.
         let prelude = UnitHeaders { files: darwin.inputs.clone(), ..UnitHeaders::default() };
-        assert!(refusal(compile(host, &prelude)).contains("outside the measured host libraries and the header inventory"));
+        assert!(refusal(compile(net, &prelude)).contains("outside the measured host libraries and the header inventory"));
 
         // A probe is a dependency: the report of a unit names a header it only tested
         // for, so the inventory holds it and its removal is noticed.
-        let probing = Unit { name: "probe.c", source: "probe.c", object: "probe.o", text: "#if __has_include(<fnmatch.h>)\nint found;\n#endif\n", defines: &[], includes: &[] };
+        let probing = Unit { name: "probe.c", source: "probe.c", object: "probe.o", text: "#if __has_include(<fnmatch.h>)\nint found;\n#endif\n", defines: &[], includes: &[], headers: &[] };
         let probed = inventory_units(&[&probing], &libraries, &recipe).unwrap().remove(0);
         // The compiler reads the settings of the SDK for every unit and reports them.
         let settings = sdk().join("SDKSettings.json");
@@ -1530,6 +1844,7 @@ mod tests {
             text: "extern int renamed(void) __asm(\"_other\");\n__asm__(\".incbin \\\"/etc/hosts\\\"\");\n",
             defines: &[],
             includes: &[],
+            headers: &[],
         };
         let refused = refusal(compile(&assembling, &UnitHeaders::default()));
         assert!(refused.starts_with(BUILD) && refused.contains("inline assembly is disabled"), "{refused}");
@@ -1550,8 +1865,8 @@ mod tests {
         // The imports of the linked program, which exits with zero.
         let link = |source: &str| {
             let stage = Stage::new(&std::env::temp_dir()).unwrap();
-            compile_program(&stage, source, darwin)?;
-            link_host(&stage, &[], &[], darwin)?;
+            compile_program(&stage, source, darwin, false)?;
+            link_host(&stage, &[], &[], darwin, None)?;
             let status = Command::new(stage.0.join("program")).status().unwrap();
             assert_eq!(status.code(), Some(0));
             run(command("dyld_info").args(INSPECT), &stage.0, CLOSURE, "could not inspect linked import inventory").map(|imports| String::from_utf8(imports).unwrap())
@@ -1580,7 +1895,7 @@ mod tests {
         let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
         let darwin = recipe.darwin().unwrap();
         let stage = Stage::new(&std::env::temp_dir()).unwrap();
-        compile_program(&stage, "extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n", darwin).unwrap();
+        compile_program(&stage, "extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n", darwin, false).unwrap();
         let archive = Path::new("host-libs/blst/lib/libblst.a");
         fs::create_dir_all(stage.0.join(archive).parent().unwrap()).unwrap();
         fs::write(stage.0.join("next.c"), "int next(int n) { return n + 1; }\n").unwrap();
@@ -1589,7 +1904,7 @@ mod tests {
         cc.args(["-dynamiclib", "-install_name", "/nonexistent/libnext.dylib", "next.c", "-o"]).arg(archive);
         run(&mut cc, &stage.0, BUILD, "could not build a dynamic library").unwrap();
         assert!(!fs::read(stage.0.join(archive)).unwrap().starts_with(b"!<arch>\n"));
-        let refused = refusal(link_host(&stage, &[], &[archive.to_path_buf()], darwin));
+        let refused = refusal(link_host(&stage, &[], &[archive.to_path_buf()], darwin, None));
         assert!(refused.starts_with(CLOSURE) && refused.contains("links a dynamic library other than libSystem"), "{refused}");
     }
 
@@ -1602,13 +1917,13 @@ mod tests {
         let darwin = recipe.darwin().unwrap();
         let linked = || {
             let stage = Stage::new(&std::env::temp_dir()).unwrap();
-            compile_program(&stage, "extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n", darwin).unwrap();
+            compile_program(&stage, "extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n", darwin, false).unwrap();
             fs::write(stage.0.join("debug.c"), "int next(int n) { return n + 1; }\n").unwrap();
             let mut cc = command("clang");
             substitute(&mut cc, CC_ARGS, &darwin.resource, &recipe.tools().sdk.version);
             cc.args(["-g", "-c", "debug.c", "-o", "debug.o"]);
             run(&mut cc, &stage.0, BUILD, "could not compile an object with debug information").unwrap();
-            link_host(&stage, &["debug.o"], &[], darwin).unwrap();
+            link_host(&stage, &["debug.o"], &[], darwin, None).unwrap();
             let bytes = fs::read(stage.0.join("program")).unwrap();
             let name = stage.0.file_name().unwrap().as_encoded_bytes().to_vec();
             (bytes, name)
@@ -1744,6 +2059,15 @@ mod tests {
             check_imports(format!("{prefix}0x0000 {symbol} (from libSystem)\n").as_bytes())
                 .unwrap();
         }
+        for symbol in RUNTIME_IMPORTS {
+            let report = format!("{prefix}0x0000 {symbol} (from libSystem)\n");
+            assert!(check_imports(report.as_bytes()).is_err());
+            check_linked_imports(report.as_bytes(), RUNTIME_IMPORTS).unwrap();
+        }
+        for import in ["_unknown (from libSystem)", "_open (from elsewhere)", "_open (from libSystem) extra"] {
+            let report = format!("{prefix}0x0000 {import}\n");
+            assert!(check_linked_imports(report.as_bytes(), RUNTIME_IMPORTS).is_err());
+        }
         for import in [
             "0x0000 _open (from libSystem)",
             "0x0000 _fwrite (from elsewhere)",
@@ -1822,6 +2146,206 @@ int main(void) {
             assert_eq!(err.iter().next().unwrap().code, expected, "{err:?}");
             assert_eq!(fs::read(&a.path).unwrap(), bytes);
             assert_eq!(fs::read_dir(&left).unwrap().count(), 1);
+        }
+    }
+
+    /// [0.2] Core samples through the recipe. No front end emits their nodes yet and the
+    /// validator still refuses them, so each unit is emitted as `emission_tests::core02`
+    /// emits its samples.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    mod services_profile {
+        use super::*;
+        use makoto_base::Span;
+        use makoto_core::{
+            Arg, BinOp, ConstVal, Effect, FnId, Func, IntTy, Intrinsic, LocalDecl, LocalId, LocalOrigin, Operand, Param,
+            ParamMode, Pattern, Program, QName, Site, Stmt, StmtKind, SyncOp, Ty,
+        };
+        use makoto_validate::build::*;
+
+        const PRINT_UINT: FnId = FnId(1);
+        const PRINTLN: FnId = FnId(4);
+
+        fn u64t() -> Ty {
+            Ty::Int(IntTy::U64)
+        }
+        fn int(ty: IntTy, value: &str) -> Operand {
+            Operand::Const(ConstVal::Int { ty, value: value.to_owned() })
+        }
+        fn put(x: LocalId) -> Vec<Stmt> {
+            vec![call(None, PRINT_UINT, vec![Arg::Value(copy(x))]), call(None, PRINTLN, vec![])]
+        }
+
+        /// The `@builtin` record of one `Sync` instantiation, as `emission_tests::core02`
+        /// declares it.
+        fn sync(b: &mut ProgramBuilder, op: SyncOp, args: &[Ty]) -> FnId {
+            let i = Intrinsic::Sync(op);
+            let sig = op.signature(args).expect("an instantiable family");
+            let locals = sig
+                .params
+                .iter()
+                .map(|p| LocalDecl {
+                    origin: LocalOrigin::Source { name: p.name.into(), shadow: 0 },
+                    ty: p.ty.clone(),
+                    ghost: false,
+                    mutable: false,
+                    span: Span::DUMMY,
+                })
+                .collect();
+            let params = sig.params.iter().enumerate().map(|(k, p)| Param { local: LocalId(k as u32), mode: p.mode }).collect();
+            let n = b.program().fns.len();
+            b.add_fn(Func {
+                name: QName::new(INTRINSIC_MODULE, &format!("{}#{n}", intrinsic_name(i))),
+                public: true,
+                test: false,
+                inline_always: false,
+                params,
+                ret: sig.ret,
+                locals,
+                requires: vec![],
+                ensures: vec![],
+                decreases: vec![],
+                effects: i.effect().into_iter().collect(),
+                body: None,
+                intrinsic: Some(i),
+                trait_contract: None,
+                partial: false,
+                span: Span::DUMMY,
+            })
+        }
+
+        fn entry(mut b: ProgramBuilder, f: FnBuilder, mut body: Vec<Stmt>) -> Program {
+            body.push(ret_unit());
+            let id = b.add_fn(f.finish(body));
+            b.set_entry(id);
+            b.finish()
+        }
+
+        fn stdout(path: &Path) -> (Option<i32>, String) {
+            let out = Command::new(path).output().unwrap();
+            assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+
+        /// The 128-bit typedefs and the atomic operations use identifiers outside the
+        /// restricted subset. The screen passes them in their slot after the local
+        /// declarations, in the emitter's order, and nowhere else; the unit then builds
+        /// under the closed recipe, since neither needs the runtime.
+        #[test]
+        fn wide_integers_and_atomics_pass_the_screen_in_their_slots_and_build_closed() {
+            use BinOp::*;
+            let u128t = Ty::Int(IntTy::U128);
+            let mut b = ProgramBuilder::new("slots");
+            let new = sync(&mut b, SyncOp::AtomicNew, &[u64t()]);
+            let add = sync(&mut b, SyncOp::AtomicFetchAddWrap, &[u64t()]);
+            let load = sync(&mut b, SyncOp::AtomicLoad, &[u64t()]);
+            let mut f = FnBuilder::new("main", "main", Ty::Unit);
+            f.uses(Effect::Io);
+            let a = f.local("a", Ty::Atomic(Box::new(u64t())));
+            let old = f.local("old", u64t());
+            let now = f.local("now", u64t());
+            let x = f.local("x", u128t.clone());
+            let y = f.local("y", u128t.clone());
+            let hi = f.local("hi", u128t);
+            let h64 = f.local("h64", u64t());
+            let body = [
+                vec![
+                    call(Some(a), new, vec![Arg::Value(int(IntTy::U64, "41"))]),
+                    call(Some(old), add, vec![Arg::Shared(pl(a)), Arg::Value(int(IntTy::U64, "1"))]),
+                    call(Some(now), load, vec![Arg::Shared(pl(a))]),
+                    let_(x, use_(int(IntTy::U128, "18446744073709551615"))),
+                    let_(y, bin(Add, copy(x), copy(x))),
+                    let_(hi, bin(Div, copy(y), int(IntTy::U128, "18446744073709551616"))),
+                    let_(h64, cast(copy(hi), IntTy::U64)),
+                ],
+                put(old),
+                put(now),
+                put(h64),
+            ]
+            .concat();
+            let program = entry(b, f, body);
+            let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+            let (wide, atomics) = (crate::int128::PRELUDE, crate::tasks::ATOMIC_PRELUDE);
+            for mode in [crate::Mode::Checked, crate::Mode::Release] {
+                let c = crate::emit::translation_unit(&program, mode, &[], None).unwrap();
+                assert!(c.contains(&format!("{wide}{atomics}")), "{mode:?}\n{c}");
+                check_translation_unit(&c).unwrap_or_else(|d| panic!("{mode:?} {d:?}\n{c}"));
+                // Out of order, or again after the slot: refused.
+                let swapped = c.replacen(&format!("{wide}{atomics}"), &format!("{atomics}{wide}"), 1);
+                assert!(check_translation_unit(&swapped).is_err(), "{mode:?}");
+                assert!(check_translation_unit(&format!("{c}{atomics}")).is_err(), "{mode:?}");
+                assert!(check_translation_unit(&format!("{c}{wide}")).is_err(), "{mode:?}");
+                let dir = Stage::new(&std::env::temp_dir()).unwrap();
+                let artifact = build(&c, &recipe, &dir.0).unwrap_or_else(|d| panic!("{mode:?} {d:?}"));
+                assert_eq!(stdout(&artifact.path), (Some(0), "41\n42\n1\n".to_owned()), "{mode:?}");
+            }
+        }
+
+        /// A program with the `thread` effect and no host operation starts through
+        /// `mk_rt_main`. Its checked host build links the runtime's units, compiles the
+        /// program with stack probes, and runs four tasks on four workers. The closed
+        /// recipe links no runtime, so it cannot build the unit.
+        #[test]
+        fn a_task_program_links_the_host_runtime_and_runs_on_its_workers() {
+            let mut b = ProgramBuilder::new("tasks");
+            let join = sync(&mut b, SyncOp::TaskJoin, &[u64t()]);
+            let mut w = FnBuilder::new("main", "worker", u64t());
+            w.uses(Effect::Thread);
+            let n = w.param("n", u64t(), ParamMode::Value);
+            let n1 = w.local("n1", u64t());
+            let worker = b.add_fn(w.finish(vec![let_(n1, bin(BinOp::Add, copy(n), int(IntTy::U64, "1"))), ret(copy(n1))]));
+            let mut f = FnBuilder::new("main", "main", Ty::Unit);
+            f.uses(Effect::Io).uses(Effect::Alloc).uses(Effect::Thread);
+            let task = Ty::Task(Box::new(u64t()));
+            let (mut spawns, mut joins) = (Vec::new(), Vec::new());
+            for k in 0..4u64 {
+                let ot = f.local(&format!("ot{k}"), Ty::Option(Box::new(task.clone())));
+                let h = f.local(&format!("h{k}"), task.clone());
+                let done = f.local(&format!("done{k}"), u64t());
+                spawns.push(Stmt { span: Span::DUMMY, site: Site(0), kind: StmtKind::Spawn { dst: ot, callee: worker, args: vec![int(IntTy::U64, &(41 + k).to_string())] } });
+                joins.push(switch(
+                    mov(ot),
+                    vec![
+                        (Pattern::Some(Some(h)), [vec![call(Some(done), join, vec![Arg::Value(mov(h))])], put(done)].concat()),
+                        (Pattern::None, vec![]),
+                    ],
+                ));
+            }
+            let program = entry(b, f, [spawns, joins].concat());
+            let needs = crate::HostNeeds::of_program(&program);
+            assert_eq!(needs, crate::HostNeeds::thread());
+            assert!(crate::profile::uses_02(&program), "stack probes follow the 0.2 profile");
+            let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+            let none = crate::HostPrefixes { openssl: Vec::new(), blst: Vec::new() };
+            let libraries = crate::HostLibraries::measure(needs, &none).unwrap().inventoried(needs, &recipe).unwrap();
+            let runtime = crate::Runtime { workers: 4, task_stack_kib: 256, max_handles: 65536 };
+            let c = crate::emit::translation_unit_with(&program, crate::Mode::Checked, &[], None, &runtime).unwrap();
+            assert!(c.contains("mk_rt_main(argc, argv, mk_entry, &status, UINT32_C(4), UINT32_C(256));"), "{c}");
+            let dir = Stage::new(&std::env::temp_dir()).unwrap();
+            let artifact = build_host_unit(&c, &program, &recipe, &libraries, &dir.0, None).unwrap_or_else(|d| panic!("{d:?}\n{c}"));
+            assert_eq!(stdout(&artifact.path), (Some(0), "42\n43\n44\n45\n".to_owned()));
+            let closed = build(&c, &recipe, &dir.0).unwrap_err();
+            assert!(closed.iter().any(|d| d.code == BUILD), "{closed:?}");
+            let measured = recipe.with_services_runtime(libraries).unwrap();
+            let c = crate::emit::translation_unit_with(&program, crate::Mode::Release, &[], None, &runtime).unwrap();
+            let one = build(&c, &measured, &dir.0.join("one")).unwrap();
+            let two = build(&c, &measured, &dir.0.join("two")).unwrap();
+            assert_eq!(fs::read(&one.path).unwrap(), fs::read(&two.path).unwrap());
+            assert_eq!(stdout(&one.path), (Some(0), "42\n43\n44\n45\n".to_owned()));
+        }
+
+        /// Stack probes: a frame larger than the guard page probes each page when asked,
+        /// and the 0.1 compile stays without them.
+        #[test]
+        fn the_generated_unit_is_compiled_with_stack_probes_only_when_asked() {
+            let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+            let darwin = recipe.darwin().unwrap();
+            let source = "extern unsigned char sink(volatile unsigned char *p);\nunsigned char big(unsigned long i) { volatile unsigned char b[65536]; b[i & 65535u] = 1; return sink(b); }\n";
+            for probes in [false, true] {
+                let stage = Stage::new(&std::env::temp_dir()).unwrap();
+                compile_program(&stage, source, darwin, probes).unwrap();
+                let object = fs::read(stage.0.join("program.o")).unwrap();
+                assert_eq!(object.windows(16).any(|w| w == b"___chkstk_darwin"), probes);
+            }
         }
     }
 }

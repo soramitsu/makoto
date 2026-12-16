@@ -17,187 +17,336 @@ def compact(s):
     return re.sub(r"\s+", "", s)
 
 
-def translated(source):
-    read = compact(block(source, "fn slot_value<'a>(fr: &'a Frame, l: LocalId) -> X<&'a Value> {"))
-    if read != (
-        "fnslot_value<'a>(fr:&'aFrame,l:LocalId)->X<&'aValue>{"
-        "matchfr.slots.get(l.index()){Some(Slot::Val(v))=>Ok(v),"
-        '_=>internal(format!("{}:local#{}hasnoexecutablevalue",fr.f.name,l.0)),}}'
-    ):
-        raise ValueError("unsupported executable slot read")
+def exact(source, signature, expected, dead=()):
+    """Check a complete method, specializing only explicitly excluded branches."""
+    if source.count(signature) != 1:
+        raise ValueError(f"expected one {signature}")
+    start = source.index(signature)
+    header = signature if signature.endswith("{") else source[start : source.index("{", start) + 1]
+    body = block(source, header)[len(header) : -1]
+    for marker in dead:
+        # The exact guarded arm cannot run on this kernel. Preserve the position
+        # of its guard in the enclosing method so it cannot absorb live code.
+        fragment = block(body, marker)
+        body = body.replace(fragment, marker + "}")
+    if compact(body) != compact(expected):
+        raise ValueError(f"unsupported frame primitive {signature}")
 
-    def arm(signature, pattern):
-        text = compact(block(source, signature))
-        m = re.fullmatch(re.escape(compact(signature)) + pattern + r"\}", text)
-        if not m:
-            raise ValueError(f"unsupported Rust {signature}")
-        return m
 
-    arm(
-        "StmtKind::Let { dst, rv } => {",
-        r"letv=self\.rvalue\(fr,s,\*dst,rv\)\?;fr\.slots\[dst\.index\(\)\]=Slot::Val\(v\);Ok\(Flow::Normal\)",
-    )
-    bound = arm(
-        "StmtKind::BoundsCheck { dst, index, place } => {",
-        r"let\(i,_\)=Self::int_of\(&self\.operand\(fr,index\)\?\)\?;letlen=Self::array_len\(fr,place\)\?;"
-        r"ifi(<|<=)0\|\|i(>=|>)lenasi128\{returnErr\(Self::fault\(fr,s,FaultClass::Bounds\)\);\}"
-        r"fr\.slots\[dst\.index\(\)\]=Slot::Val\(Value::Int\((i|lenasi128),IntTy::(Usize|U64)\)\);Ok\(Flow::Normal\)",
-    )
-    arm(
-        "StmtKind::Assign { place, src } => {",
-        r"letv=self\.operand\(fr,src\)\?;Self::write_place\(fr,place,v\)\?;Ok\(Flow::Normal\)",
-    )
-    # The restricted place representation admits an unprojected local or
-    # one integer-index projection. Check the ordering across phases too:
-    # all indices refer to the old frame, before mutable access to its root.
-    # Match the complete projection loops, including their existing fallbacks.
-    # The checked Core permits zero or one Index projection, never Field.
-    helpers = {
-        "fn index_value(fr: &Frame, l: LocalId) -> X<usize> {": """
-            match Self::slot_value(fr,l)? {
-                Value::Int(i,_) => usize::try_from(*i).or_else(|_|internal("negative checked index")),
-                _ => internal("a checked index is not an integer"),
-            }
-        """,
-        "fn read_place(fr: &Frame, pl: &Place) -> X<Value> {": """
-            let mut v=Self::slot_value(fr,pl.local)?;
-            for pr in &pl.proj { v=match (pr,v) {
-                (Proj::Field(i),Value::Struct(_,fs)) => match fs.get(*i as usize) {
-                    Some(x)=>x, None=>return internal("no such field"),
-                },
-                (Proj::Index(l),Value::Array(xs)) => {
-                    let i=Self::index_value(fr,*l)?;
-                    match xs.get(i) { Some(x)=>x, None=>return internal("a checked index is out of range"), }
-                }
-                _ => return internal("a projection does not fit the value"),
-            }; }
-            Ok(v.clone())
-        """,
-        "fn write_place(fr: &mut Frame, pl: &Place, new: Value) -> X<()> {": """
-            let mut idx=Vec::with_capacity(pl.proj.len());
-            for pr in &pl.proj { idx.push(match pr {
-                Proj::Index(l)=>Some(Self::index_value(fr,*l)?), Proj::Field(_)=>None,
-            }); }
-            let Some(slot)=fr.slots.get_mut(pl.local.index()) else { return internal("no such local") };
-            if pl.proj.is_empty() { *slot=Slot::Val(new); return Ok(()); }
-            let Slot::Val(root)=slot else { return internal("store into an uninitialized root") };
-            let mut v:&mut Value=root;
-            for (pr,ix) in pl.proj.iter().zip(idx) { v=match (pr,v,ix) {
-                (Proj::Field(i),Value::Struct(_,fs),_)=>match fs.get_mut(*i as usize) {
-                    Some(x)=>x, None=>return internal("no such field"),
-                },
-                (Proj::Index(_),Value::Array(xs),Some(i))=>match xs.get_mut(i) {
-                    Some(x)=>x, None=>return internal("a checked index is out of range"),
-                },
-                _=>return internal("a projection does not fit the value"),
-            }; }
-            *v=new; Ok(())
-        """,
-        "fn array_len(fr: &Frame, pl: &Place) -> X<usize> {": """
-            match Self::read_place(fr,pl)? {
-                Value::Array(xs)=>Ok(xs.len()), _=>internal("length of a non-array"),
-            }
-        """,
-    }
-    helpers["fn operand(&mut self, fr: &mut Frame, o: &Operand) -> X<Value> {"] = """
-        match o {
-            Operand::Copy(l)=>Self::slot_value(fr,*l).cloned(),
-            Operand::Move(l)=>{let v=Self::slot_value(fr,*l)?.clone();fr.slots[l.index()]=Slot::Uninit;Ok(v)}
-            Operand::Const(c)=>match c {
-                ConstVal::Unit=>Ok(Value::Unit),ConstVal::Bool(b)=>Ok(Value::Bool(*b)),
-                ConstVal::Int{..}=>match c.as_int(){Some((v,t))=>Ok(Value::Int(v,t)),None=>internal("bad integer constant"),},
-                ConstVal::Bytes(_)=>internal("a byte string as an ordinary operand"),
-            },
-        }
-    """
-    helpers[
-        "fn call_function(&mut self, fid: FnId, params: Vec<Slot>) -> X<(Value, Vec<Slot>)> {"
-    ] = """
+def check_frames(source):
+    # The checked kernel has only ordinary direct calls, never scratch or
+    # intrinsic arguments, ghosts, locks or switch points. The entry gate in
+    # runtime_entry.py verifies that contract evaluation and coverage are off.
+    exact(source, "fn enter(&mut self, fid:", """
         let p=self.p;
         let Some(f)=p.fns.get(fid.index()) else {return internal("no such function")};
         let Some(body)=&f.body else {return internal(format!("{} has no body",f.name))};
-        if self.depth>=self.limits.max_call_depth{return Err(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));}
-        self.depth+=1;
-        let nparams=params.len();let mut slots=params.clone();slots.resize(f.locals.len(),Slot::Uninit);
-        let mut fr=Frame{fid,f,slots,entry:params,entry_measure:None};
-        let flow=self.block(&mut fr,body)?;self.depth-=1;
-        match flow {Flow::Return(v)=>{fr.slots.truncate(nparams);Ok((v,fr.slots))}
-        Flow::Normal=>internal(format!("{} completed without Return",f.name)),}
-    """
-    helpers["fn block(&mut self, fr: &mut Frame<'p>, b: &'p [Stmt]) -> X<Flow> {"] = """
-        for s in b {self.tick()?; if let Flow::Return(v)=self.stmt(fr,s)? {return Ok(Flow::Return(v));}}
-        Ok(Flow::Normal)
-    """
-    loop = re.sub(r"//[^\n]*", "", source)
-    start = loop.index("    fn run_loop(")
-    sig = loop[start : loop.index("-> X<Flow> {", start) + len("-> X<Flow> {")]
-    method = block(loop, sig)
-    # Kamotsu constructs the kernel interpreter with contract checking
-    # disabled. Remove precisely the one contract-only conditional block.
-    contracts = block(method, "if self.check {")
-    unconditional = compact(method[len(sig) : -1].replace(contracts, ""))
-    expected_loop = """
-        let item=fr.f.name.clone();let site=CheckLoc::Site(s.site);let mut first=true;
-        let mut previous: Option<Result<Vec<BigInt>,Stop>>=None;
-        loop {first=false;self.tick()?;
-        if let Flow::Return(v)=self.block(fr,head)? {return Ok(Flow::Return(v));}
-        match self.operand(fr,cond)? {
-          Value::Bool(false)=>return Ok(Flow::Normal),Value::Bool(true)=>{}
-          _=>return internal("a loop condition is not a bool"),
+        let mut entry=Vec::new(); if self.check {}
+        Ok(Frame::new(fid,f,slots,entry,pending))
+    """, ["if self.check {"])
+    exact(source, "fn new(fid: FnId, f:", """
+        let nparams=slots.len(); slots.resize(f.locals.len(),Slot::Uninit);
+        let conts=match &f.body {
+            Some(body)=>vec![Cont::Block{stmts:body,pc:0}], None=>Vec::new(),
+        };
+        Frame{fid,f,slots,entry,entry_measure:None,conts,pending,nparams,lock_switched:false}
+    """)
+    exact(source, "fn ghost_values(", """
+        let mut ghost_vals:Vec<Slot>=Vec::with_capacity(ghost_args.len());
+        for g in ghost_args {} ghost_vals
+    """, ["for g in ghost_args {"])
+    call = block(source, "fn call(&mut self, fr: &mut Frame<'p>, s: &'p Stmt, dst: Option<LocalId>, callee: &Callee, args: &'p [Arg], ghost_args: &[Spec]) -> X<Step<'p>> {")
+    # Two distinct intrinsic paths surround the ordinary parameter binding.
+    intrinsic = "if let Some(i) = target.intrinsic {"
+    if call.count(intrinsic) != 2:
+        raise ValueError("unsupported intrinsic dispatch")
+    call = call.replace(intrinsic, "if intrinsic_first {", 1)
+    exact(call, "fn call(", """
+        let p=self.p; let Callee::Fn(fid)=callee;
+        let Some(target)=p.fns.get(fid.index()) else {return internal("no such callee")};
+        if intrinsic_first {}
+        let ghost_vals=self.ghost_values(fr,s,ghost_args);
+        let mut params:Vec<Slot>=Vec::with_capacity(target.params.len());
+        let mut pending=Pending{dst,writeback:Vec::new(),scratch:0,lock:None};
+        self.bind_args(fr,target,0,args,ghost_vals,&mut params,&mut pending)?;
+        if self.check {} if let Some(i)=target.intrinsic {}
+        let frame=self.enter(*fid,params,Some(pending))?;
+        Ok(Step::Call(Box::new(frame)))
+    """, ["if intrinsic_first {", "if self.check {", intrinsic])
+    exact(source, "fn bind_args(", """
+        let(mut a,mut g)=(args.iter(),ghost_vals.into_iter());
+        for(k,prm) in target.params.iter().enumerate().skip(first) {
+            let slot=match prm.mode {
+                ParamMode::Ghost=>g.next().unwrap_or(Slot::GhostUnknown("missing ghost argument".into())),
+                _=>match a.next(){
+                    Some(Arg::Scratch(n))=>{}
+                    Some(Arg::Value(o))=>self.operand_slot(fr,o)?,
+                    Some(Arg::Const(n))=>{}
+                    Some(Arg::Shared(pl)) if pl.proj.is_empty()=>{
+                        match fr.slots.get_mut(pl.local.index()).and_then(Slot::shared_loan){
+                            Some(slot)=>slot,
+                            None=>return internal(format!("{}: local #{} has no executable value",fr.f.name,pl.local.0)),
+                        }
+                    }
+                    Some(Arg::Shared(pl))=>Slot::Val(Self::read_place(fr,pl)?),
+                    Some(Arg::Mut(pl))=>{
+                        if pl.proj.is_empty(){
+                            Self::slot_value(fr,pl.local)?;
+                            pending.writeback.push((k,Writeback::Root(pl.local)));
+                            std::mem::replace(&mut fr.slots[pl.local.index()],Slot::Uninit)
+                        }else{
+                            pending.writeback.push((k,Writeback::Place(pl)));
+                            Slot::Val(Self::read_place(fr,pl)?)
+                        }
+                    }
+                    None=>return internal("missing argument"),
+                },
+            };params.push(slot);
+        } Ok(())
+    """, ["Some(Arg::Scratch(n)) => {", "Some(Arg::Const(n)) => {"])
+    exact(source, "fn complete_call(", """
+        self.workspace_bytes-=pending.scratch;
+        if let Some(cell)=pending.lock {}
+        for(k,wb)in pending.writeback{match wb{
+            Writeback::Root(l)=>{
+                if finals.get(k).and_then(Slot::value).is_none(){
+                    return internal("a &mut referent has no value at return");
+                }
+                fr.slots[l.index()]=std::mem::replace(&mut finals[k],Slot::Uninit);
+            }
+            Writeback::Place(pl)=>{
+                let Some(value)=finals.get_mut(k).and_then(Slot::take_value) else {
+                    return internal("a &mut referent has no value at return");
+                };
+                Self::write_place(fr,pl,value)?;
+            }
+        }}
+        if let Some(d)=pending.dst{fr.slots[d.index()]=Slot::Val(v);}
+        Ok(())
+    """, ["if let Some(cell) = pending.lock {"])
+    exact(source, "fn loop_step(", """
+        let Some(Cont::Loop{s,phase,first,previous})=fr.conts.last_mut() else {return internal("not in a loop")};
+        let s:&'p Stmt=*s;
+        let StmtKind::While{head,cond,invariants,decreases,body,..}=&s.kind else {
+            return internal("a loop continuation without a While");
+        };
+        match *phase {
+            LoopPhase::Top=>{
+                if self.check {}
+                let Some(Cont::Loop{phase,first,..})=fr.conts.last_mut() else {return internal("not in a loop")};
+                *first=false; *phase=LoopPhase::Head;
+                self.tick()?; Ok(Step::Enter(head))
+            }
+            LoopPhase::Head=>match self.operand(fr,cond)?{
+                Value::Bool(false)=>{fr.conts.pop();Ok(Step::Next)}
+                Value::Bool(true)=>{
+                    let Some(Cont::Loop{phase,..})=fr.conts.last_mut() else {return internal("not in a loop")};
+                    *phase=LoopPhase::Body;Ok(Step::Enter(body))
+                }
+                _=>internal("a loop condition is not a bool"),
+            },
+            LoopPhase::Body=>{*phase=LoopPhase::Top;Ok(Step::Next)}
         }
-        if let Flow::Return(v)=self.block(fr,body)? {return Ok(Flow::Return(v));}
+    """, ["if self.check {"])
+    # The main task runs until its root frame returns. A call pushes a new
+    # frame, a return pops exactly one and restores its caller before resuming.
+    exact(source, "fn run_frames(", """
+        loop {
+            let Some(fr)=frames.last_mut() else {return internal("a task without frames")};
+            let step=match fr.conts.last_mut(){
+                None=>return internal(format!("{} completed without Return",fr.f.name)),
+                Some(Cont::Block{stmts,pc})=>{
+                    let stmts:&'p[Stmt]=*stmts;
+                    if *pc==stmts.len(){fr.conts.pop();continue;}
+                    let s=&stmts[*pc];
+                    if matches!(s.kind,StmtKind::WithLock{..})&&!fr.lock_switched&&self.sched.has_others(){
+                        fr.lock_switched=true;return Ok(Event::Switch);
+                    }
+                    fr.lock_switched=false;
+                    *pc+=1;self.tick()?;self.stmt(fr,s)?
+                }
+                Some(Cont::Loop{..})=>self.loop_step(fr)?,
+            };
+            match step{
+                Step::Next=>{}
+                Step::Enter(b)=>fr.conts.push(Cont::Block{stmts:b,pc:0}),
+                Step::Loop(s)=>fr.conts.push(Cont::Loop{s,phase:LoopPhase::Top,first:true,previous:None}),
+                Step::Call(callee)=>{
+                    if frames.len() as u32>=self.limits.max_call_depth{
+                        return Err(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));
+                    }
+                    frames.push(*callee);
+                }
+                Step::Return(v)=>{
+                    let Some(mut done)=frames.pop() else {return internal("no frame to return from")};
+                    done.slots.truncate(done.nparams);
+                    let Some(pending)=done.pending.take() else {return Ok(Event::Returned(v,done.slots))};
+                    let Some(caller)=frames.last_mut() else {return internal("a call without a caller")};
+                    let lock=pending.lock.is_some();
+                    self.complete_call(caller,pending,v,done.slots)?;
+                    if lock{return Ok(Event::Switch);}
+                }
+                Step::Break(d)|Step::Continue(d)=>{
+                    let is_break=matches!(step,Step::Break(_));Self::exit_loops(fr,d,is_break)?;
+                }
+                Step::Switch=>return Ok(Event::Switch),
+            }
         }
-    """
-    if unconditional != compact(expected_loop):
-        raise ValueError("unsupported kernel loop scheduling")
-    if compact("""
-       StmtKind::If{cond,then_block,else_block}=>match self.operand(fr,cond)?{
-         Value::Bool(true)=>self.block(fr,then_block),Value::Bool(false)=>self.block(fr,else_block),
-         _=>internal("a condition is not a bool"),
-       },
-    """) not in compact(source):
-        raise ValueError("unsupported conditional block dispatch")
-    helpers["StmtKind::Return { value } => {"] = """
-        let v=match value {Some(o)=>self.operand(fr,o)?,None=>Value::Unit,};
-        if self.check {self.check_return(fr,s,&v);} Ok(Flow::Return(v))
-    """
-    # Only these modes occur in the four audited functions. The live typed
-    # proof checks the exact parameter list and excludes ghosts or intrinsics.
-    call = compact(
-        block(
-            source,
-            "fn call(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: Option<LocalId>, callee: &Callee, args: &[Arg], ghost_args: &[Spec]) -> X<()> {",
-        )
+    """)
+
+
+def translated(source):
+    source = re.sub(r"//[^\n]*", "", source)
+    check_frames(source)
+    exact(source, "fn slot_value<'a>(", """
+        match fr.slots.get(l.index()).and_then(Slot::value) {
+            Some(v)=>Ok(v),
+            _=>internal(format!("{}: local #{} has no executable value",fr.f.name,l.0)),
+        }
+    """)
+    exact(source, "StmtKind::Let { dst, rv } => {", """
+        fr.slots[dst.index()]=self.rvalue(fr,s,*dst,rv)?; Ok(Step::Next)
+    """)
+    signature = "StmtKind::BoundsCheck { dst, index, place } => {"
+    bound = re.fullmatch(
+        r'leti=matchself\.operand\(fr,index\)\?\{Value::Int\(i,_\)=>i,Value::Big\(\.\.\)=>-1,'
+        r'_=>returninternal\("anintegeroperandisnotaninteger"\),\};letlen=Self::array_len\(fr,place\)\?;'
+        r"ifi(<|<=)0\|\|i(>=|>)lenasi128\{returnErr\(Self::fault\(fr,s,FaultClass::Bounds\)\);\}"
+        r"fr\.slots\[dst\.index\(\)\]=Slot::Val\(Value::Int\((i|lenasi128),IntTy::(Usize|U64)\)\);Ok\(Step::Next\)",
+        compact(block(source, signature)[len(signature) : -1]),
     )
-    phases = [
-        "for(k,prm)intarget.params.iter().enumerate(){",
-        (
-            "Some(Arg::Value(o))=>Slot::Val(self.operand(fr,o)?),"
-            "Some(Arg::Shared(pl))=>Slot::Val(Self::read_place(fr,pl)?),"
-            "Some(Arg::Mut(pl))=>{writeback.push((k,pl));Slot::Val(Self::read_place(fr,pl)?)}"
-            'None=>returninternal("missingargument"),},};params.push(slot);}'
-        ),
-        (
-            "letresult=self.call_function(*fid,params);self.workspace_bytes=initial_workspace;let(v,finals)=result?;"
-            "for(k,pl)inwriteback{matchfinals.get(k){Some(Slot::Val(x))=>Self::write_place(fr,pl,x.clone())?,"
-            '_=>returninternal("a&mutreferenthasnovalueatreturn"),}}'
-            "ifletSome(d)=dst{fr.slots[d.index()]=Slot::Val(v);}Ok(())}"
-        ),
-    ]
-    cursor = 0
-    for phase in phases:
-        if call.count(phase) != 1 or call.find(phase, cursor) < 0:
-            raise ValueError("unsupported parameter-copy or result-restoration phase")
-        cursor = call.index(phase, cursor) + len(phase)
-    helpers["StmtKind::While { head, cond, invariants, decreases, body } => {"] = """
-        self.run_loop(fr,s,head,cond,invariants,decreases,body)
-    """
-    helpers["StmtKind::Call { dst, callee, args, ghost_args } => {"] = """
-        self.call(fr,s,*dst,callee,args,ghost_args)?;Ok(Flow::Normal)
-    """
-    for signature, body in helpers.items():
-        if compact(block(source, signature)) != compact(signature + body + "}"):
-            raise ValueError(f"unsupported frame primitive {signature}")
+    if not bound:
+        raise ValueError("unsupported bounds statement")
+    exact(source, "StmtKind::Assign { place, src } => {", """
+        if place.proj.is_empty(){
+            let value=self.operand_slot(fr,src)?;
+            let Some(dst)=fr.slots.get_mut(place.local.index()) else {return internal("no such local")};
+            *dst=value;
+        }else{
+            let v=self.operand(fr,src)?; Self::write_place(fr,place,v)?;
+        }
+        Ok(Step::Next)
+    """)
+    # The checked kernel only uses unprojected or singly indexed places.
+    # Resolve every index before taking mutable access to the root.
+    exact(source, "fn index_value(", """
+        match Self::slot_value(fr,l)?{
+            Value::Int(i,_)=>usize::try_from(*i).or_else(|_|internal("negative checked index")),
+            _=>internal("a checked index is not an integer"),
+        }
+    """)
+    exact(source, "fn borrow_place<'a>(", """
+        let mut v=Self::slot_value(fr,pl.local)?;let mut proj=pl.proj.iter();
+        while let Some(pr)=proj.next(){v=match(pr,v){
+            (Proj::Field(i),Value::Struct(_,fs))=>match fs.get(*i as usize){
+                Some(x)=>x,None=>return internal("no such field"),
+            },
+            (Proj::Index(l),Value::Array(xs)|Value::Vec(xs,_))=>{
+                let i=Self::index_value(fr,*l)?;
+                match xs.get(i){Some(x)=>x,None=>return internal("a checked index is out of range"),}
+            }
+            (Proj::Deref,Value::Box(x))=>x,
+            (Proj::Deref,Value::Shared(x))=>x,
+            (Proj::Variant(k),value)=>{}
+            (Proj::Range(lo,hi),Value::Array(xs)|Value::Vec(xs,_))=>{}
+            _=>return internal("a projection does not fit the value"),
+        };}
+        Ok(PlaceRef::Whole(v))
+    """, ["(Proj::Variant(k), value) => {", "(Proj::Range(lo, hi), Value::Array(xs) | Value::Vec(xs, _)) => {"])
+    exact(source, "fn read_place(", "Self::borrow_place(fr,pl).map(|r|r.to_value())")
+    exact(source, "fn to_value(&self)", """
+        match self{PlaceRef::Whole(v)=>(*v).clone(),PlaceRef::Window(xs)=>Value::Array(xs.to_vec()),}
+    """)
+    exact(source, "fn write_place(", """
+        enum Ix{None,At(usize),Window(usize,usize),}
+        let mut idx=Vec::with_capacity(pl.proj.len());
+        for pr in &pl.proj{idx.push(match pr{
+            Proj::Index(l)=>Ix::At(Self::index_value(fr,*l)?),
+            Proj::Range(lo,hi)=>{}
+            Proj::Field(_)|Proj::Variant(_)=>Ix::None,Proj::Deref=>Ix::None,
+        });}
+        let Some(slot)=fr.slots.get_mut(pl.local.index()) else{return internal("no such local")};
+        if pl.proj.is_empty(){*slot=Slot::Val(new);return Ok(());}
+        let Some(root)=slot.value_mut() else{return internal("store into an uninitialized root")};
+        let mut v:&mut Value=root;
+        let mut steps=pl.proj.iter().zip(idx).peekable();
+        while let Some((pr,ix))=steps.next(){v=match(pr,v,ix){
+            (Proj::Field(i),Value::Struct(_,fs),_)=>match fs.get_mut(*i as usize){
+                Some(x)=>x,None=>return internal("no such field"),
+            },
+            (Proj::Index(_),Value::Array(xs)|Value::Vec(xs,_),Ix::At(i))=>match xs.get_mut(i){
+                Some(x)=>x,None=>return internal("a checked index is out of range"),
+            },
+            (Proj::Deref,Value::Box(x),_)=>x,
+            (Proj::Deref,Value::Shared(_),_)=>return internal("a write through Shared"),
+            (Proj::Variant(k),value,_)=>{}
+            (Proj::Range(..),Value::Array(xs)|Value::Vec(xs,_),Ix::Window(lo,hi))=>{}
+            _=>return internal("a projection does not fit the value"),
+        };}
+        *v=new; Ok(())
+    """, ["Proj::Range(lo, hi) => {", "(Proj::Variant(k), value, _) => {",
+          "(Proj::Range(..), Value::Array(xs) | Value::Vec(xs, _), Ix::Window(lo, hi)) => {"])
+    exact(source, "fn elements(", "match v{Value::Array(xs)|Value::Vec(xs,_)=>Some(xs),_=>None,}")
+    exact(source, "fn len(&self)", """
+        match self{PlaceRef::Whole(v)=>elements(v).map(Vec::len),PlaceRef::Window(xs)=>Some(xs.len()),}
+    """)
+    exact(source, "fn array_len(", """
+        match Self::borrow_place(fr,pl)?.len(){Some(n)=>Ok(n),None=>internal("length of a non-array"),}
+    """)
+    exact(source, "fn operand(", """
+        match o{
+            Operand::Copy(l)=>Self::slot_value(fr,*l).cloned(),
+            Operand::Move(l)=>{match fr.slots.get_mut(l.index()).and_then(Slot::take_value){
+                Some(v)=>Ok(v),None=>internal(format!("{}: local #{} has no executable value",fr.f.name,l.0)),
+            }}
+            Operand::Const(c)=>match c{
+                ConstVal::Unit=>Ok(Value::Unit),ConstVal::Bool(b)=>Ok(Value::Bool(*b)),
+                ConstVal::Int{..}=>match c.as_int_big(){
+                    Some((v,t)) if t.contains_big(&v)=>Ok(Value::int_big(v,t)),
+                    _=>internal("bad integer constant"),
+                },
+                ConstVal::Bytes(_)=>internal("a byte string as an ordinary operand"),
+            },
+        }
+    """)
+    for fragment in [
+        """StmtKind::If{cond,then_block,else_block}=>match self.operand(fr,cond)?{
+            Value::Bool(true)=>Ok(Step::Enter(then_block)),Value::Bool(false)=>Ok(Step::Enter(else_block)),
+            _=>internal("a condition is not a bool"),
+        },""",
+        "StmtKind::While{..}=>Ok(Step::Loop(s)),",
+        "StmtKind::Call{dst,callee,args,ghost_args}=>self.call(fr,s,*dst,callee,args,ghost_args),",
+        "StmtKind::Ghost(k)=>{if self.check{let mut bounds=Vec::new();self.ghost(fr,s.site,s.span,k,&mut bounds)?;}Ok(Step::Next)}",
+    ]:
+        if compact(fragment) not in compact(source):
+            raise ValueError(f"unsupported block dispatch {fragment}")
+    exact(source, "StmtKind::Return { value } => {", """
+        let v=match value{Some(o)=>self.operand(fr,o)?,None=>Value::Unit,};
+        if self.check{self.check_return(fr,s,&v);}
+        self.check_consumed(fr,s);Ok(Step::Return(v))
+    """)
+    # The post-return ownership check may record diagnostics. It must leave
+    # the slot values used for write-back unchanged.
+    exact(source, "fn check_consumed(", """
+        let p=self.p; let f=fr.f;
+        if self.owning_locals.len()<=fr.fid.index(){self.owning_locals.resize(fr.fid.index()+1,None);}
+        let locals=self.owning_locals[fr.fid.index()].get_or_insert_with(||{
+            f.locals.iter().enumerate().filter(|(k,l)|{
+                !l.ghost&&f.params.get(*k).is_none_or(|prm|prm.mode==ParamMode::Value)
+                &&(is_linear(p,&l.ty)||may_own_heap(p,&l.ty))
+            }).map(|(k,_)|k).collect()
+        });
+        if locals.is_empty(){return;}
+        let mut found=Vec::new();
+        for &k in locals.iter(){
+            if let Some(v)=fr.slots.get(k).and_then(Slot::value){
+                let ty=&f.locals[k].ty;
+                if is_linear(p,ty){found.push(format!("linear local #{k} is not consumed at `Return`"));}
+                else if v.owns_heap(){found.push(format!("local #{k} still holds heap storage at `Return` (missing `Drop`)"));}
+            }
+        }
+        for reason in found{self.conformance(&f.name,Some(s.site),s.span,reason);}
+    """)
     lower = {"<": "<", "<=": "≤"}[bound[1]]
     upper = {">=": "≥", ">": ">"}[bound[2]]
     stored = {"i": "i.toNat", "lenasi128": "n"}[bound[3]]
@@ -211,14 +360,45 @@ def main():
     args = parser.parse_args()
     source = (ROOT / "crates/makoto-interp/src/exec.rs").read_text()
     constants = (ROOT / "crates/makoto-core/src/exec.rs").read_text()
-    as_int = "pub fn as_int(&self) -> Option<(i128, IntTy)> {"
-    expected = "match self {ConstVal::Int {value,ty}=>value.parse().ok().map(|v|(v,*ty)),_=>None,}}"
-    if compact(block(constants, as_int)) != compact(as_int + expected):
-        raise ValueError("unsupported source integer constant decoder")
+    exact(constants, "pub fn as_int_big(", """
+        match self {ConstVal::Int {value,ty}=>value.parse().ok().map(|v|(v,*ty)),_=>None,}
+    """)
+    types = (ROOT / "crates/makoto-core/src/ty.rs").read_text()
+    exact(types, "pub fn contains_big(", "self.min_big()<=*v && *v<=self.max_big()")
+    exact(types, "pub fn min_big(", "BigInt::from(self.min())")
+    exact(types, "pub fn max_big(", "match self{IntTy::U128=>BigInt::from(u128::MAX),_=>BigInt::from(self.max()),}")
+    value = (ROOT / "crates/makoto-interp/src/value.rs").read_text()
+    exact(value, "pub fn int_big(", """
+        match v.to_i128(){Some(x)=>Value::Int(x,t),None=>Value::Big(Box::new(v),t),}
+    """)
+    exact(value, "pub fn take_value(", """
+        self.value()?;
+        match std::mem::replace(self,Self::Uninit){
+            Self::Val(v)=>Some(v), Self::Shared(v)=>Some(Arc::unwrap_or_clone(v)),
+            _=>unreachable!("checked executable slot"),
+        }
+    """)
+    exact(value, "pub fn shared_loan(", "self.value()?;Some(self.snapshot())")
+    from runtime_rvalues import check_slot_transfers
+    check_slot_transfers(value, source)
     actual = translated(source)
     mutated = translated(source.replace("i < 0 || i >= len as i128", "i < 0 || i > len as i128"))
     if actual == mutated:
         raise ValueError("could not mutate bounds comparison")
+    for original, wrong in [
+        ("*phase = LoopPhase::Body;", "*phase = LoopPhase::Top;"),
+        ("frames.push(*callee);", "frames.insert(0, *callee);"),
+        ("done.slots.truncate(done.nparams);", "done.slots.truncate(0);"),
+        ("Writeback::Root(pl.local)", "Writeback::Root(LocalId(0))"),
+        ("std::mem::replace(&mut finals[k], Slot::Uninit)", "Slot::Uninit"),
+    ]:
+        if source.count(original) != 1:
+            raise ValueError(f"missing frame mutant target: {original}")
+        try:
+            translated(source.replace(original, wrong))
+        except ValueError:
+            continue
+        raise ValueError(f"accepted frame mutant: {wrong}")
     text = """-- Generated from the production interpreter by runtime_frames.py.
 import audit.NativeProof.TypeErasure
 
@@ -266,7 +446,7 @@ def writeAt (s : Slots) (p : CoreExec.Place) (v : Value) : Option Slots := do
     elif path.read_text() != text:
         raise SystemExit("Rust frame handling changed; regenerate and prove the frame semantics")
     print(
-        "Matched Rust slot, single-index place and statement rules, plus the off-by-one mutation."
+        "Matched slots, single-index places and frame scheduling, rejected five frame mutants and lifted the bounds mutant."
     )
 
 

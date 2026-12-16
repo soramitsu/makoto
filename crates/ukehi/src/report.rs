@@ -4,7 +4,7 @@
 //! Wording follows ch. 00 §3: Ukehi's goals are *generated*; whether one is proved is decided
 //! by Saniwa and supplied by the caller.
 
-use crate::emit::{goal_block, LeanBundle, RULE_VERSION};
+use crate::emit::{goal_block, LeanBundle};
 use crate::model::*;
 use crate::term::{term_text, Term};
 use makoto_base::{Digest, SourceMap, Span};
@@ -164,10 +164,11 @@ pub fn ai_request(
     let spec_fns: Vec<Value> = fns
         .iter()
         .map(|(m, f)| {
+            let printed = crate::names::spec_spelling(f);
             json!({
-                "lean": format!("MakotoPkg.m_{m}.sf_{f}"),
+                "lean": format!("MakotoPkg.m_{m}.sf_{printed}"),
                 "source": format!("{m}::{f}"),
-                "definition": defs_block(&bundle.defs, m, f),
+                "definition": defs_block(&bundle.defs, m, &printed),
             })
         })
         .collect();
@@ -201,7 +202,7 @@ pub fn ai_request(
         "residue": residue,
         "history": history,
         "rules": {
-            "ukehi_rules": RULE_VERSION,
+            "ukehi_rules": obs.rules.number(),
             "assume_or_axiom_allowed": false,
         },
     }))
@@ -287,7 +288,7 @@ pub fn proof_report(p: &Program, obs: &Obligations, bundle: &LeanBundle, verdict
         "checkers": [{
             "name": "ukehi",
             "role": "generated goals",
-            "rules": RULE_VERSION,
+            "rules": bundle.rules.number(),
             "prelude": bundle.prelude_digest.to_string(),
             "definitions": bundle.definitions_digest.to_string(),
         }],

@@ -24,8 +24,11 @@ cargo build --release --locked -p kamotsu
 python scripts/check-windows-release.py target/release/kamotsu.exe $arch --proof-inputs target/windows-inputs/$arch
 ```
 
-The gate uses temporary package copies and independently verifies each
-release before executing the PE. For every sample it checks that the
+The gate uses temporary package copies and runs both builds and independent
+verification with `--unreviewed`. It requires the strict verifier's accepted
+verdict with `"reviewed": false` before executing the PE. Hosted attestations
+authenticate the exported inputs. They confer no specification approval.
+For every sample the gate checks that the
 interpreter ran the Core identified in the verified Ofuda. It moves the
 build aside, rebuilds from the lock and compares every release file and
 the lock. It also checks

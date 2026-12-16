@@ -1,5 +1,13 @@
 /* Standard cryptographic operations used by checked-native Makoto programs.
- * The caller supplies algorithm inputs, protocol framing and domain separation. */
+ * The caller supplies algorithm inputs, protocol framing and domain separation.
+ *
+ * Contracts (Kotowari 04 §9.12): every length is checked before anything is written (H1),
+ * errors are -EINVAL, -EIO or -EBADMSG (H2), output is written only inside [0, k) for the
+ * fixed result length k (H3), and each operation except ML-DSA-65 verification is a
+ * deterministic function of its inputs (H4). Portable C over OpenSSL 3 (and blst for
+ * BLS): the same source builds for every host recipe. */
+#include "rt_abi.h"
+
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>

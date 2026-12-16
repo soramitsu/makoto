@@ -165,5 +165,23 @@ inductive Field where
 def identityFields : List Field := [.profile, .base, .id, .goal]
 def byteLimit : Nat := 2^20
 def profile : String := "makoto-linear/3"
+def profile4 : String := "makoto-linear/4"
+def contiguous : String := "makoto-linear/4-contiguous/1"
+def guardedPush : String := "makoto-linear/4-guarded-push/1"
+def hostEquality : String := "makoto-linear/4-host-equality/1"
+def cryptoEquality : String := "makoto-linear/4-crypto-equality/1"
+def recordCases : String := "makoto-linear/4-record-cases/1"
+def finiteCollections : String := "makoto-linear/4-finite-collections/1"
+def constructorEquality : String := "makoto-linear/4-constructor-equality/1"
+def recordSequences : String := "makoto-linear/4-record-sequences/1"
+def closedStore : String := "makoto-linear/4-closed-store/1"
+def recordPaths : String := "makoto-linear/4-record-paths/1"
+def structuralWf : String := "makoto-linear/4-structural-wf/1"
+def foldStep : String := "makoto-linear/4-fold-step/1"
+def mapCancel : String := "makoto-linear/4-map-cancel/1"
+def mapUpdates : String := "makoto-linear/4-map-updates/1"
+def recordConcat : String := "makoto-linear/4-record-concat/1"
+def guardedData : String := "makoto-linear/4-guarded-data/1"
+def closedConstructor : String := "makoto-linear/4-closed-constructor/1"
 
 end NativeProof.EvidenceSource

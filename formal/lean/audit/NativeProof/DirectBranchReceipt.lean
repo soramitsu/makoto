@@ -4,7 +4,7 @@ import audit.NativeProof.EvidenceRoundtrip
 namespace NativeProof.DirectBranchReceipt
 open EvidenceReplay
 
-def certificate (e : Expected) (a b : Weights) : Cert := ⟨e,.direct,[],[],[],[a,b]⟩
+def certificate (e : Expected) (a b : Weights) : Cert := ⟨e,.direct,[],[],[],[a,b],false⟩
 
 /-- The two vectors are decoded in order from the canonical release bytes.
 Each corresponding packed matrix must pass the pinned interpreter. -/

@@ -1,0 +1,411 @@
+diff --git a/README.md b/README.md
+index 8f68835..848594e 100644
+--- a/README.md
++++ b/README.md
+@@ -26,7 +26,19 @@ Makoto source package and checks 11 digest inputs against both locked Rust
+ versions, 0.10.7 and 0.11.0. The inputs include padding boundaries, a split
+ stream, a public P-256 point and the RFC WebSocket example. Outside the
+ arm64 macOS native target, use `test` and `--backend interpreter`.
+-Protocol integration and release proofs remain separate qualification work.
++In the release export, the contracts specify the message schedule,
++rounds, incremental state, padding and big-endian result. The examples
++cover each public operation. The original test vectors also check the
++one-block and two-block padding paths and a nonconsuming prefix read.
++To rehearse the local proof and verify the release independently, run
++
++```sh
++kamotsu build --release --unreviewed
++kamotsu verify --unreviewed target/release/sha1.ofuda target/release/sha1
++```
++
++The rehearsal uses the 0.1 profile. Publication requires separate
++specification approval.
+
+ ## Use with Kamotsu
+
+diff --git a/src/sha1.mkt b/src/sha1.mkt
+index 2c26206..857b7f1 100644
+--- a/src/sha1.mkt
++++ b/src/sha1.mkt
+@@ -1,15 +1,19 @@
+ // RFC 3174, sections 4 through 6. Word arithmetic wraps modulo 2^32.
+ fn rotate_left(word: u32, bits: u32) -> u32
+     requires 0 < bits < 32
++    ensures result == rotl(word, bits)
+ {
+     (word <<% bits) | (word >> (32 - bits))
+ }
+
+-fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
++fn compress(state: &mut [u32; 5], block: &[u8; 64])
++    ensures state == compressed(old(state), block)
++{
+     let mut schedule = [0u32; 80];
+     let mut i: usize = 0;
+     while i < 16
+         invariant i <= 16
++        invariant schedule == load_words(block, i as int)
+         decreases 16 - i
+     {
+         let at = 4 * i;
+@@ -21,6 +25,7 @@ fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+     }
+     while i < 80
+         invariant 16 <= i <= 80
++        invariant schedule == expand(block, i as int)
+         decreases 80 - i
+     {
+         let mixed = schedule[i - 3] ^ schedule[i - 8] ^ schedule[i - 14] ^ schedule[i - 16];
+@@ -35,6 +40,7 @@ fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+     i = 0;
+     while i < 80
+         invariant i <= 80
++        invariant [a, b, c, d, e] == rounds(state, schedule, i as int)
+         decreases 80 - i
+     {
+         let mix = if i < 20 {
+@@ -62,71 +68,96 @@ fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+ }
+
+ pub fn new() -> Sha1 {
+-    Sha1 {
+-        state: [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0],
+-        block: [0u8; 64],
+-        bytes: 0,
+-    }
++    EMPTY
+ }
+
+ pub fn update(ctx: &mut Sha1, data: &[u8]) {
++    let next_bytes = ctx.bytes + data.len() as u64;
+     let mut state = ctx.state;
++    let mut block = ctx.block;
+     let mut used = (ctx.bytes % 64) as usize;
+     let mut i: usize = 0;
+     while i < data.len()
+         invariant i <= data.len() && used < 64
++        invariant used == (ctx.bytes + i) % 64
++        invariant (Sha1 { state: state, block: block, bytes: ctx.bytes })
++            == absorb(ctx, data, i as int)
+         decreases data.len() - i
+     {
+-        ctx.block[used] = data[i];
++        block[used] = data[i];
+         used += 1;
+         if used == 64 {
+-            compress(&mut state, &ctx.block);
++            compress(&mut state, &block);
+             used = 0;
+         }
+         i += 1;
+     }
+     ctx.state = state;
+-    ctx.bytes += data.len() as u64;
++    ctx.block = block;
++    ctx.bytes = next_bytes;
+ }
+
+-pub fn finalize(ctx: &Sha1) -> [u8; 20] {
+-    let mut state = ctx.state;
+-    let mut block = ctx.block;
+-    let mut used = (ctx.bytes % 64) as usize;
+-    block[used] = 0x80;
+-    used += 1;
+-    while used < 64
+-        invariant used <= 64
+-        decreases 64 - used
++fn clear_tail(block: &mut [u8; 64], start: usize)
++    requires start <= 64
++    ensures block == zeroed(old(block), start as int, 64)
++{
++    let mut i = start;
++    while i < 64
++        invariant start <= i <= 64
++        invariant block == zeroed(old(block), start as int, i as int)
++        decreases 64 - i
+     {
+-        block[used] = 0;
+-        used += 1;
+-    }
+-    if ctx.bytes % 64 >= 56 {
+-        compress(&mut state, &block);
+-        block = [0u8; 64];
++        block[i] = 0;
++        i += 1;
+     }
+-    let bits = ctx.bytes * 8;
++}
++
++fn write_length(block: &mut [u8; 64], low: u64)
++    ensures block == with_length(old(block), low, 8)
++{
+     let mut i: usize = 0;
+     while i < 8
+         invariant i <= 8
++        invariant block == with_length(old(block), low, i as int)
+         decreases 8 - i
+     {
+-        block[63 - i] = (bits >> ((i as u32) * 8)) as% u8;
++        block[63 - i] = (low >> ((i as u32) * 8)) as% u8;
+         i += 1;
+     }
++}
++
++// The message limit ensures the exact bit count fits in a word.
++fn bit_count(bytes: u64) -> u64
++    requires bytes <= 2305843009213693951
++    ensures result == bytes *% 8
++{
++    bytes * 8
++}
++
++pub fn finalize(ctx: &Sha1) -> [u8; 20] {
++    let mut state = ctx.state;
++    let mut block = ctx.block;
++    let used = (ctx.bytes % 64) as usize;
++    block[used] = 0x80;
++    clear_tail(&mut block, used + 1);
++    if used >= 56 {
++        compress(&mut state, &block);
++        block = [0u8; 64];
++    }
++    write_length(&mut block, bit_count(ctx.bytes));
+     compress(&mut state, &block);
+-    let mut out = [0u8; 20];
+-    i = 0;
+-    while i < out.len()
+-        invariant i <= out.len()
+-        decreases out.len() - i
++    let mut digest: [u8; 20] = [0; 20];
++    let mut i: usize = 0;
++    while i < 20
++        invariant i <= 20
++        invariant digest == encoded(state, i as int)
++        decreases 20 - i
+     {
+         let shift = (3 - ((i % 4) as u32)) * 8;
+-        out[i] = (state[i / 4] >> shift) as% u8;
++        digest[i] = (state[i / 4] >> shift) as% u8;
+         i += 1;
+     }
+-    out
++    digest
+ }
+
+ pub fn digest(data: &[u8]) -> [u8; 20] {
+diff --git a/src/sha1.spec.mkt b/src/sha1.spec.mkt
+index 22990fc..5993eec 100644
+--- a/src/sha1.spec.mkt
++++ b/src/sha1.spec.mkt
+@@ -5,19 +5,207 @@ pub struct Sha1 {
+     bytes: u64,
+ }
+
++// RFC 3174 initial state, schedule and working variables.
++const INITIAL: [u32; 5] = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
++
++spec fn rotl(word: u32, bits: u32) -> u32
++    requires 0 < bits < 32
++{
++    (word <<% bits) | (word >> (32u32 -% bits))
++}
++
++// Parse the block as sixteen big-endian words and expand the message schedule.
++spec fn load_words(block: [u8; 64], n: int) -> [u32; 80]
++    requires 0 <= n <= 16
++    decreases n
++{
++    if n == 0 {
++        [0u32; 80]
++    } else {
++        let words = load_words(block, n - 1);
++        let at = 4 * (n - 1);
++        words.update(
++            n - 1,
++            ((block[at] as u32) << 24)
++                | ((block[at + 1] as u32) << 16)
++                | ((block[at + 2] as u32) << 8)
++                | (block[at + 3] as u32)
++        )
++    }
++}
++
++spec fn expand(block: [u8; 64], n: int) -> [u32; 80]
++    requires 16 <= n <= 80
++    decreases n
++{
++    if n == 16 {
++        load_words(block, 16)
++    } else {
++        let words = expand(block, n - 1);
++        let i = n - 1;
++        let mixed = words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16];
++        words.update(i, rotl(mixed, 1))
++    }
++}
++
++// Working variables after the first n rounds, in a through e order.
++spec fn rounds(initial: [u32; 5], words: [u32; 80], n: int) -> [u32; 5]
++    requires 0 <= n <= 80
++    decreases n
++{
++    if n == 0 {
++        initial
++    } else {
++        let v = rounds(initial, words, n - 1);
++        let a = v[0];
++        let b = v[1];
++        let c = v[2];
++        let d = v[3];
++        let e = v[4];
++        let i = n - 1;
++        let mix = if i < 20 {
++            ((b & c) | ((!b) & d)) +% 0x5a827999
++        } else if i < 40 {
++            (b ^ c ^ d) +% 0x6ed9eba1
++        } else if i < 60 {
++            ((b & c) | (b & d) | (c & d)) +% 0x8f1bbcdc
++        } else {
++            (b ^ c ^ d) +% 0xca62c1d6
++        };
++        let next = rotl(a, 5) +% mix +% e +% words[i];
++        [next, a, rotl(b, 30), c, d]
++    }
++}
++
++spec fn compressed(initial: [u32; 5], block: [u8; 64]) -> [u32; 5] {
++    let v = rounds(initial, expand(block, 80), 80);
++    [
++        initial[0] +% v[0],
++        initial[1] +% v[1],
++        initial[2] +% v[2],
++        initial[3] +% v[3],
++        initial[4] +% v[4],
++    ]
++}
++
++const EMPTY: Sha1 = Sha1 { state: INITIAL, block: [0u8; 64], bytes: 0 };
++
++/// Initial SHA-1 state for specification clients.
++pub spec fn initial() -> Sha1 {
++    EMPTY
++}
++
++// Absorb n bytes while keeping the entry count. Compress each full block,
++// retaining the partial block for the next update.
++spec fn absorb(ctx: Sha1, data: Seq<u8>, n: int) -> Sha1
++    requires 0 <= n <= data.len()
++    decreases n
++{
++    if n == 0 {
++        ctx
++    } else {
++        let prev = absorb(ctx, data, n - 1);
++        let used = (ctx.bytes + n - 1) % 64;
++        let block = prev.block.update(used, data[n - 1]);
++        let state = if used == 63 { compressed(prev.state, block) } else { prev.state };
++        Sha1 { state: state, block: block, bytes: ctx.bytes }
++    }
++}
++
++/// State after appending a message fragment, counting bytes modulo 2^64.
++pub spec fn appended(ctx: Sha1, data: Seq<u8>) -> Sha1 {
++    let next = absorb(ctx, data, data.len());
++    Sha1 { state: next.state, block: next.block, bytes: ctx.bytes +% (data.len() as% u64) }
++}
++
++spec fn zeroed(block: [u8; 64], start: int, end: int) -> [u8; 64]
++    requires 0 <= start <= end <= 64
++    decreases end - start
++{
++    if end == start { block } else { zeroed(block, start, end - 1).update(end - 1, 0) }
++}
++
++spec fn with_length(block: [u8; 64], low: u64, n: int) -> [u8; 64]
++    requires 0 <= n <= 8
++    decreases n
++{
++    if n == 0 {
++        block
++    } else {
++        let prev = with_length(block, low, n - 1);
++        let shift = ((n - 1) * 8) as u32;
++        prev.update(64 - n, (low >> shift) as% u8)
++    }
++}
++
++// Append the one bit, zero padding and big-endian bit length. A second
++// block is necessary exactly when the length field would overlap the marker.
++spec fn final_words(ctx: Sha1) -> [u32; 5] {
++    let used = ctx.bytes % 64;
++    let marked = ctx.block.update(used, 0x80);
++    let padded = zeroed(marked, used + 1, 64);
++    let state = if used >= 56 { compressed(ctx.state, padded) } else { ctx.state };
++    let block = if used >= 56 { [0u8; 64] } else { padded };
++    compressed(state, with_length(block, ctx.bytes *% 8, 8))
++}
++
++spec fn output_byte(words: [u32; 5], i: int) -> u8
++    requires 0 <= i < 20
++{
++    (words[i / 4] >> (((3 - i % 4) * 8) as u32)) as% u8
++}
++
++spec fn encoded(words: [u32; 5], n: int) -> [u8; 20]
++    requires 0 <= n <= 20
++    decreases n
++{
++    if n == 0 { [0u8; 20] } else { encoded(words, n - 1).update(n - 1, output_byte(words, n - 1)) }
++}
++
++/// Big-endian SHA-1 digest of the current prefix.
++pub spec fn finished(ctx: Sha1) -> [u8; 20] {
++    encoded(final_words(ctx), 20)
++}
++
+ /// Start an empty message.
+ pub fn new() -> Sha1
+-    ensures result.bytes == 0;
++    ensures result.bytes == 0
++    ensures result == initial();
+
+ /// Append a chunk. The total message must be shorter than 2^64 bits.
+ pub fn update(ctx: &mut Sha1, data: &[u8])
+     requires ctx.bytes + data.len() <= 2305843009213693951
+-    ensures ctx.bytes == old(ctx).bytes + data.len();
++    ensures ctx.bytes == old(ctx).bytes + data.len()
++    ensures ctx == appended(old(ctx), data);
+
+ /// Return the current 20-byte digest. More bytes can still be appended.
+ pub fn finalize(ctx: &Sha1) -> [u8; 20]
+-    requires ctx.bytes <= 2305843009213693951;
++    requires ctx.bytes <= 2305843009213693951
++    ensures result == finished(ctx);
+
+ /// SHA-1 of one complete byte string for a protocol-defined compatibility field.
+ pub fn digest(data: &[u8]) -> [u8; 20]
+-    requires data.len() <= 2305843009213693951;
++    requires data.len() <= 2305843009213693951
++    ensures result == finished(appended(initial(), data));
++
++example new() == initial();
++example new() != Sha1 { state: [0u32; 5], block: [0u8; 64], bytes: 0 };
++example update(
++    EMPTY => Sha1 {
++        state: INITIAL,
++        block: [0u8; 64].update(0, 97).update(1, 98).update(2, 99),
++        bytes: 3,
++    },
++    b"abc",
++);
++example update(EMPTY => initial(), b"abc") != ();
++example finalize(EMPTY) == [
++    0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55,
++    0xbf, 0xef, 0x95, 0x60, 0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09,
++];
++example finalize(EMPTY) != [0u8; 20];
++example digest(b"abc") == [
++    0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
++    0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
++];
++example digest(b"abc") != [0u8; 20];

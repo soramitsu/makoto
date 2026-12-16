@@ -1,0 +1,161 @@
+fn has_room(t: Totals, len: usize) -> bool
+    requires len <= 65535
+    ensures result ==> enough(t, len as int)
+{
+    let limit = 18446744073709551615 - (len as u64);
+    if t.maintenance_receipts > limit {
+        return false;
+    }
+    if t.maintenance_scheduled.hi > limit {
+        return false;
+    }
+    if t.maintenance_collected.hi > limit {
+        return false;
+    }
+    if t.maintenance_waived.hi > limit {
+        return false;
+    }
+    if t.payment_receipts > limit {
+        return false;
+    }
+    if t.qualifying_payments.hi > limit {
+        return false;
+    }
+    if t.payment_collected.hi > limit {
+        return false;
+    }
+    true
+}
+
+fn add_room(x: Wide, v: u64) -> Wide
+    requires x.hi < u64::MAX
+    ensures wv(result) == wv(x) + v as int
+    ensures result.hi as int <= x.hi as int + 1
+{
+    let h = x.hi;
+    let l = x.lo;
+    assert wv(x) == h as int * 18446744073709551616 + l as int;
+    // Two low words sum to at most 2 * (2^64 - 1). Their quotient
+    // by 2^64 is a single bit, exactly the carry detected by nl < l.
+    assert l as int + v as int <= 36893488147419103230;
+    assert (l as int + v as int) / 18446744073709551616 <= 1;
+    assert (l as int + v as int) / 18446744073709551616 >= 0;
+    let nl = l +% v;
+    let c: u64 = if nl < l { 1 } else { 0 };
+    assert (l as int + v as int) / 18446744073709551616 == c as int;
+    assert nl as int + c as int * 18446744073709551616 == l as int + v as int;
+    assert c as int <= 1;
+    let nh = h + c;
+    let r = Wide { hi: nh, lo: nl };
+    assert wv(r) == wv(x) + v as int;
+    r
+}
+
+fn record_room(t: &mut Totals, k: u8, s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8, remaining: usize) -> u8
+    requires remaining > 0
+    requires enough(t, remaining as int)
+    ensures enough(t, remaining as int - 1)
+    ensures wv(t.maintenance_collected) + wv(t.maintenance_waived) - wv(t.maintenance_scheduled)
+        == old(wv(t.maintenance_collected) + wv(t.maintenance_waived) - wv(t.maintenance_scheduled))
+    ensures result <= 6 && result != 4 && result != 5
+    ensures !conserves(s, c, w) ==> result == 1
+    ensures result == 0 ==> receipt_ok(k, s, c, w, n, ac, af, f)
+    ensures result == 1 ==> !conserves(s, c, w)
+    ensures result == 2 ==> k == 0 && !maintenance_ok(n, f)
+    ensures result == 3 ==> k == 1 && !payment_ok(c, w, n, ac, af, f)
+    ensures result == 6 ==> k > 1
+    ensures result != 0 ==> t == old(t)
+    ensures result == 0 && k == 0 ==> (t.maintenance_receipts as int == old(t.maintenance_receipts) as int + 1
+        && wv(t.maintenance_scheduled) == old(wv(t.maintenance_scheduled)) + s as int
+        && wv(t.maintenance_collected) == old(wv(t.maintenance_collected)) + c as int
+        && wv(t.maintenance_waived) == old(wv(t.maintenance_waived)) + w as int
+        && t.payment_receipts == old(t.payment_receipts)
+        && t.qualifying_payments == old(t.qualifying_payments)
+        && t.payment_collected == old(t.payment_collected))
+    ensures result == 0 && k == 1 ==> (t.payment_receipts as int == old(t.payment_receipts) as int + 1
+        && wv(t.qualifying_payments) == old(wv(t.qualifying_payments)) + n as int
+        && wv(t.payment_collected) == old(wv(t.payment_collected)) + c as int
+        && t.maintenance_receipts == old(t.maintenance_receipts)
+        && t.maintenance_scheduled == old(t.maintenance_scheduled)
+        && t.maintenance_collected == old(t.maintenance_collected)
+        && t.maintenance_waived == old(t.maintenance_waived)) {
+    let b0 = f % 2 == 1;
+    let b1 = f / 2 % 2 == 1;
+    let b2 = f / 4 % 2 == 1;
+    let b3 = f / 8 % 2 == 1;
+    assert bit(f, 0) == b0;
+    assert bit(f, 1) == b1;
+    assert bit(f, 2) == b2;
+    assert bit(f, 3) == b3;
+    if k == 0 {
+        if c > 18446744073709551615 - w {
+            return 1;
+        }
+        if c + w != s {
+            return 1;
+        }
+        if b0 {
+            return 2;
+        }
+        if b1 {
+            return 2;
+        }
+        if !b2 {
+            return 2;
+        }
+        if n != 0 {
+            return 2;
+        }
+        t.maintenance_receipts = t.maintenance_receipts + 1;
+        t.maintenance_scheduled = add_room(t.maintenance_scheduled, s);
+        t.maintenance_collected = add_room(t.maintenance_collected, c);
+        t.maintenance_waived = add_room(t.maintenance_waived, w);
+        return 0;
+    }
+    if k == 1 {
+        if w != 0 {
+            if c > 18446744073709551615 - w {
+                return 1;
+            }
+            if c + w != s {
+                return 1;
+            }
+            return 3;
+        }
+        if s != c {
+            return 1;
+        }
+        if !b1 {
+            return 3;
+        }
+        if !b0 {
+            return 3;
+        }
+        if b2 {
+            return 3;
+        }
+        if !b3 {
+            return 3;
+        }
+        if n == 0 {
+            return 3;
+        }
+        if ac != n {
+            return 3;
+        }
+        if af != c {
+            return 3;
+        }
+        t.payment_receipts = t.payment_receipts + 1;
+        t.qualifying_payments = add_room(t.qualifying_payments, n);
+        t.payment_collected = add_room(t.payment_collected, c);
+        return 0;
+    }
+    if c > 18446744073709551615 - w {
+        return 1;
+    }
+    if c + w != s {
+        return 1;
+    }
+    6
+}

@@ -776,6 +776,18 @@ impl Discovery {
                     self.route(parent, Some(edge))
                 )));
             }
+            // [0.2] A 0.2 package may link 0.1 libraries; a 0.1 package links only 0.1
+            // libraries, whose certificates and rules it can represent (ch. 05 §11).
+            if let Some(consumer) = self.nodes.get(parent) {
+                if !consumer.manifest.language.is_02() && node.manifest.language.is_02() {
+                    return Err(LoadError::source(format!(
+                        "dependency `{name}` is written in Makoto {}, but `{parent}` is written in Makoto {}; a 0.1.0 package depends only on 0.1.0 libraries\n{}",
+                        node.manifest.language,
+                        consumer.manifest.language,
+                        self.route(parent, Some(edge))
+                    )));
+                }
+            }
             if let Some(previous) = self.nodes.get(&name) {
                 return Err(LoadError::source(format!(
                     "dependency `{name}` resolved to two different directories\n{} selects {}\n{} selects {}",

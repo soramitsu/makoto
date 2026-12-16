@@ -19,6 +19,9 @@ def carrier : Ty → Json
   | .int => .arr #[.str "Int"]
   | .prop => .arr #[.str "Prop"]
   | .list elem => .arr #[.str "List", carrier elem]
+  | .vector elem => .arr #[.str "Vector", carrier elem]
+  | .map k v => .arr #[.str "Map", carrier k, carrier v]
+  | .set e => .arr #[.str "Set", carrier e]
   | .option elem => .arr #[.str "Option", carrier elem]
   | .named module name => .arr #[.str "Named", .str module, .str name]
 

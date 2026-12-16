@@ -48,7 +48,7 @@ pub fn agrees()->bool {
     use SpecKind as K;
     for k in [K::SelfValue,K::Result,K::Unit,K::Bool(false),K::Bool(true),K::Int("0".into()),
         K::Int("999999999999999999999999999999999999999999999".into()),K::IntMin(IntTy::I8),
-        K::IntMax(IntTy::U64),K::SeqEmpty,K::None,K::Variant(TypeId(0),0),K::Local(LocalId(0))] {
+        K::IntMax(IntTy::U64),K::SeqEmpty,K::None,K::Variant(TypeId(0),0,vec![]),K::Local(LocalId(0))] {
         cases.push((node(k),vec![]));
     }
     for k in [K::Old(a.clone()),K::Lift(a.clone()),K::Coerce(a.clone()),K::View(a.clone()),
@@ -86,6 +86,39 @@ pub fn agrees()->bool {
     let q=node(K::Forall(vec![binder(1),later],Box::new(bound(2))));
     let Ok(Term::App(_,obs))=run(&q) else {return false;};
     if !matches!(obs.as_slice(),[Term::Var(x),Term::Var(y),Term::Var(z)] if x==y && x!=z) {return false;}
+    // Observe every collection constructor, including its head. Cardinality
+    // must never become an arithmetic sequence length or an admitted guard.
+    let insert=K::MapInsert(a.clone(),b.clone(),c.clone());
+    let dom=K::MapDom(Box::new(node(insert.clone())));
+    let nested=K::SetContains(Box::new(node(dom)),a.clone());
+    for (k,arity,ids) in [
+        (K::MapEmpty,0,vec![]), (K::SetEmpty,0,vec![]),
+        (K::MapDom(a.clone()),1,vec![0]), (K::SetLen(a.clone()),1,vec![0]),
+        (K::MapRemove(a.clone(),b.clone()),2,vec![0,1]),
+        (K::MapGet(a.clone(),b.clone()),2,vec![0,1]),
+        (K::SetInsert(a.clone(),b.clone()),2,vec![0,1]),
+        (K::SetRemove(a.clone(),b.clone()),2,vec![0,1]),
+        (K::SetContains(a.clone(),b.clone()),2,vec![0,1]),
+        (insert,3,vec![0,1,2]), (nested,2,vec![0,1,2,0]),
+    ] {
+        let Ok(t)=run(&node(k)) else {return false;};
+        if !matches!(&t,Term::App(h,args) if **h==Term::Const("core-opaque") && args.len()==arity) {
+            return false;
+        }
+        let mut got=vec![];
+        names(&t,&mut got);
+        let want=ids.into_iter().map(|i:usize| (p.spec_fns[i].name.module.clone(),"same".to_owned()));
+        if !got.into_iter().eq(want) {return false;}
+    }
+    // Payloads, tags, capacity and matches remain unsupported, even if
+    // an outer collection operation has no arithmetic interpretation.
+    for k in [K::Variant(TypeId(0),0,vec![call(0)]), K::Tag(a.clone()),K::Capacity(a.clone()),
+        K::MapDom(Box::new(node(K::Match(a.clone(),vec![])))),
+        K::SetLen(Box::new(node(K::Capacity(a.clone())))),
+        K::MapInsert(a.clone(),b.clone(),Box::new(node(K::Tag(c.clone())))),
+        K::SetRemove(a.clone(),Box::new(node(K::Variant(TypeId(0),0,vec![call(0)]))))] {
+        if run(&node(k)).is_ok(){return false;}
+    }
     for bad in [node(K::Match(a.clone(),vec![])),node(K::Bound(BoundId(11))),node(K::Local(LocalId(5))),
         node(K::Call(SpecFnId(99),vec![])),node(K::Let(scoped,a.clone(),a.clone())),
         node(K::Forall(vec![binder(8),binder(8)],c)),

@@ -38,7 +38,7 @@ def route : Regenerate Matrix where
   components := fun _ _ => none
   pruned := fun _ _ => none
 
-def cert (e : Expected) : Cert := ⟨e,.contextual,[],[],[],[[1]]⟩
+def cert (e : Expected) : Cert := ⟨e,.contextual,[],[],[],[[1]],false⟩
 
 def replay (kernel : DirectAffineGoal.Kernel) (b : Matrix) (e : Expected) (bytes : Bytes) :=
   accept (fun _ => some (cert e)) EvidenceWire.canonical route (MixedReceipt.invoke kernel 2048) e b bytes

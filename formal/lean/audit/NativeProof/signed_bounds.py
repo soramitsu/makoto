@@ -117,7 +117,7 @@ private def changed : RawGround.Raw := {changed.lean}
 private def k : DirectAffineGoal.Kernel := {kernel_term(ids)}
 private def expected : Expected := ⟨EvidenceSource.profile,{mixed.digest(base)},{json.dumps(goal_id)},{mixed.digest(goal_digest)}⟩
 private def bytes : Bytes := {arr(map(str,data))}
-private def cert : Cert := ⟨expected,.bounds,[],[],[],[[1]]⟩
+private def cert : Cert := ⟨expected,.bounds,[],[],[],[[1]],false⟩
 private def replay (t : RawGround.Raw) (b : Bytes) := BoundsReceipt.replay ds 2 t 16 k 2048 EvidenceRead.read expected b
 private theorem decoded : EvidenceRead.read bytes = some cert :=
   EvidenceRoundtrip.read_canonical cert bytes (by decide) (by decide) (by decide +kernel)

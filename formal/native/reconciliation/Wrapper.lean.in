@@ -1,0 +1,237 @@
+import Chunks
+
+/-!
+Range selection at the linked Rust wrapper. The lift supplies the guards,
+the eight descriptor layouts and the branch to the checked batch routine.
+We assume stable, initialized vectors, a disjoint mutable totals record and
+a private stack. For pointer arithmetic the entire backing range, including
+its one-past pointer, must fit in the address space.
+-/
+namespace NiuePay.Batch
+
+def wrapper (n : Lengths) (lo hi : Word) : Option Word :=
+  @GUARD@
+
+def validRange (n : Lengths) (lo hi : Word) : Prop :=
+  lo.toNat ≤ hi.toNat ∧ hi.toNat - lo.toNat ≤ 65535 ∧ hi.toNat ≤ n.kind.toNat ∧
+  n.scheduled = n.kind ∧ n.collected = n.kind ∧ n.waived = n.kind ∧
+  n.count = n.kind ∧ n.assessedCount = n.kind ∧ n.assessedFee = n.kind ∧
+  n.flags = n.kind
+
+instance (n : Lengths) (lo hi : Word) : Decidable (validRange n lo hi) := by
+  unfold validRange
+  infer_instance
+
+variable {n : Lengths} {lo hi : Word} {rows : List Row} {initial final : Totals}
+  {out : Outcome Totals}
+
+private theorem testBoth {a b : Prop} [Decidable a] [Decidable b] [Decidable (a ∧ b)]
+    (x y : Option Word) :
+    (if a ∧ b then x else y) = (if a then if b then x else y else y) := by
+  by_cases h : a <;> simp [h]
+
+/-- In particular the backing columns can be longer than one batch. Only
+the difference is tested against 65535, after ruling out subtraction wrap. -/
+theorem wrapperGuard (n : Lengths) (lo hi : Word) :
+    wrapper n lo hi = if validRange n lo hi then some (hi - lo) else none := by
+  by_cases forward : lo ≤ hi
+  · simp only [wrapper, if_true, shapeTest, BitVec.toNat_sub_of_le forward,
+      validRange, BitVec.le_def, BitVec.le_def.mp forward, true_and, testBoth]
+  · have bad : ¬validRange n lo hi := fun h => forward (BitVec.le_def.mpr h.1)
+    rw [if_neg bad, wrapper, if_neg forward]
+
+def stride (words : Bool) : Nat := if words then 8 else 1
+
+def address (base index : Word) (words : Bool) : Word :=
+  if words then base + (index <<< 3) else base + index
+
+private theorem addressExact {base index : Word} {words : Bool}
+    (fits : base.toNat + index.toNat * stride words < 2^64) :
+    (address base index words).toNat = base.toNat + index.toNat * stride words := by
+  cases words
+  · change base.toNat + index.toNat * 1 < 2^64 at fits
+    rw [Nat.mul_one] at fits
+    change (base + index).toNat = base.toNat + index.toNat * 1
+    rw [BitVec.toNat_add, Nat.mod_eq_of_lt fits, Nat.mul_one]
+  · change base.toNat + index.toNat * 8 < 2^64 at fits
+    change (base + (index <<< 3)).toNat = base.toNat + index.toNat * 8
+    rw [BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+    change (base.toNat + index.toNat * 8 % 2^64) % 2^64 = _
+    rw [Nat.mod_eq_of_lt (by omega : index.toNat * 8 < 2^64), Nat.mod_eq_of_lt fits]
+
+/-- The first pointer may be one past the last element for an empty suffix.
+Every actual load, including all bytes of a word, stays inside the vector. -/
+def AddressRange (n : Lengths) (lo hi : Word) : Prop :=
+  ∀ (base : Word) (words : Bool), base.toNat + n.kind.toNat * stride words < 2^64 →
+    (address base lo words).toNat = base.toNat + lo.toNat * stride words ∧
+    ∀ j : Word, j.toNat < (hi - lo).toNat →
+      let p := address (address base lo words) j words
+      p.toNat = base.toNat + (lo.toNat + j.toNat) * stride words ∧
+      p.toNat + stride words ≤ base.toNat + n.kind.toNat * stride words
+
+theorem validRange.addresses (good : validRange n lo hi) : AddressRange n lo hi := by
+  intro base words fits
+  have low := good.1
+  have high := good.2.2.1
+  have startBound := Nat.mul_le_mul_right (stride words) (Nat.le_trans low high)
+  have start := addressExact (base := base) (index := lo) (words := words) (by omega)
+  refine ⟨start, ?_⟩
+  intro j lt
+  rw [BitVec.toNat_sub_of_le (BitVec.le_def.mpr low)] at lt
+  have bound := Nat.mul_le_mul_right (stride words)
+    (show lo.toNat + j.toNat + 1 ≤ n.kind.toNat by omega)
+  rw [Nat.succ_mul, Nat.add_mul] at bound
+  have second := addressExact (base := address base lo words) (index := j)
+    (words := words) (by omega)
+  dsimp only
+  rw [second, start, Nat.add_mul]
+  omega
+
+def selection (rows : List Row) (lo hi : Word) : List Row :=
+  (rows.drop lo.toNat).take (hi.toNat - lo.toNat)
+
+private def descriptors (count : Word) : Lengths :=
+  ⟨count, count, count, count, count, count, count, count⟩
+
+/-- Either the wrapper returns directly or it forwards the result of one
+linked call on descriptors with the selected start and common length. -/
+def WrappedCall (n : Lengths) (lo hi : Word) (initial : Totals)
+    (rows : List Row) (out : Outcome Totals) : Prop :=
+  match wrapper n lo hi with
+  | none => out = ⟨initial, 0, 7⟩
+  | some count =>
+      let d := descriptors count
+      (batchMachine (start d initial) (advance d)
+        ((rows.drop lo.toNat).take count.toNat)).returns .entry out
+
+private theorem selectedLength (good : validRange n lo hi) (size : rows.length = n.kind.toNat) :
+    (selection rows lo hi).length = (hi - lo).toNat := by
+  have high := good.2.2.1
+  rw [selection, List.length_take, List.length_drop, size,
+    BitVec.toNat_sub_of_le (BitVec.le_def.mpr good.1), Nat.min_eq_left (by omega)]
+
+theorem wrappedCall_iff (good : validRange n lo hi) (size : rows.length = n.kind.toNat) :
+    WrappedCall n lo hi initial rows out ↔ ChunkCall initial (selection rows lo hi) out := by
+  have count : BitVec.ofNat 64 (selection rows lo hi).length = hi - lo := by
+    rw [selectedLength good size, BitVec.ofNat_toNat]
+    rfl
+  rw [selection] at count
+  unfold WrappedCall
+  rw [wrapperGuard, if_pos good]
+  simp only [ChunkCall, chunkLengths, count, descriptors, selection,
+    BitVec.toNat_sub_of_le (BitVec.le_def.mpr good.1)]
+
+structure SelectedPost (n : Lengths) (lo hi : Word) (initial : Totals)
+    (rows : List Row) (out : Outcome Totals) : Prop where
+  valid : validRange n lo hi
+  guard : wrapper n lo hi = some (hi - lo)
+  length : (selection rows lo hi).length = hi.toNat - lo.toNat
+  lookup : ∀ j : Word, j.toNat < (hi - lo).toNat →
+    (lo + j).toNat = lo.toNat + j.toNat ∧ lo.toNat + j.toNat < hi.toNat ∧
+    (selection rows lo hi)[j.toNat]? = rows[lo.toNat + j.toNat]?
+  addresses : AddressRange n lo hi
+  batch : BatchPost (chunkLengths (selection rows lo hi)) initial (selection rows lo hi) out
+  exactPrefix : Exact step initial (selection rows lo hi) out
+
+def WrapperResult (n : Lengths) (lo hi : Word) (initial : Totals) (rows : List Row) : Prop :=
+  ∃ out, WrappedCall n lo hi initial rows out ∧
+    (∀ other, WrappedCall n lo hi initial rows other → out = other) ∧
+    ((¬validRange n lo hi ∧ wrapper n lo hi = none ∧ out = ⟨initial, 0, 7⟩) ∨
+      SelectedPost n lo hi initial rows out)
+
+theorem linkedWrapper (n : Lengths) (lo hi : Word) (initial : Totals) (rows : List Row)
+    (size : validRange n lo hi → rows.length = n.kind.toNat) :
+    WrapperResult n lo hi initial rows := by
+  by_cases good : validRange n lo hi
+  · have len := selectedLength good (size good)
+    rw [BitVec.toNat_sub_of_le (BitVec.le_def.mpr good.1)] at len
+    have bound := good.2.1
+    have sized : (selection rows lo hi).length =
+        (chunkLengths (selection rows lo hi)).kind.toNat := by
+      change (selection rows lo hi).length = (BitVec.ofNat 64 (selection rows lo hi).length).toNat
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    have shape : (chunkLengths (selection rows lo hi)).valid :=
+      ⟨by rw [← sized]; omega, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    obtain ⟨out, call, unique, post⟩ := linkedBatch _ initial _ (fun _ => sized)
+    have exactPrefix := (post.shape.resolve_left fun bad => bad.1 shape).2
+    refine ⟨out, (wrappedCall_iff good (size good)).mpr call,
+      fun other run => unique other ((wrappedCall_iff good (size good)).mp run),
+      .inr ⟨good, by rw [wrapperGuard, if_pos good], len, ?_, good.addresses, post, exactPrefix⟩⟩
+    intro j lt
+    rw [BitVec.toNat_sub_of_le (BitVec.le_def.mpr good.1)] at lt
+    have := hi.isLt
+    refine ⟨?_, by omega, ?_⟩
+    · rw [BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+    · rw [selection, List.getElem?_take_of_lt lt, List.getElem?_drop]
+  · have bad : wrapper n lo hi = none := by rw [wrapperGuard, if_neg good]
+    refine ⟨⟨initial, 0, 7⟩, ?_, ?_, .inl ⟨good, bad, rfl⟩⟩
+    · simp [WrappedCall, bad]
+    · intro other run
+      symm
+      simpa only [WrappedCall, bad] using run
+
+/-- Continuation through the driver's accepted-count and status checks.
+A refusal or a short count cannot establish a successful sequence. -/
+inductive CheckedCalls (n : Lengths) (rows : List Row) :
+    Totals → List (Word × Word) → Totals → Prop where
+  | nil (t) : CheckedCalls n rows t [] t
+  | cons {lo hi t u tail final} : WrappedCall n lo hi t rows ⟨u, hi - lo, 0⟩ →
+      CheckedCalls n rows u tail final → CheckedCalls n rows t ((lo, hi) :: tail) final
+
+/-- Only endpoints are checked here. Forward direction and in-bounds
+selection follow from the actual successful calls. -/
+def covers : List (Word × Word) → Nat → Nat → Bool
+  | [], first, stop => first == stop
+  | (lo, hi) :: tail, first, stop => (lo.toNat == first) && covers tail hi.toNat stop
+
+variable {ranges : List (Word × Word)} {first : Nat}
+
+private theorem checkedChunks (size : rows.length = n.kind.toNat)
+    (partition : covers ranges first rows.length = true)
+    (calls : CheckedCalls n rows initial ranges final) :
+    ∃ chunks : List (List Row), chunks.flatten = rows.drop first ∧
+      (∀ c ∈ chunks, c.length ≤ 65535) ∧
+      ∃ count, ChunkRun initial chunks ⟨final, count, 0⟩ := by
+  induction calls generalizing first with
+  | nil t =>
+    simp only [covers, beq_iff_eq] at partition
+    exact ⟨[], by rw [partition, List.drop_length]; rfl, by simp, 0, .nil t⟩
+  | @cons lo hi t u tail final call _ ih =>
+    simp only [covers, Bool.and_eq_true, beq_iff_eq] at partition
+    obtain ⟨rfl, next⟩ := partition
+    have good : validRange n lo hi := by
+      apply Decidable.byContradiction; intro bad
+      simp [WrappedCall, wrapperGuard, bad] at call
+    obtain ⟨chunks, flat, small, count, run⟩ := ih next
+    have len := selectedLength good size
+    rw [BitVec.toNat_sub_of_le (BitVec.le_def.mpr good.1)] at len
+    refine ⟨selection rows lo hi :: chunks, ?_, ?_, (hi - lo) + count,
+      .next ((wrappedCall_iff good size).mp call) rfl run⟩
+    · have tailRows : rows.drop hi.toNat =
+          (rows.drop lo.toNat).drop (hi.toNat - lo.toNat) := by
+        rw [List.drop_drop, Nat.add_sub_of_le good.1]
+      rw [List.flatten_cons, flat, tailRows, selection, List.take_append_drop]
+    · intro c mem
+      rcases List.mem_cons.mp mem with rfl | later
+      · rw [len]; exact good.2.1
+      · exact small c later
+
+/-- Successful linked wrapper calls with matching consecutive endpoints
+implement one execution over the original rows, in order, from the supplied
+initial totals. In particular no partition point resets the accumulator. -/
+theorem wrappedSuccess (size : rows.length = n.kind.toNat)
+    (partition : covers ranges 0 rows.length = true)
+    (calls : CheckedCalls n rows initial ranges final) :
+    Exact step initial rows ⟨final, n.kind, 0⟩ := by
+  obtain ⟨chunks, flat, small, count, run⟩ := checkedChunks size partition calls
+  rw [List.drop_zero] at flat
+  have fits : chunks.flatten.length < 2^64 := by rw [flat, size]; exact n.kind.isLt
+  obtain ⟨out, _, unique, post⟩ := linkedChunks initial chunks small fits
+  rw [unique _ run, flat] at post
+  have full : count = n.kind := BitVec.eq_of_toNat_eq ((post.complete.mp rfl).trans size)
+  rw [← full]
+  exact post.exactPrefix
+
+#print axioms linkedWrapper
+#print axioms wrappedSuccess
+end NiuePay.Batch

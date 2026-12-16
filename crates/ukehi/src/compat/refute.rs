@@ -62,6 +62,7 @@ pub fn refutation(ctx: &Context, key: &str, bindings: &[Value]) -> Result<Contex
         obligations: crate::Obligations {
             list: vec![obligation],
             ledger: ctx.obligations.ledger.clone(),
+            rules: ctx.obligations.rules,
         },
         entries: vec![closed_entry],
         unknown: Vec::new(),
@@ -193,6 +194,9 @@ impl Decoder<'_> {
                 }
                 Term::StructLit(carrier(ty)?, terms)
             }
+            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) | Ty::MathMap(..) | Ty::MathSet(_) => {
+                return Err("a binding of a 0.2 type: not supported by rules version 1".into())
+            }
         })
     }
 }
@@ -237,12 +241,12 @@ mod tests {
         let program = Program {
             package: "compat".into(), files: vec![],
             types: vec![
-                TypeDef::Enum(EnumDef { name: name("Tag"), variants: vec!["A".into(), "B".into()], span: Span::DUMMY }),
+                TypeDef::Enum(EnumDef { name: name("Tag"), variants: vec!["A".into(), "B".into()], payloads: Vec::new(), origin: None, span: Span::DUMMY }),
                 TypeDef::Struct(StructDef {
                     name: name("Pair"), fields: vec![
                         FieldDef { name: "first".into(), ty: Ty::Enum(TypeId(0)) },
                         FieldDef { name: "second".into(), ty: Ty::Int(IntTy::U64) },
-                    ], copy: true, span: Span::DUMMY,
+                    ], copy: true, linear: false, origin: None, span: Span::DUMMY,
                 }),
                 // Exercise decoding independently of the surface restriction to scalar bases.
                 TypeDef::Refine(makoto_core::RefineDef {
@@ -279,7 +283,7 @@ mod tests {
                 id: obligation.id.clone(), key: ("pkg".into(), "m".into(), "f".into(), "fn".into()),
                 rule: Rule::Outcome, binders: metadata,
             }],
-            obligations: Obligations { list: vec![obligation], ledger: vec![] }, unknown: vec![],
+            obligations: Obligations { list: vec![obligation], ledger: vec![], rules: Default::default() }, unknown: vec![],
             wire_names: [(TypeId(0), "pkg/m::Tag".into()), (TypeId(1), "pkg/m::Pair".into())].into(),
         }
     }

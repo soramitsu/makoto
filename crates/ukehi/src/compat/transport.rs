@@ -40,7 +40,9 @@ impl Transport<'_> {
             }
             (Ty::Enum(x), Ty::Enum(y)) if self.same_name(*x, *y) => {
                 let (x, y) = (enum_def(self.p, *x, span)?, enum_def(self.p, *y, span)?);
-                if x.variants.len() == y.variants.len() && x.variants.iter().all(|v| y.variants.contains(v)) {
+                if x.has_payloads() || y.has_payloads() {
+                    Err(shape(span, "enum payload correspondence is not established"))
+                } else if x.variants.len() == y.variants.len() && x.variants.iter().all(|v| y.variants.contains(v)) {
                     Ok(())
                 } else {
                     Err(shape(span, "different enum layouts"))

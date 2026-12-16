@@ -27,7 +27,7 @@ fn public_contracts_need_proved_positive_and_negative_examples() {
     );
     assert!(refused.stdout.is_empty());
 
-    let release = kamotsu(pkg, &["build", "--release", "--native-proofs"]);
+    let release = kamotsu(pkg, &["build", "--release", "--unreviewed", "--native-proofs"]);
     assert_eq!(release.code, 1, "{}", release.summary());
     assert!(
         release.has_error("O0912") && release.has_error(kamotsu::codes::RELEASE_POLICY),

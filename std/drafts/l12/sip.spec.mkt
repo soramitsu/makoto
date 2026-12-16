@@ -1,0 +1,136 @@
+// std::sip: keyed SipHash-1-3 (the hash of `std::hash` and of `HashMap`, plan §1.9), as spec
+// functions that follow the reference algorithm step by step and exec functions proved
+// equal to them. 0.1 syntax, so it is checked by the 0.1 toolchain today (std/WAITING.md).
+//
+// Layout note: plan §1.9 puts SipHash in `hash`; it is a separate module so that the
+// 0.1-checkable kernel does not share a file with the 0.2 trait `Hash`.
+//
+// The recursion of `sip_absorb` and `tail_word` is the countdown schema (A3 §1, constant
+// steps 8 and 1), as in the catalog library `simdutf8`.
+
+#[derive(Copy)]
+pub struct SipKey {
+    pub k0: u64,
+    pub k1: u64,
+}
+
+#[derive(Copy)]
+pub struct SipState {
+    pub v0: u64,
+    pub v1: u64,
+    pub v2: u64,
+    pub v3: u64,
+}
+
+pub spec fn sip_round(s: SipState) -> SipState {
+    let a0 = s.v0 +% s.v1;
+    let a1 = (s.v1 <<% 13) | (s.v1 >> 51);
+    let b1 = a1 ^ a0;
+    let b0 = (a0 <<% 32) | (a0 >> 32);
+    let a2 = s.v2 +% s.v3;
+    let a3 = (s.v3 <<% 16) | (s.v3 >> 48);
+    let b3 = a3 ^ a2;
+    let c0 = b0 +% b3;
+    let c3 = (b3 <<% 21) | (b3 >> 43);
+    let d3 = c3 ^ c0;
+    let c2 = a2 +% b1;
+    let c1 = (b1 <<% 17) | (b1 >> 47);
+    let d1 = c1 ^ c2;
+    let d2 = (c2 <<% 32) | (c2 >> 32);
+    SipState { v0: c0, v1: d1, v2: d2, v3: d3 }
+}
+
+pub spec fn sip_init(k: SipKey) -> SipState {
+    SipState {
+        v0: k.k0 ^ 0x736f6d6570736575,
+        v1: k.k1 ^ 0x646f72616e646f6d,
+        v2: k.k0 ^ 0x6c7967656e657261,
+        v3: k.k1 ^ 0x7465646279746573,
+    }
+}
+
+/// One message word, one compression round (the "1" of SipHash-1-3).
+pub spec fn sip_compress(s: SipState, m: u64) -> SipState {
+    let t = sip_round(SipState { v0: s.v0, v1: s.v1, v2: s.v2, v3: s.v3 ^ m });
+    SipState { v0: t.v0 ^ m, v1: t.v1, v2: t.v2, v3: t.v3 }
+}
+
+/// The final word, then three finalisation rounds (the "3").
+pub spec fn sip_finish(s: SipState, last: u64) -> u64 {
+    let a = sip_compress(s, last);
+    let b = sip_round(sip_round(sip_round(SipState { v0: a.v0, v1: a.v1, v2: a.v2 ^ 0xff, v3: a.v3 })));
+    b.v0 ^ b.v1 ^ b.v2 ^ b.v3
+}
+
+/// The little-endian word at `pos`.
+pub spec fn le_word(s: Seq<u8>, pos: int) -> u64
+    requires 0 <= pos && pos + 8 <= s.len()
+{
+    (s[pos] as u64)
+        | ((s[pos + 1] as u64) <<% 8)
+        | ((s[pos + 2] as u64) <<% 16)
+        | ((s[pos + 3] as u64) <<% 24)
+        | ((s[pos + 4] as u64) <<% 32)
+        | ((s[pos + 5] as u64) <<% 40)
+        | ((s[pos + 6] as u64) <<% 48)
+        | ((s[pos + 7] as u64) <<% 56)
+}
+
+/// The bytes `s[pos..end]` (fewer than 8) as a little-endian word, zero padded.
+pub spec fn tail_word(s: Seq<u8>, pos: int, end: int) -> u64
+    requires 0 <= pos && pos <= end && end <= s.len()
+    decreases end - pos
+{
+    if pos == end { 0 } else { (tail_word(s, pos + 1, end) <<% 8) | (s[pos] as u64) }
+}
+
+/// The hash of the message `s[0..end]` from state `st`, with `s[0..pos]` already absorbed.
+/// Typed `int` (the value is a `u64`): a recursive spec function's `u64` result would owe a
+/// `wf` proof by induction, which `makoto-linear/3` does not do (K0207, measured).
+/// The measure is the difference of two parameters (`s.len() - pos` is refused with K0207).
+pub spec fn sip_absorb(st: SipState, s: Seq<u8>, pos: int, end: int) -> int
+    requires 0 <= pos && pos <= end && end <= s.len() && end <= 18446744073709551615
+    decreases end - pos
+{
+    if end - pos < 8 {
+        sip_finish(st, ((end as u64) <<% 56) | tail_word(s, pos, end)) as int
+    } else {
+        sip_absorb(sip_compress(st, le_word(s, pos)), s, pos + 8, end)
+    }
+}
+
+/// SipHash-1-3 of `s` under key `k`.
+pub spec fn sip13(k: SipKey, s: Seq<u8>) -> int
+    requires s.len() <= 18446744073709551615
+{
+    sip_absorb(sip_init(k), s, 0, s.len())
+}
+
+/// SipHash-1-3 of the 8 little-endian bytes of `x` (one full word, then the length word).
+pub spec fn sip13_u64(k: SipKey, x: u64) -> u64 {
+    sip_finish(sip_compress(sip_init(k), x), 576460752303423488)
+}
+
+/// SipHash-1-3 of the 16 little-endian bytes of `lo` then `hi` (a 128-bit integer).
+pub spec fn sip13_u128(k: SipKey, lo: u64, hi: u64) -> u64 {
+    sip_finish(sip_compress(sip_compress(sip_init(k), lo), hi), 1152921504606846976)
+}
+
+pub fn siphash13(key: SipKey, b: &[u8]) -> u64
+    ensures result == sip13(key, b);
+
+pub fn siphash13_u64(key: SipKey, x: u64) -> u64
+    ensures result == sip13_u64(key, x);
+
+pub fn siphash13_u128(key: SipKey, lo: u64, hi: u64) -> u64
+    ensures result == sip13_u128(key, lo, hi);
+
+// Known answers from an independent implementation of the reference algorithm (Rust's
+// `SipHasher13::new_with_keys`; the zero-key empty input is `DefaultHasher`'s 0xd1fba762150c532c).
+example siphash13(SipKey { k0: 0, k1: 0 }, []) == 15130871412783076140;
+example siphash13(SipKey { k0: 0, k1: 0 }, []) != 0;
+example siphash13(SipKey { k0: 1, k1: 2 }, [97, 98, 99]) == 2873231128186165274;
+example siphash13_u64(SipKey { k0: 0, k1: 0 }, 7) == 7364705619221056123;
+example siphash13_u64(SipKey { k0: 1, k1: 2 }, 7) != 7364705619221056123;
+example siphash13_u128(SipKey { k0: 0, k1: 0 }, 7, 0) == 16109554563580082864;
+example siphash13_u128(SipKey { k0: 1, k1: 2 }, 7, 9) != 16109554563580082864;

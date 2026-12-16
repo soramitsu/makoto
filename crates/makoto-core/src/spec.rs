@@ -65,6 +65,9 @@ pub enum SpecKind {
     /// operand's type lacks is a `refinement` obligation at this node, base to outermost
     /// (`nat` contributes `0 <= value`). Aggregates that differ in an element refinement are
     /// distinct types and are never coerced.
+    /// In a closed 0.2 example this also represents an exact `T` as
+    /// `Box<T>` (02 §11.1). Both have the same specification value.
+    /// The interpreter materializes the owner only when running the example.
     Coerce(Box<Spec>),
     /// Logical negation.
     Not(Box<Spec>),
@@ -75,7 +78,8 @@ pub enum SpecKind {
     /// Casts take a mathematical integer. Other operands have the result type except for u32 shift amounts.
     Machine(MachineOp, IntTy, Vec<Spec>),
 
-    /// Struct field by index.
+    /// Struct field by index. In 0.2 the receiver may be behind transparent
+    /// owners (see [`Ty::spec_field_base`]); the field keeps its declared type.
     Field(Box<Spec>, u32),
     /// An array or slice value viewed as `Seq<T>`.
     View(Box<Spec>),
@@ -94,6 +98,8 @@ pub enum SpecKind {
     /// `Seq::empty()`; the element type is in `ty`.
     SeqEmpty,
     /// A sequence literal (from an array literal in a `Seq` position).
+    /// In a 0.2 example or spec function, a Vec-typed literal initializes
+    /// its elements in order and has capacity equal to the literal's length.
     SeqLit(Vec<Spec>),
 
     /// Call of a specification function. Partial if the callee has `requires`.
@@ -117,7 +123,139 @@ pub enum SpecKind {
     Some(Box<Spec>),
     /// `None`; the payload type is in `ty`.
     None,
-    Variant(TypeId, u32),
+    /// Variant `index` of enum `ty`. [0.2] The third component lists the payload operands
+    /// in order; it is omitted from canonical Core when empty, so a 0.1 fieldless variant
+    /// serializes to exactly its 0.1 bytes `{"Variant":[ty,index]}`.
+    #[serde(serialize_with = "variant_ser::serialize", deserialize_with = "variant_ser::deserialize")]
+    Variant(TypeId, u32, Vec<Spec>),
+
+    /// [0.2] `Map::empty()`; key and value types are in `ty` (`MathMap`).
+    MapEmpty,
+    /// [0.2] `m.insert(k, v)`: map, key, value. `insert` replaces.
+    MapInsert(Box<Spec>, Box<Spec>, Box<Spec>),
+    /// [0.2] `m.remove(k)`: map, key.
+    MapRemove(Box<Spec>, Box<Spec>),
+    /// [0.2] `m.get(k)`: map, key; of type `Option<V>`.
+    MapGet(Box<Spec>, Box<Spec>),
+    /// [0.2] `m.dom()`: the domain as a `Set<K>`.
+    MapDom(Box<Spec>),
+    /// [0.2] `Set::empty()`; the element type is in `ty` (`MathSet`).
+    SetEmpty,
+    /// [0.2] `s.insert(x)`: set, element.
+    SetInsert(Box<Spec>, Box<Spec>),
+    /// [0.2] `s.remove(x)`: set, element.
+    SetRemove(Box<Spec>, Box<Spec>),
+    /// [0.2] `s.contains(x)`: set, element; of type `bool`.
+    SetContains(Box<Spec>, Box<Spec>),
+    /// [0.2] `s.len()` of a set, of type `int`.
+    SetLen(Box<Spec>),
+    /// [0.2] The variant index of an enum or `Option` value, of type `int`.
+    Tag(Box<Spec>),
+    /// [0.2] `capacity(v)` of a `Vec` value, of type `int`, with `len ≤ capacity`.
+    Capacity(Box<Spec>),
+}
+
+impl SpecKind {
+    /// Whether this node is one of the 0.2 additions: a map, set, tag or capacity operation,
+    /// or a `Variant` with payload operands.
+    pub fn is_02(&self) -> bool {
+        match self {
+            SpecKind::Variant(_, _, payload) => !payload.is_empty(),
+            SpecKind::MapEmpty
+            | SpecKind::MapInsert(..)
+            | SpecKind::MapRemove(..)
+            | SpecKind::MapGet(..)
+            | SpecKind::MapDom(_)
+            | SpecKind::SetEmpty
+            | SpecKind::SetInsert(..)
+            | SpecKind::SetRemove(..)
+            | SpecKind::SetContains(..)
+            | SpecKind::SetLen(_)
+            | SpecKind::Tag(_)
+            | SpecKind::Capacity(_) => true,
+            SpecKind::Local(_)
+            | SpecKind::Bound(_)
+            | SpecKind::SelfValue
+            | SpecKind::Result
+            | SpecKind::Old(_)
+            | SpecKind::Int(_)
+            | SpecKind::Bool(_)
+            | SpecKind::Unit
+            | SpecKind::IntMin(_)
+            | SpecKind::IntMax(_)
+            | SpecKind::Lift(_)
+            | SpecKind::Coerce(_)
+            | SpecKind::Not(_)
+            | SpecKind::Neg(_)
+            | SpecKind::Binary(..)
+            | SpecKind::Machine(..)
+            | SpecKind::Field(..)
+            | SpecKind::View(_)
+            | SpecKind::SeqLen(_)
+            | SpecKind::SeqIndex(..)
+            | SpecKind::SeqUpdate(..)
+            | SpecKind::SeqSubrange(..)
+            | SpecKind::SeqPush(..)
+            | SpecKind::SeqConcat(..)
+            | SpecKind::SeqEmpty
+            | SpecKind::SeqLit(_)
+            | SpecKind::Call(..)
+            | SpecKind::If(..)
+            | SpecKind::Match(..)
+            | SpecKind::Let(..)
+            | SpecKind::Forall(..)
+            | SpecKind::Exists(..)
+            | SpecKind::Struct(..)
+            | SpecKind::Array(_)
+            | SpecKind::Repeat(..)
+            | SpecKind::Some(_)
+            | SpecKind::None => false,
+        }
+    }
+}
+
+/// The canonical encoding of [`SpecKind::Variant`]: the sequence `[ty, index]` when the
+/// payload list is empty (exactly the 0.1 encoding), and `[ty, index, [payload…]]` otherwise.
+/// Decoding accepts both (and, like every skip-if-default field of Core, also the
+/// non-canonical explicit empty list, which re-encodes canonically).
+mod variant_ser {
+    use super::Spec;
+    use crate::TypeId;
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(ty: &TypeId, index: &u32, payload: &[Spec], s: S) -> Result<S::Ok, S::Error> {
+        let len = if payload.is_empty() { 2 } else { 3 };
+        let mut seq = s.serialize_seq(Some(len))?;
+        seq.serialize_element(ty)?;
+        seq.serialize_element(index)?;
+        if !payload.is_empty() {
+            seq.serialize_element(payload)?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<(TypeId, u32, Vec<Spec>), D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = (TypeId, u32, Vec<Spec>);
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("[type, index] or [type, index, [payload, ...]]")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let ty = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let index = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let payload: Vec<Spec> = seq.next_element()?.unwrap_or_default();
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(4, &self));
+                }
+                Ok((ty, index, payload))
+            }
+        }
+        d.deserialize_seq(V)
+    }
 }
 
 /// Mathematical and logical binary operators. Arithmetic and order comparisons take `int`
@@ -193,6 +331,9 @@ pub enum SpecPattern {
     Int(String),
     Bool(bool),
     Wildcard,
+    /// [0.2] Variant `variant` of an enum or `Option` value, binding each present binder to
+    /// the corresponding payload field.
+    Bind { variant: u32, binders: Vec<Option<Binder>> },
 }
 
 /// Parse the decimal string of a [`SpecKind::Int`] or an integer pattern.

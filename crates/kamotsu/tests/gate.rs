@@ -29,7 +29,7 @@ fn released() -> &'static Released {
         let _ = std::fs::remove_dir_all(&pkg);
         std::fs::create_dir_all(&pkg).unwrap();
         copy_package(&transfer(), &pkg);
-        let r = kamotsu(&pkg, &["build", "--release"]);
+        let r = kamotsu(&pkg, &["build", "--release", "--unreviewed"]);
         assert_eq!(r.code, 0, "the shared release failed: {}", r.summary());
         Released { pkg }
     })
@@ -48,7 +48,7 @@ fn release_copy(name: &str) -> (Dir, PathBuf, PathBuf) {
 }
 
 fn verify_cli(pkg: &Path, ofuda: &Path, artifact: &Path, extra: &[&str]) -> Run {
-    let mut args = vec!["verify", ofuda.to_str().unwrap(), artifact.to_str().unwrap()];
+    let mut args = vec!["verify", "--unreviewed", ofuda.to_str().unwrap(), artifact.to_str().unwrap()];
     args.extend_from_slice(extra);
     kamotsu(pkg, &args)
 }
@@ -103,7 +103,8 @@ fn an_unmodified_release_is_accepted_and_the_outcomes_are_distinct() {
     // A verifier without the native tool environment can only reach "source-proof replay
     // passed", which is not an acceptance.
     let reporter = Reporter::silent();
-    let ctx = Ctx::new(pkg.clone(), &reporter);
+    let mut ctx = Ctx::new(pkg.clone(), &reporter);
+    ctx.request.unreviewed = true;
     let out = verify(&ctx, &o, &a, None, &VerifyOptions { no_native: true, jobs: Some(3) });
     assert_eq!(out, Outcome3::SourceProofReplayPassed);
     assert_ne!(out.exit_code(), 0);
@@ -287,7 +288,7 @@ fn an_assume_or_axiom_anywhere_in_the_package() {
         let pkg = Dir::new("ledger-pkg");
         copy_package(&released().pkg, pkg.path());
         edit(&pkg.path().join(file), from, to);
-        let r = kamotsu(pkg.path(), &["build", "--release"]);
+        let r = kamotsu(pkg.path(), &["build", "--release", "--unreviewed"]);
         assert_eq!(r.code, 1, "{what}: {}", r.summary());
         assert!(r.has_error("K0302"), "{what}: {}", r.summary());
         assert!(!pkg.path().join("target/release").exists());
@@ -303,7 +304,7 @@ fn verified_codegen_is_refused_by_the_release_build() {
     let pkg = Dir::new("verified-codegen");
     copy_package(&transfer(), pkg.path());
     edit(&pkg.path().join("Kamotsu.toml"), "verified_codegen = false", "verified_codegen = true");
-    let r = kamotsu(pkg.path(), &["build", "--release"]);
+    let r = kamotsu(pkg.path(), &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 1, "{}", r.summary());
     assert!(r.has_error("O0918"), "{}", r.summary());
     assert!(!r.messages.iter().any(|m| m["component"] == "Producer"), "nothing may be proved first");
@@ -330,7 +331,7 @@ fn a_stale_lock_under_locked() {
     let text = std::fs::read_to_string(&lock).unwrap();
     // ...until the goal list changes under it (one more obligation).
     edit(&pkg.path().join("src/main.mkt"), "#[test]\nfn insufficient", "#[test]\nfn extra() {\n    assert 1 + 1 == 2;\n}\n\n#[test]\nfn insufficient");
-    let r = kamotsu(pkg.path(), &["build", "--release", "--locked"]);
+    let r = kamotsu(pkg.path(), &["build", "--release", "--unreviewed", "--locked"]);
     assert_eq!(r.code, 1, "{}", r.summary());
     assert!(r.has_error("K0305"), "{}", r.summary());
     assert!(r.has_error("O0313") || r.has_error("O0311") || r.has_error("O0312"), "{}", r.summary());

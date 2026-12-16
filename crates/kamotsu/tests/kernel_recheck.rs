@@ -329,7 +329,7 @@ fn a_kernel_changed_during_an_approved_proof_run_is_refused() {
     let library = package(tmp.path(), "word", true);
     fs::create_dir(library.join("target")).unwrap();
     let release = approval(&library, &env, &["--release"], "build --release");
-    let args = ["build", "--release", "--expect-plan", &release];
+    let args = ["build", "--release", "--unreviewed", "--expect-plan", &release];
     let before = package_state(&library);
     let held = receipts();
     let run = run_changing(&library, &args, &env, add);
@@ -362,7 +362,7 @@ fn a_kernel_changed_during_an_approved_proof_run_is_refused() {
     let before = package_state(&library);
     assert!(before.contains_key(Path::new("Kamotsu.lock")) && before[Path::new("target/release")].starts_with("link to "), "{before:?}");
     let held = receipts();
-    let run = run_changing(&library, &["build", "--release", "--expect-plan", &next], &env, add);
+    let run = run_changing(&library, &["build", "--release", "--unreviewed", "--expect-plan", &next], &env, add);
     refused_after_the_proof_run(&run, NO_RECEIPT);
     assert!(run.record("release").is_none(), "{}", run.summary());
     assert_eq!(package_state(&library), before, "{}", run.summary());

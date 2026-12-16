@@ -3,9 +3,11 @@
 //! starts with a fresh environment and executes the domain guard and default.
 pub(crate) mod context;
 mod interval;
+mod sparse;
 use crate::defs::Definition;
 use crate::term::{app1, int, nat, Bid, Carrier, Op, Pat, Term};
 use crate::{Datatypes, Goal};
+use sparse::Sparse;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -93,6 +95,7 @@ enum V {
     // Ordinary lists always fit MAX_SIZE nodes. A longer constant list has
     // exactly one representation, so structural equality is still extensional.
     Repeat(Carrier, u32, Arc<V>),
+    Sparse(Sparse),
     Option(Carrier, Option<Arc<V>>),
     Record(Carrier, Arc<[(String, V)]>),
     Enum(Carrier, String),
@@ -109,6 +112,7 @@ impl V {
             Self::Unit => Carrier::Unit,
             Self::Nat(_) => return None,
             Self::List(c, _) | Self::Repeat(c, _, _) => Carrier::List(Box::new(c.clone())),
+            Self::Sparse(_) => Carrier::List(Box::new(Carrier::Int)),
             Self::Option(c, _) => Carrier::Option(Box::new(c.clone())),
             Self::Record(c, _) | Self::Enum(c, _) => c.clone(),
         })
@@ -139,9 +143,33 @@ impl V {
             Self::List(_, vs) => vs.iter().try_for_each(|v| v.size(room)),
             Self::Record(_, fs) => fs.iter().try_for_each(|(_, v)| v.size(room)),
             Self::Option(_, Some(v)) | Self::Repeat(_, _, v) => v.size(room),
+            Self::Sparse(s) => {
+                *room = room.checked_sub(1 + 3 * s.changes())?;
+                Some(())
+            }
             _ => Some(()),
         }
     }
+    fn bounded(self) -> Option<Self> {
+        self.size(&mut { MAX_SIZE })?;
+        Some(self)
+    }
+
+    // A countdown often passes one immutable input to every recursive
+    // call. Charge its backing cells once while consecutive keys share
+    // that allocation, and one node for every retained argument. This
+    // discount never applies to the per-value or per-call size limits.
+    fn cache_argument(&self, room: &mut usize, previous: &mut Option<Arc<[V]>>) -> Option<()> {
+        if let Self::List(Carrier::Int, xs) = self {
+            if previous.as_ref().is_some_and(|last| Arc::ptr_eq(last, xs)) {
+                *room = room.checked_sub(1)?;
+                return Some(());
+            }
+            *previous = Some(xs.clone());
+        }
+        self.size(room)
+    }
+
     fn term(&self) -> Term {
         match self {
             Self::Int(n) => int(*n),
@@ -155,6 +183,7 @@ impl V {
             Self::Repeat(_, n, v) => {
                 crate::term::app(Term::Const("List.replicate"), vec![nat(*n), v.term()])
             }
+            Self::Sparse(s) => s.term(),
             Self::Record(c, fs) => Term::StructLit(
                 c.clone(),
                 fs.iter().map(|(k, v)| (k.clone(), v.term())).collect(),
@@ -192,6 +221,7 @@ impl<'a> Eval<'a> {
         self.deferred = true;
         self.missing = None;
         let mut stack: Vec<(Call<'a>, &'a Body)> = Vec::new();
+        let mut previous = None;
         let answer = loop {
             let result = if let Some(((_, _, args), body)) = stack.last() {
                 let mut env = body
@@ -221,7 +251,10 @@ impl<'a> Eval<'a> {
                 }
                 let mut room = self.cache_room;
                 if value.size(&mut room).is_none()
-                    || key.2.iter().any(|a| a.size(&mut room).is_none())
+                    || key
+                        .2
+                        .iter()
+                        .any(|a| a.cache_argument(&mut room, &mut previous).is_none())
                     || room == 0
                 {
                     break None;
@@ -444,11 +477,17 @@ impl<'a> Eval<'a> {
                 }
             }
             Term::Forall(b, c, body) => {
-                if let Some((Term::Var(id), lo, hi)) = crate::element_range(term) {
-                    // The list must be independent of the bound index.
-                    if *id != b.id && !env.contains_key(&b.id) {
-                        match env.get(id) {
-                            Some(V::List(Carrier::Int, vs)) => {
+                if let Some((list, bound, lo, hi)) = crate::footprint::element_guard(term) {
+                    // A variable or projection path from a different binder
+                    // cannot depend on the quantified index.
+                    let mut root = list;
+                    while let Term::Proj(base, _) = root {
+                        root = base;
+                    }
+                    if matches!(root, Term::Var(id) if *id != b.id) && !env.contains_key(&b.id) {
+                        let covers = |len: usize| bound.is_none() || bound == Some(len as i128);
+                        match self.eval(list, env, n) {
+                            Some(V::List(Carrier::Int, vs)) if covers(vs.len()) => {
                                 self.fuel = self.fuel.checked_sub(vs.len())?;
                                 let mut within = true;
                                 for v in vs.iter() {
@@ -459,10 +498,14 @@ impl<'a> Eval<'a> {
                                 }
                                 return Some(V::Prop(within));
                             }
-                            Some(V::Repeat(Carrier::Int, len, item)) => {
+                            Some(V::Repeat(Carrier::Int, len, item)) if covers(len as usize) => {
                                 return Some(V::Prop(
-                                    *len == 0 || (lo..=hi).contains(&item.number()?),
+                                    len == 0 || (lo..=hi).contains(&item.number()?),
                                 ));
+                            }
+                            Some(V::Sparse(s)) if covers(s.len() as usize) => {
+                                self.fuel = self.fuel.checked_sub(1 + s.changes())?;
+                                return Some(V::Prop(s.within(lo, hi)));
                             }
                             _ => {}
                         }
@@ -473,14 +516,7 @@ impl<'a> Eval<'a> {
             Term::Exists(b, c, body) => return self.quantified(false, b.id, c, body, env, n),
             _ => return None,
         };
-        if matches!(
-            value,
-            V::List(..) | V::Repeat(..) | V::Record(..) | V::Option(..)
-        ) {
-            let mut room = MAX_SIZE;
-            value.size(&mut room)?;
-        }
-        Some(value)
+        value.bounded()
     }
     fn quantified(
         &mut self,
@@ -564,6 +600,14 @@ impl<'a> Eval<'a> {
             Carrier::Bool => V::Bool(false),
             Carrier::Unit => V::Unit,
             Carrier::List(x) => V::List((**x).clone(), Arc::new([])),
+            Carrier::Vector(x) => V::Record(
+                c.clone(),
+                vec![
+                    ("elems".into(), V::List((**x).clone(), Arc::new([]))),
+                    ("cap".into(), V::Int(0)),
+                ]
+                .into(),
+            ),
             Carrier::Option(x) => V::Option((**x).clone(), None),
             Carrier::Named { .. } => {
                 if let Some(vs) = self.types.variants(c) {
@@ -578,15 +622,28 @@ impl<'a> Eval<'a> {
                     V::Record(c.clone(), fields.into())
                 }
             }
-            Carrier::Prop => return None,
+            Carrier::Prop | Carrier::Map(..) | Carrier::Set(_) => return None,
         })
     }
-    fn builtin(&self, f: &str, args: &[V]) -> Option<V> {
+    fn builtin(&mut self, f: &str, args: &[V]) -> Option<V> {
         Some(match (f, args) {
             ("decide" | "Makoto.toBool", [V::Prop(b)]) => V::Bool(*b),
             ("Option.isSome", [V::Option(_, v)]) => V::Bool(v.is_some()),
             ("some", [x]) => V::Option(x.carrier()?, Some(Arc::new(x.clone()))),
             ("Makoto.Seq.len", [V::Repeat(_, n, _)]) => V::Int(i128::from(*n)),
+            ("Makoto.Seq.len", [V::Sparse(s)]) => V::Int(i128::from(s.len())),
+            ("Makoto.Seq.get", [V::Sparse(s), V::Int(i)]) => V::Int(s.get(*i)),
+            ("Makoto.Seq.update", [V::Repeat(Carrier::Int, n, v), V::Int(i), V::Int(x)]) => {
+                Sparse::new(*n, v.number()?).update(*i, *x)?
+            }
+            ("Makoto.Seq.update", [V::Sparse(s), V::Int(i), V::Int(x)]) => {
+                self.fuel = self.fuel.checked_sub(s.changes())?;
+                s.clone().update(*i, *x)?
+            }
+            ("Makoto.Seq.subrange", [V::Sparse(s), V::Int(a), V::Int(b)]) => {
+                self.fuel = self.fuel.checked_sub(s.changes())?;
+                s.subrange(*a, *b)
+            }
             ("Makoto.Seq.get", [V::Repeat(c, n, v), V::Int(i)]) => {
                 if (0..i128::from(*n)).contains(i) {
                     (**v).clone()
@@ -624,14 +681,14 @@ impl<'a> Eval<'a> {
                 V::List(c.clone(), Arc::from(&xs[lo..hi]))
             }
             ("Makoto.Seq.push", [V::List(c, xs), v])
-                if xs.len() < MAX_SIZE && v.carrier().as_ref() == Some(c) =>
+                if xs.len() + 1 < MAX_SIZE && v.carrier().as_ref() == Some(c) =>
             {
                 let mut xs = xs.to_vec();
                 xs.push(v.clone());
                 V::List(c.clone(), xs.into())
             }
             ("Makoto.Seq.concat", [V::List(c, xs), V::List(t, ys)])
-                if c == t && xs.len() + ys.len() <= MAX_SIZE =>
+                if c == t && xs.len() + ys.len() < MAX_SIZE =>
             {
                 let mut xs = xs.to_vec();
                 xs.extend(ys.iter().cloned());

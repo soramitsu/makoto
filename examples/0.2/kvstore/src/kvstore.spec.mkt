@@ -1,0 +1,190 @@
+// Acceptance package 5 of the services profile (kotowari/09-services.md §4 row 5): a
+// key-value store over `std`'s `HashMap<String, Vec<u8>>`, with get, put and delete, and
+// a `Box`-linked undo list. Each operation meets the `Map` view model; on allocation
+// failure an operation returns `Err` and leaves the store unchanged; replaying the undo
+// list from the current view gives back the view the store started from.
+
+use std::collections::HashMap;
+use std::collections::empty_table;
+use std::collections::singleton_table;
+use std::collections::valid;
+use std::string::from_bytes;
+use std::string::utf8;
+
+/// One undone step: the key and its value before the step (`None`: it was absent). `depth`
+/// counts the steps from the oldest, and strictly decreases along the list, which is the
+/// termination measure of `replay`.
+pub struct UndoNode {
+    key: String,
+    prev: Option<Vec<u8>>,
+    rest: Option<Box<UndoNode>>,
+    depth: u64,
+} invariant |n| match n.rest {
+    Some(r) => r.depth < n.depth,
+    None => true,
+}
+
+pub struct Store {
+    map: HashMap<String, Vec<u8>>,
+    undo: Option<Box<UndoNode>>,
+} invariant |s| valid(s.map)
+
+/// The store's contents.
+pub spec fn view(s: Store) -> Map<Seq<u8>, Seq<u8>> {
+    s.map@
+}
+
+/// The view with one step undone.
+pub spec fn restore(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, prev: Option<Vec<u8>>) -> Map<Seq<u8>, Seq<u8>> {
+    match prev {
+        Some(v) => m.insert(k, v@),
+        None => m.remove(k),
+    }
+}
+
+/// The measure of a history list.
+pub spec fn depth_of(u: Option<Box<UndoNode>>) -> int {
+    match u {
+        Some(n) => n.depth + 1,
+        None => 0,
+    }
+}
+
+/// The view after undoing every step of `u`.
+pub spec fn replay(m: Map<Seq<u8>, Seq<u8>>, u: Option<Box<UndoNode>>) -> Map<Seq<u8>, Seq<u8>>
+    decreases depth_of(u)
+{
+    match u {
+        None => m,
+        Some(n) => replay(restore(m, n.key@, n.prev), n.rest),
+    }
+}
+
+/// The view the store started from.
+pub spec fn origin(s: Store) -> Map<Seq<u8>, Seq<u8>> {
+    replay(s.map@, s.undo)
+}
+
+/// An empty store with an empty history.
+pub fn new() -> Store
+    ensures view(result) == Map::empty() && origin(result) == Map::empty()
+    ensures result.undo == None;
+
+// Core represents a borrowed str as a slice. State the str refinement
+// explicitly so callers prove it and String::try_from can use it.
+/// Copy the value of `key`. An error requires a failed reservation for the key or value.
+#[err_only_on_alloc_failure]
+pub fn get(s: &Store, key: &str) -> Result<Option<Vec<u8>>, AllocError>
+    uses alloc
+    requires utf8(key@)
+    ensures match result {
+        Ok(Some(v)) => view(s).get(key@) == Some(v@),
+        Ok(None) => !view(s).contains_key(key@),
+        Err(_) => true,
+    };
+
+/// Sets `key` to `val`, recording the old value for `undo`.
+pub fn put(s: &mut Store, key: &str, val: &[u8]) -> Result<(), AllocError>
+    uses alloc
+    requires utf8(key@)
+    ensures is_ok(result) ==> view(s) == view(old(s)).insert(key@, val@)
+    ensures is_err(result) ==> view(s) == view(old(s))
+    ensures is_ok(result) ==> s.undo != None
+    ensures origin(s) == origin(old(s))
+    ensures is_ok(result) ==> match s.undo {
+        Some(n) => n.key@ == key@ && n.rest == old(s).undo && match n.prev {
+            Some(v) => view(old(s)).get(key@) == Some(v@),
+            None => !view(old(s)).contains_key(key@),
+        },
+        None => false,
+    }
+    ensures is_err(result) ==> s.undo == old(s).undo;
+
+/// Removes `key`; `Ok(true)` if it was present.
+pub fn delete(s: &mut Store, key: &str) -> Result<bool, AllocError>
+    uses alloc
+    requires utf8(key@)
+    ensures match result {
+        Ok(was) => view(s) == view(old(s)).remove(key@) && was == view(old(s)).contains_key(key@),
+        Err(_) => view(s) == view(old(s)),
+    }
+    ensures origin(s) == origin(old(s))
+    ensures is_ok(result) ==> match s.undo {
+        Some(n) => n.key@ == key@ && n.rest == old(s).undo && match n.prev {
+            Some(v) => view(old(s)).get(key@) == Some(v@),
+            None => !view(old(s)).contains_key(key@),
+        },
+        None => false,
+    }
+    ensures is_err(result) ==> s.undo == old(s).undo;
+
+/// Undoes the latest step. `Ok(false)` when there is nothing to undo.
+pub fn undo(s: &mut Store) -> Result<bool, AllocError>
+    uses alloc
+    ensures match old(s).undo {
+        Some(n) => is_ok(result) ==> result == Ok(true) && view(s) == restore(view(old(s)), n.key@, n.prev),
+        None => result == Ok(false) && view(s) == view(old(s)),
+    }
+    ensures is_err(result) ==> view(s) == view(old(s))
+    ensures origin(s) == origin(old(s))
+    ensures is_ok(result) ==> match old(s).undo {
+        Some(n) => s.undo == n.rest,
+        None => s.undo == None,
+    }
+    ensures is_err(result) ==> s.undo == old(s).undo;
+
+/// Appends one byte, reserving room first. `Err` leaves `v` unchanged.
+pub fn push_byte(v: &mut Vec<u8>, b: u8) -> Result<(), AllocError>
+    uses alloc
+    ensures is_ok(result) ==> v@ == old(v)@.push(b)
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example new() == Store { map: empty_table(), undo: None };
+example new() != Store { map: singleton_table(from_bytes([107]), [1]), undo: None };
+example get(Store { map: singleton_table(from_bytes([107]), [1]), undo: None }, "k") == Ok(Some([1]));
+example get(Store { map: singleton_table(from_bytes([107]), [1]), undo: None }, "k") != Ok(None);
+example put(
+    Store { map: empty_table(), undo: None } =>
+    Store {
+        map: singleton_table(from_bytes([107]), [1]),
+        undo: Some(UndoNode { key: from_bytes([107]), prev: None, rest: None, depth: 0 }),
+    },
+    "k",
+    [1],
+) == Ok(());
+example put(
+    Store { map: empty_table(), undo: None } =>
+    Store { map: empty_table(), undo: None },
+    "k",
+    [1],
+) != Ok(());
+example delete(
+    Store { map: singleton_table(from_bytes([107]), [1]), undo: None } =>
+    Store {
+        map: empty_table(),
+        undo: Some(UndoNode { key: from_bytes([107]), prev: Some([1]), rest: None, depth: 0 }),
+    },
+    "k",
+) == Ok(true);
+example delete(
+    Store { map: singleton_table(from_bytes([107]), [1]), undo: None } =>
+    Store {
+        map: empty_table(),
+        undo: Some(UndoNode { key: from_bytes([107]), prev: Some([1]), rest: None, depth: 0 }),
+    },
+    "k",
+) != Ok(false);
+example undo(
+    Store {
+        map: singleton_table(from_bytes([107]), [1]),
+        undo: Some(UndoNode { key: from_bytes([107]), prev: None, rest: None, depth: 0 }),
+    } =>
+    Store { map: empty_table(), undo: None },
+) == Ok(true);
+example undo(
+    Store { map: empty_table(), undo: None } =>
+    Store { map: empty_table(), undo: None },
+) != Ok(true);
+example push_byte([1] => [1, 2], 2) == Ok(());
+example push_byte([1] => [1], 2) == Err(AllocError);
+example push_byte([1] => [2, 1], 2) != Ok(());

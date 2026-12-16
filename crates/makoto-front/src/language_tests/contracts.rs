@@ -191,6 +191,11 @@ fn contract_examples_detect_wrong_poststates_even_when_the_result_matches() {
             .collect::<Vec<_>>()
     };
     assert_eq!(run(spec), [true, true, true]);
+    let explicit = spec.replace(") == true;", ") admits true;")
+        .replace(") != true;", ") forbids true;")
+        .replace(") == false;", ") admits false;");
+    assert_eq!(run(&explicit), [true, true, true]);
+    assert_eq!(run(&explicit.replace("forbids true", "admits true")), [true, false, true]);
     assert_eq!(
         run(&spec.replace("[4,9]) != true", "[4,9]) == true")),
         [true, false, true]

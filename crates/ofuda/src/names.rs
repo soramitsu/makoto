@@ -11,6 +11,11 @@
 //!
 //! `<module>` is an identifier; `<item>` is an identifier or `@example<k>` (`k` from 1), the
 //! name of an anonymous example item.
+//!
+//! [0.2] In a 0.2 program `<item>` may also be an instance or synthetic name of ch. 03 §6.1
+//! ([`is_item_name_02`]): `swap<u64>`, `<main::Key as cmp::Ord>::cmp`, `main::Key::get`,
+//! `main::{closure#0}`, `{fn#0123456789abcdef}::call`. Such a name may contain `#`, so an id
+//! is split at its last `#`. Only a 0.2 certificate may contain one.
 
 use std::fmt;
 
@@ -50,6 +55,88 @@ pub fn is_function_name(s: &str) -> bool {
     match s.split_once("::") {
         Some((m, i)) => is_identifier(m) && is_identifier(i),
         None => false,
+    }
+}
+
+/// [0.2] An item name of a 0.2 program (ch. 03 §6.1): an identifier, an instance
+/// `name<A,B>`, an impl method `<T as module::Trait>::method`, an inherent method
+/// `T::method`, a closure `<enclosing>::{closure#k}`, a function-type enum `{fn#d}` or its
+/// dispatch function `{fn#d}::call`, and combinations of these. The check is syntactic:
+/// ASCII letters, digits and `_ : < > , [ ] ; ( ) { } #`; spaces only in ` as ` inside angle
+/// brackets; brackets balanced and nested; `#` only in `{closure#<decimal>}` and
+/// `{fn#<16 lower-case hex digits>}`; `::` never doubled or at an end.
+pub fn is_item_name_02(s: &str) -> bool {
+    if is_identifier(s) {
+        return true;
+    }
+    let b = s.as_bytes();
+    if b.is_empty() || s.starts_with(':') || s.ends_with(':') || s.contains(":::") || s.starts_with(' ') || s.ends_with(' ') {
+        return false;
+    }
+    let mut stack: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':' | b',' | b';' => {}
+            b'<' | b'[' | b'(' => stack.push(c),
+            b'{' => {
+                // `{closure#<decimal>}` or `{fn#<16 hex>}`, nothing else.
+                let rest = &s[i..];
+                let Some(end) = rest.find('}') else { return false };
+                let inner = &rest[1..end];
+                let ok = match inner.split_once('#') {
+                    Some(("closure", k)) => parse_decimal(k).is_some(),
+                    Some(("fn", d)) => d.len() == 16 && d.bytes().all(|x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x)),
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+                i += end + 1;
+                continue;
+            }
+            b'>' | b']' | b')' => {
+                let open = match c {
+                    b'>' => b'<',
+                    b']' => b'[',
+                    _ => b'(',
+                };
+                if stack.pop() != Some(open) {
+                    return false;
+                }
+            }
+            b' ' => {
+                if !(s[i..].starts_with(" as ") && stack.last() == Some(&b'<')) {
+                    return false;
+                }
+                i += 4;
+                continue;
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    stack.is_empty() && b.iter().any(|c| c.is_ascii_alphabetic())
+}
+
+/// [0.2] `module::item` with an identifier module and a 0.2 item name that is not an example
+/// (a function of a 0.2 program, ch. 03 §6.1). Every 0.1 function name is one.
+pub fn is_function_name_02(s: &str) -> bool {
+    match s.split_once("::") {
+        Some((m, i)) => is_identifier(m) && is_item_name_02(i),
+        None => false,
+    }
+}
+
+/// [0.2] The name of an intrinsic record (module `@builtin`, ch. 05 §11.5): a source name,
+/// optionally followed by canonical type arguments, `vec_try_reserve<u8>`,
+/// `mem_swap<[u8;4]>`, `vec_new<(u8,main::Key)>`, `vec_new<{fn#0123456789abcdef}>`. No
+/// spaces: an intrinsic is never an impl method.
+pub fn is_intrinsic_name(s: &str) -> bool {
+    match s.split_once('<') {
+        None => is_identifier(s),
+        Some((source, _)) => is_identifier(source) && s.ends_with('>') && !s.contains(' ') && is_item_name_02(s),
     }
 }
 
@@ -237,6 +324,12 @@ impl fmt::Display for Family {
 /// An obligation class (`kotowari/04-verification.md` §1.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObligationClass {
+    /// [0.2] A payload projection's variant check (ch. 04 §9; plan §1.6).
+    Variant,
+    /// [0.2] Disjointness of two loans of one root.
+    Disjoint,
+    /// [0.2] An impl method meets its trait method's contract.
+    ImplContract,
     Bounds,
     Overflow,
     DivZero,
@@ -255,7 +348,10 @@ pub enum ObligationClass {
 }
 
 impl ObligationClass {
-    pub const ALL: [ObligationClass; 15] = [
+    pub const ALL: [ObligationClass; 18] = [
+        ObligationClass::Variant,
+        ObligationClass::Disjoint,
+        ObligationClass::ImplContract,
         ObligationClass::Bounds,
         ObligationClass::Overflow,
         ObligationClass::DivZero,
@@ -275,6 +371,9 @@ impl ObligationClass {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            ObligationClass::Variant => "variant",
+            ObligationClass::Disjoint => "disjoint",
+            ObligationClass::ImplContract => "impl_contract",
             ObligationClass::Bounds => "bounds",
             ObligationClass::Overflow => "overflow",
             ObligationClass::DivZero => "div_zero",
@@ -297,10 +396,18 @@ impl ObligationClass {
         ObligationClass::ALL.into_iter().find(|c| c.as_str() == s)
     }
 
-    /// The family the class belongs to (ch. 04 §1.1).
+    /// [0.2] A class only a 0.2 program has.
+    pub fn is_02(self) -> bool {
+        matches!(self, ObligationClass::Variant | ObligationClass::Disjoint | ObligationClass::ImplContract)
+    }
+
+    /// The family the class belongs to (ch. 04 §1.1; [0.2] plan §1.6: `variant` and
+    /// `disjoint` are memory safety, `impl_contract` functional correctness).
     pub fn family(self) -> Family {
         use ObligationClass::*;
         match self {
+            Variant | Disjoint => Family::MemorySafety,
+            ImplContract => Family::FunctionalCorrectness,
             Bounds => Family::MemorySafety,
             Overflow | DivZero | Shift => Family::ArithmeticSafety,
             Unreachable | Precondition | Postcondition | InvariantEntry | InvariantPreserved
@@ -331,10 +438,14 @@ impl ObligationId {
     /// Parse and validate an id of either form. The error explains what is wrong.
     pub fn parse(s: &str) -> Result<ObligationId, String> {
         let bad = |why: &str| Err(format!("`{}` is not an obligation id: {why}", s.escape_debug()));
-        let Some((item_path, rest)) = s.split_once('#') else {
+        // [0.2] A synthetic item name may contain `#` (`{closure#0}`): the site part follows
+        // the last one. A 0.1 id has exactly one `#`, so this is the 0.1 split.
+        let Some((item_path, rest)) = s.rsplit_once('#') else {
             return bad("no `#`");
         };
-        if !is_qualified_name(item_path) {
+        let item_ok = is_qualified_name(item_path)
+            || item_path.split_once("::").is_some_and(|(m, i)| is_identifier(m) && is_item_name_02(i));
+        if !item_ok {
             return bad("expected `<module>::<item>` before `#`");
         }
         let parts: Vec<&str> = rest.split('.').collect();
@@ -370,6 +481,11 @@ impl ObligationId {
     pub fn item(&self) -> &str {
         &self.text[..self.item_len]
     }
+
+    /// Whether the id is one a 0.1 program can have: a 0.1 item name and a 0.1 class.
+    pub fn is_01(&self) -> bool {
+        is_qualified_name(self.item()) && !self.class.is_02()
+    }
 }
 
 impl fmt::Display for ObligationId {
@@ -387,6 +503,77 @@ impl fmt::Debug for ObligationId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_obligation_ids_ukehi_generates_under_rules_version_2() {
+        // Taken verbatim from Ukehi's rules version 2 tests (L6).
+        for (id, item, class) in [
+            ("main::<main::P as main::Tr>::m#s0.bounds.1", "main::<main::P as main::Tr>::m", ObligationClass::Bounds),
+            ("main::sum<u32>#s0.bounds.1", "main::sum<u32>", ObligationClass::Bounds),
+            ("main::{closure#0}#s0.bounds.1", "main::{closure#0}", ObligationClass::Bounds),
+            ("main::{fn#0123456789abcdef}::call#s0.precondition.1", "main::{fn#0123456789abcdef}::call", ObligationClass::Precondition),
+            ("main::swap<(u8,main::Key)>#s3.disjoint.1", "main::swap<(u8,main::Key)>", ObligationClass::Disjoint),
+            ("main::fill<[u8;4]>#s1.variant.2", "main::fill<[u8;4]>", ObligationClass::Variant),
+            ("main::<main::K as cmp::Ord>::cmp#d.impl_contract.1", "main::<main::K as cmp::Ord>::cmp", ObligationClass::ImplContract),
+        ] {
+            let parsed = ObligationId::parse(id).unwrap_or_else(|e| panic!("{id}: {e:?}"));
+            assert_eq!(parsed.to_string(), id);
+            assert_eq!(parsed.item(), item, "{id}");
+            assert_eq!(parsed.class(), class, "{id}");
+            assert!(!parsed.is_01(), "{id}");
+        }
+    }
+
+    #[test]
+    fn item_names_of_02_programs() {
+        for ok in [
+            "swap", "swap<u64>", "Pair<u8,main::Key>", "<main::Key as cmp::Ord>::cmp", "main::Key::get",
+            "main::{closure#0}", "{fn#0123456789abcdef}", "{fn#0123456789abcdef}::call", "f<[u8;4]>",
+            "g<(u8,main::Key)>", "h<Vec<Box<u8>>>", "<Pair<u8,u64> as cmp::Ord>::cmp<u8>", "main::{closure#12}::{closure#0}",
+        ] {
+            assert!(is_item_name_02(ok), "{ok}");
+            assert!(is_function_name_02(&format!("m::{ok}")), "{ok}");
+        }
+        for bad in [
+            "", " swap", "swap ", "swap<u64", "swap>u64<", "a  as b", "<a  as b>::c", "a as b", "f<a b>", "{closure#x}",
+            "{closure0}", "{fn#0123}", "{fn#0123456789ABCDEF}", "{other#1}", "a#b", "a.b", "::a", "a::", "a:::b", "é", "f<>x)",
+            "<>", "@example1", "f\n",
+        ] {
+            assert!(!is_item_name_02(bad), "{bad:?}");
+        }
+        assert!(is_function_name_02("main::main") && !is_function_name_02("main") && !is_function_name_02("main::@example1"));
+        // Intrinsic record names.
+        for ok in ["os_recv", "print_int", "vec_try_reserve<u8>", "mem_swap<[u8;4]>", "vec_new<(u8,main::Key)>", "box_try_new<main::Node>", "vec_new<{fn#0123456789abcdef}>"] {
+            assert!(is_intrinsic_name(ok), "{ok}");
+        }
+        for bad in ["", "@builtin::os_recv", "vec_new<{fn#0}>", "f<a as b>", "<u8 as m::T>::f", "x y", "vec_new<u8", "vec_new<u8>::call"] {
+            assert!(!is_intrinsic_name(bad), "{bad}");
+        }
+        // Obligation ids of 0.2 items, split at the last `#`.
+        for (text, item, class) in [
+            ("sorted::insertion_sort<u64>#s4.overflow.1", "sorted::insertion_sort<u64>", ObligationClass::Overflow),
+            ("main::main::{closure#0}#s3.bounds.2", "main::main::{closure#0}", ObligationClass::Bounds),
+            ("main::<main::Key as cmp::Ord>::cmp#d.impl_contract.1", "main::<main::Key as cmp::Ord>::cmp", ObligationClass::ImplContract),
+            ("split::merge#s7.disjoint.1", "split::merge", ObligationClass::Disjoint),
+            ("amount::parse#s2.variant.1", "amount::parse", ObligationClass::Variant),
+        ] {
+            let id = ObligationId::parse(text).unwrap();
+            assert_eq!((id.item(), id.class()), (item, class), "{text}");
+            assert!(!id.is_01(), "{text}");
+            assert_eq!(id.class().family(), match class {
+                ObligationClass::ImplContract => Family::FunctionalCorrectness,
+                ObligationClass::Overflow => Family::ArithmeticSafety,
+                _ => Family::MemorySafety,
+            });
+        }
+        assert!(ObligationId::parse("ledger::transfer#s3.overflow.1").unwrap().is_01());
+        assert!(ObligationId::parse("main::{closure#0}").is_err());
+        assert!(ObligationId::parse("main::f g#s1.bounds.1").is_err());
+        assert_eq!(ObligationClass::ALL.iter().filter(|c| c.is_02()).count(), 3);
+        for c in ObligationClass::ALL {
+            assert_eq!(ObligationClass::parse(c.as_str()), Some(c));
+        }
+    }
 
     #[test]
     fn identifiers() {
@@ -548,12 +735,14 @@ mod tests {
             "ledger::transfer#d.overflow",
             "ledger::transfer#d.overflow.1.2",
             "transfer#d.lemma.1",
-            "a::b::c#d.lemma.1",
             "m::f#s4294967296.bounds.1",
             "m::f",
         ] {
             assert!(ObligationId::parse(bad).is_err(), "{bad}");
         }
+        // [0.2] `b::c` is a 0.2 item name (an inherent method), so the id parses; it is not a
+        // 0.1 id, and a 0.1 certificate refuses it (`Ofuda::validate`).
+        assert!(!ObligationId::parse("a::b::c#d.lemma.1").unwrap().is_01());
     }
 
     #[test]

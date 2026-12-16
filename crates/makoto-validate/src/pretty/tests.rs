@@ -91,7 +91,20 @@ fn diagnostic_summaries_name_the_branch_or_loop_without_inlining_its_children() 
                     StmtKind::If { .. } => "if ",
                     StmtKind::Switch { .. } => "switch ",
                     StmtKind::While { .. } => "while ",
-                    _ => continue,
+                    StmtKind::Let { .. }
+                    | StmtKind::BoundsCheck { .. }
+                    | StmtKind::Assign { .. }
+                    | StmtKind::Call { .. }
+                    | StmtKind::Return { .. }
+                    | StmtKind::Unreachable
+                    | StmtKind::Break { .. }
+                    | StmtKind::Continue { .. }
+                    | StmtKind::VariantCheck { .. }
+                    | StmtKind::RangeCheck { .. }
+                    | StmtKind::Drop { .. }
+                    | StmtKind::Spawn { .. }
+                    | StmtKind::WithLock { .. }
+                    | StmtKind::Ghost(_) => continue,
                 };
                 let row = pretty_stmt(&program, &function.locals, statement);
                 assert!(

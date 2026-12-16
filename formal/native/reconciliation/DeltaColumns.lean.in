@@ -1,0 +1,81 @@
+import DeltaLedger
+
+/-!
+Shape and argument projections from both batch paths. The caller
+supplies a typed row with each field equal to the corresponding column
+element at i. These statements do not establish the backing memory layout.
+-/
+namespace NiuePay.Batch.DeltaColumns
+
+/-- A shape refusal returns the original totals. No outcome means proceed. -/
+def shapeCore (n : Lengths) (s : Totals) : Option (Outcome Totals) :=
+  @SHAPE@
+
+/-- No call is made when the loop stops or a checked operation fails. -/
+def arguments (n : Lengths) (i : Word) (r : Row) : Option (Row × Word) :=
+  @ARGUMENTS@
+
+/-- The checked fallback passes no remaining-count argument. -/
+def slowArguments (n : Lengths) (i : Word) (r : Row) : Option Row :=
+  @SLOW@
+
+theorem validShape {n : Lengths} (ok : n.valid) (s : Totals) :
+    shapeCore n s = none := by
+  obtain ⟨small, a, b, c, d, e, f, g⟩ := ok
+  have bound : n.kind ≤ (65535 : Word) := BitVec.le_def.mpr small
+  simp only [shapeCore, ite_not, a, b, c, d, e, f, g, bound, eq_self, if_true]
+
+theorem invalidShape {n : Lengths} (bad : ¬ n.valid) (s : Totals) :
+    shapeCore n s = some ⟨s, 0, 7⟩ := by
+  simp only [shapeCore, ite_not,
+    show n.kind ≤ (65535 : Word) ↔ n.kind.toNat ≤ 65535 from BitVec.le_def]
+  repeat' first | rfl | split
+  exact (bad (by unfold Lengths.valid; repeat' first | assumption | constructor)).elim
+
+theorem reads {n : Lengths} {i : Word} (ok : n.valid) (lt : i < n.kind) (r : Row) :
+    arguments n i r = some (r, n.kind - i) := by
+  obtain ⟨_, a, b, c, d, e, f, g⟩ := ok
+  have before := BitVec.lt_def.mp lt
+  have safe : i ≤ n.kind := BitVec.le_def.mpr (Nat.le_of_lt before)
+  simp only [arguments, a, b, c, d, e, f, g, before, safe, if_true,
+    BitVec.ofNat_toNat, BitVec.setWidth_eq]
+
+theorem stopped {n : Lengths} {i : Word} (past : ¬ i < n.kind) (r : Row) :
+    arguments n i r = none := by
+  unfold arguments
+  rw [if_neg (mt BitVec.lt_def.mpr past)]
+
+theorem slowReads {n : Lengths} {i : Word} (ok : n.valid) (lt : i < n.kind) (r : Row) :
+    slowArguments n i r = some r := by
+  obtain ⟨_, a, b, c, d, e, f, g⟩ := ok
+  simp only [slowArguments, a, b, c, d, e, f, g, BitVec.lt_def.mp lt, if_true,
+    BitVec.ofNat_toNat, BitVec.setWidth_eq]
+
+theorem slowStopped {n : Lengths} {i : Word} (past : ¬ i < n.kind) (r : Row) :
+    slowArguments n i r = none := by
+  unfold slowArguments
+  rw [if_neg (mt BitVec.lt_def.mpr past)]
+
+namespace Controls
+private def empty : Totals := ⟨0,0,0,0,0,0,0,0,0,0,0,0⟩
+private def lengths (w : Word) : Lengths := ⟨w,w,w,w,w,w,w,w⟩
+private def distinct : Row := ⟨1,2,3,4,5,6,7,8⟩
+
+private def values (r : Row) :=
+  [r.k.toNat, r.s.toNat, r.c.toNat, r.w.toNat, r.n.toNat, r.ac.toNat, r.af.toNat, r.f.toNat]
+
+private def fastView (a : Option (Row × Word)) :=
+  a.map fun (r, w) => (values r, w)
+
+private def slowView (a : Option Row) := a.map values
+
+@CONTROLS@
+end Controls
+
+#print axioms validShape
+#print axioms invalidShape
+#print axioms reads
+#print axioms stopped
+#print axioms slowReads
+#print axioms slowStopped
+end NiuePay.Batch.DeltaColumns

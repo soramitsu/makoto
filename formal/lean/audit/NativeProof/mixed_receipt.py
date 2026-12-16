@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import tempfile
 
+from fixture_cli import rehearsal_flags
+
 import core_witness as core
 import dag_witness as dag
 import mixed_statement
@@ -125,7 +127,7 @@ set_option maxRecDepth 131072
 set_option maxHeartbeats 8000000
 private def k : DirectAffineGoal.Kernel := {program}
 private def identity : Expected := {identity}
-private def cert : Cert := ⟨identity,.direct,[],[],[],{dag.arr(dag.arr(map(str,ws)) for ws in cert["weights"])}⟩
+private def cert : Cert := ⟨identity,.direct,[],[],[],{dag.arr(dag.arr(map(str,ws)) for ws in cert["weights"])},false⟩
 private def bytes : Bytes := {dag.arr(map(str, data))}
 private theorem decoded : EvidenceRead.read bytes = some cert :=
   EvidenceRoundtrip.read_canonical cert bytes rfl rfl (by decide +kernel)
@@ -192,10 +194,10 @@ def qualify(kamotsu, harness, lean_bin, lean_path, work, source_text, goal_id, k
                              capture_output=True, text=True)
     if refused.returncode != 1 or f"open obligation `{goal_id}`" not in refused.stderr:
         raise ValueError(f"the changed assertion must fail ordinary compilation: {refused.stderr}")
-    run([kamotsu, "--package", pkg, "build", "--release", "--native-proofs"], work, native)
+    run([kamotsu, "--package", pkg, "build", "--release", *rehearsal_flags(kamotsu), "--native-proofs"], work, native)
     release = pkg / "target/release"
     archive = release / "mixedcheck.ofuda"
-    run([kamotsu, "--package", pkg, "verify", archive, release / "mixedcheck"], work, native)
+    run([kamotsu, "--package", pkg, "verify", *rehearsal_flags(kamotsu), archive, release / "mixedcheck"], work, native)
     ofuda = json.loads(archive.read_bytes())
     (obligation,) = ofuda["obligations"]
     digest(obligation["evidence"])

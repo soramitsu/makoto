@@ -1,0 +1,315 @@
+diff --git a/src/poly1305.mkt b/src/poly1305.mkt
+index 44735e9..793fe81 100644
+--- a/src/poly1305.mkt
++++ b/src/poly1305.mkt
+@@ -1,13 +1,17 @@
+ const MASK: u64 = 67108863;
+
+-fn load(data: &[u8], at: usize) -> u64 {
++fn load(data: &[u8], at: usize) -> u64
++    requires at + 4 <= data.len()
++{
+     (data[at] as u64)
+         | ((data[at + 1] as u64) << 8)
+         | ((data[at + 2] as u64) << 16)
+         | ((data[at + 3] as u64) << 24)
+ }
+
+-fn limbs(data: &[u8], start: usize) -> [u64; 5] {
++fn limbs(data: &[u8], start: usize) -> [u64; 5]
++    requires start + 16 <= data.len()
++{
+     [
+         load(&data, start) & MASK,
+         (load(&data, start + 3) >> 2) & MASK,
+@@ -38,59 +42,75 @@ pub fn new(key: &[u8; 32]) -> Mac {
+     Mac { r: limbs(&clamped, 0), h: [0u64; 5], pad: pad, tail: [0u8; 16], buffered: 0 }
+ }
+
+-fn absorb(state: &mut Mac, data: &[u8], start: usize, full: bool) {
+-    let mut m = limbs(&data, start);
+-    if full {
+-        m[4] += 16777216;
+-    }
++// The first carry pass can leave a small excess in the second limb.
++// A 27-bit accumulator plus a 26-bit message fits in 28 bits.
++const ACC_MASK: u64 = 134217727;
++
++fn term(acc: u64, message: u64, r: u64, fold: bool) -> u64
++    ensures result <= 90071992547409920
++{
++    let a = (acc & ACC_MASK) + (message & MASK);
++    let product = a * (r & MASK);
++    if fold { product * 5 } else { product }
++}
++
++// Compute one coefficient at a time. For i > k, the original power is
++// k + 5, so multiply by five using 2^130 = 5 modulo the field prime.
++fn coefficient(state: &Mac, message: &[u64; 5], k: usize) -> u64
++    requires k < 5
++    ensures result <= 450359962737049600
++{
++    let mut sum = 0u64;
+     let mut i: usize = 0;
+     while i < 5
++        invariant i <= 5
++        invariant sum <= i as int * 90071992547409920
+         decreases 5 - i
+     {
+-        m[i] += state.h[i];
++        let j = if i <= k { k - i } else { k + 5 - i };
++        sum += term(state.h[i], message[i], state.r[j], i > k);
+         i += 1;
+     }
+-    // 2^130 equals 5 modulo p. Each accumulated limb is below 2^59.
++    sum
++}
++
++fn absorb(state: &mut Mac, data: &[u8], start: usize, full: bool)
++    requires start + 16 <= data.len()
++    ensures state.buffered == old(state).buffered
++    ensures state.r == old(state).r && state.pad == old(state).pad
++{
++    let mut m = limbs(&data, start);
++    if full {
++        m[4] |= 16777216;
++    }
+     let mut h = [0u64; 5];
+-    i = 0;
++    let mut carry = 0u64;
++    let mut i: usize = 0;
+     while i < 5
++        invariant carry < 8589934592
+         decreases 5 - i
+     {
+-        let mut j: usize = 0;
+-        while j < 5
+-            decreases 5 - j
+-        {
+-            let term = m[i] * state.r[j];
+-            if i + j >= 5 {
+-                h[i + j - 5] += term * 5;
+-            } else {
+-                h[i + j] += term;
+-            }
+-            j += 1;
+-        }
+-        i += 1;
+-    }
+-    i = 0;
+-    while i < 4
+-        decreases 4 - i
+-    {
+-        h[i + 1] += h[i] >> 26;
+-        h[i] &= MASK;
++        let n = coefficient(&state, &m, i) + carry;
++        h[i] = n & MASK;
++        carry = n >> 26;
+         i += 1;
+     }
+-    h[0] += (h[4] >> 26) * 5;
+-    h[4] &= MASK;
+-    h[1] += h[0] >> 26;
+-    h[0] &= MASK;
++    let low = (h[0] & MASK) + carry * 5;
++    h[0] = low & MASK;
++    h[1] = (h[1] & MASK) + (low >> 26);
+     state.h = h;
+ }
+
+ pub fn update(state: &mut Mac, data: &[u8], used: usize) -> bool {
+-    if used > data.len() {
++    if used > data.len() || state.buffered >= 16 {
+         return false;
+     }
+     let mut i: usize = 0;
+     while i < used
++        invariant state.buffered < 16
++        invariant i <= used
++        invariant state.buffered == (old(state).buffered as int + i as int) % 16
++        invariant state.r == old(state).r && state.pad == old(state).pad
+         decreases used - i
+     {
+         if state.buffered == 0 && used - i >= 16 {
+@@ -110,6 +130,54 @@ pub fn update(state: &mut Mac, data: &[u8], used: usize) -> bool {
+     true
+ }
+
++fn masked(value: u64, mask: u64) -> u64
++    ensures mask == 0 ==> result == 0
++{
++    value & mask
++}
++
++fn mix(value: u64, change: u64) -> u64
++    ensures change == 0 ==> result == value
++{
++    value ^ change
++}
++
++fn accumulator_byte(h: &[u64; 5], i: usize) -> u64
++    requires i < 16
++    ensures h == [0u64; 5] ==> result == 0
++{
++    let bit = i * 8;
++    let limb = bit / 26;
++    let shift = (bit % 26) as u32;
++    let mut byte = h[limb] >> shift;
++    if shift > 18 {
++        byte |= (h[limb + 1] & 255) << (26 - shift);
++    }
++    byte & 255
++}
++
++fn pack_tag(h: &[u64; 5], pad: &[u8; 16]) -> [u8; 16]
++    ensures h == [0u64; 5] ==> result == pad
++{
++    let mut tag = pad;
++    let mut carry = 0u64;
++    let mut i: usize = 0;
++    while i < 16
++        invariant carry <= 1
++        invariant i <= 16
++        invariant h == [0u64; 5] ==> carry == 0
++        invariant h == [0u64; 5] ==> tag == pad
++        decreases 16 - i
++    {
++        let byte = accumulator_byte(&h, i);
++        let n = (byte & 255) + pad[i] as u64 + carry;
++        tag[i] = (n & 255) as u8;
++        carry = n >> 8;
++        i += 1;
++    }
++    tag
++}
++
+ pub fn finish(state: &Mac) -> [u8; 16] {
+     let mut work = Mac {
+         r: state.r,
+@@ -118,7 +186,7 @@ pub fn finish(state: &Mac) -> [u8; 16] {
+         tail: state.tail,
+         buffered: state.buffered,
+     };
+-    if work.buffered != 0 {
++    if work.buffered != 0 && work.buffered < 16 {
+         let mut tail = [0u8; 16];
+         let mut i: usize = 0;
+         while i < work.buffered
+@@ -134,27 +202,33 @@ pub fn finish(state: &Mac) -> [u8; 16] {
+     // Normalize every limb before the final conditional subtraction of p.
+     let mut round: usize = 0;
+     while round < 3
++        invariant state.buffered == 0 && state.h == [0u64; 5] ==> h == [0u64; 5]
+         decreases 3 - round
+     {
+         let mut i: usize = 0;
+-        while i < 4
+-            decreases 4 - i
++        let mut carry = 0u64;
++        while i < 5
++            invariant carry <= 2
++            invariant state.buffered == 0 && state.h == [0u64; 5] ==> h == [0u64; 5] && carry == 0
++            decreases 5 - i
+         {
+-            h[i + 1] += h[i] >> 26;
+-            h[i] &= MASK;
++            let n = (h[i] & ACC_MASK) + carry;
++            h[i] = n & MASK;
++            carry = n >> 26;
+             i += 1;
+         }
+-        h[0] += (h[4] >> 26) * 5;
+-        h[4] &= MASK;
++        h[0] = (h[0] & MASK) + carry * 5;
+         round += 1;
+     }
+     let mut reduced = [0u64; 5];
+     let mut carry: u64 = 5;
+     let mut i: usize = 0;
+     while i < 5
++        invariant carry <= 5
++        invariant h == [0u64; 5] && i > 0 ==> carry == 0
+         decreases 5 - i
+     {
+-        let n = h[i] + carry;
++        let n = (h[i] & ACC_MASK) + carry;
+         reduced[i] = n & MASK;
+         carry = n >> 26;
+         i += 1;
+@@ -162,30 +236,13 @@ pub fn finish(state: &Mac) -> [u8; 16] {
+     let mask = 0u64 -% carry;
+     i = 0;
+     while i < 5
++        invariant state.buffered == 0 && state.h == [0u64; 5] ==> h == [0u64; 5]
+         decreases 5 - i
+     {
+-        h[i] ^= (h[i] ^ reduced[i]) & mask;
+-        i += 1;
+-    }
+-    let mut tag = [0u8; 16];
+-    carry = 0;
+-    i = 0;
+-    while i < 16
+-        decreases 16 - i
+-    {
+-        let bit = i * 8;
+-        let limb = bit / 26;
+-        let shift = (bit % 26) as u32;
+-        let mut byte = h[limb] >> shift;
+-        if shift > 18 {
+-            byte |= h[limb + 1] << (26 - shift);
+-        }
+-        let n = (byte & 255) + work.pad[i] as u64 + carry;
+-        tag[i] = (n & 255) as u8;
+-        carry = n >> 8;
++        h[i] = mix(h[i], masked(h[i] ^ reduced[i], mask));
+         i += 1;
+     }
+-    tag
++    pack_tag(&h, &state.pad)
+ }
+
+ #[test]
+diff --git a/src/poly1305.spec.mkt b/src/poly1305.spec.mkt
+index d537829..73a9e0e 100644
+--- a/src/poly1305.spec.mkt
++++ b/src/poly1305.spec.mkt
+@@ -9,10 +9,35 @@ pub struct Mac {
+ }
+
+ /// Clamp the multiplier and start an empty message.
+-pub fn new(key: &[u8; 32]) -> Mac;
++pub fn new(key: &[u8; 32]) -> Mac
++    ensures result.buffered == 0 && result.h == [0u64; 5] && result.tail == [0u8; 16];
+
+ /// Append the initialized input prefix. Out-of-range lengths leave the state untouched.
+-pub fn update(state: &mut Mac, data: &[u8], used: usize) -> bool;
++pub fn update(state: &mut Mac, data: &[u8], used: usize) -> bool
++    ensures result == (used <= data.len() && old(state).buffered < 16)
++    ensures result ==> state.buffered < 16
++    ensures result ==> state.buffered == (old(state).buffered as int + used as int) % 16
++    ensures state.r == old(state).r && state.pad == old(state).pad
++    ensures !result ==> state == old(state);
+
+ /// Compute the tag with the unpadded Poly1305 final-block rule.
+-pub fn finish(state: &Mac) -> [u8; 16];
++pub fn finish(state: &Mac) -> [u8; 16]
++    ensures state.buffered == 0 && state.h == [0u64; 5] ==> result == state.pad;
++
++const EMPTY: Mac = Mac {
++    r: [0u64; 5], h: [0u64; 5], pad: [0u8; 16], tail: [0u8; 16], buffered: 0,
++};
++const ONE_BYTE: Mac = Mac {
++    r: [0u64; 5], h: [0u64; 5], pad: [0u8; 16], tail: [0u8; 16], buffered: 1,
++};
++example new([0u8; 32]) == EMPTY;
++example new([0u8; 32]) != ONE_BYTE;
++example update(EMPTY => ONE_BYTE, [0u8], 1) == true;
++example update(ONE_BYTE => ONE_BYTE, b"abc", 4) != true;
++
++// With no buffered bytes and a zero accumulator the final tag is the pad.
++const PADDED: Mac = Mac {
++    r: [0u64; 5], h: [0u64; 5], pad: [193u8; 16], tail: [0u8; 16], buffered: 0,
++};
++example finish(PADDED) == [193u8; 16];
++example finish(PADDED) != [0u8; 16];

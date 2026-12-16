@@ -1,0 +1,84 @@
+import DeltaLedger
+
+/-!
+The fallback checks full-width counters and all five wide sums.
+A helper can return some none for overflow. An outer none is a
+projection fault, including in an eager call after another overflow.
+-/
+namespace NiuePay.Batch.DeltaChecked
+set_option maxRecDepth 8192
+set_option maxHeartbeats 4000000
+
+private def matchWide (checked : Option (Option (Word × Word)))
+    (refuse : Option (Totals × Nat)) (write : Word × Word → Option (Totals × Nat)) :
+    Option (Totals × Nat) :=
+  match checked with
+  | none => none
+  | some none => refuse
+  | some (some pair) => write pair
+
+def payAdd (hi lo v : Word) : Option (Option (Word × Word)) :=
+  @ADD@
+
+def rowCore (t : Totals) (r : Row) : Option (Totals × Nat) :=
+  @ROW@
+
+private theorem wraps (x y : Word) :
+    (x + y).toNat < x.toNat ↔ ¬ x.toNat + y.toNat < 2^64 := by
+  rw [BitVec.toNat_add]
+  omega
+
+private theorem bump (hi : Word) : hi.toNat + (1 : Word).toNat < 2^64 ↔ hi ≠ top := by
+  rw [ne_eq, BitVec.toNat_eq]
+  change hi.toNat + 1 < 2^64 ↔ ¬hi.toNat = 18446744073709551615
+  omega
+
+theorem addEq (hi lo v : Word) :
+    payAdd hi lo v = some (if fits hi lo v then some (upper hi lo v, v + lo) else none) := by
+  simp only [payAdd, wraps hi 1, bump, wraps lo v]
+  by_cases fit : lo.toNat + v.toNat < 2^64
+  · simp [fits, upper, fit, BitVec.add_comm lo v]
+  · by_cases full : hi = top <;> simp [fits, upper, fit, full, BitVec.add_comm lo v]
+
+private theorem check (hi lo v : Word) (bad : Option (Totals × Nat))
+    (k : Word × Word → Option (Totals × Nat)) :
+    matchWide (some (if fits hi lo v then some (upper hi lo v, v + lo) else none)) bad k =
+    if fits hi lo v then k (upper hi lo v, v + lo) else bad := by
+  split <;> rfl
+
+@CONSERVATION@
+
+private theorem within (w : Word) : w ≤ top :=
+  BitVec.le_def.mpr (Nat.le_of_lt_succ w.isLt)
+
+private theorem bound (x y : Word) :
+    x ≤ top - y ↔ x.toNat + y.toNat < 2^64 := by
+  rw [BitVec.le_def, BitVec.toNat_sub_of_le (within y)]
+  change x.toNat ≤ 18446744073709551615 - y.toNat ↔ _
+  omega
+
+private theorem choose {α : Type} {p : Prop} [Decidable p] {a b z : Option α}
+    (yes : p → a = z) (no : ¬p → b = z) : (if p then a else b) = z := by
+  split <;> solve | apply yes; assumption | apply no; assumption
+
+theorem rowEq (t : Totals) (r : Row) : rowCore t r = some (step t r) := by
+  cases t
+  unfold rowCore
+  rw [conservation]
+  simp only [addEq, Option.bind_some, check, within, bound, bump, if_true, ite_not,
+    BitVec.add_comm r.c r.w, show r.s = r.c ↔ r.c = r.s from eq_comm,
+    show r.k.toNat = 0 ↔ r.k = 0 from (BitVec.toNat_eq (x := r.k) (y := 0)).symm,
+    show r.k.toNat = 1 ↔ r.k = 1 from (BitVec.toNat_eq (x := r.k) (y := 1)).symm]
+  repeat' (apply choose <;> intro)
+  all_goals
+    first
+    | contradiction
+    | simp only [step, maintenanceFlags, paymentFlags, maintenance, payment, *,
+        ne_eq, not_true_eq_false, not_false_eq_true, and_true, true_and, and_false,
+        false_and, if_true, if_false, eq_self, BitVec.reduceEq] <;> try rfl
+  all_goals simp_all [show r.s.toNat < 18446744073709551616 from r.s.isLt]
+
+#print axioms addEq
+#print axioms rowEq
+end NiuePay.Batch.DeltaChecked
+

@@ -41,7 +41,7 @@ theorem conflict_sound (a b : SignedRow) (good : conflict a b = true)
       simp only [value, List.headD_cons, List.tail_cons, neg_dot] at ha hb
       omega
 
-def direct (e : Expected) (ws : Weights) : Cert := ⟨e,.direct,[],[],[],[ws]⟩
+def direct (e : Expected) (ws : Weights) : Cert := ⟨e,.direct,[],[],[],[ws],false⟩
 
 /-- The caller supplies the observed single matrix. All multipliers, their
 order, and the released identity come from the canonical input bytes. -/

@@ -1,0 +1,394 @@
+diff --git a/src/chain_id.mkt b/src/chain_id.mkt
+index 7dacf31..a1f01ca 100644
+--- a/src/chain_id.mkt
++++ b/src/chain_id.mkt
+@@ -1,49 +1,103 @@
+-use payload::Layout;
++fn accepted(data: &[u8], start: usize, end: usize) -> bool
++    ensures result == valid_label(data, start as int, end as int)
++    ensures result ==> start < end && end <= data.len() && end - start <= 128
++{
++    chain_label::valid(&data, start, end)
++}
+
++// The label bound leaves just three pairs of minimal compact widths.
+ pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Label> {
+-    // A 128-byte label has two two-byte compact prefixes.
+-    if end > data.len() || start >= end || end - start > 132 {
++    if end > data.len() || start >= end || end - start < 3 {
+         return None;
+     }
+-    let field = match payload::read_field(&data, start, end, Layout::Compact) {
+-        Some(v) => v,
+-        None => {
++    let used = end - start;
++    if used <= 128 {
++        if data[start] != (used - 1) as u8 || data[start + 1] != (used - 2) as u8 {
+             return None;
+         }
+-    };
+-    if field.end != end {
+-        return None;
++        if !accepted(&data, start + 2, end) {
++            return None;
++        }
++        return Some(Label { start: start + 2, end: end });
+     }
+-    let text = match payload::read_string(&data, field.start, end, Layout::Compact) {
+-        Some(v) => v,
+-        None => {
++    if used == 130 {
++        if data[start] != 128 || data[start + 1] != 1 || data[start + 2] != 127 {
+             return None;
+         }
+-    };
+-    if text.end != end || !chain_label::valid(&data, text.start, text.end) {
++        if !accepted(&data, start + 3, end) {
++            return None;
++        }
++        return Some(Label { start: start + 3, end: end });
++    }
++    if used != 132 || data[start] != 130 || data[start + 1] != 1
++        || data[start + 2] != 128 || data[start + 3] != 1 {
++        return None;
++    }
++    if !accepted(&data, start + 4, end) {
+         return None;
+     }
+-    Some(Label { start: text.start, end: text.end })
++    Some(Label { start: start + 4, end: end })
++}
++
++fn header_width(n: usize) -> usize
++    ensures 2 <= result <= 4
++    ensures n < 127 ==> result == 2
++    ensures n == 127 ==> result == 3
++    ensures n > 127 ==> result == 4
++{
++    if n < 127 { 2usize } else if n == 127 { 3usize } else { 4usize }
++}
++
++// A compact length gains a second byte at 128. The outer length
++// includes the inner prefix, so its transition occurs one byte earlier.
++fn write_prefix(out: &mut [u8], at: usize, n: usize, width: usize)
++    requires 1 <= n <= 128 && at + width + n <= out.len()
++    requires 2 <= width <= 4
++    requires n < 127 ==> width == 2
++    requires n == 127 ==> width == 3
++    requires n > 127 ==> width == 4
++    ensures payload::wrote(old(out), out, at as int, at + width)
++    ensures record(out, at as int, at + width, at + width + n)
++{
++    if n < 127 {
++        out[at] = (n + 1) as u8;
++        out[at + 1] = n as u8;
++        return;
++    }
++    if n == 127 {
++        out[at] = 128;
++        out[at + 1] = 1;
++        out[at + 2] = 127;
++        return;
++    }
++    out[at] = 130;
++    out[at + 1] = 1;
++    out[at + 2] = 128;
++    out[at + 3] = 1;
+ }
+
+ pub fn encode(out: &mut [u8], at: usize, label: &[u8]) -> Option<usize> {
+-    if !chain_label::valid(&label, 0, label.len()) {
++    if !accepted(&label, 0, label.len()) {
+         return None;
+     }
+-    let inner = label.len() + payload::length_size(Layout::Compact, label.len() as u64);
+-    let size = inner + payload::length_size(Layout::Compact, inner as u64);
+-    if at > out.len() || out.len() - at < size {
++    let n = label.len();
++    let width = header_width(n);
++    if at > out.len() || out.len() - at < n + width {
+         return None;
+     }
+-    let raw_next = payload::write_length(&mut out, at, Layout::Compact, inner as u64);
+-    let next = match raw_next {
+-        Some(v) => v,
+-        None => {
+-            return None;
+-        }
+-    };
+-    let finish = payload::write_string(&mut out, next, Layout::Compact, &label);
+-    finish
++    let text = at + width;
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        invariant payload::wrote(old(out), out, at as int, text + n)
++        invariant forall |j in 0..i| out[text + j] == label[j]
++        decreases n - i
++    {
++        out[text + i] = label[i];
++        i += 1;
++    }
++    write_prefix(&mut out, at, n, width);
++    Some(text + n)
+ }
+
+ #[test]
+diff --git a/src/chain_id.spec.mkt b/src/chain_id.spec.mkt
+index b24d230..0fb7590 100644
+--- a/src/chain_id.spec.mkt
++++ b/src/chain_id.spec.mkt
+@@ -5,24 +5,65 @@ pub struct Label {
+     pub end: usize,
+ }
+
++// Expand the two minimal LEB128 lengths over the bounded label domain.
++// Lengths 1..126 use one byte for each prefix. At 127 the outer value is
++// 128 (0x80 0x01). At 128 the two values are 130 and 128.
+ spec fn record(data: Seq<u8>, at: int, text: int, end: int) -> bool {
+-    let inner = text - (if end - text == 128 { 2 } else { 1 });
+-    0 <= at < inner < text < end <= data.len()
+-        && end - text <= 128
+-        && payload::prefix(data, at, inner, true, end - inner)
+-        && payload::prefix(data, inner, text, true, end - text)
++    let n = end - text;
++    0 <= at < text < end <= data.len()
++        && n <= 128
++        && (if n < 127 {
++            text == at + 2 && data[at] == n + 1 && data[at + 1] == n
++        } else if n == 127 {
++            text == at + 3 && data[at] == 128 && data[at + 1] == 1 && data[at + 2] == 127
++        } else {
++            text == at + 4 && data[at] == 130 && data[at + 1] == 1
++                && data[at + 2] == 128 && data[at + 3] == 1
++        })
++}
++
++// The compact prefixes count the label bytes, excluding themselves.
++spec fn width(n: int) -> int {
++    if n < 127 { 2 } else if n == 127 { 3 } else { 4 }
++}
++
++spec fn label_byte(c: u8, inside: bool) -> bool {
++    48 <= c <= 57 || 65 <= c <= 90 || 97 <= c <= 122
++        || (inside && (c == 46 || c == 95 || c == 58 || c == 45))
++}
++
++spec fn valid_label(data: Seq<u8>, start: int, end: int) -> bool {
++    0 <= start < end <= data.len() && end - start <= 128
++        && forall |i in start..end| label_byte(data[i], start < i && i + 1 < end)
+ }
+
+ /// Decode exactly one compact ChainId in data[start..end].
+ pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Label>
++    ensures end > data.len() || end - start < 3 ==> result == None
++    ensures 3 <= end - start <= 128 && end <= data.len()
++        && (data[start] != end - start - 1 || data[start + 1] != end - start - 2) ==> result == None
++    ensures 3 <= end - start <= 128 && result != None ==> result == Some(Label { start: (start + 2) as% usize, end: end })
++    ensures 3 <= end - start <= 128 && end <= data.len()
++        && data[start] == end - start - 1 && data[start + 1] == end - start - 2 ==>
++        (result != None) == valid_label(data, start + 2, end as int)
++    ensures end - start == 130 && result != None ==> result == Some(Label { start: (start + 3) as% usize, end: end })
++    ensures end - start == 130 && end <= data.len()
++        && data[start] == 128 && data[start + 1] == 1 && data[start + 2] == 127 ==>
++        (result != None) == valid_label(data, start + 3, end as int)
++    ensures end - start == 132 && result != None ==> result == Some(Label { start: (start + 4) as% usize, end: end })
++    ensures end - start == 132 && end <= data.len()
++        && data[start] == 130 && data[start + 1] == 1 && data[start + 2] == 128 && data[start + 3] == 1 ==>
++        (result != None) == valid_label(data, start + 4, end as int)
+     ensures match result {
+-        Some(s) => s.end == end && record(data, start as int, s.start as int, end as int),
++        Some(s) => s.end == end && valid_label(data, s.start as int, end as int) && record(data, start as int, s.start as int, end as int),
+         None => true,
+     };
+
+ /// Encode an exact ASCII chain label and return the exclusive end.
+ /// Invalid labels or insufficient space leave the destination unchanged.
+ pub fn encode(out: &mut [u8], at: usize, label: &[u8]) -> Option<usize>
++    ensures (result != None) == (valid_label(label, 0, label.len()) && at + width(label.len()) + label.len() <= out.len())
++    ensures result != None ==> result == Some((at + width(label.len()) + label.len()) as% usize)
+     ensures match result {
+         Some(n) => payload::wrote(old(out), out, at as int, n as int)
+             && n >= label.len()
+diff --git a/src/peer_id.mkt b/src/peer_id.mkt
+index 4ea0a85..56d65f3 100644
+--- a/src/peer_id.mkt
++++ b/src/peer_id.mkt
+@@ -1,7 +1,9 @@
+ use payload::Layout;
+
+ // Decode the tagged compact byte sequence shared by a PeerId and a single account controller.
+-fn read_key(data: &[u8], start: usize, end: usize, tag: u8, key: &mut [u8]) -> bool {
++fn read_key(data: &[u8], start: usize, end: usize, tag: u8, key: &mut [u8]) -> bool
++    ensures result ==> end == start + 11 + 2 * key.len() && end <= data.len()
++{
+     if (key.len() != 32 && key.len() != 33 && key.len() != 48)
+         || end > data.len()
+         || start > end
+@@ -41,10 +43,51 @@ fn read_key(data: &[u8], start: usize, end: usize, tag: u8, key: &mut [u8]) -> b
+     finish == Some(end)
+ }
+
+-pub fn ed25519_key(data: &[u8], start: usize, end: usize) -> Option<[u8; 32]> {
++fn read_pairs(data: &[u8], start: usize) -> Option<[u8; 32]>
++    requires start + 75 <= data.len()
++    ensures match result {
++        Some(key) => forall |k in 0..32| data[start + 11 + 2 * k] == 1
++            && data[start + 12 + 2 * k] == key[k],
++        None => true,
++    }
++{
+     let mut key = [0u8; 32];
+-    let ok = read_key(&data, start, end, 0, &mut key);
+-    if ok { Some(key) } else { None }
++    let mut i: usize = 0;
++    while i < 32
++        invariant i <= 32
++        invariant forall |k in 0..i| data[start + 11 + 2 * k] == 1
++        invariant forall |k in 0..i| data[start + 12 + 2 * k] == key[k]
++        decreases 32 - i
++    {
++        if data[start + 11 + 2 * i] != 1 {
++            return None;
++        }
++        key[i] = data[start + 12 + 2 * i];
++        i += 1;
++    }
++    Some(key)
++}
++
++pub fn ed25519_key(data: &[u8], start: usize, end: usize) -> Option<[u8; 32]> {
++    // One compact field containing a fixed count, a framed tag and 32 framed bytes.
++    if start > end || end > data.len() || end - start != 75 {
++        return None;
++    }
++    if data[start] != 74 || data[start + 1] != 33 || data[start + 9] != 1 || data[start + 10] != 0 {
++        return None;
++    }
++    let mut j: usize = 2;
++    while j < 9
++        invariant 2 <= j <= 9
++        invariant forall |k in 2..j| data[start + k] == 0
++        decreases 9 - j
++    {
++        if data[start + j] != 0 {
++            return None;
++        }
++        j += 1;
++    }
++    read_pairs(&data, start)
+ }
+
+ pub fn secp256k1_key(data: &[u8], start: usize, end: usize) -> Option<[u8; 33]> {
+@@ -78,30 +121,37 @@ pub fn write_ed25519(out: &mut [u8], at: usize, key: &[u8; 32]) -> Option<usize>
+     if at > out.len() || out.len() - at < 75 {
+         return None;
+     }
+-    let raw_field = payload::write_length(&mut out, at, Layout::Compact, 74);
+-    let field = match raw_field {
+-        Some(v) => v,
+-        None => {
+-            return None;
+-        }
+-    };
+-    let raw_count = payload::write_count(&mut out, field, Layout::Compact, 33);
+-    let count = match raw_count {
+-        Some(v) => v,
+-        None => {
+-            return None;
+-        }
+-    };
+-    let algorithm = [0u8; 1];
+-    let raw_next = payload::write_array(&mut out, count, Layout::Compact, &algorithm);
+-    let next = match raw_next {
+-        Some(v) => v,
+-        None => {
+-            return None;
+-        }
+-    };
+-    let finish = payload::write_array(&mut out, next, Layout::Compact, &key);
+-    finish
++    out[at] = 74;
++    out[at + 1] = 33;
++    let mut j: usize = 2;
++    while j < 9
++        invariant 2 <= j <= 9
++        invariant out[at] == 74 && out[at + 1] == 33
++        invariant forall |k in 2..j| out[at + k] == 0
++        invariant payload::wrote(old(out), out, at as int, at + 75)
++        decreases 9 - j
++    {
++        out[at + j] = 0;
++        j += 1;
++    }
++    out[at + 9] = 1;
++    out[at + 10] = 0;
++    let mut i: usize = 0;
++    while i < 32
++        invariant i <= 32
++        invariant out[at] == 74 && out[at + 1] == 33
++        invariant forall |k in 2..9| out[at + k] == 0
++        invariant out[at + 9] == 1 && out[at + 10] == 0
++        invariant forall |k in 0..i| out[at + 11 + 2 * k] == 1
++        invariant forall |k in 0..i| out[at + 12 + 2 * k] == key[k]
++        invariant payload::wrote(old(out), out, at as int, at + 75)
++        decreases 32 - i
++    {
++        out[at + 11 + 2 * i] = 1;
++        out[at + 12 + 2 * i] = key[i];
++        i += 1;
++    }
++    Some(at + 75)
+ }
+
+ #[test]
+diff --git a/src/peer_id.spec.mkt b/src/peer_id.spec.mkt
+index 5bd1f44..a029f01 100644
+--- a/src/peer_id.spec.mkt
++++ b/src/peer_id.spec.mkt
+@@ -34,7 +34,43 @@ example write_ed25519([7u8; 74] => [7u8; 74], 0, [0u8; 32]) == None;
+ example write_ed25519([7u8; 74] => [7u8; 74], 0, [0u8; 32]) != Some(75);
+
+ /// Extract a structurally canonical compressed secp256k1 key. The caller verifies the curve point.
+-pub fn secp256k1_key(data: &[u8], start: usize, end: usize) -> Option<[u8; 33]>;
++pub fn secp256k1_key(data: &[u8], start: usize, end: usize) -> Option<[u8; 33]>
++    ensures match result {
++        Some(v) => end == start + 77 && end <= data.len(),
++        None => true,
++    };
+
+ /// Extract a tagged compact BLS-normal PeerId. The caller verifies the point and its possession.
+-pub fn bls_normal_key(data: &[u8], start: usize, end: usize) -> Option<[u8; 48]>;
++pub fn bls_normal_key(data: &[u8], start: usize, end: usize) -> Option<[u8; 48]>
++    ensures match result {
++        Some(v) => end == start + 107 && end <= data.len(),
++        None => true,
++    };
++
++const SECP_ID: [u8; 77] = [
++    76, 34, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1,
++    2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
++    2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
++    2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
++    2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
++    2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
++    2, 1, 2, 1, 2,
++];
++
++example secp256k1_key(SECP_ID, 0, 77) == Some([2u8; 33]);
++example secp256k1_key(SECP_ID, 0, 76) != Some([2u8; 33]);
++
++const BLS_ID: [u8; 107] = [
++    106, 49, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1,
++    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
++    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
++    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
++    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
++    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
++    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
++    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
++    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
++];
++
++example bls_normal_key(BLS_ID, 0, 107) == Some([0u8; 48]);
++example bls_normal_key(BLS_ID, 0, 106) != Some([0u8; 48]);

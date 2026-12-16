@@ -19,8 +19,10 @@ def digest(kind: str, data: bytes) -> str:
 def bind(name, count, arch, image, raw, verdict):
     """Require the exact inputs of the Windows release gate, including its verdict."""
     artifact = digest("artifact", image)
-    if verdict != dict(schema="makoto.kamotsu.message.v0", kind="verify", outcome="accepted",
-                       policy=STRICT, ofuda=digest("ofuda", raw), artifact=artifact):
+    # Require the JSON boolean even though Python compares 0 equal to False.
+    if (verdict != dict(schema="makoto.kamotsu.message.v0", kind="verify", outcome="accepted",
+                        reviewed=False, policy=STRICT, ofuda=digest("ofuda", raw), artifact=artifact)
+            or verdict["reviewed"] is not False):
         raise ValueError("Windows verification record does not match the Ofuda and executable")
     receipt = json.loads(raw)
     codegen = receipt["codegen"]

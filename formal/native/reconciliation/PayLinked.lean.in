@@ -1,0 +1,71 @@
+import CarryLinked
+
+namespace NiuePay.Batch
+set_option maxRecDepth 8192
+set_option linter.unusedSimpArgs false
+
+def payStart (n : Lengths) (t : Totals) : Exit Totals :=
+  @ENTRY@
+
+def payAdvance (n : Lengths) (i : Word) (t : Totals) (r : Row) : Exit Totals :=
+  @ITERATION@
+
+-- The low three flag bits must be 100 for maintenance, and the low four
+-- must be 1011 for payment. Higher bits are ignored in either case.
+set_option maxHeartbeats 4000000 in
+private theorem maintenanceBits :
+    ∀ f : BitVec 8, maintenanceFlags f ↔ f &&& 7 = 4 := by decide +kernel
+
+set_option maxHeartbeats 4000000 in
+private theorem paymentBits :
+    ∀ f : BitVec 8, paymentFlags f ↔ f &&& 15 = 11 := by decide +kernel
+
+private theorem branch {p : Prop} [Decidable p] {a b z : Exit Totals}
+    (yes : p → a = z) (no : ¬p → b = z) : (if p then a else b) = z := by
+  split <;> solve | apply yes; assumption | apply no; assumption
+
+theorem payStartEq (n : Lengths) (t : Totals) : payStart n t = start n t := by rfl
+
+-- A waived payment and an unknown kind still have to test conservation
+-- before returning their usual error codes. On an unwaived payment, the
+-- first test s = c permits both the assessment and the credit to use s.
+set_option maxHeartbeats 8000000 in
+theorem payAdvanceEq (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    payAdvance n i t r = advance n i t r := by
+  rw [iterationCorrect]
+  cases t
+  unfold payAdvance
+  simp only [fullTest, highFits, show n.kind = i + 1 ↔ i + 1 = n.kind from eq_comm]
+  by_cases pay : r.k = 1
+  · by_cases waived : r.w = 0
+    · have room : r.c.toNat + r.w.toNat < 2^64 := by rw [waived]; exact r.c.isLt
+      by_cases fee : r.s = r.c
+      · simp only [referenceIteration, step, pay, waived, room, fee, paymentBits, if_true,
+          eq_self, BitVec.reduceEq, BitVec.zero_add, and_true, true_and, if_false, BitVec.toNat_zero,
+          Nat.add_zero, r.c.isLt]
+        repeat' (apply branch <;> intro)
+        all_goals simp -failIfUnchanged only [payment, upper, *, ne_eq, not_true_eq_false,
+          not_false_eq_true, or_true, true_or, false_or, or_false, and_true, true_and,
+          and_false, false_and, if_true, if_false, eq_self] <;> simp_all
+      · have bad := Ne.symm fee
+        simp [pay, waived, fee, referenceIteration, step, bad]
+    · by_cases room : r.c.toNat + r.w.toNat < 2^64 <;>
+        by_cases fee : r.w + r.c = r.s <;>
+          simp only [pay, waived, room, fee, referenceIteration, step, if_true, if_false] <;> simp
+  · by_cases kind : r.k = 0
+    · by_cases room : r.c.toNat + r.w.toNat < 2^64
+      · by_cases fee : r.w + r.c = r.s
+        · simp only [referenceIteration, step, pay, kind, room, fee, maintenanceBits,
+            if_true, eq_self, BitVec.reduceEq, and_true, true_and, if_false]
+          repeat' (apply branch <;> intro)
+          all_goals simp -failIfUnchanged only [maintenance, upper, *, ne_eq, not_true_eq_false,
+            not_false_eq_true, or_true, true_or, false_or, or_false, and_true, true_and,
+            and_false, false_and, if_true, if_false, eq_self] <;> simp_all
+        · simp only [pay, kind, room, fee, referenceIteration, step, if_true, if_false] <;> simp
+      · simp [pay, kind, room, referenceIteration, step]
+    · by_cases room : r.c.toNat + r.w.toNat < 2^64 <;>
+        by_cases fee : r.w + r.c = r.s <;>
+          simp only [pay, kind, room, fee, referenceIteration, step, if_true, if_false] <;> simp
+
+#print axioms payAdvanceEq
+end NiuePay.Batch

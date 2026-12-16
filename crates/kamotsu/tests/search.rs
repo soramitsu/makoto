@@ -85,6 +85,37 @@ fn search_check_fmt_lint_and_test() {
 }
 
 #[test]
+fn examples_report_contract_admission_separately_from_execution() {
+    let d = Dir::new("search-observations");
+    let pkg = d.path();
+    copy_package(&package(), pkg);
+    let path = pkg.join("src/search.spec.mkt");
+    let mut spec = std::fs::read_to_string(&path).unwrap();
+    // Any matching index is admitted. This implementation finds the middle one.
+    spec.push_str("\nexample binary_search([2, 2, 2], 2) admits Some(0);\n");
+    spec.push_str("example binary_search([2, 2, 2], 2) forbids Some(3);\n");
+    std::fs::write(path, spec).unwrap();
+    let r = kamotsu_without_lean(pkg, &["test"]);
+    assert_eq!(r.code, 0, "{}", r.summary());
+    let rows: Vec<_> = r.messages.iter().filter(|m| m["kind"] == "example").collect();
+    assert_eq!(rows.len(), 7);
+    assert!(rows.iter().all(|m| m["passed"] == true));
+    assert_eq!(rows[0]["contract"], "admits"); // legacy ==
+    assert_eq!(rows[0]["stated_outcome_matches"], true);
+    assert_eq!(rows[3]["contract"], "forbids"); // legacy !=
+    assert_eq!(rows[5]["contract"], "admits");
+    assert_eq!(rows[5]["stated_outcome_matches"], false);
+    assert_eq!(rows[5]["difference"], serde_json::json!({
+        "path": "result", "stated": "Some(0)", "observed": "Some(1)"
+    }));
+    assert_eq!(rows[6]["contract"], "forbids");
+    assert_eq!(rows[6].get("stated_outcome_matches"), Some(&serde_json::Value::Null));
+    assert!(r.messages.iter().any(|m| m["message"].as_str().is_some_and(|s| {
+        s.contains("Stated Some(0), observed Some(1)") && s.contains("#[test]")
+    })));
+}
+
+#[test]
 #[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
 fn search_check_test_build_release_and_verify() {
     require_lean_and_native_tools();
@@ -114,7 +145,7 @@ fn search_check_test_build_release_and_verify() {
     assert_eq!(native.stdout, run.stdout);
 
     // Release, then independent verification with the built-in strict policy.
-    let r = k(pkg, &["build", "--release"]);
+    let r = k(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
     let rel = pkg.join("target/release");
     assert!(rel.join(NAME).is_file() && rel.join(format!("{NAME}.ofuda")).is_file() && rel.join(format!("{NAME}.evidence")).is_dir());
@@ -139,14 +170,14 @@ fn search_check_test_build_release_and_verify() {
     // The committed lock is the one the release regenerates from these sources.
     assert_eq!(lock(&pkg.join("Kamotsu.lock")).entries(), lock(&package().join("Kamotsu.lock")).entries(), "examples/{NAME}/Kamotsu.lock is not current");
 
-    let v = k(pkg, &["verify", &format!("target/release/{NAME}.ofuda"), &format!("target/release/{NAME}")]);
+    let v = k(pkg, &["verify", "--unreviewed", &format!("target/release/{NAME}.ofuda"), &format!("target/release/{NAME}")]);
     assert_eq!(v.code, 0, "verify: {}", v.summary());
     assert_eq!(v.record("verify").expect("a verify record")["outcome"], "accepted");
 
     // Reproducibility: an unchanged package rebuilt under --locked gives byte-identical Core,
     // goal list and executable, and verifies again.
     let (exe1, ofuda1) = release_files(pkg);
-    let r = k(pkg, &["build", "--release", "--locked"]);
+    let r = k(pkg, &["build", "--release", "--unreviewed", "--locked"]);
     assert_eq!(r.code, 0, "second release (--locked): {}", r.summary());
     let (exe2, ofuda2) = release_files(pkg);
     assert_eq!(exe1, exe2, "the executable differs between two release builds");
@@ -154,7 +185,7 @@ fn search_check_test_build_release_and_verify() {
     assert_eq!(o1.core, o2.core);
     let goals = |o: &ofuda::Ofuda| o.obligations.iter().map(|x| (x.id.to_string(), x.goal)).collect::<Vec<_>>();
     assert_eq!(goals(&o1), goals(&o2));
-    let v = k(pkg, &["verify", &format!("target/release/{NAME}.ofuda"), &format!("target/release/{NAME}")]);
+    let v = k(pkg, &["verify", "--unreviewed", &format!("target/release/{NAME}.ofuda"), &format!("target/release/{NAME}")]);
     assert_eq!(v.code, 0, "verify after --locked: {}", v.summary());
     assert_eq!(v.record("verify").expect("a verify record")["outcome"], "accepted");
 }
@@ -175,7 +206,7 @@ fn a_search_that_keeps_lo_at_mid_is_refused_for_termination() {
     let r = kamotsu_without_lean(pkg, &["check"]);
     assert_eq!(r.code, 1, "compiler must refuse the mutant: {}", r.summary());
     assert!(r.has_error("K0201"), "{}", r.summary());
-    let r = k(pkg, &["build", "--release"]);
+    let r = k(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 1, "{}", r.summary());
     assert!(r.has_error("K0301"), "{}", r.summary());
     assert_eq!(open_ids(&r), vec![OPEN.to_string()], "{}", r.summary());

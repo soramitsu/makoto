@@ -1,9 +1,12 @@
 //! Advisory native witness store. A lease covers one producer key, from lookup through
 //! checked publication. No package path, timestamp or cached verdict enters a proof.
+mod content;
+
+pub(crate) use content::Keys;
 use crate::native_proof;
 use crate::prove::{Generated, Outcome};
 use crate::report::Reporter;
-use makoto_base::{digest, to_canonical, Digest, DigestKind};
+use makoto_base::Digest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -40,6 +43,14 @@ pub(crate) struct WitnessUse {
 pub(crate) struct WitnessRun {
     pub directory: Option<PathBuf>,
     pub goals: BTreeMap<String, WitnessUse>,
+    /// The native profile the goals were searched under (A3 §5: version 4 for rules
+    /// version 2).
+    #[serde(default = "default_profile")]
+    pub profile: String,
+}
+
+fn default_profile() -> String {
+    native_proof::PROFILE.into()
 }
 
 impl WitnessRun {
@@ -63,7 +74,7 @@ impl WitnessRun {
         reporter.record(
             "witness-cache",
             json!({
-                "package": package, "profile": native_proof::PROFILE,
+                "package": package, "profile": self.profile,
                 "searches": searches, "replays": replays, "cache_hits": cache_hits,
                 "rejected": rejected, "bytes_read": bytes_read, "bytes_written": bytes_written,
             }),
@@ -105,7 +116,7 @@ pub(crate) fn default_root_setting() -> (Option<PathBuf>, &'static str) {
 
 /// The witness store below a cache root, without creating it.
 pub(crate) fn store_path(root: &Path) -> PathBuf {
-    root.join("witnesses/v1")
+    root.join("witnesses/v2")
 }
 
 pub(crate) fn directory(root: &Path) -> PathBuf {
@@ -116,24 +127,6 @@ pub(crate) fn directory(root: &Path) -> PathBuf {
     fs::canonicalize(&dir)
         .or_else(|_| std::path::absolute(&dir))
         .unwrap_or(dir)
-}
-
-fn key(toolchain: Digest, base: Digest, id: &str, goal: Digest) -> Digest {
-    let fields = json!([
-        "makoto.witness-key.v1",
-        toolchain,
-        native_proof::PROFILE,
-        native_proof::PORTFOLIO,
-        base,
-        id,
-        goal
-    ]);
-    digest(
-        DigestKind::Tool,
-        to_canonical(&fields)
-            .expect("canonical witness key")
-            .as_bytes(),
-    )
 }
 
 /// The directory inode is the per-object lock. GC may unlink an idle directory, so a
@@ -258,14 +251,12 @@ fn same_directory(file: &File, path: &Path) -> io::Result<bool> {
 
 pub(crate) fn attempt(
     directory: Option<&Path>,
-    toolchain: Digest,
+    key: Digest,
     definitions: &ukehi::DefinitionBodies,
     g: &Generated,
     base: Digest,
     i: usize,
 ) -> (Outcome, WitnessUse) {
-    let goal = &g.bundle.goal_names[i];
-    let key = key(toolchain, base, &goal.id, goal.digest);
     let slot = directory.and_then(|dir| Slot::acquire(dir, key).ok());
     let mut used = WitnessUse {
         key,
@@ -285,7 +276,7 @@ pub(crate) fn attempt(
             Ok(bytes) => {
                 used.bytes_read = bytes.len();
                 used.replays += 1;
-                let mut outcome = native_proof::replay(definitions, g, base, i, &bytes);
+                let mut outcome = native_proof::replay_cached(definitions, g, base, i, &bytes);
                 match &mut outcome {
                     Outcome::Accepted { cached, .. } => {
                         *cached = true;
@@ -420,18 +411,6 @@ fn try_lease(path: &Path) -> Option<Slot> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn candidate_key_binds_toolchain_base_goal_and_obligation() {
-        let first = Digest([1; 32]);
-        let other = Digest([2; 32]);
-        let original = key(first, first, "a", first);
-        assert_eq!(original, key(first, first, "a", first));
-        assert_ne!(original, key(other, first, "a", first));
-        assert_ne!(original, key(first, other, "a", first));
-        assert_ne!(original, key(first, first, "b", first));
-        assert_ne!(original, key(first, first, "a", other));
-    }
 
     #[test]
     fn concurrent_producers_publish_once_and_active_leases_survive_trim() {

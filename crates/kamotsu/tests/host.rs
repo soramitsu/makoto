@@ -134,18 +134,18 @@ fn a_release_with_scratch_loans_certifies_its_workspace_condition() {
     require_native_tools();
     let dir = package(FRESH_SCRATCH);
     let k = |args: &[&str]| kamotsu_without_lean(dir.path(), args);
-    let release = k(&["build", "--release", "--native-proofs"]);
+    let release = k(&["build", "--release", "--unreviewed", "--native-proofs"]);
     assert_eq!(release.code, 0, "{}", release.summary());
     let executable = dir.path().join("target/release/host");
     assert!(Command::new(executable).status().unwrap().success());
     let path = "target/release/host.ofuda";
     let mut certificate: serde_json::Value = serde_json::from_slice(&fs::read(dir.path().join(path)).unwrap()).unwrap();
     assert!(certificate["environment"].as_array().unwrap().iter().any(|e| e == "E-WORKSPACE"));
-    let verified = k(&["verify", path, "target/release/host"]);
+    let verified = k(&["verify", "--unreviewed", path, "target/release/host"]);
     assert_eq!(verified.code, 0, "{}", verified.summary());
     certificate["environment"].as_array_mut().unwrap().retain(|e| e != "E-WORKSPACE");
     fs::write(dir.path().join(path), makoto_base::to_canonical(&certificate).unwrap()).unwrap();
-    let refused = k(&["verify", path, "target/release/host"]);
+    let refused = k(&["verify", "--unreviewed", path, "target/release/host"]);
     assert!(refused.messages_of("O0701").iter().any(|m| m.contains("environment")), "{}", refused.summary());
 }
 
@@ -196,10 +196,10 @@ fn byte_wipe_proves_each_store_and_returns_zero() {
 fn a_byte_wipe_release_runs_and_verifies() {
     require_native_tools();
     let dir = package(BYTE_WIPE);
-    let release = kamotsu(dir.path(), &["build", "--release", "--native-proofs"]);
+    let release = kamotsu(dir.path(), &["build", "--release", "--unreviewed", "--native-proofs"]);
     assert_eq!(release.code, 0, "{}", release.summary());
     assert!(Command::new(dir.path().join("target/release/host")).status().unwrap().success());
-    let verify = kamotsu(dir.path(), &["verify", "target/release/host.ofuda", "target/release/host"]);
+    let verify = kamotsu(dir.path(), &["verify", "--unreviewed", "target/release/host.ofuda", "target/release/host"]);
     assert_eq!(verify.code, 0, "{}", verify.summary());
 }
 
@@ -318,7 +318,7 @@ fn io_effect_and_native_boundary() {
         "fn main() uses io { let n = os_unix_seconds(); }",
     )
     .unwrap();
-    for args in [&["check"][..], &["run"], &["build"], &["build", "--release"]] {
+    for args in [&["check"][..], &["run"], &["build"], &["build", "--release", "--unreviewed"]] {
         let result = kamotsu(dir.path(), args);
         assert_eq!(result.code, 1, "{args:?}: {}", result.summary());
         assert!(result.has_error("U0006"), "{args:?}: {}", result.summary());

@@ -1,0 +1,180 @@
+import RoomCore
+
+/-!
+The projected checked row evaluates the three maintenance additions
+before inspecting their results. An outer none denotes a Core fault,
+while some none means a legitimate arithmetic refusal. The fast path
+also tests conservation by subtraction. The proofs compare all inputs,
+including the behaviour outside the capacity precondition.
+-/
+namespace NiuePay.Batch
+set_option maxRecDepth 8192
+
+private def matchWide (checked : Option (Option (Word × Word)))
+    (refuse : Option (Totals × Nat)) (write : Word × Word → Option (Totals × Nat)) :
+    Option (Totals × Nat) :=
+  match checked with
+  | none => none
+  | some none => refuse
+  | some (some pair) => write pair
+
+def groupedRecord (t : Totals) (r : Row) : Option (Totals × Nat) :=
+  @ROW@
+
+set_option linter.unusedVariables false in
+def groupedRoomRecord (t : Totals) (r : Row) (remaining : Word) : Option (Totals × Nat) :=
+  @ROOM_RECORD@
+
+/-- Both checked computations accept exactly the mathematical conservation
+equation. They also agree on underflow, overflow and unequal amounts. -/
+private theorem conservation {α : Type} (s c w : Word) (refuse accept : Option α) :
+    (if ¬c ≤ s then refuse else if c ≤ s then
+       if ¬s - c = w then refuse else accept
+     else none) =
+    (if w ≤ top then
+       if ¬c ≤ top - w then refuse else if c.toNat + w.toNat < 2^64 then
+         if ¬c + w = s then refuse else accept
+       else none
+     else none) := by
+  have range : w ≤ top := BitVec.le_def.mpr (Nat.le_of_lt_succ w.isLt)
+  have bound : c ≤ top - w ↔ c.toNat + w.toNat < 2^64 := by
+    rw [BitVec.le_def, BitVec.toNat_sub_of_le range]
+    change c.toNat ≤ 18446744073709551615 - w.toNat ↔ _
+    omega
+  have sub (ok : c ≤ s) : s - c = w ↔ c.toNat + w.toNat = s.toNat := by
+    rw [← BitVec.toNat_inj, BitVec.toNat_sub_of_le ok]
+    have := BitVec.le_def.mp ok
+    omega
+  have add (ok : c.toNat + w.toNat < 2^64) : c + w = s ↔ c.toNat + w.toNat = s.toNat := by
+    rw [← BitVec.toNat_inj, BitVec.toNat_add, Nat.mod_eq_of_lt ok]
+  simp only [range, bound, if_true, ite_not]
+  by_cases small : c ≤ s
+  · rw [if_pos small, if_pos small]
+    by_cases fit : c.toNat + w.toNat < 2^64
+    · simp only [fit, if_true, sub small, add fit]
+    · have diff : c.toNat + w.toNat ≠ s.toNat := by omega
+      simp only [fit, if_false, sub small, diff]
+  · rw [if_neg small]
+    by_cases fit : c.toNat + w.toNat < 2^64
+    · have diff : c.toNat + w.toNat ≠ s.toNat := by
+        rw [BitVec.le_def] at small
+        omega
+      simp only [fit, if_true, add fit, diff, if_false]
+    · rw [if_neg fit]
+
+/-- Eager evaluation of a later add cannot mask the first refusal with
+an execution fault, even when all three additions overflow. -/
+private theorem total (h l v : Word) : ∃ result, payAdd h l v = some result := by
+  unfold payAdd
+  repeat' split
+  all_goals exact ⟨_, rfl⟩
+
+theorem groupedRecordEq : groupedRecord = payRecord := by
+  funext t r
+  unfold groupedRecord payRecord
+  rw [conservation]
+  obtain ⟨_, scheduled⟩ := total t.sh t.sl r.s
+  obtain ⟨_, collected⟩ := total t.ch t.cl r.c
+  obtain ⟨_, waived⟩ := total t.wh t.wl r.w
+  obtain ⟨_, count⟩ := total t.qh t.ql r.n
+  obtain ⟨_, fee⟩ := total t.ph t.pl r.c
+  rw [scheduled, collected, waived, count, fee]
+  rfl
+
+theorem groupedRoomRecordEq : groupedRoomRecord = roomCoreRecord := by
+  funext t r remaining
+  unfold groupedRoomRecord roomCoreRecord
+  rw [conservation]
+
+private def callRow (checked : Option (Totals × Nat))
+    (resume : Totals → Nat → Option (Exit Totals)) : Option (Exit Totals) :=
+  match checked with
+  | none => none
+  | some (next, code) => resume next code
+
+def groupedCoreEntry (n : Lengths) (t : Totals) : Option RoomDispatch :=
+  @ENTRY@
+
+set_option linter.unusedVariables false in
+def groupedCoreFast (n : Lengths) (i : Word) (caller t : Totals) (r : Row) :
+    Option (Exit Totals) :=
+  @FAST@
+
+set_option linter.unusedVariables false in
+def groupedCoreSlow (n : Lengths) (i : Word) (caller t : Totals) (r : Row) :
+    Option (Exit Totals) :=
+  @SLOW@
+
+theorem groupedCoreEntryEq : groupedCoreEntry = roomCoreEntry := rfl
+
+theorem groupedCoreFastEq : groupedCoreFast = roomCoreFast := by
+  funext n i caller t r
+  unfold groupedCoreFast
+  rw [groupedRoomRecordEq]
+  rfl
+
+theorem groupedCoreSlowEq : groupedCoreSlow = roomCoreSlow := by
+  funext n i caller t r
+  unfold groupedCoreSlow
+  rw [groupedRecordEq]
+  rfl
+
+private def phaseOf : RoomDispatch → RoomPhase
+  | .ret out => .returned out
+  | .more fast i t => .head fast i t
+
+private def embed (fast : Bool) : Phase Totals → RoomPhase
+  | .entry => .entry
+  | .head i t => .head fast i t
+  | .returned out => .returned out
+
+def groupedCoreMachine (n : Lengths) (caller : Totals) (rows : List Row) :
+    Machine Totals RoomPhase where
+  next
+    | .entry => (groupedCoreEntry n caller).map phaseOf
+    | .head fast i t => rows[i.toNat]?.bind fun r =>
+      ((if fast then groupedCoreFast else groupedCoreSlow) n i caller t r).map
+        fun e => embed fast e.phase
+    | .returned _ => none
+  head h i t := ∃ fast, h = .head fast i t
+  observe
+    | .returned out => some out
+    | _ => none
+
+/-- The state machines coincide at every phase. This also accounts for
+failed guards, faults and unreachable heads. -/
+theorem groupedCoreMachineEq : groupedCoreMachine = roomCoreMachine := by
+  funext n caller rows
+  unfold groupedCoreMachine
+  simp only [groupedCoreEntryEq, groupedCoreFastEq, groupedCoreSlowEq]
+  rfl
+
+/-- Outcomes include empty or malformed inputs and the first rejected row.
+As in the previous Core projection, a valid shape must supply all rows. -/
+theorem groupedCoreBatch (n : Lengths) (caller : Totals) (rows : List Row)
+    (size : n.valid → rows.length = n.kind.toNat) :
+    ∃ out, ((¬n.valid ∧ out = ⟨caller, 0, 7⟩) ∨ (n.valid ∧ Exact step caller rows out)) ∧
+      (groupedCoreMachine n caller rows).returns .entry out ∧
+      (roomMachine n caller rows).returns .entry out ∧
+      (roomLoop step n caller rows).returns .entry out ∧
+      ∀ other, (groupedCoreMachine n caller rows).returns .entry other ∨
+        (roomMachine n caller rows).returns .entry other ∨
+        (roomLoop step n caller rows).returns .entry other → out = other := by
+  rw [groupedCoreMachineEq]
+  exact roomCoreBatch n caller rows size
+
+namespace Controls
+private def emptyTotals : Totals := ⟨0,0,0,0,0,0,0,0,0,0,0,0⟩
+private def exampleRow : Row := ⟨0,3,1,2,0,0,0,4⟩
+
+private def observed (x : Option (Totals × Nat)) :=
+  x.map fun p => (p.1.sl, p.1.cl, p.1.wl, p.2)
+
+@CONTROLS@
+end Controls
+
+#print axioms groupedRecordEq
+#print axioms groupedRoomRecordEq
+#print axioms groupedCoreMachineEq
+#print axioms groupedCoreBatch
+end NiuePay.Batch

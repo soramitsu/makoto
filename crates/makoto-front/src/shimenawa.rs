@@ -23,9 +23,19 @@ fn join(a: Option<Init>, b: Option<Init>) -> Option<Init> {
     }
 }
 
+/// [0.2] The states that leave an enclosing `While` by `break` and that reach its head by
+/// `continue`.
+#[derive(Default)]
+struct LoopFrame {
+    breaks: Option<Init>,
+    continues: Option<Init>,
+}
+
 struct Checker<'f> {
     f: &'f Func,
     quiet: u32,
+    /// [0.2] Enclosing loops, innermost last.
+    loops: Vec<LoopFrame>,
     reported: BTreeSet<(u32, Span)>,
     diags: Diagnostics,
 }
@@ -45,7 +55,9 @@ pub(crate) fn children(e: &Spec) -> Vec<&Spec> {
         | SpecKind::IntMax(_)
         | SpecKind::SeqEmpty
         | SpecKind::None
-        | SpecKind::Variant(..) => {}
+        | SpecKind::MapEmpty
+        | SpecKind::SetEmpty => {}
+        SpecKind::Variant(_, _, xs) => out.extend(xs.iter()),
         SpecKind::Old(a)
         | SpecKind::Lift(a)
         | SpecKind::Coerce(a)
@@ -55,12 +67,24 @@ pub(crate) fn children(e: &Spec) -> Vec<&Spec> {
         | SpecKind::View(a)
         | SpecKind::SeqLen(a)
         | SpecKind::Repeat(a, _)
-        | SpecKind::Some(a) => out.push(a),
-        SpecKind::Binary(_, a, b) | SpecKind::SeqIndex(a, b) | SpecKind::SeqPush(a, b) | SpecKind::SeqConcat(a, b) => {
+        | SpecKind::Some(a)
+        | SpecKind::MapDom(a)
+        | SpecKind::SetLen(a)
+        | SpecKind::Tag(a)
+        | SpecKind::Capacity(a) => out.push(a),
+        SpecKind::Binary(_, a, b)
+        | SpecKind::SeqIndex(a, b)
+        | SpecKind::SeqPush(a, b)
+        | SpecKind::SeqConcat(a, b)
+        | SpecKind::MapRemove(a, b)
+        | SpecKind::MapGet(a, b)
+        | SpecKind::SetInsert(a, b)
+        | SpecKind::SetRemove(a, b)
+        | SpecKind::SetContains(a, b) => {
             out.push(a);
             out.push(b);
         }
-        SpecKind::SeqUpdate(a, b, c) | SpecKind::SeqSubrange(a, b, c) | SpecKind::If(a, b, c) => {
+        SpecKind::SeqUpdate(a, b, c) | SpecKind::SeqSubrange(a, b, c) | SpecKind::If(a, b, c) | SpecKind::MapInsert(a, b, c) => {
             out.push(a);
             out.push(b);
             out.push(c);
@@ -174,7 +198,14 @@ impl<'f> Checker<'f> {
                     self.operand(o, st, span);
                 }
             }
-            Rvalue::None | Rvalue::Variant { .. } => {}
+            Rvalue::None => {}
+            Rvalue::Variant { fields, .. } => {
+                for o in fields {
+                    self.operand(o, st, span);
+                }
+            }
+            Rvalue::Tag(p) => self.place(p, st, span),
+            Rvalue::Unbox(o) | Rvalue::Unpack(o) => self.operand(o, st, span),
         }
     }
 
@@ -286,7 +317,7 @@ impl<'f> Checker<'f> {
                 }
                 for a in args {
                     match a {
-                        Arg::Scratch(_) => {},
+                        Arg::Scratch(_) | Arg::Const(_) => {},
                         Arg::Value(o) => self.operand(o, &mut st, span),
                         Arg::Shared(p) | Arg::Mut(p) => self.place(p, &pre, span),
                     }
@@ -307,8 +338,15 @@ impl<'f> Checker<'f> {
                 let mut out = None;
                 for a in arms {
                     let mut arm = st.clone();
-                    if let Pattern::Some(Some(l)) = &a.pattern {
-                        Self::set(&mut arm, *l);
+                    match &a.pattern {
+                        Pattern::Some(Some(l)) => Self::set(&mut arm, *l),
+                        // [0.2] Each present bind local is initialised with its payload field.
+                        Pattern::Bind { binds, .. } => {
+                            for l in binds.iter().flatten() {
+                                Self::set(&mut arm, *l);
+                            }
+                        }
+                        Pattern::Some(None) | Pattern::None | Pattern::Variant(_) | Pattern::Int(_) | Pattern::Bool(_) | Pattern::Wildcard => {}
                     }
                     out = join(out, self.block(&a.body, arm));
                 }
@@ -318,13 +356,17 @@ impl<'f> Checker<'f> {
                 let mut pre = st;
                 self.quiet += 1;
                 for _ in 0..=self.f.locals.len() + 1 {
-                    let back = match self.block(head, pre.clone()) {
+                    // [0.2] A `continue` reaches the head like the end of the body.
+                    self.loops.push(LoopFrame::default());
+                    let end = match self.block(head, pre.clone()) {
                         Some(mut h) => {
                             self.operand(cond, &mut h, span);
                             self.block(body, h)
                         }
                         None => None,
                     };
+                    let frame = self.loops.pop().unwrap_or_default();
+                    let back = join(end, frame.continues);
                     let next: Init = match back {
                         Some(b) => pre.iter().zip(&b).map(|(x, y)| *x && *y).collect(),
                         None => pre.clone(),
@@ -341,10 +383,18 @@ impl<'f> Checker<'f> {
                 for m in decreases {
                     self.spec(m, &pre, m.span, codes::CLAUSE_UNINIT);
                 }
-                let mut h = self.block(head, pre)?;
-                self.operand(cond, &mut h, span);
-                let _ = self.block(body, h.clone());
-                Some(h)
+                self.loops.push(LoopFrame::default());
+                let exit = match self.block(head, pre) {
+                    Some(mut h) => {
+                        self.operand(cond, &mut h, span);
+                        let _ = self.block(body, h.clone());
+                        Some(h)
+                    }
+                    None => None,
+                };
+                let frame = self.loops.pop().unwrap_or_default();
+                // [0.2] The loop is left when the condition is false or by a `break`.
+                join(exit, frame.breaks)
             }
             StmtKind::Return { value } => {
                 if let Some(o) = value {
@@ -357,13 +407,72 @@ impl<'f> Checker<'f> {
                 self.ghost(k, &mut st, span);
                 Some(st)
             }
+            // [0.2] `break` and `continue` end the path here and join the loop's exit or head.
+            StmtKind::Break { depth } | StmtKind::Continue { depth } => {
+                let is_break = matches!(s.kind, StmtKind::Break { .. });
+                let k = self.loops.len().checked_sub(1 + *depth as usize);
+                match k.and_then(|k| self.loops.get_mut(k)) {
+                    Some(frame) => {
+                        let slot = if is_break { &mut frame.breaks } else { &mut frame.continues };
+                        *slot = join(slot.take(), Some(st));
+                    }
+                    None => self.diags.push(Diagnostic::error(codes::INTERNAL, span, format!("`{}` outside a loop of this depth", s.kind.kind_name()))),
+                }
+                None
+            }
+            StmtKind::VariantCheck { place, .. } => {
+                self.place(place, &st, span);
+                Some(st)
+            }
+            StmtKind::RangeCheck { place, lo, hi, lo_dst, hi_dst } => {
+                self.operand(lo, &mut st, span);
+                self.operand(hi, &mut st, span);
+                self.place(place, &st, span);
+                Self::set(&mut st, *lo_dst);
+                Self::set(&mut st, *hi_dst);
+                Some(st)
+            }
+            // At this stage a whole-local drop marks the end of a scope.
+            // Elaboration later omits it on paths where the owner already moved.
+            StmtKind::Drop { place } => {
+                if place.proj.is_empty() {
+                    if let Some(x) = st.get_mut(place.local.index()) {
+                        *x = false;
+                    }
+                } else {
+                    self.place(place, &st, span);
+                }
+                Some(st)
+            }
+            StmtKind::Spawn { dst, args, .. } => {
+                for o in args {
+                    self.operand(o, &mut st, span);
+                }
+                Self::set(&mut st, *dst);
+                Some(st)
+            }
+            StmtKind::WithLock { dst, mutex, args, .. } => {
+                let pre = st.clone();
+                self.place(mutex, &pre, span);
+                for a in args {
+                    match a {
+                        Arg::Scratch(_) | Arg::Const(_) => {}
+                        Arg::Value(o) => self.operand(o, &mut st, span),
+                        Arg::Shared(p) | Arg::Mut(p) => self.place(p, &pre, span),
+                    }
+                }
+                if let Some(d) = dst {
+                    Self::set(&mut st, *d);
+                }
+                Some(st)
+            }
         }
     }
 }
 
 /// Definite initialization and moves over one lowered function body.
 pub(crate) fn check_init(f: &Func) -> Diagnostics {
-    let mut c = Checker { f, quiet: 0, reported: BTreeSet::new(), diags: Diagnostics::new() };
+    let mut c = Checker { f, quiet: 0, loops: Vec::new(), reported: BTreeSet::new(), diags: Diagnostics::new() };
     if let Some(body) = &f.body {
         let mut st = vec![false; f.locals.len()];
         for s in st.iter_mut().take(f.params.len()) {
@@ -409,12 +518,23 @@ pub(crate) fn cycles(edges: &[BTreeSet<usize>]) -> Vec<Vec<usize>> {
 /// Callees of a function body.
 pub(crate) fn fn_callees(f: &Func) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
-    fn walk(b: &[Stmt], out: &mut BTreeSet<usize>) {
+    visit_calls(f, &mut |g, _, _| { out.insert(g.index()); });
+    out
+}
+
+pub(crate) fn visit_calls(f: &Func, visit: &mut impl FnMut(FnId, &[Arg], Span)) {
+    fn walk(b: &[Stmt], out: &mut impl FnMut(FnId, &[Arg], Span)) {
         for s in b {
             match &s.kind {
-                StmtKind::Call { callee: Callee::Fn(g), .. } => {
-                    out.insert(g.index());
+                StmtKind::WithLock { callee, mutex, args, .. } => {
+                    let all = std::iter::once(Arg::Shared(mutex.clone())).chain(args.iter().cloned()).collect::<Vec<_>>();
+                    out(*callee, &all, s.span);
                 }
+                StmtKind::Spawn { callee, args, .. } => {
+                    let all = args.iter().cloned().map(Arg::Value).collect::<Vec<_>>();
+                    out(*callee, &all, s.span);
+                }
+                StmtKind::Call { callee: Callee::Fn(g), args, .. } => out(*g, args, s.span),
                 StmtKind::If { then_block, else_block, .. } => {
                     walk(then_block, out);
                     walk(else_block, out);
@@ -433,9 +553,8 @@ pub(crate) fn fn_callees(f: &Func) -> BTreeSet<usize> {
         }
     }
     if let Some(b) = &f.body {
-        walk(b, &mut out);
+        walk(b, visit);
     }
-    out
 }
 
 /// Lemma calls anywhere in ghost steps.

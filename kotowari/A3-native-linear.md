@@ -35,7 +35,7 @@ construction with this kernel build, an empty support list, Ukehi's prelude and
 definitions digests, and every regenerated obligation ID and goal digest in order.
 
 Before admitting a base, Kamotsu MUST inspect every recursive specification
-function in the linked program, including unused declarations. It admits two
+function in the linked program, including unused declarations. Admission uses
 bounded schemas. The **guarded sum** has one `Seq<u64>` parameter, mathematical integer result,
 no explicit precondition and the single measure `len(s)`. For a nonempty
 sequence let `last = len(s) − 1`. Its body returns zero on an empty sequence,
@@ -75,6 +75,32 @@ with strict decrease, and strict list prefixes on nonempty inputs. Every
 recursive declaration in the regenerated base must pass both the Core and
 emitted-term checks. [Recursive admission](../crates/ukehi/src/countdown.rs)
 
+The **linked countdown** in 0.2 admits a fold over a refined record with one
+owned link. Its second argument is an `Option<Box<R>>`. The first argument
+and result have the same mathematical integer or map type. The empty arm
+returns the first argument. The reached arm makes exactly one self-call,
+passing the matched node's link. The new accumulator may use the incoming
+accumulator, fields of this node and other checked specification functions.
+The fold and its rank helper have no explicit preconditions.
+
+The nonrecursive helper returns zero for an empty history and the reached
+node's `u64` depth plus one in mathematical integers otherwise. The record
+invariant compares the same field on the child and parent using strict
+inequality. For an empty child, zero is less than the parent's depth plus
+one. For a present child, adding one to both depths preserves strict order.
+In both cases the current measure is nonnegative, so the single-component
+natural embedding preserves the decrease.
+
+[Admission](../crates/ukehi/src/countdown/linked.rs) checks the source field
+indices and the generated projections, binders, guard, helper, call and
+termination component. The nonnegative bound must be a positive conjunct
+under the reached option's own equality. Neither the domain nor the default
+may call a specification function. An additional self-call, a mismatched
+binder or an exhausted traversal prevents admission. This rule establishes
+termination only. Result refinements, preservation of the recursive domain
+and the ordinary source decrease still require their own proofs. No new
+witness form or interpretation of existing arithmetic weights is introduced.
+
 The verifier can unfold eligible nonrecursive functions over the generated
 carriers using Ukehi's own terms and declaration table. Up to 32 parameters are
 admitted by the bounded symbolic expansion. Eligible bodies include options,
@@ -95,7 +121,8 @@ the usual Ofuda rules.
 
 | Member | Required value |
 | --- | --- |
-| `profile` | The string `makoto-linear/3` |
+| `profile` | The string `makoto-linear/3` for Ukehi rules 1, or `makoto-linear/4` for rules 2 (§5) |
+| `prepared` | Only `true` is encoded. This selects regeneration of the §5 preparation under version 4. Omission selects the original goal. |
 | `base` | The verifier's regenerated base digest |
 | `id` | The externally selected obligation ID |
 | `goal` | Its regenerated goal digest |
@@ -163,6 +190,38 @@ the evidence and regenerates its branches.
 | `frames` | Specialize positive frame premises at matching observations and retain their range guards. Check the resulting read and arithmetic obligations. |
 | `components` | Split conjunctions after right introduction. Check both branches of propositional conditionals under complementary premises. Every resulting leaf must replay. |
 | `induction` | Generate the return-path obligations for a result property of an admitted definition with fresh parameters. Each smaller self-call's property is guarded by its own domain. Require every step and the original caller strengthened by the conditional property to replay. |
+
+**Concrete integer buffers.** The closed evaluator can represent a
+`List.replicate` of at least 4,096 integers with up to 64 distinct cells
+that differ from its fill. Each change costs three nodes in the value
+budget. A write of the fill removes the entry. Rewriting an existing
+entry uses no additional slot. An out-of-range write leaves the sequence
+unchanged and an out-of-range read returns zero. A clipped subrange
+rebases the retained indices. A short slice returns to ordinary list
+storage, which allows at most 4,095 scalar elements. A long slice without
+changes returns to a replicate.
+
+The 4,096-node limit also applies when the contextual evaluator rebuilds
+a value from known parts. The deferred call cache charges once for cells
+shared by successive integer-list arguments with the same immutable
+allocation. Each argument still costs a node. Equal lists stored in
+different allocations pay separately. Sharing never increases the
+per-value limit.
+
+The fill occurs at a strict majority of indices. Equal long sequences
+therefore have identical lengths, fills and changed cells. Reduction
+prints the ordinary `Makoto.Seq.update` operations in ascending index
+order over the replicate. The certificate format and the meaning of
+these terms are unchanged. A 65th distinct non-fill cell stops this
+evaluation. Other derivations must still establish the original goal.
+
+For a universal element range, the evaluator checks the fill and every
+changed value. The subject must be a known variable or field path
+independent of the quantified index. The upper bound must be the same
+subject's length or an integer literal equal to its actual length.
+Other bounds go through the ordinary bounded quantifier evaluator.
+[Implementation](../crates/ukehi/src/ground/sparse.rs) ·
+[Sequence laws](../formal/lean/audit/NativeProof/SparseValues.lean)
 
 The contextual and focused steps continue below. Record projections, finite
 enum cases, options and integer-list equality can introduce fresh
@@ -254,6 +313,15 @@ Each universal introduces an arbitrary variable with its scoped binder identity.
 Each implication adds its antecedent as a hypothesis. Earlier hypotheses retain
 their original scope, and the enlarged context must fit the binder and hypothesis
 limits below. [Quantifier introduction](../crates/kamotsu/src/native_proof/quantifiers.rs)
+
+When a predicate body is both the claim and the right side of a retained
+definition equivalence, its two quantifiers have independent scopes. If opening
+the claim causes a binder collision during option or datatype normalization,
+the recursive translation can retry once with fresh local identities in the
+claim. The copy must preserve every free variable and pass a structural
+alpha-equivalence check. The original equation, its scope and any previously
+successful translation remain unchanged.
+[Scoped predicate copies](../crates/ukehi/src/equations.rs)
 
 **Universal instantiation.** In the contextual translation, a whole positive
 integer universal premise can supply an instance of its entire binder-free
@@ -643,3 +711,416 @@ checks for executable acceptance. `kamotsu proof-coverage --report FILE` reports
 per-goal replay results, the base admission error if present, and the
 `unadmitted_definitions` list with a reason for each refused declaration. Coverage alone cannot
 authorize a release.
+
+## 5. Profile `makoto-linear/4` [0.2]
+
+`makoto-linear/4` with portfolio `linear-elimination/4` is the native profile for Ukehi
+rules version 2 (D-193). The manifest selects the rule version. A 0.2 package cannot use
+version 3. Search first tries the unchanged goal. The optional second attempt sets
+`prepared` on the evidence. Verification regenerates the original goal from source,
+compares its digest, checks the profile, then repeats the indicated preparation. Evidence
+supplies no transformed terms or bounds. Version 3 rejects prepared evidence.
+
+The embedded checker still represents a magnitude in two 64-bit words. The translation
+expresses literals above `2^126` in magnitude as `q · K + r`, with a shared fresh integer
+`K`, hypotheses `2^120 ≤ K` and `K ≤ 2^120`, and `0 ≤ r < 2^120`. It requires
+`|q| ≤ 512`. This covers the bound `2^128 − 1` and its integer negation step. The
+checker and its audited Core digest are unchanged. Out-of-range arithmetic or an
+exhausted proof budget leaves a goal open.
+
+For countdown admission the source walk visits all map and set operands
+in order. Self calls in the receiver, key, member or value must decrease
+under the original branch guards. The operation result is opaque to
+the descent check. Membership contributes no lower bound and set size
+is outside the supported measures. The separate walk of the emitted
+declaration still requires the same nonzero recursive call count.
+[Source projection](../crates/ukehi/src/countdown/source.rs)
+
+The following trusted rules apply only to their stated term shapes. Preparation permits
+48 fresh binders, 96 additional hypotheses and 262,144 node visits per goal.
+
+- **Tags and projectors.** `tag(e) = k` facts are integer facts over a fresh variable per
+  distinct `tag(e)` term, with `0 ≤ tag < variants`. Projector terms are opaque variables,
+  except for the concrete reductions below or explicit equations in the goal.
+- **Closed constructors.** Evidence tagged `makoto-linear/4-closed-constructor/1`
+  requires `prepared = true` and a version 4 package. In the conclusion, reduce
+  a tag or active payload field of an explicit constructor using the declarations
+  of A1 §11.2. The helper, constructor head and arity must match. A projection of
+  a record literal requires the declared field names in order. A vector literal
+  must have the declared element carrier and a capacity equal to the literal
+  list length. Its projections give that list and length. An unconditional
+  outer equation may name a constructor or record. Follow at most 15 such
+  bindings and leave guarded bindings and inactive projectors opaque. Reduce
+  integer literal equalities and the resulting propositional guards. The
+  original premises remain in place. This step requires 1 to 96 observations
+  and at most 96 original hypotheses, followed by ordinary version 4 preparation.
+- **Constructor equality.** `makoto-linear/4-constructor-equality/1` requires
+  a prepared version 4 certificate. After opening leading implications and
+  universals, the claim must equate a bound variable to a fully applied
+  constructor of its declared payload enum, in either order. Recover the tag
+  and the field helpers in declaration order from A1 §11.2. Require a matching
+  constructor head and arity, no variables outside the opened scope and at
+  most 96 fields. For `x = C(a₀, …, aₙ)`, check the conjunction of
+  `tag(x) = index(C)` and every `field(C,i,x) = aᵢ`. A nullary variant
+  needs only the tag. A field observation alone never identifies an active
+  variant. The original hypotheses and ordinary version 4 preparation apply.
+- **Guarded data.** `makoto-linear/4-guarded-data/1` requires a prepared
+  version 4 certificate. For a Boolean join, the verifier checks the
+  conjunction of two implications, one for each Boolean value. Each side
+  substitutes only unconditional outer equations and equations guarded by
+  that exact test. The original guard stays on the implication. A reached
+  match instead requires a top-level tag equation for the declared enum.
+  After reducing explicit constructors and following unguarded aliases, an
+  implication may supply its equation only under the same tag test. This
+  also selects the corresponding branch of a conditional in a view. A
+  constructor can decide a leading guard directly. An inactive arm
+  needs no payload. An active arm or a length bound exposed by a record
+  projection may use unconditional element equations and the identity
+  `concat [] xs = xs`. No equation under a
+  different tag is available. The verifier copies only
+  expressions without local binders or holes, with at most 128 nodes per
+  copied equation and 12 rounds of substitution. It can discard premises
+  by weakening. Both routes check the remaining claim under version 4.
+- **Sequences of records.** `makoto-linear/4-record-sequences/1` requires
+  a prepared version 4 certificate. All outer binders must be distinct
+  integers, records of one declared type or lists of those records. There
+  must be a list. Type-check the original terms before replacing each record
+  carrier by `Int`. Indices may use integer literals, addition, subtraction
+  and list lengths. Lists may be sliced or updated. A read produces a
+  record. Scalar predicates compare indices and use conjunction or negation.
+  Keep only complete scalar premises. The claim must be a scalar predicate,
+  a positive equality of two elements or a positive equality of two lists.
+  Never treat an element as an index. Unknown operators, record-specific
+  fields and other types cannot appear in the translated terms. Bound the
+  binders and premises to 96 each, term depth to 48 levels and the walk to
+  262,144 visits.
+
+  For a concrete valuation, map every record by the same arbitrary function
+  to integers that sends the default value to zero. List operations commute
+  with this map, including clipped slices, failed reads and out-of-range
+  writes. A false scalar claim stays false. If two elements differ, an
+  indicator for a non-default member of the pair distinguishes them.
+  Lists differing at an index are distinguished the same way. Different
+  lengths already differ under the constant-zero map. Thus every original
+  counterexample induces an integer counterexample. The checker must prove
+  the integer goal for all valuations.
+- **Concatenating sequences of records.** `makoto-linear/4-record-concat/1`
+  uses the same prepared version 4 evidence, sorts, positive conclusions,
+  premise restrictions and bounds as the record sequence rule. The claim
+  must contain a concatenation of two lists of the same declared record
+  type. Concatenation produces a list of that type. Applying the same
+  observation to the concatenated list gives exactly the concatenation
+  of the two observed lists. In particular the boundary is still the
+  length of the left list, including when either list is empty. This
+  operator is unavailable under `makoto-linear/4-record-sequences/1`.
+- **Record cases.** `makoto-linear/4-record-cases/1` requires a prepared
+  version 4 certificate and a declared record in the original context.
+  Open leading implications and universals with the usual scope checks.
+  Conjoin the premises with the negated conclusion. Conjunctions supply
+  individual facts. A conditional equation is available only after its
+  guard holds in that case. Use a current equality to substitute matching
+  terms without crossing binders. Reduce projections of declared records,
+  same-field updates, active constructor observations, list literal lengths
+  and empty-prefix concatenation. A push increases the length by one.
+  Its element at the old length is the appended value. A read at a
+  nonnegative index strictly below the old length retains the old element.
+  Distinct list lengths imply disequality.
+
+  A universal integer premise can supply instances at in-scope integer
+  indices. For a premise `(∀i : Int, P i) → Q`, take a fresh integer
+  `j` for that premise and use `P j → Q`. Every counterexample extends
+  to this context. If `Q` is false choose a failing index, otherwise
+  any integer works. Never invert this implication or identify witnesses
+  belonging to different premises. Omitted premises weaken the context.
+
+  Branch on both values of a Boolean or both tags of a declared two-variant
+  payload enum. An integer below `n + 1` is below `n` or equal to `n`.
+  A nonnegative integer below a literal in 0 through 4 can take only
+  the listed indices, with no case at width zero. Each child receives
+  its own facts. Only a contradiction in every case permits the residual
+  goal `True`, checked under version 4. The verifier recomputes the
+  cases from the original goal. It admits at most 96 original hypotheses,
+  96 normalized facts, 256 nodes per retained formula, 16 case nodes,
+  96 rounds per node and the ordinary preparation visit limit. A surviving
+  branch or an exhausted budget leaves this preparation unavailable.
+- **Finite collections.** `makoto-linear/4-finite-collections/1` requires
+  a prepared version 4 certificate. After bounded unfolding, reconstruct
+  the finite support of typed empty maps and sets through at most 64
+  insertions, removals and domain projections per observation. A repeated
+  key replaces its earlier binding. Compare only literal integers, Booleans,
+  unit and lists of at most 256 scalar literals of the declared carrier.
+  The order of distinct keys has no significance. Lookup, membership,
+  finiteness, cardinality and extensional equality use the reconstructed
+  support. For the guarded well-formedness clauses of A1 §11, check the
+  original body at every present key and value. At every other point its
+  guard is false. Discard all premises and check the simplified claim.
+  There are at most 96 observations. A symbolic update, an unsupported
+  literal or an incomplete point evaluation cannot justify a reduction.
+- **Disjointness.** A `disjoint` goal is a disjunction of at most four linear atoms. It is
+  proved by refuting the conjunction of their negations: one matrix per goal, with integer
+  negations (`¬(a < b)` as `b ≤ a`, and `≠` split into two branches).
+- **Lists.** `len(list_set l i x) = len l`. `len(list_splice l lo hi m) = len l` under
+  `len m = hi − lo` and `0 ≤ lo ≤ hi ≤ len l`. `get(list_set l i x, j)` is case-split on
+  `j = i`. A splice read is case-split on the three intervals. Each rule fires only on the
+  exact term shapes emitted by ch. 04 §9.3. For a host write (ch. 04 §9.12 H3), the
+  alias of a splice may be established by a top-level implication with exactly that
+  window guard. Equalities between outer list binders propagate transitively. Every
+  derived read and length fact retains the window and length conditions. A short read
+  still leaves the entire authorized window unconstrained.
+- **Contiguous projections.** If ordinary replay and the original preparation
+  both fail, rules 2 permit a distinct evidence profile
+  `makoto-linear/4-contiguous/1`, only with `prepared = true` in a
+  `makoto-linear/4` package. Regenerate the opened goal. Require its
+  unconditional conjuncts to establish
+  `dst = splice(splice(src,a,b,left),c,d,right)`, `a = 0 ≤ b = c ≤ d = len src`,
+  `len left = b − a` and `len right = d − c`. Endpoints can be shared through
+  one intermediate equality. The matcher uses at most 96 conjuncts. It replaces
+  closed observations of the two exact subranges of `dst` in the conclusion by
+  `left` and `right`, and the corresponding observations of `src` by the
+  original `list_slice` terms. No premise is replaced in this step. Require
+  at least one changed observation and then rerun the usual version 4 preparation.
+  The [list theorem and counterexamples](../formal/lean/audit/NativeProof/ContiguousSplice.lean)
+  give the equations under these guards. Rust matching remains trusted. Evidence
+  carries no alias, endpoint, source term or supplied equality.
+- **Vec.** `len(v.elems)` and `cap v` are integer variables with `len ≤ cap` from `wf`.
+- **Guarded push.** `makoto-linear/4-guarded-push/1` requires a prepared
+  version 4 goal with a guarded sequence push. Project equal vectors to equal
+  lengths, a push to the old length plus one, and enum equalities to tag
+  equalities. Require matching carriers and the declared constructor tags.
+  Replace only an equality premise or the consequent of a single implication.
+  Each guard stays in place. Neither the guard nor the conclusion is projected.
+  In particular a fallible push cannot extend the length on its failure path.
+  See the [projection lemmas](../formal/lean/audit/NativeProof/GuardedPush.lean).
+- **Deterministic results.** `makoto-linear/4-host-equality/1` requires a
+  prepared version 4 goal equating two outer binders of the same carrier.
+  The verifier recovers applications of the same opaque function from the
+  premises. Match the arguments structurally or by unconditional equalities
+  of outer binders of the same carrier. Only bare binder arguments use
+  these equalities. Compound arguments such as prefix expressions must
+  match structurally. For `Env.lookup` the arguments are
+  the captured bytes and key, and only the scalar result is related. For
+  `Host.os_x25519_public` the output equation is conditional on success.
+  To compare whole buffers, the written range must cover each entire buffer.
+  Require all guards from both observations as the new conclusion. No guard
+  is assumed. The [congruence lemmas](../formal/lean/audit/NativeProof/HostCongruence.lean)
+  rely on the primitive contracts and establish no cryptographic property.
+- **Other H4 writes.** `makoto-linear/4-crypto-equality/1` uses the same
+  guarded congruence and full-window checks, restricted to X25519 shared
+  secrets, ML-KEM-768 public keys and decapsulation, ChaCha sealing and
+  opening, Argon2id and BLS signing. Require the same opaque symbol with
+  its declared arity and compare every argument in order. Counted slices
+  contribute both the used prefix and the count. A proof of equal written
+  bytes does not identify the status or any unwritten suffix. The embedded
+  [contract reader](../crates/makoto-front/src/intrinsics/crypto.rs)
+  checks the status range, the write endpoints, the success guard and
+  the input projections against the operation's signature.
+- **Products.** Each product `x · y` of two non-constant atoms becomes one opaque variable
+  `p`, shared by its occurrences, with the four McCormick inequalities
+  `p ≥ x_L·y + x·y_L − x_L·y_L`, `p ≥ x_U·y + x·y_U − x_U·y_U`,
+  `p ≤ x_U·y + x·y_L − x_U·y_L` and `p ≤ x_L·y + x·y_U − x_L·y_U`. They are linear in `x`,
+  `y` and `p`. The constant bounds `[x_L, x_U]` and `[y_L, y_U]` are the tightest of the
+  atom's `wf` range and top-level literal bounds, including strict bounds and bounds
+  inherited through equal integer binders. The minimum and maximum of the four corner
+  products also bound `p`. Each inequality follows from a product of two non-negative factors, such as
+  `(x − x_L)(y − y_L) ≥ 0`, so each is a valid integer fact. The rule fires only when every
+  bound and corner product is below `2^129` in magnitude before the wide-literal split.
+  Otherwise `p` stays unconstrained and the goal may remain open. This discharges the
+  overflow goals of `u64 × u64` products and narrower products computed in `u128`, which
+  is the pattern of fees and amounts (ch. 09 §4, packages 1 and 6). For two literal
+  factors, preparation computes the exact mathematical product when each factor and
+  the product are below `2^129` in magnitude. Interval reasoning alone cannot prove
+  divisibility.
+- **Further map and set rules (planned).** The bounded lookup and closed-value cases
+  below are implemented. For undecided keys, `Map.get (Map.insert m k v) k'`,
+  `Map.get (Map.remove m k) k'` and
+  `Map.contains` of either are case-split on `k = k'`. `Map.len (Map.insert m k v)` is
+  `Map.len m + (if Map.contains m k then 0 else 1)`, and similarly for `remove` and for
+  sets. Key equality is an integer atom for integer keys. For byte-sequence keys it is a
+  Boolean atom, decided by evaluation only when both keys are closed. Each rule fires only
+  on the exact helper terms of A1 §11.
+- **Unsupported.** Map and set reasoning beyond these rules (extensionality, `dom`
+  comprehension), quantified facts over projectors, nested quantifiers (K0207, as in
+  version 3), and trait-law instantiation inside a matrix are not supported. A trait law
+  is used by calling it as a lemma in a `proof` block, which gives a ground instance.
+  Unsupported goals stay open. A 0.2 release requires complete native replay.
+
+Qualification follows AGENTS.md: a supported goal, a false goal and malformed evidence for
+each new rule, and a build-and-verify round trip of all seven acceptance packages of
+ch. 09 §4 with the Lean installation hidden. The round trip is the usability gate: a
+feature whose acceptance package leaves an obligation open under this profile is not done
+(ch. 09 §7).
+
+### Closed collections and records
+
+The prepared profile `makoto-linear/4-closed-store/1` evaluates a rules-2 conclusion
+with no outer binders. Replay starts with an empty environment and ignores hypotheses.
+A successful evaluation must reach a map, set, vector or generated recursive record
+guard. Replay reduces the conclusion to its computed truth value and sends that
+proposition through the ordinary arithmetic checker. The certificate supplies only
+the usual evidence for the prepared goal.
+
+A call uses the admitted Ukehi equation in a fresh environment, including its
+domain test and off-domain result. Parameter and result carriers must agree.
+For an owned optional link, Ukehi regenerates one layer of the declared record
+predicate. A present child must satisfy its own guard and any link refinement.
+Evaluation follows the selected branches of conditionals and option matches.
+
+Map and set values start empty and have exact finite support. Insertion replaces
+any previous binding for the same typed key. Removal deletes it. Equality compares
+support and corresponding values, independent of insertion order. The domain of a
+map is its key set, whose length counts distinct members. Record equality compares
+fields in declaration order, including both vector contents and capacity.
+
+The supported universal statements range over the keys and values satisfying
+`get(m,k) = some v`, the members of a set, the payload of a present option, or
+integers in `lo ≤ i < hi`. Each guard must use the exact quantified variables.
+Replay computes the collection or endpoints outside their scope and checks each
+required instance. An empty range needs no instances.
+
+Evaluation has a budget of 2¹⁸ term visits and expanded value nodes. Depth is at
+most 96 from the root, width at most 128 for collections, integer ranges, fields,
+arms and argument lists, and a value has at most 4,096 nodes counting shared
+subtrees at each use. Integer operations must fit signed 128-bit arithmetic.
+An unsupported reached term, failed carrier check, out-of-bounds sequence read
+or exhausted limit leaves this preparation unavailable.
+
+### Record paths
+
+The prepared profile `makoto-linear/4-record-paths/1` checks the entire
+conclusion on each reached path. Each premise is a fact on that path.
+Preparation can discard whole conjuncts of positive premises. A guarded
+equation becomes usable when the guard is established. Substitution uses
+equalities between expressions with only outer free variables. At loop
+exit, `a ≤ b` together with `¬(a < b)` also gives `a = b`.
+
+Replay reduces field projections, updates, constructor observations and
+selected option arms. For a list literal, length is its number of
+elements. A read at an integer literal `i` selects element `i` only if
+`0 ≤ i < length`. The elements themselves can be symbolic. Other reads
+cannot use this reduction.
+A specification call can supply a projection, a
+forwarding call on a variable or projection, or a bounded nonrecursive
+match from its admitted equation. The domain of a map at a key is
+`isSome` of that map's lookup at the same key. A read from an empty map
+returns the typed absent value. At the written key a read through
+insertion returns the inserted value and a read through removal returns
+absence. At a provably distinct key both updates preserve the old lookup.
+The comparison uses reflexivity or an established equality, inequality
+or negated equality in either orientation. Distinct variable names alone
+leave the comparison unresolved. A goal with only map and list binders
+must contain a lookup or domain operation in its claim to use this rule.
+
+Appending the element at
+`i` to the prefix ending at `i` gives the prefix ending at `i + 1` only
+with facts for both `0 ≤ i` and `i < len` on this path.
+
+An unresolved option split checks both absence and presence with a
+fresh payload of the declared carrier. Splitting a positive disjunction
+requires success under each alternative. Each path must establish the
+conclusion or reach a contradiction. The checker allows 384 original
+binders, 96 simultaneous facts, 256 nodes per retained term, 48 reduction
+rounds per state and 16 states in total, counting the root. Failure to
+resolve a path leaves the rule unavailable.
+
+### Structural result ranges
+
+The prepared profile `makoto-linear/4-structural-wf/1` derives the
+`wf` of a map or record result from validated specification expressions
+in a program with a map-valued specification function. Ukehi collects
+the admitted equations first, including cross-module callees. It
+regenerates the raw body, the result predicate and the nontrivial
+parameter predicates. Replay checks the carriers and an injective
+correspondence of bound variables, compares the required predicates
+against the initial hypotheses in order, and matches the entire claim.
+Additional hypotheses may be ignored.
+
+Map insertion preserves finite support and requires a well-formed key
+and value. Removal preserves the property for any key. Branches must
+preserve the result range in every arm. The other rules cover checked
+inputs and bindings, record fields and construction, array and vector
+literals, vector views, and sequence reads whose carrier default also
+has the required range. An arbitrary mathematical integer may supply
+a let binding since its range predicate is true.
+
+Calls to unguarded functions require range proofs for the arguments
+and body. A recursive map fold must have a separately admitted descent
+proof, a domain guard including every nontrivial parameter range, and
+an empty map on guard failure. Induction on the admitted rank gives
+the range of every recursive result. The raw body is checked separately
+for the declaration obligation. This rule establishes neither termination
+nor the preconditions of individual calls. It gives no key-specific
+lookup or user-defined invariant.
+
+At most 64 rules are retained. Each range traversal is limited to depth
+64, 32 parameters per function and 32,768 node visits. The scoped
+comparison allows depth 128 and 131,072 visits. Unknown expressions and
+exhausted bounds fail the derivation. For both profiles the verifier
+regenerates the derivation before checking ordinary arithmetic evidence
+for the resulting true proposition. The certificate cannot choose a
+branch, a hypothesis, a match substitution or a callee body.
+
+### One linked fold step
+
+The prepared profile `makoto-linear/4-fold-step/1` checks the equation for
+a nonempty history. The left side must be an admitted function applied to
+a map and `Some(n)`. Its result has the same map type. The function's
+actual domain must consist of the map guard and a universal implication
+from the history's equality to `Some(w)` to the payload guard. By
+injectivity of `Some`, the latter guard at `n` suffices. The two ordered
+hypotheses must match the instantiated guards.
+
+The in-domain body must bind the history, then match that variable with
+a `None` arm and a `Some` arm. Replay compares the entire recursive call
+in that arm to the right side under the map and payload bindings. It
+cannot reuse a variable from the discarded guard or the local history.
+Each scoped comparison allows depth 128 and 32,768 visits. Nothing here
+unfolds the recursive call on the tail or discharges termination.
+
+### Inverse map updates
+
+The prepared profile `makoto-linear/4-map-cancel/1` checks that two
+successive writes at a single key restore the original mathematical map.
+The original map, key and supplied values must be variables of the
+required carriers. The first write may insert or remove. For the last
+write, inserting a saved value requires a positive hypothesis that the
+original lookup at this key was that value. Removing requires a lookup
+of `None` or absence from the domain. At every other key both updates
+preserve the lookup. These cases establish equality by extensionality.
+
+For a saved optional vector, the last write may be a helper call.
+Replay checks its admitted signature and instantiates its entire body
+without capture. It must insert the saved vector's sequence in the
+`Some` arm and remove the key in the `None` arm. One positive hypothesis
+must match on the same option and establish the corresponding original
+lookup or absence in each arm. The checker accepts up to 96 binders and
+96 hypotheses. The body traversal allows depth 128 and 4,096 visits,
+with at most 128 nodes per actual argument.
+
+Both profiles require version 4 prepared evidence. Failed comparisons,
+unsupported shapes and exhausted bounds leave the rule unavailable.
+Replay repeats the structural checks against the original obligation
+before checking the arithmetic witness for the resulting true proposition.
+Neither rule establishes physical bucket layout or key uniqueness.
+
+### Map update laws
+
+The prepared profile `makoto-linear/4-map-updates/1` checks an equality
+of mathematical maps in either orientation. A write inserts a value or
+removes a key. The original map, each key and each inserted value must be
+outer variables with the corresponding carriers. Replay accepts up to 96
+distinct binders and 96 premises. It checks one of three identities.
+
+- Two writes commute when a complete premise states that their keys
+  differ, in either order. Both writes must occur unchanged on the other
+  side, in reverse order on the same map. Different variable names alone
+  do not establish disequality.
+- Two writes to the same key variable equal the final write to the original
+  map. The write kind and any value of the last write must match exactly.
+- Removing a key preserves the original map when a complete premise
+  negates membership of that key in the domain of that map.
+
+These identities follow by evaluating both sides at each written key and
+at every other key. The verifier reconstructs the comparison from the
+original obligation before checking the arithmetic witness for truth.
+Unsupported shapes, missing premises, duplicate binders and exhausted
+bounds leave this rule unavailable.

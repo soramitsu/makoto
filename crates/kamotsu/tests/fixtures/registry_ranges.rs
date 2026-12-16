@@ -180,7 +180,7 @@ fn reordered_index_resolves_to_identical_locks_and_plans() {
         "source-bundle",
     );
     let release = ok(
-        common::kamotsu_without_lean(&first, &["build", "--release", "--native-proofs"]),
+        common::kamotsu_without_lean(&first, &["build", "--release", "--unreviewed", "--native-proofs"]),
         "release",
     );
     assert!(release["obligations"].as_u64().unwrap() > 0);
@@ -215,7 +215,7 @@ fn reordered_index_resolves_to_identical_locks_and_plans() {
     let artifact = moved.join("root");
     let verify = ok(
         offline(&[
-            "verify",
+            "verify", "--unreviewed",
             cert.to_str().unwrap(),
             artifact.to_str().unwrap(),
             "--expect-source-lock",

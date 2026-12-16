@@ -6,6 +6,7 @@
 
 mod certificate;
 mod decision;
+mod diagnostic;
 #[cfg(test)]
 mod label_tests;
 mod proof;
@@ -142,11 +143,26 @@ fn report(ctx: &Ctx, old: &Frozen, new: &Frozen, pair: Option<&Pair>,
     let verdict = cert.map_or("unknown", |c| &c.record.verdict);
     let id = cert.map(Certificate::id);
     let finding = cert.map_or(&Value::Null, |c| &c.record.finding);
+    let example = pair.and_then(|pair| diagnostic::counterexample(pair, finding));
+    let changes = pair.map(|pair| {
+        let modules = |p: &Package| p.interfaces.iter().map(|i| (i.module.clone(), i.digest))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let (before, after) = (modules(&pair.a), modules(&pair.b));
+        before.keys().chain(after.keys()).collect::<std::collections::BTreeSet<_>>()
+            .into_iter().filter(|m| before.get(*m) != after.get(*m))
+            .map(|m| json!({"module":m, "old":before.get(m), "new":after.get(m)})).collect::<Vec<_>>()
+    });
+    if let Some(changed) = &changes {
+        for row in changed {
+            ctx.reporter.status("Kotowari", format!("sealed interface changed in {}", row["module"].as_str().unwrap_or_default()));
+        }
+    }
     let narrowed: Vec<_> = cert.into_iter().flat_map(|c| &c.record.narrowed).collect();
     ctx.reporter.record("compat", json!({
         "package":old.closure.root,"from":old.id,"to":new.id,"baseline":baseline,
         "verdict":verdict,"added_modules":added,"narrowed":narrowed,"break":finding,
         "open":open,"certificate":id,"replayed":replayed,
+        "counterexample":example, "interface_changes":changes,
     }));
     match verdict {
         "unknown" => {
@@ -161,9 +177,12 @@ fn report(ctx: &Ctx, old: &Frozen, new: &Frozen, pair: Option<&Pair>,
         }
         "incompatible" => {
             let (map, span) = pair.map_or((&empty, Span::DUMMY), |p| p.location(finding["item"].as_str().unwrap_or(""), None));
-            let d = Diagnostic::error(codes::COMPAT_BREAK, span,
+            let mut d = Diagnostic::error(codes::COMPAT_BREAK, span,
                 format!("compatibility break in {}: {}", finding["item"].as_str().unwrap_or(""),
                     finding["rule"].as_str().unwrap_or("")));
+            if let Some(ex) = &example {
+                d = d.with_note(diagnostic::describe(ex));
+            }
             ctx.reporter.diagnostic(&d, map);
             if ctx.reporter.format() == crate::report::Format::Human {
                 ctx.reporter.text(format!("certified incompatible {}\n", id.expect("issued certificate")));

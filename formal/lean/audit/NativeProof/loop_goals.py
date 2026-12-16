@@ -15,7 +15,11 @@ def ordered_claim(state, category, description, label):
     raise_line = (f'self.raise(&{state}, key, Class::{category}, inv.span, '
                   f'format!("invariant {{}} {description}: `{{}}`", j + 1, self.desc(&inv.prop)), None, claim.clone());')
     fact_line = f'{state}.fact(claim, format!("invariant {{}} {label}", j + 1));'
-    pad = "\n                "
+    # The back_edge helper serves both a normal edge and explicit continue.
+    # Its diagnostic origin differs. The same snapshot must precede the fact.
+    if state == "back":
+        raise_line = "self.raise(&back, key, Class::InvariantPreserved, origin, what, None, claim.clone());"
+    pad = "\n" + " " * (12 if state == "back" else 16)
     return (raise_line + pad + fact_line,
             fact_line.replace("(claim,", "(claim.clone(),") + pad + raise_line.replace("claim.clone()", "claim"))
 
@@ -40,7 +44,7 @@ def extract(source):
             raise ValueError(f"unsupported loop construction for {field}")
         choices[field] = original in body
         body = body.replace(changed, original)
-    if hashlib.sha256(body.encode()).hexdigest() != "60f7f97e6e27c4eec63d2164aa5ffb1c5f1cb6372e95d2c91ef9c6a976f18b3e":
+    if hashlib.sha256(body.encode()).hexdigest() != "12cfe1f24f9c98401a8280bb57235cecbf55c04a6544cea8e110b23e33fd8e63":
         raise ValueError("review the changed loop obligation construction")
     lines = ["-- Generated from Ukehi's while_ by loop_goals.py.", "namespace NativeProof.LoopGoal", ""]
     lines += [f"def {field} : Bool := {str(value).lower()}" for field, value in choices.items()]

@@ -1,0 +1,48 @@
+// Acceptance package 7 of the services profile (kotowari/09-services.md §4 row 7): a
+// loopback line echo server. `main` is `partial` (it accepts forever unless `ECHO_LIMIT`
+// is set); each connection is served by one spawned task, which frames lines with
+// makoto-net's `lines::frame` and sends each complete line back. Connections are counted
+// in a `Shared<Atomic<u64>>`, bytes in a `Shared<Mutex<Stats>>` whose lock invariant is
+// `sent <= received`.
+//
+// Qualification remains open. The counter invariant below constrains only the stored
+// totals. The contract of send_all bounds a count. Neither relates each successful
+// write to a history of reads. The executable oracle in
+// crates/kamotsu/tests/services_acceptance/echo_trace.rs compares bytes at every
+// step, including partial writes. A source proof still needs a model of the
+// connection history and correspondence with the actual host calls (09 §4).
+
+/// Byte counters shared by all connections.
+pub struct Stats {
+    received: u64,
+    sent: u64,
+} invariant |s| s.sent <= s.received
+
+/// Initial counts for a new server.
+pub fn empty_stats() -> Stats
+    ensures result.received == 0 && result.sent == 0;
+
+/// Saturates the received count and caps the reported sent count at that total.
+pub fn record(st: &mut Stats, got: u64, put: u64)
+    ensures st.received
+        == (if old(st).received + got <= 18446744073709551615 {
+            old(st).received + got
+        } else {
+            18446744073709551615
+        })
+    ensures st.sent <= st.received
+    ensures old(st).sent + put <= st.received ==> st.sent == old(st).sent + put;
+
+/// A port number from its decimal digits; `None` unless it is in `1..=65535`.
+pub fn parse_port(digits: &[u8]) -> Option<u16>
+    ensures match result {
+        Some(p) => 1 <= p && digits.len() >= 1 && digits.len() <= 5,
+        None => true,
+    };
+
+example empty_stats() == Stats { received: 0, sent: 0 };
+example empty_stats() != Stats { received: 1, sent: 0 };
+example record(Stats { received: 1, sent: 1 } => Stats { received: 4, sent: 3 }, 3, 2);
+example record(Stats { received: 1, sent: 1 } => Stats { received: 4, sent: 4 }, 3, 2) != ();
+example parse_port([55, 48, 48, 55]) == Some(7007);
+example parse_port([55, 48, 48, 55]) != Some(0);

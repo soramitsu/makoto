@@ -1,0 +1,85 @@
+diff --git a/src/subtle.mkt b/src/subtle.mkt
+index 54841b1..4ca6ef2 100644
+--- a/src/subtle.mkt
++++ b/src/subtle.mkt
+@@ -18,7 +18,11 @@ pub fn equal_range(a: &[u8], a_start: usize, b: &[u8], b_start: usize, count: us
+     if count > a.len() - a_start || count > b.len() - b_start { return Choice { value: 0 }; }
+     let mut difference: u8 = 0;
+     let mut i: usize = 0;
+-    while i < count decreases count - i {
++    while i < count
++        invariant i <= count
++        invariant difference == differences(a, a_start as int, b, b_start as int, i as int)
++        decreases count - i
++    {
+         difference |= a[a_start + i] ^ b[b_start + i];
+         i += 1;
+     }
+diff --git a/src/subtle.spec.mkt b/src/subtle.spec.mkt
+index ea8944a..8b49651 100644
+--- a/src/subtle.spec.mkt
++++ b/src/subtle.spec.mkt
+@@ -5,14 +5,57 @@ pub struct Choice {
+ }
+
+ /// Reveal the Boolean result after all comparisons that depend on it have finished.
+-pub fn reveal(c: Choice) -> bool;
++pub fn reveal(c: Choice) -> bool
++    ensures result == (c.value == 1);
+ /// Convert exactly 0 or 1 into a choice.
+-pub fn from_byte(v: u8) -> Option<Choice>;
++pub fn from_byte(v: u8) -> Option<Choice>
++    ensures match result {
++        Some(c) => v <= 1 && c.value == v,
++        None => v > 1,
++    };
++// Fold each pair into a single difference byte, without early return.
++spec fn differences(a: Seq<u8>, at: int, b: Seq<u8>, bt: int, n: int) -> u8
++    requires 0 <= n && 0 <= at && 0 <= bt && at + n <= a.len() && bt + n <= b.len()
++    decreases n
++{
++    if n == 0 { 0u8 } else {
++        differences(a, at, b, bt, n - 1) | (a[at + n - 1] ^ b[bt + n - 1])
++    }
++}
++
++spec fn equal_bit(x: u8) -> u8 {
++    ((x | (0u8 -% x)) >> 7) ^ 1
++}
++
+ /// Compare two bytes using bitwise arithmetic.
+-pub fn byte_equal(a: u8, b: u8) -> Choice;
++pub fn byte_equal(a: u8, b: u8) -> Choice
++    ensures result.value == equal_bit(a ^ b);
+ /// Compare two byte strings. Differing public lengths yield a false choice.
+-pub fn equal(a: &[u8], b: &[u8]) -> Choice;
++pub fn equal(a: &[u8], b: &[u8]) -> Choice
++    ensures result.value == (if a.len() != b.len() { 0u8 } else {
++        equal_bit(differences(a, 0, b, 0, a.len()))
++    });
+ /// Compare a public number of initialized bytes at each start. An invalid extent is false.
+-pub fn equal_range(a: &[u8], a_start: usize, b: &[u8], b_start: usize, count: usize) -> Choice;
++pub fn equal_range(a: &[u8], a_start: usize, b: &[u8], b_start: usize, count: usize) -> Choice
++    ensures result.value == (if a_start as int + count <= a.len() && b_start as int + count <= b.len() {
++        equal_bit(differences(a, a_start as int, b, b_start as int, count as int))
++    } else { 0u8 });
+ /// Select the second byte when the choice is one, otherwise the first.
+-pub fn select_byte(a: u8, b: u8, c: Choice) -> u8;
++pub fn select_byte(a: u8, b: u8, c: Choice) -> u8
++    ensures result == (a ^ ((0u8 -% c.value) & (a ^ b)));
++
++const YES: Choice = Choice { value: 1 };
++const NO: Choice = Choice { value: 0 };
++
++example reveal(YES) == true;
++example reveal(NO) != true;
++example from_byte(1) == Some(YES);
++example from_byte(2) != Some(NO);
++example byte_equal(255, 255) == YES;
++example byte_equal(255, 127) != YES;
++example equal(b"ab", b"ab") == YES;
++example equal(b"x", b"xx") != YES;
++example equal_range(b"AB", 1, b"BX", 0, 1) == YES;
++example equal_range(b"AB", 2, b"X", 0, 1) != YES;
++example select_byte(17, 29, YES) == 29;
++example select_byte(17, 29, NO) != 29;

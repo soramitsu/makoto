@@ -14,7 +14,8 @@ private def optional (k : String) (f : α → Value) (xs : List α) : List Evide
 key. An empty optional field contributes no member to either projection. -/
 private def fields (c : Cert) : List EvidenceEncoded.Field :=
   [member "base" (hash c.base)] ++ optional "components" selector c.parts ++ optional "cuts" unsigned c.cuts ++
-  [member "goal" (hash c.goal),member "id" (string c.id),member "profile" (string c.profile)] ++
+  [member "goal" (hash c.goal),member "id" (string c.id)] ++
+  (if c.prepared then [member "prepared" ("true",.bool true)] else []) ++ [member "profile" (string c.profile)] ++
   optional "steps" step c.steps ++ [member "translation" (selector c.translation),
     member "weights" (list (c.weights.map row))]
 
@@ -29,15 +30,15 @@ private theorem optional_json (k : String) (f : α → Value) (xs : List α) :
   cases xs <;> simp [optional,EvidenceFields.optional,EvidenceFields.arrayValue,member,list,List.map_map,Function.comp_def]
 
 theorem actual_bytes (c : Cert) : (text c).toUTF8.toList = EvidenceWire.render c := by
-  simp [text,object,fields,EvidenceWire.render,List.map_append,optional_text,list,member,
+  cases flag : c.prepared <;> simp [flag,text,object,fields,EvidenceWire.render,List.map_append,optional_text,list,member,
     row,unsigned,natural,hash,EvidenceDigest.spelling,EvidenceWire.hashString,string,selector,step_text,
     List.map_map,Function.comp_def]
 
 private theorem actual_json (c : Cert) : (object (fields c)).2 = EvidenceFields.asJson c := by
-  simp [object,fields,EvidenceFields.asJson,optional_json,list,member,row,unsigned,natural,
+  cases flag : c.prepared <;> simp [flag,object,fields,EvidenceFields.asJson,optional_json,list,member,row,unsigned,natural,
     EvidenceFields.arrayValue,EvidenceFields.sel,EvidenceFields.hash,
     hash,string,selector,step_json,List.map_map,Function.comp_def]
-  rfl
+  all_goals rfl
 
 private theorem mapped (d : Nat) (f : α → Value) (xs : List α) (good : ∀ x ∈ xs, Valid d (f x)) :
     Valid (d+1) (list (xs.map f)) := by
@@ -63,14 +64,22 @@ private theorem fields_valid (c : Cert) (weights : ∀ r ∈ c.weights, ∀ w �
   have steps := optional_valid "steps" step c.steps (fun s _ => step_valid s)
   have rows := mapped 2 row c.weights (fun r hr => mapped 1 unsigned r fun w hw =>
     natural_valid _ _ (Nat.lt_trans (weights r hr w hw) (by decide)))
+  have flag : ∀ f ∈ (if c.prepared then [member "prepared" ("true",.bool true)] else []),
+      FieldValid 3 f := by
+    cases c.prepared <;> simp only [Bool.false_eq_true, if_false, if_true, List.mem_singleton,
+      List.not_mem_nil, false_implies, implies_true]
+    intro f eq
+    subst f
+    exact member_valid _ _ (fun _ _ => ⟨⟨'t',['r','u','e'],rfl,by decide,by decide⟩,fun _ _ _ => rfl⟩)
   intro f hf
   simp only [fields,List.mem_append,List.mem_cons,List.not_mem_nil,or_false] at hf
-  rcases hf with (((((rfl | p) | z) | (rfl | rfl | rfl)) | s) | (rfl | rfl))
+  rcases hf with (((((((rfl | p) | z) | (rfl | rfl)) | prep) | rfl) | s) | (rfl | rfl))
   · exact member_valid _ _ (string_valid _ _)
   · exact parts _ p
   · exact cuts _ z
   · exact member_valid _ _ (string_valid _ _)
   · exact member_valid _ _ (string_valid _ _)
+  · exact flag _ prep
   · exact member_valid _ _ (string_valid _ _)
   · exact steps _ s
   · exact member_valid _ _ (string_valid _ _)

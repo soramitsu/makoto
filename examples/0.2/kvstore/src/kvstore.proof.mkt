@@ -1,0 +1,296 @@
+lemma same_bytes(a: Seq<u8>, b: Seq<u8>)
+    requires a.len() == b.len()
+    requires forall |k in 0..a.len()| a[k] == b[k]
+    ensures a == b
+{}
+
+lemma replay_zero()
+    ensures replay(Map::empty(), None) == Map::empty()
+{}
+
+// Restoring a snapshot writes the saved bytes or removes a previously absent key.
+lemma restored_entry(
+    now: Map<Seq<u8>, Seq<u8>>,
+    k: Seq<u8>,
+    prev: Option<Vec<u8>>,
+    after: Map<Seq<u8>, Seq<u8>>,
+)
+    requires after == restore(now, k, prev)
+    ensures match prev {
+        Some(v) => after.get(k) == Some(v@),
+        None => !after.contains_key(k),
+    }
+{}
+
+// Equality at a single key is enough. Other keys need no hypotheses.
+lemma same_entry(
+    original: Map<Seq<u8>, Seq<u8>>,
+    after: Map<Seq<u8>, Seq<u8>>,
+    k: Seq<u8>,
+    prev: Option<Vec<u8>>,
+    value: Seq<u8>,
+)
+    requires match prev {
+        Some(v) => original.get(k) == Some(v@),
+        None => !original.contains_key(k),
+    }
+    requires match prev {
+        Some(v) => after.get(k) == Some(v@),
+        None => !after.contains_key(k),
+    }
+    ensures original.get(k) == Some(value) ==> after.get(k) == Some(value)
+    ensures !original.contains_key(k) ==> !after.contains_key(k)
+{
+    if original.get(k) == Some(value) {
+        assert after.get(k) == Some(value);
+    }
+}
+
+// Apply the write and undo contracts to the same history node. Work on
+// the projected maps here so the proof need not inspect bucket storage.
+lemma recorded_entry(
+    previous: Map<Seq<u8>, Seq<u8>>,
+    current: Map<Seq<u8>, Seq<u8>>,
+    after: Map<Seq<u8>, Seq<u8>>,
+    history: Option<Box<UndoNode>>,
+    tail: Option<Box<UndoNode>>,
+    k: Seq<u8>,
+    restored: Result<bool, AllocError>,
+)
+    requires history != None
+    requires match history {
+        Some(n) => n.key@ == k && n.rest == tail && match n.prev {
+            Some(v) => previous.get(k) == Some(v@),
+            None => !previous.contains_key(k),
+        },
+        None => false,
+    }
+    requires match history {
+        Some(n) => is_ok(restored) ==> restored == Ok(true) && after == restore(current, n.key@, n.prev),
+        None => restored == Ok(false) && after == current,
+    }
+    requires is_ok(restored)
+    ensures match (match history { Some(n) => n.prev, None => None, }) {
+        Some(v) => previous.get(k) == Some(v@),
+        None => !previous.contains_key(k),
+    }
+    ensures after == restore(current, k, match history { Some(n) => n.prev, None => None, })
+{}
+
+/// A successful undo restores the lookup recorded by the preceding write.
+/// The caller supplies the two operation contracts and keeps the stack opaque.
+pub lemma undo_restores_lookup(
+    previous: Store,
+    current: Store,
+    after: Store,
+    k: Seq<u8>,
+    value: Seq<u8>,
+    restored: Result<bool, AllocError>,
+)
+    requires current.undo != None
+    requires match current.undo {
+        Some(n) => n.key@ == k && n.rest == previous.undo && match n.prev {
+            Some(v) => view(previous).get(k) == Some(v@),
+            None => !view(previous).contains_key(k),
+        },
+        None => false,
+    }
+    requires match current.undo {
+        Some(n) => is_ok(restored) ==> restored == Ok(true) && view(after) == restore(view(current), n.key@, n.prev),
+        None => restored == Ok(false) && view(after) == view(current),
+    }
+    requires is_ok(restored)
+    ensures view(previous).get(k) == Some(value) ==> view(after).get(k) == Some(value)
+    ensures !view(previous).contains_key(k) ==> !view(after).contains_key(k)
+{
+    recorded_entry(view(previous), view(current), view(after), current.undo, previous.undo, k, restored);
+    let prev = match current.undo { Some(n) => n.prev, None => None, };
+    restored_entry(view(current), k, prev, view(after));
+    same_entry(view(previous), view(after), k, prev, value);
+}
+
+// push_node updates the tail. Transfer the saved key and its optional
+// value to the new head, using the view from before the table changed.
+lemma pushed_lookup(
+    before: Store,
+    history: Option<Box<UndoNode>>,
+    node: Box<UndoNode>,
+    k: Seq<u8>,
+)
+    requires match history {
+        Some(n) => n.key == node.key && n.prev == node.prev && n.rest == before.undo && n.depth == node.depth,
+        None => false,
+    }
+    requires node.key@ == k
+    requires match node.prev {
+        Some(v) => view(before).get(k) == Some(v@),
+        None => !view(before).contains_key(k),
+    }
+    ensures match history {
+        Some(n) => n.key@ == k && n.rest == before.undo && match n.prev {
+            Some(v) => view(before).get(k) == Some(v@),
+            None => !view(before).contains_key(k),
+        },
+        None => false,
+    }
+{}
+
+// Relate the payload of a successful read to the original lookup.
+lemma copied_value(
+    before: Map<Seq<u8>, Seq<u8>>,
+    k: Seq<u8>,
+    read: Result<Option<Vec<u8>>, AllocError>,
+    prev: Option<Vec<u8>>,
+)
+    requires is_ok(read) && unwrap_spec(read) == prev
+    requires match read {
+        Ok(Some(v)) => before.get(k) == Some(v@),
+        Ok(None) => !before.contains_key(k),
+        Err(_) => true,
+    }
+    ensures match prev {
+        Some(v) => before.get(k) == Some(v@),
+        None => !before.contains_key(k),
+    }
+{
+    assert read == Ok(prev);
+}
+
+// Expose the payload only on success, before the caller moves the result.
+lemma copied_lookup(
+    before: Map<Seq<u8>, Seq<u8>>,
+    k: Seq<u8>,
+    read: Result<Option<Vec<u8>>, AllocError>,
+)
+    requires match read {
+        Ok(Some(v)) => before.get(k) == Some(v@),
+        Ok(None) => !before.contains_key(k),
+        Err(_) => true,
+    }
+    ensures is_ok(read) ==> match unwrap_spec(read) {
+        Some(v) => before.get(k) == Some(v@),
+        None => !before.contains_key(k),
+    }
+{
+    if is_ok(read) {
+        copied_value(before, k, read, unwrap_spec(read));
+    }
+}
+
+// Expose just the head of the admitted recursion, with the original
+// well-formedness premises for the map and the refined node.
+lemma replay_one(m: Map<Seq<u8>, Seq<u8>>, n: Box<UndoNode>)
+    ensures replay(m, Some(n)) == replay(restore(m, n.key@, n.prev), n.rest)
+{}
+
+// If no step was performed, both inputs to replay are unchanged.
+lemma kept_origin(before: Store, after: Store)
+    requires view(after) == view(before)
+    requires after.undo == before.undo
+    ensures origin(after) == origin(before)
+{}
+
+// A successful pop discharges one step of the history fold.
+lemma popped_origin(before: Store, after: Store, n: Box<UndoNode>)
+    requires before.undo == Some(n)
+    requires after.undo == n.rest
+    requires view(after) == restore(view(before), n.key@, n.prev)
+    ensures origin(after) == origin(before)
+{
+    replay_one(view(before), n);
+}
+
+// Both writes change only k. Restoring its old lookup recovers the
+// entire previous map, including all unrelated entries.
+lemma rollback_insert(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, v: Seq<u8>, prev: Option<Vec<u8>>)
+    requires match prev {
+        Some(x) => m.get(k) == Some(x@),
+        None => !m.contains_key(k),
+    }
+    ensures restore(m.insert(k, v), k, prev) == m
+{}
+
+lemma rollback_delete(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, prev: Option<Vec<u8>>)
+    requires match prev {
+        Some(x) => m.get(k) == Some(x@),
+        None => !m.contains_key(k),
+    }
+    ensures restore(m.remove(k), k, prev) == m
+{}
+
+// Reading the new history backwards pops the step we just recorded.
+// The fallback for an empty history is unreachable by the first premise.
+lemma pushed_origin(
+    before: Store, after: Store, saved: Box<UndoNode>, k: Seq<u8>,
+)
+    requires after.undo != None
+    requires match after.undo {
+        Some(n) => n.key == saved.key && n.prev == saved.prev && n.rest == before.undo && n.depth == saved.depth,
+        None => false,
+    }
+    requires saved.key@ == k
+    requires restore(view(after), k, saved.prev) == view(before)
+    ensures origin(after) == origin(before)
+{
+    let n = match after.undo { Some(n) => n, None => saved, };
+    assert n.key@ == k;
+    assert n.prev == saved.prev;
+    popped_origin(after, before, n);
+}
+
+// Prove both successful write postconditions from the same saved node.
+lemma inserted_origin(
+    before: Store,
+    after: Store,
+    node: Box<UndoNode>,
+    k: Seq<u8>,
+    v: Seq<u8>,
+)
+    requires after.undo != None
+    requires view(after) == view(before).insert(k, v)
+    requires match after.undo {
+        Some(n) => n.key == node.key && n.prev == node.prev && n.rest == before.undo && n.depth == node.depth,
+        None => false,
+    }
+    requires node.key@ == k
+    requires match node.prev {
+        Some(v) => view(before).get(k) == Some(v@),
+        None => !view(before).contains_key(k),
+    }
+    ensures match after.undo {
+        Some(n) => n.key@ == k && n.rest == before.undo && match n.prev {
+            Some(v) => view(before).get(k) == Some(v@),
+            None => !view(before).contains_key(k),
+        },
+        None => false,
+    }
+    ensures origin(after) == origin(before)
+{
+    pushed_lookup(before, after.undo, node, k);
+    rollback_insert(view(before), k, v, node.prev);
+    pushed_origin(before, after, node, k);
+}
+
+lemma failed_put(r: Result<(), AllocError>, e: AllocError)
+    requires r == Err(e)
+    ensures !is_ok(r)
+{}
+
+lemma successful_put(r: Result<(), AllocError>)
+    requires r == Ok(())
+    ensures !is_err(r)
+{}
+
+lemma delete_result(
+    r: Result<bool, AllocError>, was: bool,
+    before: Map<Seq<u8>, Seq<u8>>, after: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>,
+)
+    requires r == Ok(was)
+    requires after == before.remove(k)
+    requires was == before.contains_key(k)
+    ensures !is_err(r)
+    ensures match r {
+        Ok(x) => after == before.remove(k) && x == before.contains_key(k),
+        Err(_) => after == before,
+    }
+{}

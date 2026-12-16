@@ -271,13 +271,13 @@ class RefinementTests(unittest.TestCase):
                 refine.reference(Path("kamotsu"), name, "core")
                 self.assertEqual(seen, [data for data, _ in samples])
 
-    def test_receipt_binds_exact_environment(self):
+    def test_receipt_binds_environment_and_review_status(self):
         image = b"fixture"
         artifact = receipt.digest("artifact", image)
         base = ["E-HW", "E-OS", "E-STACK", "E-IO", "E-CC"]
         extras = {"octet": ["E-INPUT"], "workspace": ["E-WORKSPACE"], "pair": ["E-INPUT", "E-WORKSPACE"]}
 
-        def bind(name, environment):
+        def bind(name, environment, **review):
             count = refine.FIXTURES[name]
             record = dict(
                 stage="S0", package_policy=dict(verdict="pass"), package=dict(kind="bin", name=name),
@@ -291,19 +291,23 @@ class RefinementTests(unittest.TestCase):
             raw = json.dumps(record).encode()
             # Rebind the digest so a changed environment reaches the policy check.
             verdict = dict(schema="makoto.kamotsu.message.v0", kind="verify", outcome="accepted",
-                           policy=receipt.STRICT, artifact=artifact, ofuda=receipt.digest("ofuda", raw))
+                           policy=receipt.STRICT, artifact=artifact, ofuda=receipt.digest("ofuda", raw), **review)
             return receipt.bind(name, count, "x86_64", image, raw, verdict)
 
         environments = [base] + [base + extra for extra in extras.values()]
         environments.append(base + ["E-WORKSPACE", "E-INPUT"])
         for name in refine.FIXTURES:
             expected = base + extras.get(name, [])
-            self.assertEqual(bind(name, expected), ("core", "build"))
+            self.assertEqual(bind(name, expected, reviewed=False), ("core", "build"))
+            for review in ({}, {"reviewed": True}, {"reviewed": 0}):
+                with self.subTest(name=name, review=review):
+                    with self.assertRaisesRegex(ValueError, "verification record"):
+                        bind(name, expected, **review)
             for other in environments + [expected[1:], expected + [expected[-1]]]:
                 if other != expected:
                     with self.subTest(name=name, environment=other):
                         with self.assertRaisesRegex(ValueError, "environment"):
-                            bind(name, other)
+                            bind(name, other, reviewed=False)
 
     def test_expected_kernel_dependencies_and_termination(self):
         scenarios = list(refine.cases("workspace", b"", 36))

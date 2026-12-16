@@ -1,0 +1,62 @@
+// Acceptance package 4 of the services profile (kotowari/09-services.md §4 row 4): a route
+// table (`Vec<Route>`) holding values of the contracted function type `Handler`, dispatch
+// by method and path, handlers given as a function item and as a `move` closure. Every
+// dispatched response satisfies `Handler`'s `ensures`, whichever handler produced it,
+// because a call through a function value uses the type's contract and every coercion
+// owes it (ch. 04 §9.5). An unmatched request yields 404.
+//
+// The table, `Handler` and the dispatcher are private to the module (`router.mkt`): a
+// specification cannot denote a function value (ch. 02 §11.1), so no example could be
+// written for a public function that takes or returns a table.
+//
+// SPEC-QUESTION: the example minima of ch. 05 §11.2 apply to every public exec function,
+// but a function whose parameters or result contain a function value has no constant
+// specification arguments; is such a function exempt, or must it stay private as here?
+
+/// Request methods.
+pub const GET: u8 = 1;
+pub const POST: u8 = 2;
+
+/// The routed paths.
+pub const HEALTH: [u8; 7] = b"/health";
+pub const TEAPOT: [u8; 7] = b"/teapot";
+
+pub struct Request {
+    pub method: u8,
+    pub path: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+pub struct Response {
+    pub status: u16,
+    pub content_length: usize,
+    pub body: Vec<u8>,
+}
+
+/// A request with an empty body, or `Err` when the path cannot be allocated.
+pub fn request(method: u8, path: &[u8]) -> Result<Request, AllocError>
+    uses alloc
+    ensures match result {
+        Ok(q) => q.method == method && q.path@ == path@ && q.body.len() == 0,
+        Err(_) => true,
+    };
+
+/// Builds the route table (`GET /health` by a function, `GET /teapot` by a closure) and
+/// dispatches `req` through it.
+pub fn serve(req: &Request) -> Response
+    uses alloc
+    ensures 100 <= result.status && result.status < 600
+    ensures result.content_length == result.body.len()
+    ensures !(req.method == GET && (req.path@ == HEALTH@ || req.path@ == TEAPOT@))
+        ==> result.status == 404;
+
+example request(1, [47]) == Ok(Request { method: 1, path: [47], body: [] });
+example request(1, [47]) != Ok(Request { method: 2, path: [47], body: [] });
+example serve(Request { method: 1, path: [47, 120], body: [] }) == Response {
+    status: 404,
+    content_length: 0,
+    body: [],
+};
+example serve(
+    Request { method: 2, path: [47, 104, 101, 97, 108, 116, 104], body: [] },
+) != Response { status: 200, content_length: 2, body: [111, 107] };

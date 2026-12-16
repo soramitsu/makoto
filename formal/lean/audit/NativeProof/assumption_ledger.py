@@ -15,16 +15,18 @@ ROOT = HERE.parents[3]
 TARGET = HERE / "AssumptionLedgerSource.lean"
 # Includes complete Rust items. A new nested field, enum constructor, early
 # return, table filter, or later mutation of the collected ledger requires review.
-SHAPE = "32738f1e4cf453fe186c67e79aa437f3e67e3520e9929d982cf04c2e6f0f27f2"
+SHAPE = "55f0dcfa39516dba47734bd9e617c7ba238f4cb26805619e92c815a378f6d048"
 ITEMS = {
     "makoto-core/src/exec.rs": ["Func", "Stmt", "StmtKind", "SwitchArm", "GhostStmt", "GhostKind", "GhostArm"],
     "makoto-core/src/lib.rs": ["Program", "Lemma", "is_axiom"],
-    "makoto-validate/src/build.rs": ["intrinsic_func"],
-    "makoto-validate/src/validate.rs": ["validate_partial", "run", "intrinsic_records"],
-    "ukehi/src/enumerate.rs": ["enumerate", "enumerate_validated", "walk_ghost", "walk_stmts", "ledger"],
+    "makoto-validate/src/build.rs": ["intrinsic_func", "record_func"],
+    "makoto-validate/src/validate.rs": ["validate_partial", "run", "intrinsic_records",
+                                        "record_shape", "host_record_02", "family_record"],
+    "ukehi/src/enumerate.rs": ["enumerate", "enumerate_with", "admit", "enumerate_validated_with", "walk_ghost", "walk_stmts", "ledger"],
     "ukehi/src/model.rs": ["Obligations", "LedgerEntry", "LedgerKind"],
-    "kamotsu/src/prove.rs": ["Generated", "generate_goals"],
+    "kamotsu/src/prove.rs": ["Generated", "generate_goals", "SpecFnSite", "from"],
     "kamotsu/src/compiler.rs": ["check_ledger"],
+    "ukehi/src/names.rs": ["spec_spelling", "encoded_component"],
 }
 # Count source braces outside of Rust strings and comments.
 TOKENS = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\u\{[\da-fA-F]+\}|\\x[\da-fA-F]{2}|\\.|[^'\\\n])'|[{}]""", re.S)
@@ -50,7 +52,9 @@ MUTATIONS = [
     ("allFunctions", "for (i, f) in p.fns.iter().enumerate() {\n        if f.intrinsic.is_some() {\n            continue;\n        }\n        scan(",
      "for (i, f) in p.fns.iter().take(0).enumerate() {\n        if f.intrinsic.is_some() {\n            continue;\n        }\n        scan("),
     ("fixedRecords", "Some(f) if *f == intrinsic_func(*i) => {}", "Some(_) => {}"),
-    ("optionalRecords", "|| *f != intrinsic_func(i)", "|| false"),
+    ("optionalRecords", "&& *f == intrinsic_func(i);", "&& true;"),
+    ("byteRecords", "if *f != intrinsic_func(i) {", "if false {"),
+    ("schemaRecords", "f.body.is_some() || !f.span.is_dummy()", "false || !f.span.is_dummy()"),
     ("rejectNonempty", "if g.obligations.ledger.is_empty() {", "if true {"),
 ]
 
@@ -156,6 +160,29 @@ def compiled_controls():
     print(f"Compiled the original Rust scan and compiler gate and distinguished {len(changed)} changed implementations.")
 
 
+def check_shapes(src):
+    """Reject unreviewed Rust changes even without a local Lean installation."""
+    # Generic instances, qualified trait names and inherent views
+    # require the same injective spelling in ledger statements.
+    guard = """if s.contains('<') || s.ends_with("::view") {"""
+    for old, new in [(guard, guard.replace("contains", "starts_with")),
+                     (guard, "if s.contains('<') {"),
+                     ('write!(text, "{b:02x}")', 'write!(text, "{b:x}")'),
+                     ("Ghost(GhostKind),", "Ghost(GhostKind), NewProof(Block),"),
+                     ("LemmaCall { lemma: LemmaId, args: Vec<Spec> },",
+                      "LemmaCall { lemma: LemmaId, args: Vec<Spec>, subproof: Vec<GhostStmt> },"),
+                     ("Ok((entries, out))", "Ok((entries.into_iter().take(1).collect(), out))")]:
+        if src.count(old) != 1:
+            raise ValueError(f"ambiguous shape control: {old}")
+        try:
+            translate(src.replace(old, new))
+        except ValueError as e:
+            if "unrecognized Core" not in str(e):
+                raise
+        else:
+            raise ValueError(f"shape control accepted: {new}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true")
@@ -168,23 +195,11 @@ def main():
         TARGET.write_text(output)
     elif TARGET.read_text() != output:
         raise ValueError("assumption ledger source projection changed")
+    check_shapes(src)
     if args.mutations:
-        for old, new in [("Ghost(GhostKind),", "Ghost(GhostKind), NewProof(Block),"),
-                         ("LemmaCall { lemma: LemmaId, args: Vec<Spec> },",
-                          "LemmaCall { lemma: LemmaId, args: Vec<Spec>, subproof: Vec<GhostStmt> },"),
-                         ("Ok((entries, out))", "Ok((entries.into_iter().take(1).collect(), out))")]:
-            if src.count(old) != 1:
-                raise ValueError(f"ambiguous shape control: {old}")
-            try:
-                translate(src.replace(old, new))
-            except ValueError as e:
-                if "unrecognized Core" not in str(e):
-                    raise
-            else:
-                raise ValueError(f"shape control accepted: {new}")
         check_mutations(src, translate, TARGET.name, ["AssumptionLedgerSource", "AssumptionLedger"],
                         [(old, new, "AssumptionLedger") for _, old, new in MUTATIONS])
-        print("Checked 16 altered traversal, validation and admission rules and three unexpected Core/ledger shapes.")
+        print("Checked 18 altered traversal, validation and admission rules and six unexpected Core/ledger or spelling shapes.")
     if args.compiled:
         compiled_controls()
 

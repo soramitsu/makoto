@@ -127,7 +127,7 @@ fn real_main(args: Vec<String>) -> i32 {
             } else if header || flags.iter().any(|f| f == "--library") {
                 kamotsu::native::emit_library(&verified, mode, header)
             } else {
-                kamotsu::native::emit(&verified, mode)
+                kamotsu::native::emit(&verified, mode, makoto_cgen::Target::native())
             };
             match emission {
                 Ok(c) => {

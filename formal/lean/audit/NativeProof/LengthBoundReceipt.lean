@@ -59,7 +59,7 @@ theorem sound (p g : Raw) (ok : establish p g = true) (lengths : Nat → Int)
       rw [conditions.1] at known
       simpa [conclusion,t,known] using conditions.2
 
-def certificate (e : Expected) : Cert := ⟨e,.bounds,[],[],[],[[1]]⟩
+def certificate (e : Expected) : Cert := ⟨e,.bounds,[],[],[],[[1]],false⟩
 
 def replay (p g : Raw) (kernel : DirectAffineGoal.Kernel) (fuel : Nat)
     (e : Expected) (bytes : Bytes) :=

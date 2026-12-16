@@ -265,7 +265,9 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         .map(|p| (p, "command line"))
         .unwrap_or((inputs.profile, inputs.profile_origin));
     let first = if release { profile } else { Profile::Linear };
-    let fallback = (!release && profile == Profile::Lean).then_some(profile.as_str());
+    let fallback = (!release && profile == Profile::Lean).then_some(inputs.profile_name(profile));
+    let first_name = inputs.profile_name(first);
+    let profile_name = inputs.profile_name(profile);
     let lean = profile == Profile::Lean;
 
     // Approval digests per command class. Measuring runs the fixed identification of the
@@ -316,8 +318,9 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
             (class, approval)
         })
         .collect();
+    let recipe_id = base.recipe.as_ref().map_or(makoto_cgen::recipe::RECIPE_ID, |(id, _)| id.as_str());
     let measured = match tools.native_measured() {
-        Some(Ok(_)) => Some(crate::native::recipe()),
+        Some(Ok(_)) => Some(crate::native::planned_recipe(base.services_recipe())),
         Some(Err(d)) => Some(Err(d.clone())),
         None => None,
     };
@@ -386,7 +389,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         })
     } else {
         json!({
-            "id": makoto_cgen::recipe::RECIPE_ID,
+            "id": recipe_id,
             "target": makoto_cgen::recipe::TARGET_NAME,
             "status": "unresolved",
             "unresolved": ["compiler", "linker", "sdk", "inspector"],
@@ -419,7 +422,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
     let mut kernels = Vec::new();
     if first == Profile::Linear {
         kernels.push(json!({
-            "profile": Profile::Linear.as_str(),
+            "profile": first_name,
             "status": "embedded",
             "build": toolchain.to_string(),
         }));
@@ -467,7 +470,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         }
         ctx.reporter.text(format!(
             "Makoto {}  {toolchain}\n",
-            crate::identity::MAKOTO_VERSION
+            inputs.language
         ));
         if let Some(digest) = inputs.source_lock {
             ctx.reporter.text(format!("Source lock  {digest}\n"));
@@ -596,8 +599,8 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         }
         ctx.reporter.text(format!(
             "\nProof profile  {} (from {origin})\nFirst producer  {}\n",
-            profile.as_str(),
-            first.as_str()
+            profile_name,
+            first_name
         ));
         if let Some(profile) = fallback {
             ctx.reporter
@@ -630,13 +633,14 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
                 ));
             }
             (_, true) => ctx.reporter.text("Native recipe  source library\n"),
-            (_, false) => ctx.reporter.text(format!("Native recipe  {} for {} (compiler, linker, SDK and inspector identities unresolved)\n", makoto_cgen::recipe::RECIPE_ID, makoto_cgen::recipe::TARGET_NAME)),
+            (_, false) => ctx.reporter.text(format!("Native recipe  {} for {} (compiler, linker, SDK and inspector identities unresolved)\n", recipe_id, makoto_cgen::recipe::TARGET_NAME)),
         }
         if binds_host_libraries && native_needed {
             let operations = host_operations.join(", ");
             match &host_measured {
                 Some(Ok(measured)) => {
-                    ctx.reporter.text(format!("Host inputs of checked native builds  (sources name {operations} host operations)\n"));
+                    let kind = if base.services_recipe() { "services releases" } else { "checked native builds" };
+                    ctx.reporter.text(format!("Host inputs of {kind}  (sources name {operations} host operations)\n"));
                     if let Some(headers) = measured.runtime_headers() {
                         ctx.reporter.text(format!("  host runtime headers  {headers}\n"));
                     }
@@ -686,9 +690,9 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
                 "edges": edges,
                 "replacements": replacements,
                 "proof_profile": {
-                    "name": profile.as_str(),
+                    "name": profile_name,
                     "origin": origin,
-                    "first": first.as_str(),
+                    "first": first_name,
                     "fallback": fallback,
                     "kernels": kernels,
                 },
@@ -697,7 +701,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
                 "host_libraries": host_libraries,
                 "steps": steps,
                 "toolchain": {
-                    "makoto": crate::identity::MAKOTO_VERSION,
+                    "makoto": inputs.language.as_str(),
                     "build": toolchain.to_string(),
                 },
                 "settings": settings,

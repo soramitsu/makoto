@@ -1,0 +1,166 @@
+// Use the archived safe binding and the same Rust reference as the headroom timing run.
+#[allow(dead_code)]
+mod corpus {
+    include!("selfcheck.rs");
+
+    @ORIGINAL@
+
+    const TOP: u64 = u64::MAX;
+    const SEED: Sums = (17, 31, 47, 53, 61, 71, 83);
+
+    fn set(t: &mut Sums, field: usize, high: u64, low: u64) {
+        let wide = (u128::from(high) << 64) | u128::from(low);
+        match field {
+            0 => t.0 = high,
+            1 => t.1 = wide,
+            2 => t.2 = wide,
+            3 => t.3 = wide,
+            4 => t.4 = high,
+            5 => t.5 = wide,
+            6 => t.6 = wide,
+            _ => unreachable!(),
+        }
+    }
+
+    #[derive(Default)]
+    struct Cases {
+        by_code: [usize; 7],
+        accepted: usize,
+    }
+
+    impl Cases {
+        fn run(&mut self, seed: Sums, cols: &ffi::Columns, lo: usize, hi: usize)
+                -> (usize, u8, Sums) {
+            let mut original = seed;
+            let (n, code) = original_record(&mut original, cols, lo, hi);
+            let expected = (n, code, original);
+            let mut room = seed;
+            let (i, rc) = ref_record(&mut room, cols, lo, hi);
+            let mut native = mk_totals(&seed);
+            let got = ffi::record_batch(&mut native, cols, lo, hi);
+            assert_eq!((i, rc, room), expected, "Rust headroom {lo}..{hi} from {seed:?}");
+            assert_eq!((got.accepted as usize, got.code, mk_sums(&native)), expected,
+                       "Makoto {lo}..{hi} from {seed:?}");
+            self.by_code[code as usize] += 1;
+            self.accepted += n;
+            expected
+        }
+    }
+
+    // Every row increments the selected counter or adds MAX to the selected sum.
+    fn maximal(rng: &mut Rng, field: usize) -> Receipt {
+        match field {
+            0..=2 => rng.maintenance(TOP, TOP),
+            3 => rng.maintenance(TOP, 0),
+            _ => rng.payment(TOP, TOP),
+        }
+    }
+
+    fn limits(cases: &mut Cases, rng: &mut Rng) {
+        for field in 0..7 {
+            let counter = field == 0 || field == 4;
+            let overflow = if counter { 4 } else { 5 };
+            let row = maximal(rng, field);
+            let mut cols = ffi::Columns::default();
+            for _ in 0..65_536 {
+                push_row(&mut cols, &row);
+            }
+            // Outside the range. The limit must use hi - lo, including at 65,535.
+            cols.kind[0] = 255;
+            for n in [1, 2, 3, 8, 63, 64, 255, 256, 65_534, 65_535] {
+                let len = n as u64;
+                let limit = TOP - len;
+                for high in [limit - 1, limit, limit + 1] {
+                    let mut seed = SEED;
+                    // Starting with low = len forces one carry on every addition.
+                    set(&mut seed, field, high, len);
+                    let (accepted, code, after) = cases.run(seed, &cols, 1, n + 1);
+                    let expected = if high > limit { (n - 1, overflow) } else { (n, 0) };
+                    assert_eq!((accepted, code), expected, "field {field}, high {high}");
+                    let mut target = after;
+                    set(&mut target, field, high + accepted as u64, len - accepted as u64);
+                    assert_eq!(after, target, "wrong last legal increment of field {field}");
+                }
+
+                // With one fewer carry, the fallback may still accept every row.
+                // Fill exactly to MAX, then require refusal with no partial credit.
+                let mut seed = SEED;
+                set(&mut seed, field, if counter { limit } else { limit + 1 }, len - 1);
+                let (accepted, code, full) = cases.run(seed, &cols, 1, n + 1);
+                assert_eq!((accepted, code), (n, 0));
+                let mut target = full;
+                set(&mut target, field, TOP, TOP);
+                assert_eq!(full, target);
+                assert_eq!(cases.run(full, &cols, 1, 2), (0, overflow, full));
+            }
+        }
+    }
+
+    fn early_stop(cases: &mut Cases, rng: &mut Rng) {
+        for field in 0..7 {
+            let row = maximal(rng, field);
+            for i in [0, 2] {
+                for code in [1, 2, 3, 6] {
+                    let mut rows = vec![row.clone(); 5];
+                    rows[i] = if code == 2 { rng.maintenance(1, 1) } else { rng.payment(1, 1) };
+                    let mut cols = columns(&rows);
+                    match code {
+                        1 => cols.scheduled[i] = 0,
+                        2 | 3 => cols.flags[i] = 0,
+                        6 => cols.kind[i] = 255,
+                        _ => unreachable!(),
+                    }
+                    // Test both paths. In the second case a valid maximal row
+                    // at the bad position would also have exhausted the field.
+                    for high in [TOP - 5, TOP - i as u64] {
+                        let mut seed = SEED;
+                        set(&mut seed, field, high, 5);
+                        let (n, rc, prefix) = cases.run(seed, &cols, 0, i);
+                        assert_eq!((n, rc), (i, 0));
+                        assert_eq!(cases.run(seed, &cols, 0, 5), (i, code, prefix));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn verify() {
+        let mut cases = Cases::default();
+        let mut rng = Rng(0x5287_cfd9_130e_a65b);
+        limits(&mut cases, &mut rng);
+        early_stop(&mut cases, &mut rng);
+        let mut full = SEED;
+        for field in 0..7 {
+            set(&mut full, field, TOP, TOP);
+        }
+        assert_eq!(cases.run(full, &columns(&[]), 0, 0), (0, 0, full));
+        let both = columns(&[rng.maintenance(1, 1), rng.payment(1, 1)]);
+        assert_eq!(cases.run(full, &both, 1, 1), (0, 0, full));
+        for i in 0..2 {
+            assert_eq!(cases.run(full, &both, i, i + 1), (0, 4, full));
+        }
+        // Independent full-width starting totals need not describe a ledger
+        // reachable from zero. Also force a near-full field in half the cases.
+        for trial in 0..4096 {
+            let mut seed = SEED;
+            for field in 0..7 {
+                set(&mut seed, field, rng.next(), rng.next());
+            }
+            if trial % 2 == 1 {
+                set(&mut seed, trial % 7, TOP - rng.next() % 4, rng.next());
+            }
+            let n = 1 + rng.next() as usize % 32;
+            let mut cols = ffi::Columns::default();
+            for _ in 0..n {
+                push_row(&mut cols, &rng.receipt());
+            }
+            cases.run(seed, &cols, 0, n);
+        }
+        println!("{} batches, {} accepted rows, outcomes 0..6 {:?}",
+                 cases.by_code.iter().sum::<usize>(), cases.accepted, cases.by_code);
+    }
+}
+
+fn main() {
+    corpus::verify();
+}

@@ -1,0 +1,93 @@
+// This driver is appended to an isolated copy of the executable definitions.
+// The tests and the arithmetic comparisons here run on the host.
+fn emit(value: [u8; 32])
+    uses io
+{
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        print_uint(value[i] as u64);
+        println();
+        i += 1;
+    }
+}
+
+fn probe_field(bytes: &[u8; 80])
+    uses io
+{
+    let mut a = ZERO;
+    let mut b = ZERO;
+    let mut words = [0u64; 10];
+    let mut i: usize = 0;
+    while i < 10
+        decreases 10 - i
+    {
+        let mut word = 0u64;
+        let mut j: usize = 0;
+        while j < 8
+            decreases 8 - j
+        {
+            word |= (bytes[8 * i + j] as u64) << ((8 * j) as u32);
+            j += 1;
+        }
+        words[i] = word;
+        a[i] = (word & 4294967295) as u32;
+        b[i] = (word >> 32) as u32;
+        i += 1;
+    }
+    let first = normalize(a);
+    let second = normalize(b);
+    emit(encode_field(normalize_wide(words)));
+    emit(encode_field(first));
+    emit(encode_field(second));
+    emit(encode_field(plus(a, b)));
+    emit(encode_field(minus(a, b)));
+    emit(encode_field(product(first, second)));
+}
+
+fn main() -> u8
+    uses io, time
+{
+    let now = os_steady_ms();
+    let passed = run_checks();
+    print_uint(if passed { 1 } else { 0 });
+    println();
+    let count = match read_byte() {
+        Some(v) => v,
+        None => {
+            return 1;
+        }
+    };
+    let mut left = count;
+    while left > 0
+        decreases left
+    {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        let mut c = [0u8; 32];
+        let mut wide = [0u8; 64];
+        let mut field = [0u8; 80];
+        let aa = fill(&mut a);
+        let bb = fill(&mut b);
+        let cc = fill(&mut c);
+        let dd = fill(&mut wide);
+        let ee = fill(&mut field);
+        if !aa || !bb || !cc || !dd || !ee {
+            return 2;
+        }
+        let admitted = is_prime_order_key(&a);
+        let equation = verify_equation(&a, &b, &c, &wide);
+        print_uint(if admitted { 1 } else { 0 });
+        print_uint(if equation { 1 } else { 0 });
+        println();
+        emit(reduce_scalar(&wide));
+        emit(scalar_mul_add(&a, &b, &c));
+        emit(basepoint_bytes(&a));
+        emit(montgomery_mul_clamped(&a, &b));
+        probe_field(&field);
+        left -= 1;
+    }
+    let end = read_byte();
+    if end == None { 0 } else { 3 }
+}

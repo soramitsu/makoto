@@ -82,7 +82,7 @@ fn transfer_check_test_build_release_and_verify() {
     assert_eq!(native.stdout, run.stdout);
 
     // Release, then independent verification with the built-in strict policy.
-    let r = kamotsu(pkg, &["build", "--release"]);
+    let r = kamotsu(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
     let rel = pkg.join("target/release");
     assert!(rel.join("transfer").is_file() && rel.join("transfer.ofuda").is_file() && rel.join("transfer.evidence").is_dir());
@@ -98,7 +98,7 @@ fn transfer_check_test_build_release_and_verify() {
     assert!(wording.contains("native code generated (trusted back end, stage s0)"), "{wording}");
     assert!(!wording.contains("validated") && !wording.contains("verified"), "release output claims more than happened:\n{wording}");
 
-    let v = kamotsu(pkg, &["verify", "target/release/transfer.ofuda", "target/release/transfer"]);
+    let v = kamotsu(pkg, &["verify", "--unreviewed", "target/release/transfer.ofuda", "target/release/transfer"]);
     assert_eq!(v.code, 0, "verify: {}", v.summary());
     let rec = v.record("verify").expect("a verify record");
     assert_eq!(rec["outcome"], "accepted");
@@ -114,7 +114,7 @@ fn transfer_check_test_build_release_and_verify() {
     // Reproducibility (a): an unchanged package rebuilt, under --locked, gives byte-identical
     // Core, goal list and executable.
     let (exe1, ofuda1) = release_files(pkg);
-    let r = kamotsu(pkg, &["build", "--release", "--locked"]);
+    let r = kamotsu(pkg, &["build", "--release", "--unreviewed", "--locked"]);
     assert_eq!(r.code, 0, "second release (--locked): {}", r.summary());
     let (exe2, ofuda2) = release_files(pkg);
     assert_eq!(exe1, exe2, "the executable differs between two release builds");
@@ -135,8 +135,8 @@ fn the_stock_producer_is_deterministic() {
     copy_package(&transfer(), b.path());
     let off = [("KAMOTSU_EVIDENCE_CACHE", "off")];
     let (ra, rb) = std::thread::scope(|s| {
-        let ta = s.spawn(|| kamotsu_env(a.path(), &["build", "--release"], &off));
-        let tb = s.spawn(|| kamotsu_env(b.path(), &["build", "--release"], &off));
+        let ta = s.spawn(|| kamotsu_env(a.path(), &["build", "--release", "--unreviewed"], &off));
+        let tb = s.spawn(|| kamotsu_env(b.path(), &["build", "--release", "--unreviewed"], &off));
         (ta.join().unwrap(), tb.join().unwrap())
     });
     assert_eq!(ra.code, 0, "{}", ra.summary());
@@ -159,7 +159,7 @@ fn a_debit_before_the_failure_return_is_refused_and_keeps_the_earlier_release() 
     let d = Dir::new("debit-first");
     let pkg = d.path();
     copy_package(&transfer(), pkg);
-    let good = kamotsu(pkg, &["build", "--release"]);
+    let good = kamotsu(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(good.code, 0, "{}", good.summary());
     let before = release_files(pkg);
     let releases = || std::fs::read_dir(pkg.join("target/releases")).unwrap().count();
@@ -171,7 +171,7 @@ fn a_debit_before_the_failure_return_is_refused_and_keeps_the_earlier_release() 
         "    if to > u64::MAX - amount {\n        return false;\n    }\n    from -= amount;\n",
         "    from -= amount;\n    if to > u64::MAX - amount {\n        return false;\n    }\n",
     );
-    let r = kamotsu(pkg, &["build", "--release"]);
+    let r = kamotsu(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 1, "{}", r.summary());
     assert!(r.has_error("K0301"), "{}", r.summary());
     let open = r.messages_of("K0201");
@@ -193,7 +193,7 @@ fn passing_the_same_balance_twice_is_a_loan_error() {
     assert_eq!(r.code, 1, "{}", r.summary());
     // Shimenawa: two exclusive loans of one root in one argument list.
     assert_eq!(r.errors(), vec!["E0652".to_string()], "{}", r.summary());
-    let r = kamotsu(pkg, &["build", "--release"]);
+    let r = kamotsu(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 1);
     assert!(!pkg.join("target/release").exists());
 }

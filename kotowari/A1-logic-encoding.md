@@ -21,7 +21,7 @@ particular their parenthesization — follows the layout rule of §8.1, as the L
 
 `MakotoPkg.Defs` imports `Makoto.Prelude` and `Makoto.Proof.Termination` and nothing else.
 `MakotoPkg.Goals` imports `MakotoPkg.Defs` and nothing else. Neither contains a theorem, an
-`axiom`, a tactic block other than the fixed `decreasing_by makoto_decreasing`, an attribute,
+`axiom`, a tactic block outside the fixed termination procedures in §7, an attribute,
 an option, a macro or a comment derived from source text. Everything Ukehi emits lies inside
 `namespace MakotoPkg`.
 
@@ -87,6 +87,28 @@ alphabet and never copies any other source text.
 | the arbitrary base value of a refinement declaration's goals | `self0` |
 | a binder renamed on a collision (below), *n* from 0 per declaration | `z<n>` |
 | synthetic `let` of a match scrutinee or of a bounded-quantifier endpoint in a recursive spec function, *N* from 0 in emission preorder (§7) | `m<N>` |
+
+**Synthetic types (rules version 2).** Instances, anonymous tuples, function types,
+closures and the private structure `{fields#S}` underlying a struct invariant use
+the following encoding. Replace the type component `<S>` with `0` followed by two
+lowercase hexadecimal digits for each byte of its canonical Core name (ch. 03 §6.1),
+in order.
+The module component is unchanged. Use the same component in declarations, references
+and the `tag_` and `field_` helpers. For example, the type component of `Result<u64,u8>`
+is `0526573756c743c7536342c75383e`. This encoding is reversible and no source
+identifier starts with a digit. An ordinary nominal type retains its source spelling.
+Tuple and tuple-struct fields are the consecutive decimal positions from zero, without
+leading zeroes, and generate `f_0`, `f_1`, and so on. All other fields must satisfy
+the source identifier rule.
+
+**Qualified and generic spec functions (rules version 2).** Encode a trait
+member such as `<main::Key as main::Ranked>::le`, a concrete instance such
+as `count<key::Key>`, or an inherent view such as `main::Key::view` or
+`main::Pair<u8,bool>::view` with the same leading `0` and lowercase
+hexadecimal byte pairs in the spec function component. Keep the module component
+and ordinary source identifiers unchanged, including a free function named
+`view`. An inherent view requires a module-qualified nominal owner and the
+exact suffix `::view`. Declarations, calls and generated proofs use the same spelling.
 
 **Injectivity.** In every class that embeds a source identifier, all numeric fields come
 before the first underscore and the identifier is everything after it: `x<k>_…` and
@@ -443,6 +465,19 @@ sequence-length lemmas, selection of the disjunct in component order and linear 
 on the leaves; no source hint, no assumption, not the equation being defined and no
 fallback may close it.
 
+For the [0.2 linked countdown](A3-native-linear.md), Ukehi retains the typed
+match let and names its branch equation `hbranch`. The generated
+[`decreasing_by` block](../crates/ukehi/src/defs.rs) applies
+`Makoto.Termination.embedLast` to the raw descent. It specializes the
+option premise of the active domain guard using the payload and `hbranch`,
+projects the invariant and the nonnegative depth bound, and rewrites the
+history to the reached constructor. It unfolds the checked rank helper,
+splits on the child's option, simplifies the invariant and goal under that
+equation, and discharges both integer cases with `omega`. The compiler
+derives the conjunction paths from the regenerated guard. The source and
+the certificate provide no tactic text. Other definitions retain the
+`makoto_decreasing` procedure.
+
 A source `requires` is never a hypothesis of the definition; it is part of the guard, and a
 well-definedness obligation at every call. The function's result `wf` is a `refinement`
 goal about its body under `D` (ch. 04 §2.9), not a property assumed of it: one goal, emitted
@@ -761,3 +796,69 @@ is in range under `i < a.len()`.) Quantified invariants need one step more: a pr
 binary search's invariant preservation instantiates the sortedness hypothesis at the
 midpoint before linear arithmetic closes it — the instantiation step the baseline portfolio
 must perform on its own (ch. 04 §6.2).
+
+## 11. Carriers and helpers for rules version 2 [0.2]
+
+These extend §3 to §8 for the constructs of ch. 03 §6. Prelude version 2 (`saniwa/0.2`)
+defines the helpers in the trusted prelude module `Makoto.V2`. Everything in §1 to §10
+is unchanged for programs that use no 0.2 construct.
+
+### 11.1 Carriers
+
+| Core type | Carrier |
+| --- | --- |
+| `Int(U128)`, `Int(I128)` | `Int` |
+| `Box(T)`, `Shared(T)` | `⟦T⟧` (erased) |
+| `Vec(T)` | `Makoto.V2.Vec ⟦T⟧`, the structure `{ elems : List α, cap : Int }`. Default `{ elems := [], cap := 0 }` |
+| `Mutex(T)`, `Atomic(T)`, `Task(T)` | `Unit` |
+| enum with payloads | the generated inductive with one constructor per variant, taking the payload carriers in order: `| v_Some (p0 : Int)` |
+| `MathMap(K, V)` | `⟦K⟧ → Option ⟦V⟧` |
+| `MathSet(T)` | `⟦T⟧ → Bool` |
+
+A recursive Core type (through `Box` or `Vec`) is a recursive or nested inductive. Mutually
+recursive types are emitted in one `mutual` block, in Core table order. Positivity holds
+because Core has no function types in data: function values are defunctionalised enums
+(D-168). `deriving DecidableEq` is requested for every generated inductive and structure.
+A type for which Lean cannot derive it (one with a `MathMap` or `MathSet` field, which Core
+forbids in executable types) does not occur.
+
+### 11.2 Helpers
+
+| Helper | Definition |
+| --- | --- |
+| `tag_<E> : T_<E> → Int` | the constructor index, by `match` |
+| `field_<E>_<k>_<i> : T_<E> → ⟦F⟧` | the `i`-th payload of variant `k`, and the carrier default on other variants |
+| `Makoto.V2.list_set l i x` | `List.set` at `i.toNat` when `0 ≤ i < len`, else `l` |
+| `Makoto.V2.list_slice l lo hi` | `(l.drop lo.toNat).take (hi - lo).toNat` |
+| `Makoto.V2.list_splice l lo hi m` | `l.take lo.toNat ++ m ++ l.drop hi.toNat` |
+| `Makoto.V2.cap v`, `v.elems` | the capacity, and the `Seq` view (`v@`) |
+| `Makoto.V2.Map.*`, `Makoto.V2.Set.*` | `empty`, `insert`, `remove`, `get`, `contains`, `dom`, `len` on the function carriers; `len` of a set is defined through a canonical duplicate-free list witness, and `Set.finite s` is `∃ l : List α, ∀ x, s x = true ↔ x ∈ l` |
+
+Each helper's well-definedness follows §6.2. Outside its domain, it returns the value
+stated, the same in every verifier.
+
+### 11.3 Well-formedness additions
+
+| Type | `wf(e)` |
+| --- | --- |
+| `Int(U128)` | `(0 : Int) ≤ e ∧ e ≤ (340282366920938463463374607431768211455 : Int)` |
+| `Int(I128)` | `(-170141183460469231731687303715884105728 : Int) ≤ e ∧ e ≤ (170141183460469231731687303715884105727 : Int)` |
+| `Vec(T)` | `Makoto.Seq.len e.elems ≤ Makoto.V2.cap e ∧ Makoto.V2.cap e ≤ (18446744073709551615 : Int) ∧ ∀ w<d>, … wf_T(Makoto.Seq.get e.elems w<d>)` |
+| `Slice(T)` | the 0.1 form with upper bound `(18446744073709551615 : Int)` in place of `65535` or `67108864` (ch. 04 §9.2) |
+| enum with payloads | `match e with` over the constructors, each arm the conjunction of `wf` of its payloads. An arm whose conjunction is `True` is `True`, and an enum whose arms are all `True` has `wf` `True` |
+| `MathMap(K, V)` | `Makoto.V2.Set.finite (Makoto.V2.Map.dom e) ∧ ∀ w<d> v<d>, e w<d> = some v<d> → wf_K(w<d>) ∧ wf_V(v<d>)` |
+| `MathSet(T)` | `Makoto.V2.Set.finite e ∧ ∀ w<d>, e w<d> = true → wf_T(w<d>)` |
+| `Box(T)`, `Shared(T)` | `wf_T(e)` |
+| `Mutex`, `Atomic`, `Task` | `True` |
+
+The binder for map values at depth `d` is `v<d>`, alongside `w<d>`. The hygiene rules of
+§5 apply.
+
+### 11.4 Statements
+
+The path facts of §8.3 extend with the equations of ch. 04 §9.3 and §9.7 to §9.9, written
+with these helpers. The fresh symbols `lk<s>_in` and `lk<s>_out` are named like `cr<s>`
+(§8.2) and allocated after `cr<s>` and before the `cw<s>_<j>` of the same statement. The
+names of monomorphised items, closures and function-type enums (ch. 03 §6.1) are encoded
+by §2's escaping of non-identifier characters. Their injectivity follows from that of the
+Core names.

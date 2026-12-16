@@ -9,6 +9,8 @@ open CarrierDefaults
 inductive Ref where
   | unit | boolean | machineInt (kind : Nat) | mathInt | mathNat
   | array (element : Ref) (length : Nat) | slice (element : Ref) | seq (element : Ref)
+  | vector (element : Ref) | boxed (element : Ref) | shared (element : Ref)
+  | mutex (element : Ref) | atomic (element : Ref) | task (element : Ref)
   | option (element : Ref) | named (id : Nat)
 
 abbrev Qualified := {t : Shape // valid t}
@@ -24,6 +26,9 @@ def resolve (table : Table) : Ref → Option Qualified
   | .array e n => do let t ← resolve table e; return ⟨.array t.val n,t.property⟩
   | .slice e => do let t ← resolve table e; return ⟨.slice t.val,t.property⟩
   | .seq e => do let t ← resolve table e; return ⟨.seq t.val,t.property⟩
+  | .vector e => do let t ← resolve table e; return ⟨.vector t.val,t.property⟩
+  | .boxed e | .shared e => resolve table e
+  | .mutex _ | .atomic _ | .task _ => some ⟨.unit,trivial⟩
   | .option e => do let t ← resolve table e; return ⟨.option t.val,t.property⟩
 
 def fields (table : Table) : List (String × Ref) → Option {fs : Fields // validFields fs}

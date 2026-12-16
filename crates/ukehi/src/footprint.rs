@@ -38,6 +38,15 @@ fn args<'a>(t: &'a Term, name: &str) -> Option<&'a [Term]> {
 }
 /// Recognize precisely ∀i, 0≤i → i<len(list) → lo≤get(list,i) ∧ get(list,i)≤hi.
 pub fn element_range(t: &Term) -> Option<(&Term, i128, i128)> {
+    let (list, None, lo, hi) = element_guard(t)? else {
+        return None;
+    };
+    Some((list, lo, hi))
+}
+
+/// Fixed arrays quantify up to a literal. A caller handling this form must
+/// establish that the literal equals the actual length of the subject.
+pub(crate) fn element_guard(t: &Term) -> Option<(&Term, Option<i128>, i128, i128)> {
     let Term::Forall(i, Carrier::Int, body) = t else {
         return None;
     };
@@ -48,19 +57,20 @@ pub fn element_range(t: &Term) -> Option<(&Term, i128, i128)> {
         return None;
     }
     let (k, n) = bin(bound, Op::Lt)?;
-    let [list] = args(n, "Makoto.Seq.len")? else {
-        return None;
-    };
     let (lower, upper) = bin(body, Op::And)?;
     let (lo, first) = bin(lower, Op::Le)?;
     let (second, hi) = bin(upper, Op::Le)?;
     let [subject, index] = args(first, "Makoto.Seq.get")? else {
         return None;
     };
-    if k != j || first != second || subject != list || index != j {
+    if k != j || first != second || index != j {
         return None;
     }
-    Some((list, integer(lo)?, integer(hi)?))
+    let bound = match args(n, "Makoto.Seq.len") {
+        Some([list]) if list == subject => None,
+        _ => Some(integer(n)?),
+    };
+    Some((subject, bound, integer(lo)?, integer(hi)?))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

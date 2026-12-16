@@ -21,6 +21,7 @@ structure Cert extends Expected where
   cuts : List (BitVec 32)
   steps : List Step
   weights : List Weights
+  prepared : Bool := false
 
 /-- Model each fallible verifier operation by its successful return.
 Neither the certificate nor the decoder can provide the goal or definitions. -/

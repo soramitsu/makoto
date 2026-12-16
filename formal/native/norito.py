@@ -46,6 +46,25 @@ def command(args, **kw):
     return subprocess.run(args, check=True, **kw)
 
 
+def parse_source_verification(parser, subparser=None):
+    """Forward operator trust inputs to a fresh Kamotsu replay when supplied."""
+    options = subparser or parser
+    options.add_argument("--policy", type=Path, help="trusted verifier policy for Kamotsu source replay")
+    options.add_argument("--reviews", type=Path, help="directory of detached specification reviews")
+    args = parser.parse_args()
+    policy = getattr(args, "policy", None)
+    reviews = getattr(args, "reviews", None)
+    if (policy is None) != (reviews is None):
+        parser.error("supply --policy and --reviews together")
+    args.review_flags = ()
+    if policy is not None:
+        if getattr(args, "source_replay", None) or getattr(args, "index_replays", None):
+            parser.error("--policy and --reviews require fresh Kamotsu verification")
+        # Some wrappers run Kamotsu from the checkout instead of the caller's cwd.
+        args.review_flags = ("--policy", policy.resolve(), "--reviews", reviews.resolve())
+    return args
+
+
 def write_json(path, value):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temp:
         name = Path(temp.name)
@@ -236,7 +255,7 @@ def verify(args):
         )
         with (work / "source-replay.log").open("wb") as log:
             command(
-                [args.kamotsu, "--package", PACKAGE, "verify", args.ofuda, args.artifact],
+                [args.kamotsu, "--package", PACKAGE, "verify", args.ofuda, args.artifact, *args.review_flags],
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 env=dict(os.environ, KAMOTSU_JOBS=os.getenv("KAMOTSU_JOBS", "10")),
@@ -298,7 +317,7 @@ def main():
     v.add_argument(
         "--require-complete", action="store_true", help="require whole-package functional refinement"
     )
-    args = cli.parse_args()
+    args = parse_source_verification(cli, v)
     if getattr(args, "benchmark_log", None) and not args.benchmark_image:
         cli.error("--benchmark-log requires --benchmark-image")
     for key in (

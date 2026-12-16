@@ -11,7 +11,7 @@ use makoto_core::*;
 use makoto_validate::pretty;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Enumerate every obligation of a program (ch. 04 §1–§2).
+/// Enumerate every obligation of a program (ch. 04 §1–§2) under rules version 1.
 ///
 /// The program is first checked with [`makoto_validate::validate_partial`]; its diagnostics
 /// are returned unchanged when it is rejected. The list is total and ordered: items in Core
@@ -22,19 +22,45 @@ use std::collections::{BTreeMap, BTreeSet};
 /// call site. `read_byte` uses the ordinary call rule with a fresh well-formed result and no
 /// postcondition, so every byte or clean EOF remains possible at each read.
 pub fn enumerate(p: &Program) -> Result<Obligations, Vec<Diagnostic>> {
+    enumerate_with(p, Rules::V1)
+}
+
+/// Enumerate every obligation of a program under the given rule version (ch. 04 §1–§2, §9).
+///
+/// - [`Rules::V1`] (manifest `0.1.0`): exactly the 0.1 behaviour. An external host record
+///   anywhere in the linked Core is refused with `U0006`, and any 0.2 construct with `U0002`.
+/// - [`Rules::V2`]: the three rules of ch. 04 §9.12 replace `U0006`: every intrinsic record
+///   needs its `std::intrinsics` contract (`U0007`), host contracts follow H1–H6 (`U0008`),
+///   and goals are generated per function, so an unused dependency function that calls a
+///   host operation no longer blocks the program.
+pub fn enumerate_with(p: &Program, rules: Rules) -> Result<Obligations, Vec<Diagnostic>> {
     makoto_validate::validate_partial(p)?;
-    let external: BTreeSet<_> = p.fns.iter().filter_map(|f| match f.intrinsic {
-        Some(Intrinsic::Host(op)) if op.needs_external_runtime() => Some(op.name()),
-        _ => None,
-    }).collect();
-    if !external.is_empty() {
-        return Err(vec![Diagnostic::error(
-            names::U_CHECKED_ONLY,
-            Span::DUMMY,
-            format!("compiler proof rules are missing for external host operations: {}", external.into_iter().collect::<Vec<_>>().join(", ")),
-        )]);
+    admit(p, rules)?;
+    enumerate_validated_with(p, rules).map_err(|d| vec![d])
+}
+
+/// The rule-version gate that precedes goal generation.
+pub(crate) fn admit(p: &Program, rules: Rules) -> Result<(), Vec<Diagnostic>> {
+    match rules {
+        Rules::V1 => {
+            let external: BTreeSet<_> = p.fns.iter().filter_map(|f| match f.intrinsic {
+                Some(Intrinsic::Host(op)) if op.needs_external_runtime() => Some(op.name()),
+                _ => None,
+            }).collect();
+            if !external.is_empty() {
+                return Err(vec![Diagnostic::error(
+                    names::U_CHECKED_ONLY,
+                    Span::DUMMY,
+                    format!("compiler proof rules are missing for external host operations: {}", external.into_iter().collect::<Vec<_>>().join(", ")),
+                )]);
+            }
+            if let Some((span, what)) = crate::profile::first_02_construct(p) {
+                return Err(vec![shape(span, format!("{what}: not supported by rules version 1"))]);
+            }
+            Ok(())
+        }
+        Rules::V2 => crate::contracts::check(p),
     }
-    enumerate_validated(p).map_err(|d| vec![d])
 }
 
 struct ItemOut {
@@ -57,6 +83,22 @@ fn item_name(q: &QName, span: Span) -> R<String> {
     Ok(q.to_string())
 }
 
+/// The item component of a function's identities. [0.2] Under rules version 2 an instance or
+/// synthetic function is named by its canonical name (ch. 04 §9.13, ch. 03 §6.1), so that
+/// adding or removing other items never changes its identities. A function's name never
+/// reaches the logic, so no Lean escaping is involved.
+fn fn_item_name(q: &QName, span: Span, rules: Rules) -> R<String> {
+    if rules == Rules::V2 && !names::is_ident(&q.name) {
+        names::ident(&q.module, "module", span)?;
+        if !names::is_canonical_item(&q.name) {
+            return Err(Diagnostic::error(names::U_IDENT, span, format!("function `{}` has neither an identifier nor a canonical instance name", q.name.escape_debug()))
+                .with_note("canonical names are those of ch. 03 §6.1: `f<u64>`, `<T as m::Tr>::m`, `T::m`, `f::{closure#0}`, `{fn#…}::call`"));
+        }
+        return Ok(q.to_string());
+    }
+    item_name(q, span)
+}
+
 fn example_name(q: &QName, span: Span) -> R<String> {
     names::ident(&q.module, "module", span)?;
     let k = q.name.strip_prefix("@example").unwrap_or("");
@@ -66,7 +108,9 @@ fn example_name(q: &QName, span: Span) -> R<String> {
     Ok(q.to_string())
 }
 
-pub(crate) fn enumerate_validated(p: &Program) -> R<Obligations> {
+/// Goal generation for a program that passed the validator and [`admit`].
+pub(crate) fn enumerate_validated_with(p: &Program, rules: Rules) -> R<Obligations> {
+    let _bounds = crate::render::SliceBounds::enter(p, rules);
     let mut items: Vec<ItemOut> = Vec::new();
     for t in &p.types {
         if let TypeDef::Refine(r) = t {
@@ -76,20 +120,20 @@ pub(crate) fn enumerate_validated(p: &Program) -> R<Obligations> {
     // Constants raise no obligations: the front end evaluates and checks them; `Program.consts`
     // is informational only, and uses arrive inlined with ordinary `Coerce` nodes.
     for (i, sf) in p.spec_fns.iter().enumerate() {
-        items.push(ItemOut { item: item_name(&sf.name, sf.span)?, kind: ItemKind::SpecFn, deps_of: None, drafts: spec_fn(p, SpecFnId(i as u32), sf)? });
+        items.push(ItemOut { item: fn_item_name(&sf.name, sf.span, rules)?, kind: ItemKind::SpecFn, deps_of: None, drafts: spec_fn(p, SpecFnId(i as u32), sf)? });
     }
     for (i, l) in p.lemmas.iter().enumerate() {
         let id = LemmaId(i as u32);
         let kind = if l.is_axiom() { ItemKind::Axiom } else { ItemKind::Lemma };
         let deps_of = if l.is_axiom() { None } else { Some(Callable::Lemma(id)) };
-        items.push(ItemOut { item: item_name(&l.name, l.span)?, kind, deps_of, drafts: lemma(p, id, l)? });
+        items.push(ItemOut { item: fn_item_name(&l.name, l.span, rules)?, kind, deps_of, drafts: lemma(p, id, l)? });
     }
     for (i, f) in p.fns.iter().enumerate() {
         if f.intrinsic.is_some() {
             continue;
         }
         let id = FnId(i as u32);
-        items.push(ItemOut { item: item_name(&f.name, f.span)?, kind: ItemKind::Function, deps_of: Some(Callable::Fn(id)), drafts: function(p, id, f)? });
+        items.push(ItemOut { item: fn_item_name(&f.name, f.span, rules)?, kind: ItemKind::Function, deps_of: Some(Callable::Fn(id)), drafts: function(p, id, f)? });
     }
     for ex in &p.examples {
         items.push(ItemOut { item: example_name(&ex.name, ex.span)?, kind: ItemKind::Example, deps_of: None, drafts: example(p, ex)? });
@@ -131,7 +175,7 @@ pub(crate) fn enumerate_validated(p: &Program) -> R<Obligations> {
             });
         }
     }
-    Ok(Obligations { list, ledger })
+    Ok(Obligations { list, ledger, rules })
 }
 
 // -------------------------------------------------------------------------------------------
@@ -189,6 +233,7 @@ fn contract(
     requires: &[Clause],
     ensures: &[Clause],
     decreases: &[Spec],
+    implementation: Option<&Func>,
     span: Span,
 ) -> R<Vec<Draft>> {
     let mut ex = Exec::new(p, locals, This::Other);
@@ -199,6 +244,15 @@ fn contract(
         ex.wd_top(&mut st, &mut env, &req.prop, Key::Decl)?;
         let t = Rn::new(p, &env, false).prop(&req.prop)?;
         st.fact(t, format!("requires clause {}", j + 1));
+    }
+    // §9.6. The implementation must admit *every* trait input, even if the
+    // implementation's own precondition would make its body unreachable.
+    if let Some(f) = implementation {
+        for req in &f.requires {
+            let claim = Rn::new(p, &ex.env(&st), false).prop(&req.prop)?;
+            ex.raise(&st, Key::Decl, Class::ImplContract, req.span,
+                format!("the trait precondition implies this requirement of `{}`", f.name), None, claim);
+        }
     }
     let pre = st.clone();
     // An arbitrary well-formed outcome.
@@ -226,6 +280,22 @@ fn contract(
         if matches!(d.ty, Ty::Slice(_)) {
             let entry = ex.entry[l.index()].clone().ok_or_else(|| shape(span, "`&mut` parameter without an entry value"))?;
             out.fact(eq(seq_len(v.clone()), seq_len(entry)), format!("the final referent of `{}` keeps its entry length", names::local_source(&d.origin)));
+        }
+    }
+    if let Some(f) = implementation {
+        // Start with the arbitrary outcome *before* adding any trait postconditions.
+        // A stronger body result cannot rescue a weaker advertised guarantee.
+        let mut refinement = out.clone();
+        let mut env = ex.env(&refinement);
+        env.result = r0.clone();
+        for (j, ens) in f.ensures.iter().enumerate() {
+            let fact = Rn::new(p, &env, false).prop(&ens.prop)?;
+            refinement.fact(fact, format!("implementation ensures clause {}", j + 1));
+        }
+        for ens in ensures {
+            let claim = Rn::new(p, &env, false).prop(&ens.prop)?;
+            ex.raise(&refinement, Key::Decl, Class::ImplContract, ens.span,
+                format!("the postcondition of `{}` implies this trait guarantee", f.name), None, claim);
         }
     }
     for (j, ens) in ensures.iter().enumerate() {
@@ -279,7 +349,7 @@ fn spec_fn(p: &Program, id: SpecFnId, sf: &SpecFn) -> R<Vec<Draft>> {
 /// `ensures` clause.
 fn lemma(p: &Program, id: LemmaId, l: &Lemma) -> R<Vec<Draft>> {
     let params: Vec<(LocalId, ParamMode)> = l.params.iter().map(|x| (*x, ParamMode::Value)).collect();
-    let mut drafts = contract(p, &l.locals, &params, &Ty::Unit, &l.requires, &l.ensures, &l.decreases, l.span)?;
+    let mut drafts = contract(p, &l.locals, &params, &Ty::Unit, &l.requires, &l.ensures, &l.decreases, None, l.span)?;
     if let Some(body) = &l.body {
         let mut ex = Exec::new(p, &l.locals, This::Lemma(id));
         let mut st = entry_state(&mut ex, &l.params, l.span)?;
@@ -298,7 +368,12 @@ fn lemma(p: &Program, id: LemmaId, l: &Lemma) -> R<Vec<Draft>> {
 /// A function: its contract, then its body (ch. 04 §2.5).
 fn function(p: &Program, id: FnId, f: &Func) -> R<Vec<Draft>> {
     let params: Vec<(LocalId, ParamMode)> = f.params.iter().map(|x| (x.local, x.mode)).collect();
-    let mut drafts = contract(p, &f.locals, &params, &f.ret, &f.requires, &f.ensures, &f.decreases, f.span)?;
+    let mut drafts = contract(p, &f.locals, &params, &f.ret, &f.requires, &f.ensures, &f.decreases, None, f.span)?;
+    if let Some(t) = &f.trait_contract {
+        // Signature refinements already follow from wf. Never grant an
+        // implementation requirement as a premise based on its origin tag.
+        drafts.extend(contract(p, &f.locals, &params, &f.ret, &t.requires, &t.ensures, &[], Some(f), f.span)?);
+    }
     let body = f.body.as_ref().ok_or_else(|| shape(f.span, "a function without a body"))?;
     let mut ex = Exec::new(p, &f.locals, This::Fn(id));
     let ids: Vec<LocalId> = params.iter().map(|(l, _)| *l).collect();

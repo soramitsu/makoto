@@ -501,12 +501,14 @@ fn only_a_fully_pinned_release_can_be_verified_away_from_the_original_root() {
     let (selection, _) = pinned_registry(&pinned);
     let editable = EditableRegistry::new(&[]);
     let reporter = Reporter::silent();
-    let outside = Ctx::new(tmp.path().to_path_buf(), &reporter);
+    let mut outside = Ctx::new(tmp.path().to_path_buf(), &reporter);
+    outside.request.unreviewed = true;
     for (root, lock, portable) in [
         (pinned.as_path(), &selection, true),
         (editable.root.path(), &editable.starting, false),
     ] {
-        let ctx = Ctx::new(root.to_path_buf(), &reporter);
+        let mut ctx = Ctx::new(root.to_path_buf(), &reporter);
+        ctx.request.unreviewed = true;
         let mut options = release::ReleaseOptions {
             locked: false,
             prove: crate::prove::ProveOptions {

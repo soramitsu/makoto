@@ -42,6 +42,7 @@ pub mod proof_profile;
 pub mod prove;
 pub mod release;
 pub mod report;
+pub mod review;
 pub mod sources;
 pub mod verify;
 #[cfg(windows)]

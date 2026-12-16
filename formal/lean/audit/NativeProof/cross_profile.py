@@ -8,19 +8,25 @@ from pathlib import Path
 import re
 import subprocess
 
+from fixture_cli import rehearsal_flags
+
 SOURCE_FIELDS = ("edition", "package", "core", "sources", "definitions", "interfaces", "examples",
                  "entry_points", "capabilities", "environment")
 GOAL_FIELDS = ("id", "class", "span", "goal", "depends_on")
 FOUNDATIONS = {"propext", "Classical.choice", "Quot.sound"}
 
 
-def verified(package, verifier, certificate, checker):
+def verified(package, verifier, certificate, checker, *, policy=None, reviews=None):
     raw = certificate.read_bytes()
     manifest = json.loads(raw)
     if manifest["toolchain"]["kernel"]["name"] != checker:
         raise ValueError(f"{certificate} was not issued under {checker}")
-    command = [verifier.resolve(), "--message-format", "json", "--package", package, "verify",
-               certificate.resolve(), certificate.resolve().with_suffix("")]
+    if (policy is None) != (reviews is None):
+        raise ValueError("provide both the operator policy and the detached reviews")
+    flags = (rehearsal_flags(verifier.resolve()) if policy is None
+             else ("--policy", policy.resolve(strict=True), "--reviews", reviews.resolve(strict=True)))
+    command = [verifier.resolve(), "--message-format", "json", "--package", package,
+               "verify", *flags, certificate.resolve(), certificate.resolve().with_suffix("")]
     replay = subprocess.run(command, stdout=subprocess.PIPE, text=True,
                             env={**os.environ, "KAMOTSU_EVIDENCE_CACHE": "off"})
     if replay.returncode:
@@ -30,6 +36,8 @@ def verified(package, verifier, certificate, checker):
                 if (r := json.loads(line)).get("kind") == "verify"]
     if len(receipts) != 1 or receipts[0].get("outcome") != "accepted" or receipts[0].get("ofuda") != expected:
         raise ValueError(f"{verifier} did not accept the supplied bytes of {certificate}")
+    if policy is not None and receipts[0].get("reviewed") is not True:
+        raise ValueError(f"{verifier} did not confirm signed review of {certificate}")
     return manifest, expected
 
 

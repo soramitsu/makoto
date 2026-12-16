@@ -11,7 +11,7 @@ import tempfile
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from macho import Image, require
-from norito import ROOT, command, digest, sha, snapshot_source, source_obligations, write_json
+from norito import ROOT, command, digest, parse_source_verification, sha, snapshot_source, source_obligations, write_json
 from release.benchmark import machine_contracts
 from release.benchmark_core import bind_encoder
 
@@ -19,12 +19,12 @@ sys.path.insert(0, str(ROOT / "examples/norito/benchmark"))
 from typed import build_adapter
 
 
-def qualify(stage, package, compiler, kamotsu, ofuda, core, expected):
+def qualify(stage, package, compiler, kamotsu, ofuda, core, expected, review_flags=()):
     cert, artifact = snapshot_source(stage / "source", ofuda, core)
     source = json.loads(cert.read_bytes())
     canonical = artifact.read_bytes()
     with (stage / "source-replay.jsonl").open("wb") as log:
-        command([kamotsu, "--message-format", "json", "--package", package, "verify", cert, artifact],
+        command([kamotsu, "--message-format", "json", "--package", package, "verify", cert, artifact, *review_flags],
                 stdout=log)
     messages = [json.loads(line) for line in (stage / "source-replay.jsonl").read_bytes().splitlines()]
     verified, = (m for m in messages if m["kind"] == "verify")
@@ -82,10 +82,10 @@ def main():
     for arg in ("package", "compiler", "kamotsu", "ofuda", "core", "out"):
         parser.add_argument("--" + arg, required=True, type=lambda value: Path(value).resolve())
     parser.add_argument("--image", type=Path, help="require a byte-for-byte rebuild of this library")
-    args = parser.parse_args()
+    args = parse_source_verification(parser)
     args.out.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(dir=args.out, prefix="proofs-"))
-    report = qualify(stage, args.package, args.compiler, args.kamotsu, args.ofuda, args.core, args.image)
+    report = qualify(stage, args.package, args.compiler, args.kamotsu, args.ofuda, args.core, args.image, args.review_flags)
     report["proof_directory"] = stage.name
     write_json(stage / "prepared-library.json", report)
     write_json(args.out / "prepared-library.json", report)

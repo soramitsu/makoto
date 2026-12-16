@@ -131,9 +131,18 @@ impl Source<'_> {
             SeqPush(a, b) | SeqConcat(a, b) => opaque(vec![child(a)?, child(b)?]),
             Old(a) | Field(a, _) | Repeat(a, _) | Some(a) => opaque(vec![child(a)?]),
             SeqLit(xs) | Array(xs) | Struct(_, xs) | Machine(_, _, xs) => opaque(self.args(xs, d)?),
-            SelfValue | Result | Unit | IntMin(_) | IntMax(_) | SeqEmpty | None | Variant(..) => {
-                opaque(vec![])
+            SelfValue | Result | Unit | IntMin(_) | IntMax(_) | SeqEmpty | None => opaque(vec![]),
+            Variant(_, _, payload) if payload.is_empty() => opaque(vec![]),
+            // Collections supply no arithmetic facts, including cardinality.
+            // Keep every operand so a recursive call in any position must
+            // decrease under its actual guard in both structural walks.
+            MapEmpty | SetEmpty => opaque(vec![]),
+            MapDom(s) | SetLen(s) => opaque(vec![child(s)?]),
+            MapRemove(m, k) | MapGet(m, k) | SetInsert(m, k) | SetRemove(m, k) | SetContains(m, k) => {
+                opaque(vec![child(m)?, child(k)?])
             }
+            MapInsert(m, k, v) => opaque(vec![child(m)?, child(k)?, child(v)?]),
+            Variant(..) | Tag(_) | Capacity(_) => return Err("unsupported operation in countdown source"),
         })
     }
     fn args(&mut self, args: &[Spec], d: usize) -> Result<Vec<Term>, &'static str> {

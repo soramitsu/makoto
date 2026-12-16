@@ -22,6 +22,7 @@ pub(super) fn owners(f: &Frozen) -> BTreeMap<String, String> {
     if f.closure.kind == Kind::Library {
         map.insert("main".into(), f.closure.root.clone());
     }
+    surface::include_prelude(&mut map);
     map
 }
 
@@ -97,9 +98,9 @@ fn alias_exposures(pkg: &Package, owners: &BTreeMap<String, String>) -> Result<B
 }
 
 const POLICY_FIELDS: &[&str] = &[
-    "minimum_stage", "positive_examples", "negative_examples", "families",
+    "minimum_stage", "positive_examples", "negative_examples", "review_attestations", "families",
     "empty_ledger", "verified_dependencies", "public_contracts_in_spec_files",
-    "sequential_only", "capabilities",
+    "sequential_only", "capabilities", "allow_partial",
 ];
 
 pub(super) fn compare(old: &Frozen, a: &Package, new: &Frozen, b: &Package) -> Result<Comparison, String> {

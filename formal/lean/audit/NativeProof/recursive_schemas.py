@@ -8,6 +8,10 @@ depends on is a listed alternative that becomes a constant of
 RecursiveSchemasSource.lean. Any other change to the pinned text is rejected
 and needs a new interpretation. The pins compare normalized text; they do not
 execute the Rust code.
+
+The Lean model covers the ordinary measure path. In revisions with linked
+folds we also check the exact fallback dispatch, outside that model. The
+linked recognizer's own admission conditions need separate qualification.
 """
 
 import argparse
@@ -193,9 +197,15 @@ MEASURE = (
     "SpecKind::SeqLen(s)=>Some(Measure::Length(param(s,true)?)),_=>None,}}"
 )
 
+LINKED_MODULE = "pub(crate)modlinked;"
+LINKED_DISPATCH = (
+    "ifmatches!(f.decreases.as_slice(),[Spec{kind:SpecKind::Call(..),..}])"
+    "&&linked::admit(p,f)?{returnOk(Ok(()));}"
+)
 ASSESS = [
-    "fnassess(p:&Program,f:&SpecFn)->Result<Check,Diagnostic>{letSome(measure)=measure(f)else"
-    "{returnOk(Err(MEASURE));};iff.params.len()>128{returnOk(Err(LIMIT));}"
+    "fnassess(p:&Program,f:&SpecFn)->Result<Check,Diagnostic>{letSome(measure)=measure(f)else{",
+    flag("_linked", LINKED_DISPATCH),
+    "returnOk(Err(MEASURE));};iff.params.len()>128{returnOk(Err(LIMIT));}"
     "letparams:Vec<_>=f.params.iter().map(|_|Bv::new(\"parameter\")).collect();"
     "letmutsrc=source::Source{program:p,params:f.params.iter().copied().zip(params.iter().cloned()).collect(),"
     "bound:BTreeMap::new(),budget:Budget{left:MAX_NODES},};letmutraw=Descent::new(&f.name,measure,&params);"
@@ -232,6 +242,10 @@ def admission(countdown):
     if not rest.startswith("fnassess("):
         raise ValueError("unsupported admission sequence")
     found = lift(rest, ASSESS, "admission sequence")
+    # Historical --repo inputs have neither the linked module nor the
+    # fallback. Omitting the fallback in a linked revision must fail.
+    if body.count(LINKED_MODULE) != int(found.pop("_linked")):
+        raise ValueError("unsupported linked admission dispatch")
     return {"maxDepth": int(depth[0].replace("_", "")), "maxNodes": int(nodes[0].replace("_", "")), **found}
 
 
@@ -332,6 +346,21 @@ CASES = [
 
 def run_mutations(repo, lean, lean_path):
     sources = {DESCENT: (repo / DESCENT).read_text(), COUNTDOWN: (repo / COUNTDOWN).read_text()}
+    countdown = sources[COUNTDOWN]
+    if LINKED_MODULE in compact(countdown):
+        from countdown_projection import LINKED_DISPATCH_MUTATIONS
+
+        for old, new in LINKED_DISPATCH_MUTATIONS:
+            if countdown.count(old) != 1:
+                raise ValueError(f"missing unique dispatch mutation site: {old!r}")
+            try:
+                admission(countdown.replace(old, new))
+            except ValueError as err:
+                if str(err) != "unsupported admission sequence":
+                    raise
+            else:
+                raise ValueError(f"unexpected accepted dispatch mutation: {new!r}")
+        print(f"Rejected {len(LINKED_DISPATCH_MUTATIONS)} changed linked dispatches.")
     deps = [HERE, *[Path(p) / "audit/NativeProof" for p in lean_path.split(os.pathsep) if p]]
     for case in [None, *CASES]:
         changed = dict(sources)

@@ -1,0 +1,459 @@
+diff --git a/README.md b/README.md
+index e0a9af66ae652927de0b65e940960d9b8b6e23a1..4edff3b173992d3d632a86601602417f31cdd690 100644
+--- a/README.md
++++ b/README.md
+@@ -13,6 +13,6 @@ kamotsu --package conformance test --native
+ python3 conformance/compare.py
+ ```
+
+-With the Cargo dependencies cached, the differential checks 384 hash results and 384 field doublings against the locked RustCrypto `polyval 0.7.3` on the checked native backend and reference interpreter. The inputs exercise all key and block bit positions and independent segments from zero to 65 bytes.
++With the Cargo dependencies cached, the differential checks 384 hash results and 384 field doublings against the locked RustCrypto `polyval 0.7.3` on the checked native backend and reference interpreter. The inputs exercise all key and block bit positions and independent segments from zero to 65 bytes. A final case checks that separately padded segments of 1 and 15 bytes hash like the same bytes absorbed as two whole blocks, as in RustCrypto.
+
+ Licensed under Apache-2.0.
+diff --git a/conformance/compare.py b/conformance/compare.py
+index 804142d6835fe3fe6bf6f33cc2225d0be5e96631..bcb533ea0c25600949f066acfb98b27a963cab2c 100644
+--- a/conformance/compare.py
++++ b/conformance/compare.py
+@@ -17,8 +17,13 @@ def main():
+     parser.add_argument("--backend", choices=("both", "interpreter", "native"), default="both")
+     args = parser.parse_args()
+     expected = output("cargo", "run", "--quiet", "--locked", "--offline")
+-    if len(expected) != 384 or any(len(line.split()) != 32 for line in expected):
++    if len(expected) != 385 or any(len(line.split()) != 32 for line in expected):
+         raise ValueError("unexpected reference output dimensions")
++    # The last line holds one tag from separately padded segments and one
++    # from the same bytes absorbed as whole blocks; they must agree.
++    segments = expected[-1].split()
++    if segments[:16] != segments[16:]:
++        raise ValueError("RustCrypto padded segments differ from whole blocks")
+     for backend in ("native", "interpreter"):
+         if args.backend not in ("both", backend):
+             continue
+@@ -29,11 +34,15 @@ def main():
+             command = [args.kamotsu, "run"]
+         # Each interpreter invocation stays inside the normal instruction budget.
+         actual = []
+-        for batch in range(24):
++        for batch in range(25):
+             actual.extend(output(*command, data=bytes([batch])))
+         if actual != expected:
+             raise ValueError(f"{backend} POLYVAL differs from RustCrypto")
+-        print(f"{backend} matched RustCrypto polyval 0.7.3 on 384 digests and 384 field doublings.", flush=True)
++        print(
++            f"{backend} matched RustCrypto polyval 0.7.3 on 384 digests, 384 field doublings"
++            " and the padded-segment case.",
++            flush=True,
++        )
+
+
+ if __name__ == "__main__":
+diff --git a/conformance/reference.rs b/conformance/reference.rs
+index eace3c35e9f7c88004c0f1b3dc5c146b7959c882..abbf7870a0438be482c9539a77f754b8c77d5800 100644
+--- a/conformance/reference.rs
++++ b/conformance/reference.rs
+@@ -36,4 +36,26 @@ fn main() {
+                 .join(" ")
+         );
+     }
++    // Segments padded separately, then the same bytes as two whole blocks.
++    let key = [0x39u8; 16];
++    let mut padded = Polyval::new(&key.into());
++    padded.update_padded(&[0xa7]);
++    padded.update_padded(&[]);
++    padded.update_padded(&[0x4f; 15]);
++    let mut first = [0u8; 16];
++    first[0] = 0xa7;
++    let mut second = [0x4fu8; 16];
++    second[15] = 0;
++    let mut raw = Polyval::new(&key.into());
++    raw.update(&[first.into(), second.into()]);
++    println!(
++        "{}",
++        padded
++            .finalize()
++            .iter()
++            .chain(raw.finalize().iter())
++            .map(u8::to_string)
++            .collect::<Vec<_>>()
++            .join(" ")
++    );
+ }
+diff --git a/conformance/src/main.mkt b/conformance/src/main.mkt
+index cebabc1fab8f6cd8bf1cd4a44157f97735ab7b1c..cd9331afa9203e47de36d2cd332bf523e51fb309 100644
+--- a/conformance/src/main.mkt
++++ b/conformance/src/main.mkt
+@@ -7,7 +7,11 @@ fn main()
+             return;
+         },
+     };
+-    if batch >= 24 {
++    if batch == 24 {
++        padded_segments_are_independent_and_the_empty_segment_is_neutral();
++        return;
++    }
++    if batch > 24 {
+         return;
+     }
+     let mut case = 16 * batch;
+@@ -196,8 +200,11 @@ fn rfc_polynomial_hash_and_corrected_field_doubling() {
+     assert empty && !backwards && !past && after == hash;
+ }
+
+-#[test]
+-fn padded_segments_are_independent_and_the_empty_segment_is_neutral() {
++// Batch 24: segments padded separately against the same blocks absorbed
++// whole. compare.py checks both values against RustCrypto and each other.
++fn padded_segments_are_independent_and_the_empty_segment_is_neutral()
++    uses io
++{
+     let key = [0x39u8; 16];
+     let one = [0xa7u8; 1];
+     let tail = [0x4fu8; 15];
+@@ -215,5 +222,23 @@ fn padded_segments_are_independent_and_the_empty_segment_is_neutral() {
+     polyval::update(&mut raw, &second_block);
+     let actual = polyval::finalize(&padded);
+     let expected = polyval::finalize(&raw);
+-    assert actual == expected;
++    let mut j: usize = 0;
++    while j < 16
++        decreases 16 - j
++    {
++        if j > 0 {
++            print_str(" ");
++        }
++        print_uint(actual[j] as u64);
++        j += 1;
++    }
++    j = 0;
++    while j < 16
++        decreases 16 - j
++    {
++        print_str(" ");
++        print_uint(expected[j] as u64);
++        j += 1;
++    }
++    println();
+ }
+diff --git a/src/polyval.mkt b/src/polyval.mkt
+index ba953470e7d21725d23b3a4c3e7a5203fc092089..1b11a38a5ebe27e1f0e04f0d6b0220d40923586e 100644
+--- a/src/polyval.mkt
++++ b/src/polyval.mkt
+@@ -1,9 +1,12 @@
+ fn read_half(block: &[u8; 16], offset: usize) -> u64
+     requires offset <= 8
++    ensures result == le_word(block, offset as int, 8)
+ {
+     let mut half = 0u64;
+     let mut i: usize = 0;
+     while i < 8
++        invariant i <= 8
++        invariant half == le_word(block, offset as int, i as int)
+         decreases 8 - i
+     {
+         half = half | ((block[offset + i] as u64) <<% ((i as u32) * 8));
+@@ -12,11 +15,15 @@ fn read_half(block: &[u8; 16], offset: usize) -> u64
+     half
+ }
+
+-fn little_bytes(low: u64, high: u64) -> [u8; 16] {
++fn little_bytes(low: u64, high: u64) -> [u8; 16]
++    ensures result == le_bytes(low, high, 16)
++{
+     let words = [low, high];
+     let mut out = [0u8; 16];
+     let mut i: usize = 0;
+     while i < 16
++        invariant i <= 16
++        invariant out == le_bytes(low, high, i as int)
+         decreases 16 - i
+     {
+         out[i] = (words[i / 8] >> (((i % 8) as u32) * 8)) as% u8;
+@@ -61,6 +68,19 @@ pub fn update(state: &mut Polyval, block: &[u8; 16]) {
+     let mut low = 0u64;
+     let mut i: usize = 0;
+     while i < 128
++        invariant i <= 128
++        invariant [x_high, x_low, v_high, v_low, high, low]
++            == dot_steps(
++                [
++                    state.high ^ le_word(block, 8, 8),
++                    state.low ^ le_word(block, 0, 8),
++                    state.key_high,
++                    state.key_low,
++                    0u64,
++                    0u64,
++                ],
++                i as int,
++            )
+         decreases 128 - i
+     {
+         let include = 0u64 -% (x_high >> 63);
+@@ -83,6 +103,9 @@ pub fn update_padded_range(state: &mut Polyval, data: &[u8], start: usize, end:
+     }
+     let mut pos = start;
+     while pos < end
++        invariant start <= pos && pos <= end && end <= data.len()
++        invariant state.key_high == old(state).key_high && state.key_low == old(state).key_low
++        invariant pos == start ==> state == old(state)
+         decreases end - pos
+     {
+         let mut block = [0u8; 16];
+@@ -90,6 +113,7 @@ pub fn update_padded_range(state: &mut Polyval, data: &[u8], start: usize, end:
+         let count = if remain < 16 { remain } else { 16 };
+         let mut i: usize = 0;
+         while i < count
++            invariant i <= count && count <= 16 && pos + count <= end
+             decreases count - i
+         {
+             block[i] = data[pos + i];
+diff --git a/src/polyval.spec.mkt b/src/polyval.spec.mkt
+index 561bae1b23a4d441da33c66d474fea5ceeaa7252..68bb063765f3b19821e4a0d8c390cee7eac5fa45 100644
+--- a/src/polyval.spec.mkt
++++ b/src/polyval.spec.mkt
+@@ -6,23 +6,240 @@ pub struct Polyval {
+     low: u64,
+ }
+
++/// Little-endian value of the first n bytes of block[at..at + 8].
++pub spec fn le_word(block: [u8; 16], at: int, n: int) -> u64
++    requires 0 <= at <= 8
++    requires 0 <= n <= 8
++    decreases n
++{
++    if n == 0 {
++        0u64
++    } else {
++        le_word(block, at, n - 1) | ((block[at + n - 1] as u64) <<% (((n - 1) * 8) as u32))
++    }
++}
++
++/// The first n bytes of the little-endian encoding of the 128-bit value high:low.
++pub spec fn le_bytes(low: u64, high: u64, n: int) -> [u8; 16]
++    requires 0 <= n <= 16
++    decreases n
++{
++    if n == 0 {
++        [0u8; 16]
++    } else {
++        let words = [low, high];
++        let i = n - 1;
++        le_bytes(low, high, n - 1).update(i, (words[i / 8] >> (((i % 8) * 8) as u32)) as% u8)
++    }
++}
++
++/// The little-endian field element multiplied by x modulo the POLYVAL polynomial.
++pub spec fn times_x(block: [u8; 16]) -> [u8; 16] {
++    let low = le_word(block, 0, 8);
++    let high = le_word(block, 8, 8);
++    let carry = high >> 63;
++    let reduction = 0u64 -% carry;
++    le_bytes(
++        (low <<% 1) ^ carry,
++        (high <<% 1) ^ (low >> 63) ^ (0xc200000000000000u64 & reduction),
++        16,
++    )
++}
++
++/// The zero accumulator for a key, holding H/x as the subkey.
++pub spec fn keyed(key: [u8; 16]) -> Polyval {
++    let low = le_word(key, 0, 8);
++    let high = le_word(key, 8, 8);
++    let reduction = 0u64 -% (low & 1);
++    Polyval {
++        key_high: (high >> 1) ^ (0xe100000000000000u64 & reduction),
++        key_low: (low >> 1) | (high <<% 63),
++        high: 0,
++        low: 0,
++    }
++}
++
++// The first n steps of dot(X, H) = X * H * x^-128, over the words
++// [x_high, x_low, v_high, v_low, high, low]. Each step adds V when the top
++// bit of X is set, shifts X left and divides V by x.
++spec fn dot_steps(start: [u64; 6], n: int) -> [u64; 6]
++    requires 0 <= n <= 128
++    decreases n
++{
++    if n == 0 {
++        start
++    } else {
++        let v = dot_steps(start, n - 1);
++        let include = 0u64 -% (v[0] >> 63);
++        let reduce = 0u64 -% (v[3] & 1);
++        [
++            (v[0] <<% 1) | (v[1] >> 63),
++            v[1] <<% 1,
++            (v[2] >> 1) ^ (0xe100000000000000u64 & reduce),
++            (v[3] >> 1) | (v[2] <<% 63),
++            v[4] ^ (v[2] & include),
++            v[5] ^ (v[3] & include),
++        ]
++    }
++}
++
++/// The accumulator after adding one block and multiplying by the subkey.
++pub spec fn absorbed(state: Polyval, block: [u8; 16]) -> Polyval {
++    let v = dot_steps(
++        [
++            state.high ^ le_word(block, 8, 8),
++            state.low ^ le_word(block, 0, 8),
++            state.key_high,
++            state.key_low,
++            0u64,
++            0u64,
++        ],
++        128,
++    );
++    Polyval { key_high: state.key_high, key_low: state.key_low, high: v[4], low: v[5] }
++}
++
++/// The 128-bit accumulator value in little-endian field order.
++pub spec fn field_bytes(state: Polyval) -> [u8; 16] {
++    le_bytes(state.low, state.high, 16)
++}
++
+ /// Initialize the accumulator to zero and prepare the 128-bit POLYVAL subkey.
+-pub fn new(key: &[u8; 16]) -> Polyval;
++pub fn new(key: &[u8; 16]) -> Polyval
++    ensures result == keyed(key);
+
+ /// Absorb a single complete 16-byte block.
+-pub fn update(state: &mut Polyval, block: &[u8; 16]);
++pub fn update(state: &mut Polyval, block: &[u8; 16])
++    ensures state == absorbed(old(state), block);
+
+ /// Absorb a half-open range, zero-padding its final partial block. Invalid ranges
+ /// return false with the accumulator unchanged.
+ pub fn update_padded_range(state: &mut Polyval, data: &[u8], start: usize, end: usize) -> bool
+     ensures result == (start <= end && end <= data.len())
+-    ensures !result ==> state == old(state);
++    ensures !result ==> state == old(state)
++    ensures state.key_high == old(state).key_high && state.key_low == old(state).key_low
++    ensures start == end ==> state == old(state);
+
+ /// Absorb one independent byte string. A partial last block gets zero padding.
+-pub fn update_padded(state: &mut Polyval, data: &[u8]);
++pub fn update_padded(state: &mut Polyval, data: &[u8])
++    ensures state.key_high == old(state).key_high && state.key_low == old(state).key_low
++    ensures data.len() == 0 ==> state == old(state);
+
+ /// Return the current 128-bit POLYVAL value in little-endian field order.
+-pub fn finalize(state: &Polyval) -> [u8; 16];
++pub fn finalize(state: &Polyval) -> [u8; 16]
++    ensures result == field_bytes(state);
+
+ /// Multiply a little-endian field element by x modulo the POLYVAL polynomial.
+-pub fn mul_x(block: &[u8; 16]) -> [u8; 16];
++pub fn mul_x(block: &[u8; 16]) -> [u8; 16]
++    ensures result == times_x(block);
++
++// RFC 8452 Appendix A: H, X_1, X_2 and POLYVAL(H, X_1, X_2).
++spec fn rfc_h() -> [u8; 16] {
++    [0x25, 0x62, 0x93, 0x47, 0x58, 0x92, 0x42, 0x76, 0x1d, 0x31, 0xf8, 0x26, 0xba, 0x4b, 0x75, 0x7b]
++}
++
++spec fn rfc_x1() -> [u8; 16] {
++    [0x4f, 0x4f, 0x95, 0x66, 0x8c, 0x83, 0xdf, 0xb6, 0x40, 0x17, 0x62, 0xbb, 0x2d, 0x01, 0xa2, 0x62]
++}
++
++spec fn rfc_x2() -> [u8; 16] {
++    [0xd1, 0xa2, 0x4d, 0xdd, 0x27, 0x21, 0xd0, 0x06, 0xbb, 0xe4, 0x5f, 0x20, 0xd3, 0xc9, 0xf3, 0x62]
++}
++
++spec fn rfc_keyed() -> Polyval {
++    Polyval { key_high: 0xdcbaa5dd137c188e, key_low: 0xbb21492c23c9b112, high: 0, low: 0 }
++}
++
++spec fn rfc_after_x1() -> Polyval {
++    Polyval {
++        key_high: 0xdcbaa5dd137c188e,
++        key_low: 0xbb21492c23c9b112,
++        high: 0x776d08511501169c,
++        low: 0x9850ff3745c6dace,
++    }
++}
++
++spec fn rfc_after_x2() -> Polyval {
++    Polyval {
++        key_high: 0xdcbaa5dd137c188e,
++        key_low: 0xbb21492c23c9b112,
++        high: 0x7eb7e5f56c86b7e5,
++        low: 0xfa1961847bb4a3f7,
++    }
++}
++
++example new(rfc_h()) == rfc_keyed();
++example new(rfc_h()) != Polyval {
++    key_high: 0xdcbaa5dd137c188e,
++    key_low: 0xbb21492c23c9b112,
++    high: 1,
++    low: 0,
++};
++example update(rfc_keyed() => rfc_after_x1(), rfc_x1());
++example update(rfc_after_x1() => rfc_after_x2(), rfc_x2());
++example update(rfc_keyed() => rfc_keyed(), rfc_x1()) != ();
++example update_padded_range(rfc_keyed() => rfc_after_x1(), rfc_x1(), 0, 16) == true;
++example update_padded_range(rfc_keyed() => rfc_keyed(), rfc_x1(), 3, 2) == false;
++example update_padded_range(rfc_keyed() => rfc_keyed(), rfc_x1(), 0, 17) != true;
++example update_padded_range(rfc_keyed() => rfc_after_x1(), rfc_x1(), 5, 5) != true;
++example update_padded(rfc_keyed() => rfc_after_x1(), rfc_x1());
++example update_padded(rfc_keyed() => rfc_keyed(), [0u8; 0]);
++example update_padded(rfc_keyed() => rfc_after_x1(), [0u8; 0]) != ();
++example finalize(rfc_after_x2()) == [
++    0xf7,
++    0xa3,
++    0xb4,
++    0x7b,
++    0x84,
++    0x61,
++    0x19,
++    0xfa,
++    0xe5,
++    0xb7,
++    0x86,
++    0x6c,
++    0xf5,
++    0xe5,
++    0xb7,
++    0x7e,
++];
++example finalize(rfc_after_x2()) != [0u8; 16];
++// RFC 8452 Appendix A: mulX_POLYVAL.
++example mul_x(
++    [
++        0x9c,
++        0x98,
++        0xc0,
++        0x4d,
++        0xf9,
++        0x38,
++        0x7d,
++        0xed,
++        0x82,
++        0x81,
++        0x75,
++        0xa9,
++        0x2b,
++        0xa6,
++        0x52,
++        0xd8,
++    ],
++) == [
++    0x39,
++    0x31,
++    0x81,
++    0x9b,
++    0xf2,
++    0x71,
++    0xfa,
++    0xda,
++    0x05,
++    0x03,
++    0xeb,
++    0x52,
++    0x57,
++    0x4c,
++    0xa5,
++    0x72,
++];
++example mul_x([0u8; 16].update(15, 0x80)) != [0u8; 16];

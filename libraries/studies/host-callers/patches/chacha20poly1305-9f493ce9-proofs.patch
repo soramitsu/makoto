@@ -1,0 +1,75 @@
+diff --git a/src/chacha20poly1305.spec.mkt b/src/chacha20poly1305.spec.mkt
+index 7b1648e..bdd88e4 100644
+--- a/src/chacha20poly1305.spec.mkt
++++ b/src/chacha20poly1305.spec.mkt
+@@ -21,7 +21,13 @@ pub fn seal(
+     input: &[u8],
+     used: usize,
+     out: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures match result {
++        Some(n) => aad_used <= aad.len() && used <= input.len() && used <= 274877906880
++            && n == used + 16 && n <= out.len(),
++        None => out == old(out) && (aad_used > aad.len() || used > input.len()
++            || used > 274877906880 || used + 16 > out.len()),
++    };
+
+ /// Check the complete tag before writing any plaintext. All rejected inputs
+ /// leave the caller's output untouched.
+@@ -33,7 +39,13 @@ pub fn open(
+     input: &[u8],
+     used: usize,
+     out: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures match result {
++        Some(n) => aad_used <= aad.len() && used <= input.len() && n + 16 == used
++            && n <= 274877906880 && n <= out.len()
++            && (forall |i in n..out.len()| out[i] == old(out)[i]),
++        None => out == old(out),
++    };
+
+ /// XChaCha20-Poly1305 encrypts a plaintext prefix and appends a 16-byte authentication
+ /// tag. The caller supplies a unique 192-bit nonce for each key and message.
+@@ -45,7 +57,13 @@ pub fn xseal(
+     input: &[u8],
+     used: usize,
+     out: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures match result {
++        Some(n) => aad_used <= aad.len() && used <= input.len() && used <= 274877906880
++            && n == used + 16 && n <= out.len(),
++        None => out == old(out) && (aad_used > aad.len() || used > input.len()
++            || used > 274877906880 || used + 16 > out.len()),
++    };
+
+ /// Check the complete tag before writing any plaintext. All rejected inputs
+ /// leave the caller's output untouched.
+@@ -57,4 +75,24 @@ pub fn xopen(
+     input: &[u8],
+     used: usize,
+     out: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures match result {
++        Some(n) => aad_used <= aad.len() && used <= input.len() && n + 16 == used
++            && n <= 274877906880 && n <= out.len()
++            && (forall |i in n..out.len()| out[i] == old(out)[i]),
++        None => out == old(out),
++    };
++
++// Empty messages still carry a full authentication tag.
++example seal([0u8; 32], [0u8; 12], [], 0, [], 0,
++    [9u8; 16] => [78, 185, 114, 201, 168, 251, 58, 27, 56, 43, 180, 211, 111, 95, 250, 209]) == Some(16usize);
++example seal([0u8; 32], [0u8; 12], [], 0, [], 0, [9u8; 15] => [9u8; 15]) != Some(16usize);
++example open([0u8; 32], [0u8; 12], [], 0,
++    [78, 185, 114, 201, 168, 251, 58, 27, 56, 43, 180, 211, 111, 95, 250, 209], 16, [9] => [9]) == Some(0usize);
++example open([0u8; 32], [0u8; 12], [], 0, [0u8; 15], 15, [9] => [9]) != Some(0usize);
++example xseal([0u8; 32], [0u8; 24], [], 0, [], 0,
++    [9u8; 16] => [143, 59, 148, 90, 81, 144, 109, 200, 96, 13, 233, 248, 150, 45, 0, 230]) == Some(16usize);
++example xseal([0u8; 32], [0u8; 24], [], 0, [], 0, [9u8; 15] => [9u8; 15]) != Some(16usize);
++example xopen([0u8; 32], [0u8; 24], [], 0,
++    [143, 59, 148, 90, 81, 144, 109, 200, 96, 13, 233, 248, 150, 45, 0, 230], 16, [9] => [9]) == Some(0usize);
++example xopen([0u8; 32], [0u8; 24], [], 0, [0u8; 15], 15, [9] => [9]) != Some(0usize);

@@ -4,7 +4,12 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import signal
+import tempfile
+
+
+REVIEW_DIGEST = r"^sha256:[0-9a-f]{64}$"
 
 
 def _invalid_constant(value: str):
@@ -51,6 +56,12 @@ class Toolchain:
             return parent / presented.name
         return resolved
 
+    def _directory(self, base: Path, value: str | None, name: str) -> Path:
+        directory = self._path(base, value, name)
+        if not directory.is_dir():
+            raise NotADirectoryError(f"{name} must be a directory: {directory}")
+        return directory
+
     async def run(
         self,
         tool: str,
@@ -60,19 +71,34 @@ class Toolchain:
         ofuda: str | None = None,
         artifact: str | None = None,
         policy: str | None = None,
+        expected_review: str | None = None,
+        reviews: str | None = None,
+        baseline: str | None = None,
     ) -> dict:
-        package_dir = self._path(self.workspace, package, "package")
-        if not package_dir.is_dir():
-            raise NotADirectoryError(str(package_dir))
+        package_dir = self._directory(self.workspace, package, "package")
         if tool != "explain" and obligation_id is not None:
             raise ValueError("Only explain takes an obligation_id")
-        if tool != "verify" and any(value is not None for value in (ofuda, artifact, policy)):
-            raise ValueError("Only verify takes ofuda, artifact, or policy paths")
+        if tool != "verify" and any(value is not None for value in (ofuda, artifact, policy, reviews)):
+            raise ValueError("Only verify takes ofuda, artifact, policy or reviews paths")
+        if tool != "compat" and baseline is not None:
+            raise ValueError("Only compat takes a baseline")
+        if expected_review is not None:
+            if tool not in ("check", "verify"):
+                raise ValueError("Only check and verify take an expected_review")
+            if not isinstance(expected_review, str) or not re.fullmatch(REVIEW_DIGEST, expected_review):
+                raise ValueError("expected_review must be a sha256 digest returned by review")
 
         executable = self.bin_dir / "kamotsu"
         match tool:
-            case "check":
-                arguments = ["check"]
+            case "check" | "review":
+                arguments = [tool]
+            case "compat":
+                old = self._directory(self.workspace, baseline, "baseline")
+                # Never publish comparison certificates in a user's checkout.
+                # Keep the directory alive until the process has exited, even on cancellation.
+                with tempfile.TemporaryDirectory(prefix="makoto-mcp-compat-") as directory:
+                    arguments = ["compat", "--from", str(old), "--to", str(package_dir), "--cert-dir", directory]
+                    return await self._invoke(executable, arguments, package_dir)
             case "list_obligations":
                 executable = self.bin_dir / "makotoc"
                 arguments = ["obligations"]
@@ -99,9 +125,17 @@ class Toolchain:
                     if name == "policy":
                         arguments.append("--policy")
                     arguments.append(str(path))
+                if reviews is not None:
+                    arguments.extend(["--reviews", str(self._directory(package_dir, reviews, "reviews"))])
             case _:
                 raise ValueError(f"Unknown Makoto tool: {tool}")
 
+        if expected_review is not None:
+            arguments.extend(["--expect-review", expected_review])
+        return await self._invoke(executable, arguments, package_dir)
+
+    @staticmethod
+    async def _invoke(executable: Path, arguments: list[str], package_dir: Path) -> dict:
         process = await asyncio.create_subprocess_exec(
             executable,
             "--message-format",

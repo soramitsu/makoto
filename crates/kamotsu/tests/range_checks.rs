@@ -180,13 +180,23 @@ fn only_the_head_extent_proves_a_subscript_and_only_before_cursor_changes() {
     for changed in [
         DOT.replace("sum = sum", "i = y.len(); sum = sum"),
         borrowed,
-        DOT.replace("sum = sum", "if i == start { return 0; } sum = sum"),
+        DOT.replace("sum = sum", "if i == start { i = y.len(); } sum = sum"),
         DOT.replace("i < x.len()", "i <= x.len()"),
     ] {
         let c = compile(&changed, Mode::Checked).0;
         assert!(!c.contains("v0->len <= v1->len"));
         assert!(c.contains(", 101);"));
     }
+}
+
+#[test]
+fn an_early_return_skips_both_the_read_and_its_fault() {
+    let source = DOT.replace("sum = sum", "if i == start { return 0; } sum = sum");
+    let c = compile(&source, Mode::Checked).0;
+    let (_, guarded) = c.split_once("if (v0->len <= v1->len)").unwrap();
+    let (fast, fallback) = guarded.split_once("\n    else {").unwrap();
+    assert!(fast.contains("return ") && !fast.contains(", 101);"));
+    assert!(fallback.find("return ").unwrap() < fallback.find(", 101);").unwrap());
 }
 
 #[test]

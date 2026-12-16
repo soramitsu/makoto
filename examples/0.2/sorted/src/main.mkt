@@ -1,0 +1,107 @@
+mod key;
+mod sorted;
+
+use key::Key;
+use sorted::binary_search;
+use sorted::insertion_sort;
+
+fn main() -> u8
+    uses io
+{
+    let mut numbers: [u64; 5] = [42, 7, 19, 7, 3];
+    insertion_sort(&mut numbers);
+    let mut keys: [Key; 3] = [
+        Key { major: 2, minor: 1 },
+        Key { major: 1, minor: 9 },
+        Key { major: 2, minor: 0 },
+    ];
+    insertion_sort(&mut keys);
+    let nineteen: u64 = 19;
+    let probe = Key { major: 1, minor: 10 };
+    let found: usize = match binary_search(&numbers, &nineteen) {
+        Ok(i) => i,
+        Err(_) => 99,
+    };
+    let gap: usize = match binary_search(&keys, &probe) {
+        Ok(_) => 99,
+        Err(i) => i,
+    };
+    print_uint(found as u64);
+    println();
+    print_uint(gap as u64);
+    println();
+    if numbers[0] == 3 && keys[0].major == 1 && found == 3 && gap == 1 { 0 } else { 1 }
+}
+
+#[test]
+fn sorts_numbers() {
+    let mut a: [u64; 4] = [4, 1, 3, 1];
+    insertion_sort(&mut a);
+    assert a[0] <= a[1] && a[1] <= a[2] && a[2] <= a[3];
+}
+
+#[test]
+fn sorts_keys_lexicographically() {
+    let mut a: [Key; 2] = [Key { major: 1, minor: 2 }, Key { major: 1, minor: 1 }];
+    insertion_sort(&mut a);
+    proof {
+        sorted::sorted_le(a@, 0, 1);
+    }
+    assert Key::le(a[0], a[1]);
+}
+
+#[test]
+fn finds_and_places_keys() {
+    let a: [Key; 2] = [Key { major: 1, minor: 1 }, Key { major: 3, minor: 0 }];
+    let present = Key { major: 3, minor: 0 };
+    let absent = Key { major: 2, minor: 0 };
+    let hit = binary_search(&a, &present);
+    proof {
+        assert a[0] != present && a[1] == present;
+        // Either insertion interval would have to exclude the present key.
+        if is_err(hit) {
+            let i = err_spec(hit);
+            assert i <= 2;
+            if i <= 1 {
+                sorted::right_of(a@, present, i as int, 1);
+            } else {
+                sorted::left_of(a@, present, i as int, 1);
+            }
+        }
+        assert is_ok(hit);
+        let i = unwrap_spec(hit);
+        assert i < 2 && a[i] == present;
+        if i == 0 {
+            assert a[0] == present;
+        }
+        assert i == 1;
+        assert hit == Ok(1);
+    }
+    let miss = binary_search(&a, &absent);
+    proof {
+        assert a[0] != absent && a[1] != absent;
+        assert !Key::le(absent, a[0]) && !Key::le(a[1], absent);
+        // Neither array entry equals the missing key.
+        if is_ok(miss) {
+            let j = unwrap_spec(miss);
+            assert j < 2 && a[j] == absent;
+            if j == 0 {
+                assert a[0] == absent;
+            } else {
+                assert j == 1;
+                assert a[1] == absent;
+            }
+        }
+        assert is_err(miss);
+        let j = err_spec(miss);
+        assert j <= 2;
+        if j == 0 {
+            sorted::right_of(a@, absent, j as int, 0);
+        } else if j > 1 {
+            sorted::left_of(a@, absent, j as int, 1);
+        }
+        assert j == 1;
+        assert miss == Err(1);
+    }
+    assert hit == Ok(1) && miss == Err(1);
+}

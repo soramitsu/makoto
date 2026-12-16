@@ -79,6 +79,8 @@ def compile_adapter(root, source, name):
         '[dependencies]\n'
         'kamotsu = { path = ' + json.dumps(str(REPO / "crates/kamotsu")) + ' }\n'
         'ukehi = { path = ' + json.dumps(str(REPO / "crates/ukehi")) + ' }\n'
+        # Adapters such as direct_let compile the production search module.
+        'num-bigint = "0.4"\n'
         'serde_json = "1"\n'
         '[[bin]]\nname = "makoto-audit-' + name + '"\npath = ' +
         json.dumps(str(source.resolve())) + '\n[lints.rust]\nwarnings = "deny"\n')
@@ -90,7 +92,7 @@ def compile_adapter(root, source, name):
     if any(pkg["id"] not in pinned for pkg in local["packages"] if pkg["source"]):
         raise ValueError("observer resolved a dependency outside the workspace lock")
     messages = subprocess.check_output(
-        ["cargo", "build", "--offline", "--locked", "--message-format=json",
+        ["cargo", "build", "--offline", "--locked", "--message-format=json-render-diagnostics",
          "--target-dir", workspace["target_directory"]], cwd=crate, text=True)
     executable, = (Path(event["executable"]) for line in messages.splitlines()
                    if (event := json.loads(line)).get("executable"))

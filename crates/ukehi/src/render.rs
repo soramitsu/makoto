@@ -6,7 +6,9 @@ use crate::term::*;
 use makoto_base::Span;
 use makoto_core::*;
 use num_bigint::BigInt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) mod recursive;
 
 // -------------------------------------------------------------------------------------------
 // Types
@@ -33,13 +35,14 @@ pub(crate) fn refine_def(p: &Program, id: TypeId, span: Span) -> R<&RefineDef> {
 }
 
 fn named(p: &Program, id: TypeId, span: Span) -> R<Carrier> {
-    let n = match p.types.get(id.index()) {
-        Some(t) => t.name(),
-        None => return Err(shape(span, format!("type #{} does not exist", id.0))),
+    let (n, origin) = match p.types.get(id.index()) {
+        Some(TypeDef::Struct(s)) => (&s.name, s.origin),
+        Some(TypeDef::Enum(e)) => (&e.name, e.origin),
+        _ => return Err(shape(span, format!("type #{} is not a struct or enum", id.0))),
     };
     Ok(Carrier::Named {
         module: names::ident(&n.module, "module", span)?.to_string(),
-        name: names::ident(&n.name, "type", span)?.to_string(),
+        name: names::type_component(&n.name, origin, span)?,
     })
 }
 
@@ -53,6 +56,29 @@ pub(crate) fn carrier(p: &Program, t: &Ty, span: Span) -> R<Carrier> {
         Ty::Enum(id) | Ty::Struct(id) => named(p, *id, span)?,
         Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) => Carrier::List(Box::new(carrier(p, e, span)?)),
         Ty::Option(e) => Carrier::Option(Box::new(carrier(p, e, span)?)),
+        // [0.2] A1 §11.1: `Box` and `Shared` are erased, `Vec` is the prelude structure, and
+        // the cell and task handles carry no logical content.
+        Ty::Box(e) | Ty::Shared(e) => carrier(p, e, span)?,
+        Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => Carrier::Unit,
+        Ty::Vec(e) => Carrier::Vector(Box::new(carrier(p, e, span)?)),
+        Ty::MathMap(k, v) => Carrier::Map(Box::new(carrier(p, k, span)?), Box::new(carrier(p, v, span)?)),
+        Ty::MathSet(el) => Carrier::Set(Box::new(carrier(p, el, span)?)),
+    })
+}
+
+/// Operations on sequences view a vector's elements. A vector itself also carries a
+/// capacity, which cannot be discarded when copying or updating the whole value.
+pub(crate) fn elements(p: &Program, ty: &Ty, value: Term) -> Term {
+    if matches!(ty.base(p), Ty::Vec(_)) { Term::Proj(Box::new(value), "elems".into()) } else { value }
+}
+
+/// Explicit type arguments also disambiguate a standalone empty collection.
+fn empty_collection(p: &Program, ty: &Ty, span: Span) -> R<Term> {
+    let arg = |t| carrier(p, t, span).map(Term::Type);
+    Ok(match ty {
+        Ty::MathMap(k, v) => app(Term::Const("@Makoto.V2.Map.empty"), vec![arg(k)?, arg(v)?]),
+        Ty::MathSet(t) => app1("@Makoto.V2.Set.empty", arg(t)?),
+        _ => return Err(shape(span, "empty collection with a non-collection type")),
     })
 }
 
@@ -64,7 +90,7 @@ pub(crate) fn is_bool(p: &Program, t: &Ty) -> bool {
 pub(crate) fn field_name(p: &Program, sid: TypeId, i: u32, span: Span) -> R<(String, Ty)> {
     let s = struct_def(p, sid, span)?;
     let f = s.fields.get(i as usize).ok_or_else(|| shape(span, format!("struct field #{i} does not exist")))?;
-    Ok((format!("f_{}", names::ident(&f.name, "field", span)?), f.ty.clone()))
+    Ok((format!("f_{}", names::field_component(s, i as usize, span)?), f.ty.clone()))
 }
 
 pub(crate) fn variant_term(p: &Program, eid: TypeId, i: u32, span: Span) -> R<Term> {
@@ -72,7 +98,7 @@ pub(crate) fn variant_term(p: &Program, eid: TypeId, i: u32, span: Span) -> R<Te
     let v = e.variants.get(i as usize).ok_or_else(|| shape(span, format!("enum variant #{i} does not exist")))?;
     Ok(Term::Ctor {
         module: names::ident(&e.name.module, "module", span)?.to_string(),
-        ty: names::ident(&e.name.name, "type", span)?.to_string(),
+        ty: names::type_component(&e.name.name, e.origin, span)?,
         variant: names::ident(v, "variant", span)?.to_string(),
     })
 }
@@ -84,6 +110,96 @@ pub(crate) fn variant_pat(p: &Program, eid: TypeId, i: u32, span: Span) -> R<Pat
     }
 }
 
+/// [0.2] The value `v_k(args…)` of variant `k` of an enum (A1 §11.1): the constructor itself
+/// for a variant without payload.
+pub(crate) fn variant_value(p: &Program, eid: TypeId, k: u32, args: Vec<Term>, span: Span) -> R<Term> {
+    let c = variant_term(p, eid, k, span)?;
+    let e = enum_def(p, eid, span)?;
+    if e.payload(k).len() != args.len() {
+        return Err(shape(span, "enum variant with the wrong number of payload fields"));
+    }
+    Ok(if args.is_empty() { c } else { app(c, args) })
+}
+
+/// A helper name, leaked once per distinct spelling so that it can be a [`Term::Const`].
+fn intern(name: String) -> &'static str {
+    static NAMES: std::sync::Mutex<BTreeSet<&'static str>> = std::sync::Mutex::new(BTreeSet::new());
+    let mut set = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = set.get(name.as_str()) {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.into_boxed_str());
+    set.insert(n);
+    n
+}
+
+/// `MakotoPkg.m_<module>.tag_<E>` (A1 §11.2).
+pub(crate) fn tag_helper(p: &Program, eid: TypeId, span: Span) -> R<&'static str> {
+    let e = enum_def(p, eid, span)?;
+    let m = names::ident(&e.name.module, "module", span)?;
+    let n = names::type_component(&e.name.name, e.origin, span)?;
+    Ok(intern(format!("MakotoPkg.m_{m}.tag_{n}")))
+}
+
+/// `MakotoPkg.m_<module>.field_<E>_<k>_<i>` (A1 §11.2).
+pub(crate) fn field_helper(p: &Program, eid: TypeId, k: u32, i: u32, span: Span) -> R<&'static str> {
+    let e = enum_def(p, eid, span)?;
+    let m = names::ident(&e.name.module, "module", span)?;
+    let n = names::type_component(&e.name.name, e.origin, span)?;
+    Ok(intern(format!("MakotoPkg.m_{m}.field_{n}_{k}_{i}")))
+}
+
+/// [0.2] The tag of an enum or `Option` value (A1 §11.2): `tag_<E> e` for an enum, and
+/// `if Option.isSome e = true then 1 else 0` for an `Option` (`None` is variant 0).
+pub(crate) fn tag_of(p: &Program, ty: &Ty, e: Term, span: Span) -> R<Term> {
+    match ty.base(p) {
+        Ty::Enum(id) => Ok(app1(tag_helper(p, *id, span)?, e)),
+        Ty::Option(_) => Ok(Term::Ite(Box::new(eq(app1("Option.isSome", e), Term::BTrue)), Box::new(int(1)), Box::new(int(0)))),
+        _ => Err(shape(span, "the tag of a value that is neither an enum nor an Option")),
+    }
+}
+
+/// [0.2] The claim that an enum or `Option` value holds variant `k`.
+pub(crate) fn has_variant(p: &Program, ty: &Ty, e: Term, k: u32, span: Span) -> R<Term> {
+    match ty.base(p) {
+        Ty::Enum(id) => {
+            let ed = enum_def(p, *id, span)?;
+            if (k as usize) >= ed.variants.len() {
+                return Err(shape(span, format!("enum variant #{k} does not exist")));
+            }
+            if ed.has_payloads() {
+                Ok(eq(app1(tag_helper(p, *id, span)?, e), int(k)))
+            } else {
+                Ok(eq(e, variant_term(p, *id, k, span)?))
+            }
+        }
+        Ty::Option(_) => match k {
+            0 => Ok(eq(app1("Option.isSome", e), Term::BFalse)),
+            1 => Ok(eq(app1("Option.isSome", e), Term::BTrue)),
+            _ => Err(shape(span, "`Option` has two variants")),
+        },
+        _ => Err(shape(span, "a variant test on a value that is neither an enum nor an Option")),
+    }
+}
+
+/// [0.2] Payload field `i` of variant `k` (A1 §11.2): the projector `e.field_<k>_<i>` of an
+/// enum, and `Option.getD e d` (with the carrier default `d`) for the payload of `Some`. Both
+/// are total; they denote the payload where the value holds variant `k`.
+pub(crate) fn payload_of(p: &Program, ty: &Ty, e: Term, k: u32, i: u32, span: Span) -> R<(Term, Ty)> {
+    match ty.base(p) {
+        Ty::Enum(id) => {
+            let ed = enum_def(p, *id, span)?;
+            let fty = ed.payload(k).get(i as usize).cloned().ok_or_else(|| shape(span, format!("payload field #{i} of variant #{k} does not exist")))?;
+            Ok((app1(field_helper(p, *id, k, i, span)?, e), fty))
+        }
+        Ty::Option(t) if k == 1 && i == 0 => {
+            let d = default_term(p, t, span)?;
+            Ok((app(Term::Const("Option.getD"), vec![e, d]), (**t).clone()))
+        }
+        _ => Err(shape(span, "a payload projection from a value that is neither an enum nor an Option")),
+    }
+}
+
 /// The carrier default (A1 §3), as an explicit term.
 pub(crate) fn default_term(p: &Program, t: &Ty, span: Span) -> R<Term> {
     Ok(match t {
@@ -91,18 +207,44 @@ pub(crate) fn default_term(p: &Program, t: &Ty, span: Span) -> R<Term> {
         Ty::Bool => Term::BFalse,
         Ty::Int(_) | Ty::MathInt | Ty::MathNat => int(0),
         Ty::Refined(id) => default_term(p, &refine_def(p, *id, span)?.base, span)?,
-        Ty::Enum(id) => variant_term(p, *id, 0, span)?,
-        Ty::Struct(id) => {
+        Ty::Enum(id) => guarded(Expanding::Default, *id, span, || {
+            let mut args = Vec::new();
+            for t in enum_def(p, *id, span)?.payload(0) {
+                args.push(default_term(p, t, span)?);
+            }
+            variant_value(p, *id, 0, args, span)
+        })?,
+        Ty::Struct(id) => guarded(Expanding::Default, *id, span, || {
             let s = struct_def(p, *id, span)?;
             let mut fields = Vec::new();
-            for f in &s.fields {
-                fields.push((format!("f_{}", names::ident(&f.name, "field", span)?), default_term(p, &f.ty, span)?));
+            for (i, f) in s.fields.iter().enumerate() {
+                fields.push((format!("f_{}", names::field_component(s, i, span)?), default_term(p, &f.ty, span)?));
             }
-            Term::StructLit(named(p, *id, span)?, fields)
-        }
+            Ok(Term::StructLit(named(p, *id, span)?, fields))
+        })?,
         Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) => Term::ListLit(carrier(p, e, span)?, Vec::new()),
         Ty::Option(e) => Term::NoneLit(carrier(p, e, span)?),
+        Ty::Box(e) | Ty::Shared(e) => default_term(p, e, span)?,
+        Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => Term::Unit,
+        Ty::Vec(el) => Term::StructLit(carrier(p, t, span)?, vec![
+            ("elems".into(), Term::ListLit(carrier(p, el, span)?, Vec::new())),
+            ("cap".into(), int(0)),
+        ]),
+        Ty::MathMap(..) | Ty::MathSet(_) => empty_collection(p, t, span)?,
     })
+}
+
+/// [0.2] The named refinements a type carries directly, base to outermost (`A = B where φ`
+/// with `B = T where ψ` gives `[B, A]`); empty for a type that is not refined.
+pub(crate) fn refinement_chain(p: &Program, t: &Ty, span: Span) -> R<Vec<TypeId>> {
+    let mut out = Vec::new();
+    let mut cur = t.clone();
+    while let Ty::Refined(id) = cur {
+        out.push(id);
+        cur = refine_def(p, id, span)?.base.clone();
+    }
+    out.reverse();
+    Ok(out)
 }
 
 /// A refinement predicate that a type has: a named refinement or `nat`'s `0 ≤ value`.
@@ -147,8 +289,31 @@ pub(crate) fn pred_claim(p: &Program, q: Pred, v: &Term, span: Span) -> R<Term> 
 pub(crate) fn wf(p: &Program, t: &Ty, e: &Term, depth: u32, span: Span) -> R<Term> {
     let w = || Bv::new(format!("w{depth}"));
     Ok(match t {
-        Ty::Unit | Ty::Bool | Ty::Enum(_) | Ty::MathInt => Term::True,
-        Ty::Int(it) => conj(vec![le(int(IntTy::min(*it)), e.clone()), le(e.clone(), int(IntTy::max(*it)))]),
+        Ty::Unit | Ty::Bool | Ty::MathInt => Term::True,
+        Ty::Enum(id) => {
+            // [0.2] A1 §11.3: for the active variant, the `wf` of each payload field. Written
+            // with the tag and projector helpers, `∧ₖ (tag_E e = k → ∧ᵢ wf(field_E_k_i e))`,
+            // which is equivalent to A1's `match` (the projectors agree with the constructor
+            // arguments on their variant); `True` when every arm is `True`, always so for a
+            // fieldless enum.
+            guarded(Expanding::Wf, *id, span, || {
+                let ed = enum_def(p, *id, span)?;
+                let mut arms = Vec::new();
+                for k in 0..ed.variants.len() as u32 {
+                    let mut parts = Vec::new();
+                    for (i, fty) in ed.payload(k).iter().enumerate() {
+                        let (v, _) = payload_of(p, t, e.clone(), k, i as u32, span)?;
+                        parts.push(wf(p, fty, &v, depth, span)?);
+                    }
+                    let body = conj(parts);
+                    if !body.is_true() {
+                        arms.push(imp(has_variant(p, t, e.clone(), k, span)?, body));
+                    }
+                }
+                Ok(conj(arms))
+            })?
+        }
+        Ty::Int(it) => conj(vec![le(int(it.min_big()), e.clone()), le(e.clone(), int(it.max_big()))]),
         Ty::MathNat => le(int(0), e.clone()),
         Ty::Refined(id) => {
             let r = refine_def(p, *id, span)?;
@@ -164,7 +329,14 @@ pub(crate) fn wf(p: &Program, t: &Ty, e: &Term, depth: u32, span: Span) -> R<Ter
             let b = w();
             let body = wf(p, el, &seq_get(e.clone(), b.var()), depth + 1, span)?;
             let q = quant_guarded(b.clone(), Carrier::Int, vec![le(int(0), b.var()), lt(b.var(), seq_len(e.clone()))], body);
-            let limit = if **el == Ty::Int(IntTy::U8) { MAX_SCRATCH_BYTES } else { 65535 };
+            let limit: BigInt = if wide_slices(p) {
+                // [0.2] ch. 04 §9.2: a slice may be lent from a `Vec`.
+                BigInt::from(u64::MAX)
+            } else if **el == Ty::Int(IntTy::U8) {
+                MAX_SCRATCH_BYTES.into()
+            } else {
+                65535.into()
+            };
             conj(vec![le(int(0), seq_len(e.clone())), le(seq_len(e.clone()), int(limit)), q])
         }
         Ty::Seq(el) => {
@@ -177,16 +349,109 @@ pub(crate) fn wf(p: &Program, t: &Ty, e: &Term, depth: u32, span: Span) -> R<Ter
             let body = wf(p, el, &b.var(), depth + 1, span)?;
             quant_guarded(b.clone(), carrier(p, el, span)?, vec![eq(e.clone(), app1("some", b.var()))], body)
         }
-        Ty::Struct(id) => {
+        Ty::Struct(id) => guarded(Expanding::Wf, *id, span, || {
             let s = struct_def(p, *id, span)?;
+            if let Some(tail) = recursive::tail(p, *id, s)? {
+                return recursive::struct_wf(p, s, tail, e, depth, span);
+            }
             let mut parts = Vec::new();
-            for f in &s.fields {
-                let fname = format!("f_{}", names::ident(&f.name, "field", span)?);
+            for (i, f) in s.fields.iter().enumerate() {
+                let fname = format!("f_{}", names::field_component(s, i, span)?);
                 parts.push(wf(p, &f.ty, &Term::Proj(Box::new(e.clone()), fname), depth, span)?);
             }
-            conj(parts)
+            Ok(conj(parts))
+        })?,
+        Ty::Box(el) | Ty::Shared(el) => wf(p, el, e, depth, span)?,
+        Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => Term::True,
+        Ty::Vec(el) => {
+            let elems = elements(p, t, e.clone());
+            let cap = app1("Makoto.V2.cap", e.clone());
+            let b = w();
+            let body = wf(p, el, &seq_get(elems.clone(), b.var()), depth + 1, span)?;
+            let len = seq_len(elems);
+            let q = quant_guarded(b.clone(), Carrier::Int, vec![le(int(0), b.var()), lt(b.var(), len.clone())], body);
+            conj(vec![le(len, cap.clone()), le(cap, int(u64::MAX)), q])
+        }
+        Ty::MathMap(kt, vt) => {
+            let k = w();
+            let v = Bv::new(format!("v{depth}"));
+            let lookup = app(Term::Const("Makoto.V2.Map.get"), vec![e.clone(), k.var()]);
+            let present = eq(lookup, app1("some", v.var()));
+            let entry = conj(vec![wf(p, kt, &k.var(), depth + 1, span)?, wf(p, vt, &v.var(), depth + 1, span)?]);
+            let values = quant_guarded(v, carrier(p, vt, span)?, vec![present], entry);
+            let entries = quant_guarded(k, carrier(p, kt, span)?, vec![], values);
+            conj(vec![app1("Makoto.V2.Set.finite", app1("Makoto.V2.Map.dom", e.clone())), entries])
+        }
+        Ty::MathSet(el) => {
+            let x = w();
+            let member = eq(app(Term::Const("Makoto.V2.Set.contains"), vec![e.clone(), x.var()]), Term::BTrue);
+            let body = wf(p, el, &x.var(), depth + 1, span)?;
+            let entries = quant_guarded(x, carrier(p, el, span)?, vec![member], body);
+            conj(vec![app1("Makoto.V2.Set.finite", e.clone()), entries])
         }
     })
+}
+
+/// What [`guarded`] is expanding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expanding {
+    Wf,
+    Default,
+}
+
+thread_local! {
+    static EXPANDING: std::cell::RefCell<Vec<(Expanding, TypeId)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [0.2] Refuse to expand a named type twice on the same path. For a supported recursive
+/// record the option default ends at `none` and the recursive `wf` call is emitted by name.
+/// Every other field is still subject to this guard.
+fn guarded<T>(kind: Expanding, id: TypeId, span: Span, f: impl FnOnce() -> R<T>) -> R<T> {
+    let again = EXPANDING.with(|x| x.borrow().contains(&(kind, id)));
+    if again {
+        return Err(shape(span, "a recursive type: its well-formedness and default are not finite terms (A1 §11.1, §11.3)"));
+    }
+    EXPANDING.with(|x| x.borrow_mut().push((kind, id)));
+    let r = f();
+    EXPANDING.with(|x| {
+        x.borrow_mut().pop();
+    });
+    r
+}
+
+thread_local! {
+    /// The slice-bound decision of the programs whose goals are being generated on this
+    /// thread, innermost last, keyed by the program's address (see [`SliceBounds`]).
+    static SLICE_BOUNDS: std::cell::RefCell<Vec<(usize, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [0.2] Caches, for the dynamic extent of one goal generation, whether the program uses a
+/// 0.2 construct and so gets the slice bound of ch. 04 §9.2 (see `crate::profile`). The key
+/// is the program's address, which cannot change while the program is borrowed; a lookup
+/// for any other program recomputes the answer, so the cache never decides wrongly.
+pub(crate) struct SliceBounds;
+
+impl SliceBounds {
+    pub(crate) fn enter(p: &Program, _rules: crate::model::Rules) -> SliceBounds {
+        let wide = crate::profile::uses_02(p);
+        SLICE_BOUNDS.with(|s| s.borrow_mut().push((p as *const Program as usize, wide)));
+        SliceBounds
+    }
+}
+
+impl Drop for SliceBounds {
+    fn drop(&mut self) {
+        SLICE_BOUNDS.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
+}
+
+/// Whether slices of this program have the 0.2 length bound `2^64 − 1`.
+pub(crate) fn wide_slices(p: &Program) -> bool {
+    let key = p as *const Program as usize;
+    let cached = SLICE_BOUNDS.with(|s| s.borrow().iter().rev().find(|(k, _)| *k == key).map(|(_, w)| *w));
+    cached.unwrap_or_else(|| crate::profile::uses_02(p))
 }
 
 /// `∀ b : C, g₁ → … → body`, erased to `True` when the body is `True`.
@@ -203,6 +468,22 @@ pub(crate) fn aggregate_with_refinement(p: &Program, t: &Ty, span: Span) -> R<bo
         Ok(match t {
             Ty::Refined(_) | Ty::MathNat => true,
             Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) => contains(p, e, span, seen)?,
+            Ty::Box(e) | Ty::Shared(e) | Ty::Vec(e) | Ty::MathSet(e) => contains(p, e, span, seen)?,
+            Ty::MathMap(k, v) => contains(p, k, span, seen)? || contains(p, v, span, seen)?,
+            Ty::Enum(id) => {
+                if seen.contains(id) {
+                    return Ok(false);
+                }
+                seen.push(*id);
+                let ed = enum_def(p, *id, span)?;
+                let mut any = false;
+                for k in 0..ed.variants.len() as u32 {
+                    for t in ed.payload(k) {
+                        any |= contains(p, t, span, seen)?;
+                    }
+                }
+                any
+            }
             Ty::Struct(id) => {
                 if seen.contains(id) {
                     return Ok(false);
@@ -220,6 +501,8 @@ pub(crate) fn aggregate_with_refinement(p: &Program, t: &Ty, span: Span) -> R<bo
     }
     Ok(match t {
         Ty::Array(..) | Ty::Slice(_) | Ty::Seq(_) | Ty::Option(_) | Ty::Struct(_) => contains(p, t, span, &mut Vec::new())?,
+        Ty::Box(_) | Ty::Shared(_) | Ty::Vec(_) | Ty::MathMap(..) | Ty::MathSet(_) => contains(p, t, span, &mut Vec::new())?,
+        Ty::Enum(id) if enum_def(p, *id, span)?.has_payloads() => contains(p, t, span, &mut Vec::new())?,
         _ => false,
     })
 }
@@ -331,7 +614,7 @@ pub(crate) fn word_value(op: WordOp, t: IntTy, args: &[Term], kc: Option<u32>, s
 
 /// `(min_T : Int) ≤ v ∧ v ≤ (max_T : Int)`
 pub(crate) fn range_claim(v: Term, t: IntTy) -> Term {
-    and(le(int(t.min()), v.clone()), le(v, int(t.max())))
+    and(le(int(t.min_big()), v.clone()), le(v, int(t.max_big())))
 }
 
 // -------------------------------------------------------------------------------------------
@@ -482,9 +765,10 @@ impl<'a> Rn<'a> {
                 (Mode::Data, false) => Term::BFalse,
             },
             SpecKind::Unit => Term::Unit,
-            SpecKind::IntMin(t) => int(IntTy::min(*t)),
-            SpecKind::IntMax(t) => int(IntTy::max(*t)),
-            SpecKind::Lift(a) | SpecKind::Coerce(a) | SpecKind::View(a) => self.render(a, mode)?,
+            SpecKind::IntMin(t) => int(t.min_big()),
+            SpecKind::IntMax(t) => int(t.max_big()),
+            SpecKind::Lift(a) | SpecKind::Coerce(a) => self.render(a, mode)?,
+            SpecKind::View(a) => self.seq(a)?,
             SpecKind::Not(a) => {
                 let t = not(self.prop(a)?);
                 if mode == Mode::Prop { t } else { as_data(t) }
@@ -557,15 +841,15 @@ impl<'a> Rn<'a> {
                 word_value((*op).into(), *t, &xs, kc, span)?
             }
             SpecKind::Field(a, i) => {
-                let sid = match a.ty.base(p) {
+                let sid = match peel(p, &a.ty) {
                     Ty::Struct(id) => *id,
                     _ => return Err(shape(span, "field projection from a non-struct")),
                 };
                 let (f, _) = field_name(p, sid, *i, span)?;
                 stored(Term::Proj(Box::new(self.data(a)?), f), mode)
             }
-            SpecKind::SeqLen(s) => seq_len(self.data(s)?),
-            SpecKind::SeqIndex(s, i) => stored(seq_get(self.data(s)?, self.data(i)?), mode),
+            SpecKind::SeqLen(s) => seq_len(self.seq(s)?),
+            SpecKind::SeqIndex(s, i) => stored(seq_get(self.seq(s)?, self.data(i)?), mode),
             SpecKind::SeqUpdate(s, i, v) => {
                 app(Term::Const("Makoto.Seq.update"), vec![self.data(s)?, self.data(i)?, self.data(v)?])
             }
@@ -575,6 +859,16 @@ impl<'a> Rn<'a> {
             SpecKind::SeqPush(s, v) => app(Term::Const("Makoto.Seq.push"), vec![self.data(s)?, self.data(v)?]),
             SpecKind::SeqConcat(s, t) => app(Term::Const("Makoto.Seq.concat"), vec![self.data(s)?, self.data(t)?]),
             SpecKind::SeqEmpty => Term::ListLit(self.elem_carrier(&e.ty, span)?, Vec::new()),
+            // Closed vector examples have the capacity used by the interpreter
+            // when translating a specification sequence to an executable value.
+            SpecKind::SeqLit(xs) if matches!(e.ty, Ty::Vec(_)) => {
+                let Ty::Vec(elem) = &e.ty else { unreachable!() };
+                let values = xs.iter().map(|x| self.data(x)).collect::<R<Vec<_>>>()?;
+                Term::StructLit(self.carrier(&e.ty, span)?, vec![
+                    ("elems".into(), Term::ListLit(self.carrier(elem, span)?, values)),
+                    ("cap".into(), int(xs.len())),
+                ])
+            }
             SpecKind::SeqLit(xs) | SpecKind::Array(xs) => {
                 let c = self.elem_carrier(&e.ty, span)?;
                 let mut ts = Vec::new();
@@ -629,8 +923,8 @@ impl<'a> Rn<'a> {
                     return Err(shape(span, "struct literal with the wrong number of fields"));
                 }
                 let mut fields = Vec::new();
-                for (f, x) in s.fields.iter().zip(xs) {
-                    fields.push((format!("f_{}", names::ident(&f.name, "field", span)?), self.data(x)?));
+                for (i, x) in xs.iter().enumerate() {
+                    fields.push((format!("f_{}", names::field_component(s, i, span)?), self.data(x)?));
                 }
                 Term::StructLit(named(p, *id, span)?, fields)
             }
@@ -640,8 +934,31 @@ impl<'a> Rn<'a> {
                 Ty::Option(pl) => Term::NoneLit(self.carrier(pl, span)?),
                 _ => return Err(shape(span, "`None` of a non-Option type")),
             },
-            SpecKind::Variant(id, i) => variant_term(p, *id, *i, span)?,
+            SpecKind::Variant(id, i, payload) if payload.is_empty() => variant_term(p, *id, *i, span)?,
+            SpecKind::Variant(id, i, payload) => {
+                let mut args = Vec::new();
+                for x in payload {
+                    args.push(self.data(x)?);
+                }
+                variant_value(p, *id, *i, args, span)?
+            }
+            SpecKind::Tag(a) => tag_of(p, &a.ty, self.data(a)?, span)?,
+            SpecKind::Capacity(a) => app1("Makoto.V2.cap", self.data(a)?),
+            SpecKind::MapEmpty | SpecKind::SetEmpty => empty_collection(p, &e.ty, span)?,
+            SpecKind::MapInsert(map, k, v) => app(Term::Const("Makoto.V2.Map.insert"), vec![self.data(map)?, self.data(k)?, self.data(v)?]),
+            SpecKind::MapRemove(map, k) => app(Term::Const("Makoto.V2.Map.remove"), vec![self.data(map)?, self.data(k)?]),
+            SpecKind::MapGet(map, k) => app(Term::Const("Makoto.V2.Map.get"), vec![self.data(map)?, self.data(k)?]),
+            SpecKind::MapDom(map) => app1("Makoto.V2.Map.dom", self.data(map)?),
+            SpecKind::SetInsert(s, x) => app(Term::Const("Makoto.V2.Set.insert"), vec![self.data(s)?, self.data(x)?]),
+            SpecKind::SetRemove(s, x) => app(Term::Const("Makoto.V2.Set.remove"), vec![self.data(s)?, self.data(x)?]),
+            SpecKind::SetContains(s, x) => stored(app(Term::Const("Makoto.V2.Set.contains"), vec![self.data(s)?, self.data(x)?]), mode),
+            SpecKind::SetLen(s) => app1("Makoto.V2.Set.len", self.data(s)?),
         })
+    }
+
+    /// A sequence operand, including the implicit view of a vector.
+    fn seq(&mut self, s: &Spec) -> R<Term> {
+        Ok(elements(self.p, &s.ty, self.data(s)?))
     }
 
     fn elem_carrier(&self, t: &Ty, span: Span) -> R<Carrier> {
@@ -747,6 +1064,11 @@ impl<'a> Rn<'a> {
 
     fn match_on(&mut self, st: Term, s: &Spec, arms: &[SpecArm], mode: Mode, ty: &Ty, span: Span) -> R<Term> {
         let p = self.p;
+        if let Ty::Enum(eid) = s.ty.base(p) {
+            if enum_def(p, *eid, span)?.has_payloads() {
+                return self.payload_tree(&st, &s.ty, arms, 0, mode, ty, span);
+            }
+        }
         match s.ty.base(p) {
             Ty::Option(_) | Ty::Enum(_) => {
                 let mut out = Vec::new();
@@ -767,6 +1089,19 @@ impl<'a> Rn<'a> {
                         SpecPattern::Int(_) | SpecPattern::Bool(_) => {
                             return Err(shape(span, "literal pattern on an Option or enum"))
                         }
+                        // `Option`: `Bind` is the general spelling of `Some(b)` and `None`.
+                        SpecPattern::Bind { variant: 1, binders } if matches!(s.ty.base(p), Ty::Option(_)) && binders.len() == 1 => {
+                            match &binders[0] {
+                                Some(b) => {
+                                    let bv = Bv::new(names::bound(b.id.0, &b.name, span)?);
+                                    let saved = self.bound.insert(b.id.0, bv.var());
+                                    (Pat::Some(Some(bv)), Some((b.id.0, saved)))
+                                }
+                                None => (Pat::Some(None), None),
+                            }
+                        }
+                        SpecPattern::Bind { variant: 0, binders } if matches!(s.ty.base(p), Ty::Option(_)) && binders.is_empty() => (Pat::None, None),
+                        SpecPattern::Bind { .. } => return Err(shape(span, "a binding pattern that does not fit its scrutinee")),
                     };
                     let body = self.render(&arm.body, mode);
                     if let Some((id, sv)) = saved {
@@ -779,6 +1114,44 @@ impl<'a> Rn<'a> {
             Ty::Int(_) | Ty::MathInt | Ty::Bool => self.match_tree(&st, &s.ty, arms, 0, mode, ty, span),
             _ => Err(shape(span, "match on a type that cannot be matched")),
         }
+    }
+
+    /// [0.2] A match on an enum with payloads: the conditional tree over its tag, each binder
+    /// standing for its payload projector (A1 §11.2). Projectors are total, so the tree has the
+    /// value of the match; the final branch after the last arm is unreachable for an
+    /// exhaustive match and has the raw-carrier default (or `False`).
+    #[allow(clippy::too_many_arguments)]
+    fn payload_tree(&mut self, st: &Term, sty: &Ty, arms: &[SpecArm], k: usize, mode: Mode, ty: &Ty, span: Span) -> R<Term> {
+        let p = self.p;
+        let Some(arm) = arms.get(k) else {
+            return if mode == Mode::Prop { Ok(Term::False) } else { default_term(p, ty, span) };
+        };
+        let (test, binds) = match &arm.pattern {
+            SpecPattern::Wildcard => return self.render(&arm.body, mode),
+            SpecPattern::Variant(v) => (has_variant(p, sty, st.clone(), *v, span)?, Vec::new()),
+            SpecPattern::Bind { variant, binders } => {
+                let mut binds = Vec::new();
+                for (i, b) in binders.iter().enumerate() {
+                    if let Some(b) = b {
+                        let (v, _) = payload_of(p, sty, st.clone(), *variant, i as u32, span)?;
+                        binds.push((b.id.0, v));
+                    }
+                }
+                (has_variant(p, sty, st.clone(), *variant, span)?, binds)
+            }
+            _ => return Err(shape(span, "a pattern that does not fit an enum with payloads")),
+        };
+        let mut saved = Vec::new();
+        for (id, v) in binds {
+            saved.push((id, self.bound.insert(id, v)));
+        }
+        let then = self.render(&arm.body, mode);
+        for (id, sv) in saved.into_iter().rev() {
+            restore(&mut self.bound, id, sv);
+        }
+        let then = then?;
+        let rest = self.payload_tree(st, sty, arms, k + 1, mode, ty, span)?;
+        self.cond(test, then, rest, mode, ty, span)
     }
 
     /// Integer and Boolean matches: the conditional tree of A1 §6.2.
@@ -809,6 +1182,15 @@ impl<'a> Rn<'a> {
     }
 }
 
+/// [0.2] A type with `Box` and `Shared` removed (they are erased, A1 §11.1), then its scalar
+/// base.
+pub(crate) fn peel<'a>(p: &'a Program, t: &'a Ty) -> &'a Ty {
+    match t.base(p) {
+        Ty::Box(e) | Ty::Shared(e) => peel(p, e),
+        other => other,
+    }
+}
+
 /// Nest opened binders around a body: `∀ x : C, g → body` / `∃ x : C, g ∧ body`.
 pub(crate) fn close_quantifier(exists: bool, opened: Vec<(Bv, Carrier, Option<Term>)>, body: Term) -> Term {
     let mut t = body;
@@ -836,9 +1218,10 @@ pub(crate) fn restore(m: &mut BTreeMap<u32, Term>, id: u32, saved: Option<Term>)
 
 /// `MakotoPkg.m_<m>.sf_<g>`
 pub(crate) fn spec_fn_term(sf: &SpecFn, span: Span) -> R<Term> {
+    names::check_spec_name(&sf.name.name, span)?;
     Ok(Term::SpecFn {
         module: names::ident(&sf.name.module, "module", span)?.to_string(),
-        name: names::ident(&sf.name.name, "spec function", span)?.to_string(),
+        name: sf.name.name.clone(),
     })
 }
 

@@ -10,7 +10,8 @@ use crate::codes;
 use crate::native::harness;
 use crate::package::Package;
 use makoto_base::{Diagnostic, Span};
-use makoto_interp::{Interpreter, Outcome, Verdict};
+use makoto_core::{Func, LocalOrigin, Program, TypeDef};
+use makoto_interp::{ExampleDifference, Interpreter, Outcome, SpecValue, Verdict};
 use serde_json::json;
 use std::path::Path;
 
@@ -19,11 +20,35 @@ pub fn run(ctx: &Ctx, native: bool) -> i32 {
 }
 
 pub fn run_with_report(ctx: &Ctx, native: bool, report: Option<&Path>) -> i32 {
-    let Some(pkg) = ctx.load_for(crate::approval::Operation::test(native)) else { return FAILURE };
-    match run_loaded(ctx, &pkg, native, report) {
-        Ok(()) => SUCCESS,
-        Err(stop) => stop.status,
+    run_with_options(ctx, native, report, &Options::default())
+}
+
+/// [0.2] The options of ch. 05 §11.3 beyond `--native` and coverage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// `--sched-seed`, `--alloc-fail-at`, `--alloc-fail-seed`, `--world`.
+    pub interp: super::interp::InterpOptions,
+    /// `--sanitize` (with `--native`): also build the checked native tests with
+    /// AddressSanitizer and ThreadSanitizer, as separate builds. Development only.
+    pub sanitize: bool,
+}
+
+pub fn run_with_options(ctx: &Ctx, native: bool, report: Option<&Path>, options: &Options) -> i32 {
+    if options.sanitize && (!native || ctx.request.expect.is_some()) {
+        ctx.reporter.diagnostic(
+            &Diagnostic::error(codes::USAGE, Span::DUMMY, "sanitizers require --native and cannot use a test-native approval that omits the sanitizer runtimes"),
+            &makoto_base::SourceMap::new(),
+        );
+        return super::USAGE;
     }
+    if !options.interp.is_default() {
+        ctx.reporter.record("interpreter-options", options.interp.to_json());
+    }
+    let Some(pkg) = ctx.load_for(crate::approval::Operation::test(native)) else { return FAILURE };
+    if let Err(stop) = run_loaded(ctx, &pkg, native, report, options) {
+        return stop.status;
+    }
+    SUCCESS
 }
 
 /// `kamotsu test --bounds`.
@@ -51,10 +76,10 @@ pub(crate) struct Stop {
 /// Admit `pkg` with ordinary `compiler::check`, then run its tests and examples in the
 /// interpreter (and natively with `native`). Nothing is written to either lock.
 pub(crate) fn loaded(ctx: &Ctx, pkg: &Package, native: bool) -> Result<(), Stop> {
-    run_loaded(ctx, pkg, native, None)
+    run_loaded(ctx, pkg, native, None, &Options::default())
 }
 
-fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>) -> Result<(), Stop> {
+fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>, options: &Options) -> Result<(), Stop> {
     let r = ctx.reporter;
     let stop = |stage, status, reason: String| Stop { stage, status, reason };
     let verified = match crate::compiler::check(ctx, pkg) {
@@ -64,8 +89,12 @@ fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>) -> 
         }
     };
     let p = verified.program();
+    let opts = options.interp.run_options().map_err(|e| {
+        r.diagnostic(&Diagnostic::error(codes::INTERPRETER, Span::DUMMY, &e), &pkg.map);
+        stop(Stage::Test, super::INFRASTRUCTURE, e)
+    })?;
     let interp = match Interpreter::new(p) {
-        Ok(i) => i,
+        Ok(i) => i.with_run_options(opts),
         Err(e) => {
             r.diagnostic(&Diagnostic::error(codes::INTERPRETER, Span::DUMMY, e.to_string()), &pkg.map);
             return Err(stop(Stage::Test, FAILURE, e.to_string()));
@@ -87,7 +116,7 @@ fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>) -> 
     for t in &tests.tests {
         let ok = t.passed();
         r.status("Interpreter", format!("test {} ... {}", t.name, if ok { "ok" } else { "FAILED" }));
-        r.record("test", json!({ "name": t.name.to_string(), "mode": "interpreter", "passed": ok }));
+        r.record("test", json!({ "name": t.name.to_string(), "mode": "interpreter", "passed": ok, "allocations": t.run.allocations, "tasks_spawned": t.run.tasks_spawned }));
         if !ok {
             failed += 1;
             let mut d = Diagnostic::error(codes::TEST_FAILED, p.fns[t.func.index()].span, format!("test `{}` failed", t.name));
@@ -105,8 +134,21 @@ fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>) -> 
     for e in &examples.examples {
         let ok = e.passed();
         let ex = &p.examples[e.index];
-        r.status("Interpreter", format!("example {} ({} {}) ... {}", e.name, p.func(ex.callee).name, if ex.positive { "==" } else { "!=" }, if ok { "ok" } else { "FAILED" }));
-        r.record("example", json!({ "name": e.name.to_string(), "mode": "interpreter", "passed": ok }));
+        let f = p.func(ex.callee);
+        let contract = if ex.positive { "admits" } else { "forbids" };
+        let status = if ok { "ok" } else { "FAILED" };
+        let matched = if e.stated_outcome_matches == Some(true) { ", observed the same outcome" } else { "" };
+        r.status("Interpreter", format!("example {} ({} contract {contract} the stated outcome{matched}) ... {status}", e.name, f.name));
+        let difference = e.difference.as_ref().map(|diff| {
+            let (path, stated, observed) = describe_difference(p, f, diff);
+            r.status("Interpreter", format!("  {path} differs. Stated {stated}, observed {observed}. Use assert in a #[test] to require an exact outcome."));
+            json!({ "path": path, "stated": stated, "observed": observed })
+        });
+        r.record("example", json!({
+            "name": e.name.to_string(), "mode": "interpreter", "passed": ok,
+            "contract": contract, "stated_outcome_matches": e.stated_outcome_matches, "difference": difference,
+            "allocations": e.run.as_ref().map(|r| r.allocations), "tasks_spawned": e.run.as_ref().map(|r| r.tasks_spawned)
+        }));
         if !ok {
             failed += 1;
             let mut d = Diagnostic::error(codes::EXAMPLE_FAILED, ex.span, format!("example `{}` failed in the interpreter", e.name));
@@ -131,13 +173,37 @@ fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>) -> 
         }
     }
 
+    // A missing host response or incomplete execution cannot serve as the
+    // reference for a native comparison, even if another test finished.
+    let mut runs = tests.tests.iter().map(|t| &t.run)
+        .chain(examples.examples.iter().filter_map(|e| e.run.as_ref()));
+    if runs.any(|run| !run.conformance.is_empty()
+        || matches!(run.outcome, Outcome::Inconclusive(_))) {
+        return Err(stop(Stage::Test, super::INFRASTRUCTURE, "incomplete interpreter run".into()));
+    }
+
     if native {
-        match harness::compare_all(&verified, &tests, &examples, &ctx.target().join("kamotsu/native"), r) {
-            Ok(disagreements) => failed += disagreements,
-            Err(d) => {
-                ctx.diags(&d, &pkg.map);
-                let reason = d.iter().next().map_or_else(String::new, |d| d.message.clone());
-                return Err(stop(Stage::Test, exit_for(&d), reason));
+        let work = ctx.target().join("kamotsu/native");
+        let explain = |d: makoto_base::Diagnostics| {
+            ctx.diags(&d, &pkg.map);
+            let reason = d.iter().next().map_or_else(String::new, |d| d.message.clone());
+            stop(Stage::Test, exit_for(&d), reason)
+        };
+        let world = options.interp.world.as_ref().map(|(_, w)| makoto_cgen::TestWorld {
+            env: &w.env,
+            args: &w.args,
+            steady_ms: &w.steady_ms,
+            unix_ms: &w.unix_ms,
+            random: &w.random,
+        });
+        if world.is_some() {
+            r.status("Native", "using --world for arguments, environment, clock readings and random bytes");
+        }
+        failed += harness::compare(&verified, &tests, &examples, &work, r, None, world).map_err(explain)?;
+        if failed == 0 && options.sanitize {
+            use makoto_cgen::recipe::Sanitizer;
+            for san in [Sanitizer::Address, Sanitizer::Thread] {
+                failed += harness::compare(&verified, &tests, &examples, &work, r, Some(san), world).map_err(explain)?;
             }
         }
     }
@@ -148,11 +214,78 @@ fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>) -> 
     }
 }
 
+/// Show a single differing component, even when the example updates a large buffer.
+fn describe_difference(p: &Program, f: &Func, diff: &ExampleDifference) -> (String, String, String) {
+    use SpecValue as V;
+    let mut path = match diff.parameter {
+        None => "result".to_string(),
+        Some(i) => match &f.locals[f.params[i].local.index()].origin {
+            LocalOrigin::Source { name, .. } => format!("final {name}"),
+            LocalOrigin::Temp(_) => format!("final argument {}", i + 1),
+        },
+    };
+    let mut a = &diff.stated;
+    let Some(mut b) = diff.observed.as_ref() else {
+        return (path, describe_value(p, a), "missing referent".into());
+    };
+    loop {
+        let (xs, ys) = match (a, b) {
+            (V::Option(Some(x)), V::Option(Some(y))) if matches!(**x, V::Seq(_) | V::Struct(..) | V::Variant(..) | V::Option(_)) => {
+                path.push_str(".Some");
+                a = x;
+                b = y;
+                continue;
+            }
+            (V::Seq(xs), V::Seq(ys)) if xs.len() != ys.len() => {
+                return (format!("{path}.len()"), xs.len().to_string(), ys.len().to_string());
+            }
+            (V::Seq(xs), V::Seq(ys)) | (V::Struct(_, xs), V::Struct(_, ys)) => (xs, ys),
+            (V::Variant(_, k, xs), V::Variant(_, l, ys)) if k == l => (xs, ys),
+            _ => break,
+        };
+        let Some(i) = xs.iter().zip(ys.iter()).position(|(x, y)| x != y) else { break };
+        match a {
+            V::Struct(t, _) => {
+                let TypeDef::Struct(s) = p.ty(*t) else { break };
+                path.push_str(&format!(".{}", s.fields[i].name));
+            }
+            _ => path.push_str(&format!("[{i}]")),
+        }
+        a = &xs[i];
+        b = &ys[i];
+    }
+    (path, describe_value(p, a), describe_value(p, b))
+}
+
+fn describe_value(p: &Program, value: &SpecValue) -> String {
+    use SpecValue as V;
+    match value {
+        V::Unit => "()".into(),
+        V::Bool(b) => b.to_string(),
+        V::Int(n) => n.to_string(),
+        V::Option(None) => "None".into(),
+        V::Option(Some(x)) => format!("Some({})", describe_value(p, x)),
+        V::Enum(t, k) | V::Variant(t, k, _) => match p.ty(*t) {
+            TypeDef::Enum(e) => format!("{}::{}", e.name.name, e.variants[*k as usize]),
+            _ => "unknown variant".into(),
+        },
+        V::Struct(t, _) => p.ty(*t).name().to_string(),
+        V::Seq(xs) => format!("sequence of length {}", xs.len()),
+        V::Map(xs) => format!("map of size {}", xs.len()),
+        V::Set(xs) => format!("set of size {}", xs.len()),
+        V::Opaque(kind, id) => format!("{kind:?}({id})"),
+    }
+}
+
 fn annotate(mut d: Diagnostic, run: &makoto_interp::Run) -> Diagnostic {
     match &run.outcome {
         Outcome::Fault(f) => d = d.with_note(format!("faulted: `{}`", f.id())),
         Outcome::ResourceLimit(l) => d = d.with_note(l.to_string()),
+        Outcome::Inconclusive(m) => d = d.with_note(format!("inconclusive: {m}")),
         Outcome::Returned(_) => {}
+    }
+    for v in run.conformance.iter().take(5) {
+        d = d.with_note(format!("Core conformance failure in `{}`: {}", v.item, v.reason));
     }
     for v in run.violations.iter().take(5) {
         d = d.with_note(format!("contract check `{}` failed", v.id));

@@ -1,0 +1,173 @@
+// std::collections: `VecDeque`, `HashMap`, `HashSet` and `BTreeMap` (a sorted vector),
+// each verified against its view (02 §11.1, D-172): `VecDeque<T>@: Seq<T>`,
+// `HashMap<K, V>@: Map<K, V>`, `BTreeMap<K, V>@: Map<K, V>`, `HashSet<T>@: Set<T>`.
+//
+// Element types are affine (01 §8.9: collections require affine `T`; a linear element type
+// is refused with `E0666`). Every allocating operation returns `Err(AllocError {})` and
+// leaves the view unchanged on failure. No operation returns a reference (01 §8.3), so
+// reads return copies (`V: Copy`) or fallible clones (`V: Clone`), as the L13 `kvstore`
+// package expects (`try_get_clone`).
+//
+// Waiting on: F2a generics and traits, F2c struct invariants (L3); F3a `Vec`, drops (L4);
+// F1a tuples, payload enums, `match` (L2); F1b element loans `&mut self.buckets[b]` (L2).
+// Proofs: map read-over-write and size rules (L8, plan §4.4 row "HashMap/BTreeMap views");
+// the bucket and sortedness invariants use one level of bounded quantifiers over two
+// binders, which A3 §5 must admit or the invariant is restated per bucket (L8 decision).
+
+use cmp::Ord;
+use cmp::Eq;
+use cmp::lt;
+use hash::Hash;
+use sip::SipKey;
+use intrinsics::seq_reverse;
+
+// ---------------------------------------------------------------------------------------
+// Views shared by the maps.
+
+/// The map built by inserting the pairs of `s[lo..hi]` in order (later pairs win).
+pub spec fn map_of<K, V>(s: Seq<(K, V)>, lo: int, hi: int) -> Map<K, V>
+    requires 0 <= lo && lo <= hi && hi <= s.len()
+    decreases hi - lo
+{
+    if lo == hi { Map::empty() } else { map_of(s, lo, hi - 1).insert(s[hi - 1].0, s[hi - 1].1) }
+}
+
+/// No key occurs twice.
+pub spec fn keys_distinct<K, V>(s: Seq<(K, V)>) -> bool {
+    forall |i in 0..s.len(), j in 0..s.len()| i != j ==> s[i].0 != s[j].0
+}
+
+// ---------------------------------------------------------------------------------------
+// VecDeque: two stacks. The front stack holds the first elements in reverse, so both ends
+// are pushes and pops of a `Vec`. A pop from an empty end reverses the other stack into it
+// (amortised O(1); alternating pops at both ends of a long queue cost O(n) each: a ring
+// buffer is the follow-up once `Vec<Option<T>>` slots are proved, see std/WAITING.md).
+
+pub struct VecDeque<T> {
+    front: Vec<T>,
+    back: Vec<T>,
+}
+
+// ---------------------------------------------------------------------------------------
+// HashMap: separate chaining over `Vec<Vec<(K, V)>>`, keyed SipHash-1-3 (std::hash). A
+// key lives in bucket `hash_spec(key, k) % buckets.len()`; keys are distinct across the
+// table; `len` counts the entries. The table doubles (at least 8 buckets) when `len`
+// reaches the bucket count. Growth first counts and reserves every new bucket, then moves
+// the entries with pushes that cannot fail, so a failed growth changes nothing.
+
+/// The entries of buckets `lo..hi`, concatenated.
+pub spec fn flatten<K, V>(bs: Seq<Vec<(K, V)>>, lo: int, hi: int) -> Seq<(K, V)>
+    requires 0 <= lo && lo <= hi && hi <= bs.len()
+    decreases hi - lo
+{
+    if lo == hi { Seq::empty() } else { flatten(bs, lo, hi - 1).concat(bs[hi - 1]@) }
+}
+
+/// Every entry is in its home bucket.
+pub spec fn homed<K: Hash, V>(k: SipKey, bs: Seq<Vec<(K, V)>>) -> bool {
+    forall |b in 0..bs.len(), i in 0..bs[b]@.len()| K::hash_spec(k, bs[b]@[i].0) % bs.len() == b
+}
+
+pub struct HashMap<K, V> {
+    key: SipKey,
+    buckets: Vec<Vec<(K, V)>>,
+    len: usize,
+} invariant |m| homed(m.key, m.buckets@)
+    && keys_distinct(flatten(m.buckets@, 0, m.buckets@.len()))
+    && m.len == flatten(m.buckets@, 0, m.buckets@.len()).len()
+
+// ---------------------------------------------------------------------------------------
+// HashSet: a `HashMap<T, ()>`.
+
+pub struct HashSet<T> {
+    map: HashMap<T, ()>,
+}
+
+// ---------------------------------------------------------------------------------------
+// BTreeMap: a vector of pairs sorted strictly by key (plan §1.9 "BTreeMap as sorted
+// vector"): O(log n) lookup, O(n) insert and remove, ordered traversal by index.
+
+/// Keys strictly increase (adjacent form).
+pub spec fn keys_sorted<K: Ord, V>(s: Seq<(K, V)>) -> bool {
+    forall |i in 0..s.len() - 1| lt(s[i].0, s[i + 1].0)
+}
+
+pub struct BTreeMap<K, V> {
+    entries: Vec<(K, V)>,
+} invariant |m| keys_sorted(m.entries@)
+
+// ---------------------------------------------------------------------------------------
+// Examples at `u64` keys and `u8` values (and `String` keys in std/check). A collection
+// argument is written by its view: a `Seq` as an array literal, a map as `Map::empty()`
+// with `insert`s. SPEC-QUESTION: 02 §10.2 does not say how an example writes a value of a
+// type with a declared view and an invariant; std assumes the view stands for the value.
+example VecDeque::new() == [];
+example VecDeque::new() != [0u8];
+example VecDeque::len([1u8, 2u8]) == 2;
+example VecDeque::len([1u8, 2u8]) != 1;
+example VecDeque::is_empty([0u8; 0]) == true;
+example VecDeque::is_empty([1u8]) != true;
+example VecDeque::try_push_back([1u8] => [1u8, 2u8], 2u8) == Ok(());
+example VecDeque::try_push_back([1u8] => [2u8, 1u8], 2u8) != Ok(());
+example VecDeque::try_push_front([1u8] => [2u8, 1u8], 2u8) == Ok(());
+example VecDeque::try_push_front([1u8] => [1u8, 2u8], 2u8) != Ok(());
+example VecDeque::pop_front([1u8, 2u8] => [2u8]) == Some(1u8);
+example VecDeque::pop_front([1u8, 2u8] => [2u8]) != Some(2u8);
+example VecDeque::pop_back([1u64, 2u64] => [1u64]) == Some(2u64);
+example VecDeque::pop_back([1u64, 2u64] => [1u64]) != Some(1u64);
+example VecDeque::clear([1u8] => [0u8; 0]);
+example VecDeque::clear([1u8] => [1u8]) != ();
+example VecDeque::get([5u8, 6u8], 0) == Some(5u8);
+example VecDeque::get([5u8, 6u8], 0) != Some(6u8);
+example HashMap::new() == Map::empty();
+example HashMap::new() != Map::empty().insert(1u64, 1u8);
+example HashMap::with_key(SipKey { k0: 1, k1: 2 }) == Map::empty();
+example HashMap::with_key(SipKey { k0: 1, k1: 2 }) != Map::empty().insert(1u64, 1u8);
+example HashMap::len(Map::empty().insert(1u64, 1u8)) == 1;
+example HashMap::len(Map::empty().insert(1u64, 1u8)) != 0;
+example HashMap::is_empty(Map::empty()) == true;
+example HashMap::is_empty(Map::empty().insert(1u64, 1u8)) != true;
+example HashMap::contains_key(Map::empty().insert(1u64, 1u8), 1u64) == true;
+example HashMap::contains_key(Map::empty().insert(1u64, 1u8), 2u64) != true;
+example HashMap::try_insert(Map::empty() => Map::empty().insert(1u64, 7u8), 1u64, 7u8) == Ok(None);
+example HashMap::try_insert(Map::empty() => Map::empty(), 1u64, 7u8) != Ok(None);
+example HashMap::remove(Map::empty().insert(1u64, 7u8) => Map::empty(), 1u64) == Some(7u8);
+example HashMap::remove(Map::empty().insert(1u64, 7u8) => Map::empty(), 1u64) != None;
+example HashMap::clear(Map::empty().insert(1u64, 7u8) => Map::empty());
+example HashMap::clear(Map::empty().insert(1u64, 7u8) => Map::empty().insert(1u64, 7u8)) != ();
+example HashMap::get(Map::empty().insert(1u64, 7u8), 1u64) == Some(7u8);
+example HashMap::get(Map::empty().insert(1u64, 7u8), 1u64) != None;
+example HashMap::try_get_clone(Map::empty().insert(1u64, 7u8), 1u64) == Ok(Some(7u8));
+example HashMap::try_get_clone(Map::empty().insert(1u64, 7u8), 1u64) != Ok(None);
+example HashMap::try_keys(Map::empty().insert(1u64, 7u8)) == Ok([1u64]);
+example HashMap::try_keys(Map::empty().insert(1u64, 7u8)) != Ok([2u64]);
+example HashSet::new() == Set::empty();
+example HashSet::new() != Set::empty().insert(1u64);
+example HashSet::with_key(SipKey { k0: 1, k1: 2 }) == Set::empty();
+example HashSet::with_key(SipKey { k0: 1, k1: 2 }) != Set::empty().insert(1u64);
+example HashSet::len(Set::empty().insert(1u64)) == 1;
+example HashSet::len(Set::empty().insert(1u64)) != 2;
+example HashSet::contains(Set::empty().insert(1u64), 1u64) == true;
+example HashSet::contains(Set::empty().insert(1u64), 2u64) != true;
+example HashSet::try_insert(Set::empty() => Set::empty().insert(1u64), 1u64) == Ok(true);
+example HashSet::try_insert(Set::empty() => Set::empty().insert(1u64), 1u64) != Ok(false);
+example HashSet::remove(Set::empty().insert(1u64) => Set::empty(), 1u64) == true;
+example HashSet::remove(Set::empty().insert(1u64) => Set::empty(), 1u64) != false;
+example BTreeMap::new() == [];
+example BTreeMap::new() != [(1u64, 1u8)];
+example BTreeMap::len([(1u64, 7u8)]) == 1;
+example BTreeMap::len([(1u64, 7u8)]) != 0;
+example BTreeMap::contains_key([(1u64, 7u8)], 1u64) == true;
+example BTreeMap::contains_key([(1u64, 7u8)], 2u64) != true;
+example BTreeMap::try_insert([(1u64, 7u8)] => [(1u64, 7u8), (2u64, 8u8)], 2u64, 8u8) == Ok(None);
+example BTreeMap::try_insert([(1u64, 7u8)] => [(1u64, 7u8)], 2u64, 8u8) != Ok(None);
+example BTreeMap::remove([(1u64, 7u8)] => [], 1u64) == Some(7u8);
+example BTreeMap::remove([(1u64, 7u8)] => [], 1u64) != None;
+example BTreeMap::clear([(1u64, 7u8)] => []);
+example BTreeMap::clear([(1u64, 7u8)] => [(1u64, 7u8)]) != ();
+example BTreeMap::get([(1u64, 7u8)], 1u64) == Some(7u8);
+example BTreeMap::get([(1u64, 7u8)], 2u64) != Some(7u8);
+example BTreeMap::try_get_clone([(1u64, 7u8)], 1u64) == Ok(Some(7u8));
+example BTreeMap::try_get_clone([(1u64, 7u8)], 1u64) != Ok(None);
+example BTreeMap::entry_at([(1u64, 7u8), (2u64, 8u8)], 1) == Some((2u64, 8u8));
+example BTreeMap::entry_at([(1u64, 7u8), (2u64, 8u8)], 1) != Some((1u64, 7u8));

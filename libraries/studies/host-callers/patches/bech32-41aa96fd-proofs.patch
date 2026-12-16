@@ -1,0 +1,189 @@
+diff --git a/src/bech32_checksum.mkt b/src/bech32_checksum.mkt
+index 6bba283..7352966 100644
+--- a/src/bech32_checksum.mkt
++++ b/src/bech32_checksum.mkt
+@@ -62,11 +62,13 @@ pub fn digits(
+     let mut remaining: u32 = 0;
+     i = 0;
+     while i < size
++        invariant remaining < 5
+         decreases size - i
+     {
+         bits = ((bits & 15) << 8) | (data[i] as u32);
+         remaining += 8;
+         while remaining >= 5
++            invariant remaining <= 12
+             decreases remaining
+         {
+             remaining -= 5;
+@@ -75,7 +77,7 @@ pub fn digits(
+         i += 1;
+     }
+     if remaining > 0 {
+-        state = feed(state, ((bits << (5 - remaining)) & 31) as u8);
++        state = feed(state, ((((bits & 15) << 5) >> remaining) & 31) as u8);
+     }
+     i = 0;
+     while i < 6
+@@ -89,15 +91,14 @@ pub fn digits(
+             Variant::Bech32 => 1u32,
+             Variant::Bech32m => 0x2bc830a3u32,
+         };
+-    let mut out = [0u8; 6];
+-    i = 0;
+-    while i < 6
+-        decreases 6 - i
+-    {
+-        out[i] = ((residue >> (5 * (5 - i) as u32)) & 31) as u8;
+-        i += 1;
+-    }
+-    Some(out)
++    Some([
++        ((residue >> 25) & 31) as u8,
++        ((residue >> 20) & 31) as u8,
++        ((residue >> 15) & 31) as u8,
++        ((residue >> 10) & 31) as u8,
++        ((residue >> 5) & 31) as u8,
++        (residue & 31) as u8,
++    ])
+ }
+
+ #[test]
+@@ -143,6 +144,19 @@ pub fn encode(
+     if length > output.len() {
+         return None;
+     }
++    write_digits(&hrp, hrp_len, &data, size, &mut output, length);
++    write_checksum(&mut output, length - 6, &tail);
++    Some(length)
++}
++
++// The caller has validated both inputs and reserved the complete output.
++fn write_digits(
++    hrp: &[u8], hrp_len: usize, data: &[u8], size: usize,
++    output: &mut [u8], length: usize,
++)
++    requires hrp_len <= hrp.len() && size <= data.len()
++    requires length == hrp_len + 7 + (size * 8 + 4) / 5 && length <= output.len()
++{
+     let alphabet = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+     let mut i: usize = 0;
+     while i < hrp_len
+@@ -157,31 +171,44 @@ pub fn encode(
+     let mut remaining: u32 = 0;
+     i = 0;
+     while i < size
++        invariant i <= size
++        invariant remaining < 5
++        invariant 5 * (at as int - hrp_len as int - 1) + remaining as int == 8 * i as int
+         decreases size - i
+     {
+         bits = ((bits & 15) << 8) | data[i] as u32;
+         remaining += 8;
+         while remaining >= 5
++            invariant remaining <= 12
++            invariant 5 * (at as int - hrp_len as int - 1) + remaining as int == 8 * (i as int + 1)
+             decreases remaining
+         {
+             remaining -= 5;
++            assert at < length;
+             output[at] = alphabet[((bits >> remaining) & 31) as usize];
+             at += 1;
+         }
+         i += 1;
+     }
+     if remaining > 0 {
+-        output[at] = alphabet[((bits << (5 - remaining)) & 31) as usize];
++        assert at < length;
++        output[at] = alphabet[((((bits & 15) << 5) >> remaining) & 31) as usize];
+         at += 1;
+     }
+-    i = 0;
++    assert at + 6 == length;
++}
++
++fn write_checksum(output: &mut [u8], at: usize, tail: &[u8; 6])
++    requires at + 6 <= output.len()
++{
++    let alphabet = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
++    let mut i: usize = 0;
+     while i < 6
+         decreases 6 - i
+     {
+-        output[at + i] = alphabet[tail[i] as usize];
++        output[at + i] = alphabet[(tail[i] & 31) as usize];
+         i += 1;
+     }
+-    Some(length)
+ }
+
+ fn symbol(c: u8) -> Option<u8> {
+@@ -284,12 +311,16 @@ pub fn decode(
+     let mut written: usize = 0;
+     i = hrp_len + 1;
+     while i < size - 6
++        invariant i <= size - 6
++        invariant remaining < 8
++        invariant 8 * written as int + remaining as int == 5 * (i as int - hrp_len as int - 1)
+         decreases size - 6 - i
+     {
+         bits = ((bits & 127) << 5) | values[i] as u32;
+         remaining += 5;
+         if remaining >= 8 {
+             remaining -= 8;
++            assert written < length;
+             output[written] = ((bits >> remaining) & 255) as u8;
+             written += 1;
+         }
+diff --git a/src/bech32_checksum.spec.mkt b/src/bech32_checksum.spec.mkt
+index ba4f7d2..fc4ec39 100644
+--- a/src/bech32_checksum.spec.mkt
++++ b/src/bech32_checksum.spec.mkt
+@@ -12,7 +12,14 @@ pub fn digits(
+     hrp_len: usize,
+     data: &[u8],
+     size: usize,
+-) -> Option<[u8; 6]>;
++) -> Option<[u8; 6]>
++    ensures match result {
++        Some(tail) => 1 <= hrp_len <= 83 && hrp_len <= hrp.len() && size <= data.len() && size <= 635
++            && hrp_len + 7 + (size * 8 + 4) / 5 <= 1023
++            && tail[0] < 32 && tail[1] < 32 && tail[2] < 32
++            && tail[3] < 32 && tail[4] < 32 && tail[5] < 32,
++        None => true,
++    };
+
+ /// Encode binary data as a lowercase Bech32 or Bech32m string in caller storage.
+ /// On refusal the output remains unchanged.
+@@ -23,7 +30,12 @@ pub fn encode(
+     data: &[u8],
+     size: usize,
+     output: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures match result {
++        Some(n) => 1 <= hrp_len <= 83 && hrp_len <= hrp.len() && size <= data.len()
++            && n == hrp_len + 7 + (size * 8 + 4) / 5 && n <= 1023 && n <= output.len(),
++        None => output == old(output),
++    };
+
+ /// Check a Bech32 or Bech32m string with the selected HRP and decode its binary payload.
+ /// Ordinary checked strings accept either uniform case and discard leftover data bits,
+@@ -35,4 +47,16 @@ pub fn decode(
+     text: &[u8],
+     size: usize,
+     output: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures match result {
++        Some(n) => 1 <= hrp_len <= 83 && hrp_len <= hrp.len() && hrp_len + 7 <= size <= 1023
++            && size <= text.len() && n == (size - hrp_len - 7) * 5 / 8 && n <= output.len(),
++        None => output == old(output),
++    };
++
++example digits(Variant::Bech32, b"a", 2, b"", 0) == None;
++example digits(Variant::Bech32m, b"bc", 2, b"", 1) != Some([0u8; 6]);
++example encode(Variant::Bech32, b"bc", 2, b"", 0, [9u8; 8] => [9u8; 8]) == None;
++example encode(Variant::Bech32m, b"a", 0, b"", 0, [9u8; 8] => [9u8; 8]) != Some(8usize);
++example decode(Variant::Bech32m, b"a", 1, b"a1lqfn3", 7, [9u8; 2] => [9u8; 2]) == None;
++example decode(Variant::Bech32, b"a", 1, b"a12uel5l", 9, [9u8; 2] => [9u8; 2]) != Some(0usize);

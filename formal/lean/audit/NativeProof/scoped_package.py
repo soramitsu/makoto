@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import tempfile
 
+from fixture_cli import rehearsal_flags
+
 
 SCOPED = """fn scoped(x: i32, flag: bool) {
     assert ({
@@ -84,7 +86,7 @@ def audit(folder, env, kamotsu, makotoc, text, old, new, ids):
         run(good, env, kamotsu, command)
     if not (good / "target/debug/scoped_contract").is_file():
         raise ValueError("ordinary build did not produce the scoped example")
-    run(good, env, kamotsu, "build", "--release")
+    run(good, env, kamotsu, "build", "--release", *rehearsal_flags(kamotsu))
     artifact = good / "target/release/scoped_contract"
     ofuda = artifact.with_suffix(".ofuda")
     cert = json.loads(ofuda.read_bytes())
@@ -94,12 +96,12 @@ def audit(folder, env, kamotsu, makotoc, text, old, new, ids):
             any(o["status"] != "proved" or o["axioms"] for o in obligations)):
         raise ValueError(f"unexpected native certificate for {ids}")
     snapshot = release_bytes(good)
-    run(good, env, kamotsu, "verify", ofuda, artifact)
+    run(good, env, kamotsu, "verify", *rehearsal_flags(kamotsu), ofuda, artifact)
     rebuilt = folder / "locked"
     package(rebuilt, text)
     shutil.copyfile(good / "Kamotsu.lock", rebuilt / "Kamotsu.lock")
-    run(rebuilt, env, kamotsu, "build", "--release", "--locked")
-    run(rebuilt, env, kamotsu, "verify", rebuilt / ofuda.relative_to(good), rebuilt / artifact.relative_to(good))
+    run(rebuilt, env, kamotsu, "build", "--release", *rehearsal_flags(kamotsu), "--locked")
+    run(rebuilt, env, kamotsu, "verify", *rehearsal_flags(kamotsu), rebuilt / ofuda.relative_to(good), rebuilt / artifact.relative_to(good))
     if snapshot != release_bytes(rebuilt):
         raise ValueError("locked artifact, certificate, evidence or lock changed")
     for args in ((makotoc, "check", bad), (makotoc, "emit-c", bad),

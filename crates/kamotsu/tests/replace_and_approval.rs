@@ -237,7 +237,8 @@ fn replacements_are_checked_on_the_final_graph() {
     package(tmp.path(), "binary/leaf", "leaf", None, &[]);
     let newer = package(tmp.path(), "newer/leaf", "leaf", Some("word"), &[]);
     let text = fs::read_to_string(newer.join("Kamotsu.toml")).unwrap();
-    fs::write(newer.join("Kamotsu.toml"), text.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"")).unwrap();
+    // A toolchain this build does not build (it builds 0.1.0 and 0.2.0).
+    fs::write(newer.join("Kamotsu.toml"), text.replace("makoto = \"0.1.0\"", "makoto = \"0.3.0\"")).unwrap();
     for name in ["left", "right"] {
         package(tmp.path(), &format!("bare/{name}"), name, Some(name), &[]);
     }
@@ -256,7 +257,7 @@ fn replacements_are_checked_on_the_final_graph() {
     let toolchain = attempt(&["--replace", "leaf=../newer/leaf"]);
     // Reading the replacement already applies the toolchain check of every manifest.
     refused(&toolchain, "O0101");
-    mentions(&toolchain, "O0101", &["0.2.0", "while reading the replacement for `leaf`"]);
+    mentions(&toolchain, "O0101", &["0.3.0", "while reading the replacement for `leaf`"]);
     let unused = attempt(&["--replace", "stray=../stray"]);
     refused(&unused, "K0006");
     mentions(&unused, "K0006", &["--replace stray=", "is unused"]);
@@ -292,7 +293,7 @@ fn replaced_plans_are_never_released_locked_or_acquired() {
     package(tmp.path(), "alt/leaf", "leaf", Some("word"), &[]);
     let replace = ["--replace", "leaf=../alt/leaf"];
     for command in [
-        vec!["build", "--release"],
+        vec!["build", "--release", "--unreviewed"],
         vec!["prove"],
         vec!["update", "leaf", "--catalog", "sources.toml", "--preview"],
         vec!["fetch"],
@@ -685,7 +686,7 @@ fn library_class_digests_do_not_approve_other_commands() {
     let check = approval(&ordinary, "check");
     let released = approval(&release, "build --release");
     assert_ne!(check, released);
-    let run = kamotsu_without_lean(&app, &["build", "--release", "--expect-plan", &check]);
+    let run = kamotsu_without_lean(&app, &["build", "--release", "--unreviewed", "--expect-plan", &check]);
     refused(&run, "K0007");
     mentions(&run, "K0007", &["is the approval digest of `check, run, test, build`"]);
     let run = kamotsu_without_lean(&app, &["check", "--expect-plan", &released]);
@@ -727,19 +728,19 @@ fn binary_classes_and_the_approved_release_on_arm64() {
     let run = kamotsu_without_lean(&app, &["build", "--expect-plan", &check]);
     refused(&run, "K0007");
     mentions(&run, "K0007", &["is the approval digest of `check, run, test`"]);
-    let run = kamotsu_without_lean(&app, &["build", "--release", "--expect-plan", &build]);
+    let run = kamotsu_without_lean(&app, &["build", "--release", "--unreviewed", "--expect-plan", &build]);
     refused(&run, "K0007");
     mentions(&run, "K0007", &["is the approval digest of `build, test --native`"]);
     let run = kamotsu_without_lean(&app, &["test", "--native", "--expect-plan", &check]);
     refused(&run, "K0007");
 
-    let accepted = kamotsu_without_lean(&app, &["build", "--release", "--expect-plan", &released, "--plan-file", file.to_str().unwrap()]);
+    let accepted = kamotsu_without_lean(&app, &["build", "--release", "--unreviewed", "--expect-plan", &released, "--plan-file", file.to_str().unwrap()]);
     let published = ok(accepted, "release");
     assert!(published["obligations"].as_u64().unwrap() > 0);
     let link = fs::read_link(app.join("target/release")).unwrap();
 
     edit_one_byte(&tmp.path().join("leaf/src/word.mkt"), b'2', b'3');
-    let run = kamotsu_without_lean(&app, &["build", "--release", "--expect-plan", &released, "--plan-file", file.to_str().unwrap()]);
+    let run = kamotsu_without_lean(&app, &["build", "--release", "--unreviewed", "--expect-plan", &released, "--plan-file", file.to_str().unwrap()]);
     refused(&run, "K0007");
     mentions(&run, "K0007", &["dependencies/leaf/src/word.mkt", &released]);
     assert_eq!(fs::read_link(app.join("target/release")).unwrap(), link);
@@ -1061,7 +1062,7 @@ fn hostile_environment(name: &str, release: bool) {
     // defaults under the fresh HOME and XDG_CACHE_HOME).
     let mut outputs = Vec::new();
     for (host, root) in [(&a, &first), (&b, &second)] {
-        let release = ok(host.run(&["build", "--release", "--expect-plan", &approved]), "release");
+        let release = ok(host.run(&["build", "--release", "--unreviewed", "--expect-plan", &approved]), "release");
         let published = root.join("app/target/release");
         outputs.push((release, tree(&published)));
     }
@@ -1074,6 +1075,6 @@ fn hostile_environment(name: &str, release: bool) {
     assert_eq!(ta["app"], tb["app"], "executable bytes differ");
     assert_eq!(ta["app.ofuda"], tb["app.ofuda"], "Ofuda bytes differ under empty caches");
     assert_eq!(ta, tb, "evidence bytes differ under empty caches");
-    assert!(base.join("cache-a/kamotsu/witnesses/v1").is_dir());
-    assert!(base.join("home-b/.cache/kamotsu/witnesses/v1").is_dir());
+    assert!(base.join("cache-a/kamotsu/witnesses/v2").is_dir());
+    assert!(base.join("home-b/.cache/kamotsu/witnesses/v2").is_dir());
 }

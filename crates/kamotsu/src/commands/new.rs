@@ -1,5 +1,6 @@
-//! `kamotsu new <name>`: scaffold a binary package in `<package dir>/<name>` that passes
-//! `check`, `test`, `build --release` and `verify` under the built-in strict policy.
+//! `kamotsu new <name>` creates a binary starter with a private entry point.
+//! The starter can rehearse release and verification with `--unreviewed`.
+//! A signed release requires a public function with a sealed specification.
 
 use super::{Ctx, FAILURE, SUCCESS};
 use crate::codes;

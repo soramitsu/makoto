@@ -40,14 +40,14 @@ fn big(v: i128) -> BigInt {
 }
 
 fn in_range(t: IntTy, v: &BigInt) -> bool {
-    *v >= big(t.min()) && *v <= big(t.max())
+    t.contains_big(v)
 }
 
 /// `v` modulo `2^N`, reinterpreted in `t`.
 pub(crate) fn wrap(t: IntTy, v: &BigInt) -> BigInt {
     let m = BigInt::one() << t.bits();
     let mut r = ((v % &m) + &m) % &m;
-    if t.signed() && r > big(t.max()) {
+    if t.signed() && r > t.max_big() {
         r -= &m;
     }
     r
@@ -100,7 +100,7 @@ pub(crate) fn exec_binop(op: BinaryOp, t: IntTy, a: &BigInt, b: &BigInt) -> Resu
             if b.is_zero() {
                 return Err("division by zero");
             }
-            if t.signed() && *a == big(t.min()) && *b == big(-1) {
+            if t.signed() && *a == t.min_big() && *b == big(-1) {
                 return Err("division overflow (`MIN / -1`)");
             }
             let (q, r) = trunc_divrem(a, b);
@@ -205,6 +205,18 @@ impl<'a> Env<'a> {
         let src = self.consts[idx].src;
         let c = self.consts[idx].c;
         let cx = src.ctx();
+        if self.v02() && matches!(c.ty.kind, ast::TypeKind::Str) {
+            let ExprKind::Str(s) = &c.value.kind else {
+                self.err(codes::NOT_CONSTANT, c.value.span, "a str constant requires a string literal");
+                return Err(());
+            };
+            if std::str::from_utf8(&s.bytes).is_err() {
+                self.err(codes::NOT_CONSTANT, c.value.span, "a str constant must be valid UTF-8");
+                return Err(());
+            }
+            let bytes = s.bytes.iter().map(|&b| CValue::Int(BigInt::from(b))).collect();
+            return Ok((Ty::byte_array(s.bytes.len() as u32), CValue::Array(bytes)));
+        }
         let ty = self.resolve_type(cx, &c.ty)?;
         if !self.check_formation(&ty, Pos::Exec, c.ty.span) {
             return Err(());
@@ -267,7 +279,7 @@ impl<'a> Env<'a> {
                     CValue::Variant(i) => *i,
                     _ => 0,
                 };
-                Spec::new(SpecKind::Variant(*id, i), ty.clone(), span)
+                Spec::new(SpecKind::Variant(*id, i, Vec::new()), ty.clone(), span)
             }
             Ty::Array(et, _) => {
                 let xs = match v {
@@ -318,7 +330,7 @@ impl<'a> Env<'a> {
     /// and options, and the whole value if scalar, at their erased base types (ch. 03 §2).
     pub fn erase_leaves(&mut self, ty: &Ty) -> Ty {
         match ty {
-            Ty::Refined(_) => self.strip(ty),
+            Ty::Refined(_) if self.is_scalar(ty) => self.strip(ty),
             Ty::Array(e, n) => Ty::Array(Box::new(self.erase_leaves(e)), *n),
             Ty::Option(e) => Ty::Option(Box::new(self.erase_leaves(e))),
             other => other.clone(),
@@ -347,7 +359,8 @@ impl<'a> Env<'a> {
             let idx = self.type_idx(id);
             let pred = self.force_pred(idx)?;
             let name = self.type_name(id);
-            let mut ev = SpecEval { env: self, bound: BTreeMap::new(), self_value: Some(v.clone()) };
+            let mut active = BTreeSet::from([id]);
+            let mut ev = SpecEval { env: self, bound: BTreeMap::new(), self_value: Some(v.clone()), active: &mut active };
             match ev.eval(&pred) {
                 Ok(SVal::Bool(true)) => {}
                 Ok(_) => {
@@ -431,6 +444,9 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                 }
             },
             ExprKind::Path(p) => {
+                if self.env.length_argument(self.cx, p).is_some() {
+                    return Some(Ty::Int(IntTy::Usize));
+                }
                 let def = self.resolve_value_quiet(p)?;
                 match def {
                     ValueRef::Const(idx) => {
@@ -446,7 +462,7 @@ impl<'e, 'a> ConstEval<'e, 'a> {
             }
             ExprKind::Field { base, field } => {
                 let bt = self.synth(base)?;
-                let Ty::Struct(id) = bt else { return None };
+                let Ty::Struct(id) = self.env.strip(&bt) else { return None };
                 self.env.struct_fields(id).into_iter().find(|f| f.name == field.name).map(|f| f.ty)
             }
             ExprKind::Index { base, .. } => match self.synth(base)? {
@@ -574,10 +590,14 @@ impl<'e, 'a> ConstEval<'e, 'a> {
             ExprKind::IntBound { ty, bound } => {
                 let t = int_ty(*ty);
                 let v = match bound {
-                    IntBound::Min => t.min(),
-                    IntBound::Max => t.max(),
+                    IntBound::Min => t.min_big(),
+                    IntBound::Max => t.max_big(),
                 };
-                Ok((Ty::Int(t), CValue::Int(big(v))))
+                Ok((Ty::Int(t), CValue::Int(v)))
+            }
+            ExprKind::Path(p) if self.env.length_argument(self.cx, p).is_some() => {
+                let n = self.env.length_argument(self.cx, p).expect("length parameter");
+                Ok((Ty::Int(IntTy::Usize), CValue::Int(n.into())))
             }
             ExprKind::Path(p) => match self.resolve_value(p)? {
                 ValueRef::Variant(id, i) => Ok((Ty::Enum(id), CValue::Variant(i))),
@@ -705,7 +725,7 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                         return Err(());
                     }
                 };
-                let Ty::Struct(id) = t else {
+                let Ty::Struct(id) = self.env.strip(&t) else {
                     let ts = self.env.ty_str(&t);
                     self.err(codes::WRONG_KIND, s.path.span, format!("`{ts}` is not a struct"));
                     return Err(());
@@ -742,7 +762,11 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                         }
                     }
                 }
-                Ok((Ty::Struct(id), CValue::Struct(out)))
+                let value = CValue::Struct(out);
+                if self.dry == 0 && matches!(t, Ty::Refined(_)) {
+                    self.env.check_const_refinement(&value, &Ty::Struct(id), &t, span)?;
+                }
+                Ok((t, value))
             }
             ExprKind::OptionSome(x) => {
                 let pt = match expected {
@@ -772,7 +796,7 @@ impl<'e, 'a> ConstEval<'e, 'a> {
             },
             ExprKind::Field { base, field } => {
                 let (t, v) = self.eval(base, None)?;
-                let Ty::Struct(id) = t else {
+                let Ty::Struct(id) = self.env.strip(&t) else {
                     let ts = self.env.ty_str(&t);
                     self.err(codes::BAD_PROJECTION, field.span, format!("no field `{}` on a value of type `{ts}`", field.name));
                     return Err(());
@@ -1104,6 +1128,9 @@ struct SpecEval<'e, 'a> {
     env: &'e mut Env<'a>,
     bound: BTreeMap<BoundId, SVal>,
     self_value: Option<CValue>,
+    // Constant evaluation can precede the check of the completed Core graph.
+    // A cached predicate is already elaborated, but may still be evaluating.
+    active: &'e mut BTreeSet<TypeId>,
 }
 
 impl SpecEval<'_, '_> {
@@ -1151,8 +1178,13 @@ impl SpecEval<'_, '_> {
                             let idx = self.env.type_idx(id);
                             let pred = self.env.force_pred(idx).map_err(|_| "ill-formed refinement")?;
                             let cv = sval_to_c(&v)?;
-                            let mut inner = SpecEval { env: self.env, bound: BTreeMap::new(), self_value: Some(cv) };
-                            if !inner.boolean(&pred)? {
+                            if !self.active.insert(id) {
+                                return Err(format!("a cyclic refinement of `{}`", self.env.type_name(id)));
+                            }
+                            let mut inner = SpecEval { env: self.env, bound: BTreeMap::new(), self_value: Some(cv), active: self.active };
+                            let holds = inner.boolean(&pred);
+                            self.active.remove(&id);
+                            if !holds? {
                                 return Err(format!("a value that violates `{}` is coerced to it", self.env.type_name(id)));
                             }
                         }
@@ -1295,10 +1327,23 @@ impl SpecEval<'_, '_> {
             SpecKind::Struct(_, xs) => SVal::Struct(xs.iter().map(|x| self.eval(x)).collect::<Result<_, _>>()?),
             SpecKind::Some(x) => SVal::Some(Box::new(self.eval(x)?)),
             SpecKind::None => SVal::None,
-            SpecKind::Variant(_, i) => SVal::Variant(*i),
+            SpecKind::Variant(_, i, payload) if payload.is_empty() => SVal::Variant(*i),
             SpecKind::Local(_) | SpecKind::Result | SpecKind::Old(_) => return Err("not a closed expression".into()),
             SpecKind::Call(..) => return Err("a call".into()),
             SpecKind::Forall(..) | SpecKind::Exists(..) => return Err("a quantifier".into()),
+            SpecKind::Variant(..)
+            | SpecKind::MapEmpty
+            | SpecKind::MapInsert(..)
+            | SpecKind::MapRemove(..)
+            | SpecKind::MapGet(..)
+            | SpecKind::MapDom(_)
+            | SpecKind::SetEmpty
+            | SpecKind::SetInsert(..)
+            | SpecKind::SetRemove(..)
+            | SpecKind::SetContains(..)
+            | SpecKind::SetLen(_)
+            | SpecKind::Tag(_)
+            | SpecKind::Capacity(_) => return Err("a 0.2 specification term: not supported in 0.1".into()),
         })
     }
 }

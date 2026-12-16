@@ -8,6 +8,7 @@
 //!
 //! ```text
 //! enumerate(&Program) -> Obligations            ch. 04 §1–§2: ids, classes, goals, ledger
+//! enumerate_with(&Program, Rules) -> Obligations [0.2] rules version 2 adds ch. 04 §9
 //! emit(&Program, &Obligations) -> LeanBundle    A1: Defs/Goals text, name map, digests
 //! ```
 //!
@@ -20,6 +21,7 @@
 //! Diagnostic codes are listed in [`names`].
 
 pub mod compat;
+mod contracts;
 mod countdown;
 mod datatype;
 mod defs;
@@ -33,6 +35,7 @@ mod unfold;
 pub mod model;
 pub mod names;
 pub mod proofs;
+mod profile;
 mod render;
 pub mod report;
 mod sum;
@@ -42,13 +45,13 @@ pub mod term;
 pub use countdown::Countdowns;
 pub use datatype::Datatypes;
 pub use emit::{
-    base_digest, definitions_digest, emit, emit_with_jobs, emit_with_prelude, goal_digest, prelude_digest, prelude_digest_of,
-    support_digest, GoalName, LeanBundle, NameMap, LEAN_OPTIONS, PRELUDE_LEAN, RULE_VERSION,
+    base_digest, definitions_digest, emit, emit_with_jobs, emit_with_prelude, goal_digest, goal_digest_with, prelude_digest,
+    prelude_digest_of, support_digest, GoalName, LeanBundle, NameMap, LEAN_OPTIONS, PRELUDE_LEAN, RULE_VERSION, RULE_VERSION_2,
 };
-pub use enumerate::enumerate;
+pub use enumerate::{enumerate, enumerate_with};
 pub use unfold::DefinitionBodies;
 pub use sum::GuardedSums;
-pub use model::{Class, Family, Goal, GoalBinder, Hyp, ItemKind, LedgerEntry, LedgerKind, Obligation, Obligations};
+pub use model::{Class, Family, Goal, GoalBinder, Hyp, ItemKind, LedgerEntry, LedgerKind, Obligation, Obligations, Rules};
 pub use proofs::{
     default_script, normalize_script, parse_id, parse_proof_file, rewrite_digest, script_digest, wrapper,
     write_proof_file, ProofEntry, ProofFile, ProofStore, ScriptState,

@@ -135,7 +135,7 @@ def memberValue (value : Parser Json) (input : Input) : Option ((String × Json)
   let (v, rest) ← value tail
   return ((k,v), rest)
 
-/-- Only the UTF-8 strings, signed decimal integers, arrays and objects used
+/-- Only the UTF-8 strings, true flag, signed decimal integers, arrays and objects used
 by certificates are admitted. Four nested containers suffice for the pair
 in a specialization step. -/
 def jsonValue (budget : Nat) : Nat → Parser Json
@@ -153,12 +153,18 @@ def jsonValue (budget : Nat) : Nat → Parser Json
       let n+1 := depth | none
       let (xs, tail) ← collection budget (memberValue (jsonValue budget n)) '}' rest
       return (Json.mkObj xs, tail)
+    | 't' :: 'r' :: 'u' :: 'e' :: rest => return (.bool true, rest)
     | _ => integer false input
 
 def parse (s : String) : Option Json := do
   let input := s.toList
   let (j, []) ← jsonValue input.length 4 input | none
   return j
+
+def preparedFlag (j : Json) : Bool :=
+  match field j "prepared" with
+  | some (.bool true) => true
+  | _ => false
 
 def readFields (j : Json) : Option Cert := do
   let p ← (← field j "profile").getStr?.toOption
@@ -170,7 +176,7 @@ def readFields (j : Json) : Option Cert := do
   let cuts ← optionalList j "cuts" (unsigned 32)
   let steps ← optionalList j "steps" step
   let weights ← readList (readList (unsigned 64)) (← field j "weights")
-  return ⟨⟨p,b,i,g⟩,tr,parts,cuts,steps,weights⟩
+  return ⟨⟨p,b,i,g⟩,tr,parts,cuts,steps,weights,preparedFlag j⟩
 
 /-- Reconstruct the typed certificate from the supplied bytes. Comparing
 the canonical encoding also rejects duplicate and unknown properties and

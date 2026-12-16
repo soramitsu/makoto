@@ -52,6 +52,17 @@ fn canonical_layout_of_functions() {
 }
 
 #[test]
+fn example_observations_preserve_their_spelling() {
+    for op in ["admits", "forbids", "==", "!="] {
+        assert_formats(
+            &format!("example admits(1=>2,forbids){op} Some( 3 );"),
+            &format!("example admits(1 => 2, forbids) {op} Some(3);\n"),
+        );
+    }
+    assert_formats("example f(0=>1)forbids();", "example f(0 => 1) forbids ();\n");
+}
+
+#[test]
 fn canonical_layout_of_items() {
     assert_formats("struct P{x:u8,y:u8}", "struct P {\n    x: u8,\n    y: u8,\n}\n");
     assert_formats("struct E {}", "struct E {}\n");
@@ -60,6 +71,8 @@ fn canonical_layout_of_items() {
     assert_formats("type P=u8 where self<=100;", "type P = u8 where self <= 100;\n");
     assert_formats("const N:[u8;2]=[0;2];", "const N: [u8; 2] = [0; 2];\n");
     assert_formats("mod m;use m::x;", "mod m;\nuse m::x;\n");
+    assert_formats("use std :: collections :: HashMap;", "use std::collections::HashMap;\n");
+    assert_formats("fn f(){std :: cmp :: max::<u8>(2,3)}", "fn f() {\n    std::cmp::max::<u8>(2, 3)\n}\n");
     assert_formats(
         "example f(a=>b,c,)!=v;",
         "example f(a => b, c) != v;\n",

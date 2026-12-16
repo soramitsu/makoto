@@ -59,7 +59,8 @@ project owner.
   compiled evaluation are usable for discovery only. Cost: bit-level proofs are built from
   lemmas until a kernel-checkable certificate adapter exists.
 - **D-11. Ukehi's generator is trusted in the bootstrap; removing it (S1) precedes every
-  large language extension.**
+  large language extension.** Amended by D-164 (owner): the 0.2 services profile comes
+  first, at S0. S1 then formalises the 0.2 Core and precedes every later extension.
 - **D-12. Goals are propositions of the full logic, not of a fixed first-order fragment.**
   Kotodama's certificate logic is adopted as a fragment and producer route (ch. 07 §4.2),
   not as the ceiling: induction, recursive spec functions, sequences and bit-level reasoning
@@ -1178,18 +1179,392 @@ it, the comparison reports that example as invalidated.
   for an opened handle. The publisher uses those values to detect a replaced
   stage root and reject multiply linked staged files.
 
-- **D-164. Check linked Windows entries in a separate machine audit.** The
-  release gate exports the verified PE, Ofuda and strict verifier result.
-  Trusted hosted runs attest a manifest of the inputs for each target.
-  The audit binds canonical Core to the verified Ofuda. Lean checks
-  the complete JSON serialization, decodes the executable declarations,
-  evaluates the supported Core fragment and compares its result with a model that
-  loads the exact PE bytes, decodes reached instructions and executes the
-  linked runtime. The kernel checks bounded execution and uniqueness.
+## Services profile 0.2 (chapter 09)
+
+Entries D-164 to D-203 define the 0.2 services profile. Chapter 09 states its scope and
+acceptance, and the [0.2] sections of chapters 01 to 05 state its rules. The motivating
+workload is the Rust services of the Niue payment gateway: about 129K non-test lines of
+actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
+
+- **D-164 (owner, 2026-12-10). The services language features come before S1.** The
+  owner's instruction: "add all the features to makoto that you need like heap
+  allocation, generics, traits, results, threads, etc. create web frameworks like actix
+  and tokio for makoto too". This changes the order of D-11 and of the roadmap, where S1
+  preceded every large extension. Consequence, stated plainly: every 0.2 feature lands at
+  assurance stage **S0**. Monomorphisation, closure conversion, drop elaboration, the new
+  Ukehi rules, the intrinsic contracts and the concurrent runtime all join the trusted
+  base. They stay there until S1 formalises the 0.2 Core and proves `AllGoals → Correct`
+  for it, and until S3 for the runtime and back end. An Ofuda of a 0.2 program says S0
+  and lists the larger base (ch. 05 §11.5). D-11 now reads: S1 precedes every language
+  extension after 0.2. The design constraint that keeps S1 achievable is D-165.
+  Rejected: shipping 0.2 features with weaker checking until S1. A feature whose
+  verification story is not sound is still refused by the compiler.
+- **D-165. One Core, grown by the fewest node kinds, and kept monomorphic.** Generics,
+  traits, tuples, `Result`, methods, closures, function values, `for`, strings and
+  `?` desugar in the front end to constructs Core already has. Core gains these and
+  nothing else: two integer types; the types `Box`, `Vec`, `Shared`, `Mutex`, `Atomic`
+  and `Task`; enum payloads; aggregate refinements; linear structs; the statements
+  `Break`, `Continue`, `VariantCheck`, `RangeCheck`, `Drop`, `Spawn` and `WithLock`; the
+  rvalues `Tag` and `Unbox`; the projections `Deref`, `Variant` and `Range`; binding
+  variant patterns; constant borrows; `partial`; seven effects; the specification types
+  `Map` and `Set`; and the families of polymorphic intrinsic records (ch. 03 §6). Every addition serializes with
+  skip-if-default, so a 0.1 program keeps its exact Core bytes and Core digest. Rejected:
+  type variables and trait dictionaries in Core. They would double the S1
+  formalisation, and the logic would need polymorphic definitions.
+- **D-166. Generics are monomorphised before Core, and every instance is verified.** The
+  front end instantiates generic functions, structs and enums at every type the linked
+  program uses. Each instance is an ordinary Core item with a canonical instance name (ch.
+  03 §6.1), and Ukehi verifies each one by the 0.1 rules. A call inside an instance uses
+  the declared contract of the function it resolves to, as every 0.1 call does. An error in
+  generic code is therefore reported at an instance, with the instantiation chain.
+  Polymorphic recursion and instantiation deeper than 64 are refused. Rejected: verifying
+  the generic template once with abstract type parameters. It is the better long-term
+  design, and it can be added later without changing Core (D-165). It needs parametric
+  goals and trait-bound contracts in the logic, which is S1-sized work.
+- **D-167. Traits use static dispatch, and their laws are lemmas that every impl
+  proves.** A trait declares exec methods with contracts, `spec fn`s and `lemma`s. An impl
+  supplies each method, each spec function and a proof of each lemma. Each impl method
+  must refine the trait method's contract. Ukehi emits the two implications as
+  `impl_contract` goals (ch. 04 §9.6). Generic code invokes a law as a ghost lemma call,
+  `K::lt_trans(a, b, c)`, which in an instance resolves to the impl's proved lemma.
+  Coherence: at most one impl per trait and type in the linked program, declared in the
+  package of the trait or of the type. Supertraits, generic traits (`From<T>`) and default
+  method bodies are included. Default bodies are copied and verified per impl. Associated
+  types, associated constants, blanket impls (`impl<T: A> B for T`), specialisation and
+  `dyn Trait` are excluded. Rejected: unchecked laws, which would make `Ord` mean only a
+  method name.
+- **D-168. Function values are contracted function types, defunctionalised in the front
+  end.** `fn(&Request, &State) -> Response uses net requires … ensures …` is a value type.
+  A function item or closure becomes a value of such a type only by a checked coercion:
+  the target's precondition with `wf` must imply the source's precondition, and the
+  source's postcondition must imply the target's. For each function type, the front end
+  generates an enum with one variant per coerced source (closure captures are variant
+  payloads) and a dispatch function that carries the type's contract and matches on the
+  variant. The coercion obligations are then the dispatch function's ordinary
+  `precondition` and `postcondition` goals. Each goal is spanned at its coercion site.
+  Closures capture by move. A closure that captures by borrow is call-scoped: it may only
+  be passed directly as an argument to an `impl Fn…` parameter. Monomorphisation then
+  lifts its borrows into reference parameters of the instance, so Core still has
+  references only as parameters. A call cycle through function values is a call-graph
+  cycle and is refused like mutual recursion. Rejected: C function pointers and vtables
+  in Core, which leave the whole-program call graph; `dyn Trait`, which desugars the same
+  way and is deferred only to bound the 0.2 scope.
+- **D-169. Tuples are anonymous structs. `Result` is a library enum, and `?` is sugar.**
+  Core adds payload fields to enum variants, a `Tag` rvalue, a `VariantCheck` statement
+  with fault class `variant`, a `Variant(k)` place projection valid only under a
+  dominating check (the same provenance rule as `BoundsCheck` and `Index`), and variant
+  patterns that bind by move or copy. Matching on a place that is not moved inspects the
+  tag and projects in place, so a match behind a reference moves nothing out.
+  `Option<T>` stays built in, now with any payload. `e?` desugars to a `match` that returns
+  `Err(From::from(x))`. Rejected: lowering payload enums to structs with option fields.
+  That loses exhaustiveness, and with it the `wf` facts the logic gets from inductives.
+- **D-170. Elements and subslices can be borrowed, with proved disjointness.** Call
+  arguments may borrow `a[i]`, `a[lo..hi]`, fields, variant payloads and the referent of a
+  `Box`. Two loans of one root are allowed when their paths are disjoint. Different
+  fields are disjoint statically. Index and range paths raise a `disjoint` obligation:
+  `i ≠ j`; `i < lo ∨ hi ≤ i`; `hi₁ ≤ lo₂ ∨ hi₂ ≤ lo₁`; an empty range is disjoint from
+  every path. A `RangeCheck` statement, fault class `bounds`, establishes
+  `lo ≤ hi ≤ len`. Write-back updates one element, or splices a subslice of unchanged
+  length (D-39). Rejected: keeping whole-root exclusion. `split_at_mut` and in-place
+  codecs cannot be written under it.
+- **D-171. Loops: `for` desugars, while `break` and `continue` are Core statements.**
+  `for i in a..b` and `for x in &v`, `&mut v` and `v` lower to `While` with an
+  automatically conjoined invariant (`a ≤ i ≤ b`, length unchanged) and an automatic
+  `decreases`. `loop` is `While` with condition `true`. It needs `decreases` unless it is
+  in a `partial fn`. `continue` owes the invariants and the decrease at its site. A
+  `break` state joins the loop exit without the negated condition. Labels lower to loop
+  depth. Rejected: flag variables. They multiply paths in every goal and hide the exits
+  from the reader of Core.
+- **D-172. Heap values have value semantics.** `Box<T>` is logically `T`. `Vec<T>` is
+  logically a `Seq<T>` together with a capacity. `Shared<T>` (the `Arc` role) is logically
+  an immutable `T`. Without raw pointers or stored references, an owned heap value has no
+  aliases, so its meaning is its value and its address is a back-end detail. `String`,
+  `VecDeque`, `HashMap`, `BTreeMap` and `HashSet` are Makoto source in `std`, verified
+  like any library against `Seq` and `Map` views. `BTreeMap` begins as a sorted vector
+  behind the final contract. Rejected: raw pointers with ghost permissions as the
+  foundation. That needs a separation-logic heap and prophecies, which is the S1+ design
+  of roadmap 0.4.
+- **D-173. Allocation is fallible at every site.** The only allocating operations are
+  `vec_try_reserve` (returns `bool`), `box_try_new`, `shared_try_new` and the `Spawn`
+  statement. The last three yield `Option`. Every other heap operation is infallible under a proved
+  capacity precondition. The proof model admits failure at every allocation. Programs
+  handle it as an error value, and services map it to a refused request. The interpreter
+  can inject failures (`--alloc-fail-at N`, `--alloc-fail-seed S`). No `E-HEAP`
+  assumption is added. Rejected: aborting on exhaustion. That needs a new terminating
+  outcome outside G-Core and an environment assumption to excuse it.
+- **D-174. Drops are elaborated statically. Heap values are affine and OS handles are
+  linear.** The front end inserts `Drop` at scope exits, before overwrites and on the
+  branch that did not move a value, so no drop flags exist at run time. A `Drop` frees
+  memory and nothing else. A struct marked `#[linear]` (std's `TcpStream`, `TcpListener`,
+  `File`, `TlsStream`, `Permit`) and the type `Task<T>` must be consumed explicitly. An
+  implicit drop of a linear value is a static error. User `Drop` impls are excluded:
+  hidden effects at scope exit would be invisible to Core's explicit-effect rule.
+- **D-175. No returned or stored references in 0.2.** Lookups return copies, `Option`s of
+  clones, or give closure-scoped access (`map.with(k, |v| …)`, `map.with_mut(k, |v| …)`,
+  `mutex.with_lock(|v| …)`). Iterators over borrowed collections are not values. `for`
+  and the eager slice combinators in `std` cover them. Rejected: lifetimes now. A returned
+  `&mut` needs prophecy variables. Adding them at S0, before Core is formalised, is the
+  riskiest possible order.
+- **D-176. Strings are UTF-8 bytes with an invariant.** `String` is `std` source,
+  `struct String { bytes: Vec<u8> }` with the invariant that the bytes are valid UTF-8.
+  `str` is the refinement of `[u8]` by the same predicate, usable behind references. A
+  string literal is a constant of that refinement, and passing one as an argument is a
+  constant borrow (`Arg::Const`), not a copy. Byte strings `b"…"` become `&[u8]`
+  arguments the same way. There is no `char` type. Code points are `u32` from `std::utf8`.
+  Formatting uses a builder (`w.str("x=")?; w.u64(x)?;`). There is no `format!` and no
+  macros. → Q-10.
+- **D-177. Struct invariants are aggregate refinements, checked at every write.**
+  `struct S { … } invariant |s| P(s)` makes the type a refinement of its record.
+  Construction and every assignment to a component owe `refinement` for the whole new
+  value. There is no window in which the invariant is broken. Multi-field changes are
+  written as one whole-value assignment, `*s = S { a, b, ..*s }`. A struct invariant is
+  part of `wf` everywhere: parameters, results, loads and call write-backs. Rejected:
+  invariants that hold only at public boundaries. With call-scoped `&mut`, the boundary
+  is every call.
+- **D-178. 128-bit integers are added. `isize`, `char` and floating point are not.**
+  `u128` and `i128` are machine integers with the 0.1 operator rules. Fee and amount
+  arithmetic needs them. Recipes whose C compiler provides `__int128` and its overflow
+  builtins (clang on every 0.2 host recipe) lower them natively. Other recipes refuse
+  them with `C0720`. Floating point stays excluded: the services' JSON rejects floats,
+  and their few `f64` uses are metrics. → Q-13.
+- **D-179. `partial fn` gives partial correctness, and policy must admit it.** In a
+  `partial fn`, loops and self-calls owe no `termination`. Every other obligation is
+  unchanged, so every finite execution prefix is fault-free and confined to the declared
+  effects and writes, its assertions hold, and the postcondition holds whenever it
+  returns. A total function cannot call a partial one. The Ofuda lists every reachable
+  partial function. The strict built-in policy has `allow_partial = false`, so a server
+  verifies only under a policy that says so. → Q-7. Rejected: an implicit "main may loop"
+  rule. A non-terminating entry must be visible in the claim.
+- **D-180. Effects become precise, and the host table is reclassified.** Core's `Effect`
+  gains `alloc fs net time rand env thread`. `io` keeps console I/O only (`print_*`,
+  `print_bytes`, `eprint_bytes`, `read_byte`). Every host operation of ch. 01 §6.4 is
+  charged to its proper effect. `os_wipe` and the crypto host operations are pure.
+  Libraries that wrote `uses io` for host calls migrate. None of them passed compiler
+  acceptance before (U0006), so nothing that passed is invalidated. `[capabilities]` and
+  the policy `allow` list accept the seven names.
+- **D-181. Intrinsic contracts are trusted, small, per-call and listed.** Each host,
+  heap and concurrency intrinsic has a contract in the toolchain's `std::intrinsics` spec
+  module. Its digest is part of the toolchain identity, and the Ofuda lists every
+  reachable intrinsic with its contract digest. An intrinsic contract MAY promise: the
+  range of its result, the extent of what it writes (at most `n` bytes of the buffer it
+  was lent, starting at the stated offset), that nothing else changes, the `wf` of what
+  it returns, and the logical effect of a heap operation on its `Seq`, value or capacity
+  view. It MUST NOT promise anything about the content of the outside world (bytes read,
+  time values beyond their range, peer behaviour), success, or a relation between two
+  calls, except the identity of the handle it was given. Ukehi treats an intrinsic with
+  a contract like any callee, so the whole-program U0006 refusal is replaced (D-200).
+  Crypto host operations get uninterpreted spec functions as results. This allows proofs
+  of plumbing and determinism, never of cryptographic properties. Rejected: modelling the
+  outside world as ghost state. It would make the trusted contracts larger than the code
+  they describe.
+- **D-182. The service OS boundary is toolchain intrinsics, not per-package native
+  transports.** The owner's sibling repositories link Makoto through an emitted C
+  interface into native hosts: makoto-net with a C++ OpenSSL TLS 1.3 transport, and
+  makoto-tls12 with a proved policy over an OpenSSL binding. For a Makoto service, the
+  sockets, TLS records and readiness belong to the toolchain's host runtime. Its sources
+  are measured by the recipe, and its components and intrinsic contracts are listed in
+  the Ofuda (ch. 05 §11.5). The protocol and policy logic stays proved Makoto: makoto-net's
+  `session` and `lines` and makoto-tls12's `policy` port unchanged onto the intrinsics. A
+  per-package C++ transport would be `extern` code with no ledger entry and no contract,
+  outside the Ofuda. That is exactly the bypass D-25 forbids. Readiness (kqueue, epoll)
+  is internal to the runtime and not exposed to Makoto (D-186). The native-host pattern
+  remains the sanctioned route the other way: proved kernels called from existing native
+  programs (D-192).
+- **D-183. The network surface for 0.2.** TCP `listen`, `accept`, `connect`, `recv`,
+  `send` and `shutdown` block the calling task until an absolute steady-clock deadline.
+  The TLS 1.3 client takes a client certificate and key (mTLS), optional private CA roots
+  and ALPN protocols, and exposes the peer certificate's DER for pinning in Makoto (Kasumi
+  pins SHA-256). There is no TLS server: the services bind loopback and a front proxy
+  terminates TLS, as the Rust services already do. Handles are runtime-generated
+  generation-tagged 64-bit values that never repeat within a process. A stale or forged
+  handle therefore fails with `EBADF` and can never reach another task's connection.
+  Rejected: raw file descriptors as handles, because reuse after close would let one task
+  read another's socket.
+- **D-184. The environment is read-only.** `os_env_get(name, buf)` and `os_arg` are
+  charged to `env`. `std::env::snapshot()` copies the environment once into an owned
+  value, after which lookups are pure functions, so two reads of one name agree by
+  construction. Secrets in environment variables are supported and discouraged. → Q-11.
+- **D-185. Host targets: macOS arm64 and Linux x86-64 and arm64.** The musl recipes gain
+  the host runtime with epoll as `cc-linux-x86_64-musl/2` and `cc-linux-arm64-musl/2`.
+  `cc-macos-arm64/2` uses kqueue. Programs with host effects are refused on Windows
+  recipes (`C0721`). The Linux host recipes pin mimalloc as the allocator, measured by
+  digest, because musl's allocator does not meet the performance goal under contention.
+  macOS uses libSystem. → Q-6.
+- **D-186. Concurrency is stackful tasks on a worker pool. There is no `async`/`await`.**
+  The runtime runs a fixed pool of worker threads, each with a run queue, a timer heap and
+  a kqueue or epoll reactor. A blocking intrinsic suspends the calling task, not its
+  thread. Tasks are spawned with `Spawn` and joined with `task_join`. Cancellation is
+  cooperative: `task_cancel` makes the target's next blocking call return `ECANCELED`.
+  The services' 1,602 `async fn`s port as ordinary functions with their `.await`s
+  removed. Core gains no coroutine construct, so S1 does not have to formalise one.
+  Rejected: `async`/`await` lowered to state machines. Function colouring, a
+  continuation-passing transform in the trusted back end and new Core nodes buy a
+  smaller per-task footprint, which these services do not need. Also rejected:
+  hand-written poll state machines behind a trait, unusable at 1,602 functions. Task
+  stacks are virtual reservations with guard pages, so `E-STACK` covers them.
+- **D-187. Data-race freedom follows from the type rules.** `Spawn` moves owned operands
+  only: no loan crosses a task boundary, and Core's references-only-as-parameters rule
+  makes this checkable on Core. `Shared<T>` gives only shared loans. The only interior
+  mutability is `Mutex<T>` and `Atomic<T>`, implemented by the trusted runtime. Every
+  0.2 type is therefore safe to send and to share, and `Send` and `Sync` are not language
+  concepts in 0.2. The claim for a concurrent program: under every interleaving the
+  runtime permits, each task's execution satisfies G-Core for its functions. Ukehi never
+  holds a fact about a `Mutex` content or an atomic value. A `Mutex` has no logical
+  value, and each lock or atomic access yields fresh symbols.
+- **D-188. Locks are closure-scoped, and their invariant is a refinement.** `WithLock`
+  runs a callee with `&mut T` to the mutex content. The lock invariant is the refinement
+  of `T`, so the callee's ordinary `refinement` obligations preserve it and no new
+  obligation class exists. The lock callee must have effects ⊆ {`alloc`}: no blocking, no
+  I/O, no nested lock. With totality, every lock is therefore released after finitely
+  many steps, and **mutex deadlock freedom holds by construction**. Waiting is done with
+  `task_park` and `task_unpark` outside any lock. Channels, semaphores, `oneshot` and
+  `JoinSet` are verified Makoto in makoto-tokio. Deadlock freedom of channels, joins and
+  semaphores, and every liveness and fairness property, are **not** claimed in 0.2.
+  Rejected: guard values, which are stored references, and lock-order obligations, which
+  are roadmap 0.5 with ghost state.
+- **D-189. Atomics are sequentially consistent integers with a refinement.** `Atomic<T>`
+  holds an integer type or a refinement of one. Stores and compare-exchange operands must
+  satisfy the refinement, and loads return a fresh `wf` value. `fetch_add` is
+  `atomic_fetch_add_wrap`, spelled as a `%` operation (D-18). Checked increments are a
+  compare-exchange loop in `std`. Relaxed and acquire/release orderings are excluded.
+- **D-190. The framework packages are Makoto source over the intrinsics.**
+  makoto-tokio (package `tokio`) provides spawn and join, `JoinSet`, `mpsc`, `oneshot`,
+  `Semaphore`, `Notify`, deadlines, `sleep`, `interval`, `select` over channels and
+  timers, `TcpListener` and `TcpStream`. makoto-actix-web (package `actix_web`) provides
+  `HttpServer` (listener plus one task per connection on the worker pool), `App` with a
+  route table of contracted handler functions, scopes, extractors as functions, JSON
+  bodies, middleware as function values, CORS, default headers, error handlers and body
+  limits. makoto-serde-json (package `serde_json`) provides a bounded tokenizer, a value
+  tree, exact-object decoding and a canonical writer. There are no derive macros: codecs
+  are written by hand or emitted by an untrusted generator whose output is checked like
+  any source. Package `X` lives in repository `soramitsu/makoto-X`, with underscores
+  written as hyphens.
+- **D-191. Kasumi needs HTTP/2, gRPC and protobuf.** The Kasumi client protocol is tonic
+  gRPC over TLS 1.3 with mutual authentication and certificate pinning. The library plan
+  therefore includes makoto-h2 (client), makoto-grpc (unary client), makoto-prost and an
+  untrusted `.proto` to Makoto generator, before makoto-kasumi-client. → Q-12.
+- **D-192. The emitted C interface is the sanctioned incremental route from Rust.** A
+  proved kernel is exported with `makotoc emit-c --library` and `--header` (ch. 05 §3.1).
+  `makotoc emit-rust` generates a binding crate whose safe wrappers take `&[T]` and
+  `&mut [T]`, so Rust's borrow checker discharges the separation requirement. 0.2 exports
+  only monomorphic, total functions with effects ⊆ {`io`, `alloc`}, plus generated drop
+  functions for returned heap values (D-201). The host process does not run the Makoto
+  runtime.
+  The claim is G-Core for the kernel under its precondition. The Rust caller's
+  precondition is unchecked, and the binding is not a certified ABI, which stays in 0.3.
+  The binding crate documents both.
+- **D-193. New profile identities.** The native profile is `makoto-linear/4`, with
+  portfolio `linear-elimination/4`. The Lean profile is `saniwa/0.2`, with a new prelude.
+  The Ukehi rules are version 2. A 0.1 program keeps its Core digest (D-165), and its
+  goals are those of rules version 1 with the new rule version in the base. Evidence is
+  therefore re-produced. A locked rebuild of a 0.1 Ofuda still needs the 0.1 compiler.
+- **D-194. Capabilities are named effects only.** `[capabilities]` and the policy `allow`
+  list take `io alloc fs net time rand env thread`. Parameterised capabilities (host
+  allow-lists, path prefixes) are not in 0.2. → Q-8.
+- **D-195. No mutable statics.** `OnceLock`, `lazy_static` and global caches become state
+  built at start-up and passed down in a `Shared` value. Constants remain.
+- **D-196. Console output takes byte slices.** `print_bytes(&[u8])` and
+  `eprint_bytes(&[u8])` (`io`) replace the literal-only `print_str` for services. Their
+  intrinsic contracts promise nothing beyond the 0.1 output rule. `E-IO` covers both
+  streams.
+- **D-197. The interpreter runs concurrency deterministically and refuses the outside
+  world.** It runs `alloc` and `thread` programs on one thread with a seeded scheduler
+  that may switch at every blocking or yielding point. `time`, `rand` and `env` read a
+  world file (`--world FILE`). `fs` and `net` are refused, and such tests run native.
+- **D-198. The incremental port order.** The first ported code is kernels and offline
+  tools (the porting map's tranches T1 to T5). They need only F1 and 128-bit integers,
+  and parts of F2 and F3. The services follow, smallest first (operator gateway, KYC
+  vault, Core, FI Core), once makoto-actix-web, makoto-reqwest and makoto-kasumi-client
+  pass. Rust stays in production until a service replays the same corpus.
+- **D-199. Excluded from 0.2, each refused by name:** `dyn Trait`, `async`/`await`,
+  returned or stored references, lifetimes, raw pointers, `trusted fn`, `extern fn`,
+  floating point, `char`, `isize`, macros, user `Drop`, associated types and constants,
+  blanket impls, specialisation, mutable statics, scoped tasks that borrow, relaxed
+  atomics, TLS server, parameterised capabilities, host effects on Windows, C exports that
+  are generic or partial, take heap parameters, or use effects beyond `io` and `alloc`,
+  nested modules, and the 0.1 exclusions not lifted by ch. 09 §1.
+- **D-200. `U0006` is lifted by three Ukehi rules and a closed contract table.** The rules
+  are: per-record contract lookup in `std::intrinsics` (`U0007` without one); the ordinary
+  call rule; and per-function generation, so an unused dependency function no longer
+  blocks a program. That is all (ch. 04 §9.12). Every host contract follows H1–H6: no
+  preconditions, because the runtime validates every argument and returns a negative code
+  without writing; one result-range clause; each lent buffer treated as a subslice loan
+  of a stated window with unconstrained new content; determinism of the eight pure crypto
+  records (six algorithms) as the only cross-call fact; nothing about the world; `os_wipe` unchanged.
+  Ukehi refuses a contract outside these shapes (`U0008`). The table covers all 31 host
+  operations of 0.1 and the 12 new ones. The runtime is ported to the two Linux recipes
+  (`getrandom(2)` for `os_random`) and keeps each contract there. A conformance suite
+  checks every `mk_os_*` function against its contract on each recipe. The 128-entry
+  handle table becomes `[runtime] max_handles`, by default 65,536, with generation-tagged
+  handles. `os_read` and `os_write` take files only, so network I/O is always charged to
+  `net`. Rejected: keeping per-call preconditions on buffers. They would add goals at
+  every I/O site for a check the runtime makes anyway, and would make memory safety rest
+  on proofs that a 0.1 caller could not supply. A program under rules version 1 keeps
+  `U0006` unchanged, so no 0.1 goal or digest moves.
+- **D-201. The emitted C interface keeps its 0.1 symbols and layouts.** Kernels are being
+  ported now through `makotoc emit-c --library` and `--header`, called from C and Rust.
+  The 0.2 toolchain emits a byte-identical header for a package whose exported signatures
+  use only 0.1 types and effects ⊆ {`io`} (fixture X-1). 0.2 adds `u128`/`i128`, payload
+  enums, tuples and owned heap results, released through `makoto_<pkg>_drop_<T>`. That
+  namespace cannot collide with function symbols or type names. In library mode the heap
+  uses the embedding process's C allocator. Generic kernels are exported through
+  monomorphic wrappers. Heap parameters, host effects other than console `io`, `thread`
+  and partial functions are refused (`C0722`) until the certified ABI of 0.3. `emit-rust`
+  generates the binding crate. Hand-written bindings stay valid. Rejected: per-function
+  `_free_<k>` names, which can collide with a user function named like `f_free_0`.
+- **D-202. Instance proofs are shared by content, never by argument.** D-166 stands:
+  every instance's goals are regenerated and replayed in every build. Cost is controlled
+  only by untrusted producer rules (ch. 05 §11.10). The witness key drops the program base
+  digest and the obligation identity, and keeps the goal and its transitive definitions,
+  so a goal shared across instances, programs and edits is searched once. Further rules:
+  a seeded store of `std` witnesses, sibling-instance replay first, `saniwa` scripts keyed
+  per generic item, and per-item instance reports with `W0921`. Instance identities use the
+  canonical instance name, so they are stable (ch. 04 §9.13). Rejected for 0.2:
+  verifying a generic body once with abstract type parameters. It needs a trusted
+  argument that one proof covers every instance, which belongs with S1 and roadmap 0.4.
+- **D-203. Native checker work is part of each feature, and the gate is native-only.**
+  Measured on 2026-12-10: under `makoto-linear/3` with Lean absent, only 2 of 57 catalog
+  libraries pass outright. Open obligations come from nested quantifiers, non-linear
+  arithmetic and known-answer `assert`s. `makoto-linear/4` therefore gains, with
+  the features: tag and projector variables, disjointness case splits, list
+  read-over-write and splice rules, McCormick product bounds with constant bounds
+  (needed for `u128` fee and amount products), and map and set read-over-write rules
+  (needed for `HashMap` views). Contracts are written so that their facts stay
+  quantifier-free (window splices, not `∀` frame clauses). Trait laws are used by explicit
+  lemma calls. All seven acceptance packages must pass with the Lean installation hidden
+  and no open obligation (ch. 09 §7, item 4). A feature that only parses is not
+  delivered.
+
+## Release verification
+
+- **D-204. Review the complete sealed specification with detached signatures.**
+  One canonical subject binds the set of module digests and the policies of the
+  linked closure. Signing modules individually would let a removed module drop
+  out of the quorum. The operator chooses the trusted keys. Each release and
+  verifier checks the signatures over its own snapshot. The pinned
+  `ed25519-dalek` 2.2.0 dependency with default features disabled supplies strict
+  signature verification. This adds a dependency to the policy trust base.
+  It avoids a custom verifier and host-specific cryptographic command execution.
+  It has no role in arithmetic witness replay. The compiler holds no signing keys.
+  The driver requires at least one trusted signature by default. Only an explicit
+  `--unreviewed` rehearsal can use a zero threshold, and only when every policy
+  permits it. Separate invocations never inherit a rehearsal decision.
+- **D-205. Check linked Windows entries in a separate machine audit.** The
+  release gate exports the verified PE, Ofuda and strict verifier result
+  for each `--unreviewed` fixture rehearsal. Trusted hosted runs attest a
+  manifest of those inputs for each target. Specification approval remains
+  a separate decision under D-204.
+  The audit checks the canonical Core bytes against the digest in the verified
+  Ofuda. Lean checks that the complete JSON tree serializes to those bytes,
+  decodes the executable declarations from that tree and evaluates the
+  supported Core fragment. It compares the result with a machine model that
+  loads the exact PE bytes, decodes each instruction it reaches and executes
+  the linked runtime. The kernel checks bounded execution and uniqueness.
   Unsupported operations and exhausted bounds leave the proof open.
-  The Lean encoder, decoders and fragment semantics, ISA and OS models,
-  source verifier, driver and kernel remain trusted. The installed compiler
-  keeps the S0 rebuild rule and needs no Lean installation. [Scope and reproduction](../formal/native/windows/README.md)
+  The source verifier, receipt reader, Lean encoder and decoders, fragment
+  semantics, ISA and OS models, audit driver and Lean kernel remain trusted.
+  The installed compiler keeps the S0 rebuild rule and needs no Lean installation.
+  [Scope and reproduction](../formal/native/windows/README.md)
 
 ## Open questions for the project owner
 
@@ -1209,3 +1584,35 @@ it, the comparison reports that example as invalidated.
   combined guards, commuted word lemmas, list equations, a fixed induction scheme for
   recursive spec functions. Whether to extend the baseline portfolio (a new portfolio
   version, every lock stale) or to treat scripts as the normal home of such proofs.
+- **Q-6. A vendored allocator in the Linux host TCB.** D-185 pins mimalloc into the Linux
+  host recipes for performance. That adds about 10K lines of C to the trusted runtime.
+  The alternative is musl's allocator, which is smaller and slower under contention.
+  The performance gate of ch. 09 §6 will measure both.
+- **Q-7. Default policy for partial functions.** The strict built-in policy refuses a
+  partial entry point (D-179), so every server needs a verifier policy with
+  `allow_partial = true`. Keep this fail-closed default, or admit `partial` for entry
+  points and spawned tasks only?
+- **Q-8. Parameterised capabilities.** Least privilege for services would grant
+  `net` only to named hosts and ports and `fs` only under named directories. This is
+  runtime enforcement plus manifest and policy syntax. It is not in 0.2.
+- **Q-9. Start S1 in parallel.** 0.2 grows the S0 base (D-164). S1 work on the 0.2 Core
+  can start as soon as ch. 03 §6 is frozen. Staffing it now shortens the window in which
+  the services run on an S0 front end and S0 Ukehi.
+- **Q-10. String formatting syntax.** A builder API (D-176) covers the services' 2,035
+  `format!` calls verbosely. A built-in interpolation form desugaring to builder calls is
+  a front-end feature with no Core change. Should it be added in 0.2?
+- **Q-11. Secrets in environment variables.** The Rust services read `IROHA_PRIVATE_KEY`,
+  JWT and CloudKit signing keys and the KYC key ring from the environment. Makoto
+  supports this (D-184). Should the port require owner-only key files instead?
+- **Q-12. Kasumi's wire protocol.** A Makoto Kasumi client needs HTTP/2, gRPC and
+  protobuf (D-191). An HTTP/1.1 JSON endpoint on Kasumi's data plane would remove three
+  libraries from the critical path. Kasumi belongs to the owner.
+- **Q-13. Floating point.** No ported service path needs `f64` except metrics.
+  Confirm that metrics may use fixed-point integers.
+- **Q-14. Known-answer tests.** 394 of the 1,056 open obligations in the catalog sweep are
+  `assert`s in `#[test]` functions over hash, MAC or cipher vectors. Closed evaluation
+  within the checker's budget cannot discharge them. Should `#[test]` functions gain a
+  run-time `expect(cond)`, which raises no obligation, fails the test when false, and is
+  refused outside tests? It changes no claim about the program, because tests are not
+  part of the release. It does change the 0.1 reading that every test assertion is
+  proved. Until decided, vectors go in differential harnesses (`conformance/`).

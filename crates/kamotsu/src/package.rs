@@ -127,6 +127,24 @@ impl Package {
         self.manifest.capabilities.clone()
     }
 
+    /// The language the package is written in (`[toolchain] makoto`).
+    pub fn language(&self) -> ofuda::Language {
+        self.manifest.language
+    }
+
+    /// The Ukehi rules the package's obligations are generated under: rules version 2
+    /// (ch. 04 §9) for a package written in Makoto 0.2.0, version 1 (exactly the 0.1 rules,
+    /// with `U0006` for external host records) for a 0.1.0 package. Every caller that
+    /// enumerates a package's obligations, the native profile included, selects through
+    /// this function.
+    pub fn rules(&self) -> ukehi::Rules {
+        if self.language().is_02() {
+            ukehi::Rules::V2
+        } else {
+            ukehi::Rules::V1
+        }
+    }
+
     pub(crate) fn capabilities(&self) -> ofuda::ofuda::CapabilitySets {
         let caps = |es: &[Effect]| es.iter().map(|e| capability_of(*e)).collect();
         ofuda::ofuda::CapabilitySets {
@@ -162,16 +180,15 @@ impl Package {
     }
 }
 
+/// The manifest capability of an effect of a loaded package: one capability per effect
+/// (D-194; ch. 05 §11.1). A 0.1 package is only ever charged `io` (the front end refuses the
+/// other effects at the `uses` clause and the Core validator with E0909).
 pub fn capability_of(e: Effect) -> Capability {
-    match e {
-        Effect::Io => Capability::Io,
-    }
+    Capability::of_effect(e)
 }
 
 fn effect_of(c: Capability) -> Effect {
-    match c {
-        Capability::Io => Effect::Io,
-    }
+    c.effect()
 }
 
 fn error(code: &str, msg: impl Into<String>) -> Diagnostic {
@@ -242,9 +259,15 @@ fn read_metadata(snapshot: &Snapshot, map: &mut SourceMap, diags: &mut Diagnosti
         },
         None => None,
     };
-    // The package's policy file.
+    // The package's policy file, by the rules of the package's language (a 0.1 package's file
+    // is read exactly as by the 0.1 toolchain). The language is the one the manifest text
+    // declares, even when the manifest has errors.
+    let language = match &manifest {
+        Some(m) => m.language,
+        None => snapshot.get("Kamotsu.toml").map(|b| ofuda::language_of(&String::from_utf8_lossy(b))).unwrap_or(ofuda::Language::V0_1),
+    };
     let kotowari = match decode(snapshot, "Kotowari.toml", map, diags) {
-        Some((text, file)) => match ofuda::parse_policy(&text, file, PolicyRole::Package) {
+        Some((text, file)) => match ofuda::parse_policy_for(&text, file, PolicyRole::Package, language) {
             Ok(p) => Some(p),
             Err(d) => {
                 diags.extend(d);
@@ -256,7 +279,22 @@ fn read_metadata(snapshot: &Snapshot, map: &mut SourceMap, diags: &mut Diagnosti
     (manifest, kotowari)
 }
 
-fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<Package, LoadError> {
+/// [0.2] The front-end profile of a package written in `language` (`[toolchain] makoto`).
+fn front_profile(language: ofuda::Language) -> makoto_front::LanguageProfile {
+    if language.is_02() {
+        makoto_front::LanguageProfile::V0_2
+    } else {
+        makoto_front::LanguageProfile::V0_1
+    }
+}
+
+fn check_snapshot(
+    root: &Path,
+    snapshot: Snapshot,
+    linked: &[String],
+    std_modules: &BTreeSet<String>,
+    legacy_modules: &BTreeSet<String>,
+) -> Result<Package, LoadError> {
     let fail = |diagnostics: Diagnostics, map: SourceMap| Err(LoadError { diagnostics, map });
     let files: Vec<(&str, &[u8])> = snapshot.paths().filter_map(|p| snapshot.get(p).map(|b| (p, b))).collect();
     let mut map = makoto_front::source_map(&files);
@@ -271,16 +309,31 @@ fn check_snapshot(root: &Path, snapshot: Snapshot, linked: &[String]) -> Result<
         return fail(diags, map);
     }
 
-    // The front end, on the snapshot's bytes, with Komainu's capability check.
+    // The front end, on the snapshot's bytes, with Komainu's capability check, under the
+    // profile of the manifest's language: a 0.1.0 package is checked exactly as before
+    // (`check_linked_package` is `check_linked_package_as(V0_1, ..)`), a 0.2.0 package by the
+    // 0.2 front end. Ukehi follows the same language through [`Package::rules`] (so `U0006`
+    // still applies to 0.1 packages).
     let granted: BTreeSet<Effect> = manifest.capabilities.iter().map(|c| effect_of(*c)).collect();
     let options = makoto_front::Options { package: manifest.name.clone(), granted: Some(granted) };
-    let front = match makoto_front::check_linked_package(&files, &options, linked) {
+    let profile = front_profile(manifest.language);
+    let front = match makoto_front::check_linked_package_with_origins(
+        profile, &files, &options, linked, std_modules, legacy_modules,
+    ) {
         Ok(f) => f,
         Err(d) => {
             diags.extend(d);
             return fail(diags, map);
         }
     };
+    // The front end validates both profiles. Keep an independent containment check for
+    // legacy packages so a newer node can never reach the version 1 proof rules.
+    if !manifest.language.is_02() {
+        if let Err(refused) = makoto_validate::validate::require_profile_01(&front.program) {
+            refused.into_iter().for_each(|d| diags.push(d));
+            return fail(diags, map);
+        }
+    }
 
     // The inventory, with every declared module and item.
     let modules: Vec<String> = front.interfaces.iter().map(|i| i.module.clone()).filter(|m| m != "main").collect();
@@ -383,6 +436,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_02_package_can_send_wide_integers_to_the_prover() {
+        let source = "pub fn f(a: u128) -> u128 {\n    a\n}\n";
+        let v02 = MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"");
+        let p = Pkg::new("front02", &[("Kamotsu.toml", &v02), ("src/main.mkt", MAIN), ("src/m.mkt", source)]);
+        let pkg = load(&p.0).unwrap_or_else(|e| panic!("{:?}", codes(&e)));
+        assert!(makoto_validate::validate::require_profile_01(pkg.program()).is_err());
+        assert_eq!(crate::prove::generate_goals(&pkg).unwrap().obligations.rules, ukehi::Rules::V2);
+        let p = Pkg::new("front01", &[("Kamotsu.toml", MANIFEST), ("src/main.mkt", MAIN), ("src/m.mkt", source)]);
+        let refused = codes(&load(&p.0).unwrap_err());
+        assert!(!refused.is_empty() && !refused.iter().any(|c| c == makoto_validate::validate::E_PROFILE_01), "{refused:?}");
+        assert_eq!(front_profile(ofuda::Language::V0_1), makoto_front::LanguageProfile::V0_1);
+        assert_eq!(front_profile(ofuda::Language::V0_2), makoto_front::LanguageProfile::V0_2);
+    }
+
+    #[test]
+    fn a_02_package_generates_its_goals_under_rules_version_2() {
+        let v02 = MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"");
+        let source = "pub fn f(a: [u8; 4], i: usize) -> u8\n    requires i < 4\n{\n    a[i]\n}\n";
+        for (name, manifest, rules) in [("rules1", MANIFEST.to_string(), ukehi::Rules::V1), ("rules2", v02, ukehi::Rules::V2)] {
+            let p = Pkg::new(name, &[("Kamotsu.toml", &manifest), ("src/main.mkt", MAIN), ("src/m.mkt", source)]);
+            let pkg = load(&p.0).unwrap_or_else(|e| panic!("{name}: {:?}", codes(&e)));
+            assert_eq!(pkg.rules(), rules);
+            let g = crate::prove::generate_goals(&pkg).unwrap_or_else(|d| panic!("{name}: {:?}", d.iter().map(|x| x.message.clone()).collect::<Vec<_>>()));
+            assert_eq!(g.obligations.rules, rules, "{name}");
+        }
+    }
+
+    #[test]
     fn loads_on_one_snapshot_with_inventory_and_interfaces() {
         let p = Pkg::new("ok", &[("Kamotsu.toml", MANIFEST), ("src/main.mkt", MAIN), ("src/m.mkt", "pub fn f() {}\n"), ("src/m.spec.mkt", "pub fn f();\n"), ("README.md", "not a source"), ("Kamotsu.lock", "not a source")]);
         let pkg = load(&p.0).unwrap_or_else(|e| panic!("{:?}", codes(&e)));
@@ -403,7 +484,8 @@ mod tests {
     fn refuses_bad_packages_with_their_codes() {
         let p = Pkg::new("nomanifest", &[("src/main.mkt", MAIN)]);
         assert!(codes(&load(&p.0).unwrap_err()).contains(&"O0402".to_string()));
-        let p = Pkg::new("toolchain", &[("Kamotsu.toml", &MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"")), ("src/main.mkt", MAIN), ("src/m.mkt", "")]);
+        // 0.1.0 and 0.2.0 are both built by this toolchain; 0.3.0 is not.
+        let p = Pkg::new("toolchain", &[("Kamotsu.toml", &MANIFEST.replace("makoto = \"0.1.0\"", "makoto = \"0.3.0\"")), ("src/main.mkt", MAIN), ("src/m.mkt", "")]);
         assert!(codes(&load(&p.0).unwrap_err()).contains(&"O0101".to_string()));
         let p = Pkg::new("orphan", &[("Kamotsu.toml", MANIFEST), ("src/main.mkt", MAIN), ("src/m.mkt", ""), ("src/n.spec.mkt", "")]);
         assert!(!codes(&load(&p.0).unwrap_err()).is_empty());

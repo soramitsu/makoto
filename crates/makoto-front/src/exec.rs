@@ -42,11 +42,11 @@ pub(crate) enum Pos2 {
     Nested,
 }
 
-fn unit_op() -> Operand {
+pub(crate) fn unit_op() -> Operand {
     Operand::Const(ConstVal::Unit)
 }
 
-fn op_val(o: Operand, ty: Ty) -> Option<Val> {
+pub(crate) fn op_val(o: Operand, ty: Ty) -> Option<Val> {
     Some(Val { lo: Lo::Op(o), ty })
 }
 
@@ -83,7 +83,7 @@ pub(crate) struct PlaceX {
 }
 
 impl<'e, 'a> ItemCx<'e, 'a> {
-    fn fn_ret(&self) -> Ty {
+    pub(crate) fn fn_ret(&self) -> Ty {
         match &self.kind {
             Kind::Fn { ret, .. } => ret.clone(),
             _ => Ty::Unit,
@@ -97,7 +97,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
     }
 
-    fn copy_or_move(&self, l: LocalId) -> Operand {
+    pub(crate) fn copy_or_move(&self, l: LocalId) -> Operand {
         if self.env.is_copy(&self.locals[l.index()].ty) {
             Operand::Copy(l)
         } else {
@@ -119,7 +119,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     /// Capture an operand that reads a source local into a temporary, so that a later sibling
     /// that writes the local cannot change it (strict left-to-right evaluation).
-    fn freeze(&mut self, o: Operand, ty: &Ty, span: Span) -> Operand {
+    pub(crate) fn freeze(&mut self, o: Operand, ty: &Ty, span: Span) -> Operand {
         match o {
             Operand::Copy(l) | Operand::Move(l) if !self.is_temp(l) => {
                 let t = self.temp(ty.clone(), span);
@@ -130,7 +130,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
     }
 
-    fn rv_of(v: Val) -> Rvalue {
+    pub(crate) fn rv_of(v: Val) -> Rvalue {
         match v.lo {
             Lo::Op(o) => Rvalue::Use(o),
             Lo::Rv(r) => r,
@@ -152,7 +152,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     }
 
     /// Weaken a refined scalar operand to its unrefined base.
-    fn weaken_op(&mut self, o: Operand, ty: &Ty, span: Span) -> (Operand, Ty) {
+    pub(crate) fn weaken_op(&mut self, o: Operand, ty: &Ty, span: Span) -> (Operand, Ty) {
         let base = self.env.strip(ty);
         if base == *ty {
             return (o, base);
@@ -181,7 +181,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         Ok(Some(self.materialize(v, e.span)))
     }
 
-    fn dead(&mut self, span: Span) {
+    pub(crate) fn dead(&mut self, span: Span) {
         self.err(codes::UNREACHABLE_CODE, span, "unreachable code: no path reaches this (an earlier part always returns or is unreachable)");
     }
 
@@ -195,6 +195,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::Bool(_) => Some(Ty::Bool),
             ExprKind::Unit => Some(Ty::Unit),
             ExprKind::Paren(x) => self.exec_synth(x),
+            ExprKind::Deref(x) if self.env.v02() => match self.exec_synth(x)? {
+                Ty::Box(t) | Ty::Shared(t) => Some(*t),
+                _ => None,
+            },
             ExprKind::IntBound { ty, .. } => Some(Ty::Int(int_ty(*ty))),
             ExprKind::Cast { ty, .. } => {
                 self.env.quiet += 1;
@@ -210,6 +214,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 BinaryOp::Shl | BinaryOp::Shr | BinaryOp::ShlWrap => self.exec_synth(lhs).map(|t| self.env.strip(&t)),
                 _ => self.exec_synth(lhs).or_else(|| self.exec_synth(rhs)).map(|t| self.env.strip(&t)),
             },
+            ExprKind::SelfValue => self.receiver_path(e).and_then(|r| self.exec_synth(&r)),
             ExprKind::Path(p) => {
                 if p.prefix.is_none() {
                     if let Some(v) = self.lookup(&p.name.name) {
@@ -218,8 +223,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                             Var::Bound(_, t) => Some(t),
                             Var::Synth(t) => t,
                             Var::Poisoned => None,
+                            Var::Alias(k) => Some(self.aliases[k].ty.clone()),
                         };
                     }
+                }
+                if self.env.length_argument(self.cx, p).is_some() {
+                    return Some(Ty::Int(IntTy::Usize));
                 }
                 self.env.quiet += 1;
                 let r = self.resolve_value(p);
@@ -234,21 +243,58 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 }
             }
             ExprKind::Call(c) => {
+                if let Some(i) = self.dispatch_target(c) {
+                    return self.env.force_fn_sig(i).ok().map(|s| s.ret);
+                }
                 self.env.quiet += 1;
                 let r = self.resolve_value(&c.callee);
                 self.env.quiet -= 1;
                 match r {
+                    Ok(ValueDef::Fn(i)) if self.env.fns[i].template() => self.probe_call(i, c),
                     Ok(ValueDef::Fn(i)) => self.env.force_fn_sig(i).ok().map(|s| s.ret),
-                    Ok(ValueDef::Intrinsic(i)) => Some(i.return_type()),
+                    Ok(ValueDef::Intrinsic(i)) => i.return_type(),
+                    Ok(ValueDef::Variant(id, _)) => Some(Ty::Enum(id)),
+                    Ok(ValueDef::Type(idx)) => self.env.type_of_def(idx, c.callee.span).ok(),
                     _ => None,
                 }
             }
-            ExprKind::Field { base, field } => match self.exec_synth(base)? {
-                Ty::Struct(id) => self.env.struct_fields(id).into_iter().find(|f| f.name == field.name).map(|f| f.ty),
+            // [0.2]
+            ExprKind::Tuple(xs) => {
+                let ts: Option<Vec<Ty>> = xs.iter().map(|x| self.exec_synth(x)).collect();
+                ts.map(|ts| self.env.tuple_ty(ts))
+            }
+            ExprKind::TupleField { base, index, .. } => match self.exec_synth(base)? {
+                Ty::Struct(id) => self.env.struct_fields(id).into_iter().find(|f| f.name == index.to_string()).map(|f| f.ty),
                 _ => None,
             },
+            ExprKind::MethodCall(mc) => {
+                let rt = self.exec_synth(&mc.receiver)?;
+                let base = self.env.strip(&rt);
+                match self.env.trait_receiver(&base) {
+                    Some(id) => {
+                        let fi = self.env.resolve_method(self.cx, id, &mc.method).ok()??;
+                        self.env.force_fn_sig(fi).ok().map(|s| s.ret)
+                    }
+                    _ => None,
+                }
+            }
+            ExprKind::Try(x) => {
+                let t = self.exec_synth(x)?;
+                match self.env.result_parts(&t) {
+                    Some((ok, _)) => Some(ok),
+                    None => match t {
+                        Ty::Option(p) => Some(*p),
+                        _ => None,
+                    },
+                }
+            }
+            ExprKind::Field { base, field } => {
+                let t = self.exec_synth(base)?;
+                let Ty::Struct(id) = self.env.strip(&t) else { return None };
+                self.env.struct_fields(id).into_iter().find(|f| f.name == field.name).map(|f| f.ty)
+            }
             ExprKind::Index { base, .. } => match self.exec_synth(base)? {
-                Ty::Array(t, _) | Ty::Slice(t) => Some(*t),
+                Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) => Some(*t),
                 _ => None,
             },
             ExprKind::Len(_) => Some(Ty::Int(IntTy::Usize)),
@@ -291,7 +337,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
     }
 
-    fn block_synth(&mut self, b: &ast::Block) -> Option<Ty> {
+    pub(crate) fn block_synth(&mut self, b: &ast::Block) -> Option<Ty> {
         let mark = self.scope_mark();
         for s in &b.stmts {
             if let AStmt::Let(l) = &s.kind {
@@ -339,13 +385,17 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::IntBound { ty, bound } => {
                 let t = int_ty(*ty);
                 let v = match bound {
-                    IntBound::Min => t.min(),
-                    IntBound::Max => t.max(),
+                    IntBound::Min => t.min_big(),
+                    IntBound::Max => t.max_big(),
                 };
-                Ok(op_val(Operand::Const(ConstVal::int(v, t)), Ty::Int(t)))
+                Ok(op_val(Operand::Const(ConstVal::int_big(&v, t)), Ty::Int(t)))
             }
             ExprKind::Path(p) => self.exec_path(p, hint),
-            ExprKind::Call(c) => self.exec_call(c, span, pos),
+            ExprKind::SelfValue if self.receiver_path(e).is_some() => match self.receiver_path(e) {
+                Some(ast::Expr { kind: ExprKind::Path(p), .. }) => self.exec_path(&p, hint),
+                _ => Err(()),
+            },
+            ExprKind::Call(c) => self.exec_call(c, hint, span, pos),
             ExprKind::Unreachable => {
                 self.emit(StmtKind::Unreachable, span);
                 self.reachable = false;
@@ -354,7 +404,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::Field { .. } | ExprKind::Index { .. } => self.exec_read_place(e),
             ExprKind::Len(base) => {
                 let Some(px) = self.exec_place_or_temp(base)? else { return Ok(None) };
-                if !matches!(px.ty, Ty::Array(..) | Ty::Slice(_)) {
+                if !matches!(px.ty, Ty::Array(..) | Ty::Slice(_) | Ty::Vec(_)) {
                     let t = self.env.ty_str(&px.ty);
                     self.err(codes::BAD_PROJECTION, span, format!("`len()` of a value of type `{t}` (arrays and slices only)"));
                     return Err(());
@@ -423,12 +473,16 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                         x
                     }
                 };
-                if !self.env.is_scalar(&et) {
+                if !self.env.v02() && !self.env.is_scalar(&et) {
                     let ts = self.env.ty_str(&et);
                     self.err(codes::BAD_TYPE_POSITION, elem.span, format!("array elements must be scalars, not `{ts}`"));
                     return Err(());
                 }
                 let n = self.env.eval_array_len(self.cx, len)?;
+                if n != 1 && !self.env.is_copy(&et) {
+                    self.err(codes::BAD_TYPE_POSITION, elem.span, "a repeated array element must be Copy");
+                    return Err(());
+                }
                 Ok(Some(Val { lo: Lo::Rv(Rvalue::Repeat { elem: o, len: n }), ty: Ty::Array(Box::new(et), n) }))
             }
             ExprKind::StructLit(s) => self.exec_struct(s, span),
@@ -462,6 +516,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 }
             },
             ExprKind::If(i) => self.exec_if(i, hint, pos),
+            ExprKind::Match(m) if self.env.v02() => self.exec_match_02(m, hint, span, pos),
             ExprKind::Match(m) => self.exec_match(m, hint, span, pos),
             ExprKind::Block(b) => {
                 let mark = self.scope_mark();
@@ -482,6 +537,24 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 self.err(codes::SPEC_IN_EXEC, span, "a specification-only construct cannot be used in executable code");
                 Err(())
             }
+            // [0.2]
+            ExprKind::Tuple(xs) if self.env.v02() => self.exec_tuple(xs, hint, span),
+            ExprKind::TupleField { .. } if self.env.v02() => self.exec_read_place(e),
+            ExprKind::MethodCall(mc) if self.env.v02() => self.exec_method_call(mc, span, pos),
+            ExprKind::Try(x) if self.env.v02() => self.exec_try(x, span, pos),
+            ExprKind::Deref(x) if self.env.v02() => self.exec_deref(x, span),
+            ExprKind::Tuple(_)
+            | ExprKind::TupleField { .. }
+            | ExprKind::MethodCall(_)
+            | ExprKind::Try(_)
+            | ExprKind::Closure(_)
+            | ExprKind::Deref(_)
+            | ExprKind::View(_)
+            | ExprKind::Subslice { .. } => {
+                let (code, msg) = crate::node_beyond_0_1(crate::Beyond::Expr(&e.kind));
+                self.err(code, span, msg);
+                Err(())
+            }
         }
     }
 
@@ -497,7 +570,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         if negative {
             v = -v;
         }
-        if v < BigInt::from(t.min()) || v > BigInt::from(t.max()) {
+        if !t.contains_big(&v) {
             self.err(codes::LITERAL_RANGE, span, format!("literal `{}{}` is out of the range of `{t}`", if negative { "-" } else { "" }, l.text));
             return Err(());
         }
@@ -507,6 +580,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     fn exec_path(&mut self, p: &ast::Path, hint: Option<&Ty>) -> Ex {
         let span = p.span;
+        if self.env.is_alloc_error(self.cx, p) && self.lookup("AllocError").is_none() {
+            let ty = self.env.synth_id(crate::env::SynthType::AllocError);
+            return Ok(Some(Val { lo: Lo::Rv(Rvalue::Struct { ty, fields: Vec::new() }), ty: Ty::Struct(ty) }));
+        }
         if p.prefix.is_none() {
             if let Some(v) = self.lookup(&p.name.name).cloned() {
                 return match v {
@@ -516,15 +593,20 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                         Err(())
                     }
                     Var::Poisoned | Var::Synth(_) => Err(()),
+                    Var::Alias(k) => self.read_alias(k, &p.name.name, span),
                 };
             }
+        }
+        if let Some(n) = self.env.length_argument(self.cx, p) {
+            return Ok(op_val(Operand::Const(ConstVal::int(i128::from(n), IntTy::Usize)), Ty::Int(IntTy::Usize)));
         }
         match self.resolve_value(p)? {
             ValueDef::Const(i) => {
                 let (ty, v) = self.env.force_const(i, span)?;
                 Ok(Some(self.const_exec(&v, &ty, hint, span)))
             }
-            ValueDef::Variant(id, index) => Ok(Some(Val { lo: Lo::Rv(Rvalue::Variant { ty: id, index }), ty: Ty::Enum(id) })),
+            ValueDef::Variant(id, index) if self.env.v02() => self.exec_variant(id, index, None, span),
+            ValueDef::Variant(id, index) => Ok(Some(Val { lo: Lo::Rv(Rvalue::Variant { ty: id, index, fields: Vec::new() }), ty: Ty::Enum(id) })),
             other => {
                 let what = match other {
                     ValueDef::Fn(_) | ValueDef::Intrinsic(_) | ValueDef::SpecFn(_) => "a function (there are no function values in 0.1)",
@@ -537,8 +619,29 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
     }
 
+    /// [0.2] A read of an in-place binding: a load of a Copy component; a non-Copy one cannot
+    /// be moved out (`E0661`).
+    fn read_alias(&mut self, k: usize, name: &str, span: Span) -> Ex {
+        let ty = self.aliases[k].ty.clone();
+        if !self.env.is_copy(&ty) {
+            let t = self.env.ty_str(&ty);
+            self.err(
+                codes::MOVE_OUT_OF_BORROW,
+                span,
+                format!("cannot move out of `{name}`, an in-place binding of type `{t}` (ch. 01 §8.4); lend it with `&{name}`, read its Copy components, or match on an owned value to bind by move"),
+            );
+            return Err(());
+        }
+        let place = self.alias_place(k, span);
+        self.log.push(Access { root: place.local, kind: Acc::Read, span });
+        Ok(Some(Val { lo: Lo::Rv(Rvalue::Load(place)), ty }))
+    }
+
     /// A whole-local read: a copy for a Copy type, else a move (ch. 01 §3.1).
-    fn read_local(&mut self, l: LocalId, span: Span) -> Ex {
+    pub(crate) fn read_local(&mut self, l: LocalId, span: Span) -> Ex {
+        if !self.loop_lent.is_empty() {
+            self.check_not_loop_lent(l, span)?;
+        }
         let d = &self.locals[l.index()];
         if d.ghost {
             let n = self.local_name(l);
@@ -594,7 +697,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     CValue::Variant(i) => *i,
                     _ => 0,
                 };
-                Val { lo: Lo::Rv(Rvalue::Variant { ty: *id, index }), ty: ty.clone() }
+                Val { lo: Lo::Rv(Rvalue::Variant { ty: *id, index, fields: Vec::new() }), ty: ty.clone() }
             }
             Ty::Array(et, _) => {
                 let xs = match v {
@@ -636,21 +739,38 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     // -----------------------------------------------------------------------------------------
     // Places
 
+    /// [0.2] `self` in the body of a method with a receiver, as the path naming the receiver
+    /// parameter (`None` elsewhere: `self` of a refinement predicate is a specification value).
+    pub(crate) fn receiver_path(&self, e: &ast::Expr) -> Option<ast::Expr> {
+        if !matches!(e.kind, ExprKind::SelfValue) || !matches!(self.lookup("self"), Some(Var::Local(_) | Var::Alias(_))) {
+            return None;
+        }
+        let name = ast::Ident { name: "self".into(), span: e.span };
+        Some(ast::Expr { kind: ExprKind::Path(ast::Path { prefix: None, name, span: e.span }), span: e.span })
+    }
+
     /// The root local of a place expression `x`, `x.f…`, `x[i]` (a local or parameter), if the
     /// expression is one.
-    fn place_root(&self, e: &ast::Expr) -> Option<(LocalId, Span)> {
+    pub(crate) fn place_root(&self, e: &ast::Expr) -> Option<(LocalId, Span)> {
+        if let Some(r) = self.receiver_path(e) {
+            return self.place_root(&r);
+        }
         match &e.kind {
             ExprKind::Path(p) if p.prefix.is_none() => match self.lookup(&p.name.name) {
                 Some(Var::Local(l)) => Some((*l, p.span)),
+                // [0.2] An in-place binding is rooted where its scrutinee is.
+                Some(Var::Alias(k)) => Some((self.aliases[*k].place.local, p.span)),
                 _ => None,
             },
-            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => self.place_root(base),
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } | ExprKind::TupleField { base, .. } => self.place_root(base),
+            ExprKind::Deref(base) | ExprKind::Paren(base) if self.env.v02() => self.place_root(base),
             _ => None,
         }
     }
 
-    fn field_proj(&mut self, ty: &Ty, field: &ast::Ident) -> R<(u32, Ty)> {
-        let Ty::Struct(id) = ty else {
+    pub(crate) fn field_proj(&mut self, ty: &Ty, field: &ast::Ident) -> R<(u32, Ty)> {
+        let stripped = self.env.strip(ty);
+        let Ty::Struct(id) = &stripped else {
             let t = self.env.ty_str(ty);
             self.err(codes::BAD_PROJECTION, field.span, format!("no field `{}` on a value of type `{t}`", field.name));
             return Err(());
@@ -671,13 +791,23 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     /// Lower a place expression rooted at a local: field projections, and an index (its
     /// operand evaluated and bounds-checked here). `Ok(None)`: the index never completes.
-    fn exec_place(&mut self, e: &ast::Expr) -> R<Option<PlaceX>> {
+    pub(crate) fn exec_place(&mut self, e: &ast::Expr) -> R<Option<PlaceX>> {
+        if let Some(r) = self.receiver_path(e) {
+            return self.exec_place(&r);
+        }
         match &e.kind {
             ExprKind::Path(p) => {
+                if let Some(Var::Alias(k)) = self.lookup(&p.name.name).cloned() {
+                    let place = self.alias_place(k, e.span);
+                    return Ok(Some(PlaceX { place, ty: self.aliases[k].ty.clone() }));
+                }
                 let Some(Var::Local(l)) = self.lookup(&p.name.name).cloned() else {
                     self.err(codes::NOT_BORROWABLE, e.span, "not a place");
                     return Err(());
                 };
+                if !self.loop_lent.is_empty() {
+                    self.check_not_loop_lent(l, e.span)?;
+                }
                 if self.locals[l.index()].ghost {
                     let n = self.local_name(l);
                     self.err(codes::SPEC_IN_EXEC, e.span, format!("`{n}` is a ghost variable and cannot be used in executable code"));
@@ -685,13 +815,26 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 }
                 Ok(Some(PlaceX { place: Place::local(l), ty: self.local_ty(l) }))
             }
+            ExprKind::Deref(base) if self.env.v02() => {
+                let Some(px) = self.exec_place(base)? else { return Ok(None) };
+                self.deref_place(px, e.span).map(Some)
+            }
+            ExprKind::Paren(base) if self.env.v02() => self.exec_place(base),
             ExprKind::Field { base, field } => {
                 let Some(mut px) = self.exec_place(base)? else { return Ok(None) };
-                if px.place.proj.iter().any(|p| matches!(p, Proj::Index(_))) {
+                if !self.env.v02() && px.place.proj.iter().any(|p| matches!(p, Proj::Index(_))) {
                     self.err(codes::BAD_PROJECTION, field.span, "array elements are scalars and have no fields");
                     return Err(());
                 }
                 let (k, t) = self.field_proj(&px.ty, field)?;
+                px.place.proj.push(Proj::Field(k));
+                px.ty = t;
+                Ok(Some(px))
+            }
+            // [0.2] `t.k` on a tuple or tuple struct.
+            ExprKind::TupleField { base, index, index_span } => {
+                let Some(mut px) = self.exec_place(base)? else { return Ok(None) };
+                let (k, t) = self.tuple_field_proj(&px.ty, *index, *index_span)?;
                 px.place.proj.push(Proj::Field(k));
                 px.ty = t;
                 Ok(Some(px))
@@ -707,20 +850,24 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
     }
 
-    fn index_place(&mut self, mut px: PlaceX, index: &ast::Expr, span: Span) -> R<Option<PlaceX>> {
+    pub(crate) fn index_place(&mut self, mut px: PlaceX, index: &ast::Expr, span: Span) -> R<Option<PlaceX>> {
         let et = match &px.ty {
-            Ty::Array(t, _) | Ty::Slice(t) => (**t).clone(),
+            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) => (**t).clone(),
             other => {
                 let t = self.env.ty_str(other);
                 self.err(codes::BAD_PROJECTION, span, format!("cannot index a value of type `{t}`"));
                 return Err(());
             }
         };
-        if px.place.proj.iter().any(|p| matches!(p, Proj::Index(_))) {
+        if !self.env.v02() && px.place.proj.iter().any(|p| matches!(p, Proj::Index(_))) {
             self.err(codes::BAD_PROJECTION, span, "array elements are scalars and cannot be indexed");
             return Err(());
         }
+        let before = self.log.len();
         let Some(io) = self.exec_operand_at(index, &Ty::Int(IntTy::Usize))? else { return Ok(None) };
+        if self.env.v02() {
+            self.index_reads.extend(before..self.log.len());
+        }
         let t = self.temp(Ty::Int(IntTy::Usize), index.span);
         self.emit(StmtKind::BoundsCheck { dst: t, index: io, place: px.place.clone() }, span);
         px.place.proj.push(Proj::Index(t));
@@ -733,6 +880,9 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     fn exec_place_or_temp(&mut self, e: &ast::Expr) -> R<Option<PlaceX>> {
         if let Some((root, span)) = self.place_root(e) {
             let px = self.exec_place(e)?;
+            if let (true, Some(px)) = (self.env.v02(), &px) {
+                self.paths.insert(self.log.len(), px.place.proj.clone());
+            }
             self.log.push(Access { root, kind: Acc::Read, span });
             return Ok(px);
         }
@@ -744,9 +894,20 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 px.ty = t;
                 Ok(Some(px))
             }
+            ExprKind::TupleField { base, index, index_span } if self.env.v02() => {
+                let Some(mut px) = self.exec_place_or_temp(base)? else { return Ok(None) };
+                let (k, t) = self.tuple_field_proj(&px.ty, *index, *index_span)?;
+                px.place.proj.push(Proj::Field(k));
+                px.ty = t;
+                Ok(Some(px))
+            }
             ExprKind::Index { base, index } => {
                 let Some(px) = self.exec_place_or_temp(base)? else { return Ok(None) };
                 self.index_place(px, index, e.span)
+            }
+            ExprKind::Deref(base) if self.env.v02() => {
+                let Some(px) = self.exec_place_or_temp(base)? else { return Ok(None) };
+                self.deref_place(px, e.span).map(Some)
             }
             ExprKind::Paren(x) => self.exec_place_or_temp(x),
             _ => {
@@ -766,6 +927,48 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 };
                 Ok(Some(PlaceX { place: Place::local(l), ty }))
             }
+        }
+    }
+
+    fn deref_place(&mut self, mut px: PlaceX, span: Span) -> R<PlaceX> {
+        let (Ty::Box(t) | Ty::Shared(t)) = px.ty else {
+            self.err(codes::BAD_PROJECTION, span, "dereference requires Box or Shared");
+            return Err(());
+        };
+        px.place.proj.push(Proj::Deref);
+        Ok(PlaceX { place: px.place, ty: *t })
+    }
+
+    /// An owned Box in value position is consumed. Borrowed and shared
+    /// payloads may only be read by value when Copy.
+    fn exec_deref(&mut self, x: &ast::Expr, span: Span) -> Ex {
+        let Some(px) = self.exec_place_or_temp(x)? else { return Ok(None) };
+        let l = px.place.local;
+        if let Ty::Box(t) = &px.ty {
+            if px.place.proj.is_empty() && matches!(self.mode_of(l), None | Some(ParamMode::Value)) {
+                if self.place_root(x).is_some() {
+                    // Replace the read logged by exec_place_or_temp with the whole-owner move.
+                    if let Some(access) = self.log.last_mut() { access.kind = Acc::Move; }
+                }
+                return Ok(Some(Val { lo: Lo::Rv(Rvalue::Unbox(Operand::Move(l))), ty: (**t).clone() }));
+            }
+        }
+        let px = self.deref_place(px, span)?;
+        if !self.env.is_copy(&px.ty) {
+            self.err(codes::MOVE_OUT_OF_BORROW, span, "cannot move this payload through a borrow, projection or shared pointer");
+            return Err(());
+        }
+        Ok(Some(Val { lo: Lo::Rv(Rvalue::Load(px.place)), ty: px.ty }))
+    }
+
+    /// Every path through the payload of a Shared is immutable, even if
+    /// the variable holding that Shared is mutable.
+    pub(crate) fn through_shared(&mut self, e: &ast::Expr) -> bool {
+        match &e.kind {
+            ExprKind::Deref(base) => matches!(self.exec_synth(base), Some(Ty::Shared(_))) || self.through_shared(base),
+            ExprKind::Paren(base) | ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } |
+            ExprKind::Index { base, .. } | ExprKind::Subslice { base, .. } => self.through_shared(base),
+            _ => false,
         }
     }
 
@@ -907,7 +1110,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     /// Lower operands left to right; an earlier operand that reads a local lazily is captured
     /// when a later one may write. `Ok(None)` if one never completes (later ones are
     /// unreachable code).
-    fn exec_operand_list(&mut self, es: &[(&ast::Expr, Option<Ty>)]) -> R<Option<Vec<(Operand, Ty)>>> {
+    pub(crate) fn exec_operand_list(&mut self, es: &[(&ast::Expr, Option<Ty>)]) -> R<Option<Vec<(Operand, Ty)>>> {
         let mut out = Vec::new();
         for (k, (e, ty)) in es.iter().enumerate() {
             let r = match ty {
@@ -944,7 +1147,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
             None => Ty::Int(IntTy::I32),
         };
-        if !self.env.is_scalar(&et) {
+        if !self.env.v02() && !self.env.is_scalar(&et) {
             let ts = self.env.ty_str(&et);
             self.err(codes::BAD_TYPE_POSITION, span, format!("array elements must be scalars, not `{ts}`"));
             return Err(());
@@ -956,7 +1159,31 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     }
 
     fn exec_struct(&mut self, s: &ast::StructLit, span: Span) -> Ex {
-        let def = self.env.resolve_item(self.cx, &s.path)?;
+        if self.env.is_alloc_error(self.cx, &s.path) {
+            let ty = self.env.synth_id(crate::env::SynthType::AllocError);
+            return self.exec_struct_of(Ty::Struct(ty), s, span);
+        }
+        // [0.2] `E::V { .. }` for a variant with named fields; `Self { .. }` in an `impl`.
+        if self.env.v02() {
+            if let Some(prefix) = &s.path.prefix {
+                if prefix.name == "Self" || !self.env.is_module(&prefix.name) {
+                    let cx = self.cx;
+                    let (id, k) = crate::patterns::resolve_variant_path(self.env, cx, Some(prefix), &s.path.name)?;
+                    return self.exec_variant_struct(id, k, s, span);
+                }
+            }
+        }
+        let def = if self.env.v02() && s.path.prefix.is_none() && s.path.name.name == "Self" {
+            match self.env.impl_self_ty(self.cx) {
+                Some(t @ (Ty::Struct(_) | Ty::Refined(_))) => return self.exec_struct_of(t, s, span),
+                _ => {
+                    self.err(codes::UNKNOWN_NAME, s.path.span, "`Self` is not a struct here");
+                    return Err(());
+                }
+            }
+        } else {
+            self.env.resolve_item(self.cx, &s.path)?
+        };
         let t = match def {
             Def::Type(idx) => self.env.type_of_def(idx, s.path.span)?,
             other => {
@@ -965,7 +1192,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 return Err(());
             }
         };
-        let Ty::Struct(id) = t else {
+        self.exec_struct_of(t, s, span)
+    }
+
+    fn exec_struct_of(&mut self, t: Ty, s: &ast::StructLit, span: Span) -> Ex {
+        let Ty::Struct(id) = self.env.strip(&t) else {
             let ts = self.env.ty_str(&t);
             self.err(codes::WRONG_KIND, s.path.span, format!("`{ts}` is not a struct"));
             return Err(());
@@ -991,13 +1222,23 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         // Field initializers are evaluated in textual order.
         let Some(ops) = self.exec_operand_list(&list)? else { return Ok(None) };
         let fields_ops = slots.into_iter().map(|sl| ops[sl.unwrap_or(0)].0.clone()).collect();
-        Ok(Some(Val { lo: Lo::Rv(Rvalue::Struct { ty: id, fields: fields_ops }), ty: Ty::Struct(id) }))
+        let raw = Val { lo: Lo::Rv(Rvalue::Struct { ty: id, fields: fields_ops }), ty: Ty::Struct(id) };
+        // Coerce the whole value immediately, before its first use. No source binding
+        // ever has the hidden representation type of an invariant struct.
+        if t == raw.ty {
+            return Ok(Some(raw));
+        }
+        let op = self.materialize(raw, span);
+        Ok(Some(Val { lo: Lo::Rv(Rvalue::Coerce(op)), ty: t }))
     }
 
     // -----------------------------------------------------------------------------------------
     // Control flow expressions
 
-    fn exec_if(&mut self, i: &ast::IfExpr, hint: Option<&Ty>, pos: Pos2) -> Ex {
+    pub(crate) fn exec_if(&mut self, i: &ast::IfExpr, hint: Option<&Ty>, pos: Pos2) -> Ex {
+        if let Some(p) = &i.let_pattern {
+            return self.exec_if_let(i, p, hint, pos);
+        }
         let Some(cond) = self.exec_operand_at(&i.cond, &Ty::Bool)? else {
             let empty_then = i.then_block.stmts.is_empty() && i.then_block.tail.is_none();
             if !empty_then || i.else_branch.is_some() {
@@ -1053,7 +1294,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     /// The end of a branch of an `if` or `match` expression: bind its value to the result
     /// temporary (or evaluate and drop it for `()`).
-    fn finish_branch(&mut self, v: Val, t: &Ty, r: Option<LocalId>, span: Span) -> R<()> {
+    pub(crate) fn finish_branch(&mut self, v: Val, t: &Ty, r: Option<LocalId>, span: Span) -> R<()> {
         let v = self.coerce_val(v, t, span)?;
         match r {
             Some(r) => {
@@ -1065,7 +1306,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         Ok(())
     }
 
-    fn exec_branch_block(&mut self, b: &ast::Block, t: &Ty, r: Option<LocalId>, pos: Pos2) -> R<()> {
+    pub(crate) fn exec_branch_block(&mut self, b: &ast::Block, t: &Ty, r: Option<LocalId>, pos: Pos2) -> R<()> {
         let mark = self.scope_mark();
         let v = self.exec_block(b, Some(t), pos);
         self.scope_reset(mark);
@@ -1159,6 +1400,18 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     /// Evaluate a value for its effects and drop it. A pending operation is still performed (it
     /// may fault); a move still moves.
     pub fn discard(&mut self, v: Val, span: Span) {
+        if self.env.v02() {
+            let ty = v.ty.clone();
+            let o = self.materialize(v, span);
+            if let Operand::Move(_) = o {
+                // A discarded owner is still moved. In particular a discarded
+                // source binding cannot be used again after this statement.
+                if let Operand::Move(id) = self.freeze(o, &ty, span) {
+                    self.emit(StmtKind::Drop { place: Place::local(id) }, span);
+                }
+            }
+            return;
+        }
         match v.lo {
             Lo::Op(Operand::Move(_)) | Lo::Rv(_) => {
                 let _ = self.materialize(v, span);
@@ -1167,9 +1420,26 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
     }
 
+    /// Mark the end of each potential owner's lifetime, including temporaries
+    /// introduced by lowering. A marker is conditional: drops::elaborate uses
+    /// path-specific move information to emit only live affine drops.
+    pub(crate) fn end_scope(&mut self, first: usize, keep: Option<LocalId>, span: Span) {
+        if !self.reachable || !self.env.v02() {
+            return;
+        }
+        for k in (first..self.locals.len()).rev() {
+            let local = &self.locals[k];
+            let id = LocalId(k as u32);
+            if Some(id) != keep && !local.ghost && !self.env.is_copy(&local.ty) {
+                self.emit(StmtKind::Drop { place: Place::local(id) }, span);
+            }
+        }
+    }
+
     /// The statements of a block, then its tail (the scope is the caller's). The value is the
     /// tail's, or `()`.
     pub fn exec_block(&mut self, b: &ast::Block, hint: Option<&Ty>, pos: Pos2) -> Ex {
+        let first = self.locals.len();
         for s in &b.stmts {
             if !self.reachable {
                 self.dead(s.span);
@@ -1177,7 +1447,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
             self.exec_stmt(s)?;
         }
-        match &b.tail {
+        let value = match &b.tail {
             Some(t) => {
                 if !self.reachable {
                     self.dead(t.span);
@@ -1192,30 +1462,83 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     Ok(None)
                 }
             }
+        }?;
+        let Some(v) = value else { return Ok(None) };
+        if !self.env.v02() || self.locals[first..].iter().all(|l| l.ghost || self.env.is_copy(&l.ty)) {
+            return Ok(Some(v));
         }
+        // Evaluate the entire tail, including any final load, before releasing
+        // its operands. Preserve an owned result for the enclosing expression.
+        let ty = v.ty.clone();
+        let o = self.materialize(v, b.tail.as_ref().map_or(b.span, |t| t.span));
+        let keep = if let Operand::Move(id) = o { Some(id) } else { None };
+        self.end_scope(first, keep, Span::new(b.span.file, b.span.hi.saturating_sub(1), b.span.hi));
+        Ok(op_val(o, ty))
     }
 
     // -----------------------------------------------------------------------------------------
     // Calls
 
-    fn exec_call(&mut self, c: &ast::Call, span: Span, pos: Pos2) -> Ex {
+    fn exec_call(&mut self, c: &ast::Call, hint: Option<&Ty>, span: Span, pos: Pos2) -> Ex {
+        if self.env.v02() {
+            if let Some(result) = self.concurrency_call(c, hint, span, pos) {
+                return result;
+            }
+        }
+        if let Some(i) = self.dispatch_target(c) {
+            if let Some(args) = &c.generics {
+                self.err(codes::WRONG_TYPE_ARGUMENT_COUNT, args.span, "a function value takes no generic arguments");
+                return Err(());
+            }
+            return self.exec_user_call(i, &self.dispatch_call(c), span, pos);
+        }
+        if self.env.v02() && c.callee.prefix.is_none() && self.env.lookup_local_ns(self.cx.module, &c.callee.name.name).is_none() {
+            if let Some(i) = crate::env::intrinsic_by_name(&c.callee.name.name, true) {
+                if matches!(i, Intrinsic::Heap(_) | Intrinsic::Sync(_) | Intrinsic::PrintBytes | Intrinsic::EprintBytes | Intrinsic::Host(_)) {
+                    return self.exec_builtin(i, c, hint, span, pos);
+                }
+            }
+        }
+        // A turbofish may not be silently discarded by a non-generic constructor or function.
+        if let Some(g) = &c.generics {
+            if !matches!(self.resolve_value(&c.callee), Ok(ValueDef::Fn(i)) if self.env.fns[i].template()) {
+                self.err(codes::WRONG_TYPE_ARGUMENT_COUNT, g.span, "this callee does not take generic arguments");
+                return Err(());
+            }
+        }
+        // [0.2] `Ok(..)` and `Err(..)` of the built-in `Result`, unless an item shadows them.
+        if self.env.v02() && c.callee.prefix.is_none() && (c.callee.name.name == "Ok" || c.callee.name.name == "Err") && self.env.lookup_local_ns(self.cx.module, &c.callee.name.name).is_none() {
+            return self.exec_result_ctor(u32::from(c.callee.name.name == "Err"), c, hint, span);
+        }
         let def = self.resolve_value(&c.callee)?;
         match def {
+            ValueDef::Variant(id, k) if self.env.v02() => self.exec_variant(id, k, Some(&c.args), span),
+            ValueDef::Type(idx) if self.env.v02() => match self.env.type_of_def(idx, c.callee.span)? {
+                Ty::Struct(id) => self.exec_tuple_struct(id, c, span),
+                t => {
+                    let ts = self.env.ty_str(&t);
+                    self.err(codes::WRONG_KIND, c.callee.span, format!("`{ts}` is not a function or a tuple struct"));
+                    Err(())
+                }
+            },
             ValueDef::Intrinsic(Intrinsic::Host(op)) => {
                 if let Some(arg) = c.args.iter().find(|arg| arg.borrow.is_some() && matches!(&arg.expr.kind, ExprKind::Call(call) if call.is_scratch_bytes())) {
                     self.err(codes::BAD_ARGUMENTS, arg.span, "scratch_bytes requires an ordinary function parameter");
                     return Err(());
                 }
-                let fid = self.env.optional_id(Intrinsic::Host(op));
+                let fid = self.env.optional_id(Intrinsic::Host(op), span);
                 let params = op.params().iter().enumerate().map(|(k, kind)| {
                     let (mode, ty) = kind.formal();
-                    crate::env::ParamSig { name: format!("arg{k}"), span, ty, mode }
+                    crate::env::ParamSig { utf8: false, name: format!("arg{k}"), span, ty, mode }
                 }).collect();
                 let sig = crate::env::FnSig { params, ret: Ty::Int(IntTy::I64), effects: vec![Effect::Io], public: true, test: false };
                 self.exec_typed_call(fid, sig, c, span, pos)
             }
             ValueDef::Intrinsic(i) => self.exec_intrinsic(i, c, span),
-            ValueDef::Fn(idx) => self.exec_user_call(idx, c, span, pos),
+            ValueDef::Fn(idx) => {
+                let concrete = if self.env.fns[idx].template() { self.instance_for_call(idx, c, hint)? } else { idx };
+                self.exec_user_call(concrete, c, span, pos)
+            }
             ValueDef::SpecFn(_) => {
                 self.err(codes::SPEC_IN_EXEC, c.callee.span, format!("`{}` is a spec function and cannot be called from executable code", c.callee.name.name));
                 Err(())
@@ -1231,9 +1554,13 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
     }
 
-    fn charge(&mut self, callee_effects: &[Effect], name: &str, span: Span) -> R<()> {
+    pub(crate) fn charge(&mut self, callee_effects: &[Effect], name: &str, span: Span) -> R<()> {
         let mine = self.fn_effects();
         for e in callee_effects {
+            if let Some(lock) = self.lock_call.filter(|_| *e != Effect::Alloc) {
+                self.err(codes::LOCK_BODY_EFFECT, lock, format!("a lock callback may only allocate, but `{name}` uses `{}`", e.name()));
+                return Err(());
+            }
             if !mine.contains(e) {
                 self.err(
                     codes::EFFECT_NOT_DECLARED,
@@ -1255,6 +1582,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             Intrinsic::PrintUint => Some(Ty::Int(IntTy::U64)),
             Intrinsic::PrintBool => Some(Ty::Bool),
             Intrinsic::PrintStr | Intrinsic::Println | Intrinsic::ReadByte => None,
+            // [0.2] Name resolution finds none of these in 0.1 (`intrinsic_by_name`).
+            Intrinsic::PrintBytes | Intrinsic::EprintBytes | Intrinsic::Heap(_) | Intrinsic::Sync(_) => {
+                self.err(codes::INTERNAL, span, format!("`{name}`: not supported in 0.1"));
+                return Err(());
+            }
         };
         let want = if matches!(i, Intrinsic::Println | Intrinsic::ReadByte) { 0 } else { 1 };
         if c.args.len() != want {
@@ -1284,8 +1616,8 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         self.charge(&[Effect::Io], &name, span)?;
         if i == Intrinsic::ReadByte {
             // Append the optional record after user functions to preserve existing Core identities.
-            let fid = self.env.optional_id(i);
-            let ty = i.return_type();
+            let fid = self.env.optional_id(i, span);
+            let ty = i.return_type().expect("read_byte has a fixed result type");
             let dst = self.temp(ty.clone(), span);
             self.emit(StmtKind::Call { dst: Some(dst), callee: Callee::Fn(fid), args, ghost_args: Vec::new() }, span);
             return Ok(op_val(self.copy_or_move(dst), ty));
@@ -1296,11 +1628,15 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     }
 
     fn exec_user_call(&mut self, idx: usize, c: &ast::Call, span: Span, pos: Pos2) -> Ex {
+        if let Some(lock) = self.lock_call.filter(|_| self.env.fns[idx].head().1.partial.is_some()) {
+            self.err(codes::LOCK_BODY_EFFECT, lock, "a lock callback must be total");
+            return Err(());
+        }
         let sig = self.env.force_fn_sig(idx)?;
         self.exec_typed_call(crate::env::Env::fn_id(idx), sig, c, span, pos)
     }
 
-    fn exec_typed_call(&mut self, fid: FnId, sig: crate::env::FnSig, c: &ast::Call, span: Span, pos: Pos2) -> Ex {
+    pub(crate) fn exec_typed_call(&mut self, fid: FnId, sig: crate::env::FnSig, c: &ast::Call, span: Span, pos: Pos2) -> Ex {
         let name = c.callee.name.name.clone();
         if sig.params.len() != c.args.len() {
             self.err(
@@ -1325,6 +1661,16 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         let mut ghost_mentions: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         let mut failed = false;
         for (k, (a, p)) in c.args.iter().zip(&sig.params).enumerate() {
+            if p.utf8 {
+                self.require_utf8(&a.expr)?;
+            }
+            if self.env.v02() && p.mode == ParamMode::Ref && a.borrow != Some(BorrowKind::Mut)
+                && (a.borrow == Some(BorrowKind::Shared) || self.str_constant(&a.expr).is_some()) {
+                if let Some(index) = self.byte_constant(&a.expr, &p.ty) {
+                    args.push(Arg::Const(index as u32));
+                    continue;
+                }
+            }
             match p.mode {
                 ParamMode::Value => {
                     if a.borrow.is_some() {
@@ -1352,6 +1698,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                         Err(()) => failed = true,
                     }
                 }
+                ParamMode::Ref if self.env.v02() && Self::is_literal_arg(&a.expr) && a.borrow != Some(BorrowKind::Mut) => match self.const_loan(&a.expr, &p.ty) {
+                    Ok(arg) => args.push(arg),
+                    Err(()) => failed = true,
+                },
                 ParamMode::Ref | ParamMode::RefMut => {
                     let want = if p.mode == ParamMode::Ref { BorrowKind::Shared } else { BorrowKind::Mut };
                     if a.borrow != Some(want) {
@@ -1407,6 +1757,9 @@ impl<'e, 'a> ItemCx<'e, 'a> {
 
     /// `&p` / `&mut p` at a reference parameter of referent type `formal` (ch. 01 §4.3).
     fn exec_borrow(&mut self, a: &ast::Arg, kind: BorrowKind, formal: &Ty) -> R<Arg> {
+        if self.env.v02() && !matches!(&a.expr.kind, ExprKind::Call(call) if call.is_scratch_bytes()) {
+            return self.exec_borrow_02(a, kind, formal);
+        }
         if let ExprKind::Call(call) = &a.expr.kind {
             if call.is_scratch_bytes() {
                 if kind != BorrowKind::Mut || *formal != Ty::Slice(Box::new(Ty::Int(IntTy::U8))) {
@@ -1460,7 +1813,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
         }
         let t = px.ty.clone();
-        let array_to_slice = matches!((&t, formal), (Ty::Array(x, _), Ty::Slice(y)) if x == y);
+        let array_to_slice = matches!((&t, formal), (Ty::Array(x, _) | Ty::Vec(x), Ty::Slice(y)) if x == y);
         let mut ok = t == *formal || array_to_slice;
         if !ok && kind == BorrowKind::Shared {
             let chain = self.env.refinement_chain(&t);
@@ -1484,6 +1837,9 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     /// `ghosts` names the parameter of each of this call's ghost arguments by the range of
     /// log entries its mentions occupy.
     fn check_loans(&mut self, start: usize, span: Span, ghosts: &[(std::ops::Range<usize>, String)]) -> R<()> {
+        if self.env.v02() {
+            return self.check_loans_02(start, span, ghosts);
+        }
         let accesses: Vec<Access> = self.log[start..].to_vec();
         let ghost_param = |i: usize| ghosts.iter().find(|(r, _)| r.contains(&(start + i))).map(|(_, n)| n.clone());
         let mut reported = std::collections::BTreeSet::new();
@@ -1612,10 +1968,21 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 }
                 Ok(())
             }
+            // [0.2]
+            AStmt::Loop(l) if self.env.v02() => self.exec_loop(l, span),
+            AStmt::For(f) if self.env.v02() => self.exec_for(f, span),
+            AStmt::Break(l) if self.env.v02() => self.exec_jump(l.as_ref(), true, span),
+            AStmt::Continue(l) if self.env.v02() => self.exec_jump(l.as_ref(), false, span),
+            AStmt::LetPattern(l) if self.env.v02() => self.exec_let_pattern(l, span),
+            AStmt::Loop(_) | AStmt::For(_) | AStmt::Break(_) | AStmt::Continue(_) | AStmt::LetPattern(_) => {
+                let (code, msg) = crate::node_beyond_0_1(crate::Beyond::Stmt(&s.kind));
+                self.err(code, span, msg);
+                Err(())
+            }
         }
     }
 
-    fn exec_let(&mut self, l: &ast::LetStmt, span: Span) -> R<()> {
+    pub(crate) fn exec_let(&mut self, l: &ast::LetStmt, span: Span) -> R<()> {
         let ann = match &l.ty {
             Some(t) => {
                 let ty = self.env.resolve_type(self.cx, t)?;
@@ -1667,7 +2034,19 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             self.err(codes::SPEC_IN_EXEC, rspan, format!("`{n}` is a ghost variable: ghost variables are immutable"));
             return Err(());
         }
+        if self.env.v02() && self.through_shared(&a.place) {
+            self.err(codes::WRITE_THROUGH_SHARED, a.place.span, "cannot assign through Shared");
+            return Err(());
+        }
+        let alias = self.base_alias(&a.place);
         match self.mode_of(root) {
+            // [0.2] Through an in-place binding: the scrutinee place must be writable.
+            _ if alias.is_some() => {
+                if !self.place_writable(&a.place) {
+                    self.err(codes::NOT_WRITABLE, rspan, "this in-place binding is of a place that is not writable (ch. 01 §8.4)");
+                    return Err(());
+                }
+            }
             Some(ParamMode::RefMut) => {}
             Some(ParamMode::Ref) => {
                 self.err(codes::NOT_WRITABLE, rspan, format!("cannot assign through the shared reference parameter `{n}`"));
@@ -1738,7 +2117,13 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         Ok(())
     }
 
-    fn exec_while(&mut self, w: &ast::WhileStmt, span: Span) -> R<()> {
+    pub(crate) fn exec_while(&mut self, w: &ast::WhileStmt, span: Span) -> R<()> {
+        if let Some(p) = &w.let_pattern {
+            return self.exec_while_let(w, p, span);
+        }
+        if self.env.v02() {
+            self.invalidate_aliases();
+        }
         let mut invariants = Vec::new();
         let mut decreases = Vec::new();
         let mut has_decreases = false;
@@ -1761,15 +2146,19 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 _ => {}
             }
         }
-        if !has_decreases {
+        if !has_decreases && !self.is_partial() {
             self.err(codes::LOOP_WITHOUT_DECREASES, span, "every `while` loop must carry a `decreases` measure (ch. 01 §5.3)");
             failed = true;
         }
+        self.loops.push(crate::body::LoopCx { label: None, targetable: false, broken: false });
         let (head, head_reach, cond) = self.sub_block(|this| this.exec_operand_at(&w.cond, &Ty::Bool));
+        self.loops.pop();
         let cond = cond?;
+        self.loops.push(crate::body::LoopCx { label: w.label.as_ref().map(|l| l.name.clone()), targetable: true, broken: false });
         let (cond, body) = match cond {
             None => {
                 if !w.body.stmts.is_empty() || w.body.tail.is_some() {
+                    self.loops.pop();
                     self.dead(w.body.span);
                     return Err(());
                 }
@@ -1790,15 +2179,19 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     }
                     Ok(())
                 });
-                r?;
+                if r.is_err() {
+                    self.loops.pop();
+                    return Err(());
+                }
                 (c, body)
             }
         };
+        let broken = self.loops.pop().is_some_and(|f| f.broken);
         if failed {
             return Err(());
         }
         self.emit(StmtKind::While { head, cond, invariants, decreases, body, unroll: w.unroll }, span);
-        self.reachable = head_reach;
+        self.reachable = head_reach || broken;
         Ok(())
     }
 
@@ -1812,7 +2205,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         self.lift(s, e.span())
     }
 
-    fn exec_return(&mut self, e: Option<&ast::Expr>, span: Span) -> R<()> {
+    pub(crate) fn exec_return(&mut self, e: Option<&ast::Expr>, span: Span) -> R<()> {
         let ret = self.fn_ret();
         match e {
             Some(e) => {

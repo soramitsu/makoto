@@ -2,6 +2,7 @@
 //! measure (m+1).toNat. Source expressions and the complete, canonically
 //! emitted declaration undergo independent scoped walks over their calls.
 mod descent;
+pub(crate) mod linked;
 mod source;
 use crate::defs::{definition, termination_components};
 use crate::names::shape;
@@ -98,6 +99,11 @@ fn measure(f: &SpecFn) -> Option<Measure> {
 
 fn assess(p: &Program, f: &SpecFn) -> Result<Check, Diagnostic> {
     let Some(measure) = measure(f) else {
+        if matches!(f.decreases.as_slice(), [Spec { kind: SpecKind::Call(..), .. }])
+            && linked::admit(p, f)?
+        {
+            return Ok(Ok(()));
+        }
         return Ok(Err(MEASURE));
     };
     if f.params.len() > 128 {
@@ -158,6 +164,9 @@ fn assess(p: &Program, f: &SpecFn) -> Result<Check, Diagnostic> {
     }
     Ok(Ok(()))
 }
+
+#[cfg(test)]
+mod collections_tests;
 
 #[cfg(test)]
 mod tests {

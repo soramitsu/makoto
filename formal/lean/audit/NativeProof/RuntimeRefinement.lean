@@ -1,5 +1,6 @@
 import audit.NativeProof.RuntimeVerdict
 import audit.NativeProof.RuntimeRefinementSource
+import audit.NativeProof.AxiomCheck
 
 /-! The obligation that remains between the Rust interpreter and the source-matched executable
 model.
@@ -21,11 +22,13 @@ audited program the four equations are the existing generated theorems `programE
 (`core_witness.py`), and `inMemory` (`core_memory.py`) identifies the in-memory program.
 
 `runtime_refinement.py` checks only these source facts: the exact `Interpreter` fields; that
-every access to the `constants` field in makoto-interp is inside `check_constants`, and that
+the constants cache is accessed only for checking constants and invalidating the cache
+when limits change, and that
 `Interpreter` is constructed only by the reviewed initializer; the exact initializer of a
 `Machine`; the exact thread wrapper `on_big_stack`, which turns a thread start failure or a
 returned panic into an `Err`; that no `.rs` file under makoto-core/src names, outside comments
-and literals, a listed interior-mutability type, an atomic, a thread-local, `static mut` or the
+and literals, a listed interior-mutability type, an atomic (excluding the reviewed Makoto mutex and
+atomic operation tags), a thread-local, `static mut` or the
 Rust keyword for unchecked code, and none under makoto-interp/src that keyword or `static mut`;
 the `Outcome` variants; that code before the call in `kernel::check` can only return
 `Ok(false)` or an error; and the final outcome match. Items are found by their token sequence,
@@ -70,7 +73,14 @@ theorem accepting (o : Except Unit Outcome) :
       cases v with
       | bool b => cases b <;> simp [verdict, Except.bind]
       | other => simp [verdict, Except.bind]
-    | fault | limit => simp [verdict, Except.bind]
+    | fault | limit | inconclusive => simp [verdict, Except.bind]
+
+/-- Missing verdicts are diagnostic errors. Even a Boolean rejection
+requires the interpreter to have returned a Boolean. -/
+theorem missing_verdict :
+    verdict .fault = .error () ∧ verdict .limit = .error () ∧
+    verdict .inconclusive = .error () ∧ verdict (.returned .other) = .error () :=
+  ⟨rfl, rfl, rfl, rfl⟩
 
 /-- Sufficiency for the modeled host. If every real accepting call is reproduced by the typed
 model, the audited program's erased functions are the verified Core functions, and the
@@ -145,5 +155,14 @@ theorem model_host (p : Program) (id : Nat) (rows : List (List Coeff)) (ws : Lis
     | some r' =>
       simp only [modelRun, direct, Except.ok.injEq, Outcome.returned.injEq, RValue.bool.injEq] at observed
       simp [RuntimeVerdict.defaultCheck, RuntimeVerdict.check, called, direct, observed]
+
+run_cmd do
+  checkNativeProofAxioms ``accepting
+  checkNativeProofAxioms ``missing_verdict
+  checkNativeProofAxioms ``refinement_suffices
+  checkNativeProofAxioms ``rejections_irrelevant
+  checkNativeProofAxioms ``never_true_refines
+  checkNativeProofAxioms ``model_refines
+  checkNativeProofAxioms ``model_host
 
 end NativeProof.RuntimeRefinement

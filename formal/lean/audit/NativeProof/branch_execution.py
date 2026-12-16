@@ -62,7 +62,7 @@ def check_assignment_dispatch(machine):
     rules = [
         """StmtKind::Let { dst, rv } => {
             fr.slots[dst.index()] = self.rvalue(fr, s, *dst, rv)?;
-            Ok(Flow::Normal)
+            Ok(Step::Next)
         }""",
         """StmtKind::Assign { place, src } => {
             if place.proj.is_empty() {
@@ -73,7 +73,7 @@ def check_assignment_dispatch(machine):
                 let v = self.operand(fr, src)?;
                 Self::write_place(fr, place, v)?;
             }
-            Ok(Flow::Normal)
+            Ok(Step::Next)
         }""",
     ]
     text = " ".join(machine.split())
@@ -106,8 +106,12 @@ def check_interpreter(root):
         "exec.rs": [
             "Operand::Copy(l) => Self::slot_value(fr, *l).cloned(),",
             "let a = self.operand(fr, lhs)?; let b = self.operand(fr, rhs)?;",
-            "let ((x, _), (y, _)) = (Self::int_of(&a)?, Self::int_of(&b)?); Ok(Value::Bool(compare(*op, x, y)))",
-            "Value::Bool(true) => self.block(fr, then_block), Value::Bool(false) => self.block(fr, else_block),",
+            "match (op, &a, &b) { (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, "
+            "Value::Int(x, _), Value::Int(y, _)) => { Ok(Value::Bool(compare(*op, *x, *y))) }",
+            "StmtKind::If { cond, then_block, else_block } => match self.operand(fr, cond)? { "
+            "Value::Bool(true) => Ok(Step::Enter(then_block)), Value::Bool(false) => Ok(Step::Enter(else_block)),",
+            "match step { Step::Next => {} Step::Enter(b) => fr.conts.push(Cont::Block { stmts: b, pc: 0 }),",
+            "let s = &stmts[*pc];", "*pc += 1; self.tick()?; self.stmt(fr, s)?",
             "let env = Env::new(&fr.slots, Some(&fr.entry)); let r = self.ev().with_bounds(bounds.clone()).truth(&env, prop); self.rec.check(assert_id, span, r, true);",
         ],
         "value.rs": ["BinOp::Gt => a > b, _ => a >= b,"],

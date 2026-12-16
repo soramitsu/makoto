@@ -104,7 +104,11 @@ pub(crate) fn analyze(
     if body.iter().any(branched) {
         let one = Operand::Const(ConstVal::int(1, IntTy::Usize));
         let prefix = crate::parallel_loops::before_increment(body, *index, &one)?;
-        if crate::emit::is_grouped_count(func, head, cond, body) {
+        // The specialized scan already guards its bulk loads and runs the scalar
+        // tail. Cloning it under another loop guard duplicates the entire scanner.
+        if crate::emit::is_grouped_count(func, head, cond, body)
+            || crate::byte_scan::recognize(func, head, cond, body).is_some()
+        {
             return None;
         }
         let blocks = branch_segments(prefix, *index)?;
@@ -118,15 +122,15 @@ pub(crate) fn analyze(
 
 /// Partition a bounded single-level decision tree into straight-line segments.
 /// Each arm is analyzed under the original head fact. Starting a new segment
-/// drops all affine temporaries, including any overwritten on another path.
-/// Exclude calls, early exits and nested loops (including in switch arms), so
-/// versioning cannot duplicate another guarded loop or a specialized byte scan.
+/// drops all affine temporaries, including any overwritten on another path or
+/// through a call. A return ends its path before the increment. Exclude nested
+/// loops so versioning cannot duplicate a guarded loop or specialized byte scan.
 fn branch_segments(body: &[Stmt], index: LocalId) -> Option<Vec<&[Stmt]>> {
     const MAX_STATEMENTS: usize = 80;
     let flat = |s: &Stmt| match &s.kind {
         StmtKind::Let { dst, .. } | StmtKind::BoundsCheck { dst, .. } => *dst != index,
         StmtKind::Assign { place, .. } => place.local != index,
-        StmtKind::Ghost(_) => true,
+        StmtKind::Ghost(_) | StmtKind::Return { .. } => true,
         _ => false,
     };
     let mut remaining = MAX_STATEMENTS.checked_sub(body.len())?;
@@ -142,6 +146,10 @@ fn branch_segments(body: &[Stmt], index: LocalId) -> Option<Vec<&[Stmt]>> {
             block.iter().all(flat).then_some(())
         };
         match &stmt.kind {
+            // Each call may change arbitrary mutable arguments. Only the head
+            // fact survives, and only if the cursor itself is untouched. A
+            // slice loan grants access to elements, never its descriptor.
+            StmtKind::Call { dst, args, .. } if call_preserves_cursor(*dst, args, index) => {}
             StmtKind::If {
                 then_block,
                 else_block,
@@ -166,6 +174,13 @@ fn branch_segments(body: &[Stmt], index: LocalId) -> Option<Vec<&[Stmt]>> {
     }
     segments.push(&body[start..]);
     Some(segments)
+}
+
+fn call_preserves_cursor(dst: Option<LocalId>, args: &[Arg], index: LocalId) -> bool {
+    dst != Some(index)
+        && !args
+            .iter()
+            .any(|arg| matches!(arg, Arg::Mut(p) if p.local == index))
 }
 
 /// A remaining-length head and a matching final increment establish a
@@ -231,12 +246,7 @@ fn preserves_cursor(body: &[Stmt], index: LocalId) -> bool {
     body.iter().all(|s| match &s.kind {
         Let { dst, .. } | BoundsCheck { dst, .. } => *dst != index,
         Assign { place, .. } => place.local != index,
-        Call { dst, args, .. } => {
-            *dst != Some(index)
-                && !args
-                    .iter()
-                    .any(|arg| matches!(arg, Arg::Mut(p) if p.local == index))
-        }
+        Call { dst, args, .. } => call_preserves_cursor(*dst, args, index),
         If {
             then_block,
             else_block,

@@ -23,7 +23,7 @@ from release.crc_span import check as crc64_wrapper
 from crc64_machine import check as check_crc64
 from flow import run as check_flow
 from macho import Image, require
-from norito import PACKAGE, ROOT, build, command, sha, snapshot_source, write_json
+from norito import PACKAGE, ROOT, build, command, parse_source_verification, sha, snapshot_source, write_json
 from saniwa.verify import native_evidence
 from saniwa.entry_mutations import check as entry_controls
 from saniwa.guard_mutations import check as guard_controls
@@ -81,7 +81,7 @@ def qualify(args, stage):
     corefile = stage / "build/library.core.json"
     with (stage / "source-replay.log").open("wb") as log:
         command(
-            [args.kamotsu, "--package", args.package, "verify", certfile, artifact],
+            [args.kamotsu, "--package", args.package, "verify", certfile, artifact, *args.review_flags],
             cwd=ROOT,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -230,7 +230,7 @@ if __name__ == "__main__":
     for family in ("widths", "loops", "padding", "tails", "spans"):
         parser.add_argument(f"--replay-{family}-a2", type=Path, help=f"recheck the portable {family} bundle")
     parser.add_argument("--replay-native-a2", type=Path, help="previous release-mode native A2 bundle")
-    args = parser.parse_args()
+    args = parse_source_verification(parser)
     args.ofuda = args.ofuda or args.package / "target/release/norito.ofuda"
     args.artifact = args.artifact or args.package / "target/release/norito"
     for key, v in vars(args).copy().items():

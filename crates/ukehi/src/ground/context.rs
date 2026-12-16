@@ -105,7 +105,7 @@ impl Known<'_> {
                                     .cloned()
                             })
                             .collect::<Option<Vec<_>>>()?;
-                        return Some(V::List((**ty).clone(), values.into()));
+                        return V::List((**ty).clone(), values.into()).bounded();
                     }
                     _ => {}
                 }
@@ -125,7 +125,9 @@ impl Known<'_> {
                     return self.read(&body, ev, d + 1);
                 };
                 match f.as_ref() {
-                    Term::Const(name) => ev.builtin(name, &vals),
+                    // A failed ordinary evaluation may have reached the
+                    // aggregate limit, even when all operands were known.
+                    Term::Const(name) => ev.builtin(name, &vals)?.bounded(),
                     Term::SpecFn { .. } => {
                         let closed =
                             crate::term::app((**f).clone(), vals.iter().map(V::term).collect());
@@ -299,13 +301,18 @@ impl Known<'_> {
             else {
                 return;
             };
-            value = V::Record(parent.clone(), fields.into());
+            let Some(record) = V::Record(parent.clone(), fields.into()).bounded() else {
+                return;
+            };
+            value = record;
         }
         self.assign(id, value);
     }
 
     fn assign(&mut self, k: Bid, v: V) {
-        if self.outer.get(&k).copied() != v.carrier().as_ref() {
+        if self.outer.get(&k).copied() != v.carrier().as_ref()
+            || v.size(&mut { MAX_SIZE }).is_none()
+        {
             return;
         }
         let id = self.root(k);
@@ -1168,6 +1175,34 @@ mod tests {
             origin: String::new(),
         }
     }
+    #[test]
+    fn fallback_cannot_reconstruct_an_oversized_nested_update() {
+        use crate::term::app;
+        let arg = Bv::new("value");
+        let row = app(Term::Const("List.replicate"), vec![nat(4096), int(0)]);
+        let edit = app(
+            Term::Const("Makoto.Seq.update"),
+            vec![row.clone(), int(1), arg.var()],
+        );
+        // A row costs two nodes, a changed row costs five. Including
+        // the outer list node these results cost 4096 and 4098.
+        for (count, fits) in [(2046, true), (2047, false)] {
+            let rows = app(Term::Const("List.replicate"), vec![nat(count), row.clone()]);
+            let changed = app(
+                Term::Const("Makoto.Seq.update"),
+                vec![rows, int(0), edit.clone()],
+            );
+            let mut goal = Goal {
+                binders: vec![binder(&arg, Carrier::Int)],
+                hyps: vec![h(eq(arg.var(), int(7)))],
+                claim: eq(seq_len(changed), int(count)),
+            };
+            crate::DefinitionBodies::default().evaluate_context(&mut goal);
+            assert_eq!(goal.claim == Term::True, fits);
+            assert_ne!(goal.claim, Term::False);
+        }
+    }
+
     #[test]
     fn a_partial_sequence_determines_exactly_its_observed_slice() {
         let xs = Bv::new("xs");

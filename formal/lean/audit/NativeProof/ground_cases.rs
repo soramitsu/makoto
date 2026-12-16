@@ -67,7 +67,52 @@ fn context(select: bool, rhs: Term, expected: i128, positive: bool) {
     assert_eq!(goal.claim, if positive { Term::True } else { Term::False });
 }
 
+// Compare the production reducer with fully materialized vectors. This
+// includes edits exactly at the two storage thresholds and on either side
+// of clipped slice endpoints. No released term or assumption is generated.
+fn edited_buffers() {
+    let write = |s, i, x| call("Makoto.Seq.update", vec![s, int(i), int(x)]);
+    let observe = |s: &Term, plain: &[i128], i: i128| {
+        let expected = usize::try_from(i).ok().and_then(|u| plain.get(u)).copied().unwrap_or(0);
+        assert_eq!(closed(&seq_get(s.clone(), int(i))), int(expected));
+    };
+    for n in [4096usize, 4097, 8193, 65535] {
+        let end = n as i128;
+        let mut plain = vec![-7; n];
+        let mut s = call("List.replicate", vec![nat(n), int(-7)]);
+        let mut seed = 1729u64;
+        for j in 0..64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let i = match j {
+                0 => 0,
+                1 => n - 1,
+                2 => n / 2,
+                _ => (seed >> 32) as usize % n,
+            };
+            plain[i] = if j % 11 == 4 { -7 } else { i128::from(j) + 100 };
+            s = write(s, i as i128, plain[i]);
+            for index in [-1, 0, i as i128, n as i128 / 2, end - 1, end] {
+                observe(&s, &plain, index);
+            }
+        }
+        for (a, b) in [(-9, 4), (end - 3, end + 1), (1, 4096), (1, 4097),
+                       (17, end), (end, 0), (end / 2, end / 2 + 5)] {
+            let part = call("Makoto.Seq.subrange", vec![s.clone(), int(a), int(b)]);
+            let reference: Vec<_> = plain.iter().enumerate()
+                .filter(|(i, _)| (a..b).contains(&(*i as i128))).map(|(_, &x)| x).collect();
+            assert_eq!(closed(&seq_len(part.clone())), int(reference.len()));
+            for i in [-1, 0, 1, 2, reference.len() as i128 - 1, reference.len() as i128] {
+                observe(&part, &reference, i);
+            }
+        }
+        let restored = write(write(s.clone(), 0, 1234), 0, plain[0]);
+        assert_eq!(closed(&eq(s.clone(), restored)), Term::True);
+        assert_eq!(closed(&eq(s.clone(), write(s, 0, 1234))), Term::False);
+    }
+}
+
 fn main() {
+    edited_buffers();
     for name in ["Makoto.band", "Makoto.bor", "Makoto.bxor"] {
         for (w, s, a, b) in [
             (0, true, -1, 1),

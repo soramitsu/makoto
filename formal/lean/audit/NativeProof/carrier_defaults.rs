@@ -1,7 +1,7 @@
 // Public API replay of the two actual datatype consumers. Output is the exact
 // emitted declaration module and original/reduced expressions for Lean.
 use makoto_base::Span;
-use makoto_core::{IntTy, Spec, SpecKind, Ty};
+use makoto_core::{IntTy, Spec, SpecKind, Ty, TypeId};
 use makoto_validate::build::ProgramBuilder;
 use std::{env,fs,path::Path};
 use ukehi::term::{eq, int, seq_get, term_text, Carrier, Term};
@@ -64,4 +64,122 @@ fn main() {
     let mut bad=ProgramBuilder::new("illtyped");
     bad.add_enum("sample","Void",&[]);
     assert!(ukehi::enumerate(&bad.finish()).is_err());
+    services(where_);
+    unsupported_recursion();
+}
+
+// Heap indirection makes both schemas legal in Core. Neither has the
+// single, optional recursive link required by the rules-2 declaration.
+fn unsupported_recursion() {
+    for branching in [false, true] {
+        let mut pb = ProgramBuilder::new("unsupported");
+        let id = TypeId(pb.program().types.len() as u32);
+        let child = Ty::Box(Box::new(Ty::Struct(id)));
+        let fields = if branching {
+            let link = Ty::Option(Box::new(child));
+            vec![("left", link.clone()), ("right", link)]
+        } else {
+            vec![("next", child)]
+        };
+        assert_eq!(pb.add_struct("sample", "Node", &fields, false), id);
+        let program = pb.finish();
+        makoto_validate::validate_partial(&program).expect("legal indirect recursion in Core");
+        let errors = ukehi::enumerate_with(&program, ukehi::Rules::V2)
+            .and_then(|obs| ukehi::emit(&program, &obs))
+            .err().expect("unsupported recursion reached the declaration output");
+        assert!(errors.iter().any(|d| d.code == ukehi::names::U_SHAPE), "{errors:?}");
+    }
+}
+
+// Keep the rules-1 fixture isolated so a rules-2-only carrier cannot enter its
+// declarations. Check every service field both in the type table and in the
+// ground value produced by an actual failed list read.
+fn services(output: &Path) {
+    let mut pb = ProgramBuilder::new("services");
+    let word = Ty::Int(IntTy::U128);
+    let vector = Ty::Vec(Box::new(word.clone()));
+    let buffer = pb.add_struct("sample", "Buffer", &[
+        ("entries", vector.clone()),
+        ("backup", Ty::Box(Box::new(vector.clone()))),
+        ("enabled", Ty::Shared(Box::new(Ty::Bool))),
+        ("counter", Ty::Atomic(Box::new(Ty::Int(IntTy::U64)))),
+        ("lock", Ty::Mutex(Box::new(Ty::Bool))),
+    ], false);
+    pb.add_payload_enum("sample", "Message", &[
+        ("Start", vec![Ty::Struct(buffer), word]),
+        ("Done", vec![]),
+    ]);
+    pb.add_struct("sample", "Pair", &[("0", Ty::Bool), ("1", vector)], false);
+    // A recursive link between two ordinary fields. Check the concrete
+    // carrier independently of the finite, dependency-ordered shape model.
+    let node = TypeId(pb.program().types.len() as u32);
+    let tail = Ty::Option(Box::new(Ty::Box(Box::new(Ty::Struct(node)))));
+    assert_eq!(pb.add_struct("sample", "Node", &[
+        ("word", Ty::Int(IntTy::U8)), ("tail", tail), ("flag", Ty::Bool),
+    ], false), node);
+    let p = pb.finish();
+    assert!(ukehi::enumerate(&p).is_err());
+    let obs = ukehi::enumerate_with(&p, ukehi::Rules::V2).expect("validated service declarations");
+    let emitted = ukehi::emit(&p, &obs).unwrap().defs;
+    fs::write(output.join("Services.lean"), emitted).unwrap();
+    let defs = DefinitionBodies::from_program(&p).unwrap();
+    let types = defs.datatypes();
+    let vec_ty = Carrier::Vector(Box::new(Carrier::Int));
+    let empty = Term::StructLit(vec_ty.clone(), vec![
+        ("elems".into(), Term::ListLit(Carrier::Int, vec![])),
+        ("cap".into(), int(0)),
+    ]);
+    let fields = vec![
+        ("f_entries".into(), vec_ty.clone()),
+        ("f_backup".into(), vec_ty.clone()),
+        ("f_enabled".into(), Carrier::Bool),
+        ("f_counter".into(), Carrier::Unit),
+        ("f_lock".into(), Carrier::Unit),
+    ];
+    assert_eq!(types.fields(&named("Buffer")).unwrap(), fields);
+    assert_eq!(types.fields(&named("Pair")).unwrap(), [
+        ("f_0".into(),Carrier::Bool), ("f_1".into(),vec_ty.clone())]);
+    assert_eq!(types.fields(&named("Node")).unwrap(), [
+        ("f_word".into(), Carrier::Int),
+        ("f_tail".into(), Carrier::Option(Box::new(named("Node")))),
+        ("f_flag".into(), Carrier::Bool),
+    ]);
+    // A payload enum cannot enter the ground evaluator's fieldless enum path.
+    assert!(types.variants(&named("Message")).is_none());
+    let mut witnesses = String::from("import Services\n");
+    let default_buffer = Term::StructLit(named("Buffer"), vec![
+        ("f_entries".into(), empty.clone()),
+        ("f_backup".into(), empty.clone()),
+        ("f_enabled".into(), Term::BFalse),
+        ("f_counter".into(), Term::Unit),
+        ("f_lock".into(), Term::Unit),
+    ]);
+    let default_pair = Term::StructLit(named("Pair"), vec![
+        ("f_0".into(), Term::BFalse),
+        ("f_1".into(), empty.clone()),
+    ]);
+    let default_node = Term::StructLit(named("Node"), vec![
+        ("f_word".into(), int(0)),
+        ("f_tail".into(), Term::NoneLit(named("Node"))),
+        ("f_flag".into(), Term::BFalse),
+    ]);
+    for (index, (carrier, wanted)) in [
+        (vec_ty.clone(), empty),
+        (Carrier::Option(Box::new(vec_ty.clone())), Term::NoneLit(vec_ty)),
+        (named("Buffer"), default_buffer),
+        (named("Pair"), default_pair),
+        (named("Node"), default_node),
+    ].into_iter().enumerate() {
+        let original = seq_get(Term::ListLit(carrier, vec![]), int(1));
+        let mut goal = Goal {binders:vec![], hyps:vec![], claim:eq(original.clone(), wanted.clone())};
+        defs.compute(&mut goal);
+        // Vector literals are reified records, not named datatype records.
+        // When the evaluator stops at equality, check the entire reduced term
+        // against the independently specified default before invoking Lean.
+        let expected = if matches!(index, 1 | 4) { Term::True } else { eq(wanted.clone(), wanted.clone()) };
+        assert_eq!(goal.claim, expected, "service case {index}");
+        witnesses.push_str(&format!("theorem service{index} : {} = {} := rfl\n",
+            term_text(&original).unwrap(), term_text(&wanted).unwrap()));
+    }
+    fs::write(output.join("ServiceCheck.lean"), witnesses).unwrap();
 }

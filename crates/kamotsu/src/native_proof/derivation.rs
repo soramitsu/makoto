@@ -384,6 +384,30 @@ impl Search {
         }
         if transformed & 128 == 0 {
             for (j, x) in g.binders.iter().enumerate().rev().take(2) {
+                // Named values can carry a well-formedness guard. Match the
+                // conclusion for search only. Specialize retains the entire
+                // implication, so the leaf must still establish its premise.
+                if matches!(x.carrier, Carrier::Named { .. })
+                    && matches!(g.claim, Term::Infix(Op::Eq, ..))
+                {
+                    for (i, h) in g.hyps.iter().enumerate().rev().take(32) {
+                        let Term::Forall(b, c, body) = &h.term else { continue };
+                        let conclusion = match body.as_ref() {
+                            Term::Infix(Op::Imp, _, rhs) => rhs.as_ref(),
+                            t => t,
+                        };
+                        if *c == x.carrier
+                            && matches!(conclusion, Term::Infix(Op::Eq, ..))
+                            && defs.instantiate_scoped(g, b, c, conclusion, &x.bv)
+                                .is_ok_and(|instance| instance == g.claim)
+                        {
+                            if let (Ok(i), Ok(j)) = (u16::try_from(i), u16::try_from(j)) {
+                                actions.push(Step::Specialize(i, j));
+                            }
+                            break;
+                        }
+                    }
+                }
                 for (i,_) in g.hyps.iter().enumerate().rev().filter(|(_,h)|matches!(&h.term, Term::Forall(_,c,body) if *c==x.carrier && matches!(body.as_ref(),Term::Not(..)))).take(2) {
                     if let (Ok(i),Ok(j)) = (u16::try_from(i),u16::try_from(j)) {actions.push(Step::Specialize(i,j));}
                 }

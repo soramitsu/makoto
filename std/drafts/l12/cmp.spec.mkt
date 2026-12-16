@@ -1,0 +1,118 @@
+// std::cmp: `Eq` and `Ord` with the laws of 02 §11.3, impls for the integer types, `bool`,
+// `Ordering` and `AllocError`, and `min` / `max`.
+//
+// `==` in a law is structural equality (02 §11.3). `Eq` therefore has no law beyond it: its
+// method must agree with `==`. A type whose intended equality is not structural defines a
+// separate trait. Laws are used through explicit lemma calls (`T::le_trans(a, b, c);`) in
+// proof code, never as quantified facts (plan L12 authoring rules).
+//
+// Waiting on: F2a traits, generics, trait spec functions and lemmas (L3); proofs of the
+// generic functions need F1a tag facts (L8) for `match` on `Ordering`.
+
+pub trait Eq {
+    fn eq(&self, other: &Self) -> bool
+        ensures result == (*self == *other);
+}
+
+pub trait Ord: Eq {
+    spec fn le(a: Self, b: Self) -> bool;
+
+    fn cmp(&self, other: &Self) -> Ordering
+        ensures (result == Ordering::Less) == (Self::le(*self, *other) && *self != *other)
+        ensures (result == Ordering::Equal) == (*self == *other);
+
+    lemma le_refl(a: Self)
+        ensures Self::le(a, a);
+
+    lemma le_antisym(a: Self, b: Self)
+        requires Self::le(a, b) && Self::le(b, a)
+        ensures a == b;
+
+    lemma le_trans(a: Self, b: Self, c: Self)
+        requires Self::le(a, b) && Self::le(b, c)
+        ensures Self::le(a, c);
+
+    lemma le_total(a: Self, b: Self)
+        ensures Self::le(a, b) || Self::le(b, a);
+}
+
+/// `a < b` in the order of `T`.
+pub spec fn lt<T: Ord>(a: T, b: T) -> bool {
+    T::le(a, b) && a != b
+}
+
+/// The larger of two values; `b` when they are equal. The other value is dropped.
+pub fn max<T: Ord>(a: T, b: T) -> T
+    ensures T::le(a, result) && T::le(b, result)
+    ensures result == a || result == b;
+
+/// The smaller of two values; `a` when they are equal. The other value is dropped.
+pub fn min<T: Ord>(a: T, b: T) -> T
+    ensures T::le(result, a) && T::le(result, b)
+    ensures result == a || result == b;
+
+example max(3u64, 7u64) == 7u64;
+example max(3u64, 7u64) != 3u64;
+example min(3u64, 7u64) == 3u64;
+example min(3u64, 7u64) != 7u64;
+example max(-3i64, -7i64) == -3i64;
+example min(-3i64, -7i64) != -3i64;
+
+// Method examples at two instances each (05 §11.2: any instance meets the minima of a
+// generic item; an impl's methods meet them per impl, so every impl below has its own).
+example u8::eq(1u8, 1u8) == true;
+example u8::eq(1u8, 2u8) != true;
+example u8::cmp(1u8, 2u8) == Ordering::Less;
+example u8::cmp(2u8, 2u8) != Ordering::Less;
+example u16::eq(1u16, 1u16) == true;
+example u16::eq(1u16, 2u16) != true;
+example u16::cmp(1u16, 2u16) == Ordering::Less;
+example u16::cmp(2u16, 2u16) != Ordering::Less;
+example u32::eq(1u32, 1u32) == true;
+example u32::eq(1u32, 2u32) != true;
+example u32::cmp(3u32, 2u32) == Ordering::Greater;
+example u32::cmp(2u32, 2u32) != Ordering::Greater;
+example u64::eq(1u64, 1u64) == true;
+example u64::eq(1u64, 2u64) != true;
+example u64::cmp(2u64, 2u64) == Ordering::Equal;
+example u64::cmp(1u64, 2u64) != Ordering::Equal;
+example u128::eq(1u128, 1u128) == true;
+example u128::eq(1u128, 2u128) != true;
+example u128::cmp(1u128, 340282366920938463463374607431768211455u128) == Ordering::Less;
+example u128::cmp(2u128, 1u128) != Ordering::Less;
+example usize::eq(1usize, 1usize) == true;
+example usize::eq(1usize, 2usize) != true;
+example usize::cmp(1usize, 2usize) == Ordering::Less;
+example usize::cmp(2usize, 2usize) != Ordering::Less;
+example i8::eq(-1i8, -1i8) == true;
+example i8::eq(-1i8, 1i8) != true;
+example i8::cmp(-1i8, 1i8) == Ordering::Less;
+example i8::cmp(1i8, -1i8) != Ordering::Less;
+example i16::eq(-1i16, -1i16) == true;
+example i16::eq(-1i16, 1i16) != true;
+example i16::cmp(-1i16, 1i16) == Ordering::Less;
+example i16::cmp(1i16, -1i16) != Ordering::Less;
+example i32::eq(-1i32, -1i32) == true;
+example i32::eq(-1i32, 1i32) != true;
+example i32::cmp(-1i32, 1i32) == Ordering::Less;
+example i32::cmp(1i32, -1i32) != Ordering::Less;
+example i64::eq(-1i64, -1i64) == true;
+example i64::eq(-1i64, 1i64) != true;
+example i64::cmp(-1i64, 1i64) == Ordering::Less;
+example i64::cmp(1i64, -1i64) != Ordering::Less;
+example i128::eq(-1i128, -1i128) == true;
+example i128::eq(-1i128, 1i128) != true;
+example i128::cmp(-170141183460469231731687303715884105728i128, 0i128) == Ordering::Less;
+example i128::cmp(0i128, -1i128) != Ordering::Less;
+example bool::eq(true, true) == true;
+example bool::eq(true, false) != true;
+example bool::cmp(false, true) == Ordering::Less;
+example bool::cmp(true, false) != Ordering::Less;
+example Ordering::eq(Ordering::Less, Ordering::Less) == true;
+example Ordering::eq(Ordering::Less, Ordering::Greater) != true;
+example AllocError::eq(AllocError {}, AllocError {}) == true;
+example AllocError::eq(AllocError {}, AllocError {}) != false;
+
+// ---------------------------------------------------------------------------------------
+// Impls (generated by the L12 drafting script; one block per type). Method contracts are
+// the trait's (no impl states its own, so no `impl_contract` goal arises, 04 §9.6).

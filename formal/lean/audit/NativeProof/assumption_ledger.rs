@@ -36,7 +36,11 @@ fn function(name: &str, body: Block) -> Func {
 }
 
 fn compiler_accepts(entries: Vec<LedgerEntry>) -> bool {
-    check_ledger(&Generated { obligations: Obligations { list: vec![], ledger: entries } }).is_ok()
+    let [legacy, services] = [ukehi::Rules::V1, ukehi::Rules::V2].map(|rules| {
+        check_ledger(&Generated { obligations: Obligations { list: vec![], ledger: entries.clone(), rules } }).is_ok()
+    });
+    assert_eq!(legacy, services);
+    legacy
 }
 
 pub fn observes() -> bool {

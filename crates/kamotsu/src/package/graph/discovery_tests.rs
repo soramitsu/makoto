@@ -250,8 +250,9 @@ fn replacement_errors_identify_the_rejected_selection_before_compilation() {
     write(&dir, &[("Kamotsu.toml", binary.into())]);
     refused(replace(), &["not a source library", "declare its modules"]);
     let library = manifest("leaf", "2.0.0", &["leaf"], "");
-    write(&dir, &[("Kamotsu.toml", library.replace("0.1.0", "0.2.0"))]);
-    refused(replace(), &["requires Makoto toolchain 0.2.0", "while reading the replacement for `leaf`"]);
+    // A toolchain this build does not build (it builds 0.1.0 and 0.2.0).
+    write(&dir, &[("Kamotsu.toml", library.replace("makoto = \"0.1.0\"", "makoto = \"0.3.0\""))]);
+    refused(replace(), &["requires Makoto toolchain 0.3.0", "while reading the replacement for `leaf`"]);
     write(&dir, &[("Kamotsu.toml", library)]);
     refused(discover_replaced(&root, &[request("leaf"), request("leaf")]), &["names `leaf` more than once"]);
     let replaced = replace().unwrap();

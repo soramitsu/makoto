@@ -51,24 +51,50 @@ def comparison_paths(interp, machine):
     def compact(text):
         return re.sub(r"\s+", "", text)
 
-    # The binary executor resolves both operands before testing the opcode,
-    # compares whole values for equality, and passes the left type and both
-    # unboxed integers to arith. Preserve operand order and the selected arms.
-    dispatch = compact(block(machine, "Rvalue::Binary { op, lhs, rhs } => {"))
-    pattern = (
-        r"Rvalue::Binary\{op,lhs,rhs\}=>\{leta=self\.operand\(fr,lhs\)\?;letb=self\.operand\(fr,rhs\)\?;matchop\{"
-        r"BinOp::Eq=>Ok\(Value::Bool\(a(==|!=)b\)\),BinOp::Ne=>Ok\(Value::Bool\(a(==|!=)b\)\),"
-        r"BinOp::Lt\|BinOp::Le\|BinOp::Gt\|BinOp::Ge=>\{let\(\(x,_\),\(y,_\)\)=\(Self::int_of\(&a\)\?,Self::int_of\(&b\)\?\);"
-        r"Ok\(Value::Bool\(compare\(\*op,x,y\)\)\)\}"
-        r"_=>\{let\(\(x,t\),\(y,_\)\)=\(Self::int_of\(&a\)\?,Self::int_of\(&b\)\?\);"
-        r"arith\(\*op,t,x,y\)\.map\(\|r\|Value::Int\(r,t\)\)\.map_err\(\|c\|Self::fault\(fr,s,c\)\)\}\}\}"
-    )
-    selected = re.fullmatch(pattern, dispatch)
+    # Equality borrows two copied slots. Pointer identity implies value equality
+    # for the derived Eq below. Only narrow integer operands reach arith.
+    machine = re.sub(r"//[^\n]*", "", machine)
+    equal = block(machine, "Rvalue::Binary { op: op @ (BinOp::Eq | BinOp::Ne), lhs, rhs } => {")
+    binary = block(machine, "Rvalue::Binary { op, lhs, rhs } => {")
+    if compact(equal + binary) not in compact(machine):
+        raise ValueError("changed order of binary dispatch")
+    pattern = """
+        Rvalue::Binary { op: op @ (BinOp::Eq | BinOp::Ne), lhs, rhs } => {
+            let equal = match (lhs, rhs) {
+                (Operand::Copy(left), Operand::Copy(right)) => {
+                    let a = Self::slot_value(fr, *left)?;
+                    let b = Self::slot_value(fr, *right)?;
+                    std::ptr::eq(a,b) || a == b
+                }
+                _ => self.operand(fr, lhs)? == self.operand(fr, rhs)?,
+            };
+            Ok(Value::Bool(if *op == BinOp::Eq { EQ } else { NE }))
+        }
+        Rvalue::Binary { op, lhs, rhs } => {
+            let a = self.operand(fr, lhs)?;
+            let b = self.operand(fr, rhs)?;
+            match (op, &a, &b) {
+                (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Value::Int(x,_), Value::Int(y,_)) => {
+                    Ok(Value::Bool(compare(*op,*x,*y)))
+                }
+                (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, _, _) => {
+                    let ((x,_),(y,_)) = (Self::big_of(&a)?,Self::big_of(&b)?);
+                    Ok(Value::Bool(compare_big(*op,&x,&y)))
+                }
+                (_,Value::Int(x,t),Value::Int(y,_)) if !t.is_wide() => {
+                    arith(*op,*t,*x,*y).map(|r| Value::Int(r,*t)).map_err(|c| Self::fault(fr,s,c))
+                }
+                _ => {
+                    let ((x,t),(y,_)) = (Self::big_of(&a)?,Self::big_of(&b)?);
+                    arith_wide(*op,t,&x,&y).map(|r| Value::int_big(r,t)).map_err(|c| Self::fault(fr,s,c))
+                }
+            }
+        }
+    """
+    match = re.escape(compact(pattern)).replace("EQ", "(!?equal)").replace("NE", "(!?equal)")
+    selected = re.fullmatch(match, compact(equal + binary))
     if not selected:
         raise ValueError("unsupported source operand or binary dispatch")
-    expected_int = 'fnint_of(v:&Value)->X<(i128,IntTy)>{matchv{Value::Int(x,t)=>Ok((*x,*t)),_=>internal("anintegeroperandisnotaninteger"),}}'
-    if compact(block(machine, "fn int_of(v: &Value) -> X<(i128, IntTy)> {")) != expected_int:
-        raise ValueError("integer operand extraction changed")
     value = compact(block(interp, "#[derive(Clone, Debug, PartialEq, Eq)]\npub enum Value {"))
     if not all(v in value for v in ("Bool(bool),", "Int(i128,IntTy),", "Array(Vec<Value>),")):
         raise ValueError("runtime Boolean, integer or array payload changed")
@@ -88,7 +114,7 @@ def comparison_paths(interp, machine):
     out += "def ordered (op : Relation) (a b : Int) : Bool :=\n  match op with\n"
     for name in ("Lt", "Le", "Gt", "Ge"):
         out += f"  | .{name.lower()} => decide (a {symbols[mapping.get('BinOp::' + name, mapping['_'])]} b)\n"
-    polarities = ["same" if x == "==" else "!same" for x in selected.groups()]
+    polarities = ["same" if x == "equal" else "!same" for x in selected.groups()]
     return out, f"if neg then {polarities[1]} else {polarities[0]}"
 
 
@@ -114,6 +140,16 @@ def main():
             "checked_mul(self, a: i128, b: i128) -> Option<i128>",
         )
     )
+    # The checker only executes u64 and usize, both through the non-wide
+    # dispatch. Check the exact guard and specialize contains to that arm.
+    wide = block(core, "pub fn is_wide(self) -> bool {")
+    if re.sub(r"\s+", "", wide) != "pubfnis_wide(self)->bool{matches!(self,IntTy::U128|IntTy::I128)}":
+        raise ValueError("unsupported wide word selection")
+    contained = block(helpers, "match self {")
+    narrow = re.fullmatch(r"match\s+self\s*\{\s*IntTy::U128\s*=>\s*v\s*>=\s*0,\s*_\s*=>\s*([^,{}]+),\s*\}", contained)
+    if not narrow:
+        raise ValueError("unsupported word membership dispatch")
+    helpers = helpers.replace(contained, narrow[1])
     code = block(
         interp, "pub fn arith(op: BinOp, t: IntTy, a: i128, b: i128) -> Result<i128, FaultClass> {"
     )
@@ -159,9 +195,11 @@ def main():
     _, wrong_equal = comparison_paths(
         interp,
         dispatch.replace(
-            "BinOp::Eq => Ok(Value::Bool(a == b))", "BinOp::Eq => Ok(Value::Bool(a != b))"
+            "if *op == BinOp::Eq { equal }", "if *op == BinOp::Eq { !equal }"
         ),
     )
+    if wrong_equal == equal:
+        raise ValueError("missing equality mutant")
     text += "\n" + ordered
     text += f"\ndef equalValue (neg same : Bool) : Bool := {equal}\n"
     text += f"\ndef mutatedEquality (neg same : Bool) : Bool := {wrong_equal}\n"

@@ -95,3 +95,56 @@ fn descending_reductions_bind_the_initial_cursor_and_reject_cursor_rewrites() {
         assert!(range_plan(&program(&changed), "reverse").is_none());
     }
 }
+
+#[test]
+fn column_loop_with_a_call_and_early_return_hoists_only_stable_bounds() {
+    const SOURCE: &str = r#"
+        fn add(total: &mut usize, x: u8, y: u8) -> bool {
+            total += x as usize;
+            x == y
+        }
+        fn batch(left: &[u8], right: &[u8], until: usize) -> usize {
+            let mut i = 0usize;
+            let mut total = 0usize;
+            while i < until decreases until - i {
+                let x = left[i];
+                let y = right[i];
+                let ok = add(&mut total, x, y);
+                if !ok { return total; }
+                i += 1;
+            }
+            total
+        }
+        fn main() {}
+    "#;
+    let p = program(SOURCE);
+    let plan = range_plan(&p, "batch").unwrap();
+    assert_eq!(
+        plan.guard.as_deref(),
+        Some("v2 <= v0->len && v2 <= v1->len")
+    );
+    assert_eq!(plan.sites.len(), 3); // Both subscripts and the final increment.
+    for mode in [Mode::Checked, Mode::Release] {
+        let c = emit_c(&p, mode).unwrap();
+        let body = implementation(&c, &p, "batch");
+        let (fast, fallback) = body.split_once("\n    else {").unwrap();
+        for path in [fast, fallback] {
+            assert_eq!(
+                path.matches(&format!("mk_fn{}(", function(&p, "add").0))
+                    .count(),
+                1
+            );
+        }
+        assert!(!fast.contains("mk_checked_fault(") && !fast.contains(" % "));
+        if mode == Mode::Checked {
+            assert_eq!(fallback.matches(", 101);").count(), 2);
+            assert!(fallback.contains(", 102);"));
+        } else {
+            assert_eq!(fallback.matches(" % ").count(), 2);
+        }
+    }
+
+    // The final increment and later reads would use the cursor after the call.
+    let mutated = program(&SOURCE.replace("add(&mut total", "add(&mut i"));
+    assert!(range_plan(&mutated, "batch").is_none());
+}

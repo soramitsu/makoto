@@ -45,6 +45,14 @@ impl Pair {
         pair
     }
 
+    fn library_02(label: &str, old: &str, new: &str) -> Self {
+        let pair = Self::library(label, old, new);
+        for dir in [&pair.old, &pair.new] {
+            edit(&dir.join("Kamotsu.toml"), "makoto = '0.1.0'", "makoto = '0.2.0'");
+        }
+        pair
+    }
+
     fn specs(&self, old: &str, new: &str) {
         fs::write(self.old.join("src/api.spec.mkt"), old).unwrap();
         fs::write(self.new.join("src/api.spec.mkt"), new).unwrap();
@@ -144,6 +152,59 @@ fn semantic(rec: &Value, rule: &str) -> Vec<Value> {
     assert!(rows.iter().any(|r| r[0] == "refutation"), "{br}");
     assert!(rows.iter().all(|r| matches!(r[0].as_str(), Some("old" | "new" | "refutation"))));
     br["bindings"].as_array().unwrap().clone()
+}
+
+fn check_02_profile(rec: &Value) {
+    assert_eq!(rec["toolchain"]["saniwa_profile"], "makoto-linear/4");
+    assert_eq!(rec["toolchain"]["kernel"]["version"], "4");
+    assert_eq!(rec["toolchain"]["ukehi_rules"], 2);
+}
+
+#[test]
+fn services_fees_tuple_examples_replay_and_export_loss_is_a_break() {
+    let pair = Pair::empty("fees-compat");
+    for dest in [&pair.old, &pair.new] {
+        copy_package(&common::repo().join("examples/0.2/fees"), dest);
+    }
+    let rec = pair.checked("compatible");
+    check_02_profile(&rec);
+    let rows = rec["goals"].as_array().unwrap();
+    for side in ["old", "new"] {
+        assert!(rows.iter().any(|row| row[0] == side && row[1].as_str().unwrap().contains("fees::amounts")));
+    }
+    edit(&pair.new.join("src/fees.spec.mkt"), "pub spec fn over(", "spec fn over(");
+    let red = pair.checked("incompatible");
+    check_02_profile(&red);
+    assert_eq!(red["break"]["rule"], "public");
+}
+
+#[test]
+fn services_synthetic_and_payload_types_remain_in_the_public_surface() {
+    for (src, before, after, rule) in [
+        ("pub type Pair = (u8, bool);", "u8", "u16", "alias-target"),
+        ("pub type Outcome = Result<(u8, bool), u32>;", "u32", "u64", "alias-target"),
+        ("pub enum Event { Start, End(u8) }", "u8", "u16", "variant-type/End/0"),
+        ("pub enum Event { Start, End { count: u8 } }", "count", "total", "variant-layout/End"),
+    ] {
+        let pair = Pair::library_02("services-types", src, src);
+        check_02_profile(&pair.checked("compatible"));
+        edit(&pair.new.join("src/api.mkt"), before, after);
+        let red = pair.checked("incompatible");
+        assert_eq!(red["break"]["rule"], rule);
+    }
+}
+
+#[test]
+fn services_changed_contract_uses_the_same_rules_for_comparison_and_refutation() {
+    let pair = Pair::library_02("services-contract", "pub fn pick() -> u8 { 1 }", "pub fn pick() -> u8 { 2 }");
+    let old = "pub fn pick() -> u8 ensures result == 1; example pick() admits 1; example pick() forbids 0;";
+    pair.specs(old, &old.replace('1', "2"));
+    let red = pair.checked("incompatible");
+    check_02_profile(&red);
+    assert!(red["goals"].as_array().unwrap().iter().any(|row| row[0] == "refutation"));
+
+    edit(&pair.new.join("Kamotsu.toml"), "makoto = '0.2.0'", "makoto = '0.1.0'");
+    pair.issue("unknown");
 }
 
 #[test]
@@ -405,7 +466,11 @@ fn typed_entry_and_frame() {
         example read(1) == 1; example read(1) != 2;";
     let pair = Pair::library("ghost", ghost, ghost);
     pair.specs(old, &old.replace(">= 0", "> 0"));
-    assert_eq!(semantic(&pair.checked("incompatible"), "precondition"), [json!("0")]);
+    let message = pair.issue("incompatible");
+    assert_eq!(semantic(&pair.record(&message), "precondition"), [json!("0")]);
+    let replay = verdict(&pair.replay(&pair.path(&message)), "incompatible");
+    assert_eq!(replay["counterexample"], message["counterexample"]);
+    assert_eq!(replay["counterexample"]["new_clause"], "requires k > 0");
 
     // Same private refinement name, narrowed predicate on a value parameter.
     let body = "pub fn read(k: Small) -> u8 { 1 }";

@@ -131,7 +131,7 @@ fn prove_leaves_open(pkg: &Path, open: &[(&str, &str)], total: usize) -> Run {
 /// `kamotsu build --release` publishes nothing; with `open`, it is refused because exactly
 /// those obligations are open (`K0301`).
 fn no_release(pkg: &Path, open: &[(&str, &str)]) -> Run {
-    let r = k(pkg, &["build", "--release"]);
+    let r = k(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 1, "build --release: {}", r.summary());
     if !open.is_empty() {
         assert!(r.has_error("K0301"), "build --release: {}", r.summary());
@@ -158,7 +158,7 @@ fn accepted_end_to_end(name: &str, obligations: &[(&str, &str)]) -> Dir {
     assert_eq!(got, expected(obligations), "prove: the obligations\n{}", r.summary());
     assert!(records.values().all(|(_, s)| s == "proved"), "prove: {}", r.summary());
 
-    let r = k(pkg, &["build", "--release"]);
+    let r = k(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
     let rel = release_dir(pkg);
     assert!(rel.join(name).is_file() && rel.join(format!("{name}.ofuda")).is_file() && rel.join(format!("{name}.evidence")).is_dir());
@@ -172,7 +172,7 @@ fn accepted_end_to_end(name: &str, obligations: &[(&str, &str)]) -> Dir {
 
     let ofuda_path = format!("target/release/{name}.ofuda");
     let artifact = format!("target/release/{name}");
-    let v = k(pkg, &["verify", &ofuda_path, &artifact]);
+    let v = k(pkg, &["verify", "--unreviewed", &ofuda_path, &artifact]);
     assert_eq!(v.code, 0, "verify: {}", v.summary());
     assert_eq!(v.record("verify").expect("a verify record")["outcome"], "accepted", "{}", v.summary());
     d
@@ -340,7 +340,7 @@ fn refused_by_front_end(name: &str, code: &str, says: &str) {
     assert_eq!(r.errors(), vec![code.to_string()], "{name}: {}", r.summary());
     let m = r.messages_of(code);
     assert!(m.iter().any(|x| x.contains(says)), "{name}: expected `{says}` in {m:?}");
-    let r = k(d.path(), &["build", "--release"]);
+    let r = k(d.path(), &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 1, "{name}: {}", r.summary());
     assert!(r.has_error(code), "{name}: {}", r.summary());
     assert!(!d.path().join("target/release").exists());
@@ -441,7 +441,7 @@ mod ledger {
         assert_eq!(ledger.as_array().map(Vec::len), Some(1), "{}", a.summary());
         assert!(ledger.to_string().contains("assume"), "{}", a.summary());
 
-        let r = k(pkg, &["build", "--release"]);
+        let r = k(pkg, &["build", "--release", "--unreviewed"]);
         assert_eq!(r.code, 1, "{}", r.summary());
         assert!(r.has_error("K0302"), "{}", r.summary());
         let entries = r.messages_of("K0203");
@@ -709,7 +709,7 @@ mod admission {
         assert_eq!(ds.len(), 1, "prove: one W0003\n{}", r.summary());
         assert!(ds[0]["message"].as_str().unwrap_or("").contains("generated MakotoPkg.Defs did not elaborate"), "prove: {}", r.summary());
         assert!(obligation_records(&r).is_empty(), "nothing can be attempted without a base: {}", r.summary());
-        let b = k(pkg, &["build", "--release"]);
+        let b = k(pkg, &["build", "--release", "--unreviewed"]);
         assert_eq!(b.code, 1, "build --release: {}", b.summary());
         let bs = w0003(&b);
         assert_eq!(bs.len(), 1, "build --release: one W0003\n{}", b.summary());
@@ -859,7 +859,7 @@ mod evidence {
         let pkg = d.path();
         let id = "main::main#s0.assert.1";
         check_passes(pkg);
-        let r = k(pkg, &["build", "--release"]);
+        let r = k(pkg, &["build", "--release", "--unreviewed"]);
         assert_eq!(r.code, 0, "build --release: {}", r.summary());
         let rel = release_dir(pkg);
         let (good_bytes, good) = release_evidence(&rel, name, id);
@@ -903,7 +903,7 @@ mod evidence {
             std::fs::remove_file(bundle.join(old.to_hex())).unwrap();
         }
         std::fs::write(&ofuda, to_canonical(&v).unwrap()).unwrap();
-        let r = k(pkg, &["verify", ofuda.to_str().unwrap(), t.path().join(name).to_str().unwrap()]);
+        let r = k(pkg, &["verify", "--unreviewed", ofuda.to_str().unwrap(), t.path().join(name).to_str().unwrap()]);
         assert_eq!(r.code, 1, "verify: {}", r.summary());
         let step = r
             .messages
@@ -918,7 +918,7 @@ mod evidence {
         // The unmodified release still verifies.
         let ofuda_path = format!("target/release/{name}.ofuda");
         let artifact = format!("target/release/{name}");
-        let v = k(pkg, &["verify", &ofuda_path, &artifact]);
+        let v = k(pkg, &["verify", "--unreviewed", &ofuda_path, &artifact]);
         assert_eq!(v.code, 0, "verify: {}", v.summary());
     }
 }

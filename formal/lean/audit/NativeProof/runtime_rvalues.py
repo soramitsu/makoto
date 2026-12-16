@@ -42,7 +42,7 @@ def check_slot_transfers(value, exec_source):
             match self { Self::Val(v) => Some(v), Self::Shared(v) => Some(Arc::make_mut(v)), _ => None, }
         """),
         (value, "pub fn snapshot(&mut self) -> Self {", """
-            if let Self::Val(v @ (Value::Array(_) | Value::Struct(..))) = self {
+            if let Self::Val(v @ (Value::Array(_) | Value::Struct(..) | Value::Variant(..) | Value::Vec(..) | Value::Box(_))) = self {
                 let value = std::mem::replace(v, Value::Unit);
                 *self = Self::Shared(Arc::new(value));
             }
@@ -75,13 +75,16 @@ def paths(value, types, exec_source):
             raise ValueError(f"unsupported source operation {signature}")
         return found.groups()
 
+    arith = block(value, "pub fn arith(op: BinOp, t: IntTy, a: i128, b: i128) -> Result<i128, FaultClass> {")
     (operator,) = arm(
         "BinOp::Div | BinOp::Rem => {",
         r"ifb==0\|\|\(t\.signed\(\)&&a==t\.min\(\)&&b==-1\)\{returnErr\(FaultClass::DivZero\);\}Ok\(ifop==BinOp::Div\{a([/%])b\}else\{a%b\}\)",
+        arith,
     )
     (limit, direction) = arm(
         "BinOp::Shr => {",
         r"ifb<0\|\|b(>=|>)t\.bits\(\)asi128\{returnErr\(FaultClass::Shift\);\}Ok\(a(>>|<<)b\)",
+        arith,
     )
     # These exact branches implement the two casts, low-width masks and
     # conversion of the result back to a nonnegative target machine word.
@@ -95,12 +98,13 @@ def paths(value, types, exec_source):
     )
     arm(
         "pub fn wrap(self, v: i128) -> i128 {",
-        r"letm=1i128<<self\.bits\(\);letr=v\.rem_euclid\(m\);ifself\.signed\(\)&&r>self\.max\(\)\{r-m\}else\{r\}",
-        types,
+        r'matchself\{IntTy::I128=>v,IntTy::U128=>\{assert!\(v>=0,"u128reductionofanegativevalueisnotrepresentableasi128"\);v\}'
+        r"_=>\{letm=1i128<<self\.bits\(\);letr=v\.rem_euclid\(m\);ifself\.signed\(\)&&r>self\.max\(\)\{r-m\}else\{r\}\}\}",
+        re.sub(r"//[^\n]*", "", types),
     )
     masks = re.findall(
         r"BinOp::BitAnd=>Ok\(from_bits\(t,bits_of\(t,a\)([&|^])bits_of\(t,b\)\)\),",
-        compact(value),
+        compact(arith),
     )
     if len(masks) != 1:
         raise ValueError("unsupported mask dispatch")

@@ -9,6 +9,8 @@
 //! - [`samples`]: hand-built Core programs shared by the interpreter, Ukehi and the back end.
 
 pub mod build;
+pub mod dependencies;
+pub mod predicate_cycles;
 pub mod pretty;
 pub mod samples;
 pub mod validate;

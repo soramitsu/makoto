@@ -1,0 +1,213 @@
+mod echo;
+mod lines;
+
+use echo::Stats;
+use echo::empty_stats;
+use echo::parse_port;
+use echo::record;
+// The vendored `lines` library uses a 0.2 manifest (examples/0.2/net).
+use std::task;
+
+/// The receive buffer of one connection; a line longer than this closes the connection.
+const BUF: usize = 4096;
+
+/// Receive rounds per connection. The task function is total, so its loop is bounded;
+/// a client that needs more rounds reconnects.
+const MAX_ROUNDS: u64 = 1000000;
+
+/// Sends `buf[0..k)` completely, or stops at the first error or stalled send. Returns the
+/// number of bytes sent.
+fn send_all(conn: i64, buf: &[u8], k: usize) -> usize
+    uses net
+    requires k <= buf.len()
+    ensures result <= k
+{
+    let mut sent: usize = 0;
+    while sent < k
+        invariant sent <= k
+        decreases k - sent
+    {
+        let n: i64 = os_send(conn, &buf, sent, k - sent, u64::MAX);
+        if n <= 0 {
+            break;
+        }
+        sent = sent + (n as usize);
+    }
+    sent
+}
+
+/// Moves `buf[k..used)` to the front.
+fn shift(buf: &mut [u8], k: usize, used: usize)
+    requires k <= used && used <= buf.len()
+    ensures forall |i in 0..used - k| buf[i] == old(buf)[i + k]
+{
+    for i in 0..used - k
+        invariant forall |j in 0..i| buf[j] == old(buf)[j + k]
+        invariant forall |j in i + k..used| buf[j] == old(buf)[j]
+    {
+        buf[i] = buf[i + k];
+    }
+}
+
+/// Serves one connection: receives into the buffer, sends back every complete line, and
+/// records the counts. Closes the connection when the peer stops, on an error, or when a
+/// line does not fit the buffer.
+fn serve_connection(conn: i64, stats: Shared<Mutex<Stats>>, served: Shared<Atomic<u64>>, waiter: u64)
+    uses net, thread
+{
+    let mut buf: [u8; 4096] = [0u8; 4096];
+    let mut used: usize = 0;
+    let mut rounds: u64 = 0;
+    while rounds < MAX_ROUNDS
+        invariant used <= BUF
+        decreases MAX_ROUNDS - rounds
+    {
+        rounds = rounds + 1;
+        if used == BUF {
+            break;
+        }
+        let n: i64 = os_recv(conn, &mut buf, used, BUF - used, u64::MAX);
+        if n <= 0 {
+            break;
+        }
+        used = used + (n as usize);
+        let got: u64 = n as u64;
+        let mut put: u64 = 0;
+        let mut stop: bool = false;
+        while used > 0
+            invariant put + used <= BUF
+            decreases used
+        {
+            let k: usize = lines::frame(&buf[0..used], BUF);
+            if k == 0 {
+                break;
+            }
+            if k == lines::TOO_LONG {
+                stop = true;
+                break;
+            }
+            let s: usize = send_all(conn, &buf, k);
+            // A failed send can still have written a prefix of this frame.
+            put = put + (s as u64);
+            if s < k {
+                stop = true;
+                break;
+            }
+            shift(&mut buf, k, used);
+            used = used - k;
+        }
+        stats.with_lock(|st: &mut Stats| record(&mut st, got, put));
+        if stop {
+            break;
+        }
+    }
+    let closed: i64 = os_net_close(conn);
+    // A finite server waits for closed connections, including the last write.
+    let previous: u64 = atomic_fetch_add_wrap(&*served, 1);
+    if waiter != 0 {
+        task_unpark(waiter);
+    }
+}
+
+/// The port from `ECHO_PORT`, or 7007.
+fn listen_port() -> u16
+    uses env
+{
+    let mut digits: [u8; 8] = [0u8; 8];
+    let n: i64 = os_env_get(b"ECHO_PORT", &mut digits);
+    if n < 1 || n > 5 {
+        return 7007;
+    }
+    match parse_port(&digits[0..(n as usize)]) {
+        Some(p) => p,
+        None => 7007,
+    }
+}
+
+/// How many connections to serve before exiting (`ECHO_LIMIT`); 0 means no limit.
+fn connection_limit() -> u64
+    uses env
+{
+    let mut digits: [u8; 8] = [0u8; 8];
+    let n: i64 = os_env_get(b"ECHO_LIMIT", &mut digits);
+    if n < 1 || n > 5 {
+        return 0;
+    }
+    match parse_port(&digits[0..(n as usize)]) {
+        Some(p) => p as u64,
+        None => 0,
+    }
+}
+
+partial fn main() -> u8
+    uses io, alloc, env, net, thread
+{
+    let port: u16 = listen_port();
+    let limit: u64 = connection_limit();
+    let listener: i64 = os_listen(b"127.0.0.1", 9, port, 128);
+    if listener < 0 {
+        print_str("cannot listen");
+        println();
+        return 1;
+    }
+    let stats: Shared<Mutex<Stats>> = match shared_try_new(Mutex::new(empty_stats())) {
+        Some(s) => s,
+        None => {
+            return 2;
+        }
+    };
+    let served: Shared<Atomic<u64>> = match shared_try_new(atomic_new(0)) {
+        Some(s) => s,
+        None => {
+            return 2;
+        }
+    };
+    let waiter: u64 = if limit == 0 { 0 } else { task_current() };
+    let mut accepted: u64 = 0;
+    loop {
+        if limit != 0 && accepted >= limit {
+            break;
+        }
+        let conn: i64 = os_accept(listener, u64::MAX);
+        if conn < 0 {
+            continue;
+        }
+        accepted = if accepted < u64::MAX { accepted + 1 } else { accepted };
+        let st: Shared<Mutex<Stats>> = shared_clone(&stats);
+        let sv: Shared<Atomic<u64>> = shared_clone(&served);
+        match task::spawn(move || serve_connection(conn, st, sv, waiter)) {
+            Ok(t) => task_detach(t),
+            Err(_) => {
+                let closed: i64 = os_net_close(conn);
+                let previous: u64 = atomic_fetch_add_wrap(&*served, 1);
+            }
+        }
+    }
+    let closed: i64 = os_net_close(listener);
+    // Unpark stores a permit if it races with this check. Multiple completions
+    // may share a permit, so always recheck the count after waking.
+    loop {
+        if atomic_load(&*served) >= accepted {
+            break;
+        }
+        let woke: i64 = task_park(u64::MAX);
+    }
+    0
+}
+
+#[test]
+fn parses_ports() {
+    let long = parse_port(b"123456");
+    let empty = parse_port(b"");
+    assert long == None && empty == None;
+}
+
+#[test]
+fn shifting_keeps_the_next_line_and_partial_tail() {
+    // The receive buffer holds "a\nbc\nd". Both lines arrived in the same read.
+    let mut buf: [u8; 6] = [97, 10, 98, 99, 10, 100];
+    shift(&mut buf, 2, 6);
+    assert buf[0] == 98 && buf[1] == 99 && buf[2] == 10 && buf[3] == 100;
+    shift(&mut buf, 3, 4);
+    assert buf[0] == 100;
+}

@@ -11,7 +11,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from flow import PIN
 from macho import Image, require
-from norito import sha, write_json
+from norito import parse_source_verification, sha, write_json
 from release.acyclic_progress import compile_module
 from release.module_identity import check_archive, objects
 from release.span_writer_result import run as prove_callee
@@ -82,7 +82,7 @@ def qualify(args, stage):
     require(artifact.read_bytes() == args.artifact.read_bytes() and ofuda.read_bytes() == args.ofuda.read_bytes(),
             'fresh source verification has different inputs')
     with (stage/'source-replay.log').open('wb') as log:
-        subprocess.run([args.kamotsu, '--package', args.package, 'verify', args.ofuda, args.artifact], check=True,
+        subprocess.run([args.kamotsu, '--package', args.package, 'verify', args.ofuda, args.artifact, *args.review_flags], check=True,
                        stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, KAMOTSU_JOBS=os.environ.get('KAMOTSU_JOBS','10')))
     callee_dir = stage/'callee'
     callee_dir.mkdir()
@@ -132,7 +132,7 @@ if __name__ == '__main__':
     for key in ('package','kamotsu'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--evidence', type=Path, help='replay an archived pair of portable objects')
-    args = parser.parse_args()
+    args = parse_source_verification(parser)
     for arg,value in vars(args).items():
         if isinstance(value,Path):
             setattr(args,arg,value.resolve())

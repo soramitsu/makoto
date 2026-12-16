@@ -1,0 +1,713 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index f944bb3..5a2cbf2 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -4,7 +4,8 @@ version = "0.1.0"
+ edition = "2027"
+ 
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ 
+ [library]
+ modules = ["handshake_config", "nexus_baseline", "operator_profile"]
+@@ -21,3 +22,4 @@ zeroize = { path = "../zeroize" }
+ 
+ [capabilities]
+ io = true
++fs = true
+diff --git a/Kotowari.toml b/Kotowari.toml
+new file mode 100644
+index 0000000..a230a26
+--- /dev/null
++++ b/Kotowari.toml
+@@ -0,0 +1,2 @@
++[capabilities]
++allow = ["io", "fs"]
+diff --git a/README.md b/README.md
+index eaaeb72..c378861 100644
+--- a/README.md
++++ b/README.md
+@@ -4,6 +4,17 @@ The `handshake_config` module implements the numeric policy for the SoraNet admi
+ 
+ The observer transport uses the same puzzle bounds and validates the effective ticket lifetime before it starts a SoraNet session. The operator profile supplies the effective lifetime after the skew limit has been applied. Nodes reading the three original timer settings can call `ticket_window` before building a profile.
+ 
++## Makoto 0.2 service profile
++
++This candidate uses `makoto-linear/4` and the 0.2 service versions of
++`iroha_config_base`, `toml` and `zeroize`. The library requires `fs` for
++reading source files and `io` for the two bounded scratch buffers in
++`read` and `read_policy`. The wipe is pure. The operator and Nexus probes
++also use `env` to read command-line arguments.
++
++The comparisons described below are upstream results. This migration
++still needs complete proof replay, conformance checks and release verification.
++
+ ## Stock observer configuration
+ 
+ `operator_profile::read(path, length, remote_key)` reads the public profile inputs from a custom stock configuration with `sumeragi.role = "observer"`. It resolves the entire `extends` graph, picks the remote by exact 48-byte BLS-normal key, validates each public key, and returns the configured endpoints, genesis signer and hash, case-sensitive chain label, relay and gossip behavior, confidential verifier, admission policy and idle timeout. The stock node's checked and plain socket address forms are supported. The genesis identity can be an inline checked literal or a 75-byte LF-terminated identity file, resolved against its declaring source. Set exactly one of `genesis.expected_hash` and `genesis.expected_hash_file`.
+diff --git a/conformance/Kamotsu.toml b/conformance/Kamotsu.toml
+index eea62ae..193c50d 100644
+--- a/conformance/Kamotsu.toml
++++ b/conformance/Kamotsu.toml
+@@ -4,10 +4,12 @@ version = "0.1.0"
+ edition = "2027"
+ 
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ 
+ [dependencies]
+ iroha_config = { path = ".." }
+ 
+ [capabilities]
+ io = true
++fs = true
+diff --git a/conformance/nexus_policy/compare.py b/conformance/nexus_policy/compare.py
+index ab521e6..ca5a5dd 100644
+--- a/conformance/nexus_policy/compare.py
++++ b/conformance/nexus_policy/compare.py
+@@ -63,7 +63,7 @@ def main(args, work):
+     (package / "src/main.mkt").write_bytes((HERE / "driver.mkt").read_bytes())
+     (package / "Kamotsu.toml").write_text(
+         '[package]\nname="nexus_probe"\nversion="0.1.0"\nedition="2027"\n'
+-        '[toolchain]\nmakoto="0.1.0"\n[capabilities]\nio=true\n[dependencies]\n'
++        '[toolchain]\nmakoto = "0.2.0"\nproof_profile = "makoto-linear/4"\n[capabilities]\nenv = true\nfs = true\nio = true\n[dependencies]\n'
+         + "".join(f'{n}={{path={json.dumps(os.path.relpath(base/n, package))}}}\n'
+                   for n in ("iroha_config", "norito"))
+     )
+diff --git a/conformance/nexus_policy/driver.mkt b/conformance/nexus_policy/driver.mkt
+index 888d2dc..f4b5311 100644
+--- a/conformance/nexus_policy/driver.mkt
++++ b/conformance/nexus_policy/driver.mkt
+@@ -1,7 +1,7 @@
+ use operator_profile::PolicyIssue;
+ 
+ fn load(arg: usize, out: &mut [u8]) -> Option<usize>
+-    uses io
++    uses env, fs
+ {
+     let mut path = [0u8; 1024];
+     let n = os_arg(arg, &mut path);
+@@ -34,7 +34,7 @@ fn load(arg: usize, out: &mut [u8]) -> Option<usize>
+ }
+ 
+ 
+-fn check(bytes: &mut [u8]) -> u8 uses io {
++fn check(bytes: &mut [u8]) -> u8 uses env, fs, io {
+     let got = load(1, &mut bytes);
+     let n = match got { Some(v) => v, None => { return 2; } };
+     if n <= 40 { return 2; }
+@@ -52,7 +52,7 @@ fn check(bytes: &mut [u8]) -> u8 uses io {
+     while i < 32 decreases 32 - i { print_uint(hash[i] as u64); println(); i += 1; }
+     0
+ }
+-fn main() -> u8 uses io {
++fn main() -> u8 uses env, fs, io {
+     let status = check(&mut scratch_bytes(16777216));
+     status
+ }
+diff --git a/conformance/operator/Kamotsu.toml b/conformance/operator/Kamotsu.toml
+index 0a28312..a8b4a26 100644
+--- a/conformance/operator/Kamotsu.toml
++++ b/conformance/operator/Kamotsu.toml
+@@ -3,9 +3,12 @@ name="operator_vectors"
+ version="0.1.0"
+ edition="2027"
+ [toolchain]
+-makoto="0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ [capabilities]
+-io=true
++env = true
++fs = true
++io = true
+ [dependencies]
+ iroha_config={path="../.."}
+ iroha_config_base={path="../../../iroha_config_base"}
+diff --git a/conformance/operator/src/main.mkt b/conformance/operator/src/main.mkt
+index eb7d8e9..4879e2c 100644
+--- a/conformance/operator/src/main.mkt
++++ b/conformance/operator/src/main.mkt
+@@ -25,7 +25,7 @@ fn endpoint(a: &profile_address::Address)
+     bytes(&a.ip, 16);
+ }
+ fn main() -> u8
+-    uses io
++    uses env, fs, io
+ {
+     let mut path = [0u8; 4096];
+     let n = os_arg(1, &mut path);
+diff --git a/src/handshake_config.spec.mkt b/src/handshake_config.spec.mkt
+index 073760c..77e5772 100644
+--- a/src/handshake_config.spec.mkt
++++ b/src/handshake_config.spec.mkt
+@@ -61,3 +61,27 @@ pub fn valid(policy: &Admission) -> bool
+             && policy.revocation_store_capacity >= 1
+             && policy.revocation_store_capacity <= 65536
+             && policy.revocation_store_ttl_secs >= policy.max_future_skew_secs);
++
++// A ticket issued at the edge of the clock window must stay revocable
++// until that window closes. The second policy misses it by one second.
++const NODE_ADMISSION: Admission = Admission {
++    memory_kib: 65536, time_cost: 2, lanes: 1, difficulty: 6,
++    max_future_skew_secs: 300, min_ticket_ttl_secs: 30, ticket_ttl_secs: 300,
++    outbound_mint_capacity: 3, inbound_verify_capacity: 3,
++    revocation_store_capacity: 8192, revocation_store_ttl_secs: 900,
++};
++const SHORT_REVOCATION: Admission = Admission {
++    memory_kib: 65536, time_cost: 2, lanes: 1, difficulty: 6,
++    max_future_skew_secs: 300, min_ticket_ttl_secs: 30, ticket_ttl_secs: 300,
++    outbound_mint_capacity: 3, inbound_verify_capacity: 3,
++    revocation_store_capacity: 8192, revocation_store_ttl_secs: 299,
++};
++
++example defaults() == NODE_ADMISSION;
++example defaults() != SHORT_REVOCATION;
++example puzzle(131072, 8, 16, 32) == true;
++example puzzle(131072, 8, 16, 33) != true;
++example ticket_window(300, 30, 300) == true;
++example ticket_window(300, 30, 30) != true;
++example valid(NODE_ADMISSION) == true;
++example valid(SHORT_REVOCATION) != true;
+diff --git a/src/nexus_baseline.mkt b/src/nexus_baseline.mkt
+index e29c4cb..5c10481 100644
+--- a/src/nexus_baseline.mkt
++++ b/src/nexus_baseline.mkt
+@@ -14,12 +14,34 @@ fn add(h: &mut Digest, bytes: &[u8]) {
+     let length = bytes.len();
+     add_range(&mut h, &bytes, 0, length);
+ }
+-fn marked(domain: &[u8], projection: &[u8]) -> [u8; 32] {
+-    let mut h = Digest { state: blake2::start(), valid: true };
+-    add(&mut h, &domain);
+-    add(&mut h, &projection);
+-    assert h.valid;
+-    let mut bytes = blake2::finish(&h.state);
++// The two fixed projections fit in two Blake2b blocks with their domains.
++// Hash the exact initialized prefix so the checked call exposes both bounds.
++fn marked(domain: &[u8], projection: &[u8]) -> [u8; 32]
++    requires domain.len() + projection.len() <= 256
++{
++    let mut input = [0u8; 256];
++    let mut i: usize = 0;
++    while i < domain.len()
++        invariant i <= domain.len()
++        invariant forall |j in 0..i| input[j] == domain[j]
++        decreases domain.len() - i
++    {
++        input[i] = domain[i];
++        i += 1;
++    }
++    let mut k: usize = 0;
++    while k < projection.len()
++        invariant k <= projection.len()
++        invariant forall |j in 0..domain.len()| input[j] == domain[j]
++        invariant forall |j in 0..k| input[domain.len() + j] == projection[j]
++        decreases projection.len() - k
++    {
++        input[domain.len() + k] = projection[k];
++        k += 1;
++    }
++    let mut bytes = [0u8; 32];
++    let valid = blake2::blake2b_prefix(&input, domain.len() + projection.len(), &mut bytes);
++    assert valid;
+     bytes[31] |= 1;
+     bytes
+ }
+@@ -74,21 +96,44 @@ pub fn defaults() -> Policy {
+         commit_window_slots: 2,
+     }
+ }
+-pub fn valid(policy: Policy) -> bool {
++fn clock_valid(policy: Policy) -> bool
++    ensures result == (policy.slot_ms >= 1
++        && policy.slot_ms <= 600000
++        && policy.max_clock_skew_ms <= 60000
++        && policy.max_clock_skew_ms <= policy.slot_ms)
++{
+     policy.slot_ms >= 1
+         && policy.slot_ms <= 600000
+         && policy.max_clock_skew_ms <= 60000
+         && policy.max_clock_skew_ms <= policy.slot_ms
+-        && policy.proof_cache_ttl_slots >= 1
++}
++fn retention_valid(policy: Policy) -> bool
++    ensures result == (policy.proof_cache_ttl_slots >= 1
++        && policy.proof_cache_ttl_slots <= 64
++        && policy.replay_retention_slots >= 1
++        && policy.replay_retention_slots <= 4096)
++{
++    policy.proof_cache_ttl_slots >= 1
+         && policy.proof_cache_ttl_slots <= 64
+         && policy.replay_retention_slots >= 1
+         && policy.replay_retention_slots <= 4096
+-        && policy.public_validator_mode <= 1
++}
++fn validators_valid(policy: Policy) -> bool
++    ensures result == (policy.public_validator_mode <= 1
++        && policy.restricted_validator_mode <= 1
++        && policy.max_validators >= 1
++        && policy.max_validators <= 128
++        && policy.commit_window_slots >= 1)
++{
++    policy.public_validator_mode <= 1
+         && policy.restricted_validator_mode <= 1
+         && policy.max_validators >= 1
+         && policy.max_validators <= 128
+         && policy.commit_window_slots >= 1
+ }
++pub fn valid(policy: Policy) -> bool {
++    clock_valid(policy) && retention_valid(policy) && validators_valid(policy)
++}
+ fn axt_field(policy: Policy) -> [u8; 37] {
+     let mut bytes = [0u8; 37];
+     bytes[0] = 36;
+diff --git a/src/nexus_baseline.spec.mkt b/src/nexus_baseline.spec.mkt
+index ecdecdd..64e24fa 100644
+--- a/src/nexus_baseline.spec.mkt
++++ b/src/nexus_baseline.spec.mkt
+@@ -13,11 +13,60 @@ pub struct Policy {
+     pub lease_drain_ms: u64,
+     pub commit_window_slots: u16,
+ }
+-pub fn defaults() -> Policy;
++pub fn defaults() -> Policy
++    ensures result == (Policy {
++        slot_ms: 1,
++        max_clock_skew_ms: 0,
++        proof_cache_ttl_slots: 1,
++        replay_retention_slots: 128,
++        compliance_audit_only: true,
++        public_validator_mode: 0,
++        restricted_validator_mode: 1,
++        max_validators: 32,
++        lease_drain_ms: 5000,
++        commit_window_slots: 2,
++    });
+ /// Apply the same clock, cache and replay-retention constraints as the Rust owner.
+-pub fn valid(policy: Policy) -> bool;
++pub fn valid(policy: Policy) -> bool
++    ensures result == (policy.slot_ms >= 1
++        && policy.slot_ms <= 600000
++        && policy.max_clock_skew_ms <= 60000
++        && policy.max_clock_skew_ms <= policy.slot_ms
++        && policy.proof_cache_ttl_slots >= 1
++        && policy.proof_cache_ttl_slots <= 64
++        && policy.replay_retention_slots >= 1
++        && policy.replay_retention_slots <= 4096
++        && policy.public_validator_mode <= 1
++        && policy.restricted_validator_mode <= 1
++        && policy.max_validators >= 1
++        && policy.max_validators <= 128
++        && policy.commit_window_slots >= 1);
+ /// Commit the exact authenticated bare RootFeePolicy span under the default
+ /// configured Global catalog, empty manifest registry and disabled compliance.
+ /// Callers selecting this baseline from configuration must obtain it through
+ /// operator_profile::read_policy and authenticate the fee original separately.
+-pub fn digest(fee: &[u8], body: Span, policy: Policy) -> Option<[u8; 32]>;
++pub fn digest(fee: &[u8], body: Span, policy: Policy) -> Option<[u8; 32]>
++    ensures body.start >= body.end || body.end > fee.len() ==> result == None;
++
++// Clock skew is bounded both absolutely and by the slot length.
++const GLOBAL_POLICY: Policy = Policy {
++    slot_ms: 1, max_clock_skew_ms: 0, proof_cache_ttl_slots: 1,
++    replay_retention_slots: 128, compliance_audit_only: true,
++    public_validator_mode: 0, restricted_validator_mode: 1,
++    max_validators: 32, lease_drain_ms: 5000, commit_window_slots: 2,
++};
++const EXCESS_SKEW: Policy = Policy {
++    slot_ms: 1, max_clock_skew_ms: 2, proof_cache_ttl_slots: 1,
++    replay_retention_slots: 128, compliance_audit_only: true,
++    public_validator_mode: 0, restricted_validator_mode: 1,
++    max_validators: 32, lease_drain_ms: 5000, commit_window_slots: 2,
++};
++
++example defaults() == GLOBAL_POLICY;
++example defaults() != EXCESS_SKEW;
++example valid(GLOBAL_POLICY) == true;
++example valid(EXCESS_SKEW) != true;
++
++// An empty or truncated payload cannot yield a commitment.
++example digest([7], Span { start: 1, end: 1 }, GLOBAL_POLICY) == None;
++example digest([7], Span { start: 0, end: 2 }, GLOBAL_POLICY) != Some([0u8; 32]);
+diff --git a/src/operator_profile.mkt b/src/operator_profile.mkt
+index 0061712..743ee5e 100644
+--- a/src/operator_profile.mkt
++++ b/src/operator_profile.mkt
+@@ -73,14 +73,18 @@ fn equ(a: &[u8], alen: usize, b: &[u8]) -> bool {
+ }
+ // A recognized leaf must be an assignment in an ordinary table. Refuse a parent assigned as
+ // an inline or array table, so the projection cannot miss a nested transport policy.
+-fn group(f: &Field, names: &[u8], first: usize) -> usize {
++fn group(f: &Field, names: &[u8], first: usize) -> usize
++    requires names.len() < f.path.len() && first + names.len() <= usize::MAX
++{
+     let mut start: usize = 0;
+     let mut id = first;
+     while start < names.len()
++        invariant id <= first + start
+         decreases names.len() - start
+     {
+         let mut end = start;
+         while end < names.len() && names[end] != 124
++            invariant start <= end <= names.len()
+             decreases names.len() - end
+         {
+             end += 1;
+@@ -88,6 +92,7 @@ fn group(f: &Field, names: &[u8], first: usize) -> usize {
+         let width = end - start;
+         let mut i: usize = 0;
+         while i < width && i < f.length && names[start + i] == f.path[i]
++            invariant i <= width && i <= f.length
+             decreases width - i
+         {
+             i += 1;
+@@ -228,8 +233,94 @@ fn initial(remote_key: &[u8; 48]) -> Settings {
+         sig: 1,
+     }
+ }
+-fn hex(data: &[u8], s: Span, out: &mut [u8], upper: bool) -> bool {
+-    if s.start > s.end || s.end > data.len() || s.end - s.start != out.len() * 2 {
++// Only upper_pair accepts digits. The fallback makes the byte projection
++// total for prefixes containing malformed input.
++spec fn digit_value(c: u8) -> u8 {
++    let d = config_literal::hex_digit(c);
++    if d >= 0 && d <= 15 { d as u8 } else { 0 }
++}
++
++spec fn pair_value(a: u8, b: u8) -> u8 {
++    (digit_value(a) << 4) | digit_value(b)
++}
++
++spec fn hash_bytes(data: Seq<u8>, start: int, n: int) -> [u8; 32]
++    requires 0 <= n <= 32 && 0 <= start && start + 2 * n <= data.len()
++    decreases n
++{
++    if n == 0 { [0u8; 32] }
++    else {
++        let at = start + 2 * (n - 1);
++        let byte = pair_value(data[at], data[at + 1]);
++        hash_bytes(data, start, n - 1).update(n - 1, byte)
++    }
++}
++
++spec fn upper_pair(a: u8, b: u8) -> bool {
++    a < 97 && b < 97 && config_literal::hex_digit(a) >= 0 && config_literal::hex_digit(b) >= 0
++}
++
++fn upper_byte(a: u8, b: u8) -> Option<u8>
++    ensures match result {
++        Some(v) => upper_pair(a, b) && v == pair_value(a, b),
++        None => !upper_pair(a, b),
++    }
++{
++    if a >= 97 || b >= 97 { return None; }
++    let hi = match config_literal::nibble(a) {
++        Some(v) => v,
++        None => { return None; }
++    };
++    let lo = match config_literal::nibble(b) {
++        Some(v) => v,
++        None => { return None; }
++    };
++    assert hi == digit_value(a) && lo == digit_value(b);
++    Some((hi << 4) | lo)
++}
++
++spec fn upper_hex(data: Seq<u8>, start: int, n: int) -> bool
++    requires 0 <= n && 0 <= start && start + 2 * n <= data.len()
++    decreases n
++{
++    if n == 0 { true }
++    else { upper_pair(data[start], data[start + 1]) && upper_hex(data, start + 2, n - 1) }
++}
++
++// The checked hash tag is followed by 64 uppercase hexadecimal digits.
++fn hash_body(data: &[u8], start: usize) -> Option<[u8; 32]>
++    requires start + 64 <= data.len()
++    ensures match result {
++        Some(value) => upper_hex(data, start as int, 32) && value == hash_bytes(data, start as int, 32),
++        None => !upper_hex(data, start as int, 32),
++    }
++{
++    let mut out = [0u8; 32];
++    let mut i: usize = 0;
++    while i < 32
++        invariant i <= 32
++        invariant out == hash_bytes(data, start as int, i as int)
++        invariant upper_hex(data, start as int, 32) == upper_hex(data, start + 2 * i, 32 - i)
++        decreases 32 - i
++    {
++        let at = start + 2 * i;
++        let byte = match upper_byte(data[at], data[at + 1]) {
++            Some(v) => v,
++            None => {
++                assert !upper_hex(data, at as int, 32 - i);
++                return None;
++            }
++        };
++        assert upper_hex(data, at as int, 32 - i) == upper_hex(data, at + 2, 31 - i);
++        assert hash_bytes(data, start as int, i + 1) == out.update(i as int, byte);
++        out[i] = byte;
++        i += 1;
++    }
++    Some(out)
++}
++fn hex(data: &[u8], s: Span, out: &mut [u8]) -> bool {
++    if s.start > s.end || s.end > data.len() || out.len() > usize::MAX / 2
++        || s.end - s.start != out.len() * 2 {
+         return false;
+     }
+     let mut i: usize = 0;
+@@ -238,36 +329,33 @@ fn hex(data: &[u8], s: Span, out: &mut [u8], upper: bool) -> bool {
+     {
+         let a = data[s.start + 2 * i];
+         let b = data[s.start + 2 * i + 1];
+-        if upper && (a >= 97 || b >= 97) {
+-            return false;
+-        }
+-        let hi = match config_literal::nibble(a) {
++        out[i] = match upper_byte(a, b) {
+             Some(v) => v,
+-            None => {
+-                return false;
+-            }
+-        };
+-        let lo = match config_literal::nibble(b) {
+-            Some(v) => v,
+-            None => {
+-                return false;
+-            }
++            None => { return false; }
+         };
+-        out[i] = (hi << 4) | lo;
+         i += 1;
+     }
+     true
+ }
+ fn key(data: &[u8], length: usize, tag: &[u8], out: &mut [u8]) -> bool {
+-    if length != tag.len() + 2 * out.len() || !prefix(&tag, tag.len(), &data, length) {
++    if tag.len() > length || out.len() > usize::MAX / 2
++        || length - tag.len() != 2 * out.len() || !prefix(&tag, tag.len(), &data, length) {
+         return false;
+     }
+-    hex(&data, Span { start: tag.len(), end: length }, &mut out, true)
++    hex(&data, Span { start: tag.len(), end: length }, &mut out)
+ }
+-fn network_id(data: &[u8], length: usize) -> Option<[u8; 32]> {
++fn network_id(data: &[u8], length: usize) -> Option<[u8; 32]>
++    ensures result == (if length != 74 || length > data.len()
++        || !config_literal::matches(data, Span { start: 0, end: length }, HASH_TAG)
++        || !upper_hex(data, 5, 32) {
++        None
++    } else {
++        let value = hash_bytes(data, 5, 32);
++        if (value[31] & 1) == 1 { Some(value) } else { None }
++    })
++{
+     let literal_hash_tag = HASH_TAG;
+-
+-    if length != 74 {
++    if length != 74 || length > data.len() {
+         return None;
+     }
+     let body = match config_literal::checked(
+@@ -276,13 +364,14 @@ fn network_id(data: &[u8], length: usize) -> Option<[u8; 32]> {
+         &literal_hash_tag,
+     ) {
+         Some(v) => v,
+-        None => {
+-            return None;
+-        }
++        None => { return None; }
+     };
+-    let mut out = [0u8; 32];
+-    let ok = hex(&data, body, &mut out, true);
+-    if ok && (out[31] & 1) == 1 { Some(out) } else { None }
++    let out = match hash_body(&data, body.start) {
++        Some(v) => v,
++        None => { return None; }
++    };
++    if (out[31] & 1) == 1 { return Some(out); }
++    None
+ }
+ fn raw_peer(data: &[u8], s: Span, key_out: &mut [u8; 48]) -> Option<Address> {
+     let literal_bls_tag = BLS_TAG;
+@@ -298,6 +387,7 @@ fn raw_peer(data: &[u8], s: Span, key_out: &mut [u8; 48]) -> Option<Address> {
+     let mut sep = n;
+     let mut i: usize = 0;
+     while i < n
++        invariant sep <= n
+         decreases n - i
+     {
+         if entry[i] == 64 {
+@@ -380,12 +470,13 @@ fn peers(data: &[u8], span: Span, v: &mut Settings) -> bool {
+     items.ok
+ }
+ fn standard(data: &[u8], length: usize, wanted: &[u8]) -> Option<bool> {
+-    if length % 2 != 0 {
++    if length > data.len() || length % 2 != 0 {
+         return None;
+     }
+     let mut same = length == wanted.len();
+     let mut i: usize = 0;
+     while i < length
++        invariant same ==> length == wanted.len()
+         decreases length - i
+     {
+         let d = match config_literal::nibble(data[i]) {
+@@ -688,7 +779,8 @@ fn issue(v: &mut Settings, reason: PolicyIssue) {
+ }
+ fn path_under(f: &Field, p: &[u8]) -> bool {
+     equ(&f.path, f.length, &p)
+-        || (f.length > p.len() && f.path[p.len()] == 46 && prefix(&p, p.len(), &f.path, f.length))
++        || (f.length > p.len() && f.length <= f.path.len()
++            && f.path[p.len()] == 46 && prefix(&p, p.len(), &f.path, f.length))
+ }
+ fn validator_mode(data: &[u8], value: Span) -> Option<u8> {
+     let mut name = [0u8; 16];
+@@ -907,6 +999,11 @@ fn classify(data: &[u8], f: &Field, v: &mut Settings) {
+     issue(&mut v, PolicyIssue::Settings);
+ }
+ 
++fn setting_bit(id: usize) -> u64
++    requires id < INVALID
++{
++    1u64 << (id as u32)
++}
+ fn overlay(data: &[u8], s: Span, index: usize, v: &mut Settings) -> bool {
+     let mut c = toml_reader::cursor(s.start, s.end);
+     let mut seen = 0u64;
+@@ -918,11 +1015,11 @@ fn overlay(data: &[u8], s: Span, index: usize, v: &mut Settings) -> bool {
+             Some(f) => {
+                 classify(&data, &f, &mut v);
+                 let id = setting(&f);
+-                if id == INVALID {
++                if id >= INVALID {
+                     return false;
+                 }
+                 if id > 0 {
+-                    let bit = 1u64 << (id as u32);
++                    let bit = setting_bit(id);
+                     if (seen & bit) != 0 {
+                         return false;
+                     }
+@@ -944,7 +1041,7 @@ fn overlay(data: &[u8], s: Span, index: usize, v: &mut Settings) -> bool {
+     c.ok
+ }
+ fn finish(v: &mut Settings, sources: &source_graph::Sources, paths: &[u8]) -> Option<Bootstrap>
+-    uses io
++    uses fs
+ {
+     let inline = (v.seen & (1u64 << (GENESIS_ID as u32))) != 0;
+     if !v.observer
+@@ -1016,7 +1113,9 @@ fn decode(
+     paths: &[u8],
+     key: &[u8; 48],
+ ) -> Option<PolicyBootstrap>
+-    uses io
++    uses fs
++    requires sources.count <= 64
++    requires forall |i in 0..sources.count| sources.order[i] < 64
+ {
+     let mut settings = initial(&key);
+     let mut i: usize = 0;
+@@ -1059,7 +1158,7 @@ fn read_with(
+     arena: &mut [u8],
+     paths: &mut [u8],
+ ) -> Option<PolicyBootstrap>
+-    uses io
++    uses fs
+ {
+     let graph = source_graph::read(&path, length, &mut arena, &mut paths);
+     let public = match graph {
+@@ -1071,6 +1170,9 @@ fn read_with(
+     if a == 0 && b == 0 { public } else { None }
+ }
+ pub fn read(path: &[u8], length: usize, remote_key: &[u8; 48]) -> Option<Bootstrap> {
++    if length == 0 || length >= 4096 || length > path.len() {
++        return None;
++    }
+     let found = read_with(
+         &path,
+         length,
+@@ -1084,6 +1186,9 @@ pub fn read(path: &[u8], length: usize, remote_key: &[u8; 48]) -> Option<Bootstr
+     }
+ }
+ pub fn read_policy(path: &[u8], length: usize, remote_key: &[u8; 48]) -> Option<PolicyBootstrap> {
++    if length == 0 || length >= 4096 || length > path.len() {
++        return None;
++    }
+     read_with(&path, length, &remote_key, &mut scratch_bytes(8388608), &mut scratch_bytes(262144))
+ }
+ 
+diff --git a/src/operator_profile.spec.mkt b/src/operator_profile.spec.mkt
+index 60efa3e..2f8d3a5 100644
+--- a/src/operator_profile.spec.mkt
++++ b/src/operator_profile.spec.mkt
+@@ -21,7 +21,8 @@ pub struct Bootstrap {
+ }
+ /// Read a custom observer-role node configuration and select its trusted source by exact public key.
+ pub fn read(path: &[u8], length: usize, remote_key: &[u8; 48]) -> Option<Bootstrap>
+-    uses io;
++    uses fs, io
++    ensures length == 0 || length >= 4096 || length > path.len() ==> result == None;
+ 
+ /// Which local inputs still need a consensus-policy encoder.
+ pub enum PolicyIssue {
+@@ -54,4 +55,50 @@ pub struct PolicyBootstrap {
+ /// Read public operator settings, Global policy defaults and AXT overrides.
+ /// An unsupported policy selection retains a precise reason in the result.
+ pub fn read_policy(path: &[u8], length: usize, remote_key: &[u8; 48]) -> Option<PolicyBootstrap>
+-    uses io;
++    uses fs, io
++    ensures length == 0 || length >= 4096 || length > path.len() ==> result == None;
++
++// A malformed path cannot yield a node or policy, even with a matching key.
++const EXAMPLE_ENDPOINT: profile_address::Address = profile_address::Address {
++    kind: 2, ip: [0u8; 16], host: [97u8; 253], length: 1, port: 8080,
++};
++const EXAMPLE_NODE: Bootstrap = Bootstrap {
++    local: EXAMPLE_ENDPOINT,
++    remote: EXAMPLE_ENDPOINT,
++    local_key: [0u8; 48],
++    remote_key: [1u8; 48],
++    genesis: [0u8; 32],
++    genesis_signer: [0u8; 32],
++    chain: [0u8; 256],
++    chain_len: 0,
++    relay: 0,
++    trust: false,
++    confidential: false,
++    assume_valid: false,
++    verifier: [0u8; 256],
++    verifier_len: 0,
++    sm_preview: false,
++    admission: handshake_config::Admission {
++        memory_kib: 65536, time_cost: 2, lanes: 1, difficulty: 6,
++        max_future_skew_secs: 300, min_ticket_ttl_secs: 30, ticket_ttl_secs: 300,
++        outbound_mint_capacity: 3, inbound_verify_capacity: 3,
++        revocation_store_capacity: 8192, revocation_store_ttl_secs: 900,
++    },
++    idle_secs: 30,
++};
++const EXAMPLE_POLICY: PolicyBootstrap = PolicyBootstrap {
++    node: EXAMPLE_NODE,
++    discriminant: 0,
++    policy: nexus_baseline::Policy {
++        slot_ms: 1, max_clock_skew_ms: 0, proof_cache_ttl_slots: 1,
++        replay_retention_slots: 128, compliance_audit_only: true,
++        public_validator_mode: 0, restricted_validator_mode: 1,
++        max_validators: 32, lease_drain_ms: 5000, commit_window_slots: 2,
++    },
++    issue: PolicyIssue::Known,
++};
++
++example read([], 0, [1u8; 48]) admits None;
++example read(b"x", 2, [1u8; 48]) forbids Some(EXAMPLE_NODE);
++example read_policy(b"x", 2, [1u8; 48]) admits None;
++example read_policy([], 0, [1u8; 48]) forbids Some(EXAMPLE_POLICY);

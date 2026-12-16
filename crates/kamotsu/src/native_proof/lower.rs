@@ -821,6 +821,8 @@ fn translate(goal: &Goal, cuts: &mut Cuts<'_>) -> Result<(Vec<Branch>, Option<St
             Carrier::Prop => Sort::Prop,
             Carrier::List(element) => Sort::List(element),
             Carrier::Option(_) => Sort::Other("unsupported option value"),
+            Carrier::Vector(_) => Sort::Other("unsupported vector value"),
+            Carrier::Map(..) | Carrier::Set(_) => Sort::Other("unsupported mathematical collection"),
             Carrier::Named { .. } => Sort::Other("unsupported record or enum value"),
             Carrier::Unit => Sort::Other("unsupported unit value"),
         };

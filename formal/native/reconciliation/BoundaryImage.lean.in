@@ -1,0 +1,109 @@
+import BoundaryControl
+import AdapterCall
+
+/-!
+Check the four control fragments at their original word positions.
+The templates fix register allocation, stack offsets and transfers.
+Three immediates drive the scalar machine. The intervening receipt
+generator, header copies, panic routines and epilogue are outside
+this interpretation. The separate reader checks the full symbol.
+-/
+namespace NiuePay.A64.Deferred.Capture.Projection.Boundary.Image
+open NiuePay.Batch AdapterCall AdapterGuard DescriptorMemory AdapterExit
+set_option maxRecDepth 16384
+set_option maxHeartbeats 4500000
+set_option format.width 200
+
+def caller : List Nat := @CALLER@
+def adapter : List Nat := @ADAPTER@
+def kernel : List Nat := @KERNEL@
+def base : Nat := 0x100000cb8
+
+private def movz (w imm : Nat) := 0x52800000 + 32*imm + w
+private def dec (step : Nat) := 0xf1000000 + 1024*step + 32*25 + 25
+private def branch (pc target cond : Nat) :=
+  0x54000000 + ((2^19 + target - pc) % 2^19) * 32 + cond
+private def jump (pc target : Nat) := 0x14000000 + (target - pc)
+private def call (pc address : Nat) := 0x94000000 + (address - (base+4*pc))/4
+private def stack (op rt bytes : Nat) := op + (bytes/8)*1024 + 31*32 + rt
+private def clear (col : Nat) := stack 0xf9000000 31 (224 + 24*col + 16)
+private def cmp (rn rm : Nat) := 0xeb00001f + 32*rn + 65536*rm
+private def testByte (rn : Nat) := 0x72001c1f + 32*rn
+
+def fragments (w : List Nat) :=
+  (w.drop 16).take 9 ++ (w.drop 50).take 3 ++ (w.drop 82).take 19 ++ (w.drop 185).take 43
+
+def assemble (c : Control) : List Nat := [
+  movz 8 c.reserve,cmp 1 8,0x9a883021,0x910683e0,call 20 0x100007258,
+  stack 0xf9400000 8 416,0x3ccc8260,0xb100051f,branch 24 270 0,
+  0xb4000000 + 32*(210-50) + 25,stack 0xf9000000 20 8,0xd2800017,
+  stack 0xf9000000 25 16,0xcb170328,movz 9 c.limit,cmp 8 9,clear 0,clear 1,
+  0x9a89311c,clear 2,clear 3,clear 4,clear 5,0x8b170389,0x8b170388,
+  stack 0xf9000000 8 24,cmp 23 9,clear 6,clear 7,branch 99 193 2,0xaa1c03f9,
+  0x910383e0,0x910683e1,call 187 0x10000701c,dec c.decrement,branch 189 101 1,
+  stack 0xf9400000 3 240,stack 0xf9400000 25 16,jump 192 194,0xd2800003,
+  0x910203e0,0x910383e1,0xd2800002,call 197 0x10000755c,0xf81703a0,
+  testByte 1,branch 200 213 1,stack 0xf9000000 28 416,cmp 0 28,branch 203 248 1,
+  stack 0xf9400000 28 24,0xaa1c03f7,cmp 28 25,branch 207 83 3,
+  movz 19 0,jump 209 217,movz 19 0,0xd280001c,jump 212 218,
+  cmp 0 28,branch 214 259 2,0xaa0103f3,0x8b17001c,stack 0xf9400000 20 8,
+  0x910383e0,call 219 0x10000180c,stack 0xf9000000 28 224,0x3903a3f3,
+  stack 0xf9000000 25 416,0x3906a3ff,testByte 19,branch 225 254 1,cmp 28 25,branch 227 254 1]
+
+def read (w : List Nat) : Option Control := do
+  let a ← w[16]?
+  let b ← w[84]?
+  let d ← w[188]?
+  let c := Control.mk (a / 32 % 65536) (b / 32 % 65536) (d / 1024 % 4096)
+  if w.length = 290 ∧ fragments w = assemble c then some c else none
+
+theorem matched : read caller = some fixed ∧ (fragments caller).length = 74 := by
+  decide +kernel
+
+theorem exactness {w : List Nat} {c : Control} (h : read w = some c) :
+    w.length = 290 ∧ fragments w = assemble c := by
+  unfold read at h
+  cases a : w[16]? with
+  | none => rw [a] at h; contradiction
+  | some a' =>
+    cases b : w[84]? with
+    | none => simp [a,b] at h
+    | some b' =>
+      cases d : w[188]? with
+      | none => simp [a,b,d] at h
+      | some d' =>
+        simp only [a,b,d,Option.bind_eq_bind,Option.bind_some] at h
+        split at h
+        · cases Option.some.inj h
+          assumption
+        · contradiction
+
+theorem controls :
+    read (caller.set 16 (movz 8 65534)) ≠ some fixed ∧
+    read (caller.set 84 (movz 9 65534)) ≠ some fixed ∧
+    read (caller.set 188 (dec 2)) ≠ some fixed ∧
+    read (caller.set 214 (branch 214 259 3)) = none ∧
+    read (caller.set 197 (call 197 0x100007560)) = none ∧
+    read (caller.set 225 (branch 225 254 0)) = none := by decide +kernel
+
+theorem callee : kernel = NiuePay.A64.Deferred.words ∧ kernel.length = 354 ∧
+    adapter = AdapterCall.image.set 71 0x9400c7e8 := by
+  exact ⟨rfl,rfl,rfl⟩
+
+/-- Both call sites use the original PC plus the same load slide.
+The return from the adapter goes to the store of the accepted count. -/
+theorem binding (slide : Word) :
+    (caller[197]?.bind fun w => bl w (slide + 0x100000fcc)) =
+      some (slide + 0x10000755c,slide + 0x100000fd0) ∧
+    adapter.take 34 = guardWords ∧ (adapter.drop 34).take 37 = adapterWords ∧
+    (adapter[71]?.bind fun w => bl w (slide + 0x100007678)) =
+      some (slide + 0x100039618,slide + 0x10000767c) ∧ adapter.drop 72 = returnWords := by
+  exact ⟨relocate (w := 0x94001964) (pc := 0x100000fcc) rfl slide,
+    rfl,rfl,relocate (w := 0x9400c7e8) (pc := 0x100007678) rfl slide,rfl⟩
+
+#print axioms matched
+#print axioms exactness
+#print axioms controls
+#print axioms callee
+#print axioms binding
+end NiuePay.A64.Deferred.Capture.Projection.Boundary.Image

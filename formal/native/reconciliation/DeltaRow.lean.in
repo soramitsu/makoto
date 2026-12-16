@@ -1,0 +1,107 @@
+import DeltaLedger
+
+/-!
+The generated terms follow the released row body, including checked
+arithmetic and each call of add_room. A Core fault gives none. A refused
+row returns its validation code and the entire unchanged accumulator.
+-/
+namespace NiuePay.Batch.DeltaRow
+open DeltaLedger
+set_option maxRecDepth 8192
+set_option maxHeartbeats 4000000
+
+def addCore (hi lo v : Word) : Option (Word × Word) :=
+  @ADD@
+
+-- Only the preconditions mention remaining. The subtraction forming the
+-- argument belongs to the caller.
+set_option linter.unusedVariables false in
+def rowCore (d : Totals) (r : Row) (remaining : Word) : Option (Totals × Nat) :=
+  @ROW@
+
+private theorem fitsOne {x : Word} (small : x.toNat < top.toNat) :
+    x.toNat + (1 : Word).toNat < 2^64 := by
+  change x.toNat < 18446744073709551615 at small
+  change x.toNat + 1 < 2^64
+  omega
+
+theorem addEq (hi lo v : Word) (small : hi.toNat < top.toNat) :
+    addCore hi lo v = some (credit (hi, lo) v) := by
+  have zero : hi.toNat + (0 : Word).toNat < 2^64 := hi.isLt
+  simp only [addCore, fitsOne small, zero, if_true, credit, roomUpper, BitVec.lt_def]
+  split <;> rfl
+
+private theorem within (w : Word) : w ≤ top :=
+  BitVec.le_def.mpr (Nat.le_of_lt_succ w.isLt)
+
+private theorem bound (x y : Word) :
+    x ≤ top - y ↔ x.toNat + y.toNat < 2^64 := by
+  rw [BitVec.le_def, BitVec.toNat_sub_of_le (within y)]
+  change x.toNat ≤ 18446744073709551615 - y.toNat ↔ _
+  omega
+
+private theorem choose {α : Type} {p : Prop} [Decidable p] {a b z : Option α}
+    (yes : p → a = z) (no : ¬p → b = z) : (if p then a else b) = z := by
+  split <;> solve | apply yes; assumption | apply no; assumption
+
+/-- This body only changes two maintenance deltas and the three
+payment totals. The original scheduled total and count stay frozen. -/
+private theorem checked (d : Totals) (r : Row) (remaining : Word)
+    (ch : d.ch.toNat < top.toNat) (wh : d.wh.toNat < top.toNat)
+    (p : d.p.toNat < top.toNat) (qh : d.qh.toNat < top.toNat)
+    (ph : d.ph.toNat < top.toNat) :
+    rowCore d r remaining = some (if code r = 0 then advance d r else d, code r) := by
+  simp only [rowCore, within, bound, fitsOne p, if_true, ite_not,
+    addEq _ _ _ ch, addEq _ _ _ wh, addEq _ _ _ qh, addEq _ _ _ ph,
+    Option.bind_some, code,
+    show r.k.toNat = 0 ↔ r.k = 0 from (BitVec.toNat_eq (x := r.k) (y := 0)).symm,
+    show r.k.toNat = 1 ↔ r.k = 1 from (BitVec.toNat_eq (x := r.k) (y := 1)).symm]
+  repeat' (apply choose <;> intro)
+  all_goals
+    first
+    | contradiction
+    | simp only [advance, maintenanceFlags, paymentFlags, *, ne_eq, not_true_eq_false,
+        not_false_eq_true, and_true, true_and, and_false, false_and, if_true, if_false,
+        eq_self, BitVec.reduceEq] <;> try rfl
+  simp only [payment, credit, roomUpper_eq, BitVec.add_comm d.ql r.n, BitVec.add_comm d.pl r.c]
+
+theorem rowEq {d : Totals} {rest : Nat} (space : Headroom d (rest+1))
+    (r : Row) (remaining : Word) :
+    rowCore d r remaining = some (if code r = 0 then advance d r else d, code r) := by
+  obtain ⟨_, _, ch, wh, p, qh, ph⟩ := space
+  apply checked <;> omega
+
+theorem liveEq {s d u : Totals} {i rest : Nat} (h : Live s d u i)
+    (bound : i ≤ 65535) (space : Headroom u (rest+1)) (r : Row) (remaining : Word) :
+    rowCore d r remaining = some (if code r = 0 then advance d r else d, code r) := by
+  obtain ⟨_, _, _, _, p, qh, ph⟩ := space
+  obtain ⟨ec, eq, _, ep, _⟩ := h.payments
+  obtain ⟨hc, hw⟩ := h.bounds
+  apply checked
+  · change d.ch.toNat < 18446744073709551615
+    omega
+  · change d.wh.toNat < 18446744073709551615
+    omega
+  · rw [ec]
+    omega
+  · rw [eq]
+    omega
+  · rw [ep]
+    omega
+
+namespace Controls
+private def empty : Totals := ⟨0,0,0,0,0,0,0,0,0,0,0,0⟩
+private def pay : Row := ⟨1,3,3,0,2,2,3,11⟩
+private def maint : Row := ⟨0,3,1,2,0,0,0,4⟩
+
+private def observed (result : Option (Totals × Nat)) :=
+  result.map fun (t, rc) =>
+    ([t.m,t.sh,t.sl,t.ch,t.cl,t.wh,t.wl,t.p,t.qh,t.ql,t.ph,t.pl], rc)
+
+@CONTROLS@
+end Controls
+
+#print axioms addEq
+#print axioms rowEq
+#print axioms liveEq
+end NiuePay.Batch.DeltaRow

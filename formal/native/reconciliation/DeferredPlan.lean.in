@@ -1,0 +1,169 @@
+import DeferredLinked
+import RoomComplete
+
+/-!
+Caller projection for this measured image. The external readers supply
+the actual guards and sixteen (lo, hi) pairs. Rust compares the returned
+count with the expected length and tests only the low byte of the status.
+Here none means the modeled call sequence did not return normally.
+-/
+namespace NiuePay.A64.Deferred.Plan
+open NiuePay.Batch
+open DeltaStream (shape)
+set_option maxRecDepth 16384
+set_option maxHeartbeats 2500000
+
+def adapter (n : Lengths) (lo hi : Word) : Option Word :=
+  @GUARD@
+
+abbrev Range := Nat × Nat
+def ranges : List Range := [@RANGES@]
+
+def covers (limit : Nat) : Nat → List Range → Bool
+  | k, [] => k == limit
+  | k, (lo,hi) :: rest =>
+    k == lo && lo ≤ hi && hi ≤ limit && hi - lo ≤ 65535 &&
+    adapter (shape limit) (BitVec.ofNat 64 lo) (BitVec.ofNat 64 hi) ==
+      some (BitVec.ofNat 64 (hi-lo)) && covers limit hi rest
+
+theorem schedule : ranges.length = 16 ∧ covers 1000000 0 ranges = true := ⟨rfl, rfl⟩
+
+-- The expected count and first upper bound both shrink by one.
+-- Each call passes the local length check but a row falls between calls.
+example : covers 1000000 0 [@GAP@] = false := by rfl
+
+def slices (rows : List Row) (parts : List Range) :=
+  parts.map fun (lo,hi) => (rows.drop lo).take (hi-lo)
+
+private theorem splitRows {rows : List Row} {k : Nat} {parts : List Range}
+    (ok : covers rows.length k parts = true) :
+    (slices rows parts).flatten = rows.drop k ∧
+    ∀ xs ∈ slices rows parts, xs.length ≤ 65535 := by
+  induction parts generalizing k with
+  | nil =>
+    simp only [covers, beq_iff_eq] at ok
+    simp [slices, ok]
+  | cons pair rest ih =>
+    obtain ⟨lo,hi⟩ := pair
+    simp only [covers, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+    obtain ⟨⟨⟨⟨⟨eq, forward⟩, _⟩, small⟩, _⟩, later⟩ := ok
+    subst lo
+    obtain ⟨flat, bound⟩ := ih later
+    change ((rows.drop k).take (hi-k) :: slices rows rest).flatten = _ ∧ _
+    constructor
+    · rw [List.flatten_cons, flat]
+      have skip : (rows.drop k).drop (hi-k) = rows.drop hi := by
+        rw [List.drop_drop, Nat.add_sub_of_le forward]
+      rw [← skip, List.take_append_drop]
+    · intro xs mem
+      rcases List.mem_cons.mp mem with rfl | tail
+      · exact Nat.le_trans (List.length_take_le _ _) small
+      · exact bound _ tail
+
+def blank : Totals := ⟨0,0,0,0,0,0,0,0,0,0,0,0⟩
+
+def invoke (s : Totals) : List (List Row) → Option Totals
+  | [] => some s
+  | xs :: rest => do
+    let out ← Linked.call (shape xs.length) s xs
+    if out.accepted.toNat = xs.length ∧ out.code % 256 = 0 then invoke out.totals rest
+    else none
+
+private theorem sized {n : Nat} (small : n ≤ 65535) :
+    (shape n).valid ∧ n = (shape n).kind.toNat := by
+  have eq : (BitVec.ofNat 64 n).toNat = n := by
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  simp only [shape, Lengths.valid, eq, small, and_self]
+
+theorem tests {n : Lengths} {s : Totals} {rows : List Row} {out : Outcome Totals}
+    (post : BatchPost n s rows out) (size : rows.length = n.kind.toNat) :
+    (out.accepted.toNat = rows.length ∧ out.code % 256 = 0) ↔ out.code = 0 := by
+  have bound := post.bounds.1
+  rw [Nat.mod_eq_of_lt (show out.code < 256 by omega), size]
+  exact ⟨And.right, fun eq => ⟨(post.complete.mp eq).2, eq⟩⟩
+
+private theorem join {s t u : Totals} {a b : List Row}
+    (first : Accepted step s a t) (second : Accepted step t b u) :
+    Accepted step s (a ++ b) u := by
+  induction second with
+  | nil => simpa
+  | snoc _ row ih =>
+    rw [← List.append_assoc]
+    exact .snoc ih row
+
+theorem returned {s t : Totals} {parts : List (List Row)}
+    (short : ∀ xs ∈ parts, xs.length ≤ 65535) (endState : invoke s parts = some t) :
+    Accepted step s parts.flatten t := by
+  induction parts generalizing s with
+  | nil =>
+    cases Option.some.inj endState
+    exact .nil _
+  | cons xs tail ih =>
+    obtain ⟨good, size⟩ := sized (short xs (by simp))
+    obtain ⟨out, call, post, _⟩ := Linked.batch _ s xs (fun _ => size)
+    simp only [invoke, call, Option.bind_eq_bind, Option.bind_some, tests post size] at endState
+    split at endState
+    · rename_i ok
+      have exactRows := (post.shape.resolve_left (fun bad => bad.1 good)).2
+      obtain ⟨done, rest, rfl, _, accepted, stop⟩ := exactRows
+      cases rest with
+      | nil =>
+        rw [List.append_nil, List.flatten_cons]
+        exact join accepted (ih (fun ys h => short ys (by simp [h])) endState)
+      | cons => exact (stop.1 ok).elim
+    · contradiction
+
+theorem valid {s : Totals} {parts : List (List Row)}
+    (short : ∀ xs ∈ parts, xs.length ≤ 65535) (room : Headroom s parts.flatten.length)
+    (goodRows : ∀ r ∈ parts.flatten, r.valid) :
+    ∃ t, invoke s parts = some t := by
+  induction parts generalizing s with
+  | nil => exact ⟨s, rfl⟩
+  | cons xs tail ih =>
+    obtain ⟨good, size⟩ := sized (short xs (by simp))
+    obtain ⟨out, call, post, _⟩ := Linked.batch _ s xs (fun _ => size)
+    rw [List.flatten_cons, List.length_append] at room
+    rw [List.flatten_cons] at goodRows
+    obtain ⟨_, ok, left⟩ := validBatch good size post (fun r h => goodRows r (by simp [h])) room
+    simp only [invoke, call, Option.bind_eq_bind, Option.bind_some, tests post size]
+    rw [if_pos ok]
+    exact ih (fun ys h => short ys (by simp [h])) left (fun r h => goodRows r (by simp [h]))
+
+def timed (rows : List Row) := invoke blank (slices rows ranges)
+
+theorem million {rows : List Row} {t : Totals} (size : rows.length = 1000000)
+    (normal : timed rows = some t) :
+    (∀ r ∈ rows, r.valid) ∧ Sums blank t (fun weight => (rows.map weight).sum) := by
+  have ok : covers rows.length 0 ranges = true := size.symm ▸ schedule.2
+  obtain ⟨flat, short⟩ := splitRows ok
+  have accepted := returned short normal
+  rw [flat, List.drop_zero] at accepted
+  have done : Exact step blank rows ⟨t,1000000,0⟩ :=
+    ⟨rows, [], (List.append_nil _).symm, size, accepted, rfl⟩
+  have all : rows.take (1000000 : Word).toNat = rows := by
+    change rows.take 1000000 = rows
+    rw [← size, List.take_length]
+  exact ⟨by simpa only [all] using done.validRows, by simpa only [all] using done.totals⟩
+
+theorem iffValid {rows : List Row} (size : rows.length = 1000000) :
+    (∃ t, timed rows = some t) ↔ ∀ r ∈ rows, r.valid := by
+  constructor
+  · rintro ⟨t,h⟩
+    exact (million size h).1
+  · intro good
+    have ok : covers rows.length 0 ranges = true := size.symm ▸ schedule.2
+    obtain ⟨flat, short⟩ := splitRows ok
+    apply valid short
+    · rw [flat, List.drop_zero, size]
+      unfold Headroom
+      decide
+    · rw [flat, List.drop_zero]
+      exact good
+
+#print axioms schedule
+#print axioms tests
+#print axioms returned
+#print axioms valid
+#print axioms million
+#print axioms iffValid
+end NiuePay.A64.Deferred.Plan

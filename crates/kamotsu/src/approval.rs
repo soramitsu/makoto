@@ -27,6 +27,16 @@ pub struct Request {
     pub replace: Vec<Replacement>,
     /// The reviewed plan (`--expect-plan`).
     pub expect: Option<Expectation>,
+    /// The reviewed interface set. This pin deliberately survives changes to function bodies.
+    pub expected_review: Option<Digest>,
+    /// Detached signatures from the verifier's reviewer set.
+    pub reviews: Option<PathBuf>,
+    /// Workspace signatures are grouped by the regenerated subject digest.
+    pub workspace_reviews: bool,
+    /// Explicit local rehearsal. Cannot waive any policy requirement.
+    pub unreviewed: bool,
+    /// Optional external verifier policy to enforce before publishing a release.
+    pub release_policy: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -186,9 +196,9 @@ impl Tools {
 
     /// The identity of the native recipe. `native::recipe` keeps its measurement for the
     /// process, so the command later builds with exactly these tools.
-    pub fn native(&mut self) -> Result<NativeTools, Diagnostics> {
+    pub fn native(&mut self, services: bool) -> Result<NativeTools, Diagnostics> {
         self.native
-            .get_or_insert_with(|| crate::native::recipe().map(|r| NativeTools::measured(&r)))
+            .get_or_insert_with(|| crate::native::planned_recipe(services).map(|r| NativeTools::measured(&r)))
             .clone()
     }
 
@@ -236,7 +246,7 @@ impl Tools {
         let mut record = base.clone();
         let mut missing = Unmeasured::default();
         if native {
-            match self.native() {
+            match self.native(base.services_recipe()) {
                 Ok(tools) => record.native = Some(tools),
                 Err(d) => {
                     missing.identities.push("native compiler, linker, SDK and import inspector");
@@ -704,6 +714,14 @@ mod tests {
         assert_ne!(plain.approval_digest(), changed.approval_digest());
         assert_ne!(plain.approval_digest(), PlanRecord { native: Some(fake_tools()), ..build() }.approval_digest());
         assert_eq!(approval(&files(b"one"), of_files(), &sample(), true), approval(&files(b"two"), of_files(), &sample(), true));
+        // The 0.2 embedded runtime release binds its headers under the /2
+        // recipe. A changed measurement must invalidate the approval.
+        let mut services = sample();
+        services.recipe.as_mut().unwrap().0 = makoto_cgen::recipe::SERVICES_RECIPE_ID.into();
+        let first = approval(&files(b"one"), of_files(), &services, true);
+        let changed = approval(&files(b"two"), of_files(), &services, true);
+        assert_ne!(first.approval_digest(), changed.approval_digest());
+        assert_eq!(first.native.unwrap().host_runtime, Some(files(b"one").runtime));
         // A root whose sources name no such operation measures and binds nothing more.
         let mut none = tools(HostNeeds::default(), None);
         assert_eq!(none.complete(&build(), true, false).ok().unwrap().native, Some(fake_tools()));

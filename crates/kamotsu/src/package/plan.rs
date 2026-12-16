@@ -184,9 +184,15 @@ impl NativeTools {
 /// include every identifier token. For a text the lexer accepts, comments and literals
 /// are then set aside. The result can name a library the compiled program does not link
 /// (an unused function, a local with an operation's name) and never misses one it does.
-fn source_host_needs(bytes: &[u8]) -> HostNeeds {
+fn source_host_needs(bytes: &[u8], services: bool) -> HostNeeds {
     let of_words = |words: &mut dyn Iterator<Item = &str>| {
-        words.filter_map(HostOp::named).map(HostNeeds::of).fold(HostNeeds::default(), HostNeeds::with)
+        words.filter_map(|name| {
+            if services && name == makoto_core::HeapOp::VecEnvCopy.name() {
+                return Some(HostNeeds::thread());
+            }
+            let op = if services { HostOp::named_02(name) } else { HostOp::named(name) };
+            op.map(HostNeeds::of)
+        }).fold(HostNeeds::default(), HostNeeds::with)
     };
     let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
     let raw = of_words(&mut bytes.split(|b| !word(b)).filter_map(|w| std::str::from_utf8(w).ok()));
@@ -208,13 +214,33 @@ fn source_host_needs(bytes: &[u8]) -> HostNeeds {
 /// installed libraries.
 fn host_needs(graph: &Graph) -> HostNeeds {
     let mut needs = HostNeeds::default();
+    // A caller can reach a host operation by importing its standard module
+    // without spelling the underlying operation anywhere in its own source.
+    for (_, bytes) in super::local::carried_sources(graph) {
+        needs = needs.with(source_host_needs(bytes, true));
+    }
     for node in graph.nodes.values() {
         for path in node.snapshot.paths().filter(|path| path.starts_with("src/") && path.ends_with(".mkt")) {
             let bytes = node.snapshot.get(path).expect("path from the same immutable snapshot");
-            needs = needs.with(source_host_needs(bytes));
+            needs = needs.with(source_host_needs(bytes, node.manifest.language.is_02()));
         }
+        needs = needs.with(manifest_host_needs(&node.manifest));
     }
     needs
+}
+
+/// [0.2] What a package's grant requires of a checked host build before its source is
+/// compiled: a package granted `thread` may start tasks, and a program that does starts
+/// through the host runtime (`HostNeeds::thread`). Every function is checked under the
+/// grant of its own package, so a program that uses `thread` has such a package in its
+/// graph; a grant that no reachable code uses binds the runtime's units needlessly, never
+/// too few. A 0.1 manifest cannot grant `thread`, so a 0.1 plan is unchanged.
+fn manifest_host_needs(manifest: &ofuda::Manifest) -> HostNeeds {
+    if manifest.capabilities.contains(&ofuda::Capability::Thread) {
+        HostNeeds::thread()
+    } else {
+        HostNeeds::default()
+    }
 }
 
 /// The measured identity of the Lean kernel (`identity::locate`), as an Ofuda records it.
@@ -338,12 +364,14 @@ impl PlanRecord {
         )
     }
 
-    /// Whether a native build of this operation compiles the host runtime and links
-    /// installed libraries. A release is built under the closed recipe and does neither.
-    /// Every other native build is a checked build, which does what its host operations
-    /// require.
+    pub fn services_recipe(&self) -> bool {
+        self.recipe.as_ref().is_some_and(|(id, _)| id == makoto_cgen::recipe::SERVICES_RECIPE_ID)
+    }
+
+    /// Bind runtime headers for checked builds and the embedded 0.2 release
+    /// recipe. Only development builds can additionally link installed archives.
     pub fn links_host_libraries(&self) -> bool {
-        self.operation != "release"
+        self.operation != "release" || self.services_recipe()
     }
 
     /// Parse a record written by `plan --emit`. Any JSON layout is accepted; the digests
@@ -475,7 +503,9 @@ pub(crate) struct PlanInputs {
     replaced: Vec<ReplacedInput>,
     pub profile: Profile,
     pub profile_origin: &'static str,
+    pub language: ofuda::Language,
     library: bool,
+    runtime_grant: bool,
     host: HostNeeds,
     pub lock: Option<Digest>,
     pub source_lock: Option<Digest>,
@@ -537,7 +567,9 @@ impl PlanInputs {
             source_lock,
             profile,
             profile_origin,
+            language: root.manifest.language,
             library: root.manifest.library.is_some(),
+            runtime_grant: root.manifest.runtime_config().is_some(),
             host: host_needs(graph),
             lock: root
                 .snapshot
@@ -550,6 +582,15 @@ impl PlanInputs {
         self.library
     }
 
+    /// The native checker version follows the language even before the front
+    /// end regenerates the obligations (and when the producer is a fallback).
+    pub fn profile_name(&self, profile: Profile) -> &'static str {
+        match (profile, self.language) {
+            (Profile::Linear, ofuda::Language::V0_2) => crate::native_proof::PROFILE_4,
+            _ => profile.as_str(),
+        }
+    }
+
     /// The installed libraries a checked native build of this graph may link, decided
     /// from its module sources.
     pub fn host_needs(&self) -> HostNeeds {
@@ -559,15 +600,17 @@ impl PlanInputs {
     /// The complete record of the source plan, without tool identities. A locked release
     /// also binds the exact lock bytes it is asked to enforce.
     pub fn record(&self, release: bool, requested: Option<Profile>, locked: bool) -> PlanRecord {
+        let services = release && self.runtime_grant && self.host == HostNeeds::thread()
+            && makoto_cgen::Target::native().is_some_and(|t| !t.is_windows());
         PlanRecord {
             schema: RECORD_SCHEMA.into(),
             root: self.root.clone(),
             operation: if release { "release" } else { "build" }.into(),
-            profile: requested.unwrap_or(self.profile).as_str().into(),
+            profile: self.profile_name(requested.unwrap_or(self.profile)).into(),
             toolchain: crate::identity::build_digest(),
             recipe: (!self.library).then(|| {
                 (
-                    makoto_cgen::recipe::RECIPE_ID.to_owned(),
+                    if services { makoto_cgen::recipe::SERVICES_RECIPE_ID } else { makoto_cgen::recipe::RECIPE_ID }.to_owned(),
                     makoto_cgen::recipe::TARGET_NAME.to_owned(),
                 )
             }),
@@ -585,6 +628,48 @@ impl PlanInputs {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_planned_native_profile_matches_the_language_before_replay() {
+        let mut inputs = PlanInputs {
+            files: BTreeMap::new(), sources: BTreeMap::new(), root: "app".into(),
+            packages: vec![], replaced: vec![], profile: Profile::Linear, profile_origin: "default",
+            language: ofuda::Language::V0_1, library: false, runtime_grant: false,
+            host: HostNeeds::default(), lock: None, source_lock: None,
+        };
+        let old = inputs.record(true, None, false);
+        assert_eq!(old.profile, "makoto-linear/3");
+        inputs.language = ofuda::Language::V0_2;
+        for release in [false, true] {
+            let next = inputs.record(release, None, false);
+            assert_eq!(next.profile, "makoto-linear/4");
+            assert_eq!(next.recipe, old.recipe);
+            assert_ne!(next.digest(), old.digest());
+        }
+        inputs.runtime_grant = true;
+        inputs.host = HostNeeds::thread();
+        let runtime = inputs.record(true, None, false);
+        assert_eq!(runtime.services_recipe(), makoto_cgen::Target::native().is_some_and(|t| !t.is_windows()));
+        assert!(!inputs.record(false, None, false).services_recipe());
+    }
+
+    #[test]
+    fn a_package_granted_thread_binds_the_runtime_units() {
+        let manifest = |toolchain: &str, caps: &str| {
+            let text = format!(
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\n{toolchain}\n\n[dependencies]\n\n\
+                 [verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\n\
+                 functional_correctness = \"required\"\nconcurrency_safety = \"required\"\n\n[capabilities]\n{caps}"
+            );
+            ofuda::parse_manifest(&text, makoto_base::FileId(0)).unwrap_or_else(|d| panic!("{:?}", d.iter().map(|x| x.message.clone()).collect::<Vec<_>>()))
+        };
+        let v01 = "makoto = \"0.1.0\"";
+        let v02 = "makoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"";
+        assert_eq!(manifest_host_needs(&manifest(v01, "io = true\n")), HostNeeds::default());
+        assert_eq!(manifest_host_needs(&manifest(v02, "io = true\nalloc = true\n")), HostNeeds::default());
+        assert_eq!(manifest_host_needs(&manifest(v02, "alloc = true\nthread = true\n")), HostNeeds::thread());
+        assert!(HostNeeds::thread().runtime());
+    }
 
     pub(crate) fn sample() -> PlanRecord {
         let file = |text: &str| digest(DigestKind::Source, text.as_bytes());
@@ -888,7 +973,7 @@ pub(crate) mod tests {
 
     #[test]
     fn host_needs_are_read_from_identifier_tokens() {
-        let needs = |text: &str| source_host_needs(text.as_bytes());
+        let needs = |text: &str| source_host_needs(text.as_bytes(), false);
         let none = HostNeeds::default();
         let bls = of_bls();
         assert_eq!(needs("fn main() uses io { os_bls_sign(&k, &m, 3, &d, &a, &mut out); }\n"), bls);
@@ -906,6 +991,8 @@ pub(crate) mod tests {
         // text the lexer rejects keeps every word.
         assert_eq!(needs("fn f() -> u8 { let os_bls_sign = 1; os_bls_sign }\n"), bls);
         assert_eq!(needs("fn f() -> u8 { \"unterminated os_bls_sign\n"), bls);
-        assert_eq!(source_host_needs(b"\xff os_bls_sign \xfe"), bls);
+        assert_eq!(source_host_needs(b"\xff os_bls_sign \xfe", false), bls);
+        assert_eq!(source_host_needs(b"os_env_get", false), HostNeeds::default());
+        assert_eq!(source_host_needs(b"os_env_get", true), HostNeeds::thread());
     }
 }

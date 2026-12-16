@@ -2,6 +2,51 @@
 
 Run `./check.sh` from `formal/lean/` with the installed Lean 4.30.0 toolchain and Python 3. The Lake manifest has no package dependencies. The check builds with `lake build --wfail`, compiles the fixtures offline, audits the proofs and runs the real-goal harness on Ukehi's golden modules. The token scan covers authored sources and embedded Lean, with narrow exceptions for literal Rust linker flags and named Rust source probes in the host-side audit scripts.
 
+## Rules 2 helper checks
+
+Chapter 04 §§9.8 and 9.12 use nine uninterpreted observations in `Makoto.V2`.
+One is a lookup in a captured environment. Eight describe successful
+cryptographic writes as functions of their byte and integer inputs.
+The token check requires their exact names and types, in order, with no
+body. It rejects an extra declaration, a changed type or an implementation
+on a following line. [HostObservations](audit/HostObservations.lean) checks
+that Lean elaborated all nine as sealed, total constants with no assumptions.
+Equal inputs give equal observations. These observations reduce to no specific value by reflexivity.
+
+The standalone [Makoto.V2](Makoto/V2.lean) module defines the vector carrier,
+list operations, and mathematical sets and maps from A1 §11. The rules 1
+prelude and its import closure stay unchanged. The native verifier does
+not invoke this module. These checks do not establish support for a new
+Saniwa profile or for translating map and set expressions in Ukehi.
+
+Run `lake build --wfail Makoto.V2 Makoto.Proof.Seq` from this directory.
+[ServicePrelude](audit/NativeProof/ServicePrelude.lean) compares the
+slice and splice helpers with the write-back model, proves that every
+duplicate-free listing gives the same cardinality, and checks insertion,
+removal and replacement. To replay just these proofs, run
+
+```sh
+mkdir -p .lake/build/lib/lean/audit/NativeProof
+for name in GuardedSplice ContiguousSplice ServicePrelude ServiceVector
+do
+    lake env lean -DwarningAsError=true -o ".lake/build/lib/lean/audit/NativeProof/$name.olean" "audit/NativeProof/$name.lean"
+    lake env leanchecker "audit.NativeProof.$name"
+done
+```
+
+The independent [well-formedness audit](audit/NativeProof/WellFormedDomain.lean)
+compares the predicates lifted from Ukehi with membership in the value
+domain. It covers all eleven machine integer types, both slice limits,
+vector capacities and elements, erased wrappers, and active enum payload
+fields. It assumes the resolved projections, discriminant tests and the
+result of `wide_slices(p)`. Recursive expansion failures and map or set
+rejections produce no domain to check.
+
+Run `bash audit/NativeProof/check.sh` with Python 3.10 or newer on the
+path to build the independent audit modules and run the negative controls.
+After that build, `python3 -B audit/NativeProof/well_formed_types.py --mutations`
+repeats just the source lift and its mutation tests.
+
 ## Replay base and termination
 
 The A2 replay base is the pinned kernel library and the private import closure of `MakotoPkg.Goals`. The generated goals import `MakotoPkg.Defs`. The generated definitions import exactly `Makoto.Prelude` and `Makoto.Proof.Termination`. The prelude fixes the meaning of the carriers and operations. The pinned termination module imports only the prelude. Its source contributes to the base digest, and its reachable helpers are subject to the replay screen.
@@ -135,6 +180,17 @@ The seven package fixtures cover 80 selected obligations for representative Core
 `tests/Encoding.lean` checks historical versions and guarded joins, early returns, nested `w0`/`w1` guards, typed binders, shadowed payloads, the historical binder of a joined ghost arm, shifts, unsigned division and successive mutable calls. It also checks a binder-free repeated assertion with a retained `True` hypothesis, a refinement subject `self0` and a parameterless assertion with an opened range binder. A counterexample at distinct indices checks that a cross-item binder collision is renamed to `z0`.
 
 The audit runs in a fresh process per fixture or wrapper. It collects dependencies through theorem bodies, checks the kernel's allowed set of `propext`, `Quot.sound` and `Classical.choice`, and checks the kinds and safety of reachable auxiliary declarations. Separate generated modules give the wrapper audit the actual base import graph. The package fixtures combine representative definitions and proofs in one module and their generated-style definitions are included in the auxiliary walk. Serialized A2 export and replay belong to Saniwa.
+
+## Parallel maps and scalar fallback
+
+The [caller audit](audit/parallel_guards.py) checks the initial loop index,
+the declarations and the slice bounds emitted by the compiler. The
+[shift audit](audit/parallel_shift_guards.py) compares Lean with compiled
+C at 8, 16, 32 and 64 bits. Controls change the caller, shift bound,
+argument order and mask. The [fallback audit](audit/parallel_scalar_fallback.py)
+checks the individual stores and fault outcomes for one and two input
+streams. Run `bash formal/lean/check.sh` from the repository root for
+these checks and the [lane and dispatch proofs](audit/parallel_lanes.py).
 
 ## Grouped CRC64 copies on ARM64
 

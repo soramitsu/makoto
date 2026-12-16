@@ -1,0 +1,39 @@
+import CarryExecution
+namespace NiuePay.A64
+open NiuePay.Batch
+set_option maxRecDepth 8192
+set_option maxHeartbeats 4000000
+variable (c : Context) (t : Totals)
+example : transfer c abi .enter128 = none := by rfl
+example : transfer c (carryHead t) .leave = none := by rfl
+example : transfer c (carryHead t) .enter128 = none := by rfl
+example : transfer c (carryHead t) (.adcsZero 28 21) = none := by rfl
+example : transfer c (carryHead t) (.csetHs 15) = none := by rfl
+example : load c (carryHead t) 31 128 = some (.input 7) := by rfl
+example : load c (carryHead t) 31 136 = none := by rfl
+example : store (carryHead t) 31 128 (.data 5) = none := by rfl
+example : resume c {carryHead t with stack := write (carryHead t).stack 0 (.data 4)} = none := by rfl
+example : resume c {carryHead t with stack := write (carryHead t).stack 120 (.saved 29)} = none := by rfl
+example : (do
+    let s ← transfer c (carryHead t) (.adds 27 20 14)
+    let s ← transfer c s (.adcsZero 28 21)
+    let s ← transfer c s (.csetHs 15)
+    return (s.x 27, s.x 28, s.x 15)) =
+      some (.word (t.sl + t.pl), .word (if t.pl.toNat + t.sl.toNat < 2^64 then t.sh else t.sh + 1),
+        .carryBit (t.sh.toNat + (if t.pl.toNat + t.sl.toNat < 2^64 then 0 else 1))) := by rfl
+example (a b : Result) : testBit (.carryBit (2^64-1)) 0 a b = a := by rfl
+example (a b : Result) : testBit (.carryBit (2^64)) 0 a b = b := by rfl
+example (a b : Result) : testBit (.carryBit 0) 1 a b = none := by rfl
+
+private def good : Lengths := ⟨1, 1, 1, 1, 1, 1, 1, 1⟩
+private def zero : Totals := ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
+private def maint : Row := ⟨0, 1, 0, 1, 0, 0, 0, 4⟩
+private def pay : Row := ⟨1, 1, 1, 0, 1, 1, 1, 11⟩
+deriving instance DecidableEq for Totals, Outcome, Exit
+private def disagrees (actual : Result) (expected : Exit Totals) : Bool :=
+  match actual with
+  | none => false
+  | some out => decide (out ≠ expected)
+
+@TESTS@
+end NiuePay.A64

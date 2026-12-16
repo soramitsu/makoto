@@ -1,0 +1,61 @@
+mod router;
+
+use router::GET;
+use router::POST;
+use router::request;
+use router::serve;
+
+/// Serves one request and returns its status (0 when the request cannot be allocated).
+fn status_of(method: u8, path: &[u8]) -> u16
+    uses io, alloc
+{
+    match request(method, &path) {
+        Ok(q) => {
+            let resp = serve(&q);
+            print_uint(resp.status as u64);
+            print_str(" ");
+            print_uint(resp.content_length as u64);
+            println();
+            resp.status
+        }
+        Err(_) => 0,
+    }
+}
+
+fn main() -> u8
+    uses io, alloc
+{
+    let a: u16 = status_of(GET, b"/health");
+    let b: u16 = status_of(GET, b"/teapot");
+    let c: u16 = status_of(GET, b"/missing");
+    let d: u16 = status_of(POST, b"/health");
+    if a == 200 && b == 418 && c == 404 && d == 404 { 0 } else { 1 }
+}
+
+#[test]
+fn unmatched_requests_get_404()
+    uses alloc
+{
+    match request(GET, b"/nowhere") {
+        Ok(q) => {
+            let resp = serve(&q);
+            assert resp.status == 404;
+        }
+        Err(_) => {}
+    }
+}
+
+#[test]
+fn every_response_is_well_formed()
+    uses alloc
+{
+    match request(GET, b"/teapot") {
+        Ok(q) => {
+            let resp = serve(&q);
+            assert 100 <= resp.status
+                && resp.status < 600
+                && resp.content_length == resp.body.len();
+        }
+        Err(_) => {}
+    }
+}

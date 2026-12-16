@@ -189,6 +189,45 @@ fn structures() -> Fixture {
     )
 }
 
+fn collection_views() -> Fixture {
+    let bytes = Carrier::List(Box::new(Carrier::Int));
+    let keys = Bv::new("keys");
+    let contents = Bv::new("contents");
+    let names = [
+        ("main", "view"),
+        ("string", "string::String::view"),
+        (
+            "collections",
+            "collections::HashMap<string::String,Vec<u8>>::view",
+        ),
+    ];
+    let observations = names
+        .into_iter()
+        .map(|(module, name)| {
+            let f = Term::SpecFn {
+                module: module.into(),
+                name: name.into(),
+            };
+            eq(f.clone(), f)
+        })
+        .collect();
+    (
+        "collection_views",
+        vec![
+            (keys.clone(), Carrier::Set(Box::new(bytes.clone()))),
+            (
+                contents.clone(),
+                Carrier::Map(Box::new(bytes.clone()), Box::new(bytes)),
+            ),
+        ],
+        observations,
+        and(
+            eq(keys.var(), keys.var()),
+            eq(contents.var(), contents.var()),
+        ),
+    )
+}
+
 fn operators() -> Fixture {
     let x = Bv::new("x");
     let y = Bv::new("y");
@@ -304,6 +343,7 @@ pub(super) fn export() {
         bindings(),
         patterns(),
         structures(),
+        collection_views(),
         operators(),
     ]
     .into_iter()

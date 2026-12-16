@@ -78,12 +78,14 @@ and produces an Ofuda.
 | `kamotsu prove --report <file>` | also write a proof report in the provisional format of ch. 07 §4.1 | yes |
 | `kamotsu proof-coverage [--report <file>]` | measure which obligations replay under the native profile and report open obligations without changing the lock | yes |
 | `kamotsu build` | verify the linked program and build with defensive runtime safety checks | yes |
-| `kamotsu build --release [--locked]` | verify the linked program, enforce release policy, build a reproducible artifact and write its Ofuda and evidence bundle. `--locked` preserves the lock and refuses an out-of-date lock | yes |
+| `kamotsu review [--write FILE]` | report the sealed specification and optionally export the exact signing payload to a new file | yes |
+| `… --expect-review DIGEST` | require this reviewed subject on single-package `review`, `check`, `build` or `verify` | yes |
+| `kamotsu build --release [--locked] [--policy FILE] [--reviews DIR]` | verify the linked program, enforce release policy, build a reproducible artifact and write its Ofuda and evidence bundle. `--locked` preserves the lock and refuses an out-of-date lock | yes |
 | `kamotsu run` | verify the linked program and execute it in the reference interpreter | yes |
 | `kamotsu test` | verify the linked program, then run `#[test]` functions and spec `example`s in the interpreter. `--coverage` exports executable line coverage. `--native` also compares back-end execution | yes |
 | `kamotsu fmt [--check]` | Misogi | yes |
 | `kamotsu lint` | Harae | yes |
-| `kamotsu verify <ofuda> <artifact> [--policy <file>] [--expect-source-lock DIGEST]` | independent re-verification (§6.3) | yes |
+| `kamotsu verify <ofuda> <artifact> [--policy <file>] [--reviews DIR] [--expect-source-lock DIGEST]` | independent re-verification (§6.3) | yes |
 | `kamotsu explain <obligation-id>` | claim in source terms and in the logic, facts, status, provenance | yes |
 | `kamotsu audit` | Komainu: capability use and assumption ledger | yes |
 | `kamotsu audit --index FILE [--expect-index DIGEST]` | also check every locked source for registry yanks and advisories | yes |
@@ -629,9 +631,11 @@ targets participate in ordinary compilation.
 OLD and NEW are local directories relative to the invocation directory. Both must
 freeze under §2.4 and independently pass the front end. Their root names must agree.
 Same-version edits are valid. `--subject NAME` compares the two pinned subgraphs rooted
-at NAME. CONTROL selects the default certificate directory. The comparison uses the
-installed `makoto-linear/3` replay profile independently of either package's proof
-profile preference. The command leaves both proof locks and source selections intact.
+at NAME. CONTROL selects the default certificate directory. Both sides must use the
+same Ukehi rule version or the result is `unknown`. Qualification, comparison and
+refutation use the installed native replay profile for that version, `makoto-linear/3`
+for Makoto 0.1 and `makoto-linear/4` for Makoto 0.2. The command leaves both proof
+locks and source selections intact.
 
 | Verdict | Required checks |
 | --- | --- |
@@ -660,7 +664,9 @@ For functions and lemmas, every old entry must still be admissible and every all
 new outcome on those entries must satisfy OLD's guarantees. Outcomes include the
 result and all final mutable referents. A changed public specification function must
 unfold to the same value even through private helpers. Changed observable type
-membership and old sealed observations have their own obligations. A hidden layout
+membership and old sealed observations have their own obligations. In 0.2 this
+includes dependencies through tuples and `Result` instances. Structural comparison
+checks variant payloads, including field names and types. A hidden layout
 with no established correspondence, a change between refinements of a shared base,
 a changed recursive definition, unsupported carrier transport, an exhausted proof
 or witness search, or a package requiring Lean may yield `unknown`. Failure of an
@@ -1388,7 +1394,7 @@ kernels = []                           # accepted kernel build digests; empty = 
 public_contracts_in_spec_files = true  # every pub exec fn is declared in a *.spec.mkt
 positive_examples = 1                  # minimum per public exec function
 negative_examples = 1                  # minimum per public exec function, unless exempt (ch. 02 §10.2)
-review_attestations = 0                # required signatures per interface digest; > 0 fails closed in 0.1
+review_attestations = 0                # distinct signatures over the complete specification
 reviewers = []                         # accepted reviewer public keys (verifier policy only)
 
 [capabilities]
@@ -1403,6 +1409,22 @@ value shown above. `kernels = []` means exactly the running toolchain's kernel, 
 verification enforces by comparing toolchain identities; a non-empty list additionally
 requires membership, and two lists compose by intersection (disjoint lists accept nothing).
 `reviewers` is meaningful only in a verifier policy and is an error in a package's own file.
+The release driver and independent verifier each require at least one review
+by default, including on locked rebuilds. Both need `--policy FILE` with trusted `ed25519:<64 lowercase hex digits>`
+keys and `--reviews DIR` containing the corresponding raw 64-byte signatures named
+`<hex>.sig`. The largest threshold across the closure, verifier and default applies. Each
+signature covers the [complete signed subject](../docs/specification-review.md#signed-subject)
+(ch. 02 §10.3). A missing quorum or invalid review gives O0915. A pin alone cannot
+satisfy the threshold. Compatibility rejects a decrease of an owner's threshold.
+A compatibility result addresses the source relation and carries no signed approval.
+
+The explicit `--unreviewed` local rehearsal is available only when all configured
+thresholds are zero and `--reviews` is absent. The driver reports the rehearsal,
+retains every other check, and records `reviewed: false` on success. No setting
+in the package, lock, environment or Ofuda can request this mode. Each command
+must opt in separately. Approved workspace builds resolve signatures relative
+to `--reviews DIR` in a subdirectory named by each member's 64-digit review
+digest. The verifier policy is common to the selected roots.
 
 <!-- milestone 8, package D: `[updates]` -->
 A package's own file may also hold `[updates] require_certified`. It is the update policy of
@@ -1482,7 +1504,7 @@ The structured preimages, each as canonical JSON:
 | source tree | the `sources.files` array of §6.2: `[{"digest", "path", "role"}, …]` sorted by path |
 | interface of a module | `{"edition", "spec": <source digest of its spec file>, "uses": [{"interface": <digest>, "module": <name>}, …]}`, `uses` ascending by module and without the module itself. Only a module with a spec file has an interface; a use of a module without one, and a cycle, are errors |
 | policy | the resolved policy record (§5) |
-| toolchain build | the toolchain's source inventory: `[[path, lower-case SHA-256], …]` sorted by path, over the workspace manifests and lock file, every crate's manifest, build script and sources, the tool-owned Lean sources, both Lake manifests and the embedded Lean distribution checksum; followed by `["rustc", <compiler version line>]`. Tests, documentation and generated output are excluded. The bootstrap compiler's own build is not byte-reproducible across hosts and profiles, so the bootstrap names its build by what it was built from; any change to a toolchain source is a different toolchain |
+| toolchain build | `[[path, lower-case SHA-256], …]` sorted by path, followed by `["rustc", <compiler version line>]`. The inventory covers the workspace manifests and lock file, every crate's manifest, build script and sources, the vendored mimalloc C sources and headers, the embedded `std/*.mkt` modules including `intrinsics.spec.mkt`, the tool-owned Lean sources, both Lake manifests and the embedded Lean distribution checksum. Tests, documentation and generated output are excluded. The bootstrap names its build by these inputs because compiler binaries can vary across hosts and profiles. Any change to a toolchain source identifies a different toolchain |
 | proof library | `[[path, <source digest>], …]` sorted by path over the proof library's sources; checked at run time to be the sources of the library the producer actually imports |
 | kernel build, base | appendix A1 §9 (the base's `support` member lists the termination-support module with its source digest) |
 | goal, definitions, prelude | appendix A1 §9 |
@@ -1854,6 +1876,17 @@ result. Inlining is limited to four projected call sites and 32,768 estimated
 Core statements per producer, including its scalar callees. Full-array callers
 and public exports retain the ordinary calling convention.
 
+For programs using only 0.1 Core constructs, release C can also inline a
+record update called at one production site inside a loop body. The first
+argument must borrow a whole local record mutably. The other runtime
+arguments are one or more scalar values, and the result must be scalar.
+The helper and its callees must have bodies, be free of effects and contain
+no recursion or loops. The emitter limits expansion to 512 estimated Core
+operations per call and twelve Core call sites, including calls from tests.
+It counts sites before splitting guarded loops. The hint applies only to
+the private C function. Checked builds and public entry points keep their
+existing signatures.
+
 For the SHA-256 compression transition in `makoto-sha2` revision `234a3df9`, the
 release C emitter recognizes the executable bodies of both the block function and
 its rotate helper, including the round constants, message schedule and feedforward.
@@ -2008,8 +2041,12 @@ back-end conformance tests.
 - `#[test] fn name() { … }` marks a parameterless exec function as a test.
 - Each spec `example` is run: each reference argument is initialized in separate harness
   storage from the supplied value, the function is executed, and its actual outcome —
-  result and all final `&mut` referents — is checked against the contract. (The actual
-  outcome may differ from an admitted example's outcome when the contract permits several.)
+  result and all final `&mut` referents — is checked against the contract.
+  The report labels each contract observation `admits` or `forbids`, including examples
+  written with `==` or `!=`. The interpreter reports when the actual outcome differs
+  from an admitted one, showing the first difference on a normal return. A different
+  outcome that satisfies the contract still passes. For exact observations, use an
+  assertion in a `#[test]` (ch. 02 §10.2).
 - `kamotsu test --coverage` records executable statement start lines reached by the
   interpreter in the root package and writes LCOV to `target/coverage/lcov.info`.
   `--coverage-report FILE` chooses the output path. Both forms include uncalled
@@ -2078,3 +2115,312 @@ each with `schema` and a `kind` — `status`, `diagnostic`, `text`, `check`, `ob
 A `test` or `example` record names the item, the mode (`interpreter` or `native`) and whether
 it passed, for both modes alike. The schema, like the proof-report and AI-request shapes
 (`makoto.proof_report.v0`, `makoto.ai_request.v0`), is provisional.
+
+## 11. Toolchain changes for the services profile [0.2]
+
+This section amends §1 to §10 for 0.2 (ch. 09). Where it is silent, the 0.1 text applies.
+
+### 11.1 Manifest
+
+- `toolchain.makoto = "0.2.0"`. `proof_profile` accepts `makoto-linear/4` and `saniwa/0.2`.
+  `kamotsu new` writes `makoto-linear/4`. Requesting a 0.1 profile from a 0.2 toolchain is
+  refused (`O0920`). A 0.1 Ofuda is rebuilt with the 0.1 toolchain (D-193).
+- `[capabilities]` accepts `io alloc fs net time rand env thread`, each `true` or `false`.
+  `ffi` and `hw` stay refused with `capability `X` is not supported in 0.2`.
+- New optional table:
+
+  ```toml
+  [runtime]                   # binary packages with `thread` or a host effect only
+  workers = 0                 # `thread` only: worker threads; 0 = online CPUs at start-up
+  task_stack_kib = 256        # `thread` only: reservation per task, 64..=8192, plus a guard page
+  max_handles = 65536         # open host handles, 128..=16777216; exhaustion returns -EMFILE
+  ```
+
+  `[runtime]` is part of the build: it is in the plan and the Ofuda (§11.5), and changing
+  it changes the artifact. It is an error in a library, in a package with neither `thread`
+  nor a host effect, and `workers` or `task_stack_kib` without `thread`. The 0.1 table of
+  128 handles becomes this bound. Handles are `(generation << 24) | slot`, never repeat
+  within a process, and are checked on every call (ch. 04 §9.12).
+
+### 11.2 Policy
+
+- `[capabilities] allow` accepts the eight effect names. The strict built-in policy keeps
+  `allow = ["io"]`. A service therefore verifies only under a verifier policy that allows
+  the effects it uses. This is deliberate: capability growth is the verifier's decision.
+- New key `[policy] allow_partial = false` (strict default). When it is `false`, any
+  reachable partial function refuses the evaluation. Composition: `false` wins (mandatory
+  Booleans are or-ed as "deny").
+- **Example minima for generic functions.** The minima of §5 (one proved positive and one
+  proved negative example per public exec function) are met for a generic function by
+  examples at any of its instances. An impl's methods meet them per impl. `std` meets the
+  minima for every public function, so a consumer is never refused (`O0913`, `O0914`)
+  because of `std`.
+- `[verification] concurrency_safety = "required"` in 0.2 means: every spawned task's
+  functions satisfy G-Core under every interleaving the runtime permits; data-race
+  freedom follows from the type rules (D-187); mutex deadlock freedom follows by
+  construction (D-188). Deadlock freedom of channels, joins and parking, and liveness, are
+  not claimed and are not satisfiable requirements in 0.2. A policy key demanding them
+  does not exist.
+
+### 11.3 Commands
+
+| Command | Meaning |
+| --- | --- |
+| `kamotsu run/test … --sched-seed S` | the interpreter's task scheduler seed (D-197); default 0 |
+| `kamotsu run/test … --alloc-fail-at N` / `--alloc-fail-seed S` | make allocation `N` fail (counting from 1), or fail allocations pseudo-randomly from seed `S`. The two options exclude each other |
+| `kamotsu run/test … --world FILE` | JSON world for `time`, `rand` and `env` in the interpreter and in native test comparisons: `{"env": {...}, "args": [...], "steady_ms": [...], "unix_ms": [...], "random_hex": "..."}`. Exhausted sequences make the run `inconclusive` |
+| `kamotsu test --native --sanitize` | also build the checked native tests with AddressSanitizer and ThreadSanitizer as separate builds (development only; never a release) |
+| `makotoc emit-rust PACKAGE` | emit a Rust binding crate for the `emit-c --library` interface (§11.9) |
+
+Each interpreter test starts from the specified world. Clocks contain nonnegative
+millisecond values through `i64::MAX` and `random_hex` uses lowercase byte pairs.
+An exhausted world or Core conformance error returns status 3 and stops comparison.
+With `kamotsu test --native --world FILE`, each checked native case starts
+with the same data and fresh cursors as its interpreter run. Wall clock
+milliseconds and seconds share one sequence. An invalid random-byte request
+leaves the cursor unchanged. A native over-read fails the comparison.
+The native scheduler still controls task order. For a supplied world,
+the scheduler clock starts at zero and advances to the latest steady
+reading or expired deadline. Successful relative sleeps advance time
+from their start. A repeated deadline expires immediately. A permit or
+cancellation does not advance the clock. An unbounded park stays unbounded. The test inputs have no effect on proofs, normal
+native runs or release artifacts.
+
+The JSON records for `run`, tests and executed examples include `allocations` and
+`tasks_spawned`.
+
+Sanitizer qualification currently requires Xcode on Apple ARM64. The compiler runs
+the checked native suite and two separately instrumented builds. A skipped case,
+an empty suite or an unexpected runtime diagnostic fails qualification. A
+`test-native` approval omits the sanitizer libraries, so `--sanitize` cannot be
+combined with `--expect-plan`. Sanitizer results cover the executions tested.
+
+`makotoc emit-c --library` refuses to export a generic or partial function, a function with
+an effect other than `io` and `alloc`, or a function with a heap-typed parameter (`C0722`,
+§11.9).
+
+### 11.4 Kamotsu pipeline
+
+The pipeline of §1 is unchanged in shape. After resolution, the front end monomorphises,
+converts closures and function values, elaborates drops and lowers to Core (D-165). The
+`std` library is source carried by the toolchain. Kamotsu selects one set of
+modules across the 0.2 source graph. Qualified `std::` paths select modules,
+including their specification companions and transitive standard-library uses.
+Comments and literals do not select modules. The selected source is linked once
+as a dependency named `std` and verified with the program (D-166). Unused modules
+add no proof obligations or host capabilities. The digest of the complete carried
+library and the digest of `std::intrinsics` are part of the toolchain identity (§11.5). Komainu
+reports the eight effects for the granted, used and reachable sets.
+
+### 11.5 Ofuda additions
+
+A certificate produced by a 0.2 toolchain has these additional normative fields. A 0.1
+reader refuses them as unknown fields, which is the intended outcome.
+
+```jsonc
+{
+  "toolchain": { …, "makoto": "0.2.0", "ukehi_rules": 2, "saniwa_profile": "saniwa/0.2",
+                 "std": "sha256:…", "intrinsic_contracts": "sha256:…" },
+  "capabilities": { "granted": ["alloc", "net", "thread", "time"], "used": […], "reachable": […] },
+  "intrinsics": [ { "name": "os_recv", "contract": "sha256:…" },
+                  { "name": "vec_try_reserve<u8>", "contract": "sha256:…" } ],
+  "partial": ["main::main", "main::serve_connection"],
+  "runtime": { "workers": 0, "task_stack_kib": 256,
+               "components": [ { "id": "host-runtime/2", "digest": "sha256:…" },
+                               { "id": "scheduler/1", "digest": "sha256:…" },
+                               { "id": "context-switch-arm64/1", "digest": "sha256:…" },
+                               { "id": "openssl", "digest": "sha256:…" },
+                               { "id": "allocator", "digest": "sha256:…" } ] }
+}
+```
+
+- `intrinsics` lists every intrinsic record reachable from the entry point (for a library,
+  from its public functions), in name order. `contract` is the digest of kind
+  `intrinsic_contract` over the canonical Core of the record's clauses.
+- `partial` lists every reachable partial function, in production order.
+- `runtime` is present for a binary package with a host effect or `thread`, and absent
+  otherwise. `components` lists the measured runtime inputs of the recipe that the
+  artifact links, in id order. A verifier recomputes them from its own recipe and compares.
+- Vocabulary additions: obligation classes `variant`, `disjoint`, `impl_contract`;
+  capability names; the environment list is unchanged. `E-STACK` covers task stacks, and
+  `E-OS` covers an OS that ends the process for memory pressure.
+- **Wording.** A 0.2 artifact is reported as checked against its specification at stage
+  S0, with the trusted base named. That base includes the monomorphiser, closure
+  conversion, drop elaboration, the intrinsic contracts and the runtime components listed
+  in the certificate (D-164). A partial entry point is reported as "partially correct:
+  termination not proved".
+
+### 11.6 Back end and runtime
+
+**Current release support.** On Apple ARM64 the verifier selects
+`cc-macos-arm64/2` for a 0.2 program requiring the embedded host or task runtime.
+The recipe binds the underlying tool measurements, runtime units, headers, compile
+and link arguments and the additional permitted imports from libSystem. A program
+without those runtime requirements continues to use the original recipe. Runtime
+releases that need external TLS or cryptographic archives are refused. The two Linux
+services recipes below remain design targets.
+
+Restricted C11 (§7.1) gains: unions (in enum layouts only), `_Atomic` integer types with
+`memory_order_seq_cst` (in `Atomic` and `Shared` reference counts only), `unsigned
+__int128` and `__int128` with `__builtin_{add,sub,mul}_overflow` on recipes whose compiler
+identity provides them, and `restrict` on exclusive reference parameters (justified by the
+loan rules). Layout, all trusted (ch. 00 §4):
+
+| Core | C |
+| --- | --- |
+| `u128`, `i128` | `unsigned __int128`, `__int128`; refused on recipes without them (`C0720`) |
+| enum with payloads | `struct { uint32_t tag; union { struct {…} v0; … } u; }`; payload-free enums keep the 0.1 layout; `Option<Box<T>>` and `Option<Shared<T>>` use a null pointer for `None` |
+| `Box<T>` | `T *` |
+| `Vec<T>` | `struct { T *ptr; uint64_t len; uint64_t cap; }` |
+| `Shared<T>` | pointer to `struct { _Atomic uint64_t rc; T value; }` |
+| `Mutex<T>` | `struct { makoto_lock lock; T value; }`, inline |
+| `Atomic<T>` | `_Atomic` of `T`'s integer carrier |
+| `Task<T>` | runtime handle `uint64_t` |
+| function-type enum | the enum layout; dispatch is a `switch` |
+
+- **Drop glue.** One `static` drop function per affine type with heap storage, called at
+  each Core `Drop` and inside intrinsics that discard values. It releases recursively.
+  Shared reference counts are decremented with `seq_cst`, and the payload is released at
+  zero.
+- **Checks.** Checked builds keep `VariantCheck` (status 106) and `RangeCheck` (status
+  101) guards. Release builds erase them after proof replay, like bounds checks.
+- **Instances.** Every monomorphised function is an ordinary `static` C function with an
+  index-based internal name. Generic code costs nothing at run time beyond its instances.
+- **Spawn and WithLock.** `Spawn` boxes the moved arguments in one allocation and calls
+  `makoto_rt_spawn(entry, block)`. `WithLock` is `lock; call; unlock`. A lock body cannot
+  block (D-188), so the runtime lock is a short spin followed by an OS wait
+  (`os_unfair_lock` on macOS, a futex on Linux).
+- **Runtime.** The host runtime is toolchain source measured by the recipe:
+  `host_io.c` (0.1), `host_net.c` (sockets, TLS client with mTLS and ALPN, handle table
+  with generation tags), `rt_sched.c` (worker threads, per-worker run queues, timer heaps,
+  kqueue or epoll reactor, park and unpark, cancellation, task stacks reserved with
+  `mmap` and a guard page) and `rt_switch_{arm64,x86_64}.S` (the context switch, about
+  60 instructions each). OpenSSL and blst are linked statically as in 0.1. Tasks do not
+  migrate between workers in 0.2. A listener accepts on each worker with
+  `SO_REUSEPORT` where available.
+- **Recipes.** `cc-macos-arm64/2` (kqueue), `cc-linux-x86_64-musl/2` and
+  `cc-linux-arm64-musl/2` (epoll, static, mimalloc pinned by digest, D-185). Windows
+  recipes refuse programs with host effects or `thread` (`C0721`). The runtime import
+  allowlists gain the socket, polling, `mmap`/`mprotect`, futex or `os_unfair_lock`, and
+  `pthread` symbols the runtime uses. Nothing else is allowed.
+- **Performance rules.** No garbage collector and no reference counting except
+  `Shared`. Monomorphised containers. Proved checks erased in release. `restrict` from
+  loans. Bulk byte operations and recognised kernels (§7.3) apply to `Vec` and slice
+  places alike. A request handler in makoto-actix-web parses in place over an owned buffer
+  using index spans, so no copy is made for references the language cannot store.
+
+### 11.7 Diagnostic code ranges
+
+| Codes | Meaning |
+| --- | --- |
+| `E0230`–`E0249` | syntax: constructs outside the 0.2 profile, one code per feature (`not supported in 0.2: …`). The 0.1 codes `E0201`–`E0229` stay reserved with their 0.1 meaning and are still issued by a 0.2 front end for features ch. 09 §1 keeps excluded |
+| `E0410`–`E0449` | generics, traits, impls, coherence, instantiation (`E0419`: polymorphic recursion or depth > 64) |
+| `E0520`–`E0559` | patterns, payload enums, tuples, methods, closures, `?`, function-type coercion |
+| `E0660`–`E0679` | path-disjoint loans, in-place bindings, linear values (`E0665`), drops, closure captures |
+| `E0702`–`E0715` | lock body effects (`E0702`), spawn of a borrowing closure (`E0703`), intrinsic effects |
+| `E0737`–`E0745` | `loop`/`break`/`continue`, partial calls (`E0738`), cycles through function values |
+| `E0820`–`E0849` | 0.2 exclusions found by the front end (`not supported in 0.2: …`) |
+| `E0920`–`E0939` | ill-formed 0.2 Core: internal compiler errors (ch. 03 §6.3) |
+| `U0007` | Ukehi: an intrinsic record without a contract (replaces, under rules version 2, the whole-program `U0006`) |
+| `U0008` | Ukehi: a host intrinsic contract outside the permitted shapes H1–H6 (ch. 04 §9.12) |
+| `W0921` | Kamotsu: one generic item has more than 32 instances in a program (a warning about proof time only) |
+| `C0720`–`C0729` | back end: 128-bit integers unsupported by the recipe, host effects on a target without a host runtime, refused exports |
+| `O0920`–`O0939` | manifest, policy and Ofuda fields of 0.2 |
+
+### 11.8 Interpreter
+
+§8 extends as follows. Values gain unbounded-width integers (128-bit at least), payload
+enums, `Vec` with capacity, `Box`, `Shared`, mutex and atomic cells, tasks and function-type
+enums. The interpreter executes `Drop` and checks linearity at `Return` as a conformance
+check. It runs tasks on one OS thread, switching only at blocking intrinsics, `task_yield`,
+`task_park`, `task_join` and `WithLock` boundaries, in an order fixed by `--sched-seed`. It
+implements the allocation oracle (success unless injected), the world file, and every
+heap and synchronisation intrinsic. It refuses `fs` and `net` (D-197), and it reports a
+deadlock (no runnable task while the entry task is blocked) as `inconclusive`, never as a
+fault.
+
+For `vec_try_reserve(v, n)` the interpreter uses the 64-bit process
+layout of the element type, including padding. Let `limit` be 2^62
+bytes divided by the element size, rounded down. An existing capacity
+that covers `len + n` needs no allocation. Overflow of the sum or a
+growth request above `limit` returns `false` without consulting the
+allocation oracle. Otherwise growth consumes one answer. On success
+the new capacity is twice the old capacity if that covers the request
+and stays within `limit`, or exactly `len + n` otherwise. Failure
+leaves the vector and its capacity unchanged. A native allocator may
+refuse a request within the limit.
+
+### 11.9 C and Rust export
+
+`makotoc emit-c --library`, `--header` and `--library-json` (§3.1) are the sanctioned
+incremental route for calling proved kernels from existing native programs (D-192, D-201).
+
+- **Compatibility.** The 0.1 interface is kept. Public symbols stay
+  `makoto_<package component>_<module length><module>_<function>`, aggregate types stay
+  in the per-package `makoto_<package component>_` namespace, and parameter conventions are
+  unchanged: value, pointer for `&mut`, const pointer for `&`, slices through a
+  `{ data, len }` descriptor. For a package whose exported signatures use only 0.1 types and
+  whose functions have effects ⊆ {`io`}, the 0.2 header is byte-identical to the 0.1
+  header, and the emitted functions have the same ABI. Kernels exported today keep
+  working unchanged (fixture X-1, ch. 09 §7).
+- **What 0.2 exports.** Public, monomorphic, total functions whose effects are ⊆ {`io`,
+  `alloc`}. A generic kernel is exported through a monomorphic public wrapper. Parameters
+  may be 0.1 types, `u128`/`i128`, tuples, and payload enums and structs of these, all by
+  value or by loan, and slices. Results may additionally own heap values (`Vec`, `String`,
+  `Box`, and enums and structs containing them). Heap-typed parameters are refused,
+  because a foreign caller cannot build a Makoto heap value with the right allocator and
+  invariants. Inputs arrive as slices.
+- **New layouts in the header.** The layouts of §11.6, named in the same namespace:
+  `makoto_<pkg>_vec_<T>`, `makoto_<pkg>_box_<T>`, `makoto_<pkg>_e<k>` for payload enums
+  (tag and union), and `unsigned __int128` / `__int128`, which match Rust's `u128` and
+  `i128` on the three host targets from rustc 1.77.
+- **Releasing results.** For each heap-owning type in an exported result, the header
+  declares `void makoto_<pkg>_drop_<T>(makoto_<pkg>_<T> *)`. These names cannot collide
+  with function symbols, which have a digit after the package component, or with type
+  names, none of which begins with `drop_`. In library mode, the heap intrinsics call the
+  embedding process's C `malloc`, `realloc` and `free`, through `static` functions in the
+  emitted unit. The drop functions are the only correct way to release a result.
+- **Not exported in 0.2.** `fs`, `net`, `time`, `rand`, `env` and `thread` need the Makoto host
+  runtime (handle table, scheduler), which the embedding process does not run. Partial
+  functions carry no termination claim. These stay with the certified ABI of 0.3.
+
+`makotoc emit-rust PACKAGE` emits a crate with `extern "C"` declarations, `#[repr(C)]` mirrors
+of the header's types, and safe wrappers. The wrappers take `&[T]` and `&mut [T]`, so the
+Rust borrow checker establishes the separation the C interface requires. They convert
+result enums to Rust enums and own returned heap values through the drop functions. The
+crate's documentation states the claim: G-Core for each kernel under its `requires`, which
+the Rust caller must establish and nothing checks, at stage S0 with the C toolchain
+trusted. It is **not** a certified ABI (0.3). Hand-written bindings against the header, as
+used today, remain valid.
+
+### 11.10 Proof economy for instances and `std`
+
+Generic code multiplies obligations: every instance is verified (D-166), `std` is verified
+with every program, and trait laws and heap views add goals. None of the following changes
+what is proved. Every goal of every instance is regenerated by Ukehi and its evidence
+replayed in every build. These are producer and cache rules, and are not trusted (D-202).
+
+- **Goal-local witness keys.** The native witness store key becomes
+  `makoto.witness-key.v2`: the toolchain, the profile and portfolio, and the digest of the
+  goal's canonical statement together with the canonical definitions it references
+  transitively (spec functions, datatypes, lemma statements). The program base digest and
+  the obligation identity leave the key (they are in `v1`). The same goal in two programs,
+  in two instances, or before and after an unrelated edit therefore shares one witness. A
+  stale or colliding entry costs a search, never a verdict, because replay against the
+  regenerated goal decides every hit. The native search MUST be a function of the key's
+  inputs, so a stored witness is byte-identical to a fresh one. A test compares cold and
+  warm release evidence for the acceptance packages.
+- **Seeded store.** The toolchain carries witnesses for the `std` instances its own test
+  package uses (`u8` to `u128`, `i64`, `usize`, `String`, `Vec<u8>`). It installs them into
+  the witness store on first use. They are data and are replayed like any witness.
+- **Sibling replay.** For an instance goal with no stored witness, the producer first tries
+  the witnesses of the same generic item, site and class at other instances, then searches.
+- **Scripts per generic item.** A `saniwa` proof script whose key names the generic item
+  with `<*>` in place of the type arguments (`sorted::insertion_sort<*>#s4.overflow.1`)
+  applies to every instance. Each application is checked separately.
+- **Reporting.** `kamotsu proof-coverage` groups instance obligations by generic item, with
+  instance count, searches, replays and time. `W0921` warns when one item has more than 32
+  instances in a program.
+- **Budget gate.** Ch. 09 §7 records cold and warm proof times for the acceptance packages.
+  After an edit to one function, a warm check searches only the goals whose closure
+  changed.

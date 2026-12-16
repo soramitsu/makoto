@@ -64,7 +64,9 @@ structure Checked (l : Loop S) (start : S) where
 
 def exitFacts (l : Loop S) (out : S) := ∃ s, Holds (l.invariants s) ∧ l.head s = some (!exitFalse, out)
 
-/-- Checked entry, preserved clauses and the emitted decrease imply that
+/-- The total loop fragment has an ordinary back edge and no explicit breaks.
+Partial functions do not supply the rank premise. The separate break exit join
+is outside this model. Checked entry, preserved clauses and the emitted decrease imply that
 the loop finishes. A normal successor satisfies the generated exit facts.
 No fixed bound on the number of iterations or clauses is required. -/
 theorem terminates (l : Loop S) (start : S) (valid : Checked l start) :

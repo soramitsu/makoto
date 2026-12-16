@@ -1,0 +1,31 @@
+fn add_wide(x: Wide, v: u64) -> Option<Wide>
+    ensures match result {
+        Some(r) => wv(r) == wv(x) + v as int && r.hi as int <= x.hi as int + 1
+            && r.hi as int == x.hi as int + (if x.lo as int + v as int > u64::MAX { 1 } else { 0 })
+            && r.lo as int == x.lo as int + v as int - (if x.lo as int + v as int > u64::MAX { 18446744073709551616 } else { 0 }),
+        None => x.hi == u64::MAX && x.lo as int + v as int > u64::MAX,
+    }
+{
+    let h = x.hi;
+    let l = x.lo;
+    assert wv(x) == h as int * 18446744073709551616 + l as int;
+    // Two low words sum to at most 2 * (2^64 - 1). Their quotient
+    // by 2^64 is a single bit, exactly the carry detected by nl < l.
+    assert l as int + v as int <= 36893488147419103230;
+    assert (l as int + v as int) / 18446744073709551616 <= 1;
+    assert (l as int + v as int) / 18446744073709551616 >= 0;
+    let nl = l +% v;
+    let c: u64 = if nl < l { 1 } else { 0 };
+    assert (l as int + v as int) / 18446744073709551616 == c as int;
+    assert nl as int + c as int * 18446744073709551616 == l as int + v as int;
+    assert c as int <= 1;
+    // A wrapped high limb refuses the whole update before any commit.
+    let nh = h +% c;
+    if nh < h {
+        return None;
+    }
+    assert nh as int == h as int + c as int;
+    let r = Wide { hi: nh, lo: nl };
+    assert wv(r) == wv(x) + v as int;
+    Some(r)
+}

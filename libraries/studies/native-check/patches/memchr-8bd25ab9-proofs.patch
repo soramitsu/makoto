@@ -1,0 +1,264 @@
+diff --git a/README.md b/README.md
+index 00b72731e293938d7928fede9dd53f0026767835..99381afcd560f5fc8196047b5c7d6a953d6fcbe9 100644
+--- a/README.md
++++ b/README.md
+@@ -11,7 +11,11 @@ length. Reverse search keeps the last match, including overlaps. Empty needles
+ match at the start or end respectively. Iterator APIs, reusable compiled
+ finders, vector acceleration and release proofs remain open.
+
+-Run these commands from the package directory.
++The byte searches' contracts state the first or last match and that no
++earlier or later byte matches. `find` and `rfind` state the empty and
++oversized needle results, that a match lies inside the haystack and that
++scratch words past the needle are untouched; that the offset is a match is
++checked by the comparison below. Run these commands from the package directory.
+
+ ```sh
+ kamotsu test --native
+diff --git a/conformance/src/main.mkt b/conformance/src/main.mkt
+index 17d380f394d69a49ce70a01a91d2c0fcaed5b23f..02781e14dd80b0a7cf29bf49e8d8762077e64e5e 100644
+--- a/conformance/src/main.mkt
++++ b/conformance/src/main.mkt
+@@ -2,7 +2,8 @@ fn position(value: Option<usize>)
+     uses io
+ {
+     match value {
+-        Some(n) => print_uint((n + 1) as u64),
++        // An offset is below the haystack length, so adding one never wraps.
++        Some(n) => print_uint((n as u64) +% 1),
+         None => print_uint(0),
+     }
+ }
+diff --git a/src/memchr.mkt b/src/memchr.mkt
+index a1787669efaf88a1efff38765dc9090f4be77809..b14064c2583aed83971e7fb4582d7479c4a15aed 100644
+--- a/src/memchr.mkt
++++ b/src/memchr.mkt
+@@ -1,7 +1,21 @@
+-fn scan(data: &[u8], a: u8, b: u8, c: u8, reverse: bool) -> Option<usize> {
++fn scan(data: &[u8], a: u8, b: u8, c: u8, reverse: bool) -> Option<usize>
++    ensures match result {
++        Some(i) => i < data.len()
++            && (data[i] == a || data[i] == b || data[i] == c)
++            && (!reverse ==> forall |j in 0..i| !(data[j] == a || data[j] == b || data[j] == c))
++            && (reverse
++                ==> forall |j in i + 1..data.len()|
++                    !(data[j] == a || data[j] == b || data[j] == c)),
++        None => forall |j in 0..data.len()| !(data[j] == a || data[j] == b || data[j] == c),
++    }
++{
+     let mut i: usize = 0;
+     while i < data.len()
+         invariant i <= data.len()
++        invariant !reverse ==> forall |j in 0..i| !(data[j] == a || data[j] == b || data[j] == c)
++        invariant reverse
++            ==> forall |j in data.len() - i..data.len()|
++                !(data[j] == a || data[j] == b || data[j] == c)
+         decreases data.len() - i
+     {
+         let at = if reverse { data.len() - 1 - i } else { i };
+@@ -42,6 +56,8 @@ pub fn memrchr3(a: u8, b: u8, c: u8, data: &[u8]) -> Option<usize> {
+ // prefix that is also a suffix of the needle through that position.
+ fn advance(needle: &[u8], table: &[usize], matched: usize, byte: u8) -> usize
+     requires matched < needle.len() && needle.len() <= table.len()
++    requires forall |k in 0..matched| table[k] <= k
++    ensures result <= matched + 1
+ {
+     let mut n = matched;
+     while n > 0 && needle[n] != byte
+@@ -57,6 +73,17 @@ fn advance(needle: &[u8], table: &[usize], matched: usize, byte: u8) -> usize
+
+ fn search(data: &[u8], needle: &[u8], table: &mut [usize], last: bool) -> Option<usize>
+     requires needle.len() <= table.len()
++    ensures forall |k in needle.len()..table.len()| table[k] == old(table)[k]
++    ensures needle.len() == 0
++        ==> match result {
++            Some(i) => i == (if last { data.len() } else { 0 }),
++            None => false,
++        }
++    ensures needle.len() > data.len() ==> result == None
++    ensures match result {
++        Some(i) => i + needle.len() <= data.len(),
++        None => true,
++    }
+ {
+     if needle.len() == 0 {
+         return Some(if last { data.len() } else { 0 });
+@@ -67,9 +94,12 @@ fn search(data: &[u8], needle: &[u8], table: &mut [usize], last: bool) -> Option
+     table[0] = 0;
+     let mut i: usize = 1;
+     while i < needle.len()
+-        invariant 1 <= i <= needle.len()
++        invariant 1 <= i <= needle.len() && needle.len() <= table.len()
++        invariant forall |k in 0..i| table[k] <= k
++        invariant forall |k in needle.len()..table.len()| table[k] == old(table)[k]
+         decreases needle.len() - i
+     {
++        assert table[i - 1] < i;
+         let n = advance(&needle, &table, table[i - 1], needle[i]);
+         table[i] = n;
+         i += 1;
+@@ -78,7 +108,14 @@ fn search(data: &[u8], needle: &[u8], table: &mut [usize], last: bool) -> Option
+     let mut matched: usize = 0;
+     i = 0;
+     while i < data.len()
+-        invariant i <= data.len()
++        invariant i <= data.len() && 0 < needle.len() <= data.len() && needle.len() <= table.len()
++        invariant forall |k in 0..needle.len()| table[k] <= k
++        invariant forall |k in needle.len()..table.len()| table[k] == old(table)[k]
++        invariant matched < needle.len() && matched <= i
++        invariant match found {
++            Some(at) => at + needle.len() <= i,
++            None => true,
++        }
+         decreases data.len() - i
+     {
+         matched = advance(&needle, &table, matched, data[i]);
+@@ -111,10 +148,15 @@ fn byte_positions() {
+     let d = memrchr2(0, 0, &data);
+     let e = memchr3(2, 1, 255, &data);
+     let f = memrchr3(7, 8, 9, &data);
++    // The positions of a to f are proved examples in memchr.spec.mkt, which
++    // kamotsu test also runs, and conformance/ compares every byte with Rust.
++}
++
++#[test]
++fn empty_haystack() {
+     let empty = b"";
+     let g = memrchr(0, &empty);
+-    assert a == Some(1) && b == Some(4) && c == Some(3) && d == Some(5);
+-    assert e == Some(1) && f == None && g == None;
++    assert g == None;
+ }
+
+ #[test]
+@@ -132,6 +174,7 @@ fn overlapping_and_empty() {
+     let e = find(&data, &empty, &mut table);
+     let f = rfind(&data, &empty, &mut table);
+     let g = rfind(&empty, &suffix, &mut table);
+-    assert a == Some(0) && b == Some(4) && c == Some(4) && d == None;
++    // a to d are proved examples in memchr.spec.mkt, which kamotsu test also
++    // runs; the rest follows from the contracts.
+     assert e == Some(0) && f == Some(11) && g == None && table[7] == 99;
+ }
+diff --git a/src/memchr.spec.mkt b/src/memchr.spec.mkt
+index 3955b3fb75318d163c436ef874b349e9daa3807d..9b384d7c9d18da77bd23572c198bcef96b141bd4 100644
+--- a/src/memchr.spec.mkt
++++ b/src/memchr.spec.mkt
+@@ -1,25 +1,109 @@
+ /// Return the first byte offset matching any supplied byte.
+-pub fn memchr(a: u8, data: &[u8]) -> Option<usize>;
++pub fn memchr(a: u8, data: &[u8]) -> Option<usize>
++    ensures match result {
++        Some(i) => i < data.len() && (data[i] == a) && forall |j in 0..i| !(data[j] == a),
++        None => forall |j in 0..data.len()| !(data[j] == a),
++    };
+
+ /// Return the first byte offset matching any supplied byte.
+-pub fn memchr2(a: u8, b: u8, data: &[u8]) -> Option<usize>;
++pub fn memchr2(a: u8, b: u8, data: &[u8]) -> Option<usize>
++    ensures match result {
++        Some(i) => i < data.len()
++            && (data[i] == a || data[i] == b)
++            && forall |j in 0..i| !(data[j] == a || data[j] == b),
++        None => forall |j in 0..data.len()| !(data[j] == a || data[j] == b),
++    };
+
+ /// Return the first byte offset matching any supplied byte.
+-pub fn memchr3(a: u8, b: u8, c: u8, data: &[u8]) -> Option<usize>;
++pub fn memchr3(a: u8, b: u8, c: u8, data: &[u8]) -> Option<usize>
++    ensures match result {
++        Some(i) => i < data.len()
++            && (data[i] == a || data[i] == b || data[i] == c)
++            && forall |j in 0..i| !(data[j] == a || data[j] == b || data[j] == c),
++        None => forall |j in 0..data.len()| !(data[j] == a || data[j] == b || data[j] == c),
++    };
+
+ /// Return the last byte offset matching any supplied byte.
+-pub fn memrchr(a: u8, data: &[u8]) -> Option<usize>;
++pub fn memrchr(a: u8, data: &[u8]) -> Option<usize>
++    ensures match result {
++        Some(i) => i < data.len()
++            && (data[i] == a)
++            && forall |j in i + 1..data.len()| !(data[j] == a),
++        None => forall |j in 0..data.len()| !(data[j] == a),
++    };
+
+ /// Return the last byte offset matching any supplied byte.
+-pub fn memrchr2(a: u8, b: u8, data: &[u8]) -> Option<usize>;
++pub fn memrchr2(a: u8, b: u8, data: &[u8]) -> Option<usize>
++    ensures match result {
++        Some(i) => i < data.len()
++            && (data[i] == a || data[i] == b)
++            && forall |j in i + 1..data.len()| !(data[j] == a || data[j] == b),
++        None => forall |j in 0..data.len()| !(data[j] == a || data[j] == b),
++    };
+
+ /// Return the last byte offset matching any supplied byte.
+-pub fn memrchr3(a: u8, b: u8, c: u8, data: &[u8]) -> Option<usize>;
++pub fn memrchr3(a: u8, b: u8, c: u8, data: &[u8]) -> Option<usize>
++    ensures match result {
++        Some(i) => i < data.len()
++            && (data[i] == a || data[i] == b || data[i] == c)
++            && forall |j in i + 1..data.len()| !(data[j] == a || data[j] == b || data[j] == c),
++        None => forall |j in 0..data.len()| !(data[j] == a || data[j] == b || data[j] == c),
++    };
+
+ /// First occurrence of needle. Empty needles match at zero. Supply one scratch word per needle byte.
+ pub fn find(data: &[u8], needle: &[u8], scratch: &mut [usize]) -> Option<usize>
+-    requires scratch.len() >= needle.len();
++    requires scratch.len() >= needle.len()
++    ensures forall |k in needle.len()..scratch.len()| scratch[k] == old(scratch)[k]
++    ensures needle.len() == 0
++        ==> match result {
++            Some(i) => i == 0,
++            None => false,
++        }
++    ensures needle.len() > data.len() ==> result == None
++    ensures match result {
++        Some(i) => i + needle.len() <= data.len(),
++        None => true,
++    };
+
+ /// Last occurrence, including overlapping matches. Empty needles match at the end.
+ pub fn rfind(data: &[u8], needle: &[u8], scratch: &mut [usize]) -> Option<usize>
+-    requires scratch.len() >= needle.len();
++    requires scratch.len() >= needle.len()
++    ensures forall |k in needle.len()..scratch.len()| scratch[k] == old(scratch)[k]
++    ensures needle.len() == 0
++        ==> match result {
++            Some(i) => i == data.len(),
++            None => false,
++        }
++    ensures needle.len() > data.len() ==> result == None
++    ensures match result {
++        Some(i) => i + needle.len() <= data.len(),
++        None => true,
++    };
++
++// The byte_positions and overlapping_and_empty vectors.
++example memchr(255, [0u8, 255, 1, 2, 255, 0]) == Some(1);
++example memchr(255, [0u8, 255, 1, 2, 255, 0]) != Some(4);
++example memrchr(255, [0u8, 255, 1, 2, 255, 0]) == Some(4);
++example memrchr(0, b"") == None;
++example memrchr(255, [0u8, 255, 1, 2, 255, 0]) != Some(1);
++example memchr2(9, 2, [0u8, 255, 1, 2, 255, 0]) == Some(3);
++example memchr2(9, 2, [0u8, 255, 1, 2, 255, 0]) != None;
++example memrchr2(0, 0, [0u8, 255, 1, 2, 255, 0]) == Some(5);
++example memrchr2(0, 0, [0u8, 255, 1, 2, 255, 0]) != Some(0);
++example memchr3(2, 1, 255, [0u8, 255, 1, 2, 255, 0]) == Some(1);
++example memchr3(2, 1, 255, [0u8, 255, 1, 2, 255, 0]) != Some(2);
++example memrchr3(7, 8, 9, [0u8, 255, 1, 2, 255, 0]) == None;
++example memrchr3(7, 8, 9, [0u8, 255, 1, 2, 255, 0]) != Some(0);
++example find(b"ababababaca", b"ababa", [99usize; 8] => [0usize, 0, 1, 2, 3, 99, 99, 99]) == Some(0);
++example find(b"ababababaca", b"ababaca", [99usize; 8] => [0usize, 0, 1, 2, 3, 0, 1, 99]) == Some(4);
++example find(b"ababababaca", b"ababacb", [99usize; 8] => [0usize, 0, 1, 2, 3, 0, 0, 99]) == None;
++example find(b"ababababaca", b"", [99usize; 8] => [99usize; 8]) == Some(0);
++example find(b"ab", b"abc", [99usize; 8] => [99usize; 8]) != Some(0);
++example rfind(
++    b"ababababaca",
++    b"ababa",
++    [99usize; 8] => [0usize, 0, 1, 2, 3, 99, 99, 99],
++) == Some(4);
++example rfind(b"ababababaca", b"", [99usize; 8] => [99usize; 8]) == Some(11);
++example rfind(b"", b"ababaca", [99usize; 8] => [99usize; 8]) == None;
++example rfind(b"ababababaca", b"", [99usize; 8] => [99usize; 8]) != Some(0);

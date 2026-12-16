@@ -1,0 +1,54 @@
+import Wrapper
+
+namespace NiuePay.Batch
+
+def measuredRanges : List (Word × Word) := [@RANGES@]
+def blank : Totals := ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
+
+-- Keep the initial limbs symbolic during simplification. Reducing wide
+-- arithmetic on a concrete zero record here makes proof checking expensive.
+
+private theorem zeroWide (h l : Word) (hz : h.toNat = 0) (lz : l.toNat = 0) : wide h l = 0 := by
+  unfold wide
+  rw [hz, lz, Nat.zero_mul, Nat.add_zero]
+
+private theorem emptyBalance (x y z a b c : Nat)
+    (sum : x + y + a = b + c + z) (ha : a = 0) (hb : b = 0) (hc : c = 0) :
+    x + y = z := by
+  rw [ha, hb, hc, Nat.add_zero, Nat.add_zero, Nat.zero_add] at sum
+  exact sum
+
+private theorem complete {initial final : Totals} {rows : List Row} {count : Word}
+    (size : rows.length = count.toNat)
+    (done : Exact step initial rows ⟨final, count, 0⟩)
+    (a : wide initial.sh initial.sl = 0)
+    (b : wide initial.ch initial.cl = 0)
+    (c : wide initial.wh initial.wl = 0) :
+    (∀ r ∈ rows, r.valid) ∧ Sums initial final (fun weight => (rows.map weight).sum) ∧
+    wide final.ch final.cl + wide final.wh final.wl = wide final.sh final.sl := by
+  have allRows : rows.take count.toNat = rows := by rw [← size, List.take_length]
+  have ok : ∀ r ∈ rows.take count.toNat, r.valid := done.validRows
+  have sums : Sums initial final (fun weight => ((rows.take count.toNat).map weight).sum) :=
+    done.totals
+  rw [allRows] at ok sums
+  exact ⟨ok, sums, emptyBalance _ _ _ _ _ _ done.conserves a b c⟩
+
+/-- A normal return from all sixteen checked calls covers the whole
+    ledger, starting with the cleared stack record. -/
+theorem timedSuccess {n : Lengths} {rows : List Row} {final : Totals}
+    (size : rows.length = n.kind.toNat) (million : rows.length = 1000000)
+    (calls : CheckedCalls n rows blank measuredRanges final) :
+    Exact step blank rows ⟨final, n.kind, 0⟩ ∧ (∀ r ∈ rows, r.valid) ∧
+    Sums blank final (fun weight => (rows.map weight).sum) ∧
+    wide final.ch final.cl + wide final.wh final.wl = wide final.sh final.sl := by
+  have partition : covers measuredRanges 0 rows.length = true := by
+    rw [million]
+    simp [covers, measuredRanges]
+  have done : Exact step blank rows ⟨final, n.kind, 0⟩ :=
+    wrappedSuccess (ranges := measuredRanges) (rows := rows) (initial := blank)
+      (final := final) (n := n) size partition calls
+  have zero := zeroWide 0 0 rfl rfl
+  exact ⟨done, complete size done zero zero zero⟩
+
+#print axioms timedSuccess
+end NiuePay.Batch

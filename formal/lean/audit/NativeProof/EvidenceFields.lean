@@ -1,3 +1,4 @@
+import Std.Data.TreeMap.Raw.Lemmas
 import audit.NativeProof.EvidenceDigest
 import audit.NativeProof.EvidenceStep
 
@@ -15,7 +16,8 @@ def optional (name : String) (f : α → Json) (xs : List α) : List (String × 
 /-- All keys and omitted empty arrays have the order of the canonical writer. -/
 def asJson (c : Cert) : Json := Json.mkObj (
   [("base",hash c.base)] ++ optional "components" sel c.parts ++ optional "cuts" num c.cuts ++
-  [("goal",hash c.goal),("id",.str c.id),("profile",.str c.profile)] ++
+  [("goal",hash c.goal),("id",.str c.id)] ++
+  (if c.prepared then [("prepared",.bool true)] else []) ++ [("profile",.str c.profile)] ++
   optional "steps" EvidenceStep.asJson c.steps ++
   [("translation",sel c.translation),("weights",arrayValue (arrayValue num) c.weights)])
 
@@ -31,13 +33,41 @@ private structure Fields (j : Json) (c : Cert) : Prop where
   parts : field j "components" = present sel c.parts
   cuts : field j "cuts" = present num c.cuts
   steps : field j "steps" = present EvidenceStep.asJson c.steps
+  prepared : preparedFlag j = c.prepared
   weights : field j "weights" = some (arrayValue (arrayValue num) c.weights)
 
-set_option maxHeartbeats 4000000 in
+/-- Lean's object reader returns the last occurrence of a key. Reduce it
+to a single scan so the kernel need not rebuild a balanced tree for each
+of the optional-field combinations. -/
+private def collect (k : String) (prev : Option Json) (pair : String × Json) :=
+  if pair.1 = k then some pair.2 else prev
+
+private theorem lookup_aux (k : String) (xs : List (String × Json))
+    (t : Std.TreeMap.Raw String Json compare) (ok : t.WF) :
+    (t.insertMany xs)[k]? = xs.foldl (collect k) t[k]? := by
+  induction xs generalizing t with
+  | nil => rfl
+  | cons a xs ih =>
+    obtain ⟨key,val⟩ := a
+    rw [Std.TreeMap.Raw.insertMany_cons, ih _ ok.insert,
+        Std.TreeMap.Raw.getElem?_insert ok, List.foldl_cons]
+    simp only [collect, Std.compare_eq_iff_eq]
+
+private theorem lookup (xs : List (String × Json)) (k : String) :
+    field (Json.mkObj xs) k = xs.foldl (collect k) none := by
+  have h : (Std.TreeMap.Raw.ofList xs compare).get? k = xs.foldl (collect k) none := by
+    rw [Std.TreeMap.Raw.ofList_eq_insertMany_empty]
+    exact lookup_aux k xs ∅ Std.TreeMap.Raw.WF.emptyc
+  unfold field Json.mkObj
+  rw [Json.getObjVal?, h]
+  cases xs.foldl (collect k) none <;> rfl
+
+set_option maxHeartbeats 3000000 in
 private theorem fields (c : Cert) : Fields (asJson c) c := by
   cases c with
-  | mk e t ps cs ss ws =>
-    cases ps <;> cases cs <;> cases ss <;> constructor <;> rfl
+  | mk e t ps cs ss ws flag =>
+    cases ps <;> cases cs <;> cases ss <;> cases flag <;> constructor <;>
+      simp only [preparedFlag,asJson,lookup] <;> rfl
 
 private theorem list_inverse (f : α → Json) (r : Json → Option α)
     (inverse : ∀ a, r (f a) = some a) (xs : List α) :
@@ -60,7 +90,7 @@ private theorem selector_ok (s : Selector) : selectValue (sel s) = some s := sel
 
 theorem fields_inverse (c : Cert) (baseWidth : c.base.length = 32) (goalWidth : c.goal.length = 32) :
     readFields (asJson c) = some c := by
-  obtain ⟨p,b,i,g,t,ps,cs,ss,ws⟩ := fields c
+  obtain ⟨p,b,i,g,t,ps,cs,ss,flag,ws⟩ := fields c
   have parts := opt_inverse sel selectValue selector_ok c.parts _ _ ps
   have cuts := opt_inverse num (unsigned 32) EvidenceStep.unsigned_inverse c.cuts _ _ cs
   have steps := opt_inverse EvidenceStep.asJson step EvidenceStep.step_inverse c.steps _ _ ss
@@ -69,7 +99,7 @@ theorem fields_inverse (c : Cert) (baseWidth : c.base.length = 32) (goalWidth : 
   have hb := EvidenceDigest.digest_roundtrip _ baseWidth
   have hg := EvidenceDigest.digest_roundtrip _ goalWidth
   unfold readFields
-  rw [p,b,i,g,t,ws]
+  rw [p,b,i,g,t,ws,flag]
   change (do
     let base ← digest (hash c.base)
     let goal ← digest (hash c.goal)
@@ -78,7 +108,7 @@ theorem fields_inverse (c : Cert) (baseWidth : c.base.length = 32) (goalWidth : 
     let cuts ← optionalList (asJson c) "cuts" (unsigned 32)
     let steps ← optionalList (asJson c) "steps" step
     let weights ← readList (readList (unsigned 64)) (arrayValue (arrayValue num) c.weights)
-    return (⟨⟨c.profile,base,c.id,goal⟩,tr,parts,cuts,steps,weights⟩ : Cert)) = some c
+    return (⟨⟨c.profile,base,c.id,goal⟩,tr,parts,cuts,steps,weights,c.prepared⟩ : Cert)) = some c
   rw [show digest (hash c.base) = some c.base from hb, show digest (hash c.goal) = some c.goal from hg,
       selector_inverse,parts,cuts,steps,weights]
   rfl

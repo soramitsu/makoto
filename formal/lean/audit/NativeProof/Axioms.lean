@@ -1,4 +1,22 @@
 import Lean
+import audit.NativeProof.GuardedSplice
+import audit.NativeProof.WideProducts
+import audit.NativeProof.ContiguousSplice
+import audit.NativeProof.SpliceSelection
+import audit.NativeProof.SpliceSource
+import audit.NativeProof.EchoTrace
+import audit.NativeProof.EchoHost
+import audit.NativeProof.EvidencePreparation
+import audit.NativeProof.ConstructorEquality
+import audit.NativeProof.RecordCases
+import audit.NativeProof.RecordSequences
+import audit.NativeProof.GuardedData
+import audit.NativeProof.RecursiveField
+import audit.NativeProof.FiniteCollections
+import audit.NativeProof.StructuralWf
+import audit.NativeProof.MapCancel
+import audit.NativeProof.MapUpdates
+import audit.NativeProof.AxiomCheck
 import audit.NativeProof.AssumptionLedger
 import audit.NativeProof.GoalConnectives
 import audit.NativeProof.WellFormedDomain
@@ -18,6 +36,7 @@ import audit.NativeProof.GroundEncoding
 import audit.NativeProof.GroundTerms
 import audit.NativeProof.RawGroundTypes
 import audit.NativeProof.GroundCases
+import audit.NativeProof.SparseValues
 import audit.NativeProof.ScalarConstruction
 import audit.NativeProof.CoreExec
 import audit.NativeProof.RuntimeComparison
@@ -28,6 +47,7 @@ import audit.NativeProof.CoreMatch
 import audit.NativeProof.RuntimeRaw
 import audit.NativeProof.EvidenceWire
 import audit.NativeProof.ReceiptIdentity
+import audit.NativeProof.ServicePrelude
 import audit.NativeProof.BoundsReceipt
 import audit.NativeProof.RawBoundsCases
 import audit.NativeProof.RawBoundFacts
@@ -127,12 +147,6 @@ import audit.NativeProof.IntervalRead
 import audit.NativeProof.IntervalVerdict
 import audit.NativeProof.FrameFootprint
 import audit.NativeProof.Polynomial
-
-open Lean in
-def checkNativeProofAxioms (n : Name) : Elab.Command.CommandElabM Unit := do
-  for a in ← collectAxioms n do
-    unless #[`propext, `Classical.choice, `Quot.sound].contains a do
-      throwError "Unexpected assumption {a} in {n}"
 
 run_cmd
   checkNativeProofAxioms `NativeProof.AssumptionLedger.ghost_exact
@@ -375,6 +389,7 @@ run_cmd
   checkNativeProofAxioms `NativeProof.CountdownMeasure.emitted
   checkNativeProofAxioms `NativeProof.CountdownEmitted.emitted_rank
   checkNativeProofAxioms `NativeProof.CarrierDefaults.instance_term
+  checkNativeProofAxioms `NativeProof.CarrierDefaults.vector_default
   checkNativeProofAxioms `NativeProof.CarrierDefaults.ground_default
   checkNativeProofAxioms `NativeProof.CarrierDefaults.field_default
   checkNativeProofAxioms `NativeProof.CarrierDefaults.enum_tag
@@ -442,6 +457,9 @@ run_cmd
       `NativeProof.Polynomial.product_consequence, `NativeProof.Polynomial.interval_stride,
       `NativeProof.Polynomial.lift_contradiction, `NativeProof.Gates.propagation_preserves,
       `NativeProof.Worklist.alias_exact, `NativeProof.Worklist.step_sound, `NativeProof.Worklist.run_sound,
+      `NativeProof.SparseValues.replicated, `NativeProof.SparseValues.read, `NativeProof.SparseValues.write,
+      `NativeProof.SparseValues.clip, `NativeProof.SparseValues.write_valid, `NativeProof.SparseValues.clip_valid,
+      `NativeProof.SparseValues.canonical, `NativeProof.SparseValues.element_guard, `NativeProof.SparseValues.reified,
       `NativeProof.GroundWord.word, `NativeProof.GroundWord.range, `NativeProof.GroundValues.arithmetic,
       `NativeProof.GroundValues.exponent, `NativeProof.GroundValues.read_correct, `NativeProof.GroundValues.update_correct,
       `NativeProof.GroundValues.slice_correct, `NativeProof.GroundValues.repeated_read, `NativeProof.GroundValues.repeated_slice,
@@ -558,8 +576,106 @@ run_cmd
   checkNativeProofAxioms `NativeProof.PreparedRenaming.Observed.changed_claim_refused
 
 run_cmd
+  checkNativeProofAxioms `NativeProof.GuardedData.split
+  checkNativeProofAxioms `NativeProof.GuardedData.substitute
+  checkNativeProofAxioms `NativeProof.GuardedData.missingArm
+  checkNativeProofAxioms `NativeProof.RecursiveField.unfold_valid
+  checkNativeProofAxioms `NativeProof.RecursiveField.domain
+  checkNativeProofAxioms `NativeProof.RecursiveField.refined_domain
+  checkNativeProofAxioms `NativeProof.RecursiveField.resolved_domain
+  checkNativeProofAxioms `NativeProof.RecursiveField.bad_tail
+  checkNativeProofAxioms `NativeProof.RecursiveField.bad_refinement
+  checkNativeProofAxioms `NativeProof.FiniteCollections.empty
+  checkNativeProofAxioms `NativeProof.FiniteCollections.remove
+  checkNativeProofAxioms `NativeProof.FiniteCollections.insert
+  checkNativeProofAxioms `NativeProof.FiniteCollections.domain
+  checkNativeProofAxioms `NativeProof.FiniteCollections.length
+  checkNativeProofAxioms `NativeProof.FiniteCollections.map_guard
+  checkNativeProofAxioms `NativeProof.FiniteCollections.set_guard
+  checkNativeProofAxioms `NativeProof.FiniteCollections.set_remove
+  checkNativeProofAxioms `NativeProof.FiniteCollections.set_insert
+  checkNativeProofAxioms `NativeProof.FiniteCollections.set_eq
+  checkNativeProofAxioms `NativeProof.FiniteCollections.map_eq
+  checkNativeProofAxioms `NativeProof.FiniteCollections.stale
+  checkNativeProofAxioms `NativeProof.FiniteCollections.missing
+
+run_cmd
+  checkNativeProofAxioms `NativeProof.MapCancel.absent
+  checkNativeProofAxioms `NativeProof.MapCancel.readWrite
+  checkNativeProofAxioms `NativeProof.MapCancel.cancelIff
+  checkNativeProofAxioms `NativeProof.MapCancel.restorePresent
+  checkNativeProofAxioms `NativeProof.MapCancel.restoreAbsent
+  checkNativeProofAxioms `NativeProof.MapCancel.restoreVector
+  checkNativeProofAxioms `NativeProof.MapCancel.changedKey
+  checkNativeProofAxioms `NativeProof.MapCancel.changedValue
+  checkNativeProofAxioms `NativeProof.MapCancel.changedBase
+  checkNativeProofAxioms `NativeProof.MapCancel.wrongGuard
+  checkNativeProofAxioms `NativeProof.MapUpdates.commute
+  checkNativeProofAxioms `NativeProof.MapUpdates.shadow
+  checkNativeProofAxioms `NativeProof.MapUpdates.removeAbsent
+  checkNativeProofAxioms `NativeProof.MapUpdates.missingPremise
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty
+  checkNativeProofAxioms `NativeProof.StructuralWf.insert
+  checkNativeProofAxioms `NativeProof.StructuralWf.remove
+  checkNativeProofAxioms `NativeProof.StructuralWf.lookup_empty
+  checkNativeProofAxioms `NativeProof.StructuralWf.lookup_insert_eq
+  checkNativeProofAxioms `NativeProof.StructuralWf.lookup_insert_ne
+  checkNativeProofAxioms `NativeProof.StructuralWf.lookup_remove_eq
+  checkNativeProofAxioms `NativeProof.StructuralWf.lookup_remove_ne
+  checkNativeProofAxioms `NativeProof.StructuralWf.contains_domain
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_has_no_key
+  checkNativeProofAxioms `NativeProof.StructuralWf.other_key_stays_absent
+  checkNativeProofAxioms `NativeProof.StructuralWf.inserted_key_present
+  checkNativeProofAxioms `NativeProof.StructuralWf.conditional
+  checkNativeProofAxioms `NativeProof.StructuralWf.option_match
+  checkNativeProofAxioms `NativeProof.StructuralWf.field
+  checkNativeProofAxioms `NativeProof.StructuralWf.literal_length
+  checkNativeProofAxioms `NativeProof.StructuralWf.literal_get
+  checkNativeProofAxioms `NativeProof.StructuralWf.literal
+  checkNativeProofAxioms `NativeProof.StructuralWf.array
+  checkNativeProofAxioms `NativeProof.StructuralWf.vector
+  checkNativeProofAxioms `NativeProof.StructuralWf.view
+  checkNativeProofAxioms `NativeProof.StructuralWf.get_total
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_sequence
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_array
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_vector
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_option
+  checkNativeProofAxioms `NativeProof.StructuralWf.empty_map
+  checkNativeProofAxioms `NativeProof.StructuralWf.machine_default
+  checkNativeProofAxioms `NativeProof.StructuralWf.restore
+  checkNativeProofAxioms `NativeProof.StructuralWf.guarded_fold
+  checkNativeProofAxioms `NativeProof.StructuralWf.include_body
+  checkNativeProofAxioms `NativeProof.StructuralWf.include_entries
+  checkNativeProofAxioms `NativeProof.StructuralWf.replay
+  checkNativeProofAxioms `NativeProof.StructuralWf.replay_body
+  checkNativeProofAxioms `NativeProof.StructuralWf.bad_key
+  checkNativeProofAxioms `NativeProof.StructuralWf.bad_default
+  checkNativeProofAxioms `NativeProof.StructuralWf.bad_refinement
+
+run_cmd
   checkNativeProofAxioms `NativeProof.ReceiptIdentity.original_at
   checkNativeProofAxioms `NativeProof.ReceiptIdentity.accepted
+  checkNativeProofAxioms `NativeProof.ServiceVector.empty_capacity
+  checkNativeProofAxioms `NativeProof.ServicePrelude.slice
+  checkNativeProofAxioms `NativeProof.ServicePrelude.splice
+  checkNativeProofAxioms `NativeProof.ServicePrelude.set_nonnegative
+  checkNativeProofAxioms `NativeProof.ServicePrelude.set_outside
+  checkNativeProofAxioms `NativeProof.ServicePrelude.finite_listing
+  checkNativeProofAxioms `NativeProof.ServicePrelude.listed_length
+  checkNativeProofAxioms `NativeProof.ServicePrelude.empty_length
+  checkNativeProofAxioms `NativeProof.ServicePrelude.empty_finite
+  checkNativeProofAxioms `NativeProof.ServicePrelude.insert_finite
+  checkNativeProofAxioms `NativeProof.ServicePrelude.remove_finite
+  checkNativeProofAxioms `NativeProof.ServicePrelude.insert_length
+  checkNativeProofAxioms `NativeProof.ServicePrelude.remove_length
+  checkNativeProofAxioms `NativeProof.ServicePrelude.insert_domain
+  checkNativeProofAxioms `NativeProof.ServicePrelude.remove_domain
+  checkNativeProofAxioms `NativeProof.ServicePrelude.empty_domain
+  checkNativeProofAxioms `NativeProof.ServicePrelude.map_insert_length
+  checkNativeProofAxioms `NativeProof.ServicePrelude.map_remove_length
+  checkNativeProofAxioms `NativeProof.ServicePrelude.replace
+  checkNativeProofAxioms `NativeProof.ServicePrelude.lookup_insert
+  checkNativeProofAxioms `NativeProof.ServicePrelude.lookup_remove
   checkNativeProofAxioms `NativeProof.PrunedReceipt.checked_replay
   checkNativeProofAxioms `NativeProof.PrunedReceipt.Cases.prepared_one_cut
   checkNativeProofAxioms `NativeProof.PrunedReceipt.Cases.observed_receipt
@@ -732,3 +848,46 @@ run_cmd
   checkNativeProofAxioms `NativeProof.StatementBindings.choose_first
   checkNativeProofAxioms `NativeProof.StatementBindings.choose_capture_free
   checkNativeProofAxioms `NativeProof.StatementBindings.withBinder_run
+  checkNativeProofAxioms `NativeProof.ConstructorEquality.allFields
+  checkNativeProofAxioms `NativeProof.ConstructorEquality.reconstruct
+  checkNativeProofAxioms `NativeProof.ConstructorEquality.squareEq
+  checkNativeProofAxioms `NativeProof.ConstructorEquality.emptyEq
+  checkNativeProofAxioms `NativeProof.ConstructorEquality.okEq
+  checkNativeProofAxioms `NativeProof.ConstructorEquality.counterexamples
+  checkNativeProofAxioms `NativeProof.RecordCases.specializeGuard
+  checkNativeProofAxioms `NativeProof.RecordCases.rewriteFact
+  checkNativeProofAxioms `NativeProof.RecordCases.refuteCases
+  checkNativeProofAxioms `NativeProof.RecordCases.binaryTag
+  checkNativeProofAxioms `NativeProof.RecordCases.lastIndex
+  checkNativeProofAxioms `NativeProof.RecordCases.rangeCases
+  checkNativeProofAxioms `NativeProof.RecordCases.observePush
+  checkNativeProofAxioms `NativeProof.RecordSequences.mapLen
+  checkNativeProofAxioms `NativeProof.RecordSequences.mapSubrange
+  checkNativeProofAxioms `NativeProof.RecordSequences.mapConcat
+  checkNativeProofAxioms `NativeProof.RecordSequences.mapUpdate
+  checkNativeProofAxioms `NativeProof.RecordSequences.mapGet
+  checkNativeProofAxioms `NativeProof.RecordSequences.separate
+  checkNativeProofAxioms `NativeProof.RecordSequences.elementEq
+  checkNativeProofAxioms `NativeProof.RecordSequences.listEq
+  checkNativeProofAxioms `NativeProof.RecordSequences.evalObserve
+  checkNativeProofAxioms `NativeProof.RecordSequences.transport
+  checkNativeProofAxioms `NativeProof.EvidencePreparation.selected
+  checkNativeProofAxioms `NativeProof.EvidencePreparation.routed
+  checkNativeProofAxioms `NativeProof.EchoTrace.through_last
+  checkNativeProofAxioms `NativeProof.EchoTrace.sent_prefix
+  checkNativeProofAxioms `NativeProof.EchoTrace.exact_echo
+  checkNativeProofAxioms `NativeProof.EchoTrace.segmentation
+  checkNativeProofAxioms `NativeProof.EchoTrace.counts_miss_reordering
+  checkNativeProofAxioms `NativeProof.EchoTrace.Host.replay_prefix
+  checkNativeProofAxioms `NativeProof.EchoTrace.Host.exact
+  checkNativeProofAxioms `NativeProof.SpliceSelection.conjuncts_sound
+  checkNativeProofAxioms `NativeProof.SpliceSelection.selected_sound
+  checkNativeProofAxioms `NativeProof.SpliceSelection.production_eq
+  checkNativeProofAxioms `NativeProof.WideProducts.split_literal
+  checkNativeProofAxioms `NativeProof.WideProducts.widened_product
+  checkNativeProofAxioms `NativeProof.WideProducts.planes
+  checkNativeProofAxioms `NativeProof.WideProducts.corners
+  checkNativeProofAxioms `NativeProof.GuardedSplice.contiguous
+  checkNativeProofAxioms `NativeProof.GuardedSplice.subrange_slice
+  checkNativeProofAxioms `NativeProof.GuardedSplice.h3
+  checkNativeProofAxioms `NativeProof.GuardedSplice.outside

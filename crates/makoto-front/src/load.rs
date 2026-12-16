@@ -15,7 +15,10 @@
 //!   `src/name.spec.mkt` / `src/name.proof.mkt`; the root module may have `main.spec.mkt` and
 //!   `main.proof.mkt`;
 //! * `mod` anywhere else, a duplicate `mod`, `mod main;`, a missing module file and a source
-//!   file that belongs to no declared module are errors.
+//!   file that belongs to no declared module are errors;
+//! * a file that parses but uses syntax beyond 0.1 (ch. 01 §8) is refused, construct by
+//!   construct, by [`makoto_syntax::profile::constructs_beyond_0_1`]; like a parse error, that
+//!   stops the package before resolution.
 
 use crate::codes;
 use makoto_base::{Diagnostic, Diagnostics, FileId, SourceMap, Span};
@@ -53,6 +56,7 @@ pub(crate) struct Loaded {
     /// The parsed files, indexed by `FileId`; `None` for a file that is not valid UTF-8.
     pub asts: Vec<Option<ast::File>>,
     pub modules: Vec<ModuleSrc>,
+    pub coercions: Vec<crate::fn_values::Coercion>,
 }
 
 struct Candidate<'a> {
@@ -100,11 +104,12 @@ fn is_identifier(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_') && s != "_" && !crate::env::is_reserved(s)
 }
 
-pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], diags: &mut Diagnostics) -> Option<Loaded> {
+pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::LanguageProfile, diags: &mut Diagnostics) -> Option<Loaded> {
     let cands = candidates(files, diags);
     let mut source_map = SourceMap::new();
     let mut paths = Vec::new();
     let mut asts = Vec::new();
+    let mut coercions = Vec::new();
     // (module name, role) -> file
     let mut by_module: BTreeMap<(String, usize), FileId> = BTreeMap::new();
     let mut parse_failed = false;
@@ -157,9 +162,26 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], diags: &mut Diagn
             asts.push(None);
             continue;
         };
-        let (tree, pd) = makoto_syntax::parse_file(file, role, text);
+        let (mut tree, pd) = makoto_syntax::parse_file(file, role, text);
         if pd.has_errors() {
             parse_failed = true;
+        } else {
+            // The parser accepts the 0.2 syntax (ch. 01 §8). A 0.1 package is checked against
+            // the 0.1 language, and everything beyond it is refused with the 0.1 codes. A 0.2
+            // package may use the services profile, less what this front end does not check
+            // yet (`gate`).
+            let beyond = match profile {
+                crate::LanguageProfile::V0_1 => makoto_syntax::profile::constructs_beyond_0_1(&tree),
+                crate::LanguageProfile::V0_2 => {
+                    crate::derives::expand(&mut tree);
+                    crate::fn_values::expand(&mut tree, text, diags, &mut coercions);
+                    crate::gate::unchecked_constructs(&tree)
+                }
+            };
+            if !beyond.is_empty() {
+                parse_failed = true;
+                beyond.into_iter().for_each(|d| diags.push(d));
+            }
         }
         diags.extend(pd);
         by_module.insert((module.to_string(), role_slot(role)), file);
@@ -237,5 +259,5 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], diags: &mut Diagn
             ));
         }
     }
-    Some(Loaded { source_map, paths, asts, modules })
+    Some(Loaded { source_map, paths, asts, modules, coercions })
 }

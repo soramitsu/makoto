@@ -54,6 +54,14 @@ theorem lookup_agrees (scope : List (Nat × String)) (id : Nat) :
     lookup scope.reverse id = (resolve scope id).map Prod.snd := by
   simp [lookup, resolve]
 
+/-- The observer carries the unescaped Core name. The lifted Rust branch
+and the independent printer agree on the emitted identifier for every
+input, including a type argument after an ordinary identifier. -/
+theorem spec_agrees (s : State) (d : Nat) (m name : String) :
+    (printerTerm (d+1) (.arr #[.str "SpecFn",.str m,.str name])).run s =
+      .ok (⟨textSpecFn m name,true,true⟩,s) := by
+  rfl
+
 /-- Every represented term is rendered exactly as in the lifted Rust clauses, and
 the name counters and scope are preserved throughout the recursive fragment. -/
 theorem prints_agrees (s : State) (d : Nat) (j : Json) (o : Output) (source : Prints s.scope d j o) :
@@ -70,7 +78,8 @@ theorem prints_agrees (s : State) (d : Nat) (j : Json) (o : Output) (source : Pr
       simp [eq] at found
       subst name
       rfl
-  | const | ctor | spec | hole | propTrue | propFalse | boolTrue | boolFalse | unit => rfl
+  | spec m name => exact spec_agrees s _ m name
+  | const | ctor | hole | propTrue | propFalse | boolTrue | boolFalse | unit => rfl
   | numInt parsed canon | numNat parsed canon =>
     term_return
     rw [parsed]
@@ -93,6 +102,15 @@ theorem prints_agrees (s : State) (d : Nat) (j : Json) (o : Output) (source : Pr
     rfl
 
 example : lookup [(1,"outer"),(1,"inner")] 1 = some "inner" := rfl
+#guard textSpecFn "m" "f" = "MakotoPkg.m_m.sf_f"
+#guard specSpelling "view" = "view"
+#guard specSpelling "main::S::view" = "06d61696e3a3a533a3a76696577"
+#guard specSpelling "main::S<u8>::view" = "06d61696e3a3a533c75383e3a3a76696577"
+#guard specSpelling "f<u8>" = "0663c75383e"
+#guard specSpelling "<R as m::T>::f" = "03c52206173206d3a3a543e3a3a66"
+-- Encoding uses the original UTF-8 bytes. This exercises the helper
+-- independently of the separate validation of Core identifiers.
+#guard specSpelling "f<水>" = "0663ce6b0b43e"
 example : ((printerTerm 1 (.arr #[.str "Var",toJson 1])).run {}).isOk = false := rfl
 theorem noncanonical_nat (fuel : Nat) (s : State) (n : String) (z : Int)
     (parsed : n.toInt? = some z) (distinct : toString z ≠ n) :

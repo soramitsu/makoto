@@ -116,13 +116,31 @@ pub(super) fn matrices(
         }
     };
     prefix_copy::function_ranges(&mut expanded);
-    if congruence::establish(&expanded) {
+    match finish(definitions, &expanded) {
+        // Retain the original branch order and binder identities for every
+        // previously replayable matrix. Only a rejected scope collision can
+        // retry the same predicate with distinct local binder identities.
+        Err(reason) if matches!(reason.as_str(),
+            "colliding datatype binder" | "quantified option payload collides with an active binder"
+        ) => {
+            expanded.claim = definitions.separate_predicate_claim(&expanded).ok_or(reason)?;
+            finish(definitions, &expanded)
+        }
+        result => result,
+    }
+}
+
+fn finish(
+    definitions: &DefinitionBodies,
+    expanded: &Goal,
+) -> Result<(Branches, Option<String>), String> {
+    if congruence::establish(expanded) {
         return Ok((vec![vec![vec![-1]]], None));
     }
     if !matches!(expanded.claim, Term::Infix(Op::And, ..)) {
-        if congruence::ordered(&expanded)
+        if congruence::ordered(expanded)
             || definitions
-                .unfold(&expanded)
+                .unfold(expanded)
                 .is_ok_and(|g| congruence::ordered(&g))
         {
             return Ok((vec![vec![vec![-1]]], None));
@@ -196,5 +214,5 @@ pub(super) fn matrices(
             }
         }
     }
-    super::matrices(Translation::Focused, definitions, &expanded)
+    super::matrices(Translation::Focused, definitions, expanded)
 }

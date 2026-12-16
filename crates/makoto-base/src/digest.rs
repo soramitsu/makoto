@@ -18,6 +18,8 @@ pub enum DigestKind {
     SourceTree,
     /// A module's sealed interface (`kotowari/02-specification.md` §10.1).
     Interface,
+    /// Approval of the sealed interfaces and release policy of a linked package.
+    Review,
     /// The canonical serialization of a Core program.
     Core,
     /// The generated trusted definitions of a package.
@@ -47,6 +49,9 @@ pub enum DigestKind {
     Policy,
     /// An Ofuda's canonical bytes.
     Ofuda,
+    /// [0.2] The canonical Core of one intrinsic record's clauses (`kotowari/05-toolchain.md`
+    /// §11.5, `intrinsics[].contract`). The tag is spelled as the specification writes it.
+    IntrinsicContract,
 }
 
 impl DigestKind {
@@ -55,6 +60,7 @@ impl DigestKind {
             DigestKind::Source => "source",
             DigestKind::SourceTree => "source-tree",
             DigestKind::Interface => "interface",
+            DigestKind::Review => "review",
             DigestKind::Core => "core",
             DigestKind::Definitions => "definitions",
             DigestKind::Goal => "goal",
@@ -69,6 +75,7 @@ impl DigestKind {
             DigestKind::Artifact => "artifact",
             DigestKind::Policy => "policy",
             DigestKind::Ofuda => "ofuda",
+            DigestKind::IntrinsicContract => "intrinsic_contract",
         }
     }
 }

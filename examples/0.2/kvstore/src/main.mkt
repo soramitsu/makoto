@@ -1,0 +1,180 @@
+mod kvstore;
+
+use kvstore::delete;
+use kvstore::get;
+use kvstore::new;
+use kvstore::put;
+use kvstore::undo;
+use kvstore::view;
+use std::string::utf8;
+
+/// Compare actual bytes, including their length, without making a copy.
+fn same_bytes(actual: &[u8], expected: &[u8]) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check the demo's expected value or absence. A read error never counts as a miss.
+fn show(s: &kvstore::Store, key: &str, expect_green: bool) -> bool
+    uses io, alloc
+    requires utf8(key@)
+{
+    match get(&s, &key) {
+        Ok(Some(v)) => {
+            print_bytes(&v);
+            println();
+            expect_green && same_bytes(&v, b"green")
+        }
+        Ok(None) => {
+            print_str("-");
+            println();
+            !expect_green
+        }
+        Err(_) => {
+            print_str("out of memory");
+            println();
+            false
+        }
+    }
+}
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut s = new();
+    let first = put(&mut s, "colour", b"red");
+    match first {
+        Ok(_) => {}
+        Err(_) => { return 1; }
+    }
+    let second = put(&mut s, "colour", b"green");
+    match second {
+        Ok(_) => {}
+        Err(_) => { return 1; }
+    }
+    if !show(&s, "colour", true) {
+        return 1;
+    }
+    let deleted = delete(&mut s, "colour");
+    match deleted {
+        Ok(true) => {}
+        _ => { return 1; }
+    }
+    if !show(&s, "colour", false) {
+        return 1;
+    }
+    let restored = undo(&mut s);
+    match restored {
+        Ok(true) => {}
+        _ => { return 1; }
+    }
+    if show(&s, "colour", true) { 0 } else { 1 }
+}
+
+#[test]
+fn put_then_get_returns_the_value()
+    uses alloc
+{
+    let mut s = new();
+    ghost let before = view(s);
+    let inserted = put(&mut s, "k", b"v");
+    match inserted {
+        Ok(_) => {
+            proof {
+                inserted_lookup(before, view(s), b"k"@, b"v"@);
+            }
+            let read = get(&s, "k");
+            // Keep the result for the proof after the match moves its payload.
+            ghost let found = read;
+            match read {
+                Ok(r) => {
+                    proof {
+                        known_lookup(view(s), b"k"@, b"v"@, r, found);
+                    }
+                    assert match r { Some(v) => v@ == [118], None => false, };
+                }
+                Err(_) => {}
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+#[test]
+fn undo_restores_the_previous_view()
+    uses alloc
+{
+    let mut s = new();
+    ghost let initial = view(s);
+    let first = put(&mut s, "k", b"1");
+    ghost let prior_store = s;
+    ghost let previous = view(s);
+    let second = put(&mut s, "k", b"2");
+    match second {
+        Ok(_) => {
+            proof {
+                inserted_lookup(previous, view(s), b"k"@, b"2"@);
+            }
+            ghost let current_store = s;
+            ghost let current = view(s);
+            let restored = undo(&mut s);
+            ghost let undo_result = restored;
+            match restored {
+                Ok(done) => {
+                    assert done;
+                    proof {
+                        // The first write may have failed. Recover either its value
+                        // or the original absence of the key.
+                        previous_lookup(initial, previous, previous, b"k"@, b"1"@, first);
+                        kvstore::undo_restores_lookup(prior_store, current_store, s, b"k"@, b"1"@, undo_result);
+                    }
+                    assert match first {
+                        Ok(_) => view(s).get(b"k") == Some(b"1"@),
+                        Err(_) => !view(s).contains_key(b"k"),
+                    };
+                }
+                Err(_) => {
+                    proof {
+                        unchanged_lookup(current, view(s), b"k"@, b"2"@);
+                    }
+                    // A failed restore leaves the second value in place.
+                    assert view(s).get(b"k") == Some(b"2"@);
+                }
+            }
+        }
+        Err(_) => {
+            proof {
+                previous_lookup(initial, previous, view(s), b"k"@, b"1"@, first);
+            }
+            assert match first {
+                Ok(_) => view(s).get(b"k") == Some(b"1"@),
+                Err(_) => !view(s).contains_key(b"k"),
+            };
+        }
+    }
+}
+
+#[test]
+fn delete_of_an_absent_key_reports_false()
+    uses alloc
+{
+    let mut s = new();
+    ghost let before = view(s);
+    let removed = delete(&mut s, "nothing");
+    match removed {
+        Ok(was) => {
+            proof {
+                removed_empty(before, b"nothing"@, was);
+            }
+            assert !was;
+        }
+        Err(_) => {}
+    }
+}

@@ -129,7 +129,11 @@ Never trusted, at any stage: tactic automation, SMT solvers, Omoikane and any ot
 Naobi, proof scripts, the proof library and portfolio, evidence, proof caches, the registry
 and its transport, formatter, linter, IDE.
 
-The bootstrap toolchain of chapter 06 is **S0**. The stage of an Ofuda is that of the
+The bootstrap toolchain of chapter 06 is **S0**. The 0.2 services profile of chapter 09 is
+also **S0**, with a larger trusted base: the monomorphiser, closure conversion and drop
+elaboration in the front end, Ukehi rules version 2, the intrinsic contracts of
+`std::intrinsics`, and the concurrent host runtime (D-164, ch. 09 §3). Its Ofudas list the
+intrinsics and runtime components they rely on. The stage of an Ofuda is that of the
 implementation that produced it, and a verifier takes it from its own running implementation,
 never from the certificate. Policies MAY demand a minimum stage; a policy that demands a stage
 the toolchain cannot reach MUST fail rather than be approximated. The outline's

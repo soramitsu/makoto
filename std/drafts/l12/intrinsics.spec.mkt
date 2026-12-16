@@ -1,0 +1,461 @@
+// std::intrinsics: the trusted contracts of every intrinsic record (plan §1.8, D-181, D-200).
+//
+// TRUSTED BASE. This file is part of the toolchain identity (its digest is
+// `toolchain.intrinsic_contracts`) and each reachable record's canonical clauses are listed in
+// the Ofuda under the digest kind `intrinsic_contract`. Every change needs two reviewers who
+// check it against D-181 and, for host records, H1-H6 of kotowari/04-verification.md §9.12
+// (plan §4.2 applies). Nothing in this file is a ledger entry: no package can write one.
+//
+// Rules of the file (requests to L4, which loads it, and to L6, which checks host shapes):
+//
+//  1. One `fn` declaration per intrinsic family, named by its source name (01 §6.4, §8.9,
+//     §8.11, §8.12). The front end instantiates a polymorphic declaration at the type
+//     arguments of each use and attaches its clauses to the record `@builtin::<name><T,...>`
+//     with `ClauseOrigin::Intrinsic`. Parameters are matched to the record's formals by
+//     POSITION; the names here are the ones of the spec tables and are documentation only
+//     (L0's host records name their formals `arg0`, `arg1`, ...).
+//  2. Every declaration has at least one clause. A record whose contract states nothing
+//     beyond `wf` carries `ensures true`, so that "has an Intrinsic-origin clause set" (the
+//     `U0007` decision) is never confused with "has no clauses".
+//  3. The `uses` clause of each declaration equals the effect table of L0
+//     (`HostOp::effect`, `HeapOp::effect`, `SyncOp::effect`, `Intrinsic::effect`). The loader
+//     should refuse a mismatch rather than pick one (request to L4). The table, not this
+//     clause, is what the front end charges at call sites (01 §8.11).
+//  4. Under a `makoto = "0.1.0"` manifest no clause of this file is attached to any record,
+//     so 0.1 programs keep their Core bytes and goals (fixture S2-22, 04 §9.12 rule 1).
+//  5. Host records (the `os_*` declarations) use only these clause shapes (H1-H6), which
+//     Ukehi's loader checks (`U0008`):
+//       H1  no `requires`;
+//       H2  exactly one range clause, written literally as
+//             `ensures (-4095 <= result && result <= -1) || (S)`
+//           with `S` a conjunction or disjunction of linear comparisons between `result`,
+//           integer literals, integer arguments and `x.len()` of slice arguments; or
+//           `ensures true` for the two records whose table row says "any i64"
+//           (`os_unix_seconds`, `os_unix_ms`);
+//       H3  `writes out[a .. b]` for each lent `&mut [u8]` (stored per 03 §6.2 as the
+//           guarded subrange equalities, encoded by Ukehi as `list_splice(old, a, b, w)`);
+//       H4  crypto records only: `ensures result >= 0 ==> written(out) == F(args)` with `F`
+//           a bodiless spec function declared below and each argument one of: `x@` of a
+//           shared slice argument, `prefix(x@, n)` with `n` the argument giving that slice's
+//           used length, or an integer argument;
+//       H6  `os_wipe` only: the two clauses of its 0.1 contract (symex.rs, `HostOp::Wipe`).
+//  6. Bodiless `spec fn` declarations (the H4 functions) and the `writes` / `written` forms
+//     exist only in this module (04 §9.12 H3). They are uninterpreted: no axiom relates them.
+//  7. Heap and synchronisation contracts are per-call shape statements over the `Seq`,
+//     value and capacity views, written as `update` / `subrange` / `push` / `concat`
+//     equations. None uses a quantifier (plan §4.4, L12 authoring rules).
+//
+// Sources of each contract: heap 01 §8.9 table and 04 §9.8; synchronisation 01 §8.12 and
+// 04 §9.9; host 01 §6.4, §8.11 and the table of 04 §9.12; console 01 §6.4.
+
+// ---------------------------------------------------------------------------------------
+// Spec helpers used by the contracts below.
+
+/// The first `n` elements of `s`, or `s` itself when `n` is out of range. Total, so that an
+/// H4 clause is well defined whatever the arguments; under `result >= 0` the runtime has
+/// checked `0 <= n <= s.len()`, where `prefix(s, n) == s.subrange(0, n)`.
+pub spec fn prefix<T>(s: Seq<T>, n: int) -> Seq<T> {
+    if 0 <= n && n <= s.len() { s.subrange(0, n) } else { s }
+}
+
+/// `s` in reverse order. Countdown recursion with step 1 (A3 §1 schema, generalised to
+/// `Seq<T>` by L8; the native admission of the generic form is waiting on L8).
+pub spec fn seq_reverse<T>(s: Seq<T>) -> Seq<T>
+    decreases s.len()
+{
+    if s.len() == 0 { s } else { seq_reverse(s.subrange(1, s.len())).push(s[0]) }
+}
+
+// ---------------------------------------------------------------------------------------
+// Console (01 §6.4; `io`). No content clause: output is not an observation.
+
+pub fn print_int(x: i64) uses io ensures true;
+pub fn print_uint(x: u64) uses io ensures true;
+pub fn print_bool(x: bool) uses io ensures true;
+// L0's record for `print_str` has no formal (the literal is an immediate); 0.2 passes the
+// literal as a `&str` constant loan (01 §8.1). Request to L0/L5: settle the record shape.
+pub fn print_str(s: &str) uses io ensures true;
+pub fn println() uses io ensures true;
+pub fn print_bytes(b: &[u8]) uses io ensures true;
+pub fn eprint_bytes(b: &[u8]) uses io ensures true;
+// Each call consumes the next input response; `Some(byte)` or `None` at clean EOF. The
+// content is an input (H5 in spirit): no clause beyond `wf`.
+pub fn read_byte() -> Option<u8> uses io ensures true;
+
+// ---------------------------------------------------------------------------------------
+// Heap (01 §8.9, 04 §9.8). `capacity(v)` is the capacity view of 02 §11.1.
+
+pub fn vec_new<T>() -> Vec<T>
+    ensures result@ == Seq::empty()
+    ensures capacity(result) == 0;
+
+pub fn vec_try_reserve<T>(v: &mut Vec<T>, n: usize) -> bool
+    uses alloc
+    ensures v@ == old(v)@
+    ensures result ==> capacity(v) >= old(v)@.len() + n
+    ensures !result ==> capacity(v) == capacity(old(v));
+
+pub fn vec_push<T>(v: &mut Vec<T>, x: T)
+    requires v@.len() < capacity(v)
+    ensures v@ == old(v)@.push(x)
+    ensures capacity(v) == capacity(old(v));
+
+pub fn vec_pop<T>(v: &mut Vec<T>) -> Option<T>
+    ensures old(v)@.len() == 0 ==> result == None && v@ == old(v)@
+    ensures old(v)@.len() > 0
+        ==> result == Some(old(v)@[old(v)@.len() - 1])
+            && v@ == old(v)@.subrange(0, old(v)@.len() - 1)
+    ensures capacity(v) == capacity(old(v));
+
+pub fn vec_insert<T>(v: &mut Vec<T>, i: usize, x: T)
+    requires i <= v@.len()
+    requires v@.len() < capacity(v)
+    ensures v@ == old(v)@.subrange(0, i).push(x).concat(old(v)@.subrange(i, old(v)@.len()))
+    ensures capacity(v) == capacity(old(v));
+
+pub fn vec_remove<T>(v: &mut Vec<T>, i: usize) -> T
+    requires i < v@.len()
+    ensures result == old(v)@[i]
+    ensures v@ == old(v)@.subrange(0, i).concat(old(v)@.subrange(i + 1, old(v)@.len()))
+    ensures capacity(v) == capacity(old(v));
+
+// The last element moves into position `i`; for `i == len - 1` the update is the identity.
+pub fn vec_swap_remove<T>(v: &mut Vec<T>, i: usize) -> T
+    requires i < v@.len()
+    ensures result == old(v)@[i]
+    ensures v@ == old(v)@.update(i, old(v)@[old(v)@.len() - 1]).subrange(0, old(v)@.len() - 1)
+    ensures capacity(v) == capacity(old(v));
+
+// Removed elements are dropped (a drop has no observable effect, 01 §8.9).
+pub fn vec_truncate<T>(v: &mut Vec<T>, n: usize)
+    ensures n < old(v)@.len() ==> v@ == old(v)@.subrange(0, n)
+    ensures n >= old(v)@.len() ==> v@ == old(v)@
+    ensures capacity(v) == capacity(old(v));
+
+// `Copy` is the built-in marker bound of L0's `HeapOp::requires_copy` (request to L3: accept
+// `Copy` as a bound name; no trait declares it, 01 §8.5).
+pub fn vec_extend_from_slice<T: Copy>(v: &mut Vec<T>, s: &[T])
+    requires v@.len() + s@.len() <= capacity(v)
+    ensures v@ == old(v)@.concat(s@)
+    ensures capacity(v) == capacity(old(v));
+
+// Lent at a `&mut [T]` formal: the elements only, so a `Vec` keeps its capacity (04 §9.3).
+pub fn vec_reverse<T>(v: &mut [T])
+    ensures v@ == seq_reverse(old(v)@);
+
+pub fn vec_capacity<T>(v: &Vec<T>) -> usize
+    ensures result == capacity(v);
+
+pub fn slice_swap<T>(s: &mut [T], i: usize, j: usize)
+    requires i < s@.len()
+    requires j < s@.len()
+    ensures s@ == old(s)@.update(i, old(s)@[j]).update(j, old(s)@[i]);
+
+// `Box<T>` is its `T` in specifications (02 §11.1). No clause says the result is `Some`.
+pub fn box_try_new<T>(x: T) -> Option<Box<T>>
+    uses alloc
+    ensures match result { Some(b) => b == x, None => true };
+
+pub fn shared_try_new<T>(x: T) -> Option<Shared<T>>
+    uses alloc
+    ensures match result { Some(s) => s == x, None => true };
+
+pub fn shared_clone<T>(s: &Shared<T>) -> Shared<T>
+    ensures result == s;
+
+pub fn mem_replace<T>(p: &mut T, x: T) -> T
+    ensures result == old(p)
+    ensures p == x;
+
+pub fn mem_swap<T>(a: &mut T, b: &mut T)
+    ensures a == old(b)
+    ensures b == old(a);
+
+// ---------------------------------------------------------------------------------------
+// Synchronisation (01 §8.12, 04 §9.9; `thread` except `mutex_new` and `mutex_into_inner`).
+// `Mutex`, `Atomic` and `Task` have no specification value (02 §11.1), so no clause can
+// mention a cell's content; every result is a fresh symbol `wf` at its type, which carries
+// the refinement of `T` (the lock or atomic invariant, 02 §11.5).
+
+pub fn task_join<R>(t: Task<R>) -> R uses thread ensures true;
+// Requires `R` affine (checked by the front end, not a clause).
+pub fn task_detach<R>(t: Task<R>) uses thread ensures true;
+pub fn task_cancel<R>(t: &Task<R>) uses thread ensures true;
+pub fn task_yield() uses thread ensures true;
+// 0 when unparked, `-ETIMEDOUT`, or `-ECANCELED`; the error numbers differ by OS, so only
+// the sign and the clamp of plan §1.7 are promised.
+pub fn task_park(deadline_ms: u64) -> i64
+    uses thread
+    ensures (-4095 <= result && result <= -1) || result == 0;
+pub fn task_unpark(id: u64) uses thread ensures true;
+pub fn task_current() -> u64 uses thread ensures true;
+pub fn task_id<R>(t: &Task<R>) -> u64 uses thread ensures true;
+// With no runtime started the program runs on one worker (plan §1.7). REVIEW: a range
+// promise the runtime must keep (L10b conformance).
+pub fn runtime_workers() -> u32 uses thread ensures result >= 1;
+
+pub fn mutex_new<T>(x: T) -> Mutex<T> ensures true;
+pub fn mutex_into_inner<T>(m: Mutex<T>) -> T ensures true;
+
+// `T` is an integer type or a refinement of one (`E0433`). Store and compare-exchange
+// operands raise `refinement` by the ordinary argument coercion when `T` is refined.
+pub fn atomic_new<T>(x: T) -> Atomic<T> uses thread ensures true;
+pub fn atomic_load<T>(a: &Atomic<T>) -> T uses thread ensures true;
+pub fn atomic_store<T>(a: &Atomic<T>, x: T) uses thread ensures true;
+pub fn atomic_swap<T>(a: &Atomic<T>, x: T) -> T uses thread ensures true;
+// Returns the previous value; the exchange happened iff it equals `expected`. That is a
+// fact about the cell, so it is not a clause.
+pub fn atomic_compare_exchange<T>(a: &Atomic<T>, expected: T, new: T) -> T
+    uses thread ensures true;
+// Unrefined `T` only (front end).
+pub fn atomic_fetch_add_wrap<T>(a: &Atomic<T>, x: T) -> T uses thread ensures true;
+pub fn atomic_into_inner<T>(a: Atomic<T>) -> T uses thread ensures true;
+
+// ---------------------------------------------------------------------------------------
+// Host records (01 §6.4, §8.11; contracts = the table of 04 §9.12, in its row order).
+// `(b, n)`: a shared slice with the length of its used prefix. `out`: a lent `&mut [u8]`.
+
+// env
+pub fn os_arg(i: usize, out: &mut [u8]) -> i64
+    uses env
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= out.len())
+    writes out[0 .. out.len()];
+
+pub fn os_env_get(name: &[u8], out: &mut [u8]) -> i64
+    uses env
+    ensures (-4095 <= result && result <= -1) || (0 <= result)
+    writes out[0 .. out.len()];
+
+// fs
+pub fn os_open(path: &[u8], n: usize, mode: u8) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (result >= 1);
+
+pub fn os_tempfile() -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (result >= 1);
+
+pub fn os_read(h: i64, out: &mut [u8], start: usize, n: usize) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= n)
+    writes out[start .. start + n];
+
+pub fn os_read_at(h: i64, out: &mut [u8], start: usize, n: usize, pos: usize) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= n)
+    writes out[start .. start + n];
+
+pub fn os_write(h: i64, b: &[u8], start: usize, n: usize) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= n);
+
+pub fn os_sync(h: i64) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_close(h: i64) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_mkdir(p: &[u8], n: usize) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_unlink(p: &[u8], n: usize) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_link(p: &[u8], n: usize, q: &[u8], m: usize) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_dir_next(h: i64, out: &mut [u8]) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= out.len())
+    writes out[0 .. out.len()];
+
+pub fn os_file_snapshot(h: i64, out: &mut [u8]) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (result == 64)
+    writes out[0 .. out.len()];
+
+// time. Steady-clock monotonicity is not promised (H5): a program takes the maximum itself.
+pub fn os_steady_ms() -> i64
+    uses time
+    ensures (-4095 <= result && result <= -1) || (result >= 0);
+
+pub fn os_unix_seconds() -> i64 uses time ensures true;
+
+pub fn os_unix_ms() -> i64 uses time ensures true;
+
+pub fn os_sleep_ms(ms: u32) -> i64
+    uses time
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_sleep_until(deadline_ms: u64) -> i64
+    uses time
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+// rand. The bytes are arbitrary (H5): no clause about their content.
+pub fn os_random(out: &mut [u8], n: usize) -> i64
+    uses rand
+    ensures (-4095 <= result && result <= -1) || (result == 0)
+    writes out[0 .. n];
+
+// net
+pub fn os_connect(host: &[u8], n: usize, port: u16, timeout_ms: u32) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result >= 1);
+
+pub fn os_listen(host: &[u8], n: usize, port: u16, backlog: u32) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result >= 1);
+
+pub fn os_accept(listener: i64, deadline_ms: u64) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result >= 1);
+
+pub fn os_local_port(h: i64) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (1 <= result && result <= 65535);
+
+pub fn os_recv(h: i64, out: &mut [u8], start: usize, n: usize, deadline_ms: u64) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= n)
+    writes out[start .. start + n];
+
+pub fn os_send(h: i64, bytes: &[u8], start: usize, n: usize, deadline_ms: u64) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= n);
+
+pub fn os_shutdown(h: i64, how: u8) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_net_close(h: i64) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_tls_connect(h: i64, host: &[u8], n: usize, alpn: &[u8], an: usize) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_tls_verified(h: i64, host: &[u8], n: usize, alpn: &[u8], an: usize) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_tls_client(
+    h: i64,
+    host: &[u8],
+    n: usize,
+    ca_pem: &[u8],
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    alpn: &[u8],
+    deadline_ms: u64,
+) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+pub fn os_tls_peer_der(h: i64, out: &mut [u8]) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (1 <= result && result <= out.len())
+    writes out[0 .. out.len()];
+
+pub fn os_tls_alpn(h: i64, out: &mut [u8]) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1)
+        || (0 <= result && result <= 255 && result <= out.len())
+    writes out[0 .. out.len()];
+
+// Pure crypto (no effect). H4: each `F` below is uninterpreted; the only relation it gives is
+// that two successful calls with equal arguments write equal bytes. The runtime refuses
+// wrong key, nonce and seed lengths (host_crypto.c), so the full views of fixed-length
+// inputs are the used inputs.
+
+pub spec fn x25519_public_of(sk: Seq<u8>) -> Seq<u8>;
+pub spec fn x25519_shared_of(sk: Seq<u8>, pk: Seq<u8>) -> Seq<u8>;
+pub spec fn mlkem768_public_of(seed: Seq<u8>) -> Seq<u8>;
+pub spec fn mlkem768_decap_of(seed: Seq<u8>, ct: Seq<u8>) -> Seq<u8>;
+pub spec fn chacha_seal_of(key: Seq<u8>, nonce: Seq<u8>, aad: Seq<u8>, data: Seq<u8>) -> Seq<u8>;
+pub spec fn chacha_open_of(key: Seq<u8>, nonce: Seq<u8>, aad: Seq<u8>, data: Seq<u8>) -> Seq<u8>;
+pub spec fn argon2id_of(pass: Seq<u8>, salt: Seq<u8>, memory: int, time: int, lanes: int) -> Seq<u8>;
+pub spec fn bls_sign_of(sk: Seq<u8>, msg: Seq<u8>, dst: Seq<u8>, aug: Seq<u8>) -> Seq<u8>;
+
+pub fn os_x25519_public(sk: &[u8], out: &mut [u8]) -> i64
+    ensures (-4095 <= result && result <= -1) || (result == 32)
+    writes out[0 .. 32]
+    ensures result >= 0 ==> written(out) == x25519_public_of(sk@);
+
+pub fn os_x25519_shared(sk: &[u8], pk: &[u8], out: &mut [u8]) -> i64
+    ensures (-4095 <= result && result <= -1) || (result == 32)
+    writes out[0 .. 32]
+    ensures result >= 0 ==> written(out) == x25519_shared_of(sk@, pk@);
+
+pub fn os_mlkem768_public(seed: &[u8], out: &mut [u8]) -> i64
+    ensures (-4095 <= result && result <= -1) || (result == 1184)
+    writes out[0 .. 1184]
+    ensures result >= 0 ==> written(out) == mlkem768_public_of(seed@);
+
+pub fn os_mlkem768_decap(seed: &[u8], ct: &[u8], out: &mut [u8]) -> i64
+    ensures (-4095 <= result && result <= -1) || (result == 32)
+    writes out[0 .. 32]
+    ensures result >= 0 ==> written(out) == mlkem768_decap_of(seed@, ct@);
+
+// Verification promises its range only (04 §9.12 H4).
+pub fn os_mldsa65_verify(pk: &[u8], sig: &[u8], domain: &[u8], msg: &[u8], n: usize) -> i64
+    ensures (-4095 <= result && result <= -1) || (result == 0 || result == 1);
+
+pub fn os_chacha_seal(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    an: usize,
+    data: &[u8],
+    n: usize,
+    out: &mut [u8],
+) -> i64
+    ensures (-4095 <= result && result <= -1) || (result == n + 16)
+    writes out[0 .. n + 16]
+    ensures result >= 0
+        ==> written(out) == chacha_seal_of(key@, nonce@, prefix(aad@, an), prefix(data@, n));
+
+// For `n < 16` the window `[0, n - 16)` is not within the buffer: unchanged, `result < 0`.
+pub fn os_chacha_open(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    an: usize,
+    data: &[u8],
+    n: usize,
+    out: &mut [u8],
+) -> i64
+    ensures (-4095 <= result && result <= -1) || (result == n - 16)
+    writes out[0 .. n - 16]
+    ensures result >= 0
+        ==> written(out) == chacha_open_of(key@, nonce@, prefix(aad@, an), prefix(data@, n));
+
+pub fn os_argon2id(
+    pass: &[u8],
+    n: usize,
+    salt: &[u8],
+    memory: u32,
+    time: u32,
+    lanes: u32,
+    out: &mut [u8],
+) -> i64
+    ensures (-4095 <= result && result <= -1) || (result == 32)
+    writes out[0 .. 32]
+    ensures result >= 0
+        ==> written(out) == argon2id_of(prefix(pass@, n), salt@, memory, time, lanes);
+
+pub fn os_bls_sign(sk: &[u8], msg: &[u8], n: usize, dst: &[u8], aug: &[u8], out: &mut [u8]) -> i64
+    ensures (-4095 <= result && result <= -1) || (result == 96)
+    writes out[0 .. 96]
+    ensures result >= 0 ==> written(out) == bls_sign_of(sk@, prefix(msg@, n), dst@, aug@);
+
+// H6: the 0.1 contract of the byte wipe, as Ukehi states it today (symex.rs, `HostOp::Wipe`).
+// The only content clause of a host record; it concerns memory the program owns.
+pub fn os_wipe(out: &mut [u8]) -> i64
+    ensures result == 0
+    ensures forall |k in 0..out.len()| out[k] == 0;

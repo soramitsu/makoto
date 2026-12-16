@@ -16,6 +16,8 @@ def allLemmas : Bool := true
 def allFunctions : Bool := true
 def fixedRecords : Bool := true
 def optionalRecords : Bool := true
+def byteRecords : Bool := true
+def schemaRecords : Bool := true
 def rejectNonempty : Bool := true
 
 end NativeProof.AssumptionLedger.Source

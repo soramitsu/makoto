@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from mcp import Client, StdioServerParameters
 
 
@@ -43,7 +45,8 @@ class TransferTools(unittest.IsolatedAsyncioTestCase):
     def client(self, bin_dir=None):
         return Client(StdioServerParameters(
             command=sys.executable,
-            args=[str(SERVER), "--workspace", str(self.workspace), "--bin-dir", str(bin_dir or self.bin_dir)],
+            args=["-B", str(SERVER), "--workspace", str(self.workspace), "--bin-dir", str(bin_dir or self.bin_dir)],
+            env={"KAMOTSU_EVIDENCE_CACHE": str(self.workspace / "evidence-cache"), "KAMOTSU_JOBS": "2"},
         ))
 
     async def records(self, client, name, *, exit_code=0, **arguments):
@@ -65,7 +68,7 @@ class TransferTools(unittest.IsolatedAsyncioTestCase):
             tools = await client.list_tools()
             self.assertCountEqual(
                 [tool.name for tool in tools.tools],
-                ["check", "list_obligations", "explain", "proof_coverage", "verify"],
+                ["check", "review", "compat", "list_obligations", "explain", "proof_coverage", "verify"],
             )
             checked = await self.records(client, "check")
             self.assertEqual([r["package"] for r in checked if r["kind"] == "check"], ["transfer"])
@@ -89,6 +92,45 @@ class TransferTools(unittest.IsolatedAsyncioTestCase):
             self.assertIn("K0602", [r["code"] for r in unknown if r["kind"] == "diagnostic"])
         self.assertEqual(lock.read_bytes(), original)
 
+    async def test_review_pin_and_directional_compatibility(self):
+        baseline = self.workspace / "approved"
+        shutil.copytree(self.package, baseline)
+        lock = (baseline / "Kamotsu.lock").read_bytes()
+        async with self.client() as client:
+            records = await self.records(client, "review", package="approved")
+            review, = [r for r in records if r["kind"] == "review"]
+            pin = review["digest"]
+            self.assertEqual(review["subject"]["interfaces"][0]["module"], "bank")
+            await self.records(client, "check", expected_review=pin)
+            same = await self.records(client, "compat", baseline="approved")
+            self.assertEqual([r["verdict"] for r in same if r["kind"] == "compat"], ["compatible"])
+
+            for filename, before, after in (
+                ("bank.mkt", "from < amount", "from <= amount"),
+                ("bank.spec.mkt", "old(from) >= amount", "old(from) > amount"),
+            ):
+                path = self.package / "src" / filename
+                original = path.read_text()
+                self.assertEqual(original.count(before), 1)
+                path.write_text(original.replace(before, after))
+            refused = await self.records(client, "check", expected_review=pin, exit_code=1)
+            self.assertIn("O0915", [r["code"] for r in refused if r["kind"] == "diagnostic"])
+            changed = await self.records(client, "compat", baseline="approved", exit_code=1)
+            comparison, = [r for r in changed if r["kind"] == "compat"]
+            self.assertEqual(comparison["verdict"], "incompatible")
+            self.assertEqual(comparison["interface_changes"][0]["module"], "bank")
+            self.assertIn("old(from) >= amount", comparison["counterexample"]["old_clause"])
+
+            for tool, extras in (("review", {"write": "payload"}), ("check", {"expected_review": "invalid"})):
+                result = await client.call_tool(tool, {"package": "transfer", **extras})
+                self.assertTrue(result.is_error)
+                self.assertIsNone(result.structured_content)
+
+        self.assertFalse((self.package / "payload").exists())
+        for root in (baseline, self.package):
+            self.assertFalse((root / "target/kamotsu/compat").exists())
+            self.assertEqual((root / "Kamotsu.lock").read_bytes(), lock)
+
     async def test_verify_refuses_invalid_certificate(self):
         (self.package / "invalid.ofuda").write_bytes(b"{}")
         (self.package / "artifact").write_bytes(b"")
@@ -104,10 +146,14 @@ class TransferTools(unittest.IsolatedAsyncioTestCase):
     async def test_workspace_boundary(self):
         link = self.package / "external.ofuda"
         link.symlink_to(TRANSFER / "Kamotsu.lock")
+        (self.workspace / "outside").symlink_to(TRANSFER, target_is_directory=True)
         async with self.client() as client:
             for tool, arguments in [
                 ("check", {"package": str(TRANSFER)}),
+                ("compat", {"package": "transfer", "baseline": "outside"}),
+                ("compat", {"package": "outside", "baseline": "transfer"}),
                 ("verify", {"package": "transfer", "ofuda": link.name, "artifact": "artifact"}),
+                ("verify", {"package": "transfer", "ofuda": "a.ofuda", "artifact": "a", "reviews": "../outside"}),
             ]:
                 with self.subTest(tool=tool):
                     result = await client.call_tool(tool, arguments)
@@ -139,7 +185,7 @@ class TransferTools(unittest.IsolatedAsyncioTestCase):
     async def test_verify_release(self):
         build = await asyncio.to_thread(
             subprocess.run,
-            [self.bin_dir / "kamotsu", "build", "--release", "--native-proofs"],
+            [self.bin_dir / "kamotsu", "build", "--release", "--native-proofs", "--unreviewed"],
             cwd=self.package, capture_output=True, text=True, timeout=240,
         )
         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
@@ -147,8 +193,33 @@ class TransferTools(unittest.IsolatedAsyncioTestCase):
         lock = self.package / "Kamotsu.lock"
         original = lock.read_bytes()
         async with self.client() as client:
-            verified = await self.records(client, "verify", **files)
-            self.assertEqual([r["outcome"] for r in verified if r["kind"] == "verify"], ["accepted"])
+            records = await self.records(client, "review")
+            pin, = [r["digest"] for r in records if r["kind"] == "review"]
+            unsigned = await self.records(client, "verify", **files, expected_review=pin, exit_code=1)
+            self.assertIn("O0915", [r["code"] for r in unsigned if r["kind"] == "diagnostic"])
+            wrong = await self.records(client, "verify", **files, expected_review="sha256:" + "0" * 64, exit_code=1)
+            self.assertIn("O0915", [r["code"] for r in wrong if r["kind"] == "diagnostic"])
+
+            # Only the test fixture signs. The MCP tools only inspect and verify.
+            export = await asyncio.to_thread(
+                subprocess.run,
+                [self.bin_dir / "kamotsu", "review", "--write", "payload.json"],
+                cwd=self.package, capture_output=True, text=True, timeout=240,
+            )
+            self.assertEqual(export.returncode, 0, export.stdout + export.stderr)
+            signer = Ed25519PrivateKey.generate()
+            public = signer.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+            (self.package / "review.toml").write_text(
+                f"[specification]\nreview_attestations = 1\nreviewers = ['ed25519:{public}']\n"
+            )
+            approvals = self.package / "approvals"
+            approvals.mkdir()
+            signed = dict(files, policy="review.toml", reviews="approvals", expected_review=pin)
+            missing = await self.records(client, "verify", **signed, exit_code=1)
+            self.assertIn("O0915", [r["code"] for r in missing if r["kind"] == "diagnostic"])
+            (approvals / f"{public}.sig").write_bytes(signer.sign((self.package / "payload.json").read_bytes()))
+            approved = await self.records(client, "verify", **signed)
+            self.assertEqual([r["digest"] for r in approved if r["kind"] == "review-verified"], [pin])
 
             # Kamotsu locates the bundle beside the presented certificate. Only
             # the alias has matching evidence; the symlink target stands alone.
@@ -156,16 +227,17 @@ class TransferTools(unittest.IsolatedAsyncioTestCase):
             shutil.copyfile(release / "transfer.ofuda", release / "lone-cert.ofuda")
             (release / "alias.ofuda").symlink_to("lone-cert.ofuda")
             await asyncio.to_thread(shutil.copytree, release / "transfer.evidence", release / "alias.evidence")
-            alias = await self.records(client, "verify", ofuda="target/release/alias.ofuda", artifact=files["artifact"])
+            alias = await self.records(client, "verify", ofuda="target/release/alias.ofuda", artifact=files["artifact"], policy="review.toml", reviews="approvals")
             self.assertEqual([r["outcome"] for r in alias if r["kind"] == "verify"], ["accepted"])
 
-            (self.package / "stricter.toml").write_text("[specification]\npositive_examples = 3\n")
-            refused = await self.records(client, "verify", **files, policy="stricter.toml", exit_code=1)
+            (self.package / "stricter.toml").write_text("[specification]\npositive_examples = 3\n"
+                                                        f"reviewers = ['ed25519:{public}']\n")
+            refused = await self.records(client, "verify", **files, policy="stricter.toml", reviews="approvals", exit_code=1)
             self.assertIn("O0913", [r["code"] for r in refused if r["kind"] == "diagnostic"])
 
             with (self.package / files["artifact"]).open("ab") as artifact:
                 artifact.write(b"\x00")
-            refused = await self.records(client, "verify", **files, exit_code=1)
+            refused = await self.records(client, "verify", **signed, exit_code=1)
             self.assertIn("K0403", [r["code"] for r in refused if r["kind"] == "diagnostic"])
         self.assertEqual(lock.read_bytes(), original)
 

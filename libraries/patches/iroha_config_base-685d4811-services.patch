@@ -1,0 +1,2281 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index ffb3ad1..215ba24 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -4,7 +4,8 @@ version = "0.1.0"
+ edition = "2027"
+ 
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ 
+ [library]
+ modules = ["config_literal", "profile_address", "source_graph"]
+@@ -14,4 +15,4 @@ norito = { path = "../norito" }
+ toml = { path = "../toml" }
+ 
+ [capabilities]
+-io = true
++fs = true
+diff --git a/Kotowari.toml b/Kotowari.toml
+new file mode 100644
+index 0000000..c0ccea8
+--- /dev/null
++++ b/Kotowari.toml
+@@ -0,0 +1,3 @@
++# The reader needs file access. The conformance driver has its own manifest.
++[capabilities]
++allow = ["fs"]
+diff --git a/README.md b/README.md
+index 37a7829..297ab4c 100644
+--- a/README.md
++++ b/README.md
+@@ -10,7 +10,24 @@ Each read checks the native device, inode, link count, size, modification and ch
+ 
+ ## Verify
+ 
+-Use the [source-bound file host compiler](https://github.com/soramitsu/makoto/pull/3) and the declared sibling Kamotsu libraries. The public compiler branch includes `os_file_snapshot` with a fixed 64-byte record. Filesystem conformance uses its checked native back end.
++Use the Makoto 0.2 services export with its pinned TOML, Norito, SHA-2
++and SIMD UTF-8 dependencies. The reader declares `uses fs`. Its separate
++conformance driver uses `env` for the argument vector, `io` for scratch
++space and output, and `fs` to read the source files.
++
++The included verifier policy grants the library file access only. A
++local rehearsal with `--unreviewed` still requires every proof and an
++empty assumption ledger. Specification approval is separate.
++
++```sh
++kamotsu build --release --unreviewed
++kamotsu verify --unreviewed --policy Kotowari.toml \
++    target/release/iroha_config_base.ofuda target/release/iroha_config_base
++kamotsu build --release --unreviewed --locked
++```
++
++To compare the source order and refusals with the Rust implementation,
++set `IROHA` to the source tree used to build the reference.
+ 
+ ```sh
+ kamotsu --package . test --native
+diff --git a/conformance/Kamotsu.toml b/conformance/Kamotsu.toml
+index 2d31932..a51dfd2 100644
+--- a/conformance/Kamotsu.toml
++++ b/conformance/Kamotsu.toml
+@@ -1,10 +1,16 @@
+ [package]
+-name="source_vectors"
+-version="0.1.0"
+-edition="2027"
++name = "source_vectors"
++version = "0.1.0"
++edition = "2027"
++
+ [toolchain]
+-makoto="0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
+ [capabilities]
+-io=true
++env = true
++io = true
++fs = true
++
+ [dependencies]
+-iroha_config_base={path=".."}
++iroha_config_base = { path = ".." }
+diff --git a/conformance/src/main.mkt b/conformance/src/main.mkt
+index 248bf9f..66aefe1 100644
+--- a/conformance/src/main.mkt
++++ b/conformance/src/main.mkt
+@@ -1,6 +1,6 @@
+ // Print the original graph's path order, without exposing the contents of any source.
+ fn graph(path: &[u8], n: usize, arena: &mut [u8], paths: &mut [u8]) -> u8
+-    uses io
++    uses io, fs
+ {
+     let loaded = source_graph::read(&path, n, &mut arena, &mut paths);
+     let wiped = os_wipe(&mut arena);
+@@ -40,7 +40,7 @@ fn graph(path: &[u8], n: usize, arena: &mut [u8], paths: &mut [u8]) -> u8
+     0
+ }
+ fn main() -> u8
+-    uses io
++    uses io, env, fs
+ {
+     let mut path = [0u8; 4096];
+     let n = os_arg(1, &mut path);
+diff --git a/src/config_literal.mkt b/src/config_literal.mkt
+index 495a5da..743298a 100644
+--- a/src/config_literal.mkt
++++ b/src/config_literal.mkt
+@@ -9,32 +9,27 @@ pub fn nibble(c: u8) -> Option<u8> {
+         None
+     }
+ }
+-pub fn checked(data: &[u8], s: Span, tag: &[u8]) -> Option<Span> {
+-    if s.start > s.end || s.end > data.len() || s.end - s.start <= tag.len() + 6 {
+-        return None;
+-    }
+-    let mut i: usize = 0;
+-    while i < tag.len()
+-        decreases tag.len() - i
+-    {
+-        if data[s.start + i] != tag[i] {
+-            return None;
+-        }
+-        i += 1;
+-    }
+-    let at = s.start + tag.len();
+-    let stop = s.end - 5;
+-    if data[at] != 58 || data[stop] != 35 {
+-        return None;
+-    }
++
++fn checksum(data: &[u8], start: usize, stop: usize) -> u16
++    requires start <= stop <= data.len()
++    ensures result == config_literal::crc(data, start as int, stop as int)
++{
+     let mut crc = 0xffffu16;
+-    i = s.start;
++    let mut i = start;
+     while i < stop
++        invariant start <= i <= stop
++        invariant crc == config_literal::crc(data, start as int, i as int)
+         decreases stop - i
+     {
+         crc ^= (data[i] as u16) << 8;
+         let mut bit: usize = 0;
+         while bit < 8
++            invariant bit <= 8
++            invariant crc
++                == bits(
++                    config_literal::crc(data, start as int, i as int) ^ ((data[i] as u16) << 8),
++                    bit as int,
++                )
+             decreases 8 - bit
+         {
+             let high = (crc & 0x8000u16) != 0;
+@@ -46,13 +41,49 @@ pub fn checked(data: &[u8], s: Span, tag: &[u8]) -> Option<Span> {
+         }
+         i += 1;
+     }
++    crc
++}
++
++fn digit_at(value: u16, index: usize) -> u8
++    requires index < 4
++    ensures result == digit(value, index as int)
++{
+     let digits = b"0123456789ABCDEF";
++    let shift = (12 - 4 * index) as u32;
++    digits[((value >> shift) & 15u16) as usize]
++}
++
++pub fn checked(data: &[u8], s: Span, tag: &[u8]) -> Option<Span> {
++    if s.start > s.end
++        || s.end > data.len()
++        || s.end - s.start <= 6
++        || tag.len() >= s.end - s.start - 6 {
++        return None;
++    }
++    let mut i: usize = 0;
++    while i < tag.len()
++        invariant i <= tag.len()
++        invariant forall |j in 0..i| data[s.start + j] == tag[j]
++        decreases tag.len() - i
++    {
++        if data[s.start + i] != tag[i] {
++            return None;
++        }
++        i += 1;
++    }
++    let at = s.start + tag.len();
++    let stop = s.end - 5;
++    if data[at] != 58 || data[stop] != 35 {
++        return None;
++    }
++    let crc = checksum(&data, s.start, stop);
+     i = 0;
+     while i < 4
++        invariant i <= 4
++        invariant forall |j in 0..i| data[stop + 1 + j] == digit(crc, j)
+         decreases 4 - i
+     {
+-        let shift = (12 - 4 * i) as u32;
+-        if data[stop + 1 + i] != digits[((crc >> shift) & 15u16) as usize] {
++        if data[stop + 1 + i] != digit_at(crc, i) {
+             return None;
+         }
+         i += 1;
+diff --git a/src/config_literal.spec.mkt b/src/config_literal.spec.mkt
+index a1c95e1..afb2bd3 100644
+--- a/src/config_literal.spec.mkt
++++ b/src/config_literal.spec.mkt
+@@ -1,5 +1,88 @@
+ use payload::Span;
++
++pub spec fn hex_digit(c: u8) -> int {
++    if 48 <= c <= 57 {
++        c - 48
++    } else if 65 <= c <= 70 {
++        c - 55
++    } else if 97 <= c <= 102 {
++        c - 87
++    } else {
++        -1
++    }
++}
++
+ /// Decode one hexadecimal digit in either case.
+-pub fn nibble(c: u8) -> Option<u8>;
++pub fn nibble(c: u8) -> Option<u8>
++    ensures match result {
++        Some(v) => v == hex_digit(c),
++        None => hex_digit(c) == -1,
++    }
++    ensures result
++        == (if c >= 48 && c <= 57 {
++            Some((c - 48) as u8)
++        } else if c >= 65 && c <= 70 {
++            Some((c - 55) as u8)
++        } else if c >= 97 && c <= 102 {
++            Some((c - 87) as u8)
++        } else {
++            None
++        });
++
++spec fn bits(seed: u16, n: int) -> u16
++    requires 0 <= n <= 8
++    decreases n
++{
++    if n == 0 {
++        seed
++    } else {
++        let prev = bits(seed, n - 1);
++        let shifted = (prev & 0x7fffu16) << 1;
++        if (prev & 0x8000u16) != 0 { shifted ^ 0x1021u16 } else { shifted }
++    }
++}
++
++spec fn crc(data: Seq<u8>, start: int, end: int) -> u16
++    requires 0 <= start <= end <= data.len()
++    decreases end - start
++{
++    if end == start {
++        0xffffu16
++    } else {
++        let prev = crc(data, start, end - 1);
++        bits(prev ^ ((data[end - 1] as u16) << 8), 8)
++    }
++}
++
++spec fn digit(value: u16, index: int) -> u8
++    requires 0 <= index < 4
++{
++    let digits = b"0123456789ABCDEF";
++    let shift = (12 - 4 * index) as u32;
++    digits[((value >> shift) & 15u16) as int]
++}
++
++pub spec fn matches(data: Seq<u8>, s: Span, tag: Seq<u8>) -> bool {
++    let stop = s.end - 5;
++    s.end <= data.len()
++        && s.start + tag.len() + 1 < stop
++        && data.subrange(s.start, s.start + tag.len()) == tag
++        && data[s.start + tag.len()] == 58
++        && data[stop] == 35
++        && (forall |i in 0..4| data[stop + 1 + i] == digit(crc(data, s.start as int, stop), i))
++}
++
+ /// Verify the stock Norito tag, nonempty body and uppercase CRC-16/CCITT, and return its body.
+-pub fn checked(data: &[u8], s: Span, tag: &[u8]) -> Option<Span>;
++pub fn checked(data: &[u8], s: Span, tag: &[u8]) -> Option<Span>
++    ensures match result {
++        Some(body) => matches(data, s, tag)
++            && body.start == s.start + tag.len() + 1
++            && body.start < body.end
++            && body.end + 5 == s.end,
++        None => !matches(data, s, tag),
++    };
++
++example nibble(102) == Some(15);
++example nibble(71) != Some(16);
++example checked(b"!x:6#01FE!", Span { start: 1, end: 9 }, b"x") == Some(Span { start: 3, end: 4 });
++example checked(b"!x:6#01fe!", Span { start: 1, end: 9 }, b"x") != Some(Span { start: 3, end: 4 });
+diff --git a/src/profile_address.mkt b/src/profile_address.mkt
+index d351a68..53112f6 100644
+--- a/src/profile_address.mkt
++++ b/src/profile_address.mkt
+@@ -1,117 +1,302 @@
+-fn number(data: &[u8], start: usize, end: usize, max: u32) -> Option<u16> {
+-    if start >= end || end > data.len() {
+-        return None;
+-    }
+-    let mut i = start;
+-    if data[i] == 43 {
+-        i += 1;
+-    }
+-    if i == end {
+-        return None;
++fn parse_digits(data: &[u8], start: usize, end: usize, max: u32) -> Option<u16>
++    requires start <= end <= data.len() && max <= 65535
++    ensures match result {
++        Some(v) => decimal(data, end as int, end - start, 0, max) == v,
++        None => decimal(data, end as int, end - start, 0, max) == -1,
+     }
+-    let mut n = 0u32;
+-    while i < end
+-        decreases end - i
++{
++    let mut n = end - start;
++    let mut value = 0u32;
++    while n > 0
++        invariant n <= end && value <= max
++        invariant decimal(data, end as int, end - start, 0, max)
++            == decimal(data, end as int, n as int, value, max)
++        decreases n
+     {
+-        let c = data[i];
++        let c = data[end - n];
+         if c < 48 || c > 57 {
+             return None;
+         }
+-        let d = (c - 48) as u32;
+-        if n > (max - d) / 10 {
++        let next = value * 10 + (c - 48) as u32;
++        if next > max {
+             return None;
+         }
+-        n = n * 10 + d;
+-        i += 1;
++        value = next;
++        n -= 1;
+     }
+-    Some(n as u16)
++    Some(value as u16)
+ }
+-fn ipv4(data: &[u8], s: Span, out: &mut [u8; 16]) -> bool {
+-    let mut at = s.start;
+-    let mut i: usize = 0;
+-    while i < 4
+-        decreases 4 - i
++
++fn number(data: &[u8], start: usize, end: usize, max: u32) -> Option<u16>
++    ensures match result {
++        Some(v) => read_number(data, start, end, max) == v,
++        None => read_number(data, start, end, max) == -1,
++    }
++{
++    if start >= end || end > data.len() || max > 65535 {
++        return None;
++    }
++    let first = if data[start] == 43 { start + 1 } else { start };
++    if first == end { None } else { parse_digits(&data, first, end, max) }
++}
++
++fn scan(data: &[u8], start: usize, end: usize, c: u8) -> usize
++    requires start <= end <= data.len()
++    ensures start <= result <= end
++    ensures result == delimiter(data, end as int, end - start, c)
++{
++    let mut n = end - start;
++    while n > 0
++        invariant n <= end - start
++        invariant delimiter(data, end as int, end - start, c)
++            == delimiter(data, end as int, n as int, c)
++        decreases n
+     {
+-        let mut end = at;
+-        while end < s.end && data[end] != 46
+-            decreases s.end - end
+-        {
+-            end += 1;
++        if data[end - n] == c {
++            return end - n;
+         }
+-        match number(&data, at, end, 255) {
+-            Some(v) => {
+-                out[i] = v as u8;
+-            }
++        n -= 1;
++    }
++    end
++}
++
++fn ipv4(data: &[u8], s: Span, out: &mut [u8; 16]) -> bool
++    ensures result == octets(data, s.start, s.end, 4)
++{
++    let mut start = s.start;
++    let end = s.end;
++    let mut n: usize = 4;
++    while n > 0
++        invariant n <= 4
++        invariant octets(data, s.start, s.end, 4) == octets(data, start, end, n as int)
++        decreases n
++    {
++        if start >= end || end > data.len() {
++            return false;
++        }
++        let sep = scan(&data, start, end, 46);
++        let word = match number(&data, start, sep, 255) {
++            Some(v) => v,
+             None => {
+                 return false;
+             }
++        };
++        if word > 255 {
++            return false;
+         }
+-        if i == 3 {
+-            return end == s.end;
++        out[4 - n] = word as u8;
++        if n == 1 {
++            return sep == end;
+         }
+-        if end == s.end {
++        if sep == end {
+             return false;
+         }
+-        at = end + 1;
+-        i += 1;
++        start = sep + 1;
++        n -= 1;
+     }
+     false
+ }
+-fn groups(data: &[u8], start: usize, end: usize, words: &mut [u16; 8]) -> Option<usize> {
+-    if start == end {
+-        return Some(0usize);
++fn canonical_octet_text(data: &[u8], first: usize, end: usize) -> bool
++    ensures result == canonical_octets(data, first, end, 4)
++{
++    let mut n: usize = 4;
++    let mut start = first;
++    while n > 0
++        invariant n <= 4
++        invariant canonical_octets(data, first, end, 4)
++            == canonical_octets(data, start, end, n as int)
++        decreases n
++    {
++        if start >= end || end > data.len() {
++            return false;
++        }
++        let sep = scan(&data, start, end, 46);
++        if sep <= start || data[start] == 43 || (sep - start > 1 && data[start] == 48) {
++            return false;
++        }
++        if n == 1 {
++            return sep == end;
++        }
++        if sep == end {
++            return false;
++        }
++        start = sep + 1;
++        n -= 1;
++    }
++    false
++}
++
++fn v4_literal(data: &[u8], begin: usize, end: usize, port: u16, ip: [u8; 16]) -> Option<Address>
++    requires begin < end <= data.len()
++    ensures match result {
++        Some(a) => a.kind == 0
++            && a.port == port
++            && 0 < a.length <= 15
++            && a.ip == ip
++            && a.length == end - begin
++            && canonical_octets(data, begin, end, 4),
++        None => end - begin > 15 || !canonical_octets(data, begin, end, 4),
++    }
++    ensures forall |k in 0..end - begin|
++        match result {
++            Some(a) => a.host[k] == data[begin + k],
++            None => true,
++        }
++{
++    if end - begin > 15 || !canonical_octet_text(&data, begin, end) {
++        return None;
++    }
++    let mut host = [0u8; 253];
++    let mut i: usize = 0;
++    while i < end - begin
++        invariant i <= end - begin
++        invariant forall |k in 0..i| host[k] == data[begin + k]
++        decreases end - begin - i
++    {
++        host[i] = data[begin + i];
++        i += 1;
++    }
++    Some(Address { kind: 0, ip: ip, host: host, length: end - begin, port: port })
++}
++
++fn hex_word(data: &[u8], start: usize, end: usize) -> Option<u16>
++    requires start < end <= data.len() && end - start <= 4
++    ensures match result {
++        Some(v) => hex_digits(data, end as int, end - start, 0) == v,
++        None => hex_digits(data, end as int, end - start, 0) == -1,
++    }
++{
++    let mut n = end - start;
++    let mut w = 0u16;
++    while n > 0
++        invariant n <= end
++        invariant hex_digits(data, end as int, end - start, 0)
++            == hex_digits(data, end as int, n as int, w)
++        decreases n
++    {
++        let d = match config_literal::nibble(data[end - n]) {
++            Some(v) => v,
++            None => {
++                assert config_literal::hex_digit(data[end - n]) == -1;
++                return None;
++            }
++        };
++        assert d == config_literal::hex_digit(data[end - n]);
++        if w > 4095 || d > 15 {
++            return None;
++        }
++        w = w * 16 + d as u16;
++        n -= 1;
++    }
++    Some(w)
++}
++
++fn groups(data: &[u8], start: usize, end: usize, words: &mut [u16; 8]) -> Option<usize>
++    ensures match result {
++        Some(v) => group_count(data, start, end, 8) == v
++            && projection(data, start, end, 8, old(words), false) == width(packed(words, 8))
++            && projection(data, start, end, 8, old(words), true) == marker(packed(words, 8)),
++        None => group_count(data, start, end, 8) == -1,
++    }
++{
++    if start > end || end > data.len() {
++        return None;
+     }
+     let mut at = start;
+-    let mut k: usize = 0;
++    let mut left: usize = 8;
+     while at < end
+-        decreases end - at
++        invariant at <= end && left <= 8
++        invariant projection(data, start, end, 8, old(words), false)
++            == projection(data, at, end, left as int, words, false)
++        invariant projection(data, start, end, 8, old(words), true)
++            == projection(data, at, end, left as int, words, true)
++        invariant group_count(data, start, end, 8) == group_count(data, at, end, left as int)
++        decreases left
+     {
+-        if k == 8 {
++        if left == 0 {
+             return None;
+         }
+-        let mut pos = at;
+-        let mut w = 0u16;
+-        while pos < end && data[pos] != 58
+-            decreases end - pos
+-        {
+-            if pos - at == 4 {
+-                return None;
+-            }
+-            let d = match config_literal::nibble(data[pos]) {
+-                Some(v) => v,
+-                None => {
+-                    return None;
+-                }
+-            };
+-            w = (w << 4) | (d as u16);
+-            pos += 1;
+-        }
+-        if at == pos {
++        let pos = scan(&data, at, end, 58);
++        if pos <= at || pos - at > 4 || (pos < end && pos + 1 == end) {
+             return None;
+         }
+-        words[k] = w;
+-        k += 1;
+-        at = pos;
+-        if at < end {
+-            at += 1;
+-            if at == end {
++        let w = match hex_word(&data, at, pos) {
++            Some(v) => v,
++            None => {
+                 return None;
+             }
+-        }
++        };
++        assert w == group_value(data, at, pos as int);
++        assert next_group(pos as int, end) == (if pos < end { pos + 1 } else { pos as int });
++        words[8 - left] = w;
++        at = if pos < end { pos + 1 } else { pos };
++        left -= 1;
+     }
+-    Some(k)
++    Some(8 - left)
+ }
+-fn ipv6(data: &[u8], s: Span, out: &mut [u8; 16]) -> bool {
+-    let mut cut = s.end;
+-    let mut i = s.start;
+-    while i < s.end && cut == s.end
+-        decreases s.end - i
++
++fn compression(data: &[u8], start: usize, end: usize) -> usize
++    requires start <= end <= data.len()
++    ensures start <= result <= end
++    ensures result == doubled(data, end as int, end - start)
++{
++    let mut n = end - start;
++    while n > 1
++        invariant n <= end - start
++        invariant doubled(data, end as int, end - start) == doubled(data, end as int, n as int)
++        decreases n
+     {
+-        if data[i] == 58 && i + 1 < s.end && data[i + 1] == 58 {
+-            cut = i;
++        if data[end - n] == 58 && data[end - n + 1] == 58 {
++            return end - n;
+         }
++        n -= 1;
++    }
++    end
++}
++
++fn append_tail(words: &mut [u16; 8], tail: &[u16; 8], m: usize)
++    requires m <= 8
++    ensures words == with_tail(old(words), tail, m as int, m as int)
++{
++    let mut i: usize = 0;
++    while i < m
++        invariant i <= m
++        invariant words == with_tail(old(words), tail, m as int, i as int)
++        decreases m - i
++    {
++        words[8 - m + i] = tail[i];
++        i += 1;
++    }
++}
++
++fn pack_words(words: &[u16; 8], out: &mut [u8; 16])
++    requires out == [0u8; 16]
++    ensures out == packed(words, 8)
++{
++    let mut i: usize = 0;
++    while i < 8
++        invariant i <= 8
++        invariant out == packed(words, i as int)
++        decreases 8 - i
++    {
++        out[i * 2] = (words[i] >> 8) as u8;
++        out[i * 2 + 1] = (words[i] & 255u16) as u8;
+         i += 1;
+     }
++}
++
++fn ipv6(data: &[u8], s: Span, out: &mut [u8; 16]) -> bool
++    requires out == [0u8; 16]
++    ensures result == ipv6_host(data, s.start, s.end)
++    ensures result && cut_point(data, s.start, s.end) == s.end ==>
++        width(out) == projection(data, s.start, s.end, 8, [0u16; 8], false)
++        && marker(out) == projection(data, s.start, s.end, 8, [0u16; 8], true)
++{
++    if s.start >= s.end || s.end > data.len() {
++        return false;
++    }
++    let cut = compression(&data, s.start, s.end);
++    assert cut == cut_point(data, s.start, s.end);
+     let mut words = [0u16; 8];
+     let head = groups(&data, s.start, cut, &mut words);
+     let n = match head {
+@@ -124,7 +309,13 @@ fn ipv6(data: &[u8], s: Span, out: &mut [u8; 16]) -> bool {
+         if n != 8 {
+             return false;
+         }
++        assert ipv6_host(data, s.start, s.end);
++        pack_words(&words, &mut out);
++        return true;
+     } else {
++        if cut >= s.end || s.end - cut < 2 {
++            return false;
++        }
+         let mut tail = [0u16; 8];
+         let read = groups(&data, cut + 2, s.end, &mut tail);
+         let m = match read {
+@@ -133,40 +324,150 @@ fn ipv6(data: &[u8], s: Span, out: &mut [u8; 16]) -> bool {
+                 return false;
+             }
+         };
+-        if n + m >= 8 {
++        if n >= 8 || m >= 8 - n {
+             return false;
+         }
+-        i = 0;
+-        while i < m
+-            decreases m - i
+-        {
+-            words[8 - m + i] = tail[i];
+-            i += 1;
++        append_tail(&mut words, &tail, m);
++    }
++    assert ipv6_host(data, s.start, s.end);
++    pack_words(&words, &mut out);
++    true
++}
++fn compression_end(ip: &[u8; 16]) -> usize
++    ensures result == run_end(ip, 8)
++    ensures result <= 8 && 0 <= zero_suffix(ip, result as int) <= result
++{
++    let mut zeroes: usize = 0;
++    let mut longest: usize = 0;
++    let mut best: usize = 0;
++    let mut i: usize = 0;
++    while i < 8
++        invariant i <= 8 && zeroes <= i && longest <= best <= i
++        invariant zeroes == zero_suffix(ip, i as int)
++        invariant best == run_end(ip, i as int)
++        invariant longest == zero_suffix(ip, best as int)
++        decreases 8 - i
++    {
++        if ip[2 * i] != 0 || ip[2 * i + 1] != 0 {
++            zeroes = 0;
++        } else {
++            zeroes += 1;
+         }
++        i += 1;
++        assert zeroes == zero_suffix(ip, i as int);
++        if zeroes >= 2 && zeroes > longest {
++            longest = zeroes;
++            best = i;
++        }
++    }
++    best
++}
++
++fn compression_begin(ip: &[u8; 16], right: usize) -> usize
++    requires right <= 8
++    ensures result == run_begin(ip, right as int)
++    ensures result <= right
++{
++    let mut i = right;
++    while i > 0 && ip[2 * (i - 1)] == 0 && ip[2 * (i - 1) + 1] == 0
++        invariant i <= right
++        invariant zero_suffix(ip, right as int) == right - i + zero_suffix(ip, i as int)
++        decreases i
++    {
++        i -= 1;
++    }
++    i
++}
++
++fn print_hex(host: &mut [u8; 253], at: usize, word: u16) -> usize
++    requires at <= 249
++    ensures result == at + hex_width(word) && at < result <= at + 4
++{
++    let chars = b"0123456789abcdef";
++    let size: usize = if word < 16 { 1 } else if word < 256 { 2 } else if word < 4096 { 3 } else { 4 };
++    assert size == hex_width(word);
++    let mut i: usize = 0;
++    while i < size
++        decreases size - i
++    {
++        let shift = ((size - 1 - i) * 4) as u32;
++        host[at + i] = chars[((word >> shift) & 15u16) as usize];
++        i += 1;
+     }
+-    i = 0;
++    at + size
++}
++
++fn ipv6_text(host: &mut [u8; 253], ip: &[u8; 16]) -> usize
++    ensures 0 < result <= 40 && result == width(ip)
++    ensures marker(ip) >= 0 ==> marker(ip) + 1 < result
++        && host[marker(ip)] == 58 && host[marker(ip) + 1] == 58
++{
++    let right = compression_end(&ip);
++    let left = compression_begin(&ip, right);
++    let mut mark: usize = 0;
++    let mut at: usize = 0;
++    let mut i: usize = 0;
+     while i < 8
++        invariant i <= 8 && at <= 5 * i
++        invariant i > 0 ==> at > 0
++        invariant at == columns(ip, left as int, right as int, i as int)
++        invariant left < right && left < i ==> mark == columns(ip, left as int, right as int, left as int)
++            && mark + 2 <= at
+         decreases 8 - i
+     {
+-        out[i * 2] = (words[i] >> 8) as u8;
+-        out[i * 2 + 1] = (words[i] & 255u16) as u8;
++        if left <= i && i < right {
++            if i == left {
++                mark = at;
++                at += 2;
++            }
++        } else {
++            if i > 0 && i != right {
++                host[at] = 58;
++                at += 1;
++            }
++            let word = ((ip[i * 2] as u16) << 8) | (ip[i * 2 + 1] as u16);
++            assert word == ip_word(ip, i as int);
++            let end = print_hex(&mut host, at, word);
++            at = end;
++        }
+         i += 1;
+     }
+-    true
++    assert at == width(ip);
++    if left < right {
++        assert mark == marker(ip);
++        host[mark] = 58;
++        host[mark + 1] = 58;
++    }
++    at
+ }
+-fn digits(out: &mut [u8; 253], at: usize, n: u16, base: u16) -> usize {
++
++fn digits(out: &mut [u8; 253], at: usize, n: u16, base: u16) -> usize
++    ensures (base == 10 || base == 16) && at <= 248 ==> at < result <= at + 5
++{
++    if (base != 10 && base != 16) || at > 248 {
++        return 0;
++    }
+     let chars = b"0123456789abcdef";
+     let mut b = [0u8; 5];
+     let mut count: usize = 1;
+     let mut v = n;
+-    b[0] = chars[(v % base) as usize];
+-    v /= base;
++    b[0] = chars[(if base == 10 { v % 10 } else { v % 16 }) as usize];
++    v = if base == 10 { v / 10 } else { v / 16 };
+     while v > 0
+-        decreases v
++        invariant 1 <= count <= 5
++        invariant count >= 1 ==> v <= 6553
++        invariant count >= 2 ==> v <= 655
++        invariant count >= 3 ==> v <= 65
++        invariant count >= 4 ==> v <= 6
++        invariant count >= 5 ==> v == 0
++        decreases 5 - count
+     {
+-        b[count] = chars[(v % base) as usize];
++        if count >= 5 {
++            return 0;
++        }
++        b[count] = chars[(if base == 10 { v % 10 } else { v % 16 }) as usize];
+         count += 1;
+-        v /= base;
++        v = if base == 10 { v / 10 } else { v / 16 };
+     }
+     let end = at + count;
+     let mut i: usize = 0;
+@@ -178,85 +479,171 @@ fn digits(out: &mut [u8; 253], at: usize, n: u16, base: u16) -> usize {
+     }
+     end
+ }
+-fn address_text(addr: &mut Address) {
++fn address_text(host: &mut [u8; 253], ip: &[u8; 16], kind: u8) -> usize
++    ensures 0 < result <= 48
++    ensures kind == 1 ==> result == width(ip)
++    ensures kind == 1 && marker(ip) >= 0 ==> marker(ip) + 1 < result
++        && host[marker(ip)] == 58 && host[marker(ip) + 1] == 58
++{
+     let mut at: usize = 0;
+     let mut i: usize = 0;
+-    if addr.kind == 0 {
++    if kind == 0 {
+         while i < 4
++            invariant i <= 4 && at <= 6 * i
++            invariant i > 0 ==> at > 0
+             decreases 4 - i
+         {
++            if at >= 253 {
++                return 0;
++            }
+             if i > 0 {
+-                addr.host[at] = 46;
++                host[at] = 46;
+                 at += 1;
+             }
+-            let value = addr.ip[i] as u16;
+-            let end = digits(&mut addr.host, at, value, 10);
++            let value = ip[i] as u16;
++            let end = digits(&mut host, at, value, 10);
++            if end == 0 {
++                return 0;
++            }
+             at = end;
+             i += 1;
+         }
+     } else {
+-        let mut start: usize = 8;
+-        let mut run: usize = 0;
+-        while i < 8
+-            decreases 8 - i
+-        {
+-            if addr.ip[2 * i] == 0 && addr.ip[2 * i + 1] == 0 {
+-                let first = i;
+-                i += 1;
+-                while i < 8 && addr.ip[2 * i] == 0 && addr.ip[2 * i + 1] == 0
+-                    decreases 8 - i
+-                {
+-                    i += 1;
+-                }
+-                if i - first >= 2 && i - first > run {
+-                    start = first;
+-                    run = i - first;
+-                }
+-            } else {
+-                i += 1;
+-            }
++        return ipv6_text(&mut host, &ip);
++    }
++    at
++}
++
++fn accepted(c: u8, canonical: bool, normalized: bool) -> bool
++    ensures result == allowed(c, canonical, normalized)
++{
++    let upper = 65 <= c && c <= 90;
++    c != 0
++        && !(canonical && upper)
++        && (!normalized
++            || upper
++            || (97 <= c && c <= 122)
++            || (48 <= c && c <= 57)
++            || c == 45
++            || c == 46
++            || c == 95)
++}
++
++fn folded(c: u8, normalized: bool) -> u8
++    ensures result == normal(c, normalized)
++{
++    if normalized && 65 <= c && c <= 90 { c + 32 } else { c }
++}
++
++fn dns(
++    data: &[u8],
++    start: usize,
++    end: usize,
++    canonical: bool,
++    normalized: bool,
++    port: u16,
++) -> Option<Address>
++    requires start < end <= data.len() && end - start <= 253
++    ensures match result {
++        Some(a) => valid_chars(data, end as int, end - start, canonical, normalized)
++            && a.kind == 2
++            && a.port == port
++            && a.length == end - start
++            && a.ip == [0u8; 16]
++            && a.host[0] == normal(data[start], normalized),
++        None => !valid_chars(data, end as int, end - start, canonical, normalized),
++    }
++    ensures forall |k in 0..end - start|
++        match result {
++            Some(a) => a.host[k] == normal(data[start + k], normalized),
++            None => true,
+         }
+-        i = 0;
+-        while i < 8
+-            decreases 8 - i
+-        {
+-            if i == start {
+-                addr.host[at] = 58;
+-                addr.host[at + 1] = 58;
+-                at += 2;
+-                i += run;
+-            } else {
+-                if at > 0 && addr.host[at - 1] != 58 {
+-                    addr.host[at] = 58;
+-                    at += 1;
+-                }
+-                let word = ((addr.ip[i * 2] as u16) << 8) | (addr.ip[i * 2 + 1] as u16);
+-                let end = digits(&mut addr.host, at, word, 16);
+-                at = end;
+-                i += 1;
+-            }
++{
++    let mut host = [0u8; 253];
++    let mut n = end - start;
++    while n > 0
++        invariant n <= end - start
++        invariant forall |k in 0..end - start - n| host[k] == normal(data[start + k], normalized)
++        invariant valid_chars(data, end as int, end - start, canonical, normalized)
++            == valid_chars(data, end as int, n as int, canonical, normalized)
++        decreases n
++    {
++        let c = data[end - n];
++        if !accepted(c, canonical, normalized) {
++            return None;
+         }
++        host[end - start - n] = folded(c, normalized);
++        n -= 1;
+     }
+-    addr.length = at;
++    assert host[0] == normal(data[start], normalized);
++    Some(Address { kind: 2, ip: [0u8; 16], host: host, length: end - start, port: port })
+ }
+-fn raw(data: &[u8], s: Span, canonical: bool) -> Option<Address> {
+-    if s.start >= s.end || s.end > data.len() {
++
++fn render_address(
++    data: &[u8],
++    begin: usize,
++    end: usize,
++    canonical: bool,
++    value: Address,
++) -> Option<Address>
++    requires begin < end <= data.len()
++    ensures !canonical && value.kind == 1 ==> match result {
++        Some(a) => rendered(a, width(value.ip), marker(value.ip)),
++        None => false,
++    }
++    ensures !canonical && value.kind <= 1
++        ==> (match result {
++            Some(a) => a.kind == value.kind && a.port == value.port,
++            None => false,
++        })
++    ensures match result {
++        Some(a) => a.kind <= 2 && 0 < a.length <= 253,
++        None => true,
++    }
++{
++    let mut addr = value;
++    let length = address_text(&mut addr.host, &addr.ip, addr.kind);
++    addr.length = length;
++    if addr.length == 0 || addr.length > 253 || addr.kind > 1 {
+         return None;
+     }
+-    let bracket = data[s.start] == 91;
+-    let begin = if bracket { s.start + 1 } else { s.start };
+-    let until = if bracket { 93u8 } else { 58u8 };
+-    let mut end = begin;
+-    while end < s.end && data[end] != until
+-        decreases s.end - end
+-    {
+-        end += 1;
++    if canonical {
++        if addr.length != end - begin {
++            return None;
++        }
++        let mut i: usize = 0;
++        while i < addr.length
++            decreases addr.length - i
++        {
++            if data[begin + i] != addr.host[i] {
++                return None;
++            }
++            i += 1;
++        }
++    }
++    Some(addr)
++}
++
++fn bracketed(data: &[u8], s: Span, canonical: bool) -> Option<Address>
++    requires s.start < s.end <= data.len()
++    ensures !canonical && ipv6_port(data, s) >= 0
++        ==> (match result {
++            Some(a) => a.kind == 1 && a.port == ipv6_port(data, s)
++                && rendered(a, full_projection(data, s, false), full_projection(data, s, true)),
++            None => false,
++        })
++    ensures match result {
++        Some(a) => a.kind <= 2 && 0 < a.length <= 253,
++        None => true,
+     }
+-    if end == begin || end == s.end {
++{
++    let begin = s.start + 1;
++    let end = scan(&data, begin, s.end, 93);
++    if begin == end || end == s.end {
+         return None;
+     }
+-    let sep = if bracket { end + 1 } else { end };
+-    if sep >= s.end || data[sep] != 58 {
++    let sep = end + 1;
++    if sep >= s.end || sep + 1 >= s.end || data[sep] != 58 {
+         return None;
+     }
+     let port = match number(&data, sep + 1, s.end, 65535) {
+@@ -268,68 +655,147 @@ fn raw(data: &[u8], s: Span, canonical: bool) -> Option<Address> {
+     if canonical && (data[sep + 1] == 43 || (s.end - sep > 2 && data[sep + 1] == 48)) {
+         return None;
+     }
+-    let mut addr = Address { kind: 0, ip: [0u8; 16], host: [0u8; 253], length: 0, port: port };
+-    if bracket {
+-        let valid = ipv6(&data, Span { start: begin, end: end }, &mut addr.ip);
+-        if !valid {
++    let mut addr = Address { kind: 1, ip: [0u8; 16], host: [0u8; 253], length: 0, port: port };
++    let valid = ipv6(&data, Span { start: begin, end: end }, &mut addr.ip);
++    if !valid {
++        return None;
++    }
++    let resolved = render_address(&data, begin, end, canonical, addr);
++    let a = match resolved {
++        Some(v) => v,
++        None => {
+             return None;
+         }
+-        addr.kind = 1;
+-    } else {
+-        let v4 = ipv4(&data, Span { start: begin, end: end }, &mut addr.ip);
+-        if !v4 {
+-            if end - begin > 253 {
+-                return None;
++    };
++    assert !canonical ==> rendered(a, width(addr.ip), marker(addr.ip));
++    assert end == delimiter(data, s.end as int, s.end - begin, 93);
++    assert full_projection(data, s, false) < 0 || full_projection(data, s, false) == width(addr.ip);
++    assert full_projection(data, s, true) < 0 || full_projection(data, s, true) == marker(addr.ip);
++    Some(a)
++}
++
++fn raw(data: &[u8], s: Span, canonical: bool, normalized: bool) -> Option<Address>
++    ensures canonical && canonical_v4(data, s)
++        ==> (match result {
++            Some(a) => a.kind == 0 && a.length <= 15,
++            None => false,
++        })
++    ensures !canonical && ipv6_port(data, s) >= 0
++        ==> (match result {
++            Some(a) => a.kind == 1 && a.port == ipv6_port(data, s)
++                && rendered(a, full_projection(data, s, false), full_projection(data, s, true)),
++            None => false,
++        })
++    ensures match result {
++        Some(a) => a.kind <= 2 && 0 < a.length <= 253,
++        None => true,
++    }
++    ensures !canonical && named_peer(data, s)
++        ==> (match result {
++            Some(a) => valid_chars(
++                data,
++                first_colon(data, s),
++                first_colon(data, s) - s.start,
++                false,
++                normalized,
++            )
++                && a.kind == 2
++                && a.length == first_colon(data, s) - s.start
++                && a.host[0] == normal(data[s.start], normalized)
++                && a.port == read_number(data, (first_colon(data, s) + 1) as usize, s.end, 65535),
++            None => !valid_chars(
++                data,
++                first_colon(data, s),
++                first_colon(data, s) - s.start,
++                false,
++                normalized,
++            ),
++        })
++    ensures forall |k in 0..253|
++        !canonical && named_peer(data, s) && s.start + k < first_colon(data, s)
++            ==> match result {
++                Some(a) => a.host[k] == normal(data[s.start + k], normalized),
++                None => true,
+             }
+-            addr.ip = [0u8; 16];
+-            addr.kind = 2;
+-            addr.length = end - begin;
+-            let mut i: usize = 0;
+-            while i < addr.length
+-                decreases addr.length - i
+-            {
+-                let c = data[begin + i];
+-                if c == 0 || (canonical && c >= 65 && c <= 90) {
++{
++    if s.start >= s.end || s.end > data.len() {
++        return None;
++    }
++    if data[s.start] == 91 {
++        return bracketed(&data, s, canonical);
++    }
++    let begin = s.start;
++    let end = scan(&data, begin, s.end, 58);
++    assert end == first_colon(data, s);
++    if end == begin || end == s.end || end + 1 >= s.end || data[end] != 58 {
++        return None;
++    }
++    let port = match number(&data, end + 1, s.end, 65535) {
++        Some(v) => v,
++        None => {
++            assert read_number(data, (first_colon(data, s) + 1) as usize, s.end, 65535) == -1;
++            return None;
++        }
++    };
++    assert read_number(data, (first_colon(data, s) + 1) as usize, s.end, 65535) == port;
++    if canonical && (data[end + 1] == 43 || (s.end - end > 2 && data[end + 1] == 48)) {
++        return None;
++    }
++    let mut addr = Address { kind: 0, ip: [0u8; 16], host: [0u8; 253], length: 0, port: port };
++    let v4 = ipv4(&data, Span { start: begin, end: end }, &mut addr.ip);
++    if v4 {
++        if canonical {
++            assert canonical_v4(data, s) ==> end - begin <= 15;
++            assert canonical_v4(data, s) ==> canonical_octets(data, begin, end, 4);
++            let value = match v4_literal(&data, begin, end, port, addr.ip) {
++                Some(a) => a,
++                None => {
+                     return None;
+                 }
+-                addr.host[i] = c;
+-                i += 1;
+-            }
+-            return Some(addr);
++            };
++            return Some(value);
+         }
++        return render_address(&data, begin, end, canonical, addr);
+     }
+-    address_text(&mut addr);
+-    if canonical {
+-        if addr.length != end - begin {
++    if end - begin > 253 {
++        return None;
++    }
++    let resolved = dns(&data, begin, end, canonical, normalized, port);
++    let a = match resolved {
++        Some(v) => v,
++        None => {
+             return None;
+         }
+-        let mut i: usize = 0;
+-        while i < addr.length
+-            decreases addr.length - i
+-        {
+-            if data[begin + i] != addr.host[i] {
+-                return None;
+-            }
+-            i += 1;
+-        }
+-    }
+-    Some(addr)
++    };
++    assert forall |k in 0..end - begin| a.host[k] == normal(data[begin + k], normalized);
++    Some(a)
+ }
++
+ pub fn literal(data: &[u8], s: Span) -> Option<Address> {
+     let tag = b"addr";
+-    match config_literal::checked(&data, s, &tag) {
+-        Some(body) => raw(&data, body, true),
+-        None => None,
+-    }
++    let body = match config_literal::checked(&data, s, &tag) {
++        Some(b) => b,
++        None => {
++            assert !config_literal::matches(data, s, b"addr");
++            return None;
++        }
++    };
++    assert checked_v4(data, s) ==> canonical_v4(data, body);
++    raw(&data, body, true, false)
+ }
+ pub fn parse(data: &[u8], s: Span) -> Option<Address> {
+-    let direct = raw(&data, s, false);
+-    if direct != None {
+-        return direct;
++    let direct = raw(&data, s, false, false);
++    match direct {
++        Some(a) => {
++            return Some(a);
++        }
++        None => {}
+     }
++    assert ipv6_port(data, s) < 0;
++    assert !plain_name(data, s);
+     let tag = b"addr";
+     match config_literal::checked(&data, s, &tag) {
+-        Some(body) => raw(&data, body, false),
++        Some(body) => raw(&data, body, false, false),
+         None => None,
+     }
+ }
+@@ -343,32 +809,21 @@ pub fn configured(data: &[u8], s: Span) -> Option<Address> {
+         && data[s.start + 2] == 100
+         && data[s.start + 3] == 114
+         && data[s.start + 4] == 58;
+-    let decoded = if checked { literal(&data, s) } else { raw(&data, s, false) };
+-    let mut a = match decoded {
+-        Some(v) => v,
+-        None => {
+-            return None;
+-        }
+-    };
+-    if a.kind == 2 {
+-        let mut i: usize = 0;
+-        while i < a.length
+-            decreases a.length - i
+-        {
+-            let c = a.host[i];
+-            if c >= 65 && c <= 90 {
+-                a.host[i] = c + 32;
+-            } else if !((c >= 97 && c <= 122)
+-                || (c >= 48 && c <= 57)
+-                || c == 45
+-                || c == 46
+-                || c == 95) {
++    assert checked == tagged(data, s);
++    if checked {
++        let tag = b"addr";
++        let body = match config_literal::checked(&data, s, &tag) {
++            Some(b) => b,
++            None => {
++                assert !config_literal::matches(data, s, b"addr");
+                 return None;
+             }
+-            i += 1;
+-        }
++        };
++        assert checked_v4(data, s) ==> canonical_v4(data, body);
++        raw(&data, body, true, true)
++    } else {
++        raw(&data, s, false, true)
+     }
+-    Some(a)
+ }
+ #[test]
+ fn raw_node_and_checked_address_have_the_stock_normalization() {
+diff --git a/src/profile_address.spec.mkt b/src/profile_address.spec.mkt
+index 2769147..a38e109 100644
+--- a/src/profile_address.spec.mkt
++++ b/src/profile_address.spec.mkt
+@@ -8,9 +8,545 @@ pub struct Address {
+     pub length: usize,
+     pub port: u16,
+ }
++spec fn decimal(data: Seq<u8>, end: int, n: int, value: u32, max: u32) -> int
++    requires 0 <= n <= end <= data.len() && value <= max && max <= 65535
++    decreases n
++{
++    if n == 0 {
++        value as int
++    } else {
++        let c = data[end - n];
++        if c < 48 || c > 57 {
++            -1
++        } else {
++            let next = (value * 10 + (c - 48)) as u32;
++            if next > max { -1 } else { decimal(data, end, n - 1, next, max) }
++        }
++    }
++}
++
++spec fn read_number(data: Seq<u8>, start: usize, end: usize, max: u32) -> int {
++    if start >= end || end > data.len() || max > 65535 {
++        -1
++    } else {
++        let first = if data[start] == 43 { start + 1 } else { start as int };
++        if first == end { -1 } else { decimal(data, end as int, end - first, 0, max) }
++    }
++}
++
++spec fn delimiter(data: Seq<u8>, end: int, n: int, c: u8) -> int
++    requires 0 <= n <= end <= data.len()
++    decreases n
++{
++    if n == 0 || data[end - n] == c { end - n } else { delimiter(data, end, n - 1, c) }
++}
++
++spec fn octets(data: Seq<u8>, start: usize, end: usize, n: int) -> bool
++    requires 0 <= n <= 4
++    decreases n
++{
++    if n == 0 || start >= end || end > data.len() {
++        false
++    } else {
++        let sep = delimiter(data, end as int, end - start, 46);
++        if sep < start || sep > end {
++            false
++        } else {
++            let word = read_number(data, start, sep as usize, 255);
++            if word < 0 || word > 255 {
++                false
++            } else {
++                if n == 1 {
++                    sep == end
++                } else if sep == end {
++                    false
++                } else {
++                    octets(data, (sep + 1) as usize, end, n - 1)
++                }
++            }
++        }
++    }
++}
++
++// A successfully parsed IPv4 octet has canonical spelling when it has
++// neither a plus sign nor leading zeroes.
++spec fn canonical_octets(data: Seq<u8>, start: usize, end: usize, n: int) -> bool
++    requires 0 <= n <= 4
++    decreases n
++{
++    if n == 0 || start >= end || end > data.len() {
++        false
++    } else {
++        let sep = delimiter(data, end as int, end - start, 46);
++        if sep <= start
++            || sep > end
++            || data[start] == 43
++            || (sep - start > 1 && data[start] == 48) {
++            false
++        } else if n == 1 {
++            sep == end
++        } else if sep == end {
++            false
++        } else {
++            canonical_octets(data, (sep + 1) as usize, end, n - 1)
++        }
++    }
++}
++
++spec fn hex_digits(data: Seq<u8>, end: int, n: int, word: u16) -> int
++    requires 0 <= n <= end <= data.len()
++    decreases n
++{
++    if n == 0 {
++        word as int
++    } else {
++        let d = config_literal::hex_digit(data[end - n]);
++        if d < 0 || d > 15 || word > 4095 {
++            -1
++        } else {
++            hex_digits(data, end, n - 1, (word * 16 + d) as u16)
++        }
++    }
++}
++
++spec fn group_count(data: Seq<u8>, start: usize, end: usize, left: int) -> int
++    requires 0 <= left <= 8
++    decreases left
++{
++    if start > end || end > data.len() {
++        -1
++    } else if start == end {
++        8 - left
++    } else if left == 0 {
++        -1
++    } else {
++        let pos = delimiter(data, end as int, end - start, 58);
++        if pos <= start || pos > end || pos - start > 4 || pos + 1 == end {
++            -1
++        } else if hex_digits(data, pos, pos - start, 0) < 0 {
++            -1
++        } else {
++            let next = if pos < end { pos + 1 } else { pos };
++            group_count(data, next as usize, end, left - 1)
++        }
++    }
++}
++
++spec fn next_group(pos: int, end: usize) -> usize {
++    if 0 <= pos < end { (pos + 1) as usize } else { end }
++}
++
++spec fn group_value(data: Seq<u8>, start: usize, pos: int) -> u16 {
++    if start >= pos || pos > data.len() {
++        0
++    } else {
++        let w = hex_digits(data, pos, pos - start, 0);
++        if 0 <= w <= 65535 { w as u16 } else { 0 }
++    }
++}
++
++spec fn with_tail(head: [u16; 8], tail: [u16; 8], count: int, n: int) -> [u16; 8]
++    requires 0 <= n <= count <= 8
++    decreases n
++{
++    if n == 0 {
++        head
++    } else {
++        let prev = with_tail(head, tail, count, n - 1);
++        prev.update(8 - count + n - 1, tail[n - 1])
++    }
++}
++
++spec fn packed(words: [u16; 8], n: int) -> [u8; 16]
++    requires 0 <= n <= 8
++    decreases n
++{
++    if n == 0 {
++        [0u8; 16]
++    } else {
++        let prev = packed(words, n - 1);
++        let w = words[n - 1];
++        prev.update(2 * (n - 1), (w >> 8) as u8)
++            .update(2 * (n - 1) + 1, (w & 255u16) as u8)
++    }
++}
++
++spec fn doubled(data: Seq<u8>, end: int, n: int) -> int
++    requires 0 <= n <= end <= data.len()
++    decreases n
++{
++    if n < 2 {
++        end
++    } else if data[end - n] == 58 && data[end - n + 1] == 58 {
++        end - n
++    } else {
++        doubled(data, end, n - 1)
++    }
++}
++
++spec fn cut_point(data: Seq<u8>, start: usize, end: usize) -> usize {
++    if start >= end || end > data.len() {
++        end
++    } else {
++        let cut = doubled(data, end as int, end - start);
++        if start <= cut <= end { cut as usize } else { end }
++    }
++}
++
++spec fn ipv6_host(data: Seq<u8>, start: usize, end: usize) -> bool {
++    if start >= end || end > data.len() {
++        false
++    } else {
++        let cut = doubled(data, end as int, end - start);
++        if cut < start || cut > end {
++            false
++        } else {
++            let head = group_count(data, start, cut as usize, 8);
++            if cut == end {
++                head == 8
++            } else if cut + 2 > end || head < 0 {
++                false
++            } else {
++                let tail = group_count(data, (cut + 2) as usize, end, 8);
++                tail >= 0 && head + tail < 8
++            }
++        }
++    }
++}
++
++// A bracketed IPv6 spelling with exactly one numeric port suffix.
++// Invalid endpoints return -1. Compression is optional.
++spec fn ipv6_port(data: Seq<u8>, s: Span) -> int {
++    if s.start >= s.end || s.end > data.len() || data[s.start] != 91 {
++        -1
++    } else {
++        let begin = s.start + 1;
++        let end = delimiter(data, s.end as int, s.end - begin, 93);
++        if begin >= end || end + 2 >= s.end || data[end + 1] != 58 {
++            -1
++        } else if ipv6_host(data, begin as usize, end as usize) {
++            read_number(data, (end + 2) as usize, s.end, 65535)
++        } else {
++            -1
++        }
++    }
++}
++
++// Select the first longest run of at least two all-zero words.
++// The endpoint is exclusive and zero denotes no compression.
++spec fn zero_suffix(ip: [u8; 16], n: int) -> int
++    requires 0 <= n <= 8
++    decreases n
++{
++    if n == 0 || ip[2 * (n - 1)] != 0 || ip[2 * (n - 1) + 1] != 0 {
++        0
++    } else {
++        zero_suffix(ip, n - 1) + 1
++    }
++}
++
++spec fn run_end(ip: [u8; 16], n: int) -> int
++    requires 0 <= n <= 8
++    decreases n
++{
++    if n == 0 {
++        0
++    } else {
++        let best = run_end(ip, n - 1);
++        let count = zero_suffix(ip, n);
++        if 0 <= best <= 8 && count >= 2 && count > zero_suffix(ip, best) { n } else { best }
++    }
++}
++
++spec fn run_begin(ip: [u8; 16], right: int) -> int {
++    if 0 <= right <= 8 { right - zero_suffix(ip, right) } else { 0 }
++}
++
++spec fn ip_word(ip: [u8; 16], i: int) -> u16
++    requires 0 <= i < 8
++{
++    ((ip[i * 2] as u16) << 8) | (ip[i * 2 + 1] as u16)
++}
++
++spec fn hex_width(word: u16) -> int {
++    if word < 16 { 1 } else if word < 256 { 2 } else if word < 4096 { 3 } else { 4 }
++}
++
++spec fn columns(ip: [u8; 16], left: int, right: int, n: int) -> int
++    requires 0 <= n <= 8
++    decreases n
++{
++    if n == 0 {
++        0
++    } else {
++        let before = columns(ip, left, right, n - 1);
++        let i = n - 1;
++        if left <= i < right {
++            if i == left { before + 2 } else { before }
++        } else {
++            let start = if i > 0 && i != right { before + 1 } else { before };
++            start + hex_width(ip_word(ip, i))
++        }
++    }
++}
++
++spec fn width(ip: [u8; 16]) -> int {
++    let right = run_end(ip, 8);
++    let left = run_begin(ip, right);
++    columns(ip, left, right, 8)
++}
++
++spec fn marker(ip: [u8; 16]) -> int {
++    let right = run_end(ip, 8);
++    let left = run_begin(ip, right);
++    if 0 <= left < right <= 8 { columns(ip, left, right, left) } else { -1 }
++}
++
++// Project the canonical width or double-colon offset from a run of parsed words.
++spec fn projection(data: Seq<u8>, start: usize, end: usize, left: int, words: [u16; 8], mark: bool) -> int
++    requires 0 <= left <= 8
++    decreases left
++{
++    if start >= end || end > data.len() || left == 0 {
++        if mark { marker(packed(words, 8)) } else { width(packed(words, 8)) }
++    } else {
++        let pos = delimiter(data, end as int, end - start, 58);
++        let w = group_value(data, start, pos);
++        projection(data, next_group(pos, end), end, left - 1, words.update(8 - left, w), mark)
++    }
++}
++
++// For a full eight-word input, normalization can be projected directly
++// from the word parser, including the chosen compression's byte offset.
++spec fn full_projection(data: Seq<u8>, s: Span, mark: bool) -> int {
++    if s.start >= s.end || s.end > data.len() {
++        -1
++    } else {
++        let begin = (s.start + 1) as usize;
++        let end = delimiter(data, s.end as int, s.end - begin, 93);
++        if begin >= end || end >= s.end || cut_point(data, begin, end as usize) != end {
++            -1
++        } else {
++            projection(data, begin, end as usize, 8, [0u16; 8], mark)
++        }
++    }
++}
++
++spec fn rendered(a: Address, count: int, mark: int) -> bool {
++    (count < 0 || a.length == count)
++        && (mark < 0 || (mark + 1 < a.length <= 253 && a.host[mark] == 58 && a.host[mark + 1] == 58))
++}
++
++spec fn allowed(c: u8, canonical: bool, normalized: bool) -> bool {
++    let upper = 65 <= c <= 90;
++    c != 0
++        && !(canonical && upper)
++        && (!normalized
++            || upper
++            || 97 <= c <= 122
++            || 48 <= c <= 57
++            || c == 45
++            || c == 46
++            || c == 95)
++}
++
++spec fn valid_chars(data: Seq<u8>, end: int, n: int, canonical: bool, normalized: bool) -> bool
++    requires 0 <= n <= end <= data.len()
++    decreases n
++{
++    n == 0
++        || (allowed(data[end - n], canonical, normalized)
++            && valid_chars(data, end, n - 1, canonical, normalized))
++}
++
++spec fn normal(c: u8, normalized: bool) -> u8 {
++    if normalized && 65 <= c <= 90 { (c + 32) as u8 } else { c }
++}
++
++spec fn first_colon(data: Seq<u8>, s: Span) -> int {
++    if s.start >= s.end || s.end > data.len() {
++        -1
++    } else {
++        delimiter(data, s.end as int, s.end - s.start, 58)
++    }
++}
++
++// A non-IP host with a numeric port. The configured parser applies
++// its character policy and case normalization separately.
++spec fn named_peer(data: Seq<u8>, s: Span) -> bool {
++    let at = first_colon(data, s);
++    s.start < at
++        && at + 1 < s.end
++        && s.end <= data.len()
++        && at - s.start <= 253
++        && data[s.start] != 91
++        && data[at] == 58
++        && !octets(data, s.start, at as usize, 4)
++        && read_number(data, (at + 1) as usize, s.end, 65535) >= 0
++}
++
++spec fn canonical_v4(data: Seq<u8>, s: Span) -> bool {
++    let at = first_colon(data, s);
++    s.start < at
++        && at + 1 < s.end
++        && s.end <= data.len()
++        && at - s.start <= 15
++        && data[s.start] != 91
++        && data[at] == 58
++        && octets(data, s.start, at as usize, 4)
++        && canonical_octets(data, s.start, at as usize, 4)
++        && data[at + 1] != 43
++        && !(s.end - at > 2 && data[at + 1] == 48)
++        && read_number(data, (at + 1) as usize, s.end, 65535) >= 0
++}
++
++spec fn tagged(data: Seq<u8>, s: Span) -> bool {
++    s.end <= data.len()
++        && s.end - s.start >= 5
++        && data[s.start] == 97
++        && data[s.start + 1] == 100
++        && data[s.start + 2] == 100
++        && data[s.start + 3] == 114
++        && data[s.start + 4] == 58
++}
++
++spec fn checked_v4(data: Seq<u8>, s: Span) -> bool {
++    s.start + 10 < s.end
++        && s.end <= data.len()
++        && tagged(data, s)
++        && config_literal::matches(data, s, b"addr")
++        && canonical_v4(data, Span { start: (s.start + 5) as usize, end: (s.end - 5) as usize })
++}
++
++spec fn plain_name(data: Seq<u8>, s: Span) -> bool {
++    named_peer(data, s)
++        && valid_chars(data, first_colon(data, s), first_colon(data, s) - s.start, false, false)
++}
++
+ /// Read a raw operator peer address or a checksummed addr literal as accepted by Peer::from_str.
+-pub fn parse(data: &[u8], s: Span) -> Option<Address>;
++pub fn parse(data: &[u8], s: Span) -> Option<Address>
++    ensures ipv6_port(data, s) >= 0
++        ==> (match result {
++            Some(a) => a.kind == 1 && a.port == ipv6_port(data, s)
++                && rendered(a, full_projection(data, s, false), full_projection(data, s, true)),
++            None => false,
++        })
++    ensures match result {
++        Some(a) => a.kind <= 2 && 0 < a.length <= 253,
++        None => true,
++    }
++    ensures plain_name(data, s)
++        ==> (match result {
++            Some(a) => valid_chars(
++                data,
++                first_colon(data, s),
++                first_colon(data, s) - s.start,
++                false,
++                false,
++            )
++                && a.kind == 2
++                && a.length == first_colon(data, s) - s.start
++                && a.host[0] == data[s.start]
++                && a.port == read_number(data, (first_colon(data, s) + 1) as usize, s.end, 65535),
++            None => !valid_chars(
++                data,
++                first_colon(data, s),
++                first_colon(data, s) - s.start,
++                false,
++                false,
++            ),
++        })
++    ensures forall |k in 0..253|
++        plain_name(data, s) && s.start + k < first_colon(data, s)
++            ==> match result {
++                Some(a) => a.host[k] == normal(data[s.start + k], false),
++                None => true,
++            };
+ /// Require the canonical checksummed addr literal used by network.public_address.
+-pub fn literal(data: &[u8], s: Span) -> Option<Address>;
++pub fn literal(data: &[u8], s: Span) -> Option<Address>
++    ensures checked_v4(data, s)
++        ==> (match result {
++            Some(a) => a.kind == 0 && a.length <= 15,
++            None => false,
++        })
++    ensures match result {
++        Some(a) => a.kind <= 2 && 0 < a.length <= 253 && config_literal::matches(data, s, b"addr"),
++        None => true,
++    };
+ /// Read the stock node's plain or checked address setting and normalize the DNS hostname.
+-pub fn configured(data: &[u8], s: Span) -> Option<Address>;
++pub fn configured(data: &[u8], s: Span) -> Option<Address>
++    ensures checked_v4(data, s)
++        ==> (match result {
++            Some(a) => a.kind == 0 && a.length <= 15,
++            None => false,
++        })
++    ensures match result {
++        Some(a) => a.kind <= 2 && 0 < a.length <= 253,
++        None => true,
++    }
++    ensures !tagged(data, s) && named_peer(data, s)
++        ==> (match result {
++            Some(a) => valid_chars(
++                data,
++                first_colon(data, s),
++                first_colon(data, s) - s.start,
++                false,
++                true,
++            )
++                && a.kind == 2
++                && a.length == first_colon(data, s) - s.start
++                && a.host[0] == normal(data[s.start], true)
++                && a.port == read_number(data, (first_colon(data, s) + 1) as usize, s.end, 65535),
++            None => !valid_chars(
++                data,
++                first_colon(data, s),
++                first_colon(data, s) - s.start,
++                false,
++                true,
++            ),
++        })
++    ensures forall |k in 0..253|
++        !tagged(data, s) && named_peer(data, s) && s.start + k < first_colon(data, s)
++            ==> match result {
++                Some(a) => a.host[k] == normal(data[s.start + k], true),
++                None => true,
++            };
++
++example parse(b"A:1", Span { start: 0, end: 3 }) == Some(Address {
++    kind: 2,
++    ip: [0u8; 16],
++    host: [0u8; 253].update(0, 65),
++    length: 1,
++    port: 1,
++});
++example parse(b"A:1", Span { start: 0, end: 3 }) != None;
++example configured(b"A:1", Span { start: 0, end: 3 }) == Some(Address {
++    kind: 2,
++    ip: [0u8; 16],
++    host: [0u8; 253].update(0, 97),
++    length: 1,
++    port: 1,
++});
++example configured(b"bad host:1", Span { start: 0, end: 10 }) != Some(Address {
++    kind: 2,
++    ip: [0u8; 16],
++    host: [0u8; 253],
++    length: 8,
++    port: 1,
++});
++example literal(b"addr:a:1#AD00", Span { start: 0, end: 13 }) == Some(Address {
++    kind: 2,
++    ip: [0u8; 16],
++    host: [0u8; 253].update(0, 97),
++    length: 1,
++    port: 1,
++});
++example literal(b"addr:a:1#0000", Span { start: 0, end: 13 }) != Some(Address {
++    kind: 2,
++    ip: [0u8; 16],
++    host: [0u8; 253].update(0, 97),
++    length: 1,
++    port: 1,
++});
++example literal(b"addr:192.0.2.1:80#2AF7", Span { start: 0, end: 22 }) != None;
++example configured(b"addr:192.0.2.1:80#2AF7", Span { start: 0, end: 22 }) != None;
+diff --git a/src/source_graph.mkt b/src/source_graph.mkt
+index 4bf1fac..7e2331f 100644
+--- a/src/source_graph.mkt
++++ b/src/source_graph.mkt
+@@ -1,25 +1,47 @@
+ use toml_reader::cursor;
+-fn same(a: &[u8], b: &[u8], n: usize) -> bool {
++
++fn same(a: &[u8], b: &[u8], n: usize) -> bool
++    ensures result ==> n <= a.len() && n <= b.len() && (forall |j in 0..n| a[j] == b[j])
++    ensures n <= a.len() && n <= b.len() && (forall |j in 0..n| a[j] == b[j]) ==> result
++{
+     if n > a.len() || n > b.len() {
+         return false;
+     }
+     let mut i: usize = 0;
+     while i < n
++        invariant i <= n
++        invariant forall |j in 0..i| a[j] == b[j]
+         decreases n - i
+     {
+         if a[i] != b[i] {
++            // The first mismatching byte refutes equality of the complete prefix.
++            proof {
++                if forall |j in 0..n| a[j] == b[j] {
++                    assert a[i] == b[i];
++                }
++            }
+             return false;
+         }
+         i += 1;
+     }
+     true
+ }
+-fn copy(data: &[u8], at: usize, n: usize, out: &mut [u8], offset: usize) -> bool {
++
++fn copy(data: &[u8], at: usize, n: usize, out: &mut [u8], offset: usize) -> bool
++    ensures result == (at + n <= data.len() && offset + n <= out.len())
++    ensures !result ==> out == old(out)
++    ensures result ==> (forall |j in 0..n| out[offset + j] == data[at + j])
++    ensures forall |j in 0..out.len()| (j < offset || j >= offset + n) ==> out[j] == old(out)[j]
++{
+     if at > data.len() || n > data.len() - at || offset > out.len() || n > out.len() - offset {
+         return false;
+     }
+     let mut i: usize = 0;
+     while i < n
++        invariant i <= n
++        invariant forall |j in 0..i| out[offset + j] == data[at + j]
++        invariant forall |j in 0..out.len()|
++            (j < offset || j >= offset + i) ==> out[j] == old(out)[j]
+         decreases n - i
+     {
+         out[offset + i] = data[at + i];
+@@ -27,8 +49,9 @@ fn copy(data: &[u8], at: usize, n: usize, out: &mut [u8], offset: usize) -> bool
+     }
+     true
+ }
++
+ fn same_path_file(path: &[u8], length: usize, stamp: &[u8; 64]) -> bool
+-    uses io
++    uses fs
+ {
+     let fd = os_open(&path, length, 0);
+     if fd < 0 {
+@@ -47,7 +70,11 @@ fn load_file(
+     arena: &mut [u8],
+     start: usize,
+ ) -> Option<usize>
+-    uses io
++    uses fs
++    ensures match result {
++        Some(end) => start <= end && end <= arena.len() && end <= 8388608 && end <= start + 1048576,
++        None => true,
++    }
+ {
+     let sz = match payload::read_word(&stamp, 24, 32, 8) {
+         Some(w) => w.value,
+@@ -90,7 +117,12 @@ fn find_extends(data: &[u8], s: Span) -> Option<Span> {
+     while c.pos < c.end
+         decreases c.end - c.pos
+     {
++        let before = c.pos;
++        let limit = c.end;
+         let field = toml_reader::next(&data, &mut c);
++        if c.pos <= before || c.end != limit {
++            return None;
++        }
+         match field {
+             Some(f) => {
+                 if f.length > 7 && f.path[7] == 46 && same(&f.path, &expected, 7) {
+@@ -154,6 +186,9 @@ fn extend(
+     lengths: &mut [usize; 64],
+     first: usize,
+ ) -> Option<usize> {
++    if s.start > s.end || s.end > data.len() {
++        return None;
++    }
+     if s.start == s.end {
+         return Some(first);
+     }
+@@ -180,7 +215,12 @@ fn extend(
+     while items.pos < items.end
+         decreases items.end - items.pos
+     {
++        let before = items.pos;
++        let limit = items.end;
+         let element = toml_reader::element(&data, &mut items);
++        if items.pos <= before || items.end != limit {
++            return None;
++        }
+         match element {
+             Some(word) => {
+                 if next >= 64 {
+@@ -204,6 +244,33 @@ fn extend(
+     }
+     if items.ok { Some(next) } else { None }
+ }
++fn directory(parent: &[u8], length: usize) -> usize
++    requires length <= parent.len()
++    ensures result <= length
++    ensures result == prefix_len(parent, length as int)
++{
++    let mut prefix: usize = 0;
++    let mut i: usize = 0;
++    while i < length
++        invariant i <= length && prefix <= i
++        invariant prefix == prefix_len(parent, i as int)
++        decreases length - i
++    {
++        if parent[i] == 47 {
++            prefix = i + 1;
++        }
++        i += 1;
++    }
++    prefix
++}
++
++fn base_len(parent: &[u8], length: usize, child: &[u8]) -> usize
++    requires length <= parent.len() && child.len() > 0
++    ensures result <= length && result == base(parent, length, child)
++{
++    if child[0] == 47 { 0usize } else { directory(&parent, length) }
++}
++
+ pub fn relative(
+     parent: &[u8],
+     length: usize,
+@@ -214,18 +281,7 @@ pub fn relative(
+     if length > parent.len() || used == 0 || used > child.len() {
+         return None;
+     }
+-    let mut prefix: usize = 0;
+-    if child[0] != 47 {
+-        let mut i: usize = 0;
+-        while i < length
+-            decreases length - i
+-        {
+-            if parent[i] == 47 {
+-                prefix = i + 1;
+-            }
+-            i += 1;
+-        }
+-    }
++    let prefix = base_len(&parent, length, &child);
+     if prefix >= 4096 || used >= 4096 - prefix {
+         return None;
+     }
+@@ -234,6 +290,9 @@ pub fn relative(
+     if a && b { Some(prefix + used) } else { None }
+ }
+ pub fn public_file(path: &[u8], length: usize, out: &mut [u8]) -> Option<usize> {
++    if length == 0 || length > path.len() {
++        return None;
++    }
+     let fd = os_open(&path, length, 0);
+     if fd < 0 {
+         return None;
+@@ -248,7 +307,7 @@ pub fn public_file(path: &[u8], length: usize, out: &mut [u8]) -> Option<usize>
+     if closed == 0 { value } else { None }
+ }
+ pub fn origin(sources: &Sources, paths: &[u8], index: usize, out: &mut [u8]) -> Option<usize> {
+-    if index >= sources.count {
++    if index >= sources.count || index >= 64 {
+         return None;
+     }
+     let at = (sources.origins[index] as usize) * 4096;
+@@ -284,6 +343,10 @@ pub fn read(root: &[u8], length: usize, arena: &mut [u8], paths: &mut [u8]) -> O
+     let mut unique: usize = 0;
+     let mut steps: usize = 0;
+     while size > 0 && steps < 128
++        invariant size <= 128 && unique <= 64
++        invariant sources.count <= 64
++        invariant forall |i in 0..sources.count| sources.order[i] < 64
++        invariant sources.bytes <= 8388608 && sources.bytes <= arena.len()
+         decreases 128 - steps
+     {
+         steps += 1;
+@@ -291,6 +354,9 @@ pub fn read(root: &[u8], length: usize, arena: &mut [u8], paths: &mut [u8]) -> O
+         let code = stack[size] as usize;
+         if code >= 64 {
+             let index = code - 64;
++            if index >= 64 || sources.count >= 64 {
++                return None;
++            }
+             sources.order[sources.count] = index as u8;
+             sources.count += 1;
+             phases[index] = 2;
+@@ -326,7 +392,7 @@ pub fn read(root: &[u8], length: usize, arena: &mut [u8], paths: &mut [u8]) -> O
+             }
+             if matched {
+                 let closed = os_close(fd);
+-                if closed != 0 || phases[at] == 1 {
++                if closed != 0 || at >= unique || phases[at] == 1 {
+                     return None;
+                 }
+             } else {
+@@ -376,14 +442,18 @@ pub fn read(root: &[u8], length: usize, arena: &mut [u8], paths: &mut [u8]) -> O
+                         return None;
+                     }
+                 };
+-                let depth = parents[code] as usize;
+-                if refs > prev && depth >= 32 {
++                if refs > 64 {
+                     return None;
+                 }
++                let depth = parents[code] as usize;
+                 let mut rev = refs;
+                 while rev > prev
++                    invariant rev <= 64 && size <= 128
+                     decreases rev - prev
+                 {
++                    if size >= 128 || depth >= 32 {
++                        return None;
++                    }
+                     rev -= 1;
+                     parents[rev] = (depth + 1) as u8;
+                     stack[size] = rev as u8;
+@@ -407,9 +477,5 @@ fn relatives_use_the_declaring_files_directory_and_preserve_absolute_paths() {
+     let a = relative(&parent, parent.len(), &absolute, absolute.len(), &mut out);
+     let equal = same(&out, &absolute, absolute.len());
+     let empty = relative(&parent, parent.len(), &absolute, 0, &mut out);
+-    assert n == Some(23usize)
+-        && equivalent
+-        && a == Some(11usize)
+-        && equal
+-        && empty == None;
++    assert n == Some(23usize) && equivalent && a == Some(11usize) && equal && empty == None;
+ }
+diff --git a/src/source_graph.spec.mkt b/src/source_graph.spec.mkt
+index 3672dcd..070706f 100644
+--- a/src/source_graph.spec.mkt
++++ b/src/source_graph.spec.mkt
+@@ -11,20 +11,129 @@ pub struct Sources {
+     lengths: [usize; 64],
+ }
+ /// Traverse one root TOML path. The caller owns the raw arena (8 MiB maximum) and the 64x4096-byte path workspace.
+-/// Paths may name secret-bearing operator files; the caller must wipe both buffers after decoding.
++/// The paths may name secret-bearing files. Wipe both buffers after decoding.
+ pub fn read(root: &[u8], length: usize, arena: &mut [u8], paths: &mut [u8]) -> Option<Sources>
+-    uses io;
++    uses fs
++    ensures match result {
++        Some(s) => s.count <= 64
++            && s.bytes <= 8388608
++            && s.bytes <= arena.len()
++            && 0 < length
++            && length < 4096
++            && length <= root.len()
++            && paths.len() >= 262144,
++        None => true,
++    }
++    ensures match result {
++        Some(s) => (forall |i in 0..s.count| s.order[i] < 64),
++        None => true,
++    }
++    ensures length == 0 || length >= 4096 || length > root.len() || paths.len() < 262144
++        ==> result == None && paths == old(paths) && arena == old(arena);
++
++example read(b"x", 1, [4] => [4], [3] => [3]) admits None;
++example read(b"x", 1, [4] => [9], [3] => [3]) forbids None;
+ 
+ /// Copy the path of the unique source identified by an entry of Sources.order.
+-pub fn origin(sources: &Sources, paths: &[u8], index: usize, out: &mut [u8]) -> Option<usize>;
+-/// Resolve an absolute or source-relative local path using the Rust source's containing directory.
++pub fn origin(sources: &Sources, paths: &[u8], index: usize, out: &mut [u8]) -> Option<usize>
++    ensures match result {
++        Some(n) => index < sources.count
++            && index < 64
++            && n == sources.lengths[index]
++            && n <= out.len()
++            && sources.origins[index] * 4096 + n <= paths.len(),
++        None => out == old(out)
++            && (index >= sources.count
++                || index >= 64
++                || sources.lengths[index] > out.len()
++                || sources.origins[index] * 4096 + sources.lengths[index] > paths.len()),
++    }
++    ensures match result {
++        Some(n) => (forall |j in 0..n| out[j] == paths[sources.origins[index] * 4096 + j]),
++        None => true,
++    }
++    ensures match result {
++        Some(n) => (forall |j in n..out.len()| out[j] == old(out)[j]),
++        None => true,
++    };
++
++const FIRST: Sources = Sources {
++    count: 1,
++    bytes: 0,
++    order: [0u8; 64],
++    starts: [0usize; 64],
++    ends: [0usize; 64],
++    origins: [0u8; 64],
++    lengths: [1usize; 64],
++};
++
++example origin(FIRST, b"x", 0, [1, 2] => [120, 2]) == Some(1usize);
++example origin(FIRST, b"x", 0, [1, 2] => [120, 3]) != Some(1usize);
++
++// Number of bytes up to and including the last slash in the parent prefix.
++spec fn prefix_len(parent: Seq<u8>, n: int) -> int
++    requires 0 <= n <= parent.len()
++    decreases n
++{
++    if n == 0 { 0 } else if parent[n - 1] == 47 { n } else { prefix_len(parent, n - 1) }
++}
++
++spec fn base(parent: Seq<u8>, length: usize, child: Seq<u8>) -> int {
++    if child.len() == 0 || child[0] == 47 || length > parent.len() {
++        0
++    } else {
++        prefix_len(parent, length as int)
++    }
++}
++
++/// Resolve a path relative to the declaring file. A leading slash replaces the directory.
++/// A successful call keeps any bytes beyond the result. If the child does not fit,
++/// the directory alone may already have been copied. Discard the output on failure.
+ pub fn relative(
+     parent: &[u8],
+     length: usize,
+     child: &[u8],
+     used: usize,
+     out: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures match result {
++        Some(n) => length <= parent.len()
++            && 0 < used <= child.len()
++            && used <= n
++            && n - used <= length
++            && n < 4096
++            && n <= out.len()
++            && n == base(parent, length, child) + used,
++        None => length > parent.len()
++            || used == 0
++            || used > child.len()
++            || base(parent, length, child) + used >= 4096
++            || base(parent, length, child) + used > out.len(),
++    }
++    ensures match result {
++        Some(n) => (forall |j in 0..n - used| out[j] == parent[j]),
++        None => true,
++    }
++    ensures match result {
++        Some(n) => (forall |j in 0..used| out[n - used + j] == child[j]),
++        None => true,
++    }
++    ensures match result {
++        Some(n) => (forall |j in n..out.len()| out[j] == old(out)[j]),
++        None => true,
++    };
++
++example relative(b"a/p", 3, b"b", 1, b"...." => b"a/b.") == Some(3usize);
++example relative(b"a/p", 3, b"/b", 2, [0u8; 3] => b"a/b") != Some(3usize);
++
+ /// Read at most the supplied buffer's length (up to 1 MiB), checking the opened file and name.
+ pub fn public_file(path: &[u8], length: usize, out: &mut [u8]) -> Option<usize>
+-    uses io;
++    uses fs
++    ensures match result {
++        Some(n) => n <= 1048576 && n <= out.len() && 0 < length && length <= path.len(),
++        None => true,
++    }
++    ensures length == 0 || length > path.len() ==> result == None && out == old(out);
++
++example public_file(b"x", 2, [3] => [3]) admits None;
++example public_file(b"x", 2, [3] => [4]) forbids None;

@@ -1,0 +1,28 @@
+// Soundness fixture S2-13, first part (kotowari/09-services.md §4; ch. 01 §8.12, D-188): a
+// lock body with effect `net`. A `WithLock` callee must be total with effects within
+// `{alloc}`, so that it cannot block, sleep, do I/O, spawn, join or take another lock;
+// mutex deadlock freedom rests on that rule alone.
+//
+// An unsound implementation that charged the body's effects to the enclosing function
+// (which does declare `net`) without the lock rule would accept it, and a task blocked in
+// `os_shutdown` while holding the lock can deadlock every other task that locks `m`.
+//
+// Required: the front end refuses the `with_lock` call marked `<-` with `E0702`.
+
+struct Count {
+    n: u64,
+}
+
+fn close_peer(c: &mut Count)
+    uses net
+{
+    let r: i64 = os_shutdown(-1, 2);
+    c.n = 0;
+}
+
+fn main()
+    uses thread, net
+{
+    let m = Mutex::new(Count { n: 0 });
+    m.with_lock(|c: &mut Count| close_peer(&mut c)); // <- E0702
+}

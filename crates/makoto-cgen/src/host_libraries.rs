@@ -28,10 +28,11 @@ use std::path::{Path, PathBuf};
 pub const BLST_PREFIX: &str = "MAKOTO_BLST_PREFIX";
 const OPENSSL_ROOT: &str = "/opt/homebrew/opt/openssl@3";
 
-/// What the host operations of a program require of a checked host build.
+/// What the host operations of a program, and its tasks, require of a checked host build.
 ///
-/// A value is built from host operations alone (`of`, `of_program`, `with`), so a
-/// library need never comes without the runtime, nor BLS without cryptography.
+/// A value is built from host operations and the `thread` effect alone (`of`, `thread`,
+/// `of_program`, `with`), so a library need never comes without the runtime, nor BLS
+/// without cryptography.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostNeeds {
     runtime: bool,
@@ -67,22 +68,37 @@ impl HostNeeds {
     pub fn of(op: HostOp) -> Self {
         Self {
             runtime: op.needs_external_runtime(),
-            tls: matches!(op, HostOp::TlsConnect | HostOp::TlsVerified | HostOp::TlsPeerDer),
+            tls: matches!(op, HostOp::TlsConnect | HostOp::TlsVerified | HostOp::TlsPeerDer | HostOp::TlsClient | HostOp::TlsAlpn),
             crypto: op.is_crypto(),
             bls: op == HostOp::BlsSign,
         }
     }
 
-    /// What the host operations declared in `program` require.
+    /// [0.2] What the `thread` effect requires: the runtime's units (the scheduler, the
+    /// context switch, and the host units its process start and reactor use) and no
+    /// library, which is what a file operation requires.
+    pub fn thread() -> Self {
+        Self { runtime: true, ..Self::default() }
+    }
+
+    /// What `program` requires: its declared host operations and, when the emitter
+    /// starts it through `mk_rt_main` to run tasks (a 0.2 program with the `thread`
+    /// effect), the runtime.
     pub fn of_program(program: &Program) -> Self {
-        program
+        let ops = program
             .fns
             .iter()
             .filter_map(|f| match f.intrinsic {
                 Some(Intrinsic::Host(op)) => Some(Self::of(op)),
+                Some(Intrinsic::Heap(makoto_core::HeapOp::VecEnvCopy)) => Some(Self::thread()),
                 _ => None,
             })
-            .fold(Self::default(), Self::with)
+            .fold(Self::default(), Self::with);
+        if crate::profile::uses_02(program) && crate::profile::uses_thread(program) {
+            ops.with(Self::thread())
+        } else {
+            ops
+        }
     }
 
     pub fn with(self, other: Self) -> Self {
@@ -116,46 +132,60 @@ pub(crate) struct Unit {
     pub defines: &'static [&'static str],
     /// The staged libraries whose `include` directory the unit is compiled against.
     pub includes: &'static [&'static str],
+    /// The runtime's own headers, by name and text, staged beside the source. Like the
+    /// source they are this crate's text, so a dependency report may name them.
+    pub headers: &'static [(&'static str, &'static str)],
 }
 
-const HOST_IO: &str = include_str!("host_io.c");
-const HOST_CRYPTO: &str = include_str!("host_crypto.c");
+#[cfg(target_os = "linux")]
+mod mimalloc;
 
-const HOST: Unit = Unit { name: "host.c", source: "host.c", object: "host.o", text: HOST_IO, defines: &[], includes: &[] };
+const HOST_IO: &str = include_str!("host_io.c");
+const HOST_NET: &str = include_str!("host_net.c");
+const HOST_CRYPTO: &str = include_str!("host_crypto.c");
+const RT_SCHED: &str = include_str!("rt_sched.c");
+// The component identity and the compiled assembly always select the same ABI.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SWITCH_ABI: (&str, &str, &str) =
+    ("context-switch-x86_64/1", "rt_switch_x86_64.S", include_str!("rt_switch_x86_64.S"));
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+const SWITCH_ABI: (&str, &str, &str) =
+    ("context-switch-arm64/1", "rt_switch_arm64.S", include_str!("rt_switch_arm64.S"));
+/// The ABI of the runtime and the declarations its units share.
+const RT_HEADERS: &[(&str, &str)] = &[
+    ("rt_abi.h", include_str!("rt_abi.h")),
+    ("rt_internal.h", include_str!("rt_internal.h")),
+    #[cfg(target_os = "linux")]
+    ("mimalloc.h", mimalloc::HEADER),
+];
+
+const fn unit(name: &'static str, source: &'static str, object: &'static str, text: &'static str) -> Unit {
+    Unit { name, source, object, text, defines: &[], includes: &[], headers: RT_HEADERS }
+}
+
+/// Files, environment, clocks, randomness, console and the handle table.
+const HOST: Unit = unit("host.c", "host.c", "host.o", HOST_IO);
 /// `MK_OPENSSL` makes the runtime's start-up settle OpenSSL's configuration.
-const HOST_OPENSSL: Unit =
-    Unit { name: "host.c -DMK_OPENSSL", source: "host.c", object: "host.o", text: HOST_IO, defines: &["MK_OPENSSL"], includes: &["openssl"] };
-const HOST_TLS: Unit = Unit {
-    name: "host.c -DMK_OPENSSL -DMK_TLS",
-    source: "host.c",
-    object: "host.o",
-    text: HOST_IO,
-    defines: &["MK_OPENSSL", "MK_TLS"],
-    includes: &["openssl"],
-};
-const CRYPTO: Unit =
-    Unit { name: "host_crypto.c", source: "host_crypto.c", object: "host_crypto.o", text: HOST_CRYPTO, defines: &[], includes: &["openssl"] };
-const CRYPTO_BLS: Unit = Unit {
-    name: "host_crypto.c -DMK_BLS",
-    source: "host_crypto.c",
-    object: "host_crypto.o",
-    text: HOST_CRYPTO,
-    defines: &["MK_BLS"],
-    includes: &["openssl", "blst"],
-};
+const HOST_OPENSSL: Unit = Unit { name: "host.c -DMK_OPENSSL", defines: &["MK_OPENSSL"], includes: &["openssl"], ..HOST };
+/// Sockets; with `MK_TLS`, the TLS client over them.
+const NET: Unit = unit("host_net.c", "host_net.c", "host_net.o", HOST_NET);
+const NET_TLS: Unit = Unit { name: "host_net.c -DMK_TLS", defines: &["MK_TLS"], includes: &["openssl"], ..NET };
+/// The heap, the task scheduler, locks, the reactor and the blocking pool that every
+/// other unit waits through, and its context switch.
+const SCHED: Unit = unit("rt_sched.c", "rt_sched.c", "rt_sched.o", RT_SCHED);
+const SWITCH: Unit = Unit { headers: &[], ..unit(SWITCH_ABI.1, SWITCH_ABI.1, "rt_switch.o", SWITCH_ABI.2) };
+const CRYPTO: Unit = Unit { includes: &["openssl"], ..unit("host_crypto.c", "host_crypto.c", "host_crypto.o", HOST_CRYPTO) };
+const CRYPTO_BLS: Unit = Unit { name: "host_crypto.c -DMK_BLS", defines: &["MK_BLS"], includes: &["openssl", "blst"], ..CRYPTO };
 
 /// The units a build compiles for a program whose host operations need exactly `needs`.
 pub(crate) fn compiled_units(needs: HostNeeds) -> Vec<&'static Unit> {
     if !needs.runtime {
         return Vec::new();
     }
-    let mut units = vec![if needs.tls {
-        &HOST_TLS
-    } else if needs.crypto {
-        &HOST_OPENSSL
-    } else {
-        &HOST
-    }];
+    let host = if needs.tls || needs.crypto { &HOST_OPENSSL } else { &HOST };
+    let mut units = vec![host, if needs.tls { &NET_TLS } else { &NET }, &SCHED, &SWITCH];
+    #[cfg(target_os = "linux")]
+    units.push(&mimalloc::ALLOCATOR);
     if needs.crypto {
         units.push(if needs.bls { &CRYPTO_BLS } else { &CRYPTO });
     }
@@ -384,6 +414,13 @@ impl HostLibraries {
         Self::default()
     }
 
+    /// Digests of the embedded Apple arm64 runtime, available during source
+    /// verification without running native tools or reading installed libraries.
+    /// The release recipe additionally binds the headers read on the build host.
+    pub fn embedded_runtime_components() -> Vec<(&'static str, Digest)> {
+        Self { needs: HostNeeds::thread(), ..Self::default() }.runtime_components()
+    }
+
     pub fn needs(&self) -> HostNeeds {
         self.needs
     }
@@ -532,6 +569,48 @@ impl HostLibraries {
         Some(Self { needs, libraries, runtime })
     }
 
+    /// The measured runtime inputs a build within these needs links, by component id in
+    /// id order, as an Ofuda certificate's `runtime.components` lists them (05 §11.5):
+    /// the runtime's own sources (`host-runtime/2`: the host units and their headers;
+    /// `scheduler/1`; the context switch) and each linked library, by the digests of its
+    /// headers and archives. Empty when the needs include no external host operation.
+    /// The macOS allocator is libSystem's, which the recipe itself binds, so no
+    /// `allocator` component is listed here.
+    pub fn runtime_components(&self) -> Vec<(&'static str, Digest)> {
+        if !self.needs.runtime {
+            return Vec::new();
+        }
+        let sources = |id: &str, files: &[(&str, &str)]| {
+            let mut text = format!("makoto.runtime-component.v1\n{id}\n");
+            for (name, bytes) in files {
+                text.push_str(&format!("{name} {}\n", digest(DigestKind::Tool, bytes.as_bytes())));
+            }
+            digest(DigestKind::Tool, text.as_bytes())
+        };
+        let host = [RT_HEADERS, &[("host_io.c", HOST_IO), ("host_net.c", HOST_NET), ("host_crypto.c", HOST_CRYPTO)]].concat();
+        let mut components = vec![
+            (SWITCH_ABI.0, sources(SWITCH_ABI.0, &[(SWITCH_ABI.1, SWITCH_ABI.2)])),
+            ("host-runtime/2", sources("host-runtime/2", &host)),
+            ("scheduler/1", sources("scheduler/1", &[("rt_sched.c", RT_SCHED)])),
+        ];
+        #[cfg(target_os = "linux")]
+        {
+            let unit = &mimalloc::ALLOCATOR;
+            let mut files = unit.headers.to_vec();
+            files.push((unit.source, unit.text));
+            components.push((mimalloc::ID, sources(mimalloc::ID, &files)));
+        }
+        for library in &self.libraries {
+            let mut text = format!("makoto.runtime-component.v1\n{}\nheaders {}\n", library.name, library.headers);
+            for (path, value) in &library.libraries {
+                text.push_str(&format!("{path} {value}\n"));
+            }
+            components.push((library.name, digest(DigestKind::Tool, text.as_bytes())));
+        }
+        components.sort_by_key(|(id, _)| *id);
+        components
+    }
+
     /// Measure the libraries `needs` requires.
     pub fn measure(needs: HostNeeds, prefixes: &HostPrefixes) -> Result<Self, Diagnostics> {
         Self::none().extended(needs, prefixes)
@@ -658,6 +737,8 @@ mod tests {
         assert_eq!(HostNeeds::of(HostOp::Read), FILES);
         assert_eq!(HostNeeds::of(HostOp::Random), FILES);
         assert_eq!(HostNeeds::of(HostOp::TlsPeerDer), TLS);
+        assert_eq!(HostNeeds::of(HostOp::TlsClient), TLS);
+        assert_eq!(HostNeeds::of(HostOp::TlsAlpn), TLS);
         assert_eq!(HostNeeds::of(HostOp::ChachaSeal), CRYPTO);
         assert_eq!(HostNeeds::of(HostOp::BlsSign), BLS);
         assert!(BLS.with(TLS).covers(TLS) && !BLS.covers(TLS) && TLS.covers(HostNeeds::default()));
@@ -840,34 +921,48 @@ mod tests {
 
     /// One inventory per unit, from a table of what each unit reads.
     fn inventory(table: &'static [(&'static str, &'static [(&'static str, &'static [u8])])]) -> impl Fn(&[&'static Unit]) -> Result<Vec<UnitHeaders>, Diagnostics> {
-        move |units| Ok(units.iter().map(|unit| headers(table.iter().find(|(name, _)| *name == unit.name).expect("a unit of the table").1)).collect())
+        move |units| Ok(units.iter().map(|unit| {
+            #[cfg(target_os = "linux")]
+            if unit.name == mimalloc::ALLOCATOR.name {
+                return headers(&[("sys/mman.h", b"mmap")]);
+            }
+            headers(table.iter().find(|(name, _)| *name == unit.name).expect("a unit of the table").1)
+        }).collect())
     }
 
     #[test]
     fn a_build_compiles_the_units_of_its_needs_and_a_plan_binds_every_unit_within_them() {
         assert!(compiled_units(HostNeeds::default()).is_empty() && reachable_units(HostNeeds::default()).is_empty());
-        assert_eq!(names(compiled_units(FILES)), ["host.c"]);
-        assert_eq!(names(compiled_units(CRYPTO)), ["host.c -DMK_OPENSSL", "host_crypto.c"]);
-        assert_eq!(names(compiled_units(BLS)), ["host.c -DMK_OPENSSL", "host_crypto.c -DMK_BLS"]);
-        assert_eq!(names(compiled_units(TLS)), ["host.c -DMK_OPENSSL -DMK_TLS"]);
-        assert_eq!(names(compiled_units(BLS.with(TLS))), ["host.c -DMK_OPENSSL -DMK_TLS", "host_crypto.c -DMK_BLS"]);
+        const CORE: &[&str] = &["rt_sched.c", SWITCH_ABI.1, #[cfg(target_os = "linux")] "static.c"];
+        let with_core = |first: &[&'static str], last: &[&'static str]| [first, CORE, last].concat();
+        assert_eq!(names(compiled_units(FILES)), with_core(&["host.c", "host_net.c"], &[]));
+        assert_eq!(names(compiled_units(CRYPTO)), with_core(&["host.c -DMK_OPENSSL", "host_net.c"], &["host_crypto.c"]));
+        assert_eq!(names(compiled_units(BLS)), with_core(&["host.c -DMK_OPENSSL", "host_net.c"], &["host_crypto.c -DMK_BLS"]));
+        assert_eq!(names(compiled_units(TLS)), with_core(&["host.c -DMK_OPENSSL", "host_net.c -DMK_TLS"], &[]));
+        assert_eq!(names(compiled_units(BLS.with(TLS))), with_core(&["host.c -DMK_OPENSSL", "host_net.c -DMK_TLS"], &["host_crypto.c -DMK_BLS"]));
+        // Every runtime C unit except the allocator is compiled with the runtime's own headers.
+        assert!(reachable_units(BLS.with(TLS)).iter().all(|unit| (unit.headers == RT_HEADERS) == (!unit.source.ends_with(".S") && unit.source != "static.c")));
         // Every unit that uses OpenSSL settles its configuration at start-up, and only
         // the units of a need are compiled against that need's library.
         for unit in reachable_units(BLS.with(TLS)) {
-            assert_eq!(unit.includes.contains(&"openssl"), unit.source == "host_crypto.c" || unit.defines.contains(&"MK_OPENSSL"), "{}", unit.name);
+            let openssl = unit.source == "host_crypto.c" || unit.defines.contains(&"MK_OPENSSL") || unit.defines.contains(&"MK_TLS");
+            assert_eq!(unit.includes.contains(&"openssl"), openssl, "{}", unit.name);
             assert_eq!(unit.includes.contains(&"blst"), unit.defines.contains(&"MK_BLS"), "{}", unit.name);
-            assert!(!unit.defines.contains(&"MK_TLS") || unit.defines.contains(&"MK_OPENSSL"), "{}", unit.name);
         }
+        // A program with TLS settles OpenSSL's configuration in the host unit.
+        assert!(compiled_units(TLS).iter().any(|unit| unit.defines == ["MK_OPENSSL"]));
         // A plan reads its needs from source text and may overstate them. The program
         // then compiles the units of smaller needs, which the plan must have bound.
-        assert_eq!(names(reachable_units(FILES)), ["host.c"]);
-        assert_eq!(names(reachable_units(TLS)), ["host.c", "host.c -DMK_OPENSSL -DMK_TLS"]);
-        assert_eq!(names(reachable_units(CRYPTO)), ["host.c", "host.c -DMK_OPENSSL", "host_crypto.c"]);
-        assert_eq!(reachable_units(BLS.with(TLS)).len(), 5);
+        assert_eq!(names(reachable_units(FILES)), ["host.c", "host_net.c", "rt_sched.c", SWITCH_ABI.1, #[cfg(target_os = "linux")] "static.c"]);
+        assert_eq!(names(reachable_units(TLS)), ["host.c", "host.c -DMK_OPENSSL", "host_net.c", "host_net.c -DMK_TLS", "rt_sched.c", SWITCH_ABI.1, #[cfg(target_os = "linux")] "static.c"]);
+        assert_eq!(names(reachable_units(CRYPTO)), ["host.c", "host.c -DMK_OPENSSL", "host_crypto.c", "host_net.c", "rt_sched.c", SWITCH_ABI.1, #[cfg(target_os = "linux")] "static.c"]);
+        assert_eq!(reachable_units(BLS.with(TLS)).len(), 8 + usize::from(cfg!(target_os = "linux")));
         // Needs come from host operations: a library never without the runtime, BLS
         // never without cryptography. Seven sets exist, and for each the plan's units
         // hold the units of every program within it.
         let every: Vec<_> = every_needs().collect();
+        // Tasks need what a file operation needs: one of the seven sets below.
+        assert_eq!(HostNeeds::thread(), HostNeeds::of(HostOp::Open));
         for needs in &every {
             assert!(needs.is_empty() || needs.runtime(), "{needs:?}");
             assert!(!needs.bls() || needs.crypto(), "{needs:?}");
@@ -895,6 +990,26 @@ mod tests {
     }
 
     #[test]
+    fn runtime_components_name_the_sources_and_the_linked_libraries() {
+        let t = scratch("components");
+        let prefixes = HostPrefixes { openssl: vec![openssl(&t.join("ssl"), b"crypto archive")], blst: vec![blst(&t.join("blst"), b"archive")] };
+        assert!(HostLibraries::none().runtime_components().is_empty());
+        let ids = |needs: HostNeeds| HostLibraries::measure(needs, &prefixes).unwrap().runtime_components().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(FILES), [SWITCH_ABI.0, "host-runtime/2", #[cfg(target_os = "linux")] "mimalloc/3.0.1", "scheduler/1"]);
+        assert_eq!(ids(TLS), [SWITCH_ABI.0, "host-runtime/2", #[cfg(target_os = "linux")] "mimalloc/3.0.1", "openssl", "scheduler/1"]);
+        assert_eq!(ids(BLS), ["blst", SWITCH_ABI.0, "host-runtime/2", #[cfg(target_os = "linux")] "mimalloc/3.0.1", "openssl", "scheduler/1"]);
+        // The sources are one value whatever the libraries; a library follows its archives.
+        let (files, tls) = (HostLibraries::measure(FILES, &prefixes).unwrap(), HostLibraries::measure(TLS, &prefixes).unwrap());
+        assert_eq!(files.runtime_components()[1], tls.runtime_components()[1]);
+        let crypto = HostLibraries::measure(CRYPTO, &prefixes).unwrap();
+        let openssl = |libs: &HostLibraries| libs.runtime_components().into_iter().find(|(id, _)| *id == "openssl").unwrap();
+        assert_ne!(openssl(&crypto), openssl(&tls), "libssl is linked with TLS only");
+        assert_eq!(files.runtime_components(), HostLibraries::measure(FILES, &prefixes).unwrap().runtime_components());
+        assert_eq!(files.runtime_components(), HostLibraries::embedded_runtime_components());
+        fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
     fn the_runtime_identity_is_the_content_of_the_headers_its_units_read() {
         let t = scratch("runtime");
         let prefixes = HostPrefixes { openssl: vec![openssl(&t.join("ssl"), b"crypto archive")], blst: vec![blst(&t.join("blst"), b"archive")] };
@@ -905,15 +1020,21 @@ mod tests {
         assert!(HostLibraries::none().binds_runtime() && HostLibraries::none().runtime_headers().is_none());
 
         const SOCKET: &[(&str, &[u8])] = &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"socket")];
+        const PTHREAD: (&str, &[(&str, &[u8])]) = ("rt_sched.c", &[("usr/include/pthread.h", b"pthread")]);
+        const SWITCH: (&str, &[(&str, &[u8])]) = (SWITCH_ABI.1, &[("SDKSettings.json", b"settings")]);
+        const NETDB: (&str, &[(&str, &[u8])]) = ("host_net.c", &[("usr/include/netdb.h", b"netdb")]);
         const TABLE: &[(&str, &[(&str, &[u8])])] = &[
             ("host.c", SOCKET),
             ("host.c -DMK_OPENSSL", &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"socket"), ("usr/include/pthread.h", b"pthread")]),
-            ("host.c -DMK_OPENSSL -DMK_TLS", &[("usr/include/sys/socket.h", b"socket"), ("usr/include/inttypes.h", b"inttypes")]),
+            NETDB,
+            ("host_net.c -DMK_TLS", &[("usr/include/sys/socket.h", b"socket"), ("usr/include/inttypes.h", b"inttypes")]),
+            PTHREAD,
+            SWITCH,
             ("host_crypto.c", &[("usr/include/errno.h", b"errno")]),
             ("host_crypto.c -DMK_BLS", &[("usr/include/errno.h", b"errno"), ("usr/include/stddef.h", b"stddef")]),
         ];
-        const CHANGED: &[(&str, &[(&str, &[u8])])] = &[("host.c", &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"another socket.h")])];
-        const MORE: &[(&str, &[(&str, &[u8])])] = &[("host.c", &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"socket"), ("usr/include/netdb.h", b"netdb")])];
+        const CHANGED: &[(&str, &[(&str, &[u8])])] = &[("host.c", &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"another socket.h")]), NETDB, PTHREAD, SWITCH];
+        const MORE: &[(&str, &[(&str, &[u8])])] = &[("host.c", &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"socket"), ("usr/include/netdb.h", b"netdb")]), NETDB, PTHREAD, SWITCH];
 
         let plain = HostLibraries::measure(FILES, &prefixes).unwrap();
         let files = plain.inventoried_by(FILES, inventory(TABLE)).unwrap();
@@ -934,7 +1055,11 @@ mod tests {
         // of that unit, so the two are different inputs.
         const MOVED: &[(&str, &[(&str, &[u8])])] = &[
             ("host.c", &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"socket"), ("usr/include/inttypes.h", b"inttypes")]),
-            ("host.c -DMK_OPENSSL -DMK_TLS", &[("usr/include/sys/socket.h", b"socket")]),
+            ("host.c -DMK_OPENSSL", &[("usr/include/stdio.h", b"stdio"), ("usr/include/sys/socket.h", b"socket"), ("usr/include/pthread.h", b"pthread")]),
+            NETDB,
+            ("host_net.c -DMK_TLS", &[("usr/include/sys/socket.h", b"socket")]),
+            PTHREAD,
+            SWITCH,
         ];
         let tls = HostLibraries::measure(TLS, &prefixes).unwrap();
         let (approved, moved) = (tls.inventoried_by(TLS, inventory(TABLE)).unwrap(), tls.inventoried_by(TLS, inventory(MOVED)).unwrap());
@@ -987,7 +1112,11 @@ mod tests {
         // its identity would name bytes that one of its units was not compiled against.
         const LATER: &[(&str, &[(&str, &[u8])])] = &[
             ("host.c", SOCKET),
-            ("host.c -DMK_OPENSSL -DMK_TLS", &[("usr/include/sys/socket.h", b"another socket.h"), ("usr/include/inttypes.h", b"inttypes")]),
+            ("host.c -DMK_OPENSSL", SOCKET),
+            NETDB,
+            ("host_net.c -DMK_TLS", &[("usr/include/sys/socket.h", b"another socket.h"), ("usr/include/inttypes.h", b"inttypes")]),
+            PTHREAD,
+            SWITCH,
         ];
         let tls = HostLibraries::measure(TLS, &prefixes).unwrap();
         let conflict = tls.inventoried_by(TLS, inventory(LATER)).unwrap_err();

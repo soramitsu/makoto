@@ -10,7 +10,7 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, TextContent, Tool
 from pydantic import BaseModel, ConfigDict, Field
 
-from toolchain import Toolchain
+from toolchain import REVIEW_DIGEST, Toolchain
 
 
 class PackageArgs(BaseModel):
@@ -23,10 +23,21 @@ class ExplainArgs(PackageArgs):
     obligation_id: str = Field(description="Goal ID returned by list_obligations.")
 
 
-class VerifyArgs(PackageArgs):
+class PinnedPackageArgs(PackageArgs):
+    expected_review: str | None = Field(
+        default=None, pattern=REVIEW_DIGEST, description="Previously approved sha256 digest from review."
+    )
+
+
+class CompatArgs(PackageArgs):
+    baseline: str = Field(description="Previous package directory relative to the workspace. The candidate is package.")
+
+
+class VerifyArgs(PinnedPackageArgs):
     ofuda: str = Field(description="Release certificate path relative to the package.")
     artifact: str = Field(description="Release artifact path relative to the package.")
-    policy: str | None = Field(default=None, description="Optional verifier policy file relative to the package.")
+    policy: str | None = Field(default=None, description="Trusted verifier policy file relative to the package. Required for approval.")
+    reviews: str | None = Field(default=None, description="Directory of detached review signatures relative to the package.")
 
 
 class CommandOutput(BaseModel):
@@ -36,7 +47,13 @@ class CommandOutput(BaseModel):
 
 
 TOOLS = {
-    "check": (PackageArgs, "Check a package and replay its required source proofs."),
+    "check": (PinnedPackageArgs, "Check a package and replay its required source proofs."),
+    "review": (PackageArgs, "Inspect the sealed specification and digest. This does not approve the specification."),
+    "compat": (
+        CompatArgs,
+        "Compare baseline to package. Inspect the verdict, changed interfaces and any counterexample. "
+        "Comparison certificates are temporary.",
+    ),
     "list_obligations": (PackageArgs, "List regenerated obligations in goal order, with IDs, claims and locations."),
     "explain": (ExplainArgs, "Show a goal, its premises and the proof status recorded in the package lock."),
     "proof_coverage": (
@@ -44,7 +61,7 @@ TOOLS = {
     ),
     "verify": (
         VerifyArgs,
-        "Independently verify a release. Exit 0 means acceptance. "
+        "Independently verify a release with trusted signatures. Supply policy and reviews for acceptance. "
         "Exit 4 means source-proof replay passed and native artifact checks are pending.",
     ),
 }

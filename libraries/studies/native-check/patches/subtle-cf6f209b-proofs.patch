@@ -1,0 +1,121 @@
+diff --git a/README.md b/README.md
+index dffb354cc238898e12e54425acd8426a933bb08f..af491f7b600e8f2f4ee4e5c5d3f2cedc4ec9de5e 100644
+--- a/README.md
++++ b/README.md
+@@ -13,6 +13,12 @@ subtle = { path = "../subtle" }
+
+ ## Verification
+
++The contracts state each exact result: `equal_bit` for the scalar comparison,
++the OR-of-XOR fold `mismatch` for in-bounds ranges, a false choice outside
++them, and the masked XOR of `select_byte`. The checker has no bitwise
++identities, so these mirror the bit expressions; the examples and the
++comparison below show their Boolean meaning.
++
+ Both the interpreter and checked native backend match Rust subtle 2.6.1 on all 65,536 byte pairs, 896 single-bit tag changes across seven lengths, and 216 public extent boundary combinations. Each of the 66,648 records checks scalar equality, selection, range equality and full-slice equality. The corpus includes invalid starts and lengths.
+
+ ```sh
+diff --git a/src/subtle.mkt b/src/subtle.mkt
+index 54841b1106175816d0fc7d9a7109dacca0911b06..14677ff26dfbd94dca17022683a8213e0a359295 100644
+--- a/src/subtle.mkt
++++ b/src/subtle.mkt
+@@ -18,7 +18,11 @@ pub fn equal_range(a: &[u8], a_start: usize, b: &[u8], b_start: usize, count: us
+     if count > a.len() - a_start || count > b.len() - b_start { return Choice { value: 0 }; }
+     let mut difference: u8 = 0;
+     let mut i: usize = 0;
+-    while i < count decreases count - i {
++    while i < count
++        invariant i <= count && a_start + count <= a.len() && b_start + count <= b.len()
++        invariant difference == mismatch(a, a_start as int, b, b_start as int, i as int)
++        decreases count - i
++    {
+         difference |= a[a_start + i] ^ b[b_start + i];
+         i += 1;
+     }
+diff --git a/src/subtle.spec.mkt b/src/subtle.spec.mkt
+index ea8944ac18de797bb5c4a925443080d4673bbb13..fbe42a29bcccf9aa5c83457d54a0a212762519c5 100644
+--- a/src/subtle.spec.mkt
++++ b/src/subtle.spec.mkt
+@@ -4,15 +4,76 @@ pub struct Choice {
+     value: u8,
+ }
+
++/// The constant-time equality bit of byte_equal: one exactly when a == b.
++pub spec fn equal_bit(a: u8, b: u8) -> u8 {
++    (((a ^ b) | (0u8 -% (a ^ b))) >> 7) ^ 1
++}
++
++/// The OR of the bytewise XOR of count bytes at each start: zero exactly when
++/// the ranges agree.
++spec fn mismatch(a: Seq<u8>, a_start: int, b: Seq<u8>, b_start: int, count: int) -> u8
++    requires 0 <= count
++    requires 0 <= a_start && a_start + count <= a.len()
++    requires 0 <= b_start && b_start + count <= b.len()
++    decreases count
++{
++    if count == 0 {
++        0
++    } else {
++        mismatch(a, a_start, b, b_start, count - 1)
++            | (a[a_start + count - 1] ^ b[b_start + count - 1])
++    }
++}
++
++/// Whether count bytes at each start lie inside both strings.
++pub spec fn in_bounds(a: Seq<u8>, a_start: int, b: Seq<u8>, b_start: int, count: int) -> bool {
++    0 <= count
++        && 0 <= a_start
++        && a_start + count <= a.len()
++        && 0 <= b_start
++        && b_start + count <= b.len()
++}
++
+ /// Reveal the Boolean result after all comparisons that depend on it have finished.
+-pub fn reveal(c: Choice) -> bool;
++pub fn reveal(c: Choice) -> bool
++    ensures result == (c.value == 1);
+ /// Convert exactly 0 or 1 into a choice.
+-pub fn from_byte(v: u8) -> Option<Choice>;
++pub fn from_byte(v: u8) -> Option<Choice>
++    ensures match result {
++        Some(c) => v <= 1 && c.value == v,
++        None => v > 1,
++    };
+ /// Compare two bytes using bitwise arithmetic.
+-pub fn byte_equal(a: u8, b: u8) -> Choice;
++pub fn byte_equal(a: u8, b: u8) -> Choice
++    ensures result.value == equal_bit(a, b);
+ /// Compare two byte strings. Differing public lengths yield a false choice.
+-pub fn equal(a: &[u8], b: &[u8]) -> Choice;
++pub fn equal(a: &[u8], b: &[u8]) -> Choice
++    ensures a.len() != b.len() ==> result.value == 0
++    ensures a.len() == b.len() ==> result.value == equal_bit(mismatch(a, 0, b, 0, a.len()), 0);
+ /// Compare a public number of initialized bytes at each start. An invalid extent is false.
+-pub fn equal_range(a: &[u8], a_start: usize, b: &[u8], b_start: usize, count: usize) -> Choice;
++pub fn equal_range(a: &[u8], a_start: usize, b: &[u8], b_start: usize, count: usize) -> Choice
++    ensures !in_bounds(a, a_start as int, b, b_start as int, count as int) ==> result.value == 0
++    ensures in_bounds(a, a_start as int, b, b_start as int, count as int)
++        ==> result.value
++            == equal_bit(mismatch(a, a_start as int, b, b_start as int, count as int), 0);
+ /// Select the second byte when the choice is one, otherwise the first.
+-pub fn select_byte(a: u8, b: u8, c: Choice) -> u8;
++pub fn select_byte(a: u8, b: u8, c: Choice) -> u8
++    ensures result == a ^ ((0u8 -% c.value) & (a ^ b));
++
++example reveal(Choice { value: 1 }) == true;
++example reveal(Choice { value: 0 }) != true;
++example from_byte(1) == Some(Choice { value: 1 });
++example from_byte(255) == None;
++example from_byte(0) != None;
++example byte_equal(0x9e, 0x9e) == Choice { value: 1 };
++example byte_equal(0xaa, 0x2a) == Choice { value: 0 };
++example byte_equal(0xaa, 0x2a) != Choice { value: 1 };
++example equal([0u8, 2, 4, 0, 8], [0u8, 2, 4, 0, 8]) == Choice { value: 1 };
++example equal([0u8, 2, 4, 0, 8], [2u8, 4, 0, 8, 2]) == Choice { value: 0 };
++example equal([0u8, 2], [0u8, 2, 4]) != Choice { value: 1 };
++example equal_range([0u8, 2, 4, 0, 8], 1, [2u8, 4, 0, 8, 2], 0, 4) == Choice { value: 1 };
++example equal_range([0u8, 2, 4, 0, 8], 1, [2u8, 4, 0, 8, 2], 0, 5) == Choice { value: 0 };
++example equal_range([0u8, 2, 4, 0, 8], 6, [2u8, 4, 0, 8, 2], 5, 0) != Choice { value: 1 };
++example select_byte(0x55, 0xaa, Choice { value: 0 }) == 0x55;
++example select_byte(0x55, 0xaa, Choice { value: 1 }) == 0xaa;
++example select_byte(0x55, 0xaa, Choice { value: 1 }) != 0x55;

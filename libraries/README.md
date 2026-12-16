@@ -9,6 +9,197 @@ python3 libraries/checkout.py
 python3 libraries/checkout.py --check
 ```
 
+For the Norito release closure, export the pinned objects into a new directory.
+The export reads the three Git revisions even when a linked checkout has local
+edits. It verifies each upstream SHA-256, applies the catalog's pinned SHA-2
+example patch, checks the resulting tree digest, then publishes the directory.
+The original checkouts keep their upstream commits and working files.
+
+```sh
+python3 libraries/checkout.py --export-release norito /tmp/norito-release
+kamotsu --package /tmp/norito-release/norito proof-coverage
+kamotsu --package /tmp/norito-release/norito review
+```
+
+Use the [review and release procedure](../docs/specification-review.md) on this
+export. Its 2,810 obligations include the new examples. The unmodified upstream
+tree has 2,804 obligations and lacks both examples for `sha2::compress`.
+
+### Compatibility libraries
+
+Use `--export-release NAME NEW_DIRECTORY` with `sha1`, `base64` or
+`num_bigint` to obtain a standalone 0.1 library with functional contracts and examples.
+These exports keep the public executable signatures and the upstream test
+vectors. The checked-out copies remain on their original Git objects.
+
+The [SHA-1 patch](patches/sha1-798407bb-proofs.patch) specifies streaming
+updates, compression and padding for protocols that already require the
+digest. The [Base64 patch](patches/base64-54fdc967-proofs.patch) specifies
+the alphabet, byte values, permitted padding, output lengths, and unchanged
+bytes on refusal. The [comparison runner](conformance/base64/README.md)
+checks both encoding profiles against Python. The UTF-8 release uses its
+upstream pin directly.
+
+The [big integer patch](patches/num_bigint-2f05292f-proofs.patch)
+specifies the little-endian bytes of checked arithmetic and signed writes.
+It keeps the four original tests and adds 18 examples and a sign-extension
+test at the machine-word limit. Zero encodes in one byte. A zero return
+from `signed_le::encoded_len` means the required sign byte would make the
+length exceed `usize::MAX`. In that case `write` returns `None` and preserves
+the destination. The [wide slice check](conformance/num_bigint/check.py)
+exercises this distinction under the 0.2 length bound.
+
+With a warm Iroha build of the vendored Rust `num-bigint` 0.5.1, compare all 792 cases
+including unchanged destination bytes on failure. Use the Rust toolchain
+that built the dependency and an absolute path to its `deps` directory.
+
+```sh
+work=$(mktemp -d)
+python3 -B libraries/checkout.py --export-release num_bigint "$work/export"
+python3 -B "$work/export/num_bigint/conformance/compare.py" \
+    --kamotsu "$PWD/target/release/kamotsu" --deps "$IROHA_DEPS"
+```
+
+Eleven more 0.1 libraries use the same pinned export and verification procedure.
+Each keeps its original manifest, public executable signatures and tests.
+
+| `--export-release` package | Goals | Tests and examples | What the contracts cover |
+| --- | ---: | ---: | --- |
+| `arrayvec` | 96 | 14 | Exact appended bytes and length, untouched storage outside a write, and preservation on refusal |
+| [`chacha20`](patches/chacha20-5431c741-proofs.patch) | 322 | 8 | ChaCha20 block and HChaCha20 subkey bytes, stream capacity checks and counter exhaustion |
+| `ctr` | 71 | 2 | Unchanged 12-byte prefix and big-endian counter addition modulo 2³² |
+| `ed25519` | 97 | 10 | Lossless component conversion and an exact 64-byte length check |
+| [`hex`](patches/hex-843b01fb-proofs.patch) | 226 | 7 | Both alphabets, exact decoded bytes, first invalid digit, completed prefix and preserved suffix |
+| [`http`](patches/http-9049e8e0-proofs.patch) | 189 | 14 | Three-digit statuses, allowed name bytes, lowercase normalization and text or opaque values |
+| [`itoa`](patches/itoa-ff071007-proofs.patch) | 420 | 10 | Exact signed and unsigned decimal bytes through 128 bits, untouched bytes outside the write and an unchanged buffer on refusal |
+| [`keccak`](patches/keccak-04772bf5-proofs.patch) | 210 | 5 | All 25 lanes after the selected final rounds, full permutation and unchanged state for invalid round counts |
+| [`sm3`](patches/sm3-20a3d1b6-proofs.patch) | 345 | 11 | Incremental message state, padding, exact big-endian digest and unchanged state on refused updates |
+| [`sm4`](patches/sm4-e7db59fb-proofs.patch) | 284 | 6 | All 32 round keys and the block transformation in both key orders |
+| `subtle` | 66 | 14 | Byte equality, initialized ranges, invalid extents and selection by a choice bit |
+
+For example, run `python3 -B scripts/check-services-libraries.py --package arrayvec --native`
+to test the pinned export, verify its local unreviewed release and compare
+the cold locked rebuild. For every catalog entry the [runner](studies/qualification.py)
+matches the ordered goals to the receipt and checks the evidence directory
+against the receipt's addresses. Each certificate must agree with the coverage
+report on the proof base, ID, goal digest, rule and evidence profile. The
+translation counts must match the certificates, including rules with a
+distinct profile under the package profile.
+
+The runner also changes the arithmetic evidence
+for one bounds check in each new export and recomputes its digest. The
+verifier must reject the modified weights at that goal. The
+[source checks](../scripts/check-services-libraries.py) also change
+hex digit order and error positions, HTTP case folding and acceptance,
+ChaCha20 rotation and subkey selection, SM4 round-key selection and
+direction, SM3 padding and byte counts, and Keccak lane mapping, round
+constants and round count. Each edit must reopen exactly the expected obligations while
+preserving the ordered IDs and classes. The [linked byte checks](studies/host-callers/diagnostics/README.md#byte-and-client-interfaces)
+also exercise the same sources under the 0.2 consumer. The signature
+package handles wire bytes. Verification lives in `ed25519_dalek`.
+The byte checks make no claim about machine-code timing.
+
+The decimal writer reserves one output byte per digit as it divides by
+ten. It writes the quotient first and the sign last. The largest magnitude
+requires 39 recursive levels. The runner changes the digit, write position,
+sign, carry, recursive limit and a short-buffer assertion in separate copies.
+Each [edit](conformance/itoa/check.py) must reopen the expected obligations.
+To compare both execution modes with the 364 Rust records, cache the locked
+Rust dependencies and run the comparison from a disposable export.
+
+```sh
+work=$(mktemp -d)
+kamotsu="$PWD/target/release/kamotsu"
+python3 -B libraries/checkout.py --export-release itoa "$work/export"
+(cd "$work/export/itoa/conformance" && cargo fetch --locked)
+CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/itoa/conformance/compare.py" --kamotsu "$kamotsu"
+```
+
+To compare SM3 at all prefix lengths from 0 through 257 with RustCrypto
+0.5.0, split each input at one third of its length. The linked
+[permutation checks](studies/host-callers/diagnostics/README.md#stream-and-encoding-regressions)
+also exercise Keccak with zero through 24 rounds and invalid counts.
+
+```sh
+work=$(mktemp -d)
+kamotsu="$PWD/target/release/kamotsu"
+python3 -B libraries/checkout.py --export-release sm3 "$work/export"
+(cd "$work/export/sm3/conformance" && cargo fetch --locked)
+CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/sm3/conformance/compare.py" --kamotsu "$kamotsu"
+```
+
+The HTTP comparison checks every `u16` status and every possible
+header byte against Rust `http` 1.5.0. With `--short-interpreter`, the
+checked native probe still covers all eight name lengths through 65,536.
+The interpreter stops at 65 to avoid rechecking full prefixes on every
+loop iteration. Omit the flag to include the three longest names in both
+modes. The SM4 probe checks 320 encryptions and 320 decryptions against
+RustCrypto `sm4` 0.6.0.
+
+```sh
+work=$(mktemp -d)
+kamotsu="$PWD/target/release/kamotsu"
+for name in http sm4
+do
+    python3 -B libraries/checkout.py --export-release "$name" "$work/$name"
+    (cd "$work/$name/$name/conformance" && cargo fetch --locked)
+done
+python3 -B "$work/http/http/conformance/compare.py" "$kamotsu" --short-interpreter
+python3 -B "$work/sm4/sm4/conformance/compare.py" --kamotsu "$kamotsu" --backend native
+```
+
+### Exporting a services library
+
+For Makoto 0.2, `--export-services` selects the services patches in
+[`sources.toml`](sources.toml). Each applies to the pinned upstream
+revision and has separate digests for the patch and the resulting tree.
+The command refuses a root that still declares the 0.1 toolchain.
+`--export-release` keeps its existing behavior for 0.1 consumers.
+
+| Pinned export | Effect | What changes in 0.2 |
+| --- | --- | --- |
+| [zeroize](patches/zeroize-a8cae4a4-services.patch) | None | `bytes` returns zero and clears every byte of the exclusive slice. This guarantee covers only the supplied slice. |
+| [getrandom](patches/getrandom-9ad28eac-services.patch) | `rand` | `fill` accepts an empty slice. `random_u32` and `random_u64` now return `Result<…, i64>`. Change `Some(word)` to `Ok(word)` and handle `Err(code)` in place of `None`. Success decodes the bytes in little-endian order. |
+| [tempfile](patches/tempfile-8af8e38b-services.patch) | `fs` | `named_temp::publish_new` keeps its API. A failed cleanup after publication returns `CleanupPending`. The caller must control the directory and sync it separately for durability. |
+| [iroha_observer_store](patches/iroha_observer_store-8e0188e6-services.patch) | `fs` | All 25 public functions have contracts and paired examples. The driver checks archive bytes, interrupted writes, writer contention, malformed records and replay. |
+| [tungstenite](patches/tungstenite-b17a0ae9-services.patch) | `net`, `rand`, `time` | Sends and receives use stream handles and absolute deadlines. The export links the 0.2 random library with the three 0.1 compatibility libraries. The loopback driver exercises the WebSocket handshake and binary message framing. |
+| [toml](patches/toml-5729b2e5-services.patch) | None | Tracks decoded paths, original value spans, dotted keys and independent rows of arrays of tables. See the [configuration study](studies/configuration/) for the inline-table proofs and reader limits. |
+| [iroha_config_base](patches/iroha_config_base-685d4811-services.patch) | `fs` | Reads the configuration file graph using the 0.2 file API. Checks IPv6 rendering and tagged literals, and links the pure 0.2 TOML reader. |
+
+With the pins checked out, run from the Makoto root using Python 3.11 or newer.
+
+```sh
+work=$(mktemp -d)
+python3 -B libraries/checkout.py --export-services getrandom "$work/services"
+kamotsu --package "$work/services/getrandom" check
+kamotsu --package "$work/services/getrandom" test --native \
+    --world "$work/services/getrandom/conformance/world.json"
+```
+
+To check all seven services exports and nine compatibility libraries, build the
+release compiler and run `python3 -B scripts/check-services-libraries.py --native`.
+Use `--package tungstenite` to select the WebSocket export and its linked
+dependencies. The native run includes 14 loopback checks. On Apple ARM64
+`--sanitize` adds separate ASan and TSan runs. Omit both flags to run the
+interpreter cases and the library release checks without native test tools.
+The script matches each package, source tree, profile and ordered proof
+inventory to its verified Ofuda. Both granted and used capabilities must
+match the table above. It compares the lock and every release file after
+a cold locked rebuild. These are unreviewed local runs.
+
+The exported READMEs explain the separate Rust comparisons. The random
+test world supplies reproducible bytes. Its real-host comparison checks
+buffer boundaries and success or error handling. The temporary file
+driver exercises publication races in a scratch directory. The wipe driver
+checks guarded buffers and last-use stores on Apple ARM64. See the
+[migration inventory](../docs/native-proof-tasks.md#library-host-effects)
+for the remaining direct host callers and the [trial exports](studies/host-callers/)
+for the work on the client and peer. The [field and digest trials](studies/host-callers/fields/)
+exercise BLS, Edwards and BLAKE2 under a 0.2 consumer. The
+[configuration diagnostic](studies/host-callers/diagnostics/) tracks
+missing examples separately from open proofs. These overlays remain
+outside the release catalog. The caller trials still have open test assertions.
+
 Declare a library in the consuming package's `Kamotsu.toml`. The path is relative to that manifest. For example, the Norito example uses this dependency.
 
 ```toml
@@ -99,7 +290,7 @@ Kamotsu resolves transitive local packages and makes their declared modules avai
 
 The [Rust comparison for codecs and checksums](conformance/codecs/README.md) exercises real packages through Kamotsu. The [Norito comparison](../examples/norito/README.md) exchanges frames with Iroha's Rust codec. These checks measure functional agreement for the listed surfaces. Release assurance and target-specific performance have their own qualification.
 
-The [hash comparisons](conformance/hashes/README.md) cover digest, permutation and extendable-output cases. The [HKDF comparison](hkdf/README.md) exercises HMAC, HKDF and SHA-256 together. The Iroha checkout owns its transaction fixture runner and the version-by-version Cargo inventory. A shared package can cover several Rust versions. Each version still needs evidence for the operations its consumers use.
+The [hash comparisons](conformance/hashes/README.md) cover digest, permutation and extendable-output cases. The [HKDF comparison](https://github.com/soramitsu/makoto-hkdf/blob/bef91cfc797e2cb1f8b9bf3a27e4fc62c5d19582/README.md) exercises HMAC, HKDF and SHA-256 together. The Iroha checkout owns its transaction fixture runner and the version-by-version Cargo inventory. A shared package can cover several Rust versions. Each version still needs evidence for the operations its consumers use.
 
 The cryptographic packages are development implementations. Check compiled timing, memory handling, independent vectors and agreement between portable and accelerated paths before production use. Comparing payload bytes does not verify a transaction signature.
 

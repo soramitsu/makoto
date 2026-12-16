@@ -1,0 +1,47 @@
+import Instructions
+import Totals
+
+namespace NiuePay.Batch
+set_option linter.unusedSimpArgs false
+set_option maxRecDepth 8192
+
+def start (n : Lengths) (t : Totals) : Exit Totals :=
+  @ENTRY@
+
+def advance (n : Lengths) (i : Word) (t : Totals) (r : Row) : Exit Totals :=
+  @ITERATION@
+
+private theorem branch {p : Prop} [Decidable p] {a b z : Exit Totals}
+    (yes : p → a = z) (no : ¬p → b = z) : (if p then a else b) = z := by
+  split <;> solve | apply yes; assumption | apply no; assumption
+
+theorem entryCorrect (n : Lengths) (t : Totals) :
+    start n t = referenceEntry n t := by
+  unfold start
+  simp only [shapeTest]
+  repeat' (apply branch <;> intro)
+  all_goals simp only [referenceEntry, Lengths.valid, *, and_true, true_and, and_false,
+    false_and, if_true, if_false, eq_self] <;> simp
+
+set_option maxHeartbeats 8000000 in
+theorem iterationCorrect (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    advance n i t r = referenceIteration step n i t r := by
+  cases t
+  unfold advance
+  simp only [noCarry, fullTest, show n.kind = i + 1 ↔ i + 1 = n.kind from eq_comm]
+  apply branch <;> intro conserved
+  all_goals simp only [referenceIteration, step, conserved, if_true, if_false]
+  all_goals repeat' (apply branch <;> intro)
+  all_goals
+    simp -failIfUnchanged only [maintenanceMask, paymentMask, fits, maintenance,
+      payment, upper, *, ne_eq, not_true_eq_false, not_false_eq_true, true_or, false_or,
+      or_false, or_true, and_true, true_and, and_false, false_and, if_true, if_false,
+      eq_self, BitVec.reduceEq] <;> simp_all
+
+theorem linkedBatch (n : Lengths) (t : Totals) (rows : List Row)
+    (size : n.valid → rows.length = n.kind.toNat) :
+    BatchResult (start n t) (advance n) n t rows :=
+  batchResult _ _ (entryCorrect n t) (fun i u r _ _ => iterationCorrect n i u r) size
+
+#print axioms linkedBatch
+end NiuePay.Batch

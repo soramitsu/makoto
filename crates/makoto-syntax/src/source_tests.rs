@@ -23,32 +23,30 @@ fn bad_utf8_highlights_the_invalid_prefix_after_complete_multibyte_text() {
 fn formatter_and_parser_agree_on_the_first_unsupported_token() {
     let file = FileId(19);
     // The source reader must retain byte offsets after both Unicode and CRLF.
+    // The constructs the 0.2 profile still excludes (ch. 01 §8, ch. 09 §1).
     for (item, code) in [
-        ("type Bad = (u8, bool);", "E0201"),
-        ("enum Bad { Data(u8) }", "E0202"),
-        ("type Bad = Result<u8,u8>;", "E0203"),
-        ("fn bad<T>() {}", "E0204"),
-        ("trait Bad {}", "E0205"),
-        ("fn bad() { x.reserve(2); }", "E0206"),
-        ("fn bad() { let f = |x| x; }", "E0207"),
-        ("fn bad() { for i in xs {} }", "E0208"),
-        ("fn bad() { loop {} }", "E0209"),
-        ("fn bad() { break; }", "E0210"),
-        ("fn bad() { continue; }", "E0211"),
+        ("fn bad() -> impl Show {}", "E0205"),
         ("fn bad() { let x = &value; }", "E0212"),
         ("struct Bad { field: &u8 }", "E0214"),
-        ("type Bad = Vec<u8>;", "E0215"),
+        ("fn bad() { let s = \"text\"; }", "E0216"),
         ("type Bad = f64;", "E0217"),
-        ("type Bad = u128;", "E0218"),
-        ("partial fn bad() {}", "E0219"),
+        ("type Bad = isize;", "E0218"),
         ("trusted fn bad() {}", "E0220"),
         ("extern fn bad();", "E0221"),
         ("type Bad = *mut u8;", "E0222"),
         ("fn bad() { panic!(); }", "E0223"),
+        ("#[derive(Debug)] struct Bad {}", "E0223"),
         ("mod child {}", "E0224"),
         ("fn λ() {}", "E0225"),
         ("type Bad = char;", "E0226"),
+        ("fn bad<'a>() {}", "E0227"),
+        ("fn bad() uses ffi {}", "E0228"),
         ("pub use other::f;", "E0229"),
+        ("fn bad(x: &dyn Show) {}", "E0230"),
+        ("async fn bad() {}", "E0231"),
+        ("trait Bad { type Item; }", "E0232"),
+        ("impl Drop for Bad {}", "E0233"),
+        ("fn bad() { 'a: { } }", "E0234"),
     ] {
         let source = format!("// 日本語\r\n{item}\r\nfn next() {{}}\r\n");
         let (_, parsed) = parse_file(file, FileRole::Impl, &source);

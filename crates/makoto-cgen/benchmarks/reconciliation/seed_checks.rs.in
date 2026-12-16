@@ -1,0 +1,100 @@
+// The archived Rust binding and its difference validator are in selfcheck.rs.
+#[allow(dead_code)]
+mod corpus {
+    include!("selfcheck.rs");
+
+    @ORIGINAL@
+
+    @MIX@
+
+    fn exercise(name: &str, mix: Mix, trial: usize, seed: u64) {
+        let mut rng = Rng(seed);
+        let mut cols = ffi::Columns::default();
+        for (block, lo) in (0..1_000_000usize).step_by(65_535).enumerate() {
+            let hi = (lo + 65_535).min(1_000_000);
+            let mut rows: Vec<_> = (lo..hi).map(|_| mix.receipt(&mut rng)).collect();
+            let len = rows.len();
+            let code = match mix {
+                Mix::Mismatch => 3,
+                Mix::Overflow => 5,
+                _ => 0,
+            };
+            let count = if code == 0 {
+                len
+            } else {
+                let pos = match (block + trial) % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => len / 2,
+                    3 => 2 + (seed as usize % (len - 3) + block) % (len - 3),
+                    _ => len - 1,
+                };
+                rows[pos] = if code == 3 {
+                    let mut r = rng.payment(10, 1);
+                    r.assessment.as_mut().unwrap().fee_minor = 11;
+                    r
+                } else {
+                    rng.payment(1, 1)
+                };
+                pos
+            };
+            for row in &rows {
+                push_row(&mut cols, row);
+            }
+            let mut before = Sums::default();
+            let mut after = prefix_sums(&rows[..count]);
+            if code == 5 {
+                // Fill the final amount exactly before the failing one-unit credit.
+                before.6 = u128::MAX - after.6;
+                after.6 = u128::MAX;
+            }
+            if matches!(mix, Mix::Carry) {
+                // Require all five wide totals to exercise their high limbs.
+                assert!([after.1, after.2, after.3, after.5, after.6]
+                    .iter().all(|&n| n > u128::from(u64::MAX)));
+            }
+            let check = |part: &str, start, end, accepted: usize, rc: u8, t: Sums, sums: Sums| {
+                let expected = (accepted, rc, sums);
+                let mut old = t;
+                let (n, c) = original_record(&mut old, &cols, start, end);
+                assert_eq!((n, c, old), expected, "original {name}/{seed}/{part}/{lo}");
+                let mut new = t;
+                let (n, c) = ref_record(&mut new, &cols, start, end);
+                assert_eq!((n, c, new), expected, "difference {name}/{seed}/{part}/{lo}");
+                let mut native = mk_totals(&t);
+                let got = ffi::record_batch(&mut native, &cols, start, end);
+                let out = mk_sums(&native);
+                assert_eq!((got.accepted as usize, got.code, out), expected,
+                           "Makoto {name}/{seed}/{part}/{lo}");
+                println!("{name},{seed},{part},{start},{end},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    got.accepted, got.code, t.0, t.1, t.2, t.3, t.4, t.5, t.6,
+                    out.0, out.1, out.2, out.3, out.4, out.5, out.6);
+            };
+            check("whole", lo, hi, count, code, before, after);
+            if code != 0 {
+                let stop = lo + count;
+                check("prefix", lo, stop, count, 0, before, after);
+                check("rejected", stop, stop + 1, 0, code, after, after);
+                check("suffix", stop + 1, hi, hi - stop - 1, 0, Sums::default(),
+                      prefix_sums(&rows[count + 1..]));
+            }
+        }
+    }
+
+    pub fn run() {
+        println!(concat!(
+            "mix,seed,part,lo,hi,accepted,code,initial_maintenance,initial_scheduled,",
+            "initial_collected,initial_waived,initial_payments,initial_qualifying,initial_fees,",
+            "maintenance,scheduled,collected,waived,payments,qualifying,fees"
+        ));
+        for (name, mix, index, seed) in [
+            @SEEDS@
+        ] {
+            exercise(name, mix, index, seed);
+        }
+    }
+}
+
+fn main() {
+    corpus::run();
+}

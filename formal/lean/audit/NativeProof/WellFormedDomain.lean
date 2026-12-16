@@ -9,9 +9,10 @@ private def width : Word → Nat
   | .u16 | .i16 => 16
   | .u32 | .i32 => 32
   | .u64 | .i64 | .usize => 64
+  | .u128 | .i128 => 128
 
 private def signed : Word → Bool
-  | .i8 | .i16 | .i32 | .i64 => true
+  | .i8 | .i16 | .i32 | .i64 | .i128 => true
   | _ => false
 
 def represents (w : Word) (n : Int) : Prop :=
@@ -27,32 +28,44 @@ theorem machine (w : Word) (n : Int) : (bounds w).1 ≤ n ∧ n ≤ (bounds w).2
   cases s : signed w <;> simp only [s,Bool.false_eq_true,↓reduceIte,represents] <;>
     first | exact CoreTypeDomain.unsigned _ _ | exact CoreTypeDomain.signed _ pos _
 
-private def sliceLimit {α} : Shape α → Nat
-  | .machine .u8 => 67108864
-  | _ => 65535
+private def sliceLimit {α} : Bool → Shape α → Nat
+  | true, _ => 2^64 - 1
+  | false, .machine .u8 => 67108864
+  | false, _ => 65535
 
-/-- Independent value interpretation. Array and slice elements range over
-actual stored list members. Option predicates apply only to present payloads. -/
-def valid : {α : Type} → Shape α → α → Prop
+/-- Independent value interpretation for a given slice mode. Elements range
+over actual list members, and only the active variant contributes payloads. -/
+def valid (wide : Bool) : {α : Type} → Shape α → α → Prop
   | _, .unrestricted _, _ => True
   | _, .natural, n => ∃ k : Nat, n = (k : Int)
   | _, .machine w, n => represents w n
-  | _, .refined base p, x => valid base x ∧ p x
-  | _, @Shape.array _ _ el n, xs => xs.length = n ∧ ∀ x ∈ xs, valid el x
-  | _, @Shape.slice _ _ el, xs => xs.length ≤ sliceLimit el ∧ ∀ x ∈ xs, valid el x
-  | _, @Shape.seq _ _ el, xs => ∀ x ∈ xs, valid el x
-  | _, .option el, x => match x with | none => True | some y => valid el y
-  | _, .field project el rest, x => valid el (project x) ∧ valid rest x
+  | _, .refined base p, x => valid wide base x ∧ p x
+  | _, @Shape.array _ _ el n, xs => xs.length = n ∧ ∀ x ∈ xs, valid wide el x
+  | _, @Shape.slice _ _ el, xs => xs.length ≤ sliceLimit wide el ∧ ∀ x ∈ xs, valid wide el x
+  | _, @Shape.seq _ _ el, xs => ∀ x ∈ xs, valid wide el x
+  | _, .map key value, m => Makoto.V2.Set.finite (Makoto.V2.Map.dom m) ∧
+      ∀ k v, m k = some v → valid wide key k ∧ valid wide value v
+  | _, .set el, s => Makoto.V2.Set.finite s ∧ ∀ x, s x = true → valid wide el x
+  | _, .option el, x => match x with | none => True | some y => valid wide el y
+  | _, .field project el rest, x => valid wide el (project x) ∧ valid wide rest x
+  | _, .erased el, x => valid wide el x
+  | _, @Shape.vector _ _ el, v =>
+      (v.elems.length : Int) ≤ v.cap ∧ v.cap ≤ 2^64 - 1 ∧ ∀ x ∈ v.elems, valid wide el x
+  | _, .payload active project el rest, x =>
+      (if active x then valid wide el (project x) else True) ∧ valid wide rest x
 
-private theorem limit_agrees (t : Shape α) :
-    (if isWord t .u8 then 67108864 else 65535) = sliceLimit t := by
+private theorem limit_agrees (wide : Bool) (t : Shape α) :
+    (if wide then 18446744073709551615 else if isWord t .u8 then 67108864 else 65535) =
+      sliceLimit wide t := by
+  cases wide
+  case true => rfl
   cases t <;> try rfl
   next w => cases w <;> rfl
 
 /-- For arbitrary nesting and resolved declarations, the generated implicit
 predicate holds exactly for values in the source domain. A record supplies its
 ordered field projections, and a refinement supplies its resolved predicate. -/
-theorem domain (t : Shape α) (x : α) : implicitDomain t x ↔ valid t x := by
+theorem domain (wide : Bool) (t : Shape α) (x : α) : implicitDomain wide t x ↔ valid wide t x := by
   induction t with
   | unrestricted => rfl
   | natural =>
@@ -67,9 +80,22 @@ theorem domain (t : Shape α) (x : α) : implicitDomain t x ↔ valid t x := by
     rw [limit_agrees]
     exact (CoreTypeDomain.slice x _ _).trans (and_congr_right (fun _ => forall_congr' fun z => forall_congr' fun _ => ih z))
   | seq el ih => exact (CoreTypeDomain.sequence x _).trans (forall_congr' fun z => forall_congr' fun _ => ih z)
+  | map key value hk hv =>
+    exact and_congr_right fun _ => forall_congr' fun k => forall_congr' fun v =>
+      forall_congr' fun _ => and_congr (hk k) (hv v)
+  | set el ih =>
+    exact and_congr_right fun _ => forall_congr' fun y => forall_congr' fun _ => ih y
   | option el ih =>
     refine (CoreTypeDomain.option x _).trans ?_
     cases x with | none => rfl | some y => exact ih y
   | field project el rest hi hr => exact and_congr (hi (project x)) (hr x)
+  | erased el ih => exact ih x
+  | vector el ih =>
+    refine and_congr_right fun _ => and_congr_right fun _ => ?_
+    exact (CoreTypeDomain.sequence x.elems _).trans (forall_congr' fun z => forall_congr' fun _ => ih z)
+  | payload active project el rest hi hr =>
+    unfold implicitDomain valid
+    rw [hi,hr]
+    cases active x <;> simp
 
 end NativeProof.WellFormedDomain

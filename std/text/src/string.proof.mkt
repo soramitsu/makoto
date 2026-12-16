@@ -1,0 +1,125 @@
+lemma span_empty(s: Seq<u8>)
+    ensures utf8_span(s, s.len(), s.len())
+{}
+
+lemma span_case(s: Seq<u8>, i: int)
+    requires 0 <= i && i < s.len()
+    requires utf8_span(s, i, s.len())
+    ensures 1 <= scalar_width(s, i) && scalar_width(s, i) <= 4
+{}
+
+lemma prepend(s: Seq<u8>, i: int, w: int)
+    requires 0 <= i && 1 <= w && w <= 4 && i + w <= s.len()
+    requires utf8_span(s, i + w, s.len())
+    requires scalar_width(s, i) == w
+    ensures utf8_span(s, i, s.len())
+{}
+
+// For each width, advance within the source and show that matching bytes
+// decode to the same width in the destination. Splitting the four cases
+// keeps each unfolding of scalar_width within the native branch limit.
+lemma advance_1(s: Seq<u8>, i: int)
+    requires 0 <= i && i < s.len()
+    requires utf8_span(s, i, s.len()) && scalar_width(s, i) == 1
+    ensures i + 1 <= s.len()
+    ensures utf8_span(s, i + 1, s.len())
+{}
+
+lemma width_1(s: Seq<u8>, t: Seq<u8>, i: int, j: int)
+    requires 0 <= i && i + 1 <= s.len() && 0 <= j && j + 1 <= t.len()
+    requires s[i] == t[j]
+    requires scalar_width(s, i) == 1
+    ensures scalar_width(t, j) == 1
+{}
+
+lemma advance_2(s: Seq<u8>, i: int)
+    requires 0 <= i && i < s.len()
+    requires utf8_span(s, i, s.len()) && scalar_width(s, i) == 2
+    ensures i + 2 <= s.len()
+    ensures utf8_span(s, i + 2, s.len())
+{}
+
+lemma width_2(s: Seq<u8>, t: Seq<u8>, i: int, j: int)
+    requires 0 <= i && i + 2 <= s.len() && 0 <= j && j + 2 <= t.len()
+    requires s[i] == t[j] && s[i + 1] == t[j + 1]
+    requires scalar_width(s, i) == 2
+    ensures scalar_width(t, j) == 2
+{}
+
+lemma advance_3(s: Seq<u8>, i: int)
+    requires 0 <= i && i < s.len()
+    requires utf8_span(s, i, s.len()) && scalar_width(s, i) == 3
+    ensures i + 3 <= s.len()
+    ensures utf8_span(s, i + 3, s.len())
+{}
+
+lemma width_3(s: Seq<u8>, t: Seq<u8>, i: int, j: int)
+    requires 0 <= i && i + 3 <= s.len() && 0 <= j && j + 3 <= t.len()
+    requires s[i] == t[j] && s[i + 1] == t[j + 1] && s[i + 2] == t[j + 2]
+    requires scalar_width(s, i) == 3
+    ensures scalar_width(t, j) == 3
+{}
+
+lemma advance_4(s: Seq<u8>, i: int)
+    requires 0 <= i && i < s.len()
+    requires utf8_span(s, i, s.len()) && scalar_width(s, i) == 4
+    ensures i + 4 <= s.len()
+    ensures utf8_span(s, i + 4, s.len())
+{}
+
+lemma width_4(s: Seq<u8>, t: Seq<u8>, i: int, j: int)
+    requires 0 <= i && i + 4 <= s.len() && 0 <= j && j + 4 <= t.len()
+    requires s[i] == t[j] && s[i + 1] == t[j + 1] && s[i + 2] == t[j + 2] && s[i + 3] == t[j + 3]
+    requires scalar_width(s, i) == 4
+    ensures scalar_width(t, j) == 4
+{}
+
+// The bytes of s occur at shift in t, followed by a valid suffix. Starting
+// at a scalar boundary i in s, build the longer suffix of t from right to left.
+lemma transfer(s: Seq<u8>, t: Seq<u8>, shift: int, i: int)
+    requires 0 <= shift && shift + s.len() <= t.len()
+    requires forall |k in 0..s.len()| s[k] == t[shift + k]
+    requires 0 <= i && i <= s.len()
+    requires utf8_span(s, i, s.len()) && utf8_span(t, shift + s.len(), t.len())
+    ensures utf8_span(t, shift + i, t.len())
+    decreases s.len() - i
+{
+    if i < s.len() {
+        span_case(s, i);
+        if scalar_width(s, i) == 1 {
+            advance_1(s, i);
+            width_1(s, t, i, shift + i);
+            transfer(s, t, shift, i + 1);
+            prepend(t, shift + i, 1);
+        } else if scalar_width(s, i) == 2 {
+            advance_2(s, i);
+            width_2(s, t, i, shift + i);
+            transfer(s, t, shift, i + 2);
+            prepend(t, shift + i, 2);
+        } else if scalar_width(s, i) == 3 {
+            advance_3(s, i);
+            width_3(s, t, i, shift + i);
+            transfer(s, t, shift, i + 3);
+            prepend(t, shift + i, 3);
+        } else {
+            advance_4(s, i);
+            width_4(s, t, i, shift + i);
+            transfer(s, t, shift, i + 4);
+            prepend(t, shift + i, 4);
+        }
+    }
+}
+
+// The empty suffix is valid. Extend it first by b, then by a.
+lemma append_text(a: Seq<u8>, b: Seq<u8>)
+    requires utf8(a) && utf8(b)
+    ensures utf8(a.concat(b))
+{
+    let s = a.concat(b);
+    assert s.len() == a.len() + b.len();
+    span_empty(s);
+    assert forall |k in 0..b.len()| b[k] == s[a.len() + k] by {};
+    transfer(b, s, a.len(), 0);
+    assert forall |k in 0..a.len()| a[k] == s[0 + k] by {};
+    transfer(a, s, 0, 0);
+}

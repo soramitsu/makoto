@@ -1,0 +1,397 @@
+diff --git a/src/bls_pop.mkt b/src/bls_pop.mkt
+index b54cb36..5388b45 100644
+--- a/src/bls_pop.mkt
++++ b/src/bls_pop.mkt
+@@ -3,6 +3,7 @@ pub fn verify(key: &[u8; 48], possession: &[u8; 96]) -> bool {
+     let mut material = [0u8; 64];
+     let mut i: usize = 0;
+     while i < domain.len()
++        invariant i <= 16
+         decreases domain.len() - i
+     {
+         material[i] = domain[i];
+diff --git a/src/bls_pop.spec.mkt b/src/bls_pop.spec.mkt
+index 3509d06..a7faa44 100644
+--- a/src/bls_pop.spec.mkt
++++ b/src/bls_pop.spec.mkt
+@@ -1,2 +1,6 @@
+ /// Authenticate Iroha's BLS-normal proof of possession for a compressed G1 key.
+-pub fn verify(key: &[u8; 48], possession: &[u8; 96]) -> bool;
++pub fn verify(key: &[u8; 48], possession: &[u8; 96]) -> bool
++    ensures result ==> (key[0] & 192) == 128 && (possession[0] & 192) == 128;
++
++example verify([0u8; 48], [0u8; 96]) == false;
++example verify([192u8; 48], [0u8; 96]) != true;
+diff --git a/src/iroha_hash.mkt b/src/iroha_hash.mkt
+index a8a37c2..1d57176 100644
+--- a/src/iroha_hash.mkt
++++ b/src/iroha_hash.mkt
+@@ -1,3 +1,10 @@
++// Preserve the upper seven bits, then append the Iroha marker bit.
++fn mark(byte: u8) -> u8
++    ensures result % 2 == 1 && result / 2 == byte / 2
++{
++    (byte / 2) * 2 + 1
++}
++
+ pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
+     hash_prefix(&bytes, bytes.len())
+ }
+@@ -6,7 +13,7 @@ pub fn hash_prefix(bytes: &[u8], used: usize) -> [u8; 32] {
+     let mut value = [0u8; 32];
+     let ok = blake2::blake2b_prefix(&bytes, used, &mut value);
+     assert ok;
+-    value[31] |= 1;
++    value[31] = mark(value[31]);
+     value
+ }
+
+@@ -105,16 +112,10 @@ pub fn hash_range(bytes: &[u8], offset: usize, length: usize) -> Option<[u8; 32]
+         return Some(hash_prefix(&bytes, length));
+     }
+     let mut stream = blake2::start();
+-    let mut i: usize = 0;
+-    while i < length
+-        decreases length - i
+-    {
+-        let ok = blake2::push(&mut stream, bytes[offset + i]);
+-        assert ok;
+-        i += 1;
+-    }
++    let ok = blake2::update(&mut stream, &bytes, offset, offset + length);
++    assert ok;
+     let mut digest = blake2::finish(&stream);
+-    digest[31] |= 1;
++    digest[31] = mark(digest[31]);
+     Some(digest)
+ }
+ #[test]
+diff --git a/src/iroha_hash.spec.mkt b/src/iroha_hash.spec.mkt
+index e41c70e..ab18ab9 100644
+--- a/src/iroha_hash.spec.mkt
++++ b/src/iroha_hash.spec.mkt
+@@ -1,9 +1,32 @@
+ /// Iroha Hash::new over the supplied bytes. The final digest byte carries the nonzero marker.
+-pub fn hash_bytes(bytes: &[u8]) -> [u8; 32];
++pub fn hash_bytes(bytes: &[u8]) -> [u8; 32]
++    ensures result[31] % 2 == 1;
+
+ /// Marked digest of the first used bytes.
+ pub fn hash_prefix(bytes: &[u8], used: usize) -> [u8; 32]
+-    requires used <= bytes.len();
++    requires used <= bytes.len()
++    ensures result[31] % 2 == 1;
+
+ /// Hash exactly length initialized bytes starting at offset, preserving the Iroha nonzero marker.
+-pub fn hash_range(bytes: &[u8], offset: usize, length: usize) -> Option<[u8; 32]>;
++pub fn hash_range(bytes: &[u8], offset: usize, length: usize) -> Option<[u8; 32]>
++    ensures match result {
++        Some(digest) => offset + length <= bytes.len(),
++        None => offset + length > bytes.len(),
++    }
++    ensures match result { Some(digest) => digest[31] % 2 == 1, None => true };
++
++example hash_range(b"abc", 2, 2) == None;
++example hash_range(b"abc", 4, 0) != Some([0u8; 32]);
++
++// BLAKE2b-256 of "abc" ends in 0x19. Toggling bit zero makes
++// this a well-formed digest without the required Iroha marker.
++const ABC: [u8; 32] = [
++    0xbd, 0xdd, 0x81, 0x3c, 0x63, 0x42, 0x39, 0x72,
++    0x31, 0x71, 0xef, 0x3f, 0xee, 0x98, 0x57, 0x9b,
++    0x94, 0x96, 0x4e, 0x3b, 0xb1, 0xcb, 0x3e, 0x42,
++    0x72, 0x62, 0xc8, 0xc0, 0x68, 0xd5, 0x23, 0x19,
++];
++example hash_bytes(b"abc") == ABC;
++example hash_bytes(b"abc") != ABC.update(31, 0x18);
++example hash_prefix(b"abc!", 3) == ABC;
++example hash_prefix(b"abc!", 3) != ABC.update(31, 0x18);
+diff --git a/src/iroha_merkle.mkt b/src/iroha_merkle.mkt
+index 0f437b2..be2d073 100644
+--- a/src/iroha_merkle.mkt
++++ b/src/iroha_merkle.mkt
+@@ -44,6 +44,7 @@ pub fn append(tree: &mut Frontier, digest: &[u8; 32]) -> bool {
+     if tree.count == u64::MAX || (digest[31] & 1) == 0 {
+         return false;
+     }
++    let next = tree.count + 1;
+     let mut node = leaf(&digest);
+     let mut bits = tree.count;
+     let mut level: usize = 0;
+@@ -66,7 +67,7 @@ pub fn append(tree: &mut Frontier, digest: &[u8; 32]) -> bool {
+         tree.nodes[level * 32 + i] = node[i];
+         i += 1;
+     }
+-    tree.count += 1;
++    tree.count = next;
+     true
+ }
+
+diff --git a/src/iroha_merkle.spec.mkt b/src/iroha_merkle.spec.mkt
+index 0c5e8c7..36623b0 100644
+--- a/src/iroha_merkle.spec.mkt
++++ b/src/iroha_merkle.spec.mkt
+@@ -5,10 +5,27 @@ pub struct Frontier {
+     nodes: [u8; 2048],
+ }
+
+-pub fn empty() -> Frontier;
++pub fn empty() -> Frontier
++    ensures result.count == 0 && result.nodes == [0u8; 2048];
+
+ /// Append one already marked application digest, in consensus order.
+-pub fn append(tree: &mut Frontier, digest: &[u8; 32]) -> bool;
++pub fn append(tree: &mut Frontier, digest: &[u8; 32]) -> bool
++    ensures result ==> tree.count == old(tree).count + 1 && (digest[31] & 1) == 1
++    ensures !result ==> tree == old(tree);
+
+ /// Return the current root without consuming the accumulator.
+-pub fn root(tree: &Frontier) -> Option<[u8; 32]>;
++pub fn root(tree: &Frontier) -> Option<[u8; 32]>
++    ensures (result == None) == (tree.count == 0);
++
++const EMPTY: Frontier = Frontier { count: 0, nodes: [0u8; 2048] };
++example empty() == EMPTY;
++example empty() != Frontier { count: 1, nodes: [0u8; 2048] };
++example append(EMPTY => EMPTY, [0u8; 32]) == false;
++example append(EMPTY => EMPTY, [2u8; 32]) != true;
++example root(EMPTY) == None;
++example root(EMPTY) != Some([0u8; 32]);
++
++/// The canonical accumulator before any marked leaf has been appended.
++pub spec fn empty_frontier() -> Frontier {
++    EMPTY
++}
+diff --git a/src/iroha_secp256k1.spec.mkt b/src/iroha_secp256k1.spec.mkt
+index 49df15f..1d50239 100644
+--- a/src/iroha_secp256k1.spec.mkt
++++ b/src/iroha_secp256k1.spec.mkt
+@@ -1,2 +1,6 @@
+ /// Verify Iroha's compressed SEC1 public key and compact low-S ECDSA signature over SHA-256(message).
+-pub fn verify(key: &[u8; 33], message: &[u8], signature: &[u8; 64]) -> bool;
++pub fn verify(key: &[u8; 33], message: &[u8], signature: &[u8; 64]) -> bool
++    ensures result ==> key[0] == 2 || key[0] == 3;
++
++example verify([5u8; 33], b"vote", [1u8; 64]) == false;
++example verify([4u8; 33], b"vote", [1u8; 64]) != true;
+diff --git a/src/sm4_ccm.mkt b/src/sm4_ccm.mkt
+index 846a812..a199407 100644
+--- a/src/sm4_ccm.mkt
++++ b/src/sm4_ccm.mkt
+@@ -54,7 +54,9 @@ fn counter(cipher: &Cipher, block: usize) -> [u8; 16] {
+     sm4_block::encrypt(&cipher.keys, &input)
+ }
+
+-fn absorb(keys: &[u32; 32], state: &mut [u8; 16], pos: usize, value: u8) {
++fn absorb(keys: &[u32; 32], state: &mut [u8; 16], pos: usize, value: u8)
++    requires pos < 16
++{
+     state[pos] ^= value;
+     if pos == 15 {
+         let next = sm4_block::encrypt(&keys, &state);
+@@ -69,7 +71,9 @@ fn absorb(keys: &[u32; 32], state: &mut [u8; 16], pos: usize, value: u8) {
+ }
+
+ /// Prefix the authentication data with the length encoding from SP 800-38C A.2.2.
+-fn aad_prefix(length: u64, prefix: &mut [u8; 10]) -> usize {
++fn aad_prefix(length: u64, prefix: &mut [u8; 10]) -> usize
++    ensures 2 <= result <= 10
++{
+     let width = if length < 0xff00 {
+         2usize
+     } else if length <= 0xffffffff {
+@@ -102,7 +106,8 @@ pub fn tag(
+     data_start: usize,
+     encrypted: bool,
+ ) -> Option<[u8; 16]> {
+-    if aad_start > aad.len()
++    if cipher.tag_len < 4 || cipher.tag_len > 16 || cipher.tag_len % 2 != 0
++        || aad_start > aad.len()
+         || cipher.aad_len > aad.len() - aad_start
+         || data_start > data.len()
+         || cipher.size > data.len() - data_start {
+@@ -114,6 +119,7 @@ pub fn tag(
+         let encoded = aad_prefix(cipher.aad_len as u64, &mut prefix);
+         let mut pos: usize = 0;
+         while pos < encoded
++            invariant pos <= encoded
+             decreases encoded - pos
+         {
+             state[pos] ^= prefix[pos];
+@@ -121,6 +127,7 @@ pub fn tag(
+         }
+         let mut i: usize = 0;
+         while i < cipher.aad_len
++            invariant pos < 16
+             decreases cipher.aad_len - i
+         {
+             absorb(&cipher.keys, &mut state, pos, aad[aad_start + i]);
+@@ -164,6 +171,10 @@ pub fn tag(
+ }
+
+ pub fn verify_tag(cipher: &Cipher, computed: &[u8; 16], wire: &[u8], start: usize) -> bool {
++    if cipher.tag_len < 4 || cipher.tag_len > 16 || cipher.tag_len % 2 != 0
++        || start > wire.len() || cipher.tag_len > wire.len() - start {
++        return false;
++    }
+     subtle::reveal(subtle::equal_range(&computed, 0, &wire, start, cipher.tag_len))
+ }
+
+diff --git a/src/sm4_ccm.spec.mkt b/src/sm4_ccm.spec.mkt
+index 277a04c..a803c5f 100644
+--- a/src/sm4_ccm.spec.mkt
++++ b/src/sm4_ccm.spec.mkt
+@@ -18,7 +18,12 @@ pub fn start(
+     aad_len: usize,
+     size: usize,
+     tag_len: usize,
+-) -> Option<Cipher>;
++) -> Option<Cipher>
++    ensures match result {
++        Some(c) => 7 <= nonce_len <= 13 && 4 <= tag_len <= 16 && tag_len % 2 == 0
++            && c.tag_len == tag_len && c.aad_len == aad_len && c.size == size,
++        None => true,
++    };
+
+ /// Compute the transmitted tag over plaintext or ciphertext at the indicated offsets.
+ /// Ciphertext is authenticated without writing plaintext to caller memory.
+@@ -29,11 +34,32 @@ pub fn tag(
+     data: &[u8],
+     data_start: usize,
+     encrypted: bool,
+-) -> Option<[u8; 16]>;
++) -> Option<[u8; 16]>
++    ensures match result {
++        Some(t) => aad_start + cipher.aad_len <= aad.len() && data_start + cipher.size <= data.len(),
++        None => true,
++    };
+
+ /// Check every byte of the selected tag before the caller releases any plaintext.
+-pub fn verify_tag(cipher: &Cipher, computed: &[u8; 16], wire: &[u8], start: usize) -> bool;
++pub fn verify_tag(cipher: &Cipher, computed: &[u8; 16], wire: &[u8], start: usize) -> bool
++    ensures result ==> 4 <= cipher.tag_len <= 16 && cipher.tag_len % 2 == 0
++        && start + cipher.tag_len <= wire.len();
+
+ /// Apply the CCM counter stream to an initialized message in place.
+ /// For decryption, authenticate the ciphertext and supplied tag first.
+-pub fn apply_keystream(cipher: &Cipher, bytes: &mut [u8], start: usize) -> bool;
++pub fn apply_keystream(cipher: &Cipher, bytes: &mut [u8], start: usize) -> bool
++    ensures result ==> start + cipher.size <= bytes.len()
++    ensures !result ==> bytes == old(bytes);
++
++const SAMPLE: Cipher = Cipher {
++    keys: [0u32; 32], b0: [0u8; 16], a0: [0u8; 16], aad_len: 0, size: 1, tag_len: 16,
++};
++example start([0u8; 16], [0u8; 13], 14, 0, 1, 16) == None;
++example start([0u8; 16], [0u8; 13], 13, 0, 1, 5) != Some(SAMPLE);
++
++example tag(SAMPLE, [], 0, [], 0, true) == None;
++example tag(SAMPLE, [], 1, [0], 0, false) != Some([0u8; 16]);
++example verify_tag(SAMPLE, [0u8; 16], [0u8; 15], 0) == false;
++example verify_tag(SAMPLE, [0u8; 16], [0u8; 16], 1) != true;
++example apply_keystream(SAMPLE, [7] => [7], 1) == false;
++example apply_keystream(SAMPLE, [7] => [7], 2) != true;
+diff --git a/src/sm4_gcm.mkt b/src/sm4_gcm.mkt
+index 2ed7edb..2f3e8b3 100644
+--- a/src/sm4_gcm.mkt
++++ b/src/sm4_gcm.mkt
+@@ -29,7 +29,9 @@ pub fn start(key: &[u8; 16], nonce: &[u8; 12], aad_len: usize, size: usize) -> O
+     })
+ }
+
+-fn stream(cipher: &Cipher, offset: usize) -> [u8; 16] {
++fn stream(cipher: &Cipher, offset: usize) -> [u8; 16]
++    requires offset < 68719476704
++{
+     // valid_lengths reserves J0 and bounds every payload block to this counter domain.
+     let position = (1 + offset / 16) as u32;
+     let counter = ctr32_be::block_at(&cipher.counter, position);
+@@ -44,7 +46,8 @@ pub fn tag(
+     data_start: usize,
+     encrypted: bool,
+ ) -> Option<[u8; 16]> {
+-    if aad_start > aad.len()
++    if !valid_lengths(cipher.aad_len as u64, cipher.size as u64)
++        || aad_start > aad.len()
+         || cipher.aad_len > aad.len() - aad_start
+         || data_start > data.len()
+         || cipher.size > data.len() - data_start {
+@@ -106,7 +109,7 @@ pub fn tag(
+ }
+
+ pub fn apply_keystream(cipher: &Cipher, bytes: &mut [u8], start: usize) -> bool {
+-    if start > bytes.len() || cipher.size > bytes.len() - start {
++    if cipher.size > 68719476704 || start > bytes.len() || cipher.size > bytes.len() - start {
+         return false;
+     }
+     let mut mask = [0u8; 16];
+@@ -325,6 +328,9 @@ fn rfc8998_appendix_a1_matches_the_iroha_rust_vector() {
+ }
+
+ pub fn verify_tag(expected: &[u8; 16], wire: &[u8], start: usize) -> bool {
++    if start > wire.len() || wire.len() - start < 16 {
++        return false;
++    }
+     subtle::reveal(subtle::equal_range(&expected, 0, &wire, start, 16))
+ }
+
+diff --git a/src/sm4_gcm.spec.mkt b/src/sm4_gcm.spec.mkt
+index 9ad083c..ab25e5e 100644
+--- a/src/sm4_gcm.spec.mkt
++++ b/src/sm4_gcm.spec.mkt
+@@ -10,10 +10,16 @@ pub struct Cipher {
+ }
+
+ /// Reject data which would wrap the 32-bit counter or overflow a stored bit length.
+-pub fn valid_lengths(aad: u64, data: u64) -> bool;
++pub fn valid_lengths(aad: u64, data: u64) -> bool
++    ensures result == (aad <= 2305843009213693951 && data <= 68719476704);
+
+ /// Bind one key, nonce and two lengths for an independent message.
+-pub fn start(key: &[u8; 16], nonce: &[u8; 12], aad_len: usize, size: usize) -> Option<Cipher>;
++pub fn start(key: &[u8; 16], nonce: &[u8; 12], aad_len: usize, size: usize) -> Option<Cipher>
++    ensures match result {
++        Some(c) => c.aad_len == aad_len && c.size == size
++            && aad_len <= 2305843009213693951 && size <= 68719476704,
++        None => aad_len > 2305843009213693951 || size > 68719476704,
++    };
+
+ /// Authenticate ciphertext, or derive and authenticate ciphertext from plaintext, without releasing it.
+ pub fn tag(
+@@ -23,10 +29,33 @@ pub fn tag(
+     data: &[u8],
+     data_start: usize,
+     encrypted: bool,
+-) -> Option<[u8; 16]>;
++) -> Option<[u8; 16]>
++    ensures match result {
++        Some(t) => aad_start + cipher.aad_len <= aad.len() && data_start + cipher.size <= data.len(),
++        None => true,
++    };
+
+ /// Apply the stream in place to exactly the initialized payload. Verify the tag before releasing plaintext.
+-pub fn apply_keystream(cipher: &Cipher, bytes: &mut [u8], start: usize) -> bool;
++pub fn apply_keystream(cipher: &Cipher, bytes: &mut [u8], start: usize) -> bool
++    ensures result ==> start + cipher.size <= bytes.len()
++    ensures !result ==> bytes == old(bytes);
+
+ /// Compare a complete transmitted tag at the supplied offset before decryption.
+-pub fn verify_tag(expected: &[u8; 16], wire: &[u8], start: usize) -> bool;
++pub fn verify_tag(expected: &[u8; 16], wire: &[u8], start: usize) -> bool
++    ensures result ==> start + 16 <= wire.len();
++
++const SAMPLE: Cipher = Cipher {
++    keys: [0u32; 32], counter: [0u8; 16], hash_key: [0u8; 16], tag_mask: [0u8; 16],
++    aad_len: 0, size: 1,
++};
++example valid_lengths(2305843009213693951, 68719476704) == true;
++example valid_lengths(2305843009213693952, 0) != true;
++example start([0u8; 16], [0u8; 12], 0, 68719476705) == None;
++example start([0u8; 16], [0u8; 12], 0, 68719476704) != None;
++
++example tag(SAMPLE, [], 0, [], 0, true) == None;
++example tag(SAMPLE, [], 1, [0], 0, false) != Some([0u8; 16]);
++example verify_tag([0u8; 16], [0u8; 15], 0) == false;
++example verify_tag([0u8; 16], [0u8; 16], 1) != true;
++example apply_keystream(SAMPLE, [7] => [7], 1) == false;
++example apply_keystream(SAMPLE, [7] => [7], 2) != true;

@@ -2,10 +2,10 @@
 namespace NativeProof.StatementCarrierSource
 
 inductive Ty where
-  | unit | bool | int | prop | list (e : Ty) | option (e : Ty) | named (module name : String)
+  | unit | bool | int | prop | list (e : Ty) | vector (e : Ty) | map (k v : Ty) | set (e : Ty) | option (e : Ty) | named (module name : String)
 
 def atomic : Ty → Bool
-  | .list _ | .option _ => false
+  | .list _ | .vector _ | .map _ _ | .set _ | .option _ => false
   | _ => true
 
 def wrap (e : Ty) (s : String) : String :=
@@ -17,6 +17,9 @@ def render : Ty → String
   | .int => "Int"
   | .prop => "Prop"
   | .list e => "List " ++ wrap e (render e)
+  | .vector e => "Makoto.V2.Vec " ++ wrap e (render e)
+  | .map k v => wrap k (render k) ++ " → Option " ++ wrap v (render v)
+  | .set e => wrap e (render e) ++ " → Bool"
   | .option e => "Option " ++ wrap e (render e)
   | .named module name => "MakotoPkg.m_" ++ module ++ ".T_" ++ name
 

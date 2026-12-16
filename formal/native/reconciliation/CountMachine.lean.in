@@ -1,0 +1,260 @@
+import GroupedExecution
+import CountCore
+
+/-!
+Count-first ARM64. The certificate includes the entry and both loops of
+the linked symbol. Every read at an iteration cut must be initialized by
+the live register layout or an explicit private spill. The frame tag
+means 128 bytes, including the ABI saves. All the memory premises of
+the tagged executor remain in effect.
+-/
+namespace NiuePay.A64.Count
+open NiuePay.Batch
+open Grouped (Cut)
+set_option maxRecDepth 8192
+set_option maxHeartbeats 8000000
+
+inductive Op where
+  | old (op : Grouped.Op)
+  | ccmpHs (a b : Nat)
+
+def decodeCount (pc w : Nat) : Option Op :=
+  let a := w / 32 % 32
+  let b := w / 65536 % 32
+  if w == 0xfa402000 + 65536*b + 32*a &&
+      a < 31 && b < 31 && a != 18 && b != 18 then some (.ccmpHs a b)
+  else (Grouped.decodeGrouped pc w).map .old
+
+def bytes : List Nat := [@BYTES@]
+def image : List Nat := [@WORDS@]
+
+theorem endian : readWords bytes = some image := by rfl
+
+private def inventory : Nat → List Nat → Option (List Op)
+  | _, [] => some []
+  | pc, w :: ws => do return (← decodeCount pc w) :: (← inventory (pc + 1) ws)
+
+theorem llvmInventory : inventory 0 image = some [@LLVM@] := by rfl
+
+private def loopPC (fast : Bool) := if fast then 66 else 120
+
+/-- Stack and frame operations cannot occur between the first indexed
+read and the two successful fast backedges, inclusive. -/
+private def noFrame (pc : Nat) : Bool :=
+  match image[pc]?.bind (decodeCount pc) with
+  | none => false
+  | some (.old (.base (.memory ..))) | some (.old (.base (.pair ..)))
+  | some (.old (.base .enter)) | some (.old (.base .leave))
+  | some (.old (.base .enter128)) | some (.old (.base .leave128)) => false
+  | some _ => true
+
+theorem fastRegisters : (List.range' 66 47).all noFrame = true := by decide +kernel
+
+def head (c : Context) (s : CPU) (fast : Bool) : Option Cut := do
+  guard (s.frame && !s.stored && s.layout == .carry)
+  let .totals := (if fast then s.x 0 else s.stack 0) | none
+  let .data 7 := (if fast then s.x 30 else s.stack 24) | none
+  let .length 0 := s.x 19 | none
+  guard (Layout.carry.saved.all fun (off,r) => saved (s.stack off) r)
+  guard ([(1,0),(21,1),(22,2),(23,3),(24,4),(5,5),(3,6)].all fun (r,j) =>
+    match s.x r with | .data k => k == j | _ => false)
+  let reg := fun r => scalar c (s.x r)
+  return .loop fast (← reg 8) ⟨← reg 9, ← reg 13, ← reg 2, ← reg 15, ← reg 7,
+    ← reg 12, ← reg 6, ← reg 10, ← reg 11, ← reg 16, ← reg 20, ← reg 4⟩
+
+def atHead (fast : Bool) (t : Totals) : CPU :=
+  let s := Grouped.atHead fast t
+  {s with
+    x := fun k => match k with
+      | 0 => if fast then .totals else .unknown
+      | 3 => .data 6
+      | 30 => if fast then .data 7 else .unknown
+      | _ => s.x k
+    stack := fun off => match off with
+      | 0 => if fast then .unknown else .totals
+      | 16 => .unknown
+      | 24 => if fast then .unknown else .data 7
+      | _ => s.stack off}
+
+theorem headRoundTrip (fast : Bool) (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    head ⟨n,t,some (i,r)⟩ (atHead fast t) fast = some (.loop fast i t) := by
+  cases fast <;> rfl
+
+private def runEntry (code : Nat → Option Op) (c : Context) : Nat → Nat → CPU → Option Cut
+  | 0, _, _ => none
+  | fuel+1, pc, s =>
+    let go := fun dest st => runEntry code c fuel dest st
+    match code pc with
+    | some (.old (.base (.indexed false 28 24 8))) => if pc == 66 then head c s true else none
+    | some (.old (.base (.indexed true 30 1 8))) => if pc == 120 then head c s false else none
+    | some (.old (.base .ret)) => do
+      let .ret out ← finish c s | none
+      return .done out
+    | some (.old (.base (.jump dest))) => go dest s
+    | some (.old (.base (.cbz false nonzero a dest))) => do
+      let x ← scalar c (s.x a)
+      if x = 0 then go (if nonzero then pc+1 else dest) s
+      else go (if nonzero then dest else pc+1) s
+    | some (.old (.base (.bCond .ne dest))) =>
+      match s.flags with
+      | .compare x y => if x = y then go (pc+1) s else go dest s
+      | _ => none
+    | some (.old (.higher dest)) =>
+      match s.flags with
+      | .compare x y => if x ≤ y then go (pc+1) s else go dest s
+      | _ => none
+    | some (.old (.base op)) => do go (pc+1) (← transfer c s op)
+    | _ => none
+
+def enter (words : List Nat) (n : Lengths) (t : Totals) :=
+  runEntry (fun pc => words[pc]?.bind (decodeCount pc)) ⟨n,t,none⟩ 100 0 {abi with layout := .carry}
+
+private def selected (n : Lengths) (t : Totals) (fast : Bool) : Option Cut :=
+  if n.kind = 0 then some (.done ⟨t, 0, 0⟩) else some (.loop fast 0 t)
+
+-- The right side enumerates both physical exits and both live records.
+-- Reduction must recover this tree by executing the actual entry words.
+private theorem lifted (n : Lengths) (t : Totals) :
+    enter image n t =
+      let bad := some (Cut.done ⟨t, 0, 7⟩)
+      let slow := selected n t false
+      let lim := ~~~n.kind
+      if n.kind >>> 16 = 0 then
+      if n.scheduled = n.kind then
+      if n.collected = n.kind then
+      if n.waived = n.kind then
+      if n.count = n.kind then
+      if n.assessedCount = n.kind then
+      if n.assessedFee = n.kind then
+      if n.flags = n.kind then
+      if t.m ≤ lim then
+      if t.sh ≤ lim then
+      if t.ch ≤ lim then
+      if t.wh ≤ lim then
+      if t.p ≤ lim then
+      if t.qh ≤ lim then
+      if t.ph ≤ lim then selected n t true else slow
+      else slow else slow else slow else slow else slow else slow
+      else bad else bad else bad else bad else bad else bad else bad else bad := by rfl
+
+private theorem chain {p q : Prop} [Decidable p] [Decidable q] (a b : Option Cut) :
+    (if p then if q then a else b else b) = (if p ∧ q then a else b) := by
+  by_cases h : p <;> simp [h]
+
+private theorem limit (n : Word) : ~~~n = top - n := by
+  have h : n ≤ top := BitVec.le_def.mpr (Nat.le_of_lt_succ n.isLt)
+  rw [BitVec.toNat_eq, BitVec.toNat_not, BitVec.toNat_sub_of_le h]
+  rfl
+
+def entry (n : Lengths) (t : Totals) : Option Cut :=
+  (readWords bytes).bind fun words => enter words n t
+
+theorem selector (n : Lengths) (t : Totals) :
+    entry n t =
+      if n.valid then
+        if n.kind = 0 then some (.done ⟨t, 0, 0⟩)
+        else if hasRoom t n.kind then some (.loop true 0 t) else some (.loop false 0 t)
+      else some (.done ⟨t, 0, 7⟩) := by
+  unfold entry
+  rw [endian]
+  change enter image n t = _
+  rw [lifted]
+  by_cases h : n.kind = 0 <;>
+    simp only [shapeTest, limit, chain, Lengths.valid, hasRoom, selected, h,
+      if_true, if_false, ite_self]
+  split <;> simp_all
+
+theorem entryEq : entry = Grouped.entry := by
+  funext n t
+  rw [selector, Grouped.selector]
+
+private def backedge (c : Context) (s : CPU) (fast : Bool) : Result := do
+  let .loop flag i t ← head c s fast | none
+  guard (flag == fast)
+  return .more i t
+
+/-- CCMP with HS tests unsigned x ≥ y after SUBS. The immediate fallback
+is NZCV=0000, so Z is clear when there was a borrow. The only flags used
+from this operation are EQ/NE. The checked tag tests y ≤ x and u = v. -/
+private def ccmpHs (c : Context) (s : CPU) (a b : Nat) : Option CPU := do
+  let .compare x y := s.flags | none
+  return {s with flags := .checked y x (← scalar c (s.x a)) (← scalar c (s.x b))}
+
+def runIteration (code : Nat → Option Op) (c : Context) (fast : Bool) :
+    Nat → Nat → CPU → Result
+  | 0, _, _ => none
+  | fuel+1, pc, s =>
+    let go := fun dest st =>
+      if dest == loopPC fast then backedge c st fast
+      else if dest == loopPC (!fast) then none
+      else runIteration code c fast fuel dest st
+    match code pc with
+    | some (.old (.base .ret)) => finish c s
+    | some (.old (.base (.jump dest))) => go dest s
+    | some (.old (.base (.bCond cond dest))) => Grouped.branchGrouped s.flags cond (go dest s) (go (pc+1) s)
+    | some (.old (.base (.cbz narrow nonzero a dest))) => do
+      let yes := if nonzero then pc+1 else dest
+      let no := if nonzero then dest else pc+1
+      if narrow then
+        let .byte x := s.x a | none
+        if x = 0 then go yes s else go no s
+      else
+        let x ← scalar c (s.x a)
+        if x = 0 then go yes s else go no s
+    | some (.old (.base (.tbz a bit dest))) => testBit (s.x a) bit (go dest s) (go (pc+1) s)
+    | some (.old (.base (.tbnz a bit dest))) => testBit (s.x a) bit (go (pc+1) s) (go dest s)
+    | some (.old (.subs d a b)) => do go (pc+1) (← Grouped.subs c s d a b)
+    | some (.old (.incHs d a)) => do go (pc+1) (← Grouped.incHs c s d a)
+    | some (.ccmpHs a b) => do go (pc+1) (← ccmpHs c s a b)
+    | some (.old (.base op)) => do go (pc+1) (← transfer c s op)
+    | _ => none
+
+def iterateWords (words : List Nat) (fast : Bool) (n : Lengths) (i : Word)
+    (t : Totals) (r : Row) : Result :=
+  runIteration (fun pc => words[pc]?.bind (decodeCount pc)) ⟨n,t,some (i,r)⟩
+    fast 69 (loopPC fast) (atHead fast t)
+
+def iteration (fast : Bool) (n : Lengths) (i : Word) (t : Totals) (r : Row) : Result :=
+  (readWords bytes).bind fun words => iterateWords words fast n i t r
+
+def fastTree (n : Lengths) (i : Word) (t : Totals) (r : Row) : Exit Totals :=
+  @FAST@
+
+private theorem reduceFast (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    iterateWords image true n i t r = @FAST_RESULT@ := by rfl
+
+theorem liftedFast (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    iteration true n i t r = some (fastTree n i t r) := by
+  unfold iteration
+  rw [endian, Option.bind_some, reduceFast]
+  simp only [fastTree, apply_ite some]
+
+private theorem reduceSlow (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    iterateWords image false n i t r = @SLOW_RESULT@ := by rfl
+
+theorem liftedSlow (n : Lengths) (i : Word) (t : Totals) (r : Row) :
+    iteration false n i t r = Grouped.iteration false n i t r := by
+  rw [Grouped.liftedSlow]
+  unfold iteration
+  rw [endian, Option.bind_some, reduceSlow]
+  simp only [Grouped.slowTree, apply_ite some]
+
+private def one : Lengths := ⟨1,1,1,1,1,1,1,1⟩
+private def zero : Totals := ⟨0,0,0,0,0,0,0,0,0,0,0,0⟩
+private def full : Totals := { zero with ph := top, pl := top }
+private def maint : Row := ⟨0,1,0,1,0,0,0,4⟩
+private def pay : Row := ⟨1,1,1,0,1,1,1,11⟩
+
+-- A fault is distinct from an instruction change that returns a different
+-- code, committed record, or next head. Check the precise altered results.
+
+@CONTROLS@
+
+#print axioms endian
+#print axioms llvmInventory
+#print axioms fastRegisters
+#print axioms headRoundTrip
+#print axioms entryEq
+#print axioms liftedFast
+#print axioms liftedSlow
+end NiuePay.A64.Count

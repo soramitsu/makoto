@@ -501,6 +501,14 @@ impl Analyzer<'_> {
 }
 
 impl Reuse {
+    /// [0.2] No cached predicate: the emitter of a 0.2 program does not apply this analysis.
+    pub(crate) fn none(program: &Program) -> Self {
+        Self {
+            slots: (0..program.fns.len()).map(|_| Vec::new()).collect(),
+            calls: (0..program.fns.len()).map(|_| BTreeMap::new()).collect(),
+        }
+    }
+
     pub(crate) fn analyze(program: &Program) -> Self {
         let mut a = Analyzer {
             program,

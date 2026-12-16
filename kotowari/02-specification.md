@@ -66,6 +66,7 @@ the proposition (appendix A1); the interpreter can compute it only when the prop
 executable (ch. 05 §8).
 
 [future] `Set<T>`, `Map<K, V>`, `Multiset<T>`, function types, inductive predicates.
+[0.2] `Map<K, V>` and `Set<T>` are added by §11.1.
 
 ### 2.1 Lifting of executable values
 
@@ -283,6 +284,8 @@ A clause is never assumed while proving its own well-definedness.
 
 ## 6. Struct invariants [future]
 
+[0.2] Replaced by §11.4.
+
 Invariants attached to struct types, with explicit opening for multi-field updates and
 re-establishment at whole-value uses. Deferred from 0.1 because the open/close discipline
 interacts with borrowing and deserves its own treatment; in 0.1 the same properties are
@@ -339,7 +342,7 @@ A refinement predicate calls no spec function and uses no quantifier and no `old
 be decidable by evaluation on a closed value (ch. 01 §3.2).
 
 [future] Refinements of aggregates (`type Sorted = [u32; 8] where is_sorted(self)`), and
-generic refinements (`NonZero<T>`).
+generic refinements (`NonZero<T>`). [0.2] Both are added by §11.4.
 
 ## 8. Proof constructs
 
@@ -491,11 +494,15 @@ ledger.
 An `example` states a concrete observation of a specified exec function and is checked
 against the *contract*, not the implementation.
 
-**Form.** `example f(a₁, …, aₙ) == v;` or `!= v;`, with exactly one argument per parameter of
-`f`, ghost parameters included. The argument for a `&mut` parameter — and only for one — is
+**Form.** Write `example f(a₁, …, aₙ) admits v;` or `example f(a₁, …, aₙ) forbids v;`.
+The words `admits` and `forbids` are contextual after the argument list and remain legal
+identifiers elsewhere. The original spellings `==` and `!=` mean `admits` and `forbids`,
+respectively. The formatter preserves the chosen spelling.
+Give exactly one argument per parameter of `f`, ghost parameters included.
+The argument for a `&mut` parameter — and only for one — is
 written `before => after`, giving the referent's entry value and its value in the outcome.
 A non-unit result needs an explicit outcome `v`. For a function returning `()`, an admitted
-example omits the comparison (`example f();`) and a forbidden one is written `!= ()`.
+example omits the comparison (`example f();`) and a forbidden one is written `forbids ()`.
 Arguments and outcomes are closed, well-defined constant specification expressions; they may
 call spec functions.
 
@@ -506,9 +513,9 @@ and with no hypotheses:
 1. `a` is well-formed at the parameter types, and `o` is well-formed at the result and
    referent types with the shape of each `&mut` array or slice preserved (same length);
 2. each `requires` clause holds of `a`;
-3. for `==`: the conjunction of all `ensures` clauses holds of (`a`, `o`) — the contract
-   **admits** this behaviour. For `!=`: the negation of that conjunction holds — the contract
-   **forbids** it. The negation encloses the postcondition only: a negative example can never
+3. `admits` requires the conjunction of all `ensures` clauses to hold of (`a`, `o`).
+   `forbids` requires the negation of that conjunction. The negation encloses the
+   postcondition only. A negative example can never
    succeed by an ill-typed outcome, a changed slice length or an invalid refined value.
 
 A positive example is a kernel-checked witness that the precondition is satisfiable and that
@@ -517,31 +524,60 @@ outcome the contract permits. A negative example is a kernel-checked witness tha
 specification actually excludes a legal outcome: a contract with `ensures true` has none.
 
 **Policy** is per public exec function (ch. 05 §5): a minimum number of positive and of
-negative examples for each. A function whose *outcome carrier* — the set of well-typed
-outcomes — is statically a singleton (its result type is `()`, an empty struct, a
-one-variant enum or a zero-length array, and it has no `&mut` parameter of any other type)
-cannot have a negative example; it is exempt from the negative minimum and is recorded as a
-*safety-and-totality-only* interface. Output effects are not observations: an `io` function
-returning `()` is exempt in the same way. A contract that admits every legal outcome of a
-non-singleton carrier fails a non-zero negative minimum, as intended.
+negative examples for each. A function whose *outcome carrier* (the set of well-typed
+outcomes) is statically a singleton cannot have a negative example. It is exempt from the
+negative minimum and is recorded as a *safety-and-totality-only* interface.
+
+The result type and every `&mut` referent must each be a singleton for this exemption.
+The checker recognizes `()`, zero-length arrays, structs whose fields are all singletons
+(including empty structs), and one-variant enums whose payload fields are all singletons.
+All 0.1 variants are fieldless. In 0.2, `enum Value { Number(u8) }` has 256 possible values
+and therefore needs a negative example when the policy requires one.
+Output effects are outside the observation, so an `io` function returning `()` with no
+`&mut` parameters also qualifies. A contract that admits every legal outcome of a
+non-singleton carrier fails a non-zero negative minimum.
 
 Arguments and outcomes are closed expressions; they may call spec functions and use
 constants. The argument for a slice parameter is an array of any length. For a unit function
-the admitted form omits the comparison: `example f(…) == ();` is an error.
+the admitted form omits the comparison. Both `example f(…) admits ();` and
+`example f(…) == ();` are errors.
 
-Examples are also executed as tests (ch. 05 §8).
+Examples also run under `kamotsu test` (ch. 05 §8). Consider a binary search whose
+contract allows any matching index.
+
+```
+example binary_search([2, 2, 2], 2) admits Some(0);
+example binary_search([2, 2, 2], 2) forbids None;
+```
+
+An implementation returning `Some(1)` satisfies that contract. Both examples pass and
+the test report distinguishes the first example's stated index from the observed one.
+To require the first matching index, add that property to `ensures`. To check a specific
+call, use a `#[test]` with an assertion. The compiler must also prove that assertion.
+
+```
+#[test]
+fn finds_the_unique_match() {
+    let data: [u32; 3] = [2, 4, 6];
+    let found = binary_search(&data, 4);
+    assert found == Some(1);
+}
+```
 
 ### 10.3 Hash-bound review
 
-A **review attestation** is a signature by a reviewer identity over the domain-separated
-payload (attestation tag, package name, module, edition, interface digest). Policy can require
-attestations from a set of reviewer identities supplied by the *verifier*, and can require
-that the reviewer differs from the implementation's submitter. Any change to a spec file, or
-to a spec file it depends on, changes the interface digest and voids the attestation;
-implementation and proof changes do not. In 0.1 interface digests are computed and recorded
-but signatures are not verified, so a policy with a positive attestation threshold fails
-closed. Omoikane and Naobi MUST NOT modify spec files or policy; a tool that believes the
-specification is wrong produces a *spec change proposal* for human review.
+A **review attestation** is a detached Ed25519 signature over one canonical JSON
+subject tagged `makoto.specification-review.v1`. It binds the complete ordered set
+of interface digests, package name and kind, edition, language, policy, grants
+and dependency ownership and policies. Deleting a module also changes the subject.
+Any byte change to a spec file changes its digest. Implementations and proofs can
+be repaired under the existing approval while the subject stays identical.
+The [review protocol](../docs/specification-review.md) specifies the signed bytes,
+pin, operator trust list and threshold. Release and verification each reconstruct
+the subject and verify the signatures independently. Identity separation between
+submitters and reviewers is an external policy. Omoikane and Naobi MUST NOT
+modify spec files or policy. A tool that believes the specification is wrong
+produces a *spec change proposal* for human review.
 
 ### 10.4 Lints
 
@@ -555,3 +591,128 @@ None of this establishes that a specification is *right*. A function specified o
 an even number may always return zero. Sealed interfaces make the specification small and
 stable, examples make it demonstrably non-empty, and attestation makes its review explicit;
 the judgment of adequacy stays with the requirement's owner.
+
+## 11. Specification extensions [0.2]
+
+These extend §1 to §10 for the services profile (ch. 09). Their obligations are in ch. 04
+§9.
+
+### 11.1 Views of the new executable types
+
+Lifting (§2.1) extends as follows. A specification sees:
+
+| Executable type | Specification value |
+| --- | --- |
+| `u128`, `i128` | lifted to `int` like the other machine integers |
+| tuple, payload enum, `Result` | the same structure; `match` with binding patterns; `t.0` |
+| `Box<T>` | the value of `T` (`*b` and `b` denote the same value) |
+| `Vec<T>` | `Seq<T>`, written `v@` or implicitly where a `Seq` is expected; `v.len()`; `capacity(v)`, an `int` with `len ≤ capacity` |
+| `String`, `str` | `Seq<u8>` with `utf8(s@)` |
+| `Shared<T>` | the value of `T` |
+| `Mutex<T>`, `Atomic<T>` | **no value.** They may not be mentioned in a specification except as a field that is not read |
+| `Task<T>` | no value |
+| function values | no value. A specification cannot call a function value |
+| `std` collections | the `@` view the collection declares (`VecDeque<T>@: Seq<T>`, `HashMap<K, V>@: Map<K, V>`, `BTreeMap<K, V>@: Map<K, V>`, `HashSet<T>@: Set<T>`) |
+
+A type declares its view with a `spec fn view(&self) -> V` in an inherent `impl`, and `x@`
+is sugar for it. The `std` collections are verified against their views (D-172).
+
+In a specification function or closed example, a literal `[e₁, …, eₙ]` expected at
+`Vec<T>` describes a vector with those elements in order and capacity `n`. Each
+element must check at `T`. In a closed example, a position expecting `Box<T>` can
+also take the exact payload `T`, including all its refinements. The interpreter
+supplies fresh storage when it runs the example. Neither rule grants an executable
+conversion. A mathematical map alone does not specify the storage of a hash table.
+The specification functions `std::collections::empty_table` and
+`std::collections::singleton_table` construct witnesses for the string-keyed table.
+
+`Map<K, V>` and `Set<T>` join the mathematical types (they were [future] in §2):
+
+| Operation | Meaning |
+| --- | --- |
+| `Map::empty()`, `m.insert(k, v)`, `m.remove(k)` | as in mathematics; `insert` replaces |
+| `m.get(k)` | `Option<V>` |
+| `m.contains_key(k)`, `m.dom()` | membership; the domain as a `Set<K>` |
+| `Set::empty()`, `s.insert(x)`, `s.remove(x)`, `s.contains(x)`, `s.len()` | finite sets; `len` is an `int` |
+
+`==` on maps and sets is extensional. Both are finite. `Multiset<T>` stays future.
+
+### 11.2 Patterns, `Result` and `?` in specifications
+
+`match` in a specification accepts every exec pattern of ch. 01 §8.2. It binds values, not
+places. `e?` is not a specification expression. Contracts state `Result` outcomes with
+`match result { Ok(x) => …, Err(e) => … }`, or with the `std` spec functions
+`is_ok(r)`, `is_err(r)`, `unwrap_spec(r)` and `err_spec(r)`, which are total and return
+an arbitrary default value outside their domain (§5 applies).
+
+### 11.3 Traits and their laws
+
+A trait's `spec fn` and `lemma` items are the vocabulary and the laws of the trait. In an
+impl, each spec function gets a body and each lemma a proof. A lemma without a proof in an
+impl is a static error, not an assumption. A generic function may call a law as
+`T::law(args)` in proof code. In each instance this is a call of the impl's lemma. Trait
+method contracts are written over the trait's spec functions. The `Ord` laws in `std`:
+
+```
+trait Ord: Eq {
+    spec fn le(a: Self, b: Self) -> bool;
+    fn cmp(&self, other: &Self) -> Ordering
+        ensures (result == Ordering::Less) == (Self::le(*self, *other) && *self != *other),
+                (result == Ordering::Equal) == (*self == *other);
+    lemma le_refl(a: Self) ensures Self::le(a, a);
+    lemma le_antisym(a: Self, b: Self) requires Self::le(a, b) && Self::le(b, a) ensures a == b;
+    lemma le_trans(a: Self, b: Self, c: Self) requires Self::le(a, b) && Self::le(b, c) ensures Self::le(a, c);
+    lemma le_total(a: Self, b: Self) ensures Self::le(a, b) || Self::le(b, a);
+}
+```
+
+`==` in a law is structural equality. `Eq` therefore has no law beyond structural equality
+in 0.2: a type whose intended equality is not structural defines a separate trait.
+
+### 11.4 Struct invariants and aggregate refinements
+
+§6 is replaced. `struct S { … } invariant |s| φ(s)` and `type A = T where φ(self)` with any
+executable `T` both define refinements of an aggregate (D-177). `φ` may call spec
+functions and use bounded quantifiers. It is not required to be decidable by evaluation,
+except in a `const` initializer, which is evaluated: a constant of a refined aggregate
+type whose predicate the evaluator cannot decide is an error (`E0472`). `wf_A(v)` is
+`wf_T(v) ∧ φ(v)`, and the table of §7 applies with these additions:
+
+| Where | Meaning |
+| --- | --- |
+| struct literal of an invariant struct; `S { …, ..base }` | `refinement` obligation for the whole new value |
+| assignment to a field, element or payload inside a value of refined type, at any depth below the refined root | `refinement` obligation for the **whole updated refined value**, from the facts before the statement. There is no window in which `φ` is false |
+| a `&mut` loan of a component inside a refined value | allowed only when the callee's postcondition gives the component's new value. The `refinement` obligation for the whole refined value is raised at the write-back (ch. 04 §9.4) |
+| shared loans and reads | the fact `φ`, from `wf` |
+
+A struct invariant may mention only the struct's own fields. Fields of an invariant struct
+are private to its module, so only that module can write them.
+
+### 11.5 Lock and atomic invariants
+
+The invariant of `Mutex<T>` is the refinement of `T`, and that of `Atomic<T>` the
+refinement of its integer type (D-188, D-189). Inside a lock body the content is `wf` at
+`T`, so its invariant holds on entry. Every write in the body owes it by §7 and §11.4, and
+the body therefore leaves it established. No contract of the enclosing code can mention
+the content (§11.1). Facts learned inside one lock body do not survive it.
+
+### 11.6 Contracts of function types and closures
+
+A contracted function type (ch. 01 §8.8) has `requires`, `ensures` and `uses` over its
+named parameters and `result`, like a function signature, and is declared in a spec file
+when it is `pub` (§10.1 applies: the clauses are part of the sealed interface). A closure's
+written contract follows its parameter list. The coercion obligations are in ch. 04 §9.5.
+
+### 11.7 Partial functions and examples
+
+A `partial fn` has `requires` and `ensures` like a total one, and no `decreases`.
+Examples (§10.2) of a partial function are permitted. An example's outcome is a claim about
+the executions that return. The interpreter evaluates it with the step bound of ch. 05
+§8, and a bound exhausted before return makes the example `inconclusive`, never passed.
+
+### 11.8 The trusted boundary in 0.2
+
+§9 is unchanged: no `unsafe`, no `trusted fn`, no `extern fn`. The intrinsic contracts in
+`std::intrinsics` are part of the toolchain, not of any package. They are not ledger
+entries, because no package can write or change one. They are listed in the Ofuda
+(ch. 05 §11.5) and count toward the trusted base of the stage (ch. 00 §4).

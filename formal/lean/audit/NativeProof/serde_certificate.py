@@ -90,7 +90,7 @@ def check_enum(program, ty, choices):
 
 
 def fields(decl):
-    pattern = (r'(?:#\[serde\(default,\s*skip_serializing_if\s*=\s*"Vec::is_empty"\)\]\s*)?'
+    pattern = (r'(?:#\[serde\(default,\s*skip_serializing_if\s*=\s*"(?:Vec::is_empty|std::ops::Not::not)"\)\]\s*)?'
                r'([a-z]+):\s*([\w:<>]+),')
     return [(m[1], m[2], m[0].startswith("#")) for m in re.finditer(pattern, rust.inner(decl))]
 
@@ -100,7 +100,7 @@ def check_struct(program, members):
     length = "false as usize"
     writes = []
     for name, _, optional in members:
-        empty = f"Vec::is_empty(&self.{name})"
+        empty = f"std::ops::Not::not(&self.{name})" if name == "prepared" else f"Vec::is_empty(&self.{name})"
         length += f"+if {empty}{{0}}else{{1}}" if optional else "+1"
         call = f'{trait}::serialize_field(&mut __serde_state,"{name}",&self.{name})?;'
         if optional:
@@ -116,6 +116,8 @@ def value(ty, expr, depth=0):
         return f".array ({expr}.map (fun {arg} => {value(ty[4:-1], arg, depth+1)}))"
     if ty in {"u16", "u32", "u64"}:
         return f"uint {expr}.toNat"
+    if ty == "bool":
+        return f".bool {expr}"
     if ty == "i16":
         return f"sint {expr}.toInt"
     if ty == "Translation":
@@ -159,7 +161,10 @@ def lean_source(selectors, steps, members):
     for name, ty, optional in members:
         field = "c." + ("parts" if name == "components" else name)
         lines.append(f"  | .{name} => {value(ty, field)}")
-        keys.append(f"(if {field}.isEmpty then [] else [.{name}])" if optional else f"[.{name}]")
+        if name == "prepared" and optional:
+            keys.append(f"(if {field} then [.{name}] else [])")
+        else:
+            keys.append(f"(if {field}.isEmpty then [] else [.{name}])" if optional else f"[.{name}]")
     lines += ["", "def structKeys (c : Cert) : List Key :=", "  " + " ++\n  ".join(keys), "",
               "def members (c : Cert) := (structKeys c).map (fun k => (name k,fieldValue c k))", "",
               "end NativeProof.SerdeCertificateSource", ""]
@@ -206,6 +211,7 @@ def mutations(program, selectors, steps, members, module, derivation, work):
         (r'10u32,\s*"exists",\s*__field0', '10u32,"exists",__field1'),
         (r'(::serialize_field\(&mut __serde_state,\s*)__field1', r'\g<1>__field0'),
         (r'if !Vec::is_empty\(&self.components\)', 'if Vec::is_empty(&self.components)'),
+        (r'if !std::ops::Not::not\(&self.prepared\)', 'if std::ops::Not::not(&self.prepared)'),
         (r'("base",\s*)&self.base', r'\g<1>&self.goal'),
         (r'(::skip_field\(&mut __serde_state,\s*)"cuts"', r'\g<1>"steps"'),
     ]:
@@ -274,7 +280,7 @@ fn main() {
     cases = []
     def add(fields, accepts=True):
         sample = {**base, **fields}
-        want = {k: v for k, v in sample.items() if k not in {"steps","components","cuts"} or v}
+        want = {k: v for k, v in sample.items() if k not in {"steps","components","cuts","prepared"} or v}
         cases.append((sample, compact(want) if accepts else b"REFUSED"))
     arms = []
     for name, types in steps:
@@ -287,8 +293,8 @@ fn main() {
             arms.append({tag: -32768 if types == ["i16"] else 65535})
         else:
             arms.append(tag)
-    for mask in range(8):
-        add(dict(components=[rust.snake(s) for s, _ in selectors] if mask & 1 else [],
+    for mask in range(16):
+        add(dict(prepared=bool(mask & 8), components=[rust.snake(s) for s, _ in selectors] if mask & 1 else [],
                  cuts=[0, 2**32-1] if mask & 2 else [], steps=arms if mask & 4 else []))
     for start in range(-32768,32768,8192):
         add(dict(steps=[{"exists": x} for x in range(start,start+8192)]))
@@ -336,7 +342,7 @@ def main():
         count = runtime(work, schema, artifacts, selectors, steps)
     print(f"Matched {len(selectors)} selector, {len(steps)} step and {len(members)} field serializers. "
           f"Checked {count} compiled encoder cases with all 65,536 i16 values."
-          + (" Rejected twelve source mutations." if args.mutations else ""))
+          + (" Rejected thirteen source mutations." if args.mutations else ""))
 
 
 if __name__ == "__main__":

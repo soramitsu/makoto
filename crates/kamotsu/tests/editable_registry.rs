@@ -786,7 +786,7 @@ fn replacements_follow_their_own_declarations_and_match_every_incoming_request()
         &["parent", "~1.0.0", "1.1.0"],
     );
     for mut args in [
-        vec!["build", "--release"],
+        vec!["build", "--release", "--unreviewed"],
         vec!["prove"],
         vec!["fetch"],
         vec!["update", "leaf", "--preview"],
@@ -811,7 +811,7 @@ fn editable_roots_and_portable_bundles_have_distinct_boundaries() {
     common::copy_dir(&f.root, &bundle);
     succeeds(run(&bundle, &["check"]));
     refused(run(&f.root, &["bundle", "verify", bundle_path]), &["editable"]);
-    succeeds(run(&f.root, &["build", "--release"]));
+    succeeds(run(&f.root, &["build", "--release", "--unreviewed"]));
     refused(
         run(
             &f.root,

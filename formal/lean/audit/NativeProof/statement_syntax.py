@@ -63,7 +63,18 @@ def controls(lean_path, work):
     nested = ["Forall", shadow, integer, eq(v(3), v(1))]
     guarded = ["Dite", w, true, v(4), v(4)]
     let = ["Let", m, integer, v(1), v(5)]
+    qualified = "<main::Key as main::Ranked>::le"
+    instance = "count<key::Key>"
+    lengths = "copy<[u8;2],4>"
+    view = "string::String::view"
+    table = "collections::HashMap<string::String,Vec<u8>>::view"
     cases = [
+        ([[], [], ["SpecFn", "main", "view"]], ["MakotoPkg.m_main.sf_view", []]),
+        ([[], [], ["SpecFn", "string", view]], ["MakotoPkg.m_string.sf_0" + view.encode().hex(), []]),
+        ([[], [], ["SpecFn", "collections", table]], ["MakotoPkg.m_collections.sf_0" + table.encode().hex(), []]),
+        ([[], [], ["SpecFn", "main", qualified]], ["MakotoPkg.m_main.sf_0" + qualified.encode().hex(), []]),
+        ([[], [], ["SpecFn", "sorted", instance]], ["MakotoPkg.m_sorted.sf_0" + instance.encode().hex(), []]),
+        ([[], [], ["SpecFn", "main", lengths]], ["MakotoPkg.m_main.sf_0" + lengths.encode().hex(), []]),
         ([bindings, [nested, nested], eq(let, v(1))],
          ["∀ (x : Int) (z0 : Int),\n  (h1 : ∀ z1 : Int, z1 = x) →\n  (h2 : ∀ z2 : Int, z2 = x) →\n  (let m0 : Int := x; m0) = x", ["x", "z0"]]),
         ([[], [guarded], guarded], ["(h1 : if c1 : True then c1 else c1) →\nif c2 : True then c2 else c2", []]),
@@ -75,6 +86,15 @@ def controls(lean_path, work):
         ([[], [], ["Infix", "Lt", ["Int", "1"], ["Int", "2"]]], ["(1 : Int) < (2 : Int)", []]),
         ([[[x, ["List", ["Option", integer]]]], [], ["Proj", ["Proj", v(1), "f_a"], "f_b"]],
          ["∀ (x : List (Option Int)),\n  x.f_a.f_b", ["x"]]),
+        ([[[x, ["Option", ["Vector", ["List", integer]]]]], [], eq(v(1), v(1))],
+         ["∀ (x : Option (Makoto.V2.Vec (List Int))),\n  x = x", ["x"]]),
+        ([[[x, ["Map", ["Set", integer], ["Map", integer, ["List", integer]]]]], [], true],
+         ["∀ (x : (Int → Bool) → Option (Int → Option (List Int))),\n  True", ["x"]]),
+        ([[[x, ["Set", ["Map", integer, integer]]]], [], true],
+         ["∀ (x : (Int → Option Int) → Bool),\n  True", ["x"]]),
+        ([[[x, ["Set"]]], [], true], None),
+        ([[[x, ["Map", integer]]], [], true], None),
+        ([[[x, ["Vector"]]], [], true], None),
         ([[], [], ["Infix", "Bogus", true, true]], None),
     ]
     for (source, want), result in zip(cases, render((src for src, _ in cases), lean_path, work), strict=True):

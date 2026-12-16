@@ -59,7 +59,7 @@ private theorem separated_eq (xs : List String) : separated "" xs = ",".intercal
       simp [← ih,String.append_assoc]
 
 /-- Each source array/object loop starts with no separator, then prefixes a comma.
-Errors stop the loop and discard the partial output of to_canonical. -/
+Errors stop the loop and discard the unfinished output of to_canonical. -/
 def write (fuel : Nat) (v : Value) (acc : String) : Option String :=
   match fuel with
   | 0 => none

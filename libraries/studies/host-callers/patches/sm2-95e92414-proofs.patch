@@ -1,0 +1,224 @@
+diff --git a/src/sm2_verify.mkt b/src/sm2_verify.mkt
+index 7a2e773..07f9eac 100644
+--- a/src/sm2_verify.mkt
++++ b/src/sm2_verify.mkt
+@@ -1,14 +1,13 @@
+ // Public field and point arithmetic using eight little-endian base-2^32 words.
+-type Fp = [u64; 8];
++type Fp = [u32; 8];
+ #[derive(Copy)]
+ struct G1 {
+     x: Fp,
+     y: Fp,
+     z: Fp,
+ }
+-const MASK: u64 = 0xffffffff;
+ const BASE: u64 = 0x100000000;
+-const ZERO: Fp = [0u64; 8];
++const ZERO: Fp = [0u32; 8];
+ const MODULUS: Fp = [
+     0xffffffff,
+     0xffffffff,
+@@ -89,7 +88,7 @@ const Y_GEN: Fp = [
+     0x81d735bd,
+     0x63cd65d4,
+ ];
+-const P_INV: u64 = 1;
++const P_INV: u32 = 1;
+ const IDENTITY_PARAMETERS: [u8; 128] = [
+     255,
+     255,
+@@ -223,6 +222,7 @@ const IDENTITY_PARAMETERS: [u8; 128] = [
+ fn ge(a: Fp, b: Fp) -> bool {
+     let mut i: usize = 8;
+     while i > 0
++        invariant i <= 8
+         decreases i
+     {
+         i -= 1;
+@@ -238,10 +238,11 @@ fn diff(a: Fp, b: Fp) -> Fp {
+     let mut borrow = 0u64;
+     let mut i: usize = 0;
+     while i < 8
++        invariant borrow <= 1
+         decreases 8 - i
+     {
+-        let v = BASE + a[i] - b[i] - borrow;
+-        out[i] = v & MASK;
++        let v = BASE + (a[i] as u64) - (b[i] as u64) - borrow;
++        out[i] = v as% u32;
+         borrow = 1 - (v >> 32);
+         i += 1;
+     }
+@@ -250,14 +251,14 @@ fn diff(a: Fp, b: Fp) -> Fp {
+
+ fn sum_mod(a: Fp, b: Fp, modulus: Fp) -> Fp {
+     let mut out = ZERO;
+-    let mut carry = 0u64;
++    let mut carry = 0u32;
+     let mut i: usize = 0;
+     while i < 8
+         decreases 8 - i
+     {
+-        let v = a[i] + b[i] + carry;
+-        out[i] = v & MASK;
+-        carry = v >> 32;
++        let v = (a[i] as u64) + (b[i] as u64) + (carry as u64);
++        out[i] = v as% u32;
++        carry = (v >> 32) as u32;
+         i += 1;
+     }
+     if carry != 0 || ge(out, modulus) { diff(out, modulus) } else { out }
+@@ -270,22 +271,28 @@ fn sub(a: Fp, b: Fp) -> Fp {
+     if ge(a, b) { diff(a, b) } else { diff(MODULUS, diff(b, a)) }
+ }
+
++fn multiply_digit(a: u32, b: u32, digit: u32, carry: u32) -> u64
++    ensures result == (a as int) * (b as int) + digit + carry
++{
++    (a as u64) * (b as u64) + (digit as u64) + (carry as u64)
++}
++
+ // Schoolbook multiplication and Montgomery reduction in base 2^32.
+ // Each multiply-add fits in a u64: (B-1)^2 + 2(B-1) = B^2-1.
+-fn montgomery(a: Fp, b: Fp, modulus: Fp, negative_inverse: u64) -> Fp {
+-    let mut t = [0u64; 17];
++fn montgomery(a: Fp, b: Fp, modulus: Fp, negative_inverse: u32) -> Fp {
++    let mut t = [0u32; 17];
+     let mut i: usize = 0;
+     while i < 8
+         decreases 8 - i
+     {
+-        let mut carry = 0u64;
++        let mut carry = 0u32;
+         let mut j: usize = 0;
+         while j < 8
+             decreases 8 - j
+         {
+-            let v = a[i] * b[j] + t[i + j] + carry;
+-            t[i + j] = v & MASK;
+-            carry = v >> 32;
++            let v = multiply_digit(a[i], b[j], t[i + j], carry);
++            t[i + j] = v as% u32;
++            carry = (v >> 32) as u32;
+             j += 1;
+         }
+         t[i + 8] = carry;
+@@ -295,24 +302,24 @@ fn montgomery(a: Fp, b: Fp, modulus: Fp, negative_inverse: u64) -> Fp {
+     while i < 8
+         decreases 8 - i
+     {
+-        let q = (t[i] * negative_inverse) & MASK;
+-        let mut carry = 0u64;
++        let q = ((t[i] as u64) * (negative_inverse as u64)) as% u32;
++        let mut carry = 0u32;
+         let mut j: usize = 0;
+         while j < 8
+             decreases 8 - j
+         {
+-            let v = q * modulus[j] + t[i + j] + carry;
+-            t[i + j] = v & MASK;
+-            carry = v >> 32;
++            let v = multiply_digit(q, modulus[j], t[i + j], carry);
++            t[i + j] = v as% u32;
++            carry = (v >> 32) as u32;
+             j += 1;
+         }
+         let mut k = i + 8;
+         while carry != 0 && k < 17
+             decreases 17 - k
+         {
+-            let v = t[k] + carry;
+-            t[k] = v & MASK;
+-            carry = v >> 32;
++            let v = (t[k] as u64) + (carry as u64);
++            t[k] = v as% u32;
++            carry = (v >> 32) as u32;
+             k += 1;
+         }
+         i += 1;
+@@ -335,16 +342,20 @@ fn fp_sq(a: Fp) -> Fp {
+     mul(a, a)
+ }
+
+-fn bit(value: Fp, index: usize) -> bool {
++fn bit(value: Fp, index: usize) -> bool
++    requires index < 256
++{
+     ((value[index / 32] >> ((index % 32) as u32)) & 1) != 0
+ }
+-fn integer(bytes: &[u8], start: usize) -> Fp {
++fn integer(bytes: &[u8], start: usize) -> Fp
++    requires start + 32 <= bytes.len()
++{
+     let mut value = ZERO;
+     let mut i: usize = 0;
+     while i < 32
+         decreases 32 - i
+     {
+-        value[i / 4] |= (bytes[start + 31 - i] as u64) << ((8 * (i % 4)) as u32);
++        value[i / 4] |= (bytes[start + 31 - i] as u32) << ((8 * (i % 4)) as u32);
+         i += 1;
+     }
+     value
+@@ -400,7 +411,9 @@ fn g1_add(p: G1, q: G1) -> G1 {
+     G1 { x: x, y: y, z: z }
+ }
+
+-fn point(key: &[u8], used: usize) -> Option<G1> {
++fn point(key: &[u8], used: usize) -> Option<G1>
++    ensures result != None ==> 67 <= used <= 8258 && used <= key.len()
++{
+     if used < 67 || used > key.len() {
+         return None;
+     }
+@@ -428,7 +441,9 @@ fn point(key: &[u8], used: usize) -> Option<G1> {
+ pub fn public_key(key: &[u8], used: usize) -> bool {
+     point(&key, used) != None
+ }
+-fn identity(key: &[u8], used: usize) -> [u8; 32] {
++fn identity(key: &[u8], used: usize) -> [u8; 32]
++    requires 67 <= used <= 8258 && used <= key.len()
++{
+     let n = used - 67;
+     let bits = n * 8;
+     let length = [(bits >> 8) as u8, bits as% u8];
+@@ -456,6 +471,7 @@ fn combine(q: G1, s: Fp, t: Fp) -> G1 {
+     let mut acc = g1_infinity();
+     let mut i: usize = 256;
+     while i > 0
++        invariant i <= 256
+         decreases i
+     {
+         i -= 1;
+diff --git a/src/sm2_verify.spec.mkt b/src/sm2_verify.spec.mkt
+index 47c378e..c93446c 100644
+--- a/src/sm2_verify.spec.mkt
++++ b/src/sm2_verify.spec.mkt
+@@ -1,7 +1,9 @@
+ /// Validate the canonical Iroha public payload: u16 big-endian identity byte length, UTF-8 identity and 65-byte uncompressed curveSM2 SEC1 point.
+-pub fn public_key(key: &[u8], used: usize) -> bool;
++pub fn public_key(key: &[u8], used: usize) -> bool
++    ensures result ==> 67 <= used <= 8258 && used <= key.len();
+ /// Compute the SM3 distinguishing-identity hash ZA after validating the canonical key.
+-pub fn identity_hash(key: &[u8], used: usize) -> Option<[u8; 32]>;
++pub fn identity_hash(key: &[u8], used: usize) -> Option<[u8; 32]>
++    ensures result != None ==> 67 <= used <= 8258 && used <= key.len();
+ /// Verify fixed-width unsigned big-endian r || s over the selected message bytes with the identity from the supplied canonical public-key payload.
+ pub fn verify(
+     key: &[u8],
+@@ -11,4 +13,13 @@ pub fn verify(
+     end: usize,
+     signature: &[u8],
+     sig_len: usize,
+-) -> bool;
++) -> bool
++    ensures result ==> 67 <= used <= 8258 && used <= key.len()
++    ensures result ==> start <= end <= message.len() && sig_len == 64 && sig_len <= signature.len();
++
++example public_key([0u8; 66], 66) == false;
++example public_key([0u8; 67], 68) != true;
++example identity_hash([0u8; 67], 66) == None;
++example identity_hash([0u8; 67], 8259) != Some([0u8; 32]);
++example verify([0u8; 67], 67, b"", 0, 0, [0u8; 64], 63) == false;
++example verify([0u8; 67], 67, b"x", 1, 0, [0u8; 64], 64) != true;

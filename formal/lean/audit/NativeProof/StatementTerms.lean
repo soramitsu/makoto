@@ -153,7 +153,8 @@ theorem depth_pos (t : RT) : 1 ≤ depth t := by
 /-- The observer's carrier encoding is the one used by the carrier correspondence proof. -/
 theorem carrier_raw (c : Ty) : StatementTermSyntax.carrier c = StatementCarriers.raw c := by
   induction c with
-  | list e ih | option e ih => simp [StatementTermSyntax.carrier, StatementCarriers.raw, ih]
+  | map k v hk hv => simp [StatementTermSyntax.carrier, StatementCarriers.raw, hk, hv]
+  | list e ih | vector e ih | set e ih | option e ih => simp [StatementTermSyntax.carrier, StatementCarriers.raw, ih]
   | _ => rfl
 
 /-! ## Operand flags, from the operand classification proof -/

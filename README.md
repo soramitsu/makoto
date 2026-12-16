@@ -5,8 +5,8 @@ contracts, invariants and termination measures even when writing them by hand is
 AI agents can write and revise the code and proofs. Humans can review what the contracts
 promise. The compiler checks the result.
 
-Rust makes memory safety a requirement of compilation. Makoto requires **memory safety and
-formal correctness against the program's specification** to compile. The compiler checks
+Makoto requires **memory safety and formal correctness against the program's
+specification** to compile. The compiler checks
 ownership, initialization and loans, generates obligations for bounds, arithmetic,
 termination and declared contracts, and independently replays evidence against those
 obligations. An open obligation stops ordinary checking, building and execution.
@@ -48,6 +48,116 @@ pub fn binary_search(data: &[u32], target: u32) -> Option<usize>
         None => forall |i in 0..data.len()| data[i] != target,
     };
 ```
+
+This contract permits *any* matching index. For three equal values,
+`example binary_search([2, 2, 2], 2) admits Some(0);` can pass when the
+implementation returns `Some(1)`. In this checkout, `kamotsu test` reports
+both values. Use `forbids` for excluded outcomes and an assertion in a
+`#[test]` for an exact execution result.
+
+## Review a change to a contract
+
+```sh
+kamotsu --package approved review
+kamotsu --package candidate check --expect-review "$APPROVED_REVIEW"
+kamotsu compat --from approved --to candidate
+```
+
+Save the digest from the reviewed checkout as `APPROVED_REVIEW` outside the
+candidate's control. A coordinated change to a transfer and its contract can
+leave all 28 obligations green while rejecting transfers of the full balance.
+The pin catches the edit and compatibility shows a concrete counterexample.
+[Review signatures and repair measurements](docs/specification-review.md)
+covers the release and independent verification steps, plus a runnable
+[two-edit regression](scripts/check-contracts.py).
+
+The bootstrap is at **stage S0**. The compiler trusts the front end, the
+translation from Core to proof obligations, the embedded checker and its
+interpreter, and the native toolchain. [Source proof audits](docs/native-proof-soundness.md)
+and [ARM64 qualification](docs/arm64-qualification-inventory.md) identify the
+specific statements and binaries checked independently.
+
+## Trying the 0.2 services profile
+
+The [services profile](kotowari/09-services.md) is in development. The
+[retail fee schedule](examples/0.2/fees/src/fees.spec.mkt) uses private fields,
+struct invariants and exact wide products. Its 151 proof obligations include
+additivity of scheduled fees over split payments, per-charge waivers and
+monotone tier selection. In the [split-payment regression](examples/0.2/fees/src/main.mkt),
+the scheduled fee is 9 either way. The customer pays 7 in one charge and 3 in
+two charges.
+
+The [split example](examples/0.2/split/src/split.spec.mkt) merges two sorted
+halves in place. It proves that the result is sorted and keeps the count of
+each value. All 394 obligations replay.
+
+All seven [services examples](examples/0.2/DEFINITION-OF-DONE.md) have
+passed local release verification on Apple ARM64. They cover 4,220
+source obligations with no open goals or assumptions. Specification
+review is still required for publication. The [echo server](examples/0.2/echo)
+explicitly permits its server loop to run indefinitely.
+
+For a 0.2 release, Kamotsu reports what it checked against the program's
+specification at stage S0. The trusted base includes the monomorphiser,
+closure conversion, drop elaboration, Ukehi rules 2, intrinsic contracts
+and the runtime components named in the Ofuda. The result depends on
+those components and the recorded environment assumptions. For a partial
+entry point such as `echo`'s `main::main`, the message “partially correct:
+termination not proved” means the postcondition applies if the call returns.
+
+The [key-value store](examples/0.2/kvstore) illustrates what those
+checks mean. Two keys can land in the same bucket. When one value
+changes, the table returns its previous value and preserves the other
+key. The store saves the old value for undo. If allocation fails, the
+contents and undo history must both stay unchanged.
+A read returns an error only if a reservation failed. The demo checks
+the bytes it reads and stops on the first failure. Its [regression tests](examples/0.2/kvstore/README.md#check-the-failure-paths)
+exercise all 28 allocation attempts.
+
+Native replay covered [all 2,031 store obligations](docs/native-proof-tasks.md#lookup-and-undo-in-the-linked-store),
+including termination of the recursive undo history. The standalone
+[collection](std/collections) and [string](std/text) libraries have
+1,617 and 206 obligations respectively. Their totals overlap with
+the store's.
+
+The other services include [router](examples/0.2/router),
+[amount](examples/0.2/amount) and [sorted](examples/0.2/sorted).
+Linux ARM64 and x86-64 both reproduced the `fees` and `split` releases.
+The Linux ARM64 run also checked `echo` with two overlapping TCP connections.
+
+The [0.2 library exports](libraries/README.md#exporting-a-services-library)
+cover `zeroize`, `getrandom`, `tempfile`, `iroha_observer_store`, `tungstenite`,
+`toml` and `iroha_config_base`. The [configuration reader](libraries/studies/configuration/)
+needs only file access. The TOML parser is pure. The random word functions now return `Result` so a caller can handle the OS
+error code. Use `test --native --world FILE` to compare the interpreter
+and checked native code on the same random bytes and clock readings.
+
+The [settlement example](examples/0.2/settlement/src/main.mkt) checks the maximum
+unsigned 64-bit price and quantity. To try the compiler from this checkout, run
+
+```sh
+cargo build --locked --release -p kamotsu
+target/release/kamotsu --package examples/0.2/fees check
+target/release/kamotsu --package examples/0.2/split test
+target/release/kamotsu --package examples/0.2/router test
+target/release/kamotsu --package examples/0.2/echo check
+target/release/kamotsu --package examples/0.2/amount test
+target/release/kamotsu --package examples/0.2/sorted check
+target/release/kamotsu --package examples/0.2/kvstore test
+target/release/kamotsu --package examples/0.2/settlement test
+```
+
+[Qualification results](docs/native-proof-tasks.md#services-profile-02) list the
+verified releases and audit limits. The [NiuePay benchmark](crates/makoto-cgen/benchmarks/reconciliation/README.md)
+compares the fee aggregation kernel with optimized Rust on identical receipt columns.
+The [payment variant](crates/makoto-cgen/benchmarks/reconciliation/payment.md)
+proved 1,162 source obligations. On an Apple M1 Ultra, it beat the original
+Rust reference in 81 of 120 million-row trials, with median paired speedup
+1.126×. It led on all seven receipt distributions against that reference.
+Giving Rust the same payment shortcut narrowed the lead to four of seven
+in both runs. These results cover one kernel on one machine. A separate
+[overflow comparison](crates/makoto-cgen/benchmarks/settlement/README.md)
+checks the consequences of performing a payment multiplication before widening.
 
 ## Install Makoto
 
@@ -116,15 +226,19 @@ cargo build --workspace
 
 This source build uses the embedded checker by default for projects with no proof profile or lock.
 New projects also select it in `Kamotsu.toml`. The starter checks and runs without Lean or elan.
-On macOS and Linux, build and verify the starter with these commands.
+Release and independent verification each require a trusted specification
+signature by default. See [how to sign a specification](docs/specification-review.md).
+The starter has only a private entry point. Use `--unreviewed` for a local
+rehearsal on macOS or Linux. This flag works only if every policy permits
+zero reviews. All proof, example, policy and artifact checks still run.
 
 ```sh
 kamotsu new hello
 cd hello
 kamotsu check
 kamotsu run
-kamotsu build --release
-kamotsu verify target/release/hello.ofuda target/release/hello
+kamotsu build --release --unreviewed
+kamotsu verify --unreviewed target/release/hello.ofuda target/release/hello
 ```
 
 On Windows, Kamotsu prints the generation directory after the build. The
@@ -134,20 +248,20 @@ independently verify it from PowerShell.
 ```powershell
 kamotsu new hello
 Set-Location hello
-kamotsu build --release
+kamotsu build --release --unreviewed
 $generation = Join-Path 'target/releases' (Get-Content 'target/release')
 & "$generation/hello.exe"
-kamotsu verify "$generation/hello.ofuda" "$generation/hello.exe"
-kamotsu build --release --locked
+kamotsu verify --unreviewed "$generation/hello.ofuda" "$generation/hello.exe"
+kamotsu build --release --unreviewed --locked
 ```
 
 For an existing example such as `examples/transfer`, run the following in a working copy
 of the package. The first successful release selects native proofs in its lock.
 
 ```sh
-kamotsu build --release --native-proofs
-kamotsu build --release --locked
-kamotsu verify target/release/transfer.ofuda target/release/transfer
+kamotsu build --release --unreviewed --native-proofs
+kamotsu build --release --unreviewed --locked
+kamotsu verify --unreviewed target/release/transfer.ofuda target/release/transfer
 ```
 
 `kamotsu proof-coverage --report coverage.json` measures native replay without updating
@@ -177,7 +291,7 @@ members = ["service", "client"]
 
 ```sh
 kamotsu plan --workspace --release
-kamotsu build --workspace --release
+kamotsu build --workspace --release --policy verifier.toml --reviews approvals
 kamotsu --package service why --rebuild replay
 ```
 
