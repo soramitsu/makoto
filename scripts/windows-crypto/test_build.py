@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -23,6 +24,42 @@ def archive(machine=0x8664, date=1234):
 
 
 class ProviderTests(unittest.TestCase):
+    def test_visual_studio_discovery_with_side_by_side_tools(self):
+        for arch, (target, *_) in build.TARGETS.items():
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "Microsoft Visual Studio/18/Enterprise"
+                sdk = Path(tmp) / "Windows Kits/10/Lib"
+                assembler = "armasm64.exe" if target == "arm64" else "ml64.exe"
+                for toolset in ("14.44.35207", "14.50.35717"):
+                    vc = root / "VC/Tools/MSVC" / toolset
+                    tools = vc / "bin" / ("Host" + target) / target
+                    tools.mkdir(parents=True)
+                    for exe in ("cl.exe", "lib.exe", assembler):
+                        (tools / exe).touch()
+                    crt = vc / "lib" / target
+                    crt.mkdir(parents=True)
+                    (crt / "libcmt.lib").touch()
+                for kit in ("10.0.26100.0", "10.0.28000.0"):
+                    for part, name in (("ucrt", "libucrt.lib"), ("um", "kernel32.lib")):
+                        lib = sdk / kit / part / target
+                        lib.mkdir(parents=True)
+                        (lib / name).touch()
+                with patch.dict(os.environ, {"ProgramFiles(x86)": tmp, "SystemRoot": tmp}), \
+                        patch.object(build.platform, "machine", return_value=target), \
+                        patch.object(build.subprocess, "check_output", return_value=str(root)) as query:
+                    env = build.msvc_environment(arch)
+                    self.assertIn("[17.0,19.0)", query.call_args.args[0])
+                    self.assertIn("14.44.35207", env["PATH"])
+                    self.assertIn("10.0.26100.0", env["LIB"])
+                    self.assertEqual(env["VSCMD_ARG_TGT_ARCH"], target)
+                    # Skip incomplete installations even when preferred.
+                    preferred = Path(env["PATH"].split(os.pathsep)[0])
+                    (preferred / assembler).unlink()
+                    self.assertIn("14.50.35717", build.msvc_environment(arch)["PATH"])
+                    (tools / assembler).unlink()
+                    with self.assertRaisesRegex(RuntimeError, target):
+                        build.msvc_environment(arch)
+
     def test_both_archive_and_coff_timestamps_are_removed(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "openssl.lib"

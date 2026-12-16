@@ -70,13 +70,15 @@ Normal console and services programs still use their existing recipes, even
 when the provider is configured.
 
 Provision from a trusted checkout using Python 3.11 or later, Visual Studio
-2022 C++ tools for the target, a Windows SDK and the LLVM installation
+2022 or 2026 C++ tools for the target, a Windows SDK and the LLVM installation
 described above. Use `aarch64` on Windows ARM64. The
 [supplier lock](../crates/makoto-cgen/src/recipe/windows/providers.json)
 pins OpenSSL 3.5.10, blst 0.3.17 and the portable Perl and jom tools by
 SHA-256. The [builder](../scripts/windows-crypto/build.py) verifies each
 download before extraction, including cached files. All outputs stay in the
 checkout. The SDK and MSVC installation are trusted provisioning inputs.
+Where available the builder prefers MSVC 14.44 and SDK 10.0.26100.0.
+It prints the selected compiler and library paths before building.
 
 ```powershell
 $arch = "x86_64"

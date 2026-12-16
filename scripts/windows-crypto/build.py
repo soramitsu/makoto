@@ -1,6 +1,6 @@
 """Build Windows static OpenSSL and blst into target/windows-crypto/<architecture>.
 
-A VS 2022 C++ installation and Windows SDK supply the compiler, CRT and SDK
+A VS 2022 or 2026 C++ installation and Windows SDK supply the compiler, CRT and SDK
 imports. The two portable build tools and the provider sources are pinned
 in the compiler's providers.json. No installation or shell activation is needed.
 """
@@ -37,13 +37,23 @@ def version(path):
     return tuple(map(int, path.name.split(".")))
 
 
+def tool_versions(directory, pattern, preferred):
+    # Prefer the qualified CRT and SDK even when VS installs several side by
+    # side. Other installations still have to pass the same PE inspection.
+    def rank(path):
+        parts = version(path)
+        return parts[:len(preferred)] == preferred, parts
+
+    return sorted(directory.glob(pattern), key=rank, reverse=True)
+
+
 def msvc_environment(arch, cross_tools=None):
     """Return an isolated child environment for the providers or a bridge object."""
     target = TARGETS[arch][0]
     program_files = Path(os.environ["ProgramFiles(x86)"])
     vswhere = program_files / "Microsoft Visual Studio/Installer/vswhere.exe"
     roots = subprocess.check_output(
-        [vswhere, "-products", "*", "-version", "[17.0,18.0)", "-property", "installationPath", "-utf8"],
+        [vswhere, "-products", "*", "-version", "[17.0,19.0)", "-property", "installationPath", "-utf8"],
         encoding="utf-8-sig").splitlines()
     system = Path(os.environ["SystemRoot"])
     sdk = program_files / "Windows Kits/10"
@@ -51,7 +61,7 @@ def msvc_environment(arch, cross_tools=None):
     # and also check the other VS host directory for the requested target.
     hosts = ("arm64", "x64") if platform.machine().lower() in ("arm64", "aarch64") else ("x64", "arm64")
     for root in roots:
-        for vc in sorted((Path(root) / "VC/Tools/MSVC").glob("14.*"), key=version, reverse=True):
+        for vc in tool_versions(Path(root) / "VC/Tools/MSVC", "14.*", (14, 44)):
             tools = Path(cross_tools).resolve() if cross_tools else vc
             if tools.name != vc.name or not (tools / "lib" / target / "libcmt.lib").is_file():
                 continue
@@ -60,7 +70,7 @@ def msvc_environment(arch, cross_tools=None):
                 assembler = "armasm64.exe" if target == "arm64" else "ml64.exe"
                 if not all((binaries / tool).is_file() for tool in ("cl.exe", "lib.exe", assembler)):
                     continue
-                for kit in sorted((sdk / "Lib").glob("10.*"), key=version, reverse=True):
+                for kit in tool_versions(sdk / "Lib", "10.*", (10, 0, 26100, 0)):
                     include = sdk / "Include" / kit.name
                     ucrt, um = kit / "ucrt" / target, kit / "um" / target
                     if not (ucrt / "libucrt.lib").is_file() or not (um / "kernel32.lib").is_file():
@@ -77,7 +87,7 @@ def msvc_environment(arch, cross_tools=None):
                                LC_ALL="C", LANG="C", VSLANG="1033", SOURCE_DATE_EPOCH="1700000000",
                                VSCMD_ARG_TGT_ARCH=target, VSCMD_ARG_HOST_ARCH=host)
                     return env
-    raise RuntimeError(f"need VS 2022 C++ tools, CRT and a Windows SDK for {target}")
+    raise RuntimeError(f"need VS 2022 or 2026 C++ tools, CRT and a Windows SDK for {target}")
 
 
 def sha256(path):
@@ -229,6 +239,8 @@ def main():
         parser.error("requires Windows and a positive job count")
     arch = args.architecture
     env = msvc_environment(arch, args.cross_tools)
+    print("Compiler tools:", env["PATH"].split(os.pathsep)[0], flush=True)
+    print("CRT and SDK:", env["LIB"], flush=True)
     WORK.mkdir(parents=True, exist_ok=True)
     with build_directory(arch) as work:
         ssl, bls = extract(work, args.offline)
