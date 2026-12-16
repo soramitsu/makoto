@@ -12,7 +12,7 @@ from unittest.mock import patch
 import provenance
 
 
-COMMIT = "9" * 40
+COMMIT = "0123456789abcdef" * 4
 RUN = "https://github.com/soramitsu/makoto/actions/runs/123/attempts/2"
 
 
@@ -40,9 +40,18 @@ class ProvenanceTests(unittest.TestCase):
     def verify(self):
         return provenance.verify(self.directory, "aarch64", 123, 2, COMMIT)
 
+    def test_only_full_git_object_ids(self):
+        for commit in (COMMIT[:40], COMMIT):
+            self.assertEqual(provenance.identity("aarch64", 123, 2, commit)["commit"], commit)
+        for invalid in (COMMIT[:39], COMMIT[:41], COMMIT[:63], COMMIT + "0",
+                        COMMIT[:-1] + "g", COMMIT.upper()):
+            with self.subTest(commit=invalid), self.assertRaises(ValueError):
+                provenance.identity("aarch64", 123, 2, invalid)
+
     @patch("provenance.subprocess.check_output")
     def test_fresh_verification_and_exact_run(self, gh):
         gh.return_value = self.result()
+        self.assertEqual(json.loads(self.path.read_bytes())["commit"], COMMIT)
         self.assertEqual(self.verify()["manifest_sha256"], self.digest)
         command, = gh.call_args.args
         self.assertEqual(command[:3], ["gh", "attestation", "verify"])
@@ -76,7 +85,8 @@ class ProvenanceTests(unittest.TestCase):
 
     @patch("provenance.subprocess.check_output")
     def test_substituted_architecture_or_source(self, gh):
-        for build in [("x86_64", 123, 2, COMMIT), ("aarch64", 123, 2, "0" * 40)]:
+        for build in [("x86_64", 123, 2, COMMIT), ("aarch64", 123, 2, COMMIT[:40]),
+                      ("aarch64", 123, 2, COMMIT[:-1] + "0")]:
             with self.assertRaises(ValueError):
                 provenance.verify(self.directory, *build)
         (self.directory / "demo.exe").unlink()

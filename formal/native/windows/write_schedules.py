@@ -199,15 +199,13 @@ def compile_tool(directory, modules, entry, main):
     files = []
     for name in (*modules, entry):
         text = main if name == entry else source(name)
-        (directory / f"{name}.lean").write_text(text, encoding="utf-8")
+        refine.write_module(directory, name, text)
         files.append(f"{name}.c")
         subprocess.run(["lean", "-j", "2", "-c", files[-1], "-o", f"{name}.olean", f"{name}.lean"],
                        cwd=directory, env=env, check=True)
         if name not in (entry, "WriteGenerator", "DiagnosticGenerator"):
             subprocess.run(["leanchecker", name], cwd=directory, env=env, check=True)
-    tool = directory / "writer"
-    subprocess.run(["leanc", "-O2", *files, "-o", tool], cwd=directory, env=env, check=True)
-    return tool
+    return refine.compile_c_tool(directory, env, files, "writer")
 
 
 def load_inputs(directory, arch, report):
@@ -356,7 +354,7 @@ def run_driver(description, audit):
         shutil.copyfile(directory / "lean-toolchain", args.output / "lean-toolchain")
         for path in directory.glob("*.lean"):
             shutil.copyfile(path, args.output / path.name)
-        (args.output / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        (args.output / "results.json").write_bytes((json.dumps(results, indent=2) + "\n").encode())
 
 
 if __name__ == "__main__":

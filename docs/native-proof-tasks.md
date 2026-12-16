@@ -5447,9 +5447,34 @@ and `bc513be1…b5c4b448`) passed fresh verification, locked reproduction
 and all three release mutations. All ten x86-64 images ran natively.
 The ARM64 images were cross-built. Repeating the checks with the same
 frozen compilers and the ten packages from `58a27ef` reproduced all 60
-exported files byte for byte. The ten-fixture native ARM64 run and hosted
-attestation check await CI. The older seven-fixture hosted results above
-are separate.
+exported files byte for byte.
+
+The native hosted [x86-64](https://github.com/soramitsu/makoto/actions/runs/49684977793/job/153043838158)
+and [ARM64](https://github.com/soramitsu/makoto/actions/runs/49684977793/job/153043838280)
+jobs at `14c0f28` both passed the ten-package gate, including 339/339
+obligations per target, reproduction and all three rejection checks.
+The subsequent manifest step rejected this repository's 64-digit Git
+object ID. That run produced no attested exports. The [manifest checker](../formal/native/windows/provenance.py)
+now preserves the full SHA-256 or SHA-1 revision in both digest checks.
+Run `python -B -m unittest discover -s formal/native/windows -p '*_tests.py'`
+on Windows to check the manifest policy and byte-exact proof archives.
+The native jobs run these tests before the release gate.
+
+On Windows x86-64, frozen compiler `4b51a776…2c86104f` with Clang and LLD
+20.1.8 at a temporary path passed the ten-package gate. All 339 source
+obligations replayed, all ten locked rebuilds matched and the three
+release mutations failed. The local manifest test bound all 30 exported
+files to the full Git revision. This checks manifest creation only.
+
+The [full interpreter audit](../formal/native/windows/README.md#full-interpreter-checks)
+checks all ten Core digests and their stream behavior. The 66,058 inputs
+through the last read include every one-byte and two-byte case. Another
+65,800 runs append two unread bytes after the last requested byte. The
+audit checks the exact read count, remaining input, status, both output
+streams and contract results. It preserves the original `pair.status`
+format. The `pair_sweep.py` command below runs the audit automatically
+with `--core-runner`. To run it alone use
+`target/debug/examples/windows_pair_audit --suite target/windows-proofs/x86_64/results.json > pair.status`.
 
 The [comparison](../formal/native/windows/compare_targets.py) checks
 648 Lean source files per target, including 68 entry modules, 309 stdout

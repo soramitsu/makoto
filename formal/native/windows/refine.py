@@ -142,8 +142,25 @@ def prepare_toolchain(directory):
         raise ValueError(f"expected Lean {version}, found {actual.strip()}")
 
 
+def write_module(directory, module, code):
+    # The archive binds the exact UTF-8 source bytes on every audit host.
+    (directory / f"{module}.lean").write_bytes(code.encode())
+
+
+def compile_c_tool(directory, env, sources, name):
+    if os.name == "nt":
+        # The bundled Windows Clang can fail to rename its temporary objects
+        # during a combined compile and link. Keep them in the fresh audit dir.
+        subprocess.run(["leanc", "-O2", "-c", *sources], cwd=directory, env=env, check=True)
+        sources = [Path(source).with_suffix(".o") for source in sources]
+        name += ".exe"
+    tool = directory / name
+    subprocess.run(["leanc", "-O2", *sources, "-o", tool], cwd=directory, env=env, check=True)
+    return tool
+
+
 def compile_module(directory, module, code):
-    (directory / f"{module}.lean").write_text(code, encoding="utf-8")
+    write_module(directory, module, code)
     env = dict(os.environ, LEAN_PATH=str(directory))
     cmd = ["lean", "-s", "131072", "-j", "2", "-o", f"{module}.olean", f"{module}.lean"]
     result = subprocess.run(cmd, cwd=directory, env=env, encoding="utf-8",
@@ -411,7 +428,7 @@ def main():
         shutil.copytree(directory / "core", args.output / "core")
         for path in directory.glob("*.lean"):
             shutil.copyfile(path, args.output / path.name)
-        (args.output / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        (args.output / "results.json").write_bytes((json.dumps(report, indent=2) + "\n").encode())
 
 
 if __name__ == "__main__":

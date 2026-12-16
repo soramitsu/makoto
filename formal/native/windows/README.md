@@ -106,7 +106,8 @@ For an independent check of those artifacts, download
 `windows-inputs-<arch>-<attempt>` from the expected run. In the commands
 above replace `--unsigned` in the entry and comparison commands with
 `--run-id "$RUN_ID" --attempt "$ATTEMPT" --commit "$COMMIT"`. Supply the
-full expected commit and authenticate `gh` with read access to the
+full expected Git object ID (64 lowercase hex digits for SHA-256 or 40
+for SHA-1) and authenticate `gh` with read access to the
 repository and its attestations. A retry must include both producers and
 the signer because each attempt has a different identity. Pull requests
 and branch tests run explicitly unsigned and have no signing permission.
@@ -170,6 +171,27 @@ bound prevents a successful evaluation theorem. The depth limits are 128
 for the byte and buffer fragment and 512 for the writers. These theorems
 cover normal Core results. The PE failure observations below describe
 behavior outside the source assumptions.
+
+### Full interpreter checks
+
+With `--core-runner`, the [pair sweep](pair_sweep.py) passes the entry
+report to the [Rust interpreter audit](../../../crates/kamotsu/examples/windows_pair_audit.rs)
+as `--suite results.json`. The audit replays the proofs and matches the
+Core digest for each of the ten programs. It checks the live streams and
+recorded output, status, contract results, read count and unread bytes.
+Reading at EOF counts as a request even when it consumes no byte.
+
+| Programs | Inputs through the last read | Repeated with unread bytes `00 ff` |
+| --- | ---: | ---: |
+| Seven writers and `workspace` | 8 | 8 |
+| `octet` | 257 | 256 |
+| `pair` | 65,793 | 65,536 |
+
+Only full prefixes get the suffix, since appending a byte at EOF would
+change a read. The program emits the original 65,793 ordered `pair` status
+bytes only after all ten checks succeed. The compiled Lean PE model must
+agree on every status. The extra executions test the full interpreter.
+General equivalence between its semantics and the Lean projections remains open.
 
 ## Checked behavior
 

@@ -50,15 +50,14 @@ class CoreLinkTests(unittest.TestCase):
         proof.parent.mkdir()
         expected = core_link.programs(self.directory, self.entries)
         self.assertEqual(translate.call_count, 3)
-        proof.write_text(expected, encoding="utf-8")
+        refine.write_module(proof.parent, "CorePrograms", expected)
         writes = self.directory / "writes"
         writes.mkdir()
         terms = core_link.programs(self.directory, self.entries, writers=True)
         self.assertEqual(writer.call_count, 7)
-        (writes / "WriterPrograms.lean").write_text(terms, encoding="utf-8")
+        refine.write_module(writes, "WriterPrograms", terms)
         for name in core_link.WRITERS:
-            path = writes / f"{name.capitalize()}Source.lean"
-            path.write_text(write_schedules.core_theorem(name), encoding="utf-8")
+            refine.write_module(writes, name.capitalize() + "Source", write_schedules.core_theorem(name))
         for name in self.entries:
             root = writes if name in core_link.WRITERS else proof.parent
             path = root / f"{name.capitalize()}Release.lean"
@@ -68,10 +67,10 @@ class CoreLinkTests(unittest.TestCase):
         self.assertEqual(set(core_link.FIXTURES), set(refine.FIXTURES))
         self.assertEqual(set(core_link.WRITERS), set(write_schedules.CHUNKS))
         path = writes / "LedgerSource.lean"
-        path.write_text(write_schedules.core_theorem("fill"), encoding="utf-8")
+        path.write_bytes(write_schedules.core_theorem("fill").encode())
         with self.assertRaisesRegex(ValueError, "theorem for ledger"):
             compare_targets.check_core(self.directory, report)
-        path.write_text(write_schedules.core_theorem("ledger"), encoding="utf-8")
+        path.write_bytes(write_schedules.core_theorem("ledger").encode())
         for name in ("ledger", "pair"):
             root = writes if name in core_link.WRITERS else proof.parent
             path = root / f"{name.capitalize()}Release.lean"
@@ -83,7 +82,7 @@ class CoreLinkTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "theorem for " + name):
                     compare_targets.check_core(self.directory, report)
             path.write_bytes(original)
-        proof.write_text(expected.replace("⟨[], 0⟩", "⟨[], 1⟩", 1), encoding="utf-8")
+        proof.write_bytes(expected.replace("⟨[], 0⟩", "⟨[], 1⟩", 1).encode())
         with self.assertRaisesRegex(ValueError, "Lean source terms"):
             compare_targets.check_core(self.directory, report)
         (core / "pair.json").write_bytes(self.raw + b"!")

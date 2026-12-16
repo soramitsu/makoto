@@ -34,7 +34,7 @@ def hashes(files):
 def report(arch, signed=False):
     origin = {"unsigned": True}
     if signed:
-        origin = provenance.identity(arch, 123, 2, "a" * 40)
+        origin = provenance.identity(arch, 123, 2, "a" * 64)
         origin["manifest_sha256"] = hashlib.sha256(arch.encode()).hexdigest()
     entries = {}
     steps = 20 if arch == "x86_64" else 30
@@ -406,7 +406,8 @@ class ComparisonTests(unittest.TestCase):
 
     def test_same_attested_build_required(self):
         x86 = report("x86_64", signed=True)
-        for key, value in [("attempt", "3"), ("run_id", "124"), ("commit", "b" * 40), ("arch", "x86_64")]:
+        for key, value in [("attempt", "3"), ("run_id", "124"), ("commit", "a" * 40),
+                           ("commit", "a" * 63 + "b"), ("arch", "x86_64")]:
             arm = report("aarch64", signed=True)
             arm["provenance"][key] = value
             with self.subTest(field=key), self.assertRaises(ValueError):

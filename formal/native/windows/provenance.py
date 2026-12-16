@@ -33,7 +33,8 @@ def check_arguments(parser, args):
 
 
 def identity(arch, run_id, attempt, commit):
-    if (arch not in RUNNERS or not re.fullmatch("[0-9a-f]{40}", commit)
+    # GitHub supplies the full Git object ID (SHA-1 or SHA-256).
+    if (arch not in RUNNERS or not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", commit)
             or not all(re.fullmatch("[1-9][0-9]*", str(v)) for v in (run_id, attempt))):
         raise ValueError("invalid Windows build identity")
     return dict(repository=REPO, arch=arch, run_id=str(run_id), attempt=str(attempt), commit=commit)
