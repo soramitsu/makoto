@@ -5675,12 +5675,15 @@ replayed 8/8 obligations for `gate`, 11/11 for `files` and 142/142 for
 local frozen compiler used an alternate absolute path to the same pinned
 LLVM binaries. A local build with that path has a different recipe digest.
 
-The revised console suite has 410 obligations and 53 native cases.
+The revised console suite has 428 obligations and 55 native cases.
 `octet`, `pair` and `workspace` now expose [sealed contracts](../formal/native/windows/README.md)
 reached by their entry points. Their x86-64 PE bytes matched the earlier
-builds. The public recursive workspace contract covers visited bytes and
-preservation. Its general return formula remains open. The Lean entry proof
-and the eight-byte example give the actual status of 36. The revised
+builds. The public recursive workspace contract covers visited bytes,
+preservation and the wrapped sum of all original and replacement bytes
+through the selected index. All 80 workspace obligations replayed. The
+[review regression](../crates/kamotsu/tests/reviews/windows.rs) drops an
+original byte during recursion. It preserves the zero-filled entry result
+of 36 but fails the general postcondition. The revised
 services gate replayed 8/8 for `gate`, 16/16 for `files` and
 [233/233 for `echo`](#echo-contract-review). The file fixture seals its
 written-byte predicate. Each of the 13 packages now has a review subject.
@@ -5714,10 +5717,14 @@ matched the X25519, Argon2id and BLS vectors. All nine direct ABI checks
 passed. Replacing a measured archive or its plan was refused.
 
 The [provider inputs](../crates/makoto-cgen/src/recipe/windows/providers.json)
-produced identical x86-64 headers and libraries in two runs with the same
-checkout path, SDK and compiler. Both target bridges reproduced from those
-hosts' respective staged inputs. Cross-linking ARM64 does not exercise its
-native runtime. The public host contracts cover status and byte windows.
+produced identical x86-64 and ARM64 headers, libraries and bridge objects
+on repeated builds at the same path with MSVC 14.44 and SDK 10.0.26100.0.
+The [x86-64](https://github.com/soramitsu/makoto/actions/runs/49791629540/job/153400430935)
+and [ARM64](https://github.com/soramitsu/makoto/actions/runs/49791629540/job/153400431088)
+native jobs at `4bad9a2` each verified and reproduced both releases,
+rejected changed providers and obsolete approvals, and passed all 14 TLS
+cases, three known answers and nine crypto ABI operations.
+The public host contracts cover status and byte windows.
 First open families include functional correctness of the provider algorithms
 and equivalence of the compiled TLS state machine to its protocol contracts.
 

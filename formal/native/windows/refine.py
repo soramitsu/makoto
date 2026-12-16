@@ -19,7 +19,7 @@ import symbolic
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-FIXTURES = {"pair": 20, "octet": 11, "workspace": 62, "transfer": 28, "search": 53, "divrem": 42,
+FIXTURES = {"pair": 20, "octet": 11, "workspace": 80, "transfer": 28, "search": 53, "divrem": 42,
             "mask": 11, "codec": 52, "fill": 54, "ledger": 77}
 MODEL = ("Windows", "Arm64", "X86", "Raw", "PE", "Prefix", "Entries")
 READ_MODEL = ("Packed", "FieldRules", "Symbolic", "Blocks", "PairStreams", "ReadSchedules", "ReadExecution")
