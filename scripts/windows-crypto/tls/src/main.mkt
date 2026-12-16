@@ -1,0 +1,81 @@
+// A separate process per loopback case. The driver passes a five-digit port,
+// a one-byte mode and the TLS name. All network traffic stays on 127.0.0.1.
+fn credential(name: &[u8], out: &mut [u8]) -> usize
+    uses env
+    ensures result <= out.len()
+{
+    let n = os_env_get(&name, &mut out);
+    if n < 0 || (n as usize) > out.len() { return 0; }
+    n as usize
+}
+
+fn upgrade(h: i64, mode: u8, name: &[u8]) -> i64
+    uses env, net
+{
+    // C requires the exact ALPN. V checks the default trust store.
+    if mode == 67 { return os_tls_connect(h, &name, name.len(), b"h2", 2); }
+    if mode == 86 { return os_tls_verified(h, &name, name.len(), b"h2", 2); }
+    let mut ca: [u8; 4096] = [0; 4096];
+    let mut cert: [u8; 4096] = [0; 4096];
+    let mut key: [u8; 4096] = [0; 4096];
+    let roots = credential(b"MAKOTO_TLS_CA", &mut ca);
+    let chain = credential(b"MAKOTO_TLS_CERT", &mut cert);
+    let secret = credential(b"MAKOTO_TLS_KEY", &mut key);
+    // A offers a malformed list. T uses an already expired deadline.
+    if mode == 65 {
+        return os_tls_client(h, &name, name.len(), &ca[0..roots], b"", b"", b"\x03h2", u64::MAX);
+    }
+    let deadline: u64 = if mode == 84 { 0 } else { u64::MAX };
+    os_tls_client(h, &name, name.len(), &ca[0..roots], &cert[0..chain], &key[0..secret],
+                  b"\x02h2\x08http/1.1", deadline)
+}
+
+fn main() -> u8
+    uses io, env, net
+{
+    let mut d: [u8; 5] = [0; 5];
+    let mut mode: [u8; 1] = [0; 1];
+    let mut host: [u8; 128] = [0; 128];
+    let digits = os_arg(1, &mut d);
+    let kind = os_arg(2, &mut mode);
+    let size = os_arg(3, &mut host);
+    if digits != 5 || kind != 1 || size < 1 || size > 128 { return 1; }
+    let port: i64 = (d[0] as i64) * 10000 + (d[1] as i64) * 1000 + (d[2] as i64) * 100
+        + (d[3] as i64) * 10 + (d[4] as i64) - 533328;
+    if port <= 0 || port > 65535 { return 2; }
+    let h = os_connect(b"127.0.0.1", 9, port as u16, 5000u32);
+    if h <= 0 { return 3; }
+    let status = upgrade(h, mode[0], &host[0..(size as usize)]);
+    print_int(status);
+    println();
+    if status != 0 {
+        let sent = os_send(h, b"x", 0, 1, 0);
+        let closed = os_net_close(h);
+        if sent != -9 || closed != -9 { return 4; }
+        return 0;
+    }
+
+    let again = os_tls_verified(h, b"localhost", 9, b"h2", 2);
+    if again != -9 { return 5; }
+    let mut tiny: [u8; 1] = [77u8];
+    let small = os_tls_peer_der(h, &mut tiny);
+    if small != -105 || tiny[0] != 77 { return 6; }
+    let mut der: [u8; 4096] = [0; 4096];
+    let n = os_tls_peer_der(h, &mut der);
+    if n < 1 || n > 4096 { return 7; }
+    print_bytes(&der[0..(n as usize)]);
+    let mut alpn: [u8; 255] = [0; 255];
+    let selected = os_tls_alpn(h, &mut alpn);
+    if selected < 0 || selected > 255 { return 8; }
+    print_bytes(&alpn[0..(selected as usize)]);
+    let sent = os_send(h, b"!ping!", 1, 4, u64::MAX);
+    if sent != 4 { return 9; }
+    let mut reply: [u8; 6] = [33u8; 6];
+    let got = os_recv(h, &mut reply, 1, 4, u64::MAX);
+    if got != 4 { return 10; }
+    print_bytes(&reply);
+    let shut = os_shutdown(h, 1);
+    let closed = os_net_close(h);
+    if shut != 0 || closed != 0 { return 11; }
+    0
+}

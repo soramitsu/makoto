@@ -1,0 +1,88 @@
+"""Release and independently verify Windows crypto fixtures, then rebuild locked."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+from stage import inventory, tool as tool_digest
+
+RECIPES = {
+    "aarch64-pc-windows-msvc": "cc-windows-arm64/3",
+    "x86_64-pc-windows-msvc": "cc-windows-x86_64/3",
+}
+
+
+def require(condition, detail):
+    if not condition:
+        raise RuntimeError(detail)
+
+
+def build(tool, directory, arch, name):
+    package = directory / name
+    shutil.copytree(Path(__file__).resolve().parent / name, package,
+                    ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
+    env = {**os.environ, "PATH": str(directory / "empty"), "KAMOTSU_EVIDENCE_CACHE": "off"}
+
+    def run(*args, refusal=None):
+        result = subprocess.run([tool, "--message-format", "json", "--package", package, *args],
+                                cwd=package, env=env, capture_output=True, timeout=600, input=b"")
+        detail = (args, result.returncode, result.stdout[-2000:], result.stderr[-2000:])
+        require(result.returncode == (1 if refusal else 0), detail)
+        records = list(map(json.loads, result.stdout.splitlines()))
+        if refusal:
+            require(any(record.get("code") == refusal for record in records), detail)
+            return
+        return {record["kind"]: record for record in records}
+
+    run("build", "--release", refusal="O0915")
+    require(not (package / "target/release").exists(), "unsigned release was published")
+    plan_file = directory / "plan.json"
+    run("plan", "--release", "--for", "release", "--emit", plan_file)
+    plan = json.loads(plan_file.read_bytes())
+    package_plan, = plan["packages"]
+    provider, = plan["native"]["host_libraries"]
+    prefix = Path(os.environ["MAKOTO_WINDOWS_CRYPTO"])
+    lock = (prefix / "provider.lock").read_bytes()
+    require(provider["name"] == "windows-static-crypto/1" and provider["headers"] == tool_digest(lock)
+            and lock == inventory(plan["recipe"][1].split("-")[0], prefix), "provider lock mismatch")
+    for flag in ("--native-proofs", "--locked"):
+        release = run("build", "--release", "--unreviewed", flag)["release"]
+        generation = package / "target/releases" / release["ofuda"].removeprefix("sha256:")
+        binary, ofuda = generation / f"{name}.exe", generation / f"{name}.ofuda"
+        manifest = json.loads(ofuda.read_bytes())
+        count = release["obligations"]
+        require(manifest["assumptions"] == [] and count > 0 and manifest["summary"] ==
+                dict(total=count, proved=count, open=0, assumed=0), manifest["summary"])
+        require(package_plan["name"] == name and manifest["package_policy"] ==
+                dict(verdict="pass", digest=package_plan["policy"]), manifest["package_policy"])
+        runtime, crypto = manifest["runtime"]["components"]
+        require(runtime["id"] == "windows-host-runtime/1" and crypto ==
+                dict(id=provider["name"], digest=provider["headers"]), (runtime, crypto))
+        codegen = manifest["codegen"]
+        target = codegen["target"]
+        require(release["reviewed"] is False and plan["recipe"] == [RECIPES[target], target]
+                and codegen["recipe"] == dict(id=RECIPES[target], digest=plan["native"]["recipe"])
+                and codegen["reproducible"] is True, codegen)
+        if arch:
+            require(target == f"{arch}-pc-windows-msvc", target)
+        verify = ["verify", "--unreviewed"]
+        if (package / "Kotowari.toml").is_file():
+            verify += ["--policy", "Kotowari.toml"]
+        verdict = run(*verify, ofuda, binary)["verify"]
+        require(verdict["outcome"] == "accepted" and verdict["reviewed"] is False
+                and verdict["artifact"] == release["artifact"] and verdict["ofuda"] == release["ofuda"], verdict)
+        files = {p.relative_to(generation): p.read_bytes() for p in generation.rglob("*") if p.is_file()}
+        snapshot = files, (package / "Kamotsu.lock").read_bytes(), (package / "target/release").read_bytes()
+        if flag == "--native-proofs":
+            baseline = snapshot
+            run("verify", "--policy", "Kotowari.toml", ofuda, binary, refusal="O0915")
+            changed = directory / "changed.exe"
+            changed.write_bytes(binary.read_bytes() + b"!")
+            run(*verify, ofuda, changed, refusal="K0403")
+            (package / "target").rename(package / "first-build")
+        else:
+            require(snapshot == baseline, f"locked {name} release changed")
+    print(f'{manifest["codegen"]["recipe"]["id"]} verified and reproduced {release["obligations"]} {name} goals')
+    return binary

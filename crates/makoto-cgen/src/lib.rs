@@ -140,14 +140,19 @@ pub fn emit_library_pair(program: &Program, mode: Mode, modules: &BTreeSet<Strin
     Ok((source, header))
 }
 
-/// Windows has a freestanding host runtime, but no recipe for linking
-/// external TLS or cryptographic libraries.
+/// The Windows provider must be explicitly selected for the native host.
+/// The recipe measures all linked inputs before it can be used.
 pub fn check_target(program: &Program, target: Target) -> Result<(), Diagnostics> {
+    check_target_with_provider(program, target, std::env::var_os("MAKOTO_WINDOWS_CRYPTO").is_some())
+}
+
+fn check_target_with_provider(program: &Program, target: Target, configured: bool) -> Result<(), Diagnostics> {
     let needs = HostNeeds::of_program(program);
-    if target.is_windows() && (needs.crypto() || needs.tls()) {
+    if target.is_windows() && (needs.crypto() || needs.tls())
+        && (Target::native() != Some(target) || !configured) {
         return Err(diagnostics([Diagnostic::error(
             C_NO_HOST_RUNTIME, Span::DUMMY,
-            "Windows services do not support external TLS or cryptographic libraries",
+            "Windows TLS and crypto require a matching native MAKOTO_WINDOWS_CRYPTO provider",
         )]));
     }
     Ok(())

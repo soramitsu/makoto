@@ -51,14 +51,18 @@ use std::path::{Path, PathBuf};
 /// runtime inputs of the recipe the artifact links, ascending by id. A verifier regenerates
 /// them from its own recipe at step 4.
 ///
-/// Source replay uses the same embedded runtime digests without invoking any
-/// native tool. The headers, linker and import checks are reproduced at step 7.
+/// Source replay uses the embedded runtime digests and, for the Windows static
+/// provider, remeasures the local files. The native rebuild occurs at step 7.
 pub(crate) fn runtime_components(pkg: &Package) -> Result<Vec<ofuda::ofuda::RuntimeComponent>, Diagnostics> {
     let needs = makoto_cgen::HostNeeds::of_program(pkg.program());
     if !needs.runtime() {
         return Ok(Vec::new());
     }
     if needs != makoto_cgen::HostNeeds::thread() {
+        if cfg!(windows) {
+            return Ok(crate::native::host_libraries(needs)?.runtime_components().into_iter()
+                .map(|(id, digest)| ofuda::ofuda::RuntimeComponent { id: id.into(), digest }).collect());
+        }
         return Err(crate::prove::one(codes::NATIVE_UNAVAILABLE, "the services release recipe excludes external TLS and cryptographic archives"));
     }
     Ok(makoto_cgen::HostLibraries::embedded_runtime_components().into_iter()

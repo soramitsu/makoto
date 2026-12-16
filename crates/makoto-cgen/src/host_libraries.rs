@@ -267,7 +267,8 @@ pub struct HostLibrary {
     pub name: &'static str,
     /// The canonical directory that supplied the files. For display; not an identity.
     pub location: PathBuf,
-    /// Digest of the sorted `(path, content digest)` list of [`Self::header_files`].
+    /// Digest of the sorted header inventory. The Windows static provider
+    /// uses the complete provider lock, including the bridge source digests.
     pub headers: Digest,
     /// Each header a build may read, by its path below the prefix.
     pub header_files: BTreeMap<String, Digest>,
@@ -283,7 +284,7 @@ pub struct HostLibraries {
     libraries: Vec<HostLibrary>,
     /// The inventoried units of the host runtime, by [`Unit::name`].
     runtime: BTreeMap<&'static str, UnitHeaders>,
-    /// Windows uses a single self-contained translation unit with an embedded SDK.
+    /// Windows release builds read only compiler-staged headers.
     windows_headers: Option<Digest>,
 }
 
@@ -411,6 +412,19 @@ impl HostLibrary {
 }
 
 impl HostLibraries {
+    /// The provider is a single static link unit. Keep it only for commands
+    /// that actually use external operations and never consult the process
+    /// environment again after the plan is sealed.
+    pub fn windows_provider() -> Result<Self, Diagnostics> {
+        let library = crate::recipe::windows::provider::measure()?;
+        Ok(Self {
+            needs: HostNeeds { runtime: true, tls: true, crypto: true, bls: true },
+            libraries: vec![library],
+            windows_headers: Some(crate::recipe::windows::provider::headers()),
+            ..Self::default()
+        })
+    }
+
     /// The measurement that covers no library: a program without these operations.
     pub fn none() -> Self {
         Self::default()
@@ -525,7 +539,7 @@ impl HostLibraries {
     /// needs include no external host operation, or when a unit has not been
     /// inventoried.
     pub fn runtime_headers(&self) -> Option<Digest> {
-        if self.needs == HostNeeds::thread() && self.windows_headers.is_some() {
+        if self.windows_headers.is_some() {
             return self.windows_headers;
         }
         let units = reachable_units(self.needs);
@@ -549,7 +563,7 @@ impl HostLibraries {
     /// Whether a build within these needs can check every header it reads: the needs
     /// include no external host operation, or each of its units is inventoried.
     pub fn binds_runtime(&self) -> bool {
-        self.needs == HostNeeds::thread() && self.windows_headers.is_some() ||
+        self.windows_headers.is_some() ||
         reachable_units(self.needs).iter().all(|unit| self.runtime.contains_key(unit.name))
     }
 
@@ -568,6 +582,18 @@ impl HostLibraries {
     pub fn restricted(&self, needs: HostNeeds) -> Option<Self> {
         if !self.needs.covers(needs) {
             return None;
+        }
+        if self.windows_headers.is_some() {
+            if !needs.runtime() {
+                return Some(Self::default());
+            }
+            if needs == HostNeeds::thread() {
+                return Some(Self {
+                    needs, windows_headers: Some(crate::recipe::windows::services::header_digest()),
+                    ..Self::default()
+                });
+            }
+            return Some(Self { needs, ..self.clone() });
         }
         let libraries = self
             .libraries
@@ -597,8 +623,13 @@ impl HostLibraries {
         if !self.needs.runtime {
             return Vec::new();
         }
-        if self.windows_headers.is_some() && self.needs == HostNeeds::thread() {
-            return crate::recipe::windows::services::components();
+        if self.windows_headers.is_some() {
+            let mut components = crate::recipe::windows::services::components();
+            for library in &self.libraries {
+                components.push((library.name, library.headers));
+            }
+            components.sort_unstable_by_key(|(id, _)| *id);
+            return components;
         }
         let sources = |id: &str, files: &[(&str, &str)]| {
             let mut text = format!("makoto.runtime-component.v1\n{id}\n");

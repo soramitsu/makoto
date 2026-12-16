@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <rt_abi.h>
+#ifdef MAKOTO_WINDOWS_CRYPTO
+#include "tls.h"
+#endif
 
 #define WIN __declspec(dllimport)
 typedef unsigned long DWORD;
@@ -174,6 +177,10 @@ struct slot {
     bool closed;
     mk_lock io_lock;
     void *directory;
+#ifdef MAKOTO_WINDOWS_CRYPTO
+    mk_tls *tls;
+    uint32_t timeout_ms;
+#endif
     slot *next;
 };
 static mk_lock table_lock;
@@ -186,7 +193,11 @@ static int64_t discard(uintptr_t raw, unsigned kind) {
     else if (!CloseHandle((HANDLE)raw)) return -5;
     return 0;
 }
+#ifdef MAKOTO_WINDOWS_CRYPTO
+static int64_t save_handle_timed(uintptr_t raw, unsigned kind, uint32_t timeout_ms) {
+#else
 static int64_t save_handle(uintptr_t raw, unsigned kind) {
+#endif
     slot *s = calloc(1, sizeof *s);
     if (!s) { discard(raw, kind); return -12; }
     internal_lock(&table_lock);
@@ -200,12 +211,20 @@ static int64_t save_handle(uintptr_t raw, unsigned kind) {
     s->id = id;
     s->kind = kind;
     s->raw = raw;
+#ifdef MAKOTO_WINDOWS_CRYPTO
+    s->timeout_ms = timeout_ms;
+#endif
     s->next = handles;
     handles = s;
     open_count++;
     mk_rt_unlock(&table_lock);
     return id;
 }
+#ifdef MAKOTO_WINDOWS_CRYPTO
+static int64_t save_handle(uintptr_t raw, unsigned kind) {
+    return save_handle_timed(raw, kind, 0);
+}
+#endif
 static slot *acquire(int64_t id, unsigned mask) {
     internal_lock(&table_lock);
     slot *s = handles;
@@ -217,6 +236,10 @@ static slot *acquire(int64_t id, unsigned mask) {
 }
 static bool closing(slot *s) { return __atomic_load_n(&s->closed, __ATOMIC_ACQUIRE); }
 static int64_t reclaim(slot *s) {
+#ifdef MAKOTO_WINDOWS_CRYPTO
+    // No user can still be inside SSL or a readiness wait.
+    mk_tls_free(s->tls);
+#endif
     int64_t result = discard(s->raw, s->kind);
     free(s->directory);
     free(s);

@@ -24,6 +24,7 @@ on:
       - 'scripts/check-windows-release.py'
       - 'scripts/check-windows-reviews.py'
       - 'scripts/check-windows-services.py'
+      - 'scripts/windows-crypto/**'
       - 'examples/**'
       - 'libraries/checkout.py'
       - 'libraries/conformance/base64/**'
@@ -349,7 +350,7 @@ jobs:
         run: /usr/bin/python3 -B scripts/check-services-cache.py
 
   windows-native-release:
-    strategy:
+    strategy: &windows_targets
       fail-fast: false
       matrix:
         include:
@@ -366,7 +367,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Confirm the native Windows host and install Rust
+      - &windows_rust
+        name: Confirm the native Windows host and install Rust
         run: |
           $expected = if ('${{ matrix.arch }}' -eq 'aarch64') { 'Arm64' } else { 'X64' }
           $actual = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
@@ -376,7 +378,8 @@ jobs:
       - name: Test Windows manifests and proof archive bytes on the producer
         run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
       # The checked instruction sequences and stack offsets depend on codegen.
-      - name: Select LLVM 20.1.8 for the Windows tests and proof inputs
+      - &windows_llvm
+        name: Select LLVM 20.1.8 for the Windows tests and proof inputs
         run: |
           if ('${{ matrix.arch }}' -eq 'aarch64') {
             $asset = 'LLVM-20.1.8-woa64.exe'
@@ -448,6 +451,40 @@ jobs:
           name: windows-inputs-${{ matrix.arch }}-${{ github.run_attempt }}
           path: target/windows-inputs
           if-no-files-found: error
+
+  # Provider build tools run on separate hosts from the freestanding PE exports.
+  windows-crypto:
+    strategy: *windows_targets
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1-${{ matrix.arch }}-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *windows_rust
+      - *windows_llvm
+      - run: cargo build --release --locked -p kamotsu
+      - run: python -B scripts/windows-crypto/test_build.py
+      - name: Build the pinned static providers and stage the CRT
+        run: python -B scripts/windows-crypto/build.py --architecture ${{ matrix.arch }}
+      - name: Reproduce the provider objects and check the link inventory
+        run: |
+          python -B scripts/windows-crypto/stage.py --architecture ${{ matrix.arch }}
+          if ($LASTEXITCODE) { throw "Provider staging failed" }
+          python -B scripts/windows-crypto/stage.py --architecture ${{ matrix.arch }} --check
+          if ($LASTEXITCODE) { throw "Bridge reconstruction failed" }
+          "MAKOTO_WINDOWS_CRYPTO=$((Resolve-Path target/windows-crypto/${{ matrix.arch }}).Path)" >> $env:GITHUB_ENV
+      - name: Reject substituted providers and obsolete plan approvals
+        run: python -B scripts/windows-crypto/check-provider.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe
+      - name: Verify the static crypto release and known answers
+        run: python -B scripts/windows-crypto/check-crypto.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe
+      - name: Verify the TLS release and exercise local clients
+        run: python -B scripts/windows-crypto/check-tls.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe
 
   # Only this job can sign. It never checks out or executes repository code.
   windows-attest:

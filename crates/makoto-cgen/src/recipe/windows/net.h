@@ -108,6 +108,14 @@ static int64_t ws_acquire(int64_t h, unsigned kinds, slot **out) {
         unsigned state = WS_IDLE;
         if (__atomic_compare_exchange_n(&s->net_waiting, &state, WS_ACTIVE, false,
                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+#ifdef MAKOTO_WINDOWS_CRYPTO
+            // A failed TLS upgrade may have closed the stream between our
+            // first check and acquiring the lock. Never fall back to TCP.
+            if (closing(s)) {
+                __atomic_store_n(&s->net_waiting, WS_IDLE, __ATOMIC_RELEASE);
+                break;
+            }
+#endif
             *out = s;
             return 0;
         }
@@ -206,7 +214,11 @@ static int64_t ws_open(const uint8_t *host, uint64_t cap, uint64_t n, uint16_t p
         result = ws_nonblocking(fd);
         if (!result) result = listener ? ws_listen(fd, addr, limit) : ws_connect(fd, addr, deadline);
         if (!result) {
+#ifdef MAKOTO_WINDOWS_CRYPTO
+            result = save_handle_timed(fd, listener ? LISTENER : STREAM, listener ? 0 : limit);
+#else
             result = save_handle(fd, listener ? LISTENER : STREAM);
+#endif
             break;
         }
         close_socket(fd);
@@ -272,6 +284,12 @@ static int64_t ws_io(int64_t h, const uint8_t *in, uint8_t *out, uint64_t cap,
     if (rc) return rc;
     while (n && !rc) {
         if ((rc = cancelled())) break;
+#ifdef MAKOTO_WINDOWS_CRYPTO
+        if (s->tls) {
+            rc = mk_tls_io(s->tls, s, in ? in + start : NULL, out ? out + start : NULL, n, deadline);
+            break;
+        }
+#endif
         rc = in ? send(s->raw, in + start, (int)n, 0) : recv(s->raw, out + start, (int)n, 0);
         if (rc >= 0) {
             if (in && !rc) rc = -32;
@@ -298,9 +316,91 @@ int64_t mk_os_shutdown(int64_t h, uint8_t how) {
     slot *s;
     int64_t result = ws_acquire(h, STREAM, &s);
     if (result) return result;
+#ifdef MAKOTO_WINDOWS_CRYPTO
+    if (s->tls && how != 0) mk_tls_shutdown(s->tls);
+#endif
     if (shutdown(s->raw, how)) result = ws_error(WSAGetLastError());
     ws_release(s);
     return result;
 }
 
 int64_t mk_os_net_close(int64_t h) { return close_handle(h, STREAM | LISTENER); }
+#ifdef MAKOTO_WINDOWS_CRYPTO
+
+int64_t mk_tls_wait(slot *s, int writing, uint64_t deadline) {
+    return ws_wait(s, s->raw, writing != 0, deadline);
+}
+
+static int64_t ws_upgrade(int64_t h, const uint8_t *host, uint64_t cap, uint64_t n,
+                          const uint8_t *ca, uint64_t ca_len, const uint8_t *cert, uint64_t cert_len,
+                          const uint8_t *key, uint64_t key_len, const uint8_t *alpn, uint64_t ac,
+                          uint64_t an, enum mk_tls_mode mode, uint64_t deadline) {
+    slot *s;
+    int64_t err = ws_acquire(h, STREAM, &s);
+    if (err) return err;
+    if (s->tls) { ws_release(s); return -9; }
+    if (mode != MK_TLS_CLIENT) {
+        uint32_t ms = s->timeout_ms;
+        deadline = ms ? (uint64_t)mk_os_steady_ms() + ms : UINT64_MAX;
+    }
+    mk_tls *session = NULL;
+    if (n > cap || an > ac) err = -22;
+    if (!err) err = cancelled();
+    if (!err) {
+        // Loading the trust store can touch the file system.
+        __atomic_store_n(&s->net_waiting, WS_BLOCKED, __ATOMIC_RELEASE);
+        leave_worker();
+        err = mk_tls_prepare(&session, s->raw, mode, host, n, ca, ca_len, cert, cert_len,
+                             key, key_len, alpn, an);
+        enter_worker();
+        __atomic_store_n(&s->net_waiting, WS_ACTIVE, __ATOMIC_RELEASE);
+        if (!err) err = closing(s) ? -9 : cancelled();
+    }
+    if (!err) err = mk_tls_handshake(session, s, mode, alpn, an, deadline);
+    if (err) {
+        // Remove the public handle before releasing the exclusive operation.
+        // Even a rejected argument must not leave a usable plaintext stream.
+        (void)close_handle(h, STREAM);
+        mk_tls_free(session);
+    } else {
+        s->tls = session;
+    }
+    ws_release(s);
+    return err;
+}
+
+int64_t mk_os_tls_connect(int64_t h, const uint8_t *host, uint64_t cap, uint64_t n,
+                          const uint8_t *alpn, uint64_t ac, uint64_t an) {
+    return ws_upgrade(h, host, cap, n, NULL, 0, NULL, 0, NULL, 0, alpn, ac, an, MK_TLS_CONNECT, 0);
+}
+
+int64_t mk_os_tls_verified(int64_t h, const uint8_t *host, uint64_t cap, uint64_t n,
+                           const uint8_t *alpn, uint64_t ac, uint64_t an) {
+    return ws_upgrade(h, host, cap, n, NULL, 0, NULL, 0, NULL, 0, alpn, ac, an, MK_TLS_VERIFIED, 0);
+}
+
+int64_t mk_os_tls_client(int64_t h, const uint8_t *host, uint64_t cap, uint64_t n,
+                         const uint8_t *ca, uint64_t ca_len, const uint8_t *cert, uint64_t cert_len,
+                         const uint8_t *key, uint64_t key_len, const uint8_t *alpn,
+                         uint64_t alpn_len, uint64_t deadline) {
+    return ws_upgrade(h, host, cap, n, ca, ca_len, cert, cert_len, key, key_len,
+                      alpn, alpn_len, alpn_len, MK_TLS_CLIENT, deadline);
+}
+
+static int64_t ws_tls_read(int64_t h, uint8_t *out, uint64_t cap, bool der) {
+    slot *s;
+    int64_t result = ws_acquire(h, STREAM, &s);
+    if (result) return result;
+    result = s->tls ? mk_tls_info(s->tls, out, cap, der) : -9;
+    ws_release(s);
+    return result;
+}
+
+int64_t mk_os_tls_peer_der(int64_t h, uint8_t *out, uint64_t cap) {
+    return ws_tls_read(h, out, cap, true);
+}
+
+int64_t mk_os_tls_alpn(int64_t h, uint8_t *out, uint64_t cap) {
+    return ws_tls_read(h, out, cap, false);
+}
+#endif

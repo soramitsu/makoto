@@ -88,7 +88,7 @@ pub(in crate::recipe) fn allowed_external(name: &[u8]) -> bool {
 }
 
 pub(super) fn service_header(path: &str) -> bool {
-    SERVICE_HEADERS.iter().any(|(name, _)| *name == path)
+    path == "include/tls.h" || SERVICE_HEADERS.iter().any(|(name, _)| *name == path)
 }
 
 fn fingerprint<'a>(files: impl Iterator<Item = &'a (&'static str, &'static str)>) -> Digest {
@@ -151,11 +151,10 @@ pub(in crate::recipe) fn attach(
     base: Digest,
     libs: &HostLibraries,
 ) -> Result<Digest, Diagnostics> {
-    if recipe.services
-        || libs.needs() != HostNeeds::thread()
-        || !libs.libraries().is_empty()
-        || libs.runtime_headers() != Some(header_digest())
-    {
+    let external = libs.needs().crypto() || libs.needs().tls();
+    let headers = if external { provider::headers() } else { header_digest() };
+    if recipe.services || libs.runtime_headers() != Some(headers)
+        || !external && (libs.needs() != HostNeeds::thread() || !libs.libraries().is_empty()) {
         return Err(diagnostic(
             BUILD,
             "expected only the measured Windows services runtime",
@@ -166,8 +165,8 @@ pub(in crate::recipe) fn attach(
     record["id"] = id(recipe.platform.target).into();
     record["base"] = base.to_string().into();
     record["runtime_flag"] = RUNTIME_FLAG.into();
-    record["headers"] = header_digest().to_string().into();
-    record["components"] = components()
+    record["headers"] = headers.to_string().into();
+    record["components"] = libs.runtime_components()
         .into_iter()
         .map(|(id, hash)| vec![id.to_owned(), hash.to_string()])
         .collect::<Vec<_>>()
@@ -187,10 +186,22 @@ pub(in crate::recipe) fn attach(
     .into();
     record["imports"] = IMPORTS
         .iter()
+        .filter(|(name, _)| !external || *name == "ws2_32")
         .map(|(name, _)| import_flags(name).to_vec())
         .collect::<Vec<_>>()
         .into();
-    record["link"] = link_flags().into();
+    record["link"] = if external { provider::link_flags() } else { link_flags() }.into();
+    if external {
+        let [library] = libs.libraries() else { return Err(error()); };
+        if Some(recipe.platform.target) != Target::native() || library.name != provider::ID {
+            return Err(diagnostic(BUILD, "expected the measured native Windows provider"));
+        }
+        record["id"] = super::super::WINDOWS_CRYPTO_RECIPE_ID.into();
+        record["remap"] = provider::remap().into();
+        record["service_flags"] = provider::FLAGS.to_vec().into();
+        record["imports_policy"] = digest(DigestKind::Tool, provider::IMPORTS.as_bytes()).to_string().into();
+        recipe.provider = Some(library.clone());
+    }
     let bytes = to_canonical(&record).map_err(|_| error())?;
     recipe.services = true;
     Ok(digest(DigestKind::Recipe, bytes.as_bytes()))
@@ -202,9 +213,17 @@ pub(super) fn stage(recipe: &WindowsRecipe, path: &Path) -> Result<(), Diagnosti
         fs::write(path.join(name), contents).map_err(io)?;
     }
     fs::write(path.join("services.c"), SOURCE).map_err(io)?;
-    compile(recipe, path, "services", &[], true)?;
+    let external = recipe.provider.is_some();
+    if external {
+        fs::write(path.join("include/tls.h"), provider::TLS_HEADER).map_err(io)?;
+    }
+    compile(recipe, path, "services", if external { provider::FLAGS } else { &[] }, true)?;
     for (name, def) in IMPORTS {
-        fs::write(path.join(format!("{name}.def")), def).map_err(io)?;
+        if external && *name != "ws2_32" {
+            continue;
+        }
+        let extra = if external { provider::winsock(def) } else { String::new() };
+        fs::write(path.join(format!("{name}.def")), format!("{def}{extra}")).map_err(io)?;
         let mut linker = recipe.host.command(recipe.host.linker);
         linker
             .arg(recipe.platform.link_machine)

@@ -1334,8 +1334,9 @@ fn windows_services_refuse_unavailable_libraries_before_emission() {
         main_fn(&mut b, FnBuilder::new("main", "main", Ty::Unit), vec![]);
         let program = b.finish();
         for target in [crate::Target::X86_64Windows, crate::Target::Arm64Windows] {
-            let error = crate::check_target(&program, target).expect_err("requires external library");
+            let error = crate::check_target_with_provider(&program, target, false).expect_err("requires external library");
             assert!(format!("{error:?}").contains(crate::C_NO_HOST_RUNTIME));
+            assert_eq!(crate::check_target_with_provider(&program, target, true).is_ok(), Some(target) == crate::Target::native());
         }
         assert!(crate::check_target(&program, crate::Target::Arm64LinuxMusl).is_ok());
     }

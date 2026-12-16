@@ -683,7 +683,8 @@ signatures. The compiler's typed host table in
 operations return the number of output bytes, and ML-DSA verification returns
 one for a valid signature and zero for a mismatch.
 
-For internal back-end development, the host runtime uses the Xcode arm64 toolchain. For TLS and
+For the Windows MSVC targets, follow the [static provider setup](../docs/windows-services.md#static-tls-and-cryptography).
+The rest of this setup applies to internal development with Xcode on Apple ARM64. For TLS and
 OpenSSL-backed crypto install OpenSSL 3.5 or newer in the Homebrew
 `openssl@3` prefix on arm64 macOS (`brew install openssl@3`). For
 `os_bls_sign` also build the upstream blst C implementation and set a staging

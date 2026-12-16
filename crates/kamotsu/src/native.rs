@@ -76,10 +76,10 @@ pub fn recipe() -> Result<Recipe, Diagnostics> {
 
 /// Resolve the planned recipe from locally measured inputs only. An approved
 /// invocation can reuse its measurement but cannot extend it after approval.
-pub(crate) fn planned_recipe(services: bool) -> Result<Recipe, Diagnostics> {
+pub(crate) fn planned_recipe(services: bool, needs: makoto_cgen::HostNeeds) -> Result<Recipe, Diagnostics> {
     let base = recipe()?;
     if services {
-        base.with_services_runtime(host_libraries(makoto_cgen::HostNeeds::thread())?)
+        base.with_services_runtime(host_libraries(needs)?)
     } else {
         Ok(base)
     }
@@ -93,11 +93,11 @@ pub(crate) fn release_recipe(verified: &VerifiedPackage<'_>, base: Recipe) -> Re
         return Ok(base);
     }
     makoto_cgen::check_target(verified.program(), base.target())?;
-    if needs != makoto_cgen::HostNeeds::thread()
+    if (!base.target().is_windows() && needs != makoto_cgen::HostNeeds::thread())
         || verified.package().manifest.runtime_config().is_none()
     {
         return Err(crate::prove::one(codes::NATIVE_UNAVAILABLE,
-            "services releases require a supported native target, a host or thread grant and no external TLS or cryptographic archives"));
+            "services releases require a runtime grant and a supported native recipe for every host operation"));
     }
     base.with_services_runtime(host_libraries(needs)?)
 }
@@ -196,6 +196,11 @@ fn kept_host_libraries<T>(use_kept: impl FnOnce(&mut KeptHostLibraries) -> T) ->
 /// so the identity of one root does not depend on the roots planned before it.
 pub fn host_libraries(needs: makoto_cgen::HostNeeds) -> Result<makoto_cgen::HostLibraries, Diagnostics> {
     kept_host_libraries(|kept| {
+        if cfg!(windows) && (needs.crypto() || needs.tls()) && !kept.sealed
+            && kept.measured.restricted(needs).is_none()
+        {
+            kept.measured = makoto_cgen::HostLibraries::windows_provider()?;
+        }
         // The runtime's units are inventoried with the recipe's compiler, against the
         // measured library headers.
         kept.libraries(needs, makoto_cgen::HostPrefixes::from_environment, |libraries| libraries.inventoried(needs, &recipe()?))

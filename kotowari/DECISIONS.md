@@ -1387,8 +1387,8 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
 - **D-185. Host targets include macOS arm64 and Linux and Windows x86-64 and arm64.** The musl recipes gain
   the host runtime with epoll as `cc-linux-x86_64-musl/2` and `cc-linux-arm64-musl/2`.
   `cc-macos-arm64/2` uses kqueue. The [Windows recipes](../docs/windows-services.md)
-  support a subset of the host operations and refuse external TLS and cryptographic
-  libraries (`C0721`). The Linux host recipes pin mimalloc as the allocator, measured by
+  use freestanding services by default. TLS clients and crypto operations require
+  an explicitly provisioned static provider on the native host. The Linux host recipes pin mimalloc as the allocator, measured by
   digest, because musl's allocator does not meet the performance goal under contention.
   macOS uses libSystem. → Q-6.
 - **D-186. Concurrency is stackful tasks on a worker pool. There is no `async`/`await`.**

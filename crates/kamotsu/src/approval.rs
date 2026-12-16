@@ -198,7 +198,7 @@ impl Tools {
     /// process, so the command later builds with exactly these tools.
     pub fn native(&mut self, services: bool) -> Result<NativeTools, Diagnostics> {
         self.native
-            .get_or_insert_with(|| crate::native::planned_recipe(services).map(|r| NativeTools::measured(&r)))
+            .get_or_insert_with(|| crate::native::planned_recipe(services, self.host_needs).map(|r| NativeTools::measured(&r)))
             .clone()
     }
 

@@ -31,6 +31,12 @@ const DEFAULT_TARGET: Target = match Target::native() {
     None => Target::Arm64AppleMacos,
 };
 pub const RECIPE_ID: &str = DEFAULT_TARGET.recipe_id();
+/// Opt-in native Windows recipe with a measured, statically linked provider.
+pub const WINDOWS_CRYPTO_RECIPE_ID: &str = match DEFAULT_TARGET {
+    Target::Arm64Windows => "cc-windows-arm64/3",
+    Target::X86_64Windows => "cc-windows-x86_64/3",
+    _ => "unavailable-windows-provider",
+};
 /// Embedded runtime recipes have independent identities from the runtime-free builds.
 pub const SERVICES_RECIPE_ID: &str = match DEFAULT_TARGET {
     Target::Arm64LinuxMusl => "cc-linux-arm64-musl/2",
@@ -656,6 +662,7 @@ impl Recipe {
         match &self.platform {
             PlatformRecipe::Darwin(r) if r.runtime.is_some() => SERVICES_RECIPE_ID,
             PlatformRecipe::Linux(r, _) if r.runtime.is_some() => SERVICES_RECIPE_ID,
+            PlatformRecipe::Windows(r, _) if r.provider.is_some() => WINDOWS_CRYPTO_RECIPE_ID,
             PlatformRecipe::Windows(r, _) if r.services => windows::services::id(self.target),
             _ => self.target.recipe_id(),
         }
@@ -663,7 +670,7 @@ impl Recipe {
 
     /// Extend the native recipe with the measured toolchain
     /// runtime. Its identity commits to all additional inputs and commands.
-    /// Installed TLS and crypto libraries have no release recipe here.
+    /// Windows uses a separate identity for the static provider.
     pub fn with_services_runtime(mut self, libraries: crate::HostLibraries) -> Result<Self, Diagnostics> {
         if let PlatformRecipe::Windows(recipe, _) = &mut self.platform {
             self.digest = windows::services::attach(recipe, self.digest, &libraries)?;

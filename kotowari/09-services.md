@@ -327,7 +327,8 @@ replays the conformance corpus of D-198.
 - Crypto host operations are uninterpreted. The Makoto crypto libraries remain development
   implementations until their timing behaviour, memory wiping and test vectors are
   qualified.
-- No TLS server. Windows excludes external TLS and cryptographic libraries.
+- No TLS server. Windows client TLS and crypto require the
+  [static provider](../docs/windows-services.md#static-tls-and-cryptography).
   Tasks do not migrate between workers.
 - Performance parity for crypto kernels (P3) depends on back-end instruction kernels (ch. 05
   §7.3) and is the gate most likely to fail.

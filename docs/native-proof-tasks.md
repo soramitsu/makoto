@@ -5701,7 +5701,27 @@ each. The x86-64 host passed 196,608 native byte-order cases. The Lean
 suite checks the [byte reversal](../formal/native/windows/ByteOrderTests.lean)
 and [clock arithmetic](../formal/native/windows/ClockContracts.lean) proofs.
 
-The first open families are correspondence with all Core constructs,
+#### Windows static provider
+
+Run the [native setup and checks](windows-services.md#static-tls-and-cryptography)
+on each Windows architecture with the same frozen compiler for the release,
+independent verification and locked rebuild. The x86-64 rehearsal under
+LLVM 20.1.8 at an alternate absolute path replayed 43/43 TLS and 14/14
+crypto obligations without assumptions or axioms. Both cold locked releases
+matched. Fourteen local TLS cases covered trust roots, peer identity, mutual
+authentication, ALPN, protocol refusal and deadlines. The crypto release
+matched the X25519, Argon2id and BLS vectors. All nine direct ABI checks
+passed. Replacing a measured archive or its plan was refused.
+
+The [provider inputs](../crates/makoto-cgen/src/recipe/windows/providers.json)
+produced identical x86-64 headers and libraries in two runs with the same
+checkout path, SDK and compiler. Both target bridges reproduced from those
+hosts' respective staged inputs. Cross-linking ARM64 does not exercise its
+native runtime. The public host contracts cover status and byte windows.
+First open families include functional correctness of the provider algorithms
+and equivalence of the compiled TLS state machine to its protocol contracts.
+
+The first open families for the wider Windows target are correspondence with all Core constructs,
 compiler correctness beyond programs with individual entry proofs, and
 the remaining ISA and runtime imports, including the services scheduler.
 SDK comparisons, native instruction tests and I/O probes supply empirical

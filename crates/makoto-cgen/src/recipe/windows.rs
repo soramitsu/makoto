@@ -1,6 +1,7 @@
 //! Windows recipes link checked COFF with the compiler-owned runtime and Kernel32 imports.
 
 pub(crate) mod services;
+pub(crate) mod provider;
 
 use super::{
     diagnostic, linux, pe, run_output, Artifact, Stage, Target, ToolIdentities, ToolIdentity,
@@ -227,6 +228,7 @@ impl HostTools {
 #[derive(Clone)]
 pub(super) struct WindowsRecipe {
     pub(super) services: bool,
+    pub(super) provider: Option<crate::HostLibrary>,
     platform: Platform,
     host: HostTools,
     compiler_libraries: BTreeSet<PathBuf>,
@@ -449,6 +451,7 @@ pub(super) fn measure(
     let bytes = to_canonical(&identity).map_err(|_| error())?;
     let recipe = WindowsRecipe {
         services: false,
+        provider: None,
         platform,
         host,
         compiler_libraries,
@@ -525,6 +528,9 @@ fn compile(
     let mut compiler = compiler_driver(recipe);
     if c {
         compiler.args(C_FLAGS).args(flags);
+        if recipe.provider.is_some() {
+            compiler.args(provider::remap());
+        }
     }
     let source_name = format!("{name}.{}", if c { "c" } else { "S" });
     let object_name = format!("{name}.obj");
@@ -647,7 +653,9 @@ pub(super) fn build(
             .map_err(|_| diagnostic(IO, "could not stage a Windows native input"))?;
     }
     let object = compile(recipe, path, "program", PROGRAM_FLAGS, true)?;
-    if recipe.services {
+    if recipe.provider.is_some() {
+        pe::inspect_provider_object(&object, recipe.platform.machine)
+    } else if recipe.services {
         pe::inspect_services_object(&object, recipe.platform.machine)
     } else {
         pe::inspect_object(&object, recipe.platform.machine)
@@ -660,8 +668,44 @@ pub(super) fn build(
         &[]
     };
     compile(recipe, path, "runtime", runtime_flags, true)?;
-    compile_stack(recipe, path)?;
+    if recipe.provider.is_none() {
+        compile_stack(recipe, path)?;
+        stage_kernel32(recipe, path)?;
+    }
+    let mut linker = recipe.host.command(recipe.host.linker);
+    linker.arg(recipe.platform.link_machine);
+    if let Some(library) = &recipe.provider {
+        services::stage(recipe, path)?;
+        provider::stage(library, path)?;
+        linker.args(provider::link_flags());
+    } else if recipe.services {
+        services::stage(recipe, path)?;
+        linker.args(services::link_flags());
+    } else {
+        linker.args(LINK_FLAGS);
+    }
+    checked_run(
+        recipe,
+        &mut linker,
+        path,
+        recipe.host.linker,
+        &recipe.linker_libraries,
+        "LLD did not link the selected Windows executable",
+    )?;
+    let executable = path.join("program.exe");
+    let bytes = fs::read(&executable)
+        .map_err(|_| diagnostic(IO, "could not read the linked Windows executable"))?;
+    if recipe.provider.is_some() {
+        pe::inspect_provider(&bytes, recipe.platform.machine)
+    } else if recipe.services {
+        pe::inspect_services(&bytes, recipe.platform.machine)
+    } else {
+        pe::inspect(&bytes, recipe.platform.machine)
+    }.map_err(|message| diagnostic(CLOSURE, message))?;
+    publish(out_dir, executable, bytes, c_source)
+}
 
+fn stage_kernel32(recipe: &WindowsRecipe, path: &Path) -> Result<(), Diagnostics> {
     let mut linker = recipe.host.command(recipe.host.linker);
     linker.arg(recipe.platform.link_machine).args(IMPORT_FLAGS);
     checked_run(
@@ -680,30 +724,10 @@ pub(super) fn build(
             "the generated Windows import library is not a regular archive",
         ));
     }
-    let mut linker = recipe.host.command(recipe.host.linker);
-    linker.arg(recipe.platform.link_machine);
-    if recipe.services {
-        services::stage(recipe, path)?;
-        linker.args(services::link_flags());
-    } else {
-        linker.args(LINK_FLAGS);
-    }
-    checked_run(
-        recipe,
-        &mut linker,
-        path,
-        recipe.host.linker,
-        &recipe.linker_libraries,
-        "LLD did not link the selected Windows executable",
-    )?;
-    let executable = path.join("program.exe");
-    let bytes = fs::read(&executable)
-        .map_err(|_| diagnostic(IO, "could not read the linked Windows executable"))?;
-    if recipe.services {
-        pe::inspect_services(&bytes, recipe.platform.machine)
-    } else {
-        pe::inspect(&bytes, recipe.platform.machine)
-    }.map_err(|message| diagnostic(CLOSURE, message))?;
+    Ok(())
+}
+
+fn publish(out_dir: &Path, executable: PathBuf, bytes: Vec<u8>, c_source: &str) -> Result<Artifact, Diagnostics> {
     let hash = digest(DigestKind::Artifact, &bytes);
     let destination = out_dir.join(format!("program-{}.exe", hash.to_hex()));
     if fs::rename(executable, &destination).is_err()
