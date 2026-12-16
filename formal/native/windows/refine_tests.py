@@ -402,15 +402,23 @@ class RefinementTests(unittest.TestCase):
     def test_runtime_controls(self):
         with tempfile.TemporaryDirectory() as tmp:
             refine.prepare_toolchain(Path(tmp))
-            for module in (*refine.MODEL, "RuntimeTests", "CoreSource", "CoreSourceTests",
-                           *core_link.DECODERS, "DecodeSource", *refine.READ_MODEL, "ReadTests",
+            for module in (*refine.MODEL, "RuntimeTests", "ByteOrderTests", "ClockContracts", "CoreSource",
+                           *core_link.release_modules(False), "CoreSourceTests", *refine.READ_MODEL, "ReadTests",
                            "WriteTrace", "WriteGraph", "WriteIndexed",
-                           *write_schedules.PROOF, "CoreWriter", "CoreWriterTests", "DecodeWriter", "WriteTests",
+                           *write_schedules.PROOF, "CoreWriter", "DecodeWriter", "WriterRefinement",
+                           "CoreWriterTests", "WriteTests",
                            "DiagnosticPrefix", "DiagnosticGraph",
                            "DiagnosticProof", "ControlRun", "ReadControl", "RegisterUpdates", "DiagnosticTests",
                            *pair_controls.PATCH, "PairFailures", "PairCoverage", "StackUpdates", "HandleCalls", "PatchTests"):
                 source = write_schedules.source(module)
                 self.assertEqual(refine.compile_module(Path(tmp), module, source), [], module)
+            checks = ("Windows.Source.Returns.remaining", "Windows.Writer.execute_appends",
+                      "Windows.Source.RefinesEntry.same_prefixes", "Windows.Writer.RefinesEntry.same_schedules",
+                      "Windows.Writer.RefinesEntry.same_success")
+            inventory = "import SourceRefinement\nimport WriterRefinement\n"
+            inventory += "".join(f"#print axioms {name}\n" for name in checks)
+            self.assertEqual(refine.compile_module(Path(tmp), "CoreEffects", inventory),
+                             [f"'{name}' depends on axioms: [propext, Quot.sound]" for name in checks])
 
 
 if __name__ == "__main__":

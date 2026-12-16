@@ -82,6 +82,14 @@ fn allowed_import(name: &[u8]) -> bool {
 }
 
 pub(super) fn inspect_object(data: &[u8], machine: u16) -> Result<()> {
+    inspect_coff(data, machine, false)
+}
+
+pub(super) fn inspect_services_object(data: &[u8], machine: u16) -> Result<()> {
+    inspect_coff(data, machine, true)
+}
+
+fn inspect_coff(data: &[u8], machine: u16, services: bool) -> Result<()> {
     let header = bytes(data, 0, 20)?;
     machine_matches(header, machine)?;
     if u16_at(header, 16)? != 0 || u16_at(header, 18)? & 2 != 0 {
@@ -130,7 +138,11 @@ pub(super) fn inspect_object(data: &[u8], machine: u16) -> Result<()> {
         } else {
             symbol[..8].split(|&c| c == 0).next().unwrap()
         };
-        if symbol[16] != 2 || symbol[17] != 0 || !allowed_external(name, machine) {
+        if symbol[16] != 2
+            || symbol[17] != 0
+            || !(allowed_external(name, machine)
+                || services && super::windows::services::allowed_external(name))
+        {
             return Err("generated COFF object references an unsupported external symbol");
         }
     }
@@ -162,7 +174,7 @@ impl Image<'_> {
         Err("PE RVA outside loaded sections")
     }
 
-    fn imports(&self, opt: &[u8]) -> Result<()> {
+    fn imports(&self, opt: &[u8], services: bool) -> Result<()> {
         let (base, size) = directory(opt, 1)?;
         let (iat, iat_size) = directory(opt, 12)?;
         if base == 0 && size == 0 && iat == 0 && iat_size == 0 {
@@ -181,10 +193,13 @@ impl Image<'_> {
                 return Err("bound, forwarded, or noncontiguous PE import descriptor");
             }
             let dll = string_at(self.at(u32_at(row, 12)?)?, 0)?;
-            if !dll.eq_ignore_ascii_case(b"kernel32.dll") {
+            if !services && !dll.eq_ignore_ascii_case(b"kernel32.dll") {
                 return Err("unsupported Windows DLL");
             }
             let lookup = self.at(u32_at(row, 0)?)?;
+            if lookup.starts_with(&[0; 8]) {
+                return Err("empty PE import descriptor");
+            }
             let mut entries = lookup.chunks_exact(8);
             loop {
                 let thunk = entries.next().ok_or("unterminated PE import table")?;
@@ -199,7 +214,9 @@ impl Image<'_> {
                 }
                 let rva = u32::try_from(rva).map_err(|_| "ordinal or invalid PE import")?;
                 let name = string_at(self.at(rva)?, 2)?;
-                if !allowed_import(name) {
+                if !(dll.eq_ignore_ascii_case(b"kernel32.dll") && allowed_import(name)
+                    || services && super::windows::services::allowed_import(dll, name))
+                {
                     return Err("unsupported Windows DLL or imported symbol");
                 }
             }
@@ -216,6 +233,14 @@ fn directory(opt: &[u8], index: usize) -> Result<(u32, u32)> {
 }
 
 pub(super) fn inspect(data: &[u8], machine: u16) -> Result<()> {
+    inspect_image(data, machine, false)
+}
+
+pub(super) fn inspect_services(data: &[u8], machine: u16) -> Result<()> {
+    inspect_image(data, machine, true)
+}
+
+fn inspect_image(data: &[u8], machine: u16, services: bool) -> Result<()> {
     if !data.starts_with(b"MZ") {
         return Err("expected a DOS signature before PE header");
     }
@@ -315,7 +340,7 @@ pub(super) fn inspect(data: &[u8], machine: u16) -> Result<()> {
             bytes(image.at(address)?, 0, len as usize)?;
         }
     }
-    image.imports(opt)
+    image.imports(opt, services)
 }
 
 #[cfg(test)]

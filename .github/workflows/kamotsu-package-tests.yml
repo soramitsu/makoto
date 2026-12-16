@@ -22,6 +22,7 @@ on:
       - 'scripts/check-services-libraries.py'
       - 'scripts/echo_clients.py'
       - 'scripts/check-windows-release.py'
+      - 'scripts/check-windows-services.py'
       - 'examples/**'
       - 'libraries/checkout.py'
       - 'libraries/conformance/base64/**'
@@ -344,7 +345,7 @@ jobs:
           - { runner: windows-2025, arch: x86_64 }
           - { runner: windows-11-arm, arch: aarch64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+    timeout-minutes: 150
     defaults:
       run:
         shell: pwsh
@@ -391,18 +392,38 @@ jobs:
             & "$bin/$tool" --version
             if ($LASTEXITCODE -ne 0) { throw "Cannot run $tool" }
           }
+      - name: Compare Windows declarations with the SDK and test native byte order
+        run: |
+          python -B formal/native/windows/sdk_abi.py --architecture ${{ matrix.arch }}
+          if ($LASTEXITCODE -ne 0) { throw "Windows SDK comparison failed" }
+          rustc --edition 2021 -O formal/native/windows/byte_order.rs -o "$env:RUNNER_TEMP/byte_order.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Cannot build byte order control" }
+          & "$env:RUNNER_TEMP/byte_order.exe"
       - run: cargo build --release --locked -p kamotsu -p makotoc
       - name: Run workspace unit tests on native Windows
         run: cargo unit --release
       - run: cargo test --release --locked -p makoto-cgen --lib both_windows_images_are_reproducible_and_restrict_imports -- --ignored
       - run: cargo test --release --locked -p makoto-cgen --lib windows_emitted_harness_dispatches_only_valid_selectors -- --ignored
+      - name: Check the freestanding Windows services ABI and link closure
+        run: cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
+      - name: Test Windows review policies with disposable keys
+        run: cargo test --release --locked -p kamotsu --test reviews windows_review -- --include-ignored
+      - name: Build, verify and reproduce Windows services releases
+        run: python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture ${{ matrix.arch }}
       - run: cargo test --release --locked -p kamotsu --test generator --test test_coverage --test scalar_text_boundaries
       - name: Run the parallel-map package tests with native execution and coverage
         run: ./target/release/kamotsu.exe --package examples/parallel-map test --native --coverage
       - name: Compare the full parallel-map entry with its native executable
         run: cargo test --release --locked -p kamotsu --lib parallel_map_full_entry_matches_native -- --ignored
-      - name: Qualify the ten executable releases and reject changed evidence
-        run: python scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }} --proof-inputs target/windows-inputs
+      - name: Qualify all ten releases and execute every short pair input on Windows
+        run: python -B scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }} --proof-inputs target/windows-inputs --pair-statuses target/windows-pair.status
+      - name: Exercise Windows I/O failures on the verified executables
+        run: python -B formal/native/windows/native_io.py ${{ matrix.arch }} --inputs target/windows-inputs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: native-pair-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: target/windows-pair.status
+          if-no-files-found: error
       - name: Record all verified Windows inputs for attestation
         if: &trusted_windows_run >-
           github.repository == 'soramitsu/makoto' && github.ref == 'refs/heads/master' &&
@@ -574,6 +595,9 @@ jobs:
           for arch in x86_64 aarch64; do
             gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
               --name "windows-inputs-$arch-$GITHUB_RUN_ATTEMPT" --dir "target/windows-inputs/$arch"
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --name "native-pair-$arch-$GITHUB_RUN_ATTEMPT" --dir "target/native-pair/$arch"
+            cmp "target/native-pair/$arch/windows-pair.status" "target/windows-proofs/$arch/pair.status"
           done
           python3 -B formal/native/windows/compare_targets.py target/windows-proofs \
             --inputs target/windows-inputs "${provenance[@]}"

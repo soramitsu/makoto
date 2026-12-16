@@ -5598,6 +5598,64 @@ ISA and import coverage beyond the ten linked programs. The CPU, loader
 and OS contracts still need independent qualification.
 [Build requirements](../README.md#build-from-source) · [CI matrix](../.github/workflows/kamotsu-package-tests.yml)
 
+#### Windows services and wider qualification
+
+Run the following in a fresh Windows checkout with the pinned LLVM tools.
+Use `aarch64` on the ARM64 host. Preserve the compiler throughout each run.
+
+```powershell
+$arch = "x86_64"
+cargo build --release --locked -p kamotsu -p makotoc
+cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
+cargo test --release --locked -p kamotsu --test reviews windows_review -- --include-ignored
+python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture $arch
+python -B scripts/check-windows-release.py target/release/kamotsu.exe $arch --proof-inputs target/windows-inputs/$arch --pair-statuses target/$arch.status
+python -B formal/native/windows/native_io.py $arch --inputs target/windows-inputs/$arch
+python -B formal/native/windows/sdk_abi.py --architecture $arch
+rustc --edition 2021 -O formal/native/windows/byte_order.rs -o target/byte_order.exe
+./target/byte_order.exe
+```
+
+The extended gate on the frozen x86-64 console compiler replayed 339/339
+obligations. Both engines passed all 45 declared cases across seven packages.
+The remaining three declare no test or example. Each package rejected a
+changed PE, target and witness and a release without review or an explicit
+waiver. All ten locked rebuilds matched. The [native I/O checks](../formal/native/windows/native_io.py)
+passed 17 Windows handle and pipe probes. The full native `pair` sweep
+launches 65,793 processes per target. Compare the resulting bytes with
+`pair.status` from the corresponding Lean and interpreter run above. The
+workflow checks the native sequences separately from the signed exports.
+
+The [Windows services](windows-services.md) gate on x86-64 with LLVM 20.1.8
+replayed 8/8 obligations for `gate`, 11/11 for `files` and 142/142 for
+`echo`. Each executable ran, verified and reproduced from its lock. The
+local frozen compiler used an alternate absolute path to the same pinned
+LLVM binaries. A local build with that path has a different recipe digest.
+Review quorum tests use throwaway keys and copies of the seven public
+packages. The three private entry packages have no sealed public review
+subject. The original fixtures remain unreviewed.
+
+The [source](../formal/native/windows/SourceRefinement.lean) and
+[writer](../formal/native/windows/WriterRefinement.lean) proofs now give
+fuel stability, uniqueness and agreement of observations for two entries
+refining the same decoded program. Replay the Lean-enabled unit suite and
+the entry and schedule commands above. The new archive layout expects
+68 entry, 311 writer and 273 diagnostic files per target. Historical
+archive counts describe their original source revisions.
+
+The [SDK comparison](../formal/native/windows/sdk_abi.py) passed on x86-64
+and the ARM64 cross target for 66 import signatures and 222 ABI observations
+each. The x86-64 host passed 196,608 native byte-order cases. The Lean
+suite checks the [byte reversal](../formal/native/windows/ByteOrderTests.lean)
+and [clock arithmetic](../formal/native/windows/ClockContracts.lean) proofs.
+
+The first open families are correspondence with all Core constructs,
+compiler correctness beyond programs with individual entry proofs, and
+the remaining ISA and runtime imports, including the services scheduler.
+SDK comparisons, native instruction tests and I/O probes supply empirical
+checks of the models. A proof against the CPU, loader and operating system
+and an assurance level beyond S0 remain open.
+
 ## Handoff checklist
 
 - [x] Require compiler proof replay before ordinary check, emission, build, run and test. Verify all seven acceptance packages with Lean hidden and reject false contracts, unsafe operations, unproven dependencies and unused assumptions before execution or publication.

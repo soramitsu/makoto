@@ -1384,10 +1384,11 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   charged to `env`. `std::env::snapshot()` copies the environment once into an owned
   value, after which lookups are pure functions, so two reads of one name agree by
   construction. Secrets in environment variables are supported and discouraged. → Q-11.
-- **D-185. Host targets: macOS arm64 and Linux x86-64 and arm64.** The musl recipes gain
+- **D-185. Host targets include macOS arm64 and Linux and Windows x86-64 and arm64.** The musl recipes gain
   the host runtime with epoll as `cc-linux-x86_64-musl/2` and `cc-linux-arm64-musl/2`.
-  `cc-macos-arm64/2` uses kqueue. Programs with host effects are refused on Windows
-  recipes (`C0721`). The Linux host recipes pin mimalloc as the allocator, measured by
+  `cc-macos-arm64/2` uses kqueue. The [Windows recipes](../docs/windows-services.md)
+  support a subset of the host operations and refuse external TLS and cryptographic
+  libraries (`C0721`). The Linux host recipes pin mimalloc as the allocator, measured by
   digest, because musl's allocator does not meet the performance goal under contention.
   macOS uses libSystem. → Q-6.
 - **D-186. Concurrency is stackful tasks on a worker pool. There is no `async`/`await`.**
@@ -1480,7 +1481,7 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   returned or stored references, lifetimes, raw pointers, `trusted fn`, `extern fn`,
   floating point, `char`, `isize`, macros, user `Drop`, associated types and constants,
   blanket impls, specialisation, mutable statics, scoped tasks that borrow, relaxed
-  atomics, TLS server, parameterised capabilities, host effects on Windows, C exports that
+  atomics, TLS server, parameterised capabilities, C exports that
   are generic or partial, take heap parameters, or use effects beyond `io` and `alloc`,
   nested modules, and the 0.1 exclusions not lifted by ch. 09 §1.
 - **D-200. `U0006` is lifted by three Ukehi rules and a closed contract table.** The rules

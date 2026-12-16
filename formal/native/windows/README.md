@@ -90,6 +90,104 @@ strict verification record and compares them with the proof report.
 A comparison without the exports checks only the internal consistency
 of the archives. It cannot authenticate the producer.
 
+## Native process and I/O checks
+
+On each Windows host, add `--pair-statuses target/windows-$arch.status` to
+the release gate command above to launch the linked `pair.exe` once for
+every input of length zero through two. The gate requires empty stdout
+and stderr and the expected exit code for each process. It saves the
+65,793 observed exit bytes in [model order](PairSweep.lean), with
+two-byte inputs first, single bytes next and empty input last. Compare
+this file byte for byte with the corresponding `pair.status` from the
+Core and Lean model sweep. The gate also runs `kamotsu test --native` for
+all ten packages. The seven writers declare 45 tests and examples in
+total. Every one must run and agree with the interpreter. The three
+remaining packages have no declared tests or examples and are exercised
+through their PE entries.
+
+Run the [I/O checks](native_io.py) only on the trusted local export
+produced by this host. This command executes the binaries. It checks the
+host architecture, PE layout, Ofuda, verifier records and common toolchain
+build before the first launch.
+
+```powershell
+python -B formal/native/windows/native_io.py $arch --inputs target/windows-inputs/$arch
+```
+
+The 17 cases compare the exact process exit code, stdout and stderr.
+The driver probes the inherited handles directly with `ReadFile` and
+`WriteFile`. A regular empty file gives a successful zero-byte read,
+a pipe with no writer gives error 109, and access in the wrong direction
+gives error 5.
+
+| Programs | Standard handles | Expected observation | Runs |
+| --- | --- | --- | ---: |
+| `octet` and `pair` | Empty file or closed pipe on stdin | Exit 77 or 16 respectively, no output | 4 |
+| `pair` | One zero byte then a closed pipe | Exit 249, no output | 1 |
+| `octet` and `pair` | Write-only stdin | Exit 1 and the complete read diagnostic on stderr | 2 |
+| `octet` and `pair` | Write-only stdin and read-only stderr | Exit 1, no output | 2 |
+| Seven writers | Read-only stdout | Exit 0, no output | 7 |
+| `workspace` | Write-only stdin and read-only stdout | Exit 36, no output | 1 |
+
+These process checks sample the CPU, loader and synchronous handle
+behavior together. They do not observe internal registers, heap liveness
+or the number of calls. Allocation failure, error 38, short writes,
+stalls and recovery remain covered by the machine model. The OS and
+instruction semantics still rely on the [stated assumptions](#proof-and-assumptions).
+
+## Windows SDK comparison for services
+
+Run the [ABI audit](sdk_abi.py) on a Windows host with the Windows SDK
+and Visual Studio C++ headers installed. Both targets can be checked from
+the same host. Clang defaults to `C:/Program Files/LLVM/bin/clang.exe`.
+Use `--clang PATH` to select another installation.
+
+```powershell
+python -B formal/native/windows/sdk_abi.py --architecture x86_64
+python -B formal/native/windows/sdk_abi.py --architecture aarch64
+```
+
+Clang emits LLVM IR separately for the freestanding
+[service declarations](../../../crates/makoto-cgen/src/recipe/windows/services.c)
+and for the SDK headers. Each target compares the lowered return and
+argument types of all 66 service imports and 222 numeric observations.
+These cover scalar widths and alignment, nine record layouts with field
+sizes and offsets, and selected constants from the declarations and
+call sites. The SDK probe sets `FD_SETSIZE` to one to match the single
+socket passed in each set. Changes to a sampled call site can require an
+update to the corresponding source pattern in the audit.
+
+This maintainer check compiles probes without linking or running them.
+The freestanding services build uses neither the audit nor the SDK headers.
+LLVM opaque pointer types do not establish pointee compatibility. The
+audit checks the listed layouts separately and makes no claim about
+service semantics or native execution on a cross target.
+
+## Byte order and Windows clock contracts
+
+[ByteOrderTests.lean](ByteOrderTests.lean) checks x86-64 `BSWAP r32` and
+ARM64 `REV Wd,Wn` in the instruction decoders and executor. Its arithmetic
+theorem reverses any four low bytes and ignores arbitrary high bits.
+The [native control](byte_order.rs) executes the two corresponding
+register-zero encodings on their own architectures. Run it on each host.
+
+```powershell
+rustc --edition 2021 -O formal/native/windows/byte_order.rs -o target/byte_order.exe
+./target/byte_order.exe
+```
+
+The 196,608 cases cover every two-byte port value in three positions or
+patterns. They also check that the upper 32 bits of the destination clear.
+The Lean-enabled unit suite checks the arithmetic and decoder controls.
+
+[ClockContracts.lean](ClockContracts.lean) takes a 64-bit Windows file
+time and proves the signed range and floor conversions used for Unix
+milliseconds and seconds. Agreement assumes a common sample. The steady
+clock proof assumes ordered tick counts within a single interval between
+wraps of the 63-bit mask. These theorems check the arithmetic given the
+stated Windows call results. They leave the operating system and the
+compiled services code to separate qualification.
+
 ## Authenticate a hosted run
 
 The [workflow](../../../.github/workflows/kamotsu-package-tests.yml) runs
@@ -167,10 +265,50 @@ a theorem premise.
 The projections preserve function and local indices. They rely on admitted
 Core for types, contracts, ghost erasure and disjoint loans. Unsupported
 executable forms stop generation. A checked fault or exhausted execution
-bound prevents a successful evaluation theorem. The depth limits are 128
-for the byte and buffer fragment and 512 for the writers. These theorems
-cover normal Core results. The PE failure observations below describe
-behavior outside the source assumptions.
+bound prevents a successful evaluation theorem.
+
+### Execution at arbitrary depth
+
+The [common proof](CoreRefinement.lean) and the two fragment proofs
+establish that increasing the depth bound preserves every successful
+execution. The induction covers every statement, including both the
+callee and the continuation of a call. `Returns` means the evaluator
+succeeds at some finite depth. Its result is unique. A release still
+needs a successful computation at depth 128 for the byte and buffer
+fragment or 512 for the writers.
+
+Each generated `*_release` theorem concludes `RefinesEntry` for the
+decoded program and the linked PE. This retains the original `Agrees`
+proof and relates the unique result to machine execution in both directions.
+
+* The [byte and buffer proof](SourceRefinement.lean) shows that a
+  successful execution leaves exactly the input after dropping the
+  recorded number of reads. An EOF attempt counts as a read. On each
+  prefix of the normal event stream, the PE completes with an observation
+  if and only if the prefix supplies enough events and the observation
+  matches the Core result.
+* The [writer proof](WriterRefinement.lean) shows that the initial output
+  remains a prefix of the final output, even across calls and loops.
+  With successful writes, a byte sequence and status are a Core result
+  if and only if the PE produces them with no stderr or live blocks.
+  On an arbitrary write schedule the theorem applies `writeOutput` to
+  the linked chunks. This describes failures outside the normal Core
+  assumptions.
+
+The depth and stream properties hold for arbitrary programs in these
+two fragments. Applying the PE equivalences requires the corresponding
+entry proof. The release drivers check it for each linked program.
+Given two such proofs for the same decoded program, `same_prefixes`
+gives identical observations on each input prefix with the same read
+count. For writers, `same_schedules` establishes equality for any shared
+schedule with the same linked chunks. Under successful writes,
+`same_success` allows the images to use different chunks and different
+schedules. These are implications in Lean. The cross-target script
+separately compares the archived inputs and proofs.
+
+For the frame counts below, the archive inventory is 652 Lean files
+per target, with 68 entry files, 311 writer files and 273 diagnostic
+files. Use the matching source revision to compare older archives.
 
 ### Full interpreter checks
 

@@ -16,6 +16,11 @@ FIXTURES = DIAGNOSTICS + WRITERS
 DECODERS = ("CoreJson", "CoreBytes", "DecodeCommon")
 
 
+def release_modules(writers):
+    model = "Writer" if writers else "Source"
+    return (*DECODERS, "Decode" + model, "CoreRefinement", model + "Refinement")
+
+
 def theorems(writers):
     return {name: name + "_core" for name in (WRITERS if writers else DIAGNOSTICS)}
 
@@ -51,16 +56,19 @@ def tree(value):
 def release_proof(name, raw):
     if name in WRITERS:
         model = "Writer"
-        agreement = "Writer.Agrees p program chunks"
+        agreement = "Writer.RefinesEntry p program chunks"
+        proof = f"{name}_core.refinement"
     else:
         model = "Source"
         reads = {"octet": 1, "workspace": 0, "pair": 2}[name]
         stream = "pairStream" if name == "pair" else "fromStream"
-        agreement = f"∀ input, Source.Agrees p program input ({stream} input) {reads}"
+        agreement = f"∀ input, Source.RefinesEntry p program input ({stream} input) {reads}"
+        proof = f"fun input => ({name}_core input).refinement"
     # The conclusion names the original bytes. The candidate tree and the
     # Python projection appear only in the proof, never as assumptions.
     return f"""import CoreBytes
 import Decode{model}
+import {model}Refinement
 import {name.capitalize()}Source
 open NativeProof.CoreJson Windows
 set_option maxRecDepth 50000
@@ -72,7 +80,7 @@ def releasedCore : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
 theorem {name}_release :
     ∃ j p, CoreBytes.encode 128 j = some releasedCore ∧
       {model}.decode j = some p ∧ ({agreement}) :=
-  ⟨tree, {name}Source, by decide +kernel, by core_refl, {name}_core⟩
+  ⟨tree, {name}Source, by decide +kernel, by core_refl, {proof}⟩
 
 #print axioms {name}_release
 """

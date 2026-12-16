@@ -23,8 +23,20 @@ __declspec(dllimport) int WriteFile(HANDLE file, const void *buffer, DWORD count
 
 struct MakotoStream {
     DWORD selector;
+#ifdef MAKOTO_SERVICES
+    _Atomic int failed;
+#else
     int failed;
+#endif
 };
+
+#ifdef MAKOTO_SERVICES
+extern void mk_console_begin(void);
+extern void mk_console_end(void);
+#else
+#define mk_console_begin() ((void)0)
+#define mk_console_end() ((void)0)
+#endif
 
 static FILE input = { (DWORD)-10, 0 };
 static FILE output = { (DWORD)-11, 0 };
@@ -58,6 +70,7 @@ size_t fwrite(const void *bytes, size_t size, size_t count, FILE *stream) {
     const unsigned char *source = bytes;
     size_t total = size * count;
     size_t written = 0;
+    mk_console_begin();
     while (written < total) {
         size_t remaining = total - written;
         DWORD chunk = remaining > 0xffffffffUL ? 0xffffffffUL : (DWORD)remaining;
@@ -68,6 +81,7 @@ size_t fwrite(const void *bytes, size_t size, size_t count, FILE *stream) {
         }
         written += progress;
     }
+    mk_console_end();
     return written / size;
 }
 
@@ -85,10 +99,13 @@ int fflush(FILE *stream) {
 int fgetc(FILE *stream) {
     unsigned char byte;
     DWORD count;
+    mk_console_begin();
     if (ReadFile(GetStdHandle(stream->selector), &byte, 1, &count, NULL)) {
+        mk_console_end();
         return count == 1 ? byte : EOF;
     }
     DWORD error = GetLastError();
+    mk_console_end();
     // A completed pipe and an explicit end-of-file are ordinary EOF.
     if (error != 109 && error != 38) stream->failed = 1;
     return EOF;
@@ -176,7 +193,7 @@ _Noreturn void makoto_entry(void) {
     if (!read_selector(selector)) exit(2);
     exit(makoto_main(2, argv));
 }
-#else
+#elif !defined(MAKOTO_SERVICES)
 extern int makoto_main(void);
 
 _Noreturn void makoto_entry(void) {

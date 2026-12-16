@@ -1173,7 +1173,7 @@ suspends only the calling task.
 
 | Operation | Result on success |
 | --- | --- |
-| `os_listen(host: &[u8], n: usize, port: u16, backlog: u32)` | Listener handle bound with `SO_REUSEADDR`. Port 0 picks a free port |
+| `os_listen(host: &[u8], n: usize, port: u16, backlog: u32)` | Listener handle bound with `SO_REUSEADDR` on POSIX or `SO_EXCLUSIVEADDRUSE` on Windows. Port 0 picks a free port |
 | `os_local_port(handle)` | The bound port |
 | `os_accept(listener, deadline_ms: u64)` | Connected stream handle |
 | `os_recv(handle, out: &mut [u8], start: usize, n: usize, deadline_ms: u64)` | Bytes received into `out[start..start+n]`; 0 at end of stream |

@@ -157,6 +157,9 @@ private def instruction : Parse (List Effect) := do
   guard (!short || (rex < 0x48 && op ∈ [0x89, 0x8b, 0xc7]))
   let width := if rex ≥ 0x48 then 64 else if short then 16 else 32
   let idx := op % 8 + rex % 2 * 8
+  if 0xfc8 ≤ op && op < 0xfd0 then -- BSWAP r32, register selected by opcode and REX.B
+    guard (width == 32 && idx != 4)
+    return [.set idx (.reverse32 (.low 32 (.reg idx)))]
   if op == 0xc3 then return [.jump (.load 8 sp), pop]
   if 0x50 ≤ op && op < 0x58 then return push (.reg idx)
   if 0x58 ≤ op && op < 0x60 then

@@ -76,6 +76,7 @@ class CoreLinkTests(unittest.TestCase):
             path = root / f"{name.capitalize()}Release.lean"
             original = path.read_bytes()
             for changed in (original.replace(b"0x7d", b"0x7e"), original.replace(b".nat 0", b".nat 1"),
+                            original.replace(b".RefinesEntry", b".Agrees"), original.replace(b".refinement", b""),
                             original.replace(b"decode j", b"decode tree"), original.replace(b"by decide +kernel", b"by sorry")):
                 self.assertNotEqual(original, changed)
                 path.write_bytes(changed)

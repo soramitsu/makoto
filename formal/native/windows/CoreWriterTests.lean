@@ -1,4 +1,4 @@
-import CoreWriter
+import WriterRefinement
 
 namespace Windows.Writer.Tests
 
@@ -32,5 +32,20 @@ private def writeThrough (arg : Arg) : Program :=
 
 example : evaluate (writeThrough (.mut 0)) = some ([], 66) := by decide +kernel
 example : evaluate (writeThrough (.value (.copy 0))) = some ([], 65) := by decide +kernel
+
+-- A restored mutable parameter cannot also give the result of a value
+-- argument by choosing a different evaluation depth.
+example : ¬Returns (writeThrough (.mut 0)) [] 65 := by
+  have ok : Returns (writeThrough (.mut 0)) [] 66 := ⟨512, by decide +kernel⟩
+  intro bad
+  exact (by decide : 66 ≠ 65) (ok.unique bad).2
+
+-- Neither a nested call nor its continuation can replace earlier output.
+example (p : Program) (fuel : Nat) (rest : List Stmt) (f after : Frame) (v : Value)
+    (dst : Option Nat) (callee : Nat) (args : List Arg) (tail : List Nat) :
+    execute p fuel (.call dst callee args :: rest) f [65] ≠ some (v, after, 66 :: tail) := by
+  intro done
+  obtain ⟨more, eq⟩ := execute_appends p fuel _ f [65] done
+  cases eq
 
 end Windows.Writer.Tests

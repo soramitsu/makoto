@@ -601,7 +601,7 @@ impl PlanInputs {
     /// also binds the exact lock bytes it is asked to enforce.
     pub fn record(&self, release: bool, requested: Option<Profile>, locked: bool) -> PlanRecord {
         let services = release && self.runtime_grant && self.host == HostNeeds::thread()
-            && makoto_cgen::Target::native().is_some_and(|t| !t.is_windows());
+            && makoto_cgen::Target::native().is_some();
         PlanRecord {
             schema: RECORD_SCHEMA.into(),
             root: self.root.clone(),
@@ -649,7 +649,7 @@ pub(crate) mod tests {
         inputs.runtime_grant = true;
         inputs.host = HostNeeds::thread();
         let runtime = inputs.record(true, None, false);
-        assert_eq!(runtime.services_recipe(), makoto_cgen::Target::native().is_some_and(|t| !t.is_windows()));
+        assert_eq!(runtime.services_recipe(), makoto_cgen::Target::native().is_some());
         assert!(!inputs.record(false, None, false).services_recipe());
     }
 

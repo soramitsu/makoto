@@ -22,14 +22,14 @@ story is not sound is refused by the compiler, never accepted with weaker checki
 | Effects | `alloc fs net time rand env thread`; the reclassified host table and the new `net` operations of ch. 01 §8.11; `print_bytes`, `eprint_bytes` |
 | Concurrency | stackful tasks (`spawn`, `join`, `detach`, `cancel`, `park`, `unpark`); closure-scoped `Mutex`; sequentially consistent integer atomics |
 | Library | `std` (prelude types, traits, `String`, collections, `fmt` builder, `utf8`, `task`, `sync`, `time`, `env`, `fs`, `net` wrappers), carried by the toolchain and verified with each program |
-| Targets | host effects on `arm64-apple-macos`, `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` |
+| Targets | host effects on `arm64-apple-macos`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` and the [Windows services subset](../docs/windows-services.md) on `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` |
 
 Excluded, each refused with a `not supported in 0.2: <feature>` diagnostic that names the
 feature (D-199): `dyn Trait`, `async`/`await`, returned or stored references, lifetimes,
 raw pointers, `trusted fn`, `extern fn`, floating point, `char`, `isize`, macros (including
 `format!` and derive macros beyond `Copy`, `Clone` and `Eq`), user `Drop` impls, associated
 types and constants, blanket impls, specialisation, mutable statics, borrowing scoped tasks,
-relaxed atomics, TLS servers, parameterised capabilities, host effects on Windows, generic or
+relaxed atomics, TLS servers, parameterised capabilities, generic or
 effectful C exports, mutual recursion, nested modules, build scripts and independently
 compiled libraries.
 
@@ -322,6 +322,7 @@ replays the conformance corpus of D-198.
 - Crypto host operations are uninterpreted. The Makoto crypto libraries remain development
   implementations until their timing behaviour, memory wiping and test vectors are
   qualified.
-- No TLS server and no host effects on Windows. Tasks do not migrate between workers.
+- No TLS server. Windows excludes external TLS and cryptographic libraries.
+  Tasks do not migrate between workers.
 - Performance parity for crypto kernels (P3) depends on back-end instruction kernels (ch. 05
   §7.3) and is the gate most likely to fail.

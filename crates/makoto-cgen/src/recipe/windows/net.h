@@ -1,0 +1,306 @@
+/* The TCP part of rt_abi.h, included by services.c. Both Windows targets have
+ * 64-bit SOCKETs and size_t, with 32-bit int and long. No SDK headers or CRT. */
+typedef struct {
+    uint16_t version, highest, max_sockets, max_datagram;
+    char *vendor;
+    char description[257], status[129];
+} ws_data;
+typedef struct ws_address {
+    int flags, family, type, protocol;
+    size_t length;
+    char *canonical;
+    void *address;
+    struct ws_address *next;
+} ws_address;
+typedef struct { unsigned count; uintptr_t sockets[1]; } ws_set;
+typedef struct { long seconds, micros; } ws_time;
+_Static_assert(sizeof(ws_data) == 408 && sizeof(ws_address) == 48 &&
+               sizeof(ws_set) == 16 && sizeof(ws_time) == 8, "Winsock ABI");
+
+WIN int WSAStartup(uint16_t, ws_data *);
+WIN int WSAGetLastError(void);
+WIN int getaddrinfo(const char *, const char *, const ws_address *, ws_address **);
+WIN void freeaddrinfo(ws_address *);
+WIN uintptr_t socket(int, int, int);
+WIN int ioctlsocket(uintptr_t, long, unsigned long *);
+WIN int setsockopt(uintptr_t, int, int, const void *, int);
+WIN int getsockopt(uintptr_t, int, int, void *, int *);
+WIN int getsockname(uintptr_t, void *, int *);
+WIN int connect(uintptr_t, const void *, int);
+WIN int bind(uintptr_t, const void *, int);
+WIN int listen(uintptr_t, int);
+WIN uintptr_t accept(uintptr_t, void *, int *);
+WIN int select(int, ws_set *, ws_set *, ws_set *, const ws_time *);
+WIN int send(uintptr_t, const void *, int, int);
+WIN int recv(uintptr_t, void *, int, int);
+WIN int shutdown(uintptr_t, int);
+WIN int closesocket(uintptr_t);
+
+enum { WS_WOULD_BLOCK = 10035, WS_SOL_SOCKET = 0xffff, WS_EXCLUSIVEADDRUSE = -5, WS_ERROR = 0x1007 };
+
+/* Use the same negative status codes as the other services hosts. Never
+ * expose raw WSA error numbers outside the host contract's [-4095, -1]. */
+static int ws_error(int code) {
+    switch (code) {
+    case 10004: return -4;
+    case 10013: return -13;
+    case 10022: return -22;
+    case 10024: return -24;
+    case WS_WOULD_BLOCK: return -11;
+    case 10038: return -9;
+    case 10040: return -90;
+    case 10047: return -97;
+    case 10048: return -98;
+    case 10049: return -99;
+    case 10050: return -100;
+    case 10051: return -101;
+    case 10053: return -103;
+    case 10054: return -104;
+    case 10055: return -105;
+    case 10057: return -107;
+    case 10058: return -32;
+    case 10060: return -110;
+    case 10061: return -111;
+    case 10065: return -113;
+    default: return -5;
+    }
+}
+
+/* One process-wide Winsock lifetime. Startup can load protocol providers.
+ * Do not occupy a scheduler worker while starting or waiting on another task. */
+static int ws_start(void) {
+    static int state; /* 0 idle, 1 starting, 2 ready, negative on failure */
+    int status = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (status == 2) return 0;
+    leave_worker();
+    status = 0;
+    if (__atomic_compare_exchange_n(&state, &status, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        ws_data data;
+        int error = WSAStartup(0x0202, &data);
+        status = error ? ws_error(error) : 2;
+        __atomic_store_n(&state, status, __ATOMIC_RELEASE);
+    } else {
+        while (status == 1) {
+            Sleep(1);
+            status = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+        }
+    }
+    enter_worker();
+    return status == 2 ? 0 : status;
+}
+
+static void close_socket(uintptr_t raw) { (void)closesocket(raw); }
+
+static int ws_nonblocking(uintptr_t fd) {
+    unsigned long on = 1;
+    return ioctlsocket(fd, (long)0x8004667eUL /* FIONBIO */, &on) ? ws_error(WSAGetLastError()) : 0;
+}
+
+/* Keep a socket busy for one entire ABI call, including the retry after a
+ * readiness notification. As in mk_handle_acquire, back off for a momentary
+ * operation and return EBUSY if the holder has suspended its worker. */
+enum { WS_IDLE, WS_ACTIVE, WS_BLOCKED };
+
+static int64_t ws_acquire(int64_t h, unsigned kinds, slot **out) {
+    slot *s = acquire(h, kinds);
+    if (!s) return -9;
+    while (!closing(s)) {
+        unsigned state = WS_IDLE;
+        if (__atomic_compare_exchange_n(&s->net_waiting, &state, WS_ACTIVE, false,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            *out = s;
+            return 0;
+        }
+        if (state == WS_BLOCKED) { release(s); return -16; }
+        Sleep(0);
+    }
+    release(s);
+    return -9;
+}
+
+static void ws_release(slot *s) {
+    __atomic_store_n(&s->net_waiting, WS_IDLE, __ATOMIC_RELEASE);
+    release(s);
+}
+
+/* A slot reference keeps the socket alive until the waiter has exited.
+ * Check cancellation and concurrent close at least once per select interval.
+ * A new nonblocking connect uses both the write and exception sets. */
+static int64_t ws_wait(slot *s, uintptr_t fd, bool writing, uint64_t deadline) {
+    int64_t error = 0;
+    for (;;) {
+        if (s && closing(s)) { error = -9; break; }
+        if ((error = cancelled())) break;
+        uint64_t now = (uint64_t)mk_os_steady_ms();
+        if (now >= deadline) { error = -110; break; }
+        long ms = deadline - now > 20 ? 20 : (long)(deadline - now);
+        ws_time timeout = {0, ms * 1000};
+        ws_set ready = {1, {fd}}, failed = ready;
+        if (s) __atomic_store_n(&s->net_waiting, WS_BLOCKED, __ATOMIC_RELEASE);
+        leave_worker();
+        int rc = select(0, writing ? NULL : &ready, writing ? &ready : NULL, s ? NULL : &failed, &timeout);
+        int code = rc < 0 ? WSAGetLastError() : 0;
+        enter_worker();
+        if (s) __atomic_store_n(&s->net_waiting, WS_ACTIVE, __ATOMIC_RELEASE);
+        if (s && closing(s)) { error = -9; break; }
+        if ((error = cancelled())) break;
+        if (rc > 0) break;
+        if (rc < 0 && code != 10004) { error = ws_error(code); break; }
+    }
+    return error;
+}
+
+static int64_t ws_connect(uintptr_t fd, const ws_address *addr, uint64_t deadline) {
+    if (connect(fd, addr->address, (int)addr->length) == 0) return 0;
+    int code = WSAGetLastError();
+    if (code != WS_WOULD_BLOCK) return ws_error(code);
+    int64_t error = ws_wait(NULL, fd, true, deadline);
+    if (error) return error;
+    int size = sizeof code;
+    if (getsockopt(fd, WS_SOL_SOCKET, WS_ERROR, &code, &size)) return ws_error(WSAGetLastError());
+    return code ? ws_error(code) : 0;
+}
+
+static int ws_listen(uintptr_t fd, const ws_address *addr, uint32_t backlog) {
+    int yes = 1;
+    /* Winsock SO_REUSEADDR allows another listener on the same live endpoint. */
+    if (setsockopt(fd, WS_SOL_SOCKET, WS_EXCLUSIVEADDRUSE, &yes, sizeof yes) ||
+        bind(fd, addr->address, (int)addr->length) ||
+        listen(fd, backlog > INT_MAX ? INT_MAX : (int)backlog)) return ws_error(WSAGetLastError());
+    return 0;
+}
+
+/* Resolve IPv4 and IPv6 using the exact nonempty hostname prefix. The
+ * connection attempts share one timeout measured after name resolution. */
+static int64_t ws_open(const uint8_t *host, uint64_t cap, uint64_t n, uint16_t port,
+                       bool listener, uint32_t limit) {
+    char node[1025], service[6];
+    if (!host || !n || n > cap) return -22;
+    if (n >= sizeof node) return -36;
+    for (uint64_t i = 0; i < n; ++i) {
+        if (!host[i]) return -22;
+        node[i] = (char)host[i];
+    }
+    node[n] = 0;
+    char *digits = service + sizeof service - 1;
+    *digits = 0;
+    do { *--digits = (char)('0' + port % 10); } while ((port /= 10));
+    int64_t error = cancelled();
+    if (error || (error = ws_start())) return error;
+    ws_address hints = {0}, *list = NULL;
+    hints.flags = listener ? 1 : 0; /* AI_PASSIVE */
+    hints.type = 1; /* SOCK_STREAM */
+    hints.protocol = 6; /* IPPROTO_TCP */
+    leave_worker();
+    int rc = getaddrinfo(node, digits, &hints, &list);
+    enter_worker();
+    if (rc) return rc == 8 ? -12 : -113;
+    uint64_t deadline = (uint64_t)mk_os_steady_ms() + limit;
+    int64_t result = listener ? -99 : -111;
+    for (ws_address *addr = list; addr; addr = addr->next) {
+        if ((error = cancelled())) { result = error; break; }
+        if (!listener && (uint64_t)mk_os_steady_ms() >= deadline) { result = -110; break; }
+        if ((addr->family != 2 && addr->family != 23) || addr->length > INT_MAX) continue;
+        uintptr_t fd = socket(addr->family, addr->type, addr->protocol);
+        if (fd == UINTPTR_MAX) { result = ws_error(WSAGetLastError()); continue; }
+        result = ws_nonblocking(fd);
+        if (!result) result = listener ? ws_listen(fd, addr, limit) : ws_connect(fd, addr, deadline);
+        if (!result) {
+            result = save_handle(fd, listener ? LISTENER : STREAM);
+            break;
+        }
+        close_socket(fd);
+        if (result == -125 || result == -110) break;
+    }
+    freeaddrinfo(list);
+    return result;
+}
+
+int64_t mk_os_connect(const uint8_t *host, uint64_t cap, uint64_t n, uint16_t port, uint32_t ms) {
+    if (!port || !ms || ms > INT_MAX) return -22;
+    return ws_open(host, cap, n, port, false, ms);
+}
+
+int64_t mk_os_listen(const uint8_t *host, uint64_t cap, uint64_t n, uint16_t port, uint32_t backlog) {
+    return ws_open(host, cap, n, port, true, backlog);
+}
+
+int64_t mk_os_local_port(int64_t h) {
+    slot *s;
+    int64_t result = ws_acquire(h, STREAM | LISTENER, &s);
+    if (result) return result;
+    /* Both sockaddr_in and sockaddr_in6 store the network-order port at byte 2. */
+    uint64_t address[16];
+    int size = sizeof address;
+    if (getsockname(s->raw, address, &size)) result = ws_error(WSAGetLastError());
+    else {
+        const uint8_t *bytes = (const uint8_t *)address;
+        int port = size >= 4 ? bytes[2] * 256 + bytes[3] : 0;
+        result = port ? port : -107;
+    }
+    ws_release(s);
+    return result;
+}
+
+int64_t mk_os_accept(int64_t h, uint64_t deadline) {
+    slot *s;
+    int64_t error = ws_acquire(h, LISTENER, &s);
+    if (error) return error;
+    error = cancelled();
+    uintptr_t fd = UINTPTR_MAX;
+    while (!error) {
+        fd = accept(s->raw, NULL, NULL);
+        if (fd != UINTPTR_MAX) break;
+        int code = WSAGetLastError();
+        if (code == 10004 || code == 10053) continue;
+        error = code == WS_WOULD_BLOCK ? ws_wait(s, s->raw, false, deadline) : ws_error(code);
+    }
+    ws_release(s);
+    if (error) return error;
+    error = ws_nonblocking(fd);
+    if (error) { close_socket(fd); return error; }
+    return save_handle(fd, STREAM);
+}
+
+/* Try before testing the deadline, so a past deadline still takes ready data.
+ * Each successful transfer describes just one (possibly short) send or recv. */
+static int64_t ws_io(int64_t h, const uint8_t *in, uint8_t *out, uint64_t cap,
+                     uint64_t start, uint64_t n, uint64_t deadline) {
+    if (start > cap || n > cap - start || n > INT_MAX || (n && !in && !out)) return -22;
+    slot *s;
+    int64_t rc = ws_acquire(h, STREAM, &s);
+    if (rc) return rc;
+    while (n && !rc) {
+        if ((rc = cancelled())) break;
+        rc = in ? send(s->raw, in + start, (int)n, 0) : recv(s->raw, out + start, (int)n, 0);
+        if (rc >= 0) {
+            if (in && !rc) rc = -32;
+            break;
+        }
+        int code = WSAGetLastError();
+        if (code == 10004) { rc = 0; continue; }
+        rc = code == WS_WOULD_BLOCK ? ws_wait(s, s->raw, in != NULL, deadline) : ws_error(code);
+    }
+    ws_release(s);
+    return rc;
+}
+
+int64_t mk_os_recv(int64_t h, uint8_t *out, uint64_t cap, uint64_t start, uint64_t n, uint64_t deadline) {
+    return ws_io(h, NULL, out, cap, start, n, deadline);
+}
+
+int64_t mk_os_send(int64_t h, const uint8_t *in, uint64_t cap, uint64_t start, uint64_t n, uint64_t deadline) {
+    return n ? ws_io(h, in, NULL, cap, start, n, deadline) : -22;
+}
+
+int64_t mk_os_shutdown(int64_t h, uint8_t how) {
+    if (how > 2) return -22;
+    slot *s;
+    int64_t result = ws_acquire(h, STREAM, &s);
+    if (result) return result;
+    if (shutdown(s->raw, how)) result = ws_error(WSAGetLastError());
+    ws_release(s);
+    return result;
+}
+
+int64_t mk_os_net_close(int64_t h) { return close_handle(h, STREAM | LISTENER); }

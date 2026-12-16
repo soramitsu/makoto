@@ -250,10 +250,9 @@ def prove_core(directory, programs):
 
 
 def prove_releases(directory, archive, entries, *, writers):
-    decoder = "DecodeWriter" if writers else "DecodeSource"
-    for module in (*core_link.DECODERS, decoder):
+    for module in core_link.release_modules(writers):
         if refine.compile_module(directory, module, source(module)):
-            raise ValueError(f"unexpected decoder proof output for {module}")
+            raise ValueError(f"unexpected release module output for {module}")
     results = core_link.release_theorems(writers)
     for name, title in results.items():
         raw = core_link.read_core(archive, entries, name)

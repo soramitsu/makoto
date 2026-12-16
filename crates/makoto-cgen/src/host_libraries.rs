@@ -283,6 +283,8 @@ pub struct HostLibraries {
     libraries: Vec<HostLibrary>,
     /// The inventoried units of the host runtime, by [`Unit::name`].
     runtime: BTreeMap<&'static str, UnitHeaders>,
+    /// Windows uses a single self-contained translation unit with an embedded SDK.
+    windows_headers: Option<Digest>,
 }
 
 fn unavailable(message: String) -> Diagnostics {
@@ -414,10 +416,13 @@ impl HostLibraries {
         Self::default()
     }
 
-    /// Digests of the embedded Apple arm64 runtime, available during source
+    /// Digests of the native embedded runtime, available during source
     /// verification without running native tools or reading installed libraries.
     /// The release recipe additionally binds the headers read on the build host.
     pub fn embedded_runtime_components() -> Vec<(&'static str, Digest)> {
+        if cfg!(windows) {
+            return crate::recipe::windows::services::components();
+        }
         Self { needs: HostNeeds::thread(), ..Self::default() }.runtime_components()
     }
 
@@ -449,7 +454,7 @@ impl HostLibraries {
             }
             libraries.insert(layout.name, entry);
         }
-        Ok(Self { needs, libraries: libraries.into_values().collect(), runtime: self.runtime.clone() })
+        Ok(Self { needs, libraries: libraries.into_values().collect(), runtime: self.runtime.clone(), windows_headers: self.windows_headers })
     }
 
     /// This measurement with the header inventory of every unit of the host runtime
@@ -458,6 +463,14 @@ impl HostLibraries {
     /// inventoried against their staged headers. A header that two units read with
     /// different bytes changed while the runtime was inventoried, and is an error.
     pub fn inventoried(&self, needs: HostNeeds, recipe: &crate::Recipe) -> Result<Self, Diagnostics> {
+        if recipe.target().is_windows() && needs.runtime() {
+            if needs != HostNeeds::thread() || self.needs != needs || !self.libraries.is_empty() {
+                return Err(diagnostic(BUILD, "Windows services exclude external TLS and crypto libraries"));
+            }
+            let mut measured = self.clone();
+            measured.windows_headers = Some(crate::recipe::windows::services::header_digest());
+            return Ok(measured);
+        }
         self.inventoried_by(needs, |units| crate::recipe::inventory_units(units, self, recipe))
     }
 
@@ -512,6 +525,9 @@ impl HostLibraries {
     /// needs include no external host operation, or when a unit has not been
     /// inventoried.
     pub fn runtime_headers(&self) -> Option<Digest> {
+        if self.needs == HostNeeds::thread() && self.windows_headers.is_some() {
+            return self.windows_headers;
+        }
         let units = reachable_units(self.needs);
         if units.is_empty() {
             return None;
@@ -533,6 +549,7 @@ impl HostLibraries {
     /// Whether a build within these needs can check every header it reads: the needs
     /// include no external host operation, or each of its units is inventoried.
     pub fn binds_runtime(&self) -> bool {
+        self.needs == HostNeeds::thread() && self.windows_headers.is_some() ||
         reachable_units(self.needs).iter().all(|unit| self.runtime.contains_key(unit.name))
     }
 
@@ -566,7 +583,7 @@ impl HostLibraries {
             .collect();
         let units = reachable_units(needs);
         let runtime = self.runtime.iter().filter(|(name, _)| units.iter().any(|unit| unit.name == **name)).map(|(name, headers)| (*name, headers.clone())).collect();
-        Some(Self { needs, libraries, runtime })
+        Some(Self { needs, libraries, runtime, windows_headers: self.windows_headers.filter(|_| needs.runtime()) })
     }
 
     /// The measured runtime inputs a build within these needs links, by component id in
@@ -579,6 +596,9 @@ impl HostLibraries {
     pub fn runtime_components(&self) -> Vec<(&'static str, Digest)> {
         if !self.needs.runtime {
             return Vec::new();
+        }
+        if self.windows_headers.is_some() && self.needs == HostNeeds::thread() {
+            return crate::recipe::windows::services::components();
         }
         let sources = |id: &str, files: &[(&str, &str)]| {
             let mut text = format!("makoto.runtime-component.v1\n{id}\n");
@@ -1005,7 +1025,11 @@ mod tests {
         let openssl = |libs: &HostLibraries| libs.runtime_components().into_iter().find(|(id, _)| *id == "openssl").unwrap();
         assert_ne!(openssl(&crypto), openssl(&tls), "libssl is linked with TLS only");
         assert_eq!(files.runtime_components(), HostLibraries::measure(FILES, &prefixes).unwrap().runtime_components());
-        assert_eq!(files.runtime_components(), HostLibraries::embedded_runtime_components());
+        if cfg!(windows) {
+            assert_eq!(HostLibraries::embedded_runtime_components(), crate::recipe::windows::services::components());
+        } else {
+            assert_eq!(files.runtime_components(), HostLibraries::embedded_runtime_components());
+        }
         fs::remove_dir_all(t).unwrap();
     }
 

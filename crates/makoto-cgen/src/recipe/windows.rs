@@ -1,5 +1,7 @@
 //! Windows recipes link checked COFF with the compiler-owned runtime and Kernel32 imports.
 
+pub(crate) mod services;
+
 use super::{
     diagnostic, linux, pe, run_output, Artifact, Stage, Target, ToolIdentities, ToolIdentity,
     BUILD, CLOSURE, ENV, IO,
@@ -224,6 +226,7 @@ impl HostTools {
 
 #[derive(Clone)]
 pub(super) struct WindowsRecipe {
+    pub(super) services: bool,
     platform: Platform,
     host: HostTools,
     compiler_libraries: BTreeSet<PathBuf>,
@@ -445,6 +448,7 @@ pub(super) fn measure(
         .into();
     let bytes = to_canonical(&identity).map_err(|_| error())?;
     let recipe = WindowsRecipe {
+        services: false,
         platform,
         host,
         compiler_libraries,
@@ -606,7 +610,8 @@ fn check_compile_inputs(report: &[u8], source: &str) -> Result<(), Diagnostics> 
         }
         // Native Clang can use Windows separators in its Make dependency report.
         let name = name.replace("\\\\", "/").replace('\\', "/");
-        if !HEADERS.iter().any(|(header, _)| *header == name) {
+        if !HEADERS.iter().any(|(header, _)| *header == name)
+            && !(source == "services.c" && services::service_header(&name)) {
             return Err(error());
         }
     }
@@ -642,9 +647,14 @@ pub(super) fn build(
             .map_err(|_| diagnostic(IO, "could not stage a Windows native input"))?;
     }
     let object = compile(recipe, path, "program", PROGRAM_FLAGS, true)?;
-    pe::inspect_object(&object, recipe.platform.machine)
-        .map_err(|message| diagnostic(CLOSURE, message))?;
-    let runtime_flags = if has_harness_entry(c_source) {
+    if recipe.services {
+        pe::inspect_services_object(&object, recipe.platform.machine)
+    } else {
+        pe::inspect_object(&object, recipe.platform.machine)
+    }.map_err(|message| diagnostic(CLOSURE, message))?;
+    let runtime_flags = if recipe.services {
+        &[services::RUNTIME_FLAG][..]
+    } else if has_harness_entry(c_source) {
         &[HARNESS_FLAG][..]
     } else {
         &[]
@@ -671,7 +681,13 @@ pub(super) fn build(
         ));
     }
     let mut linker = recipe.host.command(recipe.host.linker);
-    linker.arg(recipe.platform.link_machine).args(LINK_FLAGS);
+    linker.arg(recipe.platform.link_machine);
+    if recipe.services {
+        services::stage(recipe, path)?;
+        linker.args(services::link_flags());
+    } else {
+        linker.args(LINK_FLAGS);
+    }
     checked_run(
         recipe,
         &mut linker,
@@ -683,7 +699,11 @@ pub(super) fn build(
     let executable = path.join("program.exe");
     let bytes = fs::read(&executable)
         .map_err(|_| diagnostic(IO, "could not read the linked Windows executable"))?;
-    pe::inspect(&bytes, recipe.platform.machine).map_err(|message| diagnostic(CLOSURE, message))?;
+    if recipe.services {
+        pe::inspect_services(&bytes, recipe.platform.machine)
+    } else {
+        pe::inspect(&bytes, recipe.platform.machine)
+    }.map_err(|message| diagnostic(CLOSURE, message))?;
     let hash = digest(DigestKind::Artifact, &bytes);
     let destination = out_dir.join(format!("program-{}.exe", hash.to_hex()));
     if fs::rename(executable, &destination).is_err()

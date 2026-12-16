@@ -265,7 +265,7 @@ fn supplied_environment_does_not_import_process_cleanup() {
     assert!(code.contains("mk_test_os_env_get(") && code.contains("mk_test_vec_env_copy("));
     assert!(!code.contains("unsetenv("));
     let host = crate::emit_test_suite(&program, &cases).unwrap();
-    assert_eq!(host.contains("unsetenv("), !cfg!(target_os = "linux"));
+    assert_eq!(host.contains("unsetenv("), !cfg!(any(target_os = "linux", windows)));
 }
 
 #[test]
@@ -1312,18 +1312,33 @@ fn libraries_refuse_partial_effectful_and_heap_typed_exports() {
 }
 
 #[test]
-fn windows_targets_refuse_programs_that_need_the_host_runtime() {
+fn windows_targets_support_threads_and_console_programs() {
     let mut b = ProgramBuilder::new("threads");
     let mut f = FnBuilder::new("main", "main", Ty::Unit);
     f.uses(Effect::Thread);
     main_fn(&mut b, f, vec![]);
     let program = b.finish();
-    let error = crate::check_target(&program, crate::Target::X86_64Windows).expect_err("refused");
-    assert!(format!("{error:?}").contains(crate::C_NO_HOST_RUNTIME));
+    assert!(crate::check_target(&program, crate::Target::X86_64Windows).is_ok());
+    assert!(crate::check_target(&program, crate::Target::Arm64Windows).is_ok());
     assert!(crate::check_target(&program, crate::Target::Arm64AppleMacos).is_ok());
     assert!(crate::check_target(&program, crate::Target::Arm64LinuxMusl).is_ok());
     let plain = super::program("fn main() uses io { println(); }");
     assert!(crate::check_target(&plain, crate::Target::Arm64Windows).is_ok());
+}
+
+#[test]
+fn windows_services_refuse_unavailable_libraries_before_emission() {
+    for op in [HostOp::TlsClient, HostOp::ChachaSeal, HostOp::BlsSign] {
+        let mut b = ProgramBuilder::new("unsupported");
+        b.add_fn(intrinsic_func(Intrinsic::Host(op)));
+        main_fn(&mut b, FnBuilder::new("main", "main", Ty::Unit), vec![]);
+        let program = b.finish();
+        for target in [crate::Target::X86_64Windows, crate::Target::Arm64Windows] {
+            let error = crate::check_target(&program, target).expect_err("requires external library");
+            assert!(format!("{error:?}").contains(crate::C_NO_HOST_RUNTIME));
+        }
+        assert!(crate::check_target(&program, crate::Target::Arm64LinuxMusl).is_ok());
+    }
 }
 
 /// L10b's runtime sources: in this crate once the lanes are merged, else the directory named

@@ -2299,10 +2299,17 @@ loan rules). Layout, all trusted (ch. 00 §4):
   migrate between workers in 0.2. A listener accepts on each worker with
   `SO_REUSEPORT` where available.
 - **Recipes.** `cc-macos-arm64/2` (kqueue), `cc-linux-x86_64-musl/2` and
-  `cc-linux-arm64-musl/2` (epoll, static, mimalloc pinned by digest, D-185). Windows
-  recipes refuse programs with host effects or `thread` (`C0721`). The runtime import
+  `cc-linux-arm64-musl/2` (epoll, static, mimalloc pinned by digest, D-185). The Unix runtime import
   allowlists gain the socket, polling, `mmap`/`mprotect`, futex or `os_unfair_lock`, and
   `pthread` symbols the runtime uses. Nothing else is allowed.
+- **Windows services.** `cc-windows-arm64/2` and `cc-windows-x86_64/2` bind the
+  corresponding console recipe, the services compile and link flags, the embedded
+  headers, and the sources and import declarations of `windows-host-runtime/1`.
+  The PE inspector checks each named import against its DLL. The generated
+  object's additional references are limited to the host ABI. The runtime uses
+  non-migrating Windows threads and Winsock. The [Windows limits](../docs/windows-services.md)
+  apply. Requests for external TLS and cryptographic libraries fail with `C0721`.
+  Verification requires a matching native rebuild at S0.
 - **Performance rules.** No garbage collector and no reference counting except
   `Shared`. Monomorphised containers. Proved checks erased in release. `restrict` from
   loans. Bulk byte operations and recognised kernels (§7.3) apply to `Vec` and slice

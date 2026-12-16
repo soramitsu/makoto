@@ -93,11 +93,11 @@ pub(crate) fn release_recipe(verified: &VerifiedPackage<'_>, base: Recipe) -> Re
         return Ok(base);
     }
     makoto_cgen::check_target(verified.program(), base.target())?;
-    if base.target().is_windows() || needs != makoto_cgen::HostNeeds::thread()
+    if needs != makoto_cgen::HostNeeds::thread()
         || verified.package().manifest.runtime_config().is_none()
     {
         return Err(crate::prove::one(codes::NATIVE_UNAVAILABLE,
-            "services releases require a supported Unix target, a host or thread grant and no external TLS or cryptographic archives"));
+            "services releases require a supported native target, a host or thread grant and no external TLS or cryptographic archives"));
     }
     base.with_services_runtime(host_libraries(needs)?)
 }

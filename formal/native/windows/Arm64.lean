@@ -114,6 +114,8 @@ private def immediate (pc w bits rd rn : Nat) : Option (List Effect) := do
   none
 
 private def registerOp (w bits rd rn rm : Nat) : Option (List Effect) := do
+  if w &&& 0xfffffc00 == 0x5ac00800 then -- REV Wd, Wn
+    return ← write 32 rd (.reverse32 (← read 32 rn))
   if w &&& 0x7fe0ffe0 == 0x2a0003e0 then -- MOV (ORR from ZR)
     return ← write bits rd (← read bits rm)
   let a ← read bits rn

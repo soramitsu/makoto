@@ -11,7 +11,7 @@
 mod elf;
 mod linux;
 mod pe;
-mod windows;
+pub(crate) mod windows;
 
 use crate::host_libraries::{compiled_units, Unit, UnitHeaders};
 use makoto_base::{
@@ -35,6 +35,8 @@ pub const RECIPE_ID: &str = DEFAULT_TARGET.recipe_id();
 pub const SERVICES_RECIPE_ID: &str = match DEFAULT_TARGET {
     Target::Arm64LinuxMusl => "cc-linux-arm64-musl/2",
     Target::X86_64LinuxMusl => "cc-linux-x86_64-musl/2",
+    Target::Arm64Windows => "cc-windows-arm64/2",
+    Target::X86_64Windows => "cc-windows-x86_64/2",
     _ => "cc-macos-arm64/2",
 };
 pub const TARGET_NAME: &str = DEFAULT_TARGET.name();
@@ -219,7 +221,7 @@ pub(crate) const IO: &str = "C0711";
 pub(crate) const BUILD: &str = "C0712";
 /// C0713 — the linked import inventory is missing, malformed, or outside the runtime set.
 const CLOSURE: &str = "C0713";
-/// C0721 — host effects on a target without a host runtime: the Windows recipes (D-185).
+/// C0721 — host effects requiring an unavailable runtime component.
 /// The code `check_target` reports for a program; here for a host build.
 const NO_HOST_RUNTIME: &str = crate::C_NO_HOST_RUNTIME;
 
@@ -654,20 +656,25 @@ impl Recipe {
         match &self.platform {
             PlatformRecipe::Darwin(r) if r.runtime.is_some() => SERVICES_RECIPE_ID,
             PlatformRecipe::Linux(r, _) if r.runtime.is_some() => SERVICES_RECIPE_ID,
+            PlatformRecipe::Windows(r, _) if r.services => windows::services::id(self.target),
             _ => self.target.recipe_id(),
         }
     }
 
-    /// Extend the native Unix recipe with the measured toolchain
+    /// Extend the native recipe with the measured toolchain
     /// runtime. Its identity commits to all additional inputs and commands.
     /// Installed TLS and crypto libraries have no release recipe here.
     pub fn with_services_runtime(mut self, libraries: crate::HostLibraries) -> Result<Self, Diagnostics> {
+        if let PlatformRecipe::Windows(recipe, _) = &mut self.platform {
+            self.digest = windows::services::attach(recipe, self.digest, &libraries)?;
+            return Ok(self);
+        }
         if let PlatformRecipe::Linux(recipe, _) = &mut self.platform {
             self.digest = linux::attach_runtime(recipe, self.digest, libraries)?;
             return Ok(self);
         }
         let PlatformRecipe::Darwin(ref mut darwin) = self.platform else {
-            return Err(diagnostic(NO_HOST_RUNTIME, "the embedded services release recipe requires a supported Unix target"));
+            return Err(diagnostic(NO_HOST_RUNTIME, "the embedded services release recipe requires a supported native target"));
         };
         if darwin.runtime.is_some() || libraries.needs() != crate::HostNeeds::thread() || !libraries.libraries().is_empty() {
             return Err(diagnostic(BUILD, "the services release requires exactly the embedded runtime, without installed libraries"));
@@ -708,7 +715,7 @@ impl Recipe {
         match &self.platform {
             PlatformRecipe::Darwin(recipe) => Ok(recipe),
             PlatformRecipe::Linux(..) => Err(diagnostic(ENV, "checked builds using external host libraries require the macOS recipe")),
-            PlatformRecipe::Windows(..) => Err(diagnostic(NO_HOST_RUNTIME, "programs with host effects are refused on Windows recipes, which have no host runtime")),
+            PlatformRecipe::Windows(..) => Err(diagnostic(NO_HOST_RUNTIME, "Windows services cannot use the Darwin runtime")),
         }
     }
 }
@@ -1496,6 +1503,21 @@ fn build_host_unit(
     out_dir: &Path,
     sanitizer: Option<Sanitizer>,
 ) -> Result<Artifact, Diagnostics> {
+    if let PlatformRecipe::Windows(windows, tools) = &recipe.platform {
+        if sanitizer.is_some() || windows.services {
+            return Err(diagnostic(BUILD, "the Windows checked recipe requires an unextended recipe without sanitizers"));
+        }
+        let mut selected = windows.clone();
+        let needs = crate::HostNeeds::of_program(program);
+        if needs.runtime() {
+            if libraries.needs() != needs {
+                return Err(diagnostic(BUILD, "Windows services differ from the measured inputs"));
+            }
+            windows::services::attach(&mut selected, recipe.digest, libraries)?;
+        }
+        check_translation_unit(c)?;
+        return windows::build(c, &selected, tools, out_dir);
+    }
     if let PlatformRecipe::Linux(linux, tools) = &recipe.platform {
         if sanitizer.is_some() || linux.runtime.is_some() {
             return Err(diagnostic(BUILD, "the static Linux recipe cannot run a sanitizer build or reuse a release runtime"));

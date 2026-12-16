@@ -24,14 +24,14 @@ STATIC = {
     "entries": (*refine.MODEL, *refine.READ_MODEL, *refine.READ_CASES, "PairExecution",
                 "PairReads", "PairContract", "OctetContract"),
     "writes": (*write_schedules.MODEL, "WriteIndexed", *write_schedules.PROOF, "CoreWriter",
-               *core_link.DECODERS, "DecodeWriter"),
+               *core_link.release_modules(True)),
     "diagnostics": (*write_schedules.MODEL, "WriteIndexed", "DiagnosticGraph", "DiagnosticPrefix",
                     "DiagnosticGenerator", "WriteInstructions", "WriteCalls", "WriteSeek", "WritePlan",
                     "DiagnosticProof", "ControlRun", *refine.READ_MODEL, "RegisterUpdates", "ReadControl",
                     "OctetNonfatal", "PairBytes", "PairNormalEof", "PairNormalHandle", "PairNormalPipe",
                     "PairNonfatal", *pair_controls.PATCH, "PairFailures", "StackUpdates", "HandleCalls",
                     "PairCoverage", "CoreSource", "OctetSource", "PairSource", "WorkspaceSource",
-                    *core_link.DECODERS, "DecodeSource"),
+                    *core_link.release_modules(False)),
 }
 
 
