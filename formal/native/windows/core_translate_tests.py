@@ -20,7 +20,7 @@ def literal(n, ty="U8"):
 
 
 def function(name, types, body, modes=()):
-    return dict(name=dict(module="main", name=name), intrinsic=None, effects=["Io"], ret=BYTE,
+    return dict(name=dict(module="main", name=name), test=False, intrinsic=None, effects=["Io"], ret=BYTE,
                 locals=[dict(ty=t, ghost=False) for t in types],
                 params=[dict(local=i, mode=m) for i, m in enumerate(modes)],
                 body=[dict(kind=stmt) for stmt in body])
@@ -37,7 +37,7 @@ class TranslationTests(unittest.TestCase):
                 translate(raw(program))
 
     def test_read_switch_and_branch(self):
-        read = dict(name=dict(module="@builtin", name="read_byte"), intrinsic="ReadByte",
+        read = dict(name=dict(module="@builtin", name="read_byte"), test=False, intrinsic="ReadByte",
                     locals=[], params=[], body=None, effects=["Io"], ret=MAYBE)
         invoke = call(0, 0)
         eq = dict(lhs={"Copy": 1}, op="Eq", rhs=literal(255))
@@ -62,7 +62,10 @@ class TranslationTests(unittest.TestCase):
             self.assertNotEqual(translate(raw(program)), term)
         self.reject(program, [
             (program, "entry", 0), (program, "entry", -1), (read, "name", main["name"]),
-            (read, "intrinsic", "Println"), (read, "body", []), (read, "ret", BYTE),
+            (read, "intrinsic", "Println"), (read, "body", []), (read, "ret", BYTE), (read, "test", True),
+            (main, "test", True), (main, "test", 0), (main, "unknown", False),
+            (main["locals"][0], "unknown", False), (main["body"][0], "unknown", False),
+            (branch["then_block"][0], "unknown", False),
             (invoke, "unknown", 0), (add, "unexpected", 1),
             (invoke, "args", [{"Value": literal(0)}]), (invoke, "callee", {"Fn": 1}),
             (invoke, "ghost_args", [0]), (invoke, "dst", False), (invoke, "dst", 7),

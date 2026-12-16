@@ -16,6 +16,22 @@ RUNNERS = {"x86_64": "X64", "aarch64": "ARM64"}
 MANIFEST = "provenance.json"
 
 
+def add_arguments(parser):
+    parser.add_argument("--unsigned", action="store_true", help="explicitly trust a local export without attestation")
+    parser.add_argument("--run-id")
+    parser.add_argument("--attempt")
+    parser.add_argument("--commit")
+
+
+def check_arguments(parser, args):
+    supplied = [args.run_id, args.attempt, args.commit]
+    if args.inputs is None:
+        if args.unsigned or any(v is not None for v in supplied):
+            parser.error("checking producer identity requires --inputs")
+    elif (args.unsigned and any(v is not None for v in supplied)) or (not args.unsigned and not all(supplied)):
+        parser.error("supply --run-id, --attempt and --commit together, or use --unsigned alone")
+
+
 def identity(arch, run_id, attempt, commit):
     if (arch not in RUNNERS or not re.fullmatch("[0-9a-f]{40}", commit)
             or not all(re.fullmatch("[1-9][0-9]*", str(v)) for v in (run_id, attempt))):

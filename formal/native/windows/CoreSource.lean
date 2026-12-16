@@ -121,9 +121,7 @@ def execute (p : Program) : Nat → List Stmt → Frame → World → Option (Na
   | _+1, [], _, _ => none
   | fuel+1, s :: rest, f, w => do
     match s with
-    | .ret a =>
-      guard rest.isEmpty
-      return (← number f a, w)
+    | .ret a => return (← number f a, w)
     | .bind dst r =>
       execute p fuel rest (← put f dst (← rhs f w.heap r)) w
     | .check dst buf index =>
@@ -156,11 +154,58 @@ def evaluate (p : Program) (input : List (Fin 256)) (fuel := 128) : Option (Nat 
   let fn ← p.functions[p.entry]?.join
   execute p fuel fn.body (List.replicate fn.localCount none) ⟨input, [], 0⟩
 
+-- A return from a branch skips the outer continuation, including its reads.
+example : evaluate ⟨[some ⟨2, [.bind 0 (.binary .eq (.lit 0) (.lit 0)),
+    .branch (.copy 0) [.ret (.lit 7)] [], .read 1, .ret (.lit 8)]⟩], 0⟩ [] =
+    some (7, ⟨[], [], 0⟩) := by rfl
+
+-- Explicit EOF counts as one event. An exhausted tape blocks ReadFile.
+-- The PE must complete on precisely the Core event prefix, and it must
+-- not complete with *any* observation on a shorter tape.
+structure ExactPrefix (file : Option Image) (cfg : Scenario) (reads : Nat)
+    (goal : Observation) : Prop where
+  full : Checks file cfg goal
+  available : reads ≤ cfg.input.length
+  sufficient : Checks file {cfg with input := cfg.input.take reads} goal
+  necessary : ∀ k, k < reads → ∀ obs, ¬Checks file {cfg with input := cfg.input.take k} obs
+
+private theorem same_result {file : Option Image} {cfg : Scenario} {a b : Observation}
+    (first : Checks file cfg a) (second : Checks file cfg b) : a = b := by
+  obtain ⟨p, rfl, h, _⟩ := first
+  obtain ⟨q, eq, k, _⟩ := second
+  cases eq
+  exact unique h k
+
+theorem ExactPrefix.empty {file : Option Image} {goal : Observation}
+    (tail : List Input) (done : Checks file {} goal) :
+    ExactPrefix file {input := tail} 0 goal :=
+  ⟨done.append tail, Nat.zero_le _, done, fun _ h => False.elim (Nat.not_lt_zero _ h)⟩
+
+-- A different result on changing just the last event witnesses necessity.
+-- A shorter successful execution would extend to both tapes unchanged.
+theorem ExactPrefix.last {file : Option Image} {goal other : Observation}
+    (prior : List Input) (event changed : Input) (tail : List Input)
+    (done : Checks file {input := prior ++ [event]} goal)
+    (alternate : Checks file {input := prior ++ [changed]} other)
+    (different : goal ≠ other) :
+    ExactPrefix file {input := prior ++ event :: tail} (prior.length + 1) goal := by
+  constructor
+  · simpa only [List.append_assoc, List.cons_append, List.nil_append] using done.append tail
+  · simp
+  · simpa [List.take_append, List.take_of_length_le (Nat.le_succ prior.length)] using done
+  · intro k hk obs early
+    change Checks file {input := (prior ++ event :: tail).take k} obs at early
+    rw [List.take_append_of_le_length (Nat.le_of_lt_succ hk)] at early
+    have short := early.append (prior.drop k)
+    simp only [List.take_append_drop] at short
+    exact different ((same_result done (short.append [event])).trans
+      (same_result (short.append [changed]) alternate))
+
 -- This fragment has no output operation. Require a completed computation,
 -- the exact number of reads, the unread suffix and no outstanding scratch.
 def Agrees (p : Program) (file : Option Image) (input : List (Fin 256))
     (cfg : Scenario) (reads : Nat) : Prop :=
   ∃ status, evaluate p input = some (status, ⟨input.drop reads, [], reads⟩) ∧
-    Checks file cfg ⟨[], status, [], []⟩
+    ExactPrefix file cfg reads ⟨[], status, [], []⟩
 
 end Windows.Source

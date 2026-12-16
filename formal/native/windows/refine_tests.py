@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 import diagnostic_schedules
+import core_link
 import pair_controls
 import pair_sweep
 import receipt
@@ -366,12 +367,13 @@ class RefinementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             refine.prepare_toolchain(Path(tmp))
             for module in (*refine.MODEL, "RuntimeTests", "CoreSource", "CoreSourceTests",
-                           *refine.READ_MODEL, "ReadTests",
+                           *core_link.DECODERS, "DecodeSource", *refine.READ_MODEL, "ReadTests",
                            "WriteTrace", "WriteGraph", "WriteIndexed",
-                           *write_schedules.PROOF, "CoreWriter", "CoreWriterTests", "WriteTests", "DiagnosticPrefix", "DiagnosticGraph",
+                           *write_schedules.PROOF, "CoreWriter", "CoreWriterTests", "DecodeWriter", "WriteTests",
+                           "DiagnosticPrefix", "DiagnosticGraph",
                            "DiagnosticProof", "ControlRun", "ReadControl", "RegisterUpdates", "DiagnosticTests",
                            *pair_controls.PATCH, "PairFailures", "PairCoverage", "StackUpdates", "HandleCalls", "PatchTests"):
-                source = (refine.HERE / f"{module}.lean").read_text(encoding="utf-8")
+                source = write_schedules.source(module)
                 self.assertEqual(refine.compile_module(Path(tmp), module, source), [], module)
 
 

@@ -177,52 +177,70 @@ with status 1 and the specified live blocks. The proof gives the exact
 prefix sent to stderr.
 
 The [Core correspondence proofs](../formal/native/windows/README.md#correspondence-with-the-released-core)
-cover all ten programs on each target. The driver checks canonical
-`makotoc emit-core` bytes against each verified Ofuda. Lean evaluates the
-[byte and buffer fragment](../formal/native/windows/CoreSource.lean) on
-arbitrary finite inputs for `octet`, `pair` and `workspace`. For the other
+cover all ten programs on each target. The driver compares canonical
+`makotoc emit-core` bytes with each verified Ofuda. Each `*_release`
+theorem binds the complete [Lean serialization](../formal/native/windows/CoreBytes.lean)
+of a candidate JSON tree to those bytes. The
+[byte and buffer decoder](../formal/native/windows/DecodeSource.lean)
+and [writer decoder](../formal/native/windows/DecodeWriter.lean)
+independently project the executable declarations. Lean checks equality
+with the program evaluated by the corresponding `*_core` theorem.
+
+For every finite byte stream, the [byte and buffer evaluator](../formal/native/windows/CoreSource.lean)
+establishes the status, remaining input, read count and empty scratch heap.
+The PE result holds on the complete event stream and on the shortest
+sufficient prefix. This prefix contains one event for `octet`, two for
+`pair` and none for `workspace`. An explicit EOF counts as an event.
+No shorter prefix permits any completed PE observation. For the other
 seven programs the [writer evaluator](../formal/native/windows/CoreWriter.lean)
-derives the status and complete output. Each result is combined with the
-proof for the corresponding PE. The failure observations describe the
-linked runtime outside the normal Core assumptions.
+derives the status and complete output. The failure observations describe
+the linked runtime outside the normal Core assumptions.
 
 The local measurement used two frozen copies of `69633f3` and Windows
 Clang and LLD 20.1.8 at a temporary tool path. The ARM64 copy selected
 the ARM64 recipe on the x86-64 host. Both builds (`1d558694…ecca5029`
 and `bc513be1…b5c4b448`) passed fresh verification, locked reproduction
 and all three release mutations. All ten x86-64 images ran natively.
-The ARM64 images were cross-built. A second run with the same frozen
-compilers reproduced all 60 exported files byte for byte. The ten-fixture
-native ARM64 run and hosted attestation check await CI. The older
-seven-fixture hosted results above are separate.
+The ARM64 images were cross-built. Repeating the checks with the same
+frozen compilers and the ten packages from `58a27ef` reproduced all 60
+exported files byte for byte. The ten-fixture native ARM64 run and hosted
+attestation check await CI. The older seven-fixture hosted results above
+are separate.
 
-The local comparison checks 630 Lean source files per target, including
-68 entry modules, 298 stdout modules and 264 diagnostic modules. It
-regenerates the Lean terms from all ten archived Core files and checks
-the PE literals in 30 generated declarations against the release digests.
-The local run reused previously checked table parts only when the regenerated
-sources, imported definitions and Lean pin matched. Regenerating the stdout
-tables after the enumerator change reproduced all checked frames and edges.
+The [comparison](../formal/native/windows/compare_targets.py) checks
+648 Lean source files per target, including 68 entry modules, 309 stdout
+modules and 271 diagnostic modules. It reconstructs the generated proofs
+from each archived Core, the PE literals and the frame and successor
+witnesses. It checks response totals, proof ranges, control paths and all
+reported observations. With both exports supplied, the comparison rechecks
+the release records. Local controls changed each of the four identities
+for every package and target. All 80 substitutions were rejected.
+
 On both targets Lean rejected replacing the second allocation failure proof
 with the first in `PairAll.lean`. A separate negative check changed one
 integer literal in each Core entry. All 20 changes failed the original
 digest check. After recomputing the test digests, Lean rejected all 20
-changed programs against the original PE observations. CI builds the
-proofs from fresh directories.
+changed programs against the original PE observations.
 
-To reproduce, append `--proof-inputs target/windows-inputs` to the release
-gate command on each native Windows host. On the audit host build
+For the independent decoder check, change the first integer literal in
+the entry body of each of the ten candidate JSON trees. Keep the original
+byte literal and projected program. Lean rejected all ten serialization
+equalities and all ten executable-program equalities. These checks use the
+Core shared by both targets. CI builds the proofs from fresh directories.
+
+To reproduce, append `--proof-inputs target/windows-inputs/x86_64` to the release
+gate command on x86-64. Use `target/windows-inputs/aarch64` on ARM64. On the audit host build
 `cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit`,
 put the pinned Lean tools on PATH, then
-run `python3 -B formal/native/windows/refine.py x86_64 --unsigned --mutations --kamotsu target/debug/kamotsu --inputs target/windows-inputs --output target/windows-proofs/x86_64`
+run `python3 -B formal/native/windows/refine.py x86_64 --unsigned --mutations --kamotsu target/debug/kamotsu --inputs target/windows-inputs/x86_64 --output target/windows-proofs/x86_64`
 on a trusted local export. For the input sweep run
-`python3 -B formal/native/windows/pair_sweep.py x86_64 target/windows-inputs/pair.exe --core-runner target/debug/examples/windows_pair_audit --statuses target/windows-proofs/x86_64/pair.status --report target/windows-proofs/x86_64/results.json`.
+`python3 -B formal/native/windows/pair_sweep.py x86_64 target/windows-inputs/x86_64/pair.exe --core-runner target/debug/examples/windows_pair_audit --statuses target/windows-proofs/x86_64/pair.status --report target/windows-proofs/x86_64/results.json`.
 For the stdout and diagnostic tables run
-`python3 -B formal/native/windows/write_schedules.py x86_64 --inputs target/windows-inputs --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/writes`
+`python3 -B formal/native/windows/write_schedules.py x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/writes`
 and
-`python3 -B formal/native/windows/diagnostic_schedules.py x86_64 --inputs target/windows-inputs --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/diagnostics`.
-Repeat all four commands with the ARM64 inputs and `aarch64`.
-Run `python3 -B formal/native/windows/compare_targets.py target/windows-proofs`
+`python3 -B formal/native/windows/diagnostic_schedules.py x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/diagnostics`.
+Repeat all four commands replacing `x86_64` with `aarch64`.
+Run `python3 -B formal/native/windows/compare_targets.py target/windows-proofs --inputs target/windows-inputs --unsigned`
 to compare all ten Core identities and observations and check the archived
 sources, theorem inventories and release digests for both sets of tables.
 Compare the two complete status sequences with
@@ -232,9 +250,9 @@ checks an attested manifest on the trusted branch. The workflow archives
 all Lean sources and per-image digests.
 
 The kernel checks the bounded runs and `leanchecker` replays the resulting
-proofs. The source verifier, Core projections, fragment semantics, audit
-driver, ISA and OS models and Lean kernel remain trusted. The Ofuda stays
-at S0. The first open proof families are validating the projections against
+proofs. The source verifier, Lean encoder and decoders, fragment semantics,
+audit driver, ISA and OS models and Lean kernel remain trusted. The Ofuda stays
+at S0. The first open proof families are proving agreement with the
 full Core semantics, proving general compiler refinement and extending the
 ISA and import coverage beyond the ten linked programs. The CPU, loader
 and OS contracts still need independent qualification.

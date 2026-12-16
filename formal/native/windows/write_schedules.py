@@ -148,10 +148,10 @@ def replay_parts(directory, pool, module, links, render):
 
 
 def source(name):
-    return (refine.HERE / f"{name}.lean").read_text(encoding="utf-8")
+    return refine.module_path(name).read_text(encoding="utf-8")
 
 
-def check_mixed(directory, arch, name, binary, rows):
+def mixed_proof(arch, name, binary, rows):
     # Independently of table closure, replay a complete execution
     # with varying limits, a transient failure, a stall and recovery.
     title = f"{name}_mixed_writes"
@@ -166,12 +166,17 @@ theorem {title} : Checks program schedule ⟨writeOutput schedule [] 0 chunks, 0
 
 #print axioms {title}
 """
+    return title, code
+
+
+def check_mixed(directory, arch, name, binary, rows):
+    title, code = mixed_proof(arch, name, binary, rows)
     if refine.compile_module(directory, name.capitalize() + "Mixed", code) != [refine.axioms(title)]:
         raise ValueError(f"unexpected mixed write dependencies for {name}")
     return title
 
 
-def compile_generator(directory, inputs, arch):
+def generator_source(inputs, arch):
     main = "import WriteGenerator\n" + refine.PRELUDE
     arms = []
     for name, (binary, rows) in inputs.items():
@@ -182,7 +187,11 @@ def main (args : List String) : IO Unit := do
   let [name, emit] := args | throw (IO.userError "expected writer and mode")
   match name with
 """ + "\n".join(arms) + '\n  | _ => throw (IO.userError "unknown writer")\n'
-    return compile_tool(directory, MODEL, "WriterMain", main)
+    return main
+
+
+def compile_generator(directory, inputs, arch):
+    return compile_tool(directory, MODEL, "WriterMain", generator_source(inputs, arch))
 
 
 def compile_tool(directory, modules, entry, main):
@@ -242,6 +251,21 @@ def prove_core(directory, programs):
     return results
 
 
+def prove_releases(directory, archive, entries, *, writers):
+    decoder = "DecodeWriter" if writers else "DecodeSource"
+    for module in (*core_link.DECODERS, decoder):
+        if refine.compile_module(directory, module, source(module)):
+            raise ValueError(f"unexpected decoder proof output for {module}")
+    results = core_link.release_theorems(writers)
+    for name, title in results.items():
+        raw = core_link.read_core(archive, entries, name)
+        proof = core_link.release_proof(name, raw)
+        log = refine.compile_module(directory, name.capitalize() + "Release", proof)
+        if log != [refine.axioms(title)]:
+            raise ValueError(f"unexpected release proof dependencies for {name}")
+    return results
+
+
 def run(args, directory):
     raw_report = args.report.read_bytes()
     report = json.loads(raw_report)
@@ -271,21 +295,19 @@ def run(args, directory):
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         list(pool.map(mixed, inputs))
     core_theorems = prove_core(directory, programs)
+    releases = prove_releases(directory, args.report.parent, report["entries"], writers=True)
     return dict(architecture=args.arch, entries=entries, core_theorems=core_theorems,
+                release_theorems=releases,
                 report_sha256=hashlib.sha256(raw_report).hexdigest(),
                 source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                for p in sorted(directory.glob("*.lean"))})
 
 
-def prove_outputs(directory, entries):
-    for module in PROOF:
-        if refine.compile_module(directory, module, source(module)):
-            raise ValueError(f"unexpected proof output from {module}")
-    for name in CHUNKS:
-        title = f"{name}_writes"
-        full = f"{name}_successful_writes"
-        output = [b for chunk in entries[name]["chunks"] for b in chunk]
-        code = f"""import {name.capitalize()}Graph
+def output_proof(name, chunks):
+    title = f"{name}_writes"
+    full = f"{name}_successful_writes"
+    output = [b for chunk in chunks for b in chunk]
+    code = f"""import {name.capitalize()}Graph
 import WriteSuccess
 open Windows
 
@@ -301,6 +323,15 @@ theorem {full} (cfg : Scenario) (good : SuccessfulWrites cfg) :
 
 #print axioms {full}
 """
+    return title, full, code
+
+
+def prove_outputs(directory, entries):
+    for module in PROOF:
+        if refine.compile_module(directory, module, source(module)):
+            raise ValueError(f"unexpected proof output from {module}")
+    for name in CHUNKS:
+        title, full, code = output_proof(name, entries[name]["chunks"])
         expected = [refine.axioms(title), refine.axioms(full)]
         if refine.compile_module(directory, name.capitalize() + "Writes", code) != expected:
             raise ValueError(f"unexpected writer proof dependencies for {name}")

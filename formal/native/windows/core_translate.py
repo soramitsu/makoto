@@ -60,11 +60,26 @@ def function_table(raw):
     } and program.get("consts", []) == [] and program.get("types", []) == [], "program fields")
     fns, entry = program["fns"], program["entry"]
     require(isinstance(fns, list), "function table")
+    for fn in fns:
+        require(isinstance(fn, dict) and fn.keys() <= {
+            "name", "params", "locals", "effects", "ret", "intrinsic", "body",
+            "test", "span", "requires", "ensures", "decreases", "public"
+        }, "function fields")
+        require(type(fn["test"]) is bool, "test flag")
+        require(isinstance(fn["locals"], list) and isinstance(fn["params"], list), "declarations")
+        for local in fn["locals"]:
+            require(isinstance(local, dict) and local.keys() <= {"ty", "ghost", "mutable", "origin", "span"},
+                    "local fields")
     return fns, entry
 
 
+def statement_kind(node):
+    require(isinstance(node, dict) and node.keys() <= {"kind", "site", "span"}, "statement fields")
+    return one(node["kind"])
+
+
 def signature(fn):
-    require(isinstance(fn["locals"], list) and isinstance(fn["params"], list), "declarations")
+    require(fn["test"] is False, "test function")
     types = [local["ty"] for local in fn["locals"]]
     require(all(local["ghost"] is False for local in fn["locals"]), "ghost local")
     for i, param in enumerate(fn["params"]):
@@ -175,7 +190,7 @@ class Function:
         return f".call {dst} {target} {array(args)}"
 
     def statement(self, node):
-        tag, v = one(node["kind"])
+        tag, v = statement_kind(node)
         if tag == "Let":
             fields(v, "dst", "rv")
             dst = v["dst"]
