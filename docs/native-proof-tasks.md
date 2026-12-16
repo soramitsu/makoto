@@ -1349,6 +1349,18 @@ an omitted premise with an unsupported nested quantifier for 83 client,
 91 peer and 16 configuration obligations. A missing premise can be only
 one of several facts needed to prove an assertion.
 
+On Linux x86_64 the [operator probe](../libraries/studies/host-callers/operator/)
+replayed 5,217/5,217 obligations with the pinned BLS `initial_roster`
+specification. It matched 545 overlays in 525 scenarios. The probe
+executes the original test conditions at runtime. The full configuration
+trial still has 13 open operator assertions. To reproduce the probe
+against a fresh [configuration export](../libraries/studies/host-callers/README.md#reproduce-the-trials), run
+
+```sh
+python3 -B libraries/studies/host-callers/operator/check.py \
+    --kamotsu target/release/kamotsu "$work/iroha_config"
+```
+
 **Public examples.** The [specification diagnostic](../libraries/studies/host-callers/diagnostics/)
 found both forms missing on eight of 417 client functions and eight of
 439 peer functions, down from 14 in each. Three of 171 configuration

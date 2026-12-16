@@ -38,7 +38,7 @@ def check_inventory(source):
     for path in sorted(paths):
         digest.update(path.relative_to(source).as_posix().encode() + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
-    if digest.hexdigest() != "b080487b3dc02b53593a7d878c8d48c2d816f637dafd343b7b4e864828df6cb0":
+    if digest.hexdigest() != "8e4f32692fdd94a0b030526549045e539c7158eb546ea3bf46d29f5f06aa152f":
         raise ValueError("Review the operator probe source inventory")
 
 

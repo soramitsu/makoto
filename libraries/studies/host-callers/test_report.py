@@ -18,14 +18,14 @@ if __package__:
     from .diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
     from .diagnostics import arithmetic, controls, domain, field_hash, interface_cases, peer_bytes
     from .diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
-                                    open_inventory, regression_files)
+                                    compile_driver, open_inventory, regression_files)
 else:
     import report
     from diagnostics.blake3 import reference_bytes
     from diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
     from diagnostics import arithmetic, controls, domain, field_hash, interface_cases, peer_bytes
     from diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
-                                    open_inventory, regression_files)
+                                    compile_driver, open_inventory, regression_files)
 
 from libraries.studies import qualification
 
@@ -558,15 +558,15 @@ class TrialReport(unittest.TestCase):
             manifest = f'[package]\nname = "{package}"\n[library]\nmodules = ["{module}"]\n'
             if package == "iroha_p2p":
                 manifest += '[dependencies]\niroha_config = { path = "../iroha_config" }\n'
-            (folder / "Kamotsu.toml").write_text(manifest)
-        (self.root / "iroha_p2p/src/peer.mkt").write_text("fn run() {}\n")
+            (folder / "Kamotsu.toml").write_bytes(manifest.encode())
+        (self.root / "iroha_p2p/src/peer.mkt").write_bytes(b"fn run() {}\n")
         dep = self.root / "iroha_config"
-        (dep / "src/config.mkt").write_text("fn read() {}\n")
-        (dep / "src/config.spec.mkt").write_text("// spec\n")
-        (dep / "src/config.proof.mkt").write_text("// proof\n")
-        (dep / "Kotowari.toml").write_text("[policy]\n")
+        (dep / "src/config.mkt").write_bytes(b"fn read() {}\n")
+        (dep / "src/config.spec.mkt").write_bytes(b"// spec\n")
+        (dep / "src/config.proof.mkt").write_bytes(b"// proof\n")
+        (dep / "Kotowari.toml").write_bytes(b"[policy]\n")
         (dep / "proofs/config").mkdir(parents=True)
-        (dep / "proofs/config/read.proof").write_text("proof\n")
+        (dep / "proofs/config/read.proof").write_bytes(b"proof\n")
         self.data = dict(package="iroha_p2p", source_tree=TREE, profile="makoto-linear/4",
                          definition_admission_error=None, unadmitted_definitions=[],
                          total=2, replayed=1, open=1, translation_counts={"direct": 1},
@@ -799,6 +799,15 @@ class TrialReport(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "New open"):
             check_baseline({key: item | {"replayed": key == first} for key, item in rows.items()},
                            ["inventory"], baseline)
+
+    def test_blake3_driver_can_be_built_beside_the_exported_package(self):
+        (self.root / "blake3").mkdir()
+        (self.root / "target/release").mkdir(parents=True)
+        with patch("subprocess.run") as run:
+            driver = compile_driver(self.root, "blake3")
+        rustc = run.call_args.args[0]
+        self.assertEqual(rustc[rustc.index("-o") + 1], driver)
+        driver.touch(exist_ok=False)
 
     def test_rust_outputs_and_bundled_vectors_must_both_match(self):
         path = Path(__file__).parent / "diagnostics/blake3_vectors.txt"

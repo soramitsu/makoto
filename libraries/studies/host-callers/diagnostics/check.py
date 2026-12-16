@@ -24,7 +24,8 @@ def compile_driver(work, name="trial"):
                     "-p", "kamotsu", "-p", "makoto-core", "-p", "makoto-interp", "-p", "ofuda", "-p", "ukehi",
                     "--target-dir", target], cwd=WORKSPACE, check=True)
     lib = target / "release"
-    binary = work / name
+    # The work directory can already contain a package named after the driver.
+    binary = lib / name
     args = ["rustc", "--edition=2021", "-Dwarnings", "-L", f"dependency={lib / 'deps'}"]
     for crate in ("kamotsu", "makoto_core", "makoto_interp", "ofuda", "ukehi"):
         args.extend(["--extern", f"{crate}={lib / ('lib' + crate + '.rlib')}"])
