@@ -5460,19 +5460,48 @@ Run `python -B -m unittest discover -s formal/native/windows -p '*_tests.py'`
 on Windows to check the manifest policy and byte-exact proof archives.
 The native jobs run these tests before the release gate.
 
+At `1c204dc`, [x86-64](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153073358621)
+and [ARM64](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153073358408)
+each passed the native gate with 339/339 obligations across ten packages.
+All 20 executables passed separate verification and locked reproduction.
+The [x86-64 signer](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153078317097)
+and [ARM64 signer](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153078316821)
+attested the two manifests. Independent GitHub CLI verification bound each
+set of 30 files to attempt 1 of run `49693645285`, its architecture and
+the full revision `1c204dccb01c35913d878c4944319482d18acea9677c51f816400a0a7c466273`.
+The ten Core digests agreed across targets. The receipts identify compiler
+builds `3a3a3ae7…eab51920` and `480a47a6…163aa9c3` respectively.
+On disposable copies the manifest check rejected all 72 changes. On each
+target these covered the 30 files, the manifest itself, the architecture,
+the run, the attempt, a truncated revision and a changed final hex digit.
+The attestations authenticate the inputs to the machine proofs. They
+leave the packages unreviewed at S0.
+
 On Windows x86-64, frozen compiler `4b51a776…2c86104f` with Clang and LLD
 20.1.8 at a temporary path passed the ten-package gate. All 339 source
 obligations replayed, all ten locked rebuilds matched and the three
-release mutations failed. The local manifest test bound all 30 exported
-files to the full Git revision. This checks manifest creation only.
+release mutations failed. The ten executables were byte-identical to
+the attested x86-64 images. All 70 Windows audit tests passed with Lean
+4.30.0, including the PE loader, runtime controls and a two-file link
+through the bundled Windows C compiler.
 
 The [full interpreter audit](../formal/native/windows/README.md#full-interpreter-checks)
 checks all ten Core digests and their stream behavior. The 66,058 inputs
 through the last read include every one-byte and two-byte case. Another
 65,800 runs append two unread bytes after the last requested byte. The
-audit checks the exact read count, remaining input, status, both output
-streams and contract results. It preserves the original `pair.status`
-format. The `pair_sweep.py` command below runs the audit automatically
+audit checked the exact read count, remaining input, status, both output
+streams and contract results in all 131,858 local executions. It rejected
+substitutions of the Core digest, stdout and exit status for `transfer`
+and a different Core digest for `pair` before emitting any status bytes.
+Both compiled PE models matched all 65,793 bytes of the original
+`pair.status` sequence. This is a differential test of the interpreter.
+The hosted [x86-64](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153078415779)
+and [ARM64](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153078416126)
+entry proofs also passed. Their 68 archived modules per architecture
+reproduced the counts in the table above and both status sequences
+matched the local sweep.
+
+The `pair_sweep.py` command below runs the audit automatically
 with `--core-runner`. To run it alone use
 `target/debug/examples/windows_pair_audit --suite target/windows-proofs/x86_64/results.json > pair.status`.
 
@@ -5484,6 +5513,36 @@ witnesses. It checks response totals, proof ranges, control paths and all
 reported observations. With both exports supplied, the comparison rechecks
 the release records. Local controls changed each of the four identities
 for every package and target. All 80 substitutions were rejected.
+
+The hosted stdout proofs for [x86-64](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153084086668)
+and [ARM64](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153084086595)
+and diagnostic proofs for [x86-64](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153084086626)
+and [ARM64](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153084086641)
+passed. The [final comparison](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153116289699)
+and a separate comparison on Windows matched all ten Core identities
+and observations, seven writers and six diagnostic tables. Each comparison
+checked 1,296 Lean source files across the two targets. The hosted jobs
+ran Lean and `leanchecker`. Comparing the archives checks their contents
+and provenance without rerunning those proofs.
+
+To repeat the [signed comparison](../formal/native/windows/README.md#authenticate-a-hosted-run)
+while the artifacts are available, run the following from a checkout of
+`1c204dc` with an authenticated GitHub CLI.
+
+```sh
+set -eu
+run=49693645285
+revision=1c204dccb01c35913d878c4944319482d18acea9677c51f816400a0a7c466273
+out=$(mktemp -d)
+for arch in x86_64 aarch64; do
+  gh run download "$run" --repo soramitsu/makoto --name "windows-inputs-$arch-1" --dir "$out/inputs/$arch"
+  for part in "$arch" "$arch-writes" "$arch-diagnostics"; do
+    gh run download "$run" --repo soramitsu/makoto --name "windows-proofs-$part-1-attested" --dir "$out/proofs"
+  done
+done
+python3 -B formal/native/windows/compare_targets.py "$out/proofs" --inputs "$out/inputs" \
+  --run-id "$run" --attempt 1 --commit "$revision"
+```
 
 On both targets Lean rejected replacing the second allocation failure proof
 with the first in `PairAll.lean`. A separate negative check changed one
