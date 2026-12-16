@@ -2129,6 +2129,48 @@ implementation. For a speed comparison the [reconciliation driver](../crates/mak
 accepts `--require-faster`. The Linux x86-64 service workloads in chapter 09
 remain the performance criteria.
 
+### Echo contract review
+
+The linked [server](../examples/0.2/echo/src/main.spec.mkt) and
+[framer](../examples/0.2/net/src/lines.spec.mkt) now replay 233/233 source
+obligations under `makoto-linear/4`. A fresh Windows x86-64 build and
+verification passed without assumptions or axioms. The four tests and 14
+examples agreed with the native executable. A cold locked build reproduced
+the release. The loopback gate passed four single clients and two overlapping
+clients. The local compiler uses the same pinned LLVM 20.1.8 binaries at an
+alternate absolute path, which changes its recipe identity.
+
+The [mutation regression](../crates/kamotsu/tests/services_acceptance.rs)
+keeps the linked review digest fixed. Dropping a complete frame, refusing
+two-digit ports, resetting the capped sent count and returning zero without
+attempting a write each fail a postcondition in the corresponding function.
+All four also blocked release with K0201. Reusing the original Ofuda against
+any changed package failed the independent source-tree check with O0701.
+
+The [delivery proof](../formal/lean/audit/NativeProof/EchoDelivery.lean)
+covers arbitrary send replies and the exact output prefix of each write.
+The [connection proof](../formal/lean/audit/NativeProof/EchoRound.lean)
+tracks the shifted buffer and unused replies across finite receive rounds.
+It distinguishes EOF, read failure and local limits from stopped or pending
+writes. The [Core audit](../formal/lean/audit/NativeProof/echo_delivery.py)
+compares the observed program with the verified Ofuda, checks the send
+instructions and runs 1,021 schedules up to eight bytes plus six handler
+cases. Lean replayed 29 observed schedules up to three bytes.
+
+```text
+cargo test --locked --offline -p kamotsu --test services_acceptance -- echo_rejects_review_mutations echo_proves_and_runs_without_lean
+cargo build --release --locked -p kamotsu --example echo_core
+python -B formal/lean/audit/NativeProof/echo_delivery.py --package PACKAGE --observer OBSERVER --ofuda VERIFIED_OFUDA
+```
+
+Use the `target/release/examples/echo_core` executable for the host. For
+the additional Lean checks, build the audit modules, then run the last
+command from `formal/lean` with `lake env python3 -B audit/NativeProof/echo_delivery.py`,
+absolute input paths and `--lean`. The first open family is general
+correspondence of every compiled connection with the finite history model.
+The public progress record alone cannot establish that a host call ran.
+No progress or eventual delivery by the network is assumed.
+
 ### Echo on Apple ARM64
 
 Build `114865d6…38744c3` replayed 142/142 obligations under `makoto-linear/4`
@@ -5608,7 +5650,8 @@ $arch = "x86_64"
 cargo build --release --locked -p kamotsu -p makotoc
 cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
 cargo test --release --locked -p kamotsu --test reviews windows_review -- --include-ignored
-python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture $arch
+cargo build --release --locked -p kamotsu --example echo_core
+python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture $arch --observer target/release/examples/echo_core.exe
 python -B scripts/check-windows-release.py target/release/kamotsu.exe $arch --proof-inputs target/windows-inputs/$arch --pair-statuses target/$arch.status
 python -B formal/native/windows/native_io.py $arch --inputs target/windows-inputs/$arch
 python -B formal/native/windows/sdk_abi.py --architecture $arch
@@ -5616,7 +5659,7 @@ rustc --edition 2021 -O formal/native/windows/byte_order.rs -o target/byte_order
 ./target/byte_order.exe
 ```
 
-The extended gate on the frozen x86-64 console compiler replayed 339/339
+The earlier gate on the frozen x86-64 console compiler replayed 339/339
 obligations. Both engines passed all 45 declared cases across seven packages.
 The remaining three declare no test or example. Each package rejected a
 changed PE, target and witness and a release without review or an explicit
@@ -5626,14 +5669,23 @@ launches 65,793 processes per target. Compare the resulting bytes with
 `pair.status` from the corresponding Lean and interpreter run above. The
 workflow checks the native sequences separately from the signed exports.
 
-The [Windows services](windows-services.md) gate on x86-64 with LLVM 20.1.8
+The earlier [Windows services](windows-services.md) gate on x86-64 with LLVM 20.1.8
 replayed 8/8 obligations for `gate`, 11/11 for `files` and 142/142 for
 `echo`. Each executable ran, verified and reproduced from its lock. The
 local frozen compiler used an alternate absolute path to the same pinned
 LLVM binaries. A local build with that path has a different recipe digest.
-Review quorum tests use throwaway keys and copies of the seven public
-packages. The three private entry packages have no sealed public review
-subject. The original fixtures remain unreviewed.
+
+The revised console suite has 410 obligations and 53 native cases.
+`octet`, `pair` and `workspace` now expose [sealed contracts](../formal/native/windows/README.md)
+reached by their entry points. Their x86-64 PE bytes matched the earlier
+builds. The public recursive workspace contract covers visited bytes and
+preservation. Its general return formula remains open. The Lean entry proof
+and the eight-byte example give the actual status of 36. The revised
+services gate replayed 8/8 for `gate`, 16/16 for `files` and
+[233/233 for `echo`](#echo-contract-review). The file fixture seals its
+written-byte predicate. Each of the 13 packages now has a review subject.
+Run the [detached review gate](windows-services.md#verify-detached-specification-approvals)
+separately from the strict unreviewed PE audit.
 
 The [source](../formal/native/windows/SourceRefinement.lean) and
 [writer](../formal/native/windows/WriterRefinement.lean) proofs now give

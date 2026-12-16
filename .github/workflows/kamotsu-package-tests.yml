@@ -22,6 +22,7 @@ on:
       - 'scripts/check-services-libraries.py'
       - 'scripts/echo_clients.py'
       - 'scripts/check-windows-release.py'
+      - 'scripts/check-windows-reviews.py'
       - 'scripts/check-windows-services.py'
       - 'examples/**'
       - 'libraries/checkout.py'
@@ -196,6 +197,15 @@ jobs:
           lake env leanchecker Makoto.V2
           lake env leanchecker Makoto
           lake env lean -DwarningAsError=true audit/HostObservations.lean
+      - name: Check echo write schedules and complete connection histories
+        working-directory: formal/lean
+        run: |
+          export LEAN_PATH="$PWD"
+          for module in EchoTrace EchoHost EchoDelivery EchoRound; do
+            file="audit/NativeProof/$module"
+            lean -DwarningAsError=true -o "$file.olean" "$file.lean"
+            leanchecker "audit.NativeProof.$module"
+          done
       - name: Check the RS16 arithmetic model
         working-directory: libraries/studies/host-callers/rs16
         run: |
@@ -301,7 +311,8 @@ jobs:
         run: |
           sudo apt-get install -y python3-cryptography
           cargo build --release --locked -p kamotsu
-          /usr/bin/python3 -B scripts/check-services-linux.py
+          cargo build --release --locked -p kamotsu --example echo_core
+          /usr/bin/python3 -B scripts/check-services-linux.py --observer target/release/examples/echo_core
       - *pinned_libraries
       - name: Verify pinned libraries and compare checked native execution
         run: |
@@ -408,8 +419,11 @@ jobs:
         run: cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
       - name: Test Windows review policies with disposable keys
         run: cargo test --release --locked -p kamotsu --test reviews windows_review -- --include-ignored
+      - name: Reject all four echo contract regressions
+        run: cargo test --release --locked -p kamotsu --test services_acceptance -- --exact echo_rejects_review_mutations
+      - run: cargo build --release --locked -p kamotsu --example echo_core
       - name: Build, verify and reproduce Windows services releases
-        run: python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture ${{ matrix.arch }}
+        run: python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture ${{ matrix.arch }} --observer target/release/examples/echo_core.exe
       - run: cargo test --release --locked -p kamotsu --test generator --test test_coverage --test scalar_text_boundaries
       - name: Run the parallel-map package tests with native execution and coverage
         run: ./target/release/kamotsu.exe --package examples/parallel-map test --native --coverage

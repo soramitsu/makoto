@@ -15,23 +15,24 @@ const BUF: usize = 4096;
 /// a client that needs more rounds reconnects.
 const MAX_ROUNDS: u64 = 1000000;
 
-/// Sends `buf[0..k)` completely, or stops at the first error or stalled send. Returns the
-/// number of bytes sent.
-fn send_all(conn: i64, buf: &[u8], k: usize) -> usize
-    uses net
-    requires k <= buf.len()
-    ensures result <= k
+pub fn send_all(conn: i64, buf: &[u8], k: usize, progress: &mut SendProgress) -> usize
 {
     let mut sent: usize = 0;
     while sent < k
-        invariant sent <= k
+        invariant sent <= k && progress.acknowledged == sent
+        invariant progress.attempts <= sent
+        invariant sent == 0 ==> progress.last == 0
+        invariant sent > 0 ==> progress.attempts > 0 && progress.last > 0 && progress.last <= sent
         decreases k - sent
     {
         let n: i64 = os_send(conn, &buf, sent, k - sent, u64::MAX);
+        progress.attempts += 1;
+        progress.last = n;
         if n <= 0 {
-            break;
+            return sent;
         }
         sent = sent + (n as usize);
+        progress.acknowledged = sent;
     }
     sent
 }
@@ -86,7 +87,8 @@ fn serve_connection(conn: i64, stats: Shared<Mutex<Stats>>, served: Shared<Atomi
                 stop = true;
                 break;
             }
-            let s: usize = send_all(conn, &buf, k);
+            let mut progress = SendProgress { attempts: 0, acknowledged: 0, last: 0 };
+            let s: usize = send_all(conn, &buf, k, &mut progress);
             // A failed send can still have written a prefix of this frame.
             put = put + (s as u64);
             if s < k {

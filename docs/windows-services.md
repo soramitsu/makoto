@@ -47,8 +47,9 @@ on ARM64. Keep the same compiler executable for each complete sequence.
 ```powershell
 $arch = "x86_64"
 cargo build --release --locked -p kamotsu -p makotoc
+cargo build --release --locked -p kamotsu --example echo_core
 cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
-python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture $arch
+python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture $arch --observer target/release/examples/echo_core.exe
 ```
 
 The C ABI regression builds the client twice, compares PE bytes, checks
@@ -60,3 +61,24 @@ file. These are unreviewed S0 releases with source proof replay and a
 trusted native rebuild. The separate [entry proofs](../formal/native/windows/README.md)
 cover the ten console fixtures. They do not establish service implementation
 correctness.
+
+## Verify detached specification approvals
+
+The [review gate](../scripts/check-windows-reviews.py) checks ten console
+packages and three services packages in fresh directories. It requires
+operator-controlled verifier policies named `console.toml`, `gate.toml`,
+`files.toml` and `echo.toml`. Each must name trusted reviewers and allow
+the package's capabilities. Only `gate` and `echo` need partial functions.
+Follow the [review protocol](specification-review.md) to collect signatures.
+Store them under `<review digest hex>/<public key hex>.sig` in the reviews
+directory. Establish trust in the public keys independently of that directory.
+
+```powershell
+python -B scripts/check-windows-reviews.py --policies $env:MAKOTO_VERIFIER_POLICIES --reviews $env:MAKOTO_REVIEWS
+```
+
+Each build and verification must meet the review threshold for the regenerated
+subject, including the linked `lines` interface for `echo`. The gate compares
+the lock and every release file after a cold locked build. It also audits the
+`echo` send loop against its verified Core digest. It does not install keys,
+sign on behalf of the operator or alter the inputs to the machine audit.

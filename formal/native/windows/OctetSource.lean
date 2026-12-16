@@ -23,10 +23,15 @@ theorem octet_core (input : List (Fin 256)) :
       subst b
       cbv
     · have h : b.val + 1 < 256 := by omega
+      rw [Nat.mod_eq_of_lt h]
       cbv
       simp only [e, decide_false, Bool.false_eq_true, if_false]
-      cbv
-      rw [if_pos h, Nat.mod_eq_of_lt h]
-      cbv
+      -- The non-boundary branch performs a checked addition. Exhibit its
+      -- value before reducing the continuation and the unused call table.
+      apply Option.bind_eq_some_iff.mpr
+      refine ⟨Source.Value.num (b.val + 1), ?_, ?_⟩
+      · change (if b.val + 1 < 256 then some (Source.Value.num (b.val + 1)) else none) = _
+        exact if_pos h
+      · rfl
 
 #print axioms octet_core

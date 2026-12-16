@@ -21,6 +21,7 @@ GATE = ROOT / "crates/kamotsu/tests/fixtures/services_gate"
 TARGETS = {"aarch64": ("cc-windows-arm64/2", 0xAA64), "x86_64": ("cc-windows-x86_64/2", 0x8664)}
 PARTIAL = {"gate": ["main::draw", "main::main"], "files": [], "echo": ["main::main"]}
 RUNTIME = {"gate": (0, 128), "files": (1, 128), "echo": (2, 65536)}
+FIXTURES = {"gate": 8, "files": 16, "echo": 233}
 
 
 def pe_machine(image):
@@ -46,8 +47,21 @@ def prepare(tmp):
         header.replace('name = "gate"', 'name = "files"') + "[capabilities]\n" + grants
         + "\n[runtime]\nworkers = 1\ntask_stack_kib = 256\nmax_handles = 128\n", encoding="utf-8")
     (pkg / "Kotowari.toml").write_text(f"[capabilities]\nallow = {json.dumps(effects)}\n", encoding="utf-8")
-    source = (GATE / "files.mkt").read_text(encoding="utf-8").replace("fn main()", "fn files()")
-    (pkg / "src/main.mkt").write_text(source + """
+    source = (GATE / "files.mkt").read_text(encoding="utf-8")
+    assert source.count("fn main()") == 1 and source.count("b[1] == 37") == 1
+    source = source.replace("fn main()", "fn files()").replace("b[1] == 37", "expected(b[1])")
+    (pkg / "src/main.spec.mkt").write_text("""/// Accept only the byte written at offset zero.
+pub fn expected(byte: u8) -> bool
+    ensures result == (byte == 37);
+
+example expected(37) == true;
+example expected(7) != true;
+""", encoding="utf-8", newline="\n")
+    (pkg / "src/main.mkt").write_text("""pub fn expected(byte: u8) -> bool {
+    byte == 37
+}
+
+""" + source + """
 fn main() -> u8
     uses env, fs, time, io
 {
@@ -91,12 +105,12 @@ def execute(name, binary, env):
         assert start - 1000 <= int(millis) <= time.time_ns() // 1_000_000 + 1000, result
 
 
-def qualify(tool, arch, tmp, name, count):
+def qualify(tool, arch, tmp, name, count, observer=None):
     package = tmp / name
     env = {**os.environ, "PATH": str(tmp / "empty"), "ELAN_HOME": str(tmp / "absent"),
            "KAMOTSU_EVIDENCE_CACHE": "off", "KAMOTSU_JOBS": "2"}
 
-    def run(*args, refusal=None):
+    def run(*args, refusal=None, cases=None):
         result = subprocess.run([tool, "--message-format", "json", *args], env=env, cwd=package,
                                 input=b"", capture_output=True, timeout=600)
         detail = (name, args, result.returncode, (result.stdout + result.stderr)[-2000:])
@@ -104,9 +118,21 @@ def qualify(tool, arch, tmp, name, count):
         records = list(map(json.loads, result.stdout.splitlines()))
         if refusal:
             assert any(r.get("code") == refusal or refusal in r.get("notes", []) for r in records), detail
+        if cases:
+            for kind, count in cases.items():
+                rows = [r for r in records if r["kind"] == kind]
+                interpreted = [r["name"] for r in rows if r["mode"] == "interpreter"]
+                native = [r["name"] for r in rows if r["mode"] == "native" and r["skipped"] is False]
+                assert len(rows) == 2 * count and len(interpreted) == count and native == interpreted, detail
+                assert all(r["passed"] is True for r in rows), detail
         return {r["kind"]: r for r in records}
 
     recipe, machine = TARGETS[arch]
+    if name in ("files", "echo"):
+        review = run("review", "--write", "payload.json")["review"]
+        assert review["subject"]["interfaces"] and review["digest"] == digest(
+            "review", (package / "payload.json").read_bytes())
+        run("test", "--native", cases={"example": 2} if name == "files" else {"test": 4, "example": 14})
     run("build", "--release", refusal="O0915")
     assert not (package / "target/release").exists()
     baseline = None
@@ -144,6 +170,9 @@ def qualify(tool, arch, tmp, name, count):
         assert verdict["outcome"] == "accepted" and verdict["reviewed"] is False
         assert verdict["artifact"] == release["artifact"] == digest("artifact", image)
         assert verdict["ofuda"] == release["ofuda"] == digest("ofuda", raw)
+        if name == "echo" and observer and baseline is None:
+            subprocess.run([sys.executable, "-B", ROOT / "formal/lean/audit/NativeProof/echo_delivery.py",
+                            "--observer", observer, "--package", package, "--ofuda", cert], check=True)
         execute(name, binary, env)
 
         files = {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
@@ -170,6 +199,7 @@ def qualify(tool, arch, tmp, name, count):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu.exe")
+    parser.add_argument("--observer", type=Path, help="cargo-built echo_core example for the delivery audit")
     parser.add_argument("--architecture", choices=TARGETS, help="expected Windows compiler target")
     args = parser.parse_args()
     if not __debug__ or os.name != "nt":
@@ -182,5 +212,5 @@ if __name__ == "__main__":
         parser.error(f"unexpected kamotsu PE machine {machine:#06x}")
     with tempfile.TemporaryDirectory(prefix="makoto services ") as work:
         prepare(Path(work))
-        for name, goals in [("gate", 8), ("files", 11), ("echo", 142)]:
-            qualify(tool, arch, Path(work), name, goals)
+        for name, goals in FIXTURES.items():
+            qualify(tool, arch, Path(work), name, goals, args.observer)

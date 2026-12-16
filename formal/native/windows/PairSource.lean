@@ -15,6 +15,7 @@ private theorem pair_prefix (a b : ReadEvent) (tail : List Input)
     cases a.value 23 <;> rfl
   exact diagnostic (clean.symm.trans (congrArg Observation.err (same.trans failed)))
 
+set_option maxRecDepth 20000 in
 theorem pair_core (input : List (Fin 256)) :
     Source.Agrees pairSource program input (pairStream input) 2 := by
   match input with

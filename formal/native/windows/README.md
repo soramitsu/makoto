@@ -100,10 +100,23 @@ and stderr and the expected exit code for each process. It saves the
 two-byte inputs first, single bytes next and empty input last. Compare
 this file byte for byte with the corresponding `pair.status` from the
 Core and Lean model sweep. The gate also runs `kamotsu test --native` for
-all ten packages. The seven writers declare 45 tests and examples in
-total. Every one must run and agree with the interpreter. The three
-remaining packages have no declared tests or examples and are exercised
-through their PE entries.
+all ten packages. The seven writers declare 45 tests and examples.
+The three byte and buffer fixtures declare eight more. All 53 cases must
+run and agree with the interpreter.
+
+All ten packages have sealed public declarations. The [octet contract](fixtures/octet/src/main.spec.mkt)
+covers the wrap and EOF cases. The [pair contract](fixtures/pair/src/main.spec.mkt)
+covers both writes and the wrapping difference. The [workspace contract](fixtures/workspace/src/main.spec.mkt)
+specifies each visited prefix, preservation beyond it, the base result and
+the modular addition used during recursion. A concrete example checks the
+eight-byte visit and its return value of 36. The full entry result follows
+from [workspace_core](WorkspaceSource.lean). The public postconditions alone
+do not characterize the return value of every recursive visit.
+
+The [detached review tests](../../../crates/kamotsu/tests/reviews/windows.rs)
+use separate copies with a two-reviewer policy. The PE audit continues to
+use the strict verifier's unreviewed rehearsal records. Export fresh Ofuda
+and Core files after any contract edit, even when the PE bytes are unchanged.
 
 Run the [I/O checks](native_io.py) only on the trusted local export
 produced by this host. This command executes the binaries. It checks the

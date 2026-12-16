@@ -227,7 +227,7 @@ fn native_agrees_and_sanitizers_clean(name: &str) {
 /// `kamotsu test`. Keep the end-to-end release checks separate.
 #[test]
 fn amount_router_and_echo_run_their_tests_and_examples() {
-    for (name, min_tests, min_examples) in [("amount", 2, 16), ("router", 2, 4), ("echo", 3, 8)] {
+    for (name, min_tests, min_examples) in [("amount", 2, 16), ("router", 2, 4), ("echo", 4, 14)] {
         let pkg = kamotsu::load(&acceptance(name)).unwrap();
         let interp = makoto_interp::Interpreter::new(pkg.program()).unwrap();
         let tests = interp.run_tests(&mut std::io::sink()).unwrap();
@@ -1034,7 +1034,38 @@ fn echo_passes() {
 /// Check the complete package and its linked framer without starting a listener.
 #[test]
 fn echo_proves_and_runs_without_lean() {
-    proves_and_runs_without_lean("echo", 3, 8);
+    proves_and_runs_without_lean("echo", 4, 14);
+}
+
+/// All four implementation changes used to pass under the unchanged public
+/// specification. Check the regenerated postcondition, including the dependency.
+#[test]
+fn echo_rejects_review_mutations() {
+    let (_baseline, original) = acceptance_copy("echo", &["net"]);
+    let good = k(&original, &["check"]);
+    assert_eq!(good.code, 0, "{}", good.summary());
+    let review = good.record("check").unwrap()["review_digest"].as_str().unwrap();
+    let source = std::fs::read_to_string(original.join("src/main.mkt")).unwrap();
+    let start = source.find("    let mut sent: usize = 0;").unwrap();
+    let body = &source[start..start + source[start..].find("\n}").unwrap()];
+    for (file, from, to, item) in [
+        ("net/src/lines.mkt", "    let mut i: usize = 0;",
+         "    if limit > 0 && data.len() > 0 && data[0] == 120 { return 0; }\n    let mut i: usize = 0;",
+         "lines::frame"),
+        ("echo/src/echo.mkt", "    let mut v: u32 = 0;",
+         "    if digits.len() == 2 { return None; }\n    let mut v: u32 = 0;", "echo::parse_port"),
+        ("echo/src/echo.mkt", "if candidate <= r { candidate } else { r }",
+         "if candidate <= r { candidate } else { 0 }", "echo::record"),
+        ("echo/src/main.mkt", body, "    0", "main::send_all"),
+    ] {
+        let (directory, package) = acceptance_copy("echo", &["net"]);
+        edit(&directory.path().join(file), from, to);
+        let result = k(&package, &["check", "--expect-review", review]);
+        assert_eq!(result.code, 1, "{item}: {}", result.summary());
+        assert!(result.messages_of("K0201").iter().any(|message| {
+            message.contains(&format!("{item}#")) && message.contains(".postcondition.")
+        }), "{item}: {}", result.summary());
+    }
 }
 
 #[test]

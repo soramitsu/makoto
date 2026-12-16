@@ -10,16 +10,30 @@ fn qualification_requires_llvm() {
     );
 }
 
+fn fixture(name: &str) -> std::path::PathBuf {
+    let parent = if matches!(name, "octet" | "pair" | "workspace") {
+        "formal/native/windows/fixtures"
+    } else {
+        "examples"
+    };
+    common::repo().join(parent).join(name)
+}
+
 #[test]
-fn private_entry_fixtures_have_no_subject_to_sign() {
+fn input_and_scratch_contracts_are_sealed() {
     for name in ["octet", "workspace", "pair"] {
         let tmp = Dir::new(name);
-        copy_package(
-            &common::repo()
-                .join("formal/native/windows/fixtures")
-                .join(name),
-            tmp.path(),
-        );
+        copy_package(&fixture(name), tmp.path());
+        let pin = review(tmp.path());
+        let spec = tmp.path().join("src/main.spec.mkt");
+        let mut bytes = fs::read(&spec).unwrap();
+        bytes.extend_from_slice(b"\n// Changed review subject\n");
+        fs::write(&spec, bytes).unwrap();
+        refused(k(tmp.path(), &["review", "--expect-review", &pin]));
+
+        // A private entry alone still has no subject to sign.
+        fs::remove_file(spec).unwrap();
+        fs::write(tmp.path().join("src/main.mkt"), "fn main() {}\n").unwrap();
         let run = k(tmp.path(), &["review", "--write", "payload.json"]);
         assert!(run
             .summary()
@@ -41,6 +55,9 @@ fn executable_review_quorum() {
         ("codec", 52),
         ("fill", 54),
         ("ledger", 77),
+        ("octet", 11),
+        ("pair", 20),
+        ("workspace", 62),
     ] {
         qualify(name, count);
     }
@@ -51,7 +68,7 @@ fn qualify(name: &str, count: usize) {
     // cannot authorize the original package, even under this test verifier policy.
     let snapshot = Dir::new("review-snapshot");
     let source = snapshot.path();
-    copy_package(&common::repo().join("examples").join(name), source);
+    copy_package(&fixture(name), source);
     let policy = source.join("Kotowari.toml");
     if name == "transfer" {
         edit(

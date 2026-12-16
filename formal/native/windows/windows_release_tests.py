@@ -31,9 +31,9 @@ class WindowsReleaseTests(unittest.TestCase):
                 check([*interpreted, *native[:2], dict(native[2], **change), status])
         with self.assertRaises(ValueError):
             check([*interpreted[:2], *native[:2], status])
-        self.assertEqual(GATE["check_suite"]("workspace", json.dumps(status)), 0)
-        with self.assertRaises(ValueError):
-            GATE["check_suite"]("workspace", "")
+        for name in ("workspace", "octet", "pair"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                GATE["check_suite"](name, json.dumps(status))
 
     def test_sweep_launches_every_prefix_and_persists_observed_statuses_in_model_order(self):
         seen = []

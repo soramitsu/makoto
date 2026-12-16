@@ -6,6 +6,8 @@ import audit.NativeProof.SpliceSelection
 import audit.NativeProof.SpliceSource
 import audit.NativeProof.EchoTrace
 import audit.NativeProof.EchoHost
+import audit.NativeProof.EchoDelivery
+import audit.NativeProof.EchoRound
 import audit.NativeProof.EvidencePreparation
 import audit.NativeProof.ConstructorEquality
 import audit.NativeProof.RecordCases
@@ -880,6 +882,22 @@ run_cmd
   checkNativeProofAxioms `NativeProof.EchoTrace.counts_miss_reordering
   checkNativeProofAxioms `NativeProof.EchoTrace.Host.replay_prefix
   checkNativeProofAxioms `NativeProof.EchoTrace.Host.exact
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.correct
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.loop_iff_valid
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.Run.attempt_bound
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.waiting
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.terminates
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.drains
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.replay
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.frame_ready
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.replay_frame
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.stopped_rejected
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.exact_iff
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.Round.schedule
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.Round.ordered
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.Connection.ordered
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.Connection.segmentation
+  checkNativeProofAxioms `NativeProof.EchoTrace.Delivery.Connection.byte_bound
   checkNativeProofAxioms `NativeProof.SpliceSelection.conjuncts_sound
   checkNativeProofAxioms `NativeProof.SpliceSelection.selected_sound
   checkNativeProofAxioms `NativeProof.SpliceSelection.production_eq

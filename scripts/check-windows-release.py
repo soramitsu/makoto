@@ -19,11 +19,12 @@ sys.path.insert(0, str(ROOT))
 from formal.native.windows import receipt as audit
 
 WINDOWS = ROOT / "formal/native/windows/fixtures"
-EXTRA = {"octet": 1, "workspace": 9, "pair": 12}
+EXTRA = {"octet": 11, "workspace": 62, "pair": 20}
 FIXTURES = {"transfer": 28, "search": 53, "divrem": 42, "mask": 11,
             "codec": 52, "fill": 54, "ledger": 77, **EXTRA}
 TARGETS = {"x86_64": 0x8664, "aarch64": 0xAA64}
-SUITE_COUNTS = {"transfer": 6, "search": 8, "divrem": 9, "mask": 3, "codec": 8, "fill": 6, "ledger": 5}
+SUITE_COUNTS = {"transfer": 6, "search": 8, "divrem": 9, "mask": 3, "codec": 8, "fill": 6, "ledger": 5,
+                "octet": 2, "workspace": 4, "pair": 2}
 PAIR_SHA256 = "3939c501509adb7c121268d6fa0f5fe954397388d99b139f3fa12c2aa76df35e"
 
 
@@ -99,7 +100,7 @@ def sweep_pair(binary, package, path):
 def check_suite(name, raw):
     # A native test command can succeed while explicitly skipping individual cases.
     records = list(map(json.loads, raw.splitlines()))
-    expected = 0 if name in EXTRA else SUITE_COUNTS[name]
+    expected = SUITE_COUNTS[name]
     cases = [r for r in records if r["kind"] in ("test", "example")]
     interpreted = [(r["kind"], r["name"]) for r in cases if r["mode"] == "interpreter"]
     native = [(r["kind"], r["name"]) for r in cases if r["mode"] == "native"]

@@ -179,9 +179,14 @@ reordered and premature output. Run `cargo test --locked --offline -p kamotsu
 through EOF once the full server builds. In the [Lean trace model](../formal/lean/audit/NativeProof/EchoTrace.lean),
 `sent_prefix` holds after every event, `exact_echo` gives the complete ordered
 output at clean EOF and `segmentation` shows that chunk boundaries do not
-affect it. The proof in row 7 remains open. The current host contracts bound
-returned counts, and a source proof must still relate every connection's
-calls to its history.
+affect it. The [send loop](../formal/lean/audit/NativeProof/EchoDelivery.lean)
+checks each write window against the acknowledged offset. The
+[connection model](../formal/lean/audit/NativeProof/EchoRound.lean) proves
+the prefix and draining properties across finite receive rounds, including
+interrupted writes. The [Core audit](../formal/lean/audit/NativeProof/echo_delivery.py)
+matches the released send loop and exercises concrete receive schedules.
+Row 7 still needs a general proof relating every execution of the compiled
+handler and its host calls to the model.
 
 Gate-level tests, in addition to ch. 06 §4:
 
