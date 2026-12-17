@@ -1,4 +1,4 @@
-"""Run the scheduler's one-worker cancellation and directory-flush controls."""
+"""Run one-worker cancellation controls and inspect publication after process death."""
 
 import argparse
 from pathlib import Path
@@ -7,6 +7,32 @@ import tempfile
 
 from native_io import kernel32
 from sdk_abi import WINDOWS
+
+
+def expected_files(step):
+    # 8 is a failed file sync. 9 is a failed directory sync after link.
+    expected = {}
+    if step not in (6, 7):
+        expected["tmp"] = b"ma" if step == 0 else b"makoto"
+    if step in (4, 5, 6, 7, 9):
+        expected["live"] = b"makoto"
+    return expected
+
+
+def check_publication(executable, directory):
+    # Neither a graceful exit nor a delayed read in the original process
+    # can stand in for fresh opens by the parent after child termination.
+    for step in range(10):
+        root = directory / f"cut-{step}"
+        data = root / "d"
+        data.mkdir(parents=True)
+        result = subprocess.run([executable, str(step)], cwd=root, timeout=30)
+        if result.returncode != 20000 + step:
+            raise ValueError(f"publication cut {step} stopped with {result.returncode}")
+        expected = expected_files(step)
+        actual = {p.name: p.read_bytes() for p in data.iterdir()}
+        if actual != expected or (len(expected) == 2 and not (data / "live").samefile(data / "tmp")):
+            raise ValueError(f"unexpected publication at cut {step}: {actual}")
 
 
 def check(clang, arch):
@@ -26,7 +52,7 @@ def check(clang, arch):
         run(*cc, WINDOWS / "stack.S", "-o", "stack.obj")
         run(*cc, Path(__file__).resolve().with_suffix(".c"), "-o", "scheduler.obj")
         probe = directory / "probe.def"
-        probe.write_text("LIBRARY KERNEL32.dll\nEXPORTS\n    CreatePipe\n    GetThreadIOPendingFlag\n",
+        probe.write_text("LIBRARY KERNEL32.dll\nEXPORTS\n    CreateNamedPipeW\n    ConnectNamedPipe\n    TerminateProcess\n",
                          encoding="ascii")
         libraries = []
         for name in ("kernel32", "services", "shell32", "advapi32", "ws2_32", "bcrypt", "probe"):
@@ -37,7 +63,9 @@ def check(clang, arch):
             "/nodefaultlib", "/WX", "/out:scheduler.exe", "runtime.obj", "stack.obj",
             "scheduler.obj", *libraries)
         run(directory / "scheduler.exe")
-    print(f"{arch} Windows scheduler passed two blocked reads, two DNS races and directory flush controls")
+        check_publication(directory / "scheduler.exe", directory)
+    print(f"{arch} Windows scheduler passed six transfer races, two DNS races and directory flush controls")
+    print("NTFS publication passed eight abrupt termination points and two flush failures")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
-/* Synchronous Win32 file handles. Do not follow a final reparse point.
+/* Regular files use overlapped transfers with one request per slot.
+ * Do not follow a final reparse point.
  * A protected DACL grants the calling user alone access to new objects. */
 typedef struct { DWORD size; void *descriptor; int inherit; } security_attributes;
 typedef struct { uint8_t revision, reserved; uint16_t size, count, pad; } acl;
@@ -6,6 +7,11 @@ typedef struct {
     DWORD attributes, times[6], volume, size_hi, size_lo, links, index_hi, index_lo;
 } file_info;
 typedef struct { uint64_t created, accessed, modified, changed; DWORD attributes; } basic_info;
+typedef struct {
+    uintptr_t internal, high;
+    DWORD offset, offset_high;
+    HANDLE event;
+} file_overlapped;
 WIN HANDLE GetCurrentProcess(void);
 WIN int OpenProcessToken(HANDLE, DWORD, HANDLE *);
 WIN int GetTokenInformation(HANDLE, int, void *, DWORD, DWORD *);
@@ -21,7 +27,8 @@ WIN int GetAce(acl *, DWORD, void **);
 WIN HANDLE CreateFileW(const WCHAR *, DWORD, DWORD, security_attributes *, DWORD, DWORD, HANDLE);
 WIN int ReadFile(HANDLE, void *, DWORD, DWORD *, void *);
 WIN int WriteFile(HANDLE, const void *, DWORD, DWORD *, void *);
-WIN int SetFilePointerEx(HANDLE, int64_t, int64_t *, DWORD);
+WIN int CancelIoEx(HANDLE, file_overlapped *);
+WIN int GetOverlappedResult(HANDLE, file_overlapped *, DWORD *, int);
 WIN int FlushFileBuffers(HANDLE);
 WIN int GetFileInformationByHandle(HANDLE, file_info *);
 WIN int GetFileInformationByHandleEx(HANDLE, int, void *, DWORD);
@@ -66,8 +73,8 @@ static bool private_file(HANDLE h, void *user) {
     LocalFree(descriptor);
     return ok;
 }
-static int64_t file_error(void) {
-    switch (GetLastError()) {
+static int64_t file_status(DWORD error) {
+    switch (error) {
         case 2: case 3: return -2;
         case 5: return -13;
         case 19: return -30; // ERROR_WRITE_PROTECT
@@ -78,6 +85,7 @@ static int64_t file_error(void) {
         default: return -5;
     }
 }
+static int64_t file_error(void) { return file_status(GetLastError()); }
 static WCHAR *path_arg(const uint8_t *bytes, uint64_t cap, uint64_t n) {
     if (!n || n > cap || n > 32767 * 4) return NULL;
     // A service path names a file on a local drive. Reject device paths
@@ -109,6 +117,10 @@ static int64_t open_path(const WCHAR *path, uint8_t mode, bool temporary) {
     DWORD disposition = mode == 3 ? 4 : create ? 1 : 3;
     DWORD flags = 0x00200000; // FILE_FLAG_OPEN_REPARSE_POINT
     if (mode == 2) flags |= 0x02000000; // FILE_FLAG_BACKUP_SEMANTICS
+    if (mode != 2 && mode != 3) flags |= 0x40000000; // FILE_FLAG_OVERLAPPED
+    // Preserve arbitrary byte windows. NTFS requests write-through for new
+    // persistent files without imposing FILE_FLAG_NO_BUFFERING alignment.
+    if (!temporary && (mode == 1 || mode == 5)) flags |= 0x80000000;
     if (temporary) flags |= 0x04000000; // FILE_FLAG_DELETE_ON_CLOSE
     if (cancelled()) return -125;
     HANDLE h = CreateFileW(path, rights, mode == 3 || temporary ? 0 : 7,
@@ -221,6 +233,31 @@ static int64_t begin_io(int64_t id, unsigned kind, slot **out) {
     leave_worker();
     return begin_disk() ? 0 : end_io(s, -125);
 }
+// An event set just before submission stays set. Unlike a single call to
+// CancelSynchronousIo, this wait covers the gap between checking the task
+// and Windows accepting the request. Only the issuing task owns the event.
+static int64_t finish_transfer(HANDLE h, file_overlapped *op, DWORD error, bool reading) {
+    if (error == 997) { // ERROR_IO_PENDING
+        task *t = current();
+        if (t) {
+            HANDLE events[] = {op->event, t->cancel};
+            if (WaitForMultipleObjects(2, events, 0, UINT32_MAX) != 0)
+                (void)CancelIoEx(h, op);
+        }
+        // The cancellation request may lose to a successful transfer.
+        // Always drain before dropping the slot, stack record or buffer.
+        if (WaitForSingleObject(op->event, UINT32_MAX) != 0) exit(1);
+        error = 0;
+    }
+    if (!error) {
+        DWORD done;
+        if (GetOverlappedResult(h, op, &done, 0)) return done;
+        error = GetLastError();
+        if (error == 996) exit(1); // ERROR_IO_INCOMPLETE violates event completion
+    }
+    if (reading && error == 38) return 0; // ERROR_HANDLE_EOF
+    return file_status(error);
+}
 static int64_t file_transfer(int64_t id, uint8_t *out, const uint8_t *in,
                              uint64_t cap, uint64_t start, uint64_t n, int64_t pos) {
     if (start > cap || n > cap - start) return -22;
@@ -229,18 +266,25 @@ static int64_t file_transfer(int64_t id, uint8_t *out, const uint8_t *in,
     int64_t err = begin_io(id, REGULAR, &s);
     if (err || !n) return err ? err : end_io(s, 0);
     HANDLE h = (HANDLE)s->raw;
-    DWORD amount = n > INT_MAX ? INT_MAX : (DWORD)n, done = 0;
-    int64_t previous = 0;
-    if (pos >= 0 && (!SetFilePointerEx(h, 0, &previous, 1) ||
-                     !SetFilePointerEx(h, pos, NULL, 0))) return end_io(s, file_error());
-    int64_t result = -125;
-    if (!cancelled()) {
-        int success = in ? WriteFile(h, in + start, amount, &done, NULL)
-                         : ReadFile(h, out + start, amount, &done, NULL);
-        result = success ? (int64_t)done : file_error();
+    DWORD amount = n > INT_MAX ? INT_MAX : (DWORD)n;
+    uint64_t offset = pos < 0 ? s->cursor : (uint64_t)pos;
+    if (offset > INT64_MAX - (uint64_t)amount) return end_io(s, -22);
+    file_overlapped op = {0, 0, (DWORD)offset, (DWORD)(offset >> 32),
+                          CreateEventW(NULL, 1, 0, NULL)};
+    if (!op.event) return end_io(s, file_error());
+    if (cancelled()) {
+        CloseHandle(op.event);
+        return end_io(s, -125);
     }
+    int success = in ? WriteFile(h, in + start, amount, NULL, &op)
+                     : ReadFile(h, out + start, amount, NULL, &op);
+    DWORD error = success ? 0 : GetLastError();
+    // End synchronous cancellation coverage as soon as submission returns.
     end_disk();
-    if (pos >= 0 && !SetFilePointerEx(h, previous, NULL, 0)) result = -5;
+    int64_t result = finish_transfer(h, &op, error, !in);
+    CloseHandle(op.event);
+    if (result > amount) exit(1);
+    if (pos < 0 && result > 0) s->cursor += (uint64_t)result;
     return release_io(s, result);
 }
 int64_t mk_os_read(int64_t id, uint8_t *p, uint64_t cap, uint64_t at, uint64_t n) {
@@ -258,6 +302,7 @@ int64_t mk_os_sync(int64_t id) {
     slot *s;
     int64_t err = begin_io(id, REGULAR | DIRECTORY, &s);
     if (err) return err;
+    if (cancelled()) return end_io(s, -125);
     return end_io(s, FlushFileBuffers((HANDLE)s->raw) ? 0 : file_error());
 }
 static void stamp(uint64_t ticks, uint64_t *words) {

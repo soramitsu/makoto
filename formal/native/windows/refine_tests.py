@@ -422,8 +422,17 @@ class RefinementTests(unittest.TestCase):
                       "Windows.Writer.RefinesEntry.same_success")
             inventory = "import SourceRefinement\nimport WriterRefinement\n"
             inventory += "".join(f"#print axioms {name}\n" for name in checks)
+            validations = ("Windows.CoreBytes.encode_injective", "Windows.CoreBytes.Projected.unique",
+                           "Windows.Source.validate", "Windows.Writer.validate",
+                           "Windows.Writer.checkTranslation_sound",
+                           "Windows.Source.validatePrefixes", "Windows.Source.checkTranslation_sound",
+                           "Windows.Source.Validated.same_reads",
+                           "Windows.Source.Validated.same_prefixes", "Windows.Writer.Validated.same_success",
+                           "Windows.Writer.Validated.same_schedules")
+            inventory += "".join(f"#print axioms {name}\n" for name in validations)
             self.assertEqual(refine.compile_module(Path(tmp), "CoreEffects", inventory),
-                             [f"'{name}' depends on axioms: [propext, Quot.sound]" for name in checks])
+                             [f"'{name}' depends on axioms: [propext, Quot.sound]" for name in checks] +
+                             [refine.axioms(name) for name in validations])
 
 
 if __name__ == "__main__":

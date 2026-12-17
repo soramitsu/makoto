@@ -70,11 +70,24 @@ theorem active_iff (role : Role) (history : List Reply) :
     | zero => simp [run, ok]
     | succ n ih => simpa [List.replicate_succ, run] using ih
 
-theorem stop_after_wait (role : Role) (n : Nat) (rest : List Reply) :
-    run role (List.replicate n (.wait true) ++ .wait false :: rest) = .closed := by
+theorem ready_prefix (role : Role) (n : Nat) (rest : List Reply) :
+    run role (List.replicate n (.wait true) ++ rest) = run role rest := by
   induction n with
   | zero => rfl
   | succ n ih => simpa [List.replicate_succ, run] using ih
+
+theorem stop_after_wait (role : Role) (n : Nat) (rest : List Reply) :
+    run role (List.replicate n (.wait true) ++ .wait false :: rest) = .closed := by
+  simp [ready_prefix, run]
+
+theorem stop_after_error (role : Role) (n : Nat) (rest : List Reply) :
+    run role (List.replicate n (.wait true) ++ .error :: rest) = .closed := by
+  simp [ready_prefix, run]
+
+theorem terminal (role : Role) (n : Nat) (f : Facts) (rest : List Reply) :
+    run role (List.replicate n (.wait true) ++ .finished f :: rest) =
+      (if admit role f then .active else .closed) := by
+  rw [ready_prefix, run]
 
 theorem require_client_certificate (f : Facts) (required : f.clientAuth = true)
     (ok : admit .server f = true) : f.peer = true ∧ f.valid = true := by

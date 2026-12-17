@@ -2,6 +2,17 @@ import SourceRefinement
 
 namespace Windows.Source.Tests
 
+-- No choice of serialization depth or witness tree can turn these exact
+-- bytes ({"entry":0,"fns":[]}) into an executable entry.
+example (pe : Option Image) (feed : List (Fin 256) → Scenario) (reads : Nat) :
+    ¬Validated (20,0x7d5d5b3a22736e66222c303a227972746e65227b) pe feed reads := by
+  intro valid
+  obtain ⟨_, _, _, encoded, decoded⟩ := valid.admitted
+  have canonical : CoreBytes.encode 3 (.obj [("entry", .nat 0), ("fns", .arr [])]) =
+      some (20,0x7d5d5b3a22736e66222c303a227972746e65227b) := by decide +kernel
+  cases CoreBytes.encode_injective canonical encoded
+  contradiction
+
 private def single (body : List Stmt) : Program := ⟨[some ⟨1, body⟩], 0⟩
 
 private def binary (op : Op) (a b : Nat) : Program :=

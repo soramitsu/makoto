@@ -1,4 +1,5 @@
-import CoreWriter
+import CoreBytes
+import DecodeWriter
 import CoreRefinement
 
 namespace Windows.Writer
@@ -190,5 +191,100 @@ theorem RefinesEntry.observed_bytes {p : Program} {file : Option Image}
   obtain ⟨emitted, h, chunks⟩ := writeOutput_chunks cfg [] 0 rows
   rw [h, List.nil_append]
   exact ⟨ran, chunks, chunks.sublist, rfl, rfl⟩
+
+-- No selected JSON witness or projected term is trusted by this
+-- interface. It quantifies over all terminating runs of the Core evaluator.
+structure Validated (raw : CoreBytes.Bytes) (file : Option Image)
+    (rows : List (List Nat)) : Prop where
+  admitted : ∃ p, CoreBytes.Projected raw decode p
+  correct : ∀ p, CoreBytes.Projected raw decode p → RefinesEntry p file rows
+  traces : ∀ cfg obs, Checks file cfg obs ↔
+    ∃ p status, CoreBytes.Projected raw decode p ∧ Returns p rows.flatten status ∧
+      obs = ⟨writeOutput cfg [] 0 rows,status,[],[]⟩
+
+theorem validate {raw : CoreBytes.Bytes} {file : Option Image} {rows : List (List Nat)}
+    {depth : Nat}
+    (release : ∃ j p, CoreBytes.encode depth j = some raw ∧ decode j = some p ∧
+      RefinesEntry p file rows) : Validated raw file rows := by
+  obtain ⟨j,p,encoded,decoded,entry⟩ := release
+  have model : CoreBytes.Projected raw decode p := ⟨depth,j,encoded,decoded⟩
+  refine ⟨⟨p,model⟩, ?_, ?_⟩
+  · intro q h
+    cases model.unique h
+    exact entry
+  · intro cfg obs
+    rw [entry.schedules]
+    constructor
+    · rintro ⟨status,done,e⟩
+      exact ⟨p,status,model,done,e⟩
+    · rintro ⟨q,status,h,done,e⟩
+      cases model.unique h
+      exact ⟨status,done,e⟩
+
+-- A translation validator for any zero-exit writer in the fragment.
+-- The tree, write boundaries and graph are untrusted witness data. Every
+-- check is executable, including the closure check over machine frames.
+def checkTranslation (raw : CoreBytes.Bytes) (file : Option Image) (depth : Nat)
+    (tree : NativeProof.CoreJson.J) (rows : List (List Nat)) (frames : List WriteFrame) : Bool :=
+  decide (CoreBytes.encode depth tree = some raw) &&
+  decide ((decode tree).bind (fun p => evaluate p) = some (rows.flatten, 0)) &&
+  graphOk file rows frames
+
+theorem checkTranslation_sound {raw : CoreBytes.Bytes} {file : Option Image} {depth : Nat}
+    {tree : NativeProof.CoreJson.J} {rows : List (List Nat)} {frames : List WriteFrame}
+    (ok : checkTranslation raw file depth tree rows frames = true) : Validated raw file rows := by
+  simp only [checkTranslation, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨encoded, result⟩, graph⟩ := ok
+  obtain ⟨p, decoded, run⟩ := Option.bind_eq_some_iff.mp result
+  have entry : Agrees p file rows :=
+    ⟨0, run, writes_of_graph graph, successful_writes_of_graph graph⟩
+  exact validate (depth := depth) ⟨tree, p, encoded, decoded, entry.refinement⟩
+
+-- Successful writes allow different chunk lengths and schedules.
+theorem Validated.same_success {raw : CoreBytes.Bytes} {left right : Option Image}
+    {xs ys : List (List Nat)} (a : Validated raw left xs) (b : Validated raw right ys)
+    {cfg cfg' : Scenario} (ok : SuccessfulWrites cfg) (ok' : SuccessfulWrites cfg')
+    (obs : Observation) : Checks left cfg obs ↔ Checks right cfg' obs := by
+  obtain ⟨p, admitted⟩ := a.admitted
+  obtain ⟨status, run, _, yes⟩ := (a.correct p admitted).checked
+  have done := (b.correct p admitted).success cfg' ok' xs.flatten status
+  have rightDone := done.mp ⟨512,run⟩
+  constructor
+  · intro h
+    rw [h.unique (yes cfg ok)]
+    exact rightDone
+  · intro h
+    rw [h.unique rightDone]
+    exact yes cfg ok
+
+private theorem rows_eq {xs ys : List (List Nat)} (flat : xs.flatten = ys.flatten)
+    (sizes : xs.map List.length = ys.map List.length) : xs = ys := by
+  induction xs generalizing ys with
+  | nil => cases ys <;> simp_all
+  | cons x xs ih =>
+    cases ys with
+    | nil => contradiction
+    | cons y ys =>
+      simp only [List.map_cons, List.cons.injEq] at sizes
+      simp only [List.flatten_cons] at flat
+      have first := congrArg (List.take x.length) flat
+      rw [List.take_left, sizes.1, List.take_left] at first
+      subst y
+      rw [List.append_cancel_left_eq] at flat
+      rw [ih flat sizes.2]
+
+-- Failed writes can expose chunk boundaries. It suffices to compare their
+-- lengths. Equality of the bytes follows from the common Core alone.
+theorem Validated.same_schedules {raw : CoreBytes.Bytes} {left right : Option Image}
+    {xs ys : List (List Nat)} (a : Validated raw left xs) (b : Validated raw right ys)
+    (sizes : xs.map List.length = ys.map List.length) (cfg : Scenario) (obs : Observation) :
+    Checks left cfg obs ↔ Checks right cfg obs := by
+  obtain ⟨p, admitted⟩ := a.admitted
+  obtain ⟨x, runX, _⟩ := (a.correct p admitted).checked
+  obtain ⟨y, runY, _⟩ := (b.correct p admitted).checked
+  have done : Returns p xs.flatten x := ⟨512,runX⟩
+  have flat := (done.unique (status' := y) (out' := ys.flatten) ⟨512,runY⟩).1
+  cases rows_eq flat sizes
+  exact (a.traces cfg obs).trans (b.traces cfg obs).symm
 
 end Windows.Writer

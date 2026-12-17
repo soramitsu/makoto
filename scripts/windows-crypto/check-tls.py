@@ -46,7 +46,7 @@ def exercise(binary, directory):
     runs = 0
 
     def case(mode, *, name="localhost", protocol="h2", expected=0, store="root", ca=None,
-             mutual=False, key="client", tls12=False):
+             mutual=False, key="client", tls12=False, credentials=None):
         nonlocal runs
         runs += 1
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -98,6 +98,7 @@ def exercise(binary, directory):
             env["MAKOTO_TLS_CA"] = pem(f"{ca}.pem")
         if mutual:
             env.update(MAKOTO_TLS_CERT=pem("client.pem"), MAKOTO_TLS_KEY=pem(f"{key}.key"))
+        env.update(credentials or {})
         with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
@@ -132,6 +133,9 @@ def exercise(binary, directory):
     case("M", ca="root", mutual=True, key="server", expected=-22)
     case("A", expected=-22)
     case("T", expected=-110)
+    # A malformed explicit root must not select the otherwise valid default.
+    case("M", credentials={"MAKOTO_TLS_CA": ""}, expected=-22)
+    case("M", credentials={"MAKOTO_TLS_CA": "x" * 4097}, expected=-22)
     print(f"{runs} Windows TLS loopback cases passed")
 
 
@@ -139,12 +143,17 @@ def exercise_server(binary, directory):
     def pem(name):
         return (directory / name).read_text(encoding="ascii")
 
+    runs = 0
+
     def case(*, ca=None, client=False, key="server", protocols=("http/1.1", "h2"),
-             expected=0, tls12=False):
+             expected=0, tls12=False, credentials=None):
+        nonlocal runs
+        runs += 1
         env = {k: v for k, v in os.environ.items() if not k.startswith("MAKOTO_TLS_")}
         env.update(MAKOTO_TLS_CERT=pem("server.pem"), MAKOTO_TLS_KEY=pem(key + ".key"))
         if ca:
             env["MAKOTO_TLS_CA"] = pem(ca + ".pem")
+        env.update(credentials or {})
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.load_verify_locations(directory / "root.pem")
         if client:
@@ -197,7 +206,10 @@ def exercise_server(binary, directory):
     case(tls12=True, expected=-71)
     case(key="client", expected=-22)
     case(expected=-110)
-    print("9 Windows TLS server cases passed")
+    # A rejected client CA must never silently disable mutual authentication.
+    case(credentials={"MAKOTO_TLS_CA": ""}, expected=-22)
+    case(credentials={"MAKOTO_TLS_CA": "x" * 4097}, expected=-22)
+    print(f"{runs} Windows TLS server cases passed")
 
 
 if __name__ == "__main__":

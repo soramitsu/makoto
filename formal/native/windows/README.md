@@ -43,6 +43,7 @@ on PATH. The Linux CI job verifies the toolchain archive against
 
 ```sh
 cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit
+python3 -m pip install --only-binary=:all: cryptography
 python3 -B -m unittest discover -s formal/native/windows -p '*_tests.py'
 for arch in x86_64 aarch64; do
   python3 -B formal/native/windows/refine.py "$arch" --unsigned --mutations \
@@ -164,8 +165,8 @@ python -B formal/native/windows/sdk_abi.py --architecture aarch64
 Clang emits LLVM IR separately for the freestanding
 [service declarations](../../../crates/makoto-cgen/src/recipe/windows/services.c)
 and for the SDK headers. Each target compares the lowered return and
-argument types of all 69 service imports and 245 numeric observations.
-These cover scalar widths and alignment, ten record layouts with field
+argument types of all 70 service imports and 259 numeric observations.
+These cover scalar widths and alignment, eleven record layouts with field
 sizes and offsets, and selected constants from the declarations and
 call sites. The SDK probe sets `FD_SETSIZE` to one to match the single
 socket passed in each set. Changes to a sampled call site can require an
@@ -193,9 +194,9 @@ python3 -B -m unittest discover -s formal/native/windows -p 'scheduler_tests.py'
 ```
 
 The [test process](scheduler.c) runs the production scheduler with a single
-worker. It installs an anonymous pipe directly in a test slot to hold
-`ReadFile` pending until another task cancels it. A second run also closes
-the public handle. The four resolver imports have controlled responses for
+worker. The [file transfer and publication checks](FileIO.md) use a private
+pipe for six races, including cancellation between checking the task and
+submitting I/O. The four resolver imports have controlled responses for
 two races, with cancellation winning and with a successful answer arriving
 during cancellation. Both paths must observe completion and return
 `-ECANCELED`. Only the successful answer requires freeing. The ordinary
@@ -215,8 +216,9 @@ It assumes the task and thread identities are paired correctly and the
 modeled transitions describe the C execution. It proves neither that
 correspondence nor fairness, timely completion or driver behavior.
 [CancelSynchronousIo](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelsynchronousio)
-can miss a request or race a normal completion. The service keeps the
-actual result and leaves cancellation set. A pending
+can miss submission. A pending transfer then waits on both events, requests
+targeted cancellation when needed and drains the request before reusing
+the slot. The service keeps the actual result and leaves cancellation set. A pending
 [GetAddrInfoExW](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexw)
 keeps the request storage alive until its event signals.
 
@@ -224,9 +226,14 @@ The directory controls check both a writable directory and a second
 handle that prevents opening it for write. Enumeration still works with
 the read-only fallback. A successful sync requires a successful
 [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
-call. The tests make no claim about crash durability.
+call. [FileIO.lean](FileIO.lean) proves offset, cursor and staged publication
+properties under explicit data and directory barrier assumptions. The
+process termination probes keep the operating system running.
 
 ## Argon2id cost arithmetic and permutation
+
+See [Crypto.md](Crypto.md) for all nine operations, including the ChaCha20
+block proof and the linked BLS scalar predicate.
 
 After the [Windows provider build](../../../docs/windows-services.md#static-tls-and-cryptography),
 run the [C comparison](argon2.py) on each native architecture. It reads
@@ -311,8 +318,15 @@ The two follow-up jobs per target check ordinary and diagnostic writes in
 parallel. All jobs download inputs for the same run attempt. The comparison
 downloads the inputs again, verifies the expected producer identity and
 requires the entry report and both sets of schedule proofs for each target.
+The [final qualification](../../../docs/windows-services.md#ci-and-release-archives)
+also binds the reviewed archives, their source claims and the machine inputs
+on both hosts. Production requires separate operator signatures.
 
 ## Correspondence with the released Core
+
+The [translation validators](Compiler.md) check the connection from canonical
+Core bytes to each entry theorem and derive agreement between accepted
+translations. The proof covers the supported source and writer fragments.
 
 The [entry driver](refine.py) invokes `makotoc emit-core` with the evidence
 cache disabled. It looks for `makotoc` beside `kamotsu` unless given
@@ -620,10 +634,18 @@ client authentication entails a present, verified peer and a configured
 protocol list requires a matching selection. The [test](tls_tests.py)
 compiles the production admission function and checks its answers against
 the Lean definition for all four roles and 64 sets of facts per role.
-Run the unit suite above with a C compiler and pinned Lean. The model
-assumes the facts supplied by the TLS library. Network progress,
-certificate validation and the mapping of compiled handshake execution
-to these histories remain outside this proof.
+The terminal theorems hold after any number of ready waits. Run the unit
+suite above with a C compiler and pinned Lean.
+
+On each Windows host the [probe](tls_probe.c) links the exact `tls.obj`
+from the provider lock. It supplies OpenSSL and scheduler responses for
+every read/write prefix of length 0 through 4 followed by success, provider
+failure, read/write cancellation or read/write timeout. It checks the call
+order, wait direction, deadline, stream state and return code. The [driver](tls_trace.py)
+compares all 47,616 outcomes with the table checked on the Lean host. The
+signed export binds the observations, object and lock. These histories are
+bounded. Network progress, the library's certificate checks and a general
+proof of the object code against the state machine remain open.
 
 ## Proof and assumptions
 

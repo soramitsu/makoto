@@ -21,9 +21,12 @@ and Winsock. Windows supplies the loader, system DLLs and services.
 - Each task owns a Windows thread. A semaphore limits active workers.
   Joining, parking, sleeps, blocking file transfers and socket waits release
   the worker. Cancellation requests stop pending name resolution and wait
-  for its completion before releasing the address buffers. For synchronous
-  file I/O the runtime requests [cancellation on the issuing thread](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelsynchronousio).
-  Completion may win the race. A driver can delay cancellation. Check the
+  for its completion before releasing the address buffers. Regular file
+  transfers have individual completion events and explicit offsets. A
+  pending transfer observes cancellation even if it arrived during submission.
+  The issuer requests `CancelIoEx` for that exact operation and waits for
+  completion before releasing the buffer. A driver can delay completion
+  and a cancelled request can still succeed. Check the
   result before retrying a write. The initial task and all spawned
   tasks use the configured stack reservation with space for a guard page.
 - File operations accept UTF-8 paths. Use an NTFS volume. The runtime rejects
@@ -34,7 +37,10 @@ and Winsock. Windows supplies the loader, system DLLs and services.
   Directory enumeration uses a handle cursor. Directory opens request
   write access for `FlushFileBuffers` and fall back to read-only enumeration
   on access, sharing or write-protection failures. `os_sync` propagates
-  flush errors. A successful flush does not prove crash durability.
+  flush errors. New persistent files request write-through. The
+  [publication audit](../formal/native/windows/FileIO.md) covers eight
+  process termination points and two flush failures. Power-loss recovery
+  depends on the filesystem and storage honoring the modeled barriers.
 - TCP supports IPv4 and IPv6. Listeners use `SO_EXCLUSIVEADDRUSE`. Connect
   attempts share one timeout after name resolution. Socket waits check
   deadlines, cancellation and concurrent close. Random bytes use
@@ -101,8 +107,10 @@ the installed inputs. To exercise the resulting compiler and provider run
 ```powershell
 $arch = Split-Path $env:MAKOTO_WINDOWS_CRYPTO -Leaf
 python -B scripts/windows-crypto/check-provider.py --architecture $arch --kamotsu target/release/kamotsu.exe
+python -B formal/native/windows/chacha.py
 python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu target/release/kamotsu.exe
 python -B scripts/windows-crypto/check-tls.py --architecture $arch
+python -B formal/native/windows/tls_trace.py --architecture $arch --output target/tls-trace.json
 ```
 
 Use `--offline --check` on the builder and `--check` on the staging command
@@ -158,6 +166,11 @@ The socket binding rejects a handle too large
 for OpenSSL's signed 32-bit descriptor. Host proofs constrain lengths,
 status and write windows. The known-answer and handshake tests do not give
 a cryptographic security proof, timing guarantee or assurance beyond S0.
+The [crypto audit](../formal/native/windows/Crypto.md) describes the independent
+vectors, ChaCha20 block proof and BLS scalar checks. The TLS fixture treats
+missing credential variables as absent. Explicitly empty or oversized
+credentials close the socket and return `-22`. The [handshake audit](../formal/native/windows/README.md#tls-admission)
+exercises the measured object with controlled provider responses.
 
 ## Verify detached specification approvals
 
@@ -182,15 +195,26 @@ sign on behalf of the operator or alter the inputs to the machine audit.
 
 ### CI and release archives
 
-CI runs the gate on both architectures with the [detached signatures](../scripts/windows-reviews/signatures.json)
-and [fixture policies](../scripts/windows-reviews/policies) for the 13 specifications
-reviewed by Codex AI, a contributor. These are fixture approvals. Configure
-independent operator approval on master with two public repository variables.
-Setting either enables the additional gate and requires both.
+CI runs both architectures with [console and services signatures](../scripts/windows-reviews/signatures.json),
+[provider signatures](../scripts/windows-reviews/provider-signatures.json) and
+[fixture policies](../scripts/windows-reviews/policies). Codex AI reviewed all
+15 specifications as a contributor. For a delegated review the repository
+variable `MAKOTO_WINDOWS_DELEGATED_REVIEW` pins a SHA-256 digest of both
+signature collections, including reviewer keys and subject digests, and all
+six policy files. [The review checker](../formal/native/windows/approval.py)
+compares this value before the native builds and again at qualification.
+The pin must come from the approved review packet outside the candidate
+checkout. A change to the scope requires a fresh review.
 
-* `MAKOTO_WINDOWS_POLICIES` is a JSON object mapping `console`, `gate`, `files`
-  and `echo` to complete verifier policy TOML strings. Each policy must
-  name trusted public keys and require at least one review.
+Production mode rejects both fixture keys. A delegated review cannot meet
+that threshold.
+Select `production` on a manual master run to require independent reviews.
+Setting either public repository variable below also enables the gate on
+master. A missing variable or insufficient signatures fails the run.
+
+* `MAKOTO_WINDOWS_POLICIES` is a JSON object mapping `console`, `gate`, `files`,
+  `echo`, `tls` and `crypto` to complete verifier policy TOML strings. Each
+  policy must name distinct trusted public keys and require at least one review.
 * `MAKOTO_WINDOWS_SIGNATURES` maps each lowercase hexadecimal review digest
   to an object mapping lowercase Ed25519 public key hex to signature hex.
   Only public data belongs here. Keep private keys outside CI.
@@ -198,21 +222,43 @@ Setting either enables the additional gate and requires both.
 The native workflow publishes three separately attested manifests per
 architecture on master. The original `windows-inputs` contains the ten
 unreviewed console refinement inputs. `windows-reviewed` contains the 13
-approved releases. `windows-provider` contains TLS and crypto test releases
-with explicit unreviewed status and measured provider locks. Each ZIP includes
-the binary, Ofuda, evidence files, lock and verification result. Verify the
-expected run, attempt and full Git object ID before using the contents.
+console and services releases. `windows-provider` contains the TLS and crypto
+releases with measured provider locks, plus the handshake trace. Each ZIP
+includes the binary, Ofuda, witnesses, lock, verification result, review
+subject and detached fixture approval. In production mode both release
+groups must also reproduce every file under the independent policy. The
+attested `operator.json` identifies the reviewed subjects, policy hashes,
+thresholds and signers. Consumers recheck the signatures from operator inputs.
+
+After the service tests, machine proofs and target comparison pass, a job
+without a checkout signs `windows-qualification.json`. It binds the six
+manifest hashes, source claims and review mode. To verify it, check out the
+expected commit, authenticate `gh` and supply the expected run, attempt
+and full Git object ID. Use a fresh directory. For a delegated run set
+`$pin` to the digest from the approval packet. Leave it empty when the
+run has no delegation. To require production also append `"--operator-env"`
+to `$review` and supply the two operator variables.
 
 ```powershell
-foreach ($group in "reviewed", "provider") {
-    $dir = "target/$run/$group-$arch-$attempt"
-    gh run download $run --repo soramitsu/makoto --name "windows-$group-$arch-$attempt" --dir $dir
-    if ($LASTEXITCODE) { throw "Download failed" }
-    python -B formal/native/windows/release_bundle.py $arch $group --inputs $dir --run-id $run --attempt $attempt --commit $commit
-    if ($LASTEXITCODE) { throw "Release verification failed" }
+python -m pip install --only-binary=:all: cryptography
+$review = @()
+if ($pin) { $review += @("--delegated-review", $pin) }
+$root = "target/$run-$attempt"
+foreach ($arch in "x86_64", "aarch64") {
+    foreach ($group in "inputs", "reviewed", "provider") {
+        gh run download $run --repo soramitsu/makoto --name "windows-$group-$arch-$attempt" --dir "$root/$group/$arch"
+        if ($LASTEXITCODE) { throw "Download failed" }
+    }
 }
+gh run download $run --repo soramitsu/makoto --name "windows-qualification-$attempt" --dir "$root/final"
+if ($LASTEXITCODE) { throw "Qualification download failed" }
+python -B formal/native/windows/qualify.py --inputs $root --run-id $run --attempt $attempt --commit $commit --verify "$root/final/windows-qualification.json" @review
+if ($LASTEXITCODE) { throw "Release verification failed" }
 ```
 
 The archive checker authenticates the manifest and checks the exact
-inventory, byte digests, target and verdict. To replay a source proof
+inventory, signature quorum, byte digests, target, lock and verdict. It
+requires identical review subjects, Core and ordered source obligations
+across both targets. The ten console PEs and Ofuda must also match the
+inputs to the machine proofs byte for byte. To replay a source proof
 run `kamotsu verify` with the matching compiler, policy and source closure.

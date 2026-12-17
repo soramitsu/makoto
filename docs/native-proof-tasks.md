@@ -5747,35 +5747,53 @@ python -B scripts/check-services-cache.py --tool $tool --jobs 2
 python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
 & ./scripts/windows-crypto/setup.ps1
 python -B formal/native/windows/argon2.py --architecture $arch
+python -B formal/native/windows/chacha.py
 python -B scripts/windows-crypto/check-provider.py --architecture $arch --kamotsu $tool
 python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu $tool --export target/windows-provider
 python -B scripts/windows-crypto/check-tls.py --architecture $arch --kamotsu $tool --export target/windows-provider
+python -B formal/native/windows/tls_trace.py --architecture $arch --output target/windows-provider/tls-trace.json
 ```
 
 The [shared service suite](../scripts/service_releases.py) requires 4,327
 obligations across eight packages with disposable signing keys. The separate
 [detached review run](windows-services.md#ci-and-release-archives) replayed
-685/685 obligations across 13 approved fixtures on x86-64. The three attested
-manifests per architecture distinguish console proof inputs, reviewed releases
-and unreviewed provider releases. Operators select trusted keys independently.
+841/841 obligations on x86-64. The ten console and three services packages
+account for 685, TLS for 113 and crypto for 43. All 15 contributor approvals
+verified and all locked releases reproduced with the same frozen compiler
+and LLVM 20.1.8 at an alternate local path. Four false provider edits
+reopened the expected credential and signature-window postconditions.
+Two disposable reviewers also approved the same bytes in a local test.
+The external delegated review pin binds the two contributor signing keys,
+all review digests and signatures, and six verifier policies.
+Independent production review requires operator-controlled keys and signatures.
+Use the linked archive command to recheck both targets and the final attestation.
 
-The revised SDK comparison matched 69 imports and 245 observations for
-both targets. The x86-64 provider replayed 62/62 TLS and 14/14 crypto
-obligations. Sixteen client and nine server cases exercise roots, client
-authentication, protocol selection, timeouts and invalid credentials.
+The revised SDK comparison matched 70 imports and 259 observations across
+eleven record layouts on both targets. The x86-64 [file audit](../formal/native/windows/FileIO.md)
+covered six cancellation races, eight process exits and two failed barriers.
+Eighteen client and eleven server cases exercise roots, client authentication,
+protocol selection, timeouts and invalid credentials. The measured TLS object
+matched all 47,616 bounded handshake histories with controlled provider
+responses. The [crypto audit](../formal/native/windows/Crypto.md) passed
+207 checks over 32 independent vectors spanning all nine operations.
 The [Argon2 checks](../formal/native/windows/argon2.py) compare the pinned
 implementation with 144 parameter cases and 36 permutation inputs.
 
-On the Linux audit host with pinned Lean and a C compiler run
+On the Linux audit host with pinned Lean, Python's `cryptography` and a C compiler run
 `python3 -B -m unittest discover -s formal/native/windows -p '*_tests.py'`.
-The [source and writer proofs](../formal/native/windows/README.md#observations-across-inputs-and-writes)
-cover changes to unread input and ordered partial output. The scheduler
-model covers worker accounting and cancellation. The TLS audit compares
+The [translation validators](../formal/native/windows/Compiler.md) give
+uniqueness of the encoded Core tree, finite input coverage and write graph
+soundness for accepted translations in the two supported fragments. The
+local replay checked `workspace` and `mask` from both targets. The scheduler
+and file models cover worker accounting, cancellation, offset movement and
+publication under explicit storage assumptions. The TLS audit compares
 all 256 combinations of the four roles and six Boolean inputs with the
 compiled admission decision. These checks leave the correspondence of
 full compiled scheduler and TLS histories to the models open. The Argon2
-lemmas cover parameter bounds and the 16-word permutation. Complete
-provider correctness, including the remaining algorithms, remains open.
+lemmas cover parameter bounds and the 16-word permutation. The new proofs
+cover the ChaCha20 block and the BLS scalar predicate. Complete provider
+correctness, actual storage behavior through power loss and unbounded
+progress of Windows I/O remain open.
 
 The first open families for the wider Windows target are correspondence with all Core constructs,
 compiler correctness beyond programs with individual entry proofs, and

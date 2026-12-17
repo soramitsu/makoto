@@ -73,6 +73,8 @@ static int file_test(void) {
     CHECK(mk_os_sync(file) == 0);
     CHECK(mk_os_read_at(file, buf, 72, 1, 4, 0) == 4);
     CHECK(!memcmp(buf + 1, "file", 4) && !buf[0] && !buf[5]);
+    CHECK(mk_os_read_at(file, buf, 72, 0, 4, UINT64_C(1) << 32) == 0);
+    CHECK(!memcmp(buf + 1, "file", 4) && !buf[0] && !buf[5]);
     CHECK(mk_os_read(file, buf, 72, 0, 1) == 0);
     CHECK(mk_os_read_at(file, buf, 72, UINT64_MAX, 1, 0) < 0);
     CHECK(mk_os_file_snapshot(file, buf, 63) < 0 && !memcmp(buf + 1, "file", 4));
@@ -80,10 +82,16 @@ static int file_test(void) {
     CHECK(mk_os_close(file) == 0 && mk_os_close(file) < 0);
     CHECK(mk_os_read(file, buf, 72, 0, 1) < 0);
     int64_t owner = mk_os_open(name, 14, 14, 4);
-    CHECK(owner > 0 && owner != file && mk_os_close(owner) == 0);
+    CHECK(owner > 0 && owner != file);
+    CHECK(mk_os_read(owner, buf, 72, 0, 2) == 2 && !memcmp(buf, "fi", 2));
+    CHECK(mk_os_read_at(owner, buf, 72, 0, 2, 3) == 1 && buf[0] == 'e');
+    CHECK(mk_os_write(owner, name, 14, 0, 1) < 0);
+    CHECK(mk_os_read(owner, buf, 72, 0, 4) == 2 && !memcmp(buf, "le", 2));
+    CHECK(mk_os_read(owner, buf, 72, 0, 1) == 0 && mk_os_close(owner) == 0);
     int64_t locked = mk_os_open(name, 14, 14, 3);
     CHECK(locked > 0 && mk_os_open(name, 14, 14, 3) < 0 && mk_os_close(locked) == 0);
     CHECK(mk_os_link(name, 14, 14, copy, 14, 14) == 0);
+    CHECK(mk_os_link(name, 14, 14, copy, 14, 14) == -17);
     int64_t dir = mk_os_open(root, 9, 9, 2);
     CHECK(dir > 0 && mk_os_sync(dir) == 0);
     CHECK(mk_os_dir_next(dir, buf, 72) == 4);

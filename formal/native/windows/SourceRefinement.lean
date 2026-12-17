@@ -1,4 +1,5 @@
-import CoreSource
+import CoreBytes
+import DecodeSource
 import CoreRefinement
 
 namespace Windows.Source
@@ -310,5 +311,165 @@ theorem RefinesEntry.replace_unread {p : Program} {file : Option Image}
   · intro k lt obs
     simp only [same k (Nat.le_of_lt lt)]
     exact linked.necessary k lt obs
+
+-- Validation refers to the entire original byte string, with no particular
+-- JSON witness, chosen program term or source fuel in the conclusions.
+structure Validated (raw : CoreBytes.Bytes) (file : Option Image)
+    (feed : List (Fin 256) → Scenario) (reads : Nat) : Prop where
+  admitted : ∃ p, CoreBytes.Projected raw decode p
+  correct : ∀ p, CoreBytes.Projected raw decode p → ∀ input,
+    RefinesEntry p file input (feed input) reads
+  traces : ∀ input k obs, Checks file {(feed input) with input := (feed input).input.take k} obs ↔
+    ∃ p status final, CoreBytes.Projected raw decode p ∧ Returns p input status final ∧
+      final.reads ≤ k ∧ obs = ⟨[],status,[],[]⟩
+
+theorem validate {raw : CoreBytes.Bytes} {file : Option Image}
+    {feed : List (Fin 256) → Scenario} {reads depth : Nat}
+    (release : ∃ j p, CoreBytes.encode depth j = some raw ∧ decode j = some p ∧
+      ∀ input, RefinesEntry p file input (feed input) reads) :
+    Validated raw file feed reads := by
+  obtain ⟨j,p,encoded,decoded,entry⟩ := release
+  have model : CoreBytes.Projected raw decode p := ⟨depth,j,encoded,decoded⟩
+  refine ⟨⟨p,model⟩, ?_, ?_⟩
+  · intro q h
+    cases model.unique h
+    exact entry
+  · intro input k obs
+    rw [(entry input).prefixes]
+    constructor
+    · rintro ⟨le,status,done,e⟩
+      exact ⟨p,status,_,model,done,le,e⟩
+    · rintro ⟨q,status,final,h,done,le,e⟩
+      cases model.unique h
+      obtain ⟨rfl,_⟩ := (entry input).sound status final done
+      exact ⟨le,status,done,e⟩
+
+-- Supply a fixed EOF suffix after the caller's finite byte string. A
+-- validator only needs to cover strings through the exact read count.
+def feedBytes (suffix : List Input) (xs : List (Fin 256)) : Scenario :=
+  {input := xs.map (fun b => .byte b.val) ++ suffix}
+
+theorem validatePrefixes {raw : CoreBytes.Bytes} {file : Option Image} {depth reads : Nat}
+    {tree : NativeProof.CoreJson.J} {p : Program} {suffix : List Input}
+    (encoded : CoreBytes.encode depth tree = some raw) (decoded : decode tree = some p)
+    (tested : ∀ xs : List (Fin 256), xs.length ≤ reads →
+      Agrees p file xs (feedBytes suffix xs) reads) :
+    Validated raw file (feedBytes suffix) reads := by
+  refine validate (depth := depth) ⟨tree,p,encoded,decoded,?_⟩
+  intro input
+  by_cases short : input.length ≤ reads
+  · exact (tested input short).refinement
+  have size := List.length_take_of_le (show reads ≤ input.length by omega)
+  have sample := (tested (input.take reads) (by omega)).refinement
+  have longer := sample.replace_unread (by omega) (input.drop reads)
+    (feedBytes suffix (input.drop reads)).input
+  have full : (feedBytes suffix (input.take reads)).input.take reads =
+      (input.take reads).map (fun b => Input.byte b.val) := by
+    simp only [feedBytes]
+    rw [List.take_append_of_le_length (by simp only [List.length_map, size, Nat.le_refl]), List.take_of_length_le (by simp only [List.length_map, size, Nat.le_refl])]
+  rw [List.take_of_length_le (Nat.le_of_eq size), List.take_append_drop, full] at longer
+  simp only [feedBytes, ← List.append_assoc, ← List.map_append, List.take_append_drop] at longer
+  exact longer
+
+private def everyPrefix : Nat → (List (Fin 256) → Bool) → Bool
+  | 0, test => test []
+  | n+1, test => test [] &&
+      (List.finRange 256).all (fun b => everyPrefix n (fun xs => test (b :: xs)))
+
+private theorem everyPrefix_sound {n : Nat} {test : List (Fin 256) → Bool}
+    (ok : everyPrefix n test = true) :
+    ∀ xs : List (Fin 256), xs.length ≤ n → test xs = true := by
+  induction n generalizing test with
+  | zero =>
+    intro xs short
+    have empty : xs = [] := by simpa using short
+    subst xs
+    exact ok
+  | succ n ih =>
+    simp only [everyPrefix, Bool.and_eq_true, List.all_eq_true] at ok
+    rintro (_ | ⟨b, xs⟩) short
+    · exact ok.1
+    · exact ih (ok.2 b (by simp)) xs (Nat.le_of_succ_le_succ short)
+
+-- Two successful traces that differ only at the last event and give
+-- different observations certify that every shorter tape blocks. A timeout
+-- in the bounded PE interpreter cannot count as a proof of blocking.
+private def checkTrace (file : Option Image) (events : List Input) (goal : Observation) :
+    Nat → Bool
+  | 0 => decide (observe file {} = some goal)
+  | n+1 =>
+    match events.drop n with
+    | [] => false
+    | event :: _ =>
+      decide (observe file {input := events.take n ++ [event]} = some goal) &&
+      (observe file {input := events.take n ++ [.error 5]}).any (fun other => decide (goal ≠ other))
+
+private theorem checkTrace_sound {file : Option Image} {events : List Input}
+    {goal : Observation} {reads : Nat} (ok : checkTrace file events goal reads = true) :
+    ExactPrefix file {input := events} reads goal := by
+  cases reads with
+  | zero => exact ExactPrefix.empty events (checks_of_observe (of_decide_eq_true ok))
+  | succ n =>
+    have parts := List.take_append_drop n events
+    cases rest : events.drop n with
+    | nil => simp [checkTrace, rest] at ok
+    | cons event tail =>
+      have le : n ≤ events.length := by
+        have size := congrArg List.length rest
+        rw [List.length_drop, List.length_cons] at size
+        omega
+      rw [rest] at parts
+      simp only [checkTrace, rest, Bool.and_eq_true, decide_eq_true_eq, Option.any_eq_true] at ok
+      obtain ⟨ran, other, alt, different⟩ := ok
+      have proof := ExactPrefix.last (events.take n) event (.error 5) tail
+        (checks_of_observe ran) (checks_of_observe alt) different
+      rwa [parts, List.length_take_of_le le] at proof
+
+-- Executable translation validation for any fixed read count. The cost of
+-- exhaustive checking grows with that count. A symbolic prefix proof can
+-- use validatePrefixes directly instead of enumerating the same cases.
+def checkTranslation (raw : CoreBytes.Bytes) (file : Option Image) (depth : Nat)
+    (tree : NativeProof.CoreJson.J) (suffix : List Input) (reads : Nat) : Bool :=
+  decide (CoreBytes.encode depth tree = some raw) &&
+  (decode tree).any fun p => everyPrefix reads fun xs =>
+    (evaluate p xs).any fun result =>
+      decide (result.2.input = xs.drop reads ∧ result.2.heap = [] ∧ result.2.reads = reads) &&
+      checkTrace file (feedBytes suffix xs).input ⟨[],result.1,[],[]⟩ reads
+
+theorem checkTranslation_sound {raw : CoreBytes.Bytes} {file : Option Image} {depth reads : Nat}
+    {tree : NativeProof.CoreJson.J} {suffix : List Input}
+    (ok : checkTranslation raw file depth tree suffix reads = true) :
+    Validated raw file (feedBytes suffix) reads := by
+  simp only [checkTranslation, Bool.and_eq_true, decide_eq_true_eq, Option.any_eq_true] at ok
+  obtain ⟨encoded, p, decoded, tests⟩ := ok
+  apply validatePrefixes encoded decoded
+  intro xs short
+  have sample := everyPrefix_sound tests xs short
+  simp only [Option.any_eq_true, Bool.and_eq_true, decide_eq_true_eq] at sample
+  obtain ⟨⟨status, ⟨bytes, heap, count⟩⟩, ran, ⟨rfl, rfl, h⟩, trace⟩ := sample
+  change count = reads at h
+  subst count
+  exact ⟨status, ran, checkTrace_sound trace⟩
+
+-- The attempted read count is fixed even if the two replay environments
+-- encode the source inputs differently.
+theorem Validated.same_reads {raw : CoreBytes.Bytes}
+    {left right : Option Image} {feed feed' : List (Fin 256) → Scenario} {m n : Nat}
+    (a : Validated raw left feed m) (b : Validated raw right feed' n) : m = n := by
+  obtain ⟨p, admitted⟩ := a.admitted
+  obtain ⟨status, ran, _⟩ := (a.correct p admitted []).checked
+  have done : Returns p [] status ⟨[].drop m, [], m⟩ := ⟨128, ran⟩
+  exact congrArg World.reads ((b.correct p admitted []).sound _ _ done).1
+
+-- Only the released Core bytes and the event encoding need to agree.
+-- The programs, number of reads and instruction sets can be inferred
+-- independently by the two validators.
+theorem Validated.same_prefixes {raw : CoreBytes.Bytes}
+    {left right : Option Image} {feed : List (Fin 256) → Scenario} {m n : Nat}
+    (a : Validated raw left feed m) (b : Validated raw right feed n)
+    (input : List (Fin 256)) (k : Nat) (obs : Observation) :
+    Checks left {(feed input) with input := (feed input).input.take k} obs ↔
+    Checks right {(feed input) with input := (feed input).input.take k} obs :=
+  (a.traces input k obs).trans (b.traces input k obs).symm
 
 end Windows.Source

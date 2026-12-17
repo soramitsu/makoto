@@ -1,17 +1,17 @@
 // A separate process per loopback case. The driver passes a five-digit port,
 // a one-byte mode and the TLS name. All network traffic stays on 127.0.0.1.
-fn credential(name: &[u8], out: &mut [u8]) -> usize
-    uses env
-    ensures result <= out.len()
-{
+pub fn credential(name: &[u8], out: &mut [u8]) -> i64 {
     let n = os_env_get(&name, &mut out);
-    if n < 0 || (n as usize) > out.len() { return 0; }
-    n as usize
+    credential_size(n, out.len())
 }
 
-fn upgrade(h: i64, mode: u8, name: &[u8]) -> i64
-    uses env, net
-{
+pub fn credential_size(n: i64, capacity: usize) -> i64 {
+    if n == -2 { return 0; }
+    if n <= 0 || (n as usize) > capacity { return -22; }
+    n
+}
+
+pub fn upgrade(h: i64, mode: u8, name: &[u8]) -> i64 {
     // C requires the exact ALPN. V checks the default trust store.
     if mode == 67 { return os_tls_connect(h, &name, name.len(), b"h2", 2); }
     if mode == 86 { return os_tls_verified(h, &name, name.len(), b"h2", 2); }
@@ -21,18 +21,20 @@ fn upgrade(h: i64, mode: u8, name: &[u8]) -> i64
     let roots = credential(b"MAKOTO_TLS_CA", &mut ca);
     let chain = credential(b"MAKOTO_TLS_CERT", &mut cert);
     let secret = credential(b"MAKOTO_TLS_KEY", &mut key);
+    if roots < 0 || chain < 0 || secret < 0 {
+        let closed = os_net_close(h);
+        return -22;
+    }
     // A offers a malformed list. T uses an already expired deadline.
     if mode == 65 {
-        return os_tls_client(h, &name, name.len(), &ca[0..roots], b"", b"", b"\x03h2", u64::MAX);
+        return os_tls_client(h, &name, name.len(), &ca[0..(roots as usize)], b"", b"", b"\x03h2", u64::MAX);
     }
     let deadline: u64 = if mode == 84 { 0 } else { u64::MAX };
-    os_tls_client(h, &name, name.len(), &ca[0..roots], &cert[0..chain], &key[0..secret],
+    os_tls_client(h, &name, name.len(), &ca[0..(roots as usize)], &cert[0..(chain as usize)], &key[0..(secret as usize)],
                   b"\x02h2\x08http/1.1", deadline)
 }
 
-fn serve(mode: u8) -> u8
-    uses io, env, net
-{
+pub fn serve(mode: u8) -> u8 {
     let listener = os_listen(b"127.0.0.1", 9, 0, 1);
     if listener <= 0 { return 20; }
     let port = os_local_port(listener);
@@ -48,8 +50,13 @@ fn serve(mode: u8) -> u8
     let chain = credential(b"MAKOTO_TLS_CERT", &mut cert);
     let secret = credential(b"MAKOTO_TLS_KEY", &mut key);
     let deadline: u64 = if mode == 84 { 0 } else { u64::MAX };
-    let status = os_tls_server(h, &ca[0..roots], &cert[0..chain], &key[0..secret],
-                               b"\x02h2\x08http/1.1", deadline);
+    let status: i64 = if roots < 0 || chain < 0 || secret < 0 {
+        let closed = os_net_close(h);
+        -22
+    } else {
+        os_tls_server(h, &ca[0..(roots as usize)], &cert[0..(chain as usize)], &key[0..(secret as usize)],
+                      b"\x02h2\x08http/1.1", deadline)
+    };
     assert status >= -4095 && status <= 0;
     print_int(status);
     println();

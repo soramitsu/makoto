@@ -23,11 +23,39 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
+def reject_false_contracts(tool, package, env):
+    """Each incorrect body must reopen the intended postcondition under the original specification."""
+    controls = {
+        "tls": [
+            ("if n == -2 { return 0; }", "if n <= 0 { return 0; }", "credential_size", 2),
+            ("> capacity { return -22; }", "> capacity { return 0; }", "credential_size", 3),
+        ],
+        "crypto": [
+            ("    os_bls_sign", "    if out.len() < 96 { return 96; }\n    os_bls_sign", "sign_prefix", 2),
+            ("    os_bls_sign", "    if out.len() > 96 { out[96] = 0; }\n    os_bls_sign", "sign_prefix", 4),
+        ],
+    }
+    for i, (old, new, item, clause) in enumerate(controls[package.name]):
+        altered = package.parent / f"control-{i}" / package.name
+        shutil.copytree(package, altered, ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
+        source = altered / "src/main.mkt"
+        body = source.read_bytes()
+        require(body.count(old.encode()) == 1, "mutation site changed")
+        source.write_bytes(body.replace(old.encode(), new.encode()))
+        result = subprocess.run([tool, "--message-format", "json", "prove", "--native-proofs"],
+                                cwd=altered, env=env, capture_output=True, timeout=600, input=b"")
+        require(result.returncode == 1 and any(
+            event.get("code") == "K0201" and f"main::{item}#" in event["message"]
+            and f".postcondition.{clause}`" in event["message"]
+            for event in map(json.loads, result.stdout.splitlines())), (item, clause, result.stdout[-1000:]))
+
+
 def build(tool, directory, arch, name, export=None):
     package = directory / name
     shutil.copytree(Path(__file__).resolve().parent / name, package,
                     ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
     env = {**os.environ, "PATH": str(directory / "empty"), "KAMOTSU_EVIDENCE_CACHE": "off"}
+    reject_false_contracts(tool, package, env)
 
     def run(*args, refusal=None):
         result = subprocess.run([tool, "--message-format", "json", "--package", package, *args],
@@ -42,6 +70,24 @@ def build(tool, directory, arch, name, export=None):
 
     run("build", "--release", refusal="O0915")
     require(not (package / "target/release").exists(), "unsigned release was published")
+    policy = release_bundle.REVIEWS / "policies" / (name + ".toml")
+    approvals = json.loads((release_bundle.REVIEWS / "provider-signatures.json").read_bytes())
+    record = approvals["approvals"][name]
+    pin = "sha256:" + record["digest"]
+    subject = directory / "subject.json"
+    run("review", "--write", subject, "--expect-review", pin)
+    reviews = directory / "reviews"
+    reviews.mkdir()
+    signature = reviews / (approvals["reviewer"] + ".sig")
+    signature.write_bytes(bytes.fromhex(record["signature"]))
+    signed = ["--policy", policy, "--reviews", reviews, "--expect-review", pin]
+
+    def approved(kind, *args):
+        events = run(*args, *signed)
+        verdict = events["review-verified"]
+        require(events[kind]["reviewed"] is True and verdict["digest"] == pin
+                and verdict["required"] == len(verdict["reviewers"]) == 1, verdict)
+        return events[kind]
     plan_file = directory / "plan.json"
     run("plan", "--release", "--for", "release", "--emit", plan_file)
     plan = json.loads(plan_file.read_bytes())
@@ -52,12 +98,12 @@ def build(tool, directory, arch, name, export=None):
     require(provider["name"] == "windows-static-crypto/1" and provider["headers"] == tool_digest(lock)
             and lock == inventory(plan["recipe"][1].split("-")[0], prefix), "provider lock mismatch")
     for flag in ("--native-proofs", "--locked"):
-        release = run("build", "--release", "--unreviewed", flag)["release"]
+        release = approved("release", "build", "--release", flag)
         generation = package / "target/releases" / release["ofuda"].removeprefix("sha256:")
         binary, ofuda = generation / f"{name}.exe", generation / f"{name}.ofuda"
         manifest = json.loads(ofuda.read_bytes())
         count = release["obligations"]
-        require(manifest["assumptions"] == [] and count > 0 and manifest["summary"] ==
+        require(manifest["assumptions"] == [] and count == release_bundle.COUNTS[name] and manifest["summary"] ==
                 dict(total=count, proved=count, open=0, assumed=0), manifest["summary"])
         require(package_plan["name"] == name and manifest["package_policy"] ==
                 dict(verdict="pass", digest=package_plan["policy"]), manifest["package_policy"])
@@ -66,16 +112,13 @@ def build(tool, directory, arch, name, export=None):
                 dict(id=provider["name"], digest=provider["headers"]), (runtime, crypto))
         codegen = manifest["codegen"]
         target = codegen["target"]
-        require(release["reviewed"] is False and plan["recipe"] == [RECIPES[target], target]
+        require(plan["recipe"] == [RECIPES[target], target]
                 and codegen["recipe"] == dict(id=RECIPES[target], digest=plan["native"]["recipe"])
                 and codegen["reproducible"] is True, codegen)
         if arch:
             require(target == f"{arch}-pc-windows-msvc", target)
-        verify = ["verify", "--unreviewed"]
-        if (package / "Kotowari.toml").is_file():
-            verify += ["--policy", "Kotowari.toml"]
-        verdict = run(*verify, ofuda, binary)["verify"]
-        require(verdict["outcome"] == "accepted" and verdict["reviewed"] is False
+        verdict = approved("verify", "verify", ofuda, binary)
+        require(verdict["outcome"] == "accepted"
                 and verdict["artifact"] == release["artifact"] and verdict["ofuda"] == release["ofuda"], verdict)
         files = {p.relative_to(generation): p.read_bytes() for p in generation.rglob("*") if p.is_file()}
         snapshot = files, (package / "Kamotsu.lock").read_bytes(), (package / "target/release").read_bytes()
@@ -84,11 +127,15 @@ def build(tool, directory, arch, name, export=None):
             run("verify", "--policy", "Kotowari.toml", ofuda, binary, refusal="O0915")
             changed = directory / "changed.exe"
             changed.write_bytes(binary.read_bytes() + b"!")
-            run(*verify, ofuda, changed, refusal="K0403")
+            run("verify", ofuda, changed, *signed, refusal="K0403")
+            signature.write_bytes(bytes(64))
+            run("verify", ofuda, binary, *signed, refusal="O0915")
+            signature.write_bytes(bytes.fromhex(record["signature"]))
             (package / "target").rename(package / "first-build")
         else:
             require(snapshot == baseline, f"locked {name} release changed")
     if export:
-        release_bundle.export(export, package, generation, verdict, provider=lock)
-    print(f'{manifest["codegen"]["recipe"]["id"]} verified and reproduced {release["obligations"]} {name} goals')
+        release_bundle.export(export, package, generation, verdict, provider=lock,
+                              review=(subject.read_bytes(), reviews))
+    print(f'{manifest["codegen"]["recipe"]["id"]} verified and reproduced {release["obligations"]} signed {name} goals')
     return binary

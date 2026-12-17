@@ -58,7 +58,7 @@ static int64_t cancelled(void) {
 }
 // Only the target task's own thread can enter and leave this region. The
 // same lock protects registration, cancellation and thread handle lifetime.
-// Unregister before unrelated work, including restoring a read_at cursor.
+// Unregister after submission, before waiting for asynchronous completion.
 static bool begin_disk(void) {
     task *t = current();
     if (!t) return true;
